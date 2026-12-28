@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -210,7 +211,7 @@ func TestPreparedTemporalHistoryPublicationAndCache(t *testing.T) {
 func TestPreparedTemporalRetryDeclarationGeneration(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unchanged", true: "changed"}[changed], func(t *testing.T) {
-			base := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+			base := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			_, table, err := base.Resolve("tpch", "nation", nil, nil)
 			require.NoError(t, err)
 			table = plan2.DeepCopyTableDef(table, true)

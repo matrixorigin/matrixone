@@ -243,7 +243,7 @@ func newAnalyzedDependentOperator(t *testing.T, sql string, sources dependent.So
 	stmts, err := mysql.Parse(proc.Ctx, sql, 1)
 	require.NoError(t, err)
 	t.Cleanup(stmts[0].Free)
-	mock := plan2.NewMockOptimizer(true, proc)
+	mock := plan2.NewMockOptimizer(proc)
 	query, err := plan2.NewBaseOptimizer(mock.CurrentContext()).Optimize(stmts[0], false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, query.Correlation)

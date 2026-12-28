@@ -249,8 +249,7 @@ func TestJSONComparisonCoercion(t *testing.T) {
 				{types.T_json.ToType(), types.T_bool.ToType()},
 				{types.T_bool.ToType(), types.T_json.ToType()},
 			} {
-				resolved, err := GetFunctionByName(proc.Ctx, operator, inputTypes)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, proc.Ctx, operator, inputTypes)
 				_, needsCast := resolved.ShouldDoImplicitTypeCast()
 				require.False(t, needsCast, "%s %v", operator, inputTypes)
 			}

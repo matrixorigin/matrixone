@@ -36,7 +36,6 @@ func TestAutoIDCacheRejectsPartitionOwnership(t *testing.T) {
 			}
 		}
 	}
-	stmt, err := ParseOne(t.Context(), "create table t(id bigint auto_increment primary key) auto_id_cache=1 partition by range(id) (partition p0 values less than maxvalue comment='keep')", 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, t.Context(), "create table t(id bigint auto_increment primary key) auto_id_cache=1 partition by range(id) (partition p0 values less than maxvalue comment='keep')")
 	defer stmt.Free()
 }

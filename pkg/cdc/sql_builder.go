@@ -1323,7 +1323,7 @@ func (b cdcSQLBuilder) GetTableIDSQL(
 	return fmt.Sprintf(
 		CDCSQLTemplates[CDCGetTableIDTemplate_Idx].SQL,
 		accountID,
-		dbName,
-		tableName,
+		escapeSQLString(dbName),
+		escapeSQLString(tableName),
 	)
 }

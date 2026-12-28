@@ -51,9 +51,8 @@ func TestUnqualifiedStarRightJoinUsingOrder(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
-			p, err := runOneStmt(optimizer, t, test.sql)
-			require.NoError(t, err)
+			optimizer := newTestOptimizer(t)
+			p := mustPlan(t, optimizer, test.sql)
 			require.Equal(t, test.want, p.GetQuery().Headings)
 		})
 	}
@@ -110,8 +109,7 @@ func TestNaturalJoinVisibleColumnOrder(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, test.sql)
 			require.Equal(t, test.want, p.GetQuery().Headings)
 		})
 	}
@@ -122,13 +120,13 @@ func TestNaturalJoinRejectsAmbiguousCommonColumns(t *testing.T) {
 		"select * from ((select 1 as c) l cross join (select 2 as c) m) natural join (select 1 as c) r",
 		"select * from (select 1 as c) l natural join ((select 1 as c) m cross join (select 2 as c) r)",
 	} {
-		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+		_, err := runOneStmt(newTestOptimizer(t), t, sql)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 	}
 }
 
 func TestNaturalJoinColumnVisibility(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	builder := &QueryBuilder{compCtx: optimizer.CurrentContext()}
 	left, right := NewBindContext(nil, nil), NewBindContext(nil, nil)
 	left.bindingTree = &BindingTreeNode{binding: &Binding{

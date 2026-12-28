@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 )
 
@@ -43,26 +44,23 @@ func TestIssue28299ReplaceValuesOrder(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := cluster.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, cluster, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 		db.SetMaxOpenConns(4)
 		db.SetMaxIdleConns(4)
 
 		name := fmt.Sprintf("issue_28299_%d", time.Now().UnixNano())
-		execSQLRequire(t, ctx, db, "create database "+name)
+		testutils.RequireExec(t, ctx, db, "create database "+name)
 		defer execSQLMaybe(t, context.Background(), db, "drop database if exists "+name)
-		execSQLRequire(t, ctx, db, "create table "+name+".target (id int primary key, uk int unique, result int)")
-		execSQLRequire(t, ctx, db, "create table "+name+".source (v int)")
-		execSQLRequire(t, ctx, db, "insert into "+name+".source values (10), (20), (30), (40)")
+		testutils.RequireExec(t, ctx, db, "create table "+name+".target (id int primary key, uk int unique, result int)")
+		testutils.RequireExec(t, ctx, db, "create table "+name+".source (v int)")
+		testutils.RequireExec(t, ctx, db, "insert into "+name+".source values (10), (20), (30), (40)")
 
-		runner, err := db.Conn(ctx)
-		require.NoError(t, err)
+		runner := testutils.RequireConn(t, ctx, db)
 		defer runner.Close()
-		_, err = runner.ExecContext(ctx, "use "+name)
+		_, err := runner.ExecContext(ctx, "use "+name)
 		require.NoError(t, err)
 
 		type execResult struct {
@@ -132,18 +130,18 @@ func TestIssue28299ReplaceValuesOrder(t *testing.T) {
 			require.Equal(t, expected, got)
 		}
 
-		execSQLRequire(t, ctx, db, "truncate table "+name+".target")
+		testutils.RequireExec(t, ctx, db, "truncate table "+name+".target")
 		runGatedReplace(
 			"replace into "+name+".target values (1, 101, (select 10 + trigger_fault_point('%s'))), (1, 102, (select 20 + trigger_fault_point('%s')))",
 			"select result from "+name+".target where id = 1 and uk = 102", 20)
 
-		execSQLRequire(t, ctx, db, "truncate table "+name+".target")
+		testutils.RequireExec(t, ctx, db, "truncate table "+name+".target")
 		runGatedReplace(
 			"replace into "+name+".target values (10, 201, (select 30 + trigger_fault_point('%s'))), (11, 201, (select 40 + trigger_fault_point('%s')))",
 			"select result from "+name+".target where id = 11 and uk = 201", 40)
 
-		execSQLRequire(t, ctx, db, "truncate table "+name+".target")
-		execSQLRequire(t, ctx, db, "insert into "+name+".target values (99, 999, 999)")
+		testutils.RequireExec(t, ctx, db, "truncate table "+name+".target")
+		testutils.RequireExec(t, ctx, db, "insert into "+name+".target values (99, 999, 999)")
 		_, err = runner.ExecContext(ctx,
 			"replace into "+name+".target values (99, 998, (select max(v) from source)), (100, 997, (select v from source))")
 		require.Error(t, err)
@@ -182,8 +180,7 @@ func TestIssue28299ReplaceValuesOrder(t *testing.T) {
 			later, _, laterOK := fault.TriggerFault(laterWaiters)
 			return firstOK && laterOK && first == 1 && later == 1
 		}, 30*time.Second, 10*time.Millisecond, "canceled source branches must first reach both barriers")
-		_, err = db.ExecContext(ctx, fmt.Sprintf("kill query %d", runnerID))
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, fmt.Sprintf("kill query %d", runnerID))
 		// The synthetic fault WAIT action itself is not context-aware. Remove its
 		// barriers after KILL QUERY so the canceled operators can return and prove
 		// that their merge/sort cleanup does not retain either source branch.
@@ -204,8 +201,7 @@ func TestIssue28299ReplaceValuesOrder(t *testing.T) {
 		// Verify from a fresh session that the server-side pipeline fully unwound
 		// and did not publish a partial write.
 		_ = runner.Close()
-		runner, err = db.Conn(ctx)
-		require.NoError(t, err)
+		runner = testutils.RequireConn(t, ctx, db)
 		defer runner.Close()
 		_, err = runner.ExecContext(ctx, "use "+name)
 		require.NoError(t, err)
@@ -214,7 +210,7 @@ func TestIssue28299ReplaceValuesOrder(t *testing.T) {
 
 		// A large VALUES list with one scalar subquery must compile and execute as
 		// one subquery branch plus one compact literal RowsetData branch.
-		execSQLRequire(t, ctx, db, "truncate table "+name+".target")
+		testutils.RequireExec(t, ctx, db, "truncate table "+name+".target")
 		var rows strings.Builder
 		for row := 0; row < 1000; row++ {
 			if row > 0 {

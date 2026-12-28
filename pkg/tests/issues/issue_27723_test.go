@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,11 +35,9 @@ func TestIssue27723GrantDropLifecycleLockProtocol(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 		db.SetMaxOpenConns(6)
 
@@ -50,8 +49,8 @@ func TestIssue27723GrantDropLifecycleLockProtocol(t *testing.T) {
 		execSQLMaybe(t, ctx, db, "drop role if exists `"+role+"`")
 		defer execSQLMaybe(t, context.Background(), db, "drop role if exists `"+role+"`")
 		defer execSQLMaybe(t, context.Background(), db, "drop database if exists `"+database+"`")
-		execSQLRequire(t, ctx, db, "create role `"+role+"`")
-		execSQLRequire(t, ctx, db, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, db, "create role `"+role+"`")
+		testutils.RequireExec(t, ctx, db, "create database `"+database+"`")
 
 		lifecycleCatalogTables := make(map[uint64]struct{}, 2)
 		rows, err := db.QueryContext(ctx,
@@ -101,13 +100,11 @@ func TestIssue27723GrantDropLifecycleLockProtocol(t *testing.T) {
 		}
 
 		t.Run("grant holder commits before waiting drop", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table `"+database+"`.`t_grant_first`(id int)")
+			testutils.RequireExec(t, ctx, db, "create table `"+database+"`.`t_grant_first`(id int)")
 
-			grantConn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			grantConn := testutils.RequireConn(t, ctx, db)
 			t.Cleanup(func() { require.NoError(t, grantConn.Close()) })
-			dropConn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			dropConn := testutils.RequireConn(t, ctx, db)
 			t.Cleanup(func() { require.NoError(t, dropConn.Close()) })
 
 			grantLocked := make(chan struct{})
@@ -154,12 +151,10 @@ func TestIssue27723GrantDropLifecycleLockProtocol(t *testing.T) {
 		})
 
 		t.Run("drop holder commits before waiting grant refresh", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table `"+database+"`.`t_drop_first`(id int)")
-			dropConn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, db, "create table `"+database+"`.`t_drop_first`(id int)")
+			dropConn := testutils.RequireConn(t, ctx, db)
 			t.Cleanup(func() { require.NoError(t, dropConn.Close()) })
-			grantConn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			grantConn := testutils.RequireConn(t, ctx, db)
 			t.Cleanup(func() { require.NoError(t, grantConn.Close()) })
 
 			execConn(dropConn, "begin")

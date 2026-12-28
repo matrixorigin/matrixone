@@ -46,7 +46,7 @@ func TestResultColumnValueScanProducers(t *testing.T) {
 }
 
 func TestSampleProjectedGroupsKeepProducerOrdinals(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name, selectList, groupList string
 		groupSlots                  []int32
@@ -58,8 +58,7 @@ func TestSampleProjectedGroupsKeepProducerOrdinals(t *testing.T) {
 		{"both keys control", "role_id>0,sample(role_id,1 rows),with_grant_option", "with_grant_option,role_id>0", []int32{0, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, "select "+tc.selectList+" from mo_catalog.mo_role_privs group by "+tc.groupList)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select "+tc.selectList+" from mo_catalog.mo_role_privs group by "+tc.groupList)
 			var sample *pb.Node
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == pb.Node_SAMPLE {
@@ -97,7 +96,7 @@ func TestResultColumnValuesStopAtComputedProducer(t *testing.T) {
 }
 
 func TestSampleForwardedBooleanResultKinds(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	stored := pb.ResultColumnKind_RESULT_COLUMN_KIND_STORED
 	computed := pb.ResultColumnKind_RESULT_COLUMN_KIND_COMPUTED
 	input := "(select role_id,with_grant_option b,role_id>0 p from mo_catalog.mo_role_privs union all select role_id,with_grant_option b,role_id>0 p from mo_catalog.mo_role_privs) d"
@@ -113,8 +112,7 @@ func TestSampleForwardedBooleanResultKinds(t *testing.T) {
 		{"sample(role_id+1,role_id+2,100 percent),b,p", []pb.ResultColumnKind{computed, computed, stored, computed}},
 	} {
 		t.Run(tc.projection, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, "select "+tc.projection+" from "+input)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select "+tc.projection+" from "+input)
 			var forwarded int
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType != pb.Node_SAMPLE {

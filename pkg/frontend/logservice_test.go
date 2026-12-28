@@ -19,7 +19,6 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/matrixorigin/matrixone/pkg/config"
@@ -169,10 +168,7 @@ func Test_HandleShowLogserviceReplicas(t *testing.T) {
 		showStmt *tree.ShowLogserviceReplicas
 	}
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
@@ -244,10 +240,7 @@ func Test_HandleShowLogserviceStores(t *testing.T) {
 		showStmt *tree.ShowLogserviceStores
 	}
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{
@@ -313,10 +306,8 @@ func Test_HandleShowLogserviceStores(t *testing.T) {
 }
 
 func Test_HandleLogserviceSettings(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	ctx := context.WithValue(context.Background(), defines.TenantIDKey{}, uint32(sysAccountID))

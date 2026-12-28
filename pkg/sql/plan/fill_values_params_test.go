@@ -23,8 +23,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -34,8 +32,7 @@ var fillShowVariablesCols = []string{"variable_name", "value"}
 // predicate is under test.
 func parseShowPredicate(t *testing.T, sql string) *tree.ShowVariables {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	sv, ok := stmt.(*tree.ShowVariables)
 	require.True(t, ok)
 	require.NotNil(t, sv.Where)

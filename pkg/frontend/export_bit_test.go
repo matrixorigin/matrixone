@@ -21,7 +21,6 @@ import (
 	"io"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -61,9 +60,8 @@ func TestResultSetCSVBitEncoding(t *testing.T) {
 func TestSavedQueryResultBitExport(t *testing.T) {
 	ioutil.RunPipelineTest(func() {
 		ctx := context.Background()
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-		ses := newTestSession(t, ctrl)
+
+		ses := newTestSession(t)
 		defer ses.Close()
 		ses.proc.Base.SessionInfo.Account = sysAccountName
 		ses.proc.Base.SessionInfo.Role = moAdminRoleName

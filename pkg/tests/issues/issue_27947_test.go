@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,13 +37,10 @@ func TestIssue27947FloatTableLockCoversSpecialKeys(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn0, err := c.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := c.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, c, 0)
+		cn1 := testutils.RequireCN(t, c, 1)
 		openDB := func(port int64) *sql.DB {
-			db, openErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-			require.NoError(t, openErr)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 			db.SetMaxOpenConns(8)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
@@ -57,7 +55,7 @@ func TestIssue27947FloatTableLockCoversSpecialKeys(t *testing.T) {
 			defer cleanupCancel()
 			execSQLMaybe(t, cleanupCtx, ownerDB, "drop database if exists `"+database+"`")
 		}()
-		execSQLRequire(t, ctx, ownerDB, "create database `"+database+"`")
+		testutils.RequireExec(t, ctx, ownerDB, "create database `"+database+"`")
 
 		tests := []struct {
 			name       string
@@ -112,9 +110,9 @@ func runIssue27947FloatLockScenario(
 ) {
 	t.Helper()
 	qualified := "`" + database + "`.`" + table + "`"
-	execSQLRequire(t, ctx, ownerDB,
+	testutils.RequireExec(t, ctx, ownerDB,
 		fmt.Sprintf("create table %s (k %s primary key, marker int)", qualified, sqlType))
-	execSQLRequire(t, ctx, ownerDB, fmt.Sprintf(
+	testutils.RequireExec(t, ctx, ownerDB, fmt.Sprintf(
 		"insert into %s select cast(result as %s), result from generate_series(1, 10002) g",
 		qualified, sqlType))
 	// These are IEEE key fixtures, independent of textual numeric coercion.
@@ -126,10 +124,10 @@ func runIssue27947FloatLockScenario(
 		positiveInfinity = "bit_cast(unhex('0000807f') as float)"
 		nan = "bit_cast(unhex('0000c07f') as float)"
 	}
-	execSQLRequire(t, ctx, ownerDB, fmt.Sprintf(
+	testutils.RequireExec(t, ctx, ownerDB, fmt.Sprintf(
 		"insert into %s values (%s, -1), (%s, -2), (%s, -3)",
 		qualified, negativeInfinity, positiveInfinity, nan))
-	execSQLRequire(t, ctx, ownerDB, "analyze table "+qualified)
+	testutils.RequireExec(t, ctx, ownerDB, "analyze table "+qualified)
 
 	var tableID uint64
 	require.NoError(t, ownerDB.QueryRowContext(ctx,

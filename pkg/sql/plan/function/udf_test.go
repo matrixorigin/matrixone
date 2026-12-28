@@ -313,11 +313,10 @@ func TestPythonExecutionValidatesDescriptorAndInputTypes(t *testing.T) {
 }
 
 func TestPythonRoutineIsVolatile(t *testing.T) {
-	resolved, err := GetFunctionByName(context.Background(), "python_user_defined_function", []types.Type{
+	resolved := mustResolveFunction(t, context.Background(), "python_user_defined_function", []types.Type{
 		types.T_text.ToType(),
 		types.T_text.ToType(),
 	})
-	require.NoError(t, err)
 	_, overloadID := DecodeOverloadID(resolved.GetEncodedOverloadID())
 	require.True(t, allSupportedFunctions[PYTHON_UDF].Overloads[overloadID].CannotFold())
 }

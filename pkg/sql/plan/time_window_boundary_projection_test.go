@@ -23,17 +23,16 @@ import (
 )
 
 func TestTimeWindowRepeatedBoundaryProjectionKeepsType(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[0].Typ = planpb.Type{
 		Id:          int32(types.T_timestamp),
 		Scale:       3,
 		NotNullable: true,
 	}
 
-	p, err := runOneStmt(mock, t, `select _wstart, _wend, max(b), _wstart
+	p := mustPlan(t, mock, `select _wstart, _wend, max(b), _wstart
 		from select_test.bind_select
 		interval(a, 10, minute) sliding(5, minute) fill(linear)`)
-	require.NoError(t, err)
 	require.NotEmpty(t, p.GetQuery().Nodes)
 
 	root := p.GetQuery().Nodes[len(p.GetQuery().Nodes)-1]

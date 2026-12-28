@@ -23,16 +23,16 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func buildLoadNullIfTestPlan(t *testing.T, expression string, legacy bool) (*planpb.Plan, error) {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	sql := strings.Replace(issue29849LoadSQL, "NULLIF(@v, 'NULL')", expression, 1)
 	statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
@@ -94,7 +94,7 @@ func TestLoadNullIfCollatedPayloadPreservesRawDomain(t *testing.T) {
 				base = base.GetF().GetArgs()[0]
 			}
 			replaceColRefTag(expression, base.GetF().GetArgs()[2].GetCol().RelPos, 0)
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			input := batch.NewWithSize(4)
 			defer input.Clean(proc.Mp())
 			input.Vecs[3] = vector.NewVec(types.New(types.T_text, types.MaxLongTextLen, 0), proc.Mp())
@@ -103,8 +103,7 @@ func TestLoadNullIfCollatedPayloadPreservesRawDomain(t *testing.T) {
 				require.NoError(t, vector.AppendBytes(input.Vecs[3], []byte(value), i == 3, proc.Mp()))
 			}
 			input.SetRowCount(len(values))
-			executor, err := colexec.NewExpressionExecutor(proc, expression)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expression)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)
@@ -119,7 +118,7 @@ func TestLoadNullIfCollatedPayloadPreservesRawDomain(t *testing.T) {
 }
 
 func TestExternalNullIfCollatedColumnRequiresProjection(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	statement, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
 		"create external table collated_nullif(s varchar(32)) infile{'filepath'='ignored.csv'} fields terminated by ',' set s=nullif(s,'sentinel') collate utf8mb4_bin", 1)
 	require.NoError(t, err)

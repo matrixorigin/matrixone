@@ -18,12 +18,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 
 	"github.com/stretchr/testify/require"
 )
@@ -38,10 +38,8 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists year_range_wire")
@@ -53,7 +51,7 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 			"create table dt(id int primary key, d date, v int)",
 			"insert into dt values (1,'2020-01-01',10),(2,'2021-01-01',20),(3,'2021-06-30',30),(4,'2023-01-01',40),(5,NULL,50)",
 		} {
-			execSQLRequire(t, ctx, db, q)
+			testutils.RequireExec(t, ctx, db, q)
 		}
 
 		t.Run("year numeric range rows keep year wire metadata", func(t *testing.T) {
@@ -165,9 +163,7 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 		})
 
 		t.Run("year fractional and integral prepared offsets share one handle", func(t *testing.T) {
-			stmt, err := db.PrepareContext(ctx,
-				"select id, sum(v) over(order by k range between ? preceding and current row) s from y order by id")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, "select id, sum(v) over(order by k range between ? preceding and current row) s from y order by id")
 			defer stmt.Close()
 			n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
 			check := func(t *testing.T, param float64, want [][]sql.NullInt64) {
@@ -208,8 +204,8 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 		})
 
 		t.Run("review repro fractional year frame", func(t *testing.T) {
-			execSQLRequire(t, ctx, db, "create table rf2(id int primary key, k year, v int)")
-			execSQLRequire(t, ctx, db, "insert into rf2 values (1,2020,10),(2,2021,20)")
+			testutils.RequireExec(t, ctx, db, "create table rf2(id int primary key, k year, v int)")
+			testutils.RequireExec(t, ctx, db, "insert into rf2 values (1,2020,10),(2,2021,20)")
 			n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
 			for _, tc := range []struct {
 				query  string
@@ -246,8 +242,8 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 			// admitted scale: a 20-digit literal binds as decimal128 beyond
 			// binary FP precision, and a typed DECIMAL(65,20) parameter binds
 			// as decimal256, which floor/ceiling still reduce exactly.
-			execSQLRequire(t, ctx, db, "create table rf3(id int primary key, k year, v int)")
-			execSQLRequire(t, ctx, db, "insert into rf3 values (1,2020,10),(2,2021,20)")
+			testutils.RequireExec(t, ctx, db, "create table rf3(id int primary key, k year, v int)")
+			testutils.RequireExec(t, ctx, db, "insert into rf3 values (1,2020,10),(2,2021,20)")
 			n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
 			for _, tc := range []struct {
 				query string
@@ -277,9 +273,9 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 					require.NoError(t, rows.Err())
 				}()
 			}
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"PREPARE ststart FROM 'SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN ? PRECEDING AND CURRENT ROW) AS s FROM rf3 ORDER BY id'")
-			defer execSQLRequire(t, ctx, db, "DEALLOCATE PREPARE ststart")
+			defer testutils.RequireExec(t, ctx, db, "DEALLOCATE PREPARE ststart")
 			for _, tc := range []struct {
 				param string
 				want  []sql.NullInt64
@@ -290,7 +286,7 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 				{"1", []sql.NullInt64{n(10), n(30)}},
 				{"1.000000000001", []sql.NullInt64{n(10), n(30)}},
 			} {
-				execSQLRequire(t, ctx, db, "SET @p = "+tc.param)
+				testutils.RequireExec(t, ctx, db, "SET @p = "+tc.param)
 				rows, err := db.QueryContext(ctx, "EXECUTE ststart USING @p")
 				require.NoError(t, err, tc.param)
 				func() {
@@ -307,9 +303,9 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 					require.NoError(t, rows.Err())
 				}()
 			}
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"PREPARE stend FROM 'SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND ? PRECEDING) AS s FROM rf3 ORDER BY id'")
-			defer execSQLRequire(t, ctx, db, "DEALLOCATE PREPARE stend")
+			defer testutils.RequireExec(t, ctx, db, "DEALLOCATE PREPARE stend")
 			for _, tc := range []struct {
 				param string
 				want  []sql.NullInt64
@@ -320,7 +316,7 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 				{"1", []sql.NullInt64{{}, n(10)}},
 				{"0.999999999999", []sql.NullInt64{{}, n(10)}},
 			} {
-				execSQLRequire(t, ctx, db, "SET @p = "+tc.param)
+				testutils.RequireExec(t, ctx, db, "SET @p = "+tc.param)
 				rows, err := db.QueryContext(ctx, "EXECUTE stend USING @p")
 				require.NoError(t, err, tc.param)
 				func() {
@@ -346,8 +342,8 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 			// orientations, the same handle stays usable afterwards, typed
 			// DECIMAL(65,20) parameters reject the same way, and valid
 			// fractional/integral offsets keep their exact rows.
-			execSQLRequire(t, ctx, db, "create table rf4(id int primary key, k year, v int)")
-			execSQLRequire(t, ctx, db, "insert into rf4 values (1,2020,10),(2,2021,20)")
+			testutils.RequireExec(t, ctx, db, "create table rf4(id int primary key, k year, v int)")
+			testutils.RequireExec(t, ctx, db, "insert into rf4 values (1,2020,10),(2,2021,20)")
 			n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
 			rejected := func(t *testing.T, err error) {
 				t.Helper()
@@ -369,9 +365,9 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 				require.False(t, rows.Next())
 				require.NoError(t, rows.Err())
 			}
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"PREPARE stn1 FROM 'SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN ? PRECEDING AND CURRENT ROW) AS s FROM rf4 ORDER BY id'")
-			defer execSQLRequire(t, ctx, db, "DEALLOCATE PREPARE stn1")
+			defer testutils.RequireExec(t, ctx, db, "DEALLOCATE PREPARE stn1")
 			for _, tc := range []struct {
 				param string
 				fail  bool
@@ -384,7 +380,7 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 				{"1", false, []sql.NullInt64{n(10), n(30)}},
 				{"CAST(0.99999999999999999999 AS DECIMAL(65,20))", false, []sql.NullInt64{n(10), n(20)}},
 			} {
-				execSQLRequire(t, ctx, db, "SET @p = "+tc.param)
+				testutils.RequireExec(t, ctx, db, "SET @p = "+tc.param)
 				rows, err := db.QueryContext(ctx, "EXECUTE stn1 USING @p")
 				if tc.fail {
 					rejected(t, err)
@@ -393,9 +389,9 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 				require.NoError(t, err, tc.param)
 				checkRows(t, "stn1 @p="+tc.param, rows, tc.want)
 			}
-			execSQLRequire(t, ctx, db,
+			testutils.RequireExec(t, ctx, db,
 				"PREPARE stn2 FROM 'SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND ? PRECEDING) AS s FROM rf4 ORDER BY id'")
-			defer execSQLRequire(t, ctx, db, "DEALLOCATE PREPARE stn2")
+			defer testutils.RequireExec(t, ctx, db, "DEALLOCATE PREPARE stn2")
 			for _, tc := range []struct {
 				param string
 				fail  bool
@@ -407,7 +403,7 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 				{"0.75", false, []sql.NullInt64{{}, n(10)}},
 				{"1", false, []sql.NullInt64{{}, n(10)}},
 			} {
-				execSQLRequire(t, ctx, db, "SET @p = "+tc.param)
+				testutils.RequireExec(t, ctx, db, "SET @p = "+tc.param)
 				rows, err := db.QueryContext(ctx, "EXECUTE stn2 USING @p")
 				if tc.fail {
 					rejected(t, err)
@@ -419,9 +415,7 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 			// Parameter binding mode: the binary-protocol prepared statement
 			// rejects the negative value on the affected END orientation and
 			// recovers on the same handle with distinct positive results.
-			stmt, err := db.PrepareContext(ctx,
-				"SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND ? PRECEDING) AS s FROM rf4 ORDER BY id")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, db, "SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND ? PRECEDING) AS s FROM rf4 ORDER BY id")
 			defer stmt.Close()
 			negativeRows, err := stmt.QueryContext(ctx, -0.1)
 			if negativeRows != nil {

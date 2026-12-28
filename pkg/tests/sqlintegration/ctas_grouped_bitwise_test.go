@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,22 +30,18 @@ func TestGroupedBitwiseCTAS(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		const schema = "ctas_grouped_bitwise_29323"
-		_, err = db.ExecContext(ctx, "drop database if exists "+schema)
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, db, "drop database if exists "+schema)
 		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
 		for _, statement := range []string{
 			"create database " + schema,
 			"create table " + schema + ".src(g int, i int)",
 			"insert into " + schema + ".src values (1,15),(1,51),(2,null)",
 		} {
-			_, err := db.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, db, statement)
 		}
 		for _, tc := range []struct{ table, fn, first, second string }{
 			{"grouped_and", "bit_and", "3", "18446744073709551615"},
@@ -94,8 +91,7 @@ func TestGroupedBitwiseCTAS(t *testing.T) {
 			"create table " + schema + ".src_binary(g int, b binary(2), v varbinary(2))",
 			"insert into " + schema + ".src_binary values (1,x'0f0f',x'3333'),(1,x'3333',x'0f0f'),(2,null,null)",
 		} {
-			_, err := db.ExecContext(ctx, statement)
-			require.NoError(t, err, statement)
+			testutils.RequireExec(t, ctx, db, statement)
 		}
 		for _, tc := range []struct {
 			fn     string

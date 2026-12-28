@@ -55,7 +55,7 @@ func TestImplicitInsertValueColumnsIncludeVisibleGeneratedColumns(t *testing.T) 
 }
 
 func TestStripImplicitGeneratedColumnsPreservesOrderAndSourceAST(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	tableDef := &planpb.TableDef{
 		Name: "t",
 		Cols: []*planpb.ColDef{
@@ -75,8 +75,7 @@ func TestStripImplicitGeneratedColumnsPreservesOrderAndSourceAST(t *testing.T) {
 	require.Equal(t, []string{"a", "b"}, insertColumns)
 
 	builder := NewQueryBuilder(planpb.Query_INSERT, ctx, true, true)
-	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, "insert into t values (1, default, 2, default)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), "insert into t values (1, default, 2, default)")
 	defer stmt.Free()
 	insert := stmt.(*tree.Insert)
 	originalSelect := insert.Rows.Select
@@ -90,8 +89,7 @@ func TestStripImplicitGeneratedColumnsPreservesOrderAndSourceAST(t *testing.T) {
 	require.Len(t, originalValues.Rows[0], 4)
 	require.Len(t, rowsForInsert.Select.(*tree.ValuesClause).Rows[0], 2)
 
-	badStmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, "insert into t values (1, 10, 2, 20)", 1)
-	require.NoError(t, err)
+	badStmt := mustParseStmt(t, ctx.GetContext(), "insert into t values (1, 10, 2, 20)")
 	defer badStmt.Free()
 	badInsert := badStmt.(*tree.Insert)
 	_, _, err = builder.stripGeneratedDefaultCols(columns, badInsert.Rows, tableDef)
@@ -177,7 +175,7 @@ func TestImplicitInsertValuesWithGeneratedColumns(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, true)
 			stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -234,9 +232,8 @@ func TestPreparedGeneratedInsertDoesNotMutateRetainedAST(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-			stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			ctx := newTestCompiler(t, true)
+			stmt := mustParseStmt(t, ctx.GetContext(), tc.sql)
 			defer stmt.Free()
 
 			var originalRows *tree.Select

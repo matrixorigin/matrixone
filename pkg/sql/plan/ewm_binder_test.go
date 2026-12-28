@@ -33,7 +33,7 @@ import (
 func TestEwmBinderRejections(t *testing.T) {
 	run := func(sql string) error {
 		_, err := runOneStmt(
-			NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+			newTestOptimizer(t), t, sql)
 		return err
 	}
 	cases := []struct {
@@ -167,9 +167,7 @@ func TestEwmBinderAcceptances(t *testing.T) {
 		"select ewmmean(n_nationkey, 1) over (order by n_nationkey) from nation",
 	} {
 		t.Run("", func(t *testing.T) {
-			logicPlan, err := runOneStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, sql)
 			require.NotEmpty(t, logicPlan.GetQuery().Nodes)
 		})
 	}
@@ -214,7 +212,7 @@ func TestEwmBinderMarkerDecayDefersEventTimeShape(t *testing.T) {
 	} {
 		t.Run("", func(t *testing.T) {
 			plan, err := runOnePreparedStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+				newTestOptimizer(t), t, sql)
 			require.NoError(t, err,
 				"an unresolved decay marker must keep the row-mode ORDER BY latitude at bind")
 			require.NotEmpty(t, plan.GetQuery().Nodes)
@@ -239,7 +237,7 @@ func TestEwmBinderMarkerDecayDefersEventTimeShape(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := runOneStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+				newTestOptimizer(t), t, tc.sql)
 			require.Error(t, err)
 			require.Contains(t, strings.ToLower(err.Error()), strings.ToLower(tc.want))
 		})
@@ -287,7 +285,7 @@ func TestEwmPreparedNestedConditionalDecay(t *testing.T) {
 	for _, sql := range accepts {
 		t.Run("", func(t *testing.T) {
 			logicPlan, err := runOnePreparedStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+				newTestOptimizer(t), t, sql)
 			require.NoError(t, err,
 				"a row-independent conditional decay must prepare like a bare marker")
 			require.NotEmpty(t, logicPlan.GetQuery().Nodes)
@@ -296,7 +294,7 @@ func TestEwmPreparedNestedConditionalDecay(t *testing.T) {
 	// the conditional decay is execution-dependent: the prepared cache must
 	// rebuild the configuration at every EXECUTE (§9), exactly like a bare
 	// decay marker.
-	flagged, err := runOnePreparedStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+	flagged, err := runOnePreparedStmt(newTestOptimizer(t), t,
 		"select ewmmean(n_nationkey, ifnull(?, 0.5), false) over (order by n_nationkey) from nation")
 	require.NoError(t, err)
 	require.True(t, PreparedPlanHasEwmParams(flagged),
@@ -309,7 +307,7 @@ func TestEwmPreparedNestedConditionalDecay(t *testing.T) {
 	preparedControl := func(sql string) func(t *testing.T) {
 		return func(t *testing.T) {
 			logicPlan, err := runOnePreparedStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+				newTestOptimizer(t), t, sql)
 			require.NoError(t, err)
 			require.NotEmpty(t, logicPlan.GetQuery().Nodes)
 		}
@@ -347,7 +345,7 @@ func TestEwmPreparedNestedConditionalDecay(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var err error
-			opt := NewMockOptimizer(true, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			if tc.prepared {
 				_, err = runOnePreparedStmt(opt, t, tc.sql)
 			} else {
@@ -408,8 +406,7 @@ func TestEwmStringDecayRejectsCheckLevel(t *testing.T) {
 // boundEwmWindowFn binds one statement and returns the window function
 // expressions of its window nodes, exactly as the framework stored them.
 func boundEwmWindowFn(t testing.TB, sql string) []*planpb.Function {
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, sql)
 	var fns []*planpb.Function
 	for _, node := range logicPlan.GetQuery().Nodes {
 		for _, w := range node.WinSpecList {
@@ -502,9 +499,7 @@ func TestEwmWindowOutputsRemainNullable(t *testing.T) {
 		"select ewmcorr(1e0, 1e0, 1) over (order by n_nationkey) from nation",
 	} {
 		t.Run("", func(t *testing.T) {
-			logicPlan, err := runOneStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, sql)
 			seen := 0
 			for _, node := range logicPlan.GetQuery().Nodes {
 				if len(node.WinSpecList) == 0 {
@@ -579,16 +574,13 @@ func TestEwmConstantExpressionConfigs(t *testing.T) {
 	} {
 		t.Run("", func(t *testing.T) {
 			logicPlan, err := runOneStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+				newTestOptimizer(t), t, sql)
 			require.NoError(t, err,
 				"a constant expression is input-row independent and binds like its literal equivalent")
 			require.NotEmpty(t, logicPlan.GetQuery().Nodes)
 		})
 	}
-	rejections := []struct {
-		name string
-		sql  string
-	}{
+	rejections := []namedSQL{
 		{"column-dependent case policy",
 			"select ewmmean(n_nationkey, 0.5, case when n_regionkey > 0 then true else false end) over (order by n_nationkey) from nation"},
 		{"column-dependent case decay",
@@ -601,7 +593,7 @@ func TestEwmConstantExpressionConfigs(t *testing.T) {
 	for _, tc := range rejections {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := runOneStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
+				newTestOptimizer(t), t, tc.sql)
 			require.Error(t, err)
 			require.Contains(t, strings.ToLower(err.Error()),
 				strings.ToLower("ewm statistics require constant decay and policy arguments"))
@@ -639,7 +631,7 @@ func TestEwmMarkerDecayBindsDecimal256HalfLife(t *testing.T) {
 	} {
 		t.Run("", func(t *testing.T) {
 			p, err := runOnePreparedStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
+				newTestOptimizer(t), t, sql)
 			require.NoError(t, err,
 				"a DECIMAL256 half-life behind a decay marker binds the complete tag form at PREPARE")
 			require.NotEmpty(t, p.GetQuery().Nodes)
@@ -694,8 +686,7 @@ func TestEwmMarkerDecayBindsDecimal256HalfLife(t *testing.T) {
 // a deterministic constant expression stay cacheable.
 func TestEwmRealTimeConfigClassifiesExecutionDependent(t *testing.T) {
 	bindPlan := func(sql string) *planpb.Plan {
-		logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, sql)
 		return logicPlan
 	}
 

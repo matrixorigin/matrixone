@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,13 +30,11 @@ import (
 func TestExistsBelowRangeScalar(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx := context.Background()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
-		execSQLRequire(t, ctx, db, "create database exists_range_scalar_it")
+		testutils.RequireExec(t, ctx, db, "create database exists_range_scalar_it")
 		defer cleanupSQLIntegration(t, cn, "drop database if exists exists_range_scalar_it")
 		for _, statement := range []string{
 			"use exists_range_scalar_it",
@@ -48,7 +47,7 @@ func TestExistsBelowRangeScalar(t *testing.T) {
 			"insert into i values(1,5),(2,3),(2,3),(null,9)",
 			"insert into i select result+9, 1 from generate_series(1,40) g",
 		} {
-			execSQLRequire(t, ctx, db, statement)
+			testutils.RequireExec(t, ctx, db, statement)
 		}
 		read := func(query string) string {
 			rows, err := db.QueryContext(ctx, query)

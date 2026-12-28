@@ -60,8 +60,7 @@ func TestDMLReturningPlansUseDedicatedStep(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, test.sql)
 			query := logicPlan.GetQuery()
 			require.True(t, query.HasReturning)
 			require.GreaterOrEqual(t, query.ReturningStep, int32(0))
@@ -105,18 +104,13 @@ func TestDMLReturningRejectsPythonUdf(t *testing.T) {
 	require.NoError(t, err)
 	defer stmts[0].Free()
 
-	ctx := &returningPythonUdfCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &returningPythonUdfCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	_, err = BuildPlan(ctx, stmts[0], false, nil)
 	require.ErrorContains(t, err, "DML RETURNING does not support external UDF in RETURNING expression")
 }
 
 func TestDeleteReturningSinkScanPositionsSurvivePruning(t *testing.T) {
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"delete from nation where n_nationkey = 1 returning n_regionkey",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "delete from nation where n_nationkey = 1 returning n_regionkey")
 	query := logicPlan.GetQuery()
 	require.True(t, query.HasReturning)
 
@@ -164,7 +158,7 @@ func TestRecordReturningIrregularMaintenance(t *testing.T) {
 		Name2ColIndex: map[string]int32{"id": 0},
 		Pkey:          &planpb.PrimaryKeyDef{PkeyColName: "id"},
 	}
-	builder := NewQueryBuilder(planpb.Query_DELETE, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_DELETE, newTestCompiler(t, true), false, true)
 	builder.returningSourceStep = 7
 
 	require.NoError(t, builder.recordReturningIrregularMaintenance(nil, tableDef, objRef, 3, false))
@@ -192,8 +186,7 @@ func TestDMLReturningAcceptsResolvedCastPolicy(t *testing.T) {
 		"update nation set n_name = 'x' returning cast(cast('2024-02-29 23:59:59.500000' as datetime(6)) as signed)",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
-			require.NoError(t, err)
+			mustPlanSQL(t, sql)
 		})
 	}
 }
@@ -232,7 +225,7 @@ func TestDMLReturningRejectsV1NonGoals(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.feature, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, test.sql)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "DML RETURNING does not support "+test.feature)
 		})
@@ -253,25 +246,23 @@ func TestDMLReturningForeignKeyRoutesFailClosed(t *testing.T) {
 	}
 
 	t.Run("child insert remains on modern path", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		prepareEmpDept(t, mock)
-		logicPlan, err := runOneStmt(mock, t, "insert into emp(empno, ename, deptno) values (1, 'e', 2) returning empno, deptno")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "insert into emp(empno, ename, deptno) values (1, 'e', 2) returning empno, deptno")
 		require.True(t, logicPlan.GetQuery().HasReturning)
 		require.Equal(t, 1, countUpdateFkPlanNodes(logicPlan.GetQuery(), planpb.Node_MULTI_UPDATE))
 	})
 
 	t.Run("referenced parent update uses modern path", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		prepareEmpDept(t, mock)
-		logicPlan, err := runOneStmt(mock, t, "update dept set deptno = 2 returning deptno")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "update dept set deptno = 2 returning deptno")
 		require.True(t, logicPlan.GetQuery().HasReturning)
 		require.True(t, logicPlan.GetQuery().HasForeignKeyAction)
 	})
 
 	t.Run("referenced parent delete rejects legacy path", func(t *testing.T) {
-		mock := NewMockOptimizer(true, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		prepareEmpDept(t, mock)
 		_, err := runOneStmt(mock, t, "delete from dept where deptno = 1 returning deptno")
 		require.ErrorContains(t, err, "DML RETURNING does not support legacy DELETE path")

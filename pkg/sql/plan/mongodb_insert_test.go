@@ -26,7 +26,7 @@ import (
 )
 
 func TestMongoDBInsertSelectPrimaryKeyUsesShuffleDedup(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mapping := mongodb.TableMapping{
 		Connection: "mongodb_ci", Database: "mongodb_source", Collection: "nation",
 		SchemaMode: mongodb.SchemaExplicit, Conversion: mongodb.ConversionStrict, MaxParallelism: 1,
@@ -50,9 +50,7 @@ func TestMongoDBInsertSelectPrimaryKeyUsesShuffleDedup(t *testing.T) {
 		},
 	}
 
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into tpch.nation select n_nationkey,n_name,n_regionkey,n_comment from tpch.mongo_nation where n_nationkey=1")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "insert into tpch.nation select n_nationkey,n_name,n_regionkey,n_comment from tpch.mongo_nation where n_nationkey=1")
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 	require.Len(t, query.Steps, 1)

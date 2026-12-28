@@ -67,6 +67,15 @@ queue_rules:
       trailers:
         - approved-by
 pull_request_rules:
+  - name: Wake ALL CI for an approved external revision
+    conditions:
+      - base=main
+      - "check-pending = @github-actions/External CI request"
+    actions:
+      label:
+        toggle:
+          - ci:run-approved
+
   - name: Automatic queue on approval for main
     conditions:
       - "#changes-requested-reviews-by<=0"

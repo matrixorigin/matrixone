@@ -118,6 +118,8 @@ all: init usearch xxhash jemalloc pbitmap onnxruntime tinycc
 # The prerequisites that make Make rebuild a library, for its rule and the check.
 USEARCH_DEPS=$(USEARCH_TAR) usearch-l2.patch install/include/fp16.h install/include/stringzilla/stringzilla.h
 TINYCC_DEPS=$(TINYCC_TAR) tinycc-xcall.patch
+# A change to the bundled metric implementation also invalidates the library.
+USEARCH_DEPS+=$(USEARCH_TAR) usearch-integer.patch
 # $(call requested,names): not empty if this run was asked for one of the names.
 requested=$(filter all check-tools $(1),$(or $(MAKECMDGOALS),all))
 check-tools:
@@ -217,6 +219,10 @@ install/include/usearch.h: $(USEARCH_DEPS) | init
 	elif $(CC) -march=armv8-a -E - < /dev/null > /dev/null 2>&1; then \
 		sed -i -e "s/march=native/march=armv8-a/g" $(USEARCH_DIR)/CMakeLists.txt; \
 	fi
+# Keep integer dot products exact through 65535 dimensions (255^2 * 65535
+# fits uint32). Rank byte inner products with 32-bit integer keys.
+# The original C distance ABI stays float.
+	patch -d $(USEARCH_DIR) -p1 < usearch-integer.patch
 	(cd $(USEARCH_DIR) && cmake -B build $(USEARCH_CMAKE_FLAG) && cmake --build build --config Release)
 ifeq ($(UNAME_S),darwin)
 	cp $(USEARCH_DIR)/build/*.dylib install/lib

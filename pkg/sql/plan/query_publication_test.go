@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -324,7 +325,7 @@ func TestQueryPublicationShortStringComparisons(t *testing.T) {
 		{"rune", 1},
 	} {
 		t.Run(storage.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			mock := NewMockCompilerContext(false, proc)
 			fallback := NewMockCompilerContext(false, proc)
 			mock.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (any, error) {
@@ -333,13 +334,9 @@ func TestQueryPublicationShortStringComparisons(t *testing.T) {
 				}
 				return fallback.ResolveVariable(name, isSystem, isGlobal)
 			}
-			ddl, err := mysql.ParseOne(t.Context(), `create table short_src (
+			built := mustPlanWithContext(t, t.Context(), mock, `create table short_src (
 				id int primary key, c1 char(1), c3 char(3), c5 char(5), v1 varchar(1), v2 varchar(2), s varchar(10),
-				e enum('a','b'), e_ci enum('a','b') collate utf8mb4_general_ci)`, 1)
-			require.NoError(t, err)
-			defer ddl.Free()
-			built, err := BuildPlan(mock, ddl, false, nil)
-			require.NoError(t, err)
+				e enum('a','b'), e_ci enum('a','b') collate utf8mb4_general_ci)`)
 			table := built.GetDdl().GetCreateTable().GetTableDef()
 			table.TblId, table.DbId, table.TableType = 222, 123, catalog.SystemOrdinaryRel
 			mock.tables[table.Name] = table
@@ -371,8 +368,7 @@ func TestQueryPublicationShortStringComparisons(t *testing.T) {
 				{"e_ci = c5", true},
 			} {
 				t.Run(tc.predicate, func(t *testing.T) {
-					query, err := mysql.ParseOne(t.Context(), "select id from short_src where "+tc.predicate, 1)
-					require.NoError(t, err)
+					query := mustParseStmt(t, t.Context(), "select id from short_src where "+tc.predicate)
 					defer query.Free()
 					def, err := BuildQueryPublicationDefinition(ctx, query.(*tree.Select), meta, 1, "", 4)
 					if tc.stable {
@@ -906,8 +902,7 @@ func TestQueryPublicationApproxCountKeepsSourceScan(t *testing.T) {
 			NodeType: planpb.Node_TABLE_SCAN, ObjRef: ctx.objects[table.Name], TableDef: table,
 			QueryPublicationRef: ref,
 		}
-		call, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "approx_count", []*Expr{MakePlan2Int64ConstExprWithType(1)})
-		require.NoError(t, err)
+		call := mustBindFunction(t, ctx.GetContext(), "approx_count", []*Expr{MakePlan2Int64ConstExprWithType(1)})
 		aggregate := &planpb.Node{NodeType: planpb.Node_AGG, Children: []int32{0}, AggList: []*Expr{call}}
 		builder.appendNode(source, nil)
 		root := builder.appendNode(aggregate, nil)
@@ -1018,7 +1013,7 @@ func TestShowCreatePublicationAlwaysRefreshesPreparedPlan(t *testing.T) {
 		{name: "initially query", sql: "CREATE PUBLICATION export DATABASE sales QUERY (SELECT id FROM orders) ACCOUNT reader"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			const catalogTableID = 990021
 			mock.ctxt.objects[catalog.MO_PUBS] = &ObjectRef{
 				Obj: catalogTableID, SchemaName: catalog.MO_CATALOG, ObjName: catalog.MO_PUBS,
@@ -1035,8 +1030,7 @@ func TestShowCreatePublicationAlwaysRefreshesPreparedPlan(t *testing.T) {
 			}
 			mock.ctxt.id2name[catalogTableID] = catalog.MO_PUBS
 			ctx := showCreatePublicationTestContext{MockCompilerContext: &mock.ctxt, createSQL: tc.sql}
-			stmt, err := mysql.ParseOne(ctx.GetContext(), "show create publication export", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), "show create publication export")
 			defer stmt.Free()
 			built, err := BuildPlan(ctx, stmt, true, nil)
 			require.NoError(t, err)
@@ -1048,7 +1042,7 @@ func TestShowCreatePublicationAlwaysRefreshesPreparedPlan(t *testing.T) {
 }
 
 func TestShowQueryPublicationCountsUseExportedSchema(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	def := pubsub.QueryPublicationDefinition{
 		Version: pubsub.QueryPublicationVersion, ID: "a678a3c6-ae3a-4830-8841-c1fa95c33dc1", SQL: "select id, name from t",
 		Sources: []pubsub.QueryPublicationSource{{
@@ -1075,8 +1069,7 @@ func TestShowQueryPublicationCountsUseExportedSchema(t *testing.T) {
 		{"show column_number from logical_sub.export", "Number of columns in export"},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), tc.sql)
 			defer stmt.Free()
 			built, err := BuildPlan(ctx, stmt, true, nil)
 			require.NoError(t, err)
@@ -1087,8 +1080,7 @@ func TestShowQueryPublicationCountsUseExportedSchema(t *testing.T) {
 			require.Equal(t, int32(types.T_int64), columns[0].Typ.Id)
 		})
 	}
-	stmt, err := mysql.ParseOne(ctx.GetContext(), "show column_number from logical_sub.t", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), "show column_number from logical_sub.t")
 	defer stmt.Free()
 	_, err = BuildPlan(ctx, stmt, false, nil)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)

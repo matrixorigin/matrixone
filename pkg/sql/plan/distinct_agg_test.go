@@ -586,7 +586,7 @@ func TestRequiresSingleStageDistinctAggReadsTraits(t *testing.T) {
 // COUNT aggregates beside one DISTINCT aggregate are carried by the groups that
 // deduplicate its argument. Any other sibling keeps the DISTINCT executor.
 func TestOptimizeDistinctWithSiblingCountsSQL(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name, sql string
 		// groups and counts describe the deduplicating aggregate.
@@ -606,8 +606,7 @@ func TestOptimizeDistinctWithSiblingCountsSQL(t *testing.T) {
 		{"no distinct", `select count(*), count(l_comment) from lineitem`, 0, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			query := p.GetQuery()
 			distinct, aggregates := false, 0
 			for _, node := range reachableNodes(query) {
@@ -787,8 +786,7 @@ func TestOptimizeDistinctWithSiblingCountsUnderApply(t *testing.T) {
 		`select r2.result from ` + counts + ` cross apply generate_series(1, s.n) r1 cross apply generate_series(s.m, r1.result) r2`,
 		`select s.n, count(*) from ` + counts + ` cross apply generate_series(1, s.n) r where s.m > 2 group by s.n`,
 	} {
-		p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
-		require.NoError(t, err, sql)
+		p := mustPlanSQL(t, sql)
 		sums := 0
 		for _, node := range reachableNodes(p.GetQuery()) {
 			for _, agg := range node.AggList {

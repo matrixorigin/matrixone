@@ -48,12 +48,8 @@ func makeAffineSumFromBaseForTest(
 	shift int64,
 ) *planpb.Expr {
 	t.Helper()
-	add, err := BindFuncExprImplByPlanExpr(
-		builder.GetContext(), "+", []*planpb.Expr{DeepCopyExpr(base), makePlan2Int64ConstExprWithType(shift)})
-	require.NoError(t, err)
-	aggregate, err := BindFuncExprImplByPlanExpr(
-		builder.GetContext(), "sum", []*planpb.Expr{add})
-	require.NoError(t, err)
+	add := mustBindFunction(t, builder.GetContext(), "+", []*planpb.Expr{DeepCopyExpr(base), makePlan2Int64ConstExprWithType(shift)})
+	aggregate := mustBindFunction(t, builder.GetContext(), "sum", []*planpb.Expr{add})
 	return aggregate
 }
 
@@ -63,9 +59,7 @@ func makeSumFromBaseForTest(
 	base *planpb.Expr,
 ) *planpb.Expr {
 	t.Helper()
-	aggregate, err := BindFuncExprImplByPlanExpr(
-		builder.GetContext(), "sum", []*planpb.Expr{DeepCopyExpr(base)})
-	require.NoError(t, err)
+	aggregate := mustBindFunction(t, builder.GetContext(), "sum", []*planpb.Expr{DeepCopyExpr(base)})
 	return aggregate
 }
 
@@ -92,7 +86,7 @@ func unwrapAffineResultCast(expr *planpb.Expr) *planpb.Expr {
 
 func TestRewriteAffineSumFamilies(t *testing.T) {
 	builder := NewQueryBuilder(
-		planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+		planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 
 	t.Run("compact and rewrite every direct consumer", func(t *testing.T) {
 		aggregates := []*planpb.Expr{
@@ -157,9 +151,7 @@ func TestRewriteAffineSumFamilies(t *testing.T) {
 		cast, err := appendCastBeforeExpr(
 			builder.GetContext(), source, planpb.Type{Id: int32(types.T_int64)})
 		require.NoError(t, err)
-		base, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(), "*", []*planpb.Expr{cast, makePlan2Int64ConstExprWithType(2)})
-		require.NoError(t, err)
+		base := mustBindFunction(t, builder.GetContext(), "*", []*planpb.Expr{cast, makePlan2Int64ConstExprWithType(2)})
 		ctx := affineTestContext([]*planpb.Expr{
 			makeAffineSumFromBaseForTest(t, builder, base, 1),
 			makeAffineSumFromBaseForTest(t, builder, base, 2),
@@ -219,11 +211,9 @@ func TestRewriteAffineSumFamilies(t *testing.T) {
 		base, err := appendCastBeforeExpr(
 			builder.GetContext(), source, planpb.Type{Id: int32(types.T_int64)})
 		require.NoError(t, err)
-		minusOne, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(), "-", []*planpb.Expr{
-				DeepCopyExpr(base), makePlan2Int64ConstExprWithType(1),
-			})
-		require.NoError(t, err)
+		minusOne := mustBindFunction(t, builder.GetContext(), "-", []*planpb.Expr{
+			DeepCopyExpr(base), makePlan2Int64ConstExprWithType(1),
+		})
 		minusOneSum := makeSumFromBaseForTest(t, builder, minusOne)
 		ctx := affineTestContext([]*planpb.Expr{
 			minusOneSum,
@@ -482,7 +472,7 @@ func TestCheckedAffineInt64Arithmetic(t *testing.T) {
 
 func TestExactAffineIntegerRangeProof(t *testing.T) {
 	builder := NewQueryBuilder(
-		planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+		planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 
 	literalTests := []struct {
 		name string
@@ -545,9 +535,7 @@ func TestExactAffineIntegerRangeProof(t *testing.T) {
 			{name: "unary_minus", want: affineIntegerRange{min: -math.MaxInt16, max: -math.MinInt16}},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				expr, err := BindFuncExprImplByPlanExpr(
-					builder.GetContext(), test.name, []*planpb.Expr{DeepCopyExpr(widened)})
-				require.NoError(t, err)
+				expr := mustBindFunction(t, builder.GetContext(), test.name, []*planpb.Expr{DeepCopyExpr(widened)})
 				got, ok := exactAffineIntegerRange(builder.GetContext(), expr)
 				require.True(t, ok)
 				require.Equal(t, test.want, got)
@@ -556,11 +544,9 @@ func TestExactAffineIntegerRangeProof(t *testing.T) {
 	})
 
 	t.Run("unary minus rejects the full int64 domain", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(), "unary_minus", []*planpb.Expr{
-				GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 7, 0),
-			})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, builder.GetContext(), "unary_minus", []*planpb.Expr{
+			GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 7, 0),
+		})
 		_, ok := exactAffineIntegerRange(builder.GetContext(), expr)
 		require.False(t, ok)
 	})
@@ -616,7 +602,7 @@ func TestCombineAffineIntegerRanges(t *testing.T) {
 
 func TestRewriteAffineSumFamiliesMaximumSafeDomain(t *testing.T) {
 	builder := NewQueryBuilder(
-		planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+		planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	maxShift := maxExactAffineSumInput - int64(math.MaxUint32)
 	ctx := affineTestContext([]*planpb.Expr{
 		makeAffineSumForTest(t, builder, types.T_uint32, 0, maxShift-2),
@@ -657,7 +643,7 @@ func TestRewriteAffineSumFamiliesMaximumSafeDomain(t *testing.T) {
 
 func TestRewriteAffineSumFamiliesIsAtomic(t *testing.T) {
 	builder := NewQueryBuilder(
-		planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+		planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	aggregates := []*planpb.Expr{
 		makeAffineSumForTest(t, builder, types.T_uint16, 0, 1),
 		makeAffineSumForTest(t, builder, types.T_uint16, 0, 2),
@@ -720,7 +706,7 @@ func TestRewriteAffineSumFamiliesIsAtomic(t *testing.T) {
 
 func TestRewriteAffineSumFamiliesNestedConsumers(t *testing.T) {
 	builder := NewQueryBuilder(
-		planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+		planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	aggregates := []*planpb.Expr{
 		makeAffineSumForTest(t, builder, types.T_uint16, 0, 1),
 		makeAffineSumForTest(t, builder, types.T_uint16, 0, 2),
@@ -734,9 +720,7 @@ func TestRewriteAffineSumFamiliesNestedConsumers(t *testing.T) {
 		{
 			name: "function",
 			wrap: func(ref *planpb.Expr) *planpb.Expr {
-				wrapped, err := BindFuncExprImplByPlanExpr(
-					builder.GetContext(), "+", []*planpb.Expr{ref, makePlan2Int64ConstExprWithType(0)})
-				require.NoError(t, err)
+				wrapped := mustBindFunction(t, builder.GetContext(), "+", []*planpb.Expr{ref, makePlan2Int64ConstExprWithType(0)})
 				return wrapped
 			},
 		},
@@ -825,8 +809,7 @@ func TestRewriteAffineSumFamiliesNestedConsumers(t *testing.T) {
 func TestAffineSumFamilyPlanShape(t *testing.T) {
 	physicalAggregateCount := func(t *testing.T, sql string) int {
 		t.Helper()
-		logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, sql)
 		query := logicPlan.GetQuery()
 		require.NotNil(t, query)
 		for _, node := range query.Nodes {
@@ -848,10 +831,7 @@ func TestAffineSumFamilyPlanShape(t *testing.T) {
 		require.Equal(t, 3, physicalAggregateCount(t, sql.String()))
 	})
 
-	tests := []struct {
-		name string
-		sql  string
-	}{
+	tests := []namedSQL{
 		{
 			name: "every aggregate consumer",
 			sql: "select sum(attr_seqnum + 1), sum(attr_seqnum + 2), " +
@@ -910,12 +890,10 @@ func TestAffineSumFamilyPlanShape(t *testing.T) {
 	})
 
 	t.Run("time-window and fill consumers", func(t *testing.T) {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mockTimeWindowScaleTable(t, mock, types.T_datetime.ToType())
-		logicPlan, err := runOneStmt(mock, t,
-			"select _wstart, sum(v + 1), sum(v + 2), sum(v + 3) "+
-				"from tw_scale interval(ts, 10, minute) sliding(5, minute) fill(linear)")
-		require.NoError(t, err)
+		logicPlan := mustPlan(t, mock, "select _wstart, sum(v + 1), sum(v + 2), sum(v + 3) "+
+			"from tw_scale interval(ts, 10, minute) sliding(5, minute) fill(linear)")
 
 		var aggregateNode, timeWindowNode, fillNode *planpb.Node
 		for _, node := range logicPlan.GetQuery().Nodes {

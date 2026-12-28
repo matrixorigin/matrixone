@@ -33,7 +33,6 @@ import (
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex/usearchex"
 	usearch "github.com/unum-cloud/usearch/golang"
 )
 
@@ -150,6 +149,23 @@ func (s *HnswSearch[T]) Search(sqlproc *sqlexec.SqlProcess, anyquery any, rt vec
 	return s.searchOnce(sqlproc, query, indexCounts, limit, rt.Membership, exact, rt.OrigFuncName)
 }
 
+// Both dot and USearch's 1-dot must fit exactly in a float32 integer.
+// The largest positive term is 255*255 or (-128)*(-128). The largest
+// negative magnitude is only 128*127, so 1-dot also fits at the signed
+// cutoff. Native byte IP ranking is integral regardless of output width.
+func needsWideIPOutput[T types.ArrayElement](q []T, cfg usearch.IndexConfig) bool {
+	if cfg.Metric != usearch.InnerProduct {
+		return false
+	}
+	switch any(q).(type) {
+	case []int8:
+		return cfg.Quantization == usearch.I8 && len(q) > (1<<24)/(128*128)
+	case []uint8:
+		return cfg.Quantization == usearch.U8 && len(q) > (1<<24)/(255*255)
+	}
+	return false
+}
+
 // searchOnce searches every sub-index for its nearest limit keys that membership holds
 // (every key when membership is nil) and returns the global best limit, nearest first.
 func (s *HnswSearch[T]) searchOnce(
@@ -174,6 +190,7 @@ func (s *HnswSearch[T]) searchOnce(
 		hlimit = uint(math.MaxInt)
 	}
 	heap := vectorindex.NewSearchResultSafeHeap(int(hlimit))
+	wideIP := needsWideIPOutput(query, s.Idxcfg.Usearch)
 
 	nthread := int(vectorindex.GetConcurrency(0))
 	if nthread > len(s.Indexes) {
@@ -190,13 +207,13 @@ func (s *HnswSearch[T]) searchOnce(
 					return ctx.Err()
 				}
 
-				keys, distances, err2 := subindex[j].SearchWithMembership(query, indexLimits[start+j], membership, exact)
+				keys, scores, err2 := subindex[j].searchShard(query, indexLimits[start+j], membership, exact, wideIP)
 				if err2 != nil {
 					return err2
 				}
 
-				if err := subindex[j].mergeCandidates(ctx, heap, query, keys, distances); err != nil {
-					return err
+				for k := range keys {
+					heap.Push(&vectorindex.SearchResult{Id: int64(keys[k]), Distance: scores.at(k)})
 				}
 			}
 			return
@@ -211,7 +228,6 @@ func (s *HnswSearch[T]) searchOnce(
 	n := heap.Len()
 	reskeys := make([]int64, n)
 	resdistances := make([]float64, n)
-	origMetric := metric.DistFuncNameToMetricType[origFuncName]
 	for i := n - 1; i >= 0; i-- {
 		srif := heap.Pop()
 		sr, ok := srif.(*vectorindex.SearchResult)
@@ -219,15 +235,11 @@ func (s *HnswSearch[T]) searchOnce(
 			return nil, nil, moerr.NewInternalError(sqlproc.GetContext(), "heap return key is not int64")
 		}
 		reskeys[i] = sr.Id
-		switch {
-		case s.Idxcfg.Usearch.Metric == usearch.InnerProduct:
-			// Already in negative-dot units for the merge.
-			resdistances[i] = metric.RoundDistanceToElemDomain(sr.Distance)
-		case s.Idxcfg.Usearch.Metric == usearch.L2sq && origMetric == metric.Metric_L2sqDistance:
-			// Like scalar l2_distance_sq, preserve a recovered float64 square.
-			resdistances[i] = sr.Distance
-		default:
-			resdistances[i] = metric.DistanceTransformHnsw(sr.Distance, origMetric, s.Idxcfg.Usearch.Metric)
+		if wideIP {
+			// Match scalar inner_product (-dot) without the float vector round trip.
+			resdistances[i] = sr.Distance - 1
+		} else {
+			resdistances[i] = metric.DistanceTransformHnsw(sr.Distance, metric.DistFuncNameToMetricType[origFuncName], s.Idxcfg.Usearch.Metric)
 		}
 	}
 
@@ -241,72 +253,6 @@ func (s *HnswSearch[T]) searchOnce(
 	}
 
 	return reskeys, resdistances, nil
-}
-
-// mergeCandidates repairs scores before the bounded heap can discard a better
-// candidate from another shard. Read the indexed vector, never the potentially
-// newer source row (#30987). Scratch belongs to this search of this model.
-func (idx *HnswModel[T]) mergeCandidates(ctx context.Context, heap *vectorindex.SearchResultSafeHeap, query []T, keys []usearch.Key, distances []float32) error {
-	cfg := idx.Index.GetConfig()
-	// Integer dot products cannot lose a fractional part at the offset.
-	// Reading I8 back as float32 scales by 1/127 and can turn zero into noise.
-	floatIP := cfg.Metric == usearch.InnerProduct && (cfg.Quantization == usearch.F16 ||
-		cfg.Quantization == usearch.BF16 || cfg.Quantization == usearch.F32 || cfg.Quantization == usearch.F64)
-	var q32, v32 []float32
-	var v64 []float64
-	for i, key := range keys {
-		d := float64(distances[i])
-		if cfg.Metric == usearch.InnerProduct {
-			// Move the entire shard to -dot units. Adding 1 back to a
-			// recovered dot could cancel it again, even in float64.
-			d -= 1
-		}
-		// A float32 1-dot can round to 1 (#36287). A float64 L2 square
-		// can become subnormal or zero before the square root (#36288).
-		if (floatIP && d == 0) ||
-			(cfg.Metric == usearch.L2sq && cfg.Quantization == usearch.F64 && d < 0x1p-126) {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			var err error
-			if cfg.Quantization == usearch.F64 {
-				q64, ok := any(query).([]float64)
-				if !ok {
-					return moerr.NewInternalErrorNoCtx("hnsw float64 index requires a float64 query")
-				}
-				if v64 == nil {
-					v64 = make([]float64, len(query))
-				}
-				if err := usearchex.GetVector(idx.Index, key, v64); err != nil {
-					return err
-				}
-				if cfg.Metric == usearch.InnerProduct {
-					d, err = metric.InnerProduct(q64, v64)
-				} else {
-					d, err = metric.L2DistanceSq(q64, v64)
-				}
-			} else {
-				if v32 == nil {
-					q32 = storedFloat32(query, cfg.Quantization)
-					v32 = make([]float32, len(query))
-				}
-				if err := usearchex.GetVector(idx.Index, key, v32); err != nil {
-					return err
-				}
-				var ip float32
-				ip, err = metric.InnerProduct(q32, v32)
-				d = float64(ip)
-			}
-			if err != nil {
-				return err
-			}
-			if _, err := metric.CheckFiniteDist(d, "vector index search"); err != nil {
-				return err
-			}
-		}
-		heap.Push(&vectorindex.SearchResult{Id: int64(key), Distance: d})
-	}
-	return nil
 }
 
 // boundedHnswSearchLimits prevents a very large LIMIT from being multiplied by

@@ -32,7 +32,7 @@ import (
 
 func newTextReservationFixture(t *testing.T, typ types.Type, values [][]byte) (*process.Process, *vector.Vector, vector.FunctionResultWrapper) {
 	t.Helper()
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())

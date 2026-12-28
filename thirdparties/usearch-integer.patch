@@ -1,0 +1,424 @@
+--- a/include/usearch/index_plugins.hpp
++++ b/include/usearch/index_plugins.hpp
+@@ -2259,3 +2259,4 @@
+  */
+-template <typename scalar_at = float, typename result_at = scalar_at> struct metric_ip_gt {
++template <typename scalar_at = float, typename result_at = scalar_at, typename accumulator_at = result_at>
++struct metric_ip_gt {
+     using scalar_t = scalar_at;
+@@ -2264,3 +2265,7 @@
+     inline result_t operator()(scalar_t const* a, scalar_t const* b, std::size_t dim) const noexcept {
+-        result_t ab{};
++        return 1 - result_t(dot(a, b, dim));
++    }
++
++    static inline accumulator_at dot(scalar_t const* a, scalar_t const* b, std::size_t dim) noexcept {
++        accumulator_at ab{};
+ #if USEARCH_USE_OPENMP
+@@ -2273,4 +2278,4 @@
+         for (std::size_t i = 0; i != dim; ++i)
+-            ab += result_t(a[i]) * result_t(b[i]);
+-        return 1 - ab;
++            ab += accumulator_at(a[i]) * accumulator_at(b[i]);
++        return ab;
+     }
+@@ -2597,3 +2602,3 @@
+     using scalar_t = i8_t;
+-    using result_t = f32_t;
++    using result_t = f64_t;
+
+@@ -2616,3 +2621,3 @@
+         // Same tail as `nk_angular_i8_serial`: a zero dot product is orthogonal, not identical.
+-        if (a2 == 0 && b2 == 0)
++        if (ab == a2 && ab == b2)
+             return 0;
+@@ -2620,3 +2625,3 @@
+             return 1;
+-        result_t norms = std::sqrt(static_cast<result_t>(a2)) * std::sqrt(static_cast<result_t>(b2));
++        result_t norms = std::sqrt(result_t(a2) * result_t(b2));
+         result_t unclipped = 1 - static_cast<result_t>(ab) / norms;
+@@ -2654,3 +2659,3 @@
+     using scalar_t = u8_t;
+-    using result_t = f32_t;
++    using result_t = f64_t;
+
+@@ -2673,3 +2678,3 @@
+         // Same tail as `nk_angular_u8_serial`: a zero dot product is orthogonal, not identical.
+-        if (a2 == 0 && b2 == 0)
++        if (ab == a2 && ab == b2)
+             return 0;
+@@ -2677,3 +2682,3 @@
+             return 1;
+-        result_t norms = std::sqrt(static_cast<result_t>(a2)) * std::sqrt(static_cast<result_t>(b2));
++        result_t norms = std::sqrt(result_t(a2) * result_t(b2));
+         result_t unclipped = 1 - static_cast<result_t>(ab) / norms;
+@@ -2937,2 +2942,3 @@
+     using scalar_t = byte_t;
++    using byte_dot_t = std::int64_t (*)(byte_t const*, byte_t const*, std::size_t);
+     using result_t = distance_punned_t;
+@@ -2951,2 +2957,3 @@
+
++    byte_dot_t byte_dot_ = nullptr;
+     metric_routed_t metric_routed_ = nullptr;
+@@ -2973,2 +2980,4 @@
+
++    inline byte_dot_t byte_dot() const noexcept { return byte_dot_; }
++
+     inline metric_punned_t() noexcept = default;
+@@ -3005,2 +3014,10 @@
+
++        // Only built-in metrics have native byte semantics. The accumulator
++        // and compact search key below cover MatrixOne's full dimension range.
++        if (metric_kind == metric_kind_t::ip_k && dimensions <= (std::numeric_limits<std::uint16_t>::max)()) {
++            if (scalar_kind == scalar_kind_t::i8_k)
++                metric.byte_dot_ = &byte_dot_kernel<i8_t, std::int32_t>;
++            if (scalar_kind == scalar_kind_t::u8_k)
++                metric.byte_dot_ = &byte_dot_kernel<u8_t, std::uint32_t>;
++        }
+         if (!metric.configure_with_numkong())
+@@ -3198,4 +3215,4 @@
+             case scalar_kind_t::e2m3_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<e2m3_t, f32_t>>; break;
+-            case scalar_kind_t::i8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<i8_t, f32_t>>; break;
+-            case scalar_kind_t::u8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<u8_t, f32_t>>; break;
++            case scalar_kind_t::i8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<i8_t, f64_t, std::int32_t>>; break;
++            case scalar_kind_t::u8_k: metric_ptr_ = (uptr_t)&equidimensional_<metric_ip_gt<u8_t, f64_t, std::uint32_t>>; break;
+             default: metric_ptr_ = 0; break;
+@@ -3311,2 +3328,7 @@
+     }
++
++    template <typename element_at, typename sum_at>
++    static std::int64_t byte_dot_kernel(byte_t const* a, byte_t const* b, std::size_t n) noexcept {
++        return metric_ip_gt<element_at, f64_t, sum_at>::dot((element_at const*)a, (element_at const*)b, n);
++    }
+
+--- a/include/usearch/index_dense.hpp
++++ b/include/usearch/index_dense.hpp
+@@ -2266,16 +2266,25 @@
+
+-        vector_key_t free_key_copy = free_key_;
+-        if (std::is_same<typename std::decay<predicate_at>::type, dummy_predicate_t>::value) {
+-            auto allow = [free_key_copy](member_cref_t const& member) noexcept {
+-                return (vector_key_t)member.key != free_key_copy;
++        auto allow = [free_key = free_key_, &predicate](member_cref_t const& member) noexcept -> bool {
++            if ((vector_key_t)member.key == free_key)
++                return false;
++            if constexpr (is_dummy<predicate_at>())
++                return true;
++            else
++                return predicate(member.key);
++        };
++        metric_proxy_t metric{*this};
++        if (auto dot = metric_.byte_dot()) {
++            // Rank by origin - dot. Both heaps need the key and its negation.
++            // I8 fits around zero. For U8, center [0, 65535*255^2] at INT32_MAX
++            // so neither endpoint reaches INT32_MIN. Restore 1 - dot on output.
++            std::int32_t origin = scalar_kind() == scalar_kind_t::u8_k ? (std::numeric_limits<std::int32_t>::max)() : 0;
++            auto rank = [dot, metric, origin, dim = dimensions()](byte_t const* a, member_citerator_t b) noexcept {
++                return static_cast<std::int32_t>(origin - dot(a, metric.v(b), dim));
+             };
+-            auto typed_result = typed_->search(vector_data, wanted, metric_proxy_t{*this}, search_config, allow);
+-            return search_result_t{std::move(typed_result), std::move(lock)};
+-        } else {
+-            auto allow = [free_key_copy, &predicate](member_cref_t const& member) noexcept {
+-                return (vector_key_t)member.key != free_key_copy && predicate(member.key);
+-            };
+-            auto typed_result = typed_->search(vector_data, wanted, metric_proxy_t{*this}, search_config, allow);
+-            return search_result_t{std::move(typed_result), std::move(lock)};
++            auto result = typed_->template search<std::int32_t>(vector_data, wanted, rank, search_config, allow);
++            result.distance_offset = 1.0 - origin;
++            return search_result_t{std::move(result), std::move(lock)};
+         }
++        auto result = typed_->search(vector_data, wanted, metric, search_config, allow);
++        return search_result_t{std::move(result), std::move(lock)};
+     }
+--- a/include/usearch/index.hpp
++++ b/include/usearch/index.hpp
+@@ -2401,12 +2401,22 @@
+     /// @brief A space-efficient internal data-structure used in graph traversal queues.
+-    struct candidate_t {
+-        distance_t distance;
++    template <typename score_at> struct candidate_gt {
++        score_at distance;
+         compressed_slot_t slot;
+-        inline bool operator<(candidate_t other) const noexcept { return distance < other.distance; }
++        inline bool operator<(candidate_gt other) const noexcept { return distance < other.distance; }
+     };
+
++    template <typename score_at> struct queues_gt {
++        using entry_t = candidate_gt<score_at>;
++        using allocator_t = typename dynamic_allocator_traits_t::template rebind_alloc<entry_t>;
++        using top_t = sorted_buffer_gt<entry_t, std::less<entry_t>, allocator_t>;
++        using next_t = max_heap_gt<entry_t, std::less<entry_t>, allocator_t>;
++        top_t top_candidates{};
++        next_t next_candidates{};
++    };
++
++    using candidate_t = candidate_gt<distance_t>;
+     using candidates_view_t = span_gt<candidate_t const>;
+-    using candidates_allocator_t = typename dynamic_allocator_traits_t::template rebind_alloc<candidate_t>;
+-    using top_candidates_t = sorted_buffer_gt<candidate_t, std::less<candidate_t>, candidates_allocator_t>;
+-    using next_candidates_t = max_heap_gt<candidate_t, std::less<candidate_t>, candidates_allocator_t>;
++    using candidates_allocator_t = typename queues_gt<distance_t>::allocator_t;
++    using top_candidates_t = typename queues_gt<distance_t>::top_t;
++    using next_candidates_t = typename queues_gt<distance_t>::next_t;
+
+@@ -2506,6 +2516,12 @@
+      */
+-    struct usearch_align_m context_t {
+-        top_candidates_t top_candidates{};
++    struct usearch_align_m context_t : queues_gt<distance_t> {
++        // Allocate candidate storage only for the active score type.
++        queues_gt<std::int32_t> integer{};
++        template <typename score_at> queues_gt<score_at>& queues() noexcept {
++            if constexpr (std::is_same<score_at, distance_t>::value)
++                return *this;
++            else
++                return integer;
++        }
+         top_candidates_t top_for_refine{};
+-        next_candidates_t next_candidates{};
+         visits_hash_set_t visits{};
+@@ -2524,3 +2540,3 @@
+         template <typename value_at, typename metric_at, typename entry_at> //
+-        inline distance_t measure(value_at const& first, entry_at const& second, metric_at&& metric) noexcept {
++        inline auto measure(value_at const& first, entry_at const& second, metric_at&& metric) noexcept {
+             static_assert( //
+@@ -3008,7 +3024,7 @@
+         member_cref_t member;
+-        distance_t distance;
++        double distance;
+
+-        inline match_t() noexcept : member({nullptr, 0}), distance((std::numeric_limits<distance_t>::max)()) {}
++        inline match_t() noexcept : member({nullptr, 0}), distance((std::numeric_limits<double>::max)()) {}
+
+-        inline match_t(member_cref_t member, distance_t distance) noexcept : member(member), distance(distance) {}
++        inline match_t(member_cref_t member, double distance) noexcept : member(member), distance(distance) {}
+
+@@ -3038,6 +3054,12 @@
+         top_candidates_t const* top_{};
++        typename queues_gt<std::int32_t>::top_t const* integer_{};
+
+         friend class index_gt;
+-        inline search_result_t(index_gt const& index, top_candidates_t const* top) noexcept
+-            : nodes_(index.nodes_), top_(top) {}
++        template <typename score_at>
++        inline search_result_t(index_gt const& index, queues_gt<score_at> const& queues) noexcept : nodes_(index.nodes_) {
++            if constexpr (std::is_same<score_at, distance_t>::value)
++                top_ = &queues.top_candidates;
++            else
++                integer_ = &queues.top_candidates;
++        }
+
+@@ -3052,2 +3074,3 @@
+
++        double distance_offset{};
+         inline search_result_t() noexcept {}
+@@ -3078,4 +3101,7 @@
+         inline match_t at(std::size_t i) const noexcept {
+-            candidate_t const* top_ordered = top_->data();
+-            candidate_t candidate = top_ordered[i];
++            if (integer_) {
++                auto candidate = integer_->data()[i];
++                return {member_cref_t{nodes_[candidate.slot].ckey(), candidate.slot}, candidate.distance + distance_offset};
++            }
++            candidate_t candidate = top_->data()[i];
+             node_t node = nodes_[candidate.slot];
+@@ -3150,3 +3176,4 @@
+          */
+-        inline std::size_t dump_to(vector_key_t* keys, distance_t* distances, std::size_t capacity) const noexcept {
++        template <typename output_at>
++        inline std::size_t dump_to(vector_key_t* keys, output_at* distances, std::size_t capacity) const noexcept {
+             std::size_t i = 0;
+@@ -3160,5 +3187,5 @@
+                 keys[i] = vector_key_t{};
+-                distances[i] = std::numeric_limits<distance_t>::has_signaling_NaN
+-                                   ? std::numeric_limits<distance_t>::signaling_NaN()
+-                                   : (std::numeric_limits<distance_t>::max)();
++                distances[i] = std::numeric_limits<output_at>::has_signaling_NaN
++                                   ? std::numeric_limits<output_at>::signaling_NaN()
++                                   : (std::numeric_limits<output_at>::max)();
+             }
+@@ -3508,2 +3535,3 @@
+     template <                                     //
++        typename score_at = distance_t,            //
+         typename value_at,                         //
+@@ -3529,12 +3557,10 @@
+
+-        // Using references is cleaner, but would result in UBSan false positives
+-        context_t* context_ptr = contexts_.data() ? contexts_.data() + config.thread : nullptr;
+-        top_candidates_t* top_ptr = context_ptr ? &context_ptr->top_candidates : nullptr;
+-        search_result_t result{*this, top_ptr};
+         if (!nodes_count_.load(std::memory_order_relaxed))
+-            return result;
+-
+-        usearch_assert_m(contexts_.size() > config.thread, "Thread index out of bounds");
+-        context_t& context = *context_ptr;
+-        top_candidates_t& top = *top_ptr;
++            return search_result_t{};
++        if (config.thread >= contexts_.size())
++            return search_result_t{}.failed("Reserve capacity ahead of searches!");
++        context_t& context = contexts_[config.thread];
++        auto& queues = context.template queues<score_at>();
++        search_result_t result{*this, queues};
++        auto& top = queues.top_candidates;
+         // Go down the level, tracking only the closest match
+@@ -3546,5 +3572,5 @@
+                 return result.failed("Out of memory!");
+-            search_exact_(query, metric, predicate, wanted, context);
++            search_exact_(query, metric, predicate, wanted, context, queues);
+         } else {
+-            next_candidates_t& next = context.next_candidates;
++            auto& next = queues.next_candidates;
+             std::size_t expansion = (std::max)(config.expansion, wanted);
+@@ -3560,3 +3586,3 @@
+             // For bottom layer we need a more optimized procedure
+-            if (!search_to_find_in_base_(query, metric, predicate, prefetch, closest_slot, expansion, context))
++            if (!search_to_find_in_base_(query, metric, predicate, prefetch, closest_slot, expansion, context, queues))
+                 return result.failed("Out of memory!");
+@@ -4640,3 +4666,3 @@
+         bool const need_lock = !is_immutable();
+-        distance_t closest_dist = context.measure(query, citerator_at(closest_slot), metric);
++        auto closest_dist = context.measure(query, citerator_at(closest_slot), metric);
+         for (level_t level = begin_level; level > end_level; --level) {
+@@ -4656,3 +4682,3 @@
+                 for (compressed_slot_t candidate_slot : closest_neighbors) {
+-                    distance_t candidate_dist = context.measure(query, citerator_at(candidate_slot), metric);
++                    auto candidate_dist = context.measure(query, citerator_at(candidate_slot), metric);
+                     if (candidate_dist < closest_dist) {
+@@ -4849,10 +4875,10 @@
+      */
+-    template <typename value_at, typename metric_at, typename predicate_at, typename prefetch_at>
++    template <typename value_at, typename metric_at, typename predicate_at, typename prefetch_at, typename score_at>
+     bool search_to_find_in_base_(                                                               //
+         value_at&& query, metric_at&& metric, predicate_at&& predicate, prefetch_at&& prefetch, //
+-        compressed_slot_t start_slot, std::size_t expansion, context_t& context) const usearch_noexcept_m {
++        compressed_slot_t start_slot, std::size_t expansion, context_t& context, queues_gt<score_at>& queues) const usearch_noexcept_m {
+
+         visits_hash_set_t& visits = context.visits;
+-        next_candidates_t& next = context.next_candidates; // pop min, push
+-        top_candidates_t& top = context.top_candidates;    // pop max, push
++        auto& next = queues.next_candidates; // pop min, push
++        auto& top = queues.top_candidates;    // pop max, push
+         std::size_t const top_limit = expansion;
+@@ -4869,3 +4895,3 @@
+
+-        distance_t radius = context.measure(query, citerator_at(start_slot), metric);
++        score_at radius = context.measure(query, citerator_at(start_slot), metric);
+         usearch_assert_m(next.capacity(), "The `max_heap_gt` must have been reserved in the search entry point");
+@@ -4883,3 +4909,3 @@
+
+-            candidate_t candidate = next.top();
++            auto candidate = next.top();
+             if ((-candidate.distance) > radius && top.size() == top_limit)
+@@ -4906,3 +4932,3 @@
+
+-                distance_t successor_dist = context.measure(query, citerator_at(successor_slot), metric);
++                score_at successor_dist = context.measure(query, citerator_at(successor_slot), metric);
+                 if (top.size() < top_limit || successor_dist < radius) {
+@@ -4925,8 +4951,8 @@
+      */
+-    template <typename value_at, typename metric_at, typename predicate_at>
++    template <typename value_at, typename metric_at, typename predicate_at, typename score_at>
+     void search_exact_(                                                 //
+         value_at&& query, metric_at&& metric, predicate_at&& predicate, //
+-        std::size_t count, context_t& context) const noexcept {
++        std::size_t count, context_t& context, queues_gt<score_at>& queues) const noexcept {
+
+-        top_candidates_t& top = context.top_candidates;
++        auto& top = queues.top_candidates;
+         top.clear();
+@@ -4939,4 +4965,4 @@
+
+-            distance_t distance = context.measure(query, citerator_at(slot), metric);
+-            top.insert(candidate_t{distance, slot}, count);
++            score_at distance = context.measure(query, citerator_at(slot), metric);
++            top.insert({distance, slot}, count);
+         }
+--- a/c/lib.cpp
++++ b/c/lib.cpp
+@@ -145,2 +145,21 @@
+
++template <typename output_at>
++static size_t filtered_search_to(                                 //
++    usearch_index_t index,                                                     //
++    void const* query, usearch_scalar_kind_t query_kind, size_t results_limit, //
++    usearch_filtered_search_callback_t filter, void* filter_state, bool exact, //
++    usearch_key_t* found_keys, output_at* found_distances, usearch_error_t* error) {
++
++    USEARCH_ASSERT(index && query && filter && error && "Missing arguments");
++    search_result_t result = search_(
++        reinterpret_cast<index_dense_t*>(index), query, scalar_kind_to_cpp(query_kind), results_limit,
++        [=](usearch_key_t key) noexcept { return filter(key, filter_state); }, exact);
++    if (!result) {
++        *error = result.error.release();
++        return 0;
++    }
++
++    return result.dump_to(found_keys, found_distances, results_limit);
++}
++
+ extern "C" {
+@@ -457,13 +476,13 @@
+     usearch_key_t* found_keys, usearch_distance_t* found_distances, usearch_error_t* error) {
++    return filtered_search_to(index, query, query_kind, results_limit, filter, filter_state, exact,
++                              found_keys, found_distances, error);
++}
+
+-    USEARCH_ASSERT(index && query && filter && error && "Missing arguments");
+-    search_result_t result = search_(
+-        reinterpret_cast<index_dense_t*>(index), query, scalar_kind_to_cpp(query_kind), results_limit,
+-        [=](usearch_key_t key) noexcept { return filter(key, filter_state); }, exact);
+-    if (!result) {
+-        *error = result.error.release();
+-        return 0;
+-    }
+-
+-    return result.dump_to(found_keys, found_distances, results_limit);
++USEARCH_EXPORT size_t usearch_filtered_search_f64(                                 //
++    usearch_index_t index,                                                     //
++    void const* query, usearch_scalar_kind_t query_kind, size_t results_limit, //
++    usearch_filtered_search_callback_t filter, void* filter_state, bool exact, //
++    usearch_key_t* found_keys, double* found_distances, usearch_error_t* error) {
++    return filtered_search_to(index, query, query_kind, results_limit, filter, filter_state, exact,
++                              found_keys, found_distances, error);
+ }
+@@ -497,3 +516,3 @@
+
+-USEARCH_EXPORT usearch_distance_t usearch_distance(       //
++USEARCH_EXPORT double usearch_distance_f64(       //
+     void const* vector_first, void const* vector_second,  //
+@@ -504,4 +523,13 @@
+     metric_punned_t metric(dimensions, metric_kind_to_cpp(metric_kind), scalar_kind_to_cpp(scalar_kind));
++    if (auto dot = metric.byte_dot())
++        return 1.0 - dot((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions);
+     return metric((byte_t const*)vector_first, (byte_t const*)vector_second);
+ }
++
++USEARCH_EXPORT usearch_distance_t usearch_distance(       //
++    void const* vector_first, void const* vector_second,  //
++    usearch_scalar_kind_t scalar_kind, size_t dimensions, //
++    usearch_metric_kind_t metric_kind, usearch_error_t* error) {
++    return (usearch_distance_t)usearch_distance_f64(vector_first, vector_second, scalar_kind, dimensions, metric_kind, error);
++}
+
+--- a/c/usearch.h
++++ b/c/usearch.h
+@@ -417,2 +417,9 @@
+
++// Preserve byte inner products through shard merging.
++USEARCH_EXPORT size_t usearch_filtered_search_f64(                                 //
++    usearch_index_t index,                                                     //
++    void const* query_vector, usearch_scalar_kind_t query_kind, size_t count,  //
++    usearch_filtered_search_callback_t filter, void* filter_state, bool exact, //
++    usearch_key_t* keys, double* distances, usearch_error_t* error);
++
+ /**
+@@ -463,2 +470,8 @@
+     void const* vector_first, void const* vector_second,  //
++    usearch_scalar_kind_t scalar_kind, size_t dimensions, //
++    usearch_metric_kind_t metric_kind, usearch_error_t* error);
++
++// Preserve byte inner products through shard merging.
++USEARCH_EXPORT double usearch_distance_f64(       //
++    void const* vector_first, void const* vector_second,  //
+     usearch_scalar_kind_t scalar_kind, size_t dimensions, //

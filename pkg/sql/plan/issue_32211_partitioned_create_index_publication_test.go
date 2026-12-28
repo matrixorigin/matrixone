@@ -59,7 +59,7 @@ import (
 
 func newPartitionedIssue32211Context(t testing.TB) *MockCompilerContext {
 	t.Helper()
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.SetContext(context.Background())
 	registerIssue32211Table(ctx, newIssue32211TableDef("pp", true))
 	return ctx
@@ -265,7 +265,7 @@ func TestIssue32211CreateIndexOnPartitionedTableRoutesToAlterAddIndex(t *testing
 // ordinary-BTREE/lossless-UNIQUE closure keep their current planning.
 func TestIssue32211CreateIndexDelegationBoundaryControls(t *testing.T) {
 	t.Run("non-partitioned table keeps CREATE INDEX plan", func(t *testing.T) {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		ctx.SetContext(context.Background())
 		registerIssue32211Table(ctx, newIssue32211TableDef("nn", false))
 

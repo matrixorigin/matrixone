@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
@@ -31,7 +30,7 @@ import (
 
 func rangeExistsTestContext(t *testing.T, outerRows, innerRows float64, oid types.T) *groupingSetStatsCompilerContext {
 	t.Helper()
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	ctx := &groupingSetStatsCompilerContext{MockCompilerContext: mock, statsCache: NewStatsCache()}
 	for i, name := range []string{"range_outer", "range_inner"} {
 		id := uint64(341240 + i)
@@ -60,11 +59,7 @@ const rangeExistsQuery = "SELECT COUNT(*), SUM(q.k) FROM range_outer q WHERE EXI
 
 func rangeExistsTestPlan(t *testing.T, ctx CompilerContext, sql string) []*plan.Node {
 	t.Helper()
-	stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, context.Background(), ctx, sql)
 	return reachableFlattenSubqueryNodes(p.GetQuery())
 }
 
@@ -241,8 +236,7 @@ func TestRangeExistsExtremumGuard(t *testing.T) {
 				ctx.SetContext(context.WithValue(ctx.GetContext(), defines.OptimizerHints{}, "subqueryPredicatePlanning=1"))
 				builder.parseOptimizeHints()
 			}
-			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx.GetContext(), sql)
 			defer stmt.Free()
 			root, err := builder.bindSelect(stmt.(*tree.Select), NewBindContext(builder, nil), true)
 			require.NoError(t, err)
@@ -284,8 +278,7 @@ func TestRangeExistsExtremumTransition(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
 	builder.zeroScalarPolicy = zeroScalarExecutable
 	t.Cleanup(builder.finishPlanningInput)
-	stmt, err := mysql.ParseOne(ctx.GetContext(), rangeExistsQuery+"t.k > q.k)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx.GetContext(), rangeExistsQuery+"t.k > q.k)")
 	defer stmt.Free()
 	root, err := builder.bindSelect(stmt.(*tree.Select), NewBindContext(builder, nil), true)
 	require.NoError(t, err)

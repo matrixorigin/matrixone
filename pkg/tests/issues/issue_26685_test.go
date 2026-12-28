@@ -37,12 +37,10 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port)
-		db, err := sql.Open("mysql", dsn)
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, dsn)
 		defer db.Close()
 
 		conn, err := db.Conn(ctx)
@@ -50,56 +48,56 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
 			_, _ = db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
-		mustExec(t, ctx, conn, fmt.Sprintf("create table `%s`.multi_set_values (v int)", dbName))
-		mustExec(t, ctx, conn, fmt.Sprintf("insert into `%s`.multi_set_values values (1), (2)", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create table `%s`.multi_set_values (v int)", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("insert into `%s`.multi_set_values values (1), (2)", dbName))
 
 		t.Run("text protocol", func(t *testing.T) {
-			mustExec(t, ctx, conn, "set @plain_a = 1, @plain_b = @plain_a + 1")
+			testutils.RequireExec(t, ctx, conn, "set @plain_a = 1, @plain_b = @plain_a + 1")
 			var plainA, plainB string
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"select cast(@plain_a as char), cast(@plain_b as char)").Scan(&plainA, &plainB))
 			require.Equal(t, "1", plainA)
 			require.Equal(t, "2", plainB)
 
-			mustExec(t, ctx, conn, "set @target_a = 99, @target_b = 'before'")
-			mustExec(t, ctx, conn, "prepare issue26685_text from 'set @target_a = ? + 1, @target_b = concat(?, \"-text\")'")
+			testutils.RequireExec(t, ctx, conn, "set @target_a = 99, @target_b = 'before'")
+			testutils.RequireExec(t, ctx, conn, "prepare issue26685_text from 'set @target_a = ? + 1, @target_b = concat(?, \"-text\")'")
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare issue26685_text") }()
 
-			mustExec(t, ctx, conn, "set @input_a = 41, @input_b = 'first'")
+			testutils.RequireExec(t, ctx, conn, "set @input_a = 41, @input_b = 'first'")
 			_, executeErr := conn.ExecContext(ctx, "execute issue26685_text using @input_a, @input_b")
 			a, b := queryIssue26685Vars(t, ctx, conn)
 			require.NoErrorf(t, executeErr, "failed execute left @target_a=%s, @target_b=%s", a, b)
 			require.Equal(t, "42", a)
 			require.Equal(t, "first-text", b)
 
-			mustExec(t, ctx, conn, "set @input_a = 9, @input_b = null")
-			mustExec(t, ctx, conn, "execute issue26685_text using @input_a, @input_b")
+			testutils.RequireExec(t, ctx, conn, "set @input_a = 9, @input_b = null")
+			testutils.RequireExec(t, ctx, conn, "execute issue26685_text using @input_a, @input_b")
 			a, b = queryIssue26685Vars(t, ctx, conn)
 			require.Equal(t, "10", a)
 			require.Equal(t, "NULL", b)
 
-			mustExec(t, ctx, conn, "set @visibility_a = 5, @visibility_b = 0, @visibility_input = 41")
-			mustExec(t, ctx, conn,
+			testutils.RequireExec(t, ctx, conn, "set @visibility_a = 5, @visibility_b = 0, @visibility_input = 41")
+			testutils.RequireExec(t, ctx, conn,
 				"prepare issue26685_text_visibility from 'set @visibility_a = ?, @visibility_b = @visibility_a + 1'")
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare issue26685_text_visibility") }()
-			mustExec(t, ctx, conn, "execute issue26685_text_visibility using @visibility_input")
+			testutils.RequireExec(t, ctx, conn, "execute issue26685_text_visibility using @visibility_input")
 			var visibilityA, visibilityB string
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"select cast(@visibility_a as char), cast(@visibility_b as char)").Scan(&visibilityA, &visibilityB))
 			require.Equal(t, "41", visibilityA)
 			require.Equal(t, "42", visibilityB)
 
-			mustExec(t, ctx, conn, "set @self_ref = 5")
-			mustExec(t, ctx, conn,
+			testutils.RequireExec(t, ctx, conn, "set @self_ref = 5")
+			testutils.RequireExec(t, ctx, conn,
 				"prepare issue26685_text_self from 'set @self_ref = ?, @self_ref = @self_ref + 1'")
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare issue26685_text_self") }()
-			mustExec(t, ctx, conn, "execute issue26685_text_self using @visibility_input")
+			testutils.RequireExec(t, ctx, conn, "execute issue26685_text_self using @visibility_input")
 			var selfRef string
 			require.NoError(t, conn.QueryRowContext(ctx, "select cast(@self_ref as char)").Scan(&selfRef))
 			require.Equal(t, "42", selfRef)
@@ -108,9 +106,9 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 				"prepare issue26685_text_self_error from 'set @self_ref = ?, @self_ref = @self_ref + 1, @target_b = (select v from `%s`.multi_set_values)'",
 				dbName,
 			)
-			mustExec(t, ctx, conn, repeatedFailureSQL)
+			testutils.RequireExec(t, ctx, conn, repeatedFailureSQL)
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare issue26685_text_self_error") }()
-			mustExec(t, ctx, conn, "set @self_ref = 5, @target_b = 'unchanged'")
+			testutils.RequireExec(t, ctx, conn, "set @self_ref = 5, @target_b = 'unchanged'")
 			_, err = conn.ExecContext(ctx, "execute issue26685_text_self_error using @visibility_input")
 			require.ErrorContains(t, err, "Subquery returns more than 1 row")
 			require.NoError(t, conn.QueryRowContext(ctx,
@@ -118,7 +116,7 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 			require.Equal(t, "5", selfRef)
 			require.Equal(t, "unchanged", visibilityB)
 
-			mustExec(t, ctx, conn, "set @target_a = 77, @target_b = 'stable'")
+			testutils.RequireExec(t, ctx, conn, "set @target_a = 77, @target_b = 'stable'")
 			_, err = conn.ExecContext(ctx, "execute issue26685_text using @input_a")
 			require.ErrorContains(t, err, "Incorrect arguments to EXECUTE")
 			a, b = queryIssue26685Vars(t, ctx, conn)
@@ -129,9 +127,9 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 				"prepare issue26685_text_error from 'set @target_a = ?, @target_b = (select v from `%s`.multi_set_values)'",
 				dbName,
 			)
-			mustExec(t, ctx, conn, failingSQL)
+			testutils.RequireExec(t, ctx, conn, failingSQL)
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare issue26685_text_error") }()
-			mustExec(t, ctx, conn, "set @target_a = 88, @target_b = 'unchanged'")
+			testutils.RequireExec(t, ctx, conn, "set @target_a = 88, @target_b = 'unchanged'")
 			_, err = conn.ExecContext(ctx, "execute issue26685_text_error using @input_a")
 			require.ErrorContains(t, err, "Subquery returns more than 1 row")
 			a, b = queryIssue26685Vars(t, ctx, conn)
@@ -142,9 +140,9 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 				"prepare issue26685_text_reserved_error from 'set @names = ?, @target_b = (select v from `%s`.multi_set_values)'",
 				dbName,
 			)
-			mustExec(t, ctx, conn, reservedFailureSQL)
+			testutils.RequireExec(t, ctx, conn, reservedFailureSQL)
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare issue26685_text_reserved_error") }()
-			mustExec(t, ctx, conn, "set @names = 'names-before', @character_set_client = 'client-before', @character_set_connection = 'connection-before', @character_set_results = 'results-before', @reserved_input = 'mutated'")
+			testutils.RequireExec(t, ctx, conn, "set @names = 'names-before', @character_set_client = 'client-before', @character_set_connection = 'connection-before', @character_set_results = 'results-before', @reserved_input = 'mutated'")
 			_, err = conn.ExecContext(ctx, "execute issue26685_text_reserved_error using @reserved_input")
 			require.ErrorContains(t, err, "Subquery returns more than 1 row")
 			var names string
@@ -155,9 +153,9 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 			require.Equal(t, "connection-before", connection)
 			require.Equal(t, "results-before", results)
 
-			mustExec(t, ctx, conn, "prepare issue26685_text_system from 'set @target_a = ?, transaction_isolation = ?'")
+			testutils.RequireExec(t, ctx, conn, "prepare issue26685_text_system from 'set @target_a = ?, transaction_isolation = ?'")
 			defer func() { _, _ = conn.ExecContext(ctx, "deallocate prepare issue26685_text_system") }()
-			mustExec(t, ctx, conn, "set @input_a = 7, @input_b = 'INVALID', @target_a = 88")
+			testutils.RequireExec(t, ctx, conn, "set @input_a = 7, @input_b = 'INVALID', @target_a = 88")
 			beforeIsolation := queryIssue26685Isolation(t, ctx, conn)
 			_, err = conn.ExecContext(ctx, "execute issue26685_text_system using @input_a, @input_b")
 			require.Error(t, err)
@@ -171,9 +169,8 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 		})
 
 		t.Run("binary protocol", func(t *testing.T) {
-			mustExec(t, ctx, conn, "set @target_a = 99, @target_b = 'before'")
-			stmt, err := conn.PrepareContext(ctx, "set @target_a = ? + 1, @target_b = concat(?, '-binary')")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @target_a = 99, @target_b = 'before'")
+			stmt := testutils.RequirePrepare(t, ctx, conn, "set @target_a = ? + 1, @target_b = concat(?, '-binary')")
 			defer stmt.Close()
 
 			_, err = stmt.ExecContext(ctx, int64(41), "first")
@@ -188,10 +185,8 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 			require.Equal(t, "10", a)
 			require.Equal(t, "NULL", b)
 
-			mustExec(t, ctx, conn, "set @visibility_a = 5, @visibility_b = 0")
-			visibilityStmt, err := conn.PrepareContext(ctx,
-				"set @visibility_a = ?, @visibility_b = @visibility_a + 1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @visibility_a = 5, @visibility_b = 0")
+			visibilityStmt := testutils.RequirePrepare(t, ctx, conn, "set @visibility_a = ?, @visibility_b = @visibility_a + 1")
 			defer visibilityStmt.Close()
 			_, err = visibilityStmt.ExecContext(ctx, int64(41))
 			require.NoError(t, err)
@@ -201,9 +196,8 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 			require.Equal(t, "41", visibilityA)
 			require.Equal(t, "42", visibilityB)
 
-			mustExec(t, ctx, conn, "set @self_ref = 5")
-			selfStmt, err := conn.PrepareContext(ctx, "set @self_ref = ?, @self_ref = @self_ref + 1")
-			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "set @self_ref = 5")
+			selfStmt := testutils.RequirePrepare(t, ctx, conn, "set @self_ref = ?, @self_ref = @self_ref + 1")
 			defer selfStmt.Close()
 			_, err = selfStmt.ExecContext(ctx, int64(41))
 			require.NoError(t, err)
@@ -214,10 +208,9 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 			repeatedFailureSQL := fmt.Sprintf(
 				"set @self_ref = ?, @self_ref = @self_ref + 1, @target_b = (select v from `%s`.multi_set_values)",
 				dbName)
-			repeatedFailureStmt, err := conn.PrepareContext(ctx, repeatedFailureSQL)
-			require.NoError(t, err)
+			repeatedFailureStmt := testutils.RequirePrepare(t, ctx, conn, repeatedFailureSQL)
 			defer repeatedFailureStmt.Close()
-			mustExec(t, ctx, conn, "set @self_ref = 5, @target_b = 'unchanged'")
+			testutils.RequireExec(t, ctx, conn, "set @self_ref = 5, @target_b = 'unchanged'")
 			_, err = repeatedFailureStmt.ExecContext(ctx, int64(41))
 			require.ErrorContains(t, err, "Subquery returns more than 1 row")
 			require.NoError(t, conn.QueryRowContext(ctx,
@@ -227,10 +220,9 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 
 			failingSQL := fmt.Sprintf(
 				"set @target_a = ?, @target_b = (select v from `%s`.multi_set_values)", dbName)
-			failingStmt, err := conn.PrepareContext(ctx, failingSQL)
-			require.NoError(t, err)
+			failingStmt := testutils.RequirePrepare(t, ctx, conn, failingSQL)
 			defer failingStmt.Close()
-			mustExec(t, ctx, conn, "set @target_a = 88, @target_b = 'unchanged'")
+			testutils.RequireExec(t, ctx, conn, "set @target_a = 88, @target_b = 'unchanged'")
 			_, err = failingStmt.ExecContext(ctx, int64(7))
 			require.ErrorContains(t, err, "Subquery returns more than 1 row")
 			a, b = queryIssue26685Vars(t, ctx, conn)
@@ -239,10 +231,9 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 
 			reservedFailureSQL := fmt.Sprintf(
 				"set @names = ?, @target_b = (select v from `%s`.multi_set_values)", dbName)
-			reservedFailureStmt, err := conn.PrepareContext(ctx, reservedFailureSQL)
-			require.NoError(t, err)
+			reservedFailureStmt := testutils.RequirePrepare(t, ctx, conn, reservedFailureSQL)
 			defer reservedFailureStmt.Close()
-			mustExec(t, ctx, conn, "set @names = 'binary-names-before', @character_set_client = 'binary-client-before', @character_set_connection = 'binary-connection-before', @character_set_results = 'binary-results-before'")
+			testutils.RequireExec(t, ctx, conn, "set @names = 'binary-names-before', @character_set_client = 'binary-client-before', @character_set_connection = 'binary-connection-before', @character_set_results = 'binary-results-before'")
 			_, err = reservedFailureStmt.ExecContext(ctx, "binary-mutated")
 			require.ErrorContains(t, err, "Subquery returns more than 1 row")
 			var names string
@@ -253,14 +244,11 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 			require.Equal(t, "binary-connection-before", connection)
 			require.Equal(t, "binary-results-before", results)
 
-			mixedStmt, err := conn.PrepareContext(ctx,
-				"set @target_a = ?, transaction_isolation = ?")
-			require.NoError(t, err)
+			mixedStmt := testutils.RequirePrepare(t, ctx, conn, "set @target_a = ?, transaction_isolation = ?")
 			defer mixedStmt.Close()
-			mustExec(t, ctx, conn, "set @target_a = 88")
+			testutils.RequireExec(t, ctx, conn, "set @target_a = 88")
 			beforeIsolation := queryIssue26685Isolation(t, ctx, conn)
-			singleSystemStmt, err := conn.PrepareContext(ctx, "set transaction_isolation = ?")
-			require.NoError(t, err)
+			singleSystemStmt := testutils.RequirePrepare(t, ctx, conn, "set transaction_isolation = ?")
 			defer singleSystemStmt.Close()
 			_, err = singleSystemStmt.ExecContext(ctx, "READ-COMMITTED")
 			require.NoError(t, err)

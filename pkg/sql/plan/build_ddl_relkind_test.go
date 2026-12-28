@@ -23,8 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
 // relKindOf returns the relkind the CREATE TABLE plan stamps on the table.
@@ -46,14 +44,12 @@ func relKindOf(t *testing.T, tableDef *plan.TableDef) (string, bool) {
 
 func buildCreateTablePlan(t *testing.T, ctx context.Context, sql string) *plan.TableDef {
 	t.Helper()
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), sql)
 	defer stmt.Free()
 
-	cc := NewMockCompilerContext(false, newPlanTestProcess(t))
+	cc := newTestCompiler(t, false)
 	cc.SetContext(ctx)
-	p, err := BuildPlan(cc, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, cc, stmt)
 	return p.GetDdl().GetCreateTable().GetTableDef()
 }
 
@@ -129,11 +125,10 @@ func TestAlterTableAddColumnCopyCannotExpressRelKind(t *testing.T) {
 		catalog.SystemIndexRel,
 	} {
 		t.Run(kind, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["t1"].TableType = kind
 
-			logicPlan, err := buildSingleStmt(mock, t, "alter table t1 add column nrow bigint")
-			require.NoError(t, err)
+			logicPlan := mustBuildAndCopy(t, mock, "alter table t1 add column nrow bigint")
 
 			at := logicPlan.GetDdl().GetAlterTable()
 			require.NotNil(t, at)
@@ -156,11 +151,10 @@ func TestAlterTableAddColumnCopyCannotExpressRelKind(t *testing.T) {
 // An ordinary table's kind is on the plan too, and it is the same "r" the replica's name
 // would have derived anyway, so carrying it changes nothing for ordinary tables.
 func TestAlterTableAddColumnOrdinaryTableKeepsOrdinaryKind(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["t1"].TableType = catalog.SystemOrdinaryRel
 
-	logicPlan, err := buildSingleStmt(mock, t, "alter table t1 add column d bigint")
-	require.NoError(t, err)
+	logicPlan := mustBuildAndCopy(t, mock, "alter table t1 add column d bigint")
 
 	at := logicPlan.GetDdl().GetAlterTable()
 	require.Equal(t, catalog.SystemOrdinaryRel, at.GetTableDef().GetTableType())

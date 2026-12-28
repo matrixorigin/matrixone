@@ -19,7 +19,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -27,9 +26,7 @@ import (
 
 func TestPreparedSignRebindsRuntimeNumericDomain(t *testing.T) {
 	ctx := context.Background()
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_sign from 'select sign(?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_sign from 'select sign(?)'")
 	preparePlan := prepared.GetDcl().GetPrepare().Plan
 
 	fn := findPlanFunctionExpr(preparePlan, "sign")
@@ -38,24 +35,18 @@ func TestPreparedSignRebindsRuntimeNumericDomain(t *testing.T) {
 	require.Equal(t, []int32{0}, PreparedPlanNumericFallbackParamPositions(preparePlan))
 	require.True(t, PreparedPlanHasDeferredNumericFunction(preparePlan))
 
-	ordinary, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_sign_column from 'select sign(n_regionkey) from nation'")
-	require.NoError(t, err)
+	ordinary := mustPlanSQL(t, "prepare stmt_sign_column from 'select sign(n_regionkey) from nation'")
 	ordinaryFn := findPlanFunctionExpr(ordinary.GetDcl().GetPrepare().Plan, "sign")
 	require.NotNil(t, ordinaryFn)
 	require.NotEqual(t, int32(types.T_float64), ordinaryFn.GetF().Args[0].Typ.Id)
 
-	for _, test := range []struct {
-		name string
-		sql  string
-	}{
-		{name: "explicit decimal", sql: "prepare stmt_sign_decimal from 'select sign(cast(? as decimal(20,5)))'"},
-		{name: "explicit double", sql: "prepare stmt_sign_double from 'select sign(cast(? as double))'"},
-		{name: "explicit integer", sql: "prepare stmt_sign_integer from 'select sign(cast(? as signed))'"},
+	for _, test := range []namedSQL{
+		{"explicit decimal", "prepare stmt_sign_decimal from 'select sign(cast(? as decimal(20,5)))'"},
+		{"explicit double", "prepare stmt_sign_double from 'select sign(cast(? as double))'"},
+		{"explicit integer", "prepare stmt_sign_integer from 'select sign(cast(? as signed))'"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			prepared := mustPlanSQL(t, test.sql)
 			plan := prepared.GetDcl().GetPrepare().Plan
 			require.Empty(t, PreparedPlanNumericFallbackParamPositions(plan),
 				"an explicit numeric cast owns SIGN's input domain")
@@ -93,9 +84,7 @@ func signOverloadForTest(expr *Expr) int32 {
 
 func TestPreparedEltRebindsRuntimeNumericDomain(t *testing.T) {
 	ctx := context.Background()
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_elt from 'select elt(?, ''a'', ''b'', ''c'')'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare stmt_elt from 'select elt(?, ''a'', ''b'', ''c'')'")
 	preparePlan := prepared.GetDcl().GetPrepare().Plan
 
 	fn := findPlanFunctionExpr(preparePlan, "elt")
@@ -139,8 +128,7 @@ func TestPreparedEltRebindsRuntimeNumericDomain(t *testing.T) {
 
 			proc := testutil.NewProc(t)
 			defer proc.Free()
-			executor, err := colexec.NewExpressionExecutor(proc, bound)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, bound)
 			defer executor.Free()
 			result, err := executor.Eval(proc, nil, nil)
 			require.NoError(t, err)
@@ -154,9 +142,7 @@ func TestPreparedEltRebindsRuntimeNumericDomain(t *testing.T) {
 		})
 	}
 
-	preparedDouble, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare stmt_elt_double from 'select elt(cast(? as double), ''a'', ''b'')'")
-	require.NoError(t, err)
+	preparedDouble := mustPlanSQL(t, "prepare stmt_elt_double from 'select elt(cast(? as double), ''a'', ''b'')'")
 	doublePlan := preparedDouble.GetDcl().GetPrepare().Plan
 	require.Equal(t, []int32{0}, PreparedPlanNumericFallbackParamPositions(doublePlan))
 	filled, specialized, err := FillValuesOfParamsInPlanWithPreparedNumericOverload(
@@ -170,8 +156,7 @@ func TestPreparedEltRebindsRuntimeNumericDomain(t *testing.T) {
 	require.Equal(t, int32(types.T_float64), doubleFn.GetF().Args[0].GetF().Args[0].Typ.Id)
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	executor, err := colexec.NewExpressionExecutor(proc, doubleFn)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, doubleFn)
 	defer executor.Free()
 	result, err := executor.Eval(proc, nil, nil)
 	require.NoError(t, err)

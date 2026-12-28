@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -32,13 +31,11 @@ func TestDirectTemporalCandidateCoversScalarMatches(t *testing.T) {
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).UnixNano()
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
-	require.NoError(t, err)
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
 	col := GetColExpr(Type{Id: int32(types.T_datetime)}, 0, 0)
 	candidate, err := buildTemporalCandidate(proc.Ctx, col, now, nil, types.ComparisonLess, 0)
 	require.NoError(t, err)
-	executor, err := colexec.NewExpressionExecutor(proc, candidate)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, candidate)
 	defer executor.Free()
 	bat := batch.NewWithSize(1)
 	defer bat.Clean(proc.Mp())
@@ -63,13 +60,11 @@ func TestTemporalRowCandidateRefreshesClockAfterExecutorReset(t *testing.T) {
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).UnixNano()
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
-	require.NoError(t, err)
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
 	col := GetColExpr(Type{Id: int32(types.T_datetime)}, 0, 0)
 	candidate, err := buildTemporalCandidate(proc.Ctx, col, now, nil, types.ComparisonLess, 0)
 	require.NoError(t, err)
-	executor, err := colexec.NewExpressionExecutor(proc, candidate)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, candidate)
 	defer executor.Free()
 	bat := batch.NewWithSize(1)
 	defer bat.Clean(proc.Mp())
@@ -91,16 +86,13 @@ func TestEncodedTemporalCandidateCoversScalarMatches(t *testing.T) {
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).UnixNano()
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
-	require.NoError(t, err)
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
 	component := GetColExpr(Type{Id: int32(types.T_datetime)}, 0, 0)
 	key := GetColExpr(Type{Id: int32(types.T_varchar)}, 0, 0)
 	candidate, err := buildTemporalCandidate(proc.Ctx, component, now, key, types.ComparisonLess, 0)
 	require.NoError(t, err)
-	serial, err := BindFuncExprImplByPlanExpr(proc.Ctx, indexTableComparisonSerialFunc(), []*plan.Expr{component, MakePlan2Int64ConstExprWithType(7)})
-	require.NoError(t, err)
-	encoder, err := colexec.NewExpressionExecutor(proc, serial)
-	require.NoError(t, err)
+	serial := mustBindFunction(t, proc.Ctx, indexTableComparisonSerialFunc(), []*plan.Expr{component, MakePlan2Int64ConstExprWithType(7)})
+	encoder := mustNewExecutor(t, proc, serial)
 	defer encoder.Free()
 	bat := batch.NewWithSize(1)
 	defer bat.Clean(proc.Mp())
@@ -114,8 +106,7 @@ func TestEncodedTemporalCandidateCoversScalarMatches(t *testing.T) {
 	encodedBatch := batch.NewWithSize(1)
 	encodedBatch.Vecs[0] = encoded // owned by encoder
 	encodedBatch.SetRowCount(len(rows))
-	executor, err := colexec.NewExpressionExecutor(proc, candidate)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, candidate)
 	defer executor.Free()
 	result, err := executor.Eval(proc, []*batch.Batch{encodedBatch}, nil)
 	require.NoError(t, err)

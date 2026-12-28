@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
@@ -27,7 +28,7 @@ import (
 
 func TestHiveRuntimeFilterCompleteLocalBuild(t *testing.T) {
 	const tag int32 = 7
-	c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
+	c := &Compile{proc: testutil.NewPlanProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
 	c.proc.SetMessageBoard(message.NewMessageBoard())
 	cn := engine.Node{Addr: c.addr, Mcpu: 1}
 	build, b := makeRuntimeFilterProducerScope(tag, cn)
@@ -74,7 +75,7 @@ func TestHiveRuntimeFilterDormantProducers(t *testing.T) {
 		{"scalar", func(s *plan.RuntimeFilterSpec) { s.ScalarPredicate = true }, tag, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
+			c := &Compile{proc: testutil.NewPlanProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
 			c.proc.SetMessageBoard(message.NewMessageBoard())
 			build, b := makeRuntimeFilterProducerScope(tag, engine.Node{Addr: c.addr, Mcpu: 1})
 			defer b.Release()

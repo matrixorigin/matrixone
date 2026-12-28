@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 // existentialJoinShapes binds sql over three tables: small (100 rows), big
@@ -62,7 +63,7 @@ func (ctx *hintedCompilerContext) ResolveVariable(name string, isSystemVar, isGl
 // existentialPlanShape is existentialJoinShapes with more of the plan, planned
 // with the optimizer hints given, if any.
 func existentialPlanShape(t *testing.T, sql, inner string, hints ...string) existentialShape {
-	mock := NewEmptyCompilerContext(newPlanTestProcess(t))
+	mock := NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	mock.dbs = map[string]bool{"tpch": true}
 	mock.isDml = true // keep Row_ID, as the engine does
 	statsCache := NewStatsCache()
@@ -101,8 +102,7 @@ func existentialPlanShape(t *testing.T, sql, inner string, hints ...string) exis
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
 	defer stmts[0].Free()
-	logicPlan, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmts[0])
 
 	nodes := logicPlan.GetQuery().Nodes
 	shape := existentialShape{joins: make(map[plan.Node_JoinType]int)}

@@ -38,33 +38,27 @@ func TestKafkaCreateExternalTable(t *testing.T) {
 	// the formatted statement re-parses
 	formatted := tree.String(stmt, dialect.MYSQL)
 	require.Contains(t, formatted, "engine = kafka with (")
-	_, err = ParseOne(ctx, formatted, 1)
-	require.NoError(t, err, formatted)
+	mustParseStatement(t, ctx, formatted)
 
 	// optionless forms, with and without '='
 	for _, s := range []string{
 		"create external table kt2 (a int) engine = kafka",
 		"create external table kt2 (a int) engine kafka",
 	} {
-		st, err := ParseOne(ctx, s, 1)
-		require.NoError(t, err, s)
+		st := mustParseStatement(t, ctx, s)
 		require.NotNil(t, st.(*tree.CreateTable).KafkaParam)
 		require.Nil(t, st.(*tree.CreateTable).KafkaParam.Options)
 	}
 
 	// ordinary tables keep ENGINE = kafka as a plain option, and kafka stays
 	// usable as an identifier
-	stmtPlain, err := ParseOne(ctx, "create table t (a int) engine = kafka", 1)
-	require.NoError(t, err)
+	stmtPlain := mustParseStatement(t, ctx, "create table t (a int) engine = kafka")
 	require.Nil(t, stmtPlain.(*tree.CreateTable).KafkaParam)
-	_, err = ParseOne(ctx, "create table kafka (kafka int)", 1)
-	require.NoError(t, err)
-	_, err = ParseOne(ctx, "select kafka from t", 1)
-	require.NoError(t, err)
+	mustParseStatement(t, ctx, "create table kafka (kafka int)")
+	mustParseStatement(t, ctx, "select kafka from t")
 
 	// a secret-shaped option key is redacted on re-render
-	stmtSec, err := ParseOne(ctx, "create external table kt3 (a int) engine = kafka with ('brokers'='h:9092','topic'='t','sasl_password'='hunter2')", 1)
-	require.NoError(t, err)
+	stmtSec := mustParseStatement(t, ctx, "create external table kt3 (a int) engine = kafka with ('brokers'='h:9092','topic'='t','sasl_password'='hunter2')")
 	fSec := tree.String(stmtSec, dialect.MYSQL)
 	require.NotContains(t, fSec, "hunter2")
 	require.Contains(t, fSec, "<redacted>")

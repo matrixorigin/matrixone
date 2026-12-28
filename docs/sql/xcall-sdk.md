@@ -333,8 +333,8 @@ null bitmap it returns a clean copy. It adds no field to `Vector`.
   then `xcall_sdk.so` on the dynamic loader's search path, where the images install it
   (`/usr/local/lib`).
 - Loaded once per process in mo-service startup, before services start.
-- At startup mo-service requires a compatible SDK with `XCUsearch_FilteredSearch`,
-  `XCUsearch_Get` and `XCPBitmap_V1`. If any binding is unavailable, `xcall.Ready` reports
+- At startup mo-service requires a compatible SDK with `XCUsearch_FilteredSearch`
+  and `XCPBitmap_V1`. If either binding is unavailable, `xcall.Ready` reports
   the missing or incompatible symbol before the server starts. Deploy the
   SDK together with the binary. A standalone caller loads the SDK on first
   use and gets an error if the required operation is unavailable.

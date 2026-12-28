@@ -106,7 +106,7 @@ func TestPublicationViewBindingMarkerRefusesUdfBinding(t *testing.T) {
 
 	t.Run("publication policy precedes provenance guards", func(t *testing.T) {
 		markedContext := defines.WithPublicationViewBinding(t.Context())
-		compiler := NewMockCompilerContext(true, newPlanTestProcess(t))
+		compiler := newTestCompiler(t, true)
 		compiler.SetContext(markedContext)
 		builder := &QueryBuilder{
 			compCtx:                     compiler,
@@ -190,13 +190,11 @@ func TestPublicationViewBindingMarkerStopsAtMetadataBoundary(t *testing.T) {
 
 	build := func(t *testing.T, ctx context.Context, sql string) *Plan {
 		t.Helper()
-		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx, sql)
 		t.Cleanup(stmt.Free)
 		compiler := NewMockCompilerContext(true, proc)
 		compiler.SetContext(ctx)
-		bound, err := BuildPlan(compiler, stmt.(*tree.Select), false, nil)
-		require.NoError(t, err)
+		bound := mustBuildPlan(t, compiler, stmt.(*tree.Select))
 		return bound
 	}
 	markedCtx := defines.WithPublicationViewBinding(context.Background())
@@ -312,13 +310,11 @@ func TestPublicationViewBindingMarkerSkipsComparisonFolds(t *testing.T) {
 
 	buildProbe := func(t *testing.T, ctx context.Context, sql string) *Plan {
 		t.Helper()
-		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx, sql)
 		t.Cleanup(stmt.Free)
 		compiler := NewMockCompilerContext(true, proc)
 		compiler.SetContext(ctx)
-		bound, err := BuildPlan(compiler, stmt.(*tree.Select), false, nil)
-		require.NoError(t, err)
+		bound := mustBuildPlan(t, compiler, stmt.(*tree.Select))
 		return bound
 	}
 	resetDisabled := func(t *testing.T) {
@@ -426,13 +422,11 @@ func TestPublicationViewBindingMarkerSkipsStringLengthInference(t *testing.T) {
 
 	buildProbe := func(t *testing.T, ctx context.Context, sql string) *Plan {
 		t.Helper()
-		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx, sql)
 		t.Cleanup(stmt.Free)
 		compiler := NewMockCompilerContext(true, proc)
 		compiler.SetContext(ctx)
-		bound, err := BuildPlan(compiler, stmt.(*tree.Select), false, nil)
-		require.NoError(t, err)
+		bound := mustBuildPlan(t, compiler, stmt.(*tree.Select))
 		return bound
 	}
 	resetDisabled := func(t *testing.T) {
@@ -528,13 +522,11 @@ func TestPublicationViewBindingMarkerRefusesCorrelatedAggregateSpineProof(t *tes
 
 	buildProbe := func(t *testing.T, ctx context.Context, sql string) *Plan {
 		t.Helper()
-		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, ctx, sql)
 		t.Cleanup(stmt.Free)
 		compiler := NewMockCompilerContext(true, proc)
 		compiler.SetContext(ctx)
-		bound, err := BuildPlan(compiler, stmt.(*tree.Select), false, nil)
-		require.NoError(t, err)
+		bound := mustBuildPlan(t, compiler, stmt.(*tree.Select))
 		return bound
 	}
 	resetDisabled := func(t *testing.T) {
@@ -599,11 +591,10 @@ func TestPublicationViewBindingMarkerGatesEagerFrameBoundEvaluation(t *testing.T
 		t.Helper()
 		// Binding through the real function registry produces a call the
 		// ordinary executor can evaluate, unlike a hand-crafted overload id.
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), "+", []*plan.Expr{
+		bound := mustBindFunction(t, context.Background(), "+", []*plan.Expr{
 			makePlan2Int64ConstExprWithType(1),
 			makePlan2Int64ConstExprWithType(2),
 		})
-		require.NoError(t, err)
 		return bound
 	}
 	typ := func() *plan.Type {
@@ -1073,9 +1064,7 @@ func TestPublicationViewBindingMarkerKeepsProbeLiteralStatements(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select n_nationkey from tpch.nation limit 0", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select n_nationkey from tpch.nation limit 0")
 	t.Cleanup(stmt.Free)
 
 	for _, ctx := range []context.Context{
@@ -1084,8 +1073,7 @@ func TestPublicationViewBindingMarkerKeepsProbeLiteralStatements(t *testing.T) {
 	} {
 		compiler := NewMockCompilerContext(true, proc)
 		compiler.SetContext(ctx)
-		bound, err := BuildPlan(compiler, stmt.(*tree.Select), false, nil)
-		require.NoError(t, err)
+		bound := mustBuildPlan(t, compiler, stmt.(*tree.Select))
 		limitSeen := false
 		for _, node := range bound.GetQuery().Nodes {
 			if node.GetLimit() != nil {

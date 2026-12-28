@@ -17,6 +17,7 @@ package types
 import (
 	"bytes"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -144,6 +145,19 @@ func TestCompareRawDecimalScale(t *testing.T) {
 			require.NoError(t, err)
 			return EncodeFixed(d)[:oid.TypeLen()]
 		}
+		// A trailing digit in the first discarded word must still break
+		// the tie after reducing by several powers of ten.
+		scale := min(oid.ToType().Width, int32(65)) - 1
+		tail := "." + strings.Repeat("0", int(scale)-1) + "1"
+		for _, prefix := range []string{"0", "1", "-1"} {
+			coarse, fine := val(prefix, 0), val(prefix+tail, scale)
+			want := -1
+			if prefix == "-1" {
+				want = 1
+			}
+			require.Equal(t, want, CompareRaw(coarse, fine, oid, 0, scale))
+			require.Equal(t, -want, CompareRaw(fine, coarse, oid, scale, 0))
+		}
 		texts := []string{"-123.46", "-123.45", "0.00", "123.45", "123.46"}
 		for i, x := range texts {
 			for j, y := range texts {
@@ -152,6 +166,13 @@ func TestCompareRawDecimalScale(t *testing.T) {
 				require.Equal(t, want, CompareRaw(val(x, 5), val(y, 2), oid, 5, 2), "%s %s %s", oid.String(), x, y)
 			}
 		}
+	}
+
+	// At whole 19-digit boundaries no partial word remains.
+	for scale := int32(19); scale <= 57; scale += 19 {
+		fine, err := ParseDecimal256("1", 65, scale)
+		require.NoError(t, err)
+		require.Zero(t, CompareDecimal256WithScale(Decimal256{B0_63: 1}, fine, 0, scale))
 	}
 
 	// values that overflow at the other scale

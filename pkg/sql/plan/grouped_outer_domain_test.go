@@ -20,18 +20,18 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 func groupedOuterDomainTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
-	b := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(newPlanTestProcess(t)), false, false)
+	b := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(testutil.NewPlanProcess(t)), false, false)
 	b.syntheticNDVCols = make(map[[2]int32]struct{})
 	keyType := plan.Type{Id: int32(types.T_int64)}
 	valType := plan.Type{Id: int32(types.T_decimal64), Width: 7, Scale: 2}
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		e, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
-		require.NoError(t, err)
+		e := mustBindFunction(t, b.GetContext(), name, args)
 		return e
 	}
 	groups := make([]*plan.Node, 0, 3)

@@ -37,8 +37,7 @@ func TestPrefixInSerializedCandidatesUseTupleOverload(t *testing.T) {
 			Typ:  left.Typ,
 			Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{}},
 		}
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, right})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "prefix_in", []*Expr{left, right})
 		require.Equal(t, expected.GetEncodedOverloadID(), expr.GetF().Func.Obj)
 		require.Equal(t, int32(types.T_tuple), expr.GetF().Args[1].Typ.Id)
 		require.Equal(t, int32(types.T_varchar), right.Typ.Id)
@@ -49,8 +48,7 @@ func TestPrefixInSerializedCandidatesUseTupleOverload(t *testing.T) {
 			Typ:  planpb.Type{Id: int32(types.T_tuple)},
 			Expr: &planpb.Expr_Fold{Fold: &planpb.FoldVal{}},
 		}
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, right})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "prefix_in", []*Expr{left, right})
 		require.Equal(t, expected.GetEncodedOverloadID(), expr.GetF().Func.Obj)
 		require.Equal(t, int32(types.T_tuple), expr.GetF().Args[1].Typ.Id)
 	})
@@ -80,8 +78,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 				candidate, MakePlan2StringConstExprWithType("never"),
 			}}},
 		}
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, rhs})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "prefix_in", []*Expr{left, rhs})
 		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
 		require.Len(t, expr.GetF().Args, 3)
 		require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
@@ -94,8 +91,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 			Typ:  planpb.Type{Id: int32(types.T_tuple)},
 			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{candidate, numeric}}},
 		}
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, rhs})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "prefix_in", []*Expr{left, rhs})
 		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
 		require.Equal(t, int32(types.T_varchar), expr.GetF().Args[2].Typ.Id)
 		require.Same(t, numeric, rhs.GetList().List[1])
@@ -117,8 +113,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 			Typ:  left.Typ,
 			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{candidate}}},
 		}
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, rhs})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "prefix_in", []*Expr{left, rhs})
 		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
 		require.Len(t, expr.GetF().Args, 2)
 		require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
@@ -126,8 +121,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 	})
 
 	t.Run("scalar_uses_row_function", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, candidate})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "prefix_in", []*Expr{left, candidate})
 		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
 		require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
 		require.False(t, ExprIsZonemappable(ctx, expr), "row-dependent prefix predicates cannot be evaluated from column extrema")
@@ -137,8 +131,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 		for _, oid := range []types.T{types.T_char, types.T_varchar, types.T_text, types.T_binary, types.T_varbinary, types.T_blob} {
 			t.Run(oid.String(), func(t *testing.T) {
 				candidate := GetColExpr(planpb.Type{Id: int32(oid)}, 0, 1)
-				expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, candidate})
-				require.NoError(t, err)
+				expr := mustBindFunction(t, ctx, "prefix_in", []*Expr{left, candidate})
 				require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
 				require.Equal(t, int32(oid), expr.GetF().Args[1].Typ.Id)
 				require.False(t, ExprIsZonemappable(ctx, expr))
@@ -152,8 +145,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 	})
 
 	t.Run("constant_scalar_keeps_prefix_in", func(t *testing.T) {
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, MakePlan2StringConstExprWithType("a")})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "prefix_in", []*Expr{left, MakePlan2StringConstExprWithType("a")})
 		require.Equal(t, "prefix_in", expr.GetF().Func.ObjName)
 		require.Equal(t, scalar.GetEncodedOverloadID(), expr.GetF().Func.Obj)
 		require.True(t, ExprIsZonemappable(ctx, expr))
@@ -166,8 +158,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 				MakePlan2StringConstExprWithType("a"), MakePlan2StringConstExprWithType("z"),
 			}}},
 		}
-		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, rhs})
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx, "prefix_in", []*Expr{left, rhs})
 		require.Equal(t, "prefix_in", expr.GetF().Func.ObjName)
 		require.Equal(t, tuple.GetEncodedOverloadID(), expr.GetF().Func.Obj)
 	})

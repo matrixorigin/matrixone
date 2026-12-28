@@ -15,6 +15,7 @@
 package function
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -133,24 +134,17 @@ func TestDecimal256CompareFns(t *testing.T) {
 	)
 }
 
-func TestDecimal256CompareScaleOverflowReturnsError(t *testing.T) {
+func TestDecimal256CompareBeyondCommonScale(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	dec0 := types.New(types.T_decimal256, 65, 0)
-	dec2 := types.New(types.T_decimal256, 65, 2)
-
-	left := types.Decimal256{
-		B0_63:    ^uint64(0),
-		B64_127:  ^uint64(0),
-		B128_191: ^uint64(0),
-		B192_255: ^uint64(0) >> 1,
-	}
-	right := mustParseDecimal256(t, "0.00", 2)
-
-	checkFunction(t, proc, equalFn,
-		wantFunctionError(types.T_bool.ToType()),
-		NewFunctionTestInput(dec0, []types.Decimal256{left}, nil),
-		NewFunctionTestInput(dec2, []types.Decimal256{right}, nil),
-	)
+	// Both inputs fit their declarations. Scaling 10^60 up by 29 does not.
+	x := mustParseDecimal256(t, "1"+strings.Repeat("0", 60), 0)
+	y := mustParseDecimal256(t, "1.00000000000000000000000000001", 29)
+	coarse := NewFunctionTestInput(types.New(types.T_decimal256, 65, 0), []types.Decimal256{x, x.Minus(), {}}, nil)
+	fine := NewFunctionTestConstInput(types.New(types.T_decimal256, 65, 29), []types.Decimal256{y}, nil)
+	want := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, true, true}, nil)
+	checkFunction(t, proc, lessThanFn, want, coarse, fine)
+	checkFunction(t, proc, greatThanFn, want, fine, coarse)
+	checkFunction(t, proc, equalFn, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, nil), coarse, fine)
 }
 
 func TestDecimal256RangeAndInOperators(t *testing.T) {

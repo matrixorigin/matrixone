@@ -24,10 +24,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -46,21 +46,16 @@ func TestLeastGreatestCollationSQLNull(t *testing.T) {
 			}
 			for _, call := range calls {
 				t.Run(name+"/"+call, func(t *testing.T) {
-					proc := newPlanTestProcess(t)
+					proc := testutil.NewPlanProcess(t)
 					ctx := NewMockCompilerContext(false, proc)
-					stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+name+"("+call+")", 1)
-					require.NoError(t, err)
-					defer stmt.Free()
-					built, err := BuildPlan(ctx, stmt, false, nil)
-					require.NoError(t, err)
+					built := mustPlanWithContext(t, t.Context(), ctx, "select "+name+"("+call+")")
 					qry := built.GetQuery()
 					expr := qry.Nodes[qry.Steps[0]].ProjectList[0]
 					data, err := expr.Marshal()
 					require.NoError(t, err)
 					decoded := &planpb.Expr{}
 					require.NoError(t, decoded.Unmarshal(data))
-					executor, err := colexec.NewExpressionExecutor(proc, decoded)
-					require.NoError(t, err)
+					executor := mustNewExecutor(t, proc, decoded)
 					defer executor.Free()
 					result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 					require.NoError(t, err)
@@ -72,7 +67,7 @@ func TestLeastGreatestCollationSQLNull(t *testing.T) {
 }
 
 func TestLeastGreatestCollationPersistedAdmissionAndViewRead(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	proc := ctx.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	for _, key := range []string{moruntime.MOProtocolVersion, moruntime.PersistedExpressionProtocolFloor, moruntime.PersistedExpressionProtocolAuthoringFloor} {
@@ -103,8 +98,7 @@ func TestLeastGreatestCollationPersistedAdmissionAndViewRead(t *testing.T) {
 	for _, name := range []string{"least", "greatest"} {
 		t.Run(name+"/owner", func(t *testing.T) {
 			col := &Expr{Typ: typ.PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
-			expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, name, []*Expr{col, DeepCopyExpr(col)})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, proc.Ctx, name, []*Expr{col, DeepCopyExpr(col)})
 			required, err := RequiredPersistedExpressionProtocolVersion(expr)
 			require.NoError(t, err)
 			require.Equal(t, defines.MORPCVersion117, required)

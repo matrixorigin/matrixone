@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -213,7 +212,7 @@ func TestMigrationFallbackPreservesOtherAdmissionRules(t *testing.T) {
 
 func TestRoutineManagerHandlerWaitsForSourceExportCleanup(t *testing.T) {
 	const connID = uint32(34317)
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	protocol := ses.GetResponser().MysqlRrWr()
 	routine := NewRoutine(context.Background(), protocol, getPu("").SV)
 	routine.setSession(ses)

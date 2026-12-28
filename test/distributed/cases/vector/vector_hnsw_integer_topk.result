@@ -1,0 +1,138 @@
+drop database if exists hnsw_integer_topk;
+create database hnsw_integer_topk;
+use hnsw_integer_topk;
+set experimental_hnsw_index = 1;
+create table ip(id bigint primary key, v vecuint8(8192));
+insert into ip values (1, cast(concat('[',repeat('255,1,',4095),'255,1]') as vecuint8(8192))), (2, cast(concat('[254,',repeat('255,',4095),repeat('1,',4095),'1]') as vecuint8(8192)));
+create index ix using hnsw on ip(v) op_type 'vector_ip_ops';
+explain select id, inner_product(v,cast(concat('[',repeat('255,',8191),'255]') as vecuint8(8192))) as d from ip order by d limit 2;
+-- @regex("Vector Index Scan on ix", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (ip.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hnsw_integer_topk.ip  𝄀
+                    Filter Cond: (ip.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: ip.id  𝄀
+              ->  Vector Index Scan on ix [inner_product]  𝄀
+                    Vector Index: ix, Metric: inner_product, Candidate Limit: 2
+select id from ip order by inner_product(v,cast(concat('[',repeat('255,',8191),'255]') as vecuint8(8192))) limit 1;
+➤ id[-5,64,0]  𝄀
+1
+select id from ip order by inner_product(v,cast(concat('[',repeat('255,',8191),'255]') as vecuint8(8192))) limit 2 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2
+select id from (select id, inner_product(v,cast(concat('[',repeat('255,',8191),'255]') as vecuint8(8192))) as d from ip order by d limit 2) r where d = -267386880;
+➤ id[-5,64,0]  𝄀
+1
+alter table ip alter reindex ix hnsw force_sync;
+select id from ip order by inner_product(v,cast(concat('[',repeat('255,',8191),'255]') as vecuint8(8192))) limit 2;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2
+create table wide_ip(id bigint primary key, v vecuint8(2048));
+insert into wide_ip values (3,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))), (-1,cast(concat('[',repeat('255,',2047),'3]') as vecuint8(2048))), (2,cast(concat('[',repeat('255,',2047),'2]') as vecuint8(2048))), (4,cast(concat('[',repeat('255,',2047),'0]') as vecuint8(2048)));
+create index ix using hnsw on wide_ip(v) op_type 'vector_ip_ops';
+explain select id from wide_ip order by inner_product(v,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))) limit 2;
+-- @regex("Vector Index Scan on ix", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (wide_ip.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hnsw_integer_topk.wide_ip  𝄀
+                    Filter Cond: (wide_ip.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: wide_ip.id  𝄀
+              ->  Vector Index Scan on ix [inner_product]  𝄀
+                    Vector Index: ix, Metric: inner_product, Candidate Limit: 2
+select id from wide_ip order by inner_product(v,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))) limit 2;
+➤ id[-5,64,0]  𝄀
+-1  𝄀
+2
+select id from (select id, inner_product(v,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))) as d from wide_ip order by d limit 4) r where d = -133106178;
+➤ id[-5,64,0]  𝄀
+-1
+alter table wide_ip alter reindex ix hnsw force_sync;
+select id from (select id, inner_product(v,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))) as d from wide_ip order by d limit 4) r where d = -133106177;
+➤ id[-5,64,0]  𝄀
+2
+create table cu(id bigint primary key, v vecuint8(2));
+insert into cu values (1,'[254,250]'), (2,'[255,251]');
+create index ix using hnsw on cu(v) op_type 'vector_cosine_ops';
+explain select id, cosine_distance(v,cast('[255,251]' as vecuint8(2))) as d from cu order by d limit 2;
+-- @regex("Vector Index Scan on ix", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (cu.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hnsw_integer_topk.cu  𝄀
+                    Filter Cond: (cu.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: cu.id  𝄀
+              ->  Vector Index Scan on ix [cosine_distance]  𝄀
+                    Vector Index: ix, Metric: cosine_distance, Candidate Limit: 2
+select id from cu order by cosine_distance(v,cast('[255,251]' as vecuint8(2))) limit 1;
+➤ id[-5,64,0]  𝄀
+2
+select id from cu order by cosine_distance(v,cast('[255,251]' as vecuint8(2))) limit 2 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+2  𝄀
+1
+select id from (select id, cosine_distance(v,cast('[255,251]' as vecuint8(2))) as d from cu order by d limit 2) r where d > 0;
+➤ id[-5,64,0]  𝄀
+1
+alter table cu alter reindex ix hnsw force_sync;
+select id from cu order by cosine_distance(v,cast('[255,251]' as vecuint8(2))) limit 2;
+➤ id[-5,64,0]  𝄀
+2  𝄀
+1
+create table ci(id bigint primary key, v vecint8(2));
+insert into ci values (1,'[126,3]'), (2,'[127,3]');
+create index ix using hnsw on ci(v) op_type 'vector_cosine_ops';
+explain select id, cosine_distance(v,cast('[127,3]' as vecint8(2))) as d from ci order by d limit 2;
+-- @regex("Vector Index Scan on ix", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (ci.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hnsw_integer_topk.ci  𝄀
+                    Filter Cond: (ci.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: ci.id  𝄀
+              ->  Vector Index Scan on ix [cosine_distance]  𝄀
+                    Vector Index: ix, Metric: cosine_distance, Candidate Limit: 2
+select id from ci order by cosine_distance(v,cast('[127,3]' as vecint8(2))) limit 1;
+➤ id[-5,64,0]  𝄀
+2
+select id from ci order by cosine_distance(v,cast('[127,3]' as vecint8(2))) limit 2 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+2  𝄀
+1
+select id from (select id, cosine_distance(v,cast('[127,3]' as vecint8(2))) as d from ci order by d limit 2) r where d > 0;
+➤ id[-5,64,0]  𝄀
+1
+alter table ci alter reindex ix hnsw force_sync;
+select id from ci order by cosine_distance(v,cast('[127,3]' as vecint8(2))) limit 2;
+➤ id[-5,64,0]  𝄀
+2  𝄀
+1
+set experimental_hnsw_index = 0;
+drop database hnsw_integer_topk;

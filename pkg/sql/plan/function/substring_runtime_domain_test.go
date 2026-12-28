@@ -67,8 +67,7 @@ func TestSubstringExactBinaryStaticDomain(t *testing.T) {
 				input.GetNulls().Add(2)
 				two := makeBinaryStringInt64Input(t, proc, []int64{2, 2, 2})
 				defer two.Free(mp)
-				left, err := GetFunctionByName(proc.Ctx, "left", []types.Type{*input.GetType(), *two.GetType()})
-				require.NoError(t, err)
+				left := mustResolveFunction(t, proc.Ctx, "left", []types.Type{*input.GetType(), *two.GetType()})
 				source, err := RunFunctionDirectly(proc, left.GetEncodedOverloadID(), []*vector.Vector{input, two}, 3)
 				require.NoError(t, err)
 				defer source.Free(mp)
@@ -93,8 +92,7 @@ func TestSubstringExactBinaryStaticDomain(t *testing.T) {
 				for i, input := range inputs {
 					inputTypes[i] = *input.GetType()
 				}
-				resolved, err := GetFunctionByName(proc.Ctx, "substring", inputTypes)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, proc.Ctx, "substring", inputTypes)
 				_, cast := resolved.ShouldDoImplicitTypeCast()
 				require.False(t, cast)
 				output, err := RunFunctionDirectly(proc, resolved.GetEncodedOverloadID(), inputs, 3)

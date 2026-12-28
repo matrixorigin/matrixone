@@ -190,14 +190,12 @@ func TestIncompleteCalendarOverloadSelection(t *testing.T) {
 			{"week", WEEK, 5, []types.Type{types.T_int64.ToType()}},
 			{"datediff", DATEDIFF, 2, []types.Type{types.T_date.ToType()}},
 		} {
-			fn, err := GetFunctionByName(proc.Ctx, tc.name, append([]types.Type{source.ToType()}, tc.extra...))
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, tc.name, append([]types.Type{source.ToType()}, tc.extra...))
 			require.Equal(t, EncodeOverloadID(int32(tc.fid), int32(tc.id)), fn.GetEncodedOverloadID(), "%s %s", source, tc.name)
 		}
 	}
 	for _, typ := range []types.T{types.T_date, types.T_datetime, types.T_timestamp} {
-		fn, err := GetFunctionByName(proc.Ctx, "datediff", []types.Type{typ.ToType(), types.T_varchar.ToType()})
-		require.NoError(t, err)
+		fn := mustResolveFunction(t, proc.Ctx, "datediff", []types.Type{typ.ToType(), types.T_varchar.ToType()})
 		require.Equal(t, EncodeOverloadID(DATEDIFF, 3), fn.GetEncodedOverloadID())
 		cast, ok := fn.ShouldDoImplicitTypeCast()
 		if typ != types.T_date {
@@ -310,11 +308,9 @@ func TestIncompleteTemporalLegacyBinding(t *testing.T) {
 		{"week", []types.Type{text, types.T_int64.ToType()}, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			current, err := GetFunctionByName(context.Background(), tc.name, tc.inputs)
-			require.NoError(t, err)
+			current := mustResolveFunction(t, context.Background(), tc.name, tc.inputs)
 			require.GreaterOrEqual(t, current.overloadId, tc.released)
-			legacy, err := GetFunctionByName(WithLegacyIncompleteTemporalStrings(context.Background()), tc.name, tc.inputs)
-			require.NoError(t, err)
+			legacy := mustResolveFunction(t, WithLegacyIncompleteTemporalStrings(context.Background()), tc.name, tc.inputs)
 			require.Less(t, legacy.overloadId, tc.released)
 			require.True(t, legacy.needCast, "released registry must retain its typed input conversion")
 		})

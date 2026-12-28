@@ -41,8 +41,7 @@ func TestAggPullupPreservesFallibleInputEvaluation(t *testing.T) {
 			intType := pbplan.Type{Id: int32(types.T_int64), NotNullable: true}
 			payload := GetColExpr(intType, 10, 2)
 			bind := func(name string, args ...*pbplan.Expr) *pbplan.Expr {
-				expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-				require.NoError(t, err)
+				expr := mustBindFunction(t, context.Background(), name, args)
 				return expr
 			}
 

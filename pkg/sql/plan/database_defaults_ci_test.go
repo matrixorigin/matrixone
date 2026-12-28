@@ -21,13 +21,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
 func TestWrappedCompilerContextKeepsScopedExecutor(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	mock := NewMockCompilerContext(false, proc)
 	for _, ctx := range []CompilerContext{
 		divPrecisionCompilerContext{CompilerContext: mock},
@@ -72,7 +73,7 @@ func TestDatabaseDefaultsMissingDatabaseError(t *testing.T) {
 		{"engine error", failure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			ctx.GetDatabaseIdFunc = func(name string, _ *Snapshot) (uint64, error) {
 				require.Equal(t, "missing", name)
 				return 0, tc.err
@@ -93,7 +94,7 @@ func TestSubscriptionShowCreateUsesSubscriberDefault(t *testing.T) {
 	databaseDefaultsProtocol(t, defines.MORPCVersion118)
 	for _, identity := range []uint32{2, 3} {
 		t.Run(map[uint32]string{2: "binary subscriber", 3: "general subscriber"}[identity], func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			mock := &optimizer.ctxt
 			def, err := buildTestCreateTableStmt(optimizer, "create table publisher_db.t(v varchar(8)) collate utf8mb4_general_ci")
 			require.NoError(t, err)

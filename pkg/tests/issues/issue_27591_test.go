@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -33,35 +32,31 @@ func TestIssue27591BinaryPreparedDatalinkValidation(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		defer db.Close()
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
 			_, _ = db.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", dbName))
 		}()
-		mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
-		mustExec(t, ctx, conn, "create table dl (id int primary key, value datalink)")
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, "create table dl (id int primary key, value datalink)")
 
 		_, textErr := conn.ExecContext(ctx, "insert into dl values (1, 'not-a-datalink')")
 		require.Error(t, textErr)
 		var textMySQLErr *mysql.MySQLError
 		require.ErrorAs(t, textErr, &textMySQLErr)
 
-		stmt, err := conn.PrepareContext(ctx, "insert into dl values (?, ?)")
-		require.NoError(t, err)
+		stmt := testutils.RequirePrepare(t, ctx, conn, "insert into dl values (?, ?)")
 		defer stmt.Close()
 
 		_, binaryErr := stmt.ExecContext(ctx, int64(2), "not-a-datalink")
@@ -75,7 +70,7 @@ func TestIssue27591BinaryPreparedDatalinkValidation(t *testing.T) {
 		require.Zero(t, rows)
 
 		const validDatalink = "file:///tmp/issue-27591.txt"
-		_, err = stmt.ExecContext(ctx, int64(3), validDatalink)
+		_, err := stmt.ExecContext(ctx, int64(3), validDatalink)
 		require.NoError(t, err)
 
 		var id int

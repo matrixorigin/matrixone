@@ -11259,9 +11259,11 @@ func bindFuncExprImplByPlanExpr(
 					// 重建公共字符串类型不能重置原有排序身份；字符集与版本必须一起传递。
 					commonType = types.MergeStringCollationMetadata(commonType, []types.Type{argsType[0], argsType[2]})
 					adjustControlFlowVarcharMetadata(args, argsType, []int{0, 2}, &commonType)
-					// An unknown result bound (for example JSON -> TEXT) cannot
-					// be bounded by only the other argument's declared capacity.
-					unbounded := commonType.Width == 0
+					// An ordinary TEXT result has width zero even for bounded
+					// character inputs. Derive their capacity from the inputs
+					// below. Other conversions (e.g. JSON) may be unbounded.
+					bothText := isCharacterStringType(args[0].Typ.Id) && isCharacterStringType(args[2].Typ.Id)
+					unbounded := commonType.Width == 0 && !bothText
 					for _, idx := range []int{0, 2} {
 						if argsType[idx].Oid == types.T_blob {
 							// 提升家族时也要保留 BLOB 的二进制类型身份。
@@ -12589,6 +12591,29 @@ func adjustControlFlowMetadata(name string, args []*Expr, argTypes []types.Type,
 	conservativeReturnType := *returnType
 	changed := false
 	switch {
+	case returnType.Oid == types.T_text:
+		// TEXT width bounds storage. Keep the wider result for CTAS without
+		// copying a branch whose only change is a larger byte capacity.
+		if len(argsCastType) != len(args) || len(argTypes) != len(args) {
+			return
+		}
+		for _, idx := range valueIndexes {
+			src, dst := argTypes[idx], argsCastType[idx]
+			// Zero denotes ordinary TEXT on a destination. A zero-width
+			// source expression has no proven byte bound.
+			if dst.Width == 0 {
+				dst.Width = types.MaxStringSize
+			}
+			widens := dst.Width == types.MaxLongTextLen || src.Width > 0 && src.Width < dst.Width
+			if src.Oid != types.T_text || !widens {
+				continue
+			}
+			dst.Width = src.Width
+			if src.Eq(dst) {
+				argsCastType[idx] = src
+			}
+		}
+		return
 	case returnType.Oid == types.T_varchar:
 		changed = adjustControlFlowVarcharMetadata(args, argTypes, valueIndexes, returnType)
 	case returnType.Oid == types.T_varbinary:
