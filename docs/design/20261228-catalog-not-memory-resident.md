@@ -22,7 +22,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | in review |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36613 | in review |
 | **4** | **TN: tables on demand** | | |
-| 4.1 | Detailed design | #PR41 | in review |
+| 4.1 | Detailed design | #36633 | in review |
 | 4.2 | Checkpoint, GC, merge and storage usage stop walking all tables | | planned |
 | 4.3 | Load a table when it is opened; compare with the resident one in tests | | planned |
 | 4.4 | Unload by cache replacement, with pins and a budget | | planned |
