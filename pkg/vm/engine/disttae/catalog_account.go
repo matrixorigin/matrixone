@@ -137,3 +137,24 @@ func (e *Engine) newCatalogReadTxn(ctx context.Context, ts timestamp.Timestamp, 
 	}
 	return op, nil
 }
+
+// PrefetchCatalogTables starts to load an account and to subscribe some of its
+// tables in mo_catalog. Without it, the statements that read these tables wait
+// for one subscription after the other. It does not wait, and the statements
+// find and report any error themselves.
+func (e *Engine) PrefetchCatalogTables(ctx context.Context, account uint32, names ...string) {
+	go func() {
+		cc, pin, err := e.acquireCatalog(ctx, account)
+		if err != nil {
+			return
+		}
+		defer pin.Release()
+		for _, name := range names {
+			if item := cc.GetTableByName(account, catalog.MO_CATALOG_ID, name); item != nil {
+				go func() {
+					_ = e.TryToSubscribeTable(ctx, uint64(account), item.DatabaseId, item.Id, item.DatabaseName, item.Name)
+				}()
+			}
+		}
+	}()
+}
