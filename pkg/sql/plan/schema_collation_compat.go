@@ -66,6 +66,7 @@ func legacyCollationCast(expr *Expr) *plan.Function {
 				fn.Args[1].Typ.EnumEncoding == expr.Typ.EnumEncoding &&
 				(types.T(source.Typ.Id) == types.T_blob || types.T(source.Typ.Id) == types.T_binary ||
 					types.T(source.Typ.Id) == types.T_varbinary || source.GetLit().GetIsBin() ||
+					isCharacterPlanOID(types.T(source.Typ.Id)) && source.Typ.EnumEncoding == uint32(types.CharsetBinary) ||
 					legacyCollationCast(source) != nil) {
 			return fn
 		}
@@ -177,6 +178,20 @@ func restoreLegacyCollationCall(ctx context.Context, old, rebound *plan.Function
 	rebound.Func = getFunctionObjRef(old.GetFunc().GetObj(), rebound.GetFunc().GetObjName())
 }
 
+// validateBinaryTextExpr inserts this bridge for character values whose
+// bytes need validation. A character producer may carry binary provenance
+// even when its own charset metadata is legacy.
+func unwrapCollationValidationBlobBridge(expr *plan.Expr) *plan.Expr {
+	fn := expr.GetF()
+	if fn != nil && !fn.SyntaxExplicitCast && fn.GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, 0) &&
+		expr.Typ.Id == int32(types.T_blob) && len(fn.Args) == 2 && fn.Args[0] != nil &&
+		fn.Args[1].GetT() != nil && fn.Args[1].Typ.Id == int32(types.T_blob) &&
+		isCharacterPlanOID(types.T(fn.Args[0].Typ.Id)) {
+		return fn.Args[0]
+	}
+	return expr
+}
+
 func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr) *Expr {
 	if cast.SyntaxExplicitCast {
 		return nil
@@ -213,6 +228,9 @@ func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr)
 				return nil
 			}
 			input = next.Args[0]
+			if isCharacterPlanOID(types.T(cast.Args[0].Typ.Id)) {
+				input = unwrapCollationValidationBlobBridge(input)
+			}
 		} else if slot13 || cast.Args[0].Typ.Id != int32(types.T_text) {
 			return nil
 		} else {

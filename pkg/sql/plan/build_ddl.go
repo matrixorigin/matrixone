@@ -2614,13 +2614,16 @@ func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bo
 			oldFn.Args[1].Typ.Scale == newFn.Args[1].Typ.Scale &&
 			sameTypeMemberDomain(&oldFn.Args[1].Typ, &newFn.Args[1].Typ) &&
 			sameTypeMemberDomain(&oldCore.Typ, &(*newCore).Typ) &&
-			oldFn.Args[1].Typ.Width == oldFn.Args[0].Typ.Width &&
-			newFn.Args[1].Typ.Width == newFn.Args[0].Typ.Width &&
 			oldCore.Typ.Width == oldFn.Args[1].Typ.Width && (*newCore).Typ.Width == newFn.Args[1].Typ.Width &&
 			!schemaExprColumnTypeIDChanged(oldFn.Args[0], newFn.Args[0]) {
-			// CAST13 validates the whole value. Its width marker is derived from
-			// the input; preserve the freshly validated target on a width retype.
-			argc = 1
+			oldSource := unwrapCollationValidationBlobBridge(oldFn.Args[0])
+			newSource := unwrapCollationValidationBlobBridge(newFn.Args[0])
+			if oldSource.Typ.Id == newSource.Typ.Id && sameTypeMemberDomain(&oldSource.Typ, &newSource.Typ) &&
+				oldFn.Args[1].Typ.Width == oldSource.Typ.Width && newFn.Args[1].Typ.Width == newSource.Typ.Width {
+				// CAST13 validates the whole value. Its width marker is derived from
+				// the input; preserve the freshly validated target on a width retype.
+				argc = 1
+			}
 		}
 		if !preserveRetypedSchemaArgs(oldFn.Args[:argc], newFn.Args[:argc], changed) {
 			return nil, false

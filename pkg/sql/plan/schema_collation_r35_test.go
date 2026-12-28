@@ -60,6 +60,7 @@ func r35CarrierBindings(t *testing.T, root *Expr) []string {
 		oid := types.T(src.Typ.Id)
 		if oid == types.T_blob || oid == types.T_varbinary || oid == types.T_binary ||
 			oid == types.T_text || src.GetLit().GetIsBin() ||
+			isCharacterPlanOID(oid) && src.Typ.EnumEncoding == uint32(types.CharsetBinary) ||
 			src.GetF().GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, function.CollationValidationCastOverload) ||
 			src.GetF().GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, 0) {
 			if node.Typ.Id == int32(types.T_varchar) || node.Typ.Id == int32(types.T_text) {
@@ -144,8 +145,14 @@ func r35CompareRuntime(t *testing.T, table *TableDef, old, rebound *Expr) {
 			rows := batch.NewWithSize(3)
 			defer rows.Clean(proc.Mp())
 			rows.SetRowCount(1)
+			rows.Vecs[0] = vector.NewVec(makeTypeByPlan2Type(table.Cols[0].Typ))
+			if rows.Vecs[0].GetType().Oid == types.T_varchar {
+				require.NoError(t, vector.AppendBytes(rows.Vecs[0], []byte("122"), false, proc.Mp()))
+			} else {
+				require.NoError(t, vector.AppendFixed(rows.Vecs[0], int32(122), false, proc.Mp()))
+			}
 			rows.Vecs[1] = vector.NewVec(makeTypeByPlan2Type(table.Cols[1].Typ))
-			rows.Vecs[2] = vector.NewVec(types.New(types.T_varchar, 20, 0))
+			rows.Vecs[2] = vector.NewVec(makeTypeByPlan2Type(table.Cols[2].Typ))
 			require.NoError(t, vector.AppendBytes(rows.Vecs[1], []byte(value), false, proc.Mp()))
 			require.NoError(t, vector.AppendBytes(rows.Vecs[2], []byte("a"), false, proc.Mp()))
 			evaluate := func(expr *Expr) string {
