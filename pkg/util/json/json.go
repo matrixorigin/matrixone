@@ -51,6 +51,8 @@ import (
 	"encoding/json"
 	"io"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/itchyny/gojq"
 	"github.com/tidwall/pretty"
@@ -109,6 +111,49 @@ func UnmarshalStrict(data []byte, v any) error {
 }
 
 const errTrailingText = jsonError("json: invalid text after top-level value")
+
+// UnquoteUnicodeString decodes a JSON string, rejecting malformed UTF-8 and
+// unpaired UTF-16 escapes instead of replacing them with U+FFFD.
+func UnquoteUnicodeString(text string) (string, error) {
+	const invalidString = jsonError("json: invalid Unicode string")
+	if len(text) < 2 || text[0] != '"' || text[len(text)-1] != '"' || !utf8.ValidString(text) {
+		return "", invalidString
+	}
+	var decoded string
+	if err := Unmarshal([]byte(text), &decoded); err != nil {
+		return "", err
+	}
+	// The backend already validated escape syntax. Check the source only
+	// when a replacement character could have come from an unpaired escape.
+	if !strings.ContainsRune(decoded, utf8.RuneError) {
+		return decoded, nil
+	}
+	for i := 1; i < len(text)-1; i++ {
+		if text[i] != '\\' {
+			continue
+		}
+		i++
+		if text[i] != 'u' {
+			continue
+		}
+		unit, _ := strconv.ParseUint(text[i+1:i+5], 16, 16)
+		i += 4
+		switch {
+		case unit >= 0xd800 && unit <= 0xdbff:
+			if i+6 >= len(text)-1 || text[i+1:i+3] != "\\u" {
+				return "", invalidString
+			}
+			low, _ := strconv.ParseUint(text[i+3:i+7], 16, 16)
+			if low < 0xdc00 || low > 0xdfff {
+				return "", invalidString
+			}
+			i += 6
+		case unit >= 0xdc00 && unit <= 0xdfff:
+			return "", invalidString
+		}
+	}
+	return decoded, nil
+}
 
 // MustMarshal must marshal json
 func MustMarshal(v any) []byte {
