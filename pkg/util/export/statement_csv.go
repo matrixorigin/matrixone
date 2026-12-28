@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -65,32 +66,34 @@ func openCSVRange(ctx context.Context, fs fileservice.FileService, path string, 
 // Only the input-budget error enters this path. The original object is immutable
 // and is retained on any I/O or transaction error. Archive the exact source
 // bytes before handing a storage-sized rendition to the existing fenced replay.
+//
+// Storage slots are bounded until a stream closes, so recovery holds at most
+// one storage resource at a time: the superseded reader is released first, and
+// the scan, archive and continuation streams never overlap.
 func (s *ContentReader) recoverStatementRecord(start int64) ([]string, error) {
 	src := s.statement
+	s.releaseInput()
 	raw, err := openCSVRange(s.ctx, src.fs, src.path, start, -1, fileservice.SkipAllCache)
 	if err != nil {
-		return nil, err
+		return nil, s.fail(err)
 	}
-	// Keep the buffered lookahead for the next normal record.
 	input := &recordInput{ctx: s.ctx, raw: raw, offset: start, remaining: -1}
 	buf := bufio.NewReader(input)
 	fields, usable, scanErr := readLargeStatementRow(buf, src.columns)
 	end := input.offset - int64(buf.Buffered())
+	_ = raw.Close()
 	if scanErr != nil {
-		raw.Close()
-		return nil, errors.Join(moerr.NewInternalErrorf(s.ctx, "reading statement CSV at byte %d", start), scanErr)
+		return nil, s.fail(errors.Join(moerr.NewInternalErrorf(s.ctx, "reading statement CSV at byte %d", start), scanErr))
 	}
 	if end <= start {
-		raw.Close()
-		return nil, io.ErrUnexpectedEOF
+		return nil, s.fail(io.ErrUnexpectedEOF)
 	}
 	if err = src.preserve(s.ctx, start, end, usable); err != nil {
-		raw.Close()
-		return nil, err
+		return nil, s.fail(err)
 	}
-	s.raw.Close()
-	s.raw, s.input, s.buffer = raw, input, buf
-	s.reader = newETLCSVDecoder(buf)
+	if err = s.reopenAt(end); err != nil {
+		return nil, s.fail(err)
+	}
 	if !usable {
 		if !src.started && len(fields) > 0 {
 			src.firstArchivedID = fields[0]
@@ -99,6 +102,51 @@ func (s *ContentReader) recoverStatementRecord(start int64) ([]string, error) {
 		return nil, errArchivedStatementRow
 	}
 	return fields, nil
+}
+
+// preserveDecoded archives a record the decoder already returned. The decoded
+// row stays valid; the input is reopened after the record.
+func (s *ContentReader) preserveDecoded(start, end int64) error {
+	s.releaseInput()
+	if err := s.statement.preserve(s.ctx, start, end, true); err != nil {
+		return s.fail(err)
+	}
+	if err := s.reopenAt(end); err != nil {
+		return s.fail(err)
+	}
+	return nil
+}
+
+// releaseInput closes the current object stream before recovery acquires
+// another storage resource.
+func (s *ContentReader) releaseInput() {
+	if s.raw != nil {
+		_ = s.raw.Close()
+		s.raw = nil
+	}
+}
+
+// reopenAt continues normal decoding at offset, the end of the last record.
+func (s *ContentReader) reopenAt(offset int64) error {
+	raw, err := openCSVRange(s.ctx, s.statement.fs, s.statement.path, offset, -1, 0)
+	if moerr.IsMoErrCode(err, moerr.ErrEmptyRange) {
+		raw, err = io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	if err != nil {
+		return err
+	}
+	s.raw = raw
+	s.input = &recordInput{ctx: s.ctx, raw: raw, offset: offset, remaining: -1}
+	s.buffer = bufio.NewReader(s.input)
+	s.reader = newETLCSVDecoder(s.buffer)
+	return nil
+}
+
+// fail makes a recovery error sticky. The input was released, so buffered
+// bytes from the superseded stream must not be decoded.
+func (s *ContentReader) fail(err error) error {
+	s.failed = err
+	return err
 }
 
 func (src *statementCSVRecovery) preserve(ctx context.Context, start, end int64, renderable bool) error {
@@ -110,19 +158,20 @@ func (src *statementCSVRecovery) preserve(ctx context.Context, start, end int64,
 	return nil
 }
 
+// archive copies the source range through a local staging file, so the source
+// read and the archive write never hold storage resources at the same time.
+// The S3 disk-cache fill for a streaming write would buffer the whole object,
+// and rejected diagnostics are read only for investigation.
 func (src *statementCSVRecovery) archive(ctx context.Context, path string, offset, size int64) error {
-	raw, err := openCSVRange(ctx, src.fs, src.path, offset, size, fileservice.SkipAllCache)
+	staged, sum, err := src.stage(ctx, offset, size)
 	if err != nil {
 		return err
 	}
-	defer raw.Close()
-	// The S3 disk-cache fill for a streaming write buffers the complete object.
-	// Rejected diagnostics are read only for investigation.
-	limited := &io.LimitedReader{R: raw, N: size}
-	err = src.fs.Write(ctx, fileservice.IOVector{FilePath: path, Policy: fileservice.SkipAllCache, Entries: []fileservice.IOEntry{{Size: size, ReaderForWrite: limited}}})
-	if err == nil && limited.N != 0 {
-		return io.ErrUnexpectedEOF
-	}
+	defer func() {
+		_ = staged.Close()
+		_ = os.Remove(staged.Name())
+	}()
+	err = src.fs.Write(ctx, fileservice.IOVector{FilePath: path, Policy: fileservice.SkipAllCache, Entries: []fileservice.IOEntry{{Size: size, ReaderForWrite: io.NewSectionReader(staged, 0, size)}}})
 	if !moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
 		return err
 	}
@@ -135,27 +184,45 @@ func (src *statementCSVRecovery) archive(ctx context.Context, path string, offse
 	if info.Size != size {
 		return moerr.NewSizeNotMatchNoCtx(path)
 	}
-	original, err := openCSVRange(ctx, src.fs, src.path, offset, size, fileservice.SkipAllCache)
-	if err != nil {
-		return err
-	}
-	defer original.Close()
 	archived, err := openCSVRange(ctx, src.fs, path, 0, size, fileservice.SkipAllCache)
 	if err != nil {
 		return err
 	}
-	defer archived.Close()
-	a, b := sha256.New(), sha256.New()
-	if _, err = io.CopyN(a, original, size); err != nil {
+	h := sha256.New()
+	_, err = io.CopyN(h, archived, size)
+	_ = archived.Close()
+	if err != nil {
 		return err
 	}
-	if _, err = io.CopyN(b, archived, size); err != nil {
-		return err
-	}
-	if !bytes.Equal(a.Sum(nil), b.Sum(nil)) {
+	if !bytes.Equal(sum, h.Sum(nil)) {
 		return moerr.NewInternalErrorf(ctx, "statement CSV archive differs from source at byte %d: %s", offset, path)
 	}
 	return nil
+}
+
+// stage copies the source range to a local temporary file and returns its
+// digest. The source stream is closed before stage returns.
+func (src *statementCSVRecovery) stage(ctx context.Context, offset, size int64) (*os.File, []byte, error) {
+	raw, err := openCSVRange(ctx, src.fs, src.path, offset, size, fileservice.SkipAllCache)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer raw.Close()
+	f, err := os.CreateTemp("", "mo-statement-csv-*.rejected")
+	if err != nil {
+		return nil, nil, err
+	}
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(raw, size))
+	if err == nil && n != size {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return nil, nil, err
+	}
+	return f, h.Sum(nil), nil
 }
 
 // Read one writer-generated CSV record without retaining an unbounded field.

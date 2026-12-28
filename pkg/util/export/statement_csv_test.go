@@ -27,9 +27,11 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 
@@ -159,8 +161,11 @@ func TestStatementCSVSkipsArchivedRows(t *testing.T) {
 
 func TestMergeLargeStatementFile(t *testing.T) {
 	root := t.TempDir()
-	fs, err := fileservice.NewLocalETLFS("etl", root)
+	local, err := fileservice.NewLocalETLFS("etl", root)
 	require.NoError(t, err)
+	// One storage slot: listings, input streams, archives and the deletion
+	// must not overlap, both on the failed attempt and on the retry.
+	fs := newBoundedFS(local, 1)
 	const file = "sys/logs/2026/12/17/statement_info/run.csv"
 	cols := make([]table.Column, 20)
 	cols[19].Name = "exec_plan"
@@ -222,13 +227,169 @@ func TestMergeLargeStatementFile(t *testing.T) {
 		} else {
 			mock.ExpectExec("load").WillReturnResult(sqlmock.NewResult(0, 3))
 			mock.ExpectCommit()
-			require.NoError(t, merge.doMergeFiles(t.Context(), []*FileMeta{{FilePath: file}}))
+			require.NoError(t, merge.Main(t.Context()))
 			_, err = fs.StatFile(t.Context(), file)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
 		}
 		require.Eventually(t, func() bool { return mock.ExpectationsWereMet() == nil }, time.Second, time.Millisecond)
+		require.Zero(t, fs.inUse())
 	}
+	require.Equal(t, 1, fs.peak)
 	archives, err := filepath.Glob(filepath.Join(root, file+".*.rejected"))
 	require.NoError(t, err)
 	require.Len(t, archives, 1)
+}
+
+// boundedFS admits a fixed number of storage operations, as the S3 slots do.
+// An open read stream holds its slot until it is closed or a read fails.
+type boundedFS struct {
+	fileservice.FileService
+	slots chan struct{}
+	peak  int
+}
+
+func newBoundedFS(fs fileservice.FileService, capacity int) *boundedFS {
+	return &boundedFS{FileService: fs, slots: make(chan struct{}, capacity)}
+}
+
+func (b *boundedFS) acquire(ctx context.Context) error {
+	select {
+	case b.slots <- struct{}{}:
+		b.peak = max(b.peak, len(b.slots))
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2 * time.Second):
+		// Callers are sequential, so a slot that is still held is held by the caller.
+		return moerr.NewInternalErrorNoCtx("storage capacity exhausted by nested operations")
+	}
+}
+
+func (b *boundedFS) release() { <-b.slots }
+
+func (b *boundedFS) inUse() int { return len(b.slots) }
+
+type boundedStream struct {
+	r       io.ReadCloser
+	release func()
+}
+
+func (s *boundedStream) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil {
+		s.release()
+	}
+	return n, err
+}
+
+func (s *boundedStream) Close() error {
+	s.release()
+	return s.r.Close()
+}
+
+func (b *boundedFS) Read(ctx context.Context, vec *fileservice.IOVector) error {
+	if err := b.acquire(ctx); err != nil {
+		return err
+	}
+	if err := b.FileService.Read(ctx, vec); err != nil {
+		b.release()
+		return err
+	}
+	for _, e := range vec.Entries {
+		if e.ReadCloserForRead != nil && *e.ReadCloserForRead != nil {
+			*e.ReadCloserForRead = &boundedStream{r: *e.ReadCloserForRead, release: sync.OnceFunc(b.release)}
+			return nil
+		}
+	}
+	b.release()
+	return nil
+}
+
+func (b *boundedFS) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if err := b.acquire(ctx); err != nil {
+		return err
+	}
+	defer b.release()
+	return b.FileService.Write(ctx, vec)
+}
+
+func (b *boundedFS) StatFile(ctx context.Context, path string) (*fileservice.DirEntry, error) {
+	if err := b.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer b.release()
+	return b.FileService.StatFile(ctx, path)
+}
+
+func (b *boundedFS) Delete(ctx context.Context, paths ...string) error {
+	if err := b.acquire(ctx); err != nil {
+		return err
+	}
+	defer b.release()
+	return b.FileService.Delete(ctx, paths...)
+}
+
+func (b *boundedFS) List(ctx context.Context, dir string) iter.Seq2[*fileservice.DirEntry, error] {
+	return func(yield func(*fileservice.DirEntry, error) bool) {
+		if err := b.acquire(ctx); err != nil {
+			yield(nil, err)
+			return
+		}
+		defer b.release()
+		b.FileService.List(ctx, dir)(yield)
+	}
+}
+
+// Recovery holds one storage resource at a time, so it progresses with a
+// single slot both when archiving and when verifying archives on retry.
+func TestStatementCSVRecoveryWithOneStorageSlot(t *testing.T) {
+	cols := []table.Column{table.StringColumn("statement_id", ""), table.TextColumn("exec_plan", ""), table.TextColumn("error", "")}
+	tbl := &table.Table{Database: "system", Table: "statement_info", Columns: cols}
+	local, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	require.NoError(t, err)
+	fs := newBoundedFS(local, 1)
+	encode := func(fields ...string) string {
+		var buf bytes.Buffer
+		w := csv.NewWriter(&buf)
+		require.NoError(t, w.Write(fields))
+		w.Flush()
+		return buf.String()
+	}
+	plan := strings.Repeat("x", 10<<20)
+	diag := strings.Repeat("é", 33000)
+	good := []string{"ok", "{}", "fine"}
+	// Each file ends with a recovered record so the reader also resumes at EOF.
+	for name, records := range map[string][][]string{
+		"budget.csv": {good, {"huge", plan, "e"}, {"inline", "{}", diag}, good, {"tail", plan, "e"}},
+		"inline.csv": {good, {"inline", "{}", diag}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var content string
+			var want [][]string
+			for _, r := range records {
+				content += encode(r...)
+				w := append([]string(nil), r...)
+				if len(w[1]) > db_holder.StatementInfoTextLimit {
+					w[1] = string(db_holder.StatementInfoPlanSummary(len(w[1])))
+				}
+				if len(w[2]) > db_holder.StatementInfoTextLimit {
+					w[2] = db_holder.CapStatementInfoText(w[2], db_holder.StatementInfoTextLimit)
+				}
+				want = append(want, w)
+			}
+			require.NoError(t, fs.Write(t.Context(), fileservice.IOVector{FilePath: name, Entries: []fileservice.IOEntry{{Size: int64(len(content)), Data: []byte(content)}}}))
+			for _, pass := range []string{"fresh", "retry"} {
+				reader, err := newETLReader(t.Context(), "", tbl, fs, name, int64(len(content)), nil)
+				require.NoError(t, err, pass)
+				for _, w := range append(want, nil) {
+					got, err := reader.ReadLine()
+					require.NoError(t, err, pass)
+					require.Equal(t, w, got, pass)
+				}
+				reader.Close()
+				require.Zero(t, fs.inUse(), pass)
+			}
+			require.Equal(t, 1, fs.peak)
+		})
+	}
 }
