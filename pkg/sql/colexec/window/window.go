@@ -4502,6 +4502,14 @@ func timeRangeInterval(start types.Time, diff int64, unit types.IntervalType, su
 	}
 	// TIME has no calendar anchor. DAY and WEEK are fixed durations here.
 	multiplier := temporalRangeFixedUnitMicros(unit)
+	// Numeric literals can retain a compound duration code. Preserve the
+	// raw microsecond offset used by Time.AddInterval for these plans.
+	switch unit {
+	case types.Second_MicroSecond, types.Minute_MicroSecond, types.Minute_Second,
+		types.Hour_MicroSecond, types.Hour_Second, types.Hour_Minute,
+		types.Day_MicroSecond, types.Day_Second, types.Day_Minute, types.Day_Hour:
+		multiplier = 1
+	}
 	if multiplier == 0 {
 		return 0, moerr.NewInvalidArgNoCtx("time interval unit", unit)
 	}

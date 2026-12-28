@@ -21,6 +21,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4976,6 +4977,35 @@ func TestSearchLeftRightDateTimeIntervals(t *testing.T) {
 		assertIntervalSearches(t, vec, intervalExpr(24, types.Hour), 0, 2, 1, 3)
 		assertIntervalSearches(t, vec, intervalExpr(1, types.Day), 0, 2, 1, 3)
 		assertIntervalSearches(t, vec, intervalExpr(1, types.Week), 0, 4, 0, 5)
+	})
+
+	t.Run("time compound durations", func(t *testing.T) {
+		vec := testutil.NewTimeVector(0, types.T_time.ToType(), mp, false, nil,
+			[]string{"00:00:00", "00:00:00.000001", "00:00:00.123457"})
+		require.NotNil(t, vec)
+		defer vec.Free(mp)
+
+		for _, tc := range []struct {
+			count int64
+			unit  types.IntervalType
+			want  []int
+		}{
+			{123456, types.Second_MicroSecond, []int{1, 2, 2}},
+			{0, types.Minute_Second, []int{1, 1, 1}},
+			{1, types.Day, []int{1, 2, 3}},
+		} {
+			// Numeric literals retain the unit code. Quoted literals are normalized at bind time.
+			value, unit, null, err := types.NormalizeWindowInterval(strconv.FormatInt(tc.count, 10), tc.unit, false)
+			require.NoError(t, err)
+			require.False(t, null)
+			for _, expr := range []*plan.Expr{intervalExpr(tc.count, tc.unit), intervalExpr(value, unit)} {
+				for row, want := range tc.want {
+					left, err := searchLeft(0, vec.Length(), row, vec, expr, false, false)
+					require.NoError(t, err, "%v", expr)
+					require.Equal(t, want, row+1-left, "%v row %d", expr, row)
+				}
+			}
+		}
 	})
 
 	t.Run("time calendar unit", func(t *testing.T) {
