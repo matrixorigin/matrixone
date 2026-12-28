@@ -109,4 +109,11 @@ select p from (select top_n(k,p,2 rows) from native_keys order by 1 limit 1) x;
 select p from (select top_n(k,p,2 rows) from native_keys order by cast(k as char) limit 1) x;
 ➤ p[4,32,0]  𝄀
 20
+insert into native_keys values ('a',30);
+select p from (select top_n(k,p,1 rows) from native_keys group by p div 10) d order by k,p limit 1;
+➤ p[4,32,0]  𝄀
+10
+select p from (select top_n(k,p,1 rows) from native_keys group by p div 10) d order by cast(k as char),p limit 1;
+➤ p[4,32,0]  𝄀
+20
 drop database ordered_rows_12643;

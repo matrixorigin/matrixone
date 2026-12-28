@@ -1923,6 +1923,13 @@ func (builder *QueryBuilder) proveTransparentMySQLSpecialValue(expr *Expr, visit
 	if owner != nil && owner.isDistinct {
 		return false
 	}
+	// A ranked selector projects the winning row's storage key alongside
+	// its display slot. It does not merge SET values like an aggregate.
+	if owner != nil && owner.sampleFunc.direction != tree.DefaultDirection && col.RelPos == owner.projectTag {
+		if pos, ok := owner.mysqlSpecialRawProjectPositions[col.ColPos]; ok && pos >= 0 && int(pos) < len(node.ProjectList) {
+			return true
+		}
+	}
 	if owner != nil && len(owner.groups) != 0 {
 		if !builder.mysqlSpecialGroupInput(nodeID, owner.groupTag, make(map[int32]bool)) {
 			return false
@@ -2001,6 +2008,9 @@ func (builder *QueryBuilder) materializeTransparentMySQLSpecialValueImpl(expr *E
 	var raw *Expr
 	if int(nodeID) < len(builder.ctxByNode) {
 		if owner := builder.ctxByNode[nodeID]; owner != nil {
+			if pos, ok := owner.mysqlSpecialRawProjectPositions[col.ColPos]; ok && owner.sampleFunc.direction != tree.DefaultDirection && col.RelPos == owner.projectTag {
+				return GetColExpr(node.ProjectList[pos].Typ, col.RelPos, pos)
+			}
 			raw = owner.mysqlSpecialGroupStorageSlotFor(node.ProjectList[col.ColPos])
 		}
 	}

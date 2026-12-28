@@ -87,3 +87,11 @@ func TestOrderedRowsRejectGroupingSets(t *testing.T) {
 		require.ErrorContains(t, err, "ordered row selection with grouping sets")
 	}
 }
+
+func TestOrderedRowsGroupedSet(t *testing.T) {
+	mock := newTestOptimizer(t)
+	registerDefaultFuncTestTable(t, mock, "create table native_keys (id int primary key, k set('','z','a'), p int)")
+	for _, key := range []string{"k", "cast(k as char)"} {
+		mustPlan(t, mock, "select p from (select top_n(k,p,1 rows) from native_keys group by id) d order by "+key+",p limit 1")
+	}
+}

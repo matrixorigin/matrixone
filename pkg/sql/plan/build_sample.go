@@ -189,6 +189,28 @@ func (builder *QueryBuilder) appendOrderedRows(ctx *BindContext, child int32, ha
 		order[i] = &plan.OrderBySpec{Expr: ref, Flag: flag}
 	}
 
+	// Ranking selects intact rows. Keep the selected storage key as hidden
+	// payload since a SET label alone may identify several bitmaps.
+	if !ctx.isDistinct {
+		for i, expr := range ctx.projects {
+			col := expr.GetCol()
+			if col == nil || col.RelPos != ctx.sampleTag || col.ColPos < 0 || int(col.ColPos) >= len(order) {
+				continue
+			}
+			if _, ok := storedMySQLSpecialTypeExpr(ctx.sampleFunc.columns[col.ColPos]); !ok {
+				continue
+			}
+			pos, err := appendOrderByProjectExpr(ctx, DeepCopyExpr(order[col.ColPos].Expr))
+			if err != nil {
+				return 0, err
+			}
+			if ctx.mysqlSpecialRawProjectPositions == nil {
+				ctx.mysqlSpecialRawProjectPositions = make(map[int32]int32)
+			}
+			ctx.mysqlSpecialRawProjectPositions[int32(i)] = pos
+		}
+	}
+
 	// Save native ordering before replacing selector references with project slots.
 	for i, expr := range ctx.projects {
 		if typ := ctx.mysqlSpecialOrderTypeForExpr(expr); typ != nil {
@@ -204,7 +226,7 @@ func (builder *QueryBuilder) appendOrderedRows(ctx *BindContext, child int32, ha
 				if e.GetSub() != nil || e.GetDependent() != nil {
 					return moerr.NewNYI(builder.GetContext(), "subquery above ordered row selection")
 				}
-				if col := e.GetCol(); col != nil {
+				if col := e.GetCol(); col != nil && col.RelPos != tag {
 					key := [2]int32{col.RelPos, col.ColPos}
 					if _, ok := slots[key]; !ok {
 						project(key, DeepCopyExpr(e))
