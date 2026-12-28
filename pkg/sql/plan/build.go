@@ -252,11 +252,6 @@ func sessionSelectLimitMayStopEarly(
 }
 
 func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepareStmt bool, skipStats bool) (*Plan, error) {
-	// These DML plans do not route a named partition subset. Do not
-	// silently plan a write against every partition of the table.
-	if !stmt.Overwrite && len(stmt.PartitionNames) != 0 {
-		return nil, moerr.NewNotSupported(ctx.GetContext(), "INSERT with explicit PARTITION selection")
-	}
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementBuildInsertHistogram.Observe(time.Since(start).Seconds())
@@ -271,6 +266,11 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 	}
 	if err := validateReturningSyntax(builder, stmt); err != nil {
 		return nil, err
+	}
+	// These DML plans do not route a named partition subset. Do not
+	// silently plan a write against every partition of the table.
+	if !stmt.Overwrite && len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "INSERT with explicit PARTITION selection")
 	}
 	builder.returningRequested = stmt.HasReturning()
 
@@ -517,9 +517,6 @@ func bindAndOptimizeLoadQuery(ctx CompilerContext, stmt *tree.Load, isPrepareStm
 }
 
 func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepareStmt bool, skipStats bool) (*Plan, error) {
-	if len(stmt.PartitionNames) != 0 {
-		return nil, moerr.NewNotSupported(ctx.GetContext(), "DELETE with explicit PARTITION selection")
-	}
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementBuildDeleteHistogram.Observe(time.Since(start).Seconds())
@@ -536,6 +533,9 @@ func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepar
 	}
 	if err := validateReturningSyntax(builder, stmt); err != nil {
 		return nil, err
+	}
+	if len(stmt.PartitionNames) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "DELETE with explicit PARTITION selection")
 	}
 	builder.returningRequested = stmt.HasReturning()
 
