@@ -57,17 +57,22 @@ func TestRegexpMatchTypeAndCapturesOverMySQLProtocol(t *testing.T) {
 		t.Run("return_option_bounds", func(t *testing.T) {
 			for _, suffix := range []string{"", ", 'c'"} {
 				for _, subject := range []string{"'abc'", "NULL"} {
-					for _, option := range []string{"0", "1", "NULL", "127", "128", "256", "-129", "18446744073709551615"} {
+					for _, option := range []string{
+						"0", "1", "NULL", "'0'", "'1'", "0.0", "1.0",
+						"127", "128", "256", "-129", "18446744073709551615",
+						"'128'", "'-129'", "128.0", "-129.0", "2e0",
+					} {
 						q := fmt.Sprintf("SELECT REGEXP_INSTR(%s, 'b', 1, 1, %s%s)", subject, option, suffix)
 						var pos sql.NullInt64
 						err := conn.QueryRowContext(ctx, q).Scan(&pos)
-						if option == "0" || option == "1" || option == "NULL" {
+						switch option {
+						case "0", "1", "NULL", "'0'", "'1'", "0.0", "1.0":
 							require.NoError(t, err, q)
 							if subject == "NULL" || option == "NULL" {
 								require.False(t, pos.Valid, q)
 							} else {
 								want := int64(2)
-								if option == "1" {
+								if option == "1" || option == "'1'" || option == "1.0" {
 									want = 3
 								}
 								require.Equal(t, sql.NullInt64{Int64: want, Valid: true}, pos, q)

@@ -4267,6 +4267,13 @@ func (b *baseBinder) bindFuncWithArgs(
 		typ := types.T_text.ToType()
 		args[valueIndexes[0]].Typ = makePlan2Type(&typ)
 	}
+	// Check converted constants before a NULL subject can skip the matcher.
+	// Reuse the integer conversion for signed, decimal and quoted constants.
+	if name == "regexp_instr" && (len(args) == 5 || len(args) == 6) {
+		if option, null, ok := resolveDecimalRoundingDigits(b.GetContext(), args[4], b.builder); ok && !null && option != 0 && option != 1 {
+			return nil, moerr.NewWrongArguments(b.GetContext(), name)
+		}
+	}
 	b.bindEnumVariableTypes(args)
 	var err error
 	args, err = b.bindSpecialScalarArgs(name, astArgs, args)
