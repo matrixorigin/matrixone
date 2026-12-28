@@ -4061,6 +4061,14 @@ func (b *baseBinder) bindFuncWithArgs(
 
 	// rewrite some ast Exprs before binding
 	switch name {
+	case "regexp_instr":
+		// MySQL checks a literal return option before NULL propagation. Keep
+		// the unsigned magnitude until validation so a large literal cannot wrap.
+		if len(astArgs) == 5 || len(astArgs) == 6 {
+			if n, negative, ok := integerLiteralMagnitude(astArgs[4]); ok && (n.B0_63 > 1 || (negative && n.B0_63 != 0)) {
+				return nil, moerr.NewWrongArguments(b.GetContext(), name)
+			}
+		}
 	case "nullif":
 		// rewrite 'nullif(expr1, expr2)' to 'case when expr1=expr2 then null else expr1'
 		if len(astArgs) != 2 {
@@ -4258,6 +4266,13 @@ func (b *baseBinder) bindFuncWithArgs(
 	if allUntypedNull {
 		typ := types.T_text.ToType()
 		args[valueIndexes[0]].Typ = makePlan2Type(&typ)
+	}
+	// Check converted constants before a NULL subject can skip the matcher.
+	// Reuse the integer conversion for signed, decimal and quoted constants.
+	if name == "regexp_instr" && (len(args) == 5 || len(args) == 6) {
+		if option, null, ok := resolveDecimalRoundingDigits(b.GetContext(), args[4], b.builder); ok && !null && option != 0 && option != 1 {
+			return nil, moerr.NewWrongArguments(b.GetContext(), name)
+		}
 	}
 	b.bindEnumVariableTypes(args)
 	var err error
