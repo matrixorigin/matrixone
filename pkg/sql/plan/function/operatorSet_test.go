@@ -2872,6 +2872,30 @@ func TestConditionalTemporalTextBranchResolution(t *testing.T) {
 	}
 }
 
+func TestCoalesceTemporalVarcharWidth(t *testing.T) {
+	for _, tc := range []struct {
+		temporal    types.Type
+		width, want int32
+	}{
+		{types.T_date.ToType(), 3, 10},
+		{types.T_time.ToTypeWithScale(6), 3, 17},
+		{types.T_datetime.ToType(), 48, 48},
+		{types.T_timestamp.ToTypeWithScale(6), 10, 26},
+	} {
+		text := types.New(types.T_varchar, tc.width, 0)
+		for _, inputs := range [][]types.Type{{text, tc.temporal}, {tc.temporal, text}} {
+			resolved := mustResolveFunction(t, t.Context(), "coalesce", inputs)
+			require.Equal(t, tc.want, resolved.GetReturnType().Width, inputs)
+			casts, ok := resolved.ShouldDoImplicitTypeCast()
+			require.True(t, ok)
+			for _, cast := range casts {
+				require.Equal(t, types.T_varchar, cast.Oid)
+				require.Equal(t, tc.want, cast.Width, inputs)
+			}
+		}
+	}
+}
+
 func TestConditionalTemporalTextBoundaries(t *testing.T) {
 	b, d := types.T_bool.ToType(), types.T_date.ToType()
 	txt := types.NewWithCharset(types.T_text, types.MaxMediumTextLen, 0, types.CharsetUTF8MB4UnicodeCI)

@@ -310,6 +310,14 @@ func commonConditionalStringType(result types.Type, source []types.Type) types.T
 			continue
 		case types.T_char, types.T_varchar, types.T_text:
 			hasText = true
+		case types.T_date, types.T_time, types.T_datetime, types.T_timestamp:
+			// Mixed temporal and TEXT branches already have a byte capacity
+			// selected by mixedConditionalStringType. VARCHAR needs the
+			// formatted character width before set operations insert casts.
+			if result.Oid != types.T_varchar {
+				return result
+			}
+			typ = formattedScalarStringType(typ)
 		case types.T_uuid:
 			// A UUID contributes its formatted width only alongside text.
 		default:
