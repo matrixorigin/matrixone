@@ -440,4 +440,13 @@ select d.id from t_prov d join qv where d.category = 49 order by l2_distance(d.v
 4099
 select d.id from t_prov d join qv on qv.name = 'lo' where d.category = 99 order by l2_distance(d.v, qv.v) limit 5 by rank with option 'mode=pre';
 ➤ id[-5,64,0]
+create table t_same(id bigint primary key, v vecf32(2));
+insert into t_same select result, cast('[1,1]' as vecf32(2)) from generate_series(1,8192,1) g;
+create index i_same using hnsw on t_same(v) op_type 'vector_l2_ops';
+select count(*), count(distinct id), min(id), max(id) from (select id from t_same where id between 1 and 4096 order by l2_distance(v, '[1,1]') limit 4096 by rank with option 'mode=auto') x;
+➤ count(*)[-5,64,0]  ¦  count(distinct id)[-5,64,0]  ¦  min(id)[-5,64,0]  ¦  max(id)[-5,64,0]  𝄀
+4096  ¦  4096  ¦  1  ¦  4096
+select count(*), count(distinct id), min(id), max(id) from (select id from t_same where id between 1 and 4096 order by l2_distance(v, '[1,1]') limit 8192) x;
+➤ count(*)[-5,64,0]  ¦  count(distinct id)[-5,64,0]  ¦  min(id)[-5,64,0]  ¦  max(id)[-5,64,0]  𝄀
+4096  ¦  4096  ¦  1  ¦  4096
 drop database vector_filtered_search_hnsw;

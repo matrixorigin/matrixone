@@ -800,11 +800,74 @@ func TestHnswSearchMembershipExactThreshold(t *testing.T) {
 
 		graph := search(query, uint64(len(keys))-1, false)
 		require.Equal(t, graph, search(query, 0, false))
+		if len(graph) == limit {
+			// A full page stays approximate even when the exact threshold is zero.
+			got, _, err := s.Search(sqlproc, query, vectorindex.RuntimeConfig{
+				Limit: limit, ResultLimit: limit, OrigFuncName: metric.DistFn_L2Distance,
+				Membership: membership, MembershipCount: uint64(len(keys)),
+				Iterative: true, ExactFallbackOnShortPage: true,
+			})
+			require.NoError(t, err)
+			require.Equal(t, graph, got)
+		}
 		if !slices.Equal(truth, graph) {
 			traversalMissed = true
 		}
 	}
 	require.True(t, traversalMissed, "the sparse graph must make the traversal miss neighbors the scan finds")
+}
+
+// On a graph of equal-distance vectors even a search requesting every
+// indexed row may miss members. Only auto retries the short page exactly.
+func TestHnswAutoShortPage(t *testing.T) {
+	const n = 8192
+	m := mpool.MustNewZero()
+	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithOwnedMPool(t, "", m))
+	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(2)}
+	cfg.Usearch.Metric = usearch.L2sq
+	idx, err := usearch.NewIndex(cfg.Usearch)
+	require.NoError(t, err)
+	defer idx.Destroy()
+	require.NoError(t, idx.Reserve(n))
+	query := []float32{1, 1}
+	members := vector.NewVec(types.T_int64.ToType(), m)
+	defer members.Free(m)
+	for i := 1; i <= n; i++ {
+		require.NoError(t, idx.Add(usearch.Key(i), query))
+		if i <= n/2 {
+			require.NoError(t, vector.AppendFixed(members, int64(i), false, m))
+		}
+	}
+	filter, err := docfilter.NewForC(members, nil)
+	require.NoError(t, err)
+	defer filter.Free()
+	s := NewHnswSearch[float32](cfg, vectorindex.IndexTableConfig{})
+	s.Indexes = []*HnswModel[float32]{{Index: idx}}
+	rt := vectorindex.RuntimeConfig{
+		Limit: n / 2, ResultLimit: n / 2, MaxLimit: n / 2,
+		Membership: filter, MembershipCount: n / 2, Iterative: true,
+		OrigFuncName: metric.DistFn_L2Distance,
+	}
+	graph, _, err := s.Search(proc, query, rt)
+	require.NoError(t, err)
+	oneRound, _, err := s.searchOnce(proc, query, []uint{n}, rt.MaxLimit, filter, false, rt.OrigFuncName)
+	require.NoError(t, err)
+	require.Equal(t, oneRound, graph, "explicit iterative stops at its cap")
+
+	rt.ExactFallbackOnShortPage = true
+	for _, limit := range []uint{n / 2, n} {
+		rt.Limit, rt.ResultLimit = limit, limit
+		got, distances, err := s.Search(proc, query, rt)
+		require.NoError(t, err)
+		keys := got.([]int64)
+		require.Len(t, keys, n/2)
+		require.Len(t, distances, n/2)
+		slices.Sort(keys)
+		for i, key := range keys {
+			require.Equal(t, int64(i+1), key)
+			require.Zero(t, distances[i])
+		}
+	}
 }
 
 func scoreTestSearch[T types.ArrayElement](t *testing.T, kind usearch.Quantization, op usearch.Metric, shards ...[][]T) *HnswSearch[T] {
