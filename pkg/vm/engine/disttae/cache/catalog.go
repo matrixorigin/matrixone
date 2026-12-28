@@ -505,6 +505,8 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 	var find bool
 	// before is the oldest snapshot whose later drops are all known.
 	var before timestamp.Timestamp
+	// unknownBefore replaces it for a table that a partial account does not have.
+	var unknownBefore func() timestamp.Timestamp
 	if set := cc.accounts; set != nil &&
 		!(qry.AccountId == catalog.System_Account && qry.DatabaseId == catalog.MO_CATALOG_ID && catalog.IsSystemTableByName(qry.Name)) {
 		s := set.pin(qry.AccountId)
@@ -519,6 +521,13 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		}
 		defer AccountPin{cc, s}.Release()
 		before = s.start
+		if s.partial {
+			unknownBefore = func() timestamp.Timestamp {
+				cc.tableChange.RLock()
+				defer cc.tableChange.RUnlock()
+				return set.changed[tableChangeBucket(qry.AccountId)]
+			}
+		}
 	}
 	if qry.DatabaseName != "" {
 		key := cc.databaseQueryProbePool.Get().(*DatabaseItem)
@@ -579,6 +588,9 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		return false
 	})
 	releaseTableQueryProbe(&cc.tableQueryProbePool, key)
+	if !known && unknownBefore != nil {
+		before = unknownBefore()
+	}
 	return find || !known && qry.Ts.Less(before)
 }
 
@@ -614,6 +626,9 @@ func (cc *CatalogCache) DeleteTable(bat *batch.Batch) {
 
 func (cc *CatalogCache) deleteTableLocked(pk []byte, ts timestamp.Timestamp) {
 	cc.tables.cpkeyIndex.Ascend(&TableItem{CPKey: pk, Ts: ts}, func(item *TableItem) bool {
+		if !bytes.Equal(item.CPKey, pk) {
+			return false // the account may be partial
+		}
 		newItem := &TableItem{
 			deleted:    true,
 			Id:         item.Id,
@@ -645,6 +660,7 @@ func (cc *CatalogCache) deleteRowLocked(pk []byte, ts timestamp.Timestamp, apply
 		pk = bytes.Clone(pk) // the change may be queued
 	}
 	cc.changeAccountLocked(account, ts, func() { apply(pk, ts) })
+	cc.tableChangedLocked(account, ts, func(load *tableLoad) bool { return bytes.Equal(load.pk, pk) })
 }
 
 func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
@@ -659,6 +675,9 @@ func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
 
 func (cc *CatalogCache) deleteDatabaseLocked(pk []byte, ts timestamp.Timestamp) {
 	cc.databases.cpkeyIndex.Ascend(&DatabaseItem{CPKey: pk, Ts: ts}, func(item *DatabaseItem) bool {
+		if !bytes.Equal(item.CPKey, pk) {
+			return false // the database is not known
+		}
 		newItem := &DatabaseItem{
 			deleted:   true,
 			Id:        item.Id,
@@ -744,6 +763,7 @@ func (cc *CatalogCache) InsertTable(bat *batch.Batch) {
 			cc.setTableItemLocked(item, true)
 			cc.addWeightLocked(item.AccountId, tableItemWeight(item))
 		})
+		cc.tableChangedLocked(item.AccountId, item.Ts, func(load *tableLoad) bool { return bytes.Equal(load.pk, item.CPKey) })
 	})
 }
 
@@ -909,6 +929,9 @@ func (cc *CatalogCache) InsertColumns(bat *batch.Batch) {
 				continue
 			}
 			cc.changeAccountLocked(k.AccountId, k.Ts.toTs(), func() { cc.insertColumnsLocked(k, cols) })
+			cc.tableChangedLocked(k.AccountId, k.Ts.toTs(), func(load *tableLoad) bool {
+				return load.name.DatabaseID == k.DatabaseId && load.name.Table == k.Name
+			})
 		}
 	})
 }
@@ -924,6 +947,9 @@ func (cc *CatalogCache) insertColumnsLocked(k TableItemKey, cols Columns) {
 	item, exist := cc.tables.data.Get(queryKey)
 	if !exist && cc.columnUpdateLeavesProjectionUnchanged(queryKey, cols) {
 		return
+	}
+	if !exist && cc.isPartialLocked(k.AccountId) {
+		return // the table is not loaded
 	}
 	if !exist || item.deleted || item.Id != k.Id {
 		logutil.Errorf(

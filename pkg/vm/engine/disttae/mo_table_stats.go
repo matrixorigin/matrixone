@@ -1700,6 +1700,9 @@ func buildTablePairs(
 			continue
 		}
 		items[i] = findStatsTable(cc, pin, accs[i], dbs[i], tbls[i], snapshot)
+		if items[i] == nil && pin.Partial() {
+			missing = append(missing, i)
+		}
 		pin.Release()
 	}
 	if len(missing) > 0 {
