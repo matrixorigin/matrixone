@@ -274,6 +274,23 @@ func (s *service) checkUpgrade(ctx context.Context, recheck bool) error {
 				zap.String("txn-id", hex.EncodeToString(txn.Txn().Txn().ID)),
 				zap.Duration("lock_duration", time.Since(startTime)))
 
+			v, err := versions.GetLatestVersion(txn)
+			if err != nil {
+				s.logger.Error("failed to get latest version",
+					zap.Error(err))
+				return err
+			}
+
+			// A route recheck can still find this binary's ready row after
+			// another CN has completed a newer catalog. Check the latest
+			// identity under the same table lock before accepting either path.
+			if v.IsReady() && (versions.Compare(final.Version, v.Version) < 0 ||
+				(v.Version == final.Version && v.VersionOffset > final.VersionOffset)) {
+				return &terminalUpgradeError{moerr.NewInvalidStateNoCtxf(
+					"cannot start older version %s offset %d, current cluster version is %s offset %d",
+					final.Version, final.VersionOffset, v.Version, v.VersionOffset)}
+			}
+
 			if recheck {
 				state, exists, err := versions.GetVersionState(final.Version, final.VersionOffset, txn, false)
 				if err != nil || exists {
@@ -291,13 +308,6 @@ func (s *service) checkUpgrade(ctx context.Context, recheck bool) error {
 					completed = err == nil && exists && state == versions.StateReady
 					return err
 				}
-			}
-
-			v, err := versions.GetLatestVersion(txn)
-			if err != nil {
-				s.logger.Error("failed to get latest version",
-					zap.Error(err))
-				return err
 			}
 
 			// A previously created offset-only route is equally unsupported. Its
@@ -379,17 +389,11 @@ func (s *service) checkUpgrade(ctx context.Context, recheck bool) error {
 				}
 			}
 
-			// cluster is running at v1, cannot startup a old version to join cluster.
-			if v.IsReady() && versions.Compare(final.Version, v.Version) < 0 {
-				return &terminalUpgradeError{moerr.NewInvalidStateNoCtxf("cannot start older version %s, current cluster version is %s",
-					final.Version, v.Version)}
-			}
-
 			// check upgrade has 2 step:
 			// 1: already checked, version exists
 			// 2: add upgrades from latest version to final version
 			checker := func() (bool, error) {
-				if v.Version == final.Version && v.VersionOffset >= final.VersionOffset {
+				if v.Version == final.Version && v.VersionOffset == final.VersionOffset {
 					completed = v.IsReady()
 					return true, nil
 				}
