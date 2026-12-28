@@ -15,7 +15,9 @@
 package cache
 
 import (
+	"bytes"
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -207,6 +209,7 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 				cc.tableChange.Lock()
 				if removed, ok := cc.tables.delete(item); ok {
 					cc.residency.retire(removed.ref)
+					cc.addWeightLocked(item.AccountId, -tableItemWeight(item))
 				}
 				cc.tableChange.Unlock()
 			}
@@ -253,6 +256,11 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		r.DStaleCpk = len(deletedCpkey)
 		deleteCatalogVersions(deletedItems, func(item *DatabaseItem) {
 			cc.databases.data.Delete(item)
+			if cc.accounts != nil {
+				cc.tableChange.Lock()
+				cc.addWeightLocked(item.AccountId, -databaseItemWeight(item))
+				cc.tableChange.Unlock()
+			}
 			if cc.gcDeleteObserverForTesting != nil {
 				cc.gcDeleteObserverForTesting(catalogGCDeleteDatabase)
 			}
@@ -262,7 +270,7 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		}
 	}
 	if cc.residency != nil {
-		logutil.Infof("catalog schema cache at GC: %+v", cc.SchemaCacheStats())
+		logutil.Infof("catalog cache at GC: %+v, %+v", cc.SchemaCacheStats(), cc.AccountCacheStats())
 	}
 	return r
 }
@@ -495,6 +503,23 @@ func (cc *CatalogCache) GetPreparedMetadataTS() timestamp.Timestamp {
 
 func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 	var find bool
+	// before is the oldest snapshot whose later drops are all known.
+	var before timestamp.Timestamp
+	if set := cc.accounts; set != nil &&
+		!(qry.AccountId == catalog.System_Account && qry.DatabaseId == catalog.MO_CATALOG_ID && catalog.IsSystemTableByName(qry.Name)) {
+		s := set.pin(qry.AccountId)
+		if s == nil {
+			cc.tableChange.RLock()
+			latest := set.changed[tableChangeBucket(qry.AccountId)]
+			cc.tableChange.RUnlock()
+			if start := cc.GetStartTS().ToTimestamp(); start.Greater(latest) {
+				latest = start
+			}
+			return latest.Greater(qry.Ts)
+		}
+		defer AccountPin{s}.Release()
+		before = s.start
+	}
 	if qry.DatabaseName != "" {
 		key := cc.databaseQueryProbePool.Get().(*DatabaseItem)
 		*key = DatabaseItem{
@@ -502,17 +527,19 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 			Name:      qry.DatabaseName,
 			Ts:        types.MaxTs().ToTimestamp(),
 		}
+		known := false
 		cc.databases.data.Ascend(key, func(item *DatabaseItem) bool {
 			if item.AccountId != qry.AccountId || item.Name != qry.DatabaseName {
 				return false
 			}
+			known = true
 			if item.Ts.Greater(qry.Ts) && (item.deleted || item.Id != qry.DatabaseId) {
 				find = true
 			}
 			return false
 		})
 		releaseDatabaseQueryProbe(&cc.databaseQueryProbePool, key)
-		if find {
+		if find || !known && qry.Ts.Less(before) {
 			return true
 		}
 	}
@@ -536,10 +563,12 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		Name:       qry.Name,
 		Ts:         types.MaxTs().ToTimestamp(), // get the latest version
 	}
+	known := false
 	cc.tables.data.Ascend(key, func(item *TableItem) bool {
 		if item.AccountId != qry.AccountId || item.DatabaseId != qry.DatabaseId || item.Name != qry.Name {
 			return false
 		}
+		known = true
 
 		if item.Ts.Greater(qry.Ts) {
 			if item.deleted || item.Id != qry.TableId || item.Version > qry.Version ||
@@ -550,7 +579,7 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		return false
 	})
 	releaseTableQueryProbe(&cc.tableQueryProbePool, key)
-	return find
+	return find || !known && qry.Ts.Less(before)
 }
 
 func (cc *CatalogCache) GetDatabase(db *DatabaseItem) bool {
@@ -579,21 +608,43 @@ func (cc *CatalogCache) DeleteTable(bat *batch.Batch) {
 	cpks := bat.GetVector(MO_OFF + 0)
 	timestamps := vector.MustFixedColWithTypeCheck[types.TS](bat.GetVector(MO_TIMESTAMP_IDX))
 	for i, ts := range timestamps {
-		pk := cpks.GetBytesAt(i)
-		cc.tables.cpkeyIndex.Ascend(&TableItem{CPKey: pk, Ts: ts.ToTimestamp()}, func(item *TableItem) bool {
-			newItem := &TableItem{
-				deleted:    true,
-				Id:         item.Id,
-				Name:       item.Name,
-				CPKey:      append([]byte{}, item.CPKey...),
-				AccountId:  item.AccountId,
-				DatabaseId: item.DatabaseId,
-				Ts:         ts.ToTimestamp(),
-			}
-			cc.setTableItemLocked(newItem, false)
-			return false
-		})
+		cc.deleteRowLocked(cpks.GetBytesAt(i), ts.ToTimestamp(), cc.deleteTableLocked)
 	}
+}
+
+func (cc *CatalogCache) deleteTableLocked(pk []byte, ts timestamp.Timestamp) {
+	cc.tables.cpkeyIndex.Ascend(&TableItem{CPKey: pk, Ts: ts}, func(item *TableItem) bool {
+		newItem := &TableItem{
+			deleted:    true,
+			Id:         item.Id,
+			Name:       item.Name,
+			CPKey:      append([]byte{}, item.CPKey...),
+			AccountId:  item.AccountId,
+			DatabaseId: item.DatabaseId,
+			Ts:         ts,
+		}
+		cc.setTableItemLocked(newItem, false)
+		cc.addWeightLocked(newItem.AccountId, tableItemWeight(newItem))
+		return false
+	})
+}
+
+// deleteRowLocked passes the deletion of a row of mo_database or mo_tables to
+// the cache. Both primary keys start with the account.
+func (cc *CatalogCache) deleteRowLocked(pk []byte, ts timestamp.Timestamp, apply func([]byte, timestamp.Timestamp)) {
+	if cc.accounts == nil {
+		apply(pk, ts)
+		return
+	}
+	v, _, err := types.UnpackNthElement(pk, 0)
+	account, ok := v.(uint32)
+	if err != nil || !ok {
+		panic(fmt.Sprintf("invalid catalog primary key %x: %v", pk, err))
+	}
+	if cc.wantsAccountLocked(account) {
+		pk = bytes.Clone(pk) // the change may be queued
+	}
+	cc.changeAccountLocked(account, ts, func() { apply(pk, ts) })
 }
 
 func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
@@ -602,22 +653,33 @@ func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
 	cpks := bat.GetVector(MO_OFF + 0)
 	timestamps := vector.MustFixedColWithTypeCheck[types.TS](bat.GetVector(MO_TIMESTAMP_IDX))
 	for i, ts := range timestamps {
-		pk := cpks.GetBytesAt(i)
-		cc.databases.cpkeyIndex.Ascend(&DatabaseItem{CPKey: pk, Ts: ts.ToTimestamp()}, func(item *DatabaseItem) bool {
-			newItem := &DatabaseItem{
-				deleted:   true,
-				Id:        item.Id,
-				Name:      item.Name,
-				Rowid:     item.Rowid,
-				CPKey:     append([]byte{}, item.CPKey...),
-				AccountId: item.AccountId,
-				Typ:       item.Typ,
-				CreateSql: item.CreateSql,
-				Ts:        ts.ToTimestamp(),
-			}
-			cc.databases.data.Set(newItem)
-			return false
-		})
+		cc.deleteRowLocked(cpks.GetBytesAt(i), ts.ToTimestamp(), cc.deleteDatabaseLocked)
+	}
+}
+
+func (cc *CatalogCache) deleteDatabaseLocked(pk []byte, ts timestamp.Timestamp) {
+	cc.databases.cpkeyIndex.Ascend(&DatabaseItem{CPKey: pk, Ts: ts}, func(item *DatabaseItem) bool {
+		newItem := &DatabaseItem{
+			deleted:   true,
+			Id:        item.Id,
+			Name:      item.Name,
+			Rowid:     item.Rowid,
+			CPKey:     append([]byte{}, item.CPKey...),
+			AccountId: item.AccountId,
+			Typ:       item.Typ,
+			CreateSql: item.CreateSql,
+			Ts:        ts,
+		}
+		cc.setDatabaseItemLocked(newItem, false)
+		cc.addWeightLocked(newItem.AccountId, databaseItemWeight(newItem))
+		return false
+	})
+}
+
+func (cc *CatalogCache) setDatabaseItemLocked(item *DatabaseItem, updateCPKey bool) {
+	cc.databases.data.Set(item)
+	if updateCPKey {
+		cc.databases.cpkeyIndex.Set(item)
 	}
 }
 
@@ -674,7 +736,14 @@ func (cc *CatalogCache) InsertTable(bat *batch.Batch) {
 	defer cc.tableChange.Unlock()
 
 	ParseTablesBatchAnd(bat, func(item *TableItem) {
-		cc.setTableItemLocked(item, true)
+		if isBuiltinTable(item) {
+			cc.setTableItemLocked(item, true)
+			return
+		}
+		cc.changeAccountLocked(item.AccountId, item.Ts, func() {
+			cc.setTableItemLocked(item, true)
+			cc.addWeightLocked(item.AccountId, tableItemWeight(item))
+		})
 	})
 }
 
@@ -834,49 +903,64 @@ func (cc *CatalogCache) InsertColumns(bat *batch.Batch) {
 	cc.tableChange.Lock()
 	defer cc.tableChange.Unlock()
 	ParseColumnsBatchAnd(bat, func(mp map[TableItemKey]Columns) {
-		queryKey := new(TableItem)
 		for k, cols := range mp {
-			queryKey.Name = k.Name
-			queryKey.AccountId = k.AccountId
-			queryKey.DatabaseId = k.DatabaseId
-			queryKey.Id = k.Id
-			queryKey.Ts = k.Ts.toTs()
-			item, exist := cc.tables.data.Get(queryKey)
-			if !exist && cc.columnUpdateLeavesProjectionUnchanged(queryKey, cols) {
+			if k.AccountId == catalog.System_Account && k.Id <= catalog.MO_TABLES_LOGICAL_ID_INDEX_ID {
+				cc.insertColumnsLocked(k, cols)
 				continue
 			}
-			if !exist || item.deleted || item.Id != k.Id {
-				logutil.Errorf(
-					"catalog-cache table %v-%v-%v not found when inserting columns",
-					k.AccountId, k.DatabaseId, k.Name,
-				)
-				continue
-			}
-			if cc.residency == nil {
-				InitTableItemWithColumns(item, cols)
-				continue
-			}
-			if atomic.LoadUint32(&item.columnPending) != 0 {
-				InitTableItemWithColumns(item, cols)
-				cc.residency.publish(item, cols)
-				atomic.StoreUint32(&item.columnPending, 0)
-				continue
-			}
-			// Readers and the encoder can still hold an earlier publication.
-			next := *item
-			InitTableItemWithColumns(&next, cols)
-			cc.residency.publish(&next, cols)
-			cc.setTableItemLocked(&next, true)
+			cc.changeAccountLocked(k.AccountId, k.Ts.toTs(), func() { cc.insertColumnsLocked(k, cols) })
 		}
 	})
+}
+
+func (cc *CatalogCache) insertColumnsLocked(k TableItemKey, cols Columns) {
+	queryKey := &TableItem{
+		Name:       k.Name,
+		AccountId:  k.AccountId,
+		DatabaseId: k.DatabaseId,
+		Id:         k.Id,
+		Ts:         k.Ts.toTs(),
+	}
+	item, exist := cc.tables.data.Get(queryKey)
+	if !exist && cc.columnUpdateLeavesProjectionUnchanged(queryKey, cols) {
+		return
+	}
+	if !exist || item.deleted || item.Id != k.Id {
+		logutil.Errorf(
+			"catalog-cache table %v-%v-%v not found when inserting columns",
+			k.AccountId, k.DatabaseId, k.Name,
+		)
+		return
+	}
+	if cc.residency == nil {
+		InitTableItemWithColumns(item, cols)
+		return
+	}
+	if atomic.LoadUint32(&item.columnPending) != 0 {
+		InitTableItemWithColumns(item, cols)
+		cc.residency.publish(item, cols)
+		atomic.StoreUint32(&item.columnPending, 0)
+		return
+	}
+	// Readers and the encoder can still hold an earlier publication.
+	next := *item
+	InitTableItemWithColumns(&next, cols)
+	cc.residency.publish(&next, cols)
+	cc.setTableItemLocked(&next, true)
 }
 
 func (cc *CatalogCache) InsertDatabase(bat *batch.Batch) {
 	cc.tableChange.Lock()
 	defer cc.tableChange.Unlock()
 	ParseDatabaseBatchAnd(bat, func(item *DatabaseItem) {
-		cc.databases.data.Set(item)
-		cc.databases.cpkeyIndex.Set(item)
+		if item.Id == catalog.MO_CATALOG_ID {
+			cc.setDatabaseItemLocked(item, true)
+			return
+		}
+		cc.changeAccountLocked(item.AccountId, item.Ts, func() {
+			cc.setDatabaseItemLocked(item, true)
+			cc.addWeightLocked(item.AccountId, databaseItemWeight(item))
+		})
 	})
 }
 

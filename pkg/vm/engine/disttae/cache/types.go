@@ -78,9 +78,12 @@ type CatalogCache struct {
 		ts timestamp.Timestamp
 	}
 	//tables and database is safe to be read concurrently.
-	tables                 *tableCache
-	databases              *databaseCache
-	residency              *schemaResidency
+	tables    *tableCache
+	databases *databaseCache
+	residency *schemaResidency
+	// accounts is nil if the cache holds the whole catalog.
+	accounts               *accountSet
+	accountBudget          int64
 	tableQueryProbePool    sync.Pool
 	databaseQueryProbePool sync.Pool
 }

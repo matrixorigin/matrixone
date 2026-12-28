@@ -1163,12 +1163,13 @@ func (d *dynamicCtx) forceUpdateQuery(
 		to = types.TimestampToTS(d.de.LatestLogtailAppliedTime())
 
 		for i := range tbls {
-			tbl, ok := buildTablePairFromCache(d.de, accs[i], dbs[i], tbls[i], to, false)
-			if !ok {
-				continue
+			tbl, ok, err := buildTablePairFromCache(ctx, d.de, accs[i], dbs[i], tbls[i], to, false)
+			if err != nil {
+				return nil, err
 			}
-
-			pairs = append(pairs, tbl)
+			if ok {
+				pairs = append(pairs, tbl)
+			}
 		}
 	}
 
@@ -1633,15 +1634,28 @@ type alphaError struct {
 	err   error
 }
 
+// buildTablePairFromCache returns ok == false for a table that does not exist
+// or that has no statistics.
 func buildTablePairFromCache(
+	ctx context.Context,
 	eng engine.Engine,
 	accId, dbId, tblId uint64,
 	snapshot types.TS,
 	onlyUpdateTS bool,
-) (tbl tablePair, ok bool) {
-
-	item := eng.(*Engine).GetLatestCatalogCache().GetTableByIdAndTime(uint32(accId), dbId, tblId, snapshot.ToTimestamp())
-	return buildTablePairFromItem(item, accId, dbId, tblId, snapshot, onlyUpdateTS)
+) (tbl tablePair, ok bool, err error) {
+	cc, pin, err := eng.(*Engine).acquireCatalog(ctx, uint32(accId))
+	if err != nil {
+		return tbl, false, err
+	}
+	defer pin.Release()
+	item := cc.GetTableByIdAndTime(uint32(accId), dbId, tblId, snapshot.ToTimestamp())
+	if item == nil && !cc.CanServeAccount(pin, snapshot) {
+		// The account was loaded with a later version of the table. It serves as
+		// well: only the names, the kind and the key position are used.
+		item = cc.GetTableById(uint32(accId), dbId, tblId)
+	}
+	tbl, ok = buildTablePairFromItem(item, accId, dbId, tblId, snapshot, onlyUpdateTS)
+	return tbl, ok, nil
 }
 
 func buildTablePairFromItem(
@@ -1675,31 +1689,23 @@ func buildTablePairFromItem(
 }
 
 func buildTablePairsFromCache(
+	ctx context.Context,
 	eng engine.Engine,
 	accs, dbs, tbls []uint64,
 	snapshot types.TS,
 	onlyUpdateTS bool,
-) []tablePair {
-	if len(tbls) == 0 {
-		return nil
-	}
-	if len(tbls) == 1 {
-		if tbl, ok := buildTablePairFromCache(eng, accs[0], dbs[0], tbls[0], snapshot, onlyUpdateTS); ok {
-			return []tablePair{tbl}
-		}
-		return nil
-	}
-
-	cc := eng.(*Engine).GetLatestCatalogCache()
-	ts := snapshot.ToTimestamp()
+) ([]tablePair, error) {
 	var pairs []tablePair
 	for i := range tbls {
-		item := cc.GetTableByIdAndTime(uint32(accs[i]), dbs[i], tbls[i], ts)
-		if tbl, ok := buildTablePairFromItem(item, accs[i], dbs[i], tbls[i], snapshot, onlyUpdateTS); ok {
+		tbl, ok, err := buildTablePairFromCache(ctx, eng, accs[i], dbs[i], tbls[i], snapshot, onlyUpdateTS)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
 			pairs = append(pairs, tbl)
 		}
 	}
-	return pairs
+	return pairs, nil
 }
 
 func (tp *tablePair) String() string {
@@ -2325,11 +2331,14 @@ func (d *dynamicCtx) gamaInsertNewTables(
 		}
 		tblId = val.(uint64)
 
-		if tp, ok := buildTablePairFromCache(
-			eng, accId, dbId, tblId,
-			types.TimestampToTS(snapshot), false); !ok {
-			continue
-		} else {
+		var tp tablePair
+		var ok bool
+		if tp, ok, err = buildTablePairFromCache(
+			ctx, eng, accId, dbId, tblId,
+			types.TimestampToTS(snapshot), false); err != nil {
+			return
+		}
+		if ok {
 			pairs = append(pairs, tp)
 		}
 	}
@@ -2451,21 +2460,6 @@ func (d *dynamicCtx) gamaUpdateForgotten(
 			zap.Error(err))
 	}()
 
-	idsToPairs := func(accIds, dbIds, tblIds []uint64, to types.TS) []tablePair {
-		tbls := make([]tablePair, 0, 1)
-
-		for i := range tblIds {
-			tbl, ok := buildTablePairFromCache(de, accIds[i], dbIds[i], tblIds[i], to, false)
-			if !ok {
-				continue
-			}
-
-			tbls = append(tbls, tbl)
-		}
-
-		return tbls
-	}
-
 	retrieveIds := func(sql string) ([]uint64, []uint64, []uint64, error) {
 		var (
 			accIds []uint64
@@ -2504,7 +2498,9 @@ func (d *dynamicCtx) gamaUpdateForgotten(
 			return err
 		}
 
-		tbls = idsToPairs(accIds, dbIds, tblIds, types.TimestampToTS(snapshot))
+		if tbls, err = buildTablePairsFromCache(ctx, de, accIds, dbIds, tblIds, types.TimestampToTS(snapshot), false); err != nil {
+			return err
+		}
 
 		nullStatsCnt = len(tbls)
 
@@ -3217,11 +3213,18 @@ func getChangedTableList(
 		return
 	}
 
-	*pairs = append(*pairs, buildTablePairsFromCache(de, nullTSAcc, nullTSDB, nullTSTbl, *to, false)...)
+	found, err := buildTablePairsFromCache(ctx, de, nullTSAcc, nullTSDB, nullTSTbl, *to, false)
+	if err != nil {
+		return err
+	}
+	*pairs = append(*pairs, found...)
 
 	// a table in the response means there exists updates,
 	// need calculate the size/rows...
-	*pairs = append(*pairs, buildTablePairsFromCache(de, resp.AccIds, resp.DatabaseIds, resp.TableIds, *to, false)...)
+	if found, err = buildTablePairsFromCache(ctx, de, resp.AccIds, resp.DatabaseIds, resp.TableIds, *to, false); err != nil {
+		return err
+	}
+	*pairs = append(*pairs, found...)
 
 	// for the CheckChanged type, a table not in the response
 	// means no update yet, update it's ts only.
