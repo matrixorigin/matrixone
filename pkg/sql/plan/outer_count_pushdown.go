@@ -203,8 +203,9 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 		restored.Typ = measure.Typ
 
 		// The partial sees only filtered scan rows, before null extension.
-		// Count rows for a source NOT NULL column so pruning can drop it.
-		if col := right.TableDef.Cols[arg.ColPos]; col != nil && col.Typ.NotNullable {
+		// A write can build its source as a SELECT and rerun shuffle planning
+		// with the original sort-key position after pruning. Keep its column.
+		if col := right.TableDef.Cols[arg.ColPos]; !builder.isBindingDMLWrite && col != nil && col.Typ.NotNullable {
 			partialMeasure = builder.bindJoinStarcount(measure.Typ)
 		}
 	}

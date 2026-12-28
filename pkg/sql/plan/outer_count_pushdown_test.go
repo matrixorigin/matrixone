@@ -249,6 +249,35 @@ func TestOuterCountSQLReachability(t *testing.T) {
 	require.True(t, found, "unchanged Q13 must count ORDERS before the outer join: %s", query.String())
 }
 
+func TestOuterCountKeepsSortKeyInDeleteSource(t *testing.T) {
+	ctx := lateGroupFetchTPCHContext(t, 1, "", nil)
+	ctx.isDml = true
+	// Put the counted primary key second. Dropping it would leave just
+	// the grouping column when DELETE revisits the scan's shuffle key.
+	orders := ctx.tables["orders"]
+	orders.Cols[0], orders.Cols[1] = orders.Cols[1], orders.Cols[0]
+	orders.Name2ColIndex = make(map[string]int32)
+	for i, col := range orders.Cols {
+		col.Seqnum = uint32(i)
+		orders.Name2ColIndex[col.Name] = int32(i)
+	}
+	stmt := mustParseStmt(t, ctx.GetContext(), `delete a,b from constraint_test.docs_ft a
+		join constraint_test.docs_vec_raw b on a.id=b.id
+		join (select c_custkey as k, count(o_orderkey) as n from customer
+		      left join orders on c_custkey=o_custkey group by c_custkey) d
+		on a.id=d.k and b.payload=d.n`)
+	t.Cleanup(stmt.Free)
+	q := mustBuildPlan(t, ctx, stmt).GetQuery()
+	for _, n := range q.Nodes {
+		if n.NodeType == plan.Node_AGG && q.Nodes[n.Children[0]].GetTableDef().GetName() == "orders" {
+			require.Len(t, n.AggList, 1)
+			require.True(t, IsBuiltinFunction(n.AggList[0].GetF(), function.COUNT))
+			return
+		}
+	}
+	t.Fatal("expected a grouped count on orders in the DELETE source")
+}
+
 // A small NDV on the range column alone cannot justify grouping by a
 // high-cardinality pair. Missing stats must not hide a known unique key.
 func TestRangeCountGroupingCost(t *testing.T) {
