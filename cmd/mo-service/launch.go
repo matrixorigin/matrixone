@@ -343,17 +343,26 @@ func startPythonUdfServiceCluster(
 	return nil
 }
 
+// Services wait for each other when they start. Each check is one small request,
+// so check often, and log about once per second.
+const (
+	launchPollInterval = 50 * time.Millisecond
+	launchPollsPerLog  = int(time.Second / launchPollInterval)
+)
+
 func waitHAKeeperReady(
 	service string,
 	cfg logservice.HAKeeperClientConfig,
 ) (logservice.CNHAKeeperClient, error) {
-	getClient := func() (logservice.CNHAKeeperClient, error) {
+	getClient := func(attempt int) (logservice.CNHAKeeperClient, error) {
 		ctx, cancel := context.WithTimeoutCause(context.Background(), time.Second*5, moerr.CauseWaitHAKeeperReader1)
 		defer cancel()
 		client, err := launchNewHAKeeperClient(ctx, service, cfg)
 		if err != nil {
 			err = moerr.AttachCause(ctx, err)
-			logutil.Errorf("hakeeper not ready, err: %v", err)
+			if attempt%launchPollsPerLog == 0 {
+				logutil.Errorf("hakeeper not ready, err: %v", err)
+			}
 			return nil, err
 		}
 		return client, nil
@@ -361,16 +370,16 @@ func waitHAKeeperReady(
 
 	ctx, cancel := context.WithTimeoutCause(context.Background(), time.Minute*5, moerr.CauseWaitHAKeeperReader2)
 	defer cancel()
-	for {
+	for attempt := 0; ; attempt++ {
 		select {
 		case <-ctx.Done():
 			return nil, errors.Join(moerr.NewInternalErrorNoCtx("wait hakeeper ready timeout"), context.Cause(ctx))
 		default:
-			client, err := getClient()
+			client, err := getClient(attempt)
 			if err == nil {
 				return client, nil
 			}
-			launchSleep(time.Second)
+			launchSleep(launchPollInterval)
 		}
 	}
 }
@@ -380,7 +389,7 @@ func waitHAKeeperRunning(client logservice.CNHAKeeperClient) error {
 	defer cancel()
 
 	// wait HAKeeper running
-	for {
+	for attempt := 0; ; attempt++ {
 		state, err := client.GetClusterState(ctx)
 		if errors.Is(err, context.DeadlineExceeded) {
 			return moerr.AttachCause(ctx, err)
@@ -388,8 +397,10 @@ func waitHAKeeperRunning(client logservice.CNHAKeeperClient) error {
 		if moerr.IsMoErrCode(err, moerr.ErrNoHAKeeper) ||
 			state.State != logpb.HAKeeperRunning {
 			// not ready
-			logutil.Info("retry.wait.hakeeper.running")
-			launchSleep(time.Second)
+			if attempt%launchPollsPerLog == 0 {
+				logutil.Info("retry.wait.hakeeper.running")
+			}
+			launchSleep(launchPollInterval)
 			continue
 		}
 		return err
@@ -401,7 +412,7 @@ func waitAnyShardReady(client logservice.CNHAKeeperClient) error {
 	defer cancel()
 
 	// wait shard ready
-	for {
+	for attempt := 0; ; attempt++ {
 		if ok, err := func() (bool, error) {
 			details, err := client.GetClusterDetails(ctx)
 			if err != nil {
@@ -410,7 +421,9 @@ func waitAnyShardReady(client logservice.CNHAKeeperClient) error {
 					logutil.Error("wait.tn.ready.timeout", zap.Error(err))
 					return false, err
 				}
-				logutil.Error("wait.tn.ready.failed", zap.Error(err))
+				if attempt%launchPollsPerLog == 0 {
+					logutil.Error("wait.tn.ready.failed", zap.Error(err))
+				}
 				return false, nil
 			}
 			for _, store := range details.TNStores {
@@ -418,7 +431,9 @@ func waitAnyShardReady(client logservice.CNHAKeeperClient) error {
 					return true, nil
 				}
 			}
-			logutil.Info("wait.tn.ready.not.ready")
+			if attempt%launchPollsPerLog == 0 {
+				logutil.Info("wait.tn.ready.not.ready")
+			}
 			return false, nil
 		}(); err != nil {
 			return err
@@ -426,7 +441,7 @@ func waitAnyShardReady(client logservice.CNHAKeeperClient) error {
 			logutil.Info("wait.tn.ready.ready.completed")
 			return nil
 		}
-		launchSleep(time.Second)
+		launchSleep(launchPollInterval)
 	}
 }
 
