@@ -1120,59 +1120,30 @@ func TestBindFuncExprImplByPlanExpr_JsonOrderingWithDynamicParam(t *testing.T) {
 			},
 		}
 	}
-	requireExactJSONParam := func(t *testing.T, expr *plan.Expr) *plan.Expr {
-		t.Helper()
-		require.Equal(t, int32(types.T_json), expr.Typ.Id)
-		normalize := expr.GetF()
-		require.NotNil(t, normalize)
-		require.Equal(t, function.JsonOrderingParamFunctionName, normalize.GetFunc().GetObjName())
-		require.Len(t, normalize.GetArgs(), 1)
-		return normalize.GetArgs()[0]
+	// Keep the original parameter in the expression: its actual type is
+	// available at execution, not at prepare time.
+	for _, op := range []string{"=", "<>", "<", "<=", ">", ">=", "<=>"} {
+		for _, pos := range []int{0, 1} {
+			args := make([]*plan.Expr, 2)
+			args[pos], args[1-pos] = makeJsonExpr(), makeParamExpr(0)
+			expr, err := BindFuncExprImplByPlanExpr(ctx, op, args)
+			require.NoError(t, err, op)
+			require.Equal(t, int32(types.T_bool), expr.Typ.Id)
+			operands := expr.GetF().GetArgs()
+			require.Len(t, operands, 2)
+			cmp := operands[pos].GetF()
+			require.Equal(t, function.JSONNumericCompareName, cmp.GetFunc().GetObjName())
+			require.Len(t, cmp.Args, 3)
+			require.NotNil(t, cmp.Args[0].GetCol())
+			require.Equal(t, int32(types.T_text), cmp.Args[1].Typ.Id)
+			require.NotNil(t, cmp.Args[1].GetP())
+			require.Equal(t, int64(0), operands[1-pos].GetLit().GetI64Val())
+		}
 	}
-
-	t.Run("json on left", func(t *testing.T) {
-		param := makeParamExpr(0)
-		result, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{makeJsonExpr(), param})
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_bool), result.Typ.Id)
-
-		args := result.GetF().Args
-		require.Len(t, args, 2)
-		require.Equal(t, int32(types.T_json), args[0].Typ.Id)
-		require.NotNil(t, args[0].GetCol())
-		paramArg := requireExactJSONParam(t, args[1])
-		require.Equal(t, int32(types.T_text), paramArg.Typ.Id)
-		require.NotNil(t, paramArg.GetP())
-	})
-
-	t.Run("json on right", func(t *testing.T) {
-		param := makeParamExpr(0)
-		result, err := BindFuncExprImplByPlanExpr(ctx, "<=", []*plan.Expr{param, makeJsonExpr()})
-		require.NoError(t, err)
-		require.Equal(t, int32(types.T_bool), result.Typ.Id)
-
-		args := result.GetF().Args
-		require.Len(t, args, 2)
-		paramArg := requireExactJSONParam(t, args[0])
-		require.Equal(t, int32(types.T_text), paramArg.Typ.Id)
-		require.NotNil(t, paramArg.GetP())
-		require.Equal(t, int32(types.T_json), args[1].Typ.Id)
-		require.NotNil(t, args[1].GetCol())
-	})
 
 	t.Run("string literal remains rejected", func(t *testing.T) {
 		_, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{makeJsonExpr(), makePlan2StringConstExprWithType("1")})
 		require.Error(t, err)
-	})
-
-	t.Run("non-binary ordering comparison is ignored", func(t *testing.T) {
-		err := adjustJsonOrderingDynamicParamType(ctx, ">", []*plan.Expr{makeJsonExpr()})
-		require.NoError(t, err)
-	})
-
-	t.Run("non-ordering comparison is ignored", func(t *testing.T) {
-		err := adjustJsonOrderingDynamicParamType(ctx, "=", []*plan.Expr{makeJsonExpr(), makeParamExpr(0)})
-		require.NoError(t, err)
 	})
 }
 
@@ -1417,6 +1388,28 @@ func TestBindUnixTimestampPrecision(t *testing.T) {
 					require.Equal(t, int32(types.T_decimal256), roundTrip.GetF().Args[0].Typ.Id)
 				}
 			})
+		}
+	}
+}
+
+func TestJSONNumericJoinKeys(t *testing.T) {
+	doc := GetColExpr(plan.Type{Id: int32(types.T_json)}, 1, 0)
+	for _, typ := range []types.T{types.T_int64, types.T_uint64, types.T_float32, types.T_float64, types.T_decimal128} {
+		num := GetColExpr(plan.Type{Id: int32(typ)}, 2, 0)
+		for _, args := range [][]*Expr{{doc, num}, {num, doc}} {
+			eq, err := BindFuncExprImplByPlanExpr(context.Background(), "=", args)
+			require.NoError(t, err)
+			// An expression spanning both tables here would force a loop join.
+			for i, key := range eq.GetF().Args {
+				require.Equal(t, args[i].GetCol().RelPos, key.GetF().Args[0].GetCol().RelPos)
+				if typ.IsInteger() {
+					require.Equal(t, int32(types.T_decimal128), key.Typ.Id)
+					require.Equal(t, int32(20), key.Typ.Width)
+				} else {
+					require.Equal(t, function.JSONNumericKeyName, key.GetF().GetFunc().GetObjName())
+					require.Equal(t, int64(typ), key.GetF().Args[1].GetLit().GetI64Val())
+				}
+			}
 		}
 	}
 }

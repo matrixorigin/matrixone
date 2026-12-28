@@ -5516,7 +5516,10 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		if err := convertValueIntoBool(name, args, false); err != nil {
 			return nil, err
 		}
-		if err := adjustJsonOrderingDynamicParamType(ctx, name, args); err != nil {
+		fallthrough
+	case "<=>", "!=":
+		args, err = bindJSONNumericComparison(ctx, name, args)
+		if err != nil {
 			return nil, err
 		}
 
@@ -7250,27 +7253,59 @@ func isCharacterStringType(typeID int32) bool {
 	}
 }
 
-func adjustJsonOrderingDynamicParamType(ctx context.Context, name string, args []*Expr) error {
+// Preserve both operand types. Neither a cast of the document
+// nor a hash/index lookup on its raw bytes implements mixed numeric equality.
+func bindJSONNumericComparison(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {
+	if len(args) != 2 {
+		return args, nil
+	}
+	doc := 0
+	if args[0].Typ.Id != int32(types.T_json) {
+		doc = 1
+	}
+	peer := args[1-doc]
+	if args[doc].Typ.Id != int32(types.T_json) || (!function.IsJSONNumericPeer(types.T(peer.Typ.Id)) && !isDirectDynamicParam(peer)) {
+		return args, nil
+	}
+	// A single expression spanning both sides of a join would force a
+	// quadratic pairwise scan. Bind each key in the same numeric domain.
+	if (name == "=" || name == "<=>") && function.IsJSONNumericPeer(types.T(peer.Typ.Id)) &&
+		!rule.IsConstant(peer, true) && !rule.IsConstant(args[doc], true) {
+		keys := make([]*Expr, 2)
+		if types.T(peer.Typ.Id).IsInteger() {
+			key, err := BindFuncExprImplByPlanExpr(ctx, function.JSONNumericKeyName, []*Expr{args[doc]})
+			if err != nil {
+				return nil, err
+			}
+			keys[doc] = key
+			keys[1-doc], err = appendCastBeforeExpr(ctx, peer, Type{Id: int32(types.T_decimal128), Width: 20})
+			return keys, err
+		}
+		for i, arg := range args {
+			key, err := BindFuncExprImplByPlanExpr(ctx, function.JSONNumericKeyName, []*Expr{arg, makePlan2Int64ConstExprWithType(int64(peer.Typ.Id))})
+			if err != nil {
+				return nil, err
+			}
+			keys[i] = key
+		}
+		return keys, nil
+	}
+	mode := function.JSONCompareEquality
 	switch name {
 	case "<", "<=", ">", ">=":
-	default:
-		return nil
+		mode = function.JSONCompareOrdering
+	case "<=>":
+		mode = function.JSONCompareNullSafe
 	}
-	if len(args) != 2 {
-		return nil
+	cmp, err := BindFuncExprImplByPlanExpr(ctx, function.JSONNumericCompareName, []*Expr{
+		args[doc], peer, makePlan2Int64ConstExprWithType(mode),
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	if args[0].Typ.Id == int32(types.T_json) && isDirectDynamicParam(args[1]) {
-		var err error
-		args[1], err = BindFuncExprImplByPlanExpr(ctx, function.JsonOrderingParamFunctionName, []*Expr{args[1]})
-		return err
-	}
-	if args[1].Typ.Id == int32(types.T_json) && isDirectDynamicParam(args[0]) {
-		var err error
-		args[0], err = BindFuncExprImplByPlanExpr(ctx, function.JsonOrderingParamFunctionName, []*Expr{args[0]})
-		return err
-	}
-	return nil
+	out := make([]*Expr, 2)
+	out[doc], out[1-doc] = cmp, makePlan2Int64ConstExprWithType(0)
+	return out, nil
 }
 
 func isDirectDynamicParam(expr *Expr) bool {
