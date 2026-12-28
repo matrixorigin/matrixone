@@ -107,6 +107,20 @@ func TestGuardTargetLocalExprPreservesShortStringStorage(t *testing.T) {
 				require.Equal(t, storage, *result.GetType())
 				require.Equal(t, input.Vecs[1].GetRawBytesAt(0), result.GetRawBytesAt(0))
 				require.Equal(t, input.Vecs[2].GetRawBytesAt(1), result.GetRawBytesAt(1))
+
+				// Repeated-alias merges restore a selected NULL with a typed
+				// NULL arm before choosing the merged assignment.
+				restored, err := builder.selectUpdateValue(DeepCopyExpr(selected), nullUpdateProjectionExpr(typ), GetColExpr(typ, 0, 2))
+				require.NoError(t, err)
+				require.Equal(t, storage, makeTypeByPlan2Type(restored.Typ))
+				nullExecutor := mustNewExecutor(t, proc, restored)
+				defer nullExecutor.Free()
+				nullResult, err := nullExecutor.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				require.Equal(t, storage, *nullResult.GetType())
+				require.True(t, nullResult.IsNull(0))
+				require.False(t, nullResult.IsNull(1))
+				require.Equal(t, input.Vecs[2].GetRawBytesAt(1), nullResult.GetRawBytesAt(1))
 			})
 		}
 	}
