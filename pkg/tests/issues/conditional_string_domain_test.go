@@ -91,13 +91,14 @@ func TestConditionalStringDomain(t *testing.T) {
 
 		t.Run("year and text retain selected values", func(t *testing.T) {
 			testutils.RequireExec(t, ctx, conn, "create table years_src(id int, y year, s varchar(1), note mediumtext)")
-			testutils.RequireExec(t, ctx, conn, "insert into years_src values (1, 2025, null, null), (2, null, 'x', repeat('z', 66560))")
+			testutils.RequireExec(t, ctx, conn, `insert into years_src values
+				(1, 2025, null, null), (2, null, 'x', repeat('z', 66560)), (3, 0, null, null)`)
 			testutils.RequireExec(t, ctx, conn, `create table years_copy as
 				select id, coalesce(y,s) as a, if(y is null,s,y) as b,
 				       case when y is null then s else y end as c, ifnull(y,note) as d
 				from years_src`)
 			requireNoWarnings(t, ctx, conn)
-			require.Equal(t, "2025,2025,2025,4;x,x,x,66560", queryRowsAsText(t, ctx, conn,
+			require.Equal(t, "2025,2025,2025,4;x,x,x,66560;0000,0000,0000,4", queryRowsAsText(t, ctx, conn,
 				"select a,b,c,length(d) from years_copy order by id"))
 		})
 
