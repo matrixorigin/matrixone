@@ -18,12 +18,14 @@ insert into t values
 select id from t ignore index(kd,kts,ktd) where d<now(3) order by id;
 select id from t where d<now(3) order by id;
 select id from t force index(kd) where d<now(3) order by id;
--- Mixed comparison truncates to TIMESTAMP(3): both 123000 and 123456 match.
+-- Mixed comparison compares stored microseconds: only 123000 equals NOW(3).
 select id from t where d=now(3) order by id;
 select id,payload from t where d=now(3) order by id;
 select id from t force index(kd) where d>=now(3) order by id;
 select id from t where now(3)<d order by id;
 select id from t where d<=now(3) order by id;
+select id from t force index(kd) where d>now(3) order by id;
+select id from t ignore index(kd,kts,ktd) where d>now(3) order by id;
 select id from t where d>=cast('2024-01-10 12:00:00.123' as timestamp(3)) and d<cast('2024-01-10 12:00:00.124' as timestamp(3)) order by id;
 select id from t where d between cast('2024-01-10 12:00:00.123' as timestamp(3)) and cast('2024-01-10 12:00:00.124' as timestamp(3)) order by id;
 select id from t where d in (now(3),cast('2025-01-10 12:00:00.123' as timestamp(3)),null) order by id;
@@ -31,7 +33,7 @@ select id from t where d<now(3) or d>=cast('2025-01-10 00:00:00' as timestamp(3)
 select id from t where tenant=1 and d=now(3) order by id;
 select id from t where ts>=cast('2024-01-10 12:00:00.123456' as datetime(6)) order by id;
 select id from t force index(kd) where d<now(3) order by id desc limit 1;
--- Nearest same-domain controls retain different, exact DATETIME semantics.
+-- Same-domain DATETIME controls return the same rows in this session time zone.
 select id from t force index(kd) where d=cast(now(3) as datetime(6)) order by id;
 select id from t where d<cast(now(3) as datetime(6)) order by id;
 
@@ -65,13 +67,17 @@ set @p=now(3);
 execute peq using @p;
 deallocate prepare peq;
 
+select id from t force index(kd) where d>now(3) order by id;
+select id from t ignore index(kd,kts,ktd) where d>now(3) order by id;
+select id from t force index(kts) where ts<cast('2024-01-10 12:00:00.123456' as datetime(6)) order by id;
+select id from t ignore index(kd,kts,ktd) where ts<cast('2024-01-10 12:00:00.123456' as datetime(6)) order by id;
+
 -- Late composite-key lowering must preserve unsafe temporal SQL residuals.
 create table cp(tenant int,d datetime(6),id int,primary key(tenant,d));
 insert into cp select tenant,d,id from t;
 select id from cp where tenant=1 and d=now(3) order by id;
 select id from cp where tenant=1 and d>=cast('2024-01-10 12:00:00.123200' as timestamp(6)) and d<=cast('2024-01-10 12:00:00.123' as timestamp(3)) order by id;
--- Direct unique typed comparisons remain valid, but paired mixed scales differ
--- from a newly synthesized BETWEEN precision contract.
+-- A unique key must retain the exact bounds of both comparisons.
 create table uq(id int primary key,d datetime(6),unique key ud(d));
 insert into uq select id,d from t;
 select id from uq where d>=cast('2024-01-10 12:00:00.123200' as timestamp(6)) and d<=cast('2024-01-10 12:00:00.123' as timestamp(3)) order by id;
@@ -121,6 +127,10 @@ set time_zone='America/New_York';
 set timestamp=1730614500;
 select id from dst ignore index(dd) where d<now(6) order by id;
 select id from dst where d<now(6) order by id;
+select id from dst force index(dd) where d<now(6) order by id;
+-- @ignore:0
+select mo_ctl('dn','flush','index_comparison_domains.dst');
+select id from dst ignore index(dd) where d<now(6) order by id;
 select id from dst force index(dd) where d<now(6) order by id;
 -- Nonexistent local times use the engine's existing scalar gap normalization.
 delete from dst;

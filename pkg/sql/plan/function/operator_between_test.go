@@ -47,7 +47,7 @@ func TestBetweenDatetimeTimestampPreservesInstantSemantics(t *testing.T) {
 	)
 }
 
-func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
+func TestBetweenDatetimeTimestampPreservesMicroseconds(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
@@ -59,14 +59,15 @@ func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
 	require.NoError(t, err)
 
 	checkFunction(t, proc, betweenImpl,
-		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
-		NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{value}, nil),
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, true, true, false}, nil),
+		NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6),
+			[]types.Datetime{value, value - 456, value - 356, value - 457}, nil),
 		NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{lower}, nil),
 		NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{upper}, nil),
 	)
 }
 
-func TestBetweenDatetimeTimestampNullBoundUsesSurvivingScale(t *testing.T) {
+func TestBetweenDatetimeTimestampNullBoundPreservesMicroseconds(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
@@ -76,25 +77,28 @@ func TestBetweenDatetimeTimestampNullBoundUsesSurvivingScale(t *testing.T) {
 		types.DatetimeFromClock(2024, 1, 1, 12, 34, 56, 123600),
 	}
 	second := types.DatetimeFromClock(2024, 1, 1, 12, 34, 56, 0).ToTimestamp(time.UTC)
-	lowerType, upperType := types.T_timestamp.ToTypeWithScale(3), types.T_timestamp.ToTypeWithScale(6)
+	lowerType := types.T_timestamp.ToTypeWithScale(3)
 	for _, test := range []struct {
-		name      string
-		lower     types.Timestamp
-		upper     types.Timestamp
-		lowerNull bool
-		upperNull bool
-		wantNull  []bool
+		name       string
+		lower      types.Timestamp
+		upper      types.Timestamp
+		upperScale int32
+		lowerNull  bool
+		upperNull  bool
+		wantNull   []bool
 	}{
-		{"rounding up would reject an included value", 0, second + 123600, true, false, []bool{true, true}},
-		{"rounding down would include an excluded value", 0, second + 123200, true, false, []bool{false, false}},
-		{"null upper retains lower precision", second + 124000, 0, false, true, []bool{false, true}},
+		{"rounding up would reject an included value", 0, second + 123600, 6, true, false, []bool{true, true}},
+		{"rounding down would include an excluded value", 0, second + 123200, 6, true, false, []bool{false, false}},
+		{"both values fall below the lower bound", second + 124000, 0, 6, false, true, []bool{false, false}},
+		{"both values satisfy the lower bound", second + 123000, 0, 6, false, true, []bool{true, true}},
+		{"both values exceed the upper bound at millisecond precision", 0, second + 123000, 3, true, false, []bool{false, false}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			checkFunction(t, proc, betweenImpl,
 				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, test.wantNull),
 				NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), dates, nil),
 				NewFunctionTestConstInput(lowerType, []types.Timestamp{test.lower}, []bool{test.lowerNull}),
-				NewFunctionTestConstInput(upperType, []types.Timestamp{test.upper}, []bool{test.upperNull}),
+				NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(test.upperScale), []types.Timestamp{test.upper}, []bool{test.upperNull}),
 			)
 		})
 	}
@@ -105,23 +109,17 @@ func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 
-	valueDatetime, err := types.ParseDatetime("2026-08-10 12:00:00", 6)
-	require.NoError(t, err)
-	lowerDatetime, err := types.ParseDatetime("2026-08-10 11:00:00", 6)
-	require.NoError(t, err)
-	upperDatetime, err := types.ParseDatetime("2026-08-10 13:00:00", 6)
-	require.NoError(t, err)
-	valueTimestamp := valueDatetime.ToTimestamp(time.UTC)
-	lowerTimestamp := lowerDatetime.ToTimestamp(time.UTC)
-	upperTimestamp := upperDatetime.ToTimestamp(time.UTC)
-
-	datetimeType := types.T_datetime.ToTypeWithScale(6)
-	timestampType := types.T_timestamp.ToTypeWithScale(6)
-	datetimeInput := func(value types.Datetime, nulls []bool) FunctionTestInput {
-		return NewFunctionTestInput(datetimeType, []types.Datetime{value, value}, nulls)
+	center := types.DatetimeFromClock(2026, 8, 10, 12, 0, 0, 0)
+	const fraction = 100000
+	stamp := center.ToTimestamp(time.UTC)
+	valueNulls := []bool{false, false, true}
+	datetimeInput := func(second types.Datetime, nulls []bool) FunctionTestInput {
+		return NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6),
+			[]types.Datetime{center, second, center}, nulls)
 	}
-	timestampInput := func(value types.Timestamp, nulls []bool) FunctionTestInput {
-		return NewFunctionTestInput(timestampType, []types.Timestamp{value, value}, nulls)
+	timestampInput := func(nulls []bool) FunctionTestInput {
+		return NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(0),
+			[]types.Timestamp{stamp, stamp, stamp}, nulls)
 	}
 
 	tests := []struct {
@@ -131,41 +129,41 @@ func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
 		{
 			name: "datetime value datetime lower timestamp upper",
 			inputs: []FunctionTestInput{
-				datetimeInput(valueDatetime, []bool{false, true}),
-				datetimeInput(lowerDatetime, nil),
-				timestampInput(upperTimestamp, nil),
+				datetimeInput(center+fraction, valueNulls),
+				datetimeInput(center, nil),
+				timestampInput(nil),
 			},
 		},
 		{
 			name: "datetime value timestamp lower datetime upper",
 			inputs: []FunctionTestInput{
-				datetimeInput(valueDatetime, []bool{false, true}),
-				timestampInput(lowerTimestamp, nil),
-				datetimeInput(upperDatetime, nil),
+				datetimeInput(center-fraction, valueNulls),
+				timestampInput(nil),
+				datetimeInput(center, nil),
 			},
 		},
 		{
 			name: "timestamp value timestamp lower datetime upper",
 			inputs: []FunctionTestInput{
-				timestampInput(valueTimestamp, []bool{false, true}),
-				timestampInput(lowerTimestamp, nil),
-				datetimeInput(upperDatetime, nil),
+				timestampInput(valueNulls),
+				timestampInput(nil),
+				datetimeInput(center-fraction, nil),
 			},
 		},
 		{
 			name: "timestamp value datetime lower timestamp upper",
 			inputs: []FunctionTestInput{
-				timestampInput(valueTimestamp, []bool{false, true}),
-				datetimeInput(lowerDatetime, nil),
-				timestampInput(upperTimestamp, nil),
+				timestampInput(valueNulls),
+				datetimeInput(center+fraction, nil),
+				timestampInput(nil),
 			},
 		},
 		{
 			name: "timestamp value datetime bounds",
 			inputs: []FunctionTestInput{
-				timestampInput(valueTimestamp, []bool{false, true}),
-				datetimeInput(lowerDatetime, nil),
-				datetimeInput(upperDatetime, nil),
+				timestampInput(valueNulls),
+				datetimeInput(center+fraction, nil),
+				datetimeInput(center+fraction, nil),
 			},
 		},
 	}
@@ -173,7 +171,7 @@ func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			checkFunction(t, proc, betweenImpl,
-				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, []bool{false, true}),
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, valueNulls),
 				test.inputs...,
 			)
 		})

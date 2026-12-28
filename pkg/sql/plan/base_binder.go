@@ -12480,6 +12480,8 @@ func normalizeNonConstantTemporalComparisonArgs(
 		datetimeIndex, timestampIndex = 1, 0
 	}
 	targetType := argsType[timestampIndex]
+	// The key conversion changes the time basis without rounding the DATETIME.
+	targetType.Scale = max(targetType.Scale, argsType[datetimeIndex].Scale)
 	casted, err := appendCastBeforeExpr(ctx, args[datetimeIndex], makePlan2Type(&targetType))
 	if err != nil {
 		return err
