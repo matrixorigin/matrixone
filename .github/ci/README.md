@@ -87,36 +87,26 @@ wall-time measurement.
 
 ## Fork CI on main
 
-When revision approval is enabled, opening or pushing your own writer branch
-starts MatrixOne ALL CI automatically. For an outside contribution, review
-the exact head and post one new PR comment containing only
-`/ok-to-test <full lowercase commit SHA>`. Copy the 40-character SHA from
-the commit page. This permits CI only. The contributor can keep using the
-same branch.
+On main, MatrixOne ALL CI runs directly on upstream branches and on a
+maintainer's personal fork when the PR author owns the fork and has write
+access to this repository. A maintainer can push, use **Update branch** on
+another maintainer's PR, reopen a PR, mark it ready, or rerun a current
+submission. Mergify syncs also run automatically. Preflight and CI Required
+check the current revision and permissions without waiting for earlier CI.
 
-- Direct submissions and approval checks use the configured control runner,
-  falling back to `ubuntu-latest` if no label is set. A writer's own tests
-  can start without waiting for the receipt. For Mergify syncs and updates
-  to someone else's fork, preflight and admission both use GitHub-hosted
-  runners. Admission needs a bounded filesystem for the merge proof.
-  Reopening a PR or marking it ready for review also uses a GitHub-hosted
-  preflight because the same commit may still be waiting for that proof.
-  Runner selection grants no permission to test PR code.
-- A writer who submitted a PR before activation need not push again
-  when GitHub can still confirm the original submission and successful CI.
-  The next Mergify update verifies the entire chain of up to eight clean
-  merges. If the evidence is missing, push a fresh commit as the writer.
-- A second writer can use GitHub's **Update branch** to merge main into
-  a writer's own fork. A verified clean merge of an admitted writer revision
-  runs automatically. After updating a helper's push or an outside fork,
-  review and authorize the new SHA even if the previous SHA was never approved.
-- For other pushes by someone else to a writer's personal fork, review the new
-  commit and use the same approval command. GitHub must confirm the push
-  came from someone other than the owner. If that record is unavailable,
-  the owner can push a new commit to resume automatic CI. If Mergify
-  merges main after approval expires or reaches the update limit, a
-  verified merge can still establish who submitted the change. Review
-  the new head and approve that SHA. The source record alone runs no tests.
+Maintainers should limit who can push to their personal forks. A push by
+someone without upstream write access does not start tests on its own.
+A subsequent maintainer action or Mergify sync can run the branch contents,
+including delegated changes.
+
+For an outside contribution, review the exact head and post one new PR
+comment containing only `/ok-to-test <full lowercase commit SHA>`. Copy the
+40-character SHA from the commit page. A maintainer updating an outside
+fork does not grant approval. The contributor can keep the same branch.
+
+- Ordinary preflight and approval checks use the configured control runner,
+  falling back to `ubuntu-latest`. Mergify syncs on forks use GitHub-hosted
+  runners because an outside PR may need a bounded merge proof filesystem.
 - `External CI request` asks Mergify to deliver a label event. The
   `ci:run-approved` label carries no authorization. Do not add it by hand.
 - `External CI admission` records the verified revision. For the first
@@ -128,7 +118,7 @@ same branch.
   approval lasts 24 hours from the original comment and covers up to eight
   such updates. A contributor push, rebase, manual merge or change to the
   original approval requires a new review and comment.
-- If two updates overlap, the newer one can wait up to two minutes for
+- If two external updates overlap, the newer one can wait up to two minutes for
   the previous receipt. Only the current head can start tests. A sync
   waiting for approval does not prevent a writer from approving that head.
   If Mergify syncs while an approval is being recorded, CI waits for the
