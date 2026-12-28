@@ -24,6 +24,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
 	"github.com/tidwall/btree"
@@ -1252,6 +1253,20 @@ func assembleTableDef(tblItem *TableItem, coldefs []engine.TableDef, cols []*pla
 			Value: tblItem.CreateSql,
 		})
 		Createsql = tblItem.CreateSql
+	}
+
+	var physicalColumns uint32
+	for _, col := range cols {
+		if col.Name != catalog.Row_ID {
+			physicalColumns++
+		}
+	}
+	if extra := tblItem.ExtraInfo; extra != nil &&
+		(features.IsSchemaEvolved(extra.FeatureFlag) || extra.NextColSeqnum > physicalColumns) {
+		properties = append(properties, &plan.Property{
+			Key:   catalog.PropSchemaExtra,
+			Value: string(api.MustMarshalTblExtra(&api.SchemaExtra{NextColSeqnum: extra.NextColSeqnum})),
+		})
 	}
 
 	if len(properties) > 0 {

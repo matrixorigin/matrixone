@@ -32,6 +32,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -1028,4 +1029,302 @@ func makeNullableRowIDBatch(t *testing.T, mp *mpool.MPool, rowIDIsNull bool) *ba
 	require.NoError(t, vector.AppendFixed(bat.Vecs[2], int32(10), false, mp))
 	bat.SetRowCount(1)
 	return bat
+}
+
+func TestVisibleStateChangesHandleInstantAddColumn(t *testing.T) {
+	for _, spooled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "streamed", true: "spooled"}[spooled], func(t *testing.T) {
+			mp := mpool.MustNewZeroNoFixed()
+			t.Cleanup(func() { mpool.DeleteMPool(mp) })
+
+			beforeDef := makeVisibleStateTableDef(true, true)
+			afterDef := makeVisibleStateTableDef(true, true)
+			afterDef.FeatureFlag |= features.SchemaEvolved
+			afterDef.Cols = append(afterDef.Cols, &pbplan.ColDef{
+				Name:   "added",
+				Typ:    pbplan.Type{Id: int32(types.T_int32)},
+				Seqnum: 2,
+			})
+
+			h := &VisibleStateChangesHandle{
+				end:          types.BuildTS(80, 0),
+				coarseMaxRow: 16,
+				mp:           mp,
+				retainRowID:  true,
+				beforeScan:   visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+				afterScan:    visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+				beforeRows:   newTestVisibleStateStore(),
+			}
+			require.NoError(t, h.initSchema(beforeDef, afterDef))
+			require.Equal(t, []int{1, 2, -1}, h.beforeScan.compareIdxes)
+			require.Equal(t, []int{1, 2, 3}, h.afterScan.compareIdxes)
+			require.Equal(t, []int{1, 2, 3}, h.dataScanIdxes)
+			require.False(t, h.sameBlockProjection(beforeDef, afterDef))
+
+			beforeIDs := []types.Rowid{
+				types.BuildTestRowid(1, 1),
+				types.BuildTestRowid(1, 2),
+				types.BuildTestRowid(1, 4),
+			}
+			before := makeVisibleStateBatch(t, mp, beforeIDs, [][2]int32{
+				{1, 10}, // unchanged: added is NULL in both before (synthetic) and after
+				{2, 20}, // updated: added changed from synthetic NULL to 99
+				{4, 40}, // deleted
+			})
+			defer before.Clean(mp)
+			putVisibleStateBatch(t, h, before, &h.beforeScan)
+
+			after := batch.NewWithSize(4)
+			defer after.Clean(mp)
+			after.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+			after.Vecs[1] = vector.NewVec(types.T_int32.ToType(), mp)
+			after.Vecs[2] = vector.NewVec(types.T_int32.ToType(), mp)
+			after.Vecs[3] = vector.NewVec(types.T_int32.ToType(), mp)
+			afterIDs := []types.Rowid{
+				types.BuildTestRowid(2, 1),
+				types.BuildTestRowid(2, 2),
+				types.BuildTestRowid(2, 3),
+			}
+			for i, row := range []struct {
+				id, v, added int32
+				addedNull    bool
+			}{
+				{id: 1, v: 10, addedNull: true},
+				{id: 2, v: 20, added: 99},
+				{id: 3, v: 30, added: 77},
+			} {
+				require.NoError(t, vector.AppendFixed(after.Vecs[0], afterIDs[i], false, mp))
+				require.NoError(t, vector.AppendFixed(after.Vecs[1], row.id, false, mp))
+				require.NoError(t, vector.AppendFixed(after.Vecs[2], row.v, false, mp))
+				require.NoError(t, vector.AppendFixed(after.Vecs[3], row.added, row.addedNull, mp))
+			}
+			after.SetRowCount(3)
+
+			h.afterScan.readers = []engine.Reader{&scriptedReader{batches: []*batch.Batch{after}}}
+			if spooled {
+				h.afterSpool = newTestVisibleStateStore()
+				h.spoolWindowRows = int(h.coarseMaxRow)
+				_, err := h.loadVisibleRows(t.Context(), &h.afterScan, h.afterSpool)
+				require.NoError(t, err)
+			}
+			t.Cleanup(func() { require.NoError(t, h.Close()) })
+
+			data, tombstone, _, err := h.Next(t.Context(), mp)
+			require.NoError(t, err)
+			require.NotNil(t, data)
+			require.NotNil(t, tombstone)
+			defer data.Clean(mp)
+			defer tombstone.Clean(mp)
+
+			require.Equal(t, []types.Rowid{afterIDs[1], afterIDs[2]}, vector.MustFixedColWithTypeCheck[types.Rowid](data.Vecs[0]))
+			require.Equal(t, []int32{2, 3}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[1]))
+			require.Equal(t, []int32{20, 30}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[2]))
+			require.Equal(t, []int32{99, 77}, vector.MustFixedColWithTypeCheck[int32](data.Vecs[3]))
+			require.Equal(t, []types.Rowid{beforeIDs[1], beforeIDs[2]}, vector.MustFixedColWithTypeCheck[types.Rowid](tombstone.Vecs[0]))
+			require.Equal(t, []int32{2, 4}, vector.MustFixedColWithTypeCheck[int32](tombstone.Vecs[1]))
+		})
+	}
+}
+
+func TestVisibleStateChangesHandleLosslessVarlenaWidening(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+
+	makeVarDef := func(width int32) *pbplan.TableDef {
+		return &pbplan.TableDef{
+			Cols: []*pbplan.ColDef{
+				{Name: catalog.Row_ID, Typ: pbplan.Type{Id: int32(types.T_Rowid)}, Seqnum: objectio.SEQNUM_ROWID},
+				{Name: "id", Typ: pbplan.Type{Id: int32(types.T_varchar), Width: width}, Seqnum: 0},
+				{Name: "v", Typ: pbplan.Type{Id: int32(types.T_varchar), Width: width}, Seqnum: 1},
+			},
+			Pkey: &pbplan.PrimaryKeyDef{PkeyColName: "id"},
+		}
+	}
+	beforeDef := makeVarDef(10)
+	afterDef := makeVarDef(20)
+
+	h := &VisibleStateChangesHandle{
+		end:          types.BuildTS(90, 0),
+		coarseMaxRow: 16,
+		mp:           mp,
+		beforeScan:   visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+		afterScan:    visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+		beforeRows:   newTestVisibleStateStore(),
+	}
+	require.NoError(t, h.initSchema(beforeDef, afterDef))
+	require.Equal(t, []int{1, 2}, h.beforeScan.compareIdxes)
+	require.Equal(t, []int{1, 2}, h.afterScan.compareIdxes)
+
+	makeVarBatch := func(width int32, rows [][2]string) *batch.Batch {
+		bat := batch.NewWithSize(3)
+		bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+		bat.Vecs[1] = vector.NewVec(types.New(types.T_varchar, width, 0), mp)
+		bat.Vecs[2] = vector.NewVec(types.New(types.T_varchar, width, 0), mp)
+		for i, r := range rows {
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], types.BuildTestRowid(1, int64(i+1)), false, mp))
+			require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte(r[0]), false, mp))
+			require.NoError(t, vector.AppendBytes(bat.Vecs[2], []byte(r[1]), false, mp))
+		}
+		bat.SetRowCount(len(rows))
+		return bat
+	}
+	before := makeVarBatch(10, [][2]string{{"k1", "same"}, {"k2", "old"}})
+	after := makeVarBatch(20, [][2]string{{"k1", "same"}, {"k2", "0123456789abcdef"}})
+	defer before.Clean(mp)
+	defer after.Clean(mp)
+	putVisibleStateBatch(t, h, before, &h.beforeScan)
+	h.afterScan.readers = []engine.Reader{&scriptedReader{batches: []*batch.Batch{after}}}
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+
+	data, tombstone, _, err := h.Next(t.Context(), mp)
+	require.NoError(t, err)
+	require.NotNil(t, data)
+	require.NotNil(t, tombstone)
+	defer data.Clean(mp)
+	defer tombstone.Clean(mp)
+	require.Equal(t, 1, data.RowCount())
+	require.Equal(t, "k2", data.Vecs[0].GetStringAt(0))
+	require.Equal(t, "0123456789abcdef", data.Vecs[1].GetStringAt(0))
+	require.Equal(t, 1, tombstone.RowCount())
+	require.Equal(t, "k2", tombstone.Vecs[0].GetStringAt(0))
+
+	// Round 5 M01: MERGE selector pushdown (LoadSelector with >8192 keys) enforces
+	// strict endpoint ProbeType equality (*pk.GetType() == h.pkType); beforeScan's
+	// pre-widening VARCHAR(10) PK vector must be shallow-aligned to VARCHAR(20)
+	// before invoking h.selectRows so both snapshots filter identically without
+	// "key vector type mismatch".
+	makeTypedVarBatch := func(typ types.Type, rows [][2]string) *batch.Batch {
+		bat := batch.NewWithSize(3)
+		bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+		bat.Vecs[1] = vector.NewVec(typ, mp)
+		bat.Vecs[2] = vector.NewVec(typ, mp)
+		for i, r := range rows {
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], types.BuildTestRowid(1, int64(i+1)), false, mp))
+			require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte(r[0]), false, mp))
+			require.NoError(t, vector.AppendBytes(bat.Vecs[2], []byte(r[1]), false, mp))
+		}
+		bat.SetRowCount(len(rows))
+		return bat
+	}
+	selH := &VisibleStateChangesHandle{
+		end:          types.BuildTS(90, 0),
+		coarseMaxRow: 16,
+		mp:           mp,
+		beforeScan:   visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+		afterScan:    visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+		beforeRows:   newTestVisibleStateStore(),
+	}
+	require.NoError(t, selH.initSchema(beforeDef, afterDef))
+	selBefore := makeTypedVarBatch(selH.beforeScan.types[1], [][2]string{{"k1", "same"}, {"k2", "old"}, {"k3", "ignored"}})
+	selAfter := makeTypedVarBatch(selH.afterScan.types[1], [][2]string{{"k1", "same"}, {"k2", "0123456789abcdef"}, {"k3", "ignored_changed"}})
+	defer selBefore.Clean(mp)
+	defer selAfter.Clean(mp)
+	var selectorCalls int
+	selCtx := engine.WithVisibleStateKeyScope(t.Context(), engine.VisibleStateKeyScope{
+		ProbeType: selH.pkType,
+		LoadSelector: func(context.Context) (engine.VisibleStateRowSelector, error) {
+			return func(pk *vector.Vector) ([]int64, error) {
+				selectorCalls++
+				if *pk.GetType() != selH.pkType {
+					return nil, moerr.NewInvalidInputNoCtxf("key vector type mismatch at column 0: %s", pk.GetType())
+				}
+				var matched []int64
+				for i := range pk.Length() {
+					if v := pk.GetStringAt(i); v == "k1" || v == "k2" {
+						matched = append(matched, int64(i))
+					}
+				}
+				return matched, nil
+			}, nil
+		},
+	})
+	require.NoError(t, selH.initPrimaryKeys(selCtx))
+	require.NotNil(t, selH.selectRows)
+	putVisibleStateBatch(t, selH, selBefore, &selH.beforeScan)
+	selH.afterScan.readers = []engine.Reader{&scriptedReader{batches: []*batch.Batch{selAfter}}}
+	t.Cleanup(func() { require.NoError(t, selH.Close()) })
+	selData, selTomb, _, err := selH.Next(selCtx, mp)
+	require.NoError(t, err)
+	require.NotNil(t, selData)
+	require.NotNil(t, selTomb)
+	defer selData.Clean(mp)
+	defer selTomb.Clean(mp)
+	require.Equal(t, 2, selectorCalls, "both beforeScan (VARCHAR(10)) and afterScan (VARCHAR(20)) must invoke selectRows")
+	require.Equal(t, 1, selData.RowCount())
+	require.Equal(t, "k2", selData.Vecs[0].GetStringAt(0))
+	require.Equal(t, "0123456789abcdef", selData.Vecs[1].GetStringAt(0))
+	require.Equal(t, 1, selTomb.RowCount())
+	require.Equal(t, "k2", selTomb.Vecs[0].GetStringAt(0))
+	// Original beforeScan batch vector type must remain untouched.
+	require.Equal(t, int32(10), selBefore.Vecs[1].GetType().Width)
+
+	// Cross-Oid PK change (VARCHAR -> CHAR) must still be rejected.
+	badAfter := makeVarDef(20)
+	badAfter.Cols[1].Typ.Id = int32(types.T_char)
+	bad := &VisibleStateChangesHandle{
+		beforeScan: visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+		afterScan:  visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+	}
+	require.ErrorContains(t, bad.initSchema(beforeDef, badAfter), "primary key lineage changed")
+
+	// Narrowing, charset change, collation version change, and non-positive
+	// widths must be rejected by isVisibleStateComparableType (M2).
+	v10 := types.New(types.T_varchar, 10, 0)
+	v20 := types.New(types.T_varchar, 20, 0)
+	require.True(t, isVisibleStateComparableType(v10, v20))
+	require.False(t, isVisibleStateComparableType(v20, v10), "narrowing must be rejected")
+
+	v20Unicode := v20
+	v20Unicode.Charset = types.CharsetUTF8MB4UnicodeCI
+	require.False(t, isVisibleStateComparableType(v10, v20Unicode), "charset change must be rejected")
+
+	v20CollVer := v20
+	v20CollVer.CollationVersion = 1
+	require.False(t, isVisibleStateComparableType(v10, v20CollVer), "collation version change must be rejected")
+
+	vZero := types.New(types.T_varchar, 0, 0)
+	require.False(t, isVisibleStateComparableType(vZero, v20), "zero-width widening must be rejected")
+	require.True(t, isVisibleStateComparableType(vZero, vZero), "identical zero-width types remain comparable")
+
+	// BINARY/VARBINARY widening with a simultaneous Charset change must be rejected (M02).
+	for _, oid := range []types.T{types.T_binary, types.T_varbinary} {
+		b10 := types.New(oid, 10, 0)
+		b20 := types.New(oid, 20, 0)
+		require.True(t, isVisibleStateComparableType(b10, b20))
+		b20Charset := b20
+		b20Charset.Charset = types.CharsetUTF8MB4UnicodeCI
+		require.False(t, isVisibleStateComparableType(b10, b20Charset), "binary/varbinary charset change must be rejected")
+	}
+
+	// ENUM domain encoding (CollationVersion) and collation (Charset) changes must
+	// be rejected for both ordinary columns and PK lineage (M02).
+	enumBefore := types.New(types.T_enum, 0, 0)
+	enumAfterEncoding := enumBefore
+	enumAfterEncoding.CollationVersion = 1
+	require.False(t, isVisibleStateComparableType(enumBefore, enumAfterEncoding), "ENUM encoding change must be rejected")
+
+	enumAfterCharset := enumBefore
+	enumAfterCharset.Charset = types.CharsetUTF8MB4UnicodeCI
+	require.False(t, isVisibleStateComparableType(enumBefore, enumAfterCharset), "ENUM collation change must be rejected")
+
+	makeEnumPKDef := func(typ types.Type) *pbplan.TableDef {
+		return &pbplan.TableDef{
+			Cols: []*pbplan.ColDef{
+				{Name: catalog.Row_ID, Typ: pbplan.Type{Id: int32(types.T_Rowid)}, Seqnum: objectio.SEQNUM_ROWID},
+				{Name: "id", Typ: typ.PlanType(), Seqnum: 0},
+				{Name: "e", Typ: typ.PlanType(), Seqnum: 1},
+			},
+			Pkey: &pbplan.PrimaryKeyDef{PkeyColName: "id"},
+		}
+	}
+	enumBadPK := &VisibleStateChangesHandle{
+		beforeScan: visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+		afterScan:  visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+	}
+	require.ErrorContains(t, enumBadPK.initSchema(makeEnumPKDef(enumBefore), makeEnumPKDef(enumAfterCharset)), "primary key lineage changed")
+	enumBadEnc := &VisibleStateChangesHandle{
+		beforeScan: visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+		afterScan:  visibleStateSnapshotScan{pkIdx: -1, rowIDIdx: -1},
+	}
+	require.ErrorContains(t, enumBadEnc.initSchema(makeEnumPKDef(enumBefore), makeEnumPKDef(enumAfterEncoding)), "primary key lineage changed")
 }

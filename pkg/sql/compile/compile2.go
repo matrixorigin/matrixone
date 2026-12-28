@@ -772,7 +772,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		}
 
 		// Seal before cancellation: a late terminal RPC must not leak diagnostics.
-		canRetry := c.canRetry(err) && !(executionMayHaveStarted && planMayReplayPython(runC.pn))
+		canRetry := !runC.disableRetry && c.canRetry(err) && !(executionMayHaveStarted && planMayReplayPython(runC.pn))
 		warnings.sealFailure(canRetry)
 		c.fatalLog(retryTimes, err)
 		if !canRetry {

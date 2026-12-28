@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -260,6 +261,20 @@ func (h *PartitionChangesHandle) bufferCurrentRange(ctx context.Context, mp *mpo
 	}
 	for {
 		data, tombstone, hint, nextErr := h.currentChangeHandle.Next(ctx, mp)
+		if nextErr == nil && h.snapshotReadPolicy == engine.SnapshotReadPolicyVisibleState && !visibleStateTried {
+			if _, target, injected := fault.TriggerFault("visible_state_force_recovery"); injected &&
+				(target == "" || target == h.tbl.tableName) {
+				if data != nil {
+					data.Clean(mp)
+					data = nil
+				}
+				if tombstone != nil {
+					tombstone.Clean(mp)
+					tombstone = nil
+				}
+				nextErr = moerr.NewFileNotFoundNoCtx("fault injection: visible state recovery")
+			}
+		}
 		if nextErr != nil {
 			if !isVisibleStateRecoveryError(nextErr) {
 				cleanQueued()
@@ -631,6 +646,9 @@ func (h *PartitionChangesHandle) swapCurrentHandleToVisibleState(ctx context.Con
 		h.visibleResources,
 		h.visibleStateStartRelation(),
 	)
+	if err == nil {
+		fault.TriggerFault("visible_state_recovery_entered:" + h.tbl.tableName)
+	}
 	return err
 }
 

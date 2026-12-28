@@ -457,6 +457,44 @@ func reauthorizeInstantAddCopyFallback(
 	return nil
 }
 
+func isStandaloneExplicitInstantAddCandidate(ses FeSession, execCtx *ExecCtx) bool {
+	userSes, ok := ses.(*Session)
+	if !ok || userSes == nil || execCtx == nil || execCtx.stmt == nil {
+		return false
+	}
+	effectiveStmt := execCtx.effectiveTxnStatement
+	effectiveDefaultDB := execCtx.effectiveTxnDefaultDatabase
+	if effectiveStmt == nil {
+		var err error
+		effectiveStmt, effectiveDefaultDB, err = effectiveStatementForTxn(execCtx.reqCtx, userSes, execCtx.stmt)
+		if err != nil {
+			return false
+		}
+	}
+	alterStmt, ok := effectiveStmt.(*tree.AlterTable)
+	if !ok || !plan2.IsExplicitInstantAddCandidate(alterStmt) {
+		return false
+	}
+	if !isTopLevelClientStatement(userSes, execCtx, execCtx.input) ||
+		!userSes.GetFromRealUser() || userSes.GetIsInternal() || userSes.IsBackgroundSession() {
+		return false
+	}
+	txnHandler := userSes.GetTxnHandler()
+	if txnHandler == nil || txnHandler.IsShareTxn() || txnHandler.InActiveTxn() ||
+		txnHandler.OptionBitsIsSet(OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) {
+		return false
+	}
+	autocommit, err := autocommitValue(userSes)
+	if err != nil || !autocommit {
+		return false
+	}
+	defaultDB := effectiveDefaultDB
+	if defaultDB == "" {
+		defaultDB = userSes.GetDatabaseName()
+	}
+	return alterStmt.Table == nil || !isSessionTemporaryTable(userSes, alterStmt.Table, defaultDB)
+}
+
 func executeStmtWithWorkspaceAndInstantAddFallback(
 	ses FeSession,
 	statsArr *statistic.StatsArray,
@@ -464,6 +502,12 @@ func executeStmtWithWorkspaceAndInstantAddFallback(
 ) error {
 	fallbackState, eligible := captureInstantAddCopyFallbackState(ses, execCtx)
 	if !eligible {
+		if isStandaloneExplicitInstantAddCandidate(ses, execCtx) && execCtx.txnUnlockWait <= 0 {
+			execCtx.txnUnlockWait = instantAddCopyFallbackTxnUnlockWait
+			defer func() {
+				execCtx.txnUnlockWait = 0
+			}()
+		}
 		err := executeStmtWithWorkspace(ses, statsArr, execCtx)
 		if plan2.IsInstantAddCopyFallback(err) {
 			return normalizeInstantAddCopyFallbackError(execCtx.reqCtx, err)

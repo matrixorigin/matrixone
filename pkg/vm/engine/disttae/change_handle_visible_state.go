@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -415,17 +416,39 @@ func isNilEngineReader(reader engine.Reader) bool {
 	}
 }
 
+// isVisibleStateComparableType reports whether a column present in both
+// boundary snapshots can be compared directly across visible-state diffs,
+// including lossless in-place varlena width widening (Rev 6 §4 & §5.1).
+// Non-widening types require exact types.Type equality (matching pre-evolution
+// behavior, preserving ENUM domain encoding/collation and all other attributes);
+// varlena widening allows only strictly positive Width increases with every
+// other field identical.
+func isVisibleStateComparableType(before, after types.Type) bool {
+	if before == after {
+		return true
+	}
+	switch before.Oid {
+	case types.T_varchar, types.T_char, types.T_varbinary, types.T_binary:
+	default:
+		return false
+	}
+	if before.Width <= 0 || after.Width <= before.Width {
+		return false
+	}
+	normalized := after
+	normalized.Width = before.Width
+	return before == normalized
+}
+
 func (h *VisibleStateChangesHandle) initSchema(beforeDef, afterDef *plan2.TableDef) error {
 	if afterDef == nil || afterDef.Pkey == nil {
 		return moerr.NewInternalErrorNoCtx("visible-state end snapshot has no primary key definition")
 	}
-	afterBySeqnum := make(map[uint32]int, len(afterDef.Cols))
 	for _, col := range afterDef.Cols {
 		colType := plan2.ExprType2Type(&col.Typ)
 		idx := len(h.afterScan.attrs)
 		h.afterScan.attrs = append(h.afterScan.attrs, col.Name)
 		h.afterScan.types = append(h.afterScan.types, colType)
-		afterBySeqnum[col.Seqnum] = idx
 		if colType.Oid == types.T_Rowid {
 			h.afterScan.rowIDIdx = idx
 			h.rowIDType = colType
@@ -454,6 +477,7 @@ func (h *VisibleStateChangesHandle) initSchema(beforeDef, afterDef *plan2.TableD
 	}
 	beforePKSeqnum := uint32(0)
 	afterPKSeqnum := afterDef.Cols[h.afterScan.pkIdx].Seqnum
+	beforeBySeqnum := make(map[uint32]int, len(beforeDef.Cols))
 	for _, col := range beforeDef.Cols {
 		colType := plan2.ExprType2Type(&col.Typ)
 		idx := len(h.beforeScan.attrs)
@@ -463,21 +487,34 @@ func (h *VisibleStateChangesHandle) initSchema(beforeDef, afterDef *plan2.TableD
 			h.beforeScan.rowIDIdx = idx
 			continue
 		}
+		beforeBySeqnum[col.Seqnum] = idx
 		if col.Name == beforeDef.Pkey.PkeyColName {
 			h.beforeScan.pkIdx = idx
 			beforePKSeqnum = col.Seqnum
 		}
-		afterIdx, ok := afterBySeqnum[col.Seqnum]
-		if !ok || h.afterScan.types[afterIdx].Oid == types.T_Rowid || h.afterScan.types[afterIdx] != colType {
+	}
+	afterEvolved := features.IsSchemaEvolved(afterDef.FeatureFlag)
+	for _, afterIdx := range h.dataScanIdxes {
+		afterCol := afterDef.Cols[afterIdx]
+		afterType := h.afterScan.types[afterIdx]
+		if beforeIdx, ok := beforeBySeqnum[afterCol.Seqnum]; ok {
+			if isVisibleStateComparableType(h.beforeScan.types[beforeIdx], afterType) {
+				h.beforeScan.compareIdxes = append(h.beforeScan.compareIdxes, beforeIdx)
+				h.afterScan.compareIdxes = append(h.afterScan.compareIdxes, afterIdx)
+			}
 			continue
 		}
-		h.beforeScan.compareIdxes = append(h.beforeScan.compareIdxes, idx)
-		h.afterScan.compareIdxes = append(h.afterScan.compareIdxes, afterIdx)
+		if afterEvolved {
+			// Tail column added via Instant ADD did not exist in beforeDef;
+			// compare its historical NULL (-1 sentinel) against after's value.
+			h.beforeScan.compareIdxes = append(h.beforeScan.compareIdxes, -1)
+			h.afterScan.compareIdxes = append(h.afterScan.compareIdxes, afterIdx)
+		}
 	}
 	if h.beforeScan.pkIdx < 0 {
 		return moerr.NewInternalErrorNoCtx("primary key column not found in start snapshot")
 	}
-	if beforePKSeqnum != afterPKSeqnum || h.beforeScan.types[h.beforeScan.pkIdx] != h.pkType {
+	if beforePKSeqnum != afterPKSeqnum || !isVisibleStateComparableType(h.beforeScan.types[h.beforeScan.pkIdx], h.pkType) {
 		return moerr.NewInternalErrorNoCtx("primary key lineage changed across visible-state snapshots")
 	}
 	if h.retainRowID && h.beforeScan.rowIDIdx < 0 {
@@ -547,7 +584,13 @@ func (h *VisibleStateChangesHandle) forEachSnapshotRow(
 	}
 	pk := src.Vecs[scan.pkIdx]
 	if h.selectRows != nil {
-		selected, err := h.selectRows(pk)
+		probePK := pk
+		if curTyp := *pk.GetType(); curTyp != h.pkType && isVisibleStateComparableType(curTyp, h.pkType) {
+			aligned := *pk
+			aligned.SetType(h.pkType)
+			probePK = &aligned
+		}
+		selected, err := h.selectRows(probePK)
 		if err != nil {
 			return err
 		}
@@ -623,7 +666,13 @@ func (h *VisibleStateChangesHandle) putVisibleRows(
 			}
 		}
 		for _, idx := range scan.compareIdxes {
-			fieldHeader, field := visibleStateField(src.Vecs[idx], row, &header)
+			var fieldHeader, field []byte
+			if idx < 0 {
+				header[0] = 0
+				fieldHeader = header[:1]
+			} else {
+				fieldHeader, field = visibleStateField(src.Vecs[idx], row, &header)
+			}
 			if _, err := dst.Write(fieldHeader); err != nil {
 				return err
 			}
@@ -646,6 +695,10 @@ func (h *VisibleStateChangesHandle) putVisibleRows(
 			size += len(rowID.GetRawBytesAt(row))
 		}
 		for _, idx := range scan.compareIdxes {
+			if idx < 0 {
+				size++
+				continue
+			}
 			field := src.Vecs[idx]
 			if field.IsNull(uint64(row)) {
 				size++
@@ -696,6 +749,9 @@ func (h *VisibleStateChangesHandle) sameBlockProjection(before, after *plan2.Tab
 		return false
 	}
 	for i, beforeIndex := range h.beforeScan.compareIdxes {
+		if beforeIndex < 0 {
+			return false
+		}
 		afterIndex := h.afterScan.compareIdxes[i]
 		if before.Cols[beforeIndex].Seqnum != after.Cols[afterIndex].Seqnum {
 			return false
@@ -1052,6 +1108,10 @@ func (h *VisibleStateChangesHandle) encodeComparableRow(src *batch.Batch, row in
 	rowBytes := make([]byte, 0, 128)
 	var header [5]byte
 	for _, idx := range scan.compareIdxes {
+		if idx < 0 {
+			rowBytes = append(rowBytes, 0)
+			continue
+		}
 		fieldHeader, field := visibleStateField(src.Vecs[idx], row, &header)
 		rowBytes = append(rowBytes, fieldHeader...)
 		rowBytes = append(rowBytes, field...)

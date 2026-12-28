@@ -22,7 +22,7 @@ c5_new	int	YES		null
 ALTER TABLE t_alg_lock ALGORITHM=INPLACE, ADD COLUMN cf1 INT;
 invalid input: ALGORITHM=INPLACE is not supported. Reason: this operation requires ALGORITHM=COPY. Try ALGORITHM=COPY.
 ALTER TABLE t_alg_lock ALGORITHM=INSTANT, ADD COLUMN cf2 INT;
-invalid input: ALGORITHM=INSTANT is not supported. Reason: this operation requires ALGORITHM=COPY. Try ALGORITHM=COPY.
+invalid input: ALGORITHM=INSTANT is not supported. Reason: instant ADD COLUMN is disabled by enable_instant_add_column. Try ALGORITHM=COPY.
 ALTER TABLE t_alg_lock ALGORITHM=INSTANT, DROP COLUMN c1;
 invalid input: ALGORITHM=INSTANT is not supported. Reason: this operation requires ALGORITHM=COPY. Try ALGORITHM=COPY.
 ALTER TABLE t_alg_lock LOCK=NONE, ADD COLUMN cf3 INT;

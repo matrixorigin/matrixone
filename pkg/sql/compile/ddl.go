@@ -5729,11 +5729,14 @@ func (s *Scope) TableClone(c *Compile) error {
 		originalCtx := c.proc.Ctx
 		prevAdjustExtra := c.adjustTableExtraFunc
 		var nextAdjustExtra func(*api.SchemaExtra) error
-		if srcDef := clonePlan.GetSrcTableDef(); srcDef != nil && features.IsSchemaEvolved(srcDef.GetFeatureFlag()) {
-			srcNextSeq, seqErr := resolveCloneSourceNextColSeqnum(c, clonePlan)
+		if srcDef := clonePlan.GetSrcTableDef(); srcDef != nil &&
+			(features.IsSchemaEvolved(srcDef.GetFeatureFlag()) || plan2.HasSparseColumnSequence(srcDef)) {
+			srcNextSeq := plan2.NextColumnSequence(srcDef)
+			resolvedSeq, seqErr := resolveCloneSourceNextColSeqnum(c, clonePlan)
 			if seqErr != nil {
 				return seqErr
 			}
+			srcNextSeq = max(srcNextSeq, resolvedSeq)
 			if srcNextSeq > 0 {
 				nextAdjustExtra = func(extra *api.SchemaExtra) error {
 					if prevAdjustExtra != nil {

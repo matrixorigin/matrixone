@@ -27,7 +27,7 @@ import (
 func AppendStreamConfigProperties(properties, configs []*plan.Property) []*plan.Property {
 	for _, config := range configs {
 		switch strings.ToLower(config.GetKey()) {
-		case SystemRelAttr_Kind, SystemRelAttr_Comment, SystemRelAttr_CreateSQL:
+		case SystemRelAttr_Kind, SystemRelAttr_Comment, SystemRelAttr_CreateSQL, PropSchemaExtra:
 			continue
 		}
 		properties = append(properties, config)

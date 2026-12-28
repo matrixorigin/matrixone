@@ -4591,6 +4591,208 @@ func TestDataBranchSourceColToTargetIdxRejectsHistoricalTypeDrift(t *testing.T) 
 	require.Contains(t, err.Error(), "historical data branch column a has a different type")
 }
 
+func TestDataBranchSourceColToTargetIdxAllowsLosslessVarlenaWideningOnly(t *testing.T) {
+	makeDef := func(sTyp plan.Type, extra bool) *plan.TableDef {
+		cols := []*plan.ColDef{
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}, Seqnum: 0},
+			{Name: "s", Typ: sTyp, Seqnum: 1},
+		}
+		if extra {
+			cols = append(cols, &plan.ColDef{Name: "extra", Typ: plan.Type{Id: int32(types.T_int32)}, Seqnum: 2})
+		}
+		return &plan.TableDef{
+			Cols: cols,
+			Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		}
+	}
+
+	// Lossless positive widening VARCHAR(10) -> VARCHAR(30) with same collation is allowed.
+	src := makeDef(plan.Type{Id: int32(types.T_varchar), Width: 10}, false)
+	dst := makeDef(plan.Type{Id: int32(types.T_varchar), Width: 30}, true)
+	mapping, err := dataBranchSourceColToTargetIdx(src, dst, []string{"id", "s", "extra"}, nil, false)
+	require.NoError(t, err)
+	require.Equal(t, []int{0, 1}, mapping)
+
+	// Narrowing VARCHAR(30) -> VARCHAR(10) must still be rejected.
+	narrowSrc := makeDef(plan.Type{Id: int32(types.T_varchar), Width: 30}, false)
+	narrowDst := makeDef(plan.Type{Id: int32(types.T_varchar), Width: 10}, true)
+	_, err = dataBranchSourceColToTargetIdx(narrowSrc, narrowDst, []string{"id", "s", "extra"}, nil, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "historical data branch column s has a different type")
+
+	// Widening with a collation/charset change must still be rejected.
+	badCharsetDst := makeDef(plan.Type{Id: int32(types.T_varchar), Width: 30, Charset: uint32(types.CharsetUTF8MB4UnicodeCI)}, true)
+	_, err = dataBranchSourceColToTargetIdx(src, badCharsetDst, []string{"id", "s", "extra"}, nil, false)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "historical data branch column s has a different type")
+
+	// LCA probe layout must follow the exact same strict varlena widening rule.
+	dstTypes := []types.Type{types.T_int32.ToType(), types.New(types.T_varchar, 30, 0), types.T_int32.ToType()}
+	layout, err := buildLCAProbeColumnLayout(src, dst, []string{"id", "s", "extra"}, dstTypes, nil, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"id", "s"}, layout.attrs)
+	require.Equal(t, []int{0, 1}, layout.targetIdxes)
+
+	_, err = buildLCAProbeColumnLayout(narrowSrc, narrowDst, []string{"id", "s", "extra"}, dstTypes, nil, nil, true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "LCA data branch column s has a different type")
+
+	_, err = buildLCAProbeColumnLayout(src, badCharsetDst, []string{"id", "s", "extra"}, dstTypes, nil, nil, true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "LCA data branch column s has a different type")
+
+	// Guard: narrowing or charset mismatch must NOT be rewritten.
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+
+	narrowVec := vector.NewVec(types.New(types.T_varchar, 50, 0), mp)
+	defer narrowVec.Free(mp)
+	normalizeWidenedVarlenaVectorType(narrowVec, types.New(types.T_varchar, 30, 0))
+	require.Equal(t, int32(50), narrowVec.GetType().Width)
+
+	badCharsetTyp := types.New(types.T_varchar, 30, 0)
+	badCharsetTyp.Charset = types.CharsetUTF8MB4UnicodeCI
+	charsetVec := vector.NewVec(types.New(types.T_varchar, 10, 0), mp)
+	defer charsetVec.Free(mp)
+	normalizeWidenedVarlenaVectorType(charsetVec, badCharsetTyp)
+	require.Equal(t, int32(10), charsetVec.GetType().Width)
+
+	// Unified buildHashmapForTable normalization + real commit_ts reconciliation
+	// across mixed pre-widening (width=10) and post-widening (width=30) data and
+	// tombstone batches, including tombstone-only batches and same-PK INSERT/DELETE
+	// pairs with distinct commit timestamps (Round 4 M01 + Round 5 M02/L01).
+	var tblStuff tableStuff
+	tblStuff.def.colNames = []string{"pk", "s"}
+	tblStuff.def.colTypes = []types.Type{types.New(types.T_varchar, 30, 0), types.New(types.T_varchar, 30, 0)}
+	tblStuff.def.pkColIdx = 0
+	tblStuff.def.pkKind = normalKind
+	tblStuff.def.pkColIdxes = []int{0}
+	tblStuff.hashmapAllocator = newBranchHashmapAllocator(dataBranchHashmapLimitRate)
+	worker, err := ants.NewPool(1)
+	require.NoError(t, err)
+	defer worker.Release()
+	tblStuff.worker = worker
+
+	makeKeyedDataBat := func(w int32, rowNum int64, k, v string, ts types.TS) *batch.Batch {
+		b := batch.NewWithSize(4)
+		b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+		b.Vecs[1] = vector.NewVec(types.New(types.T_varchar, w, 0), mp)
+		b.Vecs[2] = vector.NewVec(types.New(types.T_varchar, w, 0), mp)
+		b.Vecs[3] = vector.NewVec(types.T_TS.ToType(), mp)
+		require.NoError(t, vector.AppendFixed(b.Vecs[0], types.BuildTestRowid(1, rowNum), false, mp))
+		require.NoError(t, vector.AppendBytes(b.Vecs[1], []byte(k), false, mp))
+		require.NoError(t, vector.AppendBytes(b.Vecs[2], []byte(v), false, mp))
+		require.NoError(t, vector.AppendFixed(b.Vecs[3], ts, false, mp))
+		b.SetRowCount(1)
+		return b
+	}
+	makeKeyedTombBat := func(w int32, rowNum int64, k string, ts types.TS) *batch.Batch {
+		b := batch.NewWithSize(3)
+		b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+		b.Vecs[1] = vector.NewVec(types.New(types.T_varchar, w, 0), mp)
+		b.Vecs[2] = vector.NewVec(types.T_TS.ToType(), mp)
+		require.NoError(t, vector.AppendFixed(b.Vecs[0], types.BuildTestRowid(2, rowNum), false, mp))
+		require.NoError(t, vector.AppendBytes(b.Vecs[1], []byte(k), false, mp))
+		require.NoError(t, vector.AppendFixed(b.Vecs[2], ts, false, mp))
+		b.SetRowCount(1)
+		return b
+	}
+
+	ts10 := types.BuildTS(10, 0)
+	ts20 := types.BuildTS(20, 0)
+	ts30 := types.BuildTS(30, 0)
+	mixedHandles := []engine.ChangesHandle{
+		// Segment 1 (width=30):
+		//  - k_wide_ins: surviving INSERT at ts30
+		//  - k_del_after_ins: DELETE at ts20 (cancels width=10 INSERT at ts10!)
+		//  - k_reins: INSERT at ts30 (supersedes width=10 DELETE at ts10!)
+		//  - t_only_hist: standalone tombstone-only batch
+		&stubDataBranchChangesHandle{
+			batches: []stubChangeBatch{
+				{
+					data:      makeKeyedDataBat(30, 1, "k_wide_ins_over_10", "v_wide", ts30),
+					tombstone: makeKeyedTombBat(30, 2, "k_del_after", ts20),
+				},
+				{
+					data:      makeKeyedDataBat(30, 3, "k_reins", "v_reins_wide", ts30),
+					tombstone: makeKeyedTombBat(30, 4, "t_hist_only", ts20),
+				},
+			},
+		},
+		// Segment 2 (pre-widening width=10):
+		//  - k_pre_ins: surviving INSERT at ts10
+		//  - k_del_after: older INSERT at ts10 (must be removed by reconciliation)
+		//  - k_reins: older DELETE at ts10 (surviving tombstone paired with later INSERT)
+		//  - t_pre_only: standalone tombstone-only batch with data==nil
+		&stubDataBranchChangesHandle{
+			batches: []stubChangeBatch{
+				{
+					data:      makeKeyedDataBat(10, 5, "k_pre_ins", "v_pre", ts10),
+					tombstone: makeKeyedTombBat(10, 6, "k_reins", ts10),
+				},
+				{
+					data:      makeKeyedDataBat(10, 7, "k_del_after", "v_old", ts10),
+					tombstone: nil,
+				},
+				{
+					data:      nil,
+					tombstone: makeKeyedTombBat(10, 8, "t_pre_only", ts10),
+				},
+			},
+		},
+	}
+	dataHM, tombHM, err := buildHashmapForTable(t.Context(), mp, &tblStuff, mixedHandles, "target", nil)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, dataHM.Close())
+		require.NoError(t, tombHM.Close())
+	}()
+
+	collectKeys := func(hm databranchutils.BranchHashmap) []string {
+		var keys []string
+		require.NoError(t, hm.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
+			return cursor.ForEach(t.Context(), func(_ []byte, row []byte) error {
+				tuple, _, uErr := hm.DecodeRow(row)
+				if uErr != nil {
+					return uErr
+				}
+				keys = append(keys, string(tuple[1].([]byte)))
+				return nil
+			})
+		}, 1))
+		return keys
+	}
+
+	// k_del_after (ephemeral INSERT@ts10 followed by DELETE@ts20 across mixed
+	// widths) must cancel out of BOTH dataHM and tombHM; k_reins (DELETE@ts10
+	// followed by INSERT@ts30) stays in both as a net update.
+	gotDataKeys := collectKeys(dataHM)
+	gotTombKeys := collectKeys(tombHM)
+	require.ElementsMatch(t, []string{"k_wide_ins_over_10", "k_reins", "k_pre_ins"}, gotDataKeys)
+	require.ElementsMatch(t, []string{"t_hist_only", "k_reins", "t_pre_only"}, gotTombKeys)
+}
+
+type stubChangeBatch struct {
+	data      *batch.Batch
+	tombstone *batch.Batch
+}
+
+type stubDataBranchChangesHandle struct {
+	batches []stubChangeBatch
+	idx     int
+}
+
+func (s *stubDataBranchChangesHandle) Next(context.Context, *mpool.MPool) (*batch.Batch, *batch.Batch, engine.ChangesHandle_Hint, error) {
+	if s.idx >= len(s.batches) {
+		return nil, nil, engine.ChangesHandle_Tail_done, nil
+	}
+	b := s.batches[s.idx]
+	s.idx++
+	return b.data, b.tombstone, engine.ChangesHandle_Tail_wip, nil
+}
+
+func (s *stubDataBranchChangesHandle) Close() error { return nil }
+
 func TestDataBranchSourceColToTargetIdxSkipsTargetOnlyHistoricalTypeDrift(t *testing.T) {
 	sourceDef := &plan.TableDef{
 		Cols: []*plan.ColDef{

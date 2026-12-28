@@ -317,11 +317,22 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 		if typ == DELETE {
 			attrs = catalog.ObjectDeleteAttrs
 		}
-		if err := txn.writeFileLockedWithAutoIncrEpochKnown(
+		var spilledSeq uint32
+		if typ == INSERT {
+			for _, idx := range mpIdxs[key] {
+				if seq := txn.writes[idx].writtenNextColSeqnum; seq != 0 && (spilledSeq == 0 || seq < spilledSeq) {
+					spilledSeq = seq
+				}
+			}
+			if spilledSeq == 0 {
+				spilledSeq = table.effectiveNextColSeqnum()
+			}
+		}
+		if err := txn.writeFileLockedWithAutoIncrEpochAndSeqnum(
 			typ, table.accountId, table.db.databaseId, table.tableId,
 			table.db.databaseName, table.tableName, candidate.location,
 			candidate.batch, attrs, table.getTxn().tnStores[0],
-			key.autoIncrEpoch, key.autoIncrEpochKnown,
+			key.autoIncrEpoch, key.autoIncrEpochKnown, spilledSeq,
 		); err != nil {
 			return err
 		}

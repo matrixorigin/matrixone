@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"sync"
@@ -609,7 +610,7 @@ func TestEvolvedLayoutSealsOldCarriers(t *testing.T) {
 	add, err := mgr.StartTxn(nil)
 	require.NoError(t, err)
 	addRel := allocatorRelation(t, add, schema)
-	require.NoError(t, addRel.AlterTable(ctx, api.NewAddColumnReq(0, 0, "tail", types.T_int32.ToType().PlanType(), 2)))
+	require.NoError(t, addRel.AlterTable(ctx, newInstantAddTailReq(2)))
 
 	addApplying, releaseAdd := make(chan struct{}), make(chan struct{})
 	base := add.GetBase().(*txnbase.Txn)
@@ -695,7 +696,7 @@ func TestEvolvedLayoutCommitOrders(t *testing.T) {
 			add, err := mgr.StartTxn(nil)
 			require.NoError(t, err)
 			rel = allocatorRelation(t, add, schema)
-			require.NoError(t, rel.AlterTable(ctx, api.NewAddColumnReq(0, 0, "tail", types.T_int32.ToType().PlanType(), 2)))
+			require.NoError(t, rel.AlterTable(ctx, newInstantAddTailReq(2)))
 
 			switch name {
 			case "writer-first":
@@ -749,7 +750,7 @@ func TestEvolvedLayoutBoundAppend(t *testing.T) {
 	add, err := mgr.StartTxn(nil)
 	require.NoError(t, err)
 	addRel := allocatorRelation(t, add, schema)
-	require.NoError(t, addRel.AlterTable(ctx, api.NewAddColumnReq(0, 0, "tail", types.T_int32.ToType().PlanType(), 2)))
+	require.NoError(t, addRel.AlterTable(ctx, newInstantAddTailReq(2)))
 	require.NoError(t, add.Commit(ctx))
 
 	// Both writes carry the same vectors. Only the first transaction has an
@@ -846,7 +847,7 @@ func TestEvolvedLayoutUploadChecksEveryBlock(t *testing.T) {
 	add, err := mgr.StartTxn(nil)
 	require.NoError(t, err)
 	require.NoError(t, allocatorRelation(t, add, schema).AlterTable(
-		ctx, api.NewAddColumnReq(0, 0, "tail", types.T_int32.ToType().PlanType(), 2)))
+		ctx, newInstantAddTailReq(3)))
 	next := entry.GetVisibleSchema(add, false)
 	valid, key, expected := writeFile(next, false)
 	pause.Store(true)
@@ -944,7 +945,7 @@ func TestEvolvedLayoutUploadChecksObjectHeader(t *testing.T) {
 	add, err := mgr.StartTxn(nil)
 	require.NoError(t, err)
 	require.NoError(t, allocatorRelation(t, add, schema).AlterTable(
-		ctx, api.NewAddColumnReq(0, 0, "tail", types.T_int32.ToType().PlanType(), 2)))
+		ctx, newInstantAddTailReq(3)))
 	require.NoError(t, add.Commit(ctx))
 
 	current := entry.GetLastestSchema(false)
@@ -1156,4 +1157,202 @@ func TestEvolvedLayoutUploadChecksObjectHeader(t *testing.T) {
 	good := writeWithCorruptedMeta(nil)
 	require.NoError(t, importFile(good))
 	require.Equal(t, 1, entry.ObjectCnt(false))
+}
+
+func newInstantAddTailReq(seq uint32) *api.AlterTableReq {
+	return api.NewAddColumnDefReq(0, 0, &plan.ColDef{
+		Name:    "tail",
+		Seqnum:  seq,
+		Typ:     types.T_int32.ToType().PlanType(),
+		Default: &plan.Default{NullAbility: true},
+	}, 2)
+}
+
+func TestEvolvedAppendAllowsLosslessVarlenaWidening(t *testing.T) {
+	ctx := t.Context()
+	c, mgr, driver := initTestContext(ctx, t, t.TempDir())
+	defer driver.Close()
+	defer c.Close()
+	defer mgr.Stop()
+
+	schema := catalog.NewEmptySchema("evolved_varlena")
+	require.NoError(t, schema.AppendPKCol("id", types.T_int32.ToType(), 0))
+	require.NoError(t, schema.AppendCol("vc", types.New(types.T_varchar, 10, 0)))
+	require.NoError(t, schema.AppendCol("ch", types.New(types.T_char, 10, 0)))
+	require.NoError(t, schema.AppendCol("vb", types.New(types.T_varbinary, 10, 0)))
+	require.NoError(t, schema.AppendCol("bi", types.New(types.T_binary, 10, 0)))
+	require.NoError(t, schema.AppendCol("dec", types.New(types.T_decimal64, 10, 2)))
+	require.NoError(t, schema.Finalize(false))
+	schema.Extra.FeatureFlag |= features.SchemaEvolved
+
+	setup, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	db, err := setup.CreateDatabase("db", "", "")
+	require.NoError(t, err)
+	_, err = db.CreateRelation(schema)
+	require.NoError(t, err)
+	require.NoError(t, setup.Commit(ctx))
+
+	makeRow := func(vcTyp, chTyp, vbTyp, biTyp, decTyp types.Type, id int32, payload string) *batch.BatchWithDeletes {
+		bat := batch.NewBatchWithDeletes(6)
+		idVec := vector.NewVec(types.T_int32.ToType(), engine.DefaultAllocator)
+		require.NoError(t, vector.AppendFixed(idVec, id, false, engine.DefaultAllocator))
+		bat.AddVector(idVec)
+		for _, typ := range []types.Type{vcTyp, chTyp, vbTyp, biTyp} {
+			v := vector.NewVec(typ, engine.DefaultAllocator)
+			require.NoError(t, vector.AppendBytes(v, []byte(payload), false, engine.DefaultAllocator))
+			bat.AddVector(v)
+		}
+		dVec := vector.NewVec(decTyp, engine.DefaultAllocator)
+		require.NoError(t, vector.AppendFixed(dVec, types.Decimal64(100), false, engine.DefaultAllocator))
+		bat.AddVector(dVec)
+		return bat
+	}
+
+	// Widened varlena types (CN ReplaceDef in-place widening) must be accepted.
+	widened := makeRow(
+		types.New(types.T_varchar, 20, 0),
+		types.New(types.T_char, 20, 0),
+		types.New(types.T_varbinary, 20, 0),
+		types.New(types.T_binary, 20, 0),
+		types.New(types.T_decimal64, 10, 2),
+		1, "0123456789abcdef",
+	)
+	defer widened.Close()
+	wTxn, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	require.NoError(t, allocatorRelation(t, wTxn, schema).Append(ctx, widened))
+	require.NoError(t, wTxn.Commit(ctx))
+
+	// Narrowing, cross-Oid varlena mismatch, and non-varlena width/scale changes must be rejected.
+	for _, tc := range []struct {
+		name string
+		bat  *batch.BatchWithDeletes
+	}{
+		{
+			name: "narrow_varchar",
+			bat: makeRow(
+				types.New(types.T_varchar, 5, 0), types.New(types.T_char, 10, 0),
+				types.New(types.T_varbinary, 10, 0), types.New(types.T_binary, 10, 0),
+				types.New(types.T_decimal64, 10, 2), 2, "abc",
+			),
+		},
+		{
+			name: "cross_oid_varchar_to_char",
+			bat: makeRow(
+				types.New(types.T_char, 20, 0), types.New(types.T_char, 10, 0),
+				types.New(types.T_varbinary, 10, 0), types.New(types.T_binary, 10, 0),
+				types.New(types.T_decimal64, 10, 2), 3, "abc",
+			),
+		},
+		{
+			name: "cross_oid_varbinary_to_varchar",
+			bat: makeRow(
+				types.New(types.T_varchar, 10, 0), types.New(types.T_char, 10, 0),
+				types.New(types.T_varchar, 20, 0), types.New(types.T_binary, 10, 0),
+				types.New(types.T_decimal64, 10, 2), 4, "abc",
+			),
+		},
+		{
+			name: "decimal_width_widening_rejected",
+			bat: makeRow(
+				types.New(types.T_varchar, 10, 0), types.New(types.T_char, 10, 0),
+				types.New(types.T_varbinary, 10, 0), types.New(types.T_binary, 10, 0),
+				types.New(types.T_decimal64, 12, 2), 5, "abc",
+			),
+		},
+		{
+			name: "same_width_different_charset_rejected",
+			bat: func() *batch.BatchWithDeletes {
+				vc := types.New(types.T_varchar, 10, 0)
+				vc.Charset = types.CharsetUTF8MB4UnicodeCI
+				return makeRow(
+					vc, types.New(types.T_char, 10, 0),
+					types.New(types.T_varbinary, 10, 0), types.New(types.T_binary, 10, 0),
+					types.New(types.T_decimal64, 10, 2), 6, "abc",
+				)
+			}(),
+		},
+		{
+			name: "widened_different_collation_version_rejected",
+			bat: func() *batch.BatchWithDeletes {
+				vc := types.New(types.T_varchar, 20, 0)
+				vc.CollationVersion = 1
+				return makeRow(
+					vc, types.New(types.T_char, 10, 0),
+					types.New(types.T_varbinary, 10, 0), types.New(types.T_binary, 10, 0),
+					types.New(types.T_decimal64, 10, 2), 7, "abc",
+				)
+			}(),
+		},
+		{
+			name: "zero_width_rejected",
+			bat: makeRow(
+				types.New(types.T_varchar, 0, 0), types.New(types.T_char, 10, 0),
+				types.New(types.T_varbinary, 10, 0), types.New(types.T_binary, 10, 0),
+				types.New(types.T_decimal64, 10, 2), 8, "abc",
+			),
+		},
+		{
+			name: "widened_varbinary_charset_change_rejected",
+			bat: func() *batch.BatchWithDeletes {
+				vb := types.New(types.T_varbinary, 20, 0)
+				vb.Charset = types.CharsetUTF8MB4UnicodeCI
+				return makeRow(
+					types.New(types.T_varchar, 10, 0), types.New(types.T_char, 10, 0),
+					vb, types.New(types.T_binary, 10, 0),
+					types.New(types.T_decimal64, 10, 2), 9, "abc",
+				)
+			}(),
+		},
+		{
+			name: "widened_binary_charset_change_rejected",
+			bat: func() *batch.BatchWithDeletes {
+				bi := types.New(types.T_binary, 20, 0)
+				bi.Charset = types.CharsetUTF8MB4UnicodeCI
+				return makeRow(
+					types.New(types.T_varchar, 10, 0), types.New(types.T_char, 10, 0),
+					types.New(types.T_varbinary, 10, 0), bi,
+					types.New(types.T_decimal64, 10, 2), 10, "abc",
+				)
+			}(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer tc.bat.Close()
+			txn, err := mgr.StartTxn(nil)
+			require.NoError(t, err)
+			defer func() { _ = txn.Rollback(ctx) }()
+			err = allocatorRelation(t, txn, schema).Append(ctx, tc.bat)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+		})
+	}
+}
+
+func TestInstantAddRejectsSameTxnPriorWrite(t *testing.T) {
+	ctx := t.Context()
+	c, mgr, driver := initTestContext(ctx, t, t.TempDir())
+	defer driver.Close()
+	defer c.Close()
+	defer mgr.Stop()
+
+	schema := catalog.MockSchema(2, 0)
+	setup, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	db, err := setup.CreateDatabase("db", "", "")
+	require.NoError(t, err)
+	_, err = db.CreateRelation(schema)
+	require.NoError(t, err)
+	require.NoError(t, setup.Commit(ctx))
+
+	input := testutils.MockSchemaBatch(schema, 1)
+	defer input.Close()
+
+	txn, err := mgr.StartTxn(nil)
+	require.NoError(t, err)
+	defer func() { _ = txn.Rollback(ctx) }()
+	rel := allocatorRelation(t, txn, schema)
+	require.NoError(t, rel.Append(ctx, input))
+	err = rel.AlterTable(ctx, newInstantAddTailReq(2))
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 }
