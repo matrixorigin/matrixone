@@ -1099,12 +1099,19 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 				func(v types.Decimal256) string { return decimal256RoundedIntegerString(v, fromType.Scale) })
 		}
 	}
+	// Internal INSERTs (for example ALTER COPY) retain their existing
+	// conversion and error contracts, even in an adjusting session mode.
+	internalInsert := allowTrailingSpaceTrim && proc != nil && executor.InternalInsertFromContext(proc.Ctx) != nil
+	if allowTrailingSpaceTrim && !internalInsert && toType.Oid.IsInteger() {
+		if handled, err := castIntegerAssignment(proc, from, toType.Oid, result, length, selectList, mode == castModeStrictStringWidth); handled {
+			return err
+		}
+	}
 	strictStringWidth := mode.strictStringWidth()
 	if toType.Oid == types.T_json {
 		return castToJSON(from, result, proc, length, selectList, mode == castModeExplicit)
 	}
-	reportDataTooLong := allowTrailingSpaceTrim &&
-		(proc == nil || executor.InternalInsertFromContext(proc.Ctx) == nil)
+	reportDataTooLong := allowTrailingSpaceTrim && !internalInsert
 	if toType.Oid == types.T_decimal256 {
 		return castToDecimal256(proc, from, *toType, result, length, selectList, mode)
 	}

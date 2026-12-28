@@ -37,7 +37,10 @@ func (valueScan *ValueScan) String(buf *bytes.Buffer) {
 func evalRowsetData(proc *process.Process, rowsetExpr []*plan.RowsetExpr, vec *vector.Vector, exprExecs []colexec.ExpressionExecutor,
 ) error {
 	bats := []*batch.Batch{batch.EmptyForConstFoldBatch}
+	previousOffset := proc.WarningRowOffset
+	defer func() { proc.WarningRowOffset = previousOffset }()
 	for i, expr := range exprExecs {
+		proc.WarningRowOffset = uint64(rowsetExpr[i].RowPos)
 		val, err := expr.Eval(proc, bats, nil)
 		if err != nil {
 			return err

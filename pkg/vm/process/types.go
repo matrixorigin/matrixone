@@ -542,6 +542,9 @@ type Process struct {
 	// Compile owns its publication and closes it before a retry can begin.
 	warningBatch atomic.Pointer[WarningDiagnosticBatch]
 
+	// WarningRowOffset identifies a scalar VALUES cell within its logical rows.
+	WarningRowOffset uint64
+
 	// Set only on a synchronous child evaluating a mixed sequence projection.
 	holdsSequenceGate bool
 }

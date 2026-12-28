@@ -32,6 +32,7 @@ import (
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"go.uber.org/zap"
@@ -4052,6 +4053,7 @@ func (builder *QueryBuilder) buildValueScan(
 	var err error
 
 	proc := builder.compCtx.GetProcess()
+	strictMode := !builder.isPrepareStatement && function.StrictSqlModeForAssignment(proc)
 	lastTag := builder.genNewBindTag()
 	colCount := len(colNames)
 	rowsetData := &plan.RowsetData{
@@ -4111,7 +4113,7 @@ func (builder *QueryBuilder) buildValueScan(
 					}
 				}
 				if nv := insertNumericLiteral(r[i], &colTyp); nv != nil && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
-					expr, err := MakeInsertValueConstExpr(proc, nv, &colTyp, builder.isInsertIgnore)
+					expr, err := makeInsertValueConstExprWithMode(proc, nv, &colTyp, builder.isInsertIgnore, strictMode)
 					if err != nil {
 						if !builder.isInsertIgnore {
 							switch {
@@ -4141,13 +4143,13 @@ func (builder *QueryBuilder) buildValueScan(
 				} else {
 					valueBinder := binder
 					specialParam := builder.isPreparedSpecialAssignmentParam(col.Typ, r[i])
-					if specialParam || isSetPlanType(&col.Typ) || valuesExprIsFuncCall(r[i]) {
+					if colTyp.Oid.IsInteger() || specialParam || isSetPlanType(&col.Typ) || valuesExprIsFuncCall(r[i]) {
 						valueBinder = funcBinder
 					}
 					// Only dynamic parameters need the target column for inference.
 					// Keep ordinary function arguments independent of the destination.
 					var hasParam bool
-					if numeric && builder.isPrepareStatement {
+					if numeric && builder.isPrepareStatement && !specialParam {
 						scan, scanErr := funcBinder.numericAstTypesInternal(r[i], 0, funcBinder.numericAstColumnResolver())
 						if scanErr != nil {
 							return 0, scanErr

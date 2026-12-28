@@ -9970,7 +9970,12 @@ func (builder *QueryBuilder) bindValues(
 			if i < len(ctx.numericProjectionTypes) &&
 				isNumericAssignmentTarget(ctx.numericProjectionTypes[i]) {
 				target := ctx.numericProjectionTypes[i]
-				planExpr, err = valuesBinder.bindNumericExprWithContext(valuesClause.Rows[j][i], 0, &target)
+				if (builder.qry.StmtType == plan.Query_INSERT || builder.qry.StmtType == plan.Query_UPDATE) &&
+					builder.isPreparedSpecialAssignmentParam(target, valuesClause.Rows[j][i]) {
+					planExpr, err = valuesBinder.BindExpr(valuesClause.Rows[j][i], 0, true)
+				} else {
+					planExpr, err = valuesBinder.bindNumericExprWithContext(valuesClause.Rows[j][i], 0, &target)
+				}
 			} else {
 				planExpr, err = valuesBinder.BindExpr(valuesClause.Rows[j][i], 0, true)
 			}

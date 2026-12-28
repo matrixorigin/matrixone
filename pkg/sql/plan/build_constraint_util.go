@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -32,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -995,7 +997,8 @@ func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Pr
 		return "cast_assign"
 	}
 	binaryTarget := targetType.Id == int32(types.T_binary) || targetType.Id == int32(types.T_varbinary)
-	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) && !binaryTarget {
+	integerTarget := proc != nil && types.T(targetType.Id).IsInteger()
+	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) && !binaryTarget && !integerTarget {
 		if useAssignmentStrictCast(targetType) {
 			return "cast_strict"
 		}
@@ -1006,7 +1009,7 @@ func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Pr
 		protocolVersion, valid := version.(int64)
 		if !ok || !valid || protocolVersion < defines.MORPCVersion5 {
 			// cast_strict has no BINARY or VARBINARY target overload.
-			if isIgnore || binaryTarget {
+			if isIgnore || binaryTarget || integerTarget {
 				return "cast"
 			}
 			return "cast_strict"
@@ -1042,7 +1045,59 @@ func forceAssignmentCastExprWithProcess(
 	if isSetPlanType(&targetType) {
 		return funcCastForSetType(ctx, expr, targetType)
 	}
-	return forceCastExprWithName(ctx, expr, targetType, assignmentCastFunctionName(targetType, isIgnore, proc))
+	name := assignmentCastFunctionName(targetType, isIgnore, proc)
+	// Internal INSERTs implement operations such as ALTER COPY and index
+	// backfill. Preserve their original integer conversion contract.
+	if types.T(targetType.Id).IsInteger() && executor.InternalInsertFromContext(ctx) != nil {
+		name = "cast"
+	}
+	// A proven in-range integer literal cannot produce a diagnostic.
+	// Keep it foldable for the ordinary insert/update planning paths.
+	if (name == "cast_assign" || name == "cast_ignore") && integerLiteralFitsAssignmentTarget(expr, targetType) {
+		name = "cast"
+	}
+	return forceCastExprWithName(ctx, expr, targetType, name)
+}
+
+func integerLiteralFitsAssignmentTarget(expr *Expr, targetType Type) bool {
+	target := types.T(targetType.Id)
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull || !target.IsInteger() {
+		return false
+	}
+	var signedValue int64
+	var magnitude uint64
+	switch value := lit.Value.(type) {
+	case *plan.Literal_I8Val:
+		signedValue = int64(value.I8Val)
+	case *plan.Literal_I16Val:
+		signedValue = int64(value.I16Val)
+	case *plan.Literal_I32Val:
+		signedValue = int64(value.I32Val)
+	case *plan.Literal_I64Val:
+		signedValue = value.I64Val
+	case *plan.Literal_U8Val:
+		magnitude = uint64(value.U8Val)
+	case *plan.Literal_U16Val:
+		magnitude = uint64(value.U16Val)
+	case *plan.Literal_U32Val:
+		magnitude = uint64(value.U32Val)
+	case *plan.Literal_U64Val:
+		magnitude = value.U64Val
+	default:
+		return false
+	}
+	bits := uint(target.ToType().Size) * 8
+	if signedValue < 0 {
+		return target.IsSignedInt() && uint64(-(signedValue+1))+1 <= uint64(1)<<(bits-1)
+	}
+	if signedValue > 0 {
+		magnitude = uint64(signedValue)
+	}
+	if target.IsSignedInt() {
+		bits--
+	}
+	return magnitude <= math.MaxUint64>>(64-bits)
 }
 
 func (builder *QueryBuilder) forceAssignmentCastExpr(expr *Expr, targetType Type, isIgnore bool) (*Expr, error) {
@@ -1757,6 +1812,40 @@ func tinyIntOneLiteral(n *tree.NumVal) (int8, bool) {
 }
 
 func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore bool) (*plan.Expr, error) {
+	return makeInsertValueConstExprWithMode(proc, numVal, colType, isIgnore, function.StrictSqlModeForAssignment(proc))
+}
+
+func makeInsertValueConstExprWithMode(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore, strict bool) (*plan.Expr, error) {
+	// Preserve the exact TINYINT(1) rounding fast path for fitting
+	// fractional literals. Overflow still belongs to the assignment cast.
+	if colType.Oid == types.T_int8 && colType.Width == 1 &&
+		(numVal.ValType == tree.P_float64 || numVal.ValType == tree.P_decimal) {
+		if rounded, ok := tinyIntOneLiteral(numVal); ok {
+			return MakePlan2Int8ConstExprWithType(rounded), nil
+		}
+	}
+	if colType.Oid.IsInteger() && (isIgnore || !strict ||
+		numVal.ValType == tree.P_decimal || numVal.ValType == tree.P_float64) {
+		switch numVal.ValType {
+		case tree.P_null, tree.P_nulltext, tree.P_int64, tree.P_uint64, tree.P_bool, tree.P_hexnum, tree.P_bit:
+			expr, err := makeInsertValueConstExprLegacy(proc, numVal, colType, isIgnore)
+			if err == nil || (!moerr.IsMoErrCode(err, moerr.ErrOutOfRange) && !errors.Is(err, strconv.ErrRange)) {
+				return expr, err
+			}
+		}
+		// A diagnostic belongs to execution, even for a literal. Bind the
+		// original source type before creating the volatile assignment cast.
+		binder := NewDefaultBinder(proc.Ctx, nil, nil, Type{}, nil)
+		expr, err := binder.BindExpr(numVal, 0, true)
+		if err != nil {
+			return nil, err
+		}
+		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
+	}
+	return makeInsertValueConstExprLegacy(proc, numVal, colType, isIgnore)
+}
+
+func makeInsertValueConstExprLegacy(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore bool) (*plan.Expr, error) {
 	if numVal.ValType == tree.P_null || numVal.ValType == tree.P_nulltext {
 		return makePlan2NullConstExprWithType(), nil
 	}
@@ -1775,15 +1864,6 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		}
 		return MakePlan2Uint64ConstExprWithType(num), err
 	case types.T_int8:
-		// For the MySQL alias, round fractional literals before the
-		// range check. Ordinary TINYINT keeps its existing conversion.
-		if colType.Width == 1 && (numVal.ValType == tree.P_float64 || numVal.ValType == tree.P_decimal) {
-			rounded, ok := tinyIntOneLiteral(numVal)
-			if !ok {
-				return nil, moerr.NewOutOfRange(proc.Ctx, "tinyint", numVal.String())
-			}
-			return MakePlan2Int8ConstExprWithType(rounded), nil
-		}
 		canInsert, num, err := util.SetInsertValueNumber[int8](proc, numVal, colType)
 		if err != nil || !canInsert {
 			return nil, err
@@ -1967,6 +2047,7 @@ func buildValueScan(
 	var err error
 
 	proc := builder.compCtx.GetProcess()
+	strictMode := !builder.isPrepareStatement && function.StrictSqlModeForAssignment(proc)
 	lastTag := builder.genNewBindTag()
 	colCount := len(updateColumns)
 	rowsetData := &plan.RowsetData{
@@ -2002,7 +2083,11 @@ func buildValueScan(
 				}
 			}
 		} else {
-			binder := NewDefaultBinder(builder.GetContext(), nil, nil, col.Typ, nil)
+			bindType := col.Typ
+			if colTyp.Oid.IsInteger() {
+				bindType = Type{}
+			}
+			binder := NewDefaultBinder(builder.GetContext(), nil, nil, bindType, nil)
 			binder.builder = builder
 			for _, r := range slt.Rows {
 				if nv, ok := r[i].(*tree.NumVal); ok && builder.isInsertIgnore {
@@ -2016,7 +2101,7 @@ func buildValueScan(
 					}
 				}
 				if nv := insertNumericLiteral(r[i], &colTyp); nv != nil && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
-					expr, err := MakeInsertValueConstExpr(proc, nv, &colTyp, builder.isInsertIgnore)
+					expr, err := makeInsertValueConstExprWithMode(proc, nv, &colTyp, builder.isInsertIgnore, strictMode)
 					if err != nil {
 						return err
 					}
