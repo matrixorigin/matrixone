@@ -200,6 +200,34 @@ func mustColConstValueFromBinaryFuncExpr(
 func mustColConstValueWithTypeFromBinaryFuncExpr(
 	expr *plan.Expr_F,
 ) (*plan.Expr_Col, [][]byte, []*plan.Expr, bool) {
+	// Both zone maps and PK filters interpret a range as column, lower,
+	// upper [, flags]. Unlike a binary comparison, it cannot be reversed
+	// when the only column occurs in a bound.
+	var arity int
+	switch expr.F.GetFunc().GetObjName() {
+	case "between", "prefix_between":
+		arity = 3
+	case "in_range", "prefix_in_range":
+		arity = 4
+	}
+	if arity != 0 {
+		args := expr.F.Args
+		if len(args) != arity {
+			return nil, nil, nil, false
+		}
+		col, ok := args[0].GetExpr().(*plan.Expr_Col)
+		if !ok || col.Col == nil {
+			return nil, nil, nil, false
+		}
+		for _, arg := range args[1:] {
+			if folded := arg.GetFold(); folded == nil || !folded.IsConst {
+				return nil, nil, nil, false
+			}
+		}
+		values, ok := getConstBytesFromExpr(args[1:])
+		return col, values, args[1:], ok
+	}
+
 	var (
 		colExpr  *plan.Expr_Col
 		tmpExpr  *plan.Expr_Col

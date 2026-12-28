@@ -261,7 +261,5 @@ func TestReplaceValueBinder_GeneratedColumnRef(t *testing.T) {
 
 	// Referencing a generated column on the RHS must be rejected.
 	_, err := b.BindColRef(tree.NewUnresolvedColName("c"), 0, true)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "generated column")
-	require.Contains(t, err.Error(), "replace set value")
+	require.ErrorContains(t, err, "generated column 'c' has no default value")
 }

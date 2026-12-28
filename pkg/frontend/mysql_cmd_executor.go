@@ -1672,6 +1672,13 @@ func resetDiagnosticsForStatement(ses *Session, execCtx *ExecCtx, input *UserInp
 	}
 }
 
+func appendJSONTablePolicyWarnings(ses *Session, count uint64) {
+	const message = "Specifying an ON EMPTY clause after the ON ERROR clause in a JSON_TABLE column definition is deprecated syntax and will be removed in a future release. Specify ON EMPTY before ON ERROR instead."
+	for range count {
+		ses.AppendWarningDiagnostic(moerr.ER_WARN_DEPRECATED_SYNTAX, message)
+	}
+}
+
 func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) error {
 	if sv.Like != nil && sv.Where != nil {
 		return moerr.NewSyntaxError(execCtx.reqCtx, "like clause and where clause cannot exist at the same time")
@@ -2578,7 +2585,7 @@ func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string, sqlMode 
 		return rewritten, nil, nil, 0, err
 	}
 
-	stmts, paramCount, err := mysql.ParseWithSQLModeAndParamCount(
+	stmts, diagnostics, err := mysql.ParseWithSQLModeAndDiagnostics(
 		execCtx.reqCtx,
 		rewritten,
 		v.(int64),
@@ -2615,7 +2622,10 @@ func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string, sqlMode 
 		}
 		remapDb = remaps[0]
 	}
-	return rewritten, stmts[0], remapDb, paramCount, nil
+	if execCtx.ses == ses && isTopLevelClientStatement(ses, execCtx, execCtx.input) {
+		appendJSONTablePolicyWarnings(ses, diagnostics.JSONTablePolicyWarnings[0])
+	}
+	return rewritten, stmts[0], remapDb, diagnostics.ParamCount, nil
 }
 
 // handlePrepareString
@@ -4081,6 +4091,7 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	var cmdGetDdlStmt *InternalCmdGetDdl
 	var cmdGetObjectStmt *InternalCmdGetObject
 	var cmdObjectListStmt *InternalCmdObjectList
+	var jsonTablePolicyWarnings map[int]uint64
 	var err error
 	// if the input is an option ast, we should use it directly
 	if execCtx.input.getStmt() != nil {
@@ -4137,10 +4148,12 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		}
 		stmts = append(stmts, cmdCheckSnapshotFlushedStmt)
 	} else {
-		stmts, err = parseSql(execCtx, ses.GetMySQLParser())
+		parser := ses.GetMySQLParser()
+		stmts, err = parseSql(execCtx, parser)
 		if err != nil {
 			return nil, err
 		}
+		jsonTablePolicyWarnings = parser.JSONTablePolicyWarnings()
 		if execCtx.rewriteEnabled {
 			err = addStatementRewriteHints(execCtx.reqCtx, stmts, execCtx.input.getSql(), parserSQLMode, execCtx.input)
 			if err != nil {
@@ -4205,6 +4218,7 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	execCtx.input.setSqlSourceTypes(ses, sources)
 	for i, stmt := range stmts {
 		tcw := InitTxnComputationWrapper(ses, stmt, proc)
+		tcw.jsonTablePolicyWarnings = jsonTablePolicyWarnings[i]
 		tcw.SetSchedulingSQL(statementSchedulingSQL[i])
 		if len(statementRemaps) == len(stmts) {
 			tcw.SetRemapDb(statementRemaps[i])
@@ -5987,6 +6001,13 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		}
 		execCtx.prepareStmt = nil
 		resetDiagnosticsForStatement(ses, execCtx, currentInput, stmt)
+		if tcw, ok := cw.(*TxnComputationWrapper); ok && tcw.jsonTablePolicyWarnings != 0 {
+			// A client retry must get the warning from a fresh parse.
+			canCache = false
+			if isTopLevelClientStatement(ses, execCtx, currentInput) {
+				appendJSONTablePolicyWarnings(ses, tcw.jsonTablePolicyWarnings)
+			}
+		}
 		removePrepareStmtForReplacement(ses, stmt)
 		var err2 error
 		execCtx.reqCtx, err2 = RecordStatement(execCtx.reqCtx, ses, proc, cw, beginInstant, currentSQLRecord, sqlType, singleStatement)
@@ -6581,7 +6602,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		execute := func() error {
 			return doComQuery(ses, execCtx, &UserInput{sql: sql, stmtName: prepareStmt.Name, stmt: prepareStmt.PrepareStmt, preparePlan: prepareStmt.PreparePlan, isBinaryProtExecute: true, remapDb: prepareStmt.remapDb})
 		}
-		if query, ok := prepareStmt.PrepareStmt.(*tree.Select); ok && req.GetData().([]byte)[4] == 1 && query.Ep == nil && !query.IsPerform {
+		if query, ok := prepareStmt.PrepareStmt.(*tree.Select); ok && req.GetData().([]byte)[4] == 1 && query.Ep == nil && !query.IsPerform && len(query.IntoVariables()) == 0 {
 			err = prepareStmt.executeWithCursor(ses, execCtx, execute)
 		} else {
 			err = execute()
