@@ -11111,8 +11111,9 @@ func (builder *QueryBuilder) appendOrderProjectionNode(
 // A materialized SET is read back by name. With an empty member (or
 // duplicate labels) that can differ from the representative input bitmap.
 // Do this after grouping, DISTINCT and sorting, never on the source key.
+// An explicitly collated display remains a string at the result boundary.
 func ambiguousSetDisplay(expr *Expr) bool {
-	return isSetDisplayValueExpr(expr) && !mysqlSpecialOrderTypeReversible(&expr.GetF().Args[1].Typ)
+	return !hasExplicitCollation(expr) && isSetDisplayValueExpr(expr) && !mysqlSpecialOrderTypeReversible(&expr.GetF().Args[1].Typ)
 }
 
 func (builder *QueryBuilder) materializedSetBitmap(display *Expr, domain Type) (*Expr, error) {
@@ -11157,7 +11158,7 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 			ctx.results = append(ctx.results, member)
 			continue
 		}
-		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreMember {
+		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreMember && !hasExplicitCollation(expr) {
 			pos = raw
 		}
 		// The transparent result slot after ORDER BY or DISTINCT must
