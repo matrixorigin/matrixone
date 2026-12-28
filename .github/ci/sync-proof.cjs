@@ -26,7 +26,9 @@ function proveSync(remote, previous, next) {
   const hosted = remote.startsWith('https://github.com/');
   if (hosted && (!process.env.CI_PROOF_TMP || process.platform !== 'linux'))
     throw Error('Bounded proof worker unavailable');
-  const ids = [previous.base, previous.head, next.base, next.head];
+  const chain = [...(previous.merges || []), next];
+  const ids = [previous.head, ...chain.flatMap(rev => [rev.base, rev.head])];
+  if (!previous.merges) ids.push(previous.base);
   if (!ids.every(id => typeof id === 'string' && sha.test(id))) throw Error('Invalid revision');
   const cwd = mkdtempSync(join(process.env.CI_PROOF_TMP || tmpdir(), 'ci-proof-'));
   const deadline = Date.now() + 120000;
@@ -51,7 +53,15 @@ function proveSync(remote, previous, next) {
     const filter = hosted ? ['--filter=blob:none'] : [];
     git('fetch', '--no-tags', '--no-recurse-submodules', ...filter, 'origin', ...new Set(ids));
     if (git('rev-parse', '--is-shallow-repository') !== 'false') throw Error('Incomplete history');
-    return verifyTrees(git, previous, next);
+    // A skipped submission has no recorded base. Derive its common ancestor
+    // with the first protected main parent inside the same bounded Git proof.
+    let prior = previous.merges ?
+      { head: previous.head, base: git('merge-base', previous.head, chain[0].base) } : previous;
+    for (const revision of chain) {
+      verifyTrees(git, prior, revision);
+      prior = revision;
+    }
+    return 'merge';
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
