@@ -1011,3 +1011,26 @@ func TestHnswSearchWideSingleton(t *testing.T) {
 		}
 	}
 }
+
+func TestHnswFloatIPRankBeforeLimit(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	const tiny = 0x1p-26
+	s := scoreTestSearch(t, usearch.F32, usearch.InnerProduct, [][]float32{{0, 1}, {tiny, 1}})
+	f := scoreMembership(t, 1, 2)
+	for _, rt := range []vectorindex.RuntimeConfig{
+		{},
+		{Membership: f, MembershipCount: 2, ExactThreshold: 2},
+		{Membership: f, MembershipCount: 2, Iterative: true},
+	} {
+		rt.Limit, rt.ResultLimit, rt.OrigFuncName = 1, 1, metric.DistFn_InnerProduct
+		keys, scores, err := s.Search(proc, []float32{1, 0}, rt)
+		require.NoError(t, err)
+		require.Equal(t, []int64{2}, keys)
+		require.Equal(t, []float64{-tiny}, scores)
+	}
+	// The model API still exposes USearch's float32 1-dot score.
+	keys, scores, err := s.Indexes[0].Search([]float32{1, 0}, 1)
+	require.NoError(t, err)
+	require.Equal(t, []usearch.Key{2}, keys)
+	require.Equal(t, []float32{1}, scores)
+}
