@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
@@ -838,6 +839,88 @@ func TestCheckpointReplayRejectsMixedUpgrade(t *testing.T) {
 	require.Equal(t, meta.GetAllTableIDs(), restored.mutation.snapshotMeta.GetAllTableIDs())
 }
 
+func replayScanCleaner(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, runner checkpoint.Runner, limit int) *checkpointCleaner {
+	t.Helper()
+	c := NewCheckpointCleaner(t.Context(), "gc-rescan", fs, nil, runner, WithMaxScanCheckpointCount(limit)).(*checkpointCleaner)
+	c.mp = mp
+	require.NoError(t, c.Replay(t.Context()))
+	return c
+}
+
+func scanBatch(t *testing.T, c *checkpointCleaner, buffer *containers.OneSchemaBatchBuffer, checker func(*checkpoint.CheckpointEntry) bool) bool {
+	t.Helper()
+	c.mutation.Lock()
+	defer c.mutation.Unlock()
+	err, allowed := c.tryScanLocked(t.Context(), buffer, checker)
+	require.NoError(t, err)
+	return allowed
+}
+
+func TestCheckpointScanStopsAtGap(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		replay, filtered bool
+	}{
+		{name: "rebuilding catalog", replay: true},
+		{name: "regular scan"},
+		{name: "filtered middle checkpoint", filtered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := fileservice.NewMemoryFS("gc-gap", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			buffer := MakeGCWindowBuffer(mpool.MB)
+			defer buffer.Close(mp)
+
+			entries := make([]*checkpoint.CheckpointEntry, 0, 3)
+			for end := int64(10); end <= 30; end += 10 {
+				tid := uint64(1000 + end)
+				entry := writeCatalogCheckpoint(t, fs, mp, end-10, end, tid)
+				entries = append(entries, entry)
+			}
+			runner := &scanCheckpointRunner{entries: entries}
+			if tc.replay {
+				window := NewGCWindow(mp, fs)
+				window.tsRange.end = entries[2].GetEnd()
+				_, err = window.writeMetaForRemainings(ctx, nil)
+				window.Close()
+				require.NoError(t, err)
+			}
+			if !tc.filtered {
+				runner.entries = []*checkpoint.CheckpointEntry{entries[0], entries[2]}
+			}
+			checkGap := func(c *checkpointCleaner) {
+				t.Helper()
+				allowed := scanBatch(t, c, buffer, func(e *checkpoint.CheckpointEntry) bool {
+					return !tc.filtered || e != entries[1]
+				})
+				if !tc.filtered {
+					require.False(t, allowed)
+				}
+				require.NotNil(t, c.GetScanWaterMark())
+				require.Equal(t, entries[0].GetEnd(), c.GetScanWaterMark().GetEnd())
+				require.Equal(t, map[uint64]bool{1010: true}, c.mutation.snapshotMeta.GetAllTableIDs())
+			}
+			first := replayScanCleaner(t, fs, mp, runner, 3)
+			defer first.Stop()
+			checkGap(first)
+
+			// After restart the same gap moves from inside the batch to its start.
+			c := replayScanCleaner(t, fs, mp, runner, 3)
+			defer c.Stop()
+			checkGap(c)
+			runner.entries = entries
+			scanBatch(t, c, buffer, nil)
+			require.Same(t, entries[2], c.GetScanWaterMark())
+			require.True(t, c.catalogCaughtUpLocked())
+			require.Equal(t, map[uint64]bool{1010: true, 1020: true, 1030: true}, c.mutation.snapshotMeta.GetAllTableIDs())
+		})
+	}
+}
+
 func TestCheckpointRecoveryAfterPrefixGC(t *testing.T) {
 	ctx := t.Context()
 	fs, err := fileservice.NewMemoryFS("gc-prefix", fileservice.DisabledCacheConfig, nil)
@@ -1015,45 +1098,30 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			window.Close()
 			buffer := MakeGCWindowBuffer(mpool.MB)
 			defer buffer.Close(mp)
-			restart := func() *checkpointCleaner {
-				t.Helper()
-				c := NewCheckpointCleaner(ctx, "gc-rescan", fs, nil, runner, WithMaxScanCheckpointCount(limit)).(*checkpointCleaner)
-				c.mp = mp
-				require.NoError(t, c.Replay(ctx))
-				return c
-			}
-			scan := func(c *checkpointCleaner) bool {
-				t.Helper()
-				c.mutation.Lock()
-				defer c.mutation.Unlock()
-				err, allowed := c.tryScanLocked(ctx, buffer, func(*checkpoint.CheckpointEntry) bool { return true })
-				require.NoError(t, err)
-				return allowed
-			}
-			c := restart()
+			c := replayScanCleaner(t, fs, mp, runner, limit)
 			defer c.Stop()
 			require.Nil(t, c.GetScanWaterMark())
 
 			for scanned := 0; scanned < len(runner.entries); scanned += limit {
 				if scanned > 0 && tc.restartEach {
-					c = restart()
+					c = replayScanCleaner(t, fs, mp, runner, limit)
 					defer c.Stop()
 					require.NotNil(t, c.GetScanWaterMark())
 					require.Equal(t, runner.entries[scanned-1].GetEnd(), c.GetScanWaterMark().GetEnd())
 					require.False(t, c.catalogCaughtUpLocked())
 				}
-				require.False(t, scan(c))
+				require.False(t, scanBatch(t, c, buffer, nil))
 				require.Nil(t, c.GetGCWaterMark())
 				require.NotNil(t, c.GetScanWaterMark())
 				count := min(scanned+limit, len(runner.entries))
 				require.Equal(t, runner.entries[count-1].GetEnd(), c.GetScanWaterMark().GetEnd())
 				require.Equal(t, count == len(runner.entries), c.catalogCaughtUpLocked())
 			}
-			c = restart()
+			c = replayScanCleaner(t, fs, mp, runner, limit)
 			defer c.Stop()
 			require.NotNil(t, c.GetScanWaterMark())
 			require.Equal(t, end, c.GetScanWaterMark().GetEnd())
-			require.True(t, scan(c))
+			require.True(t, scanBatch(t, c, buffer, nil))
 
 			// A merged window covers [0,40], but a bounded scan saved its
 			// cumulative catalog under [30,40]. Remove the individual proofs
@@ -1069,7 +1137,7 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			}
 			require.NoError(t, c.deleteStaleSnapshotFilesLocked())
 			require.Len(t, c.mutation.metaFiles, 3)
-			c = restart()
+			c = replayScanCleaner(t, fs, mp, runner, limit)
 			defer c.Stop()
 			require.NotNil(t, c.GetScanWaterMark())
 			require.Equal(t, end, c.GetScanWaterMark().GetEnd())

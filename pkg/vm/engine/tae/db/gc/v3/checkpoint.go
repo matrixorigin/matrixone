@@ -544,8 +544,7 @@ func (c *checkpointCleaner) canResumeCatalogLocked(end types.TS) bool {
 	if first == nil {
 		return true
 	}
-	start, next := first.GetStart(), end.Next()
-	return start.LE(&next)
+	return !hasCheckpointGap(end, first.GetStart())
 }
 
 func (c *checkpointCleaner) catalogFilesLocked(r gcScanRange) (snap, acct ioutil.TSRangeFile, ok bool) {
@@ -1708,18 +1707,13 @@ func (c *checkpointCleaner) Process(
 	return
 }
 
-// The runner removes only a prefix, so the first remaining entry is
-// enough to check continuity. An empty suffix has no gap to bridge.
-func coversCheckpointPrefix(end types.TS, entries []*checkpoint.CheckpointEntry) bool {
-	if len(entries) == 0 {
-		return true
-	}
-	start := entries[0].GetStart()
+// Checkpoints may share a boundary or start at the next logical timestamp.
+func hasCheckpointGap(end, start types.TS) bool {
 	if end.IsEmpty() {
-		return start.IsEmpty()
+		return !start.IsEmpty()
 	}
 	next := end.Next()
-	return start.LE(&next)
+	return start.GT(&next)
 }
 
 // tryScanLocked scans the incremental checkpoints and tries to create a new GC window
@@ -1747,7 +1741,8 @@ func (c *checkpointCleaner) tryScanLocked(
 	// from its compacted end, never from a global checkpoint that can omit
 	// dropped tables still present in the retained incrementals.
 	var prefix *checkpoint.CheckpointEntry
-	if (scanned.IsEmpty() || !tryGC) && (len(ckps) == 0 || !coversCheckpointPrefix(scanned, ckps)) {
+	gap := len(ckps) > 0 && hasCheckpointGap(scanned, ckps[0].GetStart())
+	if gap || (len(ckps) == 0 && (scanned.IsEmpty() || !tryGC)) {
 		compacted := c.checkpointCli.GetCompacted()
 		var end types.TS
 		if compacted != nil {
@@ -1756,34 +1751,33 @@ func (c *checkpointCleaner) tryScanLocked(
 		if end.GT(&scanned) {
 			prefix = compacted
 			ckps = c.checkpointCli.ICKPSeekLT(end, limit)
-			if !coversCheckpointPrefix(end, ckps) {
+			if len(ckps) > 0 && hasCheckpointGap(end, ckps[0].GetStart()) {
 				return nil, false
 			}
 			tryGC = false
-		} else if len(ckps) > 0 && (!scanned.IsEmpty() || c.checkpointCli.MaxGlobalCheckpoint() != nil) {
+		} else if gap && (!scanned.IsEmpty() || c.checkpointCli.MaxGlobalCheckpoint() != nil) {
 			// Before the first global, the initial incremental may start above zero.
 			return nil, false
 		}
 	}
 
-	if prefix == nil && len(ckps) == 0 {
-		return
-	}
-	candidates := make([]*checkpoint.CheckpointEntry, 0, len(ckps)+1)
-	if prefix != nil {
-		candidates = append(candidates, prefix)
-	}
-	// A filtered checkpoint must not create a hole in a catalog rebuild.
-	for _, ckp := range ckps {
-		if (checker != nil && !checker(ckp)) || (checker == nil && !c.checkExtras(ckp)) {
-			if !tryGC {
-				break
-			}
-			continue
+	// The watermark certifies the entire prefix, including across retries.
+	// Never skip a missing or ineligible checkpoint to consume a later one.
+	candidates := ckps
+	for i, ckp := range ckps {
+		if i > 0 && hasCheckpointGap(ckps[i-1].GetEnd(), ckp.GetStart()) {
+			tryGC = false
+			candidates = ckps[:i]
+			break
 		}
-		candidates = append(candidates, ckp)
+		if (checker != nil && !checker(ckp)) || (checker == nil && !c.checkExtras(ckp)) {
+			candidates = ckps[:i]
+			break
+		}
 	}
-
+	if prefix != nil {
+		candidates = append([]*checkpoint.CheckpointEntry{prefix}, candidates...)
+	}
 	if len(candidates) == 0 {
 		return
 	}
