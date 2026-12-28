@@ -1477,24 +1477,24 @@ func (e *Engine) GetPrimaryTNShardID(workspace client.Workspace) uint64 {
 	return txn.tnStores[0].Shards[0].ShardID
 }
 
-func (e *Engine) setPushClientStatus(ready bool) {
+func (e *Engine) setPushClientStatus(ready bool) bool {
 	e.Lock()
 	defer e.Unlock()
 
 	if ready {
+		if !e.pClient.publishReady() {
+			return false
+		}
 		e.cli.Resume()
-	} else {
-		e.cli.Pause()
+		return true
 	}
 
-	e.pClient.receivedLogTailTime.ready.Store(ready)
+	e.cli.Pause()
+	e.pClient.receivedLogTailTime.ready.Store(false)
 	if e.pClient.subscriber != nil {
-		if ready {
-			e.pClient.subscriber.setReady()
-		} else {
-			e.pClient.subscriber.setNotReady()
-		}
+		e.pClient.subscriber.setNotReady()
 	}
+	return true
 }
 
 func (e *Engine) cleanMemoryTableWithTable(dbId, tblId uint64) {
