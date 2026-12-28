@@ -15,9 +15,9 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 2.2 | `GetRelationById` opens the table without resolving its name again | #36611 | merged |
 | 2.3 | Resolve a name once, when binding; use the ID afterwards | | planned |
 | **3** | **CN: nothing resident per table** | | |
-| 3.1 | Load an account when it is first used, and evict it; compare with a cache of the whole catalog in tests | #36612 | in review |
+| 3.1 | Load an account when it is first used, and evict it; compare with a cache of the whole catalog in tests | #36612 | merged |
 | 3.2 | Accounts with many tables load each table when it is first used | #36632 | in review |
-| 3.3 | Startup without replaying `mo_tables` or `mo_columns` | #36612 | in review |
+| 3.3 | Startup without replaying `mo_tables` or `mo_columns` | #36612 | merged |
 | 3.4 | One 640 MiB budget with metrics | | planned |
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | in review |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36613 | in review |
