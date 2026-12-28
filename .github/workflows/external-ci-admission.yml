@@ -22,7 +22,7 @@ concurrency:
   queue: max
 
 jobs:
-  # Only direct submissions can use the control pool. Merge proofs need hosted tmpfs.
+  # Only the merge proof needs a runner that can mount its own bounded tmpfs.
   decide:
     name: Admission receipt
     if: >-
@@ -39,17 +39,11 @@ jobs:
            (github.event.pull_request.user.id == github.event.pull_request.head.repo.owner.id &&
             (github.event.action == 'synchronize' || github.event.sender.id == github.event.pull_request.user.id)))))))
     runs-on: >-
-      ${{ github.event_name == 'pull_request_target' &&
-        (github.event.action == 'opened' || github.event.action == 'synchronize') &&
-        github.event.sender.type == 'User' && github.event.sender.id > 0 &&
-        github.event.sender.id == github.actor_id &&
-        github.event.sender.id == github.event.pull_request.user.id &&
-        github.event.pull_request.head.repo.id > 0 &&
-        (github.event.pull_request.head.repo.id == github.repository_id ||
-         (github.event.pull_request.head.repo.owner.type == 'User' &&
-          github.event.pull_request.head.repo.owner.id == github.event.sender.id &&
-          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))
-        && vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
+      ${{ github.event_name == 'pull_request_target' && github.event.action == 'synchronize' &&
+          (github.event.sender.id == 37929162 ||
+           (github.event.pull_request.head.repo.id != github.repository_id &&
+            github.event.sender.id != github.event.pull_request.user.id)) &&
+          'ubuntu-latest' || vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read

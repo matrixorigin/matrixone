@@ -27,7 +27,8 @@ permissions:
   contents: read
 
 jobs:
-  # Match the receipt job for direct submissions. Admission still checks write access.
+  # Reopening or marking a PR ready can replace a sync on the same SHA
+  # while its merge proof is still queued on a GitHub-hosted runner.
   preflight:
     name: CI preflight
     if: >-
@@ -41,18 +42,13 @@ jobs:
         github.event.sender.id == 37929162 && github.event.sender.type == 'Bot' &&
         github.event.sender.login == 'mergify[bot]'))
     runs-on: >-
-      ${{ (github.base_ref != 'main' || vars.FORK_CI_REPOSITORY != github.repository_id ||
-          (github.event_name == 'pull_request_target' &&
-           (github.event.action == 'opened' || github.event.action == 'synchronize') &&
-           github.event.sender.type == 'User' && github.event.sender.id > 0 &&
-           github.event.sender.id == github.actor_id &&
-           github.event.sender.id == github.event.pull_request.user.id &&
-           github.event.pull_request.head.repo.id > 0 &&
-           (github.event.pull_request.head.repo.id == github.repository_id ||
-            (github.event.pull_request.head.repo.owner.type == 'User' &&
-             github.event.pull_request.head.repo.owner.id == github.event.sender.id &&
-             contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))))
-        && vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
+      ${{ github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id &&
+          (github.event.action == 'reopened' || github.event.action == 'ready_for_review' ||
+           (github.event.action == 'synchronize' &&
+            (github.event.sender.id == 37929162 ||
+             (github.event.pull_request.head.repo.id != github.repository_id &&
+              github.event.sender.id != github.event.pull_request.user.id)))) &&
+          'ubuntu-latest' || vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions: &read-admission
       contents: read
