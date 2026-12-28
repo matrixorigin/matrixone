@@ -94,6 +94,10 @@ the exact head and post one new PR comment containing only
 the commit page. This permits CI only. The contributor can keep using the
 same branch.
 
+- A writer who submitted a PR before activation need not push again
+  when GitHub can still confirm the original submission and successful CI.
+  The next Mergify update verifies the entire chain of up to eight clean
+  merges. If the evidence is missing, push a fresh commit as the writer.
 - If someone else pushes to a writer's personal fork, review the new
   commit and use the same approval command. GitHub must confirm the push
   came from someone other than the owner. If that record is unavailable,

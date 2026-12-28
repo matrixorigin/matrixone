@@ -18,8 +18,13 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
 	usearch "github.com/unum-cloud/usearch/golang"
 )
@@ -82,4 +87,99 @@ func TestIntegerCosineTopK(t *testing.T) {
 		q := []int8{127, 3}
 		checkIntegerTopK(t, types.T_array_int8, usearch.Cosine, q, q, []int8{126, 3}, 0, 1.7553979492213045e-08)
 	})
+}
+
+// Moving one unit between the last two coordinates changes the dot product
+// by exactly one, even at the first dimension that can exceed float32 precision.
+func checkIntegerIPSearch[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe, high T) {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithOwnedMPool(t, "", mp))
+	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(uint(n))}
+	var err error
+	cfg.Usearch.Quantization, err = QuantizationToUsearch(int32(typ))
+	require.NoError(t, err)
+	cfg.Usearch.Metric = usearch.InnerProduct
+	search := NewHnswSearch[T](cfg, vectorindex.IndexTableConfig{ThreadsSearch: 1})
+	defer search.Destroy()
+	q := make([]T, n)
+	row := make([]T, n)
+	for i := range q {
+		q[i], row[i] = probe, base
+	}
+	q[n-2], q[n-1] = high, high-1
+	var dots [5]int64
+	// Each shard's local best must survive LIMIT 1. The global best is
+	// in the second shard and has the largest key, to challenge key ties.
+	for _, ids := range [][]int64{{1, 3}, {2, 4}} {
+		idx, err := NewHnswModelForBuild[T]("integer", cfg, 1, 2, 0, "")
+		require.NoError(t, err)
+		search.Indexes = append(search.Indexes, idx)
+		idx.Bounds = BaseBounds(int32(typ))
+		for _, id := range ids {
+			row[n-2], row[n-1] = high-4+T(id), high-T(id)
+			for i, x := range row {
+				dots[id] += int64(x) * int64(q[i])
+			}
+			require.NoError(t, idx.Add(id, row))
+		}
+	}
+	check := func(rt vectorindex.RuntimeConfig, want ...int64) {
+		t.Helper()
+		keys, scores, err := search.Search(proc, q, rt)
+		require.NoError(t, err)
+		require.Equal(t, want, keys)
+		require.Len(t, scores, len(want))
+		for i, id := range want {
+			require.Equal(t, -float64(dots[id]), scores[i])
+		}
+	}
+	check(vectorindex.RuntimeConfig{Limit: 1}, 4)
+	check(vectorindex.RuntimeConfig{Limit: 2}, 4, 3)
+	check(vectorindex.RuntimeConfig{Limit: 8}, 4, 3, 2, 1)
+	// Filter out the winner and keep two colliding candidates in one shard.
+	v := vector.NewVec(types.T_int64.ToType(), mp)
+	defer v.Free(mp)
+	for _, id := range []int64{1, 2, 3, 42} {
+		require.NoError(t, vector.AppendFixed(v, id, false, mp))
+	}
+	f, err := docfilter.NewForC(v, nil)
+	require.NoError(t, err)
+	defer f.Free()
+	rt := vectorindex.RuntimeConfig{Limit: 1, Membership: f, MembershipCount: 4}
+	check(rt, 3)
+	rt.Iterative = true
+	rt.ResultLimit = 1
+	check(rt, 3)
+	rt.ExactThreshold = 4
+	check(rt, 3)
+	rt.Limit = 4
+	check(rt, 3, 2, 1)
+}
+
+func TestIntegerInnerProductSearch(t *testing.T) {
+	t.Run("first wide uint8", func(t *testing.T) { checkIntegerIPSearch[uint8](t, types.T_array_uint8, 259, 255, 255, 255) })
+	t.Run("first wide int8", func(t *testing.T) { checkIntegerIPSearch[int8](t, types.T_array_int8, 1025, -128, -128, 127) })
+	t.Run("negative int8", func(t *testing.T) {
+		checkIntegerIPSearch[int8](t, types.T_array_int8, types.MaxArrayDimension, -128, 127, 127)
+	})
+	// At the low end of the U8 dot range, neighboring keys sit just below INT32_MAX.
+	t.Run("small uint8 dots", func(t *testing.T) { checkIntegerIPSearch[uint8](t, types.T_array_uint8, 259, 0, 0, 4) })
+	t.Run("maximum uint8 dots", func(t *testing.T) {
+		checkIntegerIPSearch[uint8](t, types.T_array_uint8, types.MaxArrayDimension, 255, 255, 255)
+	})
+}
+
+func TestIntegerIPDistanceWidth(t *testing.T) {
+	cfg := usearch.DefaultConfig(0)
+	cfg.Metric = usearch.InnerProduct
+	cfg.Quantization = usearch.U8
+	require.False(t, needsWideIPOutput(make([]uint8, 258), cfg))
+	require.True(t, needsWideIPOutput(make([]uint8, 259), cfg))
+	require.False(t, needsWideIPOutput(make([]float32, 2048), cfg))
+	cfg.Quantization = usearch.I8
+	require.False(t, needsWideIPOutput(make([]int8, 1024), cfg))
+	require.True(t, needsWideIPOutput(make([]int8, 1025), cfg))
+	cfg.Metric = usearch.L2sq
+	require.False(t, needsWideIPOutput(make([]int8, 2048), cfg))
 }

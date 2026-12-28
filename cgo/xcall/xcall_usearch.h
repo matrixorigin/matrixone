@@ -58,4 +58,9 @@ _Static_assert(sizeof(XCUsearchSearch) == 72, "XCUsearchSearch layout");
 XC_EXPORT int32_t XCUsearch_FilteredSearch(XCUsearchSearch *s, uint64_t size, const void *query,
                                         usearch_key_t *keys, usearch_distance_t *distances);
 
+// Same request layout, with double output slots. A separate symbol keeps an
+// older SDK from interpreting the wider buffer as packed floats.
+XC_EXPORT int32_t XCUsearch_FilteredSearch64(XCUsearchSearch *s, uint64_t size, const void *query,
+                                            usearch_key_t *keys, double *distances);
+
 #endif

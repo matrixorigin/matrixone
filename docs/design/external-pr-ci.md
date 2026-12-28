@@ -127,6 +127,22 @@ Keep the existing proof code only where it supports the following decisions.
   with incomplete evidence. Keep inactive and release behavior unchanged. For outside code, re-read the original command and
   writer permission and enforce the original 24-hour deadline. An edit,
   deletion, close, retarget, draft conversion or force push invalidates it.
+- When the predecessor has no receipt and the source belongs to a writer,
+  recover a pre-activation submission only from two matching GitHub runs.
+  The skipped main admission workflow identifies an open or push. The
+  successful legacy ALL CI run corroborates it. Require one first attempt
+  of each on the same PR, repository, source branch, head and human actor.
+  A commit author, a green check alone or a ready event cannot prove submission.
+  Verify current writer permission and source ownership. Trace at most eight
+  signed Mergify updates including the current one. Verify the ordered parents,
+  advancing main ancestry and clean tree at every hop in one bounded Git proof.
+  Preserve any receipts found on intermediate merges and recheck them after
+  the Git proof. Whether published before or during recovery, each receipt
+  must confirm the same writer and verified merge chain. Allow up to two
+  minutes total for confirmation.
+  Reject changed or conflicting evidence. Link the current receipt to the
+  latest confirmed hop or, if none appeared, the original submission run.
+  Keep the existing wait for concurrent controllers when recovery is unavailable.
 - For Mergify, require the verified app event, prior receipt, two parents in
   order, advancement of the protected base and the exact clean merge tree.
   Preserve the original route and expiry, up to eight updates. Use the bounded
