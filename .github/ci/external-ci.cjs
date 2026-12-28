@@ -298,15 +298,24 @@ async function writerSubmission(api, repo, pr, head) {
   return original;
 }
 
-// An update can arrive after several earlier syncs failed for lack of a
-// receipt. Walk only signed first parents. Never bridge an existing decision.
+async function writerRecord(api, repo, head, key, repository, observed) {
+  const [record, duplicate] = await records(api, repo, head, key, repository);
+  if (duplicate || (observed && (record?.id !== observed.id || record?.text !== observed.text)))
+    throw Error('Writer history changed during recovery');
+  return record;
+}
+
+// Keep observed receipts on signed hops for confirmation after the Git proof.
+// A receipt on the original submission rules out pre-activation recovery.
 async function recoverWriter(api, repo, pr, before, key) {
   const merges = [];
   let head = before;
   while (merges.length < maxUpdates) {
     const { data } = await api.repos.getCommit({ ...repo, ref: head, per_page: 1 });
     if (data.sha !== head) return;
+    const observed = head === before ? undefined : await writerRecord(api, repo, head, key, pr.base.repo.id);
     if (data.author?.id !== mergify) {
+      if (observed) return;
       const run = await writerSubmission(api, repo, pr, head);
       if (!run) return;
       return { route: 'writer', approver: run.actor.login, user: run.actor.id,
@@ -314,9 +323,8 @@ async function recoverWriter(api, repo, pr, before, key) {
     }
     if (!signedByMergify(data, head) || data.parents?.length !== 2 ||
         !data.parents.every(parent => sha.test(parent.sha))) return;
-    merges.unshift({ head, base: data.parents[1].sha });
+    merges.unshift({ head, base: data.parents[1].sha, observed });
     head = data.parents[0].sha;
-    if ((await records(api, repo, head, key, pr.base.repo.id)).length) return;
   }
 }
 
@@ -346,25 +354,23 @@ async function predecessor(api, repo, pr, before, key, wait, now) {
 // A previous controller can publish while the Git proof is running. Only
 // confirmed receipts on the exact verified chain can replace the skipped run.
 async function reconcileWriter(api, repo, prior, grant, wait, now) {
-  const lookup = head => records(api, repo, head, grant.key, grant.repository);
-  if ((await lookup(prior.head)).length) throw Error('Writer history changed during recovery');
+  const lookup = (head, observed) => writerRecord(api, repo, head, grant.key, grant.repository, observed);
+  if (await lookup(prior.head)) throw Error('Writer history changed during recovery');
   let before = prior.head;
   let run = prior.run;
   const deadline = now() + 120000;
   let polls = 0;
   for (const [index, merge] of prior.merges.entries()) {
-    const [record, other] = await lookup(merge.head);
+    const record = await lookup(merge.head, merge.observed);
     if (record) {
       const g = record.grant;
-      if (other || g.route !== 'writer' || g.user !== prior.user || g.original !== prior.original ||
+      if (g.route !== 'writer' || g.user !== prior.user || g.original !== prior.original ||
           g.method !== 'merge' || g.before !== before || g.base !== merge.base || g.depth !== index + 1)
         throw Error('Conflicting writer history');
       while (!await committedGrant(api, repo, record)) {
         if (++polls > 12 || now() + 10000 > deadline) throw Error('Unconfirmed writer receipt');
         await wait(10000);
-        const [current, duplicate] = await lookup(merge.head);
-        if (duplicate || current?.id !== record.id || current?.text !== record.text)
-          throw Error('Writer history changed during recovery');
+        await lookup(merge.head, record);
       }
       run = g.run;
     }

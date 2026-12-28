@@ -810,14 +810,18 @@ test('a long sync chain or outside submission cannot use writer recovery', async
   }
 });
 
-async function overlappingWriterSyncs(depth = 2) {
+async function overlappingWriterSyncs(depth = 2, timing = 'during') {
   const first = existingWriter(1);
   const next = existingWriter(depth);
   await first.run();
   if (depth === 2) assert.equal(first.pr.head.sha, next.context.payload.before);
-  next.options.proof = () => {
+  const publish = () => {
     next.checks.push(first.checks[0]);
     next.receipts.set(first.context.runId, first.receipts.get(first.context.runId));
+  };
+  if (timing === 'before') publish();
+  else next.options.proof = () => {
+    publish();
     return 'merge';
   };
   return { first, next };
@@ -881,13 +885,49 @@ for (const [name, error] of [
   assert.equal(next.receipts.has(next.context.runId), false);
 });
 
-test('a late receipt on an earlier verified hop preserves the full depth', async () => {
-  const { first, next } = await overlappingWriterSyncs(3);
+for (const timing of ['before', 'during']) {
+  test('a receipt published ' + timing + ' recovery bridges a missing middle sync', async () => {
+    const { first, next } = await overlappingWriterSyncs(3, timing);
+    next.options.wait = async () => assert.fail('the earlier receipt is confirmed');
+    await next.run();
+    const grant = JSON.parse(next.checks.at(-1).output.summary);
+    assert.equal(grant.predecessor, first.context.runId);
+    assert.equal(grant.depth, 3);
+    assert.equal(await next.route(), 'writer:' + next.pr.head.sha);
+  });
+}
+
+test('writer recovery links the closest confirmed receipt across a missing sync', async () => {
+  const { first, next } = await overlappingWriterSyncs(4, 'before');
+  const second = existingWriter(2);
+  second.checks.push(first.checks[0]);
+  second.receipts.set(first.context.runId, first.receipts.get(first.context.runId));
+  await second.run();
+  next.options.proof = () => {
+    next.checks.push(second.checks.at(-1));
+    next.receipts.set(second.context.runId, second.receipts.get(second.context.runId));
+    return 'merge';
+  };
   await next.run();
   const grant = JSON.parse(next.checks.at(-1).output.summary);
-  assert.equal(grant.predecessor, first.context.runId);
-  assert.equal(grant.depth, 3);
+  assert.equal(grant.predecessor, second.context.runId);
+  assert.equal(grant.depth, 4);
+  assert.equal(await next.route(), 'writer:' + next.pr.head.sha);
 });
+
+for (const change of ['removed', 'replaced', 'edited']) {
+  test('an earlier receipt cannot be ' + change + ' during the Git proof', async () => {
+    const { next } = await overlappingWriterSyncs(3, 'before');
+    next.options.proof = () => {
+      if (change === 'removed') next.checks.pop();
+      if (change === 'replaced') next.checks[0].id++;
+      if (change === 'edited') next.checks[0].output.summary += ' ';
+      return 'merge';
+    };
+    await assert.rejects(next.run(), /history changed/);
+    assert.equal(next.receipts.has(next.context.runId), false);
+  });
+}
 
 test('an intervening receipt takes precedence over historical evidence', async () => {
   const f = existingWriter(3);

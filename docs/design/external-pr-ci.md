@@ -136,9 +136,10 @@ Keep the existing proof code only where it supports the following decisions.
   Verify current writer permission and source ownership. Trace at most eight
   signed Mergify updates including the current one. Verify the ordered parents,
   advancing main ancestry and clean tree at every hop in one bounded Git proof.
-  Recheck for intervening receipts after the Git proof. If an earlier sync
-  published during recovery, require its confirmed receipt on the same writer
-  and verified merge chain. Allow up to two minutes total for confirmation.
+  Preserve any receipts found on intermediate merges and recheck them after
+  the Git proof. Whether published before or during recovery, each receipt
+  must confirm the same writer and verified merge chain. Allow up to two
+  minutes total for confirmation.
   Reject changed or conflicting evidence. Link the current receipt to the
   latest confirmed hop or, if none appeared, the original submission run.
   Keep the existing wait for concurrent controllers when recovery is unavailable.
