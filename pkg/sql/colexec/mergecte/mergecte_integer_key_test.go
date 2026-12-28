@@ -18,10 +18,10 @@ import (
 	"math"
 	"math/rand"
 	"testing"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -31,15 +31,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// collideIntHashes ignores the input pointer and maps every key to zero.
+func collideIntHashes[P any](_ P, hashes *uint64, n int) {
+	clear(util.UnsafeSlice[uint64](util.UnsafePointer(hashes), n))
+}
+
 func TestMergeCTEIntHashCollision(t *testing.T) {
 	hash, exact := hashtable.Int64BatchHash, hashtable.Int64BatchHashExact
 	t.Cleanup(func() {
 		hashtable.Int64BatchHash, hashtable.Int64BatchHashExact = hash, exact
 	})
 	hashtable.Int64BatchHashExact = false
-	hashtable.Int64BatchHash = func(_ unsafe.Pointer, hashes *uint64, n int) {
-		clear(unsafe.Slice(hashes, n))
-	}
+	hashtable.Int64BatchHash = collideIntHashes
 
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	arg := &MergeCTE{NodeCnt: 1, Distinct: true}
