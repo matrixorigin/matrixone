@@ -478,3 +478,79 @@ func TestStatementCSVRecoveryReadsSourceOnce(t *testing.T) {
 	}
 	require.Equal(t, 1, fs.peak)
 }
+
+// latchedReader returns its data and its final error from one Read, so a
+// bufio.Reader filling from it holds the error behind the buffered bytes.
+type latchedReader struct {
+	data []byte
+	err  error
+}
+
+func (r *latchedReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 && r.err != nil {
+		return n, r.err
+	}
+	return n, nil
+}
+
+func (r *latchedReader) Close() error { return nil }
+
+// Staging drains the buffered reader, so a read error that it latched behind
+// buffered bytes fails the recovery instead of looking like a clean EOF.
+func TestStatementCSVStagingPropagatesPendingReadError(t *testing.T) {
+	cols := []table.Column{{Name: "statement_id"}, {Name: "statement"}}
+	content := "id1,consumed-prefix\nid2,rest-of-object\n"
+	const consumed = 6
+	readErr := errors.New("connection reset mid-object")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{{"clean EOF", nil}, {"pending error", readErr}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+			require.NoError(t, err)
+			const file = "pending.csv"
+			require.NoError(t, fs.Write(t.Context(), fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: int64(len(content)), Data: []byte(content)}}}))
+			s := newContentReader(t.Context(), &latchedReader{data: []byte(content), err: tc.err})
+			s.statement = &statementCSVRecovery{fs: fs, path: file, columns: cols}
+			defer s.Close()
+			// The whole object and its error arrive in one fill. The decoder
+			// has consumed a prefix of the current record.
+			_, err = s.buffer.Peek(1)
+			require.NoError(t, err)
+			_, err = s.buffer.Discard(consumed)
+			require.NoError(t, err)
+			end := int64(len("id1,consumed-prefix\n"))
+			err = s.preserveDecoded(0, end)
+			archive := fmt.Sprintf("%s.0-%d.rejected", file, end)
+			if tc.err != nil {
+				require.ErrorIs(t, err, readErr)
+				_, err = s.ReadLine()
+				require.ErrorIs(t, err, readErr)
+				_, err = fs.StatFile(t.Context(), archive)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+				_, err = fs.StatFile(t.Context(), file)
+				require.NoError(t, err)
+				return
+			}
+			require.NoError(t, err)
+			staged, err := io.ReadAll(io.NewSectionReader(s.staged, 0, int64(len(content))+1))
+			require.NoError(t, err)
+			require.Equal(t, content, string(staged))
+			stored, err := fs.StatFile(t.Context(), archive)
+			require.NoError(t, err)
+			require.Equal(t, end, stored.Size)
+			row, err := s.ReadLine()
+			require.NoError(t, err)
+			require.Equal(t, []string{"id2", "rest-of-object"}, row)
+			row, err = s.ReadLine()
+			require.NoError(t, err)
+			require.Nil(t, row)
+		})
+	}
+}

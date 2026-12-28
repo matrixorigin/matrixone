@@ -117,6 +117,11 @@ func (s *ContentReader) preserveDecoded(start, end int64) error {
 // stageSource copies the object from start to EOF into a local file once. It
 // first drains the open stream, so closing it reads nothing more, and then
 // reads the bounded range of the current record that the decoder consumed.
+// The drain goes through the buffered reader's Read, which returns its
+// buffered bytes and then any read error it latched while filling. Its WriteTo,
+// which io.Copy would prefer, refills first and can replace that error with
+// EOF. Any error leaves the source object in place, because the caller makes
+// it sticky.
 func (s *ContentReader) stageSource(start int64) error {
 	if s.staged != nil {
 		return nil
@@ -127,11 +132,7 @@ func (s *ContentReader) stageSource(start int64) error {
 	}
 	s.staged, s.stagedBase = f, start
 	consumed := s.input.offset - int64(s.buffer.Buffered())
-	pending, _ := s.buffer.Peek(s.buffer.Buffered())
-	if _, err = f.WriteAt(pending, consumed-start); err != nil {
-		return err
-	}
-	if _, err = io.Copy(io.NewOffsetWriter(f, consumed-start+int64(len(pending))), s.input); err != nil {
+	if _, err = io.Copy(io.NewOffsetWriter(f, consumed-start), struct{ io.Reader }{s.buffer}); err != nil {
 		return err
 	}
 	s.releaseInput()
