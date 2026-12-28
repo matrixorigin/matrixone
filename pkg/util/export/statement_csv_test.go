@@ -424,8 +424,8 @@ func TestStatementCSVRecoveryReadsSourceOnce(t *testing.T) {
 	}
 	diag := strings.Repeat("é", 33000)
 	var content string
-	var records []string
 	const recovered = 12
+	records := make([]string, 0, recovered)
 	for i := range recovered {
 		content += encode(fmt.Sprintf("ok%d", i), "{}", "fine")
 		var record string
