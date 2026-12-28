@@ -37,6 +37,31 @@ func TestWitnessPlans(t *testing.T) {
 				}
 			}
 		},
+		"fallible sibling": func(q *pb.Query) {
+			side := tpchSF100PlanSQL(t, "select o_orderkey from orders where o_orderkey+9223372036854775807>0")
+			for _, n := range q.Nodes {
+				if n.NodeType == pb.Node_TABLE_SCAN && n.TableDef.Name == "orders" {
+					for _, scan := range side.Nodes {
+						if scan.NodeType == pb.Node_TABLE_SCAN {
+							require.NotEmpty(t, scan.FilterList)
+							n.FilterList = scan.FilterList
+							return
+						}
+					}
+				}
+			}
+			t.Fatal("missing sibling scan")
+		},
+		"grouped sibling": func(q *pb.Query) {
+			for _, n := range q.Nodes {
+				if n.NodeType == pb.Node_JOIN && n.JoinType == pb.Node_INNER {
+					id := int32(len(q.Nodes))
+					q.Nodes = append(q.Nodes, &pb.Node{NodeId: id, NodeType: pb.Node_AGG, Children: []int32{n.Children[1]}})
+					n.Children[1] = id
+					return
+				}
+			}
+		},
 		"outer": func(q *pb.Query) {
 			for _, n := range q.Nodes {
 				if n.NodeType == pb.Node_JOIN && n.JoinType == pb.Node_INNER {

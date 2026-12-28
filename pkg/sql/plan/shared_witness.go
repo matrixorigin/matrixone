@@ -88,13 +88,8 @@ func ChooseWitness(q *pb.Query) *WitnessPlan {
 			return false
 		}
 		if n.NodeType == pb.Node_JOIN {
-			if n.Limit != nil || n.Offset != nil || len(n.FilterList)+len(n.OrderBy) != 0 {
+			if len(n.FilterList) != 0 || !LocalDomainPredicatesAreTotal(n.OnList) {
 				return false
-			}
-			for _, e := range n.ProjectList {
-				if e.GetCol() == nil {
-					return false
-				}
 			}
 			if n.JoinType == pb.Node_INNER {
 				for _, e := range n.OnList {
@@ -120,16 +115,22 @@ func ChooseWitness(q *pb.Query) *WitnessPlan {
 		if n.NodeType == pb.Node_FILTER && !LocalDomainPredicatesAreTotal(n.FilterList) {
 			return false
 		}
-		if n.NodeType == pb.Node_TABLE_SCAN && (n.Limit != nil || n.Offset != nil || len(n.OrderBy) > 0) {
-			return false
-		}
 		return deepRuntimeFilterOrdinaryNode(n)
 	})
 	if tree == nil || len(tree.order) != len(q.Nodes) {
 		return nil
 	}
-	for i, n := range q.Nodes {
-		if int(n.NodeId) != i {
+	// An empty build may skip the opposite input entirely. Check every
+	// branch below the first join, including pushed-down scan filters.
+	// In preorder the nodes before that join are all unary ancestors.
+	inJoin := false
+	for _, id := range tree.order {
+		n := q.Nodes[id]
+		if n.NodeId != id {
+			return nil
+		}
+		inJoin = inJoin || n.NodeType == pb.Node_JOIN
+		if inJoin && !witnessJoinInput(n) {
 			return nil
 		}
 	}
@@ -165,6 +166,24 @@ func ChooseWitness(q *pb.Query) *WitnessPlan {
 	return w
 }
 
+func witnessJoinInput(n *pb.Node) bool {
+	switch n.NodeType {
+	case pb.Node_TABLE_SCAN, pb.Node_JOIN, pb.Node_FILTER, pb.Node_PROJECT:
+	default:
+		return false
+	}
+	if n.Limit != nil || n.Offset != nil || len(n.OrderBy) != 0 || len(n.AggList) != 0 ||
+		!LocalDomainPredicatesAreTotal(n.FilterList) || !LocalDomainPredicatesAreTotal(n.BlockFilterList) {
+		return false
+	}
+	for _, e := range n.ProjectList {
+		if e.GetCol() == nil {
+			return false
+		}
+	}
+	return true
+}
+
 type witnessMatch struct {
 	k, v  localDomainColumn
 	probe *pb.Node
@@ -190,13 +209,8 @@ func witnessPair(p *localDomainProof, n *pb.Node) (witnessMatch, bool) {
 	// SELECT 1 can leave a forwarding projection above the scan. Trace
 	// both ON slots through it, but never elide computed expressions.
 	for probe.NodeType == pb.Node_PROJECT {
-		if probe.Limit != nil || probe.Offset != nil || len(probe.OrderBy)+len(probe.FilterList)+len(probe.RuntimeFilterProbeList) != 0 {
+		if len(probe.FilterList)+len(probe.RuntimeFilterProbeList) != 0 {
 			return m, false
-		}
-		for _, expr := range probe.ProjectList {
-			if expr.GetCol() == nil {
-				return m, false
-			}
 		}
 		probe = p.query.Nodes[probe.Children[0]]
 	}
@@ -252,7 +266,7 @@ func witnessPair(p *localDomainProof, n *pb.Node) (witnessMatch, bool) {
 	}
 	for _, e := range s.ProjectList {
 		c := e.GetCol()
-		if c == nil || c.RelPos != 0 || (c.ColPos != m.k.col && c.ColPos != m.v.col) {
+		if c.RelPos != 0 || (c.ColPos != m.k.col && c.ColPos != m.v.col) {
 			return m, false
 		}
 	}

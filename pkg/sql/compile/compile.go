@@ -11167,7 +11167,7 @@ func (c *Compile) expandRanges(
 		DontSupportRelData: false,
 		MarkKeyRuns:        markKeyRuns,
 	}
-	if markKeyRuns {
+	if markKeyRuns && c.witnessProof != nil && c.witnessProof.TableID == node.TableDef.GetTblId() {
 		rangesParam.KeyRunProof = c.witnessProof
 	}
 	relData, err := rel.Ranges(newCtx, rangesParam)
