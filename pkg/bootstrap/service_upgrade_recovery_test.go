@@ -907,7 +907,16 @@ func TestAutomaticUpgradeRejectsNewerReadyCatalog(t *testing.T) {
 					} else {
 						var terminal *terminalUpgradeError
 						require.ErrorAs(t, err, &terminal)
+						// A failed publication recheck can also send the worker back
+						// through an ordinary pass with the same historical ready row.
+						done, passErr := s.newUpgradePass(t.Context())()
+						require.False(t, done)
+						require.ErrorAs(t, passErr, &terminal)
+						require.True(t, s.recordTerminalUpgradeFailure(t.Context(), err))
 					}
+					complete, statusErr := s.UpgradeStatus()
+					require.Equal(t, tc.compatible, complete)
+					require.ErrorIs(t, statusErr, err)
 				})
 			})
 		}
