@@ -474,6 +474,10 @@ func (c *clientConn) bindAuthenticatedTenant() error {
 
 // SendErrToClient implements the ClientConn interface.
 func (c *clientConn) SendErrToClient(err error) {
+	// Admission errors and ordinary failures share the same terminal write.
+	if isClientNotified(err) {
+		return
+	}
 	errorCode, sqlState, msg := rewriteProxyError(err)
 	p := c.mysqlProto.MakeErrPayload(errorCode, sqlState, msg)
 	if err := c.mysqlProto.WritePacket(p); err != nil {
@@ -557,6 +561,11 @@ func (c *clientConn) BuildConnWithServer(ctx context.Context, source transferSou
 	}
 	if cause := operationContextCause(ctx); cause != nil {
 		_ = conn.Close()
+		// Both fresh and cached logins have already sent OK. Transfers do
+		// not write a login response to the client.
+		if prevAddr == "" {
+			return nil, markClientNotified(cause)
+		}
 		return nil, cause
 	}
 	if prevAddr != "" && transientLease != nil {

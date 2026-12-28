@@ -366,9 +366,7 @@ func (h *handler) handle(c goetty.IOSession) error {
 		}
 		h.logger.Error("failed to create server conn", zap.Error(err))
 		h.counterSet.updateWithErr(err)
-		if !isClientNotified(err) {
-			cc.SendErrToClient(err)
-		}
+		cc.SendErrToClient(err)
 		return err
 	}
 	h.logger.Debug("server conn created")

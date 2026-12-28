@@ -240,7 +240,6 @@ type backendHandshakeProtocolErr struct {
 	cnAddr     string
 	packetLen  int
 	authSwitch bool
-	cause      error
 }
 
 func newBackendProtocolErr(cn *CNServer, info backendHandshakeInfo, packetLen int) error {
@@ -253,14 +252,11 @@ func newBackendProtocolErr(cn *CNServer, info backendHandshakeInfo, packetLen in
 		cnAddr:     addr,
 		packetLen:  packetLen,
 		authSwitch: info.authSwitch,
-		cause:      fmt.Errorf("the response from cn server is not correct (length=%d, auth_switch=%t)", packetLen, info.authSwitch),
 	}
 }
 
 func (e *backendHandshakeProtocolErr) Error() string {
-	return e.cause.Error()
-}
-
-func (e *backendHandshakeProtocolErr) Unwrap() error {
-	return e.cause
+	// This is a proxy protocol error. Wrapping moerr.ErrInternal would
+	// expose its MatrixOne code instead of MySQL ER_INTERNAL_ERROR.
+	return fmt.Sprintf("the response from cn server is not correct (length=%d, auth_switch=%t)", e.packetLen, e.authSwitch)
 }

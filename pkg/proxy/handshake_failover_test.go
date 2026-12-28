@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -523,6 +524,81 @@ func registerTestCN(hc *mockHAKeeperClient, uuid, addr string) {
 	})
 }
 
+type cancelOnLoginOKConn struct {
+	*mockNetConn
+	output bytes.Buffer
+	cancel func()
+}
+
+func (c *cancelOnLoginOKConn) Write(p []byte) (int, error) {
+	n, err := c.output.Write(p)
+	// Cancel synchronously after recording the OK, before backend handoff.
+	if len(p) >= 5 && p[3] == 2 && p[4] == 0 {
+		c.cancel()
+	}
+	return n, err
+}
+
+func TestHandlerCancellationAfterLoginOK(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cause  error
+		cached bool
+	}{
+		{"fresh", context.Canceled, false},
+		{"cached", context.Canceled, true},
+		{"admission cause", errProxyConnectionLimit, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			conn := &cancelOnLoginOKConn{
+				mockNetConn: newMockNetConn("127.0.0.1", 30001, "127.0.0.1", 30010, nil),
+				cancel:      func() { cancel(tc.cause) },
+			}
+			session := goetty.NewIOSession(goetty.WithSessionConn(1, conn),
+				goetty.WithSessionCodec(WithProxyProtocolCodec(frontend.NewSqlCodec())))
+			defer session.Close()
+			_, err := session.(goetty.BufferedIOSession).InBuf().Write(makeClientHandshakeResp())
+			require.NoError(t, err)
+
+			backend := &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil)}
+			h := &handler{
+				ctx:               ctx,
+				logger:            runtime.DefaultRuntime().Logger(),
+				counterSet:        newCounterSet(),
+				connectionLimiter: newConnectionLimiter(1, 1),
+				router:            &shortHandshakeRouter{response: makeOKPacket(8), sc: backend},
+			}
+			if tc.cached {
+				backend.connResponse = makeOKPacket(8)[4:]
+				h.connCache = &mockConnCache{popFn: func(cacheKey, uint32, []byte, []byte) ServerConn {
+					return backend
+				}}
+			}
+			err = h.handle(session)
+			require.ErrorIs(t, context.Cause(ctx), tc.cause)
+			require.Equal(t, tc.cached, backend.rebound != nil)
+			require.Zero(t, h.connectionLimiter.total)
+			require.Equal(t, 1, backend.closeCount)
+			seq, _, readErr := readRawMySQLPacket(&conn.output)
+			require.NoError(t, readErr)
+			require.Zero(t, seq)
+			seq, payload, readErr := readRawMySQLPacket(&conn.output)
+			require.NoError(t, readErr)
+			require.Equal(t, byte(2), seq)
+			require.Equal(t, makeOKPacket(8)[4:], payload)
+			require.Zero(t, conn.output.Len(), "no ERR after terminal OK")
+			if isProxyAdmissionError(tc.cause) {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.cause)
+				require.True(t, isClientNotified(err))
+			}
+		})
+	}
+}
+
 func TestHandlerHandshakeFailoverAndSingleTerminalResponse(t *testing.T) {
 	t.Run("failover from 20503 to healthy CN preserves plaintext seq=2 and identical login payload", func(t *testing.T) {
 		t.Cleanup(leaktest.AfterTest(t))
@@ -832,6 +908,8 @@ func TestHandlerHandshakeFailoverAndSingleTerminalResponse(t *testing.T) {
 			require.Equal(t, byte(2), out.seq)
 			require.Equal(t, byte(0xFF), out.payload[0])
 			require.EqualValues(t, moerr.ER_INTERNAL_ERROR, binary.LittleEndian.Uint16(out.payload[1:3]))
+			require.Equal(t, "#HY000", string(out.payload[3:9]))
+			require.Contains(t, string(out.payload[9:]), "the response from cn server is not correct")
 			require.True(t, out.eofNext, "protocol error must emit single ERR then EOF")
 			require.EqualValues(t, 1, cnA.calls.Load())
 			require.EqualValues(t, 0, cnB.calls.Load(), "protocol error / AuthSwitchRequest must never replay")
