@@ -996,12 +996,13 @@ func NewExplicitCast(parameters []*vector.Vector, result vector.FunctionResultWr
 
 // CollationValidationCastOverload is an internal, lossless string conversion.
 // CAST 0 performs SQL width conversion; collation validation must preserve
-// computed VARCHAR values even when they exceed their declared width.
+// complete character values even when they exceed their declared width.
 const CollationValidationCastOverload int32 = 13
 
 func collationValidationCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	from, target := parameters[0], parameters[1].GetType()
-	if !from.GetType().Oid.IsMySQLString() || target.Oid != types.T_varchar ||
+	characterTarget := target.Oid == types.T_char || target.Oid == types.T_varchar || target.Oid == types.T_text
+	if !from.GetType().Oid.IsMySQLString() || !characterTarget ||
 		(target.Charset != types.CharsetUTF8 && target.Charset != types.CharsetUTF8MB4Bin) {
 		return moerr.NewInternalError(proc.Ctx, "invalid collation validation cast")
 	}

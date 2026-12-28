@@ -1898,8 +1898,8 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 					require.Contains(t, negErr.Error(), "correlated set")
 
 					// R19 regressions (R18-M1 & R18-M2): CHAR(16) preserves deferred
-					// pagination under both unary UCA order keys while TEXT UCA stays
-					// guarded, and derived 0xff avoids premature pre-join UTF-8 cast lift.
+					// pagination under both unary UCA order keys with native TEXT,
+					// while derived 0xff avoids premature pre-join UTF-8 cast lift.
 					t.Run("R19_char_uca_and_derived_binary_pagination", func(t *testing.T) {
 						exec("CREATE TABLE r19_char_outer (id INT PRIMARY KEY, grp INT, c CHAR(16) COLLATE utf8mb4_bin, txt TEXT COLLATE utf8mb4_bin)")
 						exec("CREATE TABLE r19_char_inner (id INT PRIMARY KEY, v BIGINT)")
@@ -1967,12 +1967,12 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 									"R18-M1 CHAR OFFSET 1 (%s) should execute and overflow, got %v", colName, offCharErr)
 							}
 
-							// TEXT under unary UCA keys keeps the fail-closed correlated-set guard.
+							// Native TEXT keys now permit deferred paging on proven character columns.
 							for _, colName := range []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"} {
-								txtErr := queryExpectErr(t,
-									"SELECT o.id AS pk, o.txt AS k, "+r19Fallible+" AS s FROM r19_char_outer o ORDER BY pk, k COLLATE "+colName+" LIMIT 1")
-								require.Contains(t, txtErr.Error(), "correlated set",
-									"TEXT UCA (%s) should stay fail-closed, got %v", colName, txtErr)
+								q := "SELECT o.id AS pk, o.txt AS k, " + r19Fallible + " AS s FROM r19_char_outer o ORDER BY pk, k COLLATE " + colName + " LIMIT 1"
+								require.Equal(t, []pageRow{{pk: 1, k: "a", s: 14}}, queryPageRows(t, q), q)
+								txtErr := queryExpectErr(t, q+" OFFSET 1")
+								require.Contains(t, txtErr.Error(), "data out of range", q)
 							}
 
 							// CHAR(16) UCA tie-breaking enforces consumer collation cleanly.
@@ -3329,6 +3329,135 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 					})
 				})
 			})
+		})
+	})
+}
+
+func TestCollationU0000R33LosslessWire(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		exec := func(t *testing.T, q string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		queryInt := func(t *testing.T, q string) int {
+			t.Helper()
+			var n int
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&n), q)
+			return n
+		}
+		expectCode := func(t *testing.T, q string, code uint16) {
+			t.Helper()
+			var dummy any
+			err := conn.QueryRowContext(ctx, q).Scan(&dummy)
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr, q)
+			require.Equal(t, code, mysqlErr.Number, q)
+		}
+		exec(t, "CREATE DATABASE r33_lossless")
+		defer func() {
+			_, err := conn.ExecContext(ctx, "DROP DATABASE r33_lossless")
+			require.NoError(t, err)
+		}()
+		exec(t, "USE r33_lossless")
+		exec(t, "SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+		longB := strings.Repeat("a", 65535) + "b"
+		for i, coll := range []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"} {
+			table := fmt.Sprintf("lob%d", i)
+			from := " FROM " + table
+			exec(t, fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, a LONGTEXT COLLATE %s, b MEDIUMTEXT COLLATE %s, t LONGTEXT, x VARCHAR(12), k LONGBLOB)", table, coll, coll))
+			exec(t, "INSERT INTO "+table+" VALUES (1, CONCAT(REPEAT('a',65535),'c'), CONCAT(REPEAT('a',65535),'b'), CONCAT(REPEAT('a',65535),'c'), 'a', CONCAT(REPEAT('a',65535),'b')), (2, CONCAT(REPEAT('a',65535),'b'), CONCAT(REPEAT('a',65535),'c'), CONCAT(REPEAT('a',65535),'b'), 'a', CONCAT(REPEAT('a',65535),0xff))")
+			t.Run(coll+"/predicates", func(t *testing.T) {
+				var la, lb, eq, lt int
+				q := "SELECT LENGTH(a), LENGTH(b), (a COLLATE " + coll + ") = b, (a COLLATE " + coll + ") < b" + from + " WHERE id=2"
+				require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&la, &lb, &eq, &lt))
+				require.Equal(t, []int{65536, 65536, 0, 1}, []int{la, lb, eq, lt})
+			})
+			for _, tc := range []struct {
+				name, query string
+				want        int
+			}{
+				{"group", "SELECT COUNT(*) FROM (SELECT COUNT(*)" + from + " GROUP BY a) z", 2},
+				{"distinct", "SELECT COUNT(*) FROM (SELECT DISTINCT a" + from + ") z", 2},
+				{"like", "SELECT a LIKE b" + from + " WHERE id=2", 0},
+				{"like_positive", "SELECT a LIKE a" + from + " WHERE id=2", 1},
+				{"in", "SELECT a IN (b, x COLLATE " + coll + ")" + from + " WHERE id=2", 0},
+				{"between", "SELECT a BETWEEN b AND b" + from + " WHERE id=2", 0},
+				{"blob_length", "SELECT LENGTH(k COLLATE " + coll + ")" + from + " WHERE id=1", 65536},
+			} {
+				t.Run(coll+"/"+tc.name, func(t *testing.T) {
+					require.Equal(t, tc.want, queryInt(t, tc.query), tc.query)
+				})
+			}
+			t.Run(coll+"/order", func(t *testing.T) {
+				require.Equal(t, 2, queryInt(t, "SELECT id"+from+" ORDER BY a ASC, id ASC LIMIT 1"))
+			})
+			t.Run(coll+"/blob_content", func(t *testing.T) {
+				var got string
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT k COLLATE "+coll+from+" WHERE id=1").Scan(&got))
+				require.True(t, longB == got, "collated blob content changed")
+			})
+			t.Run(coll+"/blob_invalid", func(t *testing.T) {
+				expectCode(t, "SELECT LENGTH(k COLLATE "+coll+")"+from+" WHERE id=2", 3854)
+			})
+			derived := " FROM (SELECT COALESCE(t,CONCAT(x,d.y)) AS s" + from + " CROSS JOIN (SELECT 0x62 AS y) d WHERE id=2) z"
+			q := "SELECT z.s AS raw, z.s COLLATE utf8mb4_unicode_ci AS validated" + derived
+			t.Run(coll+"/metadata", func(t *testing.T) {
+				rows, err := conn.QueryContext(ctx, q)
+				require.NoError(t, err)
+				defer rows.Close()
+				ct, err := rows.ColumnTypes()
+				require.NoError(t, err)
+				require.Len(t, ct, 2)
+				require.Equal(t, ct[0].DatabaseTypeName(), ct[1].DatabaseTypeName())
+				require.True(t, rows.Next())
+				var raw, validated string
+				require.NoError(t, rows.Scan(&raw, &validated))
+				require.True(t, raw == longB && validated == raw, "TEXT values changed")
+				require.False(t, rows.Next())
+				require.NoError(t, rows.Err())
+				require.NoError(t, rows.Close())
+			})
+			t.Run(coll+"/ctas", func(t *testing.T) {
+				ctas := table + "_ctas"
+				exec(t, "CREATE TABLE "+ctas+" AS "+q)
+				require.Equal(t, 1, queryInt(t, "SELECT COUNT(*) FROM information_schema.columns a JOIN information_schema.columns b ON a.table_schema=b.table_schema AND a.table_name=b.table_name AND a.data_type=b.data_type WHERE a.table_schema='r33_lossless' AND a.table_name='"+ctas+"' AND a.column_name='raw' AND b.column_name='validated' AND a.data_type LIKE '%text'"))
+			})
+		}
+		for _, coll := range []string{"utf8mb4_general_ci", "utf8mb4_bin"} {
+			t.Run(coll+"/validated_text_distinct", func(t *testing.T) {
+				q := "SELECT COUNT(*) FROM (SELECT DISTINCT z.s COLLATE " + coll + " FROM (SELECT COALESCE(t,CONCAT(x,d.y)) AS s FROM lob0 CROSS JOIN (SELECT 0x62 AS y) d) z) n"
+				require.Equal(t, 2, queryInt(t, q), q)
+			})
+		}
+		exec(t, "CREATE TABLE regexp_unicode (id INT PRIMARY KEY, s VARCHAR(24) COLLATE utf8mb4_unicode_ci, p VARCHAR(12) COLLATE utf8mb4_unicode_ci)")
+		exec(t, "INSERT INTO regexp_unicode VALUES (1,'Abc abc','abc')")
+		for _, tc := range []struct{ name, subject, pattern string }{
+			{"column_pattern", "'Abc abc'", "p COLLATE utf8mb4_unicode_ci"},
+			{"both_explicit", "s COLLATE utf8mb4_unicode_ci", "p COLLATE utf8mb4_unicode_ci"},
+			{"literal_pattern", "s", "'abc' COLLATE utf8mb4_unicode_ci"},
+		} {
+			t.Run("regexp/"+tc.name, func(t *testing.T) {
+				var sub, rep string
+				q := fmt.Sprintf("SELECT REGEXP_SUBSTR(%s,%s,1,1,'u'), REGEXP_REPLACE(%s,%s,'X',1,0,'u') FROM regexp_unicode", tc.subject, tc.pattern, tc.subject, tc.pattern)
+				require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&sub, &rep), q)
+				require.Equal(t, "Abc", sub)
+				require.Equal(t, "X X", rep)
+			})
+		}
+		t.Run("regexp/explicit_conflict", func(t *testing.T) {
+			expectCode(t, "SELECT REGEXP_SUBSTR(s COLLATE utf8mb4_general_ci,p COLLATE utf8mb4_unicode_ci,1,1,'u') FROM regexp_unicode", 1267)
+			expectCode(t, "SELECT REGEXP_REPLACE(s COLLATE utf8mb4_general_ci,p COLLATE utf8mb4_unicode_ci,'X',1,0,'u') FROM regexp_unicode", 1267)
 		})
 	})
 }

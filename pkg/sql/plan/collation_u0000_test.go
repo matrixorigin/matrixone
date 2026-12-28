@@ -3778,32 +3778,47 @@ func TestCollationU0000R19CharUCAAndDerivedBinaryPagination(t *testing.T) {
 		}
 	})
 
-	// TEXT -> VARCHAR(65535) under unary UCA keys is narrowing and may throw 1406
-	// on long TEXT values, so it MUST retain the fail-closed correlated-set guard.
-	t.Run("R18_M1_text_uca_narrowing_guarded", func(t *testing.T) {
+	// Native TEXT UCA keys can be lifted for proven character sources.
+	// A binary source still requires validation and must fail closed.
+	t.Run("R18_M1_text_uca_native_and_binary_guarded", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			sql  string
+			name, sql, key string
 		}{
 			{
-				name: "text_uca0900_fail_closed",
+				name: "text_uca0900_native",
 				sql:  "SELECT o.id AS pk, o.txt AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+				key:  "_uca0900_ai_ci_key",
 			},
 			{
-				name: "text_unicode_ci_fail_closed",
+				name: "text_unicode_ci_native",
 				sql:  "SELECT o.id AS pk, o.txt AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_unicode_ci LIMIT 1",
-			},
-			{
-				name: "varbinary_uca0900_fail_closed",
-				sql:  "SELECT o.id AS pk, o.b AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1",
+				key:  "_unicode_ci_order_key",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := buildSingleStmt(mock, t, tc.sql)
-				require.Error(t, err, tc.sql)
-				require.Contains(t, err.Error(), "correlated set", tc.sql)
+				p, err := buildSingleStmt(mock, t, tc.sql)
+				require.NoError(t, err, tc.sql)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				drivingSort := findDrivingSortBelowScalarJoin(p.GetQuery())
+				require.NotNil(t, drivingSort, tc.sql)
+				found := false
+				for _, ob := range drivingSort.OrderBy {
+					fn := ob.GetExpr().GetF()
+					if fn != nil && fn.Func != nil && fn.Func.ObjName == tc.key {
+						require.Len(t, fn.Args, 1)
+						require.Equal(t, types.T_text, types.T(fn.Args[0].Typ.Id))
+						require.NotNil(t, fn.Args[0].GetCol())
+						found = true
+					}
+				}
+				require.True(t, found, tc.sql)
 			})
 		}
+		t.Run("varbinary_uca0900_fail_closed", func(t *testing.T) {
+			q := "SELECT o.id AS pk, o.b AS k, " + fallibleScalar + " AS s FROM r19_page_char o ORDER BY pk, k COLLATE utf8mb4_0900_ai_ci LIMIT 1"
+			_, err := buildSingleStmt(mock, t, q)
+			require.ErrorContains(t, err, "correlated set", q)
+		})
 	})
 
 	// R18-M2: A derived binary literal (0xff -> T_varchar with Literal.IsBin=true)
@@ -6451,7 +6466,7 @@ func TestR28UnifiedCollationInvariants(t *testing.T) {
 			}
 			if fn := cur.GetF(); fn != nil {
 				if fn.Func != nil && fn.Func.ObjName == "cast" && len(fn.Args) == 2 &&
-					types.T(cur.Typ.Id) == types.T_varchar &&
+					isCharacterPlanOID(types.T(cur.Typ.Id)) &&
 					fn.Args[1].Typ.EnumEncoding == uint32(types.CharsetUTF8) {
 					srcOID := types.T(fn.Args[0].Typ.Id)
 					if srcOID == types.T_blob || srcOID == types.T_varbinary || srcOID == types.T_binary ||
@@ -7334,7 +7349,7 @@ func TestR32ExplicitCollationConsumption(t *testing.T) {
 								(f.Args[0].GetLit() != nil && f.Args[0].GetLit().IsBin) {
 								validated = true
 								// Slot 13 is the lossless collation-validation CAST.
-								// Keep VARCHAR metadata so downstream overloads and keys do not narrow TEXT back to VARCHAR.
+								// The computed VARCHAR keeps its original unbounded-for-evaluation carrier.
 								_, slot := function.DecodeOverloadID(f.Func.Obj)
 								unbounded = unbounded || (slot == 13 && types.T(f.Args[1].Typ.Id) == types.T_varchar && f.Args[1].Typ.Width == types.MaxVarcharLen)
 							}
@@ -7347,6 +7362,136 @@ func TestR32ExplicitCollationConsumption(t *testing.T) {
 			if tc.unbounded {
 				require.True(t, unbounded, "validating cast must preserve unbounded computed text")
 			}
+		})
+	}
+}
+
+func TestR33LosslessCollation(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	for i, coll := range []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"} {
+		table := fmt.Sprintf("r33_lob%d", i)
+		ddl := fmt.Sprintf("CREATE TABLE %s (id INT PRIMARY KEY, a LONGTEXT COLLATE %s, b MEDIUMTEXT COLLATE %s, t LONGTEXT, x VARCHAR(12), k LONGBLOB)", table, coll, coll)
+		p, err := buildSingleStmt(mock, t, ddl)
+		require.NoError(t, err)
+		td := p.GetDdl().GetCreateTable().TableDef
+		td.Createsql = ddl
+		td.TblId = uint64(9330 + i)
+		mock.ctxt.objects[table] = &planpb.ObjectRef{Obj: int64(td.TblId), SchemaName: "tpch", ObjName: table}
+		mock.ctxt.tables[table] = td
+		for _, tc := range []struct{ name, query string }{
+			{"equal", "SELECT a = b FROM " + table},
+			{"compare", "SELECT a < b FROM " + table},
+			{"mixed", "SELECT a < x COLLATE " + coll + " FROM " + table},
+			{"between", "SELECT a BETWEEN b AND x COLLATE " + coll + " FROM " + table},
+			{"like", "SELECT a LIKE b FROM " + table},
+			{"group", "SELECT COUNT(*) FROM " + table + " GROUP BY a"},
+			{"distinct", "SELECT DISTINCT a FROM " + table},
+			{"order", "SELECT id FROM " + table + " ORDER BY a"},
+			{"in", "SELECT a IN (b, x COLLATE " + coll + ") FROM " + table},
+		} {
+			t.Run(coll+"/"+tc.name, func(t *testing.T) {
+				p, err := buildSingleStmt(mock, t, tc.query)
+				require.NoError(t, err)
+				assertNoPlannerOnlyCollationInPlan(t, p)
+				found := false
+				for _, n := range p.GetQuery().Nodes {
+					exprs := append([]*Expr(nil), n.ProjectList...)
+					exprs = append(exprs, n.GroupBy...)
+					exprs = append(exprs, n.FilterList...)
+					for _, ob := range n.OrderBy {
+						exprs = append(exprs, ob.Expr)
+					}
+					for _, e := range exprs {
+						require.NoError(t, visitPlanExprTree(e, func(e *Expr) error {
+							fn := e.GetF()
+							if fn == nil || fn.Func == nil {
+								return nil
+							}
+							if strings.HasPrefix(fn.Func.ObjName, "_uca0900_ai_ci_") || strings.HasPrefix(fn.Func.ObjName, "_unicode_ci_") {
+								for _, arg := range fn.Args {
+									found = found || types.T(arg.Typ.Id) == types.T_text
+									cast := arg.GetF()
+									if cast != nil && cast.Func.ObjName == "cast" {
+										require.False(t, types.T(cast.Args[0].Typ.Id) == types.T_text && types.T(arg.Typ.Id) == types.T_varchar, tc.query)
+									}
+								}
+							}
+							return nil
+						}))
+					}
+				}
+				require.True(t, found, "collation consumer must receive TEXT directly")
+			})
+		}
+		t.Run(coll+"/metadata", func(t *testing.T) {
+			q := "SELECT z.s, z.s COLLATE " + coll + " FROM (SELECT COALESCE(t,CONCAT(x,d.y)) AS s FROM " + table + " CROSS JOIN (SELECT 0x62 AS y) d) z"
+			p, err := buildSingleStmt(mock, t, q)
+			require.NoError(t, err)
+			root := p.GetQuery().Nodes[p.GetQuery().Steps[len(p.GetQuery().Steps)-1]]
+			require.Len(t, root.ProjectList, 2)
+			for _, e := range root.ProjectList {
+				require.Equal(t, int32(types.T_text), e.Typ.Id)
+				require.Zero(t, e.Typ.Width)
+			}
+		})
+		t.Run(coll+"/blob", func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, "SELECT k COLLATE "+coll+" FROM "+table)
+			require.NoError(t, err)
+			root := p.GetQuery().Nodes[p.GetQuery().Steps[len(p.GetQuery().Steps)-1]]
+			require.Equal(t, int32(types.T_text), root.ProjectList[0].Typ.Id)
+			require.Zero(t, root.ProjectList[0].Typ.Width)
+		})
+	}
+	for _, typ := range []types.Type{types.T_text.ToType(), types.New(types.T_char, 12, 0), types.New(types.T_varchar, 23, 0)} {
+		t.Run(typ.Oid.String()+"/validation_target", func(t *testing.T) {
+			expr := &Expr{Typ: makePlan2Type(&typ), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{}}}
+			out, err := validateBinaryTextExpr(t.Context(), expr, stringCollation{identity: unicodeCILiteralCollation})
+			require.NoError(t, err)
+			require.Equal(t, expr.Typ.Id, out.Typ.Id)
+			require.Equal(t, expr.Typ.Width, out.Typ.Width)
+			_, slot := function.DecodeOverloadID(out.GetF().Func.Obj)
+			require.EqualValues(t, function.CollationValidationCastOverload, slot)
+			require.Equal(t, out.Typ.Id, out.GetF().Args[1].Typ.Id)
+			require.Equal(t, out.Typ.Width, out.GetF().Args[1].Typ.Width)
+		})
+	}
+}
+
+func TestR33NativeCollationValidationConsumers(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	ddl := "CREATE TABLE r33_native (id INT PRIMARY KEY, t LONGTEXT, x VARCHAR(12))"
+	p, err := buildSingleStmt(mock, t, ddl)
+	require.NoError(t, err)
+	td := p.GetDdl().GetCreateTable().TableDef
+	td.Createsql = ddl
+	td.TblId = 9339
+	mock.ctxt.objects["r33_native"] = &planpb.ObjectRef{Obj: 9339, SchemaName: "tpch", ObjName: "r33_native"}
+	mock.ctxt.tables["r33_native"] = td
+	for _, tc := range []struct{ coll, key string }{
+		{"utf8mb4_general_ci", "_enum_general_ci_key"},
+		{"utf8mb4_bin", "_collation_utf8_bin_key"},
+	} {
+		t.Run(tc.coll, func(t *testing.T) {
+			q := "SELECT DISTINCT z.s COLLATE " + tc.coll + " FROM (SELECT COALESCE(t,CONCAT(x,d.y)) AS s FROM r33_native CROSS JOIN (SELECT 0x62 AS y) d) z"
+			p, err := buildSingleStmt(mock, t, q)
+			require.NoError(t, err, q)
+			found := false
+			for _, n := range p.GetQuery().Nodes {
+				exprs := append([]*Expr(nil), n.ProjectList...)
+				exprs = append(exprs, n.GroupBy...)
+				for _, e := range exprs {
+					require.NoError(t, visitPlanExprTree(e, func(e *Expr) error {
+						fn := e.GetF()
+						if fn != nil && fn.Func != nil && fn.Func.ObjName == tc.key {
+							require.Len(t, fn.Args, 1)
+							require.Equal(t, types.T_text, types.T(fn.Args[0].Typ.Id), q)
+							found = true
+						}
+						return nil
+					}))
+				}
+			}
+			require.True(t, found, q)
 		})
 	}
 }

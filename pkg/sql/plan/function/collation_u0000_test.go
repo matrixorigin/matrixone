@@ -17,9 +17,11 @@ package function
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -422,4 +424,84 @@ func TestUCA0900ASCSKeyCompareBetween(t *testing.T) {
 	require.NoError(t, btwFn([]*vector.Vector{v0, v1, v2, v3}, btwRes, proc, len(bVals), nil))
 	gotBtw := vector.MustFixedColWithTypeCheck[bool](btwRes.GetResultVector())
 	require.Equal(t, wantBtw, gotBtw[:len(wantBtw)])
+}
+
+func TestR33CollationValidationCast(t *testing.T) {
+	longASCII := strings.Repeat("a", 65535) + "b"
+	longUTF8 := strings.Repeat("é", 65536) + "界"
+	invalid := longASCII[:65535] + "\xff"
+	for _, tc := range []struct {
+		name           string
+		from, to       types.Type
+		values         []string
+		constant, null bool
+		selected       *FunctionSelectList
+		code           uint16
+	}{
+		{"text", types.T_text.ToType(), types.T_text.ToType(), []string{longASCII, longUTF8}, false, false, nil, 0},
+		{"varchar", types.New(types.T_varchar, 12, 0), types.New(types.T_varchar, 12, 0), []string{longASCII, longUTF8}, false, false, nil, 0},
+		{"char", types.T_char.ToType(), types.New(types.T_char, 12, 0), []string{longASCII, longUTF8}, false, false, nil, 0},
+		{"invalid_tail", types.T_blob.ToType(), types.T_text.ToType(), []string{invalid}, false, false, nil, moerr.ErrCannotConvertString},
+		{"const", types.T_blob.ToType(), types.T_text.ToType(), []string{longUTF8, longUTF8}, true, false, nil, 0},
+		{"const_invalid", types.T_text.ToType(), types.T_text.ToType(), []string{invalid, invalid}, true, false, nil, moerr.ErrCannotConvertString},
+		{"const_late_active", types.T_blob.ToType(), types.T_text.ToType(), []string{invalid, invalid}, true, false, &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}}, moerr.ErrCannotConvertString},
+		{"skipped_invalid", types.T_blob.ToType(), types.T_text.ToType(), []string{invalid, longUTF8}, false, false, &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}}, 0},
+		{"all_skipped", types.T_blob.ToType(), types.T_text.ToType(), []string{invalid, invalid}, true, false, &FunctionSelectList{AnyNull: true, AllNull: true, SelectList: []bool{false, false}}, 0},
+		{"const_null", types.T_blob.ToType(), types.T_text.ToType(), []string{"", ""}, true, true, nil, 0},
+		{"null", types.T_blob.ToType(), types.T_text.ToType(), []string{""}, false, true, nil, 0},
+		{"invalid_source", types.T_int64.ToType(), types.T_text.ToType(), nil, false, false, nil, moerr.ErrInternal},
+		{"invalid_target", types.T_blob.ToType(), types.T_blob.ToType(), nil, false, false, nil, moerr.ErrInternal},
+		{"invalid_charset", types.T_blob.ToType(), types.T_varchar.ToType(), nil, false, false, nil, moerr.ErrInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			tc.to.Charset = types.CharsetUTF8
+			if tc.name == "invalid_charset" {
+				tc.to.Charset = types.CharsetBinary
+			}
+			ov, err := GetFunctionById(t.Context(), encodeOverloadID(CAST, CollationValidationCastOverload))
+			require.NoError(t, err)
+			fn, _, _, _ := ov.GetExecuteMethod()
+			var from *vector.Vector
+			if tc.constant {
+				if tc.null {
+					from = vector.NewConstNull(tc.from, len(tc.values), proc.Mp())
+				} else {
+					from, err = vector.NewConstBytes(tc.from, []byte(tc.values[0]), len(tc.values), proc.Mp())
+					require.NoError(t, err)
+				}
+			} else {
+				from = vector.NewVec(tc.from)
+				for _, value := range tc.values {
+					require.NoError(t, vector.AppendBytes(from, []byte(value), tc.null, proc.Mp()))
+				}
+			}
+			defer from.Free(proc.Mp())
+			target := vector.NewVec(tc.to)
+			defer target.Free(proc.Mp())
+			res := vector.NewFunctionResultWrapper(tc.to, proc.Mp())
+			defer res.Free()
+			require.NoError(t, res.PreExtendAndReset(len(tc.values)))
+			err = fn([]*vector.Vector{from, target}, res, proc, len(tc.values), tc.selected)
+			if tc.code != 0 {
+				require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
+				if tc.code == moerr.ErrCannotConvertString {
+					require.Equal(t, uint16(3854), err.(*moerr.Error).MySQLCode())
+				}
+				return
+			}
+			require.NoError(t, err)
+			got := res.GetResultVector()
+			require.Equal(t, tc.to, *got.GetType())
+			for i, value := range tc.values {
+				if tc.selected != nil && tc.selected.Contains(uint64(i)) {
+					continue
+				}
+				require.Equal(t, tc.null, got.GetNulls().Contains(uint64(i)))
+				if !tc.null {
+					require.True(t, value == string(got.GetBytesAt(i)), "row %d: bytes changed", i)
+				}
+			}
+		})
+	}
 }

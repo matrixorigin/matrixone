@@ -1193,7 +1193,16 @@ func validateBinaryTextExpr(ctx context.Context, expr *Expr, domain stringCollat
 			return nil, err
 		}
 	}
-	target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
+	// Character values keep their visible type. Binary LOBs (and binary
+	// carriers with no bounded width) need a TEXT target to represent all bytes.
+	target := Type{Id: expr.Typ.Id, Width: expr.Typ.Width}
+	if !isCharacterPlanOID(oid) {
+		if oid == types.T_blob || target.Width <= 0 || target.Width > types.MaxVarcharLen {
+			target = Type{Id: int32(types.T_text)}
+		} else {
+			target.Id = int32(types.T_varchar)
+		}
+	}
 	castIdentity := domain.identity
 	if isUCAPlannerCollation(castIdentity) {
 		// Use released CharsetUTF8 on the runtime cast target so func_cast
@@ -1201,10 +1210,8 @@ func validateBinaryTextExpr(ctx context.Context, expr *Expr, domain stringCollat
 		castIdentity = uint32(types.CharsetUTF8)
 	}
 	(stringCollation{identity: castIdentity, rank: domain.rank}).apply(&target)
-	// A computed VARCHAR can contain more characters than its declared
-	// width. Retain its VARCHAR carrier for the existing string/key
-	// overloads, but use a lossless validation cast rather than a
-	// potentially truncating SQL width conversion.
+	// Collation validates the complete value, including computed strings
+	// that can exceed their declared width.
 	castExpr, err := appendCastBeforeExprWithOverload(ctx, source, target, function.CollationValidationCastOverload)
 	if err != nil {
 		return nil, err
@@ -1321,6 +1328,11 @@ func enumLikeWithCharset(ctx context.Context, args []*Expr, charset uint32) ([]*
 	if isEnumOrSetDisplayValueExpr(args[0]) || enumRuntimeParameter(args[0]) {
 		value = DeepCopyExpr(args[0])
 		value.Typ.Id = int32(types.T_varchar)
+		value.Typ.EnumEncoding = charset
+	} else if isUCAPlannerCollation(charset) && isCharacterPlanOID(types.T(args[0].Typ.Id)) {
+		// UCA LIKE reads complete character values with native overloads.
+		// Only its logical collation changes here.
+		value = DeepCopyExpr(args[0])
 		value.Typ.EnumEncoding = charset
 	} else {
 		target := plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen, EnumEncoding: charset}
@@ -1814,7 +1826,7 @@ func rewriteEnumTextComparison(ctx context.Context, name string, args []*Expr, b
 	return rewriteCollatedOperands(ctx, name, args, bindCtx, builder)
 }
 
-func regexpOperandWithCollation(ctx context.Context, args []*Expr, resolved stringCollation) ([]*Expr, error) {
+func regexpOperandWithCollation(ctx context.Context, args []*Expr, resolved stringCollation, bindCtx *BindContext) ([]*Expr, error) {
 	converted, err := enumLikeWithCharset(ctx, args, resolved.identity)
 	if err != nil {
 		return nil, err
@@ -1825,9 +1837,12 @@ func regexpOperandWithCollation(ctx context.Context, args []*Expr, resolved stri
 	}
 	if len(converted) >= 2 &&
 		(resolved.identity == types.EnumCollationGeneralCI || resolved.identity == types.EnumCollationUTF8Bin) &&
-		isUCAPlannerCollation(converted[1].Typ.EnumEncoding) {
+		(isUCAPlannerCollation(converted[1].Typ.EnumEncoding) || bindCtx.unicodeCIResult(converted[1])) {
 		pat := *converted[1]
 		pat.Typ.EnumEncoding = resolved.identity
+		if bindCtx != nil {
+			bindCtx.rememberUnicodeCI(&pat, false)
+		}
 		converted[1] = &pat
 	}
 	return converted, nil
@@ -1881,7 +1896,7 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Ex
 				selected.identity = types.EnumCollationUTF8Bin
 			}
 			var err error
-			converted, err = regexpOperandWithCollation(ctx, converted, selected)
+			converted, err = regexpOperandWithCollation(ctx, converted, selected, bindCtx)
 			if err != nil {
 				return nil, err
 			}
@@ -1906,7 +1921,7 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, name string, args []*Ex
 	default:
 		return args, nil
 	}
-	converted, err := regexpOperandWithCollation(ctx, operands, resolved)
+	converted, err := regexpOperandWithCollation(ctx, operands, resolved, bindCtx)
 	if err != nil {
 		return nil, err
 	}

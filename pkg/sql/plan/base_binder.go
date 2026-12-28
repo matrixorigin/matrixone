@@ -7692,8 +7692,7 @@ func applyExplicitCollation(ctx context.Context, builder *QueryBuilder, bc *Bind
 	}
 	// COLLATE itself is a text-domain consumer (including ORDER BY and
 	// DISTINCT keys). Resolve pending binary provenance of a composed text
-	// value before stamping rank 0, while retaining the established behavior
-	// of a value whose own domain is binary.
+	// value before stamping rank 0. A pure binary value is converted below.
 	if builder != nil && isCollatedTextIdentity(id) && (expr.GetCol() != nil || expr.GetCorr() != nil || expr.GetSub() != nil || expr.GetF() != nil) {
 		walk := &likeCollationWalk{ctx: ctx, builder: builder}
 		res := walk.resolveExpr(expr, bc)
@@ -7714,7 +7713,15 @@ func applyExplicitCollation(ctx context.Context, builder *QueryBuilder, bc *Bind
 		(expr.GetLit() != nil && expr.GetLit().IsBin) ||
 		oid == types.T_binary || oid == types.T_varbinary || oid == types.T_blob ||
 		(!oid.IsMySQLString() && oid != types.T_any && !isNullLiteralExpr(expr))
-	if needsCast {
+	if needsCast && isCollatedTextIdentity(id) &&
+		(oid == types.T_binary || oid == types.T_varbinary || oid == types.T_blob ||
+			(expr.GetLit() != nil && expr.GetLit().IsBin)) {
+		var err error
+		expr, err = validateBinaryTextExpr(ctx, expr, stringCollation{identity: id, rank: 0})
+		if err != nil {
+			return nil, err
+		}
+	} else if needsCast {
 		target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
 		castID := id
 		if isUCAPlannerCollation(castID) {
