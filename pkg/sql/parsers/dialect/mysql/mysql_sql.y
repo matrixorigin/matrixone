@@ -732,7 +732,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <pickKeys> pick_keys_clause
 %type <diffOutputOpt> diff_output_opt
 
-%type <select> select_stmt select_no_parens select_into_vars_stmt perform_select replace_table_source
+%type <select> select_stmt select_no_parens select_into_vars_stmt perform_select table_query_source
 %type <selectStatement> simple_select select_with_parens simple_select_clause table_query_subquery table_query_expr table_query_term table_query_primary values_query_subquery values_query_expr values_query_term values_query_primary
 %type <selectExprs> select_expression_list returning_clause_opt
 %type <selectExpr> select_expression
@@ -1175,6 +1175,10 @@ normal_stmt:
 |   do_stmt
 |   perform_stmt
 |   values_stmt
+|   table_query_source
+    {
+        $$ = $1
+    }
 |   select_stmt
     {
         $$ = $1
@@ -3534,6 +3538,11 @@ prepareable_stmt:
 |   update_stmt
 |   do_stmt
 |   perform_stmt
+|   values_stmt
+|   table_query_source
+    {
+        $$ = $1
+    }
 |   select_stmt
     {
         $$ = $1
@@ -6121,13 +6130,13 @@ replace_data:
             Rows: tree.NewSelect(vc, nil, nil),
         }
     }
-|   replace_table_source
+|   table_query_source
     {
         $$ = &tree.Replace{
             Rows: $1,
         }
     }
-|   '(' insert_column_list ')' replace_table_source
+|   '(' insert_column_list ')' table_query_source
     {
         $$ = &tree.Replace{
             Columns: $2,
@@ -6182,7 +6191,7 @@ replace_data:
 		}
 	}
 
-replace_table_source:
+table_query_source:
     TABLE table_name order_by_opt limit_opt
     {
         // MySQL treats TABLE as a query source, so ORDER BY and LIMIT belong to
@@ -7136,7 +7145,7 @@ simple_select:
     {
         $$ = &tree.UnionClause{Type: $2.Type, Left: $1, Right: $3, All: $2.All, Distinct: $2.Distinct}
     }
-// TABLE is a query term in MySQL. Keep it separate from replace_table_source,
+// TABLE is a query term in MySQL. Keep it separate from table_query_source,
 // and preserve top-level VALUES as the existing ValuesStatement AST.
 table_query_subquery:
     '(' table_query_expr order_by_opt limit_opt ')'

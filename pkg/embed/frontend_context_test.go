@@ -1654,3 +1654,170 @@ func TestPreparedSelectIntoUserVariableMySQLProtocol(t *testing.T) {
 		readAmount("22.50")
 	})
 }
+
+func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "create database row_query_24500")
+		require.NoError(t, err)
+		defer conn.ExecContext(ctx, "drop database row_query_24500")
+		for _, q := range []string{"use row_query_24500", "create table t(id int primary key,v varchar(8))", "insert into t values (1,'a'),(2,'b')"} {
+			_, err = conn.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		var id int
+		var v string
+		require.NoError(t, conn.QueryRowContext(ctx, "table t order by id desc limit 1").Scan(&id, &v))
+		require.Equal(t, 2, id)
+		require.Equal(t, "b", v)
+		require.NoError(t, conn.QueryRowContext(ctx, "select * from t where (id,v)=(select id,v from t order by id limit 1)").Scan(&id, &v))
+		require.Equal(t, 1, id)
+		require.Equal(t, "a", v)
+		for _, q := range []string{"values row(?,?)", "table t order by id limit 1"} {
+			func() {
+				stmt, err := conn.PrepareContext(ctx, q)
+				require.NoError(t, err, q)
+				defer stmt.Close()
+				var args []any
+				if strings.Contains(q, "?") {
+					args = []any{1, "a"}
+				}
+				require.NoError(t, stmt.QueryRowContext(ctx, args...).Scan(&id, &v))
+				require.Equal(t, 1, id)
+				require.Equal(t, "a", v)
+			}()
+		}
+		stmt, err := conn.PrepareContext(ctx, "select (1,'a')=(select id,v from t where id=?)")
+		require.NoError(t, err)
+		defer stmt.Close()
+		for _, key := range []int{1, 2, 3, 1} {
+			var got sql.NullBool
+			require.NoError(t, stmt.QueryRowContext(ctx, key).Scan(&got))
+			require.Equal(t, sql.NullBool{Bool: key == 1, Valid: key != 3}, got)
+		}
+		for _, tc := range []struct {
+			query string
+			want  sql.NullBool
+		}{
+			{"select (1,2)=(select 1,2)", sql.NullBool{Bool: true, Valid: true}},
+			{"select (1,2)=(select 1,3)", sql.NullBool{Valid: true}},
+			{"select (1,2)=(select 1,null)", sql.NullBool{}},
+			{"select (1,2)=(select 2,null)", sql.NullBool{Valid: true}},
+			{"select (1,2)=(select 1,2 limit 0)", sql.NullBool{}},
+			{"select (1,2)=(select 1,2 limit 1 offset 1)", sql.NullBool{}},
+		} {
+			var got sql.NullBool
+			require.NoError(t, conn.QueryRowContext(ctx, tc.query).Scan(&got), tc.query)
+			require.Equal(t, tc.want, got, tc.query)
+			func() {
+				prepared, err := conn.PrepareContext(ctx, tc.query)
+				require.NoError(t, err, tc.query)
+				defer prepared.Close()
+				require.NoError(t, prepared.QueryRowContext(ctx).Scan(&got), tc.query)
+				require.Equal(t, tc.want, got, tc.query)
+			}()
+		}
+		_, err = conn.ExecContext(ctx, "create table names_24500(id int primary key, ci varchar(15) collate utf8mb4_general_ci, u varchar(15) collate utf8mb4_unicode_ci, b varchar(15) collate utf8mb4_bin)")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "insert into names_24500 values(1,'Alice','Alice','Alice')")
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			col  string
+			want bool
+		}{{"ci", true}, {"u", true}, {"b", false}} {
+			q := fmt.Sprintf(`select (id,%[1]s)=(1,'alice'),
+ (id,%[1]s)=(select 1,'alice'),
+ (id,%[1]s)<(select 1,'alice'),
+ (id,%[1]s)=(select 1,'alice' order by 1 limit 1),
+ (id,%[1]s)=(select distinct 1,'alice'),
+ (id,%[1]s)=(select 1,'alice' collate utf8mb4_bin order by 1),
+ (id,%[1]s)=(select distinct 1,'alice' collate utf8mb4_general_ci),
+ (id,%[1]s)<(select id,'alice' from t where id=1 group by 1),
+ (id,%[1]s)<(select id,'alice' from t where id=1 group by 1,2),
+ (id,%[1]s)=(select id,'alice' collate utf8mb4_bin from t where id=1 group by 1,2),
+ (id,%[1]s)=(select id,'alice' collate utf8mb4_general_ci from t where id=1 group by 1,2) from names_24500`, tc.col)
+			check := func(row *sql.Row) {
+				t.Helper()
+				var direct, projected, less, ordered, distinct, explicitBin, explicitCI bool
+				var grouped, groupedLiteral, groupedBin, groupedCI bool
+				require.NoError(t, row.Scan(&direct, &projected, &less, &ordered, &distinct, &explicitBin, &explicitCI,
+					&grouped, &groupedLiteral, &groupedBin, &groupedCI), q)
+				require.Equal(t, less, grouped, q)
+				require.Equal(t, grouped, groupedLiteral, q)
+				require.False(t, groupedBin, q)
+				require.True(t, groupedCI, q)
+				require.Equal(t, tc.want, direct, q)
+				require.Equal(t, direct, projected, q)
+				require.Equal(t, !tc.want, less, q)
+				require.Equal(t, direct, ordered, q)
+				require.Equal(t, direct, distinct, q)
+				require.False(t, explicitBin, q)
+				require.True(t, explicitCI, q)
+			}
+			check(conn.QueryRowContext(ctx, q))
+			func() {
+				prepared, err := conn.PrepareContext(ctx, q)
+				require.NoError(t, err)
+				defer prepared.Close()
+				check(prepared.QueryRowContext(ctx))
+			}()
+		}
+		for _, source := range []string{
+			"select id,'alice' as a from t where id=1 group by id,a",
+			"select d.id,d.a from (select 1 id,'alice' a) d",
+			"with d as (select 1 id,'alice' a) select id,a from d",
+			"select 1,'alice' union select 1,'alice'",
+			"select 1,'alice' union all select 1,'alice' order by 1 limit 1",
+		} {
+			var ci, binary bool
+			q := fmt.Sprintf("select (id,ci)=(%[1]s), (id,b)=(%[1]s) from names_24500", source)
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&ci, &binary), q)
+			require.True(t, ci, q)
+			require.False(t, binary, q)
+		}
+		_, err = conn.ExecContext(ctx, "create sequence seq_24500 start with 1")
+		require.NoError(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select nextval('seq_24500')").Scan(&id))
+		require.Equal(t, 1, id)
+		const volatilePrefix = "select (nextval('seq_24500'),2)<(select 2,3)"
+		err = conn.QueryRowContext(ctx, volatilePrefix).Scan(&id)
+		require.ErrorContains(t, err, "volatile row comparison prefix")
+		unexpected, err := conn.PrepareContext(ctx, volatilePrefix)
+		if unexpected != nil {
+			defer unexpected.Close()
+		}
+		require.ErrorContains(t, err, "volatile row comparison prefix")
+		require.NoError(t, conn.QueryRowContext(ctx, "select currval('seq_24500')").Scan(&id))
+		require.Equal(t, 1, id)
+		for _, q := range []string{
+			"select (1,nextval('seq_24500'))<(select 1,9)",
+			"select (nextval('seq_24500'),2)=(select 3,2)",
+			"select (1,2)<(select 1,3)",
+		} {
+			var match bool
+			require.NoError(t, conn.QueryRowContext(ctx, q).Scan(&match), q)
+			require.True(t, match, q)
+		}
+		require.NoError(t, conn.QueryRowContext(ctx, "select currval('seq_24500')").Scan(&id))
+		require.Equal(t, 3, id)
+		for q, code := range map[string]uint16{
+			"select (1,'a')=(select id from t limit 1)": 1241,
+			"select (1,'a')=(select id,v from t)":       1242,
+		} {
+			err = conn.QueryRowContext(ctx, q).Scan(&id)
+			var me *mysql.MySQLError
+			require.ErrorAs(t, err, &me, q)
+			require.Equal(t, code, me.Number)
+			require.Equal(t, "21000", string(me.SQLState[:]))
+		}
+	})
+}
