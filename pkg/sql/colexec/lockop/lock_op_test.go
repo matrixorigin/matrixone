@@ -2489,6 +2489,9 @@ func TestSkipLockedLimitReturnsPendingRetry(t *testing.T) {
 		require.NoError(t, arg.Prepare(proc))
 		arg.ctr.hasNewVersionInRange = testFunc
 		arg.ctr.retryError = moerr.NewTxnNeedRetryNoCtx()
+		arg.GetChildren(0).(*colexec.MockOperator).WithEndOfDataCallback(func() {
+			t.Error("fetched beyond the accepted row budget during retry")
+		})
 		result, err := vm.Exec(arg, proc)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
 		require.Nil(t, result.Batch)
