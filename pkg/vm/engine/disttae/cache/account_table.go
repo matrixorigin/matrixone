@@ -32,7 +32,7 @@ import (
 
 // maxWholeAccountTables is the default number of tables up to which an account
 // is loaded as a whole.
-const maxWholeAccountTables = 4096
+const maxWholeAccountTables = 1024
 
 // MaxWholeAccountTables returns the number of tables up to which an account is
 // loaded as a whole.
