@@ -259,6 +259,72 @@ func TestUpdateStoredChangeWeightAllTypes(t *testing.T) {
 	}
 }
 
+func TestUpdateJSONStoredEquality(t *testing.T) {
+	builder := NewQueryBuilder(planpb.Query_UPDATE, NewMockCompilerContext(true), false, true)
+	typ := makeSimplePlan2Type(types.T_json)
+	table := &TableDef{Cols: []*ColDef{{Name: "j", Typ: typ}}}
+	weight, err := builder.updateChangeWeight(table, []*Expr{{Typ: typ}, {Typ: typ}}, 0,
+		func(int, string) (int32, int32, bool) { return 0, 1, true })
+	require.NoError(t, err)
+	sqlEqual, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "<=>", []*Expr{
+		GetColExpr(typ, 0, 0), GetColExpr(typ, 0, 1),
+	})
+	require.NoError(t, err)
+
+	// Empty input denotes SQL NULL. JSON null is a stored value.
+	cases := []struct {
+		old, next string
+		changed   uint64
+		equal     bool
+	}{
+		{"1", "1.0", 1, true},
+		{"1.0", "1", 1, true},
+		{`{"a":[1]}`, `{"a":[1.0]}`, 1, true},
+		{`[{"a":1.0}]`, `[{"a":1}]`, 1, true},
+		{`{"a":1.0,"b":2}`, `{ "b":2, "a":1.00 }`, 0, true},
+		{"1", "2", 1, false},
+		{"null", "null", 0, true},
+		{"null", "", 1, false},
+		{"", "null", 1, false},
+		{"", "", 0, true},
+	}
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	input := batch.NewWithSize(2)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	for i := range input.Vecs {
+		input.Vecs[i] = vector.NewVec(types.T_json.ToType())
+	}
+	for _, tc := range cases {
+		for col, doc := range []string{tc.old, tc.next} {
+			var raw []byte
+			if doc != "" {
+				value, err := types.ParseStringToByteJson(doc)
+				require.NoError(t, err)
+				raw, err = types.EncodeJson(value)
+				require.NoError(t, err)
+			}
+			require.NoError(t, vector.AppendBytes(input.Vecs[col], raw, doc == "", proc.Mp()))
+		}
+	}
+	input.SetRowCount(len(cases))
+	eval := func(expr *Expr) *vector.Vector {
+		exec, err := colexec.NewExpressionExecutor(proc, expr)
+		require.NoError(t, err)
+		t.Cleanup(exec.Free)
+		out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+		require.NoError(t, err)
+		require.False(t, out.GetNulls().Any())
+		return out
+	}
+	changes := vector.MustFixedColWithTypeCheck[uint64](eval(weight))
+	equalities := vector.MustFixedColWithTypeCheck[bool](eval(sqlEqual))
+	for i, tc := range cases {
+		require.Equal(t, tc.changed, changes[i], "stored change for %q -> %q", tc.old, tc.next)
+		require.Equal(t, tc.equal, equalities[i], "SQL equality for %q -> %q", tc.old, tc.next)
+	}
+}
+
 func TestUpdateChangeCountFloatSignedZero(t *testing.T) {
 	builder := NewQueryBuilder(planpb.Query_UPDATE, NewMockCompilerContext(true), false, true)
 	evalFloat32 := func(t *testing.T) {
@@ -368,7 +434,7 @@ func TestUpdateChangeCountReadsAssignedColumn(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	scanReads := func(c CompilerContext, col string) bool {
 		stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL,
-			"update nation set n_comment='X' where n_nationkey=1", 1)
+			"update nation set n_comment='1' where n_nationkey=1", 1)
 		require.NoError(t, err)
 		defer stmt.Free()
 		p, err := BuildPlan(c, stmt, false)
@@ -384,6 +450,13 @@ func TestUpdateChangeCountReadsAssignedColumn(t *testing.T) {
 			}
 		}
 		return false
+	}
+	require.False(t, scanReads(ctx, "n_comment"))
+	require.True(t, scanReads(clientUpdateContext{ctx}, "n_comment"))
+	for _, col := range ctx.tables["nation"].Cols {
+		if col.Name == "n_comment" {
+			col.Typ = makeSimplePlan2Type(types.T_json)
+		}
 	}
 	require.False(t, scanReads(ctx, "n_comment"))
 	require.True(t, scanReads(clientUpdateContext{ctx}, "n_comment"))

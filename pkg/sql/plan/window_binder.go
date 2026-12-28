@@ -612,7 +612,6 @@ func cloneBindContextForWindowValidation(ctx *BindContext) *BindContext {
 	cloned.results = append([]*plan.Expr(nil), ctx.results...)
 	cloned.windows = append([]*plan.Expr(nil), ctx.windows...)
 	cloned.times = append([]*plan.Expr(nil), ctx.times...)
-	cloned.timeAsts = append([]tree.Expr(nil), ctx.timeAsts...)
 	cloned.views = append([]string(nil), ctx.views...)
 	cloned.viewChain = append([]string(nil), ctx.viewChain...)
 	return &cloned
