@@ -101,7 +101,7 @@ func TestJSONSearchPrefixUsesExpressionAccount(t *testing.T) {
 	input := batch.NewWithSize(5)
 	defer input.Clean(proc.Mp())
 	input.SetRowCount(1)
-	var args []*plan.Expr
+	args := make([]*plan.Expr, 0, 5)
 	for i, value := range []string{"{}", "one", "invalid JSON", "!", "$" + strings.Repeat(".a", 65536)} {
 		input.Vecs[i] = testutil.MakeVarcharVector([]string{value}, nil, proc.Mp())
 		args = append(args, &plan.Expr{Typ: types.T_varchar.ToType().PlanType(), Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: int32(i)}}})

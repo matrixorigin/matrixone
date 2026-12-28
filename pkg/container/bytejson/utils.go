@@ -121,7 +121,7 @@ func isIdentifier(s string) bool {
 }
 
 func ParseJsonPath(path string) (Path, error) {
-	return parseJsonPath(nil, path, false)
+	return parseJsonPath(defaultParseContext, path, false)
 }
 
 // SearchPathCapacity bounds parser storage before the first allocation.

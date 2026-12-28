@@ -582,12 +582,13 @@ func TestJSONSearchFilterAccountAndReuse(t *testing.T) {
 	}()
 	run := func(paths ...FunctionTestInput) error {
 		t.Helper()
-		args := []FunctionTestInput{
+		args := make([]FunctionTestInput, 0, 4+len(paths))
+		args = append(args,
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{"{}"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"one"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"x"}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"!"}, nil),
-		}
+		)
 		fc := NewFunctionTestCase(proc, append(args, paths...), NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), JSONSearch)
 		defer fc.Free()
 		require.NoError(t, out.PreExtendAndReset(1))
@@ -627,7 +628,7 @@ func TestJSONSearchCanceledNullBatch(t *testing.T) {
 	cancel()
 	proc.Ctx = ctx
 	for _, nullArg := range []int{0, 1, 2, 4} {
-		var args []FunctionTestInput
+		args := make([]FunctionTestInput, 0, 5)
 		for i, value := range []string{"{}", "one", "x", "!", "$.a"} {
 			args = append(args, NewFunctionTestInput(types.T_varchar.ToType(), []string{value, value}, []bool{i == nullArg, i == nullArg}))
 		}
