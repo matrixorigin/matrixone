@@ -16,6 +16,7 @@ package hnsw
 
 import (
 	"bytes"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
@@ -24,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
 	usearch "github.com/unum-cloud/usearch/golang"
@@ -89,9 +91,10 @@ func TestIntegerCosineTopK(t *testing.T) {
 	})
 }
 
-// Moving one unit between the last two coordinates changes the dot product
-// by exactly one, even at the first dimension that can exceed float32 precision.
-func checkIntegerIPSearch[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe, high T) {
+// Make key 4 the nearest, followed by 3, 2 and 1. For IP, moving one
+// unit between the last two coordinates changes the dot product by one.
+// For L2, vary the final delta against a shared high squared distance.
+func checkIntegerShards[T int8 | uint8](t *testing.T, typ types.T, n int, base, probe, high T, m usearch.Metric) {
 	t.Helper()
 	mp := mpool.MustNewZero()
 	proc := sqlexec.NewSqlProcess(testutil.NewProcessWithOwnedMPool(t, "", mp))
@@ -99,7 +102,7 @@ func checkIntegerIPSearch[T int8 | uint8](t *testing.T, typ types.T, n int, base
 	var err error
 	cfg.Usearch.Quantization, err = QuantizationToUsearch(int32(typ))
 	require.NoError(t, err)
-	cfg.Usearch.Metric = usearch.InnerProduct
+	cfg.Usearch.Metric = m
 	search := NewHnswSearch[T](cfg, vectorindex.IndexTableConfig{ThreadsSearch: 1})
 	defer search.Destroy()
 	q := make([]T, n)
@@ -107,8 +110,10 @@ func checkIntegerIPSearch[T int8 | uint8](t *testing.T, typ types.T, n int, base
 	for i := range q {
 		q[i], row[i] = probe, base
 	}
-	q[n-2], q[n-1] = high, high-1
-	var dots [5]int64
+	if m == usearch.InnerProduct {
+		q[n-2], q[n-1] = high, high-1
+	}
+	var scores [5]float64
 	// Each shard's local best must survive LIMIT 1. The global best is
 	// in the second shard and has the largest key, to challenge key ties.
 	for _, ids := range [][]int64{{1, 3}, {2, 4}} {
@@ -117,21 +122,45 @@ func checkIntegerIPSearch[T int8 | uint8](t *testing.T, typ types.T, n int, base
 		search.Indexes = append(search.Indexes, idx)
 		idx.Bounds = BaseBounds(int32(typ))
 		for _, id := range ids {
-			row[n-2], row[n-1] = high-4+T(id), high-T(id)
-			for i, x := range row {
-				dots[id] += int64(x) * int64(q[i])
+			if m == usearch.InnerProduct {
+				row[n-2], row[n-1] = high-4+T(id), high-T(id)
+				for i, x := range row {
+					scores[id] -= float64(int64(x) * int64(q[i]))
+				}
+			} else {
+				delta, tail := int64(base)-int64(probe), 4-id
+				if n == 259 {
+					// 258 full deltas leave 766 to reach 2^24.
+					tail += 28
+				}
+				row[n-1] = T(int64(probe) + tail)
+				scores[id] = float64(int64(n-1)*delta*delta + tail*tail)
 			}
 			require.NoError(t, idx.Add(id, row))
 		}
 	}
 	check := func(rt vectorindex.RuntimeConfig, want ...int64) {
 		t.Helper()
-		keys, scores, err := search.Search(proc, q, rt)
-		require.NoError(t, err)
-		require.Equal(t, want, keys)
-		require.Len(t, scores, len(want))
-		for i, id := range want {
-			require.Equal(t, -float64(dots[id]), scores[i])
+		checkScores := func(name string) {
+			t.Helper()
+			rt.OrigFuncName = name
+			keys, got, err := search.Search(proc, q, rt)
+			require.NoError(t, err)
+			require.Equal(t, want, keys)
+			require.Len(t, got, len(want))
+			for i, id := range want {
+				expected := scores[id]
+				if name == metric.DistFn_L2Distance {
+					expected = math.Sqrt(expected)
+				}
+				require.Equal(t, expected, got[i], "%s id %d", name, id)
+			}
+		}
+		if m == usearch.InnerProduct {
+			checkScores(metric.DistFn_InnerProduct)
+		} else {
+			checkScores(metric.DistFn_L2sqDistance)
+			checkScores(metric.DistFn_L2Distance)
 		}
 	}
 	check(vectorindex.RuntimeConfig{Limit: 1}, 4)
@@ -158,15 +187,21 @@ func checkIntegerIPSearch[T int8 | uint8](t *testing.T, typ types.T, n int, base
 }
 
 func TestIntegerInnerProductSearch(t *testing.T) {
-	t.Run("first wide uint8", func(t *testing.T) { checkIntegerIPSearch[uint8](t, types.T_array_uint8, 259, 255, 255, 255) })
-	t.Run("first wide int8", func(t *testing.T) { checkIntegerIPSearch[int8](t, types.T_array_int8, 1025, -128, -128, 127) })
+	t.Run("first wide uint8", func(t *testing.T) {
+		checkIntegerShards[uint8](t, types.T_array_uint8, 259, 255, 255, 255, usearch.InnerProduct)
+	})
+	t.Run("first wide int8", func(t *testing.T) {
+		checkIntegerShards[int8](t, types.T_array_int8, 1025, -128, -128, 127, usearch.InnerProduct)
+	})
 	t.Run("negative int8", func(t *testing.T) {
-		checkIntegerIPSearch[int8](t, types.T_array_int8, types.MaxArrayDimension, -128, 127, 127)
+		checkIntegerShards[int8](t, types.T_array_int8, types.MaxArrayDimension, -128, 127, 127, usearch.InnerProduct)
 	})
 	// At the low end of the U8 dot range, neighboring keys sit just below INT32_MAX.
-	t.Run("small uint8 dots", func(t *testing.T) { checkIntegerIPSearch[uint8](t, types.T_array_uint8, 259, 0, 0, 4) })
+	t.Run("small uint8 dots", func(t *testing.T) {
+		checkIntegerShards[uint8](t, types.T_array_uint8, 259, 0, 0, 4, usearch.InnerProduct)
+	})
 	t.Run("maximum uint8 dots", func(t *testing.T) {
-		checkIntegerIPSearch[uint8](t, types.T_array_uint8, types.MaxArrayDimension, 255, 255, 255)
+		checkIntegerShards[uint8](t, types.T_array_uint8, types.MaxArrayDimension, 255, 255, 255, usearch.InnerProduct)
 	})
 }
 
@@ -174,12 +209,56 @@ func TestIntegerIPDistanceWidth(t *testing.T) {
 	cfg := usearch.DefaultConfig(0)
 	cfg.Metric = usearch.InnerProduct
 	cfg.Quantization = usearch.U8
-	require.False(t, needsWideIPOutput(make([]uint8, 258), cfg))
-	require.True(t, needsWideIPOutput(make([]uint8, 259), cfg))
-	require.False(t, needsWideIPOutput(make([]float32, 2048), cfg))
+	u := BaseBounds(int32(types.T_array_uint8))
+	require.Equal(t, byteScores, searchPrecision(make([]uint8, 258), cfg, u))
+	require.Equal(t, wideByteScores, searchPrecision(make([]uint8, 259), cfg, u))
+	require.Equal(t, floatScores, searchPrecision(make([]float32, 2048), cfg, u))
 	cfg.Quantization = usearch.I8
-	require.False(t, needsWideIPOutput(make([]int8, 1024), cfg))
-	require.True(t, needsWideIPOutput(make([]int8, 1025), cfg))
+	s := BaseBounds(int32(types.T_array_int8))
+	require.Equal(t, byteScores, searchPrecision(make([]int8, 1024), cfg, s))
+	require.Equal(t, wideByteScores, searchPrecision(make([]int8, 1025), cfg, s))
+}
+
+func TestIntegerL2DistanceWidth(t *testing.T) {
+	cfg := usearch.DefaultConfig(0)
 	cfg.Metric = usearch.L2sq
-	require.False(t, needsWideIPOutput(make([]int8, 2048), cfg))
+	cfg.Quantization = usearch.I8
+	s := BaseBounds(int32(types.T_array_int8))
+	require.Equal(t, byteScores, searchPrecision(make([]int8, 258), cfg, s))
+	require.Equal(t, wideByteScores, searchPrecision(make([]int8, 259), cfg, s))
+	require.Equal(t, floatScores, searchPrecision(make([]float32, 8192), cfg, s))
+	require.Equal(t, floatScores, searchPrecision(make([]int8, 8192), cfg, QuantizeBounds{Min: -1, Max: 1, Set: true}))
+	cfg.Quantization = usearch.U8
+	u := BaseBounds(int32(types.T_array_uint8))
+	require.Equal(t, byteScores, searchPrecision(make([]uint8, 258), cfg, u))
+	require.Equal(t, wideByteScores, searchPrecision(make([]uint8, 259), cfg, u))
+	require.Equal(t, floatScores, searchPrecision(make([]int8, 259), cfg, u))
+	cfg.Metric = usearch.Cosine
+	require.Equal(t, floatScores, searchPrecision(make([]uint8, 8192), cfg, u))
+}
+
+func TestIntegerL2Shards(t *testing.T) {
+	// A zero distance maps to -INT32_MAX, whose negation both heaps can hold.
+	t.Run("zero and small squares", func(t *testing.T) {
+		checkIntegerShards[int8](t, types.T_array_int8, 8192, -128, -128, 0, usearch.L2sq)
+	})
+	t.Run("first wide uint8", func(t *testing.T) {
+		checkIntegerShards[uint8](t, types.T_array_uint8, 259, 255, 0, 0, usearch.L2sq)
+	})
+	t.Run("first wide int8", func(t *testing.T) {
+		checkIntegerShards[int8](t, types.T_array_int8, 259, 127, -128, 0, usearch.L2sq)
+	})
+	// A two-dimensional square fits in float32 but its square root may not.
+	t.Run("short", func(t *testing.T) {
+		checkIntegerShards[uint8](t, types.T_array_uint8, 2, 255, 0, 0, usearch.L2sq)
+	})
+	t.Run("unsigned", func(t *testing.T) {
+		checkIntegerShards[uint8](t, types.T_array_uint8, 8192, 255, 0, 0, usearch.L2sq)
+	})
+	t.Run("signed", func(t *testing.T) {
+		checkIntegerShards[int8](t, types.T_array_int8, 8192, 127, -128, 0, usearch.L2sq)
+	})
+	t.Run("maximum dimension", func(t *testing.T) {
+		checkIntegerShards[int8](t, types.T_array_int8, types.MaxArrayDimension, 127, -128, 0, usearch.L2sq)
+	})
 }
