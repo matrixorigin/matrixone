@@ -89,10 +89,9 @@ func (p *PartitionBinder) BindDefaultFunc(_ *tree.UnresolvedName, _ int32) (*pla
 	return nil, moerr.NewInvalidInput(p.GetContext(), "partition expression cannot contain DEFAULT function")
 }
 
-// Subpartition keys and partition keys without generated predicates still
-// appear in the stored CREATE TABLE text. Bind them before allowing that text
-// to reach the catalog.
-func (p *PartitionBinder) validateUnexpandedPartitionKey(ctx context.Context, part *tree.PartitionBy) error {
+// Unexpanded keys survive in the stored SQL. Inspect their syntax without
+// binding otherwise unevaluated expressions or changing their diagnostics.
+func rejectJSONSearchPartitionKey(ctx context.Context, part *tree.PartitionBy) error {
 	if part == nil {
 		return nil
 	}
@@ -108,16 +107,21 @@ func (p *PartitionBinder) validateUnexpandedPartitionKey(ctx context.Context, pa
 	if source == nil {
 		return nil
 	}
-	key, err := p.BindExpr(source, 0, false)
-	if err != nil {
-		return err
-	}
-	return rejectJSONSearchInPersistedExpr(ctx, key)
+	var err error
+	walkGroupingSetOrderByExpr(source, func(expr tree.Expr) bool {
+		if call, ok := expr.(*tree.FuncExpr); ok && call.FuncName != nil && isJSONSearchName(call.FuncName.Compare()) {
+			err = moerr.NewNotSupported(ctx, "JSON_SEARCH is not supported in non-view persisted expressions")
+		}
+		return err == nil
+	})
+	return err
 }
 
 func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.PartitionOption) (*plan.Partition, error) {
-	if err := p.validateUnexpandedPartitionKey(ctx, option.SubPartBy); err != nil {
-		return nil, err
+	for _, part := range []*tree.PartitionBy{option.PartBy, option.SubPartBy} {
+		if err := rejectJSONSearchPartitionKey(ctx, part); err != nil {
+			return nil, err
+		}
 	}
 	var defs []*plan.PartitionDef
 	switch method := option.PartBy.PType.(type) {
@@ -190,16 +194,6 @@ func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.P
 				return nil, err
 			}
 			defs[i] = &plan.PartitionDef{Def: expr}
-		}
-	}
-	if len(defs) == 0 {
-		if err := p.validateUnexpandedPartitionKey(ctx, option.PartBy); err != nil {
-			return nil, err
-		}
-	}
-	for _, def := range defs {
-		if err := rejectJSONSearchInPersistedExpr(ctx, def.Def); err != nil {
-			return nil, err
 		}
 	}
 	return &plan.Partition{PartitionDefs: defs}, nil

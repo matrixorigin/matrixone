@@ -532,7 +532,7 @@ func normalizeJSONSearchCollation(ctx context.Context, args []*Expr) ([]*Expr, e
 }
 
 func normalizeExpressionCollations(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {
-	if strings.EqualFold(name, "json_search") && len(args) >= 3 {
+	if len(args) >= 3 && isJSONSearchName(name) {
 		return normalizeJSONSearchCollation(ctx, args)
 	}
 	// Tuple IN resolves each position independently in handleTupleIn.

@@ -11499,6 +11499,10 @@ func isXMLXPathConstant(expr *Expr) bool {
 	return true
 }
 
+func isJSONSearchName(name string) bool {
+	return len(name) == len("json_search") && (name == "json_search" || strings.ToLower(name) == "json_search")
+}
+
 // validateJSONSearchEscape enforces the binder-owned constant escape contract.
 // The folded value also supplies the mode-dependent empty-escape diagnostic
 // before runtime document NULL can suppress it.
@@ -11508,7 +11512,7 @@ func validateJSONSearchEscape(
 	name string,
 	args []*Expr,
 ) error {
-	if !strings.EqualFold(name, "json_search") || len(args) < 4 || args[3] == nil {
+	if len(args) < 4 || args[3] == nil || !isJSONSearchName(name) {
 		return nil
 	}
 	escape := args[3]

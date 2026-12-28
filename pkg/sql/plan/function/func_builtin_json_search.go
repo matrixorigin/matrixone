@@ -244,10 +244,10 @@ func jsonSearchModeReader(input *vector.Vector, proc *process.Process) func(int)
 		if !utf8.ValidString(text) {
 			return false, false, moerr.NewInvalidArg(proc.Ctx, "json_search", "one_or_all must be one or all")
 		}
-		switch {
-		case strings.EqualFold(text, "one"):
+		switch strings.ToLower(text) {
+		case "one":
 			return true, false, nil
-		case strings.EqualFold(text, "all"):
+		case "all":
 			return false, false, nil
 		default:
 			return false, false, moerr.NewWrongArguments(proc.Ctx, "json_search")
@@ -491,7 +491,7 @@ func JSONSearch(
 					releasePattern = nil
 				}
 				// The shared tokenizer retains token and literal weight slices.
-				undo, err := reserve(128 * uint64(len(term)))
+				undo, err := reserve(128 * uint64(max(1, len(term))))
 				if err != nil {
 					return nil, err
 				}
@@ -504,7 +504,7 @@ func JSONSearch(
 			return func(value []byte) (bool, error) {
 				if reserve != nil {
 					// Per-character weight slices are scoped to one leaf.
-					undo, err := reserve(64 * uint64(len(value)))
+					undo, err := reserve(64 * uint64(max(1, len(value))))
 					if err != nil {
 						return false, err
 					}
