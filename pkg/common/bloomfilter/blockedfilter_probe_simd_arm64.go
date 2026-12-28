@@ -18,6 +18,8 @@ package bloomfilter
 
 import "simd/archsimd"
 
+const blockedFilterMinRunBatch = 16
+
 // blockedFilterAdd sets a key's eight bits as two NEON vectors. Besides the
 // fewer instructions, two vector read-modify-writes per block let the core
 // overlap the cache misses of successive keys, which eight scalar ones do not

@@ -18,6 +18,8 @@ package bloomfilter
 
 import "simd/archsimd"
 
+const blockedFilterMinRunBatch = 16
+
 var blockedFilterAVX2 = archsimd.X86.AVX2()
 
 // blockedFilterAdd sets a key's eight bits as one AVX2 vector, when the CPU

@@ -210,6 +210,7 @@ func TestBlockedFilterShrinkEqualsDirectBuild(t *testing.T) {
 
 func TestBlockedFilterVectorForms(t *testing.T) {
 	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	typ := types.T_int64.ToType()
 	f := newTestBlockedFilter(t, 1<<20)
 
@@ -236,6 +237,19 @@ func TestBlockedFilterVectorForms(t *testing.T) {
 	require.Equal(t, []uint8{0, 0, 0, 9}, result)
 
 	require.False(t, f.TestFixedVectorInto(present, make([]uint8, 2)), "a short result is refused")
+
+	// Even across the scratch boundary a constant has just one physical key.
+	for _, n := range []int{7, 8, 9, 15, 16, 17, 63, 64, 65} {
+		present.SetLength(n)
+		null.SetLength(n)
+		result = make([]uint8, n+1)
+		result[n] = 9
+		require.True(t, f.TestFixedVectorInto(present, result))
+		require.Equal(t, slices.Repeat([]uint8{1}, n), result[:n])
+		require.True(t, f.TestFixedVectorInto(null, result))
+		require.Equal(t, make([]uint8, n), result[:n])
+		require.Equal(t, uint8(9), result[n])
+	}
 
 	empty := vector.NewVec(typ, mp)
 	t.Cleanup(func() { empty.Free(mp) })
@@ -341,7 +355,7 @@ func TestBlockedFilterProbeMatchesScalar(t *testing.T) {
 // Compare with the scalar loop around the run expansion and chunk
 // boundaries, including a large filter and the limits of each key width.
 func TestBlockedFilterTestKeysMatchesScalar(t *testing.T) {
-	lengths := []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257, 1023, 1024, 1025, 8191, 8192, 8193}
+	lengths := []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 20, 31, 32, 33, 63, 64, 65, 255, 256, 257, 1023, 1024, 1025, 8191, 8192, 8193}
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
 	require.Len(t, newTestBlockedFilter(t, 1).blocks, 1)
@@ -386,6 +400,15 @@ func TestBlockedFilterProbeChangingRuns(t *testing.T) {
 		}
 	}
 
+	// Cross run 255 inside a SIMD group and keep enough repeats for
+	// the final, short chunk to use the same scratch as the first.
+	for i := range keys {
+		keys[i] = int64((i + 1) / 3)
+	}
+	for _, tail := range []int{1, 7, 8, 9, 15, 16, 17, 20, 63, 64, 65} {
+		checkProbeMatchesScalar(t, f.blocks, keys[:blockedFilterProbeChunk+tail])
+	}
+
 	// A small set of non-adjacent keys can stay hot in a large filter.
 	for i := range keys {
 		keys[i] = int64(i % 128)
@@ -411,13 +434,15 @@ func TestBlockedFilterRunExpansion(t *testing.T) {
 		}
 		want := make([]uint8, len(keys))
 		blockedFilterTestKeysScalar(f.blocks, keys, want)
-		for tail := range 16 {
-			n := len(keys) - tail
-			got := make([]uint8, n+1)
-			got[n] = 9
-			blockedFilterTest(f.blocks, keys[:n], got[:n])
-			require.Equal(t, want[:n], got[:n])
-			require.Equal(t, uint8(9), got[n])
+		for _, size := range []int{blockedFilterShortProbe, blockedFilterProbeChunk} {
+			for tail := range 16 {
+				n := size - tail
+				got := make([]uint8, n+1)
+				got[n] = 9
+				blockedFilterTest(f.blocks, keys[:n], got[:n])
+				require.Equal(t, want[:n], got[:n])
+				require.Equal(t, uint8(9), got[n])
+			}
 		}
 	}
 }
@@ -432,7 +457,7 @@ func checkTestKeysMatchesScalar[T blockedFilterInt](t *testing.T, mp *mpool.MPoo
 			mixed[i] = all[i]
 		}
 	}
-	for _, keys := range [][]T{mixed, all} {
+	for _, keys := range [][]T{mixed, all, make([]T, n)} {
 		want, got := make([]uint8, n), make([]uint8, n)
 		unset := func() []uint8 { // every answer must be written
 			for i := range got {
@@ -480,17 +505,18 @@ func checkProbeMatchesScalar[T blockedFilterInt](t *testing.T, blocks [][8]uint3
 }
 
 // A filtered batch can contain a single run of equal keys without being
-// a constant vector. Measure both sides of the first expansion group.
+// a constant vector. Cover the direct probe and both scratch sizes.
 func BenchmarkBlockedFilterShortRun(b *testing.B) {
 	var blocks [1][8]uint32
-	var keys [16]int64
+	const short = blockedFilterShortProbe
+	var keys [short + 1]int64
 	for i := range keys {
 		keys[i] = -73
 	}
 	blockedFilterAdd(blocks[:], keys[:1], nil)
-	for _, n := range []int{1, 4, 15, 16} {
+	for _, n := range []int{1, 4, 7, 8, 9, 15, 16, 17, 20, short - 1, short, short + 1} {
 		b.Run(fmt.Sprintf("rows=%d", n), func(b *testing.B) {
-			var result [16]uint8
+			var result [len(keys)]uint8
 			for b.Loop() {
 				blockedFilterTest(blocks[:], keys[:n], result[:n])
 			}

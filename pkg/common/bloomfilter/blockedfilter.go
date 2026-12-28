@@ -416,9 +416,12 @@ func blockedFilterAddScalar[T blockedFilterInt](blocks [][8]uint32, keys []T, nu
 	}
 }
 
-// blockedFilterProbeChunk is how many rows a probe deduplicates at a
-// time, in scratch on the stack.
-const blockedFilterProbeChunk = 1024
+// For short batches, clearing a full chunk of stack scratch (11 KiB
+// for int64) can cost more than the probe itself.
+const (
+	blockedFilterShortProbe = 64
+	blockedFilterProbeChunk = 1024
+)
 
 // blockedFilterTest writes each key's membership to result in passes over
 // chunks of rows: a branchless pass keeps one copy of each run of equal keys
@@ -434,40 +437,54 @@ const blockedFilterProbeChunk = 1024
 // After an edit, check with go tool objdump that the first pass's loop still
 // starts at a multiple of 8 bytes: Apple cores run it 12 to 18% slower if not.
 func blockedFilterTest[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
-	// Below one 16-row expansion group, probe directly to avoid
-	// initializing the chunk scratch. A constant has one physical key.
-	if len(keys) < 16 {
+	// Probe tiny batches directly, including a constant's one physical
+	// key. With small scratch, runs pay off earlier for scalar probes
+	// than for SIMD on ARM64.
+	if len(keys) < blockedFilterMinRunBatch {
 		blockedFilterTestKeys(blocks, keys, result)
 		return
 	}
-	var distinct [blockedFilterProbeChunk]T
-	var run [blockedFilterProbeChunk]uint16
-	var found [blockedFilterProbeChunk]uint8
+
+	var distinct []T
+	var run []uint16
+	var found []uint8
+	if len(keys) <= blockedFilterShortProbe {
+		var d [blockedFilterShortProbe]T
+		var r [blockedFilterShortProbe]uint16
+		var f [blockedFilterShortProbe]uint8
+		distinct, run, found = d[:], r[:], f[:]
+	} else {
+		var d [blockedFilterProbeChunk]T
+		var r [blockedFilterProbeChunk]uint16
+		var f [blockedFilterProbeChunk]uint8
+		distinct, run, found = d[:], r[:], f[:]
+	}
 	result = result[:len(keys)]
 	for len(keys) > 0 {
-		chunk := keys[:min(len(keys), blockedFilterProbeChunk)]
+		chunk := keys[:min(len(keys), len(run))]
+		run = run[:len(chunk)]
 		// Run numbers start at zero. Compare four adjacent pairs at a
 		// time so their loads and comparisons can overlap.
 		r, prev := 0, chunk[0]
 		i := 0
 		for ; i <= len(chunk)-4; i += 4 {
 			a, b, c, d := chunk[i], chunk[i+1], chunk[i+2], chunk[i+3]
-			r0 := blockedFilterRecordRun(&distinct, r, prev, a)
-			r1 := blockedFilterRecordRun(&distinct, r0, a, b)
-			r2 := blockedFilterRecordRun(&distinct, r1, b, c)
-			r = blockedFilterRecordRun(&distinct, r2, c, d)
+			r0 := blockedFilterRecordRun(distinct, r, prev, a)
+			r1 := blockedFilterRecordRun(distinct, r0, a, b)
+			r2 := blockedFilterRecordRun(distinct, r1, b, c)
+			r = blockedFilterRecordRun(distinct, r2, c, d)
 			run[i], run[i+1], run[i+2], run[i+3] = uint16(r0), uint16(r1), uint16(r2), uint16(r)
 			prev = d
 		}
 		for ; i < len(chunk); i++ {
 			k := chunk[i]
-			r = blockedFilterRecordRun(&distinct, r, prev, k)
+			r = blockedFilterRecordRun(distinct, r, prev, k)
 			run[i] = uint16(r)
 			prev = k
 		}
 		n := r + 1
 		blockedFilterTestKeys(blocks, distinct[:n], found[:n])
-		blockedFilterExpandRuns(run[:len(chunk)], found[:], result[:len(chunk)])
+		blockedFilterExpandRuns(run, found, result[:len(chunk)])
 		keys, result = keys[len(chunk):], result[len(chunk):]
 		if n*2 > len(chunk) {
 			blockedFilterTestKeys(blocks, keys, result)
@@ -478,12 +495,11 @@ func blockedFilterTest[T blockedFilterInt](blocks [][8]uint32, keys []T, result 
 
 // Repeated stores to the same run always write the same key. The index
 // advances at most once per row, so it never exceeds the current row.
-// The power-of-two chunk mask only removes a bounds check.
-func blockedFilterRecordRun[T blockedFilterInt](distinct *[blockedFilterProbeChunk]T, r int, prev, k T) int {
+func blockedFilterRecordRun[T blockedFilterInt](distinct []T, r int, prev, k T) int {
 	if k != prev {
 		r++
 	}
-	distinct[r&(blockedFilterProbeChunk-1)] = k
+	distinct[r] = k
 	return r
 }
 

@@ -16,6 +16,8 @@
 
 package bloomfilter
 
+const blockedFilterMinRunBatch = 8
+
 func blockedFilterAdd[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []uint64) {
 	blockedFilterAddScalar(blocks, keys, nulls)
 }
