@@ -2828,6 +2828,43 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 		}
 	}
 
+	// A row subquery is scalar: retain the single-row check, unlike IN/ANY.
+	if tuple, ok := leftAst.(*tree.Tuple); ok && len(tuple.Exprs) > 1 {
+		if sub, ok := rightAst.(*tree.Subquery); ok && !sub.Exists {
+			switch op {
+			case "=", "<>", "<", "<=", ">", ">=":
+				left, err := b.impl.BindExpr(astExpr.Left, depth, false)
+				if err != nil {
+					return nil, err
+				}
+				right, err := b.bindQuantifiedRight(astExpr.Right, depth)
+				if err != nil {
+					return nil, err
+				}
+				ref := right.GetSub()
+				if ref == nil || left.GetList() == nil || int(ref.RowSize) != len(left.GetList().List) {
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(tuple.Exprs))
+				}
+				_, ctx := b.subqueryNodeAndContext(right)
+				if ctx == nil || ctx.isCorrelated {
+					return nil, moerr.NewNYI(b.GetContext(), "correlated row subquery comparison")
+				}
+				// Ordered comparisons expand each non-final component into
+				// both an ordering and an equality test. The right operands
+				// are projected columns, but the left expressions would run twice.
+				if op != "=" && op != "<>" {
+					items := left.GetList().List
+					for _, item := range items[:len(items)-1] {
+						if scalarResultMayChangeWhenRepeated(item) {
+							return nil, moerr.NewNotSupported(b.GetContext(), "volatile row comparison prefix")
+						}
+					}
+				}
+				return b.bindQuantifiedComparison(left, right, plan.SubqueryRef_SCALAR, op)
+			}
+		}
+	}
+
 	args := []tree.Expr{astExpr.Left, astExpr.Right}
 	if (op == "like" || op == "ilike") && astExpr.Escape != nil {
 		args = append(args, astExpr.Escape)
@@ -2893,7 +2930,7 @@ func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.Subqu
 
 	sub.Typ = kind
 	sub.Child = left
-	if kind == plan.SubqueryRef_ANY || kind == plan.SubqueryRef_ALL {
+	if kind == plan.SubqueryRef_ANY || kind == plan.SubqueryRef_ALL || kind == plan.SubqueryRef_SCALAR {
 		sub.Op = op
 	}
 	right.Typ = plan.Type{
@@ -4024,6 +4061,14 @@ func (b *baseBinder) bindFuncWithArgs(
 
 	// rewrite some ast Exprs before binding
 	switch name {
+	case "regexp_instr":
+		// MySQL checks a literal return option before NULL propagation. Keep
+		// the unsigned magnitude until validation so a large literal cannot wrap.
+		if len(astArgs) == 5 || len(astArgs) == 6 {
+			if n, negative, ok := integerLiteralMagnitude(astArgs[4]); ok && (n.B0_63 > 1 || (negative && n.B0_63 != 0)) {
+				return nil, moerr.NewWrongArguments(b.GetContext(), name)
+			}
+		}
 	case "nullif":
 		// rewrite 'nullif(expr1, expr2)' to 'case when expr1=expr2 then null else expr1'
 		if len(astArgs) != 2 {
@@ -4221,6 +4266,13 @@ func (b *baseBinder) bindFuncWithArgs(
 	if allUntypedNull {
 		typ := types.T_text.ToType()
 		args[valueIndexes[0]].Typ = makePlan2Type(&typ)
+	}
+	// Check converted constants before a NULL subject can skip the matcher.
+	// Reuse the integer conversion for signed, decimal and quoted constants.
+	if name == "regexp_instr" && (len(args) == 5 || len(args) == 6) {
+		if option, null, ok := resolveDecimalRoundingDigits(b.GetContext(), args[4], b.builder); ok && !null && option != 0 && option != 1 {
+			return nil, moerr.NewWrongArguments(b.GetContext(), name)
+		}
 	}
 	b.bindEnumVariableTypes(args)
 	var err error
