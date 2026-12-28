@@ -175,8 +175,8 @@ func benchPairRound(b *testing.B, path string, workers int, prior, input []*batc
 			prepare()
 			add(prior)
 			if settled {
-				// Two full duplicate batches settle the numbering.
-				add(prior[len(prior)-2:])
+				// Replay full batches to settle the numbering. The tail can be short.
+				add(prior[:(defaultSplitRows+colexec.DefaultBatchSize-1)/colexec.DefaultBatchSize])
 				if path == "matrix" {
 					k := arg.ctr.keys.(*bitMatrix)
 					require.Nil(b, k.packed)
