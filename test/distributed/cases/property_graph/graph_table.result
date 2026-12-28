@@ -88,6 +88,32 @@ select * from graph_table(org_graph match (a where a.id <= 2) columns (
 ➤ hi[-5,64,0]  ¦  n[-5,64,0]  𝄀
 1  ¦  2  𝄀
 2  ¦  3
+select a.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2)
+columns ((select a.id from (select a.id) a) as n)) g) as total
+from employee a where a.id <= 2 order by a.id;
+➤ id[-5,64,0]  ¦  total[3,38,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  3
+select a.id, (select sum(id) from employee where id <= 2) as total
+from employee a where a.id <= 2 order by a.id;
+➤ id[-5,64,0]  ¦  total[3,38,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  3
+select * from graph_table(org_graph match (a)
+where exists (select 1 from (select a.id as x) a where a.x = 2) columns (a.id)) order by id;
+➤ id[-5,64,0]  𝄀
+2
+select id from employee where id = 2 order by id;
+➤ id[-5,64,0]  𝄀
+2
+select distinct src from graph_table(org_graph match any shortest (a where exists (
+select 1 from (select a.id + 1) a natural join (select 2 as `a.id + 1`) d
+))->*(b) columns (a.id as src)) g order by src;
+➤ src[-5,64,0]  𝄀
+1
+select id as src from employee where id + 1 = 2 order by src;
+➤ src[-5,64,0]  𝄀
+1
 select * from graph_table(org_graph match (a where a.id <= 2) columns (
 (select a.id order by id) as sorted_id,
 (select a.id group by a.id having id = 2) as matching_id)) order by sorted_id;

@@ -46,6 +46,22 @@ select * from graph_table(org_graph match (a where a.id <= 2) columns (
     (select a.id union all select 0 order by id desc limit 1) as hi,
     (select f.`a.id + 1` from (select a.id + 1) f) as n)) order by hi;
 
+-- #36432: the derived table alias takes effect after its defining query.
+select a.id, (select sum(n) from graph_table(org_graph match (a where a.id <= 2)
+    columns ((select a.id from (select a.id) a) as n)) g) as total
+    from employee a where a.id <= 2 order by a.id;
+select a.id, (select sum(id) from employee where id <= 2) as total
+    from employee a where a.id <= 2 order by a.id;
+select * from graph_table(org_graph match (a)
+    where exists (select 1 from (select a.id as x) a where a.x = 2) columns (a.id)) order by id;
+select id from employee where id = 2 order by id;
+
+-- The start vertex scan must preserve the implicit join key.
+select distinct src from graph_table(org_graph match any shortest (a where exists (
+    select 1 from (select a.id + 1) a natural join (select 2 as `a.id + 1`) d
+))->*(b) columns (a.id as src)) g order by src;
+select id as src from employee where id + 1 = 2 order by src;
+
 -- ORDER BY and HAVING see the same direct column with or without an explicit alias.
 select * from graph_table(org_graph match (a where a.id <= 2) columns (
     (select a.id order by id) as sorted_id,

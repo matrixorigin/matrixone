@@ -112,6 +112,32 @@ func TestGraphTableSubqueries(t *testing.T) {
 	}
 }
 
+// A non-lateral derived table reads the enclosing scope, including when
+// its own name or a sibling's name matches a graph variable.
+func TestGraphDerivedTableScope(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	registerGraph(t, compiler, "create property graph g vertex tables (pgq_employee as v key (id) label person properties (id, name))")
+	for _, sub := range []string{
+		"select a.id from (select a.id) a",
+		"select a.x from (select a.id as x) a join (select a.id as y) b on a.x = b.y",
+		"select b.x from (select a.id as x) b, (select 1 as y) a where b.x = a.y",
+		"select b.x from (select 1 as y) a, (select a.id as x) b where b.x = a.y",
+		"select a.x from (select b.y as x from (select a.id as y) b) a",
+		"select (select a.x from (select a.k as x) a) from (select 1 as k) a",
+		"with a as (select 1 as k) select a.x from (select a.id as x) a",
+		"select a.x from (select a.k as x from (select 1 as k) a) a",
+		"select 1 from pgq_employee a cross join (generate_series(1, a.id) s)",
+		"select 1 from pgq_employee a cross apply generate_series(1, a.id) s",
+		"select 1 from (select a.id + 1) a join (select 2 as `a.id + 1`) d using (`a.id + 1`)",
+	} {
+		for _, prepare := range []bool{false, true} {
+			sql := "select * from graph_table(g match (a) where exists (" + sub + ") columns (a.id))"
+			_, err := BuildPlan(compiler, parseGraphStatement(t, compiler, sql), prepare, nil)
+			require.NoError(t, err, sub)
+		}
+	}
+}
+
 func TestGraphTableWindowFunctions(t *testing.T) {
 	compiler := newGraphTestCompiler(t, graphPersonDDL, graphCompanyDDL, graphOwnsDDL, graphHoldsDDL)
 	registerGraph(t, compiler, graphOwnershipDecl)
@@ -284,4 +310,23 @@ func TestGraphExprRewriterHidesOnlyVariables(t *testing.T) {
 	probe := graphExprRewriter{variables: r.variables, aliases: map[string]bool{}}
 	probe.hide(map[string]bool{}, "T1")
 	require.Equal(t, map[string]bool{"t1": true}, probe.aliases)
+}
+
+// A start column's original spelling is an implicit heading. An explicit
+// alias would let the next SELECT item read it as an unqualified column.
+func TestGraphShortestImplicitStartColumn(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	registerGraph(t, compiler, "create property graph g vertex tables (pgq_employee as v key (id) label person properties (id))")
+	for _, first := range []string{"a.id", "a.`ID`"} {
+		for _, prepare := range []bool{false, true} {
+			build := func(second string) error {
+				sql := "select * from graph_table(g match any shortest (a where exists " +
+					"(select 1 from (select " + first + ", " + second + " as x) d))->*(b) columns (a.id as src))"
+				_, err := BuildPlan(compiler, parseGraphStatement(t, compiler, sql), prepare, nil)
+				return err
+			}
+			require.ErrorContains(t, build("id"), "column id does not exist", first)
+			require.NoError(t, build("a.id"), first)
+		}
+	}
 }
