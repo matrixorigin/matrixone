@@ -41,7 +41,7 @@ type statementCSVRecovery struct {
 	firstArchivedID string
 }
 
-var errArchivedStatementRow = errors.New("statement CSV record archived")
+var errArchivedStatementRow = moerr.NewInternalErrorNoCtx("statement CSV record archived")
 
 func isStatementDiagnostic(name string) bool {
 	return name == "exec_plan" || name == "statement" || name == "error"
@@ -78,7 +78,7 @@ func (s *ContentReader) recoverStatementRecord(start int64) ([]string, error) {
 	end := input.offset - int64(buf.Buffered())
 	if scanErr != nil {
 		raw.Close()
-		return nil, fmt.Errorf("statement CSV at byte %d: %w", start, scanErr)
+		return nil, errors.Join(moerr.NewInternalErrorf(s.ctx, "reading statement CSV at byte %d", start), scanErr)
 	}
 	if end <= start {
 		raw.Close()
@@ -153,7 +153,7 @@ func (src *statementCSVRecovery) archive(ctx context.Context, path string, offse
 		return err
 	}
 	if !bytes.Equal(a.Sum(nil), b.Sum(nil)) {
-		return fmt.Errorf("statement CSV archive differs from source at byte %d: %s", offset, path)
+		return moerr.NewInternalErrorf(ctx, "statement CSV archive differs from source at byte %d: %s", offset, path)
 	}
 	return nil
 }

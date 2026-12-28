@@ -443,7 +443,7 @@ type ContentReader struct {
 	statement   *statementCSVRecovery
 }
 
-var errCSVReadBudget = errors.New("ETL CSV record exceeds the input byte limit")
+var errCSVReadBudget = moerr.NewInvalidInputNoCtx("ETL CSV record exceeds the input byte limit")
 
 type recordInput struct {
 	ctx       context.Context
@@ -557,7 +557,7 @@ func (s *ContentReader) readLine() ([]string, error) {
 		if s.statement != nil {
 			return s.recoverStatementRecord(start)
 		}
-		return nil, moerr.NewInvalidInput(s.ctx, errCSVReadBudget.Error())
+		return nil, errCSVReadBudget
 	}
 	if s.statement != nil && len(row) == len(s.statement.columns) {
 		archived := false
