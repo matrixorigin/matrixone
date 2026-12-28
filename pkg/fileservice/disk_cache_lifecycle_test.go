@@ -194,6 +194,66 @@ func TestDiskCacheIOEntryWaitIsBoundedDuringAsyncFinalize(t *testing.T) {
 	require.Equal(t, []byte("x"), vector.Entries[0].Data)
 }
 
+func TestDiskCacheReadSharesDownloadWaitAcrossEntries(t *testing.T) {
+	cache := newLifecycleTestDiskCache(t)
+	temp := filepath.Join(t.TempDir(), "partial")
+	require.NoError(t, os.WriteFile(temp, []byte("abc"), 0600))
+	path := cache.pathForFile("obj")
+	synctest.Test(t, func(t *testing.T) {
+		release := cache.startUpdate(path)
+		defer release()
+		download := cache.startDownload(path, temp)
+		require.NotNil(t, download)
+		defer cache.finishDownload(path, download)
+		download.advance(3)
+
+		// A distant range declines immediately. Two nearby misses share one
+		// wait, and a subsequent hit must still read the staged prefix.
+		v := &IOVector{FilePath: "obj", Entries: []IOEntry{
+			{Offset: 100 << 20, Size: 1},
+			{Offset: 10, Size: 1},
+			{Offset: 20, Size: 1},
+			{Offset: 1, Size: 2},
+		}}
+		defer v.Release()
+		budget := cache.downloads.rangeCost.cost(1) + cache.downloadMaxExtraWait
+		start := time.Now()
+		require.NoError(t, cache.Read(t.Context(), v))
+		require.Equal(t, budget, time.Since(start))
+		require.True(t, v.downloadDeclined)
+		for i := range 3 {
+			require.False(t, v.Entries[i].done)
+		}
+		require.True(t, v.Entries[3].done)
+		require.Equal(t, []byte("bc"), v.Entries[3].Data)
+
+		// A separate read has its own budget and can join the same download.
+		next := &IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: 10, Size: 1}}}
+		defer next.Release()
+		start = time.Now()
+		require.NoError(t, cache.Read(t.Context(), next))
+		require.Equal(t, budget, time.Since(start))
+	})
+}
+
+func TestDownloadReadWaitResetsForNewDownload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var waits downloadReadWait
+		first := &objectDownload{changed: make(chan struct{})}
+		start := time.Now()
+		require.False(t, waits.waitFor(t.Context(), first, 5, time.Second))
+		require.Equal(t, time.Second, time.Since(start))
+
+		// A larger estimate extends the budget only by the difference.
+		require.False(t, waits.waitFor(t.Context(), first, 9, 3*time.Second))
+		require.Equal(t, 3*time.Second, time.Since(start))
+
+		replacement := &objectDownload{changed: make(chan struct{})}
+		require.False(t, waits.waitFor(t.Context(), replacement, 2, time.Second))
+		require.Equal(t, 4*time.Second, time.Since(start))
+	})
+}
+
 func TestDiskCacheReadSharesWaitBudgetAcrossEntries(t *testing.T) {
 	originalShortWait := shortIOWaitDuration
 	shortIOWaitDuration = 20 * time.Millisecond
