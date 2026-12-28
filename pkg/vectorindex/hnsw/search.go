@@ -243,11 +243,8 @@ func (s *HnswSearch[T]) searchOnce(
 		reskeys[i] = sr.Id
 		switch {
 		case floatIP:
-			// Native floating search ranks by -dot, without a cancellation-prone offset.
-			resdistances[i] = sr.Distance
-			if cfg.Quantization != usearch.F64 {
-				resdistances[i] = metric.RoundDistanceToElemDomain(sr.Distance)
-			}
+			// Keep -dot wide through the global top-k, then match scalar inner_product.
+			resdistances[i] = metric.RoundDistanceToElemDomain(sr.Distance)
 		case wideL2 && origMetric == metric.Metric_L2sqDistance:
 			resdistances[i] = sr.Distance
 		case wideIP:

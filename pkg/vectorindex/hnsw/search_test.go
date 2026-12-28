@@ -963,13 +963,21 @@ func TestHnswSearchWideRanking(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{2}, keys)
 	rt.OrigFuncName = metric.DistFn_InnerProduct
-	for _, x := range []float64{1e-7, 1e-6, 1e-5, math.SmallestNonzeroFloat64} {
-		ip := scoreTestSearch(t, usearch.F64, usearch.InnerProduct, [][]float64{{0, 0}, {x, 0}})
-		for _, config := range []vectorindex.RuntimeConfig{rt, {Limit: 1, OrigFuncName: rt.OrigFuncName}} {
-			keys, scores, err := ip.Search(proc, []float64{1, 0}, config)
-			require.NoError(t, err)
-			require.Equal(t, []int64{2}, keys)
-			require.Equal(t, []float64{-x}, scores)
+	for _, x := range []float64{1.00000001, 1e-7, 1e-6, 1e-5, 1e-50, math.SmallestNonzeroFloat64} {
+		// Rank before rounding, even when both SQL scores become zero.
+		single := scoreTestSearch(t, usearch.F64, usearch.InnerProduct, [][]float64{{0, 0}, {x, 0}})
+		sharded := scoreTestSearch(t, usearch.F64, usearch.InnerProduct, [][]float64{{0, 0}}, [][]float64{{x, 0}})
+		for _, ip := range []*HnswSearch[float64]{single, sharded} {
+			for _, config := range []vectorindex.RuntimeConfig{
+				rt,
+				{Limit: 1, OrigFuncName: rt.OrigFuncName},
+				{Limit: 1, ResultLimit: 1, Membership: f, MembershipCount: 2, Iterative: true, OrigFuncName: rt.OrigFuncName},
+			} {
+				keys, scores, err := ip.Search(proc, []float64{1, 0}, config)
+				require.NoError(t, err)
+				require.Equal(t, []int64{2}, keys)
+				require.Equal(t, []float64{float64(float32(-x))}, scores)
+			}
 		}
 	}
 }

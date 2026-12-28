@@ -211,7 +211,8 @@ returned score.
 Notes:
 
 - **Precision.** HNSW ranks floating inner products directly by `-dot` and keeps float64 squared L2
-  for float64 indexes during traversal and shard merging. Other HNSW metrics and CAGRA
+  for float64 indexes during traversal and shard merging. After the merge, floating inner
+  products are rounded to float32 to match scalar `inner_product`. Other HNSW metrics and CAGRA
   can return a float32 score rather than recomputing the
   scalar function. It agrees with the scalar function in the float32 domain but not always
   bitwise: in one test HNSW returned `1.940000057220459` where `l2_distance_sq` returns

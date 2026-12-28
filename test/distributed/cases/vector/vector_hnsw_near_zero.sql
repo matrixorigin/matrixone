@@ -13,6 +13,15 @@ select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with
 select id from (select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=auto') a where d < 0;
 select id from (select id, inner_product(v,'[1,0]') as d from ip order by d limit 3 by rank with option 'mode=force') a where d < 0;
 
+-- Float64 ranking must expose the same rounded scores as scalar inner_product.
+create table ip64(id bigint primary key, v vecf64(2));
+insert into ip64 values (1,'[1.00000001,0]'),(2,'[1e-50,0]'),(3,'[0,0]');
+create index i_ip64 using hnsw on ip64(v) op_type 'vector_ip_ops' quantization 'float64';
+select id from (select id, inner_product(v,'[1,0]') as d from ip64 order by d limit 1 by rank with option 'mode=auto') a where d < -1;
+select id from (select id, inner_product(v,'[1,0]') as d from ip64 order by d limit 1 by rank with option 'mode=force') a where d < -1;
+select id from (select id, inner_product(v,'[1,0]') as d from ip64 order by d limit 3 by rank with option 'mode=auto') a where d < 0;
+select id from (select id, inner_product(v,'[1,0]') as d from ip64 order by d limit 3 by rank with option 'mode=force') a where d < 0;
+
 -- Native integer dot products must keep exact zeros through ranking and outer filters.
 create table intip(id bigint primary key, v vecint8(3));
 insert into intip values (1,'[1,0,0]'),(2,'[-1,0,0]'),(3,'[3,11,-14]');
