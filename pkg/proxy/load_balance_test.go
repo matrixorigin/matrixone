@@ -140,19 +140,32 @@ func TestLoadAwareLowRateRecovery(t *testing.T) {
 				require.Zero(t, p.active[source])
 				require.Empty(t, history)
 				require.Len(t, q, 8)
-				for len(q) > 0 {
-					req := <-q
+				cancelMove := func(req transferRequest) {
+					t.Helper()
 					require.False(t, req.move.active)
 					require.Equal(t, source, req.move.source)
 					require.Contains(t, ids, req.move.target)
 					require.NotEqual(t, source, req.move.target)
 					require.True(t, req.tunnel.validMove(req.move))
-					// A new completion after sampling cancels the queued move.
-					req.tunnel.completed.Add(1)
 					ctx := context.WithValue(t.Context(), moveKey{}, req.move)
 					require.NoError(t, req.tunnel.transfer(ctx, req.typ))
 					require.False(t, req.tunnel.mu.inTransfer)
 					require.False(t, req.tunnel.hasTransferIntent())
+				}
+				// Cancel one move immediately and keep the others queued
+				// across a sample that clears the intervening completions.
+				for _, s := range p.sessions {
+					s.t.completed.Add(1)
+				}
+				cancelMove(<-q)
+				next := m.loadSessions(m.rebalanceCutoff())
+				require.Len(t, next, len(p.sessions))
+				for _, s := range next {
+					require.Equal(t, uint64(1), s.requests)
+					require.Zero(t, s.t.completed.Load())
+				}
+				for len(q) > 0 {
+					cancelMove(<-q)
 				}
 			})
 		}

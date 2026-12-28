@@ -50,7 +50,7 @@ func withLoadBalancing(resources *resourceClient, health *cnHealthChecker) rebal
 type moveKey struct{}
 type loadMove struct {
 	hash                 LabelHash
-	sequence             uint64
+	sequence, sample     uint64
 	active               bool
 	cooldown             time.Time
 	pool, source, target string
@@ -85,11 +85,11 @@ func (r *router) routeMove(plan *loadMove, c clientInfo, cns []*CNServer, ids []
 }
 
 type loadSession struct {
-	t                  *tunnel
-	hash               LabelHash
-	label              labelInfo
-	username, source   string
-	sequence, requests uint64
+	t                          *tunnel
+	hash                       LabelHash
+	label                      labelInfo
+	username, source           string
+	sequence, sample, requests uint64
 }
 
 // Use the same registration boundary as the ordinary per-label pass.
@@ -104,7 +104,10 @@ func (m *connManager) loadSessions(cutoff uint64) []loadSession {
 				if reg.sequence == 0 || reg.sequence > cutoff || reg.origin != routeOriginBuiltin || t.connCacheEnabled || t.rebalancePolicy != RebalancePolicyActive {
 					continue
 				}
-				sessions = append(sessions, loadSession{t, h, ci.label, reg.username, source, reg.sequence, t.completed.Swap(0)})
+				// Invalidate queued count moves before clearing the evidence
+				// of completions since their sample.
+				sample := t.loadSample.Add(1)
+				sessions = append(sessions, loadSession{t, h, ci.label, reg.username, source, reg.sequence, sample, t.completed.Swap(0)})
 			}
 		}
 	}
@@ -304,7 +307,7 @@ func (r *rebalancer) moveDestination(p *poolLoad, limits map[LabelHash]int, hot 
 }
 
 func (r *rebalancer) scheduleMove(s loadSession, id, target string, now time.Time, active bool) bool {
-	plan := &loadMove{hash: s.hash, sequence: s.sequence, active: active, pool: id, source: s.source, target: target, until: now.Add(r.interval), cooldown: now.Add(2 * r.interval)}
+	plan := &loadMove{hash: s.hash, sequence: s.sequence, sample: s.sample, active: active, pool: id, source: s.source, target: target, until: now.Add(r.interval), cooldown: now.Add(2 * r.interval)}
 	return r.tunnelDeliver.deliver(transferRequest{tunnel: s.t, source: s.source, sequence: s.sequence, typ: transferByRebalance, move: plan})
 }
 
