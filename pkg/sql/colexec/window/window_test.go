@@ -4934,6 +4934,22 @@ func TestSearchLeftRightDateTimeIntervals(t *testing.T) {
 		require.NotNil(t, vec)
 		defer vec.Free(mp)
 		assertIntervalSearches(t, vec, intervalExpr(1, types.Day), 0, 3, 1, 3)
+		assertIntervalSearches(t, vec, intervalExpr(1, types.Hour), 1, 3, 1, 3)
+		assertIntervalSearches(t, vec, intervalExpr(25, types.Hour), 0, 3, 0, 3)
+	})
+
+	t.Run("date descending", func(t *testing.T) {
+		vec := testutil.NewDateVector(0, types.T_date.ToType(), mp, false, nil,
+			[]string{"2024-01-04", "2024-01-02", "2024-01-02", "2024-01-01"})
+		require.NotNil(t, vec)
+		defer vec.Free(mp)
+		// A microsecond after midnight sorts before both January 2 peers.
+		right, err := searchRight(0, vec.Length(), 1, vec, intervalExpr(1, types.MicroSecond), true, true)
+		require.NoError(t, err)
+		require.Equal(t, 1, right)
+		right, err = searchRight(0, vec.Length(), 1, vec, intervalExpr(24, types.Hour), false, true)
+		require.NoError(t, err)
+		require.Equal(t, 4, right)
 	})
 
 	t.Run("datetime", func(t *testing.T) {
@@ -4950,6 +4966,24 @@ func TestSearchLeftRightDateTimeIntervals(t *testing.T) {
 		require.NotNil(t, vec)
 		defer vec.Free(mp)
 		assertIntervalSearches(t, vec, intervalExpr(2, types.Hour), 0, 3, 1, 4)
+	})
+
+	t.Run("time fixed durations", func(t *testing.T) {
+		vec := testutil.NewTimeVector(0, types.T_time.ToType(), mp, false, nil,
+			[]string{"00:00:00", "24:00:00", "48:00:00", "48:00:00.000001", "192:00:00"})
+		require.NotNil(t, vec)
+		defer vec.Free(mp)
+		assertIntervalSearches(t, vec, intervalExpr(24, types.Hour), 0, 2, 1, 3)
+		assertIntervalSearches(t, vec, intervalExpr(1, types.Day), 0, 2, 1, 3)
+		assertIntervalSearches(t, vec, intervalExpr(1, types.Week), 0, 4, 0, 5)
+	})
+
+	t.Run("time calendar unit", func(t *testing.T) {
+		vec := testutil.NewTimeVector(0, types.T_time.ToType(), mp, false, nil, []string{"12:00:00"})
+		require.NotNil(t, vec)
+		defer vec.Free(mp)
+		_, err := searchLeft(0, vec.Length(), 0, vec, intervalExpr(1, types.Month), false, false)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg))
 	})
 
 	t.Run("timestamp", func(t *testing.T) {
