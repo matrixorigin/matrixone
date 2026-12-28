@@ -214,3 +214,23 @@ func TestDecimalInRangeAlignsEveryOperand(t *testing.T) {
 		}
 	}
 }
+
+func TestDecimalComparisonBeyondCommonScale(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	// Multiplying by 10^29 would overflow a signed 128-bit coefficient.
+	x := types.Decimal128FromInt64(10_000_000_000)
+	y, err := types.ParseDecimal128("1.00000000000000000000000000001", 30, 29)
+	require.NoError(t, err)
+	one := types.Decimal128FromInt64(1)
+	coarseType := types.New(types.T_decimal128, 38, 0)
+	fineType := types.New(types.T_decimal128, 30, 29)
+	nulls := []bool{false, false, false, true}
+	coarse := NewFunctionTestInput(coarseType, []types.Decimal128{x, x.Minus(), one, {}}, nulls)
+	fine := NewFunctionTestInput(fineType, []types.Decimal128{y, y.Minus(), y, {}}, nil)
+	want := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, true, true, false}, nulls)
+	checkFunction(t, proc, lessThanFn, want, coarse, fine)
+	checkFunction(t, proc, greatThanFn, want, fine, coarse)
+	checkFunction(t, proc, lessEqualFn, want, coarse, NewFunctionTestConstInput(fineType, []types.Decimal128{y}, nil))
+	checkFunction(t, proc, greatEqualFn, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, true, true, true}, nil),
+		NewFunctionTestConstInput(coarseType, []types.Decimal128{x}, nil), fine)
+}
