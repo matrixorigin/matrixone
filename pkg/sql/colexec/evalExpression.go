@@ -760,7 +760,7 @@ func newExpressionExecutorWithAllocation(
 			childScope.joinOwner = nil
 			childScope.temporalMode = temporalDeferredJoin
 		}
-		conditional := executor.fid == function.IFF || executor.fid == function.CASE || executor.fid == function.COALESCE
+		conditional := executor.fid == function.JSON_SEARCH || executor.fid == function.IFF || executor.fid == function.CASE || executor.fid == function.COALESCE
 		if !deferDiagnostic && (conditional || executor.fid == function.ELT && int32(executor.overloadID) == 1) {
 			childScope.conditionalJoin = true
 		}
@@ -1873,6 +1873,128 @@ func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batc
 	return nil
 }
 
+// jsonSearchArgumentNeedsPrefixCheck identifies arguments whose evaluation
+// can fail or emit diagnostics. Reading a column or a literal is safe.
+func jsonSearchArgumentNeedsPrefixCheck(executor ExpressionExecutor) bool {
+	switch source := executor.(type) {
+	case *ColumnExpressionExecutor, *FixedVectorExpressionExecutor:
+		return false
+	case *memoExpressionExecutor:
+		return jsonSearchArgumentNeedsPrefixCheck(source.state.executor)
+	case *memoRootExpressionExecutor:
+		return jsonSearchArgumentNeedsPrefixCheck(source.executor)
+	default:
+		return true
+	}
+}
+
+func (expr *FunctionExpressionExecutor) evalJSONSearchArguments(
+	proc *process.Process, batches []*batch.Batch, selected *bitmap.Bitmap, rowCount int,
+) (*bitmap.Bitmap, error) {
+	document, err := expr.parameterExecutor[0].Eval(proc, batches, selected)
+	if err != nil {
+		return nil, err
+	}
+	expr.parameterResults[0] = document
+	outerSelection := selected
+	if document.IsConstNull() || !document.GetNulls().IsEmpty() {
+		rows := &expr.branchRows
+		if err := expr.initSelected(rows, selected, rowCount); err != nil {
+			return nil, err
+		}
+		if document.IsConstNull() {
+			rows.Clear()
+		} else {
+			for row := 0; row < rowCount; row++ {
+				if document.IsNull(uint64(row)) {
+					rows.Remove(uint64(row))
+				}
+			}
+		}
+		selected = rows
+	}
+	if rowCount == 0 {
+		return selected, nil
+	}
+	// The escape remains row-independent and its diagnostics belong to the
+	// enclosing expression, including calls with a NULL document.
+	evalEscape := func() error {
+		if len(expr.parameterExecutor) <= 3 {
+			return nil
+		}
+		value, err := expr.parameterExecutor[3].Eval(proc, batches, outerSelection)
+		expr.parameterResults[3] = value
+		return err
+	}
+	if noRowsSelected(selected, rowCount) {
+		return selected, evalEscape()
+	}
+
+	// Use MySQL's document, mode, paths, then pattern evaluation order.
+	// Values that are read without executing an expression need no prefix
+	// check: the kernel validates their contents in the same order.
+	lastComputed := -1
+	if jsonSearchArgumentNeedsPrefixCheck(expr.parameterExecutor[2]) {
+		lastComputed = len(expr.parameterExecutor)
+	} else {
+		for i := 4; i < len(expr.parameterExecutor); i++ {
+			if jsonSearchArgumentNeedsPrefixCheck(expr.parameterExecutor[i]) {
+				lastComputed = i
+			}
+		}
+		if lastComputed < 0 && jsonSearchArgumentNeedsPrefixCheck(expr.parameterExecutor[1]) {
+			lastComputed = 1
+		}
+	}
+	if lastComputed >= 0 {
+		isBin := isBinaryLiteralResult(expr.parameterExecutor[0], document)
+		if err := function.ValidateJSONSearchDocuments(proc, document, isBin, rowCount, selected); err != nil {
+			return nil, err
+		}
+	}
+	if lastComputed > 1 && selected != &expr.branchRows {
+		if err := expr.initSelected(&expr.branchRows, selected, rowCount); err != nil {
+			return nil, err
+		}
+		selected = &expr.branchRows
+	}
+
+	eval := func(i int) error {
+		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, selected)
+		if err != nil {
+			return err
+		}
+		if i == 1 {
+			if err := evalEscape(); err != nil {
+				return err
+			}
+		}
+		if i != 2 && i < lastComputed {
+			value := expr.parameterResults[i]
+			isBin := isBinaryLiteralResult(expr.parameterExecutor[i], value)
+			return function.AdvanceJSONSearchRows(proc, value, isBin, rowCount, selected, i)
+		}
+		return nil
+	}
+	if err := eval(1); err != nil {
+		return nil, err
+	}
+	for i := 4; i < len(expr.parameterExecutor); i++ {
+		if noRowsSelected(selected, rowCount) {
+			return selected, nil
+		}
+		if err := eval(i); err != nil {
+			return nil, err
+		}
+	}
+	if !noRowsSelected(selected, rowCount) {
+		if err := eval(2); err != nil {
+			return nil, err
+		}
+	}
+	return selected, nil
+}
+
 // selectedRowCount returns how many of the first rowCount rows sel selects;
 // a nil sel selects every row.
 func selectedRowCount(sel *bitmap.Bitmap, rowCount int) int {
@@ -2156,7 +2278,7 @@ func (expr *FunctionExpressionExecutor) removeNullRows(selectList *bitmap.Bitmap
 // Eval's dispatch below.
 func (expr *FunctionExpressionExecutor) evaluatesArgumentsOnSubsets() bool {
 	switch expr.fid {
-	case function.IFF, function.CASE, function.COALESCE:
+	case function.IFF, function.CASE, function.COALESCE, function.JSON_SEARCH:
 		return true
 	case function.ELT:
 		return int32(expr.overloadID) == 1
@@ -2222,6 +2344,14 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		err = expr.EvalCoalesce(proc, batches, selectList)
 		if err != nil {
 			return nil, err
+		}
+	} else if expr.fid == function.JSON_SEARCH {
+		selectList, err = expr.evalJSONSearchArguments(proc, batches, selectList, rowCount)
+		if err != nil {
+			return nil, err
+		}
+		if rowCount == 0 || noRowsSelected(selectList, rowCount) {
+			return expr.makeNullResult(rowCount)
 		}
 	} else if expr.canSkipAndRHS() {
 		if err = expr.evalAbsorbingAnd(proc, batches, selectList); err != nil {

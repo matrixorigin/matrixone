@@ -439,7 +439,102 @@ func expressionCollationCandidates(args []*Expr, indexes []int) []expressionColl
 	return candidates
 }
 
+func normalizeJSONSearchCollation(ctx context.Context, args []*Expr) ([]*Expr, error) {
+	patternExpr := args[2]
+	if types.T(patternExpr.Typ.Id) == types.T_bit {
+		target := function.JSONSearchBitPatternType().PlanType()
+		var err error
+		patternExpr, err = appendExplicitCastBeforeExpr(ctx, patternExpr, target)
+		if err != nil {
+			return nil, err
+		}
+		args = append([]*Expr(nil), args...)
+		args[2] = patternExpr
+	}
+	pattern, hasPatternCollation := collationForExpression(patternExpr)
+	patternType := makeTypeByPlan2Expr(patternExpr)
+	jsonSource := patternExpr
+	// COLLATE wraps its operand in an ordinary cast, which unquotes JSON
+	// strings. Keep the resolved collation and serialize the original JSON.
+	for jsonSource.Typ.CollationCoercibilitySet && jsonSource.Typ.CollationCoercibility == 0 &&
+		isCastOverload(jsonSource, 0) && !jsonSource.GetF().SyntaxExplicitCast {
+		jsonSource = jsonSource.GetF().Args[0]
+	}
+	jsonPattern := types.T(jsonSource.Typ.Id) == types.T_json
+	if jsonPattern && !hasPatternCollation {
+		// MySQL JSON values expose their serialized text with implicit utf8mb4_bin.
+		pattern = expressionCollation{charset: uint32(types.CharsetUTF8MB4Bin), rank: 2}
+		hasPatternCollation = true
+	}
+	scalarPattern := function.JSONSearchScalarStringArgument(patternType)
+	if !hasPatternCollation && !scalarPattern {
+		// An untyped pattern must retain its domain for prepared rebinding.
+		return args, nil
+	}
+	if types.StaticStringDomain(patternType) == types.StringDomainBinary {
+		pattern.charset = uint32(types.CharsetBinary)
+	}
+	// The implicit LIKE compares a coercible utf8mb4_bin JSON leaf with
+	// the pattern and the optional constant escape.
+	leaf := expressionCollation{charset: uint32(types.CharsetUTF8MB4Bin), rank: 4}
+	candidates := []expressionCollation{leaf}
+	if hasPatternCollation && pattern.charset != uint32(types.CharsetLegacy) {
+		candidates = append(candidates, pattern)
+	}
+	if len(args) >= 4 {
+		if escape, ok := collationForExpression(args[3]); ok {
+			if types.StaticStringDomain(makeTypeByPlan2Expr(args[3])) == types.StringDomainBinary {
+				escape.charset = uint32(types.CharsetBinary)
+			}
+			if escape.charset != uint32(types.CharsetLegacy) {
+				candidates = append(candidates, escape)
+			}
+		}
+	}
+	selected, _, err := resolveExpressionCollation(ctx, "json_search", candidates)
+	if err != nil {
+		if binary, ok := pairwiseBinaryTieWinner(candidates); ok {
+			selected, err = binary, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !jsonPattern && (selected.charset == pattern.charset ||
+		selected == leaf && pattern.charset == uint32(types.CharsetLegacy)) {
+		return args, nil
+	}
+	target := args[2].Typ
+	if scalarPattern {
+		target = types.T_varchar.ToType().PlanType()
+	}
+	if jsonPattern {
+		target = types.T_text.ToType().PlanType()
+	}
+	selected.apply(&target)
+	if selected.charset == uint32(types.CharsetBinary) {
+		target.PadSpace = false
+	} else if types.T(target.Id) == types.T_binary || types.T(target.Id) == types.T_varbinary {
+		target.Id = int32(types.T_varchar)
+	}
+	var term *Expr
+	if jsonPattern {
+		term, err = appendExplicitCastBeforeExpr(ctx, jsonSource, target)
+	} else {
+		term, err = appendCastBeforeExpr(ctx, patternExpr, target)
+	}
+	if err != nil {
+		return nil, err
+	}
+	args = append([]*Expr(nil), args...)
+	args[2] = term
+	return args, nil
+}
+
 func normalizeExpressionCollations(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {
+	if strings.EqualFold(name, "json_search") && len(args) >= 3 {
+		return normalizeJSONSearchCollation(ctx, args)
+	}
 	// Tuple IN resolves each position independently in handleTupleIn.
 	if (name == "in" || name == "not_in") && len(args) > 0 && args[0].GetList() != nil {
 		return args, nil
