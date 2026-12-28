@@ -1855,7 +1855,7 @@ func writeDeleteRowSQLFull(
 			buf.WriteString(" is null")
 		} else {
 			literal.Reset()
-			if err := formatValIntoString(ses, row[idx], tblStuff.def.colTypes[idx], &literal); err != nil {
+			if err := formatValIntoStringWithFloatCast(ses, row[idx], tblStuff.def.colTypes[idx], &literal, true); err != nil {
 				return err
 			}
 			buf.WriteString(dataBranchSQLKeyEqual(
@@ -2128,7 +2128,7 @@ func writeExactDataBranchKeyPredicate(
 			buf.WriteString(" and ")
 		}
 		literal.Reset()
-		if err := formatValIntoString(ses, row[idx], tblStuff.def.colTypes[idx], &literal); err != nil {
+		if err := formatValIntoStringWithFloatCast(ses, row[idx], tblStuff.def.colTypes[idx], &literal, true); err != nil {
 			return err
 		}
 		buf.WriteString(dataBranchSQLKeyEqual(
