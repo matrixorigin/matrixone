@@ -1278,7 +1278,8 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 	defer dstFs.Close(context.Background())
 
 	var sourceGlobalLSN uint64
-	var sourceGlobalEnd types.TS
+	var sourceGlobalEnd, scannedEnd types.TS
+	allowScan := func(*checkpoint.CheckpointEntry) bool { return true }
 	func() {
 		opts := config.WithLongScanAndCKPOpts(nil)
 		source := testutil.NewTestEngine(ctx, ModuleName, t, opts)
@@ -1310,6 +1311,15 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 				require.NoError(t, rel.Append(ctx, rows))
 				require.NoError(t, txn.Commit(ctx))
 			}()
+			// Leave disk GC one incremental behind the global at backup time.
+			if offset == 0 {
+				require.NoError(t, source.DB.ForceCheckpoint(ctx, source.TxnMgr.Now()))
+				cleaner := source.DiskCleaner.GetCleaner()
+				cleaner.EnableGC()
+				require.NoError(t, cleaner.Process(ctx, allowScan))
+				require.NotNil(t, cleaner.GetScanWaterMark())
+				scannedEnd = cleaner.GetScanWaterMark().GetEnd()
+			}
 		}
 		require.NoError(t, source.ForceGlobalCheckpoint(ctx, source.TxnMgr.Now(), time.Second))
 		global := source.BGCheckpointRunner.MaxGlobalCheckpoint()
@@ -1331,6 +1341,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		locations := []string{backupTime.Format(time.DateTime), globalBackup}
 		seen := make(map[string]bool)
 		compacted := source.BGCheckpointRunner.GetCompacted()
+		require.Nil(t, compacted)
 		for _, entry := range source.BGCheckpointRunner.GetAllCheckpointsForBackup(compacted) {
 			name := entry.GetLocation().Name().String()
 			if !seen[name] {
@@ -1359,6 +1370,16 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		require.NoError(t, err)
 		manifestRows, err := fromCsvBytes(manifest)
 		require.NoError(t, err)
+		// The source scan needs the suffix, while checkpoint merge also
+		// reads the first incremental. Both must survive a manifest restore.
+		incrementals := source.BGCheckpointRunner.GetAllIncrementalCheckpoints()
+		require.GreaterOrEqual(t, len(incrementals), 2)
+		for _, entry := range incrementals {
+			name := entry.GetLocation().Name().String()
+			checksum, err := checksumFile(ctx, opts.Fs, name)
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprintf("%x", checksum), csvFieldForPath(t, manifestRows, name, 2))
+		}
 		for index := 0; index < indexLocations.Len(); index++ {
 			name := indexLocations.Get(index).Name().String()
 			stat, err := dstFs.StatFile(ctx, name)
@@ -1378,6 +1399,14 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 	restored := testutil.NewTestEngineWithDir(ctx, t.TempDir(), t, opts)
 	defer func() { require.NoError(t, restored.Close()) }()
 	restored.BindSchema(schema)
+	cleaner := restored.DiskCleaner.GetCleaner()
+	cleaner.EnableGC()
+	require.Eventually(t, func() bool { return cleaner.GetScanWaterMark() != nil }, 10*time.Second, 10*time.Millisecond)
+	require.Equal(t, scannedEnd, cleaner.GetScanWaterMark().GetEnd())
+	require.NoError(t, cleaner.Process(ctx, allowScan))
+	after := cleaner.GetScanWaterMark().GetEnd()
+	require.True(t, after.GE(&sourceGlobalEnd))
+	require.NotNil(t, cleaner.GetCheckpointGCWaterMark())
 	require.NoError(t, restored.ForceGlobalCheckpoint(ctx, restored.TxnMgr.Now(), time.Second))
 	global := restored.BGCheckpointRunner.MaxGlobalCheckpoint()
 	predecessor := restored.BGCheckpointRunner.MaxIncrementalCheckpoint()

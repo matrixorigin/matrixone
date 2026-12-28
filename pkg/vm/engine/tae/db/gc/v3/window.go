@@ -127,6 +127,12 @@ func (w *GCWindow) ScannedRange() (types.TS, types.TS) {
 	return w.scanRange.start, w.scanRange.end
 }
 
+// CatalogRange identifies the snapshot and account files committed by this
+// window. Legacy scan proofs alone do not identify a recoverable catalog.
+func (w *GCWindow) CatalogRange() (types.TS, types.TS) {
+	return w.catalogRange.start, w.catalogRange.end
+}
+
 func (w *GCWindow) GetObjectStats() []objectio.ObjectStats {
 	return w.files
 }

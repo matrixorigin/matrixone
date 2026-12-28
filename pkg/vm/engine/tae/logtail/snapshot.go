@@ -1919,12 +1919,41 @@ func openSnapshot(ctx context.Context, name string, fs fileservice.FileService) 
 	}, nil
 }
 
-func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFile) error {
-	reader, bs := file.reader, file.blocks
+func snapshotColumns() []uint16 {
 	idxes := make([]uint16, len(objectInfoSchemaAttr))
 	for i := range objectInfoSchemaAttr {
 		idxes[i] = uint16(i)
 	}
+	return idxes
+}
+
+// LoadPendingCatalogLocations reads only the pending mo_tables blocks for
+// backup. The account index can be large and is not needed to copy these files.
+func LoadPendingCatalogLocations(ctx context.Context, name string, fs fileservice.FileService) ([]objectio.Location, bool, error) {
+	file, err := openSnapshot(ctx, name, fs)
+	if err != nil || !file.hasCatalog {
+		return nil, false, err
+	}
+	if len(file.blocks) < 4 {
+		return nil, true, nil
+	}
+	var pending specialTableInfo
+	if err := file.readPendingCatalog(ctx, snapshotColumns(), &pending); err != nil {
+		return nil, false, err
+	}
+	locations := make([]objectio.Location, 0, len(pending.objects)+len(pending.tombstones))
+	for _, obj := range pending.objects {
+		locations = append(locations, obj.stats.ObjectLocation())
+	}
+	for _, obj := range pending.tombstones {
+		locations = append(locations, obj.stats.ObjectLocation())
+	}
+	return locations, true, nil
+}
+
+func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFile) error {
+	reader, bs := file.reader, file.blocks
+	idxes := snapshotColumns()
 	for i, block := range bs[:min(2, len(bs))] {
 		if block.GetRows() == 0 {
 			continue
@@ -1962,6 +1991,17 @@ func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFi
 		return nil
 	}
 	var pending specialTableInfo
+	if err := file.readPendingCatalog(ctx, idxes, &pending); err != nil {
+		return err
+	}
+	sm.Lock()
+	sm.pendingCatalog = pending
+	sm.Unlock()
+	return nil
+}
+
+func (file *snapshotFile) readPendingCatalog(ctx context.Context, idxes []uint16, pending *specialTableInfo) error {
+	reader, bs := file.reader, file.blocks
 	pending.init()
 	for i, objects := range []map[objectio.Segmentid]*objectInfo{pending.objects, pending.tombstones} {
 		if bs[2+i].GetRows() == 0 {
@@ -1987,9 +2027,6 @@ func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFi
 			objects[obj.stats.ObjectName().SegmentId()] = obj
 		}
 	}
-	sm.Lock()
-	sm.pendingCatalog = pending
-	sm.Unlock()
 	return nil
 }
 

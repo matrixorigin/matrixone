@@ -194,6 +194,10 @@ func TestScanMetaCompactLayout(t *testing.T) {
 	sm.pendingCatalog.objects[segment] = &objectInfo{stats: *stats, createAt: ts}
 	pending := roundTrip("pending", 4, 5)
 	require.Contains(t, pending.pendingCatalog.objects, segment)
+	locations, committed, err := LoadPendingCatalogLocations(ctx, "pending.snap", fs)
+	require.NoError(t, err)
+	require.True(t, committed)
+	require.Equal(t, []objectio.Location{stats.ObjectLocation()}, locations)
 	require.NoError(t, pending.ReadMeta(ctx, "empty.snap", fs))
 	require.Empty(t, pending.pendingCatalog.objects)
 
