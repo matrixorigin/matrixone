@@ -109,6 +109,11 @@ var (
 	defaultServerTimeout                 = time.Minute * 10
 	defaultDialServerTimeout             = time.Second * 3
 	defaultDialServerInterval            = time.Second
+
+	eventLogtailReadBarrierReconnectRetry = logutil.Event{
+		Name:    "disttae.logtail.read_barrier.reconnect_retry",
+		Message: "logtail read barrier waiting for reconnected stream",
+	}
 )
 
 // PushClient is a structure responsible for all operations related to the log tail push model.
@@ -1000,14 +1005,46 @@ func (c *PushClient) waitForResume(ctx context.Context, reconnect bool) bool {
 
 func (c *PushClient) completeFirstConnect(e *Engine) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.connector.first.Store(false)
-	// Serialize readiness with pause. A failed first connection must recover
-	// through connect's existing reconnect branch before admitting transactions.
-	if !c.mu.paused {
-		e.setPushClientStatus(true)
-	}
+	// Serialize readiness with pause and stream failure. A failed first
+	// connection must recover through connect's existing reconnect branch
+	// before admitting transactions.
+	needsPause := !c.mu.paused && !e.setPushClientStatus(true)
 	close(c.connector.firstReplayDone)
+	c.mu.Unlock()
+	if needsPause {
+		c.pause(true)
+	}
+}
+
+func (c *PushClient) completeReconnect(e *Engine) bool {
+	c.mu.Lock()
+	if c.mu.paused {
+		c.mu.Unlock()
+		return false
+	}
+	ready := e.setPushClientStatus(true)
+	c.mu.Unlock()
+	if !ready {
+		c.pause(true)
+	}
+	return ready
+}
+
+// publishReady commits both flags before subscribers can observe readiness. The
+// connector serializes stream replacement, but the receiver can mark the
+// current stream broken while completion is waiting for the engine lock.
+func (c *PushClient) publishReady() bool {
+	s := c.subscriber
+	if s != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	}
+	if c.closed.Load() || (s != nil && !s.setReadyLocked()) {
+		return false
+	}
+	c.receivedLogTailTime.ready.Store(true)
+	return true
 }
 
 func (c *PushClient) startConsumers(ctx context.Context, e *Engine) {
@@ -1335,7 +1372,10 @@ func (c *PushClient) connect(ctx context.Context, e *Engine) {
 			break
 		}
 
-		e.setPushClientStatus(true)
+		if !c.completeReconnect(e) {
+			logutil.Warnf("%s %s: reconnect aborted because receiver paused or stream broke before completion", logTag, c.serviceID)
+			return
+		}
 		logutil.Infof("%s %s: connected to server", logTag, c.serviceID)
 
 		return
@@ -2175,8 +2215,9 @@ type logTailSubscriber struct {
 
 	mu struct {
 		sync.RWMutex
-		cond  *sync.Cond
-		ready bool
+		cond         *sync.Cond
+		ready        bool
+		brokenClient *service.LogtailClient
 	}
 
 	sendSubscribe   func(context.Context, api.TableID) error
@@ -2290,8 +2331,30 @@ func (s *logTailSubscriber) swapClient(client *service.LogtailClient) *service.L
 	s.mu.Lock()
 	old := s.logTailClient
 	s.logTailClient = client
+	if client != s.mu.brokenClient {
+		s.mu.brokenClient = nil
+	}
+	if s.mu.ready && s.mu.cond != nil {
+		s.mu.cond.Broadcast()
+	}
 	s.mu.Unlock()
 	return old
+}
+
+func (s *logTailSubscriber) isClientBrokenLocked(client *service.LogtailClient) bool {
+	return client != nil && (client == s.mu.brokenClient || client.IsStreamBroken())
+}
+
+func (s *logTailSubscriber) markClientBroken(failed *service.LogtailClient) {
+	if s == nil || failed == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.logTailClient == failed {
+		s.mu.brokenClient = failed
+		s.mu.ready = false
+	}
+	s.mu.Unlock()
 }
 
 func (s *logTailSubscriber) client() *service.LogtailClient {
@@ -2353,11 +2416,17 @@ func (s *logTailSubscriber) breakoutReceive() {
 	}
 }
 
-func (s *logTailSubscriber) setReady() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *logTailSubscriber) setReadyLocked() bool {
+	if s.isClientBrokenLocked(s.logTailClient) {
+		s.mu.brokenClient = s.logTailClient
+		s.mu.ready = false
+		return false
+	}
 	s.mu.ready = true
-	s.mu.cond.Broadcast()
+	if s.mu.cond != nil {
+		s.mu.cond.Broadcast()
+	}
+	return true
 }
 
 func (s *logTailSubscriber) setNotReady() {
@@ -2369,7 +2438,7 @@ func (s *logTailSubscriber) setNotReady() {
 func (s *logTailSubscriber) ready() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.mu.ready
+	return s.mu.ready && !s.isClientBrokenLocked(s.logTailClient)
 }
 
 func (s *logTailSubscriber) waitReady(ctx context.Context) error {
@@ -2382,19 +2451,35 @@ func (s *logTailSubscriber) waitReady(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if s.mu.ready {
+		if !s.isClientBrokenLocked(s.logTailClient) {
+			return nil
+		}
+		s.mu.brokenClient = s.logTailClient
+		s.mu.ready = false
+	}
+	if s.mu.cond == nil {
+		s.mu.cond = sync.NewCond(&s.mu)
+	}
 	// sync.Cond cannot observe context cancellation itself. Register the
 	// wakeup while holding the same mutex as Wait: if cancellation races the
 	// ctx.Err check above, the callback waits for Wait to atomically release
 	// the lock and then broadcasts, so no wakeup can be lost.
 	stop := context.AfterFunc(ctx, func() {
 		s.mu.Lock()
-		s.mu.cond.Broadcast()
+		if s.mu.cond != nil {
+			s.mu.cond.Broadcast()
+		}
 		s.mu.Unlock()
 	})
 	defer stop()
-	for !s.mu.ready {
+	for !s.mu.ready || s.isClientBrokenLocked(s.logTailClient) {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if s.isClientBrokenLocked(s.logTailClient) {
+			s.mu.brokenClient = s.logTailClient
+			s.mu.ready = false
 		}
 		s.mu.cond.Wait()
 	}
@@ -2408,27 +2493,59 @@ func (s *logTailSubscriber) waitReady(ctx context.Context) error {
 func (s *logTailSubscriber) waitReadyClient(
 	ctx context.Context,
 ) (*service.LogtailClient, error) {
+	return s.waitReadyClientAfter(ctx, nil)
+}
+
+func (s *logTailSubscriber) waitReadyClientAfter(
+	ctx context.Context,
+	failed *service.LogtailClient,
+) (*service.LogtailClient, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Steady-state fast path: avoid allocating/registering context.AfterFunc
+	// on every login when a healthy ready client is already available.
+	if s.mu.ready {
+		if s.logTailClient == nil {
+			return nil, moerr.NewStreamClosedNoCtx()
+		}
+		if s.isClientBrokenLocked(s.logTailClient) {
+			s.mu.brokenClient = s.logTailClient
+			s.mu.ready = false
+		} else if s.logTailClient != failed {
+			return s.logTailClient, nil
+		}
+	}
+	if s.mu.cond == nil {
+		s.mu.cond = sync.NewCond(&s.mu)
+	}
 	stop := context.AfterFunc(ctx, func() {
 		s.mu.Lock()
-		s.mu.cond.Broadcast()
+		if s.mu.cond != nil {
+			s.mu.cond.Broadcast()
+		}
 		s.mu.Unlock()
 	})
 	defer stop()
-	for !s.mu.ready {
+	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if s.mu.ready {
+			if s.logTailClient == nil {
+				return nil, moerr.NewStreamClosedNoCtx()
+			}
+			if s.isClientBrokenLocked(s.logTailClient) {
+				s.mu.brokenClient = s.logTailClient
+				s.mu.ready = false
+			} else if s.logTailClient != failed {
+				return s.logTailClient, nil
+			}
+		}
 		s.mu.cond.Wait()
 	}
-	if s.logTailClient == nil {
-		return nil, moerr.NewStreamClosedNoCtx()
-	}
-	return s.logTailClient, nil
 }
 
 func (s *logTailSubscriber) sendSubscribeOnClient(ctx context.Context, client *service.LogtailClient, table api.TableID) error {
@@ -2465,6 +2582,9 @@ func (s *logTailSubscriber) receiveResponse(deadlineCtx context.Context) logTail
 		return logTailSubscriberResponse{err: moerr.NewStreamClosedNoCtx()}
 	}
 	r, err := client.Receive(deadlineCtx)
+	if err != nil && (client.IsStreamBroken() || moerr.IsMoErrCode(err, moerr.ErrStreamClosed)) {
+		s.markClientBroken(client)
+	}
 	resp := logTailSubscriberResponse{
 		response: r,
 		client:   client,
@@ -2474,8 +2594,13 @@ func (s *logTailSubscriber) receiveResponse(deadlineCtx context.Context) logTail
 }
 
 func (s *logTailSubscriber) readBarrier(ctx context.Context) (timestamp.Timestamp, error) {
+	var (
+		failed    *service.LogtailClient
+		retries   int
+		waitStart time.Time
+	)
 	for {
-		client, err := s.waitReadyClient(ctx)
+		client, err := s.waitReadyClientAfter(ctx, failed)
 		if err != nil {
 			return timestamp.Timestamp{}, err
 		}
@@ -2486,13 +2611,36 @@ func (s *logTailSubscriber) readBarrier(ctx context.Context) (timestamp.Timestam
 		if ctx.Err() != nil {
 			return timestamp.Timestamp{}, context.Cause(ctx)
 		}
-		// The old stream's private cancellation must not cancel a live SQL
-		// caller. Retry only this read-only barrier, only after its transport
-		// was replaced, and obtain a new TN frontier before the apply wait.
+		broken := client.IsStreamBroken() || moerr.IsMoErrCode(err, moerr.ErrStreamClosed)
+		if broken {
+			s.markClientBroken(client)
+		}
+		replaced := s.client() != client
+		// The old stream's private cancellation or peer-initiated disconnect
+		// must not fail a live SQL caller. Retry only this read-only barrier,
+		// only when the stream broke or its transport was replaced, and wait
+		// for a newer ready generation before obtaining a new TN frontier.
+		// A standalone Close() of an unreplaced non-broken client keeps its
+		// fail-fast contract.
 		if (!errors.Is(err, context.Canceled) && !moerr.IsMoErrCode(err, moerr.ErrStreamClosed)) ||
-			s.client() == client {
+			(!broken && !replaced) {
 			return timestamp.Timestamp{}, err
 		}
+		if retries == 0 {
+			waitStart = time.Now()
+		}
+		retries++
+		failed = client
+		v2.LogTailReadBarrierReconnectRetryCounter.Inc()
+		eventLogtailReadBarrierReconnectRetry.WarnLazy(func() []zap.Field {
+			return []zap.Field{
+				zap.Int("retry", retries),
+				zap.Duration("wait", time.Since(waitStart)),
+				zap.Bool("stream_broken", broken),
+				zap.Bool("client_replaced", replaced),
+				zap.Error(err),
+			}
+		})
 	}
 }
 

@@ -337,6 +337,28 @@ func (h *cnHealthChecker) reportFailure(cn *CNServer) {
 	}
 }
 
+// releaseProbe clears a half-open probe slot without changing failure counts,
+// cooldown, or generation. It is used for health-neutral outcomes (such as a
+// credential rejection 1045 or protocol mismatch) that neither prove recovery
+// nor indicate backend unavailability. It is nil-receiver safe.
+func (h *cnHealthChecker) releaseProbe(cn *CNServer) {
+	if h == nil || cn == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	b := h.breakers[cn.uuid]
+	if b == nil || cn.healthGeneration != b.generation || cn.healthAttemptID == 0 {
+		return
+	}
+	if !b.probeInFlight || b.probeAttemptID != cn.healthAttemptID {
+		return
+	}
+	b.probeInFlight = false
+	b.probeDeadline = time.Time{}
+	b.probeAttemptID = 0
+}
+
 func (h *cnHealthChecker) admit(cn *CNServer, probe bool, b *cnBreaker) {
 	b.nextAttemptID++
 	cn.healthGeneration = b.generation
