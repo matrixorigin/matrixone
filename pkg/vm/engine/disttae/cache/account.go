@@ -266,17 +266,17 @@ func (cc *CatalogCache) loadAccount(ctx context.Context, s *accountState, after 
 
 	cc.tableChange.Lock()
 	defer cc.tableChange.Unlock()
-	set.weight += s.weight
-	s.lastUsed.Store(set.clock.Add(1))
-	s.loaded.Store(true)
-	loaded = true
-	queued := s.queued
-	s.queued = nil
-	for _, change := range queued {
+	for _, change := range s.queued {
 		if change.ts.Greater(rows.At) {
 			change.apply()
 		}
 	}
+	s.queued = nil
+	set.weight += s.weight
+	s.lastUsed.Store(set.clock.Add(1))
+	// Readers check loaded without a lock, so everything must be in place.
+	s.loaded.Store(true)
+	loaded = true
 	return nil
 }
 
@@ -394,15 +394,16 @@ func (cc *CatalogCache) unloadAccount(s *accountState) {
 	close(s.gone)
 }
 
-// addWeightLocked accounts for an item that was added to or removed from a
-// loaded account. The caller holds tableChange.
+// addWeightLocked accounts for an item that was added to or removed from an
+// account. The weight of an account counts for the cache when it is loaded. The caller holds tableChange.
 func (cc *CatalogCache) addWeightLocked(account uint32, n int64) {
 	if cc.accounts == nil {
 		return
 	}
 	if v, ok := cc.accounts.states.Load(account); ok {
-		if s := v.(*accountState); s.loaded.Load() {
-			s.weight += n
+		s := v.(*accountState)
+		s.weight += n
+		if s.loaded.Load() {
 			cc.accounts.weight += n
 		}
 	}

@@ -349,6 +349,29 @@ func TestAccountsOnDemandMatchWholeCatalog(t *testing.T) {
 	require.Zero(t, m.lazy.databases.cpkeyIndex.Len())
 }
 
+// Readers find a loaded account without a lock. They must not find it before the
+// changes that arrived during the load are applied.
+func TestAccountIsVisibleAfterQueuedChanges(t *testing.T) {
+	m := newAccountModel(t, 0)
+	m.createDatabase(1, 1, modelDatabaseID(1), "db")
+	m.applied.Store(1)
+	var applied bool
+	m.lazy.accounts.load = func(ctx context.Context, account uint32, after timestamp.Timestamp) (AccountRows, error) {
+		rows, err := m.load(ctx, account, after)
+		m.lazy.tableChange.Lock()
+		defer m.lazy.tableChange.Unlock()
+		m.lazy.changeAccountLocked(account, physical(2), func() {
+			applied = true
+			require.Nil(t, m.lazy.accounts.pin(account), "visible before all changes are applied")
+		})
+		return rows, err
+	}
+	pin, err := m.lazy.AcquireAccount(t.Context(), 1)
+	require.NoError(t, err)
+	defer pin.Release()
+	require.True(t, applied)
+}
+
 func TestAccountPinPreventsUnload(t *testing.T) {
 	m := newAccountModel(t, 1)
 	m.createDatabase(1, 1, modelDatabaseID(1), "db")
