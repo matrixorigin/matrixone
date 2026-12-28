@@ -1136,7 +1136,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		// projections can still be inlined and evaluated after the join.
 		if window := builder.qry.Nodes[subID]; joinType == plan.Node_LEFT &&
 			subID > originalSubID && window.NodeType == plan.Node_WINDOW &&
-			!finalizeProjection && len(scalarOuterResults) == 0 {
+			!finalizeProjection && len(scalarOuterResults) == 0 && builder.casePreservesType(retExpr) {
 			rowNumber := GetColExpr(window.WinSpecList[0].Typ, window.BindingTags[0], 0)
 			rowNumber.Typ.NotNullable = false
 			matched, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{rowNumber})

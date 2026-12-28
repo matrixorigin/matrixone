@@ -457,6 +457,29 @@ func TestCorrelatedLimitPreservesNullExtendedProjection(t *testing.T) {
 	}
 }
 
+func TestCorrelatedLimitPreservesScalarType(t *testing.T) {
+	for _, tc := range []struct {
+		expr string
+		want types.T
+	}{
+		{"ST_GeomFromText(CONCAT('POINT(1 ', n2.n_nationkey, ')'))", types.T_geometry},
+		{"n2.__mo_rowid", types.T_Rowid},
+	} {
+		t.Run(tc.want.String(), func(t *testing.T) {
+			query := mustPlanSQL(t, `
+				SELECT (SELECT `+tc.expr+` FROM nation n2
+				         WHERE n2.n_nationkey = n1.n_nationkey LIMIT 1)
+				  FROM nation n1`).GetQuery()
+			nodes := reachableFlattenSubqueryNodes(query)
+			require.NotEmpty(t, nodes)
+			require.Len(t, nodes[0].ProjectList, 1)
+			scalar := nodes[0].ProjectList[0]
+			require.Equal(t, tc.want, types.T(scalar.Typ.Id))
+			require.False(t, scalar.Typ.NotNullable)
+		})
+	}
+}
+
 func TestCorrelatedLimitDefersUnmatchedProjection(t *testing.T) {
 	query := mustPlanSQL(t, `
 		SELECT n1.n_nationkey,
