@@ -499,10 +499,13 @@ func refreshQuotaConfigFrom(src quotaSources) {
 			}
 		}
 		limit, err := src.memLimit(pid)
-		if err != nil {
-			logutil.Errorf("failed to get cgroup mem limit: %v", err)
-			// Only bootstrap from the host. A failed read says nothing
-			// about whether a previously observed quota was lifted.
+		if err != nil || limit <= 0 {
+			if err != nil {
+				logutil.Errorf("failed to get cgroup mem limit: %v", err)
+			}
+			// gosigar can return (0, nil) without reading a value. Only
+			// bootstrap from the host until a positive reading confirms
+			// a finite quota or an explicit unlimited sentinel.
 			if memoryTotal.Load() == 0 {
 				if total, ok := hostMemoryTotal(); ok {
 					memoryTotal.CompareAndSwap(0, NormalizeMemoryCapacity(total))

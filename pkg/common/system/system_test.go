@@ -466,6 +466,17 @@ func TestRefreshQuotaConfigUnlimitedCgroupFallsBackToHost(t *testing.T) {
 		require.Equal(t, hostRAM, MemoryTotal())
 	})
 
+	t.Run("zero reading at startup falls back to host RAM", func(t *testing.T) {
+		memoryTotal.Store(0)
+		refreshQuotaConfigFrom(quotaSources{
+			inContainer: true,
+			cpuStats:    okCPU,
+			memLimit:    func(int) (int64, error) { return 0, nil },
+			hostMemory:  okHost,
+		})
+		require.Equal(t, hostRAM, MemoryTotal())
+	})
+
 	t.Run("failed refresh preserves finite limit until recovery", func(t *testing.T) {
 		memoryTotal.Store(0)
 		src := quotaSources{
@@ -479,6 +490,11 @@ func TestRefreshQuotaConfigUnlimitedCgroupFallsBackToHost(t *testing.T) {
 		src.memLimit = func(int) (int64, error) { return 0, errors.New("read failed") }
 		refreshQuotaConfigFrom(src)
 		require.Equal(t, uint64(8<<30), MemoryTotal())
+		for _, limit := range []int64{0, -1} {
+			src.memLimit = func(int) (int64, error) { return limit, nil }
+			refreshQuotaConfigFrom(src)
+			require.Equal(t, uint64(8<<30), MemoryTotal())
+		}
 		src.memLimit = func(int) (int64, error) { return 16 << 30, nil }
 		refreshQuotaConfigFrom(src)
 		require.Equal(t, uint64(16<<30), MemoryTotal())
