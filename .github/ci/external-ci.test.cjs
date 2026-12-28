@@ -810,6 +810,85 @@ test('a long sync chain or outside submission cannot use writer recovery', async
   }
 });
 
+async function overlappingWriterSyncs(depth = 2) {
+  const first = existingWriter(1);
+  const next = existingWriter(depth);
+  await first.run();
+  if (depth === 2) assert.equal(first.pr.head.sha, next.context.payload.before);
+  next.options.proof = () => {
+    next.checks.push(first.checks[0]);
+    next.receipts.set(first.context.runId, first.receipts.get(first.context.runId));
+    return 'merge';
+  };
+  return { first, next };
+}
+
+for (const pending of [false, true]) {
+  test('writer recovery reuses a late ' + (pending ? 'pending' : 'completed') + ' predecessor', async () => {
+    const { first, next } = await overlappingWriterSyncs();
+    let polls = 0;
+    const get = next.api.actions.getWorkflowRun;
+    next.api.actions.getWorkflowRun = args => pending && !polls ?
+      { data: { ...get(args).data, status: 'in_progress', conclusion: null } } : get(args);
+    next.options.wait = async ms => {
+      assert.equal(ms, 10000);
+      polls++;
+    };
+    await next.run();
+    assert.equal(polls, pending ? 1 : 0);
+    const grant = JSON.parse(next.checks.at(-1).output.summary);
+    assert.equal(grant.predecessor, first.context.runId);
+    assert.equal(grant.depth, 2);
+    assert.equal(await next.route(), 'writer:' + next.pr.head.sha);
+  });
+}
+
+test('a late receipt cannot change the verified merge base', async () => {
+  const { first, next } = await overlappingWriterSyncs();
+  const output = first.checks[0].output;
+  output.summary = JSON.stringify({ ...JSON.parse(output.summary), base: head });
+  await assert.rejects(next.run(), /Conflicting writer history/);
+  assert.equal(next.checks.length, 1);
+});
+
+test('a late predecessor must have a confirmed receipt', async () => {
+  const { first, next } = await overlappingWriterSyncs();
+  first.receipts.clear();
+  await assert.rejects(next.run(), /Missing controller receipt/);
+  assert.equal(next.checks.length, 1);
+});
+
+for (const [name, error] of [
+  ['timeout', /Unconfirmed writer receipt/],
+  ['removed receipt', /history changed/],
+  ['revoked access', /write access/],
+]) test('writer recovery stops on ' + name + ' while confirming a late receipt', async () => {
+  const { next } = await overlappingWriterSyncs();
+  const get = next.api.actions.getWorkflowRun;
+  next.api.actions.getWorkflowRun = args =>
+    ({ data: { ...get(args).data, status: 'queued', conclusion: null } });
+  let elapsed = 0;
+  next.options.wait = async ms => {
+    elapsed += ms;
+    if (name === 'removed receipt') next.checks.pop();
+    if (name === 'revoked access') {
+      next.access.permission = 'read';
+      next.api.actions.getWorkflowRun = get;
+    }
+  };
+  await assert.rejects(next.run(), error);
+  assert.equal(elapsed, name === 'timeout' ? 120000 : 10000);
+  assert.equal(next.receipts.has(next.context.runId), false);
+});
+
+test('a late receipt on an earlier verified hop preserves the full depth', async () => {
+  const { first, next } = await overlappingWriterSyncs(3);
+  await next.run();
+  const grant = JSON.parse(next.checks.at(-1).output.summary);
+  assert.equal(grant.predecessor, first.context.runId);
+  assert.equal(grant.depth, 3);
+});
+
 test('an intervening receipt takes precedence over historical evidence', async () => {
   const f = existingWriter(3);
   const original = writerPR();

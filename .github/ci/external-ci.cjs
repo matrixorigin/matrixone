@@ -343,6 +343,36 @@ async function predecessor(api, repo, pr, before, key, wait, now) {
   throw Error('No prior grant. Review the current SHA and use /ok-to-test.');
 }
 
+// A previous controller can publish while the Git proof is running. Only
+// confirmed receipts on the exact verified chain can replace the skipped run.
+async function reconcileWriter(api, repo, prior, grant, wait, now) {
+  const lookup = head => records(api, repo, head, grant.key, grant.repository);
+  if ((await lookup(prior.head)).length) throw Error('Writer history changed during recovery');
+  let before = prior.head;
+  let run = prior.run;
+  const deadline = now() + 120000;
+  let polls = 0;
+  for (const [index, merge] of prior.merges.entries()) {
+    const [record, other] = await lookup(merge.head);
+    if (record) {
+      const g = record.grant;
+      if (other || g.route !== 'writer' || g.user !== prior.user || g.original !== prior.original ||
+          g.method !== 'merge' || g.before !== before || g.base !== merge.base || g.depth !== index + 1)
+        throw Error('Conflicting writer history');
+      while (!await committedGrant(api, repo, record)) {
+        if (++polls > 12 || now() + 10000 > deadline) throw Error('Unconfirmed writer receipt');
+        await wait(10000);
+        const [current, duplicate] = await lookup(merge.head);
+        if (duplicate || current?.id !== record.id || current?.text !== record.text)
+          throw Error('Writer history changed during recovery');
+      }
+      run = g.run;
+    }
+    before = merge.head;
+  }
+  return run;
+}
+
 // A failed publisher cannot authorize inheritance. A new delivery may
 // retry the same reviewed commit only after a confirmed terminal failure.
 async function checkDelivery(api, repo, grant, history) {
@@ -636,7 +666,6 @@ async function controller({ github, context, core, env = process.env, now = Date
 
   const history = await records(api, repo, rev.head, rev.key, repository.id);
   const latestGrant = history[0]?.grant;
-  let recoveredHeads;
   if (req.before) {
     if (latestGrant?.event === 'issue_comment') {
       core.notice('A direct approval already selected the run for this head.');
@@ -652,12 +681,11 @@ async function controller({ github, context, core, env = process.env, now = Date
     await verifyEvidence({ github, repo, pr: live, grant });
     if (!await verifiedBotCommit(api, repo, rev.head))
       throw Error('Expected a GitHub-verified Mergify commit');
-    if (prior.merges) {
-      recoveredHeads = [prior.head, ...prior.merges.map(merge => merge.head)];
-      if (history.length || recoveredHeads.at(-1) !== req.before) throw Error('Conflicting writer history');
-    }
+    if (prior.merges && (history.length || (prior.merges.at(-1)?.head ?? prior.head) !== req.before))
+      throw Error('Conflicting writer history');
     grant.method = proof('https://github.com/' + repository.full_name + '.git', prior, rev);
     if (grant.method !== 'merge') throw Error('Expected a verified merge');
+    if (prior.merges) grant.predecessor = await reconcileWriter(api, repo, prior, grant, wait, now);
   } else if (req.submission) {
     Object.assign(grant, { route: 'writer', approver: payload.sender.login,
       user: payload.sender.id, original: rev.head, depth: 0 });
@@ -687,12 +715,6 @@ async function controller({ github, context, core, env = process.env, now = Date
     await checkWindow(latest);
     if (grant.historyOnly && !superseded)
       core.notice('Verified helper merge. Review the current SHA and use /ok-to-test.');
-  }
-  if (recoveredHeads) {
-    for (const head of recoveredHeads) {
-      if ((await records(api, repo, head, rev.key, repository.id)).length)
-        throw Error('Writer history changed during recovery');
-    }
   }
   grant.historyOnly ||= superseded;
   const text = JSON.stringify(grant);
