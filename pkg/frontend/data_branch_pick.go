@@ -502,17 +502,17 @@ func scanPickParentCommit(ctx context.Context, mp *mpool.MPool, handle engine.Ch
 // edits and deletions at C before allowing a source row to overwrite them.
 func checkPickChildCommit(ctx context.Context, ses *Session, bh BackgroundExec, tables tableStuff,
 	fork, commit types.TS, keys *vector.Vector) error {
-	// A direct clone inherits the names at the child's fork. Both probes
-	// need that layout in source batch order, even after endpoint renames.
+	// The fork layout belongs to the parent. At creation the child may
+	// already have renamed or swapped columns, including key components.
 	parent := tables
 	parent.def.lcaColNames = tables.def.baseLCAColNames
-	child := parent
+	child := tables
 	_, dst := tables.endpointIdentities(ctx, ses)
 	child.lcaIdent = &dst
 	child.lcaRel, child.lcaRelSnapshot = tables.baseRel, tables.baseRelSnapshot
-	// If a name already changed in the creation transaction, resolve its
-	// physical identity within the child, never against the parent's IDs.
 	child.tarRel, child.def.colNames = tables.baseRel, tables.def.baseColNames
+	child.lcaByIdentity = true
+
 	keyBatch := batch.NewWithSize(1)
 	keyBatch.Vecs[0] = keys
 	keyBatch.SetRowCount(keys.Length())

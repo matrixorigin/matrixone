@@ -129,6 +129,29 @@ func lcaProbeResultTargetIndexes(
 	return append([]int(nil), layout.targetIdxes...), nil
 }
 
+// Bind SQL projection, join keys and reader filters to the same snapshot schema.
+func (t *tableStuff) lcaProbeLayout(ctx context.Context, snapshot *plan2.TableDef) (lcaProbeLayout, error) {
+	endpoint := t.tarRel.GetTableDef(ctx)
+	names := t.def.lcaColNames
+	if t.lcaByIdentity {
+		// Within one table a later rename can reuse any old name. A missing
+		// identity cannot be recovered by matching that name or its type.
+		names = make([]string, len(t.def.colNames))
+		for i, name := range t.def.colNames {
+			if slices.Contains(t.def.tarOnlyIdxes, i) {
+				continue
+			}
+			col := dataBranchColumnDefByIdentity(snapshot, dataBranchColumnDefByName(endpoint, name))
+			if col == nil {
+				return lcaProbeLayout{}, ambiguousPickClone(ctx)
+			}
+			names[i] = col.Name
+		}
+	}
+	return buildLCAProbeColumnLayout(snapshot, endpoint, t.def.colNames, t.def.colTypes,
+		t.def.tarOnlyIdxes, names, true)
+}
+
 // buildLCAProbeColumnLayout selects compatible common columns from the LCA and
 // target layouts. The caller reconstructs target-only columns as NULL because
 // they are excluded from endpoint comparison and MERGE apply even when an
@@ -355,10 +378,7 @@ func probeDataBranchRows(
 		}
 		fullTargetLayout = true
 	} else {
-		lcaLayout, err = buildLCAProbeColumnLayout(
-			lcaTblDef, tblStuff.tarRel.GetTableDef(ctx), tblStuff.def.colNames, tblStuff.def.colTypes,
-			tblStuff.def.tarOnlyIdxes, tblStuff.def.lcaColNames, true,
-		)
+		lcaLayout, err = tblStuff.lcaProbeLayout(ctx, lcaTblDef)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -795,10 +815,7 @@ func runLCAProbeWithReaderFallbackWithPreopened(
 	for i := 0; i < rowCount; i++ {
 		inputKeys[string(pkVec.GetRawBytesAt(i))] = struct{}{}
 	}
-	lcaLayout, err := buildLCAProbeColumnLayout(
-		lcaTblDef, tblStuff.tarRel.GetTableDef(ctx), tblStuff.def.colNames, tblStuff.def.colTypes,
-		tblStuff.def.tarOnlyIdxes, tblStuff.def.lcaColNames, true,
-	)
+	lcaLayout, err := tblStuff.lcaProbeLayout(ctx, lcaTblDef)
 	if err != nil {
 		return executor.Result{}, err
 	}

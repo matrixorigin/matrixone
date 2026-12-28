@@ -33,15 +33,41 @@ insert into kp values(1,10),(2,20);
 begin;
 data branch create table kc from kp;
 update kc set v=92 where k=2;
+alter table kc algorithm=instant, rename column k to tmp_name;
+alter table kc algorithm=instant, rename column v to k;
+alter table kc algorithm=instant, rename column tmp_name to v;
 commit;
+alter table kc algorithm=instant, rename column k to tmp_name;
+alter table kc algorithm=instant, rename column v to k;
+alter table kc algorithm=instant, rename column tmp_name to v;
 alter table kp algorithm=instant, rename column k to id;
 alter table kc algorithm=instant, rename column k to ck;
 alter table kc algorithm=instant, rename column v to cv;
 create table mp(a int,b int,v int,primary key(a,b));
 insert into mp values(1,1,10),(1,2,20);
+begin;
 data branch create table mc from mp;
+alter table mc algorithm=instant, rename column a to tmp_name;
+alter table mc algorithm=instant, rename column b to a;
+alter table mc algorithm=instant, rename column tmp_name to b;
+commit;
+alter table mc algorithm=instant, rename column a to tmp_name;
+alter table mc algorithm=instant, rename column b to a;
+alter table mc algorithm=instant, rename column tmp_name to b;
 alter table mp algorithm=instant, rename column b to part_id;
 alter table mc algorithm=instant, rename column a to ca;
+create table sp(k int primary key,a int,b int);
+insert into sp values(1,10,20),(2,10,20);
+begin;
+data branch create table sc from sp;
+update sc set a=20,b=10 where k=2;
+alter table sc algorithm=instant, rename column a to tmp_name;
+alter table sc algorithm=instant, rename column b to a;
+alter table sc algorithm=instant, rename column tmp_name to b;
+commit;
+alter table sc algorithm=instant, rename column a to tmp_name;
+alter table sc algorithm=instant, rename column b to a;
+alter table sc algorithm=instant, rename column tmp_name to b;
 create snapshot g34787lo for account sys;
 update parent set v=52 where k<>6;
 delete from parent where k=6;
@@ -49,6 +75,7 @@ update arr set v='[5,6]' where k=1;
 update rp set w=51+k;
 update kp set v=60+id;
 update mp set v=70+part_id;
+update sp set a=52;
 create snapshot g34787hi for account sys;
 data branch pick parent into child between snapshot g34787lo and g34787hi keys(1);
 not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
@@ -123,6 +150,13 @@ select ca,b,v from mc order by ca,b;
 ➤ ca[4,32,0]  ¦  b[4,32,0]  ¦  v[4,32,0]  𝄀
 1  ¦  1  ¦  10  𝄀
 1  ¦  2  ¦  72
+data branch pick sp into sc between snapshot g34787lo and g34787hi keys(1) when conflict fail;
+data branch pick sp into sc between snapshot g34787lo and g34787hi keys(2) when conflict skip;
+not supported: DATA BRANCH PICK cannot determine inherited rows at clone commit for FAIL or SKIP
+select k,a,b from sc order by k;
+➤ k[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  𝄀
+1  ¦  52  ¦  20  𝄀
+2  ¦  20  ¦  10
 drop snapshot g34787hi;
 drop snapshot g34787lo;
 drop snapshot g34787old;

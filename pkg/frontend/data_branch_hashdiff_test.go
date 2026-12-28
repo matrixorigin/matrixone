@@ -1956,88 +1956,176 @@ func TestLCAProbeRenamedSnapshotSQLAndReaderParity(t *testing.T) {
 }
 
 func TestPickChildCommitRenamedColumns(t *testing.T) {
-	for _, mode := range []string{"sql", "reader"} {
-		t.Run(mode, func(t *testing.T) {
-			ctx := context.Background()
-			ctrl := gomock.NewController(t)
-			ses := newValidateSession(t)
-			mp := ses.proc.Mp()
-			tables := newTestBranchTableStuff(ctrl)
-			defer tables.retPool.freeAllRetBatches(mp)
-			fork, commit := types.BuildTS(10, 1), types.BuildTS(20, 2)
-			tables.tarRel.(*mock_frontend.MockRelation).EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
-			tables.baseRel.(*mock_frontend.MockRelation).EXPECT().GetTableID(gomock.Any()).Return(uint64(2)).AnyTimes()
-			tables.lcaRel = tables.tarRel
-			tables.def.colNames = []string{"new_pk", "new_v", "hidden"}
-			tables.def.baseColNames = []string{"child_pk", "child_v", "hidden"}
-			tables.def.baseLCAColNames = []string{"id", "v", "hidden"}
-			tables.def.lcaColNames = tables.def.colNames
-			for i, col := range tables.tarRel.GetTableDef(ctx).Cols {
-				col.Name = tables.def.colNames[i]
-			}
-			for i, col := range tables.baseRel.GetTableDef(ctx).Cols {
-				col.Name = tables.def.baseColNames[i]
-				col.ColId += 10
-			}
+	t.Run("replaced_column", func(t *testing.T) {
+		ctx := context.Background()
+		tables := newTestBranchTableStuff(gomock.NewController(t))
+		tables.lcaByIdentity = true
+		snapshot := newTestBranchTableDef("target", "name")
+		snapshot.Cols[1].Seqnum++
+		_, err := tables.lcaProbeLayout(ctx, snapshot)
+		require.EqualError(t, err, ambiguousPickClone(ctx).Error())
+		tables.def.tarOnlyIdxes = []int{1}
+		layout, err := tables.lcaProbeLayout(ctx, snapshot)
+		require.NoError(t, err)
+		require.Equal(t, []int{0, 2}, layout.targetIdxes)
+	})
 
-			txn := mock_frontend.NewMockTxnOperator(ctrl)
-			storage := mock_frontend.NewMockEngine(ctrl)
-			ses.txnHandler = &TxnHandler{storage: storage, txnOp: txn}
-			bh := mock_frontend.NewMockBackgroundExec(ctrl)
-			if mode == "reader" {
-				tables.lcaReaderProbeMode = &atomic.Bool{}
-				tables.lcaReaderProbeMode.Store(true)
-				original := scanSnapshotRelationWithPreopened
-				t.Cleanup(func() { scanSnapshotRelationWithPreopened = original })
-				scanSnapshotRelationWithPreopened = func(
-					_ context.Context, _ string, _ *Session, id uint64, ts types.TS, _ engine.Relation,
-					attrs []string, typs []types.Type, _ *plan.Expr, _ int, consume func(*batch.Batch) error,
-				) error {
-					if id == 1 {
-						require.Equal(t, fork, ts)
-						require.Equal(t, []string{"id", "v", "hidden"}, attrs)
-					} else {
-						require.Equal(t, commit, ts)
-						require.Equal(t, []string{"id", "at_creation", "hidden"}, attrs)
-					}
-					rows := buildIntDataBatch(t, mp, attrs, typs, [][]any{{int64(1), "10", "h"}})
-					defer rows.Clean(mp)
-					return consume(rows)
-				}
+	for _, tc := range []struct {
+		name      string
+		creation  []string
+		composite bool
+	}{
+		{"rename", []string{"child_id", "at_creation", "b"}, false},
+		{"swap_values", []string{"id", "b", "a"}, false},
+		{"swap_key_value", []string{"a", "id", "b"}, false},
+		{"swap_key_parts", []string{"a", "id", "b"}, true},
+	} {
+		for _, mode := range []string{"sql", "reader"} {
+			for _, changed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/changed=%t", tc.name, mode, changed), func(t *testing.T) {
+					testPickChildCommitColumns(t, mode, tc.creation, tc.composite, changed)
+				})
 			}
-			for _, side := range []struct {
-				id    uint64
-				at    types.TS
-				value string
-			}{{2, commit, "at_creation"}, {1, fork, "v"}} {
-				op := mock_frontend.NewMockTxnOperator(ctrl)
-				txn.EXPECT().CloneSnapshotOp(side.at.ToTimestamp()).Return(op)
-				rel := mock_frontend.NewMockRelation(ctrl)
-				def := newTestBranchTableDef("snapshot_table", side.value)
-				if side.id == 2 {
-					for _, col := range def.Cols {
-						col.ColId += 10
-					}
-				}
-				rel.EXPECT().GetTableDef(gomock.Any()).Return(def)
-				storage.EXPECT().GetRelationById(gomock.Any(), op, side.id).Return("db1", def.Name, rel, nil)
-				if mode == "sql" {
-					bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, sql string) error {
-						require.Contains(t, sql, side.at.ToString())
-						require.Contains(t, sql, "lca.`id`")
-						require.Contains(t, sql, "lca.`"+side.value+"`")
-						return nil
-					})
-					bh.EXPECT().GetExecResultSet().Return([]interface{}{buildLCAProbeResultSetWithRows(
-						[]interface{}{int64(0), int64(1), "10", "h"},
-					)})
-					bh.EXPECT().ClearExecResultSet()
-				}
+		}
+	}
+}
+
+func testPickChildCommitColumns(t *testing.T, mode string, creation []string, composite, changed bool) {
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	ses := newValidateSession(t)
+	mp := ses.proc.Mp()
+	tables := newTestBranchTableStuff(ctrl)
+	defer tables.retPool.freeAllRetBatches(mp)
+	fork, commit := types.BuildTS(10, 1), types.BuildTS(20, 2)
+	tables.lcaRel = tables.tarRel
+	tables.def.colNames = []string{"new_pk", "new_a", "b"}
+	tables.def.baseColNames = []string{"id", "a", "b"}
+	if creation[0] == "child_id" {
+		tables.def.baseColNames = []string{"child_pk", "child_a", "b"}
+	}
+	tables.def.baseLCAColNames = []string{"id", "a", "b"}
+	tables.def.lcaColNames = tables.def.colNames
+	tables.def.commonIdxes = []int{0, 1, 2}
+	tables.def.colTypes = []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_int64.ToType()}
+
+	parentRow := []any{int64(1), int64(10), int64(20)}
+	childRow := []any{int64(1), int64(10), int64(20)}
+	if changed {
+		// Swapping the values as well as their names fools a name-only comparison.
+		if creation[1] == "b" {
+			childRow[1], childRow[2] = childRow[2], childRow[1]
+		} else {
+			childRow[2] = int64(99)
+		}
+	}
+	if composite {
+		tables.def.pkKind, tables.def.pkColIdx, tables.def.pkColIdxes = compositeKind, 3, []int{0, 1}
+		tables.def.colNames = append(tables.def.colNames, catalog.CPrimaryKeyColName)
+		tables.def.baseColNames = append(tables.def.baseColNames, catalog.CPrimaryKeyColName)
+		tables.def.baseLCAColNames = append(tables.def.baseLCAColNames, catalog.CPrimaryKeyColName)
+		creation = append(creation, catalog.CPrimaryKeyColName)
+		tables.def.colTypes = append(tables.def.colTypes, types.T_varchar.ToType())
+		packer := types.NewPacker()
+		defer packer.Close()
+		packer.EncodeInt64(1)
+		packer.EncodeInt64(10)
+		parentRow = append(parentRow, string(packer.GetBuf()))
+		childRow = append(childRow, string(packer.GetBuf()))
+	}
+	setSchema := func(def *plan.TableDef, id uint64, names []string) {
+		def.TblId = id
+		def.Cols = nil
+		for i, name := range names {
+			def.Cols = append(def.Cols, &plan.ColDef{
+				Name: name, ColId: id*10 + uint64(i+1), Seqnum: uint32(i),
+				Typ: plan.Type{Id: int32(tables.def.colTypes[i].Oid)},
+			})
+		}
+		def.Pkey = &plan.PrimaryKeyDef{Names: names[:len(tables.def.pkColIdxes)], PkeyColName: names[tables.def.pkColIdx]}
+	}
+	for i, rel := range []engine.Relation{tables.tarRel, tables.baseRel} {
+		id := uint64(i + 1)
+		rel.(*mock_frontend.MockRelation).EXPECT().GetTableID(gomock.Any()).Return(id).AnyTimes()
+		setSchema(rel.GetTableDef(ctx), id, [][]string{tables.def.colNames, tables.def.baseColNames}[i])
+	}
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	ses.txnHandler = &TxnHandler{storage: storage, txnOp: txn}
+	bh := mock_frontend.NewMockBackgroundExec(ctrl)
+	if mode == "reader" {
+		tables.lcaReaderProbeMode = &atomic.Bool{}
+		tables.lcaReaderProbeMode.Store(true)
+		original := scanSnapshotRelationWithPreopened
+		t.Cleanup(func() { scanSnapshotRelationWithPreopened = original })
+		scanSnapshotRelationWithPreopened = func(
+			_ context.Context, _ string, _ *Session, id uint64, ts types.TS, _ engine.Relation,
+			attrs []string, typs []types.Type, _ *plan.Expr, _ int, consume func(*batch.Batch) error,
+		) error {
+			row := parentRow
+			if id == 1 {
+				require.Equal(t, fork, ts)
+				require.Equal(t, tables.def.baseLCAColNames, attrs)
+			} else {
+				require.Equal(t, commit, ts)
+				require.Equal(t, creation, attrs)
+				row = childRow
 			}
-			keys := buildIntDataBatch(t, mp, []string{"id"}, tables.def.colTypes[:1], [][]any{{int64(1)}})
-			defer keys.Clean(mp)
-			require.NoError(t, checkPickChildCommit(ctx, ses, bh, tables, fork, commit, keys.Vecs[0]))
-		})
+			rows := buildIntDataBatch(t, mp, attrs, typs, [][]any{row})
+			defer rows.Clean(mp)
+			return consume(rows)
+		}
+	}
+	for _, side := range []struct {
+		id    uint64
+		at    types.TS
+		names []string
+		row   []any
+	}{{2, commit, creation, childRow}, {1, fork, tables.def.baseLCAColNames, parentRow}} {
+		op := mock_frontend.NewMockTxnOperator(ctrl)
+		txn.EXPECT().CloneSnapshotOp(side.at.ToTimestamp()).Return(op)
+		rel := mock_frontend.NewMockRelation(ctrl)
+		def := &plan.TableDef{Name: "snapshot_table", DbName: "db1"}
+		setSchema(def, side.id, side.names)
+		rel.EXPECT().GetTableDef(gomock.Any()).Return(def)
+		storage.EXPECT().GetRelationById(gomock.Any(), op, side.id).Return("db1", def.Name, rel, nil)
+		if mode == "sql" {
+			bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, sql string) error {
+				require.Contains(t, sql, side.at.ToString())
+				projection, join, _ := strings.Cut(sql, " on ")
+				var cols []string
+				for _, name := range side.names {
+					cols = append(cols, "lca."+quoteIdentifierForSQL(name))
+				}
+				require.Contains(t, projection, strings.Join(cols, ", "))
+				for _, idx := range tables.def.pkColIdxes {
+					require.Contains(t, join, cols[idx])
+				}
+				return nil
+			})
+			result := &MysqlResultSet{}
+			for _, name := range append([]string{"ordinal"}, side.names...) {
+				col := &MysqlColumn{}
+				col.SetName(name)
+				col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+				if name == catalog.CPrimaryKeyColName {
+					col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+				}
+				result.AddColumn(col)
+			}
+			result.AddRow(append([]any{int64(0)}, side.row...))
+			bh.EXPECT().GetExecResultSet().Return([]interface{}{result})
+			bh.EXPECT().ClearExecResultSet()
+		}
+	}
+	pk := tables.def.pkColIdx
+	keys := buildIntDataBatch(t, mp, []string{"id"}, tables.def.colTypes[pk:pk+1], [][]any{{parentRow[pk]}})
+	defer keys.Clean(mp)
+	err := checkPickChildCommit(ctx, ses, bh, tables, fork, commit, keys.Vecs[0])
+	if changed {
+		require.EqualError(t, err, ambiguousPickClone(ctx).Error())
+	} else {
+		require.NoError(t, err)
 	}
 }
 

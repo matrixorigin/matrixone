@@ -375,6 +375,7 @@ type tableStuff struct {
 	lcaRel          engine.Relation
 	lcaRelSnapshot  types.TS // snapshot at which lcaRel was opened
 	lcaProbeTableId uint64   // nonzero when the probe uses a different generation from lcaRel
+	lcaByIdentity   bool     // map an endpoint to an earlier schema of the same physical table
 	// lcaStart is a lower collection bound proven by visibility or creation.
 	lcaStart          types.TS
 	lcaHasZeroHistory bool
