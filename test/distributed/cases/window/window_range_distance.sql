@@ -64,4 +64,16 @@ deallocate prepare tiny;
 create table exact_edges(id int primary key, p decimal(22,20), f decimal(22,20));
 insert into exact_edges values (1,0,0),(2,12.125,11.875);
 select id, count(*) over (order by p range 12.125e0 preceding) as cap_p, count(*) over (order by f range between 11.875e0 following and unbounded following) as min_f from exact_edges order by id;
+-- BIT limits the stored key width. RANGE distances are numeric, including text markers.
+create table bit_keys(id int primary key, k bit(8));
+insert into bit_keys values (1,100),(2,101),(3,101),(4,102);
+select id, count(*) over (order by k range 256 preceding) as cap_k, count(*) over (order by k range between 0.25 following and unbounded following) as min_k from bit_keys order by id;
+prepare bit_dist from 'select id, count(*) over (order by k range ? preceding) as cap_k, count(*) over (order by k range between ? following and unbounded following) as min_k from bit_keys order by id';
+set @lo = '0';
+set @hi = '0.25';
+execute bit_dist using @lo, @hi;
+set @lo = '1';
+set @hi = '0';
+execute bit_dist using @lo, @hi;
+deallocate prepare bit_dist;
 drop database window_range_distance;

@@ -3378,22 +3378,6 @@ func searchLeftBound(loc *time.Location, start, end, rowIdx int, vec *vector.Vec
 	var left int
 	// typeswitch:partial RANGE bound arithmetic supports only float32 and float64 among floating-point types.
 	switch vec.GetType().Oid {
-	case types.T_bit:
-		col := vector.MustFixedColNoTypeCheck[uint64](vec)
-		cmpl := genericGreater[uint64]
-		if desc {
-			cmpl = genericLess[uint64]
-		}
-		if expr == nil {
-			left = genericSearchLeft(start, end-1, col, col[rowIdx], genericEqual[uint64], cmpl)
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U64Val).U64Val
-			bound, aboveDomain, ok := uint64RangeBound(col[rowIdx], c, !plus)
-			if !ok {
-				return outOfDomainRangeBoundary(start, end, aboveDomain, desc), nil
-			}
-			left = genericSearchLeft(start, end-1, col, bound, genericEqual[uint64], cmpl)
-		}
 	case types.T_int8:
 		col := vector.MustFixedColNoTypeCheck[int8](vec)
 		cmpl := genericGreater[int8]
@@ -3515,7 +3499,7 @@ func searchLeftBound(loc *time.Location, start, end, rowIdx int, vec *vector.Vec
 			}
 			left = genericSearchLeft(start, end-1, col, bound, genericEqual[uint32], cmpl)
 		}
-	case types.T_uint64:
+	case types.T_bit, types.T_uint64:
 		col := vector.MustFixedColNoTypeCheck[uint64](vec)
 		cmpl := genericGreater[uint64]
 		if desc {
@@ -3916,22 +3900,6 @@ func searchRightWithLocation(loc *time.Location, start, end, rowIdx int, vec *ve
 
 	var right int
 	switch vec.GetType().Oid {
-	case types.T_bit:
-		col := vector.MustFixedColNoTypeCheck[uint64](vec)
-		cmpl := genericGreater[uint64]
-		if desc {
-			cmpl = genericLess[uint64]
-		}
-		if expr == nil {
-			right = genericSearchEqualRight(rowIdx, end-1, col, col[rowIdx], genericEqual[uint64])
-		} else {
-			c := expr.Expr.(*plan.Expr_Lit).Lit.Value.(*plan.Literal_U64Val).U64Val
-			bound, aboveDomain, ok := uint64RangeBound(col[rowIdx], c, sub)
-			if !ok {
-				return outOfDomainRangeBoundary(start, end, aboveDomain, desc), nil
-			}
-			right = genericSearchRight(start, end-1, col, bound, genericEqual[uint64], cmpl)
-		}
 	case types.T_int8:
 		col := vector.MustFixedColNoTypeCheck[int8](vec)
 		cmpl := genericGreater[int8]
@@ -4053,7 +4021,7 @@ func searchRightWithLocation(loc *time.Location, start, end, rowIdx int, vec *ve
 			}
 			right = genericSearchRight(start, end-1, col, bound, genericEqual[uint32], cmpl)
 		}
-	case types.T_uint64:
+	case types.T_bit, types.T_uint64:
 		col := vector.MustFixedColNoTypeCheck[uint64](vec)
 		cmpl := genericGreater[uint64]
 		if desc {

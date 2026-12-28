@@ -1380,6 +1380,11 @@ func bindRangeRounding(ctx context.Context, proc *process.Process, name string, 
 // insertion boundary.
 func rangeFrameBoundType(orderType plan.Type) *plan.Type {
 	switch types.T(orderType.Id) {
+	case types.T_bit:
+		// BIT keys already use uint64 arithmetic. A BIT(n) cast would
+		// limit the distance to n bits and interpret text as raw bytes.
+		typ := types.T_uint64.ToType().PlanType()
+		return &typ
 	case types.T_int8, types.T_int16, types.T_int32:
 		typ := types.T_int64.ToType().PlanType()
 		return &typ
