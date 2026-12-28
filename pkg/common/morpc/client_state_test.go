@@ -579,6 +579,7 @@ func TestPoolReturnDuringQueuedExpansion(t *testing.T) {
 	}
 	pool := []Backend{a, b}
 	state.watchPoolUnlockLocked(pool)
+	require.True(t, state.poolLocked())
 	first := state.reuse.Load()
 	require.NotNil(t, first)
 	state.watchPoolUnlockLocked(pool)
@@ -593,6 +594,7 @@ func TestPoolReturnDuringQueuedExpansion(t *testing.T) {
 	}()
 	b.Unlock()
 	<-unlocked
+	require.False(t, state.poolLocked())
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	var start time.Time
@@ -608,6 +610,7 @@ func TestPoolReturnDuringQueuedExpansion(t *testing.T) {
 	state.watchPoolUnlockLocked(pool)
 	next := state.reuse.Load()
 	require.NotSame(t, first, next)
+	require.True(t, state.poolLocked())
 	select {
 	case <-next.done:
 		t.Fatal("stale return notified the next cohort")
@@ -623,14 +626,85 @@ func TestPoolReturnDuringQueuedExpansion(t *testing.T) {
 	state.watchPoolUnlockLocked(pool)
 	require.Nil(t, state.reuse.Load(), "no eligible old connection remains")
 
-	// Simulate an unlock between the caller's pool miss and subscription.
 	b.atomic.lastActiveTime.Store(time.Now())
+	b.Lock()
 	state.watchPoolUnlockLocked(pool)
+	require.NotNil(t, state.reuse.Load())
+	require.False(t, state.poolLocked(), "a partial watch cannot certify the whole pool")
+	b.Unlock()
+
+	// Simulate an unlock between the caller's pool miss and subscription.
+	state.watchPoolUnlockLocked(pool)
+	require.False(t, state.poolLocked())
 	select {
 	case <-state.reuse.Load().done:
 	default:
 		t.Fatal("missed an already returned backend")
 	}
+}
+
+func TestParallelExpansionAdmission(t *testing.T) {
+	// Hold the queue instead of racing real workers to exercise both orders.
+	m := newClientGCManager()
+	defer m.cancelCreate()
+	m.createC = make(chan createRequest, 1)
+	c := &client{gcManager: m, logger: logutil.GetGlobalLogger()}
+	c.options.enableAutoCreate = true
+	c.options.maxBackendsPerHost = 3
+	rb := &remoteBackend{}
+	rb.atomic.lastActiveTime.Store(time.Now())
+	rb.Lock()
+	c.mu.backends = map[string][]Backend{"peer": {rb}}
+	c.mu.ops = map[string]*op{"peer": {}}
+	c.mu.creating = make(map[string]*backendCreateState)
+	c.mu.backendGeneration = make(map[string]*backendGeneration)
+	miss := func(exclusive bool) *backendCreateState {
+		_, state, err := c.getBackendForOperation("peer", exclusive)
+		require.ErrorIs(t, err, ErrBackendCreating)
+		return state
+	}
+	head := miss(true)
+	require.Len(t, m.createC, 1)
+	require.Same(t, head, (<-m.createC).state)
+	require.Same(t, head, miss(true))
+	require.Nil(t, head.companion, "default clients must coalesce")
+	WithClientParallelStreamExpansion()(c)
+	require.Same(t, head, miss(false))
+	require.Empty(t, m.createC)
+	m.createC <- createRequest{}
+	require.Same(t, head, miss(true)) // queue full, keep the original
+	<-m.createC
+	require.Same(t, head, miss(true))
+	require.Empty(t, m.createC, "do not retry for every waiter")
+
+	rb.Unlock()
+	rb.Lock()
+	require.Same(t, head, miss(true)) // arm a new observation
+	c.options.maxBackendsPerHost = 2
+	require.Same(t, head, miss(true))
+	require.Nil(t, head.companion, "no room for a second connection")
+	c.options.maxBackendsPerHost = 3
+	require.Same(t, head, miss(true))
+	next := head.companion
+	require.NotNil(t, next)
+	require.Len(t, m.createC, 1)
+	require.Same(t, next, (<-m.createC).state)
+	require.Same(t, head, miss(true))
+	require.Empty(t, m.createC)
+
+	c.releaseBackendCreate("peer", head)
+	require.Same(t, next, miss(true), "promote without re-enqueue")
+	require.Same(t, next, miss(true))
+	last := next.companion
+	require.NotNil(t, last)
+	c.mu.Lock()
+	c.invalidateBackendCreateLocked("peer")
+	c.mu.Unlock()
+	for _, state := range []*backendCreateState{head, next, last} {
+		require.True(t, backendCreateDone(state))
+		require.ErrorIs(t, state.ctx.Err(), context.Canceled)
+	}
+	require.Empty(t, c.mu.creating)
 }
 
 func TestPoolHintDoesNotExemptNewCreateOrHideFailure(t *testing.T) {
