@@ -759,7 +759,16 @@ func (db *txnDatabase) getTableItem(
 		AccountId:  accountID,
 		Ts:         db.op.SnapshotTS(),
 	}
-	c := engine.GetLatestCatalogCache()
+	var c *cache.CatalogCache
+	var pin cache.AccountPin
+	var err error
+	if db.databaseId == catalog.MO_CATALOG_ID && catalog.IsSystemTableByName(name) {
+		// These are always in the cache, and loading an account reads them.
+		c = engine.GetLatestCatalogCache()
+	} else if c, pin, err = engine.acquireCatalog(ctx, accountID); err != nil {
+		return nil, err
+	}
+	defer pin.Release()
 	ok, err := c.GetTableWithSchema(ctx, &item)
 	if err != nil {
 		return nil, err
@@ -783,7 +792,7 @@ func (db *txnDatabase) getTableItem(
 			}
 		}
 		var tableitem *cache.TableItem
-		if !c.CanServe(types.TimestampToTS(db.op.SnapshotTS())) {
+		if !c.CanServeAccount(pin, types.TimestampToTS(db.op.SnapshotTS())) {
 			logutil.Info("FIND_TABLE loadTableFromStorage", zap.String("table", name), zap.Uint32("accountID", accountID), zap.String("txn", db.op.Txn().DebugString()), zap.String("cacheTS", c.GetStartTS().ToString()))
 			if tableitem, err = db.loadTableFromStorage(ctx, accountID, name); err != nil {
 				return nil, err
