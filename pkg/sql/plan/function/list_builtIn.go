@@ -15269,6 +15269,13 @@ var supportedOthersBuiltIns = []FuncNew{
 				retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
 				newOp:      func() executeLogicOfOverload { return checkConstraintAssert },
 			},
+			{
+				overloadId: 2,
+				args:       []types.T{types.T_bool, types.T_varchar, types.T_bool, types.T_int64},
+				volatile:   true,
+				retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+				newOp:      func() executeLogicOfOverload { return checkConstraintAssert },
+			},
 		},
 	},
 
@@ -15688,7 +15695,7 @@ func checkConstraintAssert(parameters []*vector.Vector, result vector.FunctionRe
 		flag, isNull := checkFlags.GetValue(i)
 		if isNull || !flag {
 			ignore := false
-			if len(parameters) == 3 {
+			if len(parameters) >= 3 {
 				mode, null := vector.GenerateFunctionFixedTypeParameter[bool](parameters[2]).GetValue(i)
 				ignore = !null && mode
 			}
@@ -15696,7 +15703,12 @@ func checkConstraintAssert(parameters []*vector.Vector, result vector.FunctionRe
 				return moerr.NewConstraintViolation(proc.Ctx, errMsg)
 			}
 			if warnings != nil {
-				warnings.AddWarning(moerr.ER_CHECK_CONSTRAINT_VIOLATED, func() string { return errMsg })
+				if len(parameters) == 4 {
+					ordinal, _ := vector.GenerateFunctionFixedTypeParameter[int64](parameters[3]).GetValue(i)
+					warnings.AddConstraintWarning(moerr.ER_CHECK_CONSTRAINT_VIOLATED, func() (string, bool) { return errMsg, true }, uint64(ordinal))
+				} else {
+					warnings.AddConstraintWarning(moerr.ER_CHECK_CONSTRAINT_VIOLATED, func() (string, bool) { return errMsg, true })
+				}
 			}
 			res.AppendMustValue(false)
 			continue

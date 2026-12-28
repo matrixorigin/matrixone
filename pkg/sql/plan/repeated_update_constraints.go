@@ -28,7 +28,7 @@ import (
 // current values, so it cannot manufacture a candidate from absent inputs.
 func appendRepeatedCandidate(
 	builder *QueryBuilder, bindCtx *BindContext, last int32, table *planpb.TableDef,
-	rowID, activePos int, current []int, names []string, values []int, isIgnore bool,
+	rowID, activePos int, current []int, names []string, values []int, isIgnore bool, ordinal int,
 ) (int32, []string, []int, int, error) {
 	generated, err := affectedGeneratedColumns(table, names)
 	if err != nil {
@@ -96,7 +96,11 @@ func appendRepeatedCandidate(
 		if err != nil {
 			return -1, nil, nil, 0, err
 		}
-		assert, err := bindCheckAssertion(builder, pass, makePlan2StringConstExprWithType(fmt.Sprintf("Check constraint '%s' is violated", check.Name)), isIgnore)
+		var rowOrdinal *planpb.Expr
+		if ordinal >= 0 {
+			rowOrdinal = input[ordinal]
+		}
+		assert, err := bindCheckAssertion(builder, pass, makePlan2StringConstExprWithType(fmt.Sprintf("Check constraint '%s' is violated", check.Name)), isIgnore, rowOrdinal)
 		if err != nil {
 			return -1, nil, nil, 0, err
 		}

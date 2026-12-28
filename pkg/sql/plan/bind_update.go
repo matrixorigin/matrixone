@@ -207,7 +207,7 @@ func updateOldKeys(t *TableDef, parts []string, projs *[]*Expr, tag, pos int32) 
 
 func (builder *QueryBuilder) appendUpdatedPrimaryKeyDedup(
 	bindCtx *BindContext, tableDef *TableDef, objRef *ObjectRef, input int32,
-	oldKeys []plan.ColRef, newKey *Expr, action plan.Node_OnDuplicateAction,
+	oldKeys []plan.ColRef, newKey *Expr, action plan.Node_OnDuplicateAction, warningOrdinal *Expr,
 ) (int32, error) {
 	scanTag := builder.genNewBindTag()
 	scan := builder.appendNode(&plan.Node{
@@ -242,6 +242,7 @@ func (builder *QueryBuilder) appendUpdatedPrimaryKeyDedup(
 		OnDuplicateAction: action,
 		DedupColName:      name,
 		DedupColTypes:     keyTypes,
+		WarningOrdinal:    DeepCopyExpr(warningOrdinal),
 		DedupJoinCtx:      &plan.DedupJoinCtx{OldColList: oldKeys},
 	}, bindCtx), nil
 }
@@ -578,6 +579,42 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		lastNodeID = builder.appendNode(selectNode, bindCtx)
 	}
 
+	// Preserve the selected row order before CHECK, snapshot probes and key
+	// arbitration can reject or reorder rows. Conversion-only updates do not
+	// need an ordinal column.
+	warningOrdinalPos := int32(-1)
+	var warningOrdinalType plan.Type
+	if stmt.Ignore && !builder.singleUpdateCandidate(lastNodeID) {
+		for i, table := range dmlCtx.tableDefs {
+			if len(dmlCtx.updateCol2Expr[i]) == 0 {
+				continue
+			}
+			keyChanged, keyErr := singleTableUpdateMayChangeUniqueKey(table, dmlCtx.aliases[i], newColName2Idx)
+			if keyErr != nil {
+				return 0, keyErr
+			}
+			if !keyChanged && len(table.EnforcedChecks()) == 0 {
+				continue
+			}
+			project := getProjectionByLastNodeWithTag(builder, lastNodeID, selectNodeTag)
+			window, seq, e := builder.numberDMLRows(bindCtx, lastNodeID)
+			if e != nil {
+				return 0, e
+			}
+			warningOrdinalPos, warningOrdinalType = int32(len(project)), seq.Typ
+			selectNodeTag = builder.genNewBindTag()
+			selectNode = &plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{window}, BindingTags: []int32{selectNodeTag}, ProjectList: append(project, seq)}
+			lastNodeID = builder.appendNode(selectNode, bindCtx)
+			break
+		}
+	}
+	warningOrdinal := func(tag int32) *Expr {
+		if warningOrdinalPos < 0 {
+			return nil
+		}
+		return GetColExpr(warningOrdinalType, tag, warningOrdinalPos)
+	}
+
 	fkChecksEnabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
 	if err != nil {
 		return 0, err
@@ -626,7 +663,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		if len(tableDef.Checks) > 0 {
 			lastNodeID, err = appendCheckConstraintPlanWithColLookup(
 				builder, bindCtx, tableDef, lastNodeID, selectNodeTag,
-				func(name string, _ int32) (int32, bool) { return lookup(name) }, stmt.Ignore)
+				func(name string, _ int32) (int32, bool) { return lookup(name) }, stmt.Ignore, warningOrdinal(selectNodeTag))
 			if err != nil {
 				return 0, err
 			}
@@ -830,7 +867,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 				newPK := GetColExpr(pkTyp, newProjTag, newColName2Idx[alias+"."+pkName])
 				lastNodeID, err = builder.appendUpdatedPrimaryKeyDedup(bindCtx, tableDef, dmlCtx.objRefs[i], lastNodeID,
 					updateOldKeys(tableDef, tableDef.Pkey.Names, &newProjNode.ProjectList, newProjTag, oldColName2Idx[alias+"."+pkName]),
-					newPK, onDuplicateAction)
+					newPK, onDuplicateAction, warningOrdinal(newProjTag))
 				if err != nil {
 					return 0, err
 				}
@@ -992,6 +1029,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					OnDuplicateAction: onDuplicateAction,
 					DedupColName:      dedupColName,
 					DedupColTypes:     dedupColTypes,
+					WarningOrdinal:    warningOrdinal(newProjTag),
 					DedupJoinCtx: &plan.DedupJoinCtx{
 						OldColList: updateOldKeys(tableDef, idxDef.Parts, &newProjNode.ProjectList, newProjTag, oldColName2Idx[idxTableDef.Name+"."+catalog.IndexTableIndexColName]),
 					},

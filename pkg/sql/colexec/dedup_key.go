@@ -92,7 +92,7 @@ func FormatDedupKey(vec *vector.Vector, row int, colTypes []plan.Type) (string, 
 
 // RecordDuplicateWarning never alters a row's IGNORE disposition. The batch
 // counts even a key which is missing or cannot be formatted.
-func RecordDuplicateWarning(warnings *process.WarningDiagnosticBatch, vec *vector.Vector, row int, name string, colTypes []plan.Type) {
+func RecordDuplicateWarning(warnings *process.WarningDiagnosticBatch, vec *vector.Vector, row int, name string, colTypes []plan.Type, ordinal ...uint64) {
 	if warnings == nil {
 		return
 	}
@@ -102,7 +102,7 @@ func RecordDuplicateWarning(warnings *process.WarningDiagnosticBatch, vec *vecto
 			return "", false
 		}
 		return moerr.NewDuplicateEntryNoCtx(key, name).Error(), true
-	})
+	}, ordinal...)
 }
 
 func formatDedupWarningKey(vec *vector.Vector, row int, name string, colTypes []plan.Type) (key string, err error) {
@@ -135,10 +135,26 @@ func formatDedupWarningKey(vec *vector.Vector, row int, name string, colTypes []
 	return FormatDedupKey(vec, row, colTypes)
 }
 
+// WarningRowOrdinal reads a retained statement ordinal, independent of batch splits.
+func WarningRowOrdinal(bat *batch.Batch, row int, ordinalCol int32) []uint64 {
+	if ordinalCol <= 0 || bat == nil || int(ordinalCol) > len(bat.Vecs) {
+		return nil
+	}
+	vec := bat.Vecs[ordinalCol-1]
+	if vec == nil || vec.GetType().Oid != types.T_int64 || row < 0 || row >= vec.Length() || vec.IsNull(uint64(row)) {
+		return nil
+	}
+	return []uint64{uint64(vector.GetFixedAtNoTypeCheck[int64](vec, row))}
+}
+
 // RecordDuplicateWarningForBatch reads display values from the rejected row.
 // Only column references, known key wrappers and immutable literals are
 // inspected. If available, an already evaluated key is a formatting fallback.
 func RecordDuplicateWarningForBatch(warnings *process.WarningDiagnosticBatch, bat *batch.Batch, row int, keyExprs []*plan.Expr, name string, colTypes []plan.Type, evaluated ...*vector.Vector) {
+	RecordOrderedDuplicateWarningForBatch(warnings, bat, row, 0, keyExprs, name, colTypes, evaluated...)
+}
+
+func RecordOrderedDuplicateWarningForBatch(warnings *process.WarningDiagnosticBatch, bat *batch.Batch, row int, ordinalCol int32, keyExprs []*plan.Expr, name string, colTypes []plan.Type, evaluated ...*vector.Vector) {
 	if warnings == nil {
 		return
 	}
@@ -166,7 +182,7 @@ func RecordDuplicateWarningForBatch(warnings *process.WarningDiagnosticBatch, ba
 			return "", false
 		}
 		return moerr.NewDuplicateEntryNoCtx(key, name).Error(), true
-	})
+	}, WarningRowOrdinal(bat, row, ordinalCol)...)
 }
 
 func formatDedupWarningExpr(bat *batch.Batch, row int, expr *plan.Expr, name string, colTypes []plan.Type) (string, bool) {

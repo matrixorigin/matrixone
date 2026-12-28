@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"reflect"
 	"time"
 	"unsafe"
 
@@ -94,35 +93,8 @@ func encodeScope(s *Scope) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := validateRemoteIgnoreCheckPipelineProtocol(s.Proc, p); err != nil {
-		return nil, err
-	}
+
 	return p.Marshal()
-}
-
-// Validate again when sending a physical scope, in case capability changed
-// after compilation. Inspect executable expressions, not the full logical query
-// attached to the scope (which may also describe coordinator-only operators).
-func validateRemoteIgnoreCheckPipelineProtocol(proc *process.Process, p *pipeline.Pipeline) error {
-	if pipelineRequiresIgnoreWarnings(reflect.ValueOf(p)) {
-		if !supportsRemoteIgnoreWarnings(proc, ignoreWarningPipelineTargets(p, nil)...) {
-			return moerr.NewNotSupportedNoCtxf("IGNORE constraint diagnostics require MORPC protocol version %d", defines.MORPCVersion15)
-		}
-	}
-	return nil
-}
-
-func ignoreWarningPipelineTargets(p *pipeline.Pipeline, targets []string) []string {
-	if p == nil {
-		return targets
-	}
-	if addr := p.GetNode().GetAddr(); addr != "" {
-		targets = append(targets, addr)
-	}
-	for _, child := range p.Children {
-		targets = ignoreWarningPipelineTargets(child, targets)
-	}
-	return targets
 }
 
 func icebergPlanningStatsToPipeline(stats process.ParquetProfileStats) *pipeline.IcebergPlanningStats {
@@ -695,6 +667,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			DistinctProbe:          t.DistinctProbe,
 			DuplicateWarningName:   t.DuplicateWarningName,
 			DuplicateWarningTypes:  t.DuplicateWarningTypes,
+			WarningOrdinal:         t.WarningOrdinal,
 			IsShuffle:              t.IsShuffle,
 			ShuffleIdx:             t.ShuffleIdx,
 			RelList:                relList,
@@ -874,6 +847,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			OnDuplicateAction:         t.OnDuplicateAction,
 			DedupColName:              t.DedupColName,
 			DedupColTypes:             t.DedupColTypes,
+			WarningOrdinal:            t.WarningOrdinal,
 			DelColIdx:                 t.DelColIdx,
 			DedupDeleteMarkerColIdx:   t.DedupDeleteMarkerColIdx,
 			DedupDeleteKeepColIdxList: t.DedupDeleteKeepColIdxList,
@@ -898,6 +872,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			DedupBuildKeepLast:              t.DedupBuildKeepLast,
 			DedupColName:                    t.DedupColName,
 			DedupColTypes:                   t.DedupColTypes,
+			WarningOrdinal:                  t.WarningOrdinal,
 			DelColIdx:                       t.DelColIdx,
 			DedupDeleteMarkerColIdx:         t.DedupDeleteMarkerColIdx,
 			DedupDeleteKeepColIdxList:       t.DedupDeleteKeepColIdxList,
@@ -1199,6 +1174,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.CanSkipProbe = t.CanSkipProbe
 		arg.DistinctProbe = t.DistinctProbe
 		arg.DuplicateWarningName, arg.DuplicateWarningTypes = t.DuplicateWarningName, t.DuplicateWarningTypes
+		arg.WarningOrdinal = t.WarningOrdinal
 		arg.IsShuffle = t.IsShuffle
 		arg.ShuffleIdx = t.ShuffleIdx
 		arg.JoinMapTag = t.JoinMapTag
@@ -1401,6 +1377,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.OnDuplicateAction = t.OnDuplicateAction
 		arg.DedupColName = t.DedupColName
 		arg.DedupColTypes = t.DedupColTypes
+		arg.WarningOrdinal = t.WarningOrdinal
 		arg.DelColIdx = t.DelColIdx
 		arg.DedupDeleteMarkerColIdx = t.DedupDeleteMarkerColIdx
 		arg.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList
@@ -1425,6 +1402,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.DedupBuildKeepLast = t.DedupBuildKeepLast
 		arg.DedupColName = t.DedupColName
 		arg.DedupColTypes = t.DedupColTypes
+		arg.WarningOrdinal = t.WarningOrdinal
 		arg.DelColIdx = t.DelColIdx
 		arg.DedupDeleteMarkerColIdx = t.DedupDeleteMarkerColIdx
 		arg.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList

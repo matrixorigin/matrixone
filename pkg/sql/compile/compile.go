@@ -1183,16 +1183,10 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		return nil, err
 	}
 	c.execType = vectorQueryExecType(plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry)
+
 	c.cnList, err = c.scheduleQueryWorkers()
 	if err != nil {
 		return nil, err
-	}
-	if c.execType == plan2.ExecTypeAP_MULTICN && queryRequiresIgnoreWarningProtocol(qry) && !c.supportsDistributedIgnoreWarnings() {
-		c.execType = plan2.ExecTypeAP_ONECN
-		c.cnList, err = c.scheduleQueryWorkers()
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	if c.isPrepare && !c.IsTpQuery() {
@@ -4362,19 +4356,10 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) ensureCoordinatorOnlyFunctions(node *plan.Node, ss []*Scope) []*Scope {
-	if c.scopesRunOnCoordinator(ss) || (!nodeHasCoordinatorOnlyFunction(node) && !c.needsCoordinatorIgnoreCheck(node, ss)) {
+	if !nodeHasCoordinatorOnlyFunction(node) || c.scopesRunOnCoordinator(ss) {
 		return ss
 	}
 	return []*Scope{c.newMergeScope(ss)}
-}
-
-// IGNORE-aware CHECK is semantically different on a pre-v15 CN.
-func (c *Compile) needsCoordinatorIgnoreCheck(node *plan.Node, scopes []*Scope) bool {
-	return nodeHasEncodedFunction(node, isIgnoreCheckFunction) && !c.supportsDistributedIgnoreWarnings(scopes)
-}
-
-func statementIgnoreEnabled(proc *process.Process) bool {
-	return proc != nil && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore()
 }
 
 func (c *Compile) scopesRunOnCoordinator(ss []*Scope) bool {
@@ -4457,55 +4442,48 @@ func selectNodeHasEffects(node *plan.Node) bool {
 
 // NodeHasFunction checks the expressions evaluated by a bound plan node.
 func NodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
-	return nodeHasEncodedFunction(node, func(encoded int64) bool {
-		id, _ := function.DecodeOverloadID(encoded)
-		return matches(id)
-	})
-}
-
-func nodeHasEncodedFunction(node *plan.Node, matches func(int64) bool) bool {
 	if node == nil {
 		return false
 	}
-	if exprsHaveEncodedFunction(node.ProjectList, matches) ||
-		exprsHaveEncodedFunction(node.OnList, matches) ||
-		exprsHaveEncodedFunction(node.FilterList, matches) ||
-		exprsHaveEncodedFunction(node.GroupBy, matches) ||
-		exprsHaveEncodedFunction(node.AggList, matches) ||
-		exprsHaveEncodedFunction(node.WinSpecList, matches) ||
+	if exprsHaveFunction(node.ProjectList, matches) ||
+		exprsHaveFunction(node.OnList, matches) ||
+		exprsHaveFunction(node.FilterList, matches) ||
+		exprsHaveFunction(node.GroupBy, matches) ||
+		exprsHaveFunction(node.AggList, matches) ||
+		exprsHaveFunction(node.WinSpecList, matches) ||
 		orderBySpecsHaveFunction(node.OrderBy, matches) ||
-		exprHasEncodedFunction(node.Limit, matches) ||
-		exprHasEncodedFunction(node.Offset, matches) ||
-		exprsHaveEncodedFunction(node.TblFuncExprList, matches) ||
-		exprsHaveEncodedFunction(node.BlockFilterList, matches) ||
-		runtimeFilterSpecsHaveEncodedFunction(node.RuntimeFilterProbeList, matches) ||
-		runtimeFilterSpecsHaveEncodedFunction(node.RuntimeFilterBuildList, matches) ||
-		exprHasEncodedFunction(node.Interval, matches) ||
-		exprHasEncodedFunction(node.Sliding, matches) ||
-		exprHasEncodedFunction(node.Timestamp, matches) ||
-		exprHasEncodedFunction(node.WEnd, matches) ||
-		exprsHaveEncodedFunction(node.TimeWindowPartitionBy, matches) ||
-		exprsHaveEncodedFunction(node.FillVal, matches) ||
-		exprHasEncodedFunction(node.SingleJoinDistinctKey, matches) {
+		ExprHasFunction(node.Limit, matches) ||
+		ExprHasFunction(node.Offset, matches) ||
+		exprsHaveFunction(node.TblFuncExprList, matches) ||
+		exprsHaveFunction(node.BlockFilterList, matches) ||
+		runtimeFilterSpecsHaveFunction(node.RuntimeFilterProbeList, matches) ||
+		runtimeFilterSpecsHaveFunction(node.RuntimeFilterBuildList, matches) ||
+		ExprHasFunction(node.Interval, matches) ||
+		ExprHasFunction(node.Sliding, matches) ||
+		ExprHasFunction(node.Timestamp, matches) ||
+		ExprHasFunction(node.WEnd, matches) ||
+		exprsHaveFunction(node.TimeWindowPartitionBy, matches) ||
+		exprsHaveFunction(node.FillVal, matches) ||
+		ExprHasFunction(node.SingleJoinDistinctKey, matches) {
 		return true
 	}
 	if param := node.IndexReaderParam; param != nil {
-		if orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasEncodedFunction(param.Limit, matches) ||
-			exprHasEncodedFunction(param.GetDistRange().GetLowerBound(), matches) ||
-			exprHasEncodedFunction(param.GetDistRange().GetUpperBound(), matches) {
+		if orderBySpecsHaveFunction(param.OrderBy, matches) || ExprHasFunction(param.Limit, matches) ||
+			ExprHasFunction(param.GetDistRange().GetLowerBound(), matches) ||
+			ExprHasFunction(param.GetDistRange().GetUpperBound(), matches) {
 			return true
 		}
 	}
 	for _, col := range node.GetRowsetData().GetCols() {
 		for _, row := range col.GetData() {
-			if exprHasEncodedFunction(row.GetExpr(), matches) {
+			if ExprHasFunction(row.GetExpr(), matches) {
 				return true
 			}
 		}
 	}
 	if actions := node.GetPreInsertUkCtx().GetOdkuActions(); actions != nil {
 		for _, list := range [][]*plan.Expr{actions.SourceColumns, actions.OldColumns, actions.UpdateExprs, actions.InsertChecks, actions.UpdateChecks} {
-			if exprsHaveEncodedFunction(list, matches) {
+			if exprsHaveFunction(list, matches) {
 				return true
 			}
 		}
@@ -4513,9 +4491,9 @@ func nodeHasEncodedFunction(node *plan.Node, matches func(int64) bool) bool {
 	return false
 }
 
-func exprsHaveEncodedFunction(exprs []*plan.Expr, matches func(int64) bool) bool {
+func exprsHaveFunction(exprs []*plan.Expr, matches func(int32) bool) bool {
 	for _, expr := range exprs {
-		if exprHasEncodedFunction(expr, matches) {
+		if ExprHasFunction(expr, matches) {
 			return true
 		}
 	}
@@ -4524,13 +4502,6 @@ func exprsHaveEncodedFunction(exprs []*plan.Expr, matches func(int64) bool) bool
 
 // ExprHasFunction matches resolved function IDs in a bound expression.
 func ExprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
-	return exprHasEncodedFunction(expr, func(encoded int64) bool {
-		id, _ := function.DecodeOverloadID(encoded)
-		return matches(id)
-	})
-}
-
-func exprHasEncodedFunction(expr *plan.Expr, matches func(int64) bool) bool {
 	if expr == nil {
 		return false
 	}
@@ -4540,30 +4511,31 @@ func exprHasEncodedFunction(expr *plan.Expr, matches func(int64) bool) bool {
 			return false
 		}
 		if e.F.Func != nil {
-			if matches(e.F.Func.Obj) {
+			fid, _ := function.DecodeOverloadID(e.F.Func.Obj)
+			if matches(fid) {
 				return true
 			}
 		}
-		return exprsHaveEncodedFunction(e.F.Args, matches)
+		return exprsHaveFunction(e.F.Args, matches)
 	case *plan.Expr_List:
 		if e.List == nil {
 			return false
 		}
-		return exprsHaveEncodedFunction(e.List.List, matches)
+		return exprsHaveFunction(e.List.List, matches)
 	case *plan.Expr_W:
 		return windowSpecHasFunction(e.W, matches)
 	case *plan.Expr_Sub:
-		return e.Sub != nil && exprHasEncodedFunction(e.Sub.Child, matches)
+		return e.Sub != nil && ExprHasFunction(e.Sub.Child, matches)
 	}
 	return false
 }
 
-func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int64) bool) bool {
+func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int32) bool) bool {
 	if spec == nil {
 		return false
 	}
-	if exprHasEncodedFunction(spec.WindowFunc, matches) ||
-		exprsHaveEncodedFunction(spec.PartitionBy, matches) ||
+	if ExprHasFunction(spec.WindowFunc, matches) ||
+		exprsHaveFunction(spec.PartitionBy, matches) ||
 		orderBySpecsHaveFunction(spec.OrderBy, matches) {
 		return true
 	}
@@ -4573,42 +4545,28 @@ func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int64) bool) bool
 			frameBoundHasFunction(frame.End, matches))
 }
 
-func frameBoundHasFunction(bound *plan.FrameBound, matches func(int64) bool) bool {
-	return bound != nil && exprHasEncodedFunction(bound.Val, matches)
+func frameBoundHasFunction(bound *plan.FrameBound, matches func(int32) bool) bool {
+	return bound != nil && ExprHasFunction(bound.Val, matches)
 }
 
-func orderBySpecsHaveFunction(specs []*plan.OrderBySpec, matches func(int64) bool) bool {
+func orderBySpecsHaveFunction(specs []*plan.OrderBySpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
-		if spec != nil && exprHasEncodedFunction(spec.Expr, matches) {
+		if spec != nil && ExprHasFunction(spec.Expr, matches) {
 			return true
 		}
 	}
 	return false
-}
-
-func runtimeFilterSpecsHaveEncodedFunction(specs []*plan.RuntimeFilterSpec, matches func(int64) bool) bool {
-	for _, spec := range specs {
-		if spec != nil &&
-			(exprHasEncodedFunction(spec.Expr, matches) ||
-				exprHasEncodedFunction(spec.BuildExpr, matches)) {
-			return true
-		}
-	}
-	return false
-}
-
-func exprsHaveFunction(exprs []*plan.Expr, matches func(int32) bool) bool {
-	return exprsHaveEncodedFunction(exprs, func(encoded int64) bool {
-		id, _ := function.DecodeOverloadID(encoded)
-		return matches(id)
-	})
 }
 
 func runtimeFilterSpecsHaveFunction(specs []*plan.RuntimeFilterSpec, matches func(int32) bool) bool {
-	return runtimeFilterSpecsHaveEncodedFunction(specs, func(encoded int64) bool {
-		id, _ := function.DecodeOverloadID(encoded)
-		return matches(id)
-	})
+	for _, spec := range specs {
+		if spec != nil &&
+			(ExprHasFunction(spec.Expr, matches) ||
+				ExprHasFunction(spec.BuildExpr, matches)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Compile) setProjection(node *plan.Node, s *Scope) {
@@ -4813,8 +4771,7 @@ func (c *Compile) compileUnionAll(node *plan.Node, ss []*Scope, children []*Scop
 }
 
 func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) []*Scope {
-	needsLocalWarnings := nodeRequiresIgnoreWarningProtocol(node) && !c.supportsDistributedIgnoreWarnings(probeScopes, buildScopes)
-	if needsLocalWarnings || node.Stats.HashmapStats.Shuffle && (nodeHasCoordinatorOnlyFunction(node) || scopesContainWindow(probeScopes, buildScopes)) {
+	if node.Stats.HashmapStats.Shuffle && (nodeHasCoordinatorOnlyFunction(node) || scopesContainWindow(probeScopes, buildScopes)) {
 		probeScopes = c.singleCoordinatorInput(probeScopes)
 		buildScopes = c.singleCoordinatorInput(buildScopes)
 		node.Stats.HashmapStats.Shuffle = false
@@ -6342,6 +6299,7 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 	for _, scope := range ss {
 		op := &updateunique.UpdateUnique{
 			RowID: int(ctx.RowId), Active: int(ctx.Active), KeepLast: ctx.KeepLast, MatchStart: int(ctx.MatchStart), Keys: keys, Values: values, Checks: checks,
+			WarningOrdinal:     ctx.WarningOrdinal,
 			RejectZeroTemporal: rejectZeroTemporal,
 			SpillConfig: materialized.SpillConfig{
 				FileFactory: func(ctx context.Context, name string) (*os.File, error) {

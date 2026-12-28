@@ -164,7 +164,7 @@ func (c *Compile) restoreWarningBindings() {
 }
 
 func (c *Compile) finishRunWarnings(success bool) {
-	if batch := c.warningBatch.Load(); batch != nil && !success && !statementIgnoreEnabled(c.proc) {
+	if batch := c.warningBatch.Load(); batch != nil && !success {
 		success = batch.SealFailure()
 	}
 	c.finishWarnings(success)

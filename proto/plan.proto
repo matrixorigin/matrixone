@@ -1079,6 +1079,9 @@ message Node {
   // SINGLE JOIN only. Compare keys of matching right rows for scalar DISTINCT.
   Expr single_join_distinct_key = 100;
 
+  // Input ordinal carried by the rejected side of an IGNORE join.
+  Expr warning_ordinal = 105;
+
   // Field 79 is the optimizer-only filter marker on main.
   reserved 79;
 
@@ -2210,6 +2213,8 @@ message UpdateUniqueCtx {
   // Nonzero for an outer join whose matched columns start at this offset.
   // A repeated match clears those columns without discarding the input.
   int32 match_start = 7;
+  // One-based input column containing the statement row ordinal.
+  int32 warning_ordinal = 8;
 }
 
 message UpdateCountCtx {

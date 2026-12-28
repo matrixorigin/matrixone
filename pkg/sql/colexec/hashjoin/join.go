@@ -713,7 +713,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			}
 
 			if ctr.probeLeftAnti && !residual && hashJoin.DuplicateWarningName != "" && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore() {
-				colexec.RecordDuplicateWarningForBatch(proc.GetWarningDiagnosticBatch(), ctr.leftBat, int(row), hashJoin.EqConds[0], hashJoin.DuplicateWarningName, hashJoin.DuplicateWarningTypes, ctr.eqCondVecs...)
+				colexec.RecordOrderedDuplicateWarningForBatch(proc.GetWarningDiagnosticBatch(), ctr.leftBat, int(row), hashJoin.WarningOrdinal, hashJoin.EqConds[0], hashJoin.DuplicateWarningName, hashJoin.DuplicateWarningTypes, ctr.eqCondVecs...)
 			}
 			if ctr.probeHashOnPK {
 				idx1, idx2 := ctr.locateBuildRow(idx)
@@ -1108,7 +1108,7 @@ func (ctr *container) syncBitmap(hashJoin *HashJoin, proc *process.Process) erro
 			if idx >= 0 && idx < int64(len(ctr.rightBats)) {
 				rejected = ctr.rightBats[idx]
 			}
-			colexec.RecordDuplicateWarningForBatch(warnings, rejected, int(offset), keys, hashJoin.DuplicateWarningName, hashJoin.DuplicateWarningTypes)
+			colexec.RecordOrderedDuplicateWarningForBatch(warnings, rejected, int(offset), hashJoin.WarningOrdinal, keys, hashJoin.DuplicateWarningName, hashJoin.DuplicateWarningTypes)
 		}
 	}
 	if !hashJoin.IsSemi() {

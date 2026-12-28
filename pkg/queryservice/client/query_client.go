@@ -85,7 +85,7 @@ var errCacheProbeBusy = moerr.NewInvalidStateNoCtx("query cache probe already pe
 type QueryClient interface {
 	ServiceID() string
 	// SendMessage send message to a cache server.
-	// For CountCachedObjectFiles and GetProtocolVersion, SendMessage consumes req even on error.
+	// For CountCachedObjectFiles, SendMessage consumes req even on error.
 	// For RefreshSessionAuth, the response is returned with any error when it
 	// carries a response body; the caller must Release it.
 	SendMessage(ctx context.Context, address string, req *pb.Request) (*pb.Response, error)
@@ -126,16 +126,12 @@ func (c *queryClient) ServiceID() string {
 
 // SendMessage implements the QueryService interface.
 func (c *queryClient) SendMessage(ctx context.Context, address string, req *pb.Request) (*pb.Response, error) {
-	// The writer may recycle an owned request before Get returns.
-	method := req.CmdMethod
 	var release func(morpc.Message)
-	if method == pb.CmdMethod_CountCachedObjectFiles || method == pb.CmdMethod_GetProtocolVersion {
+	if req.CmdMethod == pb.CmdMethod_CountCachedObjectFiles {
 		if err := ctx.Err(); err != nil {
 			c.pool.ReleaseRequest(req)
 			return nil, err
 		}
-	}
-	if method == pb.CmdMethod_CountCachedObjectFiles {
 		// Cache placement is optional. Hold at most one unsent probe per peer,
 		// even if the SQL that queued it has already stopped waiting.
 		if _, pending := c.cacheProbes.LoadOrStore(address, struct{}{}); pending {
@@ -146,12 +142,6 @@ func (c *queryClient) SendMessage(ctx context.Context, address string, req *pb.R
 			c.cacheProbes.Delete(address)
 			c.pool.ReleaseRequest(message.(*pb.Request))
 		}
-	} else if method == pb.CmdMethod_GetProtocolVersion {
-		release = func(message morpc.Message) {
-			c.pool.ReleaseRequest(message.(*pb.Request))
-		}
-	}
-	if release != nil {
 		ctx = morpc.WithRequestRelease(ctx, release)
 	}
 
@@ -168,7 +158,7 @@ func (c *queryClient) SendMessage(ctx context.Context, address string, req *pb.R
 		return nil, err
 	}
 	resp := v.(*pb.Response)
-	if method == pb.CmdMethod_RefreshSessionAuth && resp.RefreshSessionAuthResponse != nil {
+	if req.CmdMethod == pb.CmdMethod_RefreshSessionAuth && resp.RefreshSessionAuthResponse != nil {
 		// A mixed-version CN may attach rejection flags to a response that also
 		// carries an RPC error. Keep the response so callers can distinguish a
 		// deterministic rejection from a transient backend failure.

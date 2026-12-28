@@ -1438,6 +1438,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
 
+		if node.WarningOrdinal != nil {
+			increaseRefCnt(node.WarningOrdinal, 1, colRefCnt)
+		}
 		if node.SingleJoinDistinctKey != nil {
 			increaseRefCnt(node.SingleJoinDistinctKey, 1, colRefCnt)
 		}
@@ -1506,6 +1509,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		}
 
+		if ordinal := node.WarningOrdinal; ordinal != nil {
+			increaseRefCnt(ordinal, -1, colRefCnt)
+			if err := builder.remapColRefForExpr(ordinal, internalMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
 		if key := node.SingleJoinDistinctKey; key != nil {
 			remapInfo.tip = "SingleJoinDistinctKey"
 			increaseRefCnt(key, -1, colRefCnt)

@@ -159,6 +159,7 @@ type HashJoin struct {
 	CanSkipProbe          bool
 	DuplicateWarningName  string
 	DuplicateWarningTypes []plan.Type
+	WarningOrdinal        int32
 	DistinctProbe         bool // Local hint from an enclosing UNION DISTINCT, never required for correctness.
 
 	IsShuffle  bool

@@ -192,6 +192,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.DedupBuildKeepLast = t.DedupBuildKeepLast
 		op.OnDuplicateAction = t.OnDuplicateAction
 		op.DedupColTypes = t.DedupColTypes
+		op.WarningOrdinal = t.WarningOrdinal
 		op.DedupColName = t.DedupColName
 		op.DelColIdx = t.DelColIdx
 		op.DedupDeleteMarkerColIdx = t.DedupDeleteMarkerColIdx
@@ -233,6 +234,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.CanSkipProbe = t.CanSkipProbe
 		op.DistinctProbe = t.DistinctProbe
 		op.DuplicateWarningName, op.DuplicateWarningTypes = t.DuplicateWarningName, t.DuplicateWarningTypes
+		op.WarningOrdinal = t.WarningOrdinal
 		op.IsShuffle = t.IsShuffle
 		if !t.IsShuffle {
 			mailbox := dupCtx.hashJoinMailboxes[t]
@@ -647,6 +649,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.DedupBuildKeepLast = t.DedupBuildKeepLast
 		op.DedupColName = t.DedupColName
 		op.DedupColTypes = t.DedupColTypes
+		op.WarningOrdinal = t.WarningOrdinal
 		op.DelColIdx = t.DelColIdx
 		op.DedupDeleteMarkerColIdx = t.DedupDeleteMarkerColIdx
 		op.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList
@@ -1399,6 +1402,9 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	arg.DistinctProbe = node.ExtraOptions == plan2.UnionDistinctProbe
 	if node.JoinType == plan.Node_ANTI {
 		arg.DuplicateWarningName, arg.DuplicateWarningTypes = node.DedupColName, node.DedupColTypes
+		if node.WarningOrdinal != nil {
+			arg.WarningOrdinal = node.WarningOrdinal.GetCol().ColPos + 1
+		}
 	}
 	arg.CanSkipProbe = node.JoinType == plan.Node_SEMI && !node.IsRightJoin && left.NodeType == plan.Node_TABLE_SCAN
 	arg.IsShuffle = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle
@@ -1458,6 +1464,9 @@ func constructDedupJoin(node *plan.Node, leftTypes, rightTypes []types.Type, pro
 	arg.OnDuplicateAction = node.OnDuplicateAction
 	arg.DedupColName = node.DedupColName
 	arg.DedupColTypes = node.DedupColTypes
+	if node.WarningOrdinal != nil {
+		arg.WarningOrdinal = node.WarningOrdinal.GetCol().ColPos + 1
+	}
 	arg.DelColIdx = -1
 	arg.DedupDeleteMarkerColIdx = -1
 	if node.DedupJoinCtx != nil {
@@ -2173,6 +2182,7 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 		ret.OnDuplicateAction = arg.OnDuplicateAction
 		ret.DedupColName = arg.DedupColName
 		ret.DedupColTypes = arg.DedupColTypes
+		ret.WarningOrdinal = arg.WarningOrdinal
 		ret.DelColIdx = arg.DelColIdx
 		ret.DedupDeleteMarkerColIdx = arg.DedupDeleteMarkerColIdx
 		ret.DedupDeleteKeepColIdxList = arg.DedupDeleteKeepColIdxList
@@ -2238,6 +2248,7 @@ func constructShuffleHashBuild(node *plan.Node, op vm.Operator, proc *process.Pr
 		ret.OnDuplicateAction = arg.OnDuplicateAction
 		ret.DedupColName = arg.DedupColName
 		ret.DedupColTypes = arg.DedupColTypes
+		ret.WarningOrdinal = arg.WarningOrdinal
 		ret.DelColIdx = arg.DelColIdx
 		ret.DedupDeleteMarkerColIdx = arg.DedupDeleteMarkerColIdx
 		ret.DedupDeleteKeepColIdxList = arg.DedupDeleteKeepColIdxList

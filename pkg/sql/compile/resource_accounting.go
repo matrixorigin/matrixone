@@ -58,6 +58,8 @@ type remoteTerminalEnvelope struct {
 	MissingMemoryDomainCount  uint64                           `json:"missing_memory_domain_count,omitempty"`
 	PendingAllocationGroups   []remoteAllocationGroupPending   `json:"pending_allocation_groups,omitempty"`
 	CompletedAllocationGroups []string                         `json:"completed_allocation_groups,omitempty"`
+	WarningConstraintCutoff   uint64                           `json:"warning_constraint_cutoff,omitempty"`
+	WarningConstraintCount    uint64                           `json:"warning_constraint_count,omitempty"`
 	WarningGroupConcatCuts    uint64                           `json:"warning_group_concat_cuts,omitempty"`
 	GroupConcatCut            uint64                           `json:"group_concat_cut,omitempty"`
 	GroupConcatComplete       bool                             `json:"group_concat_complete,omitempty"`

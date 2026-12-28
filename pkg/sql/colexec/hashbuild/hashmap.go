@@ -65,6 +65,7 @@ type HashmapBuilder struct {
 	OnDuplicateAction  plan.Node_OnDuplicateAction
 	DedupColName       string
 	DedupColTypes      []plan.Type
+	WarningOrdinal     int32
 
 	IgnoreRows *bitmap.Bitmap
 
@@ -511,7 +512,7 @@ func (hb *HashmapBuilder) buildHashmap(
 		if warnings == nil {
 			warnings = parent.NewWarningDiagnosticBatch()
 		}
-		colexec.RecordDuplicateWarningForBatch(warnings, hb.Batches.Buf[batchIdx], row, hb.keyExprs, hb.DedupColName, hb.DedupColTypes, evaluated...)
+		colexec.RecordOrderedDuplicateWarningForBatch(warnings, hb.Batches.Buf[batchIdx], row, hb.WarningOrdinal, hb.keyExprs, hb.DedupColName, hb.DedupColTypes, evaluated...)
 	}
 
 	if err := checkHashBuildCanceled(proc); err != nil {

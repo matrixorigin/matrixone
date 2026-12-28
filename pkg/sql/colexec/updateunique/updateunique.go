@@ -70,6 +70,7 @@ type UpdateUnique struct {
 	RowID, Active      int
 	KeepLast           bool
 	MatchStart         int
+	WarningOrdinal     int32
 	Keys               []Key
 	Values             []Value
 	Checks             []Check
@@ -545,7 +546,7 @@ func (op *UpdateUnique) decideBatch(proc *process.Process, bat *batch.Batch) err
 				}
 			}
 			var err error
-			accepted, err = op.acceptKeys(proc, candidates)
+			accepted, err = op.acceptKeys(proc, candidates, bat, row)
 			if err != nil {
 				return err
 			}
@@ -557,7 +558,7 @@ func (op *UpdateUnique) decideBatch(proc *process.Process, bat *batch.Batch) err
 	return op.validateChecks(proc, bat, op.ctr.decisions, offset)
 }
 
-func (op *UpdateUnique) acceptKeys(proc *process.Process, candidates []updateKeyCandidate) (bool, error) {
+func (op *UpdateUnique) acceptKeys(proc *process.Process, candidates []updateKeyCandidate, bat *batch.Batch, row int) (bool, error) {
 	warnings := proc.GetWarningDiagnosticBatch()
 	if warnings == nil || proc.Base == nil || !proc.GetStmtProfile().GetStatementIgnore() {
 		return acceptUpdateKeys(proc.Mp(), candidates)
@@ -565,7 +566,7 @@ func (op *UpdateUnique) acceptKeys(proc *process.Process, candidates []updateKey
 	return acceptUpdateKeysWithWarning(proc.Mp(), candidates, func(i int) {
 		key := op.Keys[i]
 		candidate := candidates[i]
-		colexec.RecordDuplicateWarning(warnings, candidate.proposed, candidate.row, key.WarningName, key.WarningTypes)
+		colexec.RecordDuplicateWarning(warnings, candidate.proposed, candidate.row, key.WarningName, key.WarningTypes, colexec.WarningRowOrdinal(bat, row, op.WarningOrdinal)...)
 	})
 }
 
@@ -671,7 +672,7 @@ func (op *UpdateUnique) admitInserts(proc *process.Process, bat *batch.Batch) (*
 		for i := range candidates {
 			candidates[i].row = row
 		}
-		ok, err := op.acceptKeys(proc, candidates)
+		ok, err := op.acceptKeys(proc, candidates, bat, row)
 		if err != nil {
 			return nil, err
 		}

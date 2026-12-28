@@ -661,7 +661,7 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 			if batchIndex < len(ctr.batches) {
 				rejected = ctr.batches[batchIndex]
 			}
-			colexec.RecordDuplicateWarningForBatch(warnings, rejected, offset, keys, ap.DedupColName, ap.DedupColTypes)
+			colexec.RecordOrderedDuplicateWarningForBatch(warnings, rejected, offset, ap.WarningOrdinal, keys, ap.DedupColName, ap.DedupColTypes)
 		}
 	}
 	count := int(ctr.batchRowCount) - ctr.matched.Count()
