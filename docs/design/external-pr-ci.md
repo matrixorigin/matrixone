@@ -19,10 +19,11 @@ Changes to admission, company runner access and required checks are R3.
 
 | Event on main | Decision |
 | --- | --- |
-| Writer submits their own fork or a trusted repository branch | Run automatically, including on subsequent writer pushes. |
-| Contributor opens or pushes, or a maintainer updates someone else's fork | Wait for approval of the new head. Start no test jobs. |
-| Writer authorizes the current outside revision | Start the normal workflow even if the contributor's original event never ran. |
-| Mergify merges main into an admitted head | Verify the update and rerun on the new head. |
+| A writer opens, pushes, reopens or marks a trusted branch ready | Run the existing jobs directly. |
+| Another writer updates a trusted branch, or Mergify syncs it | Run directly on the current event head. |
+| A contributor pushes or a maintainer updates an outside fork | Wait for approval of the new head. Start no test jobs. |
+| A writer authorizes the current outside revision | Start the normal workflow even if the contributor's original event never ran. |
+| Mergify merges main into an approved outside head | Verify the clean merge and rerun on the new head. |
 | Evidence is missing, expired, revoked or does not match | Stop before accessing company test resources. Show the reason and recovery. |
 
 ## Why keep the original entry point
@@ -76,12 +77,12 @@ Do not add a personal token, a new app, a service or a queue of test runs.
    100 runs per workflow and head, including ignored labels. Reject truncated,
    overlapping, changing or oversized histories. Complete the request and
    controller receipt on success, or fail with recovery instructions. The toggle
-   clears when the request ends. The receipt job has a fixed check name.
-   Its successful confirmation step must contain the exact digest of the
-   grant. Serialize decisions for the same PR and head through the receipt
-   job. Before rearming, require the prior signal
-   to clear. Reconcile an orphan only after its
-   originating run has stopped.
+   clears when the request ends. The controller confirms the grant in its
+   own job, named `Admission receipt`, so confirmation never queues for a
+   second runner. Require a successful `Confirm <digest>` step matching the
+   exact grant. Serialize decisions for the same PR and head through job
+   completion. Before rearming, require the prior signal to clear. Reconcile
+   an orphan only after its originating run has stopped.
 4. The app's `pull_request_target.labeled` run validates its event label,
    installed app, PR and head. It can wait up to four minutes for the
    successful receipt naming its own run ID. Recheck the live PR, approval
@@ -110,15 +111,37 @@ If it fails in a real fork, stop rollout and revisit the trigger.
 
 ## Admission and recovery
 
-Keep the existing proof code only where it supports the following decisions.
+### Maintainer branches
 
-- For a writer's personal fork, the original submitter, PR author and fork
-  owner must be the same current writer. Keep the trusted repository branch
-  case. Verify the original submission for ready, reopen and bot events.
-  Rerunning a workflow cannot change the source identity.
+A trusted branch belongs to this repository or to the PR author's personal
+fork when that author has current upstream write access. Match repository,
+owner, author, branch and revision against the live PR. For human events,
+verify that the original actor has write access too. Accept Mergify only on
+a synchronize event with its exact app identity and the matching new head.
+Recheck the same decision at the required gate. A retry cannot change the
+original actor or substitute another head.
+
+The current event authorizes the run. Neither preflight nor the final gate
+reads a writer receipt, waits for an earlier workflow, or reconstructs past
+merges. [PR #36540](https://github.com/matrixorigin/matrixone/pull/36540)
+illustrates why. A delayed receipt outlived its dependent merge and blocked
+later maintainer updates.
+
+This policy trusts maintainers to manage write access to their forks.
+A contributor's push alone requires explicit approval. A later maintainer
+action or Mergify sync can run everything on that trusted branch, including
+changes made by a collaborator. Maintainers should review who can push.
+Forks owned by someone other than the PR author, including organization
+forks, stay on the outside path.
+
+### Outside contributions
+
 - Bind the receipt to repository, PR, source and target, immutable head and
   base, original approver, command identity and admission run. Verify the
-  successful controller run and its receipt before consumption. Accept
+  successful controller run and its receipt before consumption. If job
+  details lag behind run success, retry twice at three-second intervals.
+  Require the same check, unchanged contents and exact successful confirmation.
+  Reject mismatched digests or failed steps immediately. Accept
   only a proven fast-forward of main across issuance, ready/reopen, scope,
   retries and final publication. Preserve each event's original base and
   reject any change to the tested head, PR identity or target. When the
@@ -127,22 +150,6 @@ Keep the existing proof code only where it supports the following decisions.
   with incomplete evidence. Keep inactive and release behavior unchanged. For outside code, re-read the original command and
   writer permission and enforce the original 24-hour deadline. An edit,
   deletion, close, retarget, draft conversion or force push invalidates it.
-- When the predecessor has no receipt and the source belongs to a writer,
-  recover a pre-activation submission only from two matching GitHub runs.
-  The skipped main admission workflow identifies an open or push. The
-  successful legacy ALL CI run corroborates it. Require one first attempt
-  of each on the same PR, repository, source branch, head and human actor.
-  A commit author, a green check alone or a ready event cannot prove submission.
-  Verify current writer permission and source ownership. Trace at most eight
-  signed Mergify updates including the current one. Verify the ordered parents,
-  advancing main ancestry and clean tree at every hop in one bounded Git proof.
-  Preserve any receipts found on intermediate merges and recheck them after
-  the Git proof. Whether published before or during recovery, each receipt
-  must confirm the same writer and verified merge chain. Allow up to two
-  minutes total for confirmation.
-  Reject changed or conflicting evidence. Link the current receipt to the
-  latest confirmed hop or, if none appeared, the original submission run.
-  Keep the existing wait for concurrent controllers when recovery is unavailable.
 - For Mergify, require the verified app event, prior receipt, two parents in
   order, advancement of the protected base and the exact clean merge tree.
   Preserve the original route and expiry, up to eight updates. Use the bounded
@@ -151,7 +158,7 @@ Keep the existing proof code only where it supports the following decisions.
   without another label. Conflicts, rebase or contributor changes require a
   fresh decision. Never infer approval from a bot name alone.
 - [GitHub can schedule events out of order](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#concurrency).
-  A newer merge can wait up to two minutes for its immediate predecessor
+  A newer outside merge can wait up to two minutes for its predecessor
   on a different head. Poll only for the exact receipt. Stop on failed or
   invalid evidence. Skip the long wait for an ordinary outside push with
   no eligible predecessor. Never wait for a controller behind the same
@@ -177,7 +184,8 @@ Native submissions and verified updates keep the original `CI Required`
 job. GitHub prefixes called job names with the caller and can display
 unevaluated names on skipped jobs. For direct approvals, give the relay
 jobs fixed names. Only the publisher's two phases have `checks: write`.
-They run on GitHub-hosted runners and check out only the trusted helpers.
+They use the configured control runner with a GitHub-hosted fallback and
+check out only the trusted helpers.
 
 After verifying the receipt, create an in-progress `CI Required` check
 for the approved SHA, run and attempt. Start the shared tests only with
