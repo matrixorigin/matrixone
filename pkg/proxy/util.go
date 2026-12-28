@@ -16,11 +16,13 @@ package proxy
 
 import (
 	"crypto/md5"
+	"encoding/binary"
 	"encoding/hex"
 	"net"
 	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -113,6 +115,139 @@ func isErrPacket(p []byte) bool {
 		return true
 	}
 	return false
+}
+
+type backendHandshakeClass uint8
+
+const (
+	backendHandshakeProtocolError backendHandshakeClass = iota
+	backendHandshakeAccepted
+	backendHandshakeUnavailable
+	backendHandshakeRejected
+)
+
+type backendHandshakeInfo struct {
+	class      backendHandshakeClass
+	errCode    uint16
+	sqlState   string
+	message    string
+	authSwitch bool
+	// payload is an owned copy of bs[4:] for valid ERR packets.
+	payload []byte
+}
+
+func (info backendHandshakeInfo) asError() error {
+	if info.message != "" {
+		return moerr.NewInternalErrorNoCtxf("backend handshake error %d (%s): %s", info.errCode, info.sqlState, info.message)
+	}
+	return moerr.NewInternalErrorNoCtxf("backend handshake error %d", info.errCode)
+}
+
+// isTransientBackendHandshakeErrCode enforces the strict infrastructure-error
+// whitelist (20500-20507) that is safe to retry on another healthy CN before
+// any client-visible packet has been written. Credential rejections (1045),
+// unknown database (1049), generic internal errors (1815), and legacy test
+// fixture error code 0 are never retried.
+func isTransientBackendHandshakeErrCode(code uint16) bool {
+	switch code {
+	case moerr.ErrRPCTimeout,
+		moerr.ErrClientClosed,
+		moerr.ErrBackendClosed,
+		moerr.ErrStreamClosed,
+		moerr.ErrNoAvailableBackend,
+		moerr.ErrBackendCannotConnect,
+		moerr.ErrServiceUnavailable,
+		moerr.ErrConnectionReset:
+		return true
+	default:
+		return false
+	}
+}
+
+// handshakePacketCapability extracts the low 16 client capability bits from
+// either a MySQL 3.20 or 4.1 handshake response packet. Both CLIENT_PROTOCOL_41
+// and CLIENT_TRANSACTIONS live in the low 16 bits. When unavailable (e.g. nil
+// or empty test packet), it defaults to CLIENT_PROTOCOL_41.
+func handshakePacketCapability(pack *frontend.Packet) uint32 {
+	if pack == nil || len(pack.Payload) < 2 {
+		return frontend.CLIENT_PROTOCOL_41
+	}
+	return uint32(binary.LittleEndian.Uint16(pack.Payload[:2]))
+}
+
+func minHandshakeOKPayloadLen(capability uint32) int {
+	if capability&frontend.CLIENT_PROTOCOL_41 != 0 {
+		// header(1) + affected_rows(>=1) + last_insert_id(>=1) + status(2) + warnings(2).
+		return 7
+	}
+	if capability&frontend.CLIENT_TRANSACTIONS != 0 {
+		// header(1) + affected_rows(>=1) + last_insert_id(>=1) + status(2).
+		return 5
+	}
+	// MySQL 3.20: header(1) + affected_rows(>=1) + last_insert_id(>=1).
+	return 3
+}
+
+// classifyBackendHandshake validates a complete framed MySQL 4.1 handshake
+// response packet (4-byte header + payload) from a backend CN.
+func classifyBackendHandshake(bs []byte) backendHandshakeInfo {
+	return classifyBackendHandshakeWithCap(bs, frontend.CLIENT_PROTOCOL_41)
+}
+
+// classifyBackendHandshakeWithCap validates a complete framed MySQL handshake
+// response packet (4-byte header + payload) according to the client's
+// negotiated capability flags (supporting both MySQL 4.1 and 3.20 OK layouts).
+func classifyBackendHandshakeWithCap(bs []byte, capability uint32) backendHandshakeInfo {
+	if len(bs) < 5 {
+		return backendHandshakeInfo{class: backendHandshakeProtocolError}
+	}
+	declaredLen := int(bs[0]) | int(bs[1])<<8 | int(bs[2])<<16
+	payload := bs[4:]
+	if declaredLen == 0 || declaredLen != len(payload) {
+		return backendHandshakeInfo{class: backendHandshakeProtocolError}
+	}
+	switch payload[0] {
+	case 0x00:
+		if len(payload) < minHandshakeOKPayloadLen(capability) {
+			return backendHandshakeInfo{class: backendHandshakeProtocolError}
+		}
+		return backendHandshakeInfo{class: backendHandshakeAccepted}
+
+	case 0xFF:
+		// MySQL ERR packet has at least header(1) + error_code(2).
+		if len(payload) < 3 {
+			return backendHandshakeInfo{class: backendHandshakeProtocolError}
+		}
+		errCode := binary.LittleEndian.Uint16(payload[1:3])
+		var sqlState, message string
+		if len(payload) >= 9 && payload[3] == '#' {
+			sqlState = string(payload[4:9])
+			message = string(payload[9:])
+		} else if len(payload) > 3 {
+			message = string(payload[3:])
+		}
+		info := backendHandshakeInfo{
+			errCode:  errCode,
+			sqlState: sqlState,
+			message:  message,
+			payload:  append([]byte(nil), payload...),
+		}
+		if isTransientBackendHandshakeErrCode(errCode) {
+			info.class = backendHandshakeUnavailable
+		} else {
+			info.class = backendHandshakeRejected
+		}
+		return info
+
+	case 0xFE:
+		return backendHandshakeInfo{
+			class:      backendHandshakeProtocolError,
+			authSwitch: true,
+		}
+
+	default:
+		return backendHandshakeInfo{class: backendHandshakeProtocolError}
+	}
 }
 
 // isLoadDataLocalInfileRespPacket returns true if []byte is a packet

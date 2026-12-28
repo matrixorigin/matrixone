@@ -1248,7 +1248,8 @@ func RewriteError(err error, username string) (uint16, string, string) {
 	var msg string
 
 	errMsg := strings.ToLower(err.Error())
-	if isAuthenticationRejected(err) || needConvertedToAccessDeniedError(errMsg) {
+	if isAuthenticationRejected(err) ||
+		(!isAuthenticationPreAuthUnavailable(err) && needConvertedToAccessDeniedError(errMsg)) {
 		failed := moerr.MysqlErrorMsgRefer[moerr.ER_ACCESS_DENIED_ERROR]
 		if len(username) > 0 {
 			tipsFormat := "Access denied for user %s. %s"
@@ -1260,8 +1261,8 @@ func RewriteError(err error, username string) (uint16, string, string) {
 		sqlState = failed.SqlStates[0]
 	} else {
 		//Reference To : https://github.com/matrixorigin/matrixone/pull/12396/files#r1374443578
-		switch errImpl := err.(type) {
-		case *moerr.Error:
+		var errImpl *moerr.Error
+		if errors.As(err, &errImpl) {
 			if errImpl.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
 				errorCode = errImpl.MySQLCode()
 			} else {
@@ -1269,13 +1270,12 @@ func RewriteError(err error, username string) (uint16, string, string) {
 			}
 			msg = err.Error()
 			sqlState = errImpl.SqlState()
-		default:
+		} else {
 			failed := moerr.MysqlErrorMsgRefer[moerr.ER_INTERNAL_ERROR]
 			msg = err.Error()
 			errorCode = failed.ErrorCode
 			sqlState = failed.SqlStates[0]
 		}
-
 	}
 	return errorCode, sqlState, msg
 }

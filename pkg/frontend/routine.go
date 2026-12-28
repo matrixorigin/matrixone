@@ -1158,7 +1158,7 @@ func (rt *Routine) refreshSessionAuthWithContext(
 	protocol.SetSalt(append([]byte(nil), req.Salt...))
 	if err := protocol.authenticateUser(operationCtx, change.authResponse); err != nil {
 		resp.AuthenticationFailed = isAuthenticationRejected(err) ||
-			needConvertedToAccessDeniedError(strings.ToLower(err.Error()))
+			(!isAuthenticationPreAuthUnavailable(err) && needConvertedToAccessDeniedError(strings.ToLower(err.Error())))
 		resp.RequestRejected = isAuthenticationRequestRejected(err)
 		return err
 	}
