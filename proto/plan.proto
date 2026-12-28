@@ -2195,6 +2195,8 @@ message UpdateUniqueKey {
   int32 current = 2;
   int32 proposed = 3;
   int32 snapshot_hit = 4;
+  string warning_name = 5;
+  repeated Type warning_types = 6 [(gogoproto.nullable) = false];
 }
 
 message UpdateUniqueCtx {

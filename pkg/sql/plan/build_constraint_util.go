@@ -2729,7 +2729,7 @@ func bindPrimaryKeyIdentityExpr(builder *QueryBuilder, expr *Expr, typ plan.Type
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", []*Expr{expr})
 }
 
-func buildCheckConstraintExprs(builder *QueryBuilder, tableDef *TableDef, tableColProjList []*plan.Expr, ignoreMode bool) ([]*plan.Expr, error) {
+func buildCheckConstraintExprs(builder *QueryBuilder, tableDef *TableDef, tableColProjList []*plan.Expr, _ bool) ([]*plan.Expr, error) {
 	if len(tableDef.Checks) > 0 {
 		if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
 			return nil, err
@@ -2753,10 +2753,6 @@ func buildCheckConstraintExprs(builder *QueryBuilder, tableDef *TableDef, tableC
 		)
 		if err != nil {
 			return nil, err
-		}
-		if ignoreMode {
-			filterList = append(filterList, passExpr)
-			continue
 		}
 		errMsg := makePlan2StringConstExprWithType(
 			fmt.Sprintf("Check constraint '%s' is violated", check.Name),

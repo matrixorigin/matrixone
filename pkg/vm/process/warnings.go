@@ -82,14 +82,14 @@ func WarningDiagnosticRecordBytes(message string) uint64 {
 // message. The condition count is independent of retained message detail.
 func BoundWarningMessage(message string) string {
 	if len(message) <= WarningDiagnosticMaxMessageBytes {
-		return strings.Clone(message)
+		return strings.Clone(strings.ToValidUTF8(message, "?"))
 	}
 	end := WarningDiagnosticMaxMessageBytes
 	for end > 0 && !utf8.RuneStart(message[end]) {
 		end--
 	}
 	// A substring otherwise keeps the entire original allocation alive.
-	return strings.Clone(message[:end])
+	return strings.Clone(strings.ToValidUTF8(message[:end], "?"))
 }
 
 // WarningDiagnosticSink is an optional frontend session capability. Internal
@@ -145,6 +145,34 @@ func (b *WarningDiagnosticBatch) AddWarning(code uint16, message func() string) 
 	b.add("Warning", code, message)
 }
 
+// AddConstraintWarning counts a rejected row even when its key cannot be
+// rendered. Formatting is attempted only while a record can be retained.
+func (b *WarningDiagnosticBatch) AddConstraintWarning(code uint16, message func() (string, bool)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if b.total != ^uint64(0) {
+		b.total++
+	}
+	if b.sealed || len(b.records) >= min(b.maxCount, 64) {
+		return
+	}
+	msg, ok := message()
+	if !ok {
+		return
+	}
+	b.retainLocked("Warning", 0, code, msg)
+}
+
+// LimitRetention caps the IGNORE statement's existing warning collector.
+func (b *WarningDiagnosticBatch) LimitRetention(limit int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.maxCount = min(b.maxCount, limit)
+}
+
 func (b *WarningDiagnosticBatch) SetExpressionCount(count uint32) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -190,7 +218,11 @@ func (b *WarningDiagnosticBatch) addLocked(level string, id uint32, code uint16,
 	if b.sealed || len(b.records) >= b.maxCount {
 		return
 	}
-	msg := BoundWarningMessage(message())
+	b.retainLocked(level, id, code, message())
+}
+
+func (b *WarningDiagnosticBatch) retainLocked(level string, id uint32, code uint16, message string) {
+	msg := BoundWarningMessage(message)
 	charge := WarningDiagnosticRecordBytes(msg)
 	if !b.budget.Reserve(charge) {
 		b.sealed = true

@@ -2568,6 +2568,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	}
 
 	var ignoreKeys []*plan.Expr
+	var ignoreKeyMetadata []plan.UpdateUniqueKey
 
 	// ON DUPLICATE KEY UPDATE always resolves the original row image, even on
 	// tables canSkipDedup would otherwise skip (e.g. the index
@@ -2631,7 +2632,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				n.JoinType = plan.Node_ANTI
 				n.Children = []int32{lastNodeID, scan}
 				n.IsRightJoin = true
+				n.DedupColName, n.DedupColTypes = name, keyTypes
 				ignoreKeys = append(ignoreKeys, DeepCopyExpr(key))
+				ignoreKeyMetadata = append(ignoreKeyMetadata, plan.UpdateUniqueKey{WarningName: name, WarningTypes: keyTypes})
 			} else {
 				n.Children = []int32{scan, lastNodeID}
 				n.JoinType = plan.Node_DEDUP
@@ -3068,7 +3071,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			newProjList = append(newProjList, deferredKeep)
 		}
 		selectTag = finalProjTag
-		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys, &plan.UpdateUniqueCtx{})
+		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys, &plan.UpdateUniqueCtx{Keys: ignoreKeyMetadata})
 
 		// ON DUPLICATE KEY UPDATE: materialize the final merged image (this PROJECT)
 		// so the main plan, the irregular-index maintenance, and the row-scoped
@@ -4253,6 +4256,7 @@ func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, 
 	inputTag := builder.genNewBindTag()
 	project.BindingTags[0] = inputTag
 	positions := make([]plan.UpdateUniqueKey, len(keys))
+	copy(positions, admission.Keys)
 	for i, key := range keys {
 		pos := -1
 		if ref := key.GetCol(); ref != nil {

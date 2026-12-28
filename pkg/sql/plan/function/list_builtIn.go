@@ -15256,6 +15256,8 @@ var supportedOthersBuiltIns = []FuncNew{
 		Overloads: []overload{{
 			overloadId: 0,
 			args:       []types.T{types.T_bool, types.T_varchar},
+			// The IGNORE assertion records one diagnostic for each rejected row.
+			volatile: true,
 			retType: func(parameters []types.Type) types.Type {
 				return types.T_bool.ToType()
 			},
@@ -15278,10 +15280,19 @@ var supportedOthersBuiltIns = []FuncNew{
 					}
 					errMsg := functionUtil.QuickBytesToStr(value)
 					res := vector.MustFunctionResult[bool](result)
+					ignore := proc != nil && proc.Base != nil && statementIgnore(proc)
+					warnings := proc.GetWarningDiagnosticBatch()
 					for i := uint64(0); i < uint64(length); i++ {
 						flag, isNull := checkFlags.GetValue(i)
 						if isNull || !flag {
-							return moerr.NewConstraintViolation(proc.Ctx, errMsg)
+							if !ignore {
+								return moerr.NewConstraintViolation(proc.Ctx, errMsg)
+							}
+							if warnings != nil {
+								warnings.AddWarning(moerr.ER_CHECK_CONSTRAINT_VIOLATED, func() string { return errMsg })
+							}
+							res.AppendMustValue(false)
+							continue
 						}
 						res.AppendMustValue(true)
 					}

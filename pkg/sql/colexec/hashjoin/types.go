@@ -155,9 +155,11 @@ type HashJoin struct {
 	Mailbox *BitmapMailbox
 	NumCPU  uint64
 
-	HashOnPK      bool
-	CanSkipProbe  bool
-	DistinctProbe bool // Local hint from an enclosing UNION DISTINCT, never required for correctness.
+	HashOnPK              bool
+	CanSkipProbe          bool
+	DuplicateWarningName  string
+	DuplicateWarningTypes []plan.Type
+	DistinctProbe         bool // Local hint from an enclosing UNION DISTINCT, never required for correctness.
 
 	IsShuffle  bool
 	ShuffleIdx int32

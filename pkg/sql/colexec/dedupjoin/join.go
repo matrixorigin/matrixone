@@ -648,6 +648,22 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 		}
 		return nil
 	}
+	if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore() && ap.OnDuplicateAction == plan.Node_IGNORE {
+		var keys []*plan.Expr
+		if len(ap.Conditions) > 1 {
+			keys = ap.Conditions[1]
+		}
+		itr := ctr.matched.Iterator()
+		for itr.HasNext() {
+			row := itr.Next()
+			batchIndex, offset := int(row/colexec.DefaultBatchSize), int(row%colexec.DefaultBatchSize)
+			var rejected *batch.Batch
+			if batchIndex < len(ctr.batches) {
+				rejected = ctr.batches[batchIndex]
+			}
+			colexec.RecordDuplicateWarningForBatch(warnings, rejected, offset, keys, ap.DedupColName, ap.DedupColTypes)
+		}
+	}
 	count := int(ctr.batchRowCount) - ctr.matched.Count()
 	if count == 0 {
 		return nil

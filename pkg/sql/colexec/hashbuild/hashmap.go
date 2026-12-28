@@ -487,6 +487,37 @@ func (hb *HashmapBuilder) buildHashmap(
 	proc *process.Process,
 ) (retErr error) {
 	runtimeFilterRequested := needUniqueVec
+	// An optional-filter build may be retried before the row rewrite. Keep its
+	// diagnostics private until this build has successfully committed its result.
+	var warnings *process.WarningDiagnosticBatch
+	parent := proc.GetWarningDiagnosticBatch()
+	warn := parent != nil && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore() && hb.IsDedup && hb.OnDuplicateAction == plan.Node_IGNORE
+	if warn {
+		defer func() {
+			if warnings == nil {
+				return
+			}
+			if retErr == nil {
+				parent.PublishWarningDiagnosticBatch(warnings)
+			} else {
+				warnings.Discard()
+			}
+		}()
+	}
+	recordDuplicate := func(row int) {
+		if !warn {
+			return
+		}
+		if warnings == nil {
+			warnings = parent.NewWarningDiagnosticBatch()
+		}
+		var key *vector.Vector
+		if len(hb.curVecs) > 0 {
+			key = hb.curVecs[0]
+		}
+		colexec.RecordDuplicateWarning(warnings, key, row, hb.DedupColName, hb.DedupColTypes)
+	}
+
 	if err := checkHashBuildCanceled(proc); err != nil {
 		return err
 	}
@@ -834,11 +865,13 @@ buildUnits:
 							previousRow := ignoreSurvivorRows[v]
 							if previousRow > 0 {
 								hb.IgnoreRows.Add(uint64(previousRow - 1))
+								recordDuplicate(vecIdx2 + k)
 							}
 							ignoreSurvivorRows[v] = int64(i+k) + 1
 							ignoreSurvivorOwnsKey[v] = true
 						} else {
 							hb.IgnoreRows.Add(uint64(i + k))
+							recordDuplicate(vecIdx2 + k)
 						}
 					}
 				} else {

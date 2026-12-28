@@ -232,6 +232,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.HashOnPK = t.HashOnPK
 		op.CanSkipProbe = t.CanSkipProbe
 		op.DistinctProbe = t.DistinctProbe
+		op.DuplicateWarningName, op.DuplicateWarningTypes = t.DuplicateWarningName, t.DuplicateWarningTypes
 		op.IsShuffle = t.IsShuffle
 		if !t.IsShuffle {
 			mailbox := dupCtx.hashJoinMailboxes[t]
@@ -1396,6 +1397,9 @@ func constructHashJoin(node, left *plan.Node, left_types, right_types []types.Ty
 	arg.RuntimeFilterSpecs = node.RuntimeFilterBuildList
 	arg.HashOnPK = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.HashOnPK
 	arg.DistinctProbe = node.ExtraOptions == plan2.UnionDistinctProbe
+	if node.JoinType == plan.Node_ANTI {
+		arg.DuplicateWarningName, arg.DuplicateWarningTypes = node.DedupColName, node.DedupColTypes
+	}
 	arg.CanSkipProbe = node.JoinType == plan.Node_SEMI && !node.IsRightJoin && left.NodeType == plan.Node_TABLE_SCAN
 	arg.IsShuffle = node.Stats.HashmapStats != nil && node.Stats.HashmapStats.Shuffle
 	arg.SpillThreshold = node.SpillMem

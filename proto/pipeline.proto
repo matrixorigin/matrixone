@@ -293,6 +293,9 @@ message HashJoin {
   int32 single_distinct_key = 16;
   // An enclosing UNION DISTINCT permits local suppression of duplicate probe rows.
   bool distinct_probe = 20;
+  // Logical key metadata for the stored-conflict anti join of INSERT IGNORE.
+  string duplicate_warning_name = 22;
+  repeated plan.Type duplicate_warning_types = 23 [(gogoproto.nullable) = false];
 }
 
 message LoopJoin {

@@ -93,7 +93,33 @@ func encodeScope(s *Scope) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validateRemoteIgnoreCheckPipelineProtocol(s.Proc, p); err != nil {
+		return nil, err
+	}
 	return p.Marshal()
+}
+
+// Validate again when sending a physical scope, in case capability changed
+// after compilation. Inspect executable expressions, not the full logical query
+// attached to the scope (which may also describe coordinator-only operators).
+func validateRemoteIgnoreCheckPipelineProtocol(proc *process.Process, p *pipeline.Pipeline) error {
+	if !statementIgnoreEnabled(proc) || supportsRemoteIgnoreCheck(proc.GetService()) || p == nil {
+		return nil
+	}
+	if ExprHasFunction(p.GetDataSource().GetExpr(), isCheckConstraintFunction) {
+		return moerr.NewNotSupportedNoCtxf("INSERT IGNORE CHECK semantics require MORPC protocol version %d", defines.MORPCVersion15)
+	}
+	for _, ins := range p.InstructionList {
+		if exprsHaveFunction(ins.GetFilters(), isCheckConstraintFunction) || exprsHaveFunction(ins.GetProjectList(), isCheckConstraintFunction) {
+			return moerr.NewNotSupportedNoCtxf("INSERT IGNORE CHECK semantics require MORPC protocol version %d", defines.MORPCVersion15)
+		}
+	}
+	for _, child := range p.Children {
+		if err := validateRemoteIgnoreCheckPipelineProtocol(proc, child); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func icebergPlanningStatsToPipeline(stats process.ParquetProfileStats) *pipeline.IcebergPlanningStats {
@@ -664,6 +690,8 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			SingleDistinctKey:      t.SingleDistinctKey,
 			CanSkipProbe:           t.CanSkipProbe,
 			DistinctProbe:          t.DistinctProbe,
+			DuplicateWarningName:   t.DuplicateWarningName,
+			DuplicateWarningTypes:  t.DuplicateWarningTypes,
 			IsShuffle:              t.IsShuffle,
 			ShuffleIdx:             t.ShuffleIdx,
 			RelList:                relList,
@@ -1167,6 +1195,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.HashOnPK = t.HashOnPk
 		arg.CanSkipProbe = t.CanSkipProbe
 		arg.DistinctProbe = t.DistinctProbe
+		arg.DuplicateWarningName, arg.DuplicateWarningTypes = t.DuplicateWarningName, t.DuplicateWarningTypes
 		arg.IsShuffle = t.IsShuffle
 		arg.ShuffleIdx = t.ShuffleIdx
 		arg.JoinMapTag = t.JoinMapTag

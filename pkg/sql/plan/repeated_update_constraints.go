@@ -81,24 +81,12 @@ func appendRepeatedCandidate(
 			lookup[i] = input[candidate[i]]
 		}
 	}
-	active := DeepCopyExpr(input[activePos])
-	assertionCapacity := len(checks)
-	if isIgnore {
-		assertionCapacity = 0
-	}
-	assertions := make([]*planpb.Expr, 0, assertionCapacity)
+	assertions := make([]*planpb.Expr, 0, len(checks))
 	for _, check := range checks {
 		checkExpr := substituteColRefsInExpr(DeepCopyExpr(check.Check), lookup, 0)
 		pass, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "coalesce", []*planpb.Expr{checkExpr, makePlan2BoolConstExprWithType(true)})
 		if err != nil {
 			return -1, nil, nil, 0, err
-		}
-		if isIgnore {
-			active, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*planpb.Expr{active, pass})
-			if err != nil {
-				return -1, nil, nil, 0, err
-			}
-			continue
 		}
 		absent, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*planpb.Expr{DeepCopyExpr(input[activePos])})
 		if err != nil {
@@ -114,7 +102,20 @@ func appendRepeatedCandidate(
 		if err != nil {
 			return -1, nil, nil, 0, err
 		}
-		assertions = append(assertions, assert)
+		if isIgnore {
+			// Materialize the activity after each constraint. Later checks
+			// must neither warn for a rejected role nor repeat its assertion.
+			active, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*planpb.Expr{DeepCopyExpr(input[activePos]), assert})
+			if err != nil {
+				return -1, nil, nil, 0, err
+			}
+			activePos = len(input)
+			input = append(input, active)
+			last = builder.appendNode(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{last}, ProjectList: input}, bindCtx)
+			input = getProjectionByLastNode(builder, last)
+		} else {
+			assertions = append(assertions, assert)
+		}
 	}
 	if !isIgnore {
 		last = builder.appendNode(&planpb.Node{
@@ -124,8 +125,5 @@ func appendRepeatedCandidate(
 		builder.markRepeatedUpdateCapacityFilter(last)
 		return last, names, proposals, activePos, nil
 	}
-	activePos = len(input)
-	input = append(input, active)
-	last = builder.appendNode(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{last}, ProjectList: input}, bindCtx)
 	return last, names, proposals, activePos, nil
 }

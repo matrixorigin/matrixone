@@ -581,6 +581,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		if expressionCount > 0 || runC.needsWriteWarnings() {
 			batch := runC.ensureWarningBatch()
 			if batch != nil {
+				if statementIgnoreEnabled(runC.proc) {
+					batch.LimitRetention(64)
+				}
 				batch.SetExpressionCount(expressionCount)
 				runC.bindWarningBatch(batch)
 			}

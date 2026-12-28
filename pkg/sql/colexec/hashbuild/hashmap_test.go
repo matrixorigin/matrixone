@@ -1954,3 +1954,34 @@ func TestFreeWithMixedNilAndValidPointers(t *testing.T) {
 	require.Nil(t, hb.uniqueKeys.first.vecs)
 	require.Equal(t, int64(0), proc.Mp().CurrNB())
 }
+
+func TestDedupBuildIgnoreWarnings(t *testing.T) {
+	hb := newTestHashmapBuilder(t)
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	budget := process.NewWarningDiagnosticBudget(process.WarningDiagnosticMaxBytes)
+	warnings := process.NewWarningDiagnosticBatch(64, false, budget)
+	proc.SetWarningDiagnosticBatch(warnings)
+	defer warnings.Discard()
+	hb.IsDedup = true
+	hb.OnDuplicateAction = plan.Node_IGNORE
+	hb.DedupColName = "id"
+	hb.DedupColTypes = []plan.Type{newExpr(0, types.T_int32.ToType()).Typ}
+	defer func() { hb.Reset(proc, true); hb.Free(proc); require.Zero(t, proc.Mp().CurrNB()) }()
+	require.NoError(t, hb.Prepare([]*plan.Expr{newExpr(0, types.T_int32.ToType())}, -1, -1, nil, proc))
+	bat := makeIntKeyValueBatch(proc, []int32{1, 1, 2, 1}, []int32{10, 20, 30, 40})
+	defer bat.Clean(proc.Mp())
+	require.NoError(t, hb.CopyBuildBatch(bat, proc))
+	hb.InputBatchRowCount = bat.RowCount()
+	require.NoError(t, hb.BuildHashmap(false, false, false, proc))
+	require.Equal(t, 2, hb.Batches.RowCount())
+	total, records, owner, charge, _ := warnings.Take()
+	defer owner.Release(charge)
+	require.EqualValues(t, 2, total)
+	require.Len(t, records, 2)
+	for _, record := range records {
+		require.EqualValues(t, 1062, record.Code)
+		require.Equal(t, "Duplicate entry '1' for key 'id'", record.Message)
+	}
+}

@@ -19,6 +19,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -193,4 +199,64 @@ func TestGroupConcatWritePolicy(t *testing.T) {
 		require.Equal(t, wantStrict, proc.StrictDataWrite())
 		require.Equal(t, !wantStrict, c.needsWriteWarnings())
 	}
+}
+
+func TestIgnoreWarningAttemptFailureDiscardsDiagnostics(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	budget := process.NewWarningDiagnosticBudget(4096)
+	parent := process.NewWarningDiagnosticBatch(64, false, budget)
+	defer parent.Discard()
+	proc.SetWarningDiagnosticBatch(parent)
+	c := &Compile{proc: proc}
+	child := c.ensureWarningBatch()
+	require.NotNil(t, child)
+	c.bindWarningBatch(child)
+	child.AddWarning(3819, func() string { return "old" })
+	c.finishRunWarnings(false)
+	c.restoreWarningBindings()
+	child.AddWarning(1062, func() string { return "late" })
+	require.False(t, parent.Warned())
+	require.Zero(t, budget.Used())
+	c2 := &Compile{proc: proc}
+	retry := c2.ensureWarningBatch()
+	require.NotNil(t, retry)
+	c2.bindWarningBatch(retry)
+	retry.AddWarning(1062, func() string { return "current" })
+	c2.finishRunWarnings(true)
+	c2.restoreWarningBindings()
+	total, records, owner, charge, _ := parent.Take()
+	defer owner.Release(charge)
+	require.EqualValues(t, 1, total)
+	require.Equal(t, "current", records[0].Message)
+}
+
+func TestIgnoreCheckProtocolPlacement(t *testing.T) {
+	c := newCompileForShuffleGroupTest(t)
+	proc := c.proc
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	rt := runtime.ServiceRuntime(proc.GetService())
+	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
+	fn, err := function.GetFunctionByName(proc.Ctx, "_check_constraint_assert", []types.Type{types.T_bool.ToType(), types.T_varchar.ToType()})
+	require.NoError(t, err)
+	node := &plan.Node{FilterList: []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID()}}}}}}
+	scope := newShuffleGroupInputScope(t, 2)
+	rt.SetGlobalVariables(runtime.MOProtocolVersion, int64(15))
+	wireScope := &Scope{Proc: proc, RootOp: constructRestrict(node, node.FilterList)}
+	_, err = encodeScope(wireScope)
+	require.NoError(t, err)
+	require.Same(t, scope, c.ensureCoordinatorOnlyFunctions(node, []*Scope{scope})[0])
+	rt.SetGlobalVariables(runtime.MOProtocolVersion, int64(14))
+	_, err = encodeScope(wireScope)
+	require.ErrorContains(t, err, "MORPC protocol version 15")
+	merged := c.ensureCoordinatorOnlyFunctions(node, []*Scope{scope})
+	require.Len(t, merged, 1)
+	require.NotSame(t, scope, merged[0])
+	require.Equal(t, Merge, merged[0].Magic)
+	require.Same(t, scope, merged[0].PreScopes[0])
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", false)
+	_, err = encodeScope(wireScope)
+	require.NoError(t, err)
 }

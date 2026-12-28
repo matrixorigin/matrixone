@@ -4356,10 +4356,32 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) ensureCoordinatorOnlyFunctions(node *plan.Node, ss []*Scope) []*Scope {
-	if !nodeHasCoordinatorOnlyFunction(node) || c.scopesRunOnCoordinator(ss) {
+	if (!nodeHasCoordinatorOnlyFunction(node) && !c.needsCoordinatorIgnoreCheck(node)) || c.scopesRunOnCoordinator(ss) {
 		return ss
 	}
 	return []*Scope{c.newMergeScope(ss)}
+}
+
+// IGNORE-aware CHECK is semantically different on a pre-v15 CN.
+func (c *Compile) needsCoordinatorIgnoreCheck(node *plan.Node) bool {
+	return statementIgnoreEnabled(c.proc) && !supportsRemoteIgnoreCheck(c.proc.GetService()) &&
+		NodeHasFunction(node, isCheckConstraintFunction)
+}
+
+func statementIgnoreEnabled(proc *process.Process) bool {
+	return proc != nil && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore()
+}
+
+func isCheckConstraintFunction(id int32) bool { return id == function.CHECK_CONSTRAINT_ASSERT }
+
+func supportsRemoteIgnoreCheck(service string) bool {
+	rt := moruntime.ServiceRuntime(service)
+	if rt == nil {
+		return false
+	}
+	value, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
+	version, valid := value.(int64)
+	return ok && valid && version >= defines.MORPCVersion15
 }
 
 func (c *Compile) scopesRunOnCoordinator(ss []*Scope) bool {
@@ -6278,6 +6300,7 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 		keys[i] = updateunique.Key{
 			Original: int(key.Original), Current: int(key.Current),
 			Proposed: int(key.Proposed), SnapshotHit: int(key.SnapshotHit),
+			WarningName: key.WarningName, WarningTypes: key.WarningTypes,
 		}
 	}
 	values := make([]updateunique.Value, len(ctx.Values))
