@@ -33,6 +33,8 @@ func TestErrorCode_String(t *testing.T) {
 	require.NotEqual(t, "", c.String())
 	c = codeServerDisconnect
 	require.NotEqual(t, "", c.String())
+	c = codeServerUnavailable
+	require.Equal(t, "Server unavailable", c.String())
 }
 
 func TestErrorCode_WithCode(t *testing.T) {
@@ -46,6 +48,28 @@ func TestErrorCode_WithCode(t *testing.T) {
 	require.Equal(t, "Client disconnect: internal error: error3", c.Error())
 	c = withCode(moerr.NewInternalErrorNoCtx("error4"), codeServerDisconnect)
 	require.Equal(t, "Server disconnect: internal error: error4", c.Error())
+	c = withCode(moerr.NewInternalErrorNoCtx("error5"), codeServerUnavailable)
+	require.Equal(t, "Server unavailable: internal error: error5", c.Error())
+}
+
+func TestClientNotifiedErrAndCounterSet(t *testing.T) {
+	require.Nil(t, markClientNotified(nil))
+	require.False(t, isClientNotified(nil))
+
+	base := withCode(moerr.NewStreamClosedNoCtx(), codeServerUnavailable)
+	notified := markClientNotified(base)
+	require.True(t, isClientNotified(notified))
+	require.Same(t, notified, markClientNotified(notified))
+	require.Equal(t, codeServerUnavailable, getErrorCode(notified))
+
+	cs := newCounterSet()
+	cs.updateWithErr(notified)
+	require.Equal(t, int64(1), cs.serverUnavailable.Load())
+	require.Equal(t, int64(0), cs.authFailed.Load())
+
+	endErr := markClientNotified(net.ErrClosed)
+	require.True(t, isClientNotified(endErr))
+	require.True(t, isConnEndErr(endErr))
 }
 
 func TestRetryableError(t *testing.T) {
