@@ -48,6 +48,26 @@ execute derived_key using @i;
 ➤ id + 1[-5,64,0]  𝄀
 43
 deallocate prepare derived_key;
+set @saved_36544_mode=@@session.sql_mode;
+set session sql_mode='ONLY_FULL_GROUP_BY';
+prepare grouped_key from 'select id,count(*) as cnt from decimal_keys where id=?';
+execute grouped_key using @whole;
+➤ id[-5,64,0]  ¦  cnt[-5,64,0]  𝄀
+42  ¦  1
+execute grouped_key using @frac;
+➤ id[-5,64,0]  ¦  cnt[-5,64,0]  𝄀
+null  ¦  0
+execute grouped_key using @maximum;
+➤ id[-5,64,0]  ¦  cnt[-5,64,0]  𝄀
+null  ¦  0
+execute grouped_key using @n;
+➤ id[-5,64,0]  ¦  cnt[-5,64,0]  𝄀
+null  ¦  0
+execute grouped_key using @i;
+➤ id[-5,64,0]  ¦  cnt[-5,64,0]  𝄀
+42  ¦  1
+deallocate prepare grouped_key;
+set session sql_mode=@saved_36544_mode;
 begin;
 execute update_id using @v,@frac;
 execute update_id using @v,@large;

@@ -111,43 +111,66 @@ func WithPreparedIntegerEqualities(ctx context.Context, params *tree.ParameterRa
 	return context.WithValue(ctx, integerEqualityContextKey{}, integerEqualityBinding{*params, proc, keys})
 }
 
-func bindIntegerEquality(ctx context.Context, args []*Expr) (*Expr, error) {
+func classifyIntegerEquality(ctx context.Context, args []*Expr) (equalityDomain, *Expr, *Expr) {
 	col, param := args[0], args[1]
 	if col.GetP() != nil {
 		col, param = param, col
 	}
 	target := types.T(col.Typ.Id)
 	if col.GetCol() == nil || param.GetP() == nil || !target.IsInteger() {
-		return nil, nil
+		return ordinaryKey, nil, nil
 	}
 	b, ok := ctx.Value(integerEqualityContextKey{}).(integerEqualityBinding)
 	if !ok {
-		return nil, nil
+		return ordinaryKey, nil, nil
 	}
 	key := integerEquality{slot: int(param.GetP().Pos) - b.params.First, target: target}
 	if key.slot < 0 || key.slot >= b.params.Count {
-		return nil, nil
+		return ordinaryKey, nil, nil
 	}
 	key.domain = key.classify(b.proc)
 	if b.keys != nil {
 		*b.keys = append(*b.keys, key)
 	}
-	switch key.domain {
-	case impossibleKey:
-		// False for every possible integer, UNKNOWN for a NULL column.
-		return BindFuncExprImplByPlanExpr(ctx, "<>", []*Expr{col, DeepCopyExpr(col)})
-	case decimalKey:
-		// Convert the constant only. Scale zero is lossless by construction,
-		// including for the full unsigned BIGINT range.
-		bound, err := appendCastBeforeExpr(ctx, param, Type{Id: int32(types.T_decimal256), Width: 76})
-		if err != nil {
-			return nil, err
-		}
-		bound, err = appendCastBeforeExpr(ctx, bound, col.Typ)
-		if err != nil {
-			return nil, err
-		}
-		return BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{col, bound})
+	return key.domain, col, param
+}
+
+func bindDecimalKey(ctx context.Context, col, param *Expr) (*Expr, error) {
+	// Convert the constant only. Scale zero is lossless by construction,
+	// including for the full unsigned BIGINT range.
+	bound, err := appendCastBeforeExpr(ctx, param, Type{Id: int32(types.T_decimal256), Width: 76})
+	if err != nil {
+		return nil, err
 	}
-	return nil, nil
+	bound, err = appendCastBeforeExpr(ctx, bound, col.Typ)
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{col, bound})
+}
+
+// An impossible key has no integer match, but NULL must still yield UNKNOWN.
+// Specialize only the executable expression. The comparison's descriptor and
+// ONLY_FULL_GROUP_BY proof belong to the equality bound with the marker.
+func bindImpossibleKey(ctx context.Context, bindCtx *BindContext, equality, col *Expr) (*Expr, error) {
+	// IS NULL AND NULL is FALSE for a present key and UNKNOWN for an
+	// absent one. The typed NULL keeps that contract visible even when
+	// projection remapping recomputes nullability from NOT NULL inputs.
+	missing, err := BindFuncExprImplByPlanExpr(ctx, "isnull", []*Expr{col})
+	if err != nil {
+		return nil, err
+	}
+	predicate, err := BindFuncExprImplByPlanExpr(ctx, "and", []*Expr{missing, makeTypedNull(equality.Typ)})
+	if err != nil {
+		return nil, err
+	}
+	if bindCtx != nil {
+		if _, where := bindCtx.binder.(*WhereBinder); where {
+			if bindCtx.logicalEqualities == nil {
+				bindCtx.logicalEqualities = make(map[*Expr]*Expr)
+			}
+			bindCtx.logicalEqualities[predicate] = equality
+		}
+	}
+	return predicate, nil
 }

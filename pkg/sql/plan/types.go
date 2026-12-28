@@ -688,6 +688,9 @@ type BindContext struct {
 	// subqueries are being flattened. It is cleared/replaced with the
 	// flattened filters once the walk is complete.
 	whereFilters []*plan.Expr
+	// Original bare-marker equalities keyed by the specialized WHERE expression.
+	// Local to this bind, never retained in the executable plan.
+	logicalEqualities map[*Expr]*Expr
 	// outerUsingCols maps an unqualified column name to the ordered list of
 	// leaf tables whose values must be COALESCEd to produce the merged value.
 	// Only populated when the column has been merged through at least one

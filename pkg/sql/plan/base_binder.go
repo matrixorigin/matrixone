@@ -5482,9 +5482,13 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	if listExpr, ok, err := bindSerialFuncOverExprList(ctx, name, args); ok || err != nil {
 		return listExpr, err
 	}
+	var impossibleCol *Expr
 	if name == "=" && len(args) == 2 && (args[0].GetP() != nil || args[1].GetP() != nil) {
-		if expr, err := bindIntegerEquality(ctx, args); expr != nil || err != nil {
-			return expr, err
+		switch domain, col, param := classifyIntegerEquality(ctx, args); domain {
+		case decimalKey:
+			return bindDecimalKey(ctx, col, param)
+		case impossibleKey:
+			impossibleCol = col
 		}
 	}
 	if err := normalizeTimeStringComparisonArgs(ctx, name, args); err != nil {
@@ -6472,6 +6476,9 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 			},
 		},
 		Typ: Typ,
+	}
+	if impossibleCol != nil {
+		return bindImpossibleKey(ctx, bindCtx, expr, impossibleCol)
 	}
 	if hasCollation && types.T(Typ.Id).IsMySQLString() {
 		bindCtx.applyTextCollation(expr, resultCollation)

@@ -82,9 +82,10 @@ func TestPreparedIntegerEqualityRebind(t *testing.T) {
 	bind("42.50", vector.PrepareParamDecimal)
 	require.True(t, keys.Changed(proc))
 	keys = nil
-	ne, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{col, marker})
+	impossible, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{col, marker})
 	require.NoError(t, err)
-	require.Equal(t, "<>", ne.GetF().Func.ObjName)
+	require.False(t, impossible.Typ.NotNullable)
+	require.False(t, containsDynamicParam(impossible))
 	bind("-42.99", vector.PrepareParamDecimal)
 	require.False(t, keys.Changed(proc))
 	bind("", vector.PrepareParamDecimal)
@@ -124,5 +125,51 @@ func TestPreparedIntegerEqualityRebuildKeepsDerivedNames(t *testing.T) {
 		require.Len(t, keys, 1)
 		require.Zero(t, keys[0].slot)
 		require.Equal(t, original, tree.String(p.Stmt, dialect.MYSQL))
+	}
+}
+
+func TestPreparedIntegerEqualityKeepsLogicalContract(t *testing.T) {
+	ctx := newOnlyFullGroupByTestOptimizer(t, "ONLY_FULL_GROUP_BY").CurrentContext()
+	proc := ctx.GetProcess()
+	defer proc.SetPrepareParams(nil)
+	for _, tc := range []struct {
+		query  string
+		reject bool
+	}{
+		{"select deptno, count(*) from constraint_test.emp where ?=deptno and sal>0", false},
+		{"select ename, count(*) from constraint_test.emp where empno=?", false},
+		{"select empno=?, ?=deptno from constraint_test.emp", false},
+		{"select deptno, count(*) from constraint_test.emp where deptno=? or sal>0", true},
+		{"select deptno, count(*) from constraint_test.emp where not (deptno=?)", true},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			stmts, err := mysql.Parse(t.Context(), "prepare p from "+tc.query, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			p := stmts[0].(*tree.PrepareStmt)
+			for _, raw := range []string{"", "1.00", "1.50", "9223372036854775808", "", "2.00"} {
+				args := vector.NewVec(types.T_text.ToType())
+				kinds := make([]vector.PrepareParamKind, p.Parameters.Count)
+				for i := range kinds {
+					require.NoError(t, vector.AppendBytes(args, []byte(raw), raw == "", proc.Mp()))
+					kinds[i] = vector.PrepareParamDecimal
+				}
+				proc.SetOwnedPrepareParamsWithMeta(args, nil, kinds)
+				ctx.SetContext(WithPreparedIntegerEqualities(t.Context(), p.Parameters, proc, nil))
+				planned, err := buildPrepare(p, ctx)
+				if tc.reject {
+					require.ErrorContains(t, err, "GROUP BY")
+					continue
+				}
+				require.NoError(t, err, raw)
+				if p.Parameters.Count == 2 {
+					cols := GetResultColumnsFromPlan(planned.GetDcl().GetPrepare().Plan)
+					require.Len(t, cols, 2)
+					for _, col := range cols {
+						require.False(t, col.Typ.NotNullable, raw)
+					}
+				}
+			}
+		})
 	}
 }
