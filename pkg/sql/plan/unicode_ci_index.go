@@ -176,3 +176,30 @@ func hasUnicodeCIIndex(table *TableDef, column string) bool {
 	}
 	return false
 }
+
+// forcedRawUCAEquality identifies an equality that can be evaluated on the
+// full, decoded leading column of a raw non-unique index. Its serial prefix
+// stores the original text, so probing either a literal or a weight would
+// miss SQL-equal values (including embedded U+0000).
+func forcedRawUCAEquality(idx *IndexDef, node *Node) *Expr {
+	if !usableRegularHintIndex(idx) || idx.Unique || len(idx.Parts) < 2 || !regularIndexHasFullValueParts(idx) {
+		return nil
+	}
+	for _, filter := range node.FilterList {
+		fn := filter.GetF()
+		if !hasNonNilFunctionArgs(fn, 2) || fn.Func.ObjName != "=" || scalarResultMayChangeWhenRepeated(filter) {
+			continue
+		}
+		for i, arg := range fn.Args {
+			key := arg.GetF()
+			if !hasNonNilFunctionArgs(key, 1) || (key.Func.ObjName != "_unicode_ci_key" && key.Func.ObjName != "_uca0900_ai_ci_key") || !isRuntimeConstExpr(fn.Args[1-i]) {
+				continue
+			}
+			col := key.Args[0].GetCol()
+			if col != nil && col.RelPos == node.BindingTags[0] && indexLeadingColumnsMatch(idx, node.TableDef, []int32{col.ColPos}) {
+				return filter
+			}
+		}
+	}
+	return nil
+}

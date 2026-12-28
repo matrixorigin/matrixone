@@ -2535,6 +2535,31 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		}
 
 		childProjList := builder.qry.Nodes[node.Children[0]].ProjectList
+		// compilePartition sorts each input and then evaluates the partition
+		// keys again during merge. Materialize volatile keys once after column
+		// remapping, preserving every existing input slot and its visible type.
+		if node.NodeType == plan.Node_PARTITION {
+			var projects []*plan.Expr
+			for _, order := range node.OrderBy {
+				if !scalarResultMayChangeWhenRepeated(order.Expr) {
+					continue
+				}
+				if projects == nil {
+					for i, expr := range childProjList {
+						projects = append(projects, GetColExpr(expr.Typ, 0, int32(i)))
+					}
+				}
+				key := *order.Expr
+				*order.Expr = *GetColExpr(key.Typ, 0, int32(len(projects)))
+				projects = append(projects, &key)
+			}
+			if projects != nil {
+				node.Children[0] = builder.appendNode(&plan.Node{
+					NodeType: plan.Node_PROJECT, Children: []int32{node.Children[0]},
+					ProjectList: projects, NotCacheable: true,
+				}, builder.ctxByNode[nodeID])
+			}
+		}
 		for i, globalRef := range childRemapping.localToGlobal {
 			if colRefCnt[globalRef] == 0 {
 				continue

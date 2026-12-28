@@ -1354,6 +1354,39 @@ func (builder *QueryBuilder) applyForceIndexHintToScan(scanNode *plan.Node, requ
 			return access, nil
 		}
 	}
+	// Raw secondary keys cannot be point-probed using UCA weights. For a
+	// forced index with a matching equality, scan its complete decoded value
+	// and evaluate the original comparison before backfilling the base row.
+	if hintSet.scan.forceSpecified && !hintForcesPrimary(hintSet.scan) &&
+		!builder.isScanProtected(scanNode.NodeId) && !builder.scanHasMatchedFullTextFilter(scanNode) {
+		for _, idx := range builder.filterRegularIndexesByScanHints(scanNode, scanNode.TableDef.Indexes) {
+			filter := forcedRawUCAEquality(idx, scanNode)
+			if filter == nil {
+				continue
+			}
+			access, index, err := builder.tryHintedIndexAccess(idx, scanNode, colRefCnt, idxColMap)
+			if err != nil {
+				return -1, err
+			}
+			if access == -1 {
+				continue
+			}
+			if access != index {
+				idxNode := builder.qry.Nodes[index]
+				colMap, err := builder.regularIndexColumnMap(idx, scanNode, idxNode.BindingTags[0], idxNode.TableDef)
+				if err != nil {
+					return -1, err
+				}
+				if !exprUsesOnlyMappedCols(filter, colMap) {
+					return -1, moerr.NewInternalError(builder.GetContext(), "UCA index filter has no decoded column")
+				}
+				idxNode.FilterList = []*plan.Expr{replaceColumnsForExpr(DeepCopyExpr(filter), colMap)}
+			}
+			builder.protectedScans[scanNode.NodeId]++
+			memo[forceIndexMemoKey{nodeID: scanNode.NodeId, scanWide: true}] = access
+			return access, nil
+		}
+	}
 	for _, requirement := range requirements {
 		if len(requirement.columns) == 0 {
 			continue

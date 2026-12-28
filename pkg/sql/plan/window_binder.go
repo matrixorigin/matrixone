@@ -996,6 +996,23 @@ func mergeWindowValidationDependencies(builder, validationBuilder *QueryBuilder)
 	return nil
 }
 
+// Resolve the same inherited text identity as a comparison. A declared
+// utf8mb4_bin column can carry its identity in the legacy storage scale.
+func windowTextKeyInput(b windowFuncExprBinder, ctx *BindContext, expr *Expr) *Expr {
+	var builder *QueryBuilder
+	if g, ok := b.(interface{ getBuilder() *QueryBuilder }); ok {
+		builder = g.getBuilder()
+	}
+	enriched, _, _ := resolveTextComparisonOperands(b.GetContext(), []*Expr{expr}, ctx, builder)
+	key := enriched[0]
+	if key.Typ.EnumEncoding == types.EnumCollationLegacy && hasExplicitUTF8MB4Bin(&key.Typ) {
+		copy := *key
+		copy.Typ.EnumEncoding = types.EnumCollationUTF8Bin
+		return &copy
+	}
+	return key
+}
+
 func bindWindowSpec(
 	b windowFuncExprBinder,
 	ctx *BindContext,
@@ -1022,6 +1039,14 @@ func bindWindowSpec(
 		}
 		if err = rejectWindowResultDependency(b.GetContext(), expr, ctx.windowTag); err != nil {
 			return nil, err
+		}
+		// PARTITION uses a byte comparator after its input sort. Lower text
+		// equality while the binding context still knows the logical collation.
+		if types.T(expr.Typ.Id).IsMySQLString() {
+			expr, _, err = ctx.groupEqualityKey(b.GetContext(), windowTextKeyInput(b, ctx, expr))
+			if err != nil {
+				return nil, err
+			}
 		}
 		w.PartitionBy = append(w.PartitionBy, expr)
 	}
@@ -1158,6 +1183,34 @@ func bindWindowSpec(
 		}
 	}
 
+	// Validate RANGE offsets against the original SQL ordering type before
+	// replacing peer-only text order keys with their physical UCA weights.
+	for _, order := range w.OrderBy {
+		if !types.T(order.Expr.Typ.Id).IsMySQLString() {
+			continue
+		}
+		input := windowTextKeyInput(b, ctx, order.Expr)
+		key, lowered, err := bindCollatedOrderKey(b.GetContext(), ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		if lowered {
+			order.Expr = key
+			continue
+		}
+		// A native collation override on a ColRef changes only its plan type;
+		// the expression executor still returns the original input vector.
+		// Like the outer ORDER BY path, use a lossless executable TEXT cast.
+		if id := persistedTextCollation(input.Typ.EnumEncoding); id != 0 &&
+			(id == types.EnumCollationUTF8Bin || hasExplicitCollation(input) || input != order.Expr) {
+			target := makeSimplePlan2Type(types.T_text)
+			(stringCollation{identity: id, rank: 0}).apply(&target)
+			order.Expr, err = appendCastBeforeExpr(b.GetContext(), order.Expr, target)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	return w, nil
 }
 
