@@ -174,10 +174,15 @@ for (const [name, change] of Object.entries({
   assert.equal(f.checks.length, 0);
 });
 
-test('a static receipt check requires the exact successful proof step', async () => {
+test('admission confirms the receipt on the deciding runner', () => {
   const workflow = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  assert.deepEqual(workflow.split('\njobs:\n')[1].match(/^  [\w-]+:$/gm), ['  decide:']);
   assert.match(workflow, /^    name: Admission receipt$/m);
-  assert.match(workflow, /^      - name: Confirm \$\{\{ needs\.decide\.outputs\.receipt \}\}$/m);
+  assert.match(workflow, /^      - name: Confirm \$\{\{ steps\.admit\.outputs\.receipt \|\| 'admission' \}\}$/m);
+  assert.match(workflow, /^        if: steps\.admit\.outputs\.receipt != ''$/m);
+});
+
+test('a static receipt check requires the exact successful proof step', async () => {
   for (const change of [
     job => { job.name = 'decide'; },
     job => { job.conclusion = 'skipped'; },
@@ -914,13 +919,17 @@ function nextWriterUpdate(f, conclusion) {
   updateByWriter(f);
 }
 
-for (const outcome of ['skipped controller', 'skipped receipt']) {
+for (const outcome of ['skipped controller', 'skipped receipt job', 'skipped confirmation step']) {
   test('a second update needs approval without polling after a ' + outcome, async () => {
     const f = existingWriter();
     updateByWriter(f);
     nextWriterUpdate(f, outcome === 'skipped controller' ? 'skipped' : 'success');
-    f.api.actions.listJobsForWorkflowRun = () =>
-      ({ data: { jobs: [{ name: 'Admission receipt', conclusion: 'skipped' }] } });
+    const job = { name: 'Admission receipt', conclusion: 'skipped' };
+    if (outcome === 'skipped confirmation step') {
+      job.conclusion = 'success';
+      job.steps = [{ name: 'Confirm admission', conclusion: 'skipped' }];
+    }
+    f.api.actions.listJobsForWorkflowRun = () => ({ data: { jobs: [job] } });
     f.options.wait = async () => assert.fail('the previous controller finished without a receipt');
     await f.run();
     assert.equal(await f.route(), '');

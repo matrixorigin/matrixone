@@ -240,9 +240,11 @@ function failed(run) {
   return run.status === 'completed' && ['failure', 'cancelled', 'timed_out'].includes(run.conclusion);
 }
 
-async function receiptJob(api, repo, run) {
+async function receiptEvidence(api, repo, run) {
   const { data } = await api.actions.listJobsForWorkflowRun({ ...repo, run_id: run.id });
-  return data.jobs.find(job => job.name === 'Admission receipt');
+  const job = data.jobs.find(job => job.name === 'Admission receipt');
+  const step = job?.steps?.find(step => step.name.startsWith('Confirm '));
+  return { job, step };
 }
 
 // The receipt binds the exact check contents to a successful controller run.
@@ -252,8 +254,7 @@ async function committedGrant(api, repo, { id, grant, text }, wait) {
     const run = await issuingRun(api, repo, grant);
     if (['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(run.status)) return null;
     if (run.status !== 'completed' || run.conclusion !== 'success') throw Error('Untrusted grant origin');
-    const job = await receiptJob(api, repo, run);
-    const step = job?.steps?.find(step => step.name.startsWith('Confirm '));
+    const { job, step } = await receiptEvidence(api, repo, run);
     if (job?.conclusion === 'success' && step?.name === proof && step.conclusion === 'success') return grant;
 
     // GitHub can report run success before the jobs endpoint shows its last step.
@@ -490,7 +491,8 @@ async function needsHelperApproval(api, repo, pr, head) {
         run.actor?.id !== submission.actor.id || run.run_attempt !== 1) continue;
     if (run.status !== 'completed') return false;
     if (run.conclusion !== 'success') return run.conclusion === 'skipped' || failed(run);
-    return (await receiptJob(api, repo, run))?.conclusion === 'skipped';
+    const { job, step } = await receiptEvidence(api, repo, run);
+    return job?.conclusion === 'skipped' || step?.conclusion === 'skipped';
   }
 
   // With no controller visible, only a signed writer merge could be pending.

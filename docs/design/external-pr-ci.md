@@ -77,12 +77,12 @@ Do not add a personal token, a new app, a service or a queue of test runs.
    100 runs per workflow and head, including ignored labels. Reject truncated,
    overlapping, changing or oversized histories. Complete the request and
    controller receipt on success, or fail with recovery instructions. The toggle
-   clears when the request ends. The receipt job has a fixed check name.
-   Its successful confirmation step must contain the exact digest of the
-   grant. Serialize decisions for the same PR and head through the receipt
-   job. Before rearming, require the prior signal
-   to clear. Reconcile an orphan only after its
-   originating run has stopped.
+   clears when the request ends. The controller confirms the grant in its
+   own job, named `Admission receipt`, so confirmation never queues for a
+   second runner. Require a successful `Confirm <digest>` step matching the
+   exact grant. Serialize decisions for the same PR and head through job
+   completion. Before rearming, require the prior signal to clear. Reconcile
+   an orphan only after its originating run has stopped.
 4. The app's `pull_request_target.labeled` run validates its event label,
    installed app, PR and head. It can wait up to four minutes for the
    successful receipt naming its own run ID. Recheck the live PR, approval
@@ -124,10 +124,10 @@ Keep the existing proof code only where it supports the following decisions.
   owner and check the issuing actor. A helper push needs fresh approval
   after a manual update. Stop waiting when the previous external receipt
   or the original helper submission establishes this. A signed merge by
-  another writer may still be awaiting its own receipt. If the previous
-  controller or its receipt job explicitly skipped, request approval for
-  the new SHA immediately. Missing job details can be temporary. Only a
-  verified receipt permits inheritance.
+  another writer may still be awaiting its own receipt. If GitHub skipped
+  the previous controller, receipt job or confirmation step, request
+  approval for the new SHA immediately. Missing job details can be
+  temporary. Only a verified receipt permits inheritance.
 - Bind the receipt to repository, PR, source and target, immutable head and
   base, original approver, command identity and admission run. Verify the
   successful controller run and its receipt before consumption. If job
