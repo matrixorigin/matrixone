@@ -215,6 +215,7 @@ func TestDMLReturningRejectsV1NonGoals(t *testing.T) {
 		{"delete quick from nation returning n_nationkey", "DELETE QUICK"},
 		{"delete ignore from nation returning n_nationkey", "DELETE IGNORE"},
 		{"delete from nation partition(p0) returning n_nationkey", "explicit PARTITION DML"},
+		{"insert into nation partition(p0) values (1, 'n', 2, 'c') returning n_nationkey", "explicit PARTITION DML"},
 		{"delete from nation using nation join region on nation.n_regionkey = region.r_regionkey returning nation.n_name", "DELETE USING"},
 		{"update nation set n_name = 'x' returning old.n_name", "old/new pseudo namespace"},
 		{"update nation set n_name = 'x' returning region.r_name", "non-target source in RETURNING expression"},

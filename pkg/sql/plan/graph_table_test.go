@@ -383,6 +383,85 @@ func TestGraphTablePathLength(t *testing.T) {
 	}
 }
 
+func TestGraphTableShortestStartKey(t *testing.T) {
+	compiler := newGraphTestCompiler(t, strings.Replace(graphEmployeeDDL, "primary key", "primary key default 7", 1), graphReportsDDL)
+	registerGraph(t, compiler, strings.Replace(graphSplitDecl, "properties (name)", "properties (id, name)", 1))
+
+	// Count only the result branch. The anchor and the recursive members
+	// can have different numbers of scans depending on the hop.
+	for _, tc := range []struct {
+		name, projection, pattern, columns string
+		scans                              int
+	}{
+		{"first edge", "count(*), sum((src + dst) * 2)", "(a)->+(b)", "a.id as src, b.id as dst", 1},
+		{"zero hops", "min(src), max(n)", "(a)<-*(b)", "A.id as src, path_length(p) as n", 1},
+		{"bounded", "count(distinct src)", "(a)-{2,4}(b)", "a.id as src", 1},
+		{"unused start", "count(dst)", "(a)->+(b)", "b.name as dst", 1},
+		{"multiple paths", "min(src)", "(a)->+(b), (a)", "a.id as src", 2},
+		{"non-key projection", "count(n)", "(a)->+(b)", "a.name as n", 2},
+		{"start condition", "min(src)", "(a where a.id = 1)->+(b)", "a.id as src", 2},
+		{"graph predicate", "min(src)", "(a)->+(b) where a.name = b.name", "a.id as src", 2},
+		{"computed property", "min(n)", "(a)->+(b)", "a.id + rand() as n", 2},
+		{"order sensitive", "any_value(src)", "(a)->+(b)", "a.id as src", 2},
+		{"column metadata", "src", "(a)->+(b)", "a.id as src", 2},
+		{"column default", "sum(1+default(src))", "(a)->+(b)", "a.id as src", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := "select " + tc.projection + " from graph_table(split_graph match p = any shortest " + tc.pattern + " columns (" + tc.columns + "))"
+			p, err := buildGraphPlan(t, compiler, sql)
+			require.NoError(t, err)
+			q := p.GetQuery()
+			branch := &pb.Query{Nodes: q.Nodes, Steps: q.Steps[len(q.Steps)-1:]}
+			require.Equal(t, tc.scans, countNodes(branch, pb.Node_TABLE_SCAN))
+			require.Equal(t, tc.scans, countNodes(branch, pb.Node_JOIN))
+		})
+	}
+
+	// An outer locking read collects its targets from the result branch.
+	const from = "graph_table(split_graph match any shortest (a)->+(b) columns (b.id as dst, a.id as src)) g"
+	for _, sql := range []string{
+		"select * from " + from + " for update",
+		"select * from (select * from " + from + ") t for share",
+	} {
+		p, err := buildGraphPlan(t, compiler, sql)
+		require.NoError(t, err)
+		var targets int
+		for _, node := range reachableNodes(p.GetQuery()) {
+			targets += len(node.LockTargets)
+		}
+		require.Equal(t, 2, targets, sql)
+	}
+}
+
+func TestGraphTableShortestStartNeedsNonNullKey(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL, graphReportsDDL)
+	registerGraph(t, compiler, graphSplitDecl)
+	// A declaration without a non-null guarantee cannot prove that a key
+	// from the anchor will match itself in the departure join.
+	compiler.tables["pgq_employee"].Cols[0].Default.NullAbility = true
+	p, err := buildGraphPlan(t, compiler, "select count(dst) from graph_table(split_graph match any shortest (a)->+(b) columns (b.name as dst))")
+	require.NoError(t, err)
+	require.Equal(t, 6, countNodes(p.GetQuery(), pb.Node_TABLE_SCAN))
+}
+
+func TestGraphTableShortestCompositeStart(t *testing.T) {
+	compiler := newGraphTestCompiler(t, "create table pgq_pair (k bigint, j int, x bigint, y int, primary key (k, j))")
+	registerGraph(t, compiler, `create property graph pairs
+		vertex tables (pgq_pair as v key(k,j) label v properties(k,j))
+		edge tables (pgq_pair as e key(k,j) source key(k,j) references v(k,j)
+			destination key(x,y) references v(k,j) label e no properties)`)
+	// Project in reverse key order, with aliases that also name search columns.
+	stmt := parseGraphStatement(t, compiler, `select min(start_0) as x, max(hops) as y from graph_table(pairs match p=any shortest
+		(a)->{1,2}(b) columns (a.j as start_0, a.k as hops, path_length(p) as n))`)
+	p, err := BuildPlan(compiler, stmt, true, nil)
+	require.NoError(t, err)
+	require.Equal(t, 3, countNodes(p.GetQuery(), pb.Node_TABLE_SCAN))
+	cols := GetResultColumnsFromPlan(p)
+	require.Len(t, cols, 2)
+	require.Equal(t, int32(types.T_int32), cols[0].Typ.Id)
+	require.Equal(t, int32(types.T_int64), cols[1].Typ.Id)
+}
+
 // A search for shortest paths is a recursive CTE that keeps the first row of
 // every pair of ends.
 func TestGraphTableAnyShortestPlan(t *testing.T) {

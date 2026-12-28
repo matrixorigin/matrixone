@@ -813,7 +813,9 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	// decorrelation. An independent aggregate elsewhere in the subquery must
 	// not turn a previously supported scalar expression into NYI.
 	var crossedAggregate bool
-	subID, preds, err := builder.pullupCorrelatedPredicates(subID, subCtx, subquery.Typ, true, &crossedAggregate)
+	paginationWindowID := int32(-1)
+	subID, preds, err := builder.pullupCorrelatedPredicates(
+		subID, subCtx, subquery.Typ, true, &crossedAggregate, &paginationWindowID)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1087,6 +1089,11 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 				FilterList: filterPreds,
 			}, ctx)
 		}
+		// Explicit grouping emits no group for a missing match. An implicit
+		// aggregate still emits one row over empty input unless pagination
+		// removes that row.
+		guardPagination := subID == paginationWindowID &&
+			(!crossedAggregate || len(subCtx.groups) != 0 || aggregateRowDeleted)
 		if subquery.Child != nil {
 			if finalizeProjection {
 				newExpr, err := builder.generateRowComparisonWithProjects(
@@ -1111,6 +1118,17 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 			if err != nil {
 				return 0, nil, err
 			}
+			if guardPagination {
+				for i, project := range projects {
+					if project.GetCol() == nil {
+						continue // A lifted projection already has its own match guard.
+					}
+					projects[i], err = builder.guardCorrelatedPaginationResult(subID, project)
+					if err != nil {
+						return 0, nil, err
+					}
+				}
+			}
 			newExpr, err := builder.generateRowComparisonWithProjects(subquery.Op, subquery.Child, projects, true)
 			return nodeID, newExpr, err
 		}
@@ -1128,6 +1146,12 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		} else if retExpr == nil {
 			retExpr = GetColExpr(subCtx.results[0].Typ, subCtx.topTag(), 0)
 			retExpr.Typ.NotNullable = false // the scalar join can have no matching row
+			if guardPagination {
+				retExpr, err = builder.guardCorrelatedPaginationResult(subID, retExpr)
+				if err != nil {
+					return 0, nil, err
+				}
+			}
 		}
 		if len(scalarOuterResults) > 0 && scalarOuterResults[0] != nil {
 			retExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{
@@ -4751,6 +4775,7 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	subqueryType plan.SubqueryRef_Type,
 	isSubqueryRoot bool,
 	crossedAggregate *bool,
+	paginationWindowID *int32,
 ) (int32, []*plan.Expr, error) {
 	node := builder.qry.Nodes[nodeID]
 
@@ -4761,7 +4786,7 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	childIsSubqueryRoot := isSubqueryRoot && isTransparentSubqueryRoot(node)
 	for i, childID := range node.Children {
 		node.Children[i], subPreds, err = builder.pullupCorrelatedPredicates(
-			childID, ctx, subqueryType, childIsSubqueryRoot, crossedAggregate)
+			childID, ctx, subqueryType, childIsSubqueryRoot, crossedAggregate, paginationWindowID)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -4868,14 +4893,51 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	}
 
 	if len(preds) > 0 && (node.Limit != nil || node.Offset != nil) {
+		originalID := nodeID
 		nodeID, err = builder.rewriteCorrelatedPagination(
 			nodeID, node, preds, ctx, subqueryType, isSubqueryRoot)
 		if err != nil {
 			return 0, nil, err
 		}
+		if subqueryType == plan.SubqueryRef_SCALAR && isSubqueryRoot && nodeID != originalID &&
+			builder.qry.Nodes[nodeID].NodeType == plan.Node_WINDOW {
+			*paginationWindowID = nodeID
+		}
 	}
 
 	return nodeID, preds, err
+}
+
+// guardCorrelatedPaginationResult keeps absence distinct from a real row with
+// NULL values when projection removal moves the scalar above its join.
+func (builder *QueryBuilder) guardCorrelatedPaginationResult(windowID int32, result *plan.Expr) (*plan.Expr, error) {
+	window := builder.qry.Nodes[windowID]
+	inputIDs := window.Children
+	expr := result
+	for expr.GetCol() != nil {
+		projected, children, ok := builder.findProjectedExpr(inputIDs, expr.GetCol())
+		if !ok {
+			return result, nil
+		}
+		expr, inputIDs = projected, children
+	}
+	if expr.GetLit().GetIsnull() || !exprCanRemoveProject(expr) {
+		return result, nil
+	}
+
+	rowNumber := GetColExpr(window.WinSpecList[0].Typ, window.BindingTags[0], window.WindowIdx)
+	rowNumber.Typ.NotNullable = false
+	noMatch, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*plan.Expr{rowNumber})
+	if err != nil {
+		return nil, err
+	}
+	// Both arms already have the scalar result's storage type. Bind the
+	// lazy selector directly, as for typed UPDATE guards, to preserve its
+	// exact type rather than running SQL conditional coercion.
+	nullResult := plan.NewLiteralExpr(result.Typ, &plan.Literal{Isnull: true})
+	return plan.NewFunctionExpr(result.Typ,
+		getFunctionObjRef(function.EncodeOverloadID(function.IFF, 0), "if"),
+		[]*plan.Expr{noMatch, nullResult, result}), nil
 }
 
 // rewriteCorrelatedPagination preserves the evaluation boundary of LIMIT and

@@ -1618,10 +1618,9 @@ func TestDeleteRemovalsAreBounded(t *testing.T) {
 	}
 }
 
-// Deletes whose context ends while the publisher is held and its removal queue is full
-// queue no removal past the bound but the sweep: the removals queued stay within the bound
-// plus one. The objects deleted last read no cached byte at once, and once the publisher is
-// released their cached files are removed, in the disk cache and in the index-file cache.
+// Once the removal queue fills, cancellation must coalesce the remaining
+// removals into one sweep. Deleted objects must be unreadable before the
+// publisher resumes and physically removed after it drains.
 func TestCanceledDeleteRemovalsStayBounded(t *testing.T) {
 	for _, c := range []string{"disk", "index"} {
 		t.Run(c, func(t *testing.T) {
@@ -1673,20 +1672,36 @@ func TestCanceledDeleteRemovalsStayBounded(t *testing.T) {
 				defer d.pub.mu.Unlock()
 				return d.pub.mu.queued.Len()
 			}
-			for b := range 4 {
-				batch := make([]string, 0, publisherQueueSize+len(names))
-				for i := range publisherQueueSize {
-					batch = append(batch, fmt.Sprintf("x%d-%d", b, i))
-				}
-				if b == 3 {
-					batch = append(batch, names...)
-				}
-				deleteCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-				_ = fs.Delete(deleteCtx, batch...)
-				cancel()
-				require.GreaterOrEqual(t, queued(), publisherQueueSize, "batch %d", b)
-				require.LessOrEqual(t, queued(), publisherQueueSize+1, "batch %d", b)
+			const filler = 4 * publisherQueueSize
+			batch := make([]string, filler, filler+len(names))
+			for i := range batch {
+				batch[i] = fmt.Sprintf("x%d", i)
 			}
+			// Put the cached objects last so their removal depends on the sweep.
+			batch = append(batch, names...)
+			deleteCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			deleted := make(chan error, 1)
+			go func() { deleted <- fs.Delete(deleteCtx, batch...) }()
+
+			require.Eventually(t, func() bool {
+				d.pub.mu.Lock()
+				defer d.pub.mu.Unlock()
+				return d.pub.mu.room != nil
+			}, diskCacheLifecycleTestTimeout, time.Millisecond, "delete did not wait for queue space")
+			require.Equal(t, publisherQueueSize, queued())
+			cancel()
+			select {
+			case err := <-deleted:
+				require.NoError(t, err)
+			case <-time.After(diskCacheLifecycleTestTimeout):
+				t.Fatal("delete did not return after cancellation")
+			}
+			d.pub.mu.Lock()
+			_, sweep := d.pub.mu.waiting[sweepJob]
+			d.pub.mu.Unlock()
+			require.True(t, sweep)
+			require.Equal(t, publisherQueueSize+1, queued())
 			for _, name := range names {
 				if c == "disk" {
 					vec := &IOVector{FilePath: name, Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 4096}}}

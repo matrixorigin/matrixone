@@ -140,7 +140,17 @@ func ValidateMoYear(y MoYear) error {
 // String returns the string representation of MoYear in YYYY format.
 // The special value 0 is displayed as "0000".
 func (y MoYear) String() string {
-	return fmt.Sprintf("%04d", y)
+	var buf [4]byte
+	return string(y.AppendTo(buf[:0]))
+}
+
+// AppendTo appends the same YYYY representation as String to dst.
+func (y MoYear) AppendTo(dst []byte) []byte {
+	if y < 0 || y > 9999 {
+		// Preserve the diagnostic representation of out-of-range values.
+		return fmt.Appendf(dst, "%04d", y)
+	}
+	return append(dst, '0'+byte(y/1000), '0'+byte(y/100%10), '0'+byte(y/10%10), '0'+byte(y%10))
 }
 
 // ToInt64 converts MoYear to int64.

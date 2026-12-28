@@ -26,9 +26,18 @@ import (
 
 func TestMixedFloatDivisionBinding(t *testing.T) {
 	f, d := types.T_float32.ToType(), types.T_float64.ToType()
-	for _, pair := range [][]types.Type{{f, d}, {d, f}} {
+	bit := types.New(types.T_bit, 64, 0)
+	for _, pair := range [][]types.Type{{f, d}, {d, f}, {f, bit}, {bit, f}, {d, bit}, {bit, d}} {
 		for _, op := range []string{"/", "div"} {
 			t.Run(pair[0].Oid.String()+op+pair[1].Oid.String(), func(t *testing.T) {
+				// DIV cannot use the DOUBLE fallback: truncation can lose a unit.
+				if op == "div" && (pair[0] == bit || pair[1] == bit) {
+					_, ok := GetFunctionByNameWithoutError(op, pair)
+					require.False(t, ok)
+					_, _, _, ok = ResolveNumericBinaryTypes(op, pair[0], pair[1], nil)
+					require.False(t, ok)
+					return
+				}
 				wantArgs, wantResult := pair, types.T_int64
 				if op == "/" {
 					wantArgs, wantResult = []types.Type{d, d}, types.T_float64
@@ -49,6 +58,19 @@ func TestMixedFloatDivisionBinding(t *testing.T) {
 				require.Equal(t, wantArgs, []types.Type{l, r})
 				require.Equal(t, wantResult, out.Oid)
 			})
+		}
+	}
+}
+
+func TestBitDivisionKeepsFixedScaleFloatsOutOfDoubleCast(t *testing.T) {
+	bit := types.New(types.T_bit, 8, 0)
+	for _, oid := range []types.T{types.T_float32, types.T_float64} {
+		fixed := types.New(oid, 9, 2)
+		for _, args := range [][]types.Type{{bit, fixed}, {fixed, bit}} {
+			_, ok := GetFunctionByNameWithoutError("/", args)
+			require.False(t, ok, "%v", args)
+			_, _, _, ok = ResolveNumericBinaryTypes("/", args[0], args[1], nil)
+			require.False(t, ok, "%v", args)
 		}
 	}
 }
