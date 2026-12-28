@@ -4259,12 +4259,8 @@ func temporalZoneMapComparison(
 		return false, false
 	}
 
-	timestampScale := lhs.GetScale()
-	if rhs.GetType() == types.T_timestamp {
-		timestampScale = rhs.GetScale()
-	}
-	lhsTimestamp, lhsOK := temporalZoneMapAsTimestampRange(lhs, zone, timestampScale)
-	rhsTimestamp, rhsOK := temporalZoneMapAsTimestampRange(rhs, zone, timestampScale)
+	lhsTimestamp, lhsOK := temporalZoneMapAsTimestampRange(lhs, zone)
+	rhsTimestamp, rhsOK := temporalZoneMapAsTimestampRange(rhs, zone)
 	if !lhsOK || !rhsOK {
 		return false, false
 	}
@@ -4320,21 +4316,6 @@ func foldTemporalBetweenZoneMap(
 	valueZM := zms[args[0].AuxId]
 	lowerZM := zms[args[1].AuxId]
 	upperZM := zms[args[2].AuxId]
-	if valueZM.GetType() == types.T_datetime &&
-		lowerZM.GetType() == types.T_timestamp &&
-		upperZM.GetType() == types.T_timestamp {
-		timestampScale := lowerZM.GetScale()
-		valueRange, valueOK := temporalZoneMapAsTimestampRange(valueZM, zone, timestampScale)
-		lowerRange, lowerOK := temporalZoneMapAsTimestampRange(lowerZM, zone, timestampScale)
-		upperRange, upperOK := temporalZoneMapAsTimestampRange(upperZM, zone, timestampScale)
-		if !valueOK || !lowerOK || !upperOK {
-			zms[auxID].Reset()
-		} else {
-			result := valueRange.max >= lowerRange.min && valueRange.min <= upperRange.max
-			zms[auxID] = index.SetBool(zms[auxID], result)
-		}
-		return true
-	}
 
 	lowerResult, lowerOK := temporalZoneMapComparison(
 		valueZM, lowerZM, zone, ">=",
@@ -4365,14 +4346,13 @@ type temporalTimestampRange struct {
 func temporalZoneMapAsTimestampRange(
 	zm objectio.ZoneMap,
 	zone *time.Location,
-	timestampScale int32,
 ) (temporalTimestampRange, bool) {
 	if zm.GetType() == types.T_timestamp {
 		minValue, minOK := zm.GetMin().(types.Timestamp)
 		maxValue, maxOK := zm.GetMax().(types.Timestamp)
 		return temporalTimestampRange{min: minValue, max: maxValue}, minOK && maxOK
 	}
-	if zm.GetType() != types.T_datetime {
+	if zm.GetType() != types.T_datetime || zone == nil {
 		return temporalTimestampRange{}, false
 	}
 
@@ -4384,16 +4364,19 @@ func temporalZoneMapAsTimestampRange(
 
 	var minTimestamp, maxTimestamp types.Timestamp
 	if isSingleValueZoneMap(zm) {
-		minTimestamp = minValue.ToTimestamp(zone).TruncateToScale(timestampScale)
+		minTimestamp = minValue.ToTimestamp(zone)
 		maxTimestamp = minTimestamp
 	} else {
+		// The calendar conversion cannot bound a range containing physical
+		// DATETIME tails or the zero sentinel.
+		if minValue < 0 || maxValue > types.DatetimeFromClock(9999, 12, 31, 23, 59, 59, 999999) {
+			return temporalTimestampRange{}, false
+		}
 		var ok bool
 		minTimestamp, maxTimestamp, ok = types.DatetimeRangeToTimestampRange(minValue, maxValue, zone)
 		if !ok {
 			return temporalTimestampRange{}, false
 		}
-		minTimestamp = minTimestamp.TruncateToScale(timestampScale)
-		maxTimestamp = maxTimestamp.TruncateToScale(timestampScale)
 	}
 	return temporalTimestampRange{min: minTimestamp, max: maxTimestamp}, true
 }
