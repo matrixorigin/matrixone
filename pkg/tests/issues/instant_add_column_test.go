@@ -199,7 +199,14 @@ func TestRestrictedInstantAddTwoCNs(t *testing.T) {
 		checkCopy("varbinary_t", "s varbinary(2)", "modify column s varbinary(4)")
 		checkCopy("set_t", "s int", "alter column s set default 7")
 		checkCopy("drop_t", "s int default 7", "alter column s drop default")
-		checkCopy("zero_t", "s varchar(0)", "modify column s varchar(10)")
+		exec(cn1, "create table instant_add_pr2.zero_t (id int primary key, s varchar(0))")
+		exec(cn1, "insert into instant_add_pr2.zero_t (id) values (1)")
+		exec(cn1, "alter table instant_add_pr2.zero_t add column extra int, algorithm=instant")
+		zeroID, _ := readTable("zero_t")
+		exec(cn1, "alter table instant_add_pr2.zero_t modify column s varchar(10), algorithm=inplace")
+		afterZeroID, zeroExtra := readTable("zero_t")
+		require.Equal(t, zeroID, afterZeroID)
+		require.True(t, features.IsSchemaEvolved(zeroExtra.FeatureFlag))
 		exec(cn1, "insert into instant_add_pr2.zero_t values (2, 'new', 42)")
 		var countZero int
 		require.NoError(t, cn1.QueryRowContext(ctx,

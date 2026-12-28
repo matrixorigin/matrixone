@@ -3933,12 +3933,7 @@ func isDataBranchHistoricalVarlenaWidening(source, target plan2.Type) bool {
 	if source.Id != target.Id || !source.SameCollation(target) || source.PadSpace != target.PadSpace {
 		return false
 	}
-	switch types.T(source.Id) {
-	case types.T_varchar, types.T_char, types.T_varbinary, types.T_binary:
-	default:
-		return false
-	}
-	if source.Width <= 0 || target.Width <= source.Width {
+	if !types.T(source.Id).IsVarlenaWidthIncrease(source.Width, target.Width) {
 		return false
 	}
 	normalized := target
@@ -3952,15 +3947,12 @@ func normalizeWidenedVarlenaVectorType(vec *vector.Vector, dstTyp types.Type) {
 	}
 	curTyp := *vec.GetType()
 	if curTyp == dstTyp || curTyp.Oid != dstTyp.Oid ||
-		curTyp.Width <= 0 || dstTyp.Width <= curTyp.Width ||
+		!curTyp.Oid.IsVarlenaWidthIncrease(curTyp.Width, dstTyp.Width) ||
 		curTyp.Size != dstTyp.Size || curTyp.Scale != dstTyp.Scale ||
 		curTyp.Charset != dstTyp.Charset || curTyp.CollationVersion != dstTyp.CollationVersion {
 		return
 	}
-	switch curTyp.Oid {
-	case types.T_varchar, types.T_char, types.T_varbinary, types.T_binary:
-		vec.SetType(dstTyp)
-	}
+	vec.SetType(dstTyp)
 }
 
 func normalizeWidenedDataBranchData(data *batch.Batch, tblStuff *tableStuff) {

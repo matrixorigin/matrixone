@@ -80,6 +80,20 @@ func TestInstantAddPreservesCloneAfterRestart(t *testing.T) {
 	exec("create table restart_instant_add.child clone restart_instant_add.src {snapshot='restart_instant_snap'}")
 	exec("set global enable_instant_add_column=0")
 	exec("select mo_ctl('dn','flush','restart_instant_add.src')")
+	// Reproduce the pre-upgrade layout. ReplaceDef widens only the CN
+	// catalog after the checkpoint, leaving zero widths on TN across replay.
+	legacy := []struct{ name, alter, algorithm string }{
+		{"legacy_modify", "modify v varchar(10), modify c char(10)", ", algorithm=instant"},
+		{"legacy_change", "change v v varchar(10), change c c char(10)", ""},
+	}
+	for _, tc := range legacy {
+		exec("create table restart_instant_add." + tc.name + " (id int primary key, v varchar(0), c char(0))")
+		exec("insert into restart_instant_add." + tc.name + " (id) values (1)")
+	}
+	exec("select mo_ctl('dn','checkpoint','')")
+	for _, tc := range legacy {
+		exec("alter table restart_instant_add." + tc.name + " " + tc.alter + ", algorithm=inplace")
+	}
 	require.NoError(t, db.Close())
 	require.NoError(t, cluster.Stop())
 	require.NoError(t, cluster.Start())
@@ -114,6 +128,22 @@ func TestInstantAddPreservesCloneAfterRestart(t *testing.T) {
 	require.Zero(t, nonNull)
 
 	exec("set global enable_instant_add_column=1")
+	tableID := func(name string) uint64 {
+		t.Helper()
+		var id uint64
+		require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='restart_instant_add' and relname=?", name).Scan(&id))
+		return id
+	}
+	for _, tc := range legacy {
+		table := "restart_instant_add." + tc.name
+		before := tableID(tc.name)
+		exec("alter table " + table + " add extra int" + tc.algorithm)
+		require.Equal(t, before, tableID(tc.name), "unexpected COPY for "+tc.name)
+		exec("insert into " + table + " values (2,'new','char',42)")
+		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+table+
+			" where (id=1 and v is null and c is null and extra is null) or (id=2 and v='new' and c='char' and extra=42)").Scan(&total))
+		require.Equal(t, 2, total)
+	}
 	exec("alter table restart_instant_add.child add c int, algorithm=instant")
 	var seq uint32
 	require.NoError(t, db.QueryRowContext(ctx,

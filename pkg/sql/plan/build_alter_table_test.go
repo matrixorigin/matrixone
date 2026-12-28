@@ -692,9 +692,9 @@ func TestAlterZeroWidthVarchar(t *testing.T) {
 			sql := "alter table zero_width " + clause
 			p, err := buildSingleStmt(mock, t, sql)
 			require.NoError(t, err)
-			require.Equal(t, plan.AlterTable_COPY, p.GetDdl().GetAlterTable().AlgorithmType)
+			require.Equal(t, plan.AlterTable_INPLACE, p.GetDdl().GetAlterTable().AlgorithmType)
 			_, err = buildSingleStmt(mock, t, sql+", algorithm=inplace")
-			require.ErrorContains(t, err, "requires ALGORITHM=COPY")
+			require.NoError(t, err)
 		}
 		p, err := buildSingleStmt(mock, t, "alter table zero_width modify v varchar(0) comment 'unchanged width', algorithm=inplace")
 		require.NoError(t, err)

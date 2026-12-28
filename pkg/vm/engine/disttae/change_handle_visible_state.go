@@ -421,18 +421,12 @@ func isNilEngineReader(reader engine.Reader) bool {
 // including lossless in-place varlena width widening (Rev 6 §4 & §5.1).
 // Non-widening types require exact types.Type equality (matching pre-evolution
 // behavior, preserving ENUM domain encoding/collation and all other attributes);
-// varlena widening allows only strictly positive Width increases with every
-// other field identical.
+// only the width may differ for compatible varlena types.
 func isVisibleStateComparableType(before, after types.Type) bool {
 	if before == after {
 		return true
 	}
-	switch before.Oid {
-	case types.T_varchar, types.T_char, types.T_varbinary, types.T_binary:
-	default:
-		return false
-	}
-	if before.Width <= 0 || after.Width <= before.Width {
+	if !before.Oid.IsVarlenaWidthIncrease(before.Width, after.Width) {
 		return false
 	}
 	normalized := after

@@ -1267,7 +1267,7 @@ func TestVisibleStateChangesHandleLosslessVarlenaWidening(t *testing.T) {
 	}
 	require.ErrorContains(t, bad.initSchema(beforeDef, badAfter), "primary key lineage changed")
 
-	// Narrowing, charset change, collation version change, and non-positive
+	// Narrowing, charset change, collation version change, and negative
 	// widths must be rejected by isVisibleStateComparableType (M2).
 	v10 := types.New(types.T_varchar, 10, 0)
 	v20 := types.New(types.T_varchar, 20, 0)
@@ -1283,7 +1283,9 @@ func TestVisibleStateChangesHandleLosslessVarlenaWidening(t *testing.T) {
 	require.False(t, isVisibleStateComparableType(v10, v20CollVer), "collation version change must be rejected")
 
 	vZero := types.New(types.T_varchar, 0, 0)
-	require.False(t, isVisibleStateComparableType(vZero, v20), "zero-width widening must be rejected")
+	require.True(t, isVisibleStateComparableType(vZero, v20))
+	require.False(t, isVisibleStateComparableType(types.New(types.T_varchar, -1, 0), v20))
+	require.False(t, isVisibleStateComparableType(v20, vZero))
 	require.True(t, isVisibleStateComparableType(vZero, vZero), "identical zero-width types remain comparable")
 
 	// BINARY/VARBINARY widening with a simultaneous Charset change must be rejected (M02).

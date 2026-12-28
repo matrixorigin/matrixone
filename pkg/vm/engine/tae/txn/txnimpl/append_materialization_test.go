@@ -1168,6 +1168,17 @@ func newInstantAddTailReq(seq uint32) *api.AlterTableReq {
 	}, 2)
 }
 
+func TestLegacyZeroWidthAppend(t *testing.T) {
+	for _, oid := range []types.T{types.T_char, types.T_varchar, types.T_binary, types.T_varbinary} {
+		original := types.New(oid, 0, 0)
+		widened := types.New(oid, 10, 0)
+		require.Equal(t, oid == types.T_char || oid == types.T_varchar, isLosslessVarlenaWidening(original, widened), oid)
+		require.False(t, isLosslessVarlenaWidening(widened, original))
+		widened.CollationVersion++
+		require.False(t, isLosslessVarlenaWidening(original, widened))
+	}
+}
+
 func TestEvolvedAppendAllowsLosslessVarlenaWidening(t *testing.T) {
 	ctx := t.Context()
 	c, mgr, driver := initTestContext(ctx, t, t.TempDir())

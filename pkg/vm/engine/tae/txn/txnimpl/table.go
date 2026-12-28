@@ -1309,17 +1309,10 @@ func validateBoundWriteLayout(bound, published *catalog.Schema) error {
 
 // isLosslessVarlenaWidening reports whether actual is a strict lossless width
 // widening of expected produced by CN in-place ReplaceDef (which updates CN
-// catalog width without sending ReplaceDef to TN). Only positive Width
-// increases are permitted; every other semantic attribute (Oid, Size, Scale,
-// Charset, CollationVersion) must remain identical.
+// catalog width without sending ReplaceDef to TN).
 func isLosslessVarlenaWidening(expected, actual types.Type) bool {
-	switch expected.Oid {
-	case types.T_varchar, types.T_char, types.T_varbinary, types.T_binary:
-	default:
-		return false
-	}
 	return actual.Oid == expected.Oid &&
-		expected.Width > 0 && actual.Width > expected.Width &&
+		expected.Oid.IsVarlenaWidthIncrease(expected.Width, actual.Width) &&
 		actual.Size == expected.Size &&
 		actual.Scale == expected.Scale &&
 		actual.Charset == expected.Charset &&

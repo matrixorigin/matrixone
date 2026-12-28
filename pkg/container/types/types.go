@@ -1015,6 +1015,23 @@ func (t T) IsEnum() bool {
 	return t == T_enum
 }
 
+// IsVarlenaWidthIncrease checks only the width component of a schema
+// transition. Callers must also check type identity and semantic attributes.
+// In-place CHAR/VARCHAR changes can leave a zero width in historical layouts,
+// including TN schemas recovered from before a CN-only ReplaceDef.
+func (t T) IsVarlenaWidthIncrease(from, to int32) bool {
+	if to <= from {
+		return false
+	}
+	switch t {
+	case T_char, T_varchar:
+		return from >= 0
+	case T_binary, T_varbinary:
+		return from > 0
+	}
+	return false
+}
+
 // IsMySQLString return true if the types.T is a MySQL string type (https://dev.mysql.com/doc/refman/8.0/en/string-types.html)
 // NOTE: types.IsVarlen() and t.IsMySQLString() are different. t.IsMySQLString() doesn't have T_Json type.
 func (t T) IsMySQLString() bool {

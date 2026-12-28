@@ -4645,6 +4645,17 @@ func TestDataBranchSourceColToTargetIdxAllowsLosslessVarlenaWideningOnly(t *test
 	mp := mpool.MustNewZeroNoFixed()
 	defer mpool.DeleteMPool(mp)
 
+	for _, oid := range []types.T{types.T_char, types.T_varchar} {
+		from := plan.Type{Id: int32(oid)}
+		to := plan.Type{Id: int32(oid), Width: 10}
+		require.True(t, isDataBranchHistoricalVarlenaWidening(from, to))
+		require.False(t, isDataBranchHistoricalVarlenaWidening(to, from))
+		v := vector.NewVec(types.New(oid, 0, 0), mp)
+		normalizeWidenedVarlenaVectorType(v, types.New(oid, 10, 0))
+		require.Equal(t, int32(10), v.GetType().Width)
+		v.Free(mp)
+	}
+
 	narrowVec := vector.NewVec(types.New(types.T_varchar, 50, 0), mp)
 	defer narrowVec.Free(mp)
 	normalizeWidenedVarlenaVectorType(narrowVec, types.New(types.T_varchar, 30, 0))

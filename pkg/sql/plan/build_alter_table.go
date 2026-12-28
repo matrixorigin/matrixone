@@ -2168,9 +2168,7 @@ func positionMatched(
 	return
 }
 
-// Only positive CHAR/VARCHAR widths can widen in place. ReplaceDef leaves
-// the original width on TN, where even a later instant ADD must be able to
-// validate append batches against it. Equal widths need no conversion.
+// return true for char and varchar with increased width
 func storageAgnosticType(
 	ctx context.Context,
 	nCol *tree.ColumnTableDef,
@@ -2201,7 +2199,7 @@ func storageAgnosticType(
 	}
 
 	if nTy.Id == int32(types.T_varchar) || nTy.Id == int32(types.T_char) {
-		ok = oTy.Width == nTy.Width || (oTy.Width > 0 && oTy.Width < nTy.Width)
+		ok = oTy.Width == nTy.Width || types.T(oTy.Id).IsVarlenaWidthIncrease(oTy.Width, nTy.Width)
 		return
 	}
 
