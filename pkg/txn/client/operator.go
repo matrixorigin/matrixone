@@ -270,6 +270,7 @@ type txnOperator struct {
 	lockService         lockservice.LockService
 	timestampWaiter     TimestampWaiter
 	terminalCall        atomic.Uint32
+	generation          atomic.Uint64
 	catalogReadRevision atomic.Uint64
 
 	// Published snapshot writes hold both mu and snapshotMu. GC reads
@@ -745,6 +746,7 @@ func (tc *txnOperator) initWithRunSQLGate(
 
 	tc.initReset(sealRunSQL)
 	tc.initProtectedFields(sealRunSQL)
+	tc.generation.Add(1)
 	tc.catalogReadRevision.Add(1)
 
 	tc.mu.txn = txnMeta
@@ -2710,14 +2712,21 @@ func (tc *txnOperator) markAbortedIfGeneration(
 	reason error,
 ) bool {
 	tc.mu.Lock()
-	return tc.markAbortedAndUnlock(txnID, createAt, reason)
+	return tc.markAbortedAndUnlock(tc.generation.Load(), txnID, createAt, reason)
 }
 
-func (tc *txnOperator) markAbortedAndUnlock(txnID string, createAt time.Time, reason error) bool {
+func (tc *txnOperator) markAbortedAndUnlock(
+	generation uint64,
+	txnID string,
+	createAt time.Time,
+	reason error,
+) bool {
 	// A skipped SQL token can outlive commit. A delayed scan must not
-	// cancel that statement after the transaction has closed.
-	if tc.mu.closed || tc.opts.options.ReadOnly() || string(tc.reset.txnID) != txnID ||
-		!tc.reset.createAt.Equal(createAt) {
+	// cancel that statement after the transaction has closed. Checking
+	// generation under tc.mu first also prevents a stale worker from reading
+	// reset fields of a restarted generation before openReadyTxnLocked finishes.
+	if tc.mu.closed || tc.opts.options.ReadOnly() || tc.generation.Load() != generation ||
+		string(tc.reset.txnID) != txnID || !tc.reset.createAt.Equal(createAt) {
 		tc.mu.Unlock()
 		return false
 	}

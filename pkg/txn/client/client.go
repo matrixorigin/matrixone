@@ -229,9 +229,10 @@ type txnClientLifecycle struct {
 // txnOperator pointers are reused by RestartTxn, so a pointer alone is not a
 // sufficient identity for work that is collected now and applied later.
 type activeTxnGeneration struct {
-	op       *txnOperator
-	txnID    string
-	createAt time.Time
+	op         *txnOperator
+	generation uint64
+	txnID      string
+	createAt   time.Time
 }
 
 func (g activeTxnGeneration) tryMarkAborted(reason error) (marked, retry bool) {
@@ -241,7 +242,7 @@ func (g activeTxnGeneration) tryMarkAborted(reason error) (marked, retry bool) {
 		// and needs the invalid-service fence to remain in effect.
 		return false, true
 	}
-	return g.op.markAbortedAndUnlock(g.txnID, g.createAt, reason), false
+	return g.op.markAbortedAndUnlock(g.generation, g.txnID, g.createAt, reason), false
 }
 
 type abortObservation struct {
@@ -310,6 +311,13 @@ type txnClient struct {
 		// FIFO queue for ready to active txn
 		waitActiveTxns            activeTxnQueue
 		waitMarkAllActiveAbortedC chan struct{}
+		// Monotonic admission/abort cutoffs guarded by client.mu so that
+		// transactions admitted after an abort barrier clears never compare
+		// older than pre-Resume observations, and transactions admitted before
+		// a barrier is installed always compare older than that observation.
+		lastAdmittedAt  time.Time
+		lastAbortCutoff time.Time
+		handledAbortAt  time.Time
 	}
 
 	// abortC only carries wakeups. latestAbortObservation retains the newest invalid-CN
@@ -427,9 +435,10 @@ func (client *txnClient) collectActiveTxnGenerationsBefore(
 		for txnID, op := range shard.txns {
 			if op.reset.createAt.Before(cutoff) {
 				generations = append(generations, activeTxnGeneration{
-					op:       op,
-					txnID:    txnID,
-					createAt: op.reset.createAt,
+					op:         op,
+					generation: op.generation.Load(),
+					txnID:      txnID,
+					createAt:   op.reset.createAt,
 				})
 			}
 		}
@@ -1233,6 +1242,14 @@ func (client *txnClient) tryOpenAdmittedTxn(ctx context.Context, op *txnOperator
 // openReadyTxnLocked consumes client.mu and performs the sole admission
 // transition, shared by ordinary creation and the proven non-waiting path.
 func (client *txnClient) openReadyTxnLocked(op *txnOperator) {
+	now := time.Now()
+	if !client.mu.lastAbortCutoff.IsZero() && !now.After(client.mu.lastAbortCutoff) {
+		now = client.mu.lastAbortCutoff.Add(time.Nanosecond)
+	}
+	op.reset.createAt = now
+	if now.After(client.mu.lastAdmittedAt) {
+		client.mu.lastAdmittedAt = now
+	}
 
 	if !op.opts.options.UserTxn() ||
 		client.mu.users < client.maxActiveTxn {
@@ -1262,14 +1279,11 @@ func (client *txnClient) closeTxn(ctx context.Context, txnOp TxnOperator, event 
 	txn := event.Txn
 	key := string(txn.ID)
 
-	// markAllActiveTxnAborted only sends a non-blocking signal to abortC and
-	// does not touch client.mu, so no need to hold the lock here. Holding it
-	// on every close caused heavy mutex contention under high-concurrency
-	// autocommit workloads (sysbench point_select 1000vu). Preserve the
-	// original signal-before-remove ordering. The abort signal is
-	// asynchronous, so correctness does not rely on the closing txn being
-	// observed by the later active-txn traversal. removeActiveTxn uses its
-	// own sharded lock.
+	// Normal closes skip client.mu here to avoid hot-path contention under
+	// high-concurrency autocommit workloads. Only a genuine non-locally-aborted
+	// invalid-CN commit enters markAllActiveTxnAborted, which installs the
+	// admission barrier under client.mu before removing the trigger txn from
+	// activeTxns so new admissions cannot slip past the fence before Resume.
 	if moerr.IsMoErrCode(event.Err, moerr.ErrCannotCommitOnInvalidCN) &&
 		!event.LocallyAborted {
 		serviceID := txn.LockService
@@ -1367,10 +1381,13 @@ func (client *txnClient) releaseUserTxnLocked() []*txnOperator {
 	if client.mu.users < 0 {
 		panic("BUG: user txns < 0")
 	}
-	if client.isClosed() {
+	if client.isClosed() || client.mu.waitMarkAllActiveAbortedC != nil {
 		return nil
 	}
+	return client.promoteWaitActiveTxnsLocked()
+}
 
+func (client *txnClient) promoteWaitActiveTxnsLocked() []*txnOperator {
 	// Claim queued ownership before removing an operator from the queue.
 	// Cancellation competes with this claim in activeTxnWaiter: if it wins,
 	// the entry is discarded without reserving a user slot; if promotion wins,
@@ -1539,12 +1556,21 @@ func (client *txnClient) getTxnOptions(
 }
 
 func (client *txnClient) markAllActiveTxnAborted(observations ...abortObservation) {
-	observation := abortObservation{at: time.Now(), err: moerr.NewCannotCommitOnInvalidCNNoCtx()}
+	observation := abortObservation{err: moerr.NewCannotCommitOnInvalidCNNoCtx()}
 	if len(observations) > 0 {
 		observation = observations[0]
-		if observation.at.IsZero() {
-			observation.at = time.Now()
+	}
+
+	client.mu.Lock()
+	if observation.at.IsZero() {
+		now := time.Now()
+		if !client.mu.lastAdmittedAt.IsZero() && !now.After(client.mu.lastAdmittedAt) {
+			now = client.mu.lastAdmittedAt.Add(time.Nanosecond)
 		}
+		if !client.mu.handledAbortAt.IsZero() && !now.After(client.mu.handledAbortAt) {
+			now = client.mu.handledAbortAt.Add(time.Nanosecond)
+		}
+		observation.at = now
 	}
 	for {
 		latest := client.atomic.latestAbortObservation.Load()
@@ -1556,6 +1582,19 @@ func (client *txnClient) markAllActiveTxnAborted(observations ...abortObservatio
 			break
 		}
 	}
+	latest := client.atomic.latestAbortObservation.Load()
+	if latest != nil && latest.at.After(client.mu.lastAbortCutoff) {
+		client.mu.lastAbortCutoff = latest.at
+	}
+	if !client.isClosed() &&
+		client.stopper != nil &&
+		client.abortC != nil &&
+		client.mu.waitMarkAllActiveAbortedC == nil &&
+		latest != nil && latest.at.After(client.mu.handledAbortAt) {
+		client.mu.waitMarkAllActiveAbortedC = make(chan struct{})
+	}
+	client.mu.Unlock()
+
 	select {
 	case client.abortC <- struct{}{}:
 	default:
@@ -1566,78 +1605,132 @@ func (client *txnClient) handleMarkActiveTxnAborted(
 	ctx context.Context,
 ) {
 	defer client.logger.InfoAction("mark active txn aborted task")()
-	var handledObservationAt time.Time
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-client.abortC:
-			fn := func() {
-				client.mu.Lock()
-				latest := client.atomic.latestAbortObservation.Load()
-				if latest == nil || !latest.at.After(handledObservationAt) {
-					client.mu.Unlock()
-					return
+			client.drainAbortObservations(ctx)
+		}
+	}
+}
+
+func (client *txnClient) clearAbortBarrierLocked(barrier chan struct{}) []*txnOperator {
+	if client.mu.waitMarkAllActiveAbortedC != barrier {
+		return nil
+	}
+	close(barrier)
+	client.mu.waitMarkAllActiveAbortedC = nil
+	if client.isClosed() {
+		return nil
+	}
+	toActivate := client.promoteWaitActiveTxnsLocked()
+	v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load() + int64(len(toActivate))))
+	v2.TxnWaitActiveQueueSizeGauge.Set(float64(client.mu.waitActiveTxns.size))
+	return toActivate
+}
+
+func (client *txnClient) drainAbortObservations(ctx context.Context) {
+	client.mu.Lock()
+	barrier := client.mu.waitMarkAllActiveAbortedC
+	latest := client.atomic.latestAbortObservation.Load()
+	if latest == nil || !latest.at.After(client.mu.handledAbortAt) {
+		var toActivate []*txnOperator
+		if barrier != nil {
+			toActivate = client.clearAbortBarrierLocked(barrier)
+		}
+		client.mu.Unlock()
+		client.activateWaitActiveTxns(toActivate)
+		return
+	}
+	if barrier == nil {
+		barrier = make(chan struct{})
+		client.mu.waitMarkAllActiveAbortedC = barrier
+	}
+	observation := *latest
+	client.mu.Unlock()
+
+	defer func() {
+		var toActivate []*txnOperator
+		client.mu.Lock()
+		if client.mu.waitMarkAllActiveAbortedC == barrier {
+			toActivate = client.clearAbortBarrierLocked(barrier)
+		}
+		client.mu.Unlock()
+		client.activateWaitActiveTxns(toActivate)
+	}()
+
+	for {
+		generations := client.collectActiveTxnGenerationsBefore(observation.at)
+		abortedCount := 0
+		affected := make([]string, 0, 16)
+		for len(generations) > 0 {
+			pending := generations[:0]
+			for _, generation := range generations {
+				marked, retry := generation.tryMarkAborted(observation.err)
+				if retry {
+					pending = append(pending, generation)
 				}
-				observation := *latest
-				barrier := make(chan struct{})
-				client.mu.waitMarkAllActiveAbortedC = barrier
-				client.mu.Unlock()
-				defer func() {
-					client.mu.Lock()
-					close(barrier)
-					if client.mu.waitMarkAllActiveAbortedC == barrier {
-						client.mu.waitMarkAllActiveAbortedC = nil
-					}
-					client.mu.Unlock()
-				}()
-				generations := client.collectActiveTxnGenerationsBefore(observation.at)
-				abortedCount := 0
-				affected := make([]string, 0, 16)
-				for len(generations) > 0 {
-					pending := generations[:0]
-					for _, generation := range generations {
-						marked, retry := generation.tryMarkAborted(observation.err)
-						if retry {
-							pending = append(pending, generation)
-						}
-						if marked {
-							abortedCount++
-							if len(affected) < 16 {
-								affected = append(affected, hex.EncodeToString([]byte(generation.txnID)))
-							}
-						}
-					}
-					generations = pending
-					if len(pending) > 0 {
-						select {
-						case <-ctx.Done():
-							return
-						case <-time.After(time.Millisecond):
-						}
-					}
-				}
-				fields := []zap.Field{
-					zap.String("serviceID", observation.serviceID),
-					zap.String("triggerTxnID", observation.triggerTxnID),
-					zap.Time("cutoff", observation.at),
-					zap.Int("abortedCount", abortedCount),
-					zap.Strings("affectedTxnIDs", affected),
-				}
-				if observation.err != nil {
-					fields = append(fields, zap.String("reason", observation.err.Error()))
-				}
-				client.logger.Warn("mark active transactions aborted", fields...)
-				handledObservationAt = observation.at
-				if service, ok := client.lockService.(lockservice.ResumeLockService); ok {
-					if err := service.Resume(); err != nil {
-						client.logger.Error("resume lock service failed", zap.Error(err))
+				if marked {
+					abortedCount++
+					if len(affected) < 16 {
+						affected = append(affected, hex.EncodeToString([]byte(generation.txnID)))
 					}
 				}
 			}
-			fn()
+			generations = pending
+			if len(pending) > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
 		}
+		fields := []zap.Field{
+			zap.String("serviceID", observation.serviceID),
+			zap.String("triggerTxnID", observation.triggerTxnID),
+			zap.Time("cutoff", observation.at),
+			zap.Int("abortedCount", abortedCount),
+			zap.Strings("affectedTxnIDs", affected),
+		}
+		if observation.err != nil {
+			fields = append(fields, zap.String("reason", observation.err.Error()))
+		}
+		client.logger.Warn("mark active transactions aborted", fields...)
+
+		// Absorb concurrent invalid-CN observations recorded while this barrier
+		// was draining pending commits before issuing Resume, avoiding a redundant
+		// second Resume wave from the same fence epoch.
+		client.mu.Lock()
+		if observation.at.After(client.mu.handledAbortAt) {
+			client.mu.handledAbortAt = observation.at
+		}
+		if newer := client.atomic.latestAbortObservation.Load(); newer != nil &&
+			newer.at.After(client.mu.handledAbortAt) {
+			observation = *newer
+			client.mu.Unlock()
+			continue
+		}
+		client.mu.Unlock()
+
+		if service, ok := client.lockService.(lockservice.ResumeLockService); ok {
+			if err := service.Resume(); err != nil {
+				client.logger.Error("resume lock service failed", zap.Error(err))
+			}
+		}
+
+		client.mu.Lock()
+		next := client.atomic.latestAbortObservation.Load()
+		if next == nil || !next.at.After(client.mu.handledAbortAt) {
+			toActivate := client.clearAbortBarrierLocked(barrier)
+			client.mu.Unlock()
+			client.activateWaitActiveTxns(toActivate)
+			return
+		}
+		observation = *next
+		client.mu.Unlock()
 	}
 }
 

@@ -2843,7 +2843,80 @@ func TestWaitAbortMarked(t *testing.T) {
 	require.NoError(t, tc.openTxn(context.Background(), op))
 }
 
+type fixedTxnIDGenerator struct {
+	id []byte
+}
+
+func (g fixedTxnIDGenerator) Generate() []byte {
+	return append([]byte(nil), g.id...)
+}
+
 func TestDirectAdmissionPublishedAfterAbortScanIsMarked(t *testing.T) {
+	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+	targetID := []byte("direct-admission-race-txn")
+	tc := NewTxnClient("", newTestTxnSender())
+	defer func() { require.NoError(t, tc.Close()) }()
+	tc.Resume()
+	client := tc.(*txnClient)
+	client.generator = fixedTxnIDGenerator{id: targetID}
+
+	// Park the creator strictly between openReadyTxnLocked (which releases
+	// client.mu and records the admission cutoff) and addActiveTxn (which
+	// publishes op into its shard). Storing latestAbortObservation while the
+	// shard is locked without waking the worker isolates the creator-side
+	// markTxnAbortedIfObserved handshake.
+	targetShard := client.getActiveTxnShard(string(targetID))
+	targetShard.Lock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			targetShard.Unlock()
+		}
+	}()
+
+	resultC := make(chan txnCreateResult, 1)
+	go func() {
+		created, err := tc.New(context.Background(), timestamp.Timestamp{}, WithUserTxn())
+		resultC <- txnCreateResult{op: created, err: err}
+	}()
+
+	require.Eventually(t, func() bool {
+		client.mu.RLock()
+		defer client.mu.RUnlock()
+		return client.mu.users == 1
+	}, 5*time.Second, time.Millisecond)
+
+	reason := moerr.NewCannotCommitOnInvalidCNNoCtx()
+	client.mu.RLock()
+	cutoff := client.mu.lastAdmittedAt.Add(time.Nanosecond)
+	client.mu.RUnlock()
+	client.atomic.latestAbortObservation.Store(&abortObservation{
+		at:  cutoff,
+		err: reason,
+	})
+
+	targetShard.Unlock()
+	unlocked = true
+
+	var result txnCreateResult
+	select {
+	case result = <-resultC:
+	case <-time.After(5 * time.Second):
+		t.Fatal("direct admission did not finish after shard unlock")
+	}
+	require.Error(t, result.err)
+	var abortErr *moerr.Error
+	require.ErrorAs(t, result.err, &abortErr)
+	require.Equal(t, moerr.ErrCannotCommitOnInvalidCN, abortErr.ErrorCode())
+	require.Nil(t, result.op)
+	require.Zero(t, client.atomic.activeTxnCount.Load())
+	client.mu.RLock()
+	users := client.mu.users
+	client.mu.RUnlock()
+	require.Zero(t, users)
+}
+
+func TestPausedNewTxnSurvivesCompletedAbortScan(t *testing.T) {
 	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
 	tc := NewTxnClient("", newTestTxnSender())
 	defer func() { require.NoError(t, tc.Close()) }()
@@ -2870,9 +2943,9 @@ func TestDirectAdmissionPublishedAfterAbortScanIsMarked(t *testing.T) {
 		t.Fatal("direct admission did not pause before publication")
 	}
 
-	// Keep the abort worker inside its scan until its barrier is observable.
-	// The paused transaction is older than the abort observation but is not in
-	// the active map, so only the creator-side handshake can mark it.
+	// Complete an abort wave while the new transaction is still paused before
+	// admission. Once unpaused, it enters in the post-Resume epoch and must not
+	// be killed by the earlier completed abort observation.
 	activeShard := client.getActiveTxnShard(string(active.Txn().ID))
 	finishAbortScanWhileShardLocked(t, client, activeShard)
 
@@ -2883,12 +2956,10 @@ func TestDirectAdmissionPublishedAfterAbortScanIsMarked(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("direct admission did not finish after resume")
 	}
-	require.Error(t, result.err)
-	var abortErr *moerr.Error
-	require.ErrorAs(t, result.err, &abortErr)
-	require.Equal(t, moerr.ErrCannotCommitOnInvalidCN, abortErr.ErrorCode())
-	require.Nil(t, result.op)
-
+	require.NoError(t, result.err)
+	require.NotNil(t, result.op)
+	require.NoError(t, result.op.(*txnOperator).checkStatus(false))
+	require.NoError(t, result.op.Rollback(context.Background()))
 	require.NoError(t, active.Rollback(context.Background()))
 }
 
@@ -3709,6 +3780,283 @@ func TestAbortAdmissionReleasesBarrierWhenResumeFails(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(activeOp.checkStatus(false), moerr.ErrCannotCommitOnInvalidCN))
 		require.NoError(t, active.Rollback(context.Background()))
 	})
+}
+
+func TestNewAndRestartWaitingOnAbortBarrierSurviveConcurrentSecondObservation(t *testing.T) {
+	for _, entry := range []string{"New", "RestartTxn"} {
+		t.Run(entry, func(t *testing.T) {
+			runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
+			lockservice.RunLockServicesForTest(zapcore.ErrorLevel, []string{"obs2-origin", "obs2-owner"}, time.Hour,
+				func(allocator lockservice.LockTableAllocator, services []lockservice.LockService) {
+					origin := services[0]
+					serviceID := origin.GetServiceID()
+					bind := allocator.Get(services[1].GetServiceID(), 0, 1, 1, lock.Sharding_None)
+					require.True(t, bind.Valid)
+					binds := []lock.LockTable{bind}
+					sender := newTestTxnSender()
+					client := NewTxnClient("", sender, WithLockService(origin)).(*txnClient)
+					defer func() { require.NoError(t, client.Close()) }()
+					client.Resume()
+					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+
+					var reusable TxnOperator
+					if entry == "RestartTxn" {
+						var err error
+						reusable, err = client.New(ctx, timestamp.Timestamp{})
+						require.NoError(t, err)
+						require.NoError(t, reusable.Rollback(ctx))
+					}
+
+					pending, err := client.New(ctx, timestamp.Timestamp{})
+					require.NoError(t, err)
+					resp, err := pending.Write(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
+					require.NoError(t, err)
+					if resp != nil {
+						resp.Release()
+					}
+
+					sent, release := make(chan struct{}), make(chan struct{})
+					var visible [][]byte
+					sender.setManual(func(result *rpc.SendResult, err error) (*rpc.SendResult, error) {
+						last := result.Responses[len(result.Responses)-1]
+						if last.Method != txn.TxnMethod_Commit {
+							return result, err
+						}
+						select {
+						case <-sent:
+						default:
+							close(sent)
+							select {
+							case <-release:
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
+						}
+						id := last.Txn.ID
+						invalid, err := allocator.Valid(serviceID, id, binds)
+						if err != nil {
+							return nil, err
+						}
+						if len(invalid) > 0 {
+							return nil, fmt.Errorf("unexpected invalid binding: %v", invalid)
+						}
+						defer allocator.FinishCommit(serviceID, id, binds)
+						visible = append(visible, id)
+						return result, nil
+					})
+
+					pendingDone := make(chan error, 1)
+					releasePending := sync.OnceFunc(func() { close(release) })
+					defer releasePending()
+					go func() {
+						pendingDone <- pending.Commit(ctx)
+					}()
+					select {
+					case <-sent:
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+
+					// Fence CN and trigger obs1 while pending still holds op.mu in Commit.
+					// Round 1 installs waitMarkAllActiveAbortedC and stays blocked draining pending.
+					allocator.AddInvalidService(serviceID)
+					client.markAllActiveTxnAborted()
+					require.Eventually(t, func() bool {
+						client.mu.RLock()
+						defer client.mu.RUnlock()
+						return client.mu.waitMarkAllActiveAbortedC != nil
+					}, time.Second, time.Millisecond)
+
+					// Start New/RestartTxn while barrier1 is active so it blocks on the
+					// barrier before pending emits obs2.
+					waitCtx := &observedWaitContext{
+						Context: ctx,
+						waiting: make(chan struct{}),
+					}
+					createdC := make(chan txnCreateResult, 1)
+					go func() {
+						var (
+							op  TxnOperator
+							err error
+						)
+						if entry == "RestartTxn" {
+							op, err = client.RestartTxn(waitCtx, reusable, timestamp.Timestamp{})
+						} else {
+							op, err = client.New(waitCtx, timestamp.Timestamp{})
+						}
+						createdC <- txnCreateResult{op: op, err: err}
+					}()
+					select {
+					case <-waitCtx.waiting:
+					case <-ctx.Done():
+						t.Fatalf("%s did not reach the abort barrier", entry)
+					}
+
+					// Release pending so TN rejects it with ErrCannotCommitOnInvalidCN and
+					// pending's closeTxn records obs2 after New/RestartTxn already started.
+					releasePending()
+					require.True(t, moerr.IsMoErrCode(<-pendingDone, moerr.ErrCannotCommitOnInvalidCN))
+
+					var created txnCreateResult
+					select {
+					case created = <-createdC:
+					case <-ctx.Done():
+						t.Fatalf("%s did not return after Resume", entry)
+					}
+					require.NoError(t, created.err)
+					require.NotNil(t, created.op)
+					require.False(t, allocator.HasInvalidService(serviceID))
+					require.NoError(t, created.op.(*txnOperator).checkStatus(false))
+
+					freshID := created.op.Txn().ID
+					commitResp, err := created.op.WriteAndCommit(ctx, []txn.TxnRequest{newTNRequest(1, 1)})
+					require.NoError(t, err)
+					if commitResp != nil {
+						commitResp.Release()
+					}
+					require.Equal(t, [][]byte{freshID}, visible)
+				}, nil)
+		})
+	}
+}
+
+func TestAbortObservationInstallsBarrierSynchronouslyBeforeWorkerRuns(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		client := tc.(*txnClient)
+
+		active, err := client.New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, active.Rollback(ctx)) }()
+
+		// Hold the active transaction's shard so the abort worker cannot finish
+		// its scan yet. markAllActiveTxnAborted must install the admission
+		// barrier synchronously before returning, preventing new transactions
+		// from slipping past the fence before the worker wakes up.
+		activeShard := client.getActiveTxnShard(string(active.Txn().ID))
+		activeShard.Lock()
+		unlocked := false
+		defer func() {
+			if !unlocked {
+				activeShard.Unlock()
+			}
+		}()
+
+		client.markAllActiveTxnAborted()
+		client.mu.RLock()
+		barrierInstalled := client.mu.waitMarkAllActiveAbortedC != nil
+		client.mu.RUnlock()
+		require.True(t, barrierInstalled, "markAllActiveTxnAborted must install the barrier synchronously")
+
+		waitCtx := &observedWaitContext{
+			Context: ctx,
+			waiting: make(chan struct{}),
+		}
+		createdC := make(chan txnCreateResult, 1)
+		go func() {
+			op, err := client.New(waitCtx, timestamp.Timestamp{})
+			createdC <- txnCreateResult{op: op, err: err}
+		}()
+		select {
+		case <-waitCtx.waiting:
+		case <-ctx.Done():
+			t.Fatal("New did not block on the synchronously installed abort barrier")
+		}
+
+		activeShard.Unlock()
+		unlocked = true
+
+		var created txnCreateResult
+		select {
+		case created = <-createdC:
+		case <-ctx.Done():
+			t.Fatal("New did not unblock after abort scan completed")
+		}
+		require.NoError(t, created.err)
+		require.NotNil(t, created.op)
+		require.NoError(t, created.op.(*txnOperator).checkStatus(false))
+		require.True(t, txnMarkedAborted(active.(*txnOperator)))
+		require.NoError(t, created.op.Rollback(ctx))
+	})
+}
+
+func TestQueuedWaitActiveTxnNotPromotedWhileAbortBarrierActive(t *testing.T) {
+	RunTxnTests(func(tc TxnClient, _ rpc.TxnSender) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		client := tc.(*txnClient)
+		service := &blockingResumeLockService{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		releaseResume := sync.OnceFunc(func() { close(service.release) })
+		defer releaseResume()
+		client.lockService = service
+
+		active, err := client.New(ctx, timestamp.Timestamp{}, WithUserTxn())
+		require.NoError(t, err)
+		activeOp := active.(*txnOperator)
+		activeOp.mu.Lock()
+		activeOp.mu.txn.Mode = txn.TxnMode_Optimistic
+		activeOp.mu.Unlock()
+
+		waitEntered := make(chan struct{})
+		queuedC := make(chan txnCreateResult, 1)
+		go func() {
+			op, err := client.New(
+				ctx,
+				timestamp.Timestamp{},
+				WithUserTxn(),
+				WithWaitActiveHandle(func() { close(waitEntered) }),
+			)
+			queuedC <- txnCreateResult{op: op, err: err}
+		}()
+		select {
+		case <-waitEntered:
+		case <-ctx.Done():
+			t.Fatal("queued transaction did not enter waitActiveTxns")
+		}
+
+		client.markAllActiveTxnAborted()
+		select {
+		case <-service.entered:
+		case <-ctx.Done():
+			t.Fatal("abort worker did not reach Resume")
+		}
+
+		// Releasing the active user slot while the abort barrier is active must
+		// NOT promote the queued waiter before Resume completes.
+		require.NoError(t, active.Rollback(ctx))
+		select {
+		case got := <-queuedC:
+			t.Fatalf("queued txn was promoted before Resume finished: op=%v err=%v", got.op, got.err)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		releaseResume()
+		var got txnCreateResult
+		select {
+		case got = <-queuedC:
+		case <-ctx.Done():
+			t.Fatal("queued txn was not promoted after Resume cleared the barrier")
+		}
+		require.NoError(t, got.err)
+		require.NotNil(t, got.op)
+		queuedOp := got.op.(*txnOperator)
+		queuedOp.mu.Lock()
+		queuedOp.mu.txn.Mode = txn.TxnMode_Optimistic
+		queuedOp.mu.Unlock()
+		require.True(t, txnMarkedAborted(queuedOp))
+		require.NoError(t, got.op.Rollback(ctx))
+		client.mu.RLock()
+		users := client.mu.users
+		queued := client.mu.waitActiveTxns.size
+		client.mu.RUnlock()
+		require.Zero(t, users)
+		require.Zero(t, queued)
+	}, WithMaxActiveTxn(1))
 }
 
 func BenchmarkTxnClientNewRollbackParallel(b *testing.B) {
