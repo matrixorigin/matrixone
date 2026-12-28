@@ -37,13 +37,23 @@ func (builder *QueryBuilder) finishPublishedViewOutput(root int32, definition *B
 			bound == nil || slot == nil || !publishedViewSlotTypeMatches(bound.Typ, slot.Typ) {
 			return 0, moerr.NewViewWrongList(builder.GetContext())
 		}
-		logicalType := &bound.Typ
-		if domain := definition.mysqlSpecialOrderTypeForProject(int32(i)); domain != nil {
-			// The persisted column stores the logical domain, while the stream
-			// carries its display slot. Use the same provenance as CREATE VIEW.
-			logicalType = domain
+		logicalType := bound.Typ
+		domain := definition.mysqlSpecialOrderTypeForProject(int32(i))
+		if domain == nil && isEnumOrSetPlanType(&col.Typ) && hasExplicitCollation(bound) {
+			// Released parsers ignored COLLATE while retaining the original SQL.
+			// Recover the member domain for catalog validation only; the visible
+			// expression and its definition retain the explicit text collation.
+			member := *bound
+			member.Typ.CollationCoercibilitySet = false
+			domain = definition.mysqlSpecialOrderTypeForExpr(&member)
 		}
-		if !publishedViewSlotTypeMatches(col.Typ, *logicalType) {
+		if domain != nil {
+			// Use the same logical domain as CREATE VIEW.
+			logicalType = *domain
+		}
+		// CREATE VIEW persists the storage representation of planner text types.
+		sanitizePlannerCollationType(&logicalType, true)
+		if !publishedViewSlotTypeMatches(col.Typ, logicalType) {
 			return 0, moerr.NewViewWrongList(builder.GetContext())
 		}
 	}
@@ -73,7 +83,10 @@ func (builder *QueryBuilder) finishPublishedViewOutput(root int32, definition *B
 	callerCtx.projects = caller
 	callerCtx.projectTag = callerTag
 	for i, col := range columns {
-		if isEnumOrSetPlanType(&col.Typ) {
+		if definition.unicodeCIResult(definition.projects[i]) {
+			callerCtx.rememberUnicodeCI(caller[i], true)
+		}
+		if isEnumOrSetPlanType(&col.Typ) && definition.mysqlSpecialOrderTypeForProject(int32(i)) != nil {
 			// ORDER BY may reconstruct a definition-order key from the display
 			// slot, subject to the ordinary reversibility check. Never export
 			// the raw producer expression or an extra storage slot.

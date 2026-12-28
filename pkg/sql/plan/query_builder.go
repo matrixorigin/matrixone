@@ -3639,6 +3639,15 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		return nil, err
 	}
 	sanitizeQueryPlanCollations(builder.qry)
+	if builder.publishedViews != nil {
+		// The compiler checks the same stream layout after planner-only text
+		// collation markers have been lowered in the query.
+		for i := range builder.publishedViews.requirements {
+			for j := range builder.publishedViews.requirements[i].Output {
+				sanitizePlannerCollationType(&builder.publishedViews.requirements[i].Output[j], false)
+			}
+		}
+	}
 	return builder.qry, nil
 }
 

@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -115,5 +116,104 @@ func TestPublishedViewOutputBoundary(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The released parser discarded COLLATE but saved the original view SQL and
+// the raw member domain. Rebind that metadata through the private source path.
+func TestR43PublishedViewCollation(t *testing.T) {
+	for _, member := range []struct {
+		name string
+		id   types.T
+	}{{"enum", types.T_enum}, {"set", types.T_uint64}, {"varchar", types.T_varchar}} {
+		for _, tc := range []struct {
+			name, equality, order string
+		}{
+			{"utf8mb4_bin", "_collation_utf8_bin_key", "cast"},
+			{"utf8mb4_general_ci", "_enum_general_ci_key", "cast"},
+			{"utf8mb4_unicode_ci", "_unicode_ci_key", "_unicode_ci_order_key"},
+			{"utf8mb4_0900_ai_ci", "_uca0900_ai_ci_key", "_uca0900_ai_ci_key"},
+			{"utf8mb4_0900_as_cs", "_uca0900_ai_ci_key", "_uca0900_ai_ci_key"},
+		} {
+			for _, metadata := range []string{"legacy", "fresh"} {
+				if member.id == types.T_varchar && metadata == "legacy" {
+					continue
+				}
+				t.Run(member.name+"/"+tc.name+"/"+metadata, func(t *testing.T) {
+					f := newPublishedViewBindingFixture(t)
+					domain := Type{Id: int32(member.id), Enumvalues: "z,a", EnumCollation: types.EnumCollationUTF8Bin}
+					if member.id == types.T_varchar {
+						domain = Type{Id: int32(types.T_varchar), Width: 32, EnumEncoding: types.EnumCollationUTF8Bin}
+					}
+					f.defs["base"].Cols[0].Typ = domain
+					body := "select k collate " + tc.name + " as x from base"
+					f.view("v", 41, "src", "create view src.v as "+body, "x")
+					if metadata == "legacy" {
+						f.defs["v"].Cols[0].Typ = domain
+					} else {
+						f.localBase = f.defs["base"]
+						stmt, err := mysql.ParseOne(f.GetContext(), body, 1)
+						require.NoError(t, err)
+						defer stmt.Free()
+						def, err := genViewTableDef(f, stmt.(*tree.Select), nil)
+						require.NoError(t, err)
+						require.Len(t, def.Cols, 1)
+						require.Equal(t, int32(types.T_varchar), def.Cols[0].Typ.Id)
+						require.False(t, hasPlannerOnlyCollationType(&def.Cols[0].Typ))
+						f.defs["v"].Cols = def.Cols
+					}
+					bound, err := f.build("select x, rank() over (partition by x order by x) from sub.v", true)
+					require.NoError(t, err)
+					require.Equal(t, []string{"v->base"}, f.private)
+					require.Len(t, bound.Requirements, 2)
+					require.Len(t, bound.Requirements[0].Output, 1)
+					require.Equal(t, int32(types.T_varchar), bound.Requirements[0].Output[0].Id)
+					_, err = ValidatePublishedViewStreams(f.GetContext(), bound.Plan.GetQuery(), bound.Requirements)
+					require.NoError(t, err)
+					assertNoPlannerOnlyCollationInPlan(t, bound.Plan)
+					var window *planpb.Node
+					for _, node := range bound.Plan.GetQuery().Nodes {
+						if node.NodeType == planpb.Node_WINDOW {
+							window = node
+						}
+					}
+					require.NotNil(t, window)
+					spec := window.WinSpecList[0].GetW()
+					require.Len(t, spec.PartitionBy, 1)
+					require.Len(t, spec.OrderBy, 1)
+					require.Equal(t, tc.equality, spec.PartitionBy[0].GetF().GetFunc().GetObjName())
+					require.Equal(t, tc.order, spec.OrderBy[0].Expr.GetF().GetFunc().GetObjName())
+					if tc.name == "utf8mb4_0900_as_cs" {
+						require.True(t, spec.PartitionBy[0].GetF().Args[1].GetLit().GetBval())
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestR43PublishedViewRejectsChangedMemberDomain(t *testing.T) {
+	for _, id := range []types.T{types.T_enum, types.T_uint64} {
+		for _, changed := range []string{"members", "collation", "varchar"} {
+			t.Run(id.String()+"/"+changed, func(t *testing.T) {
+				f := newPublishedViewBindingFixture(t)
+				f.view("v", 41, "src", "create view src.v as select k collate utf8mb4_bin as x from base", "x")
+				original := Type{Id: int32(id), Enumvalues: "a,b", EnumCollation: types.EnumCollationUTF8Bin}
+				altered := original
+				switch changed {
+				case "members":
+					altered.Enumvalues = "a,c"
+				case "collation":
+					altered.EnumCollation = types.EnumCollationGeneralCI
+				case "varchar":
+					altered = Type{Id: int32(types.T_varchar), Width: 32, EnumEncoding: types.EnumCollationUTF8Bin}
+				}
+				f.defs["v"].Cols[0].Typ = original
+				f.defs["base"].Cols[0].Typ = altered
+				bound, err := f.build("select x from sub.v", true)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrViewWrongList), "%v", err)
+				require.Nil(t, bound)
+			})
+		}
 	}
 }
