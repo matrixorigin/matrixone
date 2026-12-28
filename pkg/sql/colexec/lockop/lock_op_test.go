@@ -2479,3 +2479,23 @@ func TestSkipLockedRetainsAvailableRows(t *testing.T) {
 		require.Equal(t, []int32{2}, vector.MustFixedColWithTypeCheck[int32](result.Batch.GetVector(0)))
 	}, client.WithEnableRefreshExpression())
 }
+
+func TestSkipLockedLimitReturnsPendingRetry(t *testing.T) {
+	runLockNonBlockingOpTest(t, []uint64{10}, [][]int32{{1, 2}}, func(proc *process.Process, arg *LockOp) {
+		limit := uint64(1)
+		arg.SkipLocked = true
+		arg.SkipLimit = &limit
+		arg.targets[0].requireExactRows = true
+		require.NoError(t, arg.Prepare(proc))
+		arg.ctr.hasNewVersionInRange = testFunc
+		arg.ctr.retryError = moerr.NewTxnNeedRetryNoCtx()
+		arg.GetChildren(0).(*colexec.MockOperator).WithEndOfDataCallback(func() {
+			t.Error("fetched beyond the accepted row budget during retry")
+		})
+		result, err := vm.Exec(arg, proc)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+		require.Nil(t, result.Batch)
+		require.Equal(t, limit, arg.ctr.accepted)
+		require.Equal(t, int64(2), arg.ctr.lockCount)
+	}, client.WithEnableRefreshExpression())
+}

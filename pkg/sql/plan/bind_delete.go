@@ -29,6 +29,14 @@ import (
 // Only an unrestricted single-table DELETE can reach this check. A parent
 // must keep its physical ID even when foreign_key_checks is disabled.
 func canDeleteRewriteToTruncate(ctx CompilerContext, table *TableDef, ref *ObjectRef) (bool, error) {
+	// TRUNCATE rewrites the workspace and destroys the savepoint boundary.
+	if proc := ctx.GetProcess(); proc != nil && proc.Base != nil {
+		if op := proc.GetTxnOperator(); op != nil {
+			if ws, ok := op.GetWorkspace().(interface{ HasSavepoints() bool }); ok && ws.HasSavepoints() {
+				return false, nil
+			}
+		}
+	}
 	if len(table.RefChildTbls) != 0 || table.IsTemporary || table.ViewSql != nil ||
 		table.Partition != nil || ref.PubInfo != nil {
 		return false, nil

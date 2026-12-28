@@ -4276,6 +4276,17 @@ func (b *baseBinder) bindFuncWithArgs(
 	}
 	b.bindEnumVariableTypes(args)
 	var err error
+	// Boolean arithmetic has integer results. Preserve the native boolean
+	// domain for logical operators and predicates.
+	if (name == "unary_minus" && len(args) == 1 && args[0].Typ.Id == int32(types.T_bool)) ||
+		((name == "+" || name == "-" || name == "*") && len(args) == 2 && args[0].Typ.Id == int32(types.T_bool) && args[1].Typ.Id == int32(types.T_bool)) {
+		for i, arg := range args {
+			args[i], err = appendCastBeforeExpr(b.GetContext(), arg, Type{Id: int32(types.T_int64), NotNullable: arg.Typ.NotNullable})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	args, err = b.bindSpecialScalarArgs(name, astArgs, args)
 	if err != nil {
 		return nil, err

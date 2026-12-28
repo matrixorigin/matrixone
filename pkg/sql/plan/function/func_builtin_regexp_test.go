@@ -2456,9 +2456,15 @@ func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
 			ok, info = cReplace.RunAndFree()
 			require.True(t, ok, "replace: %s", info)
 
+			// Test flag precedence with compatible operand domains. Mixed
+			// binary/text operands fail before flag processing (3995).
+			patternType := str
+			if tc.charset == types.CharsetBinary {
+				patternType.Charset = types.CharsetBinary
+			}
 			cLike := NewFunctionTestCase(proc, []FunctionTestInput{
 				NewFunctionTestInput(subjType, []string{"Abc"}, nil),
-				NewFunctionTestConstInput(str, []string{"abc"}, nil),
+				NewFunctionTestConstInput(patternType, []string{"abc"}, nil),
 				NewFunctionTestConstInput(str, []string{tc.flags}, nil),
 			}, NewFunctionTestResult(boolType, false, []bool{wantLikeAbc}, nil),
 				newOpBuiltInRegexp().builtInRegexpLike)

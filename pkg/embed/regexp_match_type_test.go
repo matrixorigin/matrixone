@@ -551,8 +551,8 @@ func TestRegexpMatchTypeAndCapturesOverMySQLProtocol(t *testing.T) {
 				SELECT
 					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '(?=[\\s\\S])^\\nx', 'm'),
 					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), CONVERT(CHAR(10) USING utf8mb4), 'xb'), '(?=[\\s\\S])^\\nx', 'mu'),
-					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CHAR(10), '^b'), 'm'),
-					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CHAR(10), '^b'), 'mu'),
+					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CONVERT(CHAR(10) USING utf8mb4), '^b'), 'm'),
+					REGEXP_LIKE(CONCAT('a', CONVERT(CHAR(13) USING utf8mb4), 'b'), CONCAT('(?x)(?=b)# (?-m)', CONVERT(CHAR(10) USING utf8mb4), '^b'), 'mu'),
 					REGEXP_LIKE('$z', '[[:alpha:]$](?=z)', 'm'),
 					REGEXP_LIKE('$z', '[[:alpha:]$](?=z)', 'mu')
 			`).Scan(&r2ExemptM, &r2ExemptMU, &r2XCommentM, &r2XCommentMU, &r2PosixM, &r2PosixMU))

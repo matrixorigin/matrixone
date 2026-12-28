@@ -50,3 +50,17 @@ func TestMySQLBooleanColumn(t *testing.T) {
 	_, ok := mysqlBooleanColumn(ctx, stmt.Defs[0].(*tree.ColumnTableDef))
 	require.False(t, ok)
 }
+
+func TestTinyIntOneDisplayWidth(t *testing.T) {
+	ctx := NewMockOptimizer(false).CurrentContext()
+	stmts, err := mysql.Parse(ctx.GetContext(), "create table t (flag tinyint(1), value_col tinyint)", 1)
+	require.NoError(t, err)
+	for i, col := range stmts[0].(*tree.CreateTable).Defs {
+		typ, err := getTypeFromAst(ctx.GetContext(), col.(*tree.ColumnTableDef).Type)
+		require.NoError(t, err)
+		require.Equal(t, []int32{1, 8}[i], typ.Width)
+		ddl, err := FormatColType(typ)
+		require.NoError(t, err)
+		require.Equal(t, []string{"TINYINT(1)", "TINYINT"}[i], ddl)
+	}
+}

@@ -810,6 +810,16 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 }
 
 func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	// A binary character set is distinct from a case-sensitive text
+	// collation. Match flags cannot convert binary input into text.
+	left, right := parameters[0].GetType().Charset, parameters[1].GetType().Charset
+	if (left == types.CharsetBinary) != (right == types.CharsetBinary) {
+		first, second := "binary", proc.GetSessionInfo().GetCollation()
+		if right == types.CharsetBinary {
+			first, second = second, first
+		}
+		return moerr.WithMySQLDiagnostic(moerr.NewInvalidInputNoCtxf("Character set '%s' cannot be used in conjunction with '%s' in call to regexp_like.", first, second), moerr.ER_CHARACTER_SET_MISMATCH, "HY000")
+	}
 	_, defaultCI := patternCharset(parameters[:2])
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
