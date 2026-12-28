@@ -71,7 +71,7 @@ func (r *graphExprRewriter) subquery(s tree.SelectStatement) error {
 	switch v := s.(type) {
 	case *tree.Select:
 		if _, simple := v.Select.(*tree.SelectClause); !simple || v.With != nil {
-			defer r.widen(v.Select)()
+			defer r.narrow(r.widen(v.Select))
 		}
 		if v.With != nil {
 			// A CTE name hides a graph variable only where a FROM clause
@@ -220,7 +220,7 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 // A statement can have an ORDER BY outside its parentheses, or a WITH
 // visited before its FROM. Keep declared qualifiers for the SQL binder even
 // there. Only shadowed, the narrower clause scope, influences the first plan.
-func (r *graphExprRewriter) widen(s tree.SelectStatement) func() {
+func (r *graphExprRewriter) widen(s tree.SelectStatement) map[string]bool {
 	var names map[string]bool
 	add := func(name string) {
 		name = strings.ToLower(name)
@@ -237,10 +237,12 @@ func (r *graphExprRewriter) widen(s tree.SelectStatement) func() {
 		r.wide[name]++
 	}
 	r.statementNames(s, add)
-	return func() {
-		for name := range names {
-			r.wide[name]--
-		}
+	return names
+}
+
+func (r *graphExprRewriter) narrow(names map[string]bool) {
+	for name := range names {
+		r.wide[name]--
 	}
 }
 
