@@ -437,3 +437,140 @@ func TestLookupJoinString(t *testing.T) {
 	require.Equal(t, vm.LookupJoin, f.op.OpType())
 	require.Equal(t, vm.LookupJoin, f.op.input.OpType())
 }
+
+func (f *fixture) free(proc *process.Process) {
+	_ = vm.HandleAllOp(f.op, func(_, op vm.Operator) error {
+		op.Free(proc, false, nil)
+		return nil
+	})
+}
+
+// The first key has eight rows. Extrapolating to the three new keys
+// would exceed the ten-row budget. The final lookup can use the lower
+// plan estimate if all the lookups together still cost less than 30%
+// of the table (24 rows), counting the eight rows already hashed.
+func TestLookupJoinFinalRound(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		last       int64
+		rowsPerKey float64
+		filtered   bool
+	}{
+		{"last round", 2, 1, true},
+		{"later reuse", 3, 1, false},
+		{"selective", 2, 5, true},
+		{"too many rows", 2, 6, false},
+		{"same estimate", 2, 8, false},
+		{"no estimate", 2, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			defer func() {
+				proc.Free()
+				require.Zero(t, mp.CurrNB())
+			}()
+			proc.SetMessageBoard(message.NewMessageBoard())
+			// An extra probe round checks that even a wrong hint cannot
+			// cut off the input or reuse a filtered build for different keys.
+			f := newFixture(t, [][][]int64{{{5}}, {{1, 2, 1, nullKey}, {3}}, {{4, 7}}, {}})
+			defer f.free(proc)
+			f.op.LastRound, f.op.RowsPerKey = tc.last, tc.rowsPerKey
+			for range 2 {
+				f.fanout = 8
+				f.endOfRound = func() {
+					f.fanout = 1
+					if f.source.round == 2 {
+						_, used, _ := proc.GetCTEMemoryBudget().Snapshot()
+						require.Zero(t, used)
+					}
+				}
+				got, err := f.run(t, proc)
+				require.NoError(t, err)
+				require.Equal(t, [][]int64{slices.Repeat([]int64{50}, 8), {10, 20, 10, 30}, {40, 70}, nil}, got)
+				want := [][]int64{{5}, nil}
+				if tc.filtered {
+					want = [][]int64{{5}, {1, 2, 3}, nil}
+				}
+				require.Equal(t, want, f.opened)
+				f.reset(proc, nil)
+				proc.SetMessageBoard(proc.GetMessageBoard().Reset())
+			}
+		})
+	}
+}
+
+func TestLookupJoinCancelFinalBuild(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	proc.SetMessageBoard(message.NewMessageBoard())
+	f := newFixture(t, [][][]int64{{{5}}, {{1, 2, 3}}, {}})
+	defer f.free(proc)
+	f.op.LastRound, f.op.RowsPerKey, f.fanout = 2, 1, 4
+	open := f.op.Open
+	parent := proc.Ctx
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	proc.Ctx = ctx
+	f.op.Open = func(p *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
+		blocks, err := open(p, scan, key)
+		if len(f.opened) == 2 {
+			cancel()
+		}
+		return blocks, err
+	}
+	_, err := f.run(t, proc)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, [][]int64{{5}, {1, 2, 3}}, f.opened)
+	f.reset(proc, err)
+	_, used, _ := proc.GetCTEMemoryBudget().Snapshot()
+	require.Zero(t, used)
+	proc.Ctx, f.op.Open = parent, open
+	proc.SetMessageBoard(proc.GetMessageBoard().Reset())
+	got, err := f.run(t, proc)
+	defer f.reset(proc, err)
+	require.NoError(t, err)
+	require.Equal(t, [][]int64{{50, 50, 50, 50}, {10, 10, 10, 10, 20, 20, 20, 20, 30, 30, 30, 30}, nil}, got)
+}
+
+// A bad estimate can change only one build. Even if the last scan sees
+// more blocks than expected, an empty round must not read the table again.
+// Any unexpected data must get the full build even if it is cheap to look up.
+func TestLookupJoinFinalRoundLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		next   [][]int64
+		blocks int
+	}{
+		{"empty after block cap", nil, 100},
+		{"unexpected input", [][]int64{{4}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			defer proc.Free()
+			proc.SetMessageBoard(message.NewMessageBoard())
+			f := newFixture(t, [][][]int64{{{5}}, {{1, 2, 3}}, tc.next})
+			defer f.free(proc)
+			f.op.LastRound, f.op.RowsPerKey, f.fanout = 2, 1, 3
+			f.endOfRound = func() { f.fanout = 1 }
+			open := f.op.Open
+			f.op.Open = func(p *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
+				blocks, err := open(p, scan, key)
+				if len(f.opened) == 2 {
+					blocks = tc.blocks
+				}
+				return blocks, err
+			}
+			got, err := f.run(t, proc)
+			require.NoError(t, err)
+			want := [][]int64{{50, 50, 50}, {10, 20, 30}, nil}
+			builds := [][]int64{{5}, {1, 2, 3}}
+			if tc.next != nil {
+				want[2] = []int64{40}
+				builds = append(builds, nil)
+			}
+			require.Equal(t, want, got)
+			require.Equal(t, builds, f.opened)
+		})
+	}
+}

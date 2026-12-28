@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -59,6 +60,15 @@ func (op *LookupJoin) Call(proc *process.Process) (vm.CallResult, error) {
 	}
 	if !op.ctr.full && (result.Batch == nil || result.Batch.Last()) {
 		op.closeRound(proc)
+		if op.ctr.finalLookup {
+			// As at the switch to a full build, return the probe buffers
+			// before the recursive scan copies the next (often largest)
+			// result. Keep the input ready even if the estimate was wrong.
+			op.input.releaseCache(proc)
+			if err := op.input.memory.Bind(proc, nil); err != nil {
+				return vm.CancelResult, err
+			}
+		}
 		return op.endRound(), nil
 	}
 	return result, nil
@@ -69,7 +79,12 @@ func (op *LookupJoin) Call(proc *process.Process) (vm.CallResult, error) {
 func (op *LookupJoin) startRound(proc *process.Process) (bool, error) {
 	ctr := &op.ctr
 	limit := op.TableRows / hashedFraction
-	if ctr.blocks >= lookupScans*op.TableBlocks || ctr.rounds >= maxLookupRounds {
+	if ctr.finalLookup {
+		// Only one extra lookup is allowed. Check for an empty round even
+		// if the last scan hit the block cap. Any more input gets the same
+		// unfiltered build as it would have had without the hint.
+		limit = 1
+	} else if ctr.blocks >= lookupScans*op.TableBlocks || ctr.rounds >= maxLookupRounds {
 		limit = 0
 	}
 	var err error
@@ -88,7 +103,7 @@ func (op *LookupJoin) startRound(proc *process.Process) (bool, error) {
 		if count == 0 {
 			return false, nil
 		}
-		if ctr.full = op.hashedRowsWith(count) >= limit; !ctr.full {
+		if ctr.full = op.shouldBuildFull(count, limit); !ctr.full {
 			if key, err = op.keyFilter(proc); err != nil {
 				return false, err
 			}
@@ -101,14 +116,34 @@ func (op *LookupJoin) startRound(proc *process.Process) (bool, error) {
 	return true, op.openRound(proc, key)
 }
 
-// hashedRowsWith estimates the rows the lookups have hashed after count more
-// keys. Every key so far has selected hashed/lookedUp rows on average.
-func (op *LookupJoin) hashedRowsWith(count int) int {
-	if op.ctr.lookedUp == 0 {
-		return 0
+// shouldBuildFull normally extrapolates the rows hashed per key so far.
+// Stop early enough that later rounds can reuse the full hash table.
+func (op *LookupJoin) shouldBuildFull(count, limit int) bool {
+	ctr := &op.ctr
+	if ctr.lookedUp == 0 {
+		return false
 	}
 	hashed := float64(op.build.OpAnalyzer.GetOpStats().InputRows)
-	return int(hashed + hashed*float64(count)/float64(op.ctr.lookedUp))
+	estimate := hashed * float64(count) / float64(ctr.lookedUp)
+	if hashed+estimate < float64(limit) {
+		return false
+	}
+
+	// A few high-fanout keys can greatly overestimate a larger round.
+	// In the last round there is no later use of a full build. Allow a
+	// selective IN filter at the planner's usual limits when the table
+	// average predicts fewer rows. Count all previous work and leave
+	// room to collect the next (normally empty) round under both caps.
+	if int64(ctr.rounds)+1 == op.LastRound && op.RowsPerKey > 0 &&
+		count > ctr.lookedUp && count <= plan2.InFilterCardLimitNonPK &&
+		hashed < float64(limit) && ctr.rounds+1 < maxLookupRounds && ctr.blocks < (lookupScans-1)*op.TableBlocks {
+		planned := op.RowsPerKey * float64(count)
+		if planned < estimate && hashed+planned < float64(op.TableRows)*plan2.InFilterSelectivityLimit {
+			ctr.finalLookup = true
+			return false
+		}
+	}
+	return true
 }
 
 // endRound passes the recursive side's end-of-round batch on, or ends.
