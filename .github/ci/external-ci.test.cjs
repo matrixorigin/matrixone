@@ -729,6 +729,99 @@ for (const action of ['reopened', 'ready_for_review']) {
   });
 }
 
+function existingWriter(depth = 1, options) {
+  const f = writerPR(options);
+  const common = { event: 'pull_request_target', status: 'completed', run_attempt: 1,
+    head_sha: head, head_branch: f.pr.head.ref, head_repository: f.pr.head.repo,
+    repository: f.pr.base.repo, actor: user, created_at: created };
+  const submission = { ...common, id: 11, path: '.github/workflows/external-ci-admission.yml',
+    display_title: 'CI admission PR 2', conclusion: 'skipped' };
+  const suite = { ...common, id: 12, path: '.github/workflows/entrypoint.yaml',
+    display_title: 'PR 2 existing change', conclusion: 'success' };
+  const runs = [submission, suite];
+  f.api.actions.listWorkflowRuns = ({ workflow_id, head_sha }) => {
+    const rows = runs.filter(r => r.path === '.github/workflows/' + workflow_id && r.head_sha === head_sha);
+    return { data: { total_count: rows.length, workflow_runs: rows } };
+  };
+  const commits = new Map([[head, { sha: head, author: user }]]);
+  for (let i = 0; i < depth; i++) {
+    const before = f.pr.head.sha;
+    f.pr.base.sha = (i + 1).toString(16).repeat(40);
+    f.sync((i + 20).toString(16).repeat(20));
+    const ref = f.pr.head.sha;
+    commits.set(ref, { ...f.api.repos.getCommit({ ref }).data, parents: [{ sha: before }, { sha: f.pr.base.sha }] });
+  }
+  f.api.repos.getCommit = ({ ref }) => ({ data: commits.get(ref) });
+  f.options.wait = async () => {};
+  return { ...f, submission, suite, runs, commits };
+}
+
+test('a skipped writer submission and matching successful suite recover only the current sync', async () => {
+  for (const depth of [1, 3, 8]) {
+    const f = existingWriter(depth);
+    f.options.wait = async () => assert.fail('the historical submission is already complete');
+    f.options.proof = (_, prior, current) => {
+      assert.equal(prior.head, head);
+      assert.equal(prior.merges.length, depth - 1);
+      let parent = head;
+      for (const rev of [...prior.merges, current]) {
+        assert.deepEqual(f.commits.get(rev.head).parents, [{ sha: parent }, { sha: rev.base }]);
+        parent = rev.head;
+      }
+      return 'merge';
+    };
+    await f.run();
+    assert.equal(f.checks.length, 1);
+    const grant = JSON.parse(f.checks[0].output.summary);
+    assert.equal(grant.depth, depth);
+    assert.equal(grant.original, head);
+    assert.equal(grant.predecessor, f.submission.id);
+    assert.equal(grant.merges, undefined);
+    assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+  }
+});
+
+for (const [name, change] of Object.entries({
+  'another PR': f => { f.submission.display_title += '0'; },
+  'another source': f => { f.suite.head_repository = { id: 9 }; },
+  'another branch': f => { f.submission.head_branch = 'other'; },
+  'another actor': f => { f.suite.actor = contributor; },
+  'helper push': f => { f.suite.actor = f.submission.actor = contributor; },
+  'wrong event': f => { f.submission.event = 'issue_comment'; },
+  'partial receipt': f => { f.submission.conclusion = 'failure'; },
+  'rerun': f => { f.submission.run_attempt = 2; },
+  'failed suite': f => { f.suite.conclusion = 'failure'; },
+  'duplicate submission': f => { f.runs.push({ ...f.submission, id: 44 }); },
+  'revoked permission': f => { f.access.permission = 'read'; },
+  'unsigned intermediate': f => { f.commits.get(f.context.payload.before).commit.verification.verified = false; },
+  'intermediate rebase': f => { f.commits.get(f.context.payload.before).parents.pop(); },
+})) test('writer recovery rejects ' + name, async () => {
+  const f = existingWriter(3);
+  change(f);
+  f.options.proof = () => assert.fail('unverified history reached the Git proof');
+  await assert.rejects(f.run(), /No prior grant/);
+  assert.equal(f.checks.length, 0);
+});
+
+test('a long sync chain or outside submission cannot use writer recovery', async () => {
+  for (const f of [existingWriter(9), existingWriter(2, { author: contributor, owner: contributor })]) {
+    await assert.rejects(f.run(), /No prior grant/);
+    assert.equal(f.checks.length, 0);
+  }
+});
+
+test('an intervening receipt takes precedence over historical evidence', async () => {
+  const f = existingWriter(3);
+  const original = writerPR();
+  await original.run();
+  f.options.proof = () => {
+    f.checks.push(original.checks[0]);
+    return 'merge';
+  };
+  await assert.rejects(f.run(), /history changed/);
+  assert.equal(f.receipts.size, 0);
+});
+
 test('a bot sync on a writer fork can wait for the authenticated admission without requesting approval', async () => {
   const f = writerPR();
   await f.run();
@@ -1375,6 +1468,13 @@ test('real clean merge succeeds, wrong parents, changed content, conflicts and r
   const tip = git('rev-parse','HEAD');
   assert.throws(() => proveSync(cwd, { head: old.head, base: null }, { base, head: tip }), /Invalid revision/);
   git('checkout','-q','main');
+  const advanced = commit('more', 'advanced');
+  git('checkout', '-q', '--detach', merged);
+  git('merge', '--no-edit', advanced);
+  const latest = { base: advanced, head: git('rev-parse', 'HEAD') };
+  assert.equal(proveSync(cwd, { head: old.head, merges: [{ base, head: merged }] }, latest), 'merge');
+  assert.throws(() => proveSync(cwd, { head: old.head, merges: [{ base, head: tip }] }, latest), /parents/);
+  git('checkout', '-q', 'main');
   const conflict = commit('shared','conflict');
   assert.throws(() => proveSync(cwd,old,{ base: conflict,head: forged(old.head,conflict) }));
 });
