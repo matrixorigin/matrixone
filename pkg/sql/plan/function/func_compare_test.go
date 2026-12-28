@@ -626,7 +626,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 		checkFunction(t, proc, greatThanFn, expect, inputs...)
 	})
 
-	t.Run("timestamp scale remains the comparison precision", func(t *testing.T) {
+	t.Run("datetime fraction is retained at a lower timestamp scale", func(t *testing.T) {
 		preciseDatetime, err := types.ParseDatetime("2024-01-10 12:00:00.123456", 6)
 		require.NoError(t, err)
 		millisecondTimestamp := preciseDatetime.ToTimestamp(zone).TruncateToScale(3)
@@ -634,7 +634,7 @@ func TestDatetimeTimestampComparisonPreservesInstantSemantics(t *testing.T) {
 			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{preciseDatetime}, nil),
 			NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{millisecondTimestamp}, nil),
 		}
-		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil)
+		expect := NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, nil)
 		checkFunction(t, proc, equalFn, expect, inputs...)
 	})
 }
@@ -722,7 +722,7 @@ func TestDatetimeTimestampFixedKernelMatchesCalendarOracle(t *testing.T) {
 						for i, d := range dates {
 							ns[i] = dn[i] || tn[i]
 							if !ns[i] {
-								v := d.ToTimestamp(zone).TruncateToScale(scale)
+								v := d.ToTimestamp(zone)
 								if reverse {
 									want[i] = op.cmp(stamps[i], v)
 								} else {
@@ -791,7 +791,7 @@ func TestDatetimeTimestampKernelConstantSelectionAndReuse(t *testing.T) {
 					}
 					ns[i] = dn[di] || tn[ti]
 					if !ns[i] {
-						v := dates[di].ToTimestamp(zone).TruncateToScale(3)
+						v := dates[di].ToTimestamp(zone)
 						if reverse {
 							want[i] = stamps[ti] > v
 						} else {

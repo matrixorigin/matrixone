@@ -33,9 +33,10 @@ func TestTemporalCBOTimestampKeyTypedSelectionAndResidual(t *testing.T) {
 	proc := builder.compCtx.GetProcess()
 	scan := builder.qry.Nodes[0]
 	scan.TableDef.Cols[0].Typ.Id = int32(types.T_timestamp)
+	scan.TableDef.Cols[0].Typ.Scale = 0
 	column := GetColExpr(scan.TableDef.Cols[0].Typ, scan.BindingTags[0], 0)
 	column.GetCol().Name = "d"
-	bound := types.DatetimeFromClock(2026, 1, 1, 0, 0, 0, 0)
+	bound := types.DatetimeFromClock(2026, 1, 1, 0, 0, 0, 600000)
 	literal := &pb.Expr{Typ: pb.Type{Id: int32(types.T_datetime), Scale: 6}, Expr: &pb.Expr_Lit{Lit: &pb.Literal{Value: &pb.Literal_Datetimeval{Datetimeval: int64(bound)}}}}
 	filter := mustBindFunction(t, proc.Ctx, ">", []*pb.Expr{column, literal})
 	scan.FilterList = []*pb.Expr{filter}
@@ -65,9 +66,13 @@ func TestTemporalCBOTimestampKeyTypedSelectionAndResidual(t *testing.T) {
 	defer encoder.Free()
 	raw := batch.NewWithSize(1)
 	defer raw.Clean(proc.Mp())
-	raw.Vecs[0] = vector.NewVec(types.New(types.T_timestamp, 0, 6), proc.Mp())
+	raw.Vecs[0] = vector.NewVec(types.T_timestamp.ToTypeWithScale(0), proc.Mp())
 	at := bound.ToTimestamp(time.UTC)
-	values := []types.Timestamp{types.ZeroTimestamp, at - 1, at, at + 1, at + 1000000}
+	second := at.TruncateToScaleWithoutRounding(0)
+	values := []types.Timestamp{
+		types.ZeroTimestamp, second - types.MicroSecsPerSec, second,
+		second + types.MicroSecsPerSec, second + 2*types.MicroSecsPerSec,
+	}
 	require.NoError(t, vector.AppendFixedList(raw.Vecs[0], values, nil, proc.Mp()))
 	raw.SetRowCount(len(values))
 	encoded, err := encoder.Eval(proc, []*batch.Batch{raw}, nil)
@@ -108,7 +113,7 @@ func TestTemporalCBOTimestampKeyTypedSelectionAndResidual(t *testing.T) {
 		if want {
 			require.True(t, gotCandidate, "candidate omitted matching physical row %d", i)
 		}
-		if value == at-1 {
+		if value == second {
 			require.False(t, gotCandidate, "a selective candidate must exclude an earlier key")
 		}
 	}

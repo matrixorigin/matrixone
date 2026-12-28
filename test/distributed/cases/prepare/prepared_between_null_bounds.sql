@@ -57,6 +57,8 @@ execute between_temporal using @time_lower, @time_upper, @time_lower, @time_uppe
 set @time_lower = '2024-01-01 12:34:56.124000';
 set @time_upper = null;
 execute between_temporal using @time_lower, @time_upper, @time_lower, @time_upper;
+set @time_lower = '2024-01-01 12:34:56.123000';
+execute between_temporal using @time_lower, @time_upper, @time_lower, @time_upper;
 deallocate prepare between_temporal;
 
 set session time_zone = @between_saved_time_zone;
