@@ -70,7 +70,6 @@ func newAccountDropTest(t *testing.T) (context.Context, *Session, *accountDropTe
 	bh.sql2result[getSubsSql+" and sub_account_id = 1"] = newMrsForSqlForGetSubs(nil)
 	bh.sql2result["show databases;"] = newMrsForSqlForShowDatabases([][]interface{}{{"db1"}})
 	bh.sql2result["show tables from mo_catalog;"] = newMrsForShowTables(nil)
-	bh.sql2result[getSqlForAccountRecoveryObjects(1)] = newMrsForRestoreStringRows([]string{"1"}, nil)
 	registerEmptyBranchMetadataResult(bh.sql2result)
 	return ctx, ses, bh, check
 }
@@ -210,22 +209,36 @@ func TestDropAccountRetryCancellation(t *testing.T) {
 	})
 }
 
-func TestDropAccountRecoveryGuard(t *testing.T) {
-	for _, failure := range []error{nil, errors.New("recovery catalog unavailable")} {
-		ctx, ses, bh, check := newAccountDropTest(t)
-		query := getSqlForAccountRecoveryObjects(1)
-		bh.sql2result[query] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{"1"}})
-		bh.sql2err[query] = failure
+func TestDropAccountMarksAccountPitrInactive(t *testing.T) {
+	require.Equal(
+		t,
+		"update mo_catalog.mo_pitr set pitr_status = 0, pitr_status_changed_time = 123 where account_name = 'acc' and pitr_status = 1 and level = 'account' and obj_id = 7;",
+		getSqlForUpdateMoPitrAccountObjectId("acc", 7, 123),
+	)
+
+	const wantSuffix = "where account_name = 'acc' and pitr_status = 1 and level = 'account' and obj_id = 1;"
+	for _, failure := range []error{nil, errors.New("pitr status update failed")} {
+		ctx, ses, bh, _ := newAccountDropTest(t)
+		var pitrUpdateSQL string
+		bh.beforeExec = func(statement string) {
+			if strings.HasPrefix(statement, "update mo_catalog.mo_pitr set pitr_status = 0") {
+				pitrUpdateSQL = statement
+				if failure != nil {
+					bh.sql2err[statement] = failure
+				}
+			}
+		}
 		err := doDropAccount(ctx, bh, ses, &dropAccount{Name: "acc", IfExists: true})
+		require.NotEmpty(t, pitrUpdateSQL)
+		require.True(t, strings.HasSuffix(pitrUpdateSQL, wantSuffix), pitrUpdateSQL)
 		if failure == nil {
-			require.ErrorContains(t, err, "drop account-level snapshots and PITR policies first")
+			require.NoError(t, err)
+			require.Contains(t, bh.executedSQLs, "commit;")
+			require.Len(t, ses.rm.accountRoutine.deepCopyKillQueue(), 1)
 		} else {
 			require.ErrorIs(t, err, failure)
+			require.Contains(t, bh.executedSQLs, "rollback;")
+			require.Empty(t, ses.rm.accountRoutine.deepCopyKillQueue())
 		}
-		i := slices.Index(bh.executedSQLs, check)
-		require.GreaterOrEqual(t, i, 0)
-		require.Equal(t, []string{query, "rollback;"}, bh.executedSQLs[i+1:])
-		require.Equal(t, uint32(0), bh.executionAccountIDs[i+1])
-		require.Empty(t, ses.rm.accountRoutine.deepCopyKillQueue())
 	}
 }
