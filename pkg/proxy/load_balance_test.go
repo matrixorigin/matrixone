@@ -17,6 +17,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -104,6 +105,39 @@ func TestLoadAwareRegistration(t *testing.T) {
 	tu.activeMove.Store(request.move)
 	require.Nil(t, tu.claimActiveMove())
 	require.Nil(t, tu.activeMove.Load())
+}
+
+type moveTestClient struct {
+	ClientConn
+	err error
+}
+
+func (c moveTestClient) BuildConnWithServer(context.Context, string) (ServerConn, error) {
+	return nil, c.err
+}
+
+func TestLoadAwareDestinationCancellation(t *testing.T) {
+	r := &rebalancer{connManager: newConnManager()}
+	tu := addLoadAwareTestSession(t, r, "a", "g", 1)
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	tu.mu.serverConn = &MySQLConn{Conn: a}
+	session := r.connManager.loadSessions(r.connManager.rebalanceCutoff())[0]
+	require.True(t, tu.loadMoveEligible(time.Now(), false))
+	plan := &loadMove{source: "a", target: "b", hash: session.hash, sequence: session.sequence, sample: session.sample, until: time.Now().Add(time.Minute)}
+	ctx := context.WithValue(t.Context(), moveKey{}, plan)
+	// The pool changed after scheduling, before connecting to the target.
+	_, err := (&router{}).routeMove(plan, clientInfo{}, nil, []string{"a"}, nil)
+	require.ErrorIs(t, err, errMoveCanceled)
+	for _, refusal := range []error{err, moerr.GetOkExpectedNotSafeToStartTransfer()} {
+		tu.cc = moveTestClient{err: refusal}
+		tu.mu.inTransfer = true
+		require.True(t, isMigrationRefusal(tu.doReplaceConnection(ctx, false)))
+		tu.finishTransfer(time.Now())
+		require.False(t, tu.mu.inTransfer)
+		require.Equal(t, refusal == errMoveCanceled, tu.loadMoveEligible(time.Now(), false))
+	}
 }
 
 func TestLoadAwareLowRateRecovery(t *testing.T) {

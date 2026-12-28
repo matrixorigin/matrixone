@@ -16,13 +16,13 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/route"
 )
@@ -48,6 +48,8 @@ func withLoadBalancing(resources *resourceClient) rebalancerOption {
 		r.connManager.pending = make(map[string]int)
 	}
 }
+
+var errMoveCanceled = errors.New("planned destination no longer eligible")
 
 type moveKey struct{}
 type loadMove struct {
@@ -84,7 +86,7 @@ func (r *router) routeMove(plan *loadMove, c clientInfo, cns []*CNServer, ids []
 			}
 		}
 	}
-	return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+	return nil, errMoveCanceled
 }
 
 type loadSession struct {

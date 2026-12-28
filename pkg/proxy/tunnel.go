@@ -823,6 +823,10 @@ func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool) error {
 		return moerr.GetOkExpectedNotSafeToStartTransfer()
 	}
 	newSC, newConn, err := t.getNewServerConn(ctx)
+	if err == errMoveCanceled {
+		// Match the early cancellation path without deferring the session.
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	if err != nil {
 		if isMigrationRefusal(err) {
 			t.deferMigration(err, time.Now())
