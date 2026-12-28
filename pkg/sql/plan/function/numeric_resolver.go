@@ -403,6 +403,18 @@ func resolveNumericBinaryTypesMode(op numericBinaryOp, left, right types.Type, o
 }
 
 func divTypeCastRule(left, right types.Type) (bool, types.Type, types.Type) {
+	// Use a common decimal storage type, keeping each operand's own scale.
+	// The shared fallback also serves DIV, whose result domain is different.
+	if (left.Oid == types.T_bit && right.Oid.IsDecimal()) || (right.Oid == types.T_bit && left.Oid.IsDecimal()) {
+		storage := left.Oid
+		if storage == types.T_bit {
+			storage = right.Oid
+		}
+		lp, ls, _ := exactDivisionOperandType(left, left)
+		rp, rs, _ := exactDivisionOperandType(right, right)
+		oid, ok := decimalTypeForRequiredWidth(storage, max(lp, rp))
+		return ok, types.New(oid, lp, ls), types.New(oid, rp, rs)
+	}
 	// A cast to DOUBLE can round FLOAT(M,D) again or reject its stored
 	// value. Only use this path for floats without a fixed scale.
 	unscaledFloat := func(t types.Type) bool {

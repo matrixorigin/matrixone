@@ -33,9 +33,8 @@ func TestArithmeticDecimalCastsRetainIntegerDomain(t *testing.T) {
 								idx = 1
 							}
 							resolved, err := GetFunctionByName(t.Context(), op, inputs)
-							if integer.Oid == types.T_bit && (op == "/" || op == "div") {
-								// These pairs were not supported before the cast fix.
-								// Retain that boundary rather than enabling a feature.
+							if integer.Oid == types.T_bit && (op == "div" || (op == "/" && !temporal.IsDecimal())) {
+								// Keep rejecting temporal / BIT, BIT / temporal and the DIV pairs.
 								require.Error(t, err)
 								return
 							}
@@ -72,4 +71,44 @@ func TestIntegerDivDomainWideningPreservesLegacyOriginSignature(t *testing.T) {
 	require.True(t, cast)
 	require.Equal(t, types.T_decimal64.ToType(), legacyTargets[1])
 	require.Equal(t, current.GetReturnType(), legacy.GetReturnType())
+}
+
+func TestBitDecimalDivision(t *testing.T) {
+	bit8 := types.New(types.T_bit, 8, 0)
+	bit64 := types.New(types.T_bit, 64, 0)
+	small := types.New(types.T_decimal64, 10, 2)
+	large := types.New(types.T_decimal128, 30, 3)
+	wide := types.New(types.T_decimal256, 50, 10)
+	for _, tc := range []struct {
+		name        string
+		left, right types.Type
+		want        types.Type
+	}{
+		{"one bit", types.New(types.T_bit, 1, 0), small, types.New(types.T_decimal128, 7, 4)},
+		{"bit dividend", bit8, small, types.New(types.T_decimal128, 14, 4)},
+		{"bit divisor", small, bit8, types.New(types.T_decimal128, 14, 6)},
+		{"decimal128", bit8, large, types.New(types.T_decimal128, 15, 4)},
+		{"precision boundary", types.New(types.T_bit, 32, 0), small, types.New(types.T_decimal128, 38, 4)},
+		{"decimal256", wide, bit8, types.New(types.T_decimal256, 54, 14)},
+		{"full width", bit64, small, types.New(types.T_decimal256, 65, 4)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []types.Type{tc.left, tc.right}
+			bound := mustResolveFunction(t, t.Context(), "/", args)
+			require.Equal(t, tc.want, bound.GetReturnType())
+			targets, cast := bound.ShouldDoImplicitTypeCast()
+			require.True(t, cast)
+			l, r, out, ok := ResolveNumericBinaryTypes("/", tc.left, tc.right, nil)
+			require.True(t, ok)
+			require.Equal(t, targets, []types.Type{l, r})
+			require.Equal(t, tc.want, out)
+			_, ok = GetFunctionByNameWithoutError("div", args)
+			require.False(t, ok, "DIV needs its own unsigned result and truncation rules")
+		})
+	}
+	bound := mustResolveFunction(t, WithDivPrecisionIncrement(t.Context(), 30), "/", []types.Type{small, bit8})
+	require.Equal(t, types.New(types.T_decimal256, 40, 30), bound.GetReturnType())
+	targets, cast := bound.ShouldDoImplicitTypeCast()
+	require.True(t, cast)
+	require.Equal(t, []types.Type{types.New(types.T_decimal256, 10, 2), types.New(types.T_decimal256, 8, 0)}, targets)
 }

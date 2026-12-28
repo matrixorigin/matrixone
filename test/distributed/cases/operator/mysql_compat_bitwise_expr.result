@@ -120,6 +120,16 @@ id    bit1_not    bit8_not    bit64_not    bit1_div_1    bit8_div_1    bit64_div
 2    FFFFFFFFFFFFFFFE    FFFFFFFFFFFFFF7F    7FFFFFFFFFFFFFFF    1    128    9223372036854775808
 3    FFFFFFFFFFFFFFFE    FFFFFFFFFFFFFF00    0    1    255    18446744073709551615
 4    null    null    null    null    null    null
+select id,
+b64 / cast(3 as decimal(10,2)) as bit_over_decimal,
+cast(id as decimal(10,2)) / b8 as decimal_over_bit
+from t_bit_numeric
+order by id;
+id    bit_over_decimal    decimal_over_bit
+1    0.0000    null
+2    3074457345618258602.6667    0.015625
+3    6148914691236517205.0000    0.011765
+4    null    null
 select id, b64 div b64 as bit64_self_div
 from t_bit_numeric
 where id in (2, 3)
