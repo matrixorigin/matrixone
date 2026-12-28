@@ -1,0 +1,183 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package embed
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/stretchr/testify/require"
+)
+
+func TestAlterCopyAddConstraintsWire(t *testing.T) {
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?charset=utf8mb4&timeout=10s&readTimeout=45s&writeTimeout=45s", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		s := renameIndexSession{ctx, conn}
+		s.exec(t, "create database copy_add_constraints")
+		defer func() {
+			s.exec(t, "drop database copy_add_constraints")
+			require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_tables where reldatabase='copy_add_constraints'"))
+			require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_foreign_keys where db_name='copy_add_constraints' or refer_db_name='copy_add_constraints'"))
+		}()
+		s.exec(t, "use copy_add_constraints")
+		s.exec(t, "create table c_other(id int primary key)")
+		s.exec(t, "insert into c_other values(5),(6)")
+		t.Run("SQL-D01", func(t *testing.T) {
+			s.exec(t, "create table c_target(id int primary key,a int,b int,c varchar(10),d int)")
+			s.exec(t, "insert into c_target values(1,10,20,'old',30)")
+			s.exec(t, "ALTER TABLE c_target MODIFY b BIGINT FIRST, ADD x INT DEFAULT 5 AFTER a, CHANGE c cc VARCHAR(40) AFTER x, DROP COLUMN d, ADD INDEX ix(x), ADD CONSTRAINT c_fk FOREIGN KEY(x) REFERENCES c_other(id)")
+			require.Equal(t, [][]string{{"b"}, {"id"}, {"a"}, {"x"}, {"cc"}}, queryAllRowsStrings(t, ctx, conn, "select column_name from information_schema.columns where table_schema=database() and table_name='c_target' order by ordinal_position"))
+			require.Equal(t, [][]string{{"1", "20", "10", "5", "old"}}, queryAllRowsStrings(t, ctx, conn, "select id,b,a,x,cc from c_target force index(ix) where x=5"))
+			_, err := conn.ExecContext(ctx, "insert into c_target(id,x) values(2,99)")
+			requireMySQLCode(t, err, 1452, "new FK rejects missing parent")
+			s.exec(t, "insert into c_target(id,x) values(2,6)")
+			s.exec(t, "update c_target set x=5 where id=2")
+			s.exec(t, "delete from c_target where id=1")
+			require.Equal(t, []int{2}, queryIntList(t, ctx, conn, "select id from c_target force index(ix) where x=5"))
+		})
+		t.Run("composite locator", func(t *testing.T) {
+			s.exec(t, "create table cp(a int,b int,u int,v int,p int,primary key(a,b),unique key ux(u),key ix(v),constraint old_fk foreign key(p) references c_other(id))")
+			s.exec(t, "insert into cp values(1,1,101,201,5),(2,2,102,202,6)")
+			s.exec(t, "prepare lookup_cp from 'select a from cp force index(ux) where u=?'")
+			defer s.exec(t, "deallocate prepare lookup_cp")
+			s.exec(t, "set @u=101")
+			require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "execute lookup_cp using @u"))
+			s.exec(t, "alter table cp modify a bigint, add index nx(extra,b), add column extra int default 5, add constraint new_fk foreign key(extra) references c_other(id)")
+			require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "execute lookup_cp using @u"))
+			s.exec(t, "insert into cp values(3,3,103,203,5,5)")
+			s.exec(t, "update cp set u=104,v=204 where a=1")
+			s.exec(t, "delete from cp where a=2")
+			require.Equal(t, []int{1, 3}, queryIntList(t, ctx, conn, "select a from cp force index(nx) where extra=5 order by a"))
+			require.Equal(t, []int{1, 3}, queryIntList(t, ctx, conn, "select a from cp force index(ux) where u in (104,103) order by a"))
+			require.Equal(t, []int{1, 3}, queryIntList(t, ctx, conn, "select a from cp force index(ix) where v in (204,203) order by a"))
+			_, err := conn.ExecContext(ctx, "update cp set p=99 where a=1")
+			requireMySQLCode(t, err, 1452, "old FK")
+			_, err = conn.ExecContext(ctx, "update cp set extra=99 where a=1")
+			requireMySQLCode(t, err, 1452, "new FK")
+		})
+		t.Run("self with new unique", func(t *testing.T) {
+			s.exec(t, "create table self_unique(id int primary key, parent_code int, ref_code int)")
+			s.exec(t, "insert into self_unique values(1,10,null),(2,20,10)")
+			s.exec(t, "alter table self_unique add constraint fk_self foreign key(ref_code) references self_unique(parent_code), add unique key uq_parent(parent_code), add column note int")
+			s.exec(t, "insert into self_unique(id,parent_code,ref_code) values(3,30,20)")
+			_, err := conn.ExecContext(ctx, "insert into self_unique(id,parent_code,ref_code) values(4,40,99)")
+			requireMySQLCode(t, err, 1452, "self reference to newly added UNIQUE")
+			_, err = conn.ExecContext(ctx, "delete from self_unique where id=1")
+			requireMySQLCode(t, err, 1451, "self parent protection")
+		})
+		t.Run("external composite quoted and action rules", func(t *testing.T) {
+			s.exec(t, "create table `p``arent`(`a``key` int,b int,primary key(`a``key`,b))")
+			s.exec(t, "insert into `p``arent` values(5,6)")
+			s.exec(t, "create table `c``hild`(id int primary key)")
+			s.exec(t, "insert into `c``hild` values(1)")
+			s.exec(t, "alter table `c``hild` add constraint `f``k` foreign key(`x``1`,y) references `p``arent`(`a``key`,b) on delete no action on update restrict, add column `x``1` int default 5, add column y int default 6")
+			require.Equal(t, [][]string{{"5", "6"}}, queryAllRowsStrings(t, ctx, conn, "select `x``1`,y from `c``hild`"))
+			require.Equal(t, [][]string{{"NO_ACTION", "RESTRICT"}, {"NO_ACTION", "RESTRICT"}}, queryAllRowsStrings(t, ctx, conn, "select on_delete,on_update from mo_catalog.mo_foreign_keys where db_name=database() and table_name='c`hild' order by column_name"))
+			require.Equal(t, [][]string{{"", ""}}, queryAllRowsStrings(t, ctx, conn, "select on_delete,on_update from mo_catalog.mo_foreign_keys where db_name=database() and table_name='c_target'"))
+			_, err := conn.ExecContext(ctx, "delete from `p``arent` where `a``key`=5")
+			requireMySQLCode(t, err, 1451, "new parent back reference")
+		})
+
+		t.Run("prefix and generated", func(t *testing.T) {
+			s.exec(t, "create table gp(id int primary key, b binary(8), v int, g int as (v+1) stored, key g_old(g))")
+			s.exec(t, "insert into gp(id,b,v) values(1,'abcd',8),(2,'xyzz',9)")
+			s.exec(t, "alter table gp add unique index bx(b(2)), add column extra int, rename index g_old to gx")
+			require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "select id from gp force index(gx) where g=9"))
+			assertSubPartMetadata(t, ctx, conn, "gp", "bx", "b", 2)
+			_, err := conn.ExecContext(ctx, "insert into gp(id,b,v) values(3,'abxy',11)")
+			requireMySQLCode(t, err, 1062, "binary prefix unique")
+		})
+		t.Run("Unicode unique and duplicate rollback", func(t *testing.T) {
+			s.exec(t, "create table uc(id int primary key, name varchar(30) collate utf8mb4_unicode_ci)")
+			s.exec(t, "insert into uc values(1,'Alice'),(2,'Bob')")
+			s.exec(t, "alter table uc add column extra int, add unique index uc_name(name)")
+			_, err := conn.ExecContext(ctx, "insert into uc(id,name) values(3,'alice')")
+			requireMySQLCode(t, err, 1062, "Unicode CI key")
+			s.exec(t, "create table dup(id int primary key,v int)")
+			s.exec(t, "insert into dup values(1,1),(2,1)")
+			before := queryAllRowsStrings(t, ctx, conn, "show create table dup")
+			_, err = conn.ExecContext(ctx, "alter table dup add column x int, add unique key uq(v)")
+			requireMySQLCode(t, err, 1062, "duplicate preexisting rows")
+			require.Equal(t, before, queryAllRowsStrings(t, ctx, conn, "show create table dup"))
+			require.Equal(t, []int{1, 2}, queryIntList(t, ctx, conn, "select id from dup order by id"))
+		})
+
+		t.Run("plugin", func(t *testing.T) {
+			s.exec(t, "set experimental_fulltext_index=1")
+			defer s.exec(t, "set experimental_fulltext_index=0")
+			s.exec(t, "create table docs(id bigint primary key, body text)")
+			s.exec(t, "insert into docs values(1,'alpha beta'),(2,'beta gamma')")
+			s.exec(t, "alter table docs add column note int, add fulltext index ft_body(body)")
+			require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "select id from docs where match(body) against('alpha') order by id"))
+		})
+
+		t.Run("ivfflat rebuilt once", func(t *testing.T) {
+			s.exec(t, "set experimental_ivf_index=1")
+			defer s.exec(t, "set experimental_ivf_index=0")
+			s.exec(t, "create table ivf_docs(id bigint primary key, embedding vecf32(3))")
+			s.exec(t, "insert into ivf_docs values(1,'[1,0,0]'),(2,'[0,1,0]'),(3,'[0,0,1]')")
+			s.exec(t, "alter table ivf_docs add column note int, add index iv using ivfflat(embedding) lists=1 op_type 'vector_l2_ops'")
+			entries := s.value(t, "select index_table_name from mo_catalog.mo_indexes where table_id="+renameTableID("ivf_docs")+" and name='iv' and algo_table_type='entries' limit 1")
+			require.Equal(t, []int{3}, queryIntList(t, ctx, conn, "select count(*) from "+sqlquote.Ident(entries)))
+			require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "select id from ivf_docs order by l2_distance(embedding,'[1,0,0]') limit 1"))
+		})
+
+		t.Run("rollback", func(t *testing.T) {
+			s.exec(t, "create table broken(id int primary key, p int, key old_ix(p), constraint preserved_fk foreign key(p) references c_other(id))")
+			s.exec(t, "insert into broken values(1,5)")
+			before := queryAllRowsStrings(t, ctx, conn, "show create table broken")
+			_, err := conn.ExecContext(ctx, "alter table broken add column x int default 99, add index new_ix(x), add constraint bad_fk foreign key(x) references c_other(id)")
+			requireMySQLCode(t, err, 1452, "invalid existing rows")
+			require.Equal(t, before, queryAllRowsStrings(t, ctx, conn, "show create table broken"))
+			require.Equal(t, []int{1}, queryIntList(t, ctx, conn, "select id from broken force index(old_ix) where p=5"))
+			require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_foreign_keys where db_name=database() and constraint_name='bad_fk'"))
+			_, err = conn.ExecContext(ctx, "update broken set p=99 where id=1")
+			requireMySQLCode(t, err, 1452, "original FK after rejected COPY")
+		})
+		t.Run("foreign key orders", func(t *testing.T) {
+			for i, clause := range []string{"add column x int default 5, add constraint fk foreign key(x) references c_other(id)", "add constraint fk foreign key(x) references c_other(id), add column x int default 5"} {
+				tbl := fmt.Sprintf("fk_order_%d", i)
+				s.exec(t, "create table "+tbl+"(id int primary key)")
+				s.exec(t, "insert into "+tbl+" values(1)")
+				s.exec(t, "alter table "+tbl+" algorithm=copy, "+clause)
+				require.Equal(t, []int{5}, queryIntList(t, ctx, conn, "select x from "+tbl))
+			}
+		})
+		t.Run("self composite quoted", func(t *testing.T) {
+			s.exec(t, "create table `self``ref`(a int,b int,primary key(a,b))")
+			s.exec(t, "insert into `self``ref` values(5,6)")
+			s.exec(t, "alter table `self``ref` add constraint `f``k` foreign key(`x``1`,y) references `self``ref`(a,b) on delete no action on update restrict, add column `x``1` int default 5, add column y int default 6")
+			require.Equal(t, [][]string{{"5", "6"}}, queryAllRowsStrings(t, ctx, conn, "select `x``1`,y from `self``ref`"))
+			_, err := conn.ExecContext(ctx, "insert into `self``ref` values(7,8,99,6)")
+			requireMySQLCode(t, err, 1452, "self FK")
+		})
+		require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_tables where reldatabase=database() and relname like '%copy_%'"))
+		require.Equal(t, []int{0}, queryIntList(t, ctx, conn, "select count(*) from mo_catalog.mo_foreign_keys where db_name=database() and table_name like '%copy_%'"))
+
+	})
+}

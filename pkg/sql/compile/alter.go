@@ -2124,6 +2124,11 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	if err != nil {
 		return err
 	}
+	for name, added := range alterCopyOpt.GetNewPluginIndexes() {
+		if added && alterCopyOpt.GetSkipIndexesCopy()[name] {
+			return moerr.NewInternalErrorf(c.proc.Ctx, "new ALTER COPY plugin index %s cannot be cloned", name)
+		}
+	}
 	sourceAutoCols := mapCloneAutoIncrColumns(qry.TableDef, qry.CopyTableDef, true)
 	opt := executor.StatementOption{}.WithAlterTableCopy(dbName, alterCopyOpt, sourceAutoCols)
 	locked, err := c.lockTableReplacement(oldId, newRel)
@@ -2522,21 +2527,21 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
-	if len(qry.TableDef.Fkeys) > 0 {
-		for _, fkey := range qry.CopyTableDef.Fkeys {
-			err = notifyParentTableFkTableIdChange(
-				c,
-				fkey,
-				originRel.GetTableID(c.proc.Ctx),
-				newRel.GetTableID(c.proc.Ctx),
-			)
-			if err != nil {
-				c.proc.Error(c.proc.Ctx, "notify parent table foreign key TableId Change for alter table",
-					zap.String("origin tableName", qry.GetTableDef().Name),
-					zap.String("copy table name", qry.CopyTableDef.Name),
-					zap.Error(err))
-				return err
-			}
+	// CREATE installs the replacement's outgoing constraints using physical
+	// column IDs. Reconcile each parent once, including parents introduced
+	// by this ALTER. The catalog transfer above preserves user action rules.
+	parents := make(map[uint64]bool, len(newTableDef.Fkeys))
+	for _, fkey := range newTableDef.Fkeys {
+		if fkey.ForeignTbl == 0 || parents[fkey.ForeignTbl] {
+			continue
+		}
+		parents[fkey.ForeignTbl] = true
+		if err = notifyParentTableFkTableIdChange(c, fkey, oldId, newId); err != nil {
+			c.proc.Error(c.proc.Ctx, "notify parent table foreign key TableId Change for alter table",
+				zap.String("origin tableName", qry.GetTableDef().Name),
+				zap.String("copy table name", qry.CopyTableDef.Name),
+				zap.Error(err))
+			return err
 		}
 	}
 
