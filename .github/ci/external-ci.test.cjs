@@ -174,6 +174,16 @@ for (const [name, change] of Object.entries({
   assert.equal(f.checks.length, 0);
 });
 
+test('a read-only collaborator cannot authorize their own fork on the control runner', async () => {
+  const f = writerPR({ action: 'synchronize' });
+  f.context.payload.pull_request.author_association = 'COLLABORATOR';
+  f.access.permission = 'read';
+  assert.equal(await f.route(), '');
+  await f.run();
+  assert.equal(f.checks.length, 0);
+  assert.equal(f.receipts.size, 0);
+});
+
 test('admission confirms the receipt on the deciding runner', () => {
   const workflow = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
   assert.deepEqual(workflow.split('\njobs:\n')[1].match(/^  [\w-]+:$/gm), ['  decide:']);
@@ -838,6 +848,52 @@ function updateByWriter(f) {
   };
   return { commit, access };
 }
+
+test('preflight and admission select the same pool for merge proofs and direct submissions', () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  const entry = fs.readFileSync(path.join(__dirname, '../workflows/entrypoint.yaml'), 'utf8');
+  const runner = job => job.match(/^    runs-on: (?:>-\s*)?\$\{\{ ([\s\S]*?) \}\}$/m)[1];
+  const preflight = runner(entry.split('  preflight:')[1]);
+  const receipt = runner(yaml.split('  decide:')[1]);
+  const mount = yaml.split('Bound the proof filesystem')[1].split('if: >-')[1].split('\n        run:')[0];
+  for (const [action, sender, internal, needsProof] of [
+    ['opened', user, false, false],
+    ['synchronize', user, false, false],
+    ['synchronize', contributor, true, false],
+    ['synchronize', contributor, false, true],
+    ['synchronize', bot, false, true],
+    ['synchronize', bot, true, true],
+    ['created', user, false, false],
+  ]) {
+    const event = { action, sender };
+    const comment = action === 'created';
+    if (!comment) event.pull_request = { user, author_association: 'CONTRIBUTOR', head: { repo: { id: internal ? 8 : 22 } } };
+    const github = { event, event_name: comment ? 'issue_comment' : 'pull_request_target',
+      repository_id: '8', base_ref: 'main' };
+    assert.equal(runInNewContext('(' + mount + ')', { github }), needsProof);
+    for (const label of ['control', '', undefined]) {
+      const vars = { CI_CONTROL_RUNNER_LABEL: label, FORK_CI_REPOSITORY: '8' };
+      const expected = needsProof ? 'ubuntu-latest' : label || 'ubuntu-latest';
+      assert.equal(runInNewContext(receipt, { github, vars }), expected);
+      if (!comment) assert.equal(runInNewContext(preflight, { github, vars }), expected);
+    }
+  }
+  const vars = { FORK_CI_REPOSITORY: '8', CI_CONTROL_RUNNER_LABEL: 'control' };
+  for (const [action, sender, activeRunner] of [
+    ['synchronize', bot, 'ubuntu-latest'],
+    ['reopened', user, 'ubuntu-latest'],
+    ['ready_for_review', user, 'ubuntu-latest'],
+    ['labeled', bot, 'control'],
+  ]) {
+    const github = { event: { sender, action }, event_name: 'pull_request_target', base_ref: 'main', repository_id: '8' };
+    const select = overrides => runInNewContext(preflight, { github: { ...github, ...overrides }, vars });
+    assert.equal(select({}), activeRunner, action);
+    assert.equal(select({ base_ref: '4.2-dev' }), 'control', action);
+    assert.equal(select({ repository_id: '9' }), 'control', action);
+  }
+  assert.match(yaml, /timeout-minutes: 5/);
+  assert.match(yaml, /size=2G,nosuid,nodev,noexec,uid=\$\(id -u\),mode=0700/);
+});
 
 test('a second writer update reaches the controller with a bounded proof filesystem', () => {
   const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
