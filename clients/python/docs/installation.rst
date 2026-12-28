@@ -50,7 +50,7 @@ For development and contributing to the SDK:
 .. code-block:: bash
 
    git clone https://github.com/matrixorigin/matrixone.git
-   cd matrixone/clients/python-wrapper
+   cd matrixone/clients/python
 
    # Create virtual environment
    python -m venv venv
