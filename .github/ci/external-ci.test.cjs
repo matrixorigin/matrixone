@@ -719,7 +719,7 @@ for (const action of ['reopened', 'ready_for_review']) {
     const f = writerPR({ action });
     let elapsed = 0;
     f.options.wait = async ms => { elapsed += ms; };
-    await assert.rejects(f.route(), /writer.*push a new commit/i);
+    await assert.rejects(f.route(), /Missing writer submission receipt/);
     assert.equal(elapsed, 240000);
     f.options.wait = async () => { f.pr.base.sha = after; };
     await assert.rejects(f.route(), /changed/);
@@ -1278,6 +1278,93 @@ test('a fork changing owners while admission is in progress cannot retain the gr
   assert.equal(f.checks.length, 0);
 });
 
+function pendingSync() {
+  const f = existingWriter();
+  const run = { ...f.submission, id: f.context.runId, actor: bot, head_sha: f.pr.head.sha,
+    status: 'queued', conclusion: null };
+  f.runs.push(run);
+  return { f, run };
+}
+
+for (const status of ['queued', 'in_progress']) {
+  test('preflight defers a sync with ' + status + ' admission until a full rerun', async () => {
+    const { f, run } = pendingSync();
+    run.status = status;
+    let elapsed = 0, message;
+    f.options.wait = async ms => { elapsed += ms; };
+    f.options.onPending = text => { message = text; };
+    assert.equal(await f.route(), '');
+    assert.equal(elapsed, 240000);
+    assert.match(message, new RegExp('/actions/runs/' + run.id));
+    assert.match(message, /Re-run all jobs/);
+    assert.doesNotMatch(message, /push|ok-to-test/i);
+    assert.equal(f.checks.length, 0);
+
+    await f.run();
+    f.options.env.GITHUB_RUN_ATTEMPT = '2';
+    f.options.wait = async () => assert.fail('receipt is ready');
+    assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+  });
+}
+
+for (const [state, error] of [
+  ['pending'], ['not visible'], ['missing', /Missing writer submission receipt/],
+  ['still pending', /Missing writer submission receipt/], ['different run', /Missing writer submission receipt/],
+  ['replaced', /receipt changed/], ['wrong digest', /Missing controller receipt/],
+  ['missing step', /Missing controller receipt/], ['superseded head', /PR changed/],
+]) {
+  test('receipt verification when admission finishes at the deadline: ' + state, async () => {
+    const { f, run } = pendingSync();
+    await f.run();
+    const hidden = ['not visible', 'missing', 'different run'].includes(state) && f.checks.pop();
+    let elapsed = 0, lookups = 0;
+    f.options.wait = async ms => { elapsed += ms; };
+    const get = f.api.actions.getWorkflowRun;
+    f.api.actions.getWorkflowRun = args => {
+      const { data } = get(args);
+      if (!lookups || state === 'still pending') return { data: { ...data, status: 'in_progress', conclusion: null } };
+      return { data };
+    };
+    const list = f.api.actions.listWorkflowRuns;
+    f.api.actions.listWorkflowRuns = args => {
+      assert.equal(++lookups, 1);
+      Object.assign(run, { status: 'completed', conclusion: 'success' });
+      if (state === 'not visible' || state === 'different run') f.checks.push(hidden);
+      if (state === 'different run') run.id++;
+      if (state === 'replaced') f.checks[0].id++;
+      if (state === 'wrong digest') f.receipts.set(run.id, 'wrong');
+      if (state === 'missing step') f.api.actions.listJobsForWorkflowRun = () => ({ data: { jobs: [] } });
+      if (state === 'superseded head') f.pr.head.sha = after;
+      return list(args);
+    };
+    if (error) await assert.rejects(f.route(), error);
+    else assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+    assert.equal(elapsed, 240000);
+    assert.equal(lookups, 1);
+  });
+}
+
+test('an unrelated or ambiguous admission cannot turn missing evidence into a queue notice', async () => {
+  for (const change of [
+    { display_title: 'CI admission PR 22' }, { head_branch: 'another' }, { head_repository: { id: 44 } },
+    { head_sha: head }, { actor: user }, { run_attempt: 2 }, { status: 'unknown' },
+  ]) {
+    const { f, run } = pendingSync();
+    Object.assign(run, change);
+    f.options.onPending = () => assert.fail('unrelated run');
+    await assert.rejects(f.route(), /Missing writer submission receipt/);
+  }
+  const { f, run } = pendingSync();
+  f.runs.push({ ...run, id: run.id + 1 });
+  await assert.rejects(f.route(), /Multiple admission runs/);
+});
+
+test('preflight reports a failed controller separately from a missing receipt', async () => {
+  const { f, run } = pendingSync();
+  Object.assign(run, { status: 'completed', conclusion: 'failure' });
+  await assert.rejects(f.route(), /admission.*failure.*actions\/runs\//i);
+});
+
 test('a missing receipt cannot grant access or keep a native runner waiting indefinitely', async () => {
   const f = writerPR();
   f.sync();
@@ -1286,7 +1373,7 @@ test('a missing receipt cannot grant access or keep a native runner waiting inde
   await assert.rejects(f.run(), /writer.*push a new commit/i);
   assert.equal(elapsed, 120000);
   elapsed = 0;
-  await assert.rejects(f.route(), /writer.*push a new commit/i);
+  await assert.rejects(f.route(), /Missing writer submission receipt/);
   assert.equal(elapsed, 240000);
   f.options.wait = async () => { f.pr.head.sha = head; };
   await assert.rejects(f.route(), /changed/);
