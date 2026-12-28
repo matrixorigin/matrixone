@@ -27,14 +27,14 @@ import (
 // A skewed key list can select almost the entire table. Stop testing it
 // when the scan has returned at least three quarters of the rows tested.
 // The next Prepare starts over. Other scans keep their usual executors.
-func (s *TableScan) AllowLookupFilterRetirement() {
-	if len(s.ctr.runtimeFilterExecutors) != 1 || len(s.ctr.allFilterExecutors) != 1 {
+func (tableScan *TableScan) AllowLookupFilterRetirement() {
+	if len(tableScan.ctr.runtimeFilterExecutors) != 1 || len(tableScan.ctr.allFilterExecutors) != 1 {
 		return
 	}
-	s.ctr.allFilterExecutors[0] = &lookupFilter{
-		ExpressionExecutor: s.ctr.runtimeFilterExecutors[0],
-		scan:               s,
-		before:             s.OpAnalyzer.GetOpStats().OutputRows,
+	tableScan.ctr.allFilterExecutors[0] = &lookupFilter{
+		ExpressionExecutor: tableScan.ctr.runtimeFilterExecutors[0],
+		scan:               tableScan,
+		before:             tableScan.OpAnalyzer.GetOpStats().OutputRows,
 	}
 }
 
