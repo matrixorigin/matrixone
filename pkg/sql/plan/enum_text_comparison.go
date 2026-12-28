@@ -320,10 +320,12 @@ func needsConnectionCollation(expr *Expr, rank uint32) bool {
 }
 
 func enumComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollation, bool) {
+	return resolveComparisonCollation(args, bindCtx, false)
+}
+
+func resolveComparisonCollation(args []*Expr, bindCtx *BindContext, allowImplicit bool) (stringCollation, bool) {
 	selected, found := stringComparisonCollation(args, bindCtx)
-	// Plain string literals have no stored collation. Resolve the session
-	// even when neither operand supplied an explicit collation.
-	if selected.identity != types.EnumCollationLegacy || bindCtx == nil || bindCtx.binder == nil {
+	if (!found && !allowImplicit) || selected.identity != types.EnumCollationLegacy || bindCtx == nil || bindCtx.binder == nil {
 		return selected, found
 	}
 	resolver, ok := bindCtx.binder.(interface{ connectionStringCollation() uint8 })
@@ -848,7 +850,9 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, args []*Expr, bindCtx *
 }
 
 func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
-	selected, found := enumComparisonCollation(args, bindCtx)
+	// Plain text literals inherit the connection collation even if neither
+	// side has stored metadata. Keep pattern matching on its own path.
+	selected, found := resolveComparisonCollation(args, bindCtx, true)
 	if !found || selected.identity == types.EnumCollationLegacy {
 		return args, nil
 	}

@@ -1834,6 +1834,15 @@ func TestLiteralConnectionCollation(t *testing.T) {
 		conn, err := db.Conn(ctx)
 		require.NoError(t, err)
 		defer conn.Close()
+		for name, args := range map[string]string{
+			"regexp_substr":  "'abc','b',1,1,'4'",
+			"regexp_replace": "'abc','b','X',1,1,'4'",
+			"regexp_like":    "'abc','b','4'",
+			"regexp_instr":   "'abc','b',1,1,0,'4'",
+		} {
+			_, err := conn.ExecContext(ctx, "select "+name+"("+args+")")
+			require.ErrorContains(t, err, "Incorrect arguments to "+name)
+		}
 		for _, tc := range []struct {
 			name string
 			want [6]int
