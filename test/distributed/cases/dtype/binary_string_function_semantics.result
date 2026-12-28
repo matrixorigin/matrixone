@@ -402,19 +402,19 @@ char_length(if(?, txt, _binary ''''))
 from domains order by id';
 set @conditional_text = true;
 execute conditional_text_stmt using @conditional_text, @conditional_text;
-➤ id[4,32,0]  ¦  hex(reverse(case when ? then domains.txt else  end))[12,128,0]  ¦  char_length(if(?, domains.txt, ))[-5,64,0]  𝄀
+➤ id[4,32,0]  ¦  hex(reverse(case when ? then txt else  end))[12,128,0]  ¦  char_length(if(?, txt, ))[-5,64,0]  𝄀
 1  ¦  61E4BDA0  ¦  2  𝄀
 2  ¦  null  ¦  null  𝄀
 3  ¦  61E4BDA0  ¦  2
 set @conditional_text = false;
 execute conditional_text_stmt using @conditional_text, @conditional_text;
-➤ id[4,32,0]  ¦  hex(reverse(case when ? then domains.txt else  end))[12,128,0]  ¦  char_length(if(?, domains.txt, ))[-5,64,0]  𝄀
+➤ id[4,32,0]  ¦  hex(reverse(case when ? then txt else  end))[12,128,0]  ¦  char_length(if(?, txt, ))[-5,64,0]  𝄀
 1  ¦    ¦  0  𝄀
 2  ¦    ¦  0  𝄀
 3  ¦    ¦  0
 set @conditional_text = true;
 execute conditional_text_stmt using @conditional_text, @conditional_text;
-➤ id[4,32,0]  ¦  hex(reverse(case when ? then domains.txt else  end))[12,128,0]  ¦  char_length(if(?, domains.txt, ))[-5,64,0]  𝄀
+➤ id[4,32,0]  ¦  hex(reverse(case when ? then txt else  end))[12,128,0]  ¦  char_length(if(?, txt, ))[-5,64,0]  𝄀
 1  ¦  61E4BDA0  ¦  2  𝄀
 2  ¦  null  ¦  null  𝄀
 3  ¦  61E4BDA0  ¦  2
@@ -470,19 +470,19 @@ prepare derived_case_text from
 from (select id, case when ? then txt else _binary '''' end x from domains limit 3) d order by id';
 set @derived_text = true;
 execute derived_case_text using @derived_text;
-➤ id[4,32,0]  ¦  hex(reverse(d.x))[12,128,0]  ¦  char_length(d.x)[-5,64,0]  𝄀
+➤ id[4,32,0]  ¦  hex(reverse(x))[12,128,0]  ¦  char_length(x)[-5,64,0]  𝄀
 1  ¦  61E4BDA0  ¦  2  𝄀
 2  ¦  null  ¦  null  𝄀
 3  ¦  61E4BDA0  ¦  2
 set @derived_text = false;
 execute derived_case_text using @derived_text;
-➤ id[4,32,0]  ¦  hex(reverse(d.x))[12,128,0]  ¦  char_length(d.x)[-5,64,0]  𝄀
+➤ id[4,32,0]  ¦  hex(reverse(x))[12,128,0]  ¦  char_length(x)[-5,64,0]  𝄀
 1  ¦    ¦  0  𝄀
 2  ¦    ¦  0  𝄀
 3  ¦    ¦  0
 set @derived_text = true;
 execute derived_case_text using @derived_text;
-➤ id[4,32,0]  ¦  hex(reverse(d.x))[12,128,0]  ¦  char_length(d.x)[-5,64,0]  𝄀
+➤ id[4,32,0]  ¦  hex(reverse(x))[12,128,0]  ¦  char_length(x)[-5,64,0]  𝄀
 1  ¦  61E4BDA0  ¦  2  𝄀
 2  ¦  null  ¦  null  𝄀
 3  ¦  61E4BDA0  ¦  2
@@ -492,18 +492,18 @@ prepare derived_lpad_text from
 from (select id, case when ? then lpad(txt, 3, ''z'') else _binary '''' end x
 from domains having x is not null) d order by id';
 execute derived_lpad_text using @derived_text;
-➤ id[4,32,0]  ¦  hex(reverse(d.x))[12,24,0]  ¦  char_length(d.x)[-5,64,0]  𝄀
+➤ id[4,32,0]  ¦  hex(reverse(x))[12,24,0]  ¦  char_length(x)[-5,64,0]  𝄀
 1  ¦  61E4BDA07A  ¦  3  𝄀
 3  ¦  61E4BDA07A  ¦  3
 set @derived_text = false;
 execute derived_lpad_text using @derived_text;
-➤ id[4,32,0]  ¦  hex(reverse(d.x))[12,24,0]  ¦  char_length(d.x)[-5,64,0]  𝄀
+➤ id[4,32,0]  ¦  hex(reverse(x))[12,24,0]  ¦  char_length(x)[-5,64,0]  𝄀
 1  ¦    ¦  0  𝄀
 2  ¦    ¦  0  𝄀
 3  ¦    ¦  0
 set @derived_text = true;
 execute derived_lpad_text using @derived_text;
-➤ id[4,32,0]  ¦  hex(reverse(d.x))[12,24,0]  ¦  char_length(d.x)[-5,64,0]  𝄀
+➤ id[4,32,0]  ¦  hex(reverse(x))[12,24,0]  ¦  char_length(x)[-5,64,0]  𝄀
 1  ¦  61E4BDA07A  ¦  3  𝄀
 3  ¦  61E4BDA07A  ¦  3
 deallocate prepare derived_lpad_text;

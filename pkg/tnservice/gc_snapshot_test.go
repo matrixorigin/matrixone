@@ -17,6 +17,7 @@ package tnservice
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"testing"
 
 	sm "github.com/lni/dragonboat/v4/statemachine"
@@ -179,4 +180,61 @@ func TestGCReaderSurvivesMembershipExpiry(t *testing.T) {
 	// The old process can still report its own drain after losing ownership.
 	heartbeat("reader", 1, true)
 	probe(types.TS{}, false)
+}
+
+func TestLegacy42GCReaderBlocksTNReclamation(t *testing.T) {
+	rsm := hakeeper.NewStateMachine(0, 1)
+	var index uint64
+	apply := func(cmd []byte) sm.Result {
+		t.Helper()
+		index++
+		result, err := rsm.Update(sm.Entry{Index: index, Cmd: cmd})
+		require.NoError(t, err)
+		return result
+	}
+	legacy := pb.Legacy42GCReaderUpdate{
+		Action: pb.Legacy42RegisterGCReader,
+		Reader: pb.Legacy42GCReader{
+			CNID: "reader", Generation: "317d2a42-f8f4-4486-b8fd-dbaf07476ee1", QueryAddress: "reader",
+		},
+	}
+	applyLegacy := func() {
+		t.Helper()
+		data, err := legacy.Marshal()
+		require.NoError(t, err)
+		cmd := binary.BigEndian.AppendUint32(nil, uint32(pb.Legacy42UpdateGCReader))
+		require.Equal(t, sm.Result{Value: 1}, apply(append(cmd, data...)))
+	}
+	hb := pb.CNStoreHeartbeat{UUID: "reader", QueryAddress: "reader", ViewMetadataAdmissionGeneration: 1, RegisterGCReader: true}
+	data, err := hb.Marshal()
+	require.NoError(t, err)
+	apply(hakeeper.GetCNStoreHeartbeatCmd(data))
+	lookup := func() snapshotMembership {
+		t.Helper()
+		details, err := rsm.Lookup(&hakeeper.ClusterDetailsQuery{})
+		require.NoError(t, err)
+		data, err := details.(*pb.ClusterDetails).Marshal()
+		require.NoError(t, err)
+		var membership snapshotMembership
+		require.NoError(t, membership.ClusterDetails.Unmarshal(data))
+		require.Len(t, membership.CNStores, 1)
+		require.Empty(t, membership.RetainedGCReaders)
+		return membership
+	}
+	cli := &snapshotClient{t: t}
+	applyLegacy()
+	s := store{hakeeperClient: lookup(), queryClient: cli}
+	got, err := s.minActiveSnapshot(t.Context())
+	require.ErrorContains(t, err, "GC blocked by 1 undrained 4.2-dev CN readers")
+	require.ErrorContains(t, err, "restore the complete pre-upgrade backup")
+	require.Equal(t, types.TS{}, got)
+	require.Zero(t, cli.released)
+
+	legacy.Action = pb.Legacy42DrainGCReader
+	applyLegacy()
+	s.hakeeperClient = lookup()
+	got, err = s.minActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, types.BuildTS(10, 5), got)
+	require.Equal(t, 1, cli.released)
 }

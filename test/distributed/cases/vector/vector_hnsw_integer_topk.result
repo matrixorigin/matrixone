@@ -66,6 +66,42 @@ alter table wide_ip alter reindex ix hnsw force_sync;
 select id from (select id, inner_product(v,cast(concat('[',repeat('255,',2047),'1]') as vecuint8(2048))) as d from wide_ip order by d limit 4) r where d = -133106177;
 ➤ id[-5,64,0]  𝄀
 2
+create table wide_l2(id bigint primary key, v vecuint8(8192));
+insert into wide_l2 values (3,cast(concat('[',repeat('255,',8191),'3]') as vecuint8(8192))), (2,cast(concat('[',repeat('255,',8191),'2]') as vecuint8(8192))), (1,cast(concat('[',repeat('255,',8191),'1]') as vecuint8(8192))), (0,cast(concat('[',repeat('255,',8191),'0]') as vecuint8(8192)));
+create index ix using hnsw on wide_l2(v) op_type 'vector_l2_ops';
+explain select id from wide_l2 order by l2_distance_sq(v,cast(concat('[',repeat('0,',8191),'0]') as vecuint8(8192))) limit 2;
+-- @regex("Vector Index Scan on ix", true)
+➤ TP QUERY PLAN[12,-1,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: #[0,1] INTERNAL  𝄀
+        Limit: 2  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (wide_l2.id = #[1,0])  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on hnsw_integer_topk.wide_l2  𝄀
+                    Filter Cond: (wide_l2.v IS NOT NULL)  𝄀
+                    Runtime Filter Probe: wide_l2.id  𝄀
+              ->  Vector Index Scan on ix [l2_distance_sq]  𝄀
+                    Vector Index: ix, Metric: l2_distance_sq, Candidate Limit: 2
+select id from wide_l2 order by l2_distance_sq(v,cast(concat('[',repeat('0,',8191),'0]') as vecuint8(8192))) limit 2;
+➤ id[-5,64,0]  𝄀
+0  𝄀
+1
+select id from (select id, l2_distance_sq(v,cast(concat('[',repeat('0,',8191),'0]') as vecuint8(8192))) as d from wide_l2 order by d limit 4) r where d = 532619775;
+➤ id[-5,64,0]  𝄀
+0
+alter table wide_l2 alter reindex ix hnsw force_sync;
+select id from (select id, l2_distance_sq(v,cast(concat('[',repeat('0,',8191),'0]') as vecuint8(8192))) as d from wide_l2 order by d limit 4) r where d = 532619779;
+➤ id[-5,64,0]  𝄀
+2
+create table short_l2(id bigint primary key, v vecint8(2));
+insert into short_l2 values (1,'[1,-1]'), (2,'[2,1]');
+create index ix using hnsw on short_l2(v) op_type 'vector_l2_ops';
+select id from (select id, l2_distance(v,cast('[0,0]' as vecint8(2))) as d from short_l2 order by d limit 2) r where d > 1.41421355 and d < 1.41421357;
+➤ id[-5,64,0]  𝄀
+1
 create table cu(id bigint primary key, v vecuint8(2));
 insert into cu values (1,'[254,250]'), (2,'[255,251]');
 create index ix using hnsw on cu(v) op_type 'vector_cosine_ops';
