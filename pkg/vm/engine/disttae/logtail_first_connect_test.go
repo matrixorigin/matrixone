@@ -274,3 +274,114 @@ func TestForcedSubscribeTableStreamLifetime(t *testing.T) {
 		require.NoError(t, <-result, "a replacement stream can finish the same subscription")
 	})
 }
+
+func TestReconnectCompletionHonorsPauseAndBrokenStream(t *testing.T) {
+	t.Run("paused before completion", func(t *testing.T) {
+		tc := &firstConnectTxnClient{}
+		e := &Engine{cli: tc}
+		c := &e.pClient
+		c.subscriber = newLogTailSubscriber()
+		c.pauseC = make(chan bool, 1)
+		c.resumeC = make(chan chan struct{})
+
+		c.pause(true)
+		require.False(t, c.completeReconnect(e))
+		require.Zero(t, tc.resumes)
+		require.False(t, c.subscriber.ready())
+	})
+
+	t.Run("stream broken before completion", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tc := &firstConnectTxnClient{}
+			e := &Engine{cli: tc}
+			c := &e.pClient
+			ctx := c.start(context.Background())
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			c.subscriber = newLogTailSubscriber()
+			c.pauseC = make(chan bool, 1)
+			c.resumeC = make(chan chan struct{})
+
+			stream := newCloseRaceStream()
+			lc, err := service.NewLogtailClient(ctx, stream)
+			require.NoError(t, err)
+			c.subscriber.swapClient(lc)
+
+			recvDone := make(chan struct{})
+			go func() { _, _ = lc.Receive(ctx); close(recvDone) }()
+			stream.recv <- nil
+			<-recvDone
+			require.True(t, lc.IsStreamBroken())
+
+			require.False(t, c.completeReconnect(e))
+			require.Zero(t, tc.resumes)
+			require.False(t, c.subscriber.ready())
+			require.True(t, c.mu.paused, "broken reconnect must pause so recovery retries")
+			require.Len(t, c.pauseC, 1)
+			require.True(t, <-c.pauseC)
+		})
+	})
+
+	t.Run("healthy unpaused completes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tc := &firstConnectTxnClient{}
+			e := &Engine{cli: tc}
+			c := &e.pClient
+			ctx := c.start(context.Background())
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			c.subscriber = newLogTailSubscriber()
+			c.pauseC = make(chan bool, 1)
+			c.resumeC = make(chan chan struct{})
+
+			stream := newCloseRaceStream()
+			lc, err := service.NewLogtailClient(ctx, stream)
+			require.NoError(t, err)
+			c.subscriber.swapClient(lc)
+
+			require.True(t, c.completeReconnect(e))
+			require.Equal(t, 1, tc.resumes)
+			require.True(t, c.subscriber.ready())
+		})
+	})
+
+	t.Run("first connect skips ready on broken stream", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tc := &firstConnectTxnClient{}
+			e := &Engine{cli: tc}
+			c := &e.pClient
+			ctx := c.start(context.Background())
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			c.connector = newConnector(c, e)
+			c.subscriber = newLogTailSubscriber()
+			c.pauseC = make(chan bool, 1)
+			c.resumeC = make(chan chan struct{})
+
+			stream := newCloseRaceStream()
+			lc, err := service.NewLogtailClient(ctx, stream)
+			require.NoError(t, err)
+			c.subscriber.swapClient(lc)
+
+			recvDone := make(chan struct{})
+			go func() { _, _ = lc.Receive(ctx); close(recvDone) }()
+			require.NoError(t, stream.Close(true))
+			<-recvDone
+
+			c.completeFirstConnect(e)
+			require.Zero(t, tc.resumes)
+			require.False(t, c.subscriber.ready())
+			require.True(t, c.mu.paused, "broken first connect must pause so recovery retries immediately")
+			require.Len(t, c.pauseC, 1)
+			require.True(t, <-c.pauseC)
+		})
+	})
+
+	t.Run("setReady preserves nil and zero-value client compatibility", func(t *testing.T) {
+		s := newLogTailSubscriber()
+		s.setReady()
+		require.True(t, s.ready())
+
+		s.setNotReady()
+		s.swapClient(&service.LogtailClient{})
+		s.setReady()
+		require.True(t, s.ready())
+	})
+}
