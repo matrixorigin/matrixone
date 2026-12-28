@@ -2593,6 +2593,10 @@ func TestRoutineRefreshSessionAuthReauthenticatesCandidate(t *testing.T) {
 	require.ErrorContains(t, err, "check password failed")
 	require.False(t, badResp.Success)
 	require.True(t, badResp.AuthenticationFailed)
+	require.False(t, badResp.RequestRejected)
+	reply := &query.Response{RefreshSessionAuthResponse: badResp}
+	reply.WrapError(err)
+	require.True(t, moerr.IsMoErrCode(reply.UnwrapError(), moerr.ErrInternal))
 	require.Same(t, refreshed, routine.getSession())
 	require.Equal(t, user, protocol.GetUserName())
 	require.Equal(t, newSalt, protocol.GetSalt())
@@ -3239,8 +3243,11 @@ func TestRoutineRefreshSessionAuthPreAuthTransientNotAuthFailed(t *testing.T) {
 			require.False(t, resp.AuthenticationFailed,
 				"pre-auth transient error must not set AuthenticationFailed=true")
 			require.False(t, resp.RequestRejected)
-			code, _, _ := RewriteError(err, user)
-			require.Equal(t, tc.wantCode, code)
+			reply := &query.Response{RefreshSessionAuthResponse: resp}
+			reply.WrapError(err)
+			got := reply.UnwrapError()
+			require.Error(t, got)
+			require.Equal(t, tc.wantCode, got.(*moerr.Error).ErrorCode())
 		})
 	}
 }

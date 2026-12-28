@@ -1199,6 +1199,13 @@ func TestRewriteError(t *testing.T) {
 			want2: "Unknown database yyy",
 		},
 		{
+			name:  "wrapped warning is not a client error code",
+			args:  args{err: fmt.Errorf("login: %w", moerr.NewWarn(context.Background(), "notice"))},
+			want:  moerr.ER_INTERNAL_ERROR,
+			want1: "HY000",
+			want2: "login: warning: notice",
+		},
+		{
 			name: "wrapped stream closed retains 20503",
 			args: args{
 				err:      fmt.Errorf("barrier failed: %w", moerr.NewStreamClosedNoCtx()),

@@ -196,7 +196,7 @@ func classifyBackendHandshake(bs []byte) backendHandshakeInfo {
 
 // classifyBackendHandshakeWithCap validates a complete framed MySQL handshake
 // response packet (4-byte header + payload) according to the client's
-// negotiated capability flags (supporting both MySQL 4.1 and 3.20 OK layouts).
+// negotiated capability flags (both MySQL 4.1 and 3.20 OK and ERR layouts).
 func classifyBackendHandshakeWithCap(bs []byte, capability uint32) backendHandshakeInfo {
 	if len(bs) < 5 {
 		return backendHandshakeInfo{class: backendHandshakeProtocolError}
@@ -220,7 +220,17 @@ func classifyBackendHandshakeWithCap(bs []byte, capability uint32) backendHandsh
 		}
 		errCode := binary.LittleEndian.Uint16(payload[1:3])
 		var sqlState, message string
-		if len(payload) >= 9 && payload[3] == '#' {
+		// Only a complete negotiated ERR may trigger a retry. In 3.20
+		// everything after the code is message text, even a leading '#'.
+		if capability&frontend.CLIENT_PROTOCOL_41 != 0 {
+			if len(payload) < 9 || payload[3] != '#' {
+				return backendHandshakeInfo{class: backendHandshakeProtocolError}
+			}
+			for _, c := range payload[4:9] {
+				if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z') {
+					return backendHandshakeInfo{class: backendHandshakeProtocolError}
+				}
+			}
 			sqlState = string(payload[4:9])
 			message = string(payload[9:])
 		} else if len(payload) > 3 {

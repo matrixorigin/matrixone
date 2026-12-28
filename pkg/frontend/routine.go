@@ -1157,9 +1157,16 @@ func (rt *Routine) refreshSessionAuthWithContext(
 	// initializes system variables exactly as a fresh login does.
 	protocol.SetSalt(append([]byte(nil), req.Salt...))
 	if err := protocol.authenticateUser(operationCtx, change.authResponse); err != nil {
+		preAuth := isAuthenticationPreAuthUnavailable(err)
 		resp.AuthenticationFailed = isAuthenticationRejected(err) ||
-			(!isAuthenticationPreAuthUnavailable(err) && needConvertedToAccessDeniedError(strings.ToLower(err.Error())))
+			(!preAuth && needConvertedToAccessDeniedError(strings.ToLower(err.Error())))
 		resp.RequestRejected = isAuthenticationRequestRejected(err)
+		// The RPC encoder preserves only direct *moerr.Error values. Consume
+		// the pre-auth marker here, after classifying the rejection flags.
+		var failure *moerr.Error
+		if preAuth && errors.As(err, &failure) && failure.IsRealError() {
+			return failure
+		}
 		return err
 	}
 	authString := append([]byte(nil), protocol.GetAuthString()...)

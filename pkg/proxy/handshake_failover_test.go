@@ -230,11 +230,20 @@ func TestClassifyBackendHandshake(t *testing.T) {
 			wantMessage:  "busy",
 		},
 		{
-			name:        "legacy test makeErrPacket(8) code 0 is rejected",
-			packet:      makeErrPacket(8),
-			wantClass:   backendHandshakeRejected,
-			wantErrCode: 0,
-			wantMessage: "\x00\x00\x00\x00\x00",
+			name:         "unknown code zero is not retryable",
+			packet:       makeMySQL41ErrPacket(2, 0, "HY000", ""),
+			wantClass:    backendHandshakeRejected,
+			wantSQLState: "HY000",
+		},
+		{
+			name:      "4.1 ERR without SQLSTATE marker",
+			packet:    makeMySQL41ErrPacket(2, moerr.ErrStreamClosed, "", "HY000 message"),
+			wantClass: backendHandshakeProtocolError,
+		},
+		{
+			name:      "4.1 ERR with invalid SQLSTATE",
+			packet:    makeMySQL41ErrPacket(2, moerr.ErrStreamClosed, "HY0!0", ""),
+			wantClass: backendHandshakeProtocolError,
 		},
 		{
 			name:      "empty packet",
@@ -282,6 +291,17 @@ func TestClassifyBackendHandshake(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("MySQL 3.20 ERR has no SQLSTATE field", func(t *testing.T) {
+		for _, msg := range []string{"", "#HY000 legacy message"} {
+			packet := makeMySQL41ErrPacket(2, moerr.ErrStreamClosed, "", msg)
+			info := classifyBackendHandshakeWithCap(packet, 0)
+			require.Equal(t, backendHandshakeUnavailable, info.class)
+			require.Empty(t, info.sqlState)
+			require.Equal(t, msg, info.message)
+			require.Equal(t, packet[4:], info.payload)
+		}
+	})
 
 	t.Run("MySQL 3.20 OK layouts match negotiated capabilities", func(t *testing.T) {
 		// MySQL 3.20 without CLIENT_PROTOCOL_41 or CLIENT_TRANSACTIONS: min 3 bytes.
@@ -393,6 +413,7 @@ func startHandshakeTestProxy(
 	clock *fakeClock,
 	failThreshold int,
 	tlsCfg *tlsConfig,
+	plugins ...Plugin,
 ) (*Server, string) {
 	t.Helper()
 	dir, err := os.MkdirTemp(os.TempDir(), "mo-px-")
@@ -426,6 +447,9 @@ func startHandshakeTestProxy(
 		withCNHealthCooldown(5*time.Second, 30*time.Second),
 		withCNHealthProbeWindow(30*time.Second),
 	)
+	if len(plugins) != 0 {
+		s.handler.router = newPluginRouter("", ru, plugins[0])
+	}
 	s.handler.moCluster.ForceRefresh(true)
 	require.NoError(t, s.Start())
 	return s, listenPath
@@ -768,6 +792,18 @@ func TestHandlerHandshakeFailoverAndSingleTerminalResponse(t *testing.T) {
 			},
 		},
 		{
+			name: "20503 without SQLSTATE",
+			resp: func() []byte {
+				return makeMySQL41ErrPacket(2, moerr.ErrStreamClosed, "", "")
+			},
+		},
+		{
+			name: "20503 with truncated SQLSTATE",
+			resp: func() []byte {
+				return makeMySQL41ErrPacket(2, moerr.ErrStreamClosed, "", "#HY00")
+			},
+		},
+		{
 			name: "short OK packet",
 			resp: func() []byte {
 				return makeOKPacket(5)
@@ -795,10 +831,12 @@ func TestHandlerHandshakeFailoverAndSingleTerminalResponse(t *testing.T) {
 			out := runRawWireHandshake(t, sock, "t1:user1", false)
 			require.Equal(t, byte(2), out.seq)
 			require.Equal(t, byte(0xFF), out.payload[0])
+			require.EqualValues(t, moerr.ER_INTERNAL_ERROR, binary.LittleEndian.Uint16(out.payload[1:3]))
 			require.True(t, out.eofNext, "protocol error must emit single ERR then EOF")
 			require.EqualValues(t, 1, cnA.calls.Load())
 			require.EqualValues(t, 0, cnB.calls.Load(), "protocol error / AuthSwitchRequest must never replay")
 			require.Equal(t, 1, ru.health.unhealthyCount(), "protocol error must never mark CN healthy")
+			require.Equal(t, 1, ru.health.breakers["cn-a"].consecutiveFailures, "protocol error must not retrip breaker")
 			require.False(t, ru.health.breakers["cn-a"].probeInFlight, "protocol error must release probe slot")
 		})
 	}
@@ -917,6 +955,32 @@ func (c *stubRemoteAddrConn) SetReadDeadline(time.Time) error { return nil }
 func (c *stubRemoteAddrConn) Close() error                    { return nil }
 
 func TestMigrationHandshakeErrorsDoNotMigrateAndPreserveSource(t *testing.T) {
+	t.Run("truncated ERR from alternate router stops login and transfer", func(t *testing.T) {
+		for _, source := range []string{"", "src:6001"} {
+			cc, cleanup := createNewClientConn(t)
+			defer cleanup()
+			client := cc.(*clientConn)
+			qc := &recordingMigrationQueryClient{}
+			client.queryClient = qc
+			dst := &shortHandshakeServerConn{mockServerConn: newMockServerConn(nil)}
+			client.router = &sequenceTransferRouter{
+				targets: []*CNServer{{uuid: "cn-dst", addr: "dst:6001"}},
+				results: map[string]struct {
+					sc   ServerConn
+					resp []byte
+					err  error
+				}{
+					"dst:6001": {sc: dst, resp: makeMySQL41ErrPacket(2, moerr.ErrStreamClosed, "", "#HY")},
+				},
+			}
+			got, err := client.connectToBackend(source)
+			require.ErrorContains(t, err, "response from cn server is not correct")
+			require.Nil(t, got)
+			require.Equal(t, 1, dst.closeCount)
+			require.Zero(t, qc.calls.Load())
+		}
+	})
+
 	t.Run("destination returning 1045 aborts without calling migrate RPC", func(t *testing.T) {
 		cc, cleanup := createNewClientConn(t)
 		defer cleanup()
@@ -1022,6 +1086,40 @@ func (r *failingRouteAfterFirstRouter) SelectByConnID(uint32) (*CNServer, error)
 func (r *failingRouteAfterFirstRouter) AllServers(string) ([]*CNServer, error)   { return nil, nil }
 func (r *failingRouteAfterFirstRouter) Connect(_ *CNServer, _ *frontend.Packet, _ *tunnel) (ServerConn, []byte, error) {
 	return nil, nil, r.firstErr
+}
+
+func TestPluginRejectionTerminalPacket(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		transientAttempts int32
+	}{{"direct", 0}, {"after failover", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(leaktest.AfterTest(t))
+			hc := &mockHAKeeperClient{}
+			cn := startFakeHandshakeCN(t, "transient", func() []byte {
+				return makeMySQL41ErrPacket(2, moerr.ErrStreamClosed, "HY000", "rpc stream closed")
+			})
+			registerTestCN(hc, "cn-a", cn.addr)
+			const message = "IP not in whitelist"
+			var calls atomic.Int32
+			p := &mockPlugin{mockRecommendCNFn: func(context.Context, clientInfo) (*plugin.Recommendation, error) {
+				if calls.Add(1) <= tc.transientAttempts {
+					return &plugin.Recommendation{Action: plugin.Bypass}, nil
+				}
+				return &plugin.Recommendation{Action: plugin.Reject, Message: message}, nil
+			}}
+			_, sock := startHandshakeTestProxy(t, hc, newFakeClock(), 2, nil, p)
+			out := runRawWireHandshake(t, sock, "t1:user1", false)
+			require.EqualValues(t, tc.transientAttempts, cn.calls.Load())
+			require.Equal(t, tc.transientAttempts+1, calls.Load())
+			require.Equal(t, byte(2), out.seq)
+			require.True(t, out.eofNext)
+			require.Equal(t, byte(0xff), out.payload[0])
+			require.EqualValues(t, moerr.ER_INTERNAL_ERROR, binary.LittleEndian.Uint16(out.payload[1:3]))
+			require.Equal(t, "#HY000", string(out.payload[3:9]))
+			require.Contains(t, string(out.payload[9:]), message)
+		})
+	}
 }
 
 func TestConnectToBackendMixedFailoverOutcomes(t *testing.T) {

@@ -1261,8 +1261,10 @@ func RewriteError(err error, username string) (uint16, string, string) {
 		sqlState = failed.SqlStates[0]
 	} else {
 		//Reference To : https://github.com/matrixorigin/matrixone/pull/12396/files#r1374443578
-		var errImpl *moerr.Error
-		if errors.As(err, &errImpl) {
+		// Keep direct mappings, but never promote a wrapped control,
+		// information or warning code (e.g. a proxy plugin rejection).
+		errImpl, direct := err.(*moerr.Error)
+		if direct || (errors.As(err, &errImpl) && errImpl.IsRealError()) {
 			if errImpl.MySQLCode() != moerr.ER_UNKNOWN_ERROR {
 				errorCode = errImpl.MySQLCode()
 			} else {
