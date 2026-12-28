@@ -108,21 +108,27 @@ func (cc *CatalogCache) GetTableWithSchema(ctx context.Context, item *TableItem)
 	return true, nil
 }
 
-// GetTableByIDWithSchema returns a copy of the version of a table that is
-// visible at ts, with its definition, or nil.
-func (cc *CatalogCache) GetTableByIDWithSchema(ctx context.Context, accountID uint32, tableID uint64, ts timestamp.Timestamp) (*TableItem, error) {
+// FindTableByID returns the version of a table that is visible at ts, or nil. The
+// result is read-only and does not include the definition: ReadTable adds it.
+func (cc *CatalogCache) FindTableByID(accountID uint32, tableID uint64, ts timestamp.Timestamp) *TableItem {
 	found := cc.GetTableByIdAndTime(accountID, 0, tableID, ts)
-	if found != nil && cc.residency != nil && atomic.LoadUint32(&found.columnPending) != 0 {
-		// Wait until the columns are published, as GetTable does.
-		cc.tableChange.RLock()
-		found = cc.GetTableByIdAndTime(accountID, 0, tableID, ts)
-		cc.tableChange.RUnlock()
+	if found == nil || cc.residency == nil || atomic.LoadUint32(&found.columnPending) == 0 {
+		return found
 	}
-	if found == nil {
-		return nil, nil
+	// The columns are not published yet. Select again and copy under the
+	// publication guard, as GetTable does.
+	cc.tableChange.RLock()
+	defer cc.tableChange.RUnlock()
+	if found = cc.GetTableByIdAndTime(accountID, 0, tableID, ts); found == nil {
+		return nil
 	}
-	item := &TableItem{AccountId: accountID, DatabaseId: found.DatabaseId, Name: found.Name, Ts: ts}
-	copyTableItem(item, found)
+	return copyTable(found, ts)
+}
+
+// ReadTable returns a copy of a version found by FindTableByID, with its
+// definition.
+func (cc *CatalogCache) ReadTable(ctx context.Context, found *TableItem, ts timestamp.Timestamp) (*TableItem, error) {
+	item := copyTable(found, ts)
 	if item.ref != nil {
 		s, err := cc.residency.resolve(ctx, item.ref)
 		if err != nil {
@@ -131,6 +137,12 @@ func (cc *CatalogCache) GetTableByIDWithSchema(ctx context.Context, accountID ui
 		item.schema, item.ref = s, nil
 	}
 	return item, nil
+}
+
+func copyTable(src *TableItem, ts timestamp.Timestamp) *TableItem {
+	item := &TableItem{AccountId: src.AccountId, DatabaseId: src.DatabaseId, Name: src.Name, Ts: ts}
+	copyTableItem(item, src)
+	return item
 }
 
 // Select the version under the publication guard, not across the decode.

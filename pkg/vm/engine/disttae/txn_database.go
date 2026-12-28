@@ -92,9 +92,10 @@ func (db *txnDatabase) relation(ctx context.Context, name string, proc any) (eng
 	return db.openRelation(ctx, name, proc, nil)
 }
 
-// openRelation opens a table. If the caller has already found it in the catalog
-// at the snapshot of the transaction, it passes the item.
-func (db *txnDatabase) openRelation(ctx context.Context, name string, proc any, item *cache.TableItem) (engine.Relation, error) {
+// openRelation opens a table. A caller that has already found the table in the
+// catalog, at the snapshot of the transaction, passes read, which returns it with
+// its definition. It is called only if the transaction has not opened the table.
+func (db *txnDatabase) openRelation(ctx context.Context, name string, proc any, read func() (*cache.TableItem, error)) (engine.Relation, error) {
 	txn := db.getTxn()
 	if _, err := txnIsValid(txn.op); err != nil {
 		return nil, err
@@ -136,10 +137,12 @@ func (db *txnDatabase) openRelation(ctx context.Context, name string, proc any, 
 		return rel, nil
 	}
 
-	if item == nil || item.DatabaseId != db.databaseId {
-		if item, err = db.getTableItem(ctx, accountId, name, txn.engine); err != nil {
-			return nil, err
-		}
+	if read == nil {
+		read = func() (*cache.TableItem, error) { return db.getTableItem(ctx, accountId, name, txn.engine) }
+	}
+	item, err := read()
+	if err != nil {
+		return nil, err
 	}
 	if item == nil {
 		return nil, nil
