@@ -16,11 +16,9 @@ package disttae
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/stretchr/testify/require"
@@ -194,15 +192,9 @@ func TestCheckpointSubscriptionTerminalPaths(t *testing.T) {
 				f.client.SetSubscribeState(10, 100, Unsubscribing)
 				expected = Unsubscribing
 			case "cleared":
-				f.client.subscriber = &logTailSubscriber{}
-				f.client.subscriber.mu.cond = sync.NewCond(&f.client.subscriber.mu)
-				f.client.subscriber.setReady()
-				f.client.subscriber.sendSubscribe = func(_ context.Context, id api.TableID) error {
-					require.Equal(t, api.TableID{DbId: 10, TbId: 100}, id)
-					return nil
-				}
+				// The outer subscription loop rejoins outside the checkpoint gate.
 				f.client.subscribed.clearTable(10, 100)
-				expected = Subscribing
+				expected = Unsubscribed
 			case "database-mismatch":
 				f.client.SetSubscribeState(11, 100, SubRspReceived)
 			}
@@ -298,4 +290,38 @@ func TestCheckpointSubscriptionReplayCapacity(t *testing.T) {
 	f.client.eng.Unlock()
 	require.False(t, pinned)
 	require.True(t, f.client.subscribed.isSubscribed(10, 101))
+}
+
+func TestCanceledReplayBeforeAdmissionOnlyMarksObservedAttempt(t *testing.T) {
+	const dbID, tableID = uint64(10), uint64(100)
+	for _, tc := range []struct {
+		name    string
+		replace bool
+		state   SubscribeState
+	}{
+		{"original response", false, SubRspReceived},
+		{"new request", true, Subscribing},
+		{"new response", true, SubRspReceived},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c PushClient
+			c.subscribed.m = make(map[uint64]*subEntry)
+			c.SetSubscribeState(dbID, tableID, SubRspReceived)
+			state, attempt, err := c.toSubIfUnsubscribedAttempt(t.Context(), dbID, tableID)
+			require.NoError(t, err)
+			require.Equal(t, SubRspReceived, state)
+
+			// Reconnect between observing the response and joining the replay queue.
+			if tc.replace {
+				c.SetSubscribeState(dbID, tableID, tc.state)
+			}
+			c.checkpointReplay = make(chan struct{}, 1)
+			c.checkpointReplay <- struct{}{}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err = c.replayObservedCheckpoint(ctx, 0, tableID, "t", dbID, "db", attempt)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, !tc.replace, c.subscribed.m[tableID].retrySubscribe)
+		})
+	}
 }

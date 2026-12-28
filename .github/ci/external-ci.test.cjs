@@ -70,7 +70,8 @@ function fixture() {
     actions: {
       listWorkflowRuns: ({ workflow_id, event, head_sha }) => {
         assert.equal(event, 'pull_request_target');
-        if (workflow_id === 'entrypoint.yaml') return { data: { total_count: 0, workflow_runs: [] } };
+        if (workflow_id === 'entrypoint.yaml' || workflow_id === 'external-ci-admission.yml')
+          return { data: { total_count: 0, workflow_runs: [] } };
         assert.equal(workflow_id, 'approved-pr-ci.yml');
         const runs = signals.filter(s => s.head_sha === head_sha).map(s => ({
           event, head_sha, id: s.id - 11, run_attempt: 1, status: s.status,
@@ -132,12 +133,6 @@ function writerPR({ action = 'opened', internal = false, owner = user, author = 
     ...(action === 'synchronize' ? { before: '1'.repeat(40), after: head } : {}) };
   f.options.env.GITHUB_ACTOR_ID = String(sender.id);
   f.options.wait = async () => assert.fail('unexpected receipt wait');
-  const get = f.api.actions.getWorkflowRun;
-  f.api.actions.getWorkflowRun = args => {
-    const { data } = get(args);
-    data.event = 'pull_request_target';
-    return { data };
-  };
   return { ...f, route: () => admit(f.options) };
 }
 
@@ -146,11 +141,6 @@ for (const internal of [true, false]) {
     test('writer ' + action + (internal ? ' on a base branch' : ' from a personal fork') + ' uses native CI', async () => {
       const f = writerPR({ internal, action });
       assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
-      await f.run();
-      const grant = JSON.parse(f.checks[0].output.summary);
-      assert.equal(grant.route, 'writer');
-      assert.equal(grant.head, head);
-      assert.equal(grant.user, user.id);
       f.options.env.GITHUB_RUN_ATTEMPT = '2';
       assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
       f.access.permission = 'read';
@@ -169,14 +159,27 @@ for (const [name, change] of Object.entries({
   const f = writerPR(change);
   f.pr.labels = [{ name: 'safe-to-test' }];
   assert.equal(await f.route(), '');
-  await f.run();
   assert.equal(f.checks.length, 0);
 });
 
-test('a static receipt check requires the exact successful proof step', async () => {
+test('a read-only collaborator cannot authorize their own fork on the control runner', async () => {
+  const f = writerPR({ action: 'synchronize' });
+  f.context.payload.pull_request.author_association = 'COLLABORATOR';
+  f.access.permission = 'read';
+  assert.equal(await f.route(), '');
+  assert.equal(f.checks.length, 0);
+  assert.equal(f.receipts.size, 0);
+});
+
+test('admission confirms the receipt on the deciding runner', () => {
   const workflow = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  assert.deepEqual(workflow.split('\njobs:\n')[1].match(/^  [\w-]+:$/gm), ['  decide:']);
   assert.match(workflow, /^    name: Admission receipt$/m);
-  assert.match(workflow, /^      - name: Confirm \$\{\{ needs\.decide\.outputs\.receipt \}\}$/m);
+  assert.match(workflow, /^      - name: Confirm \$\{\{ steps\.admit\.outputs\.receipt \|\| 'admission' \}\}$/m);
+  assert.match(workflow, /^        if: steps\.admit\.outputs\.receipt != ''$/m);
+});
+
+test('a static receipt check requires the exact successful proof step', async () => {
   for (const change of [
     job => { job.name = 'decide'; },
     job => { job.conclusion = 'skipped'; },
@@ -204,13 +207,14 @@ test('a comment cannot start a second pipeline for the writer’s own revision',
 });
 
 function forkUpdate(f, change = {}) {
+  const ref = f.pr.head.sha;
   const list = f.api.actions.listWorkflowRuns;
   f.api.actions.listWorkflowRuns = args => {
     const { data } = list(args);
-    if (args.workflow_id === 'entrypoint.yaml' && args.head_sha === head) {
+    if (args.workflow_id === 'entrypoint.yaml' && args.head_sha === ref) {
       data.workflow_runs.push({ id: 80, event: 'pull_request_target', path: '.github/workflows/entrypoint.yaml',
         repository: f.pr.base.repo, head_repository: f.pr.head.repo, head_branch: f.pr.head.ref,
-        head_sha: head, display_title: 'PR #2 synchronize · reviewed change', actor: contributor,
+        head_sha: ref, display_title: 'PR #2 synchronize · reviewed change', actor: contributor,
         status: 'completed', run_attempt: 1, ...change });
       data.total_count++;
     }
@@ -231,12 +235,11 @@ test('a helper push to a writer fork requires the ordinary external approval for
   await f.run();
   assert.equal(await f.label(), 'external:' + head);
   assert.equal(await admit(submission), '');
-  assert.equal(await f.label(90, { action: 'ready_for_review', sender: user }), '');
+  assert.equal(await f.label(90, { action: 'ready_for_review', sender: user }), 'writer:' + head);
   f.sync();
   await f.run();
-  assert.equal(await admit(f.options), 'external:' + after);
-  f.comment.lastEditedAt = created;
-  await assert.rejects(admit(f.options), /unedited/);
+  assert.equal(f.checks.length, 1);
+  assert.equal(await admit(f.options), 'writer:' + after);
 });
 
 function renew(f, command, time) {
@@ -250,94 +253,6 @@ function renew(f, command, time) {
   f.api.actions.getWorkflowRun = args => args.run_id === runId ?
     { data: { ...get(args).data, actor: user, event: 'issue_comment' } } : get(args);
 }
-
-for (const expiry of ['before', 'during', 'after']) {
-  test('helper approval expiring ' + expiry + ' a merge requires a new command for the merged SHA', async () => {
-    const f = fixture();
-    const command = structuredClone(f.context);
-    f.pr.user = f.pr.head.repo.owner = user;
-    forkUpdate(f);
-    await f.run();
-    const tomorrow = new Date(Date.parse(created) + 86400000).toISOString();
-    let now = f.options.now();
-    f.options.now = () => now;
-    const expire = () => { now = Date.parse(tomorrow) + 1000; };
-    f.sync();
-    if (expiry === 'before') expire();
-    if (expiry === 'during') f.options.proof = () => { expire(); return 'merge'; };
-    await f.run();
-    const merged = JSON.parse(f.checks.at(-1).output.summary);
-    assert.equal(merged.issued, Date.parse(created));
-    assert.equal(merged.historyOnly, expiry !== 'after');
-    if (expiry === 'after') {
-      assert.equal(await admit(f.options), 'external:' + after);
-      expire();
-      await assert.rejects(admit(f.options), /expired/);
-    } else {
-      assert.equal(await admit(f.options), '');
-      assert.equal(await f.label(90, { action: 'reopened', sender: user }), '');
-    }
-
-    renew(f, command, tomorrow);
-    const receipt = f.receipts.get(32);
-    f.receipts.delete(32);
-    await assert.rejects(f.run(), /receipt/);
-    assert.equal(f.signals.length, 1);
-    f.receipts.set(32, receipt);
-    await f.run();
-    assert.equal(await f.label(91), 'external:' + after);
-    const renewed = JSON.parse(f.checks.at(-1).output.summary);
-    assert.equal(renewed.issued, Date.parse(tomorrow));
-    assert.equal(renewed.depth, 0);
-    assert.equal(renewed.original, after);
-  });
-}
-
-test('helper merges beyond eight can prove the source but cannot extend the approval', async () => {
-  const f = fixture();
-  const command = structuredClone(f.context);
-  f.pr.user = f.pr.head.repo.owner = user;
-  forkUpdate(f);
-  await f.run();
-  for (let i = 0; i < 8; i++) {
-    f.sync(String(i).repeat(40));
-    await f.run();
-  }
-  assert.equal(await admit(f.options), 'external:' + f.pr.head.sha);
-  for (const next of [after, 'd'.repeat(40)]) {
-    f.sync(next);
-    await f.run();
-    assert.equal(await admit(f.options), '');
-    assert.equal(JSON.parse(f.checks.at(-1).output.summary).historyOnly, true);
-  }
-  assert.equal(f.signals.length, 1);
-  renew(f, command, new Date(f.options.now()).toISOString());
-  await f.run();
-  assert.equal(await f.label(91), 'external:' + f.pr.head.sha);
-  f.sync('e'.repeat(40));
-  await f.run();
-  assert.equal(JSON.parse(f.checks.at(-1).output.summary).depth, 1);
-  assert.equal(await admit(f.options), 'external:' + f.pr.head.sha);
-});
-
-test('expired helper provenance still requires every receipt, signature and clean merge', async () => {
-  for (const invalidate of [
-    f => f.receipts.clear(),
-    f => { f.comment.lastEditedAt = created; },
-    f => { f.api.repos.getCommit = () => ({ data: { sha: after, author: contributor, commit: {} } }); },
-    f => { f.options.proof = () => 'rebase'; },
-  ]) {
-    const f = fixture();
-    f.pr.user = f.pr.head.repo.owner = user;
-    forkUpdate(f);
-    await f.run();
-    f.sync();
-    f.options.now = () => Date.parse(created) + 86400000;
-    invalidate(f);
-    await assert.rejects(f.run());
-    assert.equal(f.checks.length, 1);
-  }
-});
 
 test('an automatic writer revision or unrelated run cannot enable a second route', async () => {
   for (const change of [
@@ -359,6 +274,33 @@ test('an automatic writer revision or unrelated run cannot enable a second route
   forkUpdate(f, { id: 81, actor: user, display_title: 'PR #2 opened · title' });
   await assert.rejects(f.run(), /writer|external fork/);
   assert.equal(f.signals.length, 0);
+});
+
+for (const action of ['ready_for_review', 'reopened']) {
+  test('approval of a helper push is rejected while ' + action + ' CI is active', async () => {
+    const f = fixture();
+    f.pr.user = f.pr.head.repo.owner = user;
+    forkUpdate(f);
+    const run = { id: 81, actor: user, display_title: 'PR #2 ' + action + ' · title' };
+    forkUpdate(f, run);
+    for (const status of ['queued', 'in_progress']) {
+      run.status = status;
+      await assert.rejects(f.run(), /automatic CI/);
+      assert.equal(f.signals.length, 0);
+      assert.equal(f.checks.length, 0);
+    }
+    run.status = 'completed';
+    run.conclusion = 'cancelled';
+    await f.run();
+    assert.equal(await f.label(), 'external:' + head);
+  });
+}
+
+test('an outside fork can still be approved while its ready event is queued', async () => {
+  const f = fixture();
+  forkUpdate(f, { display_title: 'PR #2 ready_for_review · title', status: 'queued', actor: user });
+  await f.run();
+  assert.equal(await f.label(), 'external:' + head);
 });
 
 test('an external submission with no original workflow can start ALL CI on the selected repository', async () => {
@@ -601,7 +543,7 @@ test('a head change or revoked command while the app is delivering cannot mint a
 test('new commits on main do not invalidate the tested head, but a rewritten base or a push does', async () => {
   for (const outside of [true, false]) {
     const f = outside ? fixture() : writerPR();
-    await f.run();
+    if (outside) await f.run();
     const event = { pull_request: structuredClone(f.pr) };
     const decision = () => outside ? f.label(90, event) : f.route();
     const admitted = await decision();
@@ -631,9 +573,7 @@ function allowAdvance(f, from, to) {
 for (const action of ['ready_for_review', 'reopened']) {
   test(action + ' reuses a writer submission only across a proven main advance', async () => {
     const f = writerPR();
-    await f.run();
     f.pr.base.sha = after;
-    f.context.payload.pull_request = structuredClone(f.pr);
     f.context.payload.action = action;
     await assert.rejects(f.route(), /base changed/);
     allowAdvance(f, base, after);
@@ -688,290 +628,137 @@ test('routing fails closed for missing input, wrong repository, stale PR or unav
   await assert.rejects(f.run(), /actor/);
 });
 
+
+const updater = { id: 51, login: 'updater', type: 'User' };
+
+for (const sender of [updater, bot]) {
+  test(sender.login + ' can update a writer fork without any admission history', async () => {
+    const f = writerPR({ action: 'synchronize', sender });
+    const access = { user: updater, permission: 'maintain' };
+    const get = f.api.repos.getCollaboratorPermissionLevel;
+    f.api.repos.getCollaboratorPermissionLevel = args => args.username === updater.login ? { data: access } : get(args);
+    f.api.checks.listForRef = f.api.actions.listWorkflowRuns = f.api.actions.getWorkflowRun =
+      () => assert.fail('writer CI must not depend on prior jobs or receipts');
+    f.options.proof = () => assert.fail('unexpected external proof');
+    assert.equal(await f.route(), 'writer:' + head);
+    if (sender === bot) {
+      await f.run();
+      assert.equal(f.checks.length, 0);
+    }
+    f.options.env.GITHUB_RUN_ATTEMPT = '2';
+    assert.equal(await f.route(), 'writer:' + head);
+    if (sender === updater) {
+      access.permission = 'read';
+      assert.equal(await f.route(), '');
+      access.permission = 'write';
+    }
+    f.access.permission = 'read';
+    if (sender === bot) {
+      f.api.checks.listForRef = () => ({ data: { total_count: 0, check_runs: [] } });
+      f.api.repos.getCommit = ({ ref }) => ({ data: { sha: ref, author: user } });
+    }
+    assert.equal(await f.route(), '');
+  });
+}
+
 for (const action of ['reopened', 'ready_for_review']) {
-  test(action + ' waits for the current submission and its completed receipt', async () => {
-    const f = writerPR({ action: 'synchronize' });
-    const submission = structuredClone(f.context.payload);
-    f.context.payload.action = action;
-    const get = f.api.actions.getWorkflowRun;
-    let polls = 0;
-    f.options.wait = async ms => {
-      assert.equal(ms, 10000);
-      if (++polls === 1) await controller({ ...f.options, context: { ...f.context, payload: submission } });
-    };
-    f.api.actions.getWorkflowRun = args => polls === 1 ?
-      { data: { ...get(args).data, status: 'in_progress', conclusion: null } } : get(args);
-    assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
-    assert.equal(polls, 2);
-    assert.equal(f.checks.length, 1);
-    f.receipts.clear();
-    await assert.rejects(f.route(), /receipt/);
-  });
-
-  test(action + ' cannot acquire trust from the event or a stale submission', async () => {
-    const f = writerPR({ action });
-    let elapsed = 0;
-    f.options.wait = async ms => { elapsed += ms; };
-    await assert.rejects(f.route(), /writer.*push a new commit/i);
-    assert.equal(elapsed, 240000);
-    f.options.wait = async () => { f.pr.base.sha = after; };
-    await assert.rejects(f.route(), /changed/);
-    const g = writerPR();
-    await g.run();
-    g.context.payload.action = action;
-    const get = g.api.actions.getWorkflowRun;
-    g.api.actions.getWorkflowRun = args => ({ data: { ...get(args).data, status: 'queued', conclusion: null } });
-    g.options.wait = async () => {
-      g.access.permission = 'read';
-      g.api.actions.getWorkflowRun = get;
-    };
-    await assert.rejects(g.route(), /write access/);
+  test(action + ' requires a current writer and a trusted source', async () => {
+    assert.equal(await writerPR({ action }).route(), 'writer:' + head);
+    for (const change of [{ sender: contributor }, { owner: contributor }, { sender: bot }])
+      assert.equal(await writerPR({ action, ...change }).route(), '');
   });
 }
 
-function existingWriter(depth = 1, options) {
-  const f = writerPR(options);
-  const common = { event: 'pull_request_target', status: 'completed', run_attempt: 1,
-    head_sha: head, head_branch: f.pr.head.ref, head_repository: f.pr.head.repo,
-    repository: f.pr.base.repo, actor: user, created_at: created };
-  const submission = { ...common, id: 11, path: '.github/workflows/external-ci-admission.yml',
-    display_title: 'CI admission PR 2', conclusion: 'skipped' };
-  const suite = { ...common, id: 12, path: '.github/workflows/entrypoint.yaml',
-    display_title: 'PR 2 existing change', conclusion: 'success' };
-  const runs = [submission, suite];
-  f.api.actions.listWorkflowRuns = ({ workflow_id, head_sha }) => {
-    const rows = runs.filter(r => r.path === '.github/workflows/' + workflow_id && r.head_sha === head_sha);
-    return { data: { total_count: rows.length, workflow_runs: rows } };
-  };
-  const commits = new Map([[head, { sha: head, author: user }]]);
-  for (let i = 0; i < depth; i++) {
-    const before = f.pr.head.sha;
-    f.pr.base.sha = (i + 1).toString(16).repeat(40);
-    f.sync((i + 20).toString(16).repeat(20));
-    const ref = f.pr.head.sha;
-    commits.set(ref, { ...f.api.repos.getCommit({ ref }).data, parents: [{ sha: before }, { sha: f.pr.base.sha }] });
+test('only an authenticated sync of the event head can run on a writer branch', async () => {
+  for (const change of [
+    f => { f.context.payload.after = after; },
+    f => { f.context.payload.before = head; },
+    f => { f.options.env.GITHUB_ACTOR_ID = '42'; },
+    f => { f.context.payload.sender = { ...bot, id: 42 }; },
+    f => { f.context.payload.sender = { ...bot, login: 'another[bot]' }; },
+  ]) {
+    const f = writerPR({ action: 'synchronize', sender: bot });
+    change(f);
+    assert.equal(await f.route(), '');
   }
-  f.api.repos.getCommit = ({ ref }) => ({ data: commits.get(ref) });
-  f.options.wait = async () => {};
-  return { ...f, submission, suite, runs, commits };
-}
+});
 
-test('a skipped writer submission and matching successful suite recover only the current sync', async () => {
-  for (const depth of [1, 3, 8]) {
-    const f = existingWriter(depth);
-    f.options.wait = async () => assert.fail('the historical submission is already complete');
-    f.options.proof = (_, prior, current) => {
-      assert.equal(prior.head, head);
-      assert.equal(prior.merges.length, depth - 1);
-      let parent = head;
-      for (const rev of [...prior.merges, current]) {
-        assert.deepEqual(f.commits.get(rev.head).parents, [{ sha: parent }, { sha: rev.base }]);
-        parent = rev.head;
-      }
-      return 'merge';
-    };
+test('only a fork sync by Mergify schedules an external proof alongside preflight', () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  const entry = fs.readFileSync(path.join(__dirname, '../workflows/entrypoint.yaml'), 'utf8');
+  assert.match(yaml, /pull_request_target:\n    types: \[synchronize\]/);
+  const decide = yaml.split('  decide:')[1];
+  const condition = decide.split('if: >-')[1].split('runs-on:')[0];
+  const runner = job => job.match(/^    runs-on: (?:>-\s*)?\$\{\{ ([\s\S]*?) \}\}$/m)[1];
+  const preflight = runner(entry.split('  preflight:')[1]);
+  const receipt = runner(decide);
+  for (const [action, sender, internal, proof] of [
+    ['opened', user, false, false], ['synchronize', user, false, false],
+    ['synchronize', updater, false, false], ['synchronize', contributor, false, false],
+    ['synchronize', bot, false, true], ['synchronize', bot, true, false],
+    ['labeled', bot, false, false], ['reopened', user, false, false], ['ready_for_review', user, false, false],
+  ]) {
+    const event = { action, sender, pull_request: { user, head: { repo: { id: internal ? 8 : 22 } } } };
+    const github = { event, event_name: 'pull_request_target', repository_id: '8',
+      base_ref: 'main', run_attempt: 1, ref: 'refs/heads/main' };
+    for (const label of ['control', '', undefined]) {
+      const vars = { CI_CONTROL_RUNNER_LABEL: label, FORK_CI_REPOSITORY: '8' };
+      const enabled = action === 'synchronize' && runInNewContext('(' + condition + ')', { github, vars });
+      assert.equal(enabled, proof);
+      if (proof) assert.equal(runInNewContext(receipt, { github, vars }), 'ubuntu-latest');
+      const select = overrides => runInNewContext(preflight, { github: { ...github, ...overrides }, vars });
+      assert.equal(select({}), proof ? 'ubuntu-latest' : label || 'ubuntu-latest');
+      assert.equal(select({ base_ref: '4.2-dev' }), label || 'ubuntu-latest');
+      assert.equal(select({ repository_id: '9' }), label || 'ubuntu-latest');
+      assert.equal(runInNewContext(receipt, { github: { event_name: 'issue_comment' }, vars }), label || 'ubuntu-latest');
+    }
+  }
+  assert.match(yaml, /Bound the proof filesystem\n        if: github.event_name == 'pull_request_target'/);
+  assert.match(yaml, /timeout-minutes: 5/);
+  assert.match(yaml, /size=2G,nosuid,nodev,noexec,uid=\$\(id -u\),mode=0700/);
+});
+
+test('a successful controller can precede visibility of its receipt job and step', async () => {
+  const f = fixture();
+  await f.run();
+  const list = f.api.actions.listJobsForWorkflowRun;
+  let polls = 0;
+  f.api.actions.listJobsForWorkflowRun = args => {
+    const result = list(args);
+    if (polls === 0) result.data.jobs = [];
+    if (polls === 1) result.data.jobs[0].steps = [];
+    return result;
+  };
+  f.options.wait = async ms => {
+    assert.equal(ms, 3000);
+    polls++;
+  };
+  assert.equal(await f.label(), 'external:' + head);
+  assert.equal(polls, 2);
+});
+
+for (const [name, retries] of [['missing', 2], ['replaced', 1], ['mismatched', 0], ['failed', 0]]) {
+  test('receipt confirmation stops on a ' + name + ' proof', async () => {
+    const f = fixture();
     await f.run();
-    assert.equal(f.checks.length, 1);
-    const grant = JSON.parse(f.checks[0].output.summary);
-    assert.equal(grant.depth, depth);
-    assert.equal(grant.original, head);
-    assert.equal(grant.predecessor, f.submission.id);
-    assert.equal(grant.merges, undefined);
-    assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
-  }
-});
-
-for (const [name, change] of Object.entries({
-  'another PR': f => { f.submission.display_title += '0'; },
-  'another source': f => { f.suite.head_repository = { id: 9 }; },
-  'another branch': f => { f.submission.head_branch = 'other'; },
-  'another actor': f => { f.suite.actor = contributor; },
-  'helper push': f => { f.suite.actor = f.submission.actor = contributor; },
-  'wrong event': f => { f.submission.event = 'issue_comment'; },
-  'partial receipt': f => { f.submission.conclusion = 'failure'; },
-  'rerun': f => { f.submission.run_attempt = 2; },
-  'failed suite': f => { f.suite.conclusion = 'failure'; },
-  'duplicate submission': f => { f.runs.push({ ...f.submission, id: 44 }); },
-  'revoked permission': f => { f.access.permission = 'read'; },
-  'unsigned intermediate': f => { f.commits.get(f.context.payload.before).commit.verification.verified = false; },
-  'intermediate rebase': f => { f.commits.get(f.context.payload.before).parents.pop(); },
-})) test('writer recovery rejects ' + name, async () => {
-  const f = existingWriter(3);
-  change(f);
-  f.options.proof = () => assert.fail('unverified history reached the Git proof');
-  await assert.rejects(f.run(), /No prior grant/);
-  assert.equal(f.checks.length, 0);
-});
-
-test('a long sync chain or outside submission cannot use writer recovery', async () => {
-  for (const f of [existingWriter(9), existingWriter(2, { author: contributor, owner: contributor })]) {
-    await assert.rejects(f.run(), /No prior grant/);
-    assert.equal(f.checks.length, 0);
-  }
-});
-
-async function overlappingWriterSyncs(depth = 2, timing = 'during') {
-  const first = existingWriter(1);
-  const next = existingWriter(depth);
-  await first.run();
-  if (depth === 2) assert.equal(first.pr.head.sha, next.context.payload.before);
-  const publish = () => {
-    next.checks.push(first.checks[0]);
-    next.receipts.set(first.context.runId, first.receipts.get(first.context.runId));
-  };
-  if (timing === 'before') publish();
-  else next.options.proof = () => {
-    publish();
-    return 'merge';
-  };
-  return { first, next };
-}
-
-for (const pending of [false, true]) {
-  test('writer recovery reuses a late ' + (pending ? 'pending' : 'completed') + ' predecessor', async () => {
-    const { first, next } = await overlappingWriterSyncs();
+    const list = f.api.actions.listJobsForWorkflowRun;
+    f.api.actions.listJobsForWorkflowRun = args => {
+      const result = list(args);
+      const step = result.data.jobs[0].steps[0];
+      if (name === 'mismatched') step.name += 'x';
+      else if (name === 'failed') step.conclusion = 'failure';
+      else result.data.jobs = [];
+      return result;
+    };
     let polls = 0;
-    const get = next.api.actions.getWorkflowRun;
-    next.api.actions.getWorkflowRun = args => pending && !polls ?
-      { data: { ...get(args).data, status: 'in_progress', conclusion: null } } : get(args);
-    next.options.wait = async ms => {
-      assert.equal(ms, 10000);
+    f.options.wait = async () => {
+      if (name === 'replaced') f.checks[0].id++;
       polls++;
     };
-    await next.run();
-    assert.equal(polls, pending ? 1 : 0);
-    const grant = JSON.parse(next.checks.at(-1).output.summary);
-    assert.equal(grant.predecessor, first.context.runId);
-    assert.equal(grant.depth, 2);
-    assert.equal(await next.route(), 'writer:' + next.pr.head.sha);
+    await assert.rejects(f.label(), /Missing controller receipt/);
+    assert.equal(polls, retries);
   });
 }
-
-test('a late receipt cannot change the verified merge base', async () => {
-  const { first, next } = await overlappingWriterSyncs();
-  const output = first.checks[0].output;
-  output.summary = JSON.stringify({ ...JSON.parse(output.summary), base: head });
-  await assert.rejects(next.run(), /Conflicting writer history/);
-  assert.equal(next.checks.length, 1);
-});
-
-test('a late predecessor must have a confirmed receipt', async () => {
-  const { first, next } = await overlappingWriterSyncs();
-  first.receipts.clear();
-  await assert.rejects(next.run(), /Missing controller receipt/);
-  assert.equal(next.checks.length, 1);
-});
-
-for (const [name, error] of [
-  ['timeout', /Unconfirmed writer receipt/],
-  ['removed receipt', /history changed/],
-  ['revoked access', /write access/],
-]) test('writer recovery stops on ' + name + ' while confirming a late receipt', async () => {
-  const { next } = await overlappingWriterSyncs();
-  const get = next.api.actions.getWorkflowRun;
-  next.api.actions.getWorkflowRun = args =>
-    ({ data: { ...get(args).data, status: 'queued', conclusion: null } });
-  let elapsed = 0;
-  next.options.wait = async ms => {
-    elapsed += ms;
-    if (name === 'removed receipt') next.checks.pop();
-    if (name === 'revoked access') {
-      next.access.permission = 'read';
-      next.api.actions.getWorkflowRun = get;
-    }
-  };
-  await assert.rejects(next.run(), error);
-  assert.equal(elapsed, name === 'timeout' ? 120000 : 10000);
-  assert.equal(next.receipts.has(next.context.runId), false);
-});
-
-for (const timing of ['before', 'during']) {
-  test('a receipt published ' + timing + ' recovery bridges a missing middle sync', async () => {
-    const { first, next } = await overlappingWriterSyncs(3, timing);
-    next.options.wait = async () => assert.fail('the earlier receipt is confirmed');
-    await next.run();
-    const grant = JSON.parse(next.checks.at(-1).output.summary);
-    assert.equal(grant.predecessor, first.context.runId);
-    assert.equal(grant.depth, 3);
-    assert.equal(await next.route(), 'writer:' + next.pr.head.sha);
-  });
-}
-
-test('writer recovery links the closest confirmed receipt across a missing sync', async () => {
-  const { first, next } = await overlappingWriterSyncs(4, 'before');
-  const second = existingWriter(2);
-  second.checks.push(first.checks[0]);
-  second.receipts.set(first.context.runId, first.receipts.get(first.context.runId));
-  await second.run();
-  next.options.proof = () => {
-    next.checks.push(second.checks.at(-1));
-    next.receipts.set(second.context.runId, second.receipts.get(second.context.runId));
-    return 'merge';
-  };
-  await next.run();
-  const grant = JSON.parse(next.checks.at(-1).output.summary);
-  assert.equal(grant.predecessor, second.context.runId);
-  assert.equal(grant.depth, 4);
-  assert.equal(await next.route(), 'writer:' + next.pr.head.sha);
-});
-
-for (const change of ['removed', 'replaced', 'edited']) {
-  test('an earlier receipt cannot be ' + change + ' during the Git proof', async () => {
-    const { next } = await overlappingWriterSyncs(3, 'before');
-    next.options.proof = () => {
-      if (change === 'removed') next.checks.pop();
-      if (change === 'replaced') next.checks[0].id++;
-      if (change === 'edited') next.checks[0].output.summary += ' ';
-      return 'merge';
-    };
-    await assert.rejects(next.run(), /history changed/);
-    assert.equal(next.receipts.has(next.context.runId), false);
-  });
-}
-
-test('an intervening receipt takes precedence over historical evidence', async () => {
-  const f = existingWriter(3);
-  const original = writerPR();
-  await original.run();
-  f.options.proof = () => {
-    f.checks.push(original.checks[0]);
-    return 'merge';
-  };
-  await assert.rejects(f.run(), /history changed/);
-  assert.equal(f.receipts.size, 0);
-});
-
-test('a bot sync on a writer fork can wait for the authenticated admission without requesting approval', async () => {
-  const f = writerPR();
-  await f.run();
-  f.sync();
-  let polls = 0;
-  f.options.wait = async ms => {
-    assert.equal(ms, 10000);
-    if (++polls === 2) await f.run();
-  };
-  assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
-  assert.equal(polls, 2);
-  assert.equal(JSON.parse(f.checks[1].output.summary).before, head);
-  f.access.permission = 'read';
-  assert.equal(await f.route(), '');
-});
-
-test('the native gate waits for receipt completion and rejects a failed issuing run', async () => {
-  const f = writerPR();
-  await f.run();
-  f.sync();
-  await f.run();
-  const get = f.api.actions.getWorkflowRun;
-  let elapsed = 0;
-  f.options.wait = async ms => { elapsed += ms; };
-  f.api.actions.getWorkflowRun = args => elapsed < 30000 ?
-    { data: { ...get(args).data, status: 'in_progress', conclusion: null } } : get(args);
-  assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
-  assert.equal(elapsed, 30000);
-  f.api.actions.getWorkflowRun = args => ({ data: { ...get(args).data, conclusion: 'cancelled' } });
-  await assert.rejects(f.route(), /origin/);
-});
 
 test('a fork changing owners while admission is in progress cannot retain the grant', async () => {
   const f = writerPR();
@@ -980,22 +767,100 @@ test('a fork changing owners while admission is in progress cannot retain the gr
     return { data: f.access };
   };
   await assert.rejects(f.route(), /changed/);
-  await assert.rejects(f.run(), /changed/);
   assert.equal(f.checks.length, 0);
 });
 
-test('a missing receipt cannot grant access or keep a native runner waiting indefinitely', async () => {
-  const f = writerPR();
+
+async function pendingSync() {
+  const f = fixture();
+  await f.run();
   f.sync();
-  let elapsed = 0;
-  f.options.wait = async ms => { elapsed += ms; };
-  await assert.rejects(f.run(), /writer.*push a new commit/i);
-  assert.equal(elapsed, 120000);
-  elapsed = 0;
-  await assert.rejects(f.route(), /writer.*push a new commit/i);
-  assert.equal(elapsed, 240000);
-  f.options.wait = async () => { f.pr.head.sha = head; };
-  await assert.rejects(f.route(), /changed/);
+  const run = { event: 'pull_request_target', id: f.context.runId, actor: bot, head_sha: after,
+    head_branch: f.pr.head.ref, head_repository: f.pr.head.repo, repository: f.pr.base.repo,
+    run_attempt: 1, path: '.github/workflows/external-ci-admission.yml', display_title: 'CI admission PR 2',
+    status: 'queued', conclusion: null };
+  const runs = [run];
+  f.api.actions.listWorkflowRuns = () => ({ data: { total_count: runs.length, workflow_runs: runs } });
+  return { f: { ...f, runs, route: () => admit(f.options) }, run };
+}
+
+for (const status of ['queued', 'in_progress']) {
+  test('preflight defers a sync with ' + status + ' admission until a full rerun', async () => {
+    const { f, run } = await pendingSync();
+    run.status = status;
+    let elapsed = 0, message;
+    f.options.wait = async ms => { elapsed += ms; };
+    f.options.onPending = text => { message = text; };
+    assert.equal(await f.route(), '');
+    assert.equal(elapsed, 240000);
+    assert.match(message, new RegExp('/actions/runs/' + run.id));
+    assert.match(message, /Re-run all jobs/);
+    assert.doesNotMatch(message, /push|ok-to-test/i);
+    assert.equal(f.checks.length, 1);
+
+    await f.run();
+    f.options.env.GITHUB_RUN_ATTEMPT = '2';
+    f.options.wait = async () => assert.fail('receipt is ready');
+    assert.equal(await f.route(), 'external:' + f.pr.head.sha);
+  });
+}
+
+for (const [state, error] of [
+  ['pending'], ['not visible'], ['missing', /No matching approval/],
+  ['still pending', /No matching approval/], ['different run', /No matching approval/],
+  ['replaced', /receipt changed/], ['wrong digest', /Missing controller receipt/],
+  ['missing step', /Missing controller receipt/], ['superseded head', /PR changed/],
+]) {
+  test('receipt verification when admission finishes at the deadline: ' + state, async () => {
+    const { f, run } = await pendingSync();
+    await f.run();
+    const hidden = ['not visible', 'missing', 'different run'].includes(state) && f.checks.pop();
+    let elapsed = 0, lookups = 0;
+    f.options.wait = async ms => { elapsed += ms; };
+    const get = f.api.actions.getWorkflowRun;
+    f.api.actions.getWorkflowRun = args => {
+      const { data } = get(args);
+      if (!lookups || state === 'still pending') return { data: { ...data, status: 'in_progress', conclusion: null } };
+      return { data };
+    };
+    const list = f.api.actions.listWorkflowRuns;
+    f.api.actions.listWorkflowRuns = args => {
+      assert.equal(++lookups, 1);
+      Object.assign(run, { status: 'completed', conclusion: 'success' });
+      if (state === 'not visible' || state === 'different run') f.checks.push(hidden);
+      if (state === 'different run') run.id++;
+      if (state === 'replaced') f.checks.at(-1).id++;
+      if (state === 'wrong digest') f.receipts.set(run.id, 'wrong');
+      if (state === 'missing step') f.api.actions.listJobsForWorkflowRun = () => ({ data: { jobs: [] } });
+      if (state === 'superseded head') f.pr.head.sha = 'd'.repeat(40);
+      return list(args);
+    };
+    if (error) await assert.rejects(f.route(), error);
+    else assert.equal(await f.route(), 'external:' + f.pr.head.sha);
+    assert.equal(elapsed, 240000);
+    assert.equal(lookups, 1);
+  });
+}
+
+test('an unrelated or ambiguous admission cannot turn missing evidence into a queue notice', async () => {
+  for (const change of [
+    { display_title: 'CI admission PR 22' }, { head_branch: 'another' }, { head_repository: { id: 44 } },
+    { head_sha: head }, { actor: user }, { run_attempt: 2 }, { status: 'unknown' },
+  ]) {
+    const { f, run } = await pendingSync();
+    Object.assign(run, change);
+    f.options.onPending = () => assert.fail('unrelated run');
+    await assert.rejects(f.route(), /No matching approval/);
+  }
+  const { f, run } = await pendingSync();
+  f.runs.push({ ...run, id: run.id + 1 });
+  await assert.rejects(f.route(), /Multiple admission runs/);
+});
+
+test('preflight reports a failed controller separately from a missing receipt', async () => {
+  const { f, run } = await pendingSync();
+  Object.assign(run, { status: 'completed', conclusion: 'failure' });
+  await assert.rejects(f.route(), /admission.*failure.*actions\/runs\//i);
 });
 
 for (const [name, mutate] of Object.entries({
@@ -1004,8 +869,8 @@ for (const [name, mutate] of Object.entries({
   'different GitHub signer': c => { c.committer.id++; },
   'different merge author': c => { c.author = contributor; },
   'wrong commit': c => { c.sha = head; },
-})) test('native Mergify admission rejects ' + name, async () => {
-  const f = writerPR();
+})) test('external Mergify admission rejects ' + name, async () => {
+  const f = fixture();
   await f.run();
   f.sync();
   const get = f.api.repos.getCommit;
@@ -1017,28 +882,6 @@ for (const [name, mutate] of Object.entries({
   f.options.proof = () => assert.fail('unverified bot must be rejected before Git work');
   await assert.rejects(f.run(), /GitHub-verified/);
   assert.equal(f.checks.length, 1);
-});
-
-test('superseded writer merge supports the next bot merge but cannot run tests', async () => {
-  const f = writerPR();
-  await f.run();
-  f.sync();
-  const first = structuredClone(f.context);
-  f.sync('d'.repeat(40));
-  const second = structuredClone(f.context);
-  Object.assign(f.context, first);
-  await f.run();
-  const grant = JSON.parse(f.checks.at(-1).output.summary);
-  assert.equal(grant.route, 'writer');
-  assert.equal(grant.historyOnly, true);
-  Object.assign(f.pr, structuredClone(first.payload.pull_request));
-  assert.equal(await f.route(), '');
-  Object.assign(f.pr, structuredClone(second.payload.pull_request));
-  Object.assign(f.context, second);
-  await f.run();
-  assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
-  f.context.payload.before = head;
-  assert.equal(await f.route(), '');
 });
 
 test('maintainer approval and two verified updates keep expiry and distinct head checks', async () => {
@@ -1371,31 +1214,29 @@ test('a fresh command on the live tip recovers a missed synchronization', async 
   assert.equal(grant.predecessor, undefined);
 });
 
-for (const writer of [true, false]) {
-  test('out-of-order merges wait for the exact ' + (writer ? 'writer' : 'external') + ' receipt', async () => {
-    const f = writer ? writerPR() : fixture();
+test('out-of-order merges wait for the exact external receipt', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  const earlier = structuredClone(f.context);
+  f.sync('d'.repeat(40));
+  const later = structuredClone(f.context);
+  let waits = 0;
+  f.options.wait = async ms => {
+    assert.equal(ms, 10000);
+    assert.equal(++waits, 1);
+    Object.assign(f.context, earlier);
     await f.run();
-    f.sync();
-    const earlier = structuredClone(f.context);
-    f.sync('d'.repeat(40));
-    const later = structuredClone(f.context);
-    let waits = 0;
-    f.options.wait = async ms => {
-      assert.equal(ms, 10000);
-      assert.equal(++waits, 1);
-      Object.assign(f.context, earlier);
-      await f.run();
-      Object.assign(f.context, later);
-    };
-    await f.run();
-    assert.equal(waits, 1);
-    const [, prior, current] = f.checks.map(c => JSON.parse(c.output.summary));
-    assert.equal(prior.historyOnly, true);
-    assert.equal(current.predecessor, prior.run);
-    assert.equal(current.historyOnly, false);
-    assert.equal(await admit(f.options), (writer ? 'writer:' : 'external:') + f.pr.head.sha);
-  });
-}
+    Object.assign(f.context, later);
+  };
+  await f.run();
+  assert.equal(waits, 1);
+  const [, prior, current] = f.checks.map(c => JSON.parse(c.output.summary));
+  assert.equal(prior.historyOnly, true);
+  assert.equal(current.predecessor, prior.run);
+  assert.equal(current.historyOnly, false);
+  assert.equal(await admit(f.options), 'external:' + f.pr.head.sha);
+});
 
 for (const timing of ['before', 'during']) test('second merge arrives ' + timing + ' first proof', async () => {
   const f = fixture();
@@ -1591,8 +1432,8 @@ test('real clean merge succeeds, wrong parents, changed content, conflicts and r
   git('checkout', '-q', '--detach', merged);
   git('merge', '--no-edit', advanced);
   const latest = { base: advanced, head: git('rev-parse', 'HEAD') };
-  assert.equal(proveSync(cwd, { head: old.head, merges: [{ base, head: merged }] }, latest), 'merge');
-  assert.throws(() => proveSync(cwd, { head: old.head, merges: [{ base, head: tip }] }, latest), /parents/);
+  assert.equal(proveSync(cwd, { base, head: merged }, latest), 'merge');
+  assert.throws(() => proveSync(cwd, { base, head: tip }, latest), /parents/);
   git('checkout', '-q', 'main');
   const conflict = commit('shared','conflict');
   assert.throws(() => proveSync(cwd,old,{ base: conflict,head: forged(old.head,conflict) }));

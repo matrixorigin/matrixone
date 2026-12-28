@@ -27,6 +27,7 @@ permissions:
   contents: read
 
 jobs:
+  # Only fork syncs by Mergify can need the hosted external merge proof.
   preflight:
     name: CI preflight
     if: >-
@@ -39,7 +40,11 @@ jobs:
         vars.FORK_CI_REPOSITORY == github.repository_id && github.event.label.name == 'ci:run-approved' &&
         github.event.sender.id == 37929162 && github.event.sender.type == 'Bot' &&
         github.event.sender.login == 'mergify[bot]'))
-    runs-on: ${{ github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id && 'ubuntu-latest' || vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
+    runs-on: >-
+      ${{ github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id &&
+          github.event.action == 'synchronize' && github.event.sender.id == 37929162 &&
+          github.event.pull_request.head.repo.id != github.repository_id &&
+          'ubuntu-latest' || vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions: &read-admission
       contents: read
@@ -90,10 +95,12 @@ jobs:
         with:
           script: |
             const { admit } = require('./.github/ci/external-ci.cjs');
-            const revision = await admit({ github, context });
+            let pending;
+            const revision = await admit({ github, context, onPending: message => { pending = message; } });
             core.setOutput('revision', revision);
             if (!revision) {
-              await core.summary.addRaw('Waiting for approval. A writer can review the current head and comment /ok-to-test followed by its full commit SHA.').write();
+              if (pending) core.notice(pending);
+              await core.summary.addRaw(pending || 'Waiting for approval. A writer can review the current head and comment /ok-to-test followed by its full commit SHA.').write();
             }
       - uses: matrixorigin/CI/actions/pulls-content-check@main
         id: check_pr_valid

@@ -1011,7 +1011,7 @@ func TestOneVisibleColumnKeepsWholeObjectPolicy(t *testing.T) {
 }
 
 // The exact threshold is vector_membership_ratio of the table's rows; a ratio of 0 or
-// unknown table rows turn exact search off.
+// unknown table rows disable the initial exact search.
 func TestHnswExactThreshold(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -1034,6 +1034,9 @@ func TestHnswExactThreshold(t *testing.T) {
 				return nil, nil
 			}
 			builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, true)
+			threshold, err := builder.hnswExactThreshold(&plan.Node{})
+			require.NoError(t, err)
+			require.Zero(t, threshold, "nil statistics disable only the initial exact search")
 			got, err := builder.hnswExactThreshold(&plan.Node{Stats: &plan.Stats{TableCnt: tc.rows}})
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)

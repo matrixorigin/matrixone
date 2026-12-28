@@ -22,12 +22,10 @@ select id from t force index(kd) where d<now(3) order by id;
 1
 select id from t where d=now(3) order by id;
 ➤ id[4,32,0]  𝄀
-2  𝄀
-3
+2
 select id,payload from t where d=now(3) order by id;
 ➤ id[4,32,0]  ¦  payload[12,8,0]  𝄀
-2  ¦  b  𝄀
-3  ¦  c
+2  ¦  b
 select id from t force index(kd) where d>=now(3) order by id;
 ➤ id[4,32,0]  𝄀
 2  𝄀
@@ -36,13 +34,23 @@ select id from t force index(kd) where d>=now(3) order by id;
 5
 select id from t where now(3)<d order by id;
 ➤ id[4,32,0]  𝄀
+3  𝄀
 4  𝄀
 5
 select id from t where d<=now(3) order by id;
 ➤ id[4,32,0]  𝄀
 1  𝄀
-2  𝄀
-3
+2
+select id from t force index(kd) where d>now(3) order by id;
+➤ id[4,32,0]  𝄀
+3  𝄀
+4  𝄀
+5
+select id from t ignore index(kd,kts,ktd) where d>now(3) order by id;
+➤ id[4,32,0]  𝄀
+3  𝄀
+4  𝄀
+5
 select id from t where d>=cast('2024-01-10 12:00:00.123' as timestamp(3)) and d<cast('2024-01-10 12:00:00.124' as timestamp(3)) order by id;
 ➤ id[4,32,0]  𝄀
 2  𝄀
@@ -55,7 +63,6 @@ select id from t where d between cast('2024-01-10 12:00:00.123' as timestamp(3))
 select id from t where d in (now(3),cast('2025-01-10 12:00:00.123' as timestamp(3)),null) order by id;
 ➤ id[4,32,0]  𝄀
 2  𝄀
-3  𝄀
 5
 select id from t where d<now(3) or d>=cast('2025-01-10 00:00:00' as timestamp(3)) order by id;
 ➤ id[4,32,0]  𝄀
@@ -63,12 +70,9 @@ select id from t where d<now(3) or d>=cast('2025-01-10 00:00:00' as timestamp(3)
 5
 select id from t where tenant=1 and d=now(3) order by id;
 ➤ id[4,32,0]  𝄀
-2  𝄀
-3
+2
 select id from t where ts>=cast('2024-01-10 12:00:00.123456' as datetime(6)) order by id;
 ➤ id[4,32,0]  𝄀
-2  𝄀
-3  𝄀
 4  𝄀
 5
 select id from t force index(kd) where d<now(3) order by id desc limit 1;
@@ -88,8 +92,7 @@ execute peq using @p;
 set @p=now(3);
 execute peq using @p;
 ➤ id[4,32,0]  𝄀
-2  𝄀
-3
+2
 set @p=null;
 execute peq using @p;
 ➤ id[4,32,0]
@@ -150,12 +153,10 @@ select id from t where d<now(3) order by id;
 1
 select id from t where d=now(3) order by id;
 ➤ id[4,32,0]  𝄀
-2  𝄀
-3
+2
 select id,payload from t force index(kd) where d=now(3) order by id;
 ➤ id[4,32,0]  ¦  payload[12,8,0]  𝄀
-2  ¦  b  𝄀
-3  ¦  c
+2  ¦  b
 select id from t where d>=now(3) order by id;
 ➤ id[4,32,0]  𝄀
 2  𝄀
@@ -164,28 +165,43 @@ select id from t where d>=now(3) order by id;
 5
 select id from t where tenant=1 and d=now(3) order by id;
 ➤ id[4,32,0]  𝄀
-2  𝄀
-3
+2
 set @p=now(3);
 execute peq using @p;
 ➤ id[4,32,0]  𝄀
+2
+deallocate prepare peq;
+select id from t force index(kd) where d>now(3) order by id;
+➤ id[4,32,0]  𝄀
+3  𝄀
+4  𝄀
+5
+select id from t ignore index(kd,kts,ktd) where d>now(3) order by id;
+➤ id[4,32,0]  𝄀
+3  𝄀
+4  𝄀
+5
+select id from t force index(kts) where ts<cast('2024-01-10 12:00:00.123456' as datetime(6)) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
 2  𝄀
 3
-deallocate prepare peq;
+select id from t ignore index(kd,kts,ktd) where ts<cast('2024-01-10 12:00:00.123456' as datetime(6)) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
 create table cp(tenant int,d datetime(6),id int,primary key(tenant,d));
 insert into cp select tenant,d,id from t;
 select id from cp where tenant=1 and d=now(3) order by id;
 ➤ id[4,32,0]  𝄀
-2  𝄀
-3
+2
 select id from cp where tenant=1 and d>=cast('2024-01-10 12:00:00.123200' as timestamp(6)) and d<=cast('2024-01-10 12:00:00.123' as timestamp(3)) order by id;
-➤ id[4,32,0]  𝄀
-3
+➤ id[4,32,0]
 create table uq(id int primary key,d datetime(6),unique key ud(d));
 insert into uq select id,d from t;
 select id from uq where d>=cast('2024-01-10 12:00:00.123200' as timestamp(6)) and d<=cast('2024-01-10 12:00:00.123' as timestamp(3)) order by id;
-➤ id[4,32,0]  𝄀
-3
+➤ id[4,32,0]
 select id from uq force index(ud) where cast('2024-01-10 12:00:00.123' as datetime(6))>d order by id;
 ➤ id[4,32,0]  𝄀
 1
@@ -259,6 +275,25 @@ select id from dst ignore index(dd) where d<now(6) order by id;
 1  𝄀
 2
 select id from dst where d<now(6) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select id from dst force index(dd) where d<now(6) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select mo_ctl('dn','flush','index_comparison_domains.dst');
+➤ mo_ctl(dn, flush, index_comparison_domains.dst)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select id from dst ignore index(dd) where d<now(6) order by id;
 ➤ id[4,32,0]  𝄀
 1  𝄀
 2
