@@ -407,9 +407,10 @@ func (w *GCWindow) writeMetaForRemainings(
 		if err := vector.AppendBytes(ret.GetVector(0), payload, false, w.mp); err != nil {
 			return "", err
 		}
-		// Keep GCS1 in column zero for existing readers and backup. Only
-		// merged or mixed batches need a distinct catalog start.
-		if w.catalogRange.end == w.scanRange.end && w.catalogRange.start != w.scanRange.start {
+		// Legacy GCS1 proves the scan range only. Always commit the catalog
+		// start explicitly, even when both ranges match, so an interrupted
+		// upgrade cannot certify a new snapshot with the old account index.
+		if w.catalogRange.end == w.scanRange.end {
 			start := vector.NewVec(objectio.TSType)
 			ret.Vecs = append(ret.Vecs, start)
 			if err := vector.AppendFixed(start, w.catalogRange.start, false, w.mp); err != nil {
@@ -640,13 +641,13 @@ func (w *GCWindow) readScanProof(ctx context.Context, reader *ioutil.BlockReader
 	if scanned.end.IsEmpty() || scanned.start.GT(&scanned.end) || scanned.end.GT(&w.tsRange.end) {
 		return moerr.NewInternalError(ctx, "invalid GC scan proof range")
 	}
-	catalogRange := scanned
+	var catalogRange gcScanRange
 	if len(cols) == 2 {
 		start := proof.Vecs[1]
 		if start.Length() != 1 || start.GetType().Oid != types.T_TS || start.IsNull(0) {
 			return moerr.NewInternalError(ctx, "invalid GC catalog start")
 		}
-		catalogRange.start = vector.GetFixedAtNoTypeCheck[types.TS](start, 0)
+		catalogRange = gcScanRange{vector.GetFixedAtNoTypeCheck[types.TS](start, 0), scanned.end}
 		if catalogRange.start.GT(&scanned.end) {
 			return moerr.NewInternalError(ctx, "invalid GC catalog range")
 		}

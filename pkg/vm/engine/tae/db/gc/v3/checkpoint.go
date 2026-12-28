@@ -405,7 +405,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		required := proofEnd
 		if proofEnd.IsEmpty() {
 			required = *meta.GetEnd()
-		} else {
+		} else if !window.catalogRange.end.IsEmpty() {
 			catalogs = append(catalogs, window.catalogRange)
 		}
 		if c.mutation.replayThrough.LT(&required) {
@@ -535,7 +535,7 @@ func (c *checkpointCleaner) restoreScanLocked(ctx context.Context, catalogs []gc
 }
 
 // A partial catalog cannot bridge history removed by compaction. Leave
-// the watermark empty so tryScanLocked starts with the compacted/global checkpoint.
+// the watermark empty so tryScanLocked starts with the compacted checkpoint.
 func (c *checkpointCleaner) canResumeCatalogLocked(end types.TS) bool {
 	if end.GE(&c.mutation.replayThrough) {
 		return true
@@ -1743,34 +1743,36 @@ func (c *checkpointCleaner) tryScanLocked(
 	}
 	limit := c.config.maxScanCheckpointCount
 	ckps := c.checkpointCli.ICKPSeekLT(scanned, limit)
-	candidates := make([]*checkpoint.CheckpointEntry, 0, len(ckps))
-	var rebuild *checkpoint.CheckpointEntry
-	// Check the batch itself because checkpoint GC can move the prefix
-	// between Replay and any subsequent recovery scan.
-	if scanned.IsEmpty() || !tryGC {
+	// Checkpoint GC may remove a prefix between recovery batches. Resume
+	// from its compacted end, never from a global checkpoint that can omit
+	// dropped tables still present in the retained incrementals.
+	var prefix *checkpoint.CheckpointEntry
+	if (scanned.IsEmpty() || !tryGC) && (len(ckps) == 0 || !coversCheckpointPrefix(scanned, ckps)) {
 		compacted := c.checkpointCli.GetCompacted()
-		var compactEnd types.TS
+		var end types.TS
 		if compacted != nil {
-			compactEnd = compacted.GetEnd()
+			end = compacted.GetEnd()
 		}
-		if !coversCheckpointPrefix(scanned, ckps) || (len(ckps) == 0 && compactEnd.GT(&scanned)) {
-			rebuild = c.checkpointCli.MaxGlobalCheckpoint()
-			// Global checkpoints can omit dropped tables. A partial catalog
-			// needs the compacted history covering the missing prefix.
-			if !scanned.IsEmpty() && (rebuild == nil || !coversCheckpointPrefix(compactEnd, ckps)) {
+		if end.GT(&scanned) {
+			prefix = compacted
+			ckps = c.checkpointCli.ICKPSeekLT(end, limit)
+			if !coversCheckpointPrefix(end, ckps) {
 				return nil, false
 			}
-			if rebuild != nil && compacted != nil {
-				candidates = append(candidates, compacted)
-			}
+			tryGC = false
+		} else if len(ckps) > 0 && (!scanned.IsEmpty() || c.checkpointCli.MaxGlobalCheckpoint() != nil) {
+			// Before the first global, the initial incremental may start above zero.
+			return nil, false
 		}
 	}
-	if rebuild != nil {
-		candidates = append(candidates, rebuild)
-		ckps = c.checkpointCli.ICKPSeekLT(rebuild.GetEnd(), limit)
-		tryGC = false
-	}
 
+	if prefix == nil && len(ckps) == 0 {
+		return
+	}
+	candidates := make([]*checkpoint.CheckpointEntry, 0, len(ckps)+1)
+	if prefix != nil {
+		candidates = append(candidates, prefix)
+	}
 	// A filtered checkpoint must not create a hole in a catalog rebuild.
 	for _, ckp := range ckps {
 		if (checker != nil && !checker(ckp)) || (checker == nil && !c.checkExtras(ckp)) {
@@ -1799,9 +1801,6 @@ func (c *checkpointCleaner) tryScanLocked(
 		return
 	}
 	c.mutAddScannedLocked(window)
-	if rebuild != nil {
-		c.updateGCWaterMark(rebuild)
-	}
 	c.updateScanWaterMark(candidates[len(candidates)-1])
 	files := tmpNewFiles
 	for _, stats := range c.GetScannedWindowLocked().files {

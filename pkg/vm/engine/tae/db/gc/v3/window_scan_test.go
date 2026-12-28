@@ -332,6 +332,7 @@ func TestCheckpointReplayUsesOnlyProvenMetadata(t *testing.T) {
 			window.tsRange.start, window.tsRange.end = start, windowEnd
 			if tc.withProof {
 				window.scanRange = gcScanRange{start, committedEnd}
+				window.catalogRange = window.scanRange
 			}
 			_, err = window.writeMetaForRemainings(ctx, nil)
 			require.NoError(t, err)
@@ -723,6 +724,7 @@ func TestCheckpointReplayCatalogFallback(t *testing.T) {
 			defer window.Close()
 			window.tsRange.start, window.tsRange.end = r.start, r.end
 			window.scanRange = r
+			window.catalogRange = r
 			_, err = window.writeMetaForRemainings(ctx, nil)
 			require.NoError(t, err)
 		}
@@ -766,6 +768,75 @@ type compactedScanRunner struct {
 
 func (r *compactedScanRunner) GetCompacted() *checkpoint.CheckpointEntry        { return r.compacted }
 func (r *compactedScanRunner) MaxGlobalCheckpoint() *checkpoint.CheckpointEntry { return r.global }
+
+func (*compactedScanRunner) GetCatalog() *catalog.Catalog {
+	cat := catalog.MockCatalog(nil)
+	cat.SetUsageMemo(logtail.NewTNUsageMemo(cat))
+	return cat
+}
+
+func TestCheckpointReplayRejectsMixedUpgrade(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-upgrade", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	runner := &scanCheckpointRunner{entries: []*checkpoint.CheckpointEntry{
+		writeCatalogCheckpoint(t, fs, mp, 0, 10, 1010),
+		writeCatalogCheckpoint(t, fs, mp, 10, 20, 1020),
+	}}
+	start, end := types.TS{}, types.BuildTS(20, 0)
+	meta := logtail.NewSnapshotMeta()
+	consume := func(entry *checkpoint.CheckpointEntry) {
+		t.Helper()
+		reader, err := logtail.GetCheckpointReader(ctx, "gc-upgrade", fs, entry.GetLocation(), entry.GetVersion())
+		require.NoError(t, err)
+		require.NoError(t, meta.Update(ctx, fs, reader, entry.GetStart(), entry.GetEnd(), t.Name()))
+	}
+
+	// The pre-upgrade GCS1 block proves a scan through 20. Its account
+	// index missed a catalog row and has the same name as the replacement.
+	consume(runner.entries[0])
+	_, err = meta.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(start, end)), fs)
+	require.NoError(t, err)
+	window := NewGCWindow(mp, fs)
+	window.tsRange.end = end
+	window.scanRange = gcScanRange{start, end}
+	_, err = window.writeMetaForRemainings(ctx, nil)
+	require.NoError(t, err)
+	window.Close()
+
+	// Crash after the new snapshot, before replacing the account index.
+	consume(runner.entries[1])
+	require.Contains(t, meta.GetAllTableIDs(), uint64(1020))
+	_, err = meta.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(start, end)), fs)
+	require.NoError(t, err)
+	restart := func() *checkpointCleaner {
+		t.Helper()
+		c := NewCheckpointCleaner(ctx, "gc-upgrade", fs, nil, runner, WithMaxScanCheckpointCount(2)).(*checkpointCleaner)
+		c.mp = mp
+		require.NoError(t, c.Replay(ctx))
+		return c
+	}
+	c := restart()
+	defer c.Stop()
+	require.Nil(t, c.GetScanWaterMark())
+	require.False(t, c.catalogCaughtUpLocked())
+	require.Equal(t, end, c.mutation.replayThrough)
+
+	buffer := MakeGCWindowBuffer(mpool.MB)
+	defer buffer.Close(mp)
+	c.mutation.Lock()
+	err, gc := c.tryScanLocked(ctx, buffer, func(*checkpoint.CheckpointEntry) bool { return true })
+	c.mutation.Unlock()
+	require.NoError(t, err)
+	require.False(t, gc)
+	restored := restart()
+	defer restored.Stop()
+	require.True(t, restored.catalogCaughtUpLocked())
+	require.Equal(t, meta.GetAllTableIDs(), restored.mutation.snapshotMeta.GetAllTableIDs())
+}
 
 func TestCheckpointRecoveryAfterPrefixGC(t *testing.T) {
 	ctx := t.Context()
@@ -835,7 +906,8 @@ func TestCheckpointRecoveryAfterPrefixGC(t *testing.T) {
 	err, gc = c.tryScanLocked(ctx, buffer, allow)
 	require.NoError(t, err)
 	require.False(t, gc)
-	require.Equal(t, global.GetEnd(), c.GetScanWaterMark().GetEnd())
+	require.Equal(t, runner.entries[0].GetEnd(), c.GetScanWaterMark().GetEnd())
+	require.Nil(t, c.GetGCWaterMark())
 	err, gc = c.tryScanLocked(ctx, buffer, allow)
 	require.NoError(t, err)
 	require.True(t, gc)
@@ -880,12 +952,15 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 		limit       int
 		missing     string
 		restartEach bool
+		compacted   bool
 	}{
-		{"legacy single batch", 4, "", false},
-		{"legacy restart between batches", 1, "", true},
-		{"missing account restart between batches", 1, ioutil.AcctExt, true},
-		{"missing snapshot restart between batches", 1, ioutil.SnapshotExt, true},
-		{"same end after uninterrupted rebuild", 1, ioutil.AcctExt, false},
+		{name: "legacy single batch", limit: 4},
+		{name: "legacy restart between batches", limit: 1, restartEach: true},
+		{name: "missing account restart between batches", limit: 1, missing: ioutil.AcctExt, restartEach: true},
+		{name: "missing snapshot restart between batches", limit: 1, missing: ioutil.SnapshotExt, restartEach: true},
+		{name: "same end after uninterrupted rebuild", limit: 1, missing: ioutil.AcctExt},
+		{name: "compacted prefix and retained suffix", limit: 3, compacted: true},
+		{name: "restart within retained suffix", limit: 1, compacted: true, restartEach: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			limit := tc.limit
@@ -895,11 +970,23 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			defer fs.Close(ctx)
 			mp := mpool.MustNewZero()
 			defer mpool.DeleteMPool(mp)
-			runner := &scanCheckpointRunner{}
+			runner := &compactedScanRunner{
+				scanCheckpointRunner: &scanCheckpointRunner{},
+				global:               checkpoint.NewCheckpointEntry("", types.TS{}, types.BuildTS(40, 1), checkpoint.ET_Global),
+			}
 			for end := int64(10); end <= 40; end += 10 {
 				tid := uint64(1000 + end)
 				entry := writeCatalogCheckpoint(t, fs, mp, end-10, end, tid)
 				runner.entries = append(runner.entries, entry)
+			}
+			if tc.compacted {
+				// The global has only 1040. Table 1030 is recoverable solely
+				// from the retained incrementals after the compacted prefix.
+				first, last := runner.entries[0], runner.entries[len(runner.entries)-1]
+				runner.compacted = checkpoint.NewCheckpointEntry("", first.GetStart(), first.GetEnd(), checkpoint.ET_Compacted)
+				runner.compacted.SetLocation(first.GetLocation(), first.GetLocation())
+				runner.global.SetLocation(last.GetLocation(), last.GetLocation())
+				runner.entries = runner.entries[1:]
 			}
 			row := droppedPITRObject(t, mp)
 			defer row.Clean(mp)
@@ -914,6 +1001,7 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			if tc.missing != "" {
 				// A retry lost one dependency of the already published window.
 				window.scanRange = gcScanRange{types.TS{}, end}
+				window.catalogRange = window.scanRange
 				meta := logtail.NewSnapshotMeta()
 				if tc.missing == ioutil.AcctExt {
 					_, err = meta.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(types.TS{}, end)), fs)
@@ -955,11 +1043,11 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 					require.False(t, c.catalogCaughtUpLocked())
 				}
 				require.False(t, scan(c))
+				require.Nil(t, c.GetGCWaterMark())
 				require.NotNil(t, c.GetScanWaterMark())
-				require.Equal(t, runner.entries[scanned+limit-1].GetEnd(), c.GetScanWaterMark().GetEnd())
-				if scanned+limit == len(runner.entries) {
-					require.True(t, c.catalogCaughtUpLocked())
-				}
+				count := min(scanned+limit, len(runner.entries))
+				require.Equal(t, runner.entries[count-1].GetEnd(), c.GetScanWaterMark().GetEnd())
+				require.Equal(t, count == len(runner.entries), c.catalogCaughtUpLocked())
 			}
 			c = restart()
 			defer c.Stop()
