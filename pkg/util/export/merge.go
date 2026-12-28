@@ -232,7 +232,7 @@ func (m *Merge) Main(ctx context.Context) error {
 	m.logger.Debug(fmt.Sprintf("merge task with max file: %v MB", m.MaxFileSize/mpool.MB))
 	// Finish each listing before merging. A listing holds a storage slot until
 	// its iteration ends, and merging opens further storage streams.
-	var accounts []string
+	accounts := make([]string, 0, 8)
 	for account, err := range m.fs.List(ctx, "/") {
 		if err != nil {
 			return err
