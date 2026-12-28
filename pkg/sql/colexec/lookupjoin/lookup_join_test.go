@@ -574,3 +574,58 @@ func TestLookupJoinFinalRoundLimit(t *testing.T) {
 		})
 	}
 }
+
+type skewReader struct {
+	engine.Reader
+	batches [][]int64
+}
+
+func (r *skewReader) Read(ctx context.Context, attrs []string, filter *plan.Expr, mp *mpool.MPool, out *batch.Batch) (bool, error) {
+	if len(r.batches) == 0 {
+		return true, nil
+	}
+	b := &tableReader{keys: r.batches[0]}
+	r.batches = r.batches[1:]
+	return b.Read(ctx, attrs, filter, mp, out)
+}
+
+// Use the scan's real runtime filter. After a full block of hits the
+// filter retires and the last nonmatching row reaches the build, but the
+// ordinary join still rejects it. A selective block keeps filtering.
+func TestLookupJoinSkewedFinalBuild(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	defer func() {
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+	}()
+	proc.SetMessageBoard(message.NewMessageBoard())
+	f := newFixture(t, [][][]int64{{{5}}, {{1, 2, 3}}, {}})
+	defer f.free(proc)
+	f.op.LastRound, f.op.RowsPerKey, f.fanout = 2, 1, 4
+	open := f.op.Open
+	for _, hits := range []int{colexec.DefaultBatchSize, 1} {
+		f.op.Open = func(p *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
+			blocks, err := open(p, scan, key)
+			if err == nil && len(f.opened) == 2 {
+				require.NotNil(t, key)
+				keys := slices.Repeat([]int64{1}, hits)
+				keys = append(keys, slices.Repeat([]int64{4}, colexec.DefaultBatchSize-hits)...)
+				scan.RuntimeFilterExprs = []*plan.Expr{key}
+				scan.Reader = &skewReader{scan.Reader, [][]int64{keys, {2}, {3, 4}}}
+			}
+			return blocks, err
+		}
+		got, err := f.run(t, proc)
+		require.NoError(t, err)
+		want := append(slices.Repeat([]int64{10}, hits), 20, 30)
+		require.Equal(t, [][]int64{{50, 50, 50, 50}, want, nil}, got)
+		built := 4 + hits + 2
+		if hits == colexec.DefaultBatchSize {
+			built++
+		}
+		require.EqualValues(t, built, f.op.build.OpAnalyzer.GetOpStats().InputRows)
+		f.reset(proc, nil)
+		proc.SetMessageBoard(proc.GetMessageBoard().Reset())
+	}
+}

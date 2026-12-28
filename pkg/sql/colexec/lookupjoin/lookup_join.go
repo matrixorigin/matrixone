@@ -222,6 +222,9 @@ func (op *LookupJoin) openRound(proc *process.Process, key *plan.Expr) error {
 	if err = prepareAgain(op.scan, proc); err != nil {
 		return err
 	}
+	if ctr.finalLookup && !ctr.full {
+		op.scan.AllowLookupFilterRetirement()
+	}
 	if ctr.rounds > 0 {
 		if err = prepareAgain(op.build, proc); err != nil {
 			return err
