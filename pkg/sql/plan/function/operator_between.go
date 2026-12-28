@@ -142,7 +142,7 @@ func opBetweenDatetimeTimestamp(
 			func(value, upper types.Datetime) bool { return value <= upper })
 	case parameters[0].GetType().Oid == types.T_datetime:
 		return opBetweenDatetimeAndTimestampBounds(
-			parameters, result, zone, lowerScale, length,
+			parameters, result, zone, lowerScale, upperScale, length,
 		)
 	case parameters[0].GetType().Oid == types.T_timestamp &&
 		parameters[1].GetType().Oid == types.T_timestamp:
@@ -172,15 +172,14 @@ func opBetweenDatetimeTimestamp(
 	}
 }
 
-// The pre-existing BETWEEN cast rule converted the value using the lower
-// comparison's target type, then reused that value for the upper comparison.
-// Preserve that observable precision contract while keeping the plan operands
-// cross-typed so storage can still see an unwrapped DATETIME column.
+// Preserve the existing lower-bound precision when a lower bound is present.
+// When the lower bound is NULL, use the upper bound's precision to evaluate
+// the remaining comparison.
 func opBetweenDatetimeAndTimestampBounds(
 	parameters []*vector.Vector,
 	result *vector.FunctionResult[bool],
 	zone *time.Location,
-	timestampScale int32,
+	lowerScale, upperScale int32,
 	length int,
 ) error {
 	valueParam := vector.GenerateFunctionFixedTypeParameter[types.Datetime](parameters[0])
@@ -198,7 +197,11 @@ func opBetweenDatetimeAndTimestampBounds(
 			resultNulls.Add(i)
 			continue
 		}
-		instant := value.ToTimestamp(zone).TruncateToScale(timestampScale)
+		scale := lowerScale
+		if lowerNull {
+			scale = upperScale
+		}
+		instant := value.ToTimestamp(zone).TruncateToScale(scale)
 		if (!lowerNull && instant < lower) || (!upperNull && instant > upper) {
 			values[i] = false
 		} else if lowerNull || upperNull {

@@ -39,3 +39,25 @@ set @upper_bound = 2;
 set @comparison_upper = 2;
 execute between_both using @lower_bound, @upper_bound, @comparison_lower, @comparison_upper;
 deallocate prepare between_both;
+
+drop database if exists prepared_between_temporal;
+create database prepared_between_temporal;
+use prepared_between_temporal;
+set @between_saved_time_zone = @@session.time_zone;
+set session time_zone = '+00:00';
+create table temporal_bounds (d datetime(6));
+insert into temporal_bounds values ('2024-01-01 12:34:56.123400'), ('2024-01-01 12:34:56.123600');
+
+prepare between_temporal from 'select d, d between cast(? as timestamp(3)) and cast(? as timestamp(6)) as fused, d >= cast(? as timestamp(3)) and d <= cast(? as timestamp(6)) as expanded from temporal_bounds order by d';
+set @time_lower = null;
+set @time_upper = '2024-01-01 12:34:56.123600';
+execute between_temporal using @time_lower, @time_upper, @time_lower, @time_upper;
+set @time_upper = '2024-01-01 12:34:56.123200';
+execute between_temporal using @time_lower, @time_upper, @time_lower, @time_upper;
+set @time_lower = '2024-01-01 12:34:56.124000';
+set @time_upper = null;
+execute between_temporal using @time_lower, @time_upper, @time_lower, @time_upper;
+deallocate prepare between_temporal;
+
+set session time_zone = @between_saved_time_zone;
+drop database prepared_between_temporal;

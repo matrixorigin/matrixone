@@ -66,6 +66,40 @@ func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
 	)
 }
 
+func TestBetweenDatetimeTimestampNullBoundUsesSurvivingScale(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+
+	dates := []types.Datetime{
+		types.DatetimeFromClock(2024, 1, 1, 12, 34, 56, 123400),
+		types.DatetimeFromClock(2024, 1, 1, 12, 34, 56, 123600),
+	}
+	second := types.DatetimeFromClock(2024, 1, 1, 12, 34, 56, 0).ToTimestamp(time.UTC)
+	lowerType, upperType := types.T_timestamp.ToTypeWithScale(3), types.T_timestamp.ToTypeWithScale(6)
+	for _, test := range []struct {
+		name      string
+		lower     types.Timestamp
+		upper     types.Timestamp
+		lowerNull bool
+		upperNull bool
+		wantNull  []bool
+	}{
+		{"rounding up would reject an included value", 0, second + 123600, true, false, []bool{true, true}},
+		{"rounding down would include an excluded value", 0, second + 123200, true, false, []bool{false, false}},
+		{"null upper retains lower precision", second + 124000, 0, false, true, []bool{false, true}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, test.wantNull),
+				NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), dates, nil),
+				NewFunctionTestConstInput(lowerType, []types.Timestamp{test.lower}, []bool{test.lowerNull}),
+				NewFunctionTestConstInput(upperType, []types.Timestamp{test.upper}, []bool{test.upperNull}),
+			)
+		})
+	}
+}
+
 func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
