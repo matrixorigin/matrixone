@@ -1558,14 +1558,22 @@ func (builder *QueryBuilder) appendPerOuterLimitOne(
 	partitionKey, orderKey *plan.Expr,
 	ctx *BindContext,
 ) (int32, error) {
+	return builder.appendPartitionRowLimit(nodeID, ctx, []*plan.Expr{partitionKey}, []*plan.OrderBySpec{{
+		Expr: DeepCopyExpr(orderKey),
+		Flag: plan.OrderBySpec_INTERNAL,
+	}}, 1)
+}
+
+func (builder *QueryBuilder) appendPartitionRowLimit(nodeID int32, ctx *BindContext, keys []*plan.Expr, order []*plan.OrderBySpec, limit int64) (int32, error) {
 	windowTag := builder.genNewBindTag()
+	partition := make([]*plan.OrderBySpec, len(keys))
+	for i, key := range keys {
+		partition[i] = &plan.OrderBySpec{Expr: DeepCopyExpr(key), Flag: plan.OrderBySpec_INTERNAL}
+	}
 	partitionID := builder.appendNode(&plan.Node{
-		NodeType: plan.Node_PARTITION,
-		Children: []int32{nodeID},
-		OrderBy: []*plan.OrderBySpec{{
-			Expr: DeepCopyExpr(partitionKey),
-			Flag: plan.OrderBySpec_INTERNAL,
-		}},
+		NodeType:    plan.Node_PARTITION,
+		Children:    []int32{nodeID},
+		OrderBy:     partition,
 		BindingTags: []int32{windowTag},
 	}, ctx)
 
@@ -1578,11 +1586,8 @@ func (builder *QueryBuilder) appendPerOuterLimitOne(
 		Expr: &plan.Expr_W{W: &plan.WindowSpec{
 			WindowFunc:  rowNumberFunc,
 			Name:        "row_number",
-			PartitionBy: []*plan.Expr{DeepCopyExpr(partitionKey)},
-			OrderBy: []*plan.OrderBySpec{{
-				Expr: DeepCopyExpr(orderKey),
-				Flag: plan.OrderBySpec_INTERNAL,
-			}},
+			PartitionBy: keys,
+			OrderBy:     order,
 			Frame: &plan.FrameClause{
 				Type:  plan.FrameClause_ROWS,
 				Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, UnBounded: true},
@@ -1592,7 +1597,7 @@ func (builder *QueryBuilder) appendPerOuterLimitOne(
 	}
 	rowFilter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "<=", []*plan.Expr{
 		GetColExpr(rowNumberFunc.Typ, windowTag, 0),
-		makePlan2Int64ConstExprWithType(1),
+		makePlan2Int64ConstExprWithType(limit),
 	})
 	if err != nil {
 		return 0, err

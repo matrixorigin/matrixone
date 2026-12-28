@@ -1690,33 +1690,11 @@ func buildTablePairsFromCache(
 		return nil
 	}
 
-	// ID lookup scans a name-ordered BTree. Group requests by catalog scope
-	// so missing and dropped IDs do not each rescan all retained versions.
-	groups := make(map[[2]uint64][]int)
-	for i := range tbls {
-		key := [2]uint64{accs[i], dbs[i]}
-		groups[key] = append(groups[key], i)
-	}
 	cc := eng.(*Engine).GetLatestCatalogCache()
 	ts := snapshot.ToTimestamp()
-	items := make([]*cache.TableItem, len(tbls))
-	for key, indices := range groups {
-		if len(indices) == 1 {
-			i := indices[0]
-			items[i] = cc.GetTableByIdAndTime(uint32(key[0]), key[1], tbls[i], ts)
-			continue
-		}
-		ids := make([]uint64, len(indices))
-		for i, index := range indices {
-			ids[i] = tbls[index]
-		}
-		for i, item := range cc.GetTablesByIdAndTime(uint32(key[0]), key[1], ids, ts) {
-			items[indices[i]] = item
-		}
-	}
-
 	var pairs []tablePair
-	for i, item := range items {
+	for i := range tbls {
+		item := cc.GetTableByIdAndTime(uint32(accs[i]), dbs[i], tbls[i], ts)
 		if tbl, ok := buildTablePairFromItem(item, accs[i], dbs[i], tbls[i], snapshot, onlyUpdateTS); ok {
 			pairs = append(pairs, tbl)
 		}

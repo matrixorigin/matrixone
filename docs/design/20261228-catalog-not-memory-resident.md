@@ -6,19 +6,20 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 
 | Phase | Work item | PR | Status |
 | --- | --- | --- | --- |
-| 0 | Design (this document) | #36604 | in review |
+| 0 | Design (this document) | #36604 | merged |
 | **1** | **TN: do not allocate empty or duplicate structures** | | |
-| 1.1 | Object lists start from shared empty trees; maps on first insert | #36605 | in review |
-| 1.2 | Tables share equal tombstone schemas | #36605 | in review |
+| 1.1 | Object lists start from shared empty trees; maps on first insert | #36605 | merged |
+| 1.2 | Tables share equal tombstone schemas | #36605 | merged |
 | **2** | **CN: look up tables by ID** | | |
-| 2.1 | In-memory ID index instead of a scan of the account | #36606 | in review |
-| 2.2 | `GetRelationById` opens the table without resolving its name again | | planned |
+| 2.1 | In-memory ID index instead of a scan of the account | #36606 | merged |
+| 2.2 | `GetRelationById` opens the table without resolving its name again | #36611 | in review |
 | 2.3 | Resolve a name once, when binding; use the ID afterwards | | planned |
 | **3** | **CN: nothing resident per table** | | |
 | 3.1 | Load a definition by version from the catalog tables; compare with the resident copy in tests | | planned |
 | 3.2 | Account indexes, built on first use and evictable; change filter | | planned |
 | 3.3 | Startup without replaying `mo_tables` or `mo_columns` | | planned |
 | 3.4 | One 640 MiB budget with metrics | | planned |
+| 3.5 | The table statistics job does not load accounts that are not in use | | planned |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | | planned |
 | 4.2 | Checkpoint, GC, merge and storage usage stop walking all tables | | planned |
@@ -29,6 +30,9 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | | in progress |
 | 5.2 | Reduced-scale run after each phase | | planned |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
+| **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
+| 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | in review |
+| 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
 
@@ -156,6 +160,21 @@ Sub-item 4.1 is a detailed design. It must define which checkpoints a load may u
 - **When the budget is full of pinned definitions,** a load still succeeds for its caller but is not cached. The number of concurrent loads stays bounded. A definition above the size limit (1/32 of the budget, at most 16 MiB) is handled the same way.
 - **TN: a fixed budget for open tables**, proposed as 1 GiB, or about 150,000 tables with one data object each. Tables that cannot be unloaded yet may exceed it. In that case the TN starts a checkpoint, which makes them unloadable. Until phase 4 the TN still grows with the number of tables, at about 5 KB each.
 
+### Restart time
+
+SQL must be ready within 1 s of a restart, whatever the number of tables. This happens once per restart, so it has lower priority than the latency of connections and of queries on cold tables. Reading what a restart needs is not the limit: with 169,000 relations, the TN reads its checkpoint in 50 ms. The rest is work per table, and waiting. Measured with phase 3 applied, with TN and CNs started together:
+
+| Step | Time | Removed by |
+| --- | ---: | --- |
+| TN: create all tables from the checkpoint (`Replay-Catalog`) | 2.48 s | 4.5 |
+| TN: apply the object lists of all tables | 0.57 s | 4.5 |
+| TN: replay the log | 0.83 s | 4.5 in part, 6.2 |
+| TN: from the end of log replay to open | 0.51 s | 4.2, 4.5, 6.2 |
+| CN: notice that the TN is ready | up to 1 s, here 0.86 s | 6.1 |
+| CN: start, bootstrap check, first login | about 0.6 s | 6.2 |
+
+Item 6.1 was measured alone against `main`, with 6 restarts each. The time from the end of `open-tae` on the TN until a CN noticed it went from 432 ms (21 to 951) to 19 ms (3 to 37), median and range. 50 ms is the pause between two checks, not a limit: a check that itself is slow adds its own time.
+
 ### Not part of this work
 
 The two preallocated buffers (187 MiB and 92 MiB) do not scale with tables and deserve a separate small fix. Go heap settings are unchanged.
@@ -171,6 +190,7 @@ Component numbers are at 1M tables of the target shape. Every PR reports before/
 | 3 | CN catalog memory within 640 MiB, and unchanged when idle tables are added. First connection and first query within 0.5 s. Cold open at most 10 ms p50 and 50 ms p99 from local disk cache; object storage reported separately. Hot open no more than 5% slower than `main`. |
 | 4 | TN memory unchanged when unused tables are added. No catalog I/O in the ordered part of commit. TPC-C and sysbench within 3% of `main`. |
 | 5 | The acceptance test passes at full scale. |
+| 6 | SQL ready within 1 s of a restart, independent of the number of tables. |
 
 ## Acceptance test
 
@@ -190,11 +210,13 @@ Servers are restarted before the run, so that every table starts cold.
 - Cold open: the first select on a table, compared with the same select when warm **under the same load**. The first insert is reported separately, because it also opens the index tables.
 - Warm latency of each statement type, throughput, and errors.
 - Live heap and peak RSS of the TN and each CN, before and after. After a restart and before the load, they must not depend on the number of tables.
-- Creation rate and restart time.
+- Creation rate.
+- Restart time: from the start of the TN and CN processes, with the log service running, until both CNs answer a query.
 
 **Pass**
 
 - No errors and no wrong results.
+- SQL ready within 1 s of a restart.
 - Connect plus first query within 0.5 s p99, and the cold-open limits of phase 3.
 - CN catalog memory within 640 MiB, and the whole cluster runs on one 64 GB machine.
 - Warm latency and memory at full scale match a run with 1% of the accounts and the same sessions.
