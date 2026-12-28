@@ -31,7 +31,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.2 | Reduced-scale run after each phase | | planned |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
 | **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
-| 6.1 | A CN sees that the TN is ready within 50 ms, instead of polling once per second | this PR | in review |
+| 6.1 | A CN sees that the TN is ready within 50 ms, instead of polling once per second | #36610 | in review |
 | 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
