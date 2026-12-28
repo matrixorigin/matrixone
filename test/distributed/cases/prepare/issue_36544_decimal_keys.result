@@ -1,0 +1,63 @@
+drop table if exists decimal_keys;
+create table decimal_keys(id bigint primary key, k bigint unsigned, v int);
+insert into decimal_keys values (42,42,0),(43,null,0),(9007199254740992,0,0),(9007199254740993,18446744073709551615,0);
+prepare lookup_id from 'select id from decimal_keys where id=?';
+prepare lookup_k from 'select id from decimal_keys where not (?=k) order by id';
+prepare update_id from 'update decimal_keys set v=? where id=?';
+set @whole=cast(42.00 as decimal(22,2)), @frac=cast(42.50 as decimal(22,2)), @large=cast(9007199254740993.00 as decimal(22,2));
+set @maximum=cast(18446744073709551615.00 as decimal(22,2)), @n=null, @v=7;
+execute lookup_id using @whole;
+➤ id[-5,64,0]  𝄀
+42
+execute lookup_id using @large;
+➤ id[-5,64,0]  𝄀
+9007199254740993
+execute lookup_id using @frac;
+➤ id[-5,64,0]
+execute lookup_id using @n;
+➤ id[-5,64,0]
+execute lookup_id using @v;
+➤ id[-5,64,0]
+execute lookup_id using @whole;
+➤ id[-5,64,0]  𝄀
+42
+execute lookup_k using @frac;
+➤ id[-5,64,0]  𝄀
+42  𝄀
+9007199254740992  𝄀
+9007199254740993
+execute lookup_k using @maximum;
+➤ id[-5,64,0]  𝄀
+42  𝄀
+9007199254740992
+execute lookup_k using @n;
+➤ id[-5,64,0]
+prepare derived_key from 'select d.`id + 1` from (select id+1 from decimal_keys where id=?) d';
+set @i=42;
+execute derived_key using @i;
+➤ id + 1[-5,64,0]  𝄀
+43
+execute derived_key using @whole;
+➤ id + 1[-5,64,0]  𝄀
+43
+execute derived_key using @frac;
+➤ id + 1[-5,64,0]
+execute derived_key using @n;
+➤ id + 1[-5,64,0]
+execute derived_key using @i;
+➤ id + 1[-5,64,0]  𝄀
+43
+deallocate prepare derived_key;
+begin;
+execute update_id using @v,@frac;
+execute update_id using @v,@large;
+select id from decimal_keys where v=7;
+➤ id[-5,64,0]  𝄀
+9007199254740993
+rollback;
+select id from decimal_keys where v=7;
+➤ id[-5,64,0]
+deallocate prepare lookup_id;
+deallocate prepare lookup_k;
+deallocate prepare update_id;
+drop table decimal_keys;

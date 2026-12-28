@@ -5482,6 +5482,11 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	if listExpr, ok, err := bindSerialFuncOverExprList(ctx, name, args); ok || err != nil {
 		return listExpr, err
 	}
+	if name == "=" && len(args) == 2 && (args[0].GetP() != nil || args[1].GetP() != nil) {
+		if expr, err := bindIntegerEquality(ctx, args); expr != nil || err != nil {
+			return expr, err
+		}
+	}
 	if err := normalizeTimeStringComparisonArgs(ctx, name, args); err != nil {
 		return nil, err
 	}
