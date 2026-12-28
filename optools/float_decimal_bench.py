@@ -133,18 +133,24 @@ def main():
     args = ap.parse_args()
     if not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', args.database):
         ap.error('database must be a simple lowercase identifier')
-    if args.pilot and args.pilot.exists():
-        ap.error('refusing to overwrite an existing pilot plan')
-    if args.output.exists():
-        ap.error('output must be a new file')
     try:
-        if args.pilot:
-            output, pilot = args.output.resolve(), args.pilot.resolve()
-            # mkdir must traverse each original parent, even one followed by "..".
-            if (output == pilot
-                    or any(p.resolve() == pilot for p in args.output.parents)
-                    or any(p.resolve() == output for p in args.pilot.parents)):
-                ap.error('output and pilot plan must be distinct files and neither can contain the other')
+        # A missing component in "new/../keep" can hide an existing file.
+        pilot = args.pilot.resolve() if args.pilot else None
+        output = args.output.resolve()
+        if pilot and pilot.exists():
+            ap.error("refusing to overwrite an existing pilot plan")
+        if output.exists():
+            ap.error("output must be a new file")
+        # mkdir traverses the original parents, including "p" in "p/../p".
+        paths = (args.output, args.pilot) if args.pilot else (args.output,)
+        if output == pilot or any(
+            parent.resolve() in (output, pilot)
+            for path in paths
+            for parent in path.parents
+        ):
+            ap.error(
+                "output files must be distinct from each other and their parent directories"
+            )
         plan = load_plan(args.plan) if args.plan else {}
         args.output.parent.mkdir(parents=True, exist_ok=True)
         if args.pilot:
