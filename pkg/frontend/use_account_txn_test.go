@@ -36,7 +36,7 @@ import (
 func setupExecutionAccountTxn(t *testing.T) (*Session, *testTxnOp, *AccountRoutineManager, *ExecCtx) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
 	rt := &Routine{mc: newMigrateController()}

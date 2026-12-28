@@ -3148,8 +3148,8 @@ func TestLegacyRadixPrepareMigrationSyntax(t *testing.T) {
 }
 
 func TestUseAccountPreventsMigration(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
+	t.Cleanup(ses.Close)
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
 	ses.executionAccount.Store(&executionAccount{id: 42, name: "ua"})

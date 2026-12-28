@@ -2776,18 +2776,15 @@ func newMrsForRewriteRules(rows [][]interface{}) *MysqlResultSet {
 }
 
 func TestUseAccountRoleRulesUseLoginCatalog(t *testing.T) {
-	ses := newSes(&privilege{}, gomock.NewController(t))
-	defer ses.Close()
+	ses := newPrivilegeSession(t, &privilege{})
 	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: dumpName, UserID: dumpID, DefaultRole: moAdminRoleName, DefaultRoleID: moAdminRoleID})
 	ses.executionAccount.Store(&executionAccount{id: 42, name: "ua"})
 	ses.SetAccountId(42)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh, stub := stubBackgroundExec()
+	defer stub.Reset()
 	bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(moAdminRoleID)] = newMrsForInheritedRoleIdOfRoleId(nil)
 	ruleSQL := getSqlForRoleRulesOfRoleIDs([]int64{moAdminRoleID})
 	bh.sql2result[ruleSQL] = newMrsForRewriteRules(nil)
-	stub := gostub.StubFunc(&NewBackgroundExec, bh)
-	defer stub.Reset()
 
 	ctx := defines.AttachAccountId(t.Context(), 42)
 	_, err := captureRewritePolicy(ctx, ses)
