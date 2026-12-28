@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -70,8 +71,12 @@ func newShuffleForTest(seed int64) *rand.Rand {
 // engine packer pool for canonical key encoding.
 func newIssue26796Txn(t testing.TB) (*Transaction, *fileservice.Pool[*types.Packer]) {
 	t.Helper()
-	txn, pool := newIssue26796TxnWithTable(t, issue26796Table, issue26796TblID, issue26796TableDef())
-	return txn, pool
+	return newIssue26796TxnAt(t, timestamp.Timestamp{})
+}
+
+func newIssue26796TxnAt(t testing.TB, snapshot timestamp.Timestamp) (*Transaction, *fileservice.Pool[*types.Packer]) {
+	t.Helper()
+	return newIssue26796TxnWithTable(t, issue26796Table, issue26796TblID, issue26796TableDef(), snapshot)
 }
 
 // newIssue26796TxnWithTable registers one table under the given id and
@@ -82,6 +87,7 @@ func newIssue26796TxnWithTable(
 	tableName string,
 	tableID uint64,
 	tableDef *pbplan.TableDef,
+	snapshot timestamp.Timestamp,
 ) (*Transaction, *fileservice.Pool[*types.Packer]) {
 	t.Helper()
 	packerPool := fileservice.NewPool(
@@ -99,7 +105,8 @@ func newIssue26796TxnWithTable(
 		deletedBlocks:   &deletedBlocks{},
 		batchSelectList: make(map[*batch.Batch][]int64),
 	}
-	op := newWriteTxnOperatorForTest(t, txn)
+	op := newTxnOperatorForTestWithWorkspace(t, txn)
+	op.EXPECT().SnapshotTS().Return(snapshot).AnyTimes()
 	txn.op = op
 
 	db := &txnDatabase{
@@ -270,7 +277,7 @@ func issue26796PointRead(
 func TestWorkspaceSignedZeroPointRead(t *testing.T) {
 	def := issue26796TableDef()
 	def.Cols[0].Typ.Id = int32(types.T_float64)
-	txn, pool := newIssue26796TxnWithTable(t, issue26796Table, issue26796TblID, def)
+	txn, pool := newIssue26796TxnWithTable(t, issue26796Table, issue26796TblID, def, timestamp.Timestamp{})
 	mp := txn.proc.Mp()
 	bat := batch.NewWithSize(2)
 	bat.SetVector(0, vector.NewVec(types.T_float64.ToType(), mp))

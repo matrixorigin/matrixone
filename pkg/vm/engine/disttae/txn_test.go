@@ -2555,6 +2555,28 @@ func TestAlterTransferPreservesPartialDeletes(t *testing.T) {
 	require.Equal(t, []int64{7, 9}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[1]))
 }
 
+func TestTableWritePreservesSchemaSequenceAcrossBlocks(t *testing.T) {
+	for _, rows := range []int{options.DefaultBlockMaxRows, options.DefaultBlockMaxRows + 1} {
+		txn := newTransactionWithActivePKTableAt(t, "pk", timestamp.Timestamp{PhysicalTime: 42})
+		txn.tnStores = []DNStore{{}}
+		txn.writeWorkspaceThreshold = math.MaxUint64
+		txn.op.(*mock_frontend.MockTxnOperator).EXPECT().IsSnapOp().Return(false)
+		tbl := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
+		tbl.extraInfo = &api.SchemaExtra{NextColSeqnum: 17}
+		input := newInt64BatchForTest(t, txn.proc, []string{"pk"}, make([]int64, rows))
+		err := tbl.Write(t.Context(), input, []string{"pk"})
+		input.Clean(txn.proc.Mp())
+		require.NoError(t, err)
+		require.Len(t, txn.writes, (rows+options.DefaultBlockMaxRows-1)/options.DefaultBlockMaxRows)
+		require.Equal(t, int64(42), txn.pendingInsertMinSnapshotTS.PhysicalTime)
+		for _, entry := range txn.writes {
+			require.Equal(t, uint32(17), entry.writtenNextColSeqnum)
+			entry.bat.Clean(txn.workspaceMP())
+		}
+		txn.closeWorkspaceAllocation()
+	}
+}
+
 func TestTableWriteKeepsWorkspaceRowOffsetsBlockLocal(t *testing.T) {
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
 	defer txn.closeWorkspaceAllocation()

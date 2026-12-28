@@ -45,10 +45,11 @@ func TestScanReadersEncodeFilterKeysOnce(t *testing.T) {
 			require.Equal(t, uint64(len(keys)), encoded)
 		}
 
-		txn, _ := newIssue26796Txn(t)
+		snapshot := timestamp.Timestamp{PhysicalTime: 42}
+		txn, _ := newIssue26796TxnAt(t, snapshot)
 		txn.engine.fs = proc.GetFileService()
 		before := readutil.EncodePKRowsForTest()
-		readers, err := txn.engine.BuildBlockReaders(context.Background(), proc, timestamp.Timestamp{PhysicalTime: 42},
+		readers, err := txn.engine.BuildBlockReaders(context.Background(), proc, snapshot,
 			expr, issue26796TableDef(), partitionTestRanges(1, 2, 3, 4), num)
 		check(readers, err, readutil.EncodePKRowsForTest()-before)
 
@@ -57,7 +58,7 @@ func TestScanReadersEncodeFilterKeysOnce(t *testing.T) {
 		tbl.proc.Store(proc)
 		op := txn.op.(*mock_frontend.MockTxnOperator)
 		op.EXPECT().IsSnapOp().Return(false).AnyTimes()
-		op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 42}).AnyTimes()
+		require.Equal(t, snapshot, tbl.db.op.SnapshotTS())
 		data := readutil.NewBlockListRelationData(0,
 			readutil.WithPartitionState(logtailreplay.NewPartitionState("", false, issue26796TblID, false)))
 		for id := byte(1); id <= 4; id++ {

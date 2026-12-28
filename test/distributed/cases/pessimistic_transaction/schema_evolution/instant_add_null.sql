@@ -28,13 +28,34 @@ select count(*) as total, count(v) as non_null, count(child_only) as child_value
 create table medium_t (id int primary key);
 insert into medium_t values (1);
 alter table medium_t add column m mediumint default null, algorithm=instant;
-alter table medium_t add column u mediumint unsigned default null, algorithm=instant;
+alter table medium_t add column u mediumint unsigned default null;
 alter table medium_t add column n mediumint, algorithm=instant;
 alter table medium_t add column bad mediumint default 1, algorithm=instant;
 insert into medium_t (id) values (2);
 insert into medium_t values (3, -8388608, 16777215, 1);
 select id from medium_t where m is null and u is null and n is null order by id;
 select id from medium_t where m = -8388608 and u = 16777215 and n = 1;
+
+drop stage if exists instant_add_null_stage;
+create stage instant_add_null_stage url = 'file:///tmp/mo-instant-add-null-bvt-33035/';
+remove files from stage if exists 'stage://instant_add_null_stage/like_t/*';
+remove files from stage if exists 'stage://instant_add_null_stage/copy_t/*';
+create table medium_like like medium_t;
+dump table medium_like to 'stage://instant_add_null_stage/like_t' metadata only;
+load table like_restored from 'stage://instant_add_null_stage/like_t';
+insert into like_restored (id) values (4);
+select id from like_restored where m is null and u is null and n is null;
+alter table medium_t add column d mediumint default 7, algorithm=copy;
+-- @separator:table
+select mo_ctl('dn', 'flush', 'instant_add_null_bvt.medium_t');
+dump table medium_t to 'stage://instant_add_null_stage/copy_t' metadata only;
+load table copy_restored from 'stage://instant_add_null_stage/copy_t';
+insert into copy_restored (id) values (5);
+select id from copy_restored where m is null and u is null and n is null and d = 7 order by id;
+select id from copy_restored where m = -8388608 and u = 16777215 and n = 1 and d = 7;
+remove files from stage if exists 'stage://instant_add_null_stage/like_t/*';
+remove files from stage if exists 'stage://instant_add_null_stage/copy_t/*';
+drop stage instant_add_null_stage;
 
 alter table source_t alter column v set default 99;
 insert into source_t (id, s) values (4, 'd');

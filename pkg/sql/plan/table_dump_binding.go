@@ -2306,6 +2306,17 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					mode&tableDumpBindingLegacyFloat != 0 && sameHistoricalFloatBoundExpression(want, candidate) {
 					return true, nil
 				}
+				// LIKE and COPY retain the literal authored by instant ADD even
+				// when ordinary DDL binds DEFAULT NULL through an assignment
+				// cast. Require a successful bind and the exact literal for the
+				// declaration, then pin it in the archive for ordinary CREATE.
+				if mode == tableDumpBindingCurrent && candidate != nil && item.kind == "default" &&
+					item.col.Default.NullAbility && !item.col.Typ.NotNullable && !item.col.Typ.AutoIncr &&
+					strings.EqualFold(item.origin, "null") && isNullAstExpr(ast) &&
+					proto.Equal(want, typedNullExpr(tableDumpV1ReleaseColumn(item.col, target.Name).Typ)) {
+					sensitive = true
+					return true, nil
+				}
 				if item.kind == "generated" && mode&tableDumpBindingV42Binary != 0 &&
 					sameTableDumpLegacyBinaryAfterInplace(want, candidate) {
 					return true, nil

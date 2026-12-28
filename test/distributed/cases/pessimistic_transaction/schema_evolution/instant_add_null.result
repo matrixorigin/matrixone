@@ -31,7 +31,7 @@ select count(*) as total, count(v) as non_null, count(child_only) as child_value
 create table medium_t (id int primary key);
 insert into medium_t values (1);
 alter table medium_t add column m mediumint default null, algorithm=instant;
-alter table medium_t add column u mediumint unsigned default null, algorithm=instant;
+alter table medium_t add column u mediumint unsigned default null;
 alter table medium_t add column n mediumint, algorithm=instant;
 alter table medium_t add column bad mediumint default 1, algorithm=instant;
 invalid input: ALGORITHM=INSTANT is not supported. Reason: instant ADD COLUMN requires a nullable column with a NULL default. Try ALGORITHM=COPY.
@@ -44,6 +44,43 @@ select id from medium_t where m is null and u is null and n is null order by id;
 select id from medium_t where m = -8388608 and u = 16777215 and n = 1;
 ➤ id[4,32,0]  𝄀
 3
+drop stage if exists instant_add_null_stage;
+create stage instant_add_null_stage url = 'file:///tmp/mo-instant-add-null-bvt-33035/';
+remove files from stage if exists 'stage://instant_add_null_stage/like_t/*';
+remove files from stage if exists 'stage://instant_add_null_stage/copy_t/*';
+create table medium_like like medium_t;
+dump table medium_like to 'stage://instant_add_null_stage/like_t' metadata only;
+load table like_restored from 'stage://instant_add_null_stage/like_t';
+insert into like_restored (id) values (4);
+select id from like_restored where m is null and u is null and n is null;
+➤ id[4,32,0]  𝄀
+4
+alter table medium_t add column d mediumint default 7, algorithm=copy;
+select mo_ctl('dn', 'flush', 'instant_add_null_bvt.medium_t');
+➤ mo_ctl(dn, flush, instant_add_null_bvt.medium_t)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+dump table medium_t to 'stage://instant_add_null_stage/copy_t' metadata only;
+load table copy_restored from 'stage://instant_add_null_stage/copy_t';
+insert into copy_restored (id) values (5);
+select id from copy_restored where m is null and u is null and n is null and d = 7 order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+5
+select id from copy_restored where m = -8388608 and u = 16777215 and n = 1 and d = 7;
+➤ id[4,32,0]  𝄀
+3
+remove files from stage if exists 'stage://instant_add_null_stage/like_t/*';
+remove files from stage if exists 'stage://instant_add_null_stage/copy_t/*';
+drop stage instant_add_null_stage;
 alter table source_t alter column v set default 99;
 insert into source_t (id, s) values (4, 'd');
 alter table source_t alter column v drop default;

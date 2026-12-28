@@ -106,7 +106,8 @@ func newPrefetchBuildFixture(t *testing.T, objectCount, blocksPerObject int) *pr
 		allBlocks = append(allBlocks, blks)
 	}
 
-	txn, _ := newIssue26796Txn(t)
+	snapshot := timestamp.Timestamp{PhysicalTime: 42}
+	txn, _ := newIssue26796TxnAt(t, snapshot)
 	txn.engine.fs = fs
 	txn.engine.partitions = make(map[[2]uint64]*logtailreplay.Partition)
 	proc := testutil.NewProcess(t)
@@ -128,7 +129,7 @@ func newPrefetchBuildFixture(t *testing.T, objectCount, blocksPerObject int) *pr
 	tbl.tableDef = tableDef
 	op := txn.op.(*mock_frontend.MockTxnOperator)
 	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
-	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 42}).AnyTimes()
+	require.Equal(t, snapshot, tbl.db.op.SnapshotTS())
 
 	return &prefetchBuildFixture{
 		fs: fs, txn: txn, tbl: tbl, pState: pState,

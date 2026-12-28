@@ -208,6 +208,33 @@ func TestInstantAddNullDefault(t *testing.T) {
 			require.True(t, col.Default.Expr.GetLit().GetIsnull())
 			require.Equal(t, col.Typ, col.Default.Expr.Typ)
 			require.Equal(t, "null", strings.ToLower(col.Default.OriginString))
+			def := &plan.TableDef{Name: "copied", Cols: []*plan.ColDef{col}}
+			catalogDef := tableDumpDDLCatalog(def)
+			capture, err := AnalyzeTableDumpBindings(mock, catalogDef, catalogDef)
+			require.NoError(t, err)
+			if !isMediumIntPlanType(col.Typ) {
+				return
+			}
+			require.True(t, capture)
+			ordinary := tableDumpDDLCreate(t, mock, "create table copied (c "+tc.definition+")")
+			_, err = AnalyzeTableDumpBindings(mock, ordinary, ordinary)
+			require.NoError(t, err)
+			_, err = AnalyzeTableDumpBindings(mock, ordinary, def)
+			require.NoError(t, err)
+			for _, change := range []func(*plan.Default){
+				func(d *plan.Default) { d.Expr.Typ.Width = 32 },
+				func(d *plan.Default) { d.Expr.Typ.Id = int32(types.T_int64) },
+				func(d *plan.Default) { d.Expr.GetLit().Value = &plan.Literal_I32Val{I32Val: 1} },
+				func(d *plan.Default) { d.Expr.GetLit().Isnull = false },
+				func(d *plan.Default) { d.OriginString = "1" },
+				func(d *plan.Default) { d.OriginString = "(null)" },
+				func(d *plan.Default) { d.NullAbility = false },
+			} {
+				bad := DeepCopyTableDef(def, true)
+				change(bad.Cols[0].Default)
+				_, err = AnalyzeTableDumpBindings(mock, bad, bad)
+				require.ErrorContains(t, err, "cannot verify bound default expression c")
+			}
 		})
 	}
 }
