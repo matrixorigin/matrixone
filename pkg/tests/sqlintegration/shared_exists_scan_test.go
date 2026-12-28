@@ -81,9 +81,15 @@ func TestSharedExistsScan(t *testing.T) {
 			require.NoError(t, rows.Err())
 			return result.String()
 		}
-		firstKey := 0
-		check := func(rows *sql.Rows, err error) {
+		check := func(stmt *sql.Stmt, firstKey int) {
 			t.Helper()
+			var rows *sql.Rows
+			var err error
+			if stmt == nil {
+				rows, err = conn.QueryContext(ctx, q+" order by 1,2")
+			} else {
+				rows, err = stmt.QueryContext(ctx)
+			}
 			require.NoError(t, err)
 			defer rows.Close()
 			var got [][2]int
@@ -105,24 +111,22 @@ func TestSharedExistsScan(t *testing.T) {
 			exec(fmt.Sprintf("set max_dop=%d", dop))
 			require.Contains(t, explain(physical), "WitnessInputRows")
 			require.Contains(t, explain("explain analyze "+q), "inputRows=655360")
-			check(conn.QueryContext(ctx, q+" order by 1,2"))
+			check(nil, 0)
 			exec("set optimizer_hints='sharedWitness=1'")
 			require.NotContains(t, explain(physical), "WitnessInputRows")
-			check(conn.QueryContext(ctx, q+" order by 1,2"))
+			check(nil, 0)
 			exec("set optimizer_hints=''")
 		}
 		stmt, err := conn.PrepareContext(ctx, q+" order by 1,2")
 		require.NoError(t, err)
 		defer stmt.Close()
-		check(stmt.QueryContext(ctx))
-		check(stmt.QueryContext(ctx))
+		check(stmt, 0)
+		check(stmt, 0)
 		exec("begin")
 		exec("insert into f values (0,5,8,1,0)")
 		require.NotContains(t, explain(physical), "WitnessInputRows")
-		firstKey = 1638
-		check(stmt.QueryContext(ctx))
+		check(stmt, 1638)
 		exec("rollback")
-		firstKey = 0
-		check(stmt.QueryContext(ctx))
+		check(stmt, 0)
 	})
 }
