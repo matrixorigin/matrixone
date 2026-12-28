@@ -126,12 +126,25 @@ func PrepareSequenceProjection(execs []ExpressionExecutor) *SequenceProjection {
 // projection. Both the standalone operator and fused projections use it.
 func (p *SequenceProjection) Eval(proc *process.Process, input *batch.Batch, execs []ExpressionExecutor, output *batch.Batch) error {
 	batches := []*batch.Batch{input}
+	orderedWarnings := false
+	if p != nil {
+		if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+			previousGroup, previousColumn := proc.WarningColumnGroup, proc.WarningColumnOrdinal
+			proc.WarningColumnGroup = warnings.NewAssignmentColumnGroup()
+			orderedWarnings = true
+			defer func() { proc.WarningColumnGroup, proc.WarningColumnOrdinal = previousGroup, previousColumn }()
+		}
+	}
 	pos := 0
 	for i, exec := range execs {
+		if orderedWarnings {
+			proc.WarningColumnOrdinal = uint32(i)
+		}
 		if p != nil && pos < len(p.columns) && i == p.columns[pos] {
 			if pos == 0 {
 				err := proc.WithSequenceGate(func(child *process.Process) error {
 					child.WarningRowOffset = proc.WarningRowOffset
+					child.WarningColumnGroup = proc.WarningColumnGroup
 					return p.evalRows(child, input, execs)
 				})
 				if err != nil {
@@ -166,8 +179,8 @@ func dynamicTemporalScale(exec ExpressionExecutor) bool {
 }
 
 func (p *SequenceProjection) evalRows(proc *process.Process, input *batch.Batch, execs []ExpressionExecutor) error {
-	offset := proc.WarningRowOffset
-	defer func() { proc.WarningRowOffset = offset }()
+	offset, column := proc.WarningRowOffset, proc.WarningColumnOrdinal
+	defer func() { proc.WarningRowOffset, proc.WarningColumnOrdinal = offset, column }()
 	for row := 0; row < input.RowCount(); row++ {
 		proc.WarningRowOffset = offset + uint64(row)
 		window, err := input.Window(row, row+1)
@@ -176,6 +189,9 @@ func (p *SequenceProjection) evalRows(proc *process.Process, input *batch.Batch,
 		}
 		batches := []*batch.Batch{window}
 		for j, col := range p.columns {
+			if proc.WarningColumnGroup != 0 {
+				proc.WarningColumnOrdinal = uint32(col)
+			}
 			v, err := execs[col].Eval(proc, batches, nil)
 			if err != nil {
 				return err

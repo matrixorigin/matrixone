@@ -317,8 +317,9 @@ func appendIntegerAssignment[D constraints.Integer](proc *process.Process, read 
 		clipped := value.invalidFloat || value.overflow || value.magnitude > limit
 		if clipped {
 			if warnings != nil {
-				warnings.AddWarning(moerr.ER_WARN_DATA_OUT_OF_RANGE, func() string {
-					return fmt.Sprintf("Out of range value for %s assignment at row %d", result.GetType().Oid.String(), proc.WarningRowNumber(row))
+				ordinal := proc.WarningRowNumber(row)
+				warnings.AddIntegerAssignmentWarning(ordinal, proc.WarningColumnGroup, proc.WarningColumnOrdinal, func() string {
+					return fmt.Sprintf("Out of range value for %s assignment at row %d", result.GetType().Oid.String(), ordinal)
 				})
 			}
 			value.magnitude = limit

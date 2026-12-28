@@ -35,6 +35,10 @@ type WarningDiagnostic struct {
 	Code         uint16 `json:"code"`
 	Message      string `json:"message"`
 	ExpressionID uint32 `json:"expression_id,omitempty"`
+	// assignmentRow is local to the attempt; zero denotes an unordered condition.
+	assignmentRow    uint64
+	assignmentGroup  uint64
+	assignmentColumn uint32
 }
 
 // WarningDiagnosticBudget accounts for retained Go-heap diagnostic payloads.
@@ -102,18 +106,19 @@ type WarningDiagnosticSink interface {
 // WarningDiagnosticBatch belongs to one execution attempt. A failed attempt
 // can be discarded without publishing diagnostics from a later retry.
 type WarningDiagnosticBatch struct {
-	mu              sync.Mutex
-	budget          *WarningDiagnosticBudget
-	maxCount        int
-	notes           bool
-	total           uint64
-	groupConcatCuts uint64
-	charge          uint64
-	records         []WarningDiagnostic
-	sealed          bool
-	closed          bool
-	expressionCount uint32
-	expressions     []uint64
+	mu               sync.Mutex
+	budget           *WarningDiagnosticBudget
+	maxCount         int
+	notes            bool
+	total            uint64
+	groupConcatCuts  uint64
+	charge           uint64
+	records          []WarningDiagnostic
+	sealed           bool
+	closed           bool
+	expressionCount  uint32
+	expressions      []uint64
+	assignmentGroups uint64
 }
 
 func NewWarningDiagnosticBatch(maxCount int, notes bool, budget *WarningDiagnosticBudget) *WarningDiagnosticBatch {
@@ -143,6 +148,97 @@ func (b *WarningDiagnosticBatch) AddNote(code uint16, message func() string) {
 
 func (b *WarningDiagnosticBatch) AddWarning(code uint16, message func() string) {
 	b.add("Warning", code, message)
+}
+
+// NewAssignmentColumnGroup identifies one synchronous projection evaluation.
+// Ordinary column-major and already row-major writers do not need a group.
+func (b *WarningDiagnosticBatch) NewAssignmentColumnGroup() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.assignmentGroups++
+	return b.assignmentGroups
+}
+
+func assignmentWarningBefore(row, group uint64, column uint32, record WarningDiagnostic) bool {
+	return row < record.assignmentRow || (row == record.assignmentRow && group != 0 && group == record.assignmentGroup && column < record.assignmentColumn)
+}
+
+// AddIntegerAssignmentWarning retains the earliest offered rows even when a
+// vectorized projection visits later rows in one column before earlier rows in
+// another. Equal rows retain column order within a reordered projection and
+// evaluation order between write stages.
+// Retention is bounded by the same count and byte budget as other conditions.
+func (b *WarningDiagnosticBatch) AddIntegerAssignmentWarning(row, group uint64, column uint32, message func() string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if b.total != ^uint64(0) {
+		b.total++
+	}
+	if b.maxCount <= 0 {
+		return
+	}
+	last := len(b.records) - 1
+	for last >= 0 && b.records[last].assignmentRow == 0 {
+		last--
+	}
+	full := b.sealed || len(b.records) >= b.maxCount
+	if full && (last < 0 || !assignmentWarningBefore(row, group, column, b.records[last])) {
+		return
+	}
+	msg := BoundWarningMessage(message())
+	charge := WarningDiagnosticRecordBytes(msg)
+	if !full && b.budget.Reserve(charge) {
+		b.records = append(b.records, WarningDiagnostic{})
+		b.charge += charge
+		last = len(b.records) - 1
+	} else {
+		if !full {
+			b.sealed = true
+		}
+		// Replace later retained assignments when the earlier condition
+		// would otherwise be lost at the count or byte limit. Reserve only
+		// the additional charge so another producer cannot take the old
+		// reservation between release and replacement.
+		for last >= 0 && assignmentWarningBefore(row, group, column, b.records[last]) {
+			oldCharge := WarningDiagnosticRecordBytes(b.records[last].Message)
+			if charge <= oldCharge || b.budget.Reserve(charge-oldCharge) {
+				if charge < oldCharge {
+					b.budget.Release(oldCharge - charge)
+				}
+				b.charge = b.charge - oldCharge + charge
+				break
+			}
+			b.budget.Release(oldCharge)
+			b.charge -= oldCharge
+			b.sealed = true
+			copy(b.records[last:], b.records[last+1:])
+			b.records[len(b.records)-1] = WarningDiagnostic{}
+			b.records = b.records[:len(b.records)-1]
+			last--
+			for last >= 0 && b.records[last].assignmentRow == 0 {
+				last--
+			}
+		}
+		if last < 0 || !assignmentWarningBefore(row, group, column, b.records[last]) {
+			return
+		}
+	}
+	// Shift only assignment records: unrelated diagnostics keep their slots.
+	record := WarningDiagnostic{Level: "Warning", Code: moerr.ER_WARN_DATA_OUT_OF_RANGE, Message: msg, assignmentRow: row, assignmentGroup: group, assignmentColumn: column}
+	b.records[last] = record
+	for previous := last - 1; previous >= 0; previous-- {
+		if b.records[previous].assignmentRow == 0 {
+			continue
+		}
+		if !assignmentWarningBefore(row, group, column, b.records[previous]) {
+			break
+		}
+		b.records[last], b.records[previous] = b.records[previous], record
+		last = previous
+	}
 }
 
 func (b *WarningDiagnosticBatch) SetExpressionCount(count uint32) {
@@ -395,6 +491,11 @@ func (b *WarningDiagnosticBatch) TakeRemoteWithCuts() (uint64, []WarningDiagnost
 	b.expressions = nil
 	b.total, b.records, b.charge = 0, nil, 0
 	b.closed = true
+	for i := range records {
+		records[i].assignmentRow = 0
+		records[i].assignmentGroup = 0
+		records[i].assignmentColumn = 0
+	}
 	return total, records, expressions, budget, charge, sealed, cuts
 }
 

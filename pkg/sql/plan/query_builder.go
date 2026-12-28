@@ -2812,11 +2812,14 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		// Rewrite DISTINCT to AGG
 		node.NodeType = plan.Node_AGG
 		preNode := builder.qry.Nodes[node.Children[0]]
-		node.GroupBy = make([]*Expr, len(preNode.ProjectList))
+		// An assignment marker is an aggregate payload of the representative
+		// row and must not participate in DISTINCT's equality keys.
+		visibleWidth := len(preNode.ProjectList) - len(node.AggList)
+		node.GroupBy = make([]*Expr, visibleWidth)
 		node.ProjectList = make([]*Expr, len(preNode.ProjectList))
 		node.SpillMem = builder.aggSpillMem
 
-		for i, prjExpr := range preNode.ProjectList {
+		for i, prjExpr := range preNode.ProjectList[:visibleWidth] {
 			node.GroupBy[i] = &plan.Expr{
 				Typ: prjExpr.Typ,
 				Expr: &plan.Expr_Col{
@@ -2838,6 +2841,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 		}
 
+		for i, payload := range node.AggList {
+			node.ProjectList[visibleWidth+i] = GetColExpr(payload.Typ, -2, int32(i))
+		}
 		remapping = childRemapping
 
 	case plan.Node_VALUE_SCAN:
@@ -9951,6 +9957,7 @@ func (builder *QueryBuilder) bindValues(
 	}
 	valuesBinder := NewWhereBinder(builder, ctx)
 	ctx.binder = valuesBinder
+	boundSourceParams := builder.hasBoundIntegerAssignmentSourceParams()
 	for i := 0; i < colCnt; i++ {
 		rowSetData.Cols[i] = &plan.ColData{Data: make([]*plan.RowsetExpr, 0, rowCount)}
 
@@ -9970,11 +9977,15 @@ func (builder *QueryBuilder) bindValues(
 			if i < len(ctx.numericProjectionTypes) &&
 				isNumericAssignmentTarget(ctx.numericProjectionTypes[i]) {
 				target := ctx.numericProjectionTypes[i]
+				bareBoundParam := false
+				if boundSourceParams {
+					_, bareBoundParam = unwrapParenExpr(valuesClause.Rows[j][i]).(*tree.ParamExpr)
+				}
 				if (builder.qry.StmtType == plan.Query_INSERT || builder.qry.StmtType == plan.Query_UPDATE) &&
-					builder.isPreparedSpecialAssignmentParam(target, valuesClause.Rows[j][i]) {
+					(builder.isPreparedSpecialAssignmentParam(target, valuesClause.Rows[j][i]) || bareBoundParam) {
 					planExpr, err = valuesBinder.BindExpr(valuesClause.Rows[j][i], 0, true)
-					if err == nil && types.T(target.Id).IsInteger() {
-						planExpr, err = builder.forceAssignmentCastExpr(planExpr, target, builder.isInsertIgnore)
+					if err == nil && (types.T(target.Id).IsInteger() || bareBoundParam) {
+						planExpr, err = builder.bindIntegerAssignmentSourceParam(planExpr)
 					}
 				} else {
 					planExpr, err = valuesBinder.bindNumericExprWithContext(valuesClause.Rows[j][i], 0, &target)

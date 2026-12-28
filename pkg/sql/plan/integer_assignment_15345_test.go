@@ -87,9 +87,8 @@ func TestIntegerAssignment15345ValuesRowPrepared(t *testing.T) {
 	node, _, err := builder.bindValues(ctx, values)
 	require.NoError(t, err)
 	expr := builder.qry.Nodes[node].RowsetData.Cols[0].Data[0].Expr
-	require.Equal(t, "cast_ignore", expr.GetF().GetFunc().GetObjName())
-	require.NotNil(t, expr.GetF().Args[0].GetP())
-	require.Equal(t, int32(types.T_uint64), expr.Typ.Id)
+	require.NotNil(t, expr.GetP())
+	require.Equal(t, int32(types.T_text), expr.Typ.Id)
 }
 
 func TestIntegerAssignment15345GeneratedCastCompatibility(t *testing.T) {

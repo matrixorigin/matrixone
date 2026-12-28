@@ -4592,13 +4592,24 @@ func (c *Compile) setProjection(node *plan.Node, s *Scope) {
 
 func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) ([]*Scope, error) {
 	gn := new(plan.Node)
-	gn.GroupBy = make([]*plan.Expr, len(node.ProjectList))
+	// An integer-assignment marker is a representative payload, not a
+	// DISTINCT key. The planner appends its aggregate after the visible
+	// columns; keep the normal set equality domain exactly as before.
+	visibleWidth := len(node.ProjectList) - len(node.AggList)
+	gn.GroupBy = make([]*plan.Expr, visibleWidth)
+	gn.AggList = node.AggList
 	for i := range gn.GroupBy {
 		gn.GroupBy[i] = plan2.DeepCopyExpr(node.ProjectList[i])
 		gn.GroupBy[i].Typ.NotNullable = false
 	}
 	var err error
-	gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, node)
+	keyNode := node
+	if len(node.AggList) != 0 && len(node.GroupBy) != 0 {
+		keys := *node
+		keys.GroupBy = node.GroupBy[:visibleWidth]
+		keyNode = &keys
+	}
+	gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, keyNode)
 	if err != nil {
 		return nil, err
 	}
@@ -4610,12 +4621,16 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 	op := constructGroup(gn, true, c.proc, c.preparedGroupConcatMaxLen)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
-	if len(gn.GroupBy) != len(node.ProjectList) {
+	if len(gn.GroupBy) != visibleWidth {
 		// The canonical key participates in hashing, not in the UNION output.
 		trim := projection.NewArgument()
 		trim.ProjectList = make([]*plan.Expr, len(node.ProjectList))
 		for i, expr := range node.ProjectList {
-			trim.ProjectList[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
+			position := i
+			if i >= visibleWidth {
+				position += len(gn.GroupBy) - visibleWidth
+			}
+			trim.ProjectList[i] = plan2.GetColExpr(expr.Typ, 0, int32(position))
 		}
 		trim.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		rs.setRootOperator(trim)

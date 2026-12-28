@@ -16,6 +16,7 @@ package function
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -386,5 +387,48 @@ func TestIntegerAssignment15345StrictPreparedNumeric(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[uint64](rs.GetResultVector(), 0))
 		})
+	}
+}
+
+// Exercise the same cast entry point used by vectorized projections with a
+// later-row warning delivered before an earlier row. The byte budget is
+// deliberately exhausted before the earlier row arrives.
+func TestIntegerAssignment15345WarningRetention(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	source, err := vector.NewConstFixed(types.T_int64.ToType(), int64(300), 1, proc.Mp())
+	require.NoError(t, err)
+	defer source.Free(proc.Mp())
+	target := types.T_uint8.ToType()
+	dst := vector.NewVec(target)
+	defer dst.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(target, proc.Mp())
+	defer result.Free()
+	message := "Out of range value for TINYINT UNSIGNED assignment at row "
+	for _, budgetLimit := range []uint64{4096, process.WarningDiagnosticRecordBytes(message + "100")} {
+		for _, limit := range []int{0, 1, 2, 3} {
+			t.Run(fmt.Sprintf("%d_%d", budgetLimit, limit), func(t *testing.T) {
+				budget := process.NewWarningDiagnosticBudget(budgetLimit)
+				warnings := process.NewWarningDiagnosticBatch(limit, true, budget)
+				proc.SetWarningDiagnosticBatch(warnings)
+				defer warnings.Discard()
+				for _, row := range []int{100, 101, 1, 2} {
+					proc.WarningRowOffset = uint64(row - 1)
+					require.NoError(t, result.PreExtendAndReset(1))
+					require.NoError(t, NewAssignIgnoreCast([]*vector.Vector{source, dst}, result, proc, 1, nil))
+				}
+				total, records, owner, charge, _ := warnings.Take()
+				defer owner.Release(charge)
+				require.EqualValues(t, 4, total)
+				retained := limit
+				if budgetLimit < 4096 {
+					retained = min(retained, 1)
+				}
+				require.Len(t, records, retained)
+				for i, row := range []int{1, 2, 100}[:retained] {
+					require.Equal(t, message+fmt.Sprint(row), records[i].Message)
+				}
+			})
+		}
 	}
 }

@@ -15,6 +15,8 @@
 package colexec
 
 import (
+	"fmt"
+	"math"
 	"strconv"
 	"testing"
 
@@ -148,4 +150,55 @@ func TestSequenceProjectionTemporalScale(t *testing.T) {
 	exec.Free()
 	p.Free(proc)
 	require.Equal(t, base, proc.Mp().CurrNB())
+}
+
+// SequenceProjection evaluates its ordered subset before ordinary columns
+// following the first sequence column. Retention must still respect the
+// statement's column positions for equal row ordinals.
+func TestIntegerAssignment15345SequenceWarningColumns(t *testing.T) {
+	for _, limit := range []int{1, 2, 3} {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			source := types.T_int64.ToType()
+			targets := []types.T{types.T_uint8, types.T_uint16, types.T_uint32}
+			var exprs []*plan.Expr
+			for _, oid := range targets {
+				target := oid.ToType()
+				fn, err := function.GetFunctionByName(proc.Ctx, "cast_ignore", []types.Type{source, target})
+				require.NoError(t, err)
+				typ := plan.Type{Id: int32(oid)}
+				exprs = append(exprs, &plan.Expr{Typ: typ, Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "cast_ignore"}, Args: []*plan.Expr{
+					{Typ: plan.Type{Id: int32(source.Oid)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
+					{Typ: typ, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+				}}}})
+			}
+			execs, err := NewExpressionExecutorsFromPlanExpressions(proc, exprs)
+			require.NoError(t, err)
+			defer func() {
+				for _, exec := range execs {
+					exec.Free()
+				}
+			}()
+			p := &SequenceProjection{columns: []int{0, 2}, values: make([]*vector.Vector, 2)}
+			defer p.Free(proc)
+			input := batch.NewWithSize(1)
+			input.Vecs[0] = vector.NewVec(source)
+			defer input.Clean(proc.Mp())
+			require.NoError(t, vector.AppendFixedList(input.Vecs[0], []int64{math.MaxInt64, math.MaxInt64}, nil, proc.Mp()))
+			input.SetRowCount(2)
+			output := batch.NewWithSize(3)
+			warnings := process.NewWarningDiagnosticBatch(limit, true, process.NewWarningDiagnosticBudget(4096))
+			defer warnings.Discard()
+			proc.SetWarningDiagnosticBatch(warnings)
+			require.NoError(t, p.Eval(proc, input, execs, output))
+			total, records, budget, charge, _ := warnings.Take()
+			defer budget.Release(charge)
+			require.EqualValues(t, 6, total)
+			require.Len(t, records, limit)
+			for i, record := range records {
+				require.Equal(t, fmt.Sprintf("Out of range value for %s assignment at row 1", targets[i].String()), record.Message)
+			}
+		})
+	}
 }

@@ -1196,6 +1196,28 @@ func initExecuteStmtParamWithResolverInSession(
 	} else if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, len(preparePlan.ParamTypes)); err != nil {
 		return nil, nil, nil, originSQL, false, err
 	}
+	// A relational source containing bare markers needs the runtime numeric
+	// domains before its filters, sort keys and set coercions are bound. Keep
+	// this execution's plan separate from the saved PREPARE generation.
+	executionPlan := preparePlan.Plan
+	integerSourceTypes := plan2.NeedsIntegerAssignmentSourceTypes(executionPlan)
+	if integerSourceTypes {
+		specialized, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt,
+			func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan.Plan, error) {
+				previous := compiler.GetContext()
+				bindingContext := plan2.WithIntegerAssignmentSourceParams(previous, cwft.proc, prepareStmt.parameters)
+				if bindPublicationParams {
+					bindingContext = plan2.WithQueryPublicationPrepareParams(bindingContext, cwft.proc)
+				}
+				compiler.SetContext(bindingContext)
+				defer compiler.SetContext(previous)
+				return buildPlan(ctx, ses, compiler, stmt)
+			})
+		if err != nil {
+			return nil, nil, nil, "", false, err
+		}
+		executionPlan = specialized.GetDcl().GetPrepare().Plan
+	}
 	// A cached prepared Compile already owns a materialized worker topology.
 	// Explicit scheduling intent must be evaluated for this execution, so it
 	// cannot reuse a topology compiled under the prepare-time defaults. Keep a
@@ -1206,7 +1228,7 @@ func initExecuteStmtParamWithResolverInSession(
 	cwft.hasPreparedSchedulingSQLMode = true
 	cwft.preparedSchedulingSQL = originSQL
 	retComp := prepareStmt.compile
-	if executionSes.IsBackgroundSession() || queryPublicationPlanIsDynamic(preparePlan.Plan) {
+	if executionSes.IsBackgroundSession() || queryPublicationPlanIsDynamic(preparePlan.Plan) || integerSourceTypes {
 		// A cached compile owns pipelines tied to the client process used at
 		// PREPARE time. A procedure executes with a distinct background process.
 		retComp = nil
@@ -1228,7 +1250,7 @@ func initExecuteStmtParamWithResolverInSession(
 	}
 	// A rejected EXECUTE must not publish an expanded limit to its handle.
 	prepareStmt.groupConcatMaxLen = groupConcatMaxLen
-	return retComp, preparePlan.Plan, executionStmt, originSQL, owned, nil
+	return retComp, executionPlan, executionStmt, originSQL, owned, nil
 }
 
 func prepareSchemaAccountID(currentAccountID uint32, obj *plan.ObjectRef) uint32 {
@@ -1432,7 +1454,7 @@ func buildExecuteUserParams(
 }
 
 func shouldCachePrepareCompile(p *plan.Plan) bool {
-	if queryPublicationPlanIsDynamic(p) {
+	if queryPublicationPlanIsDynamic(p) || plan2.NeedsIntegerAssignmentSourceTypes(p) {
 		return false
 	}
 	if p == nil {
@@ -1658,8 +1680,11 @@ func buildPlanForCompileRetry(
 		if warningContext == nil {
 			warningContext = ctx
 		}
-		compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(
-			warningContext, plan2.JSONMergeWarningInternalReprepare))
+		warningContext = plan2.WithJSONMergeWarningOrigin(warningContext, plan2.JSONMergeWarningInternalReprepare)
+		if plan2.NeedsIntegerAssignmentSourceTypes(prepared.PreparePlan) {
+			warningContext = plan2.WithIntegerAssignmentSourceParams(warningContext, compilerContext.GetProcess(), prepared.parameters)
+		}
+		compilerContext.SetContext(warningContext)
 		defer compilerContext.SetContext(currentContext)
 	}
 	// No permission verification is required when retry execute buildPlan.

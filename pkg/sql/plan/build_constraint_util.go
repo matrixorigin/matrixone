@@ -1192,6 +1192,11 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	targetType Type,
 	isIgnore bool,
 ) (*Expr, error) {
+	if builder.isPrepareStatement && types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) {
+		if value, matched, err := builder.projectedIntegerParamAssignment(expr, targetType, isIgnore); matched || err != nil {
+			return value, err
+		}
+	}
 	if builder.isPrepareStatement && (isEnumOrSetPlanType(&targetType) || types.T(targetType.Id).IsInteger()) {
 		// A projection can drop a parameter's runtime numeric kind. The
 		// projected value must still supply NULLs introduced by an outer join.

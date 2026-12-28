@@ -426,3 +426,166 @@ func TestIntegerAssignment15345R2Wire(t *testing.T) {
 		})
 	})
 }
+
+func TestIntegerAssignment15345R3Wire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, query string, args ...any) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query, args...)
+			require.NoError(t, err, query)
+		}
+		scalar := func(t *testing.T, query, want string) {
+			t.Helper()
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&got))
+			require.Equal(t, want, got, query)
+		}
+		warningsAt := func(t *testing.T, total int, suffixes ...string) {
+			t.Helper()
+			require.EqualValues(t, total, wire.LastWarningCount(t))
+			warnings := readShowWarnings(t, ctx, conn)
+			require.Len(t, warnings, len(suffixes))
+			for i, suffix := range suffixes {
+				require.EqualValues(t, 1264, warnings[i].Code)
+				require.True(t, strings.HasSuffix(warnings[i].Message, suffix), "%+v", warnings)
+			}
+		}
+		exec(t, "CREATE TABLE relational(v TINYINT UNSIGNED)")
+		for _, tc := range []struct {
+			name, source, want string
+			args               []any
+			warnings           []string
+		}{
+			{"filtered_out", "SELECT x FROM (VALUES ROW(?), ROW(?)) AS d(x) WHERE x=255", "0:0", []any{300, 400}, nil},
+			{"filtered_in", "SELECT x FROM (VALUES ROW(?), ROW(?)) AS d(x) WHERE x>350", "1:255", []any{300, 400}, []string{"at row 1"}},
+			{"union_distinct", "(VALUES ROW(?) UNION DISTINCT VALUES ROW(?))", "2:510", []any{300, 400}, []string{"at row 1", "at row 2"}},
+			{"limit", "(VALUES ROW(?), ROW(?) ORDER BY column_0 LIMIT 1)", "1:1", []any{300, 1}, nil},
+			{"numeric_order", "(VALUES ROW(?), ROW(?) ORDER BY column_0 LIMIT 1)", "1:99", []any{100, 99}, nil},
+			{"union_order", "(SELECT ? UNION DISTINCT SELECT ? ORDER BY 1 LIMIT 1)", "1:99", []any{100, 99}, nil},
+			{"literal_filter", "SELECT x FROM (VALUES ROW(300), ROW(400)) AS d(x) WHERE x>350", "1:255", nil, []string{"at row 1"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "DELETE FROM relational")
+				stmt, err := conn.PrepareContext(ctx, "INSERT IGNORE INTO relational "+tc.source)
+				require.NoError(t, err)
+				defer stmt.Close()
+				for range 2 {
+					_, err = stmt.ExecContext(ctx, tc.args...)
+					require.NoError(t, err)
+					warningsAt(t, len(tc.warnings), tc.warnings...)
+					scalar(t, "SELECT CONCAT(COUNT(*),':',COALESCE(SUM(v),0)) FROM relational", tc.want)
+					exec(t, "DELETE FROM relational")
+				}
+			})
+		}
+		t.Run("mixed_marker_union", func(t *testing.T) {
+			exec(t, "CREATE TABLE marker_union(v BIGINT UNSIGNED)")
+			stmt, err := conn.PrepareContext(ctx, "INSERT IGNORE INTO marker_union SELECT ? UNION DISTINCT SELECT ?")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, second := range []any{int64(1), "1"} {
+				exec(t, "DELETE FROM marker_union")
+				_, err = stmt.ExecContext(ctx, math.Nextafter(math.Exp2(64), 0), second)
+				require.NoError(t, err)
+				warningsAt(t, 0)
+				scalar(t, "SELECT GROUP_CONCAT(CAST(v AS CHAR) ORDER BY v) FROM marker_union", "1,18446744073709549568")
+			}
+			exec(t, "DELETE FROM marker_union")
+			_, err = stmt.ExecContext(ctx, 1.5, "1e2")
+			require.Error(t, err)
+			scalar(t, "SELECT COUNT(*) FROM marker_union", "0")
+		})
+		t.Run("sql_execute_numeric_domains", func(t *testing.T) {
+			exec(t, "CREATE TABLE marker_sql(v BIGINT UNSIGNED)")
+			exec(t, "PREPARE marker_p FROM 'INSERT IGNORE INTO marker_sql SELECT ? UNION DISTINCT SELECT ?'")
+			defer exec(t, "DEALLOCATE PREPARE marker_p")
+			for _, tc := range []struct{ assignment, want string }{
+				{"CAST(100000008 AS FLOAT)", "1,100000008"},
+				{"CAST(18446744073709549567 AS DECIMAL(20,0))", "1,18446744073709549567"},
+				{"CAST(18446744073709551614 AS UNSIGNED)", "1,18446744073709551614"},
+				{"NULL", "1"},
+			} {
+				exec(t, "DELETE FROM marker_sql")
+				exec(t, "SET @marker_a="+tc.assignment+",@marker_b=1")
+				exec(t, "EXECUTE marker_p USING @marker_a,@marker_b")
+				warningsAt(t, 0)
+				scalar(t, "SELECT GROUP_CONCAT(CAST(v AS CHAR) ORDER BY v) FROM marker_sql", tc.want)
+				scalar(t, "SELECT COUNT(*) FROM marker_sql", "2")
+			}
+			exec(t, "DELETE FROM marker_sql")
+			exec(t, "SET @marker_a=CAST(1.5 AS DOUBLE),@marker_b='1.5'")
+			_, err := conn.ExecContext(ctx, "EXECUTE marker_p USING @marker_a,@marker_b")
+			require.Error(t, err)
+			scalar(t, "SELECT COUNT(*) FROM marker_sql", "0")
+		})
+		t.Run("mixed_marker_equal_display", func(t *testing.T) {
+			exec(t, "CREATE TABLE marker_display(v BIGINT UNSIGNED)")
+			exec(t, "SET @marker_f=CAST(100000008 AS FLOAT), @marker_s='100000010'")
+			for i, tc := range []struct{ source, want string }{
+				{"SELECT x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) WHERE id=1", "100000008"},
+				{"SELECT DISTINCT x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) WHERE id=1", "100000008"},
+				{"SELECT x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) WHERE id=1 GROUP BY x", "100000008"},
+				{"SELECT ? UNION ALL SELECT ?", "100000008,100000010"},
+				{"SELECT ? UNION DISTINCT SELECT ? WHERE FALSE", "100000008"},
+				{"SELECT ? UNION DISTINCT SELECT ?", "100000010"},
+			} {
+				t.Run(fmt.Sprint(i), func(t *testing.T) {
+					exec(t, "DELETE FROM marker_display")
+					exec(t, "PREPARE display_p FROM 'INSERT IGNORE INTO marker_display "+tc.source+"'")
+					defer exec(t, "DEALLOCATE PREPARE display_p")
+					exec(t, "EXECUTE display_p USING @marker_f,@marker_s")
+					warningsAt(t, 0)
+					scalar(t, "SELECT GROUP_CONCAT(CAST(v AS CHAR) ORDER BY v) FROM marker_display", tc.want)
+				})
+			}
+		})
+		t.Run("outer_null_and_constant_arm", func(t *testing.T) {
+			exec(t, "CREATE TABLE marker_outer(v BIGINT UNSIGNED)")
+			exec(t, "INSERT IGNORE INTO marker_outer SELECT d.x FROM (VALUES ROW(1)) AS l(id) LEFT JOIN (VALUES ROW(?)) AS d(x) ON l.id=0", math.Exp2(64))
+			warningsAt(t, 0)
+			scalar(t, "SELECT COUNT(*) FROM marker_outer WHERE v IS NULL", "1")
+			exec(t, "DELETE FROM marker_outer")
+			exec(t, "INSERT IGNORE INTO marker_outer SELECT ? UNION DISTINCT SELECT 1", math.Nextafter(math.Exp2(64), 0))
+			warningsAt(t, 0)
+			scalar(t, "SELECT GROUP_CONCAT(CAST(v AS CHAR) ORDER BY v) FROM marker_outer", "1,18446744073709549568")
+			exec(t, "DELETE FROM marker_outer")
+			exec(t, "INSERT IGNORE INTO marker_outer SELECT ? UNION DISTINCT SELECT CAST(1 AS DECIMAL(3,0))", math.Nextafter(math.Exp2(64), 0))
+			warningsAt(t, 0)
+			scalar(t, "SELECT GROUP_CONCAT(CAST(v AS CHAR) ORDER BY v) FROM marker_outer", "1,18446744073709549568")
+		})
+		exec(t, "CREATE TABLE warning_order(id INT PRIMARY KEY,a TINYINT UNSIGNED,b SMALLINT UNSIGNED)")
+		for _, mode := range []string{"select", "update", "values", "odku", "generated"} {
+			for _, limit := range []int{1, 2, 3} {
+				t.Run(fmt.Sprintf("%s_%d", mode, limit), func(t *testing.T) {
+					exec(t, "DELETE FROM warning_order")
+					exec(t, "SET SESSION sql_mode=''")
+					defer exec(t, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
+					exec(t, fmt.Sprintf("SET SESSION max_error_count=%d", limit))
+					defer exec(t, "SET SESSION max_error_count=64")
+					switch mode {
+					case "select":
+						exec(t, "INSERT IGNORE INTO warning_order SELECT x,y,z FROM (VALUES ROW(1,1,70000), ROW(2,300,70000)) AS d(x,y,z) ORDER BY x")
+					case "update":
+						exec(t, "INSERT INTO warning_order VALUES (1,1,1),(2,1,1)")
+						exec(t, "UPDATE IGNORE warning_order SET a=CASE WHEN id=1 THEN 1 ELSE 300 END,b=70000 ORDER BY id")
+					case "values":
+						exec(t, "INSERT IGNORE INTO warning_order VALUES (1,1,70000),(2,300,70000)")
+					case "odku":
+						exec(t, "INSERT INTO warning_order VALUES (1,1,1),(2,1,1)")
+						exec(t, "INSERT INTO warning_order VALUES (1,1,1),(2,1,1) ON DUPLICATE KEY UPDATE a=CASE WHEN id=1 THEN 1 ELSE 300 END,b=70000")
+					case "generated":
+						exec(t, "CREATE TABLE generated_order(id INT PRIMARY KEY,n INT,m INT,a TINYINT UNSIGNED GENERATED ALWAYS AS (n) STORED,b SMALLINT UNSIGNED GENERATED ALWAYS AS (m) STORED)")
+						defer exec(t, "DROP TABLE generated_order")
+						exec(t, "INSERT IGNORE INTO generated_order(id,n,m) VALUES (1,1,70000),(2,300,70000)")
+					}
+					warningsAt(t, 3, []string{"SMALLINT UNSIGNED assignment at row 1", "TINYINT UNSIGNED assignment at row 2", "SMALLINT UNSIGNED assignment at row 2"}[:limit]...)
+					table := "warning_order"
+					if mode == "generated" {
+						table = "generated_order"
+					}
+					scalar(t, "SELECT GROUP_CONCAT(CONCAT(a,':',b) ORDER BY id) FROM "+table, "1:65535,255:65535")
+				})
+			}
+		}
+	})
+}
