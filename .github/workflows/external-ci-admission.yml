@@ -87,8 +87,9 @@ jobs:
   receipt:
     needs: decide
     if: needs.decide.outputs.receipt != ''
-    name: Admission receipt ${{ needs.decide.outputs.receipt }}
+    name: Admission receipt
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - run: echo 'Admission recorded. No PR code executed in this workflow.'
+      - name: Confirm ${{ needs.decide.outputs.receipt }}
+        run: echo 'Admission recorded. No PR code executed in this workflow.'

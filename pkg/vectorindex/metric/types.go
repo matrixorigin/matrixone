@@ -217,11 +217,9 @@ func MaxFloat[T types.RealNumbers]() T {
 	}
 }
 
-// DistanceTransformHnsw converts a raw usearch distance to the value MO's SQL distance
-// function named by the QUERY returns, so an index-served score and the scalar distance
-// agree in the float32 domain both live in (see RoundDistanceToElemDomain for why that is
-// float32-domain agreement, not bitwise equality). Every conversion is monotonic and the
-// caller applies it after the result heap is ordered, so ranking is unaffected.
+// DistanceTransformHnsw converts USearch's float32 result to the SQL distance
+// after ranking. Native byte inner products that need wider output bypass
+// this rounding step in HnswSearch.searchOnce.
 //
 // usearch is the only backend needing this HERE: the Go CPU kernels already return MO's
 // convention (InnerProduct returns -a·b), and cuVS output is negated inside cgo/cuvs
@@ -259,15 +257,10 @@ func DistanceTransformIvfflat(dist float64, origMetricType, metricType MetricTyp
 	return RoundDistanceToElemDomain(dist)
 }
 
-// RoundDistanceToElemDomain rounds a distance into the float32 domain MO's vector distance functions
-// use. usearch/cuvs return distances in float32 (usearch.h: typedef float usearch_distance_t), and
-// the scalar l2_distance / l2_distance_sq / inner_product / cosine_distance likewise deliver a
-// float32-precision value for every supported base type (float32 and the narrow bf16/f16/int8/uint8,
-// computed via float32; cuvs has no float64 vectors at all). Standardizing every path on this one
-// domain brings an index-served distance and the scalar one into the same precision, so they agree
-// in the float32 domain and neither a projected value nor a pushed range predicate carries a
-// float64 tail the other lacks (#29040 / #29050). It is a trivial float32 round-trip -- the
-// compiler inlines it, so there is no per-row cost.
+// RoundDistanceToElemDomain keeps float32-domain scalar and index scores
+// comparable in projections and pushed range predicates (#29040 / #29050).
+// Integer inner products can require all 32 integer bits. Rounding them
+// here would merge distinct scores.
 //
 // This is float32-domain agreement, NOT bitwise equality. The two paths can still differ by up to
 // one float32 ULP at an exact boundary: usearch accumulates in float32 SIMD whose order varies by

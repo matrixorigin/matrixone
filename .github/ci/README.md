@@ -94,6 +94,10 @@ the exact head and post one new PR comment containing only
 the commit page. This permits CI only. The contributor can keep using the
 same branch.
 
+- A writer who submitted a PR before activation need not push again
+  when GitHub can still confirm the original submission and successful CI.
+  The next Mergify update verifies the entire chain of up to eight clean
+  merges. If the evidence is missing, push a fresh commit as the writer.
 - If someone else pushes to a writer's personal fork, review the new
   commit and use the same approval command. GitHub must confirm the push
   came from someone other than the owner. If that record is unavailable,
@@ -103,8 +107,11 @@ same branch.
   the new head and approve that SHA. The source record alone runs no tests.
 - `External CI request` asks Mergify to deliver a label event. The
   `ci:run-approved` label carries no authorization. Do not add it by hand.
-- `External CI admission` records the verified revision. Follow the selected
-  MatrixOne ALL CI run for tests and `CI Required` for the result.
+- `External CI admission` records the verified revision. For the first
+  approved run, follow `Approved PR CI`. Subsequent verified updates run
+  under `MatrixOne ALL CI`. Both use the same tests and `CI Required`.
+  Ordinary labels on main can leave a skipped approval run. They never
+  start ALL CI, cancel another revision or reserve a cleanup runner.
 - A verified clean Mergify merge of main reruns the same jobs. External
   approval lasts 24 hours from the original comment and covers up to eight
   such updates. A contributor push, rebase, manual merge or change to the

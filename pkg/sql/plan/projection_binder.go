@@ -132,10 +132,6 @@ func isNRange(f *tree.FrameClause) bool {
 	return true
 }
 
-func (b *ProjectionBinder) makeFrameConstValue(expr tree.Expr, typ *plan.Type) (*plan.Expr, error) {
-	return makeWindowFrameConstValue(b.baseBindExpr, b.builder.compCtx.GetProcess(), b.GetContext(), expr, typ)
-}
-
 func (b *ProjectionBinder) resetInterval(e *Expr) (*Expr, error) {
 	return resetWindowIntervalExpr(b.GetContext(), b.builder.compCtx.GetProcess(), e)
 }

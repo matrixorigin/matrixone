@@ -53,6 +53,20 @@ func filteredSearch(
 	exact bool,
 	allowByKeys bool,
 ) (keys []usearch.Key, distances []float32, err error) {
+	return searchInto(index, query, limit, f, exact, allowByKeys, xcall.UsearchFilteredSearch, metric.CheckFiniteDists)
+}
+
+// FilteredSearch64 uses the same membership and exact-search selection as
+// FilteredSearchUnsafeWithMembership, with wide distance slots for integer IP.
+func FilteredSearch64(index *usearch.Index, query unsafe.Pointer, limit uint, f docfilter.MembershipFilter, exact bool) ([]usearch.Key, []float64, error) {
+	return searchInto(index, query, limit, f, exact, true, xcall.UsearchFilteredSearch64, metric.CheckFiniteDists64)
+}
+
+func searchInto[D float32 | float64](
+	index *usearch.Index, query unsafe.Pointer, limit uint, f docfilter.MembershipFilter, exact, allowByKeys bool,
+	searchFn func(*xcall.UsearchSearch, unsafe.Pointer, []uint64, []D) (int, error),
+	check func([]D, string) error,
+) (keys []usearch.Key, distances []D, err error) {
 	handle := unsafe.Pointer(index.GetHandle())
 	if handle == nil {
 		panic("index is uninitialized")
@@ -63,7 +77,7 @@ func filteredSearch(
 	}
 
 	if limit == 0 {
-		return []usearch.Key{}, []float32{}, nil
+		return []usearch.Key{}, []D{}, nil
 	}
 
 	// The filter's C handle + kind. A nil filter means "unfiltered" and leaves the
@@ -74,7 +88,7 @@ func filteredSearch(
 	}
 
 	keys = make([]usearch.Key, limit)
-	distances = make([]float32, limit)
+	distances = make([]D, limit)
 	conf := index.GetConfig()
 	search := xcall.UsearchSearch{
 		Index:      handle,
@@ -89,14 +103,14 @@ func filteredSearch(
 			search.MetricKind = int64(conf.Metric.CValue())
 		}
 	}
-	found, err := xcall.UsearchFilteredSearch(&search, query, keys, distances)
+	found, err := searchFn(&search, query, keys, distances)
 	runtime.KeepAlive(f)
 	if err != nil {
 		return nil, nil, err
 	}
 	keys = keys[:found]
 	distances = distances[:found]
-	if err := metric.CheckFiniteDists(distances, "vector index search"); err != nil {
+	if err := check(distances, "vector index search"); err != nil {
 		return nil, nil, err
 	}
 	return keys, distances, nil
