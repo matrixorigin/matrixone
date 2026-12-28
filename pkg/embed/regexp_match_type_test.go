@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,6 +53,25 @@ func TestRegexpMatchTypeAndCapturesOverMySQLProtocol(t *testing.T) {
 			_, _ = conn.ExecContext(ctx, "DROP DATABASE IF EXISTS "+database)
 		}()
 		exec("USE " + database)
+
+		t.Run("return_option_bounds", func(t *testing.T) {
+			for _, suffix := range []string{"", ", 'c'"} {
+				for _, option := range []int{0, 1, 127, 128, 256, -129} {
+					q := fmt.Sprintf("SELECT REGEXP_INSTR('abc', 'b', 1, 1, %d%s)", option, suffix)
+					var pos int
+					err := conn.QueryRowContext(ctx, q).Scan(&pos)
+					if option == 0 || option == 1 {
+						require.NoError(t, err, q)
+						require.Equal(t, 2+option, pos, q)
+						continue
+					}
+					var serverErr *mysql.MySQLError
+					require.ErrorAs(t, err, &serverErr, q)
+					require.Equal(t, uint16(1210), serverErr.Number, q)
+					require.Equal(t, "HY000", string(serverErr.SQLState[:]), q)
+				}
+			}
+		})
 
 		t.Run("match_type_flags_and_precedence", func(t *testing.T) {
 			var iPos, cPos, icPos, ciPos, emptyPos, muLF, muCR, dotN, dotC, endOpt int64

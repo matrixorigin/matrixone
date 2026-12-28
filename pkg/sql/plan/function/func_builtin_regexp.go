@@ -731,14 +731,20 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 	positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
 	var occurrences vector.FunctionParameterWrapper[int64]
-	var resultOption vector.FunctionParameterWrapper[int8]
+	var resultOption vector.FunctionParameterWrapper[int64]
+	var legacyOption vector.FunctionParameterWrapper[int8]
 	var matchTypes vector.FunctionParameterWrapper[types.Varlena]
 	var defaultCI bool
 	if len(parameters) >= 4 {
 		occurrences = vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
 	}
 	if len(parameters) >= 5 {
-		resultOption = vector.GenerateFunctionFixedTypeParameter[int8](parameters[4])
+		// Plans bound before the return option was widened carry an int8 vector.
+		if parameters[4].GetType().Oid == types.T_int8 {
+			legacyOption = vector.GenerateFunctionFixedTypeParameter[int8](parameters[4])
+		} else {
+			resultOption = vector.GenerateFunctionFixedTypeParameter[int64](parameters[4])
+		}
 	}
 	if len(parameters) == 6 {
 		matchTypes = vector.GenerateFunctionStrParameter(parameters[5])
@@ -768,9 +774,12 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 			if occurrences != nil {
 				ocur, null4 = occurrences.GetValue(i)
 			}
-			resOp, null5 := int8(0), false
+			resOp, null5 := int64(0), false
 			if resultOption != nil {
 				resOp, null5 = resultOption.GetValue(i)
+			} else if legacyOption != nil {
+				opt, isNull := legacyOption.GetValue(i)
+				resOp, null5 = int64(opt), isNull
 			}
 			if !null2 {
 				pat := functionUtil.QuickBytesToStr(v2)
@@ -2032,10 +2041,10 @@ func regularReplaceLiteral(reg *regexp.Regexp, str, repl string, startByte int, 
 // it depends on the value of retOption, if 0 then return start, if 1 then return end.
 // return 0 if match failed.
 func (rs *regexpSet) regularInstr(pat string, str string, pos, occurrence int64, retOption int8) (index int64, err error) {
-	return rs.regularInstrWithMatchType(pat, str, pos, occurrence, retOption, "")
+	return rs.regularInstrWithMatchType(pat, str, pos, occurrence, int64(retOption), "")
 }
 
-func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occurrence int64, retOption int8, pureMatchType string) (index int64, err error) {
+func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occurrence int64, retOption int64, pureMatchType string) (index int64, err error) {
 	start := regexpStartOffset(str, pos)
 	reg, ext, err := rs.compileRegexpForSubject(pat, pureMatchType, str[start:], regexp2MaxPatternBytes)
 	if err != nil {
@@ -2061,7 +2070,7 @@ func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occu
 		if err != nil || m == nil {
 			return 0, err
 		}
-		return pos + int64(m.Index) + int64(retOption)*int64(m.Length), nil
+		return pos + int64(m.Index) + retOption*int64(m.Length), nil
 	}
 	match, found := regexpNthMatchFrom(reg, str[start:], 0, occurrence)
 	if !found {
