@@ -649,6 +649,14 @@ func andExactCompare[T, C exactOrdered](values []T, bound C, op ExactScanOp, wor
 	case ExactScanLT:
 		andExactLT(values, bound, words)
 	case ExactScanLE:
+		// A block with at most exactSparseBits rows always takes the sparse loop.
+		if exactSIMD32[T]() && ^C(0) < 0 && len(values) > exactSparseBits {
+			// [MinInt32, bound] in signed order starts at the sign bit in
+			// uint32. Subtraction wraps when the range crosses zero.
+			const first = uint32(1 << 31)
+			andExactRange(values, first, uint32(bound)-first, words)
+			return
+		}
 		andExactLE(values, bound, words)
 	case ExactScanGT:
 		andExactGT(values, bound, words)
@@ -932,6 +940,10 @@ func andExactRange[T exactOrdered, U exactUnsigned](values []T, lo, span U, word
 				word &^= b2u(U(rows[i])-lo > span) << (uint(i) & 63)
 			}
 			words[w] = word
+			continue
+		}
+		if exactSIMD32[T]() && len(rows) == 64 {
+			words[w] = word & exactRange32((*[64]T)(rows), uint32(lo), uint32(span))
 			continue
 		}
 		var m uint64

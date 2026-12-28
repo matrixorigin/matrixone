@@ -79,6 +79,10 @@ func andExactColumns[T, C exactOrdered](a, b *vector.Vector, op ExactScanOp, wor
 				m |= b2u(C(xs[i]) != C(ys[i])) << (uint(i) & 63)
 			}
 		case ExactScanLT:
+			if exactSIMD32[T]() && ^C(0) < 0 && len(xs) == 64 {
+				m = exactColumnsLT32((*[64]T)(xs), (*[64]T)(ys))
+				break
+			}
 			for i := range xs {
 				m |= b2u(C(xs[i]) < C(ys[i])) << (uint(i) & 63)
 			}
