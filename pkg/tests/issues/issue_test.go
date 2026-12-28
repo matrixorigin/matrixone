@@ -1009,6 +1009,12 @@ func TestIssue35405LockserviceFencingIsolation(t *testing.T) {
 		require.ErrorAs(t, longErr, &longCodeErr, "long SQL returned %v", longErr)
 		require.Equal(t, moerr.ErrCannotCommitOnInvalidCN, longCodeErr.ErrorCode())
 
+		// The abort worker can cancel SQL while pending commits still keep the
+		// CN fenced. Wait for TN to clear the fence before starting a new txn.
+		require.Eventually(t, func() bool {
+			return !allocator.HasInvalidService(lockSID)
+		}, 10*time.Second, 10*time.Millisecond, "TN did not clear the fence for %s", lockSID)
+
 		// Post-Resume admission must succeed, and re-inserting key 0 proves the
 		// interrupted long txn rolled back its workspace and released its row lock.
 		err = exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
