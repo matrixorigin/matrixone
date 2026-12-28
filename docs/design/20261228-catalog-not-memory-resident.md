@@ -12,7 +12,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 1.2 | Tables share equal tombstone schemas | #36605 | merged |
 | **2** | **CN: look up tables by ID** | | |
 | 2.1 | In-memory ID index instead of a scan of the account | #36606 | merged |
-| 2.2 | `GetRelationById` opens the table without resolving its name again | #36611 | in review |
+| 2.2 | `GetRelationById` opens the table without resolving its name again | #36611 | merged |
 | 2.3 | Resolve a name once, when binding; use the ID afterwards | | planned |
 | **3** | **CN: nothing resident per table** | | |
 | 3.1 | Load an account when it is first used, and evict it; compare with a cache of the whole catalog in tests | #36612 | in review |
@@ -32,7 +32,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.2 | Reduced-scale run after each phase | | planned |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
 | **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
-| 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | in review |
+| 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
 | 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
