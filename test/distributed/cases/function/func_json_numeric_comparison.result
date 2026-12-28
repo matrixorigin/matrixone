@@ -74,4 +74,32 @@ select id,flag from t where id<=3 order by id;
 1  ¦  1  𝄀
 2  ¦  0  𝄀
 3  ¦  0
+create table large_numbers(id int primary key, doc json, k bigint, hit int default 0);
+insert into large_numbers(id,doc,k) values (1,'{"a":1152921504606846976.0}',1152921504606846976),(2,'{"a":1152921504606846976.0}',1152921504606847000),(3,'{"a":1152921504606846976}',1152921504606846976);
+select id from large_numbers where doc->'$.a'=1152921504606846976 order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select id from large_numbers where 1152921504606846975<doc->'$.a' and doc->'$.a'<1152921504606846977 order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select id from large_numbers where 1152921504606847000=doc->'$.a' order by id;
+➤ id[4,32,0]
+select b.id from large_numbers a join large_numbers b on b.k=json_extract(a.doc,'$.a') where a.id=1 order by b.id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+3
+update large_numbers set hit=1 where json_extract(doc,'$.a')=k;
+select id from large_numbers where hit=1 order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+3
+select id from large_numbers where doc->'$.a'=cast(1152921504606847000 as double) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
 drop database json_numeric_comparison;

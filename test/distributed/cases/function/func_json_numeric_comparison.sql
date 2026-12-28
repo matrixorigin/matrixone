@@ -33,4 +33,16 @@ delete from t where 1.5=doc->'$.a';
 select id from t where id<=3 order by id;
 rollback;
 select id,flag from t where id<=3 order by id;
+
+-- The exact DOUBLE 2^60 prints as 1152921504606847000. Check the IDs,
+-- since a wrong-row UPDATE also reports two affected rows.
+create table large_numbers(id int primary key, doc json, k bigint, hit int default 0);
+insert into large_numbers(id,doc,k) values (1,'{"a":1152921504606846976.0}',1152921504606846976),(2,'{"a":1152921504606846976.0}',1152921504606847000),(3,'{"a":1152921504606846976}',1152921504606846976);
+select id from large_numbers where doc->'$.a'=1152921504606846976 order by id;
+select id from large_numbers where 1152921504606846975<doc->'$.a' and doc->'$.a'<1152921504606846977 order by id;
+select id from large_numbers where 1152921504606847000=doc->'$.a' order by id;
+select b.id from large_numbers a join large_numbers b on b.k=json_extract(a.doc,'$.a') where a.id=1 order by b.id;
+update large_numbers set hit=1 where json_extract(doc,'$.a')=k;
+select id from large_numbers where hit=1 order by id;
+select id from large_numbers where doc->'$.a'=cast(1152921504606847000 as double) order by id;
 drop database json_numeric_comparison;

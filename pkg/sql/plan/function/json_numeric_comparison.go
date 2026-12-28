@@ -62,6 +62,29 @@ func compareJSONTextParam(doc bytejson.ByteJson, param []byte) (int, error) {
 	return bytes.Compare(data, param), err
 }
 
+// For exact SQL peers, keep the integer represented by a large JSON DOUBLE.
+// At and above 2^53 every finite binary64 is integral, but its shortest
+// round-trip decimal can denote another integer (e.g. 2^60 + 24 for 2^60).
+// Keep fractional values and comparisons against FLOAT/DOUBLE unchanged.
+func exactJSONOperand(v bytejson.ByteJson) bytejson.ByteJson {
+	if v.Type != bytejson.TpCodeFloat64 {
+		return v
+	}
+	f := v.GetFloat64()
+	if math.Abs(f) < 1<<53 || math.IsInf(f, 0) || math.IsNaN(f) {
+		return v
+	}
+	switch {
+	case f >= 0 && f < 1<<64:
+		return bytejson.ByteJson{Type: bytejson.TpCodeUint64, Data: binary.LittleEndian.AppendUint64(nil, uint64(f))}
+	case f < 0 && f >= math.MinInt64:
+		return bytejson.ByteJson{Type: bytejson.TpCodeInt64, Data: binary.LittleEndian.AppendUint64(nil, uint64(int64(f)))}
+	default:
+		// DECIMAL can still represent integers beyond the 64-bit range.
+		return newTypedByteJson(bytejson.TpCodeDecimal, strconv.FormatFloat(f, 'f', 0, 64))
+	}
+}
+
 func compareJSONNumber(doc, number bytejson.ByteJson, single bool) (int, error) {
 	// NULL has already been handled. Every nonnumeric JSON category,
 	// including booleans, sorts after a SQL number.
@@ -69,7 +92,7 @@ func compareJSONNumber(doc, number bytejson.ByteJson, single bool) (int, error) 
 		return 1, nil
 	}
 	if number.Type != bytejson.TpCodeFloat64 {
-		return compareJSONOverlapNumeric(doc, number), nil
+		return compareJSONOverlapNumeric(exactJSONOperand(doc), number), nil
 	}
 	f, err := jsonComparisonFloat(doc, single)
 	if err != nil {
@@ -208,6 +231,7 @@ func appendJSONNumericKey(buf []byte, value bytejson.ByteJson, domain types.T) (
 		}
 		return appendJSONFloatKey(buf, f), nil
 	}
+	value = exactJSONOperand(value)
 	switch value.Type {
 	case bytejson.TpCodeInt64:
 		return scaledJSONKey(strconv.AppendInt(buf, value.GetInt64(), 10), 0), nil
@@ -285,6 +309,7 @@ func jsonNumericKey(parameters []*vector.Vector, result vector.FunctionResultWra
 // rounding it, or a nonnumber into an unknown predicate by returning NULL.
 func jsonIntegerValue(doc bytejson.ByteJson) types.Decimal128 {
 	unmatched := types.Decimal128{B64_127: 1}
+	doc = exactJSONOperand(doc)
 	switch doc.Type {
 	case bytejson.TpCodeInt64:
 		return types.Decimal128FromInt64(doc.GetInt64())

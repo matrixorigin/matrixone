@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -917,5 +918,62 @@ func TestJSONNumericParameterTypes(t *testing.T) {
 func TestJSONIntegerKeyDecimalZero(t *testing.T) {
 	for _, v := range []string{"-0", "0.00", "0e-5", "0e20", "-0.00e-5"} {
 		require.Equal(t, types.Decimal128{}, jsonIntegerValue(newTypedByteJson(bytejson.TpCodeDecimal, v)), v)
+	}
+}
+
+func TestJSONIntegralDoubleAgainstExactPeers(t *testing.T) {
+	// The shortest decimal that round-trips to 2^60 is 24 larger than
+	// its exact value. Use the stored binary value as the independent oracle.
+	for _, tc := range []struct {
+		value float64
+		peer  any
+		want  int
+	}{
+		{1 << 60, int64(1 << 60), 0},
+		{1 << 60, int64(1<<60 - 1), 1},
+		{1 << 60, int64(1<<60 + 1), -1},
+		{1 << 60, int64(1152921504606847000), -1},
+		{-1 << 60, int64(-1 << 60), 0},
+		{-1 << 60, int64(-1152921504606847000), 1},
+		{-1 << 63, int64(math.MinInt64), 0},
+		{1 << 63, int64(math.MaxInt64), 1},
+		{1 << 63, uint64(1 << 63), 0},
+		{1 << 63, uint64(9223372036854776000), -1},
+		{1 << 64, uint64(math.MaxUint64), 1},
+		{1 << 60, "1152921504606846976.00", 0},
+		{1 << 60, "1152921504606846976.01", -1},
+		{1 << 64, "18446744073709551616", 0},
+		{-1 << 64, "-18446744073709551616", 0},
+		{1 << 80, "1208925819614629174706176", 0},
+		{1 << 80, "1208925819614629200000000", -1},
+		{0.1, "0.10", 0},
+		{1 << 60, float64(1152921504606847000), 0},
+	} {
+		doc, err := bytejson.CreateByteJSON(tc.value)
+		require.NoError(t, err)
+		peer, err := bytejson.CreateByteJSON(tc.peer)
+		require.NoError(t, err)
+		domain := types.T_int64
+		switch n := tc.peer.(type) {
+		case string:
+			domain = types.T_decimal128
+			peer = newTypedByteJson(bytejson.TpCodeDecimal, n)
+		case float64:
+			domain = types.T_float64
+		case uint64:
+			domain = types.T_uint64
+		}
+		cmp, err := compareJSONNumber(doc, peer, false)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, cmp, "comparison of %v with %v", tc.value, tc.peer)
+		if domain.IsInteger() {
+			assert.Equal(t, tc.want == 0, jsonIntegerValue(doc) == jsonIntegerValue(peer), "integer key for %v and %v", tc.value, tc.peer)
+			continue
+		}
+		a, err := appendJSONNumericKey(nil, doc, domain)
+		require.NoError(t, err)
+		b, err := appendJSONNumericKey(nil, peer, domain)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want == 0, string(a) == string(b), "key for %v and %v", tc.value, tc.peer)
 	}
 }
