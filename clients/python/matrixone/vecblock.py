@@ -149,7 +149,7 @@ class VecBlockBatch:
             lut = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=self.elements.device)
             lo = lut[(self.elements & 0xF).long()]
             hi = lut[(self.elements >> 4).long()]
-            vals = torch.stack([lo, hi], dim=2).reshape(len(self), -1)[:, : self.dim]
+            vals = torch.stack([lo, hi], dim=2).flatten(1)[:, : self.dim]
         # MatrixOne's order: element * (global * blockScale), each product rounded to float32. Where
         # global * blockScale is below the smallest normal float32, the product is element *
         # blockScale * global in float64, rounded once to float32.
@@ -246,7 +246,7 @@ def quantize(x, fmt: str) -> VecBlockBatch:
         div = torch.where(amax > 0, torch.exp2(e), torch.ones_like(e))
         q = (blocks / div[:, :, None]).to(torch.float32).to(torch.float8_e4m3fn).view(torch.uint8)
         q = torch.where((q & 0x7F) == 0, torch.zeros_like(q), q)
-        elems = q.reshape(n, -1)[:, :dim].contiguous()
+        elems = q.flatten(1)[:, :dim].contiguous()
         return _finite(VecBlockBatch(fmt, dim, elems, codes.contiguous(), glob), x)
 
     vmax = xd.abs().amax(dim=1)
@@ -273,7 +273,7 @@ def quantize(x, fmt: str) -> VecBlockBatch:
     pick = torch.where(a == mags[hi], hi, pick)
     code = pick.to(torch.uint8) | torch.where(q < 0, 8, 0).to(torch.uint8)
     code = torch.where(pick == 0, torch.zeros_like(code), code)
-    code = code.reshape(n, -1)[:, :dim]
+    code = code.flatten(1)[:, :dim]
     if dim % 2:
         code = torch.cat([code, torch.zeros((n, 1), dtype=torch.uint8, device=x.device)], dim=1)
     elems = (code[:, 0::2] | (code[:, 1::2] << 4)).contiguous()

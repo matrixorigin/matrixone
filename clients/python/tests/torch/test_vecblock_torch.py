@@ -62,6 +62,14 @@ def test_quantize_equals_matrixone():
     assert vecblock.quantize(f32([VECF4_INPUT]), "vecf4").to_cells() == [VECF4_CELL]
 
 
+@pytest.mark.parametrize("fmt", ["vecf8", "vecf4"])
+def test_quantize_zero_rows(fmt):
+    batch = vecblock.quantize(torch.empty((0, 32)), fmt)
+    assert len(batch) == 0
+    assert batch.to_cells() == []
+    assert batch.to_float().shape == (0, 32)
+
+
 def test_round_trip():
     x = torch.randn(37, 70, generator=torch.Generator().manual_seed(1)) * 10
     for fmt in ("vecf8", "vecf4"):
