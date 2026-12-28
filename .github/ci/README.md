@@ -126,6 +126,11 @@ same branch.
   If Mergify syncs while an approval is being recorded, CI waits for the
   receipt for that PR and commit. An ordinary outside push with no approval
   request or receipt skips the wait.
+- If preflight reports that admission is still queued or running after
+  a sync, follow the linked run. No tests start and `CI Required` stays
+  outstanding. After the receipt succeeds, choose **Re-run all jobs** on
+  the original **MatrixOne ALL CI** run for the current head. A new push
+  or approval is unnecessary. If admission failed, inspect that run first.
 - On main, separate submissions by PR and commit. Before cancelling
   obsolete tests, check the live head even if the new run already finished.
   Keep the selected run for the same commit and leave other PRs alone.
