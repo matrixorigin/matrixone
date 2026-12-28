@@ -7592,6 +7592,23 @@ func applyExplicitCollation(ctx context.Context, bc *BindContext, expr *Expr, co
 	if !ok {
 		return expr, nil
 	}
+	// COLLATE itself is a text-domain consumer (including ORDER BY and
+	// DISTINCT keys). Resolve pending binary provenance of a composed text
+	// value before stamping rank 0, while retaining the established behavior
+	// of a value whose own domain is binary.
+	if bc != nil && isCollatedTextIdentity(id) && (expr.GetCol() != nil || expr.GetCorr() != nil || expr.GetSub() != nil || expr.GetF() != nil) {
+		if owner, ok := bc.binder.(interface{ getBuilder() *QueryBuilder }); ok && owner.getBuilder() != nil {
+			walk := &likeCollationWalk{ctx: ctx, builder: owner.getBuilder()}
+			res := walk.resolveExpr(expr, bc)
+			if res.hasBinary && !res.col.colIdentityIsBinary() {
+				var err error
+				expr, err = walk.coerceWeakerBinaryExpr(expr, stringCollation{identity: id, rank: 0}, bc)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	oid := types.T(expr.Typ.Id)
 	needsCast := expr.GetV() != nil ||
 		(expr.GetLit() != nil && expr.GetLit().IsBin) ||

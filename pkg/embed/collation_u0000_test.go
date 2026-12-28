@@ -3025,6 +3025,57 @@ func TestCollationU0000IgnorableWeights(t *testing.T) {
 									require.Contains(t, badDeepErr.Error(), "Cannot convert string")
 								})
 
+								t.Run("R31_pending_binary_consumption_wire", func(t *testing.T) {
+									exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")
+									exec("CREATE TABLE r31_t (id INT PRIMARY KEY, x VARCHAR(12), v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, u VARCHAR(12) COLLATE utf8mb4_unicode_ci, k VARBINARY(12))")
+									exec("INSERT INTO r31_t VALUES (1,'a','a','a',0xff)")
+									const source = " FROM r31_t CROSS JOIN (SELECT 0xff AS y) d"
+									const projected = " FROM (SELECT id, CONCAT(x,d.y) AS s" + source + ") z"
+									for _, tc := range []struct{ name, query string }{
+										{"resolved_none", "SELECT CONCAT(v,u,d.y) LIKE ('___' COLLATE utf8mb4_0900_ai_ci)" + source},
+										{"direct_control", "SELECT ('AA' COLLATE utf8mb4_0900_ai_ci) = CONCAT(x,d.y)" + source},
+										{"derived_like", "SELECT z.s LIKE ('__' COLLATE utf8mb4_0900_ai_ci)" + projected},
+										{"derived_equal", "SELECT ('AA' COLLATE utf8mb4_0900_ai_ci) = z.s" + projected},
+										{"cte", "WITH z AS (SELECT CONCAT_WS('',x,d.y) AS s" + source + ") SELECT s LIKE ('__' COLLATE utf8mb4_0900_ai_ci) FROM z"},
+										{"scalar", "SELECT ('AA' COLLATE utf8mb4_0900_ai_ci) = (SELECT CONCAT(x,d.y)" + source + " WHERE id=1)"},
+										{"if_taken", "SELECT z.s LIKE ('_' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT IF(id=2,x,d.y) AS s" + source + ") z"},
+										{"case", "SELECT z.s LIKE ('_' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CASE WHEN id=2 THEN x ELSE d.y END AS s" + source + ") z"},
+										{"lower_consumer", "SELECT LOWER(z.s) LIKE ('__' COLLATE utf8mb4_0900_ai_ci)" + projected},
+										{"lower_producer", "SELECT z.s LIKE ('__' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CONCAT(LOWER(x),d.y) AS s" + source + ") z"},
+										{"physical_key", "SELECT DISTINCT z.s COLLATE utf8mb4_0900_ai_ci" + projected},
+									} {
+										t.Run(tc.name, func(t *testing.T) {
+											err := queryExpectErr(t, tc.query)
+											var mysqlErr *mysql.MySQLError
+											require.ErrorAs(t, err, &mysqlErr)
+											require.Equal(t, uint16(3854), mysqlErr.Number, tc.query)
+										})
+									}
+									t.Run("controls", func(t *testing.T) {
+										for _, q := range []string{
+											"SELECT CONCAT(v,u,d.y) LIKE ('___' COLLATE utf8mb4_0900_ai_ci)" + strings.ReplaceAll(source, "0xff", "0x61"),
+											"SELECT z.s LIKE ('__' COLLATE utf8mb4_0900_ai_ci)" + strings.ReplaceAll(projected, "0xff", "0x61"),
+											"SELECT z.s LIKE ('_' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT IF(id=1,x,d.y) AS s" + source + ") z",
+											"SELECT z.s LIKE ('_' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CASE WHEN id=1 THEN x ELSE d.y END AS s" + source + ") z",
+										} {
+											require.Equal(t, []int{1}, queryIntTupleT(t, q, 1), q)
+										}
+										var nullResult sql.NullInt64
+										require.NoError(t, conn.QueryRowContext(ctx, "SELECT z.s LIKE ('_' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CASE WHEN id=1 THEN NULL ELSE CONCAT(x,d.y) END AS s"+source+") z").Scan(&nullResult))
+										require.False(t, nullResult.Valid)
+										var raw string
+										var result int
+										require.NoError(t, conn.QueryRowContext(ctx, "SELECT HEX(z.s), IF(z.id=2,z.s LIKE ('__' COLLATE utf8mb4_0900_ai_ci),1)"+projected).Scan(&raw, &result))
+										require.Equal(t, "61FF", raw)
+										require.Equal(t, 1, result)
+										require.Equal(t, []int{0}, queryIntTupleT(t, "SELECT v = k FROM r31_t", 1))
+										bad := queryExpectErr(t, "SELECT CONCAT(v COLLATE utf8mb4_0900_ai_ci,u COLLATE utf8mb4_unicode_ci,d.y) LIKE ('___' COLLATE utf8mb4_0900_ai_ci)"+source)
+										var mysqlErr *mysql.MySQLError
+										require.ErrorAs(t, bad, &mysqlErr)
+										require.Equal(t, uint16(1267), mysqlErr.Number)
+									})
+								})
+
 								// R30 / C18: Dual-review surgical closures (slotMemo user-var, Pass-1/2 set-op cache, hasBinary, legacy drill-down).
 								t.Run("R30_dual_review_closure_wire", func(t *testing.T) {
 									exec("SET NAMES utf8mb4 COLLATE utf8mb4_bin")

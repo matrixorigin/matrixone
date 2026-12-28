@@ -1171,6 +1171,13 @@ func coerceSingleWeakerBinaryExpr(
 		candidate.rank <= selected.rank {
 		return expr, nil
 	}
+	selected.rank = candidate.rank
+	return validateBinaryTextExpr(ctx, expr, selected)
+}
+
+// validateBinaryTextExpr materializes a binary carrier so a text consumer
+// validates the actual bytes even if the producer returned a VARCHAR vector.
+func validateBinaryTextExpr(ctx context.Context, expr *Expr, domain stringCollation) (*Expr, error) {
 	source := expr
 	oid := types.T(expr.Typ.Id)
 	if oid != types.T_binary && oid != types.T_varbinary && oid != types.T_blob &&
@@ -1186,18 +1193,18 @@ func coerceSingleWeakerBinaryExpr(
 		}
 	}
 	target := Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}
-	castIdentity := selected.identity
+	castIdentity := domain.identity
 	if isUCAPlannerCollation(castIdentity) {
 		// Use released CharsetUTF8 on the runtime cast target so func_cast
 		// enforces UTF-8 validation without emitting planner-only markers.
 		castIdentity = uint32(types.CharsetUTF8)
 	}
-	(stringCollation{identity: castIdentity, rank: candidate.rank}).apply(&target)
+	(stringCollation{identity: castIdentity, rank: domain.rank}).apply(&target)
 	castExpr, err := appendCastBeforeExpr(ctx, source, target)
 	if err != nil {
 		return nil, err
 	}
-	(stringCollation{identity: selected.identity, rank: candidate.rank}).apply(&castExpr.Typ)
+	domain.apply(&castExpr.Typ)
 	return castExpr, nil
 }
 

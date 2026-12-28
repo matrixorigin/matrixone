@@ -7192,3 +7192,81 @@ func TestR30DualReviewClosureFixes(t *testing.T) {
 		require.True(t, exprHasValidatingUTF8Cast(ifFn.Args[2]))
 	})
 }
+
+// A winning text domain must consume pending weak-binary values even after
+// a projection has erased their physical binary identity.
+func TestR31PendingBinaryConsumption(t *testing.T) {
+	mock := newMySQLSpecialOrderMock()
+	ddl := "CREATE TABLE r31_t (id INT PRIMARY KEY, x VARCHAR(12), v VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, u VARCHAR(12) COLLATE utf8mb4_unicode_ci, k VARBINARY(12))"
+	p, err := buildSingleStmt(mock, t, ddl)
+	require.NoError(t, err)
+	td := p.GetDdl().GetCreateTable().TableDef
+	td.Createsql = ddl
+	td.TblId = 9310
+	mock.ctxt.objects["r31_t"] = &planpb.ObjectRef{Obj: 9310, SchemaName: "tpch", ObjName: "r31_t"}
+	mock.ctxt.tables["r31_t"] = td
+
+	hasValidation := func(e *planpb.Expr) bool {
+		found := false
+		_ = visitPlanExprTree(e, func(e *planpb.Expr) error {
+			f := e.GetF()
+			if f != nil && f.Func != nil && f.Func.ObjName == "cast" && len(f.Args) == 2 &&
+				isCharacterPlanOID(types.T(e.Typ.Id)) && f.Args[1].Typ.EnumEncoding == uint32(types.CharsetUTF8) {
+				src := types.T(f.Args[0].Typ.Id)
+				found = found || src == types.T_blob || src == types.T_binary || src == types.T_varbinary ||
+					(f.Args[0].GetLit() != nil && f.Args[0].GetLit().IsBin)
+			}
+			return nil
+		})
+		return found
+	}
+	const source = " FROM r31_t CROSS JOIN (SELECT 0xff AS y) d"
+	const projected = " FROM (SELECT id, CONCAT(x,d.y) AS s" + source + ") z"
+	for _, tc := range []struct {
+		name, query string
+		want        bool
+	}{
+		{"resolved_none", "SELECT CONCAT(v,u,d.y) LIKE ('___' COLLATE utf8mb4_0900_ai_ci)" + source, true},
+		{"direct_control", "SELECT ('AA' COLLATE utf8mb4_0900_ai_ci) = CONCAT(x,d.y)" + source, true},
+		{"derived_like", "SELECT z.s LIKE ('__' COLLATE utf8mb4_0900_ai_ci)" + projected, true},
+		{"derived_equal", "SELECT ('AA' COLLATE utf8mb4_0900_ai_ci) = z.s" + projected, true},
+		{"cte", "WITH z AS (SELECT CONCAT_WS('',x,d.y) AS s" + source + ") SELECT s LIKE ('__' COLLATE utf8mb4_0900_ai_ci) FROM z", true},
+		{"scalar", "SELECT ('AA' COLLATE utf8mb4_0900_ai_ci) = (SELECT CONCAT(x,d.y)" + source + " WHERE id=1)", true},
+		{"if_taken", "SELECT z.s LIKE ('_' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT IF(id=2,x,d.y) AS s" + source + ") z", true},
+		{"if_untaken", "SELECT z.s LIKE ('_' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT IF(id=1,x,d.y) AS s" + source + ") z", true},
+		{"case", "SELECT z.s LIKE ('_' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CASE WHEN id=2 THEN x ELSE d.y END AS s" + source + ") z", true},
+		{"lower_consumer", "SELECT LOWER(z.s) LIKE ('__' COLLATE utf8mb4_0900_ai_ci)" + projected, true},
+		{"lower_producer", "SELECT z.s LIKE ('__' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CONCAT(LOWER(x),d.y) AS s" + source + ") z", true},
+		{"valid_bytes", "SELECT z.s LIKE ('__' COLLATE utf8mb4_0900_ai_ci)" + strings.ReplaceAll(projected, "0xff", "0x61"), true},
+		{"null_arm", "SELECT z.s LIKE ('_' COLLATE utf8mb4_0900_ai_ci) FROM (SELECT CASE WHEN id=1 THEN NULL ELSE CONCAT(x,d.y) END AS s" + source + ") z", true},
+		{"physical_key", "SELECT DISTINCT z.s COLLATE utf8mb4_0900_ai_ci" + projected, true},
+		{"shared_raw", "SELECT HEX(z.s), IF(z.id=2,z.s LIKE ('__' COLLATE utf8mb4_0900_ai_ci),1)" + projected, true},
+		{"raw_only", "SELECT HEX(z.s)" + projected, false},
+		{"strong_binary", "SELECT v = k FROM r31_t", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := buildSingleStmt(mock, t, tc.query)
+			require.NoError(t, err, tc.query)
+			assertNoPlannerOnlyCollationInPlan(t, p)
+			found := false
+			for _, n := range p.GetQuery().Nodes {
+				for _, e := range append(append([]*Expr(nil), n.ProjectList...), n.GroupBy...) {
+					found = found || hasValidation(e)
+				}
+				// The visible legacy CONCAT producer is shared with raw consumers.
+				if tc.name == "shared_raw" {
+					for _, e := range n.ProjectList {
+						if f := e.GetF(); f != nil && f.Func != nil && f.Func.ObjName == "concat" {
+							require.False(t, hasValidation(e), "mutated legacy producer")
+						}
+					}
+				}
+			}
+			require.Equal(t, tc.want, found, tc.query)
+		})
+	}
+	t.Run("explicit_conflict", func(t *testing.T) {
+		_, err := buildSingleStmt(mock, t, "SELECT CONCAT(v COLLATE utf8mb4_0900_ai_ci,u COLLATE utf8mb4_unicode_ci,d.y) LIKE ('___' COLLATE utf8mb4_0900_ai_ci)"+source)
+		require.ErrorContains(t, err, "Illegal mix of collations")
+	})
+}

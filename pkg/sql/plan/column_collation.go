@@ -583,6 +583,7 @@ func (builder *QueryBuilder) resolveSetOpCollation(
 		}
 		var acc stringCollationAccumulator
 		minWeak := false
+		var hasBinary bool
 		hasCollated := false
 		for _, branch := range subCtxList {
 			if branch == nil || colIdx >= len(branch.results) || branch.results[colIdx] == nil {
@@ -596,6 +597,7 @@ func (builder *QueryBuilder) resolveSetOpCollation(
 				if likeWalkResultHasCollated(cand) {
 					hasCollated = true
 				}
+				hasBinary = hasBinary || cand.hasBinary
 				if !acc.hasAny || cand.col.rank < acc.minRank {
 					minWeak = cand.weak
 				} else if cand.col.rank == acc.minRank && !cand.weak {
@@ -609,7 +611,7 @@ func (builder *QueryBuilder) resolveSetOpCollation(
 				stringCollation{}, false, hasCollated, walk.sawUserVar
 		}
 		res := acc.result()
-		adopted := adoptWalkResult(likeWalkResult{col: res, ok: true, weak: minWeak && !res.hasConflict() && res.rank > 2})
+		adopted := adoptWalkResult(likeWalkResult{col: res, ok: true, hasBinary: hasBinary, weak: minWeak && !res.hasConflict() && res.rank > 2})
 		adopted.hasUserVar = walk.sawUserVar
 		adopted.varsResolved = !walk.sawUserVar || doResolveVars
 		return adopted, res, true, hasCollated, walk.sawUserVar
@@ -1016,32 +1018,15 @@ func adoptWalkResult(res likeWalkResult) likeWalkResult {
 	if !res.ok {
 		return likeWalkResult{hasUserVar: res.hasUserVar, varsResolved: res.varsResolved}
 	}
-	if res.col.hasConflict() {
-		return likeWalkResult{
-			col:          res.col,
-			ok:           true,
-			hasUserVar:   res.hasUserVar,
-			varsResolved: res.varsResolved,
-		}
+	// Collation precedence belongs to the projected value. Pending binary
+	// validation belongs to its bytes and survives materialization, including
+	// a NONE result whose domain can be overridden by an explicit consumer.
+	res.hasBinary = res.hasBinary || res.col.colIdentityIsBinary()
+	res.weak = res.weak && !res.col.hasConflict() && res.col.rank > 2
+	if !res.col.hasConflict() && !res.weak {
+		res.col.rank = 2
 	}
-	isBin := res.col.identity == uint32(types.CharsetBinary)
-	if res.weak && res.col.rank > 2 {
-		return likeWalkResult{
-			col:          res.col,
-			ok:           true,
-			weak:         true,
-			hasBinary:    isBin,
-			hasUserVar:   res.hasUserVar,
-			varsResolved: res.varsResolved,
-		}
-	}
-	return likeWalkResult{
-		col:          stringCollation{identity: res.col.identity, rank: 2},
-		ok:           true,
-		hasBinary:    isBin,
-		hasUserVar:   res.hasUserVar,
-		varsResolved: res.varsResolved,
-	}
+	return res
 }
 
 func (w *likeCollationWalk) adopt(src *Expr, srcCtx *BindContext, base stringCollation) likeWalkResult {
@@ -1169,8 +1154,10 @@ func (w *likeCollationWalk) lookupSetOpCache(nodeID, colPos int32) (likeWalkResu
 		if flat, hasFlat := w.builder.setOpFlatBranches[key]; hasFlat && len(flat) > 0 {
 			var acc stringCollationAccumulator
 			minWeak := false
+			var hasBinary bool
 			for _, br := range flat {
 				if cand := w.resolveExpr(br.expr, br.ctx); cand.ok {
+					hasBinary = hasBinary || cand.hasBinary
 					if !acc.hasAny || cand.col.rank < acc.minRank {
 						minWeak = cand.weak
 					} else if cand.col.rank == acc.minRank && !cand.weak {
@@ -1182,7 +1169,7 @@ func (w *likeCollationWalk) lookupSetOpCache(nodeID, colPos int32) (likeWalkResu
 			var resolved likeWalkResult
 			if acc.hasAny {
 				res := acc.result()
-				resolved = adoptWalkResult(likeWalkResult{col: res, ok: true, weak: minWeak && !res.hasConflict() && res.rank > 2})
+				resolved = adoptWalkResult(likeWalkResult{col: res, ok: true, hasBinary: hasBinary, weak: minWeak && !res.hasConflict() && res.rank > 2})
 			}
 			resolved.hasUserVar = true
 			resolved.varsResolved = true
@@ -1301,9 +1288,11 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 		}
 		var acc stringCollationAccumulator
 		minWeak := false
+		var hasBinary bool
 		sawUnknown := false
 		for _, childID := range node.Children {
 			if cand := w.resolveSetBranch(childID, colPos, base); cand.ok {
+				hasBinary = hasBinary || cand.hasBinary
 				if !acc.hasAny || cand.col.rank < acc.minRank {
 					minWeak = cand.weak
 				} else if cand.col.rank == acc.minRank && !cand.weak {
@@ -1316,7 +1305,7 @@ func (w *likeCollationWalk) resolveNodeOutputUncached(
 		}
 		if acc.hasAny {
 			res := acc.result()
-			return adoptWalkResult(likeWalkResult{col: res, ok: true, weak: minWeak && res.rank > 2})
+			return adoptWalkResult(likeWalkResult{col: res, ok: true, hasBinary: hasBinary, weak: minWeak && res.rank > 2})
 		}
 		if sawUnknown {
 			return likeWalkResult{}
@@ -1579,9 +1568,19 @@ func (w *likeCollationWalk) coerceWeakerBinaryExpr(
 	if !res.hasBinary {
 		return expr, nil
 	}
+	// A materialized result has no value arms in this expression tree. Check
+	// its bytes here, on the consumer's own expression, without rewriting the
+	// producer (which may also be used in a binary/legacy context).
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil {
-		return expr, nil
+		if expr.GetCol() == nil && expr.GetCorr() == nil && expr.GetSub() == nil {
+			return expr, nil
+		}
+		domain, ok := binaryValidationDomain(res, selected)
+		if !ok {
+			return expr, nil
+		}
+		return validateBinaryTextExpr(w.ctx, expr, domain)
 	}
 	fnName := strings.ToLower(fn.Func.ObjName)
 	if fnName == "cast" && !fn.SyntaxExplicitCast &&
@@ -1605,18 +1604,9 @@ func (w *likeCollationWalk) coerceWeakerBinaryExpr(
 	if len(indexes) == 0 {
 		return expr, nil
 	}
-	fnSelected := selected
-	if res.ok {
-		if res.col.hasConflict() {
-			return expr, nil
-		}
-		if isCollatedTextIdentity(res.col.identity) {
-			fnSelected = res.col
-		} else if res.col.identity == types.EnumCollationLegacy && res.col.rank > selected.rank {
-			fnSelected = selected
-		} else {
-			return expr, nil
-		}
+	fnSelected, ok := binaryValidationDomain(res, selected)
+	if !ok {
+		return expr, nil
 	}
 	var copiedArgs []*Expr
 	for _, idx := range indexes {
@@ -1672,6 +1662,25 @@ func (w *likeCollationWalk) coerceWeakerBinaryExpr(
 		}
 	}
 	return &copiedExpr, nil
+}
+
+// binaryValidationDomain determines where remaining binary provenance must
+// be validated. A rank-1 NONE can lose to an explicit rank-0 text domain;
+// explicit conflicts and a winning binary domain cannot be overridden here.
+func binaryValidationDomain(res likeWalkResult, selected stringCollation) (stringCollation, bool) {
+	if !res.ok {
+		return selected, true
+	}
+	if res.col.hasConflict() {
+		return selected, res.col.rank > selected.rank
+	}
+	if isCollatedTextIdentity(res.col.identity) {
+		return res.col, true
+	}
+	if res.col.identity == types.EnumCollationLegacy && res.col.rank > selected.rank {
+		return selected, true
+	}
+	return stringCollation{}, false
 }
 
 func (w *likeCollationWalk) resolveBindCtxExpr(
