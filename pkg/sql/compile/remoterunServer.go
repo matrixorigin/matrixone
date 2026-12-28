@@ -726,7 +726,11 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		if runErr != nil {
 			return runErr
 		}
-		runCompile.InitPipelineContextToExecuteQuery()
+		var startup *fileservice.ReadStartup
+		if allocationParticipant != nil {
+			startup = allocationParticipant.group.readStartup
+		}
+		runCompile.initPipelineContextToExecuteQuery(startup)
 		normalizeRemoteDispatchReceiverAddresses(s, runCompile.addr)
 
 		registrations, runErr := registerRemoteDispatchReceivers(s)
