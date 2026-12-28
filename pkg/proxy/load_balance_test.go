@@ -104,6 +104,74 @@ func TestLoadAwareRegistration(t *testing.T) {
 	require.Nil(t, tu.activeMove.Load())
 }
 
+func TestLoadAwareLowRateRecovery(t *testing.T) {
+	const threshold = 10
+	for _, source := range []string{"a", "b"} {
+		for _, requests := range []uint64{0, 1, 2, 3, threshold - 1, threshold} {
+			t.Run(fmt.Sprintf("source=%s/requests=%d", source, requests), func(t *testing.T) {
+				m := newConnManager()
+				q := make(chan transferRequest, 32)
+				r := &rebalancer{connManager: m, interval: 10 * time.Second, tolerance: .3}
+				r.tunnelDeliver = newTunnelDeliver(q, runtime.DefaultRuntime().Logger(), m)
+				withLoadBalancing(nil, nil)(r)
+				ids := []string{"a", "b"}
+				id := poolKey(ids)
+				// All labels are within their individual limits after the other
+				// CN returns. Only the aggregate connection count is skewed.
+				for i := range 32 {
+					cn := &CNServer{uuid: source, hash: LabelHash(fmt.Sprint(i))}
+					tu := &tunnel{cc: &clientConn{}, rebalancer: r, rebalancePolicy: RebalancePolicyActive, ctx: t.Context()}
+					tu.mu.started = true
+					tu.mu.sc = &mockServerConn{cn: cn}
+					tu.completed.Store(requests)
+					m.connect(cn, tu)
+				}
+				p := newPoolLoad(ids)
+				for _, s := range m.loadSessions(m.rebalanceCutoff()) {
+					p.add(s, threshold)
+				}
+				history := r.balancePool(id, p, poolHistory{}, threshold)
+				if requests == threshold {
+					require.Equal(t, 32, p.active[source])
+					require.NotEmpty(t, history, "active moves require confirmation")
+					require.Empty(t, q)
+					return
+				}
+				require.Zero(t, p.active[source])
+				require.Empty(t, history)
+				require.Len(t, q, 8)
+				cancelMove := func(req transferRequest) {
+					t.Helper()
+					require.False(t, req.move.active)
+					require.Equal(t, source, req.move.source)
+					require.Contains(t, ids, req.move.target)
+					require.NotEqual(t, source, req.move.target)
+					require.True(t, req.tunnel.validMove(req.move))
+					ctx := context.WithValue(t.Context(), moveKey{}, req.move)
+					require.NoError(t, req.tunnel.transfer(ctx, req.typ))
+					require.False(t, req.tunnel.mu.inTransfer)
+					require.False(t, req.tunnel.hasTransferIntent())
+				}
+				// Cancel one move immediately and keep the others queued
+				// across a sample that clears the intervening completions.
+				for _, s := range p.sessions {
+					s.t.completed.Add(1)
+				}
+				cancelMove(<-q)
+				next := m.loadSessions(m.rebalanceCutoff())
+				require.Len(t, next, len(p.sessions))
+				for _, s := range next {
+					require.Equal(t, uint64(1), s.requests)
+					require.Zero(t, s.t.completed.Load())
+				}
+				for len(q) > 0 {
+					cancelMove(<-q)
+				}
+			})
+		}
+	}
+}
+
 func TestLoadAwareHotSessions(t *testing.T) {
 	m := newConnManager()
 	q := make(chan transferRequest, 1)
