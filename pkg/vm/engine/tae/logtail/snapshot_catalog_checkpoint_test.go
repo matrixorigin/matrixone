@@ -483,6 +483,28 @@ func TestSnapshotMetaStagedCatalog(t *testing.T) {
 	require.Equal(t, sm.iscp.tid, loaded.iscp.tid)
 	require.Equal(t, sm.snapshotTableIDs, loaded.snapshotTableIDs)
 	require.Equal(t, sm.aobjDelTsMap, loaded.aobjDelTsMap)
+
+	// The 4.2.9 reader rejects every block after the four special indexes.
+	exported, err := fileservice.NewMemoryFS("exported", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer exported.Close(ctx)
+	require.NoError(t, ExportLegacyTableInfo(ctx, fs, exported, "staged.acct"))
+	reader, err := ioutil.NewFileReaderNoCache(exported, "staged.acct")
+	require.NoError(t, err)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	blocks, err := reader.LoadAllBlocks(ctx, mp)
+	require.NoError(t, err)
+	require.Len(t, blocks, 5)
+	require.Equal(t, len(sm.tableIDIndex), int(blocks[0].GetRows()))
+	legacy := NewSnapshotMeta()
+	require.NoError(t, legacy.ReadTableInfo(ctx, "staged.acct", exported))
+	require.Equal(t, sm.tableIDIndex, legacy.tableIDIndex)
+	require.Equal(t, sm.liveNames, legacy.liveNames)
+	require.Equal(t, sm.snapshotTableIDs, legacy.snapshotTableIDs)
+	require.Equal(t, sm.aobjDelTsMap, legacy.aobjDelTsMap)
+	require.Equal(t, sm.pitr.tid, legacy.pitr.tid)
+	require.Equal(t, sm.iscp.tid, legacy.iscp.tid)
 }
 
 // Separate the cost of changing one binding from writing a full durable catalog.

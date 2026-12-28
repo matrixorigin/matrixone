@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool"
 	"github.com/matrixorigin/matrixone/pkg/tools/toolfs"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2085,4 +2086,31 @@ func TestCkpInfoEmptyDir(t *testing.T) {
 	cmd := PrepareCommand()
 	cmd.SetArgs([]string{"info", "--local", t.TempDir()})
 	require.NoError(t, cmd.Execute())
+}
+
+func TestExportAccount429(t *testing.T) {
+	for _, kind := range []string{objectio.OfflineKindLocal, objectio.OfflineKindLocal2, objectio.OfflineKindS3} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := t.Context()
+			fs, err := objectio.NewOfflineFS(ctx, dir, kind)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			_, err = logtail.NewSnapshotMeta().SaveTableInfo("input.acct", fs)
+			require.NoError(t, err)
+			run := func(input, output string) error {
+				cmd := PrepareCommand()
+				cmd.SilenceUsage = true
+				cmd.SetArgs([]string{"export-acct-429", "--" + kind, filepath.Join(dir, input), filepath.Join(dir, output)})
+				return cmd.ExecuteContext(ctx)
+			}
+			require.Error(t, run("input.acct", "input.acct"))
+			require.NoError(t, run("input.acct", "output.acct"))
+			require.NoError(t, logtail.NewSnapshotMeta().ReadTableInfo(ctx, "output.acct", fs))
+			require.Error(t, run("input.acct", "output.acct"))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "bad.acct"), []byte("truncated"), 0600))
+			require.Error(t, run("bad.acct", "failed.acct"))
+			require.NoFileExists(t, filepath.Join(dir, "failed.acct"))
+		})
+	}
 }

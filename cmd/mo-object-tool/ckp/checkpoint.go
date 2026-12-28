@@ -88,6 +88,7 @@ func PrepareCommand() *cobra.Command {
 	cmd.AddCommand(listCommand(&storage))
 	cmd.AddCommand(dumpCommand(&storage))
 	cmd.AddCommand(showCreateTableCommand(&storage))
+	cmd.AddCommand(exportAccountCommand(&storage))
 
 	return cmd
 }
