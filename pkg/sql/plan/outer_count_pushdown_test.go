@@ -78,6 +78,7 @@ func TestOuterCountPushdownPreservesOutputs(t *testing.T) {
 	partial := b.qry.Nodes[join.Children[1]]
 	require.Equal(t, plan.Node_AGG, partial.NodeType)
 	require.Equal(t, oldType, partial.AggList[0].Typ)
+	require.True(t, IsBuiltinFunction(partial.AggList[0].GetF(), function.COUNT), "v can be NULL")
 	require.Equal(t, b.qry.Nodes[1].BindingTags[0], partial.AggList[0].GetF().Args[0].GetCol().RelPos)
 	require.Equal(t, partial.BindingTags[0], join.OnList[0].GetF().Args[1].GetCol().RelPos)
 	require.NotEqual(t, restored.BindingTags[0], partial.BindingTags[0])
@@ -222,15 +223,20 @@ func TestOuterCountSQLReachability(t *testing.T) {
 		seen[id] = true
 		n := query.Nodes[id]
 		if n.NodeType == plan.Node_AGG {
-			for _, agg := range n.AggList {
-				fn := agg.GetF()
-				if fn == nil || fn.Func == nil || fn.Func.ObjName != "count" {
-					continue
-				}
-				child := query.Nodes[n.Children[0]]
-				if child.NodeType == plan.Node_TABLE_SCAN && child.TableDef.Name == "orders" {
-					found = true
-				}
+			child := query.Nodes[n.Children[0]]
+			if child.NodeType == plan.Node_TABLE_SCAN && child.TableDef.Name == "orders" {
+				found = true
+				require.Len(t, n.AggList, 1)
+				require.True(t, IsBuiltinFunction(n.AggList[0].GetF(), function.STARCOUNT), "count rows before null extension")
+				// Only the grouping key should leave the scan. The comment
+				// is still needed to evaluate the join's pushed predicate.
+				require.Len(t, child.TableDef.Cols, 2)
+				require.Equal(t, "o_custkey", child.TableDef.Cols[0].Name)
+				require.Equal(t, "o_comment", child.TableDef.Cols[1].Name)
+				require.NotEmpty(t, child.FilterList)
+				require.Len(t, child.ProjectList, 1)
+				require.NotNil(t, child.ProjectList[0].GetCol())
+				require.Equal(t, int32(0), child.ProjectList[0].GetCol().ColPos)
 			}
 		}
 		for _, child := range n.Children {
@@ -327,6 +333,7 @@ func TestOuterExtremumPushdownPreservesOutputs(t *testing.T) {
 					// The binder keeps NOT NULL on MIN of a NOT NULL nullable-side
 					// column; the restored reference must still be nullable.
 					measure := b.qry.Nodes[3].AggList[0]
+					right.TableDef.Cols[1].Typ.NotNullable = true
 					measure.Typ.NotNullable = true
 					measure.GetF().Args[0].Typ.NotNullable = true
 				}

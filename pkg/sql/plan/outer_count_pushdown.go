@@ -190,6 +190,7 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 	nullableMeasure := measure.Typ
 	nullableMeasure.NotNullable = false
 	restored := GetColExpr(nullableMeasure, partialTags[1], 0)
+	var partialMeasure *plan.Expr
 	if !extremum {
 		zero := makePlan2Int64ConstExprWithType(0)
 		var err error
@@ -200,6 +201,15 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 		// Both COALESCE arguments have COUNT's exact int64 domain, and zero is
 		// non-NULL. This restores the original public COUNT metadata as well.
 		restored.Typ = measure.Typ
+
+		// The partial sees only filtered scan rows, before null extension.
+		// Count rows for a source NOT NULL column so pruning can drop it.
+		if col := right.TableDef.Cols[arg.ColPos]; col != nil && col.Typ.NotNullable {
+			partialMeasure = builder.bindJoinStarcount(measure.Typ)
+		}
+	}
+	if partialMeasure == nil {
+		partialMeasure = DeepCopyExpr(measure)
 	}
 	ctx := builder.ctxByNode[agg.NodeId]
 	factID := right.NodeId
@@ -208,7 +218,7 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 	}
 	partialID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_AGG, Children: []int32{factID}, BindingTags: partialTags,
-		GroupBy: []*plan.Expr{key}, AggList: []*plan.Expr{DeepCopyExpr(measure)}, SpillMem: builder.aggSpillMem,
+		GroupBy: []*plan.Expr{key}, AggList: []*plan.Expr{partialMeasure}, SpillMem: builder.aggSpillMem,
 	}, ctx)
 	join.Children[1], join.OnList, join.IsRightJoin = partialID, []*plan.Expr{newOn}, false
 	project := []*plan.Expr{DeepCopyExpr(agg.GroupBy[0]), restored}
