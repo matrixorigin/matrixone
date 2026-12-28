@@ -104,3 +104,15 @@ func TestOrderedRowsDerivedMetadata(t *testing.T) {
 		require.Len(t, GetResultColumnsFromPlan(p), 2)
 	}
 }
+
+func TestOrderedRowsNestedKeys(t *testing.T) {
+	mock := newTestOptimizer(t)
+	registerDefaultFuncTestTable(t, mock, "create table native_keys (id int primary key, k set('','z','a'), p int)")
+	for _, sql := range []string{
+		"select (select top_n(k,1 rows) from native_keys)",
+		"select top_n(k,1 rows) from native_keys union all select k from native_keys",
+		"select p from (select top_n(k,p,1 rows) from native_keys group by id order by p limit 2) d order by k",
+	} {
+		require.Len(t, GetResultColumnsFromPlan(mustPlan(t, mock, sql)), 1)
+	}
+}

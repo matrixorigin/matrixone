@@ -1923,6 +1923,17 @@ func (builder *QueryBuilder) proveTransparentMySQLSpecialValue(expr *Expr, visit
 	if owner != nil && owner.isDistinct {
 		return false
 	}
+	// A presentation projection can forward a retained key through SORT/LIMIT.
+	// Prove the exact visible slot before materializing any hidden payload.
+	if owner != nil && owner.sampleFunc.direction != tree.DefaultDirection && col.RelPos == owner.resultTag {
+		source := node.ProjectList[col.ColPos]
+		if c := source.GetCol(); c != nil && c.RelPos == owner.projectTag && c.ColPos == col.ColPos {
+			visiting[key] = true
+			defer delete(visiting, key)
+			return builder.proveTransparentMySQLSpecialValue(source, visiting)
+		}
+		return false
+	}
 	// A ranked selector projects the winning row's storage key alongside
 	// its display slot. It does not merge SET values like an aggregate.
 	if owner != nil && owner.sampleFunc.direction != tree.DefaultDirection && col.RelPos == owner.projectTag {

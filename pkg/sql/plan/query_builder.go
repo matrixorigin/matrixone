@@ -10628,7 +10628,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	}
 
 	// append result PROJECT node
-	if builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT || (isRoot && len(ctx.projects) > resultLen) {
+	if builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT || ((isRoot || ctx.sampleFunc.direction != tree.DefaultDirection) && len(ctx.projects) > resultLen) {
 		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag)
 	} else {
 		ctx.results = ctx.projects
