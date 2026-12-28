@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -440,5 +441,33 @@ func TestExplainRecursiveDedupKey(t *testing.T) {
 		require.Contains(t, text, "Dedup Key: #[0,2], #[0,0]")
 		require.Contains(t, string(document), "recursive_dedup_key=#[0,2], #[0,0]")
 		require.Equal(t, []string{"#[0,2]", "#[0,0]"}, marshalled)
+	}
+}
+
+func TestExplainRecursiveFirstVisit(t *testing.T) {
+	const sql = `with recursive r(v,d) as (
+        select cast(1 as bigint),0
+        union select b,d+1 from r join bvt_test1.t1 on a=v where d<8
+    ) select min(d) from r where v=17`
+	stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t))).Optimize(stmt, false, nil)
+	require.NoError(t, err)
+	for _, limit := range []int64{8, 7, 9} {
+		for format, key := range map[ExplainFormat]string{
+			EXPLAIN_FORMAT_TEXT: "First Visit Key: #[0,0]",
+			EXPLAIN_FORMAT_JSON: "recursive_first_visit_key=#[0,0]",
+		} {
+			opts := NewExplainDefaultOptions()
+			opts.Format = format
+			opts.GetSessionSysVar = func(name string) (any, error) {
+				require.Equal(t, "cte_max_recursion_depth", name)
+				return limit, nil
+			}
+			buffer := NewExplainDataBuffer()
+			require.NoError(t, NewExplainQueryImpl(query).ExplainPlan(t.Context(), buffer, opts))
+			text := strings.Join(buffer.Lines, "\n")
+			require.Equal(t, limit >= 8 && hashtable.Int64BatchHashExact, strings.Contains(text, key), text)
+		}
 	}
 }

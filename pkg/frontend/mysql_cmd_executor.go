@@ -2824,6 +2824,7 @@ func writeExplainResult(
 
 	// build explain data buffer
 	buffer := explain.NewExplainDataBuffer()
+	es.GetSessionSysVar = ses.GetSessionSysVar
 	err := explainQuery.ExplainPlan(reqCtx, buffer, es)
 	if err != nil {
 		return err

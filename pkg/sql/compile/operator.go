@@ -487,6 +487,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*mergecte.MergeCTE)
 		op := mergecte.NewArgument().WithNodeCnt(t.NodeCnt).WithDistinct(t.Distinct).WithDedupKeys(t.DedupKeys).
 			WithWorkers(t.Workers)
+		op.FirstVisitKeys, op.FirstVisitBound = t.FirstVisitKeys, t.FirstVisitBound
 		op.SetInfo(&info)
 		return op
 	case vm.TableFunction:

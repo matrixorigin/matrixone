@@ -65,12 +65,29 @@ func describeColRef(col *plan.ColRef, buf *bytes.Buffer) {
 
 // recursiveDedupKeyColumns names the columns a recursive CTE compares, in the
 // notation of its "Output" line; none when it compares the whole row.
-func recursiveDedupKeyColumns(node *plan.Node) []string {
-	columns := make([]string, len(node.RecursiveDedupKey))
-	for i, pos := range node.RecursiveDedupKey {
+func recursiveDedupKeyColumns(keys []int32) []string {
+	columns := make([]string, len(keys))
+	for i, pos := range keys {
 		columns[i] = fmt.Sprintf("#[0,%d]", pos)
 	}
 	return columns
+}
+
+// The cached plan is shared across executions. Derive the key for display
+// without writing it back as a graph key (which would bypass depth checks).
+func (o *ExplainOptions) firstVisitKey(q *plan.Query, n *plan.Node) string {
+	if o.GetSessionSysVar == nil {
+		return ""
+	}
+	keys, bound := plan2.FindRecursiveFirstVisit(q, n)
+	if len(keys) == 0 {
+		return ""
+	}
+	value, err := o.GetSessionSysVar("cte_max_recursion_depth")
+	if limit, ok := value.(int64); err != nil || !ok || limit < bound {
+		return ""
+	}
+	return strings.Join(recursiveDedupKeyColumns(keys), ", ")
 }
 
 func describeExpr(ctx context.Context, expr *plan.Expr, options *ExplainOptions, buf *bytes.Buffer) error {

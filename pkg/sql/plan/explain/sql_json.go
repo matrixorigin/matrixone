@@ -140,6 +140,10 @@ type sqlJSONPlanBuilder struct {
 // interface. It intentionally uses a separate model from the internal
 // diagnostic/UI JSON schema so the SQL contract can evolve independently.
 func BuildSQLJSONPlan(ctx context.Context, query *plan.Query) ([]byte, error) {
+	return buildSQLJSONPlan(ctx, query, NewExplainDefaultOptions())
+}
+
+func buildSQLJSONPlan(ctx context.Context, query *plan.Query, options *ExplainOptions) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -153,7 +157,7 @@ func BuildSQLJSONPlan(ctx context.Context, query *plan.Query) ([]byte, error) {
 	builder := &sqlJSONPlanBuilder{
 		ctx:        ctx,
 		query:      query,
-		textOpts:   ExplainOptions{Format: EXPLAIN_FORMAT_TEXT, CompleteLiteralVectors: true},
+		textOpts:   ExplainOptions{Format: EXPLAIN_FORMAT_TEXT, CompleteLiteralVectors: true, GetSessionSysVar: options.GetSessionSysVar},
 		byID:       make(map[int32]*plan.Node, len(query.Nodes)),
 		bindings:   make(map[int32][]*plan.Node),
 		state:      make(map[int32]uint8, len(query.Nodes)),
@@ -395,7 +399,9 @@ func (b *sqlJSONPlanBuilder) addNodeDetails(item *sqlJSONNode, node *plan.Node) 
 		item.Expressions = []string{"recursive_union_mode=" + mode}
 		if len(node.RecursiveDedupKey) > 0 {
 			item.Expressions = append(item.Expressions,
-				"recursive_dedup_key="+strings.Join(recursiveDedupKeyColumns(node), ", "))
+				"recursive_dedup_key="+strings.Join(recursiveDedupKeyColumns(node.RecursiveDedupKey), ", "))
+		} else if key := b.textOpts.firstVisitKey(b.query, node); key != "" {
+			item.Expressions = append(item.Expressions, "recursive_first_visit_key="+key)
 		}
 	case plan.Node_SAMPLE:
 		item.Expressions, err = sqlJSONSampleExpressions(b.ctx, node.SampleFunc)

@@ -98,6 +98,11 @@ type MergeCTE struct {
 	// compares the whole row. The first row of a key is kept.
 	DedupKeys []int32
 
+	// FirstVisitKeys may replace whole-row DISTINCT for bounded SQL
+	// recursion. Unlike DedupKeys they never exempt it from the depth limit.
+	FirstVisitKeys  []int32
+	FirstVisitBound int64
+
 	vm.OperatorBase
 }
 

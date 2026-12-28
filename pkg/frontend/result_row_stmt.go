@@ -844,6 +844,7 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 			return
 		}
 
+		option.GetSessionSysVar = ses.GetSessionSysVar
 		option.ResultRowsOnly = execCtx.hasExplainRoleRules()
 		option.ResultRowsLine = execCtx.explainResultRowsLine
 		err = explainQuery.ExplainPlan(execCtx.reqCtx, buffer, option)
