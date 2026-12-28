@@ -16,14 +16,13 @@ package main
 
 import (
 	"context"
-	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"os"
 	"sync"
 	"time"
-
-	"github.com/go-sql-driver/mysql"
 )
 
 type step int
@@ -149,10 +148,18 @@ func runWorkload(ctx context.Context, c *config) error {
 			printf("  %-6s peak RSS %d MiB\n", p.name, peaks[i]>>20)
 		}
 	}
+	return conclude(os.Stdout, ctx, elapsed, check(c.limits, &stats, failed))
+}
+
+// conclude prints PASS only if nothing speaks against it.
+func conclude(out io.Writer, ctx context.Context, elapsed time.Duration, err error) error {
 	if ctx.Err() != nil {
-		return errors.Join(fmt.Errorf("interrupted after %v", elapsed.Round(time.Second)), check(c.limits, &stats, failed))
+		err = errors.Join(fmt.Errorf("interrupted after %v", elapsed.Round(time.Second)), err)
 	}
-	return check(c.limits, &stats, failed)
+	if err == nil {
+		fmt.Fprintln(out, "PASS")
+	}
+	return err
 }
 
 func check(l limits, stats *[stepCount]histogram, failed int) error {
@@ -175,16 +182,13 @@ func check(l limits, stats *[stepCount]histogram, failed int) error {
 	verify("cold open p50", added(0.5), l.coldP50)
 	verify("cold open p99", added(0.99), l.coldP99)
 	printf("\ncold open adds %v at p50 and %v at p99\n", round(added(0.5)), round(added(0.99)))
-	if len(errs) == 0 {
-		printf("PASS\n")
-	}
 	return errors.Join(errs...)
 }
 
 func (w *worker) loop(ctx context.Context, hot bool) {
 	account := w.rnd.IntN(w.accounts)
 	for ctx.Err() == nil {
-		if err := w.visit(ctx, account, hot); err != nil && !endedBy(ctx, err) {
+		if err := w.visit(ctx, account, hot); err != nil && !errors.Is(err, errRunOver) {
 			w.fail(fmt.Errorf("account %s: %w", w.accountName(account), err))
 			select {
 			case <-ctx.Done():
@@ -195,13 +199,6 @@ func (w *worker) loop(ctx context.Context, hot bool) {
 			account = w.rnd.IntN(w.accounts)
 		}
 	}
-}
-
-// endedBy reports whether err only says that the run is over. A wrong result or
-// an error from the server counts, even if it arrives at the end of the run.
-func endedBy(ctx context.Context, err error) bool {
-	return ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, driver.ErrBadConn) || errors.Is(err, mysql.ErrInvalidConn))
 }
 
 func (w *worker) fail(err error) {

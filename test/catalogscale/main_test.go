@@ -122,17 +122,62 @@ func TestQueryIntNeedsOneRow(t *testing.T) {
 }
 
 func TestErrorsAtTheEndOfTheRun(t *testing.T) {
-	running, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	ended, end := context.WithTimeout(t.Context(), 0)
-	defer end()
-	for _, err := range []error{context.DeadlineExceeded, context.Canceled, driver.ErrBadConn, sqldriver.ErrInvalidConn} {
-		err = fmt.Errorf("connect: %w", err)
-		require.True(t, endedBy(ended, err))
-		require.False(t, endedBy(running, err), "a timeout during the run is a failure")
+	stopped := []error{context.DeadlineExceeded, context.Canceled, driver.ErrBadConn, sqldriver.ErrInvalidConn}
+	for _, err := range stopped {
+		run, end := context.WithCancel(t.Context())
+		_, finish := operation(run, time.Minute)
+		end()
+		require.ErrorIs(t, finish(fmt.Errorf("connect: %w", err)), errRunOver)
+
+		// The operation fails, and the run ends before anyone looks at the error.
+		run, end = context.WithCancel(t.Context())
+		_, finish = operation(run, time.Minute)
+		failure := finish(err)
+		end()
+		require.ErrorIs(t, failure, err)
+		require.NotErrorIs(t, failure, errRunOver)
 	}
+	run, end := context.WithCancel(t.Context())
+	_, finish := operation(run, time.Minute)
+	end()
 	for _, err := range []error{errors.New("got 2, want 1"), &sqldriver.MySQLError{Number: 1146}} {
-		require.False(t, endedBy(ended, err))
+		require.Equal(t, err, finish(err), "the server answered, so the answer counts")
+	}
+	require.NoError(t, finish(nil))
+}
+
+// An operation that times out is a failure, even if the run ends before anyone
+// looks at the error.
+func TestTimeoutBeforeTheEndOfTheRun(t *testing.T) {
+	run, end := context.WithCancel(t.Context())
+	op, finish := operation(run, 0)
+	<-op.Done()
+	end()
+	err := finish(op.Err())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, errRunOver)
+}
+
+func TestPassIsTheLastWord(t *testing.T) {
+	interrupted, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, test := range []struct {
+		ctx   context.Context
+		check error
+		pass  bool
+	}{
+		{t.Context(), nil, true},
+		{t.Context(), errors.New("too slow"), false},
+		{interrupted, nil, false},
+		{interrupted, errors.New("too slow"), false},
+	} {
+		var out strings.Builder
+		err := conclude(&out, test.ctx, time.Second, test.check)
+		require.Equal(t, test.pass, err == nil)
+		require.Equal(t, test.pass, strings.Contains(out.String(), "PASS"))
+		if test.check != nil {
+			require.ErrorIs(t, err, test.check)
+		}
 	}
 }
 

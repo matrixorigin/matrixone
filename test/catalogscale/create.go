@@ -17,6 +17,8 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -40,10 +42,9 @@ func (c *config) connect(ctx context.Context, user, password string, seq int) (*
 		return nil, err
 	}
 	db := sql.OpenDB(connector)
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
+	ctx, finish := operation(ctx, c.timeout)
 	conn, err := db.Conn(ctx)
-	if err != nil {
+	if err = finish(err); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -52,6 +53,31 @@ func (c *config) connect(ctx context.Context, user, password string, seq int) (*
 
 func (c *config) connectAccount(ctx context.Context, account, seq int) (*session, error) {
 	return c.connect(ctx, c.accountName(account)+":admin", adminPassword, seq)
+}
+
+var (
+	errOperationTimeout = errors.New("the operation took too long")
+	errRunOver          = errors.New("the run is over")
+)
+
+// operation returns the context for one connect or statement. The caller passes
+// the error of the operation to finish, which marks it with errRunOver if the
+// end of the run, and not the timeout, stopped the operation. This is decided
+// here, because later the run may have ended after an unrelated failure.
+func operation(ctx context.Context, timeout time.Duration) (_ context.Context, finish func(error) error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, errOperationTimeout)
+	return ctx, func(err error) error {
+		defer cancel()
+		cause := context.Cause(ctx)
+		if cause == nil || cause == errOperationTimeout {
+			return err
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, driver.ErrBadConn) || errors.Is(err, mysql.ErrInvalidConn) {
+			return fmt.Errorf("%w: %w", errRunOver, err)
+		}
+		return err
+	}
 }
 
 type session struct {
@@ -67,10 +93,9 @@ func (s *session) close() {
 }
 
 func (s *session) exec(ctx context.Context, query string) (int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
+	ctx, finish := operation(ctx, s.timeout)
 	res, err := s.conn.ExecContext(ctx, query)
-	if err != nil {
+	if err = finish(err); err != nil {
 		return 0, err
 	}
 	s.done++
@@ -79,8 +104,8 @@ func (s *session) exec(ctx context.Context, query string) (int64, error) {
 
 // queryInt runs a query that must return exactly one row with one integer.
 func (s *session) queryInt(ctx context.Context, query string) (n int64, err error) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
+	ctx, finish := operation(ctx, s.timeout)
+	defer func() { err = finish(err) }()
 	rows, err := s.conn.QueryContext(ctx, query)
 	if err != nil {
 		return 0, err
