@@ -179,6 +179,7 @@ func initLogtailMetrics() {
 	registry.MustRegister(LogTailPullCollectionPhase1DurationHistogram)
 	registry.MustRegister(LogTailPullCollectionPhase2DurationHistogram)
 	registry.MustRegister(LogTailSubscriptionCounter)
+	registry.MustRegister(LogTailReadBarrierReconnectRetryCounter)
 	registry.MustRegister(txnTNSideDurationHistogram)
 }
 

@@ -19,12 +19,14 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
@@ -1136,7 +1138,7 @@ func determineHashOnPK(nodeID int32, builder *QueryBuilder) map[uint64][]uint64 
 	}
 
 	exprs := make([]*plan.Expr, 0)
-	for _, expr := range node.OnList {
+	for _, expr := range colexec.SplitAndExprs(node.OnList) {
 		if equi := isEquiCond(expr, leftTags, rightTags); equi {
 			exprs = append(exprs, expr)
 		}
@@ -1171,8 +1173,11 @@ func determineHashOnPK(nodeID int32, builder *QueryBuilder) map[uint64][]uint64 
 			return nil
 		}
 		exprLeftCols[i] = (uint64(leftCol.RelPos) << 32) | uint64(leftCol.ColPos)
-		// The build/right primary-key expression must remain non-nullable.
-		if !fn.Args[1].Typ.NotNullable {
+		// Skipping a NULL or NaN key breaks the correspondence between
+		// group numbers and physical rows, even with a unique primary key.
+		buildKey := fn.Args[1]
+		if hashmap.KeyNeedsNaNCheck(types.T(buildKey.Typ.Id)) ||
+			!builder.exprEffectivelyNotNullableBeforeRemap(buildKey, node.Children[1]) {
 			return nil
 		}
 		exprRightCols[i] = (uint64(rightCol.RelPos) << 32) | uint64(rightCol.ColPos)
@@ -1199,6 +1204,19 @@ func determineHashOnPK(nodeID int32, builder *QueryBuilder) map[uint64][]uint64 
 	}
 
 	node.Stats.HashmapStats.HashOnPK = true
+
+	// The local proof bounds matches per probe row. Only an INNER join also
+	// guarantees that emitted rows satisfy the equality between both inputs.
+	switch node.JoinType {
+	case plan.Node_INNER:
+	case plan.Node_LEFT, plan.Node_ASOF_LEFT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE, plan.Node_MARK:
+		if !node.IsRightJoin {
+			return leftColMap
+		}
+		return nil
+	default:
+		return nil
+	}
 	if leftColMap == nil {
 		return nil
 	}

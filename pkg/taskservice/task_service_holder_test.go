@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lni/goutils/leaktest"
@@ -1227,8 +1228,9 @@ func TestSQLTaskCreationRefreshesOnlyForStorageFailure(t *testing.T) {
 
 type sqlTaskErrorStore struct {
 	TaskStorage
-	addErr     error
-	acquireErr error
+	addErr       error
+	acquireErr   error
+	acquireCalls int
 }
 
 func (s *sqlTaskErrorStore) AddSQLTask(context.Context, ...SQLTask) (int, error) {
@@ -1236,6 +1238,7 @@ func (s *sqlTaskErrorStore) AddSQLTask(context.Context, ...SQLTask) (int, error)
 }
 
 func (s *sqlTaskErrorStore) AcquireSQLTaskRun(context.Context, SQLTask, SQLTaskRun, *SQLTaskRunAdmission) (uint64, error) {
+	s.acquireCalls++
 	return 0, s.acquireErr
 }
 
@@ -1431,6 +1434,84 @@ func TestRefreshTaskStorageValidationDoesNotDoubleRoundTrip(t *testing.T) {
 	require.Equal(t, int64(1), store.validateCount.Load())
 	require.Zero(t, store.pingCount.Load(),
 		"validation is already a database round trip and must not be preceded by ping")
+}
+
+func TestSQLTaskManualAdmissionDuringRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{
+		{"replacement", nil},
+		{"canceled", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := NewMemTaskStorage()
+				defer func() { require.NoError(t, store.Close()) }()
+				mustAddTestSQLTask(t, store, 1, newTestSQLTask("manual", 1))
+				def := mustGetTestSQLTask(t, store, 1)[0]
+				run := newTestSQLTaskRun(def.TaskID, def.TaskName, SQLTaskStatusRunning)
+				reservations := 0
+				admission := &SQLTaskRunAdmission{Reserve: func(uint32, string) bool {
+					reservations++
+					return true
+				}}
+				s := &refreshableTaskStorage{refreshC: make(chan string, 1)}
+				old := &sqlTaskErrorStore{acquireErr: assert.AnError}
+				s.mu.store = old
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				s.mu.Lock()
+				// Virtual time cannot advance until admission has encountered the writer.
+				if tc.wantErr == nil {
+					time.AfterFunc(time.Millisecond, func() {
+						s.mu.store = store
+						s.mu.Unlock()
+					})
+				} else {
+					defer s.mu.Unlock()
+					if tc.wantErr == context.Canceled {
+						time.AfterFunc(time.Millisecond, cancel)
+					}
+				}
+				id, err := s.AcquireSQLTaskRun(ctx, def, run, admission)
+				require.Zero(t, old.acquireCalls)
+				if tc.wantErr == nil {
+					require.NoError(t, ctx.Err(), "successful admission must precede the deadline")
+					require.NoError(t, err)
+					require.NotZero(t, id)
+					require.Equal(t, 1, reservations)
+				} else {
+					require.ErrorIs(t, ctx.Err(), tc.wantErr)
+					require.ErrorIs(t, err, tc.wantErr)
+					require.Zero(t, id)
+					require.Zero(t, reservations)
+				}
+				require.Empty(t, s.refreshC)
+			})
+		})
+	}
+}
+
+func TestSQLTaskAdmissionBusyWithoutManualDeadline(t *testing.T) {
+	s := &refreshableTaskStorage{refreshC: make(chan string, 1)}
+	s.mu.store = &sqlTaskErrorStore{acquireErr: assert.AnError}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	def := SQLTask{TaskID: 1, TaskName: "task", AccountID: 1}
+	run := newTestSQLTaskRun(def.TaskID, def.TaskName, SQLTaskStatusRunning)
+	id, err := s.AcquireSQLTaskRun(context.Background(), def, run, testSQLTaskAdmission(nil, 0))
+	require.Same(t, errSQLTaskStoreBusy, err)
+	require.Zero(t, id)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	run.TriggerType = SQLTaskTriggerScheduled
+	id, err = s.AcquireSQLTaskRun(ctx, def, run, testSQLTaskAdmission(&SQLTaskClaim{ID: 1}, 1))
+	require.Same(t, errSQLTaskStoreBusy, err)
+	require.Zero(t, id)
+	require.Empty(t, s.refreshC)
 }
 
 func TestSQLTaskMetadataHolderDoesNotWaitForRefresh(t *testing.T) {
