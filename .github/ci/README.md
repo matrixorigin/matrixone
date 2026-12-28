@@ -94,12 +94,13 @@ the exact head and post one new PR comment containing only
 the commit page. This permits CI only. The contributor can keep using the
 same branch.
 
-- Preflight, approval checks and ordinary receipts use the configured
-  control runner, falling back to `ubuntu-latest` if no label is set.
-  The writer's own tests can start without waiting for the receipt.
-  Only the admission job for a Mergify sync or another user's fork update
-  needs a GitHub-hosted runner to mount the bounded merge proof filesystem.
-  Runner selection grants no permission to test PR code.
+- Direct submissions and approval checks use the configured control runner,
+  falling back to `ubuntu-latest` if no label is set. A writer's own tests
+  can start without waiting for the receipt. For Mergify syncs and updates
+  to someone else's fork, preflight and admission both use GitHub-hosted
+  runners. Admission needs a bounded filesystem for the merge proof and
+  preflight waits for that proof. Runner selection grants no permission
+  to test PR code.
 - A writer who submitted a PR before activation need not push again
   when GitHub can still confirm the original submission and successful CI.
   The next Mergify update verifies the entire chain of up to eight clean

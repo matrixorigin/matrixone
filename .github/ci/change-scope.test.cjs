@@ -584,13 +584,14 @@ test('trusted CI control jobs use one configured runner with a hosted fallback',
   const blocks = entrypointJobs();
   const approval = workflowJobs('approved-pr-ci.yml');
   const cancellation = workflowJobs('ci-cancellation.yml').release;
-  for (const job of [blocks.preflight, approval.start, approval.result, blocks['ci-required'], cancellation]) {
+  assert.match(blocks.preflight, /timeout-minutes: 10/);
+  for (const job of [approval.start, approval.result, blocks['ci-required'], cancellation]) {
     const expression = job.match(/^    runs-on: \$\{\{ (.*) \}\}$/m)[1];
     for (const label of ['', undefined, 'ci-control-linux']) {
       const vars = { CI_CONTROL_RUNNER_LABEL: label };
       assert.equal(runInNewContext(expression, { vars }), label || 'ubuntu-latest');
     }
-    assert.match(job, job === blocks.preflight ? /timeout-minutes: 10/ : /timeout-minutes: [56]/);
+    assert.match(job, /timeout-minutes: [56]/);
   }
   assert.equal(Object.keys(blocks).filter(job => /^(?:preflight|check-pr-valid|change-scope|bvt-group-plan)$/.test(job)).length, 1);
   assert.doesNotMatch(blocks['docs-check'], /CI_CONTROL_RUNNER_LABEL/);

@@ -849,9 +849,12 @@ function updateByWriter(f) {
   return { commit, access };
 }
 
-test('only admission events that need a proof mount require a hosted runner', () => {
+test('preflight and admission select the same pool for merge proofs and direct submissions', () => {
   const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
-  const runner = yaml.match(/runs-on: >-\n\s*\$\{\{ ([\s\S]*?) \}\}/)[1];
+  const entry = fs.readFileSync(path.join(__dirname, '../workflows/entrypoint.yaml'), 'utf8');
+  const runner = job => job.match(/^    runs-on: (?:>-\s*)?\$\{\{ ([\s\S]*?) \}\}$/m)[1];
+  const preflight = runner(entry.split('  preflight:')[1]);
+  const receipt = runner(yaml.split('  decide:')[1]);
   const mount = yaml.split('Bound the proof filesystem')[1].split('if: >-')[1].split('\n        run:')[0];
   for (const [action, sender, internal, needsProof] of [
     ['opened', user, false, false],
@@ -865,12 +868,22 @@ test('only admission events that need a proof mount require a hosted runner', ()
     const event = { action, sender };
     const comment = action === 'created';
     if (!comment) event.pull_request = { user, author_association: 'CONTRIBUTOR', head: { repo: { id: internal ? 8 : 22 } } };
-    const github = { event, event_name: comment ? 'issue_comment' : 'pull_request_target', repository_id: '8' };
+    const github = { event, event_name: comment ? 'issue_comment' : 'pull_request_target',
+      repository_id: '8', base_ref: 'main' };
     assert.equal(runInNewContext('(' + mount + ')', { github }), needsProof);
     for (const label of ['control', '', undefined]) {
-      const vars = { CI_CONTROL_RUNNER_LABEL: label };
-      assert.equal(runInNewContext(runner, { github, vars }), needsProof ? 'ubuntu-latest' : label || 'ubuntu-latest');
+      const vars = { CI_CONTROL_RUNNER_LABEL: label, FORK_CI_REPOSITORY: '8' };
+      const expected = needsProof ? 'ubuntu-latest' : label || 'ubuntu-latest';
+      assert.equal(runInNewContext(receipt, { github, vars }), expected);
+      if (!comment) assert.equal(runInNewContext(preflight, { github, vars }), expected);
     }
+  }
+  const vars = { FORK_CI_REPOSITORY: '8', CI_CONTROL_RUNNER_LABEL: 'control' };
+  for (const [base_ref, repository_id, action] of [
+    ['4.2-dev', '8', 'synchronize'], ['main', '9', 'synchronize'], ['main', '8', 'labeled'],
+  ]) {
+    const github = { event: { sender: bot, action }, event_name: 'pull_request_target', base_ref, repository_id };
+    assert.equal(runInNewContext(preflight, { github, vars }), 'control');
   }
   assert.match(yaml, /timeout-minutes: 5/);
   assert.match(yaml, /size=2G,nosuid,nodev,noexec,uid=\$\(id -u\),mode=0700/);
