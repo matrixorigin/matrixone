@@ -85,6 +85,24 @@ func TestBindControlFlowMetadata(t *testing.T) {
 		require.True(t, expr.Typ.NotNullable)
 	})
 
+	t.Run("text result can widen without copying the text branch", func(t *testing.T) {
+		for _, tc := range []struct {
+			other    types.Type
+			src, dst int32
+		}{
+			{types.T_date.ToType(), 0, types.MaxLongTextLen},
+			{types.New(types.T_varchar, 64, 0), types.MaxTinyTextLen, 0},
+		} {
+			peer := &Expr{Typ: tc.other.PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 1}}}
+			col := &Expr{Typ: types.New(types.T_text, tc.src, 0).PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{}}}
+			expr := mustBindFunction(t, ctx, "coalesce", []*Expr{peer, col})
+			require.Equal(t, int32(types.T_text), expr.Typ.Id)
+			require.Equal(t, tc.dst, expr.Typ.Width)
+			require.NotNil(t, expr.GetF().Args[1].GetCol())
+			require.Equal(t, tc.src, col.Typ.Width)
+		}
+	})
+
 	t.Run("coalesce is non-null when an argument is non-null", func(t *testing.T) {
 		expr := mustBindFunction(t, ctx, "coalesce", []*planpb.Expr{
 			MakePlan2NullTextConstExprWithType(""),

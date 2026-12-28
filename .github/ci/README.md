@@ -103,8 +103,11 @@ same branch.
   the new head and approve that SHA. The source record alone runs no tests.
 - `External CI request` asks Mergify to deliver a label event. The
   `ci:run-approved` label carries no authorization. Do not add it by hand.
-- `External CI admission` records the verified revision. Follow the selected
-  MatrixOne ALL CI run for tests and `CI Required` for the result.
+- `External CI admission` records the verified revision. For the first
+  approved run, follow `Approved PR CI`. Subsequent verified updates run
+  under `MatrixOne ALL CI`. Both use the same tests and `CI Required`.
+  Ordinary labels on main can leave a skipped approval run. They never
+  start ALL CI, cancel another revision or reserve a cleanup runner.
 - A verified clean Mergify merge of main reruns the same jobs. External
   approval lasts 24 hours from the original comment and covers up to eight
   such updates. A contributor push, rebase, manual merge or change to the

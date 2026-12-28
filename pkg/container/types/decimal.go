@@ -200,103 +200,97 @@ func CompareDecimal128(x Decimal128, y Decimal128) int {
 }
 
 func CompareDecimal64WithScale(x, y Decimal64, scale1, scale2 int32) int {
-	if scale1 == scale2 {
-		return x.Compare(y)
-	}
-	if x.Sign() != y.Sign() {
-		if x.Sign() {
-			return -1
-		} else {
-			return 1
-		}
-	}
-	var err error
-	if scale1 < scale2 {
-		scaled := x
-		scaled, err = scaled.Scale(scale2 - scale1)
-		if err != nil || scaled.Sign() != x.Sign() {
-			return CompareDecimal128WithScale(
-				Decimal128FromDecimal64(x, scale1),
-				Decimal128FromDecimal64(y, scale2),
-				scale1,
-				scale2,
-			)
-		}
-		return scaled.Compare(y)
-	} else {
-		scaled := y
-		scaled, err = scaled.Scale(scale1 - scale2)
-		if err != nil || scaled.Sign() != y.Sign() {
-			return CompareDecimal128WithScale(
-				Decimal128FromDecimal64(x, scale1),
-				Decimal128FromDecimal64(y, scale2),
-				scale1,
-				scale2,
-			)
-		}
-		return x.Compare(scaled)
-	}
+	return compareWithScale(x, y, scale1, scale2, DecimalScaleDiff.Compare64)
 }
 
 func CompareDecimal128WithScale(x, y Decimal128, scale1, scale2 int32) int {
-	if x.Sign() != y.Sign() {
-		if x.Sign() {
-			return -1
-		} else {
-			return 1
-		}
-	}
-	var err error
-	if scale1 < scale2 {
-		x, err = x.Scale(scale2 - scale1)
-		if err != nil {
-			if x.Sign() {
-				return -1
-			} else {
-				return 1
-			}
-		}
-		return x.Compare(y)
-	} else {
-		y, err = y.Scale(scale1 - scale2)
-		if err != nil {
-			if x.Sign() {
-				return 1
-			} else {
-				return -1
-			}
-		}
-		return x.Compare(y)
-	}
+	return compareWithScale(x, y, scale1, scale2, DecimalScaleDiff.Compare128)
 }
 
 func CompareDecimal256(x Decimal256, y Decimal256) int {
 	return x.Compare(y)
 }
 
-// CompareDecimal256WithScale compares x at scale1 with y at scale2. A value too
-// large for the other's scale is further from zero than it.
 func CompareDecimal256WithScale(x, y Decimal256, scale1, scale2 int32) int {
-	if scale1 == scale2 {
+	return compareWithScale(x, y, scale1, scale2, DecimalScaleDiff.Compare256)
+}
+
+func compareWithScale[T interface {
+	Decimal
+	Compare(T) int
+}](x, y T, sx, sy int32, compare func(DecimalScaleDiff, T, T) int) int {
+	if sx == sy {
 		return x.Compare(y)
 	}
-	if x.Sign() != y.Sign() {
-		if x.Sign() {
-			return -1
-		}
-		return 1
+	diff := NewDecimalScaleDiff(sx, sy)
+	if sx > sy {
+		return -compare(diff, y, x)
 	}
-	if scale1 < scale2 {
-		scaled, err := x.Scale(scale2 - scale1)
-		if err != nil {
-			if x.Sign() {
-				return -1
-			}
+	return compare(diff, x, y)
+}
+
+// DecimalScaleDiff precomputes the divisors for a pair of decimal scales.
+// Its comparison methods take the coarser operand first.
+type DecimalScaleDiff struct {
+	divisor uint64
+	words   int64
+}
+
+func NewDecimalScaleDiff(a, b int32) DecimalScaleDiff {
+	const digits = int64(len(Pow10) - 1)
+	delta := int64(max(a, b)) - int64(min(a, b))
+	// Leave the first 1..19 digits in divisor, including exact multiples of 19.
+	words := (delta - 1) / digits
+	return DecimalScaleDiff{divisor: Pow10[delta-words*digits], words: words}
+}
+
+func (diff DecimalScaleDiff) Compare64(coarse, fine Decimal64) int {
+	return compareFiner(coarse, fine, diff, func(v Decimal64, d uint64) (Decimal64, uint64) {
+		return v / Decimal64(d), uint64(v) % d
+	})
+}
+
+func (diff DecimalScaleDiff) Compare128(coarse, fine Decimal128) int {
+	return compareFiner(coarse, fine, diff, div128ByUint64)
+}
+
+func (diff DecimalScaleDiff) Compare256(coarse, fine Decimal256) int {
+	return compareFiner(coarse, fine, diff, div256ByUint64)
+}
+
+// Reduce the finer magnitude to the coarser scale. An exact quotient
+// decides the order except at a tie, where any discarded digit matters.
+// Multiplying the coarser coefficient instead could overflow on every row.
+func compareFiner[T interface {
+	Decimal
+	Sign() bool
+	Minus() T
+	Compare(T) int
+}](x, y T, diff DecimalScaleDiff, divide func(T, uint64) (T, uint64)) int {
+	negative := y.Sign()
+	if negative {
+		y = y.Minus()
+	}
+	y, remainder := divide(y, diff.divisor)
+	var zero T
+	for range diff.words {
+		if y == zero {
+			break
+		}
+		var r uint64
+		y, r = divide(y, Pow10[len(Pow10)-1])
+		remainder |= r
+	}
+	if negative {
+		y = y.Minus()
+	}
+	if remainder != 0 && x == y {
+		if negative {
 			return 1
 		}
-		return scaled.Compare(y)
+		return -1
 	}
-	return -CompareDecimal256WithScale(y, x, scale2, scale1)
+	return x.Compare(y)
 }
 
 func (x Decimal64) Lt(y Decimal64) bool {
@@ -564,6 +558,16 @@ func (x Decimal128) ScaleTruncate(n int32) (Decimal128, error) {
 		x1 = x1.Minus()
 	}
 	return x1, err
+}
+
+// div128ByUint64 divides an unsigned magnitude by a nonzero word.
+func div128ByUint64(x Decimal128, d uint64) (Decimal128, uint64) {
+	var rem uint64
+	if x.B64_127 != 0 {
+		x.B64_127, rem = bits.Div64(0, x.B64_127, d)
+	}
+	x.B0_63, rem = bits.Div64(rem, x.B0_63, d)
+	return x, rem
 }
 
 // div256ByUint64 divides an unsigned D256 by a non-zero uint64 divisor.
@@ -1156,9 +1160,8 @@ func (x Decimal128) div128TruncQuoRemWithContext(ctx context.Context, y Decimal1
 		return x, Decimal128{}, moerr.NewInvalidInputf(parseErrorContext(ctx), "Decimal128 Div by Zero: %s/%s", x.Format(0), y.Format(0))
 	}
 	if y.B64_127 == 0 {
-		qHi, remainderHi := bits.Div64(0, x.B64_127, y.B0_63)
-		qLo, remainder := bits.Div64(remainderHi, x.B0_63, y.B0_63)
-		return Decimal128{B0_63: qLo, B64_127: qHi}, Decimal128{B0_63: remainder}, nil
+		q, remainder := div128ByUint64(x, y.B0_63)
+		return q, Decimal128{B0_63: remainder}, nil
 	}
 	if x.B64_127 < y.B64_127 || x.B64_127 == y.B64_127 && x.B0_63 < y.B0_63 {
 		return Decimal128{}, x, nil

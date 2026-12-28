@@ -1,20 +1,17 @@
 name: MatrixOne ALL CI
-# Only this exact label event can be paired with an approval request. Keep
-# every label out of branch concurrency, including unrelated and duplicate ones.
 run-name: >-
-  ${{ (github.event.action != 'labeled' && github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id &&
-       format('PR #{0} {1} · {2}', github.event.number, github.event.action, github.event.pull_request.title)) ||
-      github.event.action != 'labeled' && format('PR {0} {1}', github.event.number, github.event.pull_request.title) ||
-      (github.base_ref == 'main' && github.event.label.name == 'ci:run-approved' &&
-       github.event.sender.id == 37929162 && github.event.sender.type == 'Bot' &&
-       github.event.sender.login == 'mergify[bot]' &&
-       format('CI label {0} {1}', github.event.number, github.event.pull_request.head.sha)) || 'CI label ignored' }}
+  ${{ github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id &&
+      format('PR #{0} {1} · {2}', github.event.number, github.event.action, github.event.pull_request.title) ||
+      format('PR {0} {1}', github.event.number, github.event.pull_request.title) }}
 
 on:
   pull_request_target:
-    types: [ opened, synchronize, reopened, ready_for_review, labeled ]
-    # pull_request_target reads this entrypoint from the default branch.
+    types: [ opened, synchronize, reopened, ready_for_review ]
     branches: [ main, 4.2-dev, v4.2.8-hotfix, '[0-9]+.[0-9]+*' ]
+  workflow_call:
+    outputs:
+      verified_attempt:
+        value: ${{ jobs.ci-required.outputs.verified_attempt }}
 
 concurrency:
   # A delayed event for an old SHA must not cancel the current head before
@@ -33,10 +30,15 @@ jobs:
   preflight:
     name: CI preflight
     if: >-
-      github.event.action != 'labeled' ||
-      (github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id &&
-       github.event.label.name == 'ci:run-approved' && github.event.sender.id == 37929162 &&
-       github.event.sender.type == 'Bot' && github.event.sender.login == 'mergify[bot]')
+      github.event_name == 'pull_request_target' &&
+      ((github.event.action != 'labeled' &&
+        (github.workflow_ref == format('{0}/.github/workflows/entrypoint.yaml@refs/heads/{1}', github.repository, github.event.repository.default_branch) ||
+         github.workflow_ref == format('{0}/.github/workflows/entrypoint.yaml@refs/heads/{1}', github.repository, github.base_ref))) ||
+       (github.event.action == 'labeled' && github.base_ref == 'main' &&
+        github.workflow_ref == format('{0}/.github/workflows/approved-pr-ci.yml@refs/heads/main', github.repository) &&
+        vars.FORK_CI_REPOSITORY == github.repository_id && github.event.label.name == 'ci:run-approved' &&
+        github.event.sender.id == 37929162 && github.event.sender.type == 'Bot' &&
+        github.event.sender.login == 'mergify[bot]'))
     runs-on: ${{ github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id && 'ubuntu-latest' || vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions: &read-admission
@@ -186,7 +188,7 @@ jobs:
       contents: read
       actions: write
     # Updating this pin on main rolls out Coverage to eligible main and 4.2-dev PRs together.
-    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@e50494f4d9970dbaed9a0374955564e684a626f8
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@f6bc6aa9b1aa5c12f3a538f4179be42501ce5676
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
       admission: ${{ needs.preflight.outputs.admission }}
@@ -258,7 +260,7 @@ jobs:
       contents: read
       pull-requests: read
       actions: read
-    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@e50494f4d9970dbaed9a0374955564e684a626f8
+    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@f6bc6aa9b1aa5c12f3a538f4179be42501ce5676
     with:
       prerequisites_ready: ${{ needs.preflight.result == 'success' && needs.matrixone-ut-coverage.result == 'success' && needs.matrixone-ut-coverage.outputs.coverage_ready == 'true' && needs.matrixone-compose-ci.result == 'success' && needs.matrixone-standalone-ci.result == 'success' }}
       expected_bvt_generation: ${{ needs.preflight.outputs.generation }}
@@ -274,11 +276,12 @@ jobs:
   # prerequisites cannot become a green check through dependent-job skipping.
   ci-required:
     # Even a skipped check named CI Required would satisfy branch protection.
-    name: ${{ (needs.preflight.outputs.admission != '' || (github.event.action != 'labeled' && (github.base_ref != 'main' || vars.FORK_CI_REPOSITORY != github.repository_id))) && 'CI Required' || 'CI admission' }}
+    name: ${{ needs.preflight.result != 'skipped' && github.event.action != 'labeled' && (needs.preflight.outputs.admission != '' || github.base_ref != 'main' || vars.FORK_CI_REPOSITORY != github.repository_id) && 'CI Required' || 'CI verification' }}
     permissions: *read-admission
-    # Keep cancellation fail-closed. ci-cancellation.yml independently escalates
-    # cancellation of superseded runs if this always() job holds the group.
-    if: ${{ always() && github.base_ref != '3.0-dev' && (needs.preflight.outputs.admission != '' || (github.event.action != 'labeled' && (github.base_ref != 'main' || vars.FORK_CI_REPOSITORY != github.repository_id))) }}
+    outputs:
+      # Only this gate decides which jobs are required, including after a BVT rebuild.
+      verified_attempt: ${{ job.status == 'success' && steps.verify.outcome == 'success' && github.run_attempt || '' }}
+    if: ${{ always() && github.base_ref != '3.0-dev' && needs.preflight.result != 'skipped' && (needs.preflight.outputs.admission != '' || (github.event.action != 'labeled' && (github.base_ref != 'main' || vars.FORK_CI_REPOSITORY != github.repository_id))) }}
     needs: [preflight, docs-check, python-sdk, matrixone-ci, matrixone-ut-coverage, matrixone-compose-ci, matrixone-standalone-ci, matrixone-coverage-merge]
     runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -303,6 +306,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/ci
       - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        id: verify
         env:
           SCOPE: ${{ needs.preflight.outputs.scope }}
           FORK_CI_REPOSITORY: ${{ vars.FORK_CI_REPOSITORY }}
