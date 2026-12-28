@@ -3238,6 +3238,18 @@ func appendSinkNode(builder *QueryBuilder, bindCtx *BindContext, lastNodeId int3
 	return lastNodeId
 }
 
+// appendDMLMaterialization gives dependent readers independent replay positions.
+// A bounded streaming fanout can deadlock when a reader waits for its sibling.
+func (builder *QueryBuilder) appendDMLMaterialization(bindCtx *BindContext, rows, tag int32) int32 {
+	sink := appendSinkNodeWithTag(builder, bindCtx, rows, tag)
+	builder.qry.Nodes[sink].ExtraOptions = materialized.CTESinkOption
+	if builder.preserveSinkProjection == nil {
+		builder.preserveSinkProjection = make(map[int32]struct{})
+	}
+	builder.preserveSinkProjection[sink] = struct{}{}
+	return builder.appendStep(sink)
+}
+
 func appendSinkNodeWithTag(builder *QueryBuilder, bindCtx *BindContext, lastNodeId, tag int32) int32 {
 	sinkProject := getProjectionByLastNodeWithTag(builder, lastNodeId, tag)
 	sinkNode := &Node{
@@ -4788,7 +4800,8 @@ func reduceSinkSinkScanNodes(qry *Query) {
 	for _, sinkNodeId := range sinkNodeIds {
 		meta := sinks[sinkNodeId]
 		sink := qry.Nodes[sinkNodeId]
-		if sink.NodeType == plan.Node_SINK && len(sink.Children) == 1 && len(meta.scans) == 1 &&
+		if sink.NodeType == plan.Node_SINK && sink.ExtraOptions != ReplaceFKInput &&
+			len(sink.Children) == 1 && len(meta.scans) == 1 &&
 			// A frozen main output is an execution root, not an interchangeable
 			// materialization slot. Preserve it when folding late DML sinks.
 			(qry.Correlation == nil || int32(meta.step) != qry.MainOutputStep()) &&

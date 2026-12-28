@@ -1348,7 +1348,7 @@ func isSetOperation(nodeType plan.Node_NodeType) bool {
 }
 
 // These untagged nodes preserve their child's logical output schema before remapping.
-func isSetOperationInputWrapper(node *plan.Node) bool {
+func isSchemaPreservingWrapper(node *plan.Node) bool {
 	if len(node.BindingTags) != 0 || len(node.Children) != 1 {
 		return false
 	}
@@ -1361,7 +1361,7 @@ func isSetOperationInputWrapper(node *plan.Node) bool {
 
 func (builder *QueryBuilder) setOperationInput(nodeID int32) *plan.Node {
 	node := builder.qry.Nodes[nodeID]
-	for isSetOperationInputWrapper(node) {
+	for isSchemaPreservingWrapper(node) {
 		node = builder.qry.Nodes[node.Children[0]]
 	}
 	return node
@@ -15871,30 +15871,7 @@ func (builder *QueryBuilder) appendWindowNode(
 	}
 
 	for i, w := range ctx.windows {
-		e := w.GetW()
-		if len(e.PartitionBy) > 0 {
-			partitionBy := make([]*plan.OrderBySpec, 0, len(e.PartitionBy))
-			for _, p := range e.PartitionBy {
-				partitionBy = append(partitionBy, &plan.OrderBySpec{
-					Expr: p,
-					Flag: plan.OrderBySpec_INTERNAL,
-				})
-			}
-			nodeID = builder.appendNode(&plan.Node{
-				NodeType:    plan.Node_PARTITION,
-				Children:    []int32{nodeID},
-				OrderBy:     partitionBy,
-				BindingTags: []int32{ctx.windowTag},
-			}, ctx)
-		}
-		nodeID = builder.appendNode(&plan.Node{
-			NodeType:    plan.Node_WINDOW,
-			Children:    []int32{nodeID},
-			WinSpecList: []*Expr{w},
-			WindowIdx:   int32(i),
-			BindingTags: []int32{ctx.windowTag},
-			SpillMem:    builder.sortSpillMem,
-		}, ctx)
+		nodeID = builder.appendWindowSpec(ctx, nodeID, ctx.windowTag, int32(i), w)
 		builder.userWindowNodes[nodeID] = struct{}{}
 	}
 
@@ -15923,6 +15900,35 @@ func (builder *QueryBuilder) appendWindowNode(
 	}
 	newNodeID = nodeID
 	return
+}
+
+// Partitioned windows consume one group at a time. Keep the partition
+// operator and its window spec together for both SQL and DML windows.
+func (builder *QueryBuilder) appendWindowSpec(ctx *BindContext, nodeID, tag, index int32, w *Expr) int32 {
+	e := w.GetW()
+	if len(e.PartitionBy) > 0 {
+		partitionBy := make([]*plan.OrderBySpec, 0, len(e.PartitionBy))
+		for _, p := range e.PartitionBy {
+			partitionBy = append(partitionBy, &plan.OrderBySpec{
+				Expr: p,
+				Flag: plan.OrderBySpec_INTERNAL,
+			})
+		}
+		nodeID = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_PARTITION,
+			Children:    []int32{nodeID},
+			OrderBy:     partitionBy,
+			BindingTags: []int32{tag},
+		}, ctx)
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_WINDOW,
+		Children:    []int32{nodeID},
+		WinSpecList: []*Expr{w},
+		WindowIdx:   index,
+		BindingTags: []int32{tag},
+		SpillMem:    builder.sortSpillMem,
+	}, ctx)
 }
 
 func splitWindowDependentHavingFilters(boundHavingList []*plan.Expr, windowTag int32) (preWindow []*plan.Expr, postWindow []*plan.Expr) {

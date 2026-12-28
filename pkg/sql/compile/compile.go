@@ -542,6 +542,7 @@ func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
 
 func (c *Compile) clear() {
 	c.releaseWitness()
+	c.replaceSource, c.replaceInput = nil, nil
 	if c.anal != nil {
 		c.anal.release()
 	}
@@ -1267,6 +1268,16 @@ func (c *Compile) runOnce() (quiesced bool, err error) {
 		}
 	}
 
+	if c.replaceSource != nil {
+		if err := c.runFKReplace(); err != nil {
+			return quiesced, err
+		}
+	} else if c.replaceInput != nil {
+		// The outer statement checks each offered reference before
+		// advancing the input and runs the final table check once.
+		return quiesced, nil
+	}
+
 	//detect fk self refer
 	//update, insert
 	query = c.pn.GetQuery()
@@ -1599,11 +1610,25 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	// Decide after worker placement. Any private nodes must share the
 	// AnalyzeInfo counters just initialized on the logical plan.
 	qry = c.probePrefixQuery(qry)
-	firstStep := c.firstStepToCompile(qry)
+	firstStep, lastStep := c.firstStepToCompile(qry), len(qry.Steps)-1
+	if step := plan2.ReplaceFKStep(qry); step >= 0 {
+		if c.replaceInput == nil {
+			lastStep = step
+		} else {
+			firstStep = step + 1
+			// A staged writer first resolves conflicts up to the pre-lock
+			// sink. Its continuation reads that result without redoing lookups.
+			if c.replaceInput.consume != nil {
+				lastStep = firstStep
+			} else if c.replaceInput.actions != nil {
+				firstStep = int(c.replaceInput.actionStep) + 1
+			}
+		}
+	}
 	// Deal with sink scans first. A final literal LIMIT 0 has no demand for
 	// producer steps; compiling recursive CTE producers would otherwise leave
 	// their pipelines waiting for consumers that the LIMIT fast path never builds.
-	for i := len(qry.Steps) - 1; i >= firstStep; i-- {
+	for i := lastStep; i >= firstStep; i-- {
 		err := c.compileSinkScan(qry, qry.Steps[i])
 		if err != nil {
 			return nil, err
@@ -1616,7 +1641,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 			ReleaseScopes(steps)
 		}
 	}()
-	for i := len(qry.Steps) - 1; i >= firstStep; i-- {
+	for i := lastStep; i >= firstStep; i-- {
 		var scopes []*Scope
 		scopes, err = c.compileProductRegion(int32(i), qry.Steps[i], qry.Nodes, false, qry)
 		if err != nil {
@@ -6546,6 +6571,9 @@ func (c *Compile) compileRestrict(node *plan.Node, ss []*Scope) []*Scope {
 		return ss
 	}
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
+	if node.ExtraOptions == plan2.ReplaceWinnersOption && !c.scopesRunOnCoordinator(ss) {
+		ss = []*Scope{c.newMergeScope(ss)}
+	}
 	currentFirstFlag := c.anal.isFirst
 	var op *filter.Filter
 	for i := range ss {
@@ -9465,7 +9493,9 @@ func (c *Compile) compilePreInsert(nodes []*plan.Node, node *plan.Node, ss []*Sc
 	// deduplication. VALUES keeps its row-list order; ORDER BY has already
 	// produced a globally ordered stream. Unordered SELECT has no SQL-defined
 	// order. Merge streams batches with existing backpressure, not a row cache.
-	if node.PreInsertCtx != nil && node.PreInsertCtx.TrackOdkuResult && !c.scopesRunOnCoordinator(ss) {
+	// Partition validation needs the same transaction catalog as the writer.
+	local := node.ExtraOptions == plan2.ValidatePartitionOption || (node.PreInsertCtx != nil && node.PreInsertCtx.TrackOdkuResult)
+	if local && !c.scopesRunOnCoordinator(ss) {
 		ss = []*Scope{c.newMergeScope(ss)}
 		ss[0].NodeInfo.Mcpu = 1
 	}
@@ -10137,12 +10167,35 @@ func (c *Compile) compileRecursiveScan(node *plan.Node, curNodeIdx int32) ([]*Sc
 }
 
 func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Scope, error) {
+	if input := c.replaceInput; input != nil && len(node.SourceStep) == 1 &&
+		int(node.SourceStep[0]) == plan2.ReplaceFKStep(c.pn.GetQuery()) {
+		ss, err := c.compileValueScan(node)
+		if err != nil {
+			return nil, err
+		}
+		op := ss[0].RootOp.(*value_scan.ValueScan)
+		if input.probe != "" && input.probe != node.ExtraOptions {
+			op.Batchs = []*batch.Batch{nil}
+		} else {
+			window, err := input.rows.Window(input.start, input.end)
+			if err != nil {
+				ReleaseScopes(ss)
+				return nil, err
+			}
+			op.Batchs = []*batch.Batch{window, nil}
+		}
+		return ss, nil
+	}
 	receivers := make([]*process.WaitRegister, len(node.SourceStep))
 	for i, step := range node.SourceStep {
 		receivers[i] = c.getNodeReg(step, curNodeIdx)
 		if receivers[i] == nil {
 			return nil, moerr.NewInternalError(c.proc.Ctx, "no data sender for sinkScan node")
 		}
+	}
+	if node.ExtraOptions == plan2.ReplaceWinnerScan &&
+		(len(node.SourceStep) != 1 || c.getMaterializedSource(node.SourceStep[0]) == nil) {
+		return nil, moerr.NewInternalError(c.proc.Ctx, "REPLACE winner scan requires a materialized source")
 	}
 	rs := c.newEmptyMergeScope()
 	rs.Proc = c.proc.NewNoContextChildProc(1)
@@ -10151,11 +10204,18 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergeArg := merge.NewArgument().WithSinkScan(true)
 	if len(node.SourceStep) == 1 {
 		step := node.SourceStep[0]
-		if source := c.getMaterializedSource(step); source != nil {
+		if in := c.replaceInput; in != nil && in.actions != nil && step == in.actionStep {
+			// Borrow the completed stream from the enclosing lookup.
+			mergeArg.MaterializedSource = in.actions
+		} else if source := c.getMaterializedSource(step); source != nil {
 			readerID := c.materializedReaderIDs[[2]int32{step, curNodeIdx}]
 			mergeArg.MaterializedSource = source
 			mergeArg.MaterializedReaderID = readerID
-			rs.NodeInfo.Mcpu = c.materializedScanWorkers(node, curNodeIdx)
+			if node.ExtraOptions == plan2.ReplaceWinnerScan {
+				mergeArg.ReplaceWinners = true
+			} else {
+				rs.NodeInfo.Mcpu = c.materializedScanWorkers(node, curNodeIdx)
+			}
 			if c.recursiveRetirement != nil {
 				c.recursiveRetirement.recordCompiledMaterializedReader(step, readerID)
 			}
@@ -10173,6 +10233,11 @@ func (c *Compile) compileSinkScanNode(node *plan.Node, curNodeIdx int32) ([]*Sco
 }
 
 func (c *Compile) compileSinkNode(node *plan.Node, ss []*Scope, step int32) ([]*Scope, error) {
+	if node.ExtraOptions == plan2.ReplaceFKInput || (node.ExtraOptions == plan2.ReplaceFKActions && c.replaceInput != nil && c.replaceInput.consume != nil) {
+		producer, source := c.compileBlockingSource(ss)
+		c.replaceSource = source
+		return []*Scope{producer}, nil
+	}
 	receivers := c.getStepRegs(step)
 	if len(receivers) == 0 {
 		// compileSinkNode takes ownership of its input scopes. A malformed/orphan
@@ -11739,6 +11804,18 @@ func canUseHashExistenceJoinWithInputs(node, left, right *plan.Node) bool {
 // exposing rows to observers. The ordinary materialized source owns memory,
 // spill, cancellation and generation cleanup, including prepared reuse.
 func (c *Compile) compileSequencePublication(ss []*Scope) []*Scope {
+	producer, source := c.compileBlockingSource(ss)
+	reader := c.newEmptyMergeScope()
+	reader.Proc = c.proc.NewNoContextChildProc(0)
+	reader.PreScopes = []*Scope{producer}
+	scan := merge.NewArgument().WithSinkScan(true)
+	scan.MaterializedSource = source
+	scan.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	reader.setRootOperator(scan)
+	return []*Scope{reader}
+}
+
+func (c *Compile) compileBlockingSource(ss []*Scope) (*Scope, *materialized.Source) {
 	if c.materializedSources == nil {
 		c.materializedSources = make(map[int32]*materialized.Source)
 	}
@@ -11751,13 +11828,5 @@ func (c *Compile) compileSequencePublication(ss []*Scope) []*Scope {
 	send.MaterializedSource = source
 	send.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	producer.setRootOperator(send)
-
-	reader := c.newEmptyMergeScope()
-	reader.Proc = c.proc.NewNoContextChildProc(0)
-	reader.PreScopes = []*Scope{producer}
-	scan := merge.NewArgument().WithSinkScan(true)
-	scan.MaterializedSource = source
-	scan.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	reader.setRootOperator(scan)
-	return []*Scope{reader}
+	return producer, source
 }
