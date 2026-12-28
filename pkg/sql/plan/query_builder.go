@@ -7539,7 +7539,7 @@ func (builder *QueryBuilder) bindSelectClause(
 
 	// SQL_CALC_FOUND_ROWS needs a real table scan even for SELECT * LIMIT 0.
 	// A columns-only descriptor lacks the relation identity used by the reader.
-	if !builder.sqlCalcFoundRows && len(clause.Exprs) == 1 {
+	if !builder.sqlCalcFoundRows && !builder.isForUpdate && len(clause.Exprs) == 1 {
 		switch clause.Exprs[0].Expr.(type) {
 		case tree.UnqualifiedStar:
 			if astLimit != nil && astLimit.Count != nil {

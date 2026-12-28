@@ -34,6 +34,12 @@ func (txn *Transaction) findSavepointLocked(name string) int {
 	return slices.IndexFunc(txn.savepoints, func(s workspaceSavepoint) bool { return strings.EqualFold(name, s.name) })
 }
 
+func (txn *Transaction) HasSavepoints() bool {
+	txn.Lock()
+	defer txn.Unlock()
+	return len(txn.savepoints) > 0
+}
+
 func (txn *Transaction) CreateSavepoint(name string) {
 	txn.Lock()
 	defer txn.Unlock()
