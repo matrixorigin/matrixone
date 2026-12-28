@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"slices"
 
@@ -51,6 +52,24 @@ type keyRange struct {
 // next to each other. It uses only what is visible at the snapshot, never an
 // estimate, and returns nil when it cannot be sure.
 func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scanBlocks int) map[types.Objectid]struct{} {
+	return tbl.markKeyRuns(part, scanBlocks, false)
+}
+
+// HasOrderedKeyRuns is a cost check for a full local scan. Recheck the
+// snapshot even for a cached plan. Never use this as a completeness proof
+// at read time: only the per-batch KeyRunReader contract supplies that.
+func (tbl *txnTableDelegate) HasOrderedKeyRuns(ctx context.Context) bool {
+	if tbl.combined.is || tbl.shard.is || tbl.origin == nil {
+		return false
+	}
+	part, err := tbl.origin.getPartitionState(ctx)
+	if err != nil {
+		return false
+	}
+	return len(tbl.origin.markKeyRuns(part, keyRunMaxObjects, true)) != 0
+}
+
+func (tbl *txnTable) markKeyRuns(part *logtailreplay.PartitionState, scanBlocks int, requireAll bool) map[types.Objectid]struct{} {
 	// Rows this transaction wrote, in memory or as objects, are one more source.
 	if part == nil || tbl.getTxn().hasWrites() || part.ApproxInMemRows() != 0 || !keyRunsWorthLook(scanBlocks, part.ApproxDataObjectsNum()) {
 		return nil
@@ -70,6 +89,7 @@ func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scan
 		return nil
 	}
 	var ranges []keyRange
+	var rows, blocks uint64
 	err := ForeachSnapshotObjects(tbl.db.op.SnapshotTS(), func(obj objectio.ObjectEntry, _ bool) error {
 		// With more objects than blocks to read, the look could cost more than
 		// it saves.
@@ -77,10 +97,28 @@ func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scan
 		if len(ranges) >= scanBlocks || !zm.IsInited() {
 			return errKeyRunsUnknown
 		}
+		if requireAll {
+			if !obj.GetSorted() || obj.GetAppendable() || obj.Rows() == 0 {
+				return errKeyRunsUnknown
+			}
+			blocks += uint64(obj.BlkCnt())
+			rows += uint64(obj.Rows())
+			// Bound the fan-in of the external merge even if every row is deferred.
+			if rows > 1<<31 {
+				return errKeyRunsUnknown
+			}
+		}
 		// A zone map cut to its fixed size only gets wider.
 		lo, okLo := leadingInteger(zm.GetMinBuf(), keyType)
 		hi, okHi := leadingInteger(zm.GetMaxBuf(), keyType)
 		if !okLo || !okHi || lo > hi {
+			return errKeyRunsUnknown
+		}
+		// Disjoint ranges alone do not make the interior large. Even
+		// with the densest integer domain, a narrow object would send
+		// nearly all its rows to the merge. Unsigned difference is exact
+		// across zero for the order-preserving signed endpoints.
+		if requireAll && uint64(hi)-uint64(lo) < 64*uint64(obj.BlkCnt()) {
 			return errKeyRunsUnknown
 		}
 		ranges = append(ranges, keyRange{
@@ -92,7 +130,11 @@ func (tbl *txnTable) objectsWithKeyRuns(part *logtailreplay.PartitionState, scan
 	if err != nil {
 		return nil
 	}
-	return exclusiveKeyRanges(ranges)
+	whole := exclusiveKeyRanges(ranges)
+	if requireAll && (len(whole) != len(ranges) || !keyRunsWorthLook(int(blocks), part.ApproxDataObjectsNum())) {
+		return nil
+	}
+	return whole
 }
 
 // hasWrites reports whether the transaction wrote anything, to any table.

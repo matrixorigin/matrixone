@@ -1,0 +1,408 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package table_scan
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"sync"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+)
+
+// The only escaping columns are K and V. The inner predicate has already
+// been evaluated by the time a record enters the shared set.
+type witnessRow struct {
+	key   int64
+	value int64
+	pass  bool
+}
+
+// WitnessSortBytes is reserved once at plan admission, independent of DOP.
+// On spill this same allocation backs the run read buffers.
+const WitnessSortBytes = 16 << 20
+const maxWitnessRows = WitnessSortBytes / 24 // two int64s, a bool and alignment
+
+type witnessSet struct {
+	sync.Mutex
+	witnessSpill
+	remaining, active int
+	failure           error
+	rows              []witnessRow
+}
+
+type witnessReader struct {
+	key, value witnessOps
+	engine.Reader
+	spec                           plan.WitnessPlan
+	set                            *witnessSet
+	input                          *batch.Batch
+	pool                           *mpool.MPool
+	request                        engine.ReaderFilterRequest
+	slots                          []int
+	selected                       []int64
+	bounds                         []int
+	winner                         witnessRow
+	copies                         int
+	done                           bool
+	seen, deferred, bytes, winners int64
+	merge                          bool
+}
+
+// WrapWitnessReaders creates a generation after all local readers are built.
+// Its last EOF claims the edges. An early EOF never waits for another lane.
+func WrapWitnessReaders(readers []engine.Reader, spec plan.WitnessPlan, proc *process.Process) {
+	set := &witnessSet{remaining: len(readers), active: len(readers), witnessSpill: witnessSpill{proc: proc}}
+	for i, r := range readers {
+		readers[i] = &witnessReader{Reader: r, spec: spec, set: set}
+	}
+}
+
+func (r *witnessReader) Close() error {
+	if r.input != nil {
+		r.input.Clean(r.pool)
+		r.input = nil
+		r.request.ReleasePins()
+	}
+	var err error
+	if s := r.set; s != nil {
+		s.Lock()
+		s.active--
+		if s.active == 0 {
+			err = s.close()
+			s.rows = nil
+		}
+		s.Unlock()
+		r.set = nil
+	}
+	if r.Reader == nil {
+		return nil
+	}
+	inner := r.Reader
+	r.Reader = nil
+	return errors.Join(inner.Close(), err)
+}
+
+func keepWitnessInputs(*batch.Batch, []int) (engine.ReaderFilterResult, error) {
+	return engine.ReaderFilterResult{All: true}, nil
+}
+
+func (r *witnessReader) Read(ctx context.Context, cols []string, _ *pb.Expr, mp *mpool.MPool, out *batch.Batch) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	out.CleanOnlyData()
+	if r.done {
+		if !r.merge {
+			return true, nil
+		}
+		return r.emit(ctx, out, mp)
+	}
+	if r.input == nil {
+		// Even a lane that sees no input can own the final merge.
+		if err := r.bind(ctx, out); err != nil {
+			return false, err
+		}
+		r.pool = mp
+		r.input = batch.NewWithSize(len(cols))
+		r.slots = make([]int, len(cols))
+		for i, v := range out.Vecs {
+			r.input.Vecs[i] = vector.NewVec(*v.GetType(), mp)
+			r.slots[i] = i
+		}
+		// Borrow the visible columns until the next read. The scan output
+		// owns every selected K,V. No predicate operand leaves the read.
+		r.request = engine.ReaderFilterRequest{ColumnUses: make([]engine.ReaderColumnUse, len(cols)), Apply: keepWitnessInputs, Select: keepWitnessInputs, OutputAllocation: mp}
+	}
+	r.input.CleanOnlyData()
+	var end bool
+	var err error
+	if late, ok := r.Reader.(engine.LateMaterializationReader); ok {
+		end, err = late.ReadWithFilter(ctx, cols, r.slots, &r.request, mp, r.input)
+	} else {
+		end, err = r.Reader.Read(ctx, cols, nil, mp, r.input)
+	}
+	if err != nil {
+		return false, err
+	}
+	if end {
+		r.done = true
+		s := r.set
+		s.Lock()
+		s.remaining--
+		last := s.remaining == 0
+		failure := s.failure
+		s.Unlock()
+		if failure != nil {
+			return false, failure
+		}
+		if !last {
+			return true, nil
+		}
+		r.merge = true
+		if err = s.startMerge(ctx); err != nil {
+			return false, err
+		}
+		return r.emit(ctx, out, mp)
+	}
+	r.bytes += int64(r.input.Size())
+	marker, ok := r.Reader.(engine.KeyRunReader)
+	if err = r.classify(ctx, r.input, ok && marker.LastReadHasKeyRuns()); err != nil {
+		return false, err
+	}
+	if len(r.selected) == 0 {
+		return false, nil
+	}
+	for _, col := range []int{r.spec.Key, r.spec.Value} {
+		if err = out.Vecs[col].Union(r.input.Vecs[col], r.selected, mp); err != nil {
+			return false, err
+		}
+	}
+	r.winners += int64(len(r.selected))
+	out.SetRowCount(len(r.selected))
+	return false, nil
+}
+
+// The positive witness needs a distinct non-NULL value. Every passing
+// candidate is its own filtered witness, so two distinct filtered values
+// disqualify the entire group. Do not collapse duplicate candidates.
+func (r *witnessReader) classify(ctx context.Context, b *batch.Batch, marked bool) error {
+	n := b.RowCount()
+	r.selected = r.selected[:0]
+	r.seen += int64(n)
+	if n == 0 {
+		return nil
+	}
+	s := r.spec
+	k, v, x, y := b.Vecs[s.Key], b.Vecs[s.Value], b.Vecs[s.Left], b.Vecs[s.Right]
+	if !marked || k.IsConst() || k.IsDict() || k.HasNull() {
+		return r.save(ctx, b, n, n)
+	}
+	bounds := r.key.bounds(r.bounds[:0], k, n)
+	r.bounds = bounds
+	if len(bounds) == 0 {
+		return r.save(ctx, b, n, n)
+	}
+	if err := r.save(ctx, b, bounds[0], bounds[len(bounds)-1]); err != nil {
+		return err
+	}
+	for _, a := range []*vector.Vector{v, x, y} {
+		if a.IsConst() || a.IsDict() || a.HasNull() {
+			for i := 1; i < len(bounds); i++ {
+				r.nullableGroup(v, x, y, bounds[i-1], bounds[i])
+			}
+			return nil
+		}
+	}
+	r.value.classify(r, bounds, v, x, y)
+	return nil
+}
+
+func keyBounds[T cmp.Ordered](bounds []int, keys []T) []int {
+	for i := 1; i < len(keys); i++ {
+		if keys[i] != keys[i-1] {
+			if keys[i] < keys[i-1] {
+				return bounds[:0]
+			}
+			bounds = append(bounds, i)
+		}
+	}
+	return bounds
+}
+
+func classifyValues[T witnessInteger](r *witnessReader, bounds []int, v, x, y *vector.Vector) {
+	values := vector.MustFixedColNoTypeCheck[T](v)
+	left, right := vector.MustFixedColNoTypeCheck[int32](x), vector.MustFixedColNoTypeCheck[int32](y)
+	for j := 1; j < len(bounds); j++ {
+		lo, hi := bounds[j-1], bounds[j]
+		if hi-lo < 2 {
+			continue
+		}
+		base := len(r.selected)
+		different := false
+		var chosen T
+		for i := lo; i < hi; i++ {
+			val := values[i]
+			different = different || val != values[lo]
+			if left[i] > right[i] {
+				if len(r.selected) > base && chosen != val {
+					r.selected = r.selected[:base]
+					break
+				}
+				chosen = val
+				r.selected = append(r.selected, int64(i))
+			}
+		}
+		if !different {
+			r.selected = r.selected[:base]
+		}
+	}
+}
+
+type witnessInteger interface {
+	int16 | int32 | int64 | uint16 | uint32 | uint64
+}
+
+type witnessOps struct {
+	read     func(*vector.Vector, int) int64
+	append   func(*vector.Vector, int64, *mpool.MPool) error
+	bounds   func([]int, *vector.Vector, int) []int
+	classify func(*witnessReader, []int, *vector.Vector, *vector.Vector, *vector.Vector)
+}
+
+// Temporary int64 preserves all bits. Ordering spill records by signed
+// key only has to group equal keys. Check block order in the original type.
+func integerOps[T witnessInteger]() witnessOps {
+	return witnessOps{
+		read:   func(v *vector.Vector, i int) int64 { return int64(vector.GetFixedAtNoTypeCheck[T](v, i)) },
+		append: func(v *vector.Vector, a int64, mp *mpool.MPool) error { return vector.AppendFixed(v, T(a), false, mp) },
+		bounds: func(b []int, v *vector.Vector, n int) []int {
+			return keyBounds(b, vector.MustFixedColNoTypeCheck[T](v)[:n])
+		},
+		classify: classifyValues[T],
+	}
+}
+
+func (r *witnessReader) bind(ctx context.Context, b *batch.Batch) error {
+	for _, p := range []struct {
+		slot int
+		ops  *witnessOps
+	}{{r.spec.Key, &r.key}, {r.spec.Value, &r.value}} {
+		t := b.Vecs[p.slot].GetType().Oid
+		switch t {
+		case types.T_int16:
+			*p.ops = integerOps[int16]()
+		case types.T_int32:
+			*p.ops = integerOps[int32]()
+		case types.T_int64:
+			*p.ops = integerOps[int64]()
+		case types.T_uint16:
+			*p.ops = integerOps[uint16]()
+		case types.T_uint32:
+			*p.ops = integerOps[uint32]()
+		case types.T_uint64:
+			*p.ops = integerOps[uint64]()
+		default:
+			return moerr.NewInternalErrorf(ctx, "unexpected witness integer type %s", t)
+		}
+	}
+	return nil
+}
+
+func witnessPass(x, y *vector.Vector, i int) bool {
+	return !x.IsNull(uint64(i)) && !y.IsNull(uint64(i)) && vector.GetFixedAtNoTypeCheck[int32](x, i) > vector.GetFixedAtNoTypeCheck[int32](y, i)
+}
+
+func (r *witnessReader) nullableGroup(v, x, y *vector.Vector, lo, hi int) {
+	base := len(r.selected)
+	var first, chosen int64
+	seen, different := false, false
+	for i := lo; i < hi; i++ {
+		if v.IsNull(uint64(i)) {
+			continue
+		}
+		a := r.value.read(v, i)
+		if !seen {
+			first, seen = a, true
+		}
+		different = different || a != first
+		if witnessPass(x, y, i) {
+			if len(r.selected) > base && chosen != a {
+				r.selected = r.selected[:base]
+				return
+			}
+			chosen = a
+			r.selected = append(r.selected, int64(i))
+		}
+	}
+	if !different {
+		r.selected = r.selected[:base]
+	}
+}
+
+// Both boundary runs enter one set, even when every block was ordered.
+// A single run (or any uncertified block) enters once as [0,n).
+func (r *witnessReader) save(ctx context.Context, b *batch.Batch, firstEnd, lastStart int) error {
+	p, s := r.spec, r.set
+	k, v := b.Vecs[p.Key], b.Vecs[p.Value]
+	s.Lock()
+	defer s.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.failure != nil {
+		return s.failure
+	}
+	for _, interval := range [2][2]int{{0, firstEnd}, {lastStart, b.RowCount()}} {
+		for i := interval[0]; i < interval[1]; i++ {
+			if k.IsNull(uint64(i)) || v.IsNull(uint64(i)) {
+				continue
+			}
+			if s.rows == nil {
+				s.rows = make([]witnessRow, 0, maxWitnessRows)
+			}
+			if len(s.rows) == maxWitnessRows {
+				if err := s.flush(ctx); err != nil {
+					s.failure = err
+					return err
+				}
+			}
+			s.rows = append(s.rows, witnessRow{r.key.read(k, i), r.value.read(v, i), witnessPass(b.Vecs[p.Left], b.Vecs[p.Right], i)})
+			r.deferred++
+		}
+	}
+	return nil
+}
+
+func (r *witnessReader) emit(ctx context.Context, b *batch.Batch, mp *mpool.MPool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	n := 0
+	for n < 8192 {
+		if r.copies == 0 {
+			if len(r.set.runs) == 0 {
+				break
+			}
+			var err error
+			r.winner, r.copies, err = r.set.group(ctx)
+			if err != nil {
+				return false, err
+			}
+			continue
+		}
+		row := r.winner
+		if err := r.key.append(b.Vecs[r.spec.Key], row.key, mp); err != nil {
+			return false, err
+		}
+		if err := r.value.append(b.Vecs[r.spec.Value], row.value, mp); err != nil {
+			return false, err
+		}
+		r.copies--
+		n++
+	}
+	r.winners += int64(n)
+	b.SetRowCount(n)
+	return n == 0, nil
+}

@@ -151,7 +151,8 @@ type Source struct {
 	// nil means not initialized; non-nil empty means this execution admitted no block filters.
 	remoteBlockFilters []*plan.Expr
 	allowReplayFilter  bool
-	markKeyRuns        bool // the scan has a GroupHaving
+	markKeyRuns        bool // request leading key completeness from the engine
+	witness            *plan2.WitnessPlan
 	node               *plan.Node
 	// indexSearchScanTemplate retains the immutable prepared-plan expressions.
 	// Each execution folds a fresh copy into node.IndexSearchScan.
@@ -319,6 +320,8 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
+	witness       *plan2.WitnessPlan // local physical choice, cleared after compileQuery
+	witnessMemory *process.ExecutionTransientMemoryReservation
 	// Consumer decisions for this compilation only. The cached query retains
 	// its null-aware facts even while physical operators are being built.
 	nullAwarePlain map[*plan.Node]struct{}
