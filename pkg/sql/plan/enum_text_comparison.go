@@ -636,15 +636,28 @@ func hasRangeCollation(args []*Expr) bool {
 	return collated
 }
 
+func useCollatedRange(args []*Expr, bindCtx *BindContext) bool {
+	if hasRangeCollation(args) {
+		return true
+	}
+	for _, arg := range args {
+		if !enumTextOperand(arg) || arg.GetList() != nil {
+			return false
+		}
+	}
+	_, found := resolveComparisonCollation(args, bindCtx, true)
+	return found
+}
+
 func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext) (string, []*Expr, error) {
 	const name = "between"
-	if len(args) != 3 || !hasRangeCollation(args) {
+	if len(args) != 3 || !useCollatedRange(args, bindCtx) {
 		return "between", args, nil
 	}
 	if err := checkExplicitCollations(ctx, name, args, bindCtx); err != nil {
 		return "", nil, err
 	}
-	selected, found := enumComparisonCollation(args, bindCtx)
+	selected, found := resolveComparisonCollation(args, bindCtx, true)
 	if found {
 		// Equality keys discard trailing spaces, so they cannot order a
 		// longer value whose next character sorts below a space.

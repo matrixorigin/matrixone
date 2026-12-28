@@ -34,6 +34,12 @@ func TestUnicodeCIIndexEncoding(t *testing.T) {
 		t.Run(tc.collation, func(t *testing.T) {
 			mock := NewMockOptimizer(false)
 			columns := "(id int primary key, s varchar(30) collate " + tc.collation
+			desc, err := runOneStmt(mock, t, "create table desc_ci "+columns+", unique key uk(s desc))")
+			require.NoError(t, err)
+			idxDesc := desc.GetDdl().GetCreateTable().TableDef.Indexes[0]
+			require.Equal(t, tc.transform, textWeightTransform(idxDesc))
+			require.Contains(t, idxDesc.IndexAlgoParams, "key_part_order")
+			require.False(t, fullTextKeyParams(`{"key_part_order":"D","prefix_lengths":"s:4"}`))
 			inline, err := runOneStmt(mock, t, "create table inline_ci "+columns+" unique)")
 			require.NoError(t, err)
 			ddl := "create table ci " + columns + ")"

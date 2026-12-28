@@ -716,6 +716,7 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 }
 
 func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	variableOption := len(parameters) >= 5 && !parameters[4].IsConst()
 	rs := vector.MustFunctionResult[int64](result)
 	if len(parameters) == 2 {
 		return opBinaryStrStrToFixedWithErrorCheck[int64](parameters, result, proc, length, func(v1, v2 string) (int64, error) {
@@ -793,7 +794,7 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 					expr := functionUtil.QuickBytesToStr(v1)
 					// MySQL checks constant return options at bind time. For a
 					// row expression, any nonzero value requests the end position.
-					if resOp != 0 && !parameters[4].IsConst() {
+					if resOp != 0 && variableOption {
 						resOp = 1
 					}
 					index, err := op.regMap.regularInstrWithMatchType(pat, expr, pos, ocur, resOp, pureMatchType)

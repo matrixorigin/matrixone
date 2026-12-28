@@ -148,16 +148,7 @@ func bindTableTextColumns(ctx context.Context, table *TableDef) (*TableDef, []bo
 // can carry that declaration without a CI selector. The final COPY schema
 // already accounts for renamed, added and explicitly redefined columns.
 func AlterCopyTableDefault(table *TableDef) *tree.InheritedTableDefault {
-	inherited := tree.NewInheritedTableDefault(table)
-	for _, col := range table.Cols {
-		if supportsColumnCharset(&col.Typ) && col.Typ.EnumEncoding == types.EnumCollationLegacy {
-			if inherited.LegacyTextColumns == nil {
-				inherited.LegacyTextColumns = make(map[string]bool)
-			}
-			inherited.LegacyTextColumns[col.Name] = true
-		}
-	}
-	return inherited
+	return tree.NewInheritedTableDefault(table)
 }
 
 func (b *Binding) markUnicodeCIColumn(pos int) {

@@ -91,6 +91,17 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		exec("create database pad_space_8 default character set utf8mb4 collate utf8mb4_general_ci")
 		defer conn.ExecContext(ctx, "drop database pad_space_8")
 		exec("use pad_space_8")
+		exec("set names utf8mb4 collate utf8mb4_general_ci")
+		var inside, outside int
+		var unknown sql.NullInt64
+		require.NoError(t, conn.QueryRowContext(ctx, "select 'A ' between 'a' and 'a', 'A ' not between 'a' and 'a', 'A ' between null and 'a'").Scan(&inside, &outside, &unknown))
+		require.Equal(t, 1, inside)
+		require.Zero(t, outside)
+		require.False(t, unknown.Valid)
+		exec("create table descending_key(v varchar(32), unique key uk(v desc)) collate utf8mb4_general_ci")
+		exec("insert into descending_key values('A ')")
+		_, err = conn.ExecContext(ctx, "insert into descending_key values('a')")
+		require.ErrorContains(t, err, "1062")
 		exec("create table t(id int primary key,v varchar(32),b varchar(32) collate utf8mb4_bin)")
 		exec("insert into t values(1,'a ','a '),(2,'A','A'),(3,'a','a')")
 		var n, distinct, bin int

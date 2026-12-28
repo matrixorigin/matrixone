@@ -8546,7 +8546,7 @@ func overflowForNumericToNumeric[T1, T2 constraints.Integer | constraints.Float]
 		switch ri.(type) {
 		case *int8:
 			for i, x := range slice {
-				if !nsp.Contains(uint64(i)) && math.Round(float64(x)) > math.MaxInt8 {
+				if rounded := math.Round(float64(x)); !nsp.Contains(uint64(i)) && (rounded < math.MinInt8 || rounded > math.MaxInt8) {
 					return moerr.NewOutOfRangef(ctx, "int8", "value '%v'", x)
 				}
 			}
@@ -8598,7 +8598,7 @@ func overflowForNumericToNumeric[T1, T2 constraints.Integer | constraints.Float]
 		switch ri.(type) {
 		case *int8:
 			for i, x := range slice {
-				if !nsp.Contains(uint64(i)) && math.Round(x) > math.MaxInt8 {
+				if rounded := math.Round(x); !nsp.Contains(uint64(i)) && (rounded < math.MinInt8 || rounded > math.MaxInt8) {
 					return moerr.NewOutOfRangef(ctx, "int8", "value '%v'", x)
 				}
 			}

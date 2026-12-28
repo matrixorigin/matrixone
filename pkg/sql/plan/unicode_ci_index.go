@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -38,10 +39,23 @@ type uniqueIndexEncoding struct {
 	rawUnique          map[string]bool
 }
 
+// Only order metadata may coexist with a new full-column weight marker.
+func fullTextKeyParams(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	var params map[string]string
+	if json.Unmarshal([]byte(raw), &params) != nil || len(params) != 1 {
+		return false
+	}
+	order := params[catalog.IndexAlgoParamKeyPartOrder]
+	return order == "D" || order == "A"
+}
+
 // Decide the marker and physical key type together, after prefix and order
 // options have been recorded. All three ways to create a UNIQUE use this path.
 func (enc uniqueIndexEncoding) markTextWeightIndex(idx *IndexDef, key *ColDef) error {
-	if !idx.Unique || len(idx.Parts) != 1 || idx.IndexAlgoParams != "" ||
+	if !idx.Unique || len(idx.Parts) != 1 || !fullTextKeyParams(idx.IndexAlgoParams) ||
 		types.T(key.Typ.Id) != types.T_varchar ||
 		enc.rawUnique[sqlcompat.ToLower(idx.IndexName)] {
 		return nil
@@ -57,7 +71,13 @@ func (enc uniqueIndexEncoding) markTextWeightIndex(idx *IndexDef, key *ColDef) e
 	default:
 		return nil
 	}
-	params, err := catalog.IndexParamsMapToJsonString(map[string]string{"key_encoding": version})
+	values := map[string]string{"key_encoding": version}
+	if idx.IndexAlgoParams != "" {
+		if err := json.Unmarshal([]byte(idx.IndexAlgoParams), &values); err != nil {
+			return err
+		}
+	}
+	params, err := catalog.IndexParamsMapToJsonString(values)
 	if err != nil {
 		return err
 	}
@@ -72,12 +92,12 @@ func (enc uniqueIndexEncoding) markTextWeightIndex(idx *IndexDef, key *ColDef) e
 func AlterCopyRawUniqueIndexes(_ context.Context, source, target *TableDef) map[string]bool {
 	var raw map[string]bool
 	for _, old := range source.GetIndexes() {
-		if !old.Unique || len(old.Parts) != 1 || old.IndexAlgoParams != "" || old.IndexTableName == "" {
+		if !old.Unique || len(old.Parts) != 1 || !fullTextKeyParams(old.IndexAlgoParams) || old.IndexTableName == "" {
 			continue
 		}
 		for _, idx := range target.GetIndexes() {
 			if idx.IndexTableName != old.IndexTableName ||
-				!idx.Unique || len(idx.Parts) != 1 || idx.IndexAlgoParams != "" {
+				!idx.Unique || len(idx.Parts) != 1 || !fullTextKeyParams(idx.IndexAlgoParams) {
 				continue
 			}
 			src, dst := FindColumn(source.Cols, old.Parts[0]), FindColumn(target.Cols, idx.Parts[0])

@@ -77,7 +77,10 @@ func TestPHPCompatibilityLockAndTypeBoundaries(t *testing.T) {
 
 		var diagnostic *mysql.MySQLError
 		exec("update boundaries set b=128 where id=99")
-		for _, q := range []string{"update boundaries set b=128 where id=1", "update boundaries set b=-128.5 where id=1"} {
+		exec("update boundaries set b=cast(-128.5 as double) where id=99")
+		for _, q := range []string{"update boundaries set b=128 where id=1", "update boundaries set b=-128.5 where id=1",
+			"update boundaries set b=cast(-128.5 as double) where id=1",
+			"update boundaries set b=cast(-128.5 as float) where id=1"} {
 			_, err = conn.ExecContext(ctx, q)
 			require.ErrorAs(t, err, &diagnostic)
 			require.Equal(t, uint16(1264), diagnostic.Number)
