@@ -236,8 +236,9 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 			return prev
 		}
 	}
-	// Idle moves must strictly improve pool counts without increasing
-	// per-label skew. Account for each reservation before picking the next.
+	// Below-threshold sessions can correct count skew between requests.
+	// The sample describes the previous interval. Transfer still requires
+	// a quiescent session and no new completions since sampling.
 	const maxMoves = 8
 	hot, cold = extremes(p.total)
 	if p.total[hot]-p.total[cold] < 2 {
@@ -253,7 +254,7 @@ func (r *rebalancer) balancePool(id string, p *poolLoad, prev poolHistory, minRe
 			break
 		}
 		g := p.groups[s.hash]
-		if s.source != hot || s.requests != 0 || g[hot] <= g[cold] {
+		if s.source != hot || s.requests >= minRequests || g[hot] <= g[cold] {
 			continue
 		}
 		if r.scheduleMove(s, id, cold, now, false) {
@@ -271,7 +272,7 @@ func (r *rebalancer) moveDestination(p *poolLoad, limits map[LabelHash]int, hot 
 		counts = p.active
 	}
 	// Record how many sessions each destination may already have from a
-	// movable label group. Idle moves must also reduce that group's skew.
+	// movable label group. Count moves must not increase group skew.
 	groupLimits := make(map[LabelHash]int)
 	for _, s := range p.sessions {
 		if s.source != hot {
@@ -279,7 +280,7 @@ func (r *rebalancer) moveDestination(p *poolLoad, limits map[LabelHash]int, hot 
 		}
 		if active && s.requests >= minRequests {
 			groupLimits[s.hash] = limits[s.hash]
-		} else if !active && s.requests == 0 {
+		} else if !active && s.requests < minRequests {
 			groupLimits[s.hash] = p.groups[s.hash][hot]
 		}
 	}
