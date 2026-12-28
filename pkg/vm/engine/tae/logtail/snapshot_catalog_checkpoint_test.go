@@ -17,6 +17,7 @@ package logtail
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -82,7 +83,7 @@ func TestSnapshotMetaSaveAppendError(t *testing.T) {
 	for i := 0; i < 512; i++ {
 		sm.pendingCatalog.tombstones[objectio.NewObjectid()] = &objectInfo{}
 	}
-	sm.tables[0] = map[uint64]*tableInfo{1: {tid: 1, pk: strings.Repeat("x", 64<<10)}}
+	sm.indexTable(&tableInfo{tid: 1, pk: strings.Repeat("x", 64<<10)})
 
 	// Leave room for the first columns, but not the last catalog block
 	// or the table's primary key. Neither failure may publish a file.
@@ -181,7 +182,7 @@ func TestScanMetaCompactLayout(t *testing.T) {
 	sm.aobjDelTsMap[ts] = struct{}{}
 	require.Contains(t, roundTrip("deletes", 1, 3).aobjDelTsMap, ts)
 	sm.iscp.tid = 1001
-	sm.tables[0] = map[uint64]*tableInfo{1001: {tid: 1001, pk: "iscp"}}
+	sm.indexTable(&tableInfo{tid: 1001, pk: "iscp"})
 	id := objectio.NewObjectid()
 	stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
 	sm.iscp.tombstones[id] = &objectInfo{stats: *stats, createAt: ts}
@@ -424,4 +425,108 @@ func TestSnapshotMetaRebuildInterleavedTables(t *testing.T) {
 	b.Close()
 	// Restored statistics must survive release of the source vectors.
 	require.Equal(t, id, *meta.pitr.objects[id].stats.ObjectName().ObjectId())
+}
+
+func TestSnapshotMetaStagedCatalog(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("staged", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	sm := NewSnapshotMeta()
+	for i := 1; i <= 2*tablePageRows+1; i++ {
+		sm.bindTable(&tableInfo{tid: uint64(i), accountID: 1, pk: strconv.Itoa(i), createAt: ts(1)}, ts(1))
+	}
+	sm.pitr.tid = 12
+	sm.iscp.tid = 13
+	sm.snapshotTableIDs[14] = struct{}{}
+	sm.aobjDelTsMap[ts(3)] = struct{}{}
+	original := sm.lookupTable(1)
+	untouched := sm.lookupTable(11)
+	change := func(next *SnapshotMeta) error {
+		// Reversed input order, same-commit rename, then reuse and a stale
+		// physical delete. Only the two changed IDs should be staged.
+		next.replayCatalog([]*tableInfo{
+			{tid: 90000, accountID: 1, pk: "1", createAt: ts(6)},
+			{tid: 1, accountID: 1, pk: "renamed", createAt: ts(5)},
+		}, []tombstone{{pk: "1", ts: ts(7), targetID: 1}, {pk: "1", ts: ts(5)}})
+		require.Len(t, next.tableIDIndex, 2)
+		require.Same(t, original, sm.lookupTable(1))
+		require.Equal(t, uint64(1), sm.owner("1"))
+		next.replayCatalog(nil, []tombstone{{pk: "renamed", ts: ts(8)}})
+		require.Zero(t, next.owner("renamed"))
+		require.Equal(t, uint64(90000), next.owner("1"))
+		return nil
+	}
+	failure := errors.New("window not durable")
+	require.ErrorIs(t, sm.ApplyScan(false, func(next *SnapshotMeta) error {
+		require.NoError(t, change(next))
+		return failure
+	}), failure)
+	require.Same(t, original, sm.lookupTable(1))
+	require.True(t, original.deleteAt.IsEmpty())
+	require.Nil(t, sm.lookupTable(90000))
+	require.NoError(t, sm.ApplyScan(false, func(next *SnapshotMeta) error {
+		require.NoError(t, change(next))
+		_, err := next.SaveTableInfo("staged.acct", fs)
+		return err
+	}))
+	require.Same(t, untouched, sm.lookupTable(11))
+	loaded := NewSnapshotMeta()
+	require.NoError(t, loaded.ReadTableInfo(ctx, "staged.acct", fs))
+	require.Len(t, loaded.tableIDIndex, 2*tablePageRows+2)
+	require.Equal(t, sm.liveNames, loaded.liveNames)
+	require.Equal(t, sm.tableIDIndex, loaded.tableIDIndex)
+	require.Equal(t, ts(1), loaded.lookupTable(1).createAt)
+	require.Equal(t, ts(8), loaded.lookupTable(1).deleteAt)
+	require.Equal(t, sm.pitr.tid, loaded.pitr.tid)
+	require.Equal(t, sm.iscp.tid, loaded.iscp.tid)
+	require.Equal(t, sm.snapshotTableIDs, loaded.snapshotTableIDs)
+	require.Equal(t, sm.aobjDelTsMap, loaded.aobjDelTsMap)
+}
+
+// Separate the cost of changing one binding from writing a full durable catalog.
+func BenchmarkSnapshotCatalogScan(b *testing.B) {
+	for _, n := range []int{10_000, 100_000, 1_000_000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			ctx := b.Context()
+			fs, err := fileservice.NewMemoryFS("catalog", fileservice.DisabledCacheConfig, nil)
+			require.NoError(b, err)
+			defer fs.Close(ctx)
+			sm := NewSnapshotMeta()
+			created := types.BuildTS(1, 0)
+			for id := 1; id <= n; id++ {
+				sm.bindTable(&tableInfo{tid: uint64(id), accountID: 1, dbID: 8, pk: "(1,db,table" + strconv.Itoa(id) + ")", createAt: created}, created)
+			}
+			b.Run("alter", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					at := types.BuildTS(int64(i+2), 0)
+					err := sm.ApplyScan(false, func(next *SnapshotMeta) error {
+						row := &tableInfo{tid: 1, accountID: 1, dbID: 8, pk: "(1,db,table1)", createAt: at}
+						next.replayCatalog([]*tableInfo{row}, []tombstone{{pk: row.pk, ts: at}})
+						return nil
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("save", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					err := sm.ApplyScan(false, func(next *SnapshotMeta) error {
+						_, err := next.SaveTableInfo("catalog.acct", fs)
+						return err
+					})
+					if err != nil {
+						b.Fatal(err)
+					}
+					if err := fs.Delete(ctx, "catalog.acct"); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		})
+	}
 }
