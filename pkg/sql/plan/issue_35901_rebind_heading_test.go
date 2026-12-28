@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,7 +53,7 @@ func TestIssue35901RebindKeepsColumnNames(t *testing.T) {
 			require.NoError(t, err)
 			defer stmts[0].Free()
 
-			ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext()
+			ctx := NewMockOptimizer(testutil.NewProcess(t)).CurrentContext()
 			first, err := BuildPlan(ctx, stmts[0], true, nil)
 			require.NoError(t, err)
 			want := first.GetQuery().GetHeadings()
@@ -93,7 +94,7 @@ func TestIssue35901RebindKeepsPreparedParameterColumnNames(t *testing.T) {
 			require.NoError(t, err)
 			defer stmts[0].Free()
 
-			ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext()
+			ctx := NewMockOptimizer(testutil.NewProcess(t)).CurrentContext()
 			for i := 0; i < 3; i++ {
 				built, err := BuildPlan(ctx, stmts[0], true, nil)
 				require.NoError(t, err)
