@@ -2931,6 +2931,11 @@ var supportedOperators = []FuncNew{
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				newOp:      func() executeLogicOfOverload { return numericPrefixComparisonCast },
 			},
+			WidenFloatCastOverload: {
+				overloadId: int(WidenFloatCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				newOp:      func() executeLogicOfOverload { return widenFloatCast },
+			},
 			CollationValidationCastOverload: {
 				overloadId: int(CollationValidationCastOverload),
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },

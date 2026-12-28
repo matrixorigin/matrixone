@@ -2620,7 +2620,7 @@ func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bo
 			newSource := unwrapCollationValidationBlobBridge(newFn.Args[0])
 			if oldSource.Typ.Id == newSource.Typ.Id && sameTypeMemberDomain(&oldSource.Typ, &newSource.Typ) &&
 				oldFn.Args[1].Typ.Width == oldSource.Typ.Width && newFn.Args[1].Typ.Width == newSource.Typ.Width {
-				// CAST13 validates the whole value. Its width marker is derived from
+				// CAST14 validates the whole value. Its width marker is derived from
 				// the input; preserve the freshly validated target on a width retype.
 				argc = 1
 			}

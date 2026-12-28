@@ -897,6 +897,17 @@ type castMode uint8
 // 10 are already assigned on main and must retain their cross-branch identity.
 const ExactDecimalCastOverload int32 = 11
 
+// WidenFloatCastOverload is a planner-only physical conversion for VALUES.
+// Keep ordinary CAST and assignment rounding independent of column inference.
+const WidenFloatCastOverload int32 = 13
+
+func widenFloatCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selection *FunctionSelectList) error {
+	if len(parameters) != 2 || parameters[0].GetType().Oid != types.T_float32 || parameters[1].GetType().Oid != types.T_float64 {
+		return moerr.NewInternalErrorNoCtx("expected FLOAT input and DOUBLE target for widening cast")
+	}
+	return opUnaryFixedToFixed(parameters, result, proc, length, func(v float32) float64 { return float64(v) }, selection)
+}
+
 const (
 	castModeNormal castMode = iota
 	castModeStrictStringWidth
@@ -997,7 +1008,7 @@ func NewExplicitCast(parameters []*vector.Vector, result vector.FunctionResultWr
 // CollationValidationCastOverload is an internal, lossless string conversion.
 // CAST 0 performs SQL width conversion; collation validation must preserve
 // complete character values even when they exceed their declared width.
-const CollationValidationCastOverload int32 = 13
+const CollationValidationCastOverload int32 = 14
 
 func collationValidationCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	from, target := parameters[0], parameters[1].GetType()

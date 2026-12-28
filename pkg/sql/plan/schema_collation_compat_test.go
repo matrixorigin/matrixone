@@ -33,7 +33,8 @@ import (
 func TestR34SavedCollationRebind(t *testing.T) {
 	// This fixture contains TableDef protobufs emitted by CREATE TABLE on
 	// C20b (9c474e5268881f8df2599a0280c799f0d75bbb19), before native TEXT
-	// collation overloads and CAST13's native carriers were introduced.
+	// collation overloads and native validation cast carriers were introduced.
+	// The internal fixture's validation CAST IDs are remapped to the current slot.
 	data, err := os.ReadFile("testdata/legacy_collation_catalog_9c474e5268.json")
 	require.NoError(t, err)
 	var fixtures map[string][]byte
@@ -144,7 +145,7 @@ func TestR34SavedCollationRebind(t *testing.T) {
 						padding = "\x00"
 					}
 					// The distinguishing final character is beyond CAST0's
-					// 65535-rune width. CAST13 and fresh TEXT keep the tail.
+					// 65535-rune width. CAST14 and fresh TEXT keep the tail.
 					long := "z" + strings.Repeat(padding, types.MaxVarcharLen-1) + "y"
 					for _, value := range []string{"a", "zz", long} {
 						t.Run(fmt.Sprintf("runes_%d_%s", len(value), value[:1]), func(t *testing.T) {
@@ -177,7 +178,7 @@ func TestR34SavedCollationRebind(t *testing.T) {
 							require.Equal(t, value == "a" || (value == long && carrier == "TEXT"), oldValue)
 							// Check the actual materialized operand as well as the
 							// terminal boolean. Ordinary CAST0 narrows by runes,
-							// whereas validation CAST13 must retain all bytes.
+							// whereas validation CAST14 must retain all bytes.
 							want := value
 							if value == long && carrier == "TEXT" {
 								want = value[:types.MaxVarcharLen]
@@ -225,7 +226,7 @@ func TestR34RejectIncompatibleCollationRebind(t *testing.T) {
 }
 
 // A COPY retype can have a native sibling in a catalog that has already
-// been upgraded. The exact old call and its changed CAST13 dependency
+// been upgraded. The exact old call and its changed CAST14 dependency
 // must survive without imposing a VARCHAR signature on the sibling.
 func TestR34MixedCollationRebind(t *testing.T) {
 	mock := NewMockOptimizer(false)

@@ -260,7 +260,7 @@ func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr)
 	}
 	input := rebound
 	validationID := function.EncodeOverloadID(function.CAST, function.CollationValidationCastOverload)
-	slot13 := cast.GetFunc().GetObj() == validationID
+	validationCast := cast.GetFunc().GetObj() == validationID
 	if nested := legacyCollationCast(cast.Args[0]); nested != nil {
 		if persistedTextCollation(saved.Typ.EnumEncoding) != persistedTextCollation(rebound.Typ.EnumEncoding) {
 			return nil
@@ -277,7 +277,7 @@ func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr)
 			}
 			core = next.Args[0]
 		}
-		if !slot13 && core != rebound &&
+		if !validationCast && core != rebound &&
 			persistedTextCollation(rebound.Typ.EnumEncoding) != persistedTextCollation(saved.Typ.EnumEncoding) {
 			return nil
 		}
@@ -293,7 +293,7 @@ func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr)
 			if isCharacterPlanOID(types.T(cast.Args[0].Typ.Id)) {
 				input = unwrapCollationValidationBlobBridge(input)
 			}
-		} else if slot13 || cast.Args[0].Typ.Id != int32(types.T_text) {
+		} else if validationCast || cast.Args[0].Typ.Id != int32(types.T_text) {
 			return nil
 		} else {
 			input = core

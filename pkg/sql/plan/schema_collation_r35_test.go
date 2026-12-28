@@ -73,6 +73,7 @@ func r35CarrierBindings(t *testing.T, root *Expr) []string {
 }
 
 func TestR35SavedBinaryCollationRebind(t *testing.T) {
+	// The internal C20b fixture remaps its validation CAST IDs to the current slot.
 	for _, producer := range []string{"b2465e7c2f06", "9c474e5268_nested"} {
 		data, err := os.ReadFile("testdata/legacy_collation_catalog_" + producer + ".json")
 		require.NoError(t, err)

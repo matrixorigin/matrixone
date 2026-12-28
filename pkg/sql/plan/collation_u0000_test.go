@@ -7348,10 +7348,10 @@ func TestR32ExplicitCollationConsumption(t *testing.T) {
 							if src == types.T_blob || src == types.T_binary || src == types.T_varbinary ||
 								(f.Args[0].GetLit() != nil && f.Args[0].GetLit().IsBin) {
 								validated = true
-								// Slot 13 is the lossless collation-validation CAST.
+								// Slot 14 is the lossless collation-validation CAST.
 								// The computed VARCHAR keeps its original unbounded-for-evaluation carrier.
 								_, slot := function.DecodeOverloadID(f.Func.Obj)
-								unbounded = unbounded || (slot == 13 && types.T(f.Args[1].Typ.Id) == types.T_varchar && f.Args[1].Typ.Width == types.MaxVarcharLen)
+								unbounded = unbounded || (slot == function.CollationValidationCastOverload && types.T(f.Args[1].Typ.Id) == types.T_varchar && f.Args[1].Typ.Width == types.MaxVarcharLen)
 							}
 						}
 						return nil
