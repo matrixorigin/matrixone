@@ -90,10 +90,12 @@ jobs:
         with:
           script: |
             const { admit } = require('./.github/ci/external-ci.cjs');
-            const revision = await admit({ github, context });
+            let pending;
+            const revision = await admit({ github, context, onPending: message => { pending = message; } });
             core.setOutput('revision', revision);
             if (!revision) {
-              await core.summary.addRaw('Waiting for approval. A writer can review the current head and comment /ok-to-test followed by its full commit SHA.').write();
+              if (pending) core.notice(pending);
+              await core.summary.addRaw(pending || 'Waiting for approval. A writer can review the current head and comment /ok-to-test followed by its full commit SHA.').write();
             }
       - uses: matrixorigin/CI/actions/pulls-content-check@main
         id: check_pr_valid
