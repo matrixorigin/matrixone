@@ -3420,9 +3420,7 @@ func (builder *QueryBuilder) pullupThroughProj(ctx *BindContext, node *plan.Node
 	id, _ := function.DecodeOverloadID(expr.GetF().GetFunc().GetObj())
 	children := scalarExprChildren(expr)
 	for i, arg := range children {
-		// Keep total expressions in the inner projection so they run once per
-		// inner row. A guarded conversion may only run for selected pairs.
-		if i > 0 && hasSelectiveArgs(id) && !scalarPredicateSafe(arg, false) {
+		if i > 0 && hasSelectiveArgs(id) {
 			children[i] = builder.pullupBranchInputs(ctx, node, tag, arg)
 		} else {
 			children[i] = builder.pullupThroughProj(ctx, node, tag, arg)
@@ -3432,10 +3430,11 @@ func (builder *QueryBuilder) pullupThroughProj(ctx *BindContext, node *plan.Node
 	return expr
 }
 
-// A branch selected by an outer row must keep its computations behind the
-// guard. Project only the inner columns, even inside nested expressions.
+// Project maximal safe inner expressions once per inner row. Descend through
+// guarded operations without moving them out of the branch that selects them.
 func (builder *QueryBuilder) pullupBranchInputs(ctx *BindContext, node *plan.Node, tag int32, expr *plan.Expr) *plan.Expr {
-	if expr.GetCol() != nil {
+	if expr.GetCol() != nil || (expr.GetF() != nil && !hasCorrCol(expr) &&
+		exprHasColRef(expr) && scalarPredicateSafe(expr, false)) {
 		return builder.pullupThroughProj(ctx, node, tag, expr)
 	}
 	children := scalarExprChildren(expr)

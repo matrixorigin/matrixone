@@ -3288,6 +3288,7 @@ func assertDeepExistenceMarkPredicates(t *testing.T, ctx CompilerContext, sql st
 }
 
 func TestPullupPreservesConditionalArguments(t *testing.T) {
+	const mixed = "case when o_orderkey < l_orderkey then cast(o_comment as signed) > length(reverse(o_comment)) else false end"
 	const query = "select exists(select 1 from orders where %s) from lineitem"
 	for _, tc := range []struct {
 		condition string
@@ -3299,6 +3300,9 @@ func TestPullupPreservesConditionalArguments(t *testing.T) {
 		{"coalesce(case when o_orderkey >= l_orderkey then false end, cast(o_comment as signed) > 0)", "cast", true},
 		{"ifnull(case when o_orderkey >= l_orderkey then false end, cast(o_comment as signed) > 0)", "cast", true},
 		{"case when o_orderkey < l_orderkey then length(o_comment) > 0 else false end", "length", false},
+		{mixed, "cast", true},
+		{mixed, "length", false},
+		{"if(o_orderkey < l_orderkey, rand() > length(o_comment), false)", "rand", true},
 	} {
 		p, err := runOneStmt(NewMockOptimizer(false), t, fmt.Sprintf(query, tc.condition))
 		require.NoError(t, err)
