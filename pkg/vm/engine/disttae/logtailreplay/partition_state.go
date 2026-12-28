@@ -28,6 +28,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/tidwall/btree"
 
@@ -1881,7 +1882,7 @@ func (it *tombstoneBlockIterator) objectVisible(id *types.Objectid) bool {
 	return it.visible
 }
 
-func (it *tombstoneBlockIterator) loadNextBlock() bool {
+func (it *tombstoneBlockIterator) loadNextBlock(ctx context.Context) bool {
 	// Release previous block
 	if it.release != nil {
 		it.release()
@@ -1897,7 +1898,7 @@ func (it *tombstoneBlockIterator) loadNextBlock() bool {
 
 	cnCreated := it.obj.GetCNCreated()
 	if _, it.release, it.err = ioutil.ReadDeletes(
-		it.ctx, blk.MetaLoc[:], it.fs, cnCreated, it.persistedDel, nil,
+		ctx, blk.MetaLoc[:], it.fs, cnCreated, it.persistedDel, nil,
 	); it.err != nil {
 		return false
 	}
@@ -1950,7 +1951,7 @@ func (it *tombstoneBlockIterator) next() bool {
 			return true
 		}
 
-		if !it.loadNextBlock() {
+		if !it.loadNextBlock(it.ctx) {
 			return false
 		}
 	}
@@ -1989,6 +1990,36 @@ func (h *minHeap) Pop() interface{} {
 	x := old[n-1]
 	*h = old[0 : n-1]
 	return x
+}
+
+// The merge needs the head of every stream. Overlap independent first-block
+// reads, not visibility lookups or heap updates. Each worker owns distinct
+// vectors. Wait for all workers before the caller releases any loaded blocks.
+func loadTombstoneHeads(ctx context.Context, streams []*tombstoneBlockIterator) error {
+	const maxReaders = 8
+	if len(streams) < 4 {
+		return ctx.Err() // small merges load lazily in next
+	}
+	group, readCtx := errgroup.WithContext(ctx)
+	var next atomic.Int64
+	for range min(maxReaders, len(streams)) {
+		group.Go(func() error {
+			for {
+				if err := readCtx.Err(); err != nil {
+					return err
+				}
+				i := int(next.Add(1)) - 1
+				if i >= len(streams) {
+					return nil
+				}
+				it := streams[i]
+				if !it.loadNextBlock(readCtx) {
+					return it.err
+				}
+			}
+		})
+	}
+	return group.Wait()
 }
 
 // countTombstoneStatsWithMerge uses streaming merge-based deduplication for large datasets
@@ -2049,11 +2080,21 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 			p:            p,
 		}
 
-		if it.next() {
-			iterators = append(iterators, it)
-		} else if it.err != nil {
-			releaseIterator(it)
-			return stats, it.err
+		iterators = append(iterators, it)
+	}
+	// Limit prefetched heads that may turn out to be entirely invisible.
+	// next releases exhausted streams before we start another batch.
+	h := make(minHeap, 0, len(iterators))
+	for batch := range slices.Chunk(iterators, 32) {
+		if err := loadTombstoneHeads(ctx, batch); err != nil {
+			return stats, err
+		}
+		for _, it := range batch {
+			if it.next() {
+				h = append(h, heapItem{rowId: it.current(), iter: it})
+			} else if it.err != nil {
+				return stats, it.err
+			}
 		}
 	}
 
@@ -2073,13 +2114,8 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 		slices.SortFunc(rows, (*types.Rowid).Compare)
 		it := &tombstoneBlockIterator{inMemRows: rows, snapshot: snapshot, p: p}
 		if it.next() {
-			iterators = append(iterators, it)
+			h = append(h, heapItem{rowId: it.current(), iter: it})
 		}
-	}
-
-	h := make(minHeap, 0, len(iterators))
-	for _, it := range iterators {
-		h = append(h, heapItem{rowId: it.current(), iter: it})
 	}
 	heap.Init(&h)
 
