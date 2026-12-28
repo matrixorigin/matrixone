@@ -232,6 +232,42 @@ func unwrapCollationValidationBlobBridge(expr *plan.Expr) *plan.Expr {
 	return expr
 }
 
+// A CAST may be the original SQL value producer rather than a matcher
+// coercion. Its executable identity and target contract must survive a rebind.
+// Width changes are allowed on the underlying input, not on a cast target.
+func valueCastFunction(expr *Expr) *plan.Function {
+	fn := expr.GetF()
+	fid, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
+	if fid == function.CAST || fid == function.CAST_STRICT {
+		return fn
+	}
+	return nil
+}
+
+func matchesSavedValueCast(saved, rebound *Expr) bool {
+	old, fresh := valueCastFunction(saved), valueCastFunction(rebound)
+	if old == nil || fresh == nil || old.GetFunc().GetObj() != fresh.GetFunc().GetObj() ||
+		old.SyntaxExplicitCast != fresh.SyntaxExplicitCast || len(old.Args) != 2 || len(fresh.Args) != 2 ||
+		old.Args[0] == nil || fresh.Args[0] == nil || old.Args[1].GetT() == nil || fresh.Args[1].GetT() == nil {
+		return false
+	}
+	oldResult, newResult := saved.Typ, rebound.Typ
+	oldTarget, newTarget := old.Args[1].Typ, fresh.Args[1].Typ
+	oldResult.EnumEncoding = persistedTextCollation(oldResult.EnumEncoding)
+	newResult.EnumEncoding = persistedTextCollation(newResult.EnumEncoding)
+	oldTarget.EnumEncoding = persistedTextCollation(oldTarget.EnumEncoding)
+	newTarget.EnumEncoding = persistedTextCollation(newTarget.EnumEncoding)
+	if !isSameColumnType(oldResult, newResult) || !isSameColumnType(oldTarget, newTarget) ||
+		saved.Typ.Id != oldTarget.Id || rebound.Typ.Id != newTarget.Id {
+		return false
+	}
+	oldInput, newInput := old.Args[0], fresh.Args[0]
+	if valueCastFunction(oldInput) != nil || valueCastFunction(newInput) != nil {
+		return matchesSavedValueCast(oldInput, newInput)
+	}
+	return oldInput.Typ.Id == newInput.Typ.Id && !schemaExprColumnTypeIDChanged(oldInput, newInput)
+}
+
 func restoreLegacyUnicodeLikeSubject(saved *Expr, cast *plan.Function, rebound *Expr) *Expr {
 	source := cast.Args[0]
 	// The native overload registry still coerces CHAR to VARCHAR. Only
@@ -243,15 +279,20 @@ func restoreLegacyUnicodeLikeSubject(saved *Expr, cast *plan.Function, rebound *
 			rebound = coercion.Args[0]
 		}
 	}
-	fid, _ := function.DecodeOverloadID(rebound.GetF().GetFunc().GetObj())
-	if fid == function.CAST || fid == function.CAST_STRICT || rebound.Typ.Id != source.Typ.Id ||
+	if rebound.Typ.Id != source.Typ.Id ||
 		persistedTextCollation(rebound.Typ.EnumEncoding) != uint32(types.CharsetUTF8) ||
 		schemaExprColumnTypeIDChanged(source, rebound) {
 		return nil
 	}
-	input := DeepCopyExpr(rebound)
+	// LIKE stamps the value root with the selected matcher collation. Undo
+	// that stamp before comparing the original cast contract.
+	input := *rebound
 	input.Typ.EnumEncoding = source.Typ.EnumEncoding
-	return wrapSavedCollationCast(saved, input)
+	if (valueCastFunction(source) != nil || valueCastFunction(&input) != nil) &&
+		!matchesSavedValueCast(source, &input) {
+		return nil
+	}
+	return wrapSavedCollationCast(saved, DeepCopyExpr(&input))
 }
 
 func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr) *Expr {
@@ -272,6 +313,9 @@ func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr)
 		core := rebound
 		for next := core.GetF(); next != nil && next.GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, 0) &&
 			len(next.Args) == 2 && next.Args[1].GetT() != nil; next = core.GetF() {
+			if matchesSavedValueCast(cast.Args[0], core) {
+				break
+			}
 			if next.SyntaxExplicitCast {
 				return nil
 			}
@@ -301,7 +345,9 @@ func restoreLegacyCollationCast(saved *Expr, cast *plan.Function, rebound *Expr)
 	}
 	if input == nil || input.Typ.Id != cast.Args[0].Typ.Id ||
 		persistedTextCollation(input.Typ.EnumEncoding) != persistedTextCollation(cast.Args[0].Typ.EnumEncoding) ||
-		schemaExprColumnTypeIDChanged(cast.Args[0], input) {
+		schemaExprColumnTypeIDChanged(cast.Args[0], input) ||
+		(valueCastFunction(cast.Args[0]) != nil || valueCastFunction(input) != nil) &&
+			!matchesSavedValueCast(cast.Args[0], input) {
 		return nil
 	}
 	return wrapSavedCollationCast(saved, input)
