@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -365,6 +366,16 @@ func TestHostPressureUsage(t *testing.T) {
 	}
 }
 
+var cgroupV1Unlimited = uint64(1<<63) - uint64(os.Getpagesize())
+
+func TestCgroupV1PageCounterMax(t *testing.T) {
+	for _, page := range []uint64{4096, 16384, 65536} {
+		unlimited := uint64(1<<63) - page
+		require.Zero(t, normalizeMemoryCapacity(unlimited, page))
+		require.Equal(t, unlimited-page, normalizeMemoryCapacity(unlimited-page, page))
+	}
+}
+
 func TestNormalizeCgroupMemoryLimit(t *testing.T) {
 	require.Equal(t, uint64(0), NormalizeMemoryCapacity(0))
 	require.Equal(t, uint64(8<<30), NormalizeMemoryCapacity(8<<30))
@@ -394,9 +405,9 @@ func TestMinHierarchicalCgroupLimitIgnoresV1Unlimited(t *testing.T) {
 
 	// Unlimited cgroup v1 sentinel at every level must return 0 (unbounded),
 	// not 9.22 EB.
-	require.NoError(t, os.WriteFile(filepath.Join(root, "memory.limit_in_bytes"), []byte("9223372036854771712\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "memory.limit_in_bytes"), []byte(strconv.FormatUint(cgroupV1Unlimited, 10)+"\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(parent, "memory.limit_in_bytes"), []byte("9223372036854775807\n"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(child, "memory.limit_in_bytes"), []byte("9223372036854771712\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(child, "memory.limit_in_bytes"), []byte(strconv.FormatUint(cgroupV1Unlimited, 10)+"\n"), 0o600))
 	require.Equal(t, uint64(0), minHierarchicalLimit(child, root, "memory.limit_in_bytes"))
 
 	// A finite ancestor limit still governs even when the leaf is unlimited.
@@ -455,15 +466,25 @@ func TestRefreshQuotaConfigUnlimitedCgroupFallsBackToHost(t *testing.T) {
 		require.Equal(t, hostRAM, MemoryTotal())
 	})
 
-	t.Run("finite cgroup limit is preserved", func(t *testing.T) {
+	t.Run("failed refresh preserves finite limit until recovery", func(t *testing.T) {
 		memoryTotal.Store(0)
-		refreshQuotaConfigFrom(quotaSources{
+		src := quotaSources{
 			inContainer: true,
 			cpuStats:    okCPU,
-			memLimit:    func(int) (int64, error) { return 16 << 30, nil },
+			memLimit:    func(int) (int64, error) { return 8 << 30, nil },
 			hostMemory:  okHost,
-		})
+		}
+		refreshQuotaConfigFrom(src)
+		require.Equal(t, uint64(8<<30), MemoryTotal())
+		src.memLimit = func(int) (int64, error) { return 0, errors.New("read failed") }
+		refreshQuotaConfigFrom(src)
+		require.Equal(t, uint64(8<<30), MemoryTotal())
+		src.memLimit = func(int) (int64, error) { return 16 << 30, nil }
+		refreshQuotaConfigFrom(src)
 		require.Equal(t, uint64(16<<30), MemoryTotal())
+		src.memLimit = func(int) (int64, error) { return int64(cgroupV1Unlimited), nil }
+		refreshQuotaConfigFrom(src)
+		require.Equal(t, hostRAM, MemoryTotal())
 	})
 
 	t.Run("host fallback error keeps prior MemoryTotal", func(t *testing.T) {

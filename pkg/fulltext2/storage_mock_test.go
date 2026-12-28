@@ -246,6 +246,9 @@ func TestBaseLoadBudgetOverflowSafe(t *testing.T) {
 	require.NoError(t, checkBaseLoadBudgetWithMem(ctx, cfg, 5000, math.MaxUint64, 1301<<20))
 	require.NoError(t, checkBaseLoadBudgetWithMem(ctx, cfg, 5000, 251<<30, 1301<<20))
 
+	// With an unlimited cgroup, the host fallback still bounds a 12 GiB load.
+	require.Error(t, checkBaseLoadBudgetWithMem(ctx, cfg, 50331648, 8<<30, 1<<30))
+
 	// Genuinely exhausted CN memory must still be rejected with an actionable error.
 	err := checkBaseLoadBudgetWithMem(ctx, cfg, 5000, 16<<30, 14<<30)
 	require.Error(t, err)

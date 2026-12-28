@@ -93,19 +93,19 @@ func CgroupMemoryLimit() uint64 {
 	return normalizeCgroupLimit(limit)
 }
 
-// cgroupV1Unlimited is what cgroup v1 writes into memory.limit_in_bytes when no
-// limit is set: PAGE_COUNTER_MAX, i.e. LONG_MAX rounded down to a page
-// boundary. Only v2 signals "no limit" with the string "max". Kernels that
-// report a bare LONG_MAX are covered too, since it is larger than this.
-const cgroupV1Unlimited = uint64(0x7FFFFFFFFFFFF000)
-
 // NormalizeMemoryCapacity maps a raw memory-capacity reading onto the value
 // used by sizing callers. Zero means that no finite capacity was discovered.
 // In particular, cgroup v1 reports PAGE_COUNTER_MAX (and some kernels report
 // LONG_MAX) for an unlimited hierarchy; treating either as a real capacity
 // turns an automatic budget into an effectively infinite (or overflowing) one.
 func NormalizeMemoryCapacity(limit uint64) uint64 {
-	if limit == 0 || limit >= cgroupV1Unlimited {
+	return normalizeMemoryCapacity(limit, uint64(os.Getpagesize()))
+}
+
+func normalizeMemoryCapacity(limit, pageSize uint64) uint64 {
+	// cgroup v1 PAGE_COUNTER_MAX in bytes is LONG_MAX rounded down
+	// to the kernel page boundary, which can be larger than 4 KiB.
+	if limit >= uint64(math.MaxInt64)&^(pageSize-1) {
 		return 0
 	}
 	return limit
@@ -136,10 +136,11 @@ func readCgroupLimit(path string) (uint64, bool) {
 		return 0, false
 	}
 	limit, err := strconv.ParseUint(value, 10, 64)
-	if err != nil || limit == 0 || limit >= cgroupV1Unlimited {
+	if err != nil {
 		return 0, false
 	}
-	return limit, true
+	limit = NormalizeMemoryCapacity(limit)
+	return limit, limit != 0
 }
 
 func hierarchicalCgroupMemoryLimit(pid int) uint64 {
@@ -500,9 +501,11 @@ func refreshQuotaConfigFrom(src quotaSources) {
 		limit, err := src.memLimit(pid)
 		if err != nil {
 			logutil.Errorf("failed to get cgroup mem limit: %v", err)
-			if total, ok := hostMemoryTotal(); ok {
-				if normalized := NormalizeMemoryCapacity(total); normalized > 0 {
-					memoryTotal.Store(normalized)
+			// Only bootstrap from the host. A failed read says nothing
+			// about whether a previously observed quota was lifted.
+			if memoryTotal.Load() == 0 {
+				if total, ok := hostMemoryTotal(); ok {
+					memoryTotal.CompareAndSwap(0, NormalizeMemoryCapacity(total))
 				}
 			}
 		} else if normalized := normalizeCgroupLimit(limit); normalized > 0 {
