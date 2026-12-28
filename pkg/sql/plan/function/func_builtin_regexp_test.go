@@ -2706,3 +2706,28 @@ func Test_BuiltIn_RegexpMatchTypeSubjectCollationDefault(t *testing.T) {
 		require.True(t, ok, info)
 	})
 }
+
+func TestRegexpArgumentWireDiagnostics(t *testing.T) {
+	op := newOpBuiltInRegexp()
+	check := func(err error, code uint16, state string) {
+		t.Helper()
+		var e *moerr.Error
+		require.ErrorAs(t, err, &e)
+		require.Equal(t, code, e.MySQLCode())
+		require.Equal(t, state, e.SqlState())
+	}
+	_, err := op.regMap.regularInstr("abc", "abc", 0, 1, 0)
+	check(err, 3686, "HY000")
+	_, err = op.regMap.regularInstr("abc", "abc", 1, 1, 2)
+	check(err, 1210, "HY000")
+	_, err = op.regMap.regularInstr("", "abc", 1, 1, 0)
+	check(err, 3685, "HY000")
+	_, err = op.regMap.regularReplace("abc", "abc", "x", 0, 1)
+	check(err, 1583, "42000")
+	_, err = getPureMatchType("4", false)
+	check(err, 1210, "HY000")
+	found, value, err := op.regMap.regularSubstr("abc", "abc abc", 1, 0)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "abc", value)
+}
