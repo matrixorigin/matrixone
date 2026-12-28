@@ -175,7 +175,7 @@ func TestLoadAwareCountMoveAcrossSamples(t *testing.T) {
 	}
 	sample()
 	require.Len(t, q, 3)
-	var pending []transferRequest
+	pending := make([]transferRequest, 0, 3)
 	for range 3 {
 		req := <-q
 		req.tunnel.completed.Add(1)
@@ -183,10 +183,18 @@ func TestLoadAwareCountMoveAcrossSamples(t *testing.T) {
 	}
 	sample()
 	require.Len(t, q, 3)
-	for _, req := range pending {
+	for i, req := range pending {
 		require.False(t, req.tunnel.validMove(req.move))
 		ctx := context.WithValue(t.Context(), moveKey{}, req.move)
-		require.NoError(t, req.tunnel.transfer(ctx, req.typ))
+		if i == 0 {
+			require.NoError(t, req.tunnel.transfer(ctx, req.typ))
+		} else {
+			// Simulate a worker already past admission when the sample changed.
+			require.True(t, isMigrationRefusal(req.tunnel.doReplaceConnection(ctx, false)))
+			req.tunnel.finishTransfer(time.Now())
+		}
+		require.False(t, req.tunnel.migrationDeferred(time.Now()))
+		require.True(t, req.tunnel.loadMoveEligible(req.move.cooldown, false))
 		require.False(t, req.tunnel.mu.inTransfer)
 		require.False(t, req.tunnel.hasTransferIntent())
 	}

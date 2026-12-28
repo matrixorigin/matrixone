@@ -817,6 +817,11 @@ func (t *tunnel) finishTransfer(start time.Time) {
 }
 
 func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool) error {
+	// A stale plan cancels this reservation. Only backend refusals should
+	// defer future attempts until the session sees more activity.
+	if move := plannedMove(ctx); move != nil && !t.validMove(move) {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	newSC, newConn, err := t.getNewServerConn(ctx)
 	if err != nil {
 		if isMigrationRefusal(err) {
@@ -945,9 +950,6 @@ func (t *tunnel) cancelObsoleteTransfer(ctx context.Context, typ transferType) b
 // getNewServerConn selects a new CN server and connects to it then
 // returns the new connection.
 func (t *tunnel) getNewServerConn(ctx context.Context) (ServerConn, *MySQLConn, error) {
-	if move := plannedMove(ctx); move != nil && !t.validMove(move) {
-		return nil, nil, moerr.GetOkExpectedNotSafeToStartTransfer()
-	}
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
