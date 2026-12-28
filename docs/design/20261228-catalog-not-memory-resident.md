@@ -31,7 +31,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.2 | Reduced-scale run after each phase | | planned |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
 | **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
-| 6.1 | A CN sees that the TN is ready within 50 ms, instead of polling once per second | #36610 | in review |
+| 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | in review |
 | 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
@@ -172,6 +172,8 @@ SQL must be ready within 1 s of a restart, whatever the number of tables. This h
 | TN: from the end of log replay to open | 0.51 s | 4.2, 4.5, 6.2 |
 | CN: notice that the TN is ready | up to 1 s, here 0.86 s | 6.1 |
 | CN: start, bootstrap check, first login | about 0.6 s | 6.2 |
+
+Item 6.1 was measured alone against `main`, with 6 restarts each. The time from the end of `open-tae` on the TN until a CN noticed it went from 432 ms (21 to 951) to 19 ms (3 to 37), median and range. 50 ms is the pause between two checks, not a limit: a check that itself is slow adds its own time.
 
 ### Not part of this work
 
