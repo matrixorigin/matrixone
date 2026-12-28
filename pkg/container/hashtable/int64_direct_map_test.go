@@ -37,7 +37,7 @@ func newTestDirectMap(t *testing.T, selection *AllocationAccountSelection) (*Int
 // calls hash only when the first hash is zero, so these need no key pointer.
 func hashesOf(keys []uint64) []uint64 {
 	hashes := make([]uint64, len(keys))
-	hashInt64Keys(keys, hashes)
+	Int64Hashes(keys, hashes)
 	return hashes
 }
 
