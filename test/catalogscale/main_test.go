@@ -1,0 +1,87 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+)
+
+func TestHistogramQuantiles(t *testing.T) {
+	var a, b histogram
+	for i := 1; i <= 1000; i++ {
+		h := &a
+		if i%2 == 0 {
+			h = &b
+		}
+		h.add(time.Duration(i) * time.Millisecond)
+	}
+	a.merge(&b)
+	require.EqualValues(t, 1000, a.count)
+	require.InEpsilon(t, 500*time.Millisecond, a.quantile(0.5), 0.03)
+	require.InEpsilon(t, 990*time.Millisecond, a.quantile(0.99), 0.03)
+	require.Equal(t, time.Second, a.quantile(1))
+	require.Zero(t, new(histogram).quantile(0.5))
+}
+
+func TestStatementsParse(t *testing.T) {
+	for table := range len(primaryKeys) {
+		ref := tableRef{table: table}
+		for _, query := range []string{ref.createSQL(0), ref.createSQL(2), ref.insertSQL(5, 3), "select k1 from " + ref.String() + " where " + ref.where(7)} {
+			_, err := mysql.ParseOne(context.Background(), query, 1)
+			require.NoError(t, err, query)
+		}
+	}
+}
+
+func TestCheckLimits(t *testing.T) {
+	var stats [stepCount]histogram
+	l := limits{firstQuery: 500 * time.Millisecond, coldP50: 10 * time.Millisecond, coldP99: 50 * time.Millisecond}
+	require.ErrorContains(t, check(l, &stats, 0), "too short")
+	stats[stepFirstQuery].add(100 * time.Millisecond)
+	stats[stepColdSelect].add(25 * time.Millisecond)
+	stats[stepSelectKey].add(20 * time.Millisecond)
+	require.NoError(t, check(l, &stats, 0))
+	require.ErrorContains(t, check(l, &stats, 2), "2 operations failed")
+	stats[stepColdSelect] = histogram{}
+	stats[stepColdSelect].add(100 * time.Millisecond)
+	err := check(l, &stats, 0)
+	require.ErrorContains(t, err, "cold open p50")
+	require.ErrorContains(t, err, "cold open p99")
+}
+
+func TestProcessMemory(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/debug/pprof/heap") && r.URL.Query().Get("gc") == "1" {
+			_, _ = w.Write([]byte("heap profile\n# runtime.MemStats\n# HeapAlloc = 1048576\n"))
+		}
+	}))
+	defer server.Close()
+	ps, err := parseProcesses("cn=" + server.URL + "/@1,bad=" + server.URL + "/none")
+	require.NoError(t, err)
+	require.Equal(t, "1", ps[0].pid)
+	require.EqualValues(t, 1<<20, ps[0].sample(context.Background()).live)
+	require.Error(t, ps[1].sample(context.Background()).err)
+	_, err = parseProcesses("cn")
+	require.Error(t, err)
+}
