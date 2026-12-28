@@ -15,9 +15,9 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 2.2 | `GetRelationById` opens the table without resolving its name again | #36611 | in review |
 | 2.3 | Resolve a name once, when binding; use the ID afterwards | | planned |
 | **3** | **CN: nothing resident per table** | | |
-| 3.1 | Load a definition by version from the catalog tables; compare with the resident copy in tests | | planned |
-| 3.2 | Account indexes, built on first use and evictable; change filter | | planned |
-| 3.3 | Startup without replaying `mo_tables` or `mo_columns` | | planned |
+| 3.1 | Load an account when it is first used, and evict it; compare with a cache of the whole catalog in tests | #36612 | in review |
+| 3.2 | Load definitions separately, so that an account with very many tables loads fast and fits the budget | | planned |
+| 3.3 | Startup without replaying `mo_tables` or `mo_columns` | #36612 | in review |
 | 3.4 | One 640 MiB budget with metrics | | planned |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | | planned |
@@ -108,14 +108,14 @@ A design that keeps even a compact entry for every table does not meet the goal:
 
 **Why the account is the unit.** `mo_tables` is sorted by (account, database, name), so one account is a contiguous key range. An account with 3,000 relations occupies one or two blocks. Every existing lookup by ID already passes the account, so no global ID index is needed. In a prototype, an index over 1M tables builds in 0.06 to 0.16 s from data already in memory, and answers a lookup in under 0.4 µs.
 
-**A lookup that misses** does not wait for a large account to be indexed. By name, it is a primary-key read of `mo_tables`. By ID, it reads the ID column over the account's key range. The account index is then built in the background if the account stays in use.
+**A lookup that misses** should not wait for a large account to be indexed. By name, it is a primary-key read of `mo_tables`. By ID, it reads the ID column over the account's key range. The account index is then built in the background if the account stays in use. Item 3.1 does wait: it loads the whole account, with its definitions, on first use. Item 3.2 changes this.
 
 #### Visibility and invalidation
 
 - **Coverage.** An account index is complete for its account from the snapshot it was built at to the applied logtail timestamp. Within that range, presence and absence are authoritative. Outside it, or without an index, a lookup reads the catalog tables at the requested snapshot. Absence is never inferred from a cache miss.
 - **Building** registers the account first, then reads at an applied snapshot. Logtail changes that arrive in between are queued for the account and applied before the index is published.
 - **Logtail** updates the indexes of cached accounts and drops nothing silently: a change to any account, cached or not, also advances the change filter.
-- **The change filter** is a fixed 4 MiB array of commit timestamps, indexed by a hash of (account, database, table). `HasNewerVersion` runs for every cached plan and relation, so it must not do I/O. It uses the account index if there is one, and the filter otherwise. A hash collision can only report a change that did not happen, which costs one reload.
+- **The change filter** is a fixed array of commit timestamps. Item 3.1 has 4,096 entries, indexed by account; item 3.2 may refine it to a hash of (account, database, table). `HasNewerVersion` runs for every cached plan and relation, so it must not do I/O. It uses the account index if there is one, and the filter otherwise. A hash collision can only report a change that did not happen, which costs one reload.
 - **Definitions cannot become stale.** A definition belongs to one version, identified by table ID and commit timestamp, and never changes. DDL creates a new version. A load that races with DDL still produces the definition of the version it was asked for.
 - **Loading** checks the ID and version of the row it reads. A mismatch or a missing row is an error, never "table does not exist". Concurrent loads of one version are shared, and no catalog lock is held during I/O.
 - **Publication.** Logtail applies changes under the existing catalog write guard and readiness rules. Statistics are published only if the table version is still current, as `WithTableVersion` ensures today.
