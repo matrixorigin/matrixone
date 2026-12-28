@@ -1699,6 +1699,11 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		}
 		return MakePlan2Uint64ConstExprWithType(num), err
 	case types.T_int8:
+		// The integer fast path truncates fractional literals. Use the
+		// ordinary assignment cast for the MySQL TINYINT(1) alias.
+		if colType.Width == 1 && (numVal.ValType == tree.P_decimal || numVal.ValType == tree.P_float64) {
+			return nil, nil
+		}
 		canInsert, num, err := util.SetInsertValueNumber[int8](proc, numVal, colType)
 		if err != nil || !canInsert {
 			return nil, err

@@ -7103,6 +7103,7 @@ func Test_limitUint64(t *testing.T) {
 
 func TestDeleteTruncateLookupErrors(t *testing.T) {
 	ctx := NewMockCompilerContext2(gomock.NewController(t))
+	ctx.EXPECT().GetProcess().Return(nil).AnyTimes()
 	failure := moerr.NewInternalError(t.Context(), "lookup failed")
 	ctx.EXPECT().GetAccountId().Return(uint32(0), failure)
 	allowed, err := canDeleteRewriteToTruncate(ctx, &TableDef{TableType: catalog.SystemClusterRel}, &ObjectRef{})
