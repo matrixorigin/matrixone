@@ -2515,9 +2515,12 @@ func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, co
 	}
 	sanitizePlanExprCollations(checkExpr)
 	if checkExpr.Typ.Id != int32(types.T_bool) {
-		return makePlan2CastExpr(ctx, checkExpr, plan.Type{Id: int32(types.T_bool)})
+		checkExpr, err = makePlan2CastExpr(ctx, checkExpr, plan.Type{Id: int32(types.T_bool)})
+		if err != nil {
+			return nil, err
+		}
 	}
-	return checkExpr, nil
+	return restoreSavedCollationBindings(ctx, checkExpr), nil
 }
 
 func schemaSelectExpr(stmt tree.Statement) tree.Expr {

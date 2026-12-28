@@ -1240,7 +1240,11 @@ func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx
 	// DML plan construction rewrites this wrapper to cast_assign/cast_ignore
 	// when the active protocol supports those functions.
 	sanitizePlanExprCollations(planExpr)
-	return makePlan2AssignmentCastExpr(ctx, planExpr, typ)
+	assigned, err := makePlan2AssignmentCastExpr(ctx, planExpr, typ)
+	if err != nil {
+		return nil, err
+	}
+	return restoreSavedCollationBindings(ctx, assigned), nil
 }
 
 func mapDDLAssignmentCastError(ctx context.Context, typ plan.Type, colName string, err error) error {
