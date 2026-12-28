@@ -174,6 +174,16 @@ for (const [name, change] of Object.entries({
   assert.equal(f.checks.length, 0);
 });
 
+test('a read-only collaborator cannot authorize their own fork on the control runner', async () => {
+  const f = writerPR({ action: 'synchronize' });
+  f.context.payload.pull_request.author_association = 'COLLABORATOR';
+  f.access.permission = 'read';
+  assert.equal(await f.route(), '');
+  await f.run();
+  assert.equal(f.checks.length, 0);
+  assert.equal(f.receipts.size, 0);
+});
+
 test('admission confirms the receipt on the deciding runner', () => {
   const workflow = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
   assert.deepEqual(workflow.split('\njobs:\n')[1].match(/^  [\w-]+:$/gm), ['  decide:']);
