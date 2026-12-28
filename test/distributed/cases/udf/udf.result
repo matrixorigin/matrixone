@@ -67,6 +67,122 @@ select id from udf_lookup_base where udf_lookup(id) >= 15 order by id;
 ➤ id[4,32,0]  𝄀
 2  𝄀
 3
+drop function if exists udf_keep_second(int, int);
+drop function if exists udf_lookup_const(int);
+create function udf_keep_second(x int, y int) returns int language sql as '$2';
+create function udf_lookup_const(x int) returns int language sql as 'select v from udf_lookup_base where id = 1';
+select udf_keep_second((select v from udf_lookup_base), 7);
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_lookup_const((select v from udf_lookup_base));
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_keep_second((select v from udf_lookup_base where id = 0), 7) as empty_arg, udf_lookup_const(null) as null_arg;
+➤ empty_arg[-5,64,0]  ¦  null_arg[4,32,0]  𝄀
+7  ¦  5
+select exists(select udf_keep_second((select v from udf_lookup_base), 7) from udf_lookup_base) as has_rows;
+➤ has_rows[-7,1,0]  𝄀
+1
+select exists(select udf_lookup_const((select v from udf_lookup_base)) from udf_lookup_base where id = 0) as no_rows;
+➤ no_rows[-7,1,0]  𝄀
+0
+select if(id < 0, udf_keep_second((select v from udf_lookup_base), 7), id) as branch_value from udf_lookup_base where id <= 2 order by id;
+➤ branch_value[-5,64,0]  𝄀
+1  𝄀
+2
+select if(id = 1, udf_keep_second((select v from udf_lookup_base), 7), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select iff(id < 0, udf_keep_second((select v from udf_lookup_base), 7), id) as branch_value from udf_lookup_base where id <= 2 order by id;
+➤ branch_value[-5,64,0]  𝄀
+1  𝄀
+2
+select iff(id = 1, udf_keep_second((select v from udf_lookup_base), 7), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_keep_second(if(id < 0, (select v from udf_lookup_base), id), id) as nested_if,
+udf_keep_second(iff(id < 0, (select v from udf_lookup_base), id), id) as nested_iff,
+udf_keep_second(case when id < 0 then (select v from udf_lookup_base) else id end, id) as nested_case,
+udf_keep_second(if(id = 1, (select v from udf_lookup_base where id = 0), id), id) as nested_empty,
+udf_keep_second(ifnull(v, (select v from udf_lookup_base)), id) as nested_ifnull
+from udf_lookup_base where id <= 2 order by id;
+➤ nested_if[4,32,0]  ¦  nested_iff[4,32,0]  ¦  nested_case[4,32,0]  ¦  nested_empty[4,32,0]  ¦  nested_ifnull[4,32,0]  𝄀
+1  ¦  1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  2  ¦  2  ¦  2  ¦  2
+select udf_keep_second(if(id = 1, (select v from udf_lookup_base), id), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_keep_second(iff(id = 1, (select v from udf_lookup_base), id), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_keep_second(case when id = 1 then (select v from udf_lookup_base) else id end, id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+select udf_keep_second(ifnull(v, (select v from udf_lookup_base)), id) from udf_lookup_base;
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+drop function if exists udf_arg_vec(int);
+create function udf_arg_vec(x int) returns vecf32(2) language sql as $$cast('[1,2]' as vecf32(2))$$;
+select udf_arg_vec((select v from udf_lookup_base limit 1)) as kept_vector;
+➤ kept_vector[12,2,0]  𝄀
+[1, 2]
+drop function udf_arg_vec(int);
+drop function if exists udf_arg_hex(int);
+create function udf_arg_hex(x int) returns varchar language sql as $$X'31'$$;
+select cast(udf_arg_hex((select v from udf_lookup_base limit 1)) as unsigned) as numeric_value,
+maketime(1, 1, udf_arg_hex((select v from udf_lookup_base limit 1))) as seconds_value;
+➤ numeric_value[-5,64,0]  ¦  seconds_value[92,64,0]  𝄀
+49  ¦  01:01:49
+drop function udf_arg_hex(int);
+drop sequence if exists udf_arg_seq;
+create sequence udf_arg_seq start with 1;
+select udf_keep_second(nextval('udf_arg_seq'), id) as kept from udf_lookup_base where id <= 2 order by id;
+➤ kept[4,32,0]  𝄀
+1  𝄀
+2
+select exists(select udf_keep_second(nextval('udf_arg_seq'), 7) from udf_lookup_base) as skipped;
+➤ skipped[-7,1,0]  𝄀
+1
+select exists(select udf_keep_second(nextval('udf_arg_seq'), null) from udf_lookup_base) as skipped_null;
+➤ skipped_null[-7,1,0]  𝄀
+1
+select nextval('udf_arg_seq') as after_calls;
+➤ after_calls[12,-1,0]  𝄀
+3
+select udf_keep_second(ifnull((select nextval('udf_arg_seq')), 0), 7) as kept_once;
+➤ kept_once[-5,64,0]  𝄀
+7
+select nextval('udf_arg_seq') as after_ifnull;
+➤ after_ifnull[12,-1,0]  𝄀
+5
+drop sequence udf_arg_seq;
+select if(false, udf_lookup_const((select v from udf_lookup_base)), 7) as skipped_query;
+➤ skipped_query[-5,64,0]  𝄀
+7
+select exists(select distinct udf_keep_second((select v from udf_lookup_base), id) from udf_lookup_base limit 1 offset 1);
+-- @regex("Subquery returns more than 1 row", true)
+Subquery returns more than 1 row
+drop user if exists udf_arg_user;
+drop role if exists udf_arg_role;
+create role udf_arg_role;
+grant connect on account * to udf_arg_role;
+create user udf_arg_user identified by '111' default role udf_arg_role;
+create table udf_arg_public(id int);
+insert into udf_arg_public values (1);
+grant select on table udf_db1.udf_arg_public to udf_arg_role;
+use udf_db1;
+select udf_keep_second(1, id) as allowed from udf_arg_public;
+➤ allowed[4,32,0]  𝄀
+1
+select udf_keep_second((select v from udf_lookup_base limit 1), 7);
+internal error: do not have privilege to execute the statement
+select exists(select udf_keep_second((select v from udf_lookup_base), 7) from udf_arg_public);
+internal error: do not have privilege to execute the statement
+drop user udf_arg_user;
+drop role udf_arg_role;
+drop table udf_arg_public;
+drop function udf_keep_second(int, int);
+drop function udf_lookup_const(int);
 drop function udf_lookup(int);
 drop table udf_lookup_base;
 drop table if exists udf_marker_collision_base;

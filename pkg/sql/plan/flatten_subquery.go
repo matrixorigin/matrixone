@@ -329,7 +329,9 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		childNullResultRejected := nullResultRejected && nullPropagatesThroughDeepScalarConsumer(exprImpl.F.Func)
 		functionID, _ := function.DecodeOverloadID(exprImpl.F.Func.Obj)
 		for i, arg := range exprImpl.F.Args {
-			conditional := i > 0 && hasSelectiveArgs(functionID)
+			// A SQL UDF guard is always true. Both arguments inherit the
+			// caller's demand. Replaying the guard could repeat side effects.
+			conditional := i > 0 && hasSelectiveArgs(functionID) && exprImpl.F.Func.Obj != function.SQLUDFGuardID
 			childSelective := selective || conditional
 			childDemand := demand
 			// Even a plain scalar can raise a cardinality error. Its demand

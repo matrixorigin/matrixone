@@ -19,6 +19,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
+// SQLUDFGuardID is an internal two-argument CASE. Ordinary SQL CASE
+// expressions always resolve to overload 0.
+const SQLUDFGuardID int64 = CASE<<32 | 1
+
 func multiplyNeedsWideDecimal(typ types.Type) bool {
 	return typ.Oid == types.T_int64 || typ.Oid == types.T_uint64 ||
 		(typ.Oid == types.T_bit && (typ.Width <= 0 || typ.Width > 59))
@@ -2564,6 +2568,15 @@ var supportedOperators = []FuncNew{
 					return caseFn
 				},
 			},
+			{
+				overloadId: 1,
+				retType: func(parameters []types.Type) types.Type {
+					return parameters[1]
+				},
+				newOp: func() executeLogicOfOverload {
+					return sqlUDFGuard
+				},
+			},
 		},
 	},
 
@@ -2708,7 +2721,9 @@ var supportedOperators = []FuncNew{
 				overloadId: 13,
 				args:       []types.T{types.T_datetime},
 				retType: func(parameters []types.Type) types.Type {
-					return parameters[0]
+					ret := parameters[0]
+					setMaxScaleFromSource(&ret, parameters)
+					return ret
 				},
 				newOp: func() executeLogicOfOverload {
 					return CoalesceGeneral[types.Datetime]

@@ -5654,16 +5654,22 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 	// type and access checks still apply. DISTINCT with OFFSET observes values.
 	if ctx.existenceOnly && (!ctx.isDistinct || boundOffsetExpr == nil) && rankOption == nil {
 		for i, project := range ctx.projects {
-			if !hasSubquery(project) && !(ctx.witnessJoin && exprHasColRef(project)) {
-				continue
-			}
+			discard := ctx.witnessJoin && exprHasColRef(project)
 			if err = visitPlanExprTree(project, func(e *Expr) error {
 				if sub := e.GetSub(); sub != nil {
+					discard = true
 					return builder.retainZeroScalarAuthorizationSources(sub.NodeId, false)
+				}
+				// A guard may have side effects even without a subquery.
+				if e.GetF().GetFunc().GetObj() == function.SQLUDFGuardID {
+					discard = true
 				}
 				return nil
 			}); err != nil {
 				return
+			}
+			if !discard {
+				continue
 			}
 			// Keep the original type for set-operation binding.
 			ctx.projects[i] = makePlan2NullConstExprWithType()
