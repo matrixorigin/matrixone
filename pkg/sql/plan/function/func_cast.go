@@ -12044,6 +12044,7 @@ func yearToDecimal128(
 func yearToStr(ctx context.Context,
 	source vector.FunctionParameterWrapper[types.MoYear],
 	rs *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
+	var buf [4]byte
 	for i := 0; i < length; i++ {
 		v, isnull := source.GetValue(uint64(i))
 		if isnull {
@@ -12051,7 +12052,7 @@ func yearToStr(ctx context.Context,
 				return err
 			}
 		} else {
-			result := []byte(v.String())
+			result := v.AppendTo(buf[:0])
 			result = truncateCastBytesResult(result, toType, strictStringWidth...)
 			if castResultExceedsByteWidth(result, toType) {
 				return formatDataTruncationError(ctx, source.GetSourceVector(), toType, fmt.Sprintf(
