@@ -841,7 +841,7 @@ func constructCreateTableSQLWithAutoIncrement(
 			fkRefDbName = schemaName
 		}
 		fkRefDbTblName := sqlquote.Ident(fkTableDef.Name)
-		if cloneStmt != nil || tableDef.DbName != fkTableDef.DbName {
+		if useDbName || cloneStmt != nil || tableDef.DbName != fkTableDef.DbName {
 			fkRefDbTblName = sqlquote.QualifiedIdent(fkRefDbName, fkTableDef.Name)
 		}
 		createStr += fmt.Sprintf("  CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s) ON DELETE %s ON UPDATE %s",

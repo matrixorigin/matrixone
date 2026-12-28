@@ -117,7 +117,7 @@ func (e *executor) scheduleMergeObjects(
 		scopes = append(scopes, *obj.AsCommonID())
 	}
 	factory := func(ctx *tasks.Context, txn txnif.AsyncTxn) (tasks.Task, error) {
-		txn.GetMemo().IsFlushOrMerge = true
+		txn.GetMemo().Compaction = txnif.TNCompaction
 		create := jobs.NewMergeObjectsTask
 		if requireComplete {
 			create = jobs.NewMergeObjectsTaskExact

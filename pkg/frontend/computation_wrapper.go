@@ -1029,26 +1029,43 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged || timeZoneChanged
 
 	var rebuiltColDefData [][]byte
-	// QUERY publications already rebind on every execute. Bound arguments
-	// allow the planner to prove a parameter conversion independently of rows.
-	publicationParamCount := len(preparePlan.ParamTypes)
-	bindPublicationParams := publicationParamCount > 0 && len(preparePlan.Plan.GetQuery().GetQueryPublicationReferences()) != 0
-	if bindPublicationParams {
-		if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, publicationParamCount); err != nil {
-			return nil, nil, nil, originSQL, false, err
+	// Bind before planning only when the plan can depend on the arguments.
+	// A schema change can introduce a new integer comparison.
+	paramCount := len(preparePlan.ParamTypes)
+	bindPublicationParams := paramCount > 0 && len(preparePlan.Plan.GetQuery().GetQueryPublicationReferences()) != 0
+	var keyParams *process.Process
+	var bindErr error
+	boundEarly := bindPublicationParams || len(prepareStmt.integerEqualities) != 0 ||
+		(change && prepareStmt.parameters != nil && paramCount > 0)
+	if boundEarly {
+		bindErr = bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, paramCount)
+		if bindErr == nil {
+			keyParams = cwft.proc
+			needRebuild = needRebuild || prepareStmt.integerEqualities.Changed(keyParams)
+		} else if !needRebuild || bindPublicationParams {
+			return nil, nil, nil, originSQL, false, bindErr
 		}
 	}
 
 	// Rebuild the plan when its dependencies change. Folds and index probes
 	// may contain TIMESTAMP values interpreted in the prepare-time zone.
 	if needRebuild {
+		// Releasing a stale Compile can clear its shared process. Keep this
+		// execution's bindings alive across the old and new compile lifetimes.
+		if keyParams != nil {
+			defer keyParams.BorrowPrepareParams()()
+		}
 		var manifestChanged bool
 		planningStmt := *prepareStmt
 		if variableTypesChanged {
 			planningStmt.userVariableTypes = variableTypes
 		}
+		var keys plan2.PreparedIntegerEqualities
 		newPlan, err := rebuildPreparePlan(execCtx, executionSes, &planningStmt,
 			func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan.Plan, error) {
+				previousContext := compiler.GetContext()
+				compiler.SetContext(plan2.WithPreparedIntegerEqualities(previousContext, prepareStmt.parameters, keyParams, &keys))
+				defer compiler.SetContext(previousContext)
 				if bindPublicationParams {
 					previous := compiler.GetContext()
 					compiler.SetContext(plan2.WithQueryPublicationPrepareParams(previous, cwft.proc))
@@ -1095,6 +1112,7 @@ func initExecuteStmtParamWithResolverInSession(
 
 		preparePlan = newPreparePlan
 		prepareStmt.PreparePlan = newPlan
+		prepareStmt.integerEqualities = keys
 		if variableTypesChanged {
 			prepareStmt.userVariableTypes = variableTypes
 		}
@@ -1189,8 +1207,12 @@ func initExecuteStmtParamWithResolverInSession(
 			}
 		}
 	}
-	if bindPublicationParams {
-		if len(preparePlan.ParamTypes) != publicationParamCount {
+	if boundEarly {
+		// Keep the normal metadata-rebuild lifecycle even if binding failed.
+		if bindErr != nil {
+			return nil, nil, nil, originSQL, false, bindErr
+		}
+		if len(preparePlan.ParamTypes) != paramCount {
 			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
 		}
 	} else if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, len(preparePlan.ParamTypes)); err != nil {
@@ -1205,7 +1227,8 @@ func initExecuteStmtParamWithResolverInSession(
 		specialized, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt,
 			func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan.Plan, error) {
 				previous := compiler.GetContext()
-				bindingContext := plan2.WithIntegerAssignmentSourceParams(previous, cwft.proc, prepareStmt.parameters)
+				bindingContext := plan2.WithPreparedIntegerEqualities(previous, prepareStmt.parameters, cwft.proc, nil)
+				bindingContext = plan2.WithIntegerAssignmentSourceParams(bindingContext, cwft.proc, prepareStmt.parameters)
 				if bindPublicationParams {
 					bindingContext = plan2.WithQueryPublicationPrepareParams(bindingContext, cwft.proc)
 				}
@@ -1680,6 +1703,8 @@ func buildPlanForCompileRetry(
 		if warningContext == nil {
 			warningContext = ctx
 		}
+		warningContext = plan2.WithPreparedIntegerEqualities(warningContext, prepared.parameters, ses.GetProc(), nil)
+		stmt = plan2.PreparedStatementForBinding(warningContext, stmt)
 		warningContext = plan2.WithJSONMergeWarningOrigin(warningContext, plan2.JSONMergeWarningInternalReprepare)
 		if plan2.NeedsIntegerAssignmentSourceTypes(prepared.PreparePlan) {
 			warningContext = plan2.WithIntegerAssignmentSourceParams(warningContext, compilerContext.GetProcess(), prepared.parameters)

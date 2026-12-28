@@ -226,7 +226,8 @@ func (b *TxnLogtailRespBuilder) buildLogtailEntry(tid, dbid uint64, tableName, d
 	if err != nil {
 		panic(err)
 	}
-	if b.txn.GetMemo().IsFlushOrMerge &&
+	compaction := b.txn.GetMemo().Compaction
+	if compaction != txnif.NoCompaction &&
 		entryType == api.Entry_Delete &&
 		tid <= pkgcatalog.MO_TABLES_ID &&
 		tableName[0] != '_' /* noraml deletes in flush or merge for mo_database or mo_tables */ {
@@ -250,21 +251,19 @@ func (b *TxnLogtailRespBuilder) buildLogtailEntry(tid, dbid uint64, tableName, d
 		TbName:        b.currTableName,
 		PrimarySeqnum: b.currentPkSeqnum,
 	}
-	if b.currentLogtail == nil {
-		b.currentLogtail = &logtail.TableLogtail{
-			Ts:       &ts,
-			Table:    tableID,
-			Commands: make([]api.Entry, 0),
-		}
-	} else {
-		if tid != b.currentLogtail.Table.TbId {
+	if b.currentLogtail == nil || tid != b.currentLogtail.Table.TbId {
+		if b.currentLogtail != nil {
 			*b.logtails = append(*b.logtails, *b.currentLogtail)
-			b.currentLogtail = &logtail.TableLogtail{
-				Ts:       &ts,
-				Table:    tableID,
-				Commands: make([]api.Entry, 0),
-			}
 		}
+		b.currentLogtail = &logtail.TableLogtail{
+			Ts:           &ts,
+			Table:        tableID,
+			PhysicalOnly: compaction == txnif.TNCompaction,
+		}
+	}
+	// A mixed tail must invalidate even if it started with object metadata.
+	if entryType != api.Entry_DataObject && entryType != api.Entry_TombstoneObject {
+		b.currentLogtail.PhysicalOnly = false
 	}
 	b.currentLogtail.Commands = append(b.currentLogtail.Commands, *entry)
 }

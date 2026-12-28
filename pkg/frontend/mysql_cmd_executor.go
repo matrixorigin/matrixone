@@ -2672,7 +2672,13 @@ func createPrepareStmtInSession(
 	var protected *publishedViewAttempt
 	var manifestChanged bool
 	protocolVersion := currentProtocolVersion(executionProc)
+	var keys plan2.PreparedIntegerEqualities
 	err := execCtx.withRootSQL(originSQL, sqlMode, func() (err error) {
+		if parsed, ok := stmt.(*tree.PrepareStmt); ok {
+			previous := execCtx.reqCtx
+			execCtx.reqCtx = plan2.WithPreparedIntegerEqualities(previous, parsed.Parameters, nil, &keys)
+			defer func() { execCtx.reqCtx = previous }()
+		}
 		preparePlan, protected, manifestChanged, err = tryBuildPublishedViewPrepare(execCtx, executionSes, stmt)
 		if err != nil {
 			return err
@@ -2768,6 +2774,7 @@ func createPrepareStmtInSession(
 	}
 	if parsed, ok := stmt.(*tree.PrepareStmt); ok {
 		prepareStmt.parameters = parsed.Parameters
+		prepareStmt.integerEqualities = keys
 	}
 	if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
 		prepareStmt.userVariableTypes = append([]userVariableTypeDependency(nil), cw.userVarTypes...)
