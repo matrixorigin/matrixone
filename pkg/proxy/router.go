@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/petermattis/goid"
@@ -92,6 +93,19 @@ type contextRouteSelectedConnector interface {
 		handshakeResp *frontend.Packet,
 		t *tunnel,
 	) (ServerConn, []byte, error)
+}
+
+type probeReleaser interface {
+	releaseRouteProbe(cn *CNServer)
+}
+
+func releaseRouterProbe(r Router, cn *CNServer) {
+	if r == nil || cn == nil {
+		return
+	}
+	if pr, ok := r.(probeReleaser); ok {
+		pr.releaseRouteProbe(cn)
+	}
 }
 
 func connectRouterWithContext(
@@ -471,13 +485,34 @@ func (r *router) routeForTransfer(
 		return pluginTarget, nil
 	}
 
+	if len(cns) == 0 {
+		v2.ProxyAvailableBackendServerNumGauge.
+			WithLabelValues(string(c.Tenant)).Set(0)
+		return nil, noCNServerErr
+	}
+	// Skip CNs whose health breaker is open without reserving a half-open
+	// probe: transfers are control-plane traffic and must not consume a probe
+	// slot, nor should selectOne route them onto a tripped CN merely because
+	// its connection count dropped during cooldown.
+	if r.health != nil {
+		healthy := make([]*CNServer, 0, len(cns))
+		for _, cn := range cns {
+			if r.health.canRouteWithoutProbe(cn.uuid) {
+				healthy = append(healthy, cn)
+			}
+		}
+		if len(healthy) == 0 {
+			v2.ProxyAvailableBackendServerNumGauge.
+				WithLabelValues(string(c.Tenant)).Set(0)
+			return nil, allCNServersBusyErr
+		}
+		cns = healthy
+	}
+
 	cnCount := len(cns)
 	v2.ProxyAvailableBackendServerNumGauge.
 		WithLabelValues(string(c.Tenant)).Set(float64(cnCount))
 
-	if cnCount == 0 {
-		return nil, noCNServerErr
-	}
 	if cnCount == 1 {
 		cns[0].hash = c.hash
 		return cns[0], nil
@@ -567,9 +602,13 @@ func (r *router) connect(
 		// only timeout/overload-like failures should be classified as
 		// temporarily unhealthy. Hard dial failures (ECONNREFUSED, etc.) keep
 		// their old semantics instead of being globally reclassified as
-		// "busy".
-		if accountHealth && isTimeoutErr(err) {
-			r.health.reportFailure(cn)
+		// "busy", while still releasing any reserved half-open probe slot.
+		if accountHealth {
+			if isTimeoutErr(err) && !errors.Is(ctx.Err(), context.Canceled) {
+				r.health.reportFailure(cn)
+			} else {
+				r.health.releaseProbe(cn)
+			}
 		}
 		return nil, nil, err
 	}
@@ -586,7 +625,10 @@ func (r *router) connect(
 
 	// Use the handshakeResp, which is auth request from client, to communicate
 	// with CN server.
-	resp, err := func() (*frontend.Packet, error) {
+	var respBytes []byte
+	var handshakeInfo backendHandshakeInfo
+	clientCap := handshakePacketCapability(handshakeResp)
+	_, err = func() (*frontend.Packet, error) {
 		start := time.Now()
 		result := "success"
 		v2.ProxyBackendHandshakeInflightGauge.Inc()
@@ -602,37 +644,79 @@ func (r *router) connect(
 			if isTimeoutErr(err) {
 				result = "timeout"
 			}
+			return nil, err
 		}
-		return resp, err
+		respBytes = packetToBytes(resp)
+		handshakeInfo = classifyBackendHandshakeWithCap(respBytes, clientCap)
+		if handshakeInfo.class != backendHandshakeAccepted {
+			result = "error"
+		}
+		return resp, nil
 	}()
 	if err != nil {
 		_ = sc.Close()
 		// Handshake failed, remove the placeholder that was added in selectOne.
 		r.rebalancer.connManager.cancelSelection(cn)
-		if accountHealth && isTimeoutErr(err) {
-			// A handshake timeout (most commonly an overloaded CN stuck on
-			// login/session creation) marks the CN temporarily unhealthy.
-			r.health.reportFailure(cn)
+		if accountHealth {
+			if isTimeoutErr(err) && !errors.Is(ctx.Err(), context.Canceled) {
+				// A handshake timeout (most commonly an overloaded CN stuck on
+				// login/session creation) marks the CN temporarily unhealthy.
+				// Caller/proxy context cancellation is health-neutral and only
+				// releases any reserved half-open probe slot.
+				r.health.reportFailure(cn)
+			} else {
+				r.health.releaseProbe(cn)
+			}
 		}
 		return nil, nil, err
 	}
-	// After handshake with backend CN server, set the connID of serverConn.
-	cn.connID = sc.ConnID()
 
-	// After connect succeed, track the connection.
-	sc.registerTunnel()
-	if accountHealth {
-		// The Route-selected CN accepted a new session: close its breaker if
-		// it was open.
-		r.health.reportSuccess(cn)
+	switch handshakeInfo.class {
+	case backendHandshakeAccepted:
+		// After handshake with backend CN server, set the connID of serverConn.
+		cn.connID = sc.ConnID()
+		// After connect succeed, track the connection.
+		sc.registerTunnel()
+		if accountHealth {
+			// The Route-selected CN accepted a new session: close its breaker if
+			// it was open.
+			r.health.reportSuccess(cn)
+		}
+		return sc, respBytes, nil
+
+	case backendHandshakeUnavailable:
+		_ = sc.Close()
+		r.rebalancer.connManager.cancelSelection(cn)
+		if accountHealth {
+			r.health.reportFailure(cn)
+		}
+		return nil, nil, newBackendUnavailableConnectErr(cn, handshakeInfo)
+
+	case backendHandshakeRejected:
+		_ = sc.Close()
+		r.rebalancer.connManager.cancelSelection(cn)
+		if accountHealth {
+			r.health.releaseProbe(cn)
+		}
+		return nil, nil, newBackendRejectedErr(cn, handshakeInfo)
+
+	default:
+		_ = sc.Close()
+		r.rebalancer.connManager.cancelSelection(cn)
+		if accountHealth {
+			r.health.releaseProbe(cn)
+		}
+		return nil, nil, newBackendProtocolErr(cn, handshakeInfo, len(respBytes))
 	}
-
-	return sc, packetToBytes(resp), nil
 }
 
 // Connect implements the Router interface. It is used by internal/admin paths
 // (kill, upgrade, temp exec) and therefore does NOT mutate the CN health
 // breaker.
+func (r *router) releaseRouteProbe(cn *CNServer) {
+	r.health.releaseProbe(cn)
+}
+
 func (r *router) Connect(
 	cn *CNServer, handshakeResp *frontend.Packet, t *tunnel,
 ) (ServerConn, []byte, error) {
