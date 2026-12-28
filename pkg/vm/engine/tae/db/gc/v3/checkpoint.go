@@ -2000,6 +2000,9 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 	gcWindow = NewGCWindow(c.mp, c.fs)
 	err = c.mutation.snapshotMeta.ApplyScan(!ckps[0].IsIncremental(), func(next *logtail.SnapshotMeta) error {
 		update := func(ckp *checkpoint.CheckpointEntry, data *logtail.CKPReader) error {
+			if ckp.IsCompact() {
+				return next.UpdateCompacted(ctx, c.fs, data, ckp.GetStart(), ckp.GetEnd(), c.TaskNameLocked())
+			}
 			return next.Update(ctx, c.fs, data, ckp.GetStart(), ckp.GetEnd(), c.TaskNameLocked())
 		}
 		save := func() error {

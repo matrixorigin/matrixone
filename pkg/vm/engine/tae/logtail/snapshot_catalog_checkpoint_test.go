@@ -78,9 +78,9 @@ func TestSnapshotMetaSaveAppendError(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 
 	sm := NewSnapshotMeta()
-	sm.pendingCatalog.objects[*objectio.NewSegmentid()] = &objectInfo{}
+	sm.pendingCatalog.objects[objectio.NewObjectid()] = &objectInfo{}
 	for i := 0; i < 512; i++ {
-		sm.pendingCatalog.tombstones[*objectio.NewSegmentid()] = &objectInfo{}
+		sm.pendingCatalog.tombstones[objectio.NewObjectid()] = &objectInfo{}
 	}
 	sm.tables[0] = map[uint64]*tableInfo{1: {tid: 1, pk: strings.Repeat("x", 64<<10)}}
 
@@ -184,20 +184,26 @@ func TestScanMetaCompactLayout(t *testing.T) {
 	sm.tables[0] = map[uint64]*tableInfo{1001: {tid: 1001, pk: "iscp"}}
 	id := objectio.NewObjectid()
 	stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
-	segment := stats.ObjectName().SegmentId()
-	sm.iscp.tombstones[segment] = &objectInfo{stats: *stats, createAt: ts}
+	sm.iscp.tombstones[id] = &objectInfo{stats: *stats, createAt: ts}
 	restored := roundTrip("iscp", 2, 5)
 	require.Equal(t, sm.iscp.tid, restored.iscp.tid)
-	require.Contains(t, restored.iscp.tombstones, segment)
+	require.Contains(t, restored.iscp.tombstones, id)
 	require.Empty(t, restored.pitr.tombstones)
 
-	sm.pendingCatalog.objects[segment] = &objectInfo{stats: *stats, createAt: ts}
+	segment := objectio.NewSegmentid()
+	want := make([]objectio.Location, 0, 2)
+	for num := range uint16(2) {
+		id := *objectio.BuildObjectName(segment, num).ObjectId()
+		stats := objectio.NewObjectStatsWithObjectID(&id, true, false, false)
+		sm.pendingCatalog.objects[id] = &objectInfo{stats: *stats, createAt: ts}
+		want = append(want, stats.ObjectLocation())
+	}
 	pending := roundTrip("pending", 4, 5)
-	require.Contains(t, pending.pendingCatalog.objects, segment)
+	require.Equal(t, sm.pendingCatalog.objects, pending.pendingCatalog.objects)
 	locations, committed, err := LoadPendingCatalogLocations(ctx, "pending.snap", fs)
 	require.NoError(t, err)
 	require.True(t, committed)
-	require.Equal(t, []objectio.Location{stats.ObjectLocation()}, locations)
+	require.ElementsMatch(t, want, locations)
 	require.NoError(t, pending.ReadMeta(ctx, "empty.snap", fs))
 	require.Empty(t, pending.pendingCatalog.objects)
 
@@ -296,8 +302,8 @@ func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 	require.NoError(t, applyWindow(active, 21, 30, &catalogCheckpointReader{
 		t: t, data: updatedDataStats, tombstone: updatedTombstoneStats,
 	}))
-	require.Equal(t, updatedDataStats.Rows(), active.pendingCatalog.objects[activeDataStats.ObjectName().SegmentId()].stats.Rows())
-	require.Equal(t, updatedTombstoneStats.Rows(), active.pendingCatalog.tombstones[activeTombstoneStats.ObjectName().SegmentId()].stats.Rows())
+	require.Equal(t, updatedDataStats.Rows(), active.pendingCatalog.objects[*activeDataStats.ObjectName().ObjectId()].stats.Rows())
+	require.Equal(t, updatedTombstoneStats.Rows(), active.pendingCatalog.tombstones[*activeTombstoneStats.ObjectName().ObjectId()].stats.Rows())
 	require.NoError(t, applyWindow(active, 31, 40, &catalogCheckpointReader{
 		t: t, data: updatedDataStats, tombstone: updatedTombstoneStats, drop: ts(40),
 	}))
@@ -388,4 +394,34 @@ func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 	require.True(t, replay.GetAllTableIDs()[100])
 	require.NoError(t, replay.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
 	require.Equal(t, map[uint64]bool{101: true}, replay.GetAllTableIDs())
+}
+
+func TestSnapshotMetaRebuildInterleavedTables(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := containers.BuildBatch(objectInfoSchemaAttr, objectInfoSchemaTypes, containers.Options{Allocator: mp})
+	meta := NewSnapshotMeta()
+	meta.pitr.tid, meta.iscp.tid = 1001, 1002
+	segment := objectio.NewSegmentid()
+	// File numbers identify distinct objects even within a single segment.
+	// Each table reappears after another table interrupts its run.
+	for num, tid := range []uint64{1001, 1001, 1002, 1003, 1004, 1003, 1002, 1001} {
+		id := *objectio.BuildObjectName(segment, uint16(num)).ObjectId()
+		stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+		info := &objectInfo{stats: *stats, createAt: types.BuildTS(int64(num+1), 0)}
+		require.NoError(t, appendSnapshotObjects(b, tid, objectIndex{id: info}, mp))
+	}
+	for range 2 {
+		meta.Rebuild(b, &meta.objects, &meta.pitr.objects, &meta.iscp.objects)
+		require.Len(t, meta.pitr.objects, 3)
+		require.Len(t, meta.iscp.objects, 2)
+		require.Len(t, meta.objects[1003], 2)
+		require.Len(t, meta.objects[1004], 1)
+		require.Len(t, meta.snapshotTableIDs, 2)
+	}
+	id := *objectio.BuildObjectName(segment, 1).ObjectId()
+	require.Equal(t, types.BuildTS(2, 0), meta.pitr.objects[id].createAt)
+	b.Close()
+	// Restored statistics must survive release of the source vectors.
+	require.Equal(t, id, *meta.pitr.objects[id].stats.ObjectName().ObjectId())
 }

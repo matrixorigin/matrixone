@@ -386,16 +386,80 @@ func writeCatalogCheckpoint(t *testing.T, fs fileservice.FileService, mp *mpool.
 	_, _, err = writer.Sync(t.Context())
 	require.NoError(t, err)
 	object := writer.GetObjectStats(objectio.WithAppendable())
+	return writeCatalogEntries(t, fs, mp, start, end, scanCatalogEntry{stats: object, kind: ckputil.ObjectType_Data})
+}
+
+func writeFlushedPrefix(t *testing.T, fs fileservice.FileService, mp *mpool.MPool) (*checkpoint.CheckpointEntry, string) {
+	t.Helper()
+	segment := objectio.NewSegmentid()
+	packer := types.NewPacker()
+	defer packer.Close()
+	write := func(tid uint64, num uint16) objectio.ObjectStats {
+		t.Helper()
+		packer.Reset()
+		row, err := catalog2.GenCreateTableTuple(catalog2.Table{
+			TableId: tid, DatabaseId: 50, DatabaseName: "db", TableName: "t1030",
+		}, mp, packer)
+		require.NoError(t, err)
+		defer row.Clean(mp)
+		seq := make([]uint16, len(row.Vecs))
+		for i := range seq {
+			seq[i] = uint16(i)
+		}
+		w := ioutil.ConstructWriterWithSegmentID(segment, num, 0, seq, -1, false, false, fs, nil)
+		_, err = w.WriteBatch(row)
+		require.NoError(t, err)
+		_, _, err = w.Sync(t.Context())
+		require.NoError(t, err)
+		return w.GetObjectStats()
+	}
+	retired, masked, live := write(1010, 0), write(1020, 1), write(1030, 2)
+	entry := writeCatalogEntries(t, fs, mp, 0, 30,
+		scanCatalogEntry{stats: retired, kind: ckputil.ObjectType_Data, drop: types.BuildTS(28, 0)},
+		scanCatalogEntry{stats: masked, kind: ckputil.ObjectType_Data},
+		scanCatalogEntry{stats: live, kind: ckputil.ObjectType_Data},
+		scanCatalogEntry{stats: writeCatalogMask(t, fs, mp, masked), kind: ckputil.ObjectType_Tombstone})
+	return entry, retired.ObjectName().String()
+}
+
+type scanCatalogEntry struct {
+	stats objectio.ObjectStats
+	kind  int8
+	drop  types.TS
+}
+
+func writeCatalogMask(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, data objectio.ObjectStats) objectio.ObjectStats {
+	t.Helper()
+	bid := data.ConstructBlockId(0)
+	b := batch.NewWithSize(1)
+	b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+	defer b.Clean(mp)
+	require.NoError(t, vector.AppendFixed(b.Vecs[0], types.NewRowid(&bid, 0), false, mp))
+	b.SetRowCount(1)
+	w := ioutil.ConstructWriter(0, []uint16{0}, -1, false, true, fs)
+	_, err := w.WriteBatch(b)
+	require.NoError(t, err)
+	_, _, err = w.Sync(t.Context())
+	require.NoError(t, err)
+	return w.GetObjectStats(objectio.WithCNCreated())
+}
+
+func writeCatalogEntries(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, start, end int64, objects ...scanCatalogEntry) *checkpoint.CheckpointEntry {
+	t.Helper()
 	bat := ckputil.NewObjectListBatch()
 	defer bat.Clean(mp)
-	packer.Reset()
-	ckputil.EncodeCluser(packer, catalog2.MO_TABLES_ID, ckputil.ObjectType_Data, object.ObjectName().ObjectId(), false)
-	values := []any{uint32(0), uint64(catalog2.MO_CATALOG_ID), uint64(catalog2.MO_TABLES_ID), ckputil.ObjectType_Data,
-		object[:], types.BuildTS(start+1, 0), types.TS{}, packer.Bytes()}
-	for col, value := range values {
-		require.NoError(t, vector.AppendAny(bat.Vecs[col], value, false, mp))
+	packer := types.NewPacker()
+	defer packer.Close()
+	for i, object := range objects {
+		packer.Reset()
+		ckputil.EncodeCluser(packer, catalog2.MO_TABLES_ID, object.kind, object.stats.ObjectName().ObjectId(), false)
+		values := []any{uint32(0), uint64(catalog2.MO_CATALOG_ID), uint64(catalog2.MO_TABLES_ID), object.kind,
+			object.stats[:], types.BuildTS(start+int64(i)+1, 0), object.drop, packer.Bytes()}
+		for col, value := range values {
+			require.NoError(t, vector.AppendAny(bat.Vecs[col], value, false, mp))
+		}
 	}
-	bat.SetRowCount(1)
+	bat.SetRowCount(len(objects))
 	sinker := ckputil.NewDataSinker(mp, fs, ioutil.WithMemorySizeThreshold(mpool.MB))
 	defer sinker.Close()
 	require.NoError(t, sinker.Write(t.Context(), bat))
@@ -996,18 +1060,17 @@ func TestCheckpointRecoveryAfterPrefixGC(t *testing.T) {
 	require.True(t, gc)
 	require.Contains(t, c.mutation.snapshotMeta.GetAllTableIDs(), uint64(1040))
 	require.Contains(t, c.mutation.snapshotMeta.GetAllTableIDs(), uint64(1030))
-	row := droppedPITRObject(t, mp)
+	row := droppedPITRObject(t, mp, 1030, 31, 38)
 	defer row.Clean(mp)
 	checkPITRReclaimBoundary(t, c, rebuilt, row, mp)
 }
 
-func droppedPITRObject(t *testing.T, mp *mpool.MPool) *batch.Batch {
+func droppedPITRObject(t *testing.T, mp *mpool.MPool, tid uint64, create, drop int64) *batch.Batch {
 	t.Helper()
-	// Table 1030 is protected at 35 and its object was dropped at 38.
 	row := NewObjectTableBatch()
 	id := objectio.NewObjectid()
 	stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
-	for i, v := range []any{stats[:], types.BuildTS(31, 0), types.BuildTS(38, 0), uint64(1), uint64(1030)} {
+	for i, v := range []any{stats[:], types.BuildTS(create, 0), types.BuildTS(drop, 0), uint64(1), tid} {
 		require.NoError(t, vector.AppendAny(row.Vecs[i], v, false, mp))
 	}
 	row.SetRowCount(1)
@@ -1017,7 +1080,8 @@ func droppedPITRObject(t *testing.T, mp *mpool.MPool) *batch.Batch {
 func checkPITRReclaimBoundary(t *testing.T, c *checkpointCleaner, runner checkpoint.Runner, row *batch.Batch, mp *mpool.MPool) {
 	t.Helper()
 	horizon := runner.MaxGlobalCheckpoint().GetEnd()
-	for _, bound := range []int64{35, 39} {
+	drop := vector.MustFixedColWithTypeCheck[types.TS](row.Vecs[2])[0].Physical()
+	for _, bound := range []int64{drop - 3, drop + 1} {
 		pitrs := logtail.NewPitrInfo()
 		pitrs.GetSnapshotsByLevel(logtail.PitrLevelCluster, 0)[0] = types.BuildTS(bound, 0)
 		filter, err := MakeSnapshotAndPitrFineFilter(&horizon, logtail.NewSnapshotInfo(), pitrs, c.mutation.snapshotMeta, nil, nil, runner)
@@ -1025,7 +1089,7 @@ func checkPITRReclaimBoundary(t *testing.T, c *checkpointCleaner, runner checkpo
 		var reclaim bitmap.Bitmap
 		reclaim.InitWithSize(1)
 		require.NoError(t, filter(t.Context(), &reclaim, row, mp))
-		require.Equal(t, bound > 38, reclaim.Contains(0), "PITR bound %d, object dropped at 38", bound)
+		require.Equal(t, bound > drop, reclaim.Contains(0), "PITR bound %d, object dropped at %d", bound, drop)
 	}
 }
 
@@ -1036,7 +1100,9 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 		missing     string
 		restartEach bool
 		compacted   bool
+		flushed     bool
 	}{
+		{name: "legacy with flushed prefix", limit: 3, compacted: true, flushed: true},
 		{name: "legacy single batch", limit: 4},
 		{name: "legacy restart between batches", limit: 1, restartEach: true},
 		{name: "missing account restart between batches", limit: 1, missing: ioutil.AcctExt, restartEach: true},
@@ -1057,21 +1123,27 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 				scanCheckpointRunner: &scanCheckpointRunner{},
 				global:               checkpoint.NewCheckpointEntry("", types.TS{}, types.BuildTS(40, 1), checkpoint.ET_Global),
 			}
-			for end := int64(10); end <= 40; end += 10 {
-				tid := uint64(1000 + end)
-				entry := writeCatalogCheckpoint(t, fs, mp, end-10, end, tid)
-				runner.entries = append(runner.entries, entry)
+			var faultPath string
+			if tc.flushed {
+				var prefix *checkpoint.CheckpointEntry
+				prefix, faultPath = writeFlushedPrefix(t, fs, mp)
+				runner.entries = []*checkpoint.CheckpointEntry{prefix, writeCatalogCheckpoint(t, fs, mp, 30, 40, 1040)}
+			} else {
+				for end := int64(10); end <= 40; end += 10 {
+					tid := uint64(1000 + end)
+					entry := writeCatalogCheckpoint(t, fs, mp, end-10, end, tid)
+					runner.entries = append(runner.entries, entry)
+				}
 			}
 			if tc.compacted {
-				// The global has only 1040. Table 1030 is recoverable solely
-				// from the retained incrementals after the compacted prefix.
+				// Only the prefix and retained increments can recover the full history.
 				first, last := runner.entries[0], runner.entries[len(runner.entries)-1]
 				runner.compacted = checkpoint.NewCheckpointEntry("", first.GetStart(), first.GetEnd(), checkpoint.ET_Compacted)
 				runner.compacted.SetLocation(first.GetLocation(), first.GetLocation())
 				runner.global.SetLocation(last.GetLocation(), last.GetLocation())
 				runner.entries = runner.entries[1:]
 			}
-			row := droppedPITRObject(t, mp)
+			row := droppedPITRObject(t, mp, 1030, 31, 38)
 			defer row.Clean(mp)
 			writer := ioutil.ConstructWriter(ObjectTableVersion, ObjectTableSeqnums, ObjectTablePrimaryKeyIdx, true, false, fs)
 			_, err = writer.WriteBatch(row)
@@ -1081,6 +1153,17 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			window := NewGCWindow(mp, fs)
 			end := types.BuildTS(40, 0)
 			window.tsRange.end = end
+			if tc.flushed {
+				legacy := logtail.NewSnapshotMeta()
+				for _, tid := range []uint64{1030, 1040} {
+					entry := writeCatalogCheckpoint(t, fs, mp, 0, 40, tid)
+					reader, err := logtail.GetCheckpointReader(ctx, "", fs, entry.GetLocation(), entry.GetVersion())
+					require.NoError(t, err)
+					require.NoError(t, legacy.Update(ctx, fs, reader, types.TS{}, end, t.Name()))
+				}
+				_, err = legacy.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(types.TS{}, end)), fs)
+				require.NoError(t, err)
+			}
 			if tc.missing != "" {
 				// A retry lost one dependency of the already published window.
 				window.scanRange = gcScanRange{types.TS{}, end}
@@ -1102,6 +1185,18 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			defer c.Stop()
 			require.Nil(t, c.GetScanWaterMark())
 
+			if tc.flushed {
+				failure := errors.New("unreadable historical catalog")
+				c.mutation.Lock()
+				c.fs = &scanFailureFS{FileService: fs, readPath: faultPath, failure: failure}
+				err, allowed := c.tryScanLocked(ctx, buffer, func(*checkpoint.CheckpointEntry) bool { return true })
+				c.fs = fs
+				c.mutation.Unlock()
+				require.ErrorIs(t, err, failure)
+				require.False(t, allowed)
+				require.Nil(t, c.GetScanWaterMark())
+				require.False(t, c.catalogCaughtUpLocked())
+			}
 			for scanned := 0; scanned < len(runner.entries); scanned += limit {
 				if scanned > 0 && tc.restartEach {
 					c = replayScanCleaner(t, fs, mp, runner, limit)
@@ -1144,6 +1239,18 @@ func TestCheckpointReplayBlocksGCUntilCatalogCatchesUp(t *testing.T) {
 			require.True(t, c.catalogCaughtUpLocked())
 			require.Equal(t, map[uint64]bool{1010: true, 1020: true, 1030: true, 1040: true}, c.mutation.snapshotMeta.GetAllTableIDs())
 			checkPITRReclaimBoundary(t, c, runner, row, mp)
+			if tc.flushed {
+				meta := c.mutation.snapshotMeta
+				for _, tid := range []uint64{1010, 1020} {
+					historical := droppedPITRObject(t, mp, tid, 11, 28)
+					defer historical.Clean(mp)
+					checkPITRReclaimBoundary(t, c, runner, historical, mp)
+				}
+				pitrs := logtail.NewPitrInfo()
+				pitrs.GetSnapshotsByLevel(logtail.PitrLevelCluster, 0)[0] = types.BuildTS(31, 0)
+				require.NoError(t, meta.MergeTableInfo(logtail.NewSnapshotInfo(), pitrs))
+				require.Equal(t, map[uint64]bool{1030: true, 1040: true}, meta.GetAllTableIDs())
+			}
 		})
 	}
 }

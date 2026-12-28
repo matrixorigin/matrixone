@@ -582,17 +582,17 @@ func TestVisitGCBackupFiles(t *testing.T) {
 	fs, loc, mp := makeCheckpointMetaFixture(t, []ckputil.TableRange{other})
 	var names []string
 	visit := func(loc objectio.Location) { names = append(names, loc.Name().String()) }
-	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, true, visit))
+	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, GCIncrementalCatalog, visit))
 	require.ElementsMatch(t, []string{loc.Name().String(), other.ObjectStats.ObjectName().String()}, names)
 
 	data, tombstones := makeCheckpointObjectRanges(t, mp, fs, catalog.MO_TABLES_ID)
 	ranges := append(append(data, tombstones...), other)
 	loc = writeCheckpointMeta(t, fs, mp, ranges)
 	names = nil
-	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, false, visit))
+	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, GCCheckpointOnly, visit))
 	mergeFiles := names
 	names = nil
-	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, true, visit))
+	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, GCIncrementalCatalog, visit))
 	require.Subset(t, names, mergeFiles)
 	require.Len(t, names, len(mergeFiles)+2, "appendable mo_tables data and tombstone")
 
@@ -600,8 +600,8 @@ func TestVisitGCBackupFiles(t *testing.T) {
 	// must not be opened for an already scanned checkpoint.
 	other.TableID = catalog.MO_TABLES_ID
 	loc = writeCheckpointMeta(t, fs, mp, []ckputil.TableRange{other})
-	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, false, visit))
-	require.ErrorContains(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, true, visit), other.ObjectStats.ObjectName().String())
+	require.NoError(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, GCCheckpointOnly, visit))
+	require.ErrorContains(t, VisitGCBackupFiles(ctx, fs, loc, CheckpointCurrentVersion, GCIncrementalCatalog, visit), other.ObjectStats.ObjectName().String())
 }
 
 func TestReadMetaWithTableIDSelectedRanges(t *testing.T) {

@@ -19,7 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -304,7 +303,7 @@ func TestMergeTableInfo(t *testing.T) {
 	sm := &SnapshotMeta{
 		tables:       make(map[uint32]map[uint64]*tableInfo),
 		tableIDIndex: make(map[uint64]*tableInfo),
-		objects:      make(map[uint64]map[objectio.Segmentid]*objectInfo),
+		objects:      make(map[uint64]objectIndex),
 	}
 
 	// Setup test tables

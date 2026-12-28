@@ -985,7 +985,7 @@ func (c backupCatalog) pending(ctx context.Context, fs fileservice.FileService, 
 
 // A full backup selects the global and later checkpoints for database
 // replay. Disk GC resumes independently and also needs the intervening
-// incremental indexes, checkpoint data and appendable catalog objects.
+// checkpoint files and catalog objects needed to rebuild its history.
 func (c backupCatalog) addReplayFiles(
 	ctx context.Context, sid string, src, dst fileservice.FileService,
 	ckpFiles, gcFiles []*taeFile, files map[string]*objectio.BackupObject,
@@ -1006,40 +1006,59 @@ func (c backupCatalog) addReplayFiles(
 		add(loc)
 	}
 
-	var compacted types.TS
-	var global ioutil.TSRangeFile
+	var compacted ioutil.TSRangeFile
+	metas := make([]ioutil.TSRangeFile, 0, len(ckpFiles))
 	for _, f := range ckpFiles {
 		m := ioutil.DecodeTSRangeFile(path.Base(f.path))
-		if m.IsCompactExt() && m.GetEnd().GT(&compacted) {
-			compacted = *m.GetEnd()
-		}
-		if m.IsMetadataFile() && m.GetStart().IsEmpty() && m.GetEnd().GT(global.GetEnd()) {
-			global = m
+		if m.IsCompactExt() && m.GetEnd().GT(compacted.GetEnd()) {
+			compacted = m
+		} else if m.IsMetadataFile() {
+			metas = append(metas, m)
 		}
 	}
-	if global.GetEnd().LE(&compacted) {
-		return nil
-	}
-	entries, err := checkpoint.ReadEntriesFromMeta(ctx, sid, ioutil.GetCheckpointDir(), global.GetName(), 0, nil, common.CheckpointAllocator, dst)
+	// The backup file list is in directory order, unlike checkpoint replay.
+	slices.SortFunc(metas, func(a, b ioutil.TSRangeFile) int {
+		return a.GetEnd().Compare(b.GetEnd())
+	})
+	entries, _, err := checkpoint.ReadReplayEntries(ctx, sid, ioutil.GetCheckpointDir(), metas, dst)
 	if err != nil {
 		return err
 	}
+	// Without a usable scan through the compacted prefix, the cleaner
+	// rebuilds from this root before consuming the retained increments.
+	if compacted.GetEnd().GT(&through) {
+		prefix, err := checkpoint.ReadEntriesFromMeta(
+			ctx, sid, ioutil.GetCheckpointDir(), compacted.GetName(), 0, nil, common.CheckpointAllocator, dst,
+		)
+		if err != nil {
+			return err
+		}
+		if len(prefix) != 1 || !prefix[0].IsCompact() || prefix[0].GetEnd() != *compacted.GetEnd() {
+			return moerr.NewInternalErrorf(ctx, "invalid compacted checkpoint %s", compacted.GetName())
+		}
+		entries = append(entries, prefix[0])
+	}
 	for _, entry := range entries {
 		end := entry.GetEnd()
-		if (!entry.IsIncremental() && !entry.IsBackup()) || end.LE(&compacted) {
+		suffix := (entry.IsIncremental() || entry.IsBackup()) && end.GT(compacted.GetEnd())
+		if !entry.IsCompact() && !suffix {
 			continue
 		}
 		loc := entry.GetLocation()
 		if loc.IsEmpty() {
-			return moerr.NewInternalError(ctx, "missing incremental checkpoint location for GC replay")
+			return moerr.NewInternalError(ctx, "missing checkpoint location for GC replay")
 		}
 		replayCatalog := end.GT(&through)
 		if !replayCatalog && files[loc.Name().String()] != nil {
 			continue
 		}
-		// Merge needs all retained checkpoint files. Only the unscanned
-		// suffix also needs appendable catalog objects.
-		if err := logtail.VisitGCBackupFiles(ctx, src, loc, entry.GetVersion(), replayCatalog, add); err != nil {
+		mode := logtail.GCCheckpointOnly
+		if entry.IsCompact() {
+			mode = logtail.GCCompactedCatalog
+		} else if replayCatalog {
+			mode = logtail.GCIncrementalCatalog
+		}
+		if err := logtail.VisitGCBackupFiles(ctx, src, loc, entry.GetVersion(), mode, add); err != nil {
 			return err
 		}
 	}
