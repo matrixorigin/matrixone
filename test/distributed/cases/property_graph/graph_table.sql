@@ -62,6 +62,46 @@ select distinct src from graph_table(org_graph match any shortest (a where exist
 ))->*(b) columns (a.id as src)) g order by src;
 select id as src from employee where id + 1 = 2 order by src;
 
+-- A local FROM name may hide the vertex in one part of a subquery only.
+create table v (id int primary key, dst int);
+insert into v values (1,2), (2,1);
+create property graph scope_graph vertex tables (v as n key (id) label node properties (id, dst))
+    edge tables (v as r key (id) source key (id) references n (id)
+        destination key (dst) references n (id) label link properties (id));
+select * from graph_table(scope_graph match (a) columns ((select a.id from (select a.id) a) as n)) order by 1;
+select a.id, (select sum(n) from graph_table(scope_graph match (a)
+    columns ((select a.id from (select a.id) a) as n)) t) as total from v a order by 1;
+select a.id, (select sum((select a.id from (select a.id) a)) from v a) as total from v a order by 1;
+select * from graph_table(scope_graph match (a) columns (a.id as src,
+    (select count(*) from (select a.id as x) a where a.x = 2) as n,
+    (select max(b.id) from v b join v z on b.id = a.id cross join (select 7 as id) a) as joined)) order by 1;
+select a.id as src, (select count(*) from (select a.id as x) a where a.x = 2) as n,
+    (select max(b.id) from v b join v z on b.id = a.id cross join (select 7 as id) a) as joined from v a order by 1;
+select n from graph_table(scope_graph match (a) columns (matchnum() as m,
+    (select a.id from (select a.id) a) as n)) gt order by 1;
+select * from graph_table(scope_graph match (a) columns (a.id as src,
+    ((select id as x from v a limit 2) order by abs(x-a.id) limit 1) as n)) order by 1;
+select a.id, (select sum(n) from graph_table(scope_graph match (a) columns (
+    ((select id as x from v a limit 2) order by abs(x-a.id) limit 1) as n)) gt) as total from v a order by 1;
+select * from graph_table(scope_graph match any shortest (a)->*(b)
+    where exists (select 1 from (select a.id as x) a where a.x=1) columns (a.id as src, b.id as dst)) order by 1,2;
+select a.id as src, b.id as dst from v a cross join v b where a.id=1 order by 1,2;
+select * from graph_table(scope_graph match any shortest (s)-[e]->*(t)
+    where s.id in (select x from (select t.id as x) t) columns (s.id as src, t.id as dst)) order by 1,2;
+select id as src, id as dst from v order by 1,2;
+select * from graph_table(scope_graph match any shortest (s)-[e]->*(t)
+    where s.id in (select x from (select t.dst as x) t) columns (s.id as src, t.id as dst)) order by 1,2;
+select s.id as src, t.id as dst from v s cross join v t
+    where s.id in (select x from (select t.dst as x) t) order by 1,2;
+prepare scoped from 'select * from graph_table(scope_graph match (a) columns (a.id as src, (select a.x from (select a.dst + ? as x) a where a.x > ?) as n)) order by 1';
+set @delta = 1, @lo = 1;
+execute scoped using @delta, @lo;
+set @delta = 3, @lo = 4;
+execute scoped using @delta, @lo;
+deallocate prepare scoped;
+drop property graph scope_graph;
+drop table v;
+
 -- ORDER BY and HAVING see the same direct column with or without an explicit alias.
 select * from graph_table(org_graph match (a where a.id <= 2) columns (
     (select a.id order by id) as sorted_id,
