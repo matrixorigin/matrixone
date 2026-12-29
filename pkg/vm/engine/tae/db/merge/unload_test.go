@@ -81,9 +81,15 @@ func TestSchedulerFollowsUnloadedTables(t *testing.T) {
 
 	// Its settings are there again when it is opened again. A late message of
 	// the old entry does not remove the new one.
-	trigger := NewMMsgTaskTrigger(nil).WithVacuumCheck(DefaultVacuumOpts)
+	trigger := NewMMsgTaskTrigger(table).WithVacuumCheck(DefaultVacuumOpts)
 	sched.handleConfig(MMsgConfig{ID: 1001, Trigger: trigger, CommitTS: types.BuildTS(5, 0)})
-	require.Same(t, trigger, supp.baseTrigger)
+	settings := trigger.settings()
+	require.Equal(t, settings, supp.baseTrigger)
+	check()
+	// The settings do not keep the entry in memory.
+	require.Nil(t, supp.baseTrigger.table)
+	require.Nil(t, sched.configs[1001].Trigger.table)
+	require.Nil(t, sched.defaultTrigger.table)
 	sched.OnTableNeedsCheck(table)
 	sched.OnUnloadTable(table)
 	sched.drainCatalogRequests()
@@ -91,7 +97,7 @@ func TestSchedulerFollowsUnloadedTables(t *testing.T) {
 	opened := newTable()
 	sched.handleAddTable(opened)
 	supp = sched.supps[1001]
-	require.Same(t, trigger, supp.baseTrigger)
+	require.Equal(t, settings, supp.baseTrigger)
 	sched.OnUnloadTable(table)
 	sched.drainCatalogRequests()
 	require.Same(t, supp, sched.supps[1001])
@@ -101,7 +107,7 @@ func TestSchedulerFollowsUnloadedTables(t *testing.T) {
 	sched.drainCatalogRequests()
 	requireRemoved()
 	sched.handleConfig(MMsgConfig{ID: 1001, CommitTS: types.BuildTS(4, 0)})
-	require.Same(t, trigger, sched.configs[1001].Trigger)
+	require.Equal(t, settings, sched.configs[1001].Trigger)
 	sched.handleConfig(MMsgConfig{ID: 1001, CommitTS: types.BuildTS(6, 0)})
 	sched.handleConfig(MMsgConfig{ID: 1001, Trigger: trigger, CommitTS: types.BuildTS(5, 0)})
 	opened = newTable()
