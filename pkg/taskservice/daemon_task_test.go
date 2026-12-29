@@ -1069,6 +1069,33 @@ func TestCDCRestartFactoryFailureDoesNotReleaseUnattachedClaim(t *testing.T) {
 	require.Equal(t, r.runnerID, rows[0].TaskRunner)
 }
 
+func TestRunnerStopUnblocksFullDaemonQueue(t *testing.T) {
+	r, _ := newDaemonHandleTestRunner(t)
+	r.started.Store(true)
+	handler := newCancelTask(r, 1)
+	for i := 0; i < cap(r.pendingTaskHandle); i++ {
+		r.pendingTaskHandle <- handler
+	}
+	// Also release a blocked sender if cancellation regresses.
+	defer func() { <-r.pendingTaskHandle }()
+	sending := make(chan struct{})
+	enqueued := make(chan bool, 1)
+	require.NoError(t, r.stopper.RunTask(func(ctx context.Context) {
+		close(sending)
+		enqueued <- r.enqueue(ctx, handler)
+	}))
+	<-sending
+	stopped := make(chan error, 1)
+	go func() { stopped <- r.Stop() }()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+		require.False(t, <-enqueued)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner stop blocked on full daemon queue")
+	}
+}
+
 // A successful CDC executor invocation can return while retaining its
 // routine. Model the state after a resumed reader has begun its rollback.
 func TestRunnerStopDrainsRetainedCDCRoutine(t *testing.T) {
@@ -1091,8 +1118,10 @@ func TestRunnerStopDrainsRetainedCDCRoutine(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("runner did not start reader cleanup")
 	}
-	_, held := r.getDaemonTask(dt.ID)
-	require.True(t, held)
+	require.True(t, r.daemonTasks.TryLock(), "cleanup held the daemon task map lock")
+	retained := r.daemonTasks.m[dt.ID]
+	r.daemonTasks.Unlock()
+	require.NotNil(t, retained)
 	select {
 	case err := <-stopped:
 		t.Fatalf("runner stopped while reader cleanup was blocked: %v", err)
@@ -1105,7 +1134,7 @@ func TestRunnerStopDrainsRetainedCDCRoutine(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("runner did not finish after reader cleanup")
 	}
-	_, held = r.getDaemonTask(dt.ID)
+	_, held := r.getDaemonTask(dt.ID)
 	require.False(t, held)
 	rows := mustGetTestDaemonTask(t, store, 1, WithTaskIDCond(EQ, dt.ID))
 	require.Equal(t, task.TaskStatus_Running, rows[0].TaskStatus)
@@ -1772,7 +1801,7 @@ func TestTaskNameFromDetails(t *testing.T) {
 func TestNewStartTaskHandleWithUnknownExecutor(t *testing.T) {
 	runTaskRunnerTest(t, func(r *taskRunner, s TaskService, store TaskStorage) {
 		// No executor registered for this task code; newStartTask should return safely.
-		r.newStartTask(newDaemonTaskForTest(1, task.TaskStatus_Created, r.runnerID))
+		r.newStartTask(t.Context(), newDaemonTaskForTest(1, task.TaskStatus_Created, r.runnerID))
 	}, WithRunnerParallelism(1),
 		WithRunnerFetchInterval(time.Millisecond))
 }
