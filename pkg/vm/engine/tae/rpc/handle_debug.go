@@ -149,56 +149,28 @@ func (h *Handle) HandleStorageUsage(ctx context.Context, meta txn.TxnMeta,
 		v2.TaskStorageUsageReqDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	memo.EnterProcessing()
-	defer func() {
-		resp.Magic = logtail.StorageUsageMagic
-		memo.LeaveProcessing()
-	}()
-
-	usages := memo.GatherAllAccSize()
-
-	newIds := make([]uint64, 0)
+	resp.Magic = logtail.StorageUsageMagic
+	add := func(id, size, snapshotSize uint64, hint string) {
+		memo.AddReqTrace(id, size, start, hint)
+		resp.AccIds = append(resp.AccIds, int64(id))
+		resp.Sizes = append(resp.Sizes, size)
+		resp.SnapshotSizes = append(resp.SnapshotSizes, snapshotSize)
+	}
+	// Also the other accounts with snapshots, because the CN caches the answer.
+	snapshotSizes := memo.SnapshotSizes()
+	sizes := sizesOfOpenTables(h.db.Catalog, req.AccIds)
 	for _, id := range req.AccIds {
-		if usages != nil {
-			if size, exist := usages[uint64(id)]; exist {
-				memo.AddReqTrace(uint64(id), size[0], start, "req")
-				resp.AccIds = append(resp.AccIds, int64(id))
-				resp.Sizes = append(resp.Sizes, size[0])
-				resp.SnapshotSizes = append(resp.SnapshotSizes, size[1])
-				delete(usages, uint64(id))
-				continue
-			}
-		}
-		// new account which haven't been collect
-		newIds = append(newIds, uint64(id))
+		add(uint64(id), sizes[uint64(id)], snapshotSizes[uint64(id)], "req")
 	}
-
-	for accId, size := range usages {
-		memo.AddReqTrace(uint64(accId), size[0], start, "oth")
-		resp.AccIds = append(resp.AccIds, int64(accId))
-		resp.Sizes = append(resp.Sizes, size[0])
-		resp.SnapshotSizes = append(resp.SnapshotSizes, size[1])
-	}
-
-	// new accounts
-	traverseCatalogForNewAccounts(h.db.Catalog, memo, newIds)
-	for idx := range newIds {
-		if size, snapshotSize, exist := memo.GatherNewAccountSize(uint64(newIds[idx])); exist {
-			resp.AccIds = append(resp.AccIds, int64(newIds[idx]))
-			resp.Sizes = append(resp.Sizes, size)
-			resp.SnapshotSizes = append(resp.SnapshotSizes, snapshotSize)
-			memo.AddReqTrace(uint64(newIds[idx]), size, start, "new, ready")
+	for id, snapshotSize := range snapshotSizes {
+		if _, ok := sizes[id]; !ok {
+			add(id, 0, snapshotSize, "oth")
 		}
 	}
-
-	memo.ClearNewAccCache()
-
-	abstract := memo.GatherObjectAbstractForAllAccount()
-	for _, acc := range resp.AccIds {
-		resp.ObjCnts = append(resp.ObjCnts, uint64(abstract[uint64(acc)].TotalObjCnt))
-		resp.BlkCnts = append(resp.BlkCnts, uint64(abstract[uint64(acc)].TotalBlkCnt))
-		resp.RowCnts = append(resp.RowCnts, uint64(abstract[uint64(acc)].TotalRowCnt))
-	}
+	// The counts are not known.
+	resp.ObjCnts = make([]uint64, len(resp.AccIds))
+	resp.BlkCnts = make([]uint64, len(resp.AccIds))
+	resp.RowCnts = make([]uint64, len(resp.AccIds))
 
 	resp.Succeed = true
 

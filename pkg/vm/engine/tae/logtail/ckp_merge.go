@@ -94,17 +94,24 @@ type checkpointMerger struct {
 	catalog   *catalog.Catalog
 	tables    *catalog.TableLookup
 	fs        fileservice.FileService
-	files     []checkpointFile // not opened yet, ordered by first key
-	runs      checkpointRuns   // open files, a heap
-	maxRuns   int
 	data      *CheckpointData_V2
 	packer    *types.Packer
+	maxOpen   int // files open at the same time
 
-	// table is the one that mergeObject saw last.
+	// table is the one that writeObject saw last.
 	table struct {
 		db, id uint64
 		skip   bool
 	}
+}
+
+// objectVisitor visits the objects of checkpoints in the order of their keys.
+type objectVisitor struct {
+	mp      *mpool.MPool
+	fs      fileservice.FileService
+	files   []checkpointFile // not opened yet, ordered by first key
+	runs    checkpointRuns   // open files, a heap
+	maxRuns int
 }
 
 // checkpointFile is a file that the merge has not reached.
@@ -117,53 +124,73 @@ type checkpointFile struct {
 func (m *checkpointMerger) merge(ctx context.Context, checkpoints []CheckpointLocation) error {
 	m.packer = types.NewPacker()
 	defer m.packer.Close()
+	files, maxOpen, err := visitObjects(ctx, checkpoints, m.data.allocator, m.fs, m.writeObject)
+	m.maxOpen = maxOpen
+	if err == nil {
+		logutil.Info("GCKP-Merge", zap.Int("files", files), zap.Int("max-open-files", maxOpen))
+	}
+	return err
+}
+
+// visitObjects calls visit once for each object in the checkpoints, which are
+// ordered from the oldest. The row has the current statistics of the object, and
+// its deletion if there is one. It returns the number of files, and how many of
+// them were open at the same time.
+func visitObjects(
+	ctx context.Context,
+	checkpoints []CheckpointLocation,
+	mp *mpool.MPool,
+	fs fileservice.FileService,
+	visit func(context.Context, checkpointRow) error,
+) (files, maxOpen int, err error) {
+	v := objectVisitor{mp: mp, fs: fs}
 	defer func() {
-		for _, run := range m.runs {
+		for _, run := range v.runs {
 			run.close()
 		}
 	}()
 	for age, ckp := range checkpoints {
 		if ckp.Version <= CheckpointVersion12 {
-			return moerr.NewNotSupportedf(ctx, "merge a checkpoint of version %d", ckp.Version)
+			return 0, 0, moerr.NewNotSupportedf(ctx, "merge a checkpoint of version %d", ckp.Version)
 		}
-		files, err := readMeta(ctx, ckp.Location, m.data.allocator, m.fs)
+		objects, err := readMeta(ctx, ckp.Location, mp, fs)
 		if err != nil {
-			return err
+			return 0, 0, err
 		}
-		for _, stats := range files {
+		for _, stats := range objects {
 			file := checkpointFile{age: age, stats: stats}
 			if zm := stats.SortKeyZoneMap(); zm.IsInited() {
 				file.first = bytes.Clone(zm.GetMinBuf())
 			}
-			m.files = append(m.files, file)
+			v.files = append(v.files, file)
 		}
 	}
-	slices.SortFunc(m.files, func(a, b checkpointFile) int { return bytes.Compare(a.first, b.first) })
-	total := len(m.files)
+	slices.SortFunc(v.files, func(a, b checkpointFile) int { return bytes.Compare(a.first, b.first) })
+	files = len(v.files)
 	for {
-		if more, err := m.openRuns(ctx); err != nil {
-			return err
-		} else if !more {
-			break
+		if more, err := v.openRuns(ctx); err != nil || !more {
+			return files, v.maxRuns, err
 		}
-		if err := m.mergeObject(ctx); err != nil {
-			return err
+		row, err := v.nextObject(ctx)
+		if err == nil {
+			err = visit(ctx, row)
+		}
+		if err != nil {
+			return files, v.maxRuns, err
 		}
 	}
-	logutil.Info("GCKP-Merge", zap.Int("files", total), zap.Int("max-open-files", m.maxRuns))
-	return nil
 }
 
 // openRuns opens the files that may have the next row, so that the first run
 // has it. It returns false if there are no more rows.
-func (m *checkpointMerger) openRuns(ctx context.Context) (bool, error) {
-	for len(m.files) > 0 && (len(m.runs) == 0 || bytes.Compare(m.files[0].first, m.runs[0].key()) <= 0) {
-		file := m.files[0]
-		m.files = m.files[1:]
+func (v *objectVisitor) openRuns(ctx context.Context) (bool, error) {
+	for len(v.files) > 0 && (len(v.runs) == 0 || bytes.Compare(v.files[0].first, v.runs[0].key()) <= 0) {
+		file := v.files[0]
+		v.files = v.files[1:]
 		run := &checkpointRun{
 			age: file.age, last: file.first,
-			reader: newObjectReader(ctx, []objectio.ObjectStats{file.stats}, m.data.allocator, m.fs),
-			bat:    ckputil.MakeDataScanTableIDBatch(m.data.allocator), mp: m.data.allocator,
+			reader: newObjectReader(ctx, []objectio.ObjectStats{file.stats}, v.mp, v.fs),
+			bat:    ckputil.MakeDataScanTableIDBatch(v.mp), mp: v.mp,
 		}
 		if ok, err := run.next(ctx); err != nil || !ok {
 			run.close()
@@ -172,34 +199,38 @@ func (m *checkpointMerger) openRuns(ctx context.Context) (bool, error) {
 			}
 			continue
 		}
-		heap.Push(&m.runs, run)
-		m.maxRuns = max(m.maxRuns, len(m.runs))
+		heap.Push(&v.runs, run)
+		v.maxRuns = max(v.maxRuns, len(v.runs))
 	}
-	return len(m.runs) > 0, nil
+	return len(v.runs) > 0, nil
 }
 
-// mergeObject takes all rows of the next object, and writes its creation, and
-// its deletion if there is one. The newest row has the current statistics.
-func (m *checkpointMerger) mergeObject(ctx context.Context) error {
-	key := bytes.Clone(m.runs[0].object())
-	row := m.runs[0].row()
-	for len(m.runs) > 0 && bytes.Equal(m.runs[0].object(), key) {
+// nextObject takes all rows of the next object. The newest one has its current
+// statistics.
+func (v *objectVisitor) nextObject(ctx context.Context) (row checkpointRow, err error) {
+	key := bytes.Clone(v.runs[0].object())
+	for len(v.runs) > 0 && bytes.Equal(v.runs[0].object(), key) {
 		// Rows of one object are ordered by (deleted, age).
-		row = m.runs[0].row()
-		ok, err := m.runs[0].next(ctx)
+		row = v.runs[0].row()
+		ok, err := v.runs[0].next(ctx)
 		if err != nil {
-			return err
+			return row, err
 		}
 		if ok {
-			heap.Fix(&m.runs, 0)
+			heap.Fix(&v.runs, 0)
 		} else {
-			heap.Pop(&m.runs).(*checkpointRun).close()
+			heap.Pop(&v.runs).(*checkpointRun).close()
 		}
 		// A file can begin with the deletion of this object.
-		if _, err = m.openRuns(ctx); err != nil {
-			return err
+		if _, err = v.openRuns(ctx); err != nil {
+			return row, err
 		}
 	}
+	return row, nil
+}
+
+// writeObject writes the creation of an object, and its deletion if there is one.
+func (m *checkpointMerger) writeObject(ctx context.Context, row checkpointRow) error {
 	if !row.deleteTS.IsEmpty() && row.deleteTS.LT(&m.threshold) {
 		return nil
 	}

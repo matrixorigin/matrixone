@@ -15,75 +15,27 @@
 package logtail
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
-	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/tidwall/btree"
-	"go.uber.org/zap"
 )
 
-// 1. show accounts
-//
-//	internal `show accounts`       -------\
-//									       |<=====> cn cache <====> (missed or expired) ===> tn cache
-//  mysql client `show accounts`   -------/													 ^
-//																			 ________________|
-//         																	|	update       |
-//																			|				 |
-//                                                                  incremental ckp	         |
-//																							 |
-//  								            when tn restart --> replay from ckps --------|
-// 2. collecting storage usage
-//
-// when doing incremental ckp
-//
-//	1. collect phase:
-//		1. collect database deletes
-//  	2. collect table deletes
-//		3. collect segment deletes and inserts
-//
-//  2. apply phase
-//		1. apply all deletes to tn cache and ckp batch[StorageUsageDel]
-//		2. apply segment inserts to cache and batch[StorageUsageIns]
-//
-//
-// when doing global checkpoint
-//
-//	1. replay all changes stored in tn cache into the global ckp batch
-//
-//
-// when tn restart
-//
-//	1. replay all changes stored in ckp batches into the tn cache
-//
-//
-
-const (
-	UsageAccID uint8 = iota
-	UsageDBID
-	UsageTblID
-	UsageObjID
-	UsageSize
-
-	UsageMAX
-)
+// SHOW ACCOUNTS asks the TN for the storage usage of accounts, and caches the
+// answer on the CN for a few seconds. The TN knows the size of the files that only
+// snapshots and PITRs still need: GC adds them up when it merges checkpoints. The
+// size of the live data comes from mo_table_stats, and from the open tables on the TN
+// if that is not available.
 
 const StorageUsageMagic uint64 = 0x1A2B3C4D5E6F
 
@@ -333,498 +285,99 @@ func (c *StorageUsageCache) Delete(usage UsageData) {
 	c.setUpdateTime(time.Now())
 }
 
+// maxUsageTraces is how many requests per account are kept for `inspect storage_usage`.
+const maxUsageTraces = 10000
+
+// TNUsageMemo has the size of the snapshots of each account.
 type TNUsageMemo struct {
 	sync.Mutex
-	cache *StorageUsageCache
-	// has update
-	pending  bool
-	reqTrace []struct {
-		hint      string
-		timeStamp time.Time
-		accountId uint64
-		totalSize uint64
-	}
+	snapshotSizes map[uint64]uint64
+	reqTrace      []usageTrace
+}
 
-	newAccCache *StorageUsageCache
-
-	pendingReplay struct {
-		datas   []*CheckpointData
-		vers    []uint32
-		delayed map[uint64]UsageData
-	}
+type usageTrace struct {
+	hint      string
+	timeStamp time.Time
+	accountId uint64
+	totalSize uint64
 }
 
 func NewTNUsageMemo() *TNUsageMemo {
-	memo := new(TNUsageMemo)
-	memo.cache = NewStorageUsageCache()
-	memo.newAccCache = NewStorageUsageCache()
-	return memo
+	return &TNUsageMemo{snapshotSizes: make(map[uint64]uint64)}
 }
 
-func (m *TNUsageMemo) PrepareReplay(datas []*CheckpointData, vers []uint32) {
-	m.pendingReplay.datas = datas
-	m.pendingReplay.vers = vers
-}
-
-func (m *TNUsageMemo) GetDelayed() map[uint64]UsageData {
-	return m.pendingReplay.delayed
-}
-
-func (m *TNUsageMemo) GetNewAccCacheLatestUpdate() types.TS {
-	return types.BuildTS(m.newAccCache.lastUpdate.UnixNano(), 0)
-}
-
-func (m *TNUsageMemo) UpdateNewAccCache(usage UsageData, del bool) {
-	m.updateHelper(m.newAccCache, usage, del)
-}
-
-func (m *TNUsageMemo) ClearNewAccCache() {
-	m.newAccCache.ClearForUpdate()
+// SnapshotSizes returns the size by account. The caller must not change it.
+func (m *TNUsageMemo) SnapshotSizes() map[uint64]uint64 {
+	m.Lock()
+	defer m.Unlock()
+	return m.snapshotSizes
 }
 
 func (m *TNUsageMemo) AddReqTrace(accountId uint64, tSize uint64, t time.Time, hint string) {
-	m.reqTrace = append(m.reqTrace,
-		struct {
-			hint      string
-			timeStamp time.Time
-			accountId uint64
-			totalSize uint64
-		}{
-			hint:      hint,
-			timeStamp: t,
-			accountId: accountId,
-			totalSize: tSize,
-		})
+	m.Lock()
+	defer m.Unlock()
+	if len(m.reqTrace) >= 2*maxUsageTraces {
+		m.reqTrace = slices.Clone(m.reqTrace[len(m.reqTrace)-maxUsageTraces:])
+	}
+	m.reqTrace = append(m.reqTrace, usageTrace{hint: hint, timeStamp: t, accountId: accountId, totalSize: tSize})
 }
 
 func (m *TNUsageMemo) GetAllReqTrace() (accountIds []uint64, timestamps []time.Time, sizes []uint64, hints []string) {
-	m.EnterProcessing()
-	defer m.LeaveProcessing()
-
-	for idx := range m.reqTrace {
-		timestamps = append(timestamps, m.reqTrace[idx].timeStamp)
-		accountIds = append(accountIds, m.reqTrace[idx].accountId)
-		sizes = append(sizes, m.reqTrace[idx].totalSize)
-		hints = append(hints, m.reqTrace[idx].hint)
-	}
-	return
-}
-
-func (m *TNUsageMemo) Clear() {
-	m.EnterProcessing()
-	defer m.LeaveProcessing()
-
-	m.reqTrace = m.reqTrace[:0]
-	m.cache.ClearForUpdate()
-	m.pending = false
-	m.cache.setUpdateTime(time.Time{})
-	m.ClearNewAccCache()
-}
-
-func (m *TNUsageMemo) GetCache() *StorageUsageCache {
-	return m.cache
-}
-
-func (m *TNUsageMemo) Get(usage UsageData) (old UsageData, exist bool) {
-	return m.cache.Get(usage)
-}
-
-func (m *TNUsageMemo) CacheLen() int {
-	return m.cache.CacheLen()
-}
-
-func (m *TNUsageMemo) MemoryUsed() float64 {
-	cacheUsed := m.cache.MemUsed() + m.newAccCache.MemUsed()
-	memoUsed := int(unsafe.Sizeof(TNUsageMemo{})) + len(m.reqTrace)*(12+int(unsafe.Sizeof(time.Time{})))
-	extraUsed := int(unsafe.Sizeof(UsageData{})) * (len(summaryLog[0]) + len(summaryLog[1]))
-
-	memoUsed += extraUsed
-	return cacheUsed + (float64(memoUsed)/1048576.0*1e6)/1e6
-}
-
-func (m *TNUsageMemo) EnterProcessing() {
 	m.Lock()
-	m.cache.Lock()
-}
-
-func (m *TNUsageMemo) LeaveProcessing() {
-	m.cache.Unlock()
-	m.Unlock()
-}
-
-func (m *TNUsageMemo) HasUpdate() bool {
-	return m.pending
-}
-
-func (m *TNUsageMemo) gatherAccountSizeHelper(cache *StorageUsageCache, id uint64) (size, snapshotSize uint64, exist bool) {
-	return cache.GatherAccountSize(id)
-}
-
-func (m *TNUsageMemo) GatherObjectAbstractForAllAccount() map[uint64]ObjectAbstract {
-	return m.cache.GatherObjectAbstractForAccounts()
-}
-
-func (m *TNUsageMemo) GatherAccountSize(id uint64) (size, snapshotSize uint64, exist bool) {
-	return m.gatherAccountSizeHelper(m.cache, id)
-}
-
-func (m *TNUsageMemo) GatherNewAccountSize(id uint64) (size, snapshotSize uint64, exist bool) {
-	return m.gatherAccountSizeHelper(m.newAccCache, id)
-}
-
-func (m *TNUsageMemo) GatherAllAccSize() (usages map[uint64][]uint64) {
-	return m.cache.GatherAllAccSize()
-}
-
-func (m *TNUsageMemo) updateHelper(cache *StorageUsageCache, usage UsageData, del bool) {
-	size := uint64(0)
-	if old, found := cache.Get(usage); found {
-		size = old.Size
-		usage.SnapshotSize = old.SnapshotSize
-
-		usage.ObjectAbstract = old.ObjectAbstract
-	}
-
-	if del {
-		if usage.Size > size {
-			//panic("what the A !")
-			usage.Size = size
-		}
-		usage.Size = size - usage.Size
-	} else {
-		//if size < 0 {
-		//	panic("what the B !")
-		//}
-		usage.Size = size + usage.Size
-	}
-
-	cache.SetOrReplace(usage)
-}
-
-// DeltaUpdate does setting or updating with delta size (delta.Size)
-func (m *TNUsageMemo) DeltaUpdate(delta UsageData, del bool) {
-	m.pending = true
-	m.updateHelper(m.cache, delta, del)
-}
-
-// Replace replaces the old usage with newUsage
-func (m *TNUsageMemo) Replace(new UsageData) {
-	m.pending = true
-	m.cache.SetOrReplace(new)
-}
-
-func (m *TNUsageMemo) Delete(usage UsageData) {
-	m.pending = true
-	m.cache.data.Delete(usage)
-}
-
-func (m *TNUsageMemo) deleteAccount(accId uint64) (size uint64) {
-	trash := make([]UsageData, 0)
-	povit := UsageData{AccId: accId}
-
-	iter := m.cache.Iter()
-
-	iter.Seek(povit)
-
-	if iter.Item().AccId != accId {
-		iter.Release()
-		return
-	}
-
-	trash = append(trash, iter.Item())
-	for iter.Next() {
-		if iter.Item().AccId != accId {
-			break
-		}
-
-		trash = append(trash, iter.Item())
-	}
-
-	iter.Release()
-
-	for idx := range trash {
-		size += trash[idx].Size
-		m.Delete(trash[idx])
+	defer m.Unlock()
+	for _, trace := range m.reqTrace {
+		timestamps = append(timestamps, trace.timeStamp)
+		accountIds = append(accountIds, trace.accountId)
+		sizes = append(sizes, trace.totalSize)
+		hints = append(hints, trace.hint)
 	}
 	return
 }
 
-func (m *TNUsageMemo) ClearDroppedAccounts(reserved map[uint64]struct{}) string {
-	if reserved == nil {
-		return ""
-	}
-
-	var buf bytes.Buffer
-
-	usages := m.GatherAllAccSize()
-	for accId := range usages {
-		if _, ok := reserved[accId]; !ok {
-			// this account has been deleted
-			size := m.deleteAccount(accId)
-			buf.WriteString(fmt.Sprintf("%d_%d; ", accId, size))
-		}
-	}
-	return buf.String()
+// MemoryUsed returns the memory used in megabytes.
+func (m *TNUsageMemo) MemoryUsed() float64 {
+	m.Lock()
+	defer m.Unlock()
+	return m.memoryUsedLocked()
 }
 
-// EstablishFromCKPs replays usage info which stored in ckps into the tn cache
-func (m *TNUsageMemo) EstablishFromCKPs() {
-	m.EnterProcessing()
-	defer m.LeaveProcessing()
-
-	var buf bytes.Buffer
-
-	defer func() {
-		for idx := range m.pendingReplay.datas {
-			m.pendingReplay.datas[idx] = nil
-		}
-		logutil.Info("[storage usage] replay:",
-			zap.String("remove old deleted db/tbl", buf.String()),
-			zap.Int("delayed tbl", len(m.pendingReplay.delayed)))
-	}()
-
-	for x := range m.pendingReplay.datas {
-
-		insVecs := getStorageUsageBatVectors(m.pendingReplay.datas[x].bats[StorageUsageInsIDX])
-		accCol, dbCol, tblCol, sizeCol := getStorageUsageVectorCols(insVecs)
-
-		// var skip bool
-		// var log string
-		for y := 0; y < len(accCol); y++ {
-			usage := UsageData{AccId: accCol[y], DbId: dbCol[y], TblId: tblCol[y], Size: sizeCol[y]}
-			m.DeltaUpdate(usage, false)
-		}
-
-		// if m.pendingReplay.vers[x] < CheckpointVersion11 {
-		// 	// haven't StorageUsageDel batch
-		// 	continue
-		// }
-
-		delVecs := getStorageUsageBatVectors(m.pendingReplay.datas[x].bats[StorageUsageDelIDX])
-		accCol, dbCol, tblCol, sizeCol = getStorageUsageVectorCols(delVecs)
-
-		for y := 0; y < len(accCol); y++ {
-			usage := UsageData{AccId: accCol[y], DbId: dbCol[y], TblId: tblCol[y], Size: sizeCol[y]}
-			m.DeltaUpdate(usage, true)
-		}
-	}
-
+func (m *TNUsageMemo) memoryUsedLocked() float64 {
+	return float64(16*len(m.snapshotSizes)+int(unsafe.Sizeof(usageTrace{}))*cap(m.reqTrace)) / 1048576
 }
 
-// the returned order:
-// [account_id_vec, db_id_vec, tbl_id_vec, size_vec]
-func getStorageUsageBatVectors(bat *batch.BatchWithDeletes) []*vector.Vector {
-	accIDVec := respVector(bat, StorageUsageSchema, pkgcatalog.SystemColAttr_AccID)
-	dbIDVec := respVector(bat, StorageUsageSchema, SnapshotAttr_DBID)
-	tblIDVec := respVector(bat, StorageUsageSchema, SnapshotAttr_TID)
-	sizeVec := respVector(bat, StorageUsageSchema, CheckpointMetaAttr_ObjectSize)
-
-	return []*vector.Vector{
-		accIDVec, dbIDVec, tblIDVec, nil, sizeVec,
-	}
-}
-
-func getStorageUsageVectorCols(vecs []*vector.Vector) (
-	accCol []uint64, dbCol []uint64, tblCol []uint64, sizeCol []uint64) {
-
-	dbCol = vector.MustFixedColWithTypeCheck[uint64](vecs[UsageDBID])
-	accCol = vector.MustFixedColWithTypeCheck[uint64](vecs[UsageAccID])
-	tblCol = vector.MustFixedColWithTypeCheck[uint64](vecs[UsageTblID])
-	sizeCol = vector.MustFixedColWithTypeCheck[uint64](vecs[UsageSize])
-
-	return
-}
-
-const UsageBatMetaTableId uint64 = StorageUsageMagic
-
-// 0: insert, 1: delete
-var summaryLog [2][]UsageData
-
-func Objects2Usages(objs []*catalog.ObjectEntry, isGlobal bool) (usages []UsageData) {
-	toUsage := func(obj *catalog.ObjectEntry) UsageData {
-		usage := UsageData{
-			DbId:  obj.GetTable().GetDB().GetID(),
-			Size:  uint64(obj.Size()),
-			TblId: obj.GetTable().GetID(),
-			AccId: uint64(obj.GetTable().GetDB().GetTenantID()),
-		}
-
-		if isGlobal {
-			usage.ObjectAbstract = ObjectAbstract{
-				TotalBlkCnt:  int(obj.BlkCnt()),
-				TotalObjCnt:  1,
-				TotalObjSize: int(obj.Size()),
-				TotalRowCnt:  int(obj.Rows()),
-			}
-		}
-
-		return usage
-	}
-
-	for idx := range objs {
-		usages = append(usages, toUsage(objs[idx]))
-	}
-
-	return
-}
-
-func FillUsageBatOfCompacted(
-	ctx context.Context,
-	usage *TNUsageMemo,
-	data *batch.Batch,
-	tables *TableSnapshots,
-	_ int,
+// UpdateSnapshotSizes adds up the size of the objects of a compacted checkpoint that
+// only snapshots and PITRs need.
+func (m *TNUsageMemo) UpdateSnapshotSizes(
+	ctx context.Context, compacted CheckpointLocation, tables *TableSnapshots, mp *mpool.MPool, fs fileservice.FileService,
 ) error {
 	start := time.Now()
-	var memoryUsed float64
-	usage.EnterProcessing()
 	defer func() {
-		v2.TaskStorageUsageCacheMemUsedGauge.Set(memoryUsed)
 		v2.TaskCompactedCollectUsageDurationHistogram.Observe(time.Since(start).Seconds())
-		usage.LeaveProcessing()
 	}()
-	usageData := make(map[[3]uint64]UsageData)
-	objectsName := make(map[string]struct{})
-	scan := func(bat *batch.Batch) error {
-		insDeleteTSVec := vector.MustFixedColWithTypeCheck[types.TS](
-			bat.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx])
-		insCreateTSVec := vector.MustFixedColWithTypeCheck[types.TS](
-			bat.Vecs[ckputil.TableObjectsAttr_CreateTS_Idx])
-		dbid := vector.MustFixedColNoTypeCheck[uint64](
-			bat.Vecs[ckputil.TableObjectsAttr_DB_Idx])
-		tableID := vector.MustFixedColNoTypeCheck[uint64](
-			bat.Vecs[ckputil.TableObjectsAttr_Table_Idx])
-		for i := 0; i < bat.RowCount(); i++ {
-			if insDeleteTSVec[i].IsEmpty() {
-				if _, dropped := tables.sm.GetTableDropAt(tableID[i]); !dropped {
-					continue
-				}
+	sizes := make(map[uint64]uint64)
+	add := func(ctx context.Context, object checkpointRow) error {
+		if object.deleteTS.IsEmpty() {
+			if _, dropped := tables.sm.GetTableDropAt(object.table); !dropped {
+				return nil
 			}
-			sp, pitr, err := tables.Get(ctx, dbid[i], tableID[i])
-			if err != nil {
-				return err
-			}
-			if len(sp) == 0 && (pitr == nil || pitr.IsEmpty()) {
-				continue
-			}
-			id, ok, err := tables.Account(ctx, dbid[i], tableID[i])
-			if err != nil {
-				return err
-			}
-			if !ok {
-				continue
-			}
-			accountId := uint64(id)
-
-			buf := bat.Vecs[ckputil.TableObjectsAttr_ID_Idx].GetRawBytesAt(i)
-			stats := (objectio.ObjectStats)(buf)
-			if !ObjectIsSnapshotRefers(
-				&stats,
-				pitr,
-				&insCreateTSVec[i],
-				&insDeleteTSVec[i],
-				sp) {
-				continue
-			}
-			// skip the same object
-			if _, ok = objectsName[stats.ObjectName().String()]; ok {
-				continue
-			}
-			key := [3]uint64{accountId, dbid[i], tableID[i]}
-			snapSize := usageData[key].SnapshotSize
-			snapSize += uint64(stats.Size())
-			usageData[key] = UsageData{
-				AccId:        accountId,
-				DbId:         dbid[i],
-				TblId:        tableID[i],
-				SnapshotSize: snapSize,
-			}
-
-			objectsName[stats.ObjectName().String()] = struct{}{}
 		}
+		snapshots, pitr, err := tables.Get(ctx, object.db, object.table)
+		if err != nil || !ObjectIsSnapshotRefers(&object.stats, pitr, &object.createTS, &object.deleteTS, snapshots) {
+			return err
+		}
+		account, ok, err := tables.Account(ctx, object.db, object.table)
+		if err != nil || !ok {
+			return err
+		}
+		sizes[uint64(account)] += uint64(object.stats.Size())
 		return nil
 	}
-	if err := scan(data); err != nil {
+	if _, _, err := visitObjects(ctx, []CheckpointLocation{compacted}, mp, fs, add); err != nil {
 		return err
 	}
-	iter := usage.cache.data.Iter()
-	update := make(map[[3]uint64]UsageData)
-	for iter.Next() {
-		val := iter.Item()
-		key := [3]uint64{val.AccId, val.DbId, val.TblId}
-		ud, ok := usageData[key]
-		if val.SnapshotSize == 0 && !ok {
-			continue
-		}
-		val.SnapshotSize = ud.SnapshotSize
-		update[key] = val
-		delete(usageData, key)
-	}
-	iter.Release()
-
-	for _, v := range update {
-		usage.cache.SetOrReplace(v)
-	}
-
-	// table has been dropped
-	for _, v := range usageData {
-		usage.cache.SetOrReplace(v)
-	}
-	memoryUsed = usage.MemoryUsed()
+	m.Lock()
+	defer m.Unlock()
+	m.snapshotSizes = sizes
+	v2.TaskStorageUsageCacheMemUsedGauge.Set(m.memoryUsedLocked())
 	return nil
-}
-
-func PairAccountVsDB(c *catalog.Catalog) map[uint64]uint64 {
-	pairs := make(map[uint64]uint64)
-
-	processor := new(catalog.LoopProcessor)
-	processor.DatabaseFn = func(entry *catalog.DBEntry) error {
-		pairs[entry.GetID()] = uint64(entry.GetTenantID())
-		return moerr.GetOkStopCurrRecur() // skip the tables
-	}
-
-	c.RecurLoop(processor)
-	return pairs
-}
-
-func CorrectUsageWrongPlacement(c *catalog.Catalog) (int, float64, error) {
-	memo := c.GetUsageMemo().(*TNUsageMemo)
-	if memo == nil {
-		return 0, 0, moerr.NewInternalErrorNoCtx("tn usage cache is nil")
-	}
-
-	var buf bytes.Buffer
-
-	pairs := PairAccountVsDB(c)
-
-	memo.EnterProcessing()
-	defer memo.LeaveProcessing()
-
-	usages := memo.cache.data.Items()
-
-	anyTransferred := int(0)
-	transferredSize := float64(0)
-	for idx := range usages {
-		if pairs[usages[idx].DbId] != usages[idx].AccId {
-			anyTransferred++
-			transferredSize += float64(usages[idx].Size)
-
-			memo.DeltaUpdate(usages[idx], true)
-			buf.WriteString(fmt.Sprintf("[td-tbl]%d_%d_%d_%d; ",
-				usages[idx].AccId, usages[idx].DbId, usages[idx].TblId, usages[idx].Size))
-			//memo.pendingTransfer.deletes = append(memo.pendingTransfer.deletes, usages[idx])
-
-			usages[idx].AccId = pairs[usages[idx].DbId]
-			memo.DeltaUpdate(usages[idx], false)
-			buf.WriteString(fmt.Sprintf("[ti-tbl]%d_%d_%d_%d; ",
-				usages[idx].AccId, usages[idx].DbId, usages[idx].TblId, usages[idx].Size))
-			//memo.pendingTransfer.inserts = append(memo.pendingTransfer.inserts, usages[idx])
-		}
-	}
-
-	transferredSize /= 1024 * 1024
-	logutil.Info("[storage usage] apply transfer: ",
-		zap.String(fmt.Sprintf("transferred %d tbl, %f mb", anyTransferred, transferredSize), buf.String()))
-
-	return anyTransferred, transferredSize, nil
 }

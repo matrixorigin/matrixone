@@ -539,16 +539,6 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		end := compacted.GetEnd()
 		c.updateCheckpointGCWaterMark(&end)
 
-		var ckpReader *logtail.CKPReader
-		if ckpReader, err = c.getCkpReader(ctx, compacted); err != nil {
-			logutil.Error(
-				"GC-REPLAY-COLLECT-ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Error(err),
-				zap.String("checkpoint", compacted.String()),
-			)
-			return
-		}
 		var snapshots *logtail.SnapshotInfo
 		snapshots, err = c.GetSnapshotsLocked()
 		if err != nil {
@@ -566,33 +556,12 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			err = moerr.NewInternalErrorNoCtxf("GC-REPLAY-GET-CHECKPOINT-DATA-ERROR %s", sarg)
 			return err
 		}
-		var ckpBatch *batch.Batch
-		if ckpBatch, err = ckpReader.GetCheckpointData(ctx); err != nil {
-			logutil.Error(
-				"GC-REPLAY-GET-CHECKPOINT-DATA_ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Duration("duration", time.Since(start)),
-				zap.String("checkpoint", compacted.String()),
-				zap.Error(err),
-			)
-			return
-		}
-		defer ckpBatch.Clean(engine.CheckpointAllocator)
-		if usageErr := logtail.FillUsageBatOfCompacted(
-			ctx,
-			c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo),
-			ckpBatch,
-			c.tableSnapshots(snapshots, pitrs),
-			0); usageErr != nil {
-			// Only the reported snapshot sizes are missing, until the next GC.
-			logutil.Warn("GC-Snapshot-Size-Failed", zap.String("task", c.TaskNameLocked()), zap.Error(usageErr))
-		}
+		c.updateSnapshotSizesLocked(ctx, compacted, c.tableSnapshots(snapshots, pitrs))
 		logutil.Info(
 			"GC-REPLAY-COLLECT-SNAPSHOT-SIZE",
 			zap.String("task", c.TaskNameLocked()),
 			zap.Duration("duration", time.Since(start)),
 			zap.String("checkpoint", compacted.String()),
-			zap.Int("count", ckpBatch.RowCount()),
 		)
 	}
 	return
@@ -930,7 +899,6 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	checkpointLowWaterMark *types.TS,
 	memoryBuffer *batch.FreeList,
 	tables *logtail.TableSnapshots,
-	gcFileCount int,
 ) (err error) {
 	mergeStart := time.Now()
 	defer func() {
@@ -963,13 +931,10 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		ckpMaxEnd         types.TS
 		toMergeCheckpoint []*checkpoint.CheckpointEntry
 		extraErrMsg       string
-		newCkpData        *batch.Batch
+		rows              int
 	)
 
 	defer func() {
-		if newCkpData != nil {
-			newCkpData.Clean(engine.CheckpointAllocator)
-		}
 		logger := logutil.Info
 		if err != nil {
 			logger = logutil.Error
@@ -1041,7 +1006,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	}
 	defer bf.Free()
 
-	if deleteFiles, tmpNewFiles, newCkp, newCkpData, err = MergeCheckpoint(
+	if deleteFiles, tmpNewFiles, newCkp, rows, err = MergeCheckpoint(
 		ctx,
 		c.TaskNameLocked(),
 		c.sid,
@@ -1059,15 +1024,6 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	// Record checkpoint merge metrics
 	v2.GCCheckpointMergedCounter.Add(float64(len(toMergeCheckpoint)))
 
-	if usageErr := logtail.FillUsageBatOfCompacted(
-		ctx,
-		c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo),
-		newCkpData,
-		tables,
-		gcFileCount); usageErr != nil {
-		// Only the reported snapshot sizes are old. They are updated next time.
-		logutil.Warn("GC-Snapshot-Size-Failed", zap.String("task", c.TaskNameLocked()), zap.Error(usageErr))
-	}
 	if newCkp == nil {
 		logutil.Warn("GC-PANIC-NEW-CHECKPOINT-EMPTY",
 			zap.String("task", c.TaskNameLocked()))
@@ -1075,9 +1031,8 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	}
 
 	// Record checkpoint row count metrics
-	if newCkpData != nil {
-		v2.GCCheckpointRowsMergedCounter.Add(float64(newCkpData.RowCount()))
-	}
+	v2.GCCheckpointRowsMergedCounter.Add(float64(rows))
+	c.updateSnapshotSizesLocked(ctx, newCkp, tables)
 	newFiles := tmpNewFiles
 	for _, stats := range c.GetScannedWindowLocked().files {
 		newFiles = append(newFiles, stats.ObjectName().String())
@@ -1169,6 +1124,18 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		}
 	}
 	return nil
+}
+
+// updateSnapshotSizesLocked updates the sizes that SHOW ACCOUNTS reports. If this
+// fails, the old ones are reported until the next GC.
+func (c *checkpointCleaner) updateSnapshotSizesLocked(
+	ctx context.Context, compacted *checkpoint.CheckpointEntry, tables *logtail.TableSnapshots,
+) {
+	location := logtail.CheckpointLocation{Version: compacted.GetVersion(), Location: compacted.GetLocation()}
+	memo := c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo)
+	if err := memo.UpdateSnapshotSizes(ctx, location, tables, c.mp, c.fs); err != nil {
+		logutil.Warn("GC-Snapshot-Size-Failed", zap.String("task", c.TaskNameLocked()), zap.Error(err))
+	}
 }
 
 func (c *checkpointCleaner) getCkpReader(
@@ -1375,7 +1342,7 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 		waterMark = scanMark
 	}
 	err = c.mergeCheckpointFilesLocked(
-		ctx, &waterMark, memoryBuffer, tables, len(filesToGC),
+		ctx, &waterMark, memoryBuffer, tables,
 	)
 	if err != nil {
 		extraErrMsg = fmt.Sprintf("mergeCheckpointFilesLocked %v failed", waterMark.ToString())

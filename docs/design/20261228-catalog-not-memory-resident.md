@@ -223,7 +223,7 @@ A dropped table stays open until a global checkpoint no longer contains it. The 
 | Catalog GC (`GCByTS`) | walks everything | visits open tables only |
 | Disk GC: does the table still exist? Which snapshots protect it? | maps of all tables, built for each run | looked up for the tables whose files are checked |
 | Merge scheduler | registers every table at startup | has state for open tables only, see below (4.4) |
-| Storage usage: account of each database | walks databases and tables | visits databases only |
+| Storage usage | walks databases and tables, and has an entry for each table with snapshot data | has one number for each account, see below (4.7) |
 | Replay: `PreReplayWal`, `postReplayWal`, `ReplayTableRows` | walk every object | done per table when it is opened (4.5) |
 | Inspection and debug commands | walk everything | keep walking, over open tables; a full walk reads the checkpoints |
 
@@ -285,6 +285,13 @@ A table that nobody opens is not checked for merges. That is right: its objects 
 - *Downgrade*: an older version takes a table that is not in the file as unprotected, and can delete files that a snapshot or PITR of a live table needs. So a downgrade past this phase is not safe for them.
 
 *If one run is still too big*: GC can handle a part of the tables in each run, split by table ID, and the next part in the next run. This bounds memory and time of a run. It frees space later, and each part needs its own scan position. It becomes a phase of its own if the full-scale run (5.3) shows the need.
+
+**State of the storage usage (item 4.7).** `SHOW ACCOUNTS` asks the TN for the size of the files that only snapshots and PITRs need. The size of live data comes from `mo_table_stats`.
+
+- The TN has one number for each account with such files. GC adds them up again each time it merges checkpoints, and at the start.
+- The merge of checkpoints in GC reads one block at a time. It had all rows in memory.
+- An object can have several rows, in different files. The visitor of the global checkpoint merge (4.2.1) brings them together, so no list of object names is needed.
+- If `mo_table_stats` has no size, the TN adds up the open tables of the account, as since 4.4. This is too small if tables are not open.
 
 **5. Unloading.** Every 5 s, a background job adds up the estimated memory of all open tables: 5 KB for each, and 1 KB for each object. If it exceeds the budget, the job selects clean tables that were not used since its last run, and unloads them down to 90% of the budget. A removed entry cannot be pinned again; who still has it opens the table again. Regular checkpoints make changed tables clean, so the job does not request one.
 

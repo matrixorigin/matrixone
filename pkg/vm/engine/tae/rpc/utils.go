@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/docker/go-units"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 
@@ -25,10 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"go.uber.org/zap"
-	"golang.org/x/exp/slices"
 )
 
 type mItem struct {
@@ -160,51 +159,45 @@ func logCNCommittedObjects(
 	)
 }
 
-func traverseCatalogForNewAccounts(c *catalog.Catalog, memo *logtail.TNUsageMemo, ids []uint64) {
-	if len(ids) == 0 {
-		return
+// sizesOfOpenTables returns the size of the data in the tables of these accounts that
+// are open. It is too small if others are not open. It is only used if mo_table_stats
+// does not know the size.
+func sizesOfOpenTables(c *catalog.Catalog, accounts []int64) map[uint64]uint64 {
+	sizes := make(map[uint64]uint64, len(accounts))
+	for _, id := range accounts {
+		sizes[uint64(id)] = 0
+	}
+	if len(sizes) == 0 {
+		return sizes
 	}
 	processor := new(catalog.LoopProcessor)
-	processor.DatabaseFn = func(entry *catalog.DBEntry) error {
-		if entry.HasDropCommitted() {
-			return nil
-		}
-
-		accId := entry.GetTenantID()
-		if !slices.Contains(ids, uint64(accId)) { //nolint:govet // inline: cannot inline generic call (type-param inference unsupported)
-			return nil
-		}
-
-		tblIt := entry.MakeTableIt(true)
-		for tblIt.Valid() {
-			insUsage := logtail.UsageData{
-				AccId: uint64(accId), DbId: entry.ID, TblId: tblIt.Get().GetPayload().ID,
-			}
-
-			tblEntry := tblIt.Get().GetPayload()
-			if tblEntry.HasDropCommitted() {
-				tblIt.Next()
-				continue
-			}
-
-			objIt := tblEntry.MakeTombstoneVisibleObjectIt(txnbase.MockTxnReaderWithNow())
-			for objIt.Next() {
-				objEntry := objIt.Item()
-				// PXU TODO
-				if !objEntry.IsAppendable() && !objEntry.HasDropCommitted() && objEntry.IsCommitted() {
-					insUsage.Size += uint64(objEntry.Size())
-				}
-			}
-			objIt.Release()
-
-			if insUsage.Size > 0 {
-				memo.UpdateNewAccCache(insUsage, false)
-			}
-
-			tblIt.Next()
+	processor.DatabaseFn = func(db *catalog.DBEntry) error {
+		if _, ok := sizes[uint64(db.GetTenantID())]; !ok || db.HasDropCommitted() {
+			return moerr.GetOkStopCurrRecur() // skip the tables
 		}
 		return nil
 	}
-
-	c.RecurLoop(processor)
+	processor.TableFn = func(table *catalog.TableEntry) error {
+		if table.HasDropCommitted() {
+			return moerr.GetOkStopCurrRecur()
+		}
+		account := uint64(table.GetDB().GetTenantID())
+		add := func(objects *catalog.VisibleCommittedObjectIt) {
+			defer objects.Release()
+			for objects.Next() {
+				// PXU TODO
+				if object := objects.Item(); !object.IsAppendable() && !object.HasDropCommitted() && object.IsCommitted() {
+					sizes[account] += uint64(object.Size())
+				}
+			}
+		}
+		now := txnbase.MockTxnReaderWithNow()
+		add(table.MakeDataVisibleObjectIt(now))
+		add(table.MakeTombstoneVisibleObjectIt(now))
+		return moerr.GetOkStopCurrRecur()
+	}
+	if err := c.RecurLoop(processor); err != nil {
+		logutil.Warn("[storage usage] cannot add up the open tables", zap.Error(err))
+	}
+	return sizes
 }

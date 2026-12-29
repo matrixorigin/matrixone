@@ -45,8 +45,7 @@ func MergeCheckpoint(
 	client checkpoint.Runner,
 	pool *mpool.MPool,
 	fs fileservice.FileService,
-) (deleteFiles, newFiles []string, checkpointEntry *checkpoint.CheckpointEntry, ckpData *batch.Batch, err error) {
-	ckpData = ckputil.NewObjectListBatch(pool)
+) (deleteFiles, newFiles []string, checkpointEntry *checkpoint.CheckpointEntry, rows int, err error) {
 	datas := make([]*logtail.CKPReader, 0)
 	deleteFiles = make([]string, 0)
 	for _, ckpEntry := range ckpEntries {
@@ -118,34 +117,17 @@ func MergeCheckpoint(
 
 	newFiles = make([]string, 0)
 
-	// merge objects referenced by sansphot and pitr
-	for _, data := range datas {
-		select {
-		case <-ctx.Done():
-			err = context.Cause(ctx)
-			return
-		default:
-		}
-		var objectBatch *batch.Batch
-		if objectBatch, err = data.GetCheckpointData(ctx); err != nil {
-			return
-		}
-		defer objectBatch.Clean(engine.CheckpointAllocator)
-		statsVec := objectBatch.Vecs[ckputil.TableObjectsAttr_ID_Idx]
-		bf.Test(statsVec,
-			func(exists bool, i int) {
-				if !exists {
-					return
-				}
-				appendValToBatchForObjectListBatch(objectBatch, ckpData, i, pool)
-			})
-	}
-
+	// merge objects referenced by snapshot and pitr, one block at a time
 	sinker := ckputil.NewDataSinker(pool, fs)
 	defer sinker.Close()
-	if err = sinker.Write(ctx, ckpData); err != nil {
-		return
+	for _, data := range datas {
+		var kept int
+		if kept, err = filterCheckpoint(ctx, data, bf, sinker, pool); err != nil {
+			return
+		}
+		rows += kept
 	}
+
 	ckpWriter := logtail.NewCheckpointDataWithSinker(sinker, pool)
 	var location objectio.Location
 	var files []string
@@ -200,6 +182,39 @@ func MergeCheckpoint(
 	checkpointEntry.SetVersion(logtail.CheckpointCurrentVersion)
 	newFiles = append(newFiles, name)
 	return
+}
+
+// filterCheckpoint writes the objects of a checkpoint that are in bf to the sinker,
+// and returns their number.
+func filterCheckpoint(
+	ctx context.Context, data *logtail.CKPReader, bf *bloomfilter.BloomFilter, sinker *ioutil.Sinker, pool *mpool.MPool,
+) (rows int, err error) {
+	block := ckputil.MakeDataScanTableIDBatch(pool)
+	defer block.Clean(pool)
+	kept := ckputil.NewObjectListBatch(pool)
+	defer kept.Clean(pool)
+	for {
+		if ctx.Err() != nil {
+			return rows, context.Cause(ctx)
+		}
+		block.CleanOnlyData()
+		if end, err := data.Read(ctx, block, pool); end || err != nil {
+			return rows, err
+		}
+		kept.CleanOnlyData()
+		bf.Test(block.Vecs[ckputil.TableObjectsAttr_ID_Idx], func(exists bool, i int) {
+			if exists {
+				appendValToBatchForObjectListBatch(block, kept, i, pool)
+			}
+		})
+		if kept.RowCount() == 0 {
+			continue
+		}
+		if err := sinker.Write(ctx, kept); err != nil {
+			return rows, err
+		}
+		rows += kept.RowCount()
+	}
 }
 
 func appendValToBatchForObjectListBatch(src, dst *batch.Batch, row int, mp *mpool.MPool) {

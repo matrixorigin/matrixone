@@ -295,7 +295,6 @@ func (replayer *WalReplayer) Schedule(
 		replayer,
 		mode,
 		func() {
-			replayer.db.usageMemo.EstablishFromCKPs()
 			replayer.db.Catalog.ReplayTableRows()
 			if onDone != nil {
 				onDone()
