@@ -1026,14 +1026,16 @@ func TestAlterCopyPreservesDeclaredTableCollation(t *testing.T) {
 	source.Createsql = ddl
 	mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
 	mock.ctxt.tables[source.Name] = source
-	p, err := runOneStmt(mock, t, "ALTER TABLE t ADD COLUMN n INT, ALGORITHM=COPY")
+	p, err := runOneStmt(mock, t, "ALTER TABLE t ADD COLUMN n VARCHAR(8), ALGORITHM=COPY")
 	require.NoError(t, err)
 	copySQL := p.GetDdl().GetAlterTable().CreateTmpTableSql
 	require.Contains(t, copySQL, "`c` varchar(8) CHARACTER SET utf8mb4 DEFAULT NULL")
 	rebuilt, err := buildTestCreateTableStmt(mock, copySQL)
 	require.NoError(t, err)
 	rebuilt.Createsql = copySQL
-	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_general_ci' else null end",
+	require.True(t, hasExplicitUTF8MB4Bin(&FindColumn(rebuilt.Cols, "c").Typ))
+	require.Equal(t, types.EnumCollationGeneralCI, FindColumn(rebuilt.Cols, "n").Typ.EnumEncoding)
+	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_bin' when 'n' then 'utf8mb4_general_ci' else null end",
 		showColumnCollationSQL(t.Context(), rebuilt))
 }
 
