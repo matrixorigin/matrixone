@@ -147,4 +147,11 @@ SELECT COUNT(*) AS insert_rows FROM json_modify_index WHERE j <> original_doc;
 SELECT id, j FROM json_modify_index ORDER BY id;
 UPDATE json_modify_index SET j = JSON_SET(original_doc, '$.a[last-2]', 7);
 SELECT id, j, JSON_INSERT(original_doc, '$.a[last-2]', 7) AS i FROM json_modify_index ORDER BY id;
+-- On a scalar, intermediate [0] resolves to the scalar and [1] has no match (#36451).
+SELECT JSON_SET('3', '$[0][1]', 7) AS s, JSON_INSERT('3', '$[0][1]', 7) AS i;
+SELECT JSON_SET('3', '$[1][1]', 7) AS s, JSON_INSERT('3', '$[1][1]', 7) AS i;
+INSERT INTO json_modify_index (id, j) VALUES (5, '3'), (6, '3');
+UPDATE json_modify_index SET j = JSON_SET(j, '$[0][1]', 7) WHERE id = 5;
+UPDATE json_modify_index SET j = JSON_INSERT(j, '$[0][1]', 7) WHERE id = 6;
+SELECT id, j FROM json_modify_index WHERE id IN (5, 6) ORDER BY id;
 DROP TABLE json_modify_index;
