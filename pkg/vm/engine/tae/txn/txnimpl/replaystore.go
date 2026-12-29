@@ -291,7 +291,7 @@ func recoverCheckpointAppendNames(bat *batch.BatchWithDeletes, attrs []string, s
 	seen := make(map[string]struct{}, n)
 	for i, col := range schema.ColDefs {
 		if _, duplicate := seen[attrs[i]]; duplicate || attrs[i] == "" || bat.Vecs[i] == nil ||
-			!objectio.HistoricalColumnTypeCompatible(*bat.Vecs[i].GetType(), col.Type) || (!col.PhyAddr && int(col.SeqNum) != i) {
+			!objectio.AppendColumnTypeCompatible(*bat.Vecs[i].GetType(), col.Type) || (!col.PhyAddr && int(col.SeqNum) != i) {
 			return nil, moerr.NewInternalErrorNoCtxf("invalid WAL column layout at position %d", i)
 		}
 		seen[attrs[i]] = struct{}{}
