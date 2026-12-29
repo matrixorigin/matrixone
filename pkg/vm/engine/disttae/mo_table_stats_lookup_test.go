@@ -76,11 +76,16 @@ func TestBuildTablePairsFromCachePreservesOrderAndMetadata(t *testing.T) {
 		{valid: true, acc: 1, db: 0, tbl: 201, dbName: "db2", tblName: "a", relKind: "r", pkSequence: 7, snapshot: snapshot, onlyUpdateTS: true},
 		{valid: true, acc: 1, db: 10, tbl: 101, dbName: "db1", tblName: "a", relKind: "r", pkSequence: 7, snapshot: snapshot, onlyUpdateTS: true},
 	}
-	require.Equal(t, want, buildTablePairsFromCache(eng, accs, dbs, ids, snapshot, true))
-	require.Nil(t, buildTablePairsFromCache(eng, nil, nil, nil, snapshot, false))
+	build := func(accs, dbs, ids []uint64, onlyUpdateTS bool) []tablePair {
+		pairs, err := buildTablePairsFromCache(t.Context(), eng, accs, dbs, ids, snapshot, onlyUpdateTS)
+		require.NoError(t, err)
+		return pairs
+	}
+	require.Equal(t, want, build(accs, dbs, ids, true))
+	require.Nil(t, build(nil, nil, nil, false))
 	for _, id := range []uint64{101, 102, 103, 999} {
 		t.Run("singleton-"+strconv.FormatUint(id, 10), func(t *testing.T) {
-			got := buildTablePairsFromCache(eng, []uint64{1}, []uint64{10}, []uint64{id}, snapshot, true)
+			got := build([]uint64{1}, []uint64{10}, []uint64{id}, true)
 			if id == 101 {
 				require.Equal(t, []tablePair{want[2]}, got)
 			} else {
@@ -88,7 +93,7 @@ func TestBuildTablePairsFromCachePreservesOrderAndMetadata(t *testing.T) {
 			}
 		})
 	}
-	require.Empty(t, buildTablePairsFromCache(eng, []uint64{1, 1, 1}, []uint64{10, 10, 10}, []uint64{102, 103, 999}, snapshot, false))
+	require.Empty(t, build([]uint64{1, 1, 1}, []uint64{10, 10, 10}, []uint64{102, 103, 999}, false))
 }
 
 func TestGetChangedTableListBatchLookupConsumer(t *testing.T) {
