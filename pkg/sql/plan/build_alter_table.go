@@ -1661,7 +1661,7 @@ func resolveAlterTableAlgorithm(
 			continue
 		case *tree.AlterOptionAdd:
 			_, primary := option.Def.(*tree.PrimaryKeyIndex)
-			requiresCopy = primary || addedIndexUsesRenamedColumn(option.Def, renamed)
+			requiresCopy = primary || addedIndexUsesRenamedColumn(option.Def, tableDef.GetPkey(), renamed)
 		case *tree.AlterOptionDrop:
 			switch option.Typ {
 			case tree.AlterTableDropColumn:
@@ -1765,7 +1765,7 @@ func resolveAlterTableAlgorithm(
 	return
 }
 
-func addedIndexUsesRenamedColumn(def tree.TableDef, renamed map[string]bool) bool {
+func addedIndexUsesRenamedColumn(def tree.TableDef, pk *PrimaryKeyDef, renamed map[string]bool) bool {
 	if len(renamed) == 0 {
 		return false
 	}
@@ -1782,6 +1782,13 @@ func addedIndexUsesRenamedColumn(def tree.TableDef, renamed map[string]bool) boo
 		}
 	case *tree.FullTextIndex:
 		parts = idx.KeyParts
+	default:
+		return false
+	}
+	// All three builders consume the physical row locator even when it is
+	// absent from the SQL. Regular indexes also store its alias in Parts.
+	if renamed[getTablePriKeyName(pk)] {
+		return true
 	}
 	return slices.ContainsFunc(parts, func(part *tree.KeyPart) bool {
 		return part.ColName != nil && renamed[part.ColName.ColName()]

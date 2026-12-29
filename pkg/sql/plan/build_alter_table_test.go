@@ -1033,6 +1033,42 @@ func TestAlterTableAlgorithmValidation(t *testing.T) {
 	})
 }
 
+func TestAlterAddedIndexLocator(t *testing.T) {
+	const ddl = "create table locator_t(k int, id int primary key, other_col int)"
+	const rename = "rename column id to new_id"
+	const add = "add index ix(k)"
+	for _, tc := range []struct {
+		name, clauses, locator string
+		algorithm              plan.AlterTable_AlgorithmType
+	}{
+		{"rename first", rename + ", " + add, "new_id", plan.AlterTable_COPY},
+		{"index first", add + ", " + rename, "new_id", plan.AlterTable_COPY},
+		{"explicit copy", rename + ", " + add + ", algorithm=copy", "new_id", plan.AlterTable_COPY},
+		{"unrelated rename", "rename column other_col to v, " + add, "id", plan.AlterTable_INPLACE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91507)
+			src.TableDef.Createsql = ddl
+			built, err := runOneStmt(mock, t, "alter table locator_t "+tc.clauses)
+			require.NoError(t, err)
+			alter := built.GetDdl().GetAlterTable()
+			var added *plan.AlterTableAddIndex
+			for _, action := range alter.Actions {
+				if added = action.GetAddIndex(); added != nil {
+					break
+				}
+			}
+			require.NotNil(t, added)
+			assert.Equal(t, tc.locator, added.OriginTablePrimaryKey)
+			indexes := added.GetIndexInfo().GetTableDef().GetIndexes()
+			require.Len(t, indexes, 1)
+			assert.Equal(t, []string{"k", catalog.CreateAlias(tc.locator)}, indexes[0].Parts)
+			require.Equal(t, tc.algorithm, alter.AlgorithmType)
+		})
+	}
+}
+
 func TestAlterPrimaryKeyImpactPersistsAcrossClauses(t *testing.T) {
 	for _, clause := range []string{
 		"modify column id bigint, add column extra int",

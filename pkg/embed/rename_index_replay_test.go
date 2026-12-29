@@ -89,6 +89,16 @@ func TestRenameIndexReplayWire(t *testing.T) {
 			require.NoError(t, e)
 		}()
 		s.exec(t, "use idx_replay")
+		t.Run("renamed primary key locator", func(t *testing.T) {
+			s.exec(t, "create table locator_t(k int, id int primary key)")
+			s.exec(t, "insert into locator_t values (7, 11)")
+			s.exec(t, "alter table locator_t rename column id to new_id, add index ix(k)")
+			indexes := s.indexes(t, "locator_t")
+			require.Len(t, indexes, 1)
+			require.Equal(t, []string{"k", catalog.CreateAlias("new_id")}, indexes[0].Parts)
+			s.exec(t, "insert into locator_t values (7, 12)")
+			require.Equal(t, "23", s.value(t, "select sum(new_id) from locator_t where k=7"))
+		})
 		t.Run("distinct keys", func(t *testing.T) {
 			s.exec(t, "create table siblings(id int primary key, a int, b int, unique key s(a))")
 			s.exec(t, "alter table siblings add index `ſ`(b)")
