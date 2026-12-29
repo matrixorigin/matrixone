@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -27,11 +28,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
@@ -284,4 +287,140 @@ func TestLoadTableByID(t *testing.T) {
 	moTables, err := sysDB.GetTableEntryByID(pkgcatalog.MO_TABLES_ID)
 	require.NoError(t, err)
 	require.ErrorContains(t, tables.ScanSysTableByKey(ctx, moTables, txn, "missing", []byte("key"), nil), "no column missing")
+}
+
+// Checkpoints and disk GC do not take a table that is not open for a dropped one.
+func TestCheckpointAndGCWithUnloadedTables(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, tables := newCleanTables(t, tae, 6)
+	dropped, unloaded := tables[0], tables[1:]
+
+	objects := make(map[uint64][]string)
+	for _, table := range tables {
+		_, objects[table.ID] = describeTable(t, table)
+	}
+	txn, database := tae.GetTestDB()
+	require.NoError(t, testutil.DropRelation2(ctx, txn, database, "t0"))
+	require.NoError(t, txn.Commit(ctx))
+
+	lookup := tae.Catalog.NewTableLookup()
+	get := func(id uint64) (*catalog.TableEntry, bool) {
+		entry, exists, err := lookup.Get(ctx, db, id)
+		require.NoError(t, err)
+		return entry, exists
+	}
+	_, exists := get(1 << 40)
+	require.False(t, exists)
+	require.False(t, tae.Catalog.HasUnloadedTables())
+
+	// No table is unloaded while someone needs all changed tables.
+	release := tae.Catalog.KeepTables()
+	done := make(chan bool)
+	go func() { done <- db.UnloadTable(unloaded[0]) }()
+	select {
+	case <-done:
+		t.Fatal("unloaded a table that must stay open")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	require.True(t, <-done)
+	for _, table := range unloaded[1:] {
+		require.True(t, db.UnloadTable(table))
+	}
+	require.True(t, tae.Catalog.HasUnloadedTables())
+	for _, table := range unloaded {
+		entry, exists := get(table.ID)
+		require.Nil(t, entry)
+		require.True(t, exists)
+	}
+	entry, exists := get(dropped.ID)
+	require.Same(t, dropped, entry)
+	require.True(t, exists)
+	_, exists = get(1 << 40)
+	require.False(t, exists)
+
+	// A global checkpoint after the catalog GC has the unloaded tables, and not
+	// the dropped one.
+	tae.ForceCheckpoint()
+	tae.Catalog.GCByTS(ctx, tae.BGCheckpointRunner.MaxCheckpoint().GetEnd())
+	_, exists = get(dropped.ID)
+	require.False(t, exists)
+	require.NoError(t, tae.ForceGlobalCheckpoint(ctx, tae.TxnMgr.Now(), time.Hour))
+	checkpoints := tae.BGCheckpointRunner.FinishedCheckpoints()
+	require.NotEmpty(t, checkpoints)
+	found := make(map[uint64]int)
+	for _, table := range tables {
+		require.NoError(t, logtail.VisitTableInCheckpoints(ctx, checkpoints[:1], table.ID, tae.Opts.Fs,
+			func(int8, objectio.ObjectStats, types.TS, types.TS) { found[table.ID]++ }))
+	}
+	require.Zero(t, found[dropped.ID])
+	for _, table := range unloaded {
+		require.NotZero(t, found[table.ID])
+	}
+	// A visit of the catalog would lose them.
+	_, err := logtail.GlobalCheckpointDataFactory(tae.TxnMgr.Now(), 0, tae.Opts.Fs)(tae.Catalog)
+	require.ErrorContains(t, err, "does not have all tables")
+
+	// The tables are the same after they are opened from that checkpoint.
+	for _, table := range unloaded {
+		opened, err := tae.Catalog.OpenTable(ctx, db, db.GetTenantID(), "", table.ID, types.TS{})
+		require.NoError(t, err)
+		_, got := describeTable(t, opened)
+		for _, object := range got {
+			require.Contains(t, objects[table.ID], object)
+		}
+		opened.Unpin()
+	}
+
+	// And after a restart.
+	tae.Restart(ctx)
+	for _, table := range unloaded {
+		tae.BindSchema(table.GetLastestSchema(false))
+		tae.CheckRowsByScan(25, true)
+	}
+}
+
+// A name of a table that is not open cannot be used again: the primary key of
+// mo_tables has the name.
+func TestCreateTableWithNameOfUnloadedTable(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, tables := newCleanTables(t, tae, 2)
+	require.True(t, db.UnloadTable(tables[0]))
+
+	create := func() error {
+		txn, database := tae.GetTestDB()
+		schema := catalog.MockSchemaAll(3, 1)
+		schema.Name = "t0"
+		_, err := testutil.CreateRelation2(ctx, txn, database, schema)
+		if err == nil {
+			err = txn.Commit(ctx)
+		}
+		if err != nil {
+			require.NoError(t, txn.Rollback(ctx))
+		}
+		return err
+	}
+	require.True(t, moerr.IsMoErrCode(create(), moerr.ErrDuplicateEntry))
+
+	rename := func() error {
+		tae.BindSchema(tables[1].GetLastestSchema(false))
+		txn, rel := tae.GetRelation()
+		old := rel.Schema(false).(*catalog.Schema)
+		err := rel.AlterTable(ctx, api.NewRenameTableReq(0, 0, "t1", "t0"))
+		require.NoError(t, err)
+		database, err := txn.GetDatabase(testutil.DefaultTestDB)
+		require.NoError(t, err)
+		if err = testutil.ReplaceRelationCatalogRows(ctx, txn, database, rel, old); err == nil {
+			err = txn.Commit(ctx)
+		}
+		if err != nil {
+			require.NoError(t, txn.Rollback(ctx))
+		}
+		return err
+	}
+	require.True(t, moerr.IsMoErrCode(rename(), moerr.ErrDuplicateEntry))
 }

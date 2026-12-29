@@ -326,6 +326,9 @@ func (db *DB) ForceCheckpointForBackup(
 		return
 	}
 
+	// The file below is made from the open tables. All tables that changed after
+	// this checkpoint must stay open, also if a later checkpoint has the changes.
+	defer db.Catalog.KeepTables()()
 	maxEntry := db.BGCheckpointRunner.MaxCheckpoint()
 	if maxEntry == nil {
 		err = moerr.NewInternalError(ctx, "force checkpoint completed without a finished checkpoint")

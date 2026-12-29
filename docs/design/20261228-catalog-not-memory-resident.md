@@ -30,7 +30,10 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.3.1 | Load one table from the system tables and the checkpoints; compare with the resident one in tests | #36640 | in review |
 | 4.3.2 | `OpenTable` and pins: requests and logtail subscriptions open their tables, transactions pin them | #36643 | in review |
 | 4.3.3 | Find a table by ID alone through the logical ID index, also in `mo_catalog` | #PR433 | in review |
-| 4.4 | Unload by cache replacement, with pins and a budget | | planned |
+| 4.4 | Unload by cache replacement | | |
+| 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #PR441 | in review |
+| 4.4.2 | Unload tables with a budget; the merge scheduler follows | | planned |
+| 4.4.3 | Unload databases | | planned |
 | 4.5 | Restart without loading tables | | planned |
 | 4.6 | `SnapshotMeta` and the storage usage cache keep no entry for each live table | | planned |
 | **5** | **Acceptance** | | |
@@ -191,13 +194,19 @@ The catalog tables themselves are always open, so a load never needs itself.
 
 **2. Where tables are opened.** `Handle.handleRequests` runs before the transaction enters the ordered commit queue. Each request opens its table there. The transaction takes its own pin when it first uses a table, and keeps it until the transaction manager forgets it. Read-only transactions do the same. Later code (`txnDB`, conflict checks, `PrepareCommit`, `ApplyCommit`) finds the entry in memory. A lookup that misses there is a bug and returns an error. A logtail subscription opens the table and keeps the pin until its response is sent.
 
-Flush and checkpoint work on dirty tables, which are always open. A merge starts from an open table, and its transaction has the pin. `CREATE TABLE` and renames must find an unloaded table with the same name, and `DROP DATABASE` and GC must handle tables that are not open; this comes with 4.4.
+Flush and checkpoint work on dirty tables, which are always open. A merge starts from an open table, and its transaction has the pin. `CREATE TABLE` and renames with the name of a table that is not open fail when they write to `mo_tables`, because its primary key has the name.
 
-**3. Clean and dirty.** The checkpoint already collects a tree of the tables that each transaction changed. A table gets the commit timestamp of its last change (`dirtyTS`). It is clean when
+Code that asks if a table still exists uses a `TableLookup` (4.4.1): the open entry, or else the IDs in `mo_tables`. It reads them once for each global checkpoint or GC run, and only if a table is not open. They are in a compressed bitmap, about 4 MB for 30M IDs without large gaps. If they cannot be read, the work fails and no file is deleted. A backup writes a file from the open tables, so nothing is unloaded meanwhile.
 
-- `dirtyTS` is not after the end of the last finished checkpoint,
-- all its appendable objects are flushed. The flush for a checkpoint commits after the end of that checkpoint, and it changes the object list too. So it counts as a change, and the table is clean after the next checkpoint, and
-- it has no uncommitted DDL.
+**3. Clean and dirty.** The logtail already has the tables that each transaction changed. To unload tables, the TN
+
+1. clears the *used* mark of the candidates. `Unpin` sets it,
+2. collects the tables that changed after the end of the last finished checkpoint, and
+3. unloads the candidates that are not among them, have no pin, and are still not marked.
+
+A transaction that commits a change has a pin until after its commit is in the logtail. So the change is seen in step 2, or the pin or the mark in step 3. No timestamp for each table is needed.
+
+The flush for a checkpoint commits after the end of that checkpoint, and it changes the object list too. So a table is clean after the next checkpoint.
 
 A dropped table stays open until a global checkpoint no longer contains it. The number of such tables depends on the number of recent drops, not on the number of tables.
 
@@ -218,9 +227,9 @@ A dropped table stays open until a global checkpoint no longer contains it. The 
 
 A run is opened only when the merge reaches its first key, which is in the statistics of the file (the zone map of the sort key), and closed after its last row. The zone map may have only a prefix of the key; a prefix is not larger than the key, so a run is never opened too late.
 
-The merge has a heap with the current key of each open run. It takes all rows of one object together; equal keys are ordered from the oldest checkpoint to the newest. It writes the object with its newest statistics, first the creation and then the deletion if there is one. It keeps the same rows as `GlobalCollector_V2`: it leaves out objects deleted before the version threshold, and all objects of tables and databases dropped before it. The second condition uses the set of dropped tables. The rows go through the same writer as today, so the file format, the order within files and the index of table ranges do not change.
+The merge has a heap with the current key of each open run. It takes all rows of one object together; equal keys are ordered from the oldest checkpoint to the newest. It writes the object with its newest statistics, first the creation and then the deletion if there is one. It keeps the same rows as `GlobalCollector_V2`: it leaves out objects deleted before the version threshold or before the last catalog GC, and all objects of tables and databases dropped before it. A table that is neither open nor in `mo_tables` was dropped. The rows go through the same writer as today, so the file format, the order within files and the index of table ranges do not change.
 
-The input must cover all time up to the new checkpoint: one global checkpoint, or the beginning of time, and all incremental ones after it without a gap. If there is a gap, an old checkpoint format, or keys out of order, the TN visits every table as before. When 4.4 unloads tables, that visit reads the missing ones from the checkpoints. An unreadable checkpoint is then an error, and the old checkpoints and the log are kept.
+The input must cover all time up to the new checkpoint: one global checkpoint, or the beginning of time, and all incremental ones after it without a gap. If there is a gap, an old checkpoint format, or keys out of order, the TN visits every table as before. That visit needs all tables open. So no table is unloaded while there is such a gap. After tables were unloaded, a failed merge is an error, and the old checkpoints and the log are kept.
 
 Memory of one global checkpoint:
 
@@ -229,7 +238,7 @@ Memory of one global checkpoint:
 | Input, open runs | one block (at most 8,192 rows, about 2 MB) for each run that is open at the same time, see below |
 | Input, list of runs | the statistics of each file, about 200 bytes. A file has about 16 MB of rows, so 10 GB of rows are 640 files, or 128 kB |
 | Output rows | the writer's buffer, which has a fixed size |
-| Dropped tables | recent drops only |
+| IDs in `mo_tables` | a compressed bitmap, only if a table is not open. About 4 MB for 30M IDs without large gaps |
 | Index of table ranges | **not constant**: one row of about 210 bytes for each combination of table, object type and output file |
 
 Runs are open at the same time only if their key ranges overlap:
