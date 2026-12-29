@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -32,6 +33,29 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
+
+func TestDoExplainStmtBuildsOrdinarySelect(t *testing.T) {
+	ses, prepared, _, execCtx := newPreparedExecuteEnv(t, 701)
+	defer prepared.Close()
+	ses.SetTenantInfo(&TenantInfo{Tenant: "fixture", TenantID: 47})
+	execCtx.reqCtx = defines.AttachAccountId(execCtx.reqCtx, 47)
+	execCtx.clientSQLRequest = true
+
+	stmt, err := mysql.ParseOne(execCtx.reqCtx, "explain select 42 as answer", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	execCtx.stmt = stmt
+
+	result := &MysqlResultSet{}
+	ses.SetMysqlResultSet(result)
+	require.NoError(t, doExplainStmt(execCtx.reqCtx, ses, stmt.(*tree.ExplainStmt)))
+	lines := make([]string, 0, len(result.Data))
+	for _, row := range result.Data {
+		require.Len(t, row, 1)
+		lines = append(lines, row[0].(string))
+	}
+	require.Contains(t, strings.Join(lines, "\n"), "Values Scan")
+}
 
 func TestPreparedExplainUsesBinaryParameterValues(t *testing.T) {
 	ses, prepareStmt, cw, execCtx := newPreparedExecuteEnvForSQL(t, 104, "explain select ?")
@@ -154,6 +178,52 @@ func TestSendPrepareResponseForExplainUsesExplainColumn(t *testing.T) {
 			expectedTitle := tc.expectedTitle(preparePlan.GetDcl().GetPrepare().GetPlan().GetQuery())
 			require.Equal(t, expectedTitle, resultColumn.name)
 			require.Equal(t, defines.MYSQL_TYPE_VAR_STRING, resultColumn.typ)
+		})
+	}
+}
+
+func TestPreparedExplainRechecksSubscriptionOnExecute(t *testing.T) {
+	for i, tc := range []struct {
+		name, sql    string
+		subscription bool
+		wantRebuild  bool
+	}{
+		{name: "logical subscription", sql: "explain select 1", subscription: true, wantRebuild: true},
+		{name: "analyze subscription", sql: "explain analyze select 1", subscription: true, wantRebuild: true},
+		{name: "physical subscription", sql: "explain phyplan analyze select 1", subscription: true, wantRebuild: true},
+		{name: "logical local", sql: "explain select 1"},
+		{name: "select subscription", sql: "select 1", subscription: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses, prepared, cw, execCtx := newPreparedExecuteEnvForSQL(t, uint32(700+i), tc.sql)
+			defer prepared.Close()
+
+			old := prepared.PreparePlan.GetDcl().GetPrepare()
+			if tc.subscription {
+				// Real subscription schemas are exercised in the BVT. This
+				// fixture isolates the EXECUTE refresh from schema changes.
+				old.Schemas = []*planPb.ObjectRef{{SchemaName: "src", ObjName: "v", SubscriptionName: "sub"}}
+			}
+			_, p, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+			require.NoError(t, err)
+			if tc.wantRebuild {
+				require.NotSame(t, old.Plan, p)
+				require.Empty(t, prepared.PreparePlan.GetDcl().GetPrepare().GetSchemas())
+			} else {
+				require.Same(t, old.Plan, p)
+			}
+		})
+	}
+}
+
+func TestPreparedExplainSubscriptionRefreshRequiresSelect(t *testing.T) {
+	for _, sql := range []string{"explain execute other", "explain update t set k = 1"} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			schemas := []*planPb.ObjectRef{{SubscriptionName: "sub"}}
+			require.False(t, preparedExplainNeedsSubscriptionRefresh(stmt, schemas))
 		})
 	}
 }

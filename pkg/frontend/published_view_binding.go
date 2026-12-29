@@ -175,7 +175,28 @@ func (tcc *TxnCompilerContext) buildPublishedViewSelect(stmt *tree.Select, prepa
 		return nil, false, publishedViewDenied(ctx)
 	}
 	var manifestChanged bool
-	bound, err := plan.BuildPublishedViewSelect(tcc, stmt, prepare, func(alias, name string, meta *pb.SubscriptionMeta, ref *pb.ObjectRef, def *pb.TableDef, bind func(plan.PublishedViewBindingMapping, plan.PublishedViewBindingAccess) error) error {
+	bound, err := plan.BuildPublishedViewSelect(tcc, stmt, prepare, tcc.publishedViewBindingEntry(ctx, ses, false, &manifestChanged))
+	return bound, manifestChanged, err
+}
+
+// PublishedViewExplainBinding admits the actual SELECT, including when the
+// statement owned by the frontend is PREPARE.
+func (tcc *TxnCompilerContext) PublishedViewExplainBinding(stmt *tree.Select) plan.PublishedViewBindingEntry {
+	if tcc.execCtx == nil || tcc.execCtx.proc == nil {
+		return nil
+	}
+	ses, ok := tcc.GetSession().(*Session)
+	if !ok {
+		return nil
+	}
+	if owner, _ := publishedViewSelectEntry(tcc.execCtx, ses, stmt); owner != tcc {
+		return nil
+	}
+	return tcc.publishedViewBindingEntry(tcc.GetContext(), ses, true, nil)
+}
+
+func (tcc *TxnCompilerContext) publishedViewBindingEntry(ctx context.Context, ses *Session, explain bool, manifestChanged *bool) plan.PublishedViewBindingEntry {
+	return func(alias, name string, meta *pb.SubscriptionMeta, ref *pb.ObjectRef, def *pb.TableDef, bind func(plan.PublishedViewBindingMapping, plan.PublishedViewBindingAccess) error) error {
 		if meta.Tables == "" || strings.EqualFold(meta.Tables, pubsub.TableAll) || !pubsub.InSubMetaTables(meta, name) {
 			return nil
 		}
@@ -193,12 +214,16 @@ func (tcc *TxnCompilerContext) buildPublishedViewSelect(stmt *tree.Select, prepa
 			return nil
 		}
 		changed, err := bindPublishedViewOnAuthorization(ctx, func(use func(*publishedViewAuth, *publishedViewAuthEdge) error) error {
-			return withPublishedViewAuthorization(ctx, ses, source, use)
+			return withPublishedViewAuthorization(ctx, ses, source, func(auth *publishedViewAuth, root *publishedViewAuthEdge) error {
+				auth.explain = explain
+				return use(auth, root)
+			})
 		}, bind)
-		manifestChanged = manifestChanged || changed
+		if manifestChanged != nil {
+			*manifestChanged = *manifestChanged || changed
+		}
 		return err
-	})
-	return bound, manifestChanged, err
+	}
 }
 
 func bindPublishedViewOnAuthorization(ctx context.Context, authorize func(func(*publishedViewAuth, *publishedViewAuthEdge) error) error, bind func(plan.PublishedViewBindingMapping, plan.PublishedViewBindingAccess) error) (bool, error) {

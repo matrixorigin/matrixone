@@ -306,6 +306,7 @@ func TestPublishedViewSourceStatementSnapshot(t *testing.T) {
 
 func TestPublishedViewBindingRequiresStatement(t *testing.T) {
 	var tcc TxnCompilerContext
+	require.Nil(t, tcc.PublishedViewExplainBinding(&tree.Select{}))
 	bound, _, err := tcc.buildPublishedViewSelect(nil, false)
 	require.ErrorContains(t, err, "do not have privilege")
 	require.Nil(t, bound)
@@ -323,6 +324,11 @@ type pvBindingCompiler struct {
 	local, localView *plan.TableDef
 	otherLocal       *plan.TableDef
 	missingIdentity  bool
+	explainBinding   plan2.PublishedViewBindingEntry
+}
+
+func (p *pvBindingCompiler) PublishedViewExplainBinding(*tree.Select) plan2.PublishedViewBindingEntry {
+	return p.explainBinding
 }
 
 func (p *pvBindingCompiler) ResolvePublishedViewRelation(db, name string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, bool, error) {
@@ -372,15 +378,38 @@ func (p *pvBindingCompiler) Resolve(db, name string, _ *plan.Snapshot) (*plan.Ob
 
 func TestPublishedViewBindingAuthorizationAdapter(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		allow bool
+		name, explainSQL string
+		tables           string
+		denyEntry        bool
+		missingOwner     bool
+		wantError        uint16
+		opens            []string
 	}{
-		{"authorized view", true},
-		{"entry role denied", false},
+		{name: "authorized select", opens: []string{"n", "t"}},
+		{name: "select entry role denied", denyEntry: true, wantError: moerr.ErrInternal},
+		{name: "explain", explainSQL: "explain select k from sub.v", wantError: moerr.ErrNotSupported},
+		{name: "analyze", explainSQL: "explain analyze select k from sub.v", wantError: moerr.ErrNotSupported},
+		{name: "physical", explainSQL: "explain phyplan select k from sub.v", wantError: moerr.ErrNotSupported},
+		{name: "physical analyze with local shadow", explainSQL: "explain phyplan analyze select k from sub.v", wantError: moerr.ErrNotSupported},
+		{name: "prepared", explainSQL: "prepare pv_expl from 'explain select k from sub.v'", wantError: moerr.ErrNotSupported},
+		{name: "explain entry role denied", explainSQL: "explain select k from sub.v", denyEntry: true, wantError: moerr.ErrInternal},
+		{name: "explain source role denied before private open", explainSQL: "explain select k from sub.v", tables: "v,n", missingOwner: true, wantError: moerr.ErrInternal, opens: []string{"n"}},
+		{name: "explain after named source view", explainSQL: "explain select k from sub.v", tables: "v,n", wantError: moerr.ErrNotSupported, opens: []string{"n"}},
+		{name: "public dependencies", explainSQL: "explain select k from sub.v", tables: "v,n,t", opens: []string{"n", "t"}},
+		{name: "wildcard publication", explainSQL: "explain select k from sub.v", tables: pubsub.TableAll},
+		{name: "ordinary missing table", explainSQL: "explain select k from src.missing", wantError: moerr.ErrNoSuchTable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := pvNewAuthCatalog(t)
-			c.allowEntry = tc.allow
+			c.allowEntry = !tc.denyEntry
+			c.missingOwner = tc.missingOwner
+			if tc.tables != "" {
+				c.tables = tc.tables
+			}
+			shadow := tc.name == "physical analyze with local shadow"
+			if shadow {
+				c.root.ViewSql.View = `{"Stmt":"create view v as select k from src.n","DefaultDatabase":"src"}`
+			}
 			for _, def := range []*plan.TableDef{c.root, c.nested, c.leaf} {
 				def.Cols = []*plan.ColDef{{Name: "k", Typ: plan.Type{Id: int32(types.T_int64)}}}
 			}
@@ -415,34 +444,86 @@ func TestPublishedViewBindingAuthorizationAdapter(t *testing.T) {
 			}}
 			comp := &pvBindingCompiler{
 				CompilerContext: plan2.NewMockOptimizer(false).CurrentContext(),
-				meta:            &plan.SubscriptionMeta{SubName: "sub", Name: "p", AccountId: int32(pvPublisher), DbName: "src", Tables: "v"},
+				meta:            &plan.SubscriptionMeta{SubName: "sub", Name: "p", AccountId: int32(pvPublisher), DbName: "src", Tables: c.tables},
 				ref:             &plan.ObjectRef{SchemaName: "src", SubscriptionName: "sub", ObjName: "v", Obj: 71, PubInfo: &plan.PubInfo{TenantId: int32(pvPublisher)}},
 				def:             c.root,
+				leaf:            c.leaf,
+				nested:          c.nested,
 			}
-			stmt, err := mysql.ParseOne(ctx, "select k from sub.v", 1)
+			if shadow || tc.wantError == moerr.ErrNoSuchTable {
+				comp.local = pvDefinition("n", "", 74, 174)
+				comp.local.DbId = 54
+				comp.local.Cols = c.nested.Cols
+			}
+			query := tc.explainSQL
+			if query == "" {
+				query = "select k from sub.v"
+			}
+			stmt, err := mysql.ParseOne(ctx, query, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			bound, err := plan2.BuildPublishedViewSelect(comp, stmt.(*tree.Select), false, func(alias, name string, _ *plan.SubscriptionMeta, ref *plan.ObjectRef, def *plan.TableDef, bind func(plan2.PublishedViewBindingMapping, plan2.PublishedViewBindingAccess) error) error {
-				require.Equal(t, []string{"sub.v"}, comp.lookups)
+			rootLookups := []string{"sub.v"}
+			if _, prepared := stmt.(*tree.PrepareString); prepared {
+				// PREPARE reads the visible columns to seed numeric type
+				// inference before resolving the view during binding.
+				rootLookups = append(rootLookups, "sub.v")
+			}
+			entry := func(alias, name string, meta *plan.SubscriptionMeta, ref *plan.ObjectRef, def *plan.TableDef, bind func(plan2.PublishedViewBindingMapping, plan2.PublishedViewBindingAccess) error) error {
+				if meta.Tables == pubsub.TableAll {
+					return nil
+				}
+				require.Equal(t, rootLookups, comp.lookups)
 				source, err := capturePublishedViewOnDataSnapshot(ctx, ses, nil, d, storage, &pvAuthExec{txn: d, query: c.query}, alias, name, ref, def)
 				if err != nil {
 					return err
 				}
-				return runPublishedViewAuthorization(ctx, ses, ab, a, source, func(auth *publishedViewAuth, root *publishedViewAuthEdge) error {
-					return bind(plan2.PublishedViewBindingMapping{Subscriber: source.mapping.subscriber, AliasID: source.mapping.aliasID, Publication: source.mapping.publication}, publishedViewBindingAccess(auth, root))
-				})
-			})
-			require.True(t, ab.closed)
-			if !tc.allow {
-				require.ErrorContains(t, err, "do not have privilege")
+				_, err = bindPublishedViewOnAuthorization(ctx, func(use func(*publishedViewAuth, *publishedViewAuthEdge) error) error {
+					return runPublishedViewAuthorization(ctx, ses, ab, a, source, func(auth *publishedViewAuth, root *publishedViewAuthEdge) error {
+						auth.explain = tc.explainSQL != ""
+						return use(auth, root)
+					})
+				}, bind)
+				return err
+			}
+			var bound *plan2.PublishedViewBindingPlan
+			var p *plan.Plan
+			if tc.explainSQL == "" {
+				bound, err = plan2.BuildPublishedViewSelect(comp, stmt.(*tree.Select), false, entry)
+			} else {
+				comp.explainBinding = entry
+				p, err = plan2.BuildPlan(comp, stmt, false)
+			}
+
+			require.Equal(t, tc.opens, opens)
+			if tc.wantError == moerr.ErrNoSuchTable {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "unexpected error: %v", err)
+				require.Nil(t, p)
+				require.Empty(t, ab.calls)
+				return
+			}
+			require.Equal(t, c.tables != pubsub.TableAll, ab.closed)
+			if tc.wantError != 0 {
+				require.True(t, moerr.IsMoErrCode(err, tc.wantError), "unexpected error: %v", err)
 				require.Nil(t, bound)
-				require.Empty(t, opens)
-				require.Equal(t, []string{"sub.v"}, comp.lookups)
+				require.Nil(t, p)
+				require.Equal(t, rootLookups, comp.lookups)
+				require.Equal(t, "rollback;", ab.calls[len(ab.calls)-1])
+				if tc.wantError == moerr.ErrNotSupported {
+					require.EqualError(t, err, "not supported: EXPLAIN for a published view with private dependencies")
+				} else {
+					require.ErrorContains(t, err, "do not have privilege")
+				}
+				if tc.name == "explain after named source view" {
+					require.Equal(t, 1, c.sourceViewChecks)
+				}
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, []string{"n", "t"}, opens)
-			require.Equal(t, []string{"sub.v"}, comp.lookups)
+			if tc.explainSQL != "" {
+				require.Equal(t, []string{"k"}, p.GetQuery().Headings)
+				return
+			}
+			require.Equal(t, rootLookups, comp.lookups)
 			require.Equal(t, []string{"k"}, bound.Plan.GetQuery().Headings)
 			require.Len(t, bound.Requirements, 3)
 			leaf := bound.Requirements[2]

@@ -84,9 +84,16 @@ func TestPublishedViewForegroundOrdinaryBinding(t *testing.T) {
 	defer stmt.Free()
 	ctx, _ := publishedViewSelectEntry(exec, ses, stmt)
 	require.Nil(t, ctx, "a named session without client request provenance is not admitted")
+	require.Nil(t, ses.GetTxnCompileCtx().PublishedViewExplainBinding(stmt.(*tree.Select)))
 	exec.clientSQLRequest = true
 	ctx, _ = publishedViewSelectEntry(exec, ses, stmt)
 	require.NotNil(t, ctx, "exercise the new foreground branch")
+	previousStmt := exec.stmt
+	exec.stmt = tree.NewPrepareStmt("pv_explain", tree.NewExplainStmt(stmt, "text"))
+	require.NotNil(t, ctx.PublishedViewExplainBinding(stmt.(*tree.Select)), "admit the inner SELECT when the current statement is PREPARE")
+	exec.stmt = previousStmt
+	locked := &tree.Select{HasLockingRead: true}
+	require.Nil(t, ctx.PublishedViewExplainBinding(locked), "do not admit a locking SELECT")
 	var first []*plan.Expr
 	for i := range 2 {
 		cw := &TxnComputationWrapper{ses: ses, proc: exec.proc, stmt: stmt, protocolVersion: -1}

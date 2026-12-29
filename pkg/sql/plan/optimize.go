@@ -55,7 +55,16 @@ func (opt *BaseOptimizer) CurrentContext() CompilerContext {
 }
 
 func (opt *BaseOptimizer) Optimize(stmt tree.Statement, isPrepareStmt bool) (*Query, error) {
-	pn, err := BuildPlan(opt.ctx, stmt, isPrepareStmt)
+	return opt.optimizePlan(BuildPlan(opt.ctx, stmt, isPrepareStmt))
+}
+
+// OptimizeExplainSelect runs the ordinary frontend EXPLAIN's optimizer.
+// Its caller authorizes the result before applying EXPLAIN wrapper checks.
+func (opt *BaseOptimizer) OptimizeExplainSelect(stmt *tree.Select, isPrepareStmt bool) (*Query, error) {
+	return opt.optimizePlan(buildExplainSelect(opt.ctx, stmt, isPrepareStmt))
+}
+
+func (opt *BaseOptimizer) optimizePlan(pn *Plan, err error) (*Query, error) {
 	if err != nil {
 		return nil, err
 	}

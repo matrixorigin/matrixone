@@ -277,6 +277,7 @@ type publishedViewAuth struct {
 	// the private path's role requirements only if a private edge is needed.
 	pending []*publishedViewAuthEdge
 	private bool
+	explain bool
 }
 
 // withPublishedViewAuthorization opens a separate, fixed read-only txn on A.
@@ -803,6 +804,9 @@ func (a *publishedViewAuth) resolveDependency(ctx context.Context, parent *publi
 			if err := a.authorizeSourceEdge(ctx, edge); err != nil {
 				return nil, nil, nil, false, err
 			}
+		}
+		if a.explain {
+			return nil, nil, nil, false, moerr.NewNotSupported(ctx, "EXPLAIN for a published view with private dependencies")
 		}
 		a.pending = nil
 		a.private = true

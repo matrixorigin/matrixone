@@ -941,7 +941,8 @@ func initExecuteStmtParamWithResolverInSession(
 
 	currentTempTableVersion := owner.GetTempTableVersion()
 	currentDDLVersion := owner.getDDLVersion()
-	change := prepareStmt.tempTableVersion != currentTempTableVersion ||
+	refreshExplain := preparedExplainNeedsSubscriptionRefresh(prepareStmt.PrepareStmt, preparePlan.GetSchemas())
+	change := refreshExplain || prepareStmt.tempTableVersion != currentTempTableVersion ||
 		prepareStmt.ddlVersion != currentDDLVersion
 	var preparedMetadataTS timestamp.Timestamp
 	if catalogCache != nil {
@@ -955,7 +956,7 @@ func initExecuteStmtParamWithResolverInSession(
 		change = true
 	}
 	for _, obj := range preparePlan.GetSchemas() {
-		if mustRebindPublishedView {
+		if mustRebindPublishedView || refreshExplain {
 			// A fresh bind checks the current authorization snapshot.
 			break
 		}
@@ -1384,6 +1385,24 @@ func preparedShowNeedsCatalogRefresh(stmt tree.Statement) bool {
 	}
 }
 
+// A prepared EXPLAIN may have a named subscription view as a dependency
+// without recording the publication membership used to bind its definition.
+// Check membership again even when the view's own catalog version is unchanged.
+func preparedExplainNeedsSubscriptionRefresh(stmt tree.Statement, schemas []*plan.ObjectRef) bool {
+	switch stmt.(type) {
+	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+		if _, ok := authorizationStatement(stmt).(*tree.Select); !ok {
+			return false
+		}
+		for _, schema := range schemas {
+			if schema.GetSubscriptionName() != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func preparedParamValues(proc *process.Process) ([]any, error) {
 	params := proc.GetPrepareParams()
 	if params == nil || params.Length() == 0 {
@@ -1694,7 +1713,7 @@ func buildPlanForCompileRetry(
 	}
 	// No permission verification is required when retry execute buildPlan.
 	retryPlan, err := buildPlanWithPrepareOptions(
-		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare)
+		ctx, ses, compilerContext, stmt, forcePrepare || prepared != nil, forcePrepare, nil)
 	if err != nil {
 		return nil, err
 	}
