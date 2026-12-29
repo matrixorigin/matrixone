@@ -346,3 +346,29 @@ func TestRemapPartitionColumnsPreservesCatalogPredicate(t *testing.T) {
 	_, err = RemapPartitionColumns(t.Context(), meta, map[int32]int32{2: 2})
 	require.ErrorContains(t, err, "missing partition routing column")
 }
+
+func TestHashGrowthPruneResultOwnership(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	proc := process.NewTopProcess(context.Background(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	defer proc.Free()
+	input := batch.NewWithSize(1)
+	defer input.Clean(mp)
+	input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	require.NoError(t, vector.AppendFixedList(input.Vecs[0], []int64{1, 2, 3}, nil, mp))
+	input.SetRowCount(3)
+	literal := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}})
+	metadata := partition.PartitionMetadata{Partitions: []partition.Partition{
+		{Position: 0, Expr: bindPartitionTestExpr(t, "<", partitionTestColumn(0), literal)},
+		{Position: 1, Expr: bindPartitionTestExpr(t, ">=", partitionTestColumn(0), literal)},
+	}}
+	before := mp.CurrNB()
+	result, err := Prune(proc, input, metadata, -1)
+	require.NoError(t, err)
+	require.Equal(t, 2, batchCount(result))
+	result.Close()
+	require.Equal(t, before, mp.CurrNB())
+	metadata.Partitions = metadata.Partitions[:1]
+	_, err = Prune(proc, input, metadata, -1)
+	require.Error(t, err)
+	require.Equal(t, before, mp.CurrNB(), "failed route released the partial result")
+}

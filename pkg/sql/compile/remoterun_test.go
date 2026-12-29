@@ -1188,6 +1188,35 @@ func TestExternalScanIcebergRuntimeRoundtrip(t *testing.T) {
 	require.Equal(t, "filter_digest:abcdef0123456789", restoredExternal.Es.IcebergDataTasks[0].ResidualFilterHash)
 }
 
+func TestHashGrowthPartitionMultiUpdateRoundtrip(t *testing.T) {
+	ctx := &scopeContext{id: 1, root: &scopeContext{}, parent: &scopeContext{}}
+	proc := testutil.NewProcess(t)
+	raw := multi_update.NewArgument()
+	raw.Action = multi_update.UpdateWriteS3
+	raw.MultiUpdateCtx = []*multi_update.MultiUpdateCtx{{
+		TableDef:   &plan.TableDef{TblId: 42},
+		InsertCols: []int{2, 0, 1, 4, 3}, DeleteCols: []int{5, 6},
+		PartitionCols: []int{2, 7, 8, 3},
+	}}
+	op := multi_update.NewPartitionMultiUpdate(raw)
+	defer op.Release()
+	_, instr, err := convertToPipelineInstruction(op, proc, ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, int32(vm.PartitionMultiUpdate), instr.Op)
+	data, err := instr.Marshal()
+	require.NoError(t, err)
+	var wire pipeline.Instruction
+	require.NoError(t, wire.Unmarshal(data))
+	restored, err := convertToVmOperator(&wire, ctx, nil)
+	require.NoError(t, err)
+	defer restored.Release()
+	require.IsType(t, (*multi_update.PartitionMultiUpdate)(nil), restored)
+	_, returned, err := convertToPipelineInstruction(restored, proc, ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, instr.MultiUpdate.UpdateCtxList, returned.MultiUpdate.UpdateCtxList)
+	require.Equal(t, instr.MultiUpdate.Action, returned.MultiUpdate.Action)
+}
+
 func Test_DMLOperatorSerializationRoundtrip(t *testing.T) {
 	ctx := &scopeContext{
 		id:     1,

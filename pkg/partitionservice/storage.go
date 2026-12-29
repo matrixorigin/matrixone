@@ -16,8 +16,10 @@ package partitionservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 
@@ -28,17 +30,18 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"go.uber.org/zap"
 )
 
 const (
@@ -66,8 +69,17 @@ func NewStorage(
 	return &storage{exec: exec, eng: eng, decodePartitionExpr: decodePartitionExpr}
 }
 
-// LikeParentIDKey identifies the parent of a physical table created by ADD PARTITION.
+// LikeParentIDKey identifies the parent of a physical table created by partition DDL.
 type LikeParentIDKey struct{}
+
+// RedefinePartitionKey identifies the private CREATE LIKE used to resize a
+// partitioned table. The planner checks source identity before applying Options.
+type RedefinePartitionKey struct{}
+
+type RedefinePartition struct {
+	TableID uint64
+	Options *tree.PartitionOption
+}
 
 // IndexTableID resolves the same physical index component in a partition.
 // Partitions created by older versions may have the initial table's indexes.
@@ -342,6 +354,10 @@ func (s *storage) Create(
 	// SQL, which declares CHAR / VARCHAR but not which of them the parent
 	// stores as RuneX: store every column as the parent does.
 	ctx = withParentColumnStorage(ctx, def)
+	_, resizing := ctx.Value(RedefinePartitionKey{}).(*RedefinePartition)
+	if resizing {
+		ctx = context.WithValue(ctx, LikeParentIDKey{}, def.TblId)
+	}
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
@@ -354,9 +370,15 @@ func (s *storage) Create(
 			}
 
 			for _, p := range metadata.Partitions {
+				var sql string
+				if resizing {
+					sql = "create table " + sqlquote.Ident(p.PartitionTableName) + " like " + sqlquote.Ident(def.Name)
+				} else {
+					sql = getPartitionTableCreateSQL(stmt, p)
+				}
 				err := s.createPartitionTable(
 					def,
-					getPartitionTableCreateSQL(stmt, p),
+					sql,
 					metadata,
 					p,
 					txn,
@@ -397,99 +419,226 @@ func (s *storage) Redefine(
 		ctx = withParentColumnStorage(ctx, current)
 	}
 
+	ctx = context.WithValue(ctx, RedefinePartitionKey{}, &RedefinePartition{TableID: tableID, Options: options})
 	return s.exec.ExecTxn(
 		ctx,
-		func(txn executor.TxnExecutor) error {
+		func(txn executor.TxnExecutor) (retErr error) {
 			_, _, source, err := s.eng.GetRelationById(ctx, txn.Txn(), tableID)
 			if err != nil {
 				return err
 			}
 			def := source.GetTableDef(ctx)
+			if def == nil || def.TblId != tableID {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
 			replacement := executor.StatementOption{}.WithReplacementTable(source.GetTableIdentity())
-			v, err := parsers.ParseOne(
-				ctx,
-				dialect.MYSQL,
-				def.Createsql,
-				1,
-			)
+			offsets, err := s.prepareRedefineAutoIncrement(ctx, def, txn)
 			if err != nil {
 				return err
-			}
-			defer v.Free()
-			stmt, ok := v.(*tree.CreateTable)
-			if !ok {
-				return moerr.NewInternalError(ctx, "expected CREATE TABLE for partition redefinition")
 			}
 			tmp := uuid.NewString()
-			oldOptions := stmt.PartitionOption
-			stmt.PartitionOption = options
-			table := stmt.Table
-			stmt.Table = *tree.NewTableName(
-				tree.Identifier(tmp),
-				table.ObjectNamePrefix,
-				table.AtTsExpr,
-			)
-			sql := tree.StringWithOpts(
-				stmt,
-				dialect.MYSQL,
-				tree.WithQuoteIdentifier(),
-				tree.WithSingleQuoteString(),
-			)
-			stmt.PartitionOption = oldOptions
-
-			// 1. create a temporary table. The staged definition carries the
-			// parent's CHECK names and replaces the parent below, so it is an
-			// owned recreate, not an unrelated sibling.
+			tmpIdent := sqlquote.Ident(tmp)
+			sourceIdent := sqlquote.Ident(def.Name)
+			// CREATE LIKE reconstructs the current catalog definition, including
+			// checks, index visibility and bound column expressions. The private
+			// context changes only its partition option and retains CHECK names.
 			txn.Use(def.DbName)
 			rs, err := txn.Exec(
-				sql,
-				replacement.WithTrustedCheckConstraintNames(),
+				"create table "+tmpIdent+" like "+sourceIdent,
+				replacement.WithTrustedCheckConstraintNames().WithKeepRelKind(def.TableType),
 			)
 			if err != nil {
 				return err
 			}
 			rs.Close()
 
-			// 2. select data into new temporary table
-			sql = fmt.Sprintf("insert into `%s` select * from `%s`",
-				tmp,
-				def.Name,
-			)
-			rs, err = txn.Exec(
-				sql,
-				executor.StatementOption{},
-			)
+			// Generated values belong to the destination expression, and hidden
+			// identifiers belong to its physical storage. Copy only user inputs.
+			columns := make([]string, 0, len(def.Cols))
+			for _, col := range def.Cols {
+				if !col.Hidden && col.GeneratedCol == nil {
+					columns = append(columns, sqlquote.Ident(col.Name))
+				}
+			}
+			if len(columns) == 0 {
+				return moerr.NewInternalError(ctx, "no writable partition columns for redefinition")
+			}
+			columnList := strings.Join(columns, ", ")
+			sql := fmt.Sprintf("insert into %s (%s) select %s from %s", tmpIdent, columnList, columnList, sourceIdent)
+			rs, err = txn.Exec(sql, executor.StatementOption{})
 			if err != nil {
 				return err
 			}
 			rs.Close()
 
-			// 3. drop old table
-			sql = fmt.Sprintf("drop table `%s`", def.Name)
-			rs, err = txn.Exec(
-				sql,
-				replacement,
-			)
+			if len(offsets) != 0 {
+				newID, err := s.applyRedefineAutoIncrement(ctx, def, tmp, offsets, txn)
+				if newID != 0 {
+					defer func() {
+						if retErr == nil && ctx.Err() != nil {
+							retErr = ctx.Err()
+						}
+						if retErr != nil {
+							svc := incrservice.GetAutoIncrementService(s.eng.GetService())
+							cleanupErr := svc.DiscardOffsetReset(context.WithoutCancel(ctx), newID, txn.Txn())
+							if cleanupErr != nil {
+								if _, ok := retErr.(*moerr.Error); ok {
+									logutil.Error("partition redefinition discard AUTO_INCREMENT reset", zap.Error(cleanupErr))
+								} else {
+									retErr = errors.Join(retErr, cleanupErr)
+								}
+							}
+						}
+					}()
+				}
+				if err != nil {
+					return err
+				}
+			}
+
+			rs, err = txn.Exec("drop table "+sourceIdent, replacement)
 			if err != nil {
 				return err
 			}
 			rs.Close()
 
-			// 4. rename tmp to old table name
-			sql = fmt.Sprintf("rename table `%s` to `%s`", tmp, def.Name)
-			rs, err = txn.Exec(
-				sql,
-				executor.StatementOption{},
-			)
+			rs, err = txn.Exec("rename table "+tmpIdent+" to "+sourceIdent, executor.StatementOption{})
 			if err != nil {
 				return err
 			}
 			rs.Close()
-
 			return nil
 		},
 		opts,
 	)
+}
+
+// Resolve allocator high-water marks before creating the replacement. The
+// source is locked by the ALTER compiler; the observation must also include
+// committed reservations made outside the transaction's original snapshot.
+func (s *storage) prepareRedefineAutoIncrement(ctx context.Context, def *plan.TableDef, txn executor.TxnExecutor) (map[string]uint64, error) {
+	cols := incrservice.GetUserAutoColumnFromDef(def)
+	if len(cols) == 0 {
+		return nil, nil
+	}
+	svc := incrservice.GetAutoIncrementService(s.eng.GetService())
+	if svc == nil || txn.Txn() == nil {
+		return nil, moerr.NewInternalError(ctx, "missing partition AUTO_INCREMENT service or transaction")
+	}
+	offsets := make(map[string]uint64, len(cols))
+	for _, col := range cols {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		offset, authoritative, err := incrservice.PartitionResizeOffset(ctx, svc, def.TblId, def.GetAutoIncrEpoch(), def.AutoIdCache, col.ColIndex, txn.Txn())
+		if err != nil {
+			return nil, err
+		}
+		sql := fmt.Sprintf(
+			"select case when max(%[1]s) > 0 then cast(max(%[1]s) as unsigned) else cast(0 as unsigned) end from %[2]s",
+			sqlquote.Ident(col.ColName), sqlquote.QualifiedIdent(def.DbName, def.Name),
+		)
+		result, err := txn.Exec(sql, executor.StatementOption{}.WithDisableLog())
+		if err != nil {
+			return nil, err
+		}
+		var sourceMax uint64
+		result.ReadRows(func(rows int, vectors []*vector.Vector) bool {
+			if rows > 0 && len(vectors) > 0 && !vectors[0].IsNull(0) {
+				sourceMax = executor.GetFixedRows[uint64](vectors[0])[0]
+			}
+			return false
+		})
+		result.Close()
+		typ := types.MustTypeFromPlan(def.Cols[col.ColIndex].Typ)
+		limit := partitionAutoIncrementMax(typ)
+		if !authoritative && offset >= limit && sourceMax < limit {
+			return nil, moerr.NewNotSupportedf(ctx,
+				"cannot redefine partitions for table %q: unresolved AUTO_INCREMENT reservation on column %q would exhaust %s",
+				def.Name, col.ColName, typ.String())
+		}
+		offset = max(def.AutoIncrOffset, sourceMax, min(offset, limit))
+		if err := incrservice.ValidateAutoColumnOffset(ctx, typ, offset); err != nil {
+			return nil, err
+		}
+		offsets[col.ColName] = offset
+	}
+	return offsets, nil
+}
+
+func partitionAutoIncrementMax(typ types.Type) uint64 {
+	switch typ.Oid {
+	case types.T_uint8:
+		return math.MaxUint8
+	case types.T_uint16:
+		return math.MaxUint16
+	case types.T_uint32:
+		if typ.IsMediumInt() {
+			return 1<<24 - 1
+		}
+		return math.MaxUint32
+	case types.T_int8:
+		return math.MaxInt8
+	case types.T_int16:
+		return math.MaxInt16
+	case types.T_int32:
+		if typ.IsMediumInt() {
+			return 1<<23 - 1
+		}
+		return math.MaxInt32
+	case types.T_int64:
+		return math.MaxInt64
+	default:
+		return math.MaxUint64
+	}
+}
+
+// Install the retained allocator state and matching epoch on the new physical
+// table before exposing it under the source name. The caller discards private
+// reset state on statement failure, including a failed final rename.
+func (s *storage) applyRedefineAutoIncrement(ctx context.Context, def *plan.TableDef, tmpName string, offsets map[string]uint64, txn executor.TxnExecutor) (uint64, error) {
+	db, err := s.eng.Database(ctx, def.DbName, txn.Txn())
+	if err != nil {
+		return 0, err
+	}
+	relation, err := db.Relation(ctx, tmpName, nil)
+	if err != nil {
+		return 0, err
+	}
+	tmpDef := relation.GetTableDef(ctx)
+	if tmpDef == nil {
+		return 0, moerr.NewInternalError(ctx, "missing partition replacement definition")
+	}
+	cols := incrservice.GetUserAutoColumnFromDef(tmpDef)
+	if len(cols) != len(offsets) {
+		return 0, moerr.NewInternalError(ctx, "partition replacement AUTO_INCREMENT columns changed")
+	}
+	for _, col := range cols {
+		if _, ok := offsets[col.ColName]; !ok {
+			return 0, moerr.NewInternalError(ctx, "partition replacement AUTO_INCREMENT column changed")
+		}
+	}
+	newID := relation.GetTableID(ctx)
+	svc := incrservice.GetAutoIncrementService(s.eng.GetService())
+	reqs := make([]*api.AlterTableReq, 0, len(cols))
+	for _, col := range cols {
+		if err := ctx.Err(); err != nil {
+			return newID, err
+		}
+		offset := offsets[col.ColName]
+		typ := types.MustTypeFromPlan(tmpDef.Cols[col.ColIndex].Typ)
+		if err := incrservice.ValidateAutoColumnOffset(ctx, typ, offset); err != nil {
+			return newID, err
+		}
+		if err := svc.SetOffset(incrservice.WithAutoIDCachePolicy(ctx, newID, tmpDef.AutoIdCache), newID, col.ColIndex, col.ColName, offset, txn.Txn()); err != nil {
+			return newID, err
+		}
+		reqs = append(reqs, api.NewUpdateAutoIncrementReq(relation.GetDBID(ctx), newID, offset, 0))
+	}
+	if err := ctx.Err(); err != nil {
+		return newID, err
+	}
+	return newID, relation.AlterTable(ctx, nil, reqs)
 }
 
 func (s *storage) Rename(
@@ -1089,12 +1238,7 @@ func getPartitionTableCreateSQL(
 		table.ObjectNamePrefix,
 		table.AtTsExpr,
 	)
-	return tree.StringWithOpts(
-		stmt,
-		dialect.MYSQL,
-		tree.WithQuoteIdentifier(),
-		tree.WithSingleQuoteString(),
-	)
+	return stmt.ReplaySQL()
 }
 
 func getInsertMetadataSQL(

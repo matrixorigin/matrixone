@@ -19987,25 +19987,6 @@ func (builder *QueryBuilder) isHistoricalSnapshot(snapshot *Snapshot) bool {
 	return snapshot.TS.Less(txnOp.Txn().SnapshotTS)
 }
 
-// getPartitionColNameFromExpr tries to extract the first column name from a partition expression
-// like "hash(col)". It recursively searches function arguments until it finds a column reference.
-func getPartitionColNameFromExpr(expr *plan.Expr) string {
-	switch e := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for i := range e.F.Args {
-			switch col := e.F.Args[i].Expr.(type) {
-			case *plan.Expr_Col:
-				return col.Col.Name
-			case *plan.Expr_F:
-				if name := getPartitionColNameFromExpr(e.F.Args[i]); name != "" {
-					return name
-				}
-			}
-		}
-	}
-	return ""
-}
-
 // collectLockTargets traverses the plan tree rooted at nodeID and collects
 // LockTarget entries for all TABLE_SCAN nodes found. This supports SELECT ... FOR UPDATE
 // with JOIN tables by locking rows from every table involved in the query.
@@ -20060,13 +20041,11 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 					RefreshTsIdxInBat:  -1,
 				}
 
-				if tableDef.Partition != nil && len(tableDef.Partition.PartitionDefs) > 0 {
-					if colName := getPartitionColNameFromExpr(tableDef.Partition.PartitionDefs[0].Def); colName != "" {
-						if pos, ok := tableDef.Name2ColIndex[colName]; ok {
-							lockTarget.HasPartitionCol = true
-							lockTarget.PartitionColIdxInBat = pos
-						}
-					}
+				// A lock target carries a single projected slot. For compound keys,
+				// refresh checks all physical partitions instead.
+				if cols := PartitionRoutingColumns(tableDef); len(cols) == 1 {
+					lockTarget.HasPartitionCol = true
+					lockTarget.PartitionColIdxInBat = cols[0]
 				}
 
 				if mode == lockpb.LockMode_Exclusive {

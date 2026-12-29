@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
 func init() {
@@ -963,6 +964,18 @@ type CreateTable struct {
 
 func NewCreateTable() *CreateTable {
 	return reuse.Alloc[CreateTable](nil)
+}
+
+// ReplaySQL renders the canonical stored CREATE, preserving CLUSTER BY after
+// the partition clause (or after the definitions for a physical child).
+func (node *CreateTable) ReplaySQL() string {
+	ctx := NewFmtCtx(dialect.MYSQL, WithQuoteIdentifier(), WithSingleQuoteString())
+	node.Format(ctx)
+	if node.ClusterByOption != nil {
+		ctx.WriteByte(' ')
+		node.ClusterByOption.Format(ctx)
+	}
+	return ctx.String()
 }
 
 func (node *CreateTable) Format(ctx *FmtCtx) {
@@ -4386,6 +4399,17 @@ func NewSubPartition(n Identifier, o []TableOption) *SubPartition {
 
 type ClusterByOption struct {
 	ColumnList []*UnresolvedName
+}
+
+func (node *ClusterByOption) Format(ctx *FmtCtx) {
+	ctx.WriteString("cluster by (")
+	for i, col := range node.ColumnList {
+		if i > 0 {
+			ctx.WriteString(", ")
+		}
+		col.Format(ctx)
+	}
+	ctx.WriteByte(')')
 }
 
 func NewClusterByOption(c []*UnresolvedName) *ClusterByOption {

@@ -3233,25 +3233,61 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 			c.proc.GetTxnOperator(),
 		)
 	case plan.AlterPartitionType_RedefinePartitionTables:
-		stmt, _ := parsers.ParseOne(
+		txnOp := c.proc.GetTxnOperator()
+		if !c.disableLock && txnOp.Txn().IsPessimistic() {
+			if err := c.lockPartitionRedefinition(qry); err != nil {
+				if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
+					// Replan against the partition count and identity after a concurrent DDL.
+					return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+				}
+				return err
+			}
+		}
+		stmt, err := parsers.ParseOne(
 			c.proc.Ctx,
 			dialect.MYSQL,
 			qry.RawSQL,
 			c.getLower(),
 		)
-		newOptions := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
+		if err != nil {
+			return err
+		}
+		defer stmt.Free()
+		alter, ok := stmt.(*tree.AlterTable)
+		if !ok {
+			return moerr.NewInternalError(c.proc.Ctx, "invalid partition redefinition statement")
+		}
+		clause, ok := alter.PartitionOption.(*tree.AlterPartitionRedefinePartitionClause)
+		if !ok || clause.PartitionOption == nil {
+			return moerr.NewInternalError(c.proc.Ctx, "missing partition redefinition option")
+		}
 
 		if err := ps.Redefine(
 			c.proc.Ctx,
 			qry.TableDef.TblId,
-			newOptions,
-			c.proc.GetTxnOperator(),
+			clause.PartitionOption,
+			txnOp,
 		); err != nil {
 			return err
 		}
 		return c.rebindReplacedPitr(qry.Database, qry.TableDef.Name, qry.TableDef.TblId, plan2.SnapshotTableID(qry.TableDef))
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
+}
+
+// lockPartitionRedefinition uses the ALTER COPY lock order before rebuilding the table.
+func (c *Compile) lockPartitionRedefinition(qry *plan.AlterTable) error {
+	if err := lockMoDatabase(c, qry.Database, lock.LockMode_Shared); err != nil {
+		return err
+	}
+	if err := lockMoTable(c, qry.Database, qry.TableDef.Name, lock.LockMode_Exclusive); err != nil {
+		return err
+	}
+	_, _, source, err := c.e.GetRelationById(c.proc.Ctx, c.proc.GetTxnOperator(), qry.TableDef.TblId)
+	if err != nil {
+		return err
+	}
+	return lockTable(c.proc.Ctx, c.e, c.proc, source, qry.Database, true)
 }
 
 func (c *Compile) alterPartitionTables(

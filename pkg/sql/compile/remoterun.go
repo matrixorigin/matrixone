@@ -657,6 +657,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 		ParallelId:  opBase.ParallelID,
 		MaxParallel: opBase.MaxParallel,
 	}
+	if partitioned, ok := op.(*multi_update.PartitionMultiUpdate); ok {
+		op = partitioned.GetMultiUpdate()
+	}
 	switch t := op.(type) {
 	case *insert.Insert:
 		in.Insert = &pipeline.Insert{
@@ -1862,9 +1865,12 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 			arg.TableFunction.IndexMaintenance = maintenance
 		}
 		op = arg
-	case vm.MultiUpdate:
-		arg := multi_update.NewArgument()
+	case vm.MultiUpdate, vm.PartitionMultiUpdate:
 		t := opr.GetMultiUpdate()
+		if t == nil || vm.OpType(opr.Op) == vm.PartitionMultiUpdate && len(t.UpdateCtxList) == 0 {
+			return nil, moerr.NewInternalErrorNoCtx("missing partition update payload")
+		}
+		arg := multi_update.NewArgument()
 		arg.SetAffectedRows(t.AffectedRows)
 		arg.Action = multi_update.UpdateAction(t.Action)
 		arg.IsRemote = true //only remote CN use this function to rebuild MultiUpdate
@@ -1873,6 +1879,10 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 
 		arg.MultiUpdateCtx = make([]*multi_update.MultiUpdateCtx, len(t.UpdateCtxList))
 		for i, muCtx := range t.UpdateCtxList {
+			if muCtx == nil || muCtx.TableDef == nil {
+				arg.Release()
+				return nil, moerr.NewInternalErrorNoCtx("missing update target")
+			}
 			if muCtx.CountDeleteAffectRows {
 				arg.CountDeleteAffectRows = true
 			}
@@ -1921,6 +1931,9 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		}
 
 		op = arg
+		if vm.OpType(opr.Op) == vm.PartitionMultiUpdate {
+			op = multi_update.NewPartitionMultiUpdate(arg)
+		}
 
 	case vm.PostDml:
 		t := opr.GetPostDml()

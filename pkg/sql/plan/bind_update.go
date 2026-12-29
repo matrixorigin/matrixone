@@ -548,7 +548,6 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			return 0, err
 		}
 		colOffsets[i] = int32(len(selectList))
-		useColInPartExpr := make(map[string]bool)
 
 		// append  table.* to project list
 		for _, col := range tableDef.Cols {
@@ -633,12 +632,6 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 				// SET generated_col = DEFAULT is allowed and is not a write.
 				delete(dmlCtx.updateCol2Expr[i], colName)
 				continue
-			}
-
-			if !dmlCtx.updatePartCol[i] {
-				if _, ok := useColInPartExpr[colName]; ok {
-					dmlCtx.updatePartCol[i] = true
-				}
 			}
 
 			for _, colDef := range tableDef.Cols {
@@ -1544,6 +1537,20 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			}
 		}
 		aliasIdxNeedConstraintCheck[i] = append([]bool(nil), idxNeedUpdate[i]...)
+		// A partition move relocates regular index rows even if their key is
+		// unchanged. Keep unique value checks tied to actual key changes.
+		for _, ordinal := range PartitionRoutingColumns(tableDef) {
+			if _, changed := newColName2Idx[alias+"."+tableDef.Cols[ordinal].Name]; changed {
+				dmlCtx.updatePartCol[i] = true
+				break
+			}
+		}
+		if dmlCtx.updatePartCol[i] && len(tableDef.Indexes) > 0 {
+			updatePkOrUk = true
+			for j := range idxNeedUpdate[i] {
+				idxNeedUpdate[i][j] = true
+			}
+		}
 	}
 	coalesceRepeatedPhysicalTargetRegularIndexes(dmlCtx, idxNeedUpdate)
 	if !deferRepeatedPhysicalTargetMerge {

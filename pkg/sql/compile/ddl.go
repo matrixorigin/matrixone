@@ -2735,18 +2735,24 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 
 	ps := c.proc.GetPartitionService()
 	if ps.Enabled() && features.IsPartitioned(qry.TableDef.FeatureFlag) {
-		// cannot has err.
-		stmt, _ := parsers.ParseOne(
+		stmt, err := parsers.ParseOne(
 			c.proc.Ctx,
 			dialect.MYSQL,
 			qry.RawSQL,
 			c.getLower(),
 		)
-
+		if err != nil {
+			return err
+		}
+		defer stmt.Free()
+		create, ok := stmt.(*tree.CreateTable)
+		if !ok {
+			return moerr.NewInternalError(c.proc.Ctx, "invalid partition CREATE statement")
+		}
 		err = ps.Create(
 			c.proc.Ctx,
 			qry.TableDef.TblId,
-			stmt.(*tree.CreateTable),
+			create,
 			c.proc.GetTxnOperator(),
 		)
 		if err != nil {

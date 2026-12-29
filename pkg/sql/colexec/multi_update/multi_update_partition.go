@@ -74,6 +74,12 @@ func NewPartitionMultiUpdate(
 	}
 }
 
+// GetMultiUpdate exposes the existing wire payload while preserving the
+// partition wrapper's operator type.
+func (op *PartitionMultiUpdate) GetMultiUpdate() *MultiUpdate {
+	return op.raw
+}
+
 func NewPartitionMultiUpdateFrom(
 	from *PartitionMultiUpdate,
 ) vm.Operator {
@@ -135,22 +141,19 @@ func (op *PartitionMultiUpdate) Prepare(
 			return err
 		}
 		cols := target.contexts[0].PartitionCols
-		switch {
-		case len(cols) == 0:
+		if len(cols) == 0 {
 			target.routes = []partitionRoute{{target.meta, -1}}
-		case len(cols) <= 2:
-			for _, col := range cols {
-				target.routes = append(target.routes, partitionRoute{target.meta, int32(col)})
-			}
-		default:
+		} else {
 			keys := planner.PartitionRoutingColumns(r.GetTableDef(proc.Ctx))
-			if len(cols) != 2*len(keys) {
-				return moerr.NewInternalError(proc.Ctx, "invalid composite partition update layout")
+			if len(keys) == 0 || len(cols) != len(keys) && len(cols) != 2*len(keys) {
+				return moerr.NewInternalError(proc.Ctx, "invalid partition update layout")
 			}
-			old, final := cols[:len(keys)], cols[len(keys):]
+			// DELETE carries one complete key image, UPDATE can carry two. The
+			// planner packs slots in schema order independent of batch layout.
+			old := cols[:len(keys)]
 			layouts := [][]int{old}
-			if !slices.Equal(old, final) {
-				layouts = append(layouts, final)
+			if len(cols) > len(keys) && !slices.Equal(old, cols[len(keys):]) {
+				layouts = append(layouts, cols[len(keys):])
 			}
 			for _, layout := range layouts {
 				positions := make(map[int32]int32, len(keys))
