@@ -441,6 +441,8 @@ func (db *DB) Close() error {
 			// TODO: error handling
 			db.ReplayCtl.Stop()
 		}
+		// First, because others can wait for a load, and a load uses the others.
+		db.Catalog.StopLoading()
 		db.MergeScheduler.Stop()
 		db.CronJobs.Reset()
 		db.BGFlusher.Stop()
