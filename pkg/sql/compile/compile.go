@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -3842,19 +3843,65 @@ func (c *Compile) generateSeriesParallel(proc *process.Process, node *plan.Node,
 		return true, 0, nil, nil
 	}
 
-	temp := (end - start + 1) / int64(parallelSize)
-	for i := 0; i < parallelSize; i++ {
-		tempEnd := start + temp - 1
-		if i == parallelSize-1 {
-			tempEnd = end
-		}
+	offset, ok := generateSeriesOffsets(start, end, step, parallelSize)
+	if !ok {
+		return false, 0, nil, nil
+	}
+	return true, step, offset, nil
+}
 
-		arr := [2]int64{start, tempEnd}
-		offset = append(offset, arr)
-		start = tempEnd + 1
+// Partition by sequence index so every worker starts on the same progression.
+// Unsigned distances also cover ranges that cross the signed integer boundary.
+func generateSeriesOffsets(start, end, step int64, parallelSize int) ([][2]int64, bool) {
+	if parallelSize <= 0 || step == 0 ||
+		(step > 0 && start > end) || (step < 0 && start < end) {
+		return nil, false
 	}
 
-	return true, step, offset, nil
+	var distance, stepMagnitude uint64
+	if step > 0 {
+		distance = uint64(end) - uint64(start)
+		stepMagnitude = uint64(step)
+	} else {
+		distance = uint64(start) - uint64(end)
+		stepMagnitude = uint64(-(step + 1)) + 1
+	}
+	lastIndex := distance / stepMagnitude
+	if lastIndex == math.MaxUint64 {
+		// Keep the only cardinality that cannot fit in uint64 on the serial path.
+		return nil, false
+	}
+	count := lastIndex + 1
+	shardCount := uint64(parallelSize)
+	if count < shardCount {
+		return nil, false
+	}
+
+	baseSize := count / shardCount
+	extra := count % shardCount
+	offsets := make([][2]int64, 0, parallelSize)
+	var firstIndex uint64
+	for shard := uint64(0); shard < shardCount; shard++ {
+		size := baseSize
+		if shard < extra {
+			size++
+		}
+		lastIndex := firstIndex + size - 1
+		offsets = append(offsets, [2]int64{
+			generateSeriesValueAt(start, step, stepMagnitude, firstIndex),
+			generateSeriesValueAt(start, step, stepMagnitude, lastIndex),
+		})
+		firstIndex = lastIndex + 1
+	}
+	return offsets, true
+}
+
+func generateSeriesValueAt(start, step int64, stepMagnitude, index uint64) int64 {
+	delta := index * stepMagnitude
+	if step > 0 {
+		return int64(uint64(start) + delta)
+	}
+	return int64(uint64(start) - delta)
 }
 
 func (c *Compile) compileSingleTableFunction(node *plan.Node) ([]*Scope, error) {
@@ -3872,39 +3919,38 @@ func (c *Compile) compileSingleTableFunction(node *plan.Node) ([]*Scope, error) 
 	return ss, nil
 }
 
-func (c *Compile) compileGenerateSeriesParallel(node *plan.Node, ss []*Scope, parallelSize int, canOpt bool, offset [][2]int64, step int64) ([]*Scope, error) {
-	currentFirstFlag := c.anal.isFirst
-	startOffset := 0
-	for i := 0; i < len(c.cnList); i++ {
-		ds := newScope(Merge)
-		currMcpu := min(c.cnList[i].Mcpu, parallelSize)
-		op := constructTableFunction(node, c.pn.GetQuery())
-		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-
-		if currMcpu > 1 {
-			ds.Magic = Remote
-		}
-
-		op.CanOpt = canOpt
-		op.GenerateSeriesCtrNumState(offset[0][0], offset[len(offset)-1][1], step, offset[0][0])
-		op.OffsetTotal = append(op.OffsetTotal, offset[startOffset:startOffset+currMcpu]...)
-
-		ds.NodeInfo = getEngineNode(c)
-		ds.DataSource = &Source{isConst: true, node: node}
-
-		ds.NodeInfo = engine.Node{Addr: c.addr, Mcpu: currMcpu}
-		ds.Proc = c.proc.NewNoContextChildProc(0)
-		parallelSize -= currMcpu
-		ds.IsTbFunc = true
-		ss = append(ss, ds)
-
-		ds.setRootOperator(op)
-		if parallelSize == 0 {
+func (c *Compile) compileGenerateSeriesParallel(node *plan.Node, ss []*Scope, offsets [][2]int64, step int64) []*Scope {
+	for _, cn := range c.cnList {
+		if len(offsets) == 0 {
 			break
 		}
+		width := min(cn.Mcpu, len(offsets))
+		if width <= 0 {
+			continue
+		}
+		part := offsets[:width:width]
+		offsets = offsets[width:]
+
+		op := constructTableFunction(node, c.pn.GetQuery())
+		op.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
+		op.CanOpt = true
+		op.OffsetTotal = part
+		// A single-worker scope executes this operator without duplicating it.
+		op.GenerateSeriesCtrNumState(part[0][0], part[width-1][1], step, part[0][0])
+
+		ds := newScope(Merge)
+		if width > 1 {
+			ds.Magic = Remote
+		}
+		ds.DataSource = &Source{isConst: true, node: node}
+		ds.NodeInfo = engine.Node{Addr: c.addr, Mcpu: width}
+		ds.Proc = c.proc.NewNoContextChildProc(0)
+		ds.IsTbFunc = true
+		ds.setRootOperator(op)
+		ss = append(ss, ds)
 	}
 	c.anal.isFirst = false
-	return ss, nil
+	return ss
 }
 
 func shouldDispatchIvfSearchMultiCN(
@@ -4012,7 +4058,7 @@ func (c *Compile) compileTableFunction(node *plan.Node, ss []*Scope) ([]*Scope, 
 			if parallelSize == 1 || !canOpt {
 				return c.compileSingleTableFunction(node)
 			}
-			return c.compileGenerateSeriesParallel(node, ss, parallelSize, canOpt, offset, step)
+			return c.compileGenerateSeriesParallel(node, ss, offset, step), nil
 		case ivfflatplan.IVFFLATSearchFuncName:
 			return c.compileIvfSearchParallel(node)
 		default:
