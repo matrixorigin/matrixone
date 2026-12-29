@@ -1770,18 +1770,14 @@ func addedIndexUsesRenamedColumn(def tree.TableDef, pk *PrimaryKeyDef, renamed m
 		return false
 	}
 	var parts []*tree.KeyPart
+	var options *tree.IndexOption
 	switch idx := def.(type) {
 	case *tree.UniqueIndex:
 		parts = idx.KeyParts
 	case *tree.Index:
-		parts = idx.KeyParts
-		for _, name := range getVectorIndexIncludeColumnNames(idx) {
-			if renamed[name] {
-				return true
-			}
-		}
+		parts, options = idx.KeyParts, idx.IndexOption
 	case *tree.FullTextIndex:
-		parts = idx.KeyParts
+		parts, options = idx.KeyParts, idx.IndexOption
 	default:
 		return false
 	}
@@ -1789,6 +1785,15 @@ func addedIndexUsesRenamedColumn(def tree.TableDef, pk *PrimaryKeyDef, renamed m
 	// absent from the SQL. Regular indexes also store its alias in Parts.
 	if renamed[getTablePriKeyName(pk)] {
 		return true
+	}
+	// INCLUDE names are bound against the same column map as key parts,
+	// regardless of which index syntax supplies the options.
+	if options != nil {
+		for _, col := range options.IncludeColumns {
+			if renamed[col.ColName()] {
+				return true
+			}
+		}
 	}
 	return slices.ContainsFunc(parts, func(part *tree.KeyPart) bool {
 		return part.ColName != nil && renamed[part.ColName.ColName()]

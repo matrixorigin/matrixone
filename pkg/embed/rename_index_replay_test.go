@@ -89,6 +89,15 @@ func TestRenameIndexReplayWire(t *testing.T) {
 			require.NoError(t, e)
 		}()
 		s.exec(t, "use idx_replay")
+		t.Run("renamed fulltext include", func(t *testing.T) {
+			s.exec(t, "set experimental_fulltext2_index=1")
+			defer s.exec(t, "set experimental_fulltext2_index=0")
+			s.exec(t, "create table inc_t(id bigint primary key, body varchar(8), tag int) collate utf8mb4_bin")
+			s.exec(t, "alter table inc_t modify body varchar(16), rename column tag to label, add fulltext2 ft(body) include(label)")
+			var name, ddl string
+			require.NoError(t, conn.QueryRowContext(ctx, "show create table inc_t").Scan(&name, &ddl))
+			require.Contains(t, ddl, "FULLTEXT2 `ft`(`body`) INCLUDE (`label`)")
+		})
 		t.Run("renamed primary key locator", func(t *testing.T) {
 			s.exec(t, "create table locator_t(k int, id int primary key)")
 			s.exec(t, "insert into locator_t values (7, 11)")

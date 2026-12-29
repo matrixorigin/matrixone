@@ -1033,6 +1033,60 @@ func TestAlterTableAlgorithmValidation(t *testing.T) {
 	})
 }
 
+func addedIndexForTest(t *testing.T, alter *plan.AlterTable) *plan.AlterTableAddIndex {
+	t.Helper()
+	for _, action := range alter.Actions {
+		if added := action.GetAddIndex(); added != nil {
+			return added
+		}
+	}
+	t.Fatal("missing ADD INDEX action")
+	return nil
+}
+
+func TestAlterAddedIndexIncludeRename(t *testing.T) {
+	const ddl = "create table inc_t(id bigint primary key, body varchar(8), v vecf32(3), tag int, priority int, other_col int) collate utf8mb4_bin"
+	const prefix = "alter table inc_t modify body varchar(16), "
+	const rename = "rename column tag to label"
+	const fulltext = "add fulltext2 ft(body) include(priority, label)"
+	const vector = "add index ix using ivfflat(v) lists=1 op_type 'vector_l2_ops' include(priority, label)"
+	build := func(t *testing.T, clauses string) (*Plan, error) {
+		t.Helper()
+		mock := NewMockOptimizer(true)
+		defaults := mock.ctxt
+		mock.ctxt.ResolveVariableFunc = (&fulltext2SessionVarCompilerContext{&defaults}).ResolveVariable
+		src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91508)
+		src.TableDef.Createsql = ddl
+		return runOneStmt(mock, t, prefix+clauses)
+	}
+	for _, tc := range []struct {
+		name, clauses, included string
+		algorithm               plan.AlterTable_AlgorithmType
+	}{
+		{"fulltext", rename + ", " + fulltext, "label", plan.AlterTable_COPY},
+		{"index first", fulltext + ", " + rename, "label", plan.AlterTable_COPY},
+		{"explicit copy", rename + ", " + fulltext + ", algorithm=copy", "label", plan.AlterTable_COPY},
+		{"vector", rename + ", " + vector, "label", plan.AlterTable_COPY},
+		{"unrelated", "rename column other_col to note, add fulltext2 ft(body) include(priority, tag)", "tag", plan.AlterTable_INPLACE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			built, err := build(t, tc.clauses)
+			require.NoError(t, err)
+			alter := built.GetDdl().GetAlterTable()
+			require.Equal(t, tc.algorithm, alter.AlgorithmType)
+			indexes := addedIndexForTest(t, alter).GetIndexInfo().GetTableDef().GetIndexes()
+			require.NotEmpty(t, indexes)
+			for _, idx := range indexes {
+				require.Equal(t, []string{"priority", tc.included}, idx.IncludedColumns)
+			}
+		})
+	}
+	t.Run("obsolete name", func(t *testing.T) {
+		_, err := build(t, rename+", add fulltext2 ft(body) include(tag)")
+		require.ErrorContains(t, err, "INCLUDE column 'tag' is not exist")
+	})
+}
+
 func TestAlterAddedIndexLocator(t *testing.T) {
 	const ddl = "create table locator_t(k int, id int primary key, other_col int)"
 	const rename = "rename column id to new_id"
@@ -1053,13 +1107,7 @@ func TestAlterAddedIndexLocator(t *testing.T) {
 			built, err := runOneStmt(mock, t, "alter table locator_t "+tc.clauses)
 			require.NoError(t, err)
 			alter := built.GetDdl().GetAlterTable()
-			var added *plan.AlterTableAddIndex
-			for _, action := range alter.Actions {
-				if added = action.GetAddIndex(); added != nil {
-					break
-				}
-			}
-			require.NotNil(t, added)
+			added := addedIndexForTest(t, alter)
 			assert.Equal(t, tc.locator, added.OriginTablePrimaryKey)
 			indexes := added.GetIndexInfo().GetTableDef().GetIndexes()
 			require.Len(t, indexes, 1)
