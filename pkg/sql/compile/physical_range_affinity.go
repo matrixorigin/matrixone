@@ -18,7 +18,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/physical"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
@@ -45,35 +44,25 @@ type joinRangeKey struct {
 	Build     scanRangeAffinity
 }
 
-// Inspect both the chosen equality and alternatives. The finalized plan and
-// actual child scopes avoid attributing the transient first-pass Hybrid flag
-// to an input that was ultimately compiled as broadcast.
+// All equality inputs have been checked and oriented on the private node.
+// String keys can keep their original partition function; only integer
+// domains can prove locality or supply a replacement range key.
 func joinRangeKeys(q *plan.Query, join, left, right *plan.Node, probe, build []*Scope, workers engine.Nodes) []joinRangeKey {
-	if q == nil || join == nil || join.GetStats().GetHashmapStats() == nil || len(workers) < 2 {
-		return nil
-	}
-	var keys []joinRangeKey
+	keys := make([]joinRangeKey, 0, len(join.OnList))
 	for i, cond := range join.OnList {
-		f := cond.GetF()
-		if f == nil || f.Func == nil || !plan2.IsEqualFunc(f.Func.Obj) || len(f.Args) != 2 {
+		args := cond.GetF().Args
+		a, b := args[0], args[1]
+		if a.Typ.Id != b.Typ.Id {
 			continue
 		}
-		a, b := f.Args[0], f.Args[1]
-		if a == nil || b == nil || a.GetCol() == nil || b.GetCol() == nil || a.Typ.Id != b.Typ.Id || !types.T(a.Typ.Id).IsInteger() {
+		if !types.T(a.Typ.Id).IsInteger() {
+			if int32(i) == join.Stats.HashmapStats.ShuffleColIdx && isStringShuffleKeyType(a.Typ.Id) {
+				keys = append(keys, joinRangeKey{Condition: i, Type: a.Typ.Id})
+			}
 			continue
-		}
-		if a.GetCol().RelPos == 1 && b.GetCol().RelPos == 0 {
-			a, b = b, a
-		}
-		if a.GetCol().RelPos != 0 || b.GetCol().RelPos != 1 {
-			continue
-		}
-		ndv := physical.Quantity{}
-		if finiteEstimate(cond.Ndv) {
-			ndv = physical.Known(cond.Ndv)
 		}
 		keys = append(keys, joinRangeKey{
-			Condition: i, Type: a.Typ.Id, NDV: ndv,
+			Condition: i, Type: a.Typ.Id, NDV: physical.Known(cond.Ndv),
 			Probe: scanAffinity(q, left, a.GetCol().ColPos, a.Typ.Id, probe, workers),
 			Build: scanAffinity(q, right, b.GetCol().ColPos, b.Typ.Id, build, workers),
 		})
@@ -135,19 +124,8 @@ func scanAffinity(q *plan.Query, node *plan.Node, slot, typ int32, scopes []*Sco
 	if scan == nil {
 		return result
 	}
-	// The actual output scopes must retain the same range scan and owner
-	// mapping. Do not infer it from logical placement or a set of addresses.
-	// In particular an intervening gather produces a different DataSource.
-	seen := make([]bool, len(workers))
-	for _, s := range scopes {
-		if s == nil || s.IsEnd || s.DataSource == nil || s.DataSource.node != scan || s.NodeInfo.CNCNT != int32(len(workers)) {
-			return result
-		}
-		idx := s.NodeInfo.CNIDX
-		if idx < 0 || int(idx) >= len(workers) || seen[idx] || !sameExecutionNode(workers[idx], s.NodeInfo) || workers[idx].Id == "" {
-			return result
-		}
-		seen[idx] = true
+	if !scanOwnersMatch(scan, scopes, workers) {
+		return result
 	}
 	h := scan.Stats.HashmapStats
 	result = scanRangeAffinity{Known: true, ScanNode: scan.NodeId, Type: typ, Min: h.ShuffleColMin, Max: h.ShuffleColMax, Nulls: h.Nullcnt}
@@ -156,4 +134,35 @@ func scanAffinity(q *plan.Query, node *plan.Node, slot, typ int32, scopes []*Sco
 	}
 	result.SignedCuts, result.UnsignedCuts = routing.RangeBoundaries(types.T(typ), scan.Stats, len(workers))
 	return result
+}
+
+// Hashing an object identifier assigns the object independently of the
+// join key. An unknown source (including a merged stream) is not a hash.
+func objectHashInput(scopes []*Scope, workers engine.Nodes) bool {
+	if len(scopes) == 0 || scopes[0] == nil || scopes[0].DataSource == nil {
+		return false
+	}
+	scan := scopes[0].DataSource.node
+	h := scan.GetStats().GetHashmapStats()
+	return scan != nil && scan.NodeType == plan.Node_TABLE_SCAN && h != nil && h.Shuffle &&
+		h.ShuffleType == plan.ShuffleType_Hash && scanOwnersMatch(scan, scopes, workers)
+}
+
+// Verify the scan's actual owner mapping, not just a set of addresses.
+func scanOwnersMatch(scan *plan.Node, scopes []*Scope, workers engine.Nodes) bool {
+	if len(scopes) != len(workers) {
+		return false
+	}
+	seen := make([]bool, len(workers))
+	for _, s := range scopes {
+		if s == nil || s.IsEnd || s.DataSource == nil || s.DataSource.node != scan || s.NodeInfo.CNCNT != int32(len(workers)) {
+			return false
+		}
+		idx := s.NodeInfo.CNIDX
+		if idx < 0 || int(idx) >= len(workers) || seen[idx] || !sameExecutionNode(workers[idx], s.NodeInfo) || workers[idx].Id == "" {
+			return false
+		}
+		seen[idx] = true
+	}
+	return true
 }

@@ -21,12 +21,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPreferBuildDelivery(t *testing.T) {
-	probe, build, resident, cap := Known(120), Known(40), Known(90), Known(100)
-	require.True(t, PreferBuildDelivery(probe, build, resident, cap, 2))
-	require.False(t, PreferBuildDelivery(probe, build, resident, cap, 3)) // equal traffic
-	require.False(t, PreferBuildDelivery(probe, build, cap, cap, 2))
-	require.False(t, PreferBuildDelivery(probe, Quantity{}, resident, cap, 2))
+func TestJoinDistributionCost(t *testing.T) {
+	// Width = 8 bytes in a dense vector, 12 with retention.
+	in := JoinInputs{Probe: Transfer{Known(800), Known(1200)}, ProbeRows: Known(100),
+		Build: Transfer{Known(80), Known(120)}, BuildRows: Known(10)}
+	budget, resident := Known(1000), Known(100)
+	shuffle := in.Shuffle(.5, .5, resident)
+	broadcast := in.Broadcast(2, resident)
+	gather := in.Gather(.5, 0, resident)
+	require.Equal(t, Known(55), shuffle.WorkRows)
+	require.Equal(t, Known(20), broadcast.WorkRows)
+	require.Equal(t, Known(150), gather.WorkRows)
+	costs := JoinAlternatives{Shuffle: shuffle, Broadcast: broadcast, Gather: gather}
+	require.Equal(t, Broadcast, costs.Choose(Shuffle, budget))
+	require.Equal(t, Broadcast, costs.Choose(Gather, budget))
+	require.Equal(t, Shuffle, costs.Choose(Shuffle, Known(200)), "all copies must fit strictly")
+	costs[Broadcast] = in.Broadcast(8, resident)
+	require.Equal(t, Shuffle, costs.Choose(Shuffle, budget), "serial merge or too many copies")
+	costs[Gather] = in.Gather(0, .5, resident)
+	require.Equal(t, Gather, costs.Choose(Shuffle, budget))
+	costs[Shuffle] = in.Shuffle(0, .01, resident)
+	require.Equal(t, Shuffle, costs.Choose(Shuffle, budget), "already aligned")
+	in.BuildRows = Quantity{}
+	costs = JoinAlternatives{Shuffle: shuffle, Broadcast: in.Broadcast(2, resident), Gather: in.Gather(1.1, 0, resident)}
+	require.Equal(t, Shuffle, costs.Choose(Shuffle, budget), "unknown work or invalid share")
+	// Each beats shuffle but the smaller transfer does more work.
+	gather = JoinCost{Remote: Transfer{Known(40), Known(60)}, WorkRows: Known(21), Resident: resident}
+	costs = JoinAlternatives{Shuffle: shuffle, Broadcast: broadcast, Gather: gather}
+	require.Equal(t, Shuffle, costs.Choose(Shuffle, budget))
+	costs[Gather].WorkRows = Known(19)
+	require.Equal(t, Gather, costs.Choose(Shuffle, budget))
 }
 
 func TestExchangeNeedsKnownSavingsAndCapacity(t *testing.T) {

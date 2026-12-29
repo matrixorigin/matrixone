@@ -73,13 +73,101 @@ func (t Transfer) PreferTo(reference Transfer, resident, available Quantity) boo
 		t.Dense.lessThan(reference.Dense) && t.Declared.lessThan(reference.Declared)
 }
 
-// PreferBuildDelivery compares one complete build copy per remote CN
-// against gathering an equal share of the probe from those same CNs.
-// Charge even the declared build against the dense probe. Cancel the
-// common (owners-1) factor rather than multiplying by the number of lanes.
-func PreferBuildDelivery(probeDense, buildDeclared, resident, budget Quantity, owners int) bool {
-	if owners < 2 || !resident.lessThan(budget) || !probeDense.valid() {
-		return false
+// JoinDistribution describes inter-CN delivery. Broadcast includes the
+// bucket-preserving implementation: one copy per CN, not per hash table.
+type JoinDistribution uint8
+
+const (
+	Shuffle JoinDistribution = iota
+	Broadcast
+	Gather
+)
+
+// JoinInputs prices the same projected streams under different deliveries.
+type JoinInputs struct {
+	Probe, Build         Transfer
+	ProbeRows, BuildRows Quantity
+}
+
+// JoinCost keeps incomparable dimensions separate. WorkRows counts remote
+// deliveries, duplicate hash insertions and additional serial merge inputs;
+// common scan, probe and first-build work cancels. It is not elapsed time.
+type JoinCost struct {
+	Remote   Transfer
+	WorkRows Quantity
+	Resident Quantity
+}
+
+func (in JoinInputs) delivery(probe, build float64, resident Quantity) JoinCost {
+	if !finiteNonnegative(probe) || !finiteNonnegative(build) || probe > 1 || build > 1 {
+		return JoinCost{}
 	}
-	return buildDeclared.lessThan(Known(probeDense.Value / float64(owners)))
+	return JoinCost{
+		Remote:   in.Probe.Scale(probe).Add(in.Build.Scale(build)),
+		WorkRows: in.ProbeRows.Scale(probe).Add(in.BuildRows.Scale(build)),
+		Resident: resident,
+	}
+}
+
+func (in JoinInputs) Shuffle(probe, build float64, resident Quantity) JoinCost {
+	return in.delivery(probe, build, resident)
+}
+
+func (in JoinInputs) Gather(probe, build float64, resident Quantity) JoinCost {
+	cost := in.delivery(probe, build, resident)
+	// A new merge consumes the entire stream, including the local share.
+	if probe > 0 {
+		cost.WorkRows = cost.WorkRows.Add(in.ProbeRows)
+	}
+	if build > 0 {
+		cost.WorkRows = cost.WorkRows.Add(in.BuildRows)
+	}
+	return cost
+}
+
+func (in JoinInputs) Broadcast(owners int, perOwner Quantity) JoinCost {
+	if owners < 2 {
+		return JoinCost{}
+	}
+	copies := float64(owners - 1)
+	return JoinCost{
+		Remote:   in.Build.Scale(copies),
+		WorkRows: in.BuildRows.Scale(2 * copies),
+		Resident: perOwner.Scale(float64(owners)),
+	}
+}
+
+// PreferTo compares equivalent routings within the same distribution.
+func (c JoinCost) PreferTo(ref JoinCost, available Quantity) bool {
+	return c.WorkRows.valid() && ref.WorkRows.valid() && c.WorkRows.Value <= ref.WorkRows.Value &&
+		c.Remote.PreferTo(ref.Remote, c.Resident, available)
+}
+
+// JoinAlternatives contains at most one legal offer per distribution.
+// An absent offer has unknown cost, not zero cost.
+type JoinAlternatives [Gather + 1]JoinCost
+
+// Choose changes distribution only for an unambiguous improvement. Even
+// at declared widths the challenger must beat the dense reference. If two
+// improvements trade off bytes against work, keep the incumbent instead
+// of letting enumeration order decide.
+func (a JoinAlternatives) Choose(ref JoinDistribution, available Quantity) JoinDistribution {
+	if int(ref) >= len(a) {
+		return ref
+	}
+	beats := func(c, r JoinCost) bool {
+		return c.PreferTo(r, available) && c.Resident.lessThan(available) && c.Remote.Declared.lessThan(r.Remote.Dense)
+	}
+	best := ref
+	for i, cost := range a {
+		if JoinDistribution(i) == ref || !beats(cost, a[ref]) {
+			continue
+		}
+		if best == ref || beats(cost, a[best]) {
+			best = JoinDistribution(i)
+		} else if !beats(a[best], cost) {
+			return ref
+		}
+	}
+	return best
 }

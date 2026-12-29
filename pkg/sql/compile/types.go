@@ -451,6 +451,7 @@ type Compile struct {
 
 	materializedSinkScanNodes map[int32][]int32
 	sequencePublications      map[int32]bool
+	joinRequirements          *joinRequirements
 	materializedSources       map[int32]*materialized.Source
 	// productL2IgnoredOf holds, by product_l2 join node, how it treats the rows its IVF-FLAT index
 	// cannot store.

@@ -1581,6 +1581,10 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		dopPlan = &plan.Plan{Plan: &plan.Plan_Query{Query: qry}, IsPrepare: c.pn.IsPrepare}
 	}
 	plan2.CalcQueryDOP(dopPlan, ncpu, len(c.cnList), c.execType)
+	if c.execType == plan2.ExecTypeAP_MULTICN && len(c.cnList) > 1 && qry.StmtType == plan.Query_SELECT {
+		c.joinRequirements = collectJoinRequirements(qry)
+		defer func() { c.joinRequirements = nil }()
+	}
 
 	// Keep the logical plan intact for prepared execution, retries, and
 	// runtime domain validation. The entire scan must share one generation.
@@ -7315,25 +7319,25 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 	choice := c.selectPhysicalJoin(node, left, right, probeScopes, buildScopes)
 	node = choice.node
 	if choice.gather {
-		// Local-only dependencies and statement-invariant diagnostics
-		// need one owner. Remote Window support alone is not proof of a
-		// usable distributed delivery.
-		if !c.scopesRunOnCoordinator(probeScopes) {
+		// A partitioned gather moves the inputs before the shuffle:
+		// the probe reads its PASS on the same CN as the hash builds.
+		// Keep existing parallel coordinator inputs for that local shuffle.
+		local := c.scopesRunOnCoordinator
+		if choice.shuffle != nil {
+			local = func(ss []*Scope) bool { return c.joinInputsOnCoordinator(ss, nil) }
+		}
+		if !local(probeScopes) {
 			probeScopes = []*Scope{c.newMergeScope(probeScopes)}
 		}
-		if !c.scopesRunOnCoordinator(buildScopes) {
+		if !local(buildScopes) {
 			buildScopes = []*Scope{c.newMergeScope(buildScopes)}
-		}
-		if node.Stats != nil && node.Stats.HashmapStats != nil {
-			node.Stats.HashmapStats.Shuffle = false
-			node.Stats.HashmapStats.ShuffleColIdx = -1
 		}
 	}
 	if choice.shuffle != nil {
 		return c.lowerShuffleJoin(node, left, right, probeScopes, buildScopes, *choice.shuffle, choice.buildLeft)
 	}
 	if node.Stats.HashmapStats.Shuffle {
-		// MARK can fall back to broadcast after its inputs are known.
+		// A forced gather or MARK can fall back to broadcast.
 		node.Stats.HashmapStats.Shuffle = false
 		node.Stats.HashmapStats.ShuffleColIdx = -1
 	}

@@ -87,14 +87,19 @@ func completeInput(s *Scope) bool {
 // This unordered set cannot prove a reusable bucket layout.
 func stageOwners(scopes []*Scope, workers engine.Nodes) (map[string]bool, bool) {
 	owners := make(map[string]bool, len(workers))
+	seen := make(map[*Scope]bool, len(scopes))
 	for _, s := range scopes {
-		if !completeInput(s) {
+		if !completeInput(s) || seen[s] {
 			return nil, false
 		}
+		seen[s] = true
 		owner := ""
 		for _, w := range workers {
 			if sameExecutionNode(w, s.NodeInfo) {
-				if owner != "" || w.Id == "" {
+				// sameExecutionNode permits either ID or address for
+				// attachment. Conflicting evidence cannot certify placement.
+				if owner != "" || w.Id == "" || (s.NodeInfo.Id != "" && s.NodeInfo.Id != w.Id) ||
+					w.Addr == "" || !sameExecutionAddr(w.Addr, s.NodeInfo.Addr) {
 					return nil, false
 				}
 				owner = w.Id

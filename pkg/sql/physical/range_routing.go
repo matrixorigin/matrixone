@@ -72,22 +72,6 @@ type RangeKeySideCost struct {
 	RangeRoutingScenario
 }
 
-type EquivalentRangeKeyCost struct {
-	Probe, Build         RangeKeySideCost
-	Remote               Transfer
-	RiskResidentPerOwner Quantity
-	AllRowsSingleBucket  Quantity
-}
-
-// PreferTo compares only equivalent, legal range routes. An assumed
-// uniform distribution is allowed on the reference, not on the alternative.
-func (key EquivalentRangeKeyCost) PreferTo(reference EquivalentRangeKeyCost, available Quantity) bool {
-	return key.Probe.UsesRangeScenario && key.Build.UsesRangeScenario &&
-		key.Probe.PeakBucketFraction < 1 && key.Build.PeakBucketFraction < 1 &&
-		key.RiskResidentPerOwner.valid() && key.AllRowsSingleBucket.valid() &&
-		key.Remote.PreferTo(reference.Remote, Known(max(key.RiskResidentPerOwner.Value, key.AllRowsSingleBucket.Value)), available)
-}
-
 // EstimateRangeRouting compares a scan layout (one bucket per owner) with
 // an execution layout (lanes contiguous buckets per owner, same owner order).
 // All counts are clipped to the source data domain, including the unbounded

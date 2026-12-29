@@ -52,13 +52,16 @@ func TestEquivalentShuffleKeyCosts(t *testing.T) {
 	input := func(rows float64) projectedInput {
 		return projectedInput{Rows: physical.Known(rows), DenseRowBytes: physical.Known(16), DeclaredRowBytes: physical.Known(32)}
 	}
-	r := rangeInputs{owners: []string{"a", "b"}, lanes: 2, probe: input(1000000), build: input(100000), buildRiskRows: physical.Known(100000)}
+	p, b := input(1000000), input(100000)
+	r := joinPricing{owners: []string{"a", "b"}, lanes: 2, buildRiskRows: b.Rows, buildWidth: b.DeclaredRowBytes,
+		JoinInputs: physical.JoinInputs{Probe: p.payload(), Build: b.payload(), ProbeRows: p.Rows, BuildRows: b.Rows}}
 	keys := []joinRangeKey{{Condition: 0, Type: typ, NDV: physical.Known(1000000)},
 		{Condition: 1, Type: typ, NDV: physical.Known(200000), Probe: probe, Build: build}}
 	limit := physical.Known(1 << 30)
-	selected := r.chooseKey(q, node, keys, limit)
-	require.Same(t, node, r.chooseKey(q, node, keys, physical.Quantity{}))
-	require.Same(t, node, r.chooseKey(q, node, keys, physical.Known(1)))
+	choose := func(budget physical.Quantity) *plan.Node { return r.chooseKey(q, node, keys, budget).node }
+	selected := choose(limit)
+	require.Same(t, node, choose(physical.Quantity{}))
+	require.Same(t, node, choose(physical.Known(1)))
 	require.NotSame(t, node, selected)
 	require.EqualValues(t, 1, selected.Stats.HashmapStats.ShuffleColIdx)
 	require.EqualValues(t, 0, node.Stats.HashmapStats.ShuffleColIdx)
@@ -68,11 +71,10 @@ func TestEquivalentShuffleKeyCosts(t *testing.T) {
 	// If the build domain falls entirely in one bucket, lower transfer
 	// alone does not justify the change. Missing affinity isn't zero either.
 	keys[1].Build = affinity(1, 100000000, 200000000)
-	require.Same(t, node, r.chooseKey(q, node, keys, limit))
+	require.Same(t, node, choose(limit))
 	keys[1].Build = scanRangeAffinity{}
-	require.Same(t, node, r.chooseKey(q, node, keys, limit))
-	work, ok := r.cost(selected.Stats, keys[1])
-	require.True(t, ok)
-	require.False(t, work.Build.UsesRangeScenario)
-	require.Equal(t, 0.5, work.Build.RemoteFraction)
+	require.Same(t, node, choose(limit))
+	work := r.route(selected, keys[1])
+	require.False(t, work.build.UsesRangeScenario)
+	require.Equal(t, 0.5, work.build.RemoteFraction)
 }
