@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"go.uber.org/zap"
 
@@ -330,30 +331,36 @@ func MakeBloomfilterCoarseFilter(
 
 // makeTableExists returns a function that tells whether a table existed when
 // makeTableExists was called.
-func makeTableExists(snapshotMeta *logtail.SnapshotMeta, checkpointCli checkpoint.Runner) func(dbID, tableID uint64) bool {
+func makeTableExists(
+	snapshotMeta *logtail.SnapshotMeta, checkpointCli checkpoint.Runner,
+) func(ctx context.Context, dbID, tableID uint64) (bool, error) {
 	cat := checkpointCli.GetCatalog()
+	var lookup *catalog.TableLookup
+	if cat != nil {
+		lookup = cat.NewTableLookup()
+	}
 	now := types.BuildTS(time.Now().UTC().UnixNano(), 0)
-	return func(dbID, tableID uint64) bool {
+	return func(ctx context.Context, dbID, tableID uint64) (bool, error) {
 		if _, ok := snapshotMeta.GetAccountId(tableID); ok {
-			return true
+			return true, nil
 		}
 		if cat == nil {
-			return false
+			return false, nil
 		}
 		db, err := cat.GetDatabaseByID(dbID)
 		if err != nil {
-			return false
+			return false, nil
 		}
-		table, err := db.GetTableEntryByID(tableID)
-		if err != nil {
-			return false
+		table, exists, err := lookup.Get(ctx, db, tableID)
+		if err != nil || table == nil {
+			return exists, err
 		}
 		// The MVCC chain behind GetDeleteAtLocked is mutated by concurrent
 		// catalog drops, under the lock of the entry.
 		table.RLock()
 		defer table.RUnlock()
 		drop := table.GetDeleteAtLocked()
-		return drop.IsEmpty() || drop.GT(&now)
+		return drop.IsEmpty() || drop.GT(&now), nil
 	}
 }
 
@@ -401,8 +408,12 @@ func MakeSnapshotAndPitrFineFilter(
 				tables := transObjects[name]
 				if objectEntry := tables[tableID]; objectEntry != nil {
 					// The table has not been dropped, and the dropTS is empty, so it cannot be deleted.
-					if objectEntry.dropTS.IsEmpty() && tableExists(objectEntry.db, tableID) {
-						continue
+					if objectEntry.dropTS.IsEmpty() {
+						if exists, err := tableExists(ctx, objectEntry.db, tableID); err != nil {
+							return err
+						} else if exists {
+							continue
+						}
 					}
 
 					if !logtail.ObjectIsSnapshotRefers(
