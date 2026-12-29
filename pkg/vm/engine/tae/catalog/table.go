@@ -66,6 +66,12 @@ type TableEntry struct {
 	// merge-notification consumers distinguish rollback from pending registration.
 	createRolledBack atomic.Bool
 
+	// pins is the number of users that need the entry in the catalog.
+	pins atomic.Int64
+	// floor is set if the entry was loaded after the restart. The entry has all
+	// schema versions since then, but no older ones.
+	floor atomic.Pointer[types.TS]
+
 	// latestKnownDMLPrepare is the greatest visibility timestamp of accepted
 	// epoch-aware DML. An AUTO_INCREMENT reset uses it to reject a snapshot
 	// that did not observe a later durable write.

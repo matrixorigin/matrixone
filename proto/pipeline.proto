@@ -169,6 +169,10 @@ message Group {
   // results, as the partial Group computes them from the same plan node.
   int32 partial_hash_mode = 16;
   bool partial_key_nullable = 17;
+  // GROUP only: the consumer needs existence of a qualifying group per
+  // membership key. Zero threshold keeps the full counting path.
+  int64 membership_threshold = 18;
+  int32 membership_key_index = 19;
 }
 
 message Insert {
@@ -724,6 +728,7 @@ message Instruction {
   // by MORPCVersion69 so an older receiver cannot silently drop RANK ties.
   bool partition_top_n_with_ties = 64;
   int32 top_value_tag = 65;
+  Window window = 66;
 }
 
 message AnalysisList {
@@ -886,6 +891,17 @@ message SessionLoggerInfo {
   LogLevel log_level = 4;
 }
 
+// An optional join domain whose complete build and scan both execute in
+// this fragment. Only routing and sizing metadata cross the wire.
+message LocalJoinDomain {
+  int32 build_node = 1;
+  int32 scan_node = 2;
+  string column = 3;
+  int32 key_type = 4;
+  int64 estimated_rows = 5;
+  double probe_ndv = 6;
+}
+
 message Pipeline {
   option (gogoproto.goproto_stringer) = false;
   enum PipelineType {
@@ -914,6 +930,7 @@ message Pipeline {
   // Per receiver, preserve the single-producer ordered-stream contract across
   // RemoteRun. Empty means the legacy unordered default.
   repeated bool ordered_stream = 15;
+  repeated LocalJoinDomain local_join_domains = 16;
 }
 
 message WrapNode {
@@ -973,4 +990,11 @@ message IndexMaintenanceSpec {
   string base_name = 5;
   uint64 base_id = 6;
   repeated IndexMaintenanceTarget targets = 7;
+}
+
+// Static state only. An ordinary window runs in the same owner pipeline
+// as its complete partition. Instruction supplies OrderBy and SpillMem.
+message Window {
+  repeated plan.Expr win_spec_list = 1;
+  repeated Aggregate aggs = 2;
 }
