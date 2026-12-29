@@ -184,6 +184,64 @@ func TestSearchCancellationDuringWalk(t *testing.T) {
 	}
 }
 
+func TestBooleanTermCancellationBetweenBlocks(t *testing.T) {
+	b := NewBuilder("blocks", int32(types.T_int64))
+	for i := int64(0); i < 2*BlockSize+1; i++ {
+		feed(t, b, i, "alpha")
+	}
+	seg := loadedSeg(t, b)
+	idx := NewIndex([]*Segment{seg}, nil)
+	c := clause{kind: clauseTerm, terms: []string{"alpha"}, weight: 1}
+	for _, scored := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		gs := idx.withDone(ctx.Done()).newGlobalStats()
+		seen := 0
+		err := seg.evalClauseInto(c, BM25, gs.avgDocLen, gs, scored, func(int64, float32) {
+			seen++
+			if seen == 1 {
+				cancel()
+			}
+		})
+		cancel()
+		require.ErrorIs(t, err, context.Canceled)
+		require.Positive(t, seen)
+		require.LessOrEqual(t, seen, BlockSize, "scored=%t", scored)
+	}
+}
+
+// Compare the block walk with flat postings, including the final partial
+// block and a negative prefix weight applied after the per-document maximum.
+func TestBooleanPostingBlockParity(t *testing.T) {
+	b := NewBuilder("parity", int32(types.T_int64))
+	for i := int64(0); i < 2*BlockSize+1; i++ {
+		if i%2 == 0 {
+			feed(t, b, i, "alpha", "alpine", "alpine")
+		} else {
+			feed(t, b, i, "alpha", "alpha")
+		}
+	}
+	feed(t, b, int64(2*BlockSize+1), "other") // Keep both terms' idf nonzero.
+	seg := loadedSeg(t, b)
+	avg := seg.avgDocLenOrMean()
+	c := clause{kind: clausePrefix, terms: []string{"al"}, weight: -1}
+	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+		want := make(map[int64]float32)
+		for _, term := range []string{"alpha", "alpine"} {
+			pl, ok := seg.lookup(term)
+			require.True(t, ok)
+			tfs := pl.materializeTfs()
+			idf2 := idfSquared(seg.N, pl.df())
+			for i, ord := range pl.materializeDocIDs() {
+				sc := seg.scoreTerm(algo, float64(tfs[i]), idf2, ord, avg)
+				want[ord] = min(want[ord], -sc)
+			}
+		}
+		got, err := seg.evalClause(c, algo, avg, nil, true)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+}
+
 func TestSearchCancellationAfterFirstBatch(t *testing.T) {
 	b := NewBuilder("batch", int32(types.T_int64))
 	for i := int64(0); i < streamBatch+10; i++ {

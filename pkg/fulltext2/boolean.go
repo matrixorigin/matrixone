@@ -348,6 +348,45 @@ func (s *Segment) searchBooleanFull(q BoolQuery, algo ScoreAlgo, k int, allow Me
 	return heapToResults(s, h), nil
 }
 
+// evalTermInto decodes each posting block once, keeping both scratch space and
+// the work between cancellation checks bounded even for very frequent terms.
+func (s *Segment) evalTermInto(term string, weight float32, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool, emit func(int64, float32)) error {
+	pl, ok := s.lookup(term)
+	if !ok {
+		return nil
+	}
+	var idf2 float64
+	if scored {
+		idf2 = gs.idfFor(s, term, pl)
+	}
+	var docs [BlockSize]int64
+	var tfs [BlockSize]uint8
+	for b := 0; b < pl.nblk(); b++ {
+		if gs.canceled() {
+			return context.Canceled
+		}
+		if !scored {
+			n := pl.fillBlockDocs(b, docs[:])
+			if n != pl.blockLen(b) {
+				break
+			}
+			for _, ord := range docs[:n] {
+				emit(ord, 0)
+			}
+			continue
+		}
+		// As in WAND, a short decode can leave stale frequencies in scratch.
+		n := pl.fillBlock(b, docs[:], tfs[:])
+		if n != pl.blockLen(b) {
+			break
+		}
+		for i, ord := range docs[:n] {
+			emit(ord, weight*s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen))
+		}
+	}
+	return nil
+}
+
 // evalClauseInto streams one clause's weighted (doc, score) contributions to emit, WITHOUT
 // building a per-clause map. Term and phrase clauses touch each doc once, so they emit
 // directly (weight folded in); prefix and group clauses need a per-doc MAX over their
@@ -360,31 +399,7 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 	w := c.weight
 	switch c.kind {
 	case clauseTerm:
-		pl, ok := s.lookup(c.terms[0])
-		if !ok {
-			return nil
-		}
-		docs := pl.materializeDocIDs()
-		if !scored {
-			for i, ord := range docs {
-				if i&0xff == 0 && gs.canceled() {
-					return context.Canceled
-				}
-				emit(ord, 0)
-			}
-			return nil
-		}
-		idf2 := gs.idfFor(s, c.terms[0], pl)
-		if gs.canceled() {
-			return context.Canceled
-		}
-		tfs := pl.materializeTfs()
-		for i, ord := range docs {
-			if i&0xff == 0 && gs.canceled() {
-				return context.Canceled
-			}
-			emit(ord, w*s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen))
-		}
+		return s.evalTermInto(c.terms[0], w, algo, avgDocLen, gs, scored, emit)
 	case clausePhrase:
 		hits := gs.phraseHits(s, c.phrase)
 		if gs.canceled() {
@@ -443,35 +458,13 @@ func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *gl
 	raw := make(map[int64]float32)
 	switch c.kind {
 	case clauseTerm:
-		if pl, ok := s.lookup(c.terms[0]); ok {
-			docs := pl.materializeDocIDs()
-			if !scored {
-				for i, ord := range docs {
-					if i&0xff == 0 && gs.canceled() {
-						return nil, context.Canceled
-					}
-					raw[ord] = 0
-				}
-				break
-			}
-			idf2 := gs.idfFor(s, c.terms[0], pl)
-			if gs.canceled() {
-				return nil, context.Canceled
-			}
-			tfs := pl.materializeTfs()
-			for i, ord := range docs {
-				if i&0xff == 0 && gs.canceled() {
-					return nil, context.Canceled
-				}
-				// tf-aware BM25 (real within-doc occurrence count). Classic fulltext scores
-				// boolean matches with tf≡1, but ONLY because its SQL retrieval collapses
-				// GROUP BY doc_id to avoid a JOIN row blow-up (sql.go:493-496) — a
-				// restriction fulltext2's in-memory scorer does not have. Keeping tf gives
-				// better ranking among matched docs (BM25 saturation, k1, tames repetition)
-				// and tighter WAND max-impact bounds. This is an intentional divergence.
-				raw[ord] = s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen)
-			}
+		err := s.evalTermInto(c.terms[0], c.weight, algo, avgDocLen, gs, scored, func(ord int64, sc float32) {
+			raw[ord] = sc
+		})
+		if err != nil {
+			return nil, err
 		}
+		return raw, nil
 	case clausePhrase:
 		hits := gs.phraseHits(s, c.phrase)
 		if gs.canceled() {
@@ -494,8 +487,7 @@ func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *gl
 			if i&0xff == 0 && gs.canceled() {
 				return nil, context.Canceled
 			}
-			// tf-aware: real phrase-occurrence count (see clauseTerm for why fulltext2 keeps
-			// tf where classic's SQL forced tf≡1).
+			// Use the actual phrase occurrence count, just as for individual terms.
 			raw[h.ord] = s.scoreTerm(algo, float64(h.tf), idf2, h.ord, avgDocLen)
 		}
 	case clausePrefix:
@@ -507,33 +499,14 @@ func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *gl
 			if gs.canceled() {
 				return nil, context.Canceled
 			}
-			pl, ok := s.lookup(t)
-			if !ok {
-				continue
-			}
-			docs := pl.materializeDocIDs()
-			if !scored {
-				for i, ord := range docs {
-					if i&0xff == 0 && gs.canceled() {
-						return nil, context.Canceled
-					}
-					raw[ord] = 0
-				}
-				continue
-			}
-			idf2 := gs.idfFor(s, t, pl)
-			if gs.canceled() {
-				return nil, context.Canceled
-			}
-			tfs := pl.materializeTfs()
-			for i, ord := range docs {
-				if i&0xff == 0 && gs.canceled() {
-					return nil, context.Canceled
-				}
-				sc := s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen) // tf-aware (see clauseTerm)
+			// Apply the prefix weight only after taking the per-doc maximum.
+			err := s.evalTermInto(t, 1, algo, avgDocLen, gs, scored, func(ord int64, sc float32) {
 				if cur, seen := raw[ord]; !seen || sc > cur {
 					raw[ord] = sc
 				}
+			})
+			if err != nil {
+				return nil, err
 			}
 		}
 	case clauseGroup:
