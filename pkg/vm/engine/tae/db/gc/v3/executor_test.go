@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -203,11 +205,15 @@ func TestTableExistsConcurrentCatalogDrop(t *testing.T) {
 		exists := makeTableExists(logtail.NewSnapshotMeta(), runner)
 		m := make(map[uint64]bool)
 		for _, id := range append(append([]uint64{1 << 40}, liveIDs...), victims...) {
-			if exists(dbEntry.ID, id) {
+			ok, err := exists(t.Context(), dbEntry.ID, id)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
 				m[id] = true
 			}
 		}
-		if exists(1<<40, liveIDs[0]) || m[1<<40] {
+		if ok, err := exists(t.Context(), 1<<40, liveIDs[0]); err != nil || ok || m[1<<40] {
 			return nil, errors.New("unknown table exists")
 		}
 		return m, nil
@@ -386,4 +392,56 @@ func TestCheckpointGCDiscardsCandidatesOnFinalSyncError(t *testing.T) {
 	candidates, retained := job.Result()
 	require.Nil(t, candidates)
 	require.Empty(t, retained)
+}
+
+type tableIDSource struct {
+	catalog.TableSource
+	ids   *roaring64.Bitmap
+	err   error
+	calls int
+}
+
+func (s *tableIDSource) TableIDs(context.Context) (*roaring64.Bitmap, error) {
+	s.calls++
+	return s.ids, s.err
+}
+
+// Files of a table that is not open must not be deleted, also if it is not
+// known whether the table exists.
+func TestTableExistsIfNotOpen(t *testing.T) {
+	cat := catalog.MockCatalog(nil)
+	defer cat.Close()
+	source := &tableIDSource{ids: roaring64.New()}
+	cat.SetTableSource(source)
+	db, err := cat.CreateDBEntry("db", "", "", nil)
+	require.NoError(t, err)
+	ids := make([]uint64, 0, 3)
+	for i := range 3 {
+		schema := catalog.MockSchema(2, 0)
+		schema.Name = string(rune('a' + i))
+		table, err := db.CreateTableEntry(schema, nil, nil)
+		require.NoError(t, err)
+		ids = append(ids, table.ID)
+	}
+	runner := &gcTableExistenceRunner{cat: cat}
+	unload := func(id uint64) {
+		table, err := db.GetTableEntryByID(id)
+		require.NoError(t, err)
+		require.True(t, db.UnloadTable(table))
+	}
+	unload(ids[1])
+	unload(ids[2])
+	source.ids.Add(ids[1]) // the last one was dropped
+
+	exists := makeTableExists(logtail.NewSnapshotMeta(), runner)
+	for i, want := range []bool{true, true, false} {
+		got, err := exists(t.Context(), db.ID, ids[i])
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	require.Equal(t, 1, source.calls)
+
+	source.err = errors.New("cannot read mo_tables")
+	_, err = makeTableExists(logtail.NewSnapshotMeta(), runner)(t.Context(), db.ID, ids[1])
+	require.ErrorIs(t, err, source.err)
 }
