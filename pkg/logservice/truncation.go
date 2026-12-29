@@ -260,7 +260,7 @@ func (l *store) exportSnapshot(ctx context.Context, shardID uint64, replicaID ui
 	return nil
 }
 
-var errSnapshotNotInstalled = errors.New("snapshot not yet installed")
+var errSnapshotNotInstalled = moerr.NewInternalErrorNoCtx("snapshot not yet installed")
 
 func (l *store) importSnapshot(
 	ctx context.Context, shardID uint64, replicaID uint64, lsn uint64, dir string,
@@ -277,7 +277,10 @@ func (l *store) importSnapshot(
 		return err
 	}
 	if installed < lsn {
-		return fmt.Errorf("%w for %d/%d at %d (installed %d)", errSnapshotNotInstalled, shardID, replicaID, lsn, installed)
+		l.runtime.Logger().Warn("snapshot installation remains unconfirmed",
+			zap.Uint64("shardID", shardID), zap.Uint64("replicaID", replicaID),
+			zap.Uint64("lsn", lsn), zap.Uint64("installed", installed))
+		return errSnapshotNotInstalled
 	}
 	l.runtime.Logger().Info("import snapshot success",
 		zap.Uint64("shard", shardID),
@@ -709,7 +712,6 @@ func (l *store) processShardTruncateLogWithReplica(ctx context.Context, shardID 
 			// A finalized Raft directory can survive a failed install. Retry
 			// earlier eligible images and allow fresh exports while Raft keeps
 			// the WAL. Never manipulate Dragonboat's live snapshot directory.
-			l.runtime.Logger().Warn("snapshot installation remains unconfirmed", zap.Error(err))
 			if limit > lsn && l.snapshotMgr.NewestIndex(shardID, replicaID) == lsn &&
 				l.snapshotMgr.ExportSlotsUsed(shardID, replicaID) >= l.cfg.MaxExportedSnapshot {
 				// A later safe watermark and a full quota require rotating
