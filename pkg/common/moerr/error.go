@@ -1196,6 +1196,35 @@ func NewDivByZero(ctx context.Context) *Error {
 	return newError(ctx, ErrDivByZero)
 }
 
+func NewRegexpPositionError(ctx context.Context, name string, pos int64) *Error {
+	e := NewInvalidInput(ctx, "Index out of bounds in regular expression search.")
+	e.mysqlCode = ER_REGEXP_INDEX_OUTOFBOUNDS_ERROR
+	e.sqlState = "HY000"
+	e.message = "Index out of bounds in regular expression search."
+	if name != "regexp_instr" && pos < 1 {
+		e.mysqlCode = ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+		e.sqlState = "42000"
+		e.message = fmt.Sprintf("Incorrect parameters in the call to native function '%s'", name)
+	}
+	return e
+}
+
+func NewRegexpReturnOptionError(ctx context.Context) *Error {
+	return NewWrongArguments(ctx, "regexp_instr: return_option must be 1 or 0.")
+}
+
+func NewInvalidJSONPathAt(ctx context.Context, offset int) *Error {
+	e := NewInvalidJSONPath(ctx)
+	e.message += fmt.Sprintf(" The error is around character position %d.", offset)
+	return e
+}
+
+func NewInvalidJSONTextAt(ctx context.Context, argument int, function, reason string, offset int64) *Error {
+	e := NewInvalidJSONTextInParam(ctx, argument, function)
+	e.message = fmt.Sprintf("Invalid JSON text in argument %d to function %s: %q at position %d.", argument, function, reason, offset)
+	return e
+}
+
 func NewRegexpIllegalArgument(ctx context.Context) *Error {
 	return newError(ctx, ErrRegexpIllegalArgument)
 }
