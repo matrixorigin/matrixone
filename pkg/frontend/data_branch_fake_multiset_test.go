@@ -15,7 +15,9 @@
 package frontend
 
 import (
+	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -173,5 +175,66 @@ func TestDataBranchVisibleMultisetManyDistinctKeyChunks(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, !mismatch, equal)
 		})
+	}
+}
+
+// Ordinary inequality must not be conflated with cancellation, a failed
+// scratch store or corrupt counted-row payload.
+func TestDataBranchVisibleMultisetComparisonErrors(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	makeRaw := func(t *testing.T, counts ...uint64) databranchutils.BranchHashmap {
+		t.Helper()
+		bag, err := databranchutils.NewBranchHashmap(databranchutils.WithBranchHashmapShardCount(1))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, bag.Close()) })
+		keys := vector.NewVec(types.T_varbinary.ToType())
+		values := vector.NewVec(types.T_uint64.ToType())
+		defer keys.Free(mp)
+		defer values.Free(mp)
+		for _, count := range counts {
+			require.NoError(t, vector.AppendBytes(keys, []byte("exact-key"), false, mp))
+			require.NoError(t, vector.AppendFixed(values, count, false, mp))
+		}
+		if len(counts) > 0 {
+			require.NoError(t, bag.PutByVectorsWithContext(t.Context(), []*vector.Vector{keys, values}, []int{0}))
+		}
+		return bag
+	}
+	for _, counts := range [][]uint64{nil, {1}, {1, 2}} {
+		t.Run(fmt.Sprintf("cancelled-%v", counts), func(t *testing.T) {
+			left, right := makeRaw(t, counts...), makeRaw(t, 1)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			equal, err := equalDataBranchVisibleMultisets(ctx, left, right)
+			require.False(t, equal)
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+	for _, closeLeft := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed-left-%t", closeLeft), func(t *testing.T) {
+			left, right := makeRaw(t, 1), makeRaw(t, 1)
+			if closeLeft {
+				require.NoError(t, left.Close())
+			} else {
+				require.NoError(t, right.Close())
+			}
+			equal, err := equalDataBranchVisibleMultisets(t.Context(), left, right)
+			require.False(t, equal)
+			require.Error(t, err)
+		})
+	}
+	for _, counts := range [][]uint64{{0}, {math.MaxUint64, 1}} {
+		for _, badOnLeft := range []bool{false, true} {
+			t.Run(fmt.Sprintf("invalid-%v-left-%t", counts, badOnLeft), func(t *testing.T) {
+				left, right := makeRaw(t, counts...), makeRaw(t, 1)
+				if !badOnLeft {
+					left, right = right, left
+				}
+				equal, err := equalDataBranchVisibleMultisets(t.Context(), left, right)
+				require.False(t, equal)
+				require.ErrorContains(t, err, "invalid visible row count")
+			})
+		}
 	}
 }

@@ -188,21 +188,28 @@ func equalFakePKDeltas(
 	return equalDataBranchVisibleMultisets(ctx, left, right)
 }
 
-var errVisibleMultisetUnequal = errors.New("data branch visible multiset not equal")
-
 // Both scratch stores contain exact encoded tuple keys and partial counts.
 // Compare and remove all records for each distinct key as a group. Neither
 // repeated duplicate-row probes nor the number of intermediate flushes can
 // affect the result. Probe windows are bounded for spilled data.
 func equalDataBranchVisibleMultisets(ctx context.Context, left, right databranchutils.BranchHashmap) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// The comparator uses serial shard iteration. A mismatch is an ordinary
+	// negative result, not a comparison error; skip later probes once proven.
+	unequal := false
 	err := left.ForEachShardParallel(func(cursor databranchutils.ShardCursor) error {
+		if unequal {
+			return ctx.Err()
+		}
 		const maxKeys = 1024
 		const maxKeyBytes = 1 << 20
 		keys := make([][]byte, 0, maxKeys)
 		seen := make(map[string]struct{})
 		keyBytes := 0
 		flush := func() error {
-			if len(keys) == 0 {
+			if unequal || len(keys) == 0 {
 				return ctx.Err()
 			}
 			lcounts := make([]uint64, len(keys))
@@ -231,7 +238,8 @@ func equalDataBranchVisibleMultisets(ctx context.Context, left, right databranch
 				return err
 			}
 			if !slices.Equal(lcounts, rcounts) {
-				return errVisibleMultisetUnequal
+				unequal = true
+				return ctx.Err()
 			}
 			clear(keys)
 			keys = keys[:0]
@@ -240,6 +248,9 @@ func equalDataBranchVisibleMultisets(ctx context.Context, left, right databranch
 			return nil
 		}
 		if err := cursor.ForEach(ctx, func(key, _ []byte) error {
+			if unequal {
+				return ctx.Err()
+			}
 			if _, ok := seen[string(key)]; ok {
 				return ctx.Err()
 			}
@@ -248,6 +259,9 @@ func equalDataBranchVisibleMultisets(ctx context.Context, left, right databranch
 			if len(keys) >= maxKeys || (len(keys) != 0 && keyBytes+len(k) > maxKeyBytes) {
 				if err := flush(); err != nil {
 					return err
+				}
+				if unequal {
+					return ctx.Err()
 				}
 			}
 			keys = append(keys, k)
@@ -259,11 +273,11 @@ func equalDataBranchVisibleMultisets(ctx context.Context, left, right databranch
 		}
 		return flush()
 	}, 1)
-	if errors.Is(err, errVisibleMultisetUnequal) {
-		return false, nil
-	}
 	if err != nil {
 		return false, err
 	}
-	return left.ItemCount() == 0 && right.ItemCount() == 0, nil
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return !unequal && left.ItemCount() == 0 && right.ItemCount() == 0, nil
 }
