@@ -1,0 +1,192 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package catalog
+
+import (
+	"context"
+	"strconv"
+
+	"golang.org/x/sync/singleflight"
+
+	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+)
+
+// TableSource reads the definition and the objects of tables from storage.
+type TableSource interface {
+	// LoadTable builds the entry of a table and does not add it to the catalog.
+	// The name can be empty. A table that does not exist is ExpectedEOB.
+	LoadTable(ctx context.Context, db *DBEntry, account uint32, name string, id uint64) (*TableEntry, error)
+	// TableVersion returns the schema version of a table in a snapshot.
+	TableVersion(ctx context.Context, db *DBEntry, account uint32, name string, id uint64, snapshot types.TS) (uint32, error)
+}
+
+type tableOpener struct {
+	source TableSource
+	loads  singleflight.Group
+}
+
+// SetTableSource is called once, before the catalog is used.
+func (catalog *Catalog) SetTableSource(source TableSource) {
+	catalog.opener.source = source
+}
+
+// unloadedTable is the number of pins of an entry that is not in the catalog
+// any more. Such an entry cannot be pinned again.
+const unloadedTable = -1
+
+// tryPin keeps the entry in the catalog until Unpin. It returns false if the
+// entry was unloaded.
+func (entry *TableEntry) tryPin() bool {
+	for {
+		pins := entry.pins.Load()
+		if pins == unloadedTable {
+			return false
+		}
+		if entry.pins.CompareAndSwap(pins, pins+1) {
+			return true
+		}
+	}
+}
+
+// Unpin releases one pin.
+func (entry *TableEntry) Unpin() {
+	if entry.pins.Add(-1) < 0 {
+		panic("table " + strconv.FormatUint(entry.ID, 10) + " is unpinned more often than pinned")
+	}
+}
+
+// PinTable returns the entry of an open table with a pin, or ExpectedEOB. It
+// does no I/O.
+func (e *DBEntry) PinTable(id uint64) (*TableEntry, error) {
+	table, err := e.GetTableEntryByID(id)
+	if err != nil {
+		return nil, err
+	}
+	if !table.tryPin() {
+		return nil, moerr.GetOkExpectedEOB()
+	}
+	return table, nil
+}
+
+// OpenTable returns the entry of a table with a pin, and loads it if it is not
+// in the catalog. The name only makes the load faster and can be empty.
+//
+// A loaded entry has only the newest schema. If the snapshot is older than the
+// load, OpenTable checks that the schema is the same in that snapshot, and
+// returns a retryable error otherwise. An empty snapshot needs no check.
+//
+// OpenTable can read from storage, so it must not be called in the ordered part
+// of a commit.
+func (catalog *Catalog) OpenTable(
+	ctx context.Context, db *DBEntry, account uint32, name string, id uint64, snapshot types.TS,
+) (*TableEntry, error) {
+	for {
+		table, err := db.PinTable(id)
+		if err == nil {
+			if err = catalog.checkSnapshot(ctx, table, snapshot); err != nil {
+				table.Unpin()
+				return nil, err
+			}
+			return table, nil
+		}
+		if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) || catalog.opener.source == nil {
+			return nil, err
+		}
+		// The load serves all callers, so it does not end with the first one.
+		load := catalog.opener.loads.DoChan(strconv.FormatUint(id, 10), func() (any, error) {
+			if table, err := db.PinTable(id); err == nil {
+				table.Unpin()
+				return nil, nil
+			}
+			table, err := catalog.opener.source.LoadTable(context.WithoutCancel(ctx), db, account, name, id)
+			if err != nil {
+				return nil, err
+			}
+			return nil, db.publishLoadedTable(table)
+		})
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case result := <-load:
+			if result.Err != nil {
+				return nil, result.Err
+			}
+		}
+	}
+}
+
+func (catalog *Catalog) checkSnapshot(ctx context.Context, table *TableEntry, snapshot types.TS) error {
+	floor := table.floor.Load()
+	if floor == nil || snapshot.IsEmpty() || snapshot.GE(floor) {
+		return nil
+	}
+	// The version at the floor is the oldest one in the chain.
+	oldest := table.oldestSchema()
+	version, err := catalog.opener.source.TableVersion(ctx, table.db, oldest.AcInfo.TenantID, oldest.Name, table.ID, snapshot)
+	if err != nil {
+		return err
+	}
+	if version != oldest.Version {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	// Every change of the schema increments the version, so there was none
+	// after the snapshot. Remember this for other old snapshots.
+	for floor != nil && snapshot.LT(floor) && !table.floor.CompareAndSwap(floor, &snapshot) {
+		floor = table.floor.Load()
+	}
+	return nil
+}
+
+func (entry *TableEntry) oldestSchema() (schema *Schema) {
+	entry.RLock()
+	defer entry.RUnlock()
+	entry.LoopChainLocked(func(node *MVCCNode[*TableMVCCNode]) bool {
+		schema = node.BaseNode.Schema
+		return true
+	})
+	return schema
+}
+
+func (e *DBEntry) publishLoadedTable(table *TableEntry) error {
+	e.Lock()
+	err := e.AddEntryLocked(table, nil, true)
+	e.Unlock()
+	if err != nil {
+		return err
+	}
+	if notifier := e.catalog.getMergeNotifier(); notifier != nil {
+		notifier.OnCreateTableCommit(ToMergeTable(table))
+	}
+	return nil
+}
+
+// UnloadTable removes the entry of a table from the catalog, but not the table.
+// It returns false if the table is pinned or always open. The caller must know
+// that everything in the entry is also in finished checkpoints.
+func (e *DBEntry) UnloadTable(table *TableEntry) bool {
+	if e.isSys && table.ID <= pkgcatalog.MO_RESERVED_MAX {
+		return false
+	}
+	e.Lock()
+	defer e.Unlock()
+	node := e.entries[table.ID]
+	if node == nil || node.GetPayload() != table || !table.pins.CompareAndSwap(0, unloadedTable) {
+		return false
+	}
+	e.removeEntryLocked(table, node)
+	return true
+}

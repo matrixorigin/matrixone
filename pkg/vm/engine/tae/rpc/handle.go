@@ -439,6 +439,16 @@ func setAutoIncrEpochDependency(rel handle.Relation, epoch uint32, known bool) e
 	return recorder.SetAutoIncrEpoch(epoch)
 }
 
+// openTable loads a table into the TN catalog if it is not there. The code that
+// commits a transaction only finds tables in the catalog, so every request opens
+// its tables first. The caller releases its pin when the transaction has one.
+func (h *Handle) openTable(
+	ctx context.Context, txn txnif.AsyncTxn, database handle.Database, name string, id uint64,
+) (*catalog.TableEntry, error) {
+	entry := database.GetMeta().(*catalog.DBEntry)
+	return h.db.Catalog.OpenTable(ctx, entry, entry.GetTenantID(), name, id, txn.GetStartTS())
+}
+
 // prepareWriteRelation is the single catalog-generation boundary for every TN
 // write entry. ExpectedEOB from database/relation resolution means that CN sent
 // a physical generation which is no longer visible; it must rebuild the plan.
@@ -458,6 +468,14 @@ func (h *Handle) prepareWriteRelation(
 			req.DatabaseId,
 			req.DatabaseName)))
 	}
+	table, err := h.openTable(ctx, txn, dbase, req.TableName, req.TableID)
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		return nil, err
+	}
+	defer table.Unpin()
 	rel, err := dbase.GetRelationByID(req.TableID)
 	if err != nil {
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
@@ -864,7 +882,13 @@ func (h *Handle) HandleDropRelation(
 		if !c.IsDrop {
 			panic("truncate table should be splitted into drop and create")
 		}
-		if _, err = db.DropRelationByID(c.Id); err != nil {
+		table, err := h.openTable(ctx, txn, db, c.Name, c.Id)
+		if err != nil {
+			return err
+		}
+		_, err = db.DropRelationByID(c.Id)
+		table.Unpin()
+		if err != nil {
 			return err
 		}
 	}
@@ -1233,6 +1257,11 @@ func (h *Handle) HandleAlterTable(
 		return
 	}
 
+	table, err := h.openTable(ctx, txn, dbase, "", req.TableId)
+	if err != nil {
+		return err
+	}
+	defer table.Unpin()
 	if tbl, err = dbase.GetRelationByID(req.TableId); err != nil {
 		return
 	}
