@@ -773,3 +773,37 @@ func TestVarbinaryPrefixIndex_ParentUpdateWithForeignKey(t *testing.T) {
 	_, err = runOneStmt(mock, t, "UPDATE t_fk_parent SET b = 0x0102030406 WHERE id = 1")
 	require.ErrorContains(t, err, "unsupported binary prefix encoding")
 }
+
+func TestCheckConstraintAssertAdmission(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	registerCreateTableWithIndexesForTest(t, mock, "CREATE TABLE src(x INT PRIMARY KEY)", 92200)
+	registerCreateTableWithIndexesForTest(t, mock, "CREATE TABLE dst(b BOOL)", 92210)
+	for _, tc := range []struct{ name, sql string }{
+		{"insert_select", "INSERT IGNORE INTO dst SELECT _check_constraint_assert(x > 0, 'synthetic', TRUE) FROM src"},
+		{"select", "SELECT _check_constraint_assert(FALSE, 'synthetic', TRUE)"},
+		{"prepare", "PREPARE ps_bad FROM 'SELECT _check_constraint_assert(FALSE, ''synthetic'', TRUE)'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runOneStmt(mock, t, tc.sql)
+			require.ErrorContains(t, err, "_check_constraint_assert")
+		})
+	}
+	t.Run("schema_policy", func(t *testing.T) {
+		ctx := context.Background()
+		args := []*plan.Expr{makePlan2BoolConstExprWithType(true), makePlan2StringConstExprWithType("legacy")}
+		strict, err := BindFuncExprImplByPlanExpr(ctx, "_check_constraint_assert", args)
+		require.NoError(t, err)
+		require.NoError(t, checkSchemaExprFunctions(ctx, strict))
+		ignore, err := BindFuncExprImplByPlanExpr(ctx, "_check_constraint_assert", append(args, makePlan2BoolConstExprWithType(true)))
+		require.NoError(t, err)
+		require.Error(t, checkSchemaExprFunctions(ctx, ignore))
+	})
+	t.Run("check_ddl", func(t *testing.T) {
+		registerCreateTableWithIndexesForTest(t, mock, "CREATE TABLE compat(x INT, CONSTRAINT ck CHECK(_check_constraint_assert(x > 0,'legacy')))", 92220)
+		_, err := runOneStmt(mock, t, "ALTER TABLE compat MODIFY COLUMN x BIGINT")
+		require.NoError(t, err)
+	})
+	t.Run("generated_ddl", func(t *testing.T) {
+		registerCreateTableWithIndexesForTest(t, mock, "CREATE TABLE compat_g(x INT, b BOOL GENERATED ALWAYS AS (_check_constraint_assert(x > 0,'legacy')) STORED)", 92230)
+	})
+}
