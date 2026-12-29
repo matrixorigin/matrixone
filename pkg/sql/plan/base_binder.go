@@ -6772,7 +6772,7 @@ func (b *baseBinder) evaluateUnusedSQLUDFArgs(args []*plan.Expr, body *plan.Expr
 		// or a conditional branch inside the argument itself.
 		if hasSubquery(arg) {
 			var err error
-			arg, err = b.builder.bindGuardedSubqueries(arg, b.conditionalSQLUDFCall, make(map[int32]*plan.Expr))
+			arg, err = b.builder.bindGuardedSubqueries(arg, b.conditionalSQLUDFCall, guardedSubqueryScope{memo: make(map[int32]*plan.Expr)})
 			if err != nil {
 				return nil, err
 			}

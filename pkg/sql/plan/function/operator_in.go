@@ -16,6 +16,7 @@ package function
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -33,9 +34,10 @@ type TGenericOfIn interface {
 }
 
 type opOperatorFixedIn[T TGenericOfIn] struct {
-	ready   bool
-	hasNull bool
-	mp      map[T]bool
+	ready        bool
+	hasNull      bool
+	shortDecimal bool
+	mp           map[T]bool
 }
 
 type opOperatorStrIn struct {
@@ -90,6 +92,9 @@ func (op *opOperatorFixedIn[T]) init(tuple *vector.Vector) {
 		}
 		op.mp[v] = true
 	}
+	// Check the original size, not just the number of distinct keys. A
+	// duplicate-heavy input can leave a large, sparsely populated map.
+	op.shortDecimal = tuple.GetType().Oid.IsDecimal() && !op.hasNull && tuple.Length() <= maxLinearDecimalIn
 }
 
 func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
@@ -163,6 +168,10 @@ func (op *opOperatorFixedIn[T]) operatorIn(parameters []*vector.Vector, result v
 		op.init(parameters[1])
 	}
 
+	if op.shortDecimal && length > 1 && !parameters[0].IsConst() && !parameters[0].IsDict() {
+		return op.probeShortDecimals(parameters[0], result.GetResultVector(), length, false)
+	}
+
 	p := vector.GenerateFunctionFixedTypeParameter[T](parameters[0])
 	rs := vector.MustFunctionResult[bool](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -192,6 +201,10 @@ func (op *opOperatorFixedIn[T]) operatorNotIn(parameters []*vector.Vector, resul
 		op.init(parameters[1])
 	}
 
+	if op.shortDecimal && length > 1 && !parameters[0].IsConst() && !parameters[0].IsDict() {
+		return op.probeShortDecimals(parameters[0], result.GetResultVector(), length, true)
+	}
+
 	p := vector.GenerateFunctionFixedTypeParameter[T](parameters[0])
 	rs := vector.MustFunctionResult[bool](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -212,6 +225,35 @@ func (op *opOperatorFixedIn[T]) operatorNotIn(parameters []*vector.Vector, resul
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// For short decimal lists, comparing a few full-width keys costs less
+// than hashing every probe. Longer lists retain the ordinary map lookup.
+const maxLinearDecimalIn = 4
+
+func (op *opOperatorFixedIn[T]) probeShortDecimals(probe, result *vector.Vector, length int, negate bool) error {
+	// The list has no NULLs, so only a NULL probe can yield NULL. A shortened
+	// batch may still have NULL bits beyond its logical length.
+	if probe.HasNull() {
+		if err := nulls.TryExpand(result.GetNulls(), length); err != nil {
+			return err
+		}
+		result.GetNulls().GetBitmap().OrBounded(probe.GetNulls().GetBitmap(), int64(length))
+	}
+	// Read the owned keys once per batch. The list vector may already have
+	// been reused, and we need no second persistent copy of its values.
+	var keys [maxLinearDecimalIn]T
+	members := keys[:0]
+	for key := range op.mp {
+		members = append(members, key)
+	}
+	// The parameter wrapper also handles decimal widening.
+	values := vector.GenerateFunctionFixedTypeParameter[T](probe).UnSafeGetAllValue()[:length]
+	output := vector.MustFixedColWithTypeCheck[bool](result)[:length]
+	for i, v := range values {
+		output[i] = slices.Contains(members, v) != negate
 	}
 	return nil
 }

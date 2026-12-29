@@ -8754,6 +8754,15 @@ func refreshPreparedPlanProjectionTypes(
 					!hasRightType {
 					return plan.Type{}, false
 				}
+				// A multi-target writer concatenates physical row images. A
+				// UNION ALL already bound to the same packed column on both
+				// sides has no cast to unpack it into a SQL CHAR vector.
+				if node.NodeType == plan.Node_UNION_ALL && types.T(currentType.Id).IsRune() {
+					packed := makeTypeByPlan2Type(currentType)
+					if packed.Eq(makeTypeByPlan2Type(leftType)) && packed.Eq(makeTypeByPlan2Type(rightType)) {
+						return setOperationOutputType(node.NodeType, leftType, rightType), true
+					}
+				}
 				branchExprs := []*plan.Expr{childProjectLists[0][col.ColPos]}
 				if hasRightType {
 					branchExprs = append(branchExprs, childProjectLists[1][col.ColPos])

@@ -201,8 +201,15 @@ func (d *dirtyCollector) GetMaxLSN(from, to types.TS) uint64 {
 	return reader.GetMaxLSN()
 }
 
+// getDirty adds the tables with new appendable objects to those of the logtail.
+func (d *dirtyCollector) getDirty(from, to types.TS) (*model.Tree, int) {
+	tree, count := d.sourcer.GetReader(from, to).GetDirty()
+	tree.Merge(d.catalog.TablesWithNewAppendableObjects(from, to))
+	return tree, count
+}
+
 func (d *dirtyCollector) ChangedTables(from, to types.TS) *model.Tree {
-	tree, _ := d.sourcer.GetReader(from, to).GetDirty()
+	tree, _ := d.getDirty(from, to)
 	// The floor advances before rows are removed, so check it after the scan.
 	if floor := d.sourcer.GetDirtyHistoryFloor(); floor.GE(&from) {
 		return nil
@@ -212,8 +219,7 @@ func (d *dirtyCollector) ChangedTables(from, to types.TS) *model.Tree {
 
 func (d *dirtyCollector) ScanInRange(from, to types.TS) (
 	entry *DirtyTreeEntry, count int) {
-	reader := d.sourcer.GetReader(from, to)
-	tree, count := reader.GetDirty()
+	tree, count := d.getDirty(from, to)
 
 	// make a entry
 	entry = &DirtyTreeEntry{

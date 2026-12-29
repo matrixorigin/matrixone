@@ -71,6 +71,8 @@ type Catalog struct {
 
 	// replayTables is set only while the log is replayed.
 	replayTables *replayTables
+
+	newObjects newAppendableObjects
 }
 
 func MockCatalog(dataFactory DataFactory) *Catalog {
