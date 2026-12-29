@@ -1144,6 +1144,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		// removes that row.
 		guardPagination := subID == paginationWindowID &&
 			(!crossedAggregate || len(subCtx.groups) != 0 || aggregateRowDeleted)
+		guardGrouped := len(subCtx.groups) > 0 && len(joinPreds) > 0
 		if subquery.Child != nil {
 			if finalizeProjection {
 				newExpr, err := builder.generateRowComparisonWithProjects(
@@ -1168,15 +1169,9 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 			if err != nil {
 				return 0, nil, err
 			}
-			if guardPagination {
-				for i, project := range projects {
-					if project.GetCol() == nil {
-						continue // A lifted projection already has its own match guard.
-					}
-					projects[i], err = builder.guardCorrelatedPaginationResult(subID, project)
-					if err != nil {
-						return 0, nil, err
-					}
+			if guardPagination || guardGrouped {
+				if err = builder.guardCorrelatedScalarResults(subID, projects, joinPreds, guardPagination); err != nil {
+					return 0, nil, err
 				}
 			}
 			newExpr, err := builder.generateRowComparisonWithProjects(subquery.Op, subquery.Child, projects, true)
@@ -1196,11 +1191,12 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		} else if retExpr == nil {
 			retExpr = GetColExpr(subCtx.results[0].Typ, subCtx.topTag(), 0)
 			retExpr.Typ.NotNullable = false // the scalar join can have no matching row
-			if guardPagination {
-				retExpr, err = builder.guardCorrelatedPaginationResult(subID, retExpr)
-				if err != nil {
+			if guardPagination || guardGrouped {
+				projects := []*plan.Expr{retExpr}
+				if err = builder.guardCorrelatedScalarResults(subID, projects, joinPreds, guardPagination); err != nil {
 					return 0, nil, err
 				}
+				retExpr = projects[0]
 			}
 		}
 		if len(scalarOuterResults) > 0 && scalarOuterResults[0] != nil {
@@ -4958,43 +4954,107 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	return nodeID, preds, err
 }
 
-// guardCorrelatedPaginationResult keeps absence distinct from a real row with
-// NULL values when projection removal moves the scalar above its join.
-func (builder *QueryBuilder) guardCorrelatedPaginationResult(windowID int32, result *plan.Expr) (*plan.Expr, error) {
-	window := builder.qry.Nodes[windowID]
-	inputIDs := window.Children
-	expr := result
-	for expr.GetCol() != nil {
-		projected, children, ok := builder.findProjectedExpr(inputIDs, expr.GetCol())
-		if !ok {
-			return result, nil
+// Projection removal may move a computed scalar above the SINGLE join. Keep
+// the computation lazy, but only run it for an actual right-hand row. A NULL
+// aggregate value alone cannot distinguish an absent group from a real one.
+func (builder *QueryBuilder) guardCorrelatedScalarResults(
+	subID int32, results, joinPreds []*plan.Expr, paginated bool,
+) error {
+	var marker *plan.Expr
+	for i, result := range results {
+		if result.GetCol() == nil {
+			continue // A lifted projection already has its own match guard.
 		}
-		expr, inputIDs = projected, children
+		expr, inputs := result, []int32{subID}
+		for expr.GetCol() != nil {
+			projected, children, ok := builder.findProjectedExpr(inputs, expr.GetCol())
+			if !ok {
+				break
+			}
+			expr, inputs = projected, children
+		}
+		if expr.GetCol() != nil || expr.GetLit().GetIsnull() || !exprCanRemoveProject(expr) {
+			continue
+		}
+
+		if marker == nil {
+			if paginated {
+				window := builder.qry.Nodes[subID]
+				// The row number survives projection removal even when the computation
+				// is still hidden behind a column reference during filter pushdown.
+				if builder.guardedPaginationTags == nil {
+					builder.guardedPaginationTags = make(map[int32]bool)
+				}
+				builder.guardedPaginationTags[window.BindingTags[0]] = true
+				marker = GetColExpr(window.WinSpecList[0].Typ, window.BindingTags[0], window.WindowIdx)
+			} else {
+				var err error
+				marker, err = builder.groupedScalarMarker(subID, joinPreds)
+				if err != nil {
+					return err
+				}
+			}
+			marker.Typ.NotNullable = false
+		}
+		noMatch, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*plan.Expr{DeepCopyExpr(marker)})
+		if err != nil {
+			return err
+		}
+		// Both arms have the scalar's storage type. Bind the lazy selector
+		// directly to avoid SQL conditional coercion (e.g. CHAR to VARCHAR).
+		nullResult := plan.NewLiteralExpr(result.Typ, &plan.Literal{Isnull: true})
+		results[i] = plan.NewFunctionExpr(result.Typ,
+			getFunctionObjRef(function.EncodeOverloadID(function.IFF, 0), "if"),
+			[]*plan.Expr{noMatch, nullResult, result})
 	}
-	if expr.GetLit().GetIsnull() || !exprCanRemoveProject(expr) {
-		return result, nil
+	return nil
+}
+
+func (builder *QueryBuilder) groupedScalarMarker(subID int32, joinPreds []*plan.Expr) (*plan.Expr, error) {
+	agg := builder.findAggNodeBelow(subID)
+	if agg == nil || len(agg.BindingTags) < 2 {
+		return nil, moerr.NewInternalError(builder.GetContext(), "missing grouped scalar aggregate")
+	}
+	// An ordinary equality proves that the matching group key is non-NULL.
+	// Require a direct path to a group slot so inlining cannot recompute it.
+	for _, pred := range splitPlanConjunctions(joinPreds) {
+		fn := pred.GetF()
+		if !IsBuiltinFunction(fn, function.EQUAL) {
+			continue
+		}
+		for _, arg := range fn.Args {
+			if _, ok := builder.scalarAggregateGroupPos(subID, agg, arg.GetCol()); ok {
+				return DeepCopyExpr(arg), nil
+			}
+		}
 	}
 
-	rowNumber := GetColExpr(window.WinSpecList[0].Typ, window.BindingTags[0], window.WindowIdx)
-	rowNumber.Typ.NotNullable = false
-	noMatch, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*plan.Expr{rowNumber})
+	// A null-safe equality can match a NULL key, and an outer-only predicate
+	// has no inner key. MIN(1) is non-NULL and identical on every actual
+	// group, so exporting it cannot split equal rows under DISTINCT. A plain
+	// projected literal could itself be inlined above the join.
+	one, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "min", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
 	if err != nil {
 		return nil, err
 	}
-	// The row number survives projection removal even when the computation
-	// is still hidden behind a column reference during filter pushdown.
-	if builder.guardedPaginationTags == nil {
-		builder.guardedPaginationTags = make(map[int32]bool)
+	marker := GetColExpr(one.Typ, agg.BindingTags[1], int32(len(agg.AggList)))
+	agg.AggList = append(agg.AggList, one)
+	var projects []*plan.Node
+	for id := subID; id != agg.NodeId; {
+		node := builder.qry.Nodes[id]
+		if node.NodeType == plan.Node_PROJECT {
+			projects = append(projects, node)
+		}
+		id = node.Children[0]
 	}
-	builder.guardedPaginationTags[window.BindingTags[0]] = true
+	for i := len(projects) - 1; i >= 0; i-- {
+		project := projects[i]
+		pos := int32(len(project.ProjectList))
+		project.ProjectList = append(project.ProjectList, marker)
+		marker = GetColExpr(marker.Typ, project.BindingTags[0], pos)
+	}
+	return marker, nil
 
-	// Both arms already have the scalar result's storage type. Bind the
-	// lazy selector directly, as for typed UPDATE guards, to preserve its
-	// exact type rather than running SQL conditional coercion.
-	nullResult := plan.NewLiteralExpr(result.Typ, &plan.Literal{Isnull: true})
-	return plan.NewFunctionExpr(result.Typ,
-		getFunctionObjRef(function.EncodeOverloadID(function.IFF, 0), "if"),
-		[]*plan.Expr{noMatch, nullResult, result}), nil
 }
 
 // rewriteCorrelatedPagination preserves the evaluation boundary of LIMIT and
