@@ -73,6 +73,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/docker/go-units"
@@ -104,7 +105,38 @@ func HandleSyncLogTailReq(
 	mgr *Manager,
 	c *catalog.Catalog,
 	req api.SyncLogTailReq,
-	canRetry bool) (resp api.SyncLogTailResp, closeCB func(), err error) {
+	canRetry bool,
+) (resp api.SyncLogTailResp, closeCB func(), err error) {
+	db, err := c.GetDatabaseByID(req.Table.DbId)
+	if err != nil {
+		return
+	}
+	// The response is read from the newest state, so there is no older snapshot.
+	table, err := c.OpenTable(ctx, db, db.GetTenantID(), req.Table.TbName, req.Table.TbId, types.TS{})
+	if err != nil {
+		return
+	}
+	resp, closeCB, err = collectTableLogtail(ctx, ckpClient, mgr, table, req, canRetry)
+	if err != nil || closeCB == nil {
+		table.Unpin()
+		return
+	}
+	// The response refers to the objects of the table until it is closed.
+	closeResp := closeCB
+	return resp, sync.OnceFunc(func() {
+		closeResp()
+		table.Unpin()
+	}), err
+}
+
+func collectTableLogtail(
+	ctx context.Context,
+	ckpClient CheckpointClient,
+	mgr *Manager,
+	tableEntry *catalog.TableEntry,
+	req api.SyncLogTailReq,
+	canRetry bool,
+) (resp api.SyncLogTailResp, closeCB func(), err error) {
 	now := time.Now()
 	logutil.Debugf("[Logtail] begin handle %+v", req)
 
@@ -128,14 +160,7 @@ func HandleSyncLogTailReq(
 	start := types.BuildTS(req.CnHave.PhysicalTime, req.CnHave.LogicalTime)
 	end := types.BuildTS(req.CnWant.PhysicalTime, req.CnWant.LogicalTime)
 	did, tid := req.Table.DbId, req.Table.TbId
-	dbEntry, err := c.GetDatabaseByID(did)
-	if err != nil {
-		return
-	}
-	tableEntry, err := dbEntry.GetTableEntryByID(tid)
-	if err != nil {
-		return
-	}
+	dbEntry := tableEntry.GetDB()
 	// fill table info, as req.Table will be used as the Table field in TableLogtail response.
 	schema := tableEntry.GetLastestSchemaLocked(false)
 	if isCatalogOnlyLogtailRelation(schema) {
@@ -184,7 +209,7 @@ func HandleSyncLogTailReq(
 			flushErr := ckpClient.FlushTable(ctx, 0, did, tid, end)
 			// try again after flushing
 			closeCB()
-			newResp, closeCB, err := HandleSyncLogTailReq(ctx, ckpClient, mgr, c, req, false)
+			newResp, closeCB, err := collectTableLogtail(ctx, ckpClient, mgr, tableEntry, req, false)
 			logutil.Info(
 				"LOGTAIL-WITH-FLUSH",
 				zap.Any("flush-err", flushErr),

@@ -521,6 +521,9 @@ func (e *Engine) Create(ctx context.Context, name string, op client.TxnOperator)
 		op:           op,
 		databaseId:   databaseId,
 		databaseName: name,
+		// Database() returns this entry until commit. A view created
+		// in this transaction must already see a subscription as such.
+		databaseType: typ,
 	})
 	return nil
 }
@@ -624,10 +627,14 @@ func (e *Engine) Database(
 		Ts:        txn.op.SnapshotTS(),
 	}
 
-	catalog := e.GetLatestCatalogCache()
+	catalog, pin, err := e.acquireCatalog(ctx, accountId)
+	if err != nil {
+		return nil, err
+	}
+	defer pin.Release()
 
 	if ok := catalog.GetDatabase(item); !ok {
-		if !catalog.CanServe(types.TimestampToTS(op.SnapshotTS())) {
+		if !catalog.CanServeAccount(pin, types.TimestampToTS(op.SnapshotTS())) {
 			logutil.Info(
 				"engine.database.load.from.storage",
 				zap.String("name", name),
@@ -775,8 +782,16 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 
 	// not found in tableOps, try cache
 	if tableName == "" {
-		catalogCache := e.GetLatestCatalogCache()
+		catalogCache, pin, err := e.acquireCatalog(ctx, accountId)
+		if err != nil {
+			return "", "", nil, err
+		}
+		defer pin.Release()
 		snapshot := txn.op.SnapshotTS()
+		complete, err := catalogCache.EnsureTableID(ctx, pin, tableId, snapshot)
+		if err != nil {
+			return "", "", nil, err
+		}
 		cacheItem := catalogCache.FindTableByID(accountId, tableId, snapshot)
 		if found := cacheItem; found != nil {
 			readFound = func() (*cache.TableItem, error) { return catalogCache.ReadTable(ctx, found, snapshot) }
@@ -801,7 +816,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 				zap.String("snapshot-ts", types.TimestampToTS(op.SnapshotTS()).ToString()),
 				zap.String("txn", op.Txn().DebugString()),
 			)
-		} else if !catalogCache.CanServe(types.TimestampToTS(op.SnapshotTS())) {
+		} else if !complete {
 			// not found in cache, try storage
 			logutil.Info(
 				"engine.relation.load.from.storage",

@@ -80,6 +80,10 @@ RUN if [ "$TYPECHECK" = "1" ]; then \
 RUN mkdir -p /usr/local/lib && \
     cp -r /matrixone/thirdparties/install/lib/*.so /usr/local/lib/ 2>/dev/null || true
 
+# mo-service loads xcall_sdk.so by name with dlopen. ldconfig caches only
+# lib*.so* names, so put it in a directory that the loader searches by default.
+RUN cp /matrixone/cgo/xcall/xcall_sdk.so /usr/lib/
+
 # Run ldconfig to ensure shared libraries are found
 RUN ldconfig
 

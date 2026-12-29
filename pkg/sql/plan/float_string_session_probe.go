@@ -192,7 +192,7 @@ func (b *tableDumpBindingBudget) matchSessionHints(zone *time.Location, locale s
 }
 
 func prepareLegacyFloatSessionProbe(ctx CompilerContext, stored, folded, source *planpb.Expr, search tableDumpSessionCandidate, budget *tableDumpBindingBudget) (*legacyFloatSessionProbe, error) {
-	if source == nil || folded == nil || search.mode&tableDumpBindingPreJSON != 0 {
+	if source == nil || folded == nil || search.mode&tableDumpBindingHistoricalJSON != 0 {
 		return nil, nil
 	}
 	if err := chargeFloatStringRebind(source, budget); err != nil {

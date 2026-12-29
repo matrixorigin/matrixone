@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -154,7 +155,8 @@ type Source struct {
 	// nil means not initialized; non-nil empty means this execution admitted no block filters.
 	remoteBlockFilters []*plan.Expr
 	allowReplayFilter  bool
-	markKeyRuns        bool // the scan has a GroupHaving
+	markKeyRuns        bool // request leading key completeness from the engine
+	witness            *plan2.WitnessPlan
 	node               *plan.Node
 	// indexSearchScanTemplate retains the immutable prepared-plan expressions.
 	// Each execution folds a fresh copy into node.IndexSearchScan.
@@ -224,6 +226,8 @@ type Scope struct {
 	// branch receiver is exhausted, so an outer LIMIT can leave later branches
 	// completely unstarted.
 	LazyPreScopes bool
+	// hiveCatalogWaves identifies lazy branches containing Hive file tasks.
+	hiveCatalogWaves bool
 	// lazyRemote* pins one activated lazy branch to its own remote allocation
 	// generation. Deferred branches must not register or inflate this topology.
 	lazyRemoteFragmentCounts map[string]uint32
@@ -274,6 +278,9 @@ type Scope struct {
 	preserveParentPrefixOnError bool
 
 	RemoteReceivRegInfos []RemoteReceivRegInfo
+	// Describes optional join domains owned entirely by this remote fragment.
+	// Live LocalDomain pointers are never sent over the wire.
+	localJoinDomains []*pipeline.LocalJoinDomain
 }
 
 // ipAddrMatch returns true if the scope should run on the local CN. Historically
@@ -322,6 +329,10 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
+	witness             *plan2.WitnessPlan // local physical choice, cleared after compileQuery
+	witnessMemory       *process.ExecutionTransientMemoryReservation
+	witnessProof        *engine.KeyRunProof
+	closeWitnessReaders func()
 	// Consumer decisions for this compilation only. The cached query retains
 	// its null-aware facts even while physical operators are being built.
 	nullAwarePlain map[*plan.Node]struct{}
@@ -443,6 +454,7 @@ type Compile struct {
 
 	materializedSinkScanNodes map[int32][]int32
 	sequencePublications      map[int32]bool
+	joinRequirements          *joinRequirements
 	materializedSources       map[int32]*materialized.Source
 	// productL2IgnoredOf holds, by product_l2 join node, how it treats the rows its IVF-FLAT index
 	// cannot store.
@@ -485,10 +497,10 @@ type Compile struct {
 	// runtime-filter producers which were actually visited by compilePlanScope.
 	// It is statement-local and excludes physically pruned subtrees.
 	compiledLocalRuntimeFilterNodes []int32
-	// Non-owning, compileQuery-generation evidence for optional deep filters.
-	deepRuntimeFilterTags           map[int32]bool
-	completeDeepRuntimeFilterBuilds map[vm.Operator]bool
-	localRuntimeDomains             []*runtimefilter.LocalDomain
+	// Non-owning, compileQuery-generation evidence for complete broadcast
+	// publishers of optional runtime filters and join domains.
+	completeBroadcastBuilds map[vm.Operator]bool
+	localRuntimeDomains     []*runtimefilter.LocalDomain
 
 	needLockMeta bool
 	needBlock    bool

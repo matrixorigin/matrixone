@@ -131,7 +131,7 @@ func BackupData(
 		if err != nil {
 			return err
 		}
-		return execBackup(ctx, sid, srcFs, dstFs, fileName, int(config.Parallelism), config.BackupTs, config.BackupType, nil, globalIndex, config.copyFiles)
+		return execBackup(ctx, exec, sid, srcFs, dstFs, fileName, int(config.Parallelism), config.BackupTs, config.BackupType, nil, globalIndex, config.copyFiles)
 	})
 }
 
@@ -311,6 +311,7 @@ func (c backupFileCopier) parallelCopyData(ctx context.Context, srcFs, dstFs fil
 
 func execBackup(
 	ctx context.Context,
+	exec executor.SQLExecutor,
 	sid string,
 	srcFs, dstFs fileservice.FileService,
 	names []string,
@@ -356,7 +357,7 @@ func execBackup(
 			zap.Any("rewrite checkpoint cost", reWriteDuration))
 	}()
 	// The special checkpoint is rewritten to its start timestamp. Objects
-	// dropped before that timestamp are absent from the restored snapshot and
+	// dropped before that timestamp are absent from the live snapshot and
 	// may already have been collected by GC. Objects dropped at or after it
 	// remain live after the rewrite and must still be copied.
 	var cnLoc, mergeStart, mergeEnd string
@@ -383,6 +384,10 @@ func execBackup(
 	}
 
 	startTime := time.Now()
+	pitr, err := backupPITR(ctx, exec, start)
+	if err != nil {
+		return err
+	}
 	baseTS := ts
 	// When rewriting the checkpoint and trimming the aobject,
 	// you need to collect the atombstone in the last checkpoint
@@ -419,6 +424,9 @@ func execBackup(
 		if err != nil {
 			return err
 		}
+		if pitr != nil {
+			pitr.AddCheckpoint(key, uint32(version), oneNames)
+		}
 		oNames = append(oNames, oneNames...)
 		if i == len(names)-1 {
 			lastData = data
@@ -426,16 +434,8 @@ func execBackup(
 	}
 	loadDuration += time.Since(startTime)
 
-	// Selection owns snapshot visibility and incremental/global bypasses. Validate
-	// only those candidates before consulting destination state for the final copy.
-	files = selectBackupObjects(oNames, start, nil, globalIndex)
-	dstHave, err := loadLocalResumeObjects(ctx, dstFs, files, globalIndex)
-	if err != nil {
-		return err
-	}
 	startTime = time.Now()
-	files = selectBackupObjects(oNames, start, dstHave, globalIndex)
-
+	files = selectBackupObjects(oNames, start, nil, globalIndex)
 	// Pin the metadata and copy the exact predecessor's history before the
 	// potentially long data copy. These root-level index objects are not part
 	// of LoadCheckpointEntriesFromKey or the ckp directory itself.
@@ -448,6 +448,24 @@ func execBackup(
 	)
 	if err != nil {
 		return err
+	}
+
+	if pitr != nil {
+		if err := addPITRPrefix(ctx, sid, dstFs, checkpointMetaFiles, pitr, start); err != nil {
+			return err
+		}
+		if err := pitr.AddFiles(ctx, sid, srcFs, files); err != nil {
+			return err
+		}
+	}
+	dstHave, err := loadLocalResumeObjects(ctx, dstFs, files, globalIndex)
+	if err != nil {
+		return err
+	}
+	for name, file := range files {
+		if dstHave[name] || (globalIndex != nil && globalIndex.Has(name)) {
+			file.NeedCopy = false
+		}
 	}
 
 	// copy data
@@ -480,7 +498,8 @@ func execBackup(
 			checkpointFiles []string
 			tnLocation      objectio.Location
 		)
-		cnLocation, tnLocation, checkpointFiles, err = logtail.ReWriteCheckpointAndBlockFromKey(ctx, sid, srcFs, dstFs,
+		rewriteFS := &rewriteChecksumFS{FileService: dstFs}
+		cnLocation, tnLocation, checkpointFiles, err = logtail.ReWriteCheckpointAndBlockFromKey(ctx, sid, srcFs, rewriteFS,
 			cnLocation, lastData, uint32(version), start)
 		if err != nil {
 			return err
@@ -490,8 +509,13 @@ func execBackup(
 			if err != nil {
 				return err
 			}
+			sum, err := rewriteFS.checksum(ctx, name, dentry.Size)
+			if err != nil {
+				return err
+			}
 			taeFileList = append(taeFileList, &taeFile{
 				path:     dentry.Name,
+				checksum: sum,
 				size:     dentry.Size,
 				needCopy: true,
 				ts:       start,
@@ -517,7 +541,7 @@ func execBackup(
 			return err
 		}
 		taeFileList = append(taeFileList, newHistoryFiles...)
-		file, err := checkpoint.MergeCkpMeta(ctx, sid, dstFs, cnLocation, tnLocation, start, end, tableIDLocation)
+		file, err := checkpoint.MergeCkpMeta(ctx, sid, rewriteFS, cnLocation, tnLocation, start, end, tableIDLocation)
 		if err != nil {
 			return err
 		}
@@ -525,8 +549,13 @@ func execBackup(
 		if err != nil {
 			return err
 		}
+		sum, err := rewriteFS.checksum(ctx, file, dentry.Size)
+		if err != nil {
+			return err
+		}
 		taeFileList = append(taeFileList, &taeFile{
 			path:     "ckp/" + dentry.Name,
+			checksum: sum,
 			size:     dentry.Size,
 			needCopy: true,
 			ts:       start,

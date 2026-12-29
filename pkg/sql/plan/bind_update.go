@@ -930,6 +930,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	// row after UPDATE FROM/source dedup, not a discarded joined candidate.
 	// Tables without generated columns retain their existing projection path.
 	deferSingleGeneratedAutomatic := false
+	materializeGeneratedInputs := false
 	if !isMultiTargetUpdate {
 		for i, alias := range dmlCtx.aliases {
 			if len(dmlCtx.updateCol2Expr[i]) == 0 {
@@ -938,6 +939,9 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			tableDef := dmlCtx.tableDefs[i]
 			hasGenerated := slices.ContainsFunc(tableDef.Cols, func(col *plan.ColDef) bool { return col.GeneratedCol != nil })
 			if hasGenerated {
+				// Even a single SET expression must be evaluated only once.
+				// Joined updates already materialize it at source deduplication.
+				materializeGeneratedInputs = !updateHasMultipleSourceTables(stmt)
 				for _, col := range tableDef.Cols {
 					if _, assigned := newColName2Idx[alias+"."+col.Name]; !assigned && col.OnUpdate != nil && col.OnUpdate.Expr != nil {
 						deferSingleGeneratedAutomatic = true
@@ -949,11 +953,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	}
 	appendAutomaticAssignments := func(guard bool) error {
 		changedPredicates := make(map[string]*plan.Expr)
-		// Sequential generated recomputation must consume the materialized
-		// assignment image rather than inline a second volatile RHS copy.
-		needsAutomaticConsumer := sequentialAssignments && slices.ContainsFunc(dmlCtx.tableDefs[0].Cols, func(col *plan.ColDef) bool {
-			return col.GeneratedCol != nil
-		})
+		needsAutomaticConsumer := materializeGeneratedInputs
 		for i, alias := range dmlCtx.aliases {
 			if len(dmlCtx.updateCol2Expr[i]) == 0 {
 				continue

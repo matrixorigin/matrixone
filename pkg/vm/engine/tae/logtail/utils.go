@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/intervals"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 const DefaultCheckpointBlockRows = 10000
@@ -124,15 +126,23 @@ func registerCheckpointDataReferVersion(version uint32, schemas []*catalog.Schem
 	checkpointDataReferVersions[version] = checkpointDataRefer
 }
 
+// IncrementalCheckpointDataFactory collects the changes between start and end.
+// tables has all tables that changed in this range, or is nil if that is not known.
 func IncrementalCheckpointDataFactory(
 	start, end types.TS,
 	size int,
 	fs fileservice.FileService,
+	tables *model.Tree,
 ) func(c *catalog.Catalog) (*CheckpointData_V2, error) {
 	return func(c *catalog.Catalog) (data *CheckpointData_V2, err error) {
 		collector := NewBaseCollector_V2(start, end, size, fs)
 		defer collector.Close()
-		if err = collector.Collect(c); err != nil {
+		if tables != nil {
+			err = collector.CollectTables(c, tables)
+		} else {
+			err = collector.Collect(c)
+		}
+		if err != nil {
 			return
 		}
 		data = collector.OrphanData()
@@ -161,6 +171,9 @@ func GlobalCheckpointDataFactory(
 	fs fileservice.FileService,
 ) func(c *catalog.Catalog) (*CheckpointData_V2, error) {
 	return func(c *catalog.Catalog) (data *CheckpointData_V2, err error) {
+		if c.HasUnloadedTables() {
+			return nil, moerr.NewInternalErrorNoCtx("the catalog does not have all tables for a global checkpoint")
+		}
 		collector := NewGlobalCollector_V2(fs, end, versionInterval)
 		defer collector.Close()
 		if err = collector.Collect(c); err != nil {

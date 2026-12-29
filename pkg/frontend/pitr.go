@@ -1000,7 +1000,6 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	dbName := string(stmt.DatabaseName)
 	tblName := string(stmt.TableName)
 
-	isClusterRestore := false
 	isNeedToCleanToDatabase := true
 
 	// restore as a txn
@@ -1169,7 +1168,6 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 				*accountRecord,
 				uint64(toAccountId),
 				nil,
-				isClusterRestore,
 				isNeedToCleanToDatabase,
 			)
 			if rtnErr != nil {
