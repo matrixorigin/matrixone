@@ -34,26 +34,22 @@ import (
 func createTextDefault(ctx CompilerContext, db string, stmt *tree.CreateTable, table *TableDef) string {
 	d := enumCreateTableDefault(stmt.Options)
 	if inherited := stmt.InheritedTableDefault; inherited != nil {
-		if inherited.DatabaseBinDefault {
-			table.FeatureFlag |= features.DatabaseBinDefault
-		}
-		return effectiveTextDefault(table, d)
-	}
-	if d.collation != "" || d.charset != "" || db == "" || stmt.Param != nil || stmt.IcebergParam != nil || stmt.MongoDBParam != nil {
-		return strings.ToLower(d.collation)
-	}
-	if getter, ok := ctx.(databaseCreateSQLGetter); ok {
+		table.FeatureFlag |= inherited.DatabaseTextDefaults
+	} else if getter, ok := ctx.(databaseCreateSQLGetter); ok && d.collation == "" && d.charset == "" &&
+		db != "" && stmt.Param == nil && stmt.IcebergParam == nil && stmt.MongoDBParam == nil {
 		if sql, err := getter.GetDatabaseCreateSql(db, nil); err == nil && strings.Contains(strings.ToLower(sql), "collate") {
 			_, name, valid := sysview.ExtractDeclaredDatabaseCharsetCollation(ctx.GetContext(), sql)
 			if valid {
-				if name == "utf8mb4_bin" {
+				switch name {
+				case "utf8mb4_bin":
 					table.FeatureFlag |= features.DatabaseBinDefault
+				case "utf8mb4_general_ci":
+					table.FeatureFlag |= features.DatabaseGeneralCIDefault
 				}
-				return name
 			}
 		}
 	}
-	return ""
+	return effectiveTextDefault(table, d)
 }
 
 // ALTER uses the original table declaration, not the current database.
@@ -67,11 +63,16 @@ func applyAlterTextDefault(ctx context.Context, table *TableDef, typ *Type, attr
 }
 
 func effectiveTextDefault(table *TableDef, d enumDDLDefault) string {
-	if d.collation == "" && d.charset == "" &&
-		(table.FeatureFlag&features.DatabaseBinDefault != 0 || table.DefaultCharset == types.EnumCollationGeneralCI) {
-		return types.EnumCollationName(table.DefaultCharset)
+	if d.collation != "" || d.charset != "" {
+		return strings.ToLower(d.collation)
 	}
-	return strings.ToLower(d.collation)
+	switch table.FeatureFlag & features.DatabaseTextDefaults {
+	case features.DatabaseBinDefault:
+		return "utf8mb4_bin"
+	case features.DatabaseGeneralCIDefault:
+		return "utf8mb4_general_ci"
+	}
+	return ""
 }
 
 func applyTextDefault(typ *Type, attrs []tree.ColumnAttribute, fallback string) {
@@ -98,10 +99,22 @@ func applyTextDefault(typ *Type, attrs []tree.ColumnAttribute, fallback string) 
 	}
 }
 
+// Use the scan's bytewise comparison for raw text keys without changing
+// the column definition. Replayed expressions retain their saved binding.
+func freshSchemaColumns(ctx context.Context, table *TableDef, cols []*ColDef) []*ColDef {
+	inputs := &TableDef{Cols: cols, Pkey: table.Pkey, Indexes: table.Indexes, Createsql: table.Createsql}
+	bound, _ := bindTextColumns(ctx, inputs, true)
+	return bound.Cols
+}
+
 // Bind from the catalog once, keeping the logical Unicode comparison
 // separate from the vector encoding shared with general_ci. A raw primary
 // or full unique key must still address one stored value on upgraded tables.
 func bindTableTextColumns(ctx context.Context, table *TableDef) (*TableDef, []bool) {
+	return bindTextColumns(ctx, table, false)
+}
+
+func bindTextColumns(ctx context.Context, table *TableDef, schemaExpr bool) (*TableDef, []bool) {
 	bound := table
 	var unicodeCI []bool
 	var declared map[string]string
@@ -111,14 +124,22 @@ func bindTableTextColumns(ctx context.Context, table *TableDef) (*TableDef, []bo
 			continue
 		}
 		if col.Typ.Scale == types.UTF8MB4BinColumnScale && col.Typ.EnumEncoding == types.EnumCollationLegacy {
-			if !hasRawTextKey(table, col.Name, false) {
-				if bound == table {
-					bound = CloneTableDefForPlan(table, true)
-				}
-				text := *col
-				text.Typ.EnumEncoding = types.EnumCollationUTF8Bin
-				bound.Cols[i] = &text
+			raw := hasRawTextKey(table, col.Name, false)
+			if raw && !schemaExpr {
+				continue
 			}
+			if bound == table {
+				bound = CloneTableDefForPlan(table, true)
+			}
+			text := *col
+			if raw {
+				// Don't let the schema binder promote a raw key based on
+				// its storage marker. Scans must keep the physical scale.
+				text.Typ = storedExprType(text.Typ)
+			} else {
+				text.Typ.EnumEncoding = types.EnumCollationUTF8Bin
+			}
+			bound.Cols[i] = &text
 			continue
 		}
 		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI {

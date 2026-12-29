@@ -147,5 +147,30 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		require.Equal(t, 1, n)
 		_, err = conn.ExecContext(ctx, "insert into checked_pair(id,a) values(2,'a')")
 		require.ErrorContains(t, err, "3819")
+
+		for _, tc := range []struct{ table, columns string }{
+			{"raw_bin", "k varchar(8) primary key, g bool as (k='A') stored"},
+			{"raw_ci", "g bool as (k='A') stored, k varchar(8) collate utf8mb4_general_ci, primary key(k)"},
+		} {
+			t.Run(tc.table, func(t *testing.T) {
+				exec := func(q string) {
+					t.Helper()
+					_, err := conn.ExecContext(ctx, q)
+					require.NoError(t, err, q)
+				}
+				exec("create table " + tc.table + "(" + tc.columns + ")")
+				exec("insert into " + tc.table + "(k) values('A'),('A '),('a')")
+				var direct, generated, mismatched int
+				require.NoError(t, conn.QueryRowContext(ctx, "select sum(k='A'),sum(g),sum(g<>(k='A')) from "+tc.table).Scan(&direct, &generated, &mismatched))
+				require.Equal(t, []int{1, 1, 0}, []int{direct, generated, mismatched})
+				exec("alter table " + tc.table + " add column h bool as (k='A') stored, algorithm=copy")
+				require.NoError(t, conn.QueryRowContext(ctx, "select sum(g),sum(h),sum(h<>(k='A')) from "+tc.table).Scan(&generated, &direct, &mismatched))
+				require.Equal(t, []int{1, 1, 0}, []int{generated, direct, mismatched})
+			})
+		}
+		exec("create table checked_key(k varchar(8), check(k<>'A'), primary key(k))")
+		exec("insert into checked_key values('A ')")
+		_, err = conn.ExecContext(ctx, "insert into checked_key values('A')")
+		require.ErrorContains(t, err, "3819")
 	})
 }

@@ -26,20 +26,34 @@ import (
 
 func TestDatabaseBinaryDefaultSurvivesAddColumn(t *testing.T) {
 	for _, tc := range []struct {
-		name, database string
-		transform      int
+		name, database, server string
+		transform              int
 	}{
-		{"inherited", "create database tpch collate utf8mb4_bin", binPadWeightPart},
-		{"undeclared", "create database tpch", 0},
+		{"inherited", "create database tpch collate utf8mb4_bin", "utf8mb4_bin", binPadWeightPart},
+		{"undeclared", "create database tpch", "utf8mb4_bin", 0},
+		{"server only", "create database tpch", "utf8mb4_general_ci", 0},
+		{"binary over unsupported server", "create database tpch collate utf8mb4_bin", "utf8mb4_0900_ai_ci", binPadWeightPart},
+		{"general over unsupported server", "create database tpch collate utf8mb4_general_ci", "utf8mb4_0900_ai_ci", generalCIWeightPart},
+		{"general over binary server", "create database tpch collate utf8mb4_general_ci", "utf8mb4_bin", generalCIWeightPart},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(false)
+			mock.ctxt.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+				if name == "collation_server" {
+					return tc.server, nil
+				}
+				return (&MockCompilerContext{}).ResolveVariable(name, system, global)
+			}
 			mock.ctxt.GetDatabaseCreateSqlFunc = func(string, *Snapshot) (string, error) {
 				return tc.database, nil
 			}
 			const ddl = "create table pad_cols(id int primary key, a varchar(8))"
 			src, err := buildTestCreateTableStmt(mock, ddl)
 			require.NoError(t, err)
+			charset, unsupported, err := enumTableDefault(mock.CurrentContext(), nil)
+			require.NoError(t, err)
+			require.Equal(t, charset, src.DefaultCharset)
+			require.Equal(t, unsupported, src.EnumUnsupportedDefault)
 			src.Createsql = ddl
 			registerCopyTestTable(mock, src)
 			mock.ctxt.GetDatabaseCreateSqlFunc = func(string, *Snapshot) (string, error) {
@@ -48,10 +62,20 @@ func TestDatabaseBinaryDefaultSurvivesAddColumn(t *testing.T) {
 			built, err := runOneStmt(mock, t, "alter table pad_cols add column b varchar(8), algorithm=copy")
 			require.NoError(t, err)
 			dst := built.GetDdl().GetAlterTable().CopyTableDef
+			require.Equal(t, FindColumn(src.Cols, "a").Typ.Scale, FindColumn(dst.Cols, "b").Typ.Scale)
+			require.Equal(t, FindColumn(src.Cols, "a").Typ.EnumEncoding, FindColumn(dst.Cols, "b").Typ.EnumEncoding)
+			dst.Name = "pad_cols"
+			registerCopyTestTable(mock, dst)
+			built, err = runOneStmt(mock, t, "alter table pad_cols modify column a varchar(16), algorithm=copy")
+			require.NoError(t, err)
+			dst = built.GetDdl().GetAlterTable().CopyTableDef
+			require.Equal(t, charset, dst.DefaultCharset)
+			require.Equal(t, unsupported, dst.EnumUnsupportedDefault)
 			dst.Name = "pad_cols"
 			registerCopyTestTable(mock, dst)
 			for _, name := range []string{"a", "b"} {
 				require.Equal(t, FindColumn(src.Cols, "a").Typ.Scale, FindColumn(dst.Cols, name).Typ.Scale, name)
+				require.Equal(t, FindColumn(src.Cols, "a").Typ.EnumEncoding, FindColumn(dst.Cols, name).Typ.EnumEncoding, name)
 				index, err := runOneStmt(mock, t, "create unique index uk on pad_cols("+name+")")
 				require.NoError(t, err)
 				require.Equal(t, tc.transform, textWeightTransform(index.GetDdl().GetCreateIndex().GetIndex().TableDef.Indexes[0]), name)
@@ -268,6 +292,9 @@ func TestBindRawTextKeys(t *testing.T) {
 			tc.table.Cols = []*ColDef{col, other}
 			bound, _ := bindTableTextColumns(t.Context(), &tc.table)
 			require.Equal(t, tc.want, bound.Cols[0].Typ.EnumEncoding)
+			inputs := freshSchemaColumns(t.Context(), &tc.table, tc.table.Cols)
+			require.Equal(t, tc.want, inputs[0].Typ.EnumEncoding)
+			require.Same(t, other, inputs[1])
 			require.Equal(t, types.EnumCollationGeneralCI, tc.table.Cols[0].Typ.EnumEncoding)
 			require.Same(t, other, bound.Cols[1])
 			if tc.want == types.EnumCollationGeneralCI {

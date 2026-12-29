@@ -1650,10 +1650,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	textDefault := createTextDefault(ctx, createTable.Database, stmt, createTable.TableDef)
-	// Persist the inherited database default for SHOW CREATE, LIKE and ALTER COPY.
-	if stmt.InheritedTableDefault == nil && (textDefault == "utf8mb4_general_ci" || textDefault == "utf8mb4_bin") && createTable.TableDef.EnumUnsupportedDefault == nil {
-		createTable.TableDef.DefaultCharset = uint32(types.TextCollationForName(textDefault))
-	}
 	fallback, fallbackErr := enumDefaultForTable(ctx, createTable.TableDef)
 	if fallbackErr != nil {
 		return fallbackErr
@@ -1664,6 +1660,15 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	var allColDefs []*ColDef
 	var isGeneratedCol []bool
 	for _, item := range stmt.Defs {
+		// Expressions can precede both the key declaration and its columns.
+		if pk, ok := item.(*tree.PrimaryKeyIndex); ok {
+			if len(primaryKeys) > 0 {
+				return moerr.NewInvalidInput(ctx.GetContext(), "more than one primary key defined")
+			}
+			for _, key := range pk.KeyParts {
+				primaryKeys = append(primaryKeys, key.ColName.ColName())
+			}
+		}
 		if def, ok := item.(*tree.ColumnTableDef); ok {
 			cType, err := getCreateColumnType(ctx.GetContext(), stmt, def, fallback)
 			if alias, ok := mysqlBooleanColumn(ctx, def); ok {
@@ -1693,6 +1698,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				switch attr.(type) {
 				case *tree.AttributeGeneratedAlways:
 					isGen = true
+				case *tree.AttributePrimaryKey, *tree.AttributeKey:
+					if len(primaryKeys) > 0 {
+						return moerr.NewInvalidInput(ctx.GetContext(), "more than one primary key defined")
+					}
+					primaryKeys = append(primaryKeys, def.Name.ColName())
 				case *tree.AttributeAutoIncrement:
 					cType.AutoIncr = true
 				}
@@ -1702,6 +1712,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 
+	if len(primaryKeys) > 0 {
+		// Only the names are needed until the physical key is built below.
+		createTable.TableDef.Pkey = &PrimaryKeyDef{Names: primaryKeys}
+	}
 	genColIdx := 0 // tracks the current column's position in allColDefs
 	for _, item := range stmt.Defs {
 		switch def := item.(type) {
@@ -1727,7 +1741,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					return moerr.NewInvalidInputf(ctx.GetContext(), "bit width (%d) is too long (max = %d) ", colType.GetWidth(), types.MaxBitLen)
 				}
 			}
-			var pks []string
 			var comment string
 			var auto_incr bool
 			var isGenerated bool
@@ -1776,7 +1789,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					if isGeometryPlanType(&colType) {
 						return moerr.NewNotSupported(ctx.GetContext(), fmt.Sprintf("GEOMETRY column '%s' cannot be in primary key", colNameOrigin))
 					}
-					pks = append(pks, colName)
 				case *tree.AttributeComment:
 					comment = attribute.CMT.String()
 					if getNumOfCharacters(comment) > maxLengthOfColumnComment {
@@ -1801,12 +1813,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					})
 				}
 			}
-			if len(pks) > 0 {
-				if len(primaryKeys) > 0 {
-					return moerr.NewInvalidInput(ctx.GetContext(), "more than one primary key defined")
-				}
-				primaryKeys = pks
-			}
 
 			var defaultValue *plan.Default
 			var onUpdateExpr *plan.OnUpdate
@@ -1815,7 +1821,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			if isGenerated {
 				// Build generated column expression using the full column list
 				// so that base columns defined later can be referenced (forward reference).
-				generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetContext(), stmt.InheritedGenerated)
+				inputs := allColDefs
+				if stmt.InheritedGenerated[colName].Expr == nil {
+					inputs = freshSchemaColumns(ctx.GetContext(), createTable.TableDef, allColDefs)
+				}
+				generatedCol, err = buildGeneratedExpr(def, colType, inputs, ctx.GetContext(), stmt.InheritedGenerated)
 				if err != nil {
 					return err
 				}
@@ -1960,9 +1970,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			genColIdx++
 		case *tree.PrimaryKeyIndex:
-			if len(primaryKeys) > 0 {
-				return moerr.NewInvalidInput(ctx.GetContext(), "more than one primary key defined")
-			}
 			pksMap := map[string]bool{}
 			for _, key := range def.KeyParts {
 				name := key.ColName.ColName() // name of primary key column
@@ -1976,7 +1983,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					}
 				}
 
-				primaryKeys = append(primaryKeys, name)
 				pksMap[name] = true
 			}
 		case *tree.Index:
@@ -2488,9 +2494,13 @@ func appendCheckDefWithContext(
 }
 
 func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, columnPos int) (*plan.Expr, error) {
+	cols := tableDef.Cols
+	if ctx.Value(legacyBinBindingKey{}) == nil {
+		cols = freshSchemaColumns(ctx, tableDef, cols)
+	}
 	colNames := make([]string, len(tableDef.Cols))
 	colTypes := make([]plan.Type, len(tableDef.Cols))
-	for i, col := range tableDef.Cols {
+	for i, col := range cols {
 		// Keep the schema ordinal when COPY adds a column after the row ID.
 		if col.Name != catalog.Row_ID {
 			colNames[i] = col.Name

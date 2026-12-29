@@ -839,7 +839,7 @@ func buildShowColumns(stmt *tree.ShowColumns, ctx CompilerContext) (*Plan, error
 
 func showColumnCollationSQL(ctx context.Context, table *TableDef) string {
 	declared, tableDefault := declaredColumnCollations(ctx, table)
-	collation := tableDefault.collation
+	collation := effectiveTextDefault(table, tableDefault)
 	if collation == "utf8_general_ci" {
 		collation = "utf8mb4_general_ci"
 	}

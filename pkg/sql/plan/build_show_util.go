@@ -217,6 +217,7 @@ func constructCreateTableSQLWithAutoIncrement(
 	var tableDefaultClause, redundantCollation string
 	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
 		catalogCollation := types.EnumCollationName(tableDef.DefaultCharset)
+		databaseTextDefault := effectiveTextDefault(tableDef, enumDDLDefault{})
 		switch {
 		case savedTableDefault != nil && !showCreate:
 			// Preserve an absent declaration when the caller reconstructs a
@@ -229,6 +230,9 @@ func constructCreateTableSQLWithAutoIncrement(
 			}
 			tableDefaultClause = formatDeclaredTableDefault(declared)
 			redundantCollation = declared.collation
+		case databaseTextDefault != "":
+			tableDefaultClause = formatDeclaredTableDefault(enumDDLDefault{collation: databaseTextDefault})
+			redundantCollation = databaseTextDefault
 		case tableDef.EnumUnsupportedDefault != nil:
 			unsupported := tableDef.EnumUnsupportedDefault
 			tableDefaultClause = formatDeclaredTableDefault(enumDDLDefault{charset: unsupported.Charset, collation: unsupported.Collation})

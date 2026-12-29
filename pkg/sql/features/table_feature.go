@@ -22,9 +22,10 @@ const (
 	DataStreamExternal = 1 << iota
 	ForeignExternal    = 1 << iota
 	KafkaExternal      = 1 << iota
-	// Distinguish inherited PAD SPACE from the legacy server fallback,
-	// which also reports utf8mb4_bin in DefaultCharset.
-	DatabaseBinDefault = 1 << iota
+	// Database text defaults are independent of the ENUM/SET server fallback.
+	DatabaseBinDefault       = 1 << iota
+	DatabaseGeneralCIDefault = 1 << iota
+	DatabaseTextDefaults     = DatabaseBinDefault | DatabaseGeneralCIDefault
 )
 
 func IsPartitioned(f uint64) bool {

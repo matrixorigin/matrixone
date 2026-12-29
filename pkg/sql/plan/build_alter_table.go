@@ -861,7 +861,7 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 	for _, col := range target.Cols {
 		ast := alterCtx.pendingGenerated[alterCtx.generatedIdentity[col.Name]]
 		if ast != nil {
-			bound, err := bindGeneratedExpr(ast, col.Typ, target.Cols, ctx)
+			bound, err := bindGeneratedExpr(ast, col.Typ, freshSchemaColumns(ctx, target, target.Cols), ctx)
 			if err != nil {
 				return err
 			}

@@ -987,14 +987,14 @@ type InheritedTableDefault struct {
 	// must use the same spelling for every member of a renamed index.
 	IndexNames             map[string]string
 	TextColumns            map[string]planpb.Type
-	DatabaseBinDefault     bool
+	DatabaseTextDefaults   uint64
 	DefaultCharset         uint32
 	EnumUnsupportedDefault *planpb.EnumUnsupportedDefault
 }
 
 func NewInheritedTableDefault(table *planpb.TableDef) *InheritedTableDefault {
 	inherited := &InheritedTableDefault{
-		DatabaseBinDefault:     table.FeatureFlag&features.DatabaseBinDefault != 0,
+		DatabaseTextDefaults:   table.FeatureFlag & features.DatabaseTextDefaults,
 		DefaultCharset:         table.DefaultCharset,
 		EnumUnsupportedDefault: table.EnumUnsupportedDefault,
 	}
