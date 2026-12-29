@@ -198,8 +198,49 @@ execute scoped using @delta, @lo;
 1  ¦  5  𝄀
 2  ¦  null
 deallocate prepare scoped;
+select a.id, (select sum(n) from graph_table(scope_graph match (a) columns (
+(with c as (select a.id from (select a.id) a)
+select max(n) from graph_table(scope_graph match (b)
+columns ((select max(id) from c) as n)) u) as n)) t) as total from v a order by 1;
+➤ id[4,32,0]  ¦  total[3,32,0]  𝄀
+1  ¦  3  𝄀
+2  ¦  3
 drop property graph scope_graph;
 drop table v;
+create table typed_vertex (id int primary key, dst int, ts timestamp(6) not null,
+d date as (date(ts)) virtual, color enum('red','green'), flags set('x','y'));
+insert into typed_vertex (id,dst,ts,color,flags) values
+(1,2,'2024-03-01 12:00:00','green','x'), (2,1,'2024-03-02 12:00:00','red','y');
+create property graph typed_graph vertex tables (
+typed_vertex as n key (id) label node properties (id,d,color,flags),
+typed_vertex as m key (id) label other properties (id))
+edge tables (typed_vertex as r key (id) source key (id) references n (id)
+destination key (dst) references n (id) label link properties (id));
+select * from graph_table(typed_graph match any shortest (s is node)->*(t)
+where s.d in (select x from (select t.d as x) t) columns (s.id as src,t.id as dst)) gt order by 1,2;
+➤ src[4,32,0]  ¦  dst[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select * from graph_table(typed_graph match any shortest (s is node)->+(t)
+where s.color in (select x from (select t.color as x) t)
+columns (s.color as src,t.color as dst)) gt order by 1,2;
+➤ src[1,5,0]  ¦  dst[1,5,0]  𝄀
+red  ¦  red  𝄀
+green  ¦  green
+select * from graph_table(typed_graph match any shortest (s is node)->*(t)
+where s.flags in (select x from (select t.flags as x) t) columns (s.id as src,t.id as dst)) gt order by 1,2;
+➤ src[4,32,0]  ¦  dst[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+select * from graph_table(typed_graph match (t) columns (t.id as src,
+(select x from (select t.color as x) t) as c, (select y from (select t.flags as y) t) as f)) gt order by 1,2;
+➤ src[4,32,0]  ¦  c[12,65535,0]  ¦  f[12,65535,0]  𝄀
+1  ¦  null  ¦  null  𝄀
+1  ¦  green  ¦  x  𝄀
+2  ¦  null  ¦  null  𝄀
+2  ¦  red  ¦  y
+drop property graph typed_graph;
+drop table typed_vertex;
 select * from graph_table(org_graph match (a where a.id <= 2) columns (
 (select a.id order by id) as sorted_id,
 (select a.id group by a.id having id = 2) as matching_id)) order by sorted_id;

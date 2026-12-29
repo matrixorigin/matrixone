@@ -99,8 +99,35 @@ execute scoped using @delta, @lo;
 set @delta = 3, @lo = 4;
 execute scoped using @delta, @lo;
 deallocate prepare scoped;
+-- A CTE is bound where it is declared, even when its reader is another graph.
+select a.id, (select sum(n) from graph_table(scope_graph match (a) columns (
+    (with c as (select a.id from (select a.id) a)
+        select max(n) from graph_table(scope_graph match (b)
+            columns ((select max(id) from c) as n)) u) as n)) t) as total from v a order by 1;
 drop property graph scope_graph;
 drop table v;
+
+-- A predicate that needs the destination still reads the original column types.
+create table typed_vertex (id int primary key, dst int, ts timestamp(6) not null,
+    d date as (date(ts)) virtual, color enum('red','green'), flags set('x','y'));
+insert into typed_vertex (id,dst,ts,color,flags) values
+    (1,2,'2024-03-01 12:00:00','green','x'), (2,1,'2024-03-02 12:00:00','red','y');
+create property graph typed_graph vertex tables (
+    typed_vertex as n key (id) label node properties (id,d,color,flags),
+    typed_vertex as m key (id) label other properties (id))
+    edge tables (typed_vertex as r key (id) source key (id) references n (id)
+        destination key (dst) references n (id) label link properties (id));
+select * from graph_table(typed_graph match any shortest (s is node)->*(t)
+    where s.d in (select x from (select t.d as x) t) columns (s.id as src,t.id as dst)) gt order by 1,2;
+select * from graph_table(typed_graph match any shortest (s is node)->+(t)
+    where s.color in (select x from (select t.color as x) t)
+    columns (s.color as src,t.color as dst)) gt order by 1,2;
+select * from graph_table(typed_graph match any shortest (s is node)->*(t)
+    where s.flags in (select x from (select t.flags as x) t) columns (s.id as src,t.id as dst)) gt order by 1,2;
+select * from graph_table(typed_graph match (t) columns (t.id as src,
+    (select x from (select t.color as x) t) as c, (select y from (select t.flags as y) t) as f)) gt order by 1,2;
+drop property graph typed_graph;
+drop table typed_vertex;
 
 -- ORDER BY and HAVING see the same direct column with or without an explicit alias.
 select * from graph_table(org_graph match (a where a.id <= 2) columns (
