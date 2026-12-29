@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -415,7 +416,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		return nil
 	}
 
-	_, err = c.restoreScanLocked(ctx, catalogs)
+	restored, err := c.restoreScanLocked(ctx, catalogs)
 	if err != nil {
 		return err
 	}
@@ -424,6 +425,34 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			zap.String("required", c.mutation.replayThrough.ToString()))
 	}
 	compacted := c.checkpointCli.GetCompacted()
+	var snapshots *logtail.SnapshotInfo
+	var pitrs *logtail.PitrInfo
+	if restored || compacted != nil {
+		pitrs, err = c.GetPITRsLocked(ctx)
+		if err != nil {
+			return err
+		}
+		snapshots, err = c.mutation.snapshotMeta.GetSnapshot(
+			ctx, c.sid, c.fs, c.mp, c.mutation.backupProtectionSnapshot.points...,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	if restored {
+		entries := c.checkpointCli.GetAllCheckpointsForBackup(compacted)
+		readers := make([]*logtail.CKPReader, 0, len(entries))
+		for _, entry := range entries {
+			readers = append(readers, logtail.NewCKPReaderWithTableID_V2(
+				entry.GetVersion(), entry.GetLocation(), catalog.MO_TABLES_ID, c.mp, c.fs,
+			))
+		}
+		if err = c.mutation.snapshotMeta.ReplayTableOwners(
+			ctx, c.fs, c.mp, readers, c.mutation.scanned.catalogRange.end, snapshots, pitrs,
+		); err != nil {
+			return err
+		}
+	}
 	if compacted != nil {
 		start := time.Now()
 		end := compacted.GetEnd()
@@ -436,30 +465,6 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 				zap.String("task", c.TaskNameLocked()),
 				zap.Error(err),
 				zap.String("checkpoint", compacted.String()),
-			)
-			return
-		}
-		var snapshots *logtail.SnapshotInfo
-		var pitrs *logtail.PitrInfo
-		pitrs, err = c.GetPITRsLocked(ctx)
-		if err != nil {
-			logutil.Error(
-				"GC-REPLAY-GET-PITRS_ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Duration("duration", time.Since(start)),
-				zap.String("checkpoint", compacted.String()),
-				zap.Error(err),
-			)
-			return
-		}
-		snapshots, err = c.GetSnapshotsLocked()
-		if err != nil {
-			logutil.Error(
-				"GC-REPLAY-GET-SNAPSHOT_ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Duration("duration", time.Since(start)),
-				zap.String("checkpoint", compacted.String()),
-				zap.Error(err),
 			)
 			return
 		}
