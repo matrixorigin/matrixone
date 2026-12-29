@@ -2427,7 +2427,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		p1 := &tree.Partition{Name: tree.Identifier("p1"), Values: tree.NewValuesIn(tree.Exprs{v, v})}
 		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(p1))
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "duplicate values within the same LIST partition are not allowed")
+		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrMultipleDefConstInListPart))
 	})
 
 	t.Run("LIST: duplicate across partitions", func(t *testing.T) {
@@ -2437,7 +2437,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		p1 := &tree.Partition{Name: tree.Identifier("p1"), Values: tree.NewValuesIn(tree.Exprs{v})}
 		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(p1))
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "LIST PARTITIONING values must be unique across partitions")
+		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrMultipleDefConstInListPart))
 	})
 }
 
