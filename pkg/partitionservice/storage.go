@@ -730,12 +730,9 @@ func (s *storage) Rename(
 		func(txn executor.TxnExecutor) error {
 			for _, p := range metadata.Partitions {
 				txn.Use(metadata.DatabaseName)
+				dest := GetPartitionTableName(newName, p.Name)
 				res, err := txn.Exec(
-					fmt.Sprintf(
-						"rename table `%s` to `%s`",
-						p.PartitionTableName,
-						GetPartitionTableName(newName, p.Name),
-					),
+					"rename table "+sqlquote.Ident(p.PartitionTableName)+" to "+sqlquote.Ident(dest),
 					executor.StatementOption{}.
 						WithIgnoreForeignKey().
 						WithIgnorePublish(),
@@ -747,10 +744,10 @@ func (s *storage) Rename(
 
 				txn.Use(catalog.MO_CATALOG)
 				res, err = txn.Exec(
-					fmt.Sprintf("update %s set partition_table_name = '%s' where partition_table_name = '%s' and primary_table_id = %d",
+					fmt.Sprintf("update %s set partition_table_name = %s where partition_table_name = %s and primary_table_id = %d",
 						catalog.MOPartitionTables,
-						GetPartitionTableName(newName, p.Name),
-						p.PartitionTableName,
+						sqlquote.String(dest),
+						sqlquote.String(p.PartitionTableName),
 						metadata.TableID,
 					),
 					executor.StatementOption{},
@@ -761,9 +758,9 @@ func (s *storage) Rename(
 				res.Close()
 
 				res, err = txn.Exec(
-					fmt.Sprintf("update %s set table_name = '%s' where table_id = %d",
+					fmt.Sprintf("update %s set table_name = %s where table_id = %d",
 						catalog.MOPartitionMetadata,
-						newName,
+						sqlquote.String(newName),
 						metadata.TableID,
 					),
 					executor.StatementOption{},
@@ -870,7 +867,7 @@ func (s *storage) DropPartitions(
 		for i, mp := range metadata.Partitions {
 			if p == mp.Name {
 				metadata.Partitions = append(metadata.Partitions[:i], metadata.Partitions[i+1:]...)
-				whereCause += fmt.Sprintf("'%s',", p)
+				whereCause += sqlquote.String(p) + ","
 				tables = append(tables, mp.PartitionTableName)
 				found = true
 				break
@@ -927,10 +924,7 @@ func (s *storage) DropPartitions(
 			txn.Use(metadata.DatabaseName)
 			for _, name := range tables {
 				res, err = txn.Exec(
-					fmt.Sprintf(
-						"drop table `%s`",
-						name,
-					),
+					"drop table "+sqlquote.Ident(name),
 					executor.StatementOption{}.
 						WithIgnoreForeignKey().
 						WithIgnorePublish(),
@@ -1096,10 +1090,7 @@ func (s *storage) Delete(
 			txn.Use(metadata.DatabaseName)
 			for _, p := range metadata.Partitions {
 				res, err = txn.Exec(
-					fmt.Sprintf(
-						"drop table `%s`",
-						p.PartitionTableName,
-					),
+					"drop table "+sqlquote.Ident(p.PartitionTableName),
 					executor.StatementOption{}.
 						WithIgnorePublish().
 						WithIgnoreForeignKey(),
@@ -1221,9 +1212,9 @@ func (s *storage) getTableIDByTableNameAndDatabaseName(
 ) (uint64, error) {
 	txn.Use(catalog.MO_CATALOG)
 
-	sql := fmt.Sprintf("select rel_id from mo_catalog.mo_tables where relname = '%s' and reldatabase = '%s'",
-		tableName,
-		databaseName,
+	sql := fmt.Sprintf("select rel_id from mo_catalog.mo_tables where relname = %s and reldatabase = %s",
+		sqlquote.String(tableName),
+		sqlquote.String(databaseName),
 	)
 	res, err := txn.Exec(
 		sql,
