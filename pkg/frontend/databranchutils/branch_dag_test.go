@@ -606,3 +606,16 @@ func TestAlterLineageCompactionReadsRelevantSnapshotScopes(t *testing.T) {
 		})
 	}
 }
+
+func TestLineageBatchesKeepCompleteComponents(t *testing.T) {
+	dag := NewBranchReclaimDag([]DataBranchMetadata{
+		{TableID: 2, PTableID: 1, Level: "alter"},
+		{TableID: 3, PTableID: 1, Level: "alter:table", TableDeleted: true},
+		{TableID: 4, PTableID: 2, Level: "alter"},
+		{TableID: 6, PTableID: 5, Level: "alter"},
+	})
+	batches := dag.LineageBatches([]uint64{2, 4, 6}, 3)
+	require.Equal(t, [][]uint64{{1, 2, 3, 4}, {5, 6}}, batches)
+	require.False(t, dag.OnlyAlterHistory(batches[0]))
+	require.True(t, dag.OnlyAlterHistory(batches[1]))
+}

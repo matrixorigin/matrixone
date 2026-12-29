@@ -185,42 +185,64 @@ func PitrRetentionLowerBound(now time.Time, length int, unit string) (int64, err
 	return lower.UnixNano(), nil
 }
 
-func historicalSourceOwnsComponent(
-	source HistoricalSource,
-	nodeIDs map[uint64]struct{},
-	edges []HistoricalLineageEdge,
-) bool {
-	switch strings.ToLower(source.Level) {
-	case "cluster":
-		return true
-	case "account":
-		for _, edge := range edges {
-			if source.AccountName == edge.AccountName {
-				return true
-			}
-		}
-	case "database":
-		for _, edge := range edges {
-			if source.AccountName == edge.AccountName &&
-				source.DatabaseName == edge.DatabaseName {
-				return true
-			}
-		}
-	case "table":
-		if source.ObjectID != 0 {
-			if _, ok := nodeIDs[source.ObjectID]; ok {
-				return true
-			}
-		}
-		for _, edge := range edges {
-			if source.AccountName == edge.AccountName &&
-				source.DatabaseName == edge.DatabaseName &&
-				source.TableName == edge.TableName {
-				return true
-			}
+// A generation is protected if any matching source starts at or before its
+// clone timestamp. Index the earliest boundary per scope once, instead of
+// scanning and copying all owners for every disconnected lineage.
+type historicalScope struct {
+	level, account, database, table string
+	objectID                        uint64
+}
+
+type historicalBounds map[historicalScope]int64
+
+func indexHistoricalSources(sources []HistoricalSource) historicalBounds {
+	bounds := make(historicalBounds, len(sources))
+	record := func(key historicalScope, ts int64) {
+		if old, ok := bounds[key]; !ok || ts < old {
+			bounds[key] = ts
 		}
 	}
-	return false
+	for _, source := range sources {
+		key := historicalScope{level: strings.ToLower(source.Level)}
+		switch key.level {
+		case "table":
+			if source.ObjectID != 0 {
+				record(historicalScope{objectID: source.ObjectID}, source.OldestTS)
+			}
+			key.table = source.TableName
+			fallthrough
+		case "database":
+			key.database = source.DatabaseName
+			fallthrough
+		case "account":
+			key.account = source.AccountName
+		case "cluster":
+		default:
+			continue
+		}
+		record(key, source.OldestTS)
+	}
+	return bounds
+}
+
+func (bounds historicalBounds) oldest(component []uint64, edges map[uint64]HistoricalLineageEdge) (int64, bool) {
+	oldest, found := bounds[historicalScope{level: "cluster"}]
+	include := func(key historicalScope) {
+		if ts, ok := bounds[key]; ok && (!found || ts < oldest) {
+			oldest, found = ts, true
+		}
+	}
+	for _, id := range component {
+		// A table snapshot may name a root without a metadata row, or an
+		// earlier physical ID whose name has changed.
+		include(historicalScope{objectID: id})
+		if edge, ok := edges[id]; ok {
+			include(historicalScope{level: "account", account: edge.AccountName})
+			include(historicalScope{level: "database", account: edge.AccountName, database: edge.DatabaseName})
+			include(historicalScope{level: "table", account: edge.AccountName, database: edge.DatabaseName, table: edge.TableName})
+		}
+	}
+	return oldest, found
 }
 
 // ComputeAlterLineageCompactionPlan finds ALTER-only generations that no
@@ -240,6 +262,7 @@ func computeAlterLineageCompactionPlan(
 ) AlterLineageCompactionPlan {
 	visited := make(map[uint64]struct{}, len(dag.Info))
 	plan := AlterLineageCompactionPlan{}
+	bounds := indexHistoricalSources(sources)
 
 	for start := range dag.Info {
 		if _, ok := visited[start]; ok {
@@ -260,20 +283,7 @@ func computeAlterLineageCompactionPlan(
 			// generations must survive for comparisons with a restored branch.
 			liveAncestors = dag.liveGenerationAncestors(component)
 		}
-		componentNodeIDs := make(map[uint64]struct{}, len(component))
-		componentEdges := make([]HistoricalLineageEdge, 0, len(component))
-		for _, tableID := range component {
-			componentNodeIDs[tableID] = struct{}{}
-			if edge, ok := edges[tableID]; ok {
-				componentEdges = append(componentEdges, edge)
-			}
-		}
-		componentSources := make([]HistoricalSource, 0, len(sources))
-		for _, source := range sources {
-			if historicalSourceOwnsComponent(source, componentNodeIDs, componentEdges) {
-				componentSources = append(componentSources, source)
-			}
-		}
+		oldest, owned := bounds.oldest(component, edges)
 		for _, tableID := range component {
 			meta, ok := dag.Info[tableID]
 			if !ok || !IsAlterLineageLevel(meta.Level) {
@@ -296,14 +306,7 @@ func computeAlterLineageCompactionPlan(
 			if !ok && !meta.Deleted {
 				continue
 			}
-			covered := false
-			for _, source := range componentSources {
-				if source.OldestTS <= meta.CloneTS {
-					covered = true
-					break
-				}
-			}
-			if covered {
+			if owned && oldest <= meta.CloneTS {
 				continue
 			}
 			plan.TableIDs = append(plan.TableIDs, tableID)
@@ -466,6 +469,43 @@ func (d BranchReclaimDag) ComponentHasLiveLogicalBranch(start uint64) bool {
 // generations and roots, and reports whether a live logical branch owns them.
 func (d BranchReclaimDag) LineageComponent(start uint64) ([]uint64, bool) {
 	return d.connectedComponent(start, make(map[uint64]struct{}))
+}
+
+// OnlyAlterHistory excludes even retired logical branches: their snapshots
+// can still depend on the last live descendant. Roots need not have a row.
+func (d BranchReclaimDag) OnlyAlterHistory(component []uint64) bool {
+	for _, id := range component {
+		if node, ok := d.Info[id]; ok && node.Level != AlterLineageLevel {
+			return false
+		}
+	}
+	return true
+}
+
+// LineageBatches groups candidates with all their ancestors, siblings and
+// descendants. A single component can exceed the target: splitting it could
+// hide an owner from the locked recheck.
+func (d BranchReclaimDag) LineageBatches(candidates []uint64, target int) [][]uint64 {
+	visited := make(map[uint64]struct{})
+	var batches [][]uint64
+	var batch []uint64
+	for _, id := range candidates {
+		component, _ := d.connectedComponent(id, visited)
+		if len(component) == 0 {
+			continue
+		}
+		if len(batch) > 0 && len(batch)+len(component) > target {
+			slices.Sort(batch)
+			batches = append(batches, batch)
+			batch = nil
+		}
+		batch = append(batch, component...)
+	}
+	if len(batch) > 0 {
+		slices.Sort(batch)
+		batches = append(batches, batch)
+	}
+	return batches
 }
 
 // BuildAlterLineageSnapshotDeleteSQL deletes only branch-managed snapshots.
