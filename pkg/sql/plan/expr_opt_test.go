@@ -1010,7 +1010,7 @@ func TestCompositeKeyPushesCompoundAndPartBlockFilters(t *testing.T) {
 		builder.qry.Nodes[0].BlockFilterList,
 		DeepCopyExpr(builder.qry.Nodes[0].BlockFilterList[0]),
 	)
-	builder.deduplicateBlockFilters(0)
+	builder.finalizeBlockFilters(0, true)
 	require.Len(t, builder.qry.Nodes[0].BlockFilterList, 4)
 }
 
@@ -1133,7 +1133,7 @@ func TestDeduplicateBlockFiltersAcrossPlannerRepresentations(t *testing.T) {
 			listIn, vectorIn, differentIn,
 		},
 	}}
-	builder.deduplicateBlockFilters(0)
+	builder.finalizeBlockFilters(0, true)
 
 	require.Len(t, builder.qry.Nodes[0].BlockFilterList, 3)
 	require.Same(t, nestedOr, builder.qry.Nodes[0].BlockFilterList[0])
@@ -1239,7 +1239,7 @@ func TestDeduplicateBlockFiltersRetainsDifferentCompoundPredicates(t *testing.T)
 		BlockFilterList: []*planpb.Expr{left, right},
 	}}
 
-	builder.deduplicateBlockFilters(0)
+	builder.finalizeBlockFilters(0, true)
 	require.Equal(t, []*planpb.Expr{left, right}, builder.qry.Nodes[0].BlockFilterList)
 }
 

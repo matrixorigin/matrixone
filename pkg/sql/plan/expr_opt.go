@@ -1468,7 +1468,7 @@ func deduplicateBlockFilterList(filters []*plan.Expr) []*plan.Expr {
 	return unique
 }
 
-func (builder *QueryBuilder) deduplicateBlockFilters(nodeID int32) {
+func (builder *QueryBuilder) finalizeBlockFilters(nodeID int32, standaloneSelect bool) {
 	visited := make(map[int32]struct{})
 	var visit func(int32)
 	visit = func(id int32) {
@@ -1479,6 +1479,9 @@ func (builder *QueryBuilder) deduplicateBlockFilters(nodeID int32) {
 		node := builder.qry.Nodes[id]
 		for _, childID := range node.Children {
 			visit(childID)
+		}
+		if standaloneSelect && (builder.optimizerHints == nil || builder.optimizerHints.blockFilter != 2) {
+			builder.addImpliedDateBlockFilters(node)
 		}
 		if len(node.BlockFilterList) < 2 {
 			return

@@ -4485,7 +4485,7 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		}
 		reCalcNodeStatsAfterSwap(rootID, builder, true, false, false)
 		builder.determineWindowPartitionAlgorithms(rootID)
-		builder.deduplicateBlockFilters(rootID)
+		builder.finalizeBlockFilters(rootID, standaloneSelect)
 		builder.forceJoinOnOneCN(rootID, false)
 		builder.addBoundedDeleteIndexRuntimeFilters(rootID)
 		if standaloneSelect {
