@@ -16,6 +16,8 @@ package cachegen
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -141,4 +143,36 @@ func TestQueryCdcGenerationHappy(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(7), ts)
 	require.Equal(t, int64(9), tail)
+}
+
+func TestIsIndexRelationGone(t *testing.T) {
+	liveCtx := context.Background()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	noSuchTbl := moerr.NewNoSuchTableNoCtx("db", "__ft2_meta")
+	badDB := moerr.NewBadDBNoCtx("db")
+	rpcTimeout := moerr.NewRPCTimeoutNoCtx()
+
+	require.False(t, IsIndexRelationGone(liveCtx, nil))
+	require.True(t, IsIndexRelationGone(liveCtx, noSuchTbl))
+	require.True(t, IsIndexRelationGone(liveCtx, errors.Join(noSuchTbl, nil)))
+	require.True(t, IsIndexRelationGone(liveCtx, errors.Join(noSuchTbl, rpcTimeout)))
+	require.True(t, IsIndexRelationGone(liveCtx, fmt.Errorf("wrapped: %w", noSuchTbl)))
+
+	// Option 3A: ErrBadDB is excluded because DatabaseExists folds transient catalog errors into it.
+	require.False(t, IsIndexRelationGone(liveCtx, badDB))
+	require.False(t, IsIndexRelationGone(liveCtx, errors.Join(badDB, nil)))
+
+	// Transient/non-drop errors must never trigger eviction.
+	require.False(t, IsIndexRelationGone(liveCtx, rpcTimeout))
+	require.False(t, IsIndexRelationGone(liveCtx, errors.Join(rpcTimeout, nil)))
+	require.False(t, IsIndexRelationGone(liveCtx, moerr.NewInternalErrorNoCtx("transient")))
+	require.False(t, IsIndexRelationGone(liveCtx, moerr.NewNoDBNoCtx()))
+	require.False(t, IsIndexRelationGone(liveCtx, context.Canceled))
+	require.False(t, IsIndexRelationGone(liveCtx, context.DeadlineExceeded))
+	require.False(t, IsIndexRelationGone(liveCtx, errors.Join(context.DeadlineExceeded, noSuchTbl)))
+
+	// Cancelled/timed-out context suppresses eviction even if ErrNoSuchTable is returned.
+	require.False(t, IsIndexRelationGone(canceledCtx, noSuchTbl))
+	require.False(t, IsIndexRelationGone(canceledCtx, errors.Join(noSuchTbl, nil)))
 }

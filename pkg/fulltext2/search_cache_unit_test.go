@@ -15,9 +15,12 @@
 package fulltext2
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -406,17 +409,167 @@ func TestLoadGenerationRecover(t *testing.T) {
 	require.Contains(t, err.Error(), "LoadGeneration recovered")
 }
 
-// TestFulltext2IsStaleQueryError: with a captured generation but an unresolvable CN service, the
-// background QueryGeneration read errors (its recover turns the ServiceRuntime panic into an
-// error), and IsStale treats a query error as stale so a dropped/rebuilt index's dead cache entry
-// is reclaimed — while surfacing the error for logging.
+// TestFulltext2IsStaleQueryError: with a captured generation and an unresolvable CN service,
+// the background QueryGeneration read returns a transient/runtime error, and IsStale honors
+// the StaleChecker contract by returning (false, err) so transient outages do not trigger a
+// reload storm.
 func TestFulltext2IsStaleQueryError(t *testing.T) {
 	s := NewFulltext2Search(TableConfig{DbName: "db", MetadataTable: "m", IndexTable: "s"})
 	s.genValid = true
 	s.cnUUID = "no-such-cn-uuid"
 	stale, err := s.IsStale()
 	require.Error(t, err)
-	require.True(t, stale)
+	require.False(t, stale)
+}
+
+func TestFulltext2IsStaleClassificationAndGenReset(t *testing.T) {
+	mp := mpool.MustNewZero()
+	int64Res := func(v int64) executor.Result {
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+		require.NoError(t, vector.AppendFixed[int64](bat.Vecs[0], v, false, mp))
+		bat.SetRowCount(1)
+		return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}
+	}
+
+	orig := runSqlAutoCommit
+	t.Cleanup(func() { runSqlAutoCommit = orig })
+
+	makeSearch := func() *Fulltext2Search {
+		s := NewFulltext2Search(TableConfig{DbName: "db", MetadataTable: "__meta", IndexTable: "__store"})
+		s.cnUUID = "cn-1"
+		s.accountID = 7
+		s.loadedTs = 100
+		s.loadedTail = 5
+		s.genValid = true
+		s.buildTS = 999
+		return s
+	}
+
+	t.Run("generation_unchanged_and_changed", func(t *testing.T) {
+		s := makeSearch()
+		var qTs, qTail int64
+		call := 0
+		runSqlAutoCommit = func(context.Context, string, uint32, string, string) (executor.Result, error) {
+			call++
+			if call%2 == 1 {
+				return int64Res(qTs), nil
+			}
+			return int64Res(qTail), nil
+		}
+
+		qTs, qTail = 100, 5
+		stale, err := s.IsStale()
+		require.NoError(t, err)
+		require.False(t, stale)
+
+		qTs, qTail = 101, 5
+		stale, err = s.IsStale()
+		require.NoError(t, err)
+		require.True(t, stale)
+
+		qTs, qTail = 100, 6
+		stale, err = s.IsStale()
+		require.NoError(t, err)
+		require.True(t, stale)
+	})
+
+	t.Run("drop_table_evicts_even_when_errors_joined", func(t *testing.T) {
+		s := makeSearch()
+		noSuchTbl := moerr.NewNoSuchTableNoCtx("db", "__meta")
+		for _, injected := range []error{
+			noSuchTbl,
+			errors.Join(noSuchTbl, nil),
+			fmt.Errorf("wrapped: %w", noSuchTbl),
+		} {
+			runSqlAutoCommit = func(context.Context, string, uint32, string, string) (executor.Result, error) {
+				return executor.Result{}, injected
+			}
+			stale, err := s.IsStale()
+			require.Error(t, err)
+			require.True(t, stale, "ErrNoSuchTable must mark stale for %v", injected)
+		}
+	})
+
+	t.Run("transient_and_bad_db_errors_do_not_evict", func(t *testing.T) {
+		s := makeSearch()
+		for _, injected := range []error{
+			moerr.NewRPCTimeoutNoCtx(),
+			errors.Join(moerr.NewRPCTimeoutNoCtx(), nil),
+			moerr.NewInternalErrorNoCtx("catalog unavailable"),
+			moerr.NewBadDBNoCtx("db"),
+			errors.Join(moerr.NewBadDBNoCtx("db"), nil),
+			context.DeadlineExceeded,
+			context.Canceled,
+		} {
+			runSqlAutoCommit = func(context.Context, string, uint32, string, string) (executor.Result, error) {
+				return executor.Result{}, injected
+			}
+			stale, err := s.IsStale()
+			require.Error(t, err)
+			require.False(t, stale, "transient/ErrBadDB error must not mark stale: %v", injected)
+		}
+
+		// Metadata read succeeds, tail read fails transiently -> keep cached entry.
+		call := 0
+		runSqlAutoCommit = func(context.Context, string, uint32, string, string) (executor.Result, error) {
+			call++
+			if call == 1 {
+				return int64Res(100), nil
+			}
+			return executor.Result{}, errors.Join(moerr.NewRPCTimeoutNoCtx(), nil)
+		}
+		stale, err := s.IsStale()
+		require.Error(t, err)
+		require.False(t, stale)
+	})
+
+	t.Run("destroy_resets_generation_fields_unless_diagnostic_snapshot", func(t *testing.T) {
+		s := makeSearch()
+		s.Destroy()
+		require.False(t, s.genValid)
+		require.Empty(t, s.cnUUID)
+		require.Zero(t, s.accountID)
+		require.Zero(t, s.loadedTs)
+		require.Zero(t, s.loadedTail)
+		require.Zero(t, s.buildTS)
+
+		diag := makeSearch()
+		diag.diagnosticSnapshot = true
+		diag.Destroy()
+		require.True(t, diag.genValid, "diagnosticSnapshot must preserve verified generation on retry")
+		require.Equal(t, int64(100), diag.loadedTs)
+		require.Equal(t, int64(5), diag.loadedTail)
+	})
+
+	t.Run("is_stale_concurrent_with_destroy_is_race_free", func(t *testing.T) {
+		runSqlAutoCommit = func(context.Context, string, uint32, string, string) (executor.Result, error) {
+			return int64Res(100), nil
+		}
+		for range 32 {
+			s := makeSearch()
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = s.IsStale()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = s.BuildTS()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				s.Destroy()
+			}()
+			close(start)
+			wg.Wait()
+		}
+	})
 }
 
 // TestFulltext2SearchInto pins the box-free LIMIT path: SearchInto fills the caller-owned

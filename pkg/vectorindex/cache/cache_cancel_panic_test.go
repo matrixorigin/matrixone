@@ -16,6 +16,8 @@ package cache
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -49,6 +51,7 @@ type gatedLoadAlgo struct {
 	panicDestroy    bool
 	panicIsStale    bool
 	staleResult     bool
+	staleErr        error
 
 	hostBytes int64
 	loads     atomic.Int32
@@ -110,7 +113,7 @@ func (a *gatedLoadAlgo) IsStale() (bool, error) {
 	if a.panicIsStale {
 		panic("synthetic isStale panic")
 	}
-	return a.staleResult, nil
+	return a.staleResult, a.staleErr
 }
 
 func (a *gatedLoadAlgo) Search(*sqlexec.SqlProcess, any, vectorindex.RuntimeConfig) (any, []float64, error) {
@@ -752,4 +755,45 @@ func TestCachePanicRecoveryPublishesTerminalStateAndRecovers(t *testing.T) {
 		require.Zero(t, c.CountKey("k2"))
 		require.False(t, c.hasInFlightEviction("k2"))
 	})
+}
+
+func TestCheckStaleTransientErrorsDoNotTriggerReloadStorm(t *testing.T) {
+	c := NewVectorIndexCache()
+	t.Cleanup(func() { c.Destroy() })
+
+	const n = 5
+	algos := make([]*gatedLoadAlgo, n)
+	for i := range n {
+		algos[i] = &gatedLoadAlgo{
+			staleResult: false,
+			staleErr:    errors.New("transient rpc timeout"),
+		}
+		_, _, err := c.Search(ctxSqlProc(context.Background()), fmt.Sprintf("k%d", i), algos[i], nil, vectorindex.RuntimeConfig{})
+		require.NoError(t, err)
+	}
+
+	// Transient errors returning (false, err) must keep every entry cached (zero evictions,
+	// zero Destroy calls, zero reloads).
+	c.checkStale()
+	c.HouseKeeping()
+	require.Equal(t, int64(n), c.CountKey(""))
+	for i := range n {
+		require.Zero(t, algos[i].destroys.Load(), "entry %d must not be evicted on transient IsStale error", i)
+		require.Equal(t, int32(1), algos[i].loads.Load())
+	}
+
+	// Permanent drop (true, err) on k0 and generation change (true, nil) on k1 evict only those two.
+	algos[0].staleResult = true
+	algos[0].staleErr = errors.New("table dropped")
+	algos[1].staleResult = true
+	algos[1].staleErr = nil
+	c.checkStale()
+	c.HouseKeeping()
+
+	require.Equal(t, int64(n-2), c.CountKey(""))
+	require.Equal(t, int32(1), algos[0].destroys.Load())
+	require.Equal(t, int32(1), algos[1].destroys.Load())
+	for i := 2; i < n; i++ {
+		require.Zero(t, algos[i].destroys.Load())
+	}
 }

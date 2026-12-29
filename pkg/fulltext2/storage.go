@@ -1147,6 +1147,9 @@ func MaxBuildTS(sqlproc *sqlexec.SqlProcess, cfg TableConfig, baseOnly bool) int
 	return resultScalarInt64(res)
 }
 
+// runSqlAutoCommit is indirected for unit testing background generation queries.
+var runSqlAutoCommit = sqlexec.RunSqlAutoCommit
+
 // QueryGeneration reads the current (timestamp, tailChunk) generation in the BACKGROUND
 // (housekeeping goroutine, no live sqlproc) via an executor-managed auto-commit txn, keyed
 // by the CN UUID + tenant captured at load. Used by IsStale.
@@ -1157,13 +1160,13 @@ func QueryGeneration(ctx context.Context, cnUUID string, accountID uint32, cfg T
 		}
 	}()
 	tsSQL, tailSQL := StaleGenSqls(cfg)
-	res, err := sqlexec.RunSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tsSQL)
+	res, err := runSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tsSQL)
 	if err != nil {
 		return 0, 0, err
 	}
 	ts = resultScalarInt64(res)
 	res.Close()
-	res, err = sqlexec.RunSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tailSQL)
+	res, err = runSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tailSQL)
 	if err != nil {
 		return 0, 0, err
 	}

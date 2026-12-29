@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
@@ -27,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/cachegen"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
 
@@ -76,10 +78,12 @@ type Fulltext2Search struct {
 	loaded bool
 
 	// Generation captured at Load (same txn snapshot as the loaded data) for the cache's
-	// cross-CN freshness check (IsStale, called off the housekeeping goroutine): loadedTs =
-	// MAX(metadata.timestamp) (REBUILD/MERGE), loadedTail = MAX(tag=1 CdcTail chunk_id) (CDC
-	// append). cnUUID/accountID are the durable handles to re-query in the background.
-	// genValid is false when capture failed / no resolver (unit tests) → IsStale is a no-op.
+	// cross-CN freshness check (IsStale, called off the housekeeping goroutine without
+	// holding VectorIndexSearch.Mutex): loadedTs = MAX(metadata.timestamp) (REBUILD/MERGE),
+	// loadedTail = MAX(tag=1 CdcTail chunk_id) (CDC append). cnUUID/accountID are the
+	// durable handles to re-query in the background. genMu synchronizes concurrent IsStale
+	// reads against Load/Destroy resets.
+	genMu              sync.RWMutex
 	cnUUID             string
 	accountID          uint32
 	loadedTs           int64
@@ -171,6 +175,19 @@ func (s *Fulltext2Search) Preload(sqlproc *sqlexec.SqlProcess) error {
 }
 
 func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) error {
+	// Reset generation metadata on reload/reuse so a failed capture never inherits a
+	// prior load's generation. Diagnostic snapshot readers pre-populate verified
+	// generation fields before Load and return early below.
+	if !s.diagnosticSnapshot {
+		s.genMu.Lock()
+		s.cnUUID = ""
+		s.accountID = 0
+		s.loadedTs = 0
+		s.loadedTail = 0
+		s.genValid = false
+		s.buildTS = 0
+		s.genMu.Unlock()
+	}
 	// Fail fast on the QUERY path if the bases' per-doc metadata won't fit the heap
 	// budget, rather than OOM-killing the CN (which takes down every query on the node).
 	// This guard is on Load, NOT LoadAllBases, so CompactSegments (MERGE) — the remedy —
@@ -219,18 +236,32 @@ func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) error {
 	// Capture the base-table coverage of exactly what was just loaded, in the same
 	// txn/snapshot as the data, so a reader (the json-probe operator) can bind its
 	// table_changes tail to the exact generation this object searched.
-	s.buildTS = MaxBuildTS(sqlproc, s.cfg, false /* base + cdc_tail */)
+	buildTS := MaxBuildTS(sqlproc, s.cfg, false /* base + cdc_tail */)
 
 	// Capture the generation + durable handles for IsStale. Same txn as the load, so the
 	// captured generation matches the loaded snapshot exactly. On any capture failure genValid
 	// stays false and IsStale reports the entry as uncheckable-hence-stale (evict + reload to
 	// retry capture) rather than pinning it in cache forever — see IsStale.
-	s.cnUUID = sqlproc.GetService()
+	cnUUID := sqlproc.GetService()
+	var (
+		accountID  uint32
+		loadedTs   int64
+		loadedTail int64
+		genValid   bool
+	)
 	if acc, e := sqlproc.GetAccountID(); e == nil {
 		if ts, tail, e2 := LoadGeneration(sqlproc, s.cfg); e2 == nil {
-			s.accountID, s.loadedTs, s.loadedTail, s.genValid = acc, ts, tail, true
+			accountID, loadedTs, loadedTail, genValid = acc, ts, tail, true
 		}
 	}
+	s.genMu.Lock()
+	s.buildTS = buildTS
+	s.cnUUID = cnUUID
+	s.accountID = accountID
+	s.loadedTs = loadedTs
+	s.loadedTail = loadedTail
+	s.genValid = genValid
+	s.genMu.Unlock()
 	return nil
 }
 
@@ -279,7 +310,10 @@ func (s *Fulltext2Search) GetIndexSize() (hostBytes, deviceBytes int64) {
 // BuildTS returns the greatest source-table commit this loaded generation reflects
 // (MAX(metadata.build_ts) over base + cdc_tail), captured at Load. 0 = unknown.
 func (s *Fulltext2Search) BuildTS() int64 {
-	return s.buildTS
+	s.genMu.RLock()
+	ts := s.buildTS
+	s.genMu.RUnlock()
+	return ts
 }
 
 // IsStale reports whether the underlying index has changed since this entry was loaded, by
@@ -288,28 +322,37 @@ func (s *Fulltext2Search) BuildTS() int64 {
 // goroutine (NOT the search path), so it opens its own short auto-commit txn via the durable
 // cnUUID/accountID captured at load.
 //
-// On a query ERROR it returns (true, err): the most likely cause is the index tables were
-// dropped/rebuilt out from under us (DROP INDEX, restore), so the dead entry must be
-// reclaimed — the next search reloads, or fails cleanly if the index is truly gone. The err
-// is surfaced only for logging. (A no-op reload for a genuinely-transient blip is cheaper
-// than pinning a possibly-dead entry until TTL.) No captured generation (capture failed at load,
-// or no service to re-query) ⇒ (true, nil): the entry cannot self-check freshness, so evict it to
-// force a reload that retries capture. Returning (false, nil) would pin a hot entry — whose TTL
-// keeps sliding on every search — in cache indefinitely, serving pre-CDC/rebuild data forever;
-// the bounded reload (one per freshness sweep) self-heals the moment capture succeeds.
+// On a query ERROR, IsStale honors the VectorIndexCache StaleChecker contract:
+// transient execution/RPC/catalog/timeout failures return (false, err) so a brief
+// outage cannot trigger a CN-wide reload storm. Only when ctx is still live and
+// cachegen.IsIndexRelationGone confirms the hidden table is gone (ErrNoSuchTable,
+// unwrapped through errors.Join) does it return (true, err) to reclaim the dead entry.
+// No captured generation (capture failed at load, or no service to re-query) ⇒ (true, nil):
+// the entry cannot self-check freshness, so evict it to force a reload that retries capture
+// rather than pinning a hot entry in cache indefinitely.
 func (s *Fulltext2Search) IsStale() (bool, error) {
-	if !s.genValid || s.cnUUID == "" {
+	s.genMu.RLock()
+	genValid := s.genValid
+	cnUUID := s.cnUUID
+	accountID := s.accountID
+	loadedTs := s.loadedTs
+	loadedTail := s.loadedTail
+	s.genMu.RUnlock()
+	if !genValid || cnUUID == "" {
 		return true, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	ts, tail, err := QueryGeneration(ctx, s.cnUUID, s.accountID, s.cfg)
+	ts, tail, err := QueryGeneration(ctx, cnUUID, accountID, s.cfg)
 	if err != nil {
-		return true, err
+		if cachegen.IsIndexRelationGone(ctx, err) {
+			return true, err
+		}
+		return false, err
 	}
-	stale := ts != s.loadedTs || tail != s.loadedTail
+	stale := ts != loadedTs || tail != loadedTail
 	logutil.Debugf("[ft2-isstale] index=%s loadedGen=(ts=%d,tail=%d) curGen=(ts=%d,tail=%d) stale=%v",
-		s.cfg.IndexTable, s.loadedTs, s.loadedTail, ts, tail, stale)
+		s.cfg.IndexTable, loadedTs, loadedTail, ts, tail, stale)
 	return stale, nil
 }
 
@@ -606,6 +649,16 @@ func (s *Fulltext2Search) Destroy() {
 	}
 	s.idx = nil
 	s.loaded = false
+	if !s.diagnosticSnapshot {
+		s.genMu.Lock()
+		s.cnUUID = ""
+		s.accountID = 0
+		s.loadedTs = 0
+		s.loadedTail = 0
+		s.genValid = false
+		s.buildTS = 0
+		s.genMu.Unlock()
+	}
 }
 
 // SetReservedAhead receives what the governor has already promised to loads ahead of this one,

@@ -1567,9 +1567,11 @@ func (c *VectorIndexCache) checkStale() {
 		}
 		stale, err := e.sc.IsStale()
 		if err != nil {
-			// A query error usually means the index was dropped/rebuilt out from under us —
-			// IsStale returns stale=true so the dead entry is reclaimed; log the cause.
-			logutil.Warnf("[veccache] IsStale for index %v errored (treating as stale): %v", e.key, err)
+			if stale {
+				logutil.Warnf("[veccache] IsStale for index %v reported missing relation (marking stale): %v", e.key, err)
+			} else {
+				logutil.Warnf("[veccache] IsStale for index %v hit transient error (keeping cached entry): %v", e.key, err)
+			}
 		}
 		if stale {
 			logutil.Infof("[veccache] index %v is stale — marking for eviction on next sweep", e.key)
