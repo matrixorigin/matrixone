@@ -2402,51 +2402,51 @@ func TestConstSetReusesDestination(t *testing.T) {
 	}
 }
 
-func TestSetFunctionVarlen(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-	{ // text
-		v := NewVec(types.T_text.ToType())
-		w := NewConstNull(types.T_text.ToType(), 0, mp)
-		err := AppendBytesList(v, [][]byte{[]byte("1"), []byte("2"), []byte("3"), []byte("4")}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_text.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := InefficientMustStrCol(w)
-		require.Equal(t, []string{"2"}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // Array Float32
-		v := NewVec(types.T_array_float32.ToType())
-		w := NewConstNull(types.T_array_float32.ToType(), 0, mp)
-		err := AppendArrayList(v, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {4, 4, 4}}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_array_float32.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustArrayCol[float32](w)
-		require.Equal(t, [][]float32{{2, 2, 2}}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // Array Float64
-		v := NewVec(types.T_array_float64.ToType())
-		w := NewConstNull(types.T_array_float64.ToType(), 0, mp)
-		err := AppendArrayList(v, [][]float64{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {4, 4, 4}}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_array_float64.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustArrayCol[float64](w)
-		require.Equal(t, [][]float64{{2, 2, 2}}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
+func TestConstSetTransitions(t *testing.T) {
+	testConstSetTransitions(t, types.T_bool, []bool{true, false, true, false},
+		AppendFixedList[bool], MustFixedColWithTypeCheck[bool])
+	testConstSetTransitions(t, types.T_text, []string{"1", "2", "3", "4"},
+		AppendStringList, InefficientMustStrCol)
+	testConstSetTransitions(t, types.T_varchar, [][]byte{
+		[]byte("a"), []byte("abcdefabcdefabcdefabcdef12345"), []byte("c"), []byte("d"),
+	}, AppendBytesList, InefficientMustBytesCol)
+	testConstSetTransitions(t, types.T_array_float32, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {4, 4, 4}},
+		AppendArrayList[float32], MustArrayCol[float32])
+	testConstSetTransitions(t, types.T_array_float64, [][]float64{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {4, 4, 4}},
+		AppendArrayList[float64], MustArrayCol[float64])
+}
+
+func testConstSetTransitions[T any](t *testing.T, oid types.T, values []T,
+	appendList func(*Vector, []T, []bool, *mpool.MPool) error, read func(*Vector) []T,
+) {
+	t.Helper()
+	t.Run(oid.String(), func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		defer func() { require.Zero(t, mp.CurrNB()) }()
+		typ := oid.ToType()
+		src := NewVec(typ)
+		defer src.Free(mp)
+		dst := NewConstNull(typ, 0, mp)
+		defer dst.Free(mp)
+		set := GetConstSetFunction(typ, mp)
+
+		require.NoError(t, appendList(src, values, nil, mp))
+		require.NoError(t, set(dst, src, 1, 1))
+		require.Equal(t, values[1:2], read(dst))
+
+		src.CleanOnlyData()
+		require.NoError(t, appendList(src, values, []bool{false, false, true, true}, mp))
+		for _, i := range []int64{0, 2, 1, 3} {
+			require.NoError(t, set(dst, src, i, 1))
+			require.True(t, dst.IsConst())
+			require.Equal(t, 1, dst.Length())
+			require.Equal(t, i >= 2, dst.IsConstNull())
+			if i < 2 {
+				require.Equal(t, values[i:i+1], read(dst))
+			}
+		}
+	})
 }
 
 func TestInplaceVarlenByteOrdering(t *testing.T) {
@@ -2640,134 +2640,6 @@ func TestBoolMinMax(t *testing.T) {
 				require.Equal(t, tc.max, types.DecodeBool(max))
 			}
 		})
-	}
-}
-
-func TestSetFunction2(t *testing.T) {
-	// set vec to const value -> const null -> const value -> const null.
-	// bool type
-	{
-		mp := mpool.MustNewZero()
-
-		w := NewConstNull(types.T_bool.ToType(), 0, mp)
-		v := NewVec(types.T_bool.ToType())
-		err := AppendFixedList(v, []bool{true, false, true, false}, []bool{false, false, true, true}, mp)
-		require.NoError(t, err)
-
-		sf := GetConstSetFunction(types.T_bool.ToType(), mp)
-		// set to const value true
-		{
-			err = sf(w, v, 0, 1)
-			require.NoError(t, err)
-			ws := MustFixedColWithTypeCheck[bool](w)
-			require.Equal(t, []bool{true}, ws)
-		}
-		// set to const null
-		{
-			err = sf(w, v, 2, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		// set to const value false
-		{
-			err = sf(w, v, 1, 1)
-			require.NoError(t, err)
-			ws := MustFixedColWithTypeCheck[bool](w)
-			require.Equal(t, []bool{false}, ws)
-		}
-		// set to const null
-		{
-			err = sf(w, v, 3, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-
-	// byte type
-	{
-		mp := mpool.MustNewZero()
-
-		w := NewConstNull(types.T_varchar.ToType(), 0, mp)
-		v := NewVec(types.T_varchar.ToType())
-		err := AppendBytesList(v, [][]byte{
-			[]byte("a"), []byte("abcdefabcdefabcdefabcdef12345"), []byte("c"), []byte("d")},
-			[]bool{false, false, true, true}, mp)
-		require.NoError(t, err)
-
-		sf := GetConstSetFunction(types.T_varchar.ToType(), mp)
-		// set to const value a
-		{
-			err = sf(w, v, 0, 1)
-			require.NoError(t, err)
-			ws := InefficientMustBytesCol(w)
-			require.Equal(t, "a", string(ws[0]))
-		}
-		// set to const null
-		{
-			err = sf(w, v, 2, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		// set to const value b
-		{
-			err = sf(w, v, 1, 1)
-			require.NoError(t, err)
-			ws := InefficientMustBytesCol(w)
-			require.Equal(t, "abcdefabcdefabcdefabcdef12345", string(ws[0]))
-		}
-		// set to const null
-		{
-			err = sf(w, v, 3, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-
-	// Array Float32 type
-	{
-		mp := mpool.MustNewZero()
-
-		w := NewConstNull(types.T_array_float32.ToType(), 0, mp)
-		v := NewVec(types.T_array_float32.ToType())
-		err := AppendArrayList[float32](v, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {4, 4, 4}}, []bool{false, false, true, true}, mp)
-		require.NoError(t, err)
-
-		sf := GetConstSetFunction(types.T_array_float32.ToType(), mp)
-		// set to const value a
-		{
-			err = sf(w, v, 0, 1)
-			require.NoError(t, err)
-			ws := MustArrayCol[float32](w)
-			require.Equal(t, []float32{1, 1, 1}, ws[0])
-		}
-		// set to const null
-		{
-			err = sf(w, v, 2, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		// set to const value b
-		{
-			err = sf(w, v, 1, 1)
-			require.NoError(t, err)
-			ws := MustArrayCol[float32](w)
-			require.Equal(t, []float32{2, 2, 2}, ws[0])
-		}
-		// set to const null
-		{
-			err = sf(w, v, 3, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
 	}
 }
 
