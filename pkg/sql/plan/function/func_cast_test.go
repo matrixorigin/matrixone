@@ -3431,6 +3431,37 @@ func TestCastJsonToNumeric(t *testing.T) {
 		require.True(t, succeed, "case %s: %s", name, info)
 	}
 
+	t.Run("json_text_to_decimal", func(t *testing.T) {
+		target := types.New(types.T_decimal128, 38, 30)
+		const first = "1.123456789012345678901234567890"
+		const second = "1.123456789012345678901234567891"
+		a, err := types.ParseDecimal128(first, 38, 30)
+		require.NoError(t, err)
+		b, err := types.ParseDecimal128(second, 38, 30)
+		require.NoError(t, err)
+		require.NotEqual(t, a, b)
+		run(t, "adjacent", []string{`"` + first + `"`, `"` + second + `"`, "null", ""},
+			[]bool{false, false, false, true}, target, []types.Decimal128{a, b, {}, {}},
+			[]bool{false, false, true, true}, false)
+
+		// A DECIMAL cast to JSON also stores exact text, with a distinct type tag.
+		encoded := encodeJSONCastValue(t, newTypedByteJson(bytejson.TpCodeDecimal, second))
+		checkFunction(t, proc, NewCast, NewFunctionTestResult(target, false, []types.Decimal128{b}, nil),
+			NewFunctionTestInput(types.T_json.ToType(), []string{encoded}, nil),
+			NewFunctionTestInput(target, []types.Decimal128{}, nil))
+
+		d64 := types.New(types.T_decimal64, 18, 2)
+		run(t, "round once", []string{`"9007199254740993.01"`, `"-1.234999999999999999"`, `"+1235e-3"`, `"1e-9999"`},
+			nil, d64, []types.Decimal64{900719925474099301, types.Decimal64(123).Minus(), 124, 0}, nil, false)
+		for _, doc := range []string{`" 1"`, `"1 "`, `"1e+"`, `"12tail"`, `"0x10"`, `"1e9999"`, "true", "[]"} {
+			run(t, doc, []string{doc}, nil, target, nil, nil, true)
+		}
+		run(t, "legacy spellings", []string{`"1_000"`, `"0x1p4"`}, nil, d64, []types.Decimal64{100000, 1600}, nil, false)
+		run(t, "rounding overflow", []string{`"9999999999999999.995"`}, nil, d64, nil, nil, true)
+		// The nearest float64 to 1e24 is smaller and spuriously fits DECIMAL(24,0).
+		run(t, "exact overflow", []string{`"1e24"`}, nil, types.New(types.T_decimal128, 24, 0), nil, nil, true)
+	})
+
 	t.Run("json_to_decimal256", func(t *testing.T) {
 		target := types.New(types.T_decimal256, 65, 30)
 		want := make([]types.Decimal256, 5)

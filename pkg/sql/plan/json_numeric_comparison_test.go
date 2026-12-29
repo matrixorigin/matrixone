@@ -259,3 +259,28 @@ func TestJSONNumericComparisonRetainsTypedResidual(t *testing.T) {
 	require.Equal(t, domainOther, domain)
 	require.False(t, function.CanUseZoneMapComparison(filter.GetF().Func.Obj, filter.GetF().Args))
 }
+
+func TestJSONBooleanJoinKeepsTypedPredicates(t *testing.T) {
+	col := func(typ types.T, rel, pos int32) *planpb.Expr {
+		return GetColExpr(typ.ToType().PlanType(), rel, pos)
+	}
+	eq := func(a, b *planpb.Expr) *planpb.Expr {
+		return mustBindFunction(t, context.Background(), "=", []*planpb.Expr{a, b})
+	}
+	flag := col(types.T_bool, 0, 0)
+	x, y := col(types.T_json, 1, 0), col(types.T_json, 1, 1)
+	for _, pred := range []*planpb.Expr{eq(flag, x), eq(x, flag)} {
+		require.False(t, IsEquiJoinCondition(pred))
+		require.False(t, isEquiCond(pred, map[int32]bool{0: true}, map[int32]bool{1: true}))
+		require.False(t, function.CanUseZoneMapComparison(pred.GetF().Func.Obj, pred.GetF().Args))
+		key := eq(flag, col(types.T_bool, 1, 2))
+		require.True(t, IsEquiJoin2([]*planpb.Expr{pred, key}))
+	}
+
+	// TRUE matches JSON 1 and 2 independently, but 1 and 2 are distinct.
+	on := []*planpb.Expr{eq(flag, x), eq(flag, y), eq(x, y)}
+	node := &planpb.Node{OnList: on}
+	builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{node}}}
+	builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
+	require.Equal(t, on, node.OnList)
+}

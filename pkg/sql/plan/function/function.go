@@ -648,7 +648,7 @@ func CanUseZoneMapComparison(overloadID int64, args []*plan.Expr) bool {
 			return false
 		}
 	case EQUAL, NULL_SAFE_EQUAL, NOT_EQUAL, GREAT_THAN, GREAT_EQUAL, LESS_THAN, LESS_EQUAL, BETWEEN:
-		if len(args) == 2 && args[0] != nil && args[1] != nil && IsJSONNumericComparison(types.T(args[0].Typ.Id), types.T(args[1].Typ.Id)) {
+		if len(args) == 2 && args[0] != nil && args[1] != nil && IsMixedJSONComparison(types.T(args[0].Typ.Id), types.T(args[1].Typ.Id)) {
 			return false
 		}
 		if len(args) == 0 {

@@ -34,6 +34,14 @@ func IsJSONNumericComparison(left, right types.T) bool {
 		right == types.T_json && isJSONComparisonNumericType(left)
 }
 
+// IsMixedJSONComparison identifies comparisons that cannot use a common
+// physical key. BOOL has its own scalar kernel: both JSON 1 and JSON 2 match
+// TRUE, so the equality is not transitive across these types.
+func IsMixedJSONComparison(left, right types.T) bool {
+	return IsJSONNumericComparison(left, right) ||
+		isJSONBooleanComparison(types.Type{Oid: left}, types.Type{Oid: right})
+}
+
 func isJSONComparisonNumericType(typ types.T) bool {
 	switch typ {
 	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,

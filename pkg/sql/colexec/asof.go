@@ -20,7 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// HasMixedJSONNumericEquality identifies ASOF predicates whose eligibility
+// HasMixedJSONNumericEquality includes BOOL peers, whose truth comparison
 // cannot be represented by ordinary equality hash keys. It must not be used
 // to admit these predicates as hash, shuffle or runtime-filter keys.
 func HasMixedJSONNumericEquality(exprs ...*plan.Expr) bool {
@@ -39,7 +39,7 @@ func HasMixedJSONNumericEquality(exprs ...*plan.Expr) bool {
 		if id != function.EQUAL {
 			continue
 		}
-		if function.IsJSONNumericComparison(types.T(f.Args[0].Typ.Id), types.T(f.Args[1].Typ.Id)) {
+		if function.IsMixedJSONComparison(types.T(f.Args[0].Typ.Id), types.T(f.Args[1].Typ.Id)) {
 			return true
 		}
 	}
