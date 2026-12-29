@@ -49,12 +49,14 @@ func TestPointSampleCountsJointMatchesOnTheSameRow(t *testing.T) {
 	require.Equal(t, [engine.MaxPointSampleCandidates]int{1, 2}, counts)
 }
 
-func TestIndexPrefixStatsRejectLateAnalyze(t *testing.T) {
+func newSubscribedTestPartition(t testing.TB, table *plan.TableDef) (*Engine, *logtailreplay.Partition) {
+	t.Helper()
 	ctx := t.Context()
-	table := &plan.TableDef{DbId: 10, TblId: 42, Version: 1}
 	e := &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition)}
 	p := e.GetOrCreateLatestPart(ctx, 0, table.DbId, table.TblId)
 	c := &e.pClient
+	c.eng = e
+	c.subscriber = &logTailSubscriber{}
 	c.subscribed.eng = e
 	c.subscribed.m = make(map[uint64]*subEntry)
 	c.subscribed.setTableSubscribed(table.DbId, table.TblId)
@@ -64,6 +66,14 @@ func TestIndexPrefixStatsRejectLateAnalyze(t *testing.T) {
 		c.receivedLogTailTime.tList[i].Store(timestamp.Timestamp{PhysicalTime: 40})
 	}
 	c.receivedLogTailTime.ready.Store(true)
+	return e, p
+}
+
+func TestIndexPrefixStatsRejectLateAnalyze(t *testing.T) {
+	ctx := t.Context()
+	table := &plan.TableDef{DbId: 10, TblId: 42, Version: 1}
+	e, p := newSubscribedTestPartition(t, table)
+	c := &e.pClient
 
 	change := func(at int64) timestamp.Timestamp {
 		ts := types.BuildTS(at, 0)
