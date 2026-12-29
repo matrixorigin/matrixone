@@ -100,6 +100,14 @@ func WithConfigData(data map[string]*logservicepb.ConfigItem) Option {
 }
 
 type store struct {
+	closeOnce sync.Once
+	closeErr  error
+	stoppingC chan struct{}
+	local     struct {
+		sync.Mutex
+		active sync.WaitGroup
+	}
+
 	cfg                 *Config
 	rt                  runtime.Runtime
 	sender              rpc.TxnSender
@@ -167,6 +175,7 @@ func NewService(
 	ioutil.Start(cfg.UUID)
 
 	s := &store{
+		stoppingC:           make(chan struct{}),
 		cfg:                 cfg,
 		rt:                  rt,
 		fileService:         fileService,
@@ -235,8 +244,26 @@ func (s *store) Start() error {
 }
 
 func (s *store) Close() error {
-	// Reject new replica calls and cancel active start contexts before waiting
-	// for store tasks. Storage remains open until the RPC server drains below.
+	s.closeOnce.Do(func() {
+		s.closeErr = s.close()
+	})
+	return s.closeErr
+}
+
+func (s *store) drainTxnRequests() error {
+	// Serialize the last local Add with shutdown. Both dispatch paths
+	// need live replicas and store tasks until their handlers return.
+	s.local.Lock()
+	close(s.stoppingC)
+	s.local.Unlock()
+	err := s.server.Close()
+	s.local.active.Wait()
+	return err
+}
+
+func (s *store) close() error {
+	err := s.drainTxnRequests()
+
 	s.replicas.Range(func(_, value any) bool {
 		r := value.(*replica)
 		r.cancelStart(false)
@@ -245,14 +272,12 @@ func (s *store) Close() error {
 	s.stopper.Stop()
 	s.moCluster.Close()
 
-	var err error
 	if s.queryService != nil {
 		err = errors.Join(err, s.queryService.Close())
 	}
 	if s.cfg.ShardService.Enable {
 		err = errors.Join(err, s.shardServer.Close())
 	}
-	err = errors.Join(err, s.server.Close())
 	s.replicas.Range(func(_, value any) bool {
 		r := value.(*replica)
 		if e := r.close(false); e != nil {
@@ -322,6 +347,7 @@ func (s *store) getTNShardInfo() []logservicepb.TNShardInfo {
 
 func (s *store) createReplicaLocked(shard metadata.TNShard) error {
 	r := newReplica(shard, s.rt)
+	r.storeStopping = s.stoppingC
 	v, ok := s.replicas.LoadOrStore(shard.ShardID, r)
 	if ok {
 		s.rt.Logger().Debug("DNShard already created",
