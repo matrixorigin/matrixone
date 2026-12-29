@@ -47,7 +47,7 @@ func (c *Compile) planJoinShuffle(
 	}
 	if len(receivers) > 0 {
 		layout.buckets *= int32(len(receivers))
-		layout.reuseProbe = layout.reuseProbe && canReuseDistributedShuffleJoin(probes, receivers, int(node.Stats.Dop))
+		layout.reuseProbe = layout.reuseProbe && deliveredLanes(probes, receivers).matches(int(node.Stats.Dop))
 		if len(receivers) > 1 {
 			layout.routing = stats.ShuffleTypeForMultiCN
 			// Multi-CN DEDUP merges the probe scopes before dispatch.

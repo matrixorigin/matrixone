@@ -97,6 +97,9 @@ type Group struct {
 	ctr      container
 	NeedEval bool
 	SpillMem int64
+	// LocalAutoSpillShares divides the trigger among coordinator-local
+	// operators without turning off adaptive spill or changing SpillMem.
+	LocalAutoSpillShares int
 	// Optional, planner-proved key-only membership for a raw final group.
 	MembershipThreshold int64
 	MembershipKeyIndex  int
@@ -390,6 +393,7 @@ type container struct {
 
 	// spill, agglist to load spilled data.
 	spillMem                int64
+	splitSpillLimit         int64
 	autoSpill               bool
 	memoryGrowthParticipant *process.ExecutionMemoryGrowthParticipant
 	// adaptiveLimit is the participant's last advisory retained limit, zero
@@ -756,9 +760,14 @@ func (ctr *container) isSpilling() bool {
 	return len(ctr.currentSpillBkt) > 0
 }
 
-func (ctr *container) setSpillMem(m int64) {
+func (ctr *container) setSpillMem(m int64, shares int) {
 	ctr.autoSpill = m == 0
 	ctr.spillMem = colexec.ResolveSpillThreshold(m)
+	ctr.splitSpillLimit = 0
+	if ctr.autoSpill && shares > 1 {
+		ctr.spillMem /= int64(shares)
+		ctr.splitSpillLimit = ctr.spillMem
+	}
 }
 
 func autoGroupSpillMem(host int64, capacity uint64, lanes int) int64 {
@@ -783,6 +792,11 @@ func (ctr *container) ensureMemoryGrowthParticipant(lanes int) error {
 	if capacity := ctr.budget.Cap(); capacity > 0 && capacity <= math.MaxInt64 {
 		host := int64(system.MemoryTotal()) - fileservice.GlobalMemoryCacheSizeHint.Load()
 		ctr.spillMem = autoGroupSpillMem(host, capacity, lanes)
+		// A coordinator repartition already split one trigger among its
+		// owners. Admission may lower that share, but must not undo it.
+		if ctr.splitSpillLimit > 0 {
+			ctr.spillMem = min(ctr.spillMem, ctr.splitSpillLimit)
+		}
 	}
 	ctr.adaptiveLimit = 0
 	return nil
@@ -1338,6 +1352,8 @@ type MergeGroup struct {
 
 	ctr      container
 	SpillMem int64
+	// Include this final merge in the same local split as its partials.
+	LocalAutoSpillShares int
 
 	Aggs []aggexec.AggFuncExecExpression
 

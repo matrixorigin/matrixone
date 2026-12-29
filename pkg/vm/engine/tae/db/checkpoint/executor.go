@@ -255,7 +255,7 @@ func (job *checkpointJob) doGlobalCheckpoint(
 
 // collectGlobalCheckpoint merges the checkpoints up to predecessorEnd. If they
 // do not cover everything, or cannot be merged, it visits every table instead
-// and returns merged = 0.
+// and returns merged = 0. That is an error if not all tables are open.
 func (job *checkpointJob) collectGlobalCheckpoint(
 	predecessorEnd, end types.TS,
 	interval time.Duration,
@@ -263,7 +263,7 @@ func (job *checkpointJob) collectGlobalCheckpoint(
 	ctx, runner := job.executor.ctx, job.executor.runner
 	if checkpoints := checkpointChain(runner.store.GetAllCheckpoints(), predecessorEnd); checkpoints != nil {
 		data, err = logtail.MergeCheckpoints(ctx, end, interval, checkpoints, runner.catalog, runner.rt.Fs)
-		if err == nil || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil || runner.catalog.HasUnloadedTables() {
 			return data, len(checkpoints), err
 		}
 		logutil.Warn("GCKP-Merge-Failed", zap.String("end", end.ToString()), zap.Error(err))

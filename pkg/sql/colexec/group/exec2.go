@@ -141,7 +141,7 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	// Ordered aggregate setup consumes the effective spill threshold. Set it
 	// before preparing aggregate executors so the first execution behaves the
 	// same as a reused prepared operator.
-	group.ctr.setSpillMem(group.SpillMem)
+	group.ctr.setSpillMem(group.SpillMem, group.LocalAutoSpillShares)
 	group.ctr.setGroupByHashKey(group.GroupByHashKey)
 	if len(group.GroupByHashKey) > 0 &&
 		(group.DynamicGrouping || hasInactiveGroupingColumn(group.GroupingFlag)) {
