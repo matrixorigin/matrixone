@@ -19,8 +19,8 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.2 | Accounts with many tables load each table when it is first used | #36632 | in review |
 | 3.3 | Startup without replaying `mo_tables` or `mo_columns` | #36612 | merged |
 | 3.4 | One 640 MiB budget with metrics | | planned |
-| 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | in review |
-| 3.6 | A login subscribes the tables that it reads in parallel | #36613 | in review |
+| 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
+| 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | #36633 | in review |
 | 4.2 | Work that walks all tables stops doing so | | |

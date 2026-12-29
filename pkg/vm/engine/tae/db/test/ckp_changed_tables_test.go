@@ -172,7 +172,7 @@ func TestCheckpointOfChangedTables(t *testing.T) {
 	// The merged checkpoint must not keep them: disk GC would keep their files.
 	end := times[len(times)-1].Next()
 	interval := time.Duration(end.Physical())
-	var sizes []int
+	sizes := make([]int, 0, len(times))
 	for _, ts := range times {
 		tae.Catalog.GCByTS(ctx, ts)
 		data, err := logtail.GlobalCheckpointDataFactory(end, interval, tae.Opts.Fs)(tae.Catalog)
