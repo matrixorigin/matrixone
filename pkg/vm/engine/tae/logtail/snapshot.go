@@ -1412,12 +1412,15 @@ func pitrParent(extra *vector.Vector, row int) (uint64, error) {
 	return 0, nil
 }
 
-// ReplayPitrParents rebuilds the in-memory ownership edges omitted by the
+// ReplayTableOwners rebuilds the in-memory ownership edges omitted by the
 // GC table cache. Read mo_tables identities and extra_info, including versions
 // superseded within the retention window. Only tables that SnapshotMeta has need
 // one. A physical child never changes
 // owners. Reuse the authoritative catalog instead of extending the GC format.
-func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, start types.TS, readers []*CKPReader) error {
+func (sm *SnapshotMeta) ReplayTableOwners(
+	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool,
+	start types.TS, snapshots *SnapshotInfo, readers []*CKPReader,
+) error {
 	sm.RLock()
 	known := make(map[uint64]struct{}, len(sm.tableIDIndex))
 	for id := range sm.tableIDIndex {
@@ -1427,16 +1430,16 @@ func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.Fi
 	if len(known) == 0 {
 		return nil
 	}
-	history := specialTableInfo{objects: make(map[objectio.Segmentid]*objectInfo)}
+	history := make(map[objectio.ObjectId]*objectInfo)
 	for _, reader := range readers {
 		if err := reader.ReadMeta(ctx); err != nil {
 			return err
 		}
 		err := reader.ConsumeCheckpointWithTableID(ctx, func(_ context.Context, _ fileservice.FileService, obj objectio.ObjectEntry, tombstone bool) error {
-			if !tombstone {
-				id := obj.ObjectName().SegmentId()
-				if prev := history.objects[id]; prev == nil || !obj.DeleteTime.IsEmpty() {
-					history.objects[id] = &objectInfo{stats: obj.ObjectStats, deleteAt: obj.DeleteTime}
+			if !tombstone && obj.Extent().End() != 0 {
+				id := *obj.ObjectName().ObjectId()
+				if history[id] == nil || !obj.DeleteTime.IsEmpty() {
+					history[id] = &objectInfo{stats: obj.ObjectStats, createAt: obj.CreateTime, deleteAt: obj.DeleteTime}
 				}
 			}
 			return nil
@@ -1445,10 +1448,12 @@ func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.Fi
 			return err
 		}
 	}
-	history.trimPitrHistory(start)
+	trimOwnerHistory(history, start, snapshots)
 	parents := make(map[uint64]pitrOwnership)
 	ds := NewSnapshotDataSource(ctx, fs, types.BuildTS(time.Now().UnixNano(), 0), nil)
-	err := history.processObjects(ctx, fs, []uint16{catalog2.MO_TABLES_REL_ID_IDX, catalog2.MO_TABLES_EXTRA_INFO_IDX, catalog2.MO_TABLES_LOGICAL_ID_IDX}, ds, mp, func(b *batch.Batch, r int) error {
+	defer ds.Close()
+	cols := []uint16{catalog2.MO_TABLES_REL_ID_IDX, catalog2.MO_TABLES_EXTRA_INFO_IDX, catalog2.MO_TABLES_LOGICAL_ID_IDX}
+	err := processHistoryObjects(ctx, history, fs, cols, ds, mp, func(b *batch.Batch, r int) error {
 		id, logical := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0])[r], pitrLogicalID(b.Vecs[2], r)
 		if _, ok := known[id]; !ok {
 			return nil
@@ -1457,12 +1462,24 @@ func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.Fi
 		if err != nil {
 			return err
 		}
-		if parent != 0 || logical != id {
-			parents[id] = pitrOwnership{parent, logical}
+		// Earlier catalog versions can lack one of the two links.
+		// Reading such a row last must not erase a known owner.
+		if parent != 0 || (logical != 0 && logical != id) {
+			prev := parents[id]
+			if parent != 0 {
+				prev.parentID = parent
+			}
+			if logical != 0 && logical != id {
+				prev.logicalID = logical
+			}
+			parents[id] = prev
 		}
 		return nil
 	})
 	if err != nil {
+		return err
+	}
+	if err := context.Cause(ctx); err != nil {
 		return err
 	}
 	sm.Lock()
@@ -1473,6 +1490,22 @@ func (sm *SnapshotMeta) ReplayPitrParents(ctx context.Context, fs fileservice.Fi
 		}
 	}
 	return nil
+}
+
+// The GC table cache stores physical IDs only. In addition to the PITR
+// window, replay just the catalog versions visible at table snapshots.
+// Files between two snapshots may already have been collected.
+func trimOwnerHistory(history map[objectio.ObjectId]*objectInfo, start types.TS, snapshots *SnapshotInfo) {
+	var points []types.TS
+	for _, times := range snapshots.tables {
+		points = append(points, times...)
+	}
+	points = sortAndDedupTS(points)
+	for id, obj := range history {
+		if !obj.deleteAt.IsEmpty() && !ObjectIsSnapshotRefers(&obj.stats, &start, &obj.createAt, &obj.deleteAt, points) {
+			delete(history, id)
+		}
+	}
 }
 
 type pitrBinding struct {
