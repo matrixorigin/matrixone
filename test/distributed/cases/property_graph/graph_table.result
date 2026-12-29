@@ -239,8 +239,29 @@ select * from graph_table(typed_graph match (t) columns (t.id as src,
 1  ¦  green  ¦  x  𝄀
 2  ¦  null  ¦  null  𝄀
 2  ¦  red  ¦  y
+select * from graph_table(typed_graph match (a is node) columns (a.id, a.color as c, a.flags as f,
+(select x from (select a.color = 2 as x) a) as is_green,
+(select x from (select a.flags + 0 as x) a) as bits)) gt order by 1;
+➤ id[4,32,0]  ¦  c[1,5,0]  ¦  f[1,3,0]  ¦  is_green[-6,8,0]  ¦  bits[-5,64,0]  𝄀
+1  ¦  green  ¦  x  ¦  1  ¦  1  𝄀
+2  ¦  red  ¦  y  ¦  0  ¦  2
+select id, color, flags, color = 2, flags + 0 from typed_vertex order by 1;
+➤ id[4,32,0]  ¦  color[1,5,0]  ¦  flags[1,3,0]  ¦  color = 2[-6,8,0]  ¦  flags + 0[-5,21,0]  𝄀
+1  ¦  green  ¦  x  ¦  1  ¦  1  𝄀
+2  ¦  red  ¦  y  ¦  0  ¦  2
 drop property graph typed_graph;
 drop table typed_vertex;
+create table bigint_vertex (id bigint primary key);
+insert into bigint_vertex values (9007199254740993);
+create property graph bigint_graph vertex tables (bigint_vertex as n key (id) label node properties (id));
+prepare scoped_num from 'select * from graph_table(bigint_graph match (a) columns ((select x from (select a.id + ? as x) a) as n)) gt';
+set @delta = '0.0';
+execute scoped_num using @delta;
+➤ n[3,39,0]  𝄀
+9007199254740993
+deallocate prepare scoped_num;
+drop property graph bigint_graph;
+drop table bigint_vertex;
 select * from graph_table(org_graph match (a where a.id <= 2) columns (
 (select a.id order by id) as sorted_id,
 (select a.id group by a.id having id = 2) as matching_id)) order by sorted_id;

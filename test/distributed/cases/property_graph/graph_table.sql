@@ -126,8 +126,24 @@ select * from graph_table(typed_graph match any shortest (s is node)->*(t)
     where s.flags in (select x from (select t.flags as x) t) columns (s.id as src,t.id as dst)) gt order by 1,2;
 select * from graph_table(typed_graph match (t) columns (t.id as src,
     (select x from (select t.color as x) t) as c, (select y from (select t.flags as y) t) as f)) gt order by 1,2;
+-- A displayed property must still have its declared type in the subquery.
+select * from graph_table(typed_graph match (a is node) columns (a.id, a.color as c, a.flags as f,
+    (select x from (select a.color = 2 as x) a) as is_green,
+    (select x from (select a.flags + 0 as x) a) as bits)) gt order by 1;
+select id, color, flags, color = 2, flags + 0 from typed_vertex order by 1;
 drop property graph typed_graph;
 drop table typed_vertex;
+
+-- The graph property supplies the numeric context before the first value lookup.
+create table bigint_vertex (id bigint primary key);
+insert into bigint_vertex values (9007199254740993);
+create property graph bigint_graph vertex tables (bigint_vertex as n key (id) label node properties (id));
+prepare scoped_num from 'select * from graph_table(bigint_graph match (a) columns ((select x from (select a.id + ? as x) a) as n)) gt';
+set @delta = '0.0';
+execute scoped_num using @delta;
+deallocate prepare scoped_num;
+drop property graph bigint_graph;
+drop table bigint_vertex;
 
 -- ORDER BY and HAVING see the same direct column with or without an explicit alias.
 select * from graph_table(org_graph match (a where a.id <= 2) columns (
