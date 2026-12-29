@@ -22,18 +22,26 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
 
+type modifierBinding uint8
+
+const (
+	currentModifier modifierBinding = iota
+	preArrayInsertionFix
+	preScalarIndexFix
+)
+
 type bytejsonModifier struct {
-	bj                ByteJson
-	modifyPtr         *byte
-	modifyVal         ByteJson
-	legacyScalarIndex bool
+	bj        ByteJson
+	modifyPtr *byte
+	modifyVal ByteJson
+	binding   modifierBinding
 }
 
 func (bm *bytejsonModifier) insert(path *Path, newBj ByteJson) (ByteJson, error) {
 	// MySQL evaluates a scalar's array index 0 as the autowrapped scalar
 	// itself, so JSON_INSERT leaves the document unchanged instead of
 	// appending and wrapping it into an array (#30774).
-	_, exists := bm.bj.querySimpleExist(path, !bm.legacyScalarIndex)
+	_, exists := bm.bj.querySimpleExist(path, bm.binding != preScalarIndexFix)
 	if exists {
 		// if path exists, return
 		return bm.bj, nil
@@ -48,7 +56,7 @@ func (bm *bytejsonModifier) insert(path *Path, newBj ByteJson) (ByteJson, error)
 
 func (bm *bytejsonModifier) replace(path *Path, newBj ByteJson) (ByteJson, error) {
 	// Scalar index 0 selects the existing value (#30774).
-	result, exists := bm.bj.querySimpleExist(path, !bm.legacyScalarIndex)
+	result, exists := bm.bj.querySimpleExist(path, bm.binding != preScalarIndexFix)
 	if !exists {
 		// if path not exists, return
 		return bm.bj, nil
@@ -61,7 +69,7 @@ func (bm *bytejsonModifier) replace(path *Path, newBj ByteJson) (ByteJson, error
 
 func (bm *bytejsonModifier) set(path *Path, newBj ByteJson) (ByteJson, error) {
 	// Scalar index 0 selects the existing value for SET (#30774).
-	result, exists := bm.bj.querySimpleExist(path, !bm.legacyScalarIndex)
+	result, exists := bm.bj.querySimpleExist(path, bm.binding != preScalarIndexFix)
 	if exists {
 		// set
 		bm.modifyPtr = &result.Data[0]
@@ -366,25 +374,38 @@ func (bm *bytejsonModifier) rebuildTo(buf []byte) ([]byte, TpCode) {
 
 func (bm *bytejsonModifier) doInsert(path *Path, newBj ByteJson) (err error) {
 	parentPath, lastSub := path.popOneSubPath()
-	result := bm.bj.querySimple(&parentPath)
-	if CompareByteJson(result, Null) == 0 {
+	// Both historical eras looked up the parent without scalar wrapping,
+	// skipped JSON null parents and always inserted at the tail.
+	current := bm.binding == currentModifier
+	parent, exists := bm.bj.querySimpleExist(&parentPath, current)
+	if !exists || (!current && parent.IsNull()) {
 		return
 	}
 
-	parent := result
-
 	if lastSub.tp == subPathIdx {
 		bm.modifyPtr = &parent.Data[0]
+		// The full path already missed. A last-relative index can only
+		// miss before the first element, a numeric index past the end.
+		prepend := current && lastSub.idx.tp == lastIndices
 		if parent.Type != TpCodeArray {
-			bm.modifyVal = buildBinaryJSONArray([]ByteJson{parent, newBj})
+			if prepend {
+				bm.modifyVal = buildBinaryJSONArray([]ByteJson{newBj, parent})
+			} else {
+				bm.modifyVal = buildBinaryJSONArray([]ByteJson{parent, newBj})
+			}
 			return
 		}
 		elemCnt := parent.GetElemCnt()
 		elems := make([]ByteJson, 0, elemCnt+1)
+		if prepend {
+			elems = append(elems, newBj)
+		}
 		for i := 0; i < elemCnt; i++ {
 			elems = append(elems, parent.getArrayElem(i))
 		}
-		elems = append(elems, newBj)
+		if !prepend {
+			elems = append(elems, newBj)
+		}
 		bm.modifyVal = buildBinaryJSONArray(elems)
 		return
 	}

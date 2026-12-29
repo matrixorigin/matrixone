@@ -31,6 +31,7 @@ func TestTableDumpBindingModeFlagsAreIndependent(t *testing.T) {
 		tableDumpBindingPreTemporalNullability,
 		tableDumpBindingPreUnixTimestampDatetime,
 		tableDumpBindingPreJSON,
+		tableDumpBindingPreJSONInsertion,
 		tableDumpBindingPreIncompleteTemporal,
 		tableDumpBindingDDLColumnScope,
 		tableDumpBindingPreIntegerDecimal,
