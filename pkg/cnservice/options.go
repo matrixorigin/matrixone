@@ -57,6 +57,7 @@ func WithBootstrapOptions(options ...bootstrap.Option) Option {
 	}
 }
 
+// WithTxnTraceData configures a shared root. Each CN owns a child spool.
 func WithTxnTraceData(traceDataPath string) Option {
 	return func(s *service) {
 		s.options.traceDataPath = traceDataPath

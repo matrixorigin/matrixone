@@ -182,6 +182,17 @@ func getTableInfosFromTS(ctx context.Context,
 		fmt.Sprintf("%d:%d", from, ts),
 		tableInfos,
 		func(tblInfo *tableInfo) (string, error) {
+			if isSequence(tblInfo) {
+				return getCreateSequenceSQL(
+					newCtx,
+					timestamp.Timestamp{PhysicalTime: ts},
+					tblInfo.dbName,
+					tblInfo.tblName,
+					func(queryCtx context.Context, sql string, colIndices ...uint64) ([][]string, error) {
+						return getStringColsListFromTS(queryCtx, bh, sql, from, to, colIndices...)
+					},
+				)
+			}
 			return getCreateTableSqlFromTS(newCtx, bh, tblInfo.dbName, tblInfo.tblName, ts, from, to)
 		},
 	)
@@ -542,6 +553,10 @@ func recreateTableFromTS(
 	}
 	if err = bh.Exec(ctx, useDatabaseSQL(tblInfo.dbName)); err != nil {
 		return
+	}
+
+	if isSequence(tblInfo) {
+		return restoreSequence(ctx, bh, tblInfo, snapshotTs, restoreAccount, toAccountId)
 	}
 
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] start to drop table: %v,", restoreAccount, snapshotTs, tblInfo.tblName))
