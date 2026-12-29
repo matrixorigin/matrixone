@@ -1402,7 +1402,17 @@ func IdentifierNeedsQuoting(name string) bool {
 		}
 	}
 	token, found := keywords[toLowerASCII(name)]
-	return found && token != ID && !keywordIsColumnName(name)
+	if isSQLModeSensitiveFunctionName(name) {
+		return true
+	}
+	if !found || token == ID {
+		return false
+	}
+	// A contextual keyword can scan as an identifier only at end of input.
+	scanner := NewScanner(dialect.MYSQL, name)
+	defer PutScanner(scanner)
+	kind, _ := scanner.Scan()
+	return kind == ID || !keywordIsColumnName(name)
 }
 
 func isLetter(ch uint16) bool {

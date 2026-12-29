@@ -283,7 +283,9 @@ func ParseWithSQLModeAndJSONTablePolicyWarnings(ctx context.Context, sql string,
 // Only called for a single keyword token. Let the grammar distinguish a
 // column from a literal or a special function without duplicating keyword lists.
 func keywordIsColumnName(name string) bool {
-	stmt, err := ParseOne(context.Background(), "select "+name, 1)
+	// A standalone SELECT can accept contextual syntax that fails inside
+	// a generated expression. Probe an operand between arithmetic operators.
+	stmt, err := ParseOne(context.Background(), "select 1 + "+name+" + 1", 1)
 	if err != nil {
 		return false
 	}
@@ -296,7 +298,15 @@ func keywordIsColumnName(name string) bool {
 	if !ok || len(clause.Exprs) != 1 {
 		return false
 	}
-	col, ok := clause.Exprs[0].Expr.(*tree.UnresolvedName)
+	sum, ok := clause.Exprs[0].Expr.(*tree.BinaryExpr)
+	if !ok {
+		return false
+	}
+	left, ok := sum.Left.(*tree.BinaryExpr)
+	if !ok {
+		return false
+	}
+	col, ok := left.Right.(*tree.UnresolvedName)
 	return ok && col.NumParts == 1 && strings.EqualFold(col.ColName(), name)
 }
 

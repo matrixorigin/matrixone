@@ -133,6 +133,8 @@ func TestShowCreateTableExpressionIdentifiers(t *testing.T) {
 	mock := newTestOptimizer(t)
 	source, err := buildTestCreateTableStmtForMode(t, mock, "create table t("+
 		"x int, y int, `x-y` int, `select` int, `a``b` int, "+
+		"`begin` int, `offset` int, `count` int, "+
+		"gc int as (`begin`+`offset`+`count`) stored, dc int default (`begin`+`offset`+`count`), "+
 		"g int as (`x-y`+1) stored, h int default (`x-y`+1), "+
 		"v int as (abs(`select`)+`a``b`) virtual, "+
 		"s varchar(32) default (concat(`x-y`, 'a\\\\b')), "+
@@ -142,7 +144,15 @@ func TestShowCreateTableExpressionIdentifiers(t *testing.T) {
 	require.Contains(t, FindColumn(source.Cols, "h").Default.OriginString, "`x-y`")
 	require.Contains(t, FindColumn(source.Cols, "d").GeneratedCol.OriginString, "x - y")
 
-	for _, mode := range []string{"", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"} {
+	for _, sql := range []string{
+		FindColumn(source.Cols, "gc").GeneratedCol.OriginString,
+		FindColumn(source.Cols, "dc").Default.OriginString,
+	} {
+		require.Contains(t, sql, "`begin`")
+		require.Contains(t, sql, "`count`")
+	}
+
+	for _, mode := range []string{"", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES", "IGNORE_SPACE"} {
 		mock.ctxt.SetSqlModeOverride(mode)
 		ddl, parsed, err := ConstructCreateTableSQL(&mock.ctxt, source, nil, false, nil)
 		if parsed != nil {
@@ -151,7 +161,7 @@ func TestShowCreateTableExpressionIdentifiers(t *testing.T) {
 		require.NoError(t, err)
 		replayed, err := buildTestCreateTableStmtForMode(t, mock, ddl, mode)
 		require.NoError(t, err, ddl)
-		for _, name := range []string{"g", "h", "v", "s", "d"} {
+		for _, name := range []string{"g", "h", "v", "s", "d", "gc", "dc"} {
 			before, after := FindColumn(source.Cols, name), FindColumn(replayed.Cols, name)
 			require.NotNil(t, after)
 			require.True(t, proto.Equal(before.Default.Expr, after.Default.Expr), "%s: %s", name, ddl)
