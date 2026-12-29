@@ -164,7 +164,7 @@ func TestNestedScopeFailureAfterPartialInput(t *testing.T) {
 				{Magic: Normal, Proc: leftProc, RootOp: lc},
 				{Magic: Merge, Proc: rightProc, RootOp: rc, PreScopes: []*Scope{leafScope}},
 			}}
-			root.buildContextFromParentCtx(c.proc.Ctx)
+			c.buildScopeContext(root, c.proc.Ctx)
 			defer func() {
 				rootProc.Cancel(process.ErrPipelineStopped)
 				for _, op := range []vm.Operator{out, diff, lm, rinput, lc, rc, rm, leafc, leftLeaf, failingLeaf} {

@@ -29,6 +29,7 @@ type FmtCtx struct {
 	quoteString       bool
 	singleQuoteString bool
 	quoteIdentifier   bool
+	quoteIdentifierIf func(string) bool
 	// noBackslashEscape mirrors the NO_BACKSLASH_ESCAPES sql_mode: when set, string
 	// literals are emitted without backslash escaping (backslash is a literal char),
 	// so a value deparsed here re-parses to the same string under that mode. Nodes that
@@ -124,6 +125,14 @@ func WithCompactArgLists() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {
 		ctx.compactArgLists = true
 	})
+}
+
+// WithQuoteIdentifierIf quotes individual name components for SQL replay.
+// WithQuoteIdentifier still forces quoting regardless of the predicate.
+func WithQuoteIdentifierIf(needsQuote func(string) bool) FmtCtxOption {
+	return func(ctx *FmtCtx) {
+		ctx.quoteIdentifierIf = needsQuote
+	}
 }
 
 func WithQuoteIdentifier() FmtCtxOption {
