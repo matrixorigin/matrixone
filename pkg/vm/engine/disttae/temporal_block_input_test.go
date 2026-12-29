@@ -460,7 +460,7 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 					return nil
 				}
 				go func() {
-					_, _, _, err := e.pClient.trySubscribe(f.ctx, 10, 999)
+					_, _, _, err := e.pClient.trySubscribe(f.ctx, 10, 999, nil)
 					done <- err
 				}()
 				t.Cleanup(func() {
