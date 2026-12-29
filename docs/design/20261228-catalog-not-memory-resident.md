@@ -34,7 +34,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.5 | Restart without loading tables | | planned |
 | 4.6 | `SnapshotMeta` and the storage usage cache keep no entry for each live table | | planned |
 | **5** | **Acceptance** | | |
-| 5.1 | Test tool, and a baseline of `main` at reduced scale | | in progress |
+| 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Reduced-scale run after each phase | | planned |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
 | **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
@@ -348,6 +348,24 @@ Servers are restarted before the run, so that every table starts cold.
 - Warm latency and memory at full scale match a run with 1% of the accounts and the same sessions.
 
 The tool takes every size as a flag. Until phase 4 the full scale does not fit, so each phase is measured at a reduced scale and compared with `main`. TPC-C and sysbench are also compared with `main`, to catch regressions with few tables.
+
+**Baseline at reduced scale**
+
+`main` at a534b4945c, with 1,000 accounts of 2 databases with 10 tables each: 20,000 tables, and about 169,000 relations with indexes and system tables. 10 sessions for 60 s, one TN and two CNs on one 24-core machine, through the proxy. Median of three runs.
+
+| | `main` |
+| --- | ---: |
+| Connect, p50 / p99 | 23 / 55 ms |
+| Connect + first query on a new account, p50 / p99 | 37 / 85 ms |
+| First select on a cold table, p50 / p99 | 3.2 / 8.7 ms |
+| First insert on a cold table, p50 / p99 | 13 / 31 ms |
+| Warm select by key, p50 / p99 | 1.05 / 3.0 ms |
+| Statements/s (see below) | 2,246 |
+| Live heap after a restart, TN / CN1 / CN2 | 2,503 / 1,346 / 1,337 MiB |
+| Peak RSS, TN / CN1 / CN2 | 6,353 / 4,232 / 4,128 MiB |
+| SQL ready after a restart | 11.8 s |
+
+The tool then counted only the statements with a latency sample. This left out at most one of the 51 statements per table, so the real throughput is up to 2% higher. The PRs measured before this was fixed (up to phase 3.6) use the same count.
 
 ## Risks
 
