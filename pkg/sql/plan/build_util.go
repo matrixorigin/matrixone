@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -1777,30 +1778,23 @@ func generatedOperandSQL(ctx context.Context, sql string) (string, bool) {
 		tree.WithQuoteIdentifier(), tree.WithSingleQuoteString()), true
 }
 
-// The parsed SQL must also match. Compare column names in their respective
-// layouts because COPY can move a column and change the input type. The fresh binding owns the type.
-func sameGeneratedOperand(a, b *plan.Expr, src, dst []*ColDef) bool {
-	if x, y := a.GetCol(), b.GetCol(); x != nil && y != nil {
-		return x.ColPos >= 0 && int(x.ColPos) < len(src) && y.ColPos >= 0 && int(y.ColPos) < len(dst) &&
-			src[x.ColPos].Name == dst[y.ColPos].Name && x.RelPos == y.RelPos
-	}
-	x, y := a.GetF(), b.GetF()
-	if x == nil || y == nil {
-		return sameTableDumpBoundExpression(a, b)
-	}
-	// Rebinding can select another overload of the same SQL function.
-	// Compare the function family and keep argument order significant.
-	oldID, _ := function.DecodeOverloadID(x.Func.GetObj())
-	newID, _ := function.DecodeOverloadID(y.Func.GetObj())
-	if oldID != newID || len(x.Args) != len(y.Args) {
-		return false
-	}
-	for i := range x.Args {
-		if !sameGeneratedOperand(x.Args[i], y.Args[i], src, dst) {
-			return false
+// generatedReferences resolves each occurrence in traversal order. The parsed
+// SQL comparison owns explicit casts, literals and operators. Rebinding may
+// insert alignment casts or select different overloads without changing references.
+func generatedReferences(expr *plan.Expr, cols []*ColDef) ([]string, bool) {
+	var names []string
+	valid := true
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		if col := node.GetCol(); col != nil {
+			if col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(cols) || cols[col.ColPos] == nil {
+				valid = false
+				return nil
+			}
+			names = append(names, cols[col.ColPos].Name)
 		}
-	}
-	return true
+		return nil
+	})
+	return names, valid
 }
 
 // MODIFY and COPY's internal CREATE can bind the same generated SQL again.
@@ -1819,12 +1813,14 @@ func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, boun
 		return nil
 	}
 	if source.OriginString != bound.OriginString {
-		if !sameGeneratedOperand(old.Args[0], bound.Expr.GetF().Args[0], src, dst) {
-			return nil
-		}
 		before, ok := generatedOperandSQL(ctx, source.OriginString)
 		after, valid := generatedOperandSQL(ctx, bound.OriginString)
 		if !ok || !valid || before != after {
+			return nil
+		}
+		oldRefs, oldOK := generatedReferences(old.Args[0], src)
+		newRefs, newOK := generatedReferences(bound.Expr.GetF().Args[0], dst)
+		if !oldOK || !newOK || len(oldRefs) == 0 || !slices.Equal(oldRefs, newRefs) {
 			return nil
 		}
 	}

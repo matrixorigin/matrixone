@@ -176,6 +176,8 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 		{name: "comment", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3},
 		{name: "quoted origin", origin: "`x`", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3, affected: true},
 		{name: "parenthesized unicode", baseName: "列", origin: "(列)", clause: "modify g bigint as ((列)) stored comment 'doc'", column: "g", operand: "列", scale: 3, affected: true},
+		{name: "mixed ASCII", expression: "coalesce(x, y)", clause: "modify x datetime(4)", column: "g", operand: "x", scale: 4, affected: true, rebind: true},
+		{name: "mixed Unicode", baseName: "列", expression: "coalesce(`列`, y)", origin: "coalesce(列, y)", clause: "modify 列 datetime(4)", column: "g", operand: "列", scale: 4, affected: true, rebind: true},
 		{name: "compound ASCII type change", expression: "coalesce(x, x)", clause: "modify x time(4)", column: "g", operand: "x", scale: 4, affected: true, rebind: true},
 		{name: "compound type change", baseName: "列", expression: "coalesce(`列`, `列`)", origin: "coalesce(列, 列)", clause: "modify 列 time(4)", column: "g", operand: "列", scale: 4, affected: true, rebind: true},
 		{name: "compound unicode", baseName: "列", expression: "coalesce(`列`, y)", origin: "coalesce(列, y)", clause: "modify g bigint as (coalesce(列, y)) stored comment 'doc'", column: "g", operand: "列", scale: 3, affected: true},
@@ -253,6 +255,11 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 					original := strict.GetF().Args[0]
 					require.Equal(t, int32(types.T_datetime), original.Typ.Id)
 					require.NotEqual(t, original.GetF().Func.Obj, input.GetF().Func.Obj)
+				}
+				if strings.HasPrefix(tc.name, "mixed ") {
+					aligned := input.GetF().Args[1]
+					require.Equal(t, int32(4), aligned.Typ.Scale)
+					require.Equal(t, "y", cols[aligned.GetF().Args[0].GetCol().ColPos].Name)
 				}
 				input = input.GetF().Args[0]
 			}
