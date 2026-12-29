@@ -139,7 +139,7 @@ func TestOpenTable(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	_, err = tae.Catalog.OpenTable(canceled, db, 0, "t0", 1<<40, types.TS{})
-	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
 
 	system, err := tae.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	require.NoError(t, err)
