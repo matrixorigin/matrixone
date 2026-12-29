@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1030,4 +1031,56 @@ func TestRouteConnectHardFailureDoesNotTripBreaker(t *testing.T) {
 
 	// Hard failures must not trip the global breaker.
 	require.Equal(t, 0, ru.health.unhealthyCount())
+}
+
+type countingHAKeeperClient struct {
+	mockHAKeeperClient
+	details atomic.Int32
+}
+
+func (c *countingHAKeeperClient) GetClusterDetails(ctx context.Context) (logpb.ClusterDetails, error) {
+	c.details.Add(1)
+	return c.mockHAKeeperClient.GetClusterDetails(ctx)
+}
+
+// A connection must not have to wait for the next periodic refresh to see the
+// first CN, and many of them must not flood HAKeeper.
+func TestRouterFindsNewCN(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	st := stopper.NewStopper("test-proxy", stopper.WithLogger(rt.Logger().RawLogger()))
+	defer st.Stop()
+	hc := &countingHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	mc.GetAllTNServices() // waits for the first refresh
+	ru := newRouter(mc, testRebalancer(t, st, rt.Logger(), mc), newMockSQLWorker(), true)
+
+	connect := func() (failed int32) {
+		var errs atomic.Int32
+		var wg sync.WaitGroup
+		for range 20 {
+			wg.Go(func() {
+				if _, err := ru.Route(context.Background(), "", clientInfo{labelInfo: labelInfo{Tenant: "t1"}}, nil); err != nil {
+					errs.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		return errs.Load()
+	}
+	before := hc.details.Load()
+	require.Equal(t, int32(20), connect())
+	require.Greater(t, hc.details.Load(), before)
+	require.Less(t, hc.details.Load(), before+10, "connections share a refresh")
+
+	hc.updateCN("cn1", "", map[string]metadata.LabelList{})
+	time.Sleep(clusterRefreshInterval)
+	require.Zero(t, connect())
+	before = hc.details.Load()
+	require.Zero(t, connect())
+	require.Equal(t, before, hc.details.Load(), "no refresh if there is a CN")
 }
