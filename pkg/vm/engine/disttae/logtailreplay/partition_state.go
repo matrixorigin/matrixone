@@ -159,8 +159,9 @@ func (s SourceCommitTS) Max() types.TS {
 // disk because their ObjectEntry DeleteTime is a lifecycle timestamp and cannot
 // be used as a source DML timestamp. Retained tombstone objects, including
 // soft-deleted ones, contribute their row-level user DELETE commits; logical
-// tombstone deletion is not partition-state retention truncation. Any I/O
-// uncertainty is returned to the caller, which must fail closed before using an
+// tombstone deletion is not partition-state retention truncation. If disk GC has
+// deleted the file of a soft-deleted one, its DeleteTime is the upper bound of
+// these commits. Any other I/O uncertainty is returned to the caller, which must fail closed before using an
 // asynchronous index.
 //
 // mustExceed short-circuits: the only consumer compares Max() against an index
@@ -258,7 +259,16 @@ func (p *PartitionState) SourceCommitTSAt(
 		if obj.CreateTime.GT(&snapshot) {
 			continue
 		}
+		// All deletes in a dropped object were committed before it was dropped.
+		dropped := !obj.DeleteTime.IsEmpty() && obj.DeleteTime.LE(&snapshot)
+		if dropped && obj.DeleteTime.LE(&mustExceed) {
+			continue
+		}
 		ts, err := maxCommitTSInTombstoneObject(ctx, snapshot, fs, obj, mp)
+		if dropped && moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+			// Disk GC deletes the files of dropped objects.
+			ts, err = obj.DeleteTime, nil
+		}
 		if err != nil {
 			return SourceCommitTS{}, err
 		}
