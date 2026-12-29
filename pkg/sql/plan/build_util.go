@@ -1787,8 +1787,16 @@ func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, boun
 		if len(name) > len(quoted) {
 			name, quoted = quoted, name
 		}
-		if mysql.IdentifierNeedsQuoting(name) || quoted != "`"+name+"`" ||
+		if quoted != "`"+name+"`" ||
 			old.Args[0].GetCol() == nil || !sameTableDumpBoundExpression(old.Args[0], bound.Expr.GetF().Args[0]) {
+			return nil
+		}
+		// The replay formatter conservatively quotes Unicode names. Require
+		// the entire bare spelling to scan as one identifier.
+		scanner := mysql.NewScanner(dialect.MYSQL, name)
+		defer mysql.PutScanner(scanner)
+		token, ident := scanner.Scan()
+		if token != mysql.ID || scanner.Pos != len(name) || !strings.EqualFold(ident, name) {
 			return nil
 		}
 	}

@@ -175,6 +175,7 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 	}{
 		{name: "comment", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3},
 		{name: "quoted origin", origin: "`x`", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3, affected: true},
+		{name: "unicode origin", baseName: "列", origin: "列", clause: "modify g bigint as (列) stored comment 'doc'", column: "g", operand: "列", scale: 3, affected: true},
 		{name: "value keyword", baseName: "value", origin: "value", clause: "modify g bigint as (`value`) stored comment 'doc'", column: "g", operand: "value", scale: 3},
 		{name: "graph keyword", baseName: "graph", origin: "graph", clause: "modify g bigint as (`graph`) stored comment 'doc'", column: "g", operand: "graph", scale: 3},
 		{name: "rename and reorder", clause: "change g renamed bigint as (x) stored after id", column: "renamed", operand: "x", scale: 3},
