@@ -704,6 +704,12 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 
+	if stmt.Level == tree.RESTORELEVELTABLE {
+		if err = validateRestoreTableTarget(ctx, ses.GetService(), bh, snapshotName, dbName, tblName, toAccountId); err != nil {
+			return stats, err
+		}
+	}
+
 	restoreOriginalAccount := restoreAccount == toAccountId ||
 		(stmt.ToAccountName == "" || stmt.ToAccountName == stmt.AccountName)
 	if stmt.Level == tree.RESTORELEVELCLUSTER ||
@@ -1766,7 +1772,13 @@ func recreateTable(
 
 	var isMasterTable bool
 	isMasterTable, err = checkTableIsMaster(ctx, sid, bh, snapshotName, tblInfo.dbName, tblInfo.tblName)
+	if err != nil {
+		return err
+	}
 	if isMasterTable {
+		if level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType); level == tree.RestoreCloneLevelTable {
+			return newRestoreTableForeignKeyError(ctx, tblInfo.dbName, tblInfo.tblName)
+		}
 		// skip restore the table which is master table
 		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore master table: %v.%v", snapshotName, tblInfo.dbName, tblInfo.tblName))
 		return
@@ -3454,6 +3466,18 @@ func validateRestoreDatabaseTarget(ctx context.Context, sid string, bh Backgroun
 	}
 	if referenced {
 		return newRestoreDatabaseForeignKeyError(ctx, dbName)
+	}
+	return nil
+}
+
+func validateRestoreTableTarget(ctx context.Context, sid string, bh BackgroundExec, restoreName, dbName, tblName string, accountID uint32) error {
+	toCtx := defines.AttachAccountId(ctx, accountID)
+	referenced, err := checkTableIsMaster(toCtx, sid, bh, restoreName, dbName, tblName)
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return newRestoreTableForeignKeyError(ctx, dbName, tblName)
 	}
 	return nil
 }
