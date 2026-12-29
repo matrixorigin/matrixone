@@ -238,6 +238,29 @@ func (c CharSet) CharIn(ch rune) bool {
 	return c.CharInWithCase(ch, false)
 }
 
+// Unicode supplies fold companions for categories and scripts. Binary
+// properties have no companion table, so check the small SimpleFold orbit
+// directly. The caller negates only after the full orbit has been tested.
+func inFoldedProperty(name string, r rune) bool {
+	table := unicodeCategories[name]
+	if unicode.Is(table, r) {
+		return true
+	}
+	if unicode.Properties[name] != nil {
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if unicode.Is(table, f) {
+				return true
+			}
+		}
+		return false
+	}
+	fold := unicode.FoldScript[name]
+	if fold == nil {
+		fold = unicode.FoldCategory[name]
+	}
+	return fold != nil && unicode.Is(fold, r)
+}
+
 // CharInWithCase uses the runner's lowercase comparison for ranges and
 // ordinary members. A folded property needs the original rune: for example,
 // lowercasing İ yields i, but İ is outside the simple fold closure of Ll.
@@ -265,16 +288,7 @@ func (c CharSet) CharInWithCase(original rune, ignoreCase bool) bool {
 		for _, ct := range c.categories {
 			matches := false
 			if ct.folded {
-				// Use the same per-property fold closure as regexpclass. Test
-				// the original rune before applying the member's complement.
-				matches = unicode.Is(unicodeCategories[ct.cat], original)
-				if !matches {
-					fold := unicode.FoldScript[ct.cat]
-					if fold == nil {
-						fold = unicode.FoldCategory[ct.cat]
-					}
-					matches = fold != nil && unicode.Is(fold, original)
-				}
+				matches = inFoldedProperty(ct.cat, original)
 			} else {
 				switch ct.cat {
 				case spaceCategoryText:

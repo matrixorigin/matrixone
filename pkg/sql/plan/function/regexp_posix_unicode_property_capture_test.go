@@ -716,3 +716,31 @@ func TestRegexpCompatibilityFoldedPropertyBoundaries(t *testing.T) {
 	_, err = rs.regularMatchWithPureMatchType(`(?<v>[[:upper:]\p{White_Space}])$`, strings.Repeat("0", regexp2MaxSubjectBytes-1)+" ", false, "i")
 	require.ErrorContains(t, err, "backtracking state")
 }
+
+func TestRegexpCompatibilityFoldedPropertyRomanNumerals(t *testing.T) {
+	rs := newOpBuiltInRegexp().regMap
+	for _, prop := range []string{"Other_Lowercase", "Other_Uppercase"} {
+		for _, extra := range []string{"", "[:ascii:]"} {
+			for _, sign := range []string{"p", "P"} {
+				pattern := "^(?<v>[\\" + sign + "{" + prop + "}[:digit:]" + extra + "])$"
+				for _, subject := range []string{"Ⅰ", "ⅰ", "Ⅳ", "ⅳ", "①", "7"} {
+					roman := subject != "①" && subject != "7"
+					for _, flag := range []string{"i", ""} {
+						want := roman
+						if flag == "" && roman {
+							want = (subject == "Ⅰ" || subject == "Ⅳ") == (prop == "Other_Uppercase")
+						}
+						if sign == "P" {
+							want = !want
+						}
+						got, err := rs.regularMatchWithPureMatchType(pattern, subject, false, flag)
+						require.NoError(t, err)
+						if got != (want || subject == "7") {
+							t.Errorf("%s on %s under %s returned %v", pattern, subject, flag, got)
+						}
+					}
+				}
+			}
+		}
+	}
+}

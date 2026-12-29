@@ -1127,7 +1127,7 @@ func (a *classAccumulator) materializeForkFold() {
 // resolved set is FINAL rune-space membership and joins the class at
 // settle verbatim; it never enters the fork's lowercase pipeline,
 // whose ToLower preimage would mis-place U+0130 (fork input lowering
-// treats Ÿ as 'i'; ICU and Go RE2 close over SimpleFold orbits and
+// treats İ as 'i'; ICU and Go RE2 close over SimpleFold orbits and
 // exclude it from (?i)\p{Ll}). The name resolves against the fork's
 // exact-name namespace (Categories+Scripts+Properties,
 // internal/regexp2/syntax charclass.go unicodeCategories); names the
@@ -1142,7 +1142,9 @@ func (a *classAccumulator) addForkProperty(name string, neg bool) {
 	if f := unicode.FoldScript[name]; f != nil {
 		ftab = f
 	}
-	a.pendingProp = append(a.pendingProp, resolvedPropertyIntervals(tab, ftab, neg, true)...)
+	a.pendingProp = append(a.pendingProp, resolvedPropertyIntervals(goPropertyKey{
+		tab: tab, ftab: ftab, neg: neg, fold: true, binary: unicode.Properties[name] != nil,
+	})...)
 }
 
 // canonicalNameGo ports regexp/syntax canonicalName (Go 1.27.1): the
@@ -1257,8 +1259,8 @@ func goPropertyTable(name string) (tab, fold *unicode.RangeTable, sign int, ok b
 // stays bounded by the property universe and retains no pattern
 // allocations; names that fail to resolve are never cached.
 type goPropertyKey struct {
-	tab, ftab *unicode.RangeTable
-	neg, fold bool
+	tab, ftab         *unicode.RangeTable
+	neg, fold, binary bool
 }
 
 var goPropertyCache sync.Map // map[goPropertyKey][]interval
@@ -1269,18 +1271,21 @@ var goPropertyCache sync.Map // map[goPropertyKey][]interval
 // (regexp/syntax parseUnicodeClass ordering). Both dialect paths
 // share it; the cached slices are treated as read-only by every
 // consumer.
-func resolvedPropertyIntervals(tab, ftab *unicode.RangeTable, neg, fold bool) []interval {
-	key := goPropertyKey{tab: tab, ftab: ftab, neg: neg, fold: fold}
+func resolvedPropertyIntervals(key goPropertyKey) []interval {
 	if v, hit := goPropertyCache.Load(key); hit {
 		return v.([]interval)
 	}
 	merged := &classAccumulator{}
-	merged.addIntervals(cachedExpand(tab, false), false)
-	if fold && ftab != nil {
-		merged.addIntervals(cachedExpand(ftab, false), false)
+	merged.addIntervals(cachedExpand(key.tab, false), false)
+	if key.fold && key.binary {
+		// The fork also accepts unicode.Properties. Close the positive
+		// intervals before complementing, once per cached table and sign.
+		merged.foldClose()
+	} else if key.fold && key.ftab != nil {
+		merged.addIntervals(cachedExpand(key.ftab, false), false)
 	}
 	merged.normalizeRaw()
-	if neg {
+	if key.neg {
 		merged.applyComplement()
 	}
 	ivs := merged.intervals
@@ -1303,7 +1308,7 @@ func goPropertyIntervals(name string, neg, fold bool) ([]interval, bool) {
 	if sign < 0 {
 		neg = !neg
 	}
-	return resolvedPropertyIntervals(tab, ftab, neg, fold), true
+	return resolvedPropertyIntervals(goPropertyKey{tab: tab, ftab: ftab, neg: neg, fold: fold}), true
 }
 
 // expandedTables memoizes positive and complement expansions of the

@@ -16,6 +16,7 @@ package regexpclass
 
 import (
 	"testing"
+	"unicode"
 )
 
 // TestForkFoldPropertyEngineSplitR9 checks the former differences
@@ -249,6 +250,34 @@ func TestAnyCanonicalConformanceR9(t *testing.T) {
 		events := DebugEvents(pattern, DialectRegexp2)
 		if !closeEventIs(events, "class-close card=0") {
 			t.Errorf("pattern %q: got %v, want the resolved-empty close (round-6 atom semantics)", pattern, events)
+		}
+	}
+}
+
+func TestForkFoldPropertyBinary(t *testing.T) {
+	for name, table := range unicode.Properties {
+		for _, neg := range []bool{false, true} {
+			sign := "p"
+			if neg {
+				sign = "P"
+			}
+			pattern := "(?i)[\\" + sign + "{" + name + "}]"
+			got, conservative := captureClassMembers(t, pattern, DialectRegexp2)
+			if conservative {
+				t.Fatalf("%s did not resolve", pattern)
+			}
+			fork := forkEngineMember(t, pattern)
+			for _, r := range foldOrbitRunes {
+				want := unicode.Is(table, r)
+				for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+					want = want || unicode.Is(table, f)
+				}
+				want = want != neg
+				if got(r) != want || fork(r) != want {
+					t.Errorf("%s on %U: classifier=%v engine=%v want=%v", pattern, r, got(r), fork(r), want)
+					break
+				}
+			}
 		}
 	}
 }
