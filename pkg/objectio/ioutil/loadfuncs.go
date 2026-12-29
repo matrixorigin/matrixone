@@ -711,6 +711,34 @@ func LoadColumnsData2(
 	needCopy bool,
 	vPool *vector.VectorPool,
 ) (vectors []*vector.Vector, release func(), err error) {
+	return loadColumnsData2(ctx, cols, typs, fs, location, policy, needCopy, vPool, nil)
+}
+
+// BorrowColumns loads columns as read-only views of the file cache, also those
+// of strings, which LoadColumns2 copies. They must not be changed, and not be
+// used after release.
+func BorrowColumns(
+	ctx context.Context,
+	cols []uint16,
+	typs []types.Type,
+	fs fileservice.FileService,
+	location objectio.Location,
+	policy fileservice.Policy,
+) (vectors []*vector.Vector, release func(), err error) {
+	return loadColumnsData2(ctx, cols, typs, fs, location, policy, false, nil, new(objectio.CachePins))
+}
+
+func loadColumnsData2(
+	ctx context.Context,
+	cols []uint16,
+	typs []types.Type,
+	fs fileservice.FileService,
+	location objectio.Location,
+	policy fileservice.Policy,
+	needCopy bool,
+	vPool *vector.VectorPool,
+	pins *objectio.CachePins,
+) (vectors []*vector.Vector, release func(), err error) {
 	var meta objectio.ObjectMeta
 	var ioVectors fileservice.IOVector
 	if meta, err = objectio.FastLoadObjectMeta(ctx, &location, false, fs); err != nil {
@@ -736,6 +764,7 @@ func LoadColumnsData2(
 			// err != nil: clean up IOVector internally so callers don't have
 			// to call release on error paths.
 			freeCachedDicts(dicts, m)
+			pins.Release()
 			objectio.ReleaseIOVector(&ioVectors)
 			return
 		}
@@ -743,6 +772,7 @@ func LoadColumnsData2(
 		// after it is done with the zero-copy vectors.
 		release = func() {
 			freeCachedDicts(dicts, m)
+			pins.Release()
 			objectio.ReleaseIOVector(&ioVectors)
 		}
 	}()
@@ -752,7 +782,15 @@ func LoadColumnsData2(
 			vectors[i], err = objectio.CloneCachedVector(data, vPool)
 		} else {
 			var v vector.Vector
-			if err = objectio.MustVectorToCached(&v, data, m); err == nil {
+			borrowed := false
+			if pins != nil {
+				v.SetType(typs[i])
+				borrowed, err = objectio.TryBorrowCachedVector(&v, data, m, pins)
+			}
+			if err == nil && !borrowed {
+				err = objectio.MustVectorToCached(&v, data, m)
+			}
+			if err == nil {
 				vectors[i] = &v
 				dicts = appendCachedDict(dicts, &v)
 			}
