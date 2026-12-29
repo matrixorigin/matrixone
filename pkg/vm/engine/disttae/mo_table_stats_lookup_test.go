@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"testing"
 
@@ -63,7 +64,7 @@ func newStatsLookupEngine(t *testing.T) *Engine {
 	return eng
 }
 
-func TestBuildTablePairsFromCachePreservesOrderAndMetadata(t *testing.T) {
+func TestBuildTablePairsPreservesOrderAndMetadata(t *testing.T) {
 	eng := newStatsLookupEngine(t)
 	accs := []uint64{2, 1, 1, 1, 1, 1, 1, 1}
 	dbs := []uint64{10, 20, 10, 10, 10, 10, 0, 10}
@@ -77,12 +78,12 @@ func TestBuildTablePairsFromCachePreservesOrderAndMetadata(t *testing.T) {
 		{valid: true, acc: 1, db: 10, tbl: 101, dbName: "db1", tblName: "a", relKind: "r", pkSequence: 7, snapshot: snapshot, onlyUpdateTS: true},
 	}
 	build := func(accs, dbs, ids []uint64, onlyUpdateTS bool) []tablePair {
-		pairs, err := buildTablePairsFromCache(t.Context(), eng, accs, dbs, ids, snapshot, onlyUpdateTS)
+		pairs, err := buildTablePairs(t.Context(), eng, accs, dbs, ids, snapshot, onlyUpdateTS)
 		require.NoError(t, err)
 		return pairs
 	}
 	require.Equal(t, want, build(accs, dbs, ids, true))
-	require.Nil(t, build(nil, nil, nil, false))
+	require.Empty(t, build(nil, nil, nil, false))
 	for _, id := range []uint64{101, 102, 103, 999} {
 		t.Run("singleton-"+strconv.FormatUint(id, 10), func(t *testing.T) {
 			got := build([]uint64{1}, []uint64{10}, []uint64{id}, true)
@@ -172,4 +173,56 @@ func TestGetChangedTableListBatchLookupConsumer(t *testing.T) {
 			})
 		}
 	}, client.WithTimestampWaiter(waiter), client.WithEnableSacrificingFreshness())
+}
+
+func TestResolveStatsTablesByChunk(t *testing.T) {
+	const count = 2*statsTablesPerRead + 3
+	// Tables 0 to 9 are missing, and the last index repeats an earlier table.
+	id := func(i int) statsTableID {
+		if i == count-1 {
+			i = 20
+		}
+		return statsTableID{uint64(1 + i%3), uint64(i)}
+	}
+	indexes := make([]int, count)
+	for i := range indexes {
+		indexes[i] = i
+	}
+	var chunks []int
+	var resolved []int
+	read := func(accounts, tables []uint64) (map[statsTableID]*cache.TableItem, error) {
+		want := []uint64{1, 2, 3}
+		if len(tables) == 3 { // the tables 2048, 2049 and 20
+			want = []uint64{1, 3}
+		}
+		require.Equal(t, want, accounts, "each account once")
+		require.Len(t, resolved, statsTablesPerRead*len(chunks), "the last chunk is resolved before the next one is read")
+		chunks = append(chunks, len(tables))
+		found := make(map[statsTableID]*cache.TableItem)
+		for _, table := range tables {
+			if table >= 10 {
+				found[statsTableID{1 + table%3, table}] = &cache.TableItem{Id: table}
+			}
+		}
+		return found, nil
+	}
+	resolve := func(i int, item *cache.TableItem) {
+		resolved = append(resolved, i)
+		if i < 10 {
+			require.Nil(t, item)
+		} else {
+			require.Equal(t, id(i).table, item.Id)
+		}
+	}
+	require.NoError(t, resolveStatsTables(indexes, id, read, resolve))
+	require.Equal(t, []int{statsTablesPerRead, statsTablesPerRead, 3}, chunks)
+	require.Equal(t, indexes, resolved)
+
+	broken := errors.New("broken")
+	reads := 0
+	require.ErrorIs(t, resolveStatsTables(indexes, id, func([]uint64, []uint64) (map[statsTableID]*cache.TableItem, error) {
+		reads++
+		return nil, broken
+	}, func(int, *cache.TableItem) { t.Fatal("resolved a failed chunk") }), broken)
+	require.Equal(t, 1, reads)
 }
