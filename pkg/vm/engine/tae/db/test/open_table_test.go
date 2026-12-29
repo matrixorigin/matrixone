@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
@@ -539,6 +540,31 @@ func TestUnloadTables(t *testing.T) {
 		tae.UnloadTables(1)
 	}
 	require.True(t, isOpen(dirty))
+
+	// It does not count as unloaded, so another one is unloaded instead.
+	require.Eventually(t, func() bool {
+		tae.ForceCheckpoint()
+		candidates := append(make([]*catalog.TableEntry, 0, len(tables)-1), dirty)
+		for _, table := range tables[2:] {
+			table, err := tae.Catalog.OpenTable(ctx, db, db.GetTenantID(), "", table.ID, types.TS{})
+			require.NoError(t, err)
+			table.Unpin()
+			table.ClearUsed()
+			candidates = append(candidates, table)
+		}
+		changed := model.NewTree()
+		changed.AddTable(db.ID, dirty.ID)
+		size := candidates[1].MemorySize()
+		unloaded, freed := tae.Catalog.UnloadTables(candidates, 1, func() *model.Tree { return changed })
+		if unloaded == 0 {
+			return false // merges come first
+		}
+		require.Equal(t, 1, unloaded)
+		require.Equal(t, size, freed)
+		require.True(t, isOpen(dirty))
+		require.False(t, isOpen(tables[2]) && isOpen(tables[3]))
+		return true
+	}, 30*time.Second, 10*time.Millisecond)
 
 	// It is clean after the next checkpoint, and its state comes back.
 	unloadAll(t, tae, db, tables...)

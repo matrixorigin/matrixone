@@ -48,25 +48,21 @@ func (db *DB) UnloadTables(budget int) (size, unloaded int) {
 		return size, 0
 	}
 
-	// Leave some room, so that not each call has to unload tables.
-	excess := size - budget/10*9
 	candidates := tables[:0]
 	for _, table := range tables {
-		if excess <= 0 {
-			break
-		}
 		if table.CanUnload() && !table.ClearUsed() {
 			candidates = append(candidates, table)
-			excess -= table.MemorySize()
 		}
 	}
-	unloaded = db.Catalog.UnloadTables(candidates, db.changedSinceCheckpoint)
+	// Leave some room, so that not each call has to unload tables.
+	unloaded, freed := db.Catalog.UnloadTables(candidates, size-budget/10*9, db.changedSinceCheckpoint)
 	logutil.Info("Catalog-Unload-Tables",
 		zap.Int("open", len(tables)),
 		zap.Int("size", size),
 		zap.Int("budget", budget),
 		zap.Int("candidates", len(candidates)),
 		zap.Int("unloaded", unloaded),
+		zap.Int("freed", freed),
 		zap.Duration("duration", time.Since(start)))
 	return size, unloaded
 }
