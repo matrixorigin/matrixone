@@ -408,7 +408,17 @@ func buildDefaultExpr(col *tree.ColumnTableDef, typ plan.Type, proc *process.Pro
 	return buildDefaultExprForColumn(col, typ, proc, true, nil)
 }
 
+// The binary marker belongs to column storage, not the persisted
+// expression type. SHOW CREATE may spell out an implicit table default.
+func storedExprType(typ plan.Type) plan.Type {
+	if hasExplicitUTF8MB4Bin(&typ) {
+		typ.Scale = 0
+	}
+	return typ
+}
+
 func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *process.Process, validateLiteralDefault bool, invalidLiteralDefault *bool) (*plan.Default, error) {
+	typ = storedExprType(typ)
 	nullAbility := true
 	var expr tree.Expr = nil
 	for _, attr := range col.Attributes {
@@ -1197,6 +1207,7 @@ func bindGeneratedColumnExpression(ctx context.Context, ast tree.Expr, typ plan.
 }
 
 func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*Expr, error) {
+	typ = storedExprType(typ)
 	// Collect column names and types from existing (non-generated or already-defined generated) columns
 	// Generated expressions are bound by column position. Keep catalog-derived
 	// table names and nullability out of the persisted expression, including
@@ -1207,7 +1218,7 @@ func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx
 	colTypes := make([]plan.Type, len(existingCols))
 	for i, c := range existingCols {
 		colNames[i] = c.Name
-		colTypes[i] = c.Typ
+		colTypes[i] = storedExprType(c.Typ)
 		colTypes[i].Table = ""
 		colTypes[i].NotNullable = false
 	}

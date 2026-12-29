@@ -325,6 +325,21 @@ func enumComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollatio
 
 func resolveComparisonCollation(args []*Expr, bindCtx *BindContext, allowImplicit bool) (stringCollation, bool) {
 	selected, found := stringComparisonCollation(args, bindCtx)
+	// An unmarked CAST, column or variable is not a connection literal.
+	// Preserve its released comparison and plan-cache dependencies.
+	if !found && allowImplicit {
+		for _, arg := range args {
+			if list := arg.GetList(); list != nil {
+				for _, item := range list.List {
+					if !enumPlainTextLiteral(item) && !item.GetLit().GetIsnull() {
+						return selected, false
+					}
+				}
+			} else if !enumPlainTextLiteral(arg) && !arg.GetLit().GetIsnull() {
+				return selected, false
+			}
+		}
+	}
 	if (!found && !allowImplicit) || selected.identity != types.EnumCollationLegacy || bindCtx == nil || bindCtx.binder == nil {
 		return selected, found
 	}

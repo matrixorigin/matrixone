@@ -2494,7 +2494,7 @@ func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, co
 		// Keep the schema ordinal when COPY adds a column after the row ID.
 		if col.Name != catalog.Row_ID {
 			colNames[i] = col.Name
-			colTypes[i] = col.Typ
+			colTypes[i] = storedExprType(col.Typ)
 		}
 	}
 

@@ -65,6 +65,8 @@ type stubDatabase struct {
 	relExistsErr error
 }
 
+func (d *stubDatabase) GetCreateSql(context.Context) string { return "" }
+
 func newStubDatabase(name string) *stubDatabase {
 	return &stubDatabase{name: name, rels: make(map[string]*stubRelation)}
 }
