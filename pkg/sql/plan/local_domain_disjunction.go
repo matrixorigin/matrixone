@@ -58,6 +58,7 @@ func restrictDomainBuildRows(q *Query) {
 		}
 		join, filter := q.Nodes[joinID], q.Nodes[parents[joinID]]
 		if join.NodeType != planpb.Node_JOIN || join.JoinType != planpb.Node_INNER ||
+			join.Limit != nil || join.Offset != nil ||
 			join.Children[1] != d.SourceScanNodeId || join.Children[0] != d.Targets[0].ScanNodeId ||
 			len(join.OnList) != 1 || join.OnList[0].GetF().GetFunc().GetObjName() != "=" ||
 			filter.NodeType != planpb.Node_FILTER || len(filter.FilterList) != 1 ||

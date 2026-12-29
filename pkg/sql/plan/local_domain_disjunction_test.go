@@ -119,10 +119,18 @@ func TestLocalDomainBuildDisjunction(t *testing.T) {
 	restrictDomainBuildRows(q)
 	require.Len(t, build.FilterList, 1)
 	build.FilterList = []*Expr{bind("or", eq(1, 3), eq(1, 4))}
-	filter.Limit = MakePlan2Int64ConstExprWithType(1)
-	restrictDomainBuildRows(q)
-	require.Len(t, build.FilterList, 1)
-	filter.Limit = nil
+	// An otherwise rejected pair can consume the join's LIMIT or OFFSET
+	// before the residual sees it. Keep the original order of operations.
+	for _, node := range []*Node{join, filter} {
+		node.Limit = MakePlan2Int64ConstExprWithType(1)
+		restrictDomainBuildRows(q)
+		require.Len(t, build.FilterList, 1, "preserve LIMIT on %s", node.NodeType)
+		node.Limit = nil
+		node.Offset = MakePlan2Int64ConstExprWithType(1)
+		restrictDomainBuildRows(q)
+		require.Len(t, build.FilterList, 1, "preserve OFFSET on %s", node.NodeType)
+		node.Offset = nil
+	}
 	restrictDomainBuildRows(q)
 	restrictDomainBuildRows(q)
 	require.Len(t, build.FilterList, 2, "do not add the same predicate twice")
