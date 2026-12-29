@@ -40,6 +40,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Reduced-scale run after each phase | | planned |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
+| 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | planned |
 | **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
 | 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
@@ -361,12 +362,37 @@ Servers are restarted before the run, so that every table starts cold.
 **Pass**
 
 - No errors and no wrong results.
+- The GC stress test below passes.
 - SQL ready within 1 s of a restart.
 - Connect plus first query within 0.5 s p99, and the cold-open limits of phase 3.
 - CN catalog memory within 640 MiB, and the whole cluster runs on one 64 GB machine.
 - Warm latency and memory at full scale match a run with 1% of the accounts and the same sessions.
 
 The tool takes every size as a flag. Until phase 4 the full scale does not fit, so each phase is measured at a reduced scale and compared with `main`. TPC-C and sysbench are also compared with `main`, to catch regressions with few tables.
+
+**GC stress test** (5.4)
+
+Phase 4.6 is the riskiest change of this work: a mistake in disk GC deletes data. So the acceptance also needs this test. It runs for many rounds on one TN and at least two CNs, with short checkpoint and GC intervals, so that GC deletes files in every round.
+
+Many sessions on all CNs run a random mix, over many accounts:
+
+- Create, drop, truncate, rename and alter tables, also partitioned ones and ones with indexes. Create and drop databases and accounts. Create a table again with the name of a dropped one.
+- Insert, update and delete, so that objects are flushed, merged and dropped.
+- Clone tables and databases, also from a snapshot, and drop the source. Create and delete data branches.
+- Create and drop snapshots and PITRs at the level of cluster, account, database and table.
+- Read from snapshots and PITR times, and restore from them, also objects that were dropped since.
+- Restart the TN and the CNs, also by kill, at random times, and also during a GC run.
+
+The test records what each snapshot and PITR time must contain: the tables, and row count and checksum of each. After every round, and after every restart, it checks all of them that still exist, all live tables and all clones, on every CN.
+
+It passes only if:
+
+- No check finds a missing file, a wrong row or a missing table, in any round.
+- GC did delete files in the rounds. A run in which GC deletes nothing does not count.
+- Space is freed: after all snapshots and PITRs are dropped, the files of dropped tables are gone after the next GC runs.
+- The memory of GC, and the size of its table file, do not grow with the number of live tables.
+
+The same test runs on `main` first, to separate its bugs from new ones. A short version runs for the PR of 4.6, before the full one.
 
 **Baseline at reduced scale**
 
