@@ -139,6 +139,11 @@ type container struct {
 	// lockWait is the time a local shuffle's producer, or a synchronous
 	// worker, was blocked on bucket locks, until takeLockWait accounts for it.
 	lockWait time.Duration
+	// The asynchronous producer owns route/output wait; the consumer owns
+	// input wait. Reset reads all three only after the producer has joined.
+	routeTime      time.Duration
+	inputWaitTime  time.Duration
+	outputWaitTime time.Duration
 
 	directBatches chan directHandoff
 	directAck     chan struct{}
@@ -304,6 +309,12 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 	} else if !pipelineFailed && err == nil {
 		shuffle.stopWritingOnce()
 	}
+	if shuffle.ctr.held && shuffle.OpAnalyzer != nil {
+		stats := shuffle.OpAnalyzer.GetOpStats()
+		stats.AddExtraStat("ShuffleRouteNanos", shuffle.ctr.routeTime.Nanoseconds())
+		stats.AddExtraStat("ShuffleInputWaitNanos", shuffle.ctr.inputWaitTime.Nanoseconds())
+		stats.AddExtraStat("ShuffleOutputWaitNanos", shuffle.ctr.outputWaitTime.Nanoseconds())
+	}
 
 	shuffle.ackDirectBatch()
 	if shuffle.ctr.buf != nil {
@@ -352,6 +363,9 @@ func (shuffle *Shuffle) Reset(proc *process.Process, pipelineFailed bool, err er
 	shuffle.ctr.producerSize = 0
 	shuffle.ctr.producerActive = 0
 	shuffle.ctr.lockWait = 0
+	shuffle.ctr.routeTime = 0
+	shuffle.ctr.inputWaitTime = 0
+	shuffle.ctr.outputWaitTime = 0
 	shuffle.ctr.directBatches = nil
 	shuffle.ctr.directAck = nil
 	shuffle.ctr.consumerDone = nil

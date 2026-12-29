@@ -1479,6 +1479,13 @@ func TestFixedBucketShuffleDirectHandoffPreservesBatchOwnership(t *testing.T) {
 	arg.Reset(proc, false, nil)
 	require.Equal(t, int64(4), arg.OpAnalyzer.GetOpStats().InputRows)
 	require.Equal(t, inputSize, arg.OpAnalyzer.GetOpStats().InputSize)
+	observed := arg.OpAnalyzer.GetOpStats().ExtraStats
+	require.Positive(t, observed["ShuffleRouteNanos"])
+	require.Positive(t, observed["ShuffleInputWaitNanos"])
+	require.Positive(t, observed["ShuffleOutputWaitNanos"])
+	require.Zero(t, arg.ctr.routeTime)
+	require.Zero(t, arg.ctr.inputWaitTime)
+	require.Zero(t, arg.ctr.outputWaitTime)
 	source.Reset(proc, false, nil)
 	arg.Free(proc, false, nil)
 	source.Free(proc, false, nil)
@@ -1760,6 +1767,12 @@ func TestFixedBucketShuffleFailedResetJoinsBlockedProducer(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("failed reset did not cancel and join the local producer")
 	}
+	// The child did not produce a batch. Its blocked execution must not be
+	// charged as shuffle routing or producer backpressure.
+	observed := arg.OpAnalyzer.GetOpStats().ExtraStats
+	require.Positive(t, observed["ShuffleInputWaitNanos"])
+	require.Zero(t, observed["ShuffleRouteNanos"])
+	require.Zero(t, observed["ShuffleOutputWaitNanos"])
 
 	child.Reset(proc, true, sentinel)
 	arg.Free(proc, true, sentinel)

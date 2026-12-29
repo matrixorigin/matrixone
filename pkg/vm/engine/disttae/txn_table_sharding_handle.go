@@ -510,9 +510,10 @@ func HandleShardingReadGetColumMetadataScanInfo(
 	}
 	defer release()
 
+	scan := param.GetColumMetadataScanInfoParam
 	infos, err := tbl.GetColumMetadataScanInfo(
-		ctx,
-		param.GetColumMetadataScanInfoParam.ColumnName,
+		WithMetadataScanNullCounts(ctx, scan.NeedNullCounts),
+		scan.ColumnName,
 		false,
 	)
 	if err != nil {

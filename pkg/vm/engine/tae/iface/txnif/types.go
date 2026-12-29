@@ -294,6 +294,9 @@ type TxnStore interface {
 	UpdateObjectStats(*model.ID, *objectio.ObjectStats, bool) error
 	FillInWorkspaceDeletes(id *model.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error
 
+	// ReleaseTables is called when the transaction manager forgets the transaction.
+	ReleaseTables()
+
 	WaitWalAndTail(ctx context.Context) error
 	DoneEvent(typ int)
 	AddEvent(typ int)
