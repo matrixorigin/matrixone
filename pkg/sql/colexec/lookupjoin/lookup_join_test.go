@@ -446,23 +446,25 @@ func (f *fixture) free(proc *process.Process) {
 }
 
 // The first key has eight rows. Extrapolating to the three new keys
-// would exceed the ten-row budget. The final lookup can use the lower
-// plan estimate if all the lookups together still cost less than 30%
-// of the table (24 rows), counting the eight rows already hashed.
+// predicts 32 rows in total. The plan predicts 8 + 3*rowsPerKey. A
+// twofold drop in the per-key forecast allows the higher IN budget.
 func TestLookupJoinFinalRound(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		last       int64
 		rowsPerKey float64
+		limit      int
 		filtered   bool
 	}{
-		{"last round", 2, 1, true},
-		{"later reuse", 3, 1, false},
-		{"half the forecast", 2, 4, true},
-		{"similar estimate", 2, 5, false},
-		{"too many rows", 2, 6, false},
-		{"same estimate", 2, 8, false},
-		{"no estimate", 2, 0, false},
+		{"last round", 2, 1, 10, true},
+		{"later reuse", 3, 1, 10, false},
+		{"half the forecast", 2, 4, 10, true},
+		{"similar estimate", 2, 5, 10, false},
+		{"at ordinary budget", 2, 5, 23, false},
+		{"within ordinary budget", 2, 5, 24, true},
+		{"previous work at limit", 2, 4, 8, false},
+		{"same estimate", 2, 8, 10, false},
+		{"no estimate", 2, 0, 10, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
@@ -476,6 +478,7 @@ func TestLookupJoinFinalRound(t *testing.T) {
 			// cut off the input or reuse a filtered build for different keys.
 			f := newFixture(t, [][][]int64{{{5}}, {{1, 2, 1, nullKey}, {3}}, {{4, 7}}, {}})
 			defer f.free(proc)
+			f.op.TableRows = tc.limit * hashedFraction
 			f.op.LastRound, f.op.RowsPerKey = tc.last, tc.rowsPerKey
 			open := f.op.Open
 			f.op.Open = func(p *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
