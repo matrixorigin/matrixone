@@ -24,13 +24,18 @@ import (
 	"github.com/stretchr/testify/require"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 func setupExecutionAccountTxn(t *testing.T) (*Session, *testTxnOp, *AccountRoutineManager, *ExecCtx) {
@@ -199,17 +204,8 @@ func TestUseAccountValidationFailureRollsBack(t *testing.T) {
 			require.NoError(t, ses.enterExecutionAccount(exec, &executionAccount{id: 43, version: 1}, true))
 			// Use a failing service executor, keeping the test independent of a
 			// live TN. Do not change the caller's transaction or signal retirement.
-			rt := moruntime.ServiceRuntime(ses.GetService())
-			prev, exists := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
 			fake := &accountCommitProbe{err: errors.New("catalog unavailable")}
-			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, fake)
-			t.Cleanup(func() {
-				if exists {
-					rt.SetGlobalVariables(moruntime.InternalSQLExecutor, prev)
-				} else {
-					rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, fake)
-				}
-			})
+			installAccountCatalog(t, ses, fake)
 			th := ses.GetTxnHandler()
 			active := &accountWriter{op}
 			th.txnOp = active
@@ -262,5 +258,193 @@ func TestExecutionAccountStatementScope(t *testing.T) {
 		&tree.RollbackTransaction{}, &tree.Insert{},
 	} {
 		require.NoErrorf(t, ses.checkExecutionAccountStatement(ctx, stmt), "%T", stmt)
+	}
+}
+
+func installAccountCatalog(t *testing.T, ses *Session, fake executor.SQLExecutor) {
+	t.Helper()
+	rt := moruntime.ServiceRuntime(ses.GetService())
+	prev, exists := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, fake)
+	t.Cleanup(func() {
+		if exists {
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, prev)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, fake)
+		}
+	})
+}
+
+type executionAccountCatalogStub struct {
+	executor.SQLExecutor
+	lookup func(string, executor.Options) (executor.Result, error)
+}
+
+func (c *executionAccountCatalogStub) Exec(_ context.Context, sql string, opts executor.Options) (executor.Result, error) {
+	return c.lookup(sql, opts)
+}
+
+func setupExecutionAccountCatalog(t *testing.T, ses *Session) *executionAccountCatalogStub {
+	t.Helper()
+	pu := getPu(ses.GetService())
+	original := pu.StorageEngine
+	pu.StorageEngine = &authenticationBarrierEngine{acquire: func(context.Context) (timestamp.Timestamp, error) {
+		return timestamp.Timestamp{PhysicalTime: 100}, nil
+	}}
+	t.Cleanup(func() { pu.StorageEngine = original })
+	stub := &executionAccountCatalogStub{}
+	installAccountCatalog(t, ses, stub)
+	return stub
+}
+
+// Model the two catalog projections used by name resolution and commit.
+func executionAccountRow(t *testing.T, ses *Session, version uint64, status string) executor.Result {
+	t.Helper()
+	mp := ses.GetMemPool()
+	id, err := vector.NewConstFixed(types.T_int32.ToType(), int32(42), 1, mp)
+	require.NoError(t, err)
+	v, err := vector.NewConstFixed(types.T_uint64.ToType(), version, 1, mp)
+	require.NoError(t, err)
+	columns := []*vector.Vector{id, v}
+	if status != "" {
+		name, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("ua"), 1, mp)
+		require.NoError(t, err)
+		state, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(status), 1, mp)
+		require.NoError(t, err)
+		columns = []*vector.Vector{id, name, state, v}
+	}
+	b := batch.NewWithSize(len(columns))
+	b.Vecs = columns
+	b.SetRowCount(1)
+	return executor.Result{Mp: mp, Batches: []*batch.Batch{b}}
+}
+
+func TestUseAccountSelectionLifecycle(t *testing.T) {
+	ses, _, _, exec := setupExecutionAccountTxn(t)
+	catalog := setupExecutionAccountCatalog(t, ses)
+	login := &TenantInfo{Tenant: sysAccountName, User: dumpName, UserID: dumpID}
+	ses.SetTenantInfo(login)
+	ses.SetCmd(COM_QUERY)
+	exec.input = &UserInput{}
+	exec.clientSQLRequest = true
+	exec.proc = &process.Process{Base: &process.BaseProcess{}}
+	ses.SetDatabaseName("sysdb")
+	catalog.lookup = func(sql string, opts executor.Options) (executor.Result, error) {
+		require.Nil(t, opts.Txn())
+		require.Contains(t, sql, "account_name = 'ua'")
+		return executionAccountRow(t, ses, 3, tree.AccountStatusOpen.String()), nil
+	}
+	require.ErrorContains(t, handleUseAccount(ses, exec, " "), "invalid account name")
+	require.NoError(t, handleUseAccount(ses, exec, "ua"))
+	require.Empty(t, ses.GetDatabaseName())
+	require.Equal(t, uint32(42), ses.GetAccountId())
+	require.Equal(t, "ua", ses.GetTenantName())
+	id, err := defines.GetAccountId(exec.proc.Ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint32(42), id)
+	id, err = defines.GetAccountId(ses.authorizationContext(exec.reqCtx))
+	require.NoError(t, err)
+	require.Zero(t, id)
+
+	ses.SetDatabaseName("app")
+	require.NoError(t, handleUseAccount(ses, exec, "ua"))
+	require.Equal(t, "app", ses.GetDatabaseName())
+	ses.tempTables = map[string]string{"app.tmp": "tmp"}
+	require.ErrorContains(t, handleUseAccount(ses, exec, sysAccountName), "drop temporary tables")
+	ses.tempTables = nil
+	require.Same(t, login, ses.GetTenantInfo())
+	require.Equal(t, "app", ses.GetDatabaseName())
+	require.Equal(t, "ua", ses.GetTenantName())
+	require.NoError(t, handleUseAccount(ses, exec, sysAccountName))
+	require.Empty(t, ses.GetDatabaseName())
+	require.Nil(t, ses.executionAccount.Load())
+	require.Zero(t, ses.GetAccountId())
+	id, err = defines.GetAccountId(exec.proc.Ctx)
+	require.NoError(t, err)
+	require.Zero(t, id)
+	require.Contains(t, ses.GetTxnHandler().accountTxn.accounts, uint32(42))
+}
+
+func TestUseAccountUnavailableDoesNotReplaceSelection(t *testing.T) {
+	for _, status := range []string{"missing", "suspended", "lookup error"} {
+		t.Run(status, func(t *testing.T) {
+			ses, _, _, exec := setupExecutionAccountTxn(t)
+			catalog := setupExecutionAccountCatalog(t, ses)
+			catalog.lookup = func(string, executor.Options) (executor.Result, error) {
+				switch status {
+				case "missing":
+					return executor.Result{}, nil
+				case "lookup error":
+					return executor.Result{}, errors.New("lookup failed")
+				default:
+					return executionAccountRow(t, ses, 4, tree.AccountStatusSuspend.String()), nil
+				}
+			}
+			ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: dumpName, UserID: dumpID})
+			ses.SetCmd(COM_QUERY)
+			exec.input = &UserInput{}
+			exec.clientSQLRequest = true
+			old := &executionAccount{id: 43, name: "other", version: 1}
+			ses.executionAccount.Store(old)
+			ses.SetDatabaseName("app")
+			require.Error(t, handleUseAccount(ses, exec, "ua"))
+			require.Same(t, old, ses.executionAccount.Load())
+			require.Equal(t, "app", ses.GetDatabaseName())
+			require.Equal(t, status != "lookup error", exec.txnOpt.accountUnavailable)
+		})
+	}
+}
+
+func TestUseAccountCommitRechecksCatalog(t *testing.T) {
+	for _, change := range []string{"dropped before lock", "suspended", "reopened", "read failed", "unchanged"} {
+		t.Run(change, func(t *testing.T) {
+			ses, op, ar, exec := setupExecutionAccountTxn(t)
+			catalog := setupExecutionAccountCatalog(t, ses)
+			require.NoError(t, ses.enterExecutionAccount(exec, &executionAccount{id: 42, version: 3}, true))
+			th := ses.GetTxnHandler()
+			writer := &accountWriter{op}
+			th.txnOp = writer
+			calls := 0
+			catalog.lookup = func(sql string, opts executor.Options) (executor.Result, error) {
+				calls++
+				if calls == 1 {
+					require.Same(t, writer, opts.Txn())
+					require.Contains(t, sql, "account_id in (42) for share")
+					if change == "dropped before lock" {
+						return executor.Result{}, nil
+					}
+					return executionAccountRow(t, ses, 3, ""), nil
+				}
+				require.Nil(t, opts.Txn())
+				require.Contains(t, sql, "status = 'open'")
+				switch change {
+				case "suspended":
+					return executor.Result{}, nil
+				case "reopened":
+					return executionAccountRow(t, ses, 4, ""), nil
+				case "read failed":
+					return executor.Result{}, errors.New("catalog read failed")
+				default:
+					return executionAccountRow(t, ses, 3, ""), nil
+				}
+			}
+			err := th.Commit(exec)
+			if change == "unchanged" {
+				require.NoError(t, err)
+				require.Equal(t, 1, op.commitCalls)
+				require.Zero(t, op.rollbackCalls)
+			} else {
+				require.Error(t, err)
+				require.Zero(t, op.commitCalls)
+				require.Equal(t, 1, op.rollbackCalls)
+			}
+			if change == "dropped before lock" {
+				require.Equal(t, 1, calls)
+			} else {
+				require.Equal(t, 2, calls)
+			}
+			require.Empty(t, ar.executionTxns)
+			require.False(t, th.InActiveTxn())
+		})
 	}
 }
