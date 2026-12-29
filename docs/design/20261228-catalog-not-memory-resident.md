@@ -32,7 +32,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.3.3 | Find a table by ID alone through the logical ID index, also in `mo_catalog` | #36645 | in review |
 | 4.4 | Unload by cache replacement | | |
 | 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | in review |
-| 4.4.2 | Unload tables with a budget; the merge scheduler follows | #PR442 | in review |
+| 4.4.2 | Unload tables with a budget; the merge scheduler follows | #36660 | in review |
 | 4.4.3 | Unload databases | | planned |
 | 4.5 | Restart without loading tables | | planned |
 | 4.6 | `SnapshotMeta` and the storage usage cache keep no entry for each live table | | planned |
