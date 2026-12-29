@@ -1064,6 +1064,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 				nil,
 				isClusterRestore,
 				isNeedToCleanToDatabase,
+				nil,
 			)
 			if rtnErr != nil {
 				return rtnErr

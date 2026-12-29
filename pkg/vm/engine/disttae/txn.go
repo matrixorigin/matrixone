@@ -3098,6 +3098,14 @@ func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err 
 		return nil, err
 	}
 
+	// After successful preparation the operator may unlock before calling
+	// Rollback on a failed commit. Another LOAD can then adopt these names.
+	// Relinquish deletion rights but keep clone protections through teardown.
+	if txn.isCloneTxn.Load() {
+		txn.Lock()
+		txn.loadFiles = nil
+		txn.Unlock()
+	}
 	return reqs, nil
 }
 
