@@ -1356,6 +1356,12 @@ func preparedDDLNeedsCatalogRefresh(stmt tree.Statement) bool {
 	case *tree.CreatePitr, *tree.DropDatabase, *tree.CloneTable:
 		return true
 	case *tree.AlterTable:
+		// LIST and RANGE additions bind predicates against live partition
+		// rows. Another session can change them without changing the parent
+		// table schema version between PREPARE and EXECUTE.
+		if _, ok := ddl.PartitionOption.(*tree.AlterPartitionAddPartitionClause); ok {
+			return true
+		}
 		for _, opt := range ddl.Options {
 			if rename, ok := opt.(*tree.AlterOptionTableName); ok && rename.Name != nil && rename.Name.GetDBName() != "" {
 				return true

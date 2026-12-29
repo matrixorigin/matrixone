@@ -425,6 +425,7 @@ func getExpr(p *tree.Partition) string {
 		dialect.MYSQL,
 		tree.WithQuoteIdentifier(),
 		tree.WithSingleQuoteString(),
+		tree.WithReplayableComparisonOps(),
 	)
 	p.Values.Format(ctx)
 	return ctx.String()
