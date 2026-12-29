@@ -132,14 +132,17 @@ func (c *Compile) enableLocalHiveRuntimeFilters(tags []int32, roots []*Scope) {
 	}
 	topology := collectRuntimeFilterTopology(roots, tags)
 	readers := make(map[int32][]*external.External)
-	seen := make(map[*Scope]bool)
-	var walk func(*Scope)
-	walk = func(s *Scope) {
-		if s == nil || seen[s] || s.IsRemote || s.LazyPreScopes ||
+	// Later waves can poll a broadcast already on the board. Only a build
+	// reachable independently of the wave scheduler can supply that message.
+	eager := make(map[*Scope]bool)
+	var walk func(*Scope, bool)
+	walk = func(s *Scope, inWave bool) {
+		if _, visited := eager[s]; visited || s == nil || s.IsRemote || (s.LazyPreScopes && !s.hiveCatalogWaves) ||
 			(s.NodeInfo.Addr != "" && s.NodeInfo.Addr != c.addr) || s.Proc == nil || s.Proc.GetMessageBoard() != c.proc.GetMessageBoard() {
 			return
 		}
-		seen[s] = true
+		inWave = inWave || s.LazyPreScopes
+		eager[s] = !inWave
 		_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
 			if e, ok := op.(*external.External); ok && e.HiveRuntimeProbe != nil {
 				readers[e.HiveRuntimeProbe.Tag] = append(readers[e.HiveRuntimeProbe.Tag], e)
@@ -147,12 +150,12 @@ func (c *Compile) enableLocalHiveRuntimeFilters(tags []int32, roots []*Scope) {
 			return nil
 		})
 		for _, pre := range s.PreScopes {
-			walk(pre)
+			walk(pre, inWave)
 		}
 	}
 	if c.proc != nil && c.proc.GetMessageBoard() != nil && len(c.dependentSourceScopes) == 0 {
 		for _, root := range roots {
-			walk(root)
+			walk(root, false)
 		}
 	}
 	for _, tag := range tags {
@@ -161,7 +164,7 @@ func (c *Compile) enableLocalHiveRuntimeFilters(tags []int32, roots []*Scope) {
 			if s.NodeInfo.Addr != "" && s.NodeInfo.Addr != c.addr {
 				continue
 			}
-			if soleLocal != nil || !seen[s] || s.NodeInfo.Mcpu != 1 {
+			if soleLocal != nil || !eager[s] || s.NodeInfo.Mcpu != 1 {
 				soleLocal = nil
 				break
 			}
