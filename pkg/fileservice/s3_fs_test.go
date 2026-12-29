@@ -2630,6 +2630,21 @@ func TestNewS3NoDefaultCredential(t *testing.T) {
 	assert.True(t, strings.Contains(err.Error(), "no valid credentials"))
 }
 
+func loggedMergeWait(ctx context.Context) bool {
+	waiterLogger := ctx.Value(EventLoggerKey).(*eventLogger)
+	waiterLogger.mu.Lock()
+	defer waiterLogger.mu.Unlock()
+	if waiterLogger.events == nil {
+		return false
+	}
+	for _, ev := range *waiterLogger.events {
+		if ev.ev == str_ioMerger_Merge_wait {
+			return true
+		}
+	}
+	return false
+}
+
 func TestS3FSIOMerger(t *testing.T) {
 	ctx := context.Background()
 
@@ -2738,16 +2753,8 @@ func TestS3FSIOMerger(t *testing.T) {
 
 	waiterCtx := WithEventLogger(readCtx)
 	startRead(waiterCtx)
-	waiterLogger := waiterCtx.Value(EventLoggerKey).(*eventLogger)
 	require.Eventually(t, func() bool {
-		waiterLogger.mu.Lock()
-		defer waiterLogger.mu.Unlock()
-		for _, ev := range *waiterLogger.events {
-			if ev.ev == str_ioMerger_Merge_wait {
-				return true
-			}
-		}
-		return false
+		return loggedMergeWait(waiterCtx)
 	}, 5*time.Second, time.Millisecond)
 
 	releaseUpdate()
@@ -6428,135 +6435,6 @@ func writeUncachedObject(ctx context.Context, fs *S3FS, path string, data []byte
 		Policy:   SkipAllCache,
 		Entries:  []IOEntry{{Size: int64(len(data)), Data: data}},
 	})
-}
-
-type postEvictNestedReadStorage struct {
-	ObjectStorage
-	started chan struct{}
-	once    sync.Once
-}
-
-func (s *postEvictNestedReadStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
-	s.once.Do(func() { close(s.started) })
-	return s.ObjectStorage.Read(ctx, key, min, max)
-}
-
-func TestMemoryCachePostEvictOnlyCallbackReadDoesNotJoinCacheUpdate(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	nestedCtx, nestedCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer nestedCancel()
-	const policy = SkipFullFilePreloads | SkipMemoryCacheReads
-	var fs *S3FS
-	started := make(chan struct{})
-	startNested := make(chan struct{})
-	nestedDone := make(chan error, 1)
-	var nestedData []byte
-	var callbackOnce, startNestedOnce sync.Once
-	releaseNested := func() { startNestedOnce.Do(func() { close(startNested) }) }
-	callbacks := CacheCallbacks{PostEvict: []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) {
-		callbackOnce.Do(func() {
-			close(started)
-			select {
-			case <-startNested:
-			case <-nestedCtx.Done():
-				nestedDone <- nestedCtx.Err()
-				return
-			}
-			// No ToCacheData: this nested read must not insert into its own callback shard.
-			nested := &IOVector{FilePath: "object", Policy: policy, Entries: []IOEntry{{Offset: 1, Size: 2}}}
-			defer nested.Release()
-			err := fs.Read(nestedCtx, nested)
-			nestedData = bytes.Clone(nested.Entries[0].Data)
-			nestedDone <- err
-		})
-	}}}
-	var err error
-	fs, err = NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
-		DiskCapacity:   ptrTo[toml.ByteSize](0),
-		MemoryCapacity: ptrTo[toml.ByteSize](64 << 20),
-		CacheCallbacks: callbacks,
-	}, nil, false, false)
-	require.NoError(t, err)
-	warm := &IOVector{FilePath: "object", Policy: policy, Entries: []IOEntry{{
-		Offset: 1, Size: 2, ToCacheData: CacheOriginalData,
-	}}}
-	outer := &IOVector{FilePath: "object", Policy: policy, Entries: []IOEntry{{
-		Offset: 1, Size: 2, ToCacheData: CacheOriginalData,
-	}}}
-	var workers sync.WaitGroup
-	t.Cleanup(func() {
-		// Even a publication or assertion failure must let the callback and nested
-		// read finish before their vectors or FS are released.
-		releaseNested()
-		nestedCancel()
-		done := make(chan struct{})
-		go func() {
-			workers.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-			if warm != nil {
-				warm.Release()
-			}
-			outer.Release()
-			fs.Close(context.WithoutCancel(ctx))
-		case <-time.After(5 * time.Second):
-			t.Error("callback workers did not finish; not releasing vectors or closing FS")
-		}
-	})
-	require.NoError(t, writeUncachedObject(ctx, fs, "object", []byte("abcd")))
-	require.NoError(t, fs.Read(ctx, warm))
-	warm.Release()
-	warm = nil
-
-	evictDone := make(chan error, 1)
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		evictDone <- fs.memCache.DeletePaths(ctx, []string{"object"})
-	}()
-	awaitTransition(t, ctx, started)
-
-	outerDone := make(chan error, 1)
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		outerDone <- fs.Read(ctx, outer)
-	}()
-	// Publication precedes onInsert's callback wait. Once visible, the outer read
-	// cannot finish until the active PostEvict callback returns.
-	require.Eventually(t, func() bool {
-		probe := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 1, Size: 2}}}
-		ok := TryReadMemoryCache(ctx, fs, probe)
-		probe.Release()
-		return ok
-	}, 5*time.Second, time.Millisecond, "outer cache value published")
-
-	// Only the nested read can reach storage after this wrapper is installed. If
-	// it joins the outer merge, the callback deadline expires with no storage call.
-	storageStarted := make(chan struct{})
-	fs.server.raw = &postEvictNestedReadStorage{ObjectStorage: fs.server.raw, started: storageStarted}
-	releaseNested()
-	nestedErr := awaitTransition(t, ctx, nestedDone)
-	outerErr := awaitTransition(t, ctx, outerDone)
-	evictErr := awaitTransition(t, ctx, evictDone)
-	storageReached := false
-	select {
-	case <-storageStarted:
-		storageReached = true
-	default:
-	}
-	if nestedErr != nil && !storageReached {
-		t.Fatalf("nested read waited for the outer merge and never reached object storage: %v", nestedErr)
-	}
-	require.NoError(t, nestedErr)
-	require.True(t, storageReached, "nested read did not reach object storage")
-	require.NoError(t, outerErr)
-	require.NoError(t, evictErr)
-	require.Equal(t, "bc", string(nestedData))
-	require.Equal(t, "bc", string(outer.Entries[0].CachedData.Bytes()))
 }
 
 func TestMemoryCacheCallbackReadsItsRange(t *testing.T) {

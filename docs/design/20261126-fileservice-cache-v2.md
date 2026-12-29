@@ -573,15 +573,36 @@ its leader's caller code ends with its own context.
   bf8b28a928, a `Read` served whole by the memory cache (4 KiB entries, 256 objects or one,
   1 to 12 CPUs, 6 runs each, Apple M2 Max) took about 1% longer. A slow read delays only
   the completion of deletes of its own object. Memory-cache callbacks (`PostSet`,
-  `PostEvict`) are serialized per callback shard. Insertions wait for the active callback;
-  removals during a callback are queued with retained values and their callers return early,
-  including a callback's deletion of its own object and a concurrent flush or close. Pending
-  removals drain in order before the next insertion, with sequence checks suppressing stale
-  notices after reinsertion. Insertion backpressure prevents repeated completed Sets from
-  growing the queue. PostEvict-only updates are caller code of their read, so a nested
-  read does not join the merge generation whose cache update is waiting. A callback must
-  not synchronously insert into its own shard: that insertion waits for the active callback,
-  so reinsertion requires another goroutine.
+  `PostEvict`) are serialized per exact key only while that key is active. With no
+  `PostSet`, insertion returns immediately and never waits for an eviction callback.
+  Otherwise an owner records the key and sequence under a short lock, verifies the current
+  sequence, and runs every `PostSet` callback outside that lock. Removing that active
+  generation sets a flag and returns. The caller owns the value until insertion
+  returns. After the last callback, the owner delivers the eviction if the key is
+  absent, or suppresses it if a replacement is present. A replacement removed
+  before it could announce its own set does not need a separate notification
+  during this handoff. Combined-mode insertions wait for the owner and recheck
+  their sequence. Removals
+  with `PostEvict` alone deliver synchronously, providing bounded removal backpressure
+  without a retained queue or worker. State is removed when no callback or waiter remains;
+  panic and `Goexit` cleanup performs the same handoff and wakeup. Distinct keys, including
+  keys that collided in the former callback shards, are independent. Recursively inserting
+  the same key from a callback while `PostSet` is enabled remains an unsupported dependency
+  cycle. A `PostEvict` callback that reinserts and then synchronously removes the same key
+  likewise waits for itself and is unsupported. A `PostEvict`-only nested read that only
+  reinserts does not wait for its own callback.
+  `CacheConfig.SetRemoteCacheCallback` does nothing unless `RemoteCacheEnabled` is true
+  and `KeyRouterFactory` is non-nil. When enabled, it initializes the key router once and
+  appends two routing callbacks: `PostSet` queues `gossip.Operation_Set`, and `PostEvict`
+  queues `gossip.Operation_Delete`; neither callback reads the file service. `KeyRouter`
+  appends these notices to a local queue and the gossip worker forwards them later, so the
+  route is an asynchronous hint rather than an ordering or durability guarantee. A full
+  queue can drop a notice; a stale route, miss, error, or timeout only loses the remote-cache
+  shortcut and the reader falls back to storage. A nil router returned by the factory queues
+  nothing. `createFileServiceWithCreator` in `cmd/mo-service/config.go` and
+  `createFileService` in `pkg/embed/config.go` invoke this setup for every configured file
+  service before constructing it. These built-in callbacks do not recursively mutate the
+  local cache.
   Not taken: `Delete` waiting for the reads (a cache
   callback that deletes the same object would wait for the read that runs it; reviewed
   2026-12-04), and a generation check under the memory cache's own lock (a change to
