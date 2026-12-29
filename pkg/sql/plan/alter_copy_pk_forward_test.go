@@ -439,3 +439,135 @@ func TestAlterCopyPrimaryKeyForwardReferenceDefaultOrder(t *testing.T) {
 		}
 	}
 }
+
+// Dropping the last old key component leaves the COPY's intermediate
+// definition without a materialized key. An outstanding forward key must
+// not make ordinary CHANGE/RENAME dereference that optional metadata.
+func TestAlterCopyPrimaryKeyForwardReferenceAfterColumnDrop(t *testing.T) {
+	for _, typ := range []string{"int", "bigint", "smallint", "decimal(10,2)", "varchar(12)", "varbinary(8)", "date"} {
+		literal := "7"
+		switch typ {
+		case "decimal(10,2)":
+			literal = "7.25"
+		case "varchar(12)", "varbinary(8)":
+			literal = "'seven'"
+		case "date":
+			literal = "'2026-01-01'"
+		}
+		for _, oldComposite := range []bool{false, true} {
+			for _, change := range []bool{false, true} {
+				for _, producerFirst := range []bool{false, true} {
+					for _, newComposite := range []bool{false, true} {
+						for _, reuse := range []bool{false, true} {
+							for _, index := range []string{"", "key", "unique"} {
+								t.Run(fmt.Sprintf("%s/old-composite=%t/change=%t/producer-first=%t/new-composite=%t/reuse=%t/index=%s", typ, oldComposite, change, producerFirst, newComposite, reuse, index), func(t *testing.T) {
+									ddl := "id int primary key,a " + typ + ",v int"
+									drops := []string{"drop column id"}
+									if oldComposite {
+										ddl = "id int,id2 int,a " + typ + ",v int,primary key(id,id2)"
+										drops = append(drops, "drop column id2")
+									}
+									keys := []string{"k"}
+									pk := "add primary key(k)"
+									if newComposite {
+										keys = []string{"b", "k"}
+										pk = "add primary key(a,k)"
+									}
+									addK := "add column k " + typ + " not null default " + literal
+									rename := "rename column a to b"
+									if change {
+										rename = "change column a b " + typ
+									}
+									forward := append(append([]string{}, drops...), pk)
+									if producerFirst {
+										forward = append(forward, addK)
+									}
+									forward = append(forward, rename)
+									if reuse {
+										forward = append(forward, "add column id int default 9")
+									}
+									if !producerFirst {
+										forward = append(forward, addK)
+									}
+									control := append(append([]string{}, drops...), addK, pk, rename)
+									if reuse {
+										control = append(control, "add column id int default 9")
+									}
+									var defs []*plan.TableDef
+									for _, clauses := range [][]string{forward, control} {
+										mock := newTestOptimizer(t)
+										registerPKForwardTable(t, mock, "create table t_optional("+ddl+")", 8250)
+										source := mock.ctxt.tables["t_optional"]
+										if index != "" {
+											addAlterTestIndex(t, mock, source, "ix", "v", index == "unique")
+										}
+										p, err := buildSingleStmt(mock, t, "alter table t_optional algorithm=copy, "+strings.Join(clauses, ", "))
+										require.NoError(t, err)
+										def := p.GetDdl().GetAlterTable().CopyTableDef
+										require.Equal(t, keys, def.Pkey.Names)
+										for _, key := range keys {
+											col := FindColumn(def.Cols, key)
+											require.NotNil(t, col)
+											require.False(t, col.Default.NullAbility)
+										}
+										if reuse {
+											require.True(t, FindColumn(def.Cols, "id").Default.NullAbility)
+										} else {
+											require.Nil(t, FindColumn(def.Cols, "id"))
+										}
+										require.NotNil(t, FindColumn(source.Cols, "id"))
+										require.Contains(t, source.Pkey.Names, "id")
+										require.Nil(t, FindColumn(source.Cols, "k"))
+										defs = append(defs, def)
+									}
+									for _, key := range keys {
+										require.Equal(t, FindColumn(defs[0].Cols, key).Typ, FindColumn(defs[1].Cols, key).Typ)
+									}
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestAlterCopyOptionalMaterializedPrimaryKey(t *testing.T) {
+	for _, tc := range []struct {
+		clauses string
+		code    uint16
+		keys    []string
+	}{
+		{"drop column id,rename column a to b", 0, nil},
+		{"drop column id,change column a b bigint", 0, nil},
+		{"drop column id,add column x int,modify column a bigint,alter column v set default 8", 0, nil},
+		{"drop column id,drop primary key", moerr.ErrCantDropFieldOrKey, nil},
+		{"drop column id,add primary key(k),drop primary key,add column k int not null default 7", moerr.ErrKeyColumnDoesNotExist, nil},
+		{"drop column id,add primary key(k),rename column a to b,add column k int not null default 7,drop primary key,add primary key(b)", 0, []string{"b"}},
+		{"drop column id,add primary key(k),add column k int not null default 7,drop primary key", 0, nil},
+		{"drop column id,add column k int primary key", 0, []string{"k"}},
+	} {
+		t.Run(tc.clauses, func(t *testing.T) {
+			mock := newTestOptimizer(t)
+			registerPKForwardTable(t, mock, "create table t_keyless(id int primary key,a int,v int)", 8251)
+			p, err := buildSingleStmt(mock, t, "alter table t_keyless algorithm=copy, "+tc.clauses)
+			if tc.code != 0 {
+				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, tc.code), err)
+				return
+			}
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			def := alter.CopyTableDef
+			if tc.keys == nil {
+				// A keyless intermediate or final COPY reconstructs an ordinary
+				// table, rather than synthesizing a user-visible PRIMARY KEY.
+				require.NotContains(t, alter.CreateTmpTableSql, "PRIMARY KEY (")
+				require.True(t, def.Pkey == nil || catalog.IsFakePkName(def.Pkey.PkeyColName))
+			} else {
+				require.Equal(t, tc.keys, def.Pkey.Names)
+			}
+		})
+	}
+}

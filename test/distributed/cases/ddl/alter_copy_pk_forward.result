@@ -183,4 +183,44 @@ select a,k,v from pk_def_old_control order by a;
 2  ¦  7  ¦  20
 insert into pk_def_old_control(a,k,v) values(null,7,30);
 Column 'a' cannot be null
+create table pk_optional_rename(id int primary key,a int,v int);
+insert into pk_optional_rename values(1,10,20);
+alter table pk_optional_rename algorithm=copy, drop column id, add primary key(k), rename column a to b, add column k int not null default 7;
+select b,v,k from pk_optional_rename;
+➤ b[4,32,0]  ¦  v[4,32,0]  ¦  k[4,32,0]  𝄀
+10  ¦  20  ¦  7
+insert into pk_optional_rename(b,v,k) values(11,21,7);
+Duplicate entry '7' for key 'k'
+create table pk_optional_change(id int primary key,a int,v int,key ix(v));
+insert into pk_optional_change values(1,10,20),(2,11,21);
+alter table pk_optional_change algorithm=copy, drop column id, add primary key(a,k), change column a b int, add column id int default 9, add column k int not null default 7;
+select b,v,id,k from pk_optional_change force index(ix) order by b;
+➤ b[4,32,0]  ¦  v[4,32,0]  ¦  id[4,32,0]  ¦  k[4,32,0]  𝄀
+10  ¦  20  ¦  9  ¦  7  𝄀
+11  ¦  21  ¦  9  ¦  7
+insert into pk_optional_change(b,v,id,k) values(10,22,99,7);
+Duplicate entry '(10,7)' for key '(b,k)'
+create table pk_optional_keyless(id int primary key,a int,v int);
+insert into pk_optional_keyless values(1,10,20);
+alter table pk_optional_keyless algorithm=copy, drop column id, rename column a to b;
+select b,v from pk_optional_keyless;
+➤ b[4,32,0]  ¦  v[4,32,0]  𝄀
+10  ¦  20
+insert into pk_optional_keyless values(10,20);
+select count(*) from pk_optional_keyless;
+➤ count(*)[-5,64,0]  𝄀
+2
+create table pk_optional_double(id int primary key,a int,v int);
+insert into pk_optional_double values(1,10,20);
+alter table pk_optional_double algorithm=copy, drop column id, drop primary key;
+Can't DROP 'PRIMARY'; check that column/key exists
+select id,a,v from pk_optional_double;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  ¦  20
+alter table pk_optional_double algorithm=copy, drop column id, add primary key(k), rename column a to b, add column k int not null default 7, drop primary key, add primary key(b);
+select b,v,k from pk_optional_double;
+➤ b[4,32,0]  ¦  v[4,32,0]  ¦  k[4,32,0]  𝄀
+10  ¦  20  ¦  7
+insert into pk_optional_double(b,v,k) values(10,99,8);
+Duplicate entry '10' for key 'b'
 drop database alter_copy_pk_forward;

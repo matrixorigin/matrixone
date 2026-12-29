@@ -267,10 +267,12 @@ func DropPrimaryKey(ctx CompilerContext, alterPlan *plan.AlterTable, alterCtx *A
 	// ADD UNIQUE on the same columns can supply the surviving key regardless
 	// of SQL clause order (review 5691776262). Legacy bindings and keyless
 	// survivors keep the 1553 rejection at that point.
-	alterCtx.pendingPrimaryRebind = append([]string(nil), tableDef.Pkey.Names...)
-	if tableDef.Pkey.PkeyColName == catalog.FakePrimaryKeyColName {
+	// A preceding DROP COLUMN may have removed the last materialized key.
+	// Treat absent metadata like the ordinary keyless/fake-key state.
+	if tableDef.Pkey == nil || tableDef.Pkey.PkeyColName == catalog.FakePrimaryKeyColName {
 		return moerr.NewErrCantDropFieldOrKey(ctx.GetContext(), "PRIMARY")
 	}
+	alterCtx.pendingPrimaryRebind = append([]string(nil), tableDef.Pkey.Names...)
 	pkey := tableDef.Pkey
 	if len(pkey.Names) == 1 {
 		for _, coldef := range tableDef.Cols {
