@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	mysql "github.com/matrixorigin/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -185,6 +186,17 @@ func dropCDCTestTask(ctx context.Context, db *sql.DB, name string) error {
 		return fmt.Errorf("CDC task %s still visible immediately after DROP", name)
 	}
 	return nil
+}
+
+func flushCDCWatermarkForRead(t *testing.T, ctx context.Context, cn ServiceOperator, updater *cdc.CDCWatermarkUpdater) {
+	t.Helper()
+	// The updater can commit on a different CN. Wait for the query CN to
+	// apply that commit before comparing checkpoints on either side of a retry.
+	require.NoError(t, updater.ForceFlush(ctx))
+	barrier, ok := cn.RawService().(cnservice.Service).GetEngine().(engine.LogtailReadBarrier)
+	require.True(t, ok, "query CN must support a logtail read barrier")
+	_, err := barrier.AcquireLogtailReadBarrier(ctx)
+	require.NoError(t, err)
 }
 
 func waitForCDCReaderExit(ctx context.Context, monitor *cdc.ProgressMonitor, taskID string) error {
@@ -409,8 +421,6 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 		initial := [][2]int{{1, 10}, {2, 20}}
 		waitForRows("initial snapshot", 30*time.Second, initial, types.TS{})
 
-		// The running task has installed the updater. Flush already buffered
-		// heartbeats at both barriers before comparing the durable checkpoint.
 		updater := cdc.GetCDCWatermarkUpdater(cn.ServiceID(), nil)
 		armed.Store(true)
 		tx, err := db.BeginTx(ctx, nil)
@@ -428,7 +438,7 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("CDC did not open the transaction for the new source rows")
 		}
-		require.NoError(t, updater.ForceFlush(ctx))
+		flushCDCWatermarkForRead(t, ctx, cn, updater)
 		oldWatermark, state, err := status(ctx)
 		require.NoError(t, err)
 		require.Equal(t, "running", state)
@@ -442,7 +452,7 @@ func TestCDCBeginBusyRetriesOnMO(t *testing.T) {
 			current, state, err := status(ctx)
 			t.Fatalf("CDC did not retry BEGIN after wire error 20508 (state=%s, watermark=%s, query error=%v)", state, current, err)
 		}
-		require.NoError(t, updater.ForceFlush(ctx))
+		flushCDCWatermarkForRead(t, ctx, cn, updater)
 		current, state, err := status(ctx)
 		require.NoError(t, err)
 		require.Equal(t, oldWatermark, current)
@@ -598,7 +608,7 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		updater := cdc.GetCDCWatermarkUpdater(cn.ServiceID(), nil)
 		updater.MarkTaskPaused(taskID)
 		defer updater.UnmarkTaskPaused(taskID)
-		require.NoError(t, updater.ForceFlush(ctx))
+		flushCDCWatermarkForRead(t, ctx, cn, updater)
 		_, before, err := status()
 		require.NoError(t, err)
 		exec("INSERT INTO replay_src.t VALUES (3)")
@@ -609,7 +619,7 @@ func TestCDCReplayPendingWatermark(t *testing.T) {
 		_, err = db.ExecContext(ctx, "PAUSE CDC TASK replay_gap")
 		require.NoError(t, err)
 		wait("paused", types.TS{})
-		require.NoError(t, updater.ForceFlush(ctx))
+		flushCDCWatermarkForRead(t, ctx, cn, updater)
 		_, after, err := status()
 		require.NoError(t, err)
 		require.Equal(t, before, after, "the committed insert must still be pending at resume")

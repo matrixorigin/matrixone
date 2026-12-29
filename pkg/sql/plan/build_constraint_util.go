@@ -996,8 +996,10 @@ func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Pr
 		}
 		return "cast_assign"
 	}
+	// Even without a process, defer strict TINYINT(1) overflow checks until after filtering.
+	tinyTarget := !isIgnore && targetType.Id == int32(types.T_int8) && targetType.Width == 1
 	binaryTarget := targetType.Id == int32(types.T_binary) || targetType.Id == int32(types.T_varbinary)
-	integerTarget := proc != nil && types.T(targetType.Id).IsInteger()
+	integerTarget := tinyTarget || (proc != nil && types.T(targetType.Id).IsInteger())
 	if targetType.Id != int32(types.T_char) && targetType.Id != int32(types.T_varchar) && !binaryTarget && !integerTarget {
 		if useAssignmentStrictCast(targetType) {
 			return "cast_strict"

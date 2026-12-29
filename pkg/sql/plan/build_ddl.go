@@ -32,6 +32,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -85,6 +86,9 @@ func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
 	}
 	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
 		mode.legacyRightJoinUsingStar = provider.GetRestoreViewLegacyRightJoinUsingStar()
+	}
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyNaturalJoinStar() bool }); ok {
+		mode.legacyNaturalJoinStar = provider.GetRestoreViewLegacyNaturalJoinStar()
 	}
 	return mode
 }
@@ -309,6 +313,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		SQLMode:                 sqlMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
 		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
+		NaturalJoinStarOrder:    !mode.legacyNaturalJoinStar,
 		IntegerCastDiagnostics:  !mode.legacyIntegerCast,
 		FreshEpochSemantics:     !mode.legacyEpoch,
 	})
@@ -849,7 +854,7 @@ func bindLegacyChecks(
 	for _, def := range createStmt.Defs {
 		switch typedDef := def.(type) {
 		case *tree.CheckIndex:
-			if err := appendCheckDefWithContext(ctx, legacyBindCtx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced); err != nil {
+			if err := appendCheckDef(ctx, legacyBindCtx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced, nil); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -869,7 +874,7 @@ func bindLegacyChecks(
 						typedDef.Name.ColNameOrigin(),
 					)
 				}
-				if err := appendCheckDefWithContext(ctx, legacyBindCtx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced); err != nil {
+				if err := appendCheckDef(ctx, legacyBindCtx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced, nil); err != nil {
 					return nil, true, err
 				}
 			}
@@ -1642,6 +1647,12 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		enforced   bool
 	}
 	pendingChecks := make([]pendingCheckDef, 0)
+	type pendingGeneratedDef struct {
+		def *tree.ColumnTableDef
+		col *ColDef
+		pos int
+	}
+	var pendingGenerated []pendingGeneratedDef
 
 	if stmt.Param != nil || stmt.IcebergParam != nil || stmt.MongoDBParam != nil {
 		if err := rejectExternalTableInlineIndexes(ctx.GetContext(), stmt); err != nil {
@@ -1649,6 +1660,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 
+	textDefault := createTextDefault(ctx, createTable.Database, stmt, createTable.TableDef)
 	fallback, fallbackErr := enumDefaultForTable(ctx, createTable.TableDef)
 	if fallbackErr != nil {
 		return fallbackErr
@@ -1673,9 +1685,15 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			// Keep CREATE's historical acceptance of other charset declarations.
 			// Preserve the supported pair so SHOW CREATE and ALTER COPY round trip.
 			applyColumnCharset(&cType, def.Attributes)
-			if inherited := stmt.InheritedTableDefault; inherited != nil && inherited.LegacyTextColumns[def.Name.ColName()] &&
-				columnCollationAttribute(def.Attributes) == "utf8mb4_unicode_ci" {
-				cType.EnumEncoding = types.EnumCollationLegacy
+			applyTextDefault(&cType, def.Attributes, textDefault)
+			if inherited := stmt.InheritedTableDefault; inherited != nil && supportsColumnCharset(&cType) {
+				if original, ok := inherited.TextColumns[def.Name.ColName()]; ok && original.Id == cType.Id {
+					cType.EnumEncoding = original.EnumEncoding
+					// 4.2.9 retained explicit bin only in CREATE SQL.
+					if columnCollationAttribute(def.Attributes) != "utf8mb4_bin" {
+						cType.Scale = original.Scale
+					}
+				}
 			}
 			isGen := false
 			for _, attr := range def.Attributes {
@@ -1719,7 +1737,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			var pks []string
 			var comment string
 			var auto_incr bool
-			var isGenerated bool
+			var generatedCol *plan.GeneratedCol
 			colName := def.Name.ColName()
 			// only used in error message and ColDef.OriginName
 			colNameOrigin := def.Name.ColNameOrigin()
@@ -1738,7 +1756,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						return err
 					}
 				case *tree.AttributeGeneratedAlways:
-					isGenerated = true
+					// Primary-key validation needs the storage mode before binding.
+					generatedCol = &plan.GeneratedCol{IsStored: attribute.Stored}
 				case *tree.AttributePrimaryKey, *tree.AttributeKey:
 					if colType.GetId() == int32(types.T_blob) {
 						return moerr.NewNotSupported(ctx.GetContext(), "blob type in primary key")
@@ -1799,23 +1818,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 			var defaultValue *plan.Default
 			var onUpdateExpr *plan.OnUpdate
-			var generatedCol *plan.GeneratedCol
 
-			if isGenerated {
-				// Build generated column expression using the full column list
-				// so that base columns defined later can be referenced (forward reference).
-				generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetContext(), stmt.InheritedGenerated)
-				if err != nil {
-					return err
-				}
-				// Self-reference is still invalid even though base-column forward references are allowed.
-				if exprReferencesColumn(generatedCol.Expr, colName, allColDefs) {
-					return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", colNameOrigin)
-				}
-				// Validate: no forward reference to generated columns defined later
-				if err := validateNoForwardGenRef(ctx.GetContext(), generatedCol.Expr, genColIdx, allColDefs, isGeneratedCol); err != nil {
-					return err
-				}
+			if generatedCol != nil {
 				// Generated columns preserve declared nullability but use no default expr for storage layer compatibility
 				defaultValue = &plan.Default{
 					NullAbility:  getColumnNullAbility(def),
@@ -1897,6 +1901,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				Comment:      comment,
 				GeneratedCol: generatedCol,
 				Hidden:       lowerKeys[colName],
+			}
+			if generatedCol != nil {
+				pendingGenerated = append(pendingGenerated, pendingGeneratedDef{def, col, genColIdx})
 			}
 			// if same name col in asSelectCols, overwrite it; add into colMap && createTable.TableDef.Cols later
 			if idx := slices.IndexFunc(asSelectCols, func(c *ColDef) bool { return c.Name == col.Name }); idx != -1 {
@@ -2139,25 +2146,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		createTable.CreateAsSelectSql = insertSqlBuilder.String()
 	}
 
-	for _, check := range pendingChecks {
-		columnPos := -1
-		if check.columnName != "" {
-			columnPos = slices.IndexFunc(
-				createTable.TableDef.Cols,
-				func(col *ColDef) bool { return col.Name == check.columnName },
-			)
-			if columnPos == -1 {
-				return moerr.NewInternalErrorf(
-					ctx.GetContext(),
-					"column check constraint references missing column '%s'",
-					check.columnName,
-				)
-			}
-		}
-		if err := appendCheckDef(ctx, createTable.TableDef, check.name, check.expr, columnPos, stmt.InheritedChecks, check.enforced); err != nil {
-			return err
-		}
-	}
+	// CHECKs may reference declared columns, not later synthetic key columns.
+	checkCols := createTable.TableDef.Cols
 
 	// table must have one visible column
 	if len(createTable.TableDef.Cols) == 0 {
@@ -2341,8 +2331,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	// build index table
+	var collations map[string]string
+	if len(uniqueIndexInfos)+len(pendingGenerated)+len(pendingChecks) != 0 {
+		collations, _ = createColumnCollations(stmt)
+	}
 	if len(uniqueIndexInfos) != 0 {
-		collations, _ := createColumnCollations(stmt)
 		encoding := uniqueIndexEncoding{
 			columnCollations:   collations,
 			legacyBinaryPrefix: stmt.InheritedLegacyBinaryPrefixIndexes,
@@ -2351,6 +2344,56 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		if err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, encoding, ctx); err != nil {
 			return err
 		}
+	}
+
+	// Bind once the final key metadata distinguishes raw composite, prefix
+	// and inherited UNIQUE keys from weighted keys, regardless of DDL order.
+	var freshInputs []*ColDef
+	var freshCtx context.Context
+	for _, pending := range pendingGenerated {
+		col := pending.col
+		inputs, bindCtx := allColDefs, ctx.GetContext()
+		if stmt.InheritedGenerated[sqlcompat.ToLower(col.Name)].Expr == nil {
+			if freshInputs == nil {
+				freshInputs, freshCtx = freshSchemaColumns(bindCtx, createTable.TableDef, allColDefs, collations)
+			}
+			inputs, bindCtx = freshInputs, freshCtx
+		}
+		gen, err := buildGeneratedExpr(pending.def, col.Typ, inputs, bindCtx, stmt.InheritedGenerated)
+		if err != nil {
+			return err
+		}
+		if exprReferencesColumn(gen.Expr, col.Name, allColDefs) {
+			return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", col.OriginName)
+		}
+		if err := validateNoForwardGenRef(ctx.GetContext(), gen.Expr, pending.pos, allColDefs, isGeneratedCol); err != nil {
+			return err
+		}
+		col.GeneratedCol = gen
+	}
+	if len(pendingChecks) != 0 {
+		target := *createTable.TableDef
+		target.Cols = checkCols
+		for _, check := range pendingChecks {
+			columnPos := -1
+			if check.columnName != "" {
+				columnPos = slices.IndexFunc(
+					checkCols,
+					func(col *ColDef) bool { return col.Name == check.columnName },
+				)
+				if columnPos == -1 {
+					return moerr.NewInternalErrorf(
+						ctx.GetContext(),
+						"column check constraint references missing column '%s'",
+						check.columnName,
+					)
+				}
+			}
+			if err := appendCheckDef(ctx, ctx.GetContext(), &target, check.name, check.expr, columnPos, stmt.InheritedChecks, check.enforced, collations); err != nil {
+				return err
+			}
+		}
+		createTable.TableDef.Checks, createTable.TableDef.Props = target.Checks, target.Props
 	}
 	if len(fullTextIndexInfos) != 0 {
 		err = buildFullTextIndexTable(createTable, fullTextIndexInfos, colMap, nil, pkeyName, ctx)
@@ -2412,18 +2455,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 func appendCheckDef(
 	ctx CompilerContext,
-	tableDef *TableDef,
-	name string,
-	astExpr tree.Expr,
-	columnPos int,
-	inherited map[string]tree.InheritedSchemaExpr,
-	enforced bool,
-) error {
-	return appendCheckDefWithContext(ctx, ctx.GetContext(), tableDef, name, astExpr, columnPos, inherited, enforced)
-}
-
-func appendCheckDefWithContext(
-	ctx CompilerContext,
 	bindCtx context.Context,
 	tableDef *TableDef,
 	name string,
@@ -2431,6 +2462,7 @@ func appendCheckDefWithContext(
 	columnPos int,
 	inherited map[string]tree.InheritedSchemaExpr,
 	enforced bool,
+	collations map[string]string,
 ) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
@@ -2445,7 +2477,11 @@ func appendCheckDefWithContext(
 		return err
 	}
 	if checkExpr == nil || changed != nil {
-		rebound, err := bindCheckExpr(schemaExprRebindContext(bindCtx, checkExpr), tableDef, originSQL, columnPos)
+		input := *tableDef
+		if checkExpr == nil && bindCtx.Value(legacyBinBindingKey{}) == nil {
+			input.Cols, bindCtx = freshSchemaColumns(bindCtx, tableDef, tableDef.Cols, collations)
+		}
+		rebound, err := bindCheckExpr(schemaExprRebindContext(bindCtx, checkExpr), &input, originSQL, columnPos)
 		if err != nil {
 			return err
 		}
@@ -2499,7 +2535,7 @@ func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, co
 
 	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
-	checkExpr, err := binder.BindExpr(canonicalExpr, 0, true)
+	checkExpr, err := binder.bindSchemaExpr(canonicalExpr, true)
 	if err != nil {
 		return nil, err
 	}
@@ -3222,8 +3258,12 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 				return err
 			}
 		}
-		if err := encoding.markUnicodeCIIndex(indexDef, tableDef.Cols[0]); err != nil {
+		weighted, err := encoding.markTextWeightIndex(indexDef, tableDef.Cols[0].Typ)
+		if err != nil {
 			return err
+		}
+		if weighted {
+			tableDef.Cols[0].Typ = Type{Id: int32(types.T_varbinary), Width: types.MaxVarcharLen}
 		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, indexDef)
@@ -4698,7 +4738,7 @@ func finalAlterCheckEnforcement(options []tree.AlterTableOption, start int, name
 	return final
 }
 
-func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string) (*Plan, error) {
+func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string, modifyTypes inplaceModifyTypes) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 
 	if tableDef.IsTemporary {
@@ -4717,6 +4757,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			dialect.MYSQL,
 			tree.WithQuoteIdentifier(),
 			tree.WithSingleQuoteString(),
+			tree.WithReplayableComparisonOps(),
 		),
 	}
 	colMap := make(map[string]*ColDef)
@@ -4730,16 +4771,34 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 	unsupportedErrFmt := "unsupported alter option in inplace mode: %s"
 
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
-	if slices.ContainsFunc(stmt.Options, func(option tree.AlterTableOption) bool {
+	// ADD INDEX may precede MODIFY. Project the types already checked by
+	// algorithm selection into the index builders' private column map;
+	// keep the execution source and the ordered ALTER actions unchanged.
+	var refreshCreateSQL, hasRename bool
+	for _, option := range stmt.Options {
 		switch opt := option.(type) {
 		case *tree.AlterTableRenameColumnClause:
-			return true
+			hasRename = true
 		case *tree.AlterTableModifyColumnClause:
-			return columnCollationAttribute(opt.NewColumn.Attributes) != "" ||
-				columnCollations[opt.NewColumn.Name.ColName()] != ""
+			name := opt.NewColumn.Name.ColName()
+			typ, ok := modifyTypes[opt]
+			if !ok || colMap[name] == nil {
+				return nil, moerr.NewInvalidInputf(ctx.GetContext(), "failed inplace check: %s", formatTreeNode(opt))
+			}
+			col := *colMap[name]
+			col.Typ = typ
+			colMap[name] = &col
+			collation := columnCollationAttribute(opt.NewColumn.Attributes)
+			if collation != "" || columnCollations[name] != "" {
+				refreshCreateSQL = true
+				if columnCollations == nil {
+					columnCollations = make(map[string]string)
+				}
+				columnCollations[name] = collation
+			}
 		}
-		return false
-	}) {
+	}
+	if hasRename || refreshCreateSQL {
 		// Recover against the original ordinals, types and SQL spelling
 		// before any clause changes the replacement definition.
 		source, err := tableDefForSchemaReplay(ctx, tableDef)
@@ -4748,7 +4807,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 		}
 		alterTable.CopyTableDef = DeepCopyTableDef(source, true)
 	}
-	var refreshCreateSQL bool
 	var detectSqls []string
 	var updateSqls []string
 	// Each clause sees all preceding changes, including pending ADDs. Keep
@@ -5243,23 +5301,14 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			continue
 
 		case *tree.AlterTableModifyColumnClause:
-			// defensively check again
-			ok, _ := isInplaceModifyColumn(ctx.GetContext(), opt, tableDef)
-			if !ok {
-				return nil, moerr.NewInvalidInputf(
-					ctx.GetContext(),
-					"failed inplace check: %s",
-					formatTreeNode(opt),
-				)
-			}
-
+			typ := modifyTypes[opt]
 			if alterTable.CopyTableDef == nil {
 				alterTable.CopyTableDef = DeepCopyTableDef(tableDef, true)
 			}
 
 			// update new column info to copy_table_def
 			original := FindColumn(tableDef.Cols, opt.NewColumn.Name.ColName())
-			if err := ModifyColumn(ctx, alterTable, opt); err != nil {
+			if err := modifyColumn(ctx, alterTable, opt, &typ, nil); err != nil {
 				return nil, err
 			}
 			if len(tableDef.RefChildTbls) != 0 || len(tableDef.Fkeys) != 0 {
@@ -5272,14 +5321,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 						return nil, err
 					}
 				}
-			}
-			name := columnCollationAttribute(opt.NewColumn.Attributes)
-			if name != "" || columnCollations[original.Name] != "" {
-				refreshCreateSQL = true
-				if columnCollations == nil {
-					columnCollations = make(map[string]string)
-				}
-				columnCollations[original.Name] = name
 			}
 		case *tree.AlterTableRenameColumnClause:
 			if err := checkTableType(ctx.GetContext(), tableDef, ""); err != nil {
@@ -5381,24 +5422,16 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 		alterTable.AlterPartition = &plan.AlterPartitionOption{}
 
 		switch p := stmt.PartitionOption.(type) {
-		case *tree.AlterPartitionCountClause:
-			sql, err := buildPartitionResizeSQL(ctx, tableDef, stmt.Table, p)
-			if err != nil {
+		case *tree.AlterPartitionCountClause, *tree.AlterPartitionAddPartitionClause:
+			if err := planAddOrResizePartitions(ctx, alterTable, stmt.Table, p); err != nil {
 				return nil, err
 			}
-			// Both directions change routing. Rebuild and copy the existing rows.
-			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
-			alterTable.RawSQL = sql
-		case *tree.AlterPartitionAddPartitionClause:
-			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_AddPartitionTables
-			defs, err := constructAddedPartitionDefs(ctx, tableDef, p)
-			if err != nil {
-				return nil, err
-			}
-			alterTable.AlterPartition.PartitionDefs = defs
 		case *tree.AlterPartitionDropPartitionClause:
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_DropPartitionTables
 		case *tree.AlterPartitionTruncatePartitionClause:
+			if !features.IsPartitioned(tableDef.FeatureFlag) {
+				return nil, moerr.NewErrPartitionMgmtOnNonpartitioned(ctx.GetContext())
+			}
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_TruncatePartitionTables
 		case *tree.AlterPartitionRedefinePartitionClause:
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
@@ -6055,147 +6088,187 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 	}, nil
 }
 
-func buildPartitionResizeSQL(
-	ctx CompilerContext, tableDef *plan.TableDef, table *tree.TableName, change *tree.AlterPartitionCountClause,
-) (string, error) {
+func planAddOrResizePartitions(
+	ctx CompilerContext, alter *plan.AlterTable, table *tree.TableName, change tree.AlterPartitionOption,
+) error {
 	reqCtx := ctx.GetContext()
-	create, err := parsers.ParsePartitionCreate(reqCtx, tableDef, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
+	create, err := parsers.ParsePartitionCreate(reqCtx, alter.TableDef, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer create.Free()
-	if create.PartitionOption == nil || create.PartitionOption.PartBy == nil {
-		return "", moerr.NewErrPartitionMgmtOnNonpartitioned(reqCtx)
-	}
-
 	option := create.PartitionOption
-	coalesce := change.Typ == tree.AlterPartitionCoalescePartition
-	switch option.PartBy.PType.(type) {
-	case *tree.HashType, *tree.KeyType:
-		// HASH and KEY share the count-based partition layout.
-	default:
-		if coalesce {
-			return "", moerr.NewErrCoalesceOnlyOnHashPartition(reqCtx)
-		}
-		if _, ok := option.PartBy.PType.(*tree.RangeType); ok {
-			return "", moerr.NewPartitionsMustBeDefined(reqCtx, "RANGE")
-		}
-		return "", moerr.NewPartitionsMustBeDefined(reqCtx, "LIST")
+	if option == nil || option.PartBy == nil {
+		return moerr.NewErrPartitionMgmtOnNonpartitioned(reqCtx)
 	}
 
-	current := max(option.PartBy.Num, uint64(len(option.Partitions)), 1)
+	var added []*tree.Partition
+	var delta uint64
+	var coalesce, named bool
+	switch p := change.(type) {
+	case *tree.AlterPartitionAddPartitionClause:
+		named = true
+		added = p.Partitions
+		delta = uint64(len(added))
+	case *tree.AlterPartitionCountClause:
+		coalesce = p.Typ == tree.AlterPartitionCoalescePartition
+		delta = p.Count
+	default:
+		return moerr.NewInternalError(reqCtx, "invalid partition resize operation")
+	}
+	switch option.PartBy.PType.(type) {
+	case *tree.RangeType, *tree.ListType:
+		if coalesce {
+			return moerr.NewErrCoalesceOnlyOnHashPartition(reqCtx)
+		}
+		if !named {
+			if _, ok := option.PartBy.PType.(*tree.RangeType); ok {
+				return moerr.NewPartitionsMustBeDefined(reqCtx, "RANGE")
+			}
+			return moerr.NewPartitionsMustBeDefined(reqCtx, "LIST")
+		}
+		defs, err := bindAddedPartitionDefs(ctx, alter.TableDef, option, added)
+		if err != nil {
+			return err
+		}
+		alter.AlterPartition.AlterType = plan.AlterPartitionType_AddPartitionTables
+		alter.AlterPartition.PartitionDefs = defs
+		return nil
+	case *tree.HashType, *tree.KeyType:
+		// Both named and count-based changes must reroute existing rows.
+	default:
+		return moerr.NewNotSupportedNoCtx("unsupported partition method in ADD PARTITION")
+	}
+
+	if err := validatePartitionLayout(reqCtx, option); err != nil {
+		return err
+	}
+	current := option.HashKeyPartitionCount()
+	// The parsed CREATE and ALTER own their definitions. Build a temporary
+	// layout for formatting without moving nodes between their reuse pools.
+	by := *option.PartBy
+	next := &tree.PartitionOption{PartBy: &by, SubPartBy: option.SubPartBy, Partitions: option.Partitions}
 	if coalesce {
-		if change.Count == 0 {
-			return "", moerr.NewErrCoalescePartitionNoPartition(reqCtx)
+		if delta == 0 {
+			return moerr.NewErrCoalescePartitionNoPartition(reqCtx)
 		}
-		if change.Count >= current {
-			return "", moerr.NewErrDropLastPartition(reqCtx)
+		if delta >= current {
+			return moerr.NewErrDropLastPartition(reqCtx)
 		}
-		option.PartBy.Num = current - change.Count
-		// Free the removed definitions along with the rest of the parsed CREATE.
-		if option.PartBy.Num < uint64(len(option.Partitions)) {
-			parts := option.Partitions
-			defer func() { option.Partitions = parts }()
-			option.Partitions = parts[:option.PartBy.Num]
+		by.Num = current - delta
+		if len(next.Partitions) != 0 {
+			next.Partitions = next.Partitions[:by.Num]
 		}
 	} else {
-		if change.Count == 0 {
-			return "", moerr.NewErrAddPartitionNoNewPartition(reqCtx)
+		if delta == 0 {
+			return moerr.NewErrAddPartitionNoNewPartition(reqCtx)
 		}
-		const maxPartitions = 8192
-		if current > maxPartitions || change.Count > maxPartitions-current {
-			return "", moerr.NewErrTooManyPartitions(reqCtx)
+		if delta > maxHashKeyPartitions-current {
+			return moerr.NewErrTooManyPartitions(reqCtx)
 		}
-		option.PartBy.Num = current + change.Count
-		if len(option.Partitions) > 0 {
-			names := make(map[string]struct{}, len(option.Partitions))
-			for _, part := range option.Partitions {
-				names[sqlcompat.ToLower(string(part.Name))] = struct{}{}
+		by.Num = current + delta
+		if len(option.Partitions) != 0 || named {
+			next.Partitions = make([]*tree.Partition, 0, by.Num)
+			next.Partitions = append(next.Partitions, option.Partitions...)
+			// A list of definitions must name every slot, including any
+			// implicit partitions preceding or following explicit names.
+			implicitEnd := by.Num
+			if named {
+				implicitEnd = current
 			}
-			for i := current; i < option.PartBy.Num; i++ {
-				name := fmt.Sprintf("p%d", i)
-				if _, exists := names[name]; exists {
-					return "", moerr.NewSameNamePartition(reqCtx, name)
-				}
-				option.Partitions = append(option.Partitions, tree.NewPartition(tree.Identifier(name), nil, nil, nil))
+			for i := uint64(len(next.Partitions)); i < implicitEnd; i++ {
+				next.Partitions = append(next.Partitions, &tree.Partition{Name: tree.Identifier(option.HashKeyPartitionName(i))})
+			}
+			next.Partitions = append(next.Partitions, added...)
+			if err := validatePartitionLayout(reqCtx, next); err != nil {
+				return err
 			}
 		}
 	}
 	redefine := &tree.AlterTable{
 		Table:           table,
-		PartitionOption: &tree.AlterPartitionRedefinePartitionClause{PartitionOption: option},
+		PartitionOption: &tree.AlterPartitionRedefinePartitionClause{PartitionOption: next},
 	}
-	return tree.StringWithOpts(redefine, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps()), nil
+	alter.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
+	alter.RawSQL = tree.StringWithOpts(redefine, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps())
+	return nil
 }
 
-func constructAddedPartitionDefs(
-	ctx CompilerContext,
-	tableDef *plan.TableDef,
-	clause *tree.AlterPartitionAddPartitionClause,
+func bindAddedPartitionDefs(
+	ctx CompilerContext, tableDef *plan.TableDef, option *tree.PartitionOption, newParts []*tree.Partition,
 ) ([]*plan.PartitionDef, error) {
-	originTableStmt, err := parsers.ParseOneWithSQLMode(
-		ctx.GetContext(),
-		dialect.MYSQL,
-		tableDef.Createsql,
-		ctx.GetLowerCaseTableNames(),
-		"PIPES_AS_CONCAT",
-	)
-	if err != nil {
-		return nil, err
+	if len(newParts) == 0 {
+		return nil, moerr.NewErrAddPartitionNoNewPartition(ctx.GetContext())
 	}
-	defer originTableStmt.Free()
-
-	ct, ok := originTableStmt.(*tree.CreateTable)
-	if !ok {
-		return nil, moerr.NewNotSupportedNoCtx("unsupported ADD PARTITION not in create table")
-	}
-	if ct == nil || ct.PartitionOption == nil || ct.PartitionOption.PartBy == nil {
-		return nil, moerr.NewNotSupportedNoCtx("Partition management on a not partitioned table is not possible")
-	}
-
-	switch ct.PartitionOption.PartBy.PType.(type) {
-	case *tree.RangeType, *tree.ListType:
-		originParts := ct.PartitionOption.Partitions
-		newParts := clause.Partitions
-		if len(newParts) == 0 {
-			return nil, nil
-		}
-
-		merged := make([]*tree.Partition, 0, len(originParts)+len(newParts))
-		merged = append(merged, originParts...)
-		merged = append(merged, newParts...)
-
-		combined := tree.NewPartitionOption(
-			ct.PartitionOption.PartBy,
-			ct.PartitionOption.SubPartBy,
-			merged,
-		)
-
-		partBuilder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
-		partBindCtx := NewBindContext(partBuilder, nil)
-		nodeID := partBuilder.appendNode(&plan.Node{
-			NodeType:    plan.Node_TABLE_SCAN,
-			Stats:       nil,
-			ObjRef:      nil,
-			TableDef:    tableDef,
-			BindingTags: []int32{partBuilder.genNewBindTag()},
-		}, partBindCtx)
-		if err := partBuilder.addBinding(nodeID, tree.AliasClause{}, partBindCtx); err != nil {
-			return nil, err
-		}
-		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
-		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
+	// ADD and DROP update the partition catalog, not the parent CREATE.
+	// Check new members and range bounds against the current layout.
+	originParts := option.Partitions
+	if tableDef.TblId != 0 && ctx.GetProcess().GetPartitionService().Enabled() {
+		proc := ctx.GetProcess()
+		meta, err := proc.GetPartitionService().GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
 		if err != nil {
 			return nil, err
 		}
-		originCnt := len(originParts)
-		if originCnt > len(allDefs.PartitionDefs) {
-			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definition state")
+		if len(meta.Partitions) == 0 {
+			return nil, moerr.NewErrPartitionMgmtOnNonpartitioned(ctx.GetContext())
 		}
-		return allDefs.PartitionDefs[originCnt:], nil
-	default:
-		return nil, moerr.NewNotSupportedNoCtx("unsupported partition method in ADD PARTITION")
+		var sql strings.Builder
+		sql.WriteString("alter table t add partition (")
+		for i, part := range meta.Partitions {
+			if i != 0 {
+				sql.WriteString(", ")
+			}
+			sql.WriteString("partition " + sqlquote.Ident(part.Name) + " " + part.ExprStr)
+		}
+		sql.WriteByte(')')
+		live, err := parsers.ParseOneWithSQLMode(ctx.GetContext(), dialect.MYSQL, sql.String(), ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
+		if err != nil {
+			return nil, err
+		}
+		defer live.Free()
+		alter, ok := live.(*tree.AlterTable)
+		if !ok {
+			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition metadata")
+		}
+		add, ok := alter.PartitionOption.(*tree.AlterPartitionAddPartitionClause)
+		if !ok || len(add.Partitions) != len(meta.Partitions) {
+			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definitions")
+		}
+		originParts = add.Partitions
 	}
+
+	merged := make([]*tree.Partition, 0, len(originParts)+len(newParts))
+	merged = append(merged, originParts...)
+	merged = append(merged, newParts...)
+
+	combined := tree.NewPartitionOption(
+		option.PartBy,
+		option.SubPartBy,
+		merged,
+	)
+
+	partBuilder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	partBindCtx := NewBindContext(partBuilder, nil)
+	nodeID := partBuilder.appendNode(&plan.Node{
+		NodeType:    plan.Node_TABLE_SCAN,
+		Stats:       nil,
+		ObjRef:      nil,
+		TableDef:    tableDef,
+		BindingTags: []int32{partBuilder.genNewBindTag()},
+	}, partBindCtx)
+	if err := partBuilder.addBinding(nodeID, tree.AliasClause{}, partBindCtx); err != nil {
+		return nil, err
+	}
+	partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
+	allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
+	if err != nil {
+		return nil, err
+	}
+	originCnt := len(originParts)
+	if originCnt > len(allDefs.PartitionDefs) {
+		return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definition state")
+	}
+	return allDefs.PartitionDefs[originCnt:], nil
 }
 
 // validateWriteFilePattern validates the WRITE_FILE_PATTERN option that makes an

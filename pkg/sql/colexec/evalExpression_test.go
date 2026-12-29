@@ -1072,6 +1072,37 @@ func TestFlowControlShortCircuitInvalidCast(t *testing.T) {
 		}
 	}
 
+	t.Run("case first condition respects selection length across reuse", func(t *testing.T) {
+		conv := castToInt64(column(0, types.T_varchar.ToType()))
+		conv.GetF().SyntaxExplicitCast = true
+		expr := bindFunction("case", bindFunction("isnull", conv),
+			makePlan2Int64ConstExprWithType(1), makePlan2Int64ConstExprWithType(2))
+		exec, err := NewExpressionExecutor(proc, expr)
+		require.NoError(t, err)
+		defer exec.Free()
+
+		eval := func(second string, mask []bool) (*vector.Vector, error) {
+			input := testutil.NewBatchWithVectors([]*vector.Vector{
+				testutil.MakeVarcharVector([]string{"3", second}, nil, proc.Mp()),
+			}, nil)
+			defer input.Clean(proc.Mp())
+			return exec.Eval(proc, []*batch.Batch{input}, mask)
+		}
+		for _, mask := range [][]bool{nil, {true, true}} {
+			result, err := eval("4", mask)
+			require.NoError(t, err)
+			require.Equal(t, []int64{2, 2}, vector.MustFixedColWithTypeCheck[int64](result))
+		}
+		for _, mask := range [][]bool{{true}, {}, {true, false}, {true, false, true}} {
+			result, err := eval("bad", mask)
+			require.NoError(t, err)
+			require.Equal(t, len(mask) == 0, result.IsNull(0))
+			require.True(t, result.IsNull(1))
+		}
+		_, err = eval("bad", nil)
+		require.ErrorContains(t, err, "invalid argument cast to int")
+	})
+
 	t.Run("if skips unresolved variable leaf across reuse", func(t *testing.T) {
 		leafProc := testutil.NewProcess(t)
 		defer leafProc.Free()
@@ -2303,6 +2334,125 @@ func TestGetExprZoneMapConstantFold(t *testing.T) {
 		}
 	}
 	proc.Free()
+}
+
+func newStringIntegerCast(t *testing.T, proc *process.Process, target types.T, explicit bool) *FunctionExpressionExecutor {
+	t.Helper()
+	typ := plan.Type{Id: int32(target)}
+	expr := &plan.Expr{Typ: typ, Expr: &plan.Expr_F{F: &plan.Function{
+		Func:               &plan.ObjectRef{Obj: function.EncodeOverloadID(function.CAST, 1), ObjName: "cast"},
+		SyntaxExplicitCast: explicit,
+		Args: []*plan.Expr{
+			{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1}}},
+			{Typ: typ, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+		},
+	}}}
+	exec, err := NewExpressionExecutor(proc, expr)
+	require.NoError(t, err)
+	return exec.(*FunctionExpressionExecutor)
+}
+
+func TestIntegerCastMaskedRows(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	b := batch.NewWithSize(1)
+	b.Vecs[0] = testutil.MakeVarcharVector([]string{"bad", "7", "5tail", "3"}, []uint64{3}, proc.Mp())
+	b.SetRowCount(4)
+	defer b.Clean(proc.Mp())
+	for _, target := range []types.T{types.T_int64, types.T_uint64} {
+		for _, explicit := range []bool{true, false} {
+			exec := newStringIntegerCast(t, proc, target, explicit)
+			result, err := exec.Eval(proc, []*batch.Batch{b}, []bool{false, true, false, true})
+			require.NoError(t, err)
+			require.Equal(t, 4, result.Length())
+			for _, i := range []uint64{0, 2, 3} {
+				require.True(t, result.IsNull(i))
+			}
+			require.False(t, result.IsNull(1))
+			if target == types.T_int64 {
+				require.EqualValues(t, 7, vector.GetFixedAtNoTypeCheck[int64](result, 1))
+			} else {
+				require.EqualValues(t, 7, vector.GetFixedAtNoTypeCheck[uint64](result, 1))
+			}
+			require.Equal(t, explicit, exec.selectedResult == nil)
+			_, err = exec.Eval(proc, []*batch.Batch{b}, []bool{true, false, false, false})
+			require.Error(t, err)
+			exec.Free()
+		}
+	}
+}
+
+func TestLoopJoinBuildCastReuse(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	before := proc.Mp().CurrNB()
+	makeBuild := func(s string) *batch.Batch {
+		b := batch.NewWithSize(1)
+		b.Vecs[0] = testutil.MakeVarcharVector([]string{"1", s}, nil, proc.Mp())
+		b.SetRowCount(2)
+		return b
+	}
+	build := makeBuild("2")
+	input := []*batch.Batch{build, build}
+	exec := newStringIntegerCast(t, proc, types.T_int64, true)
+	BindLoopJoinBuild(exec)
+	calls := 0
+	cast := exec.evalFn
+	exec.evalFn = func(args []*vector.Vector, result vector.FunctionResultWrapper, p *process.Process, n int, mask *function.FunctionSelectList) error {
+		calls++
+		return cast(args, result, p, n, mask)
+	}
+	full := func(want int64) {
+		t.Helper()
+		v, err := exec.Eval(proc, input, []bool{true, true})
+		require.NoError(t, err)
+		require.False(t, v.IsNull(1))
+		require.Equal(t, want, vector.GetFixedAtNoTypeCheck[int64](v, 1))
+	}
+	full(2)
+	full(2)
+	require.Equal(t, 1, calls)
+	for _, mask := range [][]bool{{true, false}, {false, false}} {
+		v, err := exec.Eval(proc, input, mask)
+		require.NoError(t, err)
+		require.True(t, v.IsNull(1))
+		full(2)
+		full(2)
+	}
+	require.Equal(t, 4, calls)
+
+	replacement := makeBuild("23")
+	input[1] = replacement
+	full(23)
+	exec.ResetForNextQuery()
+	input[1] = build
+	full(2)
+	exec.Free()
+	build.Clean(proc.Mp())
+	replacement.Clean(proc.Mp())
+	require.Equal(t, before, proc.Mp().CurrNB())
+}
+
+func TestLoopJoinBuildCastPreservesWarnings(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	warnings := process.NewWarningDiagnosticBatch(4, true, process.NewWarningDiagnosticBudget(4096))
+	defer warnings.Discard()
+	proc.SetWarningDiagnosticBatch(warnings)
+	b := batch.NewWithSize(1)
+	b.Vecs[0] = testutil.MakeVarcharVector([]string{"5tail", "7"}, nil, proc.Mp())
+	b.SetRowCount(2)
+	defer b.Clean(proc.Mp())
+	exec := newStringIntegerCast(t, proc, types.T_int64, true)
+	defer exec.Free()
+	BindLoopJoinBuild(exec)
+	for _, mask := range [][]bool{{false, true}, nil, nil} {
+		_, err := exec.Eval(proc, []*batch.Batch{b, b}, mask)
+		require.NoError(t, err)
+	}
+	count, _, budget, charge, _ := warnings.Take()
+	budget.Release(charge)
+	require.EqualValues(t, 2, count)
 }
 
 func TestIntegerAssignment15345SelectedRows(t *testing.T) {

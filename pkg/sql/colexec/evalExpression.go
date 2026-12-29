@@ -228,6 +228,7 @@ func NewExpressionExecutorWithAllocation(
 			executor.overloadID = overloadID
 			executor.volatile, executor.timeDependent = overload.CannotFold(), overload.IsRealTimeRelated()
 			executor.rowScopedDiagnostics = overload.HasRowScopedDiagnostics()
+			executor.diagnosticIntegerCast = overload.IsDiagnosticIntegerCast()
 			executor.subtreeRowScopedDiagnostics = executor.rowScopedDiagnostics
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
 			executor.evalFn, executor.resetFn, executor.freeFn, executor.retainedBytesFn = overload.GetExecuteMethod()
@@ -910,8 +911,15 @@ func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches 
 			remaining[i] = true
 		}
 	}
+	// The first WHEN sees the caller's selection unchanged. Preserve nil
+	// so its subtree need not rescan an all-true mask for every expression.
+	mask := selectList
+	if rowCount == 0 {
+		mask = remaining
+	}
 	for i := 0; i < len(expr.parameterExecutor); i += 2 {
-		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, remaining)
+		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, mask)
+		mask = remaining
 		if err != nil {
 			return err
 		}
@@ -1112,6 +1120,14 @@ func (expr *FunctionExpressionExecutor) makeNullResult(rowCount int) (*vector.Ve
 	return result, nil
 }
 
+// Only the diagnostic string-to-integer binding guarantees that skipped
+// inputs produce NULL without conversion. Parameters can change runtime type.
+func (expr *FunctionExpressionExecutor) canApplySelection() bool {
+	return expr.diagnosticIntegerCast &&
+		expr.parameterResults[0].GetType().Oid.IsMySQLString() &&
+		expr.parameterResults[1].GetType().Oid.IsInteger()
+}
+
 func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	proc *process.Process,
 	rowCount int,
@@ -1228,7 +1244,71 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 }
 
 func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
+	if expr.buildCast != castUnbound {
+		return expr.evalBuildCast(proc, batches, selectList)
+	}
 	return expr.evalWithMasks(proc, batches, selectList, nil)
+}
+
+type buildCastState uint8
+
+const (
+	castUnbound  buildCastState = iota
+	castBound                   // tied to one immutable build batch
+	castComplete                // the result vector contains a successful full conversion
+	castVerified                // the conversion is also known to be free of diagnostics
+)
+
+// BindLoopJoinBuild enables reuse only for a single immutable build batch.
+// The caller must discard or reset the expression before replacing that batch.
+func BindLoopJoinBuild(e ExpressionExecutor) {
+	f, ok := e.(*FunctionExpressionExecutor)
+	if !ok {
+		return
+	}
+	if f.diagnosticIntegerCast && f.resultType.Oid == types.T_int64 {
+		col, direct := f.parameterExecutor[0].(*ColumnExpressionExecutor)
+		_, fixed := f.parameterExecutor[1].(*FixedVectorExpressionExecutor)
+		if direct && col.relIndex == 1 && fixed {
+			f.buildCast = castBound
+		}
+	}
+	for _, child := range f.parameterExecutor {
+		BindLoopJoinBuild(child)
+	}
+}
+
+// A partial evaluation (including an empty mask) overwrites the result.
+// Only check for diagnostics when a second full evaluation can use it.
+func (expr *FunctionExpressionExecutor) evalBuildCast(
+	proc *process.Process, batches []*batch.Batch, selected []bool,
+) (*vector.Vector, error) {
+	if len(batches) != 2 || batches[0].RowCount() != batches[1].RowCount() {
+		expr.buildCast = castUnbound
+		return expr.evalWithMasks(proc, batches, selected, nil)
+	}
+	rows := batches[1].RowCount()
+	if rows == 0 || !allRowsSelected(selected, rows) {
+		expr.buildCast = castBound
+		return expr.evalWithMasks(proc, batches, selected, nil)
+	}
+	if expr.buildCast == castBound {
+		result, err := expr.evalWithMasks(proc, batches, selected, nil)
+		if err == nil {
+			expr.buildCast = castComplete
+		}
+		return result, err
+	}
+
+	col := expr.parameterExecutor[0].(*ColumnExpressionExecutor)
+	input := expr.parameterResults[0]
+	if input.Length() == rows && batches[1].Vecs[col.colIndex] == input &&
+		(expr.buildCast == castVerified || function.CanReuseSignedCast(input)) {
+		expr.buildCast = castVerified
+		return expr.resultVector.GetResultVector(), nil
+	}
+	expr.buildCast = castUnbound
+	return expr.evalWithMasks(proc, batches, selected, nil)
 }
 
 func (expr *FunctionExpressionExecutor) evalWithMasks(
@@ -1241,6 +1321,17 @@ func (expr *FunctionExpressionExecutor) evalWithMasks(
 		batches = []*batch.Batch{batch.EmptyForConstFoldBatch}
 	}
 	rowCount := expressionRowCount(batches)
+	// A nil mask selects every row. A non-nil mask only selects the rows
+	// it explicitly covers, including when a caller reuses a shorter mask.
+	if selectList != nil && len(selectList) != rowCount {
+		if len(selectList) < rowCount {
+			mask := make([]bool, rowCount)
+			copy(mask, selectList)
+			selectList = mask
+		} else {
+			selectList = selectList[:rowCount]
+		}
+	}
 	if !expr.folded.canFold && noRowsSelected(selectList, rowCount) {
 		return expr.makeNullResult(rowCount)
 	}
@@ -1303,16 +1394,8 @@ func (expr *FunctionExpressionExecutor) evalWithMasks(
 		}
 	}
 
-	if selectList != nil {
-		selectedCount := 0
-		for row := 0; row < rowCount; row++ {
-			if selectList[row] {
-				selectedCount++
-			}
-		}
-		if selectedCount < rowCount {
-			return expr.evalSelectedRows(proc, rowCount, selectList)
-		}
+	if selectList != nil && !expr.canApplySelection() && !allRowsSelected(selectList, rowCount) {
+		return expr.evalSelectedRows(proc, rowCount, selectList)
 	}
 
 	expr.resetResultType(expr.resultVector)
@@ -1357,6 +1440,7 @@ func (expr *FunctionExpressionExecutor) EvalWithoutResultReusing(proc *process.P
 	if expr.folded.canFold {
 		return vec.Dup(proc.Mp())
 	}
+	expr.buildCast = castUnbound
 	expr.resultVector.SetResultVector(nil)
 	return vec, nil
 }
@@ -1365,6 +1449,7 @@ func (expr *FunctionExpressionExecutor) Free() {
 	if expr == nil {
 		return
 	}
+	expr.buildCast = castUnbound
 	if expr.resultVector != nil {
 		expr.resultVector.Free()
 		expr.resultVector = nil

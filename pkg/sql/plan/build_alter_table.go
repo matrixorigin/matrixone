@@ -451,6 +451,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
 	var autoIncrement *tree.TableOptionAutoIncrement
+	var pendingPrimaryKey *pendingCopyPrimaryKey
 	var pendingIndexes []tree.TableDef
 	// Pending indexes own their names immediately, but their key parts are
 	// bound only after all column mutations. Keep them outside CopyTableDef
@@ -467,7 +468,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		case *tree.AlterOptionAdd:
 			switch optionAdd := option.Def.(type) {
 			case *tree.PrimaryKeyIndex:
-				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				if pendingPrimaryKey != nil {
+					return nil, moerr.NewErrMultiplePriKey(ctx)
+				}
+				pendingPrimaryKey, err = preparePendingCopyPrimaryKey(cctx, copyTableDef, optionAdd)
+				if err == nil && pendingPrimaryKey == nil {
+					err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				}
 			case *tree.Index, *tree.UniqueIndex, *tree.FullTextIndex:
 				names := alterIndexNames(copyTableDef.Indexes, pendingIndexNames)
 				name, err := reserveAlterCopyIndexName(ctx, names, optionAdd)
@@ -494,6 +501,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 					return nil, moerr.NewInvalidInputf(ctx, unsupportedErrorFmt, formatTreeNode(option))
 				}
 			case tree.AlterTableDropPrimaryKey:
+				// An explicit key transition ends the pending key's lifetime.
+				if pendingPrimaryKey != nil {
+					if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+						return nil, err
+					}
+					pendingPrimaryKey = nil
+				}
 				err = DropPrimaryKey(cctx, alterTablePlan, alterTableCtx)
 			default:
 				// various indexes\fks dropping are handled in inplace mode.
@@ -560,7 +574,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 			columnCollations[newName] = name
 		case *tree.AlterTableAlterColumnClause:
 			// Changing a default does not change values already stored in the table.
-			err = alterColumn(cctx, alterTablePlan, option)
+			err = alterColumnWithPendingKey(cctx, alterTablePlan, option, pendingPrimaryKey.boundPart(option.ColumnName.ColName()) != nil)
 		case *tree.AlterTableOrderByColumnClause:
 			err = OrderByColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterOptionAlgorithm:
@@ -575,6 +589,23 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		if err != nil {
 			return nil, err
 		}
+		if pendingPrimaryKey != nil {
+			if err = pendingPrimaryKey.validateColumnMutation(cctx, copyTableDef, spec); err != nil {
+				return nil, err
+			}
+			pendingPrimaryKey.observe(spec)
+			if len(pendingPrimaryKey.parts) == 0 {
+				pendingPrimaryKey = nil
+			} else if copyTableDef.Pkey != nil && copyTableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName {
+				// An inline PRIMARY KEY must not coexist with a pending key.
+				return nil, moerr.NewErrMultiplePriKey(ctx)
+			}
+		}
+	}
+	if pendingPrimaryKey != nil {
+		if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+			return nil, err
+		}
 	}
 	if autoIncrement != nil && tableHasAutoIncrementColumn(copyTableDef) {
 		if err := validateAlterAutoIncrementValue(ctx, copyTableDef, autoIncrement.Value); err != nil {
@@ -582,10 +613,6 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		}
 		copyTableDef.AutoIncrOffset = autoIncrementValueToOffset(autoIncrement.Value)
 		alterTablePlan.Actions = append(alterTablePlan.Actions, alterAutoIncrementAction(autoIncrement.Value))
-	}
-
-	if err := remapAlterCopySchemaExpressions(cctx, tableDef, copyTableDef, alterTableCtx); err != nil {
-		return nil, err
 	}
 
 	// COPY must seed the replacement before INSERT ... SELECT backfills any
@@ -641,6 +668,33 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		}
 		copyTableDef.Indexes = append(copyTableDef.Indexes, addIndex.IndexInfo.TableDef.Indexes...)
 		alterTablePlan.Actions = append(alterTablePlan.Actions, &plan.AlterTable_Action{Action: &plan.AlterTable_Action_AddIndex{AddIndex: addIndex}})
+	}
+	// CHANGE has renamed index parts by now. Resolve retained weight markers
+	// and inline UNIQUE declarations against the final column identity before
+	// binding fresh expressions or deciding whether a key can be cloned.
+	encoding := uniqueIndexEncoding{
+		columnCollations: columnCollations,
+		rawUnique:        AlterCopyRawUniqueIndexes(ctx, tableDef, copyTableDef),
+	}
+	for _, idx := range copyTableDef.Indexes {
+		if !idx.Unique || len(idx.Parts) != 1 {
+			continue
+		}
+		if col := FindColumn(copyTableDef.Cols, idx.Parts[0]); col != nil {
+			if version, changed := textWeightChange(idx, col.Typ, columnCollations[col.Name]); changed {
+				if err := setTextWeightVersion(idx, version); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if _, err := encoding.markTextWeightIndex(idx, col.Typ); err != nil {
+				return nil, err
+			}
+		}
+	}
+	alterTableCtx.columnCollations = columnCollations
+	if err := remapAlterCopySchemaExpressions(cctx, tableDef, copyTableDef, alterTableCtx); err != nil {
+		return nil, err
 	}
 	if err = addAlterCopyForeignKeys(cctx, alterTablePlan, alterTableCtx, pendingForeignKeys); err != nil {
 		return nil, err
@@ -1065,6 +1119,7 @@ type AlterTableContext struct {
 	generatedIdentity map[string]int
 	nextGeneratedID   int
 	pendingGenerated  map[int]tree.Expr
+	columnCollations  map[string]string
 	UpdateSqls        []string
 }
 
@@ -1143,7 +1198,8 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 	for _, col := range target.Cols {
 		ast := alterCtx.pendingGenerated[alterCtx.generatedIdentity[col.Name]]
 		if ast != nil {
-			bound, err := bindGeneratedExpr(ast, col.Typ, target.Cols, ctx)
+			inputs, bindCtx := freshSchemaColumns(ctx, target, target.Cols, alterCtx.columnCollations)
+			bound, err := bindGeneratedExpr(ast, col.Typ, inputs, bindCtx)
 			if err != nil {
 				return err
 			}
@@ -1397,7 +1453,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 		if stmt.Options != nil {
 			return nil, moerr.NewParseError(ctx.GetContext(), "Unsupported multi schema change")
 		}
-		return buildAlterTableInplace(stmt, ctx, objRef, tableDef, schemaName)
+		return buildAlterTableInplace(stmt, ctx, objRef, tableDef, schemaName, nil)
 	}
 
 	// Keep any recovered CHECKs on a private header shared by dependency
@@ -1415,7 +1471,8 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if err := checkAlterColumnCheckDependencies(ctx, &source, stmt.Options); err != nil {
 		return nil, err
 	}
-	algorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, &source)
+	modifyTypes := make(inplaceModifyTypes)
+	algorithm, err := resolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, &source, modifyTypes)
 	if err != nil {
 		return nil, err
 	}
@@ -1427,11 +1484,11 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if algorithm == plan.AlterTable_COPY {
 		// An ignored option alone must not cause a rebuild, even with a COPY hint.
 		if !tableHasAutoIncrementColumn(tableDef) && onlyAutoIncrementOptions(stmt.Options) {
-			return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName)
+			return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName, nil)
 		}
 		return BuildAlterTableCopy(stmt, ctx, nil)
 	} else {
-		return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName)
+		return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName, modifyTypes)
 	}
 }
 
@@ -1577,6 +1634,19 @@ func ResolveAlterTableAlgorithm(
 	ctx context.Context,
 	validAlterSpecs []tree.AlterTableOption,
 	tableDef *TableDef,
+) (plan.AlterTable_AlgorithmType, error) {
+	return resolveAlterTableAlgorithm(ctx, validAlterSpecs, tableDef, nil)
+}
+
+// Only INPLACE consumes the types checked during selection. COPY resolves
+// against its own source snapshot and the evolving replacement schema.
+type inplaceModifyTypes map[*tree.AlterTableModifyColumnClause]Type
+
+func resolveAlterTableAlgorithm(
+	ctx context.Context,
+	validAlterSpecs []tree.AlterTableOption,
+	tableDef *TableDef,
+	modifyTypes inplaceModifyTypes,
 ) (algorithm plan.AlterTable_AlgorithmType, err error) {
 	algorithm = plan.AlterTable_INPLACE
 	requiresCopy := false
@@ -1584,13 +1654,26 @@ func ResolveAlterTableAlgorithm(
 	// exists, including CHECK re-enforcement and an explicit allocator reset.
 	// A reset option on a table without an auto-increment column is a no-op.
 	nonHintOptions := 0
+	// INPLACE builds new indexes from the original column names. COPY binds
+	// them after all renames, including when ADD precedes RENAME. Track both
+	// names so a stale reference cannot bind to the old column either.
+	renamed := make(map[string]bool)
 	for _, spec := range validAlterSpecs {
-		switch spec.(type) {
+		switch opt := spec.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
 			continue
-		default:
-			nonHintOptions++
+		case *tree.AlterTableRenameColumnClause:
+			old, newName := opt.OldColumnName.ColName(), opt.NewColumnName.ColName()
+			if old != newName {
+				renamed[old], renamed[newName] = true, true
+			}
+		case *tree.AlterTableModifyColumnClause:
+			// A MODIFY following a rename needs the evolving schema too.
+			if renamed[opt.NewColumn.Name.ColName()] {
+				requiresCopy = true
+			}
 		}
+		nonHintOptions++
 	}
 
 	// INPLACE still addresses allocator rows by the old column name.
@@ -1601,22 +1684,15 @@ func ResolveAlterTableAlgorithm(
 	})
 	// First pass: resolve algorithm based on operations, skipping ALGORITHM/LOCK hints.
 	for i, spec := range validAlterSpecs {
+		if requiresCopy {
+			break
+		}
 		switch option := spec.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
 			continue
 		case *tree.AlterOptionAdd:
-			switch option.Def.(type) {
-			case *tree.PrimaryKeyIndex:
-				requiresCopy = true
-			case *tree.ForeignKey:
-				// INPLACE-only
-			case *tree.UniqueIndex:
-				// INPLACE-only
-			case *tree.Index:
-				// INPLACE-only
-			default:
-				// INPLACE-only
-			}
+			_, primary := option.Def.(*tree.PrimaryKeyIndex)
+			requiresCopy = primary || addedIndexUsesRenamedColumn(option.Def, tableDef.GetPkey(), renamed)
 		case *tree.AlterOptionDrop:
 			switch option.Typ {
 			case tree.AlterTableDropColumn:
@@ -1652,7 +1728,7 @@ func ResolveAlterTableAlgorithm(
 			requiresCopy = true
 		case *tree.AlterTableModifyColumnClause:
 			var ok bool
-			ok, err = isInplaceModifyColumn(ctx, option, tableDef)
+			ok, err = isInplaceModifyColumn(ctx, option, tableDef, modifyTypes)
 			if err != nil {
 				return
 			}
@@ -1689,9 +1765,6 @@ func ResolveAlterTableAlgorithm(
 		default:
 			// INPLACE-only
 		}
-		if requiresCopy {
-			break
-		}
 	}
 	// CHECK re-enablement is validated transactionally by the INPLACE
 	// executor. Keeping it INPLACE avoids rebuilding the table and, in
@@ -1721,6 +1794,41 @@ func ResolveAlterTableAlgorithm(
 	}
 
 	return
+}
+
+func addedIndexUsesRenamedColumn(def tree.TableDef, pk *PrimaryKeyDef, renamed map[string]bool) bool {
+	if len(renamed) == 0 {
+		return false
+	}
+	var parts []*tree.KeyPart
+	var options *tree.IndexOption
+	switch idx := def.(type) {
+	case *tree.UniqueIndex:
+		parts = idx.KeyParts
+	case *tree.Index:
+		parts, options = idx.KeyParts, idx.IndexOption
+	case *tree.FullTextIndex:
+		parts, options = idx.KeyParts, idx.IndexOption
+	default:
+		return false
+	}
+	// All three builders consume the physical row locator even when it is
+	// absent from the SQL. Regular indexes also store its alias in Parts.
+	if renamed[getTablePriKeyName(pk)] {
+		return true
+	}
+	// INCLUDE names are bound against the same column map as key parts,
+	// regardless of which index syntax supplies the options.
+	if options != nil {
+		for _, col := range options.IncludeColumns {
+			if renamed[col.ColName()] {
+				return true
+			}
+		}
+	}
+	return slices.ContainsFunc(parts, func(part *tree.KeyPart) bool {
+		return part.ColName != nil && renamed[part.ColName.ColName()]
+	})
 }
 
 func resolveAlgorithmHint(algType string) plan.AlterTable_AlgorithmType {
@@ -1759,6 +1867,7 @@ func isInplaceModifyColumn(
 	ctx context.Context,
 	clause *tree.AlterTableModifyColumnClause,
 	tableDef *TableDef,
+	modifyTypes inplaceModifyTypes,
 ) (ok bool, err error) {
 	oCol := FindColumn(tableDef.Cols, clause.NewColumn.Name.ColName())
 	if oCol == nil {
@@ -1775,22 +1884,14 @@ func isInplaceModifyColumn(
 		return
 	}
 
-	ok, err = storageAgnosticType(ctx, clause.NewColumn, oCol)
-	if err != nil {
-		return
+	typ, ok, err := storageAgnosticType(ctx, clause.NewColumn, oCol, tableDef)
+	if err != nil || !ok {
+		return false, err
 	}
-	if !ok {
-		return
-	}
-
 	ok, err = storageAgnosticAttrs(ctx, clause.NewColumn, oCol)
-	if err != nil {
-		return
+	if ok && err == nil && modifyTypes != nil {
+		modifyTypes[clause] = typ
 	}
-	if !ok {
-		return
-	}
-
 	return
 }
 
@@ -1893,48 +1994,66 @@ func storageAgnosticType(
 	ctx context.Context,
 	nCol *tree.ColumnTableDef,
 	oCol *ColDef,
-) (ok bool, err error) {
+	tableDef *TableDef,
+) (nTy Type, ok bool, err error) {
 	oTy := oCol.Typ
 	if oTy.Id != int32(types.T_varchar) && oTy.Id != int32(types.T_char) {
-		return false, nil
+		return
 	}
 	// Only character types can qualify for an in-place width increase. Leave
 	// all other type validation to the COPY planner, which has the effective
 	// column and table collation available.
 	astType, isBuiltin := nCol.Type.(*tree.T)
 	if !isBuiltin {
-		return false, nil
+		return
 	}
 	switch defines.MysqlType(astType.InternalType.Oid) {
 	case defines.MYSQL_TYPE_STRING, defines.MYSQL_TYPE_VAR_STRING, defines.MYSQL_TYPE_VARCHAR:
 	default:
-		return false, nil
+		return
 	}
-	nTy, err := getTypeFromAst(ctx, nCol.Type)
+	nTy, err = getTypeFromAst(ctx, nCol.Type)
 	if err != nil {
 		return
 	}
-	if err = applyColumnAttributesToType(ctx, &nTy, nCol.Attributes); err != nil {
+	if err = applyAlterColumnType(ctx, tableDef, &nTy, nCol.Attributes); err != nil {
 		return
 	}
-
-	if nTy.Id != int32(types.T_varchar) && nTy.Id != int32(types.T_char) {
+	if !ColumnStorageScalesEqual(&oTy, &nTy) || oTy.Width > nTy.Width {
 		return
 	}
-
-	if !applyColumnCharset(&nTy, nCol.Attributes) ||
-		!ColumnStorageScalesEqual(&oTy, &nTy) ||
-		!sameTypeMemberDomain(&oTy, &nTy) {
+	// Dropping a binary override can inherit the table's general_ci matcher.
+	// It changes comparisons, not CHAR/VARCHAR bytes. Keep the resolved type
+	// for execution, but don't change the domain of an existing key in place.
+	collation := columnCollationAttribute(nCol.Attributes)
+	inheritMatcher := oTy.EnumEncoding == types.EnumCollationLegacy &&
+		nTy.EnumEncoding == types.EnumCollationGeneralCI && collation == ""
+	if inheritMatcher {
+		if slices.Contains(AlterCopyPrimaryKeyParts(tableDef.Pkey), oCol.Name) ||
+			util.GetClusterByColumnOrder(tableDef.ClusterBy.GetName(), oCol.Name) >= 0 {
+			return
+		}
+		oTy.EnumEncoding = nTy.EnumEncoding
+	}
+	if !sameTypeMemberDomain(&oTy, &nTy) {
 		return
 	}
-
-	widthIncrease := oTy.Width <= nTy.Width
-	if !widthIncrease {
-		return
+	// Equal storage types can still use different UNIQUE weights (notably
+	// Unicode vs general CI, and PAD SPACE vs unmarked binary text).
+	for _, idx := range tableDef.Indexes {
+		if inheritMatcher {
+			included, err := includedColumnAffected(idx, oCol.Name)
+			if err != nil || included || slices.Contains(idx.Parts, oCol.Name) {
+				return nTy, false, err
+			}
+		}
+		if len(idx.Parts) == 1 && idx.Parts[0] == oCol.Name {
+			if _, changed := textWeightChange(idx, nTy, collation); changed {
+				return nTy, false, nil
+			}
+		}
 	}
-
-	ok = true
-	return
+	return nTy, true, nil
 }
 
 func storageAgnosticAttrs(
@@ -2004,14 +2123,10 @@ func buildNotNullColumnVal(col *ColDef) string {
 		col.Typ.Id == int32(types.T_decimal128) ||
 		col.Typ.Id == int32(types.T_decimal256) ||
 		col.Typ.Id == int32(types.T_bool) ||
-		col.Typ.Id == int32(types.T_bit) {
+		col.Typ.Id == int32(types.T_bit) ||
+		col.Typ.Id == int32(types.T_year) {
 		defaultValue = "0"
-	} else if col.Typ.Id == int32(types.T_varchar) ||
-		col.Typ.Id == int32(types.T_char) ||
-		col.Typ.Id == int32(types.T_text) ||
-		col.Typ.Id == int32(types.T_datalink) ||
-		col.Typ.Id == int32(types.T_binary) ||
-		col.Typ.Id == int32(types.T_blob) {
+	} else if types.T(col.Typ.Id).IsMySQLString() || col.Typ.Id == int32(types.T_datalink) {
 		defaultValue = "''"
 	} else if col.Typ.Id == int32(types.T_date) {
 		defaultValue = "'0001-01-01'"
@@ -2020,7 +2135,11 @@ func buildNotNullColumnVal(col *ColDef) string {
 	} else if col.Typ.Id == int32(types.T_time) {
 		defaultValue = "'00:00:00'"
 	} else if col.Typ.Id == int32(types.T_timestamp) {
-		defaultValue = "'0001-01-01 00:00:00'"
+		// A zero timestamp is representable and must still obey the session
+		// zero-temporal assignment policy. Year one is outside its domain.
+		defaultValue = "'0000-00-00 00:00:00'"
+	} else if col.Typ.Id == int32(types.T_uuid) {
+		defaultValue = "'00000000-0000-0000-0000-000000000000'"
 	} else if col.Typ.Id == int32(types.T_json) {
 		//defaultValue = "null"
 		defaultValue = "'{}'"

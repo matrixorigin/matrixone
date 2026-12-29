@@ -795,3 +795,64 @@ func TestIntegerAssignment15345R5Wire(t *testing.T) {
 		})
 	})
 }
+
+func TestIntegerAssignment15345TinyIntOneWire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		_, err := conn.ExecContext(ctx, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			oid, column string
+			want        int
+		}{
+			{"int8", "TINYINT(1)", 127},
+			{"uint8", "TINYINT(1) UNSIGNED", 255},
+		} {
+			t.Run(tc.oid, func(t *testing.T) {
+				table := "tiny_one_" + tc.oid
+				exec := func(q string) {
+					t.Helper()
+					_, err := conn.ExecContext(ctx, q)
+					require.NoError(t, err, q)
+				}
+				reject := func(q string) {
+					t.Helper()
+					_, err := conn.ExecContext(ctx, q)
+					var diagnostic *mysql.MySQLError
+					require.ErrorAs(t, err, &diagnostic, q)
+					require.EqualValues(t, 1264, diagnostic.Number)
+					require.Equal(t, "22003", string(diagnostic.SQLState[:]))
+					require.Equal(t, "data out of range: data type "+tc.oid+", value '300'", diagnostic.Message)
+				}
+				check := func(want int) {
+					t.Helper()
+					var got int
+					require.NoError(t, conn.QueryRowContext(ctx, "SELECT v FROM "+table+" WHERE id=1").Scan(&got))
+					require.Equal(t, want, got)
+				}
+				clamp := func(q string) {
+					t.Helper()
+					exec(q)
+					require.EqualValues(t, 1, wire.LastWarningCount(t))
+					warnings := readShowWarnings(t, ctx, conn)
+					require.Len(t, warnings, 1)
+					require.Equal(t, "Warning", warnings[0].Level)
+					require.EqualValues(t, 1264, warnings[0].Code)
+					check(tc.want)
+				}
+
+				exec("CREATE TABLE " + table + " (id INT PRIMARY KEY, v " + tc.column + ")")
+				reject("INSERT INTO " + table + " VALUES (1,300)")
+				var count int
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count))
+				require.Zero(t, count)
+				clamp("INSERT IGNORE INTO " + table + " VALUES (1,300)")
+				exec("UPDATE " + table + " SET v=0 WHERE id=1")
+				exec("UPDATE " + table + " SET v=300 WHERE id=2")
+				require.Zero(t, wire.LastWarningCount(t))
+				reject("UPDATE " + table + " SET v=300 WHERE id=1")
+				check(0)
+				clamp("UPDATE IGNORE " + table + " SET v=300 WHERE id=1")
+			})
+		}
+	})
+}

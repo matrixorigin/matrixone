@@ -83,7 +83,7 @@ func ChangeColumn(
 	}
 
 	err := updateNewColumnInTableDef(
-		cctx, tableDef, oCol, specNewColumn, spec.Position, true, pendingIndexes,
+		cctx, tableDef, oCol, specNewColumn, spec.Position, nil, true, pendingIndexes,
 	)
 	if err != nil {
 		return err
@@ -220,7 +220,8 @@ func buildColumnAndConstraint(
 				return nil, err
 			}
 			if !deferGenerated {
-				generatedCol.Expr, err = bindGeneratedExpr(attribute.Expr, colType, targetTableDef.Cols, ctx.GetContext())
+				inputs, bindCtx := freshSchemaColumns(ctx.GetContext(), targetTableDef, targetTableDef.Cols, nil)
+				generatedCol.Expr, err = bindGeneratedExpr(attribute.Expr, colType, inputs, bindCtx)
 				if err != nil {
 					return nil, err
 				}

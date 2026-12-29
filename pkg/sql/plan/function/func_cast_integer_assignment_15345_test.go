@@ -432,3 +432,38 @@ func TestIntegerAssignment15345WarningRetention(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegerAssignment15345TinyIntOneCast(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return "STRICT_TRANS_TABLES", nil })
+	warnings := process.NewWarningDiagnosticBatch(2, true, process.NewWarningDiagnosticBudget(4096))
+	proc.SetWarningDiagnosticBatch(warnings)
+	defer warnings.Discard()
+	src, err := vector.NewConstFixed(types.T_int64.ToType(), int64(300), 1, proc.Mp())
+	require.NoError(t, err)
+	defer src.Free(proc.Mp())
+	target := types.New(types.T_int8, 1, -1)
+	dst := vector.NewVec(target)
+	defer dst.Free(proc.Mp())
+	args := []*vector.Vector{src, dst}
+	result := vector.NewFunctionResultWrapper(target, proc.Mp())
+	defer result.Free()
+
+	require.NoError(t, result.PreExtendAndReset(1))
+	err = NewAssignCast(args, result, proc, 1, nil)
+	var diagnostic *moerr.Error
+	require.ErrorAs(t, err, &diagnostic)
+	require.EqualValues(t, 1264, diagnostic.MySQLCode())
+	require.Equal(t, "22003", diagnostic.SqlState())
+	require.EqualError(t, err, "data out of range: data type int8, value '300'")
+
+	require.NoError(t, result.PreExtendAndReset(1))
+	require.NoError(t, NewAssignIgnoreCast(args, result, proc, 1, nil))
+	require.Equal(t, []int8{127}, vector.MustFixedColWithTypeCheck[int8](result.GetResultVector()))
+	total, records, budget, charge, _ := warnings.Take()
+	defer budget.Release(charge)
+	require.EqualValues(t, 1, total)
+	require.Len(t, records, 1)
+	require.EqualValues(t, 1264, records[0].Code)
+}

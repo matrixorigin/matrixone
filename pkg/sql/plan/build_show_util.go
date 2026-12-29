@@ -57,8 +57,15 @@ func ConstructCreateTableSQL(
 		parseCtx = ctx.GetContext()
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	columnCollations, _ := declaredColumnCollations(parseCtx, tableDef)
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, nil, false, false, true)
+	columnCollations, declared := declaredColumnCollations(parseCtx, tableDef)
+	var saved *enumDDLDefault
+	// An implicit server default rendered as explicit COLLATE would turn
+	// bytewise comparisons into PAD SPACE when rebinding schema SQL.
+	if tableDef.DefaultCharset == types.EnumCollationUTF8Bin && effectiveTextDefault(tableDef, declared) == "" &&
+		(len(tableDef.Checks) != 0 || slices.ContainsFunc(tableDef.Cols, func(c *ColDef) bool { return c.GetGeneratedCol() != nil })) {
+		saved = &declared
+	}
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, saved, false, false, true)
 }
 
 // ConstructCreateTableSQLForTruncate preserves the catalog's declarations
@@ -210,6 +217,7 @@ func constructCreateTableSQLWithAutoIncrement(
 	var tableDefaultClause, redundantCollation string
 	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
 		catalogCollation := types.EnumCollationName(tableDef.DefaultCharset)
+		databaseTextDefault := effectiveTextDefault(tableDef, enumDDLDefault{})
 		switch {
 		case savedTableDefault != nil && !showCreate:
 			// Preserve an absent declaration when the caller reconstructs a
@@ -222,6 +230,9 @@ func constructCreateTableSQLWithAutoIncrement(
 			}
 			tableDefaultClause = formatDeclaredTableDefault(declared)
 			redundantCollation = declared.collation
+		case databaseTextDefault != "":
+			tableDefaultClause = formatDeclaredTableDefault(enumDDLDefault{collation: databaseTextDefault})
+			redundantCollation = databaseTextDefault
 		case tableDef.EnumUnsupportedDefault != nil:
 			unsupported := tableDef.EnumUnsupportedDefault
 			tableDefaultClause = formatDeclaredTableDefault(enumDDLDefault{charset: unsupported.Charset, collation: unsupported.Collation})
@@ -911,7 +922,7 @@ func constructCreateTableSQLWithAutoIncrement(
 				partition.PartitionMethod_LinearHash,
 				partition.PartitionMethod_Key,
 				partition.PartitionMethod_LinearKey:
-				partitionBy += fmt.Sprintf(" partitions %d", len(meta.Partitions))
+				partitionBy += hashKeyPartitionClause(meta.Partitions)
 			default:
 				partitionBy += " ("
 				for i, p := range meta.Partitions {
@@ -1205,6 +1216,27 @@ func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string
 		return extractTopLevelCheckDefs(tableDef)
 	}
 	return checks
+}
+
+// SHOW CREATE, LIKE and ALTER COPY all replay this clause. A count alone
+// reconstructs p0, p1, ...; any other layout needs every name in order.
+func hashKeyPartitionClause(parts []partition.Partition) string {
+	count := fmt.Sprintf(" partitions %d", len(parts))
+	for i, p := range parts {
+		if p.Name == "" || p.Name == fmt.Sprintf("p%d", i) {
+			continue
+		}
+		defs := make([]string, len(parts))
+		for j, part := range parts {
+			name := part.Name
+			if name == "" {
+				name = fmt.Sprintf("p%d", j)
+			}
+			defs[j] = "partition " + sqlquote.Ident(name)
+		}
+		return count + " (" + strings.Join(defs, ", ") + ")"
+	}
+	return count
 }
 
 func joinQuotedIdentifiers(names []string) string {

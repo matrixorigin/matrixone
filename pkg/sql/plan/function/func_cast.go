@@ -945,7 +945,14 @@ func NewAssignCast(parameters []*vector.Vector, result vector.FunctionResultWrap
 	if isStrictSqlMode(proc) {
 		mode = castModeStrictStringWidth
 	}
-	return newCast(parameters, result, proc, length, selectList, mode, true)
+	err := newCast(parameters, result, proc, length, selectList, mode, true)
+	if err != nil {
+		target := parameters[1].GetType()
+		if target.Oid == types.T_int8 && target.Width == 1 && moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+			return moerr.WithMySQLDiagnostic(err, moerr.ER_WARN_DATA_OUT_OF_RANGE, "22003")
+		}
+	}
+	return err
 }
 
 func NewAssignIgnoreCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -6603,7 +6610,53 @@ func (d *integerCastDiagnostics) input(s string) (string, error) {
 	return prefix, nil
 }
 
+// A signed decimal with at most 18 digits always fits in int64.
+// Leave prefixes, truncation diagnostics and overflow to the full parser.
+func smallDecimalInt64(s string) (int64, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	negative := s[0] == '-'
+	if negative || s[0] == '+' {
+		s = s[1:]
+	}
+	if len(s) == 0 || len(s) > 18 {
+		return 0, false
+	}
+	var n int64
+	for i := 0; i < len(s); i++ {
+		d := s[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		n = n*10 + int64(d)
+	}
+	if negative {
+		n = -n
+	}
+	return n, true
+}
+
+// CanReuseSignedCast proves that repeating a successful BIGINT conversion
+// cannot emit diagnostics. Apply it only to a fully evaluated immutable input.
+func CanReuseSignedCast(input *vector.Vector) bool {
+	if !input.GetType().Oid.IsMySQLString() || input.GetIsBin() || input.HasNull() || input.IsConst() {
+		return false
+	}
+	for i := 0; i < input.Length(); i++ {
+		if _, ok := smallDecimalInt64(strings.TrimSpace(input.UnsafeGetStringAt(i))); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func parseSignedExplicitCastString(s string, bitSize int, diagnostics *integerCastDiagnostics) (int64, error) {
+	if bitSize == 64 {
+		if v, ok := smallDecimalInt64(s); ok {
+			return v, nil
+		}
+	}
 	parseInput, err := diagnostics.input(s)
 	if err != nil {
 		return 0, err
@@ -8582,7 +8635,7 @@ func overflowForNumericToNumeric[T1, T2 constraints.Integer | constraints.Float]
 		switch ri.(type) {
 		case *int8:
 			for i, x := range slice {
-				if !nsp.Contains(uint64(i)) && math.Round(float64(x)) > math.MaxInt8 {
+				if rounded := math.Round(float64(x)); !nsp.Contains(uint64(i)) && (rounded < math.MinInt8 || rounded > math.MaxInt8) {
 					return moerr.NewOutOfRangef(ctx, "int8", "value '%v'", x)
 				}
 			}
@@ -8634,7 +8687,7 @@ func overflowForNumericToNumeric[T1, T2 constraints.Integer | constraints.Float]
 		switch ri.(type) {
 		case *int8:
 			for i, x := range slice {
-				if !nsp.Contains(uint64(i)) && math.Round(x) > math.MaxInt8 {
+				if rounded := math.Round(x); !nsp.Contains(uint64(i)) && (rounded < math.MinInt8 || rounded > math.MaxInt8) {
 					return moerr.NewOutOfRangef(ctx, "int8", "value '%v'", x)
 				}
 			}

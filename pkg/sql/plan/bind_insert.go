@@ -157,8 +157,8 @@ func (builder *QueryBuilder) makeIndexPartExpr(
 	}
 
 	transform := prefixLengths[colName]
-	if transform == unicodeCIWeightPart {
-		return unicodeWeight(builder.GetContext(), expr)
+	if fn := weightFunction(transform); fn != "" {
+		return BindFuncExprImplByPlanExpr(builder.GetContext(), fn, []*Expr{expr})
 	}
 	length, binaryBytesV1 := decodeIndexPrefixTransform(transform)
 	if length <= 0 {
@@ -175,8 +175,8 @@ func (builder *QueryBuilder) makeIndexPartExprFromInputExpr(
 ) (*plan.Expr, error) {
 	expr := DeepCopyExpr(inputExpr)
 	transform := prefixLengths[colName]
-	if transform == unicodeCIWeightPart {
-		return unicodeWeight(builder.GetContext(), expr)
+	if fn := weightFunction(transform); fn != "" {
+		return BindFuncExprImplByPlanExpr(builder.GetContext(), fn, []*Expr{expr})
 	}
 	length, binaryBytesV1 := decodeIndexPrefixTransform(transform)
 	if length <= 0 {

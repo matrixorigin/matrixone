@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -645,6 +646,7 @@ func TestHistoricalTableInventoryReadsViewDefinitionWithoutShow(t *testing.T) {
 				parserSQLMode:            sqlMode,
 				securityType:             viewSecurityInvoker,
 				legacyRightJoinUsingStar: true,
+				legacyNaturalJoinStar:    true,
 				legacyIntegerCast:        true,
 				legacyEpoch:              true,
 			}, infos[1].viewCreationSettings())
@@ -758,6 +760,7 @@ type restoreViewDatabaseTestExec struct {
 	actual                   string
 	security                 string
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
 }
@@ -769,6 +772,7 @@ func (b *restoreViewDatabaseTestExec) ExecWithSQLMode(ctx context.Context, sql, 
 	b.actual = b.compiler.DefaultDatabase()
 	b.security = b.compiler.GetRestoreViewSecurityType()
 	b.legacyRightJoinUsingStar = b.compiler.GetRestoreViewLegacyRightJoinUsingStar()
+	b.legacyNaturalJoinStar = b.compiler.GetRestoreViewLegacyNaturalJoinStar()
 	b.legacyIntegerCast = b.compiler.GetRestoreViewLegacyIntegerCast()
 	b.legacyEpoch = b.compiler.GetRestoreViewLegacyEpoch()
 	return b.backgroundExecTest.ExecWithSQLMode(ctx, sql, sqlMode)
@@ -776,9 +780,9 @@ func (b *restoreViewDatabaseTestExec) ExecWithSQLMode(ctx context.Context, sql, 
 
 func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 	for _, tt := range []struct {
-		name, createSQL, defaultDatabase, securityType, wantDatabase, wantSecurityType string
-		rightJoinUsingStarOrder, integerCastDiagnostics, freshEpoch                    bool
-		wantLegacyRightJoinUsingStar                                                   bool
+		name, createSQL, defaultDatabase, securityType, wantDatabase, wantSecurityType    string
+		naturalJoinStarOrder, rightJoinUsingStarOrder, integerCastDiagnostics, freshEpoch bool
+		wantLegacyRightJoinUsingStar                                                      bool
 	}{
 		{
 			name:                         "qualified target with another historical default",
@@ -786,6 +790,7 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 			defaultDatabase:              "alias_r",
 			securityType:                 viewSecurityInvoker,
 			rightJoinUsingStarOrder:      true,
+			naturalJoinStarOrder:         true,
 			integerCastDiagnostics:       true,
 			freshEpoch:                   true,
 			wantDatabase:                 "alias_r",
@@ -816,6 +821,7 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 				DefaultDatabase:         tt.defaultDatabase,
 				SecurityType:            tt.securityType,
 				RightJoinUsingStarOrder: tt.rightJoinUsingStarOrder,
+				NaturalJoinStarOrder:    tt.naturalJoinStarOrder,
 				IntegerCastDiagnostics:  tt.integerCastDiagnostics,
 				FreshEpochSemantics:     tt.freshEpoch,
 			})
@@ -833,6 +839,7 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 			require.Equal(t, tt.wantDatabase, bh.actual)
 			require.Equal(t, tt.wantSecurityType, bh.security)
 			require.Equal(t, tt.wantLegacyRightJoinUsingStar, bh.legacyRightJoinUsingStar)
+			require.Equal(t, !tt.naturalJoinStarOrder, bh.legacyNaturalJoinStar)
 			require.Equal(t, !tt.integerCastDiagnostics, bh.legacyIntegerCast)
 			require.Equal(t, !tt.freshEpoch, bh.legacyEpoch)
 			require.False(t, bh.compiler.GetRestoreViewLegacyIntegerCast())
@@ -841,6 +848,7 @@ func TestViewRestoreUsesPersistedDefaultDatabase(t *testing.T) {
 			require.Equal(t, "target", bh.compiler.GetDatabase())
 			require.Empty(t, bh.compiler.GetRestoreViewSecurityType())
 			require.False(t, bh.compiler.GetRestoreViewLegacyRightJoinUsingStar())
+			require.False(t, bh.compiler.GetRestoreViewLegacyNaturalJoinStar())
 		})
 	}
 }
@@ -2423,6 +2431,8 @@ func TestQueryPublicationSnapshotRestoreUsesHistoricalSource(t *testing.T) {
 	for _, target := range []uint32{17, 29} {
 		background := &backgroundExecTest{}
 		background.init()
+		masterSQL := fmt.Sprintf(checkTableIsMasterFormat, quoteSQLStringLiteral(tbl.dbName), quoteSQLStringLiteral(tbl.tblName))
+		background.sql2result[masterSQL] = newMrsForRestoreStringRows([]string{"db_name", "table_name"}, nil)
 		bh := &queryPublicationSnapshotExecutor{backgroundExecTest: background, t: t, source: 17, target: target}
 		accountTables := map[string]*tableInfo{"app.parent": tbl}
 		err := restoreTablesWithFk(ctx, "", bh, "sp", []string{"app.parent"}, accountTables, 17, target, 42)
@@ -2432,6 +2442,52 @@ func TestQueryPublicationSnapshotRestoreUsesHistoricalSource(t *testing.T) {
 			require.Zero(t, bh.restoreCalls)
 		} else {
 			require.Equal(t, 1, bh.restoreCalls)
+		}
+	}
+}
+
+func TestValidateRestoreTableTargetMatrix(t *testing.T) {
+	// Distinct literal boundaries, catalog identities, and result shapes.
+	names := []struct{ name, literal string }{
+		{"plain", "'plain'"}, {"two words", "'two words'"},
+		{"dash-name", "'dash-name'"}, {"中", "'中'"},
+		{"a'b", "'a''b'"}, {"a`b", "'a`b'"},
+		{`a\b`, `'a\\b'`}, {`a\'b`, `'a\\''b'`},
+		{"UPPER", "'UPPER'"}, {"select", "'select'"},
+	}
+	for _, db := range names {
+		for _, table := range names {
+			for _, account := range []uint32{0, 1, 7, 10001} {
+				for _, rows := range []int{-1, 0, 1, 3} {
+					t.Run(fmt.Sprintf("%s/%s/account-%d/rows-%d", db.name, table.name, account, rows), func(t *testing.T) {
+						ctx := defines.AttachAccountId(context.Background(), 999)
+						sql := "select db_name, table_name from mo_catalog.mo_foreign_keys where refer_db_name = " + db.literal + " and refer_table_name = " + table.literal
+						bh := &backgroundExecTest{}
+						bh.init()
+						wantErr := errors.New("FK catalog read failed")
+						if rows < 0 {
+							bh.sql2err[sql] = wantErr
+						} else {
+							var values [][]interface{}
+							for i := 0; i < rows; i++ {
+								values = append(values, []interface{}{db.name, fmt.Sprintf("child%d", i)})
+							}
+							bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"db_name", "table_name"}, values)
+						}
+						err := validateRestoreTableTarget(ctx, "", bh, "snapshot", db.name, table.name, account)
+						switch {
+						case rows < 0:
+							require.ErrorIs(t, err, wantErr)
+						case rows == 0:
+							require.NoError(t, err)
+						default:
+							require.EqualError(t, err, fmt.Sprintf("not supported: can not restore table '%s.%s' referenced by some foreign key constraint", db.name, table.name))
+						}
+						require.Equal(t, []string{sql}, bh.executedSQLs)
+						require.Equal(t, []uint32{account}, bh.executionAccountIDs)
+					})
+				}
+			}
 		}
 	}
 }

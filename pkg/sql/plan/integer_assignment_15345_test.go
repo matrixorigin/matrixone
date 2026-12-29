@@ -158,3 +158,17 @@ func TestIntegerAssignment15345DistinctPredicateBoundary(t *testing.T) {
 	require.Equal(t, keep[:3], remaining)
 	require.Equal(t, []int32{1}, distinct.Children)
 }
+
+func TestIntegerAssignment15345TinyIntOnePlan(t *testing.T) {
+	target := Type{Id: int32(types.T_int8), Width: 1, Scale: -1}
+	source := makePlan2Int64ConstExprWithType(300)
+	strict, err := forceAssignmentCastExpr(t.Context(), source, target)
+	require.NoError(t, err)
+	require.Equal(t, "cast_assign", strict.GetF().GetFunc().GetObjName())
+
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	ignore, err := forceAssignmentCastExprWithProcess(t.Context(), source, target, true, proc)
+	require.NoError(t, err)
+	require.Equal(t, "cast_ignore", ignore.GetF().GetFunc().GetObjName())
+}
