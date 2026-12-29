@@ -1,0 +1,44 @@
+drop database if exists paired_exists;
+create database paired_exists;
+use paired_exists;
+create table f(k bigint, l int, v int, x int, y int, primary key(k,l));
+select a.k,a.v from f a where a.x>a.y and exists (select 1 from f b where b.k=a.k and b.v<>a.v) and not exists (select 1 from f b where b.k=a.k and b.v<>a.v and b.x>b.y) order by a.k,a.v;
+➤ k[-5,64,0]  ¦  v[4,32,0]  𝄀
+insert into f values (1,0,7,2,1),(1,1,7,3,1),(1,2,null,2,1),(1,3,-1,null,1),(2,0,1,2,1),(2,1,null,1,0),(3,0,7,3,1),(3,1,-1,3,1),(4,0,9,2,1),(4,1,8,0,null),(5,0,1,1,0);
+select a.k,a.v from f a where a.x>a.y and exists (select 1 from f b where b.k=a.k and b.v<>a.v) and not exists (select 1 from f b where b.k=a.k and b.v<>a.v and b.x>b.y) order by a.k,a.v;
+➤ k[-5,64,0]  ¦  v[4,32,0]  𝄀
+1  ¦  7  𝄀
+1  ¦  7  𝄀
+4  ¦  9
+create table d(k bigint);
+insert into d values (1),(1),(2),(4);
+select d.k,m.v from d left join (select a.k,a.v from f a where a.x>a.y and exists (select 1 from f b where b.k=a.k and b.v<>a.v) and not exists (select 1 from f b where b.k=a.k and b.v<>a.v and b.x>b.y)) m on d.k=m.k order by d.k,m.v;
+➤ k[-5,64,0]  ¦  v[4,32,0]  𝄀
+1  ¦  7  𝄀
+1  ¦  7  𝄀
+1  ¦  7  𝄀
+1  ¦  7  𝄀
+2  ¦  null  𝄀
+4  ¦  9
+prepare paired from 'select a.k,a.v from f a where a.x>a.y and exists (select 1 from f b where b.k=a.k and b.v<>a.v) and not exists (select 1 from f b where b.k=a.k and b.v<>a.v and b.x>b.y) order by a.k,a.v';
+execute paired;
+➤ k[-5,64,0]  ¦  v[4,32,0]  𝄀
+1  ¦  7  𝄀
+1  ¦  7  𝄀
+4  ¦  9
+begin;
+insert into f values (1,4,8,2,1);
+execute paired;
+➤ k[-5,64,0]  ¦  v[4,32,0]  𝄀
+4  ¦  9
+delete from f where k=4 and l=1;
+select a.k,a.v from f a where a.x>a.y and exists (select 1 from f b where b.k=a.k and b.v<>a.v) and not exists (select 1 from f b where b.k=a.k and b.v<>a.v and b.x>b.y) order by a.k,a.v;
+➤ k[-5,64,0]  ¦  v[4,32,0]  𝄀
+rollback;
+execute paired;
+➤ k[-5,64,0]  ¦  v[4,32,0]  𝄀
+1  ¦  7  𝄀
+1  ¦  7  𝄀
+4  ¦  9
+deallocate prepare paired;
+drop database paired_exists;
