@@ -15,9 +15,11 @@
 package tables
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
+	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -29,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"go.uber.org/zap"
 )
 
@@ -291,7 +294,22 @@ func RangeScanInMemoryByObject(
 // ScanSysTable visits snapshot-visible rows one block at a time. The callback
 // must copy anything it retains; the batch is released before the next block.
 func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
-	if entry.ID > 3 {
+	return ScanSysTableByKey(ctx, entry, readTxn, "", nil, visit)
+}
+
+// ScanSysTableByKey is ScanSysTable for the rows with the given key in a column.
+// For a column of strings the key is a prefix. It reads that column only, in the
+// blocks that can have the key by their zone maps, and the other columns of the
+// blocks that have it.
+func ScanSysTableByKey(
+	ctx context.Context,
+	entry *catalog.TableEntry,
+	readTxn txnif.AsyncTxn,
+	column string,
+	key []byte,
+	visit func(*batch.BatchWithDeletes, int) error,
+) error {
+	if entry.ID > pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID {
 		panic(fmt.Sprintf("unsupported sys table id %v", entry))
 	}
 	schema := entry.GetLastestSchema(false)
@@ -304,13 +322,39 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 		}
 		colIdxes = append(colIdxes, col.Idx)
 	}
+	keyIdx := -1
+	if len(key) > 0 {
+		if keyIdx = schema.GetColIdx(column); keyIdx < 0 {
+			return moerr.NewInternalErrorf(ctx, "system table %d has no column %s", entry.ID, column)
+		}
+	}
 	for it.Next() {
 		obj := it.Item()
+		var mayMatch func(block int) bool
+		if keyIdx >= 0 {
+			var err error
+			if mayMatch, err = blocksByKey(ctx, obj, schema.ColDefs[keyIdx], key); err != nil {
+				return err
+			}
+		}
 		for blkOffset := range obj.BlockCnt() {
 			if err := ctx.Err(); err != nil {
 				return context.Cause(ctx)
 			}
 			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
+			if keyIdx >= 0 {
+				if !mayMatch(blkOffset) {
+					continue
+				}
+				// Read the other columns only if the key is there.
+				found, err := blockHasKey(ctx, entry, readTxn, schema, keyIdx, &blkid, key)
+				if err != nil {
+					return err
+				}
+				if !found {
+					continue
+				}
+			}
 			var bat *batch.BatchWithDeletes
 			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.CheckpointAllocator)
 			if err != nil {
@@ -330,7 +374,7 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 							return context.Cause(ctx)
 						}
 					}
-					if bat.IsDeleted(row) {
+					if bat.IsDeleted(row) || keyIdx >= 0 && !bytes.HasPrefix(bat.Vecs[keyIdx].GetRawBytesAt(row), key) {
 						continue
 					}
 					if err := visit(bat, row); err != nil {
@@ -345,6 +389,110 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 		}
 	}
 	return context.Cause(ctx)
+}
+
+// ScanSysTableColumn visits the values of one column in all visible rows, one
+// block at a time. The callback must copy anything it retains.
+func ScanSysTableColumn(
+	ctx context.Context,
+	entry *catalog.TableEntry,
+	readTxn txnif.AsyncTxn,
+	column string,
+	visit func(values *vector.Vector, row int) error,
+) error {
+	schema := entry.GetLastestSchema(false)
+	idx := schema.GetColIdx(column)
+	if idx < 0 {
+		return moerr.NewInternalErrorf(ctx, "system table %d has no column %s", entry.ID, column)
+	}
+	scanBlock := func(id *objectio.Blockid) error {
+		var bat *batch.BatchWithDeletes
+		defer func() {
+			if bat != nil {
+				bat.Close()
+			}
+		}()
+		if err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, []int{idx}, id, engine.CheckpointAllocator); err != nil || bat == nil {
+			return err
+		}
+		for row := range bat.Length() {
+			if bat.IsDeleted(row) {
+				continue
+			}
+			if err := visit(bat.Vecs[0], row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	it := entry.MakeDataVisibleObjectIt(readTxn)
+	defer it.Release()
+	for it.Next() {
+		obj := it.Item()
+		for block := range obj.BlockCnt() {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			id := objectio.NewBlockidWithObjectID(obj.ID(), uint16(block))
+			if err := scanBlock(&id); err != nil {
+				return err
+			}
+		}
+	}
+	return context.Cause(ctx)
+}
+
+// blocksByKey tells which blocks of an object can have the key in a column.
+func blocksByKey(ctx context.Context, obj *catalog.ObjectEntry, col *catalog.ColDef, key []byte) (func(block int) bool, error) {
+	mayHave := func(zm index.ZM) bool {
+		if !zm.IsInited() {
+			return true
+		}
+		if col.Type.IsVarlen() {
+			return zm.PrefixEq(key)
+		}
+		return zm.ContainsKey(key)
+	}
+	if !obj.HasCommittedPersistedData() {
+		return func(int) bool { return true }, nil
+	}
+	if col.IsSortKey() && !mayHave(obj.SortKeyZoneMap()) {
+		return func(int) bool { return false }, nil
+	}
+	location := obj.ObjectLocation()
+	meta, err := objectio.FastLoadObjectMeta(ctx, &location, false, obj.GetObjectData().GetFs())
+	if err != nil {
+		return nil, err
+	}
+	data := meta.MustDataMeta()
+	return func(block int) bool {
+		return mayHave(data.GetBlockMeta(uint32(block)).MustGetColumn(col.SeqNum).ZoneMap())
+	}, nil
+}
+
+func blockHasKey(
+	ctx context.Context,
+	entry *catalog.TableEntry,
+	readTxn txnif.AsyncTxn,
+	schema *catalog.Schema,
+	keyIdx int,
+	blkID *objectio.Blockid,
+	key []byte,
+) (bool, error) {
+	var bat *batch.BatchWithDeletes
+	if err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, []int{keyIdx}, blkID, engine.CheckpointAllocator); err != nil {
+		return false, err
+	}
+	if bat == nil {
+		return false, nil
+	}
+	defer bat.Close()
+	for row := range bat.Length() {
+		if !bat.IsDeleted(row) && bytes.HasPrefix(bat.Vecs[0].GetRawBytesAt(row), key) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn) *batch.BatchWithDeletes {

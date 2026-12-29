@@ -176,6 +176,7 @@ func (c *Compile) compileHiveCatalogBatches(node *plan.Node, param *tree.ExternP
 	}
 	result := c.newMergeScope(branches)
 	result.LazyPreScopes = true
+	result.hiveCatalogWaves = true
 	result.RootOp.(*merge.Merge).WithPartial(0, 1)
 	sequence := constructUnionAll(node).WithSequentialBranches(len(branches))
 	sequence.SetAnalyzeControl(c.anal.curNodeIdx, false)
