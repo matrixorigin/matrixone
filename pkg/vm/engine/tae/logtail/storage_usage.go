@@ -16,7 +16,6 @@ package logtail
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"math"
 	"math/rand"
@@ -779,108 +778,98 @@ func Objects2Usages(objs []*catalog.ObjectEntry, isGlobal bool) (usages []UsageD
 	return
 }
 
-func FillUsageBatOfCompacted(
-	ctx context.Context,
-	usage *TNUsageMemo,
-	data *batch.Batch,
-	meta *SnapshotMeta,
-	snapshots *SnapshotInfo,
-	pitrs *PitrInfo,
-	_ int,
-) {
+// CompactedUsage accumulates snapshot sizes across all batches of a single
+// compacted checkpoint. Only Apply touches the shared usage cache.
+type CompactedUsage struct {
+	rows      int
+	meta      *SnapshotMeta
+	snapshots map[uint64][]types.TS
+	pitrs     map[uint64]*types.TS
+	seen      map[string]struct{}
+	sizes     map[[3]uint64]uint64
+	elapsed   time.Duration
+}
+
+func NewCompactedUsage(meta *SnapshotMeta, snapshots *SnapshotInfo, pitrs *PitrInfo) *CompactedUsage {
 	start := time.Now()
-	var memoryUsed float64
-	usage.EnterProcessing()
-	defer func() {
-		v2.TaskStorageUsageCacheMemUsedGauge.Set(memoryUsed)
-		v2.TaskCompactedCollectUsageDurationHistogram.Observe(time.Since(start).Seconds())
-		usage.LeaveProcessing()
-	}()
-	usageData := make(map[[3]uint64]UsageData)
-	tableSnapshots, tablePitrs := meta.AccountToTableSnapshots(
-		snapshots,
-		pitrs,
-	)
-	objectsName := make(map[string]struct{})
-	scan := func(bat *batch.Batch) {
-		insDeleteTSVec := vector.MustFixedColWithTypeCheck[types.TS](
-			bat.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx])
-		insCreateTSVec := vector.MustFixedColWithTypeCheck[types.TS](
-			bat.Vecs[ckputil.TableObjectsAttr_CreateTS_Idx])
-		dbid := vector.MustFixedColNoTypeCheck[uint64](
-			bat.Vecs[ckputil.TableObjectsAttr_DB_Idx])
-		tableID := vector.MustFixedColNoTypeCheck[uint64](
-			bat.Vecs[ckputil.TableObjectsAttr_Table_Idx])
-		for i := 0; i < bat.RowCount(); i++ {
-			if insDeleteTSVec[i].IsEmpty() {
-				dropTs, ok := meta.GetTableDropAt(tableID[i])
-				if !ok || dropTs.IsEmpty() {
-					continue
-				}
-			}
-			id, ok := meta.GetAccountId(tableID[i])
-			if !ok {
-				continue
-			}
-			accountId := uint64(id)
-			if len(tableSnapshots[tableID[i]]) == 0 &&
-				(tablePitrs[tableID[i]] == nil ||
-					tablePitrs[tableID[i]].IsEmpty()) {
-				continue
-			}
-
-			buf := bat.Vecs[ckputil.TableObjectsAttr_ID_Idx].GetRawBytesAt(i)
-			stats := (objectio.ObjectStats)(buf)
-			if !ObjectIsSnapshotRefers(
-				&stats,
-				tablePitrs[tableID[i]],
-				&insCreateTSVec[i],
-				&insDeleteTSVec[i],
-				tableSnapshots[tableID[i]]) {
-				continue
-			}
-			// skip the same object
-			if _, ok = objectsName[stats.ObjectName().String()]; ok {
-				continue
-			}
-			key := [3]uint64{accountId, dbid[i], tableID[i]}
-			snapSize := usageData[key].SnapshotSize
-			snapSize += uint64(stats.Size())
-			usageData[key] = UsageData{
-				AccId:        accountId,
-				DbId:         dbid[i],
-				TblId:        tableID[i],
-				SnapshotSize: snapSize,
-			}
-
-			objectsName[stats.ObjectName().String()] = struct{}{}
-		}
+	tableSnapshots, tablePitrs := meta.AccountToTableSnapshots(snapshots, pitrs)
+	return &CompactedUsage{
+		meta:      meta,
+		snapshots: tableSnapshots,
+		pitrs:     tablePitrs,
+		seen:      make(map[string]struct{}),
+		sizes:     make(map[[3]uint64]uint64),
+		elapsed:   time.Since(start),
 	}
-	scan(data)
+}
+
+func (c *CompactedUsage) Rows() int { return c.rows }
+
+func (c *CompactedUsage) Collect(bat *batch.Batch) {
+	c.rows += bat.RowCount()
+	start := time.Now()
+	deletes := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx])
+	creates := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[ckputil.TableObjectsAttr_CreateTS_Idx])
+	dbs := vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[ckputil.TableObjectsAttr_DB_Idx])
+	tables := vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[ckputil.TableObjectsAttr_Table_Idx])
+	objects := bat.Vecs[ckputil.TableObjectsAttr_ID_Idx]
+	for i, tid := range tables {
+		pitr, snapshots := c.pitrs[tid], c.snapshots[tid]
+		if len(snapshots) == 0 && (pitr == nil || pitr.IsEmpty()) {
+			continue
+		}
+		if deletes[i].IsEmpty() {
+			drop, ok := c.meta.GetTableDropAt(tid)
+			if !ok || drop.IsEmpty() {
+				continue
+			}
+		}
+		id, ok := c.meta.GetAccountId(tid)
+		if !ok {
+			continue
+		}
+		stats := objectio.ObjectStats(objects.GetRawBytesAt(i))
+		if !ObjectIsSnapshotRefers(&stats, pitr, &creates[i], &deletes[i], snapshots) {
+			continue
+		}
+		name := stats.ObjectName().String()
+		if _, ok := c.seen[name]; ok {
+			continue
+		}
+		c.seen[name] = struct{}{}
+		c.sizes[[3]uint64{uint64(id), dbs[i], tid}] += uint64(stats.Size())
+	}
+	c.elapsed += time.Since(start)
+}
+
+// Apply consumes the accumulated sizes once the full checkpoint is available.
+func (c *CompactedUsage) Apply(usage *TNUsageMemo) {
+	start := time.Now()
+	usage.EnterProcessing()
+	defer usage.LeaveProcessing()
 	iter := usage.cache.data.Iter()
-	update := make(map[[3]uint64]UsageData)
+	var updates []UsageData
 	for iter.Next() {
 		val := iter.Item()
 		key := [3]uint64{val.AccId, val.DbId, val.TblId}
-		ud, ok := usageData[key]
+		size, ok := c.sizes[key]
 		if val.SnapshotSize == 0 && !ok {
 			continue
 		}
-		val.SnapshotSize = ud.SnapshotSize
-		update[key] = val
-		delete(usageData, key)
+		val.SnapshotSize = size
+		updates = append(updates, val)
+		delete(c.sizes, key)
 	}
 	iter.Release()
-
-	for _, v := range update {
-		usage.cache.SetOrReplace(v)
+	for _, val := range updates {
+		usage.cache.SetOrReplace(val)
 	}
-
-	// table has been dropped
-	for _, v := range usageData {
-		usage.cache.SetOrReplace(v)
+	// Dropped tables may only exist in the compacted checkpoint.
+	for key, size := range c.sizes {
+		usage.cache.SetOrReplace(UsageData{AccId: key[0], DbId: key[1], TblId: key[2], SnapshotSize: size})
 	}
-	memoryUsed = usage.MemoryUsed()
+	v2.TaskStorageUsageCacheMemUsedGauge.Set(usage.MemoryUsed())
+	v2.TaskCompactedCollectUsageDurationHistogram.Observe((c.elapsed + time.Since(start)).Seconds())
 }
 
 func PairAccountVsDB(c *catalog.Catalog) map[uint64]uint64 {

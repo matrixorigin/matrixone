@@ -1,0 +1,123 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gc
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/stretchr/testify/require"
+)
+
+type mergeMetaRecorder struct {
+	checkpoint.Runner
+	published int
+}
+
+func (r *mergeMetaRecorder) AddCheckpointMetaFile(string) { r.published++ }
+
+func TestMergeCheckpointStreamsRetainedRows(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("merge", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	data := ckputil.NewObjectListBatch()
+	defer data.Clean(mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	filter := bloomfilter.New(1024, 0.001)
+	defer filter.Free()
+
+	// Force two physical runs with three rows, independent of the block size.
+	start, end := types.BuildTS(1, 0), types.BuildTS(2, 0)
+	add := func(tid uint64, nullAccount bool) {
+		t.Helper()
+		id := objectio.ObjectId{byte(tid)}
+		stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+		packer.Reset()
+		ckputil.EncodeCluser(packer, tid, ckputil.ObjectType_Data, &id, false)
+		v := data.Vecs
+		require.NoError(t, vector.AppendFixed(v[ckputil.TableObjectsAttr_Accout_Idx], uint32(1), nullAccount, mp))
+		require.NoError(t, vector.AppendFixed(v[ckputil.TableObjectsAttr_DB_Idx], uint64(2), false, mp))
+		require.NoError(t, vector.AppendFixed(v[ckputil.TableObjectsAttr_Table_Idx], tid, false, mp))
+		require.NoError(t, vector.AppendFixed(v[ckputil.TableObjectsAttr_ObjectType_Idx], ckputil.ObjectType_Data, false, mp))
+		require.NoError(t, vector.AppendBytes(v[ckputil.TableObjectsAttr_ID_Idx], stats[:], false, mp))
+		require.NoError(t, vector.AppendFixed(v[ckputil.TableObjectsAttr_CreateTS_Idx], start, false, mp))
+		require.NoError(t, vector.AppendFixed(v[ckputil.TableObjectsAttr_DeleteTS_Idx], types.TS{}, false, mp))
+		require.NoError(t, vector.AppendBytes(v[ckputil.TableObjectsAttr_Cluster_Idx], packer.Bytes(), false, mp))
+		data.SetRowCount(data.RowCount() + 1)
+	}
+	sink := ckputil.NewDataSinker(mp, fs, ioutil.WithMemorySizeThreshold(1))
+	defer sink.Close()
+	add(42, true)
+	filter.Add(data.Vecs[ckputil.TableObjectsAttr_ID_Idx])
+	add(41, false) // Sorts before the retained row.
+	require.NoError(t, sink.Write(ctx, data))
+	data.CleanOnlyData()
+	add(43, true)
+	filter.Add(data.Vecs[ckputil.TableObjectsAttr_ID_Idx])
+	require.NoError(t, sink.Write(ctx, data))
+	loc, _, err := logtail.NewCheckpointDataWithSinker(sink, mp).Sync(ctx, fs)
+	require.NoError(t, err)
+	entry := createMockCheckpointEntry(1, 2)
+	entry.SetLocation(loc, loc)
+	runner := new(mergeMetaRecorder)
+
+	cancelCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stop := errors.New("stop after first retained batch")
+	visits := 0
+	_, _, out, err := MergeCheckpoint(cancelCtx, "stop", "", []*checkpoint.CheckpointEntry{entry},
+		&filter, &end, runner, mp, fs, func(b *batch.Batch) {
+			visits++
+			require.Equal(t, 1, b.RowCount())
+			cancel(stop)
+		})
+	require.ErrorIs(t, err, stop)
+	require.Nil(t, out)
+	require.Equal(t, 1, visits)
+	require.Zero(t, runner.published)
+
+	var batches []int
+	_, _, out, err = MergeCheckpoint(ctx, "retry", "", []*checkpoint.CheckpointEntry{entry},
+		&filter, &end, runner, mp, fs, func(b *batch.Batch) { batches = append(batches, b.RowCount()) })
+	require.NoError(t, err)
+	require.Equal(t, []int{1, 1}, batches)
+	require.Equal(t, 1, runner.published)
+	reader, err := logtail.GetCheckpointReader(ctx, "", fs, out.GetLocation(), out.GetVersion())
+	require.NoError(t, err)
+	var tables []uint64
+	err = reader.ForEachBatch(ctx, func(b *batch.Batch) error {
+		require.Equal(t, b.RowCount(), b.Vecs[ckputil.TableObjectsAttr_Accout_Idx].GetNulls().Count())
+		tables = append(tables, vector.MustFixedColWithTypeCheck[uint64](b.Vecs[ckputil.TableObjectsAttr_Table_Idx])...)
+		return nil
+	})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []uint64{42, 43}, tables)
+}

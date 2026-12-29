@@ -507,8 +507,11 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			err = moerr.NewInternalErrorNoCtxf("GC-REPLAY-GET-CHECKPOINT-DATA-ERROR %s", sarg)
 			return err
 		}
-		var ckpBatch *batch.Batch
-		if ckpBatch, err = ckpReader.GetCheckpointData(ctx); err != nil {
+		usage := logtail.NewCompactedUsage(c.mutation.snapshotMeta, snapshots, pitrs)
+		if err = ckpReader.ForEachBatch(ctx, func(bat *batch.Batch) error {
+			usage.Collect(bat)
+			return nil
+		}); err != nil {
 			logutil.Error(
 				"GC-REPLAY-GET-CHECKPOINT-DATA_ERROR",
 				zap.String("task", c.TaskNameLocked()),
@@ -518,21 +521,13 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			)
 			return
 		}
-		defer ckpBatch.Clean(common.CheckpointAllocator)
-		logtail.FillUsageBatOfCompacted(
-			ctx,
-			c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo),
-			ckpBatch,
-			c.mutation.snapshotMeta,
-			snapshots,
-			pitrs,
-			0)
+		usage.Apply(c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo))
 		logutil.Info(
 			"GC-REPLAY-COLLECT-SNAPSHOT-SIZE",
 			zap.String("task", c.TaskNameLocked()),
 			zap.Duration("duration", time.Since(start)),
 			zap.String("checkpoint", compacted.String()),
-			zap.Int("count", ckpBatch.RowCount()),
+			zap.Int("count", usage.Rows()),
 		)
 	}
 	return
@@ -855,7 +850,6 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	memoryBuffer *containers.OneSchemaBatchBuffer,
 	snapshots *logtail.SnapshotInfo,
 	pitrs *logtail.PitrInfo,
-	gcFileCount int,
 ) (err error) {
 	mergeStart := time.Now()
 	defer func() {
@@ -888,13 +882,9 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		ckpMaxEnd         types.TS
 		toMergeCheckpoint []*checkpoint.CheckpointEntry
 		extraErrMsg       string
-		newCkpData        *batch.Batch
 	)
 
 	defer func() {
-		if newCkpData != nil {
-			newCkpData.Clean(common.CheckpointAllocator)
-		}
 		logger := logutil.Info
 		if err != nil {
 			logger = logutil.Error
@@ -964,7 +954,8 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		return err
 	}
 
-	if deleteFiles, tmpNewFiles, newCkp, newCkpData, err = MergeCheckpoint(
+	usage := logtail.NewCompactedUsage(c.mutation.snapshotMeta, snapshots, pitrs)
+	if deleteFiles, tmpNewFiles, newCkp, err = MergeCheckpoint(
 		ctx,
 		c.TaskNameLocked(),
 		c.sid,
@@ -974,6 +965,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		c.checkpointCli,
 		c.mp,
 		c.fs,
+		usage.Collect,
 	); err != nil {
 		extraErrMsg = "MergeCheckpoint failed"
 		return err
@@ -982,24 +974,12 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	// Record checkpoint merge metrics
 	v2.GCCheckpointMergedCounter.Add(float64(len(toMergeCheckpoint)))
 
-	logtail.FillUsageBatOfCompacted(
-		ctx,
-		c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo),
-		newCkpData,
-		c.mutation.snapshotMeta,
-		snapshots,
-		pitrs,
-		gcFileCount)
 	if newCkp == nil {
 		logutil.Warn("GC-PANIC-NEW-CHECKPOINT-EMPTY",
 			zap.String("task", c.TaskNameLocked()))
 		return
 	}
 
-	// Record checkpoint row count metrics
-	if newCkpData != nil {
-		v2.GCCheckpointRowsMergedCounter.Add(float64(newCkpData.RowCount()))
-	}
 	newFiles := tmpNewFiles
 	for _, stats := range c.GetScannedWindowLocked().files {
 		newFiles = append(newFiles, stats.ObjectName().String())
@@ -1021,6 +1001,8 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 
 	// SJW TODO: need to handle not updated scenario
 	c.checkpointCli.UpdateCompacted(newCkp)
+	usage.Apply(c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo))
+	v2.GCCheckpointRowsMergedCounter.Add(float64(usage.Rows()))
 
 	// update checkpoint gc water mark
 	newWaterMark := newCkp.GetEnd()
@@ -1288,7 +1270,7 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 		waterMark = scanMark
 	}
 	err = c.mergeCheckpointFilesLocked(
-		ctx, &waterMark, memoryBuffer, snapshots, pitrs, len(filesToGC),
+		ctx, &waterMark, memoryBuffer, snapshots, pitrs,
 	)
 	if err != nil {
 		extraErrMsg = fmt.Sprintf("mergeCheckpointFilesLocked %v failed", waterMark.ToString())
