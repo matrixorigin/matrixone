@@ -1200,6 +1200,23 @@ func TestBlockFilterConstantSetIgnoresSerializedProvenance(t *testing.T) {
 		"execution provenance must not change block-filter value-set semantics")
 }
 
+func TestConstLiteralKeyVectorSignedZero(t *testing.T) {
+	negZero := float32(math.Copysign(0, -1))
+	key := func(x float32) string {
+		data := types.ArrayToBytes([]float32{1, x})
+		expr := foldedVecExpr(types.T_array_float32, data)
+		k, ok := constLiteralKey(expr)
+		require.True(t, ok)
+		require.Equal(t, string(data), expr.GetLit().GetVecVal())
+		return k
+	}
+	require.Equal(t, key(0), key(negZero))
+	require.NotEqual(t, key(0), key(math.SmallestNonzeroFloat32))
+	// A cast's source spelling cannot prove vector equality or inequality.
+	_, ok := constLiteralKey(castTextVecExpr(types.T_array_float32, "[1,-0]"))
+	require.False(t, ok)
+}
+
 func TestConstLiteralKeyIgnoresSerializedProvenance(t *testing.T) {
 	typ := planpb.Type{Id: int32(types.T_varchar), Width: 16}
 	makeLiteral := func(isSerialized, isBin bool) *planpb.Expr {

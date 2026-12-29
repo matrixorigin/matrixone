@@ -18,6 +18,7 @@ import (
 	"bytes"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -44,6 +45,7 @@ type opOperatorStrIn struct {
 	padSpace bool
 	typ      types.Type
 	mp       map[string]bool
+	scratch  []byte
 }
 
 func newOpOperatorFixedIn[T TGenericOfIn]() *opOperatorFixedIn[T] {
@@ -138,6 +140,12 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 }
 
 func (op *opOperatorStrIn) keyBytes(value []byte) []byte {
+	// Vector equality compares elements, so +0 and -0 must share a key on
+	// both sides of IN (including IN produced by an OR rewrite).
+	if op.typ.Oid.IsArray() {
+		op.scratch = keycodec.AppendCanonicalValue(op.scratch[:0], op.typ, value)
+		return op.scratch
+	}
 	if op.padSpace {
 		value = bytes.TrimRight(value, " ")
 	}

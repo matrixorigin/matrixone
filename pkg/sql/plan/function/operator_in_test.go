@@ -15,6 +15,7 @@
 package function
 
 import (
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -22,6 +23,42 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOperatorVectorInSignedZero(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	negZero := math.Copysign(0, -1)
+	for _, tc := range []struct {
+		oid                       types.T
+		positive, negative, other []byte
+	}{
+		{
+			types.T_array_float32,
+			types.ArrayToBytes([]float32{1, 0}),
+			types.ArrayToBytes([]float32{1, float32(negZero)}),
+			types.ArrayToBytes([]float32{1, 2}),
+		},
+		{
+			types.T_array_float64,
+			types.ArrayToBytes([]float64{0, 1}),
+			types.ArrayToBytes([]float64{negZero, 1}),
+			types.ArrayToBytes([]float64{2, 1}),
+		},
+	} {
+		t.Run(tc.oid.String(), func(t *testing.T) {
+			typ := types.New(tc.oid, 2, 0)
+			tuple := vector.NewVec(typ, proc.Mp())
+			defer tuple.Free(proc.Mp())
+			require.NoError(t, vector.AppendBytes(tuple, tc.negative, false, proc.Mp()))
+			op := newOpOperatorStrIn()
+			op.init(nil, tuple)
+			require.True(t, op.containsKey(tc.positive))
+			require.False(t, op.containsKey(tc.other))
+			require.True(t, op.containsKey(tc.negative))
+			require.Equal(t, tc.negative, tuple.GetBytesAt(0))
+			require.NotEqual(t, tc.positive, tc.negative)
+		})
+	}
+}
 
 func TestOperatorStrInRetainsOwnedKeys(t *testing.T) {
 	proc := testutil.NewProcess(t)

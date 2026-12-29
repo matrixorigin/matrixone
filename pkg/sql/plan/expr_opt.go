@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -2570,6 +2571,18 @@ func constLiteralKey(expr *plan.Expr) (string, bool) {
 		// equality used to intersect filter domains.
 		literalCopy := *lit
 		literalCopy.DecimalLiteralRequiresV82 = false
+		lit = &literalCopy
+	}
+	if types.T(typ.Id).IsArray() {
+		// Only a materialized vector has element bytes in the comparison
+		// type. A cast can still parse text or convert between element types.
+		value, ok := lit.Value.(*plan.Literal_VecVal)
+		if !ok || expr.GetLit() == nil {
+			return "", false
+		}
+		key := keycodec.AppendCanonicalValue(nil, makeTypeByPlan2Type(typ), []byte(value.VecVal))
+		literalCopy := *lit
+		literalCopy.Value = &plan.Literal_VecVal{VecVal: string(key)}
 		lit = &literalCopy
 	}
 	if canonical, ok := sqlEqualFloatingLiteral(lit); ok {
