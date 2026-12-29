@@ -62,15 +62,15 @@ func TestBackupPITRHistory(t *testing.T) {
 	for _, tid := range []uint64{31, 32, 33, 34, 35} {
 		require.Equal(t, floor, p.lowerBound(2, 12, tid))
 	}
-	extra := make(map[objectio.ObjectId]objectio.Location)
-	add := func(db, tid uint64, drops ...types.TS) objectio.ObjectId {
+	extra := make(map[historyObject]objectio.Location)
+	add := func(db, tid uint64, drops ...types.TS) historyObject {
 		oid := objectio.NewObjectid()
 		stats := objectio.NewObjectStatsWithObjectID(&oid, false, false, false)
 		require.NoError(t, objectio.SetObjectStatsExtent(stats, objectio.NewExtent(0, 0, 10, 10)))
 		for _, drop := range drops {
-			p.selectHistory(extra, 2, db, tid, *stats, drop)
+			p.selectHistory(extra, 2, db, tid, 0, *stats, types.TS{}, drop)
 		}
-		return oid
+		return historyObject{id: oid, table: tid}
 	}
 	historical := add(12, 31, types.TS{})
 	catalog := add(1, 21, floor.Next())
@@ -80,9 +80,9 @@ func TestBackupPITRHistory(t *testing.T) {
 	require.Nil(t, extra[add(12, 31, types.TS{}, floor)])
 	require.Nil(t, extra[add(12, 31, floor, types.TS{})])
 	require.Nil(t, extra[add(1, 21, floor.Prev())])
-	for _, oid := range []objectio.ObjectId{historical, catalog, related} {
+	for _, oid := range []historyObject{historical, catalog, related} {
 		require.NotNil(t, extra[oid])
-		require.Equal(t, oid, *extra[oid].Name().ObjectId())
+		require.Equal(t, oid.id, *extra[oid].Name().ObjectId())
 	}
 }
 
@@ -128,4 +128,45 @@ func TestBackupPITRCheckpoint(t *testing.T) {
 	require.NotContains(t, files, expired)
 	require.NoError(t, fs.Delete(ctx, loc.Name().String()))
 	require.Error(t, p.AddFiles(ctx, "test", fs, map[string]*objectio.BackupObject{}))
+}
+
+func TestBackupAccountSnapshotHistory(t *testing.T) {
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	p := NewBackupPITR(ts(100), 0)
+	p.SetAccountSnapshots(map[uint32][]types.TS{7: {ts(40), ts(20)}})
+	require.Equal(t, ts(20), p.HistoryStart())
+	oid := objectio.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&oid, false, false, false)
+	require.NoError(t, objectio.SetObjectStatsExtent(stats, objectio.NewExtent(0, 0, 10, 10)))
+	for _, tc := range []struct {
+		name        string
+		account     uint32
+		db          uint64
+		born, until int64
+		keep        bool
+	}{
+		{"visible at creation", 7, 10, 20, 21, true},
+		{"gone at snapshot", 7, 10, 10, 20, false},
+		{"between points", 7, 10, 21, 40, false},
+		{"next point", 7, 10, 21, 41, true},
+		{"after last", 7, 10, 42, 60, false},
+		{"other account", 8, 10, 1, 51, false},
+		{"catalog", 0, 1, 1, 25, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, drops := range [][]types.TS{{{}, ts(tc.until)}, {ts(tc.until), {}}} {
+				extra := make(map[historyObject]objectio.Location)
+				for _, drop := range drops {
+					p.selectHistory(extra, tc.account, tc.db, 99, 0, *stats, ts(tc.born), drop)
+				}
+				require.Equal(t, tc.keep, extra[historyObject{id: oid, table: 99, created: ts(tc.born)}] != nil)
+			}
+		})
+	}
+	// Two owners of one physical file must be evaluated independently.
+	extra := make(map[historyObject]objectio.Location)
+	p.selectHistory(extra, 7, 10, 91, 0, *stats, ts(2), ts(30))
+	p.selectHistory(extra, 7, 10, 92, 0, *stats, ts(2), ts(10))
+	require.NotNil(t, extra[historyObject{id: oid, table: 91, created: ts(2)}])
+	require.Nil(t, extra[historyObject{id: oid, table: 92, created: ts(2)}])
 }

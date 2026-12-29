@@ -711,6 +711,10 @@ func TestExecBackupKeepsSnapshotRetainedObjectFromCompactedCheckpoint(t *testing
 	var calls []string
 	rt.SetGlobalVariables(runtime.InternalSQLExecutor, executor.NewMemExecutor(func(sql string) (executor.Result, error) {
 		switch {
+		case strings.Contains(sql, "from mo_catalog.mo_snapshots"):
+			require.Contains(t, sql, "mo_catalog.mo_snapshots {MO_TS = '20-1'}")
+			calls = append(calls, "snapshots")
+			return executor.Result{}, nil
 		case strings.HasPrefix(sql, "select pitr_length,"):
 			require.Contains(t, sql, "mo_catalog.mo_pitr {MO_TS = '20-1'}")
 			calls = append(calls, "pitr")
@@ -734,7 +738,7 @@ func TestExecBackupKeepsSnapshotRetainedObjectFromCompactedCheckpoint(t *testing
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrGCIsRunning), "%v", err)
 	require.Equal(t, []string{"register", "remove"}, calls)
 	require.NoError(t, BackupData(ctx, sid, src, dst, "", cfg, nil))
-	require.Equal(t, []string{"register", "remove", "register", "checkpoint", "pitr", "remove"}, calls)
+	require.Equal(t, []string{"register", "remove", "register", "checkpoint", "pitr", "snapshots", "remove"}, calls)
 	require.Zero(t, mp.CurrNB())
 	_, compactedMeta := ioutil.TryDecodeTSRangeFile(compactedMetaName)
 	_, err = dst.StatFile(ctx, compactedMeta.GetCKPFullName())

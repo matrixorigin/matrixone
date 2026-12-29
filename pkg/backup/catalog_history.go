@@ -17,6 +17,7 @@ package backup
 import (
 	"context"
 	"fmt"
+	"math"
 	"path"
 	"slices"
 
@@ -31,6 +32,59 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 )
+
+// A sys-owned account snapshot can outlive the target account. Read its
+// original ID at the same cut as the PITR policies, even if there are none.
+func backupHistory(ctx context.Context, exec executor.SQLExecutor, cut types.TS) (*logtail.BackupPITR, error) {
+	history, err := backupPITR(ctx, exec, cut)
+	if err != nil || cut.IsEmpty() {
+		return history, err
+	}
+	sql := fmt.Sprintf("select ts, obj_id from mo_catalog.mo_snapshots {MO_TS = '%s'} where level = 'account'", cut.ToString())
+	res, err := exec.Exec(ctx, sql, executor.Options{}.WithAccountID(0))
+	if err != nil {
+		return nil, err
+	}
+	if slices.Contains(res.Batches, nil) {
+		res.Batches = slices.DeleteFunc(res.Batches, func(b *batch.Batch) bool { return b == nil })
+		res.Close()
+		return nil, moerr.NewInternalError(ctx, "missing backup snapshot result")
+	}
+	defer res.Close()
+	var points map[uint32][]types.TS
+	for _, b := range res.Batches {
+		if b.RowCount() == 0 {
+			continue
+		}
+		if len(b.Vecs) != 2 {
+			return nil, moerr.NewInternalError(ctx, "incomplete backup snapshot result")
+		}
+		for col, oid := range []types.T{types.T_int64, types.T_uint64} {
+			v := b.Vecs[col]
+			if v == nil || v.GetType().Oid != oid || v.Length() != b.RowCount() || v.HasNull() {
+				return nil, moerr.NewInternalError(ctx, "invalid backup snapshot result")
+			}
+		}
+		if points == nil {
+			points = make(map[uint32][]types.TS)
+		}
+		for i := 0; i < b.RowCount(); i++ {
+			ts := vector.GetFixedAtNoTypeCheck[int64](b.Vecs[0], i)
+			id := vector.GetFixedAtNoTypeCheck[uint64](b.Vecs[1], i)
+			if ts <= 0 || ts > cut.Physical() || id > math.MaxUint32 {
+				return nil, moerr.NewInternalError(ctx, "invalid backup account snapshot")
+			}
+			points[uint32(id)] = append(points[uint32(id)], types.BuildTS(ts, 0))
+		}
+	}
+	if len(points) != 0 {
+		if history == nil {
+			history = logtail.NewBackupPITR(cut, 0)
+		}
+		history.SetAccountSnapshots(points)
+	}
+	return history, nil
+}
 
 // GC protects the entire catalog at the earliest PITR bound, including the
 // history used to resolve table identities. Use policies visible at the
@@ -96,23 +150,28 @@ func pitrRoots(copied []*taeFile, floor, cut types.TS) ([]ioutil.TSRangeFile, ty
 	var latest ioutil.TSRangeFile
 	var compacted types.TS
 	var globals []ioutil.TSRangeFile
-	// copyCheckpointDir emits files in end timestamp order.
+	// The archive listing is ordered by file name, not by end timestamp.
 	for _, f := range copied {
 		m := ioutil.DecodeTSRangeFile(path.Base(f.path))
 		if m.GetEnd().GT(&cut) {
 			continue
 		}
 		if m.IsCompactExt() {
-			compacted = *m.GetEnd()
+			if m.GetEnd().GT(&compacted) {
+				compacted = *m.GetEnd()
+			}
 		} else if m.IsMetadataFile() {
-			latest = m
+			if latest.GetName() == "" || m.GetEnd().GT(latest.GetEnd()) {
+				latest = m
+			}
 			if m.GetStart().IsEmpty() {
-				if m.GetEnd().LE(&floor) {
-					globals = globals[:0]
-				}
 				globals = append(globals, m)
 			}
 		}
+	}
+	slices.SortFunc(globals, func(a, b ioutil.TSRangeFile) int { return a.GetEnd().Compare(b.GetEnd()) })
+	for len(globals) > 1 && globals[1].GetEnd().LE(&floor) {
+		globals = globals[1:]
 	}
 	for len(globals) > 0 && globals[0].GetEnd().LE(&compacted) {
 		globals = globals[1:]
