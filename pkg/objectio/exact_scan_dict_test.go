@@ -204,3 +204,40 @@ func TestExactScanDictRandomPredicates(t *testing.T) {
 		}
 	}
 }
+
+// Exercise the last small dictionary code, the first larger dictionary,
+// the NULL sentinel and a partial last word through the reader's bitmap.
+func TestExactScanDictionaryMask(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
+	typ := types.T_int64.ToType()
+	for _, entries := range []int{16, 17} {
+		flat := vector.NewVec(typ, mp)
+		t.Cleanup(func() { flat.Free(mp) })
+		for i := range 8191 {
+			require.NoError(t, vector.AppendFixed(flat, int64(i%entries), i%67 == 27, mp))
+		}
+		coded := vector.NewVec(typ, mp)
+		t.Cleanup(func() { coded.Free(mp) })
+		ok, err := vector.EncodeDict(coded, flat, mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, entries, coded.DictLen())
+		for value := range entries {
+			state := NewExactScanState(NewExactScanFilter([]ExactScanPredicate{
+				{Column: 0, Type: typ, Op: ExactScanEQ, Value: uint64(value)},
+			}))
+			t.Cleanup(state.Close)
+			mask, count, ok := state.SelectRows([]*vector.Vector{coded}, flat.Length())
+			require.True(t, ok)
+			want := 0
+			for i := value; i < flat.Length(); i += entries {
+				if i%67 != 27 {
+					require.True(t, mask.Contains(uint64(i)), "entry %d at row %d", value, i)
+					want++
+				}
+			}
+			require.Equal(t, want, count)
+		}
+	}
+}
