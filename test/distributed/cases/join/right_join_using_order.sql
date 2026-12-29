@@ -89,3 +89,32 @@ select table_name from information_schema.tables
 where table_schema = database() and table_name in
 ('issue_32599_v','issue_32599_sink','issue_32599_t1','issue_32599_t2','issue_32599_t3')
 order by table_name;
+
+-- Multi-key USING follows the preserved side's column order (#36824).
+drop table if exists issue_36824_dst;
+drop table if exists issue_36824_a;
+drop table if exists issue_36824_b;
+create table issue_36824_a(k1 int, k2 int, aid int);
+create table issue_36824_b(k2 int, k1 int, bid int);
+insert into issue_36824_a values (10,20,1);
+insert into issue_36824_b values (20,10,3);
+
+-- @metacmp(true)
+select * from issue_36824_a join issue_36824_b using (k2,k1);
+-- @metacmp(true)
+select * from issue_36824_a right join issue_36824_b using (k1,k2);
+-- @metacmp(true)
+select k1,k2,aid,bid from issue_36824_a right join issue_36824_b using (k1,k2);
+
+-- Both keys exist so a positional swap would replace the wrong row.
+create table issue_36824_dst(id int primary key, v int, x int, y int);
+insert into issue_36824_dst select * from issue_36824_a join issue_36824_b using (k2,k1);
+select * from issue_36824_dst order by id;
+insert into issue_36824_dst values (20,200,2,4);
+replace into issue_36824_dst(id,v)
+select id,v from (select * from issue_36824_a join issue_36824_b using (k2,k1)) d(id,v,x,y);
+select * from issue_36824_dst order by id;
+
+drop table issue_36824_dst;
+drop table issue_36824_a;
+drop table issue_36824_b;
