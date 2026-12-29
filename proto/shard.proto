@@ -266,6 +266,8 @@ message CollectTombstonesParam {
 
 message GetColumMetadataScanInfoParam {
     string columnName = 1;
+    // Inventory-only wildcard scans do not need to load column metadata.
+    bool needNullCounts = 2;
 }
 
 message KeyParam {
