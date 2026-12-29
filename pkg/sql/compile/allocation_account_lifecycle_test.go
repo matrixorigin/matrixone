@@ -526,11 +526,11 @@ func TestAllocationAccountTransportParticipantsDoNotActivateLifecycle(t *testing
 type allocationSpillRootProbe struct {
 	fileservice.FileService
 	path    string
-	sampled bool
+	samples int
 }
 
 func (fs *allocationSpillRootProbe) RootPath() string {
-	fs.sampled = true
+	fs.samples++
 	return fs.path
 }
 
@@ -548,17 +548,39 @@ func TestAllocationAccountDefersSpillFilesystemSampling(t *testing.T) {
 	controller, err := c.allocationControllerProvider()
 	require.NoError(t, err)
 	require.NoError(t, controller.AcquireAllocationCapacity(256))
-	defer controller.ReleaseAllocationCapacity(256)
-	require.False(t, fs.sampled, "memory-only allocation must not inspect the spill filesystem")
+	defer func() {
+		controller.ReleaseAllocationCapacity(256)
+		require.Zero(t, proc.ExecutionResourceSnapshot().Used)
+	}()
+	require.Zero(t, proc.Base.Lim.SpillSize)
+	require.Zero(t, fs.samples, "memory-only allocation must not inspect the spill filesystem")
 
 	spillBudget, err := proc.GetExecutionResourceBudget()
 	require.NoError(t, err)
 	t.Cleanup(spillBudget.Close)
-	require.True(t, fs.sampled, "spill admission must inspect the spill filesystem")
+	require.Same(t, controller, spillBudget)
+	require.Equal(t, 1, fs.samples)
+	if spillBudget.SpillDiskCap() == 0 {
+		empty, err := spillBudget.ReserveSpillDisk(0)
+		require.NoError(t, err)
+		defer empty.Release()
+		require.ErrorIs(t, empty.Grow(1), process.ErrExecutionResourceAdmission)
+		require.Zero(t, empty.Size())
+		require.Zero(t, spillBudget.SpillDiskUsed())
+		disk, err := spillBudget.ReserveSpillDisk(1)
+		require.ErrorIs(t, err, process.ErrExecutionResourceAdmission)
+		require.Nil(t, disk)
+		require.Zero(t, spillBudget.SpillDiskUsed())
+	} else {
+		disk, err := spillBudget.ReserveSpillDisk(1)
+		require.NoError(t, err)
+		defer func() {
+			require.True(t, disk.Release())
+			require.Zero(t, spillBudget.SpillDiskUsed())
+		}()
+		require.Equal(t, uint64(1), spillBudget.SpillDiskUsed())
+	}
 	require.Equal(t, uint64(256), spillBudget.Used(), "spill admission must retain existing memory ownership")
-	disk, err := spillBudget.ReserveSpillDisk(1)
-	require.NoError(t, err)
-	disk.Release()
 }
 
 func TestMaterializedSourceActivatesAllocationLifecycle(t *testing.T) {

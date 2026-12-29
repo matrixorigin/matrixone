@@ -107,7 +107,7 @@ func terminalBudgetError(
 		}
 	case process.ExecutionResourceComponentSpillDisk:
 		resource = "spill disk"
-		action = "free spill storage or increase processLimitationSpillSize"
+		action = "all sizes are in bytes. Free space on the LOCAL filesystem or check processLimitationSpillSize in the CN TOML file under [cn.frontend] (0 = automatic)"
 	case process.ExecutionResourceComponentSpillFD:
 		resource = "spill file descriptor"
 		action = "reduce concurrent spill work or raise the CN open-file limit"

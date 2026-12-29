@@ -38,7 +38,7 @@ func TestTerminalBudgetError(t *testing.T) {
 		want      []string
 	}{
 		{"memory", process.ExecutionResourceComponentMemory, []string{"memory", "requested=3", "used=5", "limit=7", "build width", "processLimitationSize", "join_spill_mem", "recovery headroom"}},
-		{"spill disk", process.ExecutionResourceComponentSpillDisk, []string{"spill disk", "requested=3", "used=5", "limit=7", "processLimitationSpillSize"}},
+		{"spill disk", process.ExecutionResourceComponentSpillDisk, []string{"spill disk", "requested=3", "used=5", "limit=7", "sizes are in bytes", "LOCAL", "processLimitationSpillSize", "CN TOML", "[cn.frontend]", "0 = automatic"}},
 		{"spill fd", process.ExecutionResourceComponentSpillFD, []string{"spill file descriptor", "requested=3", "used=5", "limit=7", "open-file limit"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,7 +138,8 @@ func TestTerminalBudgetErrorForOperator(t *testing.T) {
 	})
 
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrOOM))
-	require.Contains(t, err.Error(), "merge order spill disk budget exceeded")
+	require.Contains(t, err.Error(), "merge order spill disk budget exceeded (requested=65536, used=8388608, limit=8388608)")
+	require.Contains(t, err.Error(), "CN TOML")
 	require.NotContains(t, err.Error(), process.ErrExecutionResourceAdmission.Error())
 	require.NotContains(t, err.Error(), "hash build")
 }
