@@ -75,10 +75,10 @@ type graphExprRewriter struct {
 	ctx       context.Context
 	values    graphValues
 	variables map[string]*graphVariableDomain
-	inColumns bool              // MATCHNUM is available only in COLUMNS
-	inTableFn bool              // inside the arguments of a table function
-	shadow    []map[string]bool // table names of the enclosing subquery blocks
-	// shadowed counts, for each graph variable, the blocks in shadow that
+	inColumns bool // MATCHNUM is available only in COLUMNS
+	inTableFn bool // inside the arguments of a table function
+	depth     int  // subquery nesting level
+	// shadowed counts, for each graph variable, the enclosing blocks that
 	// declare a table of its name, so that a name is looked up once and not
 	// in every enclosing block.
 	shadowed map[string]int
@@ -98,19 +98,15 @@ type graphExprRewriter struct {
 	sawVolatile                             bool // a function that can change between calls
 }
 
-// enter opens a subquery block, and leave closes the innermost one.
-func (r *graphExprRewriter) enter(scope map[string]bool) {
-	r.shadow = append(r.shadow, scope)
-}
-
-func (r *graphExprRewriter) leave() {
-	last := len(r.shadow) - 1
-	for name := range r.shadow[last] {
+// Each clause keeps its own declarations on the call stack. Only the
+// depth and the names currently in use need to survive a recursive call.
+func (r *graphExprRewriter) leave(scope map[string]bool) {
+	r.depth--
+	for name := range scope {
 		if r.shadowed[name]--; r.shadowed[name] == 0 {
 			delete(r.shadowed, name)
 		}
 	}
-	r.shadow = r.shadow[:last]
 }
 
 // hide declares a table name in a subquery block. It shadows a graph variable
@@ -191,7 +187,7 @@ func (r *graphExprRewriter) unsupported(e tree.NodeFormatter) error {
 }
 
 func (r *graphExprRewriter) name(n *tree.UnresolvedName) (tree.Expr, error) {
-	if len(r.shadow) == 0 {
+	if r.depth == 0 {
 		return r.values.property(n)
 	}
 	if n.Star || n.NumParts != 2 {
@@ -336,7 +332,7 @@ func (r *graphExprRewriter) rewrite(e tree.Expr) (tree.Expr, error) {
 	case *tree.FuncExpr:
 		return r.funcExpr(v)
 	case *tree.Subquery:
-		if r.top != nil && len(r.shadow) == 0 && !r.inspect {
+		if r.top != nil && r.depth == 0 && !r.inspect {
 			*r.top = append(*r.top, v)
 		}
 		r.sawSubquery = true
@@ -375,7 +371,7 @@ func (r *graphExprRewriter) funcExpr(f *tree.FuncExpr) (tree.Expr, error) {
 	r.sawVolatile = r.sawVolatile || name == "" || function.GetFunctionIsVolatileOrRealTimeRelatedByName(name)
 	// The binder treats an aggregate with OVER as a window function.
 	window := f.WindowSpec != nil || (name != "" && function.GetFunctionIsWinFunByName(name) && !function.GetFunctionIsAggregateByName(name))
-	if len(r.shadow) == 0 {
+	if r.depth == 0 {
 		if window {
 			r.sawWindow = true
 		} else if name != "" && function.GetFunctionIsAggregateByName(name) {

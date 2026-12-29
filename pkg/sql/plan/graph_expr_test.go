@@ -241,7 +241,7 @@ func TestGraphExprRewriterShadowsByBlock(t *testing.T) {
 		stmt := parseGraphStatement(t, compiler, "select * from graph_table(org_graph match (a) where "+c.where+" columns (a.name))")
 		r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}, values: testGraphValues{}}
 		rewritten, err := r.rewriteGraphExpr(firstGraphTable(t, stmt).Where.Expr)
-		require.Empty(t, r.shadow, c.where)
+		require.Zero(t, r.depth, c.where)
 		require.Empty(t, r.shadowed, c.where)
 		if c.err != "" {
 			require.ErrorContains(t, err, c.err, c.where)
@@ -293,7 +293,7 @@ func TestGraphExprRewriterInspectLeavesInputUnchanged(t *testing.T) {
 func TestGraphExprRewriterHidesOnlyVariables(t *testing.T) {
 	r := graphExprRewriter{variables: map[string]*graphVariableDomain{"a": {}}}
 	scope := map[string]bool{}
-	r.enter(scope)
+	r.depth++
 	for i := 0; i < 64; i++ {
 		r.hide(scope, fmt.Sprintf("T%d", i))
 	}
@@ -304,7 +304,7 @@ func TestGraphExprRewriterHidesOnlyVariables(t *testing.T) {
 	r.hide(scope, "a")
 	require.Equal(t, map[string]bool{"a": true}, scope)
 	require.Equal(t, map[string]int{"a": 1}, r.shadowed)
-	r.leave()
+	r.leave(scope)
 	require.Empty(t, r.shadowed)
 
 	probe := graphExprRewriter{variables: r.variables, aliases: map[string]bool{}}
