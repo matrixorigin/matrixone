@@ -870,6 +870,9 @@ func (tbl *txnTable) createCommittedAppendableObject(opts *objectio.CreateObjOpt
 	}
 	_, err = baseTxn.Mgr.AllocateAndPublishCommitTS(func(createTS types.TS) error {
 		meta, err = tbl.entry.CreateCommittedObject(createTS, opts, factory)
+		if err == nil {
+			tbl.entry.GetCatalog().AddNewAppendableObject(tbl.entry, createTS)
+		}
 		return err
 	})
 	if err != nil {

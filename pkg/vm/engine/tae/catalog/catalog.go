@@ -61,6 +61,8 @@ type Catalog struct {
 	gcTS      types.TS
 
 	mergeNotifier MergeNotifierOnCatalog
+
+	newObjects newAppendableObjects
 }
 
 func MockCatalog(dataFactory DataFactory) *Catalog {
