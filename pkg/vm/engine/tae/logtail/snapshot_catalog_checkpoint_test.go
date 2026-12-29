@@ -263,15 +263,69 @@ func TestCatalogKeyRejectsMalformedTuple(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestCatalogRowKeyMatchesStoredTuple(t *testing.T) {
+	packer := types.NewPacker()
+	defer packer.Close()
+	const account = uint32(4294967295)
+	for _, tc := range []struct {
+		database, name, stored string
+		packed                 bool
+	}{
+		{"db", "table", "table", false},
+		{"中文,库", "a\x00b", "a\x00b", true},
+		{"db", "renamed", "original", false},
+		{"db", "renamed", "old,name", true},
+		{"db", strings.Repeat("表", 128), strings.Repeat("表", 128), false},
+	} {
+		packer.Reset()
+		packer.EncodeUint32(account)
+		packer.EncodeStringType([]byte(tc.database))
+		packer.EncodeStringType([]byte(tc.stored))
+		raw := packer.Bytes()
+		want := "(4294967295," + tc.database + "," + tc.stored + ")"
+		if tc.packed {
+			want = string(raw)
+		}
+		got, err := catalogRowKey(packer, raw, account, []byte(tc.database), []byte(tc.name))
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	_, err := catalogRowKey(packer, []byte{0xff}, account, []byte("db"), []byte("table"))
+	require.Error(t, err)
+}
+
+func TestCatalogSizeHint(t *testing.T) {
+	var baseline specialTableInfo
+	baseline.init()
+	add := func(index objectIndex, rows uint32, retired bool) {
+		info := &objectInfo{}
+		require.NoError(t, objectio.SetObjectStatsBlkCnt(&info.stats, 1))
+		require.NoError(t, objectio.SetObjectStatsRowCnt(&info.stats, rows))
+		if retired {
+			info.deleteAt = types.BuildTS(10, 0)
+		}
+		index[objectio.NewObjectid()] = info
+	}
+	add(baseline.objects, 120, false)
+	add(baseline.objects, 500, true)
+	add(baseline.objects, ^uint32(0), false)
+	add(baseline.tombstones, 20, false)
+	add(baseline.tombstones, 100, true)
+	require.Equal(t, 100, baseline.catalogSizeHint())
+	add(baseline.tombstones, 200, false)
+	require.Zero(t, baseline.catalogSizeHint())
+}
+
 func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 	ctx := context.Background()
 	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	packer := types.NewPacker()
 	defer packer.Close()
 	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
-	write := func(b *batch.Batch, tombstone bool, commits ...int64) objectio.ObjectStats {
+	writeMVCC := func(b *batch.Batch, tombstone bool, commits []int64, aborted []bool) objectio.ObjectStats {
 		t.Helper()
 		defer b.Clean(mp)
 		seq := make([]uint16, len(b.Vecs))
@@ -283,13 +337,25 @@ func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 		for _, n := range commits {
 			require.NoError(t, vector.AppendFixed(commit, ts(n), false, mp))
 		}
-		writer := ioutil.ConstructWriter(0, append(seq, objectio.SEQNUM_COMMITTS), -1, false, tombstone, fs)
+		seq = append(seq, objectio.SEQNUM_COMMITTS)
+		if aborted != nil {
+			flags := vector.NewVec(types.T_bool.ToType())
+			b.Vecs = append(b.Vecs, flags)
+			seq = append(seq, objectio.SEQNUM_ABORT)
+			for _, v := range aborted {
+				require.NoError(t, vector.AppendFixed(flags, v, false, mp))
+			}
+		}
+		writer := ioutil.ConstructWriter(0, seq, -1, false, tombstone, fs)
 		writer.SetAppendable()
 		_, err := writer.WriteBatch(b)
 		require.NoError(t, err)
 		_, _, err = writer.Sync(ctx)
 		require.NoError(t, err)
 		return writer.GetObjectStats(objectio.WithAppendable())
+	}
+	write := func(b *batch.Batch, tombstone bool, commits ...int64) objectio.ObjectStats {
+		return writeMVCC(b, tombstone, commits, nil)
 	}
 	row := func(id uint64) *batch.Batch {
 		b, err := catalog.GenCreateTableTuple(catalog.Table{
@@ -326,6 +392,23 @@ func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 			return apply(next, from, to, reader)
 		})
 	}
+
+	t.Run("aborted replacement leaves the original owner live", func(t *testing.T) {
+		first, second := row(100), row(101)
+		defer second.Clean(mp)
+		_, err := first.AppendWithCopy(ctx, mp, second)
+		require.NoError(t, err)
+		drop := makeTombstones(first)
+		sm := NewSnapshotMeta()
+		require.NoError(t, applyWindow(sm, 1, 20, &catalogCheckpointReader{
+			t: t, data: writeMVCC(first, false, []int64{11, 20}, []bool{false, true}),
+			tombstone: writeMVCC(drop, true, []int64{20}, []bool{true}),
+		}))
+		require.Equal(t, map[uint64]bool{100: true}, sm.GetAllTableIDs())
+		retired, found := sm.GetTableDropAt(100)
+		require.True(t, found)
+		require.True(t, retired.IsEmpty())
+	})
 
 	t.Run("database and table boundaries survive restart", func(t *testing.T) {
 		// Both names used to print as (7,a,b,c). Only the first is dropped,

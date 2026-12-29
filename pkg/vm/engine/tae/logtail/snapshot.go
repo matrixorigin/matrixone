@@ -607,6 +607,56 @@ type tombstone struct {
 	ts       types.TS
 }
 
+// Catalog inserts and deletes use the same checkpoint interval. Resolve
+// storage-only columns from metadata, including the optional abort flag.
+func visitCatalogChanges(
+	ctx context.Context, fs fileservice.FileService, obj *objectInfo, start, end types.TS,
+	columns []uint16, apply func([]*vector.Vector, int, types.TS) error,
+) (bool, error) {
+	if obj.stats.BlkCnt() != 1 {
+		return false, moerr.NewInternalErrorf(ctx, "expected one appendable mo_tables block, got %d", obj.stats.BlkCnt())
+	}
+	b, _, layout, err := ioutil.LoadOneBlockWithSpecialLayout(ctx, fs, obj.stats.ObjectLocation(), objectio.SchemaData)
+	if err != nil {
+		return false, err
+	}
+	defer b.Clean(common.DebugAllocator)
+	pos, ok := layout.Resolve(objectio.SEQNUM_COMMITTS)
+	if !ok || int(pos) >= len(b.Vecs) || b.Vecs[pos].GetType().Oid != types.T_TS || b.Vecs[pos].HasNull() {
+		return false, moerr.NewInternalError(ctx, "invalid mo_tables commit timestamp column")
+	}
+	commits := b.Vecs[pos]
+	var aborts *vector.Vector
+	if pos, ok := layout.Resolve(objectio.SEQNUM_ABORT); ok {
+		if int(pos) >= len(b.Vecs) || b.Vecs[pos].GetType().Oid != types.T_bool || b.Vecs[pos].Length() != commits.Length() || b.Vecs[pos].HasNull() {
+			return false, moerr.NewInternalError(ctx, "invalid mo_tables abort column")
+		}
+		aborts = b.Vecs[pos]
+	}
+	projected := make([]*vector.Vector, len(columns))
+	for i, idx := range columns {
+		if int(idx) >= len(b.Vecs) || b.Vecs[idx].Length() != commits.Length() {
+			return false, moerr.NewInternalErrorf(ctx, "invalid mo_tables column %d", idx)
+		}
+		projected[i] = b.Vecs[idx]
+	}
+	pending := false
+	for i := range commits.Length() {
+		if aborts != nil && vector.GetFixedAtNoTypeCheck[bool](aborts, i) {
+			continue
+		}
+		at := vector.GetFixedAtNoTypeCheck[types.TS](commits, i)
+		if at.GT(&end) {
+			pending = true
+		} else if !at.LT(&start) {
+			if err := apply(projected, i, at); err != nil {
+				return false, err
+			}
+		}
+	}
+	return pending, nil
+}
+
 func (sm *SnapshotMeta) updateTableInfo(
 	ctx context.Context,
 	fs fileservice.FileService,
@@ -657,93 +707,53 @@ func (sm *SnapshotMeta) updateTableInfo(
 		return a.createAt.Compare(&b.createAt)
 	})
 
-	for _, obj := range orderedInfos {
-		if obj.stats.BlkCnt() != 1 {
-			logutil.Warn("GC-PANIC-UPDATE-TABLE-P1",
-				zap.String("object", obj.stats.ObjectName().String()),
-				zap.Uint32("blkCnt", obj.stats.BlkCnt()))
+	var packer types.Packer
+	defer packer.Close()
+	addTable := func(cols []*vector.Vector, i int, at types.TS) error {
+		table, err := sm.readCatalogRow(&packer, cols, i, at)
+		if err != nil {
+			return err
 		}
+		creates = append(creates, table)
+		return nil
+	}
+	for _, obj := range orderedInfos {
 		if !obj.deleteAt.IsEmpty() {
 			sm.aobjDelTsMap[obj.deleteAt] = struct{}{}
 		}
-		objectBat, _, err := ioutil.LoadOneBlock(
-			ctx,
-			fs,
-			obj.stats.ObjectLocation(),
-			objectio.SchemaData,
-		)
+		pending, err := visitCatalogChanges(ctx, fs, obj, startts, endts, catalogRowColumns[:], addTable)
 		if err != nil {
 			return err
 		}
-		var cols [len(catalogRowColumns)]*vector.Vector
-		for j, idx := range catalogRowColumns {
-			cols[j] = objectBat.Vecs[idx]
-		}
-		createTimes := vector.MustFixedColWithTypeCheck[types.TS](objectBat.Vecs[len(objectBat.Vecs)-1])
-		hasPending := false
-		for i, createAt := range createTimes {
-			if createAt.GT(&endts) {
-				hasPending = true
-				continue
-			}
-			if createAt.LT(&startts) {
-				continue
-			}
-			table, err := sm.readCatalogRow(cols[:], i, createAt)
-			if err != nil {
-				return err
-			}
-			creates = append(creates, table)
-		}
-		if !hasPending && !obj.deleteAt.IsEmpty() && !obj.deleteAt.GT(&endts) {
+		if !pending && !obj.deleteAt.IsEmpty() && !obj.deleteAt.GT(&endts) {
 			delete(tObjects, *obj.stats.ObjectName().ObjectId())
 		}
 	}
-
-	deleteRows := make([]tombstone, 0)
-	for id, obj := range tTombstones {
-		if obj.stats.BlkCnt() != 1 {
-			logutil.Warn("GC-PANIC-UPDATE-TABLE-P4",
-				zap.String("object", obj.stats.ObjectName().String()),
-				zap.Uint32("blk-cnt", obj.stats.BlkCnt()))
+	var deleteRows []tombstone
+	addDelete := func(cols []*vector.Vector, i int, at types.TS) error {
+		if _, ok := sm.aobjDelTsMap[at]; ok {
+			return nil
 		}
-		objectBat, _, err := ioutil.LoadOneBlock(
-			ctx,
-			fs,
-			obj.stats.ObjectLocation(),
-			objectio.SchemaData,
-		)
+		pk, err := decodeCatalogKey(cols[1].GetRawBytesAt(i))
 		if err != nil {
 			return err
 		}
-
-		commitTSs := vector.MustFixedColWithTypeCheck[types.TS](objectBat.Vecs[len(objectBat.Vecs)-1])
-		rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](objectBat.Vecs[0])
-		hasPending := false
-		for i, commitTs := range commitTSs {
-			if commitTs.GT(&endts) {
-				hasPending = true
-				continue
-			}
-			if commitTs.LT(&startts) {
-				continue
-			}
-			if _, ok := sm.aobjDelTsMap[commitTs]; ok {
-				continue
-			}
-			pk, err := decodeCatalogKey(objectBat.Vecs[1].GetRawBytesAt(i))
-			if err != nil {
-				return err
-			}
-			deleteRows = append(deleteRows, tombstone{rowid: rowIDs[i], pk: pk, ts: commitTs})
+		rid := vector.GetFixedAtWithTypeCheck[types.Rowid](cols[0], i)
+		deleteRows = append(deleteRows, tombstone{rowid: rid, pk: pk, ts: at})
+		return nil
+	}
+	for id, obj := range tTombstones {
+		pending, err := visitCatalogChanges(ctx, fs, obj, startts, endts, objectio.TombstoneSeqnums_CN_Created, addDelete)
+		if err != nil {
+			return err
 		}
-		if !hasPending && !obj.deleteAt.IsEmpty() && !obj.deleteAt.GT(&endts) {
+		if !pending && !obj.deleteAt.IsEmpty() && !obj.deleteAt.GT(&endts) {
 			delete(tTombstones, id)
 		}
 	}
 	var live []*tableInfo
 	if compacted {
-		if err := sm.restoreFlushedTables(ctx, fs, data.mp, endts, &baseline, deleteRows, &live); err != nil {
+		if err := sm.restoreFlushedTables(ctx, fs, data.mp, &packer, endts, &baseline, deleteRows, &live); err != nil {
 			return err
 		}
 	}
@@ -772,11 +782,34 @@ func recordCatalogObject(objects objectIndex, stats objectio.ObjectStats, create
 	}
 }
 
+// Estimate distinct live tables from the flushed baseline only. Appendable
+// history can repeat the same table many times. Tombstones may refer to
+// retired objects, so subtracting them deliberately underestimates capacity.
+func (st *specialTableInfo) catalogSizeHint() int {
+	liveRows := func(objects objectIndex) int64 {
+		var rows int64
+		for _, obj := range objects {
+			if !obj.deleteAt.IsEmpty() {
+				continue
+			}
+			count := int64(obj.stats.Rows())
+			if count > int64(obj.stats.BlkCnt())*objectio.BlockMaxRows {
+				continue
+			}
+			rows += count
+		}
+		return rows
+	}
+	// Bound speculative allocations even if checkpoint counts are inaccurate.
+	const maxHint = 1 << 20
+	return int(min(maxHint, max(0, liveRows(st.objects)-liveRows(st.tombstones))))
+}
+
 // An immutable mo_tables block can be the last record of a dropped table.
 // Read it once, keeping masked and retired rows out of the live name index.
 // A visible row supplies the current name even if its CREATE was collected.
 func (sm *SnapshotMeta) restoreFlushedTables(
-	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, end types.TS, baseline *specialTableInfo,
+	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, packer *types.Packer, end types.TS, baseline *specialTableInfo,
 	deletes []tombstone, live *[]*tableInfo,
 ) error {
 	targets := make(map[types.Blockid][]*tombstone)
@@ -788,21 +821,17 @@ func (sm *SnapshotMeta) restoreFlushedTables(
 		}
 	}
 
-	var tombstones []objectio.ObjectStats
-	for _, obj := range baseline.tombstones {
-		if obj.deleteAt.IsEmpty() {
-			tombstones = append(tombstones, obj.stats)
-		}
-	}
-	ds := NewSnapshotDataSource(ctx, fs, end, tombstones)
 	history := make(map[uint64]*tableInfo)
-	for _, obj := range baseline.objects {
-		for block := uint32(0); block < obj.stats.BlkCnt(); block++ {
-			bid := obj.stats.ConstructBlockId(uint16(block))
-			if err := sm.restoreCatalogBlock(ctx, fs, mp, obj, uint16(block), ds, history, targets[bid], live); err != nil {
-				return err
-			}
-		}
+	if n := baseline.catalogSizeHint(); n > 0 && len(sm.tableIDIndex) == 0 && len(sm.liveNames) == 0 {
+		sm.tableIDIndex = make(map[uint64]*tableInfo, n)
+		sm.liveNames = make(map[string]uint64, n)
+		*live = make([]*tableInfo, 0, n)
+	}
+	err := baseline.visitCatalogBlocks(ctx, fs, end, func(block catalogBlock) error {
+		return sm.restoreCatalogBlock(ctx, fs, mp, packer, block, end, history, targets[block.id], live)
+	})
+	if err != nil {
+		return err
 	}
 	for tid, table := range history {
 		if sm.tableIDIndex[tid] == nil {
@@ -813,26 +842,20 @@ func (sm *SnapshotMeta) restoreFlushedTables(
 }
 
 func (sm *SnapshotMeta) restoreCatalogBlock(
-	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, obj *objectInfo, block uint16,
-	ds *BackupDeltaLocDataSource, history map[uint64]*tableInfo, deletes []*tombstone, live *[]*tableInfo,
+	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, packer *types.Packer, block catalogBlock,
+	end types.TS, history map[uint64]*tableInfo, deletes []*tombstone, live *[]*tableInfo,
 ) error {
-	loc := obj.stats.ObjectLocation()
-	loc.SetID(block)
+	loc := block.obj.stats.ObjectLocation()
+	loc.SetID(block.id.Sequence())
 	b, _, err := ioutil.LoadOneBlockWithIndex(ctx, fs, catalogRowColumns[:], loc, objectio.SchemaData)
 	if err != nil {
 		return err
 	}
 	defer b.Clean(mp)
-	var masked objectio.Bitmap
-	if obj.deleteAt.IsEmpty() && len(ds.tombstones) > 0 {
-		bid := obj.stats.ConstructBlockId(block)
-		masked, err = ds.GetTombstones(ctx, &bid)
-		if err != nil {
-			return err
-		}
-		defer masked.Release()
-	}
 	ids := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0])
+	if block.mask.CountRange(uint64(len(ids)), objectio.BlockMaxRows) > 0 {
+		return moerr.NewInternalError(ctx, "catalog delete exceeds block row count")
+	}
 	for _, row := range deletes {
 		offset := row.rowid.GetRowOffset()
 		if int(offset) >= len(ids) {
@@ -843,12 +866,12 @@ func (sm *SnapshotMeta) restoreCatalogBlock(
 	for i, tid := range ids {
 		// Physical retirement and the checkpoint horizon are upper bounds
 		// on visibility. Neither tells us when the original DDL committed.
-		until := obj.deleteAt
-		if until.IsEmpty() && masked.Contains(uint64(i)) {
-			until = ds.ts
+		until := block.obj.deleteAt
+		if block.mask.Contains(uint64(i)) {
+			until = end
 		}
 		if until.IsEmpty() {
-			table, err := sm.readCatalogRow(b.Vecs, i, types.TS{})
+			table, err := sm.readCatalogRow(packer, b.Vecs, i, types.TS{})
 			if err != nil {
 				return err
 			}
@@ -861,7 +884,7 @@ func (sm *SnapshotMeta) restoreCatalogBlock(
 		if prev := history[tid]; prev != nil && !until.GT(&prev.deleteAt) {
 			continue
 		}
-		table, err := decodeCatalogRow(b.Vecs, i)
+		table, err := decodeCatalogRow(packer, b.Vecs, i)
 		if err != nil {
 			return err
 		}
@@ -914,14 +937,28 @@ func decodeCatalogKey(raw []byte) (string, error) {
 	return catalogNameKey(raw, account, db, name), nil
 }
 
-func decodeCatalogRow(cols []*vector.Vector, i int) (*tableInfo, error) {
-	pk, err := decodeCatalogKey(cols[5].GetRawBytesAt(i))
+// Reuse the projected columns only when they reproduce the stored key
+// byte for byte. Otherwise the stored tuple remains authoritative.
+func catalogRowKey(packer *types.Packer, raw []byte, account uint32, db, name []byte) (string, error) {
+	packer.Reset()
+	packer.EncodeUint32(account)
+	packer.EncodeStringType(db)
+	packer.EncodeStringType(name)
+	if packer.Err() == nil && bytes.Equal(raw, packer.GetBuf()) {
+		return catalogNameKey(raw, account, db, name), nil
+	}
+	return decodeCatalogKey(raw)
+}
+
+func decodeCatalogRow(packer *types.Packer, cols []*vector.Vector, i int) (*tableInfo, error) {
+	account := vector.MustFixedColWithTypeCheck[uint32](cols[1])[i]
+	pk, err := catalogRowKey(packer, cols[5].GetRawBytesAt(i), account, cols[4].GetBytesAt(i), cols[3].GetBytesAt(i))
 	if err != nil {
 		return nil, err
 	}
 	return &tableInfo{
 		tid:       vector.MustFixedColWithTypeCheck[uint64](cols[0])[i],
-		accountID: vector.MustFixedColWithTypeCheck[uint32](cols[1])[i],
+		accountID: account,
 		dbID:      vector.MustFixedColWithTypeCheck[uint64](cols[2])[i],
 		pk:        pk,
 	}, nil
@@ -989,8 +1026,9 @@ func (sm *SnapshotMeta) retireTable(id uint64, at types.TS) {
 // is missing, reuse bounds the old owner's lifetime. A rename or ALTER
 // keeps the original creation time for snapshot protection.
 func (sm *SnapshotMeta) bindTable(table *tableInfo, at types.TS) {
-	if id := sm.owner(table.pk); id != 0 && id != table.tid {
-		sm.retireTable(id, at)
+	owner := sm.owner(table.pk)
+	if owner != 0 && owner != table.tid {
+		sm.retireTable(owner, at)
 	}
 	if old := sm.lookupTable(table.tid); old != nil {
 		if old.pk != table.pk && sm.owner(old.pk) == table.tid {
@@ -999,18 +1037,22 @@ func (sm *SnapshotMeta) bindTable(table *tableInfo, at types.TS) {
 		if table.createAt.IsEmpty() || old.createAt.LT(&table.createAt) {
 			table.createAt = old.createAt
 		}
+		// The flushed copy may already have been replayed from its CREATE.
+		if owner == table.tid && *old == *table {
+			return
+		}
 	}
 	sm.indexTable(table)
 	sm.setOwner(table.pk, table.tid)
 }
 
-func (sm *SnapshotMeta) readCatalogRow(cols []*vector.Vector, i int, createAt types.TS) (*tableInfo, error) {
-	table, err := decodeCatalogRow(cols, i)
+func (sm *SnapshotMeta) readCatalogRow(packer *types.Packer, cols []*vector.Vector, i int, createAt types.TS) (*tableInfo, error) {
+	table, err := decodeCatalogRow(packer, cols, i)
 	if err != nil {
 		return nil, err
 	}
 	tid, account := table.tid, table.accountID
-	name, dbName := cols[3].GetStringAt(i), cols[4].GetStringAt(i)
+	name, dbName := cols[3].UnsafeGetStringAt(i), cols[4].UnsafeGetStringAt(i)
 	if dbName == catalog2.MO_CATALOG && name == catalog2.MO_SNAPSHOTS {
 		sm.snapshotTableIDs[tid] = struct{}{}
 		logutil.Info(

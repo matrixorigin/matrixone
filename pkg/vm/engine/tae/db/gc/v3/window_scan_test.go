@@ -47,6 +47,7 @@ import (
 type scanFailureFS struct {
 	fileservice.FileService
 	readPath        string
+	reads           atomic.Int32
 	failWrite       bool
 	writeAfterFault func(string) error
 	deleteFault     func(string) error
@@ -55,7 +56,10 @@ type scanFailureFS struct {
 
 func (f *scanFailureFS) Read(ctx context.Context, v *fileservice.IOVector) error {
 	if v.FilePath == f.readPath {
-		return f.failure
+		f.reads.Add(1)
+		if f.failure != nil {
+			return f.failure
+		}
 	}
 	return f.FileService.Read(ctx, v)
 }
@@ -1287,6 +1291,81 @@ func writeCatalogDelete(t *testing.T, fs fileservice.FileService, mp *mpool.MPoo
 	_, _, err = w.Sync(t.Context())
 	require.NoError(t, err)
 	return w.GetObjectStats(objectio.WithAppendable())
+}
+
+func TestCompactedCatalogMaskReuse(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("catalog-mask", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	// One TN tombstone object covers several data objects. Only committed
+	// deletes up to and including the checkpoint horizon can mask a row.
+	b := batch.NewWithSize(4)
+	for i, typ := range []types.Type{types.T_Rowid.ToType(), types.T_varchar.ToType(), objectio.TSType, types.T_bool.ToType()} {
+		b.Vecs[i] = vector.NewVec(typ)
+	}
+	defer b.Clean(mp)
+	commits := [...]int64{20, 31, 21, 30}
+	objects := make([]scanCatalogEntry, 0, len(commits)+1)
+	segment := objectio.NewSegmentid()
+	for i, ts := range commits {
+		name := fmt.Sprintf("t%d", i)
+		stats := writeCatalogObject(t, fs, mp, uint64(1100+i), name, 0, segment, uint16(i))
+		objects = append(objects, scanCatalogEntry{stats: stats, kind: ckputil.ObjectType_Data})
+		bid := stats.ConstructBlockId(0)
+		require.NoError(t, vector.AppendFixed(b.Vecs[0], types.NewRowid(&bid, 0), false, mp))
+		require.NoError(t, vector.AppendBytes(b.Vecs[1], []byte(name), false, mp))
+		require.NoError(t, vector.AppendFixed(b.Vecs[2], types.BuildTS(ts, 0), false, mp))
+		require.NoError(t, vector.AppendFixed(b.Vecs[3], i == 2, false, mp))
+	}
+	b.SetRowCount(len(objects))
+	w := ioutil.ConstructWriter(0, []uint16{0, 1, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}, 0, false, true, fs)
+	_, err = w.WriteBatch(b)
+	require.NoError(t, err)
+	_, _, err = w.Sync(ctx)
+	require.NoError(t, err)
+	mask := w.GetObjectStats()
+	require.False(t, mask.ZMIsEmpty())
+	objects = append(objects, scanCatalogEntry{stats: mask, kind: ckputil.ObjectType_Tombstone})
+	entry := writeCatalogEntries(t, fs, mp, 0, 30, objects...)
+	failure := errors.New("catalog mask read failed")
+	service := &scanFailureFS{FileService: fs, readPath: mask.ObjectName().String(), failure: failure}
+	meta := logtail.NewSnapshotMeta()
+	replay := func() error {
+		return meta.ApplyScan(true, func(next *logtail.SnapshotMeta) error {
+			reader, err := logtail.GetCheckpointReader(ctx, "", service, entry.GetLocation(), entry.GetVersion())
+			require.NoError(t, err)
+			return next.UpdateCompacted(ctx, service, reader, entry.GetStart(), entry.GetEnd(), t.Name())
+		})
+	}
+	require.ErrorIs(t, replay(), failure)
+	require.Empty(t, meta.GetAllTableIDs())
+	service.failure = nil
+	service.reads.Store(0)
+	require.NoError(t, replay())
+	for i := range b.RowCount() {
+		drop, ok := meta.GetTableDropAt(uint64(1100 + i))
+		require.True(t, ok)
+		if i == 0 || i == 3 {
+			require.Equal(t, entry.GetEnd(), drop)
+		} else {
+			require.True(t, drop.IsEmpty())
+		}
+	}
+	// At most one metadata read and one data read, independent of target count.
+	require.LessOrEqual(t, service.reads.Load(), int32(2))
+
+	// A bad count in either direction cannot replace the published catalog.
+	for i, count := range []uint32{0, 2} {
+		bad := objects[i]
+		require.NoError(t, objectio.SetObjectStatsBlkCnt(&bad.stats, count))
+		entry = writeCatalogEntries(t, fs, mp, 0, 30, bad)
+		require.ErrorContains(t, replay(), "invalid mo_tables block index")
+		require.Len(t, meta.GetAllTableIDs(), b.RowCount())
+	}
 }
 
 func TestCompactedCatalogReplacementAfterPruning(t *testing.T) {
