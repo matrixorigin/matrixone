@@ -1389,6 +1389,22 @@ func toLowerASCII(value string) string {
 	return value
 }
 
+// IdentifierNeedsQuoting keeps only plain identifier tokens bare in replayable
+// expressions. A leading digit may start a number and $ may open a dollar string.
+func IdentifierNeedsQuoting(name string) bool {
+	if name == "" || name[0] == '$' || !isLetter(uint16(name[0])) {
+		return true
+	}
+	for i := 1; i < len(name); i++ {
+		ch := uint16(name[i])
+		if !isLetter(ch) && !isDigit(ch) {
+			return true
+		}
+	}
+	token, found := keywords[toLowerASCII(name)]
+	return found && token != ID
+}
+
 func isLetter(ch uint16) bool {
 	return 'a' <= ch && ch <= 'z' || 'A' <= ch && ch <= 'Z' || ch == '_' || ch == '$'
 }

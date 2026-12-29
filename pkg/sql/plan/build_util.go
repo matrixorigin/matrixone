@@ -1416,7 +1416,7 @@ func buildDefaultExprWithColumnsForceDomain(
 	// default on replay. Only the original AST can tell the two apart.
 	originString := signedNumericDefaultOrigin(originExpr)
 	if originString == "" {
-		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+		fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString(), tree.WithQuoteIdentifierIf(mysql.IdentifierNeedsQuoting))
 		fmtCtx.PrintExpr(originExpr, originExpr, false)
 		originString = fmtCtx.String()
 	}
@@ -1641,7 +1641,7 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 		return nil, err
 	}
 
-	fmtOpts := []tree.FmtCtxOption{tree.WithSingleQuoteString()}
+	fmtOpts := []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifierIf(mysql.IdentifierNeedsQuoting)}
 	if astContainsDefaultFunc(genAttr.Expr) {
 		fmtOpts = append(fmtOpts, tree.WithQuoteIdentifier())
 	}

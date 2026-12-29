@@ -126,3 +126,36 @@ func TestAlterCopyDefaultUsesInternalParserMode(t *testing.T) {
 		})
 	}
 }
+
+// Both expressions are valid without the backticks, but then reference x and y
+// instead of the single column named x-y. Compare bindings after replay.
+func TestShowCreateTableExpressionIdentifiers(t *testing.T) {
+	mock := newTestOptimizer(t)
+	source, err := buildTestCreateTableStmtForMode(t, mock, "create table t("+
+		"x int, y int, `x-y` int, `select` int, `a``b` int, "+
+		"g int as (`x-y`+1) stored, h int default (`x-y`+1), "+
+		"v int as (abs(`select`)+`a``b`) virtual, "+
+		"s varchar(32) default (concat(`x-y`, 'a\\\\b')), "+
+		"d int as (x-y+1) stored)", "")
+	require.NoError(t, err)
+	require.Contains(t, FindColumn(source.Cols, "g").GeneratedCol.OriginString, "`x-y`")
+	require.Contains(t, FindColumn(source.Cols, "h").Default.OriginString, "`x-y`")
+	require.Contains(t, FindColumn(source.Cols, "d").GeneratedCol.OriginString, "x - y")
+
+	for _, mode := range []string{"", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"} {
+		mock.ctxt.SetSqlModeOverride(mode)
+		ddl, parsed, err := ConstructCreateTableSQL(&mock.ctxt, source, nil, false, nil)
+		if parsed != nil {
+			parsed.Free()
+		}
+		require.NoError(t, err)
+		replayed, err := buildTestCreateTableStmtForMode(t, mock, ddl, mode)
+		require.NoError(t, err, ddl)
+		for _, name := range []string{"g", "h", "v", "s", "d"} {
+			before, after := FindColumn(source.Cols, name), FindColumn(replayed.Cols, name)
+			require.NotNil(t, after)
+			require.True(t, proto.Equal(before.Default.Expr, after.Default.Expr), "%s: %s", name, ddl)
+			require.True(t, proto.Equal(before.GeneratedCol.GetExpr(), after.GeneratedCol.GetExpr()), "%s: %s", name, ddl)
+		}
+	}
+}
