@@ -508,6 +508,9 @@ func (r *router) connect(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if accountHealth {
+		defer r.health.endConnect(r.health.beginConnect(cn))
+	}
 	// Creates a server connection.
 	sc, err := newServerConnContext(
 		ctx, cn, r.rebalancer, r.connectTimeout, r.sessionAllocator,

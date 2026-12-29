@@ -95,9 +95,8 @@ type cnBreaker struct {
 	// lastFailure is when the most recent failure was reported. It is used to
 	// detect idle entries that can be swept.
 	lastFailure time.Time
-	// lastAdmission tracks the most recent admission without changing cooldown
-	// timing. A pending connect must retain its breaker until it can report.
-	lastAdmission time.Time
+	// ordinaryInFlight counts selected connections still dialing or authenticating.
+	ordinaryInFlight int
 }
 
 // cnHealthChecker is a per-CN circuit breaker used by the router to avoid
@@ -185,7 +184,7 @@ func withCNHealthFailThreshold(threshold int) cnHealthOption {
 	}
 }
 
-// withCNHealthProbeWindow supplies the connect + auth budget for ordinary attempts and probes.
+// withCNHealthProbeWindow sets the reservation lifetime of a half-open probe.
 func withCNHealthProbeWindow(d time.Duration) cnHealthOption {
 	return func(h *cnHealthChecker) {
 		if d > 0 {
@@ -258,7 +257,7 @@ func (h *cnHealthChecker) cooldownFor(failures int) time.Duration {
 }
 
 // reportSuccess marks a CN as healthy, closing its breaker and clearing any
-// failure history. addr is used only for logging. It is nil-receiver safe.
+// failure history. It is nil-receiver safe.
 func (h *cnHealthChecker) reportSuccess(cn *CNServer) {
 	if h == nil {
 		return
@@ -287,7 +286,7 @@ func (h *cnHealthChecker) reportSuccess(cn *CNServer) {
 
 // reportFailure records a connect failure for a CN and, once the failure
 // threshold is reached, opens its breaker for an exponentially backed-off
-// cooldown. addr is used only for logging. It is nil-receiver safe.
+// cooldown. It is nil-receiver safe.
 func (h *cnHealthChecker) reportFailure(cn *CNServer) {
 	if h == nil {
 		return
@@ -337,21 +336,40 @@ func (h *cnHealthChecker) reportFailure(cn *CNServer) {
 	}
 }
 
-func (h *cnHealthChecker) admit(cn *CNServer, probe bool, b *cnBreaker) {
+// beginConnect attaches ordinary feedback to the generation at the start of
+// the actual dial. Probes already carry the reservation made by pick.
+func (h *cnHealthChecker) beginConnect(cn *CNServer) *cnBreaker {
+	if h == nil || cn.healthAttemptID != 0 {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	b := h.breakers[cn.uuid]
+	if b == nil {
+		h.nextGeneration++
+		b = &cnBreaker{generation: h.nextGeneration, lastFailure: h.now()}
+		h.breakers[cn.uuid] = b
+	}
+	if !b.openUntil.IsZero() {
+		return nil
+	}
+	b.ordinaryInFlight++
 	b.nextAttemptID++
 	cn.healthGeneration = b.generation
 	cn.healthAttemptID = b.nextAttemptID
-	b.lastAdmission = h.now()
-	if probe {
-		b.probeInFlight = true
-		b.probeAttemptID = cn.healthAttemptID
-		b.probeDeadline = b.lastAdmission.Add(h.probeWindow)
-	}
+	return b
 }
 
-// sweepStale bounds the breaker map under CN churn. Keep idle entries
-// through the last failure and admission TTLs, and never interrupt an active
-// cooldown or probe. The caller must hold h.mu.
+func (h *cnHealthChecker) endConnect(b *cnBreaker) {
+	if b == nil {
+		return
+	}
+	h.mu.Lock()
+	b.ordinaryInFlight--
+	h.mu.Unlock()
+}
+
+// sweepStale bounds the breaker map under CN churn. The caller holds h.mu.
 func (h *cnHealthChecker) sweepStale(now time.Time) {
 	if now.Sub(h.lastSweep) < h.sweepInterval {
 		return
@@ -363,15 +381,8 @@ func (h *cnHealthChecker) sweepStale(now time.Time) {
 		// otherwise the probe's later report would land on a fresh entry and
 		// reset its failure history.
 		probing := b.probeInFlight && now.Before(b.probeDeadline)
-		// Ordinary connections share the probe's connect + auth budget, which
-		// can exceed the idle TTL. A trip invalidates all ordinary admissions,
-		// so only a closed breaker needs this extra retention.
-		admissionTTL := h.staleTTL
-		if b.openUntil.IsZero() {
-			admissionTTL = max(admissionTTL, h.probeWindow)
-		}
-		if !inActiveCooldown && !probing &&
-			now.Sub(b.lastFailure) > h.staleTTL && now.Sub(b.lastAdmission) > admissionTTL {
+		ordinary := b.openUntil.IsZero() && b.ordinaryInFlight != 0
+		if !inActiveCooldown && !probing && !ordinary && now.Sub(b.lastFailure) > h.staleTTL {
 			delete(h.breakers, uuid)
 		}
 	}
@@ -411,16 +422,7 @@ func (h *cnHealthChecker) pick(cns []*CNServer) (candidates []*CNServer, allBusy
 	var probeBreaker *cnBreaker
 	for _, cn := range cns {
 		b := h.breakers[cn.uuid]
-		if b == nil {
-			h.nextGeneration++
-			hb := &cnBreaker{lastFailure: now, generation: h.nextGeneration}
-			h.breakers[cn.uuid] = hb
-			h.admit(cn, false, hb)
-			closed = append(closed, cn)
-			continue
-		}
-		if b.openUntil.IsZero() {
-			h.admit(cn, false, b)
+		if b == nil || b.openUntil.IsZero() {
 			closed = append(closed, cn)
 			continue
 		}
@@ -443,7 +445,12 @@ func (h *cnHealthChecker) pick(cns []*CNServer) (candidates []*CNServer, allBusy
 		// sweeping. This caps recovery traffic to one connection per CN per
 		// cooldown window, avoiding a thundering herd onto a CN that may still
 		// be unhealthy.
-		h.admit(probe, true, probeBreaker)
+		probeBreaker.nextAttemptID++
+		probe.healthAttemptID = probeBreaker.nextAttemptID
+		probe.healthGeneration = probeBreaker.generation
+		probeBreaker.probeInFlight = true
+		probeBreaker.probeAttemptID = probe.healthAttemptID
+		probeBreaker.probeDeadline = now.Add(h.probeWindow)
 		v2.ProxyConnectCNHealthProbeCounter.Inc()
 		v2.ProxyCNHealthCounter.WithLabelValues("probe").Inc()
 		// Bounded to one probe per CN per cooldown window, so this is safe to

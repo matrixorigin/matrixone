@@ -73,6 +73,7 @@ func (h *cnHealthChecker) fail(uuid string) {
 		return
 	}
 	if candidates, _ := h.pick([]*CNServer{cn}); len(candidates) > 0 {
+		defer h.endConnect(h.beginConnect(candidates[0]))
 		h.reportFailure(candidates[0])
 	}
 }
@@ -95,6 +96,7 @@ func (h *cnHealthChecker) ok(uuid string) {
 		return
 	}
 	if candidates, _ := h.pick([]*CNServer{cn}); len(candidates) > 0 {
+		defer h.endConnect(h.beginConnect(candidates[0]))
 		h.reportSuccess(candidates[0])
 	}
 }
@@ -353,6 +355,7 @@ func TestCNHealthChecker_ConcurrentFailuresDoNotExtendCooldown(t *testing.T) {
 	for range 6 {
 		got, allBusy := h.pick([]*CNServer{{uuid: "cn1"}})
 		require.False(t, allBusy)
+		defer h.endConnect(h.beginConnect(got[0]))
 		attempts = append(attempts, got[0])
 	}
 
@@ -500,10 +503,12 @@ func TestCNHealthChecker_SweepKeepsRecentOrdinaryAttempts(t *testing.T) {
 
 	// Create a healthy entry, then start two ordinary connects just before
 	// its original idle deadline.
-	h.pick([]*CNServer{{uuid: "cn1"}})
+	h.ok("cn1")
 	clock.advance(10*time.Minute - time.Second)
 	first, _ := h.pick([]*CNServer{{uuid: "cn1"}})
 	second, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+	defer h.endConnect(h.beginConnect(first[0]))
+	defer h.endConnect(h.beginConnect(second[0]))
 	clock.advance(2 * time.Second)
 	h.pick([]*CNServer{{uuid: "trigger"}})
 	require.Contains(t, h.breakers, "cn1")
@@ -531,11 +536,13 @@ func TestCNHealthChecker_SweepKeepsLongOrdinaryAttempts(t *testing.T) {
 	)
 	first, _ := h.pick([]*CNServer{{uuid: "cn1"}})
 	second, _ := h.pick([]*CNServer{{uuid: "cn1"}})
+	defer h.endConnect(h.beginConnect(first[0]))
+	defer h.endConnect(h.beginConnect(second[0]))
 	h.pick([]*CNServer{{uuid: "abandoned"}})
 	sweep := func() { h.pick([]*CNServer{{uuid: "trigger"}}) }
 
-	// Both ordinary attempts can still report after the idle TTL.
-	clock.advance(11 * time.Minute)
+	// Setup can outlive even the nominal combined dial and auth budget.
+	clock.advance(31 * time.Minute)
 	sweep()
 	require.Contains(t, h.breakers, "cn1")
 	h.reportFailure(first[0])
@@ -548,11 +555,24 @@ func TestCNHealthChecker_SweepKeepsLongOrdinaryAttempts(t *testing.T) {
 	clock.advance(11 * time.Minute)
 	sweep()
 	require.NotContains(t, h.breakers, "cn1")
-	require.Contains(t, h.breakers, "abandoned")
-
-	clock.advance(9 * time.Minute)
-	sweep()
 	require.NotContains(t, h.breakers, "abandoned")
+}
+
+func TestCNHealthChecker_UnselectedCandidateExpires(t *testing.T) {
+	clock := newFakeClock()
+	h := newCNHealthChecker(withCNHealthClock(clock.Now), withCNHealthFailThreshold(2), withCNHealthSweep(time.Minute, time.Second))
+	h.fail("a")
+	for range 3 {
+		clock.advance(25 * time.Second)
+		candidates, busy := h.pick([]*CNServer{{uuid: "a"}, {uuid: "b"}})
+		require.False(t, busy)
+		chosen := candidates[1]
+		active := h.beginConnect(chosen)
+		h.reportSuccess(chosen)
+		h.endConnect(active)
+	}
+	h.fail("a")
+	require.Zero(t, h.unhealthyCount(), "traffic to b must not preserve a's old failure")
 }
 
 func TestCNHealthChecker_ConcurrentAccess(t *testing.T) {
