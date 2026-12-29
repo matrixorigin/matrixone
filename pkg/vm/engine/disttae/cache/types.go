@@ -78,9 +78,12 @@ type CatalogCache struct {
 		ts timestamp.Timestamp
 	}
 	//tables and database is safe to be read concurrently.
-	tables                 *tableCache
-	databases              *databaseCache
-	residency              *schemaResidency
+	tables    *tableCache
+	databases *databaseCache
+	residency *schemaResidency
+	// accounts is nil if the cache holds the whole catalog.
+	accounts               *accountSet
+	accountBudget          int64
 	tableQueryProbePool    sync.Pool
 	databaseQueryProbePool sync.Pool
 }
@@ -103,6 +106,37 @@ type databaseCache struct {
 type tableCache struct {
 	data       *btree.BTreeG[*TableItem]
 	cpkeyIndex *btree.BTreeG[*TableItem]
+	// idIndex holds the live versions in data, ordered by table ID. It only
+	// finds candidate names: data decides whether a version is visible.
+	// Change data and idIndex together through set and delete.
+	idIndex *btree.BTreeG[*TableItem]
+}
+
+func newTableCache() *tableCache {
+	return &tableCache{
+		data:       btree.NewBTreeG(tableItemLess),
+		cpkeyIndex: btree.NewBTreeG(tableItemCPKeyLess),
+		idIndex:    btree.NewBTreeG(tableItemIDLess),
+	}
+}
+
+func (c *tableCache) set(item *TableItem) (old *TableItem, replaced bool) {
+	old, replaced = c.data.Set(item)
+	if replaced && !old.deleted && old.Id != item.Id {
+		c.idIndex.Delete(old)
+	}
+	if !item.deleted {
+		c.idIndex.Set(item)
+	}
+	return
+}
+
+func (c *tableCache) delete(item *TableItem) (removed *TableItem, ok bool) {
+	removed, ok = c.data.Delete(item)
+	if ok && !removed.deleted {
+		c.idIndex.Delete(removed)
+	}
+	return
 }
 
 type DatabaseItem struct {
@@ -310,6 +344,23 @@ func tableItemLess(a, b *TableItem) bool {
 		}
 	}
 	return a.Ts.Greater(b.Ts)
+}
+
+// tableItemIDLess orders the versions of one table from newest to oldest.
+func tableItemIDLess(a, b *TableItem) bool {
+	if a.Id != b.Id {
+		return a.Id < b.Id
+	}
+	if a.AccountId != b.AccountId {
+		return a.AccountId < b.AccountId
+	}
+	if !a.Ts.Equal(b.Ts) {
+		return a.Ts.Greater(b.Ts)
+	}
+	if a.DatabaseId != b.DatabaseId {
+		return a.DatabaseId < b.DatabaseId
+	}
+	return a.Name < b.Name
 }
 
 func databaseItemCPKeyLess(a, b *DatabaseItem) bool {

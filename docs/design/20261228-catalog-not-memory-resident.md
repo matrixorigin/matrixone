@@ -6,19 +6,21 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 
 | Phase | Work item | PR | Status |
 | --- | --- | --- | --- |
-| 0 | Design (this document) | #36604 | in review |
+| 0 | Design (this document) | #36604 | merged |
 | **1** | **TN: do not allocate empty or duplicate structures** | | |
-| 1.1 | Object lists start from shared empty trees; maps on first insert | #36605 | in review |
-| 1.2 | Tables share equal tombstone schemas | #36605 | in review |
+| 1.1 | Object lists start from shared empty trees; maps on first insert | #36605 | merged |
+| 1.2 | Tables share equal tombstone schemas | #36605 | merged |
 | **2** | **CN: look up tables by ID** | | |
-| 2.1 | In-memory ID index instead of a scan of the account | #36606 | in review |
-| 2.2 | `GetRelationById` opens the table without resolving its name again | | planned |
+| 2.1 | In-memory ID index instead of a scan of the account | #36606 | merged |
+| 2.2 | `GetRelationById` opens the table without resolving its name again | #36611 | merged |
 | 2.3 | Resolve a name once, when binding; use the ID afterwards | | planned |
 | **3** | **CN: nothing resident per table** | | |
-| 3.1 | Load a definition by version from the catalog tables; compare with the resident copy in tests | | planned |
-| 3.2 | Account indexes, built on first use and evictable; change filter | | planned |
-| 3.3 | Startup without replaying `mo_tables` or `mo_columns` | | planned |
+| 3.1 | Load an account when it is first used, and evict it; compare with a cache of the whole catalog in tests | #36612 | merged |
+| 3.2 | Load definitions separately, so that an account with very many tables loads fast and fits the budget | | planned |
+| 3.3 | Startup without replaying `mo_tables` or `mo_columns` | #36612 | merged |
 | 3.4 | One 640 MiB budget with metrics | | planned |
+| 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | in review |
+| 3.6 | A login subscribes the tables that it reads in parallel | #36613 | in review |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | | planned |
 | 4.2 | Checkpoint, GC, merge and storage usage stop walking all tables | | planned |
@@ -29,6 +31,9 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | in review |
 | 5.2 | Reduced-scale run after each phase | | planned |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
+| **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
+| 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
+| 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
 
@@ -108,14 +113,14 @@ A design that keeps even a compact entry for every table does not meet the goal:
 
 **Why the account is the unit.** `mo_tables` is sorted by (account, database, name), so one account is a contiguous key range. An account with 3,000 relations occupies one or two blocks. Every existing lookup by ID already passes the account, so no global ID index is needed. In a prototype, an index over 1M tables builds in 0.06 to 0.16 s from data already in memory, and answers a lookup in under 0.4 µs.
 
-**A lookup that misses** does not wait for a large account to be indexed. By name, it is a primary-key read of `mo_tables`. By ID, it reads the ID column over the account's key range. The account index is then built in the background if the account stays in use.
+**A lookup that misses** should not wait for a large account to be indexed. By name, it is a primary-key read of `mo_tables`. By ID, it reads the ID column over the account's key range. The account index is then built in the background if the account stays in use. Item 3.1 does wait: it loads the whole account, with its definitions, on first use. Item 3.2 changes this.
 
 #### Visibility and invalidation
 
 - **Coverage.** An account index is complete for its account from the snapshot it was built at to the applied logtail timestamp. Within that range, presence and absence are authoritative. Outside it, or without an index, a lookup reads the catalog tables at the requested snapshot. Absence is never inferred from a cache miss.
 - **Building** registers the account first, then reads at an applied snapshot. Logtail changes that arrive in between are queued for the account and applied before the index is published.
 - **Logtail** updates the indexes of cached accounts and drops nothing silently: a change to any account, cached or not, also advances the change filter.
-- **The change filter** is a fixed 4 MiB array of commit timestamps, indexed by a hash of (account, database, table). `HasNewerVersion` runs for every cached plan and relation, so it must not do I/O. It uses the account index if there is one, and the filter otherwise. A hash collision can only report a change that did not happen, which costs one reload.
+- **The change filter** is a fixed array of commit timestamps. Item 3.1 has 4,096 entries, indexed by account; item 3.2 may refine it to a hash of (account, database, table). `HasNewerVersion` runs for every cached plan and relation, so it must not do I/O. It uses the account index if there is one, and the filter otherwise. A hash collision can only report a change that did not happen, which costs one reload.
 - **Definitions cannot become stale.** A definition belongs to one version, identified by table ID and commit timestamp, and never changes. DDL creates a new version. A load that races with DDL still produces the definition of the version it was asked for.
 - **Loading** checks the ID and version of the row it reads. A mismatch or a missing row is an error, never "table does not exist". Concurrent loads of one version are shared, and no catalog lock is held during I/O.
 - **Publication.** Logtail applies changes under the existing catalog write guard and readiness rules. Statistics are published only if the table version is still current, as `WithTableVersion` ensures today.
@@ -153,8 +158,24 @@ Sub-item 4.1 is a detailed design. It must define which checkpoints a load may u
 
 - **CN: 640 MiB in total**, for account indexes, definitions and the change filter. Only the filter and the built-in definitions are permanent. The budget holds, for example, the indexes of 1,000 accounts with 3,000 relations each (about 340 MiB) and the encoded definitions of 1M tables (about 260 MiB).
 - **What counts.** Account indexes, decoded and encoded definitions, pinned ones, and loads in progress. Shared objects count once. This is wider than the current setting, which counts only eligible decoded definitions. The option keeps its name, and phase 3.4 documents the change. As today, it is an accounting target, not an RSS limit.
+- **Accounts (item 3.1)** have half of the budget, and decoded definitions the other half. The cache unloads idle accounts whenever it is over its half: after a load, when an account grows, and when one is released. Accounts being loaded are not counted yet, so at most 64 load at the same time. The last account stays loaded even if it is larger than the budget, because unloading it would only make each use load it again. Item 3.2 removes this exception.
 - **When the budget is full of pinned definitions,** a load still succeeds for its caller but is not cached. The number of concurrent loads stays bounded. A definition above the size limit (1/32 of the budget, at most 16 MiB) is handled the same way.
 - **TN: a fixed budget for open tables**, proposed as 1 GiB, or about 150,000 tables with one data object each. Tables that cannot be unloaded yet may exceed it. In that case the TN starts a checkpoint, which makes them unloadable. Until phase 4 the TN still grows with the number of tables, at about 5 KB each.
+
+### Restart time
+
+SQL must be ready within 1 s of a restart, whatever the number of tables. This happens once per restart, so it has lower priority than the latency of connections and of queries on cold tables. Reading what a restart needs is not the limit: with 169,000 relations, the TN reads its checkpoint in 50 ms. The rest is work per table, and waiting. Measured with phase 3 applied, with TN and CNs started together:
+
+| Step | Time | Removed by |
+| --- | ---: | --- |
+| TN: create all tables from the checkpoint (`Replay-Catalog`) | 2.48 s | 4.5 |
+| TN: apply the object lists of all tables | 0.57 s | 4.5 |
+| TN: replay the log | 0.83 s | 4.5 in part, 6.2 |
+| TN: from the end of log replay to open | 0.51 s | 4.2, 4.5, 6.2 |
+| CN: notice that the TN is ready | up to 1 s, here 0.86 s | 6.1 |
+| CN: start, bootstrap check, first login | about 0.6 s | 6.2 |
+
+Item 6.1 was measured alone against `main`, with 6 restarts each. The time from the end of `open-tae` on the TN until a CN noticed it went from 432 ms (21 to 951) to 19 ms (3 to 37), median and range. 50 ms is the pause between two checks, not a limit: a check that itself is slow adds its own time.
 
 ### Not part of this work
 
@@ -171,6 +192,7 @@ Component numbers are at 1M tables of the target shape. Every PR reports before/
 | 3 | CN catalog memory within 640 MiB, and unchanged when idle tables are added. First connection and first query within 0.5 s. Cold open at most 10 ms p50 and 50 ms p99 from local disk cache; object storage reported separately. Hot open no more than 5% slower than `main`. |
 | 4 | TN memory unchanged when unused tables are added. No catalog I/O in the ordered part of commit. TPC-C and sysbench within 3% of `main`. |
 | 5 | The acceptance test passes at full scale. |
+| 6 | SQL ready within 1 s of a restart, independent of the number of tables. |
 
 ## Acceptance test
 
@@ -190,11 +212,13 @@ Servers are restarted before the run, so that every table starts cold.
 - Cold open: the first select on a table, compared with the same select when warm **under the same load**. The first insert is reported separately, because it also opens the index tables.
 - Warm latency of each statement type, throughput, and errors.
 - Live heap and peak RSS of the TN and each CN, before and after. After a restart and before the load, they must not depend on the number of tables.
-- Creation rate and restart time.
+- Creation rate.
+- Restart time: from the start of the TN and CN processes, with the log service running, until both CNs answer a query.
 
 **Pass**
 
 - No errors and no wrong results.
+- SQL ready within 1 s of a restart.
 - Connect plus first query within 0.5 s p99, and the cold-open limits of phase 3.
 - CN catalog memory within 640 MiB, and the whole cluster runs on one 64 GB machine.
 - Warm latency and memory at full scale match a run with 1% of the accounts and the same sessions.
