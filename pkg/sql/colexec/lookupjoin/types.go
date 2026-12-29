@@ -58,8 +58,10 @@ type container struct {
 	// opened tells that build and join hold a round's state.
 	opened bool
 	// full tells that the join holds the whole table, for all later rounds.
-	full   bool
-	rounds int32
+	full bool
+	// finalLookup marks the one filtered scan that replaced a full build.
+	finalLookup bool
+	rounds      int32
 	// blocks is the number of blocks the lookups could have read so far.
 	blocks int
 	// lookedUp is the number of keys looked up so far.
@@ -81,7 +83,11 @@ type LookupJoin struct {
 	TableKey *plan.Expr
 	// TableBlocks and TableRows are the estimated size of the table.
 	TableBlocks, TableRows int
-	Open                   OpenScan
+	// LastRound and RowsPerKey are cost estimates for a bounded recursion.
+	// Zero means unknown. Neither determines when the recursion ends.
+	LastRound  int64
+	RowsPerKey float64
+	Open       OpenScan
 	// ReleaseScan releases what Open needs, once, together with the operator.
 	ReleaseScan func()
 
