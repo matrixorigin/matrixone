@@ -114,7 +114,7 @@ func TestBuildBloomfilter(t *testing.T) {
 	}
 }
 
-// gcTableExistenceRunner hands buildTableExistenceMap the real catalog while
+// gcTableExistenceRunner hands makeTableExists the real catalog while
 // letting the rest of the checkpoint.Runner surface stay inert. The racing
 // chain under test is entirely real: catalog entries, their MVCC chains, the
 // published iterators and the drop writer path.
@@ -125,8 +125,8 @@ type gcTableExistenceRunner struct {
 
 func (r *gcTableExistenceRunner) GetCatalog() *catalog.Catalog { return r.cat }
 
-// TestBuildTableExistenceMapConcurrentCatalogDrop is the owner
-// regression for the UT race on PR CI job 134540016566: buildTableExistenceMap
+// TestTableExistsConcurrentCatalogDrop is the owner
+// regression for the UT race on PR CI job 134540016566: the GC
 // read each table entry's MVCC chain head / payload / delete TS through
 // GetDeleteAtLocked without the entry lock while DBEntry.DropTableEntryByID
 // (handle DropRelationByID) inserts the delete node under the entry write
@@ -138,7 +138,7 @@ func (r *gcTableExistenceRunner) GetCatalog() *catalog.Catalog { return r.cat }
 // loop exercises the racing window; it is not a claim of a deterministic
 // interleaving, and under -race the pre-fix unlocked read fires on the very
 // chains this test mutates.
-func TestBuildTableExistenceMapConcurrentCatalogDrop(t *testing.T) {
+func TestTableExistsConcurrentCatalogDrop(t *testing.T) {
 	cat := catalog.MockCatalog(nil)
 	t.Cleanup(func() { require.NoError(t, cat.Close()) })
 	txnMgr := txnbase.NewTxnManager(
@@ -200,7 +200,17 @@ func TestBuildTableExistenceMapConcurrentCatalogDrop(t *testing.T) {
 
 	runner := &gcTableExistenceRunner{cat: cat}
 	build := func(t *testing.T) (map[uint64]bool, error) {
-		return buildTableExistenceMap(logtail.NewSnapshotMeta(), runner)
+		exists := makeTableExists(logtail.NewSnapshotMeta(), runner)
+		m := make(map[uint64]bool)
+		for _, id := range append(append([]uint64{1 << 40}, liveIDs...), victims...) {
+			if exists(dbEntry.ID, id) {
+				m[id] = true
+			}
+		}
+		if exists(1<<40, liveIDs[0]) || m[1<<40] {
+			return nil, errors.New("unknown table exists")
+		}
+		return m, nil
 	}
 
 	// Warm boundary: before any drop every live and victim table is present.
