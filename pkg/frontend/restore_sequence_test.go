@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
@@ -149,12 +150,121 @@ func TestRecreateTableSequenceUsesHistoricalSourceAccount(t *testing.T) {
 	}
 }
 
-func TestRestoreSequenceRequiresState(t *testing.T) {
-	ctx := t.Context()
-	info := &tableInfo{dbName: "db", tblName: "s", relKind: catalog.SystemSequenceRel}
-	_, err := fillTableCreateSQLsForRestore(ctx, "", "snapshot", []*tableInfo{info},
-		func(*tableInfo) (string, error) { return "", moerr.NewNoSuchTable(ctx, "db", "s") })
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable))
+func TestRestoreSequenceHistory(t *testing.T) {
+	const (
+		source   = uint32(10)
+		target   = uint32(20)
+		ts       = int64(12345)
+		typeSQL  = "select mo_show_visible_bin(atttyp, 2) from mo_catalog.mo_columns {MO_TS = 12345} where att_database = 'db' and att_relname = 's' and attname = 'last_seq_num'"
+		stateSQL = "select `min_value`, `max_value`, `start_value`, `increment_value`, `cycle` from `db`.`s` {MO_TS = 12345}"
+		ddl      = "create sequence `db`.`s` as BIGINT increment by -3 minvalue -100 maxvalue 1 start with -7 no cycle"
+		copySQL  = "insert into `db`.`s` select * from `db`.`s` {MO_TS = 12345}"
+	)
+	snapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}, Tenant: &plan.SnapshotTenant{TenantID: source}}
+	newHistory := func() *sequenceRestoreExec {
+		bh := &sequenceRestoreExec{backgroundExecTest: &backgroundExecTest{}}
+		bh.init()
+		bh.sql2result[buildTableInfoListSQL("db", "s", *snapshot.TS, source)] = newMrsForRestoreStringRows(
+			[]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{{"s", "BASE TABLE", catalog.SystemSequenceRel, ""}})
+		bh.sql2result[typeSQL] = newMrsForRestoreStringRows([]string{"type"}, [][]interface{}{{"BIGINT"}})
+		bh.sql2result[stateSQL] = newMrsForRestoreStringRows(
+			[]string{"min_value", "max_value", "start_value", "increment_value", "cycle"}, [][]interface{}{{"-100", "1", "-7", "-3", "false"}})
+		return bh
+	}
+
+	t.Run("snapshot reads as historical tenant", func(t *testing.T) {
+		bh := newHistory()
+		infos, err := getTableInfos(defines.AttachAccountId(t.Context(), target), "", bh, snapshot, "db", "s")
+		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		require.Equal(t, ddl, infos[0].createSql)
+		require.Equal(t, []uint32{source, source, source}, bh.executionAccountIDs)
+	})
+
+	t.Run("PITR replaces a view in the same account", func(t *testing.T) {
+		ctx := defines.AttachAccountId(t.Context(), source)
+		bh := newHistory()
+		infos, err := getTableInfoWithPitr(ctx, "", bh, "pitr", ts, "db", "s")
+		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		require.Equal(t, ddl, infos[0].createSql)
+		bh.sql2result[fmt.Sprintf(checkTableIsMasterFormat, "'db'", "'s'")] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
+		setCurrentRestoreObject(bh.backgroundExecTest, "db", "s", source, catalog.SystemViewRel)
+		require.NoError(t, reCreateTableWithPitr(ctx, "", bh, "pitr", ts, infos[0]))
+		require.Contains(t, bh.executedSQLs, "drop view if exists `db`.`s`")
+		require.Equal(t, copySQL, bh.currentSql)
+		require.Equal(t, source, bh.from)
+		require.Equal(t, source, bh.to)
+	})
+
+	t.Run("timestamp restore replaces a table in the target account", func(t *testing.T) {
+		ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+		bh := newHistory()
+		info, err := getTableInfoFromTS(ctx, "", bh, "db", "s", ts, source, target)
+		require.NoError(t, err)
+		require.NotNil(t, info)
+		require.Equal(t, ddl, info.createSql)
+		require.Empty(t, bh.executionAccountIDs) // All historical reads use ExecRestore.
+		require.Equal(t, source, bh.from)
+		require.Equal(t, target, bh.to)
+		// Require a new ExecRestore call for the data copy.
+		bh.from, bh.to = 0, 0
+		setCurrentRestoreObject(bh.backgroundExecTest, "db", "s", target, catalog.SystemOrdinaryRel)
+		require.NoError(t, recreateTableFromTS(ctx, "", bh, info, ts, source, target))
+		require.Contains(t, bh.executedSQLs, "drop table if exists `db`.`s`")
+		require.Equal(t, copySQL, bh.currentSql)
+		require.Equal(t, source, bh.from)
+		require.Equal(t, target, bh.to)
+	})
+
+	for stage, query := range map[string]string{"type read error": typeSQL, "state read error": stateSQL} {
+		t.Run(stage, func(t *testing.T) {
+			bh := newHistory()
+			bh.sql2err[query] = context.Canceled
+			_, err := getTableInfos(t.Context(), "", bh, snapshot, "db", "s")
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, query, bh.currentSql)
+		})
+	}
+
+	for _, tc := range []struct {
+		name, sql string
+		rows      [][]interface{}
+		code      uint16
+	}{
+		{"missing type", typeSQL, nil, moerr.ErrNoSuchTable},
+		{"missing state", stateSQL, nil, moerr.ErrNoSuchTable},
+		{"invalid cycle", stateSQL, [][]interface{}{{"-100", "1", "-7", "-3", "?"}}, moerr.ErrInternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh := newHistory()
+			bh.sql2result[tc.sql].(*MysqlResultSet).Data = tc.rows
+			_, err := getTableInfos(t.Context(), "", bh, snapshot, "db", "s")
+			require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
+			require.Equal(t, tc.sql, bh.currentSql)
+		})
+	}
+}
+
+func TestRestoreSequenceStopsOnError(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 10)
+	info := &tableInfo{dbName: "db", tblName: "s", relKind: catalog.SystemSequenceRel, createSql: "create sequence `db`.`s`"}
+	for i, stage := range []string{"lookup", "create", "delete initial row", "copy history"} {
+		t.Run(stage, func(t *testing.T) {
+			bh := &backgroundExecTest{}
+			bh.init()
+			lookup := setCurrentRestoreObject(bh, "db", "s", 10, "")
+			steps := []string{
+				lookup, info.createSql,
+				"delete from `db`.`s` where true",
+				"insert into `db`.`s` select * from `db`.`s` {MO_TS = 100}",
+			}
+			failure := moerr.NewInternalError(ctx, stage)
+			bh.sql2err[steps[i]] = failure
+			require.ErrorIs(t, restoreSequence(ctx, bh, info, 100, 10, 10), failure)
+			require.Equal(t, steps[:i+1], bh.executedSQLs)
+		})
+	}
 }
 
 func TestRestoreSequenceDDLStaysInOuterTransaction(t *testing.T) {
