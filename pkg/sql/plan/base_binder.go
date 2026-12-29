@@ -10384,6 +10384,12 @@ func bindFuncExprImplByPlanExpr(
 				}
 			}
 
+			// Use the positive IN comparison for SET bitmaps. A standalone
+			// != can lose its exclusion when scan filters merge numeric domains.
+			// Negate just that comparison to retain per-item AND filtering.
+			mixedSetNotIn := name == "not_in" && (numericInLeft != nil ||
+				isSetDisplayValueExpr(args[0]) && validMySQLSpecialDisplayCall(args[0].GetF()) && isMixedNumericInList(name, args))
+
 			var newExpr *plan.Expr
 
 			if len(inExprList) > 1 || partitionIn {
@@ -10426,7 +10432,15 @@ func bindFuncExprImplByPlanExpr(
 				}
 				left := DeepCopyExpr(source)
 				left.AuxId = source.AuxId
-				comparison, err := bindMixedInListComparison(ctx, operator, left, candidate, exactSingleComparison)
+				op := operator
+				negateBitmap := mixedSetNotIn && isNumericInCandidate(candidate)
+				if negateBitmap {
+					op = "="
+				}
+				comparison, err := bindMixedInListComparison(ctx, op, left, candidate, exactSingleComparison)
+				if err == nil && negateBitmap {
+					comparison, err = BindFuncExprImplByPlanExpr(ctx, "not", []*Expr{comparison})
+				}
 				if err != nil {
 					return nil, err
 				}

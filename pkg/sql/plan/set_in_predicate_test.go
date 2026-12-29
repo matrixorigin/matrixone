@@ -74,3 +74,36 @@ func TestSetMixedInComparisonDomains(t *testing.T) {
 		})
 	}
 }
+
+func TestSetMixedNotInScanFilter(t *testing.T) {
+	ctx := enumNumericMockContext(t, planpb.Type{Id: int32(types.T_int32)},
+		planpb.Type{Id: int32(types.T_uint64), Enumvalues: "a,b,c"})
+	q := buildPlanForEnumNumericQuery(t, ctx,
+		"select val from single_idx_t where val in (1,2,3) and val not in (1,'a,b')")
+	var filter *Expr
+	for _, node := range q.Nodes {
+		if node.NodeType == planpb.Node_TABLE_SCAN {
+			filter = colexec.RewriteFilterExprList(node.FilterList)
+			break
+		}
+	}
+	require.NotNil(t, filter)
+
+	proc := ctx.GetProcess()
+	input := batch.NewWithSize(1)
+	defer input.Clean(proc.Mp())
+	input.Vecs[0] = vector.NewVec(types.T_uint64.ToType(), proc.Mp())
+	for _, bitmap := range []uint64{1, 2, 3} {
+		require.NoError(t, vector.AppendFixed(input.Vecs[0], bitmap, false, proc.Mp()))
+	}
+	input.SetRowCount(3)
+	result, free, err := colexec.GetReadonlyResultFromExpression(proc, filter, []*batch.Batch{input})
+	require.NoError(t, err)
+	defer free()
+
+	// The bitmap excludes 1 and the label excludes 3. Only 2 survives.
+	for i, want := range []bool{false, true, false} {
+		require.False(t, result.IsNull(uint64(i)))
+		require.Equal(t, want, vector.GetFixedAtWithTypeCheck[bool](result, i), "bitmap %d", i+1)
+	}
+}
