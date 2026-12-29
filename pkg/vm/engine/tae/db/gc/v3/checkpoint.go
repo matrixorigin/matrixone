@@ -515,22 +515,30 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	)
 	c.updateScanWaterMark(ckp)
 	compacted := c.checkpointCli.GetCompacted()
+	var snapshots *logtail.SnapshotInfo
 	var pitrs *logtail.PitrInfo
 	if acctFile != "" || compacted != nil {
 		pitrs, err = c.GetPITRsLocked(ctx)
 		if err != nil {
 			return err
 		}
+		snapshots, err = c.mutation.snapshotMeta.GetSnapshot(
+			ctx, c.sid, c.fs, c.mp, c.mutation.backupProtectionSnapshot.points...,
+		)
+		if err != nil {
+			logutil.Error("GC-REPLAY-GET-SNAPSHOT_ERROR", zap.String("task", c.TaskNameLocked()), zap.Error(err))
+			return err
+		}
 	}
 	if acctFile != "" {
-		// Recover ownership once, before any PITR-based filtering. The
+		// Recover ownership once, before snapshot or PITR filtering. The
 		// incremental path obtains it while consuming the same catalog rows.
 		var readers []*logtail.CKPReader
 		for _, entry := range c.checkpointCli.GetAllCheckpointsForBackup(compacted) {
 			readers = append(readers, logtail.NewCKPReaderWithTableID_V2(
 				entry.GetVersion(), entry.GetLocation(), catalog.MO_TABLES_ID, c.mp, c.fs))
 		}
-		if err = c.mutation.snapshotMeta.ReplayPitrParents(ctx, c.fs, c.mp, pitrs.MinTS(), readers); err != nil {
+		if err = c.mutation.snapshotMeta.ReplayTableOwners(ctx, c.fs, c.mp, pitrs.MinTS(), snapshots, readers); err != nil {
 			return err
 		}
 	}
@@ -539,18 +547,6 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		end := compacted.GetEnd()
 		c.updateCheckpointGCWaterMark(&end)
 
-		var snapshots *logtail.SnapshotInfo
-		snapshots, err = c.GetSnapshotsLocked()
-		if err != nil {
-			logutil.Error(
-				"GC-REPLAY-GET-SNAPSHOT_ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Duration("duration", time.Since(start)),
-				zap.String("checkpoint", compacted.String()),
-				zap.Error(err),
-			)
-			return
-		}
 		_, sarg, _ := fault.TriggerFault("replay error UT")
 		if sarg != "" {
 			err = moerr.NewInternalErrorNoCtxf("GC-REPLAY-GET-CHECKPOINT-DATA-ERROR %s", sarg)

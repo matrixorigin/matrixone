@@ -347,10 +347,6 @@ func (m *CheckpointMeta) String() string {
 	return s
 }
 
-type CheckpointData struct {
-	bats [MaxIDX]*batch.BatchWithDeletes
-}
-
 func LoadBlkColumnsByMeta(
 	version uint32,
 	cxt context.Context,

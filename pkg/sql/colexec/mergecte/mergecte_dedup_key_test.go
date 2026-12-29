@@ -151,6 +151,37 @@ func TestMergeCTEDedupKeysKeepFirstRow(t *testing.T) {
 	}
 }
 
+// The same self-loop must raise a depth error if the session limit is
+// lowered between executions, even though it reaches no new vertex.
+func TestMergeCTEFirstVisitRechecksDepth(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := &MergeCTE{NodeCnt: 1, Distinct: true, FirstVisitKeys: pathKeys, FirstVisitBound: 1}
+	t.Cleanup(func() {
+		freeMergeCTEChildren(arg, proc, true)
+		arg.Free(proc, true, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	for _, limit := range []int64{1, 0, 2} {
+		setMergeCTEDepth(proc, limit)
+		arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+			makePathBatch(t, proc, pathRow{0, 3, 1}),
+		}))
+		arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+			makePathBatch(t, proc, pathRow{1, 3, 1}), makePathMarker(t, proc),
+		}))
+		require.NoError(t, arg.Prepare(proc))
+		if limit == 0 {
+			_, err := runMergeCTEDepth(t, arg, proc)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrCheckRecursiveLevel), err)
+		} else {
+			require.Equal(t, [][]pathRow{{{0, 3, 1}}, nil}, runPathRounds(t, arg, proc))
+		}
+		arg.Reset(proc, false, nil)
+		freeMergeCTEChildren(arg, proc, false)
+	}
+}
+
 func TestMergeCTEDedupKeysRejectPositionOutsideRow(t *testing.T) {
 	for _, keys := range [][]int32{{3}, {0, -1}} {
 		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())

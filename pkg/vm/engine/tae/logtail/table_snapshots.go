@@ -16,6 +16,7 @@ package logtail
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"time"
 
@@ -123,6 +124,9 @@ type liveTables struct {
 	otherAccounts map[uint64]uint32
 	// infos has the tables for which more must be known.
 	infos map[uint64]*tableInfo
+	// snapshotTables has the database of the tables with a snapshot of a single
+	// table, by the ID that the snapshot has.
+	snapshotTables map[uint64]uint64
 }
 
 func (l *liveTables) get(dbID, tid uint64) *tableInfo {
@@ -182,6 +186,7 @@ func (t *TableSnapshots) load(ctx context.Context) error {
 	live := &liveTables{
 		ids: roaring64.New(), accounts: make(map[uint64]uint32),
 		otherAccounts: make(map[uint64]uint32), infos: make(map[uint64]*tableInfo),
+		snapshotTables: make(map[uint64]uint64),
 	}
 	t.sm.RLock()
 	defer t.sm.RUnlock()
@@ -198,7 +203,7 @@ func (t *TableSnapshots) load(ctx context.Context) error {
 		}
 	}
 	columns := []uint16{catalog2.MO_TABLES_REL_ID_IDX, catalog2.MO_TABLES_RELDATABASE_ID_IDX, catalog2.MO_TABLES_ACCOUNT_ID_IDX, catalog2.MO_TABLES_REL_NAME_IDX}
-	if len(t.pitr.tables) > 0 {
+	if len(t.pitr.tables)+len(t.snapshots.tables) > 0 {
 		columns = append(columns, catalog2.MO_TABLES_LOGICAL_ID_IDX)
 	}
 	if err := t.scan(ctx, columns, func(bat *batch.Batch, row int) error {
@@ -218,11 +223,12 @@ func (t *TableSnapshots) load(ctx context.Context) error {
 				live.infos[tid] = info
 			}
 		}
-		if len(t.snapshots.tables[tid]) > 0 {
-			live.infos[tid] = info
-		}
-		if len(columns) > 4 && underPitr(tid, pitrLogicalID(bat.Vecs[4], row)) {
-			pitrDatabases[dbID] = struct{}{}
+		if len(columns) > 4 {
+			logicalID := pitrLogicalID(bat.Vecs[4], row)
+			t.addSnapshotTable(live.snapshotTables, tid, logicalID, dbID)
+			if underPitr(tid, logicalID) {
+				pitrDatabases[dbID] = struct{}{}
+			}
 		}
 		return nil
 	}); err != nil {
@@ -350,17 +356,31 @@ func (t *TableSnapshots) getLocked(info *tableInfo, tid uint64) ([]types.TS, *ty
 	return applicable, t.pitrOfTableLocked(info)
 }
 
+// addSnapshotTable adds the database of a table if a snapshot of a single table has
+// its ID or its logical ID. TRUNCATE and a copying ALTER replace a table, and the
+// new one keeps the logical ID and the database.
+func (t *TableSnapshots) addSnapshotTable(databases map[uint64]uint64, tid, logicalID, dbID uint64) {
+	for _, id := range [...]uint64{tid, logicalID} {
+		if id != 0 && len(t.snapshots.tables[id]) > 0 {
+			databases[id] = dbID
+		}
+	}
+}
+
 // databaseSnapshotsLocked returns the snapshots of single tables in a database.
 func (t *TableSnapshots) databaseSnapshotsLocked(dbID uint64) []types.TS {
 	if t.byDatabase == nil {
 		t.byDatabase = make(map[uint64][]types.TS)
-		for tableID, tsList := range t.snapshots.tables {
-			info := t.sm.tableIDIndex[tableID]
-			if info == nil {
-				info = t.live.infos[tableID]
+		if len(t.snapshots.tables) > 0 {
+			databases := maps.Clone(t.live.snapshotTables)
+			if databases == nil {
+				databases = make(map[uint64]uint64)
 			}
-			if info != nil {
-				t.byDatabase[info.dbID] = append(t.byDatabase[info.dbID], tsList...)
+			for tid, info := range t.sm.tableIDIndex {
+				t.addSnapshotTable(databases, tid, info.owner.logicalID, info.dbID)
+			}
+			for tid, database := range databases {
+				t.byDatabase[database] = append(t.byDatabase[database], t.snapshots.tables[tid]...)
 			}
 		}
 	}
