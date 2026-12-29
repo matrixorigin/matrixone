@@ -203,6 +203,17 @@ func (cc *CatalogCache) AcquireAccount(ctx context.Context, account uint32) (Acc
 	}
 }
 
+// TryAcquireAccount is AcquireAccount for an account that is already loaded.
+func (cc *CatalogCache) TryAcquireAccount(account uint32) (AccountPin, bool) {
+	if cc.accounts == nil {
+		return AccountPin{}, true
+	}
+	if s := cc.accounts.pin(account); s != nil {
+		return AccountPin{cc, s}, true
+	}
+	return AccountPin{}, false
+}
+
 // pin returns nil if the account is not loaded.
 func (set *accountSet) pin(account uint32) *accountState {
 	v, ok := set.states.Load(account)
