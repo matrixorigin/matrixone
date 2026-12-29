@@ -43,4 +43,23 @@ with c as (select n from t where n <= 3) select n from c union all select n from
 -- @regex("(?m)^Sink [^\n]*\n[^\n]*inputRows=3 outputRows=3 [^\n]*\n[^\n]*->  Project", true)
 explain (analyze true) with c as (select n from t where n <= 3) select n from c union all select n from c order by n;
 
+-- Parallel edges, a cycle, a self-loop and a NULL destination. The anchor
+-- wins even when a later round returns to it. NULL cannot join back to 4.
+create table links(a bigint,b bigint);
+insert into links values (1,1),(1,2),(1,2),(2,1),(2,3),(2,null),(null,4),(3,3);
+set @saved_limit = @@cte_max_recursion_depth;
+set cte_max_recursion_depth = 4;
+prepare shortest from 'with recursive r(v,d) as (select cast(1 as bigint),0 union select b,d+1 from r join links on a=v where d<4) select v,min(d) as hops from r group by v order by v';
+execute shortest;
+-- The same plan must still raise the recursion error even when all
+-- vertices were reached within two hops.
+set cte_max_recursion_depth = 2;
+execute shortest;
+set cte_max_recursion_depth = 4;
+execute shortest;
+deallocate prepare shortest;
+set cte_max_recursion_depth = @saved_limit;
+-- Counting visits observes all five distinct depths for vertex 1.
+with recursive r(v,d) as (select cast(1 as bigint),0 union select b,d+1 from r join links on a=v where d<4) select min(d) as hops,count(*) as visits from r where v=1;
+
 drop database recursive_cte_analyze_rows;

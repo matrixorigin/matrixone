@@ -60,10 +60,11 @@ func TestDropAccountConcurrentPublicationGrant(t *testing.T) {
 			return n
 		}
 		defer func() {
-			cleanup, stop := context.WithTimeout(context.Background(), time.Minute)
-			defer stop()
 			for _, q := range []string{"drop publication if exists race32900p", "drop account if exists race32900a", "drop account if exists race32900b", "drop account if exists race32900keep", "drop database if exists race32900src"} {
+				// Dropping an account can take half a minute under -race.
+				cleanup, stop := context.WithTimeout(context.Background(), phaseTimeout)
 				_, err := left.ExecContext(cleanup, q)
+				stop()
 				if err != nil {
 					t.Errorf("cleanup %s: %v", q, err)
 				}
