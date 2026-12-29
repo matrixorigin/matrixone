@@ -24,338 +24,84 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Test_PlusFn_Int8 tests int8 addition with normal values, nulls, and overflow detection
-func Test_PlusFn_Int8(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// Test normal int8 addition
-	{
-		tc := tcTemp{
-			info: "select int8_col1 + int8_col2 with normal values",
+func Test_PlusFn_Numeric(t *testing.T) {
+	cases := []tcTemp{
+		arithmeticCase("int8", types.T_int8,
+			[]int8{10, -5, 0, 50, -60}, []int8{5, -10, 0, 30, -20}, []int8{15, -15, 0, 80, -80}),
+		{
+			info: "int8 NULL values",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{10, -5, 0, 50, -60}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{5, -10, 0, 30, -20}, []bool{false, false, false, false, false}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{10, 20, 0}, []bool{false, false, true}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{5, 0, 0}, []bool{false, true, false}),
 			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{15, -15, 0, 80, -80}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test int8 addition with NULL values
-	{
-		tc := tcTemp{
-			info: "select int8_col1 + int8_col2 with NULL values",
+			expect: NewFunctionTestResult(types.T_int8.ToType(), false, []int8{15, 0, 0}, []bool{false, true, true}),
+		},
+		{
+			info: "int8 overflow",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{10, 20, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{5, 0, 0}, []bool{false, true, false}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{127}, []bool{false}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{1}, []bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{15, 0, 0}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test int8 overflow: should return error
-	{
-		tc := tcTemp{
-			info: "select int8_col1 + int8_col2 with overflow",
+			expect: NewFunctionTestResult(types.T_int8.ToType(), true, []int8{0}, []bool{false}),
+		},
+		arithmeticCase("int16", types.T_int16,
+			[]int16{1000, -500, 0, 16000}, []int16{500, -200, 0, 16000}, []int16{1500, -700, 0, 32000}),
+		arithmeticCase("int32", types.T_int32,
+			[]int32{100000, -50000, 0, 1000000000},
+			[]int32{50000, -20000, 0, 1000000000},
+			[]int32{150000, -70000, 0, 2000000000}),
+		arithmeticCase("int64", types.T_int64,
+			[]int64{1000000000, -500000000, 0, 4000000000000000000},
+			[]int64{500000000, -200000000, 0, 4000000000000000000},
+			[]int64{1500000000, -700000000, 0, 8000000000000000000}),
+		arithmeticCase("uint8", types.T_uint8,
+			[]uint8{100, 50, 0, 128}, []uint8{50, 25, 0, 127}, []uint8{150, 75, 0, 255}),
+		{
+			info: "uint8 overflow",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{127}, []bool{false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{1}, []bool{false}),
+				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{255}, []bool{false}),
+				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{1}, []bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), true,
-				[]int8{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_PlusFn_Int16 tests int16 addition
-func Test_PlusFn_Int16(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int16_col1 + int16_col2",
+			expect: NewFunctionTestResult(types.T_uint8.ToType(), true, []uint8{0}, []bool{false}),
+		},
+		arithmeticCase("uint16", types.T_uint16,
+			[]uint16{30000, 1000, 0, 32767}, []uint16{30000, 500, 0, 32768}, []uint16{60000, 1500, 0, 65535}),
+		arithmeticCase("uint32", types.T_uint32,
+			[]uint32{2000000000, 1000000, 0, 2147483647},
+			[]uint32{2000000000, 500000, 0, 2147483648},
+			[]uint32{4000000000, 1500000, 0, 4294967295}),
+		arithmeticCase("uint64", types.T_uint64,
+			[]uint64{9000000000000000000, 1000000000, 0, 9223372036854775807},
+			[]uint64{9000000000000000000, 500000000, 0, 9223372036854775808},
+			[]uint64{18000000000000000000, 1500000000, 0, 18446744073709551615}),
+		arithmeticCase("bit", types.T_bit,
+			[]uint64{128, 64, 0, 100}, []uint64{64, 32, 0, 200}, []uint64{192, 96, 0, 300}),
+		arithmeticCase("float32", types.T_float32,
+			[]float32{10.5, -5.25, 0.0, 3.14159, 1.0},
+			[]float32{5.25, -2.75, 0.0, 2.71828, 2.5},
+			[]float32{15.75, -8.0, 0.0, 5.85987, 3.5}),
+		{
+			info: "float32 NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{1000, -500, 0, 16000}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{500, -200, 0, 16000}, []bool{false, false, false, false}),
+				NewFunctionTestInput(types.T_float32.ToType(), []float32{10.5, 0.0}, []bool{false, true}),
+				NewFunctionTestInput(types.T_float32.ToType(), []float32{5.25, 1.0}, []bool{false, false}),
 			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{1500, -700, 0, 32000}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_PlusFn_Int32 tests int32 addition
-func Test_PlusFn_Int32(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int32_col1 + int32_col2",
+			expect: NewFunctionTestResult(types.T_float32.ToType(), false, []float32{15.75, 0.0}, []bool{false, true}),
+		},
+		arithmeticCase("float64", types.T_float64,
+			[]float64{10.5, -5.25, 0.0, 3.14159265359, 1.23456789},
+			[]float64{5.25, -2.75, 0.0, 2.71828182846, 9.87654321},
+			[]float64{15.75, -8.0, 0.0, 5.85987448205, 11.1111111}),
+		{
+			info: "float64 NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{100000, -50000, 0, 1000000000}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{50000, -20000, 0, 1000000000}, []bool{false, false, false, false}),
+				NewFunctionTestInput(types.T_float64.ToType(), []float64{10.5, 0.0, 0.0}, []bool{false, true, false}),
+				NewFunctionTestInput(types.T_float64.ToType(), []float64{5.25, 1.0, 0.0}, []bool{false, false, true}),
 			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{150000, -70000, 0, 2000000000}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+			expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{15.75, 0.0, 0.0}, []bool{false, true, true}),
+		},
 	}
-}
-
-// Test_PlusFn_Int64 tests int64 addition
-func Test_PlusFn_Int64(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int64_col1 + int64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1000000000, -500000000, 0, 4000000000000000000}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{500000000, -200000000, 0, 4000000000000000000}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1500000000, -700000000, 0, 8000000000000000000}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_PlusFn_UInt8 tests uint8 addition with overflow detection
-func Test_PlusFn_UInt8(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// Test normal uint8 addition
-	{
-		tc := tcTemp{
-			info: "select uint8_col1 + uint8_col2 with normal values",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{100, 50, 0, 128}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{50, 25, 0, 127}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{150, 75, 0, 255}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test uint8 overflow: should return error
-	{
-		tc := tcTemp{
-			info: "select uint8_col1 + uint8_col2 with overflow",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{255}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), true,
-				[]uint8{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_PlusFn_UInt16 tests uint16 addition
-func Test_PlusFn_UInt16(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select uint16_col1 + uint16_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{30000, 1000, 0, 32767}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{30000, 500, 0, 32768}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{60000, 1500, 0, 65535}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_PlusFn_UInt32 tests uint32 addition
-func Test_PlusFn_UInt32(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select uint32_col1 + uint32_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{2000000000, 1000000, 0, 2147483647}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{2000000000, 500000, 0, 2147483648}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{4000000000, 1500000, 0, 4294967295}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_PlusFn_UInt64 tests uint64 addition
-func Test_PlusFn_UInt64(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select uint64_col1 + uint64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{9000000000000000000, 1000000000, 0, 9223372036854775807}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{9000000000000000000, 500000000, 0, 9223372036854775808}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{18000000000000000000, 1500000000, 0, 18446744073709551615}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_PlusFn_Bit tests bit type addition
-func Test_PlusFn_Bit(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select bit_col1 + bit_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(),
-					[]uint64{128, 64, 0, 100}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_bit.ToType(),
-					[]uint64{64, 32, 0, 200}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{192, 96, 0, 300}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_PlusFn_Float32 tests float32 addition
-func Test_PlusFn_Float32(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select float32_col1 + float32_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{10.5, -5.25, 0.0, 3.14159, 1.0}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{5.25, -2.75, 0.0, 2.71828, 2.5}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{15.75, -8.0, 0.0, 5.85987, 3.5}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float32 with NULL values
-	{
-		tc := tcTemp{
-			info: "select float32_col1 + float32_col2 with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{10.5, 0.0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{5.25, 1.0}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{15.75, 0.0}, []bool{false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_PlusFn_Float64 tests float64 addition
-func Test_PlusFn_Float64(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select float64_col1 + float64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{10.5, -5.25, 0.0, 3.14159265359, 1.23456789}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{5.25, -2.75, 0.0, 2.71828182846, 9.87654321}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{15.75, -8.0, 0.0, 5.85987448205, 11.1111111}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float64 with NULL values
-	{
-		tc := tcTemp{
-			info: "select float64_col1 + float64_col2 with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{10.5, 0.0, 0.0}, []bool{false, true, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{5.25, 1.0, 0.0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{15.75, 0.0, 0.0}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, plusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runArithmeticCases(t, plusFn, cases)
 }
 
 // Test_PlusFn_Decimal64 tests decimal64 addition

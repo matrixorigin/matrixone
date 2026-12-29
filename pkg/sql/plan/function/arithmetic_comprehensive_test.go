@@ -24,6 +24,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func arithmeticCase[T types.Ints | types.UInts | types.Floats](name string, oid types.T, left, right, want []T) tcTemp {
+	typ := oid.ToType()
+	return tcTemp{
+		info: name,
+		inputs: []FunctionTestInput{
+			NewFunctionTestInput(typ, left, nil),
+			NewFunctionTestInput(typ, right, nil),
+		},
+		expect: NewFunctionTestResult(typ, false, want, nil),
+	}
+}
+
+func runArithmeticCases(t *testing.T, fn fEvalFn, cases []tcTemp) {
+	t.Helper()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for _, tc := range cases {
+		t.Run(tc.info, func(t *testing.T) {
+			fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, fn)
+			ok, info := fc.RunAndFree()
+			require.True(t, ok, info)
+		})
+	}
+}
+
 // Test_PlusFn_DecimalZero tests decimal addition with zero values
 // This test catches the bug where decimal + 0.00 incorrectly returns NULL
 func Test_PlusFn_DecimalZero(t *testing.T) {

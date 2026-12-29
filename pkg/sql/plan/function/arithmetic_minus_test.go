@@ -23,338 +23,82 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Test_MinusFn_Int8 tests int8 subtraction with normal values, nulls, and overflow detection
-func Test_MinusFn_Int8(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// Test normal int8 subtraction
-	{
-		tc := tcTemp{
-			info: "select int8_col1 - int8_col2 with normal values",
+func Test_MinusFn_Numeric(t *testing.T) {
+	cases := []tcTemp{
+		arithmeticCase("int8", types.T_int8,
+			[]int8{10, 0, -5, 127, -128}, []int8{5, 0, -10, 1, -1}, []int8{5, 0, 5, 126, -127}),
+		{
+			info: "int8 NULL values",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{10, 0, -5, 127, -128}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{5, 0, -10, 1, -1}, []bool{false, false, false, false, false}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{10, 20, 0}, []bool{false, false, true}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{5, 0, 0}, []bool{false, true, false}),
 			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{5, 0, 5, 126, -127}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test int8 subtraction with NULL values
-	{
-		tc := tcTemp{
-			info: "select int8_col1 - int8_col2 with NULL values",
+			expect: NewFunctionTestResult(types.T_int8.ToType(), false, []int8{5, 0, 0}, []bool{false, true, true}),
+		},
+		{
+			info: "int8 overflow",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{10, 20, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{5, 0, 0}, []bool{false, true, false}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{-128}, []bool{false}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{1}, []bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{5, 0, 0}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test int8 overflow: should return error
-	{
-		tc := tcTemp{
-			info: "select int8_col1 - int8_col2 with overflow",
+			expect: NewFunctionTestResult(types.T_int8.ToType(), true, []int8{0}, []bool{false}),
+		},
+		arithmeticCase("int16", types.T_int16,
+			[]int16{1000, -500, 32767, 0}, []int16{500, -200, 1, 0}, []int16{500, -300, 32766, 0}),
+		arithmeticCase("int32", types.T_int32,
+			[]int32{100000, -50000, 2147483647, 0},
+			[]int32{50000, -20000, 1, 0},
+			[]int32{50000, -30000, 2147483646, 0}),
+		arithmeticCase("int64", types.T_int64,
+			[]int64{1000000000, -500000000, 9223372036854775807, 0},
+			[]int64{500000000, -200000000, 1, 0},
+			[]int64{500000000, -300000000, 9223372036854775806, 0}),
+		arithmeticCase("uint8", types.T_uint8,
+			[]uint8{255, 100, 10, 5}, []uint8{1, 50, 5, 5}, []uint8{254, 50, 5, 0}),
+		{
+			info: "uint8 underflow",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{-128}, []bool{false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{1}, []bool{false}),
+				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{0}, []bool{false}),
+				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{1}, []bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), true,
-				[]int8{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MinusFn_Int16 tests int16 subtraction
-func Test_MinusFn_Int16(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int16_col1 - int16_col2",
+			expect: NewFunctionTestResult(types.T_uint8.ToType(), true, []uint8{0}, []bool{false}),
+		},
+		arithmeticCase("uint16", types.T_uint16,
+			[]uint16{65535, 1000, 500}, []uint16{1, 500, 500}, []uint16{65534, 500, 0}),
+		arithmeticCase("uint32", types.T_uint32,
+			[]uint32{4294967295, 1000000, 500000}, []uint32{1, 500000, 500000}, []uint32{4294967294, 500000, 0}),
+		arithmeticCase("uint64", types.T_uint64,
+			[]uint64{18446744073709551615, 1000000000, 500000000},
+			[]uint64{1, 500000000, 500000000},
+			[]uint64{18446744073709551614, 500000000, 0}),
+		arithmeticCase("bit", types.T_bit,
+			[]uint64{255, 128, 64}, []uint64{1, 64, 64}, []uint64{254, 64, 0}),
+		arithmeticCase("float32", types.T_float32,
+			[]float32{10.5, -5.25, 0.0, 3.14159, math.MaxFloat32},
+			[]float32{5.25, -2.75, 0.0, 1.0, 1.0},
+			[]float32{5.25, -2.5, 0.0, 2.14159, math.MaxFloat32 - 1.0}),
+		{
+			info: "float32 NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{1000, -500, 32767, 0}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{500, -200, 1, 0}, []bool{false, false, false, false}),
+				NewFunctionTestInput(types.T_float32.ToType(), []float32{10.5, 0.0}, []bool{false, true}),
+				NewFunctionTestInput(types.T_float32.ToType(), []float32{5.25, 1.0}, []bool{false, false}),
 			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{500, -300, 32766, 0}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MinusFn_Int32 tests int32 subtraction
-func Test_MinusFn_Int32(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int32_col1 - int32_col2",
+			expect: NewFunctionTestResult(types.T_float32.ToType(), false, []float32{5.25, 0.0}, []bool{false, true}),
+		},
+		arithmeticCase("float64", types.T_float64,
+			[]float64{10.5, -5.25, 0.0, 3.14159265359, math.MaxFloat64},
+			[]float64{5.25, -2.75, 0.0, 1.0, 1.0},
+			[]float64{5.25, -2.5, 0.0, 2.14159265359, math.MaxFloat64 - 1.0}),
+		{
+			info: "float64 NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{100000, -50000, 2147483647, 0}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{50000, -20000, 1, 0}, []bool{false, false, false, false}),
+				NewFunctionTestInput(types.T_float64.ToType(), []float64{10.5, 0.0, 0.0}, []bool{false, true, false}),
+				NewFunctionTestInput(types.T_float64.ToType(), []float64{5.25, 1.0, 0.0}, []bool{false, false, true}),
 			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{50000, -30000, 2147483646, 0}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+			expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{5.25, 0.0, 0.0}, []bool{false, true, true}),
+		},
 	}
-}
-
-// Test_MinusFn_Int64 tests int64 subtraction
-func Test_MinusFn_Int64(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int64_col1 - int64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1000000000, -500000000, 9223372036854775807, 0}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{500000000, -200000000, 1, 0}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{500000000, -300000000, 9223372036854775806, 0}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MinusFn_UInt8 tests uint8 subtraction with underflow detection
-func Test_MinusFn_UInt8(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// Test normal uint8 subtraction
-	{
-		tc := tcTemp{
-			info: "select uint8_col1 - uint8_col2 with normal values",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{255, 100, 10, 5}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{1, 50, 5, 5}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{254, 50, 5, 0}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test uint8 underflow: should return error
-	{
-		tc := tcTemp{
-			info: "select uint8_col1 - uint8_col2 with underflow",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{0}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{1}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), true,
-				[]uint8{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MinusFn_UInt16 tests uint16 subtraction
-func Test_MinusFn_UInt16(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select uint16_col1 - uint16_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{65535, 1000, 500}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{1, 500, 500}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{65534, 500, 0}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MinusFn_UInt32 tests uint32 subtraction
-func Test_MinusFn_UInt32(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select uint32_col1 - uint32_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{4294967295, 1000000, 500000}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{1, 500000, 500000}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{4294967294, 500000, 0}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MinusFn_UInt64 tests uint64 subtraction
-func Test_MinusFn_UInt64(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select uint64_col1 - uint64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{18446744073709551615, 1000000000, 500000000}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1, 500000000, 500000000}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{18446744073709551614, 500000000, 0}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MinusFn_Bit tests bit type subtraction
-func Test_MinusFn_Bit(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select bit_col1 - bit_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(),
-					[]uint64{255, 128, 64}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_bit.ToType(),
-					[]uint64{1, 64, 64}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{254, 64, 0}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MinusFn_Float32 tests float32 subtraction
-func Test_MinusFn_Float32(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select float32_col1 - float32_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{10.5, -5.25, 0.0, 3.14159, math.MaxFloat32}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{5.25, -2.75, 0.0, 1.0, 1.0}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{5.25, -2.5, 0.0, 2.14159, math.MaxFloat32 - 1.0}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float32 with NULL values
-	{
-		tc := tcTemp{
-			info: "select float32_col1 - float32_col2 with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{10.5, 0.0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{5.25, 1.0}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{5.25, 0.0}, []bool{false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MinusFn_Float64 tests float64 subtraction
-func Test_MinusFn_Float64(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select float64_col1 - float64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{10.5, -5.25, 0.0, 3.14159265359, math.MaxFloat64}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{5.25, -2.75, 0.0, 1.0, 1.0}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{5.25, -2.5, 0.0, 2.14159265359, math.MaxFloat64 - 1.0}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float64 with NULL values
-	{
-		tc := tcTemp{
-			info: "select float64_col1 - float64_col2 with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{10.5, 0.0, 0.0}, []bool{false, true, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{5.25, 1.0, 0.0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{5.25, 0.0, 0.0}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, minusFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runArithmeticCases(t, minusFn, cases)
 }
 
 // Test_MinusFn_Decimal64 tests decimal64 subtraction

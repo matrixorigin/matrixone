@@ -23,374 +23,88 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Test_MultiFn_Int8 tests int8 multiplication with normal values, nulls, and overflow detection
-func Test_MultiFn_Int8(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// Test normal int8 multiplication
-	{
-		tc := tcTemp{
-			info: "select int8_col1 * int8_col2 with normal values",
+func Test_MultiFn_Numeric(t *testing.T) {
+	cases := []tcTemp{
+		arithmeticCase("int8", types.T_int8,
+			[]int8{5, -4, 0, 10, -10}, []int8{3, 2, 5, 0, -1}, []int8{15, -8, 0, 0, 10}),
+		{
+			info: "int8 NULL values",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{5, -4, 0, 10, -10}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{3, 2, 5, 0, -1}, []bool{false, false, false, false, false}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{5, 10, 0}, []bool{false, false, true}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{3, 0, 5}, []bool{false, true, false}),
 			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{15, -8, 0, 0, 10}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test int8 multiplication with NULL values
-	{
-		tc := tcTemp{
-			info: "select int8_col1 * int8_col2 with NULL values",
+			expect: NewFunctionTestResult(types.T_int8.ToType(), false, []int8{15, 0, 0}, []bool{false, true, true}),
+		},
+		{
+			info: "int8 overflow",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{5, 10, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{3, 0, 5}, []bool{false, true, false}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{64}, []bool{false}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{2}, []bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{15, 0, 0}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test int8 overflow: should return error
-	{
-		tc := tcTemp{
-			info: "select int8_col1 * int8_col2 with overflow",
+			expect: NewFunctionTestResult(types.T_int8.ToType(), true, []int8{0}, []bool{false}),
+		},
+		arithmeticCase("int16", types.T_int16,
+			[]int16{100, -50, 0, 256}, []int16{5, 4, 10, 2}, []int16{500, -200, 0, 512}),
+		arithmeticCase("int32", types.T_int32,
+			[]int32{1000, -500, 0, 65536}, []int32{50, 40, 100, 2}, []int32{50000, -20000, 0, 131072}),
+		arithmeticCase("int64", types.T_int64,
+			[]int64{1000000, -500000, 0, 123456789},
+			[]int64{500, 400, 1000, 2},
+			[]int64{500000000, -200000000, 0, 246913578}),
+		arithmeticCase("uint8", types.T_uint8,
+			[]uint8{10, 5, 0, 15}, []uint8{2, 3, 10, 2}, []uint8{20, 15, 0, 30}),
+		{
+			info: "uint8 overflow",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{64}, []bool{false}),
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{2}, []bool{false}),
+				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{128}, []bool{false}),
+				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{2}, []bool{false}),
 			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), true,
-				[]int8{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MultiFn_Int16 tests int16 multiplication
-func Test_MultiFn_Int16(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int16_col1 * int16_col2",
+			expect: NewFunctionTestResult(types.T_uint8.ToType(), true, []uint8{0}, []bool{false}),
+		},
+		arithmeticCase("uint16", types.T_uint16,
+			[]uint16{1000, 500, 0, 256}, []uint16{5, 4, 10, 2}, []uint16{5000, 2000, 0, 512}),
+		arithmeticCase("uint32", types.T_uint32,
+			[]uint32{100000, 50000, 0, 65536}, []uint32{50, 40, 100, 2}, []uint32{5000000, 2000000, 0, 131072}),
+		arithmeticCase("uint64", types.T_uint64,
+			[]uint64{1000000, 500000, 0, 123456789},
+			[]uint64{500, 400, 1000, 2},
+			[]uint64{500000000, 200000000, 0, 246913578}),
+		arithmeticCase("bit", types.T_bit,
+			[]uint64{10, 5, 0, 256}, []uint64{2, 3, 10, 2}, []uint64{20, 15, 0, 512}),
+		arithmeticCase("float32", types.T_float32,
+			[]float32{2.5, -3.0, 0.0, 1.5, 10.0},
+			[]float32{4.0, 2.0, 5.5, 2.0, 0.1},
+			[]float32{10.0, -6.0, 0.0, 3.0, 1.0}),
+		{
+			info: "float32 NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{100, -50, 0, 256}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{5, 4, 10, 2}, []bool{false, false, false, false}),
+				NewFunctionTestInput(types.T_float32.ToType(), []float32{2.5, 0.0}, []bool{false, true}),
+				NewFunctionTestInput(types.T_float32.ToType(), []float32{4.0, 5.5}, []bool{false, false}),
 			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{500, -200, 0, 512}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MultiFn_Int32 tests int32 multiplication
-func Test_MultiFn_Int32(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int32_col1 * int32_col2",
+			expect: NewFunctionTestResult(types.T_float32.ToType(), false, []float32{10.0, 0.0}, []bool{false, true}),
+		},
+		arithmeticCase("float32 special values", types.T_float32,
+			[]float32{1.0, -1.0, 2.0},
+			[]float32{0.0, 0.0, math.MaxFloat32 / 2},
+			[]float32{0.0, 0.0, math.MaxFloat32}),
+		arithmeticCase("float64", types.T_float64,
+			[]float64{2.5, -3.0, 0.0, 1.5, 10.0},
+			[]float64{4.0, 2.0, 5.5, 2.0, 0.1},
+			[]float64{10.0, -6.0, 0.0, 3.0, 1.0}),
+		{
+			info: "float64 NULL",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{1000, -500, 0, 65536}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{50, 40, 100, 2}, []bool{false, false, false, false}),
+				NewFunctionTestInput(types.T_float64.ToType(), []float64{2.5, 0.0, 0.0}, []bool{false, true, false}),
+				NewFunctionTestInput(types.T_float64.ToType(), []float64{4.0, 5.5, 0.0}, []bool{false, false, true}),
 			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{50000, -20000, 0, 131072}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+			expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{10.0, 0.0, 0.0}, []bool{false, true, true}),
+		},
+		arithmeticCase("float64 high precision", types.T_float64,
+			[]float64{3.14159265359, 2.71828182846, 1.41421356237},
+			[]float64{2.0, 3.0, 1.41421356237},
+			[]float64{6.28318530718, 8.15484548538, 2.0}),
 	}
-}
-
-// Test_MultiFn_Int64 tests int64 multiplication
-func Test_MultiFn_Int64(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int64_col1 * int64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1000000, -500000, 0, 123456789}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{500, 400, 1000, 2}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{500000000, -200000000, 0, 246913578}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MultiFn_UInt8 tests uint8 multiplication with overflow detection
-func Test_MultiFn_UInt8(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// Test normal uint8 multiplication
-	{
-		tc := tcTemp{
-			info: "select uint8_col1 * uint8_col2 with normal values",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{10, 5, 0, 15}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{2, 3, 10, 2}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{20, 15, 0, 30}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test uint8 overflow: should return error
-	{
-		tc := tcTemp{
-			info: "select uint8_col1 * uint8_col2 with overflow",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{128}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{2}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), true,
-				[]uint8{0}, []bool{false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MultiFn_UInt16 tests uint16 multiplication
-func Test_MultiFn_UInt16(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select uint16_col1 * uint16_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{1000, 500, 0, 256}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{5, 4, 10, 2}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{5000, 2000, 0, 512}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MultiFn_UInt32 tests uint32 multiplication
-func Test_MultiFn_UInt32(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select uint32_col1 * uint32_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{100000, 50000, 0, 65536}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{50, 40, 100, 2}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{5000000, 2000000, 0, 131072}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MultiFn_UInt64 tests uint64 multiplication
-func Test_MultiFn_UInt64(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select uint64_col1 * uint64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{1000000, 500000, 0, 123456789}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{500, 400, 1000, 2}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{500000000, 200000000, 0, 246913578}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MultiFn_Bit tests bit type multiplication
-func Test_MultiFn_Bit(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select bit_col1 * bit_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(),
-					[]uint64{10, 5, 0, 256}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_bit.ToType(),
-					[]uint64{2, 3, 10, 2}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{20, 15, 0, 512}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MultiFn_Float32 tests float32 multiplication
-func Test_MultiFn_Float32(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select float32_col1 * float32_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{2.5, -3.0, 0.0, 1.5, 10.0}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{4.0, 2.0, 5.5, 2.0, 0.1}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{10.0, -6.0, 0.0, 3.0, 1.0}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float32 with NULL values
-	{
-		tc := tcTemp{
-			info: "select float32_col1 * float32_col2 with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{2.5, 0.0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{4.0, 5.5}, []bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{10.0, 0.0}, []bool{false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float32 with special values
-	{
-		tc := tcTemp{
-			info: "select float32_col1 * float32_col2 with special values",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{1.0, -1.0, 2.0}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{0.0, 0.0, math.MaxFloat32 / 2}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{0.0, 0.0, math.MaxFloat32}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-}
-
-// Test_MultiFn_Float64 tests float64 multiplication
-func Test_MultiFn_Float64(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select float64_col1 * float64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2.5, -3.0, 0.0, 1.5, 10.0}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{4.0, 2.0, 5.5, 2.0, 0.1}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{10.0, -6.0, 0.0, 3.0, 1.0}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float64 with NULL values
-	{
-		tc := tcTemp{
-			info: "select float64_col1 * float64_col2 with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2.5, 0.0, 0.0}, []bool{false, true, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{4.0, 5.5, 0.0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{10.0, 0.0, 0.0}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float64 precision
-	{
-		tc := tcTemp{
-			info: "select float64_col1 * float64_col2 with high precision",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{3.14159265359, 2.71828182846, 1.41421356237}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{2.0, 3.0, 1.41421356237}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{6.28318530718, 8.15484548538, 2.0}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, multiFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runArithmeticCases(t, multiFn, cases)
 }
 
 // Test_MultiFn_Decimal64 tests decimal64 multiplication
