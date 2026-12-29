@@ -2910,15 +2910,21 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 			c.proc.GetTxnOperator(),
 		)
 	case plan.AlterPartitionType_TruncatePartitionTables:
-		stmt, _ := parsers.ParseOne(
-			c.proc.Ctx,
-			dialect.MYSQL,
-			qry.RawSQL,
-			c.getLower(),
-		)
-		var partitions []string
-		names := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionTruncatePartitionClause).PartitionNames
-		for _, p := range names {
+		stmt, err := parsers.ParseOneWithSQLMode(c.proc.Ctx, dialect.MYSQL, qry.RawSQL, c.getLower(), "PIPES_AS_CONCAT")
+		if err != nil {
+			return err
+		}
+		defer stmt.Free()
+		alter, ok := stmt.(*tree.AlterTable)
+		if !ok {
+			return moerr.NewInternalError(c.proc.Ctx, "invalid TRUNCATE PARTITION statement")
+		}
+		truncate, ok := alter.PartitionOption.(*tree.AlterPartitionTruncatePartitionClause)
+		if !ok || (!truncate.OnAllPartitions && len(truncate.PartitionNames) == 0) {
+			return moerr.NewInternalError(c.proc.Ctx, "invalid TRUNCATE PARTITION targets")
+		}
+		partitions := make([]string, 0, len(truncate.PartitionNames))
+		for _, p := range truncate.PartitionNames {
 			partitions = append(partitions, p.String())
 		}
 
