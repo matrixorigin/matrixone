@@ -2586,6 +2586,10 @@ func TestQuoteIdentifer(t *testing.T) {
 
 func TestQuoteExpressionIdentifiers(t *testing.T) {
 	quote := tree.WithQuoteIdentifierIf(IdentifierNeedsQuoting)
+	for _, name := range []string{"value", "graph", "property"} {
+		col := tree.NewUnresolvedColName(name)
+		require.Equal(t, name, tree.StringWithOpts(col, dialect.MYSQL, quote))
+	}
 	for _, name := range []string{"x-y", "two words", "1e3", "NuLl", "current_timestamp", "$a$b", "a.b", "列"} {
 		col := tree.NewUnresolvedColName(name)
 		require.Equal(t, "`"+name+"`", tree.StringWithOpts(col, dialect.MYSQL, quote))

@@ -280,6 +280,26 @@ func ParseWithSQLModeAndJSONTablePolicyWarnings(ctx context.Context, sql string,
 	return statements, warnings, err
 }
 
+// Only called for a single keyword token. Let the grammar distinguish a
+// column from a literal or a special function without duplicating keyword lists.
+func keywordIsColumnName(name string) bool {
+	stmt, err := ParseOne(context.Background(), "select "+name, 1)
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	sel, ok := stmt.(*tree.Select)
+	if !ok {
+		return false
+	}
+	clause, ok := sel.Select.(*tree.SelectClause)
+	if !ok || len(clause.Exprs) != 1 {
+		return false
+	}
+	col, ok := clause.Exprs[0].Expr.(*tree.UnresolvedName)
+	return ok && col.NumParts == 1 && strings.EqualFold(col.ColName(), name)
+}
+
 func ParseOne(ctx context.Context, sql string, lower int64) (tree.Statement, error) {
 	return ParseOneWithSQLMode(ctx, sql, lower, "")
 }

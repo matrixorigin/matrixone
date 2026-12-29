@@ -1389,8 +1389,8 @@ func toLowerASCII(value string) string {
 	return value
 }
 
-// IdentifierNeedsQuoting keeps only plain identifier tokens bare in replayable
-// expressions. A leading digit may start a number and $ may open a dollar string.
+// IdentifierNeedsQuoting preserves the historical spelling of ordinary
+// column references, including nonreserved keywords such as value.
 func IdentifierNeedsQuoting(name string) bool {
 	if name == "" || name[0] == '$' || !isLetter(uint16(name[0])) {
 		return true
@@ -1402,7 +1402,7 @@ func IdentifierNeedsQuoting(name string) bool {
 		}
 	}
 	token, found := keywords[toLowerASCII(name)]
-	return found && token != ID
+	return found && token != ID && !keywordIsColumnName(name)
 }
 
 func isLetter(ch uint16) bool {

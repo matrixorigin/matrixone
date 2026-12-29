@@ -169,18 +169,25 @@ func TestAlterCopyAffectedForeignKeyColumnsUsesFinalSourceTypes(t *testing.T) {
 func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 	for _, tc := range []struct {
 		name, clause, column, operand string
-		origin                        string
+		origin, baseName              string
 		scale                         int32
 		rounds, affected, rebind      bool
 	}{
 		{name: "comment", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3},
 		{name: "quoted origin", origin: "`x`", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3, affected: true},
+		{name: "value keyword", baseName: "value", origin: "value", clause: "modify g bigint as (`value`) stored comment 'doc'", column: "g", operand: "value", scale: 3},
+		{name: "graph keyword", baseName: "graph", origin: "graph", clause: "modify g bigint as (`graph`) stored comment 'doc'", column: "g", operand: "graph", scale: 3},
 		{name: "rename and reorder", clause: "change g renamed bigint as (x) stored after id", column: "renamed", operand: "x", scale: 3},
 		{name: "operand type change", clause: "modify x datetime(4)", column: "g", operand: "x", scale: 4, affected: true, rebind: true},
 		{name: "new expression", clause: "modify g bigint as (y) stored", column: "g", operand: "y", scale: 3, rounds: true, affected: true, rebind: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key, x datetime(3), y datetime(3), g bigint as (x) stored, unique key (g))")
+			base := "x"
+			if tc.baseName != "" {
+				base = "`" + tc.baseName + "`"
+			}
+			ddl := fmt.Sprintf("create table check_t(id int primary key, %[1]s datetime(3), y datetime(3), g bigint as (%[1]s) stored, unique key (g))", base)
+			mock := newCheckAlterOptimizer(t, ddl)
 			source := mock.ctxt.tables["check_t"]
 			source.Name2ColIndex = make(map[string]int32, len(source.Cols))
 			for i, col := range source.Cols {
