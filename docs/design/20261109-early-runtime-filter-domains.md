@@ -95,6 +95,11 @@ eager scan output before shuffle/routing. Existing static/residual predicates
 continue to execute with their established error and NULL semantics. Later reader
 integration uses ReaderFilterRequest/ReadWithFilter; it is a separate enabling PR.
 
+A [scan shared by paired EXISTS tests](paired-exists-scan.md) needs every
+visible row to establish which values occur under a key. A runtime filter
+from another join may reject a candidate that still matters to both tests.
+The shared scan applies that filter only after the group is complete.
+
 ## One domain, one physical filter
 
 Each execution generation owns one split-block Bloom filter (`BlockedFilter`)

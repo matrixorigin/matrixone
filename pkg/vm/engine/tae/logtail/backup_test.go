@@ -973,3 +973,61 @@ func TestRewriteCheckpointRejectsUnmatchedDataSortKey(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "sort key seqnum 1 not found in user columns")
 }
+
+// Sinker.Write copies its input. The rewrite still owns the metadata batches
+// when the destination accepts the checkpoint or returns a write error.
+func TestBackupRewriteReleasesInputBatches(t *testing.T) {
+	ctx := t.Context()
+	mp := engine.CheckpointAllocator
+	for _, tc := range []struct {
+		name         string
+		create, drop types.TS
+	}{
+		{"unchanged", types.BuildTS(20, 0), types.TS{}},
+		{"clear_delete", types.BuildTS(5, 0), types.BuildTS(30, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer src.Close(ctx)
+			data := NewCheckpointData_V2(mp, 0, src)
+			defer data.Close()
+			packer := types.NewPacker()
+			defer packer.Close()
+			// Populate both inputs of the split data/tombstone rewrite.
+			for _, kind := range []int8{ckputil.ObjectType_Data, ckputil.ObjectType_Tombstone} {
+				id := objectio.NewObjectid()
+				stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+				require.NoError(t, appendValToBatch(
+					0, 1001, 2001, kind, *stats, tc.create, tc.drop, packer, data.batch, mp,
+				))
+			}
+			loc, _, err := data.Sync(ctx, src)
+			require.NoError(t, err)
+			reader, err := GetCheckpointReader(ctx, "test", src, loc, CheckpointCurrentVersion)
+			require.NoError(t, err)
+
+			for _, mode := range []string{"success", "write_error"} {
+				t.Run(mode, func(t *testing.T) {
+					dst, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
+					require.NoError(t, err)
+					defer dst.Close(ctx)
+					var target fileservice.FileService = dst
+					if mode == "write_error" {
+						target = &persistThenErrorBackupFileService{FileService: dst, failOn: 1}
+					}
+					before := mp.CurrNB()
+					_, _, _, err = ReWriteCheckpointAndBlockFromKey(
+						ctx, "test", src, target, loc, reader, CheckpointCurrentVersion, types.BuildTS(15, 0),
+					)
+					if mode == "write_error" {
+						require.ErrorContains(t, err, "injected post-persist write failure")
+					} else {
+						require.NoError(t, err)
+					}
+					require.Equal(t, before, mp.CurrNB())
+				})
+			}
+		})
+	}
+}
