@@ -404,13 +404,20 @@ func (ctr *container) probe(
 
 	startRow := ctr.probeIdx
 	var marks []markProbeSlot
-	if ap.JoinType == plan.Node_MARK {
-		marks, err = ctr.indexMarkProbe(ap, proc, mpbat)
+	var ordered rangeProbe
+	if ap.JoinType == plan.Node_MARK && !ctr.probeScanValid {
+		ordered, err = newRangeProbe(proc, ap.NonEqCond, inbat, mpbat)
 		if err != nil {
 			return err
 		}
-		if marks != nil {
-			defer mpool.FreeSlice(proc.Mp(), marks)
+		if ordered == nil {
+			marks, err = ctr.indexMarkProbe(ap, proc, mpbat)
+			if err != nil {
+				return err
+			}
+			if marks != nil {
+				defer mpool.FreeSlice(proc.Mp(), marks)
+			}
 		}
 	}
 
@@ -427,7 +434,12 @@ func (ctr *container) probe(
 		switch ap.JoinType {
 		case plan.Node_MARK:
 			var matched, unknown bool
-			if marks != nil {
+			if ordered != nil {
+				matched, unknown, err = ordered(i)
+				if err != nil {
+					return err
+				}
+			} else if marks != nil {
 				offset := i - startRow
 				// marks has an extra slot for one-based group IDs.
 				// Yield even if a few bytes remain. Scanning the next
