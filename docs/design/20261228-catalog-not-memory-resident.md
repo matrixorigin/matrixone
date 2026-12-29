@@ -274,7 +274,14 @@ Acceptance of the merge:
 
 A table that nobody opens is not checked for merges. That is right: its objects do not change, and it was checked before it was unloaded. A table that is not open after a restart may have a merge pending from before it. Its first use opens it on the TN, also a read, because the CN subscribes to its logtail. Then it is registered and checked. Until then, no one waits for the merge.
 
-**State of disk GC (item 4.6).** `SnapshotMeta` has a record of about 350 bytes for every table, live or dropped, and copies all of them several times in each GC run. It needs the account, the database and the creation time of a table to find the snapshots that protect its files. For a live table, all of this is in `mo_tables`; only dropped tables need a record. The cache of storage usage has one entry for every table and needs the same change. This comes after 4.4, because a table entry needs 30 times as much.
+**State of disk GC (item 4.6), decided.** Disk GC does not keep, copy or write live tables. That list is too big for a big system.
+
+- *In memory and in the table file*: only dropped tables that a snapshot or PITR may still need, and the few tables that hold snapshots, PITRs and ISCP state. The file format does not change.
+- *Finding a dropped table*: a delete in `mo_tables` has the row ID of the old row. GC reads the table from there. The object still exists, because GC deletes no object that was dropped after its scan position. A delete with a later or simultaneous insert of the same ID is an ALTER.
+- *Live tables*: a GC run reads `mo_tables` once, as of its scan position, and keeps a bitmap of the IDs and a map from database to account. Only tables under a table-level PITR, and in `mo_catalog`, need more. The view is built from the checkpoints up to exactly the scan position, because the last global checkpoint can be newer. If it cannot be built, the run fails and deletes nothing.
+- *Downgrade*: an older version takes a table that is not in the file as unprotected, and can delete files that a snapshot or PITR of a live table needs. So a downgrade past this phase is not safe for them.
+
+*If one run is still too big*: GC can handle a part of the tables in each run, split by table ID, and the next part in the next run. This bounds memory and time of a run. It frees space later, and each part needs its own scan position. It becomes a phase of its own if the full-scale run (5.3) shows the need.
 
 **5. Unloading.** Every 5 s, a background job adds up the estimated memory of all open tables: 5 KB for each, and 1 KB for each object. If it exceeds the budget, the job selects clean tables that were not used since its last run, and unloads them down to 90% of the budget. A removed entry cannot be pinned again; who still has it opens the table again. Regular checkpoints make changed tables clean, so the job does not request one.
 
