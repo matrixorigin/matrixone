@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -817,6 +818,84 @@ func TestUpdateIgnoreRepeatedTargetGeneratedColumnProjection(t *testing.T) {
 			require.True(t, slices.ContainsFunc(built.GetQuery().Nodes, func(node *planpb.Node) bool {
 				return node.NodeType == planpb.Node_MULTI_UPDATE
 			}), "expected a write plan")
+		})
+	}
+}
+
+func TestMergeRepeatedTargetRejectsInvalidOldProjection(t *testing.T) {
+	const key = "a.g"
+	for _, tc := range []struct {
+		name     string
+		position func(width int32) int32
+	}{
+		{name: "missing"},
+		{name: "negative", position: func(int32) int32 { return -1 }},
+		{name: "past end", position: func(width int32) int32 { return width }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestOptimizer(t).CurrentContext()
+			stmt, err := mysql.ParseOne(ctx.GetContext(),
+				"UPDATE IGNORE constraint_test.t_on_update_gen a, constraint_test.t_on_update_gen b SET a.val=2, b.val=3", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			dmlCtx := NewDMLContext()
+			require.NoError(t, dmlCtx.ResolveUpdateTables(ctx, stmt.(*tree.Update)))
+			require.Equal(t, []string{"a", "b"}, dmlCtx.aliases)
+			require.Equal(t, dmlCtx.tableDefs[0].TblId, dmlCtx.tableDefs[1].TblId)
+
+			builder := NewQueryBuilder(planpb.Query_UPDATE, ctx, false, false)
+			bindCtx := NewBindContext(builder, nil)
+			tag := builder.genNewBindTag()
+			source := &planpb.Node{NodeType: planpb.Node_PROJECT, BindingTags: []int32{tag}}
+			oldPositions := make(map[string]int32)
+			colOffsets := make([]int32, len(dmlCtx.aliases))
+			for i, alias := range dmlCtx.aliases {
+				colOffsets[i] = int32(len(source.ProjectList))
+				inputTag := builder.genNewBindTag()
+				for j, col := range dmlCtx.tableDefs[i].Cols {
+					oldPositions[alias+"."+col.Name] = int32(len(source.ProjectList))
+					source.ProjectList = append(source.ProjectList, GetColExpr(col.Typ, inputTag, int32(j)))
+				}
+			}
+
+			// b contributes an effective generated assignment for g. The
+			// shared layout must reserve its counterpart in a using a's OLD g.
+			newPositions := make(map[string]int32)
+			for _, assigned := range []string{"a.val", "b.val", "b.g"} {
+				old := oldPositions[assigned]
+				newPositions[assigned] = old
+				oldPositions[assigned] = int32(len(source.ProjectList))
+				source.ProjectList = append(source.ProjectList, DeepCopyExpr(source.ProjectList[old]))
+			}
+			assigned := collectPhysicalTargetAssignedCols(dmlCtx, newPositions)
+			activePositions := make([]int32, len(dmlCtx.aliases))
+			for i := range activePositions {
+				activePositions[i] = int32(len(source.ProjectList))
+				source.ProjectList = append(source.ProjectList, makePlan2BoolConstExprWithType(true))
+			}
+			width := len(source.ProjectList)
+			id := builder.appendNode(source, bindCtx)
+
+			// Remove or corrupt only the OLD location. Slot zero is a.id,
+			// so a missing key must not silently use the map's zero value.
+			require.Positive(t, oldPositions[key])
+			require.Contains(t, oldPositions, "a.id")
+			require.Zero(t, oldPositions["a.id"])
+			if tc.position == nil {
+				delete(oldPositions, key)
+			} else {
+				oldPositions[key] = tc.position(int32(width))
+			}
+			_, merged, _, err := builder.mergeSamePhysicalTargetAssignments(
+				bindCtx, id, source, tag, dmlCtx, oldPositions, newPositions,
+				activePositions, assigned, colOffsets, true, true, true,
+			)
+			require.ErrorContains(t, err, "missing OLD update projection for repeated target column "+key)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+			require.Nil(t, merged)
+			require.NotContains(t, newPositions, key)
+			require.Len(t, source.ProjectList, width)
+			require.Len(t, builder.qry.Nodes, 1, "must reject before emitting any branches")
 		})
 	}
 }
