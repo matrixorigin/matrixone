@@ -374,7 +374,7 @@ func (s *Service) handle(ctx context.Context, req pb.Request,
 	case pb.GET_SHARD_INFO:
 		return s.handleGetShardInfo(ctx, req), pb.LogRecordResponse{}
 	case pb.GET_COMMITTED_SHARD_MEMBERSHIP:
-		return s.handleGetCommittedShardMembership(ctx, req), pb.LogRecordResponse{}
+		return handleGetCommittedShardMembership(ctx, req, s.store.nh.SyncGetShardMembership), pb.LogRecordResponse{}
 	case pb.UPDATE_CN_LABEL:
 		return s.handleUpdateCNLabel(ctx, req), pb.LogRecordResponse{}
 	case pb.UPDATE_CN_WORK_STATE:
@@ -471,7 +471,7 @@ func (s *Service) handleGetShardInfo(ctx context.Context, req pb.Request) pb.Res
 		req.LogRequest.ExcludeHardDownReplicaAddresses,
 	); !ok {
 		resp.ErrorCode, resp.ErrorMessage = toErrorCode(dragonboat.ErrShardNotFound)
-	} else {
+	} else if result.Replicas != nil {
 		resp.ShardInfo = &result
 	}
 	return resp
@@ -480,11 +480,15 @@ func (s *Service) handleGetShardInfo(ctx context.Context, req pb.Request) pb.Res
 // handleGetCommittedShardMembership reads Raft membership through a quorum.
 // Gossip and heartbeat membership can both lag a committed ADD; a restart
 // decision must never treat their agreement as proof that a voter was removed.
-func (s *Service) handleGetCommittedShardMembership(ctx context.Context, req pb.Request) pb.Response {
+func handleGetCommittedShardMembership(
+	ctx context.Context,
+	req pb.Request,
+	read func(context.Context, uint64) (*dragonboat.Membership, error),
+) pb.Response {
 	resp := getResponse(req)
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	membership, err := s.store.nh.SyncGetShardMembership(ctx, req.LogRequest.ShardID)
+	membership, err := read(ctx, req.LogRequest.ShardID)
 	if err != nil {
 		resp.ErrorCode, resp.ErrorMessage = toErrorCode(err)
 		return resp

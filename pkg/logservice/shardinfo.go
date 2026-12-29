@@ -176,8 +176,8 @@ func getCommittedShardMembership(
 }
 
 // queryShardInfoRaw issues the GET_SHARD_INFO RPC and returns the raw response
-// without applying the leader-known filter. ok=false means the queried peer
-// has no record of the shard in its gossip registry.
+// without applying the leader-known filter. A pending shard returns false, nil.
+// A missing shard returns ErrShardNotFound.
 func queryShardInfoRaw(
 	ctx context.Context,
 	sid string,
@@ -292,9 +292,10 @@ func (s *Service) getShardInfo(
 	}
 	shard, ok := r.GetShardInfo(shardID)
 	// During replay Dragonboat can publish the shard ID before its voters.
-	// Check the source view before applying any address filters.
+	// Preserve registry presence and leave Replicas nil for a pending shard.
+	// A published voter set gets a map even if every address is filtered out.
 	if !ok || len(shard.Nodes) == 0 {
-		return pb.ShardInfoQueryResult{}, false
+		return pb.ShardInfoQueryResult{}, ok
 	}
 	result := pb.ShardInfoQueryResult{
 		ShardID:  shard.ShardID,

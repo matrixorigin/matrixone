@@ -29,11 +29,13 @@ import (
 
 	"github.com/fagongzi/goetty/v2"
 	"github.com/lni/dragonboat/v4"
+	"github.com/lni/vfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 )
@@ -199,6 +201,136 @@ func TestShardDiscoveryHonorsCancellationDuringReconnect(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("discovery waited for the stalled reconnect after cancellation")
 	}
+}
+
+func startMembershipPeer(t *testing.T, reply func(pb.Request) pb.Response) string {
+	t.Helper()
+	cfg := Config{ServiceAddress: getTestServiceAddress(getTestServicePort())}
+	useRecoveryRPCSocket(t, &cfg)
+	addr := cfg.LogServiceServiceAddr()
+	codec := morpc.NewMessageCodec("", func() morpc.Message { return &RPCRequest{} },
+		morpc.WithCodecEnableChecksum(), morpc.WithCodecMaxBodySize(defaultMaxMessageSize))
+	server, err := morpc.NewRPCServer("membership-peer", addr, codec)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, server.Close()) })
+	server.RegisterRequestHandler(func(ctx context.Context, msg morpc.RPCMessage, _ uint64, session morpc.ClientSession) error {
+		req := msg.Message.(*RPCRequest)
+		resp := reply(req.Request)
+		resp.RequestID, resp.Method = req.RequestID, req.Method
+		return session.Write(ctx, &RPCResponse{Response: resp})
+	})
+	require.NoError(t, server.Start())
+	return addr
+}
+
+func TestHandleGetCommittedShardMembership(t *testing.T) {
+	req := pb.Request{Method: pb.GET_COMMITTED_SHARD_MEMBERSHIP, LogRequest: pb.LogRequest{ShardID: 1}}
+	view := &dragonboat.Membership{ConfigChangeID: 3}
+	read := func(_ context.Context, shardID uint64) (*dragonboat.Membership, error) {
+		require.Equal(t, req.LogRequest.ShardID, shardID)
+		return view, nil
+	}
+	resp := handleGetCommittedShardMembership(t.Context(), req, read)
+	require.ErrorIs(t, toError(t.Context(), resp), dragonboat.ErrShardNotReady)
+	require.Nil(t, resp.ShardInfo)
+
+	view.Nodes = map[uint64]dragonboat.Target{11: "store"}
+	resp = handleGetCommittedShardMembership(t.Context(), req, read)
+	require.NoError(t, toError(t.Context(), resp))
+	require.Equal(t, &pb.ShardInfoQueryResult{
+		ShardID:  1,
+		Epoch:    3,
+		Replicas: map[uint64]pb.ReplicaInfo{11: {UUID: "store"}},
+	}, resp.ShardInfo)
+}
+
+func TestGetCommittedShardMembershipEmptyReply(t *testing.T) {
+	// Simulate an older peer returning success even for an empty configuration.
+	addr := startMembershipPeer(t, func(req pb.Request) pb.Response {
+		assert.Equal(t, pb.GET_COMMITTED_SHARD_MEMBERSHIP, req.Method)
+		info := &pb.ShardInfoQueryResult{ShardID: req.LogRequest.ShardID, Epoch: 3}
+		if info.ShardID == 2 {
+			info.Replicas = map[uint64]pb.ReplicaInfo{11: {UUID: "store"}}
+		}
+		return pb.Response{ShardInfo: info}
+	})
+	members, epoch, err := getCommittedShardMembership(t.Context(), "", addr, 1)
+	require.ErrorIs(t, err, dragonboat.ErrShardNotFound)
+	require.Zero(t, epoch)
+	require.Nil(t, members)
+
+	members, epoch, err = getCommittedShardMembership(t.Context(), "", addr, 2)
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), epoch)
+	require.Equal(t, map[uint64]string{11: "store"}, members)
+}
+
+// A joining replica with no peers stays registered without acquiring voters.
+func newPendingHAKeeperService(t *testing.T) *Service {
+	t.Helper()
+	cfg := getServiceTestConfig()
+	rt := runtime.ServiceRuntime(cfg.UUID)
+	t.Cleanup(func() { runtime.CompareAndDeleteServiceBasedRuntime(cfg.UUID, rt) })
+	t.Cleanup(func() { vfs.ReportLeakedFD(cfg.FS, t) })
+	useRecoveryRPCSocket(t, &cfg)
+	s, err := NewService(cfg, newFS(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, s.Close()) })
+	require.NoError(t, s.store.startHAKeeperReplica(1, nil, true))
+	registry, ok := s.store.nh.GetNodeHostRegistry()
+	require.True(t, ok)
+	waitForRecovery(t, t.Context(), "pending HAKeeper in gossip", 10*time.Second, raftAttemptTimeout, func(context.Context) bool {
+		shard, found := registry.GetShardInfo(hakeeper.DefaultHAKeeperShardID)
+		return found && len(shard.Nodes) == 0
+	})
+	return s
+}
+
+func TestShardInfoDiscoveryStates(t *testing.T) {
+	original := getCheckerStateForShardInfo
+	t.Cleanup(func() { getCheckerStateForShardInfo = original })
+	getCheckerStateForShardInfo = func(_ context.Context, l *store) (*pb.CheckerState, error) {
+		return &pb.CheckerState{
+			Tick:     100000,
+			LogState: pb.LogState{Stores: map[string]pb.LogStoreInfo{l.id(): {Tick: 0}}},
+		}, nil
+	}
+	s := newPendingHAKeeperService(t)
+	ctx := t.Context()
+	addr := s.cfg.LogServiceServiceAddr()
+
+	_, ok, err := queryShardInfoRaw(ctx, "", addr, 1, false, true)
+	require.ErrorIs(t, err, dragonboat.ErrShardNotFound)
+	require.False(t, ok)
+
+	const pending = hakeeper.DefaultHAKeeperShardID
+	resp := s.handleGetShardInfo(ctx, pb.Request{Method: pb.GET_SHARD_INFO, LogRequest: pb.LogRequest{ShardID: pending}})
+	require.NoError(t, toError(ctx, resp))
+	require.Nil(t, resp.ShardInfo)
+	_, ok, err = queryShardInfoRaw(ctx, "", addr, pending, false, true)
+	require.NoError(t, err)
+	require.False(t, ok)
+	members, epoch, ok, err := getShardMembership(ctx, "", addr, pending)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, epoch)
+	require.Empty(t, members)
+
+	// Filtering the only expired address must preserve the published view.
+	require.NoError(t, s.store.startReplica(1, 11, map[uint64]dragonboat.Target{11: s.ID()}, false))
+	waitForRecovery(t, ctx, "published voter address", 10*time.Second, raftAttemptTimeout, func(ctx context.Context) bool {
+		info, ok := s.getShardInfo(ctx, 1, true, true)
+		return ok && info.Replicas[11].ServiceAddress == addr
+	})
+	filtered, ok, err := queryShardInfoRaw(ctx, "", addr, 1, false, true)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Empty(t, filtered.Replicas)
+	full, ok, err := queryShardInfoRaw(ctx, "", addr, 1, true, true)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, filtered.Epoch, full.Epoch)
+	require.Equal(t, map[uint64]pb.ReplicaInfo{11: {UUID: s.ID(), ServiceAddress: addr}}, full.Replicas)
 }
 
 func TestGetShardInfo(t *testing.T) {
