@@ -100,6 +100,9 @@ func (b pitrBinding) include(obj uint64) {
 	}
 }
 
+// HistoryStart is the earliest timestamp covered by any policy at this cut.
+func (p *BackupPITR) HistoryStart() types.TS { return p.floor }
+
 // AddCheckpoint receives the TN selection before any additional replay
 // prefix. A nil object list denotes a checkpoint omitted by TN.
 func (p *BackupPITR) AddCheckpoint(loc objectio.Location, version uint32, objects []*objectio.BackupObject) {

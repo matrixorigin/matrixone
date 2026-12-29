@@ -88,34 +88,46 @@ func backupPITR(ctx context.Context, exec executor.SQLExecutor, cut types.TS) (*
 	return history, nil
 }
 
-// Before the first compaction TN can return the global snapshot and its
-// suffix only. The global snapshot omits retired catalog objects. Recover
-// those rows from the same pinned roots as checkpoint replay, including
-// the original IDs of tables replaced by a full-table DELETE.
+// Snapshot replay uses the last global at or before the requested time.
+// Its entry can disappear from later metadata while its own file is still
+// selectable. Include the predecessor of the policy window and every global
+// in the window, plus the latest incremental metadata for the suffix.
+func pitrRoots(copied []*taeFile, floor, cut types.TS) ([]ioutil.TSRangeFile, types.TS) {
+	var latest ioutil.TSRangeFile
+	var compacted types.TS
+	var globals []ioutil.TSRangeFile
+	// copyCheckpointDir emits files in end timestamp order.
+	for _, f := range copied {
+		m := ioutil.DecodeTSRangeFile(path.Base(f.path))
+		if m.GetEnd().GT(&cut) {
+			continue
+		}
+		if m.IsCompactExt() {
+			compacted = *m.GetEnd()
+		} else if m.IsMetadataFile() {
+			latest = m
+			if m.GetStart().IsEmpty() {
+				if m.GetEnd().LE(&floor) {
+					globals = globals[:0]
+				}
+				globals = append(globals, m)
+			}
+		}
+	}
+	for len(globals) > 0 && globals[0].GetEnd().LE(&compacted) {
+		globals = globals[1:]
+	}
+	if len(globals) > 0 && latest.GetName() != globals[len(globals)-1].GetName() {
+		globals = append(globals, latest)
+	}
+	return globals, compacted
+}
+
 func addPITRPrefix(
 	ctx context.Context, sid string, dst fileservice.FileService,
 	copied []*taeFile, pitr *logtail.BackupPITR, cut types.TS,
 ) error {
-	var latest, global, compacted ioutil.TSRangeFile
-	// copyCheckpointDir emits files in end timestamp order.
-	for _, f := range copied {
-		m := ioutil.DecodeTSRangeFile(path.Base(f.path))
-		if m.IsCompactExt() {
-			compacted = m
-		} else if m.IsMetadataFile() {
-			latest = m
-			if m.GetStart().IsEmpty() {
-				global = m
-			}
-		}
-	}
-	if global.GetName() == "" {
-		return nil
-	}
-	roots := []ioutil.TSRangeFile{latest}
-	if latest.GetName() != global.GetName() {
-		roots = append(roots, global)
-	}
+	roots, compacted := pitrRoots(copied, pitr.HistoryStart(), cut)
 	for _, root := range roots {
 		entries, err := checkpoint.ReadEntriesFromMeta(ctx, sid, ioutil.GetCheckpointDir(), root.GetName(), 0, nil, engine.CheckpointAllocator, dst)
 		if err != nil {
@@ -123,7 +135,9 @@ func addPITRPrefix(
 		}
 		for _, e := range entries {
 			end := e.GetEnd()
-			if !(e.IsIncremental() || e.IsBackup()) || !end.GT(compacted.GetEnd()) || end.GT(&cut) {
+			// A metadata batch can also mention older, expired globals.
+			global := e.IsGlobal() && root.GetStart().IsEmpty() && end.EQ(root.GetEnd())
+			if !(e.IsIncremental() || e.IsBackup() || global) || !end.GT(&compacted) || end.GT(&cut) {
 				continue
 			}
 			loc := e.GetLocation()

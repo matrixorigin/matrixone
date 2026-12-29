@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
@@ -68,4 +69,26 @@ func TestBackupCatalogStart(t *testing.T) {
 	_, err = backupPITR(ctx, bad, cut)
 	require.Error(t, err)
 	require.Zero(t, mp.CurrNB())
+}
+
+func TestBackupPITRGlobalRoots(t *testing.T) {
+	ts := func(i int64) types.TS { return types.BuildTS(i, 0) }
+	meta := func(a, b int64) *taeFile { return &taeFile{path: ioutil.EncodeCKPMetadataFullName(ts(a), ts(b))} }
+	files := []*taeFile{meta(0, 10), meta(10, 19), meta(0, 20), meta(20, 29), meta(0, 30), meta(30, 35), meta(0, 40)}
+	check := func(f []*taeFile, start, cut int64, expected ...int64) {
+		t.Helper()
+		roots, _ := pitrRoots(f, ts(start), ts(cut))
+		require.Len(t, roots, len(expected))
+		for i, m := range roots {
+			require.Equal(t, ts(expected[i]), *m.GetEnd())
+		}
+	}
+	check(files, 15, 35, 10, 20, 30, 35)
+	check(files, 20, 35, 20, 30, 35)
+	check(files, 25, 30, 20, 30)
+	check(files, 31, 35, 30, 35)
+	check(files, 5, 40, 10, 20, 30, 40)
+	check(files[1:2], 10, 19)
+	compacted := &taeFile{path: ioutil.EncodeCompactCKPMetadataFullName(ts(0), ts(20))}
+	check(append([]*taeFile{compacted}, files...), 5, 35, 30, 35)
 }
