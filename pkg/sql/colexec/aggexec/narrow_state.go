@@ -289,13 +289,15 @@ func narrowArg[A sumAvgDecimalArg](v A) (int64, bool) {
 	return 0, false
 }
 
+const narrowSumChunks = 64
+
 // tryNarrowSum prepares typed chunk views before mutating any accumulator.
 func (exec *sumAvgDecExec[A, S]) tryNarrowSum(offset int, groups []uint64, args []A, vec *vector.Vector) (int, bool) {
 	type view struct {
 		cells     []int64
 		nullOwner *vector.Vector
 	}
-	var dir [64]view
+	var dir [narrowSumChunks]view
 	for i := range exec.state {
 		if len(exec.state[i].vecs) == 0 {
 			return 0, false
@@ -309,7 +311,7 @@ func (exec *sumAvgDecExec[A, S]) tryNarrowSum(offset int, groups []uint64, args 
 			dir[i].nullOwner = chunk
 		}
 	}
-	hasNull := vec.HasNull()
+	hasNull := vec != nil && vec.HasNull()
 	for i, grp := range groups {
 		if grp == GroupNotMatched || (hasNull && vec.IsNull(uint64(offset+i))) {
 			continue
@@ -345,12 +347,18 @@ func (exec *sumAvgDecExec[A, S]) tryNarrowSum(offset int, groups []uint64, args 
 // rows of one group in a call reach the same cache line.
 func (exec *sumAvgDecExec[A, S]) batchFillNarrowRows(offset int, groups []uint64, vec *vector.Vector) int {
 	args, _, isConst := fixedAggregateInput[A](vec)
-	if exec.isSum && !isConst && len(exec.state) <= 64 && len(groups) >= len(exec.state) {
+	return exec.fillNarrowArgs(offset, groups, args, vec, isConst)
+}
+
+// A nil vector indicates a non-NULL coefficient slice. The sum state
+// still has its own NULLs until each group receives a value.
+func (exec *sumAvgDecExec[A, S]) fillNarrowArgs(offset int, groups []uint64, args []A, vec *vector.Vector, isConst bool) int {
+	if exec.isSum && !isConst && len(exec.state) <= narrowSumChunks && len(groups) >= len(exec.state) {
 		if done, ok := exec.tryNarrowSum(offset, groups, args, vec); ok {
 			return done
 		}
 	}
-	hasNull := vec.HasNull()
+	hasNull := vec != nil && vec.HasNull()
 	lastX := -1
 	var sumVec *vector.Vector
 	var sums, cnts []int64

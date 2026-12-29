@@ -362,3 +362,93 @@ func TestNarrowSumStateOneRowBatchStaysNarrow(t *testing.T) {
 		})
 	}
 }
+
+// The argument is a non-NULL coefficient at the declared expression scale.
+// Compare every chunk with an executor that starts wide, including when the
+// first overflow occurs after a prefix of already committed additions.
+func TestGroupedDecimalInt64Argument(t *testing.T) {
+	const off = 2
+	param := types.New(types.T_decimal128, 38, 4)
+	for _, tc := range []struct {
+		name                   string
+		first, delta           int64
+		widenBefore, wideAfter bool
+	}{
+		{"fits", -75, 12, false, false},
+		{"overflow", 1<<63 - 1, 1, false, true},
+		{"underflow", -1 << 63, -1, false, true},
+		{"widen between evaluation and fill", 12, -7, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer func() { require.Zero(t, mp.CurrNB()) }()
+			want := newNarrowTestExec(t, mp, AggIdOfSum, param, true)
+			defer want.Free()
+			got := newNarrowTestExec(t, mp, AggIdOfSum, param, false)
+			defer got.Free()
+			f := got.(Int64DecimalFiller)
+			require.True(t, f.PrefersInt64Input())
+			if tc.widenBefore {
+				require.NoError(t, got.widenIfNarrow())
+			}
+			groups := []uint64{AggBatchSize + 1, GroupNotMatched, 1, narrowTestGroups, AggBatchSize + 1, 1, narrowTestGroups}
+			vals := []int64{123, 456, tc.first, 999, -73, 19, tc.delta, 15, -19}
+			v := vector.NewVec(param, mp)
+			defer v.Free(mp)
+			for _, x := range vals {
+				require.NoError(t, vector.AppendFixed(v, types.Decimal128{B0_63: uint64(x), B64_127: uint64(x >> 63)}, false, mp))
+			}
+			require.NoError(t, want.BatchFill(off, groups, []*vector.Vector{v}))
+			require.NoError(t, f.BatchFillInt64(off, groups, vals, nil))
+			require.Equal(t, !tc.wideAfter, f.PrefersInt64Input())
+			for i := range narrowTestChunks(t, got) {
+				require.Equal(t, partialBytes(t, want, i, mp), partialBytes(t, got, i, mp))
+			}
+			require.Equal(t, encodedFlush(t, want), encodedFlush(t, got))
+		})
+	}
+	mp := mpool.MustNewZero()
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	avg := newNarrowTestExec(t, mp, AggIdOfAvg, param, false)
+	defer avg.Free()
+	require.False(t, avg.(Int64DecimalFiller).PrefersInt64Input())
+}
+
+// Group growth and a spill reset can change the chunk count after the
+// argument has been evaluated. Neither should widen a sum that still fits.
+func TestGroupedDecimalInt64StateChanges(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	newSum := func(n int) *groupAggExec {
+		sum, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, types.New(types.T_decimal128, 38, 4))
+		require.NoError(t, err)
+		SyncAggregatorsToChunkSize([]AggFuncExec{sum}, AggBatchSize)
+		require.NoError(t, sum.GroupGrow(n))
+		return sum.(*groupAggExec)
+	}
+	const before = 64 * AggBatchSize
+	sum := newSum(before)
+	defer sum.Free()
+	require.True(t, sum.PrefersInt64Input())
+	vals := []int64{-32, 123, 456}
+	require.NoError(t, sum.BatchFillInt64(0, []uint64{before}, vals, nil))
+	require.NoError(t, sum.GroupGrow(1))
+	require.False(t, sum.PrefersInt64Input())
+	require.NoError(t, sum.BatchFillInt64(1, []uint64{before, before + 1}, vals, nil))
+	check := func(s *groupAggExec, i int, want int64) {
+		v := s.state[i/AggBatchSize].vecs[0]
+		require.True(t, isNarrow(v))
+		require.False(t, v.IsNull(uint64(i%AggBatchSize)))
+		require.Equal(t, want, vector.GetFixedAtWithTypeCheck[int64](v, i%AggBatchSize))
+	}
+	check(sum, before-1, 91)
+	check(sum, before, 456)
+
+	// A retry retains the evaluated coefficients but starts a new executor.
+	retry := newSum(33)
+	defer retry.Free()
+	require.False(t, retry.PrefersInt64Input())
+	require.NoError(t, retry.BatchFillInt64(0, []uint64{33, 1, 33}, vals, nil))
+	check(retry, 0, 123)
+	check(retry, 32, 424)
+}

@@ -4353,6 +4353,57 @@ func TestGroupDecimalAggregateArgumentFusion(t *testing.T) {
 	require.Equal(t, "556.200000", vector.GetFixedAtNoTypeCheck[types.Decimal256](results[0].Vecs[2], 0).Format(6))
 	require.Equal(t, "600.35", vector.GetFixedAtNoTypeCheck[types.Decimal128](results[0].Vecs[3], 0).Format(2))
 	require.Equal(t, "599.65", vector.GetFixedAtNoTypeCheck[types.Decimal128](results[0].Vecs[4], 0).Format(2))
+	t.Run("multiple chunks", func(t *testing.T) {
+		testGroupMultiChunkRevenue(t, makeSum(revenue))
+	})
+}
+
+// Force the same revenue argument through several chunks of group state.
+// The last batch revisits existing groups while the state is narrow.
+func testGroupMultiChunkRevenue(t *testing.T, sum aggexec.AggFuncExecExpression) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	op := newGroupOp(proc, []*plan.Expr{colExpr(2, types.T_int32)}, []aggexec.AggFuncExecExpression{sum})
+	child := colexec.NewMockOperator()
+	op.AppendChild(child)
+	defer func() { op.Free(proc, false, nil); child.Free(proc, false, nil); require.Zero(t, proc.Mp().CurrNB()) }()
+	for _, start := range []int{0, aggBatchSize, 0} {
+		b := batch.NewWithSize(3)
+		child.WithBatchs([]*batch.Batch{b})
+		b.Vecs[0] = vector.NewVec(types.New(types.T_decimal64, 15, 2), proc.Mp())
+		b.Vecs[1] = vector.NewVec(types.New(types.T_decimal64, 15, 2), proc.Mp())
+		b.Vecs[2] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
+		for i := range aggBatchSize {
+			require.NoError(t, vector.AppendFixed(b.Vecs[0], types.Decimal64(10000), false, proc.Mp()))
+			require.NoError(t, vector.AppendFixed(b.Vecs[1], types.Decimal64(5), false, proc.Mp()))
+			require.NoError(t, vector.AppendFixed(b.Vecs[2], int32(start+i), false, proc.Mp()))
+		}
+		b.SetRowCount(aggBatchSize)
+	}
+	require.NoError(t, op.Prepare(proc))
+	seen := make(map[int32]bool)
+	for {
+		result, err := vm.Exec(op, proc)
+		require.NoError(t, err)
+		if result.Batch == nil || result.Status == vm.ExecStop {
+			break
+		}
+		keys, sums := result.Batch.Vecs[0], result.Batch.Vecs[1]
+		require.Equal(t, int32(4), sums.GetType().Scale)
+		for i := range result.Batch.RowCount() {
+			key := vector.GetFixedAtWithTypeCheck[int32](keys, i)
+			require.False(t, seen[key])
+			seen[key] = true
+			expected := "95.0000"
+			if key < aggBatchSize {
+				expected = "190.0000"
+			}
+			require.Equal(t, expected, vector.GetFixedAtWithTypeCheck[types.Decimal256](sums, i).Format(4))
+		}
+	}
+	require.Len(t, seen, 2*aggBatchSize)
+	require.NotNil(t, op.ctr.aggArgInt64[0])
+	require.Nil(t, op.ctr.aggArgEvaluate[0].Vec[0])
 }
 
 func TestGroupShuffleHashReload(t *testing.T) {

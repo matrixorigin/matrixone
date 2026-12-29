@@ -116,8 +116,16 @@ func (exec *sumDecimal128FastExec) BatchFillInt64(offset int, groups []uint64, v
 	return nil
 }
 
+// A multi-chunk SUM can take the expression's int64 coefficients
+// directly instead of narrowing each value from a Decimal128 vector.
+func (exec *sumAvgDecExec[A, S]) narrowSumInput() bool {
+	var a A
+	_, decimal128 := any(a).(types.Decimal128)
+	return decimal128 && exec.isSum && exec.narrowState
+}
+
 func (exec *sumAvgDecExec[A, S]) PrefersInt64Input() bool {
-	return narrowDenseApplies(exec.state, false)
+	return narrowDenseApplies(exec.state, false) || exec.narrowSumInput() && len(exec.state) > 1 && len(exec.state) <= narrowSumChunks
 }
 
 func (exec *sumAvgDecExec[A, S]) BatchFillInt64(offset int, groups []uint64, vals []int64, counts *[RowCountSlots]int64) error {
@@ -126,6 +134,18 @@ func (exec *sumAvgDecExec[A, S]) BatchFillInt64(offset int, groups []uint64, val
 		if d.fillDecimal64(groups, int64AsDecimal64(vals), offset, -1, counts) {
 			return exec.foldNarrow(&d)
 		}
+	}
+	// Growth or a spill retry may have changed the chunk count after
+	// evaluation. Reuse the vector path's per-row fallback in that case.
+	if exec.narrowSumInput() {
+		sum := sumAvgDecExec[types.Decimal64, S]{aggExec: exec.aggExec, isSum: true}
+		done := sum.fillNarrowArgs(offset, groups, int64AsDecimal64(vals), nil, false)
+		if done == len(groups) {
+			return nil
+		}
+		// The prefix has already been added. Resume at the first wide add.
+		offset += done
+		groups = groups[done:]
 	}
 	if err := exec.widenIfNarrow(); err != nil {
 		return err
