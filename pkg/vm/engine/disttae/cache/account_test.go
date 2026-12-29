@@ -44,6 +44,7 @@ type accountModel struct {
 	packer      *types.Packer
 	whole, lazy *CatalogCache
 	applied     atomic.Int64
+	changed     [modelAccounts + 1]atomic.Int64 // last change of each account that both caches have
 	loads       atomic.Int64
 	tableLoads  atomic.Int64
 	complete    atomic.Int64 // lookups that the lazy cache could answer
@@ -279,6 +280,7 @@ func (m *accountModel) run(rnd *rand.Rand, commits int) {
 			m.dropTable(ts, account, "db", name)
 			m.createTable(ts, account, modelDatabaseID(account), "db", tbl.id, name, 0)
 		}
+		m.changed[account].Store(ts)
 		m.applied.Store(ts)
 	}
 }
@@ -345,6 +347,10 @@ func (m *accountModel) checkNewer(rnd *rand.Rand) error {
 	name := fmt.Sprintf("t%d", rnd.IntN(modelTables))
 	now := m.applied.Load()
 	at := now - rnd.Int64N(40)
+	if last := m.changed[account].Load(); last > at &&
+		!m.lazy.HasNewerVersion(&TableChangeQuery{AccountId: account, Ts: physical(at)}) {
+		return fmt.Errorf("missed change %d of account %d after %d", last, account, at)
+	}
 	lookup := func(ts int64) (*TableItem, bool) {
 		item := &TableItem{AccountId: account, DatabaseId: modelDatabaseID(account), Name: name, Ts: physical(ts)}
 		return item, m.whole.GetTable(item)
