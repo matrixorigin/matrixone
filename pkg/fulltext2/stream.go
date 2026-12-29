@@ -15,6 +15,7 @@
 package fulltext2
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 
@@ -161,6 +162,15 @@ func (s *streamSink) flush() {
 	s.includeCols = nil
 }
 
+func (s *streamSink) discard() {
+	if s.keys != nil {
+		PutColumnBuffer(s.keys)
+		s.keys = nil
+	}
+	s.scores = nil
+	s.includeCols = nil
+}
+
 // appendPkTo decodes the pk at ord from seg's docmap into k.Data with no boxing: a
 // fixed-width pk contributes its width bytes; a varlena pk its [u32 len][content] entry.
 func (s *Segment) appendPkTo(k *vectorindex.ColumnBuffer, fixedW int, ord int64) {
@@ -191,7 +201,12 @@ func (s *Segment) streamWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, 
 	if len(iters) == 0 {
 		return
 	}
-	for !sink.stopped {
+	for step := 0; !sink.stopped; step++ {
+		if step&0xff == 0 && gs.canceled() {
+			sink.err = context.Canceled
+			sink.stopped = true
+			return
+		}
 		minDoc := int64(math.MaxInt64)
 		for _, it := range iters {
 			if d := it.doc(); d < minDoc {
@@ -233,6 +248,7 @@ func (idx *Index) StreamQuery(pattern []byte, boolean bool, parser string, algo 
 		return nil
 	}
 	sink := newStreamSink(idx, wantInclude, filter, emit)
+	defer sink.discard()
 	p := normalizeParser(parser)
 
 	// Resolve the query the same way SearchQuery does, but prefer the streaming
@@ -288,7 +304,13 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 	// Pass 1: distinct live phrase df (filter-independent, matching SearchPhrase's df).
 	df := 0
 	for si, seg := range idx.segments {
-		for _, h := range seg.matchPhrase(slots) {
+		if idx.canceled() {
+			return context.Canceled
+		}
+		for hi, h := range seg.matchPhrase(slots) {
+			if hi&0xff == 0 && idx.canceled() {
+				return context.Canceled
+			}
 			if idx.isLive(si, h.ord) {
 				df++
 			}
@@ -301,8 +323,14 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 
 	// Pass 2: score + stream each live, WHERE-admitted match in doc order per segment.
 	for si, seg := range idx.segments {
+		if idx.canceled() {
+			return context.Canceled
+		}
 		allow := mkAllow(seg, filter)
-		for _, h := range seg.matchPhrase(slots) {
+		for hi, h := range seg.matchPhrase(slots) {
+			if hi&0xff == 0 && idx.canceled() {
+				return context.Canceled
+			}
 			if !idx.isLive(si, h.ord) {
 				continue
 			}
@@ -336,7 +364,9 @@ func (idx *Index) StreamBagOfWords(pattern []byte, parser string, algo ScoreAlgo
 	if !ok {
 		return nil // no resolvable tokens → nothing to stream
 	}
-	return idx.streamDisjunction(terms, algo, filter, newStreamSink(idx, wantInclude, filter, emit))
+	sink := newStreamSink(idx, wantInclude, filter, emit)
+	defer sink.discard()
+	return idx.streamDisjunction(terms, algo, filter, sink)
 }
 
 // streamDisjunction streams a pure OR of terms heap-free across all segments (global
@@ -346,6 +376,9 @@ func (idx *Index) StreamBagOfWords(pattern []byte, parser string, algo ScoreAlgo
 func (idx *Index) streamDisjunction(terms []clause, algo ScoreAlgo, filter *prefilter, sink *streamSink) error {
 	gs := idx.newGlobalStats()
 	for si, seg := range idx.segments {
+		if idx.canceled() {
+			return context.Canceled
+		}
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
 		seg.streamWAND(terms, algo, gs, allow, sink)
 		if sink.err != nil {

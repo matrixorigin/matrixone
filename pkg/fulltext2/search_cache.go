@@ -371,15 +371,15 @@ func (s *Fulltext2Search) prepare(proc *sqlexec.SqlProcess, query any, rt vector
 }
 
 // runTopK dispatches the bounded top-k search (ranked bag-of-words vs positional query).
-func (s *Fulltext2Search) runTopK(q Fulltext2Query, k int, pf *prefilter) ([]Result, error) {
+func (s *Fulltext2Search) runTopK(idx *Index, q Fulltext2Query, k int, pf *prefilter) ([]Result, error) {
 	var (
 		results []Result
 		err     error
 	)
 	if q.BagOfWords {
-		results, err = s.idx.SearchBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, k, pf)
+		results, err = idx.SearchBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, k, pf)
 	} else {
-		results, err = s.idx.SearchQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, k, pf)
+		results, err = idx.SearchQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, k, pf)
 	}
 	if err != nil || pf == nil || pf.scoreRange == nil {
 		return results, err
@@ -407,6 +407,8 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 		return []any{}, []float64{}, nil
 	}
 
+	searchIdx := s.idx.withDone(rt.EmitDone)
+
 	// No-LIMIT streaming path: when the caller passes an Emit callback (the TVF does this
 	// only for a query with no pushed LIMIT), yield every matching doc in bounded batches —
 	// no top-K heap, no materialization. Results are handed off through Emit, so return empty
@@ -416,9 +418,9 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 		wantInclude := len(rt.RequestedIncludeColumns) > 0
 		var serr error
 		if q.BagOfWords {
-			serr = s.idx.StreamBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
+			serr = searchIdx.StreamBagOfWords(q.Pattern, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
 		} else {
-			serr = s.idx.StreamQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
+			serr = searchIdx.StreamQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
 		}
 		if serr != nil {
 			return nil, nil, serr
@@ -426,7 +428,7 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 		return []any{}, []float64{}, nil
 	}
 
-	results, err := s.runTopK(q, k, pf)
+	results, err := s.runTopK(searchIdx, q, k, pf)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -468,7 +470,7 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 		return nil
 	}
 
-	results, err := s.runTopK(q, k, pf)
+	results, err := s.runTopK(s.idx.withDone(rt.EmitDone), q, k, pf)
 	if err != nil {
 		return err
 	}

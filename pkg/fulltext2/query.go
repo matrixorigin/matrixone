@@ -376,7 +376,7 @@ func (idx *Index) SearchQuery(pattern []byte, boolean bool, parser string, algo 
 	if err != nil {
 		return nil, err
 	}
-	return idx.SearchPhrase(slots, algo, k, filter), nil
+	return idx.searchPhrase(slots, algo, k, filter)
 }
 
 // SearchBagOfWords is the IN BM25 MODE path: it tokenizes the whole pattern and runs a
@@ -552,7 +552,11 @@ func tokenizePhraseSlots(tok tokenizer.Tokenizer, text []byte) []phraseSlot {
 // OR-group of its ngrams (which would over-match any doc sharing a single ngram).
 func buildBooleanQuery(query, parser string) (BoolQuery, error) {
 	var q BoolQuery
-	for _, rc := range scanBoolean(query) {
+	raws, err := scanBoolean(query)
+	if err != nil {
+		return q, err
+	}
+	for _, rc := range raws {
 		c, ok, err := rawToClauseParser(rc, parser)
 		if err != nil {
 			return q, err

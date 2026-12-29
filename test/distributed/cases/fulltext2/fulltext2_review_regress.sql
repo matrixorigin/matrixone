@@ -45,4 +45,9 @@ set @q = 'lazy';
 execute pb1 using @q;
 deallocate prepare pb1;
 
+-- #36813: guard BOOLEAN nesting depth so deeply nested groups return invalid input
+-- cleanly instead of overflowing the goroutine stack, while valid nesting still works.
+select id from b1 where match(body) against('((((fox))))' in boolean mode) order by id;
+select id from b1 where match(body) against('(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((fox)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))' in boolean mode);
+
 drop database ft2_review;

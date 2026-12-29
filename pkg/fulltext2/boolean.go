@@ -15,10 +15,21 @@
 package fulltext2
 
 import (
+	"context"
 	"math/bits"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
+)
+
+const (
+	// Hard parser bounds on BOOLEAN mode queries to prevent unbounded recursion
+	// (unrecoverable Go goroutine stack overflow) and per-group dense scratch
+	// amplification from deeply nested or huge query strings.
+	maxBooleanPatternBytes = 64 * 1024
+	maxBooleanNestingDepth = 64
+	maxBooleanClauseCount  = 1024
 )
 
 // docBitset is a dense per-doc-ord bitset (doc ords are dense in [0, N) per segment),
@@ -116,10 +127,10 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 		return nil, nil
 	}
 	if terms, ok := conjunctiveTerms(q); ok {
-		return s.searchConjunctiveTerms(terms, algo, k, allow, gs), nil
+		return s.searchConjunctiveTerms(terms, algo, k, allow, gs)
 	}
 	if terms, ok := disjunctiveTerms(q); ok {
-		return s.searchWAND(terms, algo, k, allow, gs), nil
+		return s.searchWAND(terms, algo, k, allow, gs)
 	}
 	return s.searchBooleanFull(q, algo, k, allow, gs)
 }
@@ -142,18 +153,24 @@ func conjunctiveTerms(q BoolQuery) ([]clause, bool) {
 // searchConjunctiveTerms shares a block cursor across duplicate terms. Probe
 // rare postings first, but accumulate scores in the original clause order so
 // repeated terms, weights and float32 rounding match evalBoolean exactly.
-func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) ([]Result, error) {
+	if gs.canceled() {
+		return nil, context.Canceled
+	}
 	byTerm := make(map[string]*wandIter, len(clauses))
 	byClause := make([]*wandIter, len(clauses))
 	iters := make([]*wandIter, 0, len(clauses))
 	defer func() { releaseWandIters(iters) }()
 	for i, c := range clauses {
+		if gs.canceled() {
+			return nil, context.Canceled
+		}
 		term := c.terms[0]
 		it := byTerm[term]
 		if it == nil {
 			pl, ok := s.lookup(term)
 			if !ok || pl.df() == 0 {
-				return nil
+				return nil, nil
 			}
 			it = newWandIter(pl)
 			iters = append(iters, it)
@@ -167,8 +184,13 @@ func (s *Segment) searchConjunctiveTerms(clauses []clause, algo ScoreAlgo, k int
 	driver := iters[0]
 	avgDocLen := gs.avgdl(s)
 	h := newTopKHeap(k, int64(driver.tp.df()))
+	step := 0
 candidates:
 	for !driver.atEnd() {
+		if step&0xff == 0 && gs.canceled() {
+			return nil, context.Canceled
+		}
+		step++
 		doc := driver.doc()
 		for _, probe := range iters[1:] {
 			if probe.doc() < doc {
@@ -194,7 +216,7 @@ candidates:
 		driver.idx++
 		driver.refresh()
 	}
-	return heapToResults(s, h)
+	return heapToResults(s, h), nil
 }
 
 // disjunctiveTerms reports whether q is a pure OR of single-term SHOULD clauses
@@ -223,6 +245,9 @@ func disjunctiveTerms(q BoolQuery) ([]clause, bool) {
 // searchBooleanFull and the no-LIMIT streaming path (Index.streamBoolean) build on this;
 // they differ only in what emit does (bounded heap push vs. stream to the sink).
 func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, emit func(ord int, score float32)) error {
+	if gs.canceled() {
+		return context.Canceled
+	}
 	n := int(s.N)
 	if n == 0 {
 		return nil
@@ -320,6 +345,9 @@ func (s *Segment) searchBooleanFull(q BoolQuery, algo ScoreAlgo, k int, allow Me
 // expansion/children, so they fall back to evalClause's map (rare, and bounded by the
 // prefix's terms). scored=false emits presence only (score 0), for MUST-NOT.
 func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool, emit func(int64, float32)) error {
+	if gs.canceled() {
+		return context.Canceled
+	}
 	w := c.weight
 	switch c.kind {
 	case clauseTerm:
@@ -329,14 +357,23 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 		}
 		docs := pl.materializeDocIDs()
 		if !scored {
-			for _, ord := range docs {
+			for i, ord := range docs {
+				if i&0xff == 0 && gs.canceled() {
+					return context.Canceled
+				}
 				emit(ord, 0)
 			}
 			return nil
 		}
 		idf2 := gs.idfFor(s, c.terms[0], pl)
+		if gs.canceled() {
+			return context.Canceled
+		}
 		tfs := pl.materializeTfs()
 		for i, ord := range docs {
+			if i&0xff == 0 && gs.canceled() {
+				return context.Canceled
+			}
 			emit(ord, w*s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen))
 		}
 	case clausePhrase:
@@ -346,14 +383,26 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 		} else {
 			hits = s.matchPhrase(c.phrase)
 		}
+		if gs.canceled() {
+			return context.Canceled
+		}
 		if !scored {
-			for _, hh := range hits {
+			for i, hh := range hits {
+				if i&0xff == 0 && gs.canceled() {
+					return context.Canceled
+				}
 				emit(hh.ord, 0)
 			}
 			return nil
 		}
 		idf2 := gs.phraseIdfFor(s, c.phrase, len(hits))
-		for _, hh := range hits {
+		if gs.canceled() {
+			return context.Canceled
+		}
+		for i, hh := range hits {
+			if i&0xff == 0 && gs.canceled() {
+				return context.Canceled
+			}
 			emit(hh.ord, w*s.scoreTerm(algo, float64(hh.tf), idf2, hh.ord, avgDocLen))
 		}
 	default: // clausePrefix, clauseGroup: per-doc MAX needs a temp (evalClause applies weight)
@@ -361,7 +410,12 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 		if err != nil {
 			return err
 		}
+		i := 0
 		for ord, sc := range m {
+			if i&0xff == 0 && gs.canceled() {
+				return context.Canceled
+			}
+			i++
 			emit(ord, sc)
 		}
 	}
@@ -379,20 +433,32 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 // presence-only map (all 0 values). MUST-NOT clauses use this: only the ord set is read
 // there, so scoring every doc of a common negated term (e.g. `-the`) was wasted work.
 func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool) (map[int64]float32, error) {
+	if gs.canceled() {
+		return nil, context.Canceled
+	}
 	raw := make(map[int64]float32)
 	switch c.kind {
 	case clauseTerm:
 		if pl, ok := s.lookup(c.terms[0]); ok {
 			docs := pl.materializeDocIDs()
 			if !scored {
-				for _, ord := range docs {
+				for i, ord := range docs {
+					if i&0xff == 0 && gs.canceled() {
+						return nil, context.Canceled
+					}
 					raw[ord] = 0
 				}
 				break
 			}
 			idf2 := gs.idfFor(s, c.terms[0], pl)
+			if gs.canceled() {
+				return nil, context.Canceled
+			}
 			tfs := pl.materializeTfs()
 			for i, ord := range docs {
+				if i&0xff == 0 && gs.canceled() {
+					return nil, context.Canceled
+				}
 				// tf-aware BM25 (real within-doc occurrence count). Classic fulltext scores
 				// boolean matches with tf≡1, but ONLY because its SQL retrieval collapses
 				// GROUP BY doc_id to avoid a JOIN row blow-up (sql.go:493-496) — a
@@ -409,14 +475,26 @@ func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *gl
 		} else {
 			hits = s.matchPhrase(c.phrase)
 		}
+		if gs.canceled() {
+			return nil, context.Canceled
+		}
 		if !scored {
-			for _, h := range hits {
+			for i, h := range hits {
+				if i&0xff == 0 && gs.canceled() {
+					return nil, context.Canceled
+				}
 				raw[h.ord] = 0
 			}
 			break
 		}
 		idf2 := gs.phraseIdfFor(s, c.phrase, len(hits))
-		for _, h := range hits {
+		if gs.canceled() {
+			return nil, context.Canceled
+		}
+		for i, h := range hits {
+			if i&0xff == 0 && gs.canceled() {
+				return nil, context.Canceled
+			}
 			// tf-aware: real phrase-occurrence count (see clauseTerm for why fulltext2 keeps
 			// tf where classic's SQL forced tf≡1).
 			raw[h.ord] = s.scoreTerm(algo, float64(h.tf), idf2, h.ord, avgDocLen)
@@ -427,20 +505,32 @@ func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *gl
 			return nil, err
 		}
 		for _, t := range terms { // combined impact = MAX over expanded terms (§6)
+			if gs.canceled() {
+				return nil, context.Canceled
+			}
 			pl, ok := s.lookup(t)
 			if !ok {
 				continue
 			}
 			docs := pl.materializeDocIDs()
 			if !scored {
-				for _, ord := range docs {
+				for i, ord := range docs {
+					if i&0xff == 0 && gs.canceled() {
+						return nil, context.Canceled
+					}
 					raw[ord] = 0
 				}
 				continue
 			}
 			idf2 := gs.idfFor(s, t, pl)
+			if gs.canceled() {
+				return nil, context.Canceled
+			}
 			tfs := pl.materializeTfs()
 			for i, ord := range docs {
+				if i&0xff == 0 && gs.canceled() {
+					return nil, context.Canceled
+				}
 				sc := s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen) // tf-aware (see clauseTerm)
 				if cur, seen := raw[ord]; !seen || sc > cur {
 					raw[ord] = sc
@@ -449,6 +539,9 @@ func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *gl
 		}
 	case clauseGroup:
 		for _, ch := range c.children { // OR of children, score = MAX (§6)
+			if gs.canceled() {
+				return nil, context.Canceled
+			}
 			m, err := s.evalClause(ch, algo, avgDocLen, gs, scored)
 			if err != nil {
 				return nil, err
@@ -532,7 +625,11 @@ func weightOf(prefix byte) float32 {
 // several terms (e.g. a CJK compound) becomes a contiguous phrase.
 func ParseBoolean(query []byte, tok tokenizer.Tokenizer) (BoolQuery, error) {
 	var q BoolQuery
-	for _, rc := range scanBoolean(string(query)) {
+	raws, err := scanBoolean(string(query))
+	if err != nil {
+		return q, err
+	}
+	for _, rc := range raws {
 		c, ok, err := rawToClause(rc, tok)
 		if err != nil {
 			return q, err
@@ -606,15 +703,26 @@ func isPrefixChar(c byte) bool {
 	return c == '+' || c == '-' || c == '>' || c == '<' || c == '~'
 }
 
-// scanBoolean splits a boolean query into raw clauses at the top level.
-func scanBoolean(q string) []rawClause {
-	cs, _ := scanRange(q, 0)
-	return cs
+// scanBoolean splits a boolean query into raw clauses at the top level, enforcing
+// pattern length, parenthesis nesting depth, and total clause count limits.
+func scanBoolean(q string) ([]rawClause, error) {
+	if len(q) > maxBooleanPatternBytes {
+		return nil, moerr.NewInvalidInputNoCtxf("fulltext2 boolean pattern length %d exceeds limit %d", len(q), maxBooleanPatternBytes)
+	}
+	clauses := 0
+	cs, _, err := scanRange(q, 0, 0, &clauses)
+	if err != nil {
+		return nil, err
+	}
+	return cs, nil
 }
 
 // scanRange scans clauses from index i until end-of-string or an unmatched ')'
 // (a group close), returning the clauses and the index just past the stop point.
-func scanRange(q string, i int) ([]rawClause, int) {
+func scanRange(q string, i, depth int, clauses *int) ([]rawClause, int, error) {
+	if depth > maxBooleanNestingDepth {
+		return nil, i, moerr.NewInvalidInputNoCtxf("fulltext2 boolean query nesting depth exceeds limit %d", maxBooleanNestingDepth)
+	}
 	var out []rawClause
 	n := len(q)
 	for i < n {
@@ -625,7 +733,7 @@ func scanRange(q string, i int) ([]rawClause, int) {
 			break
 		}
 		if q[i] == ')' {
-			return out, i + 1 // end of this group
+			return out, i + 1, nil // end of this group
 		}
 		var rc rawClause
 		if isPrefixChar(q[i]) {
@@ -636,7 +744,11 @@ func scanRange(q string, i int) ([]rawClause, int) {
 		case i < n && q[i] == '(':
 			rc.group = true
 			i++
-			rc.children, i = scanRange(q, i)
+			var err error
+			rc.children, i, err = scanRange(q, i, depth+1, clauses)
+			if err != nil {
+				return nil, i, err
+			}
 		case i < n && q[i] == '"':
 			rc.quoted = true
 			i++
@@ -661,8 +773,12 @@ func scanRange(q string, i int) ([]rawClause, int) {
 			rc.text = word
 		}
 		if rc.group || rc.text != "" {
+			*clauses++
+			if *clauses > maxBooleanClauseCount {
+				return nil, i, moerr.NewInvalidInputNoCtxf("fulltext2 boolean query clause count exceeds limit %d", maxBooleanClauseCount)
+			}
 			out = append(out, rc)
 		}
 	}
-	return out, i
+	return out, i, nil
 }

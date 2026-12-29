@@ -15,6 +15,7 @@
 package fulltext2
 
 import (
+	"context"
 	"fmt"
 	"iter"
 	"sort"
@@ -50,6 +51,30 @@ type Index struct {
 	// derive it is local and discarded (it was O(live docs) of Go heap — the dominant
 	// load-time floor). Mirrors bm25's ComputeLiveness []Membership.
 	liveOrd [][]bool
+	// done is an optional per-query cancellation channel set only on a shallow
+	// query-local copy returned by withDone (never mutated on a shared cached Index).
+	done <-chan struct{}
+}
+
+func (idx *Index) withDone(done <-chan struct{}) *Index {
+	if idx == nil || done == nil {
+		return idx
+	}
+	cp := *idx
+	cp.done = done
+	return &cp
+}
+
+func (idx *Index) canceled() bool {
+	if idx == nil || idx.done == nil {
+		return false
+	}
+	select {
+	case <-idx.done:
+		return true
+	default:
+		return false
+	}
 }
 
 type docLoc struct {
@@ -194,8 +219,16 @@ func (idx *Index) liveTermDF(si int, p *termPostings) int {
 // phrase's document frequency is the number of LIVE documents that match (dead
 // and delete-shadowed copies are excluded), so idf is exact.
 func (idx *Index) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) []Result {
+	res, _ := idx.searchPhrase(slots, algo, k, filter)
+	return res
+}
+
+func (idx *Index) searchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) ([]Result, error) {
 	if k <= 0 || idx.globalN == 0 || len(slots) == 0 {
-		return nil
+		return nil, nil
+	}
+	if idx.canceled() {
+		return nil, context.Canceled
 	}
 	// A phrase can match at most globalN live docs, so cap k to it: a huge pushed LIMIT
 	// (clamped to MaxInt32 upstream) must never size the top-k beyond the live corpus.
@@ -212,8 +245,14 @@ func (idx *Index) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter
 	tk := newBoundedTopK(k)
 	df := 0
 	for si, seg := range idx.segments {
+		if idx.canceled() {
+			return nil, context.Canceled
+		}
 		allow := mkAllow(seg, filter) // WHERE prefilter over this segment's ords (nil = none)
-		for _, h := range seg.matchPhrase(slots) {
+		for hi, h := range seg.matchPhrase(slots) {
+			if hi&0xff == 0 && idx.canceled() {
+				return nil, context.Canceled
+			}
 			if !idx.isLive(si, h.ord) {
 				continue
 			}
@@ -225,10 +264,10 @@ func (idx *Index) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter
 		}
 	}
 	if tk.len() == 0 {
-		return nil
+		return nil, nil
 	}
 	idf2 := idfSquared(idx.globalN, df) // df = live phrase-matched docs, filter-independent
-	return tk.resultsDescScaled(float32(idf2))
+	return tk.resultsDescScaled(float32(idf2)), nil
 }
 
 // boundedTopK keeps only the highest-scoring k (pk, score) pairs seen via push in O(k)
@@ -349,7 +388,7 @@ func topKResults(results []Result, k int) []Result {
 // SearchText tokenizes query with tok and runs an NL exact-phrase search across
 // the index.
 func (idx *Index) SearchText(query []byte, tok tokenizer.Tokenizer, algo ScoreAlgo, k int, filter *prefilter) ([]Result, error) {
-	return idx.SearchPhrase(tokenizePhraseSlots(tok, query), algo, k, filter), nil
+	return idx.searchPhrase(tokenizePhraseSlots(tok, query), algo, k, filter)
 }
 
 // globalStats carries the corpus-global scoring inputs (N, average doc length, and
@@ -376,6 +415,10 @@ func (idx *Index) newGlobalStats() *globalStats {
 		dfCache: make(map[string]int), phraseDfCache: make(map[string]int)}
 }
 
+func (gs *globalStats) canceled() bool {
+	return gs != nil && gs.idx != nil && gs.idx.canceled()
+}
+
 // phraseHits returns seg's matchPhrase hits WITHOUT retaining them across segments: the
 // caller (evalClause) uses the slice transiently to score one segment and drops it, so
 // only O(one segment) of phrase hits is live at a time. phraseDf recomputes-and-discards
@@ -399,6 +442,9 @@ func (gs *globalStats) df(term string) int {
 	}
 	d := 0
 	for si, seg := range gs.idx.segments {
+		if gs.canceled() {
+			return d
+		}
 		// A loaded segment with no liveness bitmap is fully live. Its raw df is
 		// already exact, so read only the header varint at the FST offset and
 		// avoid allocating the block-directory metadata that LookupLoaded builds.
@@ -440,6 +486,9 @@ func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 	}
 	d := 0
 	for si, seg := range gs.idx.segments {
+		if gs.canceled() {
+			return d
+		}
 		for _, h := range seg.matchPhrase(slots) { // counted, then the slice is released this iteration
 			if gs.idx.isLive(si, h.ord) {
 				d++
@@ -482,6 +531,9 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	gs := idx.newGlobalStats()
 	matched := make(map[any]Result)
 	for si, seg := range idx.segments {
+		if idx.canceled() {
+			return nil, context.Canceled
+		}
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
 		res, err := seg.SearchBoolean(q, algo, k, allow, gs)
 		if err != nil {
@@ -516,6 +568,9 @@ func (idx *Index) streamBoolean(q BoolQuery, algo ScoreAlgo, filter *prefilter, 
 	}
 	gs := idx.newGlobalStats()
 	for si, seg := range idx.segments {
+		if idx.canceled() {
+			return context.Canceled
+		}
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
 		err := seg.evalBoolean(q, algo, allow, gs, func(ord int, score float32) {
 			sink.pushPk(seg, int64(ord), score) // pushPk no-ops once the sink has stopped
