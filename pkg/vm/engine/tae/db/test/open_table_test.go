@@ -28,8 +28,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
@@ -288,6 +291,68 @@ func TestLoadTableByID(t *testing.T) {
 	moTables, err := sysDB.GetTableEntryByID(pkgcatalog.MO_TABLES_ID)
 	require.NoError(t, err)
 	require.ErrorContains(t, tables.ScanSysTableByKey(ctx, moTables, txn, "missing", []byte("key"), nil), "no column missing")
+}
+
+// The scans read the file cache without a copy, and do not change it.
+func TestScanSysTableWithCache(t *testing.T) {
+	ctx := context.Background()
+	opts := config.WithLongScanAndCKPOpts(nil)
+	capacity := toml.ByteSize(64 << 20)
+	fs, err := fileservice.NewLocalFS2(ctx, defines.SharedFileServiceName, t.TempDir(),
+		fileservice.CacheConfig{MemoryCapacity: &capacity}, nil)
+	require.NoError(t, err)
+	opts.Fs = fs
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
+	defer tae.Close()
+
+	create := func(name string) {
+		schema := catalog.MockSchemaAll(3, 1)
+		schema.Name = name
+		tae.BindSchema(schema)
+		bat := testutils.MockSchemaBatch(schema, 1)
+		defer bat.Close()
+		tae.CreateRelAndAppend2(bat, name == "a")
+	}
+	create("a")
+	create("c")
+	before, err := tae.StartTxn(nil)
+	require.NoError(t, err)
+	defer before.Rollback(ctx)
+	create("b")
+	sysDB, err := tae.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	require.NoError(t, err)
+	moTables, err := sysDB.GetTableEntryByID(pkgcatalog.MO_TABLES_ID)
+	require.NoError(t, err)
+	nameIdx := moTables.GetLastestSchema(false).GetColIdx(pkgcatalog.SystemRelAttr_Name)
+	testutil.CompactBlocks(t, 0, tae.DB, pkgcatalog.MO_CATALOG, moTables.GetLastestSchema(false), false)
+	after, err := tae.StartTxn(nil)
+	require.NoError(t, err)
+	defer after.Rollback(ctx)
+
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeUint32(0)
+	packer.EncodeStringType([]byte(testutil.DefaultTestDB))
+	for range 3 {
+		for _, c := range []struct {
+			txn  txnif.AsyncTxn
+			want []string
+		}{{before, []string{"a", "c"}}, {after, []string{"a", "b", "c"}}} {
+			var byKey, byColumn []string
+			require.NoError(t, tables.ScanSysTableByKey(ctx, moTables, c.txn, pkgcatalog.SystemRelAttr_CPKey, packer.Bytes(),
+				func(bat *batch.BatchWithDeletes, row int) error {
+					byKey = append(byKey, bat.Vecs[nameIdx].GetStringAt(row))
+					return nil
+				}))
+			require.ElementsMatch(t, c.want, byKey)
+			require.NoError(t, tables.ScanSysTableColumn(ctx, moTables, c.txn, pkgcatalog.SystemRelAttr_Name,
+				func(names *vector.Vector, row int) error {
+					byColumn = append(byColumn, names.GetStringAt(row))
+					return nil
+				}))
+			require.ElementsMatch(t, c.want, byColumn)
+		}
+	}
 }
 
 // Checkpoints and disk GC do not take a table that is not open for a dropped one.

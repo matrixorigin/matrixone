@@ -115,14 +115,15 @@ func LoadPersistedColumnData(
 	if len(cols) == 0 {
 		return vectors, deletes, nil, nil
 	}
-	vecs, release, err := ioutil.LoadColumns2(
-		objectio.WithColumnReadSpec(ctx, spec), cols,
-		typs,
-		rt.Fs,
-		location,
-		fileservice.GetFileServicePolicy(ctx),
-		needCopy,
-		rt.VectorPool.Transient)
+	var vecs []*vector.Vector
+	var release func()
+	var err error
+	readCtx, policy := objectio.WithColumnReadSpec(ctx, spec), fileservice.GetFileServicePolicy(ctx)
+	if isScanBorrow(ctx) {
+		vecs, release, err = ioutil.BorrowColumns(readCtx, cols, typs, rt.Fs, location, policy)
+	} else {
+		vecs, release, err = ioutil.LoadColumns2(readCtx, cols, typs, rt.Fs, location, policy, needCopy, rt.VectorPool.Transient)
+	}
 	if err != nil {
 		for _, vec := range vectors {
 			if vec != nil {
