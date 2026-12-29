@@ -10060,6 +10060,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			}
 			selectClause.GroupBy.GroupByExprsList = groupByExprsList
 			if len(groupByExprsList) > 1 && !selectClause.GroupBy.Apart && !useSortRollup {
+				recordSelectHeadings(selectClause.Exprs)
 				if rewrittenSelect, hasWindow, rewriteErr := rewriteRollupWindowSelectWithHeadingProvenance(ctx, selectClause, astOrderBy, astLimit, astRankOption); hasWindow {
 					if rewriteErr != nil {
 						return 0, rewriteErr
@@ -10600,6 +10601,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	}
 	if len(ctx.groups) > 0 || ctx.isDistinct || boundCountExpr != nil || boundOffsetExpr != nil {
 		for i := 0; i < resultLen; i++ {
+			// Ordered selectors retain the winning row's exact storage value.
+			if _, retained := ctx.mysqlSpecialRawProjectPositions[int32(i)]; retained && ctx.sampleFunc.direction != tree.DefaultDirection {
+				continue
+			}
 			if typ := mysqlSpecialTypeFromProvenance(ctx.outputColumnProvenanceForProject(int32(i))); typ != nil {
 				ctx.setMySQLSpecialCanonicalType(int32(i), typ)
 			}
@@ -10624,7 +10629,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	}
 
 	// append result PROJECT node
-	if builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT {
+	if builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT || ((isRoot || ctx.sampleFunc.direction != tree.DefaultDirection) && len(ctx.projects) > resultLen) {
 		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag)
 	} else {
 		ctx.results = ctx.projects
@@ -12190,6 +12195,9 @@ func rollupWindowOutputAliasWithProvenance(selectExpr tree.SelectExpr) (*tree.CS
 	}
 	if colName, ok := rollupWindowBareColumnName(selectExpr.Expr); ok {
 		return tree.NewCStr(colName, 1), headingProvenance{}
+	}
+	if output, ok := selectExpr.ImplicitOutput.(*selectOutputHeading); ok {
+		return tree.NewCStr(output.heading, 1), output.provenance
 	}
 	expr := selectExpr.Expr
 	for {
@@ -15178,6 +15186,12 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 		}
 	} else if storageType := ctx.mysqlSpecialOrderTypeForProject(col.ColPos); storageType != nil {
 		var err error
+		// Before ordered-row remapping the selector slot has no input binding.
+		// Use its source while the native key is still available.
+		if c := projectExpr.GetCol(); c != nil && c.RelPos == ctx.sampleTag &&
+			ctx.sampleFunc.direction != tree.DefaultDirection && c.ColPos >= 0 && int(c.ColPos) < len(ctx.sampleFunc.columns) {
+			projectExpr = DeepCopyExpr(ctx.sampleFunc.columns[c.ColPos])
+		}
 		orderKeyExpr, err = builder.mysqlSpecialOrderKey(ctx, projectExpr, storageType)
 		if err != nil {
 			return nil, err
@@ -15521,7 +15535,17 @@ func (builder *QueryBuilder) appendSampleNode(
 	nodeID int32,
 	boundHavingList []*plan.Expr,
 ) (newNodeID int32, err error) {
-	nodeID = builder.appendNode(generateSamplePlanNode(ctx, nodeID), ctx)
+	if ctx.sampleFunc.direction != tree.DefaultDirection {
+		if ctx.isGroupingSet {
+			return 0, moerr.NewNYI(builder.GetContext(), "ordered row selection with grouping sets")
+		}
+		nodeID, err = builder.appendOrderedRows(ctx, nodeID, boundHavingList)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		nodeID = builder.appendNode(generateSamplePlanNode(ctx, nodeID), ctx)
+	}
 
 	if len(boundHavingList) > 0 {
 		var newFilterList []*plan.Expr
@@ -16389,10 +16413,13 @@ func appendSelectListWithGroupingOrder(
 					return nil, err
 				}
 			} else {
-				for _, column := range columns {
-					if selectList, err = appendSelectListWithGroupingOrder(builder, ctx, selectList, 0, tree.SelectExpr{Expr: column}); err != nil {
+				recorded := recordedSampleHeadings(&exprs[exprIdx], len(columns))
+				for i, column := range columns {
+					item := []tree.SelectExpr{{Expr: column, ImplicitOutput: recorded[i]}}
+					if selectList, err = appendSelectListWithGroupingOrder(builder, ctx, selectList, 0, item...); err != nil {
 						return nil, err
 					}
+					recorded[i] = item[0].ImplicitOutput
 				}
 			}
 
@@ -16462,7 +16489,7 @@ func appendSelectListWithGroupingOrder(
 				provenance := ctx.generatedHeadingProvenance[int32(exprIdx)]
 				ctx.appendHeading(selectExpr.As.Origin(), provenance)
 			} else {
-				heading, provenance := implicitSelectHeading(expr)
+				heading, provenance := stableSelectHeading(&exprs[exprIdx], expr)
 				ctx.appendHeading(heading, provenance)
 				for {
 					paren, ok := expr.(*tree.ParenExpr)
@@ -16615,6 +16642,64 @@ func SelectOutputColumnName(expr tree.SelectExpr) string {
 	}
 	heading, _ := implicitSelectHeading(expr.Expr)
 	return strings.ToLower(heading)
+}
+
+type selectOutputHeading struct {
+	heading    string
+	provenance headingProvenance
+}
+
+func (o *selectOutputHeading) ImplicitHeading() string { return o.heading }
+
+type sampleOutputHeadings struct {
+	columns []tree.ImplicitSelectOutput
+}
+
+func (o *sampleOutputHeadings) ImplicitHeading() string { return "" }
+
+func recordedSampleHeadings(item *tree.SelectExpr, count int) []tree.ImplicitSelectOutput {
+	if recorded, ok := item.ImplicitOutput.(*sampleOutputHeadings); ok && len(recorded.columns) == count {
+		return recorded.columns
+	}
+	recorded := &sampleOutputHeadings{columns: make([]tree.ImplicitSelectOutput, count)}
+	item.ImplicitOutput = recorded
+	return recorded.columns
+}
+
+func stableSelectHeading(item *tree.SelectExpr, expr tree.Expr) (string, headingProvenance) {
+	if recorded, ok := item.ImplicitOutput.(*selectOutputHeading); ok {
+		return recorded.heading, recorded.provenance
+	}
+	heading, provenance := implicitSelectHeading(expr)
+	if item.ImplicitOutput == nil {
+		item.ImplicitOutput = &selectOutputHeading{heading: heading, provenance: provenance}
+	}
+	return heading, provenance
+}
+
+func recordSelectHeadings(exprs tree.SelectExprs) {
+	for i := range exprs {
+		if exprs[i].As != nil && !exprs[i].As.Empty() {
+			continue
+		}
+		switch expr := exprs[i].Expr.(type) {
+		case tree.UnqualifiedStar, *tree.UnresolvedName, *tree.NumVal:
+			continue
+		case *tree.SampleExpr:
+			columns, isStar := expr.GetColumns()
+			if isStar {
+				continue
+			}
+			recorded := recordedSampleHeadings(&exprs[i], len(columns))
+			for j, column := range columns {
+				item := []tree.SelectExpr{{Expr: column, ImplicitOutput: recorded[j]}}
+				recordSelectHeadings(item)
+				recorded[j] = item[0].ImplicitOutput
+			}
+			continue
+		}
+		stableSelectHeading(&exprs[i], exprs[i].Expr)
+	}
 }
 
 func implicitSelectHeading(expr tree.Expr) (string, headingProvenance) {

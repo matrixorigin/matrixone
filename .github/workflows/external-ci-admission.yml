@@ -4,7 +4,7 @@ on:
   issue_comment:
     types: [created]
   pull_request_target:
-    types: [opened, synchronize]
+    types: [synchronize]
     branches: [main]
 
 permissions: {}
@@ -33,17 +33,10 @@ jobs:
         startsWith(github.event.comment.body, '/ok-to-test ') &&
         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
        (github.event_name == 'pull_request_target' &&
-        (github.event.sender.id == 37929162 ||
-         (github.event.sender.type == 'User' &&
-          (github.event.pull_request.head.repo.id == github.repository_id ||
-           (github.event.pull_request.user.id == github.event.pull_request.head.repo.owner.id &&
-            (github.event.action == 'synchronize' || github.event.sender.id == github.event.pull_request.user.id)))))))
-    runs-on: >-
-      ${{ github.event_name == 'pull_request_target' && github.event.action == 'synchronize' &&
-          (github.event.sender.id == 37929162 ||
-           (github.event.pull_request.head.repo.id != github.repository_id &&
-            github.event.sender.id != github.event.pull_request.user.id)) &&
-          'ubuntu-latest' || vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
+        github.event.sender.id == 37929162 && github.event.sender.type == 'Bot' &&
+        github.event.sender.login == 'mergify[bot]' &&
+        github.event.pull_request.head.repo.id != github.repository_id))
+    runs-on: ${{ github.event_name == 'pull_request_target' && 'ubuntu-latest' || vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -58,11 +51,7 @@ jobs:
           sparse-checkout: .github/ci
           persist-credentials: false
       - name: Bound the proof filesystem
-        if: >-
-          github.event_name == 'pull_request_target' && github.event.action == 'synchronize' &&
-          (github.event.sender.id == 37929162 ||
-           (github.event.pull_request.head.repo.id != github.repository_id &&
-            github.event.sender.id != github.event.pull_request.user.id))
+        if: github.event_name == 'pull_request_target'
         run: |
           scratch=$(mktemp -d "$RUNNER_TEMP/proof.XXXXXXXX")
           sudo mount -t tmpfs -o "size=2G,nosuid,nodev,noexec,uid=$(id -u),mode=0700" tmpfs "$scratch"
@@ -80,9 +69,6 @@ jobs:
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
           ### External CI admission failed
-          Inspect the failed step. On a writer branch, submit a fresh writer commit
-          if a previous submission cannot be verified. For an external PR, follow
-          the recovery steps below.
           For missing evidence, expiry or a changed head, review the current
           commit and post a new comment with `/ok-to-test <full commit SHA>`.
           For API or history errors, wait for GitHub to recover or ask a CI

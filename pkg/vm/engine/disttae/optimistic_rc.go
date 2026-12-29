@@ -117,7 +117,8 @@ func (txn *Transaction) validatePendingInsertSchemasLocked(ctx context.Context) 
 		return nil
 	}
 
-	canServeCache := catalogCache.CanServe(types.TimestampToTS(curSnap))
+	curSnapTS := types.TimestampToTS(curSnap)
+	canServeCache := catalogCache.CanServe(curSnapTS)
 	var resolved map[tombstoneTransferKey]pendingInsertSchemaState
 	var needSlowLookup []tombstoneTransferKey
 
@@ -139,11 +140,6 @@ func (txn *Transaction) validatePendingInsertSchemasLocked(ctx context.Context) 
 		return false
 	}
 
-	type dbGroupKey struct {
-		accountId  uint32
-		databaseId uint64
-	}
-	var dbMisses map[dbGroupKey][]tombstoneTransferKey
 	for key, target := range targets {
 		if _, selfAltered := altered[key]; selfAltered {
 			continue
@@ -159,67 +155,37 @@ func (txn *Transaction) validatePendingInsertSchemasLocked(ctx context.Context) 
 			needSlowLookup = append(needSlowLookup, key)
 			continue
 		}
-		// Stage 1: O(log N) exact snapshot point lookup by cached name, verified
-		// against physical tableId so ordinary non-renamed tables never scan.
-		if target.tableName != "" {
-			probe := cache.TableItem{
-				AccountId:  key.accountId,
-				DatabaseId: key.databaseId,
-				Name:       target.tableName,
-				Ts:         curSnap,
+		resolvedByCache := func() bool {
+			pin, pinned := catalogCache.TryAcquireAccount(key.accountId)
+			if !pinned {
+				return false
 			}
-			if catalogCache.GetTable(&probe) && probe.Id == key.tableId {
-				if !applyCacheItem(key, target, &probe) {
-					needSlowLookup = append(needSlowLookup, key)
+			defer pin.Release()
+			if !catalogCache.CanServeAccount(pin, curSnapTS) {
+				return false
+			}
+			// Stage 1: O(log N) exact snapshot point lookup by cached name, verified
+			// against physical tableId so ordinary non-renamed tables hit directly.
+			if target.tableName != "" {
+				probe := cache.TableItem{
+					AccountId:  key.accountId,
+					DatabaseId: key.databaseId,
+					Name:       target.tableName,
+					Ts:         curSnap,
 				}
-				continue
-			}
-		}
-		if dbMisses == nil {
-			dbMisses = make(map[dbGroupKey][]tombstoneTransferKey)
-		}
-		gk := dbGroupKey{accountId: key.accountId, databaseId: key.databaseId}
-		dbMisses[gk] = append(dbMisses[gk], key)
-	}
-
-	// Stage 2: batch resolve Stage-1 misses (same-DB renames first, then
-	// cross-DB renames) in one traversal per DB / account via GetTablesByIdAndTime.
-	if len(dbMisses) > 0 {
-		var acctMisses map[uint32][]tombstoneTransferKey
-		for gk, keys := range dbMisses {
-			ids := make([]uint64, len(keys))
-			for i, k := range keys {
-				ids[i] = k.tableId
-			}
-			items := catalogCache.GetTablesByIdAndTime(gk.accountId, gk.databaseId, ids, curSnap)
-			for i, k := range keys {
-				if item := items[i]; item != nil {
-					if !applyCacheItem(k, targets[k], item) {
-						needSlowLookup = append(needSlowLookup, k)
-					}
-					continue
+				if catalogCache.GetTable(&probe) && probe.Id == key.tableId {
+					return applyCacheItem(key, target, &probe)
 				}
-				if acctMisses == nil {
-					acctMisses = make(map[uint32][]tombstoneTransferKey)
-				}
-				acctMisses[gk.accountId] = append(acctMisses[gk.accountId], k)
 			}
-		}
-		for accountId, keys := range acctMisses {
-			ids := make([]uint64, len(keys))
-			for i, k := range keys {
-				ids[i] = k.tableId
+			// Stage 2: O(log N) idIndex lookup across databases in the account for
+			// same-DB or cross-DB renames.
+			if item := catalogCache.GetTableByIdAndTime(key.accountId, 0, key.tableId, curSnap); item != nil {
+				return applyCacheItem(key, target, item)
 			}
-			items := catalogCache.GetTablesByIdAndTime(accountId, 0, ids, curSnap)
-			for i, k := range keys {
-				if item := items[i]; item != nil {
-					if !applyCacheItem(k, targets[k], item) {
-						needSlowLookup = append(needSlowLookup, k)
-					}
-					continue
-				}
-				needSlowLookup = append(needSlowLookup, k)
-			}
+			return false
+		}()
+		if !resolvedByCache {
+			needSlowLookup = append(needSlowLookup, key)
 		}
 	}
 

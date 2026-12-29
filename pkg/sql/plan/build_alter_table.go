@@ -2253,68 +2253,17 @@ func storageAgnosticAttrs(
 }
 
 func buildNotNullColumnVal(col *ColDef) string {
-	var defaultValue string
-	// SET uses T_uint64 as its underlying OID, so this check must come before
-	// the integer branch below to avoid treating SET columns as plain uint64.
+	// SET uses uint64 physically, and geometry's SQL literal depends on subtype/SRID.
 	if isSetPlanType(&col.Typ) {
-		defaultValue = "''"
-	} else if isGeometryPlanType(&col.Typ) {
-		defaultValue = buildGeometryNotNullColumnVal(col)
-	} else if col.Typ.Id == int32(types.T_int8) ||
-		col.Typ.Id == int32(types.T_int16) ||
-		col.Typ.Id == int32(types.T_int32) ||
-		col.Typ.Id == int32(types.T_int64) ||
-		col.Typ.Id == int32(types.T_uint8) ||
-		col.Typ.Id == int32(types.T_uint16) ||
-		col.Typ.Id == int32(types.T_uint32) ||
-		col.Typ.Id == int32(types.T_uint64) ||
-		col.Typ.Id == int32(types.T_float32) ||
-		col.Typ.Id == int32(types.T_float64) ||
-		types.T(col.Typ.Id).IsLowPrecisionFloat() ||
-		col.Typ.Id == int32(types.T_decimal64) ||
-		col.Typ.Id == int32(types.T_decimal128) ||
-		col.Typ.Id == int32(types.T_decimal256) ||
-		col.Typ.Id == int32(types.T_bool) ||
-		col.Typ.Id == int32(types.T_bit) {
-		defaultValue = "0"
-	} else if col.Typ.Id == int32(types.T_varchar) ||
-		col.Typ.Id == int32(types.T_char) ||
-		types.T(col.Typ.Id).IsRune() ||
-		col.Typ.Id == int32(types.T_text) ||
-		col.Typ.Id == int32(types.T_datalink) ||
-		col.Typ.Id == int32(types.T_binary) ||
-		col.Typ.Id == int32(types.T_blob) {
-		defaultValue = "''"
-	} else if col.Typ.Id == int32(types.T_date) {
-		defaultValue = "'0001-01-01'"
-	} else if col.Typ.Id == int32(types.T_datetime) {
-		defaultValue = "'0001-01-01 00:00:00'"
-	} else if col.Typ.Id == int32(types.T_time) {
-		defaultValue = "'00:00:00'"
-	} else if col.Typ.Id == int32(types.T_timestamp) {
-		defaultValue = "'0001-01-01 00:00:00'"
-	} else if col.Typ.Id == int32(types.T_json) {
-		//defaultValue = "null"
-		defaultValue = "'{}'"
-	} else if isEnumPlanType(&col.Typ) {
-		// The implicit ENUM value is the first member, regardless of its bytes.
-		defaultValue = "1"
-	} else if types.T(col.Typ.Id).IsArray() {
-		// IsArray covers every vector type, including vecf8/vecf4. Enumerating only f32/f64
-		// here made ALTER TABLE ... ADD v VECF16(n) NOT NULL fall through to
-		// "null" below — an invalid backfill for a NOT NULL column, where the
-		// same statement on vecf32 synthesized a zero vector.
-		if col.Typ.Width > 0 {
-			zerosWithCommas := strings.Repeat("0,", int(col.Typ.Width)-1)
-			arrayAsString := zerosWithCommas + "0" // final zero
-			defaultValue = fmt.Sprintf("'[%s]'", arrayAsString)
-		} else {
-			defaultValue = "'[]'"
-		}
-	} else {
-		defaultValue = "null"
+		return "''"
 	}
-	return defaultValue
+	if isGeometryPlanType(&col.Typ) {
+		return buildGeometryNotNullColumnVal(col)
+	}
+	if isEnumPlanType(&col.Typ) {
+		return "1"
+	}
+	return types.AlterCopyBackfillLiteral(types.T(col.Typ.Id), col.Typ.Width)
 }
 
 func buildGeometryNotNullColumnVal(col *ColDef) string {

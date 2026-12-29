@@ -37,11 +37,11 @@ FROM tiny WHERE g=1 ORDER BY d;
 PREPARE decimal_statistics_stmt FROM 'SELECT VAR_POP(d), VAR_SAMP(d), STDDEV_POP(d), STDDEV_SAMP(d) FROM tiny WHERE g=?';
 SET @decimal_statistics_group=1;
 EXECUTE decimal_statistics_stmt USING @decimal_statistics_group;
-➤ VAR_POP(tiny.d)[8,53,31]  ¦  VAR_SAMP(tiny.d)[8,53,31]  ¦  STDDEV_POP(tiny.d)[8,53,31]  ¦  STDDEV_SAMP(tiny.d)[8,53,31]  𝄀
+➤ VAR_POP(d)[8,53,31]  ¦  VAR_SAMP(d)[8,53,31]  ¦  STDDEV_POP(d)[8,53,31]  ¦  STDDEV_SAMP(d)[8,53,31]  𝄀
 6.666666666666667E-37  ¦  1.0000000000000001E-36  ¦  8.16496580927726E-19  ¦  1.0E-18
 SET @decimal_statistics_group=2;
 EXECUTE decimal_statistics_stmt USING @decimal_statistics_group;
-➤ VAR_POP(tiny.d)[8,53,31]  ¦  VAR_SAMP(tiny.d)[8,53,31]  ¦  STDDEV_POP(tiny.d)[8,53,31]  ¦  STDDEV_SAMP(tiny.d)[8,53,31]  𝄀
+➤ VAR_POP(d)[8,53,31]  ¦  VAR_SAMP(d)[8,53,31]  ¦  STDDEV_POP(d)[8,53,31]  ¦  STDDEV_SAMP(d)[8,53,31]  𝄀
 0.0  ¦  null  ¦  0.0  ¦  null
 DEALLOCATE PREPARE decimal_statistics_stmt;
 SELECT VAR_POP(d), VAR_SAMP(d), STDDEV_POP(d), STDDEV_SAMP(d) FROM tiny WHERE g=3;

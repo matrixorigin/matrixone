@@ -688,7 +688,7 @@ func TestValidatePendingInsertSchemasAcrossInstantAdd(t *testing.T) {
 		ws := newTxn(t, snap20, false, 2, 2, 7, "db", "plain_a", false)
 		// Two ordinary non-evolved tables resolved via Stage 1 O(log N) GetTable,
 		// one same-DB renamed non-evolved table, and one cross-DB renamed evolved
-		// table resolved via Stage 2 batched GetTablesByIdAndTime.
+		// table resolved via Stage 2 O(log N) GetTableByIdAndTime.
 		insertCatalogEntry(t, ws.engine, ws, 1, 7, 101, "db", "plain_a", 1, false, 2, types.BuildTS(5, 0))
 		insertCatalogEntry(t, ws.engine, ws, 1, 7, 102, "db", "plain_b", 1, false, 2, types.BuildTS(5, 0))
 		insertCatalogEntry(t, ws.engine, ws, 1, 7, 103, "db", "renamed_same_db", 1, false, 2, types.BuildTS(15, 0))
