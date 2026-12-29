@@ -25,10 +25,11 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.1 | Detailed design | #36633 | in review |
 | 4.2 | Work that walks all tables stops doing so | | |
 | 4.2.1 | Incremental checkpoints visit the changed tables; the global checkpoint merges earlier ones | #36634 | in review |
-| 4.2.2 | GC, merge scheduler and storage usage | | planned |
+| 4.2.2 | Disk GC looks up only the tables whose files it checks; smaller index of checkpoints | #PR422 | in review |
 | 4.3 | Load a table when it is opened; compare with the resident one in tests | | planned |
 | 4.4 | Unload by cache replacement, with pins and a budget | | planned |
 | 4.5 | Restart without loading tables | | planned |
+| 4.6 | `SnapshotMeta` and the storage usage cache keep no entry for each live table | | planned |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | | in progress |
 | 5.2 | Reduced-scale run after each phase | | planned |
@@ -201,9 +202,9 @@ A dropped table stays open until a global checkpoint no longer contains it. The 
 | Incremental checkpoint | visits every object of every table | visits the tables in the dirty tree of its time range |
 | Global checkpoint | visits every object of every table | merges the previous global checkpoint and the incremental ones as sorted streams |
 | Catalog GC (`GCByTS`) | walks everything | visits open tables only |
-| Disk GC: does the table still exist? | map of all table IDs | set of dropped tables |
-| Merge scheduler | registers every table at startup | has state for open tables only, see below |
-| Storage usage of new accounts | walks databases and tables | reads the account's ranges in the checkpoints |
+| Disk GC: does the table still exist? Which snapshots protect it? | maps of all tables, built for each run | looked up for the tables whose files are checked |
+| Merge scheduler | registers every table at startup | has state for open tables only, see below (4.4) |
+| Storage usage: account of each database | walks databases and tables | visits databases only |
 | Replay: `PreReplayWal`, `postReplayWal`, `ReplayTableRows` | walk every object | done per table when it is opened (4.5) |
 | Inspection and debug commands | walk everything | keep walking, over open tables; a full walk reads the checkpoints |
 
@@ -222,7 +223,7 @@ Memory of one global checkpoint:
 | Dropped tables | recent drops only |
 | Index of table ranges | **not constant**: one row of about 210 bytes for each combination of table, object type and output file |
 
-The last part is the only one that grows with the number of tables. The format has the whole index in one block, sorted by table ID, and readers find a table by searching that block. So the writer must have it complete in memory, and splitting it would change the format. It is needed only while the checkpoint is written: about 200 MB for 1M tables with data, more with indexes and tombstones. Most of a row is the statistics of the output file, which are the same for all tables in that file. Storing those bytes once for each file reduces a row to about 80 bytes, and the block stays readable for existing code. This is part of 4.2.2. The memory is allocated from the checkpoint allocator, and counted there, not in the budget for open tables.
+The last part is the only one that grows with the number of tables. The format has the whole index in one block, sorted by table ID, and readers find a table by searching that block. So the writer must have it complete in memory, and splitting it would change the format. It is needed only while the checkpoint is written: about 200 MB for 1M tables with data, more with indexes and tombstones. Most of a row is the statistics of the output file, which are the same for all tables in that file. Item 4.2.2 stores those bytes once for each file, which reduces a row to about 80 bytes. The block stays readable for existing code: the encoding of string columns has always allowed rows to share bytes. This is also needed for correctness at the size of the stress test: the offsets in such a column have 32 bits, and with one copy for each row, 30 million rows would exceed 4 GiB. The memory is allocated from the checkpoint allocator, and counted there, not in the budget for open tables.
 
 Acceptance of the merge:
 
@@ -243,6 +244,8 @@ Acceptance of the merge:
 - *Budget.* The weight of an open table includes its scheduler state. There is no second cache and no second eviction policy.
 
 A table that nobody opens is not checked for merges. That is right: its objects do not change, and it was checked before it was unloaded. Tables that are not open after a restart may have a merge pending from before it. The TN finds those with many small objects while it merges the global checkpoint, which reads all object statistics anyway, and opens them, a limited number at a time.
+
+**State of disk GC (item 4.6).** `SnapshotMeta` has a record of about 350 bytes for every table, live or dropped, and copies all of them several times in each GC run. It needs the account, the database and the creation time of a table to find the snapshots that protect its files. For a live table, all of this is in `mo_tables`; only dropped tables need a record. The cache of storage usage has one entry for every table and needs the same change. This comes after 4.4, because a table entry needs 30 times as much.
 
 **5. Unloading.** Open tables are in a clock list, with an estimated weight that depends on the number of objects. When the weight exceeds the budget, a background goroutine unloads clean tables without pins. Unloading takes the table's lock, checks both conditions again, and removes the entry. Each entry has a generation, so a late pin on a removed entry fails and opens the table again. If too few tables are clean, the TN requests a checkpoint.
 
