@@ -115,12 +115,12 @@ func BenchmarkExactScanRoutes(b *testing.B) {
 		benchExactScan(b, mp, []*vector.Vector{key, payload}, typs,
 			[]ExactScanPredicate{{Column: 0, Type: scaled, Op: ExactScanGE, Value: 250}}, false)
 	})
-	// TPC-H Q6: a date range that keeps part of the rows, then a range and a
-	// bound over dictionary-coded columns of 11 and 50 values.
+	// TPC-H Q6: both orders of a date range and a dictionary range,
+	// followed by a bound over another dictionary.
 	date := types.T_date.ToType()
 	decimal := types.New(types.T_decimal64, 15, 2)
-	for _, share := range []uint64{100, 27, 12} {
-		b.Run(fmt.Sprintf("q6-dict/%d%%", share), func(b *testing.B) {
+	for _, share := range []uint64{100, 27, 15, 12, 2} {
+		bench := func(b *testing.B, dictionaryFirst bool) {
 			shipdate := vector.NewVec(date, mp)
 			b.Cleanup(func() { shipdate.Free(mp) })
 			discount, quantity := vector.NewVec(decimal, mp), vector.NewVec(decimal, mp)
@@ -143,14 +143,21 @@ func BenchmarkExactScanRoutes(b *testing.B) {
 				b.Cleanup(func() { coded.Free(mp) })
 				columns = append(columns, coded)
 			}
-			benchExactScan(b, mp, columns, []types.Type{date, decimal, decimal}, []ExactScanPredicate{
+			predicates := []ExactScanPredicate{
 				{Column: 0, Type: date, Op: ExactScanGE, Value: 0},
 				{Column: 0, Type: date, Op: ExactScanLT, Value: share},
 				{Column: 1, Type: decimal, Op: ExactScanGE, Value: 5},
 				{Column: 1, Type: decimal, Op: ExactScanLE, Value: 7},
 				{Column: 2, Type: decimal, Op: ExactScanLT, Value: 2400},
-			}, true)
-		})
+			}
+			if dictionaryFirst {
+				predicates[0], predicates[2] = predicates[2], predicates[0]
+				predicates[1], predicates[3] = predicates[3], predicates[1]
+			}
+			benchExactScan(b, mp, columns, []types.Type{date, decimal, decimal}, predicates, true)
+		}
+		b.Run(fmt.Sprintf("q6-dict/%d%%", share), func(b *testing.B) { bench(b, false) })
+		b.Run(fmt.Sprintf("q6-dict-first/%d%%", share), func(b *testing.B) { bench(b, true) })
 	}
 	// One comparison with a dictionary of many entries, after a filter that
 	// keeps one row: the dictionary costs more than the rows.

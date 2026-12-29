@@ -18,6 +18,7 @@ import (
 	"context"
 	"math/bits"
 	"slices"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -192,10 +193,12 @@ func (o *ExactScanOutput) borrows(i int) bool {
 	return o != nil && o.Pins != nil && i < len(o.Borrow) && o.Borrow[i]
 }
 
-// ExactScanState is owned by one sequential reader/filter execution. Bound views
-// are cleared before every return; only row scratch and scalar predicates persist.
+// ExactScanState is owned by one sequential reader/filter execution.
+// Bound views are cleared before every return. Only row scratch, scalar
+// predicates and timing samples persist.
 type ExactScanState struct {
 	filter *ExactScanFilter
+	order  exactRangeOrder
 	views  []vector.Vector
 	// sel holds one bit per row. kept views the words read-only.
 	sel  []uint64
@@ -214,6 +217,7 @@ func (s *ExactScanState) Close() {
 	}
 	s.clearViews()
 	s.kept.Free()
+	s.order = exactRangeOrder{}
 	s.sel = nil
 	s.views = nil
 }
@@ -408,6 +412,67 @@ func (s *ExactScanState) SelectRows(columns []*vector.Vector, n int) (kept *bitm
 	return kept, count, true
 }
 
+// A flat 32-bit range can use SIMD to make the following dictionary
+// lookup sparse. Only try that order when the cheaper range comes second.
+// Both steps must be complete, independent ranges of constants.
+func tryExactRangeFirst(steps []exactStep, column func(int) *vector.Vector) bool {
+	if len(steps) < 2 || !steps[0].isRange || steps[0].none || !steps[1].isRange || steps[1].none {
+		return false
+	}
+	first, second := &steps[0].ps[0], &steps[1].ps[0]
+	if second.Type.Oid != types.T_date && second.Type.Oid != types.T_int32 ||
+		first.Column == second.Column || !column(first.Column).IsDict() {
+		return false
+	}
+	v := column(second.Column)
+	return !v.IsConst() && !v.IsDict()
+}
+
+// exactRangeOrder samples both orders on successive equal-sized blocks,
+// one evaluation per block. The reader owns only the decision and timings,
+// never a reference to the columns or a change to the shared filter.
+type exactRangeOrder struct {
+	rows    int
+	round   uint8
+	reverse bool
+	samples [2][4]time.Duration
+}
+
+func (o *exactRangeOrder) next(rows int) (reverse, measure bool) {
+	i := o.round
+	if i == 0 {
+		*o = exactRangeOrder{rows: rows}
+	}
+	o.round = (i + 1) % 64
+	if o.rows != rows {
+		// Skip the rest of a mixed-size cycle. Restarting immediately
+		// could time every block if the size keeps changing.
+		*o = exactRangeOrder{round: o.round}
+		return false, false
+	}
+	if i >= 8 {
+		return o.reverse, false
+	}
+	// ABBA twice balances alternating blocks and first-use costs.
+	return (i^(i>>1))&1 != 0, true
+}
+
+func (o *exactRangeOrder) observe(reverse bool, elapsed time.Duration) {
+	side := 0
+	if reverse {
+		side = 1
+	}
+	o.samples[side][(o.round-1)/2] = elapsed
+	if o.round == 8 {
+		// Compare the second fastest times to discount a single unusually
+		// fast block and scheduling delays. Require a saving above 10%.
+		a, b := &o.samples[0], &o.samples[1]
+		slices.Sort(a[:])
+		slices.Sort(b[:])
+		o.reverse = a[0] > 0 && b[0] > 0 && b[1] < a[1]-a[1]/10
+	}
+}
+
 // selectRows evaluates every predicate over the block's n rows, starting from
 // selection (nil: every row), into the state's bitmap. It returns the kept
 // rows, a read-only view valid until the state is next used, and their count.
@@ -439,8 +504,20 @@ func (s *ExactScanState) selectRowsOf(column func(int) *vector.Vector, selection
 			words[nw-1] = 1<<uint(tail) - 1
 		}
 	}
-	for i := range s.filter.steps {
-		step := &s.filter.steps[i]
+	steps := s.filter.steps
+	var reverse, measure bool
+	var started time.Time
+	if exactSIMD32[int32]() && n >= 4096 && selection == nil && tryExactRangeFirst(steps, column) {
+		reverse, measure = s.order.next(n)
+		if measure {
+			started = time.Now()
+		}
+	}
+	for i := range steps {
+		step := &steps[i]
+		if reverse && i < 2 {
+			step = &steps[1-i]
+		}
 		p := &step.ps[0]
 		v := column(p.Column)
 		if p.Compare {
@@ -477,6 +554,9 @@ func (s *ExactScanState) selectRowsOf(column func(int) *vector.Vector, selection
 		default:
 			panic(moerr.NewInternalErrorNoCtx("unadmitted exact scan type"))
 		}
+	}
+	if measure {
+		s.order.observe(reverse, time.Since(started))
 	}
 	s.kept.InitReadOnlyWords(words, int64(n))
 	return &s.kept, s.kept.Count()
