@@ -126,8 +126,8 @@ func (builder *QueryBuilder) pushdownGroupingExpression(agg *planpb.Node) {
 			!proto.Equal(&output.Typ, &scan.ProjectList[buildCol.ColPos].Typ) {
 			continue
 		}
-		usedByJoin, valid := groupExpressionReferences(join.OnList, 1, buildCol.ColPos)
-		if !valid || usedByJoin {
+		joinUses, valid := groupExpressionReferences(join.OnList, 1, buildCol.ColPos)
+		if !valid || joinUses != 0 {
 			continue
 		}
 		// All AGG owners, including provenance, participate in the overwrite
@@ -135,7 +135,7 @@ func (builder *QueryBuilder) pushdownGroupingExpression(agg *planpb.Node) {
 		remaining := *agg
 		remaining.GroupBy = append([]*planpb.Expr(nil), agg.GroupBy...)
 		remaining.GroupBy[groupPos] = nil
-		usedElsewhere, valid := groupExpressionReferences(&remaining, 0, col.ColPos)
+		otherUses, valid := groupExpressionReferences(&remaining, 0, col.ColPos)
 		if !valid {
 			continue
 		}
@@ -156,7 +156,7 @@ func (builder *QueryBuilder) pushdownGroupingExpression(agg *planpb.Node) {
 		projected.Expr = &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: int32(len(scan.ProjectList))}}
 		outputPos := col.ColPos
 		join.ProjectList = append([]*planpb.Expr(nil), join.ProjectList...)
-		if usedElsewhere {
+		if otherUses != 0 {
 			outputPos = int32(len(join.ProjectList))
 			join.ProjectList = append(join.ProjectList, projected)
 		} else {
@@ -316,7 +316,7 @@ func groupExpressionInt64(expr *planpb.Expr) (int64, bool) {
 
 // Include hidden declaration/provenance edges, which VisitExprTree deliberately
 // leaves to its caller. The work cap also fails closed on cyclic metadata.
-func groupExpressionReferences(owner any, rel, pos int32) (found, valid bool) {
+func groupExpressionReferences(owner any, rel, pos int32) (count int, valid bool) {
 	remaining := 4096
 	stop := moerr.GetOkStopCurrRecur()
 	var visit func(*planpb.Expr) error
@@ -331,7 +331,7 @@ func groupExpressionReferences(owner any, rel, pos int32) (found, valid bool) {
 			return stop
 		}
 		if col := expr.GetCol(); col != nil && col.RelPos == rel && col.ColPos == pos {
-			found = true
+			count++
 		}
 		if expr.PreparedNumeric != nil {
 			metadata := *expr.PreparedNumeric
@@ -349,5 +349,5 @@ func groupExpressionReferences(owner any, rel, pos int32) (found, valid bool) {
 	err := planpb.VisitExpressionsInOwner(owner, func(expr *planpb.Expr) error {
 		return planpb.VisitExprTree(expr, visit)
 	})
-	return found, err == nil
+	return count, err == nil
 }
