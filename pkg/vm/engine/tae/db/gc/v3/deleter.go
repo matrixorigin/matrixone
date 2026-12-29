@@ -89,6 +89,17 @@ func (g *Deleter) deleteBatch(
 	return err
 }
 
+// DeleteDataFiles uses only the candidates approved in this GC pass. A failed
+// batch can have removed some files, and sync may recreate the same paths
+// before the next pass. Keep all retry state local to this call so a later
+// data or metadata deletion cannot replay a stale decision.
+func (g *Deleter) DeleteDataFiles(ctx context.Context, taskName string, paths []string) error {
+	pass := *g
+	pass.toDeletePaths = nil
+	return pass.DeleteMany(ctx, taskName, paths)
+}
+
+// DeleteMany retains pending work for checkpoint metadata across calls.
 func (g *Deleter) DeleteMany(
 	ctx context.Context,
 	taskName string,

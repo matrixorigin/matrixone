@@ -1330,7 +1330,7 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 	// TODO:Requires Physical Removal Policy
 	// Note: Data files are GC'ed normally even when backup protection is active.
 	// Only checkpoint metadata merge/delete is skipped (handled in mergeCheckpointFilesLocked).
-	if err = c.deleter.DeleteMany(
+	if err = c.deleter.DeleteDataFiles(
 		ctx,
 		c.TaskNameLocked(),
 		filesToGC,
