@@ -988,6 +988,9 @@ func repairGeneratedDeclarations(ctx context.Context, table *plan.TableDef, stmt
 	return nil
 }
 
+// Used only to prove a saved partition declaration, never to bind new SQL.
+type legacyDateFallbackBindingKey struct{}
+
 func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols []*ColDef, pos int) bool {
 	col := cols[pos]
 	gen := col.GeneratedCol
@@ -1044,6 +1047,24 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 		legacyCastCtx := context.WithValue(bindCtx, legacyIntegerCastBindingKey{}, true)
 		if matches(legacyCastCtx, cols) ||
 			matches(context.WithValue(legacyCastCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
+			return true
+		}
+	}
+
+	// A DATE arm can also occur in a saved binary result, for example
+	// COALESCE(date, varbinary, varbinary). Retry by conditional kind and
+	// still require the entire saved binding, including casts, to match.
+	hasConditional := false
+	_ = visitPlanExprTree(saved, func(node *Expr) error {
+		if fn := node.GetF(); !hasConditional && fn != nil {
+			id, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
+			hasConditional = hasSelectiveArgs(id)
+		}
+		return nil
+	})
+	if hasConditional {
+		legacyCtx := context.WithValue(bindCtx, legacyDateFallbackBindingKey{}, true)
+		if matches(legacyCtx, cols) || matches(context.WithValue(legacyCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
 			return true
 		}
 	}
