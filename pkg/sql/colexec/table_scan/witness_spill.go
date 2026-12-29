@@ -141,7 +141,7 @@ func (s *witnessSet) startMerge(ctx context.Context) error {
 			return err
 		}
 	}
-	// At most 3073 runs for 2^31 rows. Reuse the sort buffer.
+	// At most 3077 runs for 2^31 rows. Reuse the sort buffer.
 	size := min(256, cap(s.rows)/len(s.runs))
 	for i := range s.runs {
 		if err := ctx.Err(); err != nil {

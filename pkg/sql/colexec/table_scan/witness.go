@@ -54,7 +54,11 @@ func (a *witnessRow) combine(b witnessRow) {
 // WitnessSortBytes is reserved once at plan admission, independent of DOP.
 // On spill this same allocation backs the run read buffers.
 const WitnessSortBytes = 16 << 20
-const maxWitnessRows = WitnessSortBytes / 24 // two int64s, a bool and alignment
+
+// Most small scans retain only two records per block. Allow for both
+// allocations at the point where a larger scan outgrows the small buffer.
+const initialWitnessRows = 1024
+const maxWitnessRows = WitnessSortBytes/24 - initialWitnessRows
 
 type witnessSet struct {
 	sync.Mutex
@@ -439,7 +443,12 @@ func (s *witnessSet) add(ctx context.Context, rows []witnessRow) error {
 	}
 	for len(rows) > 0 {
 		if s.rows == nil {
-			s.rows = make([]witnessRow, 0, maxWitnessRows)
+			s.rows = make([]witnessRow, 0, initialWitnessRows)
+		}
+		if cap(s.rows) < maxWitnessRows && len(rows) > cap(s.rows)-len(s.rows) {
+			large := make([]witnessRow, len(s.rows), maxWitnessRows)
+			copy(large, s.rows)
+			s.rows = large
 		}
 		if len(s.rows) == maxWitnessRows {
 			if err := s.flush(ctx); err != nil {

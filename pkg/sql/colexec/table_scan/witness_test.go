@@ -135,6 +135,7 @@ func TestWitnessLargeEdges(t *testing.T) {
 		require.Zero(t, b.RowCount())
 	}
 	require.Len(t, r.set.rows, 2)
+	require.Equal(t, initialWitnessRows, cap(r.set.rows))
 	// A different value with UNKNOWN predicate completes the first group.
 	// The next group has a conflict inside a single boundary run.
 	input.rows = [][5]int64{{1000000, 4, 1, 0, 4}, {2000000, 5, 1, 0, 0}, {2000000, 6, 1, 0, 0}}
@@ -154,7 +155,7 @@ func TestWitnessLargeEdges(t *testing.T) {
 }
 
 func TestWitnessSpill(t *testing.T) {
-	require.LessOrEqual(t, maxWitnessRows*len(types.EncodeSlice([]witnessRow{{}})), WitnessSortBytes)
+	require.LessOrEqual(t, (initialWitnessRows+maxWitnessRows)*len(types.EncodeSlice([]witnessRow{{}})), WitnessSortBytes)
 	ctx := t.Context()
 	fs, err := fileservice.NewLocalFS(ctx, defines.LocalFileServiceName, t.TempDir(), fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
