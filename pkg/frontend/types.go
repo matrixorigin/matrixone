@@ -1258,7 +1258,7 @@ type ExecCtx struct {
 	isIssue3482       bool
 
 	// Captured after the successful EXPLAIN execution and consumed by its response.
-	explainResultRowsLine string
+	explainProfile *explainProfile
 	// remapDb is the effective database remap (role/session/inline merged) for
 	// this statement. It is applied at the AST level to qualified references by
 	// applyRemapDb, and to the current database (for unqualified references) by
@@ -1274,7 +1274,7 @@ type ExecCtx struct {
 
 func (execCtx *ExecCtx) beginStatementGeneration(input *UserInput) {
 	execCtx.resultMetadata = nil
-	execCtx.explainResultRowsLine = ""
+	execCtx.explainProfile = nil
 	execCtx.effectiveTxnDefaultDatabase = ""
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
@@ -1388,7 +1388,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.prepareColDef = nil
 	execCtx.resultMetadata = nil
 	execCtx.selectInto = nil
-	execCtx.explainResultRowsLine = ""
+	execCtx.explainProfile = nil
 	execCtx.rewriteEnabled = false
 }
 

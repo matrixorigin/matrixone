@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/models"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/explain"
@@ -761,6 +762,28 @@ func (resper *MysqlResp) writeColumnDefs(ses *Session, execCtx *ExecCtx, columns
 	return
 }
 
+// The physical plan is released before respStreamResultRow. Keep only
+// text for this execution and respect the same role snapshot at both ends.
+type explainProfile struct {
+	resultRowsLine string
+	cardinality    []string
+}
+
+func (execCtx *ExecCtx) captureExplainProfile(query *plan.Query, phy *models.PhyPlan) (protected bool) {
+	execCtx.explainProfile = nil
+	if execCtx.hasExplainRoleRules() {
+		execCtx.explainProfile = &explainProfile{resultRowsLine: explain.ResultRowsLine(query, phy)}
+		return true
+	}
+	if stmt, ok := execCtx.stmt.(*tree.ExplainAnalyze); ok {
+		opts, err := getExplainOption(execCtx.reqCtx, stmt.Options)
+		if err == nil && opts.Analyze && opts.Verbose && opts.Format == explain.EXPLAIN_FORMAT_TEXT {
+			execCtx.explainProfile = &explainProfile{cardinality: explain.CardinalityLines(query, phy)}
+		}
+	}
+	return false
+}
+
 // hasExplainRoleRules uses the snapshot that supplied the query's rules,
 // including the retained snapshot marker for prepared execution.
 func (execCtx *ExecCtx) hasExplainRoleRules() bool {
@@ -846,7 +869,10 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 
 		option.SetFirstVisitKey(execCtx.cw.Plan().GetQuery(), queryPlan.GetQuery(), ses.GetSessionSysVar)
 		option.ResultRowsOnly = execCtx.hasExplainRoleRules()
-		option.ResultRowsLine = execCtx.explainResultRowsLine
+		if profile := execCtx.explainProfile; profile != nil {
+			option.ResultRowsLine = profile.resultRowsLine
+			option.Cardinality = profile.cardinality
+		}
 		err = explainQuery.ExplainPlan(execCtx.reqCtx, buffer, option)
 		if err != nil {
 			return

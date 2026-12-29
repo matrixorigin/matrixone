@@ -182,6 +182,12 @@ func (e *ExplainQueryImpl) ExplainPlan(ctx context.Context, buffer *ExplainDataB
 		return err
 	}
 
+	if options.Analyze && options.Verbose && options.Format == EXPLAIN_FORMAT_TEXT && len(options.Cardinality) > 0 {
+		buffer.PushNewLine("Observed output by node, inputs first (firstLargeGap requires at least 10x and 1000 rows)", false, 0)
+		for _, line := range options.Cardinality {
+			buffer.PushNewLine(line, false, 0)
+		}
+	}
 	return checkPlan(ctx, buffer.Lines, options.CheckExpr)
 }
 

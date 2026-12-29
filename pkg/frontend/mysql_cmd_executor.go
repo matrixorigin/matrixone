@@ -6828,10 +6828,10 @@ func executeStmt(ses *Session,
 				physical := analyzeModule.GetExplainPhyBuffer()
 				switch stmt := execCtx.stmt.(type) {
 				case *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
-					if err == nil && execCtx.hasExplainRoleRules() {
-						execCtx.explainResultRowsLine = explain.ResultRowsLine(c.GetPlan().GetQuery(), phyPlan)
-						if phyStmt, ok := stmt.(*tree.ExplainPhyPlan); ok {
-							physical = protectedPhyPlanBuffer(execCtx.reqCtx, phyStmt, phyPlan, execCtx.explainResultRowsLine)
+					if err == nil {
+						protected := execCtx.captureExplainProfile(c.GetPlan().GetQuery(), phyPlan)
+						if phyStmt, ok := stmt.(*tree.ExplainPhyPlan); ok && protected {
+							physical = protectedPhyPlanBuffer(execCtx.reqCtx, phyStmt, phyPlan, execCtx.explainProfile.resultRowsLine)
 						}
 					}
 				}
