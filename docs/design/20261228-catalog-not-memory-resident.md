@@ -24,7 +24,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | #36633 | in review |
 | 4.2 | Work that walks all tables stops doing so | | |
-| 4.2.1 | Incremental checkpoints visit the changed tables; the global checkpoint merges earlier ones | #PR421 | in review |
+| 4.2.1 | Incremental checkpoints visit the changed tables; the global checkpoint merges earlier ones | #36634 | in review |
 | 4.2.2 | GC, merge scheduler and storage usage | | planned |
 | 4.3 | Load a table when it is opened; compare with the resident one in tests | | planned |
 | 4.4 | Unload by cache replacement, with pins and a budget | | planned |
