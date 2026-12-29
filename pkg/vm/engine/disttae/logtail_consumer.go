@@ -93,6 +93,7 @@ const (
 	Unsubscribing
 	Unsubscribed
 	SubRspTableNotExist
+	subscriptionFailed // only visible to waiters on a detached attempt
 
 	FakeLogtailServerAddress = "fake address for ut"
 )
@@ -944,9 +945,28 @@ func (c *PushClient) receiveOneLogtail(ctx context.Context, e *Engine) error {
 			c.subscribed.setTableSubNotExist(
 				errRsp.GetTable().GetDbId(),
 				errRsp.GetTable().GetTbId())
+		} else if table := errRsp.GetTable(); table != nil {
+			c.failPendingSubscription(resp.client, table.DbId, table.TbId)
+			logutil.Error("logtail.consumer.subscription.failed",
+				zap.Uint64("db-id", table.DbId), zap.Uint64("tbl-id", table.TbId),
+				zap.Uint32("code", status.GetCode()), zap.String("message", status.GetMessage()))
 		}
 	}
 	return nil
+}
+
+// A failed pull has no checkpoint to replay or unsubscribe. Detach it so
+// the next request can start immediately. Existing waiters keep the pointer
+// to this attempt and must see its failure even if a retry has already begun.
+func (c *PushClient) failPendingSubscription(peer *service.LogtailClient, dbID, tableID uint64) {
+	s := &c.subscribed
+	s.rw.Lock()
+	defer s.rw.Unlock()
+	ent := s.m[tableID]
+	if ent != nil && ent.dbID == dbID && ent.state == Subscribing && c.subscriber.client() == peer {
+		ent.state = subscriptionFailed
+		delete(s.m, tableID)
+	}
 }
 
 func (c *PushClient) receiveLogtails(ctx context.Context, e *Engine) {
@@ -1681,7 +1701,7 @@ func (c *PushClient) getSubscribedSnapshotForPKCheck(
 
 func (c *PushClient) toSubIfUnsubscribedAttempt(ctx context.Context, dbID, tableID uint64) (SubscribeState, *subEntry, error) {
 	for {
-		ready, state, ent, err := c.pollSubscriptionChange(ctx, dbID, tableID, Unsubscribed)
+		ready, state, ent, err := c.pollSubscriptionChange(ctx, dbID, tableID, Unsubscribed, nil)
 		if ready {
 			return state, ent, err
 		}
@@ -1695,8 +1715,11 @@ func (c *PushClient) toSubIfUnsubscribedAttempt(ctx context.Context, dbID, table
 // trySubscribe returns the current attempt or starts one on the ready client.
 // Only the creator sends. Other callers can observe Subscribing and wait
 // without blocking unrelated tables behind the transport queue.
-func (c *PushClient) trySubscribe(ctx context.Context, dbID, tableID uint64) (state SubscribeState, ent *subEntry, created bool, err error) {
-	if state, ent := c.subscribed.pollEntry(tableID); ent != nil {
+func (c *PushClient) trySubscribe(ctx context.Context, dbID, tableID uint64, attempt *subEntry) (state SubscribeState, ent *subEntry, created bool, err error) {
+	if state, ent := c.subscribed.pollEntry(tableID, attempt); state == subscriptionFailed {
+		return InvalidSubState, nil, false, moerr.NewInternalErrorf(ctx,
+			"TN failed to collect logtail for database %d table %d", dbID, tableID)
+	} else if ent != nil {
 		return state, ent, false, nil
 	}
 	c.subscribed.rw.Lock()
@@ -1902,7 +1925,7 @@ func (c *PushClient) waitForSubscriptionChange(
 		case <-ctx.Done():
 			return InvalidSubState, nil, ctx.Err()
 		case <-ticker.C:
-			changed, state, current, err := c.pollSubscriptionChange(ctx, dbID, tableID, waiting)
+			changed, state, current, err := c.pollSubscriptionChange(ctx, dbID, tableID, waiting, attempt)
 			if changed {
 				return state, current, err
 			}
@@ -1918,9 +1941,12 @@ func (c *PushClient) waitForSubscriptionChange(
 // Polling runs every millisecond. A queued writer prevents new readers,
 // including the logtail dispatcher and apply workers, from entering.
 // Copy the state under RLock; the pointer is only an attempt identity.
-func (s *subscribedTable) pollEntry(tableID uint64) (SubscribeState, *subEntry) {
+func (s *subscribedTable) pollEntry(tableID uint64, attempt *subEntry) (SubscribeState, *subEntry) {
 	s.rw.RLock()
 	defer s.rw.RUnlock()
+	if attempt != nil && attempt.state == subscriptionFailed {
+		return subscriptionFailed, nil
+	}
 	if ent := s.m[tableID]; ent != nil {
 		return ent.state, ent
 	}
@@ -1928,15 +1954,15 @@ func (s *subscribedTable) pollEntry(tableID uint64) (SubscribeState, *subEntry) 
 }
 
 func (c *PushClient) pollSubscriptionChange(
-	ctx context.Context, dbID, tableID uint64, waiting SubscribeState,
+	ctx context.Context, dbID, tableID uint64, waiting SubscribeState, attempt *subEntry,
 ) (bool, SubscribeState, *subEntry, error) {
-	state, ent, created, err := c.trySubscribe(ctx, dbID, tableID)
+	state, ent, created, err := c.trySubscribe(ctx, dbID, tableID, attempt)
 	if err != nil || created {
 		// A successful enqueue binds this caller to its own request even if
 		// cancellation raced the send. Its next wait handles cancellation.
 		return true, state, ent, err
 	}
-	if ent == nil || state == waiting {
+	if ent == nil || (state == waiting && ent == attempt) {
 		return false, state, ent, nil
 	}
 	// The map lookup can block behind a writer. Check cancellation before

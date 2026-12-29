@@ -1,0 +1,44 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package db
+
+import (
+	"context"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
+)
+
+// LoadTable builds the entry of a table that did not change after the last
+// finished checkpoint. It does not add the entry to the catalog.
+func (db *DB) LoadTable(ctx context.Context, database *catalog.DBEntry, account uint32, name string, id uint64) (*catalog.TableEntry, error) {
+	// Take the checkpoints first: a later change of the table needs its entry.
+	checkpoints := db.BGCheckpointRunner.FinishedCheckpoints()
+	txn, err := db.StartTxn(nil)
+	if err != nil {
+		return nil, err
+	}
+	defer txn.Rollback(ctx)
+	loader := catalog.TableLoader{
+		Scan: tables.ScanSysTableByPrefix,
+		Objects: func(ctx context.Context, table uint64, visit func(int8, objectio.ObjectStats, types.TS, types.TS)) error {
+			return logtail.VisitTableInCheckpoints(ctx, checkpoints, table, db.Opts.Fs, visit)
+		},
+	}
+	return loader.Load(ctx, txn, database, account, name, id)
+}
