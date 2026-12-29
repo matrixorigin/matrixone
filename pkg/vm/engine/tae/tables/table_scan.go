@@ -15,6 +15,7 @@
 package tables
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -291,6 +292,18 @@ func RangeScanInMemoryByObject(
 // ScanSysTable visits snapshot-visible rows one block at a time. The callback
 // must copy anything it retains; the batch is released before the next block.
 func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
+	return ScanSysTableByPrefix(ctx, entry, readTxn, nil, visit)
+}
+
+// ScanSysTableByPrefix is ScanSysTable for the rows whose primary key begins
+// with prefix. It reads the blocks that can have such rows only.
+func ScanSysTableByPrefix(
+	ctx context.Context,
+	entry *catalog.TableEntry,
+	readTxn txnif.AsyncTxn,
+	prefix []byte,
+	visit func(*batch.BatchWithDeletes, int) error,
+) error {
 	if entry.ID > 3 {
 		panic(fmt.Sprintf("unsupported sys table id %v", entry))
 	}
@@ -304,13 +317,37 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 		}
 		colIdxes = append(colIdxes, col.Idx)
 	}
+	keyIdx := -1
+	if len(prefix) > 0 {
+		keyIdx = schema.GetSingleSortKeyIdx()
+	}
 	for it.Next() {
 		obj := it.Item()
+		var mayMatch func(block int) bool
+		if keyIdx >= 0 {
+			var err error
+			if mayMatch, err = blocksByPrefix(ctx, obj, schema.ColDefs[keyIdx].SeqNum, prefix); err != nil {
+				return err
+			}
+		}
 		for blkOffset := range obj.BlockCnt() {
 			if err := ctx.Err(); err != nil {
 				return context.Cause(ctx)
 			}
 			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
+			if keyIdx >= 0 {
+				if !mayMatch(blkOffset) {
+					continue
+				}
+				// Read the other columns only if the key is there.
+				found, err := blockHasPrefix(ctx, entry, readTxn, schema, keyIdx, &blkid, prefix)
+				if err != nil {
+					return err
+				}
+				if !found {
+					continue
+				}
+			}
 			var bat *batch.BatchWithDeletes
 			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.CheckpointAllocator)
 			if err != nil {
@@ -330,7 +367,7 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 							return context.Cause(ctx)
 						}
 					}
-					if bat.IsDeleted(row) {
+					if bat.IsDeleted(row) || keyIdx >= 0 && !bytes.HasPrefix(bat.Vecs[keyIdx].GetBytesAt(row), prefix) {
 						continue
 					}
 					if err := visit(bat, row); err != nil {
@@ -345,6 +382,51 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 		}
 	}
 	return context.Cause(ctx)
+}
+
+// blocksByPrefix tells which blocks of an object can have a key with the prefix.
+func blocksByPrefix(ctx context.Context, obj *catalog.ObjectEntry, key uint16, prefix []byte) (func(block int) bool, error) {
+	if !obj.HasCommittedPersistedData() {
+		return func(int) bool { return true }, nil
+	}
+	if zm := obj.SortKeyZoneMap(); zm.IsInited() && !zm.PrefixEq(prefix) {
+		return func(int) bool { return false }, nil
+	}
+	location := obj.ObjectLocation()
+	meta, err := objectio.FastLoadObjectMeta(ctx, &location, false, obj.GetObjectData().GetFs())
+	if err != nil {
+		return nil, err
+	}
+	data := meta.MustDataMeta()
+	return func(block int) bool {
+		zm := data.GetBlockMeta(uint32(block)).MustGetColumn(key).ZoneMap()
+		return !zm.IsInited() || zm.PrefixEq(prefix)
+	}, nil
+}
+
+func blockHasPrefix(
+	ctx context.Context,
+	entry *catalog.TableEntry,
+	readTxn txnif.AsyncTxn,
+	schema *catalog.Schema,
+	keyIdx int,
+	blkID *objectio.Blockid,
+	prefix []byte,
+) (bool, error) {
+	var bat *batch.BatchWithDeletes
+	if err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, []int{keyIdx}, blkID, engine.CheckpointAllocator); err != nil {
+		return false, err
+	}
+	if bat == nil {
+		return false, nil
+	}
+	defer bat.Close()
+	for row := range bat.Length() {
+		if !bat.IsDeleted(row) && bytes.HasPrefix(bat.Vecs[0].GetBytesAt(row), prefix) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn) *batch.BatchWithDeletes {
