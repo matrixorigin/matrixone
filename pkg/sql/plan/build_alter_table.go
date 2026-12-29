@@ -2004,14 +2004,10 @@ func buildNotNullColumnVal(col *ColDef) string {
 		col.Typ.Id == int32(types.T_decimal128) ||
 		col.Typ.Id == int32(types.T_decimal256) ||
 		col.Typ.Id == int32(types.T_bool) ||
-		col.Typ.Id == int32(types.T_bit) {
+		col.Typ.Id == int32(types.T_bit) ||
+		col.Typ.Id == int32(types.T_year) {
 		defaultValue = "0"
-	} else if col.Typ.Id == int32(types.T_varchar) ||
-		col.Typ.Id == int32(types.T_char) ||
-		col.Typ.Id == int32(types.T_text) ||
-		col.Typ.Id == int32(types.T_datalink) ||
-		col.Typ.Id == int32(types.T_binary) ||
-		col.Typ.Id == int32(types.T_blob) {
+	} else if types.T(col.Typ.Id).IsMySQLString() || col.Typ.Id == int32(types.T_datalink) {
 		defaultValue = "''"
 	} else if col.Typ.Id == int32(types.T_date) {
 		defaultValue = "'0001-01-01'"
@@ -2020,7 +2016,11 @@ func buildNotNullColumnVal(col *ColDef) string {
 	} else if col.Typ.Id == int32(types.T_time) {
 		defaultValue = "'00:00:00'"
 	} else if col.Typ.Id == int32(types.T_timestamp) {
-		defaultValue = "'0001-01-01 00:00:00'"
+		// A zero timestamp is representable and must still obey the session
+		// zero-temporal assignment policy. Year one is outside its domain.
+		defaultValue = "'0000-00-00 00:00:00'"
+	} else if col.Typ.Id == int32(types.T_uuid) {
+		defaultValue = "'00000000-0000-0000-0000-000000000000'"
 	} else if col.Typ.Id == int32(types.T_json) {
 		//defaultValue = "null"
 		defaultValue = "'{}'"
