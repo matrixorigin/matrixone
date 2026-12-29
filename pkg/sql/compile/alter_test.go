@@ -455,7 +455,7 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 		oldTableID = uint64(42)
 		table      = "dept"
 	)
-	participationSQL := alterDataBranchParticipationSQL(oldTableID)
+	participationSQL := lineageProbeSQL(oldTableID)
 	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL("", 1, oldTableID, 0, true)
 	pitrSQL := alterDataBranchHistoricalPitrSourceProbeSQL("", 1, oldTableID, 0, true)
 
@@ -491,17 +491,22 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, lineagePlan.enabled)
 			require.True(t, lineagePlan.preserveHistoricalSource)
+			require.True(t, lineagePlan.scopedReplacement)
 			require.Equal(t, tc.wantSQLs, spyExec.executedSQLs)
 		})
 	}
+}
+
+const lineageMetadataSQL = "select table_id, p_table_id, clone_ts, creator, level, table_deleted from mo_catalog.mo_branch_metadata"
+
+func lineageProbeSQL(id uint64) string {
+	return fmt.Sprintf(lineageMetadataSQL+" where table_id = %d or p_table_id = %d limit 2", id, id)
 }
 
 func TestPrepareAlterDataBranchLineageAllowsHistoricalOnlyGenerationInExplicitTxn(t *testing.T) {
 	const (
 		oldTableID    = uint64(42)
 		parentTableID = uint64(41)
-		database      = "test"
-		table         = "dept"
 		cloneTS       = int64(100)
 	)
 	ctrl := gomock.NewController(t)
@@ -516,48 +521,19 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalOnlyGenerationInExplicitTx
 	txnOp.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: cloneTS + 1}).AnyTimes()
 	c.proc.Base.TxnOperator = txnOp
 
-	participationSQL := alterDataBranchParticipationSQL(oldTableID)
-	metadataSQL := "select table_id, p_table_id, clone_ts, creator, level, table_deleted from mo_catalog.mo_branch_metadata"
-	lockedMetadataSQL := metadataSQL + " for update"
-	edgeSQL := alterDataBranchLineageEdgeSQL()
-	snapshotSourceSQL := alterDataBranchSnapshotSourceSQL()
-	pitrSourceSQL := alterDataBranchPitrSourceSQL()
-	spyExec.results[participationSQL] = newAlterCopyFixedResult(
-		t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-	)
-	newMetadataResult := func() executor.Result {
-		return newAlterLineageMetadataResult(
+	for _, id := range []uint64{oldTableID, parentTableID} {
+		spyExec.results[lineageProbeSQL(id)] = newAlterLineageMetadataResult(
 			t, c.proc.Mp(), []uint64{oldTableID}, []uint64{parentTableID}, []int64{cloneTS},
 			[]uint64{uint64(catalog.System_Account)}, []string{databranchutils.AlterLineageLevel}, []bool{false},
 		)
 	}
-	spyExec.resultSequences[metadataSQL] = []executor.Result{newMetadataResult(), newMetadataResult()}
-	spyExec.results[lockedMetadataSQL] = newMetadataResult()
-	spyExec.results[edgeSQL] = newAlterLineageEdgeResult(
-		t, c.proc.Mp(), []string{databranchutils.BranchSnapshotName(oldTableID)}, []int64{cloneTS},
-		[]string{""}, []string{database}, []string{table}, []uint64{parentTableID},
-	)
-	spyExec.results[snapshotSourceSQL] = newAlterLineageSnapshotSourceResult(
-		t, c.proc.Mp(), []int64{cloneTS - 1}, []string{"table"}, []string{""},
-		[]string{database}, []string{table}, []uint64{parentTableID},
-	)
-	spyExec.results[pitrSourceSQL] = newAlterLineagePitrSourceResult(
-		t, c.proc.Mp(), nil, nil, nil, nil, nil, nil, nil,
-	)
 
 	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1)
 	require.NoError(t, err)
 	require.True(t, lineagePlan.enabled)
 	require.False(t, lineagePlan.preserveHistoricalSource)
-	require.Equal(t, []string{
-		participationSQL,
-		metadataSQL,
-		lockedMetadataSQL,
-		edgeSQL,
-		snapshotSourceSQL,
-		pitrSourceSQL,
-		metadataSQL,
-	}, spyExec.executedSQLs)
+	require.True(t, lineagePlan.scopedReplacement)
+	require.Equal(t, []string{lineageProbeSQL(oldTableID), lineageProbeSQL(parentTableID)}, spyExec.executedSQLs)
 }
 
 func TestShouldAdvanceAlterDataBranchLineageSnapshot(t *testing.T) {
@@ -1854,7 +1830,7 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 	require.Equal(t, alterTable.Options.TargetTableName, spyExec.insertOption.InternalInsertOptions().Dedup.TargetTableName)
 	assert.Equal(t, []string{
 		databranchutils.LineageOwnerPublicationLockSQL(),
-		alterDataBranchParticipationSQL(1),
+		lineageProbeSQL(1),
 		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, true),
 		alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, true),
 		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false),
@@ -2161,7 +2137,9 @@ func TestCompactExpiredAlterDataBranchLineage(t *testing.T) {
 	}
 }
 
-func expiredAlterLineageGCResults(t *testing.T, now time.Time) (string, map[string]executor.Result) {
+const gcLockSQL = lineageMetadataSQL + " where table_id in (1,2) or p_table_id in (1,2) limit 3 for update"
+
+func expiredAlterLineageGCResults(t *testing.T, now time.Time) (*mpool.MPool, func(string) executor.Result) {
 	t.Helper()
 	cloneTS := now.Add(-48 * time.Hour).UnixNano()
 	mp := mpool.MustNewZero()
@@ -2170,46 +2148,80 @@ func expiredAlterLineageGCResults(t *testing.T, now time.Time) (string, map[stri
 		require.Zero(t, mp.CurrNB())
 	})
 
-	metadataSQL := fmt.Sprintf(
-		"select table_id, p_table_id, clone_ts, creator, level, table_deleted from %s.%s for update",
-		catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA,
-	)
-	return metadataSQL, map[string]executor.Result{
-		metadataSQL: newAlterLineageMetadataResult(
-			t, mp, []uint64{2}, []uint64{1}, []int64{cloneTS},
-			[]uint64{uint64(catalog.System_Account)}, []string{databranchutils.AlterLineageLevel}, []bool{false},
-		),
-		alterDataBranchLineageEdgeSQL(): newAlterLineageEdgeResult(
-			t, mp, []string{databranchutils.BranchSnapshotName(2)}, []int64{cloneTS},
-			[]string{"tenant"}, []string{"db"}, []string{"tbl"}, []uint64{1},
-		),
-		alterDataBranchSnapshotSourceSQL(): newAlterLineageSnapshotSourceResult(t, mp, nil, nil, nil, nil, nil, nil),
-		alterDataBranchPitrSourceSQL(): newAlterLineagePitrSourceResult(
-			t, mp, []string{"table"}, []string{"tenant"}, []string{"db"}, []string{"tbl"},
-			[]uint64{1}, []uint8{24}, []string{"h"},
-		),
+	return mp, func(sql string) executor.Result {
+		switch sql {
+		case lineageMetadataSQL, gcLockSQL:
+			return newAlterLineageMetadataResult(
+				t, mp, []uint64{2}, []uint64{1}, []int64{cloneTS},
+				[]uint64{uint64(catalog.System_Account)}, []string{databranchutils.AlterLineageLevel}, []bool{false},
+			)
+		case alterDataBranchLineageEdgeSQL(), alterDataBranchLineageEdgeSQL() + " and sname in ('__mo_branch_1','__mo_branch_2')":
+			return newAlterLineageEdgeResult(
+				t, mp, []string{databranchutils.BranchSnapshotName(2)}, []int64{cloneTS},
+				[]string{"tenant"}, []string{"db"}, []string{"tbl"}, []uint64{1},
+			)
+		case alterDataBranchPitrSourceSQL():
+			return newAlterLineagePitrSourceResult(
+				t, mp, []string{"table"}, []string{"tenant"}, []string{"db"}, []string{"tbl"},
+				[]uint64{1}, []uint8{24}, []string{"h"},
+			)
+		default:
+			return executor.Result{}
+		}
 	}
 }
 
 func TestCompactExpiredAlterDataBranchLineageWithExecutor(t *testing.T) {
 	now := time.Date(2026, time.July, 17, 12, 0, 0, 0, time.UTC)
-	metadataSQL, results := expiredAlterLineageGCResults(t, now)
+	_, result := expiredAlterLineageGCResults(t, now)
 	var executed []string
 	sqlExecutor := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
 		executed = append(executed, sql)
-		return results[sql], nil
+		return result(sql), nil
 	})
 
 	require.NoError(t, compactExpiredAlterDataBranchLineageWithExecutor(context.Background(), sqlExecutor, now))
 	require.Equal(t, []string{
-		metadataSQL,
+		lineageMetadataSQL,
 		alterDataBranchLineageEdgeSQL(),
+		alterDataBranchSnapshotSourceSQL(),
+		alterDataBranchPitrSourceSQL(),
+		gcLockSQL,
+		alterDataBranchLineageEdgeSQL() + " and sname in ('__mo_branch_1','__mo_branch_2')",
 		alterDataBranchSnapshotSourceSQL(),
 		alterDataBranchPitrSourceSQL(),
 		databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}),
 		"delete from mo_catalog.mo_snapshots where kind = 'branch' and sname in ('__mo_branch_2')",
 		"delete from mo_catalog.mo_branch_metadata where table_id in (2) and (level = 'alter' or level like 'alter:%')",
 	}, executed)
+}
+
+func TestLineageGCRechecksOwnersBeforeDelete(t *testing.T) {
+	now := time.Now()
+	for _, change := range []string{"new child", "new snapshot"} {
+		t.Run(change, func(t *testing.T) {
+			mp, result := expiredAlterLineageGCResults(t, now)
+			locked := false
+			exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+				if sql == gcLockSQL {
+					locked = true
+					if change == "new child" {
+						return newAlterLineageMetadataResult(t, mp, []uint64{2, 3}, []uint64{1, 2},
+							[]int64{now.Add(-48 * time.Hour).UnixNano(), now.UnixNano()}, []uint64{0, 0},
+							[]string{"alter", "table"}, []bool{false, false}), nil
+					}
+				}
+				if locked && change == "new snapshot" && sql == alterDataBranchSnapshotSourceSQL() {
+					return newAlterLineageSnapshotSourceResult(t, mp, []int64{1}, []string{"cluster"},
+						[]string{""}, []string{""}, []string{""}, []uint64{0}), nil
+				}
+				require.NotContains(t, sql, "delete from")
+				return result(sql), nil
+			})
+			require.NoError(t, compactExpiredAlterDataBranchLineageWithExecutor(t.Context(), exec, now))
+			require.True(t, locked)
+		})
+	}
 }
 
 type lineageGCDeadlineExecutor struct {
@@ -2247,14 +2259,14 @@ func TestDataBranchLineageGCExecutorSetsDeadline(t *testing.T) {
 
 func TestCompactExpiredAlterDataBranchLineageWithExecutorPropagatesDeleteError(t *testing.T) {
 	now := time.Date(2026, time.July, 17, 12, 0, 0, 0, time.UTC)
-	_, results := expiredAlterLineageGCResults(t, now)
+	_, result := expiredAlterLineageGCResults(t, now)
 	wantErr := errors.New("delete failed")
 	snapshotDeleteSQL := "delete from mo_catalog.mo_snapshots where kind = 'branch' and sname in ('__mo_branch_2')"
 	sqlExecutor := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
 		if sql == snapshotDeleteSQL {
 			return executor.Result{}, wantErr
 		}
-		return results[sql], nil
+		return result(sql), nil
 	})
 
 	require.ErrorIs(t,
@@ -2280,12 +2292,15 @@ func TestDataBranchLineageGCExecutorDefersLockConflict(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			sqlExec := mock_executor.NewMockSQLExecutor(ctrl)
 			tx := mock_executor.NewMockTxnExecutor(ctrl)
-			metadataSQL, results := expiredAlterLineageGCResults(t, time.Now())
+			mp, result := expiredAlterLineageGCResults(t, time.Now())
 			sys := executor.StatementOption{}.WithAccountID(catalog.System_Account).WithWaitPolicy(lock.WaitPolicy_FastFail)
-			for sql, result := range results {
-				tx.EXPECT().Exec(sql, sys).Return(result, nil)
+			for _, sql := range []string{
+				lineageMetadataSQL, alterDataBranchLineageEdgeSQL(), alterDataBranchSnapshotSourceSQL(), alterDataBranchPitrSourceSQL(),
+				gcLockSQL, alterDataBranchLineageEdgeSQL() + " and sname in ('__mo_branch_1','__mo_branch_2')", alterDataBranchSnapshotSourceSQL(), alterDataBranchPitrSourceSQL(),
+			} {
+				tx.EXPECT().Exec(sql, sys).Return(result(sql), nil)
 			}
-			accounts := executor.NewMemResult([]types.Type{types.T_int32.ToType()}, results[metadataSQL].Mp)
+			accounts := executor.NewMemResult([]types.Type{types.T_int32.ToType()}, mp)
 			accounts.NewBatchWithRowCount(1)
 			require.NoError(t, executor.AppendFixedRows(accounts, 0, []int32{42}))
 			conflict := moerr.NewLockConflictNoCtx()
@@ -2295,6 +2310,10 @@ func TestDataBranchLineageGCExecutorDefersLockConflict(t *testing.T) {
 				tx.EXPECT().Exec(databranchutils.BuildAlterLineageSnapshotDeleteSQL([]string{"__mo_branch_2"}), sys).Return(executor.Result{}, nil),
 				tx.EXPECT().Exec(databranchutils.BuildAlterLineageMetadataDeleteSQL([]uint64{2}), sys).Return(executor.Result{}, conflict),
 			)
+			sqlExec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error {
+					return fn(tx)
+				})
 			sqlExec.EXPECT().ExecTxn(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 				func(_ context.Context, fn func(executor.TxnExecutor) error, _ executor.Options) error {
 					// A conflict after deleting snapshots must reach ExecTxn to

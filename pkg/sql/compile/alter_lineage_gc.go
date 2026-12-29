@@ -16,10 +16,14 @@ package compile
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
@@ -27,7 +31,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
-const dataBranchLineageGCTimeout = 4 * time.Minute
+const (
+	dataBranchLineageGCTimeout = 4 * time.Minute
+	lineageGCBatchSize         = 512
+)
 
 func DataBranchLineageGCExecutor(
 	sqlExecutor executor.SQLExecutor,
@@ -54,41 +61,98 @@ func compactExpiredAlterDataBranchLineageWithExecutor(
 	sqlExecutor executor.SQLExecutor,
 	now time.Time,
 ) error {
-	return sqlExecutor.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
-		// Restore can already own catalog locks that GC needs while waiting for
-		// GC's branch metadata locks. Never queue behind it, even on later
-		// tenant reads or deletes. Keep FOR UPDATE to protect the plan.
-		statementOpts := executor.StatementOption{}.
-			WithAccountID(catalog.System_Account).
-			WithWaitPolicy(lock.WaitPolicy_FastFail)
-		query := func(sql string) (executor.Result, error) {
-			return txn.Exec(sql, statementOpts)
-		}
-
-		dag, err := loadAlterDataBranchDAGWithQuery(query, true)
+	// Discover an upper bound without taking any row locks. An active
+	// cluster snapshot can rule out every candidate in a large catalog.
+	var dag databranchutils.BranchReclaimDag
+	var candidates []uint64
+	opts := executor.Options{}.WithAccountID(catalog.System_Account)
+	// Restore can hold catalog locks while waiting for branch metadata.
+	// Never queue behind it, including on tenant reads and paired deletes.
+	stmt := executor.StatementOption{}.WithAccountID(catalog.System_Account).WithWaitPolicy(lock.WaitPolicy_FastFail)
+	err := sqlExecutor.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+		query := func(sql string) (executor.Result, error) { return txn.Exec(sql, stmt) }
+		var err error
+		dag, err = loadAlterDataBranchDAGWithQuery(query, false)
 		if err != nil || len(dag.Info) == 0 {
 			return err
 		}
-		edges, err := loadAlterDataBranchLineageEdgesWithQuery(query)
+		edges, err := loadAlterDataBranchLineageEdgesWithQuery(query, alterDataBranchLineageEdgeSQL())
 		if err != nil {
 			return err
 		}
-		plan, err := completeAlterLineageCompactionPlan(dag, edges, now, func(accountID uint32, sql string) (executor.Result, error) {
-			return txn.Exec(sql, statementOpts.WithAccountID(accountID))
-		})
-		if err != nil || len(plan.TableIDs) == 0 {
+		sources, err := loadAlterDataBranchHistoricalSourcesWithQuery(query, now)
+		if err != nil {
 			return err
 		}
-		for _, sql := range []string{
-			databranchutils.BuildAlterLineageSnapshotDeleteSQL(plan.SnapshotNames),
-			databranchutils.BuildAlterLineageMetadataDeleteSQL(plan.TableIDs),
-		} {
-			res, execErr := txn.Exec(sql, statementOpts)
-			res.Close()
-			if execErr != nil {
-				return execErr
-			}
-		}
+		candidates = databranchutils.ComputeAlterLineageCompactionPlan(dag, edges, sources).TableIDs
 		return nil
-	}, executor.Options{}.WithAccountID(catalog.System_Account))
+	}, opts)
+	if err != nil {
+		return err
+	}
+	for _, ids := range dag.LineageBatches(candidates, lineageGCBatchSize) {
+		err = sqlExecutor.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+			return reclaimAlterLineageBatch(dag, ids, now, func(accountID uint32, sql string) (executor.Result, error) {
+				return txn.Exec(sql, stmt.WithAccountID(accountID))
+			})
+		}, opts)
+		if err != nil {
+			// A busy component should not starve unrelated batches.
+			if moerr.IsMoErrCode(err, moerr.ErrLockConflict) && ctx.Err() == nil {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func reclaimAlterLineageBatch(
+	discovered databranchutils.BranchReclaimDag, ids []uint64, now time.Time,
+	query func(uint32, string) (executor.Result, error),
+) error {
+	sys := func(sql string) (executor.Result, error) { return query(catalog.System_Account, sql) }
+	// Include roots without a row and look in both directions. A new child
+	// outside the original component must invalidate the discovery result.
+	list := alterCopyCatalogIDList(ids)
+	// One excess row is enough to reject a component that grew since discovery.
+	locked, err := loadAlterDataBranchDAGRows(sys, fmt.Sprintf(
+		" where table_id in (%s) or p_table_id in (%s) limit %d for update", list, list, len(ids)+1))
+	if err != nil {
+		return err
+	}
+	expected := make(map[uint64]databranchutils.BranchReclaimNode, len(ids))
+	names := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if node, ok := discovered.Info[id]; ok {
+			expected[id] = node
+		}
+		names = append(names, sqlquote.String(databranchutils.BranchSnapshotName(id)))
+	}
+	if !maps.Equal(locked.Info, expected) {
+		return nil // Topology or ownership changed. Rediscover on the next pass.
+	}
+
+	// Re-evaluate snapshot identity, PITR, tenant and retired branch owners
+	// inside the transaction that deletes both sides of the pair.
+	edges, err := loadAlterDataBranchLineageEdgesWithQuery(sys,
+		alterDataBranchLineageEdgeSQL()+" and sname in ("+strings.Join(names, ",")+")")
+	if err != nil {
+		return err
+	}
+	plan, err := completeAlterLineageCompactionPlan(locked, edges, now, query)
+	if err != nil || len(plan.TableIDs) == 0 {
+		return err
+	}
+	for _, sql := range []string{
+		databranchutils.BuildAlterLineageSnapshotDeleteSQL(plan.SnapshotNames),
+		databranchutils.BuildAlterLineageMetadataDeleteSQL(plan.TableIDs),
+	} {
+		res, err := sys(sql)
+		res.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
