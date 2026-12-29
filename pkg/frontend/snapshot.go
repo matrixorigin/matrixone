@@ -1799,6 +1799,10 @@ func recreateTable(
 		return
 	}
 
+	if isSequence(tblInfo) {
+		return restoreSequence(ctx, bh, tblInfo, snapshotTs, restoreAccount, toAccountId)
+	}
+
 	getLogger(sid).Debug(fmt.Sprintf("[%s] start to drop table: %v,", snapshotName, tblInfo.tblName))
 	sql := dropTableIfExistsSQL("", tblInfo.tblName)
 	if err = dropQueryPublicationRestoreTable(ctx, bh, tblInfo.dbName, tblInfo.tblName, sql); err != nil {
@@ -2237,7 +2241,6 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 	if len(tblName) > 0 {
 		whereClause += fmt.Sprintf(" and relname = %s", quoteSQLStringLiteral(tblName))
 	}
-	whereClause += fmt.Sprintf(" and relkind != %s", quoteSQLStringLiteral(catalog.SystemSequenceRel))
 	return whereClause
 }
 
@@ -2288,12 +2291,33 @@ func getTableInfos(
 		return nil, err
 	}
 
+	return loadRestoreDefinitions(ctx, sid, bh, snapshot, tableInfos)
+}
+
+func loadRestoreDefinitions(
+	ctx context.Context, sid string, bh BackgroundExec, snapshot *plan.Snapshot, tableInfos []*tableInfo,
+) ([]*tableInfo, error) {
 	return fillTableCreateSQLsForRestore(
 		ctx,
 		sid,
 		fmt.Sprint(snapshot),
 		tableInfos,
 		func(tblInfo *tableInfo) (string, error) {
+			if isSequence(tblInfo) {
+				sequenceCtx := ctx
+				if snapshot != nil && snapshot.Tenant != nil {
+					sequenceCtx = defines.AttachAccountId(sequenceCtx, snapshot.Tenant.TenantID)
+				}
+				return getCreateSequenceSQL(
+					sequenceCtx,
+					snapshotTimestamp(snapshot),
+					tblInfo.dbName,
+					tblInfo.tblName,
+					func(queryCtx context.Context, sql string, colIndices ...uint64) ([][]string, error) {
+						return getStringColsList(queryCtx, bh, sql, colIndices...)
+					},
+				)
+			}
 			return getCreateTableSql(ctx, bh, snapshot, tblInfo.dbName, tblInfo.tblName)
 		},
 	)
@@ -2306,6 +2330,7 @@ func fillTableCreateSQLsForRestore(
 	tableInfos []*tableInfo,
 	getCreateSQL func(*tableInfo) (string, error),
 ) ([]*tableInfo, error) {
+	var sequences []*tableInfo
 	restorable := make([]*tableInfo, 0, len(tableInfos))
 	for _, tblInfo := range tableInfos {
 		if tblInfo.typ == view {
@@ -2318,7 +2343,7 @@ func fillTableCreateSQLsForRestore(
 
 		createSQL, err := getCreateSQL(tblInfo)
 		if err != nil {
-			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			if !isSequence(tblInfo) && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 				getLogger(sid).Warn(
 					"skip stale table metadata during restore",
 					zap.String("restore-source", restoreSource),
@@ -2332,9 +2357,17 @@ func fillTableCreateSQLsForRestore(
 		}
 
 		tblInfo.createSql = createSQL
-		restorable = append(restorable, tblInfo)
+		if isSequence(tblInfo) {
+			sequences = append(sequences, tblInfo)
+		} else {
+			restorable = append(restorable, tblInfo)
+		}
 	}
-	return restorable, nil
+	// A column default can reference a sequence in the same database.
+	if len(sequences) == 0 {
+		return restorable, nil
+	}
+	return append(sequences, restorable...), nil
 }
 
 const legacyViewParserSQLModeForRestore = "PIPES_AS_CONCAT"
@@ -2775,7 +2808,7 @@ func getFkDepsFromTableInfos(
 func readTableDefinitionFKDeps(ctx context.Context, tableInfos []*tableInfo, inspect func(*tableInfo, *tree.CreateTable)) (map[string][]string, error) {
 	deps := make(map[string][]string)
 	for _, info := range tableInfos {
-		if info == nil || info.typ == view || info.createSql == "" {
+		if info == nil || info.typ == view || isSequence(info) || info.createSql == "" {
 			continue
 		}
 		statements, err := parsers.Parse(ctx, dialect.MYSQL, info.createSql, 0)
