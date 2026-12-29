@@ -5338,13 +5338,32 @@ func (txn *Transaction) forEachTableHasDeletesLocked(
 }
 
 // HasUncommittedTableWrites reports whether this transaction has an active
-// write entry for the identified physical table. It does not expose batches
+// write entry for any identified physical table. It does not expose batches
 // or claim that the eventual committed row delta is nonzero.
-func (txn *Transaction) HasUncommittedTableWrites(accountID uint32, databaseID, tableID uint64) bool {
+func (txn *Transaction) HasUncommittedTableWrites(accountID uint32, databaseID uint64, tableIDs ...uint64) bool {
+	if len(tableIDs) == 0 {
+		return false
+	}
+	// The ordinary single-table path needs no map; combined relations use a
+	// set so membership costs one workspace traversal, not one per member.
+	var ids map[uint64]struct{}
+	if len(tableIDs) > 1 {
+		ids = make(map[uint64]struct{}, len(tableIDs))
+		for _, id := range tableIDs {
+			ids[id] = struct{}{}
+		}
+	}
 	txn.Lock()
 	defer txn.Unlock()
 	for _, entry := range txn.writes {
-		if entry.accountId != accountID || entry.databaseId != databaseID || entry.tableId != tableID {
+		if entry.accountId != accountID || entry.databaseId != databaseID {
+			continue
+		}
+		if ids == nil {
+			if entry.tableId != tableIDs[0] {
+				continue
+			}
+		} else if _, ok := ids[entry.tableId]; !ok {
 			continue
 		}
 		if entry.fileName != "" || (entry.bat != nil && entry.bat.RowCount() > 0) || entry.typ == SOFT_DELETE_OBJECT {

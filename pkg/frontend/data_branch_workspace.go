@@ -23,7 +23,34 @@ import (
 )
 
 type dataBranchWorkspaceWriteView interface {
-	HasUncommittedTableWrites(accountID uint32, databaseID, tableID uint64) bool
+	HasUncommittedTableWrites(accountID uint32, databaseID uint64, tableIDs ...uint64) bool
+}
+
+type dataBranchPhysicalWriteTables interface {
+	GetPhysicalWriteTableIDs(context.Context) ([]uint64, error)
+}
+
+func dataBranchPhysicalWriteTableIDs(ctx context.Context, rel engine.Relation) ([]uint64, error) {
+	if rel == nil {
+		return nil, moerr.NewInternalError(ctx, "cannot establish DATA BRANCH physical write table membership: missing relation")
+	}
+	ids := []uint64{rel.GetTableID(ctx)}
+	if physical, ok := rel.(dataBranchPhysicalWriteTables); ok {
+		var err error
+		ids, err = physical.GetPhysicalWriteTableIDs(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(ids) == 0 {
+		return nil, moerr.NewInternalError(ctx, "cannot establish DATA BRANCH physical write table membership: no tables")
+	}
+	for _, id := range ids {
+		if id == 0 {
+			return nil, moerr.NewInternalError(ctx, "cannot establish DATA BRANCH physical write table membership: missing table identity")
+		}
+	}
+	return ids, nil
 }
 
 // CollectChanges operates on persisted/committed change history, not the
@@ -61,7 +88,11 @@ func rejectDataBranchUncommittedOperandWrites(ctx context.Context, ses *Session,
 			return moerr.NewNotSupported(ctx, "DATA BRANCH cannot verify current-table writes in this transaction workspace")
 		}
 		rctx := identityCtx(ctx, item.ident)
-		if checker.HasUncommittedTableWrites(item.ident.account, item.rel.GetDBID(rctx), item.rel.GetTableID(rctx)) {
+		ids, err := dataBranchPhysicalWriteTableIDs(rctx, item.rel)
+		if err != nil {
+			return err
+		}
+		if checker.HasUncommittedTableWrites(item.ident.account, item.rel.GetDBID(rctx), ids...) {
 			return moerr.NewNotSupported(ctx, "DATA BRANCH on a current table with uncommitted writes; commit or roll back the transaction first")
 		}
 	}

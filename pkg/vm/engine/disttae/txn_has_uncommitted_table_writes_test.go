@@ -15,10 +15,13 @@
 package disttae
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,6 +48,76 @@ func TestHasUncommittedTableWrites(t *testing.T) {
 							})
 						}
 					}
+				}
+			}
+		}
+	}
+}
+
+type workspacePhysicalMemberRel struct {
+	engine.Relation
+	db, table uint64
+}
+
+func (r *workspacePhysicalMemberRel) GetDBID(context.Context) uint64    { return r.db }
+func (r *workspacePhysicalMemberRel) GetTableID(context.Context) uint64 { return r.table }
+
+func TestCombinedPhysicalWriteTableIDs(t *testing.T) {
+	broken := errors.New("membership resolver failed")
+	member := func(db, id uint64) engine.Relation { return &workspacePhysicalMemberRel{db: db, table: id} }
+	for _, tc := range []struct {
+		name string
+		rels []engine.Relation
+		err  error
+		want []uint64
+	}{
+		{name: "all members", rels: []engine.Relation{member(11, 22), member(11, 23)}, want: []uint64{21, 22, 23}},
+		{name: "no members"},
+		{name: "nil child after valid child", rels: []engine.Relation{member(11, 22), nil}},
+		{name: "wrong database", rels: []engine.Relation{member(12, 22)}},
+		{name: "zero child identity", rels: []engine.Relation{member(11, 0)}},
+		{name: "resolver error", err: broken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := newCombinedTxnTable(nil, func() ([]engine.Relation, error) { return tc.rels, tc.err }, nil, nil)
+			ids, err := table.physicalWriteTableIDs(t.Context(), 11, 21)
+			if tc.want != nil {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, ids)
+			} else {
+				require.Error(t, err)
+				require.Nil(t, ids)
+			}
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			}
+		})
+	}
+	var missing *combinedTxnTable
+	_, err := missing.physicalWriteTableIDs(t.Context(), 11, 21)
+	require.Error(t, err)
+	table := newCombinedTxnTable(nil, func() ([]engine.Relation, error) { return []engine.Relation{member(11, 22)}, nil }, nil, nil)
+	_, err = table.physicalWriteTableIDs(t.Context(), 11, 0)
+	require.Error(t, err)
+	_, err = (&combinedTxnTable{}).physicalWriteTableIDs(t.Context(), 11, 21)
+	require.Error(t, err)
+}
+
+func TestHasUncommittedPhysicalMemberWrites(t *testing.T) {
+	for _, account := range []uint32{7, 8} {
+		for _, db := range []uint64{11, 12} {
+			for _, id := range []uint64{21, 22, 23, 24} {
+				for _, typ := range []int{INSERT, DELETE, SOFT_DELETE_OBJECT} {
+					t.Run(fmt.Sprintf("%d/%d/%d/%d", account, db, id, typ), func(t *testing.T) {
+						b := batch.NewWithSize(0)
+						b.SetRowCount(1)
+						txn := &Transaction{writes: []Entry{{accountId: account, databaseId: db, tableId: id, typ: typ, bat: b}}}
+						require.Equal(t, account == 7 && db == 11 && id != 24, txn.HasUncommittedTableWrites(7, 11, 21, 22, 23))
+						require.False(t, txn.HasUncommittedTableWrites(7, 11))
+						require.False(t, txn.HasUncommittedTableWrites(7, 11, 99, 100))
+						txn.writes = nil
+						require.False(t, txn.HasUncommittedTableWrites(7, 11, 21, 22, 23))
+					})
 				}
 			}
 		}
