@@ -36,6 +36,12 @@ func TestCompileParallelPartitionWindow(t *testing.T) {
 		owners int
 	}{
 		{"complete partitions", nil, 4},
+		{"complete local partitions with another CN listed first", func(c *Compile, _ *plan.Node, _ *Scope) {
+			c.cnList = append(engine.Nodes{{Addr: "remote:18000"}}, c.cnList...)
+		}, 4},
+		{"coordinator not selected", func(c *Compile, _ *plan.Node, _ *Scope) {
+			c.cnList = engine.Nodes{{Addr: "remote:18000"}}
+		}, 1},
 		{"fused expressions", func(_ *Compile, n *plan.Node, _ *Scope) {
 			n.WinSpecList = append(n.WinSpecList, proto.Clone(n.WinSpecList[0]).(*plan.Expr))
 		}, 4},
@@ -92,6 +98,7 @@ func TestCompileParallelPartitionWindow(t *testing.T) {
 			require.Len(t, result[0].PreScopes, tc.owners)
 			var sum int64
 			for i, owner := range result[0].PreScopes {
+				require.Equal(t, c.addr, owner.NodeInfo.Addr)
 				w := owner.RootOp.GetOperatorBase().GetChildren(0).(*window.Window)
 				require.False(t, w.PartitionTopN)
 				sum += w.SpillThreshold

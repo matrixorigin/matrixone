@@ -392,15 +392,17 @@ func (t *TableSnapshots) pitrOfTableLocked(table *tableInfo) *types.TS {
 func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) error {
 	sm := t.sm
 	sm.RLock()
-	hasDropped := false
+	hasDropped, hasSpecial := false, false
 	for _, table := range sm.tableIDIndex {
-		if hasDropped = !table.deleteAt.IsEmpty() && table.deleteAt.LE(&end); hasDropped {
-			break
+		if !table.deleteAt.IsEmpty() && table.deleteAt.LE(&end) {
+			hasDropped = true
+			hasSpecial = hasSpecial || sm.isSpecialLocked(table.tid)
 		}
 	}
 	sm.RUnlock()
-	// Without any protection, or dropped tables, mo_tables is not needed.
-	if hasDropped && !(len(t.all) == 0 && t.minPitr.IsEmpty()) {
+	// Without dropped tables, mo_tables is not needed. Without any protection, it
+	// is only needed to know if a table of snapshots or PITRs was really dropped.
+	if hasDropped && (hasSpecial || len(t.all) > 0 || !t.minPitr.IsEmpty()) {
 		if err := t.load(ctx); err != nil {
 			return err
 		}
@@ -419,6 +421,16 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 		var drop []*tableInfo
 		for _, table := range sm.tableIDIndex {
 			if table.deleteAt.IsEmpty() || table.deleteAt.GT(&end) {
+				continue
+			}
+			if t.live.ids.Contains(table.tid) {
+				// An ALTER deleted the row that was read, and the new row was in
+				// an earlier checkpoint. Or a flush moved the delete of an old row.
+				if sm.isSpecialLocked(table.tid) {
+					table.deleteAt = types.TS{}
+				} else {
+					sm.removeTableLocked(table)
+				}
 				continue
 			}
 			snapshots, ts := slices.Concat(

@@ -216,7 +216,7 @@ func assertRangeReleased(t *testing.T, fs *S3FS) {
 		running, waiting := fs.server.counts()
 		f := &fs.diskCache.prefetchObjects
 		f.mu.Lock()
-		registered, queued := len(f.m), len(f.waitingFills)
+		registered, queued := len(f.m), f.waitingFills.count()
 		f.mu.Unlock()
 		return running == [2]int{} && waiting == [2]int{} && prefetchBytes(fs) == 0 &&
 			registered == 0 && queued == 0 && len(fs.server.rangeRecoveries) == 0

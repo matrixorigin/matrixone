@@ -247,12 +247,14 @@ func TestSnapshotInfo(t *testing.T) {
 }
 
 func TestSnapshotMetaGetSnapshotSkipsPersistedAborts(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 
 	input := batch.NewWithSize(len(snapshotSchemaTypes) + 2)
+	defer input.Clean(mp)
 	for i, typ := range snapshotSchemaTypes {
 		input.Vecs[i] = vector.NewVec(typ, mp)
 	}
@@ -283,16 +285,17 @@ func TestSnapshotMetaGetSnapshotSkipsPersistedAborts(t *testing.T) {
 	_, _, err = writer.Sync(ctx)
 	require.NoError(t, err)
 	stats := writer.GetObjectStats(objectio.WithAppendable())
-	input.Clean(mp)
 
 	sm := NewSnapshotMeta()
 	const tableID = uint64(1)
 	sm.objects[tableID] = map[objectio.Segmentid]*objectInfo{
 		stats.ObjectName().SegmentId(): {stats: stats},
 	}
+	before := mp.CurrNB()
 	snapshots, err := sm.GetSnapshot(ctx, "test", fs, mp)
 	require.NoError(t, err)
 	require.Equal(t, []types.TS{types.BuildTS(200, 0)}, snapshots.cluster)
+	require.Equal(t, before, mp.CurrNB())
 }
 
 func TestDatabaseSnapshotsKeepRoutineCatalogGenerations(t *testing.T) {

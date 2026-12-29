@@ -247,8 +247,23 @@ func (d *BackupDeltaLocDataSource) Next(
 	return nil, engine.Persisted, nil
 }
 
+// A snapshot scan owns the batches it loaded from object stats. Backup
+// rewrites supply their own batches and keep using them after the scan.
 func (d *BackupDeltaLocDataSource) Close() {
+	if len(d.tombstones) == 0 {
+		return
+	}
+	for key, obj := range d.ds {
+		obj.cleanTombstoneBatches()
+		delete(d.ds, key)
+	}
+}
 
+func (o *objData) cleanTombstoneBatches() {
+	for _, bat := range o.data {
+		bat.Clean(engine.DebugAllocator)
+	}
+	o.data = nil
 }
 
 func (d *BackupDeltaLocDataSource) ApplyTombstones(
@@ -366,7 +381,7 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 	defer visible.Free()
 	if len(d.tombstones) > 0 {
 		if err = buildDS(
-			func(tombstone objectio.ObjectStats) (bool, error) {
+			func(tombstone objectio.ObjectStats) (ok bool, err error) {
 				if !tombstone.ZMIsEmpty() {
 					objZM := tombstone.SortKeyZoneMap()
 					if skip := !objZM.PrefixEq(bid[:]); skip {
@@ -380,6 +395,11 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 				}
 				logutil.Infof("[GetSnapshot] tombstone object: %v, block count: %d", name.String(), tombstone.BlkCnt())
 				data := make([]*batch.Batch, 0, tombstone.BlkCnt())
+				defer func() {
+					if err != nil {
+						(&objData{data: data}).cleanTombstoneBatches()
+					}
+				}()
 				for id := uint32(0); id < tombstone.BlkCnt(); id++ {
 					location := tombstone.ObjectLocation()
 					location.SetID(uint16(id))

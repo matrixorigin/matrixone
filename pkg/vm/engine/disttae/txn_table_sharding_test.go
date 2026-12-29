@@ -23,6 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/shard"
+	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -55,6 +57,41 @@ func TestCollectTombstonesIsLocalErr(t *testing.T) {
 			require.Error(t, err)
 		},
 	)
+}
+
+func TestMetadataScanNullCountsShardRequest(t *testing.T) {
+	for _, method := range []shard.Method{shard.Method_ShardRead, shard.Method_ShardReadV2} {
+		var received shard.Request
+		for _, tc := range []struct {
+			name                     string
+			request, tombstone, want bool
+		}{
+			{AllColumns, true, false, true},
+			{AllColumns, false, false, false},
+			{"n", true, false, false},
+			{AllColumns, true, true, false},
+		} {
+			ctx := t.Context()
+			if tc.request {
+				ctx = WithMetadataScanNullCounts(ctx, true)
+			}
+			var req shard.Request
+			req.RPCMethod = method
+			req.ShardRead.Method = shardservice.ReadGetColumMetadataScanInfo
+			p := &req.ShardRead.Param.GetColumMetadataScanInfoParam
+			p.ColumnName = tc.name
+			p.NeedNullCounts = needsMetadataScanNullCounts(ctx, tc.name, tc.tombstone)
+			data, err := req.Marshal()
+			require.NoError(t, err)
+			received.Reset()
+			require.NoError(t, received.Unmarshal(data))
+			got := received.ShardRead.Param.GetColumMetadataScanInfoParam
+			require.Equal(t, tc.name, got.ColumnName)
+			require.Equal(t, tc.want, got.NeedNullCounts)
+			remote := WithMetadataScanNullCounts(t.Context(), got.NeedNullCounts)
+			require.Equal(t, tc.want, needsMetadataScanNullCounts(remote, got.ColumnName, false))
+		}
+	}
 }
 
 func TestGetColumMetadataScanInfoIsLocalErr(t *testing.T) {
