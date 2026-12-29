@@ -16,6 +16,7 @@ package fulltext2
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"iter"
 	"math"
@@ -25,8 +26,10 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2/tokenfilter"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 )
@@ -245,20 +248,70 @@ func (idx *Index) liveTermDFUntil(si int, p *termPostings, stop func() bool) (in
 	return df, true
 }
 
+// stopFn returns a thread-safe cancellation predicate when this query-local Index
+// carries a streamDone channel, or nil when cancellation is not wired.
+func (idx *Index) stopFn() func() bool {
+	if idx == nil || idx.streamDone == nil {
+		return nil
+	}
+	done := idx.streamDone
+	return func() bool {
+		return streamCanceled(done)
+	}
+}
+
+// newPollStop returns a single-goroutine cancellation predicate for done that
+// polls immediately on the first call and every 64 calls thereafter, latching
+// true once cancelled. Callers MUST NOT share the returned closure across
+// concurrent goroutines, and MUST check streamCanceled(done) after the walk
+// completes so a cancellation in the final <64 iterations cannot leak partial
+// results.
+func newPollStop(done <-chan struct{}) func() bool {
+	if done == nil {
+		return nil
+	}
+	var calls uint32
+	var canceled bool
+	return func() bool {
+		if canceled {
+			return true
+		}
+		if calls&63 == 0 {
+			if streamCanceled(done) {
+				canceled = true
+				return true
+			}
+		}
+		calls++
+		return false
+	}
+}
+
 // SearchPhrase runs an NL phrase query across all segments and returns the
 // global top-k (score desc; equal scores are order-unspecified). A single term is the
 // degenerate one-term phrase. Scoring uses global N + global avgDocLen, and the
 // phrase's document frequency is the number of LIVE documents that match (dead
 // and delete-shadowed copies are excluded), so idf is exact.
 func (idx *Index) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) []Result {
+	res, _ := idx.searchPhrase(slots, algo, k, filter)
+	return res
+}
+
+func (idx *Index) searchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) ([]Result, error) {
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
+	}
 	if k <= 0 || idx.globalN == 0 || len(slots) == 0 {
-		return nil
+		return nil, nil
 	}
 	top := idx.collectPhraseTopK(slots, algo, k, filter)
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
+	}
 	// Preserve index NL rounding, also used by streamPhrase.
 	return top.results(idx.segments, idx.globalN, func(idf2, factor float64) float32 {
 		return float32(factor) * float32(idf2)
-	})
+	}), nil
 }
 
 // SearchText tokenizes query with tok and runs an NL exact-phrase search across
@@ -282,6 +335,7 @@ type globalStats struct {
 	n         int64
 	avgDocLen float64
 	idx       *Index
+	stop      func() bool
 	// DAAT and NL phrase streaming can opt in to parallel phrase DF. DAAT
 	// shares thread and position budgets with its outer scans. The initiating
 	// worker releases its scratch on a cache miss before the DF walk starts.
@@ -315,9 +369,21 @@ type globalStats struct {
 
 func (idx *Index) newGlobalStats() *globalStats {
 	gs := &globalStats{n: idx.globalN, avgDocLen: idx.globalAvgDocLen, idx: idx,
+		stop:    idx.stopFn(),
 		dfCache: make(map[string]int), phraseDfCache: make(map[string]int)}
 	gs.minScore.Store(math.Float32bits(float32(math.Inf(-1))))
 	return gs
+}
+
+func (gs *globalStats) stopFn() func() bool {
+	if gs == nil {
+		return nil
+	}
+	return gs.stop
+}
+
+func (gs *globalStats) stopped() bool {
+	return gs != nil && gs.stop != nil && gs.stop()
 }
 
 // floor returns the shared global minimum competitive score, or -Inf when gs is nil
@@ -365,11 +431,14 @@ func (gs *globalStats) phraseHits(seg *Segment, slots []phraseSlot) []docTf {
 // block at a time while fully-live segments use raw df directly; the result is memoized so the
 // scan is paid once per query term.
 func (gs *globalStats) df(term string) int {
-	d, _ := gs.dfUntil(term, nil)
+	d, _ := gs.dfUntil(term, gs.stopFn())
 	return d
 }
 
 func (gs *globalStats) dfUntil(term string, stop func() bool) (int, bool) {
+	if stop == nil {
+		stop = gs.stopFn()
+	}
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 	if stop != nil && stop() {
@@ -478,7 +547,7 @@ func (idx *Index) liveSinglePhraseDF(si int, seg *Segment, term string, stop fun
 // phraseDf memoizes the corpus-global LIVE document count for a phrase.
 // The count excludes superseded ordinals.
 func (gs *globalStats) phraseDf(slots []phraseSlot) int {
-	d, _ := gs.phraseDfUntil(slots, nil)
+	d, _ := gs.phraseDfUntil(slots, gs.stopFn())
 	return d
 }
 
@@ -488,19 +557,23 @@ func (gs *globalStats) phraseDfUntil(slots []phraseSlot, stop func() bool) (int,
 
 // scratch, when present, belongs to the DAAT scan requesting this count.
 func (gs *globalStats) phraseDfWithScratch(slots []phraseSlot, stop func() bool, scratch *daatPositionScratch) (int, bool) {
+	var streamDone <-chan struct{}
+	if stop == nil && gs.idx != nil && gs.idx.streamDone != nil {
+		streamDone = gs.idx.streamDone
+	}
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
-	if stop != nil && stop() {
+	if (stop != nil && stop()) || streamCanceled(streamDone) {
 		return 0, false
 	}
 	key := slotsKey(slots)
 	if d, ok := gs.phraseDfCache[key]; ok {
 		return d, true
 	}
+	var aborted atomic.Bool
 	if stop != nil {
 		// Remember cancellation observed by any inner walk, including a
 		// walk that stopped midway through a segment.
-		var aborted atomic.Bool
 		check := stop
 		stop = func() bool {
 			if aborted.Load() {
@@ -516,16 +589,33 @@ func (gs *globalStats) phraseDfWithScratch(slots []phraseSlot, stop func() bool,
 	idx := gs.idx
 	singleExact := len(slots) == 1 && !slots[0].star
 	countSegment := func(si int) int {
-		if stop != nil && stop() {
+		segStop := stop
+		if segStop == nil && streamDone != nil {
+			var calls uint32
+			segStop = func() bool {
+				if aborted.Load() {
+					return true
+				}
+				if calls&63 == 0 {
+					if streamCanceled(streamDone) {
+						aborted.Store(true)
+						return true
+					}
+				}
+				calls++
+				return false
+			}
+		}
+		if segStop != nil && segStop() {
 			return 0
 		}
 		seg := idx.segments[si]
 		if isLonePrefixPhrase(slots) {
-			if stop == nil {
+			if segStop == nil {
 				return seg.singlePrefixPhraseDF(slots[0].term, idx.liveOrd[si])
 			}
 			count := 0
-			seg.visitPhraseUntil(slots, stop, func(ord int64, _ int) {
+			seg.visitPhraseUntil(slots, segStop, func(ord int64, _ int) {
 				if idx.isLive(si, ord) {
 					count++
 				}
@@ -533,12 +623,12 @@ func (gs *globalStats) phraseDfWithScratch(slots []phraseSlot, stop func() bool,
 			return count
 		}
 		if singleExact {
-			df, _ := idx.liveSinglePhraseDF(si, seg, slots[0].term, stop)
+			df, _ := idx.liveSinglePhraseDF(si, seg, slots[0].term, segStop)
 			return df
 		}
 
 		count := 0
-		seg.visitPhraseUntil(slots, stop, func(ord int64, _ int) {
+		seg.visitPhraseUntil(slots, segStop, func(ord int64, _ int) {
 			if idx.isLive(si, ord) {
 				count++
 			}
@@ -567,7 +657,7 @@ func (gs *globalStats) phraseDfWithScratch(slots []phraseSlot, stop func() bool,
 	d := 0
 	if workers <= 1 {
 		for si := range idx.segments {
-			if stop != nil && stop() {
+			if (stop != nil && stop()) || aborted.Load() || streamCanceled(streamDone) {
 				return 0, false
 			}
 			d += countSegment(si)
@@ -580,7 +670,7 @@ func (gs *globalStats) phraseDfWithScratch(slots []phraseSlot, stop func() bool,
 		}
 	}
 	// Publish only after every segment completed without cancellation.
-	if stop != nil && stop() {
+	if (stop != nil && stop()) || aborted.Load() || streamCanceled(streamDone) {
 		return 0, false
 	}
 	gs.phraseDfCache[key] = d
@@ -627,6 +717,7 @@ const ceilPrepassMinSegPerWorker = 8
 type fanOutOpt struct {
 	n       int
 	capture bool
+	onPanic func(any) any
 }
 
 // fanOut visits segments in order (or 0..opt.n-1 when order is nil) using at
@@ -636,11 +727,13 @@ type fanOutOpt struct {
 func fanOut(order []int, workers int, visit func(worker, si int), opts ...fanOutOpt) any {
 	n := len(order)
 	capture := false
+	var onPanic func(any) any
 	if len(opts) != 0 {
 		if order == nil {
 			n = opts[0].n
 		}
 		capture = opts[0].capture
+		onPanic = opts[0].onPanic
 	}
 	if workers <= 0 || n <= 0 {
 		return nil
@@ -650,6 +743,9 @@ func fanOut(order []int, workers int, visit func(worker, si int), opts ...fanOut
 	run := func(worker, i int) {
 		defer func() {
 			if r := recover(); r != nil {
+				if onPanic != nil {
+					r = onPanic(r)
+				}
 				once.Do(func() { panicked = r })
 			}
 		}()
@@ -692,6 +788,30 @@ func fanOut(order []int, workers int, visit func(worker, si int), opts ...fanOut
 	return nil
 }
 
+// RunRecovered executes fn within fulltext2's approved panic-capture boundary
+// (fanOut) and converts any recovered panic into a moerr error while the live
+// panic stack is still intact. Used by background streaming/probe producer
+// goroutines so panics return as query errors instead of crashing the CN.
+func RunRecovered(ctx context.Context, label string, fn func() error) (err error) {
+	if r := fanOut(nil, 1, func(_, _ int) {
+		err = fn()
+	}, fanOutOpt{
+		n:       1,
+		capture: true,
+		onPanic: func(v any) any {
+			perr := moerr.ConvertPanicError(ctx, v)
+			logutil.Errorf("[fulltext2] %s panicked: %v", label, perr)
+			return perr
+		},
+	}); r != nil {
+		if perr, ok := r.(error); ok {
+			return perr
+		}
+		return moerr.ConvertPanicError(ctx, r)
+	}
+	return err
+}
+
 // fanOutSegments claims ordinals 0..nseg-1 using at most workers goroutines.
 func fanOutSegments(nseg, workers int, fn func(worker, si int)) {
 	fanOut(nil, workers, fn, fanOutOpt{n: nseg})
@@ -715,8 +835,12 @@ func (idx *Index) wandPrepass(q BoolQuery, algo ScoreAlgo, gs *globalStats, work
 	if !ok || nseg <= 1 || (workers > 1 && nseg <= workers) {
 		return order, nil
 	}
+	stop := gs.stopFn()
 	ceil = make([]float32, nseg)
 	computeCeil := func(si int) {
+		if stop != nil && stop() {
+			return
+		}
 		seg := idx.segments[si]
 		ceil[si] = seg.queryCeilingWAND(clauses, algo, gs, gs.avgdl(seg))
 	}
@@ -725,10 +849,16 @@ func (idx *Index) wandPrepass(q BoolQuery, algo ScoreAlgo, gs *globalStats, work
 	// own ceil[si]; gs.df is mutex-guarded and segment lookups are read-only.
 	if workers <= 1 || nseg < ceilPrepassMinSegPerWorker*workers {
 		for si := range idx.segments {
+			if stop != nil && stop() {
+				return order, nil
+			}
 			computeCeil(si)
 		}
 	} else {
 		fanOut(order, workers, func(_, si int) { computeCeil(si) })
+		if stop != nil && stop() {
+			return order, nil
+		}
 	}
 	sort.SliceStable(order, func(a, b int) bool { return ceil[order[a]] > ceil[order[b]] })
 	return order, ceil
@@ -742,20 +872,31 @@ func (idx *Index) wandPrepass(q BoolQuery, algo ScoreAlgo, gs *globalStats, work
 // the df lookups, so the later idf pass reuses them. A dropped term matches nearly every
 // doc with idf≈0, so removing it cannot displace a top-k doc that matches any surviving
 // term; a doc matching only dropped terms scored ≈0 and was never competitive.
-func (idx *Index) highDFKept(clauses []clause, gs *globalStats, cutoff float64) []clause {
+// Returns ok=false when cancelled via gs.stop.
+func (idx *Index) highDFKept(clauses []clause, gs *globalStats, cutoff float64) ([]clause, bool) {
+	stop := gs.stopFn()
+	if stop != nil && stop() {
+		return nil, false
+	}
 	if cutoff <= 0 || cutoff > 1 || gs.n <= 0 || len(clauses) <= 1 {
-		return clauses
+		return clauses, true
 	}
 	thresh := cutoff * float64(gs.n)
 	kept := make([]clause, 0, len(clauses))
 	matchable := 0
 	for _, c := range clauses {
+		if stop != nil && stop() {
+			return nil, false
+		}
 		if c.kind != clauseTerm {
 			kept = append(kept, c)
 			matchable++
 			continue
 		}
-		df := gs.df(c.terms[0])
+		df, ok := gs.dfUntil(c.terms[0], stop)
+		if !ok {
+			return nil, false
+		}
 		if float64(df) >= thresh {
 			continue
 		}
@@ -765,9 +906,9 @@ func (idx *Index) highDFKept(clauses []clause, gs *globalStats, cutoff float64) 
 		}
 	}
 	if matchable == 0 || len(kept) == len(clauses) {
-		return clauses
+		return clauses, true
 	}
-	return kept
+	return kept, true
 }
 
 // SearchBoolean runs a parsed boolean-mode query across the index and returns the
@@ -778,29 +919,46 @@ func (idx *Index) highDFKept(clauses []clause, gs *globalStats, cutoff float64) 
 // a base + CDC tail. All clause types (term, prefix, phrase, and the disjunctive WAND
 // path) score on global stats — a phrase clause uses the cross-segment phrase df.
 func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *prefilter) ([]Result, error) {
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
+	}
 	if k <= 0 || idx.globalN == 0 {
 		return nil, nil
 	}
 	c, singlePhrase := singleTopKPhrase(q)
 	if singlePhrase && c.canDeferPhraseIDF() {
 		top := idx.collectPhraseTopK(c.phrase, algo, k, filter)
+		if streamCanceled(idx.streamDone) {
+			return nil, errStreamStopped
+		}
 		return top.booleanResults(idx.segments, idx.globalN, c.weight), nil
 	}
 	prefixesFit := idx.admitsPrefixCursors(q)
 	if prefixesFit && pureSinglePrefixMust(q) {
-		return idx.searchSinglePrefixMust(q, algo, k, filter), nil
+		return idx.searchSinglePrefixMust(q, algo, k, filter)
 	}
 	gs := idx.newGlobalStats()
+	stop := gs.stopFn()
 	// Ranked bag-of-words high-df cutoff (fulltext2_search_df_cutoff, carried on the query):
 	// drop pure-disjunction SHOULD terms whose global df reaches the cutoff before the WAND
 	// search. No-op (q.dfCutoff==0) for every non-bag-of-words shape.
 	clauses, disjunctive := disjunctiveTerms(q)
 	if disjunctive {
-		q.should = idx.highDFKept(clauses, gs, q.dfCutoff)
+		var ok bool
+		q.should, ok = idx.highDFKept(clauses, gs, q.dfCutoff)
+		if !ok {
+			return nil, errStreamStopped
+		}
 	}
 	_, conjunctive := conjunctiveTerms(q)
-	if prefixesFit && !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) && positionalPrefixesFit(q, idx.segments, nil) {
-		return idx.searchBooleanDAAT(q, algo, k, filter, gs), nil
+	if prefixesFit && !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) && positionalPrefixesFit(q, idx.segments, idx.streamDone) {
+		if streamCanceled(idx.streamDone) {
+			return nil, errStreamStopped
+		}
+		return idx.searchBooleanDAAT(q, algo, k, filter, gs)
+	}
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
 	}
 
 	nseg := len(idx.segments)
@@ -825,8 +983,18 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	// visited highest-ceiling first so the shared floor climbs fastest, and a segment
 	// whose ceiling is below the floor is skipped whole (its docs cannot enter the top-k).
 	order, ceil := idx.wandPrepass(q, algo, gs, workers)
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
+	}
 	searchSeg := func(w, si int) {
-		if errs[w] != nil || (ceil != nil && ceil[si] < gs.floor()) {
+		if errs[w] != nil {
+			return
+		}
+		if stop != nil && stop() {
+			errs[w] = errStreamStopped
+			return
+		}
+		if ceil != nil && ceil[si] < gs.floor() {
 			return // whole-segment skip: ceiling below the global floor → no top-k doc here
 		}
 		if heaps[w] == nil {
@@ -841,6 +1009,9 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	if workers <= 1 {
 		for _, si := range order {
 			searchSeg(0, si)
+			if errs[0] != nil {
+				break
+			}
 		}
 	} else {
 		fanOut(order, workers, searchSeg)
@@ -849,6 +1020,9 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		if e != nil {
 			return nil, e
 		}
+	}
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
 	}
 	return idx.mergeTopK(heaps, k), nil
 }
@@ -988,15 +1162,26 @@ func (idx *Index) positionWorkers(slots int) int {
 
 func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) *phraseTopK {
 	top := &phraseTopK{k: int(min(int64(k), idx.globalN)), algo: algo, avg: idx.globalAvgDocLen}
+	done := idx.streamDone
+	if streamCanceled(done) {
+		return top
+	}
 	workers := idx.phraseWorkers(slots)
 	if workers <= 1 {
+		segStop := newPollStop(done)
 		for si := range idx.segments {
-			idx.collectPhraseSegment(top, si, slots, filter, top.offer)
+			if streamCanceled(done) {
+				return top
+			}
+			idx.collectPhraseSegment(top, si, slots, filter, segStop, top.offer)
 		}
 		return top
 	}
 	idx.collectPhraseParallel(top, workers, func(_ int, si int, state *phraseWorker) {
-		idx.collectPhraseSegment(&state.local, si, slots, filter, state.offer)
+		if streamCanceled(done) {
+			return
+		}
+		idx.collectPhraseSegment(&state.local, si, slots, filter, newPollStop(done), state.offer)
 	})
 	return top
 }
@@ -1064,11 +1249,11 @@ func (w *phraseWorker) offer(hit phraseCandidate) {
 	}
 }
 
-func (idx *Index) collectPhraseSegment(top *phraseTopK, si int, slots []phraseSlot, filter *prefilter, offer func(phraseCandidate)) {
+func (idx *Index) collectPhraseSegment(top *phraseTopK, si int, slots []phraseSlot, filter *prefilter, stop func() bool, offer func(phraseCandidate)) {
 	seg := idx.segments[si]
-	top.collect(seg, si, slots, func(ord int64) bool {
+	top.collectUntil(seg, si, slots, func(ord int64) bool {
 		return idx.isLive(si, ord)
-	}, mkAllow(seg, filter), offer)
+	}, mkAllow(seg, filter), stop, offer)
 }
 
 func (gs *globalStats) streamDAATWorkers(q BoolQuery) int {
@@ -1108,20 +1293,39 @@ func (idx *Index) streamBoolean(q BoolQuery, algo ScoreAlgo, filter *prefilter, 
 	}
 	// Unadmitted prefixes, groups and score adjustments use the dense evaluator.
 	// Its scratch is O(segment N), so keep that path serial.
+	defer func() {
+		PutColumnBuffer(sink.keys)
+		sink.keys = nil
+	}()
+	done := idx.streamDone
+	gs.stop = func() bool {
+		return sink.done() || streamCanceled(done)
+	}
 	for si, seg := range idx.segments {
+		if gs.stop() {
+			break
+		}
 		allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
 		err := seg.evalBoolean(q, algo, allow, gs, func(ord int, score float32) {
 			sink.pushPk(seg, int64(ord), score)
 		})
-		if err != nil {
-			return err
-		}
 		if sink.err != nil {
 			return sink.err
 		}
+		if err != nil {
+			return err
+		}
 	}
-	sink.flush()
-	return sink.err
+	if !streamCanceled(done) && !sink.stopped {
+		sink.flush()
+	}
+	if sink.err != nil {
+		return sink.err
+	}
+	if streamCanceled(done) {
+		return errStreamStopped
+	}
+	return nil
 }
 
 // SearchBooleanText tokenizes+parses query in boolean mode with tok, then

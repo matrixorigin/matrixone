@@ -570,8 +570,12 @@ func splitSegKey(key int64) (int, int64) { return int(key >> 40), key & (1<<40 -
 // below the shared global floor, the whole segment can be skipped. Returns 0 when no
 // query term is present in s (an empty segment contributes nothing).
 func (s *Segment) queryCeilingWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64) float32 {
+	stop := gs.stopFn()
 	var ceil float32
-	for _, c := range clauses {
+	for i, c := range clauses {
+		if stop != nil && i&63 == 0 && stop() {
+			return 0
+		}
 		src, ok := s.lookupSource(c.terms[0])
 		if !ok {
 			continue
@@ -584,18 +588,33 @@ func (s *Segment) queryCeilingWAND(clauses []clause, algo ScoreAlgo, gs *globalS
 // buildWandIters returns one cursor per present term. With w the cursors and the
 // returned slice reuse the worker's storage and stay valid until its next segment.
 func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64, w *segScratch) []*wandIter {
+	stop := gs.stopFn()
 	var iters []*wandIter
 	if w != nil {
 		iters = w.ptrs[:0]
 	} else {
 		iters = make([]*wandIter, 0, len(clauses))
 	}
-	for _, c := range clauses {
+	for i, c := range clauses {
+		if stop != nil && i&63 == 0 && stop() {
+			releaseWandIters(iters)
+			if w != nil {
+				w.ptrs = iters[:0]
+			}
+			return nil
+		}
 		src, buf, ok := s.lookupRanking(c.terms[0])
 		if !ok {
 			continue
 		}
 		idf2 := gs.idfForDF(s, c.terms[0], src.df)
+		if stop != nil && stop() {
+			releaseWandIters(iters)
+			if w != nil {
+				w.ptrs = iters[:0]
+			}
+			return nil
+		}
 		var it *wandIter
 		if w != nil {
 			it = w.cursor(len(iters), len(clauses))
@@ -614,13 +633,20 @@ func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalSta
 	return iters
 }
 
-func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) {
+func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats, h *topKHeap, si int, w *segScratch) error {
+	stop := gs.stopFn()
+	if stop != nil && stop() {
+		return errStreamStopped
+	}
 	avgDocLen := gs.avgdl(s)
 
 	iters := s.buildWandIters(clauses, algo, gs, avgDocLen, w)
 	defer releaseWandIters(iters) // recycle the per-cursor block buffers
+	if stop != nil && stop() {
+		return errStreamStopped
+	}
 	if len(iters) == 0 {
-		return
+		return nil
 	}
 
 	// h may already hold other segments' candidates; until it is full, accept everything.
@@ -630,7 +656,10 @@ func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow 
 		theta = -negRoot
 	}
 
-	for {
+	for iter := 0; ; iter++ {
+		if stop != nil && iter&255 == 0 && stop() {
+			return errStreamStopped
+		}
 		// Order cursors by current doc ascending (exhausted ones, doc()==sentinel,
 		// sort last). Insertion sort, NOT sort.Slice: the iters are nearly sorted
 		// between iterations (only the skipped cursor moved), so this is O(len)
@@ -763,6 +792,10 @@ func (s *Segment) searchWANDInto(clauses []clause, algo ScoreAlgo, k int, allow 
 			iters[chooseSkip(iters, pivot, pivotDoc)].skipTo(pivotDoc)
 		}
 	}
+	if stop != nil && stop() {
+		return errStreamStopped
+	}
+	return nil
 }
 
 // termMaxImpact is the largest weighted-free score a term can contribute to any

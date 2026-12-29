@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -700,4 +701,183 @@ func TestReaderNoOpSettersAndOptions(t *testing.T) {
 	got, err := ft2plan.DecodeScanOptions(data)
 	require.NoError(t, err)
 	require.Equal(t, opts, got)
+}
+
+type stubCachedSearch struct {
+	panicSearch  bool
+	searchErr    error
+	searchIntoFn func(proc *sqlexec.SqlProcess, query any, rt vectorindex.RuntimeConfig, out *vectorindex.SearchOutput) error
+	searchFn     func(proc *sqlexec.SqlProcess, query any, rt vectorindex.RuntimeConfig) (any, []float64, error)
+}
+
+func (s *stubCachedSearch) Search(proc *sqlexec.SqlProcess, query any, rt vectorindex.RuntimeConfig) (any, []float64, error) {
+	if s.panicSearch {
+		panic("synthetic stream producer panic")
+	}
+	if s.searchFn != nil {
+		return s.searchFn(proc, query, rt)
+	}
+	return nil, nil, s.searchErr
+}
+
+func (s *stubCachedSearch) SearchFloat32(*sqlexec.SqlProcess, any, vectorindex.RuntimeConfig, []int64, []float32) error {
+	return nil
+}
+
+func (s *stubCachedSearch) SearchInto(proc *sqlexec.SqlProcess, query any, rt vectorindex.RuntimeConfig, out *vectorindex.SearchOutput) error {
+	if s.searchIntoFn != nil {
+		return s.searchIntoFn(proc, query, rt, out)
+	}
+	return s.searchErr
+}
+
+func (s *stubCachedSearch) Preload(*sqlexec.SqlProcess) error { return nil }
+func (s *stubCachedSearch) Load(*sqlexec.SqlProcess) error    { return nil }
+func (s *stubCachedSearch) GetIndexSize() (int64, int64)      { return 0, 0 }
+func (s *stubCachedSearch) BuildTS() int64                    { return 0 }
+func (s *stubCachedSearch) Destroy()                          {}
+
+func TestStreamProducerPanicRecoveryAndTerminalProtocol(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return nil, nil })
+	key := "__test_ft2_stream_panic_key"
+
+	// Seed a resident cache entry whose Search panics.
+	entry := &veccache.VectorIndexSearch{Algo: &stubCachedSearch{panicSearch: true}}
+	entry.Status.Store(veccache.STATUS_LOADED)
+	veccache.Cache.IndexMap.Store(key, entry)
+	t.Cleanup(func() { veccache.Cache.Remove(key) })
+
+	r, err := Hooks{}.NewReader(proc, scanSpec(t, ft2plan.ScanOptions{
+		Config: `{"index":"` + key + `"}`,
+		Mode:   int64(tree.FULLTEXT_BOOLEAN),
+	}), searchplugin.Request{QueryPayload: []byte("alpha"), ResultLimit: 0})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, r.Close()) }()
+
+	// Producer panics inside background goroutine; Read must recover it as an error,
+	// close streamCh, and Close must not hang.
+	attrs := []string{catalog.FullText2Search_OutCol_DocId, catalog.FullText2Search_OutCol_Score}
+	_, err = r.Read(context.Background(), attrs, nil, mp, pkScoreBatch(mp))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "synthetic stream producer panic")
+	require.NoError(t, r.Close())
+}
+
+func TestStreamNormalEOFCancelsDerivedContext(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return nil, nil })
+	key := "__test_ft2_stream_eof_cancel_key"
+
+	var capturedDone <-chan struct{}
+	stub := &stubCachedSearch{
+		searchFn: func(_ *sqlexec.SqlProcess, _ any, rt vectorindex.RuntimeConfig) (any, []float64, error) {
+			capturedDone = rt.EmitDone
+			return nil, nil, nil
+		},
+	}
+	entry := &veccache.VectorIndexSearch{Algo: stub}
+	entry.Status.Store(veccache.STATUS_LOADED)
+	veccache.Cache.IndexMap.Store(key, entry)
+	t.Cleanup(func() { veccache.Cache.Remove(key) })
+
+	r, err := Hooks{}.NewReader(proc, scanSpec(t, ft2plan.ScanOptions{
+		Config: `{"index":"` + key + `"}`,
+		Mode:   int64(tree.FULLTEXT_BOOLEAN),
+	}), searchplugin.Request{QueryPayload: []byte("alpha"), ResultLimit: 0})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, r.Close()) }()
+
+	attrs := []string{catalog.FullText2Search_OutCol_DocId, catalog.FullText2Search_OutCol_Score}
+	eof, err := r.Read(context.Background(), attrs, nil, mp, pkScoreBatch(mp))
+	require.NoError(t, err)
+	require.True(t, eof)
+	require.NotNil(t, capturedDone)
+	select {
+	case <-capturedDone:
+	default:
+		t.Fatal("normal stream EOF leaked derived cancel context")
+	}
+}
+
+func TestTopKWiresEmitDoneAndClearsOutOnError(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return nil, nil })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	proc.Ctx = ctx
+	key := "__test_ft2_topk_emitdone_key"
+
+	var gotDone <-chan struct{}
+	stub := &stubCachedSearch{
+		searchIntoFn: func(_ *sqlexec.SqlProcess, _ any, rt vectorindex.RuntimeConfig, out *vectorindex.SearchOutput) error {
+			gotDone = rt.EmitDone
+			out.Keys = int64ColumnBuffer(1, 2)
+			out.Dists = []float32{1.0, 0.5}
+			return context.Canceled
+		},
+	}
+	entry := &veccache.VectorIndexSearch{Algo: stub}
+	entry.Status.Store(veccache.STATUS_LOADED)
+	veccache.Cache.IndexMap.Store(key, entry)
+	t.Cleanup(func() { veccache.Cache.Remove(key) })
+
+	r, err := Hooks{}.NewReader(proc, scanSpec(t, ft2plan.ScanOptions{
+		Config: `{"index":"` + key + `"}`,
+		Mode:   int64(tree.FULLTEXT_BOOLEAN),
+	}), searchplugin.Request{QueryPayload: []byte("alpha"), ResultLimit: 10})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, r.Close()) }()
+
+	attrs := []string{catalog.FullText2Search_OutCol_DocId, catalog.FullText2Search_OutCol_Score}
+	_, err = r.Read(context.Background(), attrs, nil, mp, pkScoreBatch(mp))
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotNil(t, gotDone, "Top-K RuntimeConfig must propagate proc.Ctx.Done() via EmitDone")
+	cancel()
+	select {
+	case <-gotDone:
+	default:
+		t.Fatal("Top-K EmitDone was not connected to proc.Ctx.Done()")
+	}
+	u := r.(*reader)
+	require.Zero(t, u.out.Keys.N, "Top-K error must reset u.out.Keys")
+	require.Empty(t, u.out.Dists, "Top-K error must reset u.out.Dists")
+}
+
+func TestProbeTailProducerPanicRecoveryAndFullErrChDoesNotDeadlock(t *testing.T) {
+	t.Run("panic_recovered_and_surfaced", func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+		stubTailSpansSchema(t, false)
+		orig := runStreamingSql
+		t.Cleanup(func() { runStreamingSql = orig })
+		runStreamingSql = func(context.Context, *sqlexec.SqlProcess, string, string, chan executor.Result, chan error) (executor.Result, error) {
+			panic("synthetic probe tail panic")
+		}
+		u := probeTailReader(proc)
+		defer func() { require.NoError(t, u.Close()) }()
+		_, err := u.emitProbeTail(mp, pkScoreBatch(mp))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "synthetic probe tail panic")
+	})
+
+	t.Run("full_err_chan_before_panic_still_closes_stream_chan", func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+		stubTailSpansSchema(t, false)
+		orig := runStreamingSql
+		t.Cleanup(func() { runStreamingSql = orig })
+		runStreamingSql = func(_ context.Context, _ *sqlexec.SqlProcess, _, _ string, _ chan executor.Result, errCh chan error) (executor.Result, error) {
+			errCh <- moerr.NewInternalErrorNoCtx("executor err 1")
+			errCh <- moerr.NewInternalErrorNoCtx("executor err 2")
+			panic("panic after errCh already full")
+		}
+		u := probeTailReader(proc)
+		_, err := u.emitProbeTail(mp, pkScoreBatch(mp))
+		require.Error(t, err)
+		require.NoError(t, u.Close())
+	})
 }

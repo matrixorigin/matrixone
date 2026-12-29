@@ -100,11 +100,22 @@ type phraseSlot struct {
 
 // matchPhrase collects the ordered hits for callers that need a hit slice.
 func (s *Segment) matchPhrase(slots []phraseSlot) []docTf {
+	hits, _ := s.matchPhraseUntil(slots, nil)
+	return hits
+}
+
+func (s *Segment) matchPhraseUntil(slots []phraseSlot, stop func() bool) ([]docTf, bool) {
+	if stop != nil && stop() {
+		return nil, false
+	}
 	var hits []docTf
-	s.visitPhrase(slots, func(ord int64, tf int) {
+	s.visitPhraseUntil(slots, stop, func(ord int64, tf int) {
 		hits = append(hits, docTf{ord, tf})
 	})
-	return hits
+	if stop != nil && stop() {
+		return nil, false
+	}
+	return hits, true
 }
 
 // phraseCursor walks exact postings in document order. Loaded terms keep one
@@ -439,11 +450,17 @@ func (s *Segment) visitPhraseUntil(slots []phraseSlot, stop func() bool, visit f
 	}()
 	uncertainAnchor := false
 	for i, sl := range slots {
+		if stop != nil && stop() {
+			return
+		}
 		if sl.star {
 			c := s.newPrefixSlotCursorUntil(sl.term, stop)
+			if stop != nil && stop() {
+				return
+			}
 			if c.wide {
-				wide := s.newWidePrefixCursor(sl.term, c.terms)
-				if wide.df == 0 {
+				wide := s.newWidePrefixCursorUntil(sl.term, c.terms, stop)
+				if wide.df == 0 || (stop != nil && stop()) {
 					return
 				}
 				cursors[i] = phraseCursorSlot{wide, sl, wide.df, i}
@@ -749,7 +766,11 @@ func (s *Segment) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, a
 }
 
 func (t *phraseTopK) collect(seg *Segment, si int, slots []phraseSlot, isLive func(int64) bool, allow Membership, offer func(phraseCandidate)) {
-	seg.visitPhrase(slots, func(ord int64, tf int) {
+	t.collectUntil(seg, si, slots, isLive, allow, nil, offer)
+}
+
+func (t *phraseTopK) collectUntil(seg *Segment, si int, slots []phraseSlot, isLive func(int64) bool, allow Membership, stop func() bool, offer func(phraseCandidate)) {
+	seg.visitPhraseUntil(slots, stop, func(ord int64, tf int) {
 		if isLive != nil && !isLive(ord) {
 			return
 		}

@@ -162,8 +162,20 @@ func (s *Segment) forEachPrefixPosting(prefix string, fn func(string, *termPosti
 // pass validation, as forEachPrefixPosting does, without decoding block metadata.
 // The term bytes are valid only during fn.
 func (s *Segment) forEachPrefixSource(prefix string, fn func([]byte, termSource)) error {
+	return s.forEachPrefixSourceUntil(prefix, nil, fn)
+}
+
+// forEachPrefixSourceUntil is forEachPrefixSource that stops early with
+// errStreamStopped once stop (when non-nil) returns true.
+func (s *Segment) forEachPrefixSourceUntil(prefix string, stop func() bool, fn func([]byte, termSource)) error {
+	if stop != nil && stop() {
+		return errStreamStopped
+	}
 	if s.dict == nil {
 		for _, term := range s.PrefixRange(prefix) {
+			if stop != nil && stop() {
+				return errStreamStopped
+			}
 			if tp, ok := s.terms[term]; ok {
 				fn(util.UnsafeStringToBytes(term), sourceOf(tp))
 			}
@@ -176,9 +188,15 @@ func (s *Segment) forEachPrefixSource(prefix string, fn func([]byte, termSource)
 	}
 	defer func() { _ = it.Close() }()
 	for {
+		if stop != nil && stop() {
+			return errStreamStopped
+		}
 		term, off := it.Current()
 		if dir, valid := s.validatedPhraseDirectoryAt(off); valid {
 			fn(term, termSource{dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen})
+		}
+		if stop != nil && stop() {
+			return errStreamStopped
 		}
 		if err := it.Next(); err == vellum.ErrIteratorDone {
 			return nil

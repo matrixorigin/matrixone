@@ -515,29 +515,36 @@ func LoadAllBases(sqlproc *sqlexec.SqlProcess, cfg TableConfig) ([]*Segment, err
 		return nil, err
 	}
 	var ids []string
-	for _, bat := range res.Batches {
-		if bat == nil {
-			continue
+	func() {
+		defer res.Close()
+		for _, bat := range res.Batches {
+			if bat == nil {
+				continue
+			}
+			for i := 0; i < bat.RowCount(); i++ {
+				ids = append(ids, bat.Vecs[0].GetStringAt(i))
+			}
 		}
-		for i := 0; i < bat.RowCount(); i++ {
-			ids = append(ids, bat.Vecs[0].GetStringAt(i))
-		}
-	}
-	res.Close()
+	}()
 
 	bases := make([]*Segment, 0, len(ids))
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			// Free segments already mapped this call on error OR panic: each owns an
+			// mmap (+ a linked /tmp spill file on the fallback path), so returning or
+			// unwinding without freeing leaks them.
+			freeSegs(bases)
+		}
+	}()
 	for _, id := range ids {
 		m, lerr := LoadFromStorage(sqlproc, cfg, id)
 		if lerr != nil {
-			// Free the segments already mapped this call before bailing: each owns an
-			// mmap (+ a linked /tmp spill file on the fallback path), so returning without
-			// freeing leaks them, and a retrying caller (query reload / MERGE) accumulates
-			// both. Mirrors LoadTailSegments' freeSegs(bases) on its own error path.
-			freeSegs(bases)
 			return nil, lerr
 		}
 		bases = append(bases, m)
 	}
+	handedOff = true
 	return bases, nil
 }
 
@@ -568,11 +575,17 @@ func LoadFromStorage(sqlproc *sqlexec.SqlProcess, cfg TableConfig, id string) (*
 	}
 	// The Segment owns the mapping and the hold on its cache entry: Free() releases both.
 	m := &Segment{Id: id, mmapData: data, release: release}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			m.Free()
+		}
+	}()
 	if err := m.decodeSegment(data); err != nil {
-		m.Free()
 		return nil, err
 	}
 	m.Recency = recency
+	handedOff = true
 	return m, nil
 }
 

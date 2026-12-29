@@ -391,6 +391,9 @@ func (idx *Index) SearchQuery(pattern []byte, boolean bool, parser string, algo 
 		if err != nil {
 			return nil, err
 		}
+		if streamCanceled(idx.streamDone) {
+			return nil, errStreamStopped
+		}
 		if k <= 0 || idx.globalN == 0 {
 			return nil, nil
 		}
@@ -409,10 +412,13 @@ func (idx *Index) SearchQuery(pattern []byte, boolean bool, parser string, algo 
 	if len(slots) > MaxPhraseSlots {
 		return nil, errPhraseTooLong(len(slots))
 	}
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
+	}
 	if k <= 0 || idx.globalN == 0 {
 		return nil, nil
 	}
-	return idx.SearchPhrase(slots, algo, k, filter), nil
+	return idx.searchPhrase(slots, algo, k, filter)
 }
 
 // SearchBagOfWords is the IN BM25 MODE path: it tokenizes the whole pattern and runs a
@@ -422,6 +428,9 @@ func (idx *Index) SearchQuery(pattern []byte, boolean bool, parser string, algo 
 // scores every doc containing 我家/有/三个/人 in any order), so it works on a
 // POSITION_FREE index. Positions are never touched.
 func (idx *Index) SearchBagOfWords(pattern []byte, parser string, algo ScoreAlgo, k int, filter *prefilter, dfCutoff float64) ([]Result, error) {
+	if streamCanceled(idx.streamDone) {
+		return nil, errStreamStopped
+	}
 	if k <= 0 || idx.globalN == 0 {
 		return nil, nil
 	}

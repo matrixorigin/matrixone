@@ -239,7 +239,14 @@ func (p *daatPrefixPhrase) count(s *daatPositionScratch, stop func() bool) int {
 // Keep one bounded batch per worker during that parallel count. Sparse
 // phrases can then replay the hits in dense order without opening the
 // postings twice. On overflow only the DF is reused by the ordered scan.
-func (idx *Index) collectPrefixPhrase(c clause, algo ScoreAlgo, filter *prefilter, gs *globalStats, workers int, h *topKHeap) bool {
+func (idx *Index) collectPrefixPhrase(c clause, algo ScoreAlgo, filter *prefilter, gs *globalStats, workers int, stop func() bool, h *topKHeap) (bool, error) {
+	var streamDone <-chan struct{}
+	if stop == nil {
+		streamDone = idx.streamDone
+	}
+	if (stop != nil && stop()) || streamCanceled(streamDone) {
+		return false, errStreamStopped
+	}
 	const batchSize = 64
 	type batch struct {
 		df   int
@@ -247,8 +254,15 @@ func (idx *Index) collectPrefixPhrase(c clause, algo ScoreAlgo, filter *prefilte
 	}
 	batches := make([]batch, workers)
 	fanOutSegments(len(idx.segments), workers, func(w, si int) {
+		segStop := stop
+		if segStop == nil && streamDone != nil {
+			segStop = newPollStop(streamDone)
+		}
+		if segStop != nil && segStop() {
+			return
+		}
 		b := &batches[w]
-		idx.segments[si].visitPhrase(c.phrase, func(ord int64, tf int) {
+		idx.segments[si].visitPhraseUntil(c.phrase, segStop, func(ord int64, tf int) {
 			if !idx.isLive(si, ord) {
 				return
 			}
@@ -258,6 +272,10 @@ func (idx *Index) collectPrefixPhrase(c clause, algo ScoreAlgo, filter *prefilte
 			b.df++
 		})
 	})
+	// Never publish a partial DF to gs.phraseDfCache when cancelled.
+	if (stop != nil && stop()) || streamCanceled(streamDone) {
+		return false, errStreamStopped
+	}
 	df, overflow := 0, false
 	for i := range batches {
 		df += batches[i].df
@@ -266,7 +284,7 @@ func (idx *Index) collectPrefixPhrase(c clause, algo ScoreAlgo, filter *prefilte
 	if overflow {
 		// All workers have joined and the ranked scan has not started.
 		gs.phraseDfCache[slotsKey(c.phrase)] = df
-		return false
+		return false, nil
 	}
 	hits := make([]docTf, 0, df)
 	for i := range batches {
@@ -276,7 +294,10 @@ func (idx *Index) collectPrefixPhrase(c clause, algo ScoreAlgo, filter *prefilte
 	idf := idfSquared(gs.n, df)
 	last := -1
 	var allow Membership
-	for _, hit := range hits {
+	for i, hit := range hits {
+		if i&255 == 0 && ((stop != nil && stop()) || streamCanceled(streamDone)) {
+			return false, errStreamStopped
+		}
 		si, ord := splitSegKey(hit.ord)
 		if si != last {
 			allow, last = mkAllow(idx.segments[si], filter), si
@@ -286,5 +307,8 @@ func (idx *Index) collectPrefixPhrase(c clause, algo ScoreAlgo, filter *prefilte
 			h.Push(hit.ord, -score)
 		}
 	}
-	return true
+	if (stop != nil && stop()) || streamCanceled(streamDone) {
+		return false, errStreamStopped
+	}
+	return true, nil
 }

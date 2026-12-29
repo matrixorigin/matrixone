@@ -577,7 +577,7 @@ func TestShortCJKPrefixEmptyWideCursor(t *testing.T) {
 	} {
 		for _, live := range []docBitset{nil, {0b1, 0b10}} {
 			counts := make([]int, 2)
-			scanWidePrefixMust(cursors, counts, live, func(ord int64) {
+			scanWidePrefixMust(cursors, counts, live, nil, func(ord int64) {
 				t.Errorf("empty cursor produced an intersection at ordinal %d", ord)
 			})
 			for i, cursor := range cursors {

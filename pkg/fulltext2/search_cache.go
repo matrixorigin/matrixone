@@ -16,6 +16,7 @@ package fulltext2
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -187,24 +188,30 @@ func (s *Fulltext2Search) Load(sqlproc *sqlexec.SqlProcess) error {
 	if err != nil {
 		return err
 	}
+	ownedSegs := bases
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			freeSegs(ownedSegs)
+		}
+	}()
 	tails, deletes, err := LoadTailSegmentsWithin(sqlproc, s.cfg, s.reservedAhead)
 	if err != nil {
-		freeSegs(bases) // munmap the base segments on a tail-load error (don't leak the mappings)
 		return err
 	}
-	segs := append(bases, tails...)
-	s.idx = NewIndex(segs, deletes)
-	// Bake the token_filter chain from the index's config so every query path
-	// strips the same tokens (stopwords) the build/CDC paths stripped.
+	ownedSegs = append(bases, tails...)
+	// Bake the token_filter chain from the index's config BEFORE transferring ownership
+	// to s.idx so a filter build error or panic frees ownedSegs cleanly without double-free.
 	filters, ferr := tokenfilter.Build(s.cfg.TokenFilters)
 	if ferr != nil {
-		freeSegs(segs)
 		return ferr
 	}
+	s.idx = NewIndex(ownedSegs, deletes)
 	s.idx.tokenFilters = filters
 	s.loaded = true
 	s.baseSegs = len(bases)
 	s.tailSegs = len(tails)
+	handedOff = true
 	if s.diagnosticSnapshot {
 		return nil
 	}
@@ -340,6 +347,18 @@ func (s *Fulltext2Search) prepare(proc *sqlexec.SqlProcess, query any, rt vector
 				return
 			}
 		}
+		if streamCanceled(rt.EmitDone) {
+			err = translateStopErr(proc, errStreamStopped)
+			return
+		}
+		if proc != nil && (proc.Proc != nil || proc.SqlCtx != nil) {
+			if ctx := proc.GetContext(); ctx != nil {
+				if cerr := ctx.Err(); cerr != nil {
+					err = cerr
+					return
+				}
+			}
+		}
 		empty = true
 		return
 	}
@@ -407,6 +426,23 @@ func (s *Fulltext2Search) runTopK(q Fulltext2Query, k int, pf *prefilter, rt vec
 	return kept, nil
 }
 
+// translateStopErr maps the engine's internal errStreamStopped sentinel back to the
+// caller's real cancellation/timeout reason (e.g. context.DeadlineExceeded vs
+// context.Canceled) at the Fulltext2Search boundary.
+func translateStopErr(proc *sqlexec.SqlProcess, err error) error {
+	if !errors.Is(err, errStreamStopped) {
+		return err
+	}
+	if proc != nil && (proc.Proc != nil || proc.SqlCtx != nil) {
+		if ctx := proc.GetContext(); ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+		}
+	}
+	return context.Canceled
+}
+
 // Search runs the WAND positional query (NL exact-phrase or boolean) and returns
 // ([]any pks of the source type, []float64 scores). The covered LIMIT path is served by the
 // box-free SearchInto instead; this []any form is the streaming (Emit) path and the legacy
@@ -438,14 +474,14 @@ func (s *Fulltext2Search) Search(proc *sqlexec.SqlProcess, query any, rt vectori
 			serr = idx.StreamQuery(q.Pattern, q.Boolean, s.cfg.Parser, q.Algo, pf, wantInclude, rt.Emit)
 		}
 		if serr != nil {
-			return nil, nil, serr
+			return nil, nil, translateStopErr(proc, serr)
 		}
 		return []any{}, []float64{}, nil
 	}
 
 	results, err := s.runTopK(q, k, pf, rt)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, translateStopErr(proc, err)
 	}
 	keysOut := make([]any, len(results))
 	dist := make([]float64, len(results))
@@ -487,7 +523,10 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 
 	results, err := s.runTopK(q, k, pf, rt)
 	if err != nil {
-		return err
+		out.Keys.Reset()
+		out.Dists = out.Dists[:0]
+		out.Include = out.Include[:0]
+		return translateStopErr(proc, err)
 	}
 	// pk column (box-free re-encode of each already-materialized boxed pk) + scores.
 	w, fixed := fixedPkByteWidth(pkType)
@@ -498,7 +537,13 @@ func (s *Fulltext2Search) SearchInto(proc *sqlexec.SqlProcess, query any, rt vec
 		appendAnyPk(out.Keys, w, results[i].Pk)
 		out.Dists = append(out.Dists, results[i].Score)
 	}
-	return s.fillInclude(rt, results, out)
+	if err := s.fillInclude(rt, results, out); err != nil {
+		out.Keys.Reset()
+		out.Dists = out.Dists[:0]
+		out.Include = out.Include[:0]
+		return err
+	}
+	return nil
 }
 
 // fillInclude populates out.Include with one nullable ColumnBuffer per FULL index INCLUDE

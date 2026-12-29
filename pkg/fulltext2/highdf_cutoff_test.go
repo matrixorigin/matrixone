@@ -94,7 +94,9 @@ func TestHighDFCutoff(t *testing.T) {
 		{kind: clauseTerm, terms: []string{"common"}, weight: 1},
 		{kind: clauseTerm, terms: []string{"common2"}, weight: 1},
 	}
-	require.Equal(t, allHigh, idx.highDFKept(allHigh, gsGuard, 1.0), "every term df==N: guard keeps the clauses")
+	gotAllHigh, ok := idx.highDFKept(allHigh, gsGuard, 1.0)
+	require.True(t, ok)
+	require.Equal(t, allHigh, gotAllHigh, "every term df==N: guard keeps the clauses")
 	allHighK, _ := list(idx, 1.0, 8, "common common2")
 	require.NotEmpty(t, allHighK, "guard keeps the query, so it still matches")
 
@@ -104,13 +106,17 @@ func TestHighDFCutoff(t *testing.T) {
 		{kind: clauseTerm, terms: []string{"common"}, weight: 1},
 		{kind: clauseTerm, terms: []string{"zzqx"}, weight: 1},
 	}
-	require.Equal(t, withAbsent, idx.highDFKept(withAbsent, gsGuard, 1.0), "only a df-0 term survives: guard keeps the clauses")
+	gotWithAbsent, ok := idx.highDFKept(withAbsent, gsGuard, 1.0)
+	require.True(t, ok)
+	require.Equal(t, withAbsent, gotWithAbsent, "only a df-0 term survives: guard keeps the clauses")
 	absentK, _ := list(idx, 1.0, 8, "common zzqx")
 	require.Len(t, absentK, 8, "the high-df term still matches when the survivor cannot")
 
 	// --- Single-term clause sets are never pruned (would empty the query).
 	single := []clause{{kind: clauseTerm, terms: []string{"common"}, weight: 1}}
-	require.Equal(t, single, idx.highDFKept(single, gsGuard, 1.0), "single term is never dropped")
+	gotSingle, ok := idx.highDFKept(single, gsGuard, 1.0)
+	require.True(t, ok)
+	require.Equal(t, single, gotSingle, "single term is never dropped")
 	oneK, _ := list(idx, 1.0, 8, "common")
 	require.NotEmpty(t, oneK, "single high-df term is kept (never drop the only term)")
 
