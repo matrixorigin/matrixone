@@ -1,0 +1,16 @@
+create database cdc_frequency_test;
+use cdc_frequency_test;
+create table src (id int primary key);
+create table sink (id int primary key);
+create pitr cdc_frequency_pitr for database cdc_frequency_test range 2 'h';
+create cdc cdc_frequency_1m 'mysql://root:111@127.0.0.1:6001' 'matrixone' 'mysql://root:111@127.0.0.1:6001' 'cdc_frequency_test.src:cdc_frequency_test.sink' {'Level'='table','NoFull'='true','Frequency'='1m'};
+select json_unquote(json_extract(additional_config, '$.Frequency')) as frequency from mo_catalog.mo_cdc_task where task_name = 'cdc_frequency_1m';
+drop cdc cdc_frequency_1m;
+create cdc cdc_frequency_100ms 'mysql://root:111@127.0.0.1:6001' 'matrixone' 'mysql://root:111@127.0.0.1:6001' 'cdc_frequency_test.src:cdc_frequency_test.sink' {'Level'='table','NoFull'='true','Frequency'='100ms'};
+select json_unquote(json_extract(additional_config, '$.Frequency')) as frequency from mo_catalog.mo_cdc_task where task_name = 'cdc_frequency_100ms';
+drop cdc cdc_frequency_100ms;
+create cdc cdc_frequency_200ms 'mysql://root:111@127.0.0.1:6001' 'matrixone' 'mysql://root:111@127.0.0.1:6001' 'cdc_frequency_test.src:cdc_frequency_test.sink' {'Level'='table','NoFull'='true','Frequency'='200ms'};
+select json_unquote(json_extract(additional_config, '$.Frequency')) as frequency from mo_catalog.mo_cdc_task where task_name = 'cdc_frequency_200ms';
+drop cdc cdc_frequency_200ms;
+drop pitr cdc_frequency_pitr;
+drop database cdc_frequency_test;
