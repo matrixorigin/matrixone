@@ -7371,7 +7371,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 			execCtx.effectiveTxnStatement = effectiveStmt
 			execCtx.effectiveTxnDefaultDatabase = effectiveDefaultDatabase
 			if isTopLevelClientStatement(ses, execCtx, currentInput) &&
-				!ses.GetIsInternal() && isImplicitCommitStatement(effectiveStmt) {
+				!ses.GetIsInternal() && ses.requiresClientDDLCommit(effectiveStmt) {
 				execCtx.implicitCommitBefore = true
 			}
 		}

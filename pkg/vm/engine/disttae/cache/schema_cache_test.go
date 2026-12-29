@@ -96,7 +96,7 @@ func TestCatalogSchemaResidency(t *testing.T) {
 	require.Equal(t, 0, query.PrimaryIdx)
 	require.Equal(t, 1, query.ClusterByIdx)
 	require.Equal(t, item, cc.GetTableByIdAndTime(7, 8, 9, query.Ts))
-	require.Equal(t, item, cc.GetTablesByIdAndTime(7, 8, []uint64{9, 10}, query.Ts)[0])
+	require.Equal(t, item, lookupTablesByID(cc, 7, 8, []uint64{9, 10}, query.Ts)[0])
 	require.NotNil(t, cc.ReplayClusterKey(7, 8, 9, "t", query.Ts))
 	require.Zero(t, cc.SchemaCacheStats().Decodes)
 	require.Positive(t, cc.SchemaCacheStats().EncodedBytes)
@@ -173,6 +173,15 @@ func TestCatalogSchemaInitialPublication(t *testing.T) {
 				}
 				if def := q.ReadPlanTableDef(); def != nil && len(def.Cols) != len(cols) {
 					t.Errorf("observed partially initialized columns")
+					return
+				}
+				item, err := cc.ReadTable(t.Context(), cc.FindTableByID(7, 19, q.Ts), q.Ts)
+				if err != nil || item.Id != 19 || item.ref != nil {
+					t.Errorf("bad initial publication by ID: err=%v", err)
+					return
+				}
+				if def := item.ReadPlanTableDef(); def != nil && len(def.Cols) != len(cols) {
+					t.Errorf("observed partially initialized columns by ID")
 					return
 				}
 			}

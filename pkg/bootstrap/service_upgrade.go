@@ -121,6 +121,10 @@ func (s *service) UpgradeStatus() (bool, error) {
 	return false, nil
 }
 
+func catalogReadyFor(latest, target versions.Version) bool {
+	return latest.IsReady() && latest.Version == target.Version && latest.VersionOffset == target.VersionOffset
+}
+
 func (s *service) CheckManualUpgradeReadiness(ctx context.Context) error {
 	ctx = executor.WithLocalExecution(ctx)
 	ctx, cancel := context.WithTimeoutCause(ctx, upgradeTransactionTimeout, moerr.CauseAsyncUpgradeTask)
@@ -135,7 +139,7 @@ func (s *service) CheckManualUpgradeReadiness(ctx context.Context) error {
 			return err
 		}
 		final := s.getFinalVersionHandle().Metadata()
-		if latest.Version == final.Version && latest.VersionOffset == final.VersionOffset && latest.IsReady() {
+		if catalogReadyFor(latest, final) {
 			return nil
 		}
 		return moerr.NewInvalidStateNoCtxf(
@@ -274,6 +278,23 @@ func (s *service) checkUpgrade(ctx context.Context, recheck bool) error {
 				zap.String("txn-id", hex.EncodeToString(txn.Txn().Txn().ID)),
 				zap.Duration("lock_duration", time.Since(startTime)))
 
+			v, err := versions.GetLatestVersion(txn)
+			if err != nil {
+				s.logger.Error("failed to get latest version",
+					zap.Error(err))
+				return err
+			}
+
+			// A route recheck can still find this binary's ready row after
+			// another CN has completed a newer catalog. Check the latest
+			// identity under the same table lock before accepting either path.
+			if v.IsReady() && (versions.Compare(final.Version, v.Version) < 0 ||
+				(v.Version == final.Version && v.VersionOffset > final.VersionOffset)) {
+				return &terminalUpgradeError{moerr.NewInvalidStateNoCtxf(
+					"cannot start older version %s offset %d, current cluster version is %s offset %d",
+					final.Version, final.VersionOffset, v.Version, v.VersionOffset)}
+			}
+
 			if recheck {
 				state, exists, err := versions.GetVersionState(final.Version, final.VersionOffset, txn, false)
 				if err != nil || exists {
@@ -291,13 +312,6 @@ func (s *service) checkUpgrade(ctx context.Context, recheck bool) error {
 					completed = err == nil && exists && state == versions.StateReady
 					return err
 				}
-			}
-
-			v, err := versions.GetLatestVersion(txn)
-			if err != nil {
-				s.logger.Error("failed to get latest version",
-					zap.Error(err))
-				return err
 			}
 
 			// A previously created offset-only route is equally unsupported. Its
@@ -379,17 +393,11 @@ func (s *service) checkUpgrade(ctx context.Context, recheck bool) error {
 				}
 			}
 
-			// cluster is running at v1, cannot startup a old version to join cluster.
-			if v.IsReady() && versions.Compare(final.Version, v.Version) < 0 {
-				return &terminalUpgradeError{moerr.NewInvalidStateNoCtxf("cannot start older version %s, current cluster version is %s",
-					final.Version, v.Version)}
-			}
-
 			// check upgrade has 2 step:
 			// 1: already checked, version exists
 			// 2: add upgrades from latest version to final version
 			checker := func() (bool, error) {
-				if v.Version == final.Version && v.VersionOffset >= final.VersionOffset {
+				if v.Version == final.Version && v.VersionOffset == final.VersionOffset {
 					completed = v.IsReady()
 					return true, nil
 				}
@@ -670,7 +678,14 @@ func (s *service) recordTerminalUpgradeFailure(ctx context.Context, failure erro
 	var ready bool
 	err := s.exec.ExecTxn(opCtx, func(txn executor.TxnExecutor) error {
 		state, exists, err := versions.GetVersionState(final.Version, final.VersionOffset, txn, true)
-		ready = err == nil && exists && state == versions.StateReady
+		ready = false
+		if err != nil || !exists || state != versions.StateReady {
+			return err
+		}
+		// The locked row can be historical. Only a matching latest catalog
+		// proves that another worker completed this binary's upgrade.
+		latest, err := versions.GetLatestVersion(txn)
+		ready = err == nil && catalogReadyFor(latest, final)
 		return err
 	}, executor.Options{}.
 		WithDatabase(catalog.MO_CATALOG).
@@ -718,6 +733,21 @@ func (s *service) performUpgrade(
 		zap.Int32("state", state))
 
 	if state == versions.StateReady {
+		// A retained target only completes its own route. Another CN may
+		// already have created our route. newUpgradePass rechecks it under
+		// the version table lock after releasing this row lock.
+		if final.Version != s.getFinalVersionHandle().Metadata().Version {
+			return true, false, nil, nil
+		}
+		latest, err := versions.GetLatestVersion(txn)
+		if err != nil {
+			return false, false, nil, err
+		}
+		if !catalogReadyFor(latest, final) {
+			return false, false, nil, &terminalUpgradeError{moerr.NewInvalidStateNoCtxf(
+				"catalog version %s/%d is not ready for %s/%d",
+				latest.Version, latest.VersionOffset, final.Version, final.VersionOffset)}
+		}
 		return true, false, nil, nil
 	}
 

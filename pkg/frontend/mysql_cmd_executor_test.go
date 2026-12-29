@@ -14387,3 +14387,18 @@ func TestUseAccountClientOnly(t *testing.T) {
 	defer func() { pu.SV.SkipCheckUser = false }()
 	require.Error(t, handleUseAccount(ses, exec, sysAccountName))
 }
+
+func TestNativeTruncateCommitBoundary(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	oldPu := getPuIfPresent("")
+	setPu("", config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil))
+	defer setPu("", oldPu)
+	ses := NewSession(ctx, "", &testMysqlWriter{}, nil)
+	defer ses.Close()
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES"))
+	require.True(t, ses.requiresClientDDLCommit(&tree.TruncateTable{}))
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "STRICT_TRANS_TABLES,MATRIXONE_NATIVE"))
+	require.False(t, ses.requiresClientDDLCommit(&tree.TruncateTable{}))
+	require.True(t, ses.requiresClientDDLCommit(&tree.RenameTable{}))
+	require.False(t, ses.requiresClientDDLCommit(&tree.AlterTable{}))
+}
