@@ -96,6 +96,11 @@ select * from jsonline_t5;
 drop table jsonline_t5;
 create table jsonline_t5 (col1 char(225),col2 varchar(225),col3 text,col4 varchar(225),col5 int default 10);
 load data infile{'filepath'='$resources/load_data/char_varchar_1.jl','format'='jsonline','jsondata'='object'}into table jsonline_t5;
+load data inline format='jsonline', data='{"col1":"a","col2":"b","col3":"c","col4":"d","col5":1}\n{"col1":"a","col2":"b","col3":"c","col4":"d","other":2}', jsontype='object' into table jsonline_t5;
+load data inline format='jsonline', data='["a","b","c","d"]', jsontype='array' into table jsonline_t5;
+select count(*) from jsonline_t5;
+load data inline format='jsonline', data='{"col1":"a"}', jsontype='object' into table jsonline_t5 (col1);
+select col5 from jsonline_t5;
 
 --The number of json keys is inconsistent with the number of columns
 create table jsonline_t6 (col1 char(225),col2 varchar(225),col4 varchar(225));
