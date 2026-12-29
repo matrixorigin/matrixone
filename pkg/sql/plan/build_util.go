@@ -1777,10 +1777,32 @@ func generatedOperandSQL(ctx context.Context, sql string) (string, bool) {
 		tree.WithQuoteIdentifier(), tree.WithSingleQuoteString()), true
 }
 
+// The parsed SQL must also match. Compare column names in their respective
+// layouts because COPY can move a column and change temporal precision.
+func sameGeneratedOperand(a, b *plan.Expr, src, dst []*ColDef) bool {
+	if x, y := a.GetCol(), b.GetCol(); x != nil && y != nil {
+		return x.ColPos >= 0 && int(x.ColPos) < len(src) && y.ColPos >= 0 && int(y.ColPos) < len(dst) &&
+			src[x.ColPos].Name == dst[y.ColPos].Name && x.RelPos == y.RelPos && a.Typ.Id == b.Typ.Id
+	}
+	x, y := a.GetF(), b.GetF()
+	if x == nil || y == nil {
+		return sameTableDumpBoundExpression(a, b)
+	}
+	if x.Func.GetObj() != y.Func.GetObj() || len(x.Args) != len(y.Args) {
+		return false
+	}
+	for i := range x.Args {
+		if !sameGeneratedOperand(x.Args[i], y.Args[i], src, dst) {
+			return false
+		}
+	}
+	return true
+}
+
 // MODIFY and COPY's internal CREATE can bind the same generated SQL again.
 // Keep the catalog's assignment semantics while using the freshly bound
 // operand, whose column positions or input types may have changed.
-func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, bound *plan.GeneratedCol) error {
+func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, bound *plan.GeneratedCol, src, dst []*ColDef) error {
 	if !isTemporalBigIntAssignmentWrapper(bound.GetExpr()) ||
 		source.GetOriginString() == "" ||
 		source.IsStored != bound.IsStored {
@@ -1793,7 +1815,7 @@ func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, boun
 		return nil
 	}
 	if source.OriginString != bound.OriginString {
-		if !sameTableDumpBoundExpression(old.Args[0], bound.Expr.GetF().Args[0]) {
+		if !sameGeneratedOperand(old.Args[0], bound.Expr.GetF().Args[0], src, dst) {
 			return nil
 		}
 		before, ok := generatedOperandSQL(ctx, source.OriginString)
