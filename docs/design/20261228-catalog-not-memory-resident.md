@@ -28,7 +28,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.2.2 | Disk GC looks up only the tables whose files it checks; smaller index of checkpoints | #36639 | in review |
 | 4.3 | Load a table when it is opened | | |
 | 4.3.1 | Load one table from the system tables and the checkpoints; compare with the resident one in tests | #36640 | in review |
-| 4.3.2 | `OpenTable` and pins: requests and logtail subscriptions open their tables, transactions pin them | #PR432 | in review |
+| 4.3.2 | `OpenTable` and pins: requests and logtail subscriptions open their tables, transactions pin them | #36643 | in review |
 | 4.3.3 | Find a table by ID alone through the logical ID index, also in `mo_catalog` | #PR433 | in review |
 | 4.4 | Unload by cache replacement, with pins and a budget | | planned |
 | 4.5 | Restart without loading tables | | planned |
