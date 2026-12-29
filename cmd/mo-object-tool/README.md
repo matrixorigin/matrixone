@@ -342,7 +342,8 @@ names as paths relative to the selected fileservice root.
 Use `ckp export-acct-429` on an offline copy of a GC `.acct` file. The
 4.2.9 reader expects all table rows in block zero and rejects extra table
 pages. The command combines those pages and preserves the special indexes.
-A normal GC scan continues to use paged writes.
+Default GC writes already use the released layout. Only files written with
+[account paging enabled](../../docs/design/gc-account-paging.md) may require this conversion.
 
 **Do not start a 4.2.9 TN directly on a paged catalog.** This export only
 addresses the account file layout. Old binaries cannot replay pending

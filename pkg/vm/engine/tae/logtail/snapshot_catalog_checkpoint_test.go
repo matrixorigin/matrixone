@@ -92,7 +92,9 @@ func TestSnapshotMetaSaveAppendError(t *testing.T) {
 		save func(string, fileservice.FileService, *mpool.MPool) (uint32, error)
 	}{
 		{"snapshot", sm.saveMeta},
-		{"tables", sm.saveTableInfo},
+		{"tables", func(name string, fs fileservice.FileService, mp *mpool.MPool) (uint32, error) {
+			return sm.saveTableInfo(name, fs, mp, false)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			held, err := mp.Alloc(capacity-(32<<10), true)
@@ -111,6 +113,25 @@ func TestSnapshotMetaSaveAppendError(t *testing.T) {
 			require.Zero(t, mp.CurrNB())
 		})
 	}
+}
+
+// Reproduce the ordinary blocks of an earlier snapshot without using the current writer.
+func writeSnapshotBatches(name string, fs fileservice.FileService, version uint32, batches ...*containers.Batch) (uint32, error) {
+	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
+	if err != nil {
+		return 0, err
+	}
+	writer.SetSchemaVersion(version)
+	for _, bat := range batches {
+		if _, err := writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := writer.WriteEnd(context.Background()); err != nil {
+		return 0, err
+	}
+	stats := writer.GetObjectStats()
+	return stats.OriginSize(), nil
 }
 
 func TestLegacySnapshotDoesNotCertifyCatalog(t *testing.T) {
@@ -139,6 +160,18 @@ func TestLegacySnapshotDoesNotCertifyCatalog(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, recovered)
 
+	// One auxiliary block cannot prove that the tombstone index was saved.
+	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "incomplete.snap", fs)
+	require.NoError(t, err)
+	_, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(data))
+	require.NoError(t, err)
+	_, _, err = writer.WriteSubBlock(containers.ToCNBatch(delta), objectio.CkpMetaStart)
+	require.NoError(t, err)
+	_, err = writer.WriteEnd(ctx)
+	require.NoError(t, err)
+	_, err = LoadScanMeta(ctx, "incomplete.snap", "legacy.acct", fs)
+	require.ErrorContains(t, err, "incomplete pending catalog")
+
 	_, err = writeSnapshotBatches("future.snap", fs, catalogSnapshotVersion+1, data)
 	require.NoError(t, err)
 	_, err = LoadScanMeta(ctx, "future.snap", "legacy.acct", fs)
@@ -163,8 +196,16 @@ func TestScanMetaCompactLayout(t *testing.T) {
 		for path, count := range map[string]int{snap: snapBlocks, acct: accountBlocks} {
 			reader, err := ioutil.NewFileReaderNoCache(fs, path)
 			require.NoError(t, err)
-			blocks, err := reader.LoadAllBlocks(ctx, mp)
+			header, err := reader.LoadFileHeader(ctx, mp)
 			require.NoError(t, err)
+			require.Zero(t, header.SchemaVersion(), path)
+			blocks, subs, err := reader.LoadAllBlocksWithSubCount(ctx, mp)
+			require.NoError(t, err)
+			if path == snap {
+				require.NotZero(t, subs, path)
+			} else {
+				require.Zero(t, subs, path)
+			}
 			require.Len(t, blocks, count, path)
 		}
 		loaded, err := LoadScanMeta(ctx, snap, acct, fs)
@@ -172,7 +213,7 @@ func TestScanMetaCompactLayout(t *testing.T) {
 		require.NotNil(t, loaded)
 		return loaded
 	}
-	empty := roundTrip("empty", 1, 1)
+	empty := roundTrip("empty", 1, 5)
 	require.Empty(t, empty.GetAllTableIDs())
 	_, err = LoadScanMeta(ctx, "empty.snap", "missing.acct", fs)
 	require.Error(t, err)
@@ -180,7 +221,7 @@ func TestScanMetaCompactLayout(t *testing.T) {
 	// Interior empty blocks must not shift the delete index or special tables.
 	ts := types.BuildTS(42, 0)
 	sm.aobjDelTsMap[ts] = struct{}{}
-	require.Contains(t, roundTrip("deletes", 1, 3).aobjDelTsMap, ts)
+	require.Contains(t, roundTrip("deletes", 1, 5).aobjDelTsMap, ts)
 	sm.iscp.tid = 1001
 	sm.indexTable(&tableInfo{tid: 1001, pk: "iscp"})
 	id := objectio.NewObjectid()
@@ -199,7 +240,7 @@ func TestScanMetaCompactLayout(t *testing.T) {
 		sm.pendingCatalog.objects[id] = &objectInfo{stats: *stats, createAt: ts}
 		want = append(want, stats.ObjectLocation())
 	}
-	pending := roundTrip("pending", 4, 5)
+	pending := roundTrip("pending", 2, 5)
 	require.Equal(t, sm.pendingCatalog.objects, pending.pendingCatalog.objects)
 	locations, committed, err := LoadPendingCatalogLocations(ctx, "pending.snap", fs)
 	require.NoError(t, err)
@@ -427,6 +468,73 @@ func TestSnapshotMetaRebuildInterleavedTables(t *testing.T) {
 	require.Equal(t, id, *meta.pitr.objects[id].stats.ObjectName().ObjectId())
 }
 
+func TestAccountTableContinuationPages(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("account-pages", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	sm := NewSnapshotMeta()
+	for id := 1; id <= 2*tablePageRows; id++ {
+		row := &tableInfo{tid: uint64(id), pk: strconv.Itoa(id)}
+		if id%2 == 0 {
+			row.deleteAt = types.BuildTS(42, 0)
+		}
+		sm.indexTable(row)
+		if id != tablePageRows && id != tablePageRows+1 && id != 2*tablePageRows {
+			continue
+		}
+		if id == 2*tablePageRows {
+			sm.snapshotTableIDs[1] = struct{}{}
+			sm.pitr.tid = 3
+			sm.iscp.tid = 5
+		}
+		for _, paged := range []bool{false, true} {
+			name := strconv.Itoa(id) + "-" + strconv.FormatBool(paged) + ".acct"
+			save := sm.SaveTableInfo
+			if paged {
+				save = sm.SavePagedTableInfo
+			}
+			_, err := save(name, fs)
+			require.NoError(t, err)
+			reader, err := ioutil.NewFileReaderNoCache(fs, name)
+			require.NoError(t, err)
+			blocks, err := reader.LoadAllBlocks(ctx, mp)
+			require.NoError(t, err)
+			want := []int{id, 0, 0, 0, 0}
+			if id == 2*tablePageRows {
+				want[1], want[3], want[4] = 1, 1, 1
+			}
+			if paged && id > tablePageRows {
+				want[0] = tablePageRows
+				want = append(want, id-tablePageRows)
+			}
+			require.Len(t, blocks, len(want), name)
+			for i, block := range blocks {
+				require.Equal(t, want[i], int(block.GetRows()), "%s block %d", name, i)
+				cols := len(tableInfoSchemaTypes)
+				if i == int(AObjectDelIdx) {
+					cols = len(aObjectDelSchemaTypes)
+				}
+				require.Equal(t, cols, int(block.GetColumnCount()))
+			}
+			restored := NewSnapshotMeta()
+			require.NoError(t, restored.ReadTableInfo(ctx, name, fs))
+			require.Len(t, restored.tableIDIndex, id)
+			for tid, want := range sm.tableIDIndex {
+				if got := restored.tableIDIndex[tid]; got == nil || *got != *want {
+					t.Fatalf("table %d changed after restoring %s", tid, name)
+				}
+			}
+
+			require.Equal(t, sm.snapshotTableIDs, restored.snapshotTableIDs)
+			require.Equal(t, sm.pitr.tid, restored.pitr.tid)
+			require.Equal(t, sm.iscp.tid, restored.iscp.tid)
+		}
+	}
+}
+
 func TestSnapshotMetaStagedCatalog(t *testing.T) {
 	ctx := t.Context()
 	fs, err := fileservice.NewMemoryFS("staged", fileservice.DisabledCacheConfig, nil)
@@ -468,7 +576,7 @@ func TestSnapshotMetaStagedCatalog(t *testing.T) {
 	require.Nil(t, sm.lookupTable(90000))
 	require.NoError(t, sm.ApplyScan(false, func(next *SnapshotMeta) error {
 		require.NoError(t, change(next))
-		_, err := next.SaveTableInfo("staged.acct", fs)
+		_, err := next.SavePagedTableInfo("staged.acct", fs)
 		return err
 	}))
 	require.Same(t, untouched, sm.lookupTable(11))

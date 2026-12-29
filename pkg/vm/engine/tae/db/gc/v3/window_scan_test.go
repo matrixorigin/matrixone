@@ -24,6 +24,7 @@ import (
 
 	catalog2 "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -421,6 +422,7 @@ func writeFlushedPrefix(t *testing.T, fs fileservice.FileService, mp *mpool.MPoo
 }
 
 type scanCatalogEntry struct {
+	table uint64 // zero denotes mo_tables
 	stats objectio.ObjectStats
 	kind  int8
 	drop  types.TS
@@ -450,8 +452,14 @@ func writeCatalogEntries(t *testing.T, fs fileservice.FileService, mp *mpool.MPo
 	defer packer.Close()
 	for i, object := range objects {
 		packer.Reset()
-		ckputil.EncodeCluser(packer, catalog2.MO_TABLES_ID, object.kind, object.stats.ObjectName().ObjectId(), false)
-		values := []any{uint32(0), uint64(catalog2.MO_CATALOG_ID), uint64(catalog2.MO_TABLES_ID), object.kind,
+		tid, db := object.table, uint64(catalog2.MO_CATALOG_ID)
+		if tid == 0 {
+			tid = catalog2.MO_TABLES_ID
+		} else {
+			db = 2
+		}
+		ckputil.EncodeCluser(packer, tid, object.kind, object.stats.ObjectName().ObjectId(), false)
+		values := []any{uint32(0), db, tid, object.kind,
 			object.stats[:], types.BuildTS(start+int64(i)+1, 0), object.drop, packer.Bytes()}
 		for col, value := range values {
 			require.NoError(t, vector.AppendAny(bat.Vecs[col], value, false, mp))
@@ -1047,11 +1055,16 @@ func TestCheckpointRecoveryAfterPrefixGC(t *testing.T) {
 	require.Nil(t, c.GetGCWaterMark())
 	require.Contains(t, c.mutation.snapshotMeta.GetAllTableIDs(), uint64(1020))
 
+	// Replay can still list a covered incremental after compaction deleted
+	// its files. The stale entry makes the incremental range look contiguous.
+	stale := write(20, 30, 1021)
+	require.NoError(t, fs.Delete(ctx, stale.GetLocation().Name().String()))
+	runner.entries = append([]*checkpoint.CheckpointEntry{stale}, runner.entries...)
 	c.fs = fs
 	err, gc = c.tryScanLocked(ctx, buffer, allow)
 	require.NoError(t, err)
 	require.False(t, gc)
-	require.Equal(t, runner.entries[0].GetEnd(), c.GetScanWaterMark().GetEnd())
+	require.Equal(t, types.BuildTS(40, 0), c.GetScanWaterMark().GetEnd())
 	require.Nil(t, c.GetGCWaterMark())
 	err, gc = c.tryScanLocked(ctx, buffer, allow)
 	require.NoError(t, err)
@@ -1640,4 +1653,55 @@ func checkCatalogReplacement(t *testing.T, fs fileservice.FileService, mp *mpool
 	checkPITRReclaimBoundary(t, c, runner, row, mp)
 	require.Equal(t, wantDrop, deleted)
 	return meta
+}
+
+// Exercise both GC passes on the same physical file. The global checkpoint
+// excludes it in both passes. Only the PITR lower bound moves past its drop.
+func TestPITRReclaimsProtectedObjectAfterExpiry(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewFileService(ctx, fileservice.Config{Name: "pitr-lifetime", Backend: "DISK", DataDir: t.TempDir(), Cache: fileservice.DisabledCacheConfig}, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	buffer := MakeGCWindowBuffer(mpool.MB)
+	defer buffer.Close(mp)
+	old := writeCatalogObject(t, fs, mp, 1030, "t", 5, nil, 0)
+	replacement := writeCatalogObject(t, fs, mp, 1040, "t", 25, nil, 0)
+	data := writeCatalogObject(t, fs, mp, 1030, "payload", 0, objectio.NewSegmentid(), 0)
+	path := data.ObjectName().String()
+	first := writeCatalogEntries(t, fs, mp, 0, 10, scanCatalogEntry{stats: old, kind: ckputil.ObjectType_Data})
+	second := writeCatalogEntries(t, fs, mp, 10, 30,
+		scanCatalogEntry{table: 1030, stats: data, kind: ckputil.ObjectType_Data, drop: types.BuildTS(25, 0)},
+		scanCatalogEntry{stats: replacement, kind: ckputil.ObjectType_Data})
+	last := writeCatalogEntries(t, fs, mp, 30, 50, scanCatalogEntry{stats: writeCatalogObject(t, fs, mp, 1050, "other", 45, nil, 0), kind: ckputil.ObjectType_Data})
+	runner := &scanCheckpointRunner{entries: []*checkpoint.CheckpointEntry{first, second, last}}
+	c := replayScanCleaner(t, fs, mp, runner, 1)
+	scanBatch(t, c, buffer, nil)
+	scanBatch(t, c, buffer, nil)
+	c.Stop()
+	c = replayScanCleaner(t, fs, mp, runner, 1)
+	defer c.Stop()
+	require.Equal(t, second.GetEnd(), c.GetScanWaterMark().GetEnd())
+	c.config.estimateRows = 1024
+	c.config.probility = 1e-9
+	global := writeCatalogEntries(t, fs, mp, 0, 30, scanCatalogEntry{stats: old, kind: ckputil.ObjectType_Data}, scanCatalogEntry{stats: replacement, kind: ckputil.ObjectType_Data})
+	collect := func(end, bound int64) {
+		t.Helper()
+		gckp := checkpoint.NewCheckpointEntry("", types.TS{}, types.BuildTS(end, 0), checkpoint.ET_Global)
+		gckp.SetLocation(global.GetLocation(), global.GetLocation())
+		policies := logtail.NewPitrInfo()
+		policies.GetSnapshotsByLevel(logtail.PitrLevelCluster, 0)[0] = types.BuildTS(bound, 0)
+		c.mutation.Lock()
+		defer c.mutation.Unlock()
+		_, err = c.doGCAgainstGlobalCheckpointLocked(ctx, gckp, logtail.NewSnapshotInfo(), policies, buffer)
+		require.NoError(t, err)
+	}
+	collect(30, 20)
+	_, err = fs.StatFile(ctx, path)
+	require.NoError(t, err)
+	scanBatch(t, c, buffer, nil)
+	collect(50, 26)
+	_, err = fs.StatFile(ctx, path)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%s still present after expiry: %v", path, err)
 }

@@ -739,6 +739,7 @@ func (c *Controller) AssembleDB(ctx context.Context) (err error) {
 		gc2.WithCanGCCacheSize(db.Opts.GCCfg.CacheSize),
 		gc2.WithMaxMergeCheckpointCount(db.Opts.GCCfg.GCMergeCount),
 		gc2.WithMaxScanCheckpointCount(db.Opts.GCCfg.GCScanCount),
+		gc2.WithAccountPaging(db.Opts.GCCfg.GCAccountPaging),
 		gc2.WithEstimateRows(db.Opts.GCCfg.GCestimateRows),
 		gc2.WithGCProbility(db.Opts.GCCfg.GCProbility),
 		gc2.WithCheckOption(db.Opts.GCCfg.CheckGC),

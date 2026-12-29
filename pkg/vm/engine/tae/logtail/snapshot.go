@@ -1774,30 +1774,10 @@ func appendSnapshotObjects(
 	return nil
 }
 
-// Version 1 tracks pending mo_tables rows. With no pending rows only the
-// original data and optional delta blocks are needed. Unversioned snapshots
-// certify catalog coverage only when both pending blocks are present.
+// Earlier writers used four ordinary blocks or marked a drained catalog
+// with schema version 1. New files keep the released data schema and store
+// the two catalog indexes in ObjectIO's first auxiliary schema.
 const catalogSnapshotVersion uint32 = 1
-
-// The caller owns the batches and finishes constructing all of them before
-// submitting the first block. A failed append can leave columns uneven.
-func writeSnapshotBatches(name string, fs fileservice.FileService, version uint32, batches ...*containers.Batch) (uint32, error) {
-	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
-	if err != nil {
-		return 0, err
-	}
-	writer.SetSchemaVersion(version)
-	for _, bat := range batches {
-		if _, err := writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
-			return 0, err
-		}
-	}
-	if _, err := writer.WriteEnd(context.Background()); err != nil {
-		return 0, err
-	}
-	stats := writer.GetObjectStats()
-	return stats.OriginSize(), nil
-}
 
 func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint32, error) {
 	return sm.saveMeta(name, fs, common.DebugAllocator)
@@ -1834,12 +1814,6 @@ func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mp
 		return 0, err
 	}
 
-	if len(sm.pendingCatalog.objects) == 0 && len(sm.pendingCatalog.tombstones) == 0 {
-		if delta.Length() == 0 {
-			return writeSnapshotBatches(name, fs, catalogSnapshotVersion, data)
-		}
-		return writeSnapshotBatches(name, fs, catalogSnapshotVersion, data, delta)
-	}
 	pending := newObjectBatch()
 	defer pending.Close()
 	if err := appendSnapshotObjects(pending, catalog2.MO_TABLES_ID, sm.pendingCatalog.objects, mp); err != nil {
@@ -1850,7 +1824,31 @@ func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mp
 	if err := appendSnapshotObjects(pendingDelta, catalog2.MO_TABLES_ID, sm.pendingCatalog.tombstones, mp); err != nil {
 		return 0, err
 	}
-	return writeSnapshotBatches(name, fs, catalogSnapshotVersion, data, delta, pending, pendingDelta)
+	// Keep the original data and optional delta blocks visible to older readers.
+	// Write both auxiliary blocks, even when empty, so an explicitly drained
+	// catalog cannot be mistaken for missing recovery information.
+	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
+	if err != nil {
+		return 0, err
+	}
+	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(data)); err != nil {
+		return 0, err
+	}
+	if delta.Length() > 0 {
+		if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(delta)); err != nil {
+			return 0, err
+		}
+	}
+	for _, bat := range []*containers.Batch{pending, pendingDelta} {
+		if _, _, err = writer.WriteSubBlock(containers.ToCNBatch(bat), objectio.CkpMetaStart); err != nil {
+			return 0, err
+		}
+	}
+	if _, err = writer.WriteEnd(context.Background()); err != nil {
+		return 0, err
+	}
+	stats := writer.GetObjectStats()
+	return stats.OriginSize(), nil
 }
 
 // Resolve column names once per batch, outside the table scan.
@@ -1892,15 +1890,21 @@ func (cols *snapshotTableBatch) append(table *tableInfo, mp *mpool.MPool) error 
 	return vector.AppendBytes(cols.pk, []byte(table.pk), false, mp)
 }
 
+// SaveTableInfo keeps all table IDs in block zero, as required by the released reader.
 func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (uint32, error) {
-	return sm.saveTableInfo(name, fs, common.DebugAllocator)
+	return sm.saveTableInfo(name, fs, common.DebugAllocator, false)
+}
+
+// SavePagedTableInfo is opt-in. Released readers reject continuation blocks.
+func (sm *SnapshotMeta) SavePagedTableInfo(name string, fs fileservice.FileService) (uint32, error) {
+	return sm.saveTableInfo(name, fs, common.DebugAllocator, true)
 }
 
 // The first table page is block zero. Blocks 1-4 retain their fixed
 // special-index positions. Extra table pages follow the special indexes.
 const tablePageRows = 16 * 1024
 
-func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, mp *mpool.MPool) (uint32, error) {
+func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, mp *mpool.MPool, paged bool) (uint32, error) {
 	tables := newSnapshotTableBatch(mp)
 	defer tables.Close()
 	snapshots := newSnapshotTableBatch(mp)
@@ -1938,39 +1942,37 @@ func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, m
 	if err != nil {
 		return 0, err
 	}
-	first := true
-	flush := func(last bool) error {
-		if _, err := writer.WriteWithoutSeqnum(containers.ToCNBatch(tables.Batch)); err != nil {
-			return err
-		}
-		tables.CleanOnlyData()
-		if !first {
-			return nil
-		}
-		first = false
-		special := []*containers.Batch{snapshots.Batch, deletes, pitr.Batch, iscp.Batch}
-		for last && len(special) > 0 && special[len(special)-1].Length() == 0 {
-			special = special[:len(special)-1]
-		}
-		for _, block := range special {
-			if _, err := writer.WriteWithoutSeqnum(containers.ToCNBatch(block)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
 	rows := len(sm.tableIDIndex)
 	if sm.base != nil {
 		rows += len(sm.base.tableIDIndex)
 	}
+	if paged {
+		rows = min(rows, tablePageRows)
+	}
 	for _, v := range tables.Vecs {
-		if err := v.GetDownstreamVector().PreExtend(min(rows, tablePageRows), mp); err != nil {
+		if err := v.GetDownstreamVector().PreExtend(rows, mp); err != nil {
 			return 0, err
 		}
 	}
+	// Always emit the four fixed slots, including empty indexes. Only the
+	// opt-in layout can append table data after them.
+	indexes := []*containers.Batch{snapshots.Batch, deletes, pitr.Batch, iscp.Batch}
+	flush := func() error {
+		if _, err := writer.WriteWithoutSeqnum(containers.ToCNBatch(tables.Batch)); err != nil {
+			return err
+		}
+		tables.CleanOnlyData()
+		for _, block := range indexes {
+			if _, err := writer.WriteWithoutSeqnum(containers.ToCNBatch(block)); err != nil {
+				return err
+			}
+		}
+		indexes = nil
+		return nil
+	}
 	appendTable := func(table *tableInfo) error {
-		if tables.Length() == tablePageRows {
-			if err := flush(false); err != nil {
+		if paged && tables.Length() == tablePageRows {
+			if err := flush(); err != nil {
 				return err
 			}
 		}
@@ -1990,7 +1992,7 @@ func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, m
 			return 0, err
 		}
 	}
-	if err := flush(true); err != nil {
+	if err := flush(); err != nil {
 		return 0, err
 	}
 	if _, err := writer.WriteEnd(context.Background()); err != nil {
@@ -2168,6 +2170,7 @@ type snapshotFile struct {
 	reader     *ioutil.BlockReader
 	blocks     []objectio.BlockObject
 	hasCatalog bool
+	auxiliary  bool
 }
 
 func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservice.FileService) error {
@@ -2212,17 +2215,21 @@ func openSnapshot(ctx context.Context, name string, fs fileservice.FileService) 
 	if version > catalogSnapshotVersion {
 		return nil, moerr.NewInternalErrorf(ctx, "unsupported snapshot metadata version %d", version)
 	}
-	blocks, err := reader.LoadAllBlocks(ctx, common.DebugAllocator)
+	blocks, subCount, err := reader.LoadAllBlocksWithSubCount(ctx, common.DebugAllocator)
 	if err != nil {
 		return nil, err
 	}
 	if len(blocks) != 1 && len(blocks) != 2 && len(blocks) != 4 {
 		return nil, moerr.NewInternalErrorf(ctx, "unexpected snapshot metadata block count %d", len(blocks))
 	}
+	if subCount != 0 && (version != 0 || len(blocks) > 2) {
+		return nil, moerr.NewInternalError(ctx, "conflicting catalog metadata")
+	}
 	return &snapshotFile{
 		reader:     reader,
 		blocks:     blocks,
-		hasCatalog: version == catalogSnapshotVersion || len(blocks) == 4,
+		hasCatalog: subCount != 0 || version == catalogSnapshotVersion || len(blocks) == 4,
+		auxiliary:  subCount != 0,
 	}, nil
 }
 
@@ -2241,7 +2248,7 @@ func LoadPendingCatalogLocations(ctx context.Context, name string, fs fileservic
 	if err != nil || !file.hasCatalog {
 		return nil, false, err
 	}
-	if len(file.blocks) < 4 {
+	if !file.auxiliary && len(file.blocks) < 4 {
 		return nil, true, nil
 	}
 	var pending specialTableInfo
@@ -2288,13 +2295,7 @@ func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFi
 			sm.Rebuild(bat, &sm.tombstones, &sm.pitr.tombstones, &sm.iscp.tombstones)
 		}
 	}
-	if len(bs) < 4 {
-		if file.hasCatalog {
-			sm.Lock()
-			clear(sm.pendingCatalog.objects)
-			clear(sm.pendingCatalog.tombstones)
-			sm.Unlock()
-		}
+	if !file.hasCatalog {
 		return nil
 	}
 	var pending specialTableInfo
@@ -2308,42 +2309,69 @@ func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFi
 }
 
 func (file *snapshotFile) readPendingCatalog(ctx context.Context, idxes []uint16, pending *specialTableInfo) error {
-	var err error
-	pending.objects, err = file.readPendingBlock(ctx, idxes, 2)
-	if err != nil {
-		return err
+	pending.init()
+	indexes := []objectIndex{pending.objects, pending.tombstones}
+	if file.auxiliary {
+		batches, release, err := file.reader.LoadSubColumns(ctx, idxes, nil, 0, common.DebugAllocator)
+		if release != nil {
+			defer release()
+		}
+		if err != nil {
+			return err
+		}
+		if len(batches) != len(indexes) {
+			return moerr.NewInternalError(ctx, "incomplete pending catalog")
+		}
+		for i, b := range batches {
+			if err := restorePendingBlock(ctx, b, indexes[i]); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	pending.tombstones, err = file.readPendingBlock(ctx, idxes, 3)
-	return err
+	// Older catalog snapshots carried pending rows after the data blocks.
+	if len(file.blocks) == 4 {
+		for i, objects := range indexes {
+			block := file.blocks[2+i]
+			if block.GetRows() == 0 {
+				continue
+			}
+			b, release, err := file.reader.LoadColumns(ctx, idxes, nil, block.GetID(), common.DebugAllocator)
+			if err != nil {
+				return err
+			}
+			defer release()
+			if err := restorePendingBlock(ctx, b, objects); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
-func (file *snapshotFile) readPendingBlock(ctx context.Context, idxes []uint16, index int) (objectIndex, error) {
-	block := file.blocks[index]
-	if block.GetRows() == 0 {
-		return make(objectIndex), nil
+func restorePendingBlock(ctx context.Context, b *batch.Batch, objects objectIndex) error {
+	for i, typ := range objectInfoSchemaTypes {
+		if b.Vecs[i].GetType().Oid != typ.Oid {
+			return moerr.NewInternalErrorf(ctx, "invalid pending catalog column %d", i)
+		}
 	}
-	b, release, err := file.reader.LoadColumns(ctx, idxes, nil, block.GetID(), common.DebugAllocator)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
 	stats := b.Vecs[slices.Index(objectInfoSchemaAttr, catalog.ObjectAttr_ObjectStats)]
 	creates := vector.MustFixedColWithTypeCheck[types.TS](b.Vecs[slices.Index(objectInfoSchemaAttr, catalog.EntryNode_CreateAt)])
 	deletes := vector.MustFixedColWithTypeCheck[types.TS](b.Vecs[slices.Index(objectInfoSchemaAttr, catalog.EntryNode_DeleteAt)])
 	tids := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[slices.Index(objectInfoSchemaAttr, SnapshotAttr_TID)])
 	if len(creates) != len(deletes) || len(creates) != len(tids) || len(creates) != stats.Length() || len(creates) != b.RowCount() {
-		return nil, moerr.NewInternalError(ctx, "incomplete pending mo_tables metadata")
+		return moerr.NewInternalError(ctx, "incomplete pending mo_tables metadata")
 	}
-	objects := make(objectIndex, len(creates))
+
 	for row, created := range creates {
 		raw := stats.GetBytesAt(row)
 		if !IsMoTable(tids[row]) || len(raw) != objectio.ObjectStatsLen {
-			return nil, moerr.NewInternalError(ctx, "invalid pending mo_tables object stats")
+			return moerr.NewInternalError(ctx, "invalid pending mo_tables object stats")
 		}
 		obj := &objectInfo{createAt: created, deleteAt: deletes[row], stats: objectio.ObjectStats(raw)}
 		objects[*obj.stats.ObjectName().ObjectId()] = obj
 	}
-	return objects, nil
+	return nil
 }
 
 func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs fileservice.FileService) error {

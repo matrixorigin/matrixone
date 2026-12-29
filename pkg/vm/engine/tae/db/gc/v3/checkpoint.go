@@ -96,6 +96,7 @@ type checkpointCleaner struct {
 		canGCCacheSize          int
 		maxMergeCheckpointCount int
 		maxScanCheckpointCount  int
+		accountPaging           bool
 		estimateRows            int
 		probility               float64
 	}
@@ -163,6 +164,10 @@ func WithMaxMergeCheckpointCount(
 	return func(e *checkpointCleaner) {
 		e.config.maxMergeCheckpointCount = count
 	}
+}
+
+func WithAccountPaging(enabled bool) CheckpointCleanerOption {
+	return func(c *checkpointCleaner) { c.config.accountPaging = enabled }
 }
 
 func WithMaxScanCheckpointCount(
@@ -1703,28 +1708,21 @@ func (c *checkpointCleaner) tryScanLocked(
 	if mark := c.GetScanWaterMark(); mark != nil {
 		scanned = mark.GetEnd()
 	}
-	limit := c.config.maxScanCheckpointCount
-	ckps := c.checkpointCli.ICKPSeekLT(scanned, limit)
-	// Checkpoint GC may remove a prefix between recovery batches. Resume
-	// from its compacted end, never from a global checkpoint that can omit
-	// dropped tables still present in the retained incrementals.
+	// Replay can still list incrementals whose files were removed by
+	// compaction. Start from the compacted prefix even if the index looks
+	// contiguous. A global checkpoint alone can omit retained history.
 	var prefix *checkpoint.CheckpointEntry
-	gap := len(ckps) > 0 && hasCheckpointGap(scanned, ckps[0].GetStart())
-	if gap || (len(ckps) == 0 && (scanned.IsEmpty() || !tryGC)) {
-		compacted := c.checkpointCli.GetCompacted()
-		var end types.TS
-		if compacted != nil {
-			end = compacted.GetEnd()
-		}
-		if end.GT(&scanned) {
+	if compacted := c.checkpointCli.GetCompacted(); compacted != nil {
+		if end := compacted.GetEnd(); end.GT(&scanned) {
 			prefix = compacted
-			ckps = c.checkpointCli.ICKPSeekLT(end, limit)
-			if len(ckps) > 0 && hasCheckpointGap(end, ckps[0].GetStart()) {
-				return nil, false
-			}
+			scanned = end
 			tryGC = false
-		} else if gap && (!scanned.IsEmpty() || c.checkpointCli.MaxGlobalCheckpoint() != nil) {
-			// Before the first global, the initial incremental may start above zero.
+		}
+	}
+	ckps := c.checkpointCli.ICKPSeekLT(scanned, c.config.maxScanCheckpointCount)
+	if len(ckps) > 0 && hasCheckpointGap(scanned, ckps[0].GetStart()) {
+		// Before the first global, the initial incremental may start above zero.
+		if !scanned.IsEmpty() || c.checkpointCli.MaxGlobalCheckpoint() != nil {
 			return nil, false
 		}
 	}
@@ -1989,7 +1987,11 @@ func (c *checkpointCleaner) scanCheckpointsLocked(
 				snapshotFile = ioutil.NewTSRangeFile(name, ioutil.SnapshotExt, start, end)
 			}
 			name = ioutil.EncodeAcctMetadataName(start, end)
-			if tableSize, saveErr = next.SaveTableInfo(ioutil.MakeGCFullName(name), c.fs); saveErr != nil {
+			saveTables := next.SaveTableInfo
+			if c.config.accountPaging {
+				saveTables = next.SavePagedTableInfo
+			}
+			if tableSize, saveErr = saveTables(ioutil.MakeGCFullName(name), c.fs); saveErr != nil {
 				logutil.Error("GC-SAVE-TABLE-META-ERROR",
 					zap.String("task", c.TaskNameLocked()), zap.Error(saveErr))
 				return saveErr
