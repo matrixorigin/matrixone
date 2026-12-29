@@ -359,6 +359,28 @@ func TestDatabaseSnapshotsKeepRoutineCatalogGenerations(t *testing.T) {
 	require.Empty(t, meta.tableIDIndex)
 }
 
+// AccountToTableSnapshots looks up every table.
+func (sm *SnapshotMeta) AccountToTableSnapshots(snapshots *SnapshotInfo, pitr *PitrInfo) (map[uint64][]types.TS, map[uint64]*types.TS) {
+	lookup := sm.TableSnapshots(snapshots, pitr)
+	tableSnapshots, tablePitrs := make(map[uint64][]types.TS), make(map[uint64]*types.TS)
+	add := func(tid uint64) {
+		sp, bound := lookup.Get(tid)
+		if len(sp) > 0 {
+			tableSnapshots[tid] = sp
+		}
+		if bound != nil {
+			tablePitrs[tid] = bound
+		}
+	}
+	for _, tid := range []uint64{catalog.MO_DATABASE_ID, catalog.MO_TABLES_ID, catalog.MO_COLUMNS_ID} {
+		add(tid)
+	}
+	for tid := range sm.tableIDIndex {
+		add(tid)
+	}
+	return tableSnapshots, tablePitrs
+}
+
 // TestAccountToTableSnapshots tests the core logic of snapshot distribution
 func TestAccountToTableSnapshots(t *testing.T) {
 	// Create a mock SnapshotMeta

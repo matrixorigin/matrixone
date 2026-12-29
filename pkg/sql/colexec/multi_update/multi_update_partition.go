@@ -176,7 +176,10 @@ func (op *PartitionMultiUpdate) Prepare(
 	op.raw.getFlushableS3WriterFunc = op.getFlushableS3Writer
 	op.raw.addAffectedRowsFunc = op.doAddAffectedRows
 	op.raw.takeS3AffectedRowsFunc = nil
-	if op.raw.Action == UpdateWriteS3 && hasODKUAffectedRows(op.rawContexts) {
+	// FlushS3Info skips physical block counts for changed-row markers.
+	// Forward a single target's logical count through the same channel as ODKU.
+	if op.raw.Action == UpdateWriteS3 && (hasODKUAffectedRows(op.rawContexts) ||
+		(len(op.targets) == 1 && hasChangedRowsCol(op.rawContexts))) {
 		op.raw.addAffectedRowsFunc = op.doAddS3AffectedRows
 		op.raw.takeS3AffectedRowsFunc = op.takeS3AffectedRows
 		// raw.Prepare creates a writer before the partition wrapper replaces the
