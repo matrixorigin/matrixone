@@ -174,6 +174,8 @@ The TN catalog holds, for every table, its entry, schemas, object lists, table d
 
 Steps 2 and 3 use one snapshot, the *load snapshot*. No state can be missed in between: a table that changed after the checkpoint view was taken had to be opened for the change, and concurrent opens of one table share one load.
 
+A load belongs to the catalog, not to the caller that started it, because others can wait for the same load. A canceled caller stops waiting and gets the cause of its cancellation; the load goes on. When the TN closes, `StopLoading` cancels all loads and waits for them before it stops anything that they use. Callers then get `ErrCatalogClosed`.
+
 The catalog tables themselves are always open, so a load never needs itself.
 
 **Schema versions of a loaded table.** Today an entry has a chain with every schema version since the last restart, and three kinds of readers use it. A loaded entry has one version, the one visible at the load snapshot. The load snapshot is the entry's *floor*. The entry has all versions from the floor on: a later DDL has to open the table, and adds to the chain. An entry never answers for a time before its floor.
