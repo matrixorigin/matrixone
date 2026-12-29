@@ -1810,8 +1810,16 @@ func alterCopyTargetTableName(qry *plan.AlterTable) string {
 func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	cleanup := newAlterCopyAutoIncrementCleanup(c)
 	publicationStarted := false
+	var copiedRows uint64
+	copyCompleted := false
 	defer func() {
 		cleanup.finish(&err)
+		// Publish only the final successful base-table copy, not internal DDL,
+		// hidden-index or allocator writes. In particular, a failed temporary
+		// alias publication or cleanup must not publish an affected-row count.
+		if copyCompleted && err == nil {
+			c.setAffectedRows(copiedRows)
+		}
 		if publicationStarted && (moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) ||
 			moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged)) {
 			// RC statement retry would repeat the copy while retaining the gate.
@@ -2188,26 +2196,30 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		opt.InternalInsertOptions().LockedCopyTarget = newRel.GetTableID(c.proc.Ctx)
 	}
 	insertTmpDataSQL := alterCopySQLAtLineageSnapshot(qry.InsertTmpDataSql, lineagePlan)
-	err = func() error {
-		if !shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
-			return c.runSqlWithOptions(insertTmpDataSQL, opt)
-		}
-
+	copiedRows, err = func() (uint64, error) {
 		// Enable pipeline flush only when PK dedup can be skipped or was proven safe
 		// by the alter-copy precheck.
-		origCtx := c.proc.Ctx
-		restoreCtx := origCtx
-		if restoreCtx == nil {
-			restoreCtx = c.proc.GetTopContext()
+		if shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
+			origCtx := c.proc.Ctx
+			restoreCtx := origCtx
 			if restoreCtx == nil {
-				restoreCtx = context.Background()
+				restoreCtx = c.proc.GetTopContext()
+				if restoreCtx == nil {
+					restoreCtx = context.Background()
+				}
 			}
+			c.proc.Ctx = context.WithValue(restoreCtx, ioutil.PipelineFlushKey, true)
+			defer func() { c.proc.Ctx = restoreCtx }()
 		}
-		c.proc.Ctx = context.WithValue(restoreCtx, ioutil.PipelineFlushKey, true)
-		defer func() {
-			c.proc.Ctx = restoreCtx
-		}()
-		return c.runSqlWithOptions(insertTmpDataSQL, opt)
+		if insertTmpDataSQL == "" {
+			return 0, nil
+		}
+		res, err := c.runSqlWithResultAndOptions(insertTmpDataSQL, NoAccountId, opt)
+		if err != nil {
+			return 0, err
+		}
+		defer res.Close()
+		return res.AffectedRows, nil
 	}()
 	if err != nil {
 		c.proc.Error(c.proc.Ctx, "insert data to copy table for alter table",
@@ -2608,6 +2620,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			return renameTemporaryTableAlias(c, dbName, aliasName, finalAlias, finalTableName)
 		}
 	}
+	copyCompleted = true
 	return nil
 }
 
