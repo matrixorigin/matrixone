@@ -62,80 +62,42 @@ type BackupDeltaLocDataSource struct {
 	needShrink bool
 }
 
-const invalidBackupSpecialColumnPosition = math.MaxUint16
-
-// backupSpecialColumnLayout is the 4.2-local equivalent of the special-column
-// metadata resolver used by newer branches. Keeping it local avoids pulling the
-// later appendable-object format changes into this maintenance backport.
-type backupSpecialColumnLayout struct {
-	PhysicalAddr uint16
-	CommitTS     uint16
-	Abort        uint16
-}
-
-func (layout backupSpecialColumnLayout) resolve(seqnum uint16) (uint16, bool) {
-	switch seqnum {
-	case objectio.SEQNUM_COMMITTS:
-		return layout.CommitTS, layout.CommitTS != invalidBackupSpecialColumnPosition
-	case objectio.SEQNUM_ABORT:
-		return layout.Abort, layout.Abort != invalidBackupSpecialColumnPosition
-	default:
-		return invalidBackupSpecialColumnPosition, false
+// loadVisibleTombstoneBlock is shared by backup and catalog replay. CN
+// deletes are already visible. TN deletes retain per-row MVCC metadata.
+func loadVisibleTombstoneBlock(
+	ctx context.Context, fs fileservice.FileService, loc objectio.Location, ts types.TS, cnCreated bool,
+) (*batch.Batch, uint16, objectio.SpecialColumnLayout, error) {
+	b, key, layout, err := ioutil.LoadOneBlockWithSpecialLayout(ctx, fs, loc, objectio.SchemaData)
+	if err != nil || cnCreated {
+		return b, key, layout, err
 	}
-}
-
-func resolveBackupSpecialColumnLayout(block objectio.BlockObject) backupSpecialColumnLayout {
-	layout := backupSpecialColumnLayout{
-		PhysicalAddr: invalidBackupSpecialColumnPosition,
-		CommitTS:     invalidBackupSpecialColumnPosition,
-		Abort:        invalidBackupSpecialColumnPosition,
-	}
-	metaColumnCount := block.GetMetaColumnCount()
-	if metaColumnCount == 0 {
-		return layout
-	}
-
-	pos := block.GetMaxSeqnum() + 1
-	if pos < metaColumnCount && block.ColumnMeta(pos).DataType() == uint8(types.T_Rowid) {
-		layout.PhysicalAddr = pos
-		pos++
-	}
-	if pos >= metaColumnCount || block.ColumnMeta(pos).DataType() != uint8(types.T_TS) {
-		if legacyCommitTS, ok := ioutil.ResolveLegacyBackupTombstoneCommitTS(block); ok {
-			layout.CommitTS = legacyCommitTS
+	if _, ok := layout.Resolve(objectio.SEQNUM_COMMITTS); !ok {
+		// Affected backups wrote CommitTS as a regular column. Only a
+		// non-CN tombstone may use this exact legacy layout.
+		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+		if err != nil {
+			b.Clean(common.DebugAllocator)
+			return nil, key, layout, err
 		}
-		return layout
+		if pos, ok := ioutil.ResolveLegacyBackupTombstoneCommitTS(meta.MustDataMeta().GetBlockMeta(uint32(loc.ID()))); ok {
+			layout.CommitTS = pos
+		}
 	}
-	layout.CommitTS = pos
-
-	pos++
-	if pos < metaColumnCount && block.ColumnMeta(pos).DataType() == uint8(types.T_Rowid) {
-		layout.PhysicalAddr = pos
-		pos++
-	}
-	if pos < metaColumnCount && block.ColumnMeta(pos).DataType() == uint8(types.T_bool) {
-		layout.Abort = pos
-	}
-	return layout
-}
-
-func loadSpecialColumnLayout(
-	ctx context.Context,
-	fs fileservice.FileService,
-	location objectio.Location,
-) (backupSpecialColumnLayout, error) {
-	objectMeta, err := objectio.FastLoadObjectMeta(ctx, &location, false, fs)
+	rows, err := visibleAppendableRows(ctx, b, layout, &ts)
 	if err != nil {
-		return backupSpecialColumnLayout{}, err
+		b.Clean(common.DebugAllocator)
+		return nil, key, layout, err
 	}
-	blockMeta := objectMeta.MustDataMeta().GetBlockMeta(uint32(location.ID()))
-	return resolveBackupSpecialColumnLayout(blockMeta), nil
+	if len(rows) != b.Vecs[0].Length() {
+		b.Shrink(rows, false)
+	}
+	return b, key, layout, nil
 }
 
 func visibleAppendableRows(
 	ctx context.Context,
 	bat *batch.Batch,
-	layout backupSpecialColumnLayout,
+	layout objectio.SpecialColumnLayout,
 	ts *types.TS,
 ) ([]int64, error) {
 	commitPos, err := validateBackupTombstoneBatch(ctx, bat, layout)
@@ -155,7 +117,7 @@ func visibleAppendableRows(
 		)
 	}
 	var abortVec *vector.Vector
-	if abortPos, ok := layout.resolve(objectio.SEQNUM_ABORT); ok && int(abortPos) < len(bat.Vecs) {
+	if abortPos, ok := layout.Resolve(objectio.SEQNUM_ABORT); ok && int(abortPos) < len(bat.Vecs) {
 		abortVec = bat.Vecs[abortPos]
 	}
 	rowCount := bat.Vecs[objectio.TombstoneAttr_Rowid_Idx].Length()
@@ -184,7 +146,7 @@ func visibleAppendableRows(
 func validateBackupTombstoneBatch(
 	ctx context.Context,
 	bat *batch.Batch,
-	layout backupSpecialColumnLayout,
+	layout objectio.SpecialColumnLayout,
 ) (uint16, error) {
 	if bat == nil || len(bat.Vecs) < len(objectio.TombstoneSeqnums_DN_Created) {
 		return 0, moerr.NewInternalError(ctx, "appendable tombstone has too few columns")
@@ -213,7 +175,7 @@ func validateBackupTombstoneBatch(
 		}
 	}
 
-	commitPos, ok := layout.resolve(objectio.SEQNUM_COMMITTS)
+	commitPos, ok := layout.Resolve(objectio.SEQNUM_COMMITTS)
 	if !ok || int(commitPos) >= len(bat.Vecs) || int(commitPos) < len(objectio.TombstoneSeqnums_CN_Created) {
 		return 0, moerr.NewInternalError(ctx, "appendable tombstone has no commit timestamp")
 	}
@@ -222,12 +184,12 @@ func validateBackupTombstoneBatch(
 		return 0, moerr.NewInternalError(ctx, "appendable tombstone has invalid commit timestamp column")
 	}
 
-	if physicalPos := layout.PhysicalAddr; physicalPos != invalidBackupSpecialColumnPosition {
+	if physicalPos := layout.PhysicalAddr; physicalPos != objectio.InvalidSpecialColumnPosition {
 		if int(physicalPos) >= len(bat.Vecs) || bat.Vecs[physicalPos].GetType().Oid != types.T_Rowid {
 			return 0, moerr.NewInternalError(ctx, "appendable tombstone has invalid physical rowid column")
 		}
 	}
-	if abortPos, ok := layout.resolve(objectio.SEQNUM_ABORT); ok {
+	if abortPos, ok := layout.Resolve(objectio.SEQNUM_ABORT); ok {
 		if int(abortPos) >= len(bat.Vecs) {
 			return 0, moerr.NewInternalError(ctx, "appendable tombstone has invalid abort column")
 		}
@@ -401,24 +363,9 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 				for id := uint32(0); id < tombstone.BlkCnt(); id++ {
 					location := tombstone.ObjectLocation()
 					location.SetID(uint16(id))
-					bat, _, err := ioutil.LoadOneBlock(ctx, d.fs, location, objectio.SchemaData)
+					bat, _, _, err := loadVisibleTombstoneBlock(ctx, d.fs, location, d.ts, tombstone.GetCNCreated())
 					if err != nil {
 						return false, err
-					}
-					if !tombstone.GetCNCreated() {
-						layout, err := loadSpecialColumnLayout(ctx, d.fs, location)
-						if err != nil {
-							bat.Clean(common.DebugAllocator)
-							return false, err
-						}
-						visibleRows, err := visibleAppendableRows(ctx, bat, layout, &d.ts)
-						if err != nil {
-							bat.Clean(common.DebugAllocator)
-							return false, err
-						}
-						if len(visibleRows) != bat.Vecs[0].Length() {
-							bat.Shrink(visibleRows, false)
-						}
 					}
 					if id == 0 {
 						d.ds[name.String()] = &objData{
@@ -510,27 +457,9 @@ func trimTombstoneData(
 			panic("Invalid data type")
 		}
 		location := (*objectsData)[name].stats.ObjectLocation()
-		var bat *batch.Batch
-		var err error
-		var sortKey uint16
-		// As long as there is an aBlk to be deleted, isCkpChange must be set to true.
-		location.SetID(uint16(0))
-		bat, sortKey, err = ioutil.LoadOneBlock(ctx, fs, location, objectio.SchemaData)
+		bat, sortKey, layout, err := loadVisibleTombstoneBlock(ctx, fs, location, ts, false)
 		if err != nil {
 			return err
-		}
-		layout, err := loadSpecialColumnLayout(ctx, fs, location)
-		if err != nil {
-			bat.Clean(common.DebugAllocator)
-			return err
-		}
-		visibleRows, err := visibleAppendableRows(ctx, bat, layout, &ts)
-		if err != nil {
-			bat.Clean(common.DebugAllocator)
-			return err
-		}
-		if len(visibleRows) != bat.Vecs[0].Length() {
-			bat.Shrink(visibleRows, false)
 		}
 		canonical, err := canonicalizeBackupTombstone(ctx, bat, layout)
 		if err != nil {
@@ -553,7 +482,7 @@ func trimTombstoneData(
 func canonicalizeBackupTombstone(
 	ctx context.Context,
 	data *batch.Batch,
-	layout backupSpecialColumnLayout,
+	layout objectio.SpecialColumnLayout,
 ) (*batch.Batch, error) {
 	commitPos, err := validateBackupTombstoneBatch(ctx, data, layout)
 	if err != nil {

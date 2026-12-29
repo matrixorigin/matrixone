@@ -39,7 +39,7 @@ import (
 func TestCanonicalizeBackupTombstone(t *testing.T) {
 	for _, test := range []struct {
 		name       string
-		layout     backupSpecialColumnLayout
+		layout     objectio.SpecialColumnLayout
 		pkType     types.T
 		newBatch   func() *batch.Batch
 		resultRows int
@@ -47,7 +47,7 @@ func TestCanonicalizeBackupTombstone(t *testing.T) {
 	}{
 		{
 			name:       "commit timestamp only",
-			layout:     newBackupTombstoneLayout(2, invalidBackupSpecialColumnPosition, invalidBackupSpecialColumnPosition),
+			layout:     newBackupTombstoneLayout(2, objectio.InvalidSpecialColumnPosition, objectio.InvalidSpecialColumnPosition),
 			pkType:     types.T_int64,
 			resultRows: 2,
 			cutoff:     types.BuildTS(15, 0),
@@ -57,7 +57,7 @@ func TestCanonicalizeBackupTombstone(t *testing.T) {
 		},
 		{
 			name:       "commit timestamp and abort with timestamp pk",
-			layout:     newBackupTombstoneLayout(2, invalidBackupSpecialColumnPosition, 3),
+			layout:     newBackupTombstoneLayout(2, objectio.InvalidSpecialColumnPosition, 3),
 			pkType:     types.T_TS,
 			resultRows: 1,
 			cutoff:     types.BuildTS(15, 0),
@@ -87,7 +87,7 @@ func TestCanonicalizeBackupTombstone(t *testing.T) {
 		},
 		{
 			name:       "all rows filtered",
-			layout:     newBackupTombstoneLayout(2, invalidBackupSpecialColumnPosition, 3),
+			layout:     newBackupTombstoneLayout(2, objectio.InvalidSpecialColumnPosition, 3),
 			pkType:     types.T_int64,
 			resultRows: 0,
 			cutoff:     types.BuildTS(5, 0),
@@ -134,8 +134,8 @@ func TestBackupTombstoneWriterBroadcastsConstantCommitTS(t *testing.T) {
 
 	layout := newBackupTombstoneLayout(
 		2,
-		invalidBackupSpecialColumnPosition,
-		invalidBackupSpecialColumnPosition,
+		objectio.InvalidSpecialColumnPosition,
+		objectio.InvalidSpecialColumnPosition,
 	)
 	visibleRows, err := visibleAppendableRows(
 		context.Background(), input, layout, ptrTo(types.BuildTS(15, 0)),
@@ -192,41 +192,41 @@ func TestBackupTombstoneWriterBroadcastsConstantCommitTS(t *testing.T) {
 func TestBackupTombstoneValidationRejectsMalformedColumns(t *testing.T) {
 	tests := []struct {
 		name   string
-		layout backupSpecialColumnLayout
+		layout objectio.SpecialColumnLayout
 		mutate func(*batch.Batch)
 	}{
 		{
 			name:   "missing commit timestamp metadata",
-			layout: newBackupTombstoneLayout(invalidBackupSpecialColumnPosition, invalidBackupSpecialColumnPosition, invalidBackupSpecialColumnPosition),
+			layout: newBackupTombstoneLayout(objectio.InvalidSpecialColumnPosition, objectio.InvalidSpecialColumnPosition, objectio.InvalidSpecialColumnPosition),
 		},
 		{
 			name:   "short commit timestamp vector",
-			layout: newBackupTombstoneLayout(2, invalidBackupSpecialColumnPosition, 3),
+			layout: newBackupTombstoneLayout(2, objectio.InvalidSpecialColumnPosition, 3),
 			mutate: func(bat *batch.Batch) {
 				bat.Vecs[2].SetLength(2)
 			},
 		},
 		{
 			name:   "wrong commit timestamp type",
-			layout: newBackupTombstoneLayout(3, invalidBackupSpecialColumnPosition, 2),
+			layout: newBackupTombstoneLayout(3, objectio.InvalidSpecialColumnPosition, 2),
 		},
 		{
 			name:   "short abort vector",
-			layout: newBackupTombstoneLayout(2, invalidBackupSpecialColumnPosition, 3),
+			layout: newBackupTombstoneLayout(2, objectio.InvalidSpecialColumnPosition, 3),
 			mutate: func(bat *batch.Batch) {
 				bat.Vecs[3].SetLength(2)
 			},
 		},
 		{
 			name:   "null commit timestamp",
-			layout: newBackupTombstoneLayout(2, invalidBackupSpecialColumnPosition, 3),
+			layout: newBackupTombstoneLayout(2, objectio.InvalidSpecialColumnPosition, 3),
 			mutate: func(bat *batch.Batch) {
 				nulls.Add(bat.Vecs[2].GetNulls(), 1)
 			},
 		},
 		{
 			name:   "null abort flag",
-			layout: newBackupTombstoneLayout(2, invalidBackupSpecialColumnPosition, 3),
+			layout: newBackupTombstoneLayout(2, objectio.InvalidSpecialColumnPosition, 3),
 			mutate: func(bat *batch.Batch) {
 				nulls.Add(bat.Vecs[3].GetNulls(), 1)
 			},
@@ -285,9 +285,9 @@ func TestBackupTombstoneWriterPreservesHiddenCommitTS(t *testing.T) {
 	blockMeta := meta.MustDataMeta().GetBlockMeta(uint32(location.ID()))
 	require.Equal(t, uint16(1), blockMeta.GetMaxSeqnum())
 	require.Equal(t, uint16(3), blockMeta.GetMetaColumnCount())
-	writtenLayout := resolveBackupSpecialColumnLayout(blockMeta)
+	writtenLayout := objectio.ResolveSpecialColumnLayout(blockMeta)
 	require.Equal(t, uint16(2), writtenLayout.CommitTS)
-	require.Equal(t, uint16(invalidBackupSpecialColumnPosition), writtenLayout.Abort)
+	require.Equal(t, uint16(objectio.InvalidSpecialColumnPosition), writtenLayout.Abort)
 	stats := writer.GetObjectStats()
 	require.False(t, stats.GetAppendable())
 	require.False(t, stats.GetCNCreated())
@@ -487,10 +487,10 @@ func TestRewriteCheckpointCanonicalizesBackupTombstone(t *testing.T) {
 	rewrittenBlockMeta := rewrittenMeta.MustDataMeta().GetBlockMeta(uint32(rewrittenObjectLocation.ID()))
 	require.Equal(t, uint16(1), rewrittenBlockMeta.GetMaxSeqnum())
 	require.Equal(t, uint16(3), rewrittenBlockMeta.GetMetaColumnCount())
-	rewrittenLayout := resolveBackupSpecialColumnLayout(rewrittenBlockMeta)
+	rewrittenLayout := objectio.ResolveSpecialColumnLayout(rewrittenBlockMeta)
 	require.Equal(t, uint16(2), rewrittenLayout.CommitTS)
-	require.Equal(t, uint16(invalidBackupSpecialColumnPosition), rewrittenLayout.PhysicalAddr)
-	require.Equal(t, uint16(invalidBackupSpecialColumnPosition), rewrittenLayout.Abort)
+	require.Equal(t, uint16(objectio.InvalidSpecialColumnPosition), rewrittenLayout.PhysicalAddr)
+	require.Equal(t, uint16(objectio.InvalidSpecialColumnPosition), rewrittenLayout.Abort)
 
 	var targetBlock types.Blockid
 	for row, expected := range []bool{true, true, false} {
@@ -555,8 +555,8 @@ func newBackupTombstoneTestBatch(t *testing.T, pkType types.T, trailingTypes []t
 	return bat
 }
 
-func newBackupTombstoneLayout(commit, physical, abort uint16) backupSpecialColumnLayout {
-	return backupSpecialColumnLayout{
+func newBackupTombstoneLayout(commit, physical, abort uint16) objectio.SpecialColumnLayout {
+	return objectio.SpecialColumnLayout{
 		PhysicalAddr: physical,
 		CommitTS:     commit,
 		Abort:        abort,
