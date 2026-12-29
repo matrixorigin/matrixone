@@ -3016,15 +3016,7 @@ func TestJsonValueIgnoreAllRows(t *testing.T) {
 }
 
 func TestJsonValid(t *testing.T) {
-	testCases := initJsonValidTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc,
-			tc.inputs, tc.expect, JsonValid)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	runFunctionCases(t, JsonValid, initJsonValidTestCase())
 }
 
 func TestJsonFunctionsRespectSelectList(t *testing.T) {

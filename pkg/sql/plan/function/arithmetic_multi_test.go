@@ -104,7 +104,7 @@ func Test_MultiFn_Numeric(t *testing.T) {
 			[]float64{2.0, 3.0, 1.41421356237},
 			[]float64{6.28318530718, 8.15484548538, 2.0}),
 	}
-	runArithmeticCases(t, multiFn, cases)
+	runFunctionCases(t, multiFn, cases)
 }
 
 // Test_MultiFn_Decimal64 tests decimal64 multiplication

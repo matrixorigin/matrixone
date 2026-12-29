@@ -18,7 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/testutil"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,15 +81,7 @@ func dateFormatCases(t testing.TB) []tcTemp {
 }
 
 func TestDateFormat(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-	for _, tc := range dateFormatCases(t) {
-		t.Run(tc.info, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, DateFormat)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
-		})
-	}
+	runFunctionCases(t, DateFormat, dateFormatCases(t))
 }
 
 func BenchmarkDateFormat(b *testing.B) {

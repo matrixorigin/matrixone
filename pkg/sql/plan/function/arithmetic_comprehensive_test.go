@@ -36,19 +36,6 @@ func arithmeticCase[T types.Ints | types.UInts | types.Floats](name string, oid 
 	}
 }
 
-func runArithmeticCases(t *testing.T, fn fEvalFn, cases []tcTemp) {
-	t.Helper()
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-	for _, tc := range cases {
-		t.Run(tc.info, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, fn)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
-		})
-	}
-}
-
 // Test_PlusFn_DecimalZero tests decimal addition with zero values
 // This test catches the bug where decimal + 0.00 incorrectly returns NULL
 func Test_PlusFn_DecimalZero(t *testing.T) {

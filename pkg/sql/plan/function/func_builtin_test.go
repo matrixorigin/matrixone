@@ -1564,65 +1564,46 @@ func initSerialExtractTestCase() []tcTemp {
 			info: "test serial_extract( serial(10,'adam'), 0 as Int8)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{convertByteSliceToString(ps.Bytes())},
-					[]bool{false}),
+					[]string{convertByteSliceToString(ps.Bytes())}, nil),
 				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{false}),
+					[]int64{0}, nil),
 				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{0},
-					[]bool{false}),
+					[]int8{0}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{10},
-				[]bool{false}),
+				[]int8{10}, nil),
 		},
 		{
 			info: "test serial_extract( serial(10,'adam'), 1 as varchar)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{convertByteSliceToString(ps.Bytes())},
-					[]bool{false}),
+					[]string{convertByteSliceToString(ps.Bytes())}, nil),
 				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1},
-					[]bool{false}),
+					[]int64{1}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""},
-					[]bool{false}),
+					[]string{""}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"adam"},
-				[]bool{false}),
+				[]string{"adam"}, nil),
 		},
 		{
 			info: "test serial_extract( serial(10,'adam'), 2 as varchar)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{convertByteSliceToString(ps.Bytes())},
-					[]bool{false}),
+					[]string{convertByteSliceToString(ps.Bytes())}, nil),
 				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{2},
-					[]bool{false}),
+					[]int64{2}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{""},
-					[]bool{false}),
+					[]string{""}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), true,
-				[]string{"adam"},
-				[]bool{false}),
+				[]string{"adam"}, nil),
 		},
 	}
 }
 
 func TestSerialExtract(t *testing.T) {
-	testCases := initSerialExtractTestCase()
-
-	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSerialExtract)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
-	}
+	runFunctionCases(t, builtInSerialExtract, initSerialExtractTestCase())
 }
 
 func TestSerialExtractBinaryReturnType(t *testing.T) {

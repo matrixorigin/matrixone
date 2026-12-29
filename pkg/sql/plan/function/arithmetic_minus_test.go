@@ -98,7 +98,7 @@ func Test_MinusFn_Numeric(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{5.25, 0.0, 0.0}, []bool{false, true, true}),
 		},
 	}
-	runArithmeticCases(t, minusFn, cases)
+	runFunctionCases(t, minusFn, cases)
 }
 
 // Test_MinusFn_Decimal64 tests decimal64 subtraction

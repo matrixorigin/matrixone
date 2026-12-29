@@ -101,7 +101,7 @@ func Test_PlusFn_Numeric(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_float64.ToType(), false, []float64{15.75, 0.0, 0.0}, []bool{false, true, true}),
 		},
 	}
-	runArithmeticCases(t, plusFn, cases)
+	runFunctionCases(t, plusFn, cases)
 }
 
 // Test_PlusFn_Decimal64 tests decimal64 addition

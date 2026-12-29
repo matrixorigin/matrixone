@@ -1121,15 +1121,7 @@ func initCastTestCase(t testing.TB) []tcTemp {
 }
 
 func TestCast(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-	for _, tc := range initCastTestCase(t) {
-		t.Run(tc.info, func(t *testing.T) {
-			fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
-		})
-	}
+	runFunctionCases(t, NewCast, initCastTestCase(t))
 }
 
 func BenchmarkCast(b *testing.B) {
