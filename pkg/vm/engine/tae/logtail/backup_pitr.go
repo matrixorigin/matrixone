@@ -215,7 +215,7 @@ func (p *BackupPITR) resolve(ctx context.Context, fs fileservice.FileService) er
 
 // AddFiles streams the missing checkpoint prefix and any roots containing
 // retired objects. Unrelated tables never enter the per-backup object map.
-func (p *BackupPITR) AddFiles(ctx context.Context, sid string, fs fileservice.FileService, files map[string]*objectio.BackupObject) error {
+func (p *BackupPITR) AddFiles(ctx context.Context, sid string, fs fileservice.FileService, files BackupFiles) error {
 	if err := p.resolve(ctx, fs); err != nil {
 		return err
 	}
@@ -247,12 +247,7 @@ func (p *BackupPITR) AddFiles(ctx context.Context, sid string, fs fileservice.Fi
 	}
 	for _, loc := range extra {
 		if loc != nil {
-			name := loc.Name().String()
-			if file := files[name]; file != nil {
-				file.NeedCopy = true
-			} else {
-				files[name] = &objectio.BackupObject{Location: loc, NeedCopy: true}
-			}
+			files.Require(loc)
 		}
 	}
 	return nil

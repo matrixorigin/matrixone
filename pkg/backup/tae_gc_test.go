@@ -18,7 +18,6 @@ import (
 	"context"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"path"
@@ -216,29 +215,11 @@ func TestBackupRetainsCompactedCatalogForRebuild(t *testing.T) {
 	data := logtail.NewCheckpointDataWithSinker(sinker, mp)
 	index, _, err := data.Sync(ctx, fs)
 	require.NoError(t, err)
-	writeMeta := func(name string, start, end types.TS, kind checkpoint.EntryType) {
-		t.Helper()
-		meta := containers.NewBatch()
-		defer meta.Close()
-		values := []any{
-			start, end, []byte(index), kind == checkpoint.ET_Incremental, uint32(logtail.CheckpointCurrentVersion),
-			[]byte(index), uint64(0), uint64(0), int8(kind), []byte(nil),
-		}
-		for col, v := range values {
-			vec := containers.MakeVector(checkpoint.CheckpointSchema.Types()[col], mp)
-			meta.AddVector(checkpoint.CheckpointSchema.Attrs()[col], vec)
-			vec.Append(v, false)
-		}
-		writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, name, fs)
-		require.NoError(t, err)
-		_, err = writer.Write(containers.ToCNBatch(meta))
-		require.NoError(t, err)
-		_, err = writer.WriteEnd(ctx)
-		require.NoError(t, err)
-	}
-	writeMeta(name, types.TS{}, end, checkpoint.ET_Compacted)
+	writeBackupCheckpointMetadata(t, fs, types.TS{}, end, index, checkpoint.ET_Compacted)
 	files := make(map[string]*objectio.BackupObject)
-	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, "", fs, fs, []*taeFile{{path: name}}, nil, files))
+	checkpoints, err := readBackupCheckpoints(ctx, "", fs, []ioutil.TSRangeFile{ioutil.DecodeCKPMetaName(path.Base(name))}, end, nil)
+	require.NoError(t, err)
+	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, "", fs, fs, checkpoints, nil, files))
 	for _, key := range []string{index.Name().String(), appendable, retired, liveMask} {
 		require.Contains(t, files, key)
 		require.True(t, files[key].NeedCopy)
@@ -250,10 +231,12 @@ func TestBackupRetainsCompactedCatalogForRebuild(t *testing.T) {
 	globalEnd := types.BuildTS(10, 0)
 	global := path.Clean(ioutil.EncodeCKPMetadataFullName(types.TS{}, globalEnd))
 	inc := path.Clean(ioutil.EncodeCKPMetadataFullName(globalEnd, end))
-	writeMeta(global, types.TS{}, globalEnd, checkpoint.ET_Global)
-	writeMeta(inc, globalEnd, end, checkpoint.ET_Incremental)
+	writeBackupCheckpointMetadata(t, fs, types.TS{}, globalEnd, index, checkpoint.ET_Global)
+	writeBackupCheckpointMetadata(t, fs, globalEnd, end, index, checkpoint.ET_Incremental)
 	files = make(map[string]*objectio.BackupObject)
-	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, "", fs, fs, []*taeFile{{path: inc}, {path: global}}, nil, files))
+	checkpoints, err = readBackupCheckpoints(ctx, "", fs, []ioutil.TSRangeFile{ioutil.DecodeCKPMetaName(path.Base(global)), ioutil.DecodeCKPMetaName(path.Base(inc))}, end, nil)
+	require.NoError(t, err)
+	require.NoError(t, (backupCatalog{}).addReplayFiles(ctx, "", fs, fs, checkpoints, nil, files))
 	require.Contains(t, files, appendable)
 	require.NotContains(t, files, retired)
 	require.NotContains(t, files, liveMask)

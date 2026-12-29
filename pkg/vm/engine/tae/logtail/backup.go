@@ -592,6 +592,19 @@ func formatData(data *batch.Batch) *batch.Batch {
 	return data
 }
 
+// BackupFiles is keyed by physical name. Replaying PITR or GC can require
+// a file even if snapshot selection alone would have skipped its copy.
+type BackupFiles map[string]*objectio.BackupObject
+
+func (files BackupFiles) Require(loc objectio.Location) {
+	name := loc.Name().String()
+	if file := files[name]; file != nil {
+		file.NeedCopy = true
+		return
+	}
+	files[name] = &objectio.BackupObject{Location: loc, NeedCopy: true}
+}
+
 type GCReplayMode uint8
 
 const (

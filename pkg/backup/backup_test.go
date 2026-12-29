@@ -337,7 +337,7 @@ func TestExecBackupKeepsObjectDeletedAfterRestoreTimestamp(t *testing.T) {
 	// DropTS is after the restore timestamp. ReWriteCheckpointAndBlockFromKey
 	// clears this DeleteTS and retains the non-appendable object, so its physical
 	// file must be present in the backup.
-	files := selectBackupObjects(objects, checkpointStart, nil, nil, nil)
+	files := selectBackupObjects(objects, checkpointStart, nil)
 	require.Contains(t, files, objectName.String())
 	_, err = (backupFileCopier{}).parallelCopyData(ctx, src, dst, files, 1, nil)
 	require.NoError(t, err)
@@ -494,7 +494,7 @@ func TestSelectBackupObjectsFromIncrementalCheckpointOmitsHistoricalObject(t *te
 			retention, err := loadBackupObjectRetention(ctx, "backup-test", src, restoreTS, nil)
 			require.NoError(t, err)
 			require.Equal(t, restoreTS, retention.end)
-			files := selectBackupObjects(objects, restoreTS, nil, nil, retention)
+			files := selectBackupObjects(objects, restoreTS, retention)
 			require.Contains(t, files, checkpointLocation.Name().String())
 			_, err = (backupFileCopier{}).parallelCopyData(ctx, src, dst, files, 1, nil)
 			require.NoError(t, err)
@@ -549,10 +549,11 @@ func writeBackupCheckpointMetadata(t *testing.T, fs fileservice.FileService, sta
 	require.NoError(t, vector.AppendFixed(meta.Vecs[checkpoint.CheckpointAttr_TypeIdx], int8(kind), false, common.CheckpointAllocator))
 	require.NoError(t, vector.AppendBytes(meta.Vecs[checkpoint.CheckpointAttr_TableIDLocationIdx], nil, false, common.CheckpointAllocator))
 	meta.SetRowCount(1)
-	metaWriter, err := objectio.NewObjectWriterSpecial(
-		objectio.WriterCheckpoint,
-		ioutil.EncodeCKPMetadataFullName(start, end), fs,
-	)
+	name := ioutil.EncodeCKPMetadataFullName(start, end)
+	if kind == checkpoint.ET_Compacted {
+		name = ioutil.EncodeCompactCKPMetadataFullName(start, end)
+	}
+	metaWriter, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, path.Clean(name), fs)
 	require.NoError(t, err)
 	_, err = metaWriter.Write(meta)
 	require.NoError(t, err)
@@ -791,8 +792,6 @@ func TestSelectBackupObjectsOnlySkipsObjectsDeletedBeforeRestoreTimestamp(t *tes
 	files := selectBackupObjects(
 		[]*objectio.BackupObject{before, at, after},
 		types.BuildTS(15, 0),
-		nil,
-		nil,
 		&backupObjectRetention{start: types.BuildTS(1, 0), end: types.BuildTS(15, 0)},
 	)
 	require.NotContains(t, files, before.Location.Name().String())
@@ -912,8 +911,9 @@ func TestSelectBackupObjectsOwnerLifecycle(t *testing.T) {
 				globalIndex = NewGlobalFileIndex()
 				globalIndex.Add(name)
 			}
-			files := selectBackupObjects(objects, test.restoreTS, dstHave, globalIndex,
+			files := selectBackupObjects(objects, test.restoreTS,
 				&backupObjectRetention{start: types.BuildTS(1, 0), end: restore})
+			markReusableBackupFiles(files, dstHave, globalIndex)
 			if !test.wantFile {
 				require.NotContains(t, files, name)
 				return
@@ -935,7 +935,7 @@ func TestSelectBackupObjectsOwnerLifecycle(t *testing.T) {
 			{Location: location(oldName), TableID: 1, ObjectType: dataType, CrateTS: create, DropTS: drop, NeedCopy: true},
 			{Location: location(liveName), TableID: 1, ObjectType: dataType, CrateTS: create, NeedCopy: true},
 		}
-		files := selectBackupObjects(objects, restore, nil, nil,
+		files := selectBackupObjects(objects, restore,
 			&backupObjectRetention{start: types.BuildTS(1, 0), end: restore})
 		require.NotContains(t, files, oldName.String())
 		require.Contains(t, files, liveName.String())
@@ -955,8 +955,8 @@ func TestSelectBackupObjectsOwnerLifecycle(t *testing.T) {
 			end:      restore,
 			retained: map[objectio.ObjectNameShort]struct{}{*name.Short(): {}},
 		}
-		require.Contains(t, selectBackupObjects(objects, restore, nil, nil, nil), name.String())
-		files := selectBackupObjects(objects, restore, nil, nil, retention)
+		require.Contains(t, selectBackupObjects(objects, restore, nil), name.String())
+		files := selectBackupObjects(objects, restore, retention)
 		require.Contains(t, files, name.String())
 		require.True(t, files[name.String()].NeedCopy)
 		src := newBackupMemoryFS(t, "retained-missing-src")
