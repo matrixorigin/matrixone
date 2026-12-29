@@ -1732,23 +1732,24 @@ func (c *checkpointCleaner) DoCheck(ctx context.Context) error {
 		return err
 	}
 
-	tList, pList := c.mutation.snapshotMeta.AccountToTableSnapshots(snapshots, pitr)
+	tableSnapshots := c.mutation.snapshotMeta.TableSnapshots(snapshots, pitr)
 	for name, tables := range ickpObjects {
 		for _, entry := range tables {
 			if cptCkpObjects[name] != nil {
 				continue
 			}
+			sp, bound := tableSnapshots.Get(entry.table)
 			if logtail.ObjectIsSnapshotRefers(
-				entry.stats, pList[entry.table], &entry.createTS, &entry.dropTS, tList[entry.table],
+				entry.stats, bound, &entry.createTS, &entry.dropTS, sp,
 			) {
-				if entry.dropTS.IsEmpty() || entry.dropTS.LT(&cptEnd) || (pList[entry.table] != nil && entry.dropTS.GT(pList[entry.table])) {
+				if entry.dropTS.IsEmpty() || entry.dropTS.LT(&cptEnd) || (bound != nil && entry.dropTS.GT(bound)) {
 					continue
 				}
 				logutil.Error(
 					"GC-SNAPSHOT-REFERS-ERROR",
 					zap.String("task", c.TaskNameLocked()),
 					zap.String("name", entry.stats.ObjectName().String()),
-					zap.String("pitr", pList[entry.table].ToString()),
+					zap.String("pitr", bound.ToString()),
 					zap.String("create-ts", entry.createTS.ToString()),
 					zap.String("drop-ts", entry.dropTS.ToString()),
 				)

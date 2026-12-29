@@ -521,6 +521,10 @@ func (s *triggerJobCheckpointScheduler) ICKPRange(*types.TS, *types.TS, int) []*
 func (s *triggerJobCheckpointScheduler) GetCompacted() *CheckpointEntry {
 	return nil
 }
+func (s *triggerJobCheckpointScheduler) FinishedCheckpoints() []logtail.CheckpointLocation {
+	return nil
+}
+
 func (s *triggerJobCheckpointScheduler) GetAllCheckpoints() []*CheckpointEntry {
 	return nil
 }
