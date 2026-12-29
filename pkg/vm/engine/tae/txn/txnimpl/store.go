@@ -283,6 +283,27 @@ func (store *txnStore) pinTable(db *catalog.DBEntry, id uint64) (*catalog.TableE
 }
 
 // ReleaseTables ends the pins of the transaction.
+// openTable loads a table that is not in the catalog, and pins it for this
+// transaction. Requests open their tables before, so this is for other work.
+func (store *txnStore) openTable(db *catalog.DBEntry, id uint64, name string) (table *catalog.TableEntry, err error) {
+	if store.isOffline || !store.catalog.HasUnloadedTables() {
+		return nil, moerr.GetOkExpectedEOB()
+	}
+	ctx, start := store.ctx, store.txn.GetStartTS()
+	if name != "" {
+		table, err = store.catalog.OpenTableByName(ctx, db, store.txn.GetTenantID(), name, start)
+	} else {
+		table, err = store.catalog.OpenTable(ctx, db, db.GetTenantID(), "", id, start)
+	}
+	if err != nil {
+		return nil, err
+	}
+	store.mu.Lock()
+	store.pinned = append(store.pinned, table)
+	store.mu.Unlock()
+	return table, nil
+}
+
 func (store *txnStore) ReleaseTables() {
 	store.mu.Lock()
 	pinned := store.pinned
