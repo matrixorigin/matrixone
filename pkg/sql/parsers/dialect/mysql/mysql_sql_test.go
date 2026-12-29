@@ -2675,6 +2675,30 @@ func TestRestoreSnapshotFromSyntaxHint(t *testing.T) {
 	require.NotContains(t, err.Error(), hint)
 }
 
+func TestJoinGroupingRoundTrip(t *testing.T) {
+	for _, from := range []string{
+		"a natural join (b natural right join c)",
+		"a natural join b natural right join c",
+		"a left join (b join c on b.k = c.k) on a.k = b.k",
+		"a join (b join c using (k)) using (id)",
+		"a natural join (b natural left join (c natural join d))",
+		"a cross join (select k from b) as d",
+		"a join (b) on a.k = b.k",
+	} {
+		t.Run(from, func(t *testing.T) {
+			stmt := mustParseStatement(t, t.Context(), "select * from "+from)
+			defer stmt.Free()
+			formatted := tree.String(stmt, dialect.MYSQL)
+			parsed := mustParseStatement(t, t.Context(), formatted)
+			defer parsed.Free()
+
+			want := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables
+			got := parsed.(*tree.Select).Select.(*tree.SelectClause).From.Tables
+			require.Equal(t, want, got, formatted)
+		})
+	}
+}
+
 func TestValid(t *testing.T) {
 	for _, tc := range []sqlFormatCase{
 		roundTripSQL("select period from t1"),

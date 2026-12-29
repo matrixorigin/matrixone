@@ -392,7 +392,7 @@ func (db *txnDB) getOrSetTable(id uint64) (table *txnTable, err error) {
 		return
 	}
 	var entry *catalog.TableEntry
-	if entry, err = db.entry.GetTableEntryByID(id); err != nil {
+	if entry, err = db.store.pinTable(db.entry, id); err != nil {
 		return
 	}
 	db.mu.Lock()

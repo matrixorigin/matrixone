@@ -194,6 +194,50 @@ func (l *LocalETLFS) readEntries(ctx context.Context, vector *IOVector) error {
 		return err
 	}
 
+	// A synchronous range owns its descriptor only until it has consumed
+	// the data. Returned streams have a separate caller-owned lifetime.
+	readSync := func(entry *IOEntry) error {
+		f, err := open()
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if entry.Offset > 0 {
+			if err := seek(f, entry.Offset); err != nil {
+				return err
+			}
+		}
+		r := wait.wrapReader(f)
+		if entry.Size > 0 {
+			r = io.LimitReader(r, int64(entry.Size))
+		}
+
+		if entry.WriterForRead != nil {
+			return entry.readToWriter(ctx, r, DefaultCacheDataAllocator(), path.File)
+		}
+		if entry.Size < 0 {
+			data, err := io.ReadAll(r)
+			if err != nil {
+				return err
+			}
+			entry.Data = data
+			entry.resolveReadToEnd(len(data))
+
+		} else {
+			if int64(len(entry.Data)) < entry.Size {
+				entry.Data = make([]byte, entry.Size)
+			}
+			n, err := io.ReadFull(r, entry.Data)
+			if err != nil {
+				return err
+			}
+			if int64(n) != entry.Size {
+				return moerr.NewUnexpectedEOFNoCtx(path.File)
+			}
+		}
+		return entry.setCachedData(ctx, DefaultCacheDataAllocator())
+	}
+
 	for i, entry := range vector.Entries {
 		if entry.Size == 0 {
 			return moerr.NewEmptyRangeNoCtx(path.File)
@@ -203,95 +247,34 @@ func (l *LocalETLFS) readEntries(ctx context.Context, vector *IOVector) error {
 			continue
 		}
 
-		if entry.WriterForRead != nil {
-			f, err := open()
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			if entry.Offset > 0 {
-				if err := seek(f, entry.Offset); err != nil {
-					return err
-				}
-			}
-			r := wait.wrapReader(f)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
-			}
-
-			if err := entry.readToWriter(ctx, r, DefaultCacheDataAllocator(), path.File); err != nil {
+		if entry.WriterForRead != nil || entry.ReadCloserForRead == nil {
+			if err := readSync(&entry); err != nil {
 				return err
 			}
 			vector.Entries[i] = entry
-
-		} else if entry.ReadCloserForRead != nil {
-			f, err := open()
-			if err != nil {
-				return err
-			}
-			if entry.Offset > 0 {
-				offset := entry.Offset
-				if entry.readAtMost {
-					if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() {
-						offset = min(offset, info.Size())
-					}
-				}
-				if err := seek(f, offset); err != nil {
-					_ = f.Close()
-					return err
-				}
-			}
-			r := wait.wrapReader(f)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
-			}
-			vector.Entries[i].setReadCloser(ctx, &readCloser{r: r, closeFunc: f.Close}, DefaultCacheDataAllocator())
-
-		} else {
-			f, err := open()
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-
-			if entry.Offset > 0 {
-				err = seek(f, entry.Offset)
-				if err != nil {
-					return err
-				}
-			}
-			r := wait.wrapReader(f)
-			if entry.Size > 0 {
-				r = io.LimitReader(r, int64(entry.Size))
-			}
-
-			if entry.Size < 0 {
-				data, err := io.ReadAll(r)
-				if err != nil {
-					return err
-				}
-				entry.Data = data
-				entry.resolveReadToEnd(len(data))
-
-			} else {
-				if int64(len(entry.Data)) < entry.Size {
-					entry.Data = make([]byte, entry.Size)
-				}
-				n, err := io.ReadFull(r, entry.Data)
-				if err != nil {
-					return err
-				}
-				if int64(n) != entry.Size {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-			}
-
-			if err := entry.setCachedData(ctx, DefaultCacheDataAllocator()); err != nil {
-				return err
-			}
-
-			vector.Entries[i] = entry
+			continue
 		}
+		f, err := open()
+		if err != nil {
+			return err
+		}
+		if entry.Offset > 0 {
+			offset := entry.Offset
+			if entry.readAtMost {
+				if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() {
+					offset = min(offset, info.Size())
+				}
+			}
+			if err := seek(f, offset); err != nil {
+				_ = f.Close()
+				return err
+			}
+		}
+		r := wait.wrapReader(f)
+		if entry.Size > 0 {
+			r = io.LimitReader(r, int64(entry.Size))
+		}
+		vector.Entries[i].setReadCloser(ctx, &readCloser{r: r, closeFunc: f.Close}, DefaultCacheDataAllocator())
 
 	}
 

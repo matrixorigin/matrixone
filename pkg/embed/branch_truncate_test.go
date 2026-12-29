@@ -709,7 +709,7 @@ func TestDataBranchClearBoundaryAfterGC(t *testing.T) {
 	} {
 		exec(stmt)
 	}
-	initial := func() []string {
+	visibleObjects := func(t require.TestingT) []string {
 		rows, err := db.QueryContext(ctx, "select object_name from metadata_scan('bd_boundary_gc.m2','k') m")
 		require.NoError(t, err)
 		defer rows.Close()
@@ -721,7 +721,8 @@ func TestDataBranchClearBoundaryAfterGC(t *testing.T) {
 		}
 		require.NoError(t, rows.Err())
 		return names
-	}()
+	}
+	initial := visibleObjects(t)
 	require.NotEmpty(t, initial)
 	for _, name := range initial {
 		_, err := os.Stat(filepath.Join(c.(*cluster).options.dataPath, "s3", name))
@@ -735,6 +736,16 @@ func TestDataBranchClearBoundaryAfterGC(t *testing.T) {
 	var count int
 	require.NoError(t, db.QueryRowContext(ctx, diff).Scan(&count))
 	require.Equal(t, appendedRows+1, count)
+
+	// The merge trigger is asynchronous. A branch snapshot on clear_root
+	// also protects objects visible in m2 in the same database.
+	require.EventuallyWithT(t, func(tick *assert.CollectT) {
+		current := visibleObjects(tick)
+		assert.NotEmpty(tick, current)
+		for _, name := range initial {
+			assert.NotContains(tick, current, name)
+		}
+	}, 45*time.Second, 200*time.Millisecond, "m2 merge must retire the original objects before the next branch snapshot")
 
 	exec("create table clear_root(k int primary key, v int)")
 	exec("insert into clear_root values (1,10),(2,20),(3,30)")
