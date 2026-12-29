@@ -3528,7 +3528,7 @@ func (ses *Session) prepareAuthenticationSnapshot(ctx context.Context) error {
 	if logtailReadBarrierSupported(ses) {
 		frontier, err := ses.acquireLogtailReadBarrier(ctx)
 		if err != nil {
-			return err
+			return markAuthenticationPreAuthUnavailable(ctx, err)
 		}
 		ses.updateLastCommitTS(frontier)
 	} else if err := ses.advanceAuthenticationSnapshot(ctx); err != nil {
@@ -3538,12 +3538,78 @@ func (ses *Session) prepareAuthenticationSnapshot(ctx context.Context) error {
 	minimum := ses.getLastCommitTS()
 	applied, err := pu.TxnClient.WaitLogTailAppliedAt(ctx, minimum)
 	if err != nil {
-		return err
+		return markAuthenticationPreAuthUnavailable(ctx, err)
 	}
 	if applied.Less(minimum) {
 		return moerr.NewInternalError(ctx, "authentication snapshot did not reach the required timestamp")
 	}
 	return nil
+}
+
+// authenticationPreAuthUnavailableError marks an infrastructure failure that
+// occurred before entering the authentication transaction or recording login
+// attempts. Downstream error mapping must preserve its transient code instead
+// of converting it into an access-denied (1045) rejection.
+type authenticationPreAuthUnavailableError struct {
+	code  *moerr.Error
+	cause error
+}
+
+func (e *authenticationPreAuthUnavailableError) Error() string {
+	return e.cause.Error()
+}
+
+func (e *authenticationPreAuthUnavailableError) Unwrap() []error {
+	if e.code != nil {
+		return []error{e.code, e.cause}
+	}
+	return []error{e.cause}
+}
+
+func isPreAuthTransientMoErrCode(code uint16) bool {
+	switch code {
+	case moerr.ErrRPCTimeout,
+		moerr.ErrClientClosed,
+		moerr.ErrBackendClosed,
+		moerr.ErrStreamClosed,
+		moerr.ErrNoAvailableBackend,
+		moerr.ErrBackendCannotConnect,
+		moerr.ErrServiceUnavailable,
+		moerr.ErrConnectionReset:
+		return true
+	default:
+		return false
+	}
+}
+
+func markAuthenticationPreAuthUnavailable(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if isAuthenticationPreAuthUnavailable(err) {
+		return err
+	}
+	var wireCode *moerr.Error
+	// Map pre-auth timeouts and backend-initiated cancellations (e.g. local
+	// PushClient shutdown while the client context is still alive) to
+	// ErrServiceUnavailable (20506) unless a transient 20500-20507 moerr code
+	// is already present, so Proxy can transparently fail over to a healthy CN.
+	backendCanceled := errors.Is(err, context.Canceled) && (ctx == nil || ctx.Err() == nil)
+	if errors.Is(err, context.DeadlineExceeded) || backendCanceled {
+		var errImpl *moerr.Error
+		if !errors.As(err, &errImpl) || !isPreAuthTransientMoErrCode(errImpl.ErrorCode()) {
+			wireCode = moerr.NewServiceUnavailable(ctx, err.Error())
+		}
+	}
+	return &authenticationPreAuthUnavailableError{
+		code:  wireCode,
+		cause: err,
+	}
+}
+
+func isAuthenticationPreAuthUnavailable(err error) bool {
+	var unavailable *authenticationPreAuthUnavailableError
+	return errors.As(err, &unavailable)
 }
 
 type authenticationRejectedError struct {
@@ -3753,6 +3819,10 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	}
 
 	tenant.SetTenantID(uint32(tenantID))
+	if eng := sessionCatalogEngine(ses); eng != nil {
+		// The tables that the rest of this function reads.
+		eng.PrefetchCatalogTables(ctx, uint32(tenantID), "mo_user", "mo_role", "mo_user_grant", "mo_mysql_compatibility_mode")
+	}
 	ses.timestampMap[TSCheckTenantEnd] = time.Now()
 	v2.CheckTenantDurationHistogram.Observe(ses.timestampMap[TSCheckTenantEnd].Sub(ses.timestampMap[TSCheckTenantStart]).Seconds())
 

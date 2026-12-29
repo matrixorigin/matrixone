@@ -495,7 +495,14 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 	for k, assigned := range paths {
 		pattern, offset := &g.Paths[k], p.offsets[k]
 		current, reuse := vertex(pattern.Source, assigned.start, strconv.Itoa(offset))
+		if !empty && len(paths) == 1 && pattern.AnyShortest && !assigned.hops[0].search.several() {
+			current.startColumns = p.startKeyColumns(assigned.start)
+		}
 		switch {
+		case current.startColumns != nil:
+			// One search with one result branch. The anchor already records
+			// access to the start table. Keep the arrival join for dangling edges.
+			current.alias = graphPathAlias(k)
 		case from == nil:
 			from = p.scan(current.table, current.alias)
 		case !reuse:
@@ -515,7 +522,12 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			if step.search != nil {
 				alias := graphPathAlias(k)
 				next, reuse := vertex(hop.Destination, step.destination, strconv.Itoa(at+1))
-				from = graphJoin(from, tree.NewAliasedTableExpr(graphCTEName(step.search.name), alias, nil), step.search.departure(alias, current))
+				search := tree.NewAliasedTableExpr(graphCTEName(step.search.name), alias, nil)
+				if current.startColumns != nil {
+					from = search
+				} else {
+					from = graphJoin(from, search, step.search.departure(alias, current))
+				}
 				if arrival := step.search.arrival(alias, next); reuse {
 					filter = graphAnd(filter, arrival)
 				} else {

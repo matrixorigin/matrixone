@@ -4,52 +4,153 @@ create database temporal_cross_type_regression;
 set time_zone = '+08:00';
 set optimizer_hints = 'blockFilter=1';
 create table temporal_cross_type_regression.d(v datetime(6));
-create table temporal_cross_type_regression.t(v timestamp(6));
-insert into temporal_cross_type_regression.d values ('2026-08-10 10:00:00');
+create table temporal_cross_type_regression.t(v timestamp(0));
+insert into temporal_cross_type_regression.d values ('2026-08-10 10:00:00'), ('2026-08-10 10:00:00.100000');
 insert into temporal_cross_type_regression.t values ('2026-08-10 10:00:00');
 select count(*) as join_count
 from temporal_cross_type_regression.d
 join temporal_cross_type_regression.t on d.v = t.v;
-join_count
+➤ join_count[-5,64,0]  𝄀
 1
 create table temporal_cross_type_regression.f(v datetime(6));
-insert into temporal_cross_type_regression.f values ('2026-08-10 10:30:00');
+insert into temporal_cross_type_regression.f values ('2026-08-10 10:30:00.100000');
 select mo_ctl('dn', 'flush', 'temporal_cross_type_regression.f');
-mo_ctl(dn, flush, temporal_cross_type_regression.f)
-{\n  "method": "Flush",\n  "result": [\n    {\n      "returnStr": "OK"\n    }\n  ]\n}\n
+➤ mo_ctl(dn, flush, temporal_cross_type_regression.f)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
 select count(*) as filter_count
 from temporal_cross_type_regression.f
 where v < cast('2026-08-10 12:00:00' as timestamp);
-filter_count
+➤ filter_count[-5,64,0]  𝄀
+1
+select count(*) as persisted_fractional_filter_count
+from temporal_cross_type_regression.f
+where v > cast('2026-08-10 10:30:00' as timestamp(0));
+➤ persisted_fractional_filter_count[-5,64,0]  𝄀
 1
 create table temporal_cross_type_regression.p(v datetime(6) primary key);
 insert into temporal_cross_type_regression.p values ('2026-08-10 10:00:00');
 select count(*) as workspace_pk_count
 from temporal_cross_type_regression.p
 where v = cast('2026-08-10 10:00:00' as timestamp);
-workspace_pk_count
+➤ workspace_pk_count[-5,64,0]  𝄀
 1
 select mo_ctl('dn', 'flush', 'temporal_cross_type_regression.p');
-mo_ctl(dn, flush, temporal_cross_type_regression.p)
-{\n  "method": "Flush",\n  "result": [\n    {\n      "returnStr": "OK"\n    }\n  ]\n}\n
+➤ mo_ctl(dn, flush, temporal_cross_type_regression.p)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
 select count(*) as persisted_pk_count
 from temporal_cross_type_regression.p
 where v = cast('2026-08-10 10:00:00' as timestamp);
-persisted_pk_count
+➤ persisted_pk_count[-5,64,0]  𝄀
 1
 select count(*) as persisted_pk_between_count
 from temporal_cross_type_regression.p
 where v between cast('2026-08-10 09:00:00' as timestamp)
 and cast('2026-08-10 11:00:00' as timestamp);
-persisted_pk_between_count
+➤ persisted_pk_between_count[-5,64,0]  𝄀
 1
 select cast('2026-08-10 12:00:00.123456' as datetime(6))
 between cast('2026-08-10 12:00:00.123456' as timestamp(3))
 and cast('2026-08-10 12:00:00.123100' as timestamp(6)) as between_scale_result;
-between_scale_result
-1
-set optimizer_hints = '';
+➤ between_scale_result[-6,8,0]  𝄀
+0
 set time_zone = '+00:00';
+create table temporal_cross_type_regression.precision_rows(id int primary key, d datetime(6), s timestamp(0));
+insert into temporal_cross_type_regression.precision_rows values
+(1, '2024-01-01 00:00:00',        '2024-01-01 00:00:00'),
+(2, '2024-01-01 00:00:00.100000', '2024-01-01 00:00:00'),
+(3, '2024-01-01 00:00:00.500000', '2024-01-01 00:00:00'),
+(4, '2024-01-01 00:00:00.500000', '2024-01-01 00:00:01');
+select id, d = s as eq, d <> s as ne, d > s as gt, s < d as reverse_lt,
+timestampdiff(microsecond, s, d) as difference_us
+from temporal_cross_type_regression.precision_rows order by id;
+➤ id[4,32,0]  ¦  eq[-6,8,0]  ¦  ne[-6,8,0]  ¦  gt[-6,8,0]  ¦  reverse_lt[-6,8,0]  ¦  difference_us[-5,64,0]  𝄀
+1  ¦  1  ¦  0  ¦  0  ¦  0  ¦  0  𝄀
+2  ¦  0  ¦  1  ¦  1  ¦  1  ¦  100000  𝄀
+3  ¦  0  ¦  1  ¦  1  ¦  1  ¦  500000  𝄀
+4  ¦  0  ¦  1  ¦  0  ¦  0  ¦  -500000
+select id from temporal_cross_type_regression.precision_rows where d = s order by id;
+➤ id[4,32,0]  𝄀
+1
+select id from temporal_cross_type_regression.precision_rows where d = cast(s as datetime(6)) order by id;
+➤ id[4,32,0]  𝄀
+1
+select id from temporal_cross_type_regression.precision_rows
+where d > cast('2024-01-01 00:00:00' as timestamp(0)) order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+3  𝄀
+4
+select id from temporal_cross_type_regression.precision_rows
+where s < cast('2024-01-01 00:00:00.100000' as datetime(6)) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select mo_ctl('dn', 'flush', 'temporal_cross_type_regression.precision_rows');
+➤ mo_ctl(dn, flush, temporal_cross_type_regression.precision_rows)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select id from temporal_cross_type_regression.precision_rows
+where d > cast('2024-01-01 00:00:00' as timestamp(0)) order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+3  𝄀
+4
+select id from temporal_cross_type_regression.precision_rows
+where s < cast('2024-01-01 00:00:00.100000' as datetime(6)) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select id from temporal_cross_type_regression.precision_rows
+where d between cast('2024-01-01 00:00:00' as timestamp(0))
+and cast('2024-01-01 00:00:00.100000' as timestamp(6)) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+set optimizer_hints = 'blockFilter=2';
+select id from temporal_cross_type_regression.precision_rows
+where d > cast('2024-01-01 00:00:00' as timestamp(0)) order by id;
+➤ id[4,32,0]  𝄀
+2  𝄀
+3  𝄀
+4
+select id from temporal_cross_type_regression.precision_rows
+where s < cast('2024-01-01 00:00:00.100000' as datetime(6)) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select id from temporal_cross_type_regression.precision_rows
+where d between cast('2024-01-01 00:00:00' as timestamp(0))
+and cast('2024-01-01 00:00:00.100000' as timestamp(6)) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+set optimizer_hints = '';
 drop database temporal_cross_type_regression;
 select now(), @@session.time_zone;
 now()    @@time_zone

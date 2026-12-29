@@ -95,6 +95,11 @@ eager scan output before shuffle/routing. Existing static/residual predicates
 continue to execute with their established error and NULL semantics. Later reader
 integration uses ReaderFilterRequest/ReadWithFilter; it is a separate enabling PR.
 
+A [scan shared by paired EXISTS tests](paired-exists-scan.md) needs every
+visible row to establish which values occur under a key. A runtime filter
+from another join may reject a candidate that still matters to both tests.
+The shared scan applies that filter only after the group is complete.
+
 ## One domain, one physical filter
 
 Each execution generation owns one split-block Bloom filter (`BlockedFilter`)
@@ -141,6 +146,34 @@ positives and publish membership. Shrinking keeps the original allocation.
 An incomplete producer calls `Complete(true)` to switch the domain to PASS.
 Producers discard pending hashes on PASS or after close. Repeated completion
 does no work.
+
+### Probing repeated join keys
+
+On the Bloom path, `LocalDomainProbe.Test` calls
+`BlockedFilter.TestFixedVectorInto` for integer join keys. A zero in the
+output mask means the key is absent or NULL. A one means the key may
+match. A constant vector needs at most one probe for all its rows.
+
+Ordered scans often contain long runs of equal keys. Within each chunk,
+the probe keeps one key per run, hashes it as it checks the filter and
+copies the answer to every row in the run. If more than half the rows
+start a run, the probe checks the rest of the vector directly. This
+avoids repeating the extra passes when adjacent keys rarely match.
+
+Since [#36496](https://github.com/matrixorigin/matrixone/pull/36496), the
+probe also checks short inputs directly when there are fewer than eight
+physical keys without SIMD or fewer than 16 with SIMD. For batches that
+use runs, up to 64 keys need only 64 slots for keys, run numbers and
+answers. This reduces the amount of memory cleared on entry. The full
+stack frame is still reserved. Larger batches reuse 1,024 slots across
+chunks, including the final partial chunk.
+
+On ARM64 with SIMD, the probe copies answers back 16 rows at a time.
+Run numbers start at zero and advance by at most one per row. The first
+run number in a group cannot exceed the first row's index in the chunk,
+so a 16-byte read from that position fits in the full answer array.
+Subtracting the first run number modulo 256 gives offsets from 0 to 15
+even across a byte boundary. The scalar loop handles any remaining rows.
 
 ### Domain state transitions
 

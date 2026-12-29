@@ -61,6 +61,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
 )
@@ -1321,7 +1322,7 @@ func (tbl *txnTable) getObjList(ctx context.Context, rangesParam engine.RangesPa
 	}
 
 	if rangesParam.MarkKeyRuns {
-		if whole := tbl.objectsWithKeyRuns(part, int(objRelData.TotalBlocks)); len(whole) > 0 {
+		if whole := tbl.objectsWithKeyRuns(part, int(objRelData.TotalBlocks), rangesParam.KeyRunProof); len(whole) > 0 {
 			for i := range objRelData.Objlist {
 				if _, ok := whole[*objRelData.Objlist[i].ObjectName().ObjectId()]; ok {
 					objRelData.Objlist[i][objectio.ObjectStatsLen-1] |= objectio.ObjectFlag_KeyRuns
@@ -1434,7 +1435,7 @@ func (tbl *txnTable) doRanges(ctx context.Context, rangesParam engine.RangesPara
 	}
 
 	if rangesParam.MarkKeyRuns {
-		if whole := tbl.objectsWithKeyRuns(part, blocks.Len()); len(whole) > 0 {
+		if whole := tbl.objectsWithKeyRuns(part, blocks.Len(), rangesParam.KeyRunProof); len(whole) > 0 {
 			for i := range blocks.Len() {
 				if blk := blocks.Get(i); !blk.IsMemBlk() {
 					if _, ok := whole[*blk.BlockID.Object()]; ok {
@@ -2493,30 +2494,42 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string
 			attrs,
 			tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch)
 	}
-	ibat, err := tbl.getTxn().copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
-	if err != nil {
-		return err
-	}
-	tableName := tbl.writeTableName(ctx)
-	if _, err := tbl.getTxn().writeBatchWithAutoIncrEpoch(
-		ctx,
-		INSERT,
-		"",
-		tbl.accountId,
-		tbl.db.databaseId,
-		tbl.tableId,
-		tbl.db.databaseName,
-		tableName,
-		ibat,
-		attrs,
-		tbl.getTxn().tnStores[0],
-		tbl.extraInfo.AutoIncrEpoch,
-	); err != nil {
-		tbl.getTxn().takeWorkspaceCopy(ibat)
-		ibat.Clean(tbl.getTxn().workspaceMP())
-		return err
-	}
 	txn := tbl.getTxn()
+	if bat.RowCount() > options.DefaultBlockMaxRows {
+		err := txn.writeMultiBlockInsert(ctx, Entry{
+			typ: INSERT, bat: bat, attrs: attrs,
+			accountId: tbl.accountId, databaseId: tbl.db.databaseId, tableId: tbl.tableId,
+			databaseName: tbl.db.databaseName, tableName: tbl.writeTableName(ctx),
+			tnStore: txn.tnStores[0], autoIncrEpoch: tbl.extraInfo.AutoIncrEpoch, autoIncrEpochKnown: true,
+		})
+		if err != nil {
+			return err
+		}
+	} else {
+		ibat, err := txn.copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
+		if err != nil {
+			return err
+		}
+		tableName := tbl.writeTableName(ctx)
+		if _, err := txn.writeBatchWithAutoIncrEpoch(
+			ctx,
+			INSERT,
+			"",
+			tbl.accountId,
+			tbl.db.databaseId,
+			tbl.tableId,
+			tbl.db.databaseName,
+			tableName,
+			ibat,
+			attrs,
+			txn.tnStores[0],
+			tbl.extraInfo.AutoIncrEpoch,
+		); err != nil {
+			txn.takeWorkspaceCopy(ibat)
+			ibat.Clean(txn.workspaceMP())
+			return err
+		}
+	}
 	if err := txn.dumpBatch(ctx, txn.GetSnapshotWriteOffset()); err != nil {
 		return err
 	}

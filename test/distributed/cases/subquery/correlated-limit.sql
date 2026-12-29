@@ -222,4 +222,30 @@ select l.id, r.id from mixed_left l left join mixed_right r
  on l.k = r.k and case when l.label = 'edit' then r.label else l.label end = r.target
  order by l.id, r.id;
 
+-- Issue #36514: COALESCE applies to a matched NULL, never to an absent scalar row.
+create table lookup_ref (id int primary key, b int);
+insert into lookup_ref values (1,5),(2,0),(3,null);
+create table batches (id int primary key, tag int);
+insert into batches select p.id, 0 from parent_t p
+where (select coalesce(b,0) from lookup_ref where id=p.id limit 1) is null;
+insert into batches select p.id, 1 from parent_t p
+where (select coalesce(b,0) from lookup_ref where id=p.id limit 1) is not null;
+select id, tag from batches order by id;
+
+-- OFFSET removes even the unique matches.
+truncate table batches;
+insert into batches select p.id, 0 from parent_t p
+where (select coalesce(b,0) from lookup_ref where id=p.id limit 1 offset 1) is null;
+insert into batches select p.id, 1 from parent_t p
+where (select coalesce(b,0) from lookup_ref where id=p.id limit 1 offset 1) is not null;
+select id, tag from batches order by id;
+
+-- Both CASE branches can return every id once while assigning the wrong tag.
+truncate table batches;
+insert into batches select p.id, 0 from parent_t p
+where case when (select coalesce(b,0) from lookup_ref where id=p.id limit 1)=0 then 1 else 0 end=1;
+insert into batches select p.id, 1 from parent_t p
+where case when (select coalesce(b,0) from lookup_ref where id=p.id limit 1)=0 then 1 else 0 end=0;
+select id, tag from batches order by id;
+
 drop database correlated_limit;

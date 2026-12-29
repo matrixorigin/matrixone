@@ -18,6 +18,8 @@ package bloomfilter
 
 import "simd/archsimd"
 
+const blockedFilterMinRunBatch = 16
+
 // blockedFilterAdd sets a key's eight bits as two NEON vectors. Besides the
 // fewer instructions, two vector read-modify-writes per block let the core
 // overlap the cache misses of successive keys, which eight scalar ones do not
@@ -59,18 +61,21 @@ func blockedFilterAddHashes(blocks [][8]uint32, hashes []uint64) {
 	}
 }
 
-// blockedFilterTestHashes checks a key's eight words as two NEON vectors: one
-// multiply and one per-lane shift make four bit masks at once.
-func blockedFilterTestHashes(blocks [][8]uint32, hashes []uint64, found []uint8) {
-	mask := uint64(len(blocks) - 1)
-	found = found[:len(hashes)]
-	saltLo := archsimd.LoadUint32x4(blockedFilterSalt[0:4])
-	saltHi := archsimd.LoadUint32x4(blockedFilterSalt[4:8])
-	one := archsimd.BroadcastUint32x4(1)
-	down := blockedFilterDown()
-	for i, h := range hashes {
-		found[i] = blockedFilterTestBlock(&blocks[(h>>32)&mask], uint32(h), saltLo, saltHi, one, down)
+// Sixteen consecutive rows cover at most sixteen consecutive runs. The
+// first run number is at most its row index, so a full table fits in the
+// chunk's found array, even at the end. Subtracting the low bytes modulo
+// 256 gives the exact offsets 0..15 even across a byte rollover.
+func blockedFilterExpandRuns(run []uint16, found, out []uint8) {
+	for len(run) >= 16 {
+		base := int(run[0])
+		lo := archsimd.LoadUint16x8(run[:8]).ReshapeToUint8s()
+		hi := archsimd.LoadUint16x8(run[8:16]).ReshapeToUint8s()
+		indices := lo.ConcatEven(hi).Sub(archsimd.BroadcastUint8x16(uint8(base)))
+		table := archsimd.LoadUint8x16(found[base : base+16])
+		table.LookupOrZero(indices).Store(out[:16])
+		run, out = run[16:], out[16:]
 	}
+	blockedFilterExpandRunsScalar(run, found, out)
 }
 
 // blockedFilterTestKeys hashes and checks each key in one pass. A filter always

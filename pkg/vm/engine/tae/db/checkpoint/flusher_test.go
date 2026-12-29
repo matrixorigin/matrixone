@@ -384,8 +384,9 @@ func (c *stalledCheckpointFlushCollector) GetAndRefreshMerged() *logtail.DirtyTr
 func (c *stalledCheckpointFlushCollector) Merge() *logtail.DirtyTreeEntry {
 	return logtail.NewEmptyDirtyTreeEntry()
 }
-func (c *stalledCheckpointFlushCollector) GetMaxLSN(types.TS, types.TS) uint64 { return 0 }
-func (c *stalledCheckpointFlushCollector) Init(types.TS)                       {}
+func (c *stalledCheckpointFlushCollector) GetMaxLSN(types.TS, types.TS) uint64          { return 0 }
+func (c *stalledCheckpointFlushCollector) ChangedTables(types.TS, types.TS) *model.Tree { return nil }
+func (c *stalledCheckpointFlushCollector) Init(types.TS)                                {}
 
 type flushRequestQueue struct {
 	items []any
@@ -431,8 +432,9 @@ func (c *triggerJobFallbackCollector) GetAndRefreshMerged() *logtail.DirtyTreeEn
 func (c *triggerJobFallbackCollector) Merge() *logtail.DirtyTreeEntry {
 	return c.normal
 }
-func (c *triggerJobFallbackCollector) GetMaxLSN(types.TS, types.TS) uint64 { return 0 }
-func (c *triggerJobFallbackCollector) Init(types.TS)                       {}
+func (c *triggerJobFallbackCollector) GetMaxLSN(types.TS, types.TS) uint64          { return 0 }
+func (c *triggerJobFallbackCollector) ChangedTables(types.TS, types.TS) *model.Tree { return nil }
+func (c *triggerJobFallbackCollector) Init(types.TS)                                {}
 
 type triggerJobBoundedCollector struct {
 	runCalled       bool
@@ -464,8 +466,9 @@ func (c *triggerJobBoundedCollector) GetAndRefreshMerged() *logtail.DirtyTreeEnt
 func (c *triggerJobBoundedCollector) Merge() *logtail.DirtyTreeEntry {
 	return logtail.NewEmptyDirtyTreeEntry()
 }
-func (c *triggerJobBoundedCollector) GetMaxLSN(types.TS, types.TS) uint64 { return 0 }
-func (c *triggerJobBoundedCollector) Init(types.TS)                       {}
+func (c *triggerJobBoundedCollector) GetMaxLSN(types.TS, types.TS) uint64          { return 0 }
+func (c *triggerJobBoundedCollector) ChangedTables(types.TS, types.TS) *model.Tree { return nil }
+func (c *triggerJobBoundedCollector) Init(types.TS)                                {}
 
 type triggerJobCheckpointScheduler struct {
 	pending        *CheckpointEntry

@@ -8915,9 +8915,10 @@ func (builder *QueryBuilder) scalarGroupHasSingleInputRow(scope *BindContext) bo
 	return false
 }
 
-// A statement-stable operand alone does not prove a unique lookup. The
-// comparison must preserve the stored key's identity, including fractional
-// precision: two DATETIME(6) keys can match the same TIMESTAMP(0) value.
+// A statement-stable operand alone does not prove a unique lookup. Require
+// one key identity domain and equal precision. For example, DATETIME and
+// TIMESTAMP comparisons can map distinct local times in a DST gap to the
+// same instant.
 func filterListFixesKeyColumn(filters []*Expr, tag, pos int32, stored Type) bool {
 	for _, filter := range filters {
 		fn := filter.GetF()
@@ -12480,6 +12481,8 @@ func normalizeNonConstantTemporalComparisonArgs(
 		datetimeIndex, timestampIndex = 1, 0
 	}
 	targetType := argsType[timestampIndex]
+	// The key conversion changes the time basis without rounding the DATETIME.
+	targetType.Scale = max(targetType.Scale, argsType[datetimeIndex].Scale)
 	casted, err := appendCastBeforeExpr(ctx, args[datetimeIndex], makePlan2Type(&targetType))
 	if err != nil {
 		return err

@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // bindGraphTable lowers a fixed-length GRAPH_TABLE pattern to a UNION ALL of
@@ -200,9 +201,10 @@ func isGraphStar(expr tree.Expr) bool {
 
 // graphVariable is one occurrence of an element in a branch.
 type graphVariable struct {
-	domain *graphVariableDomain
-	alias  string // scan alias in the branch
-	table  *GraphElementTable
+	domain       *graphVariableDomain
+	alias        string // scan alias in the branch
+	table        *GraphElementTable
+	startColumns map[string]string // when the path search supplies this vertex
 }
 
 // graphScope resolves property references of the graph variables visible to
@@ -328,6 +330,9 @@ func (s graphScope) property(ctx context.Context, name *tree.UnresolvedName) (tr
 		return nil, err
 	}
 	if column, exposed := v.table.properties[prop]; exposed && v.domain.matches(v.table) {
+		if v.startColumns != nil {
+			column = v.startColumns[column]
+		}
 		return graphColumn(v.alias, column), nil
 	}
 	typ, known, err := v.domain.propertyType(ctx, prop)
@@ -338,6 +343,122 @@ func (s graphScope) property(ctx context.Context, name *tree.UnresolvedName) (tr
 		return nil, moerr.NewInvalidInputf(ctx, "unknown graph property %s", text)
 	}
 	return &graphPropertyNull{UnresolvedName: name, typ: typ}, nil
+}
+
+// startKeyColumns maps the departure key to the columns of a single search.
+// Both anchors read it from the start vertex, and every step copies it.
+// bindGraphElementTable checked the complete primary key and SQL equality
+// at this snapshot. A non-null key therefore joins back to exactly one row.
+func (p *graphPatternPlanner) startKeyColumns(table *GraphElementTable) map[string]string {
+	g := p.pattern
+	path := &g.Paths[0]
+	start := path.Source.Variable
+	if start == nil || len(table.key) == 0 || len(p.domains[start.Compare()].positions) != 1 || len(p.positions[0].vertices) != 1 ||
+		p.exprs.deferred || g.Where != nil || path.Source.Where != nil ||
+		path.Hops[0].Edge.Where != nil || path.Hops[0].Destination.Where != nil ||
+		p.ctx.publishedViewSource != nil || !p.builder.canShareGraphScan(p.ctx) ||
+		!p.builder.graphAggregateOnly(g) {
+		return nil
+	}
+	columns := make(map[string]string, len(table.key))
+	for i, key := range table.key {
+		if !table.columns[key].notNull {
+			return nil
+		}
+		columns[key] = graphSearchStart(i)
+	}
+	// Restrict COLUMNS to direct properties and validated path lengths.
+	// Keep predicates on the ordinary path, where a start condition can
+	// be applied once per vertex instead of once per reachable pair.
+	for _, col := range g.Columns {
+		switch e := unwrapParenExpr(col.Expr).(type) {
+		case *tree.UnresolvedName:
+			if e.Star || e.NumParts != 2 {
+				return nil
+			}
+			if graphVariableName(e) == start.Compare() {
+				column := table.properties[strings.ToLower(e.ColName())]
+				if _, ok := columns[column]; !ok {
+					return nil
+				}
+			}
+		case *tree.FuncExpr:
+			name, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
+			if !ok || !strings.EqualFold(name.ColName(), "path_length") || !plainGraphCall(e, 1) {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return columns
+}
+
+// A locking read needs the scan as a lock target. A directly returned key
+// needs the base column's metadata, which a recursive CTE does not retain.
+// Require this exact GRAPH_TABLE as the sole input to a root aggregation.
+func (builder *QueryBuilder) graphAggregateOnly(g *tree.GraphTable) bool {
+	stmt := builder.routedRootSelect
+	if stmt == nil || builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate ||
+		stmt.SelectLockInfo != nil || stmt.With != nil || stmt.TimeWindow != nil ||
+		stmt.RankOption != nil || len(stmt.OrderBy) != 0 || stmt.Limit != nil {
+		return false
+	}
+	clause, ok := stmt.Select.(*tree.SelectClause)
+	if !ok || clause.From == nil || len(clause.From.Tables) != 1 || clause.Where != nil ||
+		clause.GroupBy != nil || clause.Having != nil || len(clause.Windows) != 0 {
+		return false
+	}
+	from := clause.From.Tables[0]
+	if j, ok := from.(*tree.JoinTableExpr); ok && j.Right == nil {
+		from = j.Left
+	}
+	factor, ok := from.(*tree.AliasedTableExpr)
+	if !ok || factor.Expr != g {
+		return false
+	}
+	for _, out := range clause.Exprs {
+		call, ok := unwrapParenExpr(out.Expr).(*tree.FuncExpr)
+		if !ok || call.WindowSpec != nil || len(call.OrderBy) != 0 {
+			return false
+		}
+		name, ok := call.Func.FunctionReference.(*tree.UnresolvedName)
+		if !ok || name.NumParts != 1 {
+			return false
+		}
+		// The removed join can change input order. Exclude aggregates that
+		// choose a particular row or concatenate their input.
+		id, ok := function.GetAggregateFunctionIdByName(strings.ToLower(name.ColName()))
+		if !ok {
+			return false
+		}
+		switch id {
+		case function.COUNT, function.SUM, function.AVG, function.MIN, function.MAX,
+			function.BIT_AND, function.BIT_OR, function.BIT_XOR:
+		default:
+			return false
+		}
+		for _, arg := range call.Exprs {
+			if !graphAggregateValue(arg) {
+				return false
+			}
+		}
+	}
+	return len(clause.Exprs) > 0
+}
+
+// Only value expressions. DEFAULT(col), including inside an aggregate,
+// observes the column declaration and needs the original scan.
+func graphAggregateValue(expr tree.Expr) bool {
+	switch e := unwrapParenExpr(expr).(type) {
+	case *tree.UnresolvedName, *tree.NumVal, *tree.ParamExpr:
+		return true
+	case *tree.UnaryExpr:
+		return graphAggregateValue(e.Expr)
+	case *tree.BinaryExpr:
+		return graphAggregateValue(e.Left) && graphAggregateValue(e.Right)
+	}
+	return false
 }
 
 // A table rewrite or view binding can change the visible key or its multiplicity.
