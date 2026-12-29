@@ -11,11 +11,12 @@ select x from enum_values union all select null order by x+0;
 select x from enum_values union all select null order by x+0 limit 1;
 select x from enum_values union all select null order by x+0 limit 1 offset 1;
 select x from enum_values union all select null order by x+0 limit 1 offset 2;
--- @regex("Sort Key: .*_enum_display_to_index", true)
+-- @regex("Output: .*_enum_display_to_index", true)
 explain verbose select x from enum_values union all select null order by x+0;
 select x from (select x from enum_values union all select null) d order by x+0;
 select x from enum_values union all select null order by x;
 select x as label from enum_values union all select null order by label+0 desc limit 1;
+select x from enum_values union all select null order by cast(x as signed) desc limit 1;
 insert into destination select x from enum_values union all select null order by x+0 desc limit 1;
 select v from destination;
 select (select x from enum_values union all select null order by x+0 desc limit 1) as v;

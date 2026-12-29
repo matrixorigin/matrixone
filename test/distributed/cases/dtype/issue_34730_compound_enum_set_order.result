@@ -22,9 +22,9 @@ select x from enum_values union all select null order by x+0 limit 1 offset 2;
 ➤ x[12,65535,0]  𝄀
 2
 explain verbose select x from enum_values union all select null order by x+0;
--- @regex("Sort Key: .*_enum_display_to_index", true)
+-- @regex("Output: .*_enum_display_to_index", true)
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
-Sort Key: _enum_display_to_index
+Output: _enum_display_to_index
 select x from (select x from enum_values union all select null) d order by x+0;
 ➤ x[12,65535,0]  𝄀
 null  𝄀
@@ -37,6 +37,9 @@ null  𝄀
 2
 select x as label from enum_values union all select null order by label+0 desc limit 1;
 ➤ label[12,65535,0]  𝄀
+2
+select x from enum_values union all select null order by cast(x as signed) desc limit 1;
+➤ x[12,65535,0]  𝄀
 2
 insert into destination select x from enum_values union all select null order by x+0 desc limit 1;
 select v from destination;

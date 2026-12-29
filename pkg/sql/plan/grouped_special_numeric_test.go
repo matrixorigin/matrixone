@@ -570,6 +570,8 @@ func TestCompoundMySQLSpecialNumericOrder(t *testing.T) {
 	}{
 		{"select e as x from enum_order_t union all select null order by x+0", moEnumDisplayToIndexFun, true},
 		{"select null as x union all select s from enum_order_t order by x+0", moSetCastValueToIndexFun, true},
+		{"select e from enum_order_t union all select null order by cast(e as signed)", moEnumDisplayToIndexFun, true},
+		{"select e from enum_order_t union all select null order by cast(e as char)+0", moEnumDisplayToIndexFun, false},
 		{"select e from enum_order_t union all select null order by length(e)", moEnumDisplayToIndexFun, false},
 		{"select cast(e as char) as x from enum_order_t union all select null order by x+0", moEnumDisplayToIndexFun, false},
 		{"select e from enum_order_t union all select e from enum_order_t order by e+0", moEnumDisplayToIndexFun, false},
@@ -577,17 +579,7 @@ func TestCompoundMySQLSpecialNumericOrder(t *testing.T) {
 		t.Run(tc.query, func(t *testing.T) {
 			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, tc.query)
 			require.NoError(t, err)
-			found := false
-			for _, n := range p.GetQuery().Nodes {
-				for _, order := range n.OrderBy {
-					walkPlanExpr(order.Expr, func(e *planpb.Expr) {
-						if f := e.GetF(); f != nil && f.Func.GetObjName() == tc.fn {
-							found = true
-						}
-					})
-				}
-			}
-			require.Equal(t, tc.want, found)
+			require.Equal(t, tc.want, len(groupedNumericFunctions(p, tc.fn)) > 0)
 		})
 	}
 }

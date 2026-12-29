@@ -8199,7 +8199,7 @@ func storedMySQLSpecialNumericExpr(
 	if bindCtx == nil {
 		return expr, false, nil
 	}
-	storageType := bindCtx.mysqlSpecialNumericTypeForExpr(expr)
+	storageType := bindCtx.mysqlSpecialNumericOperandType(expr)
 	if storageType == nil || !mysqlSpecialOrderTypeReversible(storageType) {
 		return expr, false, nil
 	}
