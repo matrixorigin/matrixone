@@ -3634,3 +3634,26 @@ func TestClusterRestorePreflightsRecreatedSubscriber(t *testing.T) {
 		[][]interface{}{{"app", "v", `{"dependencies":[{"relation_name":"subscription_name"}]}`}})
 	require.NoError(t, preflightRecreatedSubscriber(ctx, bh, 100, 1))
 }
+
+func TestClusterSubscriptionViewLegacyDependencies(t *testing.T) {
+	const (
+		sql   = "create view report.v as with x as (select id from remote.sales) select id, currval('report.s') as n from x"
+		bound = `{"dependencies":[{"database_name":"publisher","relation_name":"sales","subscription_name":"remote"}]}`
+	)
+	ctx := t.Context()
+	subs := map[string]*subDbRestoreRecord{"sub": {dbName: "remote"}}
+	for _, def := range []string{bound, ""} {
+		sales := &tableInfo{dbName: "report", tblName: "v", createSql: sql, viewDef: def}
+		top := &tableInfo{dbName: "localdb", tblName: "top_v", createSql: "create view localdb.top_v as select id from report.v"}
+		local := &tableInfo{dbName: "localdb", tblName: "unrelated", createSql: "create view localdb.unrelated as select currval('report.s') from dual"}
+		views := map[string]*tableInfo{"sales": sales, "top": top, "local": local}
+		deferred := takeSubscriptionViews(ctx, views, subs, 1)
+		require.Equal(t, map[string]*tableInfo{"sales": sales, "top": top}, deferred)
+		require.Equal(t, map[string]*tableInfo{"local": local}, views)
+	}
+
+	// A local view may depend on a subscription without itself being publishable.
+	refs, err := parsePublicationViewRelationRefs(ctx, &plan.ViewData{Stmt: sql}, "report", "v", 1, "")
+	require.ErrorContains(t, err, "sequence function")
+	require.Nil(t, refs)
+}

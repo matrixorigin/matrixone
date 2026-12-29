@@ -3821,7 +3821,7 @@ func takeSubscriptionViews(
 		// with the original default database and SQL mode. This is only
 		// scheduling, so do not impose publication restrictions on views.
 		data.Stmt = v.createSql
-		if refs, err := parsePublicationViewRelationRefs(ctx, &data, v.dbName, v.tblName, lower, ""); err == nil {
+		if refs, err := collectViewRelationRefs(ctx, &data, v.dbName, v.tblName, lower, nil); err == nil {
 			for _, ref := range refs {
 				add(ref.database, ref.relation)
 			}
