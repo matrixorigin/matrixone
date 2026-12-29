@@ -137,3 +137,48 @@ func (e *Engine) newCatalogReadTxn(ctx context.Context, ts timestamp.Timestamp, 
 	}
 	return op, nil
 }
+
+// PrefetchCatalogTables starts to load an account and to subscribe some of its
+// tables in mo_catalog. Without it, the statements that read these tables wait
+// for one subscription after the other. It does not wait, and the statements
+// find and report any error themselves. If nothing is missing, it does nothing.
+func (e *Engine) PrefetchCatalogTables(ctx context.Context, account uint32, names ...string) {
+	cc := e.GetLatestCatalogCache()
+	if pin, ok := cc.TryAcquireAccount(account); ok {
+		missing := e.unsubscribedCatalogTables(cc, account, names)
+		pin.Release()
+		if len(missing) == 0 {
+			return
+		}
+	}
+	go func() { _ = e.prefetchCatalogTables(ctx, account, names, e.TryToSubscribeTable) }()
+}
+
+// prefetchCatalogTables returns when all subscriptions have ended. One that
+// fails does not affect the others.
+func (e *Engine) prefetchCatalogTables(ctx context.Context, account uint32, names []string,
+	subscribe func(ctx context.Context, account, databaseID, tableID uint64, database, table string) error) error {
+	cc, pin, err := e.acquireCatalog(ctx, account)
+	if err != nil {
+		return err
+	}
+	missing := e.unsubscribedCatalogTables(cc, account, names)
+	pin.Release()
+	var group errgroup.Group // without a shared context
+	for _, item := range missing {
+		group.Go(func() error {
+			return subscribe(ctx, uint64(account), item.DatabaseId, item.Id, item.DatabaseName, item.Name)
+		})
+	}
+	return group.Wait()
+}
+
+func (e *Engine) unsubscribedCatalogTables(cc *cache.CatalogCache, account uint32, names []string) (items []*cache.TableItem) {
+	for _, name := range names {
+		item := cc.GetTableByName(account, catalog.MO_CATALOG_ID, name)
+		if item != nil && !e.pClient.subscribed.isSubscribed(item.DatabaseId, item.Id) {
+			items = append(items, item)
+		}
+	}
+	return
+}
