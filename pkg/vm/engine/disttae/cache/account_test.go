@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -43,8 +44,13 @@ type accountModel struct {
 	packer      *types.Packer
 	whole, lazy *CatalogCache
 	applied     atomic.Int64
+	changed     [modelAccounts + 1]atomic.Int64 // last change of each account that both caches have
 	loads       atomic.Int64
-	columns     sync.Map // table version -> Columns
+	tableLoads  atomic.Int64
+	complete    atomic.Int64 // lookups that the lazy cache could answer
+	// partial tells which accounts are loaded without their tables.
+	partial func(account uint32) bool
+	columns sync.Map // table version -> Columns
 
 	// Used by run only.
 	live   map[[2]int]*modelTable // by account and number of the name
@@ -66,7 +72,7 @@ func newAccountModel(t testing.TB, budget int64) *accountModel {
 	t.Cleanup(m.packer.Close)
 	t.Cleanup(m.lazy.CloseSchemaCache)
 	m.lazy.accountBudget = budget
-	m.lazy.LoadAccountsOnDemand(m.load)
+	m.lazy.LoadAccountsOnDemand(m.load, m)
 	for _, cc := range []*CatalogCache{m.whole, m.lazy} {
 		cc.UpdateDuration(types.TS{}, types.MaxTs())
 		cc.CompleteReplay()
@@ -104,17 +110,53 @@ func (m *accountModel) load(ctx context.Context, account uint32, after timestamp
 		}
 		return true
 	})
+	if m.partial != nil && m.partial(account) {
+		rows.Partial = true
+		return rows, nil
+	}
 	for _, db := range rows.Databases {
 		_, ids := m.whole.Tables(account, db.Id, rows.At)
 		for _, item := range lookupTablesByID(m.whole, account, db.Id, ids, rows.At) {
-			c := &TableItem{AccountId: account, DatabaseId: db.Id, DatabaseName: db.Name, Id: item.Id, Name: item.Name,
-				Version: item.Version, CPKey: item.CPKey, Kind: item.Kind, ExtraInfo: item.ExtraInfo, PrimaryIdx: -1, PrimarySeqnum: -1, ClusterByIdx: -1}
+			c, cols := m.row(item, db.Name)
 			rows.Tables = append(rows.Tables, c)
-			cols, _ := m.columns.Load(columnsKey{item.Id, item.Version})
-			rows.Columns[tableItemKey(c)] = cols.(Columns)
+			rows.Columns[tableItemKey(c)] = cols
 		}
 	}
 	return rows, nil
+}
+
+// row returns a table as a query would.
+func (m *accountModel) row(item *TableItem, database string) (*TableItem, Columns) {
+	cols, _ := m.columns.Load(columnsKey{item.Id, item.Version})
+	return &TableItem{AccountId: item.AccountId, DatabaseId: item.DatabaseId, DatabaseName: database, Id: item.Id, Name: item.Name,
+		Version: item.Version, CPKey: item.CPKey, Kind: item.Kind, ExtraInfo: item.ExtraInfo,
+		PrimaryIdx: -1, PrimarySeqnum: -1, ClusterByIdx: -1}, slices.Clone(cols.(Columns))
+}
+
+func (m *accountModel) LoadTable(_ context.Context, account uint32, name TableName, after timestamp.Timestamp) (*TableItem, Columns, timestamp.Timestamp, error) {
+	m.tableLoads.Add(1)
+	for m.applied.Load() < after.PhysicalTime {
+		time.Sleep(time.Microsecond)
+	}
+	at := physical(m.applied.Load())
+	item := &TableItem{AccountId: account, DatabaseId: name.DatabaseID, Name: name.Table, Ts: at}
+	if !m.whole.GetTable(item) {
+		return nil, nil, at, nil
+	}
+	// The copy has no primary key.
+	row, cols := m.row(m.whole.GetTableByIdAndTime(account, name.DatabaseID, item.Id, at), name.Database)
+	return row, cols, at, nil
+}
+
+func (m *accountModel) FindTable(_ context.Context, account uint32, id uint64, after timestamp.Timestamp) (TableName, bool, error) {
+	for m.applied.Load() < after.PhysicalTime {
+		time.Sleep(time.Microsecond)
+	}
+	item := m.whole.GetTableByIdAndTime(account, 0, id, physical(m.applied.Load()))
+	if item == nil {
+		return TableName{}, false, nil
+	}
+	return TableName{DatabaseID: item.DatabaseId, Database: "db", Table: item.Name}, true, nil
 }
 
 func (m *accountModel) stamped(bat *batch.Batch, err error, ts int64) *batch.Batch {
@@ -221,6 +263,13 @@ func (m *accountModel) run(rnd *rand.Rand, commits int) {
 		case rnd.IntN(3) == 0:
 			m.dropTable(ts, account, "db", name)
 			delete(m.live, key)
+		case m.live[[2]int{int(account), (n + 1) % modelTables}] == nil: // rename
+			to := (n + 1) % modelTables
+			tbl.version++
+			m.live[[2]int{int(account), to}] = tbl
+			delete(m.live, key)
+			m.dropTable(ts, account, "db", name)
+			m.createTable(ts, account, modelDatabaseID(account), "db", tbl.id, fmt.Sprintf("t%d", to), tbl.version)
 		case rnd.IntN(2) == 0: // alter
 			tbl.version++
 			m.dropTable(ts, account, "db", name)
@@ -231,6 +280,7 @@ func (m *accountModel) run(rnd *rand.Rand, commits int) {
 			m.dropTable(ts, account, "db", name)
 			m.createTable(ts, account, modelDatabaseID(account), "db", tbl.id, name, 0)
 		}
+		m.changed[account].Store(ts)
 		m.applied.Store(ts)
 	}
 }
@@ -251,7 +301,22 @@ func (m *accountModel) check(rnd *rand.Rand) error {
 		return err
 	}
 	defer pin.Release()
-	if m.lazy.CanServeAccount(pin, types.BuildTS(at, 0)) {
+	// Half of the lookups are by ID.
+	if exists && rnd.IntN(2) == 0 {
+		complete, err := m.lazy.EnsureTableID(context.Background(), pin, want.Id, physical(at))
+		if err != nil {
+			return err
+		}
+		if item := m.lazy.GetTableByIdAndTime(account, 0, want.Id, physical(at)); complete && (item == nil || item.Name != name || item.Version != want.Version) {
+			return fmt.Errorf("account %d table %d at %d not found by ID", account, want.Id, at)
+		}
+	}
+	complete, err := m.lazy.EnsureTable(context.Background(), pin, TableName{DatabaseID: modelDatabaseID(account), Database: "db", Table: name}, physical(at))
+	if err != nil {
+		return err
+	}
+	if complete {
+		m.complete.Add(1)
 		found, err := m.lazy.GetTableWithSchema(context.Background(), got)
 		if err != nil {
 			return err
@@ -282,6 +347,10 @@ func (m *accountModel) checkNewer(rnd *rand.Rand) error {
 	name := fmt.Sprintf("t%d", rnd.IntN(modelTables))
 	now := m.applied.Load()
 	at := now - rnd.Int64N(40)
+	if last := m.changed[account].Load(); last > at &&
+		!m.lazy.HasNewerVersion(&TableChangeQuery{AccountId: account, Ts: physical(at)}) {
+		return fmt.Errorf("missed change %d of account %d after %d", last, account, at)
+	}
 	lookup := func(ts int64) (*TableItem, bool) {
 		item := &TableItem{AccountId: account, DatabaseId: modelDatabaseID(account), Name: name, Ts: physical(ts)}
 		return item, m.whole.GetTable(item)
@@ -301,7 +370,17 @@ func (m *accountModel) checkNewer(rnd *rand.Rand) error {
 
 func TestAccountsOnDemandMatchWholeCatalog(t *testing.T) {
 	// The budget holds about two of the six accounts.
-	m := newAccountModel(t, 20<<10)
+	testAccountsMatchWholeCatalog(t, 20<<10, nil)
+}
+
+func TestPartialAccountsMatchWholeCatalog(t *testing.T) {
+	m := testAccountsMatchWholeCatalog(t, 20<<10, func(account uint32) bool { return account%2 == 0 })
+	require.Greater(t, m.tableLoads.Load(), int64(modelTables))
+}
+
+func testAccountsMatchWholeCatalog(t *testing.T, budget int64, partial func(uint32) bool) *accountModel {
+	m := newAccountModel(t, budget)
+	m.partial = partial
 	for account := uint32(1); account <= modelAccounts; account++ {
 		m.createDatabase(1, account, modelDatabaseID(account), "db")
 	}
@@ -335,8 +414,11 @@ func TestAccountsOnDemandMatchWholeCatalog(t *testing.T) {
 		t.Error(err)
 	}
 	require.Greater(t, m.loads.Load(), int64(2*modelAccounts), "accounts must have been unloaded and loaded again")
+	require.Greater(t, m.complete.Load(), int64(1000), "too few comparisons")
 	requireWithinBudget(t, m.lazy)
-	require.Less(t, m.lazy.AccountCacheStats().Accounts, modelAccounts)
+	if partial == nil { // partial accounts are small
+		require.Less(t, m.lazy.AccountCacheStats().Accounts, modelAccounts)
+	}
 
 	// Unloading everything leaves nothing behind.
 	unloadAll(m.lazy)
@@ -346,6 +428,7 @@ func TestAccountsOnDemandMatchWholeCatalog(t *testing.T) {
 	require.Zero(t, m.lazy.tables.cpkeyIndex.Len())
 	require.Zero(t, m.lazy.databases.data.Len())
 	require.Zero(t, m.lazy.databases.cpkeyIndex.Len())
+	return m
 }
 
 // Readers find a loaded account without a lock. They must not find it before the
