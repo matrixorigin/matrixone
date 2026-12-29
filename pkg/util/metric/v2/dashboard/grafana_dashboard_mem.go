@@ -318,6 +318,12 @@ func (c *DashboardCreator) initCatalogCacheRow() dashboard.Option {
 		c.withGraph("Accounts", 3,
 			`sum(`+c.getMetricWithFilter("mo_catalog_cache_accounts", "")+`) by (`+c.by+`)`,
 			"{{ "+c.by+" }}", axis.Min(0)),
+		c.withGraph("Subscribed tables", 3,
+			`sum(`+c.getMetricWithFilter("mo_subscribed_tables_count", "")+`) by (`+c.by+`)`,
+			"{{ "+c.by+" }}", axis.Min(0)),
+		c.withGraph("Memory of subscribed tables", 3,
+			`sum(`+c.getMetricWithFilter("mo_subscribed_tables_bytes", "")+`) by (`+c.by+`)`,
+			"{{ "+c.by+" }}", axis.Unit("bytes"), axis.Min(0)),
 		c.withMultiGraph("Hits and misses per second", 3,
 			[]string{
 				perSecond("mo_catalog_cache_account_hit_total", ""),

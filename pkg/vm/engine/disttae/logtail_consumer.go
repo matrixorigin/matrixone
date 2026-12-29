@@ -15,11 +15,13 @@
 package disttae
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math/rand"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,8 +68,13 @@ const (
 	maxCheckRangeTableSubscribeSucceed  = int(maxTimeToCheckTableSubscribeSucceed / periodToCheckTableSubscribeSucceed)
 
 	// unsubscribe process related constants.
-	// unsubscribe process scan the table every 20 minutes, and unsubscribe table which was unused for 1 hour.
-	unsubscribeTimer = 1 * time.Hour
+	// A table that was unused for 1 hour is unsubscribed. If the tables need
+	// more memory than the budget, the least recently used ones are
+	// unsubscribed after subscriptionMinIdle.
+	unsubscribeTimer    = 1 * time.Hour
+	subscriptionMinIdle = 30 * time.Second
+	// accessTimePrecision limits how often a query writes the access time.
+	accessTimePrecision = 10 * time.Second
 
 	// gc blocks and BlockIndexByTSEntry in partition state
 	gcPartitionStateTimer = 1 * time.Hour
@@ -99,7 +106,7 @@ const (
 )
 
 var (
-	unsubscribeProcessTicker = 20 * time.Minute
+	unsubscribeProcessTicker = 20 * time.Second
 	gcPartitionStateTicker   = 20 * time.Minute
 	gcSnapshotTicker         = 20 * time.Minute // snapshot GC interval
 
@@ -664,6 +671,39 @@ func (c *PushClient) toSubscribeTable(
 	pendingOut ...*bool,
 ) (ps *logtailreplay.PartitionState, err error) {
 	return c.toSubscribeTableWithAccessTime(ctx, accId, tableID, tableName, dbID, dbName, nil, pendingOut...)
+}
+
+// subscribeForJob returns the state of a table for a background job. It is not a
+// use of the table: a subscription that only a job needed ends at the next sweep.
+func (c *PushClient) subscribeForJob(
+	ctx context.Context,
+	accId, tableID uint64,
+	tableName string,
+	dbID uint64,
+	dbName string,
+) (*logtailreplay.PartitionState, error) {
+	c.subscribed.rw.RLock()
+	ent := c.subscribed.m[tableID]
+	if ent != nil && ent.dbID == dbID && ent.state == Subscribed {
+		ps := c.eng.GetOrCreateLatestPart(ctx, accId, dbID, tableID).Snapshot()
+		c.subscribed.rw.RUnlock()
+		return ps, nil
+	}
+	c.subscribed.rw.RUnlock()
+
+	ps, err := c.toSubscribeTable(ctx, accId, tableID, tableName, dbID, dbName)
+	if err != nil {
+		return nil, err
+	}
+	if ent == nil {
+		c.subscribed.rw.RLock()
+		if created := c.subscribed.m[tableID]; created != nil && created.state == Subscribed {
+			// The next query that uses the table sets the time again.
+			created.lastTs.Store(0)
+		}
+		c.subscribed.rw.RUnlock()
+	}
+	return ps, nil
 }
 
 // accessTime is a caller-local idle-GC bookkeeping sample shared only across
@@ -1425,8 +1465,57 @@ func (c *PushClient) sendUnsubscribe(ctx context.Context, job unsubJob, backoff 
 	return err
 }
 
+// memoryCutoff returns the access time up to which tables must be unsubscribed
+// to come back to 7/8 of the budget, or 0 if the tables fit into it. Tables that
+// were used just now stay, even if they need more than the budget.
+func (c *PushClient) memoryCutoff(budget int) int64 {
+	type table struct{ lastTs, size int64 }
+	var tables []table
+	var ids [][2]uint64
+	c.subscribed.rw.RLock()
+	for id, ent := range c.subscribed.m {
+		tables = append(tables, table{lastTs: ent.lastTs.Load()})
+		ids = append(ids, [2]uint64{ent.dbID, id})
+	}
+	c.subscribed.rw.RUnlock()
+
+	parts := make([]*logtailreplay.Partition, len(ids))
+	c.eng.RLock()
+	for i, id := range ids {
+		parts[i] = c.eng.partitions[id]
+	}
+	c.eng.RUnlock()
+
+	total := int64(0)
+	for i, part := range parts {
+		if part != nil {
+			tables[i].size = int64(part.Snapshot().ApproxMemory())
+			total += tables[i].size
+		}
+	}
+	v2.SubscribedTablesGauge.Set(float64(len(tables)))
+	v2.SubscribedTablesBytesGauge.Set(float64(total))
+	if budget <= 0 || total <= int64(budget) {
+		return 0
+	}
+
+	slices.SortFunc(tables, func(a, b table) int { return cmp.Compare(a.lastTs, b.lastTs) })
+	newest := time.Now().Add(-subscriptionMinIdle).UnixNano()
+	cutoff := int64(0)
+	for _, t := range tables {
+		if total <= int64(budget)/8*7 || t.lastTs > newest {
+			break
+		}
+		cutoff = t.lastTs
+		total -= t.size
+	}
+	return cutoff
+}
+
 func (c *PushClient) doGCUnusedTable(ctx context.Context) {
-	cutoff := time.Now().Add(-unsubscribeTimer).UnixNano()
+	cutoff := max(
+		time.Now().Add(-unsubscribeTimer).UnixNano(),
+		c.memoryCutoff(c.eng.config.openTablesBudget))
 
 	// Phase 1: read phase, collect candidates
 	var toClean []unsubJob
@@ -1592,7 +1681,7 @@ func (c *PushClient) getSubscribedSnapshotAndPending(
 	}
 
 	now := time.Now().UnixNano()
-	if now-ent.lastTs.Load() > int64(time.Minute) {
+	if now-ent.lastTs.Load() > int64(accessTimePrecision) {
 		ent.lastTs.Store(now)
 	}
 	pending := ent.pendingTo.Load() != nil
@@ -1649,7 +1738,7 @@ func (c *PushClient) isSubscribedWithPendingAccessTime(
 			*accessTime = now
 		}
 	}
-	if now-ent.lastTs.Load() > int64(time.Minute) {
+	if now-ent.lastTs.Load() > int64(accessTimePrecision) {
 		ent.lastTs.Store(now)
 	}
 	pending := ent.pendingTo.Load() != nil
@@ -1686,7 +1775,7 @@ func (c *PushClient) getSubscribedSnapshotForPKCheck(
 	}
 
 	now := time.Now().UnixNano()
-	if now-ent.lastTs.Load() > int64(time.Minute) {
+	if now-ent.lastTs.Load() > int64(accessTimePrecision) {
 		ent.lastTs.Store(now)
 	}
 	pending := ent.pendingTo.Load() != nil
