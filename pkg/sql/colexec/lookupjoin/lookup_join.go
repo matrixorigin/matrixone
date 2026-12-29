@@ -107,6 +107,11 @@ func (op *LookupJoin) startRound(proc *process.Process) (bool, error) {
 			if key, err = op.keyFilter(proc); err != nil {
 				return false, err
 			}
+			if ctr.finalLookup {
+				// The filter owns a copy. Drop the vector sized for all
+				// probes, including duplicates, before building the hash table.
+				op.freeKeys(proc)
+			}
 			ctr.lookedUp += count
 		}
 	}

@@ -477,6 +477,15 @@ func TestLookupJoinFinalRound(t *testing.T) {
 			f := newFixture(t, [][][]int64{{{5}}, {{1, 2, 1, nullKey}, {3}}, {{4, 7}}, {}})
 			defer f.free(proc)
 			f.op.LastRound, f.op.RowsPerKey = tc.last, tc.rowsPerKey
+			open := f.op.Open
+			f.op.Open = func(p *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
+				if tc.filtered && len(f.opened) == 1 {
+					require.NotNil(t, key)
+					require.Nil(t, f.op.ctr.keys)
+					require.Nil(t, f.op.ctr.keyExec)
+				}
+				return open(p, scan, key)
+			}
 			for range 2 {
 				f.fanout = 8
 				f.endOfRound = func() {
