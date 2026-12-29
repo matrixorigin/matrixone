@@ -369,8 +369,46 @@ func TestReadConsumesTNShardNotFoundTxnError(t *testing.T) {
 		require.Nil(t, result)
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTNShardNotFound), err)
-		require.NotContains(t, err.Error(), "invalid txn error")
+		require.EqualError(t, err, moerr.NewTNShardNotFound(ctx, "tn-uuid", 1).Error())
 	})
+}
+
+func TestCommitConsumesTNShardNotFoundTxnError(t *testing.T) {
+	runOperatorTests(t, func(ctx context.Context, tc *txnOperator, ts *testTxnSender) {
+		tc.mu.txn.TNShards = []metadata.TNShard{{TNShardRecord: metadata.TNShardRecord{ShardID: 7}}}
+		cause := moerr.NewTNShardNotFound(ctx, "tn-uuid", 7)
+		ts.setManual(func(result *rpc.SendResult, err error) (*rpc.SendResult, error) {
+			require.NoError(t, err)
+			require.Len(t, result.Responses, 1)
+			resp := &result.Responses[0]
+			require.Equal(t, txn.TxnMethod_Commit, resp.Method)
+			require.True(t, resp.HasFlag(txn.SkipResponseFlag))
+			resp.Txn = nil
+			resp.TxnError = txn.WrapError(cause, 0)
+			return result, nil
+		})
+
+		err := tc.Commit(ctx)
+		require.EqualError(t, err, cause.Error())
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTNShardNotFound))
+		require.Empty(t, tc.mu.txn.CommitTS)
+		requests := ts.getLastRequests()
+		require.Len(t, requests, 1)
+		require.Equal(t, txn.TxnMethod_Commit, requests[0].Method)
+	})
+}
+
+func TestTNShardNotFoundErrorPayload(t *testing.T) {
+	tc := &txnOperator{}
+	cause := moerr.NewTNShardNotFoundNoCtx("", 7)
+	wrapped := txn.WrapError(cause, 0)
+	require.EqualError(t, tc.checkTxnError(wrapped, nil), cause.Error())
+
+	for _, payload := range [][]byte{nil, {0xff}, txn.WrapError(moerr.NewInternalErrorNoCtx("other"), 0).Error} {
+		wrapped.Error = payload
+		err := tc.checkTxnError(wrapped, nil)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTNShardNotFound), err)
+	}
 }
 
 func TestWrite(t *testing.T) {
