@@ -1467,6 +1467,12 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 		// Actual slice positions, not legacy overloadId labels, form wire IDs.
 		for index, ov := range fn.Overloads {
 			id := EncodeOverloadID(int32(fn.functionId), int32(index))
+			if fn.functionId == CAST && (index == 12 || index == 13) {
+				// These positions belong to 4.2-dev, not main's registry.
+				_, known := GetFunctionValueUnstableByID(id)
+				require.False(t, known, "reserved CAST overload %d must not dispatch", index)
+				continue
+			}
 			// Temporal bound helpers are statement-stable real-time scalars, not
 			// legacy volatile/no-fold functions. Their own scalar policy is tested
 			// independently in TestZoneMapTemporalHelperScalarPolicy.
@@ -2386,4 +2392,29 @@ func TestMixedBitSignedBetweenDomainlessBound(t *testing.T) {
 		require.Equal(t, args, mixedBitIntegerOperands(ctx, BETWEEN, args))
 	}
 	require.Equal(t, []types.Type{bit, untyped}, mixedBitIntegerOperands(ctx, EQUAL, []types.Type{bit, untyped}))
+}
+
+func TestCompactDateCastOverloadRegistration(t *testing.T) {
+	ctx := t.Context()
+	args := []types.Type{types.T_varchar.ToType(), types.T_date.ToType()}
+	ordinary := mustResolveFunction(t, ctx, "cast", args)
+	require.Equal(t, EncodeOverloadID(CAST, 0), ordinary.GetEncodedOverloadID())
+	for _, slot := range []int32{12, 13} {
+		_, err := GetFunctionByNameWithOverload(ctx, "cast", args, slot)
+		require.Error(t, err)
+		_, err = GetFunctionById(ctx, EncodeOverloadID(CAST, slot))
+		require.Error(t, err)
+	}
+	resolved, err := GetFunctionByNameWithOverload(ctx, "cast", args, CompactDateCastOverload)
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(CAST, 14), resolved.GetEncodedOverloadID())
+	_, err = GetFunctionById(ctx, resolved.GetEncodedOverloadID())
+	require.NoError(t, err)
+	for _, invalid := range [][]types.Type{
+		{types.T_varchar.ToType(), types.T_datetime.ToType()},
+		{types.T_decimal64.ToType(), types.T_date.ToType()},
+	} {
+		_, err = GetFunctionByNameWithOverload(ctx, "cast", invalid, CompactDateCastOverload)
+		require.Error(t, err)
+	}
 }

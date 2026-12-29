@@ -135,8 +135,7 @@ func datetimeString2Slow(dt Datetime, scale int32) string {
 // compact TIME values before callers choose a temporal parser. The separated
 // date grammar shares ParseDateCast's delimiter set and requires both date
 // separators; this keeps compact TIME fractions such as 1234.5 as durations.
-// Only eight- and fourteen-digit compact calendar forms can take precedence
-// here; a six-digit spelling can instead be an HHMMSS duration.
+// Compact dates and datetimes have exactly eight and fourteen digits.
 func IsCalendarStringCandidate(s string) bool {
 	// A complete colon clock is a duration even when its fields also look
 	// like a separated date. Decide the family before validating the fields:
@@ -374,18 +373,13 @@ func parseDatetime(ctx context.Context, s string, scale int32, kind *TemporalStr
 			if dtSepIdx == len(s)-1 {
 				return -1, temporalInvalidInput(ctx, s, observe)
 			}
-			// YYMMDD is a complete compact date, not a separated date/clock prefix.
-			dateText := strings.TrimSpace(s[:dtSepIdx])
-			if len(dateText) == 6 && isAllDigit(dateText) {
-				return -1, temporalInvalidInput(ctx, s, observe)
-			}
-			date, dateErr := parseDateCast(ctx, dateText, observe, nil)
+			date, dateErr := parseDateCast(ctx, s[:dtSepIdx], observe, nil)
 			if dateErr != nil || date == ZeroDate {
 				if kind != nil {
 					// The value parser exits before clock parsing for incomplete
 					// dates. Observe components and a valid surrogate clock only
 					// for classification; ordinary conversion keeps its error.
-					y, m, d, _, componentErr := parseDateCastComponentsObserved(ctx, dateText, observe, nil)
+					y, m, d, _, componentErr := parseDateCastComponentsObserved(ctx, strings.TrimSpace(s[:dtSepIdx]), observe, nil)
 					if componentErr == nil && observedCalendarFields(y, m, d) {
 						if _, clockErr := parseDatetime(ctx, "2000-01-01 "+s[dtSepIdx+1:], scale, nil, observe); clockErr == nil {
 							*kind = TemporalStringDatetime

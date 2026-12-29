@@ -189,37 +189,6 @@ func TestParseDateCast(t *testing.T) {
 	}
 }
 
-func TestParseDateCastCompactTwoDigitYear(t *testing.T) {
-	for _, tc := range []struct {
-		input string
-		want  string
-	}{
-		{"990101", "1999-01-01"},
-		{"690101", "2069-01-01"},
-		{"700101", "1970-01-01"},
-		{" 000229 ", "2000-02-29"},
-		{"000000", "0000-00-00"},
-		{"1230203", "0123-02-03"},
-		{"19990101", "1999-01-01"},
-		{"99-01-01", "1999-01-01"},
-	} {
-		t.Run(tc.input, func(t *testing.T) {
-			d, err := ParseDateCast(tc.input)
-			require.NoError(t, err)
-			require.Equal(t, tc.want, d.String())
-		})
-	}
-	for _, input := range []string{
-		"99010", "99010x", "９９０１０１", "010229", "991301",
-		"990232", "990000", "000000.0", "990101 12:34:56",
-	} {
-		t.Run(input, func(t *testing.T) {
-			_, err := ParseDateCast(input)
-			require.Error(t, err)
-		})
-	}
-}
-
 func TestParseDateCastForAssignmentReportsDiscardedClock(t *testing.T) {
 	for _, tc := range []struct {
 		value string
@@ -440,5 +409,42 @@ func Test_date_String(t *testing.T) {
 		chs := hundredToChars[i]
 		assert.Equal(t, uint8(x+'0'), chs[0])
 		assert.Equal(t, uint8(y+'0'), chs[1])
+	}
+}
+
+func TestExplicitCompactDateCast(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want string
+	}{
+		{"990101", "1999-01-01"},
+		{"690101", "2069-01-01"},
+		{"700101", "1970-01-01"},
+		{" 000229\t", "2000-02-29"},
+		{"000000", "0000-00-00"},
+		{"010229", ""},
+		{"991301", ""},
+		{"990101\t 12:34:56", ""},
+		{"９９０１０１", ""},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			got, err := ParseExplicitDateCast(tc.text)
+			if tc.want == "" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got.String())
+			}
+			// Shared grammars cannot reinterpret historical expressions.
+			_, err = ParseDateCast(tc.text)
+			require.Error(t, err)
+		})
+	}
+	for _, text := range []string{"00000000", "9990101", "19990101", "1999-01-01 12:34:56"} {
+		want, err := ParseDateCast(text)
+		require.NoError(t, err)
+		got, err := ParseExplicitDateCast(text)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
 	}
 }

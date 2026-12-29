@@ -75,6 +75,7 @@ type tableDumpExpressionVisitor struct {
 	hasIncompleteTemporal       bool
 	hasTimeString               bool
 	hasRadixCast                bool
+	hasDateCast                 bool
 	hasDatetimeFractionalString bool
 	hasBitType                  bool
 }
@@ -84,6 +85,7 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 
 	if cast, ok := e.(*tree.CastExpr); ok {
 		if typ, ok := cast.Type.(*tree.T); ok {
+			v.hasDateCast = v.hasDateCast || defines.MysqlType(typ.InternalType.Oid) == defines.MYSQL_TYPE_DATE
 			v.hasBitType = v.hasBitType || defines.MysqlType(typ.InternalType.Oid) == defines.MYSQL_TYPE_BIT
 		}
 		if typ, ok := cast.Type.(*tree.T); ok &&
@@ -361,6 +363,8 @@ const (
 	tableDumpBindingLegacyBinary                    tableDumpBindingMode = 1 << 32
 	tableDumpBindingV42Binary                       tableDumpBindingMode = 1 << 33
 	tableDumpBindingPreJSONInsertion                tableDumpBindingMode = 1 << 34
+	tableDumpBindingPreCompactDateCast              tableDumpBindingMode = 1 << 35
+	tableDumpBindingReleasedCompactDateCast         tableDumpBindingMode = 1 << 36
 	tableDumpBindingPreMixedBitInteger              tableDumpBindingMode = 1 << 37
 	tableDumpBindingReleasedMixedBitInteger         tableDumpBindingMode = 1 << 38
 	tableDumpBindingHistoricalJSON                                       = tableDumpBindingPreJSON | tableDumpBindingPreJSONInsertion
@@ -375,6 +379,8 @@ const (
 type tableDumpEnumSetOrdinalBindingKey struct{}
 
 type tableDumpLegacyClockKey struct{}
+
+type tableDumpCompactDateCastKey struct{}
 
 type tableDumpPreDatetimeFractionalComparisonKey struct{}
 
@@ -627,10 +633,32 @@ func tableDumpReferencesEnumSetColumn(expr *planpb.Expr) bool {
 	return found
 }
 
-// tableDumpReconstructReleasedJSONTypeMetadata restores the default text
-// provenance absent from the released JSON_TYPE expression trees. It runs only
-// on a newly rebound candidate; supplied catalog and archive bytes stay intact.
-func tableDumpReconstructReleasedJSONTypeMetadata(expr *planpb.Expr) *planpb.Expr {
+// tableDumpHasCompactDateCast identifies a resolved text-to-DATE call in a
+// persisted expression. The SQL origin alone also matches casts on numeric
+// and binary input, for which the historical DATE witness is irrelevant.
+func tableDumpHasCompactDateCast(expr *planpb.Expr) bool {
+	found := false
+	_ = planpb.VisitExprTree(expr, func(node *planpb.Expr) error {
+		if found || node.Typ.Id != int32(types.T_date) {
+			return nil
+		}
+		fn := node.GetF()
+		if fn == nil || fn.Func == nil || fn.RoutineCall != nil || len(fn.Args) != 2 || fn.Args[0] == nil {
+			return nil
+		}
+		id, overload := function.DecodeOverloadID(fn.Func.Obj)
+		found = id == function.CAST && (overload == 0 || overload == function.CompactDateCastOverload) &&
+			function.CompactDateCastSource(makeTypeByPlan2Expr(fn.Args[0]))
+		return nil
+	})
+	return found
+}
+
+// tableDumpReconstructReleasedTextMetadata restores default text provenance
+// absent from released JSON_TYPE and text-to-DATE expression trees. It runs
+// only on a newly rebound candidate; supplied catalog and archive bytes stay
+// intact and the verifier still checks the complete tree.
+func tableDumpReconstructReleasedTextMetadata(expr *planpb.Expr, dateCast bool) *planpb.Expr {
 	if expr == nil {
 		return nil
 	}
@@ -641,6 +669,10 @@ func tableDumpReconstructReleasedJSONTypeMetadata(expr *planpb.Expr) *planpb.Exp
 		}
 		if lit := node.GetLit(); lit != nil && lit.LiteralForm == planpb.StringLiteralForm_STRING_LITERAL_TEXT {
 			lit.LiteralForm = planpb.StringLiteralForm_STRING_LITERAL_NONE
+		}
+		if fn := node.GetF(); dateCast && fn.GetSyntaxExplicitCast() &&
+			(isCastOverload(node, 0) || isCastOverload(node, 1)) {
+			fn.SyntaxExplicitCast = false
 		}
 		return nil
 	})
@@ -669,6 +701,9 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		}
 		mode &^= tableDumpBindingLegacyBinary | tableDumpBindingV42Binary
 	}
+	dateCastEra := mode & (tableDumpBindingPreCompactDateCast | tableDumpBindingReleasedCompactDateCast)
+	bindCtx = context.WithValue(bindCtx, tableDumpCompactDateCastKey{}, dateCastEra)
+	mode &^= dateCastEra
 	if mode&(tableDumpBindingPreMixedBitInteger|tableDumpBindingReleasedMixedBitInteger) != 0 {
 		bindCtx = function.WithLegacyMixedBitIntegerBinding(bindCtx)
 		mode &^= tableDumpBindingPreMixedBitInteger | tableDumpBindingReleasedMixedBitInteger
@@ -1167,11 +1202,11 @@ func AnalyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 	return analyzeTableDumpBindingsWithCandidateVisitLimit(ctx, target, supplied, tableDumpMaxCandidateVisits)
 }
 
-// AnalyzeTableDumpWriteBindings reports whether a complete historical BIT
+// AnalyzeTableDumpWriteBindings reports whether a historical BIT or text-to-DATE
 // witness was needed. Publication of those dumps additionally requires that
 // the current loader can reconstruct the physical schema.
-func AnalyzeTableDumpWriteBindings(ctx CompilerContext, def *planpb.TableDef) (sensitive, historicalMixedBitInteger bool, err error) {
-	sensitive, err = analyzeTableDumpBindings(ctx, def, def, tableDumpMaxCandidateVisits, nil, nil, &historicalMixedBitInteger)
+func AnalyzeTableDumpWriteBindings(ctx CompilerContext, def *planpb.TableDef) (sensitive, needsSchemaReplay bool, err error) {
+	sensitive, err = analyzeTableDumpBindings(ctx, def, def, tableDumpMaxCandidateVisits, nil, nil, &needsSchemaReplay)
 	return
 }
 
@@ -1904,7 +1939,7 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 }
 
 func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.TableDef, candidateVisitLimit int,
-	recovery *tableDumpV1BindingRecovery, matchedReleasedPower, matchedHistoricalMixedBitInteger *bool,
+	recovery *tableDumpV1BindingRecovery, matchedReleasedPower, needsSchemaReplay *bool,
 ) (bool, error) {
 	if ctx == nil || target == nil {
 		return false, moerr.NewInvalidInputNoCtx("table dump binding context is unavailable")
@@ -2015,6 +2050,11 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				stmt.Free()
 				return false, moerr.NewInvalidInputNoCtx("table dump expression AST exceeds limit")
 			}
+			// Defaults may already be literals after folding. Their SQL origins
+			// are the only place the cast can still be discovered.
+			hasCompactDateCast := visit.hasDateCast &&
+				(item.kind == "default" || tableDumpHasCompactDateCast(item.expr) ||
+					supplied != nil && tableDumpHasCompactDateCast(want))
 			// Literal-only expressions can lose operand types during folding.
 			// Explicit BIT syntax provides a witness in that case. Column
 			// domains are still present in the complete bound expression.
@@ -2080,6 +2120,9 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				// A qualified label or independently proved released fingerprint fixes
 				// the complete v4.2 BINARY binding even when the new target is current.
 				releasedModes |= tableDumpBindingV42Binary
+			}
+			if verifiedRelease && hasCompactDateCast {
+				releasedModes |= tableDumpBindingReleasedCompactDateCast
 			}
 			if verifiedRelease && hasMixedBitInteger {
 				releasedModes |= tableDumpBindingReleasedMixedBitInteger
@@ -2290,6 +2333,19 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					modes = append(modes, mode|tableDumpBindingLegacyTemporalSelector)
 				}
 			}
+			if hasCompactDateCast {
+				if recovery != nil {
+					// The shipping writer pins DATE casts in a bound archive,
+					// so a SQL-only archive can only have the legacy contract.
+					v1Replay |= tableDumpBindingPreCompactDateCast
+				} else {
+					sensitive = true
+					for _, mode := range slices.Clone(modes) {
+						modes = append(modes, mode|tableDumpBindingPreCompactDateCast,
+							mode|tableDumpBindingReleasedCompactDateCast)
+					}
+				}
+			}
 			if hasMixedBitInteger && !verifiedRelease {
 				// Test each complete historical binding, including the
 				// declaration-scope variants. Unknown v1 bindings that differ
@@ -2370,8 +2426,8 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						}
 					}
 				}
-				if err == nil && bindingMode&tableDumpBindingReleasedJSONType != 0 {
-					result = tableDumpReconstructReleasedJSONTypeMetadata(result)
+				if err == nil && bindingMode&(tableDumpBindingReleasedJSONType|tableDumpBindingReleasedCompactDateCast) != 0 {
+					result = tableDumpReconstructReleasedTextMetadata(result, bindingMode&tableDumpBindingReleasedCompactDateCast != 0)
 				}
 				if fatal = ctx.GetContext().Err(); fatal != nil {
 					return nil, fatal
@@ -2420,13 +2476,16 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			var first *planpb.Expr
 			matchCandidate := func(mode tableDumpBindingMode, candidate *planpb.Expr) (accepted bool, matchErr error) {
 				defer func() {
-					if accepted && matchErr == nil {
-						if item.kind == "default" {
-							budget.rememberSession(proc.GetSessionInfo().TimeZone, proc.GetSessionInfo().LCTimeNames)
-						}
-						if matchedHistoricalMixedBitInteger != nil && mode&(tableDumpBindingPreMixedBitInteger|tableDumpBindingReleasedMixedBitInteger) != 0 {
-							*matchedHistoricalMixedBitInteger = true
-						}
+					if !accepted || matchErr != nil {
+						return
+					}
+					if item.kind == "default" {
+						budget.rememberSession(proc.GetSessionInfo().TimeZone, proc.GetSessionInfo().LCTimeNames)
+					}
+					const historical = tableDumpBindingPreMixedBitInteger | tableDumpBindingReleasedMixedBitInteger |
+						tableDumpBindingPreCompactDateCast | tableDumpBindingReleasedCompactDateCast
+					if needsSchemaReplay != nil && mode&historical != 0 {
+						*needsSchemaReplay = true
 					}
 				}()
 				if exactRelease {
@@ -2698,7 +2757,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					if v1Replay != 0 && !matched && err == nil && releasedModes == 0 &&
 						!sameTableDumpBoundExpression(want, candidate) {
 						// Prove the complete current target before restoring the
-						// SQL-only writer's radix or JSON insertion binding.
+						// SQL-only writer's historical binding.
 						legacyDependency := dependency
 						dependency = tableDumpDefaultSession{}
 						current, currentErr := bind(increment, mode&^v1Replay, zone, locale)

@@ -81,7 +81,6 @@ func TestCalendarCandidateCompactDurationBoundary(t *testing.T) {
 		calendar bool
 	}{
 		{"1234", false},
-		{"101112", false}, // Compact TIME keeps precedence in duration contexts.
 		{"0001234", false},
 		{"00001234", false},
 		{"00001234.5", false},

@@ -1859,6 +1859,12 @@ func rebindExplicitPreparedCast(ctx context.Context, original *Expr, args []*Exp
 		return nil, moerr.NewInternalError(ctx, "invalid prepared CAST arguments")
 	}
 	_, overload := planfunction.DecodeOverloadID(original.GetF().Func.Obj)
+	if overload == planfunction.CompactDateCastOverload &&
+		!planfunction.CompactDateCastSource(makeTypeByPlan2Expr(args[0])) {
+		// PREPARE initially binds an untyped marker as text. A typed protocol
+		// parameter must retain its own non-text conversion behavior.
+		return appendSyntaxExplicitCastBeforeExpr(ctx, args[0], args[1].Typ)
+	}
 	_, err := planfunction.GetFunctionByNameWithOverload(ctx, "cast", []types.Type{
 		makeTypeByPlan2Expr(args[0]), makeTypeByPlan2Expr(args[1]),
 	}, overload)

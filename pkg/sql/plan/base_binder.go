@@ -14733,12 +14733,18 @@ func appendExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType Type) 
 	return appendTemporalIntegerCast(ctx, expr, toType, nil)
 }
 
-// appendSyntaxExplicitCastBeforeExpr records syntax provenance while retaining
-// legacy overload 0 except for typed DATE conversions, which need overload 1's
-// SQL-mode-sensitive zero-date policy.
+// appendSyntaxExplicitCastBeforeExpr records syntax provenance and selects a
+// persisted overload identity. Legacy text-to-DATE expressions remain CAST.0.
 func appendSyntaxExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType Type) (*Expr, error) {
 	overload := int32(0)
-	if types.T(toType.Id) == types.T_date &&
+	var legacyDateCast tableDumpBindingMode
+	compactSource := types.T(toType.Id) == types.T_date && function.CompactDateCastSource(makeTypeByPlan2Expr(expr))
+	if compactSource && ctx != nil {
+		legacyDateCast, _ = ctx.Value(tableDumpCompactDateCastKey{}).(tableDumpBindingMode)
+	}
+	if compactSource && legacyDateCast == 0 {
+		overload = function.CompactDateCastOverload
+	} else if types.T(toType.Id) == types.T_date &&
 		(types.T(expr.Typ.Id) == types.T_date || types.T(expr.Typ.Id) == types.T_datetime) {
 		// The typed zero-date sentinel needs the expression CAST policy. The
 		// existing explicit overload keeps it distinct from assignment casts.
@@ -14749,7 +14755,9 @@ func appendSyntaxExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType 
 		return nil, err
 	}
 	if fn := cast.GetF(); fn != nil && fn.Func != nil && fn.Func.GetObjName() == "cast" {
-		fn.SyntaxExplicitCast = true
+		// Release-era bindings predate the syntax marker. Reproduce it on
+		// the trusted rebound tree, never on the supplied archive payload.
+		fn.SyntaxExplicitCast = !(compactSource && legacyDateCast&tableDumpBindingReleasedCompactDateCast != 0)
 	}
 	return cast, nil
 }

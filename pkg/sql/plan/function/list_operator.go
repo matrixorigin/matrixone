@@ -2459,6 +2459,12 @@ var supportedOperators = []FuncNew{
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				eval:       exactDecimalAggregateCast,
 			},
+			// Slots 12 and 13 are reserved by 4.2-dev.
+			CompactDateCastOverload: {
+				overloadId: int(CompactDateCastOverload),
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				eval:       newCompactDateCast,
+			},
 		},
 	},
 

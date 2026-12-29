@@ -1411,8 +1411,8 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 		Relations:               make([]tableDumpRelation, 0, len(refs)),
 	}
 	if tableDumpHasBoundExpressions(def) {
-		var sensitive, historicalMixedBitInteger bool
-		sensitive, historicalMixedBitInteger, err = sqlplan.AnalyzeTableDumpWriteBindings(ses.GetTxnCompileCtx(), def)
+		var sensitive, needsSchemaReplay bool
+		sensitive, needsSchemaReplay, err = sqlplan.AnalyzeTableDumpWriteBindings(ses.GetTxnCompileCtx(), def)
 		if err != nil {
 			return err
 		}
@@ -1423,7 +1423,7 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 				return err
 			}
 		}
-		if historicalMixedBitInteger {
+		if needsSchemaReplay {
 			// A bound expression can be authentic even when its CREATE
 			// declaration cannot reconstruct the physical schema. Do not
 			// publish an archive that the current loader would reject.

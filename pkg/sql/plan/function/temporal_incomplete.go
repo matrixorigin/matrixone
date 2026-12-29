@@ -49,11 +49,7 @@ func parseIncompleteCalendar(value string) (incompleteCalendar, bool) {
 		dateText = s[:8]
 		clockText = " " + s[8:10] + ":" + s[10:12] + ":" + s[12:]
 	} else if sep := strings.IndexAny(s, " T"); sep >= 0 {
-		// Like ParseDatetime, only accept YYMMDD as a complete compact date.
-		dateText, clockText = strings.TrimSpace(s[:sep]), s[sep:]
-		if len(dateText) == 6 && isAllDigits(dateText) {
-			return incompleteCalendar{}, false
-		}
+		dateText, clockText = s[:sep], s[sep:]
 	}
 	year, month, day, err := types.ParseDateCastComponents(dateText)
 	if err != nil || (month != 0 && day != 0) || (year == 0 && month == 0 && day == 0) {

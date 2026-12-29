@@ -111,18 +111,11 @@ func parseDateCastComponentsObserved(ctx context.Context, s string, observe bool
 	if isZeroDatetimeString(s) {
 		return 0, 0, 0, true, nil
 	}
-	if len(s) < 6 && isAllDigit(s) {
+	if len(s) < 7 && isAllDigit(s) {
 		return 0, 0, 0, false, temporalInvalidArg(ctx, "parsedate", s, observe)
 	}
 	var year, month, day int64
-	if len(s) == 6 && isAllDigit(s) {
-		if s == "000000" {
-			return 0, 0, 0, true, nil
-		}
-		year = normalizeDateCastYear(int64(s[0]-'0')*10+int64(s[1]-'0'), 2)
-		month = int64(s[2]-'0')*10 + int64(s[3]-'0')
-		day = int64(s[4]-'0')*10 + int64(s[5]-'0')
-	} else if len(s) == 7 && isAllDigit(s) {
+	if len(s) == 7 && isAllDigit(s) {
 		year = int64(s[0]-'0')*100 + int64(s[1]-'0')*10 + int64(s[2]-'0')
 		month = int64(s[3]-'0')*10 + int64(s[4]-'0')
 		day = int64(s[5]-'0')*10 + int64(s[6]-'0')
@@ -344,9 +337,29 @@ func parseFixedDateCast(s string) (Date, bool) {
 // the format we need to support:
 // 1.yyyy-mm-dd hh:mm:ss.ms or yyyy-mm-dd hh:mm: or yyyy-mm-dd hh:mm
 // 2.yyyy-mm-dd
-// 3.yyyymmdd or yymmdd
+// 3.yyyymmdd
 func ParseDateCast(s string) (Date, error) {
 	return ParseDateCastWithContext(defaultParseContext, s)
+}
+
+// ParseExplicitDateCast adds the standalone YYMMDD spelling for newly bound
+// explicit text casts. Persisted overloads, assignments and other temporal
+// parsers must keep using ParseDateCast and its existing grammar.
+func ParseExplicitDateCast(s string) (Date, error) {
+	s = strings.TrimSpace(s)
+	if len(s) == 6 && isAllDigit(s) {
+		if s == "000000" {
+			return ZeroDate, nil
+		}
+		year := int32(normalizeDateCastYear(int64(s[0]-'0')*10+int64(s[1]-'0'), 2))
+		month := uint8(s[2]-'0')*10 + uint8(s[3]-'0')
+		day := uint8(s[4]-'0')*10 + uint8(s[5]-'0')
+		if ValidDate(year, month, day) {
+			return DateFromCalendar(year, month, day), nil
+		}
+		return 0, temporalInvalidArg(defaultParseContext, "parsedate", s, false)
+	}
+	return parseTrimmedDateCast(defaultParseContext, s, false, nil)
 }
 
 // ParseDateCastWithContext parses with the caller's error reporting context.
@@ -363,7 +376,10 @@ func ParseDateCastForAssignment(s string) (Date, bool, error) {
 }
 
 func parseDateCast(ctx context.Context, s string, observe bool, discardedClock *bool) (Date, error) {
-	s = strings.TrimSpace(s)
+	return parseTrimmedDateCast(ctx, strings.TrimSpace(s), observe, discardedClock)
+}
+
+func parseTrimmedDateCast(ctx context.Context, s string, observe bool, discardedClock *bool) (Date, error) {
 	if len(s) > 0 && s[0] == '0' && isZeroDatetimeString(s) {
 		return ZeroDate, nil
 	}

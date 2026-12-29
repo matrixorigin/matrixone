@@ -25,19 +25,24 @@ select id, cast(v as date) as parsed from dates order by id;
 select id from dates where cast(v as date) = cast('1999-01-01' as date) order by id;
 ➤ id[4,32,0]  𝄀
 1
-select cast('990101' as date) as literal_date;
-➤ literal_date[91,10,0]  𝄀
-1999-01-01
+select cast('990101' as date) as literal_date, cast(' 990101 ' as date) as trimmed_literal_date;
+➤ literal_date[91,10,0]  ¦  trimmed_literal_date[91,10,0]  𝄀
+1999-01-01  ¦  1999-01-01
 prepare compact_date_param from 'select cast(? as date) as param_date';
 set @compact_date_value = '990101';
 execute compact_date_param using @compact_date_value;
 ➤ param_date[91,10,0]  𝄀
 1999-01-01
 deallocate prepare compact_date_param;
-update dates set d = v where id = 1;
+update dates set d = cast(v as date) where id = 1;
 select d from dates where id = 1;
 ➤ d[91,10,0]  𝄀
 1999-01-01
+update dates set d = v where id = 2;
+invalid argument parsedate, bad value 690101
+select d from dates where id = 2;
+➤ d[91,10,0]  𝄀
+null
 select cast(cast('000000' as date) as char) as short_zero,
 cast(cast('00000000' as date) as char) as long_zero;
 ➤ short_zero[12,65535,0]  ¦  long_zero[12,65535,0]  𝄀
@@ -47,20 +52,29 @@ select cast(cast('000000' as date) as char) as short_zero,
 cast(cast('00000000' as date) as char) as long_zero;
 ➤ short_zero[12,65535,0]  ¦  long_zero[12,65535,0]  𝄀
 null  ¦  null
-select cast('990101' as datetime) as midnight,
+select cast('990101' as datetime) as unchanged_datetime,
 cast('101112' as time) as duration,
 cast('990101 12:34:56' as datetime) as mixed_datetime,
 date_format('990001 12:34:56', '%Y-%m-%d %T') as mixed_incomplete;
-➤ midnight[93,19,0]  ¦  duration[92,10,0]  ¦  mixed_datetime[93,19,0]  ¦  mixed_incomplete[12,19,0]  𝄀
-1999-01-01 00:00:00  ¦  10:11:12  ¦  null  ¦  null
+➤ unchanged_datetime[93,19,0]  ¦  duration[92,10,0]  ¦  mixed_datetime[93,19,0]  ¦  mixed_incomplete[12,19,0]  𝄀
+null  ¦  10:11:12  ¦  null  ¦  null
 select cast(concat('990101', char(9), ' 12:34:56') as datetime) as mixed_tab,
 cast(concat('990101', char(10), 'T12:34:56') as datetime) as mixed_lf,
 date_format(concat('990001', char(9), ' 12:34:56'), '%Y-%m-%d %T') as partial_tab,
 date_format(concat('990001', char(10), 'T12:34:56'), '%Y-%m-%d %T') as partial_lf,
-cast(concat(char(9), '990101', char(10)) as datetime) as trimmed_date,
+cast(concat(char(9), '990101', char(10)) as date) as binary_source,
 cast(concat('19990101', char(9), ' 12:34:56') as datetime) as full_date,
 cast(concat(char(9), '101112', char(10)) as time) as trimmed_time;
-➤ mixed_tab[93,19,0]  ¦  mixed_lf[93,19,0]  ¦  partial_tab[12,19,0]  ¦  partial_lf[12,19,0]  ¦  trimmed_date[93,19,0]  ¦  full_date[93,19,0]  ¦  trimmed_time[92,10,0]  𝄀
-null  ¦  null  ¦  null  ¦  null  ¦  1999-01-01 00:00:00  ¦  1999-01-01 12:34:56  ¦  10:11:12
+➤ mixed_tab[93,19,0]  ¦  mixed_lf[93,19,0]  ¦  partial_tab[12,19,0]  ¦  partial_lf[12,19,0]  ¦  binary_source[91,10,0]  ¦  full_date[93,19,0]  ¦  trimmed_time[92,10,0]  𝄀
+null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  1999-01-01 12:34:56  ¦  10:11:12
+select cast(cast(990101 as decimal(6,0)) as datetime);
+invalid input: invalid datetime value 990101
+select cast(cast(990101 as decimal(6,0)) as timestamp);
+invalid argument parse timestamp, bad value 990101
+select cast(cast(990101 as decimal(6,0)) as date);
+invalid argument operator cast, bad value [DECIMAL64 DATE]
+select cast(cast(990101 as decimal(6,0)) as time);
+➤ cast(cast(990101 as decimal(6)) as time)[92,10,0]  𝄀
+99:01:01
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;

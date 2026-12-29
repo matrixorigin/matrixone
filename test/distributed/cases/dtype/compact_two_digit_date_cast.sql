@@ -1,6 +1,6 @@
 -- @suite
 -- @case
--- @desc:Compact YYMMDD text uses the DATE grammar in projection, filters and assignments.
+-- @desc:Newly bound explicit text-to-DATE casts accept YYYYMMDD and YYMMDD without changing historical temporal conversions.
 -- @label:bvt
 
 drop database if exists compact_date_cast;
@@ -18,13 +18,16 @@ select cast(v as date) as parsed, str_to_date(v, '%y%m%d') as reference_date
 show warnings;
 select id, cast(v as date) as parsed from dates order by id;
 select id from dates where cast(v as date) = cast('1999-01-01' as date) order by id;
-select cast('990101' as date) as literal_date;
+select cast('990101' as date) as literal_date, cast(' 990101 ' as date) as trimmed_literal_date;
 prepare compact_date_param from 'select cast(? as date) as param_date';
 set @compact_date_value = '990101';
 execute compact_date_param using @compact_date_value;
 deallocate prepare compact_date_param;
-update dates set d = v where id = 1;
+-- An explicit CAST is a separate contract from assignment conversion.
+update dates set d = cast(v as date) where id = 1;
 select d from dates where id = 1;
+update dates set d = v where id = 2;
+select d from dates where id = 2;
 
 -- Six zeros use the same mode policy as the established compact zero date.
 select cast(cast('000000' as date) as char) as short_zero,
@@ -33,20 +36,25 @@ set session sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ENGINE_SUBSTITUTION'
 select cast(cast('000000' as date) as char) as short_zero,
        cast(cast('00000000' as date) as char) as long_zero;
 
--- Standalone DATETIME uses midnight; TIME and mixed spellings retain their grammar.
-select cast('990101' as datetime) as midnight,
+-- DATETIME, TIMESTAMP and TIME retain their previous input grammars.
+select cast('990101' as datetime) as unchanged_datetime,
        cast('101112' as time) as duration,
        cast('990101 12:34:56' as datetime) as mixed_datetime,
        date_format('990001 12:34:56', '%Y-%m-%d %T') as mixed_incomplete;
 
--- The split date prefix must be normalized before checking compact width.
+-- This change must not widen any mixed datetime or incomplete-calendar grammar.
 select cast(concat('990101', char(9), ' 12:34:56') as datetime) as mixed_tab,
-cast(concat('990101', char(10), 'T12:34:56') as datetime) as mixed_lf,
-date_format(concat('990001', char(9), ' 12:34:56'), '%Y-%m-%d %T') as partial_tab,
-date_format(concat('990001', char(10), 'T12:34:56'), '%Y-%m-%d %T') as partial_lf,
-cast(concat(char(9), '990101', char(10)) as datetime) as trimmed_date,
-cast(concat('19990101', char(9), ' 12:34:56') as datetime) as full_date,
-cast(concat(char(9), '101112', char(10)) as time) as trimmed_time;
+       cast(concat('990101', char(10), 'T12:34:56') as datetime) as mixed_lf,
+       date_format(concat('990001', char(9), ' 12:34:56'), '%Y-%m-%d %T') as partial_tab,
+       date_format(concat('990001', char(10), 'T12:34:56'), '%Y-%m-%d %T') as partial_lf,
+       cast(concat(char(9), '990101', char(10)) as date) as binary_source,
+       cast(concat('19990101', char(9), ' 12:34:56') as datetime) as full_date,
+       cast(concat(char(9), '101112', char(10)) as time) as trimmed_time;
+
+select cast(cast(990101 as decimal(6,0)) as datetime);
+select cast(cast(990101 as decimal(6,0)) as timestamp);
+select cast(cast(990101 as decimal(6,0)) as date);
+select cast(cast(990101 as decimal(6,0)) as time);
 
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;
