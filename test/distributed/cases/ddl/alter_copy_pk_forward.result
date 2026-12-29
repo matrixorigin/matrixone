@@ -1,0 +1,226 @@
+drop database if exists alter_copy_pk_forward;
+create database alter_copy_pk_forward;
+use alter_copy_pk_forward;
+create table a(id int, payload int);
+insert into a values(1,10);
+alter table a algorithm=copy, add primary key(k), add column k int not null default 7;
+select id,payload,k from a;
+➤ id[4,32,0]  ¦  payload[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  10  ¦  7
+insert into a values(2,20,7);
+Duplicate entry '7' for key 'k'
+select count(*) as rows_after_duplicate from a;
+➤ rows_after_duplicate[-5,64,0]  𝄀
+1
+create table b(id int,v int,key ix(v));
+insert into b values(1,10),(2,20);
+alter table b algorithm=copy, add primary key(k), rename column id to k;
+select k,v from b force index(ix) order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20
+insert into b values(1,99);
+Duplicate entry '1' for key 'k'
+create table c(id int,v int);
+insert into c values(1,10),(2,20);
+alter table c algorithm=copy, add primary key(id,k), add column k int not null default 7;
+select id,v,k from c order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  10  ¦  7  𝄀
+2  ¦  20  ¦  7
+insert into c values(1,77,7);
+Duplicate entry '(1,7)' for key '(id,k)'
+create table d(id int,v int);
+insert into d values(1,10),(1,20);
+alter table d algorithm=copy, add primary key(k), change column id k int;
+Duplicate entry '1' for key 'k'
+select id,v from d order by v;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+1  ¦  20
+create table e(id int,v int);
+insert into e values(1,10),(2,20);
+alter table e algorithm=copy, rename column id to k, add primary key(k);
+select k,v from e order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20
+alter table e algorithm=copy, drop primary key, add primary key(no_such_column), add column x int;
+Key column 'no_such_column' doesn't exist in table
+select k,v from e order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20
+create table f(id int);
+insert into f values(12);
+alter table f algorithm=copy, add primary key(k), add column k int not null default 7, rename column k to z;
+select id,z from f;
+➤ id[4,32,0]  ¦  z[4,32,0]  𝄀
+12  ¦  7
+insert into f values(13,7);
+Duplicate entry '7' for key 'z'
+insert into f values(13,null);
+Column 'z' cannot be null
+select id,z from f;
+➤ id[4,32,0]  ¦  z[4,32,0]  𝄀
+12  ¦  7
+create table g(a int,v int);
+insert into g values(1,10),(2,20);
+alter table g algorithm=copy, add primary key(a,k), rename column a to b, add column a int default 9, add column k int not null default 7;
+select b,a,k,v from g order by b;
+➤ b[4,32,0]  ¦  a[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  9  ¦  7  ¦  10  𝄀
+2  ¦  9  ¦  7  ¦  20
+insert into g(b,a,k,v) values(1,99,7,30);
+Duplicate entry '(1,7)' for key '(b,k)'
+insert into g(b,a,k,v) values(3,9,7,30);
+select b,a,k,v from g order by b;
+➤ b[4,32,0]  ¦  a[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  9  ¦  7  ¦  10  𝄀
+2  ¦  9  ¦  7  ¦  20  𝄀
+3  ¦  9  ¦  7  ¦  30
+create table h(a text,v int);
+insert into h values('one',1),('two',2);
+alter table h algorithm=copy, add primary key(a,k), modify column a varchar(32), add column k int not null default 7;
+select a,k,v from h order by v;
+➤ a[12,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+one  ¦  7  ¦  1  𝄀
+two  ¦  7  ¦  2
+insert into h(a,k,v) values('one',7,3);
+Duplicate entry '(one,7)' for key '(a,k)'
+create table i(v int);
+insert into i values(1);
+alter table i algorithm=copy, add primary key(k), add column k varchar(32) not null default 'key', modify column k text;
+not supported: text type in primary key
+select v from i;
+➤ v[4,32,0]  𝄀
+1
+create table j(a int,v int);
+insert into j values(1,10),(2,20);
+alter table j algorithm=copy, add primary key(k), add column k int not null default 7, drop primary key, add primary key(a);
+select a,v,k from j order by a;
+➤ a[4,32,0]  ¦  v[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  10  ¦  7  𝄀
+2  ¦  20  ¦  7
+insert into j(a,v,k) values(1,99,8);
+Duplicate entry '1' for key 'a'
+alter table g algorithm=copy, add primary key((b+1));
+Multiple primary key defined
+create table expression_pk(v int);
+insert into expression_pk values(1);
+alter table expression_pk algorithm=copy, add primary key((v+1));
+not supported: expression in primary key
+select v from expression_pk;
+➤ v[4,32,0]  𝄀
+1
+create table pk_def_m(v int);
+insert into pk_def_m values(1);
+alter table pk_def_m algorithm=copy, add primary key(k), add column k int default 7, modify column k int default null;
+All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead
+select v from pk_def_m;
+➤ v[4,32,0]  𝄀
+1
+alter table pk_def_m algorithm=copy, add primary key(k), add column k int default 7, change column k z int null;
+All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead
+select v from pk_def_m;
+➤ v[4,32,0]  𝄀
+1
+alter table pk_def_m algorithm=copy, add primary key(k), add column k int default 7, modify column k int default 8;
+select v,k from pk_def_m;
+➤ v[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  8
+show create table pk_def_m;
+➤ Table[12,8,0]  ¦  Create Table[12,101,0]  𝄀
+pk_def_m  ¦  CREATE TABLE `pk_def_m` (
+  `v` int DEFAULT NULL,
+  `k` int NOT NULL DEFAULT 8,
+  PRIMARY KEY (`k`)
+)
+create table pk_def_r(a int,v int);
+insert into pk_def_r values(1,10),(2,20);
+alter table pk_def_r algorithm=copy, add primary key(a,k), rename column a to b, change column b z int null, add column k int not null default 7;
+All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead
+select a,v from pk_def_r order by a;
+➤ a[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20
+alter table pk_def_r algorithm=copy, add primary key(a,k), rename column a to b, add column a int default 9, alter column a set default null, add column k int not null default 7;
+select b,a,k,v from pk_def_r order by b;
+➤ b[4,32,0]  ¦  a[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  null  ¦  7  ¦  10  𝄀
+2  ¦  null  ¦  7  ¦  20
+create table pk_def_old(a int default null,v int);
+insert into pk_def_old values(1,10),(2,20);
+alter table pk_def_old algorithm=copy, add primary key(a,k), add column k int not null default 7;
+show create table pk_def_old;
+➤ Table[12,10,0]  ¦  Create Table[12,127,0]  𝄀
+pk_def_old  ¦  CREATE TABLE `pk_def_old` (
+  `a` int NOT NULL,
+  `v` int DEFAULT NULL,
+  `k` int NOT NULL DEFAULT 7,
+  PRIMARY KEY (`a`,`k`)
+)
+select a,k,v from pk_def_old order by a;
+➤ a[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  7  ¦  10  𝄀
+2  ¦  7  ¦  20
+insert into pk_def_old(a,k,v) values(null,7,30);
+Column 'a' cannot be null
+create table pk_def_old_control(a int default null,v int);
+insert into pk_def_old_control values(1,10),(2,20);
+alter table pk_def_old_control algorithm=copy, add column k int not null default 7, add primary key(a,k);
+show create table pk_def_old_control;
+➤ Table[12,18,0]  ¦  Create Table[12,135,0]  𝄀
+pk_def_old_control  ¦  CREATE TABLE `pk_def_old_control` (
+  `a` int NOT NULL,
+  `v` int DEFAULT NULL,
+  `k` int NOT NULL DEFAULT 7,
+  PRIMARY KEY (`a`,`k`)
+)
+select a,k,v from pk_def_old_control order by a;
+➤ a[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  7  ¦  10  𝄀
+2  ¦  7  ¦  20
+insert into pk_def_old_control(a,k,v) values(null,7,30);
+Column 'a' cannot be null
+create table pk_optional_rename(id int primary key,a int,v int);
+insert into pk_optional_rename values(1,10,20);
+alter table pk_optional_rename algorithm=copy, drop column id, add primary key(k), rename column a to b, add column k int not null default 7;
+select b,v,k from pk_optional_rename;
+➤ b[4,32,0]  ¦  v[4,32,0]  ¦  k[4,32,0]  𝄀
+10  ¦  20  ¦  7
+insert into pk_optional_rename(b,v,k) values(11,21,7);
+Duplicate entry '7' for key 'k'
+create table pk_optional_change(id int primary key,a int,v int,key ix(v));
+insert into pk_optional_change values(1,10,20),(2,11,21);
+alter table pk_optional_change algorithm=copy, drop column id, add primary key(a,k), change column a b int, add column id int default 9, add column k int not null default 7;
+select b,v,id,k from pk_optional_change force index(ix) order by b;
+➤ b[4,32,0]  ¦  v[4,32,0]  ¦  id[4,32,0]  ¦  k[4,32,0]  𝄀
+10  ¦  20  ¦  9  ¦  7  𝄀
+11  ¦  21  ¦  9  ¦  7
+insert into pk_optional_change(b,v,id,k) values(10,22,99,7);
+Duplicate entry '(10,7)' for key '(b,k)'
+create table pk_optional_keyless(id int primary key,a int,v int);
+insert into pk_optional_keyless values(1,10,20);
+alter table pk_optional_keyless algorithm=copy, drop column id, rename column a to b;
+select b,v from pk_optional_keyless;
+➤ b[4,32,0]  ¦  v[4,32,0]  𝄀
+10  ¦  20
+insert into pk_optional_keyless values(10,20);
+select count(*) from pk_optional_keyless;
+➤ count(*)[-5,64,0]  𝄀
+2
+create table pk_optional_double(id int primary key,a int,v int);
+insert into pk_optional_double values(1,10,20);
+alter table pk_optional_double algorithm=copy, drop column id, drop primary key;
+Can't DROP 'PRIMARY'; check that column/key exists
+select id,a,v from pk_optional_double;
+➤ id[4,32,0]  ¦  a[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  ¦  20
+alter table pk_optional_double algorithm=copy, drop column id, add primary key(k), rename column a to b, add column k int not null default 7, drop primary key, add primary key(b);
+select b,v,k from pk_optional_double;
+➤ b[4,32,0]  ¦  v[4,32,0]  ¦  k[4,32,0]  𝄀
+10  ¦  20  ¦  7
+insert into pk_optional_double(b,v,k) values(10,99,8);
+Duplicate entry '10' for key 'b'
+drop database alter_copy_pk_forward;
