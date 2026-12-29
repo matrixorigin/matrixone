@@ -50,6 +50,7 @@ type snapshotClient struct {
 	reports  map[string]*query.Response
 	deadline time.Time
 	released int
+	fences   int
 }
 
 func (c *snapshotClient) NewRequest(method query.CmdMethod) *query.Request {
@@ -70,6 +71,9 @@ func (c *snapshotClient) SendMessage(ctx context.Context, address string, req *q
 	if !ok {
 		return nil, context.DeadlineExceeded
 	}
+	if req.GCRemoteFence != nil {
+		c.fences++
+	}
 	if f := req.GCRemoteFence; f != nil && report.GetMinTimestampResponse() != nil {
 		require.Equal(c.t, report.MinTimestampResponse.CNID, f.CNID)
 		require.Equal(c.t, report.MinTimestampResponse.GCGeneration, f.Generation)
@@ -85,7 +89,8 @@ func TestGCMinActiveSnapshot(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		got, err := s.probeGCReaders(ctx, hk.details, types.TS{})
+		got, err := s.observeGCReaders(ctx)
+		require.Zero(t, cli.fences)
 		if fail {
 			require.Error(t, err)
 		} else {
@@ -95,7 +100,9 @@ func TestGCMinActiveSnapshot(t *testing.T) {
 		cli.deadline = time.Time{}
 	}
 	hk.err = context.Canceled
-	_, err := s.minActiveSnapshot(t.Context(), types.BuildTS(5, 0))
+	_, err := s.observeGCReaders(t.Context())
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = s.minActiveSnapshot(t.Context(), types.BuildTS(5, 0))
 	require.ErrorIs(t, err, context.Canceled)
 	hk.err = nil
 	check(types.TS{}, true)
@@ -115,11 +122,17 @@ func TestGCMinActiveSnapshot(t *testing.T) {
 	hk.details.CNStores[0].GCGeneration = live.Generation
 	check(types.TS{}, false)
 	require.Equal(t, 1, cli.released)
+	peer := add("peer", types.BuildTS(11, 0))
+	hk.details.CNStores = append(hk.details.CNStores, pb.CNStore{
+		UUID: peer.CNID, QueryAddress: peer.QueryAddress, GCGeneration: peer.Generation,
+	})
+	check(types.BuildTS(11, 0), false)
+	require.Equal(t, 3, cli.released)
 	// These two readers left the routing set before the very first probe.
 	add("old", types.BuildTS(10, 5))
 	oldest := add("oldest", types.BuildTS(10, 2))
 	check(types.BuildTS(10, 2), false)
-	require.Equal(t, 4, cli.released)
+	require.Equal(t, 7, cli.released)
 	cli.reports["oldest"].MinTimestampResponse.MinTimestamp = types.TS{}.ToTimestamp()
 	check(types.BuildTS(10, 5), false)
 	cli.reports["oldest"].MinTimestampResponse.GCGeneration = uuid.NewString()
@@ -129,6 +142,8 @@ func TestGCMinActiveSnapshot(t *testing.T) {
 	check(types.TS{}, true)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
+	_, err = s.observeGCReaders(ctx)
+	require.ErrorIs(t, err, context.Canceled)
 	_, err = s.minActiveSnapshot(ctx, types.BuildTS(5, 0))
 	require.ErrorIs(t, err, context.Canceled)
 }
