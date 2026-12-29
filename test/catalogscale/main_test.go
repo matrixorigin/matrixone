@@ -68,6 +68,8 @@ func TestCheckLimits(t *testing.T) {
 	stats[stepSelectKey].add(20 * time.Millisecond)
 	require.NoError(t, check(l, &stats, 0))
 	require.ErrorContains(t, check(l, &stats, 2), "2 operations failed")
+	stats[stepFirstQuery].add(600 * time.Millisecond)
+	require.ErrorContains(t, check(l, &stats, 0), "connect + first query p99")
 	stats[stepColdSelect] = histogram{}
 	stats[stepColdSelect].add(100 * time.Millisecond)
 	err := check(l, &stats, 0)
@@ -182,7 +184,7 @@ func TestPassIsTheLastWord(t *testing.T) {
 }
 
 func TestInterruptedRunFails(t *testing.T) {
-	c := &config{connector: sqldriver.NewConnector, accounts: 1, databases: 1, tables: 1, sessions: 1, tablesPerVisit: 1, rounds: 1,
+	c := &config{environment: realEnvironment, accounts: 1, databases: 1, tables: 1, sessions: 1, tablesPerVisit: 1, rounds: 1,
 		addrs: []string{"127.0.0.1:1"}, duration: time.Minute, timeout: time.Second}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

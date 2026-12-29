@@ -49,9 +49,17 @@ type config struct {
 	processes []process
 	limits    limits
 
-	// connector is mysql.NewConnector, or the fake database of a test.
-	connector func(*mysql.Config) (driver.Connector, error)
+	environment
 }
+
+// environment is what a test replaces.
+type environment struct {
+	connector func(*mysql.Config) (driver.Connector, error)
+	// limitRun returns the context of a workload with this duration.
+	limitRun func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+}
+
+var realEnvironment = environment{mysql.NewConnector, context.WithTimeout}
 
 // printf writes a line of the report.
 func printf(format string, args ...any) {
@@ -59,17 +67,17 @@ func printf(format string, args ...any) {
 }
 
 func main() {
-	if err := run(os.Args[1:], mysql.NewConnector); err != nil {
+	if err := run(os.Args[1:], realEnvironment); err != nil {
 		fmt.Fprintln(os.Stderr, "catalogscale:", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, connector func(*mysql.Config) (driver.Connector, error)) error {
+func run(args []string, env environment) error {
 	if len(args) == 0 || (args[0] != "create" && args[0] != "run") {
 		return fmt.Errorf("usage: catalogscale create|run [flags]")
 	}
-	cfg := config{connector: connector}
+	cfg := config{environment: env}
 	var addrs, processes string
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.StringVar(&addrs, "addr", "127.0.0.1:6001", "comma-separated SQL addresses; sessions are spread over them")

@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	sqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
@@ -35,9 +36,41 @@ type fakeDatabase struct {
 	sync.Mutex
 	accounts map[string]map[string]fakeTable // account -> db.table -> rows
 	logins   int
+	// done runs before each login and statement, and returns true to end the
+	// workload. So its length does not depend on time.
+	done func() bool
+	end  context.CancelFunc
+	seen map[string]int // statements of each account in the workload
 	// before runs ahead of each statement. An error is the result of the
 	// statement, and skip makes it succeed without doing anything.
 	before func(query string) (skip bool, err error)
+}
+
+func (db *fakeDatabase) environment() environment {
+	return environment{db.connector, func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		db.Lock()
+		defer db.Unlock()
+		ctx, db.end = context.WithCancel(ctx)
+		db.seen = make(map[string]int)
+		return ctx, db.end
+	}}
+}
+
+func (db *fakeDatabase) checkDoneLocked() {
+	if db.end != nil && db.done() {
+		db.end()
+	}
+}
+
+// eachAccountUsed ends a workload in which every account had many statements.
+// The hot session has one account, so others have used the rest.
+func (db *fakeDatabase) eachAccountUsed() bool {
+	for account := range 3 {
+		if db.seen[fmt.Sprintf("scale%06d", account)] < 200 {
+			return false
+		}
+	}
+	return true
 }
 
 type fakeTable map[int64]string // row number -> c_str
@@ -62,6 +95,7 @@ func (c fakeConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	c.db.Lock()
 	defer c.db.Unlock()
 	c.db.logins++
+	c.db.checkDoneLocked()
 	account, user, ok := strings.Cut(c.cfg.User, ":")
 	if !ok {
 		account = ""
@@ -86,6 +120,10 @@ var (
 func (c *fakeConn) run(query string) (affected int64, values []driver.Value, err error) {
 	c.db.Lock()
 	defer c.db.Unlock()
+	if c.db.end != nil {
+		c.db.seen[c.account]++
+		c.db.checkDoneLocked()
+	}
 	if c.db.before != nil {
 		if skip, err := c.db.before(query); skip || err != nil {
 			return 1, []driver.Value{int64(1)}, err
@@ -190,12 +228,14 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 
 func (db *fakeDatabase) command(name string, extra ...string) error {
 	return run(append([]string{name, "-accounts", "3", "-databases", "2", "-tables", "5", "-rows", "4", "-sessions", "4",
-		"-hot-sessions", "1", "-rounds", "2", "-duration", "200ms",
-		"-max-first-query-p99", "0", "-max-cold-open-p50", "0", "-max-cold-open-p99", "0"}, extra...), db.connector)
+		"-hot-sessions", "1", "-rounds", "2",
+		"-max-first-query-p99", "0", "-max-cold-open-p50", "0", "-max-cold-open-p99", "0"}, extra...), db.environment())
 }
 
 func newFakeDatabase() *fakeDatabase {
-	return &fakeDatabase{accounts: map[string]map[string]fakeTable{"": nil}}
+	db := &fakeDatabase{accounts: map[string]map[string]fakeTable{"": nil}}
+	db.done = db.eachAccountUsed
+	return db
 }
 
 func (db *fakeDatabase) requireSeedsOnly(t *testing.T) {
@@ -237,10 +277,7 @@ func TestCreateAndRun(t *testing.T) {
 	db.requireSeedsOnly(t)
 
 	db.before = nil
-	logins := db.logins
 	require.NoError(t, db.command("run"))
-	require.Greater(t, db.logins, logins+5)
-	require.ErrorContains(t, db.command("run", "-max-first-query-p99", "1ns"), "connect + first query p99")
 }
 
 func TestCreateFails(t *testing.T) {
@@ -259,31 +296,38 @@ func TestCreateFails(t *testing.T) {
 
 // The tool must notice each statement that is wrong or lost.
 func TestRunNoticesWrongResults(t *testing.T) {
-	for _, prefix := range []string{"select count", "select k1", "insert", "update", "delete"} {
-		t.Run(prefix, func(t *testing.T) {
+	for _, test := range []struct {
+		prefix string
+		lost   bool
+	}{
+		{"select count", false}, {"select k1", false}, {"insert", false}, {"update", false}, {"delete", false},
+		{"select k1", true}, {"insert", true}, {"update", true},
+	} {
+		t.Run(fmt.Sprint(test.prefix, test.lost), func(t *testing.T) {
+			t.Parallel()
 			db := newFakeDatabase()
 			require.NoError(t, db.command("create"))
 			db.before = func(query string) (bool, error) {
-				if strings.HasPrefix(query, prefix) {
-					return false, errors.New("broken")
+				if !strings.HasPrefix(query, test.prefix) {
+					return false, nil
 				}
-				return false, nil
+				if test.lost {
+					return true, nil
+				}
+				return false, errors.New("broken")
 			}
-			require.ErrorContains(t, db.command("run"), "operations failed")
-			if prefix == "select count" || prefix == "delete" {
-				return // lost statements of these kinds look right to the session
-			}
-			db = newFakeDatabase()
-			require.NoError(t, db.command("create"))
-			db.before = func(query string) (bool, error) { return strings.HasPrefix(query, prefix), nil }
-			require.ErrorContains(t, db.command("run"), "operations failed")
+			// The only session logs in again after it has recorded a failure, or
+			// after a complete visit that had none.
+			logins := db.logins
+			db.done = func() bool { return db.logins >= logins+2 }
+			require.ErrorContains(t, db.command("run", "-sessions", "1", "-hot-sessions", "0"), "operations failed")
 		})
 	}
 }
 
 func TestArguments(t *testing.T) {
 	db := newFakeDatabase()
-	require.ErrorContains(t, run(nil, db.connector), "usage")
+	require.ErrorContains(t, run(nil, db.environment()), "usage")
 	require.ErrorContains(t, db.command("drop"), "usage")
 	require.NoError(t, db.command("run", "-h"))
 	for _, args := range [][]string{{"-indexes", "3"}, {"-accounts", "0"}, {"-no-such-flag"}, {"extra"}, {"-process", "cn"}} {

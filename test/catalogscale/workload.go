@@ -97,7 +97,7 @@ func runWorkload(ctx context.Context, c *config) error {
 
 	seen := &touched{accounts: make(map[int]bool), tables: make(map[tableRef]bool)}
 	workers := make([]*worker, c.sessions+c.hotSessions)
-	runCtx, cancel := context.WithTimeout(ctx, c.duration)
+	runCtx, cancel := c.limitRun(ctx, c.duration)
 	defer cancel()
 	peak := watchRSS(runCtx, c.processes)
 	start := time.Now()
