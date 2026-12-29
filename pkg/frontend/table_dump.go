@@ -1654,11 +1654,10 @@ type loadFileTracker interface {
 
 var lockTableForTableDump = lockop.LockTableWithContext
 
-var lockTableDumpLoadTargets = func(
+func lockTableDumpLoadTargets(
 	ctx context.Context,
 	ses *Session,
 	refs []tableDumpRelationRef,
-	lockObjectInstall bool,
 ) error {
 	proc := ses.GetProc()
 	if proc == nil || proc.GetTxnOperator() == nil {
@@ -1690,12 +1689,11 @@ var lockTableDumpLoadTargets = func(
 			return err
 		}
 	}
-	if lockObjectInstall {
-		return lockTableForTableDump(
-			ctx, eng, proc, tableDumpObjectInstallLockTableID, types.T_varchar.ToType(), false,
-		)
-	}
-	return nil
+	// Metadata-only LOAD can adopt a file installed by a different transaction
+	// on another table. Wait for that installer before checking file existence.
+	return lockTableForTableDump(
+		ctx, eng, proc, tableDumpObjectInstallLockTableID, types.T_varchar.ToType(), false,
+	)
 }
 
 func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (err error) {
@@ -1765,7 +1763,7 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 	txn := ses.GetTxnHandler().GetTxn()
 	workspace := txn.GetWorkspace()
 	workspace.SetCloneTxn(txn.Txn().SnapshotTS.PhysicalTime)
-	if err = lockTableDumpLoadTargets(ctx, ses, targetRefs, !manifest.MetadataOnly); err != nil {
+	if err = lockTableDumpLoadTargets(ctx, ses, targetRefs); err != nil {
 		return err
 	}
 	protector, ok := workspace.(cloneFileProtector)
@@ -1820,9 +1818,8 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 					return moerr.NewInvalidInputNoCtxf("metadata-only object %s is not present in target storage", item.Name)
 				}
 			}
-			// Object creation has no cross-CN ownership token. Protect every
-			// installed or reused name from transaction rollback and let the
-			// reference-aware object GC reclaim files left by a failed LOAD.
+			// Generic workspace GC must never delete shared names. Only the
+			// installer tracks newly created files for synchronous rollback.
 			sharedObjects = append(sharedObjects, item.Name)
 		}
 		if len(sharedObjects) != 0 {
