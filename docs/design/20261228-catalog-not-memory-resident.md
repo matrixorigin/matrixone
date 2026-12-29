@@ -34,7 +34,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | in review |
 | 4.4.2 | Unload tables with a budget; the merge scheduler follows | #36660 | in review |
 | 4.4.3 | Unload databases | | planned |
-| 4.5 | Restart without loading tables | #PR45 | in review |
+| 4.5 | Restart without loading tables | #36692 | in review |
 | 4.6 | `SnapshotMeta` and the storage usage cache keep no entry for each live table | | planned |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
