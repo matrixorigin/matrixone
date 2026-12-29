@@ -91,9 +91,17 @@ func (h graphPathHop) endpoints() (from, to graphEndpoint) {
 }
 
 type graphPatternPlanner struct {
-	conservative, again bool
-	scopes              map[*tree.SelectClause]*graphBindingScope
-	restrictions        map[*tree.Subquery]*graphRestriction
+	// The binding of a generated branch can supply additional property
+	// columns until binding the enclosing graph expression is complete.
+	branches     map[*tree.SelectClause]graphScope
+	inputs       map[*BindContext]graphScope
+	extra        map[graphProjectionKey]int32
+	moved        []graphBoundCondition
+	boundInput   *tree.Select
+	inputID      int32
+	filterCtx    *BindContext
+	scopes       map[*tree.SelectClause]*graphBindingScope
+	restrictions map[*tree.Subquery]*graphRestriction
 
 	builder   *QueryBuilder
 	ctx       *BindContext
@@ -209,8 +217,20 @@ func (p *graphPatternPlanner) build() (int32, error) {
 	if len(p.ctes) > 0 {
 		query.With = &tree.With{IsRecursive: true, CTEs: p.ctes}
 	}
+	deferred := p.exprs.deferred
 	id, _, err := p.builder.buildTable(query, p.ctx, nil)
-	if err == nil && !p.again {
+	if err == nil && !deferred && p.exprs.deferred {
+		// Binding a search anchor revealed a dependency on a complete
+		// match. The branches already produced the required input.
+		outer := p.exprs.outer(p.query)
+		p.boundInput = outer.From.Tables[0].(*tree.AliasedTableExpr).Expr.(*tree.ParenTableExpr).Expr.(*tree.Select)
+		p.inputID = id
+		id, _, err = p.builder.buildTable(&tree.Select{Select: outer}, p.ctx, nil)
+	}
+	if err == nil {
+		if len(p.moved) != 0 {
+			return 0, moerr.NewInternalError(ctx, "unplaced GRAPH_TABLE condition")
+		}
 		for _, scope := range p.scopes {
 			if !scope.installed && (scope.search == nil || scope.search.used) {
 				return 0, moerr.NewInternalError(ctx, "GRAPH_TABLE scope was not bound")
@@ -652,6 +672,13 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 	clause := &tree.SelectClause{From: &tree.From{Tables: tree.TableExprs{from}}, Exprs: columns}
 	if filter != nil {
 		clause.Where = &tree.Where{Type: tree.AstWhere, Expr: filter}
+	}
+	if len(p.exprs.scopedVars) > 0 || len(p.scopes) > 0 {
+		if p.branches == nil {
+			p.branches = make(map[*tree.SelectClause]graphScope)
+			p.inputs = make(map[*BindContext]graphScope)
+		}
+		p.branches[clause] = scope
 	}
 	return clause, nil
 }

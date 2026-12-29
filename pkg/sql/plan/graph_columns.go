@@ -39,6 +39,7 @@ type graphExprPlan struct {
 	scopedVars map[string]bool
 	sawScoped  bool
 	clauses    []*tree.SelectClause
+	filtered   *tree.SelectClause
 	names      []string // output column names, in COLUMNS order
 	deferred   bool
 	// deferPredicate marks, by pattern position, the element predicates the
@@ -174,8 +175,13 @@ func (p *graphPatternPlanner) planExprs(ctx context.Context) error {
 		}
 		plan.filter = graphAnd(plan.filter, expr)
 	}
+	return p.planGraphOutputs(ctx)
+}
+
+func (p *graphPatternPlanner) planGraphOutputs(ctx context.Context) error {
+	plan := p.exprs
 	r := graphExprRewriter{ctx: ctx, variables: p.domains, values: plan.slotValues(ctx, p, false, ""), inColumns: true}
-	for i, col := range g.Columns {
+	for i, col := range p.pattern.Columns {
 		expr, err := r.rewriteGraphExpr(col.Expr)
 		if err != nil {
 			return err
@@ -301,7 +307,7 @@ func (v graphSlotValues) scoped(n *tree.UnresolvedName, local bool) {
 	}
 	v.plan.scopedVars[variable] = true
 	v.plan.sawScoped = true
-	if local && !v.planner.conservative {
+	if local {
 		return
 	}
 	property := strings.ToLower(n.ColName())
@@ -427,6 +433,7 @@ func (plan *graphExprPlan) outer(union tree.SelectStatement) *tree.SelectClause 
 		return &tree.From{Tables: tree.TableExprs{derived}}
 	}
 	filtered := &tree.SelectClause{From: from(union)}
+	plan.filtered = filtered
 	if len(plan.scopedVars) > 0 {
 		plan.clauses = append(plan.clauses, filtered)
 	}

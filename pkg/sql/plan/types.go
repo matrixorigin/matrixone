@@ -949,8 +949,10 @@ func (n *cteOwnerNode) pendingCTE(name string, cte *CTERef) bool {
 }
 
 type CTERef struct {
-	shadowedOuter *CTERef
-	withClause    *tree.With
+	graphOwner       *graphPatternPlanner
+	graphRestriction *graphRestriction
+	shadowedOuter    *CTERef
+	withClause       *tree.With
 	// The declaration flag survives classification of a nonrecursive member.
 	declaredRecursive bool
 	isRecursive       bool

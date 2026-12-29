@@ -324,9 +324,6 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 		place := func(e tree.Expr) (taken, moved bool, err error) {
 			refs := &graphScopedRefs{}
 			_, once, err := p.rewriteStart(ctx, k, p.positions[position].vertices[0], "", e, refs, nil)
-			if p.conservative && len(refs.vars) > 0 {
-				return false, false, err
-			}
 			if err != nil || (once && !single) {
 				return false, false, err
 			}
@@ -423,7 +420,7 @@ const (
 // Rewriting a condition that reads no variable, path or match fails for every
 // search or for none.
 func (p *graphPatternPlanner) conditionReads(ctx context.Context, e tree.Expr) (variable string, reads graphConditionReads) {
-	values := &graphConditionValues{conservative: p.conservative, graphProbeValues: graphProbeValues{ctx: ctx, paths: p.paths}}
+	values := &graphConditionValues{graphProbeValues: graphProbeValues{ctx: ctx, paths: p.paths}}
 	r := graphExprRewriter{ctx: ctx, variables: p.domains, values: values}
 	if err := r.inspectGraphExpr(e); err != nil || r.sawAggregate || r.sawWindow || values.other {
 		return "", graphReadsOther
@@ -439,7 +436,6 @@ func (p *graphPatternPlanner) conditionReads(ctx context.Context, e tree.Expr) (
 
 // graphConditionValues records the graph variable an expression reads.
 type graphConditionValues struct {
-	conservative bool
 	graphProbeValues
 	variable string // the first graph variable it reads
 	// other is a name that is no property reference, a path, the match or a
@@ -448,9 +444,7 @@ type graphConditionValues struct {
 }
 
 func (v *graphConditionValues) scoped(name *tree.UnresolvedName, local bool) {
-	if v.conservative {
-		v.other = true
-	} else if !local {
+	if !local {
 		v.read(graphVariableName(name))
 	}
 }

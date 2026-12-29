@@ -59,18 +59,14 @@ func (builder *QueryBuilder) bindGraphTable(g *tree.GraphTable, ctx *BindContext
 		budget := newGraphPlanBudget()
 		builder.graphBudget = &budget
 	}
-	p := &graphPatternPlanner{builder: builder, ctx: ctx, database: database, graph: graph, pattern: g, conservative: reqCtx.Value(graphConservativeKey{}) != nil}
+	p := &graphPatternPlanner{builder: builder, ctx: ctx, database: database, graph: graph, pattern: g}
 	// A nested GRAPH_TABLE owns its scopes and element restrictions.
 	outer, restriction, args := builder.graphPlanner, builder.graphRestricted, builder.tableFuncArgs
 	builder.graphPlanner, builder.graphRestricted, builder.tableFuncArgs = p, nil, 0
 	defer func() {
 		builder.graphPlanner, builder.graphRestricted, builder.tableFuncArgs = outer, restriction, args
 	}()
-	id, err := p.build()
-	if p.again {
-		return 0, errGraphPlanAgain
-	}
-	return id, err
+	return p.build()
 }
 
 // graphTableImplicitNames names the GRAPH_TABLE factors of one FROM clause

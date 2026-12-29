@@ -9209,6 +9209,13 @@ func (builder *QueryBuilder) bindCte(
 	cteRef *CTERef,
 	table string,
 ) (nodeID int32, err error) {
+	// A CTE declared in a graph expression can first be referenced
+	// in a nested GRAPH_TABLE. Bind its body at its declaration.
+	if builder.graphPlanner != cteRef.graphOwner || builder.graphRestricted != cteRef.graphRestriction {
+		owner, restriction := builder.graphPlanner, builder.graphRestricted
+		builder.graphPlanner, builder.graphRestricted = cteRef.graphOwner, cteRef.graphRestriction
+		defer func() { builder.graphPlanner, builder.graphRestricted = owner, restriction }()
+	}
 	publications := builder.boundCTEs[cteRef]
 	bound := publications[nil]
 	if bound == nil {
@@ -9623,6 +9630,7 @@ func (builder *QueryBuilder) preprocessCte(stmt *tree.Select, ctx *BindContext) 
 		declaration := newCTEDeclarationContext(builder, ctx)
 		for _, ref := range refs {
 			ref.declarationCtx = declaration
+			ref.graphOwner, ref.graphRestriction = builder.graphPlanner, builder.graphRestricted
 		}
 	}
 	return nil
@@ -13028,6 +13036,9 @@ func (builder *QueryBuilder) bindSelectClause(
 		return
 	}
 	if p := builder.graphPlanner; p != nil {
+		if err = p.graphInput(ctx, clause); err != nil {
+			return
+		}
 		if scope := p.scopes[clause]; scope != nil {
 			if err = scope.install(ctx); err != nil {
 				return
@@ -13087,7 +13098,7 @@ func (builder *QueryBuilder) bindSelectClause(
 
 	// rewrite right join to left join
 	builder.rewriteRightJoinToLeftJoin(nodeID)
-	if clause.Where != nil {
+	if clause.Where != nil || builder.graphPlanner != nil && builder.graphPlanner.filterCtx == ctx {
 		var boundFilterList []*plan.Expr
 		if nodeID, boundFilterList, notCacheable, err = builder.bindWhere(
 			ctx, clause.Where, nodeID, astTimeWindow != nil && astTimeWindow.GapFill,
@@ -13235,8 +13246,16 @@ func (builder *QueryBuilder) bindWhere(
 	nodeID int32,
 	preserveGapFillFilters bool,
 ) (newNodeID int32, boundFilterList []*plan.Expr, notCacheable bool, err error) {
-	convertedExpr := builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr)
-	whereList, err := splitAndBindCondition(convertedExpr, NoAlias, ctx)
+	var convertedExpr tree.Expr
+	if clause != nil {
+		convertedExpr = builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr)
+	}
+	var whereList []*plan.Expr
+	if p := builder.graphPlanner; p != nil && (ctx.graphVariables != nil || p.filterCtx == ctx) {
+		whereList, err = p.bindGraphWhere(ctx, convertedExpr)
+	} else {
+		whereList, err = splitAndBindCondition(convertedExpr, NoAlias, ctx)
+	}
 	if err != nil {
 		return
 	}
@@ -17783,6 +17802,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		nodeID, err = builder.bindGraphTable(tbl, ctx)
 		return
 	case *tree.Select:
+		if p := builder.graphPlanner; p != nil && p.boundInput == tbl {
+			return p.inputID, "", nil
+		}
 		subCtx := NewBindContext(builder, ctx)
 		// Nested SELECT must not inherit FOR UPDATE: the outer collectLockTargets
 		// recurses into all TABLE_SCAN nodes (including ones inside derived tables),

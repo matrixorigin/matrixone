@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"context"
 	"maps"
 	"slices"
 	"strings"
@@ -24,28 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
-
-var errGraphPlanAgain = moerr.NewInternalErrorNoCtx("GRAPH_TABLE is planned again")
-
-type graphConservativeKey struct{}
-
-// A graph reference escaped a SQL scope. Retry the whole statement once,
-// with a fresh builder, CTE registry, parameter list and graph budget. The
-// bind-only entry points must consume the same signal as BuildPlan.
-func planWithGraphRetry[T any](ctx CompilerContext, build func() (T, error)) (T, error) {
-	result, err := build()
-	if err != errGraphPlanAgain {
-		return result, err
-	}
-	saved := ctx.GetContext()
-	ctx.SetContext(context.WithValue(saved, graphConservativeKey{}, true))
-	defer ctx.SetContext(saved)
-	result, err = build()
-	if err == errGraphPlanAgain {
-		err = moerr.NewInternalError(saved, "GRAPH_TABLE scope could not be planned")
-	}
-	return result, err
-}
 
 // graphBindingScope supplies qualified names in the query evaluating the
 // graph expression. Entries share the source's tag and column positions.
@@ -56,6 +33,8 @@ type graphBindingScope struct {
 	vars      []graphScopeVar
 	search    *graphSearch // an unused search need not be bound
 	installed bool
+	start     string
+	anchor    *graphAnchor
 }
 
 type graphScopeVar struct {
@@ -89,6 +68,9 @@ func (s *graphBindingScope) install(ctx *BindContext) error {
 	src := ctx.bindingByTable[s.source]
 	if src == nil {
 		return moerr.NewInternalErrorf(ctx.builder.GetContext(), "missing GRAPH_TABLE source %s", s.source)
+	}
+	if s.search != nil {
+		s.anchor = &graphAnchor{start: s.start, source: src}
 	}
 	ctx.graphVariables = make(map[string]*graphScopeEntry, len(s.vars))
 	for i := range s.vars {
@@ -155,12 +137,21 @@ func (bc *BindContext) bindGraphVariable(binding *Binding, name *tree.Unresolved
 	if err != nil {
 		return true, err
 	}
-	if binding.FindColumn(property) == NotFound {
-		if p.conservative {
-			return true, moerr.NewInternalErrorf(ctx, "GRAPH_TABLE property %s.%s has no value in this scope", variable, property)
+	if anchor := e.scope.anchor; anchor != nil {
+		if variable != anchor.start || binding.FindColumn(property) == NotFound {
+			typ, _, err := e.variable.domain.propertyType(ctx, property)
+			if err != nil {
+				return true, err
+			}
+			anchor.capture(bc, e, property, typ)
 		}
-		p.again = true
-		return true, errGraphPlanAgain
+	} else if binding.FindColumn(property) == NotFound {
+		pos, err := p.projectProperty(binding.nodeId, graphSlotKey{kind: graphSlotValue, variable: variable, property: property})
+		if err != nil {
+			return true, err
+		}
+		typ := &builder.qry.Nodes[binding.nodeId].ProjectList[pos].Typ
+		e.addProperty(property, pos, typ)
 	}
 	return true, nil
 }
@@ -169,7 +160,7 @@ func (p *graphPatternPlanner) registerGraphScope(clause *tree.SelectClause, sour
 	if len(vars) == 0 {
 		return
 	}
-	scope := &graphBindingScope{planner: p, source: source, search: search}
+	scope := &graphBindingScope{planner: p, source: source, search: search, start: start}
 	for _, name := range slices.Sorted(maps.Keys(vars)) {
 		v := graphScopeVar{name: name, domain: p.domains[name]}
 		if search == nil {
@@ -198,4 +189,18 @@ func (p *graphPatternPlanner) restrictGraphSubqueries(subs []*tree.Subquery, loc
 	for _, sub := range subs {
 		p.restrictions[sub] = r
 	}
+}
+
+func (e *graphScopeEntry) addProperty(property string, pos int32, typ *Type) {
+	b := e.binding
+	// Copy before extending. Different variable aliases can share a
+	// relation tag, but have independent property maps and names.
+	if int(pos) >= len(b.types) {
+		b.types = append(b.types[:len(b.types):len(b.types)], make([]*Type, int(pos)+1-len(b.types))...)
+		b.cols = append(b.cols, make([]string, int(pos)+1-len(b.cols))...)
+		b.originCols = b.cols
+	}
+	b.types[pos] = typ
+	b.cols[pos] = property
+	b.colIdByName[property] = pos
 }
