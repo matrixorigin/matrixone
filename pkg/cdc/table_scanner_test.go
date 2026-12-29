@@ -28,6 +28,8 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -37,16 +39,39 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestGetTableScanner(t *testing.T) {
-	gostub.Stub(&getSqlExecutor, func(cnUUID string) executor.SQLExecutor {
-		return &mock_executor.MockSQLExecutor{}
+func TestTableDetectorPerCN(t *testing.T) {
+	cn1, cn2 := t.Name()+"-1", t.Name()+"-2"
+	runtime.RunTest(cn1, func(rt1 runtime.Runtime) {
+		runtime.RunTest(cn2, func(rt2 runtime.Runtime) {
+			owner1, owner2 := stopper.NewStopper(cn1), stopper.NewStopper(cn2)
+			exec1, exec2 := &mock_executor.MockSQLExecutor{}, &mock_executor.MockSQLExecutor{}
+			require.NoError(t, StartTableDetector(rt1, owner1, exec1))
+			require.NoError(t, StartTableDetector(rt2, owner2, exec2))
+			defer owner2.Stop()
+			d1, d2 := GetTableDetector(cn1), GetTableDetector(cn2)
+			require.Same(t, exec1, d1.exec)
+			require.Same(t, exec2, d2.exec)
+			cb := func(map[uint32]TblMap) error { return nil }
+			require.True(t, d1.RegisterIfAbsent("task", 1, nil, nil, cb))
+			require.True(t, d2.RegisterIfAbsent("task", 1, nil, nil, cb))
+			owner1.Stop()
+			require.Nil(t, GetTableDetector(cn1))
+			require.False(t, d1.RegisterIfAbsent("late", 1, nil, nil, cb))
+			require.True(t, d2.IsTaskRegistered("task"))
+
+			restarted := stopper.NewStopper(cn1)
+			defer restarted.Stop()
+			require.NoError(t, StartTableDetector(rt1, restarted, exec2))
+			next := GetTableDetector(cn1)
+			require.NotSame(t, d1, next)
+			require.Same(t, exec2, next.exec)
+			require.True(t, next.RegisterIfAbsent("task", 1, nil, nil, cb))
+		})
 	})
-	assert.NotNil(t, GetTableDetector("cnUUID"))
 }
 
 func TestApplyTableDetectorOptions(t *testing.T) {
@@ -187,7 +212,7 @@ func TestTableScanner1(t *testing.T) {
 	assert.Equal(t, 1, len(td.Callbacks))
 	assert.Equal(t, 1, len(td.SubscribedAccountIds))
 
-	err := td.scanTable()
+	err := td.scanTable(t.Context())
 	assert.NoError(t, err)
 	assert.Equal(t, 1, len(td.Mp))
 
@@ -197,7 +222,7 @@ func TestTableScanner1(t *testing.T) {
 		executor.Options{}.WithStatementOption(executor.StatementOption{}.WithDisableLog()),
 	).Return(executor.Result{}, moerr.NewInternalErrorNoCtx("mock error")).AnyTimes()
 
-	err = td.scanTable()
+	err = td.scanTable(t.Context())
 	assert.Error(t, err)
 	assert.Equal(t, 1, len(td.Mp))
 
@@ -205,7 +230,7 @@ func TestTableScanner1(t *testing.T) {
 	assert.Equal(t, 0, len(td.Callbacks))
 	assert.Equal(t, 0, len(td.SubscribedAccountIds))
 
-	err = td.scanTable()
+	err = td.scanTable(t.Context())
 	assert.NoError(t, err)
 	assert.Equal(t, 0, len(td.Mp))
 }
@@ -265,7 +290,7 @@ func TestAuditTableScannerSkipsForeignKeyTable(t *testing.T) {
 	})
 	td.mu.Unlock()
 
-	err := td.scanTable()
+	err := td.scanTable(t.Context())
 	require.NoError(t, err)
 	assert.Empty(t, td.Mp)
 }
@@ -321,7 +346,7 @@ func TestTableScannerDoesNotSkipForeignKeyTextLiteral(t *testing.T) {
 	})
 	td.mu.Unlock()
 
-	err := td.scanTable()
+	err := td.scanTable(t.Context())
 	require.NoError(t, err)
 	require.Contains(t, td.Mp, uint32(1))
 	assert.Contains(t, td.Mp[1], "source_db.child")
@@ -378,7 +403,7 @@ func TestTableScannerSkipsForeignKeyMetadataWithoutCreateSQLText(t *testing.T) {
 	})
 	td.mu.Unlock()
 
-	err := td.scanTable()
+	err := td.scanTable(t.Context())
 	require.NoError(t, err)
 	assert.Empty(t, td.Mp)
 }
@@ -443,7 +468,7 @@ func TestTableScannerConstraintDecodeErrorPreservesOldTableMap(t *testing.T) {
 	})
 	td.mu.Unlock()
 
-	err := td.scanTable()
+	err := td.scanTable(t.Context())
 	require.Error(t, err)
 	require.Contains(t, td.Mp, uint32(1))
 	gotInfo := td.Mp[1][GenDbTblKey("source_db", "child")]
@@ -469,7 +494,7 @@ func TestTableDetectorRegisterStartsScanAsync(t *testing.T) {
 		cleanupWarn:          time.Second,
 		nowFn:                time.Now,
 	}
-	td.scanTableFn = func() error { return nil }
+	td.scanTableFn = func(context.Context) error { return nil }
 	defer td.Close()
 
 	errCh := make(chan error, 1)
@@ -527,7 +552,7 @@ func TestTableDetectorScanLoopSingleInstance(t *testing.T) {
 		cleanupWarn:          time.Second,
 		nowFn:                time.Now,
 	}
-	td.scanTableFn = func() error {
+	td.scanTableFn = func(context.Context) error {
 		scanCalls.Add(1)
 		return nil
 	}
@@ -539,10 +564,10 @@ func TestTableDetectorScanLoopSingleInstance(t *testing.T) {
 
 	waitUntil(t, func() bool { return scanCalls.Load() > 0 }, 500*time.Millisecond, "scan loop did not start")
 
-	firstSeq := td.loopSeq.Load()
-	if firstSeq != 1 {
-		t.Fatalf("expected loopSeq 1, got %d", firstSeq)
-	}
+	td.mu.Lock()
+	firstLoop := td.loopDone
+	td.mu.Unlock()
+	require.NotNil(t, firstLoop)
 
 	for i := 1; i < 5; i++ {
 		id := fmt.Sprintf("task-%d", i)
@@ -551,13 +576,15 @@ func TestTableDetectorScanLoopSingleInstance(t *testing.T) {
 		}
 	}
 
-	time.Sleep(50 * time.Millisecond)
-	if td.loopSeq.Load() != firstSeq {
-		t.Fatalf("expected loopSeq to remain %d, got %d", firstSeq, td.loopSeq.Load())
-	}
-
+	td.mu.Lock()
+	require.Equal(t, firstLoop, td.loopDone)
+	td.mu.Unlock()
 	td.Close()
-	waitUntil(t, func() bool { return !td.loopRunning.Load() }, time.Second, "scan loop did not stop after Close")
+	select {
+	case <-firstLoop:
+	default:
+		t.Fatal("scan loop still running after Close")
+	}
 }
 
 func TestTableDetectorProcessCallbackNoReentry(t *testing.T) {
@@ -769,18 +796,14 @@ func TestTableDetectorProcessCallbackPanicHandled(t *testing.T) {
 }
 
 func TestTableDetectorCloseWhileCallbackRunning(t *testing.T) {
-	d := &TableDetector{
-		Mp:                   make(map[uint32]TblMap),
-		Callbacks:            make(map[string]TableCallback),
-		CallBackAccountId:    make(map[string]uint32),
-		SubscribedAccountIds: make(map[uint32][]string),
-		CallBackDbName:       make(map[string][]string),
-		SubscribedDbNames:    make(map[string][]string),
-		CallBackTableName:    make(map[string][]string),
-		SubscribedTableNames: make(map[string][]string),
-		cleanupPeriod:        time.Second,
-		cleanupWarn:          time.Second,
-		nowFn:                time.Now,
+	d := newTableDetector(nil)
+	scanCtx := make(chan context.Context, 1)
+	d.scanTableFn = func(ctx context.Context) error {
+		select {
+		case scanCtx <- ctx:
+		default:
+		}
+		return nil
 	}
 	defer d.Close()
 
@@ -803,32 +826,27 @@ func TestTableDetectorCloseWhileCallbackRunning(t *testing.T) {
 		return nil
 	}))
 
-	tables := map[uint32]TblMap{1: {"db.tbl": {SourceDbName: "db", SourceTblName: "tbl"}}}
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		d.processCallback(context.Background(), tables)
-	}()
-
-	<-block
-	d.Close()
-	close(release)
-	wg.Wait()
-
-	d.mu.Lock()
-	if d.handling {
-		d.mu.Unlock()
-		t.Fatalf("handling flag not reset after close")
+	select {
+	case <-block:
+	case <-time.After(5 * time.Second):
+		t.Fatal("callback did not start")
 	}
-	d.mu.Unlock()
-
-	require.Eventually(t, func() bool {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		return d.cancel == nil && !d.loopRunning.Load()
-	}, 5*time.Second, 10*time.Millisecond, "detector not fully closed")
+	done := make(chan struct{})
+	go func() { d.Close(); close(done) }()
+	<-(<-scanCtx).Done()
+	select {
+	case <-done:
+		close(release)
+		t.Fatal("detector closed before callback returned")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("detector did not drain callback")
+	}
+	require.False(t, d.handling)
 }
 
 func TestTableDetectorConcurrentRegisterUnregister(t *testing.T) {
@@ -855,7 +873,7 @@ func TestTableDetectorConcurrentRegisterUnregister(t *testing.T) {
 		cleanupWarn:          time.Second,
 		nowFn:                time.Now,
 	}
-	td.scanTableFn = func() error { return nil }
+	td.scanTableFn = func(context.Context) error { return nil }
 	defer td.Close()
 
 	const workers = 16
@@ -903,7 +921,7 @@ func TestTableDetectorConcurrentRegisterUnregister(t *testing.T) {
 	}, 500*time.Millisecond, "callbacks or subscriptions not cleaned up")
 
 	td.Close()
-	waitUntil(t, func() bool { return !td.loopRunning.Load() }, time.Second, "scan loop did not stop after Close")
+	require.False(t, td.RegisterIfAbsent("late", 1, nil, nil, nil))
 }
 
 func waitUntil(t *testing.T, cond func() bool, timeout time.Duration, msg string) {
@@ -934,7 +952,7 @@ func TestTableDetectorConcurrentRegister(t *testing.T) {
 		cleanupWarn:          time.Second,
 		nowFn:                time.Now,
 	}
-	td.scanTableFn = func() error { return nil }
+	td.scanTableFn = func(context.Context) error { return nil }
 	defer td.Close()
 
 	const concurrency = 8
@@ -1032,7 +1050,7 @@ func TestScanAndProcess(t *testing.T) {
 		},
 	}
 	scanCount := 0
-	td.scanTableFn = func() error {
+	td.scanTableFn = func(context.Context) error {
 		td.mu.Lock()
 		if scanCount%5 == 0 {
 			td.lastMp = tables
@@ -1048,8 +1066,9 @@ func TestScanAndProcess(t *testing.T) {
 	objectio.SimpleInject(objectio.FJ_CDCScanTableErr)
 	rm, _ := objectio.InjectCDCScanTable("fast scan")
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go td.scanTableLoop(ctx)
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }()
+	go func() { defer close(done); td.scanTableLoop(ctx) }()
 	time.Sleep(200 * time.Millisecond)
 	defer rm()
 	fault.Disable()
@@ -1211,6 +1230,7 @@ func TestTableScanner_UpdateTableInfo(t *testing.T) {
 		CallBackTableName:    make(map[string][]string),
 		SubscribedTableNames: make(map[string][]string),
 		exec:                 mockSqlExecutor,
+		cdcStateManager:      NewCDCStateManager(),
 		cleanupPeriod:        time.Hour,
 		cleanupWarn:          DefaultCleanupWarnThreshold,
 	}
@@ -1219,7 +1239,7 @@ func TestTableScanner_UpdateTableInfo(t *testing.T) {
 		return nil
 	}))
 
-	err := td.scanTable()
+	err := td.scanTable(t.Context())
 	assert.NoError(t, err)
 	assert.Equal(t, 1, len(td.Mp))
 
@@ -1229,9 +1249,10 @@ func TestTableScanner_UpdateTableInfo(t *testing.T) {
 	tblInfo, ok := accountMap["db1.tbl1"]
 	assert.True(t, ok)
 	assert.Equal(t, uint64(1001), tblInfo.SourceTblId)
+	require.Same(t, td.cdcStateManager, tblInfo.Clone().runnerState)
 	assert.False(t, tblInfo.IdChanged)
 
-	err = td.scanTable()
+	err = td.scanTable(t.Context())
 	assert.NoError(t, err)
 	assert.Equal(t, 1, len(td.Mp))
 
@@ -1265,4 +1286,66 @@ func TestTableScanner_PrintActiveRunners_NilReceiver(t *testing.T) {
 	assert.NotPanics(t, func() {
 		cdcStateManager.PrintActiveRunners(0)
 	})
+}
+
+func TestTableDetectorCloseDrainsCleanup(t *testing.T) {
+	exec := mock_executor.NewMockSQLExecutor(gomock.NewController(t))
+	d := newTableDetector(exec, WithTableDetectorCleanupPeriod(time.Millisecond))
+	entered, rollingBack, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var finishRollback sync.Once
+	defer finishRollback.Do(func() { close(release) })
+	exec.EXPECT().Exec(gomock.Any(), CDCSQLBuilder.DeleteOrphanWatermarkSQL(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ string, _ executor.Options) (executor.Result, error) {
+			close(entered)
+			<-ctx.Done()
+			close(rollingBack)
+			<-release
+			return executor.Result{}, ctx.Err()
+		})
+	require.True(t, d.RegisterIfAbsent("task", 1, nil, nil, nil))
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cleanup did not start")
+	}
+	d.UnRegister("task")
+	done := make(chan struct{})
+	go func() { d.Close(); close(done) }()
+	select {
+	case <-rollingBack:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup was not canceled")
+	}
+	select {
+	case <-done:
+		t.Fatal("detector closed before cleanup returned from rollback")
+	case <-time.After(50 * time.Millisecond):
+	}
+	finishRollback.Do(func() { close(release) })
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("close did not finish after rollback")
+	}
+}
+
+func TestTableDetectorRegisterRacingClose(t *testing.T) {
+	for range 50 {
+		d := newTableDetector(nil)
+		start, registered := make(chan struct{}), make(chan bool, 1)
+		go func() {
+			<-start
+			registered <- d.RegisterIfAbsent("task", 1, nil, nil, func(map[uint32]TblMap) error { return nil })
+		}()
+		close(start)
+		d.Close()
+		if <-registered {
+			select {
+			case <-d.loopDone:
+			default:
+				t.Fatal("close missed a concurrently registered loop")
+			}
+		}
+		require.False(t, d.RegisterIfAbsent("late", 1, nil, nil, nil))
+	}
 }

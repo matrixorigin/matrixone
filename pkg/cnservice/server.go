@@ -32,6 +32,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/cnservice/cnclient"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -432,6 +433,10 @@ func (s *service) Start() (err error) {
 		return err
 	}
 	if err = s.bootstrap(); err != nil {
+		return err
+	}
+
+	if err = cdc.StartTableDetector(runtime.ServiceRuntime(s.cfg.UUID), s.stopper, s.sqlExecutor); err != nil {
 		return err
 	}
 
