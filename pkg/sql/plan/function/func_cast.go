@@ -6587,7 +6587,53 @@ func (d *integerCastDiagnostics) input(s string) (string, error) {
 	return prefix, nil
 }
 
+// A signed decimal with at most 18 digits always fits in int64.
+// Leave prefixes, truncation diagnostics and overflow to the full parser.
+func smallDecimalInt64(s string) (int64, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	negative := s[0] == '-'
+	if negative || s[0] == '+' {
+		s = s[1:]
+	}
+	if len(s) == 0 || len(s) > 18 {
+		return 0, false
+	}
+	var n int64
+	for i := 0; i < len(s); i++ {
+		d := s[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		n = n*10 + int64(d)
+	}
+	if negative {
+		n = -n
+	}
+	return n, true
+}
+
+// CanReuseSignedCast proves that repeating a successful BIGINT conversion
+// cannot emit diagnostics. Apply it only to a fully evaluated immutable input.
+func CanReuseSignedCast(input *vector.Vector) bool {
+	if !input.GetType().Oid.IsMySQLString() || input.GetIsBin() || input.HasNull() || input.IsConst() {
+		return false
+	}
+	for i := 0; i < input.Length(); i++ {
+		if _, ok := smallDecimalInt64(strings.TrimSpace(input.UnsafeGetStringAt(i))); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func parseSignedExplicitCastString(s string, bitSize int, diagnostics *integerCastDiagnostics) (int64, error) {
+	if bitSize == 64 {
+		if v, ok := smallDecimalInt64(s); ok {
+			return v, nil
+		}
+	}
 	parseInput, err := diagnostics.input(s)
 	if err != nil {
 		return 0, err

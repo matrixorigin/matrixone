@@ -515,6 +515,17 @@ func isMetadataLoadCancellation(err, contextErr error) bool {
 	return errors.Is(err, contextErr)
 }
 
+type fullObjectRead struct {
+	context.Context
+	name ObjectNameShort
+}
+
+// WithFullObjectRead lets a scan which will also read the data populate the
+// disk cache on its metadata miss. Only the named object gets the hint.
+func WithFullObjectRead(ctx context.Context, name ObjectNameShort) context.Context {
+	return fullObjectRead{Context: ctx, name: name}
+}
+
 func FastLoadObjectMeta(
 	ctx context.Context,
 	location *Location,
@@ -526,5 +537,9 @@ func FastLoadObjectMeta(
 	}
 	extent := location.Extent()
 	name := location.Name()
-	return LoadObjectMetaByExtent(ctx, &name, &extent, prefetch, fileservice.SkipFullFilePreloads, fs)
+	policy := fileservice.Policy(fileservice.SkipFullFilePreloads)
+	if scan, ok := ctx.(fullObjectRead); ok && scan.name == *name.Short() {
+		policy = 0
+	}
+	return LoadObjectMetaByExtent(ctx, &name, &extent, prefetch, policy, fs)
 }
