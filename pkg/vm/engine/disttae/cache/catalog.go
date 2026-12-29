@@ -552,8 +552,14 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		if qry.DatabaseId == 0 {
 			cc.tableChange.RLock()
 			latest := cc.tableChange.byAccount[tableChangeBucket(qry.AccountId)]
+			if cc.accounts != nil {
+				// byAccount does not have changes of tables that were not loaded.
+				if changed := cc.accounts.changed[tableChangeBucket(qry.AccountId)]; changed.Greater(latest) {
+					latest = changed
+				}
+			}
 			cc.tableChange.RUnlock()
-			return latest.Greater(qry.Ts)
+			return latest.Greater(qry.Ts) || qry.Ts.Less(before)
 		}
 		// A database-only marker protects the target database identity. The
 		// database lookup above already detected deletion/recreation, and table

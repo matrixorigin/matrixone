@@ -207,6 +207,29 @@ func TestUnknownTableIsNewerThanSnapshotsBeforeTheAccount(t *testing.T) {
 	}
 }
 
+// A dependency on all tables of an account sees changes of tables that are not
+// in the cache. A dependency on a database does not.
+func TestAccountDependencySeesUnknownTables(t *testing.T) {
+	m, pin, name := newPartialAccount(t)
+	defer pin.Release()
+	newer := func(cc *CatalogCache, db uint64, ts int64) bool {
+		return cc.HasNewerVersion(&TableChangeQuery{AccountId: 1, DatabaseId: db, Ts: physical(ts)})
+	}
+	m.createTable(2, 1, name.DatabaseID, "db", 200, "u", 0)
+	m.dropTable(3, 1, "db", "t")
+	m.applied.Store(3)
+	require.Zero(t, m.tableLoads.Load())
+	for _, cc := range []*CatalogCache{m.whole, m.lazy} {
+		require.True(t, newer(cc, 0, 1))
+		require.True(t, newer(cc, 0, 2))
+		require.False(t, newer(cc, 0, 3))
+		require.False(t, newer(cc, name.DatabaseID, 2))
+	}
+	pin.state.start = physical(10)
+	require.True(t, newer(m.lazy, 0, 9))
+	require.False(t, newer(m.lazy, 0, 10))
+}
+
 // A partial account can be unloaded even if it is the only one.
 func TestLastPartialAccountUnloads(t *testing.T) {
 	m, pin, name := newPartialAccount(t)

@@ -18,7 +18,11 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
+	"errors"
+	"slices"
 	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -26,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
@@ -44,7 +49,8 @@ type CheckpointLocation struct {
 // objects are not looked up in the catalog.
 //
 // Each file of a checkpoint is sorted by (table, type, object, deleted). This
-// merges all files, and has one block of each in memory.
+// merges all files, and has one block in memory for each file whose range of
+// keys has the current key. After an error, it deletes the files that it wrote.
 func MergeCheckpoints(
 	ctx context.Context,
 	end types.TS,
@@ -57,24 +63,14 @@ func MergeCheckpoints(
 		threshold: types.BuildTS(end.Physical()-versionInterval.Nanoseconds(), end.Logical()),
 		catalog:   c,
 		data:      NewCheckpointData_V2(engine.CheckpointAllocator, 0, fs),
-		packer:    types.NewPacker(),
+		fs:        fs,
 	}
-	defer m.packer.Close()
-	defer func() {
-		for _, run := range m.runs {
-			run.close()
+	if err = m.merge(ctx, checkpoints); err != nil {
+		if cleanupErr := deletePersistedCheckpointObjects(ctx, m.data.sinker); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
 		}
-		if err != nil {
-			m.data.Close()
-		}
-	}()
-	if err = m.open(ctx, checkpoints, fs); err != nil {
+		m.data.Close()
 		return nil, err
-	}
-	for len(m.runs) > 0 {
-		if err = m.mergeObject(ctx); err != nil {
-			return nil, err
-		}
 	}
 	return m.data, nil
 }
@@ -82,7 +78,10 @@ func MergeCheckpoints(
 type checkpointMerger struct {
 	threshold types.TS // objects and tables that were dropped before are left out
 	catalog   *catalog.Catalog
-	runs      checkpointRuns // a heap
+	fs        fileservice.FileService
+	files     []checkpointFile // not opened yet, ordered by first key
+	runs      checkpointRuns   // open files, a heap
+	maxRuns   int
 	data      *CheckpointData_V2
 	packer    *types.Packer
 
@@ -93,33 +92,75 @@ type checkpointMerger struct {
 	}
 }
 
-func (m *checkpointMerger) open(ctx context.Context, checkpoints []CheckpointLocation, fs fileservice.FileService) error {
+// checkpointFile is a file that the merge has not reached.
+type checkpointFile struct {
+	age   int    // position of the checkpoint
+	first []byte // not larger than the first key, may be a prefix of it
+	stats objectio.ObjectStats
+}
+
+func (m *checkpointMerger) merge(ctx context.Context, checkpoints []CheckpointLocation) error {
+	m.packer = types.NewPacker()
+	defer m.packer.Close()
+	defer func() {
+		for _, run := range m.runs {
+			run.close()
+		}
+	}()
 	for age, ckp := range checkpoints {
 		if ckp.Version <= CheckpointVersion12 {
 			return moerr.NewNotSupportedf(ctx, "merge a checkpoint of version %d", ckp.Version)
 		}
-		files, err := readMeta(ctx, ckp.Location, m.data.allocator, fs)
+		files, err := readMeta(ctx, ckp.Location, m.data.allocator, m.fs)
 		if err != nil {
 			return err
 		}
-		for _, file := range files {
-			run := &checkpointRun{
-				age: age, reader: newObjectReader(ctx, []objectio.ObjectStats{file}, m.data.allocator, fs),
-				bat: ckputil.MakeDataScanTableIDBatch(m.data.allocator), mp: m.data.allocator,
+		for _, stats := range files {
+			file := checkpointFile{age: age, stats: stats}
+			if zm := stats.SortKeyZoneMap(); zm.IsInited() {
+				file.first = bytes.Clone(zm.GetMinBuf())
 			}
-			ok, err := run.next(ctx)
-			if err != nil || !ok {
-				run.close()
-				if err != nil {
-					return err
-				}
-				continue
-			}
-			m.runs = append(m.runs, run)
+			m.files = append(m.files, file)
 		}
 	}
-	heap.Init(&m.runs)
+	slices.SortFunc(m.files, func(a, b checkpointFile) int { return bytes.Compare(a.first, b.first) })
+	total := len(m.files)
+	for {
+		if more, err := m.openRuns(ctx); err != nil {
+			return err
+		} else if !more {
+			break
+		}
+		if err := m.mergeObject(ctx); err != nil {
+			return err
+		}
+	}
+	logutil.Info("GCKP-Merge", zap.Int("files", total), zap.Int("max-open-files", m.maxRuns))
 	return nil
+}
+
+// openRuns opens the files that may have the next row, so that the first run
+// has it. It returns false if there are no more rows.
+func (m *checkpointMerger) openRuns(ctx context.Context) (bool, error) {
+	for len(m.files) > 0 && (len(m.runs) == 0 || bytes.Compare(m.files[0].first, m.runs[0].key()) <= 0) {
+		file := m.files[0]
+		m.files = m.files[1:]
+		run := &checkpointRun{
+			age: file.age, last: file.first,
+			reader: newObjectReader(ctx, []objectio.ObjectStats{file.stats}, m.data.allocator, m.fs),
+			bat:    ckputil.MakeDataScanTableIDBatch(m.data.allocator), mp: m.data.allocator,
+		}
+		if ok, err := run.next(ctx); err != nil || !ok {
+			run.close()
+			if err != nil {
+				return false, err
+			}
+			continue
+		}
+		heap.Push(&m.runs, run)
+		m.maxRuns = max(m.maxRuns, len(m.runs))
+	}
+	return len(m.runs) > 0, nil
 }
 
 // mergeObject takes all rows of the next object, and writes its creation, and
@@ -138,6 +179,10 @@ func (m *checkpointMerger) mergeObject(ctx context.Context) error {
 			heap.Fix(&m.runs, 0)
 		} else {
 			heap.Pop(&m.runs).(*checkpointRun).close()
+		}
+		// A file can begin with the deletion of this object.
+		if _, err = m.openRuns(ctx); err != nil {
+			return err
 		}
 	}
 	if !row.deleteTS.IsEmpty() && row.deleteTS.LT(&m.threshold) {
@@ -231,7 +276,7 @@ type checkpointRun struct {
 	bat    *batch.Batch
 	mp     *mpool.MPool
 	pos    int
-	last   []byte // key of the last row of the previous block
+	last   []byte // the next key must not be smaller
 }
 
 func (r *checkpointRun) close() { r.bat.Clean(r.mp) }
