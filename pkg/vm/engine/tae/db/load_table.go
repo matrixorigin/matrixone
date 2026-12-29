@@ -80,6 +80,17 @@ func (db *DB) TableVersion(
 	return loader.Version(ctx, txn, database, account, name, id)
 }
 
+// TableID returns the ID of the table with the name.
+func (db *DB) TableID(ctx context.Context, database *catalog.DBEntry, account uint32, name string) (uint64, error) {
+	txn, err := db.StartTxn(nil)
+	if err != nil {
+		return 0, err
+	}
+	defer txn.Rollback(ctx)
+	loader := catalog.TableLoader{Scan: tables.ScanSysTableByKey}
+	return loader.ID(ctx, txn, database, account, name)
+}
+
 // TableIDs returns the IDs of all tables.
 func (db *DB) TableIDs(ctx context.Context) (*roaring64.Bitmap, error) {
 	txn, err := db.StartTxn(nil)

@@ -112,6 +112,15 @@ func HistoricalColumnTypeCompatible(stored, expected types.Type) bool {
 	return expected.Eq(stored)
 }
 
+// AppendColumnTypeCompatible is HistoricalColumnTypeCompatible, but accepts
+// also CHAR and VARCHAR columns that are wider than expected. An increase of the
+// width changes only the system tables. A log can hold rows of a table that was
+// opened after the increase, and a restart replays them into the table as of a
+// checkpoint before the increase.
+func AppendColumnTypeCompatible(stored, expected types.Type) bool {
+	return HistoricalColumnTypeCompatible(stored, expected) || HistoricalColumnTypeCompatible(expected, stored)
+}
+
 // ColumnType returns the read schema's type for a projected sequence.
 func (s *ColumnReadSpec) ColumnType(seqnum uint16) (types.Type, error) {
 	entry, err := s.missingEntry(seqnum)

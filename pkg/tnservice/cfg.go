@@ -137,6 +137,9 @@ type Config struct {
 	GCCfg struct {
 		// Zero uses the engine's default catalog GC cadence.
 		CatalogGCInterval toml.Duration `toml:"catalog-gc-interval"`
+		// OpenTablesBudget is the memory for definitions and object lists of open
+		// tables. Tables that are not used are unloaded above it. Default 1 GiB.
+		OpenTablesBudget  toml.ByteSize `toml:"open-tables-budget"`
 		GCTTL             toml.Duration `toml:"gc-ttl"`
 		GCInMemoryTTL     toml.Duration `toml:"gc-in-memory-ttl"`
 		ScanGCInterval    toml.Duration `toml:"scan-gc-interval"`

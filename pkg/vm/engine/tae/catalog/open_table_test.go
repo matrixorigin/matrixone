@@ -51,6 +51,10 @@ func (s *blockedSource) TableVersion(context.Context, *DBEntry, uint32, string, 
 	return 0, nil
 }
 
+func (s *blockedSource) TableID(context.Context, *DBEntry, uint32, string) (uint64, error) {
+	return 1000, nil
+}
+
 func (s *blockedSource) TableIDs(context.Context) (*roaring64.Bitmap, error) {
 	return roaring64.New(), nil
 }

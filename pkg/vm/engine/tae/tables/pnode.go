@@ -40,6 +40,19 @@ func WithScanNoCopy(ctx context.Context) context.Context {
 	return context.WithValue(ctx, scanNoCopyKey{}, true)
 }
 
+type scanBorrowKey struct{}
+
+// withScanBorrow is WithScanNoCopy without a copy of the columns of strings
+// either. The caller must not change the batch.
+func withScanBorrow(ctx context.Context) context.Context {
+	return context.WithValue(WithScanNoCopy(ctx), scanBorrowKey{}, true)
+}
+
+func isScanBorrow(ctx context.Context) bool {
+	v, _ := ctx.Value(scanBorrowKey{}).(bool)
+	return v
+}
+
 func isScanNoCopy(ctx context.Context) bool {
 	v, _ := ctx.Value(scanNoCopyKey{}).(bool)
 	return v

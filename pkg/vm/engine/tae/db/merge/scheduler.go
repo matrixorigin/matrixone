@@ -97,6 +97,10 @@ type MergeScheduler struct {
 	pq todoPQ
 	// record the status of tables, facilitate the control of table pq
 	supps map[uint64]*todoSupporter
+	// configs has the last message about the settings of each table that had one.
+	// A table that is opened again gets its settings from here.
+	// They have no reference to a table, so that its entry can be freed.
+	configs map[uint64]MMsgConfig
 
 	// control flow
 	allPaused   bool
@@ -118,7 +122,11 @@ type MergeScheduler struct {
 	// survives Stop/Start, matching messages left in msgChan across generations.
 	objectOpsMu      sync.Mutex
 	pendingObjectOps map[uint64]pendingObjectOps
-	objectWake       chan struct{}
+	// pendingChecks and pendingUnloads are requests of the catalog, also under
+	// objectOpsMu.
+	pendingChecks  map[uint64]catalog.MergeTable
+	pendingUnloads map[uint64]catalog.MergeTable
+	objectWake     chan struct{}
 
 	pad            *launchPad
 	defaultTrigger *MMsgTaskTrigger
@@ -141,6 +149,7 @@ func NewMergeScheduler(
 		executor:     executor,
 
 		supps:           make(map[uint64]*todoSupporter),
+		configs:         make(map[uint64]MMsgConfig),
 		pendingOneShots: make(map[*todoSupporter]struct{}),
 
 		stopRecv:         make(chan struct{}, 1),
@@ -247,13 +256,95 @@ func (a *MergeScheduler) OnCreateNonAppendObject(table catalog.MergeTable) {
 	pending.count++
 	a.pendingObjectOps[table.ID()] = pending
 	a.objectOpsMu.Unlock()
+	// After the map, see doSched.
+	table.SetMergeIdle(false)
 
 	// Coalesced notifications need a wake-up, not one queue slot per object.
-	// A nil channel (manually constructed scheduler) is deliberately a no-op.
+	a.wake()
+}
+
+// wake makes the main loop look at pending notifications. A nil channel
+// (manually constructed scheduler) is deliberately a no-op.
+func (a *MergeScheduler) wake() {
 	select {
 	case a.objectWake <- struct{}{}:
 	default:
 	}
+}
+
+// OnTableNeedsCheck makes the next check of the table due now.
+func (a *MergeScheduler) OnTableNeedsCheck(table catalog.MergeTable) {
+	a.objectOpsMu.Lock()
+	if a.pendingChecks == nil {
+		a.pendingChecks = make(map[uint64]catalog.MergeTable)
+	}
+	a.pendingChecks[table.ID()] = table
+	a.objectOpsMu.Unlock()
+	a.wake()
+}
+
+// OnUnloadTable releases the state of a table that is no longer open.
+func (a *MergeScheduler) OnUnloadTable(table catalog.MergeTable) {
+	a.objectOpsMu.Lock()
+	if a.pendingUnloads == nil {
+		a.pendingUnloads = make(map[uint64]catalog.MergeTable)
+	}
+	a.pendingUnloads[table.ID()] = table
+	delete(a.pendingChecks, table.ID())
+	a.objectOpsMu.Unlock()
+	a.wake()
+}
+
+// drainCatalogRequests handles unloaded tables, and tables to check now.
+func (a *MergeScheduler) drainCatalogRequests() {
+	a.objectOpsMu.Lock()
+	checks, unloads := a.pendingChecks, a.pendingUnloads
+	a.pendingChecks, a.pendingUnloads = nil, nil
+	a.objectOpsMu.Unlock()
+	for id, table := range unloads {
+		// The table can be open again, as another entry.
+		if supp := a.supps[id]; supp != nil && supp.todo.table == table {
+			a.removeTable(supp.todo)
+		}
+	}
+	if len(checks) == 0 {
+		return
+	}
+	now := a.clock.Now()
+	for id := range checks {
+		if supp := a.supps[id]; supp != nil && !supp.paused && supp.todo.readyAt.After(now) {
+			a.pq.Update(supp.todo, now)
+		}
+	}
+}
+
+// removeTable forgets a table that was dropped or unloaded.
+func (a *MergeScheduler) removeTable(todo *todoItem) {
+	id := todo.table.ID()
+	if supp := a.supps[id]; supp != nil {
+		if scan := a.vacuumInFlight.Load(); scan != nil && scan.supp == supp {
+			scan.cancel()
+		}
+		delete(a.pendingOneShots, supp)
+		delete(a.supps, id)
+	}
+	if todo.index >= 0 && todo.index < a.pq.Len() {
+		heap.Remove(&a.pq, todo.index)
+	}
+}
+
+// hasWork tells if state of the table would be lost by unloading it.
+func (a *MergeScheduler) hasWork(supp *todoSupporter) bool {
+	if supp.paused || supp.foundTasks || len(supp.triggers) > 0 || supp.mergingTaskCnt.Load() > 0 {
+		return true
+	}
+	if scan := a.vacuumInFlight.Load(); scan != nil && scan.supp == supp {
+		return true
+	}
+	a.objectOpsMu.Lock()
+	defer a.objectOpsMu.Unlock()
+	_, pending := a.pendingObjectOps[supp.todo.table.ID()]
+	return pending
 }
 
 // OnCreateTableRollback drops pending operations for a table creation that
@@ -456,6 +547,21 @@ func (b *MMsgTaskTrigger) Clone() *MMsgTaskTrigger {
 		vacuum:       b.vacuum.Clone(),
 		assigns:      slices.Clone(b.assigns),
 	}
+}
+
+// withTable returns a copy for another table, or for none. It shares the options.
+func (b *MMsgTaskTrigger) withTable(table catalog.MergeTable) *MMsgTaskTrigger {
+	trigger := *b
+	trigger.table = table
+	return &trigger
+}
+
+// settings returns a copy without a table. It can be nil.
+func (b *MMsgTaskTrigger) settings() *MMsgTaskTrigger {
+	if b == nil {
+		return nil
+	}
+	return b.withTable(nil)
 }
 
 func (b *MMsgTaskTrigger) IsEmptyTrigger() bool {
@@ -705,6 +811,7 @@ func (a *MergeScheduler) ResumeAll() {
 }
 
 func (a *MergeScheduler) PauseTable(table catalog.MergeTable) {
+	table.SetMergeIdle(false)
 	a.msgChan <- &MMsg{
 		Kind: MMsgKindSwitch,
 		Value: MMsgSwitch{
@@ -725,6 +832,9 @@ func (a *MergeScheduler) ResumeTable(table catalog.MergeTable) {
 }
 
 func (a *MergeScheduler) SendTrigger(trigger *MMsgTaskTrigger) error {
+	if trigger.table != nil {
+		trigger.table.SetMergeIdle(false)
+	}
 	a.msgChan <- &MMsg{
 		Kind:  MMsgKindTrigger,
 		Value: trigger,
@@ -794,6 +904,7 @@ type todoSupporter struct {
 	totalDataMergeCnt      int
 	totalTombstoneMergeCnt int
 	paused                 bool
+	foundTasks             bool // the last check found something to merge
 	nextDue                time.Duration
 	lastMergeTime          time.Time
 	lastVacuumCheckTime    time.Time
@@ -1266,6 +1377,7 @@ func (a *MergeScheduler) handleMainLoop(
 	a.fallbackSchedVacuumCheck(generation)
 
 	for {
+		a.drainCatalogRequests()
 		a.drainPendingObjectOps()
 
 		now := a.clock.Now()
@@ -1534,6 +1646,9 @@ func (a *MergeScheduler) handleTaskTrigger(msg *MMsgTaskTrigger) {
 		// this table has been dropped and removed from the priority queue
 		return
 	}
+	// The entry may be another one since the message was made.
+	msg.table = supp.todo.table
+	msg.table.SetMergeIdle(false)
 
 	if msg.isVacuumRequest() {
 		a.queueVacuumRequest(supp, msg)
@@ -1629,6 +1744,7 @@ func (a *MergeScheduler) handleSwitch(msg MMsgSwitch) {
 				zap.String("table", msg.Table.GetNameDesc()),
 			)
 			supp.paused = true
+			supp.todo.table.SetMergeIdle(false)
 			if scan := a.vacuumInFlight.Load(); scan != nil && scan.supp == supp && !scan.trigger.byUser {
 				scan.cancel()
 			}
@@ -1708,6 +1824,9 @@ func (a *MergeScheduler) handleAddTable(table catalog.MergeTable) {
 		lastMergeTime: a.clock.Now().Add(-ago),
 	}
 	heap.Push(&a.pq, todo)
+	if config, ok := a.configs[table.ID()]; ok {
+		a.handleConfig(config)
+	}
 	a.applyPendingObjectOps(table)
 }
 
@@ -1727,6 +1846,10 @@ func (a *MergeScheduler) applyPendingObjectOps(table catalog.MergeTable) {
 }
 
 func (a *MergeScheduler) handleConfig(msg MMsgConfig) {
+	msg.Trigger = msg.Trigger.settings()
+	if old, ok := a.configs[msg.ID]; a.configs != nil && (!ok || msg.CommitTS.GE(&old.CommitTS)) {
+		a.configs[msg.ID] = msg
+	}
 	supp := a.supps[msg.ID]
 	if supp == nil {
 		return
@@ -1838,14 +1961,16 @@ func (a *MergeScheduler) doSched(
 ) {
 	// this table is dropped
 	if todo.table.HasDropCommitted() {
-		if scan := a.vacuumInFlight.Load(); scan != nil && scan.supp == a.supps[todo.table.ID()] {
-			scan.cancel()
-		}
-		delete(a.pendingOneShots, a.supps[todo.table.ID()])
-		delete(a.supps, todo.table.ID())
-		heap.Pop(&a.pq)
+		delete(a.configs, todo.table.ID())
+		a.removeTable(todo)
 		return
 	}
+	if !todo.table.Pin() {
+		// It was unloaded, and the notification is not handled yet.
+		a.removeTable(todo)
+		return
+	}
+	defer todo.table.Unpin()
 
 	supp := a.supps[todo.table.ID()]
 	if supp == nil {
@@ -1858,6 +1983,15 @@ func (a *MergeScheduler) doSched(
 		}
 		return
 	}
+
+	// Set it before the check, so that a change after this point clears it. A
+	// change before it is seen by the check, or still in pendingObjectOps.
+	todo.table.SetMergeIdle(true)
+	defer func() {
+		if a.hasWork(supp) {
+			todo.table.SetMergeIdle(false)
+		}
+	}()
 
 	now := a.clock.Now()
 
@@ -1915,7 +2049,8 @@ func (a *MergeScheduler) doSchedTrigger(
 	if supp.baseTrigger != nil {
 		trigger = supp.baseTrigger
 	}
-	trigger.table = todo.table
+	// The settings outlive the entry of the table.
+	trigger = trigger.withTable(todo.table)
 
 	// A paused or cooling-down intent is not runnable and must not hide
 	// other one-shots or normal merge policy.
@@ -2028,6 +2163,7 @@ func (a *MergeScheduler) doSchedTrigger(
 		}
 	}
 
+	supp.foundTasks = len(tasks) > 0
 	if len(tasks) == 0 {
 		// This table has no task to do, lower the priority of it
 		if !trigger.byUser && !*backoffApplied && supp.nextDue < maxIdleMergeInterval {

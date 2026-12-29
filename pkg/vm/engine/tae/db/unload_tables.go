@@ -1,0 +1,93 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package db
+
+import (
+	"bytes"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+)
+
+const unloadTablesInterval = 5 * time.Second
+
+// UnloadTables unloads tables that were not used since the last call, if the
+// open tables need more memory than budget. It returns the estimated memory of
+// the open tables before that, and how many were unloaded.
+//
+// Only tables that did not change after the last finished checkpoint can be
+// unloaded. If there are too few, the next checkpoint makes more of them clean.
+func (db *DB) UnloadTables(budget int) (size, unloaded int) {
+	start := time.Now()
+	var tables []*catalog.TableEntry
+	visitor := &catalog.LoopProcessor{}
+	visitor.TableFn = func(table *catalog.TableEntry) error {
+		size += table.MemorySize()
+		tables = append(tables, table)
+		return moerr.GetOkStopCurrRecur()
+	}
+	if err := db.Catalog.RecurLoop(visitor); err != nil || size <= budget {
+		return size, 0
+	}
+
+	candidates := tables[:0]
+	for _, table := range tables {
+		if table.CanUnload() && !table.ClearUsed() {
+			candidates = append(candidates, table)
+		}
+	}
+	// Leave some room, so that not each call has to unload tables.
+	unloaded, freed := db.Catalog.UnloadTables(candidates, size-budget/10*9, db.changedSinceCheckpoint)
+	logutil.Info("Catalog-Unload-Tables",
+		zap.Int("open", len(tables)),
+		zap.Int("size", size),
+		zap.Int("budget", budget),
+		zap.Int("candidates", len(candidates)),
+		zap.Int("unloaded", unloaded),
+		zap.Int("freed", freed),
+		zap.Duration("duration", time.Since(start)))
+	return size, unloaded
+}
+
+// changedSinceCheckpoint returns all tables with changes that are not in the
+// finished checkpoints, or nil if that is not known.
+func (db *DB) changedSinceCheckpoint() *model.Tree {
+	last := db.BGCheckpointRunner.MaxCheckpoint()
+	if last == nil {
+		return nil
+	}
+	// The checkpoints must have the whole history of the tables, without a gap.
+	chain := db.BGCheckpointRunner.FinishedCheckpoints()
+	if len(chain) == 0 || !bytes.Equal(chain[len(chain)-1].Location, last.GetLocation()) {
+		return nil
+	}
+	for _, checkpoint := range chain {
+		if checkpoint.Version <= logtail.CheckpointVersion12 {
+			return nil
+		}
+	}
+	// A global checkpoint does not include its end.
+	from := last.GetEnd()
+	if !last.IsGlobal() {
+		from = from.Next()
+	}
+	return db.BGCheckpointRunner.GetDirtyCollector().ChangedTables(from, db.TxnMgr.Now())
+}
