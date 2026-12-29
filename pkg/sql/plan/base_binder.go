@@ -7464,6 +7464,9 @@ func bindJSONStringEquality(ctx context.Context, args []*Expr) ([]*Expr, error) 
 		if args[1-i].Typ.Id != int32(types.T_json) || !isCharacterStringType(peer.Typ.Id) || isDirectDynamicParam(peer) {
 			continue
 		}
+		if ctx.Value(legacyJSONStringEqualityKey{}) != nil {
+			return args, nil
+		}
 		key, err := BindFuncExprImplByPlanExpr(ctx, function.JSONStringScalarName, []*Expr{peer})
 		if err != nil {
 			return nil, err

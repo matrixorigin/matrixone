@@ -54,6 +54,7 @@ type legacyPeriodBindingKey struct{}
 type legacyEpochBindingKey struct{}
 type legacyFormatBindingKey struct{}
 type legacyJSONCastBindingKey struct{}
+type legacyJSONStringEqualityKey struct{}
 type legacyIntegerCastBindingKey struct{}
 type legacyBinBindingKey struct{}
 
@@ -63,6 +64,7 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 	var legacyJSONText, realJSONText bool
 	var legacyStrToDate, legacyPeriod, legacyEpoch, legacyFormat, legacyIntegerCast bool
 	var legacyJSONCast, explicitJSONCast bool
+	var legacyJSONStringEquality, stringScalar bool
 	var binComparison bool
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
 		call := node.GetF()
@@ -74,6 +76,19 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 		if id == function.CAST && node.Typ.Id == int32(types.T_json) {
 			legacyJSONCast = legacyJSONCast || slot == 0
 			explicitJSONCast = explicitJSONCast || slot == 1
+		}
+		switch id {
+		case function.JSON_STRING_SCALAR:
+			stringScalar = true
+		case function.EQUAL, function.NOT_EQUAL, function.NULL_SAFE_EQUAL:
+			if len(call.GetArgs()) == 2 && call.Args[0].GetTyp().Id == int32(types.T_varchar) &&
+				call.Args[1].GetTyp().Id == int32(types.T_varchar) {
+				for _, arg := range call.Args {
+					if cast := catalogImplicitCast(arg); cast != nil && cast.Args[0].Typ.Id == int32(types.T_json) {
+						legacyJSONStringEquality = true
+					}
+				}
+			}
 		}
 		if id == function.FROM_UNIXTIME {
 			switch slot {
@@ -126,6 +141,12 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 	// mode for the expression.
 	if legacyJSONCast || explicitJSONCast {
 		ctx = context.WithValue(ctx, legacyJSONCastBindingKey{}, legacyJSONCast && !explicitJSONCast)
+	}
+	// v4.2.9 implicitly cast JSON to VARCHAR in string equality. A fresh
+	// expression can also contain a user-written text cast alongside a
+	// string scalar. Keep the fresh binding in that case.
+	if legacyJSONStringEquality && !stringScalar {
+		ctx = context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
 	}
 	if legacyIntegerCast {
 		ctx = context.WithValue(ctx, legacyIntegerCastBindingKey{}, true)

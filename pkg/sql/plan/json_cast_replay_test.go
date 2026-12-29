@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"encoding/hex"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -194,5 +195,49 @@ func TestAlterModifyPreservesSchemaJSONCastOverloads(t *testing.T) {
 			require.True(t, proto.Equal(genBefore, gen.Expr))
 			require.True(t, proto.Equal(checkBefore, check.Check))
 		})
+	}
+}
+
+func TestReleasedJSONStringEqualityDeclaration(t *testing.T) {
+	ctx := t.Context()
+	const sql = "create table jh (id int primary key, doc json, g bool as ((doc->'$.a') = '1') stored) partition by hash(id) partitions 2"
+	source, err := buildTestCreateTableStmt(NewMockOptimizer(false), sql)
+	require.NoError(t, err)
+	stmt, err := mysql.ParseOne(ctx, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	create := stmt.(*tree.CreateTable)
+
+	// mo_columns.attr_generated from the v4.2.9 binary for the DDL above.
+	// The released comparison casts JSON to VARCHAR and keeps the text literal.
+	data, err := hex.DecodeString("0a7b0a02080a3a750a0342013d125f0a06083d20ffff033a550a0d2080808080d00242046361737412380a02083e3a320a152080808080c01f420c6a736f6e5f6578747261637412080a02083e2a021001120f0a06083d1001200312055a03242e61120a0a06083d20ffff035a00120d0a06083d1001200112035a0131122228286a736f6e5f6578747261637428646f632c2027242e61272929203d20273127291801")
+	require.NoError(t, err)
+	for _, released := range []bool{false, true} {
+		table := DeepCopyTableDef(source, true)
+		gen := FindColumn(table.Cols, "g").GeneratedCol
+		if released {
+			gen.Reset()
+			require.NoError(t, gen.Unmarshal(data))
+			require.NotNil(t, catalogImplicitCast(gen.Expr.GetF().Args[0]))
+		} else {
+			require.Equal(t, function.JSONStringScalarName, gen.Expr.GetF().Args[1].GetF().GetFunc().GetObjName())
+		}
+		saved := DeepCopyExpr(gen.Expr)
+		require.NoError(t, ValidatePartitionGeneratedDeclarations(ctx, table, create))
+		require.True(t, proto.Equal(saved, FindColumn(table.Cols, "g").GeneratedCol.Expr))
+
+		// Keep the declaration text intact. A different literal or operator
+		// in the executable tree must still fail the binding proof.
+		bad := DeepCopyTableDef(table, true)
+		lit := FindColumn(bad.Cols, "g").GeneratedCol.Expr.GetF().Args[1]
+		if !released {
+			lit = lit.GetF().Args[0]
+		}
+		require.Equal(t, "1", lit.GetLit().GetSval())
+		lit.GetLit().Value = makePlan2StringConstExprWithType("2").GetLit().Value
+		require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(ctx, bad, create), "cannot prove the saved declaration")
+		bad = DeepCopyTableDef(table, true)
+		FindColumn(bad.Cols, "g").GeneratedCol.Expr.GetF().Func.Obj = function.EncodeOverloadID(function.NOT_EQUAL, 0)
+		require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(ctx, bad, create), "cannot prove the saved declaration")
 	}
 }
