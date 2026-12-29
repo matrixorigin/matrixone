@@ -42,6 +42,68 @@ func specTestPool(t *testing.T) *mpool.MPool {
 	return mp
 }
 
+func TestHistoricalColumnTypeCompatible(t *testing.T) {
+	for _, oid := range []types.T{types.T_char, types.T_varchar} {
+		t.Run(oid.String(), func(t *testing.T) {
+			zero := types.New(oid, 0, 0)
+			narrow := types.New(oid, 8, 0)
+			wide := types.New(oid, 16, 0)
+			negative := types.New(oid, -1, 0)
+
+			// Zero-to-positive widening, equal width, and positive widening are compatible.
+			require.True(t, objectio.HistoricalColumnTypeCompatible(zero, narrow))
+			require.True(t, objectio.HistoricalColumnTypeCompatible(zero, zero))
+			require.True(t, objectio.HistoricalColumnTypeCompatible(narrow, narrow))
+			require.True(t, objectio.HistoricalColumnTypeCompatible(narrow, wide))
+
+			// Narrowing and invalid negative widths are rejected.
+			require.False(t, objectio.HistoricalColumnTypeCompatible(wide, narrow))
+			require.False(t, objectio.HistoricalColumnTypeCompatible(narrow, zero))
+			require.False(t, objectio.HistoricalColumnTypeCompatible(negative, narrow))
+
+			// Non-width attributes must remain strictly equal.
+			diffCharset := types.NewWithCharset(oid, 16, 0, types.CharsetUTF8MB4Bin)
+			require.NotEqual(t, zero.Charset, diffCharset.Charset)
+			require.Equal(t, zero.CollationVersion, diffCharset.CollationVersion)
+			require.False(t, objectio.HistoricalColumnTypeCompatible(zero, diffCharset))
+			require.False(t, objectio.HistoricalColumnTypeCompatible(narrow, diffCharset))
+
+			diffCollationVer := narrow
+			diffCollationVer.CollationVersion = types.CollationVersionV1
+			require.False(t, objectio.HistoricalColumnTypeCompatible(zero, diffCollationVer))
+
+			diffScale := wide
+			diffScale.Scale = 1
+			require.False(t, objectio.HistoricalColumnTypeCompatible(zero, diffScale))
+
+			diffSize := wide
+			diffSize.Size = wide.Size + 1
+			require.False(t, objectio.HistoricalColumnTypeCompatible(zero, diffSize))
+		})
+	}
+
+	// Cross-OID widening between CHAR and VARCHAR is rejected.
+	require.False(t, objectio.HistoricalColumnTypeCompatible(
+		types.New(types.T_char, 0, 0),
+		types.New(types.T_varchar, 16, 0),
+	))
+	require.False(t, objectio.HistoricalColumnTypeCompatible(
+		types.New(types.T_varchar, 0, 0),
+		types.New(types.T_char, 16, 0),
+	))
+
+	// Non-CHAR/VARCHAR varlena types (BINARY/VARBINARY) retain strict equality.
+	for _, oid := range []types.T{types.T_binary, types.T_varbinary} {
+		zero := types.New(oid, 0, 0)
+		narrow := types.New(oid, 8, 0)
+		wide := types.New(oid, 16, 0)
+		require.True(t, objectio.HistoricalColumnTypeCompatible(narrow, narrow))
+		require.False(t, objectio.HistoricalColumnTypeCompatible(zero, narrow))
+		require.False(t, objectio.HistoricalColumnTypeCompatible(narrow, wide))
+		require.False(t, objectio.HistoricalColumnTypeCompatible(wide, narrow))
+	}
+}
+
 func TestColumnReadSpecEmptyMetadata(t *testing.T) {
 	typ := types.T_bool.ToType()
 	spec := objectio.NewColumnReadSpecFromTableDef(&plan.TableDef{FeatureFlag: features.SchemaEvolved, Cols: []*plan.ColDef{

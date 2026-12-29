@@ -413,14 +413,19 @@ func TestMaterializedSnapshotDataSourceAccessors_WithRemote(t *testing.T) {
 
 func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		persisted    bool
-		appendable   bool
-		hole         bool
-		logtailWidth int32
-		objectWidth  int32
+		name             string
+		persisted        bool
+		appendable       bool
+		hole             bool
+		zeroLogtailWidth bool
+		zeroObjectWidth  bool
+		logtailWidth     int32
+		objectWidth      int32
 	}{
 		{name: "historical logtail"},
+		{name: "zero-width historical logtail", zeroLogtailWidth: true},
+		{name: "zero-width CN object", persisted: true, zeroObjectWidth: true},
+		{name: "zero-width appendable object", persisted: true, appendable: true, zeroObjectWidth: true},
 		{name: "narrower historical logtail", logtailWidth: 8},
 		{name: "narrower CN object", persisted: true, objectWidth: 8},
 		{name: "narrower appendable object", persisted: true, appendable: true, objectWidth: 8},
@@ -442,10 +447,14 @@ func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 			intType, boolType := types.T_int64.ToType(), types.T_bool.ToType()
 			payloadType := types.New(types.T_varchar, 32, 0)
 			logtailType, objectType := payloadType, payloadType
-			if tc.logtailWidth != 0 {
+			if tc.zeroLogtailWidth {
+				logtailType.Width = 0
+			} else if tc.logtailWidth != 0 {
 				logtailType.Width = tc.logtailWidth
 			}
-			if tc.objectWidth != 0 {
+			if tc.zeroObjectWidth {
+				objectType.Width = 0
+			} else if tc.objectWidth != 0 {
 				objectType.Width = tc.objectWidth
 			}
 			tbl := &txnTable{tableDef: &plan.TableDef{

@@ -102,11 +102,12 @@ func (s *ColumnReadSpec) missingEntry(seqnum uint16) (columnReadEntry, error) {
 }
 
 // HistoricalColumnTypeCompatible accepts stored CHAR and VARCHAR columns
-// written before a width increase. Widening preserves the representation.
-// All other comparisons follow Type.Eq, including charset and collation.
+// written before a width increase, including legacy zero-width columns.
+// Widening preserves the representation. All other comparisons follow Type.Eq,
+// including charset and collation.
 func HistoricalColumnTypeCompatible(stored, expected types.Type) bool {
 	if (expected.Oid == types.T_char || expected.Oid == types.T_varchar) &&
-		stored.Width > 0 && stored.Width < expected.Width {
+		expected.Oid.IsVarlenaWidthIncrease(stored.Width, expected.Width) {
 		stored.Width = expected.Width
 	}
 	return expected.Eq(stored)
