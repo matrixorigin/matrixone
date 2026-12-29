@@ -69,6 +69,11 @@ func TestExplicitUsingStarOrder(t *testing.T) {
 		{"left", "select * from " + left + " left join " + right + " using (b, c)", []string{"c", "b", "x", "a"}},
 		{"right", "select * from " + left + " right join " + right + " using (c, b)", []string{"b", "c", "a", "x"}},
 		{
+			"right nested merged order",
+			"select * from " + left + " right join (" + right + " join (select 10 as c) m using (c)) using (b, c)",
+			[]string{"c", "b", "a", "x"},
+		},
+		{
 			"nested merged order",
 			"select * from (" + left + " join (select 1 as b) m using (b)) join " + right + " using (c, b)",
 			[]string{"b", "c", "x", "a"},
