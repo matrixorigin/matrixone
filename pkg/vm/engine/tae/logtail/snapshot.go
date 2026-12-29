@@ -447,7 +447,18 @@ func (st *specialTableInfo) processObjects(
 	mp *mpool.MPool,
 	processor func(bat *batch.Batch, r int) error,
 ) error {
-	for _, object := range st.objects {
+	return processHistoryObjects(ctx, st.objects, fs, idxes, ds, mp, processor)
+}
+
+// GC and backup share the block reader. Backup keys its objects by the
+// complete object ID since one segment can contain several files.
+func processHistoryObjects[K comparable](
+	ctx context.Context, objects map[K]*objectInfo,
+	fs fileservice.FileService, idxes []uint16,
+	ds *BackupDeltaLocDataSource, mp *mpool.MPool,
+	processor func(bat *batch.Batch, r int) error,
+) error {
+	for _, object := range objects {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
@@ -1498,6 +1509,25 @@ func (st *specialTableInfo) trimPitrHistory(start types.TS) {
 	}
 }
 
+// pitrRangeStart keeps backup selection and GC on the same calendar and
+// duration rules. Policy creation can further narrow a table or database range.
+func pitrRangeStart(gcTime time.Time, val int, unit string) types.TS {
+	var ts time.Time
+	if unit == PitrUnitYear {
+		ts = AddDate(gcTime, -val, 0, 0)
+	} else if unit == PitrUnitMonth {
+		ts = AddDate(gcTime, 0, -val, 0)
+	} else if unit == PitrUnitDay {
+		ts = gcTime.AddDate(0, 0, -val)
+	} else if unit == PitrUnitHour {
+		ts = gcTime.Add(-time.Duration(val) * time.Hour)
+	} else if unit == PitrUnitMinute {
+		ts = gcTime.Add(-time.Duration(val) * time.Minute)
+	}
+
+	return types.BuildTS(ts.UnixNano(), 0)
+}
+
 func (sm *SnapshotMeta) GetPITR(
 	ctx context.Context,
 	sid string,
@@ -1538,20 +1568,7 @@ func (sm *SnapshotMeta) GetPITR(
 		length := lengList[r]
 		val := int(length)
 		unit := bat.Vecs[3].GetStringAt(r)
-		var ts time.Time
-		if unit == PitrUnitYear {
-			ts = AddDate(gcTime, -val, 0, 0)
-		} else if unit == PitrUnitMonth {
-			ts = AddDate(gcTime, 0, -val, 0)
-		} else if unit == PitrUnitDay {
-			ts = gcTime.AddDate(0, 0, -val)
-		} else if unit == PitrUnitHour {
-			ts = gcTime.Add(-time.Duration(val) * time.Hour)
-		} else if unit == PitrUnitMinute {
-			ts = gcTime.Add(-time.Duration(val) * time.Minute)
-		}
-
-		pitrTS := types.BuildTS(ts.UnixNano(), 0)
+		pitrTS := pitrRangeStart(gcTime, val, unit)
 		account := objIDList[r]
 		level := bat.Vecs[0].GetStringAt(r)
 		if level == PitrLevelDatabase || level == PitrLevelTable {
