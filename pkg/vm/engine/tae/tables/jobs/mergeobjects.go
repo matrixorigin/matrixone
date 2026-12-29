@@ -316,7 +316,13 @@ func (task *mergeObjectsTask) LoadNextBatch(
 	}()
 
 	obj := task.mergedObjsHandle[objIdx]
-	ctx = fileservice.WithFileServicePolicy(ctx, fileservice.SkipAllCache)
+	// The merge holds one batch per input object and bypasses the caches.
+	// Avoid downloading and pinning other blocks between this block's columns.
+	policy := fileservice.Policy(fileservice.SkipAllCache)
+	if !task.isTombstone {
+		policy |= fileservice.SplitExpensiveRanges
+	}
+	ctx = fileservice.WithFileServicePolicy(ctx, policy)
 	ctx = tables.WithPreservePhysicalRows(ctx)
 	if task.isTombstone {
 		err = obj.Scan(

@@ -2984,6 +2984,50 @@ func TestS3FSOrdinarySparseRangeRead(t *testing.T) {
 	}
 }
 
+func TestS3FSSplitExpensiveRanges(t *testing.T) {
+	// Five extents: four Sysbench columns and the hidden primary key.
+	// A block only needs its own extents, not the other blocks between them.
+	for _, tc := range []struct {
+		name   string
+		stride int64
+		size   int64
+		reads  int
+	}{
+		{"wide sparse block", 4 << 20, 4096, 5},
+		{"too little span per request", 2 << 20, 4096, 1},
+		{"low amplification", 3 << 20, 1 << 20, 1},
+		{"contiguous", 4096, 4096, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "merge", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{}, nil, true, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			storage := &generatedRangeObjectStorage{}
+			fs.server.raw = storage
+			v := &IOVector{FilePath: "block", Policy: SkipAllCache | SplitExpensiveRanges}
+			for i := range 5 {
+				v.Entries = append(v.Entries, IOEntry{Offset: int64(i) * tc.stride, Size: tc.size})
+			}
+			defer v.Release()
+			require.NoError(t, fs.Read(ctx, v))
+			reads := storage.readRanges()
+			require.Len(t, reads, tc.reads)
+			for i, r := range reads {
+				require.Equal(t, v.Entries[i].Offset, *r.min)
+				end := *r.min + tc.size
+				if tc.reads == 1 {
+					end = 4*tc.stride + tc.size
+				}
+				require.Equal(t, end, *r.max)
+			}
+			for _, e := range v.Entries {
+				require.Len(t, e.Data, int(tc.size))
+			}
+		})
+	}
+}
+
 var errTestHDFSSeek = errors.New("test HDFS seek beyond EOF")
 
 // hdfsSeekReader models the bounds check in colinmarc/hdfs FileReader.Seek.
