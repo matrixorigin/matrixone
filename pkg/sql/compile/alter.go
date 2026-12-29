@@ -2869,17 +2869,23 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 
 	switch qry.AlterPartition.AlterType {
 	case plan.AlterPartitionType_AddPartitionTables:
-		stmt, _ := parsers.ParseOne(
-			c.proc.Ctx,
-			dialect.MYSQL,
-			qry.RawSQL,
-			c.getLower(),
-		)
-
+		stmt, err := parsers.ParseOneWithSQLMode(c.proc.Ctx, dialect.MYSQL, qry.RawSQL, c.getLower(), "PIPES_AS_CONCAT")
+		if err != nil {
+			return err
+		}
+		defer stmt.Free()
+		alter, ok := stmt.(*tree.AlterTable)
+		if !ok {
+			return moerr.NewInternalError(c.proc.Ctx, "invalid ADD PARTITION statement")
+		}
+		add, ok := alter.PartitionOption.(*tree.AlterPartitionAddPartitionClause)
+		if !ok || len(add.Partitions) != len(qry.AlterPartition.PartitionDefs) {
+			return moerr.NewInternalError(c.proc.Ctx, "ADD PARTITION definitions do not match the plan")
+		}
 		return ps.AddPartitions(
 			c.proc.Ctx,
 			qry.TableDef.TblId,
-			stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionAddPartitionClause).Partitions,
+			add.Partitions,
 			qry.AlterPartition.PartitionDefs,
 			c.proc.GetTxnOperator(),
 		)

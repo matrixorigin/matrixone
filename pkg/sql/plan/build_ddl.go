@@ -4718,6 +4718,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			dialect.MYSQL,
 			tree.WithQuoteIdentifier(),
 			tree.WithSingleQuoteString(),
+			tree.WithReplayableComparisonOps(),
 		),
 	}
 	colMap := make(map[string]*ColDef)
