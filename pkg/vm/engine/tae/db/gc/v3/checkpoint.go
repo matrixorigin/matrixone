@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -122,6 +123,7 @@ type checkpointCleaner struct {
 		metaFiles                map[string]ioutil.TSRangeFile
 		snapshotMeta             *logtail.SnapshotMeta
 		replayDone               bool
+		tableOwnersPending       bool
 		backupProtectionSnapshot backupSnapshot
 	}
 
@@ -346,6 +348,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		} else {
 			c.mutation.metaFiles = make(map[string]ioutil.TSRangeFile)
 			c.mutation.snapshotMeta = logtail.NewSnapshotMeta()
+			c.mutation.tableOwnersPending = false
 			c.mutation.scanned = nil
 		}
 		logutil.Info(
@@ -408,6 +411,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		); err != nil {
 			return
 		}
+		c.mutation.tableOwnersPending = true
 	}
 	if len(gcFiles) == 0 {
 		return
@@ -1090,13 +1094,31 @@ func (c *checkpointCleaner) getCkpReader(
 func (c *checkpointCleaner) GetPITRs() (*logtail.PitrInfo, error) {
 	c.mutation.Lock()
 	defer c.mutation.Unlock()
-	ts := time.Now()
-	return c.mutation.snapshotMeta.GetPITR(c.ctx, c.sid, ts, c.fs, c.mp)
+	return c.GetPITRsLocked(c.ctx)
 }
 
 func (c *checkpointCleaner) GetPITRsLocked(ctx context.Context) (*logtail.PitrInfo, error) {
-	ts := time.Now()
-	return c.mutation.snapshotMeta.GetPITR(ctx, c.sid, ts, c.fs, c.mp)
+	sm := c.mutation.snapshotMeta
+	pitrs, err := sm.GetPITR(ctx, c.sid, time.Now(), c.fs, c.mp)
+	if err != nil || !c.mutation.tableOwnersPending || !pitrs.HasTablePITR() {
+		return pitrs, err
+	}
+
+	// The .acct file has physical table IDs only. Rebuild ownership once,
+	// when a table policy first needs it. Any failure must stop this GC
+	// pass and leave the rebuild pending for the next attempt.
+	entries := c.checkpointCli.GetAllCheckpointsForBackup(c.checkpointCli.GetCompacted())
+	readers := make([]*logtail.CKPReader, 0, len(entries))
+	for _, entry := range entries {
+		readers = append(readers, logtail.NewCKPReaderWithTableID_V2(
+			entry.GetVersion(), entry.GetLocation(), catalog.MO_TABLES_ID, c.mp, c.fs,
+		))
+	}
+	if err := sm.ReplayTableOwners(ctx, c.fs, c.mp, pitrs.TablePITRStart(), readers); err != nil {
+		return nil, err
+	}
+	c.mutation.tableOwnersPending = false
+	return pitrs, nil
 }
 
 // (no incremental checkpoint scan)

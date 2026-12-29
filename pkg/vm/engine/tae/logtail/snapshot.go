@@ -179,12 +179,14 @@ type objectInfo struct {
 }
 
 type tableInfo struct {
-	accountID uint32
-	dbID      uint64
-	tid       uint64
-	createAt  types.TS
-	deleteAt  types.TS
-	pk        string
+	owner        gcTableOwner
+	accountID    uint32
+	ownerPending bool
+	dbID         uint64
+	tid          uint64
+	createAt     types.TS
+	deleteAt     types.TS
+	pk           string
 }
 
 var (
@@ -719,6 +721,10 @@ func (sm *SnapshotMeta) updateTableInfo(
 			if sm.tables[account] == nil {
 				sm.tables[account] = make(map[uint64]*tableInfo)
 			}
+			owner, err := gcOwner(objectBat.Vecs[catalog2.MO_TABLES_EXTRA_INFO_IDX], objectBat.Vecs[catalog2.MO_TABLES_LOGICAL_ID_IDX:], i)
+			if err != nil {
+				return err
+			}
 			tInfo := sm.tables[account][tid]
 			if tInfo != nil {
 				if tInfo.createAt.GT(&createAt) {
@@ -730,12 +736,15 @@ func (sm *SnapshotMeta) updateTableInfo(
 					tInfo.createAt = createAt
 				}
 				if tInfo.pk == pk {
+					tInfo.owner = owner
+					tInfo.ownerPending = false
 					sm.tablePKIndex[pk] = append(sm.tablePKIndex[pk], tInfo)
 					continue
 				}
 				createAt = tInfo.createAt
 			}
 			tInfo = &tableInfo{
+				owner:     owner,
 				accountID: account,
 				dbID:      db,
 				tid:       tid,
@@ -2002,6 +2011,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 
 	// 2. get the pitr.MinTS as the pitr for system tables
 	sysPitr := pitr.MinTS()
+	tableStart := pitr.TablePITRStart()
 
 	tableSnapshots[catalog2.MO_DATABASE_ID] = flattenSnapshots
 	tableSnapshots[catalog2.MO_TABLES_ID] = flattenSnapshots
@@ -2095,20 +2105,48 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 		}
 
 		// get the pitr for the table
-		ts := pitr.GetTS(info.accountID, info.dbID, tid)
-		tablePitrs[tid] = &ts
+		tablePitrs[tid] = sm.tablePITR(pitr, info, tableStart)
 	}
 	return
 }
 
-func (sm *SnapshotMeta) GetPitrByTable(
-	pitr *PitrInfo, dbID, tableID uint64,
-) *types.TS {
-	var accountID uint32
-	if tableInfo := sm.tableIDIndex[tableID]; tableInfo != nil {
-		accountID = tableInfo.accountID
+func (sm *SnapshotMeta) GetPitrByTable(pitr *PitrInfo, dbID, tableID uint64) *types.TS {
+	if info := sm.tableIDIndex[tableID]; info != nil {
+		return sm.tablePITR(pitr, info, pitr.TablePITRStart())
 	}
-	ts := pitr.GetTS(accountID, dbID, tableID)
+	ts := pitr.GetTS(0, dbID, tableID)
+	return &ts
+}
+
+func (sm *SnapshotMeta) tablePITR(pitr *PitrInfo, info *tableInfo, tableStart types.TS) *types.TS {
+	ts := pitr.GetTS(info.accountID, info.dbID, info.tid)
+	if !pitr.HasTablePITR() {
+		return &ts
+	}
+	// 4.2 binds PITR to the logical ID. Follow an index through its
+	// partition to the original table, without crossing tenants or DBs.
+	table := info
+	for depth := 0; depth <= 2; depth++ {
+		if table == nil || table.ownerPending {
+			// The cached catalog or a checkpoint can omit an old generation.
+			if ts.IsEmpty() || tableStart.LT(&ts) {
+				ts = tableStart
+			}
+			break
+		}
+		if table.dbID != info.dbID || table.accountID != info.accountID {
+			break
+		}
+		for _, id := range []uint64{table.tid, table.owner.logicalID} {
+			if bounds := pitr.tables[id]; id != 0 && len(bounds) > 0 && (ts.IsEmpty() || bounds[0].LT(&ts)) {
+				ts = bounds[0]
+			}
+		}
+		if table.owner.parentID == 0 {
+			break
+		}
+		table = sm.tableIDIndex[table.owner.parentID]
+	}
 	return &ts
 }
 
@@ -2151,6 +2189,7 @@ func (sm *SnapshotMeta) MergeTableInfo(
 
 	var branchSnapshots []types.TS
 	var branchPITR types.TS
+	tableStart := pitr.TablePITRStart()
 	branchHistoryLoaded := false
 	for accID, tables := range sm.tables {
 		for _, table := range tables {
@@ -2195,7 +2234,7 @@ func (sm *SnapshotMeta) MergeTableInfo(
 				)
 			}
 
-			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
+			ts := sm.tablePITR(pitr, table, tableStart)
 			if table.isBranchHistoryCatalog() {
 				// A replaced generation remains readable at tenant snapshot timestamps.
 				if !branchHistoryLoaded {

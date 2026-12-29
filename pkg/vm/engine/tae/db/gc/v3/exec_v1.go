@@ -397,6 +397,7 @@ func MakeSnapshotAndPitrFineFilter(
 		return nil, err
 	}
 
+	tableStart := pitrs.TablePITRStart()
 	tableSnapshots, tablePitrs := snapshotMeta.AccountToTableSnapshots(
 		snapshots,
 		pitrs,
@@ -420,6 +421,11 @@ func MakeSnapshotAndPitrFineFilter(
 
 			sp := tableSnapshots[tableID]
 			pitr := tablePitrs[tableID]
+			if pitr == nil && !tableStart.IsEmpty() {
+				// An older GC cache may have already trimmed the physical
+				// table. Missing metadata is not proof of PITR expiry.
+				pitr = &tableStart
+			}
 
 			if transObjects[name] != nil {
 				tables := transObjects[name]
