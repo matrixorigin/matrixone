@@ -45,7 +45,6 @@ type NodeElemDescribe interface {
 }
 
 type FormatSettings struct {
-	query  *plan.Query
 	buffer *ExplainDataBuffer
 	level  int
 	// domains are the query's runtime join-key filters.
@@ -140,13 +139,12 @@ const (
 )
 
 type ExplainOptions struct {
-	Verbose   bool
-	Analyze   bool
-	Format    ExplainFormat
-	NodeType  plan.Node_NodeType
-	CheckExpr []string
-	// SQL EXPLAIN uses the current session limit for conditional CTE keys.
-	GetSessionSysVar func(string) (any, error)
+	Verbose    bool
+	Analyze    bool
+	Format     ExplainFormat
+	NodeType   plan.Node_NodeType
+	CheckExpr  []string
+	firstVisit *firstVisitKey
 	// ResultRowsOnly limits SQL EXPLAIN ANALYZE to the plan outline and final
 	// SELECT cardinality when role rules protect the input.
 	ResultRowsOnly bool

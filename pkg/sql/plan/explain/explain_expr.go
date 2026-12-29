@@ -73,21 +73,33 @@ func recursiveDedupKeyColumns(keys []int32) []string {
 	return columns
 }
 
-// The cached plan is shared across executions. Derive the key for display
-// without writing it back as a graph key (which would bypass depth checks).
-func (o *ExplainOptions) firstVisitKey(q *plan.Query, n *plan.Node) string {
-	if o.GetSessionSysVar == nil {
-		return ""
+type firstVisitKey struct {
+	node    *plan.Node
+	columns string
+}
+
+// SetFirstVisitKey matches the plan used for compilation. For prepared
+// statements, filling in parameters for display can make an ineligible
+// filter or depth bound look like a literal. The copy keeps node positions.
+func (o *ExplainOptions) SetFirstVisitKey(execution, display *plan.Query, getVar func(string) (any, error)) {
+	o.firstVisit = nil
+	if len(execution.GetSteps()) < 2 || len(execution.Nodes) != len(display.GetNodes()) {
+		return
 	}
-	keys, bound := plan2.FindRecursiveFirstVisit(q, n)
-	if len(keys) == 0 {
-		return ""
+	for i, node := range execution.Nodes {
+		if node.GetNodeType() != plan.Node_RECURSIVE_CTE {
+			continue
+		}
+		keys, bound := plan2.FindRecursiveFirstVisit(execution, node)
+		if len(keys) == 0 {
+			continue
+		}
+		value, err := getVar("cte_max_recursion_depth")
+		if limit, ok := value.(int64); err == nil && ok && limit >= bound {
+			o.firstVisit = &firstVisitKey{node: display.Nodes[i], columns: strings.Join(recursiveDedupKeyColumns(keys), ", ")}
+		}
+		return
 	}
-	value, err := o.GetSessionSysVar("cte_max_recursion_depth")
-	if limit, ok := value.(int64); err != nil || !ok || limit < bound {
-		return ""
-	}
-	return strings.Join(recursiveDedupKeyColumns(keys), ", ")
 }
 
 func describeExpr(ctx context.Context, expr *plan.Expr, options *ExplainOptions, buf *bytes.Buffer) error {

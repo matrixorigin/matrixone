@@ -151,7 +151,7 @@ func (e *ExplainQueryImpl) ExplainPlan(ctx context.Context, buffer *ExplainDataB
 		if len(options.CheckExpr) > 0 {
 			return moerr.NewNotSupported(ctx, "EXPLAIN FORMAT=JSON does not support CHECK")
 		}
-		data, err := buildSQLJSONPlan(ctx, e.QueryPlan, options)
+		data, err := buildSQLJSONPlan(ctx, e.QueryPlan, options.firstVisit)
 		if err != nil {
 			return err
 		}
@@ -578,7 +578,7 @@ func explainSinglePlan(qry *plan.Query, ctx context.Context, buffer *ExplainData
 
 	for index, rootNodeID := range qry.Steps {
 		logutil.Debugf("------------------------------------Query Plan-%v ---------------------------------------------", index)
-		settings := FormatSettings{buffer: buffer, query: qry, domains: qry.LocalRuntimeFilterDomains}
+		settings := FormatSettings{buffer: buffer, domains: qry.LocalRuntimeFilterDomains}
 
 		if isForest {
 			title := fmt.Sprintf("Plan %v:", index)
@@ -712,8 +712,8 @@ func explainStep(ctx context.Context, step *plan.Node, nodes []*plan.Node, setti
 			settings.buffer.PushNewLine(msg, false, settings.level)
 			if keys := recursiveDedupKeyColumns(step.RecursiveDedupKey); len(keys) > 0 {
 				settings.buffer.PushNewLine("Dedup Key: "+strings.Join(keys, ", "), false, settings.level)
-			} else if key := options.firstVisitKey(settings.query, step); key != "" {
-				settings.buffer.PushNewLine("First Visit Key: "+key, false, settings.level)
+			} else if key := options.firstVisit; key != nil && key.node == step {
+				settings.buffer.PushNewLine("First Visit Key: "+key.columns, false, settings.level)
 			}
 		}
 
