@@ -232,6 +232,29 @@ func TestWarningProbeTracksPresenceWithoutFormatting(t *testing.T) {
 	require.Zero(t, charge)
 }
 
+func TestConstraintWarningBoundsAndSaturation(t *testing.T) {
+	bounded := BoundWarningMessage(strings.Repeat("界", 2000) + "\xff")
+	require.True(t, utf8.ValidString(bounded))
+	require.LessOrEqual(t, len(bounded), WarningDiagnosticMaxMessageBytes)
+	require.Equal(t, "a?b", BoundWarningMessage("a\xffb"))
+	budget := NewWarningDiagnosticBudget(WarningDiagnosticMaxBytes)
+	b := NewWarningDiagnosticBatch(100, true, budget)
+	message := strings.Repeat("x", WarningDiagnosticMaxMessageBytes)
+	for i := 0; i < 100; i++ {
+		b.AddConstraintWarning(1062, func() (string, bool) { return message, true })
+	}
+	// The exact cutoff key is one separately accounted bounded record.
+	require.LessOrEqual(t, budget.Used(), uint64(WarningDiagnosticMaxBytes+WarningDiagnosticMaxMessageBytes+WarningDiagnosticRecordOverhead))
+	b.AppendBatch(^uint64(0), nil)
+	b.AddConstraintWarning(1062, func() (string, bool) { t.Fatal("retention exhausted"); return "", false })
+	total, records, owner, charge, _ := b.Take()
+	require.Equal(t, ^uint64(0), total)
+	require.Equal(t, WarningDiagnosticMaxBytes/(WarningDiagnosticMaxMessageBytes+WarningDiagnosticRecordOverhead), len(records))
+	owner.Release(charge)
+	b.AddConstraintWarning(1062, func() (string, bool) { t.Fatal("closed"); return "", false })
+	require.Zero(t, budget.Used())
+}
+
 func TestWarningDiagnosticAssignmentAtomicEviction(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -259,5 +282,36 @@ func TestWarningDiagnosticAssignmentAtomicEviction(t *testing.T) {
 			}
 			require.Equal(t, tc.want, messages)
 		})
+	}
+}
+
+func TestWarningDiagnosticAssignmentAndConstraints(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		budget := NewWarningDiagnosticBudget(WarningDiagnosticMaxBytes)
+		batch := NewWarningDiagnosticBatch(5, true, budget)
+		group := batch.NewAssignmentColumnGroup()
+		batch.AddIntegerAssignmentWarning(2, group, 1, func() string { return "2b" })
+		batch.AddConstraintWarning(3819, func() (string, bool) { return "check", true }, 3)
+		batch.AddIntegerAssignmentWarning(1, group, 1, func() string { return "1b" })
+		batch.AddConstraintWarning(1062, func() (string, bool) { return "duplicate", true }, 2)
+		batch.AddIntegerAssignmentWarning(1, group, 0, func() string { return "1a" })
+
+		want := []WarningDiagnostic{
+			{Level: "Warning", Code: 1264, Message: "1a"},
+			{Level: "Warning", Code: 1264, Message: "1b"},
+			{Level: "Warning", Code: 1264, Message: "2b"},
+		}
+		if failed {
+			require.True(t, batch.SealFailure())
+		} else {
+			want = append(want,
+				WarningDiagnostic{Level: "Warning", Code: 1062, Message: "duplicate"},
+				WarningDiagnostic{Level: "Warning", Code: 3819, Message: "check"})
+		}
+		total, records, owner, charge, _ := batch.Take()
+		owner.Release(charge)
+		require.Zero(t, budget.Used())
+		require.EqualValues(t, len(want), total)
+		require.Equal(t, want, records)
 	}
 }

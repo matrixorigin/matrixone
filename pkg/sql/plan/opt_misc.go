@@ -66,6 +66,9 @@ func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]i
 
 	increaseRefCntForExprList(node.ProjectList, 1, colRefCnt)
 	increaseRefCntForExprList(node.OnList, 1, colRefCnt)
+	if node.WarningOrdinal != nil {
+		increaseRefCnt(node.WarningOrdinal, 1, colRefCnt)
+	}
 	if node.SingleJoinDistinctKey != nil {
 		increaseRefCnt(node.SingleJoinDistinctKey, 1, colRefCnt)
 	}
@@ -395,6 +398,7 @@ func replaceColumnsForNode(node *plan.Node, projMap map[[2]int32]*plan.Expr) {
 	replaceColumnsForExprList(node.ProjectList, projMap)
 	replaceColumnsForExprList(node.OnList, projMap)
 	node.SingleJoinDistinctKey = replaceColumnsForExpr(node.SingleJoinDistinctKey, projMap)
+	node.WarningOrdinal = replaceColumnsForExpr(node.WarningOrdinal, projMap)
 	replaceColumnsForExprList(node.FilterList, projMap)
 	replaceColumnsForExprList(node.GroupBy, projMap)
 	replaceColumnsForExprList(node.AggList, projMap)

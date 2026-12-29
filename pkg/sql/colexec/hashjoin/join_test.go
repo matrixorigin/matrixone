@@ -1500,3 +1500,37 @@ func TestHashJoinExecProjection(t *testing.T) {
 	arg.Release()
 	proc.Free()
 }
+
+func TestHashJoinLeftAntiDuplicateWarning(t *testing.T) {
+	typ := types.T_int32.ToType()
+	tc := newTestCase(t, []bool{false}, []types.Type{typ}, []colexec.ResultPos{colexec.NewResultPos(0, 0)},
+		[][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
+	defer tc.proc.Free()
+	defer tc.barg.Free(tc.proc, false, nil)
+	defer tc.arg.Free(tc.proc, false, nil)
+	tc.arg.JoinType = plan.Node_ANTI
+	tc.arg.NonEqCond = nil
+	tc.arg.DuplicateWarningName = "uk"
+	tc.arg.DuplicateWarningTypes = []plan.Type{{Id: int32(types.T_int32)}}
+	tc.proc.SetStmtProfile(&process.StmtProfile{})
+	tc.proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	warnings := process.NewWarningDiagnosticBatch(64, false, process.NewWarningDiagnosticBudget(process.WarningDiagnosticMaxBytes))
+	defer warnings.Discard()
+	tc.proc.SetWarningDiagnosticBatch(warnings)
+	resetChildrenWithBatch(tc.arg, makeInt32Batch(tc.proc, []int32{1, 2, 2, 3}))
+	resetHashBuildChildrenWithBatch(tc.barg, makeInt32Batch(tc.proc, []int32{2, 2}))
+	require.NoError(t, tc.arg.Prepare(tc.proc))
+	require.NoError(t, tc.barg.Prepare(tc.proc))
+	_, err := vm.Exec(tc.barg, tc.proc)
+	require.NoError(t, err)
+	out, err := vm.Exec(tc.arg, tc.proc)
+	require.NoError(t, err)
+	require.Equal(t, []int32{1, 3}, vector.MustFixedColWithTypeCheck[int32](out.Batch.Vecs[0]))
+	total, records, owner, charge, _ := warnings.Take()
+	defer owner.Release(charge)
+	require.EqualValues(t, 2, total)
+	require.Len(t, records, 2)
+	for _, record := range records {
+		require.Contains(t, record.Message, "Duplicate entry '2' for key 'uk'")
+	}
+}

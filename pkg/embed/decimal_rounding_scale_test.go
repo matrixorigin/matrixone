@@ -439,8 +439,8 @@ func TestDecimalRoundingScaleMySQL(t *testing.T) {
 			check(t, "select tr from t_r4_case_copy where id = 1", valid(d38Rounded), 37, 0)
 			check(t, "select r from t_r4_case_copy where id = 2", valid(d38FloorInt), 37, 0)
 
-			// F1-B: Prepared unknown runtime digits must fail closed on max-precision carry overflow,
-			// while nearby non-carry (.49), width-37, and no-op controls succeed cleanly.
+			// F1-B: Prepared CEIL and FLOOR reserve 38 integer digits plus the input scale.
+			// A carry to 10^36 fits, but 10^38 still exceeds that domain.
 			runPrepared := func(query string, arg any) (int64, int64, string, error) {
 				stmt, err := conn.PrepareContext(ctx, query)
 				if err != nil {
@@ -475,8 +475,8 @@ func TestDecimalRoundingScaleMySQL(t *testing.T) {
 				{"round_38_carry_1", "select round(d, ?) from t_r4_38 where id = 1", int64(1)},
 				{"round_38_carry_cast_bool_false", "select round(d, cast(? as bool)) from t_r4_38 where id = 1", false},
 				{"truncate_round_38_carry_cast_bool_false", "select truncate(round(d, cast(? as bool)), 0) from t_r4_38 where id = 1", false},
-				{"ceil_38_carry_0", "select ceil(d, ?) from t_r4_38 where id = 1", int64(0)},
-				{"floor_38_neg_carry_0", "select floor(d, ?) from t_r4_38 where id = 3", int64(0)},
+				{"ceil_38_carry_neg38", "select ceil(d, ?) from t_r4_38 where id = 1", int64(-38)},
+				{"floor_38_neg_carry_neg38", "select floor(d, ?) from t_r4_38 where id = 3", int64(-38)},
 				{"round_65_carry_0", "select round(d, ?) from t_r4_65 where id = 1", int64(0)},
 			} {
 				t.Run("prepared_overflow_"+tc.name, func(t *testing.T) {
@@ -491,6 +491,8 @@ func TestDecimalRoundingScaleMySQL(t *testing.T) {
 				want             string
 				precision, scale int64
 			}{
+				{"ceil_38_carry_0", "select ceil(d, ?) from t_r4_38 where id = 1", int64(0), d38Rounded + ".00", 40, 2},
+				{"floor_38_neg_carry_0", "select floor(d, ?) from t_r4_38 where id = 3", int64(0), "-" + d38Rounded + ".00", 40, 2},
 				{"round_38_nocarry_0", "select round(d, ?) from t_r4_38 where id = 2", int64(0), d38FloorInt + ".00", 38, 2},
 				{"truncate_round_38_nocarry_0", "select truncate(round(d, ?), 0) from t_r4_38 where id = 2", int64(0), d38FloorInt, 36, 0},
 				{"round_38_carry_noop_2", "select round(d, ?) from t_r4_38 where id = 1", int64(2), d38Carry, 38, 2},
@@ -766,7 +768,7 @@ func TestDecimalRoundingScaleMySQL(t *testing.T) {
 				name, value string
 				width       int64
 			}{
-				{"round", "10.00", 4}, {"ceil", "10.00", 18}, {"floor", "9.00", 18},
+				{"round", "10.00", 4}, {"ceil", "10.00", 20}, {"floor", "9.00", 20},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					stmt, err := conn.PrepareContext(ctx, "select "+tc.name+"(cast(9.99 as decimal(3,2)), ?)")
