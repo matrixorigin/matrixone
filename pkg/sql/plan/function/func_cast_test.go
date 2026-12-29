@@ -1133,23 +1133,7 @@ func TestCast(t *testing.T) {
 }
 
 func BenchmarkCast(b *testing.B) {
-	proc := testutil.NewProcess(b)
-	defer proc.Free()
-	for _, tc := range initCastTestCase(b) {
-		b.Run(tc.info, func(b *testing.B) {
-			fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
-			defer fc.Free()
-			for b.Loop() {
-				if err := fc.result.PreExtendAndReset(fc.fnLength); err != nil {
-					b.Fatal(err)
-				}
-				err := NewCast(fc.parameters, fc.result, proc, fc.fnLength, nil)
-				if (err != nil) != tc.expect.wantErr {
-					b.Fatalf("want error %t, got %v", tc.expect.wantErr, err)
-				}
-			}
-		})
-	}
+	benchmarkFunctionCases(b, NewCast, initCastTestCase(b))
 }
 
 func Test_strToSigned_Binary(t *testing.T) {

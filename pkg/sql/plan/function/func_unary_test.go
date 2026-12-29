@@ -64,25 +64,22 @@ func initAbsTestCase() []tcTemp {
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_int64.ToType(),
 					[]int64{-23, 9999999, -11, -99999, 9999999, -11, -99999, 9999999, -11, -99999, 9999999, -11, -99999},
-					[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false}),
+					nil),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
 				[]int64{23, 9999999, 11, 99999, 9999999, 11, 99999, 9999999, 11, 99999, 9999999, 11, 99999},
-				[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false}),
+				nil),
 		},
 	}
 }
 
 func TestAbs(t *testing.T) {
-	testCases := initAbsTestCase()
-
-	// do the test work.
 	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc,
-			tc.inputs, tc.expect, AbsInt64)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+	defer proc.Free()
+	for _, tc := range initAbsTestCase() {
+		fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, AbsInt64)
+		ok, info := fc.RunAndFree()
+		require.True(t, ok, info)
 	}
 }
 
@@ -157,16 +154,7 @@ func TestSign(t *testing.T) {
 }
 
 func BenchmarkAbsInt64(b *testing.B) {
-	testCases := initAbsTestCase()
-	proc := testutil.NewProcess(b)
-
-	b.StartTimer()
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc,
-			tc.inputs, tc.expect, AbsInt64)
-		_ = fcTC.BenchMarkRun()
-	}
-	b.StopTimer()
+	benchmarkFunctionCases(b, AbsInt64, initAbsTestCase())
 }
 
 func initAbsArrayTestCase() []tcTemp {

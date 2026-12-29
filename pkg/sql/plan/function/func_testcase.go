@@ -303,22 +303,6 @@ func (fc *FunctionTestCase) DebugRun() (*vector.Vector, error) {
 	return fc.result.GetResultVector(), err
 }
 
-// BenchMarkRun will run the function case N times without correctness check for result.
-func (fc *FunctionTestCase) BenchMarkRun() error {
-	num := 100000
-	for num > 0 {
-		num--
-		err := fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength, nil)
-		// XXX maybe free is unnecessary.
-		typ := fc.result.GetResultVector().GetType()
-		fc.result.GetResultVector().Reset(*typ)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func newVectorByType(mp *mpool.MPool, typ types.Type, val any, nsp *nulls.Nulls) *vector.Vector {
 	vec := vector.NewVec(typ)
 	var err error

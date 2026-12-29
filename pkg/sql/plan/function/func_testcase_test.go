@@ -45,6 +45,28 @@ func (fc *FunctionTestCase) RunAndFree() (bool, string) {
 	return fc.Run()
 }
 
+func benchmarkFunctionCases(b *testing.B, fn fEvalFn, cases []tcTemp) {
+	proc := testutil.NewProcess(b)
+	defer proc.Free()
+	for _, tc := range cases {
+		b.Run(tc.info, func(b *testing.B) {
+			fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, fn)
+			defer fc.Free()
+			ok, info := fc.Run()
+			require.True(b, ok, info)
+			for b.Loop() {
+				if err := fc.result.PreExtendAndReset(fc.fnLength); err != nil {
+					b.Fatal(err)
+				}
+				err := fn(fc.parameters, fc.result, proc, fc.fnLength, nil)
+				if (err != nil) != tc.expect.wantErr {
+					b.Fatalf("want error %t, got %v", tc.expect.wantErr, err)
+				}
+			}
+		})
+	}
+}
+
 func TestFunctionTestCaseChecksEveryRow(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
