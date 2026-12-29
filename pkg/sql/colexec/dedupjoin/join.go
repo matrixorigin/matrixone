@@ -331,6 +331,7 @@ func (dedupJoin *DedupJoin) build(analyzer process.Analyzer, proc *process.Proce
 				DedupBuildKeepLast:        dedupJoin.DedupBuildKeepLast,
 				DedupColName:              dedupJoin.DedupColName,
 				DedupColTypes:             dedupJoin.DedupColTypes,
+				WarningOrdinal:            dedupJoin.WarningOrdinal,
 				DelColIdx:                 dedupJoin.DelColIdx,
 				DedupDeleteMarkerColIdx:   dedupJoin.DedupDeleteMarkerColIdx,
 				DedupDeleteKeepColIdxList: dedupJoin.DedupDeleteKeepColIdxList,
@@ -647,6 +648,22 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 			ap.ctr.buf[i].SetRowCount(batSize)
 		}
 		return nil
+	}
+	if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore() && ap.OnDuplicateAction == plan.Node_IGNORE {
+		var keys []*plan.Expr
+		if len(ap.Conditions) > 1 {
+			keys = ap.Conditions[1]
+		}
+		itr := ctr.matched.Iterator()
+		for itr.HasNext() {
+			row := itr.Next()
+			batchIndex, offset := int(row/colexec.DefaultBatchSize), int(row%colexec.DefaultBatchSize)
+			var rejected *batch.Batch
+			if batchIndex < len(ctr.batches) {
+				rejected = ctr.batches[batchIndex]
+			}
+			colexec.RecordOrderedDuplicateWarningForBatch(warnings, rejected, offset, ap.WarningOrdinal, keys, ap.DedupColName, ap.DedupColTypes)
+		}
 	}
 	count := int(ctr.batchRowCount) - ctr.matched.Count()
 	if count == 0 {

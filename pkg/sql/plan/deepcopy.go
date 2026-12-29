@@ -185,7 +185,11 @@ func DeepCopyUpdateUniqueCtx(ctx *plan.UpdateUniqueCtx) *plan.UpdateUniqueCtx {
 	if ctx == nil {
 		return nil
 	}
-	return &plan.UpdateUniqueCtx{RowId: ctx.RowId, Active: ctx.Active, KeepLast: ctx.KeepLast, MatchStart: ctx.MatchStart, Keys: slices.Clone(ctx.Keys), Values: slices.Clone(ctx.Values), Checks: slices.Clone(ctx.Checks)}
+	keys := slices.Clone(ctx.Keys)
+	for i := range keys {
+		keys[i].WarningTypes = slices.Clone(keys[i].WarningTypes)
+	}
+	return &plan.UpdateUniqueCtx{RowId: ctx.RowId, Active: ctx.Active, KeepLast: ctx.KeepLast, MatchStart: ctx.MatchStart, WarningOrdinal: ctx.WarningOrdinal, Keys: keys, Values: slices.Clone(ctx.Values), Checks: slices.Clone(ctx.Checks)}
 }
 
 func DeepCopyUpdateCountCtx(ctx *plan.UpdateCountCtx) *plan.UpdateCountCtx {
@@ -294,6 +298,7 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		IsEnd:                  node.IsEnd,
 		ExternScan:             deepCopyExternScan(node.ExternScan),
 		SampleFunc:             DeepCopySampleFuncSpec(node.SampleFunc),
+		WarningOrdinal:         DeepCopyExpr(node.WarningOrdinal),
 		DedupColName:           node.DedupColName,
 		DedupColTypes:          slices.Clone(node.DedupColTypes),
 		UpdateCtxList:          DeepCopyUpdateCtxList(node.UpdateCtxList),
