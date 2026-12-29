@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
-	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -38,6 +37,7 @@ func AddColumn(
 	alterPlan *plan.AlterTable,
 	spec *tree.AlterAddCol,
 	alterCtx *AlterTableContext,
+	pendingIndexes ...*plan.IndexDef,
 ) error {
 
 	tableDef := alterPlan.CopyTableDef
@@ -75,7 +75,7 @@ func AddColumn(
 	if err = checkTypeCapSize(ctx.GetContext(), &colType, newColName); err != nil {
 		return err
 	}
-	newCol, err := buildAddColumnAndConstraint(ctx, alterPlan, specNewColumn, colType)
+	newCol, err := buildAddColumnAndConstraint(ctx, alterPlan, specNewColumn, colType, pendingIndexes)
 	if err != nil {
 		return err
 	}
@@ -109,7 +109,7 @@ func handleAddColumnPosition(ctx context.Context, tableDef *TableDef, newCol *Co
 	return nil
 }
 
-func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable, specNewColumn *tree.ColumnTableDef, colType plan.Type) (*ColDef, error) {
+func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable, specNewColumn *tree.ColumnTableDef, colType plan.Type, pendingIndexes []*plan.IndexDef) (*ColDef, error) {
 	newColName := specNewColumn.Name.ColName()
 	newColNameOrigin := specNewColumn.Name.ColNameOrigin()
 	// Check if the new column name is valid and conflicts with internal hidden columns
@@ -175,13 +175,7 @@ func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable
 				KeyParts: []*tree.KeyPart{{ColName: specNewColumn.Name}},
 			}
 
-			constrNames := map[string]bool{}
-			// Check not empty constraint name whether is duplicated.
-			for _, idx := range alterPlan.CopyTableDef.Indexes {
-				nameLower := sqlcompat.ToLower(idx.IndexName)
-				constrNames[nameLower] = true
-			}
-			// set empty constraint names(index and unique index)
+			constrNames := alterIndexNames(alterPlan.CopyTableDef.Indexes, pendingIndexes)
 			setEmptyUniqueIndexName(constrNames, uniqueIndex)
 
 			indexDef, err := checkAddColumWithUniqueKey(ctx.GetContext(), alterPlan.CopyTableDef, uniqueIndex)

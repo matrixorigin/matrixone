@@ -2176,6 +2176,22 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
+	var warningOrdinal *plan.Expr
+	singleInput := builder.odkuSourceAtMostOne(lastNodeID)
+	if onDupAction == plan.Node_IGNORE && !singleInput && (!isFakePK || firstUniqueIdxPos >= 0 || len(tableDef.EnforcedChecks()) > 0) {
+		// Number the complete input before CHECK and duplicate probes. Keep the
+		// ordinal in the same row image as the physical key columns.
+		project := getProjectionByLastNodeWithTag(builder, lastNodeID, selectTag)
+		window, seq, e := builder.numberDMLRows(bindCtx, lastNodeID)
+		if e != nil {
+			return 0, e
+		}
+		pos := len(project)
+		selectTag = builder.genNewBindTag()
+		lastNodeID = builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{window}, BindingTags: []int32{selectTag}, ProjectList: append(project, seq)}, bindCtx)
+		selectNode = builder.qry.Nodes[lastNodeID]
+		warningOrdinal = GetColExpr(seq.Typ, selectTag, int32(pos))
+	}
 	if onDupAction == plan.Node_FAIL {
 		fkEnabled, err := builder.modernInsertFkCheckEnabled(tableDef)
 		if err != nil {
@@ -2199,7 +2215,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			lastNodeID,
 			selectTag,
 			colName2Idx,
-			true,
+			true, warningOrdinal,
 		)
 		if err != nil {
 			return 0, err
@@ -2215,6 +2231,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				return 0, err
 			}
 			selectNode = builder.qry.Nodes[lastNodeID]
+			if warningOrdinal != nil {
+				warningOrdinal.GetCol().RelPos = selectTag
+			}
 		}
 	}
 	if onDupAction == plan.Node_FAIL && (len(irregularIndexes) > 0 || builder.returningRequested) {
@@ -2568,6 +2587,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	}
 
 	var ignoreKeys []*plan.Expr
+	var ignoreKeyMetadata []plan.UpdateUniqueKey
 
 	// ON DUPLICATE KEY UPDATE always resolves the original row image, even on
 	// tables canSkipDedup would otherwise skip (e.g. the index
@@ -2606,7 +2626,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 
 		checkPK := !useTargetPk && !skipPkDedup && !isFakePK
 		var ordinal *plan.Expr
-		if onDupAction == plan.Node_IGNORE && !builder.odkuSourceAtMostOne(selectNode.NodeId) {
+		if onDupAction == plan.Node_IGNORE && !singleInput {
 			count := 0
 			if checkPK {
 				count++
@@ -2617,21 +2637,20 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				}
 			}
 			if count > 1 {
-				lastNodeID, ordinal, err = builder.numberDMLRows(bindCtx, lastNodeID)
-				if err != nil {
-					return 0, err
-				}
+				ordinal = DeepCopyExpr(warningOrdinal)
 			}
 		}
 		// A rejected row must not consume any other key. With multiple keys,
 		// filter only stored conflicts here and admit whole rows after all probes.
 		appendProbe := func(scan int32, cond, key *plan.Expr, name string, keyTypes []plan.Type, action plan.Node_OnDuplicateAction) {
-			n := &plan.Node{NodeType: plan.Node_JOIN, OnList: []*plan.Expr{cond}}
+			n := &plan.Node{NodeType: plan.Node_JOIN, OnList: []*plan.Expr{cond}, WarningOrdinal: DeepCopyExpr(warningOrdinal)}
 			if ordinal != nil {
 				n.JoinType = plan.Node_ANTI
 				n.Children = []int32{lastNodeID, scan}
 				n.IsRightJoin = true
+				n.DedupColName, n.DedupColTypes = name, keyTypes
 				ignoreKeys = append(ignoreKeys, DeepCopyExpr(key))
+				ignoreKeyMetadata = append(ignoreKeyMetadata, plan.UpdateUniqueKey{WarningName: name, WarningTypes: keyTypes})
 			} else {
 				n.Children = []int32{scan, lastNodeID}
 				n.JoinType = plan.Node_DEDUP
@@ -3068,7 +3087,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			newProjList = append(newProjList, deferredKeep)
 		}
 		selectTag = finalProjTag
-		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys, &plan.UpdateUniqueCtx{})
+		admission := &plan.UpdateUniqueCtx{Keys: ignoreKeyMetadata}
+		if warningOrdinal != nil {
+			admission.WarningOrdinal = warningOrdinal.GetCol().ColPos + 1
+		}
+		lastNodeID = builder.projectInsertRows(bindCtx, lastNodeID, selectTag, newProjList, ignoreKeys, admission)
 
 		// ON DUPLICATE KEY UPDATE: materialize the final merged image (this PROJECT)
 		// so the main plan, the irregular-index maintenance, and the row-scoped
@@ -4253,6 +4276,7 @@ func (builder *QueryBuilder) projectInsertRows(ctx *BindContext, id, tag int32, 
 	inputTag := builder.genNewBindTag()
 	project.BindingTags[0] = inputTag
 	positions := make([]plan.UpdateUniqueKey, len(keys))
+	copy(positions, admission.Keys)
 	for i, key := range keys {
 		pos := -1
 		if ref := key.GetCol(); ref != nil {

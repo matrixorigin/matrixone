@@ -405,12 +405,12 @@ func Test_convertColIntoSql(t *testing.T) {
 		},
 		{
 			args:    args{ctx: context.Background(), data: "1.1", typ: &types.Type{Oid: types.T_decimal64}, sqlBuff: []byte{}},
-			want:    []byte("'1.1'"),
+			want:    []byte("cast('1.1' as decimal(2,1))"),
 			wantErr: assert.NoError,
 		},
 		{
 			args:    args{ctx: context.Background(), data: "1.1", typ: &types.Type{Oid: types.T_decimal128}, sqlBuff: []byte{}},
-			want:    []byte("'1.1'"),
+			want:    []byte("cast('1.1' as decimal(2,1))"),
 			wantErr: assert.NoError,
 		},
 		{
@@ -505,6 +505,10 @@ func Test_extractRowFromVector(t *testing.T) {
 	blockid := types.BuildTestBlockid(1234, 5678)
 
 	ts := types.BuildTS(1234, 5678)
+
+	wideDecimal := vector.NewVec(types.New(types.T_decimal256, 40, 2))
+	defer wideDecimal.Free(mp)
+	require.NoError(t, vector.AppendFixed(wideDecimal, types.Decimal256{B0_63: 123}, false, mp))
 
 	type args struct {
 		ctx      context.Context
@@ -777,12 +781,16 @@ func Test_extractRowFromVector(t *testing.T) {
 		{
 			args: args{
 				ctx:      context.Background(),
-				vec:      vector.NewVec(types.T_decimal256.ToType()),
+				vec:      wideDecimal,
 				i:        0,
 				row:      make([]any, 1),
 				rowIndex: 0,
 			},
-			wantRow: []any{},
+			wantRow: []any{"1.23"},
+			wantErr: assert.NoError,
+		},
+		{
+			args:    args{ctx: context.Background(), vec: vector.NewVec(types.T_year.ToType()), row: make([]any, 1)},
 			wantErr: assert.Error,
 		},
 	}

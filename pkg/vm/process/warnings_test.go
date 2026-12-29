@@ -231,3 +231,26 @@ func TestWarningProbeTracksPresenceWithoutFormatting(t *testing.T) {
 	require.Empty(t, records)
 	require.Zero(t, charge)
 }
+
+func TestConstraintWarningBoundsAndSaturation(t *testing.T) {
+	bounded := BoundWarningMessage(strings.Repeat("界", 2000) + "\xff")
+	require.True(t, utf8.ValidString(bounded))
+	require.LessOrEqual(t, len(bounded), WarningDiagnosticMaxMessageBytes)
+	require.Equal(t, "a?b", BoundWarningMessage("a\xffb"))
+	budget := NewWarningDiagnosticBudget(WarningDiagnosticMaxBytes)
+	b := NewWarningDiagnosticBatch(100, true, budget)
+	message := strings.Repeat("x", WarningDiagnosticMaxMessageBytes)
+	for i := 0; i < 100; i++ {
+		b.AddConstraintWarning(1062, func() (string, bool) { return message, true })
+	}
+	// The exact cutoff key is one separately accounted bounded record.
+	require.LessOrEqual(t, budget.Used(), uint64(WarningDiagnosticMaxBytes+WarningDiagnosticMaxMessageBytes+WarningDiagnosticRecordOverhead))
+	b.AppendBatch(^uint64(0), nil)
+	b.AddConstraintWarning(1062, func() (string, bool) { t.Fatal("retention exhausted"); return "", false })
+	total, records, owner, charge, _ := b.Take()
+	require.Equal(t, ^uint64(0), total)
+	require.Equal(t, WarningDiagnosticMaxBytes/(WarningDiagnosticMaxMessageBytes+WarningDiagnosticRecordOverhead), len(records))
+	owner.Release(charge)
+	b.AddConstraintWarning(1062, func() (string, bool) { t.Fatal("closed"); return "", false })
+	require.Zero(t, budget.Used())
+}

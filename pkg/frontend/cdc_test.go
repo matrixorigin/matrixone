@@ -392,12 +392,6 @@ func Test_getPatternTuples(t *testing.T) {
 }
 
 func Test_handleCreateCdc(t *testing.T) {
-	type args struct {
-		ses     *Session
-		execCtx *ExecCtx
-		create  *tree.CreateCDC
-	}
-
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -409,16 +403,13 @@ func Test_handleCreateCdc(t *testing.T) {
 	}
 
 	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	sql4 := "INSERT INTO mo_catalog.mo_cdc_task .*"
-	mock.ExpectExec(sql4).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	pu := config.ParameterUnit{}
-	pu.TaskService = &testTaskService{
-		db: db,
-	}
-	setPu("", &pu)
+	require.NoError(t, err)
+	defer db.Close()
+	old := getPu("")
+	defer setPu("", old)
+	service := &testTaskService{db: db}
+	pu := &config.ParameterUnit{TaskService: service, StorageEngine: cdcReadBarrier{}}
+	setPu("", pu)
 
 	create := &tree.CreateCDC{
 		IfNotExists: false,
@@ -470,27 +461,19 @@ func Test_handleCreateCdc(t *testing.T) {
 	})
 	defer stubOpenDbConn.Reset()
 
-	tests := []struct {
-		name    string
-		args    args
-		wantErr assert.ErrorAssertionFunc
-	}{
-		{
-			name: "t1",
-			args: args{
-				ses:     ses,
-				execCtx: ses.GetTxnCompileCtx().execCtx,
-				create:  create,
-			},
-			wantErr: assert.NoError,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err = execInFrontend(tt.args.ses, tt.args.execCtx)
-			tt.wantErr(t, err, fmt.Sprintf("handleCreateCdc(%v, %v, %v)", tt.args.ses, tt.args.execCtx, tt.args.create))
-		})
-	}
+	const insert = "INSERT INTO mo_catalog.mo_cdc_task .*"
+	mock.ExpectExec(insert).WillReturnResult(sqlmock.NewResult(1, 1))
+	_, err = execInFrontend(ses, ses.GetTxnCompileCtx().execCtx)
+	require.NoError(t, err)
+	require.Equal(t, int64(42), ses.getLastCommitTS().PhysicalTime)
+
+	pu.StorageEngine = cdcReadBarrier{err: errors.New("barrier unavailable")}
+	create.TaskName = "task2"
+	mock.ExpectExec(insert).WillReturnResult(sqlmock.NewResult(2, 1))
+	_, err = execInFrontend(ses, ses.GetTxnCompileCtx().execCtx)
+	require.ErrorContains(t, err, "committed but could not confirm")
+	require.Len(t, service.data, 2)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func Test_doCreateCdc_invalidStartTs(t *testing.T) {

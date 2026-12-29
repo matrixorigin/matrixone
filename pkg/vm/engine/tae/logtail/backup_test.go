@@ -16,12 +16,16 @@ package logtail
 
 import (
 	"context"
+	"io"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -561,4 +565,106 @@ func newBackupTombstoneLayout(commit, physical, abort uint16) backupSpecialColum
 
 func ptrTo[T any](value T) *T {
 	return &value
+}
+
+// Fail one payload scan, leaving the checkpoint index and later reads usable.
+// Ignoring this error used to produce a readable but incomplete checkpoint.
+type failCheckpointScanFS struct {
+	fileservice.FileService
+	object string
+	failAt int32
+	scans  atomic.Int32
+}
+
+func (fs *failCheckpointScanFS) Read(ctx context.Context, v *fileservice.IOVector) error {
+	if strings.HasSuffix(v.FilePath, fs.object) && len(v.Entries) > 1 && fs.scans.Add(1) == fs.failAt {
+		return io.ErrUnexpectedEOF
+	}
+	return fs.FileService.Read(ctx, v)
+}
+
+func TestBackupRewriteChecksScansAndReleasesBatches(t *testing.T) {
+	ctx := t.Context()
+	mp := common.CheckpointAllocator
+	for _, split := range []bool{false, true} {
+		name := "unchanged"
+		create, drop := types.BuildTS(20, 0), types.TS{}
+		if split {
+			name = "trim"
+			create, drop = types.BuildTS(5, 0), types.BuildTS(30, 0)
+		}
+		t.Run(name, func(t *testing.T) {
+			src, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer src.Close(ctx)
+			data := NewCheckpointData_V2(mp, 0, src)
+			defer data.Close()
+			packer := types.NewPacker()
+			defer packer.Close()
+			expected := make(map[int8]string)
+			for _, kind := range []int8{ckputil.ObjectType_Data, ckputil.ObjectType_Tombstone} {
+				id := objectio.NewObjectid()
+				stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+				expected[kind] = stats.ObjectName().String()
+				require.NoError(t, appendValToBatch(0, 1001, 2001, kind, *stats, create, drop, packer, data.batch, mp))
+			}
+			loc, files, err := data.Sync(ctx, src)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+
+			// The first two scans analyze data and tombstones. The copy then
+			// uses one scan for unchanged rows or separate scans after a trim.
+			cases := []struct {
+				name string
+				at   int32
+			}{{"success", 0}, {"analyze", 2}, {"copy", 3}, {"copy_tombstones", 4}, {"previous", 1}}
+			for _, tc := range cases {
+				if !split && tc.at == 4 {
+					continue
+				}
+				t.Run(tc.name, func(t *testing.T) {
+					dst, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
+					require.NoError(t, err)
+					defer dst.Close(ctx)
+					oneShot := &failCheckpointScanFS{FileService: src, object: files[0], failAt: tc.at}
+					var current, previous fileservice.FileService = oneShot, src
+					if tc.name == "previous" {
+						current, previous = src, oneShot
+					}
+					reader, err := GetCheckpointReader(ctx, "test", previous, loc, CheckpointCurrentVersion)
+					require.NoError(t, err)
+					before, count := mp.OnHeapOutstanding()
+					offHeap := mp.CurrNB()
+					out, alternate, written, err := ReWriteCheckpointAndBlockFromKey(
+						ctx, "test", current, dst, loc, reader, CheckpointCurrentVersion, types.BuildTS(15, 0))
+					after, remaining := mp.OnHeapOutstanding()
+					require.Equal(t, before, after)
+					require.Equal(t, count, remaining)
+					require.Equal(t, offHeap, mp.CurrNB())
+					if tc.at != 0 {
+						require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+						require.Empty(t, out)
+						require.Empty(t, alternate)
+						require.Empty(t, written)
+						for file, listErr := range dst.List(ctx, "") {
+							require.NoError(t, listErr)
+							t.Fatalf("unexpected output file %s", file.Name)
+						}
+						return
+					}
+					require.NoError(t, err)
+					check, err := GetCheckpointReader(ctx, "test", dst, out, CheckpointCurrentVersion)
+					require.NoError(t, err)
+					got := make(map[int8]string)
+					require.NoError(t, check.ForEachRow(ctx, func(_ uint32, _, _ uint64, kind int8, obj objectio.ObjectStats, _, deleted types.TS, _ types.Rowid) error {
+						require.True(t, deleted.IsEmpty())
+						require.NotContains(t, got, kind)
+						got[kind] = obj.ObjectName().String()
+						return nil
+					}))
+					require.Equal(t, expected, got)
+				})
+			}
+		})
+	}
 }

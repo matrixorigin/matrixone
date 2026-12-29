@@ -4020,6 +4020,9 @@ func (b *baseBinder) allowInternalIndexBinaryPrefix() bool {
 func (b *baseBinder) bindFuncWithArgs(
 	name string, astArgs []tree.Expr, depth int32, repeatedLeft, repeatedRight bool, args []*Expr,
 ) (boundExpr *plan.Expr, bindErr error) {
+	if strings.EqualFold(name, "_check_constraint_assert") && len(astArgs) >= 3 {
+		return nil, moerr.NewNotSupported(b.GetContext(), "_check_constraint_assert with IGNORE arguments")
+	}
 	if strings.EqualFold(name, indexBinaryPrefixFuncName) && !b.allowInternalIndexBinaryPrefix() {
 		return nil, moerr.NewNotSupported(b.GetContext(), indexBinaryPrefixFuncName)
 	}
@@ -5482,6 +5485,15 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	if listExpr, ok, err := bindSerialFuncOverExprList(ctx, name, args); ok || err != nil {
 		return listExpr, err
 	}
+	var impossibleCol *Expr
+	if name == "=" && len(args) == 2 && (args[0].GetP() != nil || args[1].GetP() != nil) {
+		switch domain, col, param := classifyIntegerEquality(ctx, args); domain {
+		case decimalKey:
+			return bindDecimalKey(ctx, col, param)
+		case impossibleKey:
+			impossibleCol = col
+		}
+	}
 	if err := normalizeTimeStringComparisonArgs(ctx, name, args); err != nil {
 		return nil, err
 	}
@@ -6468,6 +6480,9 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		},
 		Typ: Typ,
 	}
+	if impossibleCol != nil {
+		return bindImpossibleKey(ctx, bindCtx, expr, impossibleCol)
+	}
 	if hasCollation && types.T(Typ.Id).IsMySQLString() {
 		bindCtx.applyTextCollation(expr, resultCollation)
 	}
@@ -6490,9 +6505,8 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	return expr, nil
 }
 
-// refineDecimalRoundingReturnType derives metadata from the input domain and a
-// constant digits argument. Keep the physical decimal family and its overload
-// so the plan remains executable across a rolling upgrade.
+// refineDecimalRoundingReturnType derives the result domain from the input
+// and the digits expression. A bound parameter needs one type for every execution.
 func refineDecimalRoundingReturnType(
 	ctx context.Context,
 	name string,
@@ -6532,10 +6546,24 @@ func refineDecimalRoundingReturnType(
 			return
 		}
 		if !ok {
-			// Runtime or non-constant digits retain the input scale and
-			// reserve room for a carry within the decimal family.
 			if directed {
 				returnType.Width = maxPrecision
+				// A negative position can produce a power of ten anywhere in
+				// the literal's integer domain. Keep that many integer digits
+				// alongside the original scale for positive positions. For
+				// example, DECIMAL(16,15) needs 18+15 digits, not 18 total.
+				if input.Scale > 0 && containsDynamicParam(args[1]) {
+					width := maxPrecision + input.Scale
+					switch input.Oid {
+					case types.T_decimal64:
+						*returnType = types.New(types.T_decimal128, width, input.Scale)
+					case types.T_decimal128:
+						*returnType = types.New(types.T_decimal256, width, input.Scale)
+					case types.T_decimal256:
+						// SQL inputs can still use spare physical precision for the scale.
+						returnType.Width = min(width, physicalPrecision)
+					}
+				}
 			} else if name == "round" {
 				returnType.Width = min(inputWidth+1, maxPrecision)
 			}
@@ -7831,6 +7859,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 		return left, nil
 	}
 	projectList := node.ProjectList[:rowSize]
+	var rewrittenProjects []*Expr
 
 	// A dynamically typed operand may be numeric at execution even when the
 	// prepared plan currently exposes it as text. Do not bind that comparison
@@ -7845,11 +7874,26 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 			if item == nil || project == nil {
 				continue
 			}
+			// A SET payload looks numeric, even when the other operand is
+			// text. Resolve that slot before either side chooses a numeric
+			// domain. Numeric peers still consume the original bitmap.
+			if node.NodeType == plan.Node_PROJECT && isSetPlanType(&project.Typ) && types.T(item.Typ.Id).IsMySQLString() {
+				if display := subCtx.visibleMemberResult(project, int32(i)); display != nil {
+					if rewrittenProjects == nil {
+						rewrittenProjects = slices.Clone(node.ProjectList)
+					}
+					rewrittenProjects[i] = display
+				}
+			}
 			if (!makeTypeByPlan2Expr(project).IsNumeric() && containsDynamicParam(project) && correlatedMySQLSpecialDisplay(b.ctx, item)) ||
 				(!makeTypeByPlan2Expr(item).IsNumeric() && containsDynamicParam(item) && correlatedMySQLSpecialDisplay(subCtx, project)) {
 				return nil, moerr.NewNYI(b.GetContext(), "dynamic quantified comparison with correlated ENUM/SET display")
 			}
 		}
+	}
+
+	if rewrittenProjects != nil {
+		projectList = rewrittenProjects[:rowSize]
 	}
 
 	// Decide each side from the original bound pair. Do not let rewriting one
@@ -7899,7 +7943,6 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 		}
 	}
 
-	var rewrittenProjects []*Expr
 	for i, project := range projectList {
 		if project == nil || i >= len(leftItems) {
 			continue
@@ -7947,11 +7990,12 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 	// Flattening reads ctx.results as well as the root node's ProjectList, so
 	// keep those output slots in sync even when the slices do not alias.
 	if rewrittenProjects != nil {
+		original := node.ProjectList
 		node.ProjectList = rewrittenProjects
 		if subCtx != nil {
 			var rewrittenResults []*Expr
 			for i := range projectList {
-				if i >= len(subCtx.results) || rewrittenProjects[i] == projectList[i] {
+				if i >= len(subCtx.results) || rewrittenProjects[i] == original[i] {
 					continue
 				}
 				if rewrittenResults == nil {

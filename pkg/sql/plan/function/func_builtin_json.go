@@ -1868,14 +1868,18 @@ func jsonModifyFunctionName(jsonFuncType bytejson.JsonModifyType) string {
 	}
 }
 
+// Only JSON value positions consume the SQL type carried alongside a
+// prepared text vector. Keys, paths and documents have their own rules.
+func jsonPreparedValue(proc *process.Process, v *vector.Vector, row int, name string) (bytejson.ByteJson, bool, error) {
+	if v.GetPrepareParamKind() == vector.PrepareParamNone || !v.GetType().Oid.IsMySQLString() || v.IsNull(uint64(row)) {
+		return bytejson.Null, false, nil
+	}
+	return jsonPreparedScalar(proc, v, row, name)
+}
+
 func (op *opBuiltInJsonSet) buildJsonModifyValue(proc *process.Process, v *vector.Vector, row int, mode bytejson.JsonModifyType) (bytejson.ByteJson, error) {
-	// 4.2 transports prepared scalars as text with a separate source kind.
-	// Array modifiers consume that kind only at value positions.
-	if (mode == bytejson.JsonModifyArrayAppend || mode == bytejson.JsonModifyArrayInsert) &&
-		v.GetType().Oid.IsMySQLString() && !v.IsNull(uint64(row)) {
-		if value, handled, err := jsonPreparedScalar(proc, v, row, jsonModifyFunctionName(mode)); handled {
-			return value, err
-		}
+	if value, handled, err := jsonPreparedValue(proc, v, row, jsonModifyFunctionName(mode)); handled {
+		return value, err
 	}
 	elem, err := (&opBuiltInJsonArray{}).convertToAny(proc, v, row)
 	if err != nil {
@@ -1973,7 +1977,7 @@ func (op *opBuiltInJsonArray) jsonArray(params []*vector.Vector, result vector.F
 		}
 		elems := make([]any, 0, len(params))
 		for i := 0; i < len(params); i++ {
-			elem, err := op.convertToAny(proc, params[i], j)
+			elem, err := op.constructorValue(proc, params[i], j, "json_array")
 			if err != nil {
 				return err
 			}
@@ -1993,6 +1997,13 @@ func (op *opBuiltInJsonArray) jsonArray(params []*vector.Vector, result vector.F
 		}
 	}
 	return nil
+}
+
+func (op *opBuiltInJsonArray) constructorValue(proc *process.Process, v *vector.Vector, row int, name string) (any, error) {
+	if value, handled, err := jsonPreparedValue(proc, v, row, name); handled {
+		return value, err
+	}
+	return op.convertToAny(proc, v, row)
 }
 
 func (op *opBuiltInJsonArray) convertToAny(proc *process.Process, v *vector.Vector, row int) (any, error) {
@@ -2296,7 +2307,7 @@ func (op *opBuiltInJsonObject) jsonObject(params []*vector.Vector, result vector
 				key = fmt.Sprint(v)
 			}
 
-			elem, err := arrayOp.convertToAny(proc, params[i+1], j)
+			elem, err := arrayOp.constructorValue(proc, params[i+1], j, "json_object")
 			if err != nil {
 				return err
 			}

@@ -1554,13 +1554,46 @@ func (c *Compile) precheckAlterCopyPkDedup(dbName, tblName string, qry *plan.Alt
 	return &opt, nil
 }
 
+// checkAlterCopyNewPluginIndexes enforces plugin admission for definitions that
+// do not descend from a source backing table. A rename retains that identity;
+// a new definition using a released logical name has a different identity.
+func (c *Compile) checkAlterCopyNewPluginIndexes(oldTableDef, copyTableDef *plan.TableDef) error {
+	oldIndexes := make(map[string]*plan.IndexDef, len(oldTableDef.Indexes))
+	for _, index := range oldTableDef.Indexes {
+		if index.IndexTableName != "" {
+			oldIndexes[index.IndexTableName] = index
+		}
+	}
+	checked := make(map[string]bool)
+	for _, index := range copyTableDef.Indexes {
+		plugin, ok := indexplugin.Get(index.IndexAlgo)
+		if !ok {
+			continue
+		}
+		flag := plugin.Catalog().ExperimentalFlag()
+		if flag == "" || checked[flag] {
+			continue
+		}
+		if old := oldIndexes[index.IndexTableName]; old != nil &&
+			strings.EqualFold(old.IndexAlgo, index.IndexAlgo) && strings.EqualFold(old.IndexAlgoTableType, index.IndexAlgoTableType) {
+			continue
+		}
+		enabled, err := c.isExperimentalFlagEnabled(flag)
+		if err != nil {
+			return err
+		}
+		if !enabled {
+			return moerr.NewInternalError(c.proc.Ctx, fmt.Sprintf("%s is not enabled", flag))
+		}
+		checked[flag] = true
+	}
+	return nil
+}
+
 // Preserve index properties which cannot be represented by the CREATE TABLE
 // statement used to make the copy. Keep the new definition's ordinary options:
 // ALTER may have legitimately changed column names in those options.
 func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, sourceID uint64, target engine.Relation) error {
-	if len(src.Indexes) == 0 {
-		return nil
-	}
 	type indexKey struct{ name, algo, tableType string }
 	// COPY retains the original hidden-table identity until it executes
 	// CREATE. A logical name may have changed or been reused by then.
@@ -1572,15 +1605,20 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 	}
 	surviving := make(map[indexKey]*plan.IndexDef, len(copyDef.Indexes))
 	survivingNames := make(map[string]string)
+	plannedNames := make(map[string]string, len(copyDef.Indexes))
+	restoreSpelling := false
 	for _, index := range copyDef.Indexes {
+		name := sqlcompat.ToLower(index.IndexName)
+		plannedNames[name] = index.IndexName
+		restoreSpelling = restoreSpelling || name != index.IndexName
 		old := sourceIndexes[index.IndexTableName]
 		if old != nil && strings.EqualFold(old.IndexAlgo, index.IndexAlgo) && strings.EqualFold(old.IndexAlgoTableType, index.IndexAlgoTableType) {
-			key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
+			key := indexKey{name, strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
 			surviving[key] = old
 			survivingNames[sqlcompat.ToLower(old.IndexName)] = index.IndexName
 		}
 	}
-	if len(surviving) == 0 {
+	if len(surviving) == 0 && !restoreSpelling {
 		return nil
 	}
 	constraint, err := GetConstraintDef(c.proc.Ctx, target)
@@ -1597,13 +1635,11 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 			}
 			for _, index := range indexes.Indexes {
 				key := indexKey{sqlcompat.ToLower(index.IndexName), strings.ToLower(index.IndexAlgo), strings.ToLower(index.IndexAlgoTableType)}
-				old, ok := surviving[key]
-				if !ok {
-					continue
-				}
 				// CREATE folds names when it re-parses the temporary DDL.
-				// Restore the requested spelling before publishing the copy.
-				if name := survivingNames[sqlcompat.ToLower(old.IndexName)]; index.IndexName != name {
+				// Restore the planned spelling before publishing the copy, including
+				// RENAME INDEX destinations. Direct ADD INDEX names are already
+				// folded by the parser.
+				if name, ok := plannedNames[key.name]; ok && index.IndexName != name {
 					sql := fmt.Sprintf("update mo_catalog.mo_indexes set name = %s where table_id = %d and name = %s",
 						sqlquote.String(name), targetID, sqlquote.String(index.IndexName))
 					if err = c.runSqlWithOptions(sql, executor.StatementOption{}.WithDisableLog()); err != nil {
@@ -1611,6 +1647,10 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 					}
 					index.IndexName = name
 					changed = true
+				}
+				old, ok := surviving[key]
+				if !ok {
+					continue
 				}
 				if index.Visible != old.Visible {
 					index.Visible = old.Visible
@@ -1651,6 +1691,9 @@ func (c *Compile) preserveAlterCopyIndexMetadata(src, copyDef *plan.TableDef, so
 		if err = target.UpdateConstraint(c.proc.Ctx, constraint); err != nil {
 			return err
 		}
+	}
+	if len(surviving) == 0 {
+		return nil
 	}
 	// Visibility is stored in mo_indexes; IndexDef.Visible alone is not the
 	// authoritative value for indexes created before the current planner.
@@ -2050,6 +2093,12 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
+	// Admit newly added plugins before entering the private CREATE/rebuild
+	// paths, which deliberately exempt existing indexes from feature flags.
+	if err := c.checkAlterCopyNewPluginIndexes(qry.TableDef, qry.CopyTableDef); err != nil {
+		return err
+	}
+
 	// 3. Create the temporary replica; child references are transferred later.
 	// The final COPY schema has the remapped CHECKs and any newly bound generated expressions.
 	createTmpOpts := executor.StatementOption{}.
@@ -2072,7 +2121,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		c.proc.Ctx = api.WithCopyColumnOrigins(originalCtx, dbName, qry.CopyTableDef.Name, plan2.QueryPublicationLogicalID(oldDef), birthAfter, origins)
 	}
 	c.proc.Ctx = disttae.WithAlterCopyReplica(c.proc.Ctx, dbName, qry.CopyTableDef.Name, originRel.GetTableIdentity().LogicalID)
-	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)
+	result, err := c.runSqlWithResultAndOptionsInDatabase(qry.CreateTmpTableSql, NoAccountId, createTmpOpts, dbName)
 	c.proc.Ctx = originalCtx
 	if err != nil {
 		c.proc.Error(c.proc.Ctx, "Create copy table for alter table",
@@ -2083,6 +2132,8 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			zap.Error(err))
 		return err
 	}
+
+	result.Close()
 
 	//4. obtain relation for new tables
 	copyTableName := qry.CopyTableDef.Name
@@ -2522,21 +2573,21 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
-	if len(qry.TableDef.Fkeys) > 0 {
-		for _, fkey := range qry.CopyTableDef.Fkeys {
-			err = notifyParentTableFkTableIdChange(
-				c,
-				fkey,
-				originRel.GetTableID(c.proc.Ctx),
-				newRel.GetTableID(c.proc.Ctx),
-			)
-			if err != nil {
-				c.proc.Error(c.proc.Ctx, "notify parent table foreign key TableId Change for alter table",
-					zap.String("origin tableName", qry.GetTableDef().Name),
-					zap.String("copy table name", qry.CopyTableDef.Name),
-					zap.Error(err))
-				return err
-			}
+	// CREATE installs the replacement's outgoing constraints using physical
+	// column IDs. Reconcile each parent once, including parents introduced
+	// by this ALTER. The catalog transfer above preserves user action rules.
+	parents := make(map[uint64]bool, len(newTableDef.Fkeys))
+	for _, fkey := range newTableDef.Fkeys {
+		if fkey.ForeignTbl == 0 || parents[fkey.ForeignTbl] {
+			continue
+		}
+		parents[fkey.ForeignTbl] = true
+		if err = notifyParentTableFkTableIdChange(c, fkey, oldId, newId); err != nil {
+			c.proc.Error(c.proc.Ctx, "notify parent table foreign key TableId Change for alter table",
+				zap.String("origin tableName", qry.GetTableDef().Name),
+				zap.String("copy table name", qry.CopyTableDef.Name),
+				zap.Error(err))
+			return err
 		}
 	}
 
@@ -2818,17 +2869,23 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 
 	switch qry.AlterPartition.AlterType {
 	case plan.AlterPartitionType_AddPartitionTables:
-		stmt, _ := parsers.ParseOne(
-			c.proc.Ctx,
-			dialect.MYSQL,
-			qry.RawSQL,
-			c.getLower(),
-		)
-
+		stmt, err := parsers.ParseOneWithSQLMode(c.proc.Ctx, dialect.MYSQL, qry.RawSQL, c.getLower(), "PIPES_AS_CONCAT")
+		if err != nil {
+			return err
+		}
+		defer stmt.Free()
+		alter, ok := stmt.(*tree.AlterTable)
+		if !ok {
+			return moerr.NewInternalError(c.proc.Ctx, "invalid ADD PARTITION statement")
+		}
+		add, ok := alter.PartitionOption.(*tree.AlterPartitionAddPartitionClause)
+		if !ok || len(add.Partitions) != len(qry.AlterPartition.PartitionDefs) {
+			return moerr.NewInternalError(c.proc.Ctx, "ADD PARTITION definitions do not match the plan")
+		}
 		return ps.AddPartitions(
 			c.proc.Ctx,
 			qry.TableDef.TblId,
-			stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionAddPartitionClause).Partitions,
+			add.Partitions,
 			qry.AlterPartition.PartitionDefs,
 			c.proc.GetTxnOperator(),
 		)

@@ -92,7 +92,7 @@ func (builder *QueryBuilder) pushdownSemiAntiJoins(nodeID int32) int32 {
 		node.Children[i] = builder.pushdownSemiAntiJoins(childID)
 	}
 
-	if node.NodeType != plan.Node_JOIN || (node.JoinType != plan.Node_SEMI && node.JoinType != plan.Node_ANTI) {
+	if node.NodeType != plan.Node_JOIN || (node.JoinType != plan.Node_SEMI && node.JoinType != plan.Node_ANTI) || node.WarningOrdinal != nil {
 		return nodeID
 	}
 

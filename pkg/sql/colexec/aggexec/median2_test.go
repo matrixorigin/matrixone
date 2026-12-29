@@ -214,6 +214,37 @@ func TestMedianBatchMergeAcrossGroups(t *testing.T) {
 	right.Free()
 }
 
+func TestMedianFloatMidpointsAfterMerge(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
+	typ := types.T_float64.ToType()
+	const large = 0x1p1023
+	const tiny = math.SmallestNonzeroFloat64
+	// The first group must average its two interior ranks, not its extrema.
+	groups := []uint64{1, 1, 2, 3, 4, 5}
+	want := []float64{1.25 * large, -math.MaxFloat64, 0, tiny, math.MaxFloat64}
+	build := func(values []float64) AggFuncExec {
+		exec, err := makeMedian(mp, AggIdOfMedian, false, typ)
+		require.NoError(t, err)
+		t.Cleanup(exec.Free)
+		require.NoError(t, exec.GroupGrow(len(want)))
+		v := buildFixedVec(t, mp, typ, values)
+		defer v.Free(mp)
+		require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{v}))
+		return exec
+	}
+	left := build([]float64{math.MaxFloat64, large, -math.MaxFloat64, -1.4e308, tiny, math.MaxFloat64})
+	right := build([]float64{0, 1.5 * large, -math.MaxFloat64, 1.4e308, tiny, math.MaxFloat64})
+	require.NoError(t, left.BatchMerge(right, 0, []uint64{1, 2, 3, 4, 5}))
+	result, err := left.Flush()
+	require.NoError(t, err)
+	for _, v := range result {
+		defer v.Free(mp)
+	}
+	require.Len(t, result, 1)
+	require.Equal(t, want, vector.MustFixedColWithTypeCheck[float64](result[0]))
+}
+
 func TestMedianDistinctBatchMergeDeduplicates(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() {

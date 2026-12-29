@@ -2048,7 +2048,10 @@ func (fs *failingWriteFS) Write(ctx context.Context, vector fileservice.IOVector
 type lateFailingWriteFS struct {
 	fileservice.FileService
 	deleteCalls int
+	closes      int
 }
+
+func (fs *lateFailingWriteFS) Close(context.Context) { fs.closes++ }
 
 func (fs *lateFailingWriteFS) Write(ctx context.Context, vector fileservice.IOVector) error {
 	for _, entry := range vector.Entries {
@@ -2086,13 +2089,259 @@ func (m *closeFailingMutator) Close() error {
 type closeFailingMutableFS struct {
 	fileservice.MutableFileService
 	mutator fileservice.Mutator
+	closes  int
 }
+
+func (fs *closeFailingMutableFS) Close(context.Context) { fs.closes++ }
 
 func (fs *closeFailingMutableFS) NewMutator(
 	context.Context,
 	string,
 ) (fileservice.Mutator, error) {
 	return fs.mutator, nil
+}
+
+// borrowedDiffFS stands in for the process-owned shared file service. Delete
+// and Close calls are counted, streamed writes are drained and captured, and
+// delete/write failures can be injected so every terminal diff path is
+// observable without touching the real registry service.
+type borrowedDiffFS struct {
+	fileservice.FileService
+	failDelete bool
+	failWrite  bool
+	deletes    int
+	closes     int
+	written    bytes.Buffer
+}
+
+func (fs *borrowedDiffFS) Delete(context.Context, ...string) error {
+	fs.deletes++
+	if fs.failDelete {
+		return moerr.NewInternalErrorNoCtx("injected delete failure")
+	}
+	return nil
+}
+
+func (fs *borrowedDiffFS) Close(context.Context) { fs.closes++ }
+
+func (fs *borrowedDiffFS) Write(_ context.Context, vector fileservice.IOVector) error {
+	if fs.failWrite {
+		return moerr.NewInternalErrorNoCtx("injected streaming write failure")
+	}
+	for _, entry := range vector.Entries {
+		if entry.ReaderForWrite != nil {
+			if _, err := io.Copy(&fs.written, entry.ReaderForWrite); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// borrowedMutableDiffFS advertises a mutator so prepareFSForDiffAsFile takes
+// the mutable append path against the borrowed shared service. The embedded
+// MutableFileService supplies the raw os.File API of the real service, while
+// the overrides keep deletion, close, and append observable.
+type borrowedMutableDiffFS struct {
+	fileservice.MutableFileService
+	deletes int
+	closes  int
+	written bytes.Buffer
+	mutator *recordedDiffMutator
+}
+
+func (fs *borrowedMutableDiffFS) Delete(context.Context, ...string) error {
+	fs.deletes++
+	return nil
+}
+
+func (fs *borrowedMutableDiffFS) Close(context.Context) { fs.closes++ }
+
+func (fs *borrowedMutableDiffFS) Write(_ context.Context, vector fileservice.IOVector) error {
+	for _, entry := range vector.Entries {
+		if entry.ReaderForWrite != nil {
+			if _, err := io.Copy(&fs.written, entry.ReaderForWrite); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (fs *borrowedMutableDiffFS) NewMutator(context.Context, string) (fileservice.Mutator, error) {
+	fs.mutator = &recordedDiffMutator{fs: fs}
+	return fs.mutator, nil
+}
+
+type recordedDiffMutator struct {
+	fs     *borrowedMutableDiffFS
+	closes int
+}
+
+func (m *recordedDiffMutator) Mutate(context.Context, ...fileservice.IOEntry) error {
+	return nil
+}
+
+func (m *recordedDiffMutator) Append(_ context.Context, entries ...fileservice.IOEntry) error {
+	for _, entry := range entries {
+		m.fs.written.Write(entry.Data)
+	}
+	return nil
+}
+
+func (m *recordedDiffMutator) Close() error {
+	m.closes++
+	return nil
+}
+
+func newSharedDiffDataBranchStmt() *tree.DataBranchDiff {
+	return &tree.DataBranchDiff{
+		OutputOpt: &tree.DiffOutputOpt{DirPath: defines.SharedFileServiceName + ":/diff"},
+	}
+}
+
+func TestDataBranchOutputPrepFailureKeepsBorrowedSharedService(t *testing.T) {
+	ctx := context.Background()
+	ses := newValidateSession(t)
+
+	localFS, err := fileservice.NewLocalETLFS(defines.SharedFileServiceName, t.TempDir())
+	require.NoError(t, err)
+	shared := &borrowedDiffFS{FileService: localFS, failDelete: true}
+	installDataBranchTestFileService(t, ses, shared)
+
+	ctrl := gomock.NewController(t)
+	_, _, _, _, _, err = prepareFSForDiffAsFile(ctx, ses, newSharedDiffDataBranchStmt(), newTestBranchTableStuff(ctrl))
+	require.ErrorContains(t, err, "injected delete failure")
+	require.Equal(t, 2, shared.deletes, "preparation delete and failure cleanup delete both run")
+	require.Zero(t, shared.closes, "the process registry owns the borrowed shared file service")
+}
+
+func TestDataBranchOutputStreamingReleaseKeepsBorrowedSharedService(t *testing.T) {
+	ctx := context.Background()
+	ses := newValidateSession(t)
+
+	localFS, err := fileservice.NewLocalETLFS(defines.SharedFileServiceName, t.TempDir())
+	require.NoError(t, err)
+	shared := &borrowedDiffFS{FileService: localFS}
+	installDataBranchTestFileService(t, ses, shared)
+
+	pool, err := ants.NewPool(1)
+	require.NoError(t, err)
+	defer pool.Release()
+
+	ctrl := gomock.NewController(t)
+	tblStuff := newTestBranchTableStuff(ctrl)
+	tblStuff.worker = pool
+
+	_, _, writeFile, release, cleanup, err := prepareFSForDiffAsFile(ctx, ses, newSharedDiffDataBranchStmt(), tblStuff)
+	require.NoError(t, err)
+	require.NoError(t, writeFile([]byte("BEGIN;\n")))
+	require.NoError(t, writeFile([]byte("COMMIT;\n")))
+	require.NoError(t, release())
+	require.Equal(t, "BEGIN;\nCOMMIT;\n", shared.written.String(), "the writer task finished before release returned")
+	cleanup()
+	require.Equal(t, 2, shared.deletes, "preparation delete and cleanup delete both run")
+	require.Zero(t, shared.closes, "the process registry owns the borrowed shared file service")
+	// The borrowed service stays usable after the diff release.
+	require.NoError(t, shared.Write(ctx, fileservice.IOVector{
+		FilePath: defines.SharedFileServiceName + ":/diff/still-usable.sql",
+		Entries:  []fileservice.IOEntry{{Size: 1, Data: []byte("x")}},
+	}))
+}
+
+func TestDataBranchOutputStreamingWriteFailureKeepsBorrowedSharedService(t *testing.T) {
+	ctx := context.Background()
+	ses := newValidateSession(t)
+
+	localFS, err := fileservice.NewLocalETLFS(defines.SharedFileServiceName, t.TempDir())
+	require.NoError(t, err)
+	shared := &borrowedDiffFS{FileService: localFS, failWrite: true}
+	installDataBranchTestFileService(t, ses, shared)
+
+	pool, err := ants.NewPool(1)
+	require.NoError(t, err)
+	defer pool.Release()
+
+	ctrl := gomock.NewController(t)
+	tblStuff := newTestBranchTableStuff(ctrl)
+	tblStuff.worker = pool
+
+	_, _, writeFile, release, cleanup, err := prepareFSForDiffAsFile(ctx, ses, newSharedDiffDataBranchStmt(), tblStuff)
+	require.NoError(t, err)
+	require.ErrorContains(t, writeFile([]byte("BEGIN;\n")), "injected streaming write failure")
+	require.ErrorContains(t, release(), "injected streaming write failure")
+	cleanup()
+	require.Equal(t, 2, shared.deletes, "preparation delete and failed-output cleanup delete both run")
+	require.Zero(t, shared.closes, "the process registry owns the borrowed shared file service")
+}
+
+func TestDataBranchOutputMutableReleaseKeepsBorrowedSharedService(t *testing.T) {
+	ctx := context.Background()
+	ses := newValidateSession(t)
+
+	localFS, err := fileservice.NewLocalETLFS(defines.SharedFileServiceName, t.TempDir())
+	require.NoError(t, err)
+	shared := &borrowedMutableDiffFS{MutableFileService: localFS}
+	installDataBranchTestFileService(t, ses, shared)
+
+	ctrl := gomock.NewController(t)
+	_, _, writeFile, release, cleanup, err := prepareFSForDiffAsFile(
+		ctx, ses, newSharedDiffDataBranchStmt(), newTestBranchTableStuff(ctrl),
+	)
+	require.NoError(t, err)
+	require.NoError(t, writeFile([]byte("BEGIN;\nCOMMIT;\n")))
+	require.NoError(t, release())
+	require.Equal(t, 1, shared.mutator.closes, "the owned mutator still closes on release")
+	require.Equal(t, "BEGIN;\nCOMMIT;\n", shared.written.String())
+	cleanup()
+	require.Equal(t, 2, shared.deletes, "preparation delete and cleanup delete both run")
+	require.Zero(t, shared.closes, "the process registry owns the borrowed shared file service")
+}
+
+// TestReleaseDiffTargetFSOwnership pins the release policy for both service
+// owners: the owned writers release first, then the operation closes the ETL
+// service it created exactly once, while a borrowed shared service is never
+// closed.
+func TestReleaseDiffTargetFSOwnership(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		owned   bool
+		writers error
+	}{{
+		name:  "borrowed shared service stays open",
+		owned: false,
+	}, {
+		name:    "borrowed shared service stays open on writer failure",
+		owned:   false,
+		writers: moerr.NewInternalErrorNoCtx("writer join failure"),
+	}, {
+		name:  "owned ETL service closes once after its writers",
+		owned: true,
+	}, {
+		name:    "owned ETL service closes once despite writer failure",
+		owned:   true,
+		writers: moerr.NewInternalErrorNoCtx("writer join failure"),
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &borrowedDiffFS{}
+			release := releaseDiffTargetFS(ctx, target, tc.owned, func() error {
+				require.Zero(t, target.closes, "the target service closes only after the owned writers finished")
+				return tc.writers
+			})
+			err := release()
+			if tc.writers != nil {
+				require.ErrorIs(t, err, tc.writers)
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.owned {
+				require.Equal(t, 1, target.closes, "the operation closes exactly the ETL service it created")
+			} else {
+				require.Zero(t, target.closes, "the process registry owns the borrowed shared file service")
+			}
+		})
+	}
 }
 
 func installDataBranchTestFileService(
@@ -2169,6 +2418,7 @@ func TestDataBranchOutputReturnsLateFileWriteFailure(t *testing.T) {
 	require.EqualError(t, err, "internal error: mock late write failure")
 	require.Zero(t, ses.GetMysqlResultSet().GetRowCount())
 	require.Equal(t, 2, targetFS.deleteCalls, "prepare and failed-output cleanup must both delete")
+	require.Zero(t, targetFS.closes, "failed output must not close the borrowed service")
 }
 
 func TestDataBranchOutputMutableAppenderReturnsCloseFailure(t *testing.T) {
@@ -2198,6 +2448,7 @@ func TestDataBranchOutputMutableAppenderReturnsCloseFailure(t *testing.T) {
 	require.NoError(t, writeFile([]byte("BEGIN;\nCOMMIT;\n")))
 	require.EqualError(t, release(), "internal error: mock mutator close failure")
 	require.Equal(t, 1, mutator.closeCalls)
+	require.Zero(t, targetFS.closes, "the process registry owns the borrowed shared file service")
 	cleanup()
 }
 
@@ -2881,4 +3132,86 @@ func TestDataBranchOutputEnumRejectsTemporaryDestination(t *testing.T) {
 	name, ok := ses.GetTempTable("CaseDb", "DiffOut")
 	require.True(t, ok)
 	require.Equal(t, "temporary_diff", name)
+}
+
+// cutoffDiffFS observes every byte crossing the appender and fails at an
+// exact byte boundary, including before the first byte and after the last.
+type cutoffDiffFS struct {
+	fileservice.FileService
+	written bytes.Buffer
+	cutoff  int64
+	err     error
+	closes  int
+}
+
+func (fs *cutoffDiffFS) Close(context.Context) { fs.closes++ }
+func (fs *cutoffDiffFS) Write(_ context.Context, vec fileservice.IOVector) error {
+	for _, entry := range vec.Entries {
+		if entry.ReaderForWrite == nil {
+			return fmt.Errorf("expected streaming entry")
+		}
+		if fs.cutoff >= 0 {
+			_, err := io.CopyN(&fs.written, entry.ReaderForWrite, fs.cutoff)
+			if err != nil {
+				return err
+			}
+			return fs.err
+		}
+		if _, err := io.Copy(&fs.written, entry.ReaderForWrite); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Exercise the appender's byte-boundary contract separately from the
+// preparation tests: every possible split position crossed with every
+// possible write failure boundary, or success, and both lifetime owners.
+// These include failures before, exactly at and after a chunk boundary.
+func TestDataBranchOutputStreamingOwnershipBoundaries(t *testing.T) {
+	pool, err := ants.NewPool(1)
+	require.NoError(t, err)
+	defer pool.Release()
+	ctx := context.Background()
+	fail := errors.New("injected byte-boundary write error")
+	for _, payload := range []string{
+		"BEGIN;\nCOMMIT;\n",
+		"INSERT INTO t VALUES ('莓''x');\n",
+	} {
+		for _, owned := range []bool{false, true} {
+			for split := 0; split <= len(payload); split++ {
+				for cutoff := -1; cutoff <= len(payload); cutoff++ {
+					name := fmt.Sprintf("payload=%d/owned=%t/split=%d/cutoff=%d", len(payload), owned, split, cutoff)
+					t.Run(name, func(t *testing.T) {
+						fs := &cutoffDiffFS{cutoff: int64(cutoff), err: fail}
+						write, release, err := newSingleWriteAppender(ctx, pool, fs, "diff.sql")
+						require.NoError(t, err)
+						release = releaseDiffTargetFS(ctx, fs, owned, release)
+						first := write([]byte(payload[:split]))
+						var second error
+						if first == nil {
+							second = write([]byte(payload[split:]))
+						}
+						// Always join the worker before inspecting state,
+						// including if either chunk write failed.
+						terminal := release()
+						if cutoff < 0 {
+							require.NoError(t, first)
+							require.NoError(t, second)
+							require.NoError(t, terminal)
+							require.Equal(t, payload, fs.written.String())
+						} else {
+							require.ErrorIs(t, terminal, fail)
+							require.Equal(t, payload[:cutoff], fs.written.String())
+						}
+						if owned {
+							require.Equal(t, 1, fs.closes)
+						} else {
+							require.Zero(t, fs.closes)
+						}
+					})
+				}
+			}
+		}
+	}
 }
