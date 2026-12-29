@@ -576,10 +576,17 @@ func TestAlterInplaceModifyRecoversOriginalDeclarations(t *testing.T) {
 }
 
 func TestPartitionProvesSavedDateFallback(t *testing.T) {
-	for _, expr := range []string{"ifnull(d,s)", "coalesce(d,b)"} {
-		t.Run(expr, func(t *testing.T) {
-			sql := "create table src (id int primary key, d date, s varchar(24), b varbinary(24), " +
-				"g varchar(40) as (" + expr + ") stored) partition by hash(id) partitions 2"
+	for _, tc := range []struct {
+		expr      string
+		savedType types.T
+	}{
+		{"ifnull(d,s)", types.T_date},
+		{"coalesce(d,b)", types.T_date},
+		{"coalesce(d,b,c)", types.T_blob},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			sql := "create table src (id int primary key, d date, s varchar(24), b varbinary(24), c varbinary(24), " +
+				"g varchar(40) as (" + tc.expr + ") stored) partition by hash(id) partitions 2"
 			table, err := buildTestCreateTableStmt(NewMockOptimizer(false), sql)
 			require.NoError(t, err)
 			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
@@ -587,17 +594,24 @@ func TestPartitionProvesSavedDateFallback(t *testing.T) {
 			defer stmt.Free()
 			create := stmt.(*tree.CreateTable)
 			require.NoError(t, ValidatePartitionGeneratedDeclarations(t.Context(), table, create))
-			decl := create.Defs[4].(*tree.ColumnTableDef).Attributes[0].(*tree.AttributeGeneratedAlways)
-			col := table.Cols[4]
+			decl := create.Defs[5].(*tree.ColumnTableDef).Attributes[0].(*tree.AttributeGeneratedAlways)
+			col := table.Cols[5]
 			legacy := context.WithValue(t.Context(), legacyDateFallbackBindingKey{}, true)
 			saved, err := bindGeneratedColumnExpression(legacy, decl.Expr, col.Typ, col.Name, table.Cols)
 			require.NoError(t, err)
+			conditional := *schemaExprAfterImplicitCasts(&saved)
+			require.Equal(t, tc.savedType, types.T(conditional.Typ.Id))
 			require.False(t, proto.Equal(col.GeneratedCol.Expr, saved))
 			col.GeneratedCol.Expr = saved
 			require.NoError(t, ValidatePartitionGeneratedDeclarations(t.Context(), table, create))
-			// A genuinely different expression still must not be accepted.
-			conditional := *schemaExprAfterImplicitCasts(&col.GeneratedCol.Expr)
-			conditional.GetF().Func.Obj = function.EncodeOverloadID(function.NOT_EQUAL, 0)
+			if tc.savedType == types.T_blob {
+				// Preserve the SQL, overload and types but swap the two binary columns.
+				args := conditional.GetF().Args
+				require.Len(t, args, 3)
+				args[1], args[2] = args[2], args[1]
+			} else {
+				conditional.GetF().Func.Obj = function.EncodeOverloadID(function.NOT_EQUAL, 0)
+			}
 			require.ErrorContains(t, ValidatePartitionGeneratedDeclarations(t.Context(), table, create), "cannot prove the saved declaration")
 		})
 	}

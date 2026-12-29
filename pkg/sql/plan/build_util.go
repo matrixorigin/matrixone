@@ -1041,17 +1041,18 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 		}
 	}
 
-	// An older IFNULL/COALESCE may have coerced the fallback to DATE.
-	// Retry only the proof, retaining the exact saved expression and casts.
-	hasDateConditional := false
+	// A DATE arm can also occur in a saved binary result, for example
+	// COALESCE(date, varbinary, varbinary). Retry by conditional kind and
+	// still require the entire saved binding, including casts, to match.
+	hasConditional := false
 	_ = visitPlanExprTree(saved, func(node *Expr) error {
-		if node.Typ.Id == int32(types.T_date) && node.GetF() != nil {
-			id, _ := function.DecodeOverloadID(node.GetF().GetFunc().GetObj())
-			hasDateConditional = hasDateConditional || hasSelectiveArgs(id)
+		if fn := node.GetF(); !hasConditional && fn != nil {
+			id, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
+			hasConditional = hasSelectiveArgs(id)
 		}
 		return nil
 	})
-	if hasDateConditional {
+	if hasConditional {
 		legacyCtx := context.WithValue(bindCtx, legacyDateFallbackBindingKey{}, true)
 		if matches(legacyCtx, cols) || matches(context.WithValue(legacyCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
 			return true
