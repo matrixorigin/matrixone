@@ -2199,6 +2199,63 @@ func TestResolveVisibleObjectsByDeleteChain_AppendableDeletedBeforeEnd(t *testin
 	require.Equal(t, successor.ObjectShortName().ShortString(), resolved[0].ObjectShortName().ShortString())
 }
 
+func TestPartitionStateRangeRetiredAppendableWithoutSuccessor(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	start, end := types.BuildTS(100, 0), types.BuildTS(120, 0)
+	obj, fs := writeTestObjectWithAbort(t, mp,
+		[]types.TS{start.Prev(), start, start.Next()},
+		[]bool{false, false, true})
+	objectio.SetObjectStatsAppendable(&obj.ObjectStats, true)
+	obj.DeleteTime = end
+	state := NewPartitionState("", true, 42, false)
+	state.dataObjectsNameIndex.Set(*obj)
+
+	// Both committed rows were deleted before the flush. Only key 0
+	// existed before the window, so only its deletion should survive.
+	deleteTS := end.Prev()
+	deletes := batch.NewWithSize(1)
+	deletes.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+	defer deletes.Clean(mp)
+	replay := &ReplayBatch{Batch: deletes}
+	for key := int32(0); key < 2; key++ {
+		require.NoError(t, vector.AppendFixed(deletes.Vecs[0], key, false, mp))
+		rowID := types.NewRowid(&types.Blockid{}, uint32(key+1))
+		state.rows.Set(&RowEntry{
+			BlockID: rowID.CloneBlockID(), RowID: rowID, Time: deleteTS, Deleted: true,
+			ID: int64(key + 1), Batch: replay, Offset: int64(key),
+		})
+	}
+	deletes.SetRowCount(2)
+	ctx := engine.WithChangeRangeLimit(t.Context(), engine.ChangeRangeLimit{
+		MaxInMemoryRows: objectio.BlockMaxRows, MaxInMemoryBytes: 1 << 20,
+	})
+	spill, _ := newTestChangeRangeSpillConfig(t)
+	ctx = engine.WithChangeRangeSpill(ctx, spill)
+	h, err := NewChangesHandlerWithPartitionStateRange(ctx, state, start, end,
+		false, objectio.BlockMaxRows, 0, mp, fs)
+	require.NoError(t, err)
+	defer h.Close()
+	data, tombstone, _, err := h.Next(t.Context(), mp)
+	require.NoError(t, err)
+	require.Nil(t, data)
+	require.NotNil(t, tombstone)
+	defer tombstone.Clean(mp)
+	require.Equal(t, []int32{0}, vector.MustFixedColWithTypeCheck[int32](tombstone.Vecs[0]))
+	require.Equal(t, []types.TS{deleteTS}, vector.MustFixedColWithTypeCheck[types.TS](tombstone.Vecs[1]))
+	data, tombstone, _, err = h.Next(t.Context(), mp)
+	require.NoError(t, err)
+	require.Nil(t, data)
+	require.Nil(t, tombstone)
+
+	// A missing snapshot still makes the range unreadable.
+	require.NoError(t, fs.Delete(t.Context(), obj.ObjectName().String()))
+	h, err = NewChangesHandlerWithPartitionStateRange(ctx, state, start, end,
+		false, objectio.BlockMaxRows, 0, mp, fs)
+	require.Nil(t, h)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+}
+
 func TestResolveVisibleObjectsByDeleteChain_OrphanSweep(t *testing.T) {
 	// Orphan TN object whose appendable predecessor was GC'd
 	orphan := makeTestObjectEntry(t, 1, false, false, types.BuildTS(5, 0))
