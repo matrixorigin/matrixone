@@ -284,7 +284,7 @@ func buildColumnAndConstraint(
 					generatedCol.Expr = DeepCopyExpr(old.Expr)
 				}
 				if err == nil {
-					err = preserveLegacyTemporalGeneratedAssignment(bindCtx, oldCol.GeneratedCol, generatedCol)
+					err = preserveLegacyTemporalGeneratedAssignment(bindCtx, oldCol.GeneratedCol, generatedCol, targetTableDef.Cols, targetTableDef.Cols)
 				}
 			}
 			if err != nil {
