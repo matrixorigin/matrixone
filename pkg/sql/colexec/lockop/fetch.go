@@ -184,27 +184,44 @@ func fetchVarlenaRows(vec *vector.Vector, p *types.Packer, _ types.Type, limit i
 	}
 	area := vec.GetArea()
 	data := vector.MustFixedColWithTypeCheck[types.Varlena](vec)
-	if len(data) <= 1 || len(data) <= limit {
-		return fetchRowKeys(vec, p, filter, cols, data, func(p *types.Packer, v types.Varlena) {
-			p.EncodeStringType(v.GetByteSlice(area))
-		})
+	if len(data) <= 1 {
+		if len(data) == 0 || !hasSelectedRow(vec, filter, cols) {
+			return false, nil, lock.Granularity_Row
+		}
+		key := packKey(p, (*types.Packer).EncodeStringType, data[0].GetByteSlice(area))
+		return true, [][]byte{key}, lock.Granularity_Row
+	}
+	if len(data) <= limit {
+		// Read inline strings in place instead of copying each varlena header.
+		rows := make([][]byte, 0, len(data))
+		for i := range data {
+			if vec.GetNulls().Contains(uint64(i)) || filter != nil && !filter(i, cols) {
+				continue
+			}
+			p.Reset()
+			p.EncodeStringType(data[i].GetByteSlice(area))
+			rows = append(rows, p.Bytes())
+		}
+		return len(rows) > 0, rows, lock.Granularity_Row
 	}
 
 	// Decode each header once and compare the borrowed slices directly.
 	var low, high []byte
 	found := false
-	nulls := vec.GetNulls()
 	for i := range data {
-		if nulls.Contains(uint64(i)) || filter != nil && !filter(i, cols) {
+		if vec.GetNulls().Contains(uint64(i)) || filter != nil && !filter(i, cols) {
 			continue
 		}
 		v := data[i].GetByteSlice(area)
 		if !found {
 			low, high = v, v
 			found = true
-		} else if bytes.Compare(v, low) < 0 {
+			continue
+		}
+		if bytes.Compare(v, low) < 0 {
 			low = v
-		} else if bytes.Compare(v, high) > 0 {
+		}
+		if bytes.Compare(v, high) > 0 {
 			high = v
 		}
 	}
