@@ -182,7 +182,15 @@ func newCTEDeclarationContext(builder *QueryBuilder, ctx *BindContext) *BindCont
 func newNonRecursiveCTEContext(builder *QueryBuilder, cte *CTERef, name string) *BindContext {
 	ctx := NewBindContext(builder, cte.declarationCtx)
 	ctx.cteName = name
-	ctx.snapshot = cte.snapshot
+	// Restore dependency collection binds the stored view at its historical
+	// snapshot. An ordinary CTE declaration inherits that exact snapshot;
+	// clearing it would resolve the subscriber in the outer sys session.
+	// Keep existing semantics outside dependency collection and for any
+	// explicit CTE snapshot.
+	if builder == nil || builder.viewDependencySnapshot == nil ||
+		ctx.snapshot != builder.viewDependencySnapshot || cte.snapshot != nil {
+		ctx.snapshot = cte.snapshot
+	}
 	ctx.recordCteInBinding(name, CteBindState{cte: cte, cteBindType: CteBindTypeNonRecur, recScanNodeId: -1})
 	return ctx
 }
