@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/bits"
 	"runtime/trace"
 	"slices"
 	"strings"
@@ -2163,7 +2164,7 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 		}
 	}
 
-	// The heap deduplicates adjacent RowIDs. HandleRowsDelete indexes by
+	// The heap merges sorted RowID streams. HandleRowsDelete indexes by
 	// tombstone object and descending version, so sort the memory stream by
 	// deleted RowID first. The partition owns these entries for the entire read.
 	if n := p.inMemTombstoneRowIdIndex.Len(); n != 0 {
@@ -2184,35 +2185,69 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 	}
 	heap.Init(&h)
 
-	var lastRowId types.Rowid
-	var lastRowIdSet bool
-
+	// RowID order is (block ID, numeric row offset). Once all streams
+	// have passed a window, no duplicate can arrive for it.
+	var window tombstoneWindow
 	for h.Len() > 0 {
-		item := h[0]
-		rowId := item.rowId
-
-		if !lastRowIdSet || !rowId.EQ(&lastRowId) {
-			stats.Rows++
-			lastRowId = rowId
-			lastRowIdSet = true
+		it := h[0].iter
+		window.add(&h[0].rowId)
+		it.advance()
+		if it.inMemRows == nil && !it.commitTSs.IsPresent() && it.rowIdx < len(it.rowIds) {
+			// next checked visibility for the head. Only batch more rows
+			// from the same object when there is no per-row timestamp.
+			last := &it.rowIds[len(it.rowIds)-1]
+			if *last.BorrowObjectID() == it.lastObject && h.beforeOtherHeads(last) {
+				// The whole sorted tail precedes the other streams. This
+				// also avoids a heap fix per block for sparse deletes.
+				for ; it.rowIdx < len(it.rowIds); it.rowIdx++ {
+					window.add(&it.rowIds[it.rowIdx])
+				}
+			} else {
+				// Even interleaved streams can drain the current word.
+				for it.rowIdx < len(it.rowIds) && window.contains(&it.rowIds[it.rowIdx]) {
+					window.seen |= 1 << (it.rowIds[it.rowIdx].GetRowOffset() % 64)
+					it.advance()
+				}
+			}
 		}
-
-		item.iter.advance()
-		if item.iter.next() {
-			// Replace the minimum in place. Avoid boxing two heap items and
-			// rebalancing twice for every visible row in a large DELETE.
-			h[0].rowId = item.iter.current()
+		if it.next() {
+			h[0].rowId = it.current()
 			heap.Fix(&h, 0)
 		} else {
 			heap.Pop(&h)
-			if item.iter.err != nil {
-				return stats, item.iter.err
+			if it.err != nil {
+				return stats, it.err
 			}
 		}
 	}
-
-	// In-memory tombstones are already included in the heap merge above
+	stats.Rows += window.count + uint64(bits.OnesCount64(window.seen))
 	return stats, nil
+}
+
+// The smallest element other than the root must be one of its children.
+func (h minHeap) beforeOtherHeads(row *types.Rowid) bool {
+	return (len(h) < 2 || row.LT(&h[1].rowId)) && (len(h) < 3 || row.LT(&h[2].rowId))
+}
+
+type tombstoneWindow struct {
+	block types.Blockid
+	page  uint32
+	seen  uint64
+	count uint64
+}
+
+func (w *tombstoneWindow) contains(row *types.Rowid) bool {
+	return row.GetRowOffset()/64 == w.page && row.CloneBlockID() == w.block
+}
+
+func (w *tombstoneWindow) add(row *types.Rowid) {
+	if !w.contains(row) {
+		w.count += uint64(bits.OnesCount64(w.seen))
+		w.block = row.CloneBlockID()
+		w.page = row.GetRowOffset() / 64
+		w.seen = 0
+	}
+	w.seen |= 1 << (row.GetRowOffset() % 64)
 }
 
 // TableStats contains comprehensive table statistics including row counts, sizes, and object counts.
