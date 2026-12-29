@@ -37,14 +37,16 @@ select s.id as sid, t.id as tid from node s cross join node t where s.id in (sel
 select s.id as sid, t.id as tid from node s cross join node t where s.id in (select x from (select t.grp as x) d) order by sid, tid;
 -- Repeating the projected NULL yields UNKNOWN. An empty input always yields FALSE.
 select t.id, 1 in (select t.grp from (select 7 as id union all select 8) d) as repeated,
-    1 in (select t.grp from (select 7 as id where false) d) as empty_input
+    1 in (select t.grp from (select 7 as id where false) d) as empty_input,
+    t.id not in (select t.grp + d.i from (select 0 as i union all select 1) d) as mixed_not_in
 from node t order by t.id;
 -- The comparison keeps the ENUM collation on either side.
 create table colors (id int primary key, label enum('Red','Blue') collate utf8mb4_general_ci, txt varchar(8), shade enum('Red','Blue') collate utf8mb4_unicode_ci);
-insert into colors values (1,'Red','RED','Red'),(2,'Blue','BLUE','Blue'),(3,NULL,NULL,NULL);
+insert into colors values (1,'Red','RED','Red'),(2,'Blue','BLUE','Blue'),(3,NULL,NULL,NULL),(4,'Red','BLUE','Blue');
 select t.id, 'RED' in (select t.label from (select 7) d) as by_label,
     t.label in (select t.txt from (select 7) d) as by_text,
-    'BLUE' in (select t.shade from (select 7) d) as by_shade
+    'BLUE' in (select t.shade from (select 7) d) as by_shade,
+    'BLUE' < any (select t.label from (select 7) d) as before_label
 from colors t order by t.id;
 -- Two uses of the same outer column must share a compatible capture.
 select t.id, (select t.txt in (select t.label from (select 7) d) and t.txt is not null) as capture_match from colors t order by t.id;

@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -94,7 +95,12 @@ func TestQuantifiedOuterProjection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			q := mustPlanSQL(t, "select o.n_nationkey in ("+tc.subquery+") from nation o").GetQuery()
 			assertReachablePlanHasNoCorrelatedExpr(t, q)
-			require.Equal(t, tc.dependent, q.Correlation != nil)
+			if tc.dependent {
+				require.Len(t, q.GetCorrelation().GetPrograms(), 1)
+				require.Len(t, q.Correlation.Programs[0].InputTypes, 1)
+			} else {
+				require.Nil(t, q.Correlation)
+			}
 			require.NoError(t, q.ValidateCorrelation())
 		})
 	}
@@ -102,13 +108,20 @@ func TestQuantifiedOuterProjection(t *testing.T) {
 
 func TestQuantifiedOuterProjectionPreservesRestrictions(t *testing.T) {
 	for _, tc := range []struct {
-		expr, message string
+		name, expr string
+		code       uint16
+		message    string
 	}{
-		{"(select 1) in (select o.n_regionkey from (select 7) d)", "a quantified subquery's left operand can't contain subquery"},
-		{"1 in (select o.n_regionkey from nation i where i.n_nationkey < o.n_nationkey limit 1)", "correlated LIMIT with non-equality predicates"},
+		{"nested left operand", "(select 1) in (select o.n_regionkey from (select 7) d)",
+			moerr.ErrNotSupported, "a quantified subquery's left operand can't contain subquery"},
+		{"non-equality limit", "1 in (select o.n_regionkey from nation i where i.n_nationkey < o.n_nationkey limit 1)",
+			moerr.ErrNYI, "correlated LIMIT with non-equality predicates"},
 	} {
-		_, err := runOneStmt(newTestOptimizer(t), t, "select "+tc.expr+" from nation o")
-		require.ErrorContains(t, err, tc.message)
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runOneStmt(newTestOptimizer(t), t, "select "+tc.expr+" from nation o")
+			require.ErrorContains(t, err, tc.message)
+			require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
+		})
 	}
 }
 

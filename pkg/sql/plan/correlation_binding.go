@@ -604,6 +604,47 @@ func compactCorrelationPlan(q *plan.Query) error {
 // CorrelatedScalarResultLimit marks a result LIMIT below its output projection.
 const CorrelatedScalarResultLimit = "correlated-scalar-result-limit"
 
+// The reducer compares virtual columns from the caller (0) and the program (1).
+func (builder *QueryBuilder) bindDependentComparison(
+	sub *plan.SubqueryRef, lhs []*plan.Expr, outputs []plan.Type,
+) (*plan.Expr, error) {
+	op := sub.Op
+	if sub.Typ == plan.SubqueryRef_IN || sub.Typ == plan.SubqueryRef_NOT_IN {
+		op = "="
+	}
+	rhs := make([]*plan.Expr, len(outputs))
+	for i, typ := range outputs {
+		rhs[i] = GetColExpr(typ, 1, int32(i))
+	}
+	if len(lhs) != 1 {
+		cols := make([]*plan.Expr, len(lhs))
+		for i, e := range lhs {
+			cols[i] = GetColExpr(e.Typ, 0, int32(i))
+		}
+		row := &plan.Expr{Typ: plan.Type{Id: int32(types.T_tuple)}, Expr: &plan.Expr_List{List: &plan.ExprList{List: cols}}}
+		return builder.generateRowComparisonWithProjects(op, row, rhs, false)
+	}
+
+	left := GetColExpr(lhs[0].Typ, 0, 0)
+	ctx := builder.ctxByNode[sub.NodeId]
+	// Only the original expressions identify the ENUM behind a display value.
+	if sub.Typ == plan.SubqueryRef_SCALAR || len(rhs) != 1 || len(ctx.projects) == 0 ||
+		!hasCorrCol(ctx.projects[0]) || !needsEnumTextPredicate(op, []*plan.Expr{sub.Child, ctx.projects[0]}, ctx) {
+		return builder.generateRowComparisonWithProjects(op, left, rhs, false)
+	}
+	// Preserve a literal's coercibility without retagging a shared column capture.
+	virtual, _ := collationForExpression(left)
+	if source, ok := collationForExpression(sub.Child); ok && source != virtual {
+		source.apply(&lhs[0].Typ)
+		left.Typ = lhs[0].Typ
+	}
+	args, err := applyEnumTextPredicate(builder.GetContext(), op, []*plan.Expr{left, rhs[0]})
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), op, args)
+}
+
 // bindDependentSubquery closes one lexical boundary. A reference to the direct
 // parent becomes a caller column; a reference beyond it remains correlated in
 // the caller and is forwarded when that caller's boundary is closed. Binding
@@ -654,45 +695,8 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef, statem
 		} else {
 			call.Lhs = []*plan.Expr{DeepCopyExpr(sub.Child)}
 		}
-		lhs := make([]*plan.Expr, len(call.Lhs))
-		rhs := make([]*plan.Expr, len(program.OutputTypes))
-		for i, e := range call.Lhs {
-			lhs[i] = GetColExpr(e.Typ, 0, int32(i))
-		}
-		for i, typ := range program.OutputTypes {
-			rhs[i] = GetColExpr(typ, 1, int32(i))
-		}
-		var left *plan.Expr
-		if len(lhs) == 1 {
-			left = lhs[0]
-		} else {
-			left = &plan.Expr{Typ: plan.Type{Id: int32(types.T_tuple)}, Expr: &plan.Expr_List{List: &plan.ExprList{List: lhs}}}
-		}
-		op := sub.Op
-		if sub.Typ == plan.SubqueryRef_IN || sub.Typ == plan.SubqueryRef_NOT_IN {
-			op = "="
-		}
-		// The two virtual columns carry the display types but not the ENUM
-		// origins of a correlated projection. Resolve those before closing
-		// the boundary, then compare the actual invocation's values.
-		if sub.Typ != plan.SubqueryRef_SCALAR && len(lhs) == 1 && len(rhs) == 1 &&
-			len(ctx.projects) > 0 && hasCorrCol(ctx.projects[0]) &&
-			needsEnumTextPredicate(op, []*plan.Expr{sub.Child, ctx.projects[0]}, ctx) {
-			// Preserve a literal's rank without changing the type of a
-			// column also captured elsewhere in the enclosing program.
-			virtual, _ := collationForExpression(left)
-			if source, ok := collationForExpression(sub.Child); ok && source != virtual {
-				source.apply(&call.Lhs[0].Typ)
-				left.Typ = call.Lhs[0].Typ
-			}
-			args, err := applyEnumTextPredicate(builder.GetContext(), op, []*plan.Expr{left, rhs[0]})
-			if err != nil {
-				return nil, err
-			}
-			left, rhs[0] = args[0], args[1]
-		}
 		var err error
-		call.Comparison, err = builder.generateRowComparisonWithProjects(op, left, rhs, false)
+		call.Comparison, err = builder.bindDependentComparison(sub, call.Lhs, program.OutputTypes)
 		if err != nil {
 			return nil, err
 		}

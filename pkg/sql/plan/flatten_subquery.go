@@ -607,14 +607,13 @@ func (builder *QueryBuilder) quantifiedProjectionNeedsDependent(sub *plan.Subque
 		return false
 	}
 	inner := builder.ctxByNode[sub.NodeId]
-	// Keep the existing pagination, HAVING and nested left operand checks.
+	// Keep the existing pagination and HAVING checks.
 	if inner == nil || !inner.isCorrelated || inner.hasLimitOrOffset || inner.hasHaving ||
 		len(inner.projects) == 0 {
 		return false
 	}
 	// ORDER BY may have added hidden columns after the visible result.
-	return hasCorrCol(inner.projects[0]) &&
-		!hasSubquery(sub.Child) && builder.tablelessProjection(sub.NodeId, allowTrueFilter) == nil
+	return hasCorrCol(inner.projects[0]) && builder.tablelessProjection(sub.NodeId, allowTrueFilter) == nil
 }
 
 func (builder *QueryBuilder) flattenSubqueryWithConsumer(
@@ -636,6 +635,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	if id, expr, handled, err := builder.tryDeepExistential(nodeID, subquery, ctx, consumer); handled {
 		return id, expr, err
 	}
+	nestedLeft := subquery.Child != nil && hasSubquery(subquery.Child)
 	allowTrueFilter := subquery.RowSize == 1 &&
 		(subquery.Typ == plan.SubqueryRef_SCALAR && subquery.Child == nil ||
 			subquery.Typ == plan.SubqueryRef_IN || subquery.Typ == plan.SubqueryRef_ANY && subquery.Op == "=")
@@ -647,7 +647,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	} else {
 		dependent = builder.existentialAggregateNeedsDependent(subquery) ||
 			builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded) ||
-			builder.quantifiedProjectionNeedsDependent(subquery, allowTrueFilter) ||
+			(!nestedLeft && builder.quantifiedProjectionNeedsDependent(subquery, allowTrueFilter)) ||
 			builder.prepareCorrelatedAggregate(nodeID, subquery, ctx, guarded)
 	}
 	if mergeClause {
@@ -674,7 +674,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		if rootZeroDependent {
 			builder.zeroScalarRewriteGeneration++
 		}
-		if subquery.Child != nil && hasSubquery(subquery.Child) {
+		if nestedLeft {
 			// The left operand has the same demand as the comparison. Hoisting
 			// it into a JOIN would evaluate even an unselected CASE branch.
 			var err error
@@ -706,7 +706,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		}
 		return nodeID, bound, err
 	}
-	if subquery.Child != nil && hasSubquery(subquery.Child) {
+	if nestedLeft {
 		if subquery.Typ != plan.SubqueryRef_SCALAR {
 			return 0, nil, moerr.NewNotSupported(builder.GetContext(), "a quantified subquery's left operand can't contain subquery")
 		}

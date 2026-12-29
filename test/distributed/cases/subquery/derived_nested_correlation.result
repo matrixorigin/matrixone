@@ -118,29 +118,33 @@ select s.id as sid, t.id as tid from node s cross join node t where s.id in (sel
 2  ¦  3  𝄀
 2  ¦  4
 select t.id, 1 in (select t.grp from (select 7 as id union all select 8) d) as repeated,
-1 in (select t.grp from (select 7 as id where false) d) as empty_input
+1 in (select t.grp from (select 7 as id where false) d) as empty_input,
+t.id not in (select t.grp + d.i from (select 0 as i union all select 1) d) as mixed_not_in
 from node t order by t.id;
-➤ id[4,32,0]  ¦  repeated[-6,8,0]  ¦  empty_input[-6,8,0]  𝄀
-1  ¦  1  ¦  0  𝄀
-2  ¦  1  ¦  0  𝄀
-3  ¦  0  ¦  0  𝄀
-4  ¦  0  ¦  0  𝄀
-5  ¦  null  ¦  0
+➤ id[4,32,0]  ¦  repeated[-6,8,0]  ¦  empty_input[-6,8,0]  ¦  mixed_not_in[-6,8,0]  𝄀
+1  ¦  1  ¦  0  ¦  0  𝄀
+2  ¦  1  ¦  0  ¦  0  𝄀
+3  ¦  0  ¦  0  ¦  0  𝄀
+4  ¦  0  ¦  0  ¦  1  𝄀
+5  ¦  null  ¦  0  ¦  null
 create table colors (id int primary key, label enum('Red','Blue') collate utf8mb4_general_ci, txt varchar(8), shade enum('Red','Blue') collate utf8mb4_unicode_ci);
-insert into colors values (1,'Red','RED','Red'),(2,'Blue','BLUE','Blue'),(3,NULL,NULL,NULL);
+insert into colors values (1,'Red','RED','Red'),(2,'Blue','BLUE','Blue'),(3,NULL,NULL,NULL),(4,'Red','BLUE','Blue');
 select t.id, 'RED' in (select t.label from (select 7) d) as by_label,
 t.label in (select t.txt from (select 7) d) as by_text,
-'BLUE' in (select t.shade from (select 7) d) as by_shade
+'BLUE' in (select t.shade from (select 7) d) as by_shade,
+'BLUE' < any (select t.label from (select 7) d) as before_label
 from colors t order by t.id;
-➤ id[4,32,0]  ¦  by_label[-6,8,0]  ¦  by_text[-6,8,0]  ¦  by_shade[-6,8,0]  𝄀
-1  ¦  1  ¦  1  ¦  0  𝄀
-2  ¦  0  ¦  1  ¦  1  𝄀
-3  ¦  null  ¦  null  ¦  null
+➤ id[4,32,0]  ¦  by_label[-6,8,0]  ¦  by_text[-6,8,0]  ¦  by_shade[-6,8,0]  ¦  before_label[-6,8,0]  𝄀
+1  ¦  1  ¦  1  ¦  0  ¦  1  𝄀
+2  ¦  0  ¦  1  ¦  1  ¦  0  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  1  ¦  0  ¦  1  ¦  1
 select t.id, (select t.txt in (select t.label from (select 7) d) and t.txt is not null) as capture_match from colors t order by t.id;
 ➤ id[4,32,0]  ¦  capture_match[-6,8,0]  𝄀
 1  ¦  1  𝄀
 2  ¦  1  𝄀
-3  ¦  0
+3  ¦  0  𝄀
+4  ¦  0
 select o.id, (select max(g.n) from (select a.grp, count(*) n from node a where exists (select 1 from link r where r.dst = o.id and r.src = a.id) group by a.grp) g) c from node o order by o.id;
 ➤ id[4,32,0]  ¦  c[-5,64,0]  𝄀
 1  ¦  2  𝄀
