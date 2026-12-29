@@ -1445,14 +1445,6 @@ func (bj ByteJson) pathExists(path *Path) bool {
 	return false
 }
 
-func (bj ByteJson) querySimple(path *Path) ByteJson {
-	val, ok := bj.querySimpleExist(path, false)
-	if !ok {
-		return Null
-	}
-	return val
-}
-
 // QuerySimpleExist returns the value at a simple path and whether the path exists.
 func (bj ByteJson) QuerySimpleExist(path *Path) (ByteJson, bool) {
 	return bj.querySimpleExist(path, false)
@@ -1577,13 +1569,13 @@ func (bj ByteJson) Modify(pathList []*Path, valList []ByteJson, modifyType JsonM
 	return bj.modify(pathList, valList, modifyType, false)
 }
 
-// ModifyForLegacyBinding reconstructs scalar-index behavior for pre-#30806
+// ModifyForLegacyBinding reconstructs array-index behavior for pre-#30806
 // persisted DDL verification. Ordinary JSON modifiers must use Modify.
 func (bj ByteJson) ModifyForLegacyBinding(pathList []*Path, valList []ByteJson, modifyType JsonModifyType) (ByteJson, error) {
 	return bj.modify(pathList, valList, modifyType, true)
 }
 
-func (bj ByteJson) modify(pathList []*Path, valList []ByteJson, modifyType JsonModifyType, legacyScalarIndex bool) (ByteJson, error) {
+func (bj ByteJson) modify(pathList []*Path, valList []ByteJson, modifyType JsonModifyType, legacyBinding bool) (ByteJson, error) {
 	var (
 		err error
 	)
@@ -1606,7 +1598,7 @@ func (bj ByteJson) modify(pathList []*Path, valList []ByteJson, modifyType JsonM
 		path := pathList[i]
 		val := valList[i]
 
-		modifier := &bytejsonModifier{bj: bj, legacyScalarIndex: legacyScalarIndex}
+		modifier := &bytejsonModifier{bj: bj, legacyBinding: legacyBinding}
 
 		switch modifyType {
 		case JsonModifySet:
