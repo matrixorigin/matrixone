@@ -99,6 +99,7 @@ type MergeScheduler struct {
 	supps map[uint64]*todoSupporter
 	// configs has the last message about the settings of each table that had one.
 	// A table that is opened again gets its settings from here.
+	// They have no reference to a table, so that its entry can be freed.
 	configs map[uint64]MMsgConfig
 
 	// control flow
@@ -546,6 +547,21 @@ func (b *MMsgTaskTrigger) Clone() *MMsgTaskTrigger {
 		vacuum:       b.vacuum.Clone(),
 		assigns:      slices.Clone(b.assigns),
 	}
+}
+
+// withTable returns a copy for another table, or for none. It shares the options.
+func (b *MMsgTaskTrigger) withTable(table catalog.MergeTable) *MMsgTaskTrigger {
+	trigger := *b
+	trigger.table = table
+	return &trigger
+}
+
+// settings returns a copy without a table. It can be nil.
+func (b *MMsgTaskTrigger) settings() *MMsgTaskTrigger {
+	if b == nil {
+		return nil
+	}
+	return b.withTable(nil)
 }
 
 func (b *MMsgTaskTrigger) IsEmptyTrigger() bool {
@@ -1830,6 +1846,7 @@ func (a *MergeScheduler) applyPendingObjectOps(table catalog.MergeTable) {
 }
 
 func (a *MergeScheduler) handleConfig(msg MMsgConfig) {
+	msg.Trigger = msg.Trigger.settings()
 	if old, ok := a.configs[msg.ID]; a.configs != nil && (!ok || msg.CommitTS.GE(&old.CommitTS)) {
 		a.configs[msg.ID] = msg
 	}
@@ -2032,7 +2049,8 @@ func (a *MergeScheduler) doSchedTrigger(
 	if supp.baseTrigger != nil {
 		trigger = supp.baseTrigger
 	}
-	trigger.table = todo.table
+	// The settings outlive the entry of the table.
+	trigger = trigger.withTable(todo.table)
 
 	// A paused or cooling-down intent is not runnable and must not hide
 	// other one-shots or normal merge policy.

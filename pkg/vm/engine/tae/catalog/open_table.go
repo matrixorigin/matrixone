@@ -352,25 +352,29 @@ func (entry *TableEntry) CanUnload() bool {
 	return entry.GetLatestNodeLocked().IsCommitted() && !entry.HasDropCommittedLocked()
 }
 
-// UnloadTables removes the entries of the candidates from the catalog, but not
-// the tables, and returns how many. The caller must have cleared the used mark
+// UnloadTables removes entries of the candidates from the catalog, but not the
+// tables, until their estimated memory is at least size. Not all candidates can be
+// unloaded. It returns how many were, and their memory. The caller must have cleared the used mark
 // of the candidates before this call.
 //
 // changed is called once and returns all tables with a change that is not in a
 // finished checkpoint, or nil if that is not known. A transaction has a pin until
 // its change is in the logtail. So a change that this tree misses belongs to a
 // transaction that still has its pin, or that has set the used mark since.
-func (catalog *Catalog) UnloadTables(candidates []*TableEntry, changed func() *model.Tree) (unloaded int) {
+func (catalog *Catalog) UnloadTables(candidates []*TableEntry, size int, changed func() *model.Tree) (unloaded, freed int) {
 	opener, notifier := &catalog.opener, catalog.getMergeNotifier()
 	if !opener.unloading.TryLock() {
-		return 0
+		return 0, 0
 	}
 	defer opener.unloading.Unlock()
 	tree := changed()
 	if tree == nil {
-		return 0
+		return 0, 0
 	}
 	for _, table := range candidates {
+		if freed >= size {
+			break
+		}
 		if tree.HasTable(table.ID) || !table.CanUnload() || table.hasUnresolvedDML() {
 			continue
 		}
@@ -379,13 +383,15 @@ func (catalog *Catalog) UnloadTables(candidates []*TableEntry, changed func() *m
 			notifier.OnTableNeedsCheck(ToMergeTable(table))
 			continue
 		}
+		tableSize := table.MemorySize()
 		if table.db.unloadTable(table, func() bool {
 			return !table.used.Load() && (notifier == nil || table.mergeIdle.Load())
 		}) {
 			unloaded++
+			freed += tableSize
 		}
 	}
-	return unloaded
+	return unloaded, freed
 }
 
 // UnloadTable removes the entry of a table from the catalog, but not the table.
