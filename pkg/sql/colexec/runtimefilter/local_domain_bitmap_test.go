@@ -163,6 +163,7 @@ func TestLocalDomainBitmapReplacesBloom(t *testing.T) {
 			t.Cleanup(func() { vec.Free(b.mp) })
 			p, late := b.NewProbe(b.bloom), (*LocalDomainProbe)(nil)
 			mask := make([]uint8, vec.Length())
+			require.False(t, p.TestSelected(vec, []int64{1}, mask), "trial")
 			for range localDomainDecideBatches + 1 {
 				require.True(t, b.check(t, p, vec, mask))
 			}
@@ -172,6 +173,7 @@ func TestLocalDomainBitmapReplacesBloom(t *testing.T) {
 			require.Equal(t, LocalDomainFillDone, s.Reason)
 			require.Positive(t, s.Rows)
 			require.Positive(t, s.Bytes)
+			require.False(t, p.TestSelected(vec, []int64{1}, mask), "bitmap owns the bloom storage")
 			require.LessOrEqual(t, s.Bytes, int64(len(b.bloom.Storage())))
 			b.free() // the bitmap needs the tables no more
 			late = b.NewProbe(b.bloom)
@@ -358,6 +360,9 @@ func TestLocalDomainWaitForFill(t *testing.T) {
 	cancel()
 	idle := &idleRecorder{}
 	mask := make([]uint8, 8192)
+	if canceled.TestSelected(vec, []int64{1}, mask) {
+		t.Error("read keys from the bloom filter during a fill")
+	}
 	require.Equal(t, LocalDomainStopped, canceled.Test(ctx, vec, mask, 8192, idle))
 	require.Equal(t, 1, idle.waits)
 	tested := make(chan bool)

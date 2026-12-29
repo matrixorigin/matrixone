@@ -249,15 +249,33 @@ func TestHashBuildOffersItsTable(t *testing.T) {
 		for i := range int64(5) { // the counts of four batches decide before the fifth
 			require.Equal(t, runtimefilter.LocalDomainTested, probe.Test(waitContext(t), vec, mask, (i+1)*8192, nil))
 		}
+		selected := make([]uint8, 3)
+		tested := probe.TestSelected(vec, []int64{1, 2, 4}, selected)
 		vec.Free(tc.proc.Mp())
+		require.Equal(t, !needBatches, tested)
+		stats := tc.arg.OpAnalyzer.GetOpStats().ExtraStats
 		if needBatches {
+			require.Zero(t, stats["RuntimeDomainBitmapNoBatches"])
 			require.Equal(t, []uint8{0, 1, 1, 0, 1, 0, 0, 0}, mask[:8])
 			require.EqualValues(t, 8192, probe.Stats().Rows)
 		} else {
+			require.EqualValues(t, 1, stats["RuntimeDomainBitmapNoBatches"])
+			require.Equal(t, []uint8{1, 1, 1}, selected)
 			require.Zero(t, probe.Stats().Rows)
 		}
 		tc.arg.Reset(tc.proc, false, nil)
 		tc.marg.Reset(tc.proc, false, nil)
 		tc.arg.Free(tc.proc, false, nil)
 	}
+}
+
+func TestHashBuildBitmapDeclinesSpill(t *testing.T) {
+	domain, _ := runtimefilter.NewLocalDomain(types.T_int64, 1000, 1, 1, 1e9)
+	t.Cleanup(domain.Close)
+	domain.PlanBitmap()
+	build := &HashBuild{LocalDomain: domain, NeedBatches: true}
+	build.OpAnalyzer = process.NewAnalyzer(0, true, false, "hash build")
+	build.offerLocalDomainTable(&message.JoinMap{}, true)
+	require.False(t, domain.WantsProbeRows())
+	require.EqualValues(t, 1, build.OpAnalyzer.GetOpStats().ExtraStats["RuntimeDomainBitmapSpilled"])
 }

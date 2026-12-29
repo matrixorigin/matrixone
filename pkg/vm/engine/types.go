@@ -1490,6 +1490,11 @@ type ReaderMembershipFilter struct {
 	// Nil retains early-column behavior for callers without staged metadata;
 	// empty means the scan has no predicate besides the membership.
 	PredicateColumns []int
+	// SelectBoth may evaluate the whole predicate chain and membership on
+	// pinned, unfiltered early columns. On success rows is a borrowed sorted
+	// list of physical survivors and tested counts keys reaching membership.
+	// On decline the reader runs Select followed by the ordinary predicates.
+	SelectBoth func(*batch.Batch, []int) (rows []int64, tested int, ok bool)
 	// PredicatesTotal permits early rejection only for a proven total chain.
 	// Custom callbacks and unknown/fallible predicates preserve their order.
 	PredicatesTotal       bool

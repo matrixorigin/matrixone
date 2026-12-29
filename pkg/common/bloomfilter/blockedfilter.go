@@ -361,6 +361,60 @@ func (f *BlockedFilter) TestFixedVectorInto(v *vector.Vector, result []uint8) bo
 	return true
 }
 
+// TestSelectedInto tests only the requested rows of a flat integer vector.
+// Each answer is at the rank of its row in rows. On false the caller must
+// discard the result and use the ordinary full-vector path.
+func (f *BlockedFilter) TestSelectedInto(v *vector.Vector, rows []int64, result []uint8) bool {
+	if v == nil || v.IsConst() || v.IsDict() || len(rows) > len(result) {
+		return false
+	}
+	data, nulls, n, ok := blockedFilterInput(v)
+	if !ok || n == 0 && len(rows) != 0 {
+		return false
+	}
+	if len(rows) == 0 {
+		return true
+	}
+	switch v.GetType().TypeSize() {
+	case 1:
+		ok = blockedFilterSelected(f.blocks, blockedFilterKeys[int8](data, n), rows, result)
+	case 2:
+		ok = blockedFilterSelected(f.blocks, blockedFilterKeys[int16](data, n), rows, result)
+	case 4:
+		ok = blockedFilterSelected(f.blocks, blockedFilterKeys[int32](data, n), rows, result)
+	case 8:
+		ok = blockedFilterSelected(f.blocks, blockedFilterKeys[int64](data, n), rows, result)
+	default:
+		return false
+	}
+	if ok && len(nulls) != 0 {
+		for i, row := range rows {
+			if blockedFilterNull(nulls, int(row)) {
+				result[i] = 0
+			}
+		}
+	}
+	return ok
+}
+
+// Gather a small chunk on the stack for the same SIMD probes as a dense
+// vector. Sparse selections seldom leave long runs of repeated keys.
+func blockedFilterSelected[T blockedFilterInt](blocks [][8]uint32, keys []T, rows []int64, result []uint8) bool {
+	var chunk [256]T
+	for len(rows) != 0 {
+		n := min(len(rows), len(chunk))
+		for i, row := range rows[:n] {
+			if uint64(row) >= uint64(len(keys)) {
+				return false
+			}
+			chunk[i] = keys[row]
+		}
+		blockedFilterTestKeys(blocks, chunk[:n], result[:n])
+		rows, result = rows[n:], result[n:]
+	}
+	return true
+}
+
 // blockedFilterInt is a key as hashed: integers of each width, signed so
 // that they widen by sign extension.
 type blockedFilterInt interface {

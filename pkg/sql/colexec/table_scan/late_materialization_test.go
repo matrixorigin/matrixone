@@ -86,7 +86,7 @@ func lateTestCol(pos int32, typ types.Type) *pbplan.Expr {
 	return pbplan.NewColExpr(plan.MakePlan2Type(&typ), 0, pos, "")
 }
 
-func lateTestCompare(t *testing.T, name string, pos int32, value int32) *pbplan.Expr {
+func lateTestCompare(t testing.TB, name string, pos int32, value int32) *pbplan.Expr {
 	t.Helper()
 	intType := types.T_int32.ToType()
 	boolType := types.T_bool.ToType()
