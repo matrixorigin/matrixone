@@ -341,6 +341,9 @@ func TestAlterPartitionTableRename(t *testing.T) {
 		{name: "rename table", sql: "rename table %s to %s", renamed: true},
 		{name: "option before rename", sql: "alter table %s comment = 'moved', rename to %s", renamed: true, comment: "moved"},
 		{name: "option after rename", sql: "alter table %s rename to %s, comment = 'moved'", renamed: true, comment: "moved"},
+		{name: "algorithm hint", sql: "alter table %s rename to %s, algorithm = inplace", renamed: true},
+		{name: "lock hint", sql: "alter table %s rename to %s, lock = none", renamed: true},
+		{name: "option and hints", sql: "alter table %s comment = 'moved', rename to %s, algorithm = inplace, lock = none", renamed: true, comment: "moved"},
 		{name: "same name", sql: "alter table %s rename to %s"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

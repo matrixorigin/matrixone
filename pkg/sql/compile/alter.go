@@ -3209,7 +3209,18 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 					return ok
 				},
 			)
-			if len(alterPartitionStmt.Options) > 0 {
+			// ALGORITHM and LOCK only say how to run the other options. On their
+			// own there is nothing to replay, and planning them would fail.
+			if slices.ContainsFunc(
+				alterPartitionStmt.Options,
+				func(option tree.AlterTableOption) bool {
+					switch option.(type) {
+					case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
+						return false
+					}
+					return true
+				},
+			) {
 				if err := c.alterPartitionTables(
 					alterPartitionStmt,
 					metadata.Partitions,
