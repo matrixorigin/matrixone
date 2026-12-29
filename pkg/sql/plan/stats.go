@@ -372,9 +372,14 @@ func AdjustNDV(info *TableStatsInfo, tableDef *TableDef, s *pb.StatsInfo) {
 		if s.NdvMap[colName] > s.TableCnt {
 			s.NdvMap[colName] = s.TableCnt * 0.99
 		}
-		// The guesses above extrapolate per-object NDVs; an integer column
-		// cannot hold more values than its zone-map span (l_suppkey: 1..N).
-		s.NdvMap[colName] = boundNDVByExactIntegerSpan(s.NdvMap[colName], info.DataTypes[i].Oid,
+		// Overlapping objects may count the same values many times. DATE
+		// stores an int32 day number, so its zone-map span also bounds the
+		// estimated domain. Only use this representation for NDV estimation.
+		spanType := info.DataTypes[i].Oid
+		if spanType == types.T_date {
+			spanType = types.T_int32
+		}
+		s.NdvMap[colName] = boundNDVByExactIntegerSpan(s.NdvMap[colName], spanType,
 			s.MinValMap[colName], s.MaxValMap[colName], s.NullCntMap[colName] > 0)
 	}
 }
