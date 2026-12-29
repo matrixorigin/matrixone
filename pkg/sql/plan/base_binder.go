@@ -10477,6 +10477,17 @@ func bindFuncExprImplByPlanExpr(
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
+	if dateTarget, ok := dateFallbackType(name, args, argsType); ok {
+		for _, i := range controlFlowValueIndexes(name, len(args)) {
+			if argsType[i].Oid == types.T_date {
+				cast, err := appendCastBeforeExpr(ctx, args[i], makePlan2Type(&dateTarget))
+				if err != nil {
+					return nil, err
+				}
+				args[i], argsType[i] = cast, dateTarget
+			}
+		}
+	}
 	if err := normalizeNonConstantTemporalComparisonArgs(ctx, name, args, argsType); err != nil {
 		return nil, err
 	}
@@ -12916,6 +12927,42 @@ func timeWindowIntervalUsesMicrosecond(expr *Expr) bool {
 	}
 	unit, err := types.IntervalTypeOf(lit.GetSval())
 	return err == nil && unit == types.MicroSecond
+}
+
+// dateFallbackType keeps a selected non-NULL fallback from being parsed as a
+// DATE. Only conditional value arms participate, never predicates or UNION.
+func dateFallbackType(name string, args []*Expr, typs []types.Type) (types.Type, bool) {
+	switch name {
+	case "coalesce", "case", "if", "iff":
+	default:
+		return types.Type{}, false
+	}
+	var hasDate, hasBytes bool
+	width := int32(len("2006-01-02"))
+	for _, i := range controlFlowValueIndexes(name, len(args)) {
+		t := typs[i]
+		switch t.Oid {
+		case types.T_date:
+			hasDate = true
+			continue
+		case types.T_any:
+			if !args[i].GetLit().GetIsnull() {
+				return types.Type{}, false
+			}
+			continue
+		case types.T_varbinary:
+			hasBytes = true
+		default:
+			return types.Type{}, false
+		}
+		// A zero-width expression may have an unknown bound. Only an
+		// actual empty literal can safely contribute zero bytes.
+		if t.Width < 0 || t.Width > types.MaxVarBinaryLen || (t.Width == 0 && args[i].GetLit() == nil) {
+			return types.Type{}, false
+		}
+		width = max(width, t.Width)
+	}
+	return types.New(types.T_varbinary, width, 0), hasDate && hasBytes
 }
 
 func controlFlowValueIndexes(name string, argsLength int) []int {
