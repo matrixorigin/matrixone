@@ -44,7 +44,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
 | 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
 | 6.3 | The first seconds after a restart: SQL is accepted, but connections take many seconds | | planned |
-| 6.5 | The lock service forgets tables that nobody locks | | in review |
+| 6.5 | The lock service forgets tables that nobody locks | #36937 | in review |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
 
