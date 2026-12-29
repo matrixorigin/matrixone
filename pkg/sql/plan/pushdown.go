@@ -286,8 +286,7 @@ func (builder *QueryBuilder) referencesGuardedPagination(expr *plan.Expr) bool {
 }
 
 func (builder *QueryBuilder) filterPushdownBarrier(expr *plan.Expr) bool {
-	return builder.referencesGuardedPagination(expr) ||
-		ContainsVolatileFunction(expr) ||
+	return ContainsVolatileFunction(expr) ||
 		builder.containsStatementInvariantFilterDiagnostic(expr)
 }
 
@@ -1019,6 +1018,13 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 
 		for i, filter := range filters {
 			if joinSides[i]&JoinSideOuter != 0 {
+				cantPushdown = append(cantPushdown, filter)
+				continue
+			}
+			// Only the right side of the matching LEFT join lacks the
+			// null extension used by the guard. Enclosing joins can use
+			// the produced scalar as an ordinary join key.
+			if node.JoinType == plan.Node_LEFT && joinSides[i] == JoinSideRight && builder.referencesGuardedPagination(filter) {
 				cantPushdown = append(cantPushdown, filter)
 				continue
 			}

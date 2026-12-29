@@ -448,6 +448,28 @@ func TestCorrelatedZeroLimitKeepsComputedScalarBelowJoin(t *testing.T) {
 	require.Zero(t, limit)
 }
 
+func TestCorrelatedPaginationOuterJoinKey(t *testing.T) {
+	query := mustPlanSQL(t, `
+		SELECT d.id FROM (
+			SELECT n1.N_NATIONKEY AS id,
+			       (SELECT cosh(n2.N_REGIONKEY) FROM NATION n2
+			        WHERE n2.N_NATIONKEY = n1.N_NATIONKEY LIMIT 1) AS v
+			FROM NATION n1
+		) d JOIN REGION r ON d.v = r.R_REGIONKEY`).GetQuery()
+
+	for _, node := range query.Nodes {
+		if node.NodeType != plan.Node_JOIN || node.JoinType != plan.Node_INNER {
+			continue
+		}
+		for _, cond := range node.OnList {
+			if cond.GetF().GetFunc().GetObjName() == "=" && exprContainsFunc(cond, "cosh") {
+				return
+			}
+		}
+	}
+	t.Fatal("expected the guarded scalar equality on the enclosing inner join")
+}
+
 func TestCorrelatedPaginationFilterAfterMatch(t *testing.T) {
 	query := mustPlanSQL(t, `
 		SELECT n1.N_NATIONKEY FROM NATION n1
