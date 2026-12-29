@@ -974,10 +974,11 @@ func (c *tableStatArg) Run() (err error) {
 	if err != nil {
 		return moerr.NewInfoNoCtx(fmt.Sprintf("failed to get db %v", c.did))
 	}
-	table, err := db.GetTableEntryByID(uint64(c.tid))
+	table, err := c.ctx.db.Catalog.OpenTable(context.Background(), db, db.GetTenantID(), "", uint64(c.tid), types.TS{})
 	if err != nil {
 		return moerr.NewInfoNoCtx(fmt.Sprintf("failed to get table %v", c.tid))
 	}
+	defer table.Unpin()
 	c.name = table.GetFullName()
 	it := table.MakeDataVisibleObjectIt(txnbase.MockTxnReaderWithNow())
 	defer it.Release()

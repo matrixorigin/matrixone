@@ -1181,9 +1181,11 @@ type SessionLoggerGetter interface {
 }
 
 type ExecCtx struct {
-	reqCtx      context.Context
-	prepareStmt *PrepareStmt
-	runResult   *util.RunResult
+	// True only for a COM_QUERY received by the client routine.
+	clientSQLRequest bool
+	reqCtx           context.Context
+	prepareStmt      *PrepareStmt
+	runResult        *util.RunResult
 	// rootSQLOverride is the authoritative SQL for a statement planned
 	// recursively inside this request, such as the statement owned by PREPARE.
 	// A nil value falls back to the session SQL.
