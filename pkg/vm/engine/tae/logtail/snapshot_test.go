@@ -478,10 +478,14 @@ func TestAccountToTableSnapshots(t *testing.T) {
 	})
 
 	t.Run("RestoreCatalogsRetainTenantSnapshots", func(t *testing.T) {
-		const pitrTableID = uint64(5004)
+		const pitrTableID = uint64(5007)
 		const originTableID = uint64(5001)
 		const tenantTableID = uint64(5002)
 		const metadataTableID = uint64(5003)
+		const accountTableID = uint64(5004)
+		const indexTableID = uint64(5005)
+		const otherTableID = uint64(5006)
+		protected := []uint64{pitrTableID, originTableID, metadataTableID, accountTableID, indexTableID}
 		accountAt := types.BuildTS(1000, 0)
 		tableAt := types.BuildTS(2000, 0)
 		snapshots := NewSnapshotInfo()
@@ -502,9 +506,15 @@ func TestAccountToTableSnapshots(t *testing.T) {
 			pitrTableID:     catalogInfo(pitrTableID, catalog.MO_PITR),
 			originTableID:   catalogInfo(originTableID, catalog.MO_BRANCH_ORIGIN),
 			metadataTableID: catalogInfo(metadataTableID, catalog.MO_BRANCH_METADATA),
+			accountTableID:  catalogInfo(accountTableID, "mo_account"),
+			indexTableID:    catalogInfo(indexTableID, catalog.UniqueIndexTableNamePrefix+"42"),
+			otherTableID:    catalogInfo(otherTableID, "mo_account_extra"),
 			tenantTableID:   {tid: tenantTableID, dbID: 42, accountID: 7},
 		}}
 		meta.tables = map[uint32]map[uint64]*tableInfo{catalog.System_Account: {
+			accountTableID:  meta.tableIDIndex[accountTableID],
+			indexTableID:    meta.tableIDIndex[indexTableID],
+			otherTableID:    meta.tableIDIndex[otherTableID],
 			pitrTableID:     meta.tableIDIndex[pitrTableID],
 			originTableID:   meta.tableIDIndex[originTableID],
 			metadataTableID: meta.tableIDIndex[metadataTableID],
@@ -512,17 +522,19 @@ func TestAccountToTableSnapshots(t *testing.T) {
 		pitr := NewPitrInfo()
 		require.NoError(t, meta.MergeTableInfo(snapshots, pitr))
 		tableSnapshots, _ := meta.AccountToTableSnapshots(snapshots, pitr)
-		for _, id := range []uint64{originTableID, metadataTableID, pitrTableID} {
+		require.NotContains(t, meta.tableIDIndex, otherTableID)
+		for _, id := range protected {
 			require.Equal(t, []types.TS{accountAt, tableAt}, tableSnapshots[id], "table %d", id)
 		}
 		pitr.account[7] = []types.TS{accountAt}
 		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), pitr))
-		require.Contains(t, meta.tableIDIndex, originTableID)
-		require.Contains(t, meta.tableIDIndex, metadataTableID)
+		for _, id := range protected {
+			require.Contains(t, meta.tableIDIndex, id)
+		}
 		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
-		require.NotContains(t, meta.tableIDIndex, originTableID)
-		require.NotContains(t, meta.tableIDIndex, metadataTableID)
-		require.NotContains(t, meta.tableIDIndex, pitrTableID)
+		for _, id := range protected {
+			require.NotContains(t, meta.tableIDIndex, id)
+		}
 	})
 
 	t.Run("MultipleTableSnapshotsInSameDatabase", func(t *testing.T) {
@@ -939,4 +951,61 @@ func TestPitrPhysicalDependencies(t *testing.T) {
 	require.Contains(t, meta.tableIDIndex, uint64(12))
 	require.NoError(t, meta.MergeTableInfo(snapshots, NewPitrInfo()))
 	require.Empty(t, meta.tableIDIndex)
+}
+
+func TestTableSnapshotAfterPhysicalReplacement(t *testing.T) {
+	meta := NewSnapshotMeta()
+	const logical = 1000
+	// The original physical table has already been trimmed. The snapshot
+	// covers its replacement and a hidden table in the same database.
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	meta.tableIDIndex = map[uint64]*tableInfo{
+		1001: {tid: 1001, dbID: 50, owner: pitrOwnership{logicalID: logical}, createAt: ts(10), deleteAt: ts(30)},
+		1002: {tid: 1002, dbID: 50, owner: pitrOwnership{parentID: 1001}, createAt: ts(10), deleteAt: ts(30)},
+		1003: {tid: 1003, dbID: 50, owner: pitrOwnership{logicalID: logical}, createAt: ts(30), deleteAt: ts(40)},
+		1004: {tid: 1004, dbID: 51, createAt: ts(10), deleteAt: ts(30)},
+	}
+	meta.tables[0] = make(map[uint64]*tableInfo)
+	for id, table := range meta.tableIDIndex {
+		meta.tables[0][id] = table
+	}
+	snapshots, pitrs := NewSnapshotInfo(), NewPitrInfo()
+	snapshots.tables[logical] = []types.TS{ts(20), ts(10), ts(20)}
+	lookup := meta.TableSnapshots(snapshots, pitrs)
+	for _, id := range []uint64{1001, 1002} {
+		points, _ := lookup.Get(id)
+		require.Equal(t, []types.TS{ts(10), ts(20)}, points)
+	}
+	points, _ := lookup.Get(1004)
+	require.Empty(t, points)
+	require.NoError(t, meta.MergeTableInfo(snapshots, pitrs))
+	require.Contains(t, meta.tableIDIndex, uint64(1001))
+	require.Contains(t, meta.tableIDIndex, uint64(1002))
+	require.Len(t, meta.tableIDIndex, 2)
+
+	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), pitrs))
+	require.Empty(t, meta.tableIDIndex)
+}
+
+func TestReplayTableOwnerHistory(t *testing.T) {
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	snapshots := NewSnapshotInfo()
+	snapshots.tables[1000] = []types.TS{ts(80), ts(20)}
+	history := map[objectio.ObjectId]*objectInfo{
+		{1}: {createAt: ts(10), deleteAt: ts(20)},
+		{2}: {createAt: ts(20), deleteAt: ts(30)},
+		{3}: {createAt: ts(30), deleteAt: ts(80)},
+		{4}: {createAt: ts(80), deleteAt: ts(90)},
+		{5}: {createAt: ts(90), deleteAt: ts(110)},
+		{6}: {createAt: ts(110)},
+	}
+	trimOwnerHistory(history, ts(100), snapshots)
+	// The PITR window, the two discrete points and the live object.
+	require.Len(t, history, 4)
+	for _, i := range []byte{2, 4, 5, 6} {
+		require.Contains(t, history, objectio.ObjectId{i})
+	}
+	trimOwnerHistory(history, types.TS{}, snapshots)
+	require.NotContains(t, history, objectio.ObjectId{5})
+	require.Len(t, history, 3)
 }
