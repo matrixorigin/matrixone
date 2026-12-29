@@ -167,6 +167,24 @@ func TestCheckpointOfChangedTables(t *testing.T) {
 	gone := model.NewTree()
 	gone.AddTable(1<<40, 1<<40)
 	require.Empty(t, rows(times[0], times[len(times)-1], gone))
+
+	// The catalog GC removes dropped objects before the version interval ends.
+	// The merged checkpoint must not keep them: disk GC would keep their files.
+	end := times[len(times)-1].Next()
+	interval := time.Duration(end.Physical())
+	var sizes []int
+	for _, ts := range times {
+		tae.Catalog.GCByTS(ctx, ts)
+		data, err := logtail.GlobalCheckpointDataFactory(end, interval, tae.Opts.Fs)(tae.Catalog)
+		require.NoError(t, err)
+		_, want := read(data)
+		data, err = logtail.MergeCheckpoints(ctx, end, interval, chain, tae.Catalog, tae.Opts.Fs)
+		require.NoError(t, err)
+		_, got := read(data)
+		require.Equal(t, want, got)
+		sizes = append(sizes, len(got))
+	}
+	require.Less(t, sizes[len(sizes)-1], sizes[0])
 }
 
 func BenchmarkIncrementalCheckpointOfOneTable(b *testing.B) {
