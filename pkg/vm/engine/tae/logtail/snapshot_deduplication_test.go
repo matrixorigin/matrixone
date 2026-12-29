@@ -17,8 +17,6 @@ package logtail
 import (
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/objectio"
-
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -247,7 +245,7 @@ func TestMergeTableInfoDeduplication(t *testing.T) {
 		sm := &SnapshotMeta{
 			tables:       make(map[uint32]map[uint64]*tableInfo),
 			tableIDIndex: make(map[uint64]*tableInfo),
-			objects:      make(map[uint64]map[objectio.Segmentid]*objectInfo),
+			objects:      make(map[uint64]objectIndex),
 		}
 
 		// Setup test tables
@@ -335,7 +333,7 @@ func TestAccountToTableSnapshotsAndMergeTableInfoConsistency(t *testing.T) {
 		sm := &SnapshotMeta{
 			tables:       make(map[uint32]map[uint64]*tableInfo),
 			tableIDIndex: make(map[uint64]*tableInfo),
-			objects:      make(map[uint64]map[objectio.Segmentid]*objectInfo),
+			objects:      make(map[uint64]objectIndex),
 		}
 
 		// Setup test tables
@@ -400,7 +398,7 @@ func TestAccountToTableSnapshotsAndMergeTableInfoConsistency(t *testing.T) {
 		sm := &SnapshotMeta{
 			tables:       make(map[uint32]map[uint64]*tableInfo),
 			tableIDIndex: make(map[uint64]*tableInfo),
-			objects:      make(map[uint64]map[objectio.Segmentid]*objectInfo),
+			objects:      make(map[uint64]objectIndex),
 		}
 
 		// Setup test tables

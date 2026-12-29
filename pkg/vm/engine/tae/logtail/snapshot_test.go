@@ -18,14 +18,17 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -52,7 +55,8 @@ func (r *scriptedCKPDataReader) Read(context.Context, *batch.Batch, *mpool.MPool
 func (*scriptedCKPDataReader) Reset(context.Context) {}
 
 func TestSnapshotMetaPropagatesCheckpointReaderErrors(t *testing.T) {
-	for _, failAt := range []int{0, 1, 2, 3} {
+	// One catalog pass followed by special-table data and tombstones.
+	for _, failAt := range []int{0, 1, 2} {
 		t.Run("fail-at-"+strconv.Itoa(failAt), func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			defer mpool.DeleteMPool(mp)
@@ -61,7 +65,7 @@ func TestSnapshotMetaPropagatesCheckpointReaderErrors(t *testing.T) {
 				ckpDataReader: &scriptedCKPDataReader{failAt: failAt},
 			}
 			meta := NewSnapshotMeta()
-			if failAt >= 2 {
+			if failAt >= 1 {
 				meta.snapshotTableIDs[1] = struct{}{}
 			}
 			err := meta.Update(
@@ -83,10 +87,10 @@ type snapshotUpdateRetryReader struct {
 
 func (r *snapshotUpdateRetryReader) Read(_ context.Context, bat *batch.Batch, mp *mpool.MPool) (bool, error) {
 	switch r.reads {
-	case 0, 1:
+	case 0:
 		r.reads++
 		return true, nil
-	case 2:
+	case 1:
 		r.reads++
 		stats := objectio.NewObjectStats()
 		if err := objectio.SetObjectStatsObjectName(stats, objectio.MockObjectName()); err != nil {
@@ -137,16 +141,16 @@ func TestSnapshotMetaUpdateRollsBackPartialRetryState(t *testing.T) {
 	stats := objectio.NewObjectStats()
 	require.NoError(t, objectio.SetObjectStatsObjectName(stats, objectio.MockObjectName()))
 	object := &objectInfo{stats: *stats, createAt: types.BuildTS(1, 0)}
-	meta.objects[1] = map[objectio.Segmentid]*objectInfo{stats.ObjectName().SegmentId(): object}
-	meta.tombstones[1] = map[objectio.Segmentid]*objectInfo{stats.ObjectName().SegmentId(): object}
+	meta.objects[1] = objectIndex{*stats.ObjectName().ObjectId(): object}
+	meta.tombstones[1] = objectIndex{*stats.ObjectName().ObjectId(): object}
 	meta.pitr.tid = 2
-	meta.pitr.objects[stats.ObjectName().SegmentId()] = object
+	meta.pitr.objects[*stats.ObjectName().ObjectId()] = object
 	meta.iscp.tid = 3
-	meta.iscp.tombstones[stats.ObjectName().SegmentId()] = object
+	meta.iscp.tombstones[*stats.ObjectName().ObjectId()] = object
 	table := &tableInfo{accountID: 1, dbID: 1, tid: 1, pk: "existing"}
 	meta.tables[1] = map[uint64]*tableInfo{1: table}
 	meta.tableIDIndex[1] = table
-	meta.tablePKIndex[table.pk] = []*tableInfo{table}
+	meta.liveNames[table.pk] = table.tid
 
 	err := meta.Update(
 		context.Background(),
@@ -159,10 +163,10 @@ func TestSnapshotMetaUpdateRollsBackPartialRetryState(t *testing.T) {
 	require.ErrorContains(t, err, "checkpoint reader failure after snapshot update")
 	require.Len(t, meta.objects, 1)
 	require.Len(t, meta.tombstones, 1)
-	require.Len(t, meta.tablePKIndex[table.pk], 1)
+	require.Equal(t, table.tid, meta.liveNames[table.pk])
 	require.Equal(t, table, meta.tables[1][1])
 	require.Equal(t, table, meta.tableIDIndex[1])
-	require.Equal(t, table, meta.tablePKIndex[table.pk][0])
+	require.Equal(t, table, meta.lookupTable(meta.owner(table.pk)))
 }
 
 func TestSnapshotMetaCloneRestore(t *testing.T) {
@@ -170,8 +174,8 @@ func TestSnapshotMetaCloneRestore(t *testing.T) {
 	info := &tableInfo{accountID: 1, dbID: 2, tid: 1, pk: "pk"}
 	meta.tables[1] = map[uint64]*tableInfo{1: info}
 	meta.tableIDIndex[1] = info
-	meta.tablePKIndex["pk"] = []*tableInfo{info}
-	meta.objects[1] = map[objectio.Segmentid]*objectInfo{{}: {createAt: types.BuildTS(10, 0)}}
+	meta.liveNames["pk"] = info.tid
+	meta.objects[1] = objectIndex{{}: {createAt: types.BuildTS(10, 0)}}
 	meta.snapshotTableIDs[1] = struct{}{}
 	meta.aobjDelTsMap[types.BuildTS(1, 0)] = struct{}{}
 	meta.pitr.tid = 2
@@ -180,26 +184,26 @@ func TestSnapshotMetaCloneRestore(t *testing.T) {
 	delete(meta.snapshotTableIDs, 1)
 	delete(meta.aobjDelTsMap, types.BuildTS(1, 0))
 	meta.pitr.tid = 3
-	meta.tablePKIndex["pk"] = append(meta.tablePKIndex["pk"], info)
+	meta.liveNames["pk"] = 2
 	meta.tableIDIndex[1].deleteAt = types.BuildTS(20, 0)
-	meta.objects[1][objectio.Segmentid{}].deleteAt = types.BuildTS(20, 0)
+	meta.objects[1][objectio.ObjectId{}].deleteAt = types.BuildTS(20, 0)
 	meta.RestoreFrom(snapshot)
 
 	require.Contains(t, meta.snapshotTableIDs, uint64(1))
 	require.Contains(t, meta.aobjDelTsMap, types.BuildTS(1, 0))
 	require.Equal(t, uint64(2), meta.pitr.tid)
-	require.Len(t, meta.tablePKIndex["pk"], 1)
+	require.Equal(t, uint64(1), meta.liveNames["pk"])
 	require.Empty(t, meta.tableIDIndex[1].deleteAt)
-	require.Empty(t, meta.objects[1][objectio.Segmentid{}].deleteAt)
+	require.Empty(t, meta.objects[1][objectio.ObjectId{}].deleteAt)
 	require.Same(t, meta.tables[1][1], meta.tableIDIndex[1])
-	require.Same(t, meta.tableIDIndex[1], meta.tablePKIndex["pk"][0])
+	require.Same(t, meta.tableIDIndex[1], meta.lookupTable(meta.owner("pk")))
 
 	meta.tableIDIndex[1].deleteAt = types.BuildTS(30, 0)
-	meta.objects[1][objectio.Segmentid{}].deleteAt = types.BuildTS(30, 0)
+	meta.objects[1][objectio.ObjectId{}].deleteAt = types.BuildTS(30, 0)
 	require.Equal(t, types.BuildTS(30, 0), meta.tables[1][1].deleteAt)
 	require.Empty(t, snapshot.tableIDIndex[1].deleteAt, "Clone must remain independent")
-	require.Empty(t, snapshot.objects[1][objectio.Segmentid{}].deleteAt)
-	require.Len(t, snapshot.tablePKIndex["pk"], 1)
+	require.Empty(t, snapshot.objects[1][objectio.ObjectId{}].deleteAt)
+	require.Equal(t, uint64(1), snapshot.liveNames["pk"])
 }
 
 // TestSnapshotInfo tests the basic functionality of SnapshotInfo
@@ -295,8 +299,8 @@ func TestSnapshotMetaGetSnapshotSkipsPersistedAborts(t *testing.T) {
 
 	sm := NewSnapshotMeta()
 	const tableID = uint64(1)
-	sm.objects[tableID] = map[objectio.Segmentid]*objectInfo{
-		stats.ObjectName().SegmentId(): {stats: stats},
+	sm.objects[tableID] = objectIndex{
+		*stats.ObjectName().ObjectId(): {stats: stats},
 	}
 	snapshots, err := sm.GetSnapshot(ctx, "test", fs, mp)
 	require.NoError(t, err)
@@ -626,7 +630,7 @@ func TestMergeTableInfo(t *testing.T) {
 	sm := &SnapshotMeta{
 		tables:       make(map[uint32]map[uint64]*tableInfo),
 		tableIDIndex: make(map[uint64]*tableInfo),
-		objects:      make(map[uint64]map[objectio.Segmentid]*objectInfo),
+		objects:      make(map[uint64]objectIndex),
 	}
 
 	// Setup test tables
@@ -784,6 +788,52 @@ func TestPitrCompatibility(t *testing.T) {
 	})
 }
 
+type policyReadCounter struct {
+	fileservice.FileService
+	name  string
+	reads int
+}
+
+func (fs *policyReadCounter) Read(ctx context.Context, v *fileservice.IOVector) error {
+	if v.FilePath == fs.name {
+		fs.reads++
+	}
+	return fs.FileService.Read(ctx, v)
+}
+
+type historyCheckpoint struct {
+	loc        objectio.Location
+	start, end types.TS
+}
+
+func (c historyCheckpoint) GetStart() types.TS             { return c.start }
+func (c historyCheckpoint) GetEnd() types.TS               { return c.end }
+func (c historyCheckpoint) IsCompact() bool                { return false }
+func (c historyCheckpoint) GetLocation() objectio.Location { return c.loc }
+func (c historyCheckpoint) GetVersion() uint32             { return CheckpointCurrentVersion }
+
+func writeHistoryCheckpoint(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, tid uint64, objects objectIndex) (historyCheckpoint, []string) {
+	t.Helper()
+	b := ckputil.NewObjectListBatch(mp)
+	defer b.Clean(mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	for id, obj := range objects {
+		packer.Reset()
+		ckputil.EncodeCluser(packer, tid, ckputil.ObjectType_Data, &id, false)
+		for i, v := range []any{uint32(0), uint64(catalog.MO_CATALOG_ID), tid, ckputil.ObjectType_Data, obj.stats[:], obj.createAt, obj.deleteAt, packer.Bytes()} {
+			require.NoError(t, vector.AppendAny(b.Vecs[i], v, false, mp))
+		}
+	}
+	b.SetRowCount(len(objects))
+	sinker := ckputil.NewDataSinker(mp, fs)
+	defer sinker.Close()
+	require.NoError(t, sinker.Write(t.Context(), b))
+	loc, files, err := NewCheckpointDataWithSinker(sinker, mp).Sync(t.Context(), fs)
+	require.NoError(t, err)
+	return historyCheckpoint{loc: loc}, append(files, loc.Name().String())
+}
+
 func TestPitrHistorySurvivesCompactionAndReplay(t *testing.T) {
 	ctx := context.Background()
 	fs := testutil.NewSharedFS()
@@ -796,6 +846,7 @@ func TestPitrHistorySurvivesCompactionAndReplay(t *testing.T) {
 	meta.pitr.tid = 500
 	// Omit names entirely. Only the visible UUID and its current
 	// (shortened) range can grant retention, including after a restart.
+	segment := objectio.NewSegmentid()
 	write := func(policy byte, level string, id uint64, deleted types.TS, aborted bool) {
 		t.Helper()
 		seq := []uint16{ColPitrId, ColPitrCreateTime, ColPitrLevel, ColPitrObjId, ColPitrLength, ColPitrUnit, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}
@@ -817,14 +868,14 @@ func TestPitrHistorySurvivesCompactionAndReplay(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(input.Vecs[6], types.BuildTS(2, 0), false, mp))
 		require.NoError(t, vector.AppendFixed(input.Vecs[7], aborted, false, mp))
 		input.SetRowCount(1)
-		writer := ioutil.ConstructWriter(0, seq, -1, false, false, fs)
+		writer := ioutil.ConstructWriterWithSegmentID(segment, uint16(len(meta.pitr.objects)), 0, seq, -1, false, false, fs, nil)
 		writer.SetAppendable()
 		_, err := writer.WriteBatch(input)
 		require.NoError(t, err)
 		_, _, err = writer.Sync(ctx)
 		require.NoError(t, err)
 		stats := writer.GetObjectStats(objectio.WithAppendable())
-		meta.pitr.objects[stats.ObjectName().SegmentId()] = &objectInfo{stats: stats, createAt: types.BuildTS(1, 0), deleteAt: deleted}
+		meta.pitr.objects[*stats.ObjectName().ObjectId()] = &objectInfo{stats: stats, createAt: types.BuildTS(1, 0), deleteAt: deleted}
 	}
 	write(1, PitrLevelTable, 11, retired, false)
 	write(1, PitrLevelTable, 12, retired, false)
@@ -836,6 +887,251 @@ func TestPitrHistorySurvivesCompactionAndReplay(t *testing.T) {
 	write(1, PitrLevelTable, 15, cutoff, false)
 	_, err := meta.SaveMeta("pitr-history", fs)
 	require.NoError(t, err)
+	meta.indexTable(&tableInfo{tid: 500, pk: "mo_pitr"})
+	_, err = meta.SaveTableInfo("pitr.acct", fs)
+	require.NoError(t, err)
+	// Restore onto an isolated file service with only the selected dependencies.
+	dst, err := fileservice.NewMemoryFS("pitr-restore", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer dst.Close(ctx)
+	copyFile := func(name string) {
+		t.Helper()
+		v := fileservice.IOVector{FilePath: name, Entries: []fileservice.IOEntry{{Size: -1}}}
+		require.NoError(t, fs.Read(ctx, &v))
+		defer v.Release()
+		data := v.Entries[0].Data
+		require.NoError(t, dst.Write(ctx, fileservice.IOVector{FilePath: name, Entries: []fileservice.IOEntry{{Data: data, Size: int64(len(data))}}}))
+	}
+	copyFile("pitr-history")
+	copyFile("pitr.acct")
+	locations, committed, err := LoadGCBackupLocations(ctx, "pitr-history", "pitr.acct", fs, dst, now, GCBackupHistory{})
+	require.NoError(t, err)
+	require.True(t, committed)
+
+	for _, loc := range locations {
+		copyFile(loc.Name().String())
+	}
+	restored, err := LoadScanMeta(ctx, "pitr-history", "pitr.acct", dst)
+	require.NoError(t, err)
+	policies, err := restored.GetPITR(ctx, "", now, dst, mp)
+	require.NoError(t, err)
+	require.Equal(t, map[uint64][]types.TS{11: {cutoff}, 12: {cutoff}, 13: {cutoff}}, policies.tables)
+	require.Equal(t, map[uint64][]types.TS{21: {cutoff}, 22: {cutoff}}, policies.database)
+	require.Len(t, locations, 7)
+	writeCatalog := func(t *testing.T, appendable bool, table catalog.Table, drop types.TS) (historyCheckpoint, objectio.ObjectStats) {
+		t.Helper()
+		packer := types.NewPacker()
+		defer packer.Close()
+		row, err := catalog.GenCreateTableTuple(table, mp, packer)
+		require.NoError(t, err)
+		defer row.Clean(mp)
+		seq := make([]uint16, len(row.Vecs), len(row.Vecs)+2)
+		for i := range seq {
+			seq[i] = uint16(i)
+		}
+		if appendable {
+			commit := vector.NewVec(objectio.TSType, mp)
+			abort := vector.NewVec(types.T_bool.ToType(), mp)
+			row.Vecs = append(row.Vecs, commit, abort)
+			require.NoError(t, vector.AppendFixed(commit, types.BuildTS(2, 0), false, mp))
+			require.NoError(t, vector.AppendFixed(abort, false, false, mp))
+			seq = append(seq, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT)
+		}
+		w := ioutil.ConstructWriter(0, seq, -1, false, false, fs)
+		if appendable {
+			w.SetAppendable()
+		}
+		_, err = w.WriteBatch(row)
+		require.NoError(t, err)
+		_, _, err = w.Sync(ctx)
+		require.NoError(t, err)
+		stats := w.GetObjectStats()
+		if appendable {
+			stats = w.GetObjectStats(objectio.WithAppendable())
+		}
+		c, files := writeHistoryCheckpoint(t, fs, mp, catalog.MO_TABLES_ID, objectIndex{*stats.ObjectName().ObjectId(): {stats: stats, createAt: types.BuildTS(1, 0), deleteAt: drop}})
+		for _, f := range files {
+			copyFile(f)
+		}
+		return c, stats
+	}
+	child := catalog.Table{TableId: 90, DatabaseId: 50, DatabaseName: "db", TableName: "child"}
+	t.Run("adding a policy does not reread earlier files", func(t *testing.T) {
+		empty := NewSnapshotMeta()
+		_, err := empty.SaveMeta("no-policies.snap", fs)
+		require.NoError(t, err)
+		var replay GCBackupHistory
+		var firstReads int
+		for _, num := range []uint16{2, 4} {
+			id := *objectio.BuildObjectName(segment, num).ObjectId()
+			entry, _ := writeHistoryCheckpoint(t, fs, mp, 500, objectIndex{id: meta.pitr.objects[id]})
+			replay.Policies = append(replay.Policies, entry)
+			counter := &policyReadCounter{FileService: fs, name: objectio.BuildObjectName(segment, 2).String()}
+			refs, ok, err := LoadGCBackupLocations(ctx, "no-policies.snap", "pitr.acct", counter, fs, now, replay)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Len(t, refs, len(replay.Policies))
+			if len(replay.Policies) == 1 {
+				require.Positive(t, counter.reads)
+				firstReads = counter.reads
+			} else {
+				require.Equal(t, firstReads, counter.reads)
+			}
+		}
+	})
+	t.Run("policy table created after saved scan", func(t *testing.T) {
+		empty := NewSnapshotMeta()
+		_, err := empty.SaveMeta("before-ddl.snap", fs)
+		require.NoError(t, err)
+		_, err = empty.SaveTableInfo("before-ddl.acct", fs)
+		require.NoError(t, err)
+		copyFile("before-ddl.snap")
+		copyFile("before-ddl.acct")
+		ddl, stats := writeCatalog(t, true, catalog.Table{TableId: 500, DatabaseId: catalog.MO_CATALOG_ID, DatabaseName: catalog.MO_CATALOG, TableName: catalog.MO_PITR}, types.TS{})
+		ddl.end = types.BuildTS(10, 0)
+		policy, files := writeHistoryCheckpoint(t, fs, mp, 500, meta.pitr.objects)
+		policy.start, policy.end = ddl.end.Next(), types.BuildTS(now.UnixNano(), 0)
+		for _, f := range files {
+			copyFile(f)
+		}
+		entries := []GCBackupCheckpoint{ddl, policy}
+		refs, ok, err := LoadGCBackupLocations(ctx, "before-ddl.snap", "before-ddl.acct", fs, dst, now, GCBackupHistory{Policies: entries})
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.ElementsMatch(t, locations, refs)
+		copyFile(stats.ObjectName().String())
+		scan, err := LoadScanMeta(ctx, "before-ddl.snap", "before-ddl.acct", dst)
+		require.NoError(t, err)
+		for _, entry := range entries {
+			reader, err := GetCheckpointReader(ctx, "", dst, entry.GetLocation(), entry.GetVersion())
+			require.NoError(t, err)
+			require.NoError(t, scan.Update(ctx, dst, reader, entry.GetStart(), entry.GetEnd(), t.Name()))
+		}
+		got, err := scan.GetPITR(ctx, "", now, dst, mp)
+		require.NoError(t, err)
+		require.Equal(t, policies.tables, got.tables)
+		require.Equal(t, policies.database, got.database)
+	})
+	t.Run("caught up ownership", func(t *testing.T) {
+		c, stats := writeCatalog(t, true, child, retired)
+		replay := GCBackupHistory{Parents: []GCBackupCheckpoint{c}}
+		refs, ok, err := LoadGCBackupLocations(ctx, "pitr-history", "pitr.acct", fs, dst, now, replay)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Contains(t, refs, stats.ObjectLocation())
+		recoverParents := func() error {
+			reader := NewCKPReaderWithTableID_V2(c.GetVersion(), c.loc, catalog.MO_TABLES_ID, mp, dst)
+			return restored.ReplayPitrParents(ctx, dst, mp, policies.MinTS(), []*CKPReader{reader})
+		}
+		require.ErrorContains(t, recoverParents(), stats.ObjectName().String())
+		copyFile(stats.ObjectName().String())
+		require.NoError(t, recoverParents())
+		expired, _, err := LoadGCBackupLocations(ctx, "pitr-history", "pitr.acct", fs, dst, now.Add(time.Hour), replay)
+		require.NoError(t, err)
+		require.NotContains(t, expired, stats.ObjectLocation())
+	})
+	t.Run("policy after scan", func(t *testing.T) {
+		empty := NewSnapshotMeta()
+		_, err := empty.SaveMeta("before-policy", fs)
+		require.NoError(t, err)
+		copyFile("before-policy")
+		c, files := writeHistoryCheckpoint(t, fs, mp, 500, meta.pitr.objects)
+		for _, f := range files {
+			copyFile(f)
+		}
+		parent, stats := writeCatalog(t, false, child, retired)
+		replay := GCBackupHistory{Parents: []GCBackupCheckpoint{parent}, Policies: []GCBackupCheckpoint{c}}
+		refs, ok, err := LoadGCBackupLocations(ctx, "before-policy", "pitr.acct", fs, dst, now, replay)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.ElementsMatch(t, append(locations, stats.ObjectLocation()), refs)
+		// A repeated checkpoint can overlap the saved scan. Each file
+		// belongs in the manifest once even when both restarts need it.
+		overlap, ok, err := LoadGCBackupLocations(ctx, "pitr-history", "pitr.acct", fs, dst, now, replay)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.ElementsMatch(t, refs, overlap)
+		// Retire every visible policy in the next checkpoint. Both endpoints
+		// are empty, but a bounded scan can publish and reopen the first one.
+		removed := make(objectIndex)
+		for id, obj := range meta.pitr.objects {
+			if obj.deleteAt.IsEmpty() {
+				retiredObj := *obj
+				retiredObj.deleteAt = types.BuildTS(now.UnixNano()+1, 0)
+				removed[id] = &retiredObj
+			}
+		}
+		// This file first appears already retired in the last checkpoint.
+		// The earlier policy must not pull it into the backup retroactively.
+		late := objectio.NewObjectid()
+		removed[late] = &objectInfo{
+			stats:    *objectio.NewObjectStatsWithObjectID(&late, true, false, false),
+			createAt: types.BuildTS(now.UnixNano(), 1),
+			deleteAt: types.BuildTS(now.UnixNano()+1, 0),
+		}
+		drop, dropFiles := writeHistoryCheckpoint(t, fs, mp, 500, removed)
+		for _, f := range dropFiles {
+			copyFile(f)
+		}
+		replay.Policies = append(replay.Policies, drop)
+		partial, ok, err := LoadGCBackupLocations(ctx, "before-policy", "pitr.acct", fs, dst, now, replay)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.ElementsMatch(t, refs, partial)
+		recoverPolicies := func() error {
+			scan, err := LoadScanMeta(ctx, "before-policy", "pitr.acct", dst)
+			require.NoError(t, err)
+			reader, err := GetCheckpointReader(ctx, "", dst, c.loc, c.GetVersion())
+			require.NoError(t, err)
+			require.NoError(t, scan.Update(ctx, dst, reader, types.TS{}, types.BuildTS(now.UnixNano(), 0), t.Name()))
+			got, err := scan.GetPITR(ctx, "", now, dst, mp)
+			if err == nil {
+				require.Equal(t, policies.tables, got.tables)
+				require.Equal(t, policies.database, got.database)
+				_, err = scan.SaveMeta("caught-up", dst)
+				require.NoError(t, err)
+				_, err = scan.SaveTableInfo("caught-up.acct", dst)
+				require.NoError(t, err)
+			}
+			return err
+		}
+		missing := objectio.BuildObjectName(segment, 0).String()
+		require.NoError(t, dst.Delete(ctx, missing))
+		require.ErrorContains(t, recoverPolicies(), missing)
+		copyFile(missing)
+		require.NoError(t, recoverPolicies())
+		// Restart after the first increment, before consuming the retirement.
+		restart := func() error {
+			caughtUp, err := LoadScanMeta(ctx, "caught-up", "caught-up.acct", dst)
+			require.NoError(t, err)
+			active, err := caughtUp.GetPITR(ctx, "", now, dst, mp)
+			require.NoError(t, err)
+			require.Equal(t, cutoff, active.MinTS())
+			reader := NewCKPReaderWithTableID_V2(parent.GetVersion(), parent.loc, catalog.MO_TABLES_ID, mp, dst)
+			return caughtUp.ReplayPitrParents(ctx, dst, mp, active.MinTS(), []*CKPReader{reader})
+		}
+		require.ErrorContains(t, restart(), stats.ObjectName().String())
+		copyFile(stats.ObjectName().String())
+		require.NoError(t, restart())
+		final, err := LoadScanMeta(ctx, "caught-up", "caught-up.acct", dst)
+		require.NoError(t, err)
+		dropReader, err := GetCheckpointReader(ctx, "", dst, drop.loc, drop.GetVersion())
+		require.NoError(t, err)
+		require.NoError(t, final.Update(ctx, dst, dropReader, types.BuildTS(now.UnixNano(), 0), types.BuildTS(now.UnixNano()+1, 0), t.Name()))
+		inactive, err := final.GetPITR(ctx, "", now, dst, mp)
+		require.NoError(t, err)
+		require.Empty(t, inactive.tables)
+		require.Empty(t, inactive.database)
+		require.Equal(t, types.TS{}, inactive.MinTS())
+		expired, _, err := LoadGCBackupLocations(ctx, "before-policy", "pitr.acct", fs, dst, now.Add(time.Hour), replay)
+		require.NoError(t, err)
+		require.Len(t, expired, 2)
+		require.NotContains(t, expired, stats.ObjectLocation())
+	})
+	expired, committed, err := LoadGCBackupLocations(ctx, "pitr-history", "pitr.acct", fs, dst, now.Add(time.Hour), GCBackupHistory{})
+	require.NoError(t, err)
+	require.True(t, committed)
+	require.Len(t, expired, 2, "only the live successors remain after expiry")
 	replay := NewSnapshotMeta()
 	replay.pitr.tid = meta.pitr.tid
 	require.NoError(t, replay.ReadMeta(ctx, "pitr-history", fs))
@@ -914,4 +1210,619 @@ func TestPitrPhysicalDependencies(t *testing.T) {
 	require.Contains(t, meta.tableIDIndex, uint64(12))
 	require.NoError(t, meta.MergeTableInfo(snapshots, NewPitrInfo()))
 	require.Empty(t, meta.tableIDIndex)
+}
+
+// A checkpoint records object creation and retirement, not each append.
+type catalogCheckpointReader struct {
+	t               *testing.T
+	data, tombstone objectio.ObjectStats
+	drop            types.TS
+	done            bool
+}
+
+func (r *catalogCheckpointReader) Reset(context.Context) { r.done = false }
+
+func (r *catalogCheckpointReader) Read(_ context.Context, b *batch.Batch, mp *mpool.MPool) (bool, error) {
+	if r.done {
+		return true, nil
+	}
+	r.done = true
+	for i, stats := range []objectio.ObjectStats{r.data, r.tombstone} {
+		kind := ckputil.ObjectType_Data
+		if i == 1 {
+			kind = ckputil.ObjectType_Tombstone
+		}
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_Accout_Idx], uint32(0), false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_DB_Idx], uint64(catalog.MO_CATALOG_ID), false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_Table_Idx], uint64(catalog.MO_TABLES_ID), false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_ObjectType_Idx], kind, false, mp))
+		require.NoError(r.t, vector.AppendBytes(b.Vecs[ckputil.TableObjectsAttr_ID_Idx], stats[:], false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_CreateTS_Idx], types.BuildTS(1, 0), false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx], r.drop, false, mp))
+		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_PhysicalAddr_Idx], types.Rowid{}, false, mp))
+	}
+	b.SetRowCount(2)
+	return false, nil
+}
+
+func TestSnapshotMetaSaveAppendError(t *testing.T) {
+	ctx := context.Background()
+	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
+	const capacity = 1 << 20
+	mp, err := mpool.NewMPool(t.Name(), capacity, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(mp)
+
+	sm := NewSnapshotMeta()
+	sm.pendingCatalog.objects[objectio.NewObjectid()] = &objectInfo{}
+	for i := 0; i < 512; i++ {
+		sm.pendingCatalog.tombstones[objectio.NewObjectid()] = &objectInfo{}
+	}
+	sm.indexTable(&tableInfo{tid: 1, pk: strings.Repeat("x", 64<<10)})
+
+	// Leave room for the first columns, but not the last catalog block
+	// or the table's primary key. Neither failure may publish a file.
+	for _, tc := range []struct {
+		name string
+		save func(string, fileservice.FileService, *mpool.MPool) (uint32, error)
+	}{
+		{"snapshot", sm.saveMeta},
+		{"tables", sm.saveTableInfo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			held, err := mp.Alloc(capacity-(32<<10), true)
+			require.NoError(t, err)
+			size, err := tc.save(tc.name, fs, mp)
+			mp.Free(held)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity), "%v", err)
+			require.Zero(t, size)
+			require.Zero(t, mp.CurrNB())
+			_, err = fs.StatFile(ctx, tc.name)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+
+			size, err = tc.save(tc.name, fs, mp)
+			require.NoError(t, err)
+			require.Positive(t, size)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func TestLegacySnapshotDoesNotCertifyCatalog(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("legacy-snapshot", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	data := batch.NewBatchWithDeletesTypes(objectInfoSchemaTypes, mp)
+	defer data.Close()
+	delta := batch.NewBatchWithDeletesTypes(objectInfoSchemaTypes, mp)
+	defer delta.Close()
+	_, err = writeSnapshotBatches("legacy.snap", fs, 0, data, delta)
+	require.NoError(t, err)
+	_, err = NewSnapshotMeta().SaveTableInfo("legacy.acct", fs)
+	require.NoError(t, err)
+	require.NoError(t, NewSnapshotMeta().ReadMeta(ctx, "legacy.snap", fs))
+	recovered, err := LoadScanMeta(ctx, "legacy.snap", "legacy.acct", fs)
+	require.NoError(t, err)
+	require.Nil(t, recovered)
+	// The first implementation persisted pending state in four unversioned blocks.
+	_, err = writeSnapshotBatches("prior.snap", fs, 0, data, delta, data, delta)
+	require.NoError(t, err)
+	recovered, err = LoadScanMeta(ctx, "prior.snap", "legacy.acct", fs)
+	require.NoError(t, err)
+	require.NotNil(t, recovered)
+
+	_, err = writeSnapshotBatches("future.snap", fs, catalogSnapshotVersion+1, data)
+	require.NoError(t, err)
+	_, err = LoadScanMeta(ctx, "future.snap", "legacy.acct", fs)
+	require.ErrorContains(t, err, "unsupported snapshot metadata version")
+}
+
+func TestScanMetaCompactLayout(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("compact-snapshot", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	sm := NewSnapshotMeta()
+	roundTrip := func(name string, snapBlocks, accountBlocks int) *SnapshotMeta {
+		t.Helper()
+		snap, acct := name+".snap", name+".acct"
+		_, err := sm.SaveMeta(snap, fs)
+		require.NoError(t, err)
+		_, err = sm.SaveTableInfo(acct, fs)
+		require.NoError(t, err)
+		for path, count := range map[string]int{snap: snapBlocks, acct: accountBlocks} {
+			reader, err := ioutil.NewFileReaderNoCache(fs, path)
+			require.NoError(t, err)
+			blocks, err := reader.LoadAllBlocks(ctx, mp)
+			require.NoError(t, err)
+			require.Len(t, blocks, count, path)
+		}
+		loaded, err := LoadScanMeta(ctx, snap, acct, fs)
+		require.NoError(t, err)
+		require.NotNil(t, loaded)
+		return loaded
+	}
+	empty := roundTrip("empty", 1, 1)
+	require.Empty(t, empty.GetAllTableIDs())
+	_, err = LoadScanMeta(ctx, "empty.snap", "missing.acct", fs)
+	require.Error(t, err)
+
+	// Interior empty blocks must not shift the delete index or special tables.
+	ts := types.BuildTS(42, 0)
+	sm.aobjDelTsMap[ts] = struct{}{}
+	require.Contains(t, roundTrip("deletes", 1, 3).aobjDelTsMap, ts)
+	sm.iscp.tid = 1001
+	sm.indexTable(&tableInfo{tid: 1001, pk: "iscp"})
+	id := objectio.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+	sm.iscp.tombstones[id] = &objectInfo{stats: *stats, createAt: ts}
+	restored := roundTrip("iscp", 2, 5)
+	require.Equal(t, sm.iscp.tid, restored.iscp.tid)
+	require.Contains(t, restored.iscp.tombstones, id)
+	require.Empty(t, restored.pitr.tombstones)
+
+	segment := objectio.NewSegmentid()
+	want := make([]objectio.Location, 1, 3)
+	want[0] = stats.ObjectLocation()
+	for num := range uint16(2) {
+		id := *objectio.BuildObjectName(segment, num).ObjectId()
+		pendingStats := objectio.NewObjectStatsWithObjectID(&id, true, false, false)
+		sm.pendingCatalog.objects[id] = &objectInfo{stats: *pendingStats, createAt: ts}
+		want = append(want, pendingStats.ObjectLocation())
+	}
+	pending := roundTrip("pending", 4, 5)
+	require.Equal(t, sm.pendingCatalog.objects, pending.pendingCatalog.objects)
+	locations, committed, err := LoadGCBackupLocations(ctx, "pending.snap", "pending.acct", fs, fs, time.Now(), GCBackupHistory{})
+	require.NoError(t, err)
+	require.True(t, committed)
+	require.ElementsMatch(t, want, locations)
+	require.NoError(t, pending.ReadMeta(ctx, "empty.snap", fs))
+	require.Empty(t, pending.pendingCatalog.objects)
+
+}
+
+func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
+	ctx := context.Background()
+	fs := testutil.NewSharedFS()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	write := func(b *batch.Batch, tombstone bool, commits ...int64) objectio.ObjectStats {
+		t.Helper()
+		defer b.Clean(mp)
+		seq := make([]uint16, len(b.Vecs), len(b.Vecs)+2)
+		for i := range seq {
+			seq[i] = uint16(i)
+		}
+		commit := vector.NewVec(objectio.TSType, mp)
+		abort := vector.NewVec(types.T_bool.ToType(), mp)
+		b.Vecs = append(b.Vecs, commit, abort)
+		for _, n := range commits {
+			require.NoError(t, vector.AppendFixed(commit, ts(n), false, mp))
+			require.NoError(t, vector.AppendFixed(abort, false, false, mp))
+		}
+		writer := ioutil.ConstructWriter(0, append(seq, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT), -1, false, tombstone, fs)
+		writer.SetAppendable()
+		_, err := writer.WriteBatch(b)
+		require.NoError(t, err)
+		_, _, err = writer.Sync(ctx)
+		require.NoError(t, err)
+		return writer.GetObjectStats(objectio.WithAppendable())
+	}
+	row := func(id uint64) *batch.Batch {
+		b, err := catalog.GenCreateTableTuple(catalog.Table{
+			TableId: id, DatabaseId: 50, DatabaseName: "db", TableName: "t",
+		}, mp, packer)
+		require.NoError(t, err)
+		return b
+	}
+	data := row(100)
+	next := row(101)
+	_, err := data.AppendWithCopy(ctx, mp, next)
+	require.NoError(t, err)
+	next.Clean(mp)
+	tomb := batch.NewWithSize(2)
+	tomb.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+	tomb.Vecs[1] = vector.NewVec(catalog.MoTablesTypes[catalog.MO_TABLES_CPKEY_IDX], mp)
+	require.NoError(t, vector.AppendFixed(tomb.Vecs[0], types.Rowid{}, false, mp))
+	require.NoError(t, vector.AppendBytes(tomb.Vecs[1], data.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0), false, mp))
+	tomb.SetRowCount(1)
+	carrier := &catalogCheckpointReader{t: t, data: write(data, false, 11, 20), tombstone: write(tomb, true, 20)}
+	t.Run("compacted ALTER preserves pre-ALTER snapshots", func(t *testing.T) {
+		// Physical order need not match commit order. The ALTER at 20
+		// must survive its own delete, then the real DROP at 30 must apply.
+		versions := row(100)
+		earlier := row(100)
+		_, err := versions.AppendWithCopy(ctx, mp, earlier)
+		require.NoError(t, err)
+		earlier.Clean(mp)
+		deletes := batch.NewWithTypes([]types.Type{types.T_Rowid.ToType(), catalog.MoTablesTypes[catalog.MO_TABLES_CPKEY_IDX]}, mp)
+		for i := range 2 {
+			require.NoError(t, vector.AppendFixed(deletes.Vecs[0], types.Rowid{}, false, mp))
+			require.NoError(t, vector.AppendBytes(deletes.Vecs[1], versions.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(i), false, mp))
+		}
+		deletes.SetRowCount(2)
+		r := &catalogCheckpointReader{t: t, data: write(versions, false, 20, 11), tombstone: write(deletes, true, 20, 30)}
+		meta := NewSnapshotMeta()
+		require.NoError(t, meta.UpdateCompacted(ctx, fs, &CKPReader{mp: mp, ckpDataReader: r}, ts(1), ts(30), "alter"))
+		drop, ok := meta.GetTableDropAt(100)
+		require.True(t, ok)
+		require.Equal(t, ts(30), drop)
+		snaps := NewSnapshotInfo()
+		snaps.cluster = []types.TS{ts(12)}
+		require.NoError(t, meta.MergeTableInfo(snaps, NewPitrInfo()))
+		require.Contains(t, meta.GetAllTableIDs(), uint64(100))
+		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
+		require.NotContains(t, meta.GetAllTableIDs(), uint64(100))
+	})
+	apply := func(sm *SnapshotMeta, from, to int64, reader ckpDataReader) {
+		t.Helper()
+		require.NoError(t, sm.Update(ctx, fs, &CKPReader{mp: mp, ckpDataReader: reader}, ts(from), ts(to), "catalog-span"))
+	}
+	meta := NewSnapshotMeta()
+	apply(meta, 1, 10, carrier)
+	require.Empty(t, meta.GetAllTableIDs())
+	// The two kinds of appendable objects can be flushed independently.
+	for _, tc := range []struct {
+		name     string
+		dataOnly bool
+	}{
+		{"data-only", true},
+		{"tombstone-only", false},
+	} {
+		partial := meta.Clone()
+		if tc.dataOnly {
+			clear(partial.pendingCatalog.tombstones)
+		} else {
+			clear(partial.pendingCatalog.objects)
+		}
+		_, err = partial.SaveMeta(tc.name, fs)
+		require.NoError(t, err)
+		restored := NewSnapshotMeta()
+		require.NoError(t, restored.ReadMeta(ctx, tc.name, fs))
+		require.Equal(t, partial.pendingCatalog, restored.pendingCatalog)
+	}
+	_, err = meta.SaveMeta("catalog-span", fs)
+	require.NoError(t, err)
+	replay := NewSnapshotMeta()
+	require.NoError(t, replay.ReadMeta(ctx, "catalog-span", fs))
+	require.Equal(t, meta.pendingCatalog, replay.pendingCatalog)
+
+	// Restart with one generation already indexed and both files still
+	// holding changes for the next checkpoint. Replay uses the table file
+	// first, then the snapshot file, just like the cleaner.
+	partial := meta.Clone()
+	apply(partial, 11, 15, &scriptedCKPDataReader{failAt: -1})
+	require.Equal(t, map[uint64]bool{100: true}, partial.GetAllTableIDs())
+	_, err = partial.SaveTableInfo("partial-tables", fs)
+	require.NoError(t, err)
+	_, err = partial.SaveMeta("partial-snapshot", fs)
+	require.NoError(t, err)
+	resumed := NewSnapshotMeta()
+	require.NoError(t, resumed.ReadTableInfo(ctx, "partial-tables", fs))
+	require.NoError(t, resumed.ReadMeta(ctx, "partial-snapshot", fs))
+	apply(resumed, 16, 20, &scriptedCKPDataReader{failAt: -1})
+	drop, found := resumed.GetTableDropAt(100)
+	require.True(t, found)
+	require.Equal(t, ts(20), drop)
+	dbPolicy := NewPitrInfo()
+	dbPolicy.database[50] = []types.TS{ts(12)}
+	_, dbBounds := resumed.AccountToTableSnapshots(NewSnapshotInfo(), dbPolicy)
+	require.Equal(t, ts(12), *dbBounds[100])
+	require.Equal(t, ts(12), *dbBounds[101])
+	// This window consumed the last pending row. The newest snapshot must
+	// still exist so that replay cannot choose the previous, nonempty one.
+	size, err := resumed.SaveMeta("drained", fs)
+	require.NoError(t, err)
+	require.NotZero(t, size)
+	drained := NewSnapshotMeta()
+	require.NoError(t, drained.ReadMeta(ctx, "drained", fs))
+	require.Empty(t, drained.pendingCatalog.objects)
+	require.Empty(t, drained.pendingCatalog.tombstones)
+
+	// A failed scan after applying the catalog rows must roll back the
+	// table index and the work still pending at the previous watermark.
+	meta.SetTid(500)
+	fail := &CKPReader{mp: mp, ckpDataReader: &scriptedCKPDataReader{failAt: 2}}
+	require.ErrorContains(t, meta.Update(ctx, fs, fail, ts(11), ts(20), "retry"), "checkpoint reader failure")
+	require.Empty(t, meta.GetAllTableIDs())
+	require.Equal(t, replay.pendingCatalog, meta.pendingCatalog)
+
+	for _, meta := range []*SnapshotMeta{meta, replay} {
+		// This interval has no object events, but contains the old generation
+		// and its replacement. GC must see both before evaluating retention.
+		apply(meta, 11, 20, &scriptedCKPDataReader{failAt: -1})
+		require.Empty(t, meta.pendingCatalog.objects)
+		require.Empty(t, meta.pendingCatalog.tombstones)
+		dropped, ok := meta.GetTableDropAt(100)
+		require.True(t, ok)
+		require.Equal(t, ts(20), dropped)
+		p := NewPitrInfo()
+		p.tables[100] = []types.TS{ts(12)}
+		_, bounds := meta.AccountToTableSnapshots(NewSnapshotInfo(), p)
+		require.Equal(t, ts(12), *bounds[100])
+		require.True(t, bounds[101].IsEmpty())
+		created := ts(13)
+		require.True(t, ObjectIsSnapshotRefers(&carrier.data, bounds[100], &created, &dropped, nil))
+		carrier.drop = ts(30)
+		apply(meta, 21, 30, carrier)
+		require.Equal(t, uint64(101), meta.owner(meta.GetTablePK(101)))
+		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), p))
+		require.True(t, meta.GetAllTableIDs()[100])
+		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
+		require.Equal(t, map[uint64]bool{101: true}, meta.GetAllTableIDs())
+	}
+}
+
+func BenchmarkPendingCatalog(b *testing.B) {
+	ctx := b.Context()
+	fs, err := fileservice.NewMemoryFS("pending-catalog", fileservice.DisabledCacheConfig, nil)
+	require.NoError(b, err)
+	defer fs.Close(ctx)
+
+	for _, size := range []int{16, 1024, 10000} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			meta := NewSnapshotMeta()
+			for range size {
+				id := objectio.NewObjectid()
+				stats := objectio.NewObjectStatsWithObjectID(&id, true, false, false)
+				recordCatalogObject(meta.pendingCatalog.objects, *stats, types.BuildTS(1, 0), types.TS{})
+			}
+			name := strconv.Itoa(size) + ".snap"
+			_, err := meta.SaveMeta(name, fs)
+			require.NoError(b, err)
+			b.Run("Clone", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if len(meta.Clone().pendingCatalog.objects) != size {
+						b.Fatal("incomplete catalog clone")
+					}
+				}
+			})
+			b.Run("ReadMeta", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					restored := NewSnapshotMeta()
+					if err := restored.ReadMeta(ctx, name, fs); err != nil {
+						b.Fatal(err)
+					}
+					if len(restored.pendingCatalog.objects) != size {
+						b.Fatal("incomplete catalog replay")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestSnapshotMetaRebuildInterleavedTables(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	b := batch.NewBatchWithDeletesTypes(objectInfoSchemaTypes, mp)
+	meta := NewSnapshotMeta()
+	meta.pitr.tid, meta.iscp.tid = 1001, 1002
+	segment := objectio.NewSegmentid()
+	drop := types.BuildTS(20, 0)
+	// File numbers identify distinct objects even within a single segment.
+	// Each table reappears after another table interrupts its run.
+	for num, tid := range []uint64{1001, 1001, 1002, 1003, 1004, 1003, 1002, 1001} {
+		id := *objectio.BuildObjectName(segment, uint16(num)).ObjectId()
+		stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+		info := &objectInfo{stats: *stats, createAt: types.BuildTS(int64(num+1), 0)}
+		if num == 1 {
+			info.deleteAt = drop
+		}
+		require.NoError(t, appendSnapshotObjects(b, tid, objectIndex{id: info}, mp))
+	}
+	for range 2 {
+		meta.Rebuild(b, &meta.objects, &meta.pitr.objects, &meta.iscp.objects)
+		require.Len(t, meta.pitr.objects, 3)
+		require.Len(t, meta.iscp.objects, 2)
+		require.Len(t, meta.objects[1003], 2)
+		require.Len(t, meta.objects[1004], 1)
+		require.Len(t, meta.snapshotTableIDs, 2)
+	}
+	id := *objectio.BuildObjectName(segment, 1).ObjectId()
+	require.Equal(t, drop, meta.pitr.objects[id].deleteAt)
+	b.Close()
+	// Restored statistics must survive release of the source vectors.
+	require.Equal(t, id, *meta.pitr.objects[id].stats.ObjectName().ObjectId())
+}
+
+func TestCatalogRowKeyMatchesStoredTuple(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	const account = uint32(4294967295)
+	for _, tc := range []struct{ database, name, stored string }{
+		{"db", "table", "table"},
+		{"中文,库", "a\x00b", "a\x00b"},
+		{"db", "renamed", "original"},
+		{"db", strings.Repeat("表", 128), strings.Repeat("表", 128)},
+	} {
+		packer.Reset()
+		packer.EncodeUint32(account)
+		packer.EncodeStringType([]byte(tc.database))
+		packer.EncodeStringType([]byte(tc.stored))
+		raw := packer.Bytes()
+		tuple, _, _, err := types.DecodeTuple(raw)
+		require.NoError(t, err)
+		got, err := readCatalogKeyForTest(t, mp, account, tc.database, tc.name, raw)
+		require.NoError(t, err)
+		require.Equal(t, tuple.ErrString(nil), got)
+	}
+	_, err := readCatalogKeyForTest(t, mp, account, "db", "table", []byte{0xff})
+	require.Error(t, err)
+}
+
+func readCatalogKeyForTest(t *testing.T, mp *mpool.MPool, account uint32, db, name string, raw []byte) (string, error) {
+	t.Helper()
+	var cols [6]*vector.Vector
+	for idx, value := range [][]byte{[]byte(name), []byte(db), raw} {
+		v := vector.NewVec(types.T_varchar.ToType(), mp)
+		defer v.Free(mp)
+		require.NoError(t, vector.AppendBytes(v, value, false, mp))
+		cols[idx+3] = v
+	}
+	packer := types.NewPacker()
+	defer packer.Close()
+	return catalogRowKey(packer, cols[:], 0, account)
+}
+
+func TestCatalogSizeHint(t *testing.T) {
+	var baseline specialTableInfo
+	baseline.init()
+	add := func(index objectIndex, rows uint32, retired bool) {
+		info := &objectInfo{}
+		require.NoError(t, objectio.SetObjectStatsBlkCnt(&info.stats, 1))
+		require.NoError(t, objectio.SetObjectStatsRowCnt(&info.stats, rows))
+		if retired {
+			info.deleteAt = types.BuildTS(10, 0)
+		}
+		index[objectio.NewObjectid()] = info
+	}
+	add(baseline.objects, 120, false)
+	add(baseline.objects, 500, true)
+	add(baseline.objects, ^uint32(0), false)
+	add(baseline.tombstones, 20, false)
+	add(baseline.tombstones, 100, true)
+	require.Equal(t, 100, baseline.catalogSizeHint())
+	add(baseline.tombstones, 200, false)
+	require.Zero(t, baseline.catalogSizeHint())
+}
+
+func TestAccountTableContinuationPages(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("account-pages", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	sm := NewSnapshotMeta()
+	for id := 1; id <= 2*tablePageRows; id++ {
+		sm.indexTable(&tableInfo{tid: uint64(id), pk: strconv.Itoa(id)})
+		if id != tablePageRows && id != tablePageRows+1 && id != 2*tablePageRows {
+			continue
+		}
+		if id == 2*tablePageRows {
+			sm.snapshotTableIDs[1] = struct{}{}
+			sm.pitr.tid = 2
+			sm.iscp.tid = 3
+		}
+		name := strconv.Itoa(id) + ".acct"
+		_, err := sm.SaveTableInfo(name, fs)
+		require.NoError(t, err)
+		restored := NewSnapshotMeta()
+		require.NoError(t, restored.ReadTableInfo(ctx, name, fs))
+		require.Len(t, restored.tableIDIndex, id)
+		for tid, want := range sm.tableIDIndex {
+			if got := restored.tableIDIndex[tid]; got == nil || *got != *want {
+				t.Fatalf("table %d changed after restoring %s", tid, name)
+			}
+		}
+		backup := NewSnapshotMeta()
+		require.NoError(t, backup.readTableInfo(ctx, name, fs, true))
+		require.Empty(t, backup.tableIDIndex)
+		for _, got := range []*SnapshotMeta{restored, backup} {
+			require.Equal(t, sm.snapshotTableIDs, got.snapshotTableIDs)
+			require.Equal(t, sm.pitr.tid, got.pitr.tid)
+			require.Equal(t, sm.iscp.tid, got.iscp.tid)
+		}
+	}
+}
+func TestSnapshotMetaStagedCatalog(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("staged", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	sm := NewSnapshotMeta()
+	for i := 1; i <= 2*tablePageRows+1; i++ {
+		sm.bindTable(&tableInfo{tid: uint64(i), accountID: 1, pk: strconv.Itoa(i), createAt: ts(1)}, ts(1))
+	}
+	sm.pitr.tid = 12
+	sm.iscp.tid = 13
+	sm.snapshotTableIDs[14] = struct{}{}
+	sm.aobjDelTsMap[ts(3)] = struct{}{}
+	original := sm.lookupTable(1)
+	untouched := sm.lookupTable(11)
+	change := func(next *SnapshotMeta) error {
+		// Reversed input order, same-commit rename, then reuse and a stale
+		// physical delete. Only the two changed IDs should be staged.
+		next.replayCatalog([]*tableInfo{
+			{tid: 90000, accountID: 1, pk: "1", createAt: ts(6)},
+			{tid: 1, accountID: 1, pk: "renamed", createAt: ts(5)},
+		}, []tombstone{{pk: "1", ts: ts(7), targetID: 1}, {pk: "1", ts: ts(5)}})
+		require.Len(t, next.tableIDIndex, 2)
+		require.Same(t, original, sm.lookupTable(1))
+		require.Equal(t, uint64(1), sm.owner("1"))
+		next.replayCatalog(nil, []tombstone{{pk: "renamed", ts: ts(8)}})
+		require.Zero(t, next.owner("renamed"))
+		require.Equal(t, uint64(90000), next.owner("1"))
+		return nil
+	}
+	failure := errors.New("window not durable")
+	require.ErrorIs(t, sm.ApplyScan(false, func(next *SnapshotMeta) error {
+		require.NoError(t, change(next))
+		return failure
+	}), failure)
+	require.Same(t, original, sm.lookupTable(1))
+	require.True(t, original.deleteAt.IsEmpty())
+	require.Nil(t, sm.lookupTable(90000))
+	require.NoError(t, sm.ApplyScan(false, func(next *SnapshotMeta) error {
+		require.NoError(t, change(next))
+		_, err := next.SaveTableInfo("staged.acct", fs)
+		return err
+	}))
+	require.Same(t, untouched, sm.lookupTable(11))
+	loaded := NewSnapshotMeta()
+	require.NoError(t, loaded.ReadTableInfo(ctx, "staged.acct", fs))
+	require.Len(t, loaded.tableIDIndex, 2*tablePageRows+2)
+	require.Equal(t, sm.liveNames, loaded.liveNames)
+	require.Equal(t, sm.tableIDIndex, loaded.tableIDIndex)
+	for _, meta := range []*SnapshotMeta{sm, loaded} {
+		for id, record := range meta.tableIDIndex {
+			require.Same(t, record, meta.tables[record.accountID][id])
+			if record.deleteAt.IsEmpty() {
+				require.Equal(t, id, meta.owner(record.pk))
+			} else {
+				require.NotEqual(t, id, meta.owner(record.pk))
+			}
+		}
+	}
+	require.Equal(t, ts(1), loaded.lookupTable(1).createAt)
+	require.Equal(t, ts(8), loaded.lookupTable(1).deleteAt)
+	require.Equal(t, sm.pitr.tid, loaded.pitr.tid)
+	require.Equal(t, sm.iscp.tid, loaded.iscp.tid)
+	require.Equal(t, sm.snapshotTableIDs, loaded.snapshotTableIDs)
+	require.Equal(t, sm.aobjDelTsMap, loaded.aobjDelTsMap)
+
+}
+
+func TestCatalogBindingReconcilesFlushedOwnership(t *testing.T) {
+	sm := NewSnapshotMeta()
+	created, end := types.BuildTS(1, 0), types.BuildTS(10, 0)
+	old := &tableInfo{tid: 1, pk: "t", accountID: 7, createAt: created, owner: pitrOwnership{parentID: 2, logicalID: 3}}
+	sm.bindTable(old, created)
+	require.NoError(t, sm.ApplyScan(false, func(next *SnapshotMeta) error {
+		row := *old
+		row.createAt = types.TS{}
+		next.bindFlushedTable(row, end)
+		require.Empty(t, next.tableIDIndex)
+		changed := *old
+		changed.createAt = types.TS{}
+		changed.owner.parentID = 4
+		next.bindFlushedTable(changed, end)
+		return nil
+	}))
+	require.Equal(t, uint64(4), sm.lookupTable(1).owner.parentID)
+	require.Equal(t, created, sm.lookupTable(1).createAt)
+	require.Equal(t, uint64(2), old.owner.parentID)
 }

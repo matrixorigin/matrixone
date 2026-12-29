@@ -82,15 +82,6 @@ func WithUnpublishedObjectLifecycle(
 	}
 }
 
-// WithCheckpointScanRollback supplies the transaction boundary for snapshot
-// updates made by processCkpData. It is invoked when collection of the same
-// checkpoint fails after that update has already succeeded.
-func WithCheckpointScanRollback(rollback func()) WindowOption {
-	return func(window *GCWindow) {
-		window.rollbackScan = rollback
-	}
-}
-
 func NewGCWindow(
 	mp *mpool.MPool,
 	fs fileservice.FileService,
@@ -118,21 +109,66 @@ type GCWindow struct {
 	// exercise a real spill without constructing a production-sized batch.
 	sinkerMemorySizeThreshold int
 
-	retainUnpublished     func(context.Context, []string) error
-	prepareUnpublished    func(context.Context, ioutil.UnpublishedObject) (string, error)
-	finishUnpublished     func(context.Context, string, string) error
-	abandonUnpublished    func(string)
-	rollbackScan          func()
+	retainUnpublished  func(context.Context, []string) error
+	prepareUnpublished func(context.Context, ioutil.UnpublishedObject) (string, error)
+	finishUnpublished  func(context.Context, string, string) error
+	abandonUnpublished func(string)
+
 	prepared              map[string]string
 	cleanupID             string
 	metadataCleanupFailed bool
 
-	files []objectio.ObjectStats
+	files     []objectio.ObjectStats
+	scanRange gcScanRange
+	// The cumulative catalog is named after its last scan batch. Merging
+	// widens scanRange, but must preserve the identity of that batch.
+	catalogRange gcScanRange
 
 	tsRange struct {
 		start types.TS
 		end   types.TS
 	}
+}
+
+const gcScanProofMagic = "GCS1"
+
+// gcScanRange records the incremental checkpoint interval actually consumed
+// by a scan. The GC metadata filename can be widened by backup, so it cannot
+// serve as proof that catalog history through that timestamp was scanned.
+type gcScanRange struct{ start, end types.TS }
+
+func (r *gcScanRange) merge(other gcScanRange) {
+	if other.end.IsEmpty() || other.start.GT(&other.end) {
+		return
+	}
+	if r.end.IsEmpty() {
+		*r = other
+		return
+	}
+	if other.start.LT(&r.start) {
+		*r, other = other, *r
+	}
+	next := r.end.Next()
+	if other.start.GT(&next) {
+		// Keep the latest proven suffix without bridging an unscanned interval.
+		*r = other
+		return
+	}
+	if other.end.GT(&r.end) {
+		r.end = other.end
+	}
+}
+
+// ScannedRange returns the exact incremental checkpoint range this metadata
+// certifies. Empty means the metadata was written by a legacy version.
+func (w *GCWindow) ScannedRange() (types.TS, types.TS) {
+	return w.scanRange.start, w.scanRange.end
+}
+
+// CatalogRange identifies the snapshot and account files committed by this
+// window. Legacy scan proofs alone do not identify a recoverable catalog.
+func (w *GCWindow) CatalogRange() (types.TS, types.TS) {
+	return w.catalogRange.start, w.catalogRange.end
 }
 
 func (w *GCWindow) GetObjectStats() []objectio.ObjectStats {
@@ -289,7 +325,21 @@ func (w *GCWindow) ScanCheckpoints(
 	w.cleanupID = uuid.New().String()
 	start := checkpointEntries[0].GetStart()
 	end := checkpointEntries[len(checkpointEntries)-1].GetEnd()
+	var scanned gcScanRange
+	var previousEnd types.TS
+	for i, entry := range checkpointEntries {
+		entryStart, entryEnd := entry.GetStart(), entry.GetEnd()
+		if entryStart.GT(&entryEnd) || (i > 0 && entryEnd.LT(&previousEnd)) {
+			return "", moerr.NewInternalError(ctx, "invalid GC checkpoint scan order")
+		}
+		previousEnd = entryEnd
+		// Global and compacted checkpoints filter history and cannot prove absence.
+		if entry.IsIncremental() {
+			scanned.merge(gcScanRange{entryStart, entryEnd})
+		}
+	}
 	previousTSRange := w.tsRange
+	previousScanRange, previousCatalogRange := w.scanRange, w.catalogRange
 	w.tsRange.start = start
 	w.tsRange.end = end
 	getOneBatch := func(cxt context.Context, bat *batch.Batch, mp *mpool.MPool) (bool, error) {
@@ -325,7 +375,8 @@ func (w *GCWindow) ScanCheckpoints(
 	defer func() {
 		if !transferred {
 			w.tsRange = previousTSRange
-			w.rollbackScanIfNeeded()
+			w.scanRange, w.catalogRange = previousScanRange, previousCatalogRange
+
 			w.abandonPrepared()
 			metaCleanupErr := w.deleteMeta(ctx, metaFile)
 			if metaCleanupErr != nil {
@@ -391,6 +442,8 @@ func (w *GCWindow) ScanCheckpoints(
 
 	w.tsRange.start = start
 	w.tsRange.end = end
+	w.scanRange = scanned
+	w.catalogRange = gcScanRange{start, end}
 	newFiles, _ := sinker.GetResult()
 	if metaFile, err = w.writeMetaForRemainings(
 		ctx, newFiles,
@@ -400,12 +453,6 @@ func (w *GCWindow) ScanCheckpoints(
 	w.files = append(w.files, newFiles...)
 	transferred = true
 	return metaFile, nil
-}
-
-func (w *GCWindow) rollbackScanIfNeeded() {
-	if w.rollbackScan != nil {
-		w.rollbackScan()
-	}
 }
 
 func (w *GCWindow) abandonPrepared() {
@@ -523,6 +570,30 @@ func (w *GCWindow) writeMetaForRemainings(
 	if _, err := writer.WriteWithoutSeqnum(ret); err != nil {
 		return name, err
 	}
+	// Block zero stays the original stats schema. Old readers consume only it.
+	// The optional second block commits the proof with the same object write,
+	// including empty censuses, and survives CopyGCDir's byte-for-byte rename.
+	if !w.scanRange.end.IsEmpty() {
+		ret.CleanOnlyData()
+		payload := append([]byte(gcScanProofMagic), w.scanRange.start[:]...)
+		payload = append(payload, w.scanRange.end[:]...)
+		if err := vector.AppendBytes(ret.GetVector(0), payload, false, w.mp); err != nil {
+			return "", err
+		}
+		// Legacy GCS1 proves the scan range only. Always commit the catalog
+		// start explicitly, even when both ranges match, so an interrupted
+		// upgrade cannot certify a new snapshot with the old account index.
+		if w.catalogRange.end == w.scanRange.end {
+			start := vector.NewVec(objectio.TSType, w.mp)
+			ret.Vecs = append(ret.Vecs, start)
+			if err := vector.AppendFixed(start, w.catalogRange.start, false, w.mp); err != nil {
+				return "", err
+			}
+		}
+		if _, err := writer.WriteWithoutSeqnum(ret); err != nil {
+			return name, err
+		}
+	}
 	_, err = writer.WriteEnd(ctx)
 	if err == nil {
 		prepared = false
@@ -554,6 +625,10 @@ func (w *GCWindow) Merge(o *GCWindow) {
 		return
 	}
 	w.files = append(w.files, o.files...)
+	w.scanRange.merge(o.scanRange)
+	if o.catalogRange.end.GE(&w.catalogRange.end) {
+		w.catalogRange = o.catalogRange
+	}
 	if w.tsRange.start.IsEmpty() && w.tsRange.end.IsEmpty() {
 		w.tsRange.start = o.tsRange.start
 		w.tsRange.end = o.tsRange.end
@@ -701,33 +776,16 @@ func (w *GCWindow) rebuildTable(bat *batch.Batch) {
 	}
 }
 
-func (w *GCWindow) replayData(
-	ctx context.Context,
-	bs []objectio.BlockObject,
-	reader *ioutil.BlockReader) (*batch.Batch, func(), error) {
-	idxes := []uint16{0}
-	bat, release, err := reader.LoadColumns(ctx, idxes, nil, bs[0].GetID(), w.mp)
-	if err != nil {
-		return nil, nil, err
-	}
-	return bat, release, nil
-}
-
 // ReadTable reads an s3 file and replays a GCWindow in memory
 func (w *GCWindow) ReadTable(ctx context.Context, name string, fs fileservice.FileService) error {
+	w.scanRange = gcScanRange{}
+	w.catalogRange = gcScanRange{}
 	select {
 	case <-ctx.Done():
 		return context.Cause(ctx)
 	default:
 	}
 
-	var release1 func()
-	var buffer *batch.Batch
-	defer func() {
-		if release1 != nil {
-			release1()
-		}
-	}()
 	meta := ioutil.DecodeGCMetadataName(name)
 	w.tsRange.start = *meta.GetStart()
 	w.tsRange.end = *meta.GetEnd()
@@ -739,11 +797,61 @@ func (w *GCWindow) ReadTable(ctx context.Context, name string, fs fileservice.Fi
 	if err != nil {
 		return err
 	}
-	buffer, release1, err = w.replayData(ctx, bs, reader)
+	if len(bs) < 1 || len(bs) > 2 {
+		return moerr.NewInternalError(ctx, fmt.Sprintf("invalid GC metadata block count: %d", len(bs)))
+	}
+	stats, release, err := reader.LoadColumns(ctx, []uint16{0}, nil, bs[0].GetID(), w.mp)
 	if err != nil {
 		return err
 	}
-	w.rebuildTable(buffer)
+	defer release()
+	if len(bs) == 2 {
+		if err := w.readScanProof(ctx, reader, bs[1]); err != nil {
+			return err
+		}
+	}
+	w.rebuildTable(stats)
+	return nil
+}
+
+func (w *GCWindow) readScanProof(ctx context.Context, reader *ioutil.BlockReader, block objectio.BlockObject) error {
+	n := block.GetColumnCount()
+	if n != 1 && n != 2 {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof column count")
+	}
+	cols := []uint16{0, 1}[:n]
+	proof, release, err := reader.LoadColumns(ctx, cols, nil, block.GetID(), w.mp)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if len(proof.Vecs) != len(cols) || proof.Vecs[0].Length() != 1 || proof.Vecs[0].GetType().Oid != types.T_varchar || proof.Vecs[0].IsNull(0) {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof")
+	}
+	raw := proof.Vecs[0].GetBytesAt(0)
+	var scanned gcScanRange
+	size := len(scanned.start)
+	if len(raw) != 4+2*size || string(raw[:4]) != gcScanProofMagic {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof encoding")
+	}
+	copy(scanned.start[:], raw[4:4+size])
+	copy(scanned.end[:], raw[4+size:])
+	if scanned.end.IsEmpty() || scanned.start.GT(&scanned.end) || scanned.end.GT(&w.tsRange.end) {
+		return moerr.NewInternalError(ctx, "invalid GC scan proof range")
+	}
+	var catalogRange gcScanRange
+	if len(cols) == 2 {
+		start := proof.Vecs[1]
+		if start.Length() != 1 || start.GetType().Oid != types.T_TS || start.IsNull(0) {
+			return moerr.NewInternalError(ctx, "invalid GC catalog start")
+		}
+		catalogRange = gcScanRange{vector.GetFixedAtNoTypeCheck[types.TS](start, 0), scanned.end}
+		if catalogRange.start.GT(&scanned.end) {
+			return moerr.NewInternalError(ctx, "invalid GC catalog range")
+		}
+	}
+	w.scanRange = scanned
+	w.catalogRange = catalogRange
 	return nil
 }
 

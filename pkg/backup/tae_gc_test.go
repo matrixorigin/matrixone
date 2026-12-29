@@ -28,7 +28,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	gc "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,6 +61,67 @@ func TestCopyGCDirInheritsLastCopiedMetadataWatermark(t *testing.T) {
 	require.Contains(t, taeFilePaths(files), "gc/"+inheritedName)
 	require.NotContains(t, taeFilePaths(files), "gc/"+lastName)
 	require.NotContains(t, taeFilePaths(files), "gc/unpublished/marker.json")
+}
+
+func TestCopyGCDirPreservesScannedRangeWhenWatermarkIsInherited(t *testing.T) {
+	ctx := context.Background()
+	src := newBackupMemoryFS(t, "gc-proof-src")
+	dst := newBackupMemoryFS(t, "gc-proof-dst")
+
+	scannedStart := types.BuildTS(1, 0)
+	scannedEnd := types.BuildTS(10, 0)
+	metaName := writeGCMetadataWithScanProof(t, ctx, src, scannedStart, scannedEnd, nil)
+
+	files, err := CopyGCDir(ctx, src, dst, "gc", types.TS{}, types.BuildTS(30, 0))
+	require.NoError(t, err)
+	inheritedName := ioutil.InheritGCMetadataName(
+		metaName,
+		tsPtr(scannedEnd),
+		tsPtr(types.BuildTS(30, 0)),
+	)
+	require.Contains(t, taeFilePaths(files), "gc/"+inheritedName)
+
+	window := gc.NewGCWindow(engine.DebugAllocator, dst)
+	defer window.Close()
+	require.NoError(t, window.ReadTable(ctx, "gc/"+inheritedName, dst))
+	gotStart, gotEnd := window.ScannedRange()
+	require.Equal(t, scannedStart, gotStart)
+	require.Equal(t, scannedEnd, gotEnd)
+}
+
+type backupReplayRunner struct{ checkpoint.Runner }
+
+func (*backupReplayRunner) GetCompacted() *checkpoint.CheckpointEntry { return nil }
+
+func (*backupReplayRunner) GetAllCheckpointsForBackup(*checkpoint.CheckpointEntry) []*checkpoint.CheckpointEntry {
+	return nil
+}
+
+func TestCopyGCDirReplayDoesNotAdoptInheritedScanWatermark(t *testing.T) {
+	ctx := context.Background()
+	src := newBackupMemoryFS(t, "gc-replay-src")
+	dst := newBackupMemoryFS(t, "gc-replay-dst")
+
+	start, scannedEnd := types.BuildTS(1, 0), types.BuildTS(10, 0)
+	snapshotName := ioutil.EncodeSnapshotMetadataName(start, scannedEnd)
+	_, err := logtail.NewSnapshotMeta().SaveMeta(ioutil.MakeGCFullName(snapshotName), src)
+	require.NoError(t, err)
+	_, err = logtail.NewSnapshotMeta().SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(start, scannedEnd)), src)
+	require.NoError(t, err)
+	metaName := writeGCMetadataWithScanProof(t, ctx, src, start, scannedEnd, &start)
+
+	_, err = CopyGCDir(ctx, src, dst, "gc", types.TS{}, types.BuildTS(30, 0))
+	require.NoError(t, err)
+	inheritedName := ioutil.InheritGCMetadataName(metaName, tsPtr(scannedEnd), tsPtr(types.BuildTS(30, 0)))
+	_, err = dst.StatFile(ctx, "gc/"+inheritedName)
+	require.NoError(t, err)
+
+	cleaner := gc.NewCheckpointCleaner(ctx, "gc-replay-backup", dst, nil, &backupReplayRunner{})
+	defer cleaner.Stop()
+	require.NoError(t, cleaner.Replay(ctx))
+	watermark := cleaner.GetScanWaterMark()
+	require.NotNil(t, watermark)
+	require.Equal(t, scannedEnd, watermark.GetEnd())
 }
 
 func TestCopyGCDirRecordsCopiedObjectSizeInManifests(t *testing.T) {
@@ -194,6 +257,38 @@ func writeGCMetadata(
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, ioutil.MakeFullName("gc/", name), fs)
 	require.NoError(t, err)
 	_, err = writer.WriteWithoutSeqnum(bat)
+	require.NoError(t, err)
+	_, err = writer.WriteEnd(ctx)
+	require.NoError(t, err)
+	return name
+}
+
+func writeGCMetadataWithScanProof(
+	t *testing.T,
+	ctx context.Context,
+	fs fileservice.FileService,
+	scanStart, scanEnd types.TS,
+	catalogStart *types.TS,
+) string {
+	metaStart := types.BuildTS(1, 0)
+	metaEnd := types.BuildTS(10, 0)
+	name := ioutil.EncodeGCMetadataName(metaStart, metaEnd)
+	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, ioutil.MakeFullName("gc/", name), fs)
+	require.NoError(t, err)
+	data := batch.NewWithTypes(gc.ObjectTableMetaTypes, engine.DebugAllocator)
+	defer data.Clean(engine.DebugAllocator)
+	_, err = writer.WriteWithoutSeqnum(data)
+	require.NoError(t, err)
+	data.CleanOnlyData()
+	proof := append([]byte("GCS1"), scanStart[:]...)
+	proof = append(proof, scanEnd[:]...)
+	require.NoError(t, vector.AppendBytes(data.GetVector(0), proof, false, engine.DebugAllocator))
+	if catalogStart != nil {
+		start := vector.NewVec(objectio.TSType, engine.DebugAllocator)
+		data.Vecs = append(data.Vecs, start)
+		require.NoError(t, vector.AppendFixed(start, *catalogStart, false, engine.DebugAllocator))
+	}
+	_, err = writer.WriteWithoutSeqnum(data)
 	require.NoError(t, err)
 	_, err = writer.WriteEnd(ctx)
 	require.NoError(t, err)

@@ -460,6 +460,12 @@ func (w *objectWriterV1) AllocFromArena(size int) []byte {
 	return make([]byte, size)
 }
 
+// SetSchemaVersion sets the on-disk schema version for a special object.
+// Call it before writing any blocks.
+func (w *objectWriterV1) SetSchemaVersion(version uint32) {
+	w.schemaVer = version
+}
+
 func (w *objectWriterV1) SetAppendable() {
 	w.appendable = true
 }

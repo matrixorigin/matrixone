@@ -43,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
@@ -1011,6 +1012,51 @@ func TestBackupExcludesGlobalPublishedAfterSelection(t *testing.T) {
 }
 
 func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
+	t.Run("at-global", func(t *testing.T) { testRestoreFreshWAL(t, false) })
+	t.Run("after-global", func(t *testing.T) { testRestoreFreshWAL(t, true) })
+}
+
+func checkpointCatalogDDL(
+	t *testing.T, ctx context.Context, source *testutil.TestEngine, schema *catalog.Schema, sourceGlobalEnd types.TS,
+) (types.TS, []string) {
+	t.Helper()
+	txn, err := source.StartTxn(nil)
+	require.NoError(t, err)
+	dbH, err := testutil.CreateDatabase2(ctx, txn, "after_global")
+	require.NoError(t, err)
+	_, err = testutil.CreateRelation2(ctx, txn, dbH, schema.Clone())
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(ctx))
+	require.NoError(t, source.BGFlusher.ForceFlush(ctx, source.TxnMgr.Now()))
+	txn, err = source.StartTxn(nil)
+	require.NoError(t, err)
+	dbH, err = txn.GetDatabase("after_global")
+	require.NoError(t, err)
+	require.NoError(t, testutil.DropRelation2(ctx, txn, dbH, schema.Name))
+	require.NoError(t, txn.Commit(ctx))
+	require.NoError(t, source.BGFlusher.ForceFlush(ctx, source.TxnMgr.Now()))
+	// Capture the checkpoint timestamp after the flush commits both retirements.
+	require.NoError(t, source.DB.ForceCheckpoint(ctx, source.TxnMgr.Now()))
+	inc := source.BGCheckpointRunner.MaxIncrementalCheckpoint()
+	boundary := inc.GetEnd()
+	require.True(t, boundary.GT(&sourceGlobalEnd))
+	retired := make(map[int8][]string)
+	reader, err := logtail.GetCheckpointReader(ctx, "", source.Opts.Fs, inc.GetLocation(), inc.GetVersion())
+	require.NoError(t, err)
+	require.NoError(t, reader.ForEachRow(ctx, func(
+		_ uint32, _, tid uint64, kind int8, stats objectio.ObjectStats, _, drop types.TS, _ types.Rowid,
+	) error {
+		if logtail.IsMoTable(tid) && stats.GetAppendable() && drop.GT(&sourceGlobalEnd) {
+			retired[kind] = append(retired[kind], stats.ObjectName().String())
+		}
+		return nil
+	}))
+	require.NotEmpty(t, retired[ckputil.ObjectType_Data])
+	require.NotEmpty(t, retired[ckputil.ObjectType_Tombstone])
+	return boundary, append(retired[ckputil.ObjectType_Data], retired[ckputil.ObjectType_Tombstone]...)
+}
+
+func testRestoreFreshWAL(t *testing.T, postGlobalDDL bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
@@ -1030,7 +1076,8 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 	defer dstFs.Close(context.Background())
 
 	var sourceGlobalLSN uint64
-	var sourceGlobalEnd types.TS
+	var sourceGlobalEnd, scannedEnd, backupStart types.TS
+	allowScan := func(*checkpoint.CheckpointEntry) bool { return true }
 	const udfSource = "def f(ctx): return 1"
 	digest := udf.PythonInlineArtifactDigest("f", udfSource)
 	artifact := path.Join(udf.PythonArtifactDirectory, "7", digest)
@@ -1043,7 +1090,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 	}
 	func() {
 		opts := config.WithLongScanAndCKPOpts(nil)
-		source := testutil.NewTestEngine(ctx, ModuleName, t, opts)
+		source := testutil.NewTestEngineWithDir(ctx, t.TempDir(), t, opts)
 		defer opts.Fs.Close(context.Background())
 		defer func() { require.NoError(t, source.Close()) }()
 		source.BindSchema(schema)
@@ -1075,6 +1122,15 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 				require.NoError(t, rel.Append(ctx, rows))
 				require.NoError(t, txn.Commit(ctx))
 			}()
+			// Leave disk GC one incremental behind the global at backup time.
+			if offset == 0 {
+				require.NoError(t, source.DB.ForceCheckpoint(ctx, source.TxnMgr.Now()))
+				cleaner := source.DiskCleaner.GetCleaner()
+				cleaner.EnableGC()
+				require.NoError(t, cleaner.Process(ctx, allowScan))
+				require.NotNil(t, cleaner.GetScanWaterMark())
+				scannedEnd = cleaner.GetScanWaterMark().GetEnd()
+			}
 		}
 		require.NoError(t, source.ForceGlobalCheckpoint(ctx, source.TxnMgr.Now(), time.Second))
 		global := source.BGCheckpointRunner.MaxGlobalCheckpoint()
@@ -1082,13 +1138,20 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		require.NotEmpty(t, global.GetTableIDLocation())
 		sourceGlobalLSN, sourceGlobalEnd = global.LSN(), global.GetEnd()
 		require.Positive(t, sourceGlobalLSN)
-		// An already-covered timestamp leaves GCKP as the newest boundary.
-		// Its synthetic end is already the next data timestamp: do not skip it.
-		globalBackup, err := source.ForceCheckpointForBackup(ctx, sourceGlobalEnd.Prev())
+		// A global already ends at the next data timestamp. An incremental
+		// after it instead contributes its successor as the backup start.
+		boundary := sourceGlobalEnd.Prev()
+		backupStart = sourceGlobalEnd
+		var retired []string
+		if postGlobalDDL {
+			boundary, retired = checkpointCatalogDDL(t, ctx, source, schema, sourceGlobalEnd)
+			backupStart = boundary.Next()
+		}
+		globalBackup, err := source.ForceCheckpointForBackup(ctx, boundary)
 		require.NoError(t, err)
 		globalBackupParts := strings.Split(globalBackup, ":")
 		require.Len(t, globalBackupParts, 5)
-		require.Equal(t, sourceGlobalEnd, types.StringToTS(globalBackupParts[4]))
+		require.Equal(t, backupStart, types.StringToTS(globalBackupParts[4]))
 
 		backupTime := time.Now().UTC()
 		_, err = source.BGCheckpointRunner.DisableCheckpoint(ctx)
@@ -1096,6 +1159,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		locations := []string{backupTime.Format(time.DateTime), globalBackup}
 		seen := make(map[string]bool)
 		compacted := source.BGCheckpointRunner.GetCompacted()
+		require.Nil(t, compacted)
 		for _, entry := range source.BGCheckpointRunner.GetAllCheckpointsForBackup(compacted) {
 			name := entry.GetLocation().Name().String()
 			if !seen[name] {
@@ -1124,6 +1188,24 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		require.NoError(t, err)
 		manifestRows, err := fromCsvBytes(manifest)
 		require.NoError(t, err)
+		for _, name := range retired {
+			checksum, err := checksumFile(ctx, opts.Fs, name)
+			require.NoError(t, err)
+			got, err := checksumFile(ctx, dstFs, name)
+			require.NoError(t, err, "retired mo_tables object %s", name)
+			require.Equal(t, checksum, got)
+			require.Equal(t, fmt.Sprintf("%x", checksum), csvFieldForPath(t, manifestRows, name, 2))
+		}
+		// The source scan needs the suffix, while checkpoint merge also
+		// reads the first incremental. Both must survive a manifest restore.
+		incrementals := source.BGCheckpointRunner.GetAllIncrementalCheckpoints()
+		require.GreaterOrEqual(t, len(incrementals), 2)
+		for _, entry := range incrementals {
+			name := entry.GetLocation().Name().String()
+			checksum, err := checksumFile(ctx, opts.Fs, name)
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprintf("%x", checksum), csvFieldForPath(t, manifestRows, name, 2))
+		}
 		for name, value := range pythonObjects {
 			checksum, err := checksumFile(ctx, opts.Fs, name)
 			require.NoError(t, err)
@@ -1155,6 +1237,14 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		require.Equal(t, value, string(got))
 	}
 	restored.BindSchema(schema)
+	cleaner := restored.DiskCleaner.GetCleaner()
+	cleaner.EnableGC()
+	require.Eventually(t, func() bool { return cleaner.GetScanWaterMark() != nil }, 10*time.Second, 10*time.Millisecond)
+	require.Equal(t, scannedEnd, cleaner.GetScanWaterMark().GetEnd())
+	require.NoError(t, cleaner.Process(ctx, allowScan))
+	after := cleaner.GetScanWaterMark().GetEnd()
+	require.True(t, after.GE(&backupStart))
+	require.NotNil(t, cleaner.GetCheckpointGCWaterMark())
 	require.NoError(t, restored.ForceGlobalCheckpoint(ctx, restored.TxnMgr.Now(), time.Second))
 	global := restored.BGCheckpointRunner.MaxGlobalCheckpoint()
 	predecessor := restored.BGCheckpointRunner.MaxIncrementalCheckpoint()

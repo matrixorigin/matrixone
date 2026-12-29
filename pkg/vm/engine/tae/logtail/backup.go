@@ -21,6 +21,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -636,6 +637,99 @@ func formatData(data *batch.Batch) *batch.Batch {
 	return data
 }
 
+type GCReplayMode uint8
+
+const (
+	GCCheckpointOnly GCReplayMode = iota
+	GCIncrementalCatalog
+	GCCompactedCatalog
+)
+
+// VisitGCBackupFiles reports the physical checkpoint files needed by merge.
+// Only a compacted root needs immutable mo_tables data and its live masks.
+func VisitGCBackupFiles(
+	ctx context.Context, fs fileservice.FileService, loc objectio.Location,
+	version uint32, mode GCReplayMode, visit func(objectio.Location),
+) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	var masks objectIndex
+	if mode == GCCompactedCatalog {
+		masks = make(objectIndex)
+	}
+	err := visitGCCheckpoint(ctx, fs, loc, version, mode != GCCheckpointOnly, visit,
+		func(stats objectio.ObjectStats, tombstone bool, drop types.TS) {
+			switch {
+			case stats.GetAppendable():
+				visit(stats.ObjectLocation())
+			case mode != GCCompactedCatalog:
+				return
+			case tombstone:
+				recordCatalogObject(masks, stats, types.TS{}, drop)
+			default:
+				visit(stats.ObjectLocation())
+			}
+		})
+	if err != nil {
+		return err
+	}
+	for _, obj := range masks {
+		if obj.deleteAt.IsEmpty() {
+			visit(obj.stats.ObjectLocation())
+		}
+	}
+	return nil
+}
+
+func visitGCCheckpoint(
+	ctx context.Context, fs fileservice.FileService, loc objectio.Location, version uint32,
+	replayCatalog bool, visit func(objectio.Location), catalogObject func(objectio.ObjectStats, bool, types.TS),
+) error {
+	mp := engine.CheckpointAllocator
+	visit(loc)
+	if version <= CheckpointVersion12 {
+		// Legacy indexes do not contain the current table ranges.
+		reader := NewCKPReader(version, loc, mp, fs)
+		if err := reader.ReadMeta(ctx); err != nil {
+			return err
+		}
+		reader.visitFiles(visit)
+		if !replayCatalog {
+			return nil
+		}
+		return reader.ForEachRow(ctx, func(
+			_ uint32, _, tid uint64, kind int8, stats objectio.ObjectStats, _, dropped types.TS, _ types.Rowid,
+		) error {
+			if IsMoTable(tid) {
+				catalogObject(stats, kind == ckputil.ObjectType_Tombstone, dropped)
+			}
+			return nil
+		})
+	}
+
+	meta, release, err := readMetaBatch(ctx, loc, mp, fs)
+	if err != nil {
+		return err
+	}
+	defer release()
+	for _, stats := range ckputil.ScanObjectStats(meta) {
+		if stats.BlkCnt() > 0 {
+			visit(stats.ObjectLocation())
+		}
+	}
+	if !replayCatalog {
+		return nil
+	}
+	data := ckputil.ExportToTableRangesByFilter(meta, catalog.MO_TABLES_ID, ckputil.ObjectType_Data)
+	tombstones := ckputil.ExportToTableRangesByFilter(meta, catalog.MO_TABLES_ID, ckputil.ObjectType_Tombstone)
+	collect := func(_ context.Context, _ fileservice.FileService, obj objectio.ObjectEntry, tombstone bool) error {
+		catalogObject(obj.ObjectStats, tombstone, obj.DeleteTime)
+		return nil
+	}
+	return consumeCheckpointWithTableID(ctx, collect, data, tombstones, catalog.MO_TABLES_ID, mp, fs)
+}
+
 func LoadCheckpointEntriesFromKey(
 	ctx context.Context,
 	sid string,
@@ -645,25 +739,40 @@ func LoadCheckpointEntriesFromKey(
 	softDeletes *map[string]bool,
 	baseTS *types.TS,
 ) ([]*objectio.BackupObject, *CKPReader, error) {
-	locations := make([]*objectio.BackupObject, 0)
 	ckpReader, err := GetCheckpointReader(ctx, sid, fs, location, version)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	locations, err := ckpReader.BackupObjects(ctx, softDeletes, baseTS, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return locations, ckpReader, nil
+}
+
+// BackupObjects collects snapshot candidates and optionally reports catalog
+// files for GC replay, including creation rows omitted by the snapshot filter.
+func (reader *CKPReader) BackupObjects(
+	ctx context.Context,
+	softDeletes *map[string]bool,
+	baseTS *types.TS,
+	visitCatalog func(objectio.Location),
+) ([]*objectio.BackupObject, error) {
+	var locations []*objectio.BackupObject
 	locations = append(locations, &objectio.BackupObject{
-		Location: location,
+		Location: reader.location,
 		NeedCopy: true,
 	})
 
-	for _, location = range ckpReader.GetLocations() {
+	for _, location := range reader.GetLocations() {
 		locations = append(locations, &objectio.BackupObject{
 			Location: location,
 			NeedCopy: true,
 		})
 	}
 
-	if err = ckpReader.ForEachRow(
+	if err := reader.ForEachRow(
 		ctx,
 		func(
 			account uint32,
@@ -674,6 +783,9 @@ func LoadCheckpointEntriesFromKey(
 			rowID types.Rowid,
 		) error {
 			isAblk := objectStats.GetAppendable()
+			if visitCatalog != nil && isAblk && IsMoTable(tid) {
+				visitCatalog(objectStats.ObjectLocation())
+			}
 			if objectStats.Extent().End() == 0 {
 				// tn obj is in the batch too
 				return nil
@@ -707,9 +819,9 @@ func LoadCheckpointEntriesFromKey(
 			return nil
 		},
 	); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return locations, ckpReader, nil
+	return locations, nil
 }
 
 func ReWriteCheckpointAndBlockFromKey(

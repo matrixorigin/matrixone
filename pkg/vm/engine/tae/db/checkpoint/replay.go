@@ -162,62 +162,58 @@ func (c *CkpReplayer) readCheckpointEntries() (
 		}
 	}
 
-	// always replay from the max metaEntry
-	if len(metaFiles) > 0 {
-		var maxGlobalFile ioutil.TSRangeFile
-		for i := len(metaFiles) - 1; i >= 0; i-- {
-			start := metaFiles[i].GetStart()
-			if start.IsEmpty() {
-				maxGlobalFile = metaFiles[i]
-				break
-			}
-		}
-
-		maxFile := metaFiles[len(metaFiles)-1]
-
-		toReadFiles := []ioutil.TSRangeFile{maxFile}
-		if maxGlobalFile.GetName() != maxFile.GetName() {
-			toReadFiles = append(toReadFiles, maxGlobalFile)
-		}
-
-		updateGlobal := func(entry *CheckpointEntry) {
-			if entry.GetType() == ET_Global {
-				thisEnd := entry.GetEnd()
-				if thisEnd.GT(&maxGlobalTS) {
-					maxGlobalTS = thisEnd
-				}
-			}
-		}
-		var loopEntries []*CheckpointEntry
-		for _, oneFile := range toReadFiles {
-			if loopEntries, err = ReadEntriesFromMeta(
-				c.r.ctx,
-				c.r.rt.SID(),
-				c.dir,
-				oneFile.GetName(),
-				0,
-				updateGlobal,
-				engine.CheckpointAllocator,
-				c.r.rt.Fs,
-			); err != nil {
-				return
-			}
-			if len(allEntries) == 0 {
-				allEntries = loopEntries
-			} else {
-				allEntries = append(allEntries, loopEntries...)
-			}
-		}
-		allEntries = sortAndDedupEntries(allEntries)
-		for _, entry := range allEntries {
-			entry.sid = c.r.rt.SID()
-			logutil.Info(
-				"Read-CKP-META",
-				zap.String("entry", entry.String()),
-			)
-		}
+	allEntries, maxGlobalTS, err = ReadReplayEntries(c.r.ctx, c.r.rt.SID(), c.dir, metaFiles, c.r.rt.Fs)
+	if err != nil {
+		return
+	}
+	for _, entry := range allEntries {
+		entry.sid = c.r.rt.SID()
+		logutil.Info(
+			"Read-CKP-META",
+			zap.String("entry", entry.String()),
+		)
 	}
 	return
+}
+
+// ReadReplayEntries reads the newest metadata and the newest zero-start
+// metadata from a list sorted by end timestamp. Backup and restore must agree
+// on the incremental history even when the latest global predates new DDL.
+func ReadReplayEntries(
+	ctx context.Context, sid, dir string, metaFiles []ioutil.TSRangeFile, fs fileservice.FileService,
+) (allEntries []*CheckpointEntry, maxGlobalTS types.TS, err error) {
+	if len(metaFiles) == 0 {
+		return
+	}
+	latest := metaFiles[len(metaFiles)-1]
+	var global ioutil.TSRangeFile
+	for i := len(metaFiles) - 1; i >= 0; i-- {
+		if metaFiles[i].GetStart().IsEmpty() {
+			global = metaFiles[i]
+			break
+		}
+	}
+	roots := []ioutil.TSRangeFile{latest}
+	if latest.GetName() != global.GetName() {
+		roots = append(roots, global)
+	}
+	updateGlobal := func(entry *CheckpointEntry) {
+		if end := entry.GetEnd(); entry.IsGlobal() && end.GT(&maxGlobalTS) {
+			maxGlobalTS = end
+		}
+	}
+	for _, root := range roots {
+		entries, readErr := ReadEntriesFromMeta(ctx, sid, dir, root.GetName(), 0, updateGlobal, engine.CheckpointAllocator, fs)
+		if readErr != nil {
+			return nil, types.TS{}, readErr
+		}
+		if len(allEntries) == 0 {
+			allEntries = entries
+		} else {
+			allEntries = append(allEntries, entries...)
+		}
+	}
+	return sortAndDedupEntries(allEntries), maxGlobalTS, nil
 }
 
 // sortAndDedupEntries sorts entries by end and then start, and keeps one of the

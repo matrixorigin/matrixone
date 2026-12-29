@@ -1107,3 +1107,39 @@ func TestFilesToGCDeduplicationWithEmptyInput(t *testing.T) {
 		})
 	}
 }
+
+func TestReadReleasedGCWindows(t *testing.T) {
+	ctx := t.Context()
+	// Copy the original DISK files verbatim. The file service owns their CRC framing.
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "gc"), 0o700))
+	fs, err := fileservice.NewFileService(ctx, fileservice.Config{
+		Name: "released", Backend: "DISK", DataDir: dir, Cache: fileservice.DisabledCacheConfig,
+	}, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	var stat objectio.ObjectStats
+	require.NoError(t, objectio.SetObjectStatsRowCnt(&stat, 321))
+	for _, tc := range []struct {
+		file string
+		scan gcScanRange
+	}{
+		{"gc_1-0_10-0.ckp", gcScanRange{}},
+		{"gc_11-0_20-0.ckp", gcScanRange{types.BuildTS(11, 0), types.BuildTS(20, 0)}},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("testdata", "gc-v4.2.9", tc.file))
+			require.NoError(t, err)
+			path := ioutil.MakeGCFullName(tc.file)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, path), data, 0o600))
+			w := NewGCWindow(mp, fs)
+			defer w.Close()
+			require.NoError(t, w.ReadTable(ctx, path, fs))
+			require.Equal(t, []objectio.ObjectStats{stat}, w.files)
+			require.Equal(t, tc.scan, w.scanRange)
+			require.Empty(t, w.catalogRange)
+		})
+	}
+}
