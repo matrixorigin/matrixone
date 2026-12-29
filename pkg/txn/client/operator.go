@@ -1985,12 +1985,7 @@ func (tc *txnOperator) checkTxnError(txnError *txn.TxnError, possibleErrorMap ma
 
 	// use txn internal error code to check error
 	txnCode := uint16(txnError.TxnErrCode)
-	if txnCode == moerr.ErrTNShardNotFound {
-		// do we still have the uuid and shard id?
-		return moerr.NewTNShardNotFoundNoCtx("", 0xDEADBEAF)
-	}
-
-	if _, ok := possibleErrorMap[txnCode]; ok {
+	if _, ok := possibleErrorMap[txnCode]; ok || txnCode == moerr.ErrTNShardNotFound {
 		return txnError.UnwrapError()
 	}
 
