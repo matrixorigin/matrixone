@@ -5337,6 +5337,23 @@ func (txn *Transaction) forEachTableHasDeletesLocked(
 	return nil
 }
 
+// HasUncommittedTableWrites reports whether this transaction has an active
+// write entry for the identified physical table. It does not expose batches
+// or claim that the eventual committed row delta is nonzero.
+func (txn *Transaction) HasUncommittedTableWrites(accountID uint32, databaseID, tableID uint64) bool {
+	txn.Lock()
+	defer txn.Unlock()
+	for _, entry := range txn.writes {
+		if entry.accountId != accountID || entry.databaseId != databaseID || entry.tableId != tableID {
+			continue
+		}
+		if entry.fileName != "" || (entry.bat != nil && entry.bat.RowCount() > 0) || entry.typ == SOFT_DELETE_OBJECT {
+			return true
+		}
+	}
+	return false
+}
+
 func (txn *Transaction) ForEachTableWrites(databaseId uint64, tableId uint64, offset int, f func(Entry)) {
 	txn.Lock()
 	defer txn.Unlock()
