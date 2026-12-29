@@ -155,6 +155,58 @@ func TestTableLoadFailure(t *testing.T) {
 	require.NotNil(t, m.lazy.GetTableByName(1, name.DatabaseID, "t"))
 }
 
+// A table is looked up by ID at a snapshot at which it had another name, and its
+// current name belonged to another table. Knowing that name is not enough.
+func TestTableIDBeforeRename(t *testing.T) {
+	m, pin, name := newPartialAccount(t)
+	defer pin.Release()
+	ctx, db := t.Context(), modelDatabaseID(1)
+	m.createTable(2, 1, db, "db", 200, "u", 0)
+	m.applied.Store(2)
+	// Only u is in the cache. Then t takes over its name.
+	complete, err := m.lazy.EnsureTableID(ctx, pin, 200, physical(2))
+	require.NoError(t, err)
+	require.True(t, complete)
+	m.dropTable(3, 1, "db", "u")
+	m.dropTable(4, 1, "db", "t")
+	m.createTable(4, 1, db, "db", 100, "u", 1)
+	m.applied.Store(4)
+
+	require.NotNil(t, m.whole.GetTableByIdAndTime(1, 0, 100, physical(2)))
+	for _, ts := range []int64{2, 3} {
+		known, complete := m.lazy.tableKnown(1, TableName{DatabaseID: db, Database: "db", Table: "u"}, physical(ts))
+		require.True(t, known && complete, "the name is known at %d", ts)
+		complete, err = m.lazy.EnsureTableID(ctx, pin, 100, physical(ts))
+		require.NoError(t, err)
+		require.False(t, complete, "table 100 was named %s at %d, which the cache does not know", name.Table, ts)
+	}
+	complete, err = m.lazy.EnsureTableID(ctx, pin, 100, physical(4))
+	require.NoError(t, err)
+	require.True(t, complete)
+	require.Equal(t, "u", m.lazy.GetTableByIdAndTime(1, 0, 100, physical(4)).Name)
+}
+
+// Changes before the account was loaded are not known one by one, whether or not
+// the change filter has seen a later one.
+func TestUnknownTableIsNewerThanSnapshotsBeforeTheAccount(t *testing.T) {
+	m, pin, name := newPartialAccount(t)
+	defer pin.Release()
+	pin.state.start = physical(10)
+	query := func(ts int64) bool {
+		return m.lazy.HasNewerVersion(&TableChangeQuery{AccountId: 1, DatabaseId: name.DatabaseID, Name: "t", TableId: 100, Ts: physical(ts)})
+	}
+	set := func(ts int64) {
+		m.lazy.tableChange.Lock()
+		m.lazy.accounts.changed[tableChangeBucket(1)] = physical(ts)
+		m.lazy.tableChange.Unlock()
+	}
+	for _, test := range []struct{ changed, floor int64 }{{0, 10}, {5, 10}, {10, 10}, {20, 20}} {
+		set(test.changed)
+		require.True(t, query(test.floor-1), "last change at %d", test.changed)
+		require.False(t, query(test.floor), "last change at %d", test.changed)
+	}
+}
+
 // A partial account can be unloaded even if it is the only one.
 func TestLastPartialAccountUnloads(t *testing.T) {
 	m, pin, name := newPartialAccount(t)

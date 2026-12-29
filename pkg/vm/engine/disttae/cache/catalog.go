@@ -505,8 +505,8 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 	var find bool
 	// before is the oldest snapshot whose later drops are all known.
 	var before timestamp.Timestamp
-	// unknownBefore replaces it for a table that a partial account does not have.
-	var unknownBefore func() timestamp.Timestamp
+	// partial is the change filter if tables may be missing from the account.
+	var partial *accountSet
 	if set := cc.accounts; set != nil &&
 		!(qry.AccountId == catalog.System_Account && qry.DatabaseId == catalog.MO_CATALOG_ID && catalog.IsSystemTableByName(qry.Name)) {
 		s := set.pin(qry.AccountId)
@@ -522,11 +522,7 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		defer AccountPin{cc, s}.Release()
 		before = s.start
 		if s.partial {
-			unknownBefore = func() timestamp.Timestamp {
-				cc.tableChange.RLock()
-				defer cc.tableChange.RUnlock()
-				return set.changed[tableChangeBucket(qry.AccountId)]
-			}
+			partial = set
 		}
 	}
 	if qry.DatabaseName != "" {
@@ -588,8 +584,12 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		return false
 	})
 	releaseTableQueryProbe(&cc.tableQueryProbePool, key)
-	if !known && unknownBefore != nil {
-		before = unknownBefore()
+	if !known && partial != nil {
+		cc.tableChange.RLock()
+		if latest := partial.changed[tableChangeBucket(qry.AccountId)]; latest.Greater(before) {
+			before = latest
+		}
+		cc.tableChange.RUnlock()
 	}
 	return find || !known && qry.Ts.Less(before)
 }
