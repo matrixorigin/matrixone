@@ -218,7 +218,7 @@ Memory of one global checkpoint:
 | Part | Bound |
 | --- | --- |
 | Input, open runs | one block (at most 8,192 rows, about 2 MB) for each run that is open at the same time, see below |
-| Input, list of runs | the statistics of each file, about 200 bytes. A file has up to 512 MB of rows |
+| Input, list of runs | the statistics of each file, about 200 bytes. A file has about 16 MB of rows, so 10 GB of rows are 640 files, or 128 kB |
 | Output rows | the writer's buffer, which has a fixed size |
 | Dropped tables | recent drops only |
 | Index of table ranges | **not constant**: one row of about 210 bytes for each combination of table, object type and output file |
@@ -226,9 +226,9 @@ Memory of one global checkpoint:
 Runs are open at the same time only if their key ranges overlap:
 
 - The files of a global checkpoint that was written by a merge do not overlap, because the merge writes in key order. However many files it has, one is open at a time. This is the only input that grows with the catalog.
-- The files of an incremental checkpoint, and of a global one written by visiting all tables, can overlap, because the writer sorts each file separately. All of them can be open at once. For incremental checkpoints, their number depends on the changes since the last global checkpoint, not on the catalog. The other case happens once after an upgrade or a fallback: 10 GB of rows are 20 files, or 40 MB.
+- The files of an incremental checkpoint, and of a global one written by visiting all tables, can overlap, because the writer sorts each file separately. All of them can be open at once. For incremental checkpoints, their number depends on the changes since the last global checkpoint, not on the catalog. The other case happens once after an upgrade or a fallback, and its cost does grow with the catalog: at worst 1 GB of rows, about 1M tables with a few objects each, are 64 open files, or 130 MB.
 
-This cost is accepted, not bounded by a constant: a limit on open runs would need merges in several passes with temporary files, to save a few MB in a rare case. The log of each global checkpoint has the largest number of runs that were open, so that an unexpected value is seen.
+This cost is accepted, not bounded by a constant: a limit on open runs would need merges in several passes with temporary files, to save memory in a rare case, and only once. The log of each global checkpoint has the largest number of runs that were open, so that an unexpected value is seen.
 
 The index is the only part that grows with the number of tables. The format has the whole index in one block, sorted by table ID, and readers find a table by searching that block. So the writer must have it complete in memory, and splitting it would change the format. It is needed only while the checkpoint is written: about 200 MB for 1M tables with data, more with indexes and tombstones. Most of a row is the statistics of the output file, which are the same for all tables in that file. Storing those bytes once for each file reduces a row to about 80 bytes, and the block stays readable for existing code. This is part of 4.2.2. The memory is allocated from the checkpoint allocator, and counted there, not in the budget for open tables.
 
