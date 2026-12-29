@@ -37,7 +37,9 @@ type lookupRun struct {
 // split runs. The same key may recur anywhere in the input.
 func (hb *HashmapBuilder) buildLookupRuns(proc *process.Process, itr hashmap.Iterator) (bool, error) {
 	n := hb.InputBatchRowCount
-	if n < hashmap.HashMapSizeThreshHold || len(hb.keyExprs) != 1 || hb.keyExprs[0].GetCol() == nil {
+	// The final dense index needs one contiguous int32 per input row.
+	if n < hashmap.HashMapSizeThreshHold || int64(n) > mpool.MaxAllocationSize()/4 ||
+		len(hb.keyExprs) != 1 || hb.keyExprs[0].GetCol() == nil {
 		return false, nil
 	}
 	col := hb.keyExprs[0].GetCol().ColPos
@@ -53,7 +55,7 @@ func (hb *HashmapBuilder) buildLookupRuns(proc *process.Process, itr hashmap.Ite
 		if v.GetType().Oid != types.T_int64 || v.IsConst() || v.HasNull() || v.Length() != b.RowCount() || b.RowCount() == 0 {
 			return false, nil
 		}
-		if i == 0 {
+		if i == 0 || i == len(bats)/2 || i == len(bats)-1 {
 			keys := vector.MustFixedColWithTypeCheck[int64](v)
 			sample := min(len(keys), hashmap.UnitLimit)
 			changes := 0
@@ -62,7 +64,7 @@ func (hb *HashmapBuilder) buildLookupRuns(proc *process.Process, itr hashmap.Ite
 					changes++
 				}
 			}
-			if sample < minRun || changes > sample/minRun {
+			if (i == 0 && sample < minRun) || changes > sample/minRun {
 				return false, nil
 			}
 		}
@@ -124,17 +126,34 @@ func (hb *HashmapBuilder) buildLookupRuns(proc *process.Process, itr hashmap.Ite
 		start = int(r.end)
 	}
 
-	offsets, rows, err := hb.Sels.InitDense(int(hb.GetGroupCount()), n, proc.Mp(),
-		hb.mapAllocationAccount, HashBuildAllocationSiteGroupSels)
-	if err != nil {
+	if err := checkHashBuildCanceled(proc); err != nil {
 		return false, err
 	}
+	return true, hb.fillLookupRows(proc, runs)
+}
+
+func (hb *HashmapBuilder) fillLookupRows(proc *process.Process, runs []lookupRun) error {
+	offsets, rows, err := hb.Sels.InitDense(int(hb.GetGroupCount()), hb.InputBatchRowCount, proc.Mp(),
+		hb.mapAllocationAccount, HashBuildAllocationSiteGroupSels)
+	if err != nil {
+		return err
+	}
 	var row int32
-	for _, r := range runs {
+	for i, r := range runs {
+		if i%(hashmap.UnitLimit*32) == 0 {
+			if err := checkHashBuildCanceled(proc); err != nil {
+				return err
+			}
+		}
 		offsets[r.group+1] += r.end - row
 		row = r.end
 	}
 	for i := 1; i < len(offsets); i++ {
+		if i%(hashmap.UnitLimit*32) == 0 {
+			if err := checkHashBuildCanceled(proc); err != nil {
+				return err
+			}
+		}
 		offsets[i] += offsets[i-1]
 	}
 	// Scatter in input order. Each cursor becomes the group's end.
@@ -142,7 +161,7 @@ func (hb *HashmapBuilder) buildLookupRuns(proc *process.Process, itr hashmap.Ite
 	for i, r := range runs {
 		if i%hashmap.UnitLimit == 0 {
 			if err := checkHashBuildCanceled(proc); err != nil {
-				return false, err
+				return err
 			}
 		}
 		pos := offsets[r.group]
@@ -154,5 +173,5 @@ func (hb *HashmapBuilder) buildLookupRuns(proc *process.Process, itr hashmap.Ite
 	}
 	copy(offsets[1:], offsets)
 	offsets[0] = 0
-	return true, checkHashBuildCanceled(proc)
+	return checkHashBuildCanceled(proc)
 }

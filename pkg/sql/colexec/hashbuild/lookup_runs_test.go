@@ -74,7 +74,7 @@ func TestLookupRuns(t *testing.T) {
 		{"recurring", func(i int) int64 { return int64(i/37%9) - 4 }, -1},
 		{"shuffled", func(i int) int64 { return int64(i * 73 % 211) }, -1},
 		{"late fragmentation", func(i int) int64 {
-			if i < n/2 {
+			if i < 3*n/4 || i > n-512 {
 				return 0
 			}
 			return int64(i % 3)
@@ -160,21 +160,25 @@ func (it cancelLookupInsert) Insert(start, count int, vecs []*vector.Vector) ([]
 }
 
 func TestLookupRunCancel(t *testing.T) {
-	keys := make([]int64, hashmap.HashMapSizeThreshHold)
-	for i := range keys {
-		keys[i] = int64(i / 32)
+	// Cancellation in the last chunk must win even when there is no
+	// room left for the dense row array. One more run starts a new chunk.
+	for _, runCount := range []int{hashmap.UnitLimit, hashmap.UnitLimit + 1} {
+		keys := make([]int64, hashmap.HashMapSizeThreshHold)
+		for i := range keys {
+			keys[i] = int64(i / (len(keys) / hashmap.UnitLimit))
+		}
+		keys[len(keys)-1] = int64(runCount - 1)
+		op, proc := lookupRunInput(t, keys, -1, uint64(len(keys)*8+96<<10))
+		hb := &op.ctr.hashmapBuilder
+		var err error
+		hb.IntHashMap, err = hashmap.NewIntHashMapWithAllocation(false, proc.Mp(), hb.mapAllocation)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(proc.Ctx)
+		proc.Ctx = ctx
+		_, err = hb.buildLookupRuns(proc, cancelLookupInsert{hb.IntHashMap.NewIterator(), cancel})
+		cancel()
+		require.ErrorIs(t, err, context.Canceled)
+		require.Positive(t, hb.GetGroupCount())
+		require.Zero(t, hb.Sels.Size())
 	}
-	op, proc := lookupRunInput(t, keys, -1, 16<<20)
-	hb := &op.ctr.hashmapBuilder
-	var err error
-	hb.IntHashMap, err = hashmap.NewIntHashMapWithAllocation(false, proc.Mp(), hb.mapAllocation)
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(proc.Ctx)
-	defer cancel()
-	proc.Ctx = ctx
-	_, err = hb.buildLookupRuns(proc, cancelLookupInsert{hb.IntHashMap.NewIterator(), cancel})
-	require.ErrorIs(t, err, context.Canceled)
-	require.Positive(t, hb.GetGroupCount())
-	require.Less(t, hb.GetGroupCount(), uint64(len(keys)/32))
-	require.Zero(t, hb.Sels.Size())
 }
