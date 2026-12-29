@@ -127,11 +127,23 @@ func (Hooks) NewReader(proc *process.Process, spec *plan.IndexSearchScan, req se
 	}, nil
 }
 
-// EmptyScan checks the zero-relevance guard of a search that does not run: a
-// NULL pattern or a dropped runtime filter returns no rows.
-func (Hooks) EmptyScan(proc *process.Process, _ *plan.IndexSearchScan, req searchplugin.Request) error {
+// EmptyScan checks the zero-relevance guard and BOOLEAN structural limits of a
+// search that does not run: a NULL pattern returns no rows, while a non-empty
+// BOOLEAN pattern dropped by a runtime filter still rejects invalid syntax limits.
+func (Hooks) EmptyScan(proc *process.Process, spec *plan.IndexSearchScan, req searchplugin.Request) error {
 	guard, _ := req.AlgoValue(fulltext.ZeroRelevanceGuardExpr)
-	return fulltext.CheckZeroRelevanceGuard(proc.Ctx, guard)
+	if err := fulltext.CheckZeroRelevanceGuard(proc.Ctx, guard); err != nil {
+		return err
+	}
+	if spec != nil && len(spec.AlgoOptions) > 0 && len(req.QueryPayload) > 0 {
+		if opts, err := ft2plan.DecodeScanOptions(spec.AlgoOptions); err == nil &&
+			opts.Mode == int64(tree.FULLTEXT_BOOLEAN) {
+			if err := fulltext2.ValidateBooleanPattern(string(req.QueryPayload)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // reader answers a MATCH over a fulltext2 index: it loads the
@@ -700,6 +712,12 @@ func (u *reader) start() (err error) {
 	}
 
 	pattern := string(u.req.QueryPayload)
+	mode := u.opts.Mode
+	if mode == int64(tree.FULLTEXT_BOOLEAN) {
+		if err := fulltext2.ValidateBooleanPattern(pattern); err != nil {
+			return err
+		}
+	}
 
 	// Prefilter pushdown: when the WHERE clause is pushed down as a membership
 	// runtime filter, use its docfilter membership. Applied INSIDE the WAND
@@ -724,7 +742,6 @@ func (u *reader) start() (err error) {
 		cacheKey = veccache.SnapshotKey(u.tblcfg.IndexTable, *ets)
 	}
 
-	mode := u.opts.Mode
 	// INCLUDE/pk prefilter predicate JSON: the planner peels a WHERE predicate on
 	// INCLUDE columns / the pk into this ivfpq-aligned JSON, which the engine evaluates
 	// against the stored per-doc values inside the WAND walk.

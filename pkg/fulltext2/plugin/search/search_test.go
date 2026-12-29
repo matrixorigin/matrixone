@@ -31,6 +31,7 @@ import (
 	searchplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/search"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -174,6 +175,18 @@ func TestEmptyScanChecksTheGuard(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
 	err = Hooks{}.EmptyScan(proc, nil, guardRequest(&plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}))
 	require.ErrorContains(t, err, "guard must be bool")
+
+	// EmptyScan rejects invalid BOOLEAN patterns when QueryPayload is non-empty,
+	// while preserving empty-result behavior for NULL/empty patterns.
+	boolSpec := scanSpec(t, ft2plan.ScanOptions{Config: "{}", Mode: int64(tree.FULLTEXT_BOOLEAN)})
+	require.NoError(t, Hooks{}.EmptyScan(proc, boolSpec, searchplugin.Request{}))
+	deepPattern := make([]byte, fulltext2.MaxBooleanNestingDepth+1)
+	for i := range deepPattern {
+		deepPattern[i] = '('
+	}
+	err = Hooks{}.EmptyScan(proc, boolSpec, searchplugin.Request{QueryPayload: deepPattern})
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
 }
 
 func TestInitMapsOutputsByName(t *testing.T) {
@@ -235,6 +248,25 @@ func TestStartRejectsBeforeSearching(t *testing.T) {
 	// about the encoding -- fail loudly rather than silently searching without the bound.
 	badRange := &reader{proc: proc, spec: &plan.IndexSearchScan{}, opts: ft2plan.ScanOptions{ScoreRange: "{not json"}}
 	require.ErrorContains(t, badRange.start(), "invalid score range")
+
+	// An invalid BOOLEAN pattern (depth > MaxBooleanNestingDepth) is rejected before any
+	// cache lookup or cold index load on both Top-K and streaming paths.
+	deep := make([]byte, fulltext2.MaxBooleanNestingDepth+1)
+	for i := range deep {
+		deep[i] = '('
+	}
+	for _, limit := range []uint64{0, 10} {
+		badBool := &reader{
+			proc:         proc,
+			spec:         &plan.IndexSearchScan{},
+			opts:         ft2plan.ScanOptions{Config: `{"index":"__never_loaded"}`, Mode: int64(tree.FULLTEXT_BOOLEAN)},
+			req:          searchplugin.Request{QueryPayload: deep},
+			plannedLimit: limit,
+		}
+		err := badBool.start()
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
+	}
 }
 
 func TestReadReportsStartErrors(t *testing.T) {

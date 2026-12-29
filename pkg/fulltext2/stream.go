@@ -228,16 +228,13 @@ func (s *Segment) streamWAND(clauses []clause, algo ScoreAlgo, gs *globalStats, 
 // All routes deliver bounded batches. Emit owns Keys on success or panic,
 // and leaves it to the producer to recycle when returning an error.
 func (idx *Index) StreamQuery(pattern []byte, boolean bool, parser string, algo ScoreAlgo, filter *prefilter, wantInclude bool, emit func(out *vectorindex.SearchOutput) error) error {
-	if idx.globalN == 0 {
-		return nil
-	}
-	sink := newStreamSink(idx, wantInclude, filter, emit)
 	p := normalizeParser(parser)
 
-	// Resolve the query the same way SearchQuery does, but prefer the streaming
-	// disjunctive path when the resolved query is a pure OR of single terms.
+	// Resolve the query the same way SearchQuery does, before empty-index early return
+	// so invalid BOOLEAN/phrase inputs fail consistently on empty and non-empty indexes.
 	var q BoolQuery
 	var haveQ bool
+	var nlSlots []phraseSlot
 	pat := string(pattern)
 	if boolean {
 		var err error
@@ -245,9 +242,20 @@ func (idx *Index) StreamQuery(pattern []byte, boolean bool, parser string, algo 
 			return err
 		}
 		haveQ = true
+	} else {
+		var err error
+		nlSlots, err = phraseSlots(pat, p)
+		if err != nil {
+			return err
+		}
+		if len(nlSlots) > MaxPhraseSlots {
+			return errPhraseTooLong(len(nlSlots))
+		}
 	}
-	// NL mode (haveQ stays false) is an exact positional phrase, not a pure disjunction,
-	// so it falls through to the materializing SearchQuery below (same phrase path).
+	if idx.globalN == 0 {
+		return nil
+	}
+	sink := newStreamSink(idx, wantInclude, filter, emit)
 
 	if haveQ {
 		if terms, ok := disjunctiveTerms(q); ok {
@@ -258,11 +266,7 @@ func (idx *Index) StreamQuery(pattern []byte, boolean bool, parser string, algo 
 		// one segment's phrase matches, freed before the next) instead of the old
 		// SearchQuery(globalN) fallback, whose bounded top-K sized to globalN
 		// materialized the whole live corpus for a low-selectivity phrase.
-		slots, err := phraseSlots(pat, p)
-		if err != nil {
-			return err
-		}
-		return idx.streamPhrase(slots, algo, filter, sink)
+		return idx.streamPhrase(nlSlots, algo, filter, sink)
 	}
 
 	// Boolean conjunctions and mixed clauses stream their admitted matches.

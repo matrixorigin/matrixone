@@ -317,13 +317,30 @@ func (s *Fulltext2Search) prepare(proc *sqlexec.SqlProcess, query any, rt vector
 		err = moerr.NewInternalError(proc.GetContext(), "fulltext2 index not loaded")
 		return
 	}
-	if s.idx.NumDocs() == 0 {
-		empty = true
-		return
-	}
 	var ok bool
 	if q, ok = query.(Fulltext2Query); !ok {
 		err = moerr.NewInternalError(proc.GetContext(), "fulltext2 search: invalid query payload")
+		return
+	}
+	if s.idx.NumDocs() == 0 {
+		// Validate BOOLEAN / NL phrase limits before the empty-index early return so
+		// invalid inputs fail identically on empty and non-empty indexes.
+		parser := normalizeParser(s.cfg.Parser)
+		if q.Boolean {
+			if _, err = buildBooleanQuery(string(q.Pattern), parser); err != nil {
+				return
+			}
+		} else if !q.BagOfWords && !q.JSONProbe {
+			var slots []phraseSlot
+			if slots, err = phraseSlots(string(q.Pattern), parser); err != nil {
+				return
+			}
+			if len(slots) > MaxPhraseSlots {
+				err = errPhraseTooLong(len(slots))
+				return
+			}
+		}
+		empty = true
 		return
 	}
 	// rt.Limit is uint; a value past MaxInt32 (an absurd pushed LIMIT) would wrap negative

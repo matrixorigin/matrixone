@@ -264,7 +264,11 @@ func (idx *Index) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter
 // SearchText tokenizes query with tok and runs an NL exact-phrase search across
 // the index.
 func (idx *Index) SearchText(query []byte, tok tokenizer.Tokenizer, algo ScoreAlgo, k int, filter *prefilter) ([]Result, error) {
-	return idx.SearchPhrase(tokenizePhraseSlots(tok, query), algo, k, filter), nil
+	slots := tokenizePhraseSlots(tok, query)
+	if len(slots) > MaxPhraseSlots {
+		return nil, errPhraseTooLong(len(slots))
+	}
+	return idx.SearchPhrase(slots, algo, k, filter), nil
 }
 
 // globalStats carries the corpus-global scoring inputs (N, average doc length, and
