@@ -2354,19 +2354,82 @@ func TestUnionAllCopiesOnlyLiveRows(t *testing.T) {
 	defer v.Free(mp)
 	w := NewVec(typ)
 	defer w.Free(mp)
-	require.NoError(t, AppendFixedList(w, []int32{1, 2, 3}, []bool{false, true, true}, mp))
-	w.GetGrouping().Add(1, 2)
-	w.SetLength(2)
+	values := make([]int32, 66)
+	values[0] = 7
+	require.NoError(t, AppendFixedList(w, values, nil, mp))
+	w.GetNulls().Add(1, 64, 65)
+	w.GetGrouping().Add(1, 63, 65)
+	w.SetLength(65)
 	union := GetUnionAllFunction(typ, mp)
 	require.NoError(t, union(v, w))
-	require.Equal(t, 1, v.GetNulls().Count())
-	require.Equal(t, 1, v.GetGrouping().Count())
-	require.NoError(t, union(v, v))
-	require.Equal(t, 4, v.Length())
-	require.Equal(t, 2, v.GetNulls().Count())
-	require.Equal(t, 2, v.GetGrouping().Count())
-	require.True(t, v.GetGrouping().Contains(3))
-	require.True(t, v.IsNull(3))
+	require.Equal(t, []uint64{1, 64}, v.GetNulls().ToArray())
+	require.Equal(t, []uint64{1, 63}, v.GetGrouping().ToArray())
+
+	// Only w still has the discarded row's flags when it appends itself.
+	for _, dst := range []*Vector{v, w} {
+		require.NoError(t, union(dst, dst))
+		require.Equal(t, 130, dst.Length())
+		require.Equal(t, int32(7), GetFixedAtWithTypeCheck[int32](dst, 65))
+		require.Equal(t, []uint64{1, 64, 66, 129}, dst.GetNulls().ToArray())
+		require.Equal(t, []uint64{1, 63, 66, 128}, dst.GetGrouping().ToArray())
+	}
+}
+
+func TestUnionAllReplacesDiscardedFlags(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() {
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, mp.OnHeapCurrNB())
+	}()
+	typ := types.T_int32.ToType()
+	flat := NewVec(typ)
+	defer flat.Free(mp)
+	require.NoError(t, AppendFixedList(flat, []int32{7, 8}, nil, mp))
+	constant, err := NewConstFixed(typ, int32(7), 2, mp)
+	require.NoError(t, err)
+	defer constant.Free(mp)
+	allNull := NewConstNull(typ, 2, mp)
+	defer allNull.Free(mp)
+	for _, tc := range []struct {
+		name      string
+		src       *Vector
+		wantNulls []uint64
+	}{
+		{"flat", flat, []uint64{0}},
+		{"constant", constant, []uint64{0}},
+		{"constant NULL", allNull, []uint64{0, 63, 64}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := NewVec(typ)
+			defer dst.Free(mp)
+			// The two overwritten rows straddle a bitmap word boundary.
+			require.NoError(t, AppendFixedList(dst, make([]int32, 65), nil, mp))
+			dst.GetNulls().Add(0, 63)
+			dst.GetGrouping().Add(1, 64)
+			dst.SetLength(63)
+			require.NoError(t, GetUnionAllFunction(typ, mp)(dst, tc.src))
+			require.Equal(t, 65, dst.Length())
+			require.Equal(t, tc.wantNulls, dst.GetNulls().ToArray())
+			require.Equal(t, []uint64{1}, dst.GetGrouping().ToArray())
+		})
+	}
+
+	t.Run("variable width after truncation to zero", func(t *testing.T) {
+		typ := types.T_varchar.ToType()
+		dst := NewVec(typ)
+		defer dst.Free(mp)
+		src := NewVec(typ)
+		defer src.Free(mp)
+		require.NoError(t, AppendBytes(dst, nil, true, mp))
+		dst.GetGrouping().Add(0)
+		dst.SetLength(0)
+		require.NoError(t, AppendBytes(src, []byte("ready"), false, mp))
+		require.NoError(t, GetUnionAllFunction(typ, mp)(dst, src))
+		require.Equal(t, "ready", dst.GetStringAt(0))
+		require.False(t, dst.GetNulls().Any())
+		require.False(t, dst.GetGrouping().Any())
+	})
 }
 
 func TestConstSetReusesDestination(t *testing.T) {

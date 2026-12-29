@@ -272,12 +272,21 @@ func (v *Vector) RollbackAppend(checkpoint AppendCheckpoint, attemptedRows int) 
 		return errors.Join(mpool.ErrAllocationAccountInvariant, moerr.NewInternalErrorNoCtx("invalid vector append checkpoint"))
 	}
 	end := max(v.length, checkpoint.length+attemptedRows)
-	nulls.RemoveRange(&v.nsp, uint64(checkpoint.length), uint64(end))
-	nulls.RemoveRange(&v.gsp, uint64(checkpoint.length), uint64(end))
+	v.clearRowFlags(checkpoint.length, end)
 	v.length = checkpoint.length
 	v.area = v.area[:checkpoint.areaLength]
 	v.sorted = checkpoint.sorted
 	return nil
+}
+
+// SetLength can leave NULL or grouping bits beyond the live rows.
+func (v *Vector) bitmapsExtendPastLength() bool {
+	return v.nsp.GetBitmap().Len() > int64(v.length) || v.gsp.GetBitmap().Len() > int64(v.length)
+}
+
+func (v *Vector) clearRowFlags(start, end int) {
+	nulls.RemoveRange(&v.nsp, uint64(start), uint64(end))
+	nulls.RemoveRange(&v.gsp, uint64(start), uint64(end))
 }
 
 // JoinAppendRollbackError preserves the original error after successful rollback.
@@ -2423,15 +2432,19 @@ func GetUnionAllFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector) err
 	}
 	return func(v, w *Vector) error {
 		if w.IsConst() {
-			if w.IsConstNull() && !w.gsp.Any() {
+			// The all-NULL shortcut overwrites NULLs but leaves grouping bits untouched.
+			if w.IsConstNull() && w.gsp.IsEmpty() && v.gsp.IsEmpty() {
 				return appendMultiFixed(v, 0, true, w.length, mp)
 			}
 			return v.UnionBatch(w, 0, w.length, nil, mp)
 		}
 		n := w.length
-		hasNulls, grouped := w.nsp.Any(), w.gsp.Any()
+		hasNulls, grouped := !w.nsp.IsEmpty(), !w.gsp.IsEmpty()
 		if err := extendWithBitmaps(v, n, mp, hasNulls, grouped); err != nil {
 			return err
+		}
+		if v.bitmapsExtendPastLength() {
+			v.clearRowFlags(v.length, v.length+n)
 		}
 		if hasNulls {
 			appendVectorBitmap(&v.nsp, &w.nsp, v.length, n)
@@ -2447,15 +2460,25 @@ func GetUnionAllFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector) err
 }
 
 func appendVectorBitmap(dst, src *nulls.Nulls, offset, length int) {
-	bits := src.GetBitmap()
+	bm := src.GetBitmap()
 	// A shortened source can still have bits past its last live row.
-	if offset == 0 && bits.Len() <= int64(length) {
+	if offset == 0 && bm.Len() <= int64(length) {
 		dst.Or(src)
 		return
 	}
-	for i := length - 1; i >= 0; i-- {
-		if bits.Contains(uint64(i)) {
-			dst.Set(uint64(offset + i))
+	// Start with the highest live bit so the destination grows at most once.
+	for i := (length+63)/64 - 1; i >= 0; i-- {
+		word := bm.Word(uint64(i))
+		if n := length - i*64; n < 64 {
+			word &= (1 << n) - 1
+		}
+		if word == 0 {
+			continue
+		}
+		base := offset + i*64
+		nulls.TryExpand(dst, base+bits.Len64(word))
+		for ; word != 0; word &= word - 1 {
+			dst.GetBitmap().Add(uint64(base + bits.TrailingZeros64(word)))
 		}
 	}
 }
@@ -2953,6 +2976,9 @@ func (v *Vector) unionBatch(w *Vector, offset int64, cnt int, flags []uint8, pay
 		return err
 	}
 
+	if v.bitmapsExtendPastLength() {
+		v.clearRowFlags(v.length, v.length+addCnt)
+	}
 	appendBatchGrouping(v, w, v.length, offset, cnt, flags)
 	if w.IsConst() {
 		oldLen := v.length
