@@ -206,6 +206,8 @@ func extractRowFromVector(ctx context.Context, vec *vector.Vector, i int, row []
 	case types.T_decimal128:
 		scale := vec.GetType().Scale
 		row[i] = vector.GetFixedAtWithTypeCheck[types.Decimal128](vec, rowIndex).Format(scale)
+	case types.T_decimal256:
+		row[i] = vector.GetFixedAtWithTypeCheck[types.Decimal256](vec, rowIndex).Format(vec.GetType().Scale)
 	case types.T_uuid:
 		row[i] = vector.GetFixedAtWithTypeCheck[types.Uuid](vec, rowIndex).String()
 	case types.T_Rowid:
@@ -223,6 +225,31 @@ func extractRowFromVector(ctx context.Context, vec *vector.Vector, i int, row []
 		return moerr.NewInternalErrorf(ctx, "extractRowFromVector : unsupported type %d", vec.GetType().Oid)
 	}
 	return nil
+}
+
+// appendExactDecimal keeps key comparisons in decimal arithmetic. A string literal
+// can trigger a float comparison and match an adjacent key.
+func appendExactDecimal(ctx context.Context, buf []byte, value string, declaredWidth int32) ([]byte, error) {
+	integer, fraction, _ := strings.Cut(value, ".")
+	// Legacy coefficients can exceed their declared precision. Ignore fractional
+	// trailing zeros so a stored 100000 in DECIMAL(65,60) remains representable.
+	fraction = strings.TrimRight(fraction, "0")
+	integerDigits := len(strings.TrimLeft(integer, "-0"))
+	width := max(int(declaredWidth), integerDigits+len(fraction), 1)
+	if width > 65 {
+		return nil, moerr.NewInternalErrorf(ctx, "CDC decimal key requires %d digits for an exact SQL literal", width)
+	}
+	literal := integer
+	if fraction != "" {
+		// A 38-place fraction needs every digit of DECIMAL128. Use a numeric
+		// literal without the leading zero: older sinks reparse even a wider
+		// string CAST through Decimal128 when assigning it to a column.
+		if integerDigits == 0 && len(fraction) == 38 {
+			return append(buf, (strings.TrimSuffix(integer, "0") + "." + fraction)...), nil
+		}
+		literal += "." + fraction
+	}
+	return fmt.Appendf(buf, "cast('%s' as decimal(%d,%d))", literal, width, len(fraction)), nil
 }
 
 func convertColIntoSql(
@@ -346,35 +373,36 @@ func convertColIntoSql(
 		sqlBuff = appendByte(sqlBuff, '\'')
 		sqlBuff = appendString(sqlBuff, value.String())
 		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_datetime:
-		value := data.(string)
+	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+		// Vector rows are preformatted, while unpacked composite keys are native.
+		switch v := data.(type) {
+		case string:
+			temp = v
+		case interface{ Format(int32) string }:
+			temp = v.Format(typ.Scale)
+		default:
+			return nil, moerr.NewInternalErrorf(ctx, "cannot format %T for CDC decimal column", data)
+		}
+		return appendExactDecimal(ctx, sqlBuff, temp, typ.Width)
+	case types.T_datetime, types.T_time, types.T_timestamp, types.T_uuid:
+		switch v := data.(type) {
+		case string:
+			temp = v
+		case types.Datetime:
+			temp = v.String2(typ.Scale)
+		case types.Time:
+			temp = v.String2(typ.Scale)
+		case types.Timestamp:
+			// Existing sinks may have interpreted UTC text in their local time zone.
+			// Without that history a timestamp predicate could delete a different key.
+			return nil, moerr.NewInternalError(ctx, "CDC cannot safely render a native TIMESTAMP composite key without the sink time zone")
+		case types.Uuid:
+			temp = v.String()
+		default:
+			return nil, moerr.NewInternalErrorf(ctx, "cannot format %T for CDC column type %s", data, typ.Oid)
+		}
 		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_time:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_timestamp:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_decimal64:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_decimal128:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_uuid:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
+		sqlBuff = appendString(sqlBuff, temp)
 		sqlBuff = appendByte(sqlBuff, '\'')
 	case types.T_Rowid:
 		value := data.(types.Rowid)

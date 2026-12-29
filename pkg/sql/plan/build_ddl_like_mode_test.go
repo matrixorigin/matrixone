@@ -977,6 +977,45 @@ func (s *partitionMetadataTestService) GetPartitionMetadata(
 	return s.meta, nil
 }
 
+func TestHashKeyPartitionNameReplay(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		kind   partition.PartitionMethod
+	}{
+		{"hash", partition.PartitionMethod_Hash},
+		{"linear hash", partition.PartitionMethod_LinearHash},
+		{"key", partition.PartitionMethod_Key},
+		{"linear key", partition.PartitionMethod_LinearKey},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			ctx := mock.CurrentContext()
+			service := &partitionMetadataTestService{meta: partition.PartitionMetadata{
+				Method: tc.kind, Description: tc.method + "(k)",
+				Partitions: []partition.Partition{{Name: "p0"}, {Name: "p1"}},
+			}}
+			ctx.GetProcess().Base.PartitionService = service
+			source, err := buildTestCreateTableStmt(mock, "create table t (k int) partition by "+tc.method+"(k) partitions 2")
+			require.NoError(t, err)
+			sql, stmt, err := constructShowCreateTableSQL(ctx, source, nil)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.Contains(t, sql, "partitions 2")
+			require.Empty(t, stmt.(*tree.CreateTable).PartitionOption.Partitions)
+
+			service.meta.Partitions[1].Name = "west`side"
+			sql, named, err := constructShowCreateTableSQL(ctx, source, nil)
+			require.NoError(t, err)
+			defer named.Free()
+			require.Contains(t, sql, "partition `p0`, partition `west``side`")
+			parts := named.(*tree.CreateTable).PartitionOption.Partitions
+			require.Len(t, parts, 2)
+			require.Equal(t, "p0", string(parts[0].Name))
+			require.Equal(t, "west`side", string(parts[1].Name))
+		})
+	}
+}
+
 func TestAlterInplaceRefreshUsesFinalIndexDefinitions(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

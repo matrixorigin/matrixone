@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 var (
@@ -449,6 +450,12 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 
 		// reset function
 		if needResetFunction {
+			// The body has already been rebound. Resolving a user CASE
+			// here would lose the guard's transparent result semantics.
+			if exprImpl.F.Func.Obj == function.SQLUDFGuardID {
+				e.Typ = exprImpl.F.Args[1].Typ
+				return e, nil
+			}
 			// Generic rebinding would turn an explicit CAST into overload 0.
 			if exprImpl.F.SyntaxExplicitCast {
 				return appendExplicitCastBeforeExpr(rule.ctx, exprImpl.F.Args[0], e.Typ)
