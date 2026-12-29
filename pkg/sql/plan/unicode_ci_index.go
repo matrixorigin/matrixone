@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -26,7 +27,11 @@ import (
 // A released index may contain raw text despite a COLLATE declaration.
 // Only opt new single-column keys into the weight representation. Never
 // reinterpret the stored bytes of an unmarked index on upgrade.
-const unicodeCIIndexVersion = "utf8mb4_unicode_ci_v1"
+const (
+	unicodeCIIndexVersion = "utf8mb4_unicode_ci_v1"
+	generalCIIndexVersion = "utf8mb4_general_ci_v1"
+	binPadIndexVersion    = "utf8mb4_bin_pad_v1"
+)
 
 type uniqueIndexEncoding struct {
 	columnCollations   map[string]string
@@ -34,45 +39,85 @@ type uniqueIndexEncoding struct {
 	rawUnique          map[string]bool
 }
 
-// Decide the marker and physical key type together, after prefix and order
-// options have been recorded. All three ways to create a UNIQUE use this path.
-func (enc uniqueIndexEncoding) markUnicodeCIIndex(idx *IndexDef, key *ColDef) error {
-	if !idx.Unique || len(idx.Parts) != 1 || idx.IndexAlgoParams != "" ||
-		types.T(key.Typ.Id) != types.T_varchar || enc.columnCollations[idx.Parts[0]] != "utf8mb4_unicode_ci" ||
-		enc.rawUnique[sqlcompat.ToLower(idx.IndexName)] {
-		return nil
+// Only order metadata may coexist with a new full-column weight marker.
+func fullTextKeyParams(raw string) bool {
+	if raw == "" {
+		return true
 	}
-	params, err := catalog.IndexParamsMapToJsonString(map[string]string{"key_encoding": unicodeCIIndexVersion})
+	var params map[string]string
+	if json.Unmarshal([]byte(raw), &params) != nil || len(params) != 1 {
+		return false
+	}
+	order := params[catalog.IndexAlgoParamKeyPartOrder]
+	return order == "D" || order == "A"
+}
+
+func textWeightVersionForType(typ Type, collation string) string {
+	if types.T(typ.Id) != types.T_varchar {
+		return ""
+	}
+	switch {
+	case collation == "utf8mb4_unicode_ci":
+		return unicodeCIIndexVersion
+	case typ.EnumEncoding == types.EnumCollationGeneralCI:
+		return generalCIIndexVersion
+	case typ.Scale == types.UTF8MB4BinColumnScale:
+		return binPadIndexVersion
+	default:
+		return ""
+	}
+}
+
+// Mark a new full-column UNIQUE after resolving prefix and order options.
+// Only the hidden key, never the source VARCHAR, needs a binary storage type.
+func (enc uniqueIndexEncoding) markTextWeightIndex(idx *IndexDef, typ Type) (bool, error) {
+	if !idx.Unique || len(idx.Parts) != 1 || !fullTextKeyParams(idx.IndexAlgoParams) ||
+		enc.rawUnique[sqlcompat.ToLower(idx.IndexName)] {
+		return false, nil
+	}
+	version := textWeightVersionForType(typ, enc.columnCollations[idx.Parts[0]])
+	if version == "" {
+		return false, nil
+	}
+	return true, setTextWeightVersion(idx, version)
+}
+
+func setTextWeightVersion(idx *IndexDef, version string) error {
+	values := make(map[string]string)
+	if idx.IndexAlgoParams != "" {
+		if err := json.Unmarshal([]byte(idx.IndexAlgoParams), &values); err != nil {
+			return err
+		}
+	}
+	if version == "" {
+		delete(values, "key_encoding")
+		if len(values) == 0 {
+			idx.IndexAlgoParams = ""
+			return nil
+		}
+	} else {
+		values["key_encoding"] = version
+	}
+	params, err := catalog.IndexParamsMapToJsonString(values)
 	if err != nil {
 		return err
 	}
 	idx.IndexAlgoParams = params
-	key.Typ = Type{Id: int32(types.T_varbinary), Width: types.MaxVarcharLen}
 	return nil
 }
 
 // AlterCopyRawUniqueIndexes preserves the physical representation of surviving
 // raw VARCHAR keys. RENAME changes the logical name and DROP/ADD can reuse
 // it. Match the hidden table and column identity, then record the target name.
-func AlterCopyRawUniqueIndexes(ctx context.Context, source, target *TableDef) map[string]bool {
+func AlterCopyRawUniqueIndexes(_ context.Context, source, target *TableDef) map[string]bool {
 	var raw map[string]bool
-	var collations map[string]string
 	for _, old := range source.GetIndexes() {
-		if !old.Unique || len(old.Parts) != 1 || old.IndexAlgoParams != "" || old.IndexTableName == "" {
-			continue
-		}
-		if collations == nil {
-			collations, _ = declaredColumnCollations(ctx, source)
-			if len(collations) == 0 {
-				return nil
-			}
-		}
-		if collations[old.Parts[0]] != "utf8mb4_unicode_ci" {
+		if !old.Unique || len(old.Parts) != 1 || !fullTextKeyParams(old.IndexAlgoParams) || old.IndexTableName == "" {
 			continue
 		}
 		for _, idx := range target.GetIndexes() {
 			if idx.IndexTableName != old.IndexTableName ||
-				!idx.Unique || len(idx.Parts) != 1 || idx.IndexAlgoParams != "" {
+				!idx.Unique || len(idx.Parts) != 1 || !fullTextKeyParams(idx.IndexAlgoParams) {
 				continue
 			}
 			src, dst := FindColumn(source.Cols, old.Parts[0]), FindColumn(target.Cols, idx.Parts[0])
@@ -90,27 +135,69 @@ func AlterCopyRawUniqueIndexes(ctx context.Context, source, target *TableDef) ma
 	return raw
 }
 
-// IsUnicodeCIIndex reports whether backfill and DML must use Unicode weights.
-func IsUnicodeCIIndex(idx *IndexDef) bool {
-	if idx == nil || !idx.Unique || len(idx.Parts) != 1 || !strings.Contains(idx.IndexAlgoParams, unicodeCIIndexVersion) {
-		return false
+// Only a versioned marker selects a weight key. Never infer it from a
+// column declaration when reading an existing index.
+func textWeightTransform(idx *IndexDef) int {
+	if idx == nil || !idx.Unique || len(idx.Parts) != 1 || !strings.Contains(idx.IndexAlgoParams, "key_encoding") {
+		return 0
 	}
 	params, err := catalog.IndexParamsStringToMap(idx.IndexAlgoParams)
-	return err == nil && params["key_encoding"] == unicodeCIIndexVersion
+	if err != nil {
+		return 0
+	}
+	return textWeightTransformForVersion(params["key_encoding"])
 }
 
-// Positive values select a legacy prefix transform (substring).
-// unicodeCIWeightPart (-1) denotes a full-column Unicode CI weight key.
-// Values <= binaryPrefixBytesV1Base (-2) encode a bytes_v1 prefix transform
-// with length = -transform - 1. Negative encodings are local to the planner
-// binder and are never persisted.
+func textWeightTransformForVersion(version string) int {
+	switch version {
+	case unicodeCIIndexVersion:
+		return unicodeCIWeightPart
+	case generalCIIndexVersion:
+		return generalCIWeightPart
+	case binPadIndexVersion:
+		return binPadWeightPart
+	}
+	return 0
+}
+
+// Use the same comparison for INPLACE eligibility and COPY reconstruction.
+// An unmarked released key must remain raw even when the column is widened.
+func textWeightChange(idx *IndexDef, typ Type, collation string) (string, bool) {
+	old := textWeightTransform(idx)
+	if old == 0 {
+		return "", false
+	}
+	version := textWeightVersionForType(typ, collation)
+	return version, old != textWeightTransformForVersion(version)
+}
+
+func IsUnicodeCIIndex(idx *IndexDef) bool { return textWeightTransform(idx) == unicodeCIWeightPart }
+
+// IndexWeightFunction gives backfill the same key expression as DML.
+func IndexWeightFunction(idx *IndexDef) string { return weightFunction(textWeightTransform(idx)) }
+func weightFunction(transform int) string {
+	switch transform {
+	case unicodeCIWeightPart:
+		return "_unicode_ci_key"
+	case generalCIWeightPart:
+		return "_enum_general_ci_key"
+	case binPadWeightPart:
+		return "_collation_utf8_bin_key"
+	}
+	return ""
+}
+
+// Positive numbers are legacy prefixes. Negative entries are planner-local
+// transforms. Reserve three for full weights and encode byte prefixes below.
 const (
 	unicodeCIWeightPart     = -1
-	binaryPrefixBytesV1Base = -2
+	generalCIWeightPart     = -2
+	binPadWeightPart        = -3
+	binaryPrefixBytesV1Base = -4
 )
 
 func encodeBinaryPrefixBytesV1Transform(length int) int {
-	return -length - 1
+	return binaryPrefixBytesV1Base - length + 1
 }
 
 func decodeIndexPrefixTransform(transform int) (length int, binaryBytesV1 bool) {
@@ -118,14 +205,14 @@ func decodeIndexPrefixTransform(transform int) (length int, binaryBytesV1 bool) 
 		return transform, false
 	}
 	if transform <= binaryPrefixBytesV1Base {
-		return -transform - 1, true
+		return binaryPrefixBytesV1Base - transform + 1, true
 	}
 	return 0, false
 }
 
 func indexPartTransforms(idx *IndexDef) (map[string]int, error) {
-	if IsUnicodeCIIndex(idx) {
-		return map[string]int{idx.Parts[0]: unicodeCIWeightPart}, nil
+	if transform := textWeightTransform(idx); transform != 0 {
+		return map[string]int{idx.Parts[0]: transform}, nil
 	}
 	prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idx.IndexAlgoParams)
 	if err != nil {

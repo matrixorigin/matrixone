@@ -107,10 +107,18 @@ func isIdentifier(s string) bool {
 }
 
 func ParseJsonPath(path string) (p Path, err error) {
+	p, _, err = ParseJsonPathWithOffset(path)
+	return
+}
+
+// ParseJsonPathWithOffset also returns the byte position reached by the parser.
+func ParseJsonPathWithOffset(path string) (p Path, offset int, err error) {
 	pg := newPathGenerator(path)
+	defer func() { offset = pg.pos }()
 	pg.trimSpace()
 	if !pg.hasNext() || pg.next() != '$' {
 		err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
+		return
 	}
 	pg.trimSpace()
 	subPaths := make([]subPath, 0, 8)
