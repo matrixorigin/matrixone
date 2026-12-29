@@ -805,6 +805,7 @@ func TestAlterTemporaryTableRenamePublishesBeforeResetCommit(t *testing.T) {
 type alterCopyInsertSpyExecutor struct {
 	insertSQL       string
 	insertErr       error
+	insertResult    executor.Result
 	insertCtx       context.Context
 	insertOption    executor.StatementOption
 	results         map[string]executor.Result
@@ -1193,7 +1194,7 @@ func (e *alterCopyInsertSpyExecutor) Exec(
 	if sql == e.insertSQL {
 		e.insertCtx = ctx
 		e.insertOption = opts.StatementOption()
-		return executor.Result{}, e.insertErr
+		return e.insertResult, e.insertErr
 	}
 	if e.errs != nil {
 		if err, ok := e.errs[sql]; ok {
@@ -1555,8 +1556,9 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 				caseErr = tc.insertErr
 			}
 			spyExec := &alterCopyInsertSpyExecutor{
-				insertSQL: alterTable.InsertTmpDataSql,
-				insertErr: caseErr,
+				insertSQL:    alterTable.InsertTmpDataSql,
+				insertErr:    caseErr,
+				insertResult: executor.Result{AffectedRows: 17},
 			}
 			if tc.convertedGenerated != "" {
 				spyExec.errs = map[string]error{generatedScan: errors.New("obsolete generated expression was checked")}
@@ -1575,6 +1577,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, caseErr)
 			}
+			require.Zero(t, c.getAffectedRows(), "failed copy must not publish executor count")
 			require.NotContains(t, spyExec.executedSQLs, generatedScan)
 			require.NotNil(t, spyExec.insertCtx)
 			assert.Equal(t, tc.wantPipelineFlush, spyExec.insertCtx.Value(ioutil.PipelineFlushKey) == true)
