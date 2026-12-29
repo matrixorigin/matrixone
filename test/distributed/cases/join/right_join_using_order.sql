@@ -87,6 +87,15 @@ deallocate prepare issue_32599_ins;
 set @issue_32599_p = null, @issue_32599_q = null;
 select * from issue_32599_num;
 
+-- The implicit heading 1 is a common column. rv must still bind to slot two.
+delete from issue_32599_num;
+prepare issue_32599_key from 'insert into issue_32599_num(lv,rv) select * from (select 1) l natural right join (select ? + ? as rv, 1) r';
+set @issue_32599_p = 1.0023, @issue_32599_q = 2.0034;
+execute issue_32599_key using @issue_32599_p, @issue_32599_q;
+deallocate prepare issue_32599_key;
+set @issue_32599_p = null, @issue_32599_q = null;
+select lv,rv from issue_32599_num;
+
 -- error ER_BAD_FIELD_ERROR
 select missing_col from issue_32599_v;
 select * from issue_32599_v where c = 3;

@@ -1985,12 +1985,7 @@ func (b *baseBinder) numericScalarStatementOutputs(
 					continue
 				}
 			}
-			col := ""
-			if selectExpr.As != nil && !selectExpr.As.Empty() {
-				col = sqlcompat.ToLower(selectExpr.As.Origin())
-			} else if name, ok := selectExpr.Expr.(*tree.UnresolvedName); ok {
-				col = sqlcompat.ToLower(name.ColName())
-			}
+			_, heading := scalarSelectExpr(selectExpr)
 			scan, err := b.numericAstTypesInternal(
 				selectExpr.Expr,
 				depth,
@@ -2001,7 +1996,7 @@ func (b *baseBinder) numericScalarStatementOutputs(
 			if err != nil {
 				return nil, nil, false, err
 			}
-			cols = append(cols, col)
+			cols = append(cols, sqlcompat.ToLower(heading))
 			scans = append(scans, scan)
 		}
 		return cols, scans, true, nil

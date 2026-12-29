@@ -29,6 +29,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// A prepared assignment and a scalar subquery infer types before the SELECT
+// is bound. Check both against the same independently specified visible schema.
+func requireStarOrder(t *testing.T, sql string, want []string) {
+	t.Helper()
+	optimizer := NewMockOptimizer(false)
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	source := stmt.(*tree.Select)
+	builder := NewQueryBuilder(plan.Query_SELECT, optimizer.CurrentContext(), true, false)
+	ctx := NewBindContext(builder, nil)
+	require.Equal(t, want, numericProjectionOutputNames(builder, source, ctx, make(map[*tree.Select]bool)))
+	binder := NewProjectionBinder(builder, ctx, nil)
+	names, _, ok, err := binder.numericScalarSelectOutputs(source, 0, make(map[*tree.Select]bool), nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, want, names)
+
+	p, err := runOneStmt(optimizer, t, sql)
+	require.NoError(t, err)
+	require.Equal(t, want, p.GetQuery().Headings)
+}
+
 func TestUnqualifiedStarJoinUsingOrder(t *testing.T) {
 	tests := []struct {
 		name string
@@ -96,10 +119,7 @@ func TestUnqualifiedStarJoinUsingOrder(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false)
-			p, err := runOneStmt(optimizer, t, test.sql)
-			require.NoError(t, err)
-			require.Equal(t, test.want, p.GetQuery().Headings)
+			requireStarOrder(t, test.sql, test.want)
 		})
 	}
 }
@@ -358,15 +378,22 @@ func TestNaturalJoinVisibleColumnOrder(t *testing.T) {
 			"select * from (select 10 as C, 1 as b) l natural join (select 2 as a, 1 as B, 10 as c) r",
 			[]string{"c", "b", "a"},
 		},
+		{"implicit key", "select * from (select 1) l natural right join (select 2 as v, 1) r", []string{"1", "v"}},
+		{"quoted key", "select * from (select 1 as `K X`) l natural right join (select 2 as v, 1 as `k x`) r", []string{"k x", "v"}},
+		{"expression key", "select * from (select (1 + 2)) l natural right join (select 2 as v, 1 + 2) r", []string{"1 + 2", "v"}},
+		{
+			"derived full using under natural right",
+			"select * from (select * from (select 2 as a, 1 as b, 4 as x) l full join " +
+				"(select 3 as b, 5 as a, 8 as y) r using (b,a)) d natural right join (select 5 as a, 3 as b, 7 as z) t",
+			[]string{"a", "b", "z", "x", "y"},
+		},
 		{"no common columns", "select * from (select 10 as c) l natural join (select 2 as a) r", []string{"c", "a"}},
 		{"explicit using order unchanged", "select * from " + left + " join " + right + " using (b, c)", []string{"b", "c", "a"}},
 		{"qualified stars unchanged", "select l.*, r.* from " + left + " natural join " + right, []string{"c", "b", "a", "b", "c"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false), t, test.sql)
-			require.NoError(t, err)
-			require.Equal(t, test.want, p.GetQuery().Headings)
+			requireStarOrder(t, test.sql, test.want)
 		})
 	}
 }

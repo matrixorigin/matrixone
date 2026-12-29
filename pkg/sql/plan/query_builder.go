@@ -6570,10 +6570,6 @@ func numericProjectionStatementOutputNames(
 		}
 		names := make([]string, 0, len(clause.Exprs))
 		for _, expr := range clause.Exprs {
-			if expr.As != nil && !expr.As.Empty() {
-				names = append(names, sqlcompat.ToLower(expr.As.Origin()))
-				continue
-			}
 			switch item := expr.Expr.(type) {
 			case tree.UnqualifiedStar:
 				if clause.From == nil || len(clause.From.Tables) != 1 {
@@ -6587,6 +6583,7 @@ func numericProjectionStatementOutputNames(
 				for _, output := range outputs {
 					names = append(names, output.name)
 				}
+				continue
 			case *tree.UnresolvedName:
 				if item.Star {
 					sourceIdx := uniqueNumericStarSource(sources, item.ColName())
@@ -6594,12 +6591,11 @@ func numericProjectionStatementOutputNames(
 						return nil
 					}
 					names = append(names, sources[sourceIdx].outputNames...)
-				} else {
-					names = append(names, sqlcompat.ToLower(item.ColName()))
+					continue
 				}
-			default:
-				names = append(names, "")
 			}
+			_, heading := scalarSelectExpr(expr)
+			names = append(names, sqlcompat.ToLower(heading))
 		}
 		return names
 	default:
@@ -10868,6 +10864,38 @@ func makeHelpFuncForTimeWindow(astTimeWindow *tree.TimeWindow) (*helpFunc, error
 	return h, nil
 }
 
+// scalarSelectExpr returns the expression to bind and its visible heading,
+// before qualification changes it. Derived-table type inference needs exactly
+// this heading: even an unaliased expression can be a NATURAL JOIN key.
+func scalarSelectExpr(item tree.SelectExpr) (tree.Expr, string) {
+	expr := item.Expr
+	if literal, ok := expr.(*tree.NumVal); ok && literal.ValType == tree.P_null {
+		// SELECT exposes NULL as text. Keep the caller's AST reusable.
+		copy := *literal
+		copy.ValType = tree.P_nulltext
+		expr = &copy
+	}
+	if item.As != nil && !item.As.Empty() {
+		return expr, item.As.Origin()
+	}
+	switch e := expr.(type) {
+	case *tree.UnresolvedName:
+		return expr, e.ColNameOrigin()
+	case *tree.NumVal:
+		return expr, tree.String(e, dialect.MYSQL)
+	}
+	// Parentheses may carry COLLATE. Strip them only for the heading.
+	display := expr
+	if item.DisplayExpr != nil {
+		display = item.DisplayExpr
+	}
+	display = unwrapParenExpr(display)
+	if name, ok := nameConstHeading(display); ok {
+		return expr, name
+	}
+	return expr, tree.String(display, dialect.MYSQL)
+}
+
 func appendSelectList(
 	builder *QueryBuilder,
 	ctx *BindContext,
@@ -10921,77 +10949,27 @@ func appendSelectList(
 
 			ctx.sampleFunc.SetStartOffset(oldLen, sampleCount)
 
-		case *tree.UnresolvedName:
-			if expr.Star {
+		default:
+			if name, ok := selectExpr.Expr.(*tree.UnresolvedName); ok && name.Star {
 				// Star names omit the '*' part, so db.table.* occupies slots 1 and 0.
-				cols, names, err := ctx.unfoldStar(builder.GetContext(), expr.TblName(), expr.ColName(), accountId == catalog.System_Account)
+				cols, names, err := ctx.unfoldStar(builder.GetContext(), name.TblName(), name.ColName(), accountId == catalog.System_Account)
 				if err != nil {
 					return nil, err
 				}
 				selectList = append(selectList, cols...)
 				ctx.headings = append(ctx.headings, names...)
-			} else {
-				if selectExpr.As != nil && !selectExpr.As.Empty() {
-					ctx.headings = append(ctx.headings, selectExpr.As.Origin())
-				} else {
-					ctx.headings = append(ctx.headings, expr.ColNameOrigin())
-				}
+				break
+			}
 
-				newExpr, err := ctx.qualifyColumnNames(expr, NoAlias)
+			value, heading := scalarSelectExpr(selectExpr)
+			ctx.headings = append(ctx.headings, heading)
+			if _, literal := value.(*tree.NumVal); !literal {
+				value, err = ctx.qualifyColumnNames(value, NoAlias)
 				if err != nil {
 					return nil, err
 				}
-
-				selectList = append(selectList, tree.SelectExpr{
-					Expr: newExpr,
-					As:   selectExpr.As,
-				})
 			}
-		case *tree.NumVal:
-			if expr.ValType == tree.P_null {
-				// SELECT exposes an untyped NULL as text. Do not rewrite the
-				// caller's AST: it can also be used by SET or a prepared plan.
-				copy := *expr
-				copy.ValType = tree.P_nulltext
-				expr = &copy
-			}
-
-			if selectExpr.As != nil && !selectExpr.As.Empty() {
-				ctx.headings = append(ctx.headings, selectExpr.As.Origin())
-			} else {
-				ctx.headings = append(ctx.headings, tree.String(expr, dialect.MYSQL))
-			}
-
-			selectList = append(selectList, tree.SelectExpr{
-				Expr: expr,
-				As:   selectExpr.As,
-			})
-		default:
-			if selectExpr.As != nil && !selectExpr.As.Empty() {
-				ctx.headings = append(ctx.headings, selectExpr.As.Origin())
-			} else {
-				// Parentheses may carry COLLATE. Strip them for the heading
-				// only, keeping the complete expression for binding.
-				headingExpr := unwrapParenExpr(expr)
-				if selectExpr.DisplayExpr != nil {
-					headingExpr = unwrapParenExpr(selectExpr.DisplayExpr)
-				}
-				if heading, ok := nameConstHeading(headingExpr); ok {
-					ctx.headings = append(ctx.headings, heading)
-				} else {
-					ctx.headings = append(ctx.headings, tree.String(headingExpr, dialect.MYSQL))
-				}
-			}
-
-			newExpr, err := ctx.qualifyColumnNames(expr, NoAlias)
-			if err != nil {
-				return nil, err
-			}
-
-			selectList = append(selectList, tree.SelectExpr{
-				Expr: newExpr,
-				As:   selectExpr.As,
-			})
+			selectList = append(selectList, tree.SelectExpr{Expr: value, As: selectExpr.As})
 		}
 		if ctx.normalizeGroupingSetDistinct {
 			// Qualification of a bare merged USING column and unqualified
