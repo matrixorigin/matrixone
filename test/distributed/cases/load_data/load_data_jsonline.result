@@ -193,13 +193,24 @@ select * from jsonline_t4;
 null  ¦  null  ¦  null  ¦  null
 create table jsonline_t5 (a char(225),b varchar(225),c text,d varchar(225));
 load data infile{'filepath'='$resources/load_data/char_varchar_1.jl','format'='jsonline','jsondata'='object'}into table jsonline_t5;
-invalid input: the attr a is not in json
+JSON object starting at line 1 is missing column "a"
 select * from jsonline_t5;
 ➤ a[1,225,0]  ¦  b[12,-1,0]  ¦  c[12,0,0]  ¦  d[12,-1,0]
 drop table jsonline_t5;
 create table jsonline_t5 (col1 char(225),col2 varchar(225),col3 text,col4 varchar(225),col5 int default 10);
 load data infile{'filepath'='$resources/load_data/char_varchar_1.jl','format'='jsonline','jsondata'='object'}into table jsonline_t5;
-internal error: the table column is larger than input data column
+JSON object starting at line 1 is missing column "col5"
+load data inline format='jsonline', data='{"col1":"a","col2":"b","col3":"c","col4":"d","col5":1}\n{"col1":"a","col2":"b","col3":"c","col4":"d","other":2}', jsontype='object' into table jsonline_t5;
+JSON object starting at line 2 is missing column "col5"
+load data inline format='jsonline', data='["a","b","c","d"]', jsontype='array' into table jsonline_t5;
+JSON array starting at line 1 is missing column "col5" at position 5
+select count(*) from jsonline_t5;
+➤ count(*)[-5,64,0]  𝄀
+0
+load data inline format='jsonline', data='{"col1":"a"}', jsontype='object' into table jsonline_t5 (col1);
+select col5 from jsonline_t5;
+➤ col5[4,32,0]  𝄀
+10
 create table jsonline_t6 (col1 char(225),col2 varchar(225),col4 varchar(225));
 load data infile{'filepath'='$resources/load_data/char_varchar_1.jl','format'='jsonline','jsondata'='object'}into table jsonline_t6;
 select * from jsonline_t6 where col1='a';
