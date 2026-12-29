@@ -177,7 +177,7 @@ func BenchmarkExactScanRangeTypes(b *testing.B) {
 	benchExactRange[int64](b, types.T_int64, 8192)
 	benchExactRange[types.Decimal64](b, types.T_decimal64, 8192)
 	benchExactRange[uint64](b, types.T_uint64, 8192)
-	for _, n := range []int{8, 63, 100} {
+	for _, n := range []int{1, 4, 8, 16, 32, 63, 64, 100} {
 		benchExactRange[int32](b, types.T_int32, n)
 	}
 }
