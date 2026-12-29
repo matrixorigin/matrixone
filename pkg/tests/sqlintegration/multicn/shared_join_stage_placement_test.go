@@ -221,4 +221,24 @@ func testJoinCoordinatorStage(t *testing.T, cluster embed.Cluster) {
 		}
 	}
 
+	// Vary only the planner's estimates. All deliveries must preserve the
+	// same duplicate matches and NULL payload across real CN boundaries.
+	plan.SetForceScanOnMultiCN(false)
+	patch := func(table string, rows, blocks int) {
+		t.Helper()
+		const stats = `{"table_cnt":%d,"block_number":%d,"accurate_object_number":128,"approx_object_number":128,"ndv_map":{"k":3000000},"min_val_map":{"k":1},"max_val_map":{"k":3000000}}`
+		query(t, fmt.Sprintf("select table_cnt from table_stats('%s.%s','patch','%s') g",
+			schema, table, fmt.Sprintf(stats, rows, blocks)))
+	}
+	const joinSQL = "select a.id,c.rid,c.v from a join c on a.k=c.k order by a.id,c.rid"
+	const matches = "1\t11\t1\n1\t12\t3\n2\t11\t1\n2\t12\t3\n3\t13\tNULL\n"
+	for _, probe := range []struct{ rows, blocks int }{
+		{3_000_000, 4096},  // similar inputs
+		{30_000_000, 4096}, // small build, distributed probe
+		{30_000_000, 1},    // coordinator probe
+	} {
+		patch("a", probe.rows, probe.blocks)
+		patch("c", 3_000_000, 512)
+		require.Equal(t, matches, query(t, joinSQL), "probe=%+v", probe)
+	}
 }

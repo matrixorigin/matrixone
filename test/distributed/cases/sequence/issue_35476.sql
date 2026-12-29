@@ -182,6 +182,12 @@ create sequence s_generated_chain as bigint start with 1 no cycle;
 update generated_chain_t set n=nextval('s_generated_chain') order by v limit 1;
 select v,n,g1,g2 from generated_chain_t order by v;
 select cast(nextval('s_generated_chain') as signed) as next_value;
+
+-- #36772: without LIMIT the entire chain must still reuse one assignment.
+update generated_chain_t set n=nextval('s_generated_chain') where v=2;
+select n,g1,g2 from generated_chain_t where v=2;
+select last_seq_num from s_generated_chain;
+
 create table generated_cast_t(v int primary key, n bigint, g varchar(16) generated always as (cast(n as char)) stored);
 insert into generated_cast_t(v,n) values(1,null),(2,null),(3,null);
 create sequence s_generated_cast as bigint start with 1 no cycle;
