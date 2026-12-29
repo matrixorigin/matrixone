@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -2430,6 +2431,8 @@ func TestQueryPublicationSnapshotRestoreUsesHistoricalSource(t *testing.T) {
 	for _, target := range []uint32{17, 29} {
 		background := &backgroundExecTest{}
 		background.init()
+		masterSQL := fmt.Sprintf(checkTableIsMasterFormat, quoteSQLStringLiteral(tbl.dbName), quoteSQLStringLiteral(tbl.tblName))
+		background.sql2result[masterSQL] = newMrsForRestoreStringRows([]string{"db_name", "table_name"}, nil)
 		bh := &queryPublicationSnapshotExecutor{backgroundExecTest: background, t: t, source: 17, target: target}
 		accountTables := map[string]*tableInfo{"app.parent": tbl}
 		err := restoreTablesWithFk(ctx, "", bh, "sp", []string{"app.parent"}, accountTables, 17, target, 42)
@@ -2439,6 +2442,52 @@ func TestQueryPublicationSnapshotRestoreUsesHistoricalSource(t *testing.T) {
 			require.Zero(t, bh.restoreCalls)
 		} else {
 			require.Equal(t, 1, bh.restoreCalls)
+		}
+	}
+}
+
+func TestValidateRestoreTableTargetMatrix(t *testing.T) {
+	// Distinct literal boundaries, catalog identities, and result shapes.
+	names := []struct{ name, literal string }{
+		{"plain", "'plain'"}, {"two words", "'two words'"},
+		{"dash-name", "'dash-name'"}, {"中", "'中'"},
+		{"a'b", "'a''b'"}, {"a`b", "'a`b'"},
+		{`a\b`, `'a\\b'`}, {`a\'b`, `'a\\''b'`},
+		{"UPPER", "'UPPER'"}, {"select", "'select'"},
+	}
+	for _, db := range names {
+		for _, table := range names {
+			for _, account := range []uint32{0, 1, 7, 10001} {
+				for _, rows := range []int{-1, 0, 1, 3} {
+					t.Run(fmt.Sprintf("%s/%s/account-%d/rows-%d", db.name, table.name, account, rows), func(t *testing.T) {
+						ctx := defines.AttachAccountId(context.Background(), 999)
+						sql := "select db_name, table_name from mo_catalog.mo_foreign_keys where refer_db_name = " + db.literal + " and refer_table_name = " + table.literal
+						bh := &backgroundExecTest{}
+						bh.init()
+						wantErr := errors.New("FK catalog read failed")
+						if rows < 0 {
+							bh.sql2err[sql] = wantErr
+						} else {
+							var values [][]interface{}
+							for i := 0; i < rows; i++ {
+								values = append(values, []interface{}{db.name, fmt.Sprintf("child%d", i)})
+							}
+							bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"db_name", "table_name"}, values)
+						}
+						err := validateRestoreTableTarget(ctx, "", bh, "snapshot", db.name, table.name, account)
+						switch {
+						case rows < 0:
+							require.ErrorIs(t, err, wantErr)
+						case rows == 0:
+							require.NoError(t, err)
+						default:
+							require.EqualError(t, err, fmt.Sprintf("not supported: can not restore table '%s.%s' referenced by some foreign key constraint", db.name, table.name))
+						}
+						require.Equal(t, []string{sql}, bh.executedSQLs)
+						require.Equal(t, []uint32{account}, bh.executionAccountIDs)
+					})
+				}
+			}
 		}
 	}
 }

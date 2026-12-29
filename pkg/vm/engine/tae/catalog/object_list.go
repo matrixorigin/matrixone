@@ -99,15 +99,23 @@ func visibleObjectEntryLess(a, b *ObjectEntry) bool {
 	return bytes.Compare(a.ObjectShortName()[:], b.ObjectShortName()[:]) < 0
 }
 
-func NewObjectList(isTombstone bool) *ObjectList {
-	list := &ObjectList{
-		objectID_index: make(map[types.Objectid]objectListIndex),
-		isTombstone:    isTombstone,
+var emptyObjectListTrees = &objectListTrees{
+	all:     newObjectEntryTree(),
+	visible: newObjectEntryTreeWithLess(visibleObjectEntryLess),
+}
+
+func (t *objectListTrees) copyForWrite() (*btree.BTreeG[*ObjectEntry], *btree.BTreeG[*ObjectEntry]) {
+	// Copy changes the source tree's copy-on-write state. Different lists
+	// do not share a writer lock, so never Copy the shared empty snapshot.
+	if t == emptyObjectListTrees {
+		return newObjectEntryTree(), newObjectEntryTreeWithLess(visibleObjectEntryLess)
 	}
-	list.trees.Store(&objectListTrees{
-		all:     newObjectEntryTree(),
-		visible: newObjectEntryTreeWithLess(visibleObjectEntryLess),
-	})
+	return t.all.Copy(), t.visible.Copy()
+}
+
+func NewObjectList(isTombstone bool) *ObjectList {
+	list := &ObjectList{isTombstone: isTombstone}
+	list.trees.Store(emptyObjectListTrees)
 	return list
 }
 
@@ -214,8 +222,7 @@ func (l *ObjectList) UpdateReplayTs(entry *ObjectEntry, ts types.TS) *ObjectEntr
 		panic("replay object index not found")
 	}
 	oldTrees := l.loadTrees()
-	newTree := oldTrees.all.Copy()
-	newVisibleTree := oldTrees.visible.Copy()
+	newTree, newVisibleTree := oldTrees.copyForWrite()
 	var oldKey ObjectEntry
 	initObjectListKey(&oldKey, oldIndex.group, oldIndex.ts, entry.ID())
 	if _, deleted := newTree.Delete(&oldKey); !deleted {
@@ -269,6 +276,9 @@ func (l *ObjectList) modify(del, ins, updated *ObjectEntry) (deleted, replaced1,
 }
 
 func (l *ObjectList) modifyLocked(del, ins, updated *ObjectEntry) (deleted, replaced1, replaced2 bool) {
+	if l.objectID_index == nil {
+		l.objectID_index = make(map[objectio.ObjectId]objectListIndex)
+	}
 	oldIndex, existed := l.objectID_index[*ins.ID()]
 	l.objectID_index[*ins.ID()] = objectListIndex{
 		ts:    ins.ObjectListCommitTS(),
@@ -276,8 +286,7 @@ func (l *ObjectList) modifyLocked(del, ins, updated *ObjectEntry) (deleted, repl
 	}
 
 	oldTrees := l.loadTrees()
-	newTree := oldTrees.all.Copy()
-	newVisibleTree := oldTrees.visible.Copy()
+	newTree, newVisibleTree := oldTrees.copyForWrite()
 
 	if del != nil {
 		if del.IsTombstone != l.isTombstone {
@@ -441,8 +450,7 @@ func (l *ObjectList) DeleteAllEntries(id *objectio.ObjectId) error {
 		return nil
 	}
 	oldTrees := l.loadTrees()
-	newTree := oldTrees.all.Copy()
-	newVisibleTree := oldTrees.visible.Copy()
+	newTree, newVisibleTree := oldTrees.copyForWrite()
 	objs := l.getNodesSnap(newTree, index, id, false)
 	for _, obj := range objs {
 		newTree.Delete(obj)
@@ -469,8 +477,7 @@ func (l *ObjectList) UpdateCreateTS(id *objectio.ObjectId, ts types.TS) (*Object
 		return nil, moerr.GetOkExpectedEOB()
 	}
 	oldTrees := l.loadTrees()
-	newTree := oldTrees.all.Copy()
-	newVisibleTree := oldTrees.visible.Copy()
+	newTree, newVisibleTree := oldTrees.copyForWrite()
 	nodes := l.getNodesSnap(newTree, oldIndex, id, true)
 	if len(nodes) == 0 {
 		return nil, moerr.GetOkExpectedEOB()

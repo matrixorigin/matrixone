@@ -1788,6 +1788,19 @@ func (d *dynamicCtx) cleanTableStock() {
 	d.tableStock.tbls = d.tableStock.tbls[:0]
 }
 
+// snapshotTableStock returns the pending table pairs in an invocation-owned
+// backing array. alphaTask mutates its input after the collector lock is
+// released; neither concurrent stock cleanup nor appends may alias that input.
+func (d *dynamicCtx) snapshotTableStock() []tablePair {
+	d.Lock()
+	defer d.Unlock()
+
+	tbls := make([]tablePair, len(d.tableStock.tbls))
+	copy(tbls, d.tableStock.tbls)
+
+	return tbls
+}
+
 func (d *dynamicCtx) tableStatsExecutor(
 	ctx context.Context,
 	service string,
@@ -1832,15 +1845,7 @@ func (d *dynamicCtx) tableStatsExecutor(
 				return err
 			}
 
-			d.Lock()
-			tbls := d.tableStock.tbls[:]
-			d.Unlock()
-
-			if timeout, err = d.alphaTask(
-				newCtx, service,
-				tbls,
-				"main routine",
-			); err != nil {
+			if timeout, err = d.runStatsCollectionRound(newCtx, service); err != nil {
 				logutil.Info(logHeader,
 					zap.String("source", "table stats top executor"),
 					zap.String("exit by alpha err", err.Error()))
@@ -1865,6 +1870,14 @@ func (d *dynamicCtx) tableStatsExecutor(
 			d.cleanTableStock()
 		}
 	}
+}
+
+// runStatsCollectionRound is the executor handoff to an exclusive alpha round.
+func (d *dynamicCtx) runStatsCollectionRound(
+	ctx context.Context,
+	service string,
+) (timeout bool, err error) {
+	return d.alphaTask(ctx, service, d.snapshotTableStock(), "main routine")
 }
 
 func (d *dynamicCtx) prepare(
@@ -1948,6 +1961,8 @@ func (d *dynamicCtx) callAlphaWithRetry(
 	return nil
 }
 
+// alphaTask mutates tbls and its elements; callers give it exclusive ownership
+// for the lifetime of the invocation (including all submitted workers).
 func (d *dynamicCtx) alphaTask(
 	ctx context.Context,
 	service string,

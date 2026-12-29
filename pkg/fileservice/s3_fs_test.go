@@ -1791,62 +1791,114 @@ func TestS3FSRangeReadSkipsFullObjectIOMergeBeforeDiskCacheUpdate(t *testing.T) 
 	}
 }
 
-func TestS3FSExpensiveRangeWaitsForFullObjectMergeUntilContextDeadline(t *testing.T) {
-	ctx := context.Background()
-	originalShortWait := shortIOWaitDuration
-	shortIOWaitDuration = time.Millisecond
-	t.Cleanup(func() {
-		shortIOWaitDuration = originalShortWait
-	})
+func TestS3FSFullObjectFallbackWait(t *testing.T) {
+	const far = 9 << 20
+	short := shortIOWaitDuration
+	both := short + time.Second
+	cancelExact := short + time.Second/2
+	for _, tc := range []struct {
+		name      string
+		last      int64
+		holdRange bool
+		deadline  time.Duration
+		wantWait  time.Duration
+		wantGETs  int
+	}{
+		{"cancel full", far, false, short / 2, short / 2, 0},
+		{"at threshold", minExpensiveRangeReadSpan - 3, false, 30 * time.Second, short, 1},
+		{"sparse", far, false, 30 * time.Second, short, 2},
+		{"cancel exact", far, true, cancelExact, cancelExact, 0},
+		{"busy sparse range", far, true, 30 * time.Second, both, 2},
+		{"busy nearby range", 32, true, 30 * time.Second, both, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newReadContractFS(t, "S3", t.TempDir(), true).(*S3FS)
+			storage := &generatedRangeObjectStorage{}
+			fs.storage = storage
+			synctest.Test(t, func(t *testing.T) {
+				v := declinedRanges(0, tc.last)
+				defer v.Release()
+				full := fs.readMergeKey(v)
+				release, _ := fs.ioMerger.merge(full)
+				require.NotNil(t, release)
+				defer release()
+				exact, ok := fs.fallbackRangeMergeKey(v)
+				require.True(t, ok)
+				if tc.holdRange {
+					finish, _ := fs.ioMerger.merge(exact)
+					require.NotNil(t, finish)
+					defer finish()
+				}
 
-	fs, err := NewS3FS(
-		ctx,
-		ObjectStorageArguments{
-			Name:      "s3",
-			Endpoint:  "disk",
-			Bucket:    t.TempDir(),
-			KeyPrefix: time.Now().Format("2006-01-02.15:04:05.000000"),
-		},
-		CacheConfig{
-			DiskPath:     ptrTo(t.TempDir()),
-			DiskCapacity: ptrTo[toml.ByteSize](1 << 30),
-		},
-		nil,
-		false,
-		false,
-	)
-	require.NoError(t, err)
-
-	storage := &blockingReadObjectStorage{
-		ObjectStorage: fs.storage,
-		readStarted:   make(chan struct{}),
-		releaseRead:   make(chan struct{}),
+				ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
+				defer cancel()
+				start := time.Now()
+				err := fs.Read(ctx, v)
+				require.Equal(t, tc.wantWait, time.Since(start))
+				require.True(t, fs.ioMerger.IsMerging(full), "only the leader can release its merge")
+				require.Equal(t, tc.holdRange, fs.ioMerger.IsMerging(exact))
+				reads := storage.readRanges()
+				require.Len(t, reads, tc.wantGETs)
+				if tc.wantGETs == 0 {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					return
+				}
+				require.NoError(t, err)
+				for _, entry := range v.Entries {
+					require.Equal(t, []byte{0, 0, 0}, entry.CachedData.Bytes())
+				}
+				if tc.wantGETs == 2 {
+					for _, read := range reads {
+						require.Equal(t, int64(3), *read.max-*read.min, "do not download the gap")
+					}
+				}
+			})
+		})
 	}
-	fs.storage = storage
-	vector := &IOVector{
-		FilePath: "foo/bar",
-		Entries: []IOEntry{
-			{Offset: 0, Size: 1 << 20},
-			{Offset: 32 << 20, Size: 1 << 20},
-		},
-	}
-	doneMerge, waitMerge := fs.ioMerger.Merge(fs.readMergeKey(vector), maxIOWaitDuration)
-	require.NotNil(t, doneMerge)
-	require.Nil(t, waitMerge)
-	releaseMerge := sync.OnceFunc(doneMerge)
-	releaseRead := sync.OnceFunc(func() { close(storage.releaseRead) })
-	readCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	t.Cleanup(func() {
-		cancel()
-		releaseRead()
-		releaseMerge()
-		vector.Release()
-		fs.Close(ctx)
-	})
+}
 
-	err = fs.Read(readCtx, vector)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Equal(t, int64(0), storage.readCount.Load())
+func TestS3FSFullObjectFallbackSharesSparseRead(t *testing.T) {
+	fs := newReadContractFS(t, "S3", t.TempDir(), true).(*S3FS)
+	synctest.Test(t, func(t *testing.T) {
+		// Release cached allocations before leaving the synctest bubble.
+		defer fs.memCache.Close(t.Context())
+		storage := &blockingReadObjectStorage{
+			ObjectStorage: &generatedRangeObjectStorage{},
+			readStarted:   make(chan struct{}),
+			releaseRead:   make(chan struct{}),
+		}
+		fs.storage = storage
+		const far = 9 << 20
+		full := fs.readMergeKey(declinedRanges(0, far))
+		release, _ := fs.ioMerger.merge(full)
+		require.NotNil(t, release)
+		defer release()
+
+		// A range fetch just slower than the whole-object wait should
+		// still be shared by all readers.
+		const readers = 4
+		results := make(chan error, readers)
+		vectors := make([]*IOVector, readers)
+		for i := range vectors {
+			v := declinedRanges(0, far)
+			defer v.Release()
+			vectors[i] = v
+			go func() { results <- fs.Read(t.Context(), v) }()
+		}
+		<-storage.readStarted
+		time.Sleep(220 * time.Millisecond)
+		close(storage.releaseRead)
+		for range readers {
+			assert.NoError(t, <-results)
+		}
+		require.Equal(t, int64(2), storage.readCount.Load())
+		require.True(t, fs.ioMerger.IsMerging(full))
+		for _, v := range vectors {
+			for _, e := range v.Entries {
+				require.Equal(t, []byte{0, 0, 0}, e.CachedData.Bytes())
+			}
+		}
+	})
 }
 
 func TestS3FSExpensiveRangeHasBoundedPerEntryFallback(t *testing.T) {
