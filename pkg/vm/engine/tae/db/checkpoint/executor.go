@@ -275,6 +275,8 @@ func (job *checkpointJob) collectGlobalCheckpoint(
 // checkpointChain returns the checkpoints that cover all changes up to end:
 // at most one global checkpoint, and the incremental ones after it. It returns
 // nil if there is a gap.
+//
+// If end is empty, it returns the longest such list.
 func checkpointChain(entries []*CheckpointEntry, end types.TS) (chain []logtail.CheckpointLocation) {
 	var next types.TS
 	for i, entry := range entries {
@@ -286,6 +288,9 @@ func checkpointChain(entries []*CheckpointEntry, end types.TS) (chain []logtail.
 			entryEnd := entry.GetEnd()
 			next = entryEnd.Next()
 		default:
+			if end.IsEmpty() {
+				return chain
+			}
 			return nil
 		}
 		chain = append(chain, logtail.CheckpointLocation{Version: entry.GetVersion(), Location: entry.GetLocation()})
@@ -293,7 +298,16 @@ func checkpointChain(entries []*CheckpointEntry, end types.TS) (chain []logtail.
 			return chain
 		}
 	}
+	if end.IsEmpty() {
+		return chain
+	}
 	return nil
+}
+
+// FinishedCheckpoints returns the checkpoints that together have all changes up
+// to the end of the last finished one.
+func (r *runner) FinishedCheckpoints() []logtail.CheckpointLocation {
+	return checkpointChain(r.store.GetAllCheckpoints(), types.TS{})
 }
 
 // resolveICKPTableIDPredecessor pins the newest authoritative, finished
