@@ -21,8 +21,10 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
@@ -324,4 +326,98 @@ func TestAlterPartitionTableWithDropIndex(t *testing.T) {
 
 		},
 	)
+}
+
+// ALTER TABLE ... RENAME TO must move the partition tables along with the
+// primary one, just as RENAME TABLE does.
+func TestAlterPartitionTableRename(t *testing.T) {
+	for i, tc := range []struct {
+		name    string
+		sql     string
+		renamed bool
+		comment string
+	}{
+		{name: "alter rename", sql: "alter table %s rename to %s", renamed: true},
+		{name: "rename table", sql: "rename table %s to %s", renamed: true},
+		{name: "option before rename", sql: "alter table %s comment = 'moved', rename to %s", renamed: true, comment: "moved"},
+		{name: "option after rename", sql: "alter table %s rename to %s, comment = 'moved'", renamed: true, comment: "moved"},
+		{name: "same name", sql: "alter table %s rename to %s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runPartitionClusterTest(t, func(c embed.Cluster) {
+				cn, err := c.GetCNService(0)
+				require.NoError(t, err)
+				db := fmt.Sprintf("alter_partition_rename_%d", i)
+				testutils.CreateTestDatabase(t, db, cn)
+
+				from := fmt.Sprintf("rename_from_%d", i)
+				to := from
+				if tc.renamed {
+					to = fmt.Sprintf("rename_to_%d", i)
+				}
+				testutils.ExecSQL(t, db, cn,
+					fmt.Sprintf("create table %s (id int primary key, v int) partition by hash(id) partitions 2", from),
+					fmt.Sprintf("insert into %s values (1, 10), (2, 20), (3, 30)", from),
+				)
+				before := getMetadata(t, 0, db, from, cn)
+				require.Len(t, before.Partitions, 2)
+
+				testutils.ExecSQL(t, db, cn, fmt.Sprintf(tc.sql, from, to))
+
+				require.Equal(t, !tc.renamed, testutils.TableExists(t, db, from, cn))
+				after := getMetadata(t, 0, db, to, cn)
+				require.Equal(t, before.TableID, after.TableID)
+				require.Len(t, after.Partitions, 2)
+				for j, p := range after.Partitions {
+					require.Equal(t, before.Partitions[j].PartitionID, p.PartitionID)
+					require.Equal(t, partitionservice.GetPartitionTableName(to, p.Name), p.PartitionTableName)
+					id, _ := catalogTable(t, db, p.PartitionTableName, cn)
+					require.Equal(t, p.PartitionID, id)
+					if tc.renamed {
+						id, _ = catalogTable(t, db, before.Partitions[j].PartitionTableName, cn)
+						require.Zero(t, id)
+					}
+				}
+
+				// The rows are still there, and new ones reach the partitions.
+				testutils.ExecSQL(t, db, cn, fmt.Sprintf("insert into %s values (4, 40)", to))
+				var values []int32
+				testutils.ExecSQLWithReadResult(t, db, cn, func(_ int, _ string, r executor.Result) {
+					r.ReadRows(func(n int, cols []*vector.Vector) bool {
+						values = append(values, executor.GetFixedRows[int32](cols[0])...)
+						return true
+					})
+				}, fmt.Sprintf("select v from %s", to))
+				require.ElementsMatch(t, []int32{10, 20, 30, 40}, values)
+
+				if tc.comment != "" {
+					names := []string{to, after.Partitions[0].PartitionTableName, after.Partitions[1].PartitionTableName}
+					for _, name := range names {
+						_, comment := catalogTable(t, db, name, cn)
+						require.Equal(t, tc.comment, comment, name)
+					}
+				}
+
+				testutils.ExecSQL(t, db, cn, fmt.Sprintf("drop table %s", to))
+				for _, p := range after.Partitions {
+					id, _ := catalogTable(t, db, p.PartitionTableName, cn)
+					require.Zero(t, id)
+				}
+			})
+		})
+	}
+}
+
+// catalogTable returns the ID and comment of a table, or zero values when it
+// does not exist. SHOW TABLES cannot be used because it hides partition tables.
+func catalogTable(t *testing.T, db, table string, cn embed.ServiceOperator) (id uint64, comment string) {
+	t.Helper()
+	testutils.ExecSQLWithReadResult(t, db, cn, func(_ int, _ string, r executor.Result) {
+		r.ReadRows(func(n int, cols []*vector.Vector) bool {
+			id = executor.GetFixedRows[uint64](cols[0])[0]
+			comment = executor.GetStringRows(cols[1])[0]
+			return true
+		})
+	}, fmt.Sprintf("select rel_id, rel_comment from mo_catalog.mo_tables where reldatabase = '%s' and relname = '%s'", db, table))
+	return id, comment
 }
