@@ -767,7 +767,8 @@ func getFunctionByName(
 		return r, moerr.NewNYIf(ctx, "should implement the function %s", name)
 	}
 
-	check := f.checkArgumentTypesWidening(args, stringDomainModes)
+	checkInputs := mixedBitIntegerOperands(ctx, r.fid, args)
+	check := f.checkArgumentTypesWidening(checkInputs, stringDomainModes)
 	releasedRandomBytes := r.fid == RANDOM_BYTES && V42TableDumpBinding(ctx)
 	if releasedRandomBytes {
 		// v4.2 bound the signed and unsigned overloads with ordinary casts.
@@ -830,7 +831,7 @@ func getFunctionByName(
 		// condition admission - JSON conditions reject, and ENUM/SET display
 		// operands keep their ordinary string-typed handling without the
 		// storage-truth admission.
-		if legacy, ok := legacyConditionalBooleanCheck(r.fid, f.Overloads, args); ok {
+		if legacy, ok := legacyConditionalBooleanCheck(r.fid, f.Overloads, checkInputs); ok {
 			check = legacy
 		}
 	}
@@ -925,7 +926,7 @@ func GetFunctionByNameWithoutError(name string, args []types.Type) (r FuncGetRes
 		return FuncGetResult{}, false
 	}
 
-	check := f.checkArgumentTypesWidening(args, nil)
+	check := f.checkArgumentTypesWidening(mixedBitIntegerOperands(nil, r.fid, args), nil)
 	switch check.status {
 	case succeedMatched:
 		r.overloadId = int32(check.idx)

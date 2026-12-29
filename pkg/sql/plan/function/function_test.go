@@ -240,8 +240,8 @@ func TestArithmeticTypeCastRule1BitSignedBigintUsesDecimal(t *testing.T) {
 		})
 	}
 
-	// The generic rule remains the comparison contract; only arithmetic uses
-	// the widened mixed-integer domain.
+	// Preserve the fixed fallback for released bindings. Current comparisons
+	// and arithmetic opt into their respective exact domains separately.
 	hasCast, left, right := fixedTypeCastRule1(bit64, signedBigint)
 	require.True(t, hasCast)
 	require.Equal(t, signedBigint, left)
@@ -2279,5 +2279,59 @@ func TestLegacyTimeNullabilityEraBinding(t *testing.T) {
 		source.Typ.NotNullable = true
 		require.False(t, DeduceNotNullableForBinding(intermediate, id, tc.args))
 		require.True(t, DeduceNotNullableForBinding(pre8dd, id, tc.args))
+	}
+}
+
+func TestMixedBitSignedComparisonAndIfDomains(t *testing.T) {
+	ctx := context.Background()
+	history := WithLegacyMixedBitIntegerBinding(ctx)
+	bit := types.New(types.T_bit, 64, 0)
+	i64 := types.T_int64.ToType()
+	i32 := types.T_int32.ToType()
+	decimal := types.New(types.T_decimal128, 38, 0)
+	for _, op := range []string{"=", "!=", "<", ">", "<=", ">=", "<=>"} {
+		for _, signed := range []types.Type{types.T_int8.ToType(), types.T_int16.ToType(), i32, i64} {
+			for _, args := range [][]types.Type{{bit, signed}, {signed, bit}} {
+				modern := mustResolveFunction(t, ctx, op, args)
+				legacy := mustResolveFunction(t, history, op, args)
+				require.Equal(t, legacy.GetEncodedOverloadID(), modern.GetEncodedOverloadID())
+				modernTypes, casts := modern.ShouldDoImplicitTypeCast()
+				require.True(t, casts)
+				require.Equal(t, []types.Type{decimal, decimal}, modernTypes)
+				require.Contains(t, args, bit)
+				oldDomain := i64
+				if signed.Oid != types.T_int64 {
+					oldDomain = types.T_uint64.ToType()
+				}
+				legacyTypes, casts := legacy.ShouldDoImplicitTypeCast()
+				require.True(t, casts)
+				require.Equal(t, []types.Type{oldDomain, oldDomain}, legacyTypes)
+			}
+		}
+	}
+	between := mustResolveFunction(t, ctx, "between", []types.Type{bit, i32, types.T_uint64.ToType()})
+	betweenTypes, casts := between.ShouldDoImplicitTypeCast()
+	require.True(t, casts)
+	require.Equal(t, []types.Type{decimal, decimal, decimal}, betweenTypes)
+	boolType := types.T_bool.ToType()
+	for _, mode := range []context.Context{WithMySQLConditionalBooleanContracts(ctx, false), WithMySQLConditionalBooleanContracts(ctx, true)} {
+		for _, args := range [][]types.Type{{boolType, bit, i64}, {boolType, i64, bit}} {
+			modern := mustResolveFunction(t, mode, "iff", args)
+			legacy := mustResolveFunction(t, WithLegacyMixedBitIntegerBinding(mode), "iff", args)
+			require.Equal(t, legacy.GetEncodedOverloadID(), modern.GetEncodedOverloadID())
+			require.Equal(t, types.New(types.T_decimal128, 21, 0), modern.GetReturnType())
+			require.Equal(t, i64, legacy.GetReturnType())
+		}
+	}
+	for _, control := range []struct {
+		name string
+		args []types.Type
+	}{
+		{"=", []types.Type{bit, bit}},
+		{"=", []types.Type{bit, types.T_uint64.ToType()}},
+		{"iff", []types.Type{boolType, bit, bit}},
+		{"case", []types.Type{boolType, bit, i64}},
+	} {
+		require.Equal(t, mustResolveFunction(t, history, control.name, control.args), mustResolveFunction(t, ctx, control.name, control.args))
 	}
 }
