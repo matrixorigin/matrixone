@@ -1470,9 +1470,9 @@ func (c *PushClient) sendUnsubscribe(ctx context.Context, job unsubJob, backoff 
 // were used just now stay, even if they need more than the budget.
 func (c *PushClient) memoryCutoff(budget int) int64 {
 	type table struct{ lastTs, size int64 }
-	var tables []table
-	var ids [][2]uint64
 	c.subscribed.rw.RLock()
+	tables := make([]table, 0, len(c.subscribed.m))
+	ids := make([][2]uint64, 0, len(c.subscribed.m))
 	for id, ent := range c.subscribed.m {
 		tables = append(tables, table{lastTs: ent.lastTs.Load()})
 		ids = append(ids, [2]uint64{ent.dbID, id})
