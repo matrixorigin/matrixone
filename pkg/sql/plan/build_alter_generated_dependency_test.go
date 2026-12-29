@@ -169,13 +169,15 @@ func TestAlterCopyAffectedForeignKeyColumnsUsesFinalSourceTypes(t *testing.T) {
 func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 	for _, tc := range []struct {
 		name, clause, column, operand string
-		origin, baseName              string
+		origin, baseName, expression  string
 		scale                         int32
 		rounds, affected, rebind      bool
 	}{
 		{name: "comment", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3},
 		{name: "quoted origin", origin: "`x`", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3, affected: true},
 		{name: "parenthesized unicode", baseName: "列", origin: "(列)", clause: "modify g bigint as ((列)) stored comment 'doc'", column: "g", operand: "列", scale: 3, affected: true},
+		{name: "compound unicode", baseName: "列", expression: "coalesce(`列`, y)", origin: "coalesce(列, y)", clause: "modify g bigint as (coalesce(列, y)) stored comment 'doc'", column: "g", operand: "列", scale: 3, affected: true},
+		{name: "swapped operands", baseName: "列", expression: "coalesce(`列`, y)", origin: "coalesce(列, y)", clause: "modify g bigint as (coalesce(y, 列)) stored", column: "g", operand: "y", scale: 3, affected: true, rounds: true, rebind: true},
 		{name: "unicode origin", baseName: "列", origin: "列", clause: "modify g bigint as (列) stored comment 'doc'", column: "g", operand: "列", scale: 3, affected: true},
 		{name: "value keyword", baseName: "value", origin: "value", clause: "modify g bigint as (`value`) stored comment 'doc'", column: "g", operand: "value", scale: 3},
 		{name: "graph keyword", baseName: "graph", origin: "graph", clause: "modify g bigint as (`graph`) stored comment 'doc'", column: "g", operand: "graph", scale: 3},
@@ -189,6 +191,9 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 				base = "`" + tc.baseName + "`"
 			}
 			ddl := fmt.Sprintf("create table check_t(id int primary key, %[1]s datetime(3), y datetime(3), g bigint as (%[1]s) stored, unique key (g))", base)
+			if tc.expression != "" {
+				ddl = strings.Replace(ddl, "as ("+base+")", "as ("+tc.expression+")", 1)
+			}
 			mock := newCheckAlterOptimizer(t, ddl)
 			source := mock.ctxt.tables["check_t"]
 			source.Name2ColIndex = make(map[string]int32, len(source.Cols))
@@ -234,6 +239,10 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 			}
 			input := expr.GetF().Args[0]
 			require.Equal(t, tc.scale, input.Typ.Scale)
+			if tc.expression != "" {
+				require.Equal(t, "coalesce", input.GetF().Func.ObjName)
+				input = input.GetF().Args[0]
+			}
 			require.Equal(t, tc.operand, cols[input.GetCol().ColPos].Name)
 			require.Same(t, legacy, old.GeneratedCol.Expr)
 

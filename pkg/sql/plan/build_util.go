@@ -1765,17 +1765,16 @@ func isTemporalBigIntAssignmentWrapper(expr *plan.Expr) bool {
 		len(f.Args) == 2 && f.Args[0] != nil && isTemporalBigIntAssignment(f.Args[0].Typ, expr.Typ)
 }
 
-// generatedOperandName accepts a single column with transparent parentheses.
-// A quoted column such as `x-y` must never match subtraction x-y.
-func generatedOperandName(sql string) (string, bool) {
-	sql = strings.TrimSpace(sql)
-	for len(sql) >= 2 && sql[0] == '(' && sql[len(sql)-1] == ')' {
-		sql = strings.TrimSpace(sql[1 : len(sql)-1])
+// Compare syntax independently of binding. Quote every identifier so a
+// column named `x-y` cannot match subtraction, even after constant folding.
+func generatedOperandSQL(ctx context.Context, sql string) (string, bool) {
+	stmt, expr, _, err := parseTableDumpExpression(ctx, sql, "")
+	if err != nil {
+		return "", false
 	}
-	scanner := mysql.NewScanner(dialect.MYSQL, sql)
-	defer mysql.PutScanner(scanner)
-	token, ident := scanner.Scan()
-	return ident, (token == mysql.ID || token == mysql.QUOTE_ID) && scanner.Pos == len(sql)
+	defer stmt.Free()
+	return tree.StringWithOpts(unwrapParenExpr(expr), dialect.MYSQL,
+		tree.WithQuoteIdentifier(), tree.WithSingleQuoteString()), true
 }
 
 // MODIFY and COPY's internal CREATE can bind the same generated SQL again.
@@ -1794,11 +1793,11 @@ func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, boun
 		return nil
 	}
 	if source.OriginString != bound.OriginString {
-		if old.Args[0].GetCol() == nil || !sameTableDumpBoundExpression(old.Args[0], bound.Expr.GetF().Args[0]) {
+		if !sameTableDumpBoundExpression(old.Args[0], bound.Expr.GetF().Args[0]) {
 			return nil
 		}
-		before, ok := generatedOperandName(source.OriginString)
-		after, valid := generatedOperandName(bound.OriginString)
+		before, ok := generatedOperandSQL(ctx, source.OriginString)
+		after, valid := generatedOperandSQL(ctx, bound.OriginString)
 		if !ok || !valid || before != after {
 			return nil
 		}
