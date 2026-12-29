@@ -15,8 +15,6 @@
 package partitionservice
 
 import (
-	"fmt"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -55,8 +53,8 @@ func (s *Service) getMetadataByKeyType(
 		Columns:      []string{ctx.String()},
 	}
 
-	for i := uint64(0); i < option.PartBy.Num; i++ {
-		name := fmt.Sprintf("p%d", i)
+	for i := uint64(0); i < option.HashKeyPartitionCount(); i++ {
+		name := option.HashKeyPartitionName(i)
 		metadata.Partitions = append(
 			metadata.Partitions,
 			partition.Partition{

@@ -1343,6 +1343,35 @@ func Test_CoalesceCheck_MixedStringNumeric(t *testing.T) {
 	}
 }
 
+func TestConditionalTextWithTemporalBranches(t *testing.T) {
+	text := types.T_text.ToType()
+	boolean := types.T_bool.ToType()
+	for _, oid := range []types.T{types.T_date, types.T_datetime, types.T_timestamp, types.T_time, types.T_year} {
+		t.Run(oid.String(), func(t *testing.T) {
+			temporal := oid.ToType()
+			for _, pair := range [][]types.Type{{temporal, text}, {text, temporal}} {
+				for _, name := range []string{"coalesce", "if", "case"} {
+					args, want := pair, []types.Type{text, text}
+					if name != "coalesce" {
+						args = []types.Type{boolean, pair[0], pair[1]}
+						want = []types.Type{boolean, text, text}
+					}
+					fn, err := GetFunctionByName(t.Context(), name, args)
+					require.NoError(t, err, name)
+					require.Equal(t, types.T_text, fn.GetReturnType().Oid, name)
+					casts, ok := fn.ShouldDoImplicitTypeCast()
+					require.True(t, ok, name)
+					require.Equal(t, want, casts, name)
+				}
+			}
+		})
+	}
+	date := types.T_date.ToType()
+	fn, err := GetFunctionByName(t.Context(), "coalesce", []types.Type{date, types.T_any.ToType(), date})
+	require.NoError(t, err)
+	require.Equal(t, types.T_date, fn.GetReturnType().Oid)
+}
+
 func Test_CoalesceCheck_TextStringBranchesStayText(t *testing.T) {
 	overloads := []overload{
 		{args: []types.T{types.T_varchar}},
@@ -1581,5 +1610,28 @@ func TestCoalesceMixedBigintDomains(t *testing.T) {
 	for _, oid := range []types.T{types.T_any, types.T_int32, types.T_float64, types.T_decimal64, types.T_varchar} {
 		_, ok := coalesceMixedIntegerType([]types.Type{big, oid.ToType()})
 		require.False(t, ok)
+	}
+}
+
+func TestSQLUDFGuardLiteralSemantics(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	guard := newVectorByType(proc.Mp(), types.T_bool.ToType(), []bool{true, true}, nil)
+	defer guard.Free(proc.Mp())
+	body := newVectorByType(proc.Mp(), types.T_varchar.ToType(), []string{"1", "2"}, nil)
+	body.GetNulls().Add(1)
+	defer body.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(*body.GetType(), proc.Mp())
+	defer result.Free()
+	overload, err := GetFunctionById(t.Context(), SQLUDFGuardID)
+	require.NoError(t, err)
+	eval, _, _, _ := overload.GetExecuteMethod()
+	for _, binary := range []bool{true, false, true} {
+		body.SetIsBin(binary)
+		require.NoError(t, result.PreExtendAndReset(2))
+		require.NoError(t, eval([]*vector.Vector{guard, body}, result, proc, 2, nil))
+		got := result.GetResultVector()
+		require.Equal(t, binary, got.GetIsBin())
+		require.Equal(t, "1", got.GetStringAt(0))
+		require.True(t, got.IsNull(1))
 	}
 }
