@@ -129,6 +129,77 @@ func TestModifyUniqueTextDomain(t *testing.T) {
 	}
 }
 
+func TestAlterFinalUniqueDomain(t *testing.T) {
+	addedIndex := func(t *testing.T, alter *pb.AlterTable) *pb.CreateTable {
+		t.Helper()
+		for _, action := range alter.Actions {
+			if added := action.GetAddIndex(); added != nil {
+				require.NotNil(t, added.IndexInfo)
+				return added.IndexInfo
+			}
+		}
+		t.Fatal("missing ADD INDEX action")
+		return nil
+	}
+	const modify = "modify k varchar(16) collate utf8mb4_unicode_ci"
+	const add = "add unique key uk(k desc)"
+	for _, tc := range []struct {
+		name, clauses string
+		algorithm     pb.AlterTable_AlgorithmType
+	}{
+		{"add first", add + ", " + modify, pb.AlterTable_INPLACE},
+		{"modify first", modify + ", " + add, pb.AlterTable_INPLACE},
+		{"explicit copy", add + ", " + modify + ", algorithm=copy", pb.AlterTable_COPY},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const ddl = "create table combined(id int primary key,k varchar(8) collate utf8mb4_general_ci)"
+			mock := NewMockOptimizer(true)
+			src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91503)
+			src.TableDef.Createsql = ddl
+			built, err := runOneStmt(mock, t, "alter table combined "+tc.clauses)
+			require.NoError(t, err)
+			alter := built.GetDdl().GetAlterTable()
+			require.Equal(t, tc.algorithm, alter.AlgorithmType)
+			info := addedIndex(t, alter)
+			require.Equal(t, unicodeCIWeightPart, textWeightTransform(info.TableDef.Indexes[0]))
+			require.Equal(t, types.T_varbinary, types.T(info.IndexTables[0].Cols[0].Typ.Id))
+			require.EqualValues(t, 8, FindColumn(src.TableDef.Cols, "k").Typ.Width)
+		})
+	}
+
+	t.Run("drop binary override before backfill", func(t *testing.T) {
+		const ddl = "create table unpad(id int primary key,k varchar(8) collate utf8mb4_bin)"
+		mock := NewMockOptimizer(true)
+		src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91505)
+		src.TableDef.Createsql = ddl
+		built, err := runOneStmt(mock, t, "alter table unpad modify k varchar(16), add unique key uk(k), algorithm=inplace")
+		require.NoError(t, err)
+		alter := built.GetDdl().GetAlterTable()
+		info := addedIndex(t, alter)
+		require.Zero(t, textWeightTransform(info.TableDef.Indexes[0]))
+		key := info.IndexTables[0].Cols[0].Typ
+		require.Equal(t, types.T_varchar, types.T(key.Id))
+		require.EqualValues(t, 16, key.Width)
+	})
+
+	t.Run("change and rebind", func(t *testing.T) {
+		const ddl = "create table renamed(id int primary key,k varchar(8) collate utf8mb4_general_ci, unique key uk(k desc))"
+		mock := NewMockOptimizer(true)
+		src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91504)
+		src.TableDef.Createsql = ddl
+		built, err := runOneStmt(mock, t, "alter table renamed change k v varchar(8) collate utf8mb4_unicode_ci, add column g bool as (v='ss') stored")
+		require.NoError(t, err)
+		alter := built.GetDdl().GetAlterTable()
+		idx := alter.CopyTableDef.Indexes[0]
+		require.Equal(t, []string{"v"}, idx.Parts)
+		require.Equal(t, unicodeCIWeightPart, textWeightTransform(idx))
+		require.Contains(t, idx.IndexAlgoParams, `"key_part_order":"D"`)
+		require.False(t, alter.Options.SkipIndexesCopy["uk"])
+		require.False(t, alter.Options.SkipUniqueIdxDedup["uk"])
+		require.Equal(t, generalCIWeightPart, textWeightTransform(src.TableDef.Indexes[0]))
+	})
+}
+
 func TestUnicodeCIIndexEncoding(t *testing.T) {
 	for _, tc := range []struct {
 		collation string

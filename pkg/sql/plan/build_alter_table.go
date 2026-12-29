@@ -638,9 +638,9 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		copyTableDef.Indexes = append(copyTableDef.Indexes, addIndex.IndexInfo.TableDef.Indexes...)
 		alterTablePlan.Actions = append(alterTablePlan.Actions, &plan.AlterTable_Action{Action: &plan.AlterTable_Action_AddIndex{AddIndex: addIndex}})
 	}
-	// Inline UNIQUE declarations have no hidden table definition yet. Match
-	// CREATE replay's encoding before binding fresh expressions, without
-	// upgrading surviving raw keys or rebinding stored expressions.
+	// CHANGE has renamed index parts by now. Resolve retained weight markers
+	// and inline UNIQUE declarations against the final column identity before
+	// binding fresh expressions or deciding whether a key can be cloned.
 	encoding := uniqueIndexEncoding{
 		columnCollations: columnCollations,
 		rawUnique:        AlterCopyRawUniqueIndexes(ctx, tableDef, copyTableDef),
@@ -650,6 +650,12 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 			continue
 		}
 		if col := FindColumn(copyTableDef.Cols, idx.Parts[0]); col != nil {
+			if version, changed := textWeightChange(idx, col.Typ, columnCollations[col.Name]); changed {
+				if err := setTextWeightVersion(idx, version); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if _, err := encoding.markTextWeightIndex(idx, col.Typ); err != nil {
 				return nil, err
 			}
@@ -1949,8 +1955,14 @@ func storageAgnosticType(
 	}
 	// Equal storage types can still use different UNIQUE weights (notably
 	// Unicode vs general CI, and PAD SPACE vs unmarked binary text).
-	_, changed := changedTextWeightIndexes(tableDef, oCol.Name, nTy, columnCollationAttribute(nCol.Attributes))
-	return nTy, len(changed) == 0, nil
+	for _, idx := range tableDef.Indexes {
+		if len(idx.Parts) == 1 && idx.Parts[0] == oCol.Name {
+			if _, changed := textWeightChange(idx, nTy, columnCollationAttribute(nCol.Attributes)); changed {
+				return nTy, false, nil
+			}
+		}
+	}
+	return nTy, true, nil
 }
 
 func storageAgnosticAttrs(

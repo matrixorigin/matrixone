@@ -162,18 +162,13 @@ func textWeightTransformForVersion(version string) int {
 
 // Use the same comparison for INPLACE eligibility and COPY reconstruction.
 // An unmarked released key must remain raw even when the column is widened.
-func changedTextWeightIndexes(table *TableDef, name string, typ Type, collation string) (string, []*IndexDef) {
-	version := textWeightVersionForType(typ, collation)
-	target := textWeightTransformForVersion(version)
-	var changed []*IndexDef
-	for _, idx := range table.Indexes {
-		if len(idx.Parts) == 1 && idx.Parts[0] == name {
-			if old := textWeightTransform(idx); old != 0 && old != target {
-				changed = append(changed, idx)
-			}
-		}
+func textWeightChange(idx *IndexDef, typ Type, collation string) (string, bool) {
+	old := textWeightTransform(idx)
+	if old == 0 {
+		return "", false
 	}
-	return version, changed
+	version := textWeightVersionForType(typ, collation)
+	return version, old != textWeightTransformForVersion(version)
 }
 
 func IsUnicodeCIIndex(idx *IndexDef) bool { return textWeightTransform(idx) == unicodeCIWeightPart }

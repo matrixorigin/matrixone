@@ -81,21 +81,7 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
-	if err = modifyColPosition(ctx, tableDef, oCol, nCol, nPos); err != nil {
-		return err
-	}
-
-	// Update the detached COPY definition before clone and dedup decisions.
-	// CHANGE has not renamed the index parts yet.
-	if copyMode {
-		version, changed := changedTextWeightIndexes(tableDef, oCol.Name, nTy, columnCollationAttribute(nColSpec.Attributes))
-		for _, idx := range changed {
-			if err := setTextWeightVersion(idx, version); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return modifyColPosition(ctx, tableDef, oCol, nCol, nPos)
 }
 
 // ModifyColumn Can change a column definition but not its name.

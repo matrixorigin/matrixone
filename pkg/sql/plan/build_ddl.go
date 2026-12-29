@@ -4767,16 +4767,34 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 	unsupportedErrFmt := "unsupported alter option in inplace mode: %s"
 
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
-	if slices.ContainsFunc(stmt.Options, func(option tree.AlterTableOption) bool {
+	// ADD INDEX may precede MODIFY. Project the types already checked by
+	// algorithm selection into the index builders' private column map;
+	// keep the execution source and the ordered ALTER actions unchanged.
+	var refreshCreateSQL, hasRename bool
+	for _, option := range stmt.Options {
 		switch opt := option.(type) {
 		case *tree.AlterTableRenameColumnClause:
-			return true
+			hasRename = true
 		case *tree.AlterTableModifyColumnClause:
-			return columnCollationAttribute(opt.NewColumn.Attributes) != "" ||
-				columnCollations[opt.NewColumn.Name.ColName()] != ""
+			name := opt.NewColumn.Name.ColName()
+			typ, ok := modifyTypes[opt]
+			if !ok || colMap[name] == nil {
+				return nil, moerr.NewInvalidInputf(ctx.GetContext(), "failed inplace check: %s", formatTreeNode(opt))
+			}
+			col := *colMap[name]
+			col.Typ = typ
+			colMap[name] = &col
+			collation := columnCollationAttribute(opt.NewColumn.Attributes)
+			if collation != "" || columnCollations[name] != "" {
+				refreshCreateSQL = true
+				if columnCollations == nil {
+					columnCollations = make(map[string]string)
+				}
+				columnCollations[name] = collation
+			}
 		}
-		return false
-	}) {
+	}
+	if hasRename || refreshCreateSQL {
 		// Recover against the original ordinals, types and SQL spelling
 		// before any clause changes the replacement definition.
 		source, err := tableDefForSchemaReplay(ctx, tableDef)
@@ -4785,7 +4803,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 		}
 		alterTable.CopyTableDef = DeepCopyTableDef(source, true)
 	}
-	var refreshCreateSQL bool
 	var detectSqls []string
 	var updateSqls []string
 	// Each clause sees all preceding changes, including pending ADDs. Keep
@@ -5280,15 +5297,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			continue
 
 		case *tree.AlterTableModifyColumnClause:
-			typ, ok := modifyTypes[opt]
-			if !ok {
-				return nil, moerr.NewInvalidInputf(
-					ctx.GetContext(),
-					"failed inplace check: %s",
-					formatTreeNode(opt),
-				)
-			}
-
+			typ := modifyTypes[opt]
 			if alterTable.CopyTableDef == nil {
 				alterTable.CopyTableDef = DeepCopyTableDef(tableDef, true)
 			}
@@ -5308,14 +5317,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 						return nil, err
 					}
 				}
-			}
-			name := columnCollationAttribute(opt.NewColumn.Attributes)
-			if name != "" || columnCollations[original.Name] != "" {
-				refreshCreateSQL = true
-				if columnCollations == nil {
-					columnCollations = make(map[string]string)
-				}
-				columnCollations[original.Name] = name
 			}
 		case *tree.AlterTableRenameColumnClause:
 			if err := checkTableType(ctx.GetContext(), tableDef, ""); err != nil {

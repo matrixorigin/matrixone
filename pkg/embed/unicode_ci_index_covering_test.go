@@ -147,6 +147,33 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from bin_t where v='A'").Scan(&n))
 		require.Equal(t, 1, n)
 
+		for _, tc := range []struct{ table, key, alter, col string }{
+			{"add_first", "", "add unique key uk(k), modify k varchar(16) collate utf8mb4_unicode_ci, algorithm=inplace", "k"},
+			{"modify_first", "", "modify k varchar(16) collate utf8mb4_unicode_ci, add unique key uk(k), algorithm=inplace", "k"},
+			{"change_key", ", unique key uk(k)", "change k v varchar(8) collate utf8mb4_unicode_ci, add column g bool as (v='ss') stored", "v"},
+		} {
+			t.Run("final_unique_"+tc.table, func(t *testing.T) {
+				run := func(sql string) {
+					t.Helper()
+					_, err := conn.ExecContext(ctx, sql)
+					require.NoError(t, err, sql)
+				}
+				run("create table " + tc.table + "(id int primary key,k varchar(8) collate utf8mb4_general_ci" + tc.key + ")")
+				run("insert into " + tc.table + " values(1,'ß')")
+				run("alter table " + tc.table + " " + tc.alter)
+				var id int
+				require.NoError(t, conn.QueryRowContext(ctx, "select id from "+tc.table+" where "+tc.col+"='ss'").Scan(&id))
+				require.Equal(t, 1, id)
+				if tc.col == "v" {
+					var generated int
+					require.NoError(t, conn.QueryRowContext(ctx, "select g from "+tc.table).Scan(&generated))
+					require.Equal(t, 1, generated)
+				}
+				_, err := conn.ExecContext(ctx, "insert into "+tc.table+"(id,"+tc.col+") values(2,'ss')")
+				require.ErrorContains(t, err, "1062")
+			})
+		}
+
 		t.Run("modify_inherited_unique", func(t *testing.T) {
 			run := func(sql string) {
 				t.Helper()
