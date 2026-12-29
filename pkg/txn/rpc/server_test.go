@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -310,6 +311,70 @@ func TestCloseUnblocksProducerAndCleansQueue(t *testing.T) {
 	require.Equal(t, int32(1), queuedCanceled.Load())
 	require.Equal(t, int32(1), rpc.closeCalls.Load())
 	require.Empty(t, s.queue)
+}
+
+func TestCloseDrainsWorkerBeforeTransport(t *testing.T) {
+	transport := &testRPCServer{}
+	s := newBlockedQueueTestServer(t, transport)
+	s.pool.responses.New = func() any { return &txn.TxnResponse{} }
+	require.NoError(t, s.stopper.RunTask(s.handleTxnRequest))
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer func() { unblock(); assert.NoError(t, s.Close()) }()
+
+	entered := make(chan struct{})
+	var calls, cancels atomic.Int32
+	req := executor{
+		s: s, ctx: context.Background(), req: &txn.TxnRequest{},
+		cancel: func() { cancels.Add(1) },
+		handler: func(context.Context, *txn.TxnRequest, *txn.TxnResponse) error {
+			if calls.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			return errors.New("handler failed")
+		},
+	}
+	s.queue <- req
+	<-entered
+	queued := req
+	queued.req = &txn.TxnRequest{RequestID: 42}
+	s.queue <- queued
+	done := make(chan error, 1)
+	go func() { done <- s.Close() }()
+	<-s.stoppingC
+	msg, lateCancels := newCountingMessage(&txn.TxnRequest{Method: txn.TxnMethod_Read})
+	require.True(t, moerr.IsMoErrCode(s.onMessage(msg.Ctx, msg, 0, nil), moerr.ErrStreamClosed))
+	require.Equal(t, int32(1), lateCancels.Load())
+	require.Zero(t, transport.closeCalls.Load())
+	unblock()
+	require.NoError(t, <-done)
+	require.Equal(t, int32(1), calls.Load())
+	require.Equal(t, int32(2), cancels.Load())
+	require.Zero(t, queued.req.RequestID)
+	require.Empty(t, s.queue)
+}
+
+func TestCloseDiscardsForwardWait(t *testing.T) {
+	s := newBlockedQueueTestServer(t, &testRPCServer{})
+	defer func() { assert.NoError(t, s.Close()) }()
+	s.queue = make(chan executor)
+	s.pool.responses.New = func() any { return &txn.TxnResponse{} }
+	require.NoError(t, s.SwitchTxnHandleStateTo(TxnForwardWait, WithForwardTarget(metadata.TNShard{Address: "test"})))
+	require.NoError(t, s.stopper.RunTask(s.handleTxnRequest))
+	var calls, cancels atomic.Int32
+	req := &txn.TxnRequest{RequestID: 42}
+	// The unbuffered handoff proves the worker owns the waiting item.
+	s.queue <- executor{s: s, ctx: context.Background(), req: req, cancel: func() { cancels.Add(1) },
+		handler: func(context.Context, *txn.TxnRequest, *txn.TxnResponse) error {
+			calls.Add(1)
+			return errors.New("unexpected local execution")
+		},
+	}
+	require.NoError(t, s.Close())
+	require.Zero(t, calls.Load())
+	require.Equal(t, int32(1), cancels.Load())
+	require.Zero(t, req.RequestID)
 }
 
 func TestCloseConcurrentAndRepeatedReturnsSameError(t *testing.T) {
