@@ -690,6 +690,14 @@ func andExactDict[T, C exactOrdered](v *vector.Vector, ps []ExactScanPredicate, 
 		}
 	}
 	codes := v.DictCodes()[:n]
+	// Dispatch once per dictionary. Large dictionaries keep the existing
+	// scalar loop, as does a partial word after the SIMD prefix.
+	if exactSIMDDict && len(values) <= 16 && n >= 64 {
+		full := n / 64
+		andExactDict16(words[:full], codes[:full*64], &pass)
+		words, codes = words[full:], codes[full*64:]
+		n = len(codes)
+	}
 	for w, word := range words {
 		if word == 0 {
 			continue
@@ -701,8 +709,6 @@ func andExactDict[T, C exactOrdered](v *vector.Vector, ps []ExactScanPredicate, 
 				i := bits.TrailingZeros64(m)
 				keep |= uint64(pass[codes[base+i]]) << (uint(i) & 63)
 			}
-		} else if exactSIMDDict && len(values) <= 16 && base+64 <= n {
-			keep = exactDict16((*[64]uint8)(codes[base:base+64]), &pass)
 		} else if base+64 <= n {
 			for i, code := range (*[64]uint8)(codes[base : base+64]) {
 				keep |= uint64(pass[code]) << (uint(i) & 63)

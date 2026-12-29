@@ -25,6 +25,6 @@ func exactRange32[T exactOrdered](rows *[64]T, lo, span uint32) uint64 {
 
 const exactSIMDDict = false
 
-func exactDict16(codes *[64]uint8, pass *[256]uint8) uint64 {
+func andExactDict16(words []uint64, codes []uint8, pass *[256]uint8) {
 	panic("exact scan SIMD disabled")
 }

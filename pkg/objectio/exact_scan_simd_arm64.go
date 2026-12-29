@@ -17,6 +17,7 @@
 package objectio
 
 import (
+	"math/bits"
 	"simd/archsimd"
 
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -90,18 +91,31 @@ func exactRange32[T exactOrdered](rows *[64]T, lo, span uint32) uint64 {
 
 const exactSIMDDict = true
 
-// exactDict16 maps 64 codes to their row bits. Out-of-range codes (including
-// the NULL code 255) select zero. Each byte holds a 0/1 result, shifted to
-// its position within a group of eight. Zip the two groups into the low and
-// high bytes of eight uint16 lanes so a single sum collects all 16 bits.
-func exactDict16(codes *[64]uint8, pass *[256]uint8) uint64 {
+// andExactDict16 filters full words of a small dictionary. Out-of-range
+// codes (including NULL) select zero. Shift each 0/1 answer into its bit
+// position in a byte, then zip the two halves into the low and high bytes
+// of eight uint16 lanes. Summing them collects 16 bits without carries.
+func andExactDict16(words []uint64, codes []uint8, pass *[256]uint8) {
 	table := archsimd.LoadUint8x16(pass[:16])
 	shifts := archsimd.LoadInt8x16([]int8{0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7})
-	var word uint64
-	for i := 0; i < 64; i += 16 {
-		hits := table.LookupOrZero(archsimd.LoadUint8x16(codes[i : i+16])).Shift(shifts)
-		pairs := hits.InterleaveLo(hits.ConcatShiftBytesRight(hits, 8))
-		word |= uint64(pairs.ReshapeToUint16s().ReduceSum()) << (uint(i) & 63)
+	for w, word := range words {
+		if word == 0 {
+			continue
+		}
+		chunk := (*[64]uint8)(codes[w*64 : w*64+64])
+		var keep uint64
+		if bits.OnesCount64(word) <= exactSparseBits {
+			for m := word; m != 0; m &= m - 1 {
+				i := bits.TrailingZeros64(m)
+				keep |= uint64(pass[chunk[i]]) << (uint(i) & 63)
+			}
+		} else {
+			for i := 0; i < 64; i += 16 {
+				hits := table.LookupOrZero(archsimd.LoadUint8x16(chunk[i : i+16])).Shift(shifts)
+				pairs := hits.InterleaveLo(hits.ConcatShiftBytesRight(hits, 8))
+				keep |= uint64(pairs.ReshapeToUint16s().ReduceSum()) << (uint(i) & 63)
+			}
+		}
+		words[w] = word & keep
 	}
-	return word
 }

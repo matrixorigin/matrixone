@@ -223,6 +223,26 @@ func TestExactScanDictionaryMask(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Equal(t, entries, coded.DictLen())
+		// Vary the active prefix independently of the dictionary size.
+		// Include the last bit, sparse threshold, NULLs and a short tail.
+		pred := []ExactScanPredicate{{Column: 0, Type: typ, Op: ExactScanLT, Value: 9}}
+		for _, n := range []int{63, 64, 65, 127, 128, 129} {
+			for _, selected := range []int{16, 17, 64} {
+				var words, want [3]uint64
+				for i := range n {
+					if i%64 >= selected-1 && i%64 != 63 {
+						continue
+					}
+					bit := uint64(1) << uint(i%64)
+					words[i/64] |= bit
+					if i%67 != 27 && i%entries < 9 {
+						want[i/64] |= bit
+					}
+				}
+				andExactDict[int64, int64](coded, pred, words[:(n+63)/64], n)
+				require.Equal(t, want, words, "dictionary %d prefix %d selected %d", entries, n, selected)
+			}
+		}
 		for value := range entries {
 			state := NewExactScanState(NewExactScanFilter([]ExactScanPredicate{
 				{Column: 0, Type: typ, Op: ExactScanEQ, Value: uint64(value)},
