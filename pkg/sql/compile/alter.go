@@ -945,9 +945,11 @@ func convertDBEOBToNoSuchTable(ctx context.Context, e error, dbName, tblName str
 }
 
 type alterAutoIncrementResetCleanup struct {
-	c        *Compile
-	tableIDs []uint64
-	tracked  map[uint64]struct{}
+	c             *Compile
+	tableIDs      []uint64
+	tracked       map[uint64]struct{}
+	copyRows      uint64
+	copyCompleted bool
 }
 
 func newAlterAutoIncrementResetCleanup(c *Compile) *alterAutoIncrementResetCleanup {
@@ -985,7 +987,16 @@ func (cleanup *alterAutoIncrementResetCleanup) finish(statementErr *error) {
 	if *statementErr == nil && cleanup.c.proc.Ctx != nil {
 		*statementErr = cleanup.c.proc.Ctx.Err()
 	}
-	if *statementErr == nil || len(cleanup.tableIDs) == 0 {
+	if *statementErr == nil {
+		// Only a fully successful COPY reports the base rows of the final
+		// replacement generation. Catalog, index and allocator writes do not
+		// contribute to the user-visible count.
+		if cleanup.copyCompleted {
+			cleanup.c.setAffectedRows(cleanup.copyRows)
+		}
+		return
+	}
+	if len(cleanup.tableIDs) == 0 {
 		return
 	}
 
@@ -1818,6 +1829,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	var newRel engine.Relation
 	var population *internalSequenceState
 	var copyReadTS types.TS
+	var copiedRows uint64
 	copyTblName := qry.CopyTableDef.Name
 	replicaCreated := false
 	// Both generations use the same preparation, including index seeds and
@@ -1938,7 +1950,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		// new statement. Capture its snapshot before preparing each generation.
 		insertTmpDataSQL, readTS := alterCopySourceRead(qry.InsertTmpDataSql, lineagePlan, lineageTxnOp.SnapshotTS())
 		copyReadTS = readTS
-		err = func() error {
+		copiedRows, err = func() (uint64, error) {
 			restoreCtx := c.proc.Ctx
 			if restoreCtx == nil {
 				restoreCtx = c.proc.GetTopContext()
@@ -1953,7 +1965,15 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			population = newPopulationSequenceState(c.proc)
 			c.proc.Ctx = context.WithValue(ctx, internalSequenceStateKey{}, population)
 			defer func() { c.proc.Ctx = restoreCtx }()
-			return c.runSqlWithOptions(insertTmpDataSQL, opt)
+			if insertTmpDataSQL == "" {
+				return 0, nil
+			}
+			res, err := c.runSqlWithResultAndOptions(insertTmpDataSQL, NoAccountId, opt)
+			if err != nil {
+				return 0, err
+			}
+			defer res.Close()
+			return res.AffectedRows, nil
 		}()
 		if err != nil {
 			c.proc.Error(c.proc.Ctx, "insert data to copy table for alter table",
@@ -2658,6 +2678,10 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			zap.Error(err))
 		return err
 	}
+	// prepareReplica can run again after retiring an obsolete generation.
+	// copiedRows is overwritten on each successful preparation, not summed.
+	cleanup.copyRows = copiedRows
+	cleanup.copyCompleted = true
 	return nil
 }
 
