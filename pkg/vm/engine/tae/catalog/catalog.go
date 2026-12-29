@@ -60,7 +60,7 @@ type Catalog struct {
 	nameNodes map[string]*nodeList[*DBEntry]
 	link      *linkedlist.GenericSortedDList[*DBEntry]
 	nodesMu   sync.RWMutex
-	gcTS      types.TS
+	gcTS      atomic.Pointer[types.TS] // nil before the first GC
 
 	// A nil pointer means that catalog notifications are detached. Use a
 	// pointer to the interface because atomic.Value cannot store nil, while
@@ -141,16 +141,26 @@ func (catalog *Catalog) InitSystemDB() {
 	}
 }
 
+// GetGCTS returns the time of the last GC. The catalog has no tables and objects
+// that were dropped before.
+func (catalog *Catalog) GetGCTS() (ts types.TS) {
+	if last := catalog.gcTS.Load(); last != nil {
+		ts = *last
+	}
+	return ts
+}
+
 func (catalog *Catalog) GCByTS(ctx context.Context, ts types.TS) {
-	if ts.LT(&catalog.gcTS) {
+	last := catalog.GetGCTS()
+	if ts.LT(&last) {
 		logutil.Error(
 			"GC-Catalog-Error",
-			zap.String("last", catalog.gcTS.ToString()),
+			zap.String("last", last.ToString()),
 			zap.String("curr", ts.ToString()),
 		)
 		return
 	}
-	if ts.EQ(&catalog.gcTS) {
+	if ts.EQ(&last) {
 		return
 	}
 
@@ -164,7 +174,7 @@ func (catalog *Catalog) GCByTS(ctx context.Context, ts types.TS) {
 
 	logutil.Info(
 		"GC-Catalog-Start",
-		zap.String("last", catalog.gcTS.ToString()),
+		zap.String("last", last.ToString()),
 		zap.String("curr", ts.ToString()),
 	)
 	defer func() {
@@ -223,7 +233,7 @@ func (catalog *Catalog) GCByTS(ctx context.Context, ts types.TS) {
 	if err = catalog.RecurLoop(&processor); err != nil {
 		return
 	}
-	catalog.gcTS = ts
+	catalog.gcTS.Store(&ts)
 }
 func (catalog *Catalog) Close() error {
 	return nil
