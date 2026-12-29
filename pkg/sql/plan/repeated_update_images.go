@@ -79,7 +79,7 @@ func appendRepeatedImages(
 		last = builder.appendNode(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{last}, ProjectList: input}, bindCtx)
 		var proposals []int
 		last, names, proposals, activePos, err = appendRepeatedCandidate(
-			builder, bindCtx, last, table, first.rowIdPos, activePos, current, names, values[i], isIgnore,
+			builder, bindCtx, last, table, first.rowIdPos, activePos, current, names, values[i], isIgnore, ordinal,
 		)
 		if err != nil {
 			return -1, err
@@ -125,7 +125,7 @@ func appendRepeatedImages(
 		}
 		last = builder.appendNode(&planpb.Node{
 			NodeType: planpb.Node_UPDATE_UNIQUE, Children: []int32{last}, ProjectList: output,
-			UpdateUniqueCtx: &planpb.UpdateUniqueCtx{RowId: int32(first.rowIdPos), Active: int32(activePos), Keys: keys, Values: pairs, Checks: checks},
+			UpdateUniqueCtx: &planpb.UpdateUniqueCtx{RowId: int32(first.rowIdPos), Active: int32(activePos), Keys: keys, Values: pairs, Checks: checks, WarningOrdinal: int32(ordinal + 1)},
 		}, bindCtx)
 		output = getProjectionByLastNode(builder, last)
 		count, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*planpb.Expr{

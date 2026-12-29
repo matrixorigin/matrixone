@@ -65,6 +65,7 @@ type HashmapBuilder struct {
 	OnDuplicateAction  plan.Node_OnDuplicateAction
 	DedupColName       string
 	DedupColTypes      []plan.Type
+	WarningOrdinal     int32
 
 	IgnoreRows *bitmap.Bitmap
 
@@ -487,6 +488,33 @@ func (hb *HashmapBuilder) buildHashmap(
 	proc *process.Process,
 ) (retErr error) {
 	runtimeFilterRequested := needUniqueVec
+	// An optional-filter build may be retried before the row rewrite. Keep its
+	// diagnostics private until this build has successfully committed its result.
+	var warnings *process.WarningDiagnosticBatch
+	parent := proc.GetWarningDiagnosticBatch()
+	warn := parent != nil && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore() && hb.IsDedup && hb.OnDuplicateAction == plan.Node_IGNORE
+	if warn {
+		defer func() {
+			if warnings == nil {
+				return
+			}
+			if retErr == nil {
+				parent.PublishWarningDiagnosticBatch(warnings)
+			} else {
+				warnings.Discard()
+			}
+		}()
+	}
+	recordDuplicate := func(batchIdx, row int, evaluated ...*vector.Vector) {
+		if !warn {
+			return
+		}
+		if warnings == nil {
+			warnings = parent.NewWarningDiagnosticBatch()
+		}
+		colexec.RecordOrderedDuplicateWarningForBatch(warnings, hb.Batches.Buf[batchIdx], row, hb.WarningOrdinal, hb.keyExprs, hb.DedupColName, hb.DedupColTypes, evaluated...)
+	}
+
 	if err := checkHashBuildCanceled(proc); err != nil {
 		return err
 	}
@@ -833,12 +861,22 @@ buildUnits:
 						if ignoreSurvivorRows != nil && ignoreCandidateOwnsKey[k] && !ignoreSurvivorOwnsKey[v] {
 							previousRow := ignoreSurvivorRows[v]
 							if previousRow > 0 {
-								hb.IgnoreRows.Add(uint64(previousRow - 1))
+								rejected := int(previousRow - 1)
+								hb.IgnoreRows.Add(uint64(rejected))
+								// Dedup batches use fixed-size packing. Only the
+								// current batch's evaluated vectors are available.
+								batchIdx, row := rejected/colexec.DefaultBatchSize, rejected%colexec.DefaultBatchSize
+								if batchIdx == vecIdx1 {
+									recordDuplicate(batchIdx, row, hb.curVecs...)
+								} else {
+									recordDuplicate(batchIdx, row)
+								}
 							}
 							ignoreSurvivorRows[v] = int64(i+k) + 1
 							ignoreSurvivorOwnsKey[v] = true
 						} else {
 							hb.IgnoreRows.Add(uint64(i + k))
+							recordDuplicate(vecIdx1, vecIdx2+k, hb.curVecs...)
 						}
 					}
 				} else {
