@@ -67,6 +67,13 @@ func (p *PartitionState) ApproxInMemRows() int {
 	return p.rows.Len()
 }
 
+// ApproxMemory estimates the memory of a subscribed table, in bytes: this state
+// and the statistics of the table. It is not exact: rows of a batch share it.
+func (p *PartitionState) ApproxMemory() int {
+	const table, entry = 8 << 10, 512
+	return table + entry*(p.rows.Len()+p.dataObjectsNameIndex.Len()+p.tombstoneObjectsNameIndex.Len())
+}
+
 // ApproxDataObjectsNum not accurate!  only used by stats
 func (p *PartitionState) ApproxDataObjectsNum() int {
 	return p.dataObjectsNameIndex.Len()
