@@ -16,11 +16,14 @@ package logtail
 
 import (
 	"context"
+	"encoding/binary"
 	"math/rand/v2"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -150,6 +153,134 @@ func TestMergeManyObjects(t *testing.T) {
 	cancel()
 	_, err = MergeCheckpoints(canceled, types.BuildTS(400, 0), 200, chain, c, fs)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// writeSortedCheckpoint writes rows that are in the order of the key, so the
+// files do not overlap.
+func writeSortedCheckpoint(t *testing.T, fs fileservice.FileService, rows []checkpointRow) (CheckpointLocation, []string) {
+	w := &checkpointMerger{data: NewCheckpointData_V2(engine.CheckpointAllocator, 1<<20, fs), packer: types.NewPacker()}
+	defer w.packer.Close()
+	defer w.data.Close()
+	for i := range rows {
+		require.NoError(t, w.write(t.Context(), &rows[i]))
+	}
+	location, files, err := w.data.Sync(t.Context(), fs)
+	require.NoError(t, err)
+	return CheckpointLocation{CheckpointCurrentVersion, location}, files
+}
+
+func sortedRows(n int, db, table uint64) []checkpointRow {
+	rows := make([]checkpointRow, n)
+	for i := range rows {
+		var id objectio.ObjectId
+		binary.BigEndian.PutUint32(id[:], uint32(i))
+		rows[i] = checkpointRow{db: db, table: table, objectType: ckputil.ObjectType_Data, createTS: types.BuildTS(1, 0),
+			stats: *objectio.NewObjectStatsWithObjectID(&id, false, false, false)}
+	}
+	return rows
+}
+
+func countFiles(t *testing.T, fs fileservice.FileService) (n int) {
+	for _, err := range fs.List(t.Context(), "") {
+		require.NoError(t, err)
+		n++
+	}
+	return n
+}
+
+// Only files that overlap are open at the same time.
+func TestMergeOpensFilesWhenReached(t *testing.T) {
+	proc := testutil.NewProc(t)
+	fs, err := fileservice.Get[fileservice.FileService](proc.GetFileService(), "SHARED")
+	require.NoError(t, err)
+	ctx := t.Context()
+	c := catalog.MockCatalog(tables.NewDataFactory(nil, ""))
+	defer c.Close()
+	db, err := c.CreateDBEntry("db", "", "", nil)
+	require.NoError(t, err)
+	table, err := db.CreateTableEntry(catalog.MockSchema(2, 0), nil, nil)
+	require.NoError(t, err)
+
+	const objects = 5 * DefaultCheckpointBlockRows
+	rows := sortedRows(objects, db.ID, table.ID)
+	global, files := writeSortedCheckpoint(t, fs, rows)
+	require.Greater(t, len(files), 5)
+	// Each file begins with the deletion of an object that is the last one of
+	// all runs that are open.
+	drops := append(make([]CheckpointLocation, 0, 4), global)
+	for i := range 3 {
+		row := rows[objects-1-i]
+		row.deleteTS = types.BuildTS(int64(300+i), 0)
+		drop, _ := writeSortedCheckpoint(t, fs, []checkpointRow{row})
+		drops = append(drops, drop)
+	}
+	for _, tc := range []struct {
+		chain         []CheckpointLocation
+		maxRuns, rows int
+	}{
+		{drops[:1], 1, objects},
+		{drops, 3, objects + 3},
+	} {
+		m := &checkpointMerger{catalog: c, fs: fs, data: NewCheckpointData_V2(engine.CheckpointAllocator, 1<<20, fs)}
+		require.NoError(t, m.merge(ctx, tc.chain))
+		require.LessOrEqual(t, m.maxRuns, tc.maxRuns)
+		location, _, err := m.data.Sync(ctx, fs)
+		require.NoError(t, err)
+		require.Equal(t, tc.rows, m.data.rows)
+		m.data.Close()
+		reader := NewCKPReader(CheckpointCurrentVersion, location, engine.CheckpointAllocator, fs)
+		require.NoError(t, reader.ReadMeta(ctx))
+		created, dropped := make(map[string]struct{}, objects), 0
+		require.NoError(t, reader.ForEachRow(ctx, func(_ uint32, _, _ uint64, _ int8,
+			stats objectio.ObjectStats, _, drop types.TS, _ types.Rowid) error {
+			if drop.IsEmpty() {
+				created[stats.ObjectName().String()] = struct{}{}
+			} else {
+				dropped++
+			}
+			return nil
+		}))
+		require.Len(t, created, objects)
+		require.Equal(t, tc.rows-objects, dropped)
+	}
+}
+
+// A merge that fails after it wrote files deletes them.
+func TestFailedMergeDeletesItsFiles(t *testing.T) {
+	proc := testutil.NewProc(t)
+	fs, err := fileservice.Get[fileservice.FileService](proc.GetFileService(), "SHARED")
+	require.NoError(t, err)
+	c := catalog.MockCatalog(tables.NewDataFactory(nil, ""))
+	defer c.Close()
+	db, err := c.CreateDBEntry("db", "", "", nil)
+	require.NoError(t, err)
+	table, err := db.CreateTableEntry(catalog.MockSchema(2, 0), nil, nil)
+	require.NoError(t, err)
+
+	rows := sortedRows(12*DefaultCheckpointBlockRows, db.ID, table.ID)
+	global, files := writeSortedCheckpoint(t, fs, rows)
+	last := rows[len(rows)-1]
+	last.deleteTS = types.BuildTS(300, 0)
+	drop, dropFiles := writeSortedCheckpoint(t, fs, []checkpointRow{last})
+	require.NoError(t, fs.Delete(t.Context(), dropFiles[0]))
+	before := countFiles(t, fs)
+	require.Greater(t, len(files), 5)
+
+	writes := &countingFS{FileService: fs}
+	_, err = MergeCheckpoints(t.Context(), types.BuildTS(400, 0), 200, []CheckpointLocation{global, drop}, c, writes)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+	require.Positive(t, writes.writes.Load(), "the merge must fail after it wrote a file")
+	require.Equal(t, before, countFiles(t, fs))
+}
+
+type countingFS struct {
+	fileservice.FileService
+	writes atomic.Int64
+}
+
+func (fs *countingFS) Write(ctx context.Context, vector fileservice.IOVector) error {
+	fs.writes.Add(1)
+	return fs.FileService.Write(ctx, vector)
 }
 
 func TestMergeUnsortedCheckpoint(t *testing.T) {
