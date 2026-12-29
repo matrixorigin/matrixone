@@ -25,7 +25,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.1 | Detailed design | #36633 | in review |
 | 4.2 | Work that walks all tables stops doing so | | |
 | 4.2.1 | Incremental checkpoints visit the changed tables; the global checkpoint merges earlier ones | #36634 | in review |
-| 4.2.2 | Disk GC looks up only the tables whose files it checks; smaller index of checkpoints | #PR422 | in review |
+| 4.2.2 | Disk GC looks up only the tables whose files it checks; smaller index of checkpoints | #36639 | in review |
 | 4.3 | Load a table when it is opened; compare with the resident one in tests | | planned |
 | 4.4 | Unload by cache replacement, with pins and a budget | | planned |
 | 4.5 | Restart without loading tables | | planned |
@@ -37,6 +37,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
 | 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
+| 6.3 | The first seconds after a restart: SQL is accepted, but connections take many seconds | | planned |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
 
