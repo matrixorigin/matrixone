@@ -175,6 +175,29 @@ func TestPadSpaceTextWeights(t *testing.T) {
 			})
 		}
 
+		t.Run("modify_inherited_plain", func(t *testing.T) {
+			run := func(sql string) {
+				t.Helper()
+				_, err := conn.ExecContext(ctx, sql)
+				require.NoError(t, err, sql)
+			}
+			run("create table plain_text(c1 varchar(10) collate utf8mb4_bin) collate utf8mb4_general_ci")
+			run("insert into plain_text values('AbC ')")
+			run("alter table plain_text rename column c1 to c2, algorithm=inplace")
+			var equal int
+			require.NoError(t, conn.QueryRowContext(ctx, "select c2='abc' from plain_text").Scan(&equal))
+			require.Zero(t, equal)
+			run("alter table plain_text modify column c2 varchar(10), algorithm=inplace")
+			var raw, collation string
+			require.NoError(t, conn.QueryRowContext(ctx, "select hex(c2),c2='abc' from plain_text").Scan(&raw, &equal))
+			require.Equal(t, "41624320", raw)
+			require.Equal(t, 1, equal)
+			var discard any
+			require.NoError(t, conn.QueryRowContext(ctx, "show full columns from plain_text").Scan(
+				&discard, &discard, &collation, &discard, &discard, &discard, &discard, &discard, &discard))
+			require.Equal(t, "utf8mb4_general_ci", collation)
+		})
+
 		t.Run("modify_inherited_unique", func(t *testing.T) {
 			run := func(sql string) {
 				t.Helper()

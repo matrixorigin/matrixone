@@ -1988,14 +1988,36 @@ func storageAgnosticType(
 	if err = applyAlterColumnType(ctx, tableDef, &nTy, nCol.Attributes); err != nil {
 		return
 	}
-	if !ColumnStorageScalesEqual(&oTy, &nTy) || !sameTypeMemberDomain(&oTy, &nTy) || oTy.Width > nTy.Width {
+	if !ColumnStorageScalesEqual(&oTy, &nTy) || oTy.Width > nTy.Width {
+		return
+	}
+	// Dropping a binary override can inherit the table's general_ci matcher.
+	// It changes comparisons, not CHAR/VARCHAR bytes. Keep the resolved type
+	// for execution, but don't change the domain of an existing key in place.
+	collation := columnCollationAttribute(nCol.Attributes)
+	inheritMatcher := oTy.EnumEncoding == types.EnumCollationLegacy &&
+		nTy.EnumEncoding == types.EnumCollationGeneralCI && collation == ""
+	if inheritMatcher {
+		if slices.Contains(AlterCopyPrimaryKeyParts(tableDef.Pkey), oCol.Name) ||
+			util.GetClusterByColumnOrder(tableDef.ClusterBy.GetName(), oCol.Name) >= 0 {
+			return
+		}
+		oTy.EnumEncoding = nTy.EnumEncoding
+	}
+	if !sameTypeMemberDomain(&oTy, &nTy) {
 		return
 	}
 	// Equal storage types can still use different UNIQUE weights (notably
 	// Unicode vs general CI, and PAD SPACE vs unmarked binary text).
 	for _, idx := range tableDef.Indexes {
+		if inheritMatcher {
+			included, err := includedColumnAffected(idx, oCol.Name)
+			if err != nil || included || slices.Contains(idx.Parts, oCol.Name) {
+				return nTy, false, err
+			}
+		}
 		if len(idx.Parts) == 1 && idx.Parts[0] == oCol.Name {
-			if _, changed := textWeightChange(idx, nTy, columnCollationAttribute(nCol.Attributes)); changed {
+			if _, changed := textWeightChange(idx, nTy, collation); changed {
 				return nTy, false, nil
 			}
 		}

@@ -918,6 +918,29 @@ func TestAlterTableInplaceColumnCollation(t *testing.T) {
 	}
 }
 
+func TestInplaceModifyInheritsTextMatcher(t *testing.T) {
+	const ddl = "create table inherit_t(id int primary key, v varchar(10) collate utf8mb4_bin, k varchar(10) collate utf8mb4_bin unique) collate utf8mb4_general_ci"
+	mock := NewMockOptimizer(true)
+	src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91509)
+	src.TableDef.Createsql = ddl
+
+	built, err := runOneStmt(mock, t, "alter table inherit_t modify v varchar(10), algorithm=inplace")
+	require.NoError(t, err)
+	alter := built.GetDdl().GetAlterTable()
+	require.Equal(t, plan.AlterTable_INPLACE, alter.AlgorithmType)
+	require.Empty(t, alter.CreateTmpTableSql)
+	target := alter.CopyTableDef
+	col := FindColumn(target.Cols, "v")
+	require.Equal(t, types.EnumCollationGeneralCI, col.Typ.EnumEncoding)
+	require.Zero(t, col.Typ.Scale)
+	require.Contains(t, showColumnCollationSQL(t.Context(), target), "when 'v' then 'utf8mb4_general_ci'")
+	require.EqualValues(t, types.UTF8MB4BinColumnScale, FindColumn(src.TableDef.Cols, "v").Typ.Scale)
+
+	// The same transition on a UNIQUE column must rebuild its key.
+	_, err = runOneStmt(mock, t, "alter table inherit_t modify k varchar(10), algorithm=inplace")
+	require.ErrorContains(t, err, "requires ALGORITHM=COPY")
+}
+
 func TestAlterTableInplaceModifyGeneratedColumnDependency(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	const ddl = "CREATE TABLE t (c VARCHAR(10) COLLATE utf8mb4_unicode_ci, g VARCHAR(10) AS (c) STORED)"
