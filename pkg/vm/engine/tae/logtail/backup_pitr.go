@@ -26,8 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/pb/api"
-	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
@@ -39,7 +37,7 @@ type BackupPITR struct {
 	bindings    map[types.Uuid]pitrBinding
 	policyTable uint64
 	checkpoints map[string]pitrCheckpoint
-	parents     map[uint64]pitrOwnership
+	parents     tableOwners
 }
 
 type pitrCheckpoint struct {
@@ -53,7 +51,7 @@ func NewBackupPITR(cut types.TS, policyTable uint64) *BackupPITR {
 		cut: cut, policyTable: policyTable, policies: NewPitrInfo(),
 		bindings:    make(map[types.Uuid]pitrBinding),
 		checkpoints: make(map[string]pitrCheckpoint),
-		parents:     make(map[uint64]pitrOwnership),
+		parents:     make(tableOwners),
 	}
 }
 
@@ -120,27 +118,12 @@ func (p *BackupPITR) AddCheckpoint(loc objectio.Location, version uint32, object
 // scanning the prefix. A drop row wins regardless of checkpoint ordering.
 func (p *BackupPITR) history(
 	ctx context.Context, fs fileservice.FileService, tid uint64,
-	cols []uint16, visit func(*batch.Batch, int) error,
-) error {
-	objects := make(map[objectio.ObjectId]*objectInfo)
-	mp := common.CheckpointAllocator
+) (historyObjects, error) {
+	objects := make(historyObjects)
 	for _, cp := range p.checkpoints {
-		reader := NewCKPReaderWithTableID_V2(cp.version, cp.loc, tid, mp, fs)
-		if err := reader.ReadMeta(ctx); err != nil {
-			return err
-		}
-		err := reader.ConsumeCheckpointWithTableID(ctx, func(_ context.Context, _ fileservice.FileService, obj objectio.ObjectEntry, tombstone bool) error {
-			if tombstone || obj.Extent().End() == 0 || (obj.GetAppendable() && obj.DeleteTime.IsEmpty()) || obj.CreateTime.GT(&p.cut) {
-				return nil
-			}
-			id := *obj.ObjectName().ObjectId()
-			if objects[id] == nil || !obj.DeleteTime.IsEmpty() {
-				objects[id] = &objectInfo{stats: *obj.ObjectStats.Clone(), deleteAt: obj.DeleteTime}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
+		reader := NewCKPReaderWithTableID_V2(cp.version, cp.loc, tid, common.CheckpointAllocator, fs)
+		if err := objects.collect(ctx, reader, p.cut); err != nil {
+			return nil, err
 		}
 	}
 	for id, obj := range objects {
@@ -148,14 +131,20 @@ func (p *BackupPITR) history(
 			delete(objects, id)
 		}
 	}
-	return processHistoryObjects(ctx, objects, fs, cols, NewSnapshotDataSource(ctx, fs, p.cut, nil), mp, visit)
+	return objects, nil
 }
 
 func (p *BackupPITR) resolve(ctx context.Context, fs fileservice.FileService) error {
 	if len(p.bindings) == 0 {
 		return nil
 	}
-	err := p.history(ctx, fs, p.policyTable, []uint16{ColPitrId, ColPitrObjId}, func(b *batch.Batch, r int) error {
+	objects, err := p.history(ctx, fs, p.policyTable)
+	if err != nil {
+		return err
+	}
+	ds := NewSnapshotDataSource(ctx, fs, p.cut, nil)
+	defer ds.Close()
+	err = processHistoryObjects(ctx, objects, fs, []uint16{ColPitrId, ColPitrObjId}, ds, common.CheckpointAllocator, func(b *batch.Batch, r int) error {
 		id := vector.GetFixedAtWithTypeCheck[types.Uuid](b.Vecs[0], r)
 		if policy, ok := p.bindings[id]; ok {
 			policy.include(vector.GetFixedAtWithTypeCheck[uint64](b.Vecs[1], r))
@@ -165,25 +154,14 @@ func (p *BackupPITR) resolve(ctx context.Context, fs fileservice.FileService) er
 	if err != nil {
 		return err
 	}
-	if len(p.policies.tables) > 0 {
-		cols := []uint16{mocatalog.MO_TABLES_REL_ID_IDX, mocatalog.MO_TABLES_EXTRA_INFO_IDX, mocatalog.MO_TABLES_LOGICAL_ID_IDX}
-		err = p.history(ctx, fs, mocatalog.MO_TABLES_ID, cols, func(b *batch.Batch, r int) error {
-			parent, err := pitrParent(b.Vecs[1], r)
-			if err != nil {
-				return err
-			}
-			tid := vector.GetFixedAtWithTypeCheck[uint64](b.Vecs[0], r)
-			logical := pitrLogicalID(b.Vecs[2], r)
-			if parent != 0 || logical != tid {
-				p.parents[tid] = pitrOwnership{parent, logical}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
+	if len(p.policies.tables) == 0 {
+		return nil
 	}
-	return nil
+	objects, err = p.history(ctx, fs, mocatalog.MO_TABLES_ID)
+	if err != nil {
+		return err
+	}
+	return p.parents.load(ctx, fs, common.CheckpointAllocator, objects)
 }
 
 // AddFiles streams the missing checkpoint prefix and any roots containing
@@ -255,47 +233,10 @@ func (p *BackupPITR) lowerBound(account uint32, db, table uint64) types.TS {
 	if db == mocatalog.MO_CATALOG_ID {
 		return p.floor
 	}
-	ts := p.policies.GetTS(account, db, table)
-	// As in GetPitrByTable, an index can inherit through a partition.
-	for depth, tid := 0, table; depth <= 2 && tid != 0; depth++ {
-		owner := p.parents[tid]
-		for _, id := range []uint64{tid, owner.logicalID} {
-			if b := p.policies.tables[id]; id != 0 && len(b) > 0 && (ts.IsEmpty() || b[0].LT(&ts)) {
-				ts = b[0]
-			}
-		}
-		tid = owner.parentID
-	}
-	return ts
-}
-
-type pitrOwnership struct {
-	parentID, logicalID uint64
+	return p.parents.lowerBound(p.policies, account, db, table)
 }
 
 type pitrBinding struct {
 	objects map[uint64][]types.TS
 	start   types.TS
-}
-
-// In older catalog blocks the commit timestamp occupies the logical ID slot.
-func pitrLogicalID(v *vector.Vector, row int) uint64 {
-	if v.GetType().Oid != types.T_uint64 || v.IsNull(uint64(row)) {
-		return 0
-	}
-	return vector.GetFixedAtWithTypeCheck[uint64](v, row)
-}
-
-func pitrParent(extra *vector.Vector, row int) (uint64, error) {
-	if extra.IsNull(uint64(row)) {
-		return 0, nil
-	}
-	var schema api.SchemaExtra
-	if err := schema.Unmarshal(extra.GetBytesAt(row)); err != nil {
-		return 0, err
-	}
-	if features.IsPartition(schema.FeatureFlag) || features.IsIndexTable(schema.FeatureFlag) {
-		return schema.ParentTableID, nil
-	}
-	return 0, nil
 }

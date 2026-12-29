@@ -502,9 +502,9 @@ type SnapshotMeta struct {
 	// all table information under the account.
 	tables map[uint32]map[uint64]*tableInfo
 
-	// tableIDIndex records all the index information of mo, the key is
-	// account id, and the value is the tableInfo
+	// tableIDIndex and the sparse ownership links are keyed by physical table ID.
 	tableIDIndex map[uint64]*tableInfo
+	owners       tableOwners
 
 	// tablePKIndex records all the index information of mo, the key is
 	// the mo_table pk, and the value is the tableInfo
@@ -531,6 +531,7 @@ func NewSnapshotMeta() *SnapshotMeta {
 		aobjDelTsMap:     make(map[types.TS]struct{}),
 		tables:           make(map[uint32]map[uint64]*tableInfo),
 		tableIDIndex:     make(map[uint64]*tableInfo),
+		owners:           make(tableOwners),
 		snapshotTableIDs: make(map[uint64]struct{}),
 		tablePKIndex:     make(map[string][]*tableInfo),
 		openObjects:      make(map[objectio.ObjectNameShort]struct{}),
@@ -685,6 +686,11 @@ func (sm *SnapshotMeta) updateTableInfo(
 			name := string(nameVarlena[i].GetByteSlice(nameArea))
 			dbName := string(dbVarlena[i].GetByteSlice(dbArea))
 			tid := tids[i]
+			if err := sm.owners.record(
+				tid, objectBat.Vecs[catalog2.MO_TABLES_EXTRA_INFO_IDX], objectBat.Vecs[catalog2.MO_TABLES_LOGICAL_ID_IDX], i,
+			); err != nil {
+				return err
+			}
 			account := accounts[i]
 			db := dbs[i]
 			var tuple types.Tuple
@@ -1991,25 +1997,13 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	tableSnapshots map[uint64][]types.TS,
 	tablePitrs map[uint64]*types.TS,
 ) {
-	tableSnapshots = make(map[uint64][]types.TS, 100)
-	tablePitrs = make(map[uint64]*types.TS, 100)
+	sm.RLock()
+	defer sm.RUnlock()
+	tableSnapshots = make(map[uint64][]types.TS)
+	tablePitrs = make(map[uint64]*types.TS, len(sm.tableIDIndex)+3)
 
-	// 1. for system tables, flatten all snapshots to tableSnapshots
-	var flattenSnapshots []types.TS
-	{
-		allSnapshots := snapshots.ToTsList()
-		flattenSnapshots = compute.SortAndDedup(
-			allSnapshots,
-			func(a, b *types.TS) bool {
-				return a.LT(b)
-			},
-			func(a, b *types.TS) bool {
-				return a.EQ(b)
-			},
-		)
-	}
-
-	// 2. get the pitr.MinTS as the pitr for system tables
+	// System catalogs must cover all retained points and policies.
+	flattenSnapshots := compute.SortAndDedup(snapshots.ToTsList(), (*types.TS).LT, (*types.TS).EQ)
 	sysPitr := pitr.MinTS()
 
 	tableSnapshots[catalog2.MO_DATABASE_ID] = flattenSnapshots
@@ -2019,33 +2013,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	tablePitrs[catalog2.MO_TABLES_ID] = &sysPitr
 	tablePitrs[catalog2.MO_COLUMNS_ID] = &sysPitr
 
-	// First, collect all table snapshots that should be applied to all tables in the same database
-	dbTableSnapshots := make(map[uint64][]types.TS) // dbID -> []types.TS
-	for tableID, tableTSList := range snapshots.tables {
-		if len(tableTSList) > 0 {
-			if info := sm.tableIDIndex[tableID]; info != nil {
-				dbID := info.dbID
-				if dbTableSnapshots[dbID] == nil {
-					dbTableSnapshots[dbID] = make([]types.TS, 0)
-				}
-				dbTableSnapshots[dbID] = append(dbTableSnapshots[dbID], tableTSList...)
-			}
-		}
-	}
-
-	// Sort and deduplicate database-level table snapshots
-	for dbID, tsList := range dbTableSnapshots {
-		dbTableSnapshots[dbID] = compute.SortAndDedup(
-			tsList,
-			func(a, b *types.TS) bool {
-				return a.LT(b)
-			},
-			func(a, b *types.TS) bool {
-				return a.EQ(b)
-			},
-		)
-	}
-
+	dbTableSnapshots := sm.tableSnapshotDBs(snapshots)
 	for tid, info := range sm.tableIDIndex {
 		if info.needsAllTenantSnapshots() {
 			tableSnapshots[tid] = flattenSnapshots
@@ -2056,55 +2024,10 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 			continue
 		}
 
-		// Collect all applicable snapshots for this table (table + database + account + cluster)
-		var allApplicableSnapshots []types.TS
-
-		// 1. Add table-specific snapshots
-		//if tableTSList := snapshots.tables[tid]; len(tableTSList) > 0 {
-		//	logutil.Warn("GC-PANIC-DUP-TABLE-SNAP",
-		//		zap.String("level", "table"),
-		//		zap.Uint64("id", tid),
-		//		zap.Int("count", len(tableTSList)),
-		//	)
-		//	allApplicableSnapshots = append(allApplicableSnapshots, tableTSList...)
-		//}
-
-		// 2. Add snapshots from other tables in the same database (if any table in this DB has snapshots)
-		if dbTableTSList := dbTableSnapshots[info.dbID]; len(dbTableTSList) > 0 {
-			allApplicableSnapshots = append(allApplicableSnapshots, dbTableTSList...)
+		if points := snapshots.forTable(info, dbTableSnapshots); len(points) != 0 {
+			tableSnapshots[tid] = points
 		}
-
-		// 3. Add database-specific snapshots
-		if dbTSList := snapshots.database[info.dbID]; len(dbTSList) > 0 {
-			allApplicableSnapshots = append(allApplicableSnapshots, dbTSList...)
-		}
-
-		// 4. Add account-specific snapshots
-		accountID := info.accountID
-		if accountTSList := snapshots.account[accountID]; len(accountTSList) > 0 {
-			allApplicableSnapshots = append(allApplicableSnapshots, accountTSList...)
-		}
-
-		// 5. Add cluster snapshots
-		if clusterTSList := snapshots.cluster; len(clusterTSList) > 0 {
-			allApplicableSnapshots = append(allApplicableSnapshots, clusterTSList...)
-		}
-
-		// Sort and deduplicate the combined snapshots
-		if len(allApplicableSnapshots) > 0 {
-			tableSnapshots[tid] = compute.SortAndDedup(
-				allApplicableSnapshots,
-				func(a, b *types.TS) bool {
-					return a.LT(b)
-				},
-				func(a, b *types.TS) bool {
-					return a.EQ(b)
-				},
-			)
-		}
-
-		// get the pitr for the table
-		ts := pitr.GetTS(info.accountID, info.dbID, tid)
+		ts := sm.owners.lowerBound(pitr, info.accountID, info.dbID, tid)
 		tablePitrs[tid] = &ts
 	}
 	return
@@ -2117,7 +2040,7 @@ func (sm *SnapshotMeta) GetPitrByTable(
 	if tableInfo := sm.tableIDIndex[tableID]; tableInfo != nil {
 		accountID = tableInfo.accountID
 	}
-	ts := pitr.GetTS(accountID, dbID, tableID)
+	ts := sm.owners.lowerBound(pitr, accountID, dbID, tableID)
 	return &ts
 }
 
@@ -2131,79 +2054,16 @@ func (sm *SnapshotMeta) MergeTableInfo(
 		return nil
 	}
 
-	// First, collect all table snapshots that should be applied to all tables in the same database
-	dbTableSnapshots := make(map[uint64][]types.TS) // dbID -> []types.TS
-	for tableID, tableTSList := range snapshots.tables {
-		if len(tableTSList) > 0 {
-			if info := sm.tableIDIndex[tableID]; info != nil {
-				dbID := info.dbID
-				if dbTableSnapshots[dbID] == nil {
-					dbTableSnapshots[dbID] = make([]types.TS, 0)
-				}
-				dbTableSnapshots[dbID] = append(dbTableSnapshots[dbID], tableTSList...)
-			}
-		}
-	}
-
-	// Sort and deduplicate database-level table snapshots
-	for dbID, tsList := range dbTableSnapshots {
-		dbTableSnapshots[dbID] = compute.SortAndDedup(
-			tsList,
-			func(a, b *types.TS) bool {
-				return a.LT(b)
-			},
-			func(a, b *types.TS) bool {
-				return a.EQ(b)
-			},
-		)
-	}
-
+	dbTableSnapshots := sm.tableSnapshotDBs(snapshots)
 	var catalogSnapshots []types.TS
 	var catalogPITR types.TS
 	catalogHistoryLoaded := false
 	for accID, tables := range sm.tables {
 		for _, table := range tables {
-			// Get a list of snapshots available for the table
-			// (including snapshots from other tables in the same database)
-			var applicableSnapshots []types.TS
-
-			// 1. Add table-specific snapshots
-			//if tableSnapshots := snapshots.tables[table.tid]; len(tableSnapshots) > 0 {
-			//	applicableSnapshots = append(applicableSnapshots, tableSnapshots...)
-			//}
-
-			// 2. Add snapshots from other tables in the same database (if any table in this DB has snapshots)
-			if dbTableTSList := dbTableSnapshots[table.dbID]; len(dbTableTSList) > 0 {
-				applicableSnapshots = append(applicableSnapshots, dbTableTSList...)
+			if table.deleteAt.IsEmpty() {
+				continue
 			}
-
-			// 3. Add database-specific snapshots
-			if dbSnapshots := snapshots.database[table.dbID]; len(dbSnapshots) > 0 {
-				applicableSnapshots = append(applicableSnapshots, dbSnapshots...)
-			}
-
-			// 4. Add account-specific snapshots
-			if accountSnapshots := snapshots.account[accID]; len(accountSnapshots) > 0 {
-				applicableSnapshots = append(applicableSnapshots, accountSnapshots...)
-			}
-
-			// 5. Add cluster snapshots
-			if clusterSnapshots := snapshots.cluster; len(clusterSnapshots) > 0 {
-				applicableSnapshots = append(applicableSnapshots, clusterSnapshots...)
-			}
-			// Sort and deduplicate the combined snapshots
-			if len(applicableSnapshots) > 0 {
-				applicableSnapshots = compute.SortAndDedup(
-					applicableSnapshots,
-					func(a, b *types.TS) bool {
-						return a.LT(b)
-					},
-					func(a, b *types.TS) bool {
-						return a.EQ(b)
-					},
-				)
-			}
-
+			applicableSnapshots := snapshots.forTable(table, dbTableSnapshots)
 			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
 			if table.needsAllTenantSnapshots() {
 				// A replaced generation remains readable at tenant snapshot timestamps.
@@ -2215,10 +2075,10 @@ func (sm *SnapshotMeta) MergeTableInfo(
 				applicableSnapshots, ts = catalogSnapshots, &catalogPITR
 			}
 
-			if !table.deleteAt.IsEmpty() &&
-				!isSnapshotRefers(table, applicableSnapshots, ts) {
+			if !isSnapshotRefers(table, applicableSnapshots, ts) {
 				delete(sm.tables[accID], table.tid)
 				delete(sm.tableIDIndex, table.tid)
+				delete(sm.owners, table.tid)
 				if sm.objects[table.tid] != nil {
 					delete(sm.objects, table.tid)
 				}

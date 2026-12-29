@@ -18,9 +18,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/stretchr/testify/require"
@@ -91,9 +93,8 @@ func TestBackupPITRHistory(t *testing.T) {
 // unprotected table in the same checkpoint.
 func TestBackupPITRCheckpoint(t *testing.T) {
 	ctx := t.Context()
-	fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-	defer fs.Close(ctx)
+	m := newMoTablesTest(t)
+	fs := m.fs
 	data := NewCheckpointData_V2(common.CheckpointAllocator, DefaultCheckpointSize, fs)
 	defer data.Close()
 	packer := types.NewPacker()
@@ -107,10 +108,20 @@ func TestBackupPITRCheckpoint(t *testing.T) {
 		require.NoError(t, appendValToBatch(2, db, tid, kind, *stats, floor.Prev(), drop, packer, data.batch, common.CheckpointAllocator))
 		return stats.ObjectName().String()
 	}
+	// Resolve the replacement and its index from the checkpoint, without
+	// pre-populating the backup's ownership map.
+	rows := m.object(ckputil.ObjectType_Data, floor.Physical()-1, floor.Physical()+1,
+		moTablesRow{tid: 35, ts: floor.Physical() - 1, logical: 33},
+		moTablesRow{tid: 36, ts: floor.Physical() - 1, extra: &api.SchemaExtra{FeatureFlag: features.IndexTable, ParentTableID: 35}},
+	)
+	require.NoError(t, appendValToBatch(0, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID,
+		rows.kind, rows.stats, floor.Prev(), floor.Next(), packer, data.batch, common.CheckpointAllocator))
 	live := add(20, 33, ckputil.ObjectType_Data, types.TS{})
 	mask := add(20, 33, ckputil.ObjectType_Tombstone, floor.Next())
-	other := add(20, 34, ckputil.ObjectType_Data, types.TS{})
 	expired := add(20, 33, ckputil.ObjectType_Data, floor)
+	other := add(20, 34, ckputil.ObjectType_Data, types.TS{})
+	replacement := add(20, 35, ckputil.ObjectType_Data, floor.Next())
+	index := add(20, 36, ckputil.ObjectType_Data, floor.Next())
 	loc, _, err := data.Sync(ctx, fs)
 	require.NoError(t, err)
 	p := NewBackupPITR(cut, 44)
@@ -120,7 +131,7 @@ func TestBackupPITRCheckpoint(t *testing.T) {
 	require.Len(t, p.checkpoints, 1)
 	files := map[string]*objectio.BackupObject{live: {NeedCopy: false}}
 	require.NoError(t, p.AddFiles(ctx, "test", fs, files))
-	for _, name := range []string{loc.Name().String(), live, mask} {
+	for _, name := range []string{loc.Name().String(), live, mask, replacement, index} {
 		require.Contains(t, files, name)
 		require.True(t, files[name].NeedCopy)
 	}
