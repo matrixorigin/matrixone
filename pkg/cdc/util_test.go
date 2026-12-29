@@ -1256,10 +1256,15 @@ func Test_extractUriInfo(t *testing.T) {
 }
 
 func TestParseFrequencyToDuration(t *testing.T) {
-	if got := parseFrequencyToDuration("1h"); got != 1*time.Hour {
+	for _, freq := range []string{"100ms", "200ms", "1m"} {
+		want, err := time.ParseDuration(freq)
+		require.NoError(t, err)
+		require.Equal(t, want, ParseFrequencyToDuration(freq))
+	}
+	if got := ParseFrequencyToDuration("1h"); got != 1*time.Hour {
 		t.Errorf("1h: got %v, want %v", got, 1*time.Hour)
 	}
-	if got := parseFrequencyToDuration("30m"); got != 30*time.Minute {
+	if got := ParseFrequencyToDuration("30m"); got != 30*time.Minute {
 		t.Errorf("30m: got %v, want %v", got, 30*time.Minute)
 	}
 }

@@ -85,7 +85,7 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 	rejectedFirstRename := execCtx.txnOpt.activeTxnAtStartKnown && !execCtx.txnOpt.activeTxnAtStart &&
 		errors.Is(execErr, compile.ErrSequenceRenameInTxn)
 	execCtx.txnOpt.byRollback = execCtx.txnOpt.byRollback || rejectedFirstRename ||
-		isErrorRollbackWholeTxn(execErr) ||
+		execCtx.txnOpt.accountUnavailable || isErrorRollbackWholeTxn(execErr) ||
 		sessionRollsBackTxnOnError(ses, execErr)
 	// Rollback discards the workspace. Only a live, unwritten T1 can be
 	// replayed, regardless of how the ADD reached us (SQL or EXECUTE).
@@ -300,6 +300,8 @@ type FeTxnOption struct {
 	//byRollback denotes the txn rolled back by the ROLLBACK.
 	//or error types that need to roll back the whole txn.
 	byRollback bool
+	// An unavailable USE ACCOUNT target aborts earlier cross-account writes.
+	accountUnavailable bool
 	// activeTxnAtStart records whether the session already owned a transaction
 	// before the current statement entered TxnHandler.Create.  SET TRANSACTION
 	// uses it to distinguish an existing user transaction from the temporary
@@ -337,6 +339,7 @@ func (opt *FeTxnOption) Close() {
 	opt.autoCommit = true
 	opt.byCommit = false
 	opt.byRollback = false
+	opt.accountUnavailable = false
 	opt.activeTxnAtStart = false
 	opt.activeTxnAtStartKnown = false
 	opt.sessionReadOnlyProbe = false
@@ -352,7 +355,8 @@ const (
 )
 
 type TxnHandler struct {
-	mu sync.Mutex
+	accountTxn *executionAccountTxn
+	mu         sync.Mutex
 
 	service string
 	storage engine.Engine
@@ -439,7 +443,7 @@ func (th *TxnHandler) Close() {
 	defer th.mu.Unlock()
 	th.storage = nil
 
-	th.txnOp = nil
+	th.invalidateTxnUnsafe()
 	th.connCtx = nil
 	if th.txnCtxCancel != nil {
 		th.txnCtxCancel()
@@ -450,7 +454,6 @@ func (th *TxnHandler) Close() {
 	th.optionBits = defaultOptionBits
 	th.hasSessionTxnIsolation = false
 	th.hasNextTxnIsolation = false
-	th.lineageOwnerLifecycleValidation = false
 	th.lastBoundedUnlockStatus = lockservice.BoundedUnlockNone
 }
 
@@ -713,6 +716,10 @@ func (th *TxnHandler) GetTxnCtx() context.Context {
 // It preserves autocommit-related flags (SERVER_STATUS_AUTOCOMMIT, OPTION_AUTOCOMMIT, OPTION_NOT_AUTOCOMMIT)
 // since they are session-level settings that should persist across transactions.
 func (th *TxnHandler) invalidateTxnUnsafe() {
+	if th.accountTxn != nil {
+		th.accountTxn.close()
+		th.accountTxn = nil
+	}
 	th.txnOp = nil
 	th.lineageOwnerLifecycleValidation = false
 	// Preserve SERVER_STATUS_AUTOCOMMIT flag, only clear SERVER_STATUS_IN_TRANS
@@ -1145,6 +1152,9 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 	var err error
 	th.mu.Lock()
 	defer th.mu.Unlock()
+	if tx := th.accountTxn; tx != nil && tx.retired.Load() {
+		return errors.Join(executionAccountRollback(execCtx.reqCtx), th.rollbackUnsafe(execCtx, nil))
+	}
 	/*
 		Commit Rules:
 		1, if it is in single-statement mode:
@@ -1249,6 +1259,20 @@ func (th *TxnHandler) commitUnsafe(execCtx *ExecCtx) error {
 	if sess, ok := execCtx.ses.(*Session); ok {
 		if token := sess.currentRunSQLToken(); token != 0 {
 			ctx2 = txnclient.WithRunSQLSkipToken(ctx2, token)
+		}
+	}
+	if tx := th.accountTxn; tx != nil {
+		validationErr, _ := ExecuteFuncWithRecover(func() error {
+			if tx.retired.Load() {
+				return executionAccountRollback(ctx2)
+			}
+			return validateExecutionAccounts(ctx2, execCtx.ses.(*Session), th.txnOp, tx.accounts)
+		})
+		if validationErr == nil && tx.retired.Load() {
+			validationErr = executionAccountRollback(ctx2)
+		}
+		if validationErr != nil {
+			return errors.Join(validationErr, th.rollbackUnsafe(execCtx, nil))
 		}
 	}
 	val, e := execCtx.ses.GetSessionSysVar("mo_pk_check_by_dn")
@@ -1382,6 +1406,9 @@ func (th *TxnHandler) rollback(
 	var hasRecovered bool
 	th.mu.Lock()
 	defer th.mu.Unlock()
+	if tx := th.accountTxn; tx != nil && tx.retired.Load() {
+		execCtx.txnOpt.byRollback = true
+	}
 	/*
 			Rollback Rules:
 			1, if it is in single-statement mode (Case2):

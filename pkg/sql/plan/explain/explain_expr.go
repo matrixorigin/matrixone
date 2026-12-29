@@ -65,12 +65,41 @@ func describeColRef(col *plan.ColRef, buf *bytes.Buffer) {
 
 // recursiveDedupKeyColumns names the columns a recursive CTE compares, in the
 // notation of its "Output" line; none when it compares the whole row.
-func recursiveDedupKeyColumns(node *plan.Node) []string {
-	columns := make([]string, len(node.RecursiveDedupKey))
-	for i, pos := range node.RecursiveDedupKey {
+func recursiveDedupKeyColumns(keys []int32) []string {
+	columns := make([]string, len(keys))
+	for i, pos := range keys {
 		columns[i] = fmt.Sprintf("#[0,%d]", pos)
 	}
 	return columns
+}
+
+type firstVisitKey struct {
+	node    *plan.Node
+	columns string
+}
+
+// SetFirstVisitKey matches the plan used for compilation. For prepared
+// statements, filling in parameters for display can make an ineligible
+// filter or depth bound look like a literal. The copy keeps node positions.
+func (o *ExplainOptions) SetFirstVisitKey(execution, display *plan.Query, getVar func(string) (any, error)) {
+	o.firstVisit = nil
+	if len(execution.GetSteps()) < 2 || len(execution.Nodes) != len(display.GetNodes()) {
+		return
+	}
+	for i, node := range execution.Nodes {
+		if node.GetNodeType() != plan.Node_RECURSIVE_CTE {
+			continue
+		}
+		keys, bound := plan2.FindRecursiveFirstVisit(execution, node)
+		if len(keys) == 0 {
+			continue
+		}
+		value, err := getVar("cte_max_recursion_depth")
+		if limit, ok := value.(int64); err == nil && ok && limit >= bound {
+			o.firstVisit = &firstVisitKey{node: display.Nodes[i], columns: strings.Join(recursiveDedupKeyColumns(keys), ", ")}
+		}
+		return
+	}
 }
 
 func describeExpr(ctx context.Context, expr *plan.Expr, options *ExplainOptions, buf *bytes.Buffer) error {
