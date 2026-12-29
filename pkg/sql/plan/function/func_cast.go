@@ -945,7 +945,14 @@ func NewAssignCast(parameters []*vector.Vector, result vector.FunctionResultWrap
 	if isStrictSqlMode(proc) {
 		mode = castModeStrictStringWidth
 	}
-	return newCast(parameters, result, proc, length, selectList, mode, true)
+	err := newCast(parameters, result, proc, length, selectList, mode, true)
+	if err != nil {
+		target := parameters[1].GetType()
+		if target.Oid == types.T_int8 && target.Width == 1 && moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+			return moerr.WithMySQLDiagnostic(err, moerr.ER_WARN_DATA_OUT_OF_RANGE, "22003")
+		}
+	}
+	return err
 }
 
 func NewAssignIgnoreCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -8596,7 +8603,7 @@ func overflowForNumericToNumeric[T1, T2 constraints.Integer | constraints.Float]
 		switch ri.(type) {
 		case *int8:
 			for i, x := range slice {
-				if !nsp.Contains(uint64(i)) && math.Round(float64(x)) > math.MaxInt8 {
+				if rounded := math.Round(float64(x)); !nsp.Contains(uint64(i)) && (rounded < math.MinInt8 || rounded > math.MaxInt8) {
 					return moerr.NewOutOfRangef(ctx, "int8", "value '%v'", x)
 				}
 			}
@@ -8648,7 +8655,7 @@ func overflowForNumericToNumeric[T1, T2 constraints.Integer | constraints.Float]
 		switch ri.(type) {
 		case *int8:
 			for i, x := range slice {
-				if !nsp.Contains(uint64(i)) && math.Round(x) > math.MaxInt8 {
+				if rounded := math.Round(x); !nsp.Contains(uint64(i)) && (rounded < math.MinInt8 || rounded > math.MaxInt8) {
 					return moerr.NewOutOfRangef(ctx, "int8", "value '%v'", x)
 				}
 			}

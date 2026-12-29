@@ -262,6 +262,15 @@ func alterColumn(
 	alterPlan *plan.AlterTable,
 	spec *tree.AlterTableAlterColumnClause,
 ) error {
+	return alterColumnWithPendingKey(ctx, alterPlan, spec, false)
+}
+
+func alterColumnWithPendingKey(
+	ctx CompilerContext,
+	alterPlan *plan.AlterTable,
+	spec *tree.AlterTableAlterColumnClause,
+	pendingKeyPart bool,
+) error {
 
 	tableDef := alterPlan.CopyTableDef
 
@@ -280,14 +289,17 @@ func alterColumn(
 	for i, col := range tableDef.Cols {
 		if col == originalCol {
 			colDef := DeepCopyColDef(col)
+			// A resolved deferred key has the same default nullability as
+			// an existing primary key; its final type is still deferred.
+			canBeNull := colDef.Default.NullAbility && !pendingKeyPart
 			if spec.OptionType == tree.AlterColumnOptionSetDefault {
-				if !colDef.Default.NullAbility && isNullAstExpr(unwrapParenExpr(spec.DefaultExpr.Expr)) {
+				if !canBeNull && isNullAstExpr(unwrapParenExpr(spec.DefaultExpr.Expr)) {
 					return moerr.NewErrInvalidDefault(ctx.GetContext(), spec.ColumnName.ColNameOrigin())
 				}
 				tmpColumnDef := &tree.ColumnTableDef{
 					Name: spec.ColumnName,
 					Attributes: []tree.ColumnAttribute{
-						spec.DefaultExpr, &tree.AttributeNull{Is: colDef.Default.NullAbility},
+						spec.DefaultExpr, &tree.AttributeNull{Is: canBeNull},
 					},
 				}
 				defaultValue, err := buildDefaultExpr(tmpColumnDef, colDef.Typ, ctx.GetProcess())
@@ -296,7 +308,8 @@ func alterColumn(
 				}
 				colDef.Default = defaultValue
 			} else if spec.OptionType == tree.AlterColumnOptionDropDefault {
-				colDef.Default.DefaultDropped = colDef.Default.NullAbility
+				colDef.Default.DefaultDropped = canBeNull
+				colDef.Default.NullAbility = canBeNull
 				colDef.Default.Expr = nil
 				colDef.Default.OriginString = ""
 			}

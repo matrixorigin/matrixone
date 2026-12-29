@@ -950,11 +950,13 @@ func TestStrToDateRuntimeFormatType(t *testing.T) {
 
 func TestTruncatePreservesCharsetOnlyColumnCollation(t *testing.T) {
 	mock := NewMockOptimizer(false)
-	const ddl = "CREATE TABLE charset_only (c VARCHAR(8) CHARACTER SET utf8mb4, b VARCHAR(8) COLLATE utf8mb4_bin) COLLATE=utf8mb4_general_ci"
+	const ddl = "CREATE TABLE charset_only (c VARCHAR(8) CHARACTER SET utf8mb4, b VARCHAR(8) COLLATE utf8mb4_bin, a VARCHAR(8)) COLLATE=utf8mb4_general_ci"
 	table, err := buildTestCreateTableStmt(mock, ddl)
 	require.NoError(t, err)
 	table.Createsql = ddl
-	const expected = "case col.attname when 'c' then 'utf8mb4_general_ci' when 'b' then 'utf8mb4_bin' else null end"
+	require.True(t, hasExplicitUTF8MB4Bin(&FindColumn(table.Cols, "c").Typ))
+	require.Equal(t, types.EnumCollationGeneralCI, FindColumn(table.Cols, "a").Typ.EnumEncoding)
+	const expected = "case col.attname when 'c' then 'utf8mb4_bin' when 'b' then 'utf8mb4_bin' when 'a' then 'utf8mb4_general_ci' else null end"
 	require.Equal(t, expected, showColumnCollationSQL(t.Context(), table))
 	truncateDDL, _, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
 	require.NoError(t, err)
@@ -1024,14 +1026,16 @@ func TestAlterCopyPreservesDeclaredTableCollation(t *testing.T) {
 	source.Createsql = ddl
 	mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
 	mock.ctxt.tables[source.Name] = source
-	p, err := runOneStmt(mock, t, "ALTER TABLE t ADD COLUMN n INT, ALGORITHM=COPY")
+	p, err := runOneStmt(mock, t, "ALTER TABLE t ADD COLUMN n VARCHAR(8), ALGORITHM=COPY")
 	require.NoError(t, err)
 	copySQL := p.GetDdl().GetAlterTable().CreateTmpTableSql
 	require.Contains(t, copySQL, "`c` varchar(8) CHARACTER SET utf8mb4 DEFAULT NULL")
 	rebuilt, err := buildTestCreateTableStmt(mock, copySQL)
 	require.NoError(t, err)
 	rebuilt.Createsql = copySQL
-	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_general_ci' else null end",
+	require.True(t, hasExplicitUTF8MB4Bin(&FindColumn(rebuilt.Cols, "c").Typ))
+	require.Equal(t, types.EnumCollationGeneralCI, FindColumn(rebuilt.Cols, "n").Typ.EnumEncoding)
+	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_bin' when 'n' then 'utf8mb4_general_ci' else null end",
 		showColumnCollationSQL(t.Context(), rebuilt))
 }
 

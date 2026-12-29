@@ -208,6 +208,11 @@ func correlatedSetExpressionSafeWithColumns(expr *plan.Expr, columns integerColu
 	if len(f.Args) == 1 && (f.Func.ObjName == "_collation_utf8_bin_key" || f.Func.ObjName == "_enum_general_ci_key") {
 		return correlatedSetExpressionSafeWithColumns(f.Args[0], columns)
 	}
+	// Binary PAD SPACE ordering binds as compare(a,b) < 0.
+	if len(f.Args) == 2 && f.Func.ObjName == "_collation_utf8_bin_compare" {
+		return correlatedSetExpressionSafeWithColumns(f.Args[0], columns) &&
+			correlatedSetExpressionSafeWithColumns(f.Args[1], columns)
+	}
 	if mysqlSpecialDisplayColumn(expr) != nil {
 		return true
 	}
