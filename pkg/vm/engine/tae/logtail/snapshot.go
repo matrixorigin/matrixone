@@ -1234,11 +1234,6 @@ func (sm *SnapshotMeta) GetSnapshot(
 	sm.RUnlock()
 	snapshotInfo := NewSnapshotInfo()
 	idxes := []uint16{ColTS, ColLevel, ColObjId}
-	colTypes := []types.Type{
-		snapshotSchemaTypes[ColTS],
-		snapshotSchemaTypes[ColLevel],
-		snapshotSchemaTypes[ColObjId],
-	}
 	for tid, objMap := range objects {
 		select {
 		case <-ctx.Done():
@@ -1260,19 +1255,11 @@ func (sm *SnapshotMeta) GetSnapshot(
 		for _, object := range objMap {
 			for i := uint32(0); i < object.stats.BlkCnt(); i++ {
 				blk := object.stats.ConstructBlockInfo(uint16(i))
-				buildBatch := func() *batch.Batch {
-					result := batch.NewWithSize(len(colTypes))
-					for i, typ := range colTypes {
-						result.Vecs[i] = vector.NewVec(typ, mp)
-					}
-					return result
-				}
-
-				bat := buildBatch()
-				defer bat.Clean(mp)
+				var bat *batch.Batch
 				if bat, _, err = blockio.BlockDataReadBackup(
 					ctx, &blk, ds, idxes, types.TS{}, fs, mp,
 				); err != nil {
+					ds.Close()
 					return nil, err
 				}
 				tsList := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])
@@ -1347,8 +1334,10 @@ func (sm *SnapshotMeta) GetSnapshot(
 						continue
 					}
 				}
+				bat.Clean(mp)
 			}
 		}
+		ds.Close()
 	}
 
 	// Add extra cluster-level snapshot timestamps (e.g., for backup protection)
@@ -1534,6 +1523,7 @@ func (sm *SnapshotMeta) GetPITR(
 	}
 	bindings := make(map[types.Uuid]pitrBinding)
 	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, pitrClone.getTombstonesStats())
+	defer ds.Close()
 	pitrInfo := &PitrInfo{
 		cluster:  make([]types.TS, 1),
 		account:  make(map[uint32][]types.TS),
@@ -1684,6 +1674,7 @@ func (sm *SnapshotMeta) GetISCP(
 
 	checkpointTS := types.BuildTS(time.Now().UTC().UnixNano(), 0)
 	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, iscpClone.getTombstonesStats())
+	defer ds.Close()
 	tables := make(map[uint64]types.TS)
 
 	processor := func(bat *batch.Batch, r int) error {
