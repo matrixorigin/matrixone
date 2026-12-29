@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -419,6 +420,22 @@ func TestSyncProtectionManager_InvalidBFData(t *testing.T) {
 	err = mgr.RegisterSyncProtection(jobID, invalidBF, validTS, "test-task-1")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid sync protection")
+
+	// Old publication workers sent a different format that also exceeds 24 bytes.
+	legacy, err := bloomfilter.New(128, 0.01, engine.DefaultAllocator)
+	require.NoError(t, err)
+	defer legacy.Free()
+	data, err := legacy.Marshal()
+	require.NoError(t, err)
+	require.Greater(t, len(data), 24)
+	require.Error(t, mgr.RegisterSyncProtection(jobID, base64.StdEncoding.EncodeToString(data), validTS, "task"))
+	require.Zero(t, mgr.GetProtectionCount())
+
+	native, err := base64.StdEncoding.DecodeString(buildTestBF(t, []string{"a"}))
+	require.NoError(t, err)
+	truncated := base64.StdEncoding.EncodeToString(native[:len(native)-1])
+	require.Error(t, mgr.RegisterSyncProtection(jobID, truncated, validTS, "task"))
+	require.Zero(t, mgr.GetProtectionCount())
 }
 
 func TestSyncProtectionManager_FilterProtectedFiles_EmptyFiles(t *testing.T) {

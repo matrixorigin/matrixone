@@ -85,6 +85,17 @@ func (m *SyncProtectionManager) IsGCRunning() bool {
 	return m.gcRunning.Load()
 }
 
+// BinaryFuse8 probes one segment and its two successors. Unmarshal only
+// decodes the header, so reject incompatible layouts before publishing a job.
+func validSyncFilter(bf *index.BloomFilter) bool {
+	length := uint64(bf.SegmentLength)
+	count := uint64(bf.SegmentCount)
+	return length > 0 && length&(length-1) == 0 &&
+		uint64(bf.SegmentLengthMask) == length-1 &&
+		count > 0 && uint64(bf.SegmentCountLength) == count*length &&
+		uint64(len(bf.Fingerprints)) == (count+2)*length
+}
+
 // RegisterSyncProtection registers a new sync protection with BloomFilter
 // bfData is base64 encoded BloomFilter bytes (using index.BloomFilter/xorfilter format)
 // taskID is the CCPR iteration task ID with LSN (e.g., "taskID-123") for logging
@@ -175,11 +186,12 @@ func (m *SyncProtectionManager) RegisterSyncProtection(
 	}
 
 	var bf index.BloomFilter
-	if err = bf.Unmarshal(bfBytes); err != nil {
+	if err = bf.Unmarshal(bfBytes); err != nil || !validSyncFilter(&bf) {
 		logutil.Error(
 			"GC-Sync-Protection-Register-Unmarshal-Error",
 			zap.String("task-id", taskID),
 			zap.String("job-id", jobID),
+			zap.Int("size", len(bfBytes)),
 			zap.Error(err),
 		)
 		return moerr.NewSyncProtectionInvalidNoCtx()
