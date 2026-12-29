@@ -14559,6 +14559,32 @@ func TestDecimalRoundingReducedScaleRuntime(t *testing.T) {
 	}
 }
 
+func TestDecimalRoundingWideResult(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	digits := NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-17}, []bool{false})
+	neg, err := types.ParseDecimal64("-1.25", 16, 15)
+	require.NoError(t, err)
+	lo, err := types.ParseDecimal128("-100000000000000000", 33, 15)
+	require.NoError(t, err)
+	nulls := []bool{false, true, false}
+	floor := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.New(types.T_decimal64, 16, 15), []types.Decimal64{neg, neg, neg.Minus()}, nulls), digits,
+	}, NewFunctionTestResult(types.New(types.T_decimal128, 33, 15), false, []types.Decimal128{lo, {}, {}}, nulls), FloorDecimal64)
+	ok, info := floor.Run()
+	require.True(t, ok, info)
+
+	pos, err := types.ParseDecimal128("1.25", 30, 15)
+	require.NoError(t, err)
+	hi, err := types.ParseDecimal256("10000000000000000000000000000000000000", 53, 15)
+	require.NoError(t, err)
+	ceil := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.New(types.T_decimal128, 30, 15), []types.Decimal128{pos.Minus(), pos, pos}, nulls),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{-37}, []bool{false}),
+	}, NewFunctionTestResult(types.New(types.T_decimal256, 53, 15), false, []types.Decimal256{{}, {}, hi}, nulls), CeilDecimal128)
+	ok, info = ceil.Run()
+	require.True(t, ok, info)
+}
+
 func TestDecimalRoundingRepresentabilityAndExtremeNegativeDigits(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	parseD64 := func(s string, w, sc int32) types.Decimal64 {

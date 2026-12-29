@@ -131,10 +131,13 @@ func (t *CDCDao) CreateTask(
 		return int(rowsAffected), nil
 	}
 
-	_, err = ts.AddCDCTask(
+	n, err := ts.AddCDCTask(
 		ctx, opts.BuildTaskMetadata(), details, creatTaskJob,
 	)
-	return
+	if err != nil || n == 0 {
+		return err
+	}
+	return recordCDCCommit(ctx, t.ses)
 }
 
 func (t *CDCDao) ShowTasks(

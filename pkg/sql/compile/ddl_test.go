@@ -3647,3 +3647,19 @@ func TestTruncateTemporaryTablePropagatesProcessSessionID(t *testing.T) {
 			"unrelated internal SQL attaching only session must keep uuid.Nil lock/session owner")
 	})
 }
+
+func TestWaitForCDCCommit(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	client := mock_frontend.NewMockTxnClient(gomock.NewController(t))
+	proc.Base.TxnClient = client
+	frontier := timestamp.Timestamp{PhysicalTime: 42}
+	c := &Compile{proc: proc, e: &testCreateIndexLogtailBarrier{
+		acquire: func(context.Context) (timestamp.Timestamp, error) { return frontier, nil },
+	}}
+
+	client.EXPECT().WaitLogTailAppliedAt(gomock.Any(), frontier).Return(frontier, nil)
+	require.NoError(t, c.waitForCDCCommit())
+
+	client.EXPECT().WaitLogTailAppliedAt(gomock.Any(), frontier).Return(timestamp.Timestamp{}, context.DeadlineExceeded)
+	require.ErrorContains(t, c.waitForCDCCommit(), "committed but could not confirm local visibility")
+}

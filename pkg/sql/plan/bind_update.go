@@ -144,9 +144,10 @@ func (builder *QueryBuilder) updateRowsEqual(table *TableDef, source []*Expr,
 				}
 				args[i] = raw
 			}
-		case types.T_float32, types.T_float64:
-			// SQL <=> treats -0.0 and +0.0 as equal, whereas MySQL compares
-			// fixed-width float/double records by their stored IEEE bits.
+		case types.T_float32, types.T_float64, types.T_json:
+			// SQL <=> ignores the sign of floating zero and equates JSON
+			// numbers across types. Compare the stored images instead.
+			// serial_full preserves nested JSON type tags and SQL NULL.
 			for i, arg := range args {
 				encoded, err := BindFuncExprImplByPlanExpr(ctx, "serial_full", []*Expr{arg})
 				if err != nil {
