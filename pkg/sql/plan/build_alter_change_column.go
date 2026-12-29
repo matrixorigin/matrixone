@@ -284,7 +284,7 @@ func buildColumnAndConstraint(
 					generatedCol.Expr = DeepCopyExpr(old.Expr)
 				}
 				if err == nil {
-					err = preserveLegacyTemporalGeneratedAssignment(bindCtx, oldCol.GeneratedCol, generatedCol)
+					err = preserveLegacyTemporalGeneratedAssignment(bindCtx, oldCol.GeneratedCol, generatedCol, targetTableDef.Cols, targetTableDef.Cols)
 				}
 			}
 			if err != nil {
@@ -381,13 +381,16 @@ func buildColumnAndConstraint(
 		}
 
 		primaryKeyDef := targetTableDef.Pkey
-		for j, partCol := range primaryKeyDef.Names {
-			if partCol == oldCol.Name {
-				primaryKeyDef.Names[j] = newColName
-				if primaryKeyDef.PkeyColName == oldCol.Name {
-					primaryKeyDef.PkeyColName = newColName
+		// The COPY schema may temporarily have no materialized key after DROP.
+		if primaryKeyDef != nil {
+			for j, partCol := range primaryKeyDef.Names {
+				if partCol == oldCol.Name {
+					primaryKeyDef.Names[j] = newColName
+					if primaryKeyDef.PkeyColName == oldCol.Name {
+						primaryKeyDef.PkeyColName = newColName
+					}
+					break
 				}
-				break
 			}
 		}
 	}
