@@ -140,5 +140,12 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		exec("insert into pairs(id,a,b) values(3,'A  ','z')")
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from pairs where a='A' and g and (b='A' or b='z')").Scan(&n))
 		require.Equal(t, 2, n)
+
+		exec("create table checked_pair(id int primary key, a varchar(8), g bool as (concat(a,'')='A') stored, check(a='A'))")
+		exec("insert into checked_pair(id,a) values(1,'A ')")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from checked_pair where g").Scan(&n))
+		require.Equal(t, 1, n)
+		_, err = conn.ExecContext(ctx, "insert into checked_pair(id,a) values(2,'a')")
+		require.ErrorContains(t, err, "3819")
 	})
 }

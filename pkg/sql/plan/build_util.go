@@ -1207,7 +1207,6 @@ func bindGeneratedColumnExpression(ctx context.Context, ast tree.Expr, typ plan.
 }
 
 func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx context.Context) (*Expr, error) {
-	typ = storedExprType(typ)
 	// Collect column names and types from existing (non-generated or already-defined generated) columns
 	// Generated expressions are bound by column position. Keep catalog-derived
 	// table names and nullability out of the persisted expression, including
@@ -1244,6 +1243,15 @@ func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx
 				}
 			}
 		}
+	}
+
+	// A direct copy between different charset selectors needs the released
+	// assignment cast. Normalize a shared selector, not a conversion boundary.
+	if ref := planExpr.GetCol(); ref != nil && supportsColumnCharset(&typ) &&
+		ColumnStorageScalesEqual(&planExpr.Typ, &typ) && colTypes[ref.ColPos].Scale != typ.Scale {
+		planExpr.Typ.Scale = colTypes[ref.ColPos].Scale
+	} else {
+		typ = storedExprType(typ)
 	}
 
 	// Persist only stable function IDs in generated-column catalog metadata.

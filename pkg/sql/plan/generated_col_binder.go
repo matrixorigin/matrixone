@@ -65,11 +65,12 @@ func (b *GeneratedColBinder) bindSchemaExpr(ast tree.Expr, root bool) (*plan.Exp
 		return nil, err
 	}
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
-		if hasExplicitUTF8MB4Bin(&node.Typ) {
-			node.Typ = storedExprType(node.Typ)
-			if node.Typ.EnumEncoding == types.EnumCollationUTF8Bin && !node.Typ.CollationCoercibilitySet {
-				node.Typ.EnumEncoding = types.EnumCollationLegacy
-			}
+		node.Typ = storedExprType(node.Typ)
+		// Derived strings (e.g. CONCAT) inherit the column's identity
+		// without its scale. Keep explicit COLLATE (rank 0) intact.
+		if supportsColumnCharset(&node.Typ) && node.Typ.EnumEncoding == types.EnumCollationUTF8Bin &&
+			(!node.Typ.CollationCoercibilitySet || node.Typ.CollationCoercibility == 2) {
+			node.Typ.EnumEncoding = types.EnumCollationLegacy
 		}
 		return nil
 	})
