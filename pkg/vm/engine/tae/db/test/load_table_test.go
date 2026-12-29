@@ -171,3 +171,47 @@ func TestLoadTable(t *testing.T) {
 	_, err = tae.LoadTable(canceled, database, 0, "t30", 1<<40)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+// The time to load one table is the time to read a few blocks of the system
+// tables. With 100 tables these blocks are small, with 10,000 they are full.
+func BenchmarkLoadTable(b *testing.B) {
+	for _, tables := range []int{100, 10_000} {
+		b.Run(fmt.Sprint(tables), func(b *testing.B) {
+			ctx := context.Background()
+			t := &testing.T{}
+			tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+			defer tae.Close()
+			var database *catalog.DBEntry
+			ids := make([]uint64, 0, tables)
+			for len(ids) < tables {
+				txn, err := tae.StartTxn(nil)
+				require.NoError(b, err)
+				var db handle.Database
+				if database == nil {
+					db, err = testutil.CreateDatabase2(ctx, txn, testutil.DefaultTestDB)
+				} else {
+					db, err = txn.GetDatabase(testutil.DefaultTestDB)
+				}
+				require.NoError(b, err)
+				for range min(1000, tables-len(ids)) {
+					schema := catalog.MockSchemaAll(10, 2)
+					schema.Name = fmt.Sprintf("t%d", len(ids))
+					rel, err := testutil.CreateRelation2(ctx, txn, db, schema)
+					require.NoError(b, err)
+					ids = append(ids, rel.ID())
+				}
+				database = db.GetMeta().(*catalog.DBEntry)
+				require.NoError(b, txn.Commit(ctx))
+			}
+			tae.ForceCheckpoint()
+			tae.ForceCheckpoint()
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				i = (i + 7919) % tables
+				_, err := tae.LoadTable(ctx, database, 0, fmt.Sprintf("t%d", i), ids[i])
+				require.NoError(b, err)
+			}
+		})
+	}
+}

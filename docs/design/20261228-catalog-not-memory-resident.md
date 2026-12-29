@@ -26,7 +26,9 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.2 | Work that walks all tables stops doing so | | |
 | 4.2.1 | Incremental checkpoints visit the changed tables; the global checkpoint merges earlier ones | #36634 | in review |
 | 4.2.2 | Disk GC looks up only the tables whose files it checks; smaller index of checkpoints | #36639 | in review |
-| 4.3 | Load a table when it is opened; compare with the resident one in tests | | planned |
+| 4.3 | Load a table when it is opened | | |
+| 4.3.1 | Load one table from the system tables and the checkpoints; compare with the resident one in tests | #PR431 | in review |
+| 4.3.2 | `OpenTable` and pins: every use of a table opens it first | | planned |
 | 4.4 | Unload by cache replacement, with pins and a budget | | planned |
 | 4.5 | Restart without loading tables | | planned |
 | 4.6 | `SnapshotMeta` and the storage usage cache keep no entry for each live table | | planned |
@@ -164,7 +166,7 @@ The TN catalog holds, for every table, its entry, schemas, object lists, table d
 
 **1. Opening a table.** `Catalog.OpenTable(ctx, account, db, table)` returns the entry with a pin. If the table is not open, it loads it:
 
-1. Take a *checkpoint view*: the latest global checkpoint and all incremental ones after it, with a reference, so that checkpoint GC does not delete their files during the load.
+1. Take a *checkpoint view*: the latest global checkpoint and all incremental ones after it. If checkpoint GC deletes one of their files during the load, the load starts again with a new view.
 2. Read the schema. The commit request has the database and table names, so this is normally a primary-key read of `mo_tables` and a range read of `mo_columns`. If only the ID is known, `mo_tables_logical_id_index` gives the key. A cluster that was upgraded may have tables without a row in that index. For them the load reads the ID column of `mo_tables`.
 3. Read the object lists. Rows in a checkpoint are sorted by (table ID, type, object ID), and its metadata has the range of each table, so this reads a few blocks per checkpoint.
 4. Build the entry, and publish it if no other load did so first.
@@ -191,7 +193,7 @@ The catalog tables themselves are always open, so a load never needs itself.
 **3. Clean and dirty.** The checkpoint already collects a tree of the tables that each transaction changed. A table gets the commit timestamp of its last change (`dirtyTS`). It is clean when
 
 - `dirtyTS` is not after the end of the last finished checkpoint,
-- all its appendable objects are flushed, which a finished checkpoint implies, and
+- all its appendable objects are flushed. The flush for a checkpoint commits after the end of that checkpoint, and it changes the object list too. So it counts as a change, and the table is clean after the next checkpoint, and
 - it has no uncommitted DDL.
 
 A dropped table stays open until a global checkpoint no longer contains it. The number of such tables depends on the number of recent drops, not on the number of tables.
