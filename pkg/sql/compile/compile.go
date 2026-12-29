@@ -9234,15 +9234,19 @@ func (c *Compile) compileMergeGroup(
 			op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], false, 0, c.proc)
 			op.LocalAutoSpillShares = shares
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
-			ss[i].setRootOperator(op)
 
 			if i == 0 {
 				aggs = op.Aggs
 				groupingAware = op.ProducesGroupingSets()
 				hashMode, keyNullable = op.PartialHashMode()
 			}
+			if len(ss) == 1 && c.fuseShuffledCount(node, ns[node.Children[0]], ss[i], op) {
+				op.Release()
+			} else {
+				ss[i].setRootOperator(op)
+				c.anal.isFirst = false
+			}
 		}
-		c.anal.isFirst = false
 
 		if final := c.tryPartitionFinalDistinct(node, ns[node.Children[0]], ss); final != nil {
 			return []*Scope{final}
