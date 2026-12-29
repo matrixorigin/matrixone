@@ -48,6 +48,7 @@ import (
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
@@ -1059,7 +1060,7 @@ func (h *Handle) HandleCommitMerge(
 	if txnStart.GT(&producerTS) {
 		return moerr.NewInternalErrorNoCtx("transaction started after merge output snapshot")
 	}
-	txn.GetMemo().IsFlushOrMerge = true
+	txn.GetMemo().Compaction = txnif.CNCompaction
 
 	transferMaps, err := marshalTransferMaps(ctx, req, h.db.Runtime.SID(), h.db.Runtime.Fs)
 	if err != nil {

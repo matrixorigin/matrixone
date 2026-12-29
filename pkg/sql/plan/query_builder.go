@@ -1438,6 +1438,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
 
+		if node.WarningOrdinal != nil {
+			increaseRefCnt(node.WarningOrdinal, 1, colRefCnt)
+		}
 		if node.SingleJoinDistinctKey != nil {
 			increaseRefCnt(node.SingleJoinDistinctKey, 1, colRefCnt)
 		}
@@ -1506,6 +1509,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		}
 
+		if ordinal := node.WarningOrdinal; ordinal != nil {
+			increaseRefCnt(ordinal, -1, colRefCnt)
+			if err := builder.remapColRefForExpr(ordinal, internalMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
 		if key := node.SingleJoinDistinctKey; key != nil {
 			remapInfo.tip = "SingleJoinDistinctKey"
 			increaseRefCnt(key, -1, colRefCnt)
@@ -2391,10 +2400,6 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		// TIME_WINDOW projects. That child prunes the aggregates the outer
 		// query does not reference, so drop the matching fill columns here or
 		// the operator walks off the end of the batch.
-		//
-		// The decision has to be made before the FillVal refcounts below,
-		// because fill(linear) builds its FillVal out of references to those
-		// very aggregates and would otherwise keep every one of them alive.
 		var sideEffectRefs [][2]int32
 		// fill(prev/next/linear) must not carry values across a partition
 		// boundary, so the operator needs the partition keys in its input.
@@ -8555,32 +8560,10 @@ func (builder *QueryBuilder) bindTimeWindowFill(
 		fillCols = append(fillCols, t)
 	}
 
-	if astTimeWindow.Fill.Mode == tree.FillLinear {
-		if err = builder.validateLinearFillTypes(fillCols); err != nil {
-			return
-		}
-
-		// BindTimeWindowFunc records one AST for each unique aggregate, in slot order.
-		for i, timeAst := range ctx.timeAsts {
-			b := &tree.BinaryExpr{
-				Op: tree.DIV,
-				Left: &tree.ParenExpr{
-					Expr: &tree.BinaryExpr{
-						Op:    tree.PLUS,
-						Left:  timeAst,
-						Right: timeAst,
-					},
-				},
-				Right: tree.NewNumVal(int64(2), "2", false, tree.P_int64),
-			}
-			if v, err = projectionBinder.BindExpr(b, 0, true); err != nil {
-				return
-			}
-			if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, fillCols[i].Typ); err != nil {
-				return
-			}
-			fillVals = append(fillVals, castedExpr)
-		}
+	if fillType == plan.Node_LINEAR {
+		// LINEAR uses the two observed aggregate values in the fill operator.
+		// Only VALUE has a user expression to bind and evaluate.
+		err = builder.validateLinearFillTypes(fillCols)
 	}
 	return
 }
@@ -8596,7 +8579,7 @@ func isTimeWindowFillBoundary(expr *Expr) bool {
 func (builder *QueryBuilder) validateLinearFillTypes(fillCols []*Expr) error {
 	for _, fillCol := range fillCols {
 		fillColType := makeTypeByPlan2Type(fillCol.Typ)
-		if !fillColType.IsNumeric() {
+		if !fillColType.IsNumeric() || fillColType.Oid == types.T_decimal256 || fillColType.Oid == types.T_bit {
 			return moerr.NewNotSupportedf(
 				builder.GetContext(),
 				"FILL(LINEAR) does not support aggregate result type %s",
@@ -9958,7 +9941,7 @@ func (builder *QueryBuilder) bindValues(
 	valuesBinder := NewWhereBinder(builder, ctx)
 	ctx.binder = valuesBinder
 	for i := 0; i < colCnt; i++ {
-		rowSetData.Cols[i] = &plan.ColData{}
+		rowSetData.Cols[i] = &plan.ColData{Data: make([]*plan.RowsetExpr, 0, rowCount)}
 
 		colName := fmt.Sprintf("column_%d", i) // like MySQL
 		selectList = append(selectList, tree.SelectExpr{
@@ -9984,10 +9967,13 @@ func (builder *QueryBuilder) bindValues(
 				return
 			}
 
-			tableDef.Cols[i].Typ = planExpr.Typ
 			rowSetData.Cols[i].Data = append(rowSetData.Cols[i].Data, &plan.RowsetExpr{
 				Expr: planExpr,
 			})
+		}
+		tableDef.Cols[i].Typ, err = bindValuesColumn(builder.GetContext(), rowSetData.Cols[i].Data)
+		if err != nil {
+			return
 		}
 	}
 	nodeUUID, _ := uuid.NewV7()
@@ -10002,6 +9988,139 @@ func (builder *QueryBuilder) bindValues(
 
 	err = builder.addBinding(nodeID, tree.AliasClause{Alias: "_valuescan"}, ctx)
 	return
+}
+
+// A VALUE_SCAN allocates one vector per column. Both the constant loader and
+// the executor copy into that vector without converting the source value.
+// Resolve the domain once, before either path can see a row.
+func bindValuesColumn(ctx context.Context, rows []*plan.RowsetExpr) (Type, error) {
+	target := rows[0].Expr.Typ
+	if len(rows) == 1 {
+		return target, nil
+	}
+
+	notNull := true
+	mixed := false
+	for _, row := range rows {
+		typ := row.Expr.Typ
+		notNull = notNull && typ.NotNullable
+		if typ.Id == int32(types.T_any) {
+			continue
+		}
+		if target.Id == int32(types.T_any) {
+			target = typ
+		}
+		if typ.Id != target.Id || typ.Scale != target.Scale || typ.Width != target.Width {
+			mixed = true
+		}
+	}
+	if mixed {
+		// Follow UNION's COALESCE overload resolution. Bare NULL contributes
+		// only nullability. A typed NULL still participates in type inference.
+		inputs := make([]types.Type, 0, len(rows))
+		for _, row := range rows {
+			if row.Expr.Typ.Id != int32(types.T_any) {
+				inputs = append(inputs, makeTypeByPlan2Expr(row.Expr))
+			}
+		}
+		fn, err := function.GetFunctionByName(ctx, "coalesce", inputs)
+		if err != nil {
+			return Type{}, err
+		}
+		casts, implicit := fn.ShouldDoImplicitTypeCast()
+		if implicit {
+			target = makePlan2Type(&casts[0])
+		}
+		switch {
+		case types.T(target.Id).IsFloat():
+			target.Width, target.Scale = valuesFloatDomain(types.T(target.Id), inputs)
+		case !implicit:
+			// Direct matches can differ in string width or temporal precision.
+			for _, input := range inputs {
+				target.Width = max(target.Width, input.Width)
+				target.Scale = max(target.Scale, input.Scale)
+			}
+		case types.T(target.Id).IsMySQLString():
+			// COALESCE keeps the width of inputs already in the result
+			// domain. A short first string must not truncate converted rows.
+			for _, cast := range casts[1:] {
+				target.Width = max(target.Width, cast.Width)
+			}
+		}
+	}
+
+	if types.T(target.Id).IsMySQLString() {
+		args := make([]*Expr, len(rows))
+		for i, row := range rows {
+			args[i] = row.Expr
+		}
+		if collation, ok := stringComparisonCollation(args, nil); ok {
+			collation.apply(&target)
+			converted, err := coerceWeakerBinaryStrings(ctx, args, collation)
+			if err != nil {
+				return Type{}, err
+			}
+			for i, row := range rows {
+				row.Expr = converted[i]
+			}
+		}
+	}
+
+	target.NotNullable = notNull
+	for _, row := range rows {
+		expr := row.Expr
+		if isNullLiteralExpr(expr) {
+			expr.Typ = target
+			continue
+		}
+		// Widening metadata alone does not change the in-vector representation.
+		if expr.Typ.Id == target.Id && (expr.Typ.Scale == target.Scale || types.T(target.Id).IsFloat()) {
+			continue
+		}
+		castType := target
+		var overload int32
+		switch {
+		case types.T(target.Id) == types.T_float64 && types.T(expr.Typ.Id) == types.T_float32:
+			// Ordinary CAST reapplies the source FLOAT(M,D) scale even for
+			// unrestricted DOUBLE. Widen the stored value without rounding.
+			overload = function.WidenFloatCastOverload
+		case types.T(target.Id).IsFloat() && types.T(expr.Typ.Id).IsDecimal():
+			// The column already accommodates the decimal's scale. Convert to
+			// the physical float once: rounding it again to (M,D) can erase
+			// small negative values. Keep (M,D) on the column itself.
+			castType.Width, castType.Scale = tree.NotDefineDisplayWidth, tree.NotDefineDec
+		}
+		cast, err := appendCastBeforeExprWithOverload(ctx, expr, castType, overload)
+		if err != nil {
+			return Type{}, err
+		}
+		row.Expr = cast
+	}
+	return target, nil
+}
+
+// COALESCE selects the floating type, but its per-argument casts do not
+// describe the original ranges. A fixed (M,D) must fit both the largest
+// integral part and the largest scale. Never round an unrestricted input.
+func valuesFloatDomain(oid types.T, inputs []types.Type) (int32, int32) {
+	var integral, scale int32
+	for _, input := range inputs {
+		if digits, ok := function.IntegerDecimalDigits(input); ok {
+			integral = max(integral, digits)
+			continue
+		}
+		if !(input.IsFloat() || input.IsDecimal()) || input.Width <= 0 || input.Scale < 0 {
+			return tree.NotDefineDisplayWidth, tree.NotDefineDec
+		}
+		integral = max(integral, input.Width-input.Scale)
+		scale = max(scale, input.Scale)
+	}
+	width := integral + scale
+	// Stay within the SQL declaration limits (FLOAT with M >= 24 is DOUBLE).
+	if width > 255 || scale > 30 || (oid == types.T_float32 && width >= 24) {
+		return tree.NotDefineDisplayWidth, tree.NotDefineDec
+	}
+	return width, scale
 }
 
 func (builder *QueryBuilder) appendWhereNode(

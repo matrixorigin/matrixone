@@ -27,6 +27,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -2255,7 +2256,7 @@ func TestTimeWindowFillAggregateTypes(t *testing.T) {
 		}
 		require.NotNil(t, fill)
 		require.Len(t, fill.AggList, 2)
-		require.Len(t, fill.FillVal, 2)
+		require.Empty(t, fill.FillVal)
 	}
 	for _, mode := range []string{"prev", "next", "value, 'missing'"} {
 		_, err := runOneStmt(mock, t, "select _wstart,max(label) from tw interval(ts,1,minute) gapfill(partition) fill("+mode+")")
@@ -3451,6 +3452,122 @@ func TestQueryBuilder_bindValues(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, int32(0), nodeID)
 	assert.Equal(t, 1, len(selectList))
+}
+
+func bindTestValues(t *testing.T, sql string) *plan.Node {
+	t.Helper()
+	stmts, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	stmt := stmts[0].(*tree.ValuesStatement)
+	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), true, true)
+	nodeID, _, err := builder.bindValues(NewBindContext(builder, nil), &tree.ValuesClause{Rows: stmt.Rows, RowWord: true})
+	require.NoError(t, err)
+	return builder.qry.Nodes[nodeID]
+}
+
+func TestValuesColumnDomains(t *testing.T) {
+	// The loader and executor both write to the same column vector.
+	// A correct output type alone cannot fix a differently typed input.
+	const short = "row(?, 1.2, 1, 'a', 'x', 'y')"
+	const wide = "row(9, 2.34, null, 'long', cast('2024-02-03' as date), cast('longer' as binary(6)))"
+	for _, sql := range []string{
+		"values " + short + ", " + wide,
+		"values " + wide + ", " + short,
+	} {
+		t.Run(sql, func(t *testing.T) {
+			node := bindTestValues(t, sql)
+			cols := node.TableDef.Cols
+			require.Len(t, cols, 6)
+			require.Equal(t, types.T_varchar, types.T(cols[0].Typ.Id))
+			require.False(t, cols[0].Typ.NotNullable)
+			require.True(t, types.T(cols[1].Typ.Id).IsDecimal())
+			require.Equal(t, int32(2), cols[1].Typ.Scale)
+			require.Equal(t, types.T_int64, types.T(cols[2].Typ.Id))
+			require.False(t, cols[2].Typ.NotNullable)
+			require.Equal(t, int32(4), cols[3].Typ.Width)
+			require.GreaterOrEqual(t, cols[4].Typ.Width, int32(len("2024-02-03")))
+			require.GreaterOrEqual(t, cols[5].Typ.Width, int32(len("longer")))
+			for i, col := range node.RowsetData.Cols {
+				require.Len(t, col.Data, 2)
+				for _, row := range col.Data {
+					require.Equal(t, cols[i].Typ.Id, row.Expr.Typ.Id)
+					require.Equal(t, cols[i].Typ.Scale, row.Expr.Typ.Scale)
+					if i == 2 || i == 3 {
+						// NULL and wider VARCHAR metadata require no runtime cast.
+						require.NotNil(t, row.Expr.GetLit())
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestValuesFloatDomains(t *testing.T) {
+	for _, tc := range []struct {
+		a, b         string
+		oid          types.T
+		width, scale int32
+	}{
+		{"double", "double(5,1)", types.T_float64, 0, -1},
+		{"float", "float(5,1)", types.T_float32, 0, -1},
+		{"double(5,1)", "double(5,2)", types.T_float64, 6, 2},
+		{"double(5,1)", "decimal(5,3)", types.T_float64, 7, 3},
+		{"double(5,2)", "signed", types.T_float64, 21, 2},
+		{"double(5,2)", "unsigned", types.T_float64, 22, 2},
+		{"double(255,2)", "double(5,3)", types.T_float64, 0, -1},
+		{"float(23,1)", "float(6,4)", types.T_float32, 0, -1},
+		{"double(5,2)", "decimal(38,31)", types.T_float64, 0, -1},
+	} {
+		for _, pair := range [][2]string{{tc.a, tc.b}, {tc.b, tc.a}} {
+			sql := "values row(cast(1 as " + pair[0] + ")), row(null), row(cast(1 as " + pair[1] + "))"
+			t.Run(sql, func(t *testing.T) {
+				node := bindTestValues(t, sql)
+				typ := node.TableDef.Cols[0].Typ
+				require.Equal(t, tc.oid, types.T(typ.Id))
+				require.Equal(t, tc.width, typ.Width)
+				require.Equal(t, tc.scale, typ.Scale)
+				require.False(t, typ.NotNullable)
+				for _, row := range node.RowsetData.Cols[0].Data {
+					require.Equal(t, typ.Id, row.Expr.Typ.Id)
+				}
+			})
+		}
+	}
+}
+
+func TestValuesFloatDomainPreservesSmallValues(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for _, tc := range []struct {
+		expr string
+		want float64
+	}{
+		{"cast('0.000000000000000001' as decimal(19,18))", 1e-18},
+		{"cast(1e-18 as float(20,18))", float64(float32(1e-18))},
+	} {
+		for _, reverse := range []bool{false, true} {
+			rows := []string{"row(-" + tc.expr + ")", "row(" + tc.expr + ")", "row(cast(1.5 as double(5,1)))"}
+			want := []float64{-tc.want, tc.want, 1.5}
+			if reverse {
+				rows[0], rows[2] = rows[2], rows[0]
+				want[0], want[2] = want[2], want[0]
+			}
+			sql := "values " + strings.Join(rows, ",")
+			t.Run(sql, func(t *testing.T) {
+				node := bindTestValues(t, sql)
+				typ := node.TableDef.Cols[0].Typ
+				require.Equal(t, types.T_float64, types.T(typ.Id))
+				require.Equal(t, int32(22), typ.Width)
+				require.Equal(t, int32(18), typ.Scale)
+				for i, expected := range want {
+					expr := node.RowsetData.Cols[0].Data[i].Expr
+					folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, proc, false, true)
+					require.NoError(t, err)
+					require.Equal(t, expected, folded.GetLit().GetDval())
+				}
+			})
+		}
+	}
 }
 
 func TestQueryBuilderBuildValuesAndTableSubqueries(t *testing.T) {

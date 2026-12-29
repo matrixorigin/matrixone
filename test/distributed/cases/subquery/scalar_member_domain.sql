@@ -39,6 +39,13 @@ select id, if((select e),1,0) as et, not (select s) as sn from members group by 
 create table saved(n int, v varchar(20));
 insert into saved select (select s from members where id=1),(select distinct e from members where id=3);
 select * from saved;
+-- SET label '1' has bitmap 2. A text comparison must not delete id 2.
+begin;
+delete from picked where (cast(id as char),7)=(select distinct s,7 from members where id=1);
+select id from picked order by id;
+rollback;
+select id from picked where (2,cast(id as char)) in (select distinct s,s from members where id=1);
+select id from picked where (cast(id as char),7)=(select s,7 from members order by id limit 1);
 begin;
 update picked set mark=1 where id=(select e from members where id=1);
 select id from picked where mark=1;
@@ -70,6 +77,8 @@ select (select e from members where id<3)+0 as too_many;
 -- GROUP BY and DISTINCT must stay separate from each scalar's visible value.
 create table ambiguous(id int primary key, e enum('20','10',''), s set('3','1',''));
 insert into ambiguous values (1,1,1),(2,2,2);
+-- The same materialized SET must compare as label '1' and bitmap 2.
+select id from ambiguous where (cast(id as char),2)=(select distinct s,s from ambiguous where id=2 limit 1);
 select (select e from ambiguous order by id limit 1 offset 1)+0 as ordered_num,
        (select distinct s from ambiguous where id=1)+0 as distinct_set_num,
        (select s from ambiguous where id=1 group by s)+0 as grouped_set_num,

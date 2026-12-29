@@ -202,10 +202,7 @@ func TestTimeWindowPruneOperatorShape(t *testing.T) {
 		requireSlotsWithinLayout(t, tw)
 	})
 
-	t.Run("fill(linear) values are pruned with their columns", func(t *testing.T) {
-		// fill(linear) builds FillVal out of references to the window's
-		// aggregates. Counting those references as consumers would keep every
-		// aggregate alive and defeat pruning entirely.
+	t.Run("fill(linear) needs only the retained aggregate", func(t *testing.T) {
 		sql := "select c from (select _wstart as a, max(val) as b, min(val) as c from " +
 			twTable + " interval(updated_at, 5, second) fill(linear)) x"
 
@@ -214,8 +211,39 @@ func TestTimeWindowPruneOperatorShape(t *testing.T) {
 
 		require.Len(t, tw.AggList, 1)
 		require.Len(t, fill.AggList, 1)
-		require.Len(t, fill.FillVal, 1)
+		require.Equal(t, "min", fill.AggList[0].GetF().Func.ObjName)
+		require.Empty(t, fill.FillVal)
 	})
+}
+
+func TestTimeWindowLinearFilterAfterFill(t *testing.T) {
+	const sql = "select count(*) from (select id, _wstart as ws, max(val) as v from " +
+		twTable + " group by id interval(updated_at, 5, second) gapfill(partition) fill(linear)) w " +
+		"where id = 7 and v = 20 and ws > '2026-01-01 00:00:00'"
+	logicPlan, err := buildOneStmt(plan2.NewMockOptimizer(false), t, sql)
+	require.NoError(t, err)
+
+	q := logicPlan.GetQuery()
+	var fill, window, outer *plan.Node
+	for _, n := range reachablePlanNodes(q) {
+		switch n.NodeType {
+		case plan.Node_FILL:
+			fill = n
+		case plan.Node_TIME_WINDOW:
+			window = n
+		case plan.Node_FILTER:
+			if q.Nodes[n.Children[0]].NodeType == plan.Node_FILL {
+				outer = n
+			}
+		}
+	}
+	require.NotNil(t, fill)
+	require.NotNil(t, window)
+	require.NotNil(t, outer)
+	require.Len(t, fill.AggList, 1, "the outer filter is the only consumer of max(val)")
+	require.Len(t, outer.FilterList, 2, "test the midpoint and window start after interpolation")
+	require.Empty(t, window.FilterList, "do not remove the endpoints before interpolation")
+	require.Len(t, q.Nodes[window.Children[0]].FilterList, 1, "the group predicate still crosses the window")
 }
 
 func TestTimeWindowPartitionShape(t *testing.T) {

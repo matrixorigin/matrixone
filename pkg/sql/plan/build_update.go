@@ -144,7 +144,8 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 	ordinal := -1
 	if !admit {
 		lastNodeId = appendGeneratedColumnsForUpdate(builder, queryBindCtx, updatePlanCtxs, lastNodeId, stmt.Ignore)
-	} else if len(stmt.OrderBy) > 0 {
+	}
+	if admit || stmt.Ignore && slices.ContainsFunc(tblInfo.tableDefs, func(table *plan.TableDef) bool { return len(table.EnforcedChecks()) > 0 }) {
 		input := builder.qry.Nodes[lastNodeId]
 		project := getProjectionByLastNodeWithTag(builder, lastNodeId, input.BindingTags[0])
 		ordinal = len(project)
@@ -216,6 +217,9 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 		upPlanCtx.beginIdx = beginIdx
 		upPlanCtx.sourceStep = sourceStep
 		upPlanCtx.checkMode = checkMode
+		if checkMode == filterUpdateCheck && ordinal >= 0 && len(tableDef.EnforcedChecks()) > 0 {
+			upPlanCtx.warningOrdinal = int32(ordinal + 1)
+		}
 		upPlanCtx.countChanges = countChanges
 
 		updateBindCtx := NewBindContext(builder, nil)

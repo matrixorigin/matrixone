@@ -252,7 +252,7 @@ func (s *Service) TruncatePartitions(
 		return err
 	}
 	if !ok {
-		return moerr.NewInternalError(ctx, fmt.Sprintf("table %d is not partitioned", tableID))
+		return moerr.NewErrPartitionMgmtOnNonpartitioned(ctx)
 	}
 
 	def, err := s.store.GetTableDef(
@@ -425,6 +425,7 @@ func getExpr(p *tree.Partition) string {
 		dialect.MYSQL,
 		tree.WithQuoteIdentifier(),
 		tree.WithSingleQuoteString(),
+		tree.WithReplayableComparisonOps(),
 	)
 	p.Values.Format(ctx)
 	return ctx.String()

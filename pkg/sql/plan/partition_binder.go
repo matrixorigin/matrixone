@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -60,11 +61,58 @@ func (p *PartitionBinder) BindTimeWindowFunc(funcName string, astExpr *tree.Func
 	return nil, moerr.NewInvalidInputf(p.GetContext(), "cannot bind time window functions '%s'", funcName)
 }
 
+const maxHashKeyPartitions = 8192
+
+// Check the complete layout, including live partitions on ADD, before
+// building routing predicates or creating any physical tables.
+func validatePartitionLayout(ctx context.Context, option *tree.PartitionOption) error {
+	_, isRange := option.PartBy.PType.(*tree.RangeType)
+	_, isList := option.PartBy.PType.(*tree.ListType)
+	if !isRange && !isList {
+		count := option.HashKeyPartitionCount()
+		if count > maxHashKeyPartitions {
+			return moerr.NewErrTooManyPartitions(ctx)
+		}
+		if len(option.Partitions) > 0 && uint64(len(option.Partitions)) != count {
+			return moerr.NewParseError(ctx, "Wrong number of partitions defined, mismatch with previous setting")
+		}
+	}
+	names := make(map[string]struct{}, len(option.Partitions))
+	for _, part := range option.Partitions {
+		key := sqlcompat.ToLower(string(part.Name))
+		if _, exists := names[key]; exists {
+			return moerr.NewSameNamePartition(ctx, string(part.Name))
+		}
+		names[key] = struct{}{}
+		switch part.Values.(type) {
+		case *tree.ValuesLessThan:
+			if !isRange {
+				return moerr.NewErrPartitionWrongValues(ctx, "RANGE", "LESS THAN")
+			}
+		case *tree.ValuesIn:
+			if !isList {
+				return moerr.NewErrPartitionWrongValues(ctx, "LIST", "IN")
+			}
+		case nil:
+			if isRange {
+				return moerr.NewErrPartitionRequiresValues(ctx, "RANGE", "LESS THAN")
+			}
+			if isList {
+				return moerr.NewErrPartitionRequiresValues(ctx, "LIST", "IN")
+			}
+		}
+	}
+	return nil
+}
+
 func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.PartitionOption) (*plan.Partition, error) {
+	if err := validatePartitionLayout(ctx, option); err != nil {
+		return nil, err
+	}
 	var defs []*plan.PartitionDef
 	switch method := option.PartBy.PType.(type) {
 	case *tree.HashType:
-		num := option.PartBy.Num
+		num := option.HashKeyPartitionCount()
 		defs = make([]*plan.PartitionDef, int(num))
 		for i := uint64(0); i < num; i++ {
 			expr, err := p.constructHashExpression(
@@ -79,7 +127,10 @@ func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.P
 			defs[i] = &plan.PartitionDef{Def: expr}
 		}
 	case *tree.KeyType:
-		num := option.PartBy.Num
+		if len(method.ColumnList) == 0 {
+			return nil, moerr.NewNotSupportedNoCtx("none-column is not supported in KEY partition")
+		}
+		num := option.HashKeyPartitionCount()
 		defs = make([]*plan.PartitionDef, int(num))
 		for i := uint64(0); i < num; i++ {
 			expr, err := p.constructKeyExpression(
@@ -145,7 +196,10 @@ func (p *PartitionBinder) constructRangeExpression(
 ) (*plan.Expr, error) {
 
 	var condition1, condition2, expr tree.Expr
-	valuesLessThan := option.Partitions[position].Values.(*tree.ValuesLessThan)
+	valuesLessThan, ok := option.Partitions[position].Values.(*tree.ValuesLessThan)
+	if !ok || len(valuesLessThan.ValueList) == 0 {
+		return nil, moerr.NewPartitionsMustBeDefined(ctx, "RANGE")
+	}
 	if len(valuesLessThan.ValueList) > 1 {
 		return nil, moerr.NewInternalError(ctx, "RANGE PARTITIONING can only have one parameter")
 	}
@@ -166,11 +220,11 @@ func (p *PartitionBinder) constructRangeExpression(
 	// - MAXVALUE must be the last partition
 	// - values must be strictly increasing: prev < curr
 	if isMaxValue && position != len(option.Partitions)-1 {
-		return nil, moerr.NewInvalidInput(ctx, "MAXVALUE must be the last RANGE partition")
+		return nil, moerr.NewErrPartitionMaxvalue(ctx)
 	}
 	if position > 0 {
 		if _, prevIsMax := condition2.(*tree.MaxValue); prevIsMax {
-			return nil, moerr.NewInvalidInput(ctx, "MAXVALUE can only appear in the last RANGE partition")
+			return nil, moerr.NewErrPartitionMaxvalue(ctx)
 		}
 		if !isMaxValue {
 			// check strictly increasing: condition2 < condition1
@@ -192,22 +246,22 @@ func (p *PartitionBinder) constructRangeExpression(
 			bs := vector.MustFixedColWithTypeCheck[bool](vec)
 			// constant expression, expect single row true
 			if len(bs) == 0 || !bs[0] {
-				return nil, moerr.NewInvalidInput(ctx, "VALUES LESS THAN value must be strictly increasing for each partition")
+				return nil, moerr.NewErrRangeNotIncreasing(ctx)
 			}
 		}
 	}
 
-	// col < v0
-	// v0 <= col < v1
-	// v1 <= col < v2
-	// v2 <= col (for MAXVALUE partition)
+	// The first range has no lower bound. SQL comparisons alone would
+	// exclude NULL, which sorts below every finite partition boundary.
 	if position == 0 {
 		if isMaxValue {
-			// First partition with MAXVALUE: all values go here
-			expr = tree.NewComparisonExpr(tree.LESS_THAN, column, condition1)
+			// Keep the key in the predicate for projected writes, but never
+			// submit the MAXVALUE syntax marker to an expression executor.
+			expr = tree.NewIsNotNullExpr(column)
 		} else {
 			expr = tree.NewComparisonExpr(tree.LESS_THAN, column, condition1)
 		}
+		expr = tree.NewOrExpr(tree.NewIsNullExpr(column), expr)
 	} else {
 		if isMaxValue {
 			// Last partition with MAXVALUE: column >= condition2
@@ -233,14 +287,17 @@ func (p *PartitionBinder) constructListExpression(
 	position int,
 ) (*plan.Expr, error) {
 
-	valuesIn := option.Partitions[position].Values.(*tree.ValuesIn)
+	valuesIn, ok := option.Partitions[position].Values.(*tree.ValuesIn)
+	if !ok {
+		return nil, moerr.NewPartitionsMustBeDefined(ctx, "LIST")
+	}
 	if len(valuesIn.ValueList) == 0 {
 		return nil, moerr.NewInvalidInput(ctx, "LIST PARTITIONING must have at least one value")
 	}
 
 	// helper to evaluate constant equality between two value expressions
 	constEqual := func(a, b tree.Expr) (bool, error) {
-		eq := tree.NewComparisonExpr(tree.EQUAL, a, b)
+		eq := tree.NewComparisonExpr(tree.NULL_SAFE_EQUAL, a, b)
 		bound, err := p.BindExpr(eq, 0, false)
 		if err != nil {
 			return false, err
@@ -269,7 +326,7 @@ func (p *PartitionBinder) constructListExpression(
 				return nil, err
 			}
 			if eq {
-				return nil, moerr.NewInvalidInput(ctx, "duplicate values within the same LIST partition are not allowed")
+				return nil, moerr.NewMultipleDefConstInListPart(ctx)
 			}
 		}
 	}
@@ -284,19 +341,32 @@ func (p *PartitionBinder) constructListExpression(
 					return nil, err
 				}
 				if eq {
-					return nil, moerr.NewInvalidInput(ctx, "LIST PARTITIONING values must be unique across partitions")
+					return nil, moerr.NewMultipleDefConstInListPart(ctx)
 				}
 			}
 		}
 	}
 
-	// 3) build expression: expr IN (...)
-	expr := tree.NewComparisonExpr(tree.IN, column, tree.NewTuple(valuesIn.ValueList))
-	planExpr, err := p.BindExpr(expr, 0, false)
-	if err != nil {
-		return nil, err
+	// A NULL member owns NULL keys. IN (..., NULL) alone produces UNKNOWN.
+	// Keep the original VALUES list intact for catalog replay.
+	members := valuesIn.ValueList
+	var expr tree.Expr
+	for i, v := range members {
+		if isNullAstExpr(unwrapParenExpr(v)) {
+			expr = tree.NewIsNullExpr(column)
+			members = slices.Delete(slices.Clone(members), i, i+1)
+			break
+		}
 	}
-	return planExpr, nil
+	if len(members) != 0 {
+		in := tree.NewComparisonExpr(tree.IN, column, tree.NewTuple(members))
+		if expr == nil {
+			expr = in
+		} else {
+			expr = tree.NewOrExpr(expr, in)
+		}
+	}
+	return p.BindExpr(expr, 0, false)
 }
 
 func (p *PartitionBinder) constructHashExpression(

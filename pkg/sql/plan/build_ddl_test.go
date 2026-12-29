@@ -2320,6 +2320,64 @@ func TestBuildPartitionResizeSQL(t *testing.T) {
 	}
 }
 
+func TestAlterPartitionTargets(t *testing.T) {
+	for _, tc := range []struct {
+		method, action string
+		names          []string
+		errno          uint16
+	}{
+		{"", "truncate partition p0", nil, moerr.ER_PARTITION_MGMT_ON_NONPARTITIONED},
+		{"", "truncate partition all", nil, moerr.ER_PARTITION_MGMT_ON_NONPARTITIONED},
+		{"hash(a) partitions 2", "add partition (partition east,partition west)", []string{"p0", "p1", "east", "west"}, 0},
+		{"key(a) (partition east,partition west)", "add partition partitions 1", []string{"east", "west", "p2"}, 0},
+		{"linear key(a) (partition east,partition west)", "coalesce partition 1", []string{"east"}, 0},
+		{"hash(a) partitions 2", "add partition (partition P1)", nil, moerr.ER_SAME_NAME_PARTITION},
+		{"key(a) partitions 2", "add partition (partition east, partition EAST)", nil, moerr.ER_SAME_NAME_PARTITION},
+		{"hash(a) partitions 2", "add partition (partition x values in (1))", nil, moerr.ER_PARTITION_WRONG_VALUES_ERROR},
+		{"list(a) (partition p0 values in (1))", "add partition (partition x)", nil, moerr.ER_PARTITION_REQUIRES_VALUES_ERROR},
+		{"range(a) (partition p0 values less than (1))", "add partition (partition x values in(3))", nil, moerr.ER_PARTITION_WRONG_VALUES_ERROR},
+	} {
+		t.Run(tc.method+" "+tc.action, func(t *testing.T) {
+			ctx := NewMockCompilerContext(false)
+			create := "create table t1(a int)"
+			if tc.method != "" {
+				create += " partition by " + tc.method
+			}
+			ctx.objects["t1"] = &plan.ObjectRef{ObjName: "t1"}
+			ctx.tables["t1"] = &plan.TableDef{Name: "t1", Createsql: create, Cols: []*plan.ColDef{{Name: "a", Typ: plan.Type{Id: int32(types.T_int32)}}}}
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "alter table t1 "+tc.action, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := BuildPlan(ctx, stmt, false)
+			if tc.errno != 0 {
+				var sqlErr *moerr.Error
+				require.ErrorAs(t, err, &sqlErr)
+				require.Equal(t, tc.errno, sqlErr.MySQLCode())
+				require.Equal(t, "HY000", sqlErr.SqlState())
+				return
+			}
+			require.NoError(t, err)
+			qry := built.GetDdl().GetAlterTable()
+			require.Equal(t, plan.AlterPartitionType_RedefinePartitionTables, qry.AlterPartition.AlterType)
+			replay, err := parsers.ParseOne(t.Context(), dialect.MYSQL, qry.RawSQL, 1)
+			require.NoError(t, err)
+			defer replay.Free()
+			layout := replay.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
+			require.Equal(t, uint64(len(tc.names)), layout.PartBy.Num)
+			require.Len(t, layout.Partitions, len(tc.names))
+			for i, name := range tc.names {
+				require.Equal(t, name, string(layout.Partitions[i].Name))
+			}
+		})
+	}
+}
+
+func constructAddedPartitionDefs(ctx CompilerContext, def *plan.TableDef, add *tree.AlterPartitionAddPartitionClause) ([]*plan.PartitionDef, error) {
+	alter := &plan.AlterTable{TableDef: def, AlterPartition: &plan.AlterPartitionOption{}}
+	err := planAddOrResizePartitions(ctx, alter, &tree.TableName{}, add)
+	return alter.AlterPartition.PartitionDefs, err
+}
+
 func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 	ctx := NewEmptyCompilerContext()
 	ctx.SetContext(context.Background())
@@ -2355,7 +2413,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		tdef.Createsql = "create view v as select 1"
 		_, err := constructAddedPartitionDefs(ctx, tdef, newClause())
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "unsupported ADD PARTITION not in create table")
+		assert.Contains(t, err.Error(), "invalid partition table CREATE metadata")
 	})
 
 	t.Run("table without partition option", func(t *testing.T) {
@@ -2363,15 +2421,15 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		tdef.Createsql = "create table t1 (a int)"
 		_, err := constructAddedPartitionDefs(ctx, tdef, newClause())
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "Partition management on a not partitioned table is not possible")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrPartitionMgmtOnNonpartitioned))
 	})
 
-	t.Run("unsupported method: HASH", func(t *testing.T) {
+	t.Run("HASH: missing new partitions", func(t *testing.T) {
 		tdef := makeTableDef()
 		tdef.Createsql = "create table t1 (a int) partition by hash(a) partitions 2"
 		_, err := constructAddedPartitionDefs(ctx, tdef, newClause())
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "unsupported partition method in ADD PARTITION")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrAddPartitionNoNewPartition))
 	})
 
 	// RANGE cases (create table has existing one partition p0 < 10)
@@ -2396,7 +2454,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		p2 := &tree.Partition{Name: tree.Identifier("p2"), Values: tree.NewValuesLessThan(tree.Exprs{tree.NewNumVal[int64](20, "20", false, tree.P_int64)})}
 		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(pMax, p2))
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "MAXVALUE must be the last RANGE partition")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrPartitionMaxvalue))
 	})
 
 	t.Run("RANGE: values less than must be strictly increasing", func(t *testing.T) {
@@ -2405,7 +2463,20 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		p1 := &tree.Partition{Name: tree.Identifier("p1"), Values: tree.NewValuesLessThan(tree.Exprs{tree.NewNumVal[int64](5, "5", false, tree.P_int64)})}
 		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(p1))
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "VALUES LESS THAN value must be strictly increasing")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrRangeNotIncreasing))
+	})
+
+	t.Run("RANGE: duplicate names must not create a second physical table", func(t *testing.T) {
+		tdef := makeTableDef()
+		tdef.Createsql = rangeCreate
+		part := func(name string, val int64) *tree.Partition {
+			value := tree.NewNumVal[int64](val, strconv.FormatInt(val, 10), false, tree.P_int64)
+			return &tree.Partition{Name: tree.Identifier(name), Values: tree.NewValuesLessThan(tree.Exprs{value})}
+		}
+		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(part("P0", 20)))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrSameNamePartition))
+		_, err = constructAddedPartitionDefs(ctx, tdef, newClause(part("p1", 20), part("P1", 30)))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrSameNamePartition))
 	})
 
 	// LIST cases
@@ -2427,7 +2498,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		p1 := &tree.Partition{Name: tree.Identifier("p1"), Values: tree.NewValuesIn(tree.Exprs{v, v})}
 		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(p1))
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "duplicate values within the same LIST partition are not allowed")
+		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrMultipleDefConstInListPart))
 	})
 
 	t.Run("LIST: duplicate across partitions", func(t *testing.T) {
@@ -2437,7 +2508,7 @@ func TestConstructAddedPartitionDefsErrors(t *testing.T) {
 		p1 := &tree.Partition{Name: tree.Identifier("p1"), Values: tree.NewValuesIn(tree.Exprs{v})}
 		_, err := constructAddedPartitionDefs(ctx, tdef, newClause(p1))
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "LIST PARTITIONING values must be unique across partitions")
+		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrMultipleDefConstInListPart))
 	})
 }
 
