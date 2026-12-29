@@ -292,6 +292,9 @@ type RowIterator interface {
 }
 
 type DbTableInfo struct {
+	// Readers created from this discovery snapshot report to its CN generation.
+	runnerState *CDCStateManager
+
 	SourceDbId      uint64
 	SourceDbName    string
 	SourceTblId     uint64
@@ -317,16 +320,7 @@ func (info DbTableInfo) String() string {
 }
 
 func (info DbTableInfo) Clone() *DbTableInfo {
-	return &DbTableInfo{
-		SourceDbId:      info.SourceDbId,
-		SourceDbName:    info.SourceDbName,
-		SourceTblId:     info.SourceTblId,
-		SourceTblName:   info.SourceTblName,
-		SourceCreateSql: info.SourceCreateSql,
-		SinkDbName:      info.SinkDbName,
-		SinkTblName:     info.SinkTblName,
-		IdChanged:       info.IdChanged,
-	}
+	return &info
 }
 
 func (info DbTableInfo) OnlyDiffinTblId(t *DbTableInfo) bool {
