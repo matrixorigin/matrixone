@@ -71,6 +71,10 @@ type Collector interface {
 	GetAndRefreshMerged() *DirtyTreeEntry
 	Merge() *DirtyTreeEntry
 	GetMaxLSN(from, to types.TS) uint64
+	// ChangedTables returns all tables with an object that a transaction in the
+	// range created, deleted or changed. It may contain others. It returns nil
+	// if the in-memory logtail does not cover the range.
+	ChangedTables(from, to types.TS) *model.Tree
 	Init(maxts types.TS)
 }
 
@@ -196,6 +200,16 @@ func (d *dirtyCollector) GetMaxLSN(from, to types.TS) uint64 {
 	reader := d.sourcer.GetReader(from, to)
 	return reader.GetMaxLSN()
 }
+
+func (d *dirtyCollector) ChangedTables(from, to types.TS) *model.Tree {
+	tree, _ := d.sourcer.GetReader(from, to).GetDirty()
+	// The floor advances before rows are removed, so check it after the scan.
+	if floor := d.sourcer.GetDirtyHistoryFloor(); floor.GE(&from) {
+		return nil
+	}
+	return tree
+}
+
 func (d *dirtyCollector) ScanInRange(from, to types.TS) (
 	entry *DirtyTreeEntry, count int) {
 	reader := d.sourcer.GetReader(from, to)
