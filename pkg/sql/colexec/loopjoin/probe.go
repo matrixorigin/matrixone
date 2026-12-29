@@ -434,12 +434,7 @@ func (ctr *container) probe(
 		switch ap.JoinType {
 		case plan.Node_MARK:
 			var matched, unknown bool
-			if ordered != nil {
-				matched, unknown, err = ordered(i)
-				if err != nil {
-					return err
-				}
-			} else if marks != nil {
+			if marks != nil {
 				offset := i - startRow
 				// marks has an extra slot for one-based group IDs.
 				// Yield even if a few bytes remain. Scanning the next
@@ -450,7 +445,7 @@ func (ctr *container) probe(
 					return nil
 				}
 				matched = marks[marks[offset].group].found
-			} else {
+			} else if ordered == nil {
 				matches, _, _, hasNull, scanErr := ctr.scanProbeMatches(
 					ap, proc, inbat, i, mpbat, 1)
 				if scanErr != nil {
@@ -462,6 +457,14 @@ func (ctr *container) probe(
 			if !ctr.canAppendRow(rowCountIncrease, ctr.resBat.Size(), rowBytes) {
 				ctr.yieldProbe(result, rowCountIncrease, i, 0, 0, false)
 				return nil
+			}
+			// The range cursor is local to this call. Probing a row that
+			// cannot fit would repeat its build scan after yielding.
+			if ordered != nil {
+				matched, unknown, err = ordered(i)
+				if err != nil {
+					return err
+				}
 			}
 			if err = ctr.appendMarkRow(
 				ap, proc, inbat, i, matched, unknown); err != nil {

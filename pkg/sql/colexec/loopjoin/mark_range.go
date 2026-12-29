@@ -114,30 +114,37 @@ func probeRange[T interface{ types.Ints | types.UInts }](
 		if found && matches(x) {
 			return true, false, nil
 		}
-		for len(build) > 0 {
+		for ; len(build) > 0; build, next = build[1:], 0 {
+			if err, canceled := vm.CancelCheck(proc); canceled {
+				return false, false, err
+			}
 			b := build[0]
-			if next == b.RowCount() {
-				build = build[1:]
-				next = 0
+			if b.RowCount() == 0 {
 				continue
 			}
 			v := b.Vecs[key.build]
-			for next < b.RowCount() {
-				if next%colexec.DefaultBatchSize == 0 {
+			if v.IsConstNull() {
+				hasNull = true
+				continue
+			}
+			// A constant vector has just one physical value to visit.
+			values := vector.MustFixedColNoTypeCheck[T](v)
+			nullable := v.HasNull()
+			for i := next; i < len(values); i++ {
+				if i > next && i%colexec.DefaultBatchSize == 0 {
 					if err, canceled := vm.CancelCheck(proc); canceled {
 						return false, false, err
 					}
 				}
-				i := next
-				next++
-				if v.IsNull(uint64(i)) {
+				if nullable && v.GetNulls().Contains(uint64(i)) {
 					hasNull = true
 					continue
 				}
-				y := vector.GetFixedAtNoTypeCheck[T](v, i)
+				y := values[i]
 				if !found || (minimum && y < bound) || (!minimum && y > bound) {
 					bound, found = y, true
 					if matches(x) {
+						next = i + 1
 						return true, false, nil
 					}
 				}

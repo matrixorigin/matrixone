@@ -266,8 +266,8 @@ func TestRangeMarkProbe(t *testing.T) {
 			probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
 			probe.Vecs[0].GetNulls().Add(7)
 			join.ctr.mp.GetBatches()[0].Vecs[0].GetNulls().Add(2)
-			// Force a resume between the early hits and the misses.
-			join.ctr.resultBatchByteLimit = 3 * 5
+			// Leave space in the result batch, but not enough for the next row.
+			join.ctr.resultBatchByteLimit = 3*5 + 1
 			require.NoError(t, join.Prepare(proc))
 			counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
 			join.ctr.expr = counter
@@ -293,6 +293,30 @@ func TestRangeMarkProbe(t *testing.T) {
 			require.Equal(t, len(values), seen)
 			require.Zero(t, counter.evals)
 		})
+	}
+}
+
+func TestRangeMarkScanBoundary(t *testing.T) {
+	// Successive probes need the last value before the boundary, the
+	// first value after it, then the NULL at the end of the vector.
+	const n = colexec.DefaultBatchSize
+	values := make([]int32, n+2)
+	values[n-1], values[n], values[n+1] = 8, 9, 10
+	join, proc, _ := newLoopJoinCancellationFixture(t, plan.Node_MARK, [][]int32{{}, values})
+	build := join.ctr.mp.GetBatches()
+	build[1].Vecs[0].GetNulls().Add(n + 1)
+	probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+	probe.Vecs[0].Free(proc.Mp())
+	probe.Vecs[0] = testutil.MakeInt32Vector([]int32{7, 8, 9, 8}, nil, proc.Mp())
+	probe.SetRowCount(4)
+	fn, err := newRangeProbe(proc, markComparisonTerm(t, "<", 0, false), probe, build)
+	require.NoError(t, err)
+	require.NotNil(t, fn)
+	for row, want := range []bool{true, true, false, true} {
+		match, unknown, err := fn(row)
+		require.NoError(t, err)
+		require.Equal(t, want, match)
+		require.Equal(t, !want, unknown)
 	}
 }
 
