@@ -281,3 +281,136 @@ func TestAlterCopyPrimaryKeyForwardReferenceFinalType(t *testing.T) {
 		})
 	}
 }
+
+// A resolved deferred identity has the same explicit NULL/default validation
+// as a key bound by the established producer-first order. Compare diagnostics
+// and the durable default metadata, not just final key names.
+func TestAlterCopyPrimaryKeyForwardReferenceDefaultOrder(t *testing.T) {
+	for _, typ := range []string{"int", "bigint", "smallint", "decimal(10,2)", "varchar(12)", "varbinary(8)", "date"} {
+		literal, next := "7", "8"
+		switch typ {
+		case "decimal(10,2)":
+			literal, next = "7.25", "8.50"
+		case "varchar(12)", "varbinary(8)":
+			literal, next = "'seven'", "'eight'"
+		case "date":
+			literal, next = "'2026-01-01'", "'2026-02-01'"
+		}
+		for _, existing := range []bool{false, true} {
+			for _, rename := range []bool{false, true} {
+				for _, op := range []string{"set-null", "set-paren-null", "set-cast-null", "set-value", "modify-null-default", "modify-nullable", "modify-value", "change-null-default", "change-nullable", "change-value", "modify-nullable-value", "change-nullable-value", "cast-rename", "set-value-rename", "cast-overwritten", "unrelated", "drop-default"} {
+					t.Run(fmt.Sprintf("%s/existing=%t/rename=%t/%s", typ, existing, rename, op), func(t *testing.T) {
+						ddl := "v int"
+						part := "k"
+						addK := "add column k " + typ + " default " + literal
+						pk := "add primary key(k)"
+						if existing {
+							part = "a"
+							ddl += ",a " + typ + " default " + literal
+							pk = "add primary key(a,k)"
+						}
+						forward := []string{pk}
+						if !existing {
+							forward = append(forward, addK)
+						}
+						control := []string{addK, pk}
+						if rename {
+							clause := "rename column " + part + " to z"
+							forward = append(forward, clause)
+							control = append(control, clause)
+							part = "z"
+						}
+						var mutation string
+						switch op {
+						case "set-null":
+							mutation = "alter column " + part + " set default null"
+						case "set-paren-null":
+							mutation = "alter column " + part + " set default (null)"
+						case "set-cast-null":
+							mutation = "alter column " + part + " set default (cast(null as signed))"
+						case "set-value":
+							mutation = "alter column " + part + " set default " + next
+						case "modify-null-default":
+							mutation = "modify column " + part + " " + typ + " default null"
+						case "modify-nullable":
+							mutation = "modify column " + part + " " + typ + " null"
+						case "modify-value":
+							mutation = "modify column " + part + " " + typ + " default " + next
+						case "change-null-default":
+							mutation = "change column " + part + " q " + typ + " default null"
+							part = "q"
+						case "change-nullable":
+							mutation = "change column " + part + " q " + typ + " null"
+							part = "q"
+						case "change-value":
+							mutation = "change column " + part + " q " + typ + " default " + next
+							part = "q"
+						case "modify-nullable-value":
+							mutation = "modify column " + part + " " + typ + " null default " + next
+						case "change-nullable-value":
+							mutation = "change column " + part + " q " + typ + " null default " + next
+							part = "q"
+						case "cast-rename":
+							mutation = "alter column " + part + " set default (cast(null as signed)), rename column " + part + " to q"
+							part = "q"
+						case "set-value-rename":
+							mutation = "alter column " + part + " set default " + next + ", rename column " + part + " to q"
+							part = "q"
+						case "cast-overwritten":
+							mutation = "alter column " + part + " set default (cast(null as signed)), modify column " + part + " " + typ + " default " + next
+						case "unrelated":
+							mutation = "alter column v set default null"
+						case "drop-default":
+							mutation = "alter column " + part + " drop default"
+						}
+						forward = append(forward, mutation)
+						if existing {
+							forward = append(forward, addK)
+						}
+						control = append(control, mutation)
+						var defs [2]*plan.TableDef
+						var errs [2]error
+						for order, clauses := range [][]string{forward, control} {
+							mock := NewMockOptimizer(false)
+							registerCreateTableWithIndexesForTest(t, mock, "create table t_default_order("+ddl+")", 8240)
+							p, err := buildSingleStmt(mock, t, "alter table t_default_order algorithm=copy, "+strings.Join(clauses, ", "))
+							errs[order] = err
+							if err == nil {
+								defs[order] = p.GetDdl().GetAlterTable().CopyTableDef
+							}
+						}
+						if op == "modify-null-default" || op == "modify-nullable" || op == "change-null-default" || op == "change-nullable" || op == "modify-nullable-value" || op == "change-nullable-value" {
+							require.True(t, moerr.IsMoErrCode(errs[1], moerr.ErrPrimaryCantHaveNull), errs[1])
+						}
+						if op == "set-null" || op == "set-paren-null" {
+							require.True(t, moerr.IsMoErrCode(errs[1], moerr.ErrInvalidDefault), errs[1])
+						}
+						if errs[1] != nil {
+							require.Error(t, errs[0])
+							code, ok := moerr.GetMoErrCode(errs[1])
+							require.True(t, ok, errs[1])
+							require.True(t, moerr.IsMoErrCode(errs[0], code), "forward %v; control %v", errs[0], errs[1])
+							return
+						}
+						require.NoError(t, errs[0])
+						keys := []string{part}
+						if existing {
+							keys = append(keys, "k")
+						}
+						require.Equal(t, keys, defs[0].Pkey.Names)
+						require.Equal(t, defs[1].Pkey.Names, defs[0].Pkey.Names)
+						for _, c := range defs[1].Cols {
+							if c.Hidden {
+								continue
+							}
+							other := FindColumn(defs[0].Cols, c.Name)
+							require.NotNil(t, other)
+							require.Equal(t, c.Typ, other.Typ)
+							require.Equal(t, c.Default, other.Default, "default metadata for %s", c.Name)
+						}
+					})
+				}
+			}
+		}
+	}
+}

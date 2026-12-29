@@ -30,7 +30,7 @@ func AddPrimaryKey(ctx CompilerContext, alterPlan *plan.AlterTable, spec *tree.P
 	if err != nil {
 		return err
 	}
-	return addPrimaryKeyColumns(ctx, alterPlan, names)
+	return addPrimaryKeyColumns(ctx, alterPlan, names, nil)
 }
 
 func primaryKeyPartNames(ctx CompilerContext, spec *tree.PrimaryKeyIndex) ([]string, error) {
@@ -54,7 +54,7 @@ func validateAddPrimaryKeyState(ctx CompilerContext, tableDef *TableDef) error {
 	return nil
 }
 
-func addPrimaryKeyColumns(ctx CompilerContext, alterPlan *plan.AlterTable, names []string) error {
+func addPrimaryKeyColumns(ctx CompilerContext, alterPlan *plan.AlterTable, names []string, validatedDefaults map[string]bool) error {
 	tableDef := alterPlan.CopyTableDef
 	if err := validateAddPrimaryKeyState(ctx, tableDef); err != nil {
 		return err
@@ -82,11 +82,11 @@ func addPrimaryKeyColumns(ctx CompilerContext, alterPlan *plan.AlterTable, names
 		pksMap[colName] = col
 	}
 
-	for _, col := range pksMap {
+	for name, col := range pksMap {
 		col.NotNull = true
 		// COPY carries bound defaults into the reconstructed CREATE. A
 		// formerly nullable key's DEFAULT NULL no longer applies.
-		if col.Default == nil || DefaultValueIsNull(col.Default) {
+		if col.Default == nil || (DefaultValueIsNull(col.Default) && !validatedDefaults[name]) {
 			col.Default = &plan.Default{}
 		} else {
 			col.Default.NullAbility = false
@@ -122,6 +122,9 @@ func addPrimaryKeyColumns(ctx CompilerContext, alterPlan *plan.AlterTable, names
 type pendingCopyPrimaryKeyPart struct {
 	name  string
 	bound bool
+	// An explicit SET DEFAULT that was validated with key nullability
+	// must not be silently discarded by deferred initial promotion.
+	validatedDefault bool
 }
 type pendingCopyPrimaryKey struct {
 	parts []pendingCopyPrimaryKeyPart
@@ -164,6 +167,54 @@ func preparePendingCopyPrimaryKey(ctx CompilerContext, tableDef *TableDef, spec 
 	return p, nil
 }
 
+// boundPart identifies the same logical key part before the current
+// column clause mutates its name or type.
+func (p *pendingCopyPrimaryKey) boundPart(name string) *pendingCopyPrimaryKeyPart {
+	if p == nil {
+		return nil
+	}
+	for i := range p.parts {
+		if p.parts[i].bound && SameColumnName(p.parts[i].name, name) {
+			return &p.parts[i]
+		}
+	}
+	return nil
+}
+
+// MODIFY and CHANGE of an already resolved part have the same explicit
+// NULL/default checks as a materialized primary key. Defer type binding,
+// but do not silently normalize an explicitly invalid constraint.
+func (p *pendingCopyPrimaryKey) validateColumnMutation(ctx CompilerContext, tableDef *TableDef, spec tree.AlterTableOption) error {
+	var oldName string
+	var definition *tree.ColumnTableDef
+	switch option := spec.(type) {
+	case *tree.AlterTableModifyColumnClause:
+		oldName, definition = option.NewColumn.Name.ColName(), option.NewColumn
+	case *tree.AlterTableChangeColumnClause:
+		oldName, definition = option.OldColumnName.ColName(), option.NewColumn
+	default:
+		return nil
+	}
+	if p.boundPart(oldName) == nil {
+		// The producer of a still unbound part is not a key modification.
+		return nil
+	}
+	col := FindColumn(tableDef.Cols, definition.Name.ColName())
+	if col == nil {
+		return moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), definition.Name.ColName())
+	}
+	var hasDefaultValue, hasNullFlag bool
+	for _, attribute := range definition.Attributes {
+		switch attribute.(type) {
+		case *tree.AttributeDefault:
+			hasDefaultValue = true
+		case *tree.AttributeNull:
+			hasNullFlag = col.Default.GetNullAbility()
+		}
+	}
+	return checkPriKeyConstraint(ctx.GetContext(), col, hasDefaultValue, hasNullFlag, &plan.PrimaryKeyDef{Names: []string{col.Name}})
+}
+
 func (p *pendingCopyPrimaryKey) observe(spec tree.AlterTableOption) {
 	var oldName, newName string
 	switch option := spec.(type) {
@@ -171,8 +222,26 @@ func (p *pendingCopyPrimaryKey) observe(spec tree.AlterTableOption) {
 		newName = option.Column.Name.ColName()
 	case *tree.AlterTableRenameColumnClause:
 		oldName, newName = option.OldColumnName.ColName(), option.NewColumnName.ColName()
+	case *tree.AlterTableModifyColumnClause:
+		if part := p.boundPart(option.NewColumn.Name.ColName()); part != nil {
+			part.validatedDefault = false
+		}
+		return
 	case *tree.AlterTableChangeColumnClause:
 		oldName, newName = option.OldColumnName.ColName(), option.NewColumn.Name.ColName()
+		if part := p.boundPart(oldName); part != nil {
+			part.validatedDefault = false
+		}
+	case *tree.AlterTableAlterColumnClause:
+		if part := p.boundPart(option.ColumnName.ColName()); part != nil {
+			switch option.OptionType {
+			case tree.AlterColumnOptionSetDefault:
+				part.validatedDefault = true
+			case tree.AlterColumnOptionDropDefault:
+				part.validatedDefault = false
+			}
+		}
+		return
 	case *tree.AlterOptionDrop:
 		if option.Typ == tree.AlterTableDropColumn {
 			// Normal COPY DROP COLUMN removes that identity from a primary
@@ -201,15 +270,19 @@ func (p *pendingCopyPrimaryKey) observe(spec tree.AlterTableOption) {
 
 func (p *pendingCopyPrimaryKey) bind(ctx CompilerContext, alterPlan *plan.AlterTable) error {
 	names := make([]string, 0, len(p.parts))
+	validatedDefaults := make(map[string]bool)
 	for _, part := range p.parts {
 		if !part.bound {
 			return moerr.NewErrKeyColumnDoesNotExist(ctx.GetContext(), part.name)
 		}
 		names = append(names, part.name)
+		if part.validatedDefault {
+			validatedDefaults[part.name] = true
+		}
 	}
 	// Validate once against the schema at the explicit key transition or the
 	// end of the statement, including the types after any MODIFY/CHANGE.
-	return addPrimaryKeyColumns(ctx, alterPlan, names)
+	return addPrimaryKeyColumns(ctx, alterPlan, names, validatedDefaults)
 }
 
 func DropPrimaryKey(ctx CompilerContext, alterPlan *plan.AlterTable, alterCtx *AlterTableContext) error {

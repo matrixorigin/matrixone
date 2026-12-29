@@ -574,7 +574,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 			columnCollations[newName] = name
 		case *tree.AlterTableAlterColumnClause:
 			// Changing a default does not change values already stored in the table.
-			err = alterColumn(cctx, alterTablePlan, option)
+			err = alterColumnWithPendingKey(cctx, alterTablePlan, option, pendingPrimaryKey.boundPart(option.ColumnName.ColName()) != nil)
 		case *tree.AlterTableOrderByColumnClause:
 			err = OrderByColumn(cctx, alterTablePlan, option, alterTableCtx)
 		case *tree.AlterOptionAlgorithm:
@@ -590,6 +590,9 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 			return nil, err
 		}
 		if pendingPrimaryKey != nil {
+			if err = pendingPrimaryKey.validateColumnMutation(cctx, copyTableDef, spec); err != nil {
+				return nil, err
+			}
 			pendingPrimaryKey.observe(spec)
 			if len(pendingPrimaryKey.parts) == 0 {
 				pendingPrimaryKey = nil
