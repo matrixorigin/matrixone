@@ -734,21 +734,43 @@ func TestIndexConsumerCanceledContextReturnsErrorWithEmptyWriter(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+type notifyingDataRetriever struct {
+	*DataRetrieverImpl
+	enteredNext chan struct{}
+}
+
+func (r *notifyingDataRetriever) Next() *ISCPData {
+	close(r.enteredNext)
+	return r.DataRetrieverImpl.Next()
+}
+
 func TestIndexConsumerContextCancelUnblocksRetrieverNext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// This test supplies no rows or transaction client. Let the snapshot
+	// reset complete without issuing SQL, even if the writer starts first.
+	defer gostub.StubFunc(&runTxnWithSqlContext, nil).Reset()
 
 	consumer := &IndexConsumer{
 		sqlWriter: &flushEveryRowWriter{},
 		algo:      testDeadlockAlgo,
 	}
-	retriever := NewDataRetriever(ctx, 0, 0, "job", 0, &JobStatus{}, 0, ISCPDataType_Snapshot)
+	retriever := &notifyingDataRetriever{
+		DataRetrieverImpl: NewDataRetriever(ctx, 0, 0, "job", 0, &JobStatus{}, 0, ISCPDataType_Snapshot),
+		enteredNext:       make(chan struct{}),
+	}
 
 	done := make(chan error, 1)
 	go func() {
 		done <- consumer.Consume(ctx, retriever)
 	}()
 
+	select {
+	case <-retriever.enteredNext:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Consume did not reach DataRetriever.Next")
+	}
 	cancel()
 	select {
 	case err := <-done:
