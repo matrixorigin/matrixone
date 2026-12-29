@@ -313,7 +313,7 @@ func (v graphSlotValues) scoped(n *tree.UnresolvedName, local bool) {
 		return
 	}
 	property := strings.ToLower(n.ColName())
-	if known, err := v.planner.scopedProperty(variable, property); known && err == nil {
+	if _, known, err := v.planner.scopedProperty(variable, property); known && err == nil {
 		v.plan.slot(graphSlotKey{kind: graphSlotValue, variable: variable, property: property})
 	}
 }

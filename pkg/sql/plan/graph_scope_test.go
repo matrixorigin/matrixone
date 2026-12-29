@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -83,6 +84,23 @@ func TestGraphPlanningAttempts(t *testing.T) {
 				require.NotNil(t, p.GetQuery())
 				require.Equal(t, before, c.GetContext())
 				require.Equal(t, 1, c.attempts, sql)
+			}
+		}
+	}
+}
+
+func TestGraphScopedParameterType(t *testing.T) {
+	compiler := newGraphTestCompiler(t, "create table nv(id bigint primary key)")
+	registerGraph(t, compiler, "create property graph ng vertex tables (nv as n key(id) label node properties(id))")
+	for _, alias := range []string{"z", "a"} {
+		for _, expr := range []string{"a.id + ?", "? + a.id"} {
+			sql := "select * from graph_table(ng match (a) columns ((select x from (select " + expr + " as x) " + alias + ") as n)) t"
+			p, err := BuildPlan(compiler, parseGraphStatement(t, compiler, sql), true, nil)
+			require.NoError(t, err, sql)
+			params := collectPlanParamTypes(p)
+			require.NotEmpty(t, params, sql)
+			for _, typ := range params {
+				require.Equal(t, types.T_int64, typ, sql)
 			}
 		}
 	}

@@ -54,14 +54,13 @@ type graphRestriction struct {
 	local   string
 }
 
-func (p *graphPatternPlanner) scopedProperty(variable, property string) (bool, error) {
+func (p *graphPatternPlanner) scopedProperty(variable, property string) (Type, bool, error) {
 	domain := p.domains[variable]
 	ctx := p.builder.GetContext()
 	if domain.repeated {
-		return true, graphRepeatedVariableError(ctx, variable)
+		return Type{}, true, graphRepeatedVariableError(ctx, variable)
 	}
-	_, known, err := domain.propertyType(ctx, property)
-	return known, err
+	return domain.propertyType(ctx, property)
 }
 
 func (s *graphBindingScope) install(ctx *BindContext) error {
@@ -121,7 +120,7 @@ func (bc *BindContext) bindGraphVariable(binding *Binding, name *tree.Unresolved
 	builder := p.builder
 	ctx := builder.GetContext()
 	variable, property := e.variable.name, strings.ToLower(name.ColName())
-	known, err := p.scopedProperty(variable, property)
+	declared, known, err := p.scopedProperty(variable, property)
 	if !known && err == nil {
 		return true, nil
 	}
@@ -137,16 +136,22 @@ func (bc *BindContext) bindGraphVariable(binding *Binding, name *tree.Unresolved
 	if err != nil {
 		return true, err
 	}
+	pos := binding.FindColumn(property)
 	if anchor := e.scope.anchor; anchor != nil {
-		if variable != anchor.start || binding.FindColumn(property) == NotFound {
-			typ, _, err := e.variable.domain.propertyType(ctx, property)
-			if err != nil {
-				return true, err
-			}
-			anchor.capture(bc, e, property, typ)
+		if variable != anchor.start || pos == NotFound {
+			anchor.capture(bc, e, property, declared)
 		}
-	} else if binding.FindColumn(property) == NotFound {
-		pos, err := p.projectProperty(binding.nodeId, graphSlotKey{kind: graphSlotValue, variable: variable, property: property})
+		return true, nil
+	}
+	// A public ENUM or SET projection can already contain its display
+	// string. A correlated reference needs the declaration and raw value
+	// so the SQL binder can choose between numeric and string use.
+	if pos == NotFound || isEnumOrSetPlanType(&declared) && !isEnumOrSetPlanType(binding.types[pos]) {
+		key := graphSlotKey{kind: graphSlotValue, variable: variable, property: property}
+		if pos != NotFound {
+			key.kind = graphRawProperty
+		}
+		pos, err := p.projectProperty(binding.nodeId, key)
 		if err != nil {
 			return true, err
 		}

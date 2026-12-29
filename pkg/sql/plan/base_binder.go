@@ -2996,6 +2996,15 @@ func (b *baseBinder) numericColumnTypeInContext(
 	if binding == nil {
 		return Type{}, false, ambiguous
 	}
+	// Numeric inference precedes the actual column bind. A graph
+	// property has a declared type even before it has a projection.
+	// This probe must not allocate a slot or move a start predicate.
+	if ctx.graphVariables != nil {
+		if e := ctx.graphVariable(table); e != nil && e.binding == binding {
+			typ, found, _ = e.variable.domain.propertyType(b.GetContext(), strings.ToLower(col))
+			return typ, found, false
+		}
+	}
 	typ, found = bindingColumnType(binding, col)
 	return typ, found, false
 }
