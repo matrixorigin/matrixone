@@ -317,3 +317,56 @@ func TestDeleterWorkerNumValidation(t *testing.T) {
 	SetDeleteWorkerNum(8)
 	assert.Equal(t, 8, deleteWorkerNum)
 }
+
+// partialDeleteFS models a failed request that already removed its first object.
+type partialDeleteFS struct {
+	fileservice.FileService
+	files map[string]bool
+	fail  string
+}
+
+func (fs *partialDeleteFS) Delete(_ context.Context, paths ...string) error {
+	for _, name := range paths {
+		if name == fs.fail {
+			return context.DeadlineExceeded
+		}
+		delete(fs.files, name)
+	}
+	return nil
+}
+
+func TestDataDeletionUsesOnlyCurrentCandidates(t *testing.T) {
+	ctx := t.Context()
+	fs := &partialDeleteFS{files: map[string]bool{
+		"a": true, "b": true, "next": true, "meta": true,
+	}, fail: "b"}
+	d := NewDeleter(fs)
+	d.deleteBatchSize = 2
+	d.workerNum = 1
+	require.ErrorIs(t, d.DeleteDataFiles(ctx, "first", []string{"a", "b"}), context.DeadlineExceeded)
+	require.False(t, fs.files["a"])
+
+	// The same path can be recreated by sync between passes.
+	mgr := NewSyncProtectionManager()
+	require.NoError(t, mgr.RegisterSyncProtection("job", buildTestBF(t, []string{"a"}), time.Now().Add(time.Minute).UnixNano(), "sync"))
+	fs.files["a"] = true
+	fs.fail = "meta"
+	require.ErrorIs(t, d.DeleteMany(ctx, "metadata", []string{"meta"}), context.DeadlineExceeded)
+	require.True(t, fs.files["a"])
+
+	fs.fail = ""
+	next := mgr.FilterProtectedFiles([]string{"a"})
+	require.Empty(t, next)
+	require.NoError(t, d.DeleteDataFiles(ctx, "empty", next))
+	require.NoError(t, d.DeleteDataFiles(ctx, "next", []string{"next"}))
+	require.False(t, fs.files["next"])
+	require.True(t, fs.files["meta"])
+	require.NoError(t, d.DeleteMany(ctx, "retry metadata", nil))
+	require.False(t, fs.files["meta"])
+	require.True(t, fs.files["a"])
+	require.True(t, fs.files["b"])
+
+	// A fresh decision can still delete an earlier failed candidate.
+	require.NoError(t, d.DeleteDataFiles(ctx, "reselected", []string{"b"}))
+	require.False(t, fs.files["b"])
+}
