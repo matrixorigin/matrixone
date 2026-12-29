@@ -33,10 +33,10 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.4 | Unload by cache replacement | | |
 | 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | merged |
 | 4.4.2 | Unload tables with a budget; the merge scheduler follows | #36660 | in review |
-| 4.4.3 | Unload databases | | in review |
+| 4.4.3 | Unload databases | #36929 | in review |
 | 4.5 | Restart without loading tables | #36692 | in review |
-| 4.6 | Disk GC keeps no entry for each live table, and does not write them | | in review |
-| 4.7 | The storage usage cache keeps no entry for each live table | | in review |
+| 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | in review |
+| 4.7 | The storage usage cache keeps no entry for each live table | #36929 | in review |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Reduced-scale run after each phase | | planned |
