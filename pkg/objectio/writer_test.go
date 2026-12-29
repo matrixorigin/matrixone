@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path"
 	"path/filepath"
 	"testing"
 	"time"
@@ -137,67 +136,80 @@ func TestBoolZoneMapPersistence(t *testing.T) {
 	}
 }
 
-func TestNewObjectWriter(t *testing.T) {
-	ctx := context.Background()
-
-	dir := InitTestEnv(ModuleName, t.Name())
-	dir = path.Join(dir, "/local")
-	id := 1
-	name := fmt.Sprintf("%d.blk", id)
+func writerTestPool(t testing.TB) *mpool.MPool {
+	t.Helper()
 	mp := mpool.MustNewZero()
-	bat := newBatch(mp)
-	defer bat.Clean(mp)
-	bat2 := newBatch2(mp)
-	defer bat.Clean(mp)
-	c := fileservice.Config{
-		Name:    defines.LocalFileServiceName,
-		Backend: "DISK",
-		DataDir: dir,
-		Cache:   fileservice.DisabledCacheConfig,
-	}
-	service, err := fileservice.NewFileService(ctx, c, nil)
-	assert.Nil(t, err)
-	defer service.Close(ctx)
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		assert.Zero(t, mp.CurrNB())
+		assert.Zero(t, mp.OnHeapCurrNB())
+	})
+	return mp
+}
 
-	objectWriter, err := NewObjectWriterSpecial(WriterNormal, name, service)
-	assert.Nil(t, err)
-	objectWriter.SetAppendable()
-	//objectWriter.pkColIdx = 3
-	fd, err := objectWriter.Write(bat)
-	assert.Nil(t, err)
+func writerTestService(t testing.TB, cache fileservice.CacheConfig) fileservice.FileService {
+	t.Helper()
+	ctx := context.Background()
+	service, err := fileservice.NewFileService(ctx, fileservice.Config{
+		Name: defines.LocalFileServiceName, Backend: "DISK", DataDir: t.TempDir(), Cache: cache,
+	}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { service.Close(ctx) })
+	return service
+}
+
+func writeBlockWithZoneMaps(t testing.TB, writer *ObjectWriter, bat *batch.Batch) {
+	t.Helper()
+	block, err := writer.Write(bat)
+	require.NoError(t, err)
 	for i := range bat.Vecs {
 		zbuf := make([]byte, 64)
 		zbuf[31] = 1
 		zbuf[63] = 10
-		fd.ColumnMeta(uint16(i)).SetZoneMap(zbuf)
+		block.ColumnMeta(uint16(i)).SetZoneMap(zbuf)
 	}
+}
+
+func TestNewObjectWriter(t *testing.T) {
+	ctx := context.Background()
+
+	const name = "1.blk"
+	mp := writerTestPool(t)
+	bat := newWriterBatch(t, mp, 8)
+	defer bat.Clean(mp)
+	bat2 := newWriterBatch(t, mp, 6)
+	defer bat2.Clean(mp)
+	service := writerTestService(t, fileservice.DisabledCacheConfig)
+
+	objectWriter, err := NewObjectWriterSpecial(WriterNormal, name, service)
+	require.NoError(t, err)
+	objectWriter.SetAppendable()
+	writeBlockWithZoneMaps(t, objectWriter, bat)
 	_, err = objectWriter.Write(bat)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	_, err = objectWriter.WriteWithoutSeqnum(bat2)
-	assert.Nil(t, err)
-	ts := time.Now()
-	option := WriteOptions{
-		Type: WriteTS,
-		Val:  ts,
-	}
-	blocks, err := objectWriter.WriteEnd(context.Background(), option)
-	assert.Nil(t, err)
-	assert.Equal(t, 3, len(blocks))
+	require.NoError(t, err)
+	blocks, err := objectWriter.WriteEnd(ctx, WriteOptions{Type: WriteTS, Val: time.Now()})
+	require.NoError(t, err)
+	require.Len(t, blocks, 3)
 	assert.Nil(t, objectWriter.buffer)
 	require.Equal(t, objectWriter.objStats.Size(), blocks[0].GetExtent().End()+FooterSize)
 
-	objectReader, _ := NewObjectReaderWithStr(name, service)
+	objectReader, err := NewObjectReaderWithStr(name, service)
+	require.NoError(t, err)
 	extents := make([]Extent, 3)
 	for i, blk := range blocks {
 		extents[i] = NewExtent(1, blk.GetExtent().Offset(), blk.GetExtent().Length(), blk.GetExtent().OriginSize())
 	}
 	pool, err := mpool.NewMPool("objectio_test", 0, mpool.NoFixed)
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(pool)
 	nb0 := pool.CurrNB()
 	objectReader.CacheMetaExtent(&extents[0])
-	metaHeader, err := objectReader.ReadMeta(context.Background(), pool)
-	assert.Nil(t, err)
-	meta, _ := metaHeader.DataMeta()
+	metaHeader, err := objectReader.ReadMeta(ctx, pool)
+	require.NoError(t, err)
+	meta, ok := metaHeader.DataMeta()
+	require.True(t, ok)
 	oSize := uint32(0)
 	for i := uint32(0); i < 3; i++ {
 		blockMeta := meta.GetBlockMeta(i)
@@ -213,86 +225,47 @@ func TestNewObjectWriter(t *testing.T) {
 	assert.Equal(t, uint32(3), meta.BlockCount())
 	assert.True(t, meta.BlockHeader().Appendable())
 	assert.Equal(t, uint16(math.MaxUint16), meta.BlockHeader().SortKey())
-	idxs := make([]uint16, 3)
-	idxs[0] = 0
-	idxs[1] = 2
-	idxs[2] = 3
-	typs := []types.Type{types.T_int8.ToType(), types.T_int32.ToType(), types.T_int64.ToType()}
-	vec1, err := objectReader.ReadOneBlock(context.Background(), idxs, typs, 0, pool)
-	assert.Nil(t, err)
-	defer vec1.Release()
-	for i := range vec1.Entries {
-		require.False(t, isValidatedVectorCacheData(vec1.Entries[i].CachedData),
-			"fixed vectors keep their O(1) checked zero-copy decode")
+	checkFirstBlock := func(reader *ObjectReader) {
+		t.Helper()
+		idxs := []uint16{0, 2, 3}
+		typs := []types.Type{types.T_int8.ToType(), types.T_int32.ToType(), types.T_int64.ToType()}
+		data, err := reader.ReadOneBlock(ctx, idxs, typs, 0, pool)
+		require.NoError(t, err)
+		defer data.Release()
+		require.Len(t, data.Entries, len(idxs))
+		var cols [3]*vector.Vector
+		for i, entry := range data.Entries {
+			require.False(t, isValidatedVectorCacheData(entry.CachedData),
+				"fixed vectors keep their O(1) checked zero-copy decode")
+			obj, err := DecodeCached(entry.CachedData)
+			require.NoError(t, err)
+			cols[i] = obj.(*vector.Vector)
+		}
+		require.Equal(t, int8(3), vector.MustFixedColWithTypeCheck[int8](cols[0])[3])
+		require.Equal(t, int32(3), vector.MustFixedColWithTypeCheck[int32](cols[1])[3])
+		require.Equal(t, int64(3), vector.GetFixedAtWithTypeCheck[int64](cols[2], 3))
+		buf := blocks[0].MustGetColumn(idxs[0]).ZoneMap()
+		require.Equal(t, uint8(0x1), buf[31])
+		require.Equal(t, uint8(0xa), buf[63])
+		require.Equal(t, nb0, pool.CurrNB())
 	}
-
-	obj, err := DecodeCached(vec1.Entries[0].CachedData)
-	assert.Nil(t, err)
-	vector1 := obj.(*vector.Vector)
-	assert.Equal(t, int8(3), vector.MustFixedColWithTypeCheck[int8](vector1)[3])
-
-	obj, err = DecodeCached(vec1.Entries[1].CachedData)
-	assert.Nil(t, err)
-	vector2 := obj.(*vector.Vector)
-	assert.Equal(t, int32(3), vector.MustFixedColWithTypeCheck[int32](vector2)[3])
-
-	obj, err = DecodeCached(vec1.Entries[2].CachedData)
-	assert.Nil(t, err)
-	vector3 := obj.(*vector.Vector)
-	assert.Equal(t, int64(3), vector.GetFixedAtWithTypeCheck[int64](vector3, 3))
-
-	blk := blocks[0].MustGetColumn(idxs[0])
-	buf := blk.ZoneMap()
-	assert.Equal(t, uint8(0x1), buf[31])
-	assert.Equal(t, uint8(0xa), buf[63])
-	assert.True(t, nb0 == pool.CurrNB())
+	checkFirstBlock(objectReader)
 
 	dirs, err := fileservice.SortedList(service.List(ctx, ""))
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, 1, len(dirs))
 	objectReader, err = NewObjectReaderWithStr(name, service)
-	assert.Nil(t, err)
-	metaHeader, err = objectReader.ReadAllMeta(context.Background(), pool)
-	assert.Nil(t, err)
-	meta, _ = metaHeader.DataMeta()
+	require.NoError(t, err)
+	metaHeader, err = objectReader.ReadAllMeta(ctx, pool)
+	require.NoError(t, err)
+	meta, ok = metaHeader.DataMeta()
+	require.True(t, ok)
 	assert.Equal(t, uint32(3), meta.BlockCount())
-	assert.Nil(t, err)
-	assert.Equal(t, uint32(3), meta.BlockCount())
-	idxs = make([]uint16, 3)
-	idxs[0] = 0
-	idxs[1] = 2
-	idxs[2] = 3
-	vec2, err := objectReader.ReadOneBlock(context.Background(), idxs, typs, 0, pool)
-	assert.Nil(t, err)
-	defer vec2.Release()
-	for i := range vec2.Entries {
-		require.False(t, isValidatedVectorCacheData(vec2.Entries[i].CachedData),
-			"fixed vectors keep their O(1) checked zero-copy decode")
-	}
-
-	obj, err = DecodeCached(vec2.Entries[0].CachedData)
-	assert.Nil(t, err)
-	vector1 = obj.(*vector.Vector)
-	assert.Equal(t, int8(3), vector.MustFixedColWithTypeCheck[int8](vector1)[3])
-
-	obj, err = DecodeCached(vec2.Entries[1].CachedData)
-	assert.Nil(t, err)
-	vector2 = obj.(*vector.Vector)
-	assert.Equal(t, int32(3), vector.MustFixedColWithTypeCheck[int32](vector2)[3])
-
-	obj, err = DecodeCached(vec2.Entries[2].CachedData)
-	assert.Nil(t, err)
-	vector3 = obj.(*vector.Vector)
-	assert.Equal(t, int64(3), vector.GetFixedAtWithTypeCheck[int64](vector3, 3))
-	blk = blocks[0].MustGetColumn(idxs[0])
-	buf = blk.ZoneMap()
-	assert.Equal(t, uint8(0x1), buf[31])
-	assert.Equal(t, uint8(0xa), buf[63])
-	assert.True(t, nb0 == pool.CurrNB())
-	buf1, err := objectReader.ReadExtent(context.Background(), meta.BlockHeader().ZoneMapArea())
-	assert.Nil(t, err)
+	checkFirstBlock(objectReader)
+	buf1, err := objectReader.ReadExtent(ctx, meta.BlockHeader().ZoneMapArea())
+	require.NoError(t, err)
 	zma := ZoneMapArea(buf1)
-	buf = zma.GetZoneMap(0, 0)
+	buf := zma.GetZoneMap(0, 0)
 	assert.Equal(t, uint8(0x1), buf[31])
 	assert.Equal(t, uint8(0xa), buf[63])
 }
@@ -322,48 +295,27 @@ func TestObjectWriterPropagatesMarshalError(t *testing.T) {
 }
 
 func getObjectMeta(ctx context.Context, t *testing.B) ObjectDataMeta {
-	dir := InitTestEnv(ModuleName, t.Name())
-	dir = path.Join(dir, "/local")
-	id := 1
-	name := fmt.Sprintf("%d.blk", id)
-	mp := mpool.MustNewZero()
-	bat := newBatch(mp)
+	const name = "1.blk"
+	mp := writerTestPool(t)
+	bat := newWriterBatch(t, mp, 8)
 	defer bat.Clean(mp)
-	c := fileservice.Config{
-		Name:    defines.LocalFileServiceName,
-		Backend: "DISK",
-		DataDir: dir,
-	}
-	service, err := fileservice.NewFileService(ctx, c, nil)
-	assert.Nil(t, err)
+	service := writerTestService(t, fileservice.CacheConfig{})
 
 	objectWriter, err := NewObjectWriterSpecial(WriterNormal, name, service)
-	assert.Nil(t, err)
-	for y := 0; y < 1; y++ {
-		fd, err := objectWriter.Write(bat)
-		assert.Nil(t, err)
-		for i := range bat.Vecs {
-			zbuf := make([]byte, 64)
-			zbuf[31] = 1
-			zbuf[63] = 10
-			fd.ColumnMeta(uint16(i)).SetZoneMap(zbuf)
-		}
-	}
-	ts := time.Now()
-	option := WriteOptions{
-		Type: WriteTS,
-		Val:  ts,
-	}
-	blocks, err := objectWriter.WriteEnd(context.Background(), option)
-	assert.Nil(t, err)
-	assert.Equal(t, 1, len(blocks))
+	require.NoError(t, err)
+	writeBlockWithZoneMaps(t, objectWriter, bat)
+	blocks, err := objectWriter.WriteEnd(ctx, WriteOptions{Type: WriteTS, Val: time.Now()})
+	require.NoError(t, err)
+	require.Len(t, blocks, 1)
 	assert.Nil(t, objectWriter.buffer)
-	objectReader, _ := NewObjectReaderWithStr(name, service)
+	objectReader, err := NewObjectReaderWithStr(name, service)
+	require.NoError(t, err)
 	ext := blocks[0].BlockHeader().MetaLocation()
 	objectReader.CacheMetaExtent(&ext)
-	metaHeader, err := objectReader.ReadMeta(context.Background(), nil)
-	assert.Nil(t, err)
-	meta, _ := metaHeader.DataMeta()
+	metaHeader, err := objectReader.ReadMeta(ctx, nil)
+	require.NoError(t, err)
+	meta, ok := metaHeader.DataMeta()
+	require.True(t, ok)
 	return meta
 }
 
@@ -371,108 +323,105 @@ func BenchmarkMetadata(b *testing.B) {
 	ctx := context.Background()
 	meta := getObjectMeta(ctx, b)
 	b.Run("GetBlockMeta", func(b *testing.B) {
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			meta.GetBlockMeta(0)
 		}
 	})
-	b.Log(meta.GetBlockMeta(0).GetID())
 	b.Run("GetColumnMeta", func(b *testing.B) {
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
+			meta.GetColumnMeta(0, 0)
+		}
+	})
+	b.Run("Length", func(b *testing.B) {
+		for b.Loop() {
 			meta.Length()
 		}
 	})
 	b.Run("BlockCount", func(b *testing.B) {
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			meta.BlockCount()
 		}
 	})
-	b.Log(meta.BlockCount())
 }
 
 func TestNewObjectReader(t *testing.T) {
 	ctx := context.Background()
 
-	dir := InitTestEnv(ModuleName, t.Name())
-	dir = path.Join(dir, "/local")
-	id := 1
-	name := fmt.Sprintf("%d.blk", id)
-	mp := mpool.MustNewZero()
-	bat := newBatch(mp)
+	const name = "1.blk"
+	mp := writerTestPool(t)
+	bat := newWriterBatch(t, mp, 8)
 	defer bat.Clean(mp)
-	c := fileservice.Config{
-		Name:    defines.LocalFileServiceName,
-		Backend: "DISK",
-		DataDir: dir,
-	}
-	service, err := fileservice.NewFileService(ctx, c, nil)
-	assert.Nil(t, err)
-	defer service.Close(ctx)
+	service := writerTestService(t, fileservice.CacheConfig{})
 
 	objectWriter, err := NewObjectWriterSpecial(WriterNormal, name, service)
-	assert.Nil(t, err)
-	fd, err := objectWriter.Write(bat)
-	assert.Nil(t, err)
-	for i := range bat.Vecs {
-		zbuf := make([]byte, 64)
-		zbuf[31] = 1
-		zbuf[63] = 10
-		fd.ColumnMeta(uint16(i)).SetZoneMap(zbuf)
-	}
+	require.NoError(t, err)
+	writeBlockWithZoneMaps(t, objectWriter, bat)
 	_, err = objectWriter.Write(bat)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	_, _, err = objectWriter.WriteSubBlock(bat, 2)
-	assert.Nil(t, err)
+	require.NoError(t, err)
 	_, _, err = objectWriter.WriteSubBlock(bat, 26)
-	assert.Nil(t, err)
-	ts := time.Now()
-	option := WriteOptions{
-		Type: WriteTS,
-		Val:  ts,
-	}
-	blocks, err := objectWriter.WriteEnd(context.Background(), option)
-	assert.Nil(t, err)
-	assert.Equal(t, 4, len(blocks))
+	require.NoError(t, err)
+	blocks, err := objectWriter.WriteEnd(ctx, WriteOptions{Type: WriteTS, Val: time.Now()})
+	require.NoError(t, err)
+	require.Len(t, blocks, 4)
 	assert.Nil(t, objectWriter.buffer)
-	objectReader, _ := NewObjectReaderWithStr(name, service)
+	objectReader, err := NewObjectReaderWithStr(name, service)
+	require.NoError(t, err)
 	ext := blocks[0].BlockHeader().MetaLocation()
 	objectReader.CacheMetaExtent(&ext)
-	metaHeader, err := objectReader.ReadMeta(context.Background(), nil)
-	assert.Nil(t, err)
-	meta, _ := metaHeader.DataMeta()
+	metaHeader, err := objectReader.ReadMeta(ctx, nil)
+	require.NoError(t, err)
+	meta, ok := metaHeader.DataMeta()
+	require.True(t, ok)
 	assert.Equal(t, uint32(2), meta.BlockCount())
-	meta, _ = metaHeader.SubMeta(0)
+	meta, ok = metaHeader.SubMeta(0)
+	require.True(t, ok)
 	assert.Equal(t, uint32(1), meta.BlockCount())
-	meta, _ = metaHeader.SubMeta(24)
+	meta, ok = metaHeader.SubMeta(24)
+	require.True(t, ok)
 	assert.Equal(t, uint32(1), meta.BlockCount())
 }
 
-func newBatch(mp *mpool.MPool) *batch.Batch {
-	types := []types.Type{
-		types.T_int8.ToType(),
-		types.T_int16.ToType(),
-		types.T_int32.ToType(),
-		types.T_int64.ToType(),
-		types.T_uint16.ToType(),
-		types.T_uint32.ToType(),
-		types.T_uint8.ToType(),
-		types.T_uint64.ToType(),
+func newWriterBatch(t testing.TB, mp *mpool.MPool, columns int) (result *batch.Batch) {
+	t.Helper()
+	const rows = 80_000
+	schema := []struct {
+		oid  types.T
+		fill func(*vector.Vector)
+	}{
+		{types.T_int8, fillWriterColumn[int8]},
+		{types.T_int16, fillWriterColumn[int16]},
+		{types.T_int32, fillWriterColumn[int32]},
+		{types.T_int64, fillWriterColumn[int64]},
+		{types.T_uint16, fillWriterColumn[uint16]},
+		{types.T_uint32, fillWriterColumn[uint32]},
+		{types.T_uint8, fillWriterColumn[uint8]},
+		{types.T_uint64, fillWriterColumn[uint64]},
 	}
-	return NewBatch(types, false, int(40000*2), mp)
+	b := batch.NewWithSize(columns)
+	defer func() {
+		if result == nil {
+			b.Clean(mp)
+		}
+	}()
+	for i, column := range schema[:columns] {
+		v := vector.NewVec(column.oid.ToType())
+		b.Vecs[i] = v
+		require.NoError(t, v.PreExtend(rows, mp))
+		v.SetLength(rows)
+		v.GetNulls().InitWithSize(rows)
+		column.fill(v)
+	}
+	b.SetRowCount(rows)
+	return b
 }
 
-func newBatch2(mp *mpool.MPool) *batch.Batch {
-	types := []types.Type{
-		types.T_int8.ToType(),
-		types.T_int16.ToType(),
-		types.T_int32.ToType(),
-		types.T_int64.ToType(),
-		types.T_uint16.ToType(),
-		types.T_uint32.ToType(),
+func fillWriterColumn[T types.Ints | types.UInts](v *vector.Vector) {
+	values := vector.MustFixedColWithTypeCheck[T](v)
+	for i := range values {
+		values[i] = T(i)
 	}
-	return NewBatch(types, false, int(40000*2), mp)
 }
 
 func TestWriteArena(t *testing.T) {
