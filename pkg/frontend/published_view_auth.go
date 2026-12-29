@@ -557,7 +557,7 @@ func (a *publishedViewAuth) authorizeSourceEdge(ctx context.Context, edge *publi
 	ctx = defines.AttachAccountId(ctx, object.account)
 	if parent != nil {
 		edge.role = parent.role
-		ok, err := checkPublishedViewSourceSelect(ctx, a.bh, a.sourceRoles[parent.role], object)
+		ok, err := a.checkSourceSelect(ctx, parent.role, object)
 		if err != nil {
 			return err
 		}
@@ -714,15 +714,22 @@ func (a *publishedViewAuth) checkSourceRole(ctx context.Context, owner int64) er
 	return nil
 }
 
-func checkPublishedViewSourceSelect(ctx context.Context, bh BackgroundExec, roles []int64, object publishedViewObject) (bool, error) {
+func (a *publishedViewAuth) checkSourceSelect(ctx context.Context, parentRole int64, object publishedViewObject) (bool, error) {
 	typ := objectTypeTable
 	if object.kind == catalog.SystemViewRel {
 		typ = objectTypeView
 	}
-	for _, role := range roles {
+	for _, role := range a.sourceRoles[parentRole] {
+		// Implicit VIEW access belongs only to the active publisher role.
+		if typ == objectTypeView && role == parentRole && isViewAdmin(object.account, role) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
 		// Same coverage as getSqlForPrivilege, but against the already matched
 		// catalog IDs. Never look up another table by name to resolve a grant.
-		rows, err := publishedViewQuery(ctx, bh, fmt.Sprintf(`select privilege_id from mo_catalog.mo_role_privs where obj_type = '%s' and role_id = %d and privilege_id in (%d,%d,%d) and ((obj_id = %d and privilege_level in ('%s','%s')) or (obj_id = %d and privilege_level in ('%s','%s')) or (obj_id = 0 and privilege_level = '%s'))`,
+		rows, err := publishedViewQuery(ctx, a.bh, fmt.Sprintf(`select privilege_id from mo_catalog.mo_role_privs where obj_type = '%s' and role_id = %d and privilege_id in (%d,%d,%d) and ((obj_id = %d and privilege_level in ('%s','%s')) or (obj_id = %d and privilege_level in ('%s','%s')) or (obj_id = 0 and privilege_level = '%s'))`,
 			typ, role, PrivilegeTypeSelect, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership,
 			object.logicalID, privilegeLevelDatabaseTable, privilegeLevelTable, object.dbID, privilegeLevelDatabaseStar, privilegeLevelStar, privilegeLevelStarStar))
 		if err != nil {

@@ -1199,3 +1199,158 @@ func TestPublishedViewSourceAuthorization(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishedViewAdminSourceAuthorization(t *testing.T) {
+	catalogErr := errors.New("source grant query failed")
+	for _, tc := range []struct {
+		name                       string
+		account                    uint32
+		role                       int64
+		roles                      []int64
+		table, grant, named, allow bool
+		wantErr                    error
+	}{
+		{name: "sys moadmin reads a private view", account: sysAccountID, role: moAdminRoleID, roles: []int64{moAdminRoleID}, allow: true},
+		{name: "tenant accountadmin reads a private view", account: pvPublisher, role: accountAdminRoleID, roles: []int64{accountAdminRoleID}, allow: true},
+		{name: "accountadmin role number in sys", account: sysAccountID, role: accountAdminRoleID, roles: []int64{accountAdminRoleID}},
+		{name: "moadmin role number in tenant", account: pvPublisher, role: moAdminRoleID, roles: []int64{moAdminRoleID}},
+		{name: "ordinary parent of an admin-owned view", account: pvPublisher, role: 8, roles: []int64{8}},
+		{name: "ordinary parent inherits an admin role number", account: pvPublisher, role: 8, roles: []int64{8, accountAdminRoleID}},
+		{name: "moadmin has no checked closure", account: sysAccountID, role: moAdminRoleID},
+		{name: "moadmin absent from checked closure", account: sysAccountID, role: moAdminRoleID, roles: []int64{8}},
+		{name: "moadmin still requires a grant for a table", account: sysAccountID, role: moAdminRoleID, roles: []int64{moAdminRoleID}, table: true},
+		{name: "moadmin reads a table with a grant", account: sysAccountID, role: moAdminRoleID, roles: []int64{moAdminRoleID}, table: true, grant: true, allow: true},
+		{name: "moadmin keeps subscriber checks for named views", account: sysAccountID, role: moAdminRoleID, roles: []int64{moAdminRoleID}, named: true},
+		{name: "moadmin propagates table grant query errors", account: sysAccountID, role: moAdminRoleID, roles: []int64{moAdminRoleID}, table: true, wantErr: catalogErr},
+		{name: "moadmin propagates cancellation for a view", account: sysAccountID, role: moAdminRoleID, roles: []int64{moAdminRoleID}, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), pvSubscriber)
+			if tc.wantErr == context.Canceled {
+				canceledCtx, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceledCtx
+			}
+			object := publishedViewObject{account: tc.account, name: "n", kind: catalog.SystemViewRel, definition: pvInvoker, dbID: 45, logicalID: 172}
+			if tc.table {
+				object.kind, object.name, object.definition, object.logicalID = catalog.SystemOrdinaryRel, "t", "", 173
+			}
+			bh := &pvAuthExec{query: func(account uint32, sql string) (*MysqlResultSet, error) {
+				require.Equal(t, tc.account, account)
+				require.Contains(t, sql, "mo_catalog.mo_role_privs")
+				if tc.table {
+					require.Contains(t, sql, "obj_type = 'table'")
+					require.Contains(t, sql, "obj_id = 173")
+				} else {
+					require.Contains(t, sql, "obj_type = 'view'")
+					require.Contains(t, sql, "obj_id = 172")
+				}
+				if tc.grant {
+					require.Contains(t, sql, fmt.Sprintf("role_id = %d ", tc.role))
+					return pvRow(int64(1)), nil
+				}
+				return nil, tc.wantErr
+			}}
+			auth := &publishedViewAuth{
+				bh:          bh,
+				source:      &publishedViewSource{mapping: publishedViewMapping{publisher: tc.account, subscriber: pvSubscriber}},
+				sourceRoles: make(map[int64][]int64),
+			}
+			if tc.roles != nil {
+				auth.sourceRoles[tc.role] = tc.roles
+			}
+			if tc.named {
+				auth.namedTables = map[string]struct{}{object.name: {}}
+			}
+			owner := int64(accountAdminRoleID)
+			if tc.account == sysAccountID {
+				owner = moAdminRoleID
+			}
+			parent := &publishedViewAuthEdge{auth: auth, object: publishedViewObject{account: tc.account, kind: catalog.SystemViewRel}, role: tc.role, owner: owner}
+			edge := &publishedViewAuthEdge{auth: auth, parent: parent, object: object, owner: owner}
+			err := auth.authorizeSourceEdge(ctx, edge)
+			switch {
+			case tc.wantErr != nil:
+				require.ErrorIs(t, err, tc.wantErr)
+			case tc.allow:
+				require.NoError(t, err)
+				require.Equal(t, tc.role, edge.role, "an invoker or table edge uses the parent role")
+			default:
+				require.ErrorContains(t, err, "do not have privilege: published view source authorization failed")
+			}
+			if tc.wantErr == context.Canceled {
+				require.Empty(t, bh.calls)
+			}
+		})
+	}
+}
+
+func TestPublishedViewAdminSourceDefinerRoleSwitch(t *testing.T) {
+	const owner = int64(9)
+	for _, tc := range []struct {
+		name         string
+		ownerExists  bool
+		ownerCanRead bool
+	}{
+		{name: "checked owner can read its table", ownerExists: true, ownerCanRead: true},
+		{name: "checked owner lacks table privilege", ownerExists: true},
+		{name: "missing owner is rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), pvSubscriber)
+			bh := &pvAuthExec{query: func(account uint32, sql string) (*MysqlResultSet, error) {
+				require.Equal(t, uint32(sysAccountID), account)
+				switch {
+				case sql == getSqlForInheritedRoleIDsForRuleCache(owner), sql == getSqlForRoleRulesOfRoleIDs([]int64{owner}):
+					return nil, nil
+				case sql == "select role_id from mo_catalog.mo_role where role_id = 9;":
+					if tc.ownerExists {
+						return pvRow(owner), nil
+					}
+				case strings.Contains(sql, "obj_type = 'table'"):
+					require.Contains(t, sql, "obj_id = 173")
+					switch {
+					case strings.Contains(sql, "role_id = 0 "):
+						return pvRow(int64(1)), nil // The parent admin can read this table.
+					case strings.Contains(sql, "role_id = 9 "):
+						if tc.ownerCanRead {
+							return pvRow(int64(1)), nil
+						}
+					default:
+						t.Fatalf("unexpected table grant query: %s", sql)
+					}
+				case strings.Contains(sql, "obj_type = 'view'"):
+					// No explicit VIEW grant for moadmin.
+				default:
+					t.Fatalf("unexpected catalog query: %s", sql)
+				}
+				return nil, nil
+			}}
+			auth := &publishedViewAuth{
+				bh:          bh,
+				source:      &publishedViewSource{mapping: publishedViewMapping{publisher: sysAccountID, subscriber: pvSubscriber}},
+				sourceRoles: map[int64][]int64{moAdminRoleID: {moAdminRoleID}},
+			}
+			root := &publishedViewAuthEdge{auth: auth, object: publishedViewObject{account: sysAccountID, kind: catalog.SystemViewRel}, role: moAdminRoleID}
+			view := publishedViewObject{account: sysAccountID, kind: catalog.SystemViewRel, name: "n", definition: pvDefiner, dbID: 45, logicalID: 172}
+			viewEdge := &publishedViewAuthEdge{auth: auth, parent: root, object: view, owner: owner}
+			err := auth.authorizeSourceEdge(ctx, viewEdge)
+			if !tc.ownerExists {
+				require.ErrorContains(t, err, "do not have privilege: published view source authorization failed")
+				require.Contains(t, bh.calls, "select role_id from mo_catalog.mo_role where role_id = 9;")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, owner, viewEdge.role)
+
+			table := publishedViewObject{account: sysAccountID, kind: catalog.SystemOrdinaryRel, name: "t", dbID: 45, logicalID: 173}
+			tableEdge := &publishedViewAuthEdge{auth: auth, parent: viewEdge, object: table}
+			err = auth.authorizeSourceEdge(ctx, tableEdge)
+			if tc.ownerCanRead {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "do not have privilege: published view source authorization failed")
+			}
+		})
+	}
+}

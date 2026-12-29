@@ -357,6 +357,29 @@ drop database pv_query_alias;
 drop database pv_query_alias;
 -- @session
 drop publication pv_export;
+
+-- The publisher admin can expand private DEFINER views without explicit VIEW grants.
+create table pv_query_source.fact_rows(id int primary key, bucket int not null, dim_id int not null, amount bigint not null);
+insert into pv_query_source.fact_rows values (1,1,1,11),(2,200,2,22),(3,1,3,33);
+set @pv_saved_view_security_type = @@session.view_security_type;
+set view_security_type = 'DEFINER';
+create view pv_query_source.v_layer_1 as
+select f.id, f.amount from pv_query_source.fact_rows f
+join pv_query_source.mixed_rows d on f.dim_id = d.id where f.bucket < 100;
+create view pv_query_source.v_layer_2 as select id, amount from pv_query_source.v_layer_1;
+create view pv_query_source.v_public as select id, amount from pv_query_source.v_layer_2;
+set view_security_type = @pv_saved_view_security_type;
+select count(*), sum(amount) from pv_query_source.v_public;
+create publication pv_export database pv_query_source table v_public account pv_subscriber;
+-- @session:id=3&user=pv_subscriber:root&password=111
+create database pv_query_alias from sys publication pv_export;
+select count(*), sum(amount) from pv_query_alias.v_public;
+select id from pv_query_alias.v_layer_2;
+select id from pv_query_alias.fact_rows;
+select id from pv_query_alias.mixed_rows;
+drop database pv_query_alias;
+-- @session
+drop publication pv_export;
 drop database pv_query_source;
 
 -- Branch databases keep the existing explicit-dependency path.
