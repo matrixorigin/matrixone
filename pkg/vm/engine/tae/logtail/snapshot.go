@@ -17,6 +17,7 @@ package logtail
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -822,7 +823,7 @@ func (sm *SnapshotMeta) updateTableInfo(
 			})
 		}
 	}
-	dropped, err := loadDroppedTables(ctx, fs, deleteRows, startts.IsEmpty())
+	dropped, err := loadDroppedTables(ctx, fs, deleteRows, endts, startts.IsEmpty())
 	if err != nil {
 		return err
 	}
@@ -1036,7 +1037,7 @@ func (sm *SnapshotMeta) Update(
 	start := time.Now()
 	defer func() {
 		logger := logutil.Info
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrNotFlushed) {
 			logger = logutil.Error
 		}
 		logger(

@@ -2443,9 +2443,18 @@ func (c *checkpointCleaner) tryScanLocked(
 
 	var window *GCWindow
 	var tmpNewFiles []string
-	if window, tmpNewFiles, err = c.scanCheckpointsLocked(
-		ctx, candidates, memoryBuffer,
-	); err != nil {
+	window, tmpNewFiles, err = c.scanCheckpointsLocked(ctx, candidates, memoryBuffer)
+	if errors.Is(err, logtail.ErrNotFlushed) {
+		// Only the last checkpoint can have rows that are not flushed. It is left
+		// to the next run. If it is another one, the second scan fails too.
+		last := len(candidates) - 1
+		logutil.Info("GC-SCAN-LATER", zap.String("checkpoint", candidates[last].String()))
+		if candidates = candidates[:last]; last == 0 {
+			return nil, tryGC
+		}
+		window, tmpNewFiles, err = c.scanCheckpointsLocked(ctx, candidates, memoryBuffer)
+	}
+	if err != nil {
 		logutil.Error(
 			"GC-SCAN-WINDOW-ERROR",
 			zap.Error(err),
