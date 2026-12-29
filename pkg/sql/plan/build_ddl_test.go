@@ -6003,6 +6003,28 @@ func TestInlineVectorIndexDuplicateColumn(t *testing.T) {
 	}
 }
 
+func TestBuildAlterReindexAlgorithm(t *testing.T) {
+	for _, algo := range []string{"hnsw", "ivfflat", "ivfpq", "cagra", "fulltext2"} {
+		t.Run(algo, func(t *testing.T) {
+			mock := newTestOptimizer(t)
+			mock.ctxt.tables["test_idx"].Indexes = []*plan.IndexDef{
+				{IndexName: "MixedCase", IndexAlgo: algo, Parts: []string{"n_name"}},
+			}
+			const stmt = "alter table test_idx alter reindex mixedcase "
+			wrong := "ivfflat"
+			if algo == wrong {
+				wrong = "hnsw"
+			}
+			_, err := runOneStmt(mock, t, stmt+wrong)
+			require.ErrorContains(t, err, "ALTER REINDEX algorithm")
+			p, err := runOneStmt(mock, t, stmt+algo)
+			require.NoError(t, err)
+			action := p.GetDdl().GetAlterTable().GetActions()[0].GetAlterReindex()
+			require.Equal(t, "MixedCase", action.GetIndexName())
+		})
+	}
+}
+
 // An inline vector index without options takes the params, or the refusal, of the
 // plugin's ParamsFromTree with an empty option list, as CREATE INDEX does.
 func TestInlineVectorIndexWithoutOptionsUsesParamsFromTree(t *testing.T) {

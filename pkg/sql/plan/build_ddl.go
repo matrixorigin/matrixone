@@ -8712,15 +8712,22 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef
 			alterTableReIndex.ForceSync = opt.ForceSync
 			alterTableReIndex.Merge = opt.Merge
 
-			resolvedName, found := resolveIndexName(currentTableDef.Indexes, constraintName)
-			if !found {
+			index := resolveIndexDef(currentTableDef.Indexes, constraintName)
+			if index == nil {
 				return nil, moerr.NewInternalErrorf(
 					ctx.GetContext(),
 					"Can't REINDEX '%s'; check that column/key exists",
 					constraintName,
 				)
 			}
-			alterTableReIndex.IndexName = resolvedName
+			// Compile dispatches by the stored algorithm. Check the explicit
+			// keyword here, before valid options can mask an algorithm mismatch.
+			actual, requested := catalog.ToLower(index.IndexAlgo), opt.KeyType.ToString()
+			if requested != actual && (indexplugin.IsVectorIndexAlgo(actual) || catalog.IsFullText2IndexAlgo(actual)) {
+				return nil, moerr.NewInvalidInputf(ctx.GetContext(),
+					"ALTER REINDEX algorithm %q does not match index %q using %s", requested, index.IndexName, actual)
+			}
+			alterTableReIndex.IndexName = index.IndexName
 			alterTable.Actions[i] = &plan.AlterTable_Action{
 				Action: &plan.AlterTable_Action_AlterReindex{
 					AlterReindex: alterTableReIndex,

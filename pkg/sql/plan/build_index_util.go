@@ -45,13 +45,21 @@ func IndexNamesEqual(left, right string) bool {
 // resolveIndexName matches index identifiers while returning the catalog
 // spelling for later execution and metadata updates.
 func resolveIndexName(indexes []*planpb.IndexDef, name string) (string, bool) {
+	index := resolveIndexDef(indexes, name)
+	if index == nil {
+		return "", false
+	}
+	return index.IndexName, true
+}
+
+func resolveIndexDef(indexes []*planpb.IndexDef, name string) *planpb.IndexDef {
 	key := indexNameKey(name)
 	for _, index := range indexes {
 		if index != nil && indexNameKey(index.IndexName) == key {
-			return index.IndexName, true
+			return index
 		}
 	}
-	return "", false
+	return nil
 }
 
 // checkConstraintNames Check whether the name of the constraint(index,unqiue etc) is legal, and handle constraints without a name
