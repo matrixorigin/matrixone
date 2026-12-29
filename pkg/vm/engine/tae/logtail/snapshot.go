@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -730,11 +731,11 @@ func (sm *SnapshotMeta) updateTableInfo(
 			if _, ok := sm.aobjDelTsMap[commitTs]; ok {
 				continue
 			}
-			pk, _, _, err := types.DecodeTuple(objectBat.Vecs[1].GetRawBytesAt(i))
+			pk, err := decodeCatalogKey(objectBat.Vecs[1].GetRawBytesAt(i))
 			if err != nil {
 				return err
 			}
-			deleteRows = append(deleteRows, tombstone{rowid: rowIDs[i], pk: pk.ErrString(nil), ts: commitTs})
+			deleteRows = append(deleteRows, tombstone{rowid: rowIDs[i], pk: pk, ts: commitTs})
 		}
 		if !hasPending && !obj.deleteAt.IsEmpty() && !obj.deleteAt.GT(&endts) {
 			delete(tTombstones, id)
@@ -875,8 +876,35 @@ var catalogRowColumns = [...]uint16{
 	catalog2.MO_TABLES_REL_NAME_IDX, catalog2.MO_TABLES_RELDATABASE_IDX, catalog2.MO_TABLES_CPKEY_IDX,
 }
 
+// Keep the released .acct spelling when it preserves both name boundaries.
+// Otherwise retain the catalog key itself. Its uint32 type tag is distinct
+// from the opening parenthesis of a text key.
+func catalogNameKey(raw []byte, account uint32, db, name []byte) string {
+	if bytes.IndexByte(db, ',') >= 0 || bytes.IndexByte(name, ',') >= 0 {
+		return string(raw)
+	}
+	return "(" + strconv.FormatUint(uint64(account), 10) + "," + string(db) + "," + string(name) + ")"
+}
+
+func decodeCatalogKey(raw []byte) (string, error) {
+	key, _, err := types.UnpackTo(raw, make(types.Tuple, 0, 3), make([]types.T, 0, 3))
+	if err != nil {
+		return "", err
+	}
+	if len(key) != 3 {
+		return "", moerr.NewInternalErrorNoCtxf("expected 3 fields in mo_tables key, got %d", len(key))
+	}
+	account, okAccount := key[0].(uint32)
+	db, okDB := key[1].([]byte)
+	name, okName := key[2].([]byte)
+	if !okAccount || !okDB || !okName {
+		return "", moerr.NewInternalErrorNoCtx("invalid mo_tables key types")
+	}
+	return catalogNameKey(raw, account, db, name), nil
+}
+
 func decodeCatalogRow(cols []*vector.Vector, i int) (*tableInfo, error) {
-	tuple, _, _, err := types.DecodeTuple(cols[5].GetRawBytesAt(i))
+	pk, err := decodeCatalogKey(cols[5].GetRawBytesAt(i))
 	if err != nil {
 		return nil, err
 	}
@@ -884,7 +912,7 @@ func decodeCatalogRow(cols []*vector.Vector, i int) (*tableInfo, error) {
 		tid:       vector.MustFixedColWithTypeCheck[uint64](cols[0])[i],
 		accountID: vector.MustFixedColWithTypeCheck[uint32](cols[1])[i],
 		dbID:      vector.MustFixedColWithTypeCheck[uint64](cols[2])[i],
-		pk:        tuple.ErrString(nil),
+		pk:        pk,
 	}, nil
 }
 

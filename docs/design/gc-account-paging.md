@@ -21,6 +21,10 @@ with continuation blocks still need a paging-aware reader.
 
 ## Recovery state
 
+Treat `mo_tables_pk` in `.acct` as an opaque key. For names containing a
+comma, GC stores the packed `mo_tables` tuple so that database and table
+boundaries survive recovery. Other names retain the existing text encoding.
+
 Paging does not control PITR protection. The snapshot writer keeps the
 released schema version and the original data and optional delta blocks.
 It stores the pending `mo_tables` data and tombstone indexes together in

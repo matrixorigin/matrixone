@@ -251,6 +251,18 @@ func TestScanMetaCompactLayout(t *testing.T) {
 
 }
 
+func TestCatalogKeyRejectsMalformedTuple(t *testing.T) {
+	p := types.NewPacker()
+	defer p.Close()
+	p.EncodeUint32(7)
+	p.EncodeStringType([]byte("db"))
+	_, err := decodeCatalogKey(p.GetBuf())
+	require.Error(t, err)
+	p.EncodeUint64(100)
+	_, err = decodeCatalogKey(p.GetBuf())
+	require.Error(t, err)
+}
+
 func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 	ctx := context.Background()
 	fs := testutil.NewSharedFS()
@@ -314,6 +326,52 @@ func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 			return apply(next, from, to, reader)
 		})
 	}
+
+	t.Run("database and table boundaries survive restart", func(t *testing.T) {
+		// Both names used to print as (7,a,b,c). Only the first is dropped,
+		// and its tombstone commits after the checkpoint.
+		first, err := catalog.GenCreateTableTuple(catalog.Table{
+			AccountId: 7, DatabaseId: 50, TableId: 100, DatabaseName: "a,b", TableName: "c",
+		}, mp, packer)
+		require.NoError(t, err)
+		second, err := catalog.GenCreateTableTuple(catalog.Table{
+			AccountId: 7, DatabaseId: 51, TableId: 101, DatabaseName: "a", TableName: "b,c",
+		}, mp, packer)
+		require.NoError(t, err)
+		defer second.Clean(mp)
+		_, err = first.AppendWithCopy(ctx, mp, second)
+		require.NoError(t, err)
+		drops := makeTombstones(first)
+		r := &catalogCheckpointReader{t: t, data: write(first, false, 10, 20), tombstone: write(drops, true, 40)}
+		m := NewSnapshotMeta()
+		require.NoError(t, applyWindow(m, 1, 30, r))
+		_, err = m.SaveTableInfo("names.acct", fs)
+		require.NoError(t, err)
+		_, err = m.SaveMeta("names.snap", fs)
+		require.NoError(t, err)
+		m, err = LoadScanMeta(ctx, "names.snap", "names.acct", fs)
+		require.NoError(t, err)
+		require.NotNil(t, m)
+
+		bound := ts(30)
+		policy := NewPitrInfo()
+		policy.database[50] = []types.TS{bound}
+		require.NoError(t, m.MergeTableInfo(NewSnapshotInfo(), policy))
+		checkDrop := func(id uint64, want types.TS) {
+			t.Helper()
+			got, ok := m.GetTableDropAt(id)
+			require.True(t, ok, "missing table %d", id)
+			require.Equal(t, want, got, "table %d", id)
+		}
+		checkDrop(100, types.TS{})
+		checkDrop(101, types.TS{})
+		_, bounds := m.AccountToTableSnapshots(NewSnapshotInfo(), policy)
+		require.Equal(t, &bound, bounds[100])
+
+		require.NoError(t, applyWindow(m, 31, 40, &catalogCheckpointReader{t: t}))
+		checkDrop(100, ts(40))
+		checkDrop(101, types.TS{})
+	})
 
 	// Keep active appendable objects after their current rows are consumed.
 	// They can receive more rows before the next object event, which may be retirement.
