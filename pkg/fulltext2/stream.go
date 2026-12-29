@@ -307,7 +307,7 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 		if idx.canceled() {
 			return context.Canceled
 		}
-		for hi, h := range seg.matchPhrase(slots) {
+		for hi, h := range seg.matchPhrase(slots, idx.done) {
 			if hi&0xff == 0 && idx.canceled() {
 				return context.Canceled
 			}
@@ -315,6 +315,9 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 				df++
 			}
 		}
+	}
+	if idx.canceled() {
+		return context.Canceled
 	}
 	if df == 0 {
 		return nil
@@ -327,7 +330,7 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 			return context.Canceled
 		}
 		allow := mkAllow(seg, filter)
-		for hi, h := range seg.matchPhrase(slots) {
+		for hi, h := range seg.matchPhrase(slots, idx.done) {
 			if hi&0xff == 0 && idx.canceled() {
 				return context.Canceled
 			}
@@ -342,6 +345,9 @@ func (idx *Index) streamPhrase(slots []phraseSlot, algo ScoreAlgo, filter *prefi
 				}
 			}
 		}
+	}
+	if idx.canceled() {
+		return context.Canceled
 	}
 	sink.flush()
 	return sink.err
@@ -384,6 +390,9 @@ func (idx *Index) streamDisjunction(terms []clause, algo ScoreAlgo, filter *pref
 		if sink.err != nil {
 			return sink.err
 		}
+	}
+	if idx.canceled() {
+		return context.Canceled
 	}
 	sink.flush()
 	return sink.err

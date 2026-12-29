@@ -82,8 +82,8 @@ func TestPhraseCursorMatchesFallback(t *testing.T) {
 				if len(slots) < 2 {
 					continue // cursor path is multi-slot only
 				}
-				cur := sg.matchPhraseCursor(slots)
-				fb := sg.matchPhraseFallback(slots)
+				cur := sg.matchPhraseCursor(slots, nil)
+				fb := sg.matchPhraseFallback(slots, nil)
 				require.ElementsMatch(t, key(fb), key(cur), "query %q (ord:tf must match the oracle)", q)
 			}
 		})

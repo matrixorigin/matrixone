@@ -66,11 +66,15 @@ func (idx *Index) withDone(done <-chan struct{}) *Index {
 }
 
 func (idx *Index) canceled() bool {
-	if idx == nil || idx.done == nil {
+	return idx != nil && searchCanceled(idx.done)
+}
+
+func searchCanceled(done <-chan struct{}) bool {
+	if done == nil {
 		return false
 	}
 	select {
-	case <-idx.done:
+	case <-done:
 		return true
 	default:
 		return false
@@ -193,7 +197,10 @@ func (idx *Index) liveTermDF(si int, p *termPostings) int {
 
 	df := 0
 	if p.docIDs != nil {
-		for _, ord := range p.docIDs {
+		for i, ord := range p.docIDs {
+			if i&0xff == 0 && idx.canceled() {
+				return 0
+			}
 			if ord >= 0 && ord < int64(len(live)) && live[ord] {
 				df++
 			}
@@ -203,6 +210,9 @@ func (idx *Index) liveTermDF(si int, p *termPostings) int {
 
 	var docs [BlockSize]int64
 	for b := 0; b < p.nblk(); b++ {
+		if idx.canceled() {
+			return 0
+		}
 		n := p.fillBlockDocs(b, docs[:])
 		for _, ord := range docs[:n] {
 			if ord >= 0 && ord < int64(len(live)) && live[ord] {
@@ -249,7 +259,7 @@ func (idx *Index) searchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter
 			return nil, context.Canceled
 		}
 		allow := mkAllow(seg, filter) // WHERE prefilter over this segment's ords (nil = none)
-		for hi, h := range seg.matchPhrase(slots) {
+		for hi, h := range seg.matchPhrase(slots, idx.done) {
 			if hi&0xff == 0 && idx.canceled() {
 				return nil, context.Canceled
 			}
@@ -262,6 +272,9 @@ func (idx *Index) searchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter
 				tk.push(seg.pk(h.ord), partial, seg.decodeInclude(h.ord))
 			}
 		}
+	}
+	if idx.canceled() {
+		return nil, context.Canceled
 	}
 	if tk.len() == 0 {
 		return nil, nil
@@ -426,7 +439,10 @@ func (gs *globalStats) canceled() bool {
 // cache (that sharing is what broke the streaming memory bound). The doubled matchPhrase
 // work is the accepted cost of bounded memory on the no-LIMIT streaming path.
 func (gs *globalStats) phraseHits(seg *Segment, slots []phraseSlot) []docTf {
-	return seg.matchPhrase(slots)
+	if gs == nil || gs.idx == nil {
+		return seg.matchPhrase(slots, nil)
+	}
+	return seg.matchPhrase(slots, gs.idx.done)
 }
 
 // df returns term's corpus-global LIVE document frequency: only ords not superseded by a
@@ -460,6 +476,9 @@ func (gs *globalStats) df(term string) int {
 			d += gs.idx.liveTermDF(si, pl)
 		}
 	}
+	if gs.canceled() {
+		return 0
+	}
 	gs.dfCache[term] = d
 	return d
 }
@@ -489,11 +508,17 @@ func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 		if gs.canceled() {
 			return d
 		}
-		for _, h := range seg.matchPhrase(slots) { // counted, then the slice is released this iteration
+		for i, h := range gs.phraseHits(seg, slots) {
+			if i&0xff == 0 && gs.canceled() {
+				return 0
+			}
 			if gs.idx.isLive(si, h.ord) {
 				d++
 			}
 		}
+	}
+	if gs.canceled() {
+		return 0
 	}
 	gs.phraseDfCache[key] = d
 	return d
@@ -539,7 +564,10 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range res {
+		for i, r := range res {
+			if i&0xff == 0 && idx.canceled() {
+				return nil, context.Canceled
+			}
 			matched[normalizeKey(r.Pk)] = r // liveness inside the walk → one live copy per pk
 		}
 	}
@@ -548,6 +576,9 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	}
 	results := make([]Result, 0, len(matched))
 	for _, r := range matched {
+		if len(results)&0xff == 0 && idx.canceled() {
+			return nil, context.Canceled
+		}
 		results = append(results, r)
 	}
 	return topKResults(results, k), nil

@@ -246,6 +246,9 @@ func newTopKHeap(k int, maxDocs int64) *topKHeap {
 func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64) []*wandIter {
 	iters := make([]*wandIter, 0, len(clauses))
 	for _, c := range clauses {
+		if gs.canceled() {
+			break // the caller owns and releases all cursors built so far
+		}
 		pl, ok := s.lookup(c.terms[0])
 		if !ok || pl.df() == 0 {
 			continue
@@ -392,6 +395,9 @@ func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Memb
 		}
 	}
 
+	if gs.canceled() {
+		return nil, context.Canceled
+	}
 	return heapToResults(s, h), nil
 }
 

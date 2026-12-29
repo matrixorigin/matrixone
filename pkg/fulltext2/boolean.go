@@ -42,14 +42,22 @@ func (b docBitset) set(i int)      { b[i>>6] |= uint64(1) << (uint(i) & 63) }
 func (b docBitset) get(i int) bool { return b[i>>6]&(uint64(1)<<(uint(i)&63)) != 0 }
 
 // forEach calls f with each set bit index, ascending.
-func (b docBitset) forEach(f func(int)) {
+func (b docBitset) forEach(gs *globalStats, f func(int)) error {
 	for w, word := range b {
+		// Poll even for sparse bitsets and filters that reject every hit.
+		if w&3 == 0 && gs.canceled() {
+			return context.Canceled
+		}
 		base := w << 6
 		for word != 0 {
 			f(base + bits.TrailingZeros64(word))
 			word &= word - 1
 		}
 	}
+	if gs.canceled() {
+		return context.Canceled
+	}
+	return nil
 }
 
 // Boolean-mode search (MATCH … AGAINST('…' IN BOOLEAN MODE)).
@@ -216,6 +224,9 @@ candidates:
 		driver.idx++
 		driver.refresh()
 	}
+	if gs.canceled() {
+		return nil, context.Canceled
+	}
 	return heapToResults(s, h), nil
 }
 
@@ -297,12 +308,11 @@ func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs 
 			}
 		}
 		need := int32(len(q.must))
-		touched.forEach(func(ord int) {
+		return touched.forEach(gs, func(ord int) {
 			if mustHit[ord] == need {
 				admit(ord)
 			}
 		})
-		return nil
 	}
 
 	// No MUST: the candidate set is the union of SHOULD *and* ADJUST. A ~ (ADJUST) term
@@ -320,8 +330,7 @@ func (s *Segment) evalBoolean(q BoolQuery, algo ScoreAlgo, allow Membership, gs 
 			}
 		}
 	}
-	cand.forEach(admit)
-	return nil
+	return cand.forEach(gs, admit)
 }
 
 // searchBooleanFull returns the segment's top-k boolean hits by feeding evalBoolean's
@@ -377,12 +386,7 @@ func (s *Segment) evalClauseInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 			emit(ord, w*s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen))
 		}
 	case clausePhrase:
-		var hits []docTf
-		if gs != nil {
-			hits = gs.phraseHits(s, c.phrase) // memoized; shared with gs.phraseDf
-		} else {
-			hits = s.matchPhrase(c.phrase)
-		}
+		hits := gs.phraseHits(s, c.phrase)
 		if gs.canceled() {
 			return context.Canceled
 		}
@@ -469,12 +473,7 @@ func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *gl
 			}
 		}
 	case clausePhrase:
-		var hits []docTf
-		if gs != nil {
-			hits = gs.phraseHits(s, c.phrase) // memoized; shared with gs.phraseDf
-		} else {
-			hits = s.matchPhrase(c.phrase)
-		}
+		hits := gs.phraseHits(s, c.phrase)
 		if gs.canceled() {
 			return nil, context.Canceled
 		}
@@ -546,7 +545,12 @@ func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *gl
 			if err != nil {
 				return nil, err
 			}
+			i := 0
 			for ord, sc := range m {
+				if i&0xff == 0 && gs.canceled() {
+					return nil, context.Canceled
+				}
+				i++
 				if cur, seen := raw[ord]; !seen || sc > cur {
 					raw[ord] = sc
 				}
@@ -554,7 +558,12 @@ func (s *Segment) evalClause(c clause, algo ScoreAlgo, avgDocLen float64, gs *gl
 		}
 	}
 	if c.weight != 1.0 {
+		i := 0
 		for ord := range raw {
+			if i&0xff == 0 && gs.canceled() {
+				return nil, context.Canceled
+			}
+			i++
 			raw[ord] *= c.weight
 		}
 	}

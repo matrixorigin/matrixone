@@ -68,6 +68,10 @@ func TestBooleanGuardDepthClausesAndLength(t *testing.T) {
 	require.NoError(t, err)
 
 	// Pattern byte length exceeding limit returns invalid input cleanly.
+	atByteLimit := strings.Repeat(" ", maxBooleanPatternBytes-len("fox")) + "fox"
+	res, err = idx.SearchQuery([]byte(atByteLimit), true, ParserDefault, BM25, 10, nil)
+	require.NoError(t, err)
+	require.Equal(t, []any{int64(1)}, resultIDs(res))
 	tooLong := strings.Repeat("a", maxBooleanPatternBytes+1)
 	_, err = idx.SearchQuery([]byte(tooLong), true, ParserDefault, BM25, 10, nil)
 	require.Error(t, err)
@@ -88,6 +92,10 @@ func TestSearchCancellationTopKAndStreaming(t *testing.T) {
 	closed := make(chan struct{})
 	close(closed)
 	canceledIdx := idx.withDone(closed)
+	for _, slots := range [][]phraseSlot{phr("alpha", "beta"), phr("alpha"), {{term: "al", star: true}}} {
+		require.NotEmpty(t, idx.segments[0].matchPhrase(slots, nil))
+		require.Empty(t, idx.segments[0].matchPhrase(slots, closed))
+	}
 
 	// Top-K WAND (disjunctive BM25 & boolean OR).
 	_, err := canceledIdx.SearchBagOfWords([]byte("alpha beta"), ParserDefault, BM25, 10, nil)
@@ -136,4 +144,66 @@ func TestSearchCancellationTopKAndStreaming(t *testing.T) {
 	err = s.SearchInto(proc, Fulltext2Query{Pattern: []byte("alpha beta"), BagOfWords: true}, vectorindex.RuntimeConfig{Limit: 5}, &out)
 	require.NoError(t, err)
 	require.Len(t, out.Dists, 5)
+}
+
+// Cancel from inside the posting walk, after all query-entry checks. Reject
+// every candidate so that cancellation cannot depend on producing a hit.
+type cancelOnProbe struct {
+	cancel context.CancelFunc
+	probes int
+}
+
+func (m *cancelOnProbe) Contains(int64) bool {
+	m.probes++
+	if m.probes == 1 {
+		m.cancel()
+	}
+	return false
+}
+
+func TestSearchCancellationDuringWalk(t *testing.T) {
+	b := NewBuilder("inflight", int32(types.T_int64))
+	for i := int64(0); i < 600; i++ {
+		feed(t, b, i, "alpha", "beta")
+	}
+	seg := loadedSeg(t, b)
+	idx := NewIndex([]*Segment{seg}, nil)
+	for _, pattern := range []string{"alpha beta", "+alpha +beta", "+alpha -gamma", "alpha -gamma"} {
+		t.Run(pattern, func(t *testing.T) {
+			q, err := buildBooleanQuery(pattern, ParserDefault)
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := &cancelOnProbe{cancel: cancel}
+			got, err := seg.SearchBoolean(q, BM25, 10, m, idx.withDone(ctx.Done()).newGlobalStats())
+			require.ErrorIs(t, err, context.Canceled)
+			require.Empty(t, got)
+			require.Positive(t, m.probes)
+			require.LessOrEqual(t, m.probes, 256)
+		})
+	}
+}
+
+func TestSearchCancellationAfterFirstBatch(t *testing.T) {
+	b := NewBuilder("batch", int32(types.T_int64))
+	for i := int64(0); i < streamBatch+10; i++ {
+		feed(t, b, i, "alpha", "beta")
+	}
+	idx := NewIndex([]*Segment{loadedSeg(t, b)}, nil)
+	for _, tc := range []struct {
+		query   string
+		boolean bool
+	}{{"alpha beta", true}, {"+alpha -gamma", true}, {"alpha beta", false}} {
+		ctx, cancel := context.WithCancel(context.Background())
+		batches := 0
+		err := idx.withDone(ctx.Done()).StreamQuery([]byte(tc.query), tc.boolean, ParserDefault, BM25, nil, false, func(out *vectorindex.SearchOutput) error {
+			batches++
+			PutColumnBuffer(out.Keys)
+			cancel()
+			return nil
+		})
+		cancel()
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, batches)
+	}
 }
