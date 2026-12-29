@@ -442,11 +442,12 @@ func TestHashJoinPairMembership(t *testing.T) {
 		t.Run(kind.String(), func(t *testing.T) {
 			typ := types.T_int64.ToType()
 			keys := func() []*plan.Expr { return []*plan.Expr{newExpr(0, typ), newExpr(1, typ)} }
-			tc := newTestCase(t, []types.Type{typ, typ}, []colexec.ResultPos{{Rel: 0, Pos: 2}}, [][]*plan.Expr{keys(), keys()})
+			mp := mpool.MustNewZero()
+			t.Cleanup(func() { mpool.DeleteMPool(mp) })
+			tc := newTestCaseWithMPool(t, mp, []types.Type{typ, typ}, []colexec.ResultPos{{Rel: 0, Pos: 2}}, [][]*plan.Expr{keys(), keys()})
 			tc.arg.JoinType, tc.arg.NonEqCond = kind, nil
 			tc.arg.LeftTypes = []types.Type{typ, typ, typ}
 			tc.barg.NeedBatches, tc.barg.NeedAllocateSels = false, false
-			mp := tc.proc.Mp()
 			probe := batch.NewWithTypes(tc.arg.LeftTypes, mp)
 			build := batch.NewWithTypes(tc.arg.RightTypes, mp)
 			t.Cleanup(func() {
