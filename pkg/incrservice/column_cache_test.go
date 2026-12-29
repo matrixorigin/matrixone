@@ -126,247 +126,38 @@ func TestColumnCacheInsert(t *testing.T) {
 	)
 }
 
-func TestInsertInt8(t *testing.T) {
-	fillValues := []int8{1, 2, 3, 4, 5, 6, 7, 8}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[int8](
-		t,
-		8,
-		GeneratedIDs{First: 1, Last: 8},
-		newTestVector[int8](8, types.New(types.T_int8, 0, 0), nil, nil),
-		newTestVector(8, types.New(types.T_int8, 0, 0), fillValues, fillRows),
-	)
+func TestInsertAutoValues(t *testing.T) {
+	testInsertAutoValues[int8](t, types.T_int8)
+	testInsertAutoValues[int16](t, types.T_int16)
+	testInsertAutoValues[int32](t, types.T_int32)
+	testInsertAutoValues[int64](t, types.T_int64)
+	testInsertAutoValues[uint8](t, types.T_uint8)
+	testInsertAutoValues[uint16](t, types.T_uint16)
+	testInsertAutoValues[uint32](t, types.T_uint32)
+	testInsertAutoValues[uint64](t, types.T_uint64)
 }
 
-func TestInsertInt8WithManual(t *testing.T) {
-	manualValues := []int8{6, 9}
-	manualRows := []int{0, 1}
-
-	fillValues := []int8{6, 9, 10, 11, 12, 13, 14, 15}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[int8](
-		t,
-		8,
-		GeneratedIDs{First: 10, Last: 15},
-		newTestVector(8, types.New(types.T_int8, 0, 0), manualValues, manualRows),
-		newTestVector(8, types.New(types.T_int8, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertInt16(t *testing.T) {
-	fillValues := []int16{1, 2, 3, 4, 5, 6, 7, 8}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[int16](
-		t,
-		8,
-		GeneratedIDs{First: 1, Last: 8},
-		newTestVector[int16](8, types.New(types.T_int16, 0, 0), nil, nil),
-		newTestVector(8, types.New(types.T_int16, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertInt16WithManual(t *testing.T) {
-	manualValues := []int16{6, 9}
-	manualRows := []int{0, 1}
-
-	fillValues := []int16{6, 9, 10, 11, 12, 13, 14, 15}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[int16](
-		t,
-		8,
-		GeneratedIDs{First: 10, Last: 15},
-		newTestVector(8, types.New(types.T_int16, 0, 0), manualValues, manualRows),
-		newTestVector(8, types.New(types.T_int16, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertInt32(t *testing.T) {
-	fillValues := []int32{1, 2, 3, 4, 5, 6, 7, 8}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[int32](
-		t,
-		8,
-		GeneratedIDs{First: 1, Last: 8},
-		newTestVector[int32](8, types.New(types.T_int32, 0, 0), nil, nil),
-		newTestVector(8, types.New(types.T_int32, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertInt32WithManual(t *testing.T) {
-	manualValues := []int32{6, 9}
-	manualRows := []int{0, 1}
-
-	fillValues := []int32{6, 9, 10, 11, 12, 13, 14, 15}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[int32](
-		t,
-		8,
-		GeneratedIDs{First: 10, Last: 15},
-		newTestVector(8, types.New(types.T_int32, 0, 0), manualValues, manualRows),
-		newTestVector(8, types.New(types.T_int32, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertInt64(t *testing.T) {
-	fillValues := []int64{1, 2, 3, 4, 5, 6, 7, 8}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[int64](
-		t,
-		8,
-		GeneratedIDs{First: 1, Last: 8},
-		newTestVector[int64](8, types.New(types.T_int64, 0, 0), nil, nil),
-		newTestVector(8, types.New(types.T_int64, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertInt64WithManual(t *testing.T) {
-	manualValues := []int64{6, 9}
-	manualRows := []int{0, 1}
-
-	fillValues := []int64{6, 9, 10, 11, 12, 13, 14, 15}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[int64](
-		t,
-		8,
-		GeneratedIDs{First: 10, Last: 15},
-		newTestVector(8, types.New(types.T_int64, 0, 0), manualValues, manualRows),
-		newTestVector(8, types.New(types.T_int64, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertUint8(t *testing.T) {
-	fillValues := []uint8{1, 2, 3, 4, 5, 6, 7, 8}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[uint8](
-		t,
-		8,
-		GeneratedIDs{First: 1, Last: 8},
-		newTestVector[uint8](8, types.New(types.T_uint8, 0, 0), nil, nil),
-		newTestVector(8, types.New(types.T_uint8, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertUint8WithManual(t *testing.T) {
-	manualValues := []uint8{6, 9}
-	manualRows := []int{0, 1}
-
-	fillValues := []uint8{6, 9, 10, 11, 12, 13, 14, 15}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[uint8](
-		t,
-		8,
-		GeneratedIDs{First: 10, Last: 15},
-		newTestVector(8, types.New(types.T_uint8, 0, 0), manualValues, manualRows),
-		newTestVector(8, types.New(types.T_uint8, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertUint16(t *testing.T) {
-	fillValues := []uint16{1, 2, 3, 4, 5, 6, 7, 8}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[uint16](
-		t,
-		8,
-		GeneratedIDs{First: 1, Last: 8},
-		newTestVector[uint16](8, types.New(types.T_uint16, 0, 0), nil, nil),
-		newTestVector(8, types.New(types.T_uint16, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertUint16WithManual(t *testing.T) {
-	manualValues := []uint16{6, 9}
-	manualRows := []int{0, 1}
-
-	fillValues := []uint16{6, 9, 10, 11, 12, 13, 14, 15}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[uint16](
-		t,
-		8,
-		GeneratedIDs{First: 10, Last: 15},
-		newTestVector(8, types.New(types.T_uint16, 0, 0), manualValues, manualRows),
-		newTestVector(8, types.New(types.T_uint16, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertUint32(t *testing.T) {
-	fillValues := []uint32{1, 2, 3, 4, 5, 6, 7, 8}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[uint32](
-		t,
-		8,
-		GeneratedIDs{First: 1, Last: 8},
-		newTestVector[uint32](8, types.New(types.T_uint32, 0, 0), nil, nil),
-		newTestVector(8, types.New(types.T_uint32, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertUint32WithManual(t *testing.T) {
-	manualValues := []uint32{6, 9}
-	manualRows := []int{0, 1}
-
-	fillValues := []uint32{6, 9, 10, 11, 12, 13, 14, 15}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[uint32](
-		t,
-		8,
-		GeneratedIDs{First: 10, Last: 15},
-		newTestVector(8, types.New(types.T_uint32, 0, 0), manualValues, manualRows),
-		newTestVector(8, types.New(types.T_uint32, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertUint64(t *testing.T) {
-	fillValues := []uint64{1, 2, 3, 4, 5, 6, 7, 8}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[uint64](
-		t,
-		8,
-		GeneratedIDs{First: 1, Last: 8},
-		newTestVector[uint64](8, types.New(types.T_uint64, 0, 0), nil, nil),
-		newTestVector(8, types.New(types.T_uint64, 0, 0), fillValues, fillRows),
-	)
-}
-
-func TestInsertUint64WithManual(t *testing.T) {
-	manualValues := []uint64{6, 9}
-	manualRows := []int{0, 1}
-
-	fillValues := []uint64{6, 9, 10, 11, 12, 13, 14, 15}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[uint64](
-		t,
-		8,
-		GeneratedIDs{First: 10, Last: 15},
-		newTestVector(8, types.New(types.T_uint64, 0, 0), manualValues, manualRows),
-		newTestVector(8, types.New(types.T_uint64, 0, 0), fillValues, fillRows),
-	)
+func testInsertAutoValues[T constraints.Integer](t *testing.T, oid types.T) {
+	t.Run(oid.String(), func(t *testing.T) {
+		t.Run("all generated", func(t *testing.T) {
+			checkInsertedIDs(t, newTestVector[T](t, oid, 8, nil),
+				GeneratedIDs{First: 1, Last: 8}, []T{1, 2, 3, 4, 5, 6, 7, 8})
+		})
+		t.Run("explicit prefix", func(t *testing.T) {
+			checkInsertedIDs(t, newTestVector(t, oid, 8, map[int]T{0: 6, 1: 9}),
+				GeneratedIDs{First: 10, Last: 15}, []T{6, 9, 10, 11, 12, 13, 14, 15})
+		})
+	})
 }
 
 func TestInsertWithManualMixed(t *testing.T) {
-	manualValues := []uint64{3, 6}
-	manualRows := []int{1, 3}
-
-	fillValues := []uint64{1, 3, 4, 6, 7, 8, 9, 10}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[uint64](
-		t,
-		8,
-		GeneratedIDs{First: 1, Last: 10},
-		newTestVector(8, types.New(types.T_uint64, 0, 0), manualValues, manualRows),
-		newTestVector(8, types.New(types.T_uint64, 0, 0), fillValues, fillRows),
-	)
+	checkInsertedIDs(t, newTestVector(t, types.T_uint64, 8, map[int]uint64{1: 3, 3: 6}),
+		GeneratedIDs{First: 1, Last: 10}, []uint64{1, 3, 4, 6, 7, 8, 9, 10})
 }
 
 func TestLastInsertValueWithNoAutoInserted(t *testing.T) {
-	manualValues := []uint64{1, 2, 3, 4, 5, 6, 7, 8}
-	manualRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	testColumnCacheInsert[uint64](
-		t,
-		8,
-		GeneratedIDs{},
-		newTestVector(8, types.New(types.T_uint64, 0, 0), manualValues, manualRows),
-		newTestVector(8, types.New(types.T_uint64, 0, 0), manualValues, manualRows),
-	)
+	input := newTestVector(t, types.T_uint64, 8, map[int]uint64{0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 7, 7: 8})
+	checkInsertedIDs(t, input, GeneratedIDs{}, []uint64{1, 2, 3, 4, 5, 6, 7, 8})
 }
 
 func TestOverflow(t *testing.T) {
@@ -470,62 +261,33 @@ func TestMergeAllocate(t *testing.T) {
 }
 
 func TestIssue9840(t *testing.T) {
-	fillValues := []uint64{1, 2, 3, 4, 5, 6, 7, 8}
-	fillRows := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	input := newTestVector[uint64](8, types.New(types.T_uint64, 0, 0), nil, nil)
-	// index 0 is manual, others is null, but index 1 has a invalid value
-	vector.SetFixedAtWithTypeCheck[uint64](input, 0, 1)
+	input := newTestVector(t, types.T_uint64, 8, map[int]uint64{0: 1})
+	// A NULL slot may still contain a stale value. It must be overwritten.
 	vector.SetFixedAtWithTypeCheck[uint64](input, 1, 5)
-	input.GetNulls().Del(0)
-	testColumnCacheInsert[uint64](
-		t,
-		8,
-		GeneratedIDs{First: 2, Last: 8},
-		input,
-		newTestVector(8, types.New(types.T_uint64, 0, 0), fillValues, fillRows),
-	)
+	checkInsertedIDs(t, input, GeneratedIDs{First: 2, Last: 8}, []uint64{1, 2, 3, 4, 5, 6, 7, 8})
 }
 
-func testColumnCacheInsert[T constraints.Integer](
-	t *testing.T,
-	rows int,
-	expectGenerated GeneratedIDs,
-	input *vector.Vector,
-	expect *vector.Vector) {
-	runColumnCacheTests(
-		t,
-		10,
-		1,
-		func(
-			ctx context.Context,
-			c *columnCache) {
-			generated, err := c.insertAutoValues(ctx, 0, input, rows, nil)
-			require.NoError(t, err)
-			assert.Equal(t, expectGenerated, generated)
-			assert.Equal(t,
-				vector.MustFixedColWithTypeCheck[T](expect),
-				vector.MustFixedColWithTypeCheck[T](input))
-		},
-	)
+func checkInsertedIDs[T constraints.Integer](t *testing.T, input *vector.Vector, ids GeneratedIDs, want []T) {
+	t.Helper()
+	runColumnCacheTests(t, 10, 1, func(ctx context.Context, c *columnCache) {
+		got, err := c.insertAutoValues(ctx, 0, input, input.Length(), nil)
+		require.NoError(t, err)
+		require.Equal(t, ids, got)
+		require.Equal(t, want, vector.MustFixedColWithTypeCheck[T](input))
+	})
 }
 
-func newTestVector[T constraints.Integer](
-	rows int,
-	vecType types.Type,
-	fillValues []T,
-	fillRows []int) *vector.Vector {
-	fillMap := make(map[int]T)
-	for i, v := range fillRows {
-		fillMap[v] = fillValues[i]
-	}
-
-	vec := vector.NewVec(vecType)
-	for i := 0; i < rows; i++ {
-		if v, ok := fillMap[i]; ok {
-			vector.AppendFixed(vec, v, false, mpool.MustNew("test"))
-		} else {
-			vector.AppendFixed[T](vec, 0, true, mpool.MustNew("test"))
-		}
+func newTestVector[T constraints.Integer](t *testing.T, oid types.T, rows int, explicit map[int]T) *vector.Vector {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	vec := vector.NewVec(oid.ToType())
+	t.Cleanup(func() {
+		vec.Free(mp)
+		mpool.DeleteMPool(mp)
+	})
+	for i := range rows {
+		value, ok := explicit[i]
+		require.NoError(t, vector.AppendFixed(vec, value, !ok, mp))
 	}
 	return vec
 }
