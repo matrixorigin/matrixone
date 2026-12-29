@@ -126,7 +126,7 @@ name VARCHAR(100)
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
 SHOW CREATE TABLE t_utf8mb4_bin;
 Table    Create Table
-t_utf8mb4_bin    CREATE TABLE `t_utf8mb4_bin` (\n  `id` int NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t_utf8mb4_bin    CREATE TABLE `t_utf8mb4_bin` (\n  `id` int NOT NULL,\n  `name` varchar(100) CHARACTER SET utf8mb4 DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 CREATE TABLE t_utf8mb4_general_ci (
 id INT PRIMARY KEY,
 name VARCHAR(100)
@@ -224,16 +224,25 @@ INSERT INTO t_compare_ci VALUES (3, 'APPLE');
 INSERT INTO t_compare_ci VALUES (4, 'aPpLe');
 SELECT * FROM t_compare_ci WHERE name = 'apple';
 id    name
+1    Apple
 2    apple
+3    APPLE
+4    aPpLe
 SELECT * FROM t_compare_ci WHERE name = 'APPLE';
 id    name
+1    Apple
+2    apple
 3    APPLE
+4    aPpLe
 SELECT * FROM t_compare_ci WHERE name = 'Apple';
 id    name
 1    Apple
+2    apple
+3    APPLE
+4    aPpLe
 SELECT COUNT(*) FROM t_compare_ci WHERE name = 'apple';
 COUNT(*)
-1
+4
 CREATE TABLE t_compare_bin (
 id INT PRIMARY KEY,
 name VARCHAR(100)
@@ -334,15 +343,11 @@ INSERT INTO t_distinct_ci VALUES ('Apple'), ('apple'), ('APPLE');
 INSERT INTO t_distinct_ci VALUES ('Banana'), ('banana'), ('BANANA');
 SELECT DISTINCT name FROM t_distinct_ci ORDER BY name;
 name
-APPLE
 Apple
-BANANA
 Banana
-apple
-banana
 SELECT COUNT(DISTINCT name) FROM t_distinct_ci;
 COUNT(distinct name)
-6
+2
 CREATE TABLE t_distinct_bin (
 name VARCHAR(100)
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
@@ -367,12 +372,8 @@ INSERT INTO t_group_ci VALUES (1, 'Apple'), (2, 'apple'), (3, 'APPLE');
 INSERT INTO t_group_ci VALUES (4, 'Banana'), (5, 'banana'), (6, 'BANANA');
 SELECT name, COUNT(*) as cnt FROM t_group_ci GROUP BY name ORDER BY name;
 name    cnt
-APPLE    1
-Apple    1
-BANANA    1
-Banana    1
-apple    1
-banana    1
+Apple    3
+Banana    3
 CREATE TABLE t_group_bin (
 id INT,
 name VARCHAR(100)
@@ -397,9 +398,14 @@ INSERT INTO t_like_ci VALUES (3, 'Application');
 INSERT INTO t_like_ci VALUES (4, 'Banana');
 SELECT * FROM t_like_ci WHERE name LIKE 'app%' ORDER BY id;
 id    name
+1    Apple
 2    apple
+3    Application
 SELECT * FROM t_like_ci WHERE name LIKE 'APP%' ORDER BY id;
 id    name
+1    Apple
+2    apple
+3    Application
 SELECT * FROM t_like_ci WHERE name LIKE '%le' ORDER BY id;
 id    name
 1    Apple
@@ -436,6 +442,9 @@ FROM t_join1_ci t1
 JOIN t_join2_ci t2 ON t1.name = t2.name
 ORDER BY t1.id;
 id    name    name
+1    Apple    apple
+2    Banana    BANANA
+3    Cherry    cherry
 CREATE TABLE t_join1_bin (
 id INT PRIMARY KEY,
 name VARCHAR(100)
@@ -464,10 +473,9 @@ UNION
 SELECT name FROM t_union2_ci
 ORDER BY name;
 name
-Apple
+apple
 Banana
 Cherry
-apple
 SELECT name FROM t_union1_ci
 UNION ALL
 SELECT name FROM t_union2_ci
@@ -570,7 +578,9 @@ INSERT INTO t_index_ci VALUES (1, 'Apple'), (2, 'apple'), (3, 'APPLE');
 INSERT INTO t_index_ci VALUES (4, 'Banana'), (5, 'banana');
 SELECT * FROM t_index_ci WHERE name = 'apple' ORDER BY id;
 id    name
+1    Apple
 2    apple
+3    APPLE
 CREATE TABLE t_index_bin (
 id INT PRIMARY KEY,
 name VARCHAR(100),
@@ -657,13 +667,17 @@ INSERT INTO t_comparison VALUES (2, 'Banana');
 INSERT INTO t_comparison VALUES (3, 'Cherry');
 SELECT * FROM t_comparison WHERE name > 'apple' ORDER BY id;
 id    name
+2    Banana
+3    Cherry
 SELECT * FROM t_comparison WHERE name >= 'apple' ORDER BY id;
-id    name
-SELECT * FROM t_comparison WHERE name < 'cherry' ORDER BY id;
 id    name
 1    Apple
 2    Banana
 3    Cherry
+SELECT * FROM t_comparison WHERE name < 'cherry' ORDER BY id;
+id    name
+1    Apple
+2    Banana
 SELECT * FROM t_comparison WHERE name <= 'cherry' ORDER BY id;
 id    name
 1    Apple
@@ -676,6 +690,9 @@ id    name
 3    Cherry
 SELECT * FROM t_comparison WHERE name IN ('apple', 'BANANA', 'cherry') ORDER BY id;
 id    name
+1    Apple
+2    Banana
+3    Cherry
 SELECT MIN(name) as min_name, MAX(name) as max_name FROM t_comparison;
 min_name    max_name
 Apple    Cherry
@@ -758,9 +775,17 @@ added  ¦  utf8mb4  ¦  utf8mb4_bin  ¦  Added payload
 SELECT HEX(added) AS payload_hex FROM t_inplace_charset;
 ➤ payload_hex[12,-1,0]  𝄀
 F09F9880
+CREATE TABLE t_ci_weighted (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL, UNIQUE KEY uk(k));
+INSERT INTO t_ci_weighted VALUES (1, 'AbC'), (2, 'abc');
+Duplicate entry '0x000000410000004200000043' for key 'k'
+INSERT INTO t_ci_weighted VALUES (1, 'AbC');
+ALTER TABLE t_ci_weighted ADD COLUMN extra INT;
+SELECT id FROM t_ci_weighted WHERE k = 'abc ' ORDER BY id;
+id
+1
 CREATE TABLE t_ci_raw (
 id INT PRIMARY KEY,
-k VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL,
+k VARCHAR(32) NOT NULL,
 v INT,
 UNIQUE KEY uk(k)
 );

@@ -20,7 +20,6 @@ import (
 	"runtime/debug"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -110,17 +109,9 @@ func WithTableDetectorCleanupWarnThreshold(d time.Duration) TableDetectorOption 
 	}
 }
 
-var (
-	detector *TableDetector
-	once     sync.Once
-)
+const tableDetectorKey = "cdc-table-detector"
 
 var cdcScanTableInjected = objectio.CDCScanTableInjected
-
-var getSqlExecutor = func(cnUUID string) executor.SQLExecutor {
-	v, _ := runtime.ServiceRuntime(cnUUID).GetGlobalVariables(runtime.InternalSQLExecutor)
-	return v.(executor.SQLExecutor)
-}
 
 func newTableDetector(exec executor.SQLExecutor, opts ...TableDetectorOption) *TableDetector {
 	options := applyTableDetectorOptions(opts...)
@@ -143,34 +134,21 @@ func newTableDetector(exec executor.SQLExecutor, opts ...TableDetectorOption) *T
 	return td
 }
 
+// InitTableDetector publishes a detector owned by the CN that supplied its executor.
+func InitTableDetector(rt runtime.Runtime, exec executor.SQLExecutor, opts ...TableDetectorOption) *TableDetector {
+	d := newTableDetector(exec, opts...)
+	d.owner = rt
+	rt.SetGlobalVariables(tableDetectorKey, d)
+	return d
+}
+
 var GetTableDetector = func(cnUUID string) *TableDetector {
-	once.Do(func() {
-		detector = &TableDetector{
-			Mp:                   make(map[uint32]TblMap),
-			Callbacks:            make(map[string]TableCallback),
-			exec:                 getSqlExecutor(cnUUID),
-			CallBackAccountId:    make(map[string]uint32),
-			SubscribedAccountIds: make(map[uint32][]string),
-			CallBackDbName:       make(map[string][]string),
-			SubscribedDbNames:    make(map[string][]string),
-			CallBackTableName:    make(map[string][]string),
-			SubscribedTableNames: make(map[string][]string),
-			cdcStateManager:      NewCDCStateManager(),
-			cleanupPeriod:        DefaultWatermarkCleanupPeriod,
-			cleanupWarn:          DefaultCleanupWarnThreshold,
-			nowFn:                time.Now,
+	if rt := runtime.ServiceRuntime(cnUUID); rt != nil {
+		if d, ok := rt.GetGlobalVariables(tableDetectorKey); ok {
+			return d.(*TableDetector)
 		}
-		detector.scanTableFn = detector.scanTable
-	})
-
-	// Defensive: Ensure scanTableFn is always set (for testing scenarios)
-	// In production, this should already be set by once.Do above
-	// In tests with mocks, this prevents nil pointer dereference
-	if detector != nil && detector.scanTableFn == nil {
-		detector.scanTableFn = detector.scanTable
 	}
-
-	return detector
+	return nil
 }
 
 // TblMap key is dbName.tableName, e.g. db1.t1
@@ -290,6 +268,7 @@ func (s *CDCStateManager) PrintActiveRunners(slowThreshold time.Duration) {
 }
 
 type TableDetector struct {
+	owner     runtime.Runtime
 	Mp        map[uint32]TblMap
 	Callbacks map[string]TableCallback
 	exec      executor.SQLExecutor
@@ -308,7 +287,7 @@ type TableDetector struct {
 	// tablename -> [taska, taskb ...]
 	SubscribedTableNames map[string][]string
 
-	scanTableFn func() error
+	scanTableFn func(context.Context) error
 
 	// to make sure there is at most only one handleNewTables running, so the truncate info will not be lost
 	handling        bool
@@ -319,31 +298,31 @@ type TableDetector struct {
 	cleanupWarn     time.Duration
 	nowFn           func() time.Time
 
-	loopRunning atomic.Bool
-	loopSeq     atomic.Uint64
-	currentLoop uint64
+	closed      bool
+	loopDone    chan struct{}
+	callbacksWG sync.WaitGroup
 }
 
 // RegisterIfAbsent registers the task only if it has not been registered before.
-// Returns true when registration succeeds, false if the task already exists.
+// Returns false if the CN has stopped accepting work or the task already exists.
 func (s *TableDetector) RegisterIfAbsent(id string, accountId uint32, dbs []string, tables []string, cb TableCallback) bool {
-	s.mu.Lock()
-	if _, exists := s.Callbacks[id]; exists {
-		s.mu.Unlock()
+	if s == nil {
 		return false
 	}
-	startLoop := s.registerLocked(id, accountId, dbs, tables, cb)
-	s.mu.Unlock()
-
-	if startLoop {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.Callbacks[id]; exists || s.closed {
+		return false
+	}
+	if len(s.Callbacks) == 0 && s.cancel == nil {
 		s.startScanLoop()
 	}
+
+	s.registerLocked(id, accountId, dbs, tables, cb)
 	return true
 }
 
-func (s *TableDetector) registerLocked(id string, accountId uint32, dbs []string, tables []string, cb TableCallback) bool {
-	startLoop := len(s.Callbacks) == 0
-
+func (s *TableDetector) registerLocked(id string, accountId uint32, dbs []string, tables []string, cb TableCallback) {
 	s.SubscribedAccountIds[accountId] = append(s.SubscribedAccountIds[accountId], id)
 	s.CallBackAccountId[id] = accountId
 
@@ -363,11 +342,13 @@ func (s *TableDetector) registerLocked(id string, accountId uint32, dbs []string
 		zap.String("task-id", id),
 		zap.Uint32("account-id", accountId),
 	)
-	return startLoop
 }
 
 // IsTaskRegistered checks if a task is already registered
 func (s *TableDetector) IsTaskRegistered(id string) bool {
+	if s == nil {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, exists := s.Callbacks[id]
@@ -375,6 +356,9 @@ func (s *TableDetector) IsTaskRegistered(id string) bool {
 }
 
 func (s *TableDetector) UnRegister(id string) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -426,51 +410,19 @@ func (s *TableDetector) UnRegister(id string) {
 	)
 }
 
+// Called under mu, so Close cannot miss a newly admitted loop.
 func (s *TableDetector) startScanLoop() {
-	if s.loopRunning.Load() {
-		return
-	}
-
-	ctx, newCancel := context.WithCancel(
-		defines.AttachAccountId(
-			context.Background(),
-			catalog.System_Account,
-		),
-	)
-
-	if !s.loopRunning.CompareAndSwap(false, true) {
-		newCancel()
-		return
-	}
-
-	loopID := s.loopSeq.Add(1)
-	var previous context.CancelFunc
-	s.mu.Lock()
-	previous = s.cancel
-	s.cancel = newCancel
-	s.currentLoop = loopID
-	s.mu.Unlock()
-
-	if previous != nil {
-		previous()
-	}
-
-	go s.runScanLoop(ctx, newCancel, loopID)
-}
-
-func (s *TableDetector) runScanLoop(ctx context.Context, cancel context.CancelFunc, loopID uint64) {
-	defer func() {
-		s.mu.Lock()
-		if s.currentLoop == loopID {
-			s.cancel = nil
-		}
-		s.mu.Unlock()
-		s.loopRunning.Store(false)
+	ctx, cancel := context.WithCancel(defines.AttachAccountId(context.Background(), catalog.System_Account))
+	s.cancel = cancel
+	s.loopDone = make(chan struct{})
+	go func() {
+		defer close(s.loopDone)
+		s.scanTableLoop(ctx)
 	}()
-	s.scanTableLoop(ctx)
 }
 
 func (s *TableDetector) scanTableLoop(ctx context.Context) {
+	defer s.callbacksWG.Wait()
 	logutil.Debug("cdc.table_detector.scan_start")
 	defer logutil.Debug("cdc.table_detector.scan_end")
 
@@ -512,7 +464,7 @@ func (s *TableDetector) scanTableLoop(ctx context.Context) {
 	cleanupTicker := time.NewTicker(cleanupPeriod)
 	defer cleanupTicker.Stop()
 
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
@@ -535,7 +487,7 @@ func (s *TableDetector) scanTableLoop(ctx context.Context) {
 				continue
 			}
 
-			go s.processCallback(ctx, lastMp)
+			s.callbacksWG.Go(func() { s.processCallback(ctx, lastMp) })
 		case <-printStateTicker.C:
 			s.cdcStateManager.PrintActiveRunners(DefaultSlowThreshold)
 		case <-cleanupTicker.C:
@@ -551,7 +503,7 @@ func (s *TableDetector) scanAndProcess(ctx context.Context) {
 		return
 	}
 
-	if err := s.scanTableFn(); err != nil {
+	if err := s.scanTableFn(ctx); err != nil {
 		logutil.Error("cdc.table_detector.scan_error", zap.Error(err))
 		return
 	}
@@ -561,12 +513,12 @@ func (s *TableDetector) scanAndProcess(ctx context.Context) {
 	mp := s.lastMp
 	s.mu.Unlock()
 
-	go s.processCallback(ctx, mp)
+	s.callbacksWG.Go(func() { s.processCallback(ctx, mp) })
 }
 
 func (s *TableDetector) processCallback(ctx context.Context, tables map[uint32]TblMap) {
 	s.mu.Lock()
-	if s.handling {
+	if s.handling || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -606,6 +558,9 @@ func (s *TableDetector) processCallback(ctx context.Context, tables map[uint32]T
 	}()
 
 	for _, cb := range callbacks {
+		if ctx.Err() != nil {
+			return
+		}
 		if cbErr := cb(tables); cbErr != nil {
 			err = cbErr
 		}
@@ -613,6 +568,9 @@ func (s *TableDetector) processCallback(ctx context.Context, tables map[uint32]T
 }
 
 func (s *TableDetector) cleanupOrphanWatermarks(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	if s.exec == nil {
 		logutil.Debug("cdc.table_detector.cleanup_watermark_skip", zap.String("reason", "executor nil"))
 		return
@@ -676,17 +634,23 @@ func (s *TableDetector) now() time.Time {
 
 func (s *TableDetector) Close() {
 	s.mu.Lock()
-	cancel := s.cancel
-	s.cancel = nil
+	s.closed = true
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	done := s.loopDone
 	s.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
+	if done != nil {
+		<-done
+	}
+	if s.owner != nil {
+		s.owner.CompareAndDeleteGlobalVariables(tableDetectorKey, s)
 	}
 }
 
-func (s *TableDetector) scanTable() error {
-	ctx, cancel := context.WithTimeoutCause(context.Background(), 10*time.Second, moerr.CauseTableDetectorScan)
+func (s *TableDetector) scanTable(parent context.Context) error {
+	ctx, cancel := context.WithTimeoutCause(parent, 10*time.Second, moerr.CauseTableDetectorScan)
 	defer cancel()
 	var (
 		accountIds string
@@ -779,6 +743,7 @@ func (s *TableDetector) scanTable() error {
 
 			oldInfo, exists := s.Mp[accountId][key]
 			newInfo := &DbTableInfo{
+				runnerState:     s.cdcStateManager,
 				SourceDbId:      dbId,
 				SourceDbName:    dbName,
 				SourceTblId:     tblId,

@@ -87,6 +87,9 @@ func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
 	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
 		mode.legacyRightJoinUsingStar = provider.GetRestoreViewLegacyRightJoinUsingStar()
 	}
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyNaturalJoinStar() bool }); ok {
+		mode.legacyNaturalJoinStar = provider.GetRestoreViewLegacyNaturalJoinStar()
+	}
 	return mode
 }
 
@@ -310,6 +313,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		SQLMode:                 sqlMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
 		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
+		NaturalJoinStarOrder:    !mode.legacyNaturalJoinStar,
 		IntegerCastDiagnostics:  !mode.legacyIntegerCast,
 		FreshEpochSemantics:     !mode.legacyEpoch,
 	})
@@ -850,7 +854,7 @@ func bindLegacyChecks(
 	for _, def := range createStmt.Defs {
 		switch typedDef := def.(type) {
 		case *tree.CheckIndex:
-			if err := appendCheckDefWithContext(ctx, legacyBindCtx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced); err != nil {
+			if err := appendCheckDef(ctx, legacyBindCtx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced, nil); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -870,7 +874,7 @@ func bindLegacyChecks(
 						typedDef.Name.ColNameOrigin(),
 					)
 				}
-				if err := appendCheckDefWithContext(ctx, legacyBindCtx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced); err != nil {
+				if err := appendCheckDef(ctx, legacyBindCtx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced, nil); err != nil {
 					return nil, true, err
 				}
 			}
@@ -1643,6 +1647,12 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		enforced   bool
 	}
 	pendingChecks := make([]pendingCheckDef, 0)
+	type pendingGeneratedDef struct {
+		def *tree.ColumnTableDef
+		col *ColDef
+		pos int
+	}
+	var pendingGenerated []pendingGeneratedDef
 
 	if stmt.Param != nil || stmt.IcebergParam != nil || stmt.MongoDBParam != nil {
 		if err := rejectExternalTableInlineIndexes(ctx.GetContext(), stmt); err != nil {
@@ -1650,6 +1660,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 
+	textDefault := createTextDefault(ctx, createTable.Database, stmt, createTable.TableDef)
 	fallback, fallbackErr := enumDefaultForTable(ctx, createTable.TableDef)
 	if fallbackErr != nil {
 		return fallbackErr
@@ -1674,9 +1685,15 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			// Keep CREATE's historical acceptance of other charset declarations.
 			// Preserve the supported pair so SHOW CREATE and ALTER COPY round trip.
 			applyColumnCharset(&cType, def.Attributes)
-			if inherited := stmt.InheritedTableDefault; inherited != nil && inherited.LegacyTextColumns[def.Name.ColName()] &&
-				columnCollationAttribute(def.Attributes) == "utf8mb4_unicode_ci" {
-				cType.EnumEncoding = types.EnumCollationLegacy
+			applyTextDefault(&cType, def.Attributes, textDefault)
+			if inherited := stmt.InheritedTableDefault; inherited != nil && supportsColumnCharset(&cType) {
+				if original, ok := inherited.TextColumns[def.Name.ColName()]; ok && original.Id == cType.Id {
+					cType.EnumEncoding = original.EnumEncoding
+					// 4.2.9 retained explicit bin only in CREATE SQL.
+					if columnCollationAttribute(def.Attributes) != "utf8mb4_bin" {
+						cType.Scale = original.Scale
+					}
+				}
 			}
 			isGen := false
 			for _, attr := range def.Attributes {
@@ -1720,7 +1737,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			var pks []string
 			var comment string
 			var auto_incr bool
-			var isGenerated bool
+			var generatedCol *plan.GeneratedCol
 			colName := def.Name.ColName()
 			// only used in error message and ColDef.OriginName
 			colNameOrigin := def.Name.ColNameOrigin()
@@ -1739,7 +1756,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						return err
 					}
 				case *tree.AttributeGeneratedAlways:
-					isGenerated = true
+					// Primary-key validation needs the storage mode before binding.
+					generatedCol = &plan.GeneratedCol{IsStored: attribute.Stored}
 				case *tree.AttributePrimaryKey, *tree.AttributeKey:
 					if colType.GetId() == int32(types.T_blob) {
 						return moerr.NewNotSupported(ctx.GetContext(), "blob type in primary key")
@@ -1800,23 +1818,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 			var defaultValue *plan.Default
 			var onUpdateExpr *plan.OnUpdate
-			var generatedCol *plan.GeneratedCol
 
-			if isGenerated {
-				// Build generated column expression using the full column list
-				// so that base columns defined later can be referenced (forward reference).
-				generatedCol, err = buildGeneratedExpr(def, colType, allColDefs, ctx.GetContext(), stmt.InheritedGenerated)
-				if err != nil {
-					return err
-				}
-				// Self-reference is still invalid even though base-column forward references are allowed.
-				if exprReferencesColumn(generatedCol.Expr, colName, allColDefs) {
-					return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", colNameOrigin)
-				}
-				// Validate: no forward reference to generated columns defined later
-				if err := validateNoForwardGenRef(ctx.GetContext(), generatedCol.Expr, genColIdx, allColDefs, isGeneratedCol); err != nil {
-					return err
-				}
+			if generatedCol != nil {
 				// Generated columns preserve declared nullability but use no default expr for storage layer compatibility
 				defaultValue = &plan.Default{
 					NullAbility:  getColumnNullAbility(def),
@@ -1898,6 +1901,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				Comment:      comment,
 				GeneratedCol: generatedCol,
 				Hidden:       lowerKeys[colName],
+			}
+			if generatedCol != nil {
+				pendingGenerated = append(pendingGenerated, pendingGeneratedDef{def, col, genColIdx})
 			}
 			// if same name col in asSelectCols, overwrite it; add into colMap && createTable.TableDef.Cols later
 			if idx := slices.IndexFunc(asSelectCols, func(c *ColDef) bool { return c.Name == col.Name }); idx != -1 {
@@ -2140,25 +2146,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		createTable.CreateAsSelectSql = insertSqlBuilder.String()
 	}
 
-	for _, check := range pendingChecks {
-		columnPos := -1
-		if check.columnName != "" {
-			columnPos = slices.IndexFunc(
-				createTable.TableDef.Cols,
-				func(col *ColDef) bool { return col.Name == check.columnName },
-			)
-			if columnPos == -1 {
-				return moerr.NewInternalErrorf(
-					ctx.GetContext(),
-					"column check constraint references missing column '%s'",
-					check.columnName,
-				)
-			}
-		}
-		if err := appendCheckDef(ctx, createTable.TableDef, check.name, check.expr, columnPos, stmt.InheritedChecks, check.enforced); err != nil {
-			return err
-		}
-	}
+	// CHECKs may reference declared columns, not later synthetic key columns.
+	checkCols := createTable.TableDef.Cols
 
 	// table must have one visible column
 	if len(createTable.TableDef.Cols) == 0 {
@@ -2342,8 +2331,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	// build index table
+	var collations map[string]string
+	if len(uniqueIndexInfos)+len(pendingGenerated)+len(pendingChecks) != 0 {
+		collations, _ = createColumnCollations(stmt)
+	}
 	if len(uniqueIndexInfos) != 0 {
-		collations, _ := createColumnCollations(stmt)
 		encoding := uniqueIndexEncoding{
 			columnCollations:   collations,
 			legacyBinaryPrefix: stmt.InheritedLegacyBinaryPrefixIndexes,
@@ -2352,6 +2344,56 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		if err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, encoding, ctx); err != nil {
 			return err
 		}
+	}
+
+	// Bind once the final key metadata distinguishes raw composite, prefix
+	// and inherited UNIQUE keys from weighted keys, regardless of DDL order.
+	var freshInputs []*ColDef
+	var freshCtx context.Context
+	for _, pending := range pendingGenerated {
+		col := pending.col
+		inputs, bindCtx := allColDefs, ctx.GetContext()
+		if stmt.InheritedGenerated[sqlcompat.ToLower(col.Name)].Expr == nil {
+			if freshInputs == nil {
+				freshInputs, freshCtx = freshSchemaColumns(bindCtx, createTable.TableDef, allColDefs, collations)
+			}
+			inputs, bindCtx = freshInputs, freshCtx
+		}
+		gen, err := buildGeneratedExpr(pending.def, col.Typ, inputs, bindCtx, stmt.InheritedGenerated)
+		if err != nil {
+			return err
+		}
+		if exprReferencesColumn(gen.Expr, col.Name, allColDefs) {
+			return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", col.OriginName)
+		}
+		if err := validateNoForwardGenRef(ctx.GetContext(), gen.Expr, pending.pos, allColDefs, isGeneratedCol); err != nil {
+			return err
+		}
+		col.GeneratedCol = gen
+	}
+	if len(pendingChecks) != 0 {
+		target := *createTable.TableDef
+		target.Cols = checkCols
+		for _, check := range pendingChecks {
+			columnPos := -1
+			if check.columnName != "" {
+				columnPos = slices.IndexFunc(
+					checkCols,
+					func(col *ColDef) bool { return col.Name == check.columnName },
+				)
+				if columnPos == -1 {
+					return moerr.NewInternalErrorf(
+						ctx.GetContext(),
+						"column check constraint references missing column '%s'",
+						check.columnName,
+					)
+				}
+			}
+			if err := appendCheckDef(ctx, ctx.GetContext(), &target, check.name, check.expr, columnPos, stmt.InheritedChecks, check.enforced, collations); err != nil {
+				return err
+			}
+		}
+		createTable.TableDef.Checks, createTable.TableDef.Props = target.Checks, target.Props
 	}
 	if len(fullTextIndexInfos) != 0 {
 		err = buildFullTextIndexTable(createTable, fullTextIndexInfos, colMap, nil, pkeyName, ctx)
@@ -2413,18 +2455,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 func appendCheckDef(
 	ctx CompilerContext,
-	tableDef *TableDef,
-	name string,
-	astExpr tree.Expr,
-	columnPos int,
-	inherited map[string]tree.InheritedSchemaExpr,
-	enforced bool,
-) error {
-	return appendCheckDefWithContext(ctx, ctx.GetContext(), tableDef, name, astExpr, columnPos, inherited, enforced)
-}
-
-func appendCheckDefWithContext(
-	ctx CompilerContext,
 	bindCtx context.Context,
 	tableDef *TableDef,
 	name string,
@@ -2432,6 +2462,7 @@ func appendCheckDefWithContext(
 	columnPos int,
 	inherited map[string]tree.InheritedSchemaExpr,
 	enforced bool,
+	collations map[string]string,
 ) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
@@ -2446,7 +2477,11 @@ func appendCheckDefWithContext(
 		return err
 	}
 	if checkExpr == nil || changed != nil {
-		rebound, err := bindCheckExpr(schemaExprRebindContext(bindCtx, checkExpr), tableDef, originSQL, columnPos)
+		input := *tableDef
+		if checkExpr == nil && bindCtx.Value(legacyBinBindingKey{}) == nil {
+			input.Cols, bindCtx = freshSchemaColumns(bindCtx, tableDef, tableDef.Cols, collations)
+		}
+		rebound, err := bindCheckExpr(schemaExprRebindContext(bindCtx, checkExpr), &input, originSQL, columnPos)
 		if err != nil {
 			return err
 		}
@@ -2500,7 +2535,7 @@ func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, co
 
 	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
-	checkExpr, err := binder.BindExpr(canonicalExpr, 0, true)
+	checkExpr, err := binder.bindSchemaExpr(canonicalExpr, true)
 	if err != nil {
 		return nil, err
 	}
@@ -3223,8 +3258,12 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 				return err
 			}
 		}
-		if err := encoding.markUnicodeCIIndex(indexDef, tableDef.Cols[0]); err != nil {
+		weighted, err := encoding.markTextWeightIndex(indexDef, tableDef.Cols[0].Typ)
+		if err != nil {
 			return err
+		}
+		if weighted {
+			tableDef.Cols[0].Typ = Type{Id: int32(types.T_varbinary), Width: types.MaxVarcharLen}
 		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, indexDef)
@@ -4699,7 +4738,7 @@ func finalAlterCheckEnforcement(options []tree.AlterTableOption, start int, name
 	return final
 }
 
-func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string) (*Plan, error) {
+func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string, modifyTypes inplaceModifyTypes) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 
 	if tableDef.IsTemporary {
@@ -4732,16 +4771,34 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 	unsupportedErrFmt := "unsupported alter option in inplace mode: %s"
 
 	columnCollations, tableDefault := declaredColumnCollations(ctx.GetContext(), tableDef)
-	if slices.ContainsFunc(stmt.Options, func(option tree.AlterTableOption) bool {
+	// ADD INDEX may precede MODIFY. Project the types already checked by
+	// algorithm selection into the index builders' private column map;
+	// keep the execution source and the ordered ALTER actions unchanged.
+	var refreshCreateSQL, hasRename bool
+	for _, option := range stmt.Options {
 		switch opt := option.(type) {
 		case *tree.AlterTableRenameColumnClause:
-			return true
+			hasRename = true
 		case *tree.AlterTableModifyColumnClause:
-			return columnCollationAttribute(opt.NewColumn.Attributes) != "" ||
-				columnCollations[opt.NewColumn.Name.ColName()] != ""
+			name := opt.NewColumn.Name.ColName()
+			typ, ok := modifyTypes[opt]
+			if !ok || colMap[name] == nil {
+				return nil, moerr.NewInvalidInputf(ctx.GetContext(), "failed inplace check: %s", formatTreeNode(opt))
+			}
+			col := *colMap[name]
+			col.Typ = typ
+			colMap[name] = &col
+			collation := columnCollationAttribute(opt.NewColumn.Attributes)
+			if collation != "" || columnCollations[name] != "" {
+				refreshCreateSQL = true
+				if columnCollations == nil {
+					columnCollations = make(map[string]string)
+				}
+				columnCollations[name] = collation
+			}
 		}
-		return false
-	}) {
+	}
+	if hasRename || refreshCreateSQL {
 		// Recover against the original ordinals, types and SQL spelling
 		// before any clause changes the replacement definition.
 		source, err := tableDefForSchemaReplay(ctx, tableDef)
@@ -4750,7 +4807,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 		}
 		alterTable.CopyTableDef = DeepCopyTableDef(source, true)
 	}
-	var refreshCreateSQL bool
 	var detectSqls []string
 	var updateSqls []string
 	// Each clause sees all preceding changes, including pending ADDs. Keep
@@ -5245,23 +5301,14 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			continue
 
 		case *tree.AlterTableModifyColumnClause:
-			// defensively check again
-			ok, _ := isInplaceModifyColumn(ctx.GetContext(), opt, tableDef)
-			if !ok {
-				return nil, moerr.NewInvalidInputf(
-					ctx.GetContext(),
-					"failed inplace check: %s",
-					formatTreeNode(opt),
-				)
-			}
-
+			typ := modifyTypes[opt]
 			if alterTable.CopyTableDef == nil {
 				alterTable.CopyTableDef = DeepCopyTableDef(tableDef, true)
 			}
 
 			// update new column info to copy_table_def
 			original := FindColumn(tableDef.Cols, opt.NewColumn.Name.ColName())
-			if err := ModifyColumn(ctx, alterTable, opt); err != nil {
+			if err := modifyColumn(ctx, alterTable, opt, &typ, nil); err != nil {
 				return nil, err
 			}
 			if len(tableDef.RefChildTbls) != 0 || len(tableDef.Fkeys) != 0 {
@@ -5274,14 +5321,6 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 						return nil, err
 					}
 				}
-			}
-			name := columnCollationAttribute(opt.NewColumn.Attributes)
-			if name != "" || columnCollations[original.Name] != "" {
-				refreshCreateSQL = true
-				if columnCollations == nil {
-					columnCollations = make(map[string]string)
-				}
-				columnCollations[original.Name] = name
 			}
 		case *tree.AlterTableRenameColumnClause:
 			if err := checkTableType(ctx.GetContext(), tableDef, ""); err != nil {

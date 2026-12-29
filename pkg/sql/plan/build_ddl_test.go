@@ -1109,6 +1109,11 @@ func TestBuildCreateTable(t *testing.T) {
 
 func TestBuildCreateTableError(t *testing.T) {
 	mock := NewMockOptimizer(false)
+	_, err := runOneStmt(mock, t, "create table vtab2(a int primary key,b vecf32(3) primary key,c vecf64(3))")
+	require.ErrorContains(t, err, "VECTOR column 'b' cannot be in primary key")
+	_, err = runOneStmt(mock, t, "create table t(a int primary key,b int primary key)")
+	require.ErrorContains(t, err, "more than one primary key defined")
+
 	sqlerrs := []string{
 		`CREATE TABLE t1 (
 			col1 INT NOT NULL,
