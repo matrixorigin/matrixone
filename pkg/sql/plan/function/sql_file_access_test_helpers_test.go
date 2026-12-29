@@ -17,7 +17,6 @@ package function
 import (
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -30,20 +29,3 @@ func newSQLFileAccessTestProc(t *testing.T) *process.Process {
 	proc.Ctx = process.SQLFileAccessContext(proc.Ctx, proc)
 	return proc
 }
-
-// Adapt the existing 4.2 function fixture without changing its production API.
-func (fc FunctionTestCase) WithSelectList(selection *FunctionSelectList) FunctionTestCase {
-	original := fc.fn
-	fc.fn = func(v []*vector.Vector, r vector.FunctionResultWrapper, p *process.Process, n int, _ *FunctionSelectList) error {
-		return original(v, r, p, n, selection)
-	}
-	return fc
-}
-func (fc *FunctionTestCase) Free() {
-	for _, v := range fc.parameters {
-		v.Free(fc.proc.Mp())
-	}
-	fc.parameters = nil
-	fc.result.Free()
-}
-func (fc *FunctionTestCase) RunAndFree() (bool, string) { defer fc.Free(); return fc.Run() }

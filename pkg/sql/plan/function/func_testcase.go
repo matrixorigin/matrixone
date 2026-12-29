@@ -116,8 +116,7 @@ func NewFunctionTestResult(typ types.Type, wantErr bool, wanted any, nullList []
 	}
 }
 
-// NewFunctionTestCase generate a testcase for built-in function F.
-// fn is the evaluate method of F.
+// NewFunctionTestCase prepares the input vectors for one function call.
 func NewFunctionTestCase(
 	proc *process.Process,
 	inputs []FunctionTestInput,
@@ -125,32 +124,25 @@ func NewFunctionTestCase(
 	fn fEvalFn) FunctionTestCase {
 	f := FunctionTestCase{proc: proc}
 	mp := proc.Mp()
-	// allocate vector for function parameters
 	f.parameters = make([]*vector.Vector, len(inputs))
-	for i := range f.parameters {
-		typ := inputs[i].typ
-		// generate the nulls.
-		var nsp *nulls.Nulls = nil
-		if len(inputs[i].nullList) != 0 {
-			nsp = nulls.NewWithSize(len(inputs[i].nullList))
-			for j, b := range inputs[i].nullList {
-				if b {
-					nsp.Set(uint64(j))
-				}
-			}
-		}
-		// new the vector.
-		f.parameters[i] = newVectorByType(proc.Mp(), typ, inputs[i].values, nsp)
-		if inputs[i].isConst {
+	for i, in := range inputs {
+		f.parameters[i] = newVectorByType(mp, in.typ, in.values, testNulls(in.nullList))
+		if in.isConst {
 			f.parameters[i].SetClass(vector.CONSTANT)
 		}
 	}
-	// new the result
 	f.result = vector.NewFunctionResultWrapper(wanted.typ, mp)
-	if len(f.parameters) == 0 {
-		f.fnLength = 1
-	} else {
+	// Leading constants broadcast over the first data column. A type-only
+	// argument (such as the CAST target) has no rows of its own.
+	f.fnLength = 1
+	if len(f.parameters) > 0 {
 		f.fnLength = f.parameters[0].Length()
+		for _, v := range f.parameters {
+			if !v.IsConst() && v.Length() > 0 {
+				f.fnLength = v.Length()
+				break
+			}
+		}
 	}
 	f.expected = wanted
 	f.fn = fn
@@ -161,7 +153,7 @@ func (fc *FunctionTestCase) GetResultVectorDirectly() *vector.Vector {
 	return fc.result.GetResultVector()
 }
 
-// Run will run the function case and do the correctness check for result.
+// Run evaluates the function and checks each result row.
 func (fc *FunctionTestCase) Run() (succeed bool, errInfo string) {
 	err := fc.result.PreExtendAndReset(fc.fnLength)
 	if err != nil {
@@ -173,678 +165,134 @@ func (fc *FunctionTestCase) Run() (succeed bool, errInfo string) {
 		if fc.expected.wantErr {
 			return true, ""
 		}
-		return false, fmt.Sprintf("expected to run success, but get an error that '%s'",
-			err.Error())
+		return false, fmt.Sprintf("unexpected function error: %v", err)
 	}
 	if fc.expected.wantErr {
-		return false, "expected to run failed, but run succeed with no error"
+		return false, "expected an error, got nil"
 	}
 	v := fc.result.GetResultVector()
-	// check the length
 	if fc.fnLength != v.Length() {
-		return false, fmt.Sprintf("expected %d rows but get %d rows", fc.fnLength, v.Length())
+		return false, fmt.Sprintf("expected %d result rows, got %d", fc.fnLength, v.Length())
 	}
-	// check type (it's stupid, haha
 	if v.GetType().Oid != fc.expected.typ.Oid {
-		return false, fmt.Sprintf("expected result type %s but get type %s", fc.expected.typ,
+		return false, fmt.Sprintf("expected result type %s, got %s", fc.expected.typ,
 			v.GetType())
 	}
-	// generate the expected nsp
-	var expectedNsp *nulls.Nulls = nil
-	if fc.expected.nullList != nil {
-		expectedNsp = nulls.NewWithSize(len(fc.expected.nullList))
-		for i, b := range fc.expected.nullList {
-			if b {
-				expectedNsp.Add(uint64(i))
-			}
+	want := newVectorByType(fc.proc.Mp(), fc.expected.typ, fc.expected.wanted, testNulls(fc.expected.nullList))
+	defer want.Free(fc.proc.Mp())
+	if want.Length() != fc.fnLength {
+		return false, fmt.Sprintf("expected vector length %d differs from input length %d", want.Length(), fc.fnLength)
+	}
+	return compareFunctionResult(want, v)
+}
+
+func testNulls(mask []bool) *nulls.Nulls {
+	if len(mask) == 0 {
+		return nil
+	}
+	n := nulls.NewWithSize(len(mask))
+	for i, isNull := range mask {
+		if isNull {
+			n.Add(uint64(i))
 		}
 	}
-	// check the value
-	col := fc.expected.wanted
-	vExpected := newVectorByType(fc.proc.Mp(), fc.expected.typ, col, expectedNsp)
-	defer vExpected.Free(fc.proc.Mp())
-	var i uint64
-	switch v.GetType().Oid {
+	return n
+}
+
+func compareFunctionResult(want, got *vector.Vector) (bool, string) {
+	switch got.GetType().Oid {
 	case types.T_bool:
-		r := vector.GenerateFunctionFixedTypeParameter[bool](v)
-		s := vector.GenerateFunctionFixedTypeParameter[bool](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
-	case types.T_bit:
-		r := vector.GenerateFunctionFixedTypeParameter[uint64](v)
-		s := vector.GenerateFunctionFixedTypeParameter[uint64](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[bool](want, got)
 	case types.T_int8:
-		r := vector.GenerateFunctionFixedTypeParameter[int8](v)
-		s := vector.GenerateFunctionFixedTypeParameter[int8](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[int8](want, got)
 	case types.T_int16:
-		r := vector.GenerateFunctionFixedTypeParameter[int16](v)
-		s := vector.GenerateFunctionFixedTypeParameter[int16](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[int16](want, got)
 	case types.T_int32:
-		r := vector.GenerateFunctionFixedTypeParameter[int32](v)
-		s := vector.GenerateFunctionFixedTypeParameter[int32](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[int32](want, got)
 	case types.T_int64:
-		r := vector.GenerateFunctionFixedTypeParameter[int64](v)
-		s := vector.GenerateFunctionFixedTypeParameter[int64](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[int64](want, got)
 	case types.T_uint8:
-		r := vector.GenerateFunctionFixedTypeParameter[uint8](v)
-		s := vector.GenerateFunctionFixedTypeParameter[uint8](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[uint8](want, got)
 	case types.T_uint16:
-		r := vector.GenerateFunctionFixedTypeParameter[uint16](v)
-		s := vector.GenerateFunctionFixedTypeParameter[uint16](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[uint16](want, got)
 	case types.T_uint32:
-		r := vector.GenerateFunctionFixedTypeParameter[uint32](v)
-		s := vector.GenerateFunctionFixedTypeParameter[uint32](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
-	case types.T_uint64:
-		r := vector.GenerateFunctionFixedTypeParameter[uint64](v)
-		s := vector.GenerateFunctionFixedTypeParameter[uint64](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[uint32](want, got)
+	case types.T_bit, types.T_uint64:
+		return compareFixedResult[uint64](want, got)
 	case types.T_float32:
-		r := vector.GenerateFunctionFixedTypeParameter[float32](v)
-		s := vector.GenerateFunctionFixedTypeParameter[float32](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[float32](want, got)
 	case types.T_float64:
-		r := vector.GenerateFunctionFixedTypeParameter[float64](v)
-		s := vector.GenerateFunctionFixedTypeParameter[float64](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if !assertx.InEpsilonF64(want, get) {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		expected := vector.GenerateFunctionFixedTypeParameter[float64](want)
+		actual := vector.GenerateFunctionFixedTypeParameter[float64](got)
+		return compareResultRows(got.Length(), expected.GetValue, actual.GetValue, assertx.InEpsilonF64)
 	case types.T_decimal64:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Decimal64](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Decimal64](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.Decimal64](want, got)
 	case types.T_decimal128:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Decimal128](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Decimal128](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.Decimal128](want, got)
 	case types.T_decimal256:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](vExpected)
-		for i := uint64(0); i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.Decimal256](want, got)
 	case types.T_date:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Date](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Date](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.Date](want, got)
 	case types.T_datetime:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Datetime](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Datetime](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.Datetime](want, got)
 	case types.T_time:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Time](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Time](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.Time](want, got)
 	case types.T_timestamp:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.Timestamp](want, got)
 	case types.T_enum:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Enum](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Enum](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
-	case types.T_geometry, types.T_geometry32:
-		// Geometry values are stored as WKB; expectations are written as WKT.
-		// Canonicalize both sides to WKT before comparing.
-		r := vector.GenerateFunctionStrParameter(v)
-		s := vector.GenerateFunctionStrParameter(vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetStrValue(i)
-			get, null2 := r.GetStrValue(i)
-			if null1 {
-				if null2 {
-					continue
-				}
-				return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %s, but get NULL", i+1, geometryComparisonWKT(want))
-			}
-			wantWKT := geometryComparisonWKT(want)
-			getWKT := geometryComparisonWKT(get)
-			if wantWKT != getWKT {
-				return false, fmt.Sprintf("the %dth row expected %s, but get %s", i+1, wantWKT, getWKT)
-			}
-		}
-
-	case types.T_char, types.T_varchar,
-		types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
-		r := vector.GenerateFunctionStrParameter(v)
-		s := vector.GenerateFunctionStrParameter(vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetStrValue(i)
-			get, null2 := r.GetStrValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %s, but get NULL", i+1, string(want))
-			}
-			if string(want) != string(get) {
-				return false, fmt.Sprintf("the %dth row expected %s, but get %s",
-					i+1, string(want), string(get))
-			}
-		}
-
-	case types.T_array_float32:
-		r := vector.GenerateFunctionStrParameter(v)
-		s := vector.GenerateFunctionStrParameter(vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetStrValue(i)
-			get, null2 := r.GetStrValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %s, but get NULL", i+1, string(want))
-			}
-			if types.ArrayCompare[float32](types.BytesToArray[float32](want), types.BytesToArray[float32](get)) != 0 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, types.BytesToArray[float32](want), types.BytesToArray[float32](get))
-			}
-		}
-	case types.T_array_float64:
-		r := vector.GenerateFunctionStrParameter(v)
-		s := vector.GenerateFunctionStrParameter(vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetStrValue(i)
-			get, null2 := r.GetStrValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %s, but get NULL", i+1, string(want))
-			}
-			if !assertx.InEpsilonF64Slice(types.BytesToArray[float64](want), types.BytesToArray[float64](get)) {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, types.BytesToArray[float64](want), types.BytesToArray[float64](get))
-			}
-		}
-	case types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8:
-		// Narrow vector types compare byte-exact (their stored representation is
-		// the comparison ground truth; ArrayCompare only covers float32/float64).
-		r := vector.GenerateFunctionStrParameter(v)
-		s := vector.GenerateFunctionStrParameter(vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetStrValue(i)
-			get, null2 := r.GetStrValue(i)
-			if null1 {
-				if null2 {
-					continue
-				}
-				return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if !bytes.Equal(want, get) {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v", i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.Enum](want, got)
 	case types.T_uuid:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Uuid](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Uuid](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.Uuid](want, got)
 	case types.T_TS:
-		r := vector.GenerateFunctionFixedTypeParameter[types.TS](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.TS](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.TS](want, got)
 	case types.T_Rowid:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Rowid](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Rowid](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
+		return compareFixedResult[types.Rowid](want, got)
 	case types.T_Blockid:
-		r := vector.GenerateFunctionFixedTypeParameter[types.Blockid](v)
-		s := vector.GenerateFunctionFixedTypeParameter[types.Blockid](vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetValue(i)
-			get, null2 := r.GetValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
+		return compareFixedResult[types.Blockid](want, got)
+	case types.T_year:
+		return compareFixedResult[types.MoYear](want, got)
+	case types.T_geometry, types.T_geometry32, types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
+		types.T_blob, types.T_text, types.T_datalink, types.T_json, types.T_array_float32, types.T_array_float64,
+		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8:
+		expected := vector.GenerateFunctionStrParameter(want)
+		actual := vector.GenerateFunctionStrParameter(got)
+		return compareResultRows(got.Length(), expected.GetStrValue, actual.GetStrValue, func(a, b []byte) bool {
+			switch got.GetType().Oid {
+			case types.T_geometry, types.T_geometry32:
+				return geometryComparisonWKT(a) == geometryComparisonWKT(b)
+			case types.T_array_float32:
+				return types.ArrayCompare(types.BytesToArray[float32](a), types.BytesToArray[float32](b)) == 0
+			case types.T_array_float64:
+				return assertx.InEpsilonF64Slice(types.BytesToArray[float64](a), types.BytesToArray[float64](b))
+			default:
+				return bytes.Equal(a, b)
 			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if want != get {
-				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
-					i+1, want, get)
-			}
-		}
-	case types.T_json:
-		r := vector.GenerateFunctionStrParameter(v)
-		s := vector.GenerateFunctionStrParameter(vExpected)
-		for i = 0; i < uint64(fc.fnLength); i++ {
-			want, null1 := s.GetStrValue(i)
-			get, null2 := r.GetStrValue(i)
-			if null1 {
-				if null2 {
-					continue
-				} else {
-					return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
-				}
-			}
-			if null2 {
-				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
-			}
-			if string(want) != string(get) {
-				return false, fmt.Sprintf("the %dth row expected %s, but get %s",
-					i+1, string(want), string(get))
-			}
-		}
+		})
 	default:
-		panic(fmt.Sprintf("unsupported result type %s for function ut framework", v.GetType()))
+		panic(fmt.Sprintf("unsupported result type %s for function ut framework", got.GetType()))
+	}
+}
+
+func compareFixedResult[T types.FixedSizeTExceptStrType](want, got *vector.Vector) (bool, string) {
+	expected := vector.GenerateFunctionFixedTypeParameter[T](want)
+	actual := vector.GenerateFunctionFixedTypeParameter[T](got)
+	return compareResultRows(got.Length(), expected.GetValue, actual.GetValue, func(a, b T) bool { return a == b })
+}
+
+func compareResultRows[T any](length int, expected, actual func(uint64) (T, bool), equal func(T, T) bool) (bool, string) {
+	for i := range uint64(length) {
+		want, wantNull := expected(i)
+		got, gotNull := actual(i)
+		switch {
+		case wantNull && gotNull:
+			continue
+		case wantNull:
+			return false, fmt.Sprintf("row %d expected NULL, got %v", i+1, got)
+		case gotNull:
+			return false, fmt.Sprintf("row %d expected %v, got NULL", i+1, want)
+		case !equal(want, got):
+			return false, fmt.Sprintf("row %d expected %v, got %v", i+1, want, got)
+		}
 	}
 	return true, ""
 }
@@ -873,108 +321,80 @@ func (fc *FunctionTestCase) BenchMarkRun() error {
 
 func newVectorByType(mp *mpool.MPool, typ types.Type, val any, nsp *nulls.Nulls) *vector.Vector {
 	vec := vector.NewVec(typ)
+	var err error
 	switch typ.Oid {
 	case types.T_bool:
-		values := val.([]bool)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]bool), nil, mp)
 	case types.T_bit:
-		values := val.([]uint64)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]uint64), nil, mp)
 	case types.T_int8:
-		values := val.([]int8)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]int8), nil, mp)
 	case types.T_int16:
-		values := val.([]int16)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]int16), nil, mp)
 	case types.T_int32:
-		values := val.([]int32)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]int32), nil, mp)
 	case types.T_int64:
-		values := val.([]int64)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]int64), nil, mp)
 	case types.T_uint8:
-		values := val.([]uint8)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]uint8), nil, mp)
 	case types.T_uint16:
-		values := val.([]uint16)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]uint16), nil, mp)
 	case types.T_uint32:
-		values := val.([]uint32)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]uint32), nil, mp)
 	case types.T_uint64:
-		values := val.([]uint64)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]uint64), nil, mp)
 	case types.T_float32:
-		values := val.([]float32)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]float32), nil, mp)
 	case types.T_float64:
-		values := val.([]float64)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]float64), nil, mp)
 	case types.T_decimal64:
-		values := val.([]types.Decimal64)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Decimal64), nil, mp)
 	case types.T_decimal128:
-		values := val.([]types.Decimal128)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Decimal128), nil, mp)
 	case types.T_decimal256:
-		values := val.([]types.Decimal256)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Decimal256), nil, mp)
 	case types.T_date:
-		values := val.([]types.Date)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Date), nil, mp)
 	case types.T_datetime:
-		values := val.([]types.Datetime)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Datetime), nil, mp)
 	case types.T_time:
-		values := val.([]types.Time)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Time), nil, mp)
 	case types.T_timestamp:
-		values := val.([]types.Timestamp)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Timestamp), nil, mp)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink, types.T_geometry, types.T_geometry32:
-		values := val.([]string)
-		vector.AppendStringList(vec, values, nil, mp)
+		err = vector.AppendStringList(vec, val.([]string), nil, mp)
 	case types.T_array_float32:
-		values := val.([][]float32)
-		vector.AppendArrayList[float32](vec, values, nil, mp)
+		err = vector.AppendArrayList[float32](vec, val.([][]float32), nil, mp)
 	case types.T_array_float64:
-		values := val.([][]float64)
-		vector.AppendArrayList[float64](vec, values, nil, mp)
+		err = vector.AppendArrayList[float64](vec, val.([][]float64), nil, mp)
 	case types.T_array_bf16:
-		values := val.([][]types.BF16)
-		vector.AppendArrayList[types.BF16](vec, values, nil, mp)
+		err = vector.AppendArrayList[types.BF16](vec, val.([][]types.BF16), nil, mp)
 	case types.T_array_float16:
-		values := val.([][]types.Float16)
-		vector.AppendArrayList[types.Float16](vec, values, nil, mp)
+		err = vector.AppendArrayList[types.Float16](vec, val.([][]types.Float16), nil, mp)
 	case types.T_array_int8:
-		values := val.([][]int8)
-		vector.AppendArrayList[int8](vec, values, nil, mp)
+		err = vector.AppendArrayList[int8](vec, val.([][]int8), nil, mp)
 	case types.T_array_uint8:
-		values := val.([][]uint8)
-		vector.AppendArrayList[uint8](vec, values, nil, mp)
+		err = vector.AppendArrayList[uint8](vec, val.([][]uint8), nil, mp)
 	case types.T_uuid:
-		values := val.([]types.Uuid)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Uuid), nil, mp)
 	case types.T_TS:
-		values := val.([]types.TS)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.TS), nil, mp)
 	case types.T_Rowid:
-		values := val.([]types.Rowid)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Rowid), nil, mp)
 	case types.T_Blockid:
-		values := val.([]types.Blockid)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Blockid), nil, mp)
 	case types.T_json:
-		values := val.([]string)
-		vector.AppendStringList(vec, values, nil, mp)
+		err = vector.AppendStringList(vec, val.([]string), nil, mp)
 	case types.T_enum:
-		values := val.([]types.Enum)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.Enum), nil, mp)
 	case types.T_year:
-		values := val.([]types.MoYear)
-		vector.AppendFixedList(vec, values, nil, mp)
+		err = vector.AppendFixedList(vec, val.([]types.MoYear), nil, mp)
 	default:
 		panic(fmt.Sprintf("function test framework do not support typ %s", typ))
+	}
+	if err != nil {
+		vec.Free(mp)
+		panic(fmt.Sprintf("building %s test vector failed: %v", typ, err))
 	}
 	vec.SetNulls(nsp)
 	return vec

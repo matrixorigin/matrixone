@@ -3207,7 +3207,7 @@ func initBitLengthFuncTestCase() []tcTemp {
 					[]bool{true}),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{},
+				[]int64{0},
 				[]bool{true}),
 		},
 		{
