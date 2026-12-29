@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/google/shlex"
-	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -33,8 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
-	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
-	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
@@ -750,45 +747,20 @@ func (h *Handle) HandleDiskCleaner(
 		err = h.db.Controller.SwitchTxnMode(ctx, 4, "")
 		return
 	case cmd_util.ForceGC:
-		selector := clusterservice.NewSelectAll()
-		client := h.client
-		maxTS := types.MaxTs()
-		minTS := maxTS
-		var reqError error
-		clusterservice.GetMOCluster(client.ServiceID()).GetCNService(
-			selector,
-			func(cn metadata.CNService) bool {
-				mintsReq := client.NewRequest(querypb.CmdMethod_MinTimestamp)
-				mintsCtx, cancel := context.WithTimeoutCause(ctx, time.Second*10,
-					moerr.NewInternalError(ctx, "Get MinTimestamp"))
-				defer cancel()
-
-				mintsResp, mintsErr := client.SendMessage(mintsCtx, cn.QueryAddress, mintsReq)
-				if mintsErr != nil {
-					reqError = moerr.AttachCause(mintsCtx, mintsErr)
-					return false
-				}
-				ts := types.BuildTS(mintsResp.MinTimestampResponse.MinTimestamp.PhysicalTime,
-					mintsResp.MinTimestampResponse.MinTimestamp.LogicalTime)
-				if !ts.IsEmpty() && ts.LT(&maxTS) && ts.LT(&minTS) {
-					minTS = ts
-				}
-				return false
-			})
-		if reqError != nil {
-			err = reqError
-			return
+		// Use the same membership and reader generations as automatic GC.
+		// Routing may already exclude a process that still holds a snapshot.
+		if h.db.Opts == nil || h.db.Opts.MinActiveSnapshot == nil {
+			return nil, moerr.NewInternalError(ctx, "manual GC requires the TN snapshot collector")
 		}
-		if minTS.Equal(&maxTS) {
-			return
+		minTS, err := h.db.Opts.MinActiveSnapshot(ctx)
+		if err != nil || minTS.IsEmpty() {
+			return nil, err
 		}
-		histroyRetention := time.Now().UTC().UnixNano() - minTS.Physical()
-		err = h.db.ForceGlobalCheckpoint(ctx, minTS, time.Duration(histroyRetention))
-		if err != nil {
-			return
+		retention := time.Since(time.Unix(0, minTS.Physical()))
+		if err := h.db.ForceGlobalCheckpoint(ctx, minTS, retention); err != nil {
+			return nil, err
 		}
-		err = h.db.DiskCleaner.ForceGC(ctx, &minTS)
-		return
+		return nil, h.db.DiskCleaner.ForceGC(ctx, &minTS)
 	case cmd_util.GCDetails:
 		var tables map[uint32]*gc.TableStats
 		tables, err = h.db.DiskCleaner.GetDetails(ctx)
