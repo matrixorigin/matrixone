@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -160,7 +161,13 @@ func collectCloneDatabaseSource(
 
 func (source *cloneDatabaseSource) collectTables(ctx context.Context, sid string, bh BackgroundExec, snapshot *plan.Snapshot) error {
 	srcDBName := source.srcResolveDBName
-	srcTblInfos, err := getTableInfos(ctx, sid, bh, snapshot, srcDBName, "")
+	srcTblInfos, err := showFullTables(ctx, sid, bh, snapshot, srcDBName, "")
+	if err != nil {
+		return err
+	}
+	// Database CLONE in 4.2 only copies tables and views. Keep its previous
+	// inventory even though RESTORE now also enumerates user sequences.
+	srcTblInfos, err = loadRestoreDefinitions(ctx, sid, bh, snapshot, slices.DeleteFunc(srcTblInfos, isSequence))
 	if err != nil {
 		return err
 	}

@@ -149,13 +149,24 @@ func collectKeepRemoteLockBinds(
 ) []pb.LockTable {
 	oldLen := len(scratch)
 	binds := scratch[:0]
-	groupTables.iter(func(_ uint64, v lockTable) bool {
-		bind := v.getBind()
-		if bind.ServiceID != serviceID {
-			binds = append(binds, bind)
+	groupTables.RLock()
+	for _, h := range groupTables.holders {
+		h.RLock()
+		localService := serviceID == groupTables.service
+		if !localService || !h.onlyLocal.Load() {
+			start := len(binds)
+			for _, v := range h.tables {
+				if bind := v.getBind(); bind.ServiceID != serviceID {
+					binds = append(binds, bind)
+				}
+			}
+			if localService && len(binds) == start {
+				h.onlyLocal.Store(true)
+			}
 		}
-		return true
-	})
+		h.RUnlock()
+	}
+	groupTables.RUnlock()
 	if len(binds) < oldLen {
 		clear(scratch[len(binds):oldLen])
 	}
