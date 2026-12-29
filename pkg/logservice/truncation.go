@@ -676,10 +676,24 @@ func (l *store) processShardTruncateLogWithReplica(ctx context.Context, shardID 
 		if err != nil {
 			return err
 		}
-		if !valid {
-			removed, err := l.snapshotMgr.DropInvalid(shardID, replicaID, lsn)
-			if err != nil {
-				return err
+		if valid {
+			// Reading an entire image can outlast a follower membership change.
+			// Recheck the replay limit just before handing the export to Raft.
+			limit = l.importLimit(ctx, shardID, lsnInSM)
+			if limit < lsn {
+				upper = limit
+				continue
+			}
+			importCtx, cancelImport := context.WithTimeoutCause(ctx, 3*time.Second, moerr.CauseProcessShardTruncateLog)
+			err = l.importSnapshot(importCtx, shardID, replicaID, lsn, dir)
+			cancelImport()
+		}
+		// Dragonboat rechecks the image and the local replica's membership.
+		// A snapshot from before a promotion cannot be installed on this replica.
+		if !valid || errors.Is(err, tools.ErrInvalidMembers) || errors.Is(err, tools.ErrIncompleteSnapshot) {
+			removed, dropErr := l.snapshotMgr.DropInvalid(shardID, replicaID, lsn)
+			if dropErr != nil {
+				return dropErr
 			}
 			if !removed {
 				return moerr.NewInternalErrorf(ctx, "invalid exported snapshot %d disappeared", lsn)
@@ -688,12 +702,9 @@ func (l *store) processShardTruncateLogWithReplica(ctx context.Context, shardID 
 				l.snapshotMgr.NewestIndex(shardID, replicaID))
 			l.runtime.Logger().Warn("removed invalid exported snapshot",
 				zap.Uint64("shardID", shardID), zap.Uint64("replicaID", replicaID),
-				zap.Uint64("index", lsn), zap.String("dir", dir))
+				zap.Uint64("index", lsn), zap.String("dir", dir), zap.Error(err))
 			continue
 		}
-		importCtx, cancelImport := context.WithTimeoutCause(ctx, 3*time.Second, moerr.CauseProcessShardTruncateLog)
-		err = l.importSnapshot(importCtx, shardID, replicaID, lsn, dir)
-		cancelImport()
 		if errors.Is(err, errSnapshotNotInstalled) {
 			// A finalized Raft directory can survive a failed install. Retry
 			// earlier eligible images and allow fresh exports while Raft keeps

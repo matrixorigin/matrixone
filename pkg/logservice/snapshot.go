@@ -213,19 +213,15 @@ func (ss *snapshotRecord) add(index snapshotIndex, dir string) error {
 			return nil
 		}
 	}
-	si := getSnapshotItem(snapshotItem{fs: ss.fs, index: index, dir: dir})
-	if !si.Exists() {
-		return moerr.NewInternalErrorNoCtxf("snapshot file does not exist for shard-replica %d-%d, index %d, dir %s",
-			ss.nodeID.shardID, ss.nodeID.replicaID, index, dir)
-	}
-	v, err := si.Valid()
-	if err != nil {
+	// Dragonboat has finalized this canonical path. Reserve its slot even
+	// when registration encounters a transient directory read failure.
+	si := snapshotItem{fs: ss.fs, index: index, dir: dir}
+	if _, err := si.Valid(); err != nil {
+		ss.pendingScan[index] = struct{}{}
 		return err
 	}
-	if v {
-		delete(ss.pendingScan, index)
-		ss.items = append(ss.items, si)
-	}
+	delete(ss.pendingScan, index)
+	ss.items = append(ss.items, getSnapshotItem(si))
 	return nil
 }
 
@@ -402,7 +398,7 @@ func (ss *snapshotRecord) loadCandidate(index snapshotIndex, dir string, known b
 	hasPair := slices.Contains(files, image) && slices.Contains(files, "snapshot.metadata")
 	if hasPair && len(files) == 2 {
 		ss.items = append(ss.items, getSnapshotItem(snapshotItem{fs: ss.fs, index: index, dir: dir}))
-	} else if known && (len(files) == 0 || len(files) == 1 && (files[0] == image || files[0] == "snapshot.metadata")) {
+	} else if known {
 		ss.pendingRename[index] = struct{}{}
 	}
 	return nil

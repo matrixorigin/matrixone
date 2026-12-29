@@ -860,3 +860,70 @@ func TestTimeoutDropRetriesParentSync(t *testing.T) {
 	require.NoError(t, l.snapshotMgr.RetryRemovals(1, 2))
 	require.Equal(t, 1, l.snapshotMgr.ExportSlotsUsed(1, 2))
 }
+
+type watermarkChangeFS struct {
+	vfs.FS
+	image  atomic.Value
+	onOpen func()
+}
+
+func (fs *watermarkChangeFS) Open(path string, opts ...vfs.OpenOption) (vfs.File, error) {
+	if fs.image.CompareAndSwap(path, "") {
+		fs.onOpen()
+	}
+	return fs.FS.Open(path, opts...)
+}
+
+func TestTruncationRechecksReplayLimitAfterImageValidation(t *testing.T) {
+	cfg := getStoreTestConfig()
+	fs := &watermarkChangeFS{FS: cfg.FS}
+	cfg.FS = fs
+	cfg.TruncateInterval.Duration = time.Hour
+	cfg.HAKeeperTruncateInterval.Duration = time.Hour
+	l, err := getTestStore(func() Config { return cfg }, true, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, l.close()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	require.NoError(t, l.startHAKeeperReplica(1, map[uint64]string{1: l.id()}, false))
+	require.NoError(t, l.getOrExtendTNLease(ctx, 1, 100))
+	low, err := l.append(ctx, 1, getTestUserEntry())
+	require.NoError(t, err)
+	needed, err := l.append(ctx, 1, getTestUserEntry())
+	require.NoError(t, err)
+	_, err = l.append(ctx, 1, getTestUserEntry())
+	require.NoError(t, err)
+	require.NoError(t, l.exportSnapshot(ctx, 1, 2))
+	high := l.snapshotMgr.NewestIndex(1, 2)
+	require.NoError(t, l.truncateLog(ctx, 1, high))
+	dir := l.snapshotMgr.snapshotPath(nodeID{1, 2}, snapshotIndex(high))
+	fs.onOpen = func() {
+		_, err := l.addTNStoreHeartbeat(ctx, pb.TNStoreHeartbeat{UUID: "slow", ReplayedLsn: low})
+		require.NoError(t, err)
+	}
+	fs.image.Store(fs.PathJoin(dir, fmt.Sprintf(snapshotPathPattern+".gbsnap", high)))
+	require.NoError(t, l.processShardTruncateLog(ctx, 1))
+	require.Equal(t, "", fs.image.Load())
+	installed, err := l.installedSnapshotIndex(1, 2)
+	require.NoError(t, err)
+	require.LessOrEqual(t, installed, low)
+	records, _, err := l.queryLog(ctx, 1, needed, 1<<20)
+	require.NoError(t, err)
+	require.NotEmpty(t, records)
+	require.Equal(t, needed, records[0].Lsn)
+}
+
+func TestExportRegistrationRetriesDirectoryRead(t *testing.T) {
+	fs := &transientSnapshotReadFS{FS: vfs.NewStrictMem()}
+	mgr := newSnapshotManager(&Config{FS: fs, SnapshotExportDir: "/exported"})
+	nid := nodeID{1, 2}
+	require.NoError(t, mgr.Init(1, 2))
+	testPrepareSnapshot(t, mgr, nid, 10)
+	fs.failList = mgr.snapshotPath(nid, 10)
+	require.ErrorIs(t, mgr.Add(1, 2, 10), os.ErrPermission)
+	require.Equal(t, 1, mgr.ExportSlotsUsed(1, 2))
+	fs.failList = ""
+	require.NoError(t, mgr.RetryRemovals(1, 2))
+	require.Equal(t, uint64(10), mgr.NewestIndex(1, 2))
+	require.Equal(t, 1, mgr.ExportSlotsUsed(1, 2))
+}
