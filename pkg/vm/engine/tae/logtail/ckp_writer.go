@@ -90,17 +90,21 @@ func (collector *BaseCollector_V2) OrphanData() *CheckpointData_V2 {
 
 // Collect deletes the files that it wrote if it fails.
 func (collector *BaseCollector_V2) Collect(c *catalog.Catalog) (err error) {
-	if err = c.RecurLoop(collector); err != nil {
-		if cleanupErr := deletePersistedCheckpointObjects(context.Background(), collector.data.sinker); cleanupErr != nil {
-			err = errors.Join(err, cleanupErr)
-		}
-	}
-	return
+	return collector.cleanupIfFailed(c.RecurLoop(collector))
 }
 
 // CollectTables is Collect for a range in which only these tables changed.
 func (collector *BaseCollector_V2) CollectTables(c *catalog.Catalog, tables *model.Tree) error {
-	return c.VisitTables(tables, collector)
+	return collector.cleanupIfFailed(c.VisitTables(tables, collector))
+}
+
+func (collector *BaseCollector_V2) cleanupIfFailed(err error) error {
+	if err != nil {
+		if cleanupErr := deletePersistedCheckpointObjects(context.Background(), collector.data.sinker); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+	}
+	return err
 }
 
 func (collector *BaseCollector_V2) visitObject(entry *catalog.ObjectEntry) error {
