@@ -68,7 +68,8 @@ func (e *Engine) BoundEqualityRows(
 	defer iter.Close()
 
 	// This count includes old versions and can overcount persisted rows.
-	bound := uint64(state.ApproxInMemRows())
+	memoryRows := uint64(state.ApproxInMemRows())
+	bound := memoryRows
 	snapshotRows := bound
 	objects, blocks := 0, 0
 	domain, useDomain := newEqualityDomain(table, column, filter, state.ApproxDataObjectsNum(), state.ApproxTombstoneObjectsNum())
@@ -118,7 +119,7 @@ func (e *Engine) BoundEqualityRows(
 	if useDomain && bound > 0 {
 		err := state.VisitVisibleTombstoneObjects(ctx, ts, domain.discount)
 		if err == nil {
-			if matches, width := domain.estimate(uint64(state.ApproxInMemTombstones())); matches < width &&
+			if matches, width := domain.estimate(memoryRows, uint64(state.ApproxInMemTombstones())); matches < width && matches <= bound &&
 				float64(matches)*float64(snapshotRows) < float64(bound)*float64(width) {
 				bound, snapshotRows = matches, width
 			}
@@ -167,6 +168,7 @@ type equalityDomain struct {
 	lo, hi  int64
 	objects []domainNonMatches
 }
+
 type domainNonMatches struct {
 	id   types.Objectid
 	rows uint64
@@ -180,7 +182,7 @@ func newEqualityDomain(table *plan.TableDef, column *plan.ColDef, filter *plan.E
 		return empty, false
 	}
 	pos, ok := table.Name2ColIndex[table.Pkey.PkeyColName]
-	if !ok || pos < 0 || int(pos) >= len(table.Cols) || types.T(table.Cols[pos].Typ.Id) != types.T_int32 {
+	if !ok || pos < 0 || int(pos) >= len(table.Cols) || table.Cols[pos] == nil || types.T(table.Cols[pos].Typ.Id) != types.T_int32 {
 		return empty, false
 	}
 	for _, a := range filter.GetF().GetArgs() {
@@ -249,14 +251,17 @@ func (d *equalityDomain) discount(t objectio.ObjectEntry) {
 	}
 }
 
-func (d *equalityDomain) estimate(memDeletes uint64) (uint64, uint64) {
+func (d *equalityDomain) estimate(memRows, memDeletes uint64) (uint64, uint64) {
 	var known uint64
 	for _, obj := range d.objects {
 		known += obj.rows
 	}
+	// Unflushed rows can introduce keys outside the persisted interval.
+	// Include every entry as a potential match, even superseded versions.
 	width := uint64(d.hi - d.lo + 1)
 	if known <= memDeletes || known-memDeletes > width {
 		return 0, 0
 	}
+	width += memRows
 	return width - (known - memDeletes), width
 }
