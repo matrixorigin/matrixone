@@ -17,6 +17,7 @@ package fileservice
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
@@ -24,7 +25,10 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -103,6 +107,75 @@ func TestMinioSDK(t *testing.T) {
 		})
 	})
 
+}
+
+func TestMinioSDKDeleteBatches(t *testing.T) {
+	const denied = "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>"
+	const partial = "<DeleteResult><Deleted><Key>0</Key></Deleted>"
+	const success = "<DeleteResult/>"
+	const retry = "<Error><Code>SlowDown</Code><Message>retry</Message></Error>"
+	keys := make([]string, 1001)
+	for i := range keys {
+		keys[i] = strconv.Itoa(i)
+	}
+	for _, tc := range []struct {
+		name      string
+		keys      []string
+		responses []string
+		batches   [][]string
+		errCode   string
+	}{
+		{"partial", keys[:6], []string{partial + strings.Repeat(denied, 5) + "</DeleteResult>"}, [][]string{keys[:6]}, "AccessDenied"},
+		{"stop on first batch", keys, []string{denied}, [][]string{keys[:1000]}, "AccessDenied"},
+		{"retry only tail", keys, []string{success, retry, success}, [][]string{keys[:1000], keys[1000:], keys[1000:]}, ""},
+		{"cancel", keys, nil, [][]string{keys[:1000]}, "canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// synctest also checks that all SDK producers and forwarders exit.
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var batches [][]string
+				transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					defer r.Body.Close()
+					var request struct {
+						Keys []string `xml:"Object>Key"`
+					}
+					if err := xml.NewDecoder(r.Body).Decode(&request); err != nil {
+						return nil, err
+					}
+					n := len(batches)
+					batches = append(batches, request.Keys)
+					if tc.responses == nil {
+						cancel()
+						return nil, ctx.Err()
+					}
+					if n >= len(tc.responses) {
+						return nil, errors.New("unexpected delete request")
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK, Request: r, Header: make(http.Header),
+						Body: io.NopCloser(strings.NewReader(tc.responses[n])),
+					}, nil
+				})
+				client, err := minio.New("minio.invalid", &minio.Options{
+					Creds: credentials.NewStaticV4("", "", ""), Region: "us-east-1", Transport: transport, MaxRetries: 1,
+				})
+				require.NoError(t, err)
+				sdk := &MinioSDK{bucket: "bucket", client: client}
+				err = sdk.Delete(ctx, tc.keys...)
+				switch tc.errCode {
+				case "":
+					require.NoError(t, err)
+				case "canceled":
+					require.ErrorIs(t, err, context.Canceled)
+				default:
+					require.Equal(t, tc.errCode, minio.ToErrorResponse(err).Code)
+				}
+				require.Equal(t, tc.batches, batches)
+			})
+		})
+	}
 }
 
 func TestMinioSDKConditionalObjectIdentityReads(t *testing.T) {

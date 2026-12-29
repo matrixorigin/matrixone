@@ -16,6 +16,7 @@ package fileservice
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -534,7 +535,9 @@ func (a *MinioSDK) Delete(
 	err error,
 ) {
 
-	return deleteObjectKeys(ctx, keys, 0, a.deleteSingle, a.deleteObjects)
+	// Finish each S3 request before submitting more keys. A failure in
+	// one batch must not replay successful batches or start the next one.
+	return deleteObjectKeys(ctx, keys, 1000, a.deleteSingle, a.deleteObjects)
 }
 
 func (a *MinioSDK) deleteSingle(ctx context.Context, key string) error {
@@ -1082,20 +1085,32 @@ func (a *MinioSDK) deleteObjects(ctx context.Context, keys ...string) (any, erro
 	return DoWithRetryContext(
 		ctx,
 		"s3 delete objects",
-		func() (any, error) {
+		func() (_ any, err error) {
 			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 				counter.FileService.S3.DeleteMulti.Add(1)
 			}, a.perfCounterSets...)
 			objsCh := make(chan minio.ObjectInfo)
 			errCh := a.client.RemoveObjects(ctx, a.bucket, objsCh, minio.RemoveObjectsOptions{})
-			for _, key := range keys {
-				objsCh <- minio.ObjectInfo{
-					Key: key,
+			// The SDK can report one error per key. Its senders do not
+			// observe cancellation, so drain them before returning or retrying.
+			defer func() {
+				close(objsCh)
+				for failure := range errCh {
+					if err == nil {
+						err = failure.Err
+					}
 				}
-			}
-			close(objsCh)
-			for err := range errCh {
-				return nil, err.Err
+			}()
+			for _, key := range keys {
+				select {
+				case objsCh <- minio.ObjectInfo{Key: key}:
+				case failure := <-errCh:
+					// Validation or a cancelled single-delete fallback
+					// can finish before accepting all input.
+					return nil, cmp.Or(failure.Err, ctx.Err(), io.ErrClosedPipe)
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
 			return nil, nil
 		},
