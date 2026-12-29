@@ -16,6 +16,7 @@ package lockop
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"math"
 	"strings"
@@ -23,847 +24,234 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
-	"golang.org/x/exp/constraints"
 )
 
 var (
-	minUUID = [16]byte{}
-	maxUUID = [16]byte{
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8,
-		math.MaxUint8}
+	maxDecimal64  = decimalLimit(types.T_decimal64, types.Parse64)
+	maxDecimal128 = decimalLimit(types.T_decimal128, types.Parse128)
+	maxDecimal256 = decimalLimit(types.T_decimal256, types.Parse256)
 )
 
-// GetFetchRowsFunc get FetchLockRowsFunc based on primary key type
+func decimalLimit[T any](oid types.T, parse func(string) (T, int32, error)) T {
+	v, _, err := parse(strings.Repeat("9", int(oid.ToType().Width)))
+	if err != nil {
+		panic(fmt.Sprintf("invalid %s lock bound: %v", oid, err))
+	}
+	return v
+}
+
+// GetFetchRowsFunc selects the primary key encoding and table lock bounds.
 func GetFetchRowsFunc(t types.Type) FetchLockRowsFunc {
-	var fetcher FetchLockRowsFunc
 	switch t.Oid {
 	case types.T_bool:
-		fetcher = fetchBoolRows
-	case types.T_bit:
-		fetcher = fetchUint64Rows
+		return fetchBoolRows
 	case types.T_int8:
-		fetcher = fetchInt8Rows
+		return orderedRows((*types.Packer).EncodeInt8, math.MinInt8, math.MaxInt8)
 	case types.T_int16:
-		fetcher = fetchInt16Rows
+		return orderedRows((*types.Packer).EncodeInt16, math.MinInt16, math.MaxInt16)
 	case types.T_int32:
-		fetcher = fetchInt32Rows
+		return orderedRows((*types.Packer).EncodeInt32, math.MinInt32, math.MaxInt32)
 	case types.T_int64:
-		fetcher = fetchInt64Rows
+		return orderedRows((*types.Packer).EncodeInt64, math.MinInt64, math.MaxInt64)
 	case types.T_uint8:
-		fetcher = fetchUint8Rows
+		return orderedRows((*types.Packer).EncodeUint8, 0, math.MaxUint8)
 	case types.T_uint16:
-		fetcher = fetchUint16Rows
+		return orderedRows((*types.Packer).EncodeUint16, 0, math.MaxUint16)
 	case types.T_uint32:
-		fetcher = fetchUint32Rows
-	case types.T_uint64:
-		fetcher = fetchUint64Rows
+		return orderedRows((*types.Packer).EncodeUint32, 0, math.MaxUint32)
+	case types.T_bit, types.T_uint64:
+		return orderedRows((*types.Packer).EncodeUint64, 0, math.MaxUint64)
 	case types.T_float32:
-		fetcher = fetchFloat32Rows
+		return orderedRows(func(p *types.Packer, v float32) {
+			// Both signs of zero must map to the same lock key.
+			if v == 0 {
+				v = 0
+			}
+			p.EncodeFloat32(v)
+		}, -math.MaxFloat32, math.MaxFloat32)
 	case types.T_float64:
-		fetcher = fetchFloat64Rows
+		return orderedRows(func(p *types.Packer, v float64) {
+			if v == 0 {
+				v = 0
+			}
+			p.EncodeFloat64(v)
+		}, -math.MaxFloat64, math.MaxFloat64)
 	case types.T_date:
-		fetcher = fetchDateRows
+		return orderedRows((*types.Packer).EncodeDate, math.MinInt32, math.MaxInt32)
 	case types.T_year:
-		fetcher = fetchYearRows
+		return orderedRows((*types.Packer).EncodeMoYear, math.MinInt16, math.MaxInt16)
 	case types.T_time:
-		fetcher = fetchTimeRows
+		return orderedRows((*types.Packer).EncodeTime, math.MinInt64, math.MaxInt64)
 	case types.T_datetime:
-		fetcher = fetchDateTimeRows
+		return orderedRows((*types.Packer).EncodeDatetime, math.MinInt64, math.MaxInt64)
 	case types.T_timestamp:
-		fetcher = fetchTimestampRows
-	case types.T_decimal64:
-		fetcher = fetchDecimal64Rows
-	case types.T_decimal128:
-		fetcher = fetchDecimal128Rows
-	case types.T_decimal256:
-		fetcher = fetchDecimal256Rows
-	case types.T_uuid:
-		fetcher = fetchUUIDRows
-	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
-		fetcher = fetchVarlenaRows
-		// T_json, T_blob, T_array_float32 etc. cannot be PK.
+		return orderedRows((*types.Packer).EncodeTimestamp, math.MinInt64, math.MaxInt64)
 	case types.T_enum:
-		fetcher = fetchEnumRows
+		return orderedRows((*types.Packer).EncodeEnum, 0, math.MaxUint16)
+	case types.T_decimal64:
+		// Decimal64 stores a signed coefficient in a uint64.
+		return fixedRows((*types.Packer).EncodeDecimal64, maxDecimal64.Minus(), maxDecimal64, types.Decimal64.Less)
+	case types.T_decimal128:
+		return fixedRows((*types.Packer).EncodeDecimal128, maxDecimal128.Minus(), maxDecimal128, types.Decimal128.Less)
+	case types.T_decimal256:
+		return fixedRows((*types.Packer).EncodeDecimal256, maxDecimal256.Minus(), maxDecimal256, types.Decimal256.Less)
+	case types.T_uuid:
+		var high types.Uuid
+		for i := range high {
+			high[i] = math.MaxUint8
+		}
+		return fixedRows(func(p *types.Packer, v types.Uuid) { p.EncodeStringType(v[:]) }, types.Uuid{}, high, types.Uuid.Lt)
+	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
+		return fetchVarlenaRows
 	default:
 		panic(fmt.Sprintf("not support for %s", t.String()))
 	}
-	return func(
-		vec *vector.Vector,
-		packer *types.Packer,
-		tp types.Type,
-		max int,
-		lockTable bool,
-		filter RowsFilter,
-		filterCols []int32,
+}
+
+func orderedRows[T cmp.Ordered](encode func(*types.Packer, T), low, high T) FetchLockRowsFunc {
+	return fixedRows(encode, low, high, func(a, b T) bool { return a < b })
+}
+
+func fixedRows[T any](encode func(*types.Packer, T), low, high T, less func(T, T) bool) FetchLockRowsFunc {
+	return func(vec *vector.Vector, p *types.Packer, _ types.Type, limit int,
+		table bool, filter RowsFilter, cols []int32,
 	) (bool, [][]byte, lock.Granularity) {
-		if !lockTable && vec.IsConstNull() {
-			return false, nil, lock.Granularity_Row
+		if table {
+			return true, [][]byte{packKey(p, encode, low), packKey(p, encode, high)}, lock.Granularity_Range
 		}
-		return fetcher(vec, packer, tp, max, lockTable, filter, filterCols)
-	}
-}
-
-func fetchBoolRows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v bool) []byte {
-		parker.Reset()
-		parker.EncodeBool(v)
-		return parker.Bytes()
-	}
-	return true, [][]byte{fn(false), fn(true)},
-		lock.Granularity_Range
-}
-
-func fetchInt8Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v int8) []byte {
-		parker.Reset()
-		parker.EncodeInt8(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(math.MinInt8)
-		max := fn(math.MaxInt8)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchInt16Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v int16) []byte {
-		parker.Reset()
-		parker.EncodeInt16(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(math.MinInt16)
-		max := fn(math.MaxInt16)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchInt32Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v int32) []byte {
-		parker.Reset()
-		parker.EncodeInt32(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(math.MinInt32)
-		max := fn(math.MaxInt32)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchInt64Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v int64) []byte {
-		parker.Reset()
-		parker.EncodeInt64(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(math.MinInt64)
-		max := fn(math.MaxInt64)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchUint8Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v uint8) []byte {
-		parker.Reset()
-		parker.EncodeUint8(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(0)
-		max := fn(math.MaxUint8)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchUint16Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v uint16) []byte {
-		parker.Reset()
-		parker.EncodeUint16(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(0)
-		max := fn(math.MaxUint16)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchUint32Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v uint32) []byte {
-		parker.Reset()
-		parker.EncodeUint32(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(0)
-		max := fn(math.MaxUint32)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchUint64Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v uint64) []byte {
-		parker.Reset()
-		parker.EncodeUint64(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(0)
-		max := fn(math.MaxUint64)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchFloat32Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v float32) []byte {
-		parker.Reset()
-		if v == 0 {
-			v = 0
+		values := vector.MustFixedColWithTypeCheck[T](vec)
+		if len(values) <= 1 || len(values) <= limit {
+			return fetchRowKeys(vec, p, filter, cols, values, encode)
 		}
-		parker.EncodeFloat32(v)
-		return parker.Bytes()
+		return fixedRange(vec, p, filter, cols, values, encode, less)
 	}
-	if lockTable {
-		min := fn(-math.MaxFloat32)
-		max := fn(math.MaxFloat32)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
 }
 
-func fetchFloat64Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v float64) []byte {
-		parker.Reset()
-		if v == 0 {
-			v = 0
-		}
-		parker.EncodeFloat64(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(-math.MaxFloat64)
-		max := fn(math.MaxFloat64)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchDateRows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v types.Date) []byte {
-		parker.Reset()
-		parker.EncodeDate(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(math.MinInt32)
-		max := fn(math.MaxInt32)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchYearRows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v types.MoYear) []byte {
-		parker.Reset()
-		parker.EncodeMoYear(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(math.MinInt16)
-		max := fn(math.MaxInt16)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchTimeRows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v types.Time) []byte {
-		parker.Reset()
-		parker.EncodeTime(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(math.MinInt64)
-		max := fn(math.MaxInt64)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchEnumRows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v types.Enum) []byte {
-		parker.Reset()
-		parker.EncodeEnum(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(0)
-		max := fn(math.MaxUint16)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchDateTimeRows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v types.Datetime) []byte {
-		parker.Reset()
-		parker.EncodeDatetime(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(math.MinInt64)
-		max := fn(math.MaxInt64)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchTimestampRows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v types.Timestamp) []byte {
-		parker.Reset()
-		parker.EncodeTimestamp(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(math.MinInt64)
-		max := fn(math.MaxInt64)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchDecimal64Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v types.Decimal64) []byte {
-		parker.Reset()
-		parker.EncodeDecimal64(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		maxDecimal64 := types.Decimal64(999999999999999999)
-		min := fn(maxDecimal64.Minus())
-		max := fn(maxDecimal64)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRows(
-		vec,
-		max,
-		fn,
-		filter,
-		filterCols)
-}
-
-func fetchDecimal128Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v types.Decimal128) []byte {
-		parker.Reset()
-		parker.EncodeDecimal128(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		maxDecimal128, _, _ := types.Parse128("99999999999999999999999999999999999999")
-		min := fn(maxDecimal128.Minus())
-		max := fn(maxDecimal128)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRowsWithCompare(
-		vec,
-		max,
-		fn,
-		func(v1, v2 types.Decimal128) int {
-			return v1.Compare(v2)
-		},
-		filter,
-		filterCols,
-	)
-}
-
-func fetchDecimal256Rows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v types.Decimal256) []byte {
-		parker.Reset()
-		parker.EncodeDecimal256(v)
-		return parker.Bytes()
-	}
-	if lockTable {
-		maxDecimal256 := maxDecimal256Value()
-		min := fn(maxDecimal256.Minus())
-		max := fn(maxDecimal256)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRowsWithCompare(
-		vec,
-		max,
-		fn,
-		func(v1, v2 types.Decimal256) int {
-			return v1.Compare(v2)
-		},
-		filter,
-		filterCols,
-	)
-}
-
-func maxDecimal256Value() types.Decimal256 {
-	maxDecimal256, _, err := types.Parse256(strings.Repeat("9", int(types.T_decimal256.ToType().Width)))
-	if err != nil {
-		panic(fmt.Sprintf("failed to build decimal256 lock range: %v", err))
-	}
-	return maxDecimal256
-}
-
-func fetchUUIDRows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v types.Uuid) []byte {
-		parker.Reset()
-		parker.EncodeStringType(v[:])
-		return parker.Bytes()
-	}
-	if lockTable {
-		min := fn(minUUID)
-		max := fn(maxUUID)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-	return fetchFixedRowsWithCompare(
-		vec,
-		max,
-		func(v types.Uuid) []byte {
-			parker.Reset()
-			parker.EncodeStringType(v[:])
-			return parker.Bytes()
-		},
-		func(v1, v2 types.Uuid) int {
-			return bytes.Compare(v1[:], v2[:])
-		},
-		filter,
-		filterCols,
-	)
-}
-
-func fetchVarlenaRows(
-	vec *vector.Vector,
-	parker *types.Packer,
-	tp types.Type,
-	max int,
-	lockTable bool,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	fn := func(v []byte) []byte {
-		parker.Reset()
-		if v == nil {
-			parker.EncodeStringTypeMax()
-		} else {
-			parker.EncodeStringType(v[:])
-		}
-		return parker.Bytes()
-	}
-
-	if lockTable {
-		min := fn([]byte{})
-		max := fn(nil)
-		return true, [][]byte{min, max},
-			lock.Granularity_Range
-	}
-
-	n := vec.Length()
-	data, area := vector.MustVarlenaRawData(vec)
-	if n == 1 {
-		if vec.GetNulls().Contains(0) || filter != nil &&
-			!filter(0, filterCols) {
-			return false, nil, lock.Granularity_Row
-		}
-		return true, [][]byte{fn(data[0].GetByteSlice(area))},
-			lock.Granularity_Row
-	}
-
-	if n > max {
-		var min, max []byte
-		initialized := false
-		applied := 0
-		for i := 0; i < n; i++ {
-			if vec.GetNulls().Contains(uint64(i)) || filter != nil &&
-				!filter(i, filterCols) {
-				continue
-			}
-			applied++
-			v := data[i].GetByteSlice(area)
-			if !initialized {
-				min, max = v, v
-				initialized = true
-				continue
-			}
-			if bytes.Compare(v, min) < 0 {
-				min = v
-			}
-			if bytes.Compare(v, max) > 0 {
-				max = v
-			}
-		}
-
-		if applied == 0 {
-			return false, nil, lock.Granularity_Row
-		}
-		rows := [][]byte{fn(min), fn(max)}
-		if bytes.Equal(rows[0], rows[1]) {
-			return true, rows[:1], lock.Granularity_Row
-		}
-		return true, rows, lock.Granularity_Range
-	}
-	rows := make([][]byte, 0, n)
-	for idx := range data {
-		if vec.GetNulls().Contains(uint64(idx)) || filter != nil &&
-			!filter(idx, filterCols) {
+func fixedRange[T any](vec *vector.Vector, p *types.Packer, filter RowsFilter, cols []int32,
+	values []T, encode func(*types.Packer, T), less func(T, T) bool,
+) (bool, [][]byte, lock.Granularity) {
+	nulls := vec.GetNulls()
+	var min, max T
+	found := false
+	for i, v := range values {
+		if nulls.Contains(uint64(i)) || filter != nil && !filter(i, cols) {
 			continue
 		}
-		rows = append(rows, fn(data[idx].GetByteSlice(area)))
-	}
-	return len(rows) > 0, rows, lock.Granularity_Row
-}
-
-func fetchFixedRows[T constraints.Ordered](
-	vec *vector.Vector,
-	max int,
-	fn func(v T) []byte,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	return fetchFixedRowsWithCompare(
-		vec,
-		max,
-		fn,
-		func(v1, v2 T) int {
-			if v1 < v2 {
-				return -1
-			} else if v1 > v2 {
-				return 1
-			}
-			return 0
-		},
-		filter,
-		filterCols,
-	)
-}
-
-func fetchFixedRowsWithCompare[T any](
-	vec *vector.Vector,
-	max int,
-	fn func(v T) []byte,
-	compare func(a, b T) int,
-	filter RowsFilter,
-	filterCols []int32) (bool, [][]byte, lock.Granularity) {
-	n := vec.Length()
-	values := vector.MustFixedColWithTypeCheck[T](vec)
-	if n == 1 {
-		if vec.GetNulls().Contains(0) || filter != nil && !filter(0, filterCols) {
-			return false, nil, lock.Granularity_Row
-		}
-		return true, [][]byte{fn(values[0])}, lock.Granularity_Row
-	}
-	if n > max {
-		var min, max T
-		initialized := false
-		applied := 0
-		for row, v := range values {
-			if vec.GetNulls().Contains(uint64(row)) || filter != nil &&
-				!filter(row, filterCols) {
-				continue
-			}
-			applied++
-			if !initialized {
-				min, max = v, v
-				initialized = true
-				continue
-			}
-			if compare(v, min) < 0 {
-				min = v
-			}
-			if compare(v, max) > 0 {
-				max = v
-			}
-		}
-
-		if applied == 0 {
-			return false, nil, lock.Granularity_Row
-		}
-		rows := [][]byte{fn(min), fn(max)}
-		if bytes.Equal(rows[0], rows[1]) {
-			return true, rows[:1], lock.Granularity_Row
-		}
-		return true, rows, lock.Granularity_Range
-	}
-	rows := make([][]byte, 0, n)
-	for row, v := range values {
-		if vec.GetNulls().Contains(uint64(row)) || filter != nil &&
-			!filter(row, filterCols) {
+		if !found {
+			min, max = v, v
+			found = true
 			continue
 		}
-		rows = append(rows, fn(v))
+		if less(v, min) {
+			min = v
+		}
+		if less(max, v) {
+			max = v
+		}
+	}
+	if !found {
+		return false, nil, lock.Granularity_Row
+	}
+	return keyRange(packKey(p, encode, min), packKey(p, encode, max))
+}
+
+func packKey[T any](p *types.Packer, encode func(*types.Packer, T), value T) []byte {
+	p.Reset()
+	encode(p, value)
+	return p.Bytes()
+}
+
+func fetchBoolRows(vec *vector.Vector, p *types.Packer, _ types.Type, _ int,
+	table bool, filter RowsFilter, cols []int32,
+) (bool, [][]byte, lock.Granularity) {
+	if !table && !hasSelectedRow(vec, filter, cols) {
+		return false, nil, lock.Granularity_Row
+	}
+	return true, [][]byte{
+		packKey(p, (*types.Packer).EncodeBool, false),
+		packKey(p, (*types.Packer).EncodeBool, true),
+	}, lock.Granularity_Range
+}
+
+func fetchVarlenaRows(vec *vector.Vector, p *types.Packer, _ types.Type, limit int,
+	table bool, filter RowsFilter, cols []int32,
+) (bool, [][]byte, lock.Granularity) {
+	if table {
+		low := packKey(p, (*types.Packer).EncodeStringType, []byte{})
+		p.Reset()
+		p.EncodeStringTypeMax()
+		return true, [][]byte{low, p.Bytes()}, lock.Granularity_Range
+	}
+	area := vec.GetArea()
+	data := vector.MustFixedColWithTypeCheck[types.Varlena](vec)
+	if len(data) <= 1 || len(data) <= limit {
+		return fetchRowKeys(vec, p, filter, cols, data, func(p *types.Packer, v types.Varlena) {
+			p.EncodeStringType(v.GetByteSlice(area))
+		})
+	}
+
+	// Decode each header once and compare the borrowed slices directly.
+	var low, high []byte
+	found := false
+	nulls := vec.GetNulls()
+	for i := range data {
+		if nulls.Contains(uint64(i)) || filter != nil && !filter(i, cols) {
+			continue
+		}
+		v := data[i].GetByteSlice(area)
+		if !found {
+			low, high = v, v
+			found = true
+		} else if bytes.Compare(v, low) < 0 {
+			low = v
+		} else if bytes.Compare(v, high) > 0 {
+			high = v
+		}
+	}
+	if !found {
+		return false, nil, lock.Granularity_Row
+	}
+	return keyRange(packKey(p, (*types.Packer).EncodeStringType, low), packKey(p, (*types.Packer).EncodeStringType, high))
+}
+
+func keyRange(low, high []byte) (bool, [][]byte, lock.Granularity) {
+	if bytes.Equal(low, high) {
+		return true, [][]byte{low}, lock.Granularity_Row
+	}
+	return true, [][]byte{low, high}, lock.Granularity_Range
+}
+
+func hasSelectedRow(vec *vector.Vector, filter RowsFilter, cols []int32) bool {
+	if vec.IsConstNull() {
+		return false
+	}
+	for i := range vec.Length() {
+		if !vec.IsNull(uint64(i)) && (filter == nil || filter(i, cols)) {
+			return true
+		}
+	}
+	return false
+}
+
+func fetchRowKeys[T any](vec *vector.Vector, p *types.Packer, filter RowsFilter, cols []int32,
+	values []T, encode func(*types.Packer, T),
+) (bool, [][]byte, lock.Granularity) {
+	// A constant has one physical key but its rows can belong to different partitions.
+	if len(values) <= 1 {
+		if len(values) == 0 || !hasSelectedRow(vec, filter, cols) {
+			return false, nil, lock.Granularity_Row
+		}
+		return true, [][]byte{packKey(p, encode, values[0])}, lock.Granularity_Row
+	}
+	nulls := vec.GetNulls()
+	rows := make([][]byte, 0, len(values))
+	for i, v := range values {
+		if nulls.Contains(uint64(i)) || filter != nil && !filter(i, cols) {
+			continue
+		}
+		p.Reset()
+		encode(p, v)
+		rows = append(rows, p.Bytes())
 	}
 	return len(rows) > 0, rows, lock.Granularity_Row
 }

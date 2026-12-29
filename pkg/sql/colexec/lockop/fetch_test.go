@@ -17,1480 +17,208 @@ package lockop
 import (
 	"bytes"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+func TestFetchFixedRows(t *testing.T) {
+	testFixedKeys(t, types.T_bit, []uint64{1, 0, 2}, 0, math.MaxUint64, (*types.Packer).EncodeUint64)
+	testFixedKeys(t, types.T_int8, []int8{1, 0, 2}, math.MinInt8, math.MaxInt8, (*types.Packer).EncodeInt8)
+	testFixedKeys(t, types.T_int16, []int16{1, 0, 2}, math.MinInt16, math.MaxInt16, (*types.Packer).EncodeInt16)
+	testFixedKeys(t, types.T_int32, []int32{1, 0, 2}, math.MinInt32, math.MaxInt32, (*types.Packer).EncodeInt32)
+	testFixedKeys(t, types.T_int64, []int64{1, 0, 2}, math.MinInt64, math.MaxInt64, (*types.Packer).EncodeInt64)
+	testFixedKeys(t, types.T_uint8, []uint8{1, 0, 2}, 0, math.MaxUint8, (*types.Packer).EncodeUint8)
+	testFixedKeys(t, types.T_uint16, []uint16{1, 0, 2}, 0, math.MaxUint16, (*types.Packer).EncodeUint16)
+	testFixedKeys(t, types.T_uint32, []uint32{1, 0, 2}, 0, math.MaxUint32, (*types.Packer).EncodeUint32)
+	testFixedKeys(t, types.T_uint64, []uint64{1, 0, 2}, 0, math.MaxUint64, (*types.Packer).EncodeUint64)
+	testFixedKeys(t, types.T_float32, []float32{0.1, 0, 0.2}, -math.MaxFloat32, math.MaxFloat32, (*types.Packer).EncodeFloat32)
+	testFixedKeys(t, types.T_float64, []float64{0.1, 0, 0.2}, -math.MaxFloat64, math.MaxFloat64, (*types.Packer).EncodeFloat64)
+	testFixedKeys(t, types.T_date, []types.Date{1, 0, 2}, math.MinInt32, math.MaxInt32, (*types.Packer).EncodeDate)
+	testFixedKeys(t, types.T_year, []types.MoYear{1, 0, 2}, math.MinInt16, math.MaxInt16, (*types.Packer).EncodeMoYear)
+	testFixedKeys(t, types.T_time, []types.Time{1, 0, 2}, math.MinInt64, math.MaxInt64, (*types.Packer).EncodeTime)
+	testFixedKeys(t, types.T_datetime, []types.Datetime{1, 0, 2}, math.MinInt64, math.MaxInt64, (*types.Packer).EncodeDatetime)
+	testFixedKeys(t, types.T_timestamp, []types.Timestamp{1, 0, 2}, math.MinInt64, math.MaxInt64, (*types.Packer).EncodeTimestamp)
+	testFixedKeys(t, types.T_enum, []types.Enum{1, 0, 2}, 0, math.MaxUint16, (*types.Packer).EncodeEnum)
+
+	max64 := types.Decimal64(999999999999999999)
+	testFixedKeys(t, types.T_decimal64, []types.Decimal64{1, 0, 2}, max64.Minus(), max64, (*types.Packer).EncodeDecimal64)
+	max128, _, err := types.Parse128(strings.Repeat("9", 38))
+	require.NoError(t, err)
+	testFixedKeys(t, types.T_decimal128, []types.Decimal128{{B0_63: 1, B64_127: 1}, {}, {B0_63: 2, B64_127: 2}},
+		max128.Minus(), max128, (*types.Packer).EncodeDecimal128)
+	max256, _, err := types.Parse256(strings.Repeat("9", 76))
+	require.NoError(t, err)
+	testFixedKeys(t, types.T_decimal256, []types.Decimal256{
+		{B0_63: 1, B64_127: 1, B128_191: 1, B192_255: 1}, {}, {B0_63: 2, B64_127: 2, B128_191: 2, B192_255: 2}},
+		max256.Minus(), max256, (*types.Packer).EncodeDecimal256)
+	var maxID types.Uuid
+	copy(maxID[:], bytes.Repeat([]byte{0xff}, len(maxID)))
+	testFixedKeys(t, types.T_uuid, []types.Uuid{{1}, {}, {2}}, types.Uuid{}, maxID,
+		func(p *types.Packer, v types.Uuid) { p.EncodeStringType(v[:]) })
+}
+
+func testFixedKeys[T any](t *testing.T, oid types.T, values []T, low, high T, encode func(*types.Packer, T)) {
+	t.Helper()
+	testLockKeys(t, oid.ToType(), values, low, high, encode, vector.AppendFixedList[T])
+}
+
+func TestFetchStringRows(t *testing.T) {
+	for _, oid := range []types.T{types.T_char, types.T_varchar, types.T_binary, types.T_varbinary} {
+		testLockKeys(t, types.New(oid, 2, 0), [][]byte{{1}, {0}, {2}}, []byte{}, nil, func(p *types.Packer, v []byte) {
+			if v == nil {
+				p.EncodeStringTypeMax()
+			} else {
+				p.EncodeStringType(v)
+			}
+		}, vector.AppendBytesList)
+	}
+}
+
+// The first two keys are out of order. The third would extend the range if the filter let it through.
+func testLockKeys[T any](t *testing.T, tp types.Type, values []T, low, high T,
+	encode func(*types.Packer, T), appendList func(*vector.Vector, []T, []bool, *mpool.MPool) error) {
+	t.Helper()
+	t.Run(tp.Oid.String(), func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		v := vector.NewVec(tp)
+		defer v.Free(mp)
+		p := types.NewPacker()
+		defer p.Close()
+		key := func(x T) []byte {
+			p.Reset()
+			encode(p, x)
+			return p.Bytes()
+		}
+		first, second := key(values[0]), key(values[1])
+		bounds := [][]byte{key(low), key(high)}
+		require.Negative(t, bytes.Compare(bounds[0], bounds[1]))
+		fetch := GetFetchRowsFunc(tp)
+		check := func(limit int, table bool, filter RowsFilter, cols []int32, kind lock.Granularity, want ...[]byte) {
+			t.Helper()
+			ok, rows, g := fetch(v, p, tp, limit, table, filter, cols)
+			require.Equal(t, len(want) > 0, ok)
+			require.Equal(t, kind, g)
+			require.Len(t, rows, len(want))
+			for i, k := range want {
+				require.Equal(t, k, rows[i])
+			}
+		}
+		check(1, false, nil, nil, lock.Granularity_Row)
+		require.NoError(t, appendList(v, values[:1], nil, mp))
+		check(1, false, nil, nil, lock.Granularity_Row, first)
+		require.NoError(t, appendList(v, values[1:2], nil, mp))
+		check(2, false, nil, nil, lock.Granularity_Row, first, second)
+		check(1, false, nil, nil, lock.Granularity_Range, second, first)
+		check(2, true, nil, nil, lock.Granularity_Range, bounds...)
+
+		require.NoError(t, appendList(v, values[2:], nil, mp))
+		filter := getRowsFilter(1, []uint64{1, 2})
+		partial := []int32{0, 0, 1}
+		check(3, false, filter, partial, lock.Granularity_Row, first, second)
+		check(2, false, filter, partial, lock.Granularity_Range, second, first)
+		check(3, true, filter, partial, lock.Granularity_Range, bounds...)
+		none := []int32{1, 1, 1}
+		check(3, false, filter, none, lock.Granularity_Row)
+		check(2, false, filter, none, lock.Granularity_Row)
+		check(2, false, filter, []int32{1, 0, 1}, lock.Granularity_Row, second)
+		check(3, true, filter, none, lock.Granularity_Range, bounds...)
+	})
+}
+
 func TestFetchBoolRows(t *testing.T) {
-	values := []bool{false, true}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_bool, 0, 0),
-		values,
-		lock.Granularity_Range,
-		values,
-		values,
-		values,
-		func(packer *types.Packer, v bool) {
-			packer.EncodeBool(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchBitRows(t *testing.T) {
-	values := []uint64{1, 0}
-	expectRangeValues := []uint64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_bit, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]uint64{0, math.MaxUint64},
-		func(packer *types.Packer, v uint64) {
-			packer.EncodeUint64(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchBitRowsWithFilter(t *testing.T) {
-	values := []uint64{1, 0, 2}
-	expectRangeValues := []uint64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_bit, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]uint64{0, math.MaxUint64},
-		func(packer *types.Packer, v uint64) {
-			packer.EncodeUint64(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchBitRowsWithFilterAll(t *testing.T) {
-	values := []uint64{1, 0, 2}
-	expectRangeValues := []uint64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_bit, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]uint64{0, math.MaxUint64},
-		func(packer *types.Packer, v uint64) {
-			packer.EncodeUint64(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchInt8Rows(t *testing.T) {
-	values := []int8{1, 0}
-	expectRangeValues := []int8{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int8, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]int8{math.MinInt8, math.MaxInt8},
-		func(packer *types.Packer, v int8) {
-			packer.EncodeInt8(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchInt8RowsWithFilter(t *testing.T) {
-	values := []int8{1, 0, 2}
-	expectRangeValues := []int8{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int8, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]int8{math.MinInt8, math.MaxInt8},
-		func(packer *types.Packer, v int8) {
-			packer.EncodeInt8(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchInt8RowsWithFilterAll(t *testing.T) {
-	values := []int8{1, 0, 2}
-	expectRangeValues := []int8{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int8, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]int8{math.MinInt8, math.MaxInt8},
-		func(packer *types.Packer, v int8) {
-			packer.EncodeInt8(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchInt16Rows(t *testing.T) {
-	values := []int16{1, 0}
-	expectRangeValues := []int16{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int16, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]int16{math.MinInt16, math.MaxInt16},
-		func(packer *types.Packer, v int16) {
-			packer.EncodeInt16(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchInt16RowsWithFilter(t *testing.T) {
-	values := []int16{1, 0, 2}
-	expectRangeValues := []int16{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int16, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]int16{math.MinInt16, math.MaxInt16},
-		func(packer *types.Packer, v int16) {
-			packer.EncodeInt16(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchInt16RowsWithFilterAll(t *testing.T) {
-	values := []int16{1, 0, 2}
-	expectRangeValues := []int16{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int16, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]int16{math.MinInt16, math.MaxInt16},
-		func(packer *types.Packer, v int16) {
-			packer.EncodeInt16(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchInt32Rows(t *testing.T) {
-	values := []int32{1, 0}
-	expectRangeValues := []int32{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int32, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]int32{math.MinInt32, math.MaxInt32},
-		func(packer *types.Packer, v int32) {
-			packer.EncodeInt32(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchInt32RowsWithFilter(t *testing.T) {
-	values := []int32{1, 0, 2}
-	expectRangeValues := []int32{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int32, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]int32{math.MinInt32, math.MaxInt32},
-		func(packer *types.Packer, v int32) {
-			packer.EncodeInt32(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchInt32RowsWithFilterAll(t *testing.T) {
-	values := []int32{1, 0, 2}
-	expectRangeValues := []int32{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int32, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]int32{math.MinInt32, math.MaxInt32},
-		func(packer *types.Packer, v int32) {
-			packer.EncodeInt32(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchInt64Rows(t *testing.T) {
-	values := []int64{1, 0}
-	expectRangeValues := []int64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]int64{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v int64) {
-			packer.EncodeInt64(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchInt64RowsWithFilter(t *testing.T) {
-	values := []int64{1, 0, 2}
-	expectRangeValues := []int64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]int64{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v int64) {
-			packer.EncodeInt64(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchInt64RowsWithFilterAll(t *testing.T) {
-	values := []int64{1, 0, 2}
-	expectRangeValues := []int64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]int64{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v int64) {
-			packer.EncodeInt64(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchUint8Rows(t *testing.T) {
-	values := []uint8{1, 0}
-	expectRangeValues := []uint8{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint8, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]uint8{0, math.MaxUint8},
-		func(packer *types.Packer, v uint8) {
-			packer.EncodeUint8(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchUint8RowsWithFilter(t *testing.T) {
-	values := []uint8{1, 0, 2}
-	expectRangeValues := []uint8{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint8, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]uint8{0, math.MaxUint8},
-		func(packer *types.Packer, v uint8) {
-			packer.EncodeUint8(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchUint8RowsWithFilterAll(t *testing.T) {
-	values := []uint8{1, 0, 2}
-	expectRangeValues := []uint8{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint8, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]uint8{0, math.MaxUint8},
-		func(packer *types.Packer, v uint8) {
-			packer.EncodeUint8(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchUint16Rows(t *testing.T) {
-	values := []uint16{1, 0}
-	expectRangeValues := []uint16{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint16, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]uint16{0, math.MaxUint16},
-		func(packer *types.Packer, v uint16) {
-			packer.EncodeUint16(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchUint16RowsWithFilter(t *testing.T) {
-	values := []uint16{1, 0, 2}
-	expectRangeValues := []uint16{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint16, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]uint16{0, math.MaxUint16},
-		func(packer *types.Packer, v uint16) {
-			packer.EncodeUint16(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchUint16RowsWithFilterAll(t *testing.T) {
-	values := []uint16{1, 0, 2}
-	expectRangeValues := []uint16{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint16, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]uint16{0, math.MaxUint16},
-		func(packer *types.Packer, v uint16) {
-			packer.EncodeUint16(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchUint32Rows(t *testing.T) {
-	values := []uint32{1, 0}
-	expectRangeValues := []uint32{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint32, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]uint32{0, math.MaxUint32},
-		func(packer *types.Packer, v uint32) {
-			packer.EncodeUint32(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchUint32RowsWithFilter(t *testing.T) {
-	values := []uint32{1, 0, 2}
-	expectRangeValues := []uint32{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint32, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]uint32{0, math.MaxUint32},
-		func(packer *types.Packer, v uint32) {
-			packer.EncodeUint32(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchUint32RowsWithFilterAll(t *testing.T) {
-	values := []uint32{1, 0, 2}
-	expectRangeValues := []uint32{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint32, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]uint32{0, math.MaxUint32},
-		func(packer *types.Packer, v uint32) {
-			packer.EncodeUint32(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchUint64Rows(t *testing.T) {
-	values := []uint64{1, 0}
-	expectRangeValues := []uint64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]uint64{0, math.MaxUint64},
-		func(packer *types.Packer, v uint64) {
-			packer.EncodeUint64(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchUint64RowsWithFilter(t *testing.T) {
-	values := []uint64{1, 0, 2}
-	expectRangeValues := []uint64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]uint64{0, math.MaxUint64},
-		func(packer *types.Packer, v uint64) {
-			packer.EncodeUint64(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchUint64RowsWithFilterAll(t *testing.T) {
-	values := []uint64{1, 0, 2}
-	expectRangeValues := []uint64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uint64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]uint64{0, math.MaxUint64},
-		func(packer *types.Packer, v uint64) {
-			packer.EncodeUint64(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchFloat32Rows(t *testing.T) {
-	values := []float32{0.1, float32(math.Copysign(0, -1))}
-	expectRangeValues := []float32{0.0, 0.1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_float32, 0, 0),
-		values,
-		lock.Granularity_Row,
-		[]float32{0.1, 0},
-		expectRangeValues,
-		[]float32{-math.MaxFloat32, math.MaxFloat32},
-		func(packer *types.Packer, v float32) {
-			packer.EncodeFloat32(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchFloat32RowsWithFilter(t *testing.T) {
-	values := []float32{0.1, 0.0, 0.2}
-	expectRangeValues := []float32{0.0, 0.1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_float32, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]float32{-math.MaxFloat32, math.MaxFloat32},
-		func(packer *types.Packer, v float32) {
-			packer.EncodeFloat32(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchFloat32RowsWithFilterAll(t *testing.T) {
-	values := []float32{0.1, 0.0, 0.2}
-	expectRangeValues := []float32{0.0, 0.1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_float32, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]float32{-math.MaxFloat32, math.MaxFloat32},
-		func(packer *types.Packer, v float32) {
-			packer.EncodeFloat32(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchFloat64Rows(t *testing.T) {
-	values := []float64{0.1, float64(math.Copysign(0, -1))}
-	expectRangeValues := []float64{0.0, 0.1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_float64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		[]float64{0.1, 0},
-		expectRangeValues,
-		[]float64{-math.MaxFloat64, math.MaxFloat64},
-		func(packer *types.Packer, v float64) {
-			packer.EncodeFloat64(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchFloat64RowsWithFilter(t *testing.T) {
-	values := []float64{0.1, 0.0, 0.2}
-	expectRangeValues := []float64{0.0, 0.1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_float64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]float64{-math.MaxFloat64, math.MaxFloat64},
-		func(packer *types.Packer, v float64) {
-			packer.EncodeFloat64(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchFloat64RowsWithFilterAll(t *testing.T) {
-	values := []float64{0.1, 0.0, 0.2}
-	expectRangeValues := []float64{0.0, 0.1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_float64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]float64{-math.MaxFloat64, math.MaxFloat64},
-		func(packer *types.Packer, v float64) {
-			packer.EncodeFloat64(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchDateRows(t *testing.T) {
-	values := []types.Date{1, 0}
-	expectRangeValues := []types.Date{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_date, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]types.Date{math.MinInt32, math.MaxInt32},
-		func(packer *types.Packer, v types.Date) {
-			packer.EncodeDate(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchDateRowsWithFilter(t *testing.T) {
-	values := []types.Date{1, 0, 2}
-	expectRangeValues := []types.Date{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_date, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Date{math.MinInt32, math.MaxInt32},
-		func(packer *types.Packer, v types.Date) {
-			packer.EncodeDate(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchDateRowsWithFilterAll(t *testing.T) {
-	values := []types.Date{1, 0, 2}
-	expectRangeValues := []types.Date{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_date, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Date{math.MinInt32, math.MaxInt32},
-		func(packer *types.Packer, v types.Date) {
-			packer.EncodeDate(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchTimeRows(t *testing.T) {
-	values := []types.Time{1, 0}
-	expectRangeValues := []types.Time{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_time, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]types.Time{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v types.Time) {
-			packer.EncodeTime(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchTimeRowsWithFilter(t *testing.T) {
-	values := []types.Time{1, 0, 2}
-	expectRangeValues := []types.Time{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_time, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Time{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v types.Time) {
-			packer.EncodeTime(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchTimeRowsWithFilterAll(t *testing.T) {
-	values := []types.Time{1, 0, 2}
-	expectRangeValues := []types.Time{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_time, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Time{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v types.Time) {
-			packer.EncodeTime(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchDateTimeRows(t *testing.T) {
-	values := []types.Datetime{1, 0}
-	expectRangeValues := []types.Datetime{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_datetime, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]types.Datetime{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v types.Datetime) {
-			packer.EncodeDatetime(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchDateTimeRowsWithFilter(t *testing.T) {
-	values := []types.Datetime{1, 0, 2}
-	expectRangeValues := []types.Datetime{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_datetime, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Datetime{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v types.Datetime) {
-			packer.EncodeDatetime(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchDateTimeRowsWithFilterAll(t *testing.T) {
-	values := []types.Datetime{1, 0, 2}
-	expectRangeValues := []types.Datetime{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_datetime, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Datetime{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v types.Datetime) {
-			packer.EncodeDatetime(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchTimestampRows(t *testing.T) {
-	values := []types.Timestamp{1, 0}
-	expectRangeValues := []types.Timestamp{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_timestamp, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]types.Timestamp{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v types.Timestamp) {
-			packer.EncodeTimestamp(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchTimestampRowsWithFilter(t *testing.T) {
-	values := []types.Timestamp{1, 0, 2}
-	expectRangeValues := []types.Timestamp{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_timestamp, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Timestamp{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v types.Timestamp) {
-			packer.EncodeTimestamp(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchTimestampRowsWithFilterAll(t *testing.T) {
-	values := []types.Timestamp{1, 0, 2}
-	expectRangeValues := []types.Timestamp{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_timestamp, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Timestamp{math.MinInt64, math.MaxInt64},
-		func(packer *types.Packer, v types.Timestamp) {
-			packer.EncodeTimestamp(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchDecimal64Rows(t *testing.T) {
-	max := types.Decimal64(999999999999999999)
-	min := max.Minus()
-	values := []types.Decimal64{1, 0}
-	expectRangeValues := []types.Decimal64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_decimal64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]types.Decimal64{min, max},
-		func(packer *types.Packer, v types.Decimal64) {
-			packer.EncodeDecimal64(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchDecimal64RowsWithFilter(t *testing.T) {
-	max := types.Decimal64(999999999999999999)
-	min := max.Minus()
-	values := []types.Decimal64{1, 0, 2}
-	expectRangeValues := []types.Decimal64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_decimal64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Decimal64{min, max},
-		func(packer *types.Packer, v types.Decimal64) {
-			packer.EncodeDecimal64(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchDecimal64RowsWithFilterAll(t *testing.T) {
-	max := types.Decimal64(999999999999999999)
-	min := max.Minus()
-	values := []types.Decimal64{1, 0, 2}
-	expectRangeValues := []types.Decimal64{0, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_decimal64, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Decimal64{min, max},
-		func(packer *types.Packer, v types.Decimal64) {
-			packer.EncodeDecimal64(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchDecimal128Rows(t *testing.T) {
-	max, _, _ := types.Parse128("99999999999999999999999999999999999999")
-	min := max.Minus()
-	values := []types.Decimal128{{B0_63: 1, B64_127: 1}, {B0_63: 0, B64_127: 0}}
-	expectRangeValues := []types.Decimal128{{B0_63: 0, B64_127: 0}, {B0_63: 1, B64_127: 1}}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_decimal128, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]types.Decimal128{min, max},
-		func(packer *types.Packer, v types.Decimal128) {
-			packer.EncodeDecimal128(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchDecimal128RowsWithFilter(t *testing.T) {
-	max, _, _ := types.Parse128("99999999999999999999999999999999999999")
-	min := max.Minus()
-	values := []types.Decimal128{{B0_63: 1, B64_127: 1}, {B0_63: 0, B64_127: 0}, {B0_63: 2, B64_127: 2}}
-	expectRangeValues := []types.Decimal128{{B0_63: 0, B64_127: 0}, {B0_63: 1, B64_127: 1}}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_decimal128, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Decimal128{min, max},
-		func(packer *types.Packer, v types.Decimal128) {
-			packer.EncodeDecimal128(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchDecimal128RowsWithFilterAll(t *testing.T) {
-	max, _, _ := types.Parse128("99999999999999999999999999999999999999")
-	min := max.Minus()
-	values := []types.Decimal128{{B0_63: 1, B64_127: 1}, {B0_63: 0, B64_127: 0}, {B0_63: 2, B64_127: 2}}
-	expectRangeValues := []types.Decimal128{{B0_63: 0, B64_127: 0}, {B0_63: 1, B64_127: 1}}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_decimal128, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Decimal128{min, max},
-		func(packer *types.Packer, v types.Decimal128) {
-			packer.EncodeDecimal128(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchDecimal256Rows(t *testing.T) {
-	max := maxDecimal256Value()
-	min := max.Minus()
-	values := []types.Decimal256{
-		{B0_63: 1, B64_127: 1, B128_191: 1, B192_255: 1},
-		{B0_63: 0, B64_127: 0, B128_191: 0, B192_255: 0},
-	}
-	expectRangeValues := []types.Decimal256{
-		{B0_63: 0, B64_127: 0, B128_191: 0, B192_255: 0},
-		{B0_63: 1, B64_127: 1, B128_191: 1, B192_255: 1},
-	}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_decimal256, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]types.Decimal256{min, max},
-		func(packer *types.Packer, v types.Decimal256) {
-			packer.EncodeDecimal256(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchDecimal256RowsWithFilter(t *testing.T) {
-	max := maxDecimal256Value()
-	min := max.Minus()
-	values := []types.Decimal256{
-		{B0_63: 1, B64_127: 1, B128_191: 1, B192_255: 1},
-		{B0_63: 0, B64_127: 0, B128_191: 0, B192_255: 0},
-		{B0_63: 2, B64_127: 2, B128_191: 2, B192_255: 2},
-	}
-	expectRangeValues := []types.Decimal256{
-		{B0_63: 0, B64_127: 0, B128_191: 0, B192_255: 0},
-		{B0_63: 1, B64_127: 1, B128_191: 1, B192_255: 1},
-	}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_decimal256, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Decimal256{min, max},
-		func(packer *types.Packer, v types.Decimal256) {
-			packer.EncodeDecimal256(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchDecimal256RowsWithFilterAll(t *testing.T) {
-	max := maxDecimal256Value()
-	min := max.Minus()
-	values := []types.Decimal256{
-		{B0_63: 1, B64_127: 1, B128_191: 1, B192_255: 1},
-		{B0_63: 0, B64_127: 0, B128_191: 0, B192_255: 0},
-		{B0_63: 2, B64_127: 2, B128_191: 2, B192_255: 2},
-	}
-	expectRangeValues := []types.Decimal256{
-		{B0_63: 0, B64_127: 0, B128_191: 0, B192_255: 0},
-		{B0_63: 1, B64_127: 1, B128_191: 1, B192_255: 1},
-	}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_decimal256, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Decimal256{min, max},
-		func(packer *types.Packer, v types.Decimal256) {
-			packer.EncodeDecimal256(v)
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchUUIDRows(t *testing.T) {
-	values := []types.Uuid{[16]byte{1}, [16]byte{}}
-	expectRangeValues := []types.Uuid{[16]byte{}, [16]byte{1}}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uuid, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[]types.Uuid{minUUID, maxUUID},
-		func(packer *types.Packer, v types.Uuid) {
-			packer.EncodeStringType(v[:])
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func TestFetchUUIDRowsWithFilter(t *testing.T) {
-	values := []types.Uuid{[16]byte{1}, [16]byte{}, [16]byte{2}}
-	expectRangeValues := []types.Uuid{[16]byte{}, [16]byte{1}}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uuid, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Uuid{minUUID, maxUUID},
-		func(packer *types.Packer, v types.Uuid) {
-			packer.EncodeStringType(v[:])
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-		false,
-	)
-}
-
-func TestFetchUUIDRowsWithFilterAll(t *testing.T) {
-	values := []types.Uuid{[16]byte{1}, [16]byte{}, [16]byte{2}}
-	expectRangeValues := []types.Uuid{[16]byte{}, [16]byte{1}}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_uuid, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[]types.Uuid{minUUID, maxUUID},
-		func(packer *types.Packer, v types.Uuid) {
-			packer.EncodeStringType(v[:])
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{1, 1, 1},
-		true,
-	)
-}
-
-func TestFetchCharRows(t *testing.T) {
-	values := [][]byte{{1}, {0}}
-	expectRangeValues := [][]byte{{0}, {1}}
-	runFetchBytesRowsTest(
-		t,
-		types.New(types.T_char, 2, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[][]byte{{}, nil},
-		func(packer *types.Packer, v []byte) {
-			if v == nil {
-				packer.EncodeStringTypeMax()
-			} else {
-				packer.EncodeStringType(v)
-			}
-		},
-		nil,
-		nil,
-	)
-}
-
-func TestFetchCharRowsWithFilter(t *testing.T) {
-	values := [][]byte{{1}, {0}, {2}}
-	expectRangeValues := [][]byte{{0}, {1}}
-	runFetchBytesRowsTest(
-		t,
-		types.New(types.T_char, 2, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[][]byte{{}, nil},
-		func(packer *types.Packer, v []byte) {
-			if v == nil {
-				packer.EncodeStringTypeMax()
-			} else {
-				packer.EncodeStringType(v)
-			}
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-	)
-}
-
-func TestFetchVarcharRows(t *testing.T) {
-	values := [][]byte{{1}, {0}}
-	expectRangeValues := [][]byte{{0}, {1}}
-	runFetchBytesRowsTest(
-		t,
-		types.New(types.T_varchar, 2, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		expectRangeValues,
-		[][]byte{{}, nil},
-		func(packer *types.Packer, v []byte) {
-			if v == nil {
-				packer.EncodeStringTypeMax()
-			} else {
-				packer.EncodeStringType(v)
-			}
-		},
-		nil,
-		nil,
-	)
-}
-
-func TestFetchVarcharRowsWithFilter(t *testing.T) {
-	values := [][]byte{{1}, {0}, {2}}
-	expectRangeValues := [][]byte{{0}, {1}}
-	runFetchBytesRowsTest(
-		t,
-		types.New(types.T_varchar, 2, 0),
-		values,
-		lock.Granularity_Row,
-		values[:2],
-		expectRangeValues,
-		[][]byte{{}, nil},
-		func(packer *types.Packer, v []byte) {
-			if v == nil {
-				packer.EncodeStringTypeMax()
-			} else {
-				packer.EncodeStringType(v)
-			}
-		},
-		getRowsFilter(1, []uint64{1, 2}),
-		[]int32{0, 0, 1},
-	)
-}
-
-func TestFetchRangeWithSameMinAndMax(t *testing.T) {
-	values := []int16{1, 1}
-	runFetchRowsTest(
-		t,
-		types.New(types.T_int16, 0, 0),
-		values,
-		lock.Granularity_Row,
-		values,
-		values[:1],
-		[]int16{math.MinInt16, math.MaxInt16},
-		func(packer *types.Packer, v int16) {
-			packer.EncodeInt16(v)
-		},
-		nil,
-		nil,
-		false,
-	)
-}
-
-func runFetchRowsTest[T any](
-	t *testing.T,
-	tp types.Type,
-	values []T,
-	expectG lock.Granularity,
-	expectValues []T,
-	expectRangeValues []T,
-	expectLockTableValues []T,
-	fn func(*types.Packer, T),
-	filter RowsFilter,
-	filterCols []int32,
-	filterAll bool) {
-	runFetchRowsTestWithAppendFunc(
-		t,
-		tp,
-		values,
-		expectG,
-		expectValues,
-		expectRangeValues,
-		expectLockTableValues,
-		fn,
-		func(vec *vector.Vector, mp *mpool.MPool) {
-			vector.AppendFixedList(vec, values, nil, mp)
-		},
-		filter,
-		filterCols,
-		filterAll,
-	)
-}
-
-func runFetchBytesRowsTest(
-	t *testing.T,
-	tp types.Type,
-	values [][]byte,
-	expectG lock.Granularity,
-	expectValues [][]byte,
-	expectRangeValues [][]byte,
-	expectLockTableValues [][]byte,
-	fn func(*types.Packer, []byte),
-	filter RowsFilter,
-	filterCols []int32) {
-	runFetchRowsTestWithAppendFunc(
-		t,
-		tp,
-		values,
-		expectG,
-		expectValues,
-		expectRangeValues,
-		expectLockTableValues,
-		fn,
-		func(vec *vector.Vector, mp *mpool.MPool) {
-			for _, v := range values {
-				vector.AppendBytes(vec, v[:], false, mp)
-			}
-		},
-		filter,
-		filterCols,
-		false,
-	)
-}
-
-func runFetchRowsTestWithAppendFunc[T any](
-	t *testing.T,
-	tp types.Type,
-	values []T,
-	expectG lock.Granularity,
-	expectValues []T,
-	expectRangeValues []T,
-	expectLockTableValues []T,
-	fn func(*types.Packer, T),
-	appendFunc func(vec *vector.Vector, mp *mpool.MPool),
-	filter RowsFilter,
-	filterCols []int32,
-	filterAll bool) {
-	mp := mpool.MustNew("test")
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	p := types.NewPacker()
+	defer p.Close()
+	tp := types.T_bool.ToType()
 	vec := vector.NewVec(tp)
-	appendFunc(vec, mp)
-
-	packer := types.NewPacker()
-	fetcher := GetFetchRowsFunc(tp)
-	assertFN := func(values []T, rows [][]byte) {
-		for idx, v := range values {
-			packer.Reset()
-			fn(packer, v)
-			assert.Equal(t, packer.Bytes(), rows[idx])
-		}
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendFixedList(vec, []bool{false, true}, nil, mp))
+	p.EncodeBool(false)
+	low := p.Bytes()
+	p.Reset()
+	p.EncodeBool(true)
+	want := [][]byte{low, p.Bytes()}
+	fetch := GetFetchRowsFunc(tp)
+	for _, tc := range []struct {
+		limit int
+		table bool
+	}{{2, false}, {1, false}, {2, true}} {
+		ok, rows, g := fetch(vec, p, tp, tc.limit, tc.table, nil, nil)
+		require.True(t, ok)
+		require.Equal(t, lock.Granularity_Range, g)
+		require.Equal(t, want, rows)
 	}
-
-	// many rows
-	ok, rows, g := fetcher(vec, packer, tp, len(values), false, filter, filterCols)
-	if !ok {
-		require.Equal(t, filterAll, !ok)
-		return
-	} else {
-		assert.Equal(t, expectG, g)
-		assert.Equal(t, len(expectValues), len(rows))
-		assertFN(expectValues, rows)
-	}
-
-	// many rows => range row
-	ok, rows, g = fetcher(vec, packer, tp, len(values)-1, false, filter, filterCols)
-	if !ok {
-		require.Equal(t, filterAll, !ok)
-		return
-	} else {
-		if len(expectRangeValues) > 1 {
-			assert.Equal(t, lock.Granularity_Range, g)
-			assert.Equal(t, 2, len(rows))
-			assertFN(expectRangeValues, rows)
-		} else {
-			assert.Equal(t, lock.Granularity_Row, g)
-			assert.Equal(t, 1, len(rows))
-			assertFN(expectRangeValues, rows)
-		}
-	}
-
-	// lock table
-	ok, rows, g = fetcher(vec, packer, tp, len(values), true, filter, filterCols)
-	require.True(t, ok)
-	assert.Equal(t, lock.Granularity_Range, g)
-	assert.Equal(t, 2, len(rows))
-	assertFN(expectLockTableValues, rows)
+	ok, rows, _ := fetch(vec, p, tp, 1, false, getRowsFilter(1, []uint64{1, 2}), []int32{1, 1})
+	require.False(t, ok)
+	require.Empty(t, rows)
 }
 
-func TestDecimal128(t *testing.T) {
-	packer := types.NewPacker()
-	decimal128Fn := func(v types.Decimal128) []byte {
-		packer.Reset()
-		packer.EncodeDecimal128(v)
-		return packer.Bytes()
-	}
-	max128, _, _ := types.Parse128("99999999999999999999999999999999999999")
-	minDecimal128 := decimal128Fn(max128.Minus())
-	maxDecimal128 := decimal128Fn(max128)
-	assert.True(t, bytes.Compare(minDecimal128, maxDecimal128) < 0)
+func TestFetchEqualKeys(t *testing.T) {
+	checkEqualKeys(t, types.T_int16, []int16{1, 1}, (*types.Packer).EncodeInt16)
+	negativeZero := math.Copysign(0, -1)
+	checkEqualKeys(t, types.T_float32, []float32{0, float32(negativeZero)}, (*types.Packer).EncodeFloat32)
+	checkEqualKeys(t, types.T_float64, []float64{0, negativeZero}, (*types.Packer).EncodeFloat64)
+}
+
+func checkEqualKeys[T any](t *testing.T, oid types.T, values []T, encode func(*types.Packer, T)) {
+	t.Run(oid.String(), func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		p := types.NewPacker()
+		defer p.Close()
+		tp := oid.ToType()
+		v := vector.NewVec(tp)
+		defer v.Free(mp)
+		require.NoError(t, vector.AppendFixedList(v, values, nil, mp))
+		encode(p, values[0])
+		key := p.Bytes()
+		fetch := GetFetchRowsFunc(tp)
+		for _, limit := range []int{1, 2} {
+			ok, rows, g := fetch(v, p, tp, limit, false, nil, nil)
+			require.True(t, ok)
+			require.Equal(t, lock.Granularity_Row, g)
+			for _, row := range rows {
+				require.Equal(t, key, row)
+			}
+			require.Len(t, rows, limit)
+		}
+	})
 }
 
 func TestFetchRowsSkipsConstNull(t *testing.T) {
-	mp := mpool.MustNew("test")
-	vec := vector.NewConstNull(types.T_uint64.ToType(), 1, mp)
-	defer vec.Free(mp)
-
-	fetcher := GetFetchRowsFunc(types.T_uint64.ToType())
-	ok, rows, granularity := fetcher(vec, types.NewPacker(), types.T_uint64.ToType(), 1, false, nil, nil)
-	require.False(t, ok)
-	require.Empty(t, rows)
-	require.Equal(t, lock.Granularity_Row, granularity)
-
-	ok, rows, granularity = fetcher(vec, types.NewPacker(), types.T_uint64.ToType(), 1, true, nil, nil)
-	require.True(t, ok)
-	require.Len(t, rows, 2)
-	require.Equal(t, lock.Granularity_Range, granularity)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	p := types.NewPacker()
+	defer p.Close()
+	for _, oid := range []types.T{types.T_uint64, types.T_varchar, types.T_bool} {
+		t.Run(oid.String(), func(t *testing.T) {
+			tp := oid.ToType()
+			vec := vector.NewConstNull(tp, 3, mp)
+			defer vec.Free(mp)
+			fetch := GetFetchRowsFunc(tp)
+			ok, rows, g := fetch(vec, p, tp, 1, false, nil, nil)
+			require.False(t, ok)
+			require.Empty(t, rows)
+			require.Equal(t, lock.Granularity_Row, g)
+			ok, rows, g = fetch(vec, p, tp, 1, true, nil, nil)
+			require.True(t, ok)
+			require.Len(t, rows, 2)
+			require.Equal(t, lock.Granularity_Range, g)
+		})
+	}
 }
 
 func TestFetchRowsSkipsPartialNull(t *testing.T) {
-	mp := mpool.MustNew("test")
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
 
 	fixed := vector.NewVec(types.T_uint64.ToType())
 	require.NoError(t, vector.AppendFixed(fixed, uint64(0), true, mp))
@@ -1499,6 +227,7 @@ func TestFetchRowsSkipsPartialNull(t *testing.T) {
 	defer fixed.Free(mp)
 	fetcher := GetFetchRowsFunc(types.T_uint64.ToType())
 	packer := types.NewPacker()
+	defer packer.Close()
 	ok, rows, granularity := fetcher(fixed, packer, types.T_uint64.ToType(), 10, false, nil, nil)
 	require.True(t, ok)
 	require.Equal(t, lock.Granularity_Row, granularity)
@@ -1528,15 +257,64 @@ func TestFetchRowsSkipsPartialNull(t *testing.T) {
 	require.Equal(t, packer.Bytes(), rows[1])
 }
 
-func TestDecimal256(t *testing.T) {
-	packer := types.NewPacker()
-	decimal256Fn := func(v types.Decimal256) []byte {
-		packer.Reset()
-		packer.EncodeDecimal256(v)
-		return packer.Bytes()
+func TestFetchConstRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	p := types.NewPacker()
+	defer p.Close()
+	fixed, err := vector.NewConstFixed(types.T_int64.ToType(), int64(42), 3, mp)
+	require.NoError(t, err)
+	defer fixed.Free(mp)
+	text, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("abc"), 3, mp)
+	require.NoError(t, err)
+	defer text.Free(mp)
+	filter := getRowsFilter(1, []uint64{1, 2})
+	for _, v := range []*vector.Vector{fixed, text} {
+		tp := *v.GetType()
+		fetch := GetFetchRowsFunc(tp)
+		p.Reset()
+		if tp.Oid == types.T_int64 {
+			p.EncodeInt64(42)
+		} else {
+			p.EncodeStringType([]byte("abc"))
+		}
+		want := [][]byte{p.Bytes()}
+		t.Run(tp.Oid.String(), func(t *testing.T) {
+			for _, limit := range []int{1, 3} {
+				ok, rows, g := fetch(v, p, tp, limit, false, filter, []int32{1, 1, 0})
+				require.True(t, ok)
+				require.Equal(t, lock.Granularity_Row, g)
+				require.Equal(t, want, rows)
+				ok, rows, _ = fetch(v, p, tp, limit, false, filter, []int32{1, 1, 1})
+				require.False(t, ok)
+				require.Empty(t, rows)
+				ok, rows, g = fetch(v, p, tp, limit, false, nil, nil)
+				require.True(t, ok)
+				require.Equal(t, lock.Granularity_Row, g)
+				require.Equal(t, want, rows)
+				require.Equal(t, 3, v.Length())
+			}
+		})
 	}
-	max256 := maxDecimal256Value()
-	minDecimal256 := decimal256Fn(max256.Minus())
-	maxDecimal256 := decimal256Fn(max256)
-	assert.True(t, bytes.Compare(minDecimal256, maxDecimal256) < 0)
+}
+
+func TestFetchDecimal64RangeAcrossZero(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	p := types.NewPacker()
+	defer p.Close()
+	tp := types.T_decimal64.ToType()
+	vec := vector.NewVec(tp)
+	defer vec.Free(mp)
+	min := types.Decimal64(3).Minus()
+	require.NoError(t, vector.AppendFixedList(vec, []types.Decimal64{2, 0, min, 1}, nil, mp))
+	ok, rows, g := GetFetchRowsFunc(tp)(vec, p, tp, 2, false, nil, nil)
+	require.True(t, ok)
+	require.Equal(t, lock.Granularity_Range, g)
+	p.Reset()
+	p.EncodeDecimal64(min)
+	lo := p.Bytes()
+	p.Reset()
+	p.EncodeDecimal64(2)
+	require.Equal(t, [][]byte{lo, p.Bytes()}, rows)
 }
