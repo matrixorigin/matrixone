@@ -490,8 +490,8 @@ func fixedUnaryAggTypeCheck(inputs []types.Type, supported []types.T) checkResul
 	return newCheckResultWithFailure(failedAggParametersWrong)
 }
 
-var fixedBinaryCastRule1 [300][300]tarTypes
-var fixedBinaryCastRule2 [300][300]tarTypes
+var fixedBinaryCastRule1 binaryCastTable
+var fixedBinaryCastRule2 binaryCastTable
 var fixedCanImplicitCastRule [300]implicitTypeCastRule
 
 func SetTargetScaleFromSource(source, target *types.Type) {
@@ -757,1954 +757,6 @@ func setMaxScaleForAll(source []types.Type) {
 	}
 }
 
-// Both binary cast tables promote numeric operands symmetrically. Register
-// the pair together so a wide quotient works on either side of an operator.
-func addDecimal256NumericRules(add func(types.T, types.T, types.T, types.T)) {
-	for _, other := range [...]types.T{
-		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
-		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
-		types.T_decimal64, types.T_decimal128, types.T_float32, types.T_float64,
-	} {
-		target := types.T_decimal256
-		if other.IsFloat() {
-			target = types.T_float64
-		}
-		add(other, types.T_decimal256, target, target)
-		add(types.T_decimal256, other, target, target)
-	}
-}
-
-func initFixed1() {
-	// cast [0] + [1] ==> [2] + [3]
-	ru := [][4]types.T{
-		{types.T_any, types.T_any, types.T_int64, types.T_int64},
-		{types.T_any, types.T_bool, types.T_bool, types.T_bool},
-		{types.T_any, types.T_int8, types.T_int8, types.T_int8},
-		{types.T_any, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_any, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_any, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_any, types.T_uint8, types.T_uint8, types.T_uint8},
-		{types.T_any, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_any, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_any, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_any, types.T_float32, types.T_float32, types.T_float32},
-		{types.T_any, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_any, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_any, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_any, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_any, types.T_date, types.T_date, types.T_date},
-		{types.T_any, types.T_time, types.T_time, types.T_time},
-		{types.T_any, types.T_datetime, types.T_datetime, types.T_datetime},
-		{types.T_any, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_any, types.T_year, types.T_year, types.T_year},
-		{types.T_any, types.T_char, types.T_char, types.T_char},
-		{types.T_any, types.T_varchar, types.T_varchar, types.T_varchar},
-		{types.T_any, types.T_binary, types.T_binary, types.T_binary},
-		{types.T_any, types.T_varbinary, types.T_varbinary, types.T_varbinary},
-		{types.T_any, types.T_blob, types.T_blob, types.T_blob},
-		{types.T_any, types.T_text, types.T_text, types.T_text},
-		{types.T_any, types.T_json, types.T_json, types.T_json},
-		{types.T_bool, types.T_any, types.T_bool, types.T_bool},
-		{types.T_bool, types.T_int8, types.T_int8, types.T_int8},
-		{types.T_bool, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_bool, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_bool, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_bool, types.T_uint8, types.T_uint8, types.T_uint8},
-		{types.T_bool, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_bool, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_bool, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_bool, types.T_char, types.T_bool, types.T_bool},
-		{types.T_bool, types.T_varchar, types.T_bool, types.T_bool},
-		{types.T_bool, types.T_binary, types.T_bool, types.T_bool},
-		{types.T_bool, types.T_varbinary, types.T_bool, types.T_bool},
-		{types.T_bool, types.T_blob, types.T_bool, types.T_bool},
-		{types.T_bool, types.T_text, types.T_bool, types.T_bool},
-		{types.T_int8, types.T_any, types.T_int8, types.T_int8},
-		{types.T_int8, types.T_bool, types.T_int8, types.T_int8},
-		{types.T_int8, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_int8, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_int8, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_int8, types.T_uint8, types.T_int16, types.T_int16},
-		{types.T_int8, types.T_uint16, types.T_int32, types.T_int32},
-		{types.T_int8, types.T_uint32, types.T_int64, types.T_int64},
-		{types.T_int8, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_int8, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_int8, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_int8, types.T_date, types.T_int64, types.T_int64},
-		{types.T_int8, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_int8, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_int8, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_int8, types.T_char, types.T_int8, types.T_int8},
-		{types.T_int8, types.T_varchar, types.T_int8, types.T_int8},
-		{types.T_int8, types.T_binary, types.T_int8, types.T_int8},
-		{types.T_int8, types.T_varbinary, types.T_int8, types.T_int8},
-		{types.T_int8, types.T_blob, types.T_int8, types.T_int8},
-		{types.T_int8, types.T_text, types.T_int8, types.T_int8},
-		{types.T_int16, types.T_any, types.T_int16, types.T_int16},
-		{types.T_int16, types.T_bool, types.T_int16, types.T_int16},
-		{types.T_int16, types.T_int8, types.T_int16, types.T_int16},
-		{types.T_int16, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_int16, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_int16, types.T_uint8, types.T_int32, types.T_int32},
-		{types.T_int16, types.T_uint16, types.T_int32, types.T_int32},
-		{types.T_int16, types.T_uint32, types.T_int32, types.T_int32},
-		{types.T_int16, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_int16, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_int16, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_int16, types.T_date, types.T_int64, types.T_int64},
-		{types.T_int16, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_int16, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_int16, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_int16, types.T_char, types.T_int16, types.T_int16},
-		{types.T_int16, types.T_varchar, types.T_int16, types.T_int16},
-		{types.T_int16, types.T_binary, types.T_int16, types.T_int16},
-		{types.T_int16, types.T_varbinary, types.T_int16, types.T_int16},
-		{types.T_int16, types.T_blob, types.T_int16, types.T_int16},
-		{types.T_int16, types.T_text, types.T_int16, types.T_int16},
-		{types.T_int32, types.T_any, types.T_int32, types.T_int32},
-		{types.T_int32, types.T_bool, types.T_int32, types.T_int32},
-		{types.T_int32, types.T_int8, types.T_int32, types.T_int32},
-		{types.T_int32, types.T_int16, types.T_int32, types.T_int32},
-		{types.T_int32, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_int32, types.T_uint8, types.T_int64, types.T_int64},
-		{types.T_int32, types.T_uint16, types.T_int64, types.T_int64},
-		{types.T_int32, types.T_uint32, types.T_int64, types.T_int64},
-		{types.T_int32, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_int32, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_int32, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_int32, types.T_date, types.T_int64, types.T_int64},
-		{types.T_int32, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_int32, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_int32, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_int32, types.T_char, types.T_int32, types.T_int32},
-		{types.T_int32, types.T_varchar, types.T_int32, types.T_int32},
-		{types.T_int32, types.T_binary, types.T_int32, types.T_int32},
-		{types.T_int32, types.T_varbinary, types.T_int32, types.T_int32},
-		{types.T_int32, types.T_blob, types.T_int32, types.T_int32},
-		{types.T_int32, types.T_text, types.T_int32, types.T_int32},
-		{types.T_int64, types.T_any, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_bool, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_int8, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_int16, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_int32, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_uint8, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_uint16, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_uint32, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_uint64, types.T_decimal128, types.T_decimal128},
-		{types.T_int64, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_int64, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_int64, types.T_date, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_year, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_int64, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_int64, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_int64, types.T_char, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_varchar, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_binary, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_varbinary, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_blob, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_text, types.T_int64, types.T_int64},
-		{types.T_uint8, types.T_any, types.T_uint8, types.T_uint8},
-		{types.T_uint8, types.T_bool, types.T_uint8, types.T_uint8},
-		{types.T_uint8, types.T_int8, types.T_int16, types.T_int16},
-		{types.T_uint8, types.T_int16, types.T_int32, types.T_int32},
-		{types.T_uint8, types.T_int32, types.T_int64, types.T_int64},
-		{types.T_uint8, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_uint8, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_uint8, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_uint8, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_uint8, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_uint8, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_uint8, types.T_date, types.T_int64, types.T_int64},
-		{types.T_uint8, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_uint8, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_uint8, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_uint8, types.T_char, types.T_uint8, types.T_uint8},
-		{types.T_uint8, types.T_varchar, types.T_uint8, types.T_uint8},
-		{types.T_uint8, types.T_binary, types.T_uint8, types.T_uint8},
-		{types.T_uint8, types.T_varbinary, types.T_uint8, types.T_uint8},
-		{types.T_uint8, types.T_blob, types.T_uint8, types.T_uint8},
-		{types.T_uint8, types.T_text, types.T_uint8, types.T_uint8},
-		{types.T_uint16, types.T_any, types.T_uint16, types.T_uint16},
-		{types.T_uint16, types.T_bool, types.T_uint16, types.T_uint16},
-		{types.T_uint16, types.T_int8, types.T_int16, types.T_int16},
-		{types.T_uint16, types.T_int16, types.T_int32, types.T_int32},
-		{types.T_uint16, types.T_int32, types.T_int64, types.T_int64},
-		{types.T_uint16, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_uint16, types.T_uint8, types.T_uint16, types.T_uint16},
-		{types.T_uint16, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_uint16, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_uint16, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_uint16, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_uint16, types.T_date, types.T_int64, types.T_int64},
-		{types.T_uint16, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_uint16, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_uint16, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_uint16, types.T_char, types.T_uint16, types.T_uint16},
-		{types.T_uint16, types.T_varchar, types.T_uint16, types.T_uint16},
-		{types.T_uint16, types.T_binary, types.T_uint16, types.T_uint16},
-		{types.T_uint16, types.T_varbinary, types.T_uint16, types.T_uint16},
-		{types.T_uint16, types.T_blob, types.T_uint16, types.T_uint16},
-		{types.T_uint16, types.T_text, types.T_uint16, types.T_uint16},
-		{types.T_uint32, types.T_any, types.T_uint32, types.T_uint32},
-		{types.T_uint32, types.T_bool, types.T_uint32, types.T_uint32},
-		{types.T_uint32, types.T_int8, types.T_int16, types.T_int16},
-		{types.T_uint32, types.T_int16, types.T_int32, types.T_int32},
-		{types.T_uint32, types.T_int32, types.T_int64, types.T_int64},
-		{types.T_uint32, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_uint32, types.T_uint8, types.T_uint32, types.T_uint32},
-		{types.T_uint32, types.T_uint16, types.T_uint32, types.T_uint32},
-		{types.T_uint32, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_uint32, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_uint32, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_uint32, types.T_date, types.T_int64, types.T_int64},
-		{types.T_uint32, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_uint32, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_uint32, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_uint32, types.T_char, types.T_uint32, types.T_uint32},
-		{types.T_uint32, types.T_varchar, types.T_uint32, types.T_uint32},
-		{types.T_uint32, types.T_binary, types.T_uint32, types.T_uint32},
-		{types.T_uint32, types.T_varbinary, types.T_uint32, types.T_uint32},
-		{types.T_uint32, types.T_blob, types.T_uint32, types.T_uint32},
-		{types.T_uint32, types.T_text, types.T_uint32, types.T_uint32},
-		{types.T_uint64, types.T_any, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_bool, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_int8, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_int16, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_int32, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_int64, types.T_decimal128, types.T_decimal128},
-		{types.T_uint64, types.T_uint8, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_uint16, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_uint32, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_uint64, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_uint64, types.T_date, types.T_int64, types.T_int64},
-		{types.T_uint64, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_uint64, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_uint64, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_uint64, types.T_char, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_varchar, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_binary, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_varbinary, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_blob, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_text, types.T_uint64, types.T_uint64},
-		{types.T_float32, types.T_any, types.T_float32, types.T_float32},
-		{types.T_float32, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_float64, types.T_float64, types.T_float64},
-		// Balanced approach: float32 + decimal → float64 for all operations
-		// Rationale: float32 has only 7 decimal digits precision, insufficient for large decimal values
-		// float64 provides 15-16 digits precision, balancing performance and accuracy
-		// This applies to comparison, arithmetic, and multiplication operations
-		{types.T_float32, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_char, types.T_float32, types.T_float32},
-		{types.T_float32, types.T_varchar, types.T_float32, types.T_float32},
-		{types.T_float32, types.T_binary, types.T_float32, types.T_float32},
-		{types.T_float32, types.T_varbinary, types.T_float32, types.T_float32},
-		{types.T_float32, types.T_blob, types.T_float32, types.T_float32},
-		{types.T_float32, types.T_text, types.T_float32, types.T_float32},
-		{types.T_float64, types.T_any, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_char, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_text, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_any, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_int8, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_int16, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_int32, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_int64, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_uint8, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_uint16, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_uint32, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_uint64, types.T_decimal128, types.T_decimal128},
-		// Symmetric rule: decimal64 vs float32 → convert to float64 (see comment above for rationale)
-		{types.T_decimal64, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_date, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_datetime, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_timestamp, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_char, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_text, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_any, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_int8, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_int16, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_int32, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_int64, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_uint8, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_uint16, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_uint32, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_uint64, types.T_decimal128, types.T_decimal128},
-		// Symmetric rule: decimal128 vs float32 → convert to float64 (see comment above for rationale)
-		{types.T_decimal128, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_date, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_time, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_char, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_text, types.T_float64, types.T_float64},
-		{types.T_decimal256, types.T_any, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_date, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_time, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_datetime, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_timestamp, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_char, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_varchar, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_binary, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_varbinary, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_blob, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_text, types.T_decimal256, types.T_decimal256},
-		{types.T_date, types.T_any, types.T_date, types.T_date},
-		{types.T_date, types.T_int8, types.T_int64, types.T_int64},
-		{types.T_date, types.T_int16, types.T_int64, types.T_int64},
-		{types.T_date, types.T_int32, types.T_int64, types.T_int64},
-		{types.T_date, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_date, types.T_uint8, types.T_int64, types.T_int64},
-		{types.T_date, types.T_uint16, types.T_int64, types.T_int64},
-		{types.T_date, types.T_uint32, types.T_int64, types.T_int64},
-		{types.T_date, types.T_uint64, types.T_int64, types.T_int64},
-		{types.T_date, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_date, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_date, types.T_datetime, types.T_datetime, types.T_datetime},
-		{types.T_date, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_date, types.T_char, types.T_date, types.T_date},
-		{types.T_date, types.T_varchar, types.T_date, types.T_date},
-		{types.T_date, types.T_binary, types.T_date, types.T_date},
-		{types.T_date, types.T_varbinary, types.T_date, types.T_date},
-		{types.T_date, types.T_blob, types.T_date, types.T_date},
-		{types.T_date, types.T_text, types.T_date, types.T_date},
-		{types.T_time, types.T_any, types.T_time, types.T_time},
-		{types.T_time, types.T_int8, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_int16, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_int32, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_int64, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_uint8, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_uint16, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_uint32, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_uint64, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_time, types.T_char, types.T_time, types.T_time},
-		{types.T_time, types.T_varchar, types.T_time, types.T_time},
-		{types.T_time, types.T_binary, types.T_time, types.T_time},
-		{types.T_time, types.T_varbinary, types.T_time, types.T_time},
-		{types.T_time, types.T_blob, types.T_time, types.T_time},
-		{types.T_time, types.T_text, types.T_time, types.T_time},
-		{types.T_datetime, types.T_any, types.T_datetime, types.T_datetime},
-		{types.T_datetime, types.T_int8, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_int16, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_int32, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_int64, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_uint8, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_uint16, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_uint32, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_uint64, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_datetime, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_date, types.T_datetime, types.T_datetime},
-		{types.T_datetime, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_datetime, types.T_char, types.T_datetime, types.T_datetime},
-		{types.T_datetime, types.T_varchar, types.T_datetime, types.T_datetime},
-		{types.T_datetime, types.T_binary, types.T_datetime, types.T_datetime},
-		{types.T_datetime, types.T_varbinary, types.T_datetime, types.T_datetime},
-		{types.T_datetime, types.T_blob, types.T_datetime, types.T_datetime},
-		{types.T_datetime, types.T_text, types.T_datetime, types.T_datetime},
-		{types.T_timestamp, types.T_any, types.T_timestamp, types.T_timestamp},
-		{types.T_timestamp, types.T_int8, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_int16, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_int32, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_int64, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_uint8, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_uint16, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_uint32, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_uint64, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_timestamp, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_date, types.T_timestamp, types.T_timestamp},
-		{types.T_timestamp, types.T_datetime, types.T_timestamp, types.T_timestamp},
-		{types.T_timestamp, types.T_char, types.T_timestamp, types.T_timestamp},
-		{types.T_timestamp, types.T_varchar, types.T_timestamp, types.T_timestamp},
-		{types.T_timestamp, types.T_binary, types.T_timestamp, types.T_timestamp},
-		{types.T_timestamp, types.T_varbinary, types.T_timestamp, types.T_timestamp},
-		{types.T_timestamp, types.T_blob, types.T_timestamp, types.T_timestamp},
-		{types.T_timestamp, types.T_text, types.T_timestamp, types.T_timestamp},
-		{types.T_year, types.T_any, types.T_year, types.T_year},
-		{types.T_year, types.T_year, types.T_year, types.T_year},
-		{types.T_year, types.T_int8, types.T_int64, types.T_int64},
-		{types.T_year, types.T_int16, types.T_int64, types.T_int64},
-		{types.T_year, types.T_int32, types.T_int64, types.T_int64},
-		{types.T_year, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_year, types.T_uint8, types.T_int64, types.T_int64},
-		{types.T_year, types.T_uint16, types.T_int64, types.T_int64},
-		{types.T_year, types.T_uint32, types.T_int64, types.T_int64},
-		{types.T_year, types.T_uint64, types.T_int64, types.T_int64},
-		{types.T_year, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_year, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_year, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_year, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_year, types.T_char, types.T_year, types.T_year},
-		{types.T_year, types.T_varchar, types.T_year, types.T_year},
-		{types.T_year, types.T_binary, types.T_year, types.T_year},
-		{types.T_year, types.T_varbinary, types.T_year, types.T_year},
-		{types.T_year, types.T_blob, types.T_year, types.T_year},
-		{types.T_year, types.T_text, types.T_year, types.T_year},
-		{types.T_char, types.T_any, types.T_char, types.T_char},
-		{types.T_char, types.T_bool, types.T_bool, types.T_bool},
-		{types.T_char, types.T_int8, types.T_int8, types.T_int8},
-		{types.T_char, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_char, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_char, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_char, types.T_uint8, types.T_uint8, types.T_uint8},
-		{types.T_char, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_char, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_char, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_char, types.T_float32, types.T_float32, types.T_float32},
-		{types.T_char, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_char, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_char, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_char, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_char, types.T_date, types.T_date, types.T_date},
-		{types.T_char, types.T_time, types.T_time, types.T_time},
-		{types.T_char, types.T_datetime, types.T_datetime, types.T_datetime},
-		{types.T_char, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_char, types.T_varchar, types.T_varchar, types.T_varchar},
-		{types.T_char, types.T_uuid, types.T_uuid, types.T_uuid},
-		{types.T_char, types.T_binary, types.T_char, types.T_char},
-		{types.T_char, types.T_varbinary, types.T_char, types.T_char},
-		{types.T_char, types.T_blob, types.T_char, types.T_char},
-		{types.T_char, types.T_text, types.T_char, types.T_char},
-		{types.T_varchar, types.T_any, types.T_varchar, types.T_varchar},
-		{types.T_varchar, types.T_bool, types.T_bool, types.T_bool},
-		{types.T_varchar, types.T_int8, types.T_int8, types.T_int8},
-		{types.T_varchar, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_varchar, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_varchar, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_varchar, types.T_uint8, types.T_uint8, types.T_uint8},
-		{types.T_varchar, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_varchar, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_varchar, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_varchar, types.T_float32, types.T_float32, types.T_float32},
-		{types.T_varchar, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_varchar, types.T_date, types.T_date, types.T_date},
-		{types.T_varchar, types.T_time, types.T_time, types.T_time},
-		{types.T_varchar, types.T_datetime, types.T_datetime, types.T_datetime},
-		{types.T_varchar, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_varchar, types.T_char, types.T_varchar, types.T_varchar},
-		{types.T_varchar, types.T_uuid, types.T_uuid, types.T_uuid},
-		{types.T_varchar, types.T_binary, types.T_varchar, types.T_varchar},
-		{types.T_varchar, types.T_varbinary, types.T_varchar, types.T_varchar},
-		{types.T_varchar, types.T_blob, types.T_varchar, types.T_varchar},
-		{types.T_varchar, types.T_text, types.T_varchar, types.T_varchar},
-		{types.T_varchar, types.T_array_float32, types.T_array_float32, types.T_array_float32},
-		{types.T_varchar, types.T_array_float64, types.T_array_float64, types.T_array_float64},
-		{types.T_varchar, types.T_array_bf16, types.T_array_bf16, types.T_array_bf16},
-		{types.T_varchar, types.T_array_float16, types.T_array_float16, types.T_array_float16},
-		{types.T_varchar, types.T_array_int8, types.T_array_int8, types.T_array_int8},
-		{types.T_varchar, types.T_array_uint8, types.T_array_uint8, types.T_array_uint8},
-		{types.T_json, types.T_any, types.T_json, types.T_json},
-		{types.T_json, types.T_bool, types.T_bool, types.T_bool},
-		{types.T_json, types.T_int8, types.T_int8, types.T_int8},
-		{types.T_json, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_json, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_json, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_json, types.T_uint8, types.T_uint8, types.T_uint8},
-		{types.T_json, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_json, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_json, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_json, types.T_float32, types.T_float32, types.T_float32},
-		{types.T_json, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_json, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_json, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_json, types.T_date, types.T_date, types.T_date},
-		{types.T_json, types.T_time, types.T_time, types.T_time},
-		{types.T_json, types.T_datetime, types.T_datetime, types.T_datetime},
-		{types.T_json, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_json, types.T_char, types.T_varchar, types.T_varchar},
-		{types.T_json, types.T_varchar, types.T_varchar, types.T_varchar},
-		{types.T_json, types.T_uuid, types.T_uuid, types.T_uuid},
-		{types.T_json, types.T_binary, types.T_json, types.T_json},
-		{types.T_json, types.T_varbinary, types.T_json, types.T_json},
-		{types.T_json, types.T_blob, types.T_varchar, types.T_varchar},
-		{types.T_json, types.T_text, types.T_varchar, types.T_varchar},
-		{types.T_uuid, types.T_char, types.T_uuid, types.T_uuid},
-		{types.T_uuid, types.T_varchar, types.T_uuid, types.T_uuid},
-		{types.T_uuid, types.T_binary, types.T_uuid, types.T_uuid},
-		{types.T_uuid, types.T_varbinary, types.T_uuid, types.T_uuid},
-		{types.T_uuid, types.T_blob, types.T_uuid, types.T_uuid},
-		{types.T_uuid, types.T_text, types.T_uuid, types.T_uuid},
-		{types.T_binary, types.T_any, types.T_binary, types.T_binary},
-		{types.T_binary, types.T_bool, types.T_bool, types.T_bool},
-		{types.T_binary, types.T_int8, types.T_int8, types.T_int8},
-		{types.T_binary, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_binary, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_binary, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_binary, types.T_uint8, types.T_uint8, types.T_uint8},
-		{types.T_binary, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_binary, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_binary, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_binary, types.T_float32, types.T_float32, types.T_float32},
-		{types.T_binary, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_binary, types.T_date, types.T_date, types.T_date},
-		{types.T_binary, types.T_time, types.T_time, types.T_time},
-		{types.T_binary, types.T_datetime, types.T_datetime, types.T_datetime},
-		{types.T_binary, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_binary, types.T_char, types.T_char, types.T_char},
-		{types.T_binary, types.T_varchar, types.T_varchar, types.T_varchar},
-		{types.T_binary, types.T_uuid, types.T_uuid, types.T_uuid},
-		{types.T_binary, types.T_varbinary, types.T_varbinary, types.T_varbinary},
-		{types.T_binary, types.T_blob, types.T_blob, types.T_blob},
-		{types.T_binary, types.T_text, types.T_blob, types.T_blob},
-		{types.T_varbinary, types.T_any, types.T_varbinary, types.T_varbinary},
-		{types.T_varbinary, types.T_bool, types.T_bool, types.T_bool},
-		{types.T_varbinary, types.T_int8, types.T_int8, types.T_int8},
-		{types.T_varbinary, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_varbinary, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_varbinary, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_varbinary, types.T_uint8, types.T_uint8, types.T_uint8},
-		{types.T_varbinary, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_varbinary, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_varbinary, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_varbinary, types.T_float32, types.T_float32, types.T_float32},
-		{types.T_varbinary, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_varbinary, types.T_date, types.T_date, types.T_date},
-		{types.T_varbinary, types.T_time, types.T_time, types.T_time},
-		{types.T_varbinary, types.T_datetime, types.T_datetime, types.T_datetime},
-		{types.T_varbinary, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_varbinary, types.T_char, types.T_char, types.T_char},
-		{types.T_varbinary, types.T_varchar, types.T_varchar, types.T_varchar},
-		{types.T_varbinary, types.T_uuid, types.T_uuid, types.T_uuid},
-		{types.T_varbinary, types.T_binary, types.T_varbinary, types.T_varbinary},
-		{types.T_varbinary, types.T_blob, types.T_varbinary, types.T_varbinary},
-		{types.T_varbinary, types.T_text, types.T_varbinary, types.T_varbinary},
-		{types.T_blob, types.T_any, types.T_blob, types.T_blob},
-		{types.T_blob, types.T_bool, types.T_bool, types.T_bool},
-		{types.T_blob, types.T_int8, types.T_int8, types.T_int8},
-		{types.T_blob, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_blob, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_blob, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_blob, types.T_uint8, types.T_uint8, types.T_uint8},
-		{types.T_blob, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_blob, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_blob, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_blob, types.T_float32, types.T_float32, types.T_float32},
-		{types.T_blob, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_blob, types.T_date, types.T_date, types.T_date},
-		{types.T_blob, types.T_time, types.T_time, types.T_time},
-		{types.T_blob, types.T_datetime, types.T_datetime, types.T_datetime},
-		{types.T_blob, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_blob, types.T_char, types.T_char, types.T_char},
-		{types.T_blob, types.T_varchar, types.T_varchar, types.T_varchar},
-		{types.T_blob, types.T_uuid, types.T_uuid, types.T_uuid},
-		{types.T_blob, types.T_binary, types.T_blob, types.T_blob},
-		{types.T_blob, types.T_varbinary, types.T_varbinary, types.T_varbinary},
-		{types.T_blob, types.T_text, types.T_blob, types.T_blob},
-		{types.T_text, types.T_any, types.T_text, types.T_text},
-		{types.T_text, types.T_bool, types.T_bool, types.T_bool},
-		{types.T_text, types.T_int8, types.T_int8, types.T_int8},
-		{types.T_text, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_text, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_text, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_text, types.T_uint8, types.T_uint8, types.T_uint8},
-		{types.T_text, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_text, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_text, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_text, types.T_float32, types.T_float32, types.T_float32},
-		{types.T_text, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_text, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_text, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_text, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_text, types.T_date, types.T_date, types.T_date},
-		{types.T_text, types.T_time, types.T_time, types.T_time},
-		{types.T_text, types.T_datetime, types.T_datetime, types.T_datetime},
-		{types.T_text, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_text, types.T_char, types.T_char, types.T_char},
-		{types.T_text, types.T_varchar, types.T_varchar, types.T_varchar},
-		{types.T_text, types.T_uuid, types.T_uuid, types.T_uuid},
-		{types.T_text, types.T_binary, types.T_blob, types.T_blob},
-		{types.T_text, types.T_varbinary, types.T_varbinary, types.T_varbinary},
-		{types.T_text, types.T_blob, types.T_blob, types.T_blob},
-		{types.T_array_float32, types.T_varchar, types.T_array_float32, types.T_array_float32},
-		{types.T_array_float32, types.T_array_float64, types.T_array_float64, types.T_array_float64},
-		{types.T_array_float64, types.T_varchar, types.T_array_float64, types.T_array_float64},
-		{types.T_array_float64, types.T_array_float32, types.T_array_float64, types.T_array_float64},
-		{types.T_array_float32, types.T_text, types.T_array_float32, types.T_array_float32},
-		{types.T_text, types.T_array_float32, types.T_array_float32, types.T_array_float32},
-		{types.T_array_float64, types.T_text, types.T_array_float64, types.T_array_float64},
-		{types.T_text, types.T_array_float64, types.T_array_float64, types.T_array_float64},
-		// narrow vector types: string<->narrow for comparison/equality only.
-		// (No scalar-arithmetic rules below are added for these types, so + - * /
-		// still fail to resolve — arithmetic requires an explicit CAST to vecf32.)
-		{types.T_array_bf16, types.T_varchar, types.T_array_bf16, types.T_array_bf16},
-		{types.T_array_bf16, types.T_text, types.T_array_bf16, types.T_array_bf16},
-		{types.T_text, types.T_array_bf16, types.T_array_bf16, types.T_array_bf16},
-		{types.T_array_float16, types.T_varchar, types.T_array_float16, types.T_array_float16},
-		{types.T_array_float16, types.T_text, types.T_array_float16, types.T_array_float16},
-		{types.T_text, types.T_array_float16, types.T_array_float16, types.T_array_float16},
-		{types.T_array_int8, types.T_varchar, types.T_array_int8, types.T_array_int8},
-		{types.T_array_int8, types.T_text, types.T_array_int8, types.T_array_int8},
-		{types.T_text, types.T_array_int8, types.T_array_int8, types.T_array_int8},
-		{types.T_array_uint8, types.T_varchar, types.T_array_uint8, types.T_array_uint8},
-		{types.T_array_uint8, types.T_text, types.T_array_uint8, types.T_array_uint8},
-		{types.T_text, types.T_array_uint8, types.T_array_uint8, types.T_array_uint8},
-
-		/** VEC <Op> Scalar => VEC **/
-		// VECF32 <Op> Scalar => VECF32
-		{types.T_array_float32, types.T_uint8, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_uint16, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_uint32, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_uint64, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_int8, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_int16, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_int32, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_int64, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_float32, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_float64, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_decimal64, types.T_array_float32, types.T_float32},
-		// VECF64 <Op> Scalar => VECF64
-		{types.T_array_float64, types.T_uint8, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_uint16, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_uint32, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_uint64, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_int8, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_int16, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_int32, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_int64, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_float32, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_float64, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_decimal64, types.T_array_float64, types.T_float64},
-		// Scalar <Op> VECF32 => VECF32
-		{types.T_uint8, types.T_array_float32, types.T_float32, types.T_array_float32},
-		{types.T_uint16, types.T_array_float32, types.T_float32, types.T_array_float32},
-		{types.T_uint32, types.T_array_float32, types.T_float32, types.T_array_float32},
-		{types.T_uint64, types.T_array_float32, types.T_float32, types.T_array_float32},
-		{types.T_int8, types.T_array_float32, types.T_float32, types.T_array_float32},
-		{types.T_int16, types.T_array_float32, types.T_float32, types.T_array_float32},
-		{types.T_int32, types.T_array_float32, types.T_float32, types.T_array_float32},
-		{types.T_int64, types.T_array_float32, types.T_float32, types.T_array_float32},
-		{types.T_float32, types.T_array_float32, types.T_float32, types.T_array_float32},
-		{types.T_float64, types.T_array_float32, types.T_float32, types.T_array_float32},
-		{types.T_decimal64, types.T_array_float32, types.T_float32, types.T_array_float32},
-		// Scalar <Op> VECF64 => VECF64
-		{types.T_uint8, types.T_array_float64, types.T_float64, types.T_array_float64},
-		{types.T_uint16, types.T_array_float64, types.T_float64, types.T_array_float64},
-		{types.T_uint32, types.T_array_float64, types.T_float64, types.T_array_float64},
-		{types.T_uint64, types.T_array_float64, types.T_float64, types.T_array_float64},
-		{types.T_int8, types.T_array_float64, types.T_float64, types.T_array_float64},
-		{types.T_int16, types.T_array_float64, types.T_float64, types.T_array_float64},
-		{types.T_int32, types.T_array_float64, types.T_float64, types.T_array_float64},
-		{types.T_int64, types.T_array_float64, types.T_float64, types.T_array_float64},
-		{types.T_float32, types.T_array_float64, types.T_float64, types.T_array_float64},
-		{types.T_float64, types.T_array_float64, types.T_float64, types.T_array_float64},
-		{types.T_decimal64, types.T_array_float64, types.T_float64, types.T_array_float64},
-		// bit -> xx
-		{types.T_bit, types.T_any, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_bool, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_int8, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_int16, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_int32, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_bit, types.T_uint8, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_uint16, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_uint32, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_bit, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_bit, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_bit, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_bit, types.T_date, types.T_int64, types.T_int64},
-		{types.T_bit, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_bit, types.T_datetime, types.T_decimal64, types.T_decimal64},
-		{types.T_bit, types.T_timestamp, types.T_decimal64, types.T_decimal64},
-		{types.T_bit, types.T_char, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_varchar, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_binary, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_varbinary, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_blob, types.T_uint64, types.T_uint64},
-		{types.T_bit, types.T_text, types.T_uint64, types.T_uint64},
-		// xx -> bit
-		{types.T_any, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_bool, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_int8, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_int16, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_int32, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_int64, types.T_bit, types.T_int64, types.T_int64},
-		{types.T_uint8, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_uint16, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_uint32, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_float32, types.T_bit, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_bit, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_bit, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_bit, types.T_decimal128, types.T_decimal128},
-		{types.T_date, types.T_bit, types.T_int64, types.T_int64},
-		{types.T_time, types.T_bit, types.T_decimal64, types.T_decimal64},
-		{types.T_datetime, types.T_bit, types.T_decimal64, types.T_decimal64},
-		{types.T_timestamp, types.T_bit, types.T_decimal64, types.T_decimal64},
-		{types.T_char, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_varchar, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_binary, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_varbinary, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_blob, types.T_bit, types.T_uint64, types.T_uint64},
-		{types.T_text, types.T_bit, types.T_uint64, types.T_uint64},
-		// T_TS -> xx
-		{types.T_TS, types.T_varchar, types.T_varchar, types.T_varchar},
-		{types.T_TS, types.T_timestamp, types.T_timestamp, types.T_timestamp},
-		{types.T_TS, types.T_int64, types.T_int64, types.T_int64},
-		// xx -> T_TS
-		{types.T_varchar, types.T_TS, types.T_varchar, types.T_varchar},
-		{types.T_timestamp, types.T_TS, types.T_timestamp, types.T_timestamp},
-		{types.T_int64, types.T_TS, types.T_int64, types.T_int64},
-	}
-
-	for _, r := range ru {
-		addFixedBinaryCastRule1(r[0], r[1], r[2], r[3])
-	}
-	addDecimal256NumericRules(addFixedBinaryCastRule1)
-}
-
-func initFixed2() {
-	ru := [][4]types.T{
-		{types.T_any, types.T_any, types.T_float64, types.T_float64},
-		{types.T_any, types.T_bool, types.T_float64, types.T_float64},
-		{types.T_any, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_any, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_any, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_any, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_any, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_any, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_any, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_any, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_any, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_any, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_any, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_any, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_any, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_any, types.T_date, types.T_float64, types.T_float64},
-		{types.T_any, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_any, types.T_datetime, types.T_decimal64, types.T_decimal64},
-		{types.T_any, types.T_timestamp, types.T_decimal64, types.T_decimal64},
-		{types.T_any, types.T_char, types.T_float64, types.T_float64},
-		{types.T_any, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_any, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_any, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_any, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_any, types.T_text, types.T_float64, types.T_float64},
-		{types.T_any, types.T_json, types.T_float64, types.T_float64},
-		{types.T_bool, types.T_any, types.T_float64, types.T_float64},
-		{types.T_bool, types.T_int8, types.T_int8, types.T_int8},
-		{types.T_bool, types.T_int16, types.T_int16, types.T_int16},
-		{types.T_bool, types.T_int32, types.T_int32, types.T_int32},
-		{types.T_bool, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_bool, types.T_uint8, types.T_uint8, types.T_uint8},
-		{types.T_bool, types.T_uint16, types.T_uint16, types.T_uint16},
-		{types.T_bool, types.T_uint32, types.T_uint32, types.T_uint32},
-		{types.T_bool, types.T_uint64, types.T_uint64, types.T_uint64},
-		{types.T_int8, types.T_any, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_bool, types.T_int8, types.T_int8},
-		{types.T_int8, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_int8, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_int8, types.T_date, types.T_int64, types.T_int64},
-		{types.T_int8, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_int8, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_int8, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_int8, types.T_char, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_int8, types.T_text, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_any, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_bool, types.T_int16, types.T_int16},
-		{types.T_int16, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_int16, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_int16, types.T_date, types.T_int64, types.T_int64},
-		{types.T_int16, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_int16, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_int16, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_int16, types.T_char, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_int16, types.T_text, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_any, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_bool, types.T_int32, types.T_int32},
-		{types.T_int32, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_int32, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_int32, types.T_date, types.T_int64, types.T_int64},
-		{types.T_int32, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_int32, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_int32, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_int32, types.T_char, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_int32, types.T_text, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_any, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_bool, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_uint8, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_uint16, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_uint32, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_uint64, types.T_decimal128, types.T_decimal128},
-		{types.T_int64, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_int64, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_int64, types.T_date, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_year, types.T_int64, types.T_int64},
-		{types.T_int64, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_int64, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_int64, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_int64, types.T_char, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_int64, types.T_text, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_any, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_bool, types.T_uint8, types.T_uint8},
-		{types.T_uint8, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_uint8, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_uint8, types.T_date, types.T_int64, types.T_int64},
-		{types.T_uint8, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_uint8, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_uint8, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_uint8, types.T_char, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_uint8, types.T_text, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_any, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_bool, types.T_uint16, types.T_uint16},
-		{types.T_uint16, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_uint16, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_uint16, types.T_date, types.T_int64, types.T_int64},
-		{types.T_uint16, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_uint16, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_uint16, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_uint16, types.T_char, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_uint16, types.T_text, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_any, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_bool, types.T_uint32, types.T_uint32},
-		{types.T_uint32, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_uint32, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_uint32, types.T_date, types.T_int64, types.T_int64},
-		{types.T_uint32, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_uint32, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_uint32, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_uint32, types.T_char, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_uint32, types.T_text, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_any, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_bool, types.T_uint64, types.T_uint64},
-		{types.T_uint64, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_int64, types.T_decimal128, types.T_decimal128},
-		{types.T_uint64, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_uint64, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_uint64, types.T_date, types.T_int64, types.T_int64},
-		{types.T_uint64, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_uint64, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_uint64, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_uint64, types.T_char, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_uint64, types.T_text, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_any, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_uint64, types.T_float64, types.T_float64},
-		// Balanced approach: float32 + decimal → float64 for arithmetic operations
-		// Rationale: float32 has only 7 decimal digits precision, insufficient for large decimal values
-		// float64 provides 15-16 digits precision, balancing performance and accuracy
-		// Note: Comparison operators still use float32 for performance (see comparison type rules)
-		{types.T_float32, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_char, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_float32, types.T_text, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_any, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_char, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_float64, types.T_text, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_any, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_int8, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_int16, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_int32, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_int64, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_uint8, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_uint16, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_uint32, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_uint64, types.T_decimal128, types.T_decimal128},
-		// Symmetric rule: decimal64 vs float32 → convert to float64 (see comment above for rationale)
-		{types.T_decimal64, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal64, types.T_date, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_time, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_datetime, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_timestamp, types.T_decimal64, types.T_decimal64},
-		{types.T_decimal64, types.T_char, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_decimal64, types.T_text, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_any, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_int8, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_int16, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_int32, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_int64, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_uint8, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_uint16, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_uint32, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_uint64, types.T_decimal128, types.T_decimal128},
-		// Symmetric rule: decimal128 vs float32 → convert to float64 (see comment above for rationale)
-		{types.T_decimal128, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_decimal64, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_date, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_time, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_datetime, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_timestamp, types.T_decimal128, types.T_decimal128},
-		{types.T_decimal128, types.T_char, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_varchar, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_binary, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_varbinary, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_blob, types.T_float64, types.T_float64},
-		{types.T_decimal128, types.T_text, types.T_float64, types.T_float64},
-		{types.T_decimal256, types.T_any, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_date, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_time, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_datetime, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_timestamp, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_char, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_varchar, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_binary, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_varbinary, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_blob, types.T_decimal256, types.T_decimal256},
-		{types.T_decimal256, types.T_text, types.T_decimal256, types.T_decimal256},
-		{types.T_date, types.T_any, types.T_int64, types.T_int64},
-		{types.T_date, types.T_int8, types.T_int64, types.T_int64},
-		{types.T_date, types.T_int16, types.T_int64, types.T_int64},
-		{types.T_date, types.T_int32, types.T_int64, types.T_int64},
-		{types.T_date, types.T_int64, types.T_int64, types.T_int64},
-		{types.T_date, types.T_uint8, types.T_int64, types.T_int64},
-		{types.T_date, types.T_uint16, types.T_int64, types.T_int64},
-		{types.T_date, types.T_uint32, types.T_int64, types.T_int64},
-		{types.T_date, types.T_uint64, types.T_int64, types.T_int64},
-		{types.T_date, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_date, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_time, types.T_any, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_int8, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_int16, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_int32, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_int64, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_uint8, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_uint16, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_uint32, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_uint64, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_time, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_any, types.T_decimal64, types.T_decimal64},
-		{types.T_datetime, types.T_int8, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_int16, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_int32, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_int64, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_uint8, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_uint16, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_uint32, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_uint64, types.T_decimal128, types.T_decimal128},
-		{types.T_datetime, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_datetime, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_any, types.T_decimal64, types.T_decimal64},
-		{types.T_timestamp, types.T_int8, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_int16, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_int32, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_int64, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_uint8, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_uint16, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_uint32, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_uint64, types.T_decimal128, types.T_decimal128},
-		{types.T_timestamp, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_timestamp, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_year, types.T_any, types.T_float64, types.T_float64},
-		{types.T_year, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_year, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_year, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_year, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_year, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_year, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_year, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_year, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_year, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_year, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_year, types.T_decimal64, types.T_decimal64, types.T_decimal64},
-		{types.T_year, types.T_decimal128, types.T_decimal128, types.T_decimal128},
-		{types.T_char, types.T_any, types.T_float64, types.T_float64},
-		{types.T_char, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_char, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_char, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_char, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_char, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_char, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_char, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_char, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_char, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_char, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_char, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_char, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_char, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_varchar, types.T_any, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_varchar, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		//A
-		{types.T_varchar, types.T_array_float32, types.T_array_float32, types.T_array_float32},
-		{types.T_varchar, types.T_array_float64, types.T_array_float64, types.T_array_float64},
-		{types.T_varchar, types.T_array_bf16, types.T_array_bf16, types.T_array_bf16},
-		{types.T_varchar, types.T_array_float16, types.T_array_float16, types.T_array_float16},
-		{types.T_varchar, types.T_array_int8, types.T_array_int8, types.T_array_int8},
-		{types.T_varchar, types.T_array_uint8, types.T_array_uint8, types.T_array_uint8},
-		{types.T_binary, types.T_any, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_binary, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_varbinary, types.T_any, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_varbinary, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_blob, types.T_any, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_blob, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		{types.T_json, types.T_any, types.T_float64, types.T_float64},
-		{types.T_json, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_json, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_json, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_json, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_json, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_json, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_json, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_json, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_json, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_json, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_json, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_json, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_text, types.T_any, types.T_float64, types.T_float64},
-		{types.T_text, types.T_int8, types.T_float64, types.T_float64},
-		{types.T_text, types.T_int16, types.T_float64, types.T_float64},
-		{types.T_text, types.T_int32, types.T_float64, types.T_float64},
-		{types.T_text, types.T_int64, types.T_float64, types.T_float64},
-		{types.T_text, types.T_uint8, types.T_float64, types.T_float64},
-		{types.T_text, types.T_uint16, types.T_float64, types.T_float64},
-		{types.T_text, types.T_uint32, types.T_float64, types.T_float64},
-		{types.T_text, types.T_uint64, types.T_float64, types.T_float64},
-		{types.T_text, types.T_float32, types.T_float64, types.T_float64},
-		{types.T_text, types.T_float64, types.T_float64, types.T_float64},
-		{types.T_text, types.T_decimal64, types.T_float64, types.T_float64},
-		{types.T_text, types.T_decimal128, types.T_float64, types.T_float64},
-		{types.T_text, types.T_decimal256, types.T_decimal256, types.T_decimal256},
-		//B
-		{types.T_array_float32, types.T_varchar, types.T_array_float32, types.T_array_float32},
-		{types.T_array_float32, types.T_array_float32, types.T_array_float32, types.T_array_float32},
-		{types.T_array_float64, types.T_varchar, types.T_array_float64, types.T_array_float64},
-		{types.T_array_float64, types.T_array_float32, types.T_array_float64, types.T_array_float64},
-		// narrow vector types: narrow<->string for comparison/equality only.
-		{types.T_array_bf16, types.T_varchar, types.T_array_bf16, types.T_array_bf16},
-		{types.T_array_bf16, types.T_array_bf16, types.T_array_bf16, types.T_array_bf16},
-		{types.T_array_float16, types.T_varchar, types.T_array_float16, types.T_array_float16},
-		{types.T_array_float16, types.T_array_float16, types.T_array_float16, types.T_array_float16},
-		{types.T_array_int8, types.T_varchar, types.T_array_int8, types.T_array_int8},
-		{types.T_array_int8, types.T_array_int8, types.T_array_int8, types.T_array_int8},
-		{types.T_array_uint8, types.T_varchar, types.T_array_uint8, types.T_array_uint8},
-		{types.T_array_uint8, types.T_array_uint8, types.T_array_uint8, types.T_array_uint8},
-		/** VEC <Op> Scalar => VEC **/
-		// VECF32 <Op> Scalar => VECF32
-		{types.T_array_float32, types.T_int32, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_int64, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_float32, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_float64, types.T_array_float32, types.T_float32},
-		{types.T_array_float32, types.T_decimal64, types.T_array_float32, types.T_float32},
-		// VECF64 <Op> Scalar => VECF64
-		{types.T_array_float64, types.T_int32, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_int64, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_float32, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_float64, types.T_array_float64, types.T_float64},
-		{types.T_array_float64, types.T_decimal64, types.T_array_float64, types.T_float64},
-	}
-
-	for _, r := range ru {
-		addFixedBinaryCastRule2(r[0], r[1], r[2], r[3])
-	}
-	addDecimal256NumericRules(addFixedBinaryCastRule2)
-}
-
-func initFixed3() {
-	type toRule struct {
-		toType      types.T
-		preferLevel int
-	}
-
-	type rule struct {
-		from   types.T
-		toList []toRule
-	}
-
-	implicitCastSupported := []rule{
-		{
-			from: types.T_bool,
-			toList: []toRule{
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_int8,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 1},
-				{toType: types.T_int32, preferLevel: 1},
-				{toType: types.T_int64, preferLevel: 1},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 1},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal64, preferLevel: 1},
-				{toType: types.T_decimal128, preferLevel: 1},
-				{toType: types.T_decimal256, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_int16,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 1},
-				{toType: types.T_int64, preferLevel: 1},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 1},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal64, preferLevel: 1},
-				{toType: types.T_decimal128, preferLevel: 1},
-				{toType: types.T_decimal256, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_int32,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 1},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal64, preferLevel: 1},
-				{toType: types.T_decimal128, preferLevel: 1},
-				{toType: types.T_decimal256, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_int64,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal64, preferLevel: 1},
-				{toType: types.T_decimal128, preferLevel: 1},
-				{toType: types.T_decimal256, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_uint8,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 1},
-				{toType: types.T_uint32, preferLevel: 1},
-				{toType: types.T_uint64, preferLevel: 1},
-				{toType: types.T_float32, preferLevel: 1},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal64, preferLevel: 1},
-				{toType: types.T_decimal128, preferLevel: 1},
-				{toType: types.T_decimal256, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_uint16,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 1},
-				{toType: types.T_uint64, preferLevel: 1},
-				{toType: types.T_float32, preferLevel: 1},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal64, preferLevel: 1},
-				{toType: types.T_decimal128, preferLevel: 1},
-				{toType: types.T_decimal256, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_uint32,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 1},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 1},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal64, preferLevel: 1},
-				{toType: types.T_decimal128, preferLevel: 1},
-				{toType: types.T_decimal256, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_uint64,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 1},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal64, preferLevel: 1},
-				{toType: types.T_decimal128, preferLevel: 1},
-				{toType: types.T_decimal256, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_float32,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_float64,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_decimal64,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal128, preferLevel: 1},
-				{toType: types.T_decimal256, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_decimal128,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal64, preferLevel: 2},
-				{toType: types.T_decimal256, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_decimal256,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 1},
-				{toType: types.T_decimal64, preferLevel: 2},
-				{toType: types.T_decimal128, preferLevel: 2},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_date,
-			toList: []toRule{
-				{toType: types.T_datetime, preferLevel: 1},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_time,
-			toList: []toRule{
-				{toType: types.T_date, preferLevel: 2},
-				{toType: types.T_datetime, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_datetime,
-			toList: []toRule{
-				{toType: types.T_date, preferLevel: 2},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_timestamp,
-			toList: []toRule{
-				{toType: types.T_date, preferLevel: 2},
-				{toType: types.T_datetime, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_year,
-			toList: []toRule{
-				{toType: types.T_int64, preferLevel: 1},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_char,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 1},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 2},
-				{toType: types.T_date, preferLevel: 2},
-				{toType: types.T_time, preferLevel: 2},
-				{toType: types.T_datetime, preferLevel: 2},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 1},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_varchar,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 1},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 2},
-				{toType: types.T_date, preferLevel: 2},
-				{toType: types.T_time, preferLevel: 2},
-				{toType: types.T_datetime, preferLevel: 2},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 1},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-				//C
-				{toType: types.T_array_float32, preferLevel: 2},
-				{toType: types.T_array_float64, preferLevel: 2},
-				{toType: types.T_array_bf16, preferLevel: 2},
-				{toType: types.T_array_float16, preferLevel: 2},
-				{toType: types.T_array_int8, preferLevel: 2},
-				{toType: types.T_array_uint8, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_uuid,
-			toList: []toRule{
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_binary,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 2},
-				{toType: types.T_date, preferLevel: 2},
-				{toType: types.T_time, preferLevel: 2},
-				{toType: types.T_datetime, preferLevel: 2},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 1},
-				{toType: types.T_blob, preferLevel: 1},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_varbinary,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 2},
-				{toType: types.T_date, preferLevel: 2},
-				{toType: types.T_time, preferLevel: 2},
-				{toType: types.T_datetime, preferLevel: 2},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 1},
-				{toType: types.T_blob, preferLevel: 1},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_blob,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 2},
-				{toType: types.T_date, preferLevel: 2},
-				{toType: types.T_time, preferLevel: 2},
-				{toType: types.T_datetime, preferLevel: 2},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-
-		{
-			from: types.T_text,
-			toList: []toRule{
-				{toType: types.T_bool, preferLevel: 2},
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 2},
-				{toType: types.T_date, preferLevel: 2},
-				{toType: types.T_time, preferLevel: 2},
-				{toType: types.T_datetime, preferLevel: 2},
-				{toType: types.T_timestamp, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_array_float32, preferLevel: 2},
-				{toType: types.T_array_float64, preferLevel: 2},
-				{toType: types.T_array_bf16, preferLevel: 2},
-				{toType: types.T_array_float16, preferLevel: 2},
-				{toType: types.T_array_int8, preferLevel: 2},
-				{toType: types.T_array_uint8, preferLevel: 2},
-			},
-		},
-		{
-			from: types.T_enum,
-			toList: []toRule{
-				{toType: types.T_int8, preferLevel: 2},
-				{toType: types.T_int16, preferLevel: 2},
-				{toType: types.T_int32, preferLevel: 2},
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint16, preferLevel: 1},
-				{toType: types.T_uint8, preferLevel: 2},
-				{toType: types.T_uint32, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 2},
-				{toType: types.T_uint128, preferLevel: 2},
-				{toType: types.T_float32, preferLevel: 2},
-				{toType: types.T_float64, preferLevel: 2},
-				{toType: types.T_decimal64, preferLevel: 2},
-				{toType: types.T_decimal128, preferLevel: 2},
-				{toType: types.T_decimal256, preferLevel: 2},
-				{toType: types.T_char, preferLevel: 2},
-				{toType: types.T_varchar, preferLevel: 2},
-				{toType: types.T_binary, preferLevel: 2},
-				{toType: types.T_varbinary, preferLevel: 2},
-				{toType: types.T_blob, preferLevel: 2},
-				{toType: types.T_text, preferLevel: 2},
-			},
-		},
-		{
-			from: types.T_array_float32,
-			toList: []toRule{
-				{toType: types.T_array_float64, preferLevel: 2},
-			},
-		},
-		{
-			from: types.T_array_float64,
-			toList: []toRule{
-				{toType: types.T_array_float32, preferLevel: 1},
-			},
-		},
-		{
-			from: types.T_bit,
-			toList: []toRule{
-				{toType: types.T_int64, preferLevel: 2},
-				{toType: types.T_uint64, preferLevel: 1},
-			},
-		},
-	}
-
-	for _, r := range implicitCastSupported {
-		for _, to := range r.toList {
-			addFixedImplicitTypeCastRule(r.from, to.toType, to.preferLevel)
-		}
-	}
-}
-
 type tarTypes struct {
 	cast  bool
 	left  types.T
@@ -2719,24 +771,338 @@ type implicitTypeCastRule struct {
 	}
 }
 
-func addFixedBinaryCastRule1(sourceLeft, sourceRight types.T, targetLeft, targetRight types.T) {
-	fixedBinaryCastRule1[sourceLeft][sourceRight] = tarTypes{
-		cast:  true,
-		left:  targetLeft,
-		right: targetRight,
+// Tables are populated once at startup. A missing pair leaves the overload
+// matcher in control, even when both operands have the same type.
+type binaryCastTable [300][300]tarTypes
+
+func (table *binaryCastTable) set(left, right, target types.T) {
+	table[left][right] = tarTypes{cast: true, left: target, right: target}
+}
+
+// pair gives both orders of the operands the same common type.
+// Use set for directional rules.
+func (table *binaryCastTable) pair(left, right, target types.T) {
+	table.set(left, right, target)
+	table.set(right, left, target)
+}
+
+func initBinaryCastRules() {
+	arithmetic, division := &fixedBinaryCastRule1, &fixedBinaryCastRule2
+	integers := []types.T{
+		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+	}
+	floats := []types.T{types.T_float32, types.T_float64}
+	decimals := []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256}
+	temporal := []types.T{types.T_date, types.T_time, types.T_datetime, types.T_timestamp}
+	stringTypes := []types.T{types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text}
+
+	initIntegerCastRules(arithmetic, division, integers)
+	for _, table := range []*binaryCastTable{arithmetic, division} {
+		for _, i := range integers {
+			table.pair(i, types.T_bool, i)
+			table.pair(i, types.T_date, types.T_int64)
+			table.pair(i, types.T_time, types.T_decimal64)
+			table.pair(i, types.T_datetime, types.T_decimal128)
+			table.pair(i, types.T_timestamp, types.T_decimal128)
+			table.pair(i, types.T_decimal64, types.T_decimal128)
+			table.pair(i, types.T_decimal128, types.T_decimal128)
+			table.pair(i, types.T_decimal256, types.T_decimal256)
+			for _, f := range floats {
+				table.pair(i, f, types.T_float64)
+			}
+		}
+		// Mixing a decimal with FLOAT32 requires the precision of FLOAT64.
+		for _, dec := range decimals {
+			table.pair(types.T_any, dec, dec)
+			for _, f := range floats {
+				table.pair(dec, f, types.T_float64)
+			}
+			for _, dt := range temporal {
+				table.set(dec, dt, dec)
+				if dec != types.T_decimal256 {
+					table.set(dt, dec, dec)
+				}
+			}
+			target := types.T_float64
+			if dec == types.T_decimal256 {
+				target = dec
+			}
+			for _, str := range stringTypes {
+				table.pair(dec, str, target)
+			}
+		}
+		table.pair(types.T_decimal64, types.T_decimal128, types.T_decimal128)
+		table.pair(types.T_decimal64, types.T_decimal256, types.T_decimal256)
+		table.pair(types.T_decimal128, types.T_decimal256, types.T_decimal256)
+		table.set(types.T_decimal256, types.T_decimal256, types.T_decimal256)
+	}
+	// NULL with a concrete type normally takes that type. Division has its
+	// own targets, including an order-sensitive DATE rule.
+	arithmetic.set(types.T_any, types.T_any, types.T_int64)
+	division.set(types.T_any, types.T_any, types.T_float64)
+	for _, group := range [][]types.T{integers, floats, stringTypes, {types.T_bool, types.T_json}} {
+		for _, t := range group {
+			arithmetic.pair(types.T_any, t, t)
+			division.pair(types.T_any, t, types.T_float64)
+		}
+	}
+	for _, dt := range temporal {
+		arithmetic.pair(types.T_any, dt, dt)
+	}
+	division.set(types.T_any, types.T_date, types.T_float64)
+	division.set(types.T_date, types.T_any, types.T_int64)
+	for _, dt := range []types.T{types.T_time, types.T_datetime, types.T_timestamp} {
+		division.pair(types.T_any, dt, types.T_decimal64)
+	}
+
+	arithmetic.pair(types.T_float32, types.T_float64, types.T_float64)
+	arithmetic.set(types.T_decimal64, types.T_decimal64, types.T_decimal64)
+	arithmetic.set(types.T_decimal128, types.T_decimal128, types.T_decimal128)
+	arithmetic.pair(types.T_date, types.T_datetime, types.T_datetime)
+	arithmetic.pair(types.T_date, types.T_timestamp, types.T_timestamp)
+	arithmetic.pair(types.T_datetime, types.T_timestamp, types.T_timestamp)
+	for _, t := range []types.T{types.T_int64, types.T_varchar, types.T_timestamp} {
+		arithmetic.pair(types.T_TS, t, t)
+	}
+
+	// YEAR and JSON accept more types as the left operand.
+	arithmetic.pair(types.T_any, types.T_year, types.T_year)
+	arithmetic.set(types.T_year, types.T_year, types.T_year)
+	arithmetic.set(types.T_int64, types.T_year, types.T_int64)
+	division.set(types.T_int64, types.T_year, types.T_int64)
+	division.set(types.T_year, types.T_any, types.T_float64)
+	for _, i := range integers {
+		arithmetic.set(types.T_year, i, types.T_int64)
+		division.set(types.T_year, i, types.T_float64)
+	}
+	for _, table := range []*binaryCastTable{arithmetic, division} {
+		for _, f := range floats {
+			table.set(types.T_year, f, types.T_float64)
+		}
+		for _, dec := range []types.T{types.T_decimal64, types.T_decimal128} {
+			table.set(types.T_year, dec, dec)
+		}
+	}
+	for _, str := range stringTypes {
+		arithmetic.set(types.T_year, str, types.T_year)
+	}
+	initStringCastRules(arithmetic, division, integers, floats, temporal, stringTypes)
+	initArrayCastRules(arithmetic, division, integers)
+}
+
+// The width groups below are ordered explicitly, independently of type IDs.
+func initIntegerCastRules(arithmetic, division *binaryCastTable, integers []types.T) {
+	signed, unsigned := integers[:4], integers[4:]
+	for _, group := range [][]types.T{signed, unsigned} {
+		for i, wide := range group {
+			for _, narrow := range group[:i] {
+				arithmetic.pair(narrow, wide, wide)
+			}
+		}
+	}
+	// Signed and unsigned operands do not always widen symmetrically.
+	for _, u := range unsigned[:3] {
+		arithmetic.set(u, types.T_int8, types.T_int16)
+		arithmetic.pair(u, types.T_int16, types.T_int32)
+		arithmetic.pair(u, types.T_int32, types.T_int64)
+		arithmetic.pair(u, types.T_int64, types.T_int64)
+	}
+	arithmetic.set(types.T_int8, types.T_uint8, types.T_int16)
+	arithmetic.set(types.T_int8, types.T_uint16, types.T_int32)
+	arithmetic.set(types.T_int8, types.T_uint32, types.T_int64)
+	for _, i := range signed[:3] {
+		arithmetic.pair(i, types.T_uint64, types.T_uint64)
+	}
+	arithmetic.pair(types.T_int64, types.T_uint64, types.T_decimal128)
+	for _, left := range integers {
+		for _, right := range integers {
+			target := types.T_float64
+			switch {
+			case left == types.T_int64 && right == types.T_uint64, left == types.T_uint64 && right == types.T_int64:
+				target = types.T_decimal128
+			case left == types.T_int64 && right.IsUnsignedInt():
+				target = types.T_int64
+			}
+			division.set(left, right, target)
+		}
+	}
+	// BIT has no division entries.
+	for _, t := range []types.T{types.T_any, types.T_bool, types.T_int8, types.T_int16, types.T_int32, types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64} {
+		arithmetic.pair(types.T_bit, t, types.T_uint64)
+	}
+	for _, t := range []types.T{types.T_int64, types.T_date} {
+		arithmetic.pair(types.T_bit, t, types.T_int64)
+	}
+	for _, t := range []types.T{types.T_float32, types.T_float64} {
+		arithmetic.pair(types.T_bit, t, types.T_float64)
+	}
+	for _, t := range []types.T{types.T_decimal64, types.T_decimal128} {
+		arithmetic.pair(types.T_bit, t, types.T_decimal128)
+	}
+	for _, t := range []types.T{types.T_time, types.T_datetime, types.T_timestamp} {
+		arithmetic.pair(types.T_bit, t, types.T_decimal64)
 	}
 }
 
-func addFixedBinaryCastRule2(sourceLeft, sourceRight types.T, targetLeft, targetRight types.T) {
-	fixedBinaryCastRule2[sourceLeft][sourceRight] = tarTypes{
-		cast:  true,
-		left:  targetLeft,
-		right: targetRight,
+func initStringCastRules(arithmetic, division *binaryCastTable, integers, floats, temporal, stringTypes []types.T) {
+	for _, str := range stringTypes {
+		for _, group := range [][]types.T{integers, floats, temporal, {types.T_bool, types.T_uuid}} {
+			for _, t := range group {
+				arithmetic.pair(str, t, t)
+			}
+		}
+		for _, group := range [][]types.T{integers, floats} {
+			for _, t := range group {
+				division.pair(str, t, types.T_float64)
+			}
+		}
+		arithmetic.pair(str, types.T_bit, types.T_uint64)
+		target := types.T_varchar
+		if str == types.T_binary || str == types.T_varbinary {
+			target = types.T_json
+		}
+		arithmetic.set(types.T_json, str, target)
+	}
+	for _, group := range [][]types.T{integers, floats, temporal, {types.T_uuid, types.T_bool}} {
+		for _, t := range group {
+			arithmetic.set(types.T_json, t, t)
+		}
+	}
+	for _, group := range [][]types.T{integers, floats, {types.T_decimal64, types.T_decimal128}} {
+		for _, t := range group {
+			division.set(types.T_json, t, types.T_float64)
+		}
+	}
+	for _, t := range []types.T{types.T_decimal64, types.T_decimal128} {
+		arithmetic.set(types.T_json, t, types.T_float64)
+	}
+
+	arithmetic.pair(types.T_char, types.T_varchar, types.T_varchar)
+	for _, str := range []types.T{types.T_binary, types.T_varbinary, types.T_blob, types.T_text} {
+		arithmetic.pair(types.T_char, str, types.T_char)
+		arithmetic.pair(types.T_varchar, str, types.T_varchar)
+	}
+	for _, str := range []types.T{types.T_binary, types.T_blob, types.T_text} {
+		arithmetic.pair(types.T_varbinary, str, types.T_varbinary)
+	}
+	arithmetic.pair(types.T_binary, types.T_blob, types.T_blob)
+	arithmetic.pair(types.T_binary, types.T_text, types.T_blob)
+	arithmetic.pair(types.T_blob, types.T_text, types.T_blob)
+}
+
+func initArrayCastRules(arithmetic, division *binaryCastTable, integers []types.T) {
+	// Narrow arrays have string conversions but no scalar arithmetic.
+	for _, array := range []types.T{types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8} {
+		arithmetic.pair(array, types.T_varchar, array)
+		arithmetic.pair(array, types.T_text, array)
+		division.pair(array, types.T_varchar, array)
+		if array != types.T_array_float64 {
+			division.set(array, array, array)
+		}
+	}
+	arithmetic.pair(types.T_array_float32, types.T_array_float64, types.T_array_float64)
+	division.set(types.T_array_float64, types.T_array_float32, types.T_array_float64)
+
+	for _, pair := range [][2]types.T{{types.T_array_float32, types.T_float32}, {types.T_array_float64, types.T_float64}} {
+		array, element := pair[0], pair[1]
+		for _, group := range [][]types.T{integers, {types.T_float32, types.T_float64, types.T_decimal64}} {
+			for _, t := range group {
+				arithmetic[array][t] = tarTypes{cast: true, left: array, right: element}
+				arithmetic[t][array] = tarTypes{cast: true, left: element, right: array}
+			}
+		}
+		for _, t := range []types.T{types.T_int32, types.T_int64, types.T_float32, types.T_float64, types.T_decimal64} {
+			division[array][t] = tarTypes{cast: true, left: array, right: element}
+		}
 	}
 }
 
-func addFixedImplicitTypeCastRule(fromType types.T, toType types.T, preferLevel int) {
-	fixedCanImplicitCastRule[fromType].from = fromType
-	fixedCanImplicitCastRule[fromType].toList[toType].canCast = true
-	fixedCanImplicitCastRule[fromType].toList[toType].preferLevel = preferLevel
+// A direct match needs no implicit cast. Lower levels win when several
+// overloads accept the input. Register the preferred destinations last.
+func initImplicitCastRules() {
+	integers := []types.T{types.T_int8, types.T_int16, types.T_int32, types.T_int64, types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64}
+	floats := []types.T{types.T_float32, types.T_float64}
+	decimals := []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256}
+	stringTypes := []types.T{types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text}
+	temporal := []types.T{types.T_date, types.T_time, types.T_datetime, types.T_timestamp}
+	add := func(from types.T, level int, targets ...types.T) {
+		rule := &fixedCanImplicitCastRule[from]
+		rule.from = from
+		for _, target := range targets {
+			if target == from {
+				continue
+			}
+			rule.toList[target].canCast = true
+			rule.toList[target].preferLevel = level
+		}
+	}
+	const preferred, fallback = 1, 2
+	for _, group := range [][]types.T{integers, floats, decimals} {
+		for _, from := range group {
+			add(from, fallback, types.T_bool)
+			add(from, fallback, integers...)
+			add(from, fallback, floats...)
+			add(from, fallback, stringTypes...)
+			if !from.IsFloat() {
+				add(from, fallback, types.T_timestamp)
+				add(from, fallback, decimals...)
+				add(from, preferred, types.T_float64)
+			}
+		}
+	}
+	for _, group := range [][]types.T{integers[:4], integers[4:], floats, decimals} {
+		for i, from := range group {
+			add(from, preferred, group[i+1:]...)
+		}
+	}
+	for _, from := range integers {
+		add(from, preferred, decimals...)
+	}
+	for _, from := range []types.T{types.T_int8, types.T_int16, types.T_uint8, types.T_uint16} {
+		add(from, preferred, types.T_float32)
+	}
+	for _, from := range []types.T{types.T_uint32, types.T_uint64} {
+		add(from, preferred, types.T_int64)
+	}
+
+	for _, from := range temporal {
+		add(from, fallback, stringTypes...)
+	}
+	add(types.T_date, preferred, types.T_datetime)
+	add(types.T_date, fallback, types.T_timestamp)
+	add(types.T_time, fallback, types.T_date, types.T_datetime)
+	add(types.T_datetime, fallback, types.T_date, types.T_timestamp)
+	add(types.T_timestamp, fallback, types.T_date, types.T_datetime)
+	add(types.T_year, preferred, types.T_int64)
+	add(types.T_year, fallback, types.T_int16, types.T_int32, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_float32, types.T_float64, types.T_char, types.T_varchar)
+
+	add(types.T_bool, fallback, stringTypes...)
+	add(types.T_uuid, fallback, stringTypes...)
+	for _, from := range stringTypes {
+		add(from, fallback, types.T_bool)
+		add(from, fallback, integers...)
+		add(from, fallback, floats...)
+		add(from, fallback, stringTypes...)
+		add(from, fallback, temporal...)
+	}
+	add(types.T_char, preferred, types.T_int64, types.T_varchar)
+	add(types.T_varchar, preferred, types.T_int64, types.T_char)
+	add(types.T_binary, preferred, types.T_varbinary, types.T_blob)
+	add(types.T_varbinary, preferred, types.T_binary, types.T_blob)
+	for _, from := range []types.T{types.T_varchar, types.T_text} {
+		add(from, fallback, types.T_array_float32, types.T_array_float64, types.T_array_bf16,
+			types.T_array_float16, types.T_array_int8, types.T_array_uint8)
+	}
+	add(types.T_array_float32, fallback, types.T_array_float64)
+	add(types.T_array_float64, preferred, types.T_array_float32)
+	add(types.T_enum, fallback, integers...)
+	add(types.T_enum, fallback, types.T_uint128)
+	add(types.T_enum, fallback, floats...)
+	add(types.T_enum, fallback, decimals...)
+	add(types.T_enum, fallback, stringTypes...)
+	add(types.T_enum, preferred, types.T_uint16)
+	add(types.T_bit, preferred, types.T_uint64)
+	add(types.T_bit, fallback, types.T_int64)
 }

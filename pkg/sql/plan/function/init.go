@@ -39,13 +39,8 @@ var PrefixEqualFunctionName = "prefix_eq"
 var L2DistanceFunctionEncodedID = encodeOverloadID(L2_DISTANCE, 0)
 
 func init() {
-	// init fixed type cast rule for binary operator like
-	// +, -, x, /, div, >=, =, != and so on.
-	initFixed1()
-	initFixed2()
-
-	// init implicit type cast rule.
-	initFixed3()
+	initBinaryCastRules()
+	initImplicitCastRules()
 
 	// init supported functions.
 	initAllSupportedFunctions()
