@@ -16,22 +16,22 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 2.3 | Resolve a name once, when binding; use the ID afterwards | | planned |
 | **3** | **CN: nothing resident per table** | | |
 | 3.1 | Load an account when it is first used, and evict it; compare with a cache of the whole catalog in tests | #36612 | merged |
-| 3.2 | Accounts with many tables load each table when it is first used | #36632 | in review |
+| 3.2 | Accounts with many tables load each table when it is first used | #36632 | merged |
 | 3.3 | Startup without replaying `mo_tables` or `mo_columns` | #36612 | merged |
 | 3.4 | One 640 MiB budget with metrics | | planned |
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
 | **4** | **TN: tables on demand** | | |
-| 4.1 | Detailed design | #36633 | in review |
+| 4.1 | Detailed design | #36633 | merged |
 | 4.2 | Work that walks all tables stops doing so | | |
-| 4.2.1 | Incremental checkpoints visit the changed tables; the global checkpoint merges earlier ones | #36634 | in review |
-| 4.2.2 | Disk GC looks up only the tables whose files it checks; smaller index of checkpoints | #36639 | in review |
+| 4.2.1 | Incremental checkpoints visit the changed tables; the global checkpoint merges earlier ones | #36634 | merged |
+| 4.2.2 | Disk GC looks up only the tables whose files it checks; smaller index of checkpoints | #36639 | merged |
 | 4.3 | Load a table when it is opened | | |
-| 4.3.1 | Load one table from the system tables and the checkpoints; compare with the resident one in tests | #36640 | in review |
-| 4.3.2 | `OpenTable` and pins: requests and logtail subscriptions open their tables, transactions pin them | #36643 | in review |
-| 4.3.3 | Find a table by ID alone through the logical ID index, also in `mo_catalog` | #36645 | in review |
+| 4.3.1 | Load one table from the system tables and the checkpoints; compare with the resident one in tests | #36640 | merged |
+| 4.3.2 | `OpenTable` and pins: requests and logtail subscriptions open their tables, transactions pin them | #36643 | merged |
+| 4.3.3 | Find a table by ID alone through the logical ID index, also in `mo_catalog` | #36645 | merged |
 | 4.4 | Unload by cache replacement | | |
-| 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | in review |
+| 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | merged |
 | 4.4.2 | Unload tables with a budget; the merge scheduler follows | #36660 | in review |
 | 4.4.3 | Unload databases | | planned |
 | 4.5 | Restart without loading tables | #36692 | in review |
@@ -280,6 +280,7 @@ A table that nobody opens is not checked for merges. That is right: its objects 
 
 - *In memory and in the table file*: only dropped tables that a snapshot or PITR may still need, and the few tables that hold snapshots, PITRs and ISCP state. The file format does not change.
 - *Finding a dropped table*: a delete in `mo_tables` has the row ID of the old row. GC reads the table from there. The object still exists, because GC deletes no object that was dropped after its scan position. A delete with a later or simultaneous insert of the same ID is an ALTER.
+- *Order of the rows*: a checkpoint has an appendable object only if it was created or dropped in its interval. So all rows of an object are read with the checkpoint in which it was created, also the later ones (#36765). A drop after the scan position is kept until GC reaches it. A new row can be read before the delete of the old one, so a live table can look dropped. The list of live tables corrects this before GC forgets anything.
 - *Live tables*: a GC run reads `mo_tables` once, as of its scan position, and keeps a bitmap of the IDs and a map from database to account. Only tables under a table-level PITR, and in `mo_catalog`, need more. The view is built from the checkpoints up to exactly the scan position, because the last global checkpoint can be newer. If it cannot be built, the run fails and deletes nothing.
 - *Downgrade*: an older version takes a table that is not in the file as unprotected, and can delete files that a snapshot or PITR of a live table needs. So a downgrade past this phase is not safe for them.
 

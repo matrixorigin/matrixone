@@ -150,16 +150,25 @@ func TestGCKnowsTables(t *testing.T) {
 			dropped := !table.dropped.IsEmpty() && table.dropped.LE(&c.end)
 			account, ok, err := known.Account(ctx, dbID, table.id)
 			require.NoError(t, err)
-			require.Equal(t, exists && !c.pruned[table.id], ok, "%+v at %s", table, c.end.ToString())
 			require.Zero(t, account)
-			dropAt, ok := c.meta.GetTableDropAt(table.id)
-			require.Equal(t, dropped && !c.pruned[table.id], ok, "%+v at %s", table, c.end.ToString())
-			if ok {
-				require.Equal(t, table.dropped, dropAt)
+			// A drop after the end can be known early, also of a table that is
+			// created after the end. This only protects more.
+			early := !dropped && !table.dropped.IsEmpty()
+			if exists || !early {
+				require.Equal(t, exists && !c.pruned[table.id], ok, "%+v at %s", table, c.end.ToString())
+			}
+			dropAt, hasDrop := c.meta.GetTableDropAt(table.id)
+			switch {
+			case dropped:
+				require.Equal(t, !c.pruned[table.id], hasDrop, "%+v at %s", table, c.end.ToString())
+				require.True(t, !hasDrop || dropAt.GE(&table.dropped), "%+v at %s", table, c.end.ToString())
+			case hasDrop:
+				// An ALTER also deletes the row of the table.
+				require.True(t, early || table.altered, "%+v at %s", table, c.end.ToString())
 			}
 			protects, _, err := known.Get(ctx, dbID, table.id)
 			require.NoError(t, err)
-			if exists && !c.pruned[table.id] {
+			if ok {
 				require.Equal(t, []types.TS{snapshot}, protects)
 			} else {
 				require.Empty(t, protects)
@@ -169,10 +178,12 @@ func TestGCKnowsTables(t *testing.T) {
 	prune := func(c *cleaner, snapshot types.TS) {
 		require.NoError(t, lookup(c, snapshot).PruneDroppedTables(ctx, c.end))
 		for _, table := range tables {
+			dropAt, kept := c.meta.GetTableDropAt(table.id)
 			if table.dropped.IsEmpty() || table.dropped.GT(&c.end) || c.pruned[table.id] {
+				// A table that exists at the end does not look dropped any more.
+				require.True(t, !kept || dropAt.GT(&c.end), "%+v at %s", table, c.end.ToString())
 				continue
 			}
-			_, kept := c.meta.GetTableDropAt(table.id)
 			if snapshot.LT(&table.dropped) && snapshot.GE(&table.created) {
 				require.True(t, kept, "%+v is in the snapshot %s", table, snapshot.ToString())
 			} else if snapshot.GE(&table.dropped) || !table.altered {
