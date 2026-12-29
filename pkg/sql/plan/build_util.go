@@ -1765,6 +1765,19 @@ func isTemporalBigIntAssignmentWrapper(expr *plan.Expr) bool {
 		len(f.Args) == 2 && f.Args[0] != nil && isTemporalBigIntAssignment(f.Args[0].Typ, expr.Typ)
 }
 
+// generatedOperandName accepts a single column with transparent parentheses.
+// A quoted column such as `x-y` must never match subtraction x-y.
+func generatedOperandName(sql string) (string, bool) {
+	sql = strings.TrimSpace(sql)
+	for len(sql) >= 2 && sql[0] == '(' && sql[len(sql)-1] == ')' {
+		sql = strings.TrimSpace(sql[1 : len(sql)-1])
+	}
+	scanner := mysql.NewScanner(dialect.MYSQL, sql)
+	defer mysql.PutScanner(scanner)
+	token, ident := scanner.Scan()
+	return ident, (token == mysql.ID || token == mysql.QUOTE_ID) && scanner.Pos == len(sql)
+}
+
 // MODIFY and COPY's internal CREATE can bind the same generated SQL again.
 // Keep the catalog's assignment semantics while using the freshly bound
 // operand, whose column positions or input types may have changed.
@@ -1781,22 +1794,12 @@ func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, boun
 		return nil
 	}
 	if source.OriginString != bound.OriginString {
-		// Accept only the two spellings of one ordinary column. A quoted
-		// name such as `x-y` must never match the subtraction x-y.
-		name, quoted := bound.OriginString, source.OriginString
-		if len(name) > len(quoted) {
-			name, quoted = quoted, name
-		}
-		if quoted != "`"+name+"`" ||
-			old.Args[0].GetCol() == nil || !sameTableDumpBoundExpression(old.Args[0], bound.Expr.GetF().Args[0]) {
+		if old.Args[0].GetCol() == nil || !sameTableDumpBoundExpression(old.Args[0], bound.Expr.GetF().Args[0]) {
 			return nil
 		}
-		// The replay formatter conservatively quotes Unicode names. Require
-		// the entire bare spelling to scan as one identifier.
-		scanner := mysql.NewScanner(dialect.MYSQL, name)
-		defer mysql.PutScanner(scanner)
-		token, ident := scanner.Scan()
-		if token != mysql.ID || scanner.Pos != len(name) || !strings.EqualFold(ident, name) {
+		before, ok := generatedOperandName(source.OriginString)
+		after, valid := generatedOperandName(bound.OriginString)
+		if !ok || !valid || before != after {
 			return nil
 		}
 	}
