@@ -155,6 +155,7 @@ func completeUnionKeys(node *plan.Node) []int32 {
 		if expr == nil || expr.GetCol() == nil || expr.GetCol().RelPos != 0 || expr.GetCol().ColPos != int32(i) {
 			return nil
 		}
+		// typeswitch:partial Use one owner for decimal256 and year until their shuffle hashes are verified against DISTINCT equality.
 		switch types.T(expr.Typ.Id) {
 		case types.T_bool, types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 			types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,

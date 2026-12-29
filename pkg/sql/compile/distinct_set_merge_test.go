@@ -70,6 +70,10 @@ func TestCompileParallelUnionDistinct(t *testing.T) {
 		{"prepared", func(c *Compile, _ *plan.Node, _ []*Scope) { c.isPrepare = true }, 1},
 		{"remote input", func(_ *Compile, _ *plan.Node, s []*Scope) { s[0].NodeInfo.Addr = "other:18000" }, 1},
 		{"variable key", func(_ *Compile, n *plan.Node, _ []*Scope) { n.ProjectList[0].Typ.Id = int32(types.T_varchar) }, 1},
+		{"decimal256 key", func(_ *Compile, n *plan.Node, _ []*Scope) {
+			n.ProjectList[0].Typ = types.T_decimal256.ToType().PlanType()
+		}, 1},
+		{"year key", func(_ *Compile, n *plan.Node, _ []*Scope) { n.ProjectList[0].Typ = types.T_year.ToType().PlanType() }, 1},
 		{"different physical type", func(_ *Compile, n *plan.Node, _ []*Scope) {
 			n.PhysicalEqualityKeyList = plan2.DeepCopyExprList(n.ProjectList)
 			n.PhysicalEqualityKeyList[0].Typ.Id = int32(types.T_float64)
