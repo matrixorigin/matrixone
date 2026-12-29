@@ -80,6 +80,22 @@ destination can reuse an input buffer. It combines the four overflow flags
 with bitwise OR and checks each remaining product individually. A single
 overflow invalidates the narrow result for the entire chunk.
 
+Since [#36747](https://github.com/matrixorigin/matrixone/pull/36747),
+the chain can multiply directly from a dictionary. For example, in
+`x * (1 - d)` with a flat `x` and a dictionary-encoded `d`, `evalDictNodes`
+computes `1 - d` once per dictionary entry. For each row,
+`DecimalInt64MulDictChunk` multiplies `x[i]` by `table[codes[i]]` without
+first copying up to 256 coefficients into a temporary buffer.
+
+The executor checks eligibility once per batch. At least one operation
+must remain after precomputation, and each remaining operation must
+multiply a row-aligned coefficient slice by a dictionary on either side.
+The dictionary can hold input values or precomputed results. For these
+chains, `evalChunk` selects `narrowProductChunk`. Other chains use
+`narrowChunk`, which gathers dictionary values as needed. Both paths
+combine overflow flags across operations, so a later multiplication by
+zero cannot hide an earlier overflow.
+
 On overflow, `Eval` recomputes the affected chunk and evaluates the rest
 of the batch in the declared types. `EvalNarrow` instead releases its
 output and reports that the caller must retry. When precomputing a

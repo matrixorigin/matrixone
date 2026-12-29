@@ -10,7 +10,7 @@ not supported: function or operator 'now'
 SELECT SUBSTRING ('abcdef', 2, 3) AS substring_ok;
 not supported: function or operator 'substring'
 SELECT COUNT (*) FROM src;
-SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 15 near "*) FROM src;";
+SQL parser error: You have an error in your SQL syntax; check the manual that corresponds to your MatrixOne server version for the right syntax to use. syntax error at line 1 column 16 near ") FROM src;";
 SELECT SUM (a) FROM src;
 not supported: function or operator 'sum'
 SELECT DATE_ADD ('2024-01-01', INTERVAL 1 DAY) AS date_add_ok;

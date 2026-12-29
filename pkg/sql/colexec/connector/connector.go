@@ -16,6 +16,8 @@ package connector
 
 import (
 	"bytes"
+	"time"
+
 	"github.com/matrixorigin/matrixone/pkg/container/pSpool"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -61,8 +63,11 @@ func (connector *Connector) Prepare(proc *process.Process) error {
 }
 
 func (connector *Connector) Call(proc *process.Process) (vm.CallResult, error) {
-	if !process.WaitPipelineSignalCapacity(proc.Ctx, connector.Reg) ||
-		(connector.WaitForConsumer && !connector.ctr.sp.WaitForCapacity(proc.Ctx)) {
+	started := time.Now()
+	ready := process.WaitPipelineSignalCapacity(proc.Ctx, connector.Reg) &&
+		(!connector.WaitForConsumer || connector.ctr.sp.WaitForCapacity(proc.Ctx))
+	connector.ctr.capacityWaitTime += time.Since(started)
+	if !ready {
 		return vm.CancelResult, process.ResolvePipelineSendError(proc, connector.Reg)
 	}
 
@@ -94,6 +99,8 @@ func (connector *Connector) Call(proc *process.Process) (vm.CallResult, error) {
 // send hands bat to the receiver. The spool copies it, so the caller keeps
 // bat. The next capacity check handles an edge that ended normally.
 func (connector *Connector) send(proc *process.Process, bat *batch.Batch) error {
+	started := time.Now()
+	defer func() { connector.ctr.enqueueTime += time.Since(started) }()
 	done, err := connector.ctr.sp.SendBatch(proc.Ctx, 0, bat, nil)
 	if err != nil {
 		return err

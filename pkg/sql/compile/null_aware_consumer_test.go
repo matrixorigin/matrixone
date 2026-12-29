@@ -329,7 +329,8 @@ func TestNullAwareShuffleReceiverOwnership(t *testing.T) {
 			probes := []*Scope{newShuffleJoinTestScope(t, local, 1), newShuffleJoinTestScope(t, other, 1)}
 			builds := []*Scope{newShuffleJoinTestScope(t, local, 1), newShuffleJoinTestScope(t, other, 1)}
 			child := &plan.Node{Stats: &plan.Stats{Dop: 1}}
-			scopes := c.compileDistributedShuffleJoin(node, child, child, probes, builds, c.cnList, false, false)
+			placement := c.distributedJoinPlacement(node, probes, c.cnList, false, true)
+			scopes := c.compileDistributedShuffleJoin(node, child, child, probes, builds, *placement, false)
 			defer ReleaseScopes(scopes)
 			require.Len(t, scopes, 2)
 			check := func(source *Scope, listSide bool) {
@@ -385,7 +386,8 @@ func TestNullAwareShuffleChoiceIsLocalToLayout(t *testing.T) {
 		}
 		child := &plan.Node{Stats: &plan.Stats{Dop: 2}}
 		build := newShuffleJoinTestScope(t, cn, 1)
-		scopes := c.compileDistributedShuffleJoin(node, child, child, probes, []*Scope{build}, c.cnList, false, false)
+		placement := c.distributedJoinPlacement(node, probes, c.cnList, false, true)
+		scopes := c.compileDistributedShuffleJoin(node, child, child, probes, []*Scope{build}, *placement, false)
 		defer ReleaseScopes(scopes)
 		require.Len(t, scopes, 2)
 		require.Equal(t, tc.reuse, scopes[0] == probes[0])

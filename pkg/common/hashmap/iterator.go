@@ -226,6 +226,8 @@ func IteratorChangeOwner(itr Iterator, m HashMap) {
 		it.mp = m.(*IntHashMap)
 	case *strHashmapIterator:
 		changeStrIteratorOwner(it, m.(*StrHashMap))
+	case *int64PairIterator:
+		changeStrIteratorOwner((*strHashmapIterator)(it), m.(*StrHashMap))
 	case *transactionalStrIterator:
 		it.invalidatePreview()
 		changeStrIteratorOwner(it.strHashmapIterator, m.(*StrHashMap))
@@ -260,6 +262,9 @@ func IteratorClearOwner(itr Iterator) {
 	case *transactionalIntIterator:
 		it.invalidatePreview()
 		it.mp = nil
+	case *int64PairIterator:
+		(*strHashmapIterator)(it).releaseAccountedScratch()
+		it.mp = nil
 	case *strHashmapIterator:
 		it.releaseAccountedScratch()
 		it.mp = nil
@@ -290,6 +295,8 @@ func StrIteratorCapacity(itr Iterator) int {
 	switch typed := itr.(type) {
 	case *strHashmapIterator:
 		it = typed
+	case *int64PairIterator:
+		it = (*strHashmapIterator)(typed)
 	case *transactionalStrIterator:
 		if typed != nil {
 			it = typed.strHashmapIterator
@@ -1355,7 +1362,7 @@ func (itr *transactionalIntIterator) commitDirect(plan *InsertPlan) (bool, error
 		}
 		return false, moveErr
 	}
-	hashtable.Int64BatchHash(unsafe.Pointer(&plan.slots[0]), &itr.hashes[0], count)
+	hashtable.Int64Hashes(plan.slots[:count], itr.hashes[:count])
 	plan.direct, plan.complete = false, false
 	return false, nil
 }
@@ -1487,4 +1494,67 @@ func updateHashTableRows(rows *uint64, hasNull bool, vs []uint64, zvs []int64) {
 
 func (m *IntHashMap) FillNullableGroupBuckets(dst []uint8, mult uint64, shift uint) {
 	m.hashMap.FillTaggedGroupBuckets(dst, mult, shift)
+}
+
+// int64PairIterator has the same scratch and owner as a string iterator.
+// Only Find changes. Insert and DetectDup always use the ordinary encoder.
+type int64PairIterator strHashmapIterator
+
+// WithInt64PairLookup selects a two-BIGINT probe without allocating a wrapper.
+// The caller must use the returned iterator in place of the original.
+func WithInt64PairLookup(it Iterator, vecs []*vector.Vector) Iterator {
+	if itr, ok := it.(*strHashmapIterator); ok && itr != nil && itr.mp != nil && !itr.mp.hasNull && flatInt64Pair(vecs) {
+		return (*int64PairIterator)(itr)
+	}
+	return it
+}
+
+func (it *int64PairIterator) Insert(start, count int, vecs []*vector.Vector) ([]uint64, []int64, error) {
+	return (*strHashmapIterator)(it).Insert(start, count, vecs)
+}
+
+func (it *int64PairIterator) DetectDup(vecs []*vector.Vector, row int) (bool, error) {
+	return (*strHashmapIterator)(it).DetectDup(vecs, row)
+}
+
+func flatInt64Pair(vecs []*vector.Vector) bool {
+	if len(vecs) != 2 {
+		return false
+	}
+	for _, v := range vecs {
+		if v == nil || v.IsConst() || v.IsDict() || v.HasNull() {
+			return false
+		}
+		if oid := v.GetType().Oid; oid != types.T_int64 && oid != types.T_uint64 {
+			return false
+		}
+	}
+	return true
+}
+
+func (it *int64PairIterator) Find(start, count int, vecs []*vector.Vector) ([]uint64, []int64, error) {
+	itr := (*strHashmapIterator)(it)
+	if itr == nil || itr.mp == nil || itr.mp.hasNull || count == 0 || !flatInt64Pair(vecs) {
+		return itr.Find(start, count, vecs)
+	}
+	// Leave growth and admission to Find. The build encoder concatenates
+	// two native words in column order, with no NULL marker or padding.
+	if cap(itr.keyBuffer) < 16*count {
+		return itr.Find(start, count, vecs)
+	}
+	if err := validateIteratorVectors(vecs, start, count); err != nil {
+		return nil, nil, err
+	}
+	itr.ensureCapacity(count)
+	itr.keyBuffer = itr.keyBuffer[:16*count]
+	x := vector.MustFixedColNoTypeCheck[uint64](vecs[0])[start : start+count]
+	y := vector.MustFixedColNoTypeCheck[uint64](vecs[1])[start : start+count]
+	pairs := types.DecodeSlice[[2]uint64](itr.keyBuffer)
+	for j := range pairs {
+		pairs[j] = [2]uint64{x[j], y[j]}
+		itr.keys[j] = types.EncodeSlice(pairs[j : j+1])
+	}
+	copy(itr.zValues, OneInt64s)
+	itr.lookups.FindStringBatch(itr.mp.hashMap, itr.strHashStates, itr.keys, itr.values)
+	return itr.values, itr.zValues, nil
 }

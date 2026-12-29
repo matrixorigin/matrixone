@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -114,7 +116,7 @@ func TestBuildBloomfilter(t *testing.T) {
 	}
 }
 
-// gcTableExistenceRunner hands buildTableExistenceMap the real catalog while
+// gcTableExistenceRunner hands makeTableExists the real catalog while
 // letting the rest of the checkpoint.Runner surface stay inert. The racing
 // chain under test is entirely real: catalog entries, their MVCC chains, the
 // published iterators and the drop writer path.
@@ -125,8 +127,8 @@ type gcTableExistenceRunner struct {
 
 func (r *gcTableExistenceRunner) GetCatalog() *catalog.Catalog { return r.cat }
 
-// TestBuildTableExistenceMapConcurrentCatalogDrop is the owner
-// regression for the UT race on PR CI job 134540016566: buildTableExistenceMap
+// TestTableExistsConcurrentCatalogDrop is the owner
+// regression for the UT race on PR CI job 134540016566: the GC
 // read each table entry's MVCC chain head / payload / delete TS through
 // GetDeleteAtLocked without the entry lock while DBEntry.DropTableEntryByID
 // (handle DropRelationByID) inserts the delete node under the entry write
@@ -138,7 +140,7 @@ func (r *gcTableExistenceRunner) GetCatalog() *catalog.Catalog { return r.cat }
 // loop exercises the racing window; it is not a claim of a deterministic
 // interleaving, and under -race the pre-fix unlocked read fires on the very
 // chains this test mutates.
-func TestBuildTableExistenceMapConcurrentCatalogDrop(t *testing.T) {
+func TestTableExistsConcurrentCatalogDrop(t *testing.T) {
 	cat := catalog.MockCatalog(nil)
 	t.Cleanup(func() { require.NoError(t, cat.Close()) })
 	txnMgr := txnbase.NewTxnManager(
@@ -200,7 +202,21 @@ func TestBuildTableExistenceMapConcurrentCatalogDrop(t *testing.T) {
 
 	runner := &gcTableExistenceRunner{cat: cat}
 	build := func(t *testing.T) (map[uint64]bool, error) {
-		return buildTableExistenceMap(logtail.NewSnapshotMeta(), runner)
+		exists := makeTableExists(logtail.NewSnapshotMeta(), runner)
+		m := make(map[uint64]bool)
+		for _, id := range append(append([]uint64{1 << 40}, liveIDs...), victims...) {
+			ok, err := exists(t.Context(), dbEntry.ID, id)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				m[id] = true
+			}
+		}
+		if ok, err := exists(t.Context(), 1<<40, liveIDs[0]); err != nil || ok || m[1<<40] {
+			return nil, errors.New("unknown table exists")
+		}
+		return m, nil
 	}
 
 	// Warm boundary: before any drop every live and victim table is present.
@@ -376,4 +392,56 @@ func TestCheckpointGCDiscardsCandidatesOnFinalSyncError(t *testing.T) {
 	candidates, retained := job.Result()
 	require.Nil(t, candidates)
 	require.Empty(t, retained)
+}
+
+type tableIDSource struct {
+	catalog.TableSource
+	ids   *roaring64.Bitmap
+	err   error
+	calls int
+}
+
+func (s *tableIDSource) TableIDs(context.Context) (*roaring64.Bitmap, error) {
+	s.calls++
+	return s.ids, s.err
+}
+
+// Files of a table that is not open must not be deleted, also if it is not
+// known whether the table exists.
+func TestTableExistsIfNotOpen(t *testing.T) {
+	cat := catalog.MockCatalog(nil)
+	defer cat.Close()
+	source := &tableIDSource{ids: roaring64.New()}
+	cat.SetTableSource(source)
+	db, err := cat.CreateDBEntry("db", "", "", nil)
+	require.NoError(t, err)
+	ids := make([]uint64, 0, 3)
+	for i := range 3 {
+		schema := catalog.MockSchema(2, 0)
+		schema.Name = string(rune('a' + i))
+		table, err := db.CreateTableEntry(schema, nil, nil)
+		require.NoError(t, err)
+		ids = append(ids, table.ID)
+	}
+	runner := &gcTableExistenceRunner{cat: cat}
+	unload := func(id uint64) {
+		table, err := db.GetTableEntryByID(id)
+		require.NoError(t, err)
+		require.True(t, db.UnloadTable(table))
+	}
+	unload(ids[1])
+	unload(ids[2])
+	source.ids.Add(ids[1]) // the last one was dropped
+
+	exists := makeTableExists(logtail.NewSnapshotMeta(), runner)
+	for i, want := range []bool{true, true, false} {
+		got, err := exists(t.Context(), db.ID, ids[i])
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	require.Equal(t, 1, source.calls)
+
+	source.err = errors.New("cannot read mo_tables")
+	_, err = makeTableExists(logtail.NewSnapshotMeta(), runner)(t.Context(), db.ID, ids[1])
+	require.ErrorIs(t, err, source.err)
 }

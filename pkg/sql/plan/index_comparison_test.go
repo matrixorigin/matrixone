@@ -192,7 +192,7 @@ func TestRegularIndexComparisonKeepsSafePrefixAndResidual(t *testing.T) {
 	require.Equal(t, d.Id, residual.Args[0].Typ.Id)
 	require.Equal(t, int32(types.T_timestamp), residual.Args[1].Typ.Id)
 	require.False(t, canPushRegularIndexOrderedLimit(scan), "residual must execute before LIMIT")
-	require.False(t, indexPartFixedByEquality("d", node), "precision-bucket equality does not fix one physical sort-key value")
+	require.False(t, indexPartFixedByEquality("d", node), "mixed equality does not prove a unique physical key in every session time zone")
 	unsafe := *idx
 	unsafe.Parts = []string{"d", "id"}
 	_, ok = builder.matchRegularIndexOnlyScan(&unsafe, node, cost)

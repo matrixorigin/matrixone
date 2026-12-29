@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/models"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -212,6 +213,9 @@ func explainPlanTree(qry *plan.Query, ctx context.Context, buffer *ExplainDataBu
 		return err
 	}
 
+	if w := sqlplan.ChooseWitness(qry); w != nil && options.Verbose {
+		buffer.PushNewLine(fmt.Sprintf("Shared witness scan [%d] eligible on one CN for semi [%d] and anti [%d]", w.Scan, w.Semi, w.Anti), false, 0)
+	}
 	rounds, executions, backgroundQueries := splitIvfSearchDiagnostics(qry.BackgroundQueries)
 	if options.Analyze && len(rounds) > 0 {
 		explainIvfSearchDiagnostics(rounds, buffer, options.Verbose)

@@ -3368,6 +3368,18 @@ func TestCTESqlBuilder(t *testing.T) {
 	runTestShouldError(mock, t, sqls)
 }
 
+func TestRejectUnimplementedPartitionDML(t *testing.T) {
+	mock := newTestOptimizer(t)
+	for _, sql := range []string{
+		"insert into nation partition(p0) values (1,'a',2,'comment')",
+		"replace into nation partition(p0) values (1,'a',2,'comment')",
+		"delete from nation partition(p0)",
+	} {
+		_, err := buildSingleStmt(mock, t, sql)
+		require.ErrorContains(t, err, "explicit PARTITION selection")
+	}
+}
+
 func TestInsert(t *testing.T) {
 	mock := newTestOptimizer(t)
 	// should pass

@@ -95,10 +95,14 @@ func (e *Engine) privilegeCacheVersionAtSnapshot(ctx context.Context, account ui
 		return version, minimum, nil
 	}
 
-	cc := e.GetLatestCatalogCache()
-	if cc == nil {
+	if e.GetLatestCatalogCache() == nil {
 		return version, minimum, nil
 	}
+	cc, pin, err := e.acquireCatalog(ctx, account)
+	if err != nil {
+		return version, minimum, err
+	}
+	defer pin.Release()
 	version.account = account
 	var subscriptionAccessTime int64
 	for i, name := range [...]string{

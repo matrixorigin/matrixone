@@ -174,7 +174,7 @@ func packStates(states [][3]uint64, vecs []*vector.Vector, start int) {
 	}
 	for i := range states {
 		s := &states[i]
-		s[0] = mix64(s[0] + mix64(s[1]^mix64(s[2]^0x9e3779b97f4a7c15)))
+		s[0] = hashtable.Mix64(s[0] + hashtable.Mix64(s[1]^hashtable.Mix64(s[2]^0x9e3779b97f4a7c15)))
 	}
 }
 
@@ -299,17 +299,6 @@ func packValues[T uint8 | uint16 | uint32 | uint64](states [][3]uint64, values [
 		states[i][word] |= uint64(value) << bit
 		states[i][word+1] |= uint64(value) >> (64 - bit)
 	}
-}
-
-// mix64 is the finalizer of MurmurHash3. It is invertible, so a state whose
-// first word is mix64(w0 + f(w1, w2)) still determines w0.
-func mix64(x uint64) uint64 {
-	x ^= x >> 33
-	x *= 0xff51afd7ed558ccd
-	x ^= x >> 33
-	x *= 0xc4ceb9fe1a85ec53
-	x ^= x >> 33
-	return x
 }
 
 func (k *packedKeys) size() int64 {

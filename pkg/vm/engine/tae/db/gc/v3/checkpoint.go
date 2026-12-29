@@ -1732,23 +1732,24 @@ func (c *checkpointCleaner) DoCheck(ctx context.Context) error {
 		return err
 	}
 
-	tList, pList := c.mutation.snapshotMeta.AccountToTableSnapshots(snapshots, pitr)
+	tableSnapshots := c.mutation.snapshotMeta.TableSnapshots(snapshots, pitr)
 	for name, tables := range ickpObjects {
 		for _, entry := range tables {
 			if cptCkpObjects[name] != nil {
 				continue
 			}
+			sp, bound := tableSnapshots.Get(entry.table)
 			if logtail.ObjectIsSnapshotRefers(
-				entry.stats, pList[entry.table], &entry.createTS, &entry.dropTS, tList[entry.table],
+				entry.stats, bound, &entry.createTS, &entry.dropTS, sp,
 			) {
-				if entry.dropTS.IsEmpty() || entry.dropTS.LT(&cptEnd) || (pList[entry.table] != nil && entry.dropTS.GT(pList[entry.table])) {
+				if entry.dropTS.IsEmpty() || entry.dropTS.LT(&cptEnd) || (bound != nil && entry.dropTS.GT(bound)) {
 					continue
 				}
 				logutil.Error(
 					"GC-SNAPSHOT-REFERS-ERROR",
 					zap.String("task", c.TaskNameLocked()),
 					zap.String("name", entry.stats.ObjectName().String()),
-					zap.String("pitr", pList[entry.table].ToString()),
+					zap.String("pitr", bound.ToString()),
 					zap.String("create-ts", entry.createTS.ToString()),
 					zap.String("drop-ts", entry.dropTS.ToString()),
 				)
@@ -2325,14 +2326,19 @@ func (c *checkpointCleaner) decideUnpublishedObjectCleanup(
 	if err != nil {
 		return ioutil.RetryUnpublishedObjectCleanup, err
 	}
-	db, err := c.checkpointCli.GetCatalog().GetDatabaseByID(object.DBID)
+	tables := c.checkpointCli.GetCatalog()
+	db, err := tables.GetDatabaseByID(object.DBID)
 	if err != nil {
 		return ioutil.DeleteUnpublishedObject, nil
 	}
-	table, err := db.GetTableEntryByID(object.TableID)
-	if err != nil {
+	table, err := tables.OpenTable(c.ctx, db, db.GetTenantID(), "", object.TableID, types.TS{})
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 		return ioutil.DeleteUnpublishedObject, nil
 	}
+	if err != nil {
+		return ioutil.RetryUnpublishedObjectCleanup, err
+	}
+	defer table.Unpin()
 	if _, err = table.GetObjectByID(&objectID, object.IsTombstone); err == nil {
 		return ioutil.ReleaseUnpublishedObjectCleanup, nil
 	}

@@ -223,7 +223,7 @@ func TestStateSetErrors(t *testing.T) {
 	}
 	hash := func(_, from, to int, states []uint64) error {
 		for i := from; i < to; i++ {
-			states[i-from] = mix64(uint64(i))
+			states[i-from] = hashtable.Mix64(uint64(i))
 		}
 		return nil
 	}
@@ -489,7 +489,7 @@ func TestStateSetPartialBatchRetries(t *testing.T) {
 	hashFrom := func(from int) hashRows[uint64] {
 		return func(_, lo, hi int, states []uint64) error {
 			for i := lo; i < hi; i++ {
-				states[i-lo] = mix64(uint64(from + i))
+				states[i-lo] = hashtable.Mix64(uint64(from + i))
 			}
 			return nil
 		}
@@ -517,7 +517,7 @@ func TestStateSetPartialBatchRetries(t *testing.T) {
 	require.True(t, set.narrow)
 	var rowsOfFirst []int
 	for i := range 8192 {
-		state := mix64(uint64(8192 + i))
+		state := hashtable.Mix64(uint64(8192 + i))
 		if set.tableOf(stateWord(&state)) == 0 {
 			rowsOfFirst = append(rowsOfFirst, i)
 		}
