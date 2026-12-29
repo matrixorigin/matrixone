@@ -106,13 +106,6 @@ func shouldUseFixedAlterCopySnapshot(snapshotAdvanced, txnHasWorkspaceHistory bo
 	return snapshotAdvanced && !txnHasWorkspaceHistory
 }
 
-func alterDataBranchParticipationSQL(oldTableID uint64) string {
-	return fmt.Sprintf(
-		"select 1 from %s.%s where table_id = %d or p_table_id = %d limit 1",
-		catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA, oldTableID, oldTableID,
-	)
-}
-
 func alterDataBranchHistoricalSourceScopeSQL(
 	accountName string,
 	databaseID, tableID, logicalID uint64,
@@ -208,19 +201,31 @@ func alterDataBranchHistoricalSourceExists(
 	return false, nil
 }
 
-func (c *Compile) alterTableParticipatesInDataBranch(oldTableID uint64) (bool, error) {
-	probeSQL := alterDataBranchParticipationSQL(oldTableID)
-	res, err := c.runSqlWithResult(probeSQL, int32(catalog.System_Account))
-	if err != nil {
-		return false, err
+// loadTableLineage reads the component containing id. Most tables have
+// no lineage or a single COPY edge. Probe both indexed endpoints before
+// materializing the catalog for longer chains or branching histories.
+func (c *Compile) loadTableLineage(id uint64) (databranchutils.BranchReclaimDag, error) {
+	query := func(sql string) (executor.Result, error) {
+		return c.runSqlWithResult(sql, int32(catalog.System_Account))
 	}
-	participates := false
-	res.ReadRows(func(rows int, _ []*vector.Vector) bool {
-		participates = rows > 0
-		return false
-	})
-	res.Close()
-	return participates, nil
+	probe := func(id uint64) (databranchutils.BranchReclaimDag, error) {
+		return loadAlterDataBranchDAGRows(query, fmt.Sprintf(" where table_id = %d or p_table_id = %d limit 2", id, id))
+	}
+	dag, err := probe(id)
+	if err != nil || len(dag.Info) == 0 {
+		return dag, err
+	}
+	if node, ok := dag.Info[id]; ok && len(dag.Info) == 1 && node.ParentTableID != 0 {
+		parent, err := probe(node.ParentTableID)
+		if err != nil {
+			return databranchutils.BranchReclaimDag{}, err
+		}
+		// The parent has neither its own edge nor another child.
+		if maps.Equal(parent.Info, dag.Info) {
+			return dag, nil
+		}
+	}
+	return c.loadAlterDataBranchDAG(false)
 }
 
 func (c *Compile) alterTableHasHistoricalBranchSource(
@@ -520,7 +525,7 @@ func (c *Compile) prepareSharedAlterCopyPublication(
 	qry *plan.AlterTable, accountID uint32, oldID, databaseID uint64,
 ) (alterDataBranchLineagePlan, error) {
 	lineage := alterDataBranchLineagePlan{scopedReplacement: true}
-	participates, err := c.alterTableParticipatesInDataBranch(oldID)
+	dag, err := c.loadTableLineage(oldID)
 	if err != nil {
 		return lineage, err
 	}
@@ -528,11 +533,7 @@ func (c *Compile) prepareSharedAlterCopyPublication(
 	tableIDs := []uint64{oldID}
 	catalogs := alterCopySnapshotCatalogs(accountID)
 	var historicalScope string
-	if participates {
-		dag, err := c.loadAlterDataBranchDAG(false)
-		if err != nil {
-			return lineage, err
-		}
+	if len(dag.Info) != 0 {
 		tableIDs, _ = dag.LineageComponent(oldID)
 		historicalScope, catalogs, err = c.alterCopyHistoricalOwners(dag, tableIDs, accountID, databaseID)
 		if err != nil {
@@ -568,19 +569,13 @@ func (c *Compile) prepareSharedAlterCopyPublication(
 			return lineage, err
 		}
 	}
-	if !participates {
-		participates, err = c.alterTableParticipatesInDataBranch(oldID)
-		if err != nil {
-			return lineage, err
-		}
+	dag, err = c.loadTableLineage(oldID)
+	if err != nil {
+		return lineage, err
 	}
 	lineage.enabled = covered
 	lineage.preserveHistoricalSource = covered
-	if participates {
-		dag, err := c.loadAlterDataBranchDAG(false)
-		if err != nil {
-			return lineage, err
-		}
+	if len(dag.Info) != 0 {
 		if dag.ComponentHasLiveLogicalBranch(oldID) {
 			opts := c.proc.GetTxnOperator().TxnOptions()
 			return lineage, validateAlterDataBranchLineageTxn(opts.GetByBegin(), opts.GetAutocommit(), true)
@@ -620,22 +615,21 @@ func (c *Compile) inspectAlterDataBranchLineage(
 	oldTableID, logicalID, databaseID uint64,
 	forPublication bool,
 ) (alterDataBranchLineagePlan, error) {
-	participates, err := c.alterTableParticipatesInDataBranch(oldTableID)
+	ownershipDAG, err := c.loadTableLineage(oldTableID)
 	if err != nil {
 		return alterDataBranchLineagePlan{}, err
 	}
 	hasLiveLineage := false
-	var ownershipDAG databranchutils.BranchReclaimDag
+	scopedReplacement := forPublication
+	participates := len(ownershipDAG.Info) != 0
 	if participates {
 		// ALTER-only rows preserve physical history for a snapshot or PITR but
 		// are not logical data branches. Inspect the complete connected
 		// component so an ALTER generation neither triggers a false transaction
 		// restriction nor hides a live logical sibling behind an ancestor.
-		ownershipDAG, err = c.loadAlterDataBranchDAG(false)
-		if err != nil {
-			return alterDataBranchLineagePlan{}, err
-		}
-		if ownershipDAG.ComponentHasLiveLogicalBranch(oldTableID) {
+		component, liveLogical := ownershipDAG.LineageComponent(oldTableID)
+		scopedReplacement = forPublication && ownershipDAG.OnlyAlterHistory(component)
+		if liveLogical {
 			op := c.proc.GetTxnOperator()
 			opts := op.TxnOptions()
 			if err = validateAlterDataBranchLineageTxn(
@@ -644,7 +638,9 @@ func (c *Compile) inspectAlterDataBranchLineage(
 				return alterDataBranchLineagePlan{}, err
 			}
 		}
-		if forPublication {
+		// A physical-only chain can be extended without retiring unrelated
+		// history. Keep it intact until owner-aware GC, as for shared COPY.
+		if forPublication && !scopedReplacement {
 			if err = c.compactExpiredAlterDataBranchLineage(time.Time{}); err != nil {
 				return alterDataBranchLineagePlan{}, err
 			}
@@ -682,12 +678,13 @@ func (c *Compile) inspectAlterDataBranchLineage(
 			}
 		}
 		if !preserveHistoricalSource {
-			return alterDataBranchLineagePlan{}, nil
+			return alterDataBranchLineagePlan{scopedReplacement: scopedReplacement}, nil
 		}
 	}
 
 	return alterDataBranchLineagePlan{
 		enabled:                  true,
+		scopedReplacement:        scopedReplacement,
 		preserveHistoricalSource: preserveHistoricalSource,
 	}, nil
 }
@@ -708,6 +705,7 @@ func (c *Compile) prepareAlterCopyPublication(
 		}
 		lineage.enabled = hasHistory
 		lineage.preserveHistoricalSource = hasHistory
+		lineage.scopedReplacement = lineage.scopedReplacement && hasHistory
 	}
 	return lineage, validateAlterCopyLineageColumns(qry, lineage)
 }
@@ -795,9 +793,9 @@ func (c *Compile) loadAlterDataBranchDAG(forUpdate bool) (databranchutils.Branch
 }
 
 func loadAlterDataBranchLineageEdgesWithQuery(
-	query alterDataBranchQuery,
+	query alterDataBranchQuery, sql string,
 ) (map[uint64]databranchutils.HistoricalLineageEdge, error) {
-	res, err := query(alterDataBranchLineageEdgeSQL())
+	res, err := query(sql)
 	if err != nil {
 		return nil, err
 	}
@@ -856,7 +854,7 @@ func (c *Compile) loadAlterDataBranchLineageEdges() (
 ) {
 	return loadAlterDataBranchLineageEdgesWithQuery(func(sql string) (executor.Result, error) {
 		return c.runSqlWithResult(sql, int32(catalog.System_Account))
-	})
+	}, alterDataBranchLineageEdgeSQL())
 }
 
 func appendAlterDataBranchHistoricalSources(
@@ -1000,35 +998,41 @@ func loadLineageSnapshotAccountIDs(query alterDataBranchQuery, accounts []string
 	return ids, nil
 }
 
-func completeAlterLineageCompactionPlan(
-	dag databranchutils.BranchReclaimDag, edges map[uint64]databranchutils.HistoricalLineageEdge,
-	now time.Time, query func(uint32, string) (executor.Result, error),
-) (databranchutils.AlterLineageCompactionPlan, error) {
-	systemQuery := func(sql string) (executor.Result, error) { return query(catalog.System_Account, sql) }
-	sources, err := loadAlterDataBranchHistoricalSourcesWithQuery(systemQuery, now)
+type lineageCatalogQuery func(uint32, string) (executor.Result, error)
+
+func (query lineageCatalogQuery) system(sql string) (executor.Result, error) {
+	return query(catalog.System_Account, sql)
+}
+
+func (query lineageCatalogQuery) tenantSnapshots(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+	ids, err := loadLineageSnapshotAccountIDs(query.system, accounts, branchOwners)
 	if err != nil {
-		return databranchutils.AlterLineageCompactionPlan{}, err
+		return nil, err
 	}
-	loadTenantSnapshots := func(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
-		ids, err := loadLineageSnapshotAccountIDs(systemQuery, accounts, branchOwners)
+	var local []databranchutils.HistoricalSource
+	for _, id := range ids {
+		snapshots, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
+			return query(id, sql)
+		})
 		if err != nil {
 			return nil, err
 		}
-		var local []databranchutils.HistoricalSource
-		for _, id := range ids {
-			snapshots, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
-				return query(id, sql)
-			})
-			if err != nil {
-				return nil, err
-			}
-			local = append(local, snapshots...)
-		}
-		return local, nil
+		local = append(local, snapshots...)
 	}
-	return databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, loadTenantSnapshots,
+	return local, nil
+}
+
+func completeAlterLineageCompactionPlan(
+	dag databranchutils.BranchReclaimDag, edges map[uint64]databranchutils.HistoricalLineageEdge,
+	now time.Time, query lineageCatalogQuery,
+) (databranchutils.AlterLineageCompactionPlan, error) {
+	sources, err := loadAlterDataBranchHistoricalSourcesWithQuery(query.system, now)
+	if err != nil {
+		return databranchutils.AlterLineageCompactionPlan{}, err
+	}
+	return databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, query.tenantSnapshots,
 		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]databranchutils.HistoricalSnapshotTable, error) {
-			return loadAlterDataBranchSnapshotTables(systemQuery, sources, tableIDs)
+			return loadAlterDataBranchSnapshotTables(query.system, sources, tableIDs)
 		},
 	)
 }
@@ -1041,11 +1045,8 @@ func (c *Compile) planAlterLineageCompaction(
 	})
 }
 
-// compactExpiredAlterDataBranchLineage is ALTER's opportunistic expiry
-// hook. DROP paths compact synchronously, but an active PITR can also stop
-// covering an edge merely because its rolling retention window advances.
-// Locking metadata first keeps the edge/snapshot pair atomic with the ALTER
-// that will immediately decide whether to append a new edge.
+// Logical branch changes still reclaim synchronously under the graph lock.
+// Ordinary physical history expires through owner removal or periodic GC.
 func (c *Compile) compactExpiredAlterDataBranchLineage(now time.Time) error {
 	dag, err := c.loadAlterDataBranchDAG(true)
 	if err != nil {
@@ -1102,8 +1103,8 @@ func (c *Compile) preserveAlterDataBranchLineage(
 		if plan.scopedReplacement {
 			return nil
 		}
-		participates, err := c.alterTableParticipatesInDataBranch(oldTableID)
-		if err != nil || !participates {
+		dag, err := c.loadTableLineage(oldTableID)
+		if err != nil || len(dag.Info) == 0 {
 			return err
 		}
 	}
