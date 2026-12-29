@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 )
@@ -58,13 +59,44 @@ func (db *DB) loadTable(
 		return nil, err
 	}
 	defer txn.Rollback(ctx)
-	loader := catalog.TableLoader{
+	return db.newTableLoader(checkpoints).Load(ctx, txn, database, account, name, id)
+}
+
+func (db *DB) newTableLoader(checkpoints []logtail.CheckpointLocation) *catalog.TableLoader {
+	return &catalog.TableLoader{
 		Scan: tables.ScanSysTableByKey,
 		Objects: func(ctx context.Context, table uint64, visit func(int8, objectio.ObjectStats, types.TS, types.TS)) error {
 			return logtail.VisitTableInCheckpoints(ctx, checkpoints, table, db.Opts.Fs, visit)
 		},
 	}
-	return loader.Load(ctx, txn, database, account, name, id)
+}
+
+// replayTablesOnDemand prepares a start that opens only the tables that the log
+// mentions. end is the end of the last checkpoint, and the catalog has the object
+// lists of the system tables at that time.
+func (db *DB) replayTablesOnDemand(ctx context.Context, replayer *checkpoint.CkpReplayer, end types.TS) error {
+	readTxn := db.TxnMgr.OpenOfflineTxn(end)
+	if err := replayer.ReplayDatabases(ctx, readTxn, end); err != nil {
+		return err
+	}
+	system, err := db.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	if err != nil {
+		return err
+	}
+	moTables, err := system.GetTableEntryByID(pkgcatalog.MO_TABLES_ID)
+	if err != nil {
+		return err
+	}
+	maxID, err := tables.SysTableColumnMax(ctx, moTables, readTxn, pkgcatalog.SystemRelAttr_ID)
+	if err != nil {
+		return err
+	}
+	db.Catalog.OnReplayTableID(maxID)
+	loader := db.newTableLoader(db.BGCheckpointRunner.FinishedCheckpoints())
+	db.Catalog.StartReplayTables(ctx, func(ctx context.Context, database *catalog.DBEntry, name string, id uint64) (*catalog.TableEntry, error) {
+		return loader.Load(ctx, db.TxnMgr.OpenOfflineTxn(end), database, database.GetTenantID(), name, id)
+	})
+	return nil
 }
 
 // TableVersion returns the schema version of a table in a snapshot.

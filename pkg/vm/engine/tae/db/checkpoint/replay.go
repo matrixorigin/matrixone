@@ -405,6 +405,13 @@ func (c *CkpReplayer) ReplayCatalog(
 	return
 }
 
+// ReplayDatabases is ReplayCatalog and ReplayObjectlist without the tables. end
+// is the end of the last checkpoint.
+func (c *CkpReplayer) ReplayDatabases(ctx context.Context, readTxn txnif.AsyncTxn, end types.TS) error {
+	c.r.source.Init(end)
+	return c.r.catalog.ReplayDatabasesFromSysTable(ctx, readTxn, tables.ScanSysTable)
+}
+
 // ReplayObjectlist replays the data part of the checkpoint.
 func (c *CkpReplayer) ReplayObjectlist(ctx context.Context, phase string) (err error) {
 	if len(c.ckpEntries) == 0 {
