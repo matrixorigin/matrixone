@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,4 +98,13 @@ func TestKeyRunsLookIsShort(t *testing.T) {
 	} {
 		require.Equal(t, c.want, keyRunsWorthLook(c.scanBlocks, c.objects), "%+v", c)
 	}
+}
+
+func TestKeyRunsProofScope(t *testing.T) {
+	ts := timestamp.Timestamp{PhysicalTime: 42}
+	proof := &engine.KeyRunProof{TableID: 7, Snapshot: ts, Objects: map[types.Objectid]struct{}{{1}: {}}}
+	require.Equal(t, proof.Objects, snapshotKeyRuns(proof, 7, ts, false))
+	require.Nil(t, snapshotKeyRuns(proof, 8, ts, false))
+	require.Nil(t, snapshotKeyRuns(proof, 7, ts.Next(), false))
+	require.Nil(t, snapshotKeyRuns(proof, 7, ts, true))
 }
