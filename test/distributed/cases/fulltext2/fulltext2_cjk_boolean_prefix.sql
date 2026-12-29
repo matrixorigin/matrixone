@@ -28,6 +28,12 @@ select id from ft where match(body) against('苹果香*' in boolean mode) order 
 -- token prefixed by 苹果, including 红苹果甜's 苹果甜. Expect 1,2,3,4.
 select id from ft where match(body) against('苹果*' in boolean mode) order by id;
 
+-- #36815: IN BM25 MODE on ngram with 1-2 char CJK runs recalls via prefix on both
+-- streaming (no LIMIT) and Top-K (LIMIT) paths. Expect 1,2,3,4.
+select id from ft where match(body) against('苹果' in bm25 mode) order by id;
+select id from ft where match(body) against('苹果' in bm25 mode) order by id limit 10;
+select id from ft where match(body) against('苹' in bm25 mode) order by id;
+
 -- #29274 P2: a stem MIXING CJK + a Latin tail. The head trigrams stay exact-positional, but the
 -- FINAL Latin token must prefix-match the stored token (which can be longer than the stem). Before
 -- the fix `苹果香蕉hell*` looked up the exact term hell, which the index never stored, and returned

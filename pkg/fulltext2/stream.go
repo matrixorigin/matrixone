@@ -332,11 +332,16 @@ func (idx *Index) StreamBagOfWords(pattern []byte, parser string, algo ScoreAlgo
 	if err != nil {
 		return err
 	}
-	terms, ok := disjunctiveTerms(q)
-	if !ok {
+	if len(q.should) == 0 {
 		return nil // no resolvable tokens → nothing to stream
 	}
-	return idx.streamDisjunction(terms, algo, filter, newStreamSink(idx, wantInclude, filter, emit))
+	sink := newStreamSink(idx, wantInclude, filter, emit)
+	if terms, ok := disjunctiveTerms(q); ok {
+		return idx.streamDisjunction(terms, algo, filter, sink)
+	}
+	// Queries containing short CJK prefix slots (ngram/json 1–2 char runs) use
+	// clausePrefix, which evalBoolean/streamBoolean expands via the segment FST.
+	return idx.streamBoolean(q, algo, filter, sink)
 }
 
 // streamDisjunction streams a pure OR of terms heap-free across all segments (global

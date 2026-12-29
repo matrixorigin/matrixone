@@ -45,4 +45,12 @@ select algo_params from mo_catalog.mo_indexes where name = 'ft' and algo_params 
 select id from t where match(body) against('我家有三个人' in boolean mode) order by id;
 select id from t where match(body) against('三个人' in bm25 mode) order by id;
 
+-- #36815: POSITION_FREE MERGE preserves original docLen when per-term TF exceeds MaxCappedTf (255).
+create table t_pf_merge (id bigint primary key, body text);
+insert into t_pf_merge values (1, concat(repeat('apple ', 300), 'rare')), (2, 'apple rare');
+create fulltext2 index ft_pf on t_pf_merge(body) with parser gojieba position_free = true;
+create table pf_before as select id, round(match(body) against('rare' in bm25 mode), 6) as s from t_pf_merge where match(body) against('rare' in bm25 mode);
+alter table t_pf_merge alter reindex ft_pf fulltext2 merge force_sync;
+select b.id, b.s = round(a.s, 6) as preserved from pf_before b join (select id, match(body) against('rare' in bm25 mode) as s from t_pf_merge where match(body) against('rare' in bm25 mode)) a on b.id = a.id order by b.id;
+
 drop database ft2_posfree;
