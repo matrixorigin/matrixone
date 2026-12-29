@@ -59,5 +59,19 @@ select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with o
 select id from (select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=auto') a where d = 0 order by id;
 select id from (select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=force') a where d = 0 order by id;
 
+-- Exercise the same filtered top-k with exact membership and iterative graph search.
+-- Flush both tables so the planner can derive the exact threshold from their row counts.
+select mo_ctl('dn', 'flush', 'hnsw_near_zero.ip');
+select mo_ctl('dn', 'flush', 'hnsw_near_zero.eu');
+select id from (select id, inner_product(v,'[1,0]') as d from ip where id <= 2 order by d limit 2 by rank with option 'mode=force') a where d < 0;
+select id from (select id, l2_distance(v,'[0,0]') as d from eu where id > 1 order by d limit 3 by rank with option 'mode=force') a where d = 0 order by id;
+set vector_membership_ratio = 1;
+select id from (select id, inner_product(v,'[1,0]') as d from ip where id <= 2 order by d limit 2 by rank with option 'mode=pre') a where d < 0;
+select id from (select id, l2_distance(v,'[0,0]') as d from eu where id > 1 order by d limit 3 by rank with option 'mode=pre') a where d = 0 order by id;
+set vector_membership_ratio = 0;
+select id from (select id, inner_product(v,'[1,0]') as d from ip where id <= 2 order by d limit 2 by rank with option 'mode=iterative') a where d < 0;
+select id from (select id, l2_distance(v,'[0,0]') as d from eu where id > 1 order by d limit 3 by rank with option 'mode=iterative') a where d = 0 order by id;
+set vector_membership_ratio = default;
+
 set experimental_hnsw_index = 0;
 drop database hnsw_near_zero;

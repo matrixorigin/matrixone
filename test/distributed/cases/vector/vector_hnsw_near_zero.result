@@ -133,5 +133,48 @@ select id from (select id, l2_distance(v,'[0,0]') as d from eu order by d limit 
 select id from (select id, l2_distance(v,'[0,0]') as d from eu order by d limit 4 by rank with option 'mode=force') a where d = 0 order by id;
 ➤ id[-5,64,0]  𝄀
 3
+select mo_ctl('dn', 'flush', 'hnsw_near_zero.ip');
+➤ mo_ctl(dn, flush, hnsw_near_zero.ip)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select mo_ctl('dn', 'flush', 'hnsw_near_zero.eu');
+➤ mo_ctl(dn, flush, hnsw_near_zero.eu)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select id from (select id, inner_product(v,'[1,0]') as d from ip where id <= 2 order by d limit 2 by rank with option 'mode=force') a where d < 0;
+➤ id[-5,64,0]  𝄀
+1
+select id from (select id, l2_distance(v,'[0,0]') as d from eu where id > 1 order by d limit 3 by rank with option 'mode=force') a where d = 0 order by id;
+➤ id[-5,64,0]  𝄀
+3
+set vector_membership_ratio = 1;
+select id from (select id, inner_product(v,'[1,0]') as d from ip where id <= 2 order by d limit 2 by rank with option 'mode=pre') a where d < 0;
+➤ id[-5,64,0]  𝄀
+1
+select id from (select id, l2_distance(v,'[0,0]') as d from eu where id > 1 order by d limit 3 by rank with option 'mode=pre') a where d = 0 order by id;
+➤ id[-5,64,0]  𝄀
+3
+set vector_membership_ratio = 0;
+select id from (select id, inner_product(v,'[1,0]') as d from ip where id <= 2 order by d limit 2 by rank with option 'mode=iterative') a where d < 0;
+➤ id[-5,64,0]  𝄀
+1
+select id from (select id, l2_distance(v,'[0,0]') as d from eu where id > 1 order by d limit 3 by rank with option 'mode=iterative') a where d = 0 order by id;
+➤ id[-5,64,0]  𝄀
+3
+set vector_membership_ratio = default;
 set experimental_hnsw_index = 0;
 drop database hnsw_near_zero;
