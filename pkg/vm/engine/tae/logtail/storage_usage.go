@@ -686,10 +686,7 @@ func FillUsageBatOfCompacted(
 		usage.LeaveProcessing()
 	}()
 	usageData := make(map[[3]uint64]UsageData)
-	tableSnapshots, tablePitrs := meta.AccountToTableSnapshots(
-		snapshots,
-		pitrs,
-	)
+	tableSnapshots := meta.TableSnapshots(snapshots, pitrs)
 	objectsName := make(map[string]struct{})
 	scan := func(bat *batch.Batch) {
 		insDeleteTSVec := vector.MustFixedColWithTypeCheck[types.TS](
@@ -712,9 +709,8 @@ func FillUsageBatOfCompacted(
 				continue
 			}
 			accountId := uint64(id)
-			if len(tableSnapshots[tableID[i]]) == 0 &&
-				(tablePitrs[tableID[i]] == nil ||
-					tablePitrs[tableID[i]].IsEmpty()) {
+			sp, pitr := tableSnapshots.Get(tableID[i])
+			if len(sp) == 0 && (pitr == nil || pitr.IsEmpty()) {
 				continue
 			}
 
@@ -722,10 +718,10 @@ func FillUsageBatOfCompacted(
 			stats := (objectio.ObjectStats)(buf)
 			if !ObjectIsSnapshotRefers(
 				&stats,
-				tablePitrs[tableID[i]],
+				pitr,
 				&insCreateTSVec[i],
 				&insDeleteTSVec[i],
-				tableSnapshots[tableID[i]]) {
+				sp) {
 				continue
 			}
 			// skip the same object
@@ -778,7 +774,7 @@ func PairAccountVsDB(c *catalog.Catalog) map[uint64]uint64 {
 	processor := new(catalog.LoopProcessor)
 	processor.DatabaseFn = func(entry *catalog.DBEntry) error {
 		pairs[entry.GetID()] = uint64(entry.GetTenantID())
-		return nil
+		return moerr.GetOkStopCurrRecur() // skip the tables
 	}
 
 	c.RecurLoop(processor)

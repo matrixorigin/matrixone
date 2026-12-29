@@ -447,7 +447,18 @@ func (st *specialTableInfo) processObjects(
 	mp *mpool.MPool,
 	processor func(bat *batch.Batch, r int) error,
 ) error {
-	for _, object := range st.objects {
+	return processHistoryObjects(ctx, st.objects, fs, idxes, ds, mp, processor)
+}
+
+// GC and backup share the block reader. Backup keys its objects by the
+// complete object ID since one segment can contain several files.
+func processHistoryObjects[K comparable](
+	ctx context.Context, objects map[K]*objectInfo,
+	fs fileservice.FileService, idxes []uint16,
+	ds *BackupDeltaLocDataSource, mp *mpool.MPool,
+	processor func(bat *batch.Batch, r int) error,
+) error {
+	for _, object := range objects {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
@@ -1509,6 +1520,25 @@ func (st *specialTableInfo) trimPitrHistory(start types.TS) {
 	}
 }
 
+// pitrRangeStart keeps backup selection and GC on the same calendar and
+// duration rules. Policy creation can further narrow a table or database range.
+func pitrRangeStart(gcTime time.Time, val int, unit string) types.TS {
+	var ts time.Time
+	if unit == PitrUnitYear {
+		ts = AddDate(gcTime, -val, 0, 0)
+	} else if unit == PitrUnitMonth {
+		ts = AddDate(gcTime, 0, -val, 0)
+	} else if unit == PitrUnitDay {
+		ts = gcTime.AddDate(0, 0, -val)
+	} else if unit == PitrUnitHour {
+		ts = gcTime.Add(-time.Duration(val) * time.Hour)
+	} else if unit == PitrUnitMinute {
+		ts = gcTime.Add(-time.Duration(val) * time.Minute)
+	}
+
+	return types.BuildTS(ts.UnixNano(), 0)
+}
+
 func (sm *SnapshotMeta) GetPITR(
 	ctx context.Context,
 	sid string,
@@ -1548,20 +1578,7 @@ func (sm *SnapshotMeta) GetPITR(
 		length := lengList[r]
 		val := int(length)
 		unit := bat.Vecs[3].GetStringAt(r)
-		var ts time.Time
-		if unit == PitrUnitYear {
-			ts = AddDate(gcTime, -val, 0, 0)
-		} else if unit == PitrUnitMonth {
-			ts = AddDate(gcTime, 0, -val, 0)
-		} else if unit == PitrUnitDay {
-			ts = gcTime.AddDate(0, 0, -val)
-		} else if unit == PitrUnitHour {
-			ts = gcTime.Add(-time.Duration(val) * time.Hour)
-		} else if unit == PitrUnitMinute {
-			ts = gcTime.Add(-time.Duration(val) * time.Minute)
-		}
-
-		pitrTS := types.BuildTS(ts.UnixNano(), 0)
+		pitrTS := pitrRangeStart(gcTime, val, unit)
 		account := objIDList[r]
 		level := bat.Vecs[0].GetStringAt(r)
 		if level == PitrLevelDatabase || level == PitrLevelTable {
@@ -2256,124 +2273,98 @@ func (sm *SnapshotMeta) GetSnapshotListLocked(snapshots *SnapshotInfo, tid uint6
 	return snapshots.account[accID]
 }
 
-// AccountToTableSnapshots returns a map from table id to its snapshots.
-// The snapshots parameter contains all levels of snapshots.
-// The pitr is the pitr info.
-func (sm *SnapshotMeta) AccountToTableSnapshots(
-	snapshots *SnapshotInfo,
-	pitr *PitrInfo,
-) (
-	tableSnapshots map[uint64][]types.TS,
-	tablePitrs map[uint64]*types.TS,
-) {
-	tableSnapshots = make(map[uint64][]types.TS, 100)
-	tablePitrs = make(map[uint64]*types.TS, 100)
+// TableSnapshots tells which snapshots and which PITR bound protect a table.
+type TableSnapshots struct {
+	sm        *SnapshotMeta
+	snapshots *SnapshotInfo
+	pitr      *PitrInfo
+	// all snapshots, and the lowest bound of all PITRs, protect system tables.
+	all     []types.TS
+	minPitr types.TS
+	// byDatabase has the snapshots of single tables. They protect all tables in
+	// the same database.
+	byDatabase map[uint64][]types.TS
+	found      map[uint64]tableProtection // tables that were looked up
+}
 
-	// 1. for system tables, flatten all snapshots to tableSnapshots
-	var flattenSnapshots []types.TS
-	{
-		allSnapshots := snapshots.ToTsList()
-		flattenSnapshots = sortAndDedupTS(allSnapshots)
+type tableProtection struct {
+	snapshots []types.TS
+	pitr      *types.TS
+}
+
+// TableSnapshots returns a lookup. It is not safe for concurrent use.
+func (sm *SnapshotMeta) TableSnapshots(snapshots *SnapshotInfo, pitr *PitrInfo) *TableSnapshots {
+	t := &TableSnapshots{
+		sm: sm, snapshots: snapshots, pitr: pitr,
+		all: sortAndDedupTS(snapshots.ToTsList()), minPitr: pitr.MinTS(),
+		byDatabase: make(map[uint64][]types.TS), found: make(map[uint64]tableProtection),
 	}
-
-	// 2. get the pitr.MinTS as the pitr for system tables
-	sysPitr := pitr.MinTS()
-
-	tableSnapshots[catalog2.MO_DATABASE_ID] = flattenSnapshots
-	tableSnapshots[catalog2.MO_TABLES_ID] = flattenSnapshots
-	tableSnapshots[catalog2.MO_COLUMNS_ID] = flattenSnapshots
-	tablePitrs[catalog2.MO_DATABASE_ID] = &sysPitr
-	tablePitrs[catalog2.MO_TABLES_ID] = &sysPitr
-	tablePitrs[catalog2.MO_COLUMNS_ID] = &sysPitr
-
-	// First, collect all table snapshots that should be applied to all tables in the same database
-	dbTableSnapshots := make(map[uint64][]types.TS) // dbID -> []types.TS
-	for tableID, tableTSList := range snapshots.tables {
-		if len(tableTSList) > 0 {
-			if info := sm.tableIDIndex[tableID]; info != nil {
-				dbID := info.dbID
-				if dbTableSnapshots[dbID] == nil {
-					dbTableSnapshots[dbID] = make([]types.TS, 0)
-				}
-				dbTableSnapshots[dbID] = append(dbTableSnapshots[dbID], tableTSList...)
-			}
+	sm.RLock()
+	defer sm.RUnlock()
+	for tableID, tsList := range snapshots.tables {
+		if info := sm.tableIDIndex[tableID]; info != nil && len(tsList) > 0 {
+			t.byDatabase[info.dbID] = append(t.byDatabase[info.dbID], tsList...)
 		}
 	}
+	for dbID, tsList := range t.byDatabase {
+		t.byDatabase[dbID] = sortAndDedupTS(tsList)
+	}
+	return t
+}
 
-	// Sort and deduplicate database-level table snapshots
-	for dbID, tsList := range dbTableSnapshots {
-		dbTableSnapshots[dbID] = sortAndDedupTS(tsList)
+// Get returns nothing for a table that is not known.
+func (t *TableSnapshots) Get(tid uint64) ([]types.TS, *types.TS) {
+	p, ok := t.found[tid]
+	if !ok {
+		p.snapshots, p.pitr = t.get(tid)
+		t.found[tid] = p
+	}
+	return p.snapshots, p.pitr
+}
+
+func (t *TableSnapshots) get(tid uint64) ([]types.TS, *types.TS) {
+	switch tid {
+	case catalog2.MO_DATABASE_ID, catalog2.MO_TABLES_ID, catalog2.MO_COLUMNS_ID:
+		return t.all, &t.minPitr
+	}
+	t.sm.RLock()
+	defer t.sm.RUnlock()
+	info := t.sm.tableIDIndex[tid]
+	if info == nil {
+		return nil, nil
+	}
+	// Restores and historical branch creation read these system-owned
+	// catalogs at tenant snapshot timestamps, just like mo_tables.
+	if info.needsAllTenantSnapshots() {
+		return t.all, &t.minPitr
+	}
+	if catalog2.IsSystemTable(tid) {
+		return nil, nil
 	}
 
-	for tid, info := range sm.tableIDIndex {
-		// Restores and historical branch creation read these system-owned
-		// catalogs at tenant snapshot timestamps, just like mo_tables.
-		if info.needsAllTenantSnapshots() {
-			tableSnapshots[tid] = flattenSnapshots
-			tablePitrs[tid] = &sysPitr
-			continue
-		}
-		if catalog2.IsSystemTable(tid) {
-			continue
-		}
-
-		// Collect all applicable snapshots for this table (table + database + account + cluster)
-		var allApplicableSnapshots []types.TS
-
-		// 1. Add table-specific snapshots
-		//if tableTSList := snapshots.tables[tid]; len(tableTSList) > 0 {
-		//	logutil.Warn("GC-PANIC-DUP-TABLE-SNAP",
-		//		zap.String("level", "table"),
-		//		zap.Uint64("id", tid),
-		//		zap.Int("count", len(tableTSList)),
-		//	)
-		//	allApplicableSnapshots = append(allApplicableSnapshots, tableTSList...)
-		//}
-
-		// 2. Add snapshots from other tables in the same database (if any table in this DB has snapshots)
-		if dbTableTSList := dbTableSnapshots[info.dbID]; len(dbTableTSList) > 0 {
-			allApplicableSnapshots = append(allApplicableSnapshots, dbTableTSList...)
-		}
-
-		// 3. Add database-specific snapshots
-		if dbTSList := snapshots.database[info.dbID]; len(dbTSList) > 0 {
-			allApplicableSnapshots = append(allApplicableSnapshots, dbTSList...)
-		}
-
-		// 4. Add account-specific snapshots
-		accountID := info.accountID
-		if accountTSList := snapshots.account[accountID]; len(accountTSList) > 0 {
-			allApplicableSnapshots = append(allApplicableSnapshots, accountTSList...)
-		}
-
-		// 5. Add cluster snapshots
-		if clusterTSList := snapshots.cluster; len(clusterTSList) > 0 {
-			allApplicableSnapshots = append(allApplicableSnapshots, clusterTSList...)
-		}
-
-		if len(snapshots.databaseCatalog[accountID])+len(snapshots.unscopedDatabaseCatalog) > 0 && info.isDatabaseRestoreCatalog() {
-			allApplicableSnapshots = append(allApplicableSnapshots, snapshots.databaseCatalog[accountID]...)
-			allApplicableSnapshots = append(allApplicableSnapshots, snapshots.unscopedDatabaseCatalog...)
-		}
-
-		// Sort and deduplicate the combined snapshots
-		if len(allApplicableSnapshots) > 0 {
-			tableSnapshots[tid] = sortAndDedupTS(allApplicableSnapshots)
-		}
-
-		// Every active PITR can require historical mo_catalog metadata during
-		// restore. Protect all catalog tables with the global PITR lower bound,
-		// even when a legacy sys_mo_catalog_pitr row is narrower than another
-		// active PITR. Non-catalog tables keep their scoped PITR lookup.
-		var ts types.TS
-		if info.dbID == catalog2.MO_CATALOG_ID {
-			ts = sysPitr
-		} else {
-			ts = *sm.GetPitrByTable(pitr, info.dbID, tid)
-		}
-		tablePitrs[tid] = &ts
+	accountID := info.accountID
+	applicable := slices.Concat(
+		t.byDatabase[info.dbID],
+		t.snapshots.database[info.dbID],
+		t.snapshots.account[accountID],
+		t.snapshots.cluster,
+	)
+	if len(t.snapshots.databaseCatalog[accountID])+len(t.snapshots.unscopedDatabaseCatalog) > 0 && info.isDatabaseRestoreCatalog() {
+		applicable = append(applicable, t.snapshots.databaseCatalog[accountID]...)
+		applicable = append(applicable, t.snapshots.unscopedDatabaseCatalog...)
 	}
-	return
+	if len(applicable) > 0 {
+		applicable = sortAndDedupTS(applicable)
+	}
+
+	// Every active PITR can require historical mo_catalog metadata during
+	// restore. Protect all catalog tables with the global PITR lower bound,
+	// even when a legacy sys_mo_catalog_pitr row is narrower than another
+	// active PITR. Non-catalog tables keep their scoped PITR lookup.
+	if info.dbID == catalog2.MO_CATALOG_ID {
+		return applicable, &t.minPitr
+	}
+	return applicable, t.sm.GetPitrByTable(t.pitr, info.dbID, tid)
 }
 
 func (sm *SnapshotMeta) GetPitrByTable(
@@ -2527,17 +2518,6 @@ func (sm *SnapshotMeta) GetAccountId(tid uint64) (uint32, bool) {
 		return 0, false
 	}
 	return sm.tableIDIndex[tid].accountID, true
-}
-
-// GetAllTableIDs returns a copy of all table IDs in the snapshot meta
-func (sm *SnapshotMeta) GetAllTableIDs() map[uint64]bool {
-	sm.RLock()
-	defer sm.RUnlock()
-	result := make(map[uint64]bool, len(sm.tableIDIndex))
-	for tableID := range sm.tableIDIndex {
-		result[tableID] = true
-	}
-	return result
 }
 
 // for test
