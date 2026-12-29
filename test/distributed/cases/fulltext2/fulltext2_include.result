@@ -126,6 +126,24 @@ select count(*) from docs where match(body) against('learning') and status = 'ac
 select count(*) from docs where match(body) against('learning') and prio between 15 and 30;
 ➤ count(*)[-5,64,0]  𝄀
 4
+explain select id, body, prio from docs where match(body) against('learning') and prio = 20;
+-- @regex("Table Function on fulltext2_search", true)
+-- @regex("Filter Cond: \\(docs\\.prio = 20\\)", true)
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Sort  𝄀
+        Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
+        ->  Join  𝄀
+              Join Type: INNER  𝄀
+              Join Cond: (docs.id = mo_fulltext_alias_0.__mo_ft_doc_id)  𝄀
+              Runtime Filter Build: #[-1,0]  𝄀
+              ->  Table Scan on fulltext2_include.docs  𝄀
+                    Filter Cond: (docs.prio = 20)  𝄀
+                    Runtime Filter Probe: docs.id  𝄀
+              ->  Table Function on fulltext2_search
+select id, body, prio from docs where match(body) against('learning') and prio = 20 order by id;
+➤ id[-5,64,0]  ¦  body[12,-1,0]  ¦  prio[4,32,0]  𝄀
+2  ¦  deep learning networks  ¦  20
 drop table if exists docs_null;
 create table docs_null(id bigint primary key, left_doc text, right_doc text, status varchar(20));
 insert into docs_null values

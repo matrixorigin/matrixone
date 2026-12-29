@@ -430,8 +430,10 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 	// LIMIT to the filtered set). Reusing buildFilterPredicateJSON keeps this correctness-safe:
 	// it peels only NUMERIC + pk predicates exactly and leaves varchar/others residual (so a
 	// collation-sensitive string filter stays on the existing scan path — no wrong results).
-	// Removing the peeled predicates lets the pre-filter second-scan below be skipped when no
-	// residual filter remains.
+	// The candidate-limit and pre-filter second-scan decisions below see only the residual
+	// filters, so the second scan is skipped when no residual filter remains; afterwards we
+	// restore allFilters on scanNode so the base-table scan always rechecks live values.
+	allFilters := append([]*plan.Expr(nil), scanNode.FilterList...)
 	var ft2PredsJSON string
 	if len(indexDefs) > 0 && catalog.IsFullText2IndexAlgo(indexDefs[0].IndexAlgo) {
 		if incCols := indexDefIncludedColumnsBestEffort(indexDefs[0]); len(incCols) > 0 {
@@ -450,6 +452,27 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 	// unbounded until a joint top-k implementation exists.
 	limitExpr := builder.buildFullTextCandidateLimit(
 		scanNode, wrappedMatchFilters, ft_filters, paginationLimit, paginationOffset)
+
+	// Determine join structure based on whether residual non-fulltext filters remain.
+	// When filters remain, use pre-filter pushdown (nested JOIN + runtime filter)
+	// to reduce the number of doc_ids that fulltext_index_scan must process.
+	pushdownEnabled := len(scanNode.FilterList) > 0
+	if pushdownEnabled && types.T(pkType.Id).IsInteger() &&
+		!localProtocolEnablesSortedMembershipFilter(
+			builder.compCtx.GetProcess().GetService()) {
+		pushdownEnabled = false
+	}
+	if pushdownEnabled {
+		if val, err := builder.compCtx.ResolveVariable("fulltext_bloom_filter_pushdown", true, false); err == nil {
+			if v, ok := val.(int8); ok && v == 0 {
+				pushdownEnabled = false
+			}
+		}
+	}
+
+	// The search evaluates peeled predicates on index-time values, so the base scan
+	// re-checks every filter on current values.
+	scanNode.FilterList = allFilters
 
 	// buildFullTextIndexScan
 	var last_node_id int32
@@ -635,23 +658,6 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 		}
 		last_ftnode_pkcol = DeepCopyExpr(curr_ftnode_pkcol)
 
-	}
-
-	// Determine join structure based on whether scanNode still has non-fulltext filters.
-	// When filters remain, use pre-filter pushdown (nested JOIN + runtime filter)
-	// to reduce the number of doc_ids that fulltext_index_scan must process.
-	pushdownEnabled := len(scanNode.FilterList) > 0
-	if pushdownEnabled && types.T(pkType.Id).IsInteger() &&
-		!localProtocolEnablesSortedMembershipFilter(
-			builder.compCtx.GetProcess().GetService()) {
-		pushdownEnabled = false
-	}
-	if pushdownEnabled {
-		if val, err := builder.compCtx.ResolveVariable("fulltext_bloom_filter_pushdown", true, false); err == nil {
-			if v, ok := val.(int8); ok && v == 0 {
-				pushdownEnabled = false
-			}
-		}
 	}
 
 	var joinnodeID int32
