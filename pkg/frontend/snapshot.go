@@ -1817,6 +1817,14 @@ func restoreToDatabaseOrTable(
 		return
 	}
 	restoreToTbl := tblName != ""
+	// Only a database-level branch must regain live lineage. Ordinary
+	// databases may contain table branches with separate PICK history.
+	if !restoreToTbl && restoreAccount == toAccountId && definition.databaseType == catalog.SystemDBTypeDataBranch &&
+		ctx.Value(tree.CloneLevelCtxKey{}) == tree.RestoreCloneLevelDatabase {
+		if history, ok := ctx.Value(restoreBranchHistoryKey{}).(*restoreBranchHistory); ok {
+			history.branchDatabase = dbName
+		}
+	}
 
 	// if restore to table, check if the db is sub db
 	isSubDb, err = checkDbWhetherSub(toCtx, createDbSql)
@@ -2518,6 +2526,11 @@ func recreateTable(
 	getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
 	if err = recordRestoredBranchOrigin(ctx, bh, toAccountId, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
 		return err
+	}
+	if receipt != nil && curAccountId == toAccountId && ctx.Value(tree.CloneLevelCtxKey{}) == tree.RestoreCloneLevelDatabase {
+		if err := restoreDatabaseBranchLineage(ctx, bh, receipt.SourcePhysicalID, snapshotTs, toAccountId, tblInfo); err != nil {
+			return err
+		}
 	}
 	if err := repairRestoredIcebergCatalogSchema(ctx, bh, tblInfo); err != nil {
 		return err

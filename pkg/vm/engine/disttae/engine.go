@@ -788,6 +788,10 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 		}
 		defer pin.Release()
 		snapshot := txn.op.SnapshotTS()
+		complete, err := catalogCache.EnsureTableID(ctx, pin, tableId, snapshot)
+		if err != nil {
+			return "", "", nil, err
+		}
 		cacheItem := catalogCache.FindTableByID(accountId, tableId, snapshot)
 		if found := cacheItem; found != nil {
 			readFound = func() (*cache.TableItem, error) { return catalogCache.ReadTable(ctx, found, snapshot) }
@@ -812,7 +816,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 				zap.String("snapshot-ts", types.TimestampToTS(op.SnapshotTS()).ToString()),
 				zap.String("txn", op.Txn().DebugString()),
 			)
-		} else if !catalogCache.CanServeAccount(pin, types.TimestampToTS(op.SnapshotTS())) {
+		} else if !complete {
 			// not found in cache, try storage
 			logutil.Info(
 				"engine.relation.load.from.storage",
