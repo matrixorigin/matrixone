@@ -16,6 +16,7 @@ package plan
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
@@ -39,13 +40,11 @@ func (builder *QueryBuilder) finishPublishedViewOutput(root int32, definition *B
 		}
 		logicalType := bound.Typ
 		domain := definition.mysqlSpecialOrderTypeForProject(int32(i))
-		if domain == nil && isEnumOrSetPlanType(&col.Typ) && hasExplicitCollation(bound) {
+		if domain == nil && isEnumOrSetPlanType(&col.Typ) {
 			// Released parsers ignored COLLATE while retaining the original SQL.
 			// Recover the member domain for catalog validation only; the visible
 			// expression and its definition retain the explicit text collation.
-			member := *bound
-			member.Typ.CollationCoercibilitySet = false
-			domain = definition.mysqlSpecialOrderTypeForExpr(&member)
+			domain = builder.publishedViewLegacyMemberDomain(definition, bound)
 		}
 		if domain != nil {
 			// Use the same logical domain as CREATE VIEW.
@@ -101,6 +100,108 @@ func (builder *QueryBuilder) finishPublishedViewOutput(root int32, definition *B
 	return builder.appendNode(&Node{
 		NodeType: plan.Node_PROJECT, Children: []int32{scanID}, ProjectList: caller, BindingTags: []int32{callerTag},
 	}, callerCtx), nil
+}
+
+// Follow only value-preserving references to the exact display wrapper. The
+// catalog compatibility check must see the member domain even when COLLATE
+// has removed ordering provenance from a derived or published view binding.
+func (builder *QueryBuilder) publishedViewLegacyMemberDomain(definition *BindContext, expr *Expr) *Type {
+	visited := make(map[[2]int32]struct{})
+	explicit := false
+	for expr != nil && types.T(expr.Typ.Id).IsMySQLString() {
+		explicit = explicit || hasExplicitCollation(expr)
+		if isEnumOrSetDisplayValueExpr(expr) {
+			if !explicit {
+				return nil
+			}
+			member := *expr
+			member.Typ.CollationCoercibilitySet = false
+			return definition.mysqlSpecialOrderTypeForExpr(&member)
+		}
+		col := expr.GetCol()
+		if col == nil {
+			return nil
+		}
+		nodeID, ok := builder.tag2NodeID[col.RelPos]
+		if !ok {
+			return nil
+		}
+		source := builder.publishedViewMemberProjection(nodeID, col.RelPos, col.ColPos, visited)
+		// A COLLATE may change collation metadata, but a transparent text
+		// reference cannot change its value type or carry a new member domain.
+		if source == nil || source.Typ.Id != expr.Typ.Id || source.Typ.Width != expr.Typ.Width ||
+			source.Typ.Scale != expr.Typ.Scale || source.Typ.Enumvalues != expr.Typ.Enumvalues ||
+			source.Typ.EnumCollation != expr.Typ.EnumCollation {
+			return nil
+		}
+		expr = source
+	}
+	return nil
+}
+
+// Before optimization, a stream's output position belongs to the SINK's
+// child. SINK and SINK_SCAN may use their own tag for the passthrough refs;
+// following that tag instead of the actual stream edge would form a cycle.
+func (builder *QueryBuilder) publishedViewMemberProjection(nodeID, tag, pos int32, visited map[[2]int32]struct{}) *Expr {
+	for nodeID >= 0 && int(nodeID) < len(builder.qry.Nodes) && pos >= 0 {
+		key := [2]int32{nodeID, pos}
+		if _, seen := visited[key]; seen {
+			return nil
+		}
+		visited[key] = struct{}{}
+		node := builder.qry.Nodes[nodeID]
+		switch node.NodeType {
+		case plan.Node_PROJECT:
+			if int(pos) < len(node.ProjectList) {
+				return node.ProjectList[pos]
+			}
+			return nil
+		case plan.Node_AGG:
+			// An active group key can be referenced by position, but an
+			// aggregate result has no transparent member origin.
+			if len(node.BindingTags) > 0 && tag == node.BindingTags[0] && int(pos) < len(node.GroupBy) {
+				return node.GroupBy[pos]
+			}
+			return nil
+		case plan.Node_SINK_SCAN:
+			if len(node.SourceStep) != 1 || !publishedViewPassthroughSlot(node, pos) {
+				return nil
+			}
+			step := node.SourceStep[0]
+			if step < 0 || int(step) >= len(builder.qry.Steps) {
+				return nil
+			}
+			nodeID = builder.qry.Steps[step]
+			if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) || builder.qry.Nodes[nodeID].NodeType != plan.Node_SINK {
+				return nil
+			}
+			continue
+		case plan.Node_SINK:
+			if !publishedViewPassthroughSlot(node, pos) {
+				return nil
+			}
+		case plan.Node_FILTER, plan.Node_SORT, plan.Node_DISTINCT:
+			// These nodes preserve the selected row's value positions.
+			if len(node.ProjectList) != 0 && !publishedViewPassthroughSlot(node, pos) {
+				return nil
+			}
+		default:
+			return nil
+		}
+		if len(node.Children) != 1 {
+			return nil
+		}
+		nodeID = node.Children[0]
+	}
+	return nil
+}
+
+func publishedViewPassthroughSlot(node *Node, pos int32) bool {
+	if int(pos) >= len(node.ProjectList) || node.ProjectList[pos] == nil {
+		return false
+	}
+	col := node.ProjectList[pos].GetCol()
+	return col != nil && col.ColPos == pos
 }
 
 func publishedViewSlot(tag, pos int32, typ Type) *Expr {
