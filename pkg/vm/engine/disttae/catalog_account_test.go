@@ -50,7 +50,7 @@ func newPrefetchEngine(load func(context.Context) error) (e *Engine, loads *atom
 				DatabaseName: catalog.MO_CATALOG, Id: uint64(101 + i), Name: name, CPKey: []byte(name)})
 		}
 		return
-	})
+	}, nil)
 	e.catalog.Store(cc)
 	return
 }
