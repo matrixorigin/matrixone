@@ -1261,15 +1261,15 @@ type downloadReadWait struct {
 	started  time.Time
 }
 
-func (v *IOVector) downloadDeadline(o *objectDownload, size int64) time.Time {
-	if v.downloadWait == nil || v.downloadWait.download != o {
-		v.downloadWait = &downloadReadWait{download: o, started: time.Now()}
+func (i *IOVector) downloadDeadline(o *objectDownload, size int64) time.Time {
+	if i.downloadWait == nil || i.downloadWait.download != o {
+		i.downloadWait = &downloadReadWait{download: o, started: time.Now()}
 	}
 	c := rangeReadCosts.get()
 	// A read to EOF has no known transfer size.
 	cost := time.Duration((c.latency + float64(max(size, 0))/c.bytesPerS) * float64(time.Second))
 	// Give slow fills time to serve their readers even on low-latency storage.
-	return v.downloadWait.started.Add(max(time.Second, cost+200*time.Millisecond))
+	return i.downloadWait.started.Add(max(time.Second, cost+200*time.Millisecond))
 }
 
 // Only foreground readers of an ordinary, file-backed whole-object fill
@@ -1280,9 +1280,9 @@ func (p *cacheFill) boundsReadWait(ctx context.Context, o *objectDownload) bool 
 
 // waitForDownload is shared by disk probes, the first reader of a fill
 // and range reads joining it later. A nil vector is an internal copy.
-func (v *IOVector) waitForDownload(ctx context.Context, p *cacheFill, o *objectDownload, off, end int64) (written int64, ok bool, err error) {
-	if v != nil && p.boundsReadWait(ctx, o) {
-		written, ok = o.waitForRead(ctx, v, off, end)
+func (i *IOVector) waitForDownload(ctx context.Context, p *cacheFill, o *objectDownload, off, end int64) (written int64, ok bool, err error) {
+	if i != nil && p.boundsReadWait(ctx, o) {
+		written, ok = o.waitForRead(ctx, i, off, end)
 	} else {
 		written, ok = o.waitFor(ctx, off, end)
 	}
