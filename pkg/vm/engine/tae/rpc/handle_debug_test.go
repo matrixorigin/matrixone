@@ -513,3 +513,77 @@ func TestHandleBackupProtectionOwnership(t *testing.T) {
 	_, _, active = cleaner.GetBackupProtection()
 	require.False(t, active)
 }
+
+type manualGCFlusher struct {
+	checkpoint.Flusher
+	calls []types.TS
+	err   error
+}
+
+func (f *manualGCFlusher) ForceFlush(_ context.Context, ts types.TS) error {
+	f.calls = append(f.calls, ts)
+	return f.err
+}
+
+func TestManualGCObservesReadersWithoutFencing(t *testing.T) {
+	ctx := t.Context()
+	oldest := types.BuildTS(time.Now().Add(-time.Second).UnixNano(), 17)
+	incomplete := errors.New("incomplete reader set")
+	flushErr := errors.New("checkpoint flush failed")
+	for _, tc := range []struct {
+		name string
+		ts   types.TS
+		err  error
+	}{
+		{"all idle", types.TS{}, nil},
+		{"partial result", oldest, incomplete},
+		{"oldest reader", oldest, nil},
+		{"invalid", types.BuildTS(-1, 0), nil},
+		{"future", types.MaxTs(), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &manualGCFlusher{err: flushErr}
+			calls := 0
+			opts := &options.Options{
+				MinActiveSnapshot: func(context.Context, types.TS) (types.TS, error) {
+					t.Fatal("manual target selection must not fence remote readers")
+					return types.TS{}, nil
+				},
+				ObserveGCReaders: func(got context.Context) (types.TS, error) {
+					calls++
+					require.Equal(t, ctx, got)
+					return tc.ts, tc.err
+				},
+			}
+			h := &Handle{db: &db.DB{Opts: opts, BGFlusher: f}}
+			resp := &api.TNStringResponse{}
+			_, err := h.HandleDiskCleaner(ctx, txn.TxnMeta{}, &cmd_util.DiskCleaner{Op: cmd_util.ForceGC}, resp)
+			require.Equal(t, 1, calls)
+			switch {
+			case tc.err != nil:
+				require.ErrorIs(t, err, tc.err)
+				require.Empty(t, f.calls)
+				require.Contains(t, resp.ReturnStr, incomplete.Error())
+			case tc.ts.IsEmpty():
+				require.NoError(t, err)
+				require.Empty(t, f.calls)
+				require.Equal(t, "OK", resp.ReturnStr)
+			case tc.ts != oldest:
+				require.ErrorContains(t, err, "invalid manual GC snapshot")
+				require.Empty(t, f.calls)
+			default:
+				require.ErrorIs(t, err, flushErr)
+				require.Equal(t, []types.TS{oldest}, f.calls)
+			}
+		})
+	}
+	for _, opts := range []*options.Options{
+		nil, {},
+		{ObserveGCReaders: func(context.Context) (types.TS, error) { return oldest, nil }},
+		{MinActiveSnapshot: func(context.Context, types.TS) (types.TS, error) { return oldest, nil }},
+	} {
+		h := &Handle{db: &db.DB{Opts: opts}}
+		_, err := h.HandleDiskCleaner(ctx, txn.TxnMeta{}, &cmd_util.DiskCleaner{Op: cmd_util.ForceGC}, &api.TNStringResponse{})
+		require.ErrorContains(t, err, "requires TN reader protection")
+	}
+}
