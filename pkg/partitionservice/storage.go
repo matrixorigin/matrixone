@@ -974,18 +974,27 @@ func (s *storage) TruncatePartitions(
 		opts = opts.WithDisableIncrStatement()
 	}
 
-	tables := make([]string, 0, len(partitions))
-	for _, p := range partitions {
-		found := false
-		for _, mp := range metadata.Partitions {
-			if p == mp.Name {
-				tables = append(tables, mp.PartitionTableName)
-				found = true
-				break
-			}
+	// Resolve the complete list before replacing any physical table. A
+	// repeated name (including case variants) refers to the same partition.
+	byName := make(map[string]string, len(metadata.Partitions))
+	for _, part := range metadata.Partitions {
+		key := sqlcompat.ToLower(part.Name)
+		if _, exists := byName[key]; exists {
+			// Never select an arbitrary table from ambiguous legacy metadata.
+			return moerr.NewSameNamePartition(ctx, part.Name)
 		}
-		if !found {
-			return moerr.NewInvalidInput(ctx, fmt.Sprintf("partition %s not found", p))
+		byName[key] = part.PartitionTableName
+	}
+	tables := make([]string, 0, len(partitions))
+	seen := make(map[string]struct{}, len(partitions))
+	for _, name := range partitions {
+		table, ok := byName[sqlcompat.ToLower(name)]
+		if !ok {
+			return moerr.NewErrUnknownPartition(ctx, name, def.Name)
+		}
+		if _, duplicate := seen[table]; !duplicate {
+			seen[table] = struct{}{}
+			tables = append(tables, table)
 		}
 	}
 
@@ -995,10 +1004,7 @@ func (s *storage) TruncatePartitions(
 			for _, name := range tables {
 				txn.Use(metadata.DatabaseName)
 				res, err := txn.Exec(
-					fmt.Sprintf(
-						"truncate table `%s`",
-						name,
-					),
+					"truncate table "+sqlquote.Ident(name),
 					executor.StatementOption{}.
 						WithIgnoreForeignKey().
 						WithIgnorePublish(),
@@ -1019,10 +1025,10 @@ func (s *storage) TruncatePartitions(
 
 				txn.Use(catalog.MO_CATALOG)
 				res, err = txn.Exec(
-					fmt.Sprintf("update %s set partition_id = %d where partition_table_name = '%s' and primary_table_id = %d",
+					fmt.Sprintf("update %s set partition_id = %d where partition_table_name = %s and primary_table_id = %d",
 						catalog.MOPartitionTables,
 						id,
-						name,
+						sqlquote.String(name),
 						metadata.TableID,
 					),
 					executor.StatementOption{},
