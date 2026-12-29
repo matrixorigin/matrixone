@@ -47,7 +47,7 @@ func (node *IdentifierList) Format(ctx *FmtCtx) {
 }
 
 func (ctx *FmtCtx) WriteIdentifier(identifier Identifier) {
-	if ctx.quoteIdentifier {
+	if ctx.quoteIdentifier || (ctx.quoteIdentifierIf != nil && ctx.quoteIdentifierIf(string(identifier))) {
 		ctx.writeQuotedIdentifier(string(identifier))
 		return
 	}

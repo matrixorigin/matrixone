@@ -4652,9 +4652,401 @@ func TestUpdatePgStyleFromDedupsDuplicateSourceMatchesOnNewPath(t *testing.T) {
 	if !hasUpdateFromDedupWindow(query, 1) {
 		t.Fatalf("UPDATE FROM should dedup duplicate source matches with row_number window partitioned by row_id")
 	}
-	if !hasUpdateFromDedupInt64Selector(query) {
+	if !slices.ContainsFunc(query.Nodes, isUpdateFromDedupInt64Selector) {
 		t.Fatalf("UPDATE FROM dedup selector should explicitly cast row_number to int64")
 	}
+}
+
+func TestJoinedUpdateEvaluatesAssignmentAfterDedup(t *testing.T) {
+	for _, sql := range []string{
+		"update nation n join nation2 s on n.n_regionkey=s.r_regionkey set n.n_regionkey=nextval('s')",
+		"update nation n set n_regionkey=s.r_regionkey+nextval('s') from nation2 s where n.n_regionkey=s.r_regionkey",
+		"update nation n join nation2 s on n.n_regionkey=s.r_regionkey " +
+			"set n.n_regionkey=if(cast(nextval('s') as signed) in (select r_regionkey from region),1,0)",
+		"update nation n set n_regionkey=if(cast(nextval('s') as signed)+s.r_regionkey in (select r_regionkey from region),1,0) " +
+			"from nation2 s where s.n_nationkey=1 and n.n_regionkey=s.r_regionkey",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			p := mustPlan(t, newTestOptimizer(t), sql)
+			q := p.GetQuery()
+			require.True(t, hasUpdateFromDedupWindow(q, 1))
+			require.Equal(t, 1, admissionPrefixFuncCounts(t, p)["nextval"])
+			var assignment *plan.Node
+			for _, node := range q.Nodes {
+				require.False(t, slices.ContainsFunc(node.OnList, ContainsSequenceFunction),
+					"a join can repeat its predicate for each matching pair")
+				if node.NodeType == plan.Node_PROJECT && slices.ContainsFunc(node.ProjectList, ContainsSequenceFunction) {
+					assignment = node
+				}
+			}
+			require.NotNil(t, assignment)
+			window := findNodeUnder(q, assignment.NodeId, plan.Node_WINDOW)
+			require.NotNil(t, window)
+			require.True(t, isUpdateFromDedupInt64Selector(window),
+				"only the selected source row may evaluate the assignment: %v", window.FilterList)
+			require.Len(t, window.Children, 1)
+			partition := q.Nodes[window.Children[0]]
+			require.Equal(t, plan.Node_PARTITION, partition.NodeType)
+			require.EqualValues(t, 1, partition.PartitionByCount)
+			require.Equal(t, uint64(1), partition.Limit.GetLit().GetU64Val())
+			require.Len(t, partition.OrderBy, 2)
+			require.True(t, exprContainsColName(partition.OrderBy[0].Expr, catalog.Row_ID))
+			require.NotNil(t, partition.OrderBy[1].Expr.GetLit())
+			require.Equal(t, q.Nodes[partition.Children[0]].Stats.Outcnt, partition.Stats.Outcnt,
+				"a per-target bound must not become a global limit")
+		})
+	}
+}
+
+func TestJoinedUpdateLowersAssignmentSubqueryAfterDedup(t *testing.T) {
+	p := mustPlan(t, newTestOptimizer(t), "update nation n join nation2 s on n.n_regionkey=s.r_regionkey "+
+		"set n.n_regionkey=if(s.n_nationkey in (select r_regionkey from region),1,0)")
+	q := p.GetQuery()
+	for _, n := range q.Nodes {
+		if n.NodeType == plan.Node_JOIN && n.JoinType == plan.Node_MARK {
+			window := findNodeUnder(q, n.Children[0], plan.Node_WINDOW)
+			require.NotNil(t, window, "the assignment must probe only the selected rows")
+			require.True(t, isUpdateFromDedupInt64Selector(window))
+			return
+		}
+	}
+	t.Fatal("missing assignment MARK join")
+}
+
+func TestMultiTargetUpdateGuardsAssignmentProbe(t *testing.T) {
+	p := mustPlan(t, newTestOptimizer(t), "update nation n join nation2 s on n.n_regionkey=s.r_regionkey "+
+		"set n.n_regionkey=if(cast(nextval('s') as signed) in (select r_regionkey from region),1,0), s.n_name=n.n_name")
+	q := p.GetQuery()
+	require.Equal(t, 1, admissionPrefixFuncCounts(t, p)["nextval"])
+	for _, n := range q.Nodes {
+		if n.NodeType != plan.Node_PROJECT {
+			continue
+		}
+		for _, expr := range n.ProjectList {
+			if !ContainsSequenceFunction(expr) {
+				continue
+			}
+			guard := expr.GetF()
+			require.Equal(t, "if", guard.GetFunc().GetObjName())
+			require.Len(t, guard.Args, 3)
+			require.True(t, exprContainsFunc(guard.Args[0], "isnotnull"))
+			require.True(t, ContainsSequenceFunction(guard.Args[1]), "only the selected target may evaluate the probe")
+			return
+		}
+	}
+	t.Fatal("missing target-local assignment")
+}
+
+func TestMultiTargetUpdateGuardsQuantifiedComparison(t *testing.T) {
+	const prefix = "update nation n left join nation2 s on n.n_nationkey=s.n_nationkey " +
+		"set n.n_regionkey=7, s.r_regionkey=if("
+	for _, test := range []struct {
+		comparison string
+		batch      bool
+	}{
+		{"n.n_regionkey in (select r_name from region)", false},
+		{"n.n_name not in (select r_regionkey from region)", false},
+		{"n.n_name = any (select r_regionkey from region)", false},
+		{"n.n_regionkey <> all (select r_name from region)", false},
+		{"n.n_regionkey in (select r_regionkey from region)", true},
+		{"n.n_regionkey <> all (select r_regionkey from region)", true},
+	} {
+		for _, target := range []string{"s.n_nationkey is null", "s.n_nationkey is not null"} {
+			t.Run(test.comparison+"/"+target, func(t *testing.T) {
+				q := mustPlan(t, newTestOptimizer(t), prefix+test.comparison+",1,0) where "+target).GetQuery()
+				require.Equal(t, test.batch, reachablePlanHasJoinType(q, plan.Node_MARK))
+				require.Equal(t, !test.batch, len(q.GetCorrelation().GetPrograms()) != 0)
+			})
+		}
+	}
+}
+
+func TestJoinedUpdatePreservesDependentEnumComparison(t *testing.T) {
+	for _, test := range []struct {
+		comparison, helper string
+	}{
+		{"'RED' in (select e from labels)", "_enum_general_ci_key"},
+		{"l.e not in (select r_name from region)", "_enum_general_ci_key"},
+		{"l.e > any (select r_name from region)", "_enum_general_ci_compare"},
+		{"'RED' in (select b from labels)", ""},
+	} {
+		t.Run(test.comparison, func(t *testing.T) {
+			opt := newTestOptimizer(t)
+			registerMockV1IndexDDL(t, opt, 99007, "create table labels (id int primary key, "+
+				"e enum('Red','green') collate utf8mb4_general_ci, b enum('Red','green') collate utf8mb4_bin)")
+			registerMockV1IndexDDL(t, opt, 99008, "create table probes (id int primary key, m int, "+
+				"e enum('Red','green') collate utf8mb4_general_ci)")
+			q := mustPlan(t, opt, "update probes l left join nation2 s on l.id=s.n_nationkey "+
+				"set l.m=7, s.r_regionkey=if("+test.comparison+",1,0)").GetQuery()
+			var comparison *plan.Expr
+			for _, n := range q.Nodes {
+				for _, expr := range n.ProjectList {
+					guard := expr.GetF()
+					if guard.GetFunc().GetObjName() != "if" || !exprContainsFunc(guard.Args[0], "isnotnull") {
+						continue
+					}
+					require.NoError(t, plan.VisitExprTree(guard.Args[1], func(value *plan.Expr) error {
+						if call := value.GetDependent(); call != nil {
+							comparison = call.Comparison
+						}
+						return nil
+					}))
+				}
+			}
+			require.NotNil(t, comparison, "the target guard must control the comparison")
+			for _, helper := range []string{"_enum_general_ci_key", "_enum_general_ci_compare"} {
+				require.Equal(t, test.helper == helper, exprContainsFunc(comparison, helper), helper)
+			}
+		})
+	}
+}
+
+func TestJoinedUpdatePreservesDependentTypes(t *testing.T) {
+	for _, tc := range []string{
+		"'RED' in (select e from labels)",
+		"p.b in (select t collate utf8mb4_bin from labels)",
+		"p.b collate utf8mb4_unicode_ci in (select t from labels)",
+		"p.t in (select e collate utf8mb4_unicode_ci from labels)",
+	} {
+		t.Run(tc, func(t *testing.T) {
+			opt := newTestOptimizer(t)
+			opt.ctxt.SetContext(WithShortCharStorage(opt.ctxt.GetContext(), true))
+			registerMockV1IndexDDL(t, opt, 99007, "create table labels (id int primary key, "+
+				"e enum('Red','Grey') collate utf8mb4_general_ci, t varchar(18) collate utf8mb4_unicode_ci)")
+			def := registerMockV1IndexDDL(t, opt, 99008, "create table probes (id int primary key, m int, h char(4), "+
+				"b enum('Red','Grey') collate utf8mb4_bin, t varchar(18) collate utf8mb4_unicode_ci)")
+			require.Equal(t, int32(types.T_rune4), def.Cols[2].Typ.Id)
+			q := mustPlan(t, opt, "update probes p left join nation2 s on p.id=s.n_nationkey "+
+				"set p.m=7, s.r_regionkey=if("+tc+",1,0)").GetQuery()
+			require.NotNil(t, q.Correlation)
+			require.NoError(t, q.ValidateCorrelation())
+			found := false
+			for _, node := range q.Nodes {
+				if node.NodeType != plan.Node_UNION_ALL {
+					continue
+				}
+				for i, e := range node.ProjectList {
+					for _, ch := range node.Children {
+						if q.Nodes[ch].ProjectList[i].Typ.Id == int32(types.T_rune4) {
+							found = true
+							require.Equal(t, int32(types.T_rune4), e.Typ.Id, "the write must carry packed rows")
+						}
+					}
+				}
+			}
+			require.True(t, found)
+		})
+	}
+}
+
+func TestJoinedUpdateCTEOwnership(t *testing.T) {
+	const cte = "with f as (select rand() x) "
+	const update = "update nation n left join nation2 s on n.n_nationkey=s.n_nationkey set "
+	const multi = update + "n.n_regionkey=3, s.r_regionkey="
+	const correlated = "select max(x) from f group by n.n_nationkey"
+	for _, tc := range []struct {
+		name, sql string
+		readers   int
+		shared    bool
+	}{
+		{"two targets", cte + update + "n.n_regionkey=(select x from f), s.r_regionkey=(select x from f)", 2, true},
+		{"statement and assignment", cte + "update nation n join f on f.x>=0 set n.n_regionkey=(select x from f)", 2, true},
+		{"nested row operand", cte + multi + "if(((select x from f),1)=(select x,1 from f),1,0)", 2, true},
+		{"nested comparison in function", cte + multi + "if((if(((select x from f),1)=(select x,1 from f),1,0),1)=(select 1,1 from f),1,0)", 3, true},
+		{"invocation local", multi + "(" + cte + correlated + ")", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, err := mustPlanSQL(t, tc.sql).GetQuery().Marshal()
+			require.NoError(t, err)
+			q := new(plan.Query)
+			require.NoError(t, q.Unmarshal(wire))
+			require.NotNil(t, q.Correlation)
+			require.NoError(t, q.ValidateCorrelation())
+			var sources []int32
+			for step, id := range q.Steps {
+				// Multi-target writers also use a statement-local sink.
+				// Only the CTE source is shared with or owned by a program.
+				if q.Nodes[id].ExtraOptions == materialized.CTESinkOption &&
+					(q.IsStatementSharedCTEStep(int32(step)) || q.Correlation.StepOwners[step] != 0) {
+					sources = append(sources, int32(step))
+				}
+			}
+			require.Len(t, sources, 1, "one producer for all readers")
+			step := sources[0]
+			require.Equal(t, tc.shared, q.IsStatementSharedCTEStep(step))
+			require.Equal(t, tc.shared, q.Correlation.StepOwners[step] == 0)
+			readers := 0
+			for _, node := range q.Nodes {
+				if node.NodeType == plan.Node_SINK_SCAN && slices.Contains(node.SourceStep, step) {
+					readers++
+				}
+			}
+			require.Equal(t, tc.readers, readers)
+			if tc.shared {
+				q.StmtType = plan.Query_SELECT
+				require.ErrorContains(t, q.ValidateCorrelation(), "invalid statement shared CTE owner")
+				q.StmtType = plan.Query_UPDATE
+				q.Nodes[q.Steps[step]].StatementSharedCte = false
+				require.ErrorContains(t, q.ValidateCorrelation(), "cross-region source")
+			}
+		})
+	}
+	// A previously dependent correlated query cannot capture a volatile
+	// declaration from its caller just because it appears in SET.
+	for _, assignment := range []string{
+		"(" + correlated + ")",
+		"if(((" + correlated + "),1)=(select x,1 from f),1,0)",
+	} {
+		_, err := runOneStmt(newTestOptimizer(t), t, cte+multi+assignment)
+		require.ErrorContains(t, err, "shared CTE capture across dependent invocations")
+	}
+
+	// Moving a comparison under the SET guard must not expand the accepted SQL.
+	for _, assignment := range []string{
+		"if((select x from f) in (select x from f),1,0)",
+		"if((if((select x from f) in (select x from f),1,0),1)=(select 1,1 from f),1,0)",
+	} {
+		_, err := runOneStmt(newTestOptimizer(t), t, cte+multi+assignment)
+		require.ErrorContains(t, err, "a quantified subquery's left operand can't contain subquery")
+	}
+}
+
+func TestJoinedUpdateNestedIfNull(t *testing.T) {
+	wire, err := mustPlanSQL(t, "update nation n left join nation2 s on n.n_nationkey=s.n_nationkey "+
+		"set n.n_regionkey=3, s.r_regionkey=if((ifnull((select rand()),0),1)=(select 0.5,1 from region),17,23)").GetQuery().Marshal()
+	require.NoError(t, err)
+	q := new(plan.Query)
+	require.NoError(t, q.Unmarshal(wire))
+	require.NoError(t, q.ValidateCorrelation())
+	found := false
+	for _, node := range q.Nodes {
+		for _, expr := range node.ProjectList {
+			require.NoError(t, plan.VisitExprTree(expr, func(e *plan.Expr) error {
+				if !e.GetPreparedNumeric().GetIfnullCommonValue() {
+					return nil
+				}
+				tested, returned, ok := ifNullCaseSources(e.GetF())
+				require.True(t, ok)
+				require.NotNil(t, tested.GetDependent())
+				require.NotNil(t, returned.GetDependent())
+				require.Negative(t, tested.AuxId)
+				require.Equal(t, tested.AuxId, returned.AuxId)
+				require.Equal(t, tested.GetDependent().ProgramId, returned.GetDependent().ProgramId)
+				found = true
+				return nil
+			}))
+		}
+	}
+	require.True(t, found, "the guarded row operand must retain its IFNULL contract")
+}
+
+func TestMultiTargetUpdateGuardsScalarLookup(t *testing.T) {
+	for _, test := range []struct {
+		name, predicate string
+	}{
+		{"absent", "s.n_nationkey is null"},
+		{"selected", "s.n_nationkey is not null"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const prefix = "update nation n left join nation2 s on n.n_nationkey=s.n_nationkey set n.n_regionkey=7, s.r_regionkey="
+			const lookup = "(select r_regionkey from region where r_name=n.n_name)"
+			p := mustPlan(t, newTestOptimizer(t), prefix+lookup+" where "+test.predicate)
+			q := p.GetQuery()
+			var single *plan.Node
+			for _, node := range q.Nodes {
+				if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_SINGLE {
+					single = node
+				}
+			}
+			require.NotNil(t, single, "retain batch execution for a plain lookup")
+			require.NotNil(t, findNodeUnder(q, single.NodeId, plan.Node_WINDOW))
+			require.True(t, slices.ContainsFunc(single.OnList, func(e *plan.Expr) bool {
+				return exprContainsFunc(e, "isnotnull") && exprContainsColName(e, catalog.Row_ID)
+			}), "SINGLE must check the target before counting matches: %v", single.OnList)
+			require.True(t, slices.ContainsFunc(single.OnList, func(e *plan.Expr) bool {
+				return exprContainsFunc(e, "cast") && exprContainsFunc(e, "=")
+			}), "SINGLE must check the target row number: %v", single.OnList)
+
+			p = mustPlan(t, newTestOptimizer(t), prefix+"if(n.n_regionkey=5,"+lookup+",8) where "+test.predicate)
+			guarded := false
+			for _, node := range p.GetQuery().Nodes {
+				if node.NodeType == plan.Node_JOIN {
+					require.NotEqual(t, plan.Node_SINGLE, node.JoinType, "an unchosen IF branch cannot check scalar cardinality")
+				}
+				for _, expr := range node.ProjectList {
+					guard := expr.GetF()
+					if guard.GetFunc().GetObjName() != "if" || !exprContainsFunc(guard.Args[0], "isnotnull") {
+						continue
+					}
+					require.NoError(t, plan.VisitExprTree(guard.Args[1], func(value *plan.Expr) error {
+						if call := value.GetDependent(); call != nil && call.Reducer == plan.SubqueryRef_SCALAR {
+							guarded = true
+						}
+						return nil
+					}))
+				}
+			}
+			require.True(t, guarded, "the target guard must control the dependent scalar")
+		})
+	}
+}
+
+func TestMultiTargetUpdateScalarLookupPaths(t *testing.T) {
+	for _, test := range []struct {
+		lookup                                string
+		directDependent, conditionalDependent bool
+	}{
+		{"select n.n_regionkey", false, false},
+		{"select r_regionkey from region where r_regionkey=n.n_regionkey", false, false},
+		{"select r_regionkey from region where r_regionkey=1", false, false},
+		{"select r_regionkey from region join partsupp on ps_partkey=r_regionkey where ps_suppkey=n.n_regionkey", false, true},
+		{"select r_regionkey from region join partsupp on ps_partkey=cast(r_name as signed)", true, true},
+		{"select ps_availqty from partsupp where ps_partkey=n.n_regionkey and ps_suppkey=1", false, false},
+		{"select ps_availqty from partsupp where ps_partkey=n.n_regionkey", false, true},
+		{"select max(r_regionkey) from region", false, false},
+		{"select r_regionkey from region order by r_regionkey limit 1", false, false},
+		{"select r_regionkey from region where r_name=n.n_name", false, true},
+		{"select r_regionkey from region limit 2", false, true},
+		{"select nextval('s') from region where r_regionkey=n.n_regionkey", true, true},
+		{"select nextval('s') from region where r_regionkey=1", true, true},
+	} {
+		t.Run(test.lookup, func(t *testing.T) {
+			mock := newTestOptimizer(t)
+			// The TPCH mock uses a cluster-by name for composite keys.
+			// Use the catalog's primary key identity for both key controls.
+			key := mock.ctxt.tables["partsupp"].Pkey
+			key.PkeyColName = catalog.CPrimaryKeyColName
+			key.CompPkeyCol = MakeHiddenColDefByName(key.PkeyColName)
+			usesDependent := func(expr string) bool {
+				p := mustPlan(t, mock, "update nation n left join nation2 s on n.n_nationkey=s.n_nationkey "+
+					"set n.n_regionkey=7, s.r_regionkey="+expr)
+				return len(p.GetQuery().GetCorrelation().GetPrograms()) != 0
+			}
+			require.Equal(t, test.directDependent, usesDependent("("+test.lookup+")"))
+			require.Equal(t, test.conditionalDependent, usesDependent("if(n.n_regionkey=5,("+test.lookup+"),8)"))
+		})
+	}
+}
+
+func TestJoinedUpdateGuardsLookupEvaluation(t *testing.T) {
+	const prefix = "update nation n left join nation2 s on n.n_nationkey=s.n_nationkey set s.r_regionkey="
+	for _, assignment := range []string{
+		"if(cast(n.n_name as signed) in (select r_regionkey from region),1,0)",
+		"if(n.n_regionkey in (select cast(r_name as signed) from region),1,0)",
+		"if(exists(select 1 from region where cast(r_name as signed)>0),1,0)",
+		"(select r_regionkey from region where cast(r_name as signed)>0)",
+	} {
+		for _, other := range []string{"", ", n.n_regionkey=7"} {
+			sql := prefix + assignment + other
+			p := mustPlan(t, newTestOptimizer(t), sql)
+			require.NotEmpty(t, p.GetQuery().GetCorrelation().GetPrograms(),
+				"a skipped target must not run the cast in %s", sql)
+		}
+	}
+	// A plain EXISTS should still use the ordinary MARK path.
+	p := mustPlan(t, newTestOptimizer(t), prefix+
+		"if(exists(select 1 from region where r_regionkey=n.n_regionkey),1,0), n.n_regionkey=7")
+	require.Empty(t, p.GetQuery().GetCorrelation().GetPrograms())
 }
 
 func TestMultiTargetUpdateUsesIndependentModernSelectors(t *testing.T) {
@@ -5588,27 +5980,24 @@ func hasUpdateFromDedupWindow(query *Query, partitionByLen int) bool {
 	return false
 }
 
-// hasUpdateFromDedupInt64Selector verifies that the internal UPDATE ... FROM
-// dedup consumer converts ROW_NUMBER's public unsigned result to its signed
-// selector contract at the projection boundary.
-func hasUpdateFromDedupInt64Selector(query *Query) bool {
-	for _, node := range query.Nodes {
-		if node.NodeType != plan.Node_PROJECT {
+// Filter pushdown puts the signed comparison on the window. The local
+// window result has relation -1 after column remapping.
+func isUpdateFromDedupInt64Selector(node *plan.Node) bool {
+	if node.NodeType != plan.Node_WINDOW || len(node.WinSpecList) != 1 || node.WinSpecList[0].GetW().GetName() != "row_number" {
+		return false
+	}
+	for _, pred := range node.FilterList {
+		eq := pred.GetF()
+		if eq == nil || !IsEqualFunc(eq.Func.GetObj()) || len(eq.Args) != 2 || eq.Args[1].GetLit().GetI64Val() != 1 {
 			continue
 		}
-		for _, expr := range node.ProjectList {
-			if expr.Typ.Id != int32(types.T_int64) {
-				continue
-			}
-			fn := expr.GetF()
-			if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" || len(fn.Args) != 2 {
-				continue
-			}
-			col := fn.Args[0].GetCol()
-			if col != nil && col.Name == "__mo_update_from_dedup_row_number" &&
-				fn.Args[0].Typ.Id == int32(types.T_uint64) {
-				return true
-			}
+		cast := eq.Args[0].GetF()
+		if eq.Args[0].Typ.Id != int32(types.T_int64) || cast == nil || cast.Func.GetObjName() != "cast" || len(cast.Args) != 2 {
+			continue
+		}
+		col := cast.Args[0].GetCol()
+		if col != nil && col.RelPos == -1 && cast.Args[0].Typ.Id == int32(types.T_uint64) {
+			return true
 		}
 	}
 	return false

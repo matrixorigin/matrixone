@@ -539,7 +539,15 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		slices.IndexFunc(dmlCtx.tableDefs[0].Cols, func(col *plan.ColDef) bool {
 			return col != nil && col.OnUpdate != nil && col.OnUpdate.Expr != nil
 		}) >= 0
-	sequentialAssignments := !updateHasMultipleSourceTables(stmt) && len(dmlCtx.tableDefs) == 1 &&
+	hasMultipleSources := updateHasMultipleSourceTables(stmt)
+	isMultiTargetUpdate := updatedTargetCount > 1
+	if isMultiTargetUpdate || (hasMultipleSources && updatedTargetCount == 1) {
+		bindCtx.joinedUpdate = &joinedUpdateProjection{
+			multiTarget: isMultiTargetUpdate,
+			assignments: make(map[int]*joinedUpdateTarget),
+		}
+	}
+	sequentialAssignments := !hasMultipleSources && len(dmlCtx.tableDefs) == 1 &&
 		len(dmlCtx.updateAssignments) == 1 &&
 		(len(dmlCtx.updateAssignments[0]) > 1 || hasOnUpdateColumn || stmt.Limit != nil) && stmt.From == nil
 	sequentialExprs := make([][]UpdateAssignment, len(dmlCtx.aliases))
@@ -685,6 +693,17 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			selectList = append(selectList, tree.SelectExpr{Expr: oldColumn})
 			selectList[oldPos] = tree.SelectExpr{Expr: updateExpr}
 		}
+		if update := bindCtx.joinedUpdate; update != nil && (!update.multiTarget || len(dmlCtx.updateCol2Expr[i]) != 0) {
+			pos, ok := oldColName2Idx[alias+"."+catalog.Row_ID]
+			if !ok {
+				return 0, moerr.NewInternalErrorf(builder.GetContext(), "bind update err, can not find row_id for target %s", alias)
+			}
+			target := &joinedUpdateTarget{index: i, rowIDPos: pos}
+			update.targets = append(update.targets, target)
+			for colName := range dmlCtx.updateCol2Expr[i] {
+				update.assignments[int(newColName2Idx[alias+"."+colName])] = target
+			}
+		}
 	}
 	coalesceRepeatedPhysicalTargetIrregularIndexes(dmlCtx, inlineIrregularIndexes)
 	// Merge target table list with PostgreSQL-style FROM sources so that the
@@ -743,7 +762,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	selectNode := builder.qry.Nodes[lastNodeID]
 	selectNodeTag := selectNode.BindingTags[0]
 	orderPos := int32(-1)
-	if !stmt.Ignore && len(dmlCtx.tableDefs) == 1 && !updateHasMultipleSourceTables(stmt) && stmt.From == nil {
+	if !stmt.Ignore && len(dmlCtx.tableDefs) == 1 && !hasMultipleSources && stmt.From == nil {
 		tableDef := dmlCtx.tableDefs[0]
 		keyChanged, keyErr := singleTableUpdateMayChangeUniqueKey(builder.GetContext(), tableDef, dmlCtx.updateCol2Expr[0])
 		if keyErr != nil {
@@ -778,7 +797,6 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			orderPos += int32(len(dmlCtx.tableDefs[0].Cols))
 		}
 	}
-	isMultiTargetUpdate := updatedTargetCount > 1
 	if isMultiTargetUpdate {
 		if builder.updateTargetScans == nil {
 			builder.updateTargetScans = make(map[int32]struct{})
@@ -802,30 +820,13 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		targetRowNumberPos[i] = -1
 	}
 	if isMultiTargetUpdate {
-		for i, alias := range dmlCtx.aliases {
-			if len(dmlCtx.updateCol2Expr[i]) == 0 {
-				continue
-			}
-			identityPos := oldColName2Idx[alias+"."+catalog.Row_ID]
-			activeExpr, buildErr := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
-				"isnotnull",
-				[]*plan.Expr{DeepCopyExpr(selectNode.ProjectList[identityPos])},
-			)
-			if buildErr != nil {
-				return 0, buildErr
-			}
-			targetBranchActivePos[i] = int32(len(selectNode.ProjectList))
-			selectNode.ProjectList = append(selectNode.ProjectList, activeExpr)
-			lastNodeID, targetRowNumberPos[i], err = builder.appendTargetRowNumberBelowAssignmentProject(
-				bindCtx,
-				lastNodeID,
-				selectNode,
-				identityPos,
-			)
-			if err != nil {
-				return 0, err
-			}
+		if selectNode.NodeType != plan.Node_PROJECT || len(selectNode.Children) != 1 {
+			return 0, moerr.NewInternalError(builder.GetContext(), "multi-target UPDATE assignment input must be a single-child project")
+		}
+		for _, target := range bindCtx.joinedUpdate.targets {
+			pos := int32(len(selectNode.ProjectList))
+			targetBranchActivePos[target.index], targetRowNumberPos[target.index] = pos, pos+1
+			selectNode.ProjectList = append(selectNode.ProjectList, target.selected, target.rowNumber)
 		}
 	}
 	hasReadOnlyUpdateSource := dmlCtx.hasReadOnlySource || len(dmlCtx.aliases) > updatedTargetCount
@@ -882,7 +883,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	// Guard the entire conversion/legacy expression before materialization.
 	// Reuse the same selector owner for explicit and automatic values, while
 	// avoiding a second guard around already-materialized explicit values.
-	guardAssignments := func(assignments map[string]int32, publishBranchActive bool) error {
+	guardAssignments := func(assignments map[string]int32) error {
 		if !guardTargetAssignmentEvaluation {
 			return nil
 		}
@@ -890,6 +891,8 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			if len(dmlCtx.updateCol2Expr[i]) == 0 {
 				continue
 			}
+			// Automatic values can sit above a materialized explicit image.
+			// Keep the row-id and winner checks on the writer at either level.
 			targetSelected, buildErr := builder.buildTargetSelectedBelowAssignmentProject(
 				selectNode, oldColName2Idx[alias+"."+catalog.Row_ID], targetRowNumberPos[i])
 			if buildErr != nil {
@@ -911,13 +914,10 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 					return buildErr
 				}
 			}
-			if publishBranchActive && targetBranchActivePos[i] >= 0 {
-				selectNode.ProjectList[targetBranchActivePos[i]] = DeepCopyExpr(targetSelected)
-			}
 		}
 		return nil
 	}
-	if err = guardAssignments(newColName2Idx, true); err != nil {
+	if err = guardAssignments(newColName2Idx); err != nil {
 		return 0, err
 	}
 
@@ -1044,7 +1044,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			}
 		}
 		if guard {
-			if guardErr := guardAssignments(automaticAssignments, false); guardErr != nil {
+			if guardErr := guardAssignments(automaticAssignments); guardErr != nil {
 				return guardErr
 			}
 		}
@@ -1054,38 +1054,6 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	if !deferSingleGeneratedAutomatic {
 		if err = appendAutomaticAssignments(true); err != nil {
 			return 0, err
-		}
-	}
-
-	if !isMultiTargetUpdate && hasReadOnlyUpdateSource {
-		for i, alias := range dmlCtx.aliases {
-			if len(dmlCtx.updateCol2Expr[i]) == 0 {
-				continue
-			}
-			rowIDPos, ok := oldColName2Idx[alias+"."+catalog.Row_ID]
-			if !ok {
-				return 0, moerr.NewInternalErrorf(
-					builder.GetContext(),
-					"bind update err, can not find row_id for target %s",
-					alias,
-				)
-			}
-			eligible, buildErr := BindFuncExprImplByPlanExpr(
-				builder.GetContext(),
-				"isnotnull",
-				[]*plan.Expr{GetColExpr(selectNode.ProjectList[rowIDPos].Typ, selectNodeTag, rowIDPos)},
-			)
-			if buildErr != nil {
-				return 0, buildErr
-			}
-			lastNodeID = builder.appendNode(&plan.Node{
-				NodeType:        plan.Node_FILTER,
-				Children:        []int32{lastNodeID},
-				FilterList:      []*plan.Expr{eligible},
-				ProjectList:     getProjectionByLastNodeIfAvailable(builder, lastNodeID),
-				FilterIsBarrier: true,
-			}, bindCtx)
-			break
 		}
 	}
 
@@ -1231,12 +1199,17 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			}
 		}
 	}
-	if !isMultiTargetUpdate && updateHasMultipleSourceTables(stmt) {
-		lastNodeID, selectNode, selectNodeTag, err = builder.appendUpdateFromDedupNode(
-			bindCtx, lastNodeID, selectNode, selectNodeTag, dmlCtx, oldColName2Idx, newColName2Idx)
-		if err != nil {
-			return 0, err
+	if !isMultiTargetUpdate && hasMultipleSources {
+		// Generated expressions must read the selected assignment's value.
+		// Substituting the RHS itself would evaluate volatile calls again.
+		selectNode = &plan.Node{
+			NodeType:    plan.Node_PROJECT,
+			Children:    []int32{lastNodeID},
+			ProjectList: getProjectionByLastNodeWithTag(builder, lastNodeID, selectNodeTag),
+			BindingTags: []int32{builder.genNewBindTag()},
 		}
+		lastNodeID = builder.appendNode(selectNode, bindCtx)
+		selectNodeTag = selectNode.BindingTags[0]
 	}
 	if deferSingleGeneratedAutomatic {
 		if err = appendAutomaticAssignments(false); err != nil {
@@ -5388,35 +5361,284 @@ func buildIrregularUpdateTargetProjection(
 	return localProjList, deletePkPos
 }
 
-// appendTargetRowNumberBelowAssignmentProject places the target-local
-// row_number window below the SELECT projection that evaluates SET expressions.
-// The projection can then use the window result as a lazy IF condition, so an
-// inactive or deduplicated candidate never evaluates its target-local value.
-func (builder *QueryBuilder) appendTargetRowNumberBelowAssignmentProject(
-	bindCtx *BindContext,
-	lastNodeID int32,
-	selectNode *plan.Node,
-	targetRowIDPos int32,
-) (int32, int32, error) {
-	if selectNode.NodeType != plan.Node_PROJECT || len(selectNode.Children) != 1 {
-		return 0, 0, moerr.NewInternalError(
-			builder.GetContext(),
-			"multi-target UPDATE assignment input must be a single-child project",
-		)
-	}
-	targetRowIDExpr := DeepCopyExpr(selectNode.ProjectList[targetRowIDPos])
-	targetActiveExpr, err := BindFuncExprImplByPlanExpr(
-		builder.GetContext(),
-		"isnotnull",
-		[]*plan.Expr{DeepCopyExpr(targetRowIDExpr)},
-	)
+// A single target can discard whole joined rows before SET. Multiple
+// targets keep separate selectors and demand their own expressions lazily.
+type joinedUpdateProjection struct {
+	multiTarget bool
+	targets     []*joinedUpdateTarget
+	assignments map[int]*joinedUpdateTarget
+	current     *joinedUpdateTarget // Non-nil only while lowering this target's SET expression.
+}
+
+type joinedUpdateTarget struct {
+	index               int
+	rowIDPos            int32
+	selected, rowNumber *plan.Expr // Only multiple targets need independent selectors.
+}
+
+// selectUpdateSourceRows discards missing targets and keeps one whole
+// source row per physical target before evaluating any SET expression.
+func (builder *QueryBuilder) selectUpdateSourceRows(
+	bindCtx *BindContext, inputID int32, rowID *plan.Expr,
+) (int32, error) {
+	active, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(rowID)})
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
-	partitionByExprs := []*plan.Expr{
-		DeepCopyExpr(targetActiveExpr),
-		DeepCopyExpr(targetRowIDExpr),
+	inputID = builder.appendNode(&plan.Node{
+		NodeType:        plan.Node_FILTER,
+		Children:        []int32{inputID},
+		FilterList:      []*plan.Expr{active},
+		FilterIsBarrier: true,
+	}, bindCtx)
+	windowID, rowNumberProject, err := builder.appendUpdateRowNumber(
+		bindCtx, inputID, []*plan.Expr{DeepCopyExpr(rowID)}, "__mo_update_from_dedup_row_number")
+	if err != nil {
+		return 0, err
 	}
+	// The row_number = 1 filter also proves a per-partition bound. Only
+	// the single-target path can discard an entire joined row here.
+	builder.partitionTopNWindowNodes[windowID] = struct{}{}
+	first, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=",
+		[]*plan.Expr{rowNumberProject, MakePlan2Int64ConstExprWithType(1)})
+	if err != nil {
+		return 0, err
+	}
+	inputID = builder.appendNode(&plan.Node{
+		NodeType:   plan.Node_FILTER,
+		Children:   []int32{windowID},
+		FilterList: []*plan.Expr{first},
+	}, bindCtx)
+	if builder.quantifiedSubqueries > 0 {
+		inputID = builder.materializeUpdateProbes(bindCtx, inputID)
+	}
+	return inputID, nil
+}
+
+// A MARK join may compare a probe against many build rows. Compute the
+// volatile left operands once per selected source row in a protected
+// projection. Correlations retain the original input bindings and guarded
+// operands must remain lazy, so those use the dependent expression path.
+func (builder *QueryBuilder) materializeUpdateProbes(ctx *BindContext, inputID int32) int32 {
+	var probes []*plan.SubqueryRef
+	preserveBindings := false
+	var collect func(*plan.Expr, bool)
+	collect = func(expr *plan.Expr, guarded bool) {
+		// A dependent comparison already has its own local column slots.
+		if expr.GetDependent() != nil {
+			preserveBindings = true
+			return
+		}
+		if sub := expr.GetSub(); sub != nil {
+			inner := builder.ctxByNode[sub.NodeId]
+			if inner == nil || inner.isCorrelated || sub.Child != nil && hasSubquery(sub.Child) {
+				preserveBindings = true
+				return
+			}
+			if !guarded && volatileUpdateProbe(sub) && sub.Child.GetList() == nil {
+				probes = append(probes, sub)
+			}
+			return
+		}
+		if fn := expr.GetF(); fn != nil {
+			conditional := conditionallyEvaluatesScalarArgument(fn.Func)
+			for i, arg := range fn.Args {
+				collect(arg, guarded || i > 0 && conditional)
+			}
+		}
+		for _, arg := range expr.GetList().GetList() {
+			collect(arg, true)
+		}
+	}
+	for _, expr := range ctx.projects {
+		collect(expr, false)
+		if preserveBindings {
+			return inputID
+		}
+	}
+	if len(probes) == 0 {
+		return inputID
+	}
+
+	tag := builder.genNewBindTag()
+	projections := make([]*plan.Expr, 0, len(probes)+len(ctx.projects))
+	for _, sub := range probes {
+		probe := sub.Child
+		sub.Child = GetColExpr(probe.Typ, tag, int32(len(projections)))
+		projections = append(projections, DeepCopyExpr(probe))
+	}
+	// Carry the inputs of the remaining SET expressions and the old row.
+	positions := make(map[[2]int32]int32)
+	for _, expr := range ctx.projects {
+		_ = plan.VisitExprTree(expr, func(e *plan.Expr) error {
+			col := e.GetCol()
+			if col == nil || col.RelPos == tag {
+				return nil
+			}
+			key := [2]int32{col.RelPos, col.ColPos}
+			pos, ok := positions[key]
+			if !ok {
+				pos = int32(len(projections))
+				positions[key] = pos
+				projections = append(projections, DeepCopyExpr(e))
+			}
+			col.RelPos, col.ColPos = tag, pos
+			return nil
+		})
+	}
+	id := builder.appendNode(&plan.Node{
+		NodeType:    plan.Node_PROJECT,
+		Children:    []int32{inputID},
+		BindingTags: []int32{tag},
+		ProjectList: projections,
+	}, ctx)
+	builder.preserveDMLProject(id)
+	return id
+}
+
+func volatileUpdateProbe(sub *plan.SubqueryRef) bool {
+	switch sub.Typ {
+	case plan.SubqueryRef_IN, plan.SubqueryRef_NOT_IN, plan.SubqueryRef_ANY, plan.SubqueryRef_ALL:
+		return sub.Child != nil && !hasSubquery(sub.Child) && containsVolatileFunction(sub.Child)
+	default:
+		return false
+	}
+}
+
+// A losing row for one target can still update another. Build the target
+// selectors on the original candidates, before lowering any SET subqueries.
+func (builder *QueryBuilder) selectJoinedUpdateRows(ctx *BindContext, inputID int32) (int32, error) {
+	update := ctx.joinedUpdate
+	if !update.multiTarget {
+		return builder.selectUpdateSourceRows(ctx, inputID, ctx.projects[update.targets[0].rowIDPos])
+	}
+	for _, target := range update.targets {
+		rowID := ctx.projects[target.rowIDPos]
+		active, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(rowID)})
+		if err != nil {
+			return 0, err
+		}
+		inputID, target.rowNumber, err = builder.appendUpdateRowNumber(ctx, inputID,
+			[]*plan.Expr{DeepCopyExpr(active), DeepCopyExpr(rowID)}, "__mo_multi_target_update_row_number")
+		if err != nil {
+			return 0, err
+		}
+		target.selected, err = builder.updateTargetSelected(active, target.rowNumber)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return inputID, nil
+}
+
+// A MARK join repeats a volatile probe for every pair. A SINGLE join can
+// raise a cardinality error before the target's IF runs. Defer unsafe
+// lookups, or constrain an effect-free lookup with the target selector.
+func (builder *QueryBuilder) joinedUpdateSubquery(
+	target *joinedUpdateTarget, sub *plan.SubqueryRef, guarded bool,
+) (dependent bool, selector *plan.Expr) {
+	if volatileUpdateProbe(sub) {
+		return true, nil
+	}
+	scalar := sub.Typ == plan.SubqueryRef_SCALAR
+	if builder.tablelessProjection(sub.NodeId, scalar && sub.Child == nil && sub.RowSize == 1) != nil {
+		return false, nil // The inlined expression remains inside the guard.
+	}
+	// An empty probe side does not prevent a join from evaluating its
+	// build-side filters. Check these for EXISTS and single targets too.
+	if !scalar {
+		if sub.Child != nil {
+			// MARK can run before the target guard. Even two plain columns
+			// can require a throwing implicit cast in the bound comparison.
+			inner := builder.ctxByNode[sub.NodeId]
+			cmp, err := builder.quantifiedMarkComparison(sub, inner, DeepCopyExpr(sub.Child))
+			if err != nil || !builder.aggregatePredicateIsTotal(cmp) {
+				return true, nil
+			}
+		}
+		return !builder.canBatchUpdateLookup(sub.NodeId, false), nil
+	}
+	if builder.canBatchUpdateLookup(sub.NodeId, guarded) {
+		return false, target.selected
+	}
+	return true, nil
+}
+
+// SINGLE can test the target selector before counting matches. It cannot
+// tell which CASE arm is demanded, so a conditional lookup also needs a
+// structural proof of at most one row. Never rely on a row estimate.
+func (builder *QueryBuilder) canBatchUpdateLookup(id int32, needSingleton bool) bool {
+	keys := make(map[[2]int32]bool)
+	for {
+		node := builder.qry.Nodes[id]
+		if node.Limit != nil {
+			n, ok := getLiteralUint64(node.Limit)
+			if !ok {
+				return false
+			}
+			needSingleton = needSingleton && n > 1
+		}
+		if node.Offset != nil || node.RankOption != nil || node.SampleFunc != nil ||
+			len(node.SourceStep) != 0 || len(node.LockTargets) != 0 || !builder.aggregateEvaluationIsTotal(node) {
+			return false
+		}
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN:
+			return !needSingleton || builder.rowsUniqueOn(id, keys)
+		case plan.Node_PROJECT, plan.Node_SORT:
+		case plan.Node_JOIN:
+			// A plain join can still feed a guarded SINGLE in bulk. Neither
+			// input's unique key alone proves the join returns one row.
+			switch node.JoinType {
+			case plan.Node_INNER, plan.Node_LEFT, plan.Node_RIGHT, plan.Node_OUTER:
+				return !needSingleton && len(node.Children) == 2 &&
+					builder.canBatchUpdateLookup(node.Children[0], false) &&
+					builder.canBatchUpdateLookup(node.Children[1], false)
+			default:
+				return false
+			}
+		case plan.Node_AGG:
+			if needSingleton && !builder.atMostOneRow(id) {
+				return false
+			}
+			needSingleton = false
+		case plan.Node_FILTER:
+			if needSingleton {
+				for _, pred := range node.FilterList {
+					if col := updateLookupKey(pred); col != nil {
+						keys[[2]int32{col.RelPos, col.ColPos}] = true
+					}
+				}
+			}
+		default:
+			return false
+		}
+		if len(node.Children) != 1 {
+			return false
+		}
+		id = node.Children[0]
+	}
+}
+
+// Only a direct equality in the storage key's SQL domain fixes a key part.
+func updateLookupKey(expr *plan.Expr) *plan.ColRef {
+	fn := expr.GetF()
+	if fn.GetFunc().GetObjName() != "=" || len(fn.Args) != 2 || isJSONNumericComparisonArgs(fn.Args) ||
+		!sqlEqualityJoinUsesOneIdentityDomain(fn.Args[0].Typ, fn.Args[1].Typ) {
+		return nil
+	}
+	for i, arg := range fn.Args {
+		value := stripConstLiteralCasts(fn.Args[1-i])
+		if col := arg.GetCol(); col != nil && (value.GetLit() != nil || value.GetP() != nil || value.GetCorr().GetDepth() == 1) {
+			return col
+		}
+	}
+	return nil
+}
+
+func (builder *QueryBuilder) appendUpdateRowNumber(
+	bindCtx *BindContext, inputID int32, partitionByExprs []*plan.Expr, selectorName string,
+) (int32, *plan.Expr, error) {
 	partitionBy := make([]*plan.OrderBySpec, 0, len(partitionByExprs))
 	for _, expr := range partitionByExprs {
 		partitionBy = append(partitionBy, &plan.OrderBySpec{
@@ -5427,14 +5649,14 @@ func (builder *QueryBuilder) appendTargetRowNumberBelowAssignmentProject(
 	windowTag := builder.genNewBindTag()
 	partitionID := builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PARTITION,
-		Children:    []int32{selectNode.Children[0]},
+		Children:    []int32{inputID},
 		OrderBy:     partitionBy,
 		BindingTags: []int32{windowTag},
 	}, bindCtx)
 
 	rowNumberFunc, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "row_number", nil)
 	if err != nil {
-		return 0, 0, err
+		return 0, nil, err
 	}
 	rowNumberExpr := &plan.Expr{
 		Typ: rowNumberFunc.Typ,
@@ -5463,19 +5685,12 @@ func (builder *QueryBuilder) appendTargetRowNumberBelowAssignmentProject(
 		BindingTags: []int32{windowTag},
 		SpillMem:    builder.sortSpillMem,
 	}, bindCtx)
-	selectNode.Children[0] = windowID
-
-	rowNumberPos := int32(len(selectNode.ProjectList))
 	rowNumberProject, err := makePlan2CastExpr(
 		builder.GetContext(),
-		plan.NewColExpr(rowNumberFunc.Typ, windowTag, 0, "__mo_multi_target_update_row_number"),
+		plan.NewColExpr(rowNumberFunc.Typ, windowTag, 0, selectorName),
 		plan.Type{Id: int32(types.T_int64)},
 	)
-	if err != nil {
-		return 0, 0, err
-	}
-	selectNode.ProjectList = append(selectNode.ProjectList, rowNumberProject)
-	return lastNodeID, rowNumberPos, nil
+	return windowID, rowNumberProject, err
 }
 
 func (builder *QueryBuilder) buildTargetSelectedBelowAssignmentProject(
@@ -5491,11 +5706,15 @@ func (builder *QueryBuilder) buildTargetSelectedBelowAssignmentProject(
 	if err != nil || targetRowNumberPos < 0 {
 		return targetActive, err
 	}
+	return builder.updateTargetSelected(targetActive, selectNode.ProjectList[targetRowNumberPos])
+}
+
+func (builder *QueryBuilder) updateTargetSelected(targetActive, rowNumber *plan.Expr) (*plan.Expr, error) {
 	selected, err := BindFuncExprImplByPlanExpr(
 		builder.GetContext(),
 		"=",
 		[]*plan.Expr{
-			DeepCopyExpr(selectNode.ProjectList[targetRowNumberPos]),
+			DeepCopyExpr(rowNumber),
 			MakePlan2Int64ConstExprWithType(1),
 		},
 	)
@@ -5900,10 +6119,8 @@ func primaryKeyUpdated[V any](tableDef *plan.TableDef, updateCols map[string]V) 
 }
 
 // appendTargetRowNumberNode appends an independent row_number() window for one
-// updated target. Unlike appendRowNumberDedupNode, it deliberately keeps every
-// input row: each MULTI_UPDATE context later consumes only its own row_number=1
-// rows. This is required for multi-target UPDATE because one shared global
-// filter cannot independently choose representatives for two different Rowids.
+// updated target. It keeps every input row so each MULTI_UPDATE context
+// can independently select its own row_number=1 rows.
 func (builder *QueryBuilder) appendTargetRowNumberNode(
 	bindCtx *BindContext,
 	lastNodeID int32,
@@ -6024,46 +6241,6 @@ func (builder *QueryBuilder) buildTargetSelectedExpr(
 		"and",
 		[]*plan.Expr{selected, activeExpr},
 	)
-}
-
-func (builder *QueryBuilder) appendUpdateFromDedupNode(
-	bindCtx *BindContext,
-	lastNodeID int32,
-	selectNode *plan.Node,
-	selectNodeTag int32,
-	dmlCtx *DMLContext,
-	oldColName2Idx map[string]int32,
-	newColName2Idx map[string]int32,
-) (int32, *plan.Node, int32, error) {
-	// Dedup duplicate source matches by partitioning on the target row's
-	// physical identity (row_id), not on the whole old target row. Partitioning
-	// on every old column is unsafe: two distinct rows whose columns happen to be
-	// equal would be wrongly merged into one. row_id is stable, unique, and
-	// always comparable. For multi-target UPDATE ... FROM
-	// the key is the combination of every updated target table's row_id.
-	partitionColPositions := make([]int32, 0)
-	for i, alias := range dmlCtx.aliases {
-		if len(dmlCtx.updateCol2Expr[i]) == 0 {
-			continue
-		}
-
-		if pos, ok := oldColName2Idx[alias+"."+catalog.Row_ID]; ok {
-			partitionColPositions = append(partitionColPositions, pos)
-		}
-	}
-
-	return builder.appendRowNumberDedupNode(bindCtx, lastNodeID, selectNode, selectNodeTag, partitionColPositions)
-}
-
-func (builder *QueryBuilder) appendRowNumberDedupNode(
-	bindCtx *BindContext,
-	lastNodeID int32,
-	selectNode *plan.Node,
-	selectNodeTag int32,
-	partitionColPositions []int32,
-) (int32, *plan.Node, int32, error) {
-	return builder.appendRowNumberDedupNodeWithPriority(
-		bindCtx, lastNodeID, selectNode, selectNodeTag, partitionColPositions, -1)
 }
 
 func (builder *QueryBuilder) appendRowNumberDedupNodeWithPriority(

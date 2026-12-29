@@ -15959,7 +15959,19 @@ func (builder *QueryBuilder) appendProjectionNode(
 	nodeID int32,
 	notCacheable bool,
 ) (newNodeID int32, err error) {
+	update := ctx.joinedUpdate
+	if update != nil {
+		// FROM and WHERE define candidates. A SET subquery can itself add joins.
+		nodeID, err = builder.selectJoinedUpdateRows(ctx, nodeID)
+		if err != nil {
+			return
+		}
+		defer func() { update.current = nil }()
+	}
 	for i, proj := range ctx.projects {
+		if update != nil {
+			update.current = update.assignments[i]
+		}
 		// Restrict Iceberg MERGE clause demand to this projection slot.
 		savedActive := ctx.icebergMergeClauseActive
 		ctx.icebergMergeClauseActive = ctx.icebergMergeClauseSlots != nil && ctx.icebergMergeClauseSlots[i]

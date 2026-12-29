@@ -616,6 +616,10 @@ func TestValidateAlterDataBranchLineageTxn(t *testing.T) {
 	}
 }
 
+func lineageProbeSQL(id uint64) string {
+	return fmt.Sprintf("select table_id, p_table_id, clone_ts, creator, level, table_deleted from mo_catalog.mo_branch_metadata where table_id = %d or p_table_id = %d limit 2", id, id)
+}
+
 func TestPrepareAlterDataBranchLineageRejectsLiveBranchTxnWithStatement(t *testing.T) {
 	const (
 		oldTableID    = uint64(42)
@@ -630,20 +634,19 @@ func TestPrepareAlterDataBranchLineageRejectsLiveBranchTxnWithStatement(t *testi
 	txnOp.EXPECT().Txn().Return(txn.TxnMeta{})
 	c.proc.Base.TxnOperator = txnOp
 
-	participationSQL := alterDataBranchParticipationSQL(oldTableID)
-	metadataSQL := "select table_id, p_table_id, clone_ts, creator, level, table_deleted from mo_catalog.mo_branch_metadata"
-	spyExec.results[participationSQL] = newAlterCopyFixedResult(
-		t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-	)
-	spyExec.results[metadataSQL] = newAlterLineageMetadataResult(
-		t, c.proc.Mp(), []uint64{oldTableID}, []uint64{parentTableID}, []int64{100},
-		[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
-	)
+	probeSQL := lineageProbeSQL(oldTableID)
+	parentSQL := lineageProbeSQL(parentTableID)
+	for _, sql := range []string{probeSQL, parentSQL} {
+		spyExec.results[sql] = newAlterLineageMetadataResult(
+			t, c.proc.Mp(), []uint64{oldTableID}, []uint64{parentTableID}, []int64{100},
+			[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
+		)
+	}
 
 	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "TRUNCATE")
 	require.ErrorContains(t, err, "TRUNCATE on a data-branch lineage is not supported inside an explicit transaction")
 	require.False(t, lineagePlan.enabled)
-	require.Equal(t, []string{participationSQL, metadataSQL}, spyExec.executedSQLs)
+	require.Equal(t, []string{probeSQL, parentSQL}, spyExec.executedSQLs)
 }
 
 func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) {
@@ -665,20 +668,19 @@ func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) 
 		true,
 	))
 
-	participationSQL := alterDataBranchParticipationSQL(oldTableID)
-	metadataSQL := "select table_id, p_table_id, clone_ts, creator, level, table_deleted from mo_catalog.mo_branch_metadata"
-	spyExec.results[participationSQL] = newAlterCopyFixedResult(
-		t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-	)
-	spyExec.results[metadataSQL] = newAlterLineageMetadataResult(
-		t, c.proc.Mp(), []uint64{oldTableID}, []uint64{parentTableID}, []int64{100},
-		[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
-	)
+	probeSQL := lineageProbeSQL(oldTableID)
+	parentSQL := lineageProbeSQL(parentTableID)
+	for _, sql := range []string{probeSQL, parentSQL} {
+		spyExec.results[sql] = newAlterLineageMetadataResult(
+			t, c.proc.Mp(), []uint64{oldTableID}, []uint64{parentTableID}, []int64{100},
+			[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
+		)
+	}
 
 	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "TRUNCATE")
 	require.ErrorContains(t, err, "TRUNCATE on a data-branch lineage is not supported inside an explicit transaction")
 	require.False(t, lineagePlan.enabled)
-	require.Equal(t, []string{participationSQL, metadataSQL}, spyExec.executedSQLs)
+	require.Equal(t, []string{probeSQL, parentSQL}, spyExec.executedSQLs)
 }
 
 func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
@@ -686,7 +688,7 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 		oldTableID = uint64(42)
 		table      = "dept"
 	)
-	participationSQL := alterDataBranchParticipationSQL(oldTableID)
+	probeSQL := lineageProbeSQL(oldTableID)
 	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL("", 1, oldTableID, 0, true)
 	pitrSQL := alterDataBranchHistoricalPitrSourceProbeSQL("", 1, oldTableID, 0, true)
 
@@ -698,12 +700,12 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 		{
 			name:     "snapshot",
 			history:  snapshotSQL,
-			wantSQLs: []string{participationSQL, snapshotSQL},
+			wantSQLs: []string{probeSQL, snapshotSQL},
 		},
 		{
 			name:     "pitr",
 			history:  pitrSQL,
-			wantSQLs: []string{participationSQL, snapshotSQL, pitrSQL},
+			wantSQLs: []string{probeSQL, snapshotSQL, pitrSQL},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -744,21 +746,16 @@ func TestInspectAlterDataBranchLineageSeesBranchCreatedAfterPreflight(t *testing
 	txnOperator.EXPECT().TxnOptions().Return(txn.TxnOptions{Autocommit: true}).AnyTimes()
 	txnOperator.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
 	c.proc.Base.TxnOperator = txnOperator
-	participationSQL := alterDataBranchParticipationSQL(oldTableID)
-	metadataSQL := "select table_id, p_table_id, clone_ts, creator, level, table_deleted from mo_catalog.mo_branch_metadata"
-	emptyParticipation := newAlterCopyFixedResult(
-		t, c.proc.Mp(), types.T_int32.ToType(), []int32{},
-	)
-	liveParticipation := newAlterCopyFixedResult(
-		t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-	)
-	spyExec.resultSequences[participationSQL] = []executor.Result{
-		emptyParticipation, liveParticipation,
+	probeSQL := lineageProbeSQL(oldTableID)
+	parentSQL := lineageProbeSQL(parentTableID)
+	live := func() executor.Result {
+		return newAlterLineageMetadataResult(
+			t, c.proc.Mp(), []uint64{oldTableID}, []uint64{parentTableID}, []int64{100},
+			[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
+		)
 	}
-	spyExec.results[metadataSQL] = newAlterLineageMetadataResult(
-		t, c.proc.Mp(), []uint64{oldTableID}, []uint64{parentTableID}, []int64{100},
-		[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
-	)
+	spyExec.resultSequences[probeSQL] = []executor.Result{{}, live()}
+	spyExec.results[parentSQL] = live()
 
 	preflight, err := c.inspectAlterDataBranchLineage(
 		oldTableID, 0, 1, "ALTER", false,
@@ -774,11 +771,11 @@ func TestInspectAlterDataBranchLineageSeesBranchCreatedAfterPreflight(t *testing
 	require.True(t, afterGate.participates)
 	require.True(t, afterGate.plan.enabled)
 	require.Equal(t, []string{
-		participationSQL,
+		probeSQL,
 		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 1, oldTableID, 0, false),
 		alterDataBranchHistoricalPitrSourceProbeSQL("", 1, oldTableID, 0, false),
-		participationSQL,
-		metadataSQL,
+		probeSQL,
+		parentSQL,
 	}, spyExec.executedSQLs)
 }
 
@@ -802,22 +799,21 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalOnlyGenerationInExplicitTx
 	txnOp.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: cloneTS + 1}).AnyTimes()
 	c.proc.Base.TxnOperator = txnOp
 
-	participationSQL := alterDataBranchParticipationSQL(oldTableID)
+	probeSQL := lineageProbeSQL(oldTableID)
 	metadataSQL := "select table_id, p_table_id, clone_ts, creator, level, table_deleted from mo_catalog.mo_branch_metadata"
 	lockedMetadataSQL := metadataSQL + " for update"
 	edgeSQL := alterDataBranchLineageEdgeSQL()
 	snapshotSourceSQL := alterDataBranchSnapshotSourceSQL()
 	pitrSourceSQL := alterDataBranchPitrSourceSQL()
-	spyExec.results[participationSQL] = newAlterCopyFixedResult(
-		t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-	)
+	parentSQL := lineageProbeSQL(parentTableID)
 	newMetadataResult := func() executor.Result {
 		return newAlterLineageMetadataResult(
 			t, c.proc.Mp(), []uint64{oldTableID}, []uint64{parentTableID}, []int64{cloneTS},
 			[]uint64{uint64(catalog.System_Account)}, []string{databranchutils.AlterLineageLevel}, []bool{false},
 		)
 	}
-	spyExec.resultSequences[metadataSQL] = []executor.Result{newMetadataResult(), newMetadataResult()}
+	spyExec.resultSequences[probeSQL] = []executor.Result{newMetadataResult(), newMetadataResult()}
+	spyExec.resultSequences[parentSQL] = []executor.Result{newMetadataResult(), newMetadataResult()}
 	spyExec.results[lockedMetadataSQL] = newMetadataResult()
 	spyExec.results[edgeSQL] = newAlterLineageEdgeResult(
 		t, c.proc.Mp(), []string{databranchutils.BranchSnapshotName(oldTableID)}, []int64{cloneTS},
@@ -836,13 +832,14 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalOnlyGenerationInExplicitTx
 	require.True(t, lineagePlan.enabled)
 	require.False(t, lineagePlan.preserveHistoricalSource)
 	require.Equal(t, []string{
-		participationSQL,
-		metadataSQL,
+		probeSQL,
+		parentSQL,
 		lockedMetadataSQL,
 		edgeSQL,
 		snapshotSourceSQL,
 		pitrSourceSQL,
-		metadataSQL,
+		probeSQL,
+		parentSQL,
 	}, spyExec.executedSQLs)
 }
 
@@ -2498,6 +2495,40 @@ func TestCheckAlterCopyForeignKeyUsesLiveChildMetadataWithoutGeneratedColumns(t 
 	require.ErrorContains(t, err, "db.child")
 }
 
+func TestAlterCopyResultPublication(t *testing.T) {
+	for _, rows := range []uint64{0, 1, 17, 8192, 1 << 32} {
+		for _, mode := range []string{"complete", "incomplete", "failure", "canceled"} {
+			t.Run(fmt.Sprintf("%s/%d", mode, rows), func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				c := NewCompile("test", "test", "alter table t", "", "", nil, proc, nil, false, nil, time.Now())
+				defer c.Release()
+				cleanup := newAlterAutoIncrementResetCleanup(c)
+				cleanup.copyRows = rows
+				cleanup.copyCompleted = mode != "incomplete"
+				var err error
+				if mode == "failure" {
+					err = errors.New("alter failed after copying rows")
+				}
+				if mode == "canceled" {
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					proc.Ctx = ctx
+				}
+				cleanup.finish(&err)
+				if mode == "complete" {
+					require.NoError(t, err)
+					require.Equal(t, rows, c.getAffectedRows())
+				} else {
+					require.Zero(t, c.getAffectedRows())
+				}
+				if mode == "canceled" {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			})
+		}
+	}
+}
+
 func TestAlterCopyAutoIncrementCleanupDiscardsTrackedReset(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	proc := testutil.NewProcess(t)
@@ -2702,6 +2733,7 @@ type alterCopyInsertSpyExecutor struct {
 	createErr       error
 	insertSQL       string
 	insertErr       error
+	insertResult    executor.Result
 	insertCtx       context.Context
 	insertOption    executor.StatementOption
 	results         map[string]executor.Result
@@ -3393,7 +3425,7 @@ func (e *alterCopyInsertSpyExecutor) Exec(
 	if sql == e.insertSQL {
 		e.insertCtx = ctx
 		e.insertOption = opts.StatementOption()
-		return executor.Result{}, e.insertErr
+		return e.insertResult, e.insertErr
 	}
 	if e.errs != nil {
 		if err, ok := e.errs[sql]; ok {
@@ -3996,7 +4028,8 @@ func TestAlterCopyFailsAfterPhysicalWorkWithoutReleasingGate(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 			exec := &alterCopyInsertSpyExecutor{
-				insertSQL: "insert into dept_copy select * from dept",
+				insertSQL:    "insert into dept_copy select * from dept",
+				insertResult: executor.Result{AffectedRows: 17},
 				errs: map[string]error{
 					databranchutils.LineageOwnerLifecyclePessimisticLockSQL(): tc.gateErr,
 				},
@@ -4012,6 +4045,7 @@ func TestAlterCopyFailsAfterPhysicalWorkWithoutReleasingGate(t *testing.T) {
 
 			err := scope.AlterTableCopy(c)
 			require.ErrorContains(t, err, tc.wantErr.Error())
+			require.Zero(t, c.getAffectedRows(), "failed publication must not publish the copy count")
 			insertIndex := slices.Index(exec.executedSQLs, exec.insertSQL)
 			gateIndex := slices.Index(
 				exec.executedSQLs, databranchutils.LineageOwnerLifecyclePessimisticLockSQL(),
@@ -4763,10 +4797,11 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			eng.EXPECT().Database(gomock.Any(), "test", gomock.Any()).Return(mockDb, nil).AnyTimes()
 
 			spyExec := &alterCopyInsertSpyExecutor{
-				createSQL: alterTable.CreateTmpTableSql,
-				createErr: tc.createErr,
-				insertSQL: alterTable.InsertTmpDataSql,
-				insertErr: insertErr,
+				createSQL:    alterTable.CreateTmpTableSql,
+				createErr:    tc.createErr,
+				insertSQL:    alterTable.InsertTmpDataSql,
+				insertErr:    insertErr,
+				insertResult: executor.Result{AffectedRows: 17},
 			}
 			rt := moruntime.DefaultRuntime()
 			priorExecutor, hadExecutor := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
@@ -4794,6 +4829,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			origCtx := proc.Ctx
 
 			err := s.AlterTableCopy(c)
+			require.Zero(t, c.getAffectedRows(), "failed copy must not publish executor count")
 			if tc.stale {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
 				require.NotContains(t, spyExec.executedSQLs, alterTable.CreateTmpTableSql)
@@ -5095,7 +5131,7 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 	require.True(t, spyExec.insertOption.AlterCopyDedupOpt().SkipPkDedup)
 	require.Equal(t, alterTable.Options.TargetTableName, spyExec.insertOption.AlterCopyDedupOpt().TargetTableName)
 	assert.Equal(t, []string{
-		alterDataBranchParticipationSQL(1),
+		lineageProbeSQL(1),
 		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false),
 		alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, false),
 		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false),

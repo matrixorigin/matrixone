@@ -778,6 +778,18 @@ func (tbl *txnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, er
 	return tableVal, tableTypes, nil
 }
 
+type metadataScanNullCounts struct{}
+
+// WithMetadataScanNullCounts requests column summaries for wildcard scans.
+// Inventory-only queries can use object statistics without loading metadata.
+func WithMetadataScanNullCounts(ctx context.Context, need bool) context.Context {
+	return context.WithValue(ctx, metadataScanNullCounts{}, need)
+}
+
+func needsMetadataScanNullCounts(ctx context.Context, name string, visitTombstone bool) bool {
+	return name == AllColumns && !visitTombstone && ctx.Value(metadataScanNullCounts{}) == true
+}
+
 func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, visitTombstone bool) ([]*plan.MetadataScanInfo, error) {
 	state, err := tbl.getPartitionState(ctx)
 	if err != nil {
@@ -817,6 +829,7 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 	if err != nil {
 		return nil, err
 	}
+	readNullCounts := needsMetadataScanNullCounts(ctx, name, visitTombstone)
 	infoList := make([]*plan.MetadataScanInfo, 0, state.ApproxDataObjectsNum())
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
 		createTs, err := obj.CreateTime.Marshal()
@@ -831,8 +844,21 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		location := obj.Location()
 		objName := location.Name().String()
 		if name == AllColumns && readSpec == nil && obj.StatsValid() {
-			// no need to load object meta
+			// Wildcard sizes and rows describe the whole object. Only NULL
+			// counts need the per-column summary, loaded once per object.
+			var meta objectio.ObjectDataMeta
+			if readNullCounts {
+				objMeta, err := objectio.FastLoadObjectMeta(objCtx, &location, false, fs)
+				if err != nil {
+					return err
+				}
+				meta = objMeta.MustDataMeta()
+			}
 			for _, col := range needCols {
+				var nullCnt int64
+				if meta != nil {
+					nullCnt = int64(meta.MustGetColumn(uint16(col.Seqnum)).NullCnt())
+				}
 				infoList = append(infoList, &plan.MetadataScanInfo{
 					ColName:      col.Name,
 					IsHidden:     col.Hidden,
@@ -841,6 +867,7 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 					CreateTs:     createTs,
 					DeleteTs:     deleteTs,
 					RowCnt:       int64(obj.Rows()),
+					NullCnt:      nullCnt,
 					ZoneMap:      objectio.EmptyZm[:],
 					CompressSize: int64(obj.ObjectStats.Size()),
 					OriginSize:   int64(obj.ObjectStats.OriginSize()),

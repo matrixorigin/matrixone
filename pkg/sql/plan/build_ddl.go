@@ -4963,8 +4963,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
 			source := crc32CopyColumn(replay, pg.colName)
 			boundGenCol, err = buildGeneratedExpr(bindCtx, pg.def, pg.colType, allColDefs, ctx.GetProcess(), source)
-			if err == nil {
-				err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), boundGenCol)
+			if err == nil && source != nil {
+				err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), boundGenCol, replay.target.Cols, allColDefs)
 			}
 		}
 		if err != nil {

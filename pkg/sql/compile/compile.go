@@ -10091,6 +10091,7 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 		WithDistinct(node.RecursiveUnionDistinct).
 		WithDedupKeys(node.RecursiveDedupKey).
 		WithWorkers(c.capFanoutByMaxDop(int(c.effectiveNCPU())))
+	mergecteArg.FirstVisitKeys, mergecteArg.FirstVisitBound = plan2.FindRecursiveFirstVisit(c.anal.qry, node)
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false
