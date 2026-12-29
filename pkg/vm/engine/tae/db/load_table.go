@@ -15,8 +15,11 @@
 package db
 
 import (
+	"bytes"
 	"context"
+	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -27,8 +30,25 @@ import (
 // LoadTable builds the entry of a table that did not change after the last
 // finished checkpoint. It does not add the entry to the catalog.
 func (db *DB) LoadTable(ctx context.Context, database *catalog.DBEntry, account uint32, name string, id uint64) (*catalog.TableEntry, error) {
-	// Take the checkpoints first: a later change of the table needs its entry.
-	checkpoints := db.BGCheckpointRunner.FinishedCheckpoints()
+	for {
+		// Take the checkpoints first: a later change of the table needs its entry.
+		checkpoints := db.BGCheckpointRunner.FinishedCheckpoints()
+		table, err := db.loadTable(ctx, checkpoints, database, account, name, id)
+		// GC can delete the files of checkpoints that a newer one replaced.
+		if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) &&
+			!slices.EqualFunc(checkpoints, db.BGCheckpointRunner.FinishedCheckpoints(), func(a, b logtail.CheckpointLocation) bool {
+				return bytes.Equal(a.Location, b.Location)
+			}) {
+			continue
+		}
+		return table, err
+	}
+}
+
+func (db *DB) loadTable(
+	ctx context.Context, checkpoints []logtail.CheckpointLocation,
+	database *catalog.DBEntry, account uint32, name string, id uint64,
+) (*catalog.TableEntry, error) {
 	txn, err := db.StartTxn(nil)
 	if err != nil {
 		return nil, err
@@ -41,4 +61,17 @@ func (db *DB) LoadTable(ctx context.Context, database *catalog.DBEntry, account 
 		},
 	}
 	return loader.Load(ctx, txn, database, account, name, id)
+}
+
+// TableVersion returns the schema version of a table in a snapshot.
+func (db *DB) TableVersion(
+	ctx context.Context, database *catalog.DBEntry, account uint32, name string, id uint64, snapshot types.TS,
+) (uint32, error) {
+	txn, err := db.StartTxnWithStartTSAndSnapshotTS(nil, snapshot)
+	if err != nil {
+		return 0, err
+	}
+	defer txn.Rollback(ctx)
+	loader := catalog.TableLoader{Scan: tables.ScanSysTableByPrefix}
+	return loader.Version(ctx, txn, database, account, name, id)
 }

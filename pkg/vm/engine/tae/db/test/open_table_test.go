@@ -1,0 +1,186 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package test
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
+)
+
+// newCleanTables makes tables with 25 rows each, which can be unloaded.
+func newCleanTables(t *testing.T, tae *testutil.TestEngine, count int) (db *catalog.DBEntry, tables []*catalog.TableEntry) {
+	schemas := make([]*catalog.Schema, count)
+	for i := range schemas {
+		schema := catalog.MockSchemaAll(3, 1)
+		schema.Name = fmt.Sprintf("t%d", i)
+		schema.Extra.BlockMaxRows = 10
+		schema.Extra.ObjectMaxBlocks = 2
+		schemas[i] = schema
+		tae.BindSchema(schema)
+		bat := testutils.MockSchemaBatch(schema, 25)
+		tae.CreateRelAndAppend2(bat, i == 0)
+		bat.Close()
+	}
+	tae.ForceCheckpoint()
+	tae.ForceCheckpoint()
+	for _, schema := range schemas {
+		tae.BindSchema(schema)
+		txn, rel := tae.GetRelation()
+		tables = append(tables, rel.GetMeta().(*catalog.TableEntry))
+		require.NoError(t, txn.Rollback(context.Background()))
+	}
+	return tables[0].GetDB(), tables
+}
+
+func TestOpenTable(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, tables := newCleanTables(t, tae, 3)
+	open := func(table *catalog.TableEntry, name string, snapshot types.TS) (*catalog.TableEntry, error) {
+		return tae.Catalog.OpenTable(ctx, db, db.GetTenantID(), name, table.ID, snapshot)
+	}
+
+	// An open table is returned as it is, and is not unloaded while pinned.
+	got, err := open(tables[0], "", types.TS{})
+	require.NoError(t, err)
+	require.Same(t, tables[0], got)
+	require.False(t, db.UnloadTable(got))
+	got.Unpin()
+	require.Panics(t, got.Unpin)
+
+	// Transactions pin their tables until they end, also if they only read.
+	for _, commit := range []bool{true, false} {
+		tae.BindSchema(tables[1].GetLastestSchema(false))
+		txn, _ := tae.GetRelation()
+		require.False(t, db.UnloadTable(tables[1]))
+		if commit {
+			require.NoError(t, txn.Commit(ctx))
+		} else {
+			require.NoError(t, txn.Rollback(ctx))
+		}
+	}
+
+	// A table is loaded once for concurrent callers. Its name can be missing or
+	// wrong.
+	for _, name := range []string{"t1", "", "t0"} {
+		table, err := db.PinTable(tables[1].ID)
+		require.NoError(t, err)
+		table.Unpin()
+		_, wantObjects := describeTable(t, table)
+		require.True(t, db.UnloadTable(table))
+		require.False(t, db.UnloadTable(table))
+		_, err = db.PinTable(table.ID)
+		require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB))
+
+		opened := make([]*catalog.TableEntry, 20)
+		var wg sync.WaitGroup
+		for i := range opened {
+			wg.Go(func() {
+				var err error
+				opened[i], err = open(tables[1], name, types.TS{})
+				require.NoError(t, err)
+			})
+		}
+		wg.Wait()
+		for _, entry := range opened {
+			require.NotSame(t, table, entry)
+			require.Same(t, opened[0], entry)
+			require.False(t, db.UnloadTable(entry))
+			entry.Unpin()
+		}
+		_, objects := describeTable(t, opened[0])
+		require.Equal(t, wantObjects, objects)
+	}
+
+	// The loaded table can be read and written.
+	require.True(t, db.UnloadTable(tables[2]))
+	loaded, err := open(tables[2], "t2", types.TS{})
+	require.NoError(t, err)
+	loaded.Unpin()
+	tae.BindSchema(loaded.GetLastestSchema(false))
+	tae.CheckRowsByScan(25, true)
+	require.NoError(t, tae.DeleteAll(true))
+	tae.CheckRowsByScan(0, true)
+
+	// Tables that do not exist, and canceled callers.
+	_, err = tae.Catalog.OpenTable(ctx, db, 0, "t0", 1<<40, types.TS{})
+	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB))
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = tae.Catalog.OpenTable(canceled, db, 0, "t0", 1<<40, types.TS{})
+	require.Error(t, err)
+
+	system, err := tae.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	require.NoError(t, err)
+	columns, err := system.GetTableEntryByID(pkgcatalog.MO_COLUMNS_ID)
+	require.NoError(t, err)
+	require.False(t, system.UnloadTable(columns))
+}
+
+// A transaction that is older than the load must not use a newer schema.
+func TestOpenTableWithOldSnapshot(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, tables := newCleanTables(t, tae, 2)
+	before := tae.TxnMgr.Now()
+
+	tae.BindSchema(tables[0].GetLastestSchema(false))
+	txn, rel := tae.GetRelation()
+	old := rel.Schema(false).(*catalog.Schema)
+	require.NoError(t, rel.AlterTable(ctx, api.NewUpdateCommentReq(0, 0, "changed")))
+	database, err := txn.GetDatabase(testutil.DefaultTestDB)
+	require.NoError(t, err)
+	require.NoError(t, testutil.ReplaceRelationCatalogRows(ctx, txn, database, rel, old))
+	require.NoError(t, txn.Commit(ctx))
+	after := tae.TxnMgr.Now()
+	tae.ForceCheckpoint()
+	tae.ForceCheckpoint()
+
+	for i, table := range tables {
+		require.True(t, db.UnloadTable(table))
+		for _, snapshot := range []types.TS{after, before, after, before, tae.TxnMgr.Now()} {
+			opened, err := tae.Catalog.OpenTable(ctx, db, db.GetTenantID(), fmt.Sprintf("t%d", i), table.ID, snapshot)
+			if i == 0 && snapshot == before {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+				continue
+			}
+			require.NoError(t, err)
+			opened.Unpin()
+		}
+	}
+	// The failed attempts did not leave a pin.
+	opened, err := db.PinTable(tables[0].ID)
+	require.NoError(t, err)
+	opened.Unpin()
+	require.True(t, db.UnloadTable(opened))
+	// The table did not exist.
+	_, err = tae.Catalog.OpenTable(ctx, db, db.GetTenantID(), "t0", tables[0].ID, types.BuildTS(1, 0))
+	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "%v", err)
+}

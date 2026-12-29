@@ -153,6 +153,9 @@ type txnStore struct {
 
 	isOffline bool
 
+	// pinned has the tables that stay in the catalog until ReleaseTables.
+	pinned []*catalog.TableEntry
+
 	wait struct {
 		tailCollect sync.WaitGroup
 		cmdMarshal  sync.WaitGroup
@@ -260,6 +263,34 @@ func (store *txnStore) LogTxnEntry(dbId uint64, tableId uint64, entry txnif.TxnE
 		return
 	}
 	return db.LogTxnEntry(tableId, entry, readedObject, readedTombstone)
+}
+
+// pinTable returns the entry of an open table, which stays in the catalog until
+// the end of the transaction. An offline transaction has no end, but then the
+// TN only replays, and unloads nothing.
+func (store *txnStore) pinTable(db *catalog.DBEntry, id uint64) (*catalog.TableEntry, error) {
+	if store.isOffline {
+		return db.GetTableEntryByID(id)
+	}
+	table, err := db.PinTable(id)
+	if err != nil {
+		return nil, err
+	}
+	store.mu.Lock()
+	store.pinned = append(store.pinned, table)
+	store.mu.Unlock()
+	return table, nil
+}
+
+// ReleaseTables ends the pins of the transaction.
+func (store *txnStore) ReleaseTables() {
+	store.mu.Lock()
+	pinned := store.pinned
+	store.pinned = nil
+	store.mu.Unlock()
+	for _, table := range pinned {
+		table.Unpin()
+	}
 }
 
 func (store *txnStore) Close() error {
