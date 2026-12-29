@@ -222,6 +222,8 @@ type Scope struct {
 	// branch receiver is exhausted, so an outer LIMIT can leave later branches
 	// completely unstarted.
 	LazyPreScopes bool
+	// hiveCatalogWaves identifies lazy branches containing Hive file tasks.
+	hiveCatalogWaves bool
 	// lazyRemote* pins one activated lazy branch to its own remote allocation
 	// generation. Deferred branches must not register or inflate this topology.
 	lazyRemoteFragmentCounts map[string]uint32
