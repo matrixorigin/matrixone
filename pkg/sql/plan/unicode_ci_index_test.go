@@ -143,16 +143,23 @@ func TestAlterFinalUniqueDomain(t *testing.T) {
 	}
 	const modify = "modify k varchar(16) collate utf8mb4_unicode_ci"
 	const add = "add unique key uk(k desc)"
+	const rename = "rename column k to v"
+	const addRenamed = "add unique key uk(v desc)"
 	for _, tc := range []struct {
-		name, clauses string
-		algorithm     pb.AlterTable_AlgorithmType
+		name, clauses, key string
+		algorithm          pb.AlterTable_AlgorithmType
 	}{
-		{"add first", add + ", " + modify, pb.AlterTable_INPLACE},
-		{"modify first", modify + ", " + add, pb.AlterTable_INPLACE},
-		{"explicit copy", add + ", " + modify + ", algorithm=copy", pb.AlterTable_COPY},
+		{"add first", add + ", " + modify, "k", pb.AlterTable_INPLACE},
+		{"modify first", modify + ", " + add, "k", pb.AlterTable_INPLACE},
+		{"explicit copy", add + ", " + modify + ", algorithm=copy", "k", pb.AlterTable_COPY},
+		{"renamed", modify + ", " + rename + ", " + addRenamed, "v", pb.AlterTable_COPY},
+		{"renamed explicit copy", modify + ", " + rename + ", " + addRenamed + ", algorithm=copy", "v", pb.AlterTable_COPY},
+		{"index before rename", addRenamed + ", " + modify + ", " + rename, "v", pb.AlterTable_COPY},
+		{"modify new name", rename + ", modify v varchar(16) collate utf8mb4_unicode_ci, " + addRenamed, "v", pb.AlterTable_COPY},
+		{"unrelated rename", modify + ", rename column other_col to v, " + add + ", algorithm=inplace", "k", pb.AlterTable_INPLACE},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const ddl = "create table combined(id int primary key,k varchar(8) collate utf8mb4_general_ci)"
+			const ddl = "create table combined(id int primary key,k varchar(8) collate utf8mb4_general_ci, other_col int)"
 			mock := NewMockOptimizer(true)
 			src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91503)
 			src.TableDef.Createsql = ddl
@@ -161,11 +168,27 @@ func TestAlterFinalUniqueDomain(t *testing.T) {
 			alter := built.GetDdl().GetAlterTable()
 			require.Equal(t, tc.algorithm, alter.AlgorithmType)
 			info := addedIndex(t, alter)
+			require.Equal(t, []string{tc.key}, info.TableDef.Indexes[0].Parts)
 			require.Equal(t, unicodeCIWeightPart, textWeightTransform(info.TableDef.Indexes[0]))
+			require.Contains(t, info.TableDef.Indexes[0].IndexAlgoParams, `"key_part_order":"D"`)
 			require.Equal(t, types.T_varbinary, types.T(info.IndexTables[0].Cols[0].Typ.Id))
 			require.EqualValues(t, 8, FindColumn(src.TableDef.Cols, "k").Typ.Width)
 		})
 	}
+
+	t.Run("renamed key constraints", func(t *testing.T) {
+		const ddl = "create table combined(id int primary key,k varchar(8) collate utf8mb4_general_ci)"
+		mock := NewMockOptimizer(true)
+		src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91506)
+		src.TableDef.Createsql = ddl
+		const prefix = "alter table combined " + modify + ", " + rename + ", "
+		_, err := runOneStmt(mock, t, prefix+add)
+		require.ErrorContains(t, err, "column 'k' is not exist")
+		_, err = runOneStmt(mock, t, prefix+addRenamed+", algorithm=inplace")
+		require.ErrorContains(t, err, "requires ALGORITHM=COPY")
+		_, err = runOneStmt(mock, t, prefix+"add index ix(id, v), lock=none")
+		require.ErrorContains(t, err, "LOCK=NONE is not supported")
+	})
 
 	t.Run("drop binary override before backfill", func(t *testing.T) {
 		const ddl = "create table unpad(id int primary key,k varchar(8) collate utf8mb4_bin)"

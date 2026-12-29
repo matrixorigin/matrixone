@@ -1623,13 +1623,26 @@ func resolveAlterTableAlgorithm(
 	// exists, including CHECK re-enforcement and an explicit allocator reset.
 	// A reset option on a table without an auto-increment column is a no-op.
 	nonHintOptions := 0
+	// INPLACE builds new indexes from the original column names. COPY binds
+	// them after all renames, including when ADD precedes RENAME. Track both
+	// names so a stale reference cannot bind to the old column either.
+	renamed := make(map[string]bool)
 	for _, spec := range validAlterSpecs {
-		switch spec.(type) {
+		switch opt := spec.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
 			continue
-		default:
-			nonHintOptions++
+		case *tree.AlterTableRenameColumnClause:
+			old, newName := opt.OldColumnName.ColName(), opt.NewColumnName.ColName()
+			if old != newName {
+				renamed[old], renamed[newName] = true, true
+			}
+		case *tree.AlterTableModifyColumnClause:
+			// A MODIFY following a rename needs the evolving schema too.
+			if renamed[opt.NewColumn.Name.ColName()] {
+				requiresCopy = true
+			}
 		}
+		nonHintOptions++
 	}
 
 	// INPLACE still addresses allocator rows by the old column name.
@@ -1640,22 +1653,15 @@ func resolveAlterTableAlgorithm(
 	})
 	// First pass: resolve algorithm based on operations, skipping ALGORITHM/LOCK hints.
 	for i, spec := range validAlterSpecs {
+		if requiresCopy {
+			break
+		}
 		switch option := spec.(type) {
 		case *tree.AlterOptionAlgorithm, *tree.AlterOptionLock:
 			continue
 		case *tree.AlterOptionAdd:
-			switch option.Def.(type) {
-			case *tree.PrimaryKeyIndex:
-				requiresCopy = true
-			case *tree.ForeignKey:
-				// INPLACE-only
-			case *tree.UniqueIndex:
-				// INPLACE-only
-			case *tree.Index:
-				// INPLACE-only
-			default:
-				// INPLACE-only
-			}
+			_, primary := option.Def.(*tree.PrimaryKeyIndex)
+			requiresCopy = primary || addedIndexUsesRenamedColumn(option.Def, renamed)
 		case *tree.AlterOptionDrop:
 			switch option.Typ {
 			case tree.AlterTableDropColumn:
@@ -1728,9 +1734,6 @@ func resolveAlterTableAlgorithm(
 		default:
 			// INPLACE-only
 		}
-		if requiresCopy {
-			break
-		}
 	}
 	// CHECK re-enablement is validated transactionally by the INPLACE
 	// executor. Keeping it INPLACE avoids rebuilding the table and, in
@@ -1760,6 +1763,29 @@ func resolveAlterTableAlgorithm(
 	}
 
 	return
+}
+
+func addedIndexUsesRenamedColumn(def tree.TableDef, renamed map[string]bool) bool {
+	if len(renamed) == 0 {
+		return false
+	}
+	var parts []*tree.KeyPart
+	switch idx := def.(type) {
+	case *tree.UniqueIndex:
+		parts = idx.KeyParts
+	case *tree.Index:
+		parts = idx.KeyParts
+		for _, name := range getVectorIndexIncludeColumnNames(idx) {
+			if renamed[name] {
+				return true
+			}
+		}
+	case *tree.FullTextIndex:
+		parts = idx.KeyParts
+	}
+	return slices.ContainsFunc(parts, func(part *tree.KeyPart) bool {
+		return part.ColName != nil && renamed[part.ColName.ColName()]
+	})
 }
 
 func resolveAlgorithmHint(algType string) plan.AlterTable_AlgorithmType {

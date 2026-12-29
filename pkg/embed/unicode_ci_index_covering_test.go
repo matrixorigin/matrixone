@@ -150,6 +150,7 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		for _, tc := range []struct{ table, key, alter, col string }{
 			{"add_first", "", "add unique key uk(k), modify k varchar(16) collate utf8mb4_unicode_ci, algorithm=inplace", "k"},
 			{"modify_first", "", "modify k varchar(16) collate utf8mb4_unicode_ci, add unique key uk(k), algorithm=inplace", "k"},
+			{"rename_key", "", "modify k varchar(16) collate utf8mb4_unicode_ci, rename column k to s, add unique key uk(s)", "s"},
 			{"change_key", ", unique key uk(k)", "change k v varchar(8) collate utf8mb4_unicode_ci, add column g bool as (v='ss') stored", "v"},
 		} {
 			t.Run("final_unique_"+tc.table, func(t *testing.T) {
