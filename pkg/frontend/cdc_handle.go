@@ -107,6 +107,18 @@ func handleCreateCDCTaskRequest(
 	return
 }
 
+// The task service can commit on another CN. Order the next snapshot
+// after that commit without retrying an already committed operation.
+func recordCDCCommit(ctx context.Context, ses *Session) error {
+	service := ses.GetService()
+	frontier, err := engine.CommittedReadFrontier(ctx, service, getPu(service).StorageEngine)
+	if err != nil {
+		return moerr.NewInternalErrorf(ctx, "CDC operation committed but could not confirm local visibility: %v", err)
+	}
+	ses.updateLastCommitTS(frontier)
+	return nil
+}
+
 func handleUpdateCDCTaskRequest(
 	ctx context.Context,
 	ses *Session,
@@ -240,14 +252,7 @@ func doUpdateCDCTask(
 				}, append(cdcRestartAccountFields(accountId), logutil.StringFingerprintFields("service", service)...)...)...)
 			})
 		}
-		// The task service can commit on another CN. Order the caller's
-		// next snapshot after that commit, outside the retry loop.
-		frontier, barrierErr := engine.CommittedReadFrontier(ctx, service, pu.StorageEngine)
-		if barrierErr != nil {
-			err = moerr.NewInternalErrorf(ctx, "CDC control committed but could not confirm local visibility: %v", barrierErr)
-		} else {
-			ses.updateLastCommitTS(frontier)
-		}
+		err = recordCDCCommit(ctx, ses)
 	}
 	if err != nil {
 		if isCDCRestart(targetTaskStatus) {
