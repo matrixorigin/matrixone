@@ -33,7 +33,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
-	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -218,28 +217,34 @@ func NewETLFS() fileservice.FileService {
 	return fs
 }
 
-func NewBatch(ts []types.Type, random bool, n int, m *mpool.MPool) *batch.Batch {
+func NewBatch(ts []types.Type, random bool, n int, m *mpool.MPool) (result *batch.Batch) {
 	bat := batch.NewWithSize(len(ts))
-	bat.SetRowCount(n)
-	for i := range bat.Vecs {
-		bat.Vecs[i] = NewVector(n, ts[i], m, random, nil)
-		// XXX do we need to init nulls here?   can we be lazy?
-		bat.Vecs[i].GetNulls().InitWithSize(n)
+	defer func() {
+		if result == nil {
+			bat.Clean(m)
+		}
+	}()
+	for i, typ := range ts {
+		v := NewVector(n, typ, m, random, nil)
+		if v == nil {
+			return nil
+		}
+		bat.Vecs[i] = v
+		v.GetNulls().InitWithSize(n)
 	}
+	bat.SetRowCount(n)
 	return bat
 }
 
 func NewBatchWithNulls(ts []types.Type, random bool, n int, m *mpool.MPool) *batch.Batch {
-	bat := batch.NewWithSize(len(ts))
-	bat.SetRowCount(n)
-	for i := range bat.Vecs {
-		bat.Vecs[i] = NewVector(n, ts[i], m, random, nil)
-		bat.Vecs[i].GetNulls().InitWithSize(n)
-		nsp := bat.Vecs[i].GetNulls()
-		for j := 0; j < n; j++ {
-			if j%2 == 0 {
-				nsp.Set(uint64(j))
-			}
+	bat := NewBatch(ts, random, n, m)
+	if bat == nil {
+		return nil
+	}
+	for _, v := range bat.Vecs {
+		ns := v.GetNulls()
+		for row := 0; row < n; row += 2 {
+			ns.Set(uint64(row))
 		}
 	}
 	return bat
@@ -254,958 +259,384 @@ func NewBatchWithVectors(vs []*vector.Vector, zs []int64) *batch.Batch {
 	return bat
 }
 
-func NewVector(n int, typ types.Type, m *mpool.MPool, random bool, Values interface{}) *vector.Vector {
-	return NewVectorWithNulls(n, typ, m, random, nil, Values)
+func NewVector(n int, typ types.Type, m *mpool.MPool, random bool, values any) *vector.Vector {
+	return NewVectorWithNulls(n, typ, m, random, nil, values)
 }
 
-func NewVectorWithNulls(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, Values interface{}) *vector.Vector {
+func NewVectorWithNulls(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, values any) *vector.Vector {
 	switch typ.Oid {
 	case types.T_bool:
-		if vs, ok := Values.([]bool); ok {
-			return NewBoolVector(n, typ, m, random, nulls, vs)
-		}
-		return NewBoolVector(n, typ, m, random, nulls, nil)
-	case types.T_bit:
-		if vs, ok := Values.([]uint64); ok {
-			return NewUInt64Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewUInt64Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]bool)
+		return NewBoolVector(n, typ, m, random, nulls, vs)
+	case types.T_bit, types.T_uint64:
+		vs, _ := values.([]uint64)
+		return NewUInt64Vector(n, typ, m, random, nulls, vs)
 	case types.T_int8:
-		if vs, ok := Values.([]int8); ok {
-			return NewInt8Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewInt8Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]int8)
+		return NewInt8Vector(n, typ, m, random, nulls, vs)
 	case types.T_int16:
-		if vs, ok := Values.([]int16); ok {
-			return NewInt16Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewInt16Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]int16)
+		return NewInt16Vector(n, typ, m, random, nulls, vs)
 	case types.T_int32:
-		if vs, ok := Values.([]int32); ok {
-			return NewInt32Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewInt32Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]int32)
+		return NewInt32Vector(n, typ, m, random, nulls, vs)
 	case types.T_int64:
-		if vs, ok := Values.([]int64); ok {
-			return NewInt64Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewInt64Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]int64)
+		return NewInt64Vector(n, typ, m, random, nulls, vs)
 	case types.T_uint8:
-		if vs, ok := Values.([]uint8); ok {
-			return NewUInt8Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewUInt8Vector(n, typ, m, random, nulls, nil)
-	case types.T_uint16:
-		if vs, ok := Values.([]uint16); ok {
-			return NewUInt16Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewUInt16Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]uint8)
+		return NewUInt8Vector(n, typ, m, random, nulls, vs)
+	case types.T_uint16, types.T_enum:
+		vs, _ := values.([]uint16)
+		return NewUInt16Vector(n, typ, m, random, nulls, vs)
 	case types.T_uint32:
-		if vs, ok := Values.([]uint32); ok {
-			return NewUInt32Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewUInt32Vector(n, typ, m, random, nulls, nil)
-	case types.T_uint64:
-		if vs, ok := Values.([]uint64); ok {
-			return NewUInt64Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewUInt64Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]uint32)
+		return NewUInt32Vector(n, typ, m, random, nulls, vs)
 	case types.T_float32:
-		if vs, ok := Values.([]float32); ok {
-			return NewFloat32Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewFloat32Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]float32)
+		return NewFloat32Vector(n, typ, m, random, nulls, vs)
 	case types.T_float64:
-		if vs, ok := Values.([]float64); ok {
-			return NewFloat64Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewFloat64Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]float64)
+		return NewFloat64Vector(n, typ, m, random, nulls, vs)
 	case types.T_date:
-		if vs, ok := Values.([]string); ok {
-			return NewDateVector(n, typ, m, random, nulls, vs)
-		}
-		return NewDateVector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]string)
+		return NewDateVector(n, typ, m, random, nulls, vs)
 	case types.T_time:
-		if vs, ok := Values.([]string); ok {
-			return NewTimeVector(n, typ, m, random, nulls, vs)
-		}
-		return NewTimeVector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]string)
+		return NewTimeVector(n, typ, m, random, nulls, vs)
 	case types.T_datetime:
-		if vs, ok := Values.([]string); ok {
-			return NewDatetimeVector(n, typ, m, random, nulls, vs)
-		}
-		return NewDatetimeVector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]string)
+		return NewDatetimeVector(n, typ, m, random, nulls, vs)
 	case types.T_timestamp:
-		if vs, ok := Values.([]string); ok {
-			return NewTimestampVector(n, typ, m, random, nulls, vs)
-		}
-		return NewTimestampVector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]string)
+		return NewTimestampVector(n, typ, m, random, nulls, vs)
 	case types.T_decimal64:
-		if vs, ok := Values.([]types.Decimal64); ok {
-			return NewDecimal64Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewDecimal64Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]types.Decimal64)
+		return NewDecimal64Vector(n, typ, m, random, nulls, vs)
 	case types.T_decimal128:
-		if vs, ok := Values.([]types.Decimal128); ok {
-			return NewDecimal128Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewDecimal128Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]types.Decimal128)
+		return NewDecimal128Vector(n, typ, m, random, nulls, vs)
 	case types.T_char, types.T_varchar,
 		types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink, types.T_geometry:
-		if vs, ok := Values.([]string); ok {
-			return NewStringVector(n, typ, m, random, nulls, vs)
-		}
-		return NewStringVector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]string)
+		return NewStringVector(n, typ, m, random, nulls, vs)
 	case types.T_array_float32:
-		if vs, ok := Values.([][]float32); ok {
-			return NewArrayVector[float32](n, typ, m, random, nulls, vs)
-		}
-		return NewArrayVector[float32](n, typ, m, random, nulls, nil)
+		vs, _ := values.([][]float32)
+		return NewArrayVector[float32](n, typ, m, random, nulls, vs)
 	case types.T_array_float64:
-		if vs, ok := Values.([][]float64); ok {
-			return NewArrayVector[float64](n, typ, m, random, nulls, vs)
-		}
-		return NewArrayVector[float64](n, typ, m, random, nulls, nil)
+		vs, _ := values.([][]float64)
+		return NewArrayVector[float64](n, typ, m, random, nulls, vs)
 	case types.T_json:
-		if vs, ok := Values.([]string); ok {
-			return NewJsonVector(n, typ, m, random, nulls, vs)
-		}
-		return NewJsonVector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]string)
+		return NewJsonVector(n, typ, m, random, nulls, vs)
 	case types.T_TS:
-		if vs, ok := Values.([]types.TS); ok {
-			return NewTsVector(n, typ, m, random, nulls, vs)
-		}
-		return NewTsVector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]types.TS)
+		return NewTsVector(n, typ, m, random, nulls, vs)
 	case types.T_Rowid:
-		if vs, ok := Values.([]types.Rowid); ok {
-			return NewRowidVector(n, typ, m, random, nulls, vs)
-		}
-		return NewRowidVector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]types.Rowid)
+		return NewRowidVector(n, typ, m, random, nulls, vs)
 	case types.T_Blockid:
-		if vs, ok := Values.([]types.Blockid); ok {
-			return NewBlockidVector(n, typ, m, random, nulls, vs)
-		}
-		return NewBlockidVector(n, typ, m, random, nulls, nil)
-	case types.T_enum:
-		if vs, ok := Values.([]uint16); ok {
-			return NewUInt16Vector(n, typ, m, random, nulls, vs)
-		}
-		return NewUInt16Vector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]types.Blockid)
+		return NewBlockidVector(n, typ, m, random, nulls, vs)
 	case types.T_uuid:
-		if vs, ok := Values.([]types.Uuid); ok {
-			return NewUUIDVector(n, typ, m, random, nulls, vs)
-		}
-		return NewUUIDVector(n, typ, m, random, nulls, nil)
+		vs, _ := values.([]types.Uuid)
+		return NewUUIDVector(n, typ, m, random, nulls, vs)
 	default:
 		panic(moerr.NewInternalErrorNoCtxf("unsupport vector's type '%v", typ))
 	}
 }
 
-func NewTsVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.TS) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
+// Keep ownership here until all rows have been constructed. Some fixture
+// calls deliberately exercise invalid values or panic on an unsupported type.
+func buildVector[T any](n int, typ types.Type, m *mpool.MPool, values []T, fill func(*vector.Vector) error) (result *vector.Vector) {
+	v := vector.NewVec(typ)
+	defer func() {
+		if result == nil {
+			v.Free(m)
 		}
-		return vec
+	}()
+	if values != nil {
+		n = len(values)
 	}
-	for i := 0; i < n; i++ {
-		var t timestamp.Timestamp
-
-		t.PhysicalTime = int64(i)
-		if err := vector.AppendFixed(vec, types.TimestampToTS(t), false, m); err != nil {
-			vec.Free(m)
+	if n > 0 {
+		if err := v.PreExtend(n, m); err != nil {
 			return nil
 		}
 	}
-	return vec
+	if err := fill(v); err != nil {
+		return nil
+	}
+	return v
 }
 
-func NewRowidVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.Rowid) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
+// Only a nil input requests generated rows. An explicit empty slice is an empty column.
+func fixedVector[T any](n int, typ types.Type, m *mpool.MPool, nulls []bool, values []T, generate func(int) T) *vector.Vector {
+	return buildVector(n, typ, m, values, func(v *vector.Vector) error {
+		if values != nil {
+			return vector.AppendFixedList(v, values, nulls, m)
 		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		var rowId types.Rowid
-		binary.LittleEndian.PutUint64(
-			rowId[types.RowidSize/2:types.RowidSize/2+8],
-			uint64(i),
-		)
-		if err := vector.AppendFixed(vec, rowId, false, m); err != nil {
-			vec.Free(m)
+		if n <= 0 {
 			return nil
 		}
-	}
-	return vec
+		v.SetLength(n)
+		col := vector.MustFixedColWithTypeCheck[T](v)
+		for i := range col {
+			col[i] = generate(i)
+		}
+		return nil
+	})
 }
 
-func NewBlockidVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.Blockid) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
+func fixtureIndex(i int, random bool) int {
+	if random {
+		return rand.Int()
 	}
-	for i := 0; i < n; i++ {
-		var blockId types.Blockid
-		binary.LittleEndian.PutUint64(
-			blockId[types.BlockidSize/2:types.BlockidSize/2+8],
-			uint64(i),
-		)
-		if err := vector.AppendFixed(vec, blockId, false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return i
 }
 
-func NewJsonVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i, v := range vs {
-			if nulls != nil && nulls[i] {
-				if err := vector.AppendBytes(vec, nil, true, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				json, err := types.ParseStringToByteJson(v)
-				if err != nil {
-					vec.Free(m)
-					return nil
-				}
-				jbytes, err := json.Marshal()
-				if err != nil {
-					vec.Free(m)
-					return nil
-				}
-				if err := vector.AppendBytes(vec, jbytes, false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-				return nil
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		json, _ := types.ParseStringToByteJson(`{"a":1}`)
-		jbytes, _ := json.Marshal()
-		if err := vector.AppendBytes(vec, jbytes, false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+func integerVector[T types.Ints | types.UInts | types.Decimal64 | types.Date | types.Time | types.Datetime | types.Timestamp](
+	n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []T,
+) *vector.Vector {
+	return fixedVector(n, typ, m, nulls, vs, func(i int) T { return T(fixtureIndex(i, random)) })
 }
 
 func NewBoolVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []bool) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		if err := vector.AppendFixed(vec, bool(i%2 == 0), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return fixedVector(n, typ, m, nulls, vs, func(i int) bool { return i%2 == 0 })
 }
 
 func NewInt8Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int8) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, int8(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return integerVector(n, typ, m, random, nulls, vs)
 }
 
 func NewInt16Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int16) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, int16(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return integerVector(n, typ, m, random, nulls, vs)
 }
 
 func NewInt32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int32) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, int32(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return integerVector(n, typ, m, random, nulls, vs)
 }
 
 func NewInt64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int64) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, int64(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return integerVector(n, typ, m, random, nulls, vs)
 }
 
 func NewUInt8Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint8) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, uint8(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return integerVector(n, typ, m, random, nulls, vs)
 }
 
 func NewUInt16Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint16) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
+	// Generic enum fixtures are zero-based, unlike NewEnumVector.
+	if typ.Oid == types.T_enum {
+		return enumVector(n, typ, m, random, nulls, vs, 0)
 	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, uint16(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return integerVector(n, typ, m, random, nulls, vs)
 }
 
 func NewUInt32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint32) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, uint32(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return integerVector(n, typ, m, random, nulls, vs)
 }
 
 func NewUInt64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint64) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, uint64(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
-}
-
-func NewFloat32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []float32) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := float32(i)
-		if random {
-			v = rand.Float32()
-		}
-		if err := vector.AppendFixed(vec, float32(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
-}
-
-func NewFloat64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []float64) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := float64(i)
-		if random {
-			v = rand.Float64()
-		}
-		if err := vector.AppendFixed(vec, float64(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return integerVector(n, typ, m, random, nulls, vs)
 }
 
 func NewDecimal64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []types.Decimal64) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		d := types.Decimal64(v)
-		if err := vector.AppendFixed(vec, d, false, m); err != nil {
+	return integerVector(n, typ, m, random, nulls, vs)
+}
 
-			vec.Free(m)
-			return nil
+func NewFloat32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []float32) *vector.Vector {
+	return fixedVector(n, typ, m, nulls, vs, func(i int) float32 {
+		if random {
+			return rand.Float32()
 		}
-	}
-	return vec
+		return float32(i)
+	})
+}
+
+func NewFloat64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []float64) *vector.Vector {
+	return fixedVector(n, typ, m, nulls, vs, func(i int) float64 {
+		if random {
+			return rand.Float64()
+		}
+		return float64(i)
+	})
 }
 
 func NewDecimal128Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []types.Decimal128) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil {
-				if err := vector.AppendFixed(vec, vs[i], nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, vs[i], false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		d := types.Decimal128{B0_63: uint64(v), B64_127: 0}
-		if err := vector.AppendFixed(vec, d, false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+	return fixedVector(n, typ, m, nulls, vs, func(i int) types.Decimal128 {
+		return types.Decimal128{B0_63: uint64(fixtureIndex(i, random))}
+	})
 }
 
-func NewDateVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil && nulls[i] {
-				if err := vector.AppendFixed(vec, types.Date(0), nulls[i], m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				d, err := types.ParseDateCast(vs[i])
-				if err != nil {
-					vec.Free(m)
-					return nil
-				}
-				if err := vector.AppendFixed(vec, d, false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, types.Date(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+func NewTsVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.TS) *vector.Vector {
+	return fixedVector(n, typ, m, nulls, vs, func(i int) types.TS { return types.BuildTS(int64(i), 0) })
 }
 
-func NewTimeVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i, v := range vs {
-			if nulls != nil && nulls[i] {
-				if err := vector.AppendFixed(vec, types.Time(0), true, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				d, err := types.ParseTime(v, 6)
-				if err != nil {
-					vec.Free(m)
-					return nil
-				}
-				if err := vector.AppendFixed(vec, d, false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, types.Time(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+func NewRowidVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.Rowid) *vector.Vector {
+	return fixedVector(n, typ, m, nulls, vs, func(i int) types.Rowid {
+		var id types.Rowid
+		binary.LittleEndian.PutUint64(id[len(id)/2:], uint64(i))
+		return id
+	})
 }
 
-func NewEnumVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint16) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i := range vs {
-			if nulls != nil && nulls[i] {
-				if err := vector.AppendFixed(vec, types.Enum(0), true, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, types.Enum(vs[i]), false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 1; i <= n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, types.Enum(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
-}
-
-func NewDatetimeVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i, v := range vs {
-			if nulls != nil && nulls[i] {
-				if err := vector.AppendFixed(vec, types.Datetime(0), true, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				d, err := types.ParseDatetime(v, 6)
-				if err != nil {
-					vec.Free(m)
-					return nil
-				}
-				if err := vector.AppendFixed(vec, d, false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, types.Datetime(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
-}
-
-func NewTimestampVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i, v := range vs {
-			if nulls != nil && nulls[i] {
-				if err := vector.AppendFixed(vec, types.Timestamp(0), true, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				d, err := types.ParseTimestamp(time.Local, v, 6)
-				if err != nil {
-					vec.Free(m)
-					return nil
-				}
-				if err := vector.AppendFixed(vec, d, false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendFixed(vec, types.Timestamp(v), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
-}
-
-func NewStringVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i, v := range vs {
-			if nulls != nil && nulls[i] {
-				if err := vector.AppendBytes(vec, nil, true, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendBytes(vec, []byte(v), false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			}
-		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendBytes(vec, []byte(strconv.Itoa(v)), false, m); err != nil {
-			vec.Free(m)
-			return nil
-		}
-	}
-	return vec
+func NewBlockidVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.Blockid) *vector.Vector {
+	return fixedVector(n, typ, m, nulls, vs, func(i int) types.Blockid {
+		var id types.Blockid
+		binary.LittleEndian.PutUint64(id[len(id)/2:], uint64(i))
+		return id
+	})
 }
 
 func NewUUIDVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []types.Uuid) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i, v := range vs {
-			if nulls != nil && nulls[i] {
-				if err := vector.AppendFixed(vec, v, true, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendFixed(vec, v, false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
+	return fixedVector(n, typ, m, nulls, vs, func(int) types.Uuid {
+		id := types.Uuid{'a'}
+		if random {
+			id[0] += byte(rand.Intn(8))
+		}
+		return id
+	})
+}
+
+func NewEnumVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint16) *vector.Vector {
+	return enumVector(n, typ, m, random, nulls, vs, 1)
+}
+
+func enumVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint16, first int) *vector.Vector {
+	if vs == nil {
+		return fixedVector(n, typ, m, nil, nil, func(i int) types.Enum {
+			return types.Enum(fixtureIndex(i+first, random))
+		})
+	}
+	return buildVector(n, typ, m, vs, func(v *vector.Vector) error {
+		for i, value := range vs {
+			if err := vector.AppendFixed(v, types.Enum(value), nulls != nil && nulls[i], m); err != nil {
+				return err
 			}
 		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := byte(0)
-		if random {
-			v = byte(rand.Intn(8))
-		}
-		d := types.Uuid{}
-		d[0] = 'a' + v
-		if err := vector.AppendFixed(vec, d, false, m); err != nil {
+		return nil
+	})
+}
 
-			vec.Free(m)
-			return nil
-		}
+func temporalVector[T types.Date | types.Time | types.Datetime | types.Timestamp](
+	n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string, parse func(string) (T, error),
+) *vector.Vector {
+	if vs == nil {
+		return integerVector[T](n, typ, m, random, nil, nil)
 	}
-	return vec
+	return buildVector(n, typ, m, vs, func(v *vector.Vector) error {
+		for i, text := range vs {
+			isNull := nulls != nil && nulls[i]
+			var value T
+			if !isNull {
+				var err error
+				value, err = parse(text)
+				if err != nil {
+					return err
+				}
+			}
+			if err := vector.AppendFixed(v, value, isNull, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func NewDateVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
+	return temporalVector(n, typ, m, random, nulls, vs, types.ParseDateCast)
+}
+
+func NewTimeVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
+	return temporalVector(n, typ, m, random, nulls, vs, func(text string) (types.Time, error) {
+		return types.ParseTime(text, 6)
+	})
+}
+
+func NewDatetimeVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
+	return temporalVector(n, typ, m, random, nulls, vs, func(text string) (types.Datetime, error) {
+		return types.ParseDatetime(text, 6)
+	})
+}
+
+func NewTimestampVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
+	return temporalVector(n, typ, m, random, nulls, vs, func(text string) (types.Timestamp, error) {
+		return types.ParseTimestamp(time.Local, text, 6)
+	})
+}
+
+func NewStringVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
+	return buildVector(n, typ, m, vs, func(v *vector.Vector) error {
+		if vs != nil {
+			return vector.AppendStringList(v, vs, nulls, m)
+		}
+		var buf [20]byte
+		for i := range n {
+			data := strconv.AppendInt(buf[:0], int64(fixtureIndex(i, random)), 10)
+			if err := vector.AppendBytes(v, data, false, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func NewArrayVector[T types.RealNumbers](n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs [][]T) *vector.Vector {
-	vec := vector.NewVec(typ)
-	if vs != nil {
-		for i, v := range vs {
-			if nulls != nil && nulls[i] {
-				if err := vector.AppendArray[T](vec, nil, true, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
-			} else {
-				if err := vector.AppendArray[T](vec, v, false, m); err != nil {
-					vec.Free(m)
-					return nil
-				}
+	return buildVector(n, typ, m, vs, func(v *vector.Vector) error {
+		if vs != nil {
+			return vector.AppendArrayList(v, vs, nulls, m)
+		}
+		for i := range n {
+			index := fixtureIndex(i, random)
+			if err := vector.AppendArray(v, []T{T(index), T(index + 1)}, false, m); err != nil {
+				return err
 			}
 		}
-		return vec
-	}
-	for i := 0; i < n; i++ {
-		v := i
-		if random {
-			v = rand.Int()
-		}
-		if err := vector.AppendArray[T](vec, []T{T(v), T(v + 1)}, false, m); err != nil {
-			vec.Free(m)
+		return nil
+	})
+}
+
+func NewJsonVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []string) *vector.Vector {
+	return buildVector(n, typ, m, vs, func(v *vector.Vector) error {
+		if vs == nil {
+			if n <= 0 {
+				return nil
+			}
+			data, err := encodeJSON(`{"a":1}`)
+			if err != nil {
+				return err
+			}
+			for range n {
+				if err := vector.AppendBytes(v, data, false, m); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
+		for i, text := range vs {
+			isNull := nulls != nil && nulls[i]
+			var data []byte
+			if !isNull {
+				var err error
+				data, err = encodeJSON(text)
+				if err != nil {
+					return err
+				}
+			}
+			if err := vector.AppendBytes(v, data, isNull, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func encodeJSON(text string) ([]byte, error) {
+	value, err := types.ParseStringToByteJson(text)
+	if err != nil {
+		return nil, err
 	}
-	return vec
+	return value.Marshal()
 }
 
 func NewRegMsg(bat *batch.Batch) *process.RegisterMessage {
