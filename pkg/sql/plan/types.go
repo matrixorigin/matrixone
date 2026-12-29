@@ -594,6 +594,8 @@ type BindContext struct {
 	// The generated plan consumes the provenance by materializing an ordinary
 	// numeric sort expression, so this metadata never crosses the plan wire.
 	mysqlSpecialOrderTypes map[int32]*plan.Type
+	// compoundOrderInputTag identifies the set output while binding its ORDER BY.
+	compoundOrderInputTag int32
 
 	//cteByName saves all cte definitions in the current stmt
 	cteByName map[string]*CTERef

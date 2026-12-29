@@ -865,6 +865,18 @@ func (bc *BindContext) mysqlSpecialNumericTypeForProject(colPos int32) *plan.Typ
 	return bc.mysqlSpecialNumericTypeForExpr(bc.projects[colPos])
 }
 
+// A compound ORDER BY can decode a scalar numeric key from a reversible
+// display value. Keep this lookup local to numeric operands: materializing
+// a hidden storage column inside the set would change its equality tuple.
+func (bc *BindContext) mysqlSpecialNumericOperandType(expr *plan.Expr) *plan.Type {
+	if bc.compoundOrderInputTag != 0 && expr != nil && types.T(expr.Typ.Id).IsMySQLString() {
+		if col := expr.GetCol(); col != nil && col.RelPos == bc.compoundOrderInputTag {
+			return bc.mysqlSpecialOrderTypes[col.ColPos]
+		}
+	}
+	return bc.mysqlSpecialNumericTypeForExpr(expr)
+}
+
 // useStoredMySQLSpecialTypesForNumericContractWithProvenance extends the
 // structural row-level rewrite with a narrow recovery for display values that
 // crossed a GROUP BY or transparent query boundary. It only rewrites operands
@@ -887,7 +899,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 	for _, arg := range args {
 		if _, direct := storedMySQLSpecialTypeExpr(arg); direct {
 			hasSpecial = true
-		} else if b.ctx.mysqlSpecialNumericTypeForExpr(arg) != nil {
+		} else if b.ctx.mysqlSpecialNumericOperandType(arg) != nil {
 			hasSpecial, hasProvenanceCandidate = true, true
 		}
 	}
@@ -901,7 +913,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		var numeric []*plan.Expr
 		for i, arg := range args {
 			raw, direct := storedMySQLSpecialTypeExpr(arg)
-			typ := b.ctx.mysqlSpecialNumericTypeForExpr(arg)
+			typ := b.ctx.mysqlSpecialNumericOperandType(arg)
 			if !direct && typ == nil {
 				continue
 			}
@@ -930,7 +942,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 	}
 	if mysqlSpecialNumericInList(name, args) {
 		if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct {
-			storageType := b.ctx.mysqlSpecialNumericTypeForExpr(args[0])
+			storageType := b.ctx.mysqlSpecialNumericOperandType(args[0])
 			if storageType != nil && mysqlSpecialOrderTypeReversible(storageType) {
 				recovered, err := makeMySQLSpecialNumericValue(ctx, args[0], storageType)
 				if err != nil {
@@ -959,7 +971,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		if err := rejectNonReversibleCorrelatedNumeric(ctx, b.ctx, arg); err != nil {
 			return nil, err
 		}
-		storageType := b.ctx.mysqlSpecialNumericTypeForExpr(arg)
+		storageType := b.ctx.mysqlSpecialNumericOperandType(arg)
 		if storageType == nil || !mysqlSpecialOrderTypeReversible(storageType) {
 			continue
 		}
