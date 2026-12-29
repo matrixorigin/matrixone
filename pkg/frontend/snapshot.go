@@ -991,6 +991,20 @@ func checkRestorePriv(ctx context.Context, ses *Session, snapshot *snapshotRecor
 	if snapshot.accountName != string(stmt.AccountName) && snapshot.level != tree.RESTORELEVELCLUSTER.String() {
 		return moerr.NewInternalErrorf(ctx, "accountName(%v) does not match snapshot.accountName(%v)", string(stmt.AccountName), snapshot.accountName)
 	}
+	// An explicit destination must never be silently replaced with the source.
+	// Cross-account DATABASE/TABLE restoration is not supported. Keep an
+	// explicit same-account destination equivalent to ordinary restore.
+	if stmt.ToAccountName != "" && stmt.ToAccountName != stmt.AccountName {
+		if restoreLevel != tree.RESTORELEVELACCOUNT {
+			return moerr.NewNotSupported(ctx, "cross-account restore requires account level")
+		}
+		// A system-account snapshot uses the in-place system restore path.
+		// Restoring the system account into another account is not supported
+		// through that path; a cluster snapshot has a separate target resolver.
+		if stmt.AccountName == sysAccountName && snapshot.level != tree.RESTORELEVELCLUSTER.String() {
+			return moerr.NewNotSupported(ctx, "system account snapshot cannot be restored to another account")
+		}
+	}
 	return nil
 }
 
@@ -1002,6 +1016,11 @@ func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh Backgr
 		if srcAccount == sysAccountName {
 			fromAccountId = 0
 			toAccountId = 0
+			if toAccount != "" && toAccount != srcAccount {
+				// Cluster-snapshot restore resolves its destination separately for
+				// object restoration. Keep the outer target ID consistent too.
+				toAccountId, err = getAccountId(ctx, bh, toAccount)
+			}
 			return
 		} else {
 			if len(toAccount) > 0 {
