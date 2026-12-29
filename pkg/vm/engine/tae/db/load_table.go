@@ -147,3 +147,36 @@ func (db *DB) TableIDs(ctx context.Context) (*roaring64.Bitmap, error) {
 	}
 	return ids, nil
 }
+
+// LoadDatabase builds the entry of a database, and does not add it to the catalog.
+func (db *DB) LoadDatabase(ctx context.Context, id uint64) (*catalog.DBEntry, error) {
+	txn, err := db.StartTxn(nil)
+	if err != nil {
+		return nil, err
+	}
+	defer txn.Rollback(ctx)
+	loader := catalog.TableLoader{Scan: tables.ScanSysTableByKey}
+	return loader.Database(ctx, txn, db.Catalog, id)
+}
+
+// DatabaseID returns the ID of the database with the name.
+func (db *DB) DatabaseID(ctx context.Context, account uint32, name string) (uint64, error) {
+	txn, err := db.StartTxn(nil)
+	if err != nil {
+		return 0, err
+	}
+	defer txn.Rollback(ctx)
+	loader := catalog.TableLoader{Scan: tables.ScanSysTableByKey}
+	return loader.DatabaseID(ctx, txn, db.Catalog, account, name)
+}
+
+// Databases returns the IDs of all databases with their accounts.
+func (db *DB) Databases(ctx context.Context) (map[uint64]uint32, error) {
+	txn, err := db.StartTxn(nil)
+	if err != nil {
+		return nil, err
+	}
+	defer txn.Rollback(ctx)
+	loader := catalog.TableLoader{Scan: tables.ScanSysTableByKey}
+	return loader.Databases(ctx, txn, db.Catalog)
+}

@@ -166,8 +166,7 @@ func TestScopedChangedTablesReadDirtyAndReplay(t *testing.T) {
 	// Evict the dropped database from the catalog before the logtail GC cut
 	// advances. The earlier delete still needs verification at its original cut.
 	drop := startScopedChangedTablesTxn(t, h.Handle)
-	_, err = drop.DropDatabase("watch")
-	require.NoError(t, err)
+	require.NoError(t, testutil.DropDatabase2(ctx, drop, "watch"))
 	require.NoError(t, drop.Commit(ctx))
 	dropCommit := drop.GetCommitTS()
 	h.db.Catalog.GCByTS(ctx, dropCommit.Next())

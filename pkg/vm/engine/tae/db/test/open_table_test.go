@@ -45,7 +45,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 )
 
-// newCleanTables makes tables with 25 rows each, which can be unloaded.
+// newCleanTables makes tables with 25 rows each, which can be unloaded. The caller
+// gets a pin of their database.
 func newCleanTables(t *testing.T, tae *testutil.TestEngine, count int) (db *catalog.DBEntry, tables []*catalog.TableEntry) {
 	schemas := make([]*catalog.Schema, count)
 	for i := range schemas {
@@ -67,7 +68,10 @@ func newCleanTables(t *testing.T, tae *testutil.TestEngine, count int) (db *cata
 		tables = append(tables, rel.GetMeta().(*catalog.TableEntry))
 		require.NoError(t, txn.Rollback(context.Background()))
 	}
-	return tables[0].GetDB(), tables
+	db, err := tae.Catalog.OpenDatabase(context.Background(), tables[0].GetDB().ID)
+	require.NoError(t, err)
+	require.Same(t, tables[0].GetDB(), db)
+	return db, tables
 }
 
 func TestOpenTable(t *testing.T) {
@@ -374,7 +378,7 @@ func TestCheckpointAndGCWithUnloadedTables(t *testing.T) {
 
 	lookup := tae.Catalog.NewTableLookup()
 	get := func(id uint64) (*catalog.TableEntry, bool) {
-		entry, exists, err := lookup.Get(ctx, db, id)
+		entry, exists, err := lookup.Get(ctx, db.ID, id)
 		require.NoError(t, err)
 		return entry, exists
 	}
@@ -601,7 +605,8 @@ func TestUnloadTablesWhileWriting(t *testing.T) {
 	defer tae.Close()
 	const tableCount, writers, rounds, rows = 4, 4, 16, 5
 	const perTable = rounds / tableCount * writers * rows
-	_, tables := newCleanTables(t, tae, tableCount)
+	database, tables := newCleanTables(t, tae, tableCount)
+	database.Unpin()
 	all := testutils.MockSchemaBatch(tables[0].GetLastestSchema(false), 25+perTable)
 	defer all.Close()
 
@@ -753,6 +758,123 @@ func TestRestartOpensTablesOfLog(t *testing.T) {
 	tae.ForceCheckpoint()
 	tae.Restart(ctx)
 	check(nil)
+}
+
+// Databases are unloaded after their last table, and come back when they are used.
+func TestUnloadDatabases(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, tables := newCleanTables(t, tae, 2)
+	isOpen := func() bool {
+		_, err := tae.Catalog.GetDatabaseByID(db.ID)
+		return err == nil
+	}
+	unload := func() {
+		require.Eventually(t, func() bool {
+			tae.ForceCheckpoint()
+			tae.UnloadTables(1)
+			return !isOpen()
+		}, 30*time.Second, 10*time.Millisecond)
+	}
+	create := func(name string) error {
+		txn, err := tae.StartTxn(nil)
+		require.NoError(t, err)
+		if _, err = testutil.CreateDatabase2(ctx, txn, name); err == nil {
+			return txn.Commit(ctx)
+		}
+		require.NoError(t, txn.Rollback(ctx))
+		return err
+	}
+	missing := func(err error) {
+		require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "%v", err)
+	}
+	_, err := tae.Catalog.OpenDatabase(ctx, 1<<40)
+	missing(err)
+
+	// It stays while it has a pin, an open table or an open transaction.
+	unloadAll(t, tae, db, tables...)
+	for range 3 {
+		tae.UnloadTables(1)
+	}
+	require.True(t, isOpen())
+	db.Unpin()
+	txn, database := tae.GetTestDB()
+	for range 3 {
+		tae.UnloadTables(1)
+	}
+	require.True(t, isOpen())
+	_, err = database.GetRelationByName("t0")
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(ctx))
+	require.True(t, isOpen())
+	unload()
+
+	// It is found by ID and by name, with everything that it had.
+	opened, err := tae.Catalog.OpenDatabase(ctx, db.ID)
+	require.NoError(t, err)
+	require.NotSame(t, db, opened)
+	require.Equal(t, db.GetName(), opened.GetName())
+	require.Equal(t, db.GetTenantID(), opened.GetTenantID())
+	require.Equal(t, db.GetUserID(), opened.GetUserID())
+	require.Equal(t, db.GetRoleID(), opened.GetRoleID())
+	require.Equal(t, db.GetCreateSql(), opened.GetCreateSql())
+	require.Equal(t, db.GetDatType(), opened.GetDatType())
+	opened.Unpin()
+	unload()
+	for _, table := range tables {
+		tae.BindSchema(table.GetLastestSchema(false))
+		tae.CheckRowsByScan(25, true)
+	}
+	unload()
+	_, err = tae.Catalog.OpenDatabase(ctx, 1<<40)
+	missing(err)
+	_, err = tae.Catalog.OpenDatabaseByName(ctx, db.GetTenantID(), "missing")
+	missing(err)
+	_, err = tae.Catalog.OpenDatabaseByName(ctx, db.GetTenantID()+1, db.GetName())
+	missing(err)
+
+	// Its name is still taken.
+	require.Error(t, create(db.GetName()))
+	require.NoError(t, create("other"))
+	unload()
+	lookup := tae.Catalog.NewTableLookup()
+	account, exists, err := lookup.Account(ctx, db.ID)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, db.GetTenantID(), account)
+	_, exists, err = lookup.Get(ctx, db.ID, tables[0].ID)
+	require.NoError(t, err)
+	require.True(t, exists)
+	_, exists, err = lookup.Get(ctx, 1<<40, tables[0].ID)
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.False(t, isOpen())
+
+	// A global checkpoint and a restart keep the data of closed databases.
+	require.NoError(t, tae.DB.ForceGlobalCheckpoint(ctx, tae.TxnMgr.Now(), 0))
+	unload()
+	tae.Restart(ctx)
+	require.True(t, isOpen())
+	for _, table := range tables {
+		tae.BindSchema(table.GetLastestSchema(false))
+		tae.CheckRowsByScan(25, true)
+	}
+	unload()
+
+	// It can be dropped while it is closed, and then its name is free.
+	txn, err = tae.StartTxn(nil)
+	require.NoError(t, err)
+	require.NoError(t, testutil.DropDatabase2(ctx, txn, db.GetName()))
+	require.NoError(t, txn.Commit(ctx))
+	require.NoError(t, create(db.GetName()))
+	txn, database = tae.GetTestDB()
+	require.NotEqual(t, db.ID, database.GetID())
+	require.NoError(t, txn.Commit(ctx))
+	tae.Catalog.GCByTS(ctx, tae.TxnMgr.Now())
+	require.False(t, isOpen())
+	_, err = tae.Catalog.OpenDatabase(ctx, db.ID)
+	missing(err)
 }
 
 func mustStart(t *testing.T, tae *testutil.TestEngine) txnif.AsyncTxn {

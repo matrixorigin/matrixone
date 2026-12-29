@@ -2295,10 +2295,14 @@ func (c *checkpointCleaner) decideUnpublishedObjectCleanup(
 		return ioutil.RetryUnpublishedObjectCleanup, err
 	}
 	tables := c.checkpointCli.GetCatalog()
-	db, err := tables.GetDatabaseByID(object.DBID)
-	if err != nil {
+	db, err := tables.OpenDatabase(c.ctx, object.DBID)
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 		return ioutil.DeleteUnpublishedObject, nil
 	}
+	if err != nil {
+		return ioutil.RetryUnpublishedObjectCleanup, err
+	}
+	defer db.Unpin()
 	table, err := tables.OpenTable(c.ctx, db, db.GetTenantID(), "", object.TableID, types.TS{})
 	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 		return ioutil.DeleteUnpublishedObject, nil

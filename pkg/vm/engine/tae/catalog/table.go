@@ -66,11 +66,7 @@ type TableEntry struct {
 	// merge-notification consumers distinguish rollback from pending registration.
 	createRolledBack atomic.Bool
 
-	// pins is the number of users that need the entry in the catalog.
-	pins atomic.Int64
-	// used is set when a pin is released, and cleared to find tables that are
-	// not used. See Catalog.UnloadTables.
-	used atomic.Bool
+	pinCount
 	// mergeIdle is set while the merge scheduler has nothing to do for the table.
 	mergeIdle atomic.Bool
 	// fromPublication caches TNMergeTable.IsFromPublication: 0 is not known.

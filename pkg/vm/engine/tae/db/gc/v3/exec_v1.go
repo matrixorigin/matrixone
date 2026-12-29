@@ -337,11 +337,7 @@ func makeTableExists(
 		if cat == nil {
 			return false, nil
 		}
-		db, err := cat.GetDatabaseByID(dbID)
-		if err != nil {
-			return false, nil
-		}
-		table, exists, err := lookup.Get(ctx, db, tableID)
+		table, exists, err := lookup.Get(ctx, dbID, tableID)
 		if err != nil || table == nil {
 			return exists, err
 		}

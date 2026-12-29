@@ -70,6 +70,7 @@ type DBEntry struct {
 	*DBNode
 	fullName string
 	isSys    bool
+	pinCount // who adds a table needs a pin
 
 	entries map[uint64]*linkedlist.GenericDLNode[*TableEntry]
 	// nameNodes[ABC] is a linked list of all table entries had been once named as ABC

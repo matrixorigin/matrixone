@@ -202,6 +202,7 @@ func (h *Handle) scanScopedChangedTables(
 	}
 
 	verifiedDatabases := make(map[uint64]struct{})
+	databases := h.db.Catalog.NewTableLookup()
 	if err := h.db.LogtailMgr.GetReader(nextChangeTimestamp(previous), to).ForEachDirtyTable(chargeLogtail, func(record model.TableRecord) error {
 		account, ok := dbAccounts[record.DbID]
 		if !ok {
@@ -215,11 +216,11 @@ func (h *Handle) scanScopedChangedTables(
 			if err := chargeLogtail(); err != nil {
 				return err
 			}
-			database, err := h.db.Catalog.GetDatabaseByID(record.DbID)
-			if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			actual, exists, err := databases.Account(ctx, record.DbID)
+			if err == nil && !exists {
 				return moerr.NewChangeWatchRetry(ctx, "scoped changed-table database left the TN catalog during query")
 			}
-			if err != nil || database.GetTenantID() != account {
+			if err != nil || actual != account {
 				return moerr.NewInternalError(ctx, "scoped changed-table database identity could not be verified")
 			}
 			verifiedDatabases[record.DbID] = struct{}{}

@@ -40,6 +40,13 @@ type TableSource interface {
 	TableID(ctx context.Context, db *DBEntry, account uint32, name string) (uint64, error)
 	// TableIDs returns the IDs of all tables.
 	TableIDs(ctx context.Context) (*roaring64.Bitmap, error)
+	// LoadDatabase builds the entry of a database and does not add it to the
+	// catalog. A database that does not exist is ExpectedEOB.
+	LoadDatabase(ctx context.Context, id uint64) (*DBEntry, error)
+	// DatabaseID returns the ID of the database with the name, or ExpectedEOB.
+	DatabaseID(ctx context.Context, account uint32, name string) (uint64, error)
+	// Databases returns the IDs of all databases with their accounts.
+	Databases(ctx context.Context) (map[uint64]uint32, error)
 }
 
 type tableOpener struct {
@@ -124,38 +131,18 @@ func (o *tableOpener) load(f func(ctx context.Context) error) error {
 	return err
 }
 
-// unloadedTable is the number of pins of an entry that is not in the catalog
-// any more. Such an entry cannot be pinned again.
-const unloadedTable = -1
-
-// tryPin keeps the entry in the catalog until Unpin. It returns false if the
-// entry was unloaded.
-func (entry *TableEntry) tryPin() bool {
-	for {
-		pins := entry.pins.Load()
-		if pins == unloadedTable {
-			return false
-		}
-		if entry.pins.CompareAndSwap(pins, pins+1) {
-			return true
-		}
+// loadOnce runs f as work of the catalog, once for all callers that use the same
+// key at the same time. It returns the cause of ctx if ctx ends first.
+func (o *tableOpener) loadOnce(ctx context.Context, key string, f func(ctx context.Context) error) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
-}
-
-// Unpin releases one pin.
-func (entry *TableEntry) Unpin() {
-	// Set it first: who sees no pin must see that the table was used.
-	if !entry.used.Load() {
-		entry.used.Store(true)
-	}
-	entry.unpinUnused()
-}
-
-// unpinUnused is Unpin after a use that did not change the table, and that does
-// not count for cache replacement.
-func (entry *TableEntry) unpinUnused() {
-	if entry.pins.Add(-1) < 0 {
-		panic("table " + strconv.FormatUint(entry.ID, 10) + " is unpinned more often than pinned")
+	load := o.loads.DoChan(key, func() (any, error) { return nil, o.load(f) })
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case result := <-load:
+		return result.Err
 	}
 }
 
@@ -173,7 +160,7 @@ func (e *DBEntry) PinTable(id uint64) (*TableEntry, error) {
 }
 
 // OpenTable returns the entry of a table with a pin, and loads it if it is not
-// in the catalog. The name only makes the load faster and can be empty.
+// in the catalog. The caller must have a pin of the database. The name only makes the load faster and can be empty.
 //
 // A loaded entry has only the newest schema. If the snapshot is older than the
 // load, OpenTable checks that the schema is the same in that snapshot, and
@@ -199,33 +186,26 @@ func (catalog *Catalog) OpenTable(
 		if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) || catalog.opener.source == nil {
 			return nil, err
 		}
-		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
-		}
-		load := catalog.opener.loads.DoChan(strconv.FormatUint(id, 10), func() (any, error) {
-			if table, err := db.PinTable(id); err == nil {
-				table.Unpin()
-				return nil, nil
+		if err = catalog.opener.loadOnce(ctx, strconv.FormatUint(id, 10), func(ctx context.Context) error {
+			if _, err := db.GetTableEntryByID(id); err == nil {
+				return nil
 			}
-			return nil, catalog.opener.load(func(ctx context.Context) error {
-				table, err := catalog.opener.source.LoadTable(ctx, db, account, name, id)
-				if err != nil {
-					return err
-				}
-				// The entry is there already if a try to unload it was given up.
-				if err = db.publishLoadedTable(table); moerr.IsMoErrCode(err, moerr.OkExpectedDup) {
-					return nil
-				}
+			// The load can go on after its callers have released their pins.
+			if !db.tryPin() {
+				return moerr.NewInternalErrorf(ctx, "database %d was unloaded", db.ID)
+			}
+			defer db.Unpin()
+			table, err := catalog.opener.source.LoadTable(ctx, db, account, name, id)
+			if err != nil {
 				return err
-			})
-		})
-		select {
-		case <-ctx.Done():
-			return nil, context.Cause(ctx)
-		case result := <-load:
-			if result.Err != nil {
-				return nil, result.Err
 			}
+			// The entry is there already if a try to unload it was given up.
+			if err = db.publishLoadedTable(table); moerr.IsMoErrCode(err, moerr.OkExpectedDup) {
+				return nil
+			}
+			return err
+		}); err != nil {
+			return nil, err
 		}
 	}
 }
@@ -283,18 +263,19 @@ func (catalog *Catalog) KeepTables() (release func()) {
 	return catalog.opener.unloading.RUnlock
 }
 
-// HasUnloadedTables tells if tables were unloaded since the start. Then a visit
-// of the catalog does not see all tables.
+// HasUnloadedTables tells if tables or databases were unloaded since the start.
+// Then a visit of the catalog does not see all tables.
 func (catalog *Catalog) HasUnloadedTables() bool {
 	return catalog.opener.unloaded.Load()
 }
 
-// TableLookup tells which tables exist, open or not. It is for work on many
-// tables: it reads the IDs of all tables once, when the first one is not open.
-// It must be used only for tables that were created before it.
+// TableLookup tells which tables and databases exist, open or not. It is for work
+// on many of them: it reads the IDs of all once, when the first one is not open.
+// It must be used only for those that were created before it.
 type TableLookup struct {
-	catalog *Catalog
-	ids     *roaring64.Bitmap
+	catalog   *Catalog
+	ids       *roaring64.Bitmap
+	databases map[uint64]uint32
 }
 
 func (catalog *Catalog) NewTableLookup() *TableLookup {
@@ -303,12 +284,17 @@ func (catalog *Catalog) NewTableLookup() *TableLookup {
 
 // Get returns the entry of the table if it is open. An open table may be dropped.
 // If it is not open, exists tells if there is such a table.
-func (l *TableLookup) Get(ctx context.Context, db *DBEntry, id uint64) (table *TableEntry, exists bool, err error) {
-	if table, err = db.GetTableEntryByID(id); err == nil {
-		return table, true, nil
-	}
-	if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+func (l *TableLookup) Get(ctx context.Context, dbID, id uint64) (table *TableEntry, exists bool, err error) {
+	if _, exists, err = l.Account(ctx, dbID); err != nil || !exists {
 		return nil, false, err
+	}
+	if db, err := l.catalog.GetDatabaseByID(dbID); err == nil {
+		if table, err = db.GetTableEntryByID(id); err == nil {
+			return table, true, nil
+		}
+		if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+			return nil, false, err
+		}
 	}
 	// Without unloading, all tables are open.
 	if !l.catalog.HasUnloadedTables() {
@@ -320,6 +306,23 @@ func (l *TableLookup) Get(ctx context.Context, db *DBEntry, id uint64) (table *T
 		}
 	}
 	return nil, l.ids.Contains(id), nil
+}
+
+// Account returns the account of a database. An open database may be dropped.
+func (l *TableLookup) Account(ctx context.Context, dbID uint64) (account uint32, exists bool, err error) {
+	if db, err := l.catalog.GetDatabaseByID(dbID); err == nil {
+		return db.GetTenantID(), true, nil
+	}
+	if !l.catalog.HasUnloadedTables() {
+		return 0, false, nil
+	}
+	if l.databases == nil {
+		if l.databases, err = l.catalog.opener.source.Databases(ctx); err != nil {
+			return 0, false, err
+		}
+	}
+	account, exists = l.databases[dbID]
+	return account, exists, nil
 }
 
 // OpenTableByName is OpenTable for a table that is known by its name.
@@ -334,11 +337,6 @@ func (catalog *Catalog) OpenTableByName(
 		return nil, err
 	}
 	return catalog.OpenTable(ctx, db, account, name, id, snapshot)
-}
-
-// ClearUsed tells if the table was used since the last call.
-func (entry *TableEntry) ClearUsed() bool {
-	return entry.used.Load() && entry.used.Swap(false)
 }
 
 // CanUnload is false for tables that are pinned or always open, and for tables
@@ -412,7 +410,7 @@ func (e *DBEntry) unloadTable(table *TableEntry, ok func() bool) bool {
 		e.Lock()
 		defer e.Unlock()
 		node := e.entries[table.ID]
-		if node == nil || node.GetPayload() != table || !ok() || !table.pins.CompareAndSwap(0, unloadedTable) {
+		if node == nil || node.GetPayload() != table || !ok() || !table.pins.CompareAndSwap(0, unloadedEntry) {
 			return false
 		}
 		if !ok() {

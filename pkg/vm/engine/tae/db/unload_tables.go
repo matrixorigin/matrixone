@@ -31,15 +31,22 @@ import (
 const unloadTablesInterval = 5 * time.Second
 
 // UnloadTables unloads tables that were not used since the last call, if the
-// open tables need more memory than budget. It returns the estimated memory of
-// the open tables before that, and how many were unloaded.
+// open tables and databases need more memory than budget. If that is not enough, it
+// also unloads databases that were not used and have no open table. It returns the
+// estimated memory before that, and how many tables were unloaded.
 //
 // Only tables that did not change after the last finished checkpoint can be
 // unloaded. If there are too few, the next checkpoint makes more of them clean.
 func (db *DB) UnloadTables(budget int) (size, unloaded int) {
 	start := time.Now()
 	var tables []*catalog.TableEntry
+	var databases []*catalog.DBEntry
 	visitor := &catalog.LoopProcessor{}
+	visitor.DatabaseFn = func(database *catalog.DBEntry) error {
+		size += database.MemorySize()
+		databases = append(databases, database)
+		return nil
+	}
 	visitor.TableFn = func(table *catalog.TableEntry) error {
 		size += table.MemorySize()
 		tables = append(tables, table)
@@ -55,8 +62,17 @@ func (db *DB) UnloadTables(budget int) (size, unloaded int) {
 			candidates = append(candidates, table)
 		}
 	}
+	unusedDatabases := databases[:0]
+	open := len(databases)
+	for _, database := range databases {
+		if !database.ClearUsed() {
+			unusedDatabases = append(unusedDatabases, database)
+		}
+	}
 	// Leave some room, so that not each call has to unload tables.
-	unloaded, freed := db.Catalog.UnloadTables(candidates, size-budget/10*9, db.changedSinceCheckpoint)
+	excess := size - budget/10*9
+	unloaded, freed := db.Catalog.UnloadTables(candidates, excess, db.changedSinceCheckpoint)
+	unloadedDatabases := db.Catalog.UnloadDatabases(unusedDatabases, excess-freed)
 	logutil.Info("Catalog-Unload-Tables",
 		zap.Int("open", len(tables)),
 		zap.Int("size", size),
@@ -64,6 +80,8 @@ func (db *DB) UnloadTables(budget int) (size, unloaded int) {
 		zap.Int("candidates", len(candidates)),
 		zap.Int("unloaded", unloaded),
 		zap.Int("freed", freed),
+		zap.Int("open-databases", open),
+		zap.Int("unloaded-databases", unloadedDatabases),
 		zap.Duration("duration", time.Since(start)))
 	return size, unloaded
 }

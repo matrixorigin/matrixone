@@ -327,18 +327,11 @@ func (catalog *Catalog) RemoveDBEntry(database *DBEntry) error {
 		zap.String("db", database.String()),
 	)
 	catalog.Lock()
-	if n, ok := catalog.entries[database.ID]; !ok {
+	if catalog.entries[database.ID] == nil {
 		catalog.Unlock()
 		return moerr.NewBadDBNoCtx(database.GetName())
-	} else {
-		nn := catalog.nameNodes[database.GetFullName()]
-		nn.DeleteNode(database.ID)
-		catalog.link.Delete(n)
-		if nn.Length() == 0 {
-			delete(catalog.nameNodes, database.GetFullName())
-		}
-		delete(catalog.entries, database.ID)
 	}
+	catalog.removeEntryLocked(database)
 	catalog.Unlock()
 
 	// Dropping a database does not mark each child table dropped. Catalog GC
@@ -355,6 +348,16 @@ func (catalog *Catalog) RemoveDBEntry(database *DBEntry) error {
 		table.retireAObjectMetrics()
 	}
 	return nil
+}
+
+func (catalog *Catalog) removeEntryLocked(database *DBEntry) {
+	names := catalog.nameNodes[database.GetFullName()]
+	names.DeleteNode(database.ID)
+	if names.Length() == 0 {
+		delete(catalog.nameNodes, database.GetFullName())
+	}
+	catalog.link.Delete(catalog.entries[database.ID])
+	delete(catalog.entries, database.ID)
 }
 
 // DropDBEntry attach a drop mvvc node the entry.

@@ -39,7 +39,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
-	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -187,14 +186,8 @@ func getChangedListFromCheckpoints(
 ) (accIds, dbIds, tblIds []uint64, oldest types.TS, err error) {
 
 	var (
-		dbEntry *catalog2.DBEntry
+		databases = h.GetDB().Catalog.NewTableLookup()
 	)
-
-	logErr := func(e error, hint string) {
-		logutil.Info("handle get changed table list from ckp failed",
-			zap.Error(e),
-			zap.String("hint", hint))
-	}
 
 	ckp := h.GetDB().BGCheckpointRunner.MaxCheckpoint()
 	if ckp == nil {
@@ -281,15 +274,14 @@ func getChangedListFromCheckpoints(
 				if !isTheTblIWant(tblIds, tid, commit) {
 					return nil
 				}
-				dbEntry, err = h.GetDB().Catalog.GetDatabaseByID(dbid)
-				if err != nil {
-					logErr(err, fmt.Sprintf("get db entry failed: %d", dbid))
-					return nil
+				account, exists, err := databases.Account(ctx, dbid)
+				if err != nil || !exists {
+					return err
 				}
 
 				tblIds = append(tblIds, tid)
 				dbIds = append(dbIds, dbid)
-				accIds = append(accIds, uint64(dbEntry.GetTenantID()))
+				accIds = append(accIds, uint64(account))
 				return nil
 			},
 		); err != nil {
@@ -379,9 +371,9 @@ func getChangedListFromDirtyTree(
 ) (accIds, dbIds, tblIds []uint64, err error) {
 
 	var (
-		dbEntry  *catalog2.DBEntry
-		truncate = h.db.LogtailMgr.GetTruncateTS()
-		reader   *logtail.Reader
+		databases = h.GetDB().Catalog.NewTableLookup()
+		truncate  = h.db.LogtailMgr.GetTruncateTS()
+		reader    *logtail.Reader
 	)
 
 	if truncate.GT(&from) {
@@ -401,14 +393,17 @@ func getChangedListFromDirtyTree(
 			continue
 		}
 
-		dbEntry, err = h.GetDB().Catalog.GetDatabaseByID(v.DbID)
+		account, exists, err := databases.Account(ctx, v.DbID)
 		if err != nil {
+			return nil, nil, nil, err
+		}
+		if !exists {
 			continue
 		}
 
 		tblIds = append(tblIds, v.ID)
 		dbIds = append(dbIds, v.DbID)
-		accIds = append(accIds, uint64(dbEntry.GetTenantID()))
+		accIds = append(accIds, uint64(account))
 	}
 
 	return

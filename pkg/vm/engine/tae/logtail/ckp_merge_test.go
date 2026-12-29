@@ -221,7 +221,7 @@ func TestMergeOpensFilesWhenReached(t *testing.T) {
 		{drops[:1], 1, objects},
 		{drops, 3, objects + 3},
 	} {
-		m := &checkpointMerger{catalog: c, fs: fs, data: NewCheckpointData_V2(engine.CheckpointAllocator, 1<<20, fs)}
+		m := &checkpointMerger{catalog: c, tables: c.NewTableLookup(), fs: fs, data: NewCheckpointData_V2(engine.CheckpointAllocator, 1<<20, fs)}
 		require.NoError(t, m.merge(ctx, tc.chain))
 		require.LessOrEqual(t, m.maxOpen, tc.maxRuns)
 		location, _, err := m.data.Sync(ctx, fs)

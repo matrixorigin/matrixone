@@ -256,11 +256,7 @@ func (m *checkpointMerger) writeObject(ctx context.Context, row checkpointRow) e
 // isDropped tells if the table was dropped before the threshold. Such a table
 // may be gone from the catalog.
 func (m *checkpointMerger) isDropped(ctx context.Context, dbID, tableID uint64) (bool, error) {
-	db, err := m.catalog.GetDatabaseByID(dbID)
-	if err != nil {
-		return true, nil
-	}
-	table, exists, err := m.tables.Get(ctx, db, tableID)
+	table, exists, err := m.tables.Get(ctx, dbID, tableID)
 	if err != nil || !exists {
 		return true, err
 	}
@@ -269,7 +265,11 @@ func (m *checkpointMerger) isDropped(ctx context.Context, dbID, tableID uint64) 
 		defer entry.RUnlock()
 		return entry.DeleteBeforeLocked(m.threshold)
 	}
-	return dropped(db.BaseEntryImpl) || table != nil && dropped(table.BaseEntryImpl), nil
+	if table != nil && dropped(table.BaseEntryImpl) {
+		return true, nil
+	}
+	db, err := m.catalog.GetDatabaseByID(dbID)
+	return err == nil && dropped(db.BaseEntryImpl), nil
 }
 
 func (m *checkpointMerger) write(ctx context.Context, row *checkpointRow) (err error) {

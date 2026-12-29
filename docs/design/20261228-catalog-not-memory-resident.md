@@ -297,7 +297,13 @@ A table that nobody opens is not checked for merges. That is right: its objects 
 
 `latestKnownDMLPrepare` is the only value that is in no checkpoint. On unload it is merged into a fixed array of timestamps, indexed by a hash of the table ID. A load starts from that value. A collision can only make an `AUTO_INCREMENT` reset retry with a newer snapshot.
 
-**6. Databases** need about 1 KB each, and 100,000 databases would need about 100 MB. A database is loaded with its first table and unloaded with its last one. It no longer lists all its tables: `DROP DATABASE` and name conflicts read `mo_tables`.
+**6. Databases** (4.4.3) need about 1 KB each, and 100,000 databases would need about 100 MB. A database follows the rules of tables: it has pins and a used mark, and the same job unloads it, after its last table. It is opened by its ID with a scan of the ID column of `mo_database` (13 blocks for 100,000 databases), or by its name with the primary key.
+
+- A transaction pins the databases that it uses. An open table keeps its database in the catalog. A load of a table has its own pin, because it can go on after its callers gave up.
+- A database is never altered, and its row has all that the entry has. So it does not need a finished checkpoint before it is unloaded.
+- `CREATE DATABASE` with the name of a closed database fails on the primary key of `mo_database`.
+- Work on many databases (global checkpoint, disk GC, list of changed tables) does not open them. It reads the IDs and accounts of all databases once.
+- A restart replays all databases, and the job unloads them afterwards.
 
 **7. Restart** (4.5). The start replays the object lists of the catalog tables, and all databases. Then it applies the log. The first change of a table opens it, as of the end of the last checkpoint. Loads start as soon as a transaction is read from the log, 32 at a time, while earlier transactions are applied. Only the goroutine that applies the log adds tables to the catalog, so the order stays that of the log. A table that the log creates is looked up too: the log is applied again after each restart, and the table can be in the checkpoint.
 
