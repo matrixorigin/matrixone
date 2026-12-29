@@ -347,7 +347,7 @@ func (c *Compile) admitDropLifecycleRCWithDomain(tables []*plan.DropTable, datab
 		return nil, false, err
 	}
 	rootIDs := dropLifecycleBranchRoots(before, tables, database)
-	needsExclusiveGate, err := c.dropRootsHaveAlterLineageRC(rootIDs)
+	needsExclusiveGate, err := c.dropNeedsExclusiveSnapshotGateRC(rootIDs)
 	if err != nil {
 		return nil, false, err
 	}
@@ -367,7 +367,7 @@ func (c *Compile) admitDropLifecycleRCWithDomain(tables []*plan.DropTable, datab
 	// competing holder causes a terminal lock conflict and whole-txn rollback;
 	// queuing an upgrade after D could form a wait cycle.
 	if !needsExclusiveGate {
-		participates, err := c.dropRootsHaveAlterLineageRC(dropLifecycleBranchRoots(after, tables, database))
+		participates, err := c.dropNeedsExclusiveSnapshotGateRC(dropLifecycleBranchRoots(after, tables, database))
 		if err != nil {
 			return nil, false, err
 		}
@@ -381,9 +381,16 @@ func (c *Compile) admitDropLifecycleRCWithDomain(tables []*plan.DropTable, datab
 	return after, needsExclusiveGate, nil
 }
 
-func (c *Compile) dropRootsHaveAlterLineageRC(ids []uint64) (bool, error) {
+func (c *Compile) dropNeedsExclusiveSnapshotGateRC(ids []uint64) (bool, error) {
 	if len(ids) == 0 {
 		return false, nil
+	}
+	if len(ids) == 1 {
+		dag, err := c.loadTableLineage(ids[0])
+		if err != nil {
+			return false, err
+		}
+		return dag.NeedsSynchronousRebuildReclaim(ids), nil
 	}
 	hasBranch, err := c.databaseHasBranchLineageRC(ids)
 	if err != nil || !hasBranch {
@@ -393,7 +400,7 @@ func (c *Compile) dropRootsHaveAlterLineageRC(ids []uint64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return dag.ComponentsHaveAlterLineage(ids), nil
+	return dag.NeedsSynchronousRebuildReclaim(ids), nil
 }
 
 func dropLifecycleBranchRoots(domain map[uint64]dropLifecycleIdentity, tables []*plan.DropTable, database string) []uint64 {

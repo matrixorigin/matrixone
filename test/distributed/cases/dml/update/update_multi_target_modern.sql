@@ -63,6 +63,97 @@ SET
 SELECT id, x, y FROM multi_update_target_a ORDER BY id;
 SELECT id, x, y FROM multi_update_target_b ORDER BY id;
 
+-- #36768: group 2 has no b row. Only a.x is assigned there, so its two lookup rows are harmless.
+CREATE TABLE multi_update_lookup (grp INT, v BIGINT);
+INSERT INTO multi_update_lookup VALUES (1, 41), (2, 51), (2, 52);
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp
+SET a.x = a.x + 10,
+    b.y = (SELECT v FROM multi_update_lookup l WHERE l.grp = a.grp);
+SELECT id, x, y FROM multi_update_target_a ORDER BY id;
+SELECT id, x, y FROM multi_update_target_b ORDER BY id;
+
+-- The same lookup must raise 1242 once b has a target in group 2. Neither table may change.
+UPDATE multi_update_target_b SET grp = 2 WHERE id = 30;
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp
+SET a.x = a.x + 10,
+    b.y = (SELECT v FROM multi_update_lookup l WHERE l.grp = a.grp);
+SELECT id, x, y FROM multi_update_target_a ORDER BY id;
+SELECT id, x, y FROM multi_update_target_b ORDER BY id;
+
+-- A skipped CASE branch also must not check scalar cardinality.
+UPDATE multi_update_target_a a
+JOIN multi_update_target_b b ON a.grp = b.grp
+SET b.y = CASE WHEN a.grp = 1 THEN (SELECT v FROM multi_update_lookup l WHERE l.grp = a.grp) ELSE 61 END;
+SELECT id, x, y FROM multi_update_target_b ORDER BY id;
+
+-- A throwing EXISTS filter must run only when the assignment is needed.
+UPDATE multi_update_lookup SET v = -9223372036854775808 WHERE grp = 2;
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp AND b.id <> 30
+SET a.y = a.y + 1,
+    b.y = IF(EXISTS (SELECT 1 FROM multi_update_lookup l WHERE l.grp = a.grp AND ABS(l.v) > 0), 1, 0)
+WHERE a.grp = 2;
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp
+SET a.y = a.y + 1,
+    b.y = IF(EXISTS (SELECT 1 FROM multi_update_lookup l WHERE l.grp = a.grp AND ABS(l.v) > 0), 1, 0)
+WHERE a.grp = 2;
+SELECT a.y AS ay, b.y AS by_value FROM multi_update_target_a a JOIN multi_update_target_b b ON a.grp = b.grp WHERE a.grp = 2;
+DROP TABLE multi_update_lookup;
+
+-- The implicit comparison cast must run only for a selected b row.
+CREATE TABLE multi_update_comparison (
+    v VARCHAR(16), j JSON,
+    ci_label ENUM('Red','Green') COLLATE utf8mb4_general_ci,
+    bin_label ENUM('Red','Green') COLLATE utf8mb4_bin
+);
+INSERT INTO multi_update_comparison VALUES ('abc', '2', 'Red', 'Red');
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp AND b.id <> 30
+SET a.y = a.y + 1,
+    b.y = IF(a.grp IN (SELECT v FROM multi_update_comparison), 1, 0)
+WHERE a.grp = 2;
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp
+SET a.y = a.y + 2,
+    b.y = IF(a.grp IN (SELECT v FROM multi_update_comparison), 1, 0)
+WHERE a.grp = 2;
+SELECT a.y AS ay, b.y AS by_value FROM multi_update_target_a a JOIN multi_update_target_b b ON a.grp = b.grp WHERE a.grp = 2;
+UPDATE multi_update_comparison SET v = '2';
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp
+SET a.y = a.y + 3,
+    b.y = IF(a.grp IN (SELECT v FROM multi_update_comparison), 1, 0)
+WHERE a.grp = 2;
+SELECT a.y AS ay, b.y AS by_value FROM multi_update_target_a a JOIN multi_update_target_b b ON a.grp = b.grp WHERE a.grp = 2;
+
+-- BOOL = JSON compares true to a nonzero JSON number without an explicit cast.
+CREATE TABLE multi_update_probe (flag BOOL, y INT, code CHAR(4));
+INSERT INTO multi_update_probe VALUES (TRUE, 0, 'keep');
+UPDATE multi_update_probe p
+JOIN multi_update_target_b b ON b.id = 30
+SET p.y = 9,
+    b.y = IF(p.flag IN (SELECT j FROM multi_update_comparison), 2, 0);
+SELECT p.y AS py, b.y AS by_value FROM multi_update_probe p JOIN multi_update_target_b b ON b.id = 30;
+
+-- Only the general-ci ENUM label matches RED when SET uses a dependent comparison.
+UPDATE multi_update_probe p
+JOIN multi_update_target_b b ON b.id = 30
+SET p.y = IF('RED' IN (SELECT ci_label FROM multi_update_comparison), 1, 0),
+    b.y = IF('RED' IN (SELECT bin_label FROM multi_update_comparison), 1, 0);
+SELECT p.y AS py, b.y AS by_value FROM multi_update_probe p JOIN multi_update_target_b b ON b.id = 30;
+
+-- Explicit COLLATE must preserve the comparison slot types and the packed CHAR in the write.
+UPDATE multi_update_probe p
+JOIN multi_update_target_b b ON b.id = 30
+SET p.y = IF('Red' COLLATE utf8mb4_bin IN (SELECT bin_label FROM multi_update_comparison), 2, 0),
+    b.y = b.y + 1;
+SELECT p.y AS py, b.y AS by_value FROM multi_update_probe p JOIN multi_update_target_b b ON b.id = 30 WHERE p.code = 'keep';
+DROP TABLE multi_update_probe;
+DROP TABLE multi_update_comparison;
+
 DROP TABLE multi_update_target_a;
 DROP TABLE multi_update_target_b;
 
