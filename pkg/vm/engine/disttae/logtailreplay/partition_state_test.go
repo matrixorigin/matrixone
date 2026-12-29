@@ -3436,6 +3436,7 @@ func TestCheckpointDurableAppendableObjectReplay(t *testing.T) {
 			require.Equal(t, 0, index.Len(), "zero-sized creation has no durable rows")
 			require.NoError(t, objectio.SetObjectStatsSize(&entry.ObjectStats, 1000))
 			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
 			live := batch.NewWithSize(10)
 			defer live.Clean(mp)
 			for i := range live.Vecs {
