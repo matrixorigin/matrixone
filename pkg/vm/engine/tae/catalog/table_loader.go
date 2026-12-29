@@ -31,8 +31,9 @@ import (
 // TableLoader builds the entry of one table from the system tables and from the
 // objects in the checkpoints, like a restart does for all tables.
 type TableLoader struct {
-	// Scan visits the rows of a system table whose primary key begins with prefix.
-	Scan func(ctx context.Context, table *TableEntry, txn txnif.AsyncTxn, prefix []byte,
+	// Scan visits the rows of a system table that have the key in a column. For
+	// a column of strings the key is a prefix.
+	Scan func(ctx context.Context, table *TableEntry, txn txnif.AsyncTxn, column string, key []byte,
 		visit func(*batch.BatchWithDeletes, int) error) error
 	// Objects visits the objects of a table in the checkpoints, oldest first.
 	Objects func(ctx context.Context, tableID uint64,
@@ -40,8 +41,12 @@ type TableLoader struct {
 }
 
 // find calls visit with the row of the table in mo_tables, or returns ExpectedEOB.
-// The rows are sorted by account, database and table name, so it reads little if
-// the name is right, and the rows of the database otherwise.
+// It looks for the row where it is cheap to find first: by the name, which can be
+// missing or out of date, then through the index of mo_tables by logical ID. An
+// ALTER TABLE that copies the table gives it a new ID and keeps the logical ID,
+// and tables from before the index are not in it. For these it reads the rows of
+// the database, which are next to each other. The system database has tables of
+// all accounts, so there it reads the ID column of mo_tables.
 func (l *TableLoader) find(
 	ctx context.Context, txn txnif.AsyncTxn, db *DBEntry, account uint32, name string, id uint64,
 	visit func(replayBatch, int) error,
@@ -50,18 +55,9 @@ func (l *TableLoader) find(
 	if err != nil {
 		return err
 	}
-	prefixes := make([][]byte, 0, 3)
-	if name != "" {
-		prefixes = append(prefixes, tableKeyPrefix(account, db.GetName(), name))
-	}
-	prefixes = append(prefixes, tableKeyPrefix(account, db.GetName()))
-	if db.IsSystemDB() {
-		// It has tables of all accounts, and the caller may not know which one.
-		prefixes = append(prefixes, nil)
-	}
 	found := false
-	for _, prefix := range prefixes {
-		if err = l.Scan(ctx, tables, txn, prefix, func(rows *batch.BatchWithDeletes, row int) error {
+	scan := func(column string, key []byte) error {
+		return l.Scan(ctx, tables, txn, column, key, func(rows *batch.BatchWithDeletes, row int) error {
 			bat := replayBatch{rows, tables.GetLastestSchema(false)}
 			if err := requireReplayFields(bat, row, pkgcatalog.SystemRelAttr_ID, pkgcatalog.SystemRelAttr_Name); err != nil {
 				return err
@@ -74,11 +70,45 @@ func (l *TableLoader) find(
 			}
 			found = true
 			return visit(bat, row)
-		}); err != nil || found {
+		})
+	}
+	if name != "" {
+		if err = scan(pkgcatalog.SystemRelAttr_CPKey, tableKeyPrefix(account, db.GetName(), name)); err != nil || found {
 			return err
 		}
 	}
+	key, err := l.keyByLogicalID(ctx, txn, db.catalog, id)
+	if err != nil {
+		return err
+	}
+	if key != nil {
+		if err = scan(pkgcatalog.SystemRelAttr_CPKey, key); err != nil || found {
+			return err
+		}
+	}
+	if db.IsSystemDB() {
+		err = scan(pkgcatalog.SystemRelAttr_ID, types.EncodeUint64(&id))
+	} else {
+		err = scan(pkgcatalog.SystemRelAttr_CPKey, tableKeyPrefix(account, db.GetName()))
+	}
+	if err != nil || found {
+		return err
+	}
 	return moerr.GetOkExpectedEOB()
+}
+
+// keyByLogicalID returns the primary key in mo_tables of the table with the
+// logical ID, or nil if the index does not have it.
+func (l *TableLoader) keyByLogicalID(ctx context.Context, txn txnif.AsyncTxn, c *Catalog, id uint64) (key []byte, err error) {
+	index, err := l.systemTable(c, pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID)
+	if err != nil {
+		return nil, err
+	}
+	err = l.Scan(ctx, index, txn, pkgcatalog.IndexTableIndexColName, types.EncodeUint64(&id), func(rows *batch.BatchWithDeletes, row int) error {
+		key = bytes.Clone(replayBytes(replayBatch{rows, index.GetLastestSchema(false)}, pkgcatalog.IndexTablePrimaryColName, row))
+		return nil
+	})
+	return key, err
 }
 
 func (l *TableLoader) systemTable(c *Catalog, id uint64) (*TableEntry, error) {
@@ -130,7 +160,7 @@ func (l *TableLoader) Load(
 		return nil, err
 	}
 	key := tableKeyPrefix(table.schema.AcInfo.TenantID, db.GetName(), table.schema.Name)
-	if err = l.Scan(ctx, columns, txn, key, func(rows *batch.BatchWithDeletes, row int) error {
+	if err = l.Scan(ctx, columns, txn, pkgcatalog.SystemColAttr_CPKey, key, func(rows *batch.BatchWithDeletes, row int) error {
 		bat := replayBatch{rows, columns.GetLastestSchema(false)}
 		if err := requireReplayFields(bat, row, pkgcatalog.SystemColAttr_RelID); err != nil {
 			return err

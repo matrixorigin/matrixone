@@ -55,7 +55,7 @@ func (db *DB) loadTable(
 	}
 	defer txn.Rollback(ctx)
 	loader := catalog.TableLoader{
-		Scan: tables.ScanSysTableByPrefix,
+		Scan: tables.ScanSysTableByKey,
 		Objects: func(ctx context.Context, table uint64, visit func(int8, objectio.ObjectStats, types.TS, types.TS)) error {
 			return logtail.VisitTableInCheckpoints(ctx, checkpoints, table, db.Opts.Fs, visit)
 		},
@@ -72,6 +72,6 @@ func (db *DB) TableVersion(
 		return 0, err
 	}
 	defer txn.Rollback(ctx)
-	loader := catalog.TableLoader{Scan: tables.ScanSysTableByPrefix}
+	loader := catalog.TableLoader{Scan: tables.ScanSysTableByKey}
 	return loader.Version(ctx, txn, database, account, name, id)
 }
