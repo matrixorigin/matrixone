@@ -1788,7 +1788,11 @@ func sameGeneratedOperand(a, b *plan.Expr, src, dst []*ColDef) bool {
 	if x == nil || y == nil {
 		return sameTableDumpBoundExpression(a, b)
 	}
-	if x.Func.GetObj() != y.Func.GetObj() || len(x.Args) != len(y.Args) {
+	// Rebinding can select another overload of the same SQL function.
+	// Compare the function family and keep argument order significant.
+	oldID, _ := function.DecodeOverloadID(x.Func.GetObj())
+	newID, _ := function.DecodeOverloadID(y.Func.GetObj())
+	if oldID != newID || len(x.Args) != len(y.Args) {
 		return false
 	}
 	for i := range x.Args {
