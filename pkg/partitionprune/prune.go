@@ -119,7 +119,10 @@ func route(
 	}
 	for row, found := range seen {
 		if !found && (identity == nil || !identity.IsNull(uint64(row))) {
-			return moerr.NewInvalidInput(proc.Ctx, "Table has no partition for value from column_list")
+			return moerr.WithMySQLDiagnostic(
+				moerr.NewInvalidInput(proc.Ctx, "Table has no partition for value from column_list"),
+				moerr.ER_NO_PARTITION_FOR_GIVEN_VALUE, "HY000",
+			)
 		}
 	}
 	return nil

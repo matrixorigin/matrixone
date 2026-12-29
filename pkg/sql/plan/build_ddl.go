@@ -32,6 +32,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -4717,6 +4718,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			dialect.MYSQL,
 			tree.WithQuoteIdentifier(),
 			tree.WithSingleQuoteString(),
+			tree.WithReplayableComparisonOps(),
 		),
 	}
 	colMap := make(map[string]*ColDef)
@@ -6155,10 +6157,46 @@ func constructAddedPartitionDefs(
 
 	switch ct.PartitionOption.PartBy.PType.(type) {
 	case *tree.RangeType, *tree.ListType:
-		originParts := ct.PartitionOption.Partitions
 		newParts := clause.Partitions
 		if len(newParts) == 0 {
-			return nil, nil
+			return nil, moerr.NewErrAddPartitionNoNewPartition(ctx.GetContext())
+		}
+
+		// ADD and DROP update the partition catalog, not the parent CREATE.
+		// Check new members and range bounds against the current layout.
+		originParts := ct.PartitionOption.Partitions
+		if tableDef.TblId != 0 && ctx.GetProcess().GetPartitionService().Enabled() {
+			proc := ctx.GetProcess()
+			meta, err := proc.GetPartitionService().GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
+			if err != nil {
+				return nil, err
+			}
+			if len(meta.Partitions) == 0 {
+				return nil, moerr.NewErrPartitionMgmtOnNonpartitioned(ctx.GetContext())
+			}
+			var sql strings.Builder
+			sql.WriteString("alter table t add partition (")
+			for i, part := range meta.Partitions {
+				if i != 0 {
+					sql.WriteString(", ")
+				}
+				sql.WriteString("partition " + sqlquote.Ident(part.Name) + " " + part.ExprStr)
+			}
+			sql.WriteByte(')')
+			live, err := parsers.ParseOneWithSQLMode(ctx.GetContext(), dialect.MYSQL, sql.String(), ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
+			if err != nil {
+				return nil, err
+			}
+			defer live.Free()
+			alter, ok := live.(*tree.AlterTable)
+			if !ok {
+				return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition metadata")
+			}
+			add, ok := alter.PartitionOption.(*tree.AlterPartitionAddPartitionClause)
+			if !ok || len(add.Partitions) != len(meta.Partitions) {
+				return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definitions")
+			}
+			originParts = add.Partitions
 		}
 
 		merged := make([]*tree.Partition, 0, len(originParts)+len(newParts))

@@ -1120,6 +1120,7 @@ func (s *service) initPartitionService() {
 		s.sqlExecutor,
 		s.storeEngine,
 		sqlplan.ValidatePartitionGeneratedDeclarations,
+		sqlplan.RestorePartitionPredicate,
 	)
 	s.partitionService = partitionservice.NewService(
 		s.getPartitionServiceConfig(),
