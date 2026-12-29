@@ -5273,37 +5273,18 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 	}
 
-	stageNodes := c.queryWorkerStageNodes()
-	buildOpScopes := make([]*Scope, 0, len(stageNodes))
-	probeScopeGroups := c.groupBroadcastProbeScopesByCN(rs, stageNodes)
-
-	if len(rs) > len(stageNodes) || hasMultiScopeGroup(probeScopeGroups) { // probe side is shuffle scopes
-		for _, tmp := range probeScopeGroups {
-			bs := newScope(Remote)
-			bs.NodeInfo = scopeNodeWithMcpu(tmp[0].NodeInfo, 1)
-			bs.Proc = c.proc.NewNoContextChildProc(0)
-			edge := process.NewPipelineEdge(10, 0)
-			bs.Proc.Reg.MergeReceivers = append(bs.Proc.Reg.MergeReceivers, edge)
-
-			mergeOp := merge.NewArgument()
-			c.hasMergeOp = true
-			mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
-			bs.setRootOperator(mergeOp)
-			bs.setRootOperator(constructJoinBuildOperator(c, tmp[0].RootOp, int32(len(tmp))))
-			tmp[0].PreScopes = append(tmp[0].PreScopes, bs)
-			buildOpScopes = append(buildOpScopes, bs)
+	groups := c.groupBroadcastProbeScopesByCN(rs, c.queryWorkerStageNodes())
+	buildOpScopes := make([]*Scope, 0, len(groups))
+	for _, group := range groups {
+		// Each parallel probe releases a reference to the CN-local JoinMap.
+		var consumers int32
+		for _, probe := range group {
+			consumers += int32(probe.NodeInfo.Mcpu)
 		}
-		dispatchArg := constructDispatch(0, buildOpScopes, buildScopes[0], node, false)
-		dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
-		buildScopes[0].setRootOperator(dispatchArg)
-		return rs
-	}
 
-	//broadcast join on multi CN
-
-	for i := range rs {
+		first := group[0]
 		bs := newScope(Remote)
-		bs.NodeInfo = scopeNodeWithMcpu(rs[i].NodeInfo, 1)
+		bs.NodeInfo = scopeNodeWithMcpu(first.NodeInfo, 1)
 		bs.Proc = c.proc.NewNoContextChildProc(0)
 		edge := process.NewPipelineEdge(10, 0)
 		bs.Proc.Reg.MergeReceivers = append(bs.Proc.Reg.MergeReceivers, edge)
@@ -5312,8 +5293,8 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		c.hasMergeOp = true
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		bs.setRootOperator(mergeOp)
-		bs.setRootOperator(constructJoinBuildOperator(c, rs[i].RootOp, int32(rs[i].NodeInfo.Mcpu)))
-		rs[i].PreScopes = append(rs[i].PreScopes, bs)
+		bs.setRootOperator(constructJoinBuildOperator(c, first.RootOp, consumers))
+		first.PreScopes = append(first.PreScopes, bs)
 		buildOpScopes = append(buildOpScopes, bs)
 	}
 
@@ -5356,15 +5337,6 @@ func (c *Compile) groupBroadcastProbeScopesByCN(rs []*Scope, stageNodes engine.N
 	}
 
 	return groups
-}
-
-func hasMultiScopeGroup(groups [][]*Scope) bool {
-	for _, group := range groups {
-		if len(group) > 1 {
-			return true
-		}
-	}
-	return false
 }
 
 func (c *Compile) compileApply(node, right *plan.Node, rs []*Scope) []*Scope {
