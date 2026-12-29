@@ -4368,6 +4368,23 @@ type PartitionOption struct {
 	Partitions []*Partition
 }
 
+// HashKeyPartitionCount includes the implicit single partition when
+// both the count and the individual definitions are omitted.
+func (node *PartitionOption) HashKeyPartitionCount() uint64 {
+	if node.PartBy.Num != 0 {
+		return node.PartBy.Num
+	}
+	return max(1, uint64(len(node.Partitions)))
+}
+
+// HashKeyPartitionName returns the declared name or the implicit pN.
+func (node *PartitionOption) HashKeyPartitionName(i uint64) string {
+	if i < uint64(len(node.Partitions)) {
+		return string(node.Partitions[i].Name)
+	}
+	return fmt.Sprintf("p%d", i)
+}
+
 func (node *PartitionOption) Format(ctx *FmtCtx) {
 	ctx.WriteString("partition by ")
 	node.PartBy.Format(ctx)
