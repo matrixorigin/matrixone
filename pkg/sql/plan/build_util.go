@@ -1778,11 +1778,11 @@ func generatedOperandSQL(ctx context.Context, sql string) (string, bool) {
 }
 
 // The parsed SQL must also match. Compare column names in their respective
-// layouts because COPY can move a column and change temporal precision.
+// layouts because COPY can move a column and change the input type. The fresh binding owns the type.
 func sameGeneratedOperand(a, b *plan.Expr, src, dst []*ColDef) bool {
 	if x, y := a.GetCol(), b.GetCol(); x != nil && y != nil {
 		return x.ColPos >= 0 && int(x.ColPos) < len(src) && y.ColPos >= 0 && int(y.ColPos) < len(dst) &&
-			src[x.ColPos].Name == dst[y.ColPos].Name && x.RelPos == y.RelPos && a.Typ.Id == b.Typ.Id
+			src[x.ColPos].Name == dst[y.ColPos].Name && x.RelPos == y.RelPos
 	}
 	x, y := a.GetF(), b.GetF()
 	if x == nil || y == nil {
