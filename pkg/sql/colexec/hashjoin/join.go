@@ -712,6 +712,9 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				continue
 			}
 
+			if ctr.probeLeftAnti && !residual && hashJoin.DuplicateWarningName != "" && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore() {
+				colexec.RecordOrderedDuplicateWarningForBatch(proc.GetWarningDiagnosticBatch(), ctr.leftBat, int(row), hashJoin.WarningOrdinal, hashJoin.EqConds[0], hashJoin.DuplicateWarningName, hashJoin.DuplicateWarningTypes, ctr.eqCondVecs...)
+			}
 			if ctr.probeHashOnPK {
 				idx1, idx2 := ctr.locateBuildRow(idx)
 				if !residual {
@@ -1093,6 +1096,21 @@ func (ctr *container) syncBitmap(hashJoin *HashJoin, proc *process.Process) erro
 		}
 	}
 
+	if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil && hashJoin.IsRightAnti() && hashJoin.DuplicateWarningName != "" && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore() {
+		var keys []*plan.Expr
+		if len(hashJoin.EqConds) > 1 {
+			keys = hashJoin.EqConds[1]
+		}
+		itr := ctr.rightRowsMatched.Iterator()
+		for itr.HasNext() {
+			idx, offset := ctr.locateBuildRow(int64(itr.Next()))
+			var rejected *batch.Batch
+			if idx >= 0 && idx < int64(len(ctr.rightBats)) {
+				rejected = ctr.rightBats[idx]
+			}
+			colexec.RecordOrderedDuplicateWarningForBatch(warnings, rejected, int(offset), hashJoin.WarningOrdinal, keys, hashJoin.DuplicateWarningName, hashJoin.DuplicateWarningTypes)
+		}
+	}
 	if !hashJoin.IsSemi() {
 		ctr.rightRowsMatched.Negate()
 	}
