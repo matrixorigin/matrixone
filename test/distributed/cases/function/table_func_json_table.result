@@ -16,6 +16,17 @@ select jt.n from json_table('[]', '$[*]' columns(n int path '$')) jt;
 ➤ n[4,32,0]
 select jt.n from json_table(null, '$[*]' columns(n int path '$')) jt;
 ➤ n[4,32,0]
+select jt.n,jt.i,jt.d,jt.x,jt.d_default,jt.x_null from json_table('[true,false,1,0,"true",null]', '$[*]' columns(n for ordinality,i int path '$' null on error,d double path '$' null on error,x decimal(12,2) path '$' default '99' on error,d_default double path '$' default '99' on error,x_null decimal(12,2) path '$' null on error)) jt order by jt.n;
+➤ n[4,32,0]  ¦  i[4,32,0]  ¦  d[8,53,31]  ¦  x[3,12,2]  ¦  d_default[8,53,31]  ¦  x_null[3,12,2]  𝄀
+1  ¦  1  ¦  1.0  ¦  1.00  ¦  1.0  ¦  1.00  𝄀
+2  ¦  0  ¦  0.0  ¦  0.00  ¦  0.0  ¦  0.00  𝄀
+3  ¦  1  ¦  1.0  ¦  1.00  ¦  1.0  ¦  1.00  𝄀
+4  ¦  0  ¦  0.0  ¦  0.00  ¦  0.0  ¦  0.00  𝄀
+5  ¦  null  ¦  null  ¦  99.00  ¦  99.0  ¦  null  𝄀
+6  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select jt.d,jt.x from json_table('["false"]', '$[*]' columns(d double path '$' default 'true' on error,x decimal(12,2) path '$' default 'false' on error)) jt;
+➤ d[8,53,31]  ¦  x[3,12,2]  𝄀
+1.0  ¦  0.00
 select jt.channel from json_table('["alpha","beta"]', '$[*]' columns(channel varchar(150) path '$')) jt order by jt.channel;
 ➤ channel[12,150,0]  𝄀
 alpha  𝄀

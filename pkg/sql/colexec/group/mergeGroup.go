@@ -102,7 +102,7 @@ func (mergeGroup *MergeGroup) Prepare(proc *process.Process) error {
 		return err
 	}
 
-	mergeGroup.ctr.setSpillMem(mergeGroup.SpillMem)
+	mergeGroup.ctr.setSpillMem(mergeGroup.SpillMem, mergeGroup.LocalAutoSpillShares)
 
 	return nil
 }

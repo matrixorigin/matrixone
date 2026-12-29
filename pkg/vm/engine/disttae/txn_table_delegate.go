@@ -504,6 +504,7 @@ func (tbl *txnTableDelegate) GetColumMetadataScanInfo(
 		shardservice.ReadGetColumMetadataScanInfo,
 		func(param *shard.ReadParam) {
 			param.GetColumMetadataScanInfoParam.ColumnName = name
+			param.GetColumMetadataScanInfoParam.NeedNullCounts = needsMetadataScanNullCounts(ctx, name, visitTombstone)
 		},
 		func(resp []byte) {
 			err := m.Unmarshal(resp)
