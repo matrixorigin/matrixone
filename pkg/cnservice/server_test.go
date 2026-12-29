@@ -30,6 +30,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/cnservice/cnclient"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -53,6 +54,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/trace"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/util/address"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
@@ -1243,4 +1246,101 @@ func Test_tenant(t *testing.T) {
 
 	err = sv.UpgradeTenant(ctx, "acc3", 1, true)
 	assert.Error(t, err)
+}
+
+func TestServiceCloseDrainsCDCCleanupBeforeRetiringGCReader(t *testing.T) {
+	moruntime.RunTest(t.Name(), func(rt moruntime.Runtime) {
+		ctrl := gomock.NewController(t)
+		exec := mock_executor.NewMockSQLExecutor(ctrl)
+		locks := mock_lock.NewMockLockService(ctrl)
+		locks.EXPECT().Close().Return(nil).Times(2)
+		hk := &gcReaderKeeper{}
+		txns := mock_frontend.NewMockTxnClient(ctrl)
+		entered, canceled, release, rolledBack := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+		exec.EXPECT().Exec(gomock.Any(), cdc.CDCSQLBuilder.DeleteOrphanWatermarkSQL(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ string, _ executor.Options) (executor.Result, error) {
+				close(entered)
+				<-ctx.Done()
+				close(canceled)
+				<-release
+				close(rolledBack)
+				return executor.Result{}, ctx.Err()
+			})
+		txns.EXPECT().Close().DoAndReturn(func() error {
+			select {
+			case <-rolledBack:
+				return nil
+			default:
+				return errors.New("transaction client closed during CDC rollback")
+			}
+		})
+		txns.EXPECT().MinTimestamp().DoAndReturn(func() timestamp.Timestamp {
+			select {
+			case <-rolledBack:
+				return timestamp.Timestamp{}
+			default:
+				return timestamp.Timestamp{PhysicalTime: 42}
+			}
+		})
+		s := &service{
+			cfg: &Config{UUID: t.Name()}, logger: zap.NewNop(), stopper: stopper.NewStopper(t.Name()),
+			lockService: locks, _txnClient: txns, _hakeeperClient: hk, sqlExecutor: exec,
+			moCluster: clusterservice.NewMOCluster(t.Name(), hk, time.Hour, clusterservice.WithDisableRefresh()),
+		}
+		s.gcReader.Generation = "registered"
+		s.tableDetector = cdc.InitTableDetector(rt, s.sqlExecutor, cdc.WithTableDetectorCleanupPeriod(time.Millisecond))
+		d := cdc.GetTableDetector(t.Name())
+		cb := func(map[uint32]cdc.TblMap) error { return nil }
+		require.True(t, d.RegisterIfAbsent("task", 1, nil, nil, cb))
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cleanup did not start")
+		}
+		runner := &crossDrainingRunner{testRunner: &testRunner{}, started: make(chan struct{}), otherCanceled: make(chan struct{})}
+		s.task.runner = runner
+		releaseRunner := sync.OnceFunc(func() { close(runner.otherCanceled) })
+		defer releaseRunner()
+		closed := make(chan error, 1)
+		go func() { closed <- s.Close() }()
+		select {
+		case <-runner.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("CN did not stop its task runner")
+		}
+		ownerStopped := make(chan struct{})
+		go func() { s.stopper.Stop(); close(ownerStopped) }()
+		select {
+		case <-ownerStopped:
+		case <-time.After(5 * time.Second):
+			t.Fatal("CN stopper did not finish while runner was draining")
+		}
+		// An already claimed task can finish registration until its runner exits.
+		require.True(t, d.RegisterIfAbsent("claimed", 1, nil, nil, cb))
+		releaseRunner()
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("CN did not cancel cleanup")
+		}
+		late := make(chan bool, 1)
+		go func() { late <- d.RegisterIfAbsent("late", 1, nil, nil, cb) }()
+		select {
+		case accepted := <-late:
+			require.False(t, accepted)
+		case <-time.After(5 * time.Second):
+			t.Fatal("late registration blocked on rollback")
+		}
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("CN did not close after rollback")
+		}
+		require.Len(t, hk.updates, 1)
+		require.Equal(t, s.gcReader, hk.updates[0].Reader)
+	})
 }

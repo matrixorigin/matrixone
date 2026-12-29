@@ -874,18 +874,23 @@ func (r *taskRunner) pollWithTimer(
 	}
 }
 
-func (r *taskRunner) enqueue(handler TaskHandler) {
-	r.pendingTaskHandle <- handler
+func (r *taskRunner) enqueue(ctx context.Context, handler TaskHandler) bool {
+	select {
+	case r.pendingTaskHandle <- handler:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
-func (r *taskRunner) newStartTask(t task.DaemonTask) {
+func (r *taskRunner) newStartTask(ctx context.Context, t task.DaemonTask) {
 	dt, err := r.newDaemonTask(t)
 	if err != nil {
 		r.logger.Error("failed to dispatch daemon task",
 			zap.Uint64("task ID", t.ID), zap.Error(err))
 		return
 	}
-	r.enqueue(newStartTask(r, dt))
+	r.enqueue(ctx, newStartTask(r, dt))
 }
 
 func (r *taskRunner) dispatchTaskHandle(ctx context.Context) {
@@ -970,7 +975,9 @@ func (r *taskRunner) dispatchTaskHandle(ctx context.Context) {
 		handlers = append(handlers, newCancelTask(r, t.ID))
 	}
 	for _, h := range handlers {
-		r.enqueue(h)
+		if !r.enqueue(ctx, h) {
+			return
+		}
 	}
 }
 
