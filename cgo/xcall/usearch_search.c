@@ -326,3 +326,14 @@ static size_t exact_search_by_keys(
     }
     return s.size;
 }
+
+XC_EXPORT const char *XCUsearch_Get(usearch_index_t index, usearch_key_t key, void *dst,
+                                    uint64_t bytes, usearch_scalar_kind_t kind) {
+    usearch_error_t error = NULL;
+    size_t dims = usearch_dimensions(index, &error);
+    if (error) return error;
+    if (!bytes || bytes != exact_keys_vector_bytes(kind, dims)) return "usearch dimension not match";
+    size_t found = usearch_get(index, key, 1, dst, kind, &error);
+    if (error) return error;
+    return found == 1 ? NULL : "usearch candidate vector not found";
+}

@@ -63,4 +63,8 @@ XC_EXPORT int32_t XCUsearch_FilteredSearch(XCUsearchSearch *s, uint64_t size, co
 XC_EXPORT int32_t XCUsearch_RankedSearch64(XCUsearchSearch *s, uint64_t size, const void *query,
                                             usearch_key_t *keys, double *distances);
 
+/* Returns NULL on success or a borrowed error message. */
+XC_EXPORT const char *XCUsearch_Get(usearch_index_t index, usearch_key_t key, void *dst,
+                                    uint64_t bytes, usearch_scalar_kind_t kind);
+
 #endif

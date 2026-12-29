@@ -22,7 +22,6 @@ select id from (select id, inner_product(v,'[1,0]') as d from ip64 order by d li
 select id from (select id, inner_product(v,'[1,0]') as d from ip64 order by d limit 3 by rank with option 'mode=auto') a where d < 0;
 select id from (select id, inner_product(v,'[1,0]') as d from ip64 order by d limit 3 by rank with option 'mode=force') a where d < 0;
 
--- Native integer dot products must keep exact zeros through ranking and outer filters.
 create table ipblocks(id bigint primary key, v vecf64(16));
 insert into ipblocks values (-1,'[1,0,0,0,0,0,0,0,-1e-17,-1,1e-17,0,0,0,0,0]');
 create index i_ipblocks using hnsw on ipblocks(v) op_type 'vector_ip_ops' quantization 'float64';
@@ -31,6 +30,13 @@ select id from (select id, inner_product(v,'[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]') 
 select id from (select id, inner_product(v,'[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]') as d from ipblocks order by d limit 1 by rank with option 'mode=force') a where d < 0;
 select id from (select id, inner_product(v,'[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]') as d from ipblocks order by d limit 1 by rank with option 'mode=force') a where d = 0;
 
+-- Cancellation depends on the active CPU kernel. Compare both predicates on the same host.
+create table ipreduce(id bigint primary key, v vecf64(32));
+insert into ipreduce values (-1,'[1,-1.3877787807814457e-17,0,0,-1,1.3877787807814457e-17,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]');
+create index i_ipreduce using hnsw on ipreduce(v) op_type 'vector_ip_ops' quantization 'float64';
+select a.id from (select id, inner_product(v,'[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]') as d from ipreduce order by d limit 1 by rank with option 'mode=auto') a join (select id, inner_product(v,'[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]') as d from ipreduce order by d limit 1 by rank with option 'mode=force') b on a.id = b.id where (a.d < 0) = (b.d < 0) and (a.d = 0) = (b.d = 0);
+
+-- Native integer dot products must keep exact zeros through ranking and outer filters.
 create table intip(id bigint primary key, v vecint8(3));
 insert into intip values (1,'[1,0,0]'),(2,'[-1,0,0]'),(3,'[3,11,-14]');
 create index i_intip using hnsw on intip(v) op_type 'vector_ip_ops';

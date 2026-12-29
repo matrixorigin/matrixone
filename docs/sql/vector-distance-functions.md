@@ -211,7 +211,9 @@ returned score.
 Notes:
 
 - **Precision.** HNSW ranks floating inner products directly by `-dot` and keeps float64 squared L2
-  for float64 indexes during traversal and shard merging. After the merge, floating inner
+  for float64 indexes during traversal. Before merging shards, it reads those candidates from
+  the index and recomputes their scores with the SQL distance kernels on the stored vectors
+  and the query in the same storage format. After the merge, floating inner
   products are rounded to float32 to match scalar `inner_product`. Other HNSW metrics and CAGRA
   can return a float32 score rather than recomputing the
   scalar function. It agrees with the scalar function in the float32 domain but not always

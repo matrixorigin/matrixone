@@ -67,8 +67,8 @@ func searchInto[D float32 | float64](
 	searchFn func(*xcall.UsearchSearch, unsafe.Pointer, []uint64, []D) (int, error),
 	check func([]D, string) error,
 ) (keys []usearch.Key, distances []D, err error) {
-	handle := unsafe.Pointer(index.GetHandle())
-	if handle == nil {
+	search := newSearch(index)
+	if search.Index == nil {
 		panic("index is uninitialized")
 	}
 
@@ -90,12 +90,8 @@ func searchInto[D float32 | float64](
 	keys = make([]usearch.Key, limit)
 	distances = make([]D, limit)
 	conf := index.GetConfig()
-	search := xcall.UsearchSearch{
-		Index:      handle,
-		Filter:     membership.Handle,
-		QueryKind:  int64(conf.Quantization.CValue()),
-		FilterKind: int64(membership.Kind),
-	}
+	search.Filter = membership.Handle
+	search.FilterKind = int64(membership.Kind)
 	if exact {
 		search.Exact = 1
 		if allowByKeys && byKeys(membership, conf) {
@@ -134,4 +130,25 @@ func byKeys(membership docfilter.CMembership, conf usearch.IndexConfig) bool {
 	default:
 		return false
 	}
+}
+
+func newSearch(index *usearch.Index) xcall.UsearchSearch {
+	return xcall.UsearchSearch{
+		Index:     unsafe.Pointer(index.GetHandle()),
+		QueryKind: int64(index.GetConfig().Quantization.CValue()),
+	}
+}
+
+// GetVector reads the stored candidate without a float32 conversion.
+func GetVector[T float32 | float64 | ~uint16](index *usearch.Index, key usearch.Key, dst []T) error {
+	if index == nil {
+		return moerr.NewInternalErrorNoCtx("usearch index is nil")
+	}
+	if len(dst) == 0 || uint(len(dst)) != index.GetConfig().Dimensions {
+		return moerr.NewInternalErrorNoCtx("usearch dimension not match")
+	}
+	search := newSearch(index)
+	err := xcall.UsearchGet(&search, key, dst)
+	runtime.KeepAlive(index)
+	return err
 }

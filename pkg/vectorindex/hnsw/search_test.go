@@ -1119,7 +1119,7 @@ func TestHnswSearchF64IPBlockCancellation(t *testing.T) {
 		if n%8 != 0 {
 			v[n-1] = 1e-18 // Keep a real nonzero tail, even below the cancellation error.
 		}
-		want, err := metric.InnerProductUnrolled(v, q)
+		want, err := metric.InnerProduct(v, q)
 		require.NoError(t, err)
 		s := scoreTestSearch(t, usearch.F64, usearch.InnerProduct, [][]float64{v}, [][]float64{other})
 		f := scoreMembership(t, 1, 2)
@@ -1135,4 +1135,60 @@ func TestHnswSearchF64IPBlockCancellation(t *testing.T) {
 			require.Equal(t, []float64{metric.RoundDistanceToElemDomain(want)}, scores, "dimension %d", n)
 		}
 	}
+}
+
+func TestHnswSearchIPActiveReduction(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	q, v := make([]float64, 32), make([]float64, 32)
+	for i := range q {
+		q[i] = 1
+	}
+	const e = 0x1p-56
+	copy(v, []float64{1, -e, 0, 0, -1, e})
+	f := scoreMembership(t, 1, 2)
+	for _, tail := range []float64{0, e, -e} {
+		v[31] = tail
+		want, err := metric.InnerProduct(v, q)
+		require.NoError(t, err)
+		other := make([]float64, len(v))
+		other[0] = -1
+		s := scoreTestSearch(t, usearch.F64, usearch.InnerProduct, [][]float64{v, other})
+		for _, rt := range []vectorindex.RuntimeConfig{
+			{},
+			{Membership: f, MembershipCount: 2, ExactThreshold: 2},
+			{Membership: f, MembershipCount: 2, Iterative: true},
+		} {
+			rt.Limit, rt.ResultLimit, rt.OrigFuncName = 1, 1, metric.DistFn_InnerProduct
+			keys, scores, err := s.Search(proc, q, rt)
+			require.NoError(t, err)
+			require.Equal(t, []int64{1}, keys)
+			require.Equal(t, math.Float64bits(metric.RoundDistanceToElemDomain(want)), math.Float64bits(scores[0]))
+		}
+	}
+}
+
+func TestHnswSearchIPMinusOneFloat32(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	q, v := make([]float32, 64), make([]float32, 64)
+	for i := range q {
+		q[i] = 1
+	}
+	copy(v, []float32{1e15, -1, 0, 0, -1e15, 1})
+	cfg := vectorindex.IndexConfig{Type: "hnsw", Usearch: usearch.DefaultConfig(uint(len(q)))}
+	cfg.Usearch.Metric, cfg.Usearch.Quantization = usearch.InnerProduct, usearch.F32
+	s := NewHnswSearch[float32](cfg, vectorindex.IndexTableConfig{})
+	index, err := usearch.NewIndex(cfg.Usearch)
+	require.NoError(t, err)
+	defer index.Destroy()
+	idx := &HnswModel[float32]{Index: index}
+	s.Indexes = append(s.Indexes, idx)
+	idx.Id = "test" + minusOneSuffix
+	require.NoError(t, idx.Index.Reserve(1))
+	require.NoError(t, idx.Add(-1, v))
+	want, err := metric.InnerProduct(v, q)
+	require.NoError(t, err)
+	keys, scores, err := s.Search(proc, q, vectorindex.RuntimeConfig{Limit: 1, OrigFuncName: metric.DistFn_InnerProduct})
+	require.NoError(t, err)
+	require.Equal(t, []int64{-1}, keys)
+	require.Equal(t, math.Float64bits(float64(want)), math.Float64bits(scores[0]))
 }

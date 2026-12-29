@@ -229,7 +229,7 @@ func (s *HnswSearch[T]) searchOnce(
 					return ctx.Err()
 				}
 
-				keys, scores, err2 := subindex[j].searchShard(query, indexLimits[start+j], membership, exact, wide)
+				keys, scores, err2 := subindex[j].searchShard(ctx, query, indexLimits[start+j], membership, exact, wide)
 				if err2 != nil {
 					return err2
 				}

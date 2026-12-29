@@ -101,3 +101,11 @@ func TestUsearchWideResultsRequireWideSDK(t *testing.T) {
 		require.ErrorContains(t, err, "needs result slots")
 	})
 }
+
+func TestUsearchGetWithoutTheSymbol(t *testing.T) {
+	withFuncs(t, func(f *sdkFuncs) { f.usearchGet = 0 }, func() {
+		var s UsearchSearch
+		s.Index = Ptr(&s).p
+		require.ErrorContains(t, UsearchGet(&s, 1, make([]float32, 1)), "has no XCUsearch_Get")
+	})
+}

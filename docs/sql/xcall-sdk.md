@@ -431,6 +431,11 @@ predicate for every candidate key while it walks the graph. The predicate tests 
 against the filter's native buffer (bloom, cbitmap or sorted64), so it is C, and Go is not
 called back during a search.
 
+The wide search entry point `XCUsearch_RankedSearch64` returns double scores.
+`XCUsearch_Get` reads one candidate in its stored scalar format for Go to rescore.
+It checks the destination byte count against the index dimensions before writing.
+Both operations return an error if the loaded SDK lacks the requested symbol.
+
 It lives in the SDK: `cgo/xcall/usearch_search.c` exports `XCUsearch_FilteredSearch`. It is
 not an XCall function (the SQL `_xc` builtins resolve only `XCall_*`), and its request,
 `XCUsearchSearch` in `xcall_usearch.h`, is eight 8-byte fields with no Go pointers; the query

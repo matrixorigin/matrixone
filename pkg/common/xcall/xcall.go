@@ -367,6 +367,7 @@ type sdkFuncs struct {
 	// usearchSearch is XCUsearch_FilteredSearch, or 0 for an SDK built
 	// without it.
 	usearchSearch   uintptr
+	usearchGet      uintptr
 	usearchSearch64 uintptr // distinct symbol so the SDK cannot write float slots into a double buffer
 	pbitmap         *pbitmapAPI
 	runtimes        uint64
@@ -495,6 +496,9 @@ func Load(path string) (err error) {
 	}
 	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch"); err == nil {
 		f.usearchSearch = p
+	}
+	if p, err := purego.Dlsym(h, "XCUsearch_Get"); err == nil {
+		f.usearchGet = p
 	}
 	if p, err := purego.Dlsym(h, "XCUsearch_RankedSearch64"); err == nil {
 		f.usearchSearch64 = p
@@ -885,6 +889,45 @@ func errNoUsearchSearch() error {
 	return moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_FilteredSearch")
 }
 
+func usearchSDK() (*sdkFuncs, error) {
+	f := sdk.loaded.Load()
+	if f == nil {
+		LoadAtStartup(Config{})
+		if f = sdk.loaded.Load(); f == nil {
+			sdk.mu.Lock()
+			defer sdk.mu.Unlock()
+			return nil, notLoaded()
+		}
+	}
+	return f, nil
+}
+
+// UsearchGet reads a candidate in the query's storage format. The SDK
+// checks the buffer size against the live index before writing.
+func UsearchGet[T float32 | float64 | ~uint16](s *UsearchSearch, key uint64, dst []T) error {
+	if s == nil || s.Index == nil || len(dst) == 0 {
+		return moerr.NewInternalErrorNoCtx("usearch get needs an index and a destination")
+	}
+	f, err := usearchSDK()
+	if err != nil {
+		return err
+	}
+	if f.usearchGet == 0 {
+		return moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_Get")
+	}
+	width := 2
+	switch any(dst).(type) {
+	case []float32:
+		width = 4
+	case []float64:
+		width = 8
+	}
+	if msg := callC(f.usearchGet, Arg{p: s.Index}, Int(key), Ptr(&dst[0]), Int(len(dst)*width), Int(s.QueryKind)); msg != 0 {
+		return moerr.NewInternalErrorNoCtx(goString(msg))
+	}
+	return nil
+}
+
 // UsearchFilteredSearch runs s in the SDK: usearch searches s.Index for the
 // len(keys) nearest keys to query, and tests every candidate against the
 // membership in C. It returns how many keys it found; keys and distances
@@ -906,14 +949,9 @@ func usearchFilteredSearch[D float32 | float64](s *UsearchSearch, query unsafe.P
 	if len(keys) == 0 || len(keys) != len(distances) {
 		return 0, moerr.NewInternalErrorNoCtx("xcall: usearch search needs result slots")
 	}
-	f := sdk.loaded.Load()
-	if f == nil {
-		LoadAtStartup(Config{})
-		if f = sdk.loaded.Load(); f == nil {
-			sdk.mu.Lock()
-			defer sdk.mu.Unlock()
-			return 0, notLoaded()
-		}
+	f, err := usearchSDK()
+	if err != nil {
+		return 0, err
 	}
 	entry := f.usearchSearch
 	if _, wide := any(distances).([]float64); wide {

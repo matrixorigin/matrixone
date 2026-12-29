@@ -532,3 +532,17 @@ func TestExactSearchByKeysFallsBack(t *testing.T) {
 	require.Equal(t, scanKeys, keys)
 	require.Equal(t, scanDists, dists)
 }
+
+func TestGetVector(t *testing.T) {
+	idx := createTestIndex(t, 2, usearch.F64)
+	defer idx.Destroy()
+	require.NoError(t, idx.Reserve(1))
+	require.NoError(t, idx.Add(7, []float32{1, -2}))
+	out := make([]float64, 2)
+	require.NoError(t, GetVector(idx, 7, out))
+	require.Equal(t, []float64{1, -2}, out)
+	require.ErrorContains(t, GetVector(idx, 7, make([]float32, 2)), "dimension")
+	require.ErrorContains(t, GetVector(idx, 7, out[:1]), "dimension")
+	require.ErrorContains(t, GetVector(idx, 8, out), "not found")
+	require.Error(t, GetVector(nil, 7, out))
+}
