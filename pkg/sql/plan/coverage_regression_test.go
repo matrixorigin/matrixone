@@ -59,38 +59,76 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeOffsetCompensationUsesCompensat
 }
 
 func TestApplyIndicesForSortUsingIvfflat_DistRangeOnlyFilterCompensatesOffset(t *testing.T) {
-	builder, _, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
+	t.Run("upper bound lifted without over-fetch", func(t *testing.T) {
+		builder, _, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
 
-	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "post", 0, 2, 4)
-	setIvfIncludeModeTestPagination(vecCtx, 2, 1)
-	scanNode.FilterList = []*planpb.Expr{
-		{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "<="},
-					Args: []*planpb.Expr{
-						{
-							Typ:  planpb.Type{Id: int32(types.T_float64)},
-							Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
+		vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "post", 0, 2, 4)
+		setIvfIncludeModeTestPagination(vecCtx, 2, 1)
+		scanNode.FilterList = []*planpb.Expr{
+			{
+				Typ: planpb.Type{Id: int32(types.T_bool)},
+				Expr: &planpb.Expr_F{
+					F: &planpb.Function{
+						Func: &planpb.ObjectRef{ObjName: "<="},
+						Args: []*planpb.Expr{
+							{
+								Typ:  planpb.Type{Id: int32(types.T_float64)},
+								Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
+							},
+							MakePlan2Float64ConstExprWithType(0.5),
 						},
-						MakePlan2Float64ConstExprWithType(0.5),
 					},
 				},
 			},
-		},
-	}
+		}
 
-	_, err := builder.applyIndicesForSortUsingIvfflat(scanNodeID, vecCtx, multiTableIndex, nil, nil)
-	require.NoError(t, err)
+		_, err := builder.applyIndicesForSortUsingIvfflat(scanNodeID, vecCtx, multiTableIndex, nil, nil)
+		require.NoError(t, err)
 
-	sortNode := builder.qry.Nodes[vecCtx.projNode.Children[0]]
-	tableFuncNode := findIvfTableFunctionNode(builder, sortNode.Children[0])
-	require.NotNil(t, tableFuncNode)
-	require.Equal(t, uint64(3), tableFuncNode.Limit.GetLit().GetU64Val())
-	require.Equal(t, uint64(3), tableFuncNode.IndexReaderParam.GetLimit().GetLit().GetU64Val())
-	require.NotNil(t, tableFuncNode.IndexReaderParam.GetDistRange())
-	require.NotNil(t, tableFuncNode.IndexReaderParam.GetDistRange().GetUpperBound())
+		sortNode := builder.qry.Nodes[vecCtx.projNode.Children[0]]
+		tableFuncNode := findIvfTableFunctionNode(builder, sortNode.Children[0])
+		require.NotNil(t, tableFuncNode)
+		require.Equal(t, uint64(3), tableFuncNode.Limit.GetLit().GetU64Val())
+		require.Equal(t, uint64(3), tableFuncNode.IndexReaderParam.GetLimit().GetLit().GetU64Val())
+		require.Nil(t, tableFuncNode.IndexReaderParam.GetDistRange())
+		require.Len(t, tableFuncNode.FilterList, 1)
+		require.Equal(t, "<=", tableFuncNode.FilterList[0].GetF().GetFunc().GetObjName())
+	})
+
+	t.Run("lower bound keeps reader DistRange without over-fetch", func(t *testing.T) {
+		builder, _, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
+
+		vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "post", 0, 2, 4)
+		setIvfIncludeModeTestPagination(vecCtx, 2, 1)
+		scanNode.FilterList = []*planpb.Expr{
+			{
+				Typ: planpb.Type{Id: int32(types.T_bool)},
+				Expr: &planpb.Expr_F{
+					F: &planpb.Function{
+						Func: &planpb.ObjectRef{ObjName: ">="},
+						Args: []*planpb.Expr{
+							{
+								Typ:  planpb.Type{Id: int32(types.T_float64)},
+								Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
+							},
+							MakePlan2Float64ConstExprWithType(0.5),
+						},
+					},
+				},
+			},
+		}
+
+		_, err := builder.applyIndicesForSortUsingIvfflat(scanNodeID, vecCtx, multiTableIndex, nil, nil)
+		require.NoError(t, err)
+
+		sortNode := builder.qry.Nodes[vecCtx.projNode.Children[0]]
+		tableFuncNode := findIvfTableFunctionNode(builder, sortNode.Children[0])
+		require.NotNil(t, tableFuncNode)
+		require.Equal(t, uint64(3), tableFuncNode.Limit.GetLit().GetU64Val())
+		require.Equal(t, uint64(3), tableFuncNode.IndexReaderParam.GetLimit().GetLit().GetU64Val())
+		require.NotNil(t, tableFuncNode.IndexReaderParam.GetDistRange())
+		require.NotNil(t, tableFuncNode.IndexReaderParam.GetDistRange().GetLowerBound())
+	})
 }
 
 func TestRenameColumnUpdatesAlterContextAndClusterMetadata(t *testing.T) {

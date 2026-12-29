@@ -266,6 +266,7 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 		mode         string
 		strict       bool
 		idOnly       bool
+		noChildProj  bool
 		lower        bool
 		twoBounds    bool
 		runtimeBound bool
@@ -298,6 +299,15 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 		{name: "PRE dynamic offset", mode: "pre", quantization: "implicit", width: 1024, rows: 16384, offset: 148, dynamicPage: true},
 		{name: "inclusive upper bound", wantSearch: true},
 		{name: "exclusive upper bound", strict: true, wantSearch: true},
+		{name: "explicit POST implicit F32 inclusive", quantization: "implicit", wantSearch: true},
+		{name: "explicit POST implicit F32 exclusive", quantization: "implicit", strict: true, wantSearch: true},
+		{name: "explicit POST implicit F32 ID only", quantization: "implicit", idOnly: true, noChildProj: true, wantSearch: true},
+		{name: "explicit POST implicit F32 include index", quantization: "implicit", include: true, wantSearch: true},
+		{name: "explicit POST implicit F32 deep page keeps entries bound", quantization: "implicit", offset: 100000, readerBound: true, wantSearch: true},
+		{name: "explicit POST implicit F32 lower bound keeps entries bound", quantization: "implicit", lower: true, readerBound: true, wantSearch: true},
+		{name: "nprobe-only option implicit F32", mode: "nprobe", quantization: "implicit", wantSearch: true},
+		{name: "nprobe-only option explicit F32", mode: "nprobe", wantSearch: true},
+		{name: "nprobe-only option include index keeps entries bound", mode: "nprobe", quantization: "implicit", include: true, readerBound: true, wantSearch: true},
 		{name: "ordinary upper bound on implicit F32", mode: "ordinary", quantization: "implicit", strict: true, wantSearch: true},
 		{name: "ordinary on explicit encoding keeps source sort", mode: "ordinary"},
 		{name: "filtered budget 150", offset: 27, wantBudget: 150, wantSearch: true},
@@ -316,7 +326,7 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 		{name: "floating key", floatKey: true},
 		{name: "historical source", historical: true},
 		{name: "membership", membership: true},
-		{name: "include index in POST mode", include: true},
+		{name: "include index in POST mode", include: true, wantSearch: true},
 		{name: "INCLUDE mode", include: true, mode: "include"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -361,7 +371,11 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 			if mode == "" {
 				mode = "post"
 			}
-			ctx := newIvfIncludeModeVectorSortContext(scan, scanID, mode, 0)
+			rankMode := mode
+			if mode == "nprobe" {
+				rankMode = ""
+			}
+			ctx := newIvfIncludeModeVectorSortContext(scan, scanID, rankMode, 0)
 			wantNprobe := uint(1)
 			if mode == "ordinary" {
 				ctx.rankOption = nil
@@ -388,27 +402,35 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 			score, err := BindFuncExprImplByPlanExpr(t.Context(), metric.DistFn_L2Distance, ctx.distFnExpr.Args)
 			require.NoError(t, err)
 			ctx.distFnExpr = score.GetF()
-			childTag := builder.genNewBindTag()
-			ctx.childNode = &pb.Node{
-				NodeType: pb.Node_PROJECT, Children: []int32{scanID}, BindingTags: []int32{childTag},
-				ProjectList: []*pb.Expr{score},
-			}
-			ctx.orderExpr = GetColExpr(score.Typ, childTag, 0)
-			ctx.sortNode.Children = []int32{builder.appendNode(ctx.childNode, bindCtx)}
-			ctx.sortNode.OrderBy = []*pb.OrderBySpec{{Expr: ctx.orderExpr}}
-			ctx.projNode.Children[0] = builder.appendNode(ctx.sortNode, bindCtx)
-			if !tc.idOnly {
-				ctx.projNode.ProjectList = append(ctx.projNode.ProjectList, DeepCopyExpr(ctx.orderExpr))
-			}
-
-			if mode == "pre" {
-				sibling := GetColExpr(scan.TableDef.Cols[0].Typ, scan.BindingTags[0], 0)
-				if tc.sequence {
-					sibling, err = BindFuncExprImplByPlanExpr(t.Context(), "nextval", []*pb.Expr{MakePlan2StringConstExprWithType("s")})
-					require.NoError(t, err)
+			if tc.noChildProj {
+				ctx.childNode = nil
+				ctx.orderExpr = score
+				ctx.sortNode.Children = []int32{scanID}
+				ctx.sortNode.OrderBy = []*pb.OrderBySpec{{Expr: ctx.orderExpr}}
+				ctx.projNode.Children[0] = builder.appendNode(ctx.sortNode, bindCtx)
+			} else {
+				childTag := builder.genNewBindTag()
+				ctx.childNode = &pb.Node{
+					NodeType: pb.Node_PROJECT, Children: []int32{scanID}, BindingTags: []int32{childTag},
+					ProjectList: []*pb.Expr{score},
 				}
-				ctx.childNode.ProjectList = append(ctx.childNode.ProjectList, sibling)
-				ctx.projNode.ProjectList = append(ctx.projNode.ProjectList, GetColExpr(sibling.Typ, childTag, 1))
+				ctx.orderExpr = GetColExpr(score.Typ, childTag, 0)
+				ctx.sortNode.Children = []int32{builder.appendNode(ctx.childNode, bindCtx)}
+				ctx.sortNode.OrderBy = []*pb.OrderBySpec{{Expr: ctx.orderExpr}}
+				ctx.projNode.Children[0] = builder.appendNode(ctx.sortNode, bindCtx)
+				if !tc.idOnly {
+					ctx.projNode.ProjectList = append(ctx.projNode.ProjectList, DeepCopyExpr(ctx.orderExpr))
+				}
+
+				if mode == "pre" {
+					sibling := GetColExpr(scan.TableDef.Cols[0].Typ, scan.BindingTags[0], 0)
+					if tc.sequence {
+						sibling, err = BindFuncExprImplByPlanExpr(t.Context(), "nextval", []*pb.Expr{MakePlan2StringConstExprWithType("s")})
+						require.NoError(t, err)
+					}
+					ctx.childNode.ProjectList = append(ctx.childNode.ProjectList, sibling)
+					ctx.projNode.ProjectList = append(ctx.projNode.ProjectList, GetColExpr(sibling.Typ, childTag, 1))
+				}
 			}
 
 			business, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*pb.Expr{
@@ -451,10 +473,16 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 			require.NotNil(t, search)
 			require.EqualValues(t, 3, sort.Limit.GetLit().GetU64Val())
 			require.EqualValues(t, offset, sort.Offset.GetLit().GetU64Val())
-			if gpumode.GpuMode || (tc.readerBound && mode == "ordinary") {
-				// The ordinary fallback keeps the range inside the entries reader.
+			if gpumode.GpuMode || (tc.readerBound && mode != "pre") {
+				// Non-lifted bounded queries keep the range inside the entries reader
+				// and still round the projected F32 score to match SQL WHERE precision.
 				require.NotNil(t, search.IndexReaderParam.DistRange)
 				require.Empty(t, search.FilterList)
+				if !gpumode.GpuMode && !tc.idOnly && !tc.float64 && !tc.async {
+					projected := ctx.projNode.ProjectList[1].GetF()
+					require.NotNil(t, projected)
+					require.Equal(t, function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0), projected.GetFunc().GetObj())
+				}
 				return
 			}
 			if tc.readerBound {
