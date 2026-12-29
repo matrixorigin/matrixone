@@ -256,6 +256,8 @@ func roleRuleDefaultDatabase(ses *Session) string {
 func refreshRewritePolicy(ctx context.Context, ses *Session,
 	versionOf func(context.Context, *Session) (any, error), materialize bool,
 ) (rewritePolicySnapshot, error) {
+	// Mandatory role rules use the authenticated principal and its catalog.
+	ctx = ses.authorizationContext(ctx)
 	request := rewritePolicyRequestFor(ctx, ses)
 	if request != nil {
 		request.mu.Lock()
