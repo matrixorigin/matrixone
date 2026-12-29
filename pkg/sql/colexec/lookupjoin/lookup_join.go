@@ -245,6 +245,7 @@ func (op *LookupJoin) openRound(proc *process.Process, key *plan.Expr) error {
 	vm.ConfigureSelectionEdges(op.build)
 	ctr.rounds++
 	ctr.opened = true
+	op.build.SetFullLookup(ctr.full)
 	_, err = vm.ChildrenCall(op.build, proc, op.OpAnalyzer)
 	return err
 }

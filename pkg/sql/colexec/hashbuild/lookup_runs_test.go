@@ -1,0 +1,180 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package hashbuild
+
+import (
+	"context"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/require"
+)
+
+func lookupRunInput(t testing.TB, keys []int64, nullRow int, limit uint64) (*HashBuild, *process.Process) {
+	t.Helper()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	reg, err := mpool.NewAllocationAccountRegistry(1, 512)
+	require.NoError(t, err)
+	account, err := reg.Open(limit)
+	require.NoError(t, err)
+	op := &HashBuild{NeedHashMap: true, NeedAllocateSels: true, NeedBatches: true}
+	require.NoError(t, op.SetAllocationAccount(account))
+	hb := &op.ctr.hashmapBuilder
+	t.Cleanup(func() {
+		hb.Free(proc)
+		require.Zero(t, account.Snapshot().Used)
+		require.NoError(t, op.ClearAllocationAccount(account))
+		_, _, err := reg.CompleteTerminal(account)
+		require.NoError(t, err)
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	typ := types.T_int64.ToType()
+	require.NoError(t, hb.Prepare([]*plan.Expr{newExpr(0, typ)}, -1, -1, nil, proc))
+	op.SetFullLookup(true)
+	input := batch.NewWithSize(1)
+	defer input.Clean(proc.Mp())
+	v := vector.NewVec(typ, proc.Mp())
+	input.SetVector(0, v)
+	require.NoError(t, vector.AppendFixedList(v, keys, nil, proc.Mp()))
+	if nullRow >= 0 {
+		v.GetNulls().Add(uint64(nullRow))
+	}
+	input.SetRowCount(len(keys))
+	require.NoError(t, hb.CopyBuildBatch(input, proc))
+	hb.InputBatchRowCount = len(keys)
+	return op, proc
+}
+
+func TestLookupRuns(t *testing.T) {
+	const n = hashmap.HashMapSizeThreshHold + 7
+	for _, tc := range []struct {
+		name    string
+		key     func(int) int64
+		nullRow int
+	}{
+		{"recurring", func(i int) int64 { return int64(i/37%9) - 4 }, -1},
+		{"shuffled", func(i int) int64 { return int64(i * 73 % 211) }, -1},
+		{"late fragmentation", func(i int) int64 {
+			if i < n/2 {
+				return 0
+			}
+			return int64(i % 3)
+		}, -1},
+		{"late null", func(i int) int64 { return int64(i / 37) }, n - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := make([]int64, n)
+			groups := make(map[int64]int)
+			var want [][]int32
+			for i := range keys {
+				key := tc.key(i)
+				keys[i] = key
+				if i == tc.nullRow {
+					continue
+				}
+				if _, ok := groups[key]; !ok {
+					groups[key] = len(want)
+					want = append(want, nil)
+				}
+				g := groups[key]
+				want[g] = append(want[g], int32(i))
+			}
+			op, proc := lookupRunInput(t, keys, tc.nullRow, 16<<20)
+			hb := &op.ctr.hashmapBuilder
+			require.NoError(t, hb.BuildHashmap(false, true, false, proc))
+			jm := hb.GetJoinMap(proc.Mp())
+			require.NotNil(t, jm)
+			jm.IncRef(1)
+			defer jm.Free()
+			hb.Reset(proc, false)
+			require.False(t, hb.fullLookup)
+			require.Equal(t, uint64(len(want)), jm.GetGroupCount())
+			for i, rows := range want {
+				require.Equal(t, rows, jm.GetSels(uint64(i)))
+			}
+		})
+	}
+}
+
+func TestLookupRunBudget(t *testing.T) {
+	keys := make([]int64, hashmap.HashMapSizeThreshHold)
+	for i := range keys {
+		keys[i] = int64(i / 16 % 2)
+	}
+	// Thousands of runs but only two distinct keys. The directory should
+	// cost the same as for two long runs, and the row index less than the
+	// ordinary temporary pairs plus final selections.
+	build := func(limit uint64, full bool) (uint64, int64, error) {
+		op, proc := lookupRunInput(t, keys, -1, limit)
+		op.SetFullLookup(full)
+		hb := &op.ctr.hashmapBuilder
+		err := hb.BuildHashmap(false, true, false, proc)
+		peak := hb.mapAllocationAccount.Snapshot().Peak
+		if err != nil {
+			return peak, 0, err
+		}
+		return peak, hb.IntHashMap.Size(), nil
+	}
+	peak, size, err := build(16<<20, true)
+	require.NoError(t, err)
+	ordinary, _, err := build(16<<20, false)
+	require.NoError(t, err)
+	require.Less(t, peak, ordinary)
+	_, _, err = build(peak-1, true)
+	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+	for i := range keys {
+		keys[i] = int64(i / (len(keys) / 2))
+	}
+	_, short, err := build(peak, true)
+	require.NoError(t, err)
+	require.Equal(t, short, size)
+}
+
+type cancelLookupInsert struct {
+	hashmap.Iterator
+	cancel context.CancelFunc
+}
+
+func (it cancelLookupInsert) Insert(start, count int, vecs []*vector.Vector) ([]uint64, []int64, error) {
+	defer it.cancel()
+	return it.Iterator.Insert(start, count, vecs)
+}
+
+func TestLookupRunCancel(t *testing.T) {
+	keys := make([]int64, hashmap.HashMapSizeThreshHold)
+	for i := range keys {
+		keys[i] = int64(i / 32)
+	}
+	op, proc := lookupRunInput(t, keys, -1, 16<<20)
+	hb := &op.ctr.hashmapBuilder
+	var err error
+	hb.IntHashMap, err = hashmap.NewIntHashMapWithAllocation(false, proc.Mp(), hb.mapAllocation)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(proc.Ctx)
+	defer cancel()
+	proc.Ctx = ctx
+	_, err = hb.buildLookupRuns(proc, cancelLookupInsert{hb.IntHashMap.NewIterator(), cancel})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Positive(t, hb.GetGroupCount())
+	require.Less(t, hb.GetGroupCount(), uint64(len(keys)/32))
+	require.Zero(t, hb.Sels.Size())
+}

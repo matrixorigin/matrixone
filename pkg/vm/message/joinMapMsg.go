@@ -56,6 +56,28 @@ func freeSlice[T any](mp *mpool.MPool, s []T) {
 	mpool.FreeSlice(mp, s[:cap(s)])
 }
 
+// InitDense reserves the final row index without temporary (group, row)
+// pairs. The caller must fill both borrowed slices before publishing the map.
+func (sels *GroupSels) InitDense(groups, rows int, mp *mpool.MPool, account *mpool.AllocationAccount, site mpool.AllocationSite) ([]int32, []int32, error) {
+	if groups <= 0 || groups >= rows || rows > math.MaxInt32 {
+		return nil, nil, mpool.ErrAllocationAccountInvalid
+	}
+	if err := sels.InitWithAllocation(0, mp, account, mpool.AllocationOwnerHashBuild, site); err != nil {
+		return nil, nil, err
+	}
+	var err error
+	sels.offsets, err = sels.makeSlice(groups+1, mp)
+	if err == nil {
+		sels.vals, err = sels.makeSlice(rows, mp)
+	}
+	if err != nil {
+		sels.Free(mp)
+		return nil, nil, err
+	}
+	clear(sels.offsets)
+	return sels.offsets, sels.vals, nil
+}
+
 // InitWithAllocation makes the complete temporary/final row-index owner use
 // one immutable allocation generation. GroupSels is copied into JoinMap at
 // publication, so its physical slices retain this provenance until the last
