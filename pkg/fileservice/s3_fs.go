@@ -661,7 +661,7 @@ func (s *S3FS) sourcesFor(ctx context.Context, vector *IOVector) readSources {
 	// index object joins the fills of the index-file cache whatever it skips. The reads of
 	// a download join no prefetch object, nor do the reads of a stream.
 	join := s.diskCache != nil && (!p.Any(SkipDiskCacheReads) || s.indexObject(p)) && !isDownload(ctx) &&
-		!vector.streams()
+		!vector.streams() && !vector.downloadTimedOut
 	columns := p.Any(ColumnPrefetch, ExactRead)
 	tier := s.tierOf(p)
 	return readSources{
@@ -1048,6 +1048,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	returned := false
 	defer func() {
 		vector.joined = nil
+		vector.downloadTimedOut = false
 		if err != nil || !returned {
 			closeStreams(vector)
 		}
@@ -1388,7 +1389,7 @@ read_disk_cache:
 	if coldLockRange {
 		forceMinimalRangeRead = true
 	}
-	if vector.fillStopped && !forcePerEntryRangeRead && !forceMinimalRangeRead {
+	if (vector.fillStopped || vector.downloadTimedOut) && !forcePerEntryRangeRead && !forceMinimalRangeRead {
 		if _, _, expensive := vector.expensiveMinimalRangeRead(); expensive {
 			forcePerEntryRangeRead = true
 		} else {
@@ -1722,7 +1723,8 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 			}
 		}
 		sub := &IOVector{FilePath: vector.FilePath, ExpireAt: vector.ExpireAt, Policy: vector.Policy,
-			indexTier: vector.indexTier, joined: vector.joined, Entries: make([]IOEntry, 0, len(g.entries))}
+			indexTier: vector.indexTier, joined: vector.joined, downloadTimedOut: vector.downloadTimedOut,
+			Entries: make([]IOEntry, 0, len(g.entries))}
 		for _, i := range g.entries {
 			sub.Entries = append(sub.Entries, vector.Entries[i])
 		}

@@ -1227,18 +1227,50 @@ func (d *DiskCache) finishDownload(o *objectDownload, p *cacheFill) {
 	o.retire()
 }
 
-// readFromDownload fills entry from the file fill of the object at diskPath, of the
-// index-file cache when index is set, holding its bytes that fileFill returns. It reports
-// whether a fill holds the bytes, and whether it filled entry.
-func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, index bool, entry *IOEntry, vector *IOVector, fill *readDecodeFill) (downloading, filled bool, err error) {
-	p, o := d.fileFill(diskPath, index, entry.Offset, entry.Offset+entry.Size)
+// Entries in one disk read share the time spent waiting for the same
+// whole-object download. A larger entry can use the rest of its own budget.
+type downloadReadWait struct {
+	download *objectDownload
+	started  time.Time
+}
+
+func (w *downloadReadWait) waitFor(ctx context.Context, p *cacheFill, o *objectDownload, off, end int64) (ok, timedOut bool) {
+	if !p.whole || p.index || p.content || requestClassOf(ctx) == backgroundRequest {
+		_, ok = o.waitFor(ctx, off, end)
+		return ok, false
+	}
+	if w.download != o {
+		w.download, w.started = o, time.Now()
+	}
+	c := rangeReadCosts.get()
+	cost := time.Duration((c.latency + float64(end-off)/c.bytesPerS) * float64(time.Second))
+	// A fast range read can cost almost nothing. Give a slow whole-object
+	// fill time to serve its readers even then, as for a shared decode fill.
+	deadline := w.started.Add(max(time.Second, cost+200*time.Millisecond))
+	if !time.Now().Before(deadline) {
+		ok = o.writtenTo(off, end)
+		return ok, !ok
+	}
+	// Bound just the wait. Neither the download nor the caller's range read
+	// should inherit this deadline.
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	_, ok = o.waitFor(waitCtx, off, end)
+	return ok, !ok && waitCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+}
+
+// readFromDownload tries the file fill of the requested tier at diskPath.
+// It reports a miss if the caller should recheck published files and fall
+// back to a range read after the wait expires.
+func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, wait *downloadReadWait, entry *IOEntry, vector *IOVector, fill *readDecodeFill) (downloading, filled bool, err error) {
+	p, o := d.fileFill(diskPath, vector.indexTier, entry.Offset, entry.Offset+entry.Size)
 	if p == nil {
 		if err := joinedFailure(ctx, vector, entry); err != nil {
 			return true, false, &failingReadError{err: err}
 		}
 		return false, false, nil
 	}
-	return d.readDownloadEntry(ctx, p, o, entry, vector, fill)
+	return d.readDownloadEntry(ctx, p, o, wait, entry, vector, fill)
 }
 
 // joinedFailure returns the storage error a fill vector joined ended with for the bytes of
@@ -1265,18 +1297,23 @@ func joinedFailure(ctx context.Context, vector *IOVector, entry *IOEntry) error 
 }
 
 // readDownloadEntry is readFromDownload of entry from the fill p, whose download is o. A
-// read whose bytes are not written yet promotes p and waits for them as long as its
-// context allows; a download that ends without them leaves the read to the caller.
-func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *objectDownload, entry *IOEntry, vector *IOVector, fill *readDecodeFill) (downloading, filled bool, err error) {
+// read whose bytes are not written yet promotes p and waits for them. The caller
+// reads any bytes still missing when the wait ends.
+func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *objectDownload, wait *downloadReadWait, entry *IOEntry, vector *IOVector, fill *readDecodeFill) (downloading, filled bool, err error) {
 	base := p.start
 	end := entry.Offset + entry.Size
 	if o.writtenTo(entry.Offset-base, end-base) {
 		metric.FSDiskCacheDownloadReadWrittenCounter.Inc()
 	} else {
 		d.promoteObject(p)
-		if _, ok := o.waitFor(ctx, entry.Offset-base, end-base); !ok {
+		if ok, timedOut := wait.waitFor(ctx, p, o, entry.Offset-base, end-base); !ok {
 			if err := readFailure(ctx, vector.FilePath, fromSource, cmp.Or(ctx.Err(), o.failure(entry.Offset-base, end-base))); err != nil {
 				return true, false, &failingReadError{err: err}
+			}
+			if timedOut {
+				metric.FSDiskCacheDownloadReadTimedOutCounter.Inc()
+				vector.downloadTimedOut = true
+				return false, false, nil
 			}
 			metric.FSDiskCacheDownloadReadStoppedCounter.Inc()
 			return true, false, nil

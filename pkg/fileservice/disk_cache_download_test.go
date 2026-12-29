@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	btoml "github.com/BurntSushi/toml"
@@ -209,6 +210,90 @@ func TestObjectDownloadReadableAfterPublishOrRemoval(t *testing.T) {
 	}
 }
 
+func TestDownloadReadWaitBudget(t *testing.T) {
+	d := newLifecycleTestDiskCache(t)
+	<-d.load.done
+	p := d.newWholeObject(withBackgroundRequests(t.Context()), d.objectKey("obj"), false)
+	admitted, err := p.admitWhole(nil)
+	require.NoError(t, err)
+	require.True(t, admitted)
+	defer p.endWhole(nil)
+	o := newObjectDownload("", nil)
+	p.started(o)
+	defer d.finishDownload(o, p)
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		c := rangeReadCosts.get()
+		budget := func(n int64) time.Duration {
+			return max(time.Second, 200*time.Millisecond+time.Duration((c.latency+float64(n)/c.bytesPerS)*float64(time.Second)))
+		}
+		large := int64(2 * c.bytesPerS)
+		v := &IOVector{FilePath: "obj", Entries: []IOEntry{
+			{Offset: 1024, Size: 4096},
+			{Offset: 8192, Size: 4096},
+			{Offset: 16384, Size: large},
+		}}
+		defer v.Release()
+		start := time.Now()
+		require.NoError(t, d.Read(ctx, v))
+		// The larger range can use only the difference in estimated cost.
+		require.Equal(t, budget(large), time.Since(start))
+		require.True(t, v.downloadTimedOut)
+		require.False(t, v.fillStopped)
+		require.Empty(t, o.waiters)
+
+		// A new read of the same object gets its own budget.
+		v.Entries = v.Entries[:1]
+		start = time.Now()
+		require.NoError(t, d.Read(ctx, v))
+		require.Equal(t, budget(4096), time.Since(start))
+		require.Empty(t, o.waiters)
+	})
+}
+
+func TestDownloadReadWaitReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var wait downloadReadWait
+		p := &cacheFill{whole: true}
+		start := time.Now()
+		for range 2 {
+			o := newObjectDownload("", nil)
+			ok, expired := wait.waitFor(t.Context(), p, o, 0, 16)
+			require.False(t, ok)
+			require.True(t, expired)
+			require.True(t, time.Now().After(start))
+			start = time.Now()
+			o.advance(0, 16)
+			ok, expired = wait.waitFor(t.Context(), p, o, 0, 16)
+			require.True(t, ok)
+			require.False(t, expired)
+		}
+	})
+}
+
+func TestDownloadReadWaitOtherFills(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tt := range []struct {
+			ctx  context.Context
+			fill *cacheFill
+		}{
+			{t.Context(), &cacheFill{}},
+			{t.Context(), &cacheFill{whole: true, index: true}},
+			{t.Context(), &cacheFill{whole: true, content: true}},
+			{withBackgroundRequests(t.Context()), &cacheFill{whole: true}},
+		} {
+			o := newObjectDownload("", nil)
+			var w downloadReadWait
+			time.AfterFunc(time.Second, func() { o.advance(0, 16) })
+			ok, expired := w.waitFor(tt.ctx, tt.fill, o, 0, 16)
+			require.True(t, ok)
+			require.False(t, expired)
+			require.Nil(t, w.download)
+		}
+	})
+}
+
 // A read waits for a download whose source stops sending until its context ends; the
 // download then fails after the idle timeout.
 func TestDiskCacheReadLeavesStalledDownload(t *testing.T) {
@@ -364,7 +449,7 @@ func TestDiskCacheDownloadReadsCountWhenEvictedOnPublish(t *testing.T) {
 		}, -1},
 		{"read across publication", acrossPublication(nil, func(ctx context.Context, cache *DiskCache, w blockingWriter) error {
 			entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
-			_, filled, err := cache.readFromDownload(ctx, cache.objectKey("obj"), false, &entry, &IOVector{}, nil)
+			_, filled, err := cache.readFromDownload(ctx, cache.objectKey("obj"), &downloadReadWait{}, &entry, &IOVector{}, nil)
 			if err == nil && !filled {
 				return io.ErrUnexpectedEOF
 			}
@@ -372,7 +457,7 @@ func TestDiskCacheDownloadReadsCountWhenEvictedOnPublish(t *testing.T) {
 		}), -1},
 		{"failed read across publication", acrossPublication(errors.New("injected writer error"), func(ctx context.Context, cache *DiskCache, w blockingWriter) error {
 			entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
-			_, _, err := cache.readFromDownload(ctx, cache.objectKey("obj"), false, &entry, &IOVector{}, nil)
+			_, _, err := cache.readFromDownload(ctx, cache.objectKey("obj"), &downloadReadWait{}, &entry, &IOVector{}, nil)
 			return err
 		}), 0},
 		{"capture", func(t *testing.T, ctx context.Context, cache *DiskCache, pw *io.PipeWriter, filled <-chan error) {
@@ -576,7 +661,7 @@ func TestDiskCacheDownloadReadShareOnlyCountsSuccessfulReads(t *testing.T) {
 				if stage == "after_publish" {
 					cache.preloads.readDownload(diskPath, o, o.takeServed())
 				}
-				downloading, filled, err := cache.readFromDownload(ctx, diskPath, false, &entry, &IOVector{}, nil)
+				downloading, filled, err := cache.readFromDownload(ctx, diskPath, &downloadReadWait{}, &entry, &IOVector{}, nil)
 				vector := IOVector{Entries: []IOEntry{entry}}
 				defer vector.Release()
 				require.True(t, downloading)

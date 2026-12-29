@@ -712,6 +712,8 @@ func (d *DiskCache) read(ctx context.Context, vector *IOVector, fill *readDecode
 		return true
 	}
 
+	vector.downloadTimedOut = false
+	var downloadWait downloadReadWait
 	fillEntry := func(entry *IOEntry) error {
 		LogEvent(ctx, str_disk_cache_fill_entry_begin)
 		defer LogEvent(ctx, str_disk_cache_fill_entry_end)
@@ -836,7 +838,7 @@ func (d *DiskCache) read(ctx context.Context, vector *IOVector, fill *readDecode
 				break
 			}
 			var filled bool
-			downloading, filled, err = d.readFromDownload(ctx, objectKey(), vector.indexTier, entry, vector, fill)
+			downloading, filled, err = d.readFromDownload(ctx, objectKey(), &downloadWait, entry, vector, fill)
 			if err != nil {
 				return err
 			}

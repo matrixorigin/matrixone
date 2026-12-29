@@ -33,11 +33,12 @@ import (
 
 type gatedStorage struct {
 	ObjectStorage
-	gateAt  int64
-	release chan struct{}
-	opens   atomic.Int64
-	ranges  atomic.Int64
-	readers sync.WaitGroup
+	gateAt     int64
+	release    chan struct{}
+	opens      atomic.Int64
+	ranges     atomic.Int64
+	rangeBytes atomic.Int64
+	readers    sync.WaitGroup
 }
 
 func (s *gatedStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
@@ -48,6 +49,9 @@ func (s *gatedStorage) Read(ctx context.Context, key string, min, max *int64) (i
 	s.opens.Add(1)
 	if min != nil && *min > 0 {
 		s.ranges.Add(1)
+		if max != nil {
+			s.rangeBytes.Add(*max - *min)
+		}
 		return r, nil
 	}
 	return &gatedReader{r: r, gateAt: s.gateAt, release: s.release, done: ctx.Done(), ctx: ctx}, nil
@@ -177,4 +181,69 @@ func TestDesignDownloadFetchedOnce(t *testing.T) {
 		require.Equal(t, int64(1), storage.opens.Load(), "the object was fetched from storage once")
 		require.FileExists(t, fs.diskCache.wholePath("object", int64(len(data))))
 	}
+}
+
+// A foreground read can use a published prefix of a live download. If the
+// download makes no further progress, fetch only the missing ranges.
+func TestStalledWholeDownloadRangeFallback(t *testing.T) {
+	fs, storage, data := newDownloadContractFS(t)
+	require.Equal(t, data[1024:1028], requireReturns(t, storage.readAsync(fs, 1024, 4)))
+	require.NotNil(t, fs.diskCache.download(fs.diskCache.objectKey("object")))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	v := &IOVector{FilePath: "object", Entries: []IOEntry{
+		{Offset: 6 << 20, Size: 17},
+		{Offset: 4096, Size: 13},
+		{Offset: 6<<20 + 17, Size: 4},
+	}}
+	defer v.Release()
+	require.NoError(t, fs.Read(ctx, v))
+	for _, e := range v.Entries {
+		require.Equal(t, data[e.Offset:e.Offset+e.Size], e.Data)
+	}
+	require.Same(t, fs.diskCache, v.Entries[1].fromCache)
+	require.Equal(t, int64(1), storage.ranges.Load())
+	require.Equal(t, int64(2), storage.opens.Load())
+	require.Equal(t, int64(21), storage.rangeBytes.Load())
+	require.False(t, v.downloadTimedOut)
+	close(storage.release)
+	fs.FlushCache(t.Context())
+	require.FileExists(t, fs.diskCache.wholePath("object", int64(len(data))))
+}
+
+// Exact reads split sparse ranges into separate storage groups. Neither
+// group should join the stalled download again.
+func TestStalledWholeDownloadSparseFallback(t *testing.T) {
+	fs, storage, data := newDownloadContractFS(t)
+	require.Equal(t, data[1024:1028], requireReturns(t, storage.readAsync(fs, 1024, 4)))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	v := &IOVector{FilePath: "object", Policy: ExactRead, Entries: []IOEntry{
+		{Offset: 2 << 20, Size: 12},
+		{Offset: 6 << 20, Size: 17},
+	}}
+	defer v.Release()
+	require.NoError(t, fs.Read(ctx, v))
+	for _, e := range v.Entries {
+		require.Equal(t, data[e.Offset:e.Offset+e.Size], e.Data)
+	}
+	require.Equal(t, int64(2), storage.ranges.Load())
+	require.Equal(t, int64(29), storage.rangeBytes.Load())
+}
+
+// A prefetch can stop before even its first byte. The foreground read
+// should still get its own range, leaving the prefetch free to finish.
+func TestStalledWholeDownloadPrefetchFallback(t *testing.T) {
+	fs, storage, data := newPrefetchRangeFS(t, 0, 300<<10)
+	download, release := stalledWholeDownload(t, fs)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	v := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 4096, Size: 4096}}}
+	defer v.Release()
+	require.NoError(t, fs.Read(ctx, v))
+	require.Equal(t, data[4096:8192], v.Entries[0].Data)
+	require.EqualValues(t, 1, storage.reads.Load())
+	require.EqualValues(t, 4096, storage.bytes.Load())
+	require.Same(t, download, fs.diskCache.download(fs.diskCache.objectKey("object")))
+	release()
 }
