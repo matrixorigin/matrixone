@@ -27,6 +27,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCanReuseSignedCast(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	input := testutil.MakeVarcharVector([]string{" \t+001\n", "\u2003-999999999999999999 "}, nil, proc.Mp())
+	defer input.Free(proc.Mp())
+	require.True(t, CanReuseSignedCast(input))
+	input.SetIsBin(true)
+	require.False(t, CanReuseSignedCast(input))
+	input.SetIsBin(false)
+	input.GetNulls().Add(1)
+	require.False(t, CanReuseSignedCast(input))
+
+	for _, value := range []string{" ", "1 2", "1tail", "1000000000000000000"} {
+		v := testutil.MakeVarcharVector([]string{"1", value}, nil, proc.Mp())
+		require.False(t, CanReuseSignedCast(v), value)
+		v.Free(proc.Mp())
+	}
+}
+
 func TestExplicitCastStringIntegerOverflow(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	tests := []struct {
@@ -703,6 +722,20 @@ func TestExplicitCastOverflowHelperBoundaries(t *testing.T) {
 	require.Equal(t, int64(math.MinInt64), value64)
 	_, err = decimalInt64Explicit("not-a-number")
 	require.Error(t, err)
+
+	for _, tc := range []struct {
+		input string
+		want  int64
+	}{
+		{"+000012", 12},
+		{"-999999999999999999", -999999999999999999},
+		{"1000000000000000000", 1000000000000000000},
+		{"0x11", 17},
+	} {
+		got, err := parseSignedExplicitCastString(tc.input, 64, nil)
+		require.NoError(t, err, tc.input)
+		require.Equal(t, tc.want, got, tc.input)
+	}
 
 	value, err := parseSignedExplicitCastString("255", 8, nil)
 	require.NoError(t, err)
