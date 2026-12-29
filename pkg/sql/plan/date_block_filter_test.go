@@ -15,9 +15,11 @@
 package plan
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -42,19 +44,54 @@ func TestImpliedDateBlockFilters(t *testing.T) {
 			[]string{"l_receiptdate<1995-01-01"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := mustPlanSQL(t, "select l_orderkey from lineitem where "+tc.predicate)
+			opt := newTestOptimizer(t)
+			opt.ctxt.SetContext(context.WithValue(opt.ctxt.GetContext(), defines.OptimizerHints{}, "blockFilter=1"))
+			p := mustPlan(t, opt, "select l_orderkey from lineitem where "+tc.predicate)
 			scan := rangeSelScan(t, p, "lineitem")
 			require.Len(t, scan.FilterList, tc.rowFilters)
-			var got []string
+			got := make([]string, 0, len(scan.BlockFilterList))
 			for _, filter := range scan.BlockFilterList {
 				fn := filter.GetF()
 				require.Len(t, fn.GetArgs(), 2)
 				col, bound := fn.Args[0], fn.Args[1]
+				// Forced block filters also include the input column comparisons and OR.
+				if fn.Func.ObjName == "or" || bound.GetCol() != nil {
+					continue
+				}
 				require.NotNil(t, col.GetCol())
 				require.NotNil(t, bound.GetLit())
 				require.Equal(t, int32(types.T_date), bound.Typ.Id)
 				name := scan.TableDef.Cols[col.GetCol().ColPos].Name
 				got = append(got, name+fn.Func.ObjName+types.Date(bound.GetLit().GetDateval()).String())
+			}
+			require.ElementsMatch(t, tc.want, got)
+		})
+	}
+}
+
+func TestImpliedDateBlockFilterLocality(t *testing.T) {
+	const sql = "select l_orderkey from lineitem where l_shipdate < l_commitdate and l_commitdate < l_receiptdate and l_receiptdate < date '1995-01-01'"
+	for _, tc := range []struct {
+		name, cluster string
+		want          []string
+	}{
+		{"unordered", "", []string{"l_receiptdate"}},
+		{"through unordered intermediate", "l_shipdate", []string{"l_receiptdate", "l_shipdate"}},
+		{"ordered intermediate", "l_commitdate", []string{"l_receiptdate", "l_commitdate"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := newTestOptimizer(t)
+			if tc.cluster != "" {
+				opt.ctxt.tables["lineitem"].ClusterBy = &planpb.ClusterByDef{Name: tc.cluster}
+			}
+			scan := rangeSelScan(t, mustPlan(t, opt, sql), "lineitem")
+			require.Len(t, scan.FilterList, 3)
+			got := make([]string, 0, len(scan.BlockFilterList))
+			for _, e := range scan.BlockFilterList {
+				fn := e.GetF()
+				require.Equal(t, "<", fn.Func.ObjName)
+				require.Equal(t, "1995-01-01", types.Date(fn.Args[1].GetLit().GetDateval()).String())
+				got = append(got, scan.TableDef.Cols[fn.Args[0].GetCol().ColPos].Name)
 			}
 			require.ElementsMatch(t, tc.want, got)
 		})
@@ -81,6 +118,13 @@ func TestImpliedDateBlockFilterAdmission(t *testing.T) {
 	builder.finalizeBlockFilters(0, true)
 	require.Len(t, scan.BlockFilterList, 1)
 	builder.optimizerHints = nil
+	scan.TableDef = &planpb.TableDef{
+		Cols: []*planpb.ColDef{{Name: "a"}, {Name: "b"}},
+		Pkey: &planpb.PrimaryKeyDef{PkeyColName: "composite", Names: []string{"b", "a"}},
+	}
+	builder.finalizeBlockFilters(0, true)
+	require.Len(t, scan.BlockFilterList, 1, "non-leading primary-key component")
+	scan.TableDef.Pkey.Names = []string{"a", "b"}
 	scan.BlockFilterList[0].CandidateFilter = true
 	builder.finalizeBlockFilters(0, true)
 	require.Len(t, scan.BlockFilterList, 1)

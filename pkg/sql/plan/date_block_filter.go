@@ -17,6 +17,7 @@ package plan
 import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
 // For a <= b, an upper bound on b also bounds a, and a lower bound on a
@@ -87,6 +88,10 @@ func (builder *QueryBuilder) addImpliedDateBlockFilters(scan *plan.Node) {
 			queue = append(queue, key)
 		}
 	}
+	// An implied condition costs another zone map check on every remaining
+	// block. Prefer a leading sort column unless the user forces block filters.
+	force := builder.optimizerHints != nil && builder.optimizerHints.blockFilter == 1
+	def := scan.TableDef
 	for i := 0; i < len(queue); i++ {
 		src := queue[i]
 		fn := bounds[src]
@@ -95,13 +100,19 @@ func (builder *QueryBuilder) addImpliedDateBlockFilters(scan *plan.Node) {
 			if bounds[key] != nil {
 				continue
 			}
+			// An unordered intermediate can still imply a bound on a sorted column.
+			bounds[key] = fn
+			queue = append(queue, key)
+			if !force && (def == nil || def.ClusterBy == nil && def.Pkey == nil ||
+				key.col < 0 || int(key.col) >= len(def.Cols) || def.Cols[key.col] == nil ||
+				util.GetSortOrder(def, key.col) != 0) {
+				continue
+			}
 			bound, err := BindFuncExprImplByPlanExpr(ctx, fn.Func.ObjName, []*plan.Expr{DeepCopyExpr(target), DeepCopyExpr(fn.Args[1])})
 			if err != nil || !ExprIsZonemappable(ctx, bound) {
 				continue
 			}
 			scan.BlockFilterList = append(scan.BlockFilterList, bound)
-			bounds[key] = fn
-			queue = append(queue, key)
 		}
 	}
 }
