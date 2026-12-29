@@ -382,7 +382,7 @@ func TestSubscriptionStartDiagnostics(t *testing.T) {
 			return state, err
 		}},
 		{"retry", func(ctx context.Context, c *PushClient) (SubscribeState, error) {
-			state, _, _, err := c.trySubscribe(ctx, diagnosticDB, diagnosticCold)
+			state, _, _, err := c.trySubscribe(ctx, diagnosticDB, diagnosticCold, nil)
 			return state, err
 		}},
 	}
