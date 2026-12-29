@@ -1770,7 +1770,7 @@ func isTemporalBigIntAssignmentWrapper(expr *plan.Expr) bool {
 // operand, whose column positions or input types may have changed.
 func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, bound *plan.GeneratedCol) error {
 	if !isTemporalBigIntAssignmentWrapper(bound.GetExpr()) ||
-		source.GetOriginString() == "" || source.OriginString != bound.OriginString ||
+		source.GetOriginString() == "" ||
 		source.IsStored != bound.IsStored {
 		return nil
 	}
@@ -1779,6 +1779,18 @@ func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, boun
 		len(old.Args) != 2 || old.Args[0] == nil ||
 		!isTemporalBigIntAssignment(old.Args[0].Typ, source.Expr.Typ) {
 		return nil
+	}
+	if source.OriginString != bound.OriginString {
+		// Accept only the two spellings of one ordinary column. A quoted
+		// name such as `x-y` must never match the subtraction x-y.
+		name, quoted := bound.OriginString, source.OriginString
+		if len(name) > len(quoted) {
+			name, quoted = quoted, name
+		}
+		if mysql.IdentifierNeedsQuoting(name) || quoted != "`"+name+"`" ||
+			old.Args[0].GetCol() == nil || !sameTableDumpBoundExpression(old.Args[0], bound.Expr.GetF().Args[0]) {
+			return nil
+		}
 	}
 	expr, err := makePlan2CastExpr(ctx, bound.Expr.GetF().Args[0], bound.Expr.Typ)
 	if err != nil {

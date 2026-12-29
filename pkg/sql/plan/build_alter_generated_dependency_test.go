@@ -169,10 +169,12 @@ func TestAlterCopyAffectedForeignKeyColumnsUsesFinalSourceTypes(t *testing.T) {
 func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 	for _, tc := range []struct {
 		name, clause, column, operand string
+		origin                        string
 		scale                         int32
 		rounds, affected, rebind      bool
 	}{
 		{name: "comment", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3},
+		{name: "quoted origin", origin: "`x`", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3, affected: true},
 		{name: "rename and reorder", clause: "change g renamed bigint as (x) stored after id", column: "renamed", operand: "x", scale: 3},
 		{name: "operand type change", clause: "modify x datetime(4)", column: "g", operand: "x", scale: 4, affected: true, rebind: true},
 		{name: "new expression", clause: "modify g bigint as (y) stored", column: "g", operand: "y", scale: 3, rounds: true, affected: true, rebind: true},
@@ -190,6 +192,9 @@ func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
 			legacy, err := makePlan2CastExpr(t.Context(), strict.GetF().Args[0], strict.Typ)
 			require.NoError(t, err)
 			old.GeneratedCol.Expr = legacy
+			if tc.origin != "" {
+				old.GeneratedCol.OriginString = tc.origin
+			}
 
 			p := mustPlan(t, mock, "alter table check_t algorithm=copy, "+tc.clause)
 			alter := p.GetDdl().GetAlterTable()
