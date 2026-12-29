@@ -3044,6 +3044,19 @@ func (p *baseHandle) resolveVisibleObjectsByDeleteChain(
 		if !current.DeleteTime.IsEmpty() && current.DeleteTime.LE(&end) {
 			next, successorTS, exact := lookupDeleteChainSuccessor(current.DeleteTime, tnByCreateTS, tnCreateTSKeys)
 			if len(next) == 0 {
+				// A tail flush writes the appendable snapshot even when every row
+				// was deleted and the merge produced no replacement. Replay that
+				// snapshot with the normal per-row commit TS and abort filters.
+				if current.GetAppendable() && current.BlkCnt() > 0 {
+					exists, err := p.objectFileExists(ctx, current)
+					if err != nil {
+						return nil, err
+					}
+					if exists {
+						resolved = append(resolved, current)
+						continue
+					}
+				}
 				logutil.Warn(
 					"ChangesHandle-DeleteChain no successor for non-visible object at end",
 					zap.String("kind", kind),
