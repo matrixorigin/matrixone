@@ -6273,13 +6273,19 @@ func numericProjectionUsingColumns(
 		join.JoinType != tree.JOIN_TYPE_NATURAL_RIGHT && join.JoinType != tree.JOIN_TYPE_NATURAL_FULL {
 		return nil, true
 	}
+	// Prepared INSERT ... SELECT * must infer parameter types using the
+	// same merged column positions as naturalJoinUsingColumns.
+	first, second := left, right
+	if join.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT {
+		first, second = right, left
+	}
 	columns := make([]string, 0)
 	seen := make(map[string]bool)
-	for _, output := range right {
+	for _, output := range first {
 		if output.name == "" || seen[output.name] {
 			continue
 		}
-		if _, ok := uniqueNumericStarOutput(left, output.name); ok {
+		if _, ok := uniqueNumericStarOutput(second, output.name); ok {
 			columns = append(columns, output.name)
 			seen[output.name] = true
 		}
@@ -11519,6 +11525,7 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
 	// flag and expect the released left-then-right non-common expansion order.
 	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
+	builder.legacyNaturalJoinStar = !viewData.NaturalJoinStarOrder
 	builder.legacyIntegerCast = !viewData.IntegerCastDiagnostics
 	// Missing on v4.2.9. Bind the entire SELECT in the saved mode, including
 	// filters and joins whose results cannot be recovered by a projection cast.
@@ -12796,6 +12803,67 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 	return nil
 }
 
+func legacyNaturalJoinColumns(left, right *BindContext) []string {
+	leftCols := make(map[string]bool)
+	for _, binding := range left.bindings {
+		for i, col := range binding.cols {
+			if binding.colIsHidden[i] {
+				continue
+			}
+			leftCols[col] = true
+		}
+	}
+
+	var usingCols []string
+	for _, binding := range right.bindings {
+		for _, col := range binding.cols {
+			if leftCols[col] {
+				usingCols = append(usingCols, col)
+			}
+		}
+	}
+	return usingCols
+}
+
+// naturalJoinUsingColumns follows the operands' visible schemas, not their
+// underlying bindings: a nested USING/NATURAL join has already merged and
+// reordered its common columns. RIGHT JOIN treats its preserved operand first.
+func (builder *QueryBuilder) naturalJoinUsingColumns(left, right *BindContext, joinType plan.Node_JoinType) ([]string, error) {
+	if builder.legacyNaturalJoinStar {
+		// 4.2 rebinds stored view SQL. Preserve ordinal aliases on older views.
+		return legacyNaturalJoinColumns(left, right), nil
+	}
+	accountID, err := builder.compCtx.GetAccountId()
+	if err != nil {
+		return nil, err
+	}
+	first, second := left, right
+	if joinType == plan.Node_RIGHT {
+		first, second = right, left
+	}
+	_, firstCols, err := first.unfoldStar(builder.GetContext(), "", "", accountID == catalog.System_Account)
+	if err != nil {
+		return nil, err
+	}
+	_, secondCols, err := second.unfoldStar(builder.GetContext(), "", "", accountID == catalog.System_Account)
+	if err != nil {
+		return nil, err
+	}
+	common := make(map[string]struct{}, len(secondCols))
+	for _, col := range secondCols {
+		common[sqlcompat.ToLower(col)] = struct{}{}
+	}
+	usingCols := make([]string, 0, min(len(firstCols), len(secondCols)))
+	for _, col := range firstCols {
+		col = sqlcompat.ToLower(col)
+		if _, ok := common[col]; ok {
+			usingCols = append(usingCols, col)
+			delete(common, col)
+		}
+	}
+	return usingCols, nil
+}
+
 func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindContext) (int32, error) {
 	joinType := plan.Node_INNER
 
@@ -12952,25 +13020,10 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		}
 	default:
 		if tbl.JoinType == tree.JOIN_TYPE_NATURAL || tbl.JoinType == tree.JOIN_TYPE_NATURAL_LEFT || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT || tbl.JoinType == tree.JOIN_TYPE_NATURAL_FULL {
-			leftCols := make(map[string]bool)
-			for _, binding := range leftCtx.bindings {
-				for i, col := range binding.cols {
-					if binding.colIsHidden[i] {
-						continue
-					}
-					leftCols[col] = true
-				}
+			usingCols, err := builder.naturalJoinUsingColumns(leftCtx, rightCtx, joinType)
+			if err != nil {
+				return 0, err
 			}
-
-			var usingCols []string
-			for _, binding := range rightCtx.bindings {
-				for _, col := range binding.cols {
-					if leftCols[col] {
-						usingCols = append(usingCols, col)
-					}
-				}
-			}
-
 			for _, col := range usingCols {
 				expr, err := ctx.addUsingCol(col, joinType, leftCtx, rightCtx)
 				if err != nil {

@@ -1065,6 +1065,12 @@ func TestPreparedNumericContextHandlesMergedJoinStarColumns(t *testing.T) {
 			want: types.T_decimal64,
 		},
 		{
+			name: "natural common columns use left projection positions",
+			sql: "insert into constraint_test.emp (empno, sal) select * " +
+				"from (select 1 as a, ? + ? as v) x natural join (select 1 as v, 1 as a) y",
+			want: types.T_decimal64,
+		},
+		{
 			name: "using join qualified star",
 			sql: "insert into constraint_test.emp (empno, sal) select y.* " +
 				"from (select 1 as a) x join (select 1 as a, ? + ? as v) y using (a)",

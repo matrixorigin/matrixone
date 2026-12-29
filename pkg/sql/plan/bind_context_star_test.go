@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -107,6 +108,7 @@ type restoreViewOrderMockCompilerContext struct {
 	*MockCompilerContext
 	rootSQL                  string
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 }
 
 func (c *restoreViewOrderMockCompilerContext) GetRootSql() string {
@@ -115,6 +117,10 @@ func (c *restoreViewOrderMockCompilerContext) GetRootSql() string {
 
 func (c *restoreViewOrderMockCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
 	return c.legacyRightJoinUsingStar
+}
+
+func (c *restoreViewOrderMockCompilerContext) GetRestoreViewLegacyNaturalJoinStar() bool {
+	return c.legacyNaturalJoinStar
 }
 
 func TestRightJoinUsingViewUpgradeCompatibility(t *testing.T) {
@@ -207,6 +213,33 @@ func TestRightJoinUsingViewUpgradeCompatibility(t *testing.T) {
 		return names
 	}
 
+	t.Run("natural join preserves saved positions across restore", func(t *testing.T) {
+		const sql = "create view v_natural (x,y) as select * from l natural join r"
+		for _, legacy := range []bool{true, false} {
+			ctx := &restoreViewOrderMockCompilerContext{MockCompilerContext: newTables(), rootSQL: sql, legacyNaturalJoinStar: legacy}
+			ctx.tables["l"].Cols[1].Name = "v"
+			ctx.tables["r"].Cols[1].Name = "v"
+			cols := ctx.tables["r"].Cols
+			cols[0], cols[1] = cols[1], cols[0]
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			def := p.GetDdl().GetCreateView().GetTableDef()
+			var data ViewData
+			require.NoError(t, json.Unmarshal([]byte(def.GetViewSql().GetView()), &data))
+			require.Equal(t, !legacy, data.NaturalJoinStarOrder)
+			addView(ctx.MockCompilerContext, "v_natural", data, []string{"x", "y"})
+			q := buildSelect(t, ctx.MockCompilerContext, "select x,y from v_natural")
+			want := []string{"l.id", "l.v"}
+			if legacy {
+				want = []string{"l.v", "l.id"}
+			}
+			require.Equal(t, want, resolveProjectedSources(t, q))
+		}
+	})
+
 	t.Run("legacy aliased view preserves released ordinal mapping", func(t *testing.T) {
 		ctx := newTables()
 		addView(ctx, "v_legacy", ViewData{
@@ -284,4 +317,103 @@ func TestRightJoinUsingViewUpgradeCompatibility(t *testing.T) {
 		q := buildSelect(t, ctx, "select * from v_legacy right join (select 1 as id, 30 as extra_value) x using (id)")
 		require.Equal(t, []string{"id", "extra_value", "left_value", "right_value"}, q.Headings)
 	})
+}
+
+func TestNaturalJoinVisibleColumnOrder(t *testing.T) {
+	const left = "(select 10 as c, 1 as b) l"
+	const right = "(select 2 as a, 1 as b, 10 as c) r"
+	tests := []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{"inner", "select * from " + left + " natural join " + right, []string{"c", "b", "a"}},
+		{"left", "select * from " + left + " natural left join " + right, []string{"c", "b", "a"}},
+		{"full", "select * from " + left + " natural full join " + right, []string{"c", "b", "a"}},
+		{
+			"right follows preserved operand",
+			"select * from (select 10 as c, 1 as b, 4 as x) l natural right join " + right,
+			[]string{"b", "c", "a", "x"},
+		},
+		{
+			"right nested",
+			"select * from " + left + " natural join " +
+				"((select 2 as a, 1 as b) m natural join (select 1 as b, 10 as c) r)",
+			[]string{"c", "b", "a"},
+		},
+		{
+			"left nested uses merged order",
+			"select * from ((select 2 as a, 1 as b) l natural join (select 1 as b, 10 as c) m) " +
+				"natural join (select 10 as c, 2 as a, 1 as b) r",
+			[]string{"b", "a", "c"},
+		},
+		{
+			"flat three table control",
+			"select * from " + left + " natural join (select 2 as a, 1 as b) m " +
+				"natural join (select 1 as b, 10 as c) r",
+			[]string{"b", "c", "a"},
+		},
+		{
+			"case insensitive common names",
+			"select * from (select 10 as C, 1 as b) l natural join (select 2 as a, 1 as B, 10 as c) r",
+			[]string{"c", "b", "a"},
+		},
+		{"no common columns", "select * from (select 10 as c) l natural join (select 2 as a) r", []string{"c", "a"}},
+		{"explicit using order unchanged", "select * from " + left + " join " + right + " using (b, c)", []string{"b", "c", "a"}},
+		{"qualified stars unchanged", "select l.*, r.* from " + left + " natural join " + right, []string{"c", "b", "a", "b", "c"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false), t, test.sql)
+			require.NoError(t, err)
+			require.Equal(t, test.want, p.GetQuery().Headings)
+		})
+	}
+}
+
+func TestNaturalJoinRejectsAmbiguousCommonColumns(t *testing.T) {
+	for _, sql := range []string{
+		"select * from ((select 1 as c) l cross join (select 2 as c) m) natural join (select 1 as c) r",
+		"select * from (select 1 as c) l natural join ((select 1 as c) m cross join (select 2 as c) r)",
+	} {
+		_, err := runOneStmt(NewMockOptimizer(false), t, sql)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+	}
+}
+
+func TestNaturalJoinColumnVisibility(t *testing.T) {
+	optimizer := NewMockOptimizer(false)
+	builder := &QueryBuilder{compCtx: optimizer.CurrentContext()}
+	left, right := NewBindContext(nil, nil), NewBindContext(nil, nil)
+	left.bindingTree = &BindingTreeNode{binding: &Binding{
+		table:          "l",
+		cols:           []string{"account_id", "c", "left_hidden", "b", "right_hidden"},
+		colIsHidden:    []bool{false, false, true, false, false},
+		isClusterTable: true,
+	}}
+	right.bindingTree = &BindingTreeNode{binding: &Binding{
+		table:          "r",
+		cols:           []string{"right_hidden", "b", "account_id", "c", "left_hidden"},
+		colIsHidden:    []bool{true, false, false, false, false},
+		isClusterTable: true,
+	}}
+	for _, test := range []struct {
+		name    string
+		account uint32
+		want    []string
+	}{
+		{"system account", 0, []string{"account_id", "c", "b"}},
+		{"tenant account", 1, []string{"c", "b"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			optimizer.ctxt.GetAccountIdFunc = func() (uint32, error) { return test.account, nil }
+			cols, err := builder.naturalJoinUsingColumns(left, right, plan.Node_INNER)
+			require.NoError(t, err)
+			require.Equal(t, test.want, cols)
+		})
+	}
+	lookupErr := moerr.NewInternalErrorNoCtx("account lookup failed")
+	optimizer.ctxt.GetAccountIdFunc = func() (uint32, error) { return 0, lookupErr }
+	_, err := builder.naturalJoinUsingColumns(left, right, plan.Node_INNER)
+	require.ErrorIs(t, err, lookupErr)
 }

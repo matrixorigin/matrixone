@@ -87,6 +87,9 @@ func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
 	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
 		mode.legacyRightJoinUsingStar = provider.GetRestoreViewLegacyRightJoinUsingStar()
 	}
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyNaturalJoinStar() bool }); ok {
+		mode.legacyNaturalJoinStar = provider.GetRestoreViewLegacyNaturalJoinStar()
+	}
 	return mode
 }
 
@@ -310,6 +313,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		SQLMode:                 sqlMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
 		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
+		NaturalJoinStarOrder:    !mode.legacyNaturalJoinStar,
 		IntegerCastDiagnostics:  !mode.legacyIntegerCast,
 		FreshEpochSemantics:     !mode.legacyEpoch,
 	})

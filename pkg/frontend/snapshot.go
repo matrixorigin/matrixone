@@ -1694,6 +1694,7 @@ type restoreViewCompilerContext struct {
 	*TxnCompilerContext
 	lowerCaseTableNames      int64
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
 }
@@ -1704,6 +1705,10 @@ func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
 
 func (c restoreViewCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
 	return c.legacyRightJoinUsingStar
+}
+
+func (c restoreViewCompilerContext) GetRestoreViewLegacyNaturalJoinStar() bool {
+	return c.legacyNaturalJoinStar
 }
 
 func (c restoreViewCompilerContext) GetRestoreViewLegacyIntegerCast() bool {
@@ -1735,6 +1740,7 @@ func collectRestoreViewDependencies(
 				TxnCompilerContext:       compCtx,
 				lowerCaseTableNames:      lowerCaseTableNames,
 				legacyRightJoinUsingStar: settings.legacyRightJoinUsingStar,
+				legacyNaturalJoinStar:    settings.legacyNaturalJoinStar,
 				legacyIntegerCast:        settings.legacyIntegerCast,
 				legacyEpoch:              settings.legacyEpoch,
 			}
@@ -2360,6 +2366,7 @@ type restoreViewCreationSettings struct {
 	parserSQLMode            string
 	securityType             string
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
 }
@@ -2373,6 +2380,7 @@ func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
 		parserSQLMode:            legacyViewParserSQLModeForRestore,
 		securityType:             viewSecurityDefiner,
 		legacyRightJoinUsingStar: true,
+		legacyNaturalJoinStar:    true,
 		legacyIntegerCast:        true,
 		legacyEpoch:              true,
 	}
@@ -2405,6 +2413,7 @@ func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
 		}
 	}
 	settings.legacyRightJoinUsingStar = !data.RightJoinUsingStarOrder
+	settings.legacyNaturalJoinStar = !data.NaturalJoinStarOrder
 	settings.legacyIntegerCast = !data.IntegerCastDiagnostics
 	settings.legacyEpoch = !data.FreshEpochSemantics
 	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
