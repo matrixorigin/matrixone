@@ -15,6 +15,7 @@
 package message
 
 import (
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -132,6 +133,71 @@ func TestGroupSels_NullsSkipped(t *testing.T) {
 	js.Free(mp)
 }
 
+func TestGroupSelsInlineSingletons(t *testing.T) {
+	mp := testMp()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	var sels GroupSels
+	initTestGroupSels(t, &sels, 11, mp)
+	// Cover the null-key bucket used by dedup, interleaved lists, holes,
+	// and a singleton at the last legal one-based group.
+	groups := []int32{1, 0, 3, 4, 0, 5, 6, 3, 7, 0, 8}
+	for row, group := range groups {
+		sels.Insert(group, int32(row))
+	}
+	require.NoError(t, sels.Finalize(8, len(groups), mp))
+	require.True(t, sels.inline)
+	require.Equal(t, []int32{1, 4, 9}, sels.Get(0))
+	require.Equal(t, []int32{0}, sels.Get(1))
+	require.Empty(t, sels.Get(2))
+	require.Equal(t, []int32{2, 7}, sels.Get(3))
+	require.Equal(t, []int32{10}, sels.Get(8))
+	require.Equal(t, 1, cap(sels.Get(1)))
+	require.Nil(t, sels.Get(9))
+	require.Nil(t, sels.Get(math.MaxInt32))
+	require.Nil(t, sels.Get(-1))
+	sels.Free(mp)
+	require.Zero(t, mp.CurrNB())
+	require.False(t, sels.inline)
+}
+
+func TestGroupSelsInlineAllocation(t *testing.T) {
+	// Seven pairs, eight index slots and four list slots. One duplicate
+	// needs two rows and its length, plus the shared empty group count.
+	const peak = (14 + 8 + 4) * 4
+	for _, limit := range []uint64{peak - 1, peak} {
+		registry, err := mpool.NewAllocationAccountRegistry(1, 3)
+		require.NoError(t, err)
+		account, err := registry.Open(limit)
+		require.NoError(t, err)
+		mp := testMp()
+		t.Cleanup(func() { mpool.DeleteMPool(mp) })
+		var sels GroupSels
+		t.Cleanup(func() {
+			sels.Free(mp)
+			require.Zero(t, account.Snapshot().Used)
+			_, _, err := registry.CompleteTerminal(account)
+			require.NoError(t, err)
+		})
+		require.NoError(t, sels.InitWithAllocation(7, mp, account, 1, 1))
+		for row, group := range []int32{0, 1, 2, 0, 3, 4, 5} {
+			sels.Insert(group, int32(row))
+		}
+		err = sels.Finalize(6, 7, mp)
+		if limit < peak {
+			require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+			require.Nil(t, sels.Get(0))
+			require.Equal(t, uint64(14*4), account.Snapshot().Used)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, uint64(peak), account.Snapshot().Peak)
+		require.Equal(t, int64((8+4)*4), sels.Size())
+		require.Equal(t, []int32{0, 3}, sels.Get(0))
+		require.Equal(t, []int32{6}, sels.Get(5))
+		require.Empty(t, sels.Get(6))
+	}
+}
+
 func TestGroupSelsAllocationAccountLifecycleAndRollback(t *testing.T) {
 	const (
 		owner mpool.AllocationOwner = 1
@@ -193,4 +259,41 @@ func TestGroupSelsAllocationAccountLifecycleAndRollback(t *testing.T) {
 			require.Equal(t, mpool.AllocationAccountTerminalValid, snapshot.State)
 		})
 	}
+}
+
+// Insert five distinct groups per six rows, then interleave second
+// occurrences across those groups. Report the cost of both index arrays.
+func BenchmarkGroupSelsBuild(b *testing.B) {
+	const n = 96 * 8192
+	registry, err := mpool.NewAllocationAccountRegistry(1, 3)
+	require.NoError(b, err)
+	account, err := registry.Open(1 << 28)
+	require.NoError(b, err)
+	mp := testMp()
+	b.Cleanup(func() { mpool.DeleteMPool(mp) })
+	var sels GroupSels
+	b.Cleanup(func() {
+		sels.Free(mp)
+		_, _, err := registry.CompleteTerminal(account)
+		require.NoError(b, err)
+	})
+	count := n * 5 / 6
+	b.ResetTimer()
+	for range b.N {
+		if err := sels.InitWithAllocation(n, mp, account, 1, 1); err != nil {
+			b.Fatal(err)
+		}
+		for row := range count {
+			sels.Insert(int32(row), int32(row))
+		}
+		for row := range n - count {
+			sels.Insert(int32((row*65537)%count), int32(row+count))
+		}
+		if err := sels.Finalize(count, n, mp); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportMetric(float64(sels.Size()), "index-B")
+		sels.Free(mp)
+	}
+	b.ReportMetric(float64(account.Snapshot().Peak), "peak-B")
 }

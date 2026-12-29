@@ -16,6 +16,7 @@ package hashjoin
 
 import (
 	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/stretchr/testify/require"
 )
@@ -270,5 +272,97 @@ func BenchmarkHashJoinSmallDuplicatePayload(b *testing.B) {
 				run()
 			}
 		})
+	}
+}
+
+// Sparse random build keys against successive probe ranges exercise singleton,
+// duplicate and missing lookups without keeping the same small index hot.
+func BenchmarkHashJoinSparseDuplicatePayload(b *testing.B) {
+	const (
+		buildBatches = 96
+		probeBatches = 256
+		rows         = colexec.DefaultBatchSize
+	)
+	typ := types.T_int64.ToType()
+	mp := mpool.MustNewZero()
+	b.Cleanup(func() { mpool.DeleteMPool(mp) })
+	tc := newTestCaseWithMPool(b, mp, []types.Type{typ, typ},
+		[]colexec.ResultPos{{Rel: 0, Pos: 0}, {Rel: 1, Pos: 1}, {Rel: 1, Pos: 2}},
+		[][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}})
+	tc.arg.JoinType, tc.arg.NonEqCond = plan.Node_INNER, nil
+	tc.arg.LeftTypes, tc.arg.RightTypes = []types.Type{typ}, []types.Type{typ, typ, typ}
+	build := make([]*batch.Batch, buildBatches)
+	probe := make([]*batch.Batch, probeBatches)
+	child := &repeatedProbe{MockOperator: colexec.NewMockOperator()}
+	tc.arg.AppendChild(child)
+	b.Cleanup(func() {
+		tc.arg.Reset(tc.proc, false, nil)
+		tc.barg.Reset(tc.proc, false, nil)
+		tc.arg.Free(tc.proc, false, nil)
+		tc.barg.Free(tc.proc, false, nil)
+		for _, bat := range build {
+			if bat != nil {
+				bat.Clean(mp)
+			}
+		}
+		for _, bat := range probe {
+			if bat != nil {
+				bat.Clean(mp)
+			}
+		}
+		tc.proc.GetMessageBoard().Reset()
+		tc.cancel()
+		tc.proc.Free()
+		require.Zero(b, mp.CurrNB())
+	})
+	rng := rand.New(rand.NewSource(7))
+	keys := make([]int64, rows)
+	for i := range build {
+		for row := range keys {
+			keys[row] = int64(rng.Intn(probeBatches * rows))
+		}
+		build[i] = batch.NewWithSize(3)
+		for j := range build[i].Vecs {
+			build[i].Vecs[j] = testutil.MakeInt64Vector(keys, nil, mp)
+		}
+		build[i].SetRowCount(rows)
+	}
+	tc.barg.AppendChild(colexec.NewMockOperator().WithBatchs(build))
+	for i := range probe {
+		for row := range keys {
+			keys[row] = int64(i*rows + row)
+		}
+		probe[i] = batch.NewWithSize(1)
+		probe[i].Vecs[0] = testutil.MakeInt64Vector(keys, nil, mp)
+		probe[i].SetRowCount(rows)
+	}
+	require.NoError(b, tc.barg.Prepare(tc.proc))
+	require.NoError(b, tc.arg.Prepare(tc.proc))
+	_, err := vm.Exec(tc.barg, tc.proc)
+	require.NoError(b, err)
+	run := func(i int) *batch.Batch {
+		child.bat = probe[i%probeBatches]
+		r, err := vm.Exec(tc.arg, tc.proc)
+		if err != nil {
+			b.Fatal(err)
+		}
+		return r.Batch
+	}
+	count := 0
+	for i := range probe {
+		bat := run(i)
+		count += bat.RowCount()
+		for row := range bat.RowCount() {
+			if vector.GetFixedAtNoTypeCheck[int64](bat.Vecs[0], row) != vector.GetFixedAtNoTypeCheck[int64](bat.Vecs[1], row) {
+				b.Fatalf("incorrect build payload at batch %d row %d", i, row)
+			}
+		}
+	}
+	require.True(b, tc.arg.gathersInnerPayload())
+	require.Equal(b, buildBatches*rows, count)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		run(i)
 	}
 }

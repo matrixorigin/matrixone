@@ -39,8 +39,9 @@ import (
 var _ Message = new(JoinMapMsg)
 
 type GroupSels struct {
-	// vals holds all row IDs in group order after Finalize.
-	// offsets[k] .. offsets[k+1] is the range in vals for group k.
+	// Normally offsets[k]:offsets[k+1] selects the group's rows in vals.
+	// With inline singletons, offsets[k] is a row ID or the complement of
+	// the position of a length-prefixed list in vals.
 	vals    []int32
 	offsets []int32
 
@@ -50,6 +51,7 @@ type GroupSels struct {
 	account *mpool.AllocationAccount
 	owner   mpool.AllocationOwner
 	site    mpool.AllocationSite
+	inline  bool
 }
 
 func freeSlice[T any](mp *mpool.MPool, s []T) {
@@ -118,6 +120,7 @@ func (sels *GroupSels) Free(mp *mpool.MPool) {
 	sels.vals = nil
 	sels.offsets = nil
 	sels.tmp = nil
+	sels.inline = false
 	sels.account = nil
 	sels.owner = 0
 	sels.site = 0
@@ -174,25 +177,38 @@ func (sels *GroupSels) Finalize(groupCount int, inputRowCount int, mp *mpool.MPo
 		k := sels.tmp[i]
 		offsets[k+1]++
 	}
-	// prefix sum
-	for i := int32(1); i < int32(len(offsets)); i++ {
-		offsets[i] += offsets[i-1]
+	// Mixed maps with many singletons can both avoid a dependent load
+	// per singleton and shrink vals. Skip the sizing pass on dense maps.
+	slots := n
+	if groupCount > n/2 && inputRowCount <= math.MaxInt32 {
+		slots = 1 // all empty groups share the zero count in vals[0]
+		for _, count := range offsets[1:] {
+			if count > 1 {
+				slots += 1 + int(count)
+			}
+		}
 	}
-	// scatter vals using offsets as write cursors, then recover
-	vals, err := sels.makeSlice(n, mp)
+	vals, err := sels.makeSlice(min(n, slots), mp)
 	if err != nil {
 		freeSlice(mp, offsets)
 		return err
 	}
-	for i := 0; i < len(sels.tmp); i += 2 {
-		k := sels.tmp[i]
-		v := sels.tmp[i+1]
-		vals[offsets[k]] = v
-		offsets[k]++
+	if slots < n {
+		sels.scatterInline(offsets, vals)
+		sels.inline = true
+	} else {
+		// Prefix sum, then scatter using offsets as write cursors.
+		for i := 1; i < len(offsets); i++ {
+			offsets[i] += offsets[i-1]
+		}
+		for i := 0; i < len(sels.tmp); i += 2 {
+			k := sels.tmp[i]
+			vals[offsets[k]] = sels.tmp[i+1]
+			offsets[k]++
+		}
+		copy(offsets[1:], offsets[:len(offsets)-1])
+		offsets[0] = 0
 	}
-	// recover offsets: shift right by one
-	copy(offsets[1:], offsets[:len(offsets)-1])
-	offsets[0] = 0
 	sels.vals = vals
 	sels.offsets = offsets
 	freeSlice(mp, sels.tmp)
@@ -200,11 +216,46 @@ func (sels *GroupSels) Finalize(groupCount int, inputRowCount int, mp *mpool.MPo
 	return nil
 }
 
+func (sels *GroupSels) scatterInline(offsets, vals []int32) {
+	next := int32(1)
+	for k, count := range offsets[1:] {
+		switch count {
+		case 0:
+			offsets[k] = ^int32(0)
+		case 1:
+			offsets[k] = 0 // replaced by the row ID below
+		default:
+			offsets[k] = ^next
+			next += count + 1
+		}
+	}
+	// The list length doubles as a cursor, preserving insertion order.
+	for i := 0; i < len(sels.tmp); i += 2 {
+		k, row := sels.tmp[i], sels.tmp[i+1]
+		if entry := offsets[k]; entry >= 0 {
+			offsets[k] = row
+		} else {
+			start := ^entry
+			vals[start]++
+			vals[start+vals[start]] = row
+		}
+	}
+}
+
+// Get returns the group's borrowed row IDs, valid until Free.
 func (sels *GroupSels) Get(k int32) []int32 {
-	if sels.offsets == nil || int(k+1) >= len(sels.offsets) {
+	if k < 0 || int(k) >= len(sels.offsets)-1 {
 		return nil
 	}
-	return sels.vals[sels.offsets[k]:sels.offsets[k+1]]
+	entry := sels.offsets[k]
+	if !sels.inline {
+		return sels.vals[entry:sels.offsets[k+1]]
+	}
+	if entry >= 0 {
+		return sels.offsets[k : k+1 : k+1]
+	}
+	start := -entry
+	return sels.vals[start : start+sels.vals[start-1]]
 }
 
 // JoinMap is used for join
