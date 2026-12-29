@@ -255,12 +255,14 @@ func TestSnapshotInfo(t *testing.T) {
 }
 
 func TestSnapshotMetaGetSnapshotSkipsPersistedAborts(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 
 	input := batch.NewWithSize(len(snapshotSchemaTypes) + 2)
+	defer input.Clean(mp)
 	for i, typ := range snapshotSchemaTypes {
 		input.Vecs[i] = vector.NewVec(typ, mp)
 	}
@@ -291,16 +293,17 @@ func TestSnapshotMetaGetSnapshotSkipsPersistedAborts(t *testing.T) {
 	_, _, err = writer.Sync(ctx)
 	require.NoError(t, err)
 	stats := writer.GetObjectStats(objectio.WithAppendable())
-	input.Clean(mp)
 
 	sm := NewSnapshotMeta()
 	const tableID = uint64(1)
 	sm.objects[tableID] = map[objectio.Segmentid]*objectInfo{
 		stats.ObjectName().SegmentId(): {stats: stats},
 	}
+	before := mp.CurrNB()
 	snapshots, err := sm.GetSnapshot(ctx, "test", fs, mp)
 	require.NoError(t, err)
 	require.Equal(t, []types.TS{types.BuildTS(200, 0)}, snapshots.cluster)
+	require.Equal(t, before, mp.CurrNB())
 }
 
 func TestDatabaseSnapshotsKeepRoutineCatalogGenerations(t *testing.T) {
@@ -357,6 +360,28 @@ func TestDatabaseSnapshotsKeepRoutineCatalogGenerations(t *testing.T) {
 	require.Len(t, meta.tableIDIndex, 7)
 	require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewSnapshotInfo()))
 	require.Empty(t, meta.tableIDIndex)
+}
+
+// AccountToTableSnapshots looks up every table.
+func (sm *SnapshotMeta) AccountToTableSnapshots(snapshots *SnapshotInfo, pitr *PitrInfo) (map[uint64][]types.TS, map[uint64]*types.TS) {
+	lookup := sm.TableSnapshots(snapshots, pitr)
+	tableSnapshots, tablePitrs := make(map[uint64][]types.TS), make(map[uint64]*types.TS)
+	add := func(tid uint64) {
+		sp, bound := lookup.Get(tid)
+		if len(sp) > 0 {
+			tableSnapshots[tid] = sp
+		}
+		if bound != nil {
+			tablePitrs[tid] = bound
+		}
+	}
+	for _, tid := range []uint64{catalog.MO_DATABASE_ID, catalog.MO_TABLES_ID, catalog.MO_COLUMNS_ID} {
+		add(tid)
+	}
+	for tid := range sm.tableIDIndex {
+		add(tid)
+	}
+	return tableSnapshots, tablePitrs
 }
 
 // TestAccountToTableSnapshots tests the core logic of snapshot distribution

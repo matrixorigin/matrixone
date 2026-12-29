@@ -145,6 +145,37 @@ func TestStartedTNReplicaLifecycle(t *testing.T) {
 		require.Equal(t, uint32(moerr.ErrTNShardNotFound), response.TxnError.Code)
 	}
 
+	t.Run("commit rejected during removal", func(t *testing.T) {
+		s := newStore()
+		r := newReplica(newTestTNShard(7, 2, 7), runtime.DefaultRuntime())
+		t.Cleanup(func() { require.NoError(t, r.close(true)) })
+		require.NoError(t, r.start(&leaseCancelReadTxnService{shard: r.shard}))
+		s.replicas.Store(uint64(7), r)
+		r.cancelStart(true)
+
+		req := service.NewTestCommitRequest(service.NewTestTxn(1, 1, 7))
+		req.RequestID = 42
+		req.Flag = txn.SkipResponseFlag
+		for _, test := range []struct {
+			method    txn.TxnMethod
+			replicaID uint64
+		}{
+			{txn.TxnMethod_Commit, 2},                   // Removal cancels acquisition.
+			{txn.TxnMethod_CommitAutoIncrEpochFence, 3}, // Replica mismatch fails validation.
+		} {
+			req.Method = test.method
+			req.Txn.TNShards[0].ReplicaID = test.replicaID
+			var resp txn.TxnResponse
+			require.NoError(t, s.handleCommit(context.Background(), &req, &resp))
+			require.Equal(t, req.Method, resp.Method)
+			require.Equal(t, req.Flag, resp.Flag)
+			require.Equal(t, req.RequestID, resp.RequestID)
+			requireNotFound(t, &resp)
+			require.Equal(t, uint32(moerr.ErrTNShardNotFound), resp.TxnError.TxnErrCode)
+			require.EqualError(t, resp.TxnError.UnwrapError(), moerr.NewTNShardNotFoundNoCtx("test", 7).Error())
+		}
+	})
+
 	t.Run("ready", func(t *testing.T) {
 		s := newStore()
 		r := newReadyReplica(t, 1, 2)

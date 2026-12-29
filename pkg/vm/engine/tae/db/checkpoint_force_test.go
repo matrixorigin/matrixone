@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
@@ -145,7 +146,7 @@ func TestCheckpointStopsAfterFlushFailure(t *testing.T) {
 			runner := &checkpointRunnerSpy{entry: entry}
 			mgr := txnbase.NewTxnManager(nil, nil, types.NewMockHLCClock(1000))
 			t.Cleanup(mgr.Stop)
-			db := &DB{BGFlusher: flusher, BGCheckpointRunner: runner, TxnMgr: mgr}
+			db := &DB{BGFlusher: flusher, BGCheckpointRunner: runner, TxnMgr: mgr, Catalog: catalog.MockCatalog(nil)}
 
 			location, err := db.ForceCheckpointForBackup(t.Context(), ts)
 			require.Equal(t, 2, flusher.calls)
