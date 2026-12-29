@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
@@ -423,4 +424,173 @@ func TestCreateTableWithNameOfUnloadedTable(t *testing.T) {
 		return err
 	}
 	require.True(t, moerr.IsMoErrCode(rename(), moerr.ErrDuplicateEntry))
+}
+
+// unloadAll unloads tables until none of them is open. Merges can change a table
+// after a checkpoint, so it needs more than one.
+func unloadAll(t *testing.T, tae *testutil.TestEngine, db *catalog.DBEntry, tables ...*catalog.TableEntry) {
+	require.Eventually(t, func() bool {
+		tae.ForceCheckpoint()
+		tae.UnloadTables(1)
+		for _, table := range tables {
+			if _, err := db.GetTableEntryByID(table.ID); err == nil {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, 10*time.Millisecond)
+}
+
+func TestUnloadTables(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, tables := newCleanTables(t, tae, 4)
+	isOpen := func(table *catalog.TableEntry) bool {
+		_, err := db.GetTableEntryByID(table.ID)
+		return err == nil
+	}
+
+	size, unloaded := tae.UnloadTables(1 << 40)
+	require.Greater(t, size, len(tables)*tables[0].MemorySize()/2)
+	require.Zero(t, unloaded)
+
+	// A pinned table stays, and also one with a change after the checkpoint.
+	pinned, dirty := tables[0], tables[1]
+	_, err := db.PinTable(pinned.ID)
+	require.NoError(t, err)
+	unloadAll(t, tae, db, tables[1:]...)
+	require.True(t, isOpen(pinned))
+	pinned.Unpin()
+
+	dirty, err = tae.Catalog.OpenTable(ctx, db, db.GetTenantID(), "", dirty.ID, types.TS{})
+	require.NoError(t, err)
+	dirty.Unpin()
+	tae.BindSchema(dirty.GetLastestSchema(false))
+	require.NoError(t, tae.DeleteAll(true))
+	watermark := tae.TxnMgr.Now()
+	dirty.RecordKnownDMLPrepare(watermark)
+	for range 5 {
+		tae.UnloadTables(1)
+	}
+	require.True(t, isOpen(dirty))
+
+	// It is clean after the next checkpoint, and its state comes back.
+	unloadAll(t, tae, db, tables...)
+	tae.CheckRowsByScan(0, true)
+	opened, err := db.GetTableEntryByID(dirty.ID)
+	require.NoError(t, err)
+	require.NotSame(t, dirty, opened)
+	got := opened.GetLatestKnownDMLPrepare()
+	require.True(t, got.GE(&watermark))
+	for _, table := range tables[2:] {
+		tae.BindSchema(table.GetLastestSchema(false))
+		tae.CheckRowsByScan(25, true)
+	}
+
+	// Transactions find tables that are not open by ID, and not missing ones.
+	unloadAll(t, tae, db, tables...)
+	txn, database := tae.GetTestDB()
+	rel, err := database.GetRelationByID(tables[2].ID)
+	require.NoError(t, err)
+	require.Equal(t, tables[2].ID, rel.ID())
+	_, err = database.UnsafeGetRelation(tables[3].ID)
+	require.NoError(t, err)
+	_, err = database.GetRelationByID(1 << 40)
+	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "%v", err)
+	_, err = database.GetRelationByName("missing")
+	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "%v", err)
+	require.NoError(t, txn.Commit(ctx))
+}
+
+// No row is lost if tables are unloaded and opened all the time.
+func TestUnloadTablesWhileWriting(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	const tableCount, writers, rounds, rows = 4, 4, 16, 5
+	const perTable = rounds / tableCount * writers * rows
+	_, tables := newCleanTables(t, tae, tableCount)
+	all := testutils.MockSchemaBatch(tables[0].GetLastestSchema(false), 25+perTable)
+	defer all.Close()
+
+	// use runs f in a transaction with the table, which can be not open.
+	use := func(table int, f func(handle.Relation) error) {
+		txn, err := tae.StartTxn(nil)
+		if err != nil {
+			t.Errorf("start: %v", err)
+			return
+		}
+		database, err := txn.GetDatabase(testutil.DefaultTestDB)
+		if err == nil {
+			var rel handle.Relation
+			if rel, err = database.GetRelationByName(fmt.Sprintf("t%d", table)); err == nil {
+				err = f(rel)
+			}
+		}
+		if err == nil {
+			err = txn.Commit(ctx)
+		} else {
+			_ = txn.Rollback(ctx)
+		}
+		if err != nil {
+			t.Errorf("table %d: %v", table, err)
+		}
+	}
+
+	stop := make(chan struct{})
+	var background sync.WaitGroup
+	repeat := func(pause time.Duration, f func(i int)) {
+		background.Go(func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				case <-time.After(pause):
+					f(i)
+				}
+			}
+		})
+	}
+	total := 0
+	repeat(time.Millisecond, func(int) {
+		_, unloaded := tae.UnloadTables(1)
+		total += unloaded
+	})
+	repeat(time.Millisecond, func(int) {
+		if err := tae.DB.ForceCheckpoint(ctx, tae.TxnMgr.Now()); err != nil {
+			t.Errorf("checkpoint: %v", err)
+		}
+	})
+	repeat(7*time.Millisecond, func(i int) {
+		use(i%tableCount, func(handle.Relation) error { return nil })
+	})
+
+	// Each round writes to one table, so that the others get clean.
+	for round := range rounds {
+		var group sync.WaitGroup
+		for writer := range writers {
+			group.Go(func() {
+				for i := range rows {
+					row := all.Window(25+(round/tableCount*writers+writer)*rows+i, 1)
+					use(round%tableCount, func(rel handle.Relation) error { return rel.Append(ctx, row) })
+					time.Sleep(50 * time.Millisecond)
+				}
+			})
+		}
+		group.Wait()
+	}
+	close(stop)
+	background.Wait()
+	t.Logf("%d tables unloaded", total)
+	require.NotZero(t, total)
+	check := func() {
+		for _, table := range tables {
+			tae.BindSchema(table.GetLastestSchema(false))
+			tae.CheckRowsByScan(25+perTable, true)
+		}
+	}
+	check()
+	tae.Restart(ctx)
+	check()
 }
