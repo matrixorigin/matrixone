@@ -165,6 +165,12 @@ The following mappings are normative for schema version 1:
   `recursive_union_mode=ALL` in `node.expressions`, directly from
   `RecursiveUnionDistinct`. Both values are explicit; a missing boolean does
   not stand in for ALL. Ordinary CTE and UNION nodes retain their mappings.
+  A plan with an explicit key adds `recursive_dedup_key=<columns>`.
+  An eligible [minimum-depth query](recursive-first-visit.md) adds
+  `recursive_first_visit_key=<columns>` when the session recursion limit
+  permits first visits. The columns use zero-based output positions, for
+  example `recursive_first_visit_key=#[0,0], #[0,1]` for a CTE with columns
+  `(source, vertex, depth)`. Whole-row comparison adds neither key.
 - A `FILL` node records `fill_type=<NONE|PREV|NEXT|NULL|VALUE|LINEAR>`,
   followed by `fill_target[i]=<expression>` from its optimized `AggList` and
   `fill_value[i]=<expression>` from `FillVal`, in their original order.
