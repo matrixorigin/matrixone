@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -188,12 +189,20 @@ type tableInfo struct {
 }
 
 var (
+	accountCatalogKey    = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, "mo_account"}.ErrString(nil)
+	sysUniqueIndexPrefix = strings.TrimSuffix(types.Tuple{
+		uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.UniqueIndexTableNamePrefix,
+	}.ErrString(nil), ")")
 	branchOriginCatalogKey   = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_ORIGIN}.ErrString(nil)
 	branchMetadataCatalogKey = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_METADATA}.ErrString(nil)
 )
 
-func (table *tableInfo) isBranchHistoryCatalog() bool {
-	return table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey
+func (table *tableInfo) needsAllTenantSnapshots() bool {
+	// Restoring a tenant resolves its historical identity in sys.mo_account.
+	// Its account_name index has a generated name and GC has no owner mapping.
+	// Conservatively retain sys.mo_catalog unique indexes at the same timestamps.
+	return table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey ||
+		table.pk == accountCatalogKey || strings.HasPrefix(table.pk, sysUniqueIndexPrefix)
 }
 
 // SnapshotInfo represents snapshot information at different levels
@@ -2038,7 +2047,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	}
 
 	for tid, info := range sm.tableIDIndex {
-		if info.isBranchHistoryCatalog() {
+		if info.needsAllTenantSnapshots() {
 			tableSnapshots[tid] = flattenSnapshots
 			tablePitrs[tid] = &sysPitr
 			continue
@@ -2149,9 +2158,9 @@ func (sm *SnapshotMeta) MergeTableInfo(
 		)
 	}
 
-	var branchSnapshots []types.TS
-	var branchPITR types.TS
-	branchHistoryLoaded := false
+	var catalogSnapshots []types.TS
+	var catalogPITR types.TS
+	catalogHistoryLoaded := false
 	for accID, tables := range sm.tables {
 		for _, table := range tables {
 			// Get a list of snapshots available for the table
@@ -2196,14 +2205,14 @@ func (sm *SnapshotMeta) MergeTableInfo(
 			}
 
 			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
-			if table.isBranchHistoryCatalog() {
+			if table.needsAllTenantSnapshots() {
 				// A replaced generation remains readable at tenant snapshot timestamps.
-				if !branchHistoryLoaded {
-					branchSnapshots = compute.SortAndDedup(snapshots.ToTsList(), (*types.TS).LT, (*types.TS).EQ)
-					branchPITR = pitr.MinTS()
-					branchHistoryLoaded = true
+				if !catalogHistoryLoaded {
+					catalogSnapshots = compute.SortAndDedup(snapshots.ToTsList(), (*types.TS).LT, (*types.TS).EQ)
+					catalogPITR = pitr.MinTS()
+					catalogHistoryLoaded = true
 				}
-				applicableSnapshots, ts = branchSnapshots, &branchPITR
+				applicableSnapshots, ts = catalogSnapshots, &catalogPITR
 			}
 
 			if !table.deleteAt.IsEmpty() &&
