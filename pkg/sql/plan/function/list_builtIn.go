@@ -15253,42 +15253,30 @@ var supportedOthersBuiltIns = []FuncNew{
 		class:      plan.Function_INTERNAL | plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
-		Overloads: []overload{{
-			overloadId: 0,
-			args:       []types.T{types.T_bool, types.T_varchar},
-			retType: func(parameters []types.Type) types.Type {
-				return types.T_bool.ToType()
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_bool, types.T_varchar},
+				retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+				newOp:      func() executeLogicOfOverload { return checkConstraintAssert },
 			},
-			newOp: func() executeLogicOfOverload {
-				return func(
-					parameters []*vector.Vector,
-					result vector.FunctionResultWrapper,
-					proc *process.Process,
-					length int,
-					_ *FunctionSelectList,
-				) error {
-					checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
-					errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
-					value, null := errMsgs.GetStrValue(0)
-					if null {
-						return moerr.NewInternalError(
-							proc.Ctx,
-							"the CHECK constraint error message should not be null",
-						)
-					}
-					errMsg := functionUtil.QuickBytesToStr(value)
-					res := vector.MustFunctionResult[bool](result)
-					for i := uint64(0); i < uint64(length); i++ {
-						flag, isNull := checkFlags.GetValue(i)
-						if isNull || !flag {
-							return moerr.NewConstraintViolation(proc.Ctx, errMsg)
-						}
-						res.AppendMustValue(true)
-					}
-					return nil
-				}
+			{
+				// The third argument selects row rejection at the planner's
+				// CHECK filter. An enclosing statement cannot change overload 0.
+				overloadId: 1,
+				args:       []types.T{types.T_bool, types.T_varchar, types.T_bool},
+				volatile:   true,
+				retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+				newOp:      func() executeLogicOfOverload { return checkConstraintAssert },
 			},
-		}},
+			{
+				overloadId: 2,
+				args:       []types.T{types.T_bool, types.T_varchar, types.T_bool, types.T_int64},
+				volatile:   true,
+				retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+				newOp:      func() executeLogicOfOverload { return checkConstraintAssert },
+			},
+		},
 	},
 
 	// function `isempty`
@@ -15691,4 +15679,41 @@ func quoteTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 		match.idx += firstCurrent
 	}
 	return match
+}
+
+func checkConstraintAssert(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+	checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
+	errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
+	value, null := errMsgs.GetStrValue(0)
+	if null {
+		return moerr.NewInternalError(proc.Ctx, "the CHECK constraint error message should not be null")
+	}
+	errMsg := functionUtil.QuickBytesToStr(value)
+	res := vector.MustFunctionResult[bool](result)
+	warnings := proc.GetWarningDiagnosticBatch()
+	for i := uint64(0); i < uint64(length); i++ {
+		flag, isNull := checkFlags.GetValue(i)
+		if isNull || !flag {
+			ignore := false
+			if len(parameters) >= 3 {
+				mode, null := vector.GenerateFunctionFixedTypeParameter[bool](parameters[2]).GetValue(i)
+				ignore = !null && mode
+			}
+			if !ignore {
+				return moerr.NewConstraintViolation(proc.Ctx, errMsg)
+			}
+			if warnings != nil {
+				if len(parameters) == 4 {
+					ordinal, _ := vector.GenerateFunctionFixedTypeParameter[int64](parameters[3]).GetValue(i)
+					warnings.AddConstraintWarning(moerr.ER_CHECK_CONSTRAINT_VIOLATED, func() (string, bool) { return errMsg, true }, uint64(ordinal))
+				} else {
+					warnings.AddConstraintWarning(moerr.ER_CHECK_CONSTRAINT_VIOLATED, func() (string, bool) { return errMsg, true })
+				}
+			}
+			res.AppendMustValue(false)
+			continue
+		}
+		res.AppendMustValue(true)
+	}
+	return nil
 }
