@@ -17,6 +17,7 @@ package test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -760,4 +761,52 @@ func mustStart(t *testing.T, tae *testutil.TestEngine) txnif.AsyncTxn {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = txn.Rollback(context.Background()) })
 	return txn
+}
+
+// MODIFY COLUMN can make a VARCHAR column wider, and changes only the rows of the
+// system tables. The log then has rows with the width of a table that was opened
+// after it, and a restart opens the table as of the last checkpoint.
+func TestRestartAfterWideningColumnOfUnloadedTable(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	const rows, added = 25, 5
+	schema := catalog.MockSchemaAll(13, 1) // the last one is a VARCHAR
+	schema.Name = "widened"
+	tae.BindSchema(schema)
+	all := testutils.MockSchemaBatch(schema, rows+added)
+	defer all.Close()
+	tae.CreateRelAndAppend2(all.Window(0, rows), true)
+	txn, rel := tae.GetRelation()
+	table := rel.GetMeta().(*catalog.TableEntry)
+	require.NoError(t, txn.Commit(ctx))
+	db := table.GetDB()
+	unloadAll(t, tae, db, table)
+
+	// Only the rows change, not the open table.
+	txn, rel = tae.GetRelation()
+	database, err := txn.GetDatabase(testutil.DefaultTestDB)
+	require.NoError(t, err)
+	opened := rel.Schema(false).(*catalog.Schema)
+	narrow := opened.Clone()
+	column := slices.IndexFunc(opened.ColDefs, func(col *catalog.ColDef) bool { return col.Type.Oid == types.T_varchar })
+	require.GreaterOrEqual(t, column, 0)
+	opened.ColDefs[column].Type.Width += 36
+	width := opened.ColDefs[column].Type.Width
+	require.NoError(t, testutil.ReplaceRelationCatalogRows(ctx, txn, database, rel, narrow))
+	require.NoError(t, txn.Commit(ctx))
+	require.Eventually(t, func() bool {
+		tae.UnloadTables(1)
+		_, err := db.GetTableEntryByID(table.ID)
+		return err != nil
+	}, 10*time.Second, time.Millisecond)
+
+	txn, rel = tae.GetRelation()
+	require.Equal(t, width, rel.Schema(false).(*catalog.Schema).ColDefs[column].Type.Width)
+	require.NoError(t, rel.Append(ctx, all.Window(rows, added)))
+	require.NoError(t, txn.Commit(ctx))
+	for range 2 {
+		tae.Restart(ctx)
+		tae.CheckRowsByScan(rows+added, true)
+	}
 }

@@ -381,12 +381,12 @@ func (node *memoryNode) validateAppendLayout(bat *batch.BatchWithDeletes, source
 		if vec.Length() != rows {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q", col.Name)
 		}
-		if !objectio.HistoricalColumnTypeCompatible(*vec.GetType(), col.Type) {
+		if !objectio.AppendColumnTypeCompatible(*vec.GetType(), col.Type) {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q: expected type %#v, got %#v", col.Name, col.Type, *vec.GetType())
 		}
 		if source != schema {
 			if dst, present := schema.SeqnumMap[col.SeqNum]; present {
-				if !objectio.HistoricalColumnTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
+				if !objectio.AppendColumnTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
 					return nil, nil, moerr.NewInternalErrorNoCtxf("append column %q changed type at sequence %d", col.Name, col.SeqNum)
 				}
 			} else if !col.PhyAddr && uint32(col.SeqNum) >= schema.Extra.NextColSeqnum {
