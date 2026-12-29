@@ -319,21 +319,19 @@ func computeAlterLineageCompactionPlan(
 	return plan
 }
 
-// CompleteAlterLineageCompactionPlan checks the physical owners' snapshot
-// catalogs before deleting any edge. Only components still eligible for
-// reclamation after the system owners have been evaluated need tenant reads.
-func CompleteAlterLineageCompactionPlan(
-	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+// Filter only the components still eligible after checking system owners.
+// Each component is visited once, including any retired logical branches.
+func (dag BranchReclaimDag) filterLineageOwners(
+	edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
 	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
-	loadSnapshotTables func([]HistoricalSource, []uint64) ([]HistoricalSnapshotTable, error),
-) (AlterLineageCompactionPlan, error) {
+) (AlterLineageCompactionPlan, []HistoricalSource, []uint64, error) {
 	plan := ComputeAlterLineageCompactionPlan(dag, edges, sources)
 	if len(plan.TableIDs) == 0 {
-		return plan, nil
+		return plan, sources, nil, nil
 	}
 	accounts := make(map[string]struct{})
 	branchOwners := make(map[uint32]struct{})
-	retiredBranches := make(map[uint64]struct{})
+	var retired []uint64
 	visited := make(map[uint64]struct{})
 	for _, start := range plan.TableIDs {
 		component, _ := dag.connectedComponent(start, visited)
@@ -342,7 +340,7 @@ func CompleteAlterLineageCompactionPlan(
 				accounts[edge.AccountName] = struct{}{}
 			}
 			if node, ok := dag.Info[id]; ok && node.Deleted && isLogicalBranchOwnerLevel(node.Level) {
-				retiredBranches[id] = struct{}{}
+				retired = append(retired, id)
 				if node.Creator != 0 {
 					branchOwners[uint32(node.Creator)] = struct{}{}
 				}
@@ -352,19 +350,31 @@ func CompleteAlterLineageCompactionPlan(
 	if len(accounts) != 0 || len(branchOwners) != 0 {
 		local, err := loadTenantSnapshots(slices.Sorted(maps.Keys(accounts)), slices.Sorted(maps.Keys(branchOwners)))
 		if err != nil {
-			return AlterLineageCompactionPlan{}, err
+			return AlterLineageCompactionPlan{}, nil, nil, err
 		}
 		if len(local) != 0 {
 			sources = append(sources, local...)
 			plan = ComputeAlterLineageCompactionPlan(dag, edges, sources)
 		}
 	}
-	if len(plan.TableIDs) == 0 || len(retiredBranches) == 0 {
-		return plan, nil
+	return plan, sources, retired, nil
+}
+
+// CompleteAlterLineageCompactionPlan checks the physical owners' snapshot
+// catalogs before deleting any edge. Only components still eligible for
+// reclamation after the system owners have been evaluated need tenant reads.
+func CompleteAlterLineageCompactionPlan(
+	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
+	loadSnapshotTables func([]HistoricalSource, []uint64) ([]HistoricalSnapshotTable, error),
+) (AlterLineageCompactionPlan, error) {
+	plan, sources, retired, err := dag.filterLineageOwners(edges, sources, loadTenantSnapshots)
+	if err != nil || len(plan.TableIDs) == 0 || len(retired) == 0 {
+		return plan, err
 	}
 	// Find retired branch generations that a user snapshot can restore.
 	// Their links to current tables can predate the user snapshot.
-	retired := slices.Sorted(maps.Keys(retiredBranches))
+	slices.Sort(retired)
 	tables, err := loadSnapshotTables(dag.HistoricalSnapshotSourcesForRetiredBranches(sources, retired), retired)
 	if err != nil {
 		return AlterLineageCompactionPlan{}, err
@@ -482,27 +492,66 @@ func (d BranchReclaimDag) OnlyAlterHistory(component []uint64) bool {
 	return true
 }
 
-// LineageBatches groups candidates with all their ancestors, siblings and
-// descendants. A single component can exceed the target: splitting it could
-// hide an owner from the locked recheck.
-func (d BranchReclaimDag) LineageBatches(candidates []uint64, target int) [][]uint64 {
+// A LineageBatch keeps component boundaries so lock contention can be
+// isolated without separating siblings from their historical owners.
+type LineageBatch [][]uint64
+
+func (b LineageBatch) IDs() []uint64 {
+	ids := slices.Concat(b...)
+	slices.Sort(ids)
+	return ids
+}
+
+// DiscoverLineageBatches excludes protected histories using the snapshot
+// catalogs. Historical table lookups for retired branches stay bounded to
+// the locked recheck in CompleteAlterLineageCompactionPlan.
+func (d BranchReclaimDag) DiscoverLineageBatches(
+	edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error), target int,
+) ([]LineageBatch, error) {
+	plan, _, _, err := d.filterLineageOwners(edges, sources, loadTenantSnapshots)
+	if err != nil {
+		return nil, err
+	}
+	return d.lineageBatches(plan.TableIDs, edges, target), nil
+}
+
+// lineageBatches packs independent components in tenant order. The account
+// is only a locality hint: the locked check still examines every owner of a
+// cross-account component. One large component can exceed the batch target.
+func (d BranchReclaimDag) lineageBatches(
+	candidates []uint64, edges map[uint64]HistoricalLineageEdge, target int,
+) []LineageBatch {
 	visited := make(map[uint64]struct{})
-	var batches [][]uint64
-	var batch []uint64
+	byAccount := make(map[string]LineageBatch)
 	for _, id := range candidates {
 		component, _ := d.connectedComponent(id, visited)
 		if len(component) == 0 {
 			continue
 		}
-		if len(batch) > 0 && len(batch)+len(component) > target {
-			slices.Sort(batch)
-			batches = append(batches, batch)
-			batch = nil
+		var account string
+		for _, member := range component {
+			if name := edges[member].AccountName; name != "" && (account == "" || name < account) {
+				account = name
+			}
 		}
-		batch = append(batch, component...)
+		byAccount[account] = append(byAccount[account], component)
+	}
+
+	var batches []LineageBatch
+	var batch LineageBatch
+	size := 0
+	for _, account := range slices.Sorted(maps.Keys(byAccount)) {
+		for _, component := range byAccount[account] {
+			if size > 0 && size+len(component) > target {
+				batches = append(batches, batch)
+				batch, size = nil, 0
+			}
+			batch = append(batch, component)
+			size += len(component)
+		}
 	}
 	if len(batch) > 0 {
-		slices.Sort(batch)
 		batches = append(batches, batch)
 	}
 	return batches

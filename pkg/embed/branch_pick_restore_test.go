@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
@@ -35,17 +34,6 @@ func boundedPickScenario(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	t.Cleanup(cancel)
 	return ctx
-}
-
-// Observe the transaction outcome before the scheduled task handles contention.
-type lineageGCTestExecutor struct {
-	executor.SQLExecutor
-	txnErr error
-}
-
-func (e *lineageGCTestExecutor) ExecTxn(ctx context.Context, fn func(executor.TxnExecutor) error, opts executor.Options) error {
-	e.txnErr = e.SQLExecutor.ExecTxn(ctx, fn, opts)
-	return e.txnErr
 }
 
 func TestBoundedPickRestoreLevels(t *testing.T) {
@@ -116,10 +104,10 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 		fixture(t, ctx, system)
 		defer run(t, ctx, system, "drop database pick_scope")
 
-		// A live CLONE tree alone is no longer a GC candidate. Add a
-		// retired orphan to exercise the locked recheck and actual reclaim.
-		exec := &lineageGCTestExecutor{SQLExecutor: cn.RawService().(cnservice.Service).GetSQLExecutor()}
-		res, err := exec.Exec(ctx, "insert into mo_catalog.mo_branch_metadata values (987654321,1,987654320,0,'alter',true)",
+		// Two independent expired histories fit in one batch.
+		exec := cn.RawService().(cnservice.Service).GetSQLExecutor()
+		res, err := exec.Exec(ctx, "insert into mo_catalog.mo_branch_metadata values "+
+			"(987654321,1,987654320,0,'alter',true),(987654323,1,987654322,0,'alter',true)",
 			executor.Options{}.WithAccountID(0).WithWaitCommittedLogApplied())
 		res.Close()
 		require.NoError(t, err)
@@ -137,7 +125,15 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 		gcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		require.NoError(t, gc(gcCtx, nil))
-		require.True(t, moerr.IsMoErrCode(exec.txnErr, moerr.ErrLockConflict), "%v", exec.txnErr)
+		// The locked history survives. Its unlocked neighbor must be gone
+		// before the foreground transaction commits.
+		var remaining int
+		require.NoError(t, system.QueryRowContext(ctx,
+			"select count(*) from mo_catalog.mo_branch_metadata where table_id=987654323").Scan(&remaining))
+		require.Zero(t, remaining)
+		require.NoError(t, system.QueryRowContext(ctx,
+			"select count(*) from mo_catalog.mo_branch_metadata where table_id=987654321").Scan(&remaining))
+		require.Equal(t, 1, remaining)
 		require.NoError(t, tx.Commit())
 
 		// A lock on the live branch must not prevent collecting the orphan.
@@ -147,9 +143,7 @@ func TestBoundedPickRestoreLevels(t *testing.T) {
 		require.NoError(t, other.QueryRowContext(ctx,
 			"select table_id from mo_catalog.mo_branch_metadata where level='table' limit 1 for update").Scan(&id))
 		require.NoError(t, gc(gcCtx, nil))
-		require.NoError(t, exec.txnErr)
 		require.NoError(t, other.Commit())
-		var remaining int
 		require.NoError(t, system.QueryRowContext(ctx,
 			"select count(*) from mo_catalog.mo_branch_metadata where table_id=987654321").Scan(&remaining))
 		require.Zero(t, remaining)

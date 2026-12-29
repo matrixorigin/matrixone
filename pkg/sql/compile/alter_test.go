@@ -2186,6 +2186,7 @@ func TestCompactExpiredAlterDataBranchLineageWithExecutor(t *testing.T) {
 		alterDataBranchLineageEdgeSQL(),
 		alterDataBranchSnapshotSourceSQL(),
 		alterDataBranchPitrSourceSQL(),
+		databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}),
 		gcLockSQL,
 		alterDataBranchLineageEdgeSQL() + " and sname in ('__mo_branch_1','__mo_branch_2')",
 		alterDataBranchSnapshotSourceSQL(),
@@ -2198,11 +2199,23 @@ func TestCompactExpiredAlterDataBranchLineageWithExecutor(t *testing.T) {
 
 func TestLineageGCRechecksOwnersBeforeDelete(t *testing.T) {
 	now := time.Now()
-	for _, change := range []string{"new child", "new snapshot"} {
+	for _, change := range []string{"new child", "new snapshot", "new tenant snapshot"} {
 		t.Run(change, func(t *testing.T) {
 			mp, result := expiredAlterLineageGCResults(t, now)
 			locked := false
+			tenantRead := false
 			exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+				if change == "new tenant snapshot" && sql == databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}) {
+					tenantRead = true
+					return newAlterCopyFixedResult(t, mp, types.T_int32.ToType(), []int32{42}), nil
+				}
+				if tenantRead && sql == alterDataBranchSnapshotSourceSQL() {
+					tenantRead = false
+					if locked {
+						return newAlterLineageSnapshotSourceResult(t, mp, []int64{1}, []string{"account"},
+							[]string{"tenant"}, []string{""}, []string{""}, []uint64{42}), nil
+					}
+				}
 				if sql == gcLockSQL {
 					locked = true
 					if change == "new child" {
@@ -2305,6 +2318,7 @@ func TestDataBranchLineageGCExecutorDefersLockConflict(t *testing.T) {
 			require.NoError(t, executor.AppendFixedRows(accounts, 0, []int32{42}))
 			conflict := moerr.NewLockConflictNoCtx()
 			gomock.InOrder(
+				tx.EXPECT().Exec(databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}), sys).Return(executor.Result{}, nil),
 				tx.EXPECT().Exec(databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}), sys).Return(accounts.GetResult(), nil),
 				tx.EXPECT().Exec(alterDataBranchSnapshotSourceSQL(), sys.WithAccountID(42)).Return(executor.Result{}, nil),
 				tx.EXPECT().Exec(databranchutils.BuildAlterLineageSnapshotDeleteSQL([]string{"__mo_branch_2"}), sys).Return(executor.Result{}, nil),

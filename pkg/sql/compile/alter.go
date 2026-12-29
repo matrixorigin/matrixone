@@ -1019,35 +1019,41 @@ func loadLineageSnapshotAccountIDs(query alterDataBranchQuery, accounts []string
 	return ids, nil
 }
 
-func completeAlterLineageCompactionPlan(
-	dag databranchutils.BranchReclaimDag, edges map[uint64]databranchutils.HistoricalLineageEdge,
-	now time.Time, query func(uint32, string) (executor.Result, error),
-) (databranchutils.AlterLineageCompactionPlan, error) {
-	systemQuery := func(sql string) (executor.Result, error) { return query(catalog.System_Account, sql) }
-	sources, err := loadAlterDataBranchHistoricalSourcesWithQuery(systemQuery, now)
+type lineageCatalogQuery func(uint32, string) (executor.Result, error)
+
+func (query lineageCatalogQuery) system(sql string) (executor.Result, error) {
+	return query(catalog.System_Account, sql)
+}
+
+func (query lineageCatalogQuery) tenantSnapshots(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+	ids, err := loadLineageSnapshotAccountIDs(query.system, accounts, branchOwners)
 	if err != nil {
-		return databranchutils.AlterLineageCompactionPlan{}, err
+		return nil, err
 	}
-	loadTenantSnapshots := func(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
-		ids, err := loadLineageSnapshotAccountIDs(systemQuery, accounts, branchOwners)
+	var local []databranchutils.HistoricalSource
+	for _, id := range ids {
+		snapshots, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
+			return query(id, sql)
+		})
 		if err != nil {
 			return nil, err
 		}
-		var local []databranchutils.HistoricalSource
-		for _, id := range ids {
-			snapshots, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
-				return query(id, sql)
-			})
-			if err != nil {
-				return nil, err
-			}
-			local = append(local, snapshots...)
-		}
-		return local, nil
+		local = append(local, snapshots...)
 	}
-	return databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, loadTenantSnapshots,
+	return local, nil
+}
+
+func completeAlterLineageCompactionPlan(
+	dag databranchutils.BranchReclaimDag, edges map[uint64]databranchutils.HistoricalLineageEdge,
+	now time.Time, query lineageCatalogQuery,
+) (databranchutils.AlterLineageCompactionPlan, error) {
+	sources, err := loadAlterDataBranchHistoricalSourcesWithQuery(query.system, now)
+	if err != nil {
+		return databranchutils.AlterLineageCompactionPlan{}, err
+	}
+	return databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, query.tenantSnapshots,
 		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]databranchutils.HistoricalSnapshotTable, error) {
-			return loadAlterDataBranchSnapshotTables(systemQuery, sources, tableIDs)
+			return loadAlterDataBranchSnapshotTables(query.system, sources, tableIDs)
 		},
 	)
 }

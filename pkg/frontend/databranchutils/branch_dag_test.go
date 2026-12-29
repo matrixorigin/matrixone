@@ -614,8 +614,10 @@ func TestLineageBatchesKeepCompleteComponents(t *testing.T) {
 		{TableID: 4, PTableID: 2, Level: "alter"},
 		{TableID: 6, PTableID: 5, Level: "alter"},
 	})
-	batches := dag.LineageBatches([]uint64{2, 4, 6}, 3)
-	require.Equal(t, [][]uint64{{1, 2, 3, 4}, {5, 6}}, batches)
-	require.False(t, dag.OnlyAlterHistory(batches[0]))
-	require.True(t, dag.OnlyAlterHistory(batches[1]))
+	batches := dag.lineageBatches([]uint64{2, 4, 6}, nil, 3)
+	require.Len(t, batches, 2)
+	require.Equal(t, []uint64{1, 2, 3, 4}, batches[0].IDs())
+	require.Equal(t, []uint64{5, 6}, batches[1].IDs())
+	require.False(t, dag.OnlyAlterHistory(batches[0].IDs()))
+	require.True(t, dag.OnlyAlterHistory(batches[1].IDs()))
 }
