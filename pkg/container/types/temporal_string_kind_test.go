@@ -33,6 +33,18 @@ func TestTemporalStringKindPreservesConversion(t *testing.T) {
 		value           string
 	}{
 		{"20240228", TemporalStringDate, false, "2024-02-28 00:00:00.000000"},
+		{"990101", TemporalStringDate, false, "1999-01-01 00:00:00.000000"},
+		{"000000", TemporalStringDate, false, "0000-00-00 00:00:00.000000"},
+		{"990101 12:34:56", TemporalStringUnknown, true, ""},
+		{"990101T12:34:56", TemporalStringUnknown, true, ""},
+		{"990001 12:34:56", TemporalStringUnknown, true, ""},
+		{"990101\t 12:34:56", TemporalStringUnknown, true, ""},
+		{"990101\nT12:34:56", TemporalStringUnknown, true, ""},
+		{"990101\u00a0 12:34:56", TemporalStringUnknown, true, ""},
+		{"990001\t 12:34:56", TemporalStringUnknown, true, ""},
+		{"\t990101\n", TemporalStringDate, false, "1999-01-01 00:00:00.000000"},
+		{"19990101\t 12:34:56", TemporalStringDatetime, false, "1999-01-01 12:34:56.000000"},
+		{"19990101 12:34:56", TemporalStringDatetime, false, "1999-01-01 12:34:56.000000"},
 		{"20240228233000.999999", TemporalStringDatetime, false, "2024-02-28 23:30:00.999999"},
 		{"20240228000000", TemporalStringDatetime, false, "2024-02-28 00:00:00.000000"},
 		{"2024-02-28T00:00:00", TemporalStringDatetime, false, "2024-02-28 00:00:00.000000"},

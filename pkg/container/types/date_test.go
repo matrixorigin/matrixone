@@ -189,6 +189,37 @@ func TestParseDateCast(t *testing.T) {
 	}
 }
 
+func TestParseDateCastCompactTwoDigitYear(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"990101", "1999-01-01"},
+		{"690101", "2069-01-01"},
+		{"700101", "1970-01-01"},
+		{" 000229 ", "2000-02-29"},
+		{"000000", "0000-00-00"},
+		{"1230203", "0123-02-03"},
+		{"19990101", "1999-01-01"},
+		{"99-01-01", "1999-01-01"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			d, err := ParseDateCast(tc.input)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, d.String())
+		})
+	}
+	for _, input := range []string{
+		"99010", "99010x", "９９０１０１", "010229", "991301",
+		"990232", "990000", "000000.0", "990101 12:34:56",
+	} {
+		t.Run(input, func(t *testing.T) {
+			_, err := ParseDateCast(input)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestParseDateCastForAssignmentReportsDiscardedClock(t *testing.T) {
 	for _, tc := range []struct {
 		value string
