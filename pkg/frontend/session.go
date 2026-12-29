@@ -640,6 +640,33 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 	replayable bool,
 	runtimeDomains ...types.RuntimeStringDomain,
 ) error {
+	key := strings.ToLower(name)
+	ses.mu.Lock()
+	variable, err := newUserDefinedVar(value, sql, isBin, typ, replayable, ses.userDefinedVars[key], runtimeDomains...)
+	if err == nil {
+		ses.userDefinedVars[key] = variable
+	}
+	ses.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	// User-variable references are typed at bind time. A later assignment can
+	// change that type, so cached plans containing @vars must be rebound.
+	ses.cleanCache()
+	return nil
+}
+
+// newUserDefinedVar computes the value and its complete assignment history
+// without changing the session. Single and multi-assignment SET share it.
+func newUserDefinedVar(
+	value interface{},
+	sql string,
+	isBin bool,
+	typ plan.Type,
+	replayable bool,
+	previous *UserDefinedVar,
+	runtimeDomains ...types.RuntimeStringDomain,
+) (*UserDefinedVar, error) {
 	if typ.Id == 0 {
 		typ = inferUserDefinedVarType(value)
 	}
@@ -653,12 +680,9 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 	if len(runtimeDomains) > 0 {
 		runtimeDomain = runtimeDomains[0]
 		if !runtimeDomain.Valid() {
-			return moerr.NewInvalidInputNoCtxf("invalid user-variable runtime string domain %d", runtimeDomain)
+			return nil, moerr.NewInvalidInputNoCtxf("invalid user-variable runtime string domain %d", runtimeDomain)
 		}
 	}
-	ses.mu.Lock()
-	key := strings.ToLower(name)
-	previous := ses.userDefinedVars[key]
 	if previous != nil && !previous.Replayable {
 		replayable = false
 	}
@@ -679,7 +703,7 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 			replayable = false
 		}
 	}
-	ses.userDefinedVars[key] = &UserDefinedVar{
+	return &UserDefinedVar{
 		Value:               value,
 		Sql:                 sql,
 		IsBin:               isBin,
@@ -687,12 +711,7 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 		RegexpStringResult:  regexpStringResult,
 		RuntimeStringDomain: runtimeDomain,
 		Replayable:          replayable,
-	}
-	ses.mu.Unlock()
-	// User-variable references are typed at bind time. A later assignment can
-	// change that type, so cached plans containing @vars must be rebound.
-	ses.cleanCache()
-	return nil
+	}, nil
 }
 
 func (ses *Session) markMigrationSystemVarReplayable(name string, replayable bool) {

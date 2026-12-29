@@ -1520,6 +1520,24 @@ func doSetVar(
 		}
 	}
 
+	// Stage user-variable targets for both text and prepared multi-SET. Keep
+	// system-variable setters in their established order, including their
+	// transaction boundaries and runtime side effects.
+	var staged map[string]*UserDefinedVar
+	if len(sv.Assignments) > 1 {
+		for _, assign := range sv.Assignments {
+			if !assign.System && !assign.SetNames {
+				staged = make(map[string]*UserDefinedVar)
+				break
+			}
+		}
+	}
+	if staged != nil {
+		previous := execCtx.stagedUserVariables
+		execCtx.stagedUserVariables = staged
+		defer func() { execCtx.stagedUserVariables = previous }()
+	}
+
 	var err error = nil
 	var ok bool
 	var userVarIsBin bool
@@ -1738,10 +1756,24 @@ func doSetVar(
 				}
 			}
 		} else {
+			replayable := !preparedExpression && sql != "" && execCtx.singleStatementQuery
+			if staged != nil {
+				key := strings.ToLower(name)
+				previous := staged[key]
+				if previous == nil {
+					// An unassigned user variable has no assignment history.
+					previous, _ = ses.GetUserDefinedVar(key)
+				}
+				variable, prepareErr := newUserDefinedVar(
+					value, sql, userVarIsBin, userVarType, replayable, previous, userVarRuntimeDomain)
+				if prepareErr != nil {
+					return prepareErr
+				}
+				staged[key] = variable
+				return nil
+			}
 			err = ses.setUserDefinedVarWithTypeAndReplayability(
-				name, value, sql, userVarIsBin, userVarType,
-				!preparedExpression && sql != "" && execCtx.singleStatementQuery,
-				userVarRuntimeDomain)
+				name, value, sql, userVarIsBin, userVarType, replayable, userVarRuntimeDomain)
 			if err != nil {
 				return err
 			}
@@ -1936,57 +1968,6 @@ func doSetVar(
 		return err
 	}
 
-	if preparedExpression && len(sv.Assignments) > 1 {
-		type userDefinedVarSnapshot struct {
-			value  *UserDefinedVar
-			exists bool
-		}
-		original := make(map[string]userDefinedVarSnapshot, len(sv.Assignments))
-		ses.mu.Lock()
-		for _, assign := range sv.Assignments {
-			name := strings.ToLower(assign.Name)
-			if _, captured := original[name]; captured {
-				continue
-			}
-			value, exists := ses.userDefinedVars[name]
-			if value != nil {
-				copied := *value
-				value = &copied
-			}
-			original[name] = userDefinedVarSnapshot{value: value, exists: exists}
-		}
-		ses.mu.Unlock()
-
-		completed := false
-		defer func() {
-			if completed {
-				return
-			}
-			ses.mu.Lock()
-			defer ses.mu.Unlock()
-			for name, snapshot := range original {
-				if snapshot.exists {
-					ses.userDefinedVars[name] = snapshot.value
-				} else {
-					delete(ses.userDefinedVars, name)
-				}
-			}
-		}()
-
-		for index, assign := range sv.Assignments {
-			item, evalErr := evaluateAssignment(index, assign)
-			if evalErr != nil {
-				return evalErr
-			}
-			if err = applyAssignment(item); err != nil {
-				return err
-			}
-			markSystemReplayability(assign)
-		}
-		completed = true
-		return nil
-	}
-
 	for index, assign := range sv.Assignments {
 		item, evalErr := evaluateAssignment(index, assign)
 		if evalErr != nil {
@@ -1996,6 +1977,14 @@ func doSetVar(
 			return err
 		}
 		markSystemReplayability(assign)
+	}
+	if len(staged) > 0 {
+		ses.mu.Lock()
+		for name, variable := range staged {
+			ses.userDefinedVars[name] = variable
+		}
+		ses.mu.Unlock()
+		ses.cleanCache()
 	}
 	return nil
 }
