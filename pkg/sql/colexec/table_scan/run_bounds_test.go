@@ -46,12 +46,12 @@ func TestScanRunBoundaries(t *testing.T) {
 			for j := 0; j < size; j++ {
 				key := int64(k - 128)
 				val := int64(-1)
-				if k%5 == 0 && j == size-1 {
+				if k%8 == 0 && j == size-1 {
 					val = 1
 				}
 				keys = append(keys, key)
 				values = append(values, val)
-				if k == 0 || k == n-1 || k%5 == 0 {
+				if k == 0 || k == n-1 || k%8 == 0 {
 					keep = append(keep, [2]int64{key, val})
 				}
 			}
@@ -61,6 +61,7 @@ func TestScanRunBoundaries(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, starts, got)
 		}
+		require.False(t, tooFewDropped(len(keys)-len(keep), len(keys)))
 		scan.setHavingInput(t, proc, keys, values, -1)
 		require.NoError(t, scan.applyGroupHaving(proc))
 		require.Equal(t, keep, scan.havingRows())

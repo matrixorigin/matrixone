@@ -319,8 +319,9 @@ func TestWitnessReusesRunBounds(t *testing.T) {
 	defer r.Close()
 	// Only the first and last keys in each block must wait for reconciliation.
 	// Reuse a full scratch slice, then cross its capacity.
-	var want []int64
-	var got []int64
+	const total = 129 + 129 + 513
+	want := make([]int64, 0, total)
+	got := make([]int64, 0, total)
 	next := int64(0)
 	for _, groups := range []int{129, 129, 513, 0} {
 		for range groups {
