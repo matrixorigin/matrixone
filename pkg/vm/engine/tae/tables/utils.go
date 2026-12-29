@@ -119,7 +119,7 @@ func LoadPersistedColumnData(
 	var release func()
 	var err error
 	readCtx, policy := objectio.WithColumnReadSpec(ctx, spec), fileservice.GetFileServicePolicy(ctx)
-	if isScanBorrow(ctx) {
+	if !needCopy && isScanBorrow(ctx) {
 		vecs, release, err = ioutil.BorrowColumns(readCtx, cols, typs, rt.Fs, location, policy)
 	} else {
 		vecs, release, err = ioutil.LoadColumns2(readCtx, cols, typs, rt.Fs, location, policy, needCopy, rt.VectorPool.Transient)
