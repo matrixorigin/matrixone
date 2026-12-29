@@ -43,6 +43,7 @@ import (
 )
 
 const testDeadlockAlgo = "test-deadlock-algo"
+const testEmptyInputAlgo = "test-empty-input"
 
 func stubIndexConsumerTxnRunner() *gostub.Stubs {
 	return gostub.Stub(&runTxnWithSqlContext, func(
@@ -130,6 +131,7 @@ func snapshotRowsRemain() executor.Result {
 
 func init() {
 	Register(testDeadlockAlgo, flushEveryRowHooks{})
+	Register(testEmptyInputAlgo, stubHooks{})
 }
 
 type MockRetriever struct {
@@ -748,13 +750,10 @@ func TestIndexConsumerContextCancelUnblocksRetrieverNext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// This test supplies no rows or transaction client. Let the snapshot
-	// reset complete without issuing SQL, even if the writer starts first.
-	defer gostub.StubFunc(&runTxnWithSqlContext, nil).Reset()
-
+	// With no input rows, only the retriever needs to observe cancellation.
 	consumer := &IndexConsumer{
 		sqlWriter: &flushEveryRowWriter{},
-		algo:      testDeadlockAlgo,
+		algo:      testEmptyInputAlgo,
 	}
 	retriever := &notifyingDataRetriever{
 		DataRetrieverImpl: NewDataRetriever(ctx, 0, 0, "job", 0, &JobStatus{}, 0, ISCPDataType_Snapshot),
