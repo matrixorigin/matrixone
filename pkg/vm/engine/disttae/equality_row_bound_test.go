@@ -15,11 +15,20 @@
 package disttae
 
 import (
-	"github.com/stretchr/testify/require"
 	"testing"
 
+	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	testfront "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
 
@@ -58,10 +67,19 @@ func TestEqualityDomainBlockBound(t *testing.T) {
 
 func TestEqualityDomainLiveKeys(t *testing.T) {
 	var d equalityDomain
-	for i, record := range []struct{ rows, known uint32 }{{120000, 119760}, {90000, 180}, {90000, 89820}} {
-		var id types.Objectid
-		id[0] = byte(i + 1)
-		stats := objectio.NewObjectStatsWithObjectID(&id, false, true, true)
+	// The object-name index orders these file numbers by their encoded bytes.
+	// Tombstone row IDs order them numerically across the 255/256 boundary.
+	segment := objectio.NewSegmentid()
+	for _, record := range []struct {
+		file        uint16
+		rows, known uint32
+	}{
+		{256, 120000, 119760},
+		{257, 90000, 89820},
+		{255, 90000, 180},
+	} {
+		id := objectio.NewObjectidWithSegmentIDAndNum(segment, record.file)
+		stats := objectio.NewObjectStatsWithObjectID(id, false, true, true)
 		zm := index.NewZM(types.T_int32, 0)
 		require.NoError(t, zm.Update(int32(0)))
 		require.NoError(t, zm.Update(int32(record.rows-1)))
@@ -69,14 +87,13 @@ func TestEqualityDomainLiveKeys(t *testing.T) {
 		require.NoError(t, objectio.SetObjectStatsRowCnt(stats, record.rows))
 		require.True(t, d.add(objectio.ObjectEntry{ObjectStats: *stats}, uint64(record.known)))
 	}
-	// A wide range may touch both older objects. Duplicates must only
-	// reduce confidence, never create additional nonmatches.
+	// Before the tombstone debit, historical nonmatches may exceed the key span.
+	require.True(t, d.prepareDiscounts(300000, 0, 0))
 	var del objectio.ObjectEntry
 	zm := index.NewZM(types.T_Rowid, 0)
-	for _, id := range []byte{1, 2} {
-		var row types.Rowid
-		row[0] = id
-		require.NoError(t, zm.Update(row))
+	for _, file := range []uint16{255, 256} {
+		id := objectio.NewObjectidWithSegmentIDAndNum(segment, file)
+		require.NoError(t, zm.Update(types.NewRowIDWithObjectIDBlkNumAndRowID(*id, 0, 0)))
 	}
 	require.NoError(t, objectio.SetObjectStatsRowCnt(&del.ObjectStats, 90000))
 	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&del.ObjectStats, zm))
@@ -84,10 +101,114 @@ func TestEqualityDomainLiveKeys(t *testing.T) {
 	bound, total := d.estimate(0, 0)
 	require.Equal(t, uint64(420), bound)
 	require.Equal(t, uint64(120000), total)
+	// A duplicate debit can only weaken the estimate.
 	d.discount(del)
 	weak, _ := d.estimate(10, 5)
 	require.Equal(t, uint64(30195), weak)
 	d.discount(objectio.ObjectEntry{})
 	_, total = d.estimate(0, 0)
 	require.Zero(t, total)
+}
+
+func TestBoundEqualityRowsAfterUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		keys                      []int32
+		partial, rare, hot, total uint64
+	}{
+		{"dense", []int32{-4, -3, -2, -1, 0, 1, 2, 3}, 7, 2, 7, 8},
+		{"sparse", []int32{-4, -3, -2, -1, 0, 1, 2, 100}, 10, 10, 10, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			fs := testutil.NewSharedFS()
+			defer fs.Close(ctx)
+			typ := plan.Type{Id: int32(types.T_int32)}
+			table := &plan.TableDef{
+				DbId: 10, TblId: 100001,
+				Cols:          []*plan.ColDef{{Name: "k", Primary: true, Typ: typ}, {Name: "g", Typ: typ, Seqnum: 1}},
+				Name2ColIndex: map[string]int32{"k": 0, "g": 1},
+				Pkey:          &plan.PrimaryKeyDef{PkeyColName: "k", Names: []string{"k"}},
+			}
+			e, p := newSubscribedTestPartition(t, table)
+			state, publish := p.MutateState()
+			state.UpdateDuration(types.TS{}, types.MaxTs())
+			state.UpdateAppliedTo(types.BuildTS(10, 0))
+
+			ints := func(values []int32) *vector.Vector {
+				return testutil.NewInt32Vector(len(values), types.T_int32.ToType(), proc.Mp(), false, nil, values)
+			}
+			write := func(at int64, key *vector.Vector, values []int32) objectio.ObjectStats {
+				t.Helper()
+				bat := batch.NewWithSize(2)
+				defer bat.Clean(proc.Mp())
+				bat.Vecs[0], bat.Vecs[1] = key, ints(values)
+				bat.SetRowCount(len(values))
+				tombstone := key.GetType().Oid == types.T_Rowid
+				w, err := ioutil.NewBlockWriterNew(fs, objectio.MockObjectName(), 0, []uint16{0, 1}, tombstone)
+				require.NoError(t, err)
+				w.SetPrimaryKey(0)
+				_, err = w.WriteBatch(bat)
+				require.NoError(t, err)
+				_, _, err = w.Sync(ctx)
+				require.NoError(t, err)
+				stats := w.GetObjectStats()
+				require.NoError(t, state.HandleObjectEntry(ctx, nil, objectio.ObjectEntry{
+					ObjectStats: stats, CreateTime: types.BuildTS(at, 0),
+				}, tombstone))
+				return stats
+			}
+			// Replace the first two keys. Both physical blocks contain both values.
+			old := write(1, ints(tc.keys), []int32{0, 0, 0, 0, 0, 0, 0, 1})
+			replacement := write(2, ints(tc.keys[:2]), []int32{1, 0})
+			rows := make([]types.Rowid, 2)
+			for i := range rows {
+				rows[i] = types.NewRowIDWithObjectIDBlkNumAndRowID(*old.ObjectName().ObjectId(), 0, uint32(i))
+			}
+			write(2, testutil.NewRowidVector(len(rows), types.T_Rowid.ToType(), proc.Mp(), false, nil, rows), tc.keys[:2])
+			publish()
+
+			txn := &Transaction{engine: e}
+			txn.readOnly.Store(true)
+			op := testfront.NewMockTxnOperator(gomock.NewController(t))
+			op.EXPECT().IsSnapOp().Return(false).AnyTimes()
+			op.EXPECT().GetWorkspace().Return(txn).AnyTimes()
+			op.EXPECT().SnapshotTS().Return(types.BuildTS(10, 0).ToTimestamp()).AnyTimes()
+			check := func(v int32, want, total uint64) {
+				t.Helper()
+				col := plan2.GetColExpr(typ, 1, 1)
+				col.GetCol().Name = "g"
+				lit := &plan.Expr{Typ: typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I32Val{I32Val: v}}}}
+				eq, err := plan2.BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{col, lit})
+				require.NoError(t, err)
+				rows, n := e.BoundEqualityRows(ctx, op, proc, table, table.Cols[1], eq)
+				require.Equal(t, want, rows)
+				require.Equal(t, total, n)
+			}
+
+			check(1, 10, 10) // A cold cache supplies no evidence.
+			load := func(loc objectio.Location) {
+				t.Helper()
+				_, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+				require.NoError(t, err)
+			}
+			load(replacement.ObjectLocation())
+			// The uncached original still contributes its full key span.
+			check(1, tc.partial, tc.total)
+			load(old.ObjectLocation())
+			// Seven original nonmatches lose two to the tombstone. The replacement adds one.
+			check(1, tc.rare, tc.total)
+			check(0, tc.hot, tc.total)
+			table.ClusterBy = &plan.ClusterByDef{Name: "g"}
+			check(1, 10, 10)
+			table.ClusterBy = nil
+			table.Cols[0].Typ.Id = int32(types.T_int64)
+			check(1, 10, 10)
+			table.Cols[0].Typ = typ
+			txn.readOnly.Store(false)
+			check(1, 0, 0)
+		})
+	}
 }

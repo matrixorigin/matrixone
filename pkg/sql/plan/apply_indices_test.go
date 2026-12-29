@@ -49,16 +49,24 @@ import (
 
 func TestDeleteSelectiveBackfillKeepsIndexJoinAtScale(t *testing.T) {
 	for _, tc := range []struct {
-		tableCnt  float64
-		value     int32
-		wantIndex bool
+		name            string
+		tableCnt        float64
+		value           int32
+		equalityOnly    bool
+		bound, total    uint64
+		wantSelectivity float64
+		wantIndex       bool
 	}{
-		{tableCnt: 10_000, value: 500, wantIndex: true},
-		{tableCnt: 100_000, value: 500, wantIndex: true},
-		{tableCnt: 999_999, value: 500, wantIndex: true},
-		{tableCnt: 100_000, value: 1, wantIndex: false},
+		{name: "small table", tableCnt: 10_000, value: 500, wantSelectivity: 0.5, wantIndex: true},
+		{name: "rare prefix", tableCnt: 100_000, value: 500, wantSelectivity: 240.0 / 100_000, wantIndex: true},
+		{name: "large table", tableCnt: 999_999, value: 500, wantSelectivity: 240.0 / 999_999, wantIndex: true},
+		{name: "hot prefix", tableCnt: 100_000, value: 1, equalityOnly: true, wantSelectivity: 0.5},
+		// Without a usable ANALYZE summary, vary only the snapshot observation.
+		{name: "all physical rows", tableCnt: 100_000, value: 1, bound: 250_000, total: 250_000, wantSelectivity: 0.5},
+		{name: "broad after update", tableCnt: 100_000, value: 1, bound: 75_000, total: 100_000, wantSelectivity: 0.5},
+		{name: "rare after update", tableCnt: 100_000, value: 1, bound: 350, total: 100_000, wantSelectivity: 0.0035, wantIndex: true},
 	} {
-		t.Run(fmt.Sprintf("rows_%g_value_%d", tc.tableCnt, tc.value), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(true)
 			addIndexHintChoiceTableForTest(mock)
 			boundCtx := &equalityBoundContext{CompilerContext: mock.CurrentContext()}
@@ -81,12 +89,16 @@ func TestDeleteSelectiveBackfillKeepsIndexJoinAtScale(t *testing.T) {
 					}},
 				}
 			}
-			rareHash := indexPrefixHashForTest(t, builder, newFilter(1, "=", 500).GetF().Args[1])
-			hotHash := indexPrefixHashForTest(t, builder, newFilter(1, "=", 1).GetF().Args[1])
-			boundCtx.frequencies = engine.IndexPrefixFrequencies{
-				"a": {Rows: uint64(tc.tableCnt), Frequent: map[uint64]uint64{
-					rareHash: 240, hotHash: uint64(tc.tableCnt) - 240,
-				}},
+			if tc.total != 0 {
+				boundCtx.rows, boundCtx.total = tc.bound, tc.total
+			} else {
+				rareHash := indexPrefixHashForTest(t, builder, newFilter(1, "=", 500).GetF().Args[1])
+				hotHash := indexPrefixHashForTest(t, builder, newFilter(1, "=", 1).GetF().Args[1])
+				boundCtx.frequencies = engine.IndexPrefixFrequencies{
+					"a": {Rows: uint64(tc.tableCnt), Frequent: map[uint64]uint64{
+						rareHash: 240, hotHash: uint64(tc.tableCnt) - 240,
+					}},
+				}
 			}
 
 			eq := newFilter(1, "=", tc.value)
@@ -95,7 +107,7 @@ func TestDeleteSelectiveBackfillKeepsIndexJoinAtScale(t *testing.T) {
 			residual.Selectivity = 0.501
 			filters := []*planpb.Expr{eq, residual}
 			scanSelectivity := 0.2505
-			if !tc.wantIndex {
+			if tc.equalityOnly {
 				// Isolate the broad equality decision from the range-index fallback.
 				filters = []*planpb.Expr{eq}
 				scanSelectivity = 0.9976
@@ -114,11 +126,7 @@ func TestDeleteSelectiveBackfillKeepsIndexJoinAtScale(t *testing.T) {
 				Stats:       stats,
 			}
 			eq.Selectivity = builder.tightenIndexedEquality(node, eq, tc.tableCnt)
-			wantSelectivity := 0.5
-			if tc.value == 500 && tc.tableCnt >= 50_000 {
-				wantSelectivity = 240 / tc.tableCnt
-			}
-			require.InDelta(t, wantSelectivity, eq.Selectivity, 1e-12)
+			require.InDelta(t, tc.wantSelectivity, eq.Selectivity, 1e-12)
 
 			scanID := builder.appendNode(node, bindCtx)
 			// appendNode derives stats; restore the controlled estimate under test.
