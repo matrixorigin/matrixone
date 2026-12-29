@@ -378,6 +378,8 @@ func TestNaturalJoinVisibleColumnOrder(t *testing.T) {
 			"select * from (select 10 as C, 1 as b) l natural join (select 2 as a, 1 as B, 10 as c) r",
 			[]string{"c", "b", "a"},
 		},
+		{"empty literal heading", "select * from (select '') l natural join (select '') r", []string{""}},
+		{"empty name_const heading", "select * from (select name_const('',1)) l natural right join (select 2 as v, name_const('',1)) r", []string{"", "v"}},
 		{"implicit key", "select * from (select 1) l natural right join (select 2 as v, 1) r", []string{"1", "v"}},
 		{"quoted key", "select * from (select 1 as `K X`) l natural right join (select 2 as v, 1 as `k x`) r", []string{"k x", "v"}},
 		{"expression key", "select * from (select (1 + 2)) l natural right join (select 2 as v, 1 + 2) r", []string{"1 + 2", "v"}},
@@ -396,6 +398,17 @@ func TestNaturalJoinVisibleColumnOrder(t *testing.T) {
 			requireStarOrder(t, test.sql, test.want)
 		})
 	}
+}
+
+func TestNaturalJoinUnknownStarOutput(t *testing.T) {
+	join := &tree.JoinTableExpr{JoinType: tree.JOIN_TYPE_NATURAL, Left: &tree.TableName{}, Right: &tree.TableName{}}
+	sources := []numericProjectionSourceInfo{
+		{outputKnown: true, outputNames: []string{""}},
+		{outputKnown: false},
+	}
+	cursor := 0
+	_, ok := numericProjectionStarOutputs(join, sources, &cursor)
+	require.False(t, ok)
 }
 
 func TestNaturalJoinRejectsAmbiguousCommonColumns(t *testing.T) {

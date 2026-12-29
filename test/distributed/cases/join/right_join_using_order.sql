@@ -96,6 +96,11 @@ deallocate prepare issue_32599_key;
 set @issue_32599_p = null, @issue_32599_q = null;
 select lv,rv from issue_32599_num;
 
+-- An empty heading is a common key and occupies one output position.
+select count(*) from (select name_const('',1)) l natural join (select name_const('',2)) r;
+insert into issue_32599_num(k) select * from (select name_const('',1)) l natural join (select name_const('',1)) r;
+select k from issue_32599_num where k is not null;
+
 -- error ER_BAD_FIELD_ERROR
 select missing_col from issue_32599_v;
 select * from issue_32599_v where c = 3;

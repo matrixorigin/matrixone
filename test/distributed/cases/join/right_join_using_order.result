@@ -121,6 +121,13 @@ set @issue_32599_p = null, @issue_32599_q = null;
 select lv,rv from issue_32599_num;
 ➤ lv[3,7,2]  ¦  rv[3,12,4]  𝄀
 1.00  ¦  3.0057
+select count(*) from (select name_const('',1)) l natural join (select name_const('',2)) r;
+➤ count(*)[-5,64,0]  𝄀
+0
+insert into issue_32599_num(k) select * from (select name_const('',1)) l natural join (select name_const('',1)) r;
+select k from issue_32599_num where k is not null;
+➤ k[4,32,0]  𝄀
+1
 select missing_col from issue_32599_v;
 invalid input: column missing_col does not exist
 select * from issue_32599_v where c = 3;

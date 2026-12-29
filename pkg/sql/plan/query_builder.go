@@ -12831,12 +12831,12 @@ func (builder *QueryBuilder) naturalJoinUsingColumns(left, right *BindContext, j
 
 // The binder has display names, while prepared assignments have column
 // references. Both need the same ordered intersection of visible names.
+// Empty headings are valid keys. numericProjectionStarOutputs rejects unknown
+// schemas via outputKnown before computing this intersection.
 func commonJoinColumns[A, B any](first []A, second []B, firstName func(A) string, secondName func(B) string) []string {
 	common := make(map[string]struct{}, len(second))
 	for _, col := range second {
-		if name := secondName(col); name != "" {
-			common[name] = struct{}{}
-		}
+		common[secondName(col)] = struct{}{}
 	}
 	usingCols := make([]string, 0, min(len(first), len(second)))
 	for _, col := range first {
