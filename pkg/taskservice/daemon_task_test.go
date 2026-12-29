@@ -1069,6 +1069,49 @@ func TestCDCRestartFactoryFailureDoesNotReleaseUnattachedClaim(t *testing.T) {
 	require.Equal(t, r.runnerID, rows[0].TaskRunner)
 }
 
+// A successful CDC executor invocation can return while retaining its
+// routine. Model the state after a resumed reader has begun its rollback.
+func TestRunnerStopDrainsRetainedCDCRoutine(t *testing.T) {
+	r, store := newDaemonHandleTestRunner(t)
+	dt := newDaemonTaskForTest(1, task.TaskStatus_Running, r.runnerID)
+	dt.TaskType = task.TaskType_CreateCdc
+	mustAddTestDaemonTask(t, store, 1, dt)
+	r.addDaemonTask(&daemonTask{task: dt})
+	routine := &drainableRoutine{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	require.NoError(t, r.Attach(t.Context(), dt.ID, routine))
+	r.started.Store(true)
+	release := sync.OnceFunc(func() { close(routine.release) })
+	defer release()
+	stopped := make(chan error, 1)
+	go func() { stopped <- r.Stop() }()
+	select {
+	case <-routine.entered:
+	case err := <-stopped:
+		t.Fatalf("runner stopped before joining retained CDC reader: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not start reader cleanup")
+	}
+	_, held := r.getDaemonTask(dt.ID)
+	require.True(t, held)
+	select {
+	case err := <-stopped:
+		t.Fatalf("runner stopped while reader cleanup was blocked: %v", err)
+	default:
+	}
+	release()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not finish after reader cleanup")
+	}
+	_, held = r.getDaemonTask(dt.ID)
+	require.False(t, held)
+	rows := mustGetTestDaemonTask(t, store, 1, WithTaskIDCond(EQ, dt.ID))
+	require.Equal(t, task.TaskStatus_Running, rows[0].TaskStatus)
+	require.Equal(t, r.runnerID, rows[0].TaskRunner)
+}
+
 func TestRestartStartFailureDrainsDuringShutdown(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

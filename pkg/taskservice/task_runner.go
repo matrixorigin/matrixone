@@ -16,6 +16,8 @@ package taskservice
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"runtime"
 	"slices"
 	"sync"
@@ -306,10 +308,30 @@ func (r *taskRunner) Stop() error {
 	}
 
 	r.stopper.Stop()
+	// A paused CDC invocation returns but retains its attached routine for
+	// Resume. Its replacement Start can exit before the readers finish rollback.
+	r.daemonTasks.Lock()
+	retained := slices.Collect(maps.Values(r.daemonTasks.m))
+	r.daemonTasks.Unlock()
+	var drainErr error
+	for _, dt := range retained {
+		if dt.task.TaskType != task.TaskType_CreateCdc {
+			continue
+		}
+		waiter := taskDrainingRoutine(dt)
+		if waiter == nil {
+			continue
+		}
+		if err := waiter.CancelAndWait(context.Background()); err != nil {
+			drainErr = errors.Join(drainErr, err)
+			continue
+		}
+		r.removeDaemonTask(dt)
+	}
 	close(r.waitTasksC)
 	close(r.parallelismC)
 	close(r.doneC)
-	return nil
+	return drainErr
 }
 
 func (r *taskRunner) Parallelism() int {

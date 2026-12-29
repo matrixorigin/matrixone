@@ -1290,7 +1290,7 @@ func TestServiceCloseDrainsCDCCleanupBeforeRetiringGCReader(t *testing.T) {
 			moCluster: clusterservice.NewMOCluster(t.Name(), hk, time.Hour, clusterservice.WithDisableRefresh()),
 		}
 		s.gcReader.Generation = "registered"
-		require.NoError(t, cdc.StartTableDetector(rt, s.stopper, s.sqlExecutor, cdc.WithTableDetectorCleanupPeriod(time.Millisecond)))
+		s.tableDetector = cdc.InitTableDetector(rt, s.sqlExecutor, cdc.WithTableDetectorCleanupPeriod(time.Millisecond))
 		d := cdc.GetTableDetector(t.Name())
 		cb := func(map[uint32]cdc.TblMap) error { return nil }
 		require.True(t, d.RegisterIfAbsent("task", 1, nil, nil, cb))
@@ -1299,14 +1299,40 @@ func TestServiceCloseDrainsCDCCleanupBeforeRetiringGCReader(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("cleanup did not start")
 		}
+		runner := &crossDrainingRunner{testRunner: &testRunner{}, started: make(chan struct{}), otherCanceled: make(chan struct{})}
+		s.task.runner = runner
+		releaseRunner := sync.OnceFunc(func() { close(runner.otherCanceled) })
+		defer releaseRunner()
 		closed := make(chan error, 1)
 		go func() { closed <- s.Close() }()
+		select {
+		case <-runner.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("CN did not stop its task runner")
+		}
+		ownerStopped := make(chan struct{})
+		go func() { s.stopper.Stop(); close(ownerStopped) }()
+		select {
+		case <-ownerStopped:
+		case <-time.After(5 * time.Second):
+			t.Fatal("CN stopper did not finish while runner was draining")
+		}
+		// An already claimed task can finish registration until its runner exits.
+		require.True(t, d.RegisterIfAbsent("claimed", 1, nil, nil, cb))
+		releaseRunner()
 		select {
 		case <-canceled:
 		case <-time.After(time.Second):
 			t.Fatal("CN did not cancel cleanup")
 		}
-		require.False(t, d.RegisterIfAbsent("late", 1, nil, nil, cb))
+		late := make(chan bool, 1)
+		go func() { late <- d.RegisterIfAbsent("late", 1, nil, nil, cb) }()
+		select {
+		case accepted := <-late:
+			require.False(t, accepted)
+		case <-time.After(5 * time.Second):
+			t.Fatal("late registration blocked on rollback")
+		}
 		releaseOnce.Do(func() { close(release) })
 		select {
 		case err := <-closed:

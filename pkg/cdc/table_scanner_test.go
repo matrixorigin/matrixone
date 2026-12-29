@@ -29,7 +29,6 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -47,26 +46,27 @@ func TestTableDetectorPerCN(t *testing.T) {
 	cn1, cn2 := t.Name()+"-1", t.Name()+"-2"
 	runtime.RunTest(cn1, func(rt1 runtime.Runtime) {
 		runtime.RunTest(cn2, func(rt2 runtime.Runtime) {
-			owner1, owner2 := stopper.NewStopper(cn1), stopper.NewStopper(cn2)
 			exec1, exec2 := &mock_executor.MockSQLExecutor{}, &mock_executor.MockSQLExecutor{}
-			require.NoError(t, StartTableDetector(rt1, owner1, exec1))
-			require.NoError(t, StartTableDetector(rt2, owner2, exec2))
-			defer owner2.Stop()
-			d1, d2 := GetTableDetector(cn1), GetTableDetector(cn2)
+			d1 := InitTableDetector(rt1, exec1)
+			d2 := InitTableDetector(rt2, exec2)
+			defer d1.Close()
+			defer d2.Close()
+			require.Same(t, d1, GetTableDetector(cn1))
+			require.Same(t, d2, GetTableDetector(cn2))
 			require.Same(t, exec1, d1.exec)
 			require.Same(t, exec2, d2.exec)
 			cb := func(map[uint32]TblMap) error { return nil }
 			require.True(t, d1.RegisterIfAbsent("task", 1, nil, nil, cb))
 			require.True(t, d2.RegisterIfAbsent("task", 1, nil, nil, cb))
-			owner1.Stop()
+			d1.Close()
 			require.Nil(t, GetTableDetector(cn1))
 			require.False(t, d1.RegisterIfAbsent("late", 1, nil, nil, cb))
 			require.True(t, d2.IsTaskRegistered("task"))
 
-			restarted := stopper.NewStopper(cn1)
-			defer restarted.Stop()
-			require.NoError(t, StartTableDetector(rt1, restarted, exec2))
-			next := GetTableDetector(cn1)
+			next := InitTableDetector(rt1, exec2)
+			defer next.Close()
+			d1.Close()
+			require.Same(t, next, GetTableDetector(cn1))
 			require.NotSame(t, d1, next)
 			require.Same(t, exec2, next.exec)
 			require.True(t, next.RegisterIfAbsent("task", 1, nil, nil, cb))
@@ -577,8 +577,9 @@ func TestTableDetectorScanLoopSingleInstance(t *testing.T) {
 	}
 
 	td.mu.Lock()
-	require.Equal(t, firstLoop, td.loopDone)
+	currentLoop := td.loopDone
 	td.mu.Unlock()
+	require.Equal(t, firstLoop, currentLoop)
 	td.Close()
 	select {
 	case <-firstLoop:
@@ -819,6 +820,8 @@ func TestTableDetectorCloseWhileCallbackRunning(t *testing.T) {
 
 	block := make(chan struct{})
 	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 
 	require.True(t, d.RegisterIfAbsent("task", 1, []string{"db"}, []string{"tbl"}, func(map[uint32]TblMap) error {
 		close(block)
@@ -833,14 +836,22 @@ func TestTableDetectorCloseWhileCallbackRunning(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() { d.Close(); close(done) }()
-	<-(<-scanCtx).Done()
+	select {
+	case ctx := <-scanCtx:
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("detector did not cancel scan")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("detector did not start scan")
+	}
 	select {
 	case <-done:
-		close(release)
 		t.Fatal("detector closed before callback returned")
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
+	unblock()
 	select {
 	case <-done:
 	case <-time.After(time.Second):

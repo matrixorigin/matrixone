@@ -29,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -135,20 +134,12 @@ func newTableDetector(exec executor.SQLExecutor, opts ...TableDetectorOption) *T
 	return td
 }
 
-// StartTableDetector binds the detector to the CN that owns its executor.
-func StartTableDetector(rt runtime.Runtime, owner *stopper.Stopper, exec executor.SQLExecutor, opts ...TableDetectorOption) error {
+// InitTableDetector publishes a detector owned by the CN that supplied its executor.
+func InitTableDetector(rt runtime.Runtime, exec executor.SQLExecutor, opts ...TableDetectorOption) *TableDetector {
 	d := newTableDetector(exec, opts...)
+	d.owner = rt
 	rt.SetGlobalVariables(tableDetectorKey, d)
-	err := owner.RunNamedTask("cdc-table-detector", func(ctx context.Context) {
-		<-ctx.Done()
-		d.Close()
-		rt.CompareAndDeleteGlobalVariables(tableDetectorKey, d)
-	})
-	if err != nil {
-		d.Close()
-		rt.CompareAndDeleteGlobalVariables(tableDetectorKey, d)
-	}
-	return err
+	return d
 }
 
 var GetTableDetector = func(cnUUID string) *TableDetector {
@@ -277,6 +268,7 @@ func (s *CDCStateManager) PrintActiveRunners(slowThreshold time.Duration) {
 }
 
 type TableDetector struct {
+	owner     runtime.Runtime
 	Mp        map[uint32]TblMap
 	Callbacks map[string]TableCallback
 	exec      executor.SQLExecutor
@@ -651,6 +643,9 @@ func (s *TableDetector) Close() {
 	s.mu.Unlock()
 	if done != nil {
 		<-done
+	}
+	if s.owner != nil {
+		s.owner.CompareAndDeleteGlobalVariables(tableDetectorKey, s)
 	}
 }
 

@@ -436,9 +436,7 @@ func (s *service) Start() (err error) {
 		return err
 	}
 
-	if err = cdc.StartTableDetector(runtime.ServiceRuntime(s.cfg.UUID), s.stopper, s.sqlExecutor); err != nil {
-		return err
-	}
+	s.tableDetector = cdc.InitTableDetector(runtime.ServiceRuntime(s.cfg.UUID), s.sqlExecutor)
 
 	s.initSqlWriterFactory()
 
@@ -479,6 +477,14 @@ func (s *service) closeService() error {
 			// Signal both owners before joining either: their tasks may wait on
 			// each other. Task storage can use this CN's SQL frontend.
 			s.stopTaskOwners,
+			// A claimed CDC task may still be registering while its runner stops.
+			// Join the runner first, then drain detector SQL while dependencies are live.
+			func() error {
+				if s.tableDetector != nil {
+					s.tableDetector.Close()
+				}
+				return nil
+			},
 			s.closeQueryService,
 			s.stopFrontend,
 			s.closeBootstrapService,
