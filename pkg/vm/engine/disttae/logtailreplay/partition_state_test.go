@@ -1884,6 +1884,131 @@ func TestMergeTombstoneSpanningObjectIDs(t *testing.T) {
 	check(4, 2)
 }
 
+func TestMergeTombstoneWindows(t *testing.T) {
+	state := NewPartitionState("", false, 42, false)
+	id := types.Objectid{1}
+	state.dataObjectsNameIndex.Set(objectio.ObjectEntry{
+		ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, false, false),
+		CreateTime:  types.BuildTS(1, 0),
+	})
+	fs := testutil.NewSharedFS()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	var objects []objectio.ObjectEntry
+	write := func(tn bool, offsets ...uint32) {
+		t.Helper()
+		hidden := objectio.HiddenColumnSelection_None
+		cols := 2
+		var opts []objectio.ObjectStatsOptions
+		if tn {
+			hidden = objectio.HiddenColumnSelection_CommitTS
+			cols++
+		} else {
+			opts = append(opts, objectio.WithCNCreated())
+		}
+		w := ioutil.ConstructTombstoneWriter(hidden, fs)
+		for _, block := range []uint16{255, 256} {
+			bat := batch.NewWithSize(cols)
+			bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+			bat.Vecs[1] = vector.NewVec(types.T_int32.ToType())
+			if tn {
+				bat.Vecs[2] = vector.NewVec(types.T_TS.ToType())
+			}
+			for _, off := range offsets {
+				row := types.NewRowIDWithObjectIDBlkNumAndRowID(id, block, off)
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], row, false, mp))
+				require.NoError(t, vector.AppendFixed(bat.Vecs[1], int32(off), false, mp))
+				if tn {
+					ts := types.BuildTS(2, 0)
+					if off == 3 {
+						ts = types.BuildTS(4, 0)
+					}
+					require.NoError(t, vector.AppendFixed(bat.Vecs[2], ts, false, mp))
+				}
+			}
+			bat.SetRowCount(len(offsets))
+			_, err := w.WriteBatch(bat)
+			require.NoError(t, err)
+			bat.Clean(mp)
+		}
+		_, _, err := w.Sync(t.Context())
+		require.NoError(t, err)
+		objects = append(objects, objectio.ObjectEntry{ObjectStats: w.GetObjectStats(opts...)})
+	}
+	write(false, 0, 63, 64, 64, 8191, 8192, 8193, ^uint32(0))
+	write(false, 0, 1, 64, 8191, 8192, ^uint32(0))
+	write(true, 1, 2, 3, 63)
+	check := func(at int64, want uint64) {
+		t.Helper()
+		ts := types.BuildTS(at, 0)
+		ref, err := state.countTombstoneStatsWithMap(t.Context(), ts, fs, objects, TombstoneStats{})
+		require.NoError(t, err)
+		require.Equal(t, want, ref.Rows)
+		got, err := state.countTombstoneStatsWithMerge(t.Context(), ts, fs, objects, TombstoneStats{})
+		require.NoError(t, err)
+		require.Equal(t, ref, got)
+	}
+	check(3, 18)
+	check(4, 20)
+
+	// Only the right heap child overlaps the first vector. Draining
+	// through 128 before seeing the other 64 would count 64 twice.
+	objects = nil
+	write(false, 0, 64, 128)
+	write(false, 192)
+	write(false, 64, 129)
+	check(3, 10)
+}
+
+// Interleave eight sorted streams within each data block, then replay one
+// entire stream as duplicates. Include real reads across storage blocks.
+func BenchmarkMergeDenseDeletes(b *testing.B) {
+	const streams, blocks = 8, 128
+	state := NewPartitionState("", false, 42, false)
+	id := types.Objectid{1}
+	ts := types.BuildTS(1, 0)
+	state.dataObjectsNameIndex.Set(objectio.ObjectEntry{
+		ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, false, false),
+		CreateTime:  ts,
+	})
+	fs := testutil.NewSharedFS()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	objects := make([]objectio.ObjectEntry, 0, streams)
+	for i := range streams {
+		w := ioutil.ConstructTombstoneWriter(objectio.HiddenColumnSelection_None, fs)
+		for start := 0; start < blocks; start += streams {
+			rows := make([]types.Rowid, 0, objectio.BlockMaxRows)
+			for j := range streams {
+				blk := objectio.NewBlockidWithObjectID(&id, uint16(start+j))
+				for k := i; k < objectio.BlockMaxRows; k += streams {
+					rows = append(rows, types.NewRowid(&blk, uint32(k)))
+				}
+			}
+			bat := batch.NewWithSize(2)
+			bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+			bat.Vecs[1] = vector.NewVec(types.T_int32.ToType())
+			require.NoError(b, vector.AppendFixedList(bat.Vecs[0], rows, nil, mp))
+			require.NoError(b, vector.AppendFixedList(bat.Vecs[1], make([]int32, len(rows)), nil, mp))
+			bat.SetRowCount(len(rows))
+			_, err := w.WriteBatch(bat)
+			require.NoError(b, err)
+			bat.Clean(mp)
+		}
+		_, _, err := w.Sync(b.Context())
+		require.NoError(b, err)
+		objects = append(objects, objectio.ObjectEntry{ObjectStats: w.GetObjectStats(objectio.WithCNCreated())})
+	}
+	objects = append(objects, objects[0])
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		stats, err := state.countTombstoneStatsWithMerge(b.Context(), ts, fs, objects, TombstoneStats{})
+		require.NoError(b, err)
+		require.Equal(b, uint64(blocks*objectio.BlockMaxRows), stats.Rows)
+	}
+}
+
 func BenchmarkMergeRemoteReads(b *testing.B) {
 	b.Run("live", func(b *testing.B) { benchmarkMergeReads(b, true) })
 	b.Run("retired", func(b *testing.B) { benchmarkMergeReads(b, false) })
