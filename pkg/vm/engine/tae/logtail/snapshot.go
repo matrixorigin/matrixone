@@ -1958,18 +1958,25 @@ func (sm *SnapshotMeta) saveTableInfo(name string, fs fileservice.FileService, m
 		}
 		return tables.append(table, mp)
 	}
+	// Keep rows from the same account together for compression. A staged
+	// row supersedes the base row with the same physical ID.
 	if sm.base != nil {
-		for id, table := range sm.base.tableIDIndex {
-			if sm.tableIDIndex[id] == nil {
+		for _, byID := range sm.base.tables {
+			for id, table := range byID {
+				if sm.tableIDIndex[id] != nil {
+					continue
+				}
 				if err := appendTable(table); err != nil {
 					return 0, err
 				}
 			}
 		}
 	}
-	for _, table := range sm.tableIDIndex {
-		if err := appendTable(table); err != nil {
-			return 0, err
+	for _, byID := range sm.tables {
+		for _, table := range byID {
+			if err := appendTable(table); err != nil {
+				return 0, err
+			}
 		}
 	}
 	if err := flush(); err != nil {

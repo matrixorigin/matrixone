@@ -17,6 +17,7 @@ package logtail
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -592,7 +593,7 @@ func TestAccountTableContinuationPages(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 	sm := NewSnapshotMeta()
 	for id := 1; id <= 2*tablePageRows; id++ {
-		row := &tableInfo{tid: uint64(id), pk: strconv.Itoa(id)}
+		row := &tableInfo{tid: uint64(id), accountID: uint32(id / 2 % 2), pk: strconv.Itoa(id)}
 		if id%2 == 0 {
 			row.deleteAt = types.BuildTS(42, 0)
 		}
@@ -634,6 +635,16 @@ func TestAccountTableContinuationPages(t *testing.T) {
 				}
 				require.Equal(t, cols, int(block.GetColumnCount()))
 			}
+			if id == 2*tablePageRows {
+				// Each account fills one page. Either account may come first.
+				cols, release, err := reader.LoadColumns(ctx, []uint16{0}, nil, blocks[0].GetID(), mp)
+				require.NoError(t, err)
+				accounts := vector.MustFixedColWithTypeCheck[uint32](cols.Vecs[0])
+				first := accounts[:min(len(accounts), tablePageRows)]
+				grouped := len(first) == tablePageRows && slices.Min(first) == slices.Max(first)
+				release()
+				require.True(t, grouped, "%s interleaved account rows", name)
+			}
 			restored := NewSnapshotMeta()
 			require.NoError(t, restored.ReadTableInfo(ctx, name, fs))
 			require.Len(t, restored.tableIDIndex, id)
@@ -658,7 +669,7 @@ func TestSnapshotMetaStagedCatalog(t *testing.T) {
 	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
 	sm := NewSnapshotMeta()
 	for i := 1; i <= 2*tablePageRows+1; i++ {
-		sm.bindTable(&tableInfo{tid: uint64(i), accountID: 1, pk: strconv.Itoa(i), createAt: ts(1)}, ts(1))
+		sm.bindTable(&tableInfo{tid: uint64(i), accountID: uint32(i % 2), pk: strconv.Itoa(i), createAt: ts(1)}, ts(1))
 	}
 	sm.pitr.tid = 12
 	sm.iscp.tid = 13
