@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -775,6 +776,40 @@ func TestStaleSubscriptionGenerationCannotCompleteNewAttempt(t *testing.T) {
 	require.Equal(t, 1, session.Active())
 }
 
+// The pull deadline belongs to the collector. Its expiry must still leave
+// the live transport able to tell the CN that its subscription failed.
+func TestSubscriptionPullTimeoutNotifiesLiveSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		released := 0
+		server := newUnitLogtailServerWithStart(t, &controlledLogtailer{
+			tableFn: func(ctx context.Context, _ api.TableID, _, _ timestamp.Timestamp) (logtail.TableLogtail, func(), error) {
+				<-ctx.Done()
+				return logtail.TableLogtail{}, func() { released++ }, ctx.Err()
+			},
+		}, false)
+		transport := newCaptureSession()
+		session := server.ssmgr.GetSession(
+			server.rootCtx, server.logger, server.pool.responses, server,
+			newCaptureStream(transport), time.Second, time.Second, time.Hour, time.Hour,
+		)
+		table := mockTable(1, 2, 3)
+		id := MarshalTableID(&table)
+		_, generation := session.RegisterWithGeneration(id, table)
+		_, err := server.getSubLogtailPhase(server.rootCtx, subscription{
+			timeout: time.Second, tableID: id, generation: generation,
+			req: &logtail.SubscribeRequest{Table: &table}, session: session,
+		}, timestamp.Timestamp{}, timestamp.Timestamp{PhysicalTime: 1})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 1, released)
+		require.NoError(t, session.sessionCtx.Err())
+		require.Equal(t, TableNotFound, session.Unregister(id))
+		response := receiveCapturedLogtailResponse(t, transport).GetError()
+		require.NotNil(t, response)
+		require.Equal(t, &table, response.Table)
+		require.Contains(t, response.Status.Message, context.DeadlineExceeded.Error())
+	})
+}
+
 func TestStaleSubscriptionFailureCannotCancelNewAttempt(t *testing.T) {
 	server := newUnitLogtailServer(t, &controlledLogtailer{
 		tableFn: func(context.Context, api.TableID, timestamp.Timestamp, timestamp.Timestamp) (logtail.TableLogtail, func(), error) {
@@ -805,6 +840,11 @@ func TestStaleSubscriptionFailureCannotCancelNewAttempt(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, TableOnSubscription, session.Tables()[id],
 		"a late failure from the old attempt must preserve the new attempt")
+	// A later response on the same FIFO must arrive first. An old error
+	// carries only the table ID, so the CN would assign it to the new pull.
+	require.NoError(t, session.TrySendReadBarrierResponse(t.Context(), 7, timestamp.Timestamp{}))
+	require.NotNil(t, receiveCapturedLogtailResponse(t, transport).GetReadBarrierResponse(),
+		"stale subscription failure reached the new attempt")
 	require.Equal(t, TableOnSubscription, session.unregisterGeneration(id, second))
 	require.Equal(t, TableNotFound, session.Unregister(id))
 }
