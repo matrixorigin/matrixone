@@ -373,11 +373,12 @@ func TestParallelJSONLineTailErrors(t *testing.T) {
 		finalClose, firstClose, finalRead, want error
 		short                                   bool
 		rowError                                string
+		rowCode                                 uint16
 	}{
-		{name: "row before close", tail: "{\"other\":7}\n", finalClose: closeErr, rowError: "the attr id is not in json"},
+		{name: "row before close", tail: "{\"other\":7}\n", finalClose: closeErr, rowError: `JSON object starting at line 2 is missing column "id"`, rowCode: moerr.ErrWrongValueCountOnRow},
 		{name: "close after success", tail: "{\"id\":7}", finalClose: closeErr, want: closeErr},
 		{name: "close before pending", tail: "{\"id\":", finalClose: closeErr, want: closeErr},
-		{name: "pending", tail: "{\"id\":", rowError: "incomplete json record"},
+		{name: "pending", tail: "{\"id\":", rowError: "incomplete json record", rowCode: moerr.ErrInvalidInput},
 		{name: "success", tail: "{\"id\":7}"},
 		{name: "short read", tail: "{\"id\":7}\n", short: true, rowError: "unexpected end of file"},
 		{name: "middle close", tail: "{\"id\":7}", firstClose: closeErr, want: closeErr},
@@ -427,7 +428,7 @@ func TestParallelJSONLineTailErrors(t *testing.T) {
 				require.False(t, errors.Is(err, io.ErrUnexpectedEOF))
 			case tc.rowError != "":
 				require.ErrorContains(t, err, tc.rowError)
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+				require.True(t, moerr.IsMoErrCode(err, tc.rowCode))
 				serial := &strictBoundaryTestReader{Reader: strings.NewReader(fs.input), closeErr: tc.finalClose}
 				parser, parseErr := newCSVLoadParser(param.Extern, serial)
 				require.NoError(t, parseErr)
@@ -794,8 +795,8 @@ func TestParallelJSONLineEarlierConversionWins(t *testing.T) {
 	defer cancel()
 	finished, err := r.ReadBatch(ctx, buf, proc, nil)
 	require.False(t, finished)
-	require.ErrorContains(t, err, "the attr id is not in json")
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+	require.EqualError(t, err, `JSON object starting at line 1 is missing column "id"`)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrWrongValueCountOnRow))
 	require.Zero(t, buf.RowCount())
 }
 
