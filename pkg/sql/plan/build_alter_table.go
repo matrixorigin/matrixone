@@ -451,6 +451,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
 	var autoIncrement *tree.TableOptionAutoIncrement
+	var pendingPrimaryKey *tree.PrimaryKeyIndex
 	var pendingIndexes []tree.TableDef
 	// Pending indexes own their names immediately, but their key parts are
 	// bound only after all column mutations. Keep them outside CopyTableDef
@@ -467,7 +468,17 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		case *tree.AlterOptionAdd:
 			switch optionAdd := option.Def.(type) {
 			case *tree.PrimaryKeyIndex:
+				if pendingPrimaryKey != nil {
+					return nil, moerr.NewErrMultiplePriKey(ctx)
+				}
 				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				if moerr.IsMoErrCode(err, moerr.ErrKeyColumnDoesNotExist) {
+					// Like a deferred index, a new primary key may refer to a
+					// column introduced by a later clause. AddPrimaryKey checks
+					// every part before mutating the replacement definition.
+					pendingPrimaryKey = optionAdd
+					err = nil
+				}
 			case *tree.Index, *tree.UniqueIndex, *tree.FullTextIndex:
 				names := alterIndexNames(copyTableDef.Indexes, pendingIndexNames)
 				name, err := reserveAlterCopyIndexName(ctx, names, optionAdd)
@@ -573,6 +584,24 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 				unsupportedErrorFmt, formatTreeNode(option))
 		}
 		if err != nil {
+			return nil, err
+		}
+		// Bind a forward-referenced primary key as soon as all of its parts
+		// exist. Subsequent column renames and primary-key operations must
+		// still act on a materialized key in their normal clause order.
+		if pendingPrimaryKey != nil {
+			err = AddPrimaryKey(cctx, alterTablePlan, pendingPrimaryKey, alterTableCtx)
+			if err == nil {
+				pendingPrimaryKey = nil
+			} else if !moerr.IsMoErrCode(err, moerr.ErrKeyColumnDoesNotExist) {
+				return nil, err
+			}
+			err = nil
+		}
+	}
+	if pendingPrimaryKey != nil {
+		// A genuinely missing column remains an error at the end of ALTER.
+		if err = AddPrimaryKey(cctx, alterTablePlan, pendingPrimaryKey, alterTableCtx); err != nil {
 			return nil, err
 		}
 	}
