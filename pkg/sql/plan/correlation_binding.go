@@ -672,6 +672,25 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef, statem
 		if sub.Typ == plan.SubqueryRef_IN || sub.Typ == plan.SubqueryRef_NOT_IN {
 			op = "="
 		}
+		// The two virtual columns carry the display types but not the ENUM
+		// origins of a correlated projection. Resolve those before closing
+		// the boundary, then compare the actual invocation's values.
+		if sub.Typ != plan.SubqueryRef_SCALAR && len(lhs) == 1 && len(rhs) == 1 &&
+			len(ctx.projects) > 0 && hasCorrCol(ctx.projects[0]) &&
+			needsEnumTextPredicate(op, []*plan.Expr{sub.Child, ctx.projects[0]}, ctx) {
+			// Preserve a literal's rank without changing the type of a
+			// column also captured elsewhere in the enclosing program.
+			virtual, _ := collationForExpression(left)
+			if source, ok := collationForExpression(sub.Child); ok && source != virtual {
+				source.apply(&call.Lhs[0].Typ)
+				left.Typ = call.Lhs[0].Typ
+			}
+			args, err := applyEnumTextPredicate(builder.GetContext(), op, []*plan.Expr{left, rhs[0]})
+			if err != nil {
+				return nil, err
+			}
+			left, rhs[0] = args[0], args[1]
+		}
 		var err error
 		call.Comparison, err = builder.generateRowComparisonWithProjects(op, left, rhs, false)
 		if err != nil {

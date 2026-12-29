@@ -79,6 +79,39 @@ func TestDependentPreparedTypeEdges(t *testing.T) {
 	}
 }
 
+func TestQuantifiedOuterProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name, subquery string
+		dependent      bool
+	}{
+		{"outer column", "select o.n_regionkey from (select 7 as id) d", true},
+		{"mixed expression", "select o.n_regionkey + d.id from (select 7 as id) d", true},
+		{"inner column", "select d.id from (select 7 as id) d", false},
+		{"tableless", "select o.n_regionkey", false},
+		{"literal true", "select o.n_regionkey where true", false},
+		{"filter only", "select i.n_nationkey from nation i where i.n_regionkey = o.n_regionkey", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := mustPlanSQL(t, "select o.n_nationkey in ("+tc.subquery+") from nation o").GetQuery()
+			assertReachablePlanHasNoCorrelatedExpr(t, q)
+			require.Equal(t, tc.dependent, q.Correlation != nil)
+			require.NoError(t, q.ValidateCorrelation())
+		})
+	}
+}
+
+func TestQuantifiedOuterProjectionPreservesRestrictions(t *testing.T) {
+	for _, tc := range []struct {
+		expr, message string
+	}{
+		{"(select 1) in (select o.n_regionkey from (select 7) d)", "a quantified subquery's left operand can't contain subquery"},
+		{"1 in (select o.n_regionkey from nation i where i.n_nationkey < o.n_nationkey limit 1)", "correlated LIMIT with non-equality predicates"},
+	} {
+		_, err := runOneStmt(newTestOptimizer(t), t, "select "+tc.expr+" from nation o")
+		require.ErrorContains(t, err, tc.message)
+	}
+}
+
 func TestDependentPublicPlan(t *testing.T) {
 	for _, sql := range []string{
 		`SELECT n1.N_NATIONKEY, (SELECT (SELECT n3.N_REGIONKEY FROM NATION n3 WHERE n3.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n1`,

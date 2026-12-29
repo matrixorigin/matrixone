@@ -599,6 +599,24 @@ func (builder *QueryBuilder) inlineDeepTablelessScalar(sub *plan.SubqueryRef) *p
 	return value
 }
 
+// A MARK join can pull up a filter, but its right input cannot evaluate
+// a projection that reads the left row. Capture that row unless the
+// tableless rewrite can substitute the projection directly.
+func (builder *QueryBuilder) quantifiedProjectionNeedsDependent(sub *plan.SubqueryRef, allowTrueFilter bool) bool {
+	if sub.Child == nil || sub.Typ == plan.SubqueryRef_SCALAR || sub.RowSize != 1 {
+		return false
+	}
+	inner := builder.ctxByNode[sub.NodeId]
+	// Keep the existing pagination, HAVING and nested left operand checks.
+	if inner == nil || !inner.isCorrelated || inner.hasLimitOrOffset || inner.hasHaving ||
+		len(inner.projects) == 0 {
+		return false
+	}
+	// ORDER BY may have added hidden columns after the visible result.
+	return hasCorrCol(inner.projects[0]) &&
+		!hasSubquery(sub.Child) && builder.tablelessProjection(sub.NodeId, allowTrueFilter) == nil
+}
+
 func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	nodeID int32, subquery *plan.SubqueryRef, ctx *BindContext,
 	nullResultRejected bool, consumer existentialConsumer, guarded bool,
@@ -618,6 +636,9 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	if id, expr, handled, err := builder.tryDeepExistential(nodeID, subquery, ctx, consumer); handled {
 		return id, expr, err
 	}
+	allowTrueFilter := subquery.RowSize == 1 &&
+		(subquery.Typ == plan.SubqueryRef_SCALAR && subquery.Child == nil ||
+			subquery.Typ == plan.SubqueryRef_IN || subquery.Typ == plan.SubqueryRef_ANY && subquery.Op == "=")
 	// Preserve the deep-correlation proof. Check other aggregate crossings
 	// on the original relation before pull-up can change its groups.
 	dependent := builder.subqueryNeedsDependent(subquery)
@@ -626,6 +647,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	} else {
 		dependent = builder.existentialAggregateNeedsDependent(subquery) ||
 			builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded) ||
+			builder.quantifiedProjectionNeedsDependent(subquery, allowTrueFilter) ||
 			builder.prepareCorrelatedAggregate(nodeID, subquery, ctx, guarded)
 	}
 	if mergeClause {
@@ -730,9 +752,6 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 
 	// A tableless projection can be substituted without changing row count.
 	subNode := builder.qry.Nodes[subID]
-	allowTrueFilter := subquery.RowSize == 1 &&
-		(subquery.Typ == plan.SubqueryRef_SCALAR && subquery.Child == nil ||
-			subquery.Typ == plan.SubqueryRef_IN || subquery.Typ == plan.SubqueryRef_ANY && subquery.Op == "=")
 	if builder.tablelessProjection(subID, allowTrueFilter) != nil {
 		switch subquery.Typ {
 		case plan.SubqueryRef_SCALAR:

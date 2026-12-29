@@ -32,6 +32,22 @@ select o.id from node o where exists (select 1 from node a where exists (select 
 -- outer-in
 select o.id from node o where o.grp in (select g.grp from (select a.grp from node a where exists (select 1 from link r where r.dst = o.id and r.src = a.id)) g) order by o.id;
 select o.id from node o where o.grp in (select a.grp from node a where exists (select 1 from link r where r.dst = o.id and r.src = a.id)) order by o.id;
+-- #36608: IN projects the outer column directly or through the derived table.
+select s.id as sid, t.id as tid from node s cross join node t where s.id in (select t.grp from (select 7 as id) d) order by sid, tid;
+select s.id as sid, t.id as tid from node s cross join node t where s.id in (select x from (select t.grp as x) d) order by sid, tid;
+-- Repeating the projected NULL yields UNKNOWN. An empty input always yields FALSE.
+select t.id, 1 in (select t.grp from (select 7 as id union all select 8) d) as repeated,
+    1 in (select t.grp from (select 7 as id where false) d) as empty_input
+from node t order by t.id;
+-- The comparison keeps the ENUM collation on either side.
+create table colors (id int primary key, label enum('Red','Blue') collate utf8mb4_general_ci, txt varchar(8), shade enum('Red','Blue') collate utf8mb4_unicode_ci);
+insert into colors values (1,'Red','RED','Red'),(2,'Blue','BLUE','Blue'),(3,NULL,NULL,NULL);
+select t.id, 'RED' in (select t.label from (select 7) d) as by_label,
+    t.label in (select t.txt from (select 7) d) as by_text,
+    'BLUE' in (select t.shade from (select 7) d) as by_shade
+from colors t order by t.id;
+-- Two uses of the same outer column must share a compatible capture.
+select t.id, (select t.txt in (select t.label from (select 7) d) and t.txt is not null) as capture_match from colors t order by t.id;
 -- derived-agg
 select o.id, (select max(g.n) from (select a.grp, count(*) n from node a where exists (select 1 from link r where r.dst = o.id and r.src = a.id) group by a.grp) g) c from node o order by o.id;
 select o.id, (select max(n) from (select a.grp, count(*) n from node a where exists (select 1 from link r where r.dst = o.id and r.src = a.id) group by a.grp) x) c from node o order by o.id;
