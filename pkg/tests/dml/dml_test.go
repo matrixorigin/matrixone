@@ -31,6 +31,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -1470,4 +1471,115 @@ func TestJSONLineBinaryRoundTrip(t *testing.T) {
 		require.Contains(t, execExpectError(t, ctx, db, load(bad, "object", "")), "invalid base64")
 		require.Equal(t, [][]string{{"3"}}, queryStringRows(t, ctx, db, "select count(*) from dst"))
 	})
+}
+
+// Run the SQL entry point against both the borrowed SHARED file service
+// and the operation-owned local ETL file service. Replay the returned SQL
+// bytes, verify exact row equivalence and then exercise a second DB write
+// and read to ensure the live cluster remains usable.
+func TestDataBranchDiffOutputOwnershipRoundTrip(t *testing.T) {
+	// DISK-V2 has real directories. The standard embedded disk-backed S3
+	// adapter reports a directory HEAD as an object, rejecting the SQL
+	// path before it can exercise DIFF output. Use the supported shared
+	// local backend here, with one fixture-owned root across all nodes.
+	sharedRoot := t.TempDir()
+	c, err := embed.StartTestCluster(embed.WithCNCount(3), embed.WithPreStart(func(service embed.ServiceOperator) {
+		service.Adjust(func(config *embed.ServiceConfig) {
+			for i := range config.FileServices {
+				if config.FileServices[i].Name == "SHARED" {
+					config.FileServices[i].Backend = "DISK-V2"
+					config.FileServices[i].DataDir = sharedRoot
+				}
+			}
+			if service.ServiceType() == metadata.ServiceType_CN {
+				config.CN.SQLAddress = fmt.Sprintf("127.0.0.1:%d", config.CN.Frontend.Port)
+			}
+		})
+	}))
+	if c != nil {
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+	}
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
+	db, dbName := openBranchTestDatabase(t, c)
+	peer, err := c.GetCNService(1)
+	require.NoError(t, err)
+	peerDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/%s", peer.GetServiceConfig().CN.Frontend.Port, dbName))
+	require.NoError(t, err)
+	defer peerDB.Close()
+	sharedPrefix := "ownership_" + dbName
+	sharedDir := filepath.Join(sharedRoot, sharedPrefix)
+	require.NoError(t, os.MkdirAll(sharedDir, 0755))
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(sharedDir)) })
+	for _, shared := range []bool{false, true} {
+		for _, composite := range []bool{false, true} {
+			for _, change := range []string{"none", "insert", "delete", "update", "mixed"} {
+				t.Run(fmt.Sprintf("shared=%t/composite=%t/change=%s", shared, composite, change), func(t *testing.T) {
+					base := fmt.Sprintf("ownership_b_%t_%t_%s", shared, composite, change)
+					branch := fmt.Sprintf("ownership_t_%t_%t_%s", shared, composite, change)
+					key := "primary key(id)"
+					if composite {
+						key = "primary key(id,subid)"
+					}
+					execSQLDB(t, ctx, db, fmt.Sprintf("create table %s(id int, subid int, note varchar(32), %s)", base, key))
+					execSQLDB(t, ctx, db, fmt.Sprintf("insert into %s values (1,1,'original'),(2,1,'seed')", base))
+					execSQLDB(t, ctx, db, fmt.Sprintf("data branch create table %s from %s", branch, base))
+					if change == "insert" || change == "mixed" {
+						execSQLDB(t, ctx, db, fmt.Sprintf("insert into %s values (3,1,'莓''x')", branch))
+					}
+					if change == "delete" || change == "mixed" {
+						execSQLDB(t, ctx, db, fmt.Sprintf("delete from %s where id=2", branch))
+					}
+					if change == "update" || change == "mixed" {
+						execSQLDB(t, ctx, db, fmt.Sprintf("update %s set note='changed' where id=1", branch))
+					}
+					dir := t.TempDir()
+					if shared {
+						dir = "SHARED:/" + sharedPrefix
+					}
+					stmt := fmt.Sprintf("data branch diff %s against %s output file '%s'", branch, base, strings.ReplaceAll(dir, "'", "''"))
+					output := fetchDiffRowsAsStrings(t, ctx, db, stmt)
+					require.Len(t, output, 1)
+					require.NotEmpty(t, output[0])
+					path := output[0][0]
+					require.True(t, strings.HasSuffix(path, ".sql"))
+					var payload []byte
+					if shared {
+						require.True(t, strings.HasPrefix(path, dir))
+						// LOAD_FILE acquires the ETL service, not the internal SHARED
+						// registry. Read the actual raw DISK-V2 bytes from the
+						// fixture-owned prefix, then replay through MySQL.
+						var err error
+						payload, err = os.ReadFile(filepath.Join(sharedDir, filepath.Base(path)))
+						require.NoError(t, err)
+					} else {
+						var err error
+						payload, err = os.ReadFile(path)
+						require.NoError(t, err)
+					}
+					require.Contains(t, strings.ToUpper(string(payload)), "BEGIN;")
+					require.Contains(t, strings.ToUpper(string(payload)), "COMMIT;")
+					applyDiffStatements(t, ctx, db, string(payload))
+					assertTablesEqual(t, ctx, db, dbName, branch, base)
+					execSQLDB(t, ctx, db, fmt.Sprintf("insert into %s values (99,1,'after output')", base))
+					require.Equal(t, 1, queryRowCount(t, ctx, db, fmt.Sprintf("select count(*) from %s where id=99 and note='after output'", base)))
+					// Cross-CN logtail progress may lag the writer briefly;
+					// wait for the observable committed row, not a fixed sleep.
+					// Any SQL/read error is an immediate failure.
+					deadline := time.Now().Add(5 * time.Second)
+					for {
+						got := queryRowCount(t, ctx, peerDB, fmt.Sprintf("select count(*) from %s where id=99 and note='after output'", base))
+						if got == 1 {
+							break
+						}
+						require.True(t, time.Now().Before(deadline), "committed row did not become visible on the peer CN")
+						// Bound polling traffic while waiting for logtail progress.
+						time.Sleep(10 * time.Millisecond)
+					}
+				})
+			}
+		}
+	}
 }

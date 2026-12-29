@@ -30,6 +30,28 @@ id
 select id from docs where file_id=1 order by l2_distance(v,'[180,0]') limit 1 by rank with option 'mode=pre';
 id
 180
+prepare inline_pre from "select id, l2_distance(v,cast(? as vecf32(2))) as d from docs where file_id=2 and l2_distance(v,cast(? as vecf32(2))) <= ? order by d limit 1 by rank with option 'mode=pre'";
+set @z='[0,0]', @nz='[-0,0]', @radius=1.41421355;
+execute inline_pre using @z, @nz, @radius;
+➤ id[-5,64,0]  ¦  d[8,53,31]  𝄀
+182  ¦  1.4142135381698608
+deallocate prepare inline_pre;
+select id from docs where file_id=1 and if(id=181,true,l2_distance(v,'[0,0]')<=3) order by l2_distance(v,'[0,0]') limit 2 offset 0 by rank with option 'mode=pre';
+id
+1
+2
+select id, l2_distance(v,'[0,0]') as d from docs where file_id=1 and if(id=181,true,l2_distance(v,'[0,0]')<=3) order by l2_distance(v,'[0,0]') limit 2 offset 0 by rank with option 'mode=pre';
+➤ id[-5,64,0]  ¦  d[8,53,31]  𝄀
+1  ¦  1.0  𝄀
+2  ¦  2.0
+select id from docs where file_id=1 and if(id=181,true,l2_distance(v,'[0,0]')<=3) order by l2_distance(v,'[0,0]') limit 2 offset 1 by rank with option 'mode=pre';
+id
+2
+3
+select id, l2_distance(v,'[0,0]') as d from docs where file_id=1 and if(id=181,true,l2_distance(v,'[0,0]')<=3) order by l2_distance(v,'[0,0]') limit 2 offset 1 by rank with option 'mode=pre';
+➤ id[-5,64,0]  ¦  d[8,53,31]  𝄀
+2  ¦  2.0  𝄀
+3  ¦  3.0
 create index idx_pk_file on docs(id,file_id);
 select id from docs where id=1 and l2_distance(v,'[0,0]')<=3 order by l2_distance(v,'[0,0]') limit 5 by rank with option 'mode=pre';
 id
@@ -158,4 +180,48 @@ order by d limit 4 by rank with option 'mode=pre';
 ➤ id[-5,64,0]  ¦  file_id[4,32,0]  ¦  d[8,53,31]  𝄀
 1  ¦  7  ¦  1.0  𝄀
 2  ¦  7  ¦  1.4142135381698608
+prepare bounded_pre from "select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7 and l2_distance(v,cast(concat('[-0',repeat(',0',255),']') as vecf32(256))) <= ? order by d limit 4 by rank with option 'mode=pre'";
+set @radius=1.41421353;
+execute bounded_pre using @radius;
+➤ id[-5,64,0]  ¦  file_id[4,32,0]  ¦  d[8,53,31]  𝄀
+1  ¦  7  ¦  1.0
+set @radius=1.41421355;
+execute bounded_pre using @radius;
+➤ id[-5,64,0]  ¦  file_id[4,32,0]  ¦  d[8,53,31]  𝄀
+1  ¦  7  ¦  1.0  𝄀
+2  ¦  7  ¦  1.4142135381698608
+set @radius=1.4142135381698608;
+execute bounded_pre using @radius;
+➤ id[-5,64,0]  ¦  file_id[4,32,0]  ¦  d[8,53,31]  𝄀
+1  ¦  7  ¦  1.0  𝄀
+2  ¦  7  ¦  1.4142135381698608
+deallocate prepare bounded_pre;
+prepare bounded_pre from "select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7 and l2_distance(cast(concat('[0',repeat(',0',255),']') as vecf32(256)),v) <= ? order by d limit 4 by rank with option 'mode=pre'";
+execute bounded_pre using @radius;
+➤ id[-5,64,0]  ¦  file_id[4,32,0]  ¦  d[8,53,31]  𝄀
+1  ¦  7  ¦  1.0  𝄀
+2  ¦  7  ¦  1.4142135381698608
+deallocate prepare bounded_pre;
+prepare bounded_pre from "select id, file_id, l2_distance(v,cast(concat('[0',repeat(',0',255),']') as vecf32(256))) as d from covered_docs where file_id=7 and l2_distance(cast(concat('[0',repeat(',0',255),']') as vecf32(256)),v) between 0e0 and ? order by d limit 4 by rank with option 'mode=pre'";
+execute bounded_pre using @radius;
+➤ id[-5,64,0]  ¦  file_id[4,32,0]  ¦  d[8,53,31]  𝄀
+1  ¦  7  ¦  1.0  𝄀
+2  ¦  7  ¦  1.4142135381698608
+deallocate prepare bounded_pre;
+prepare bounded_pre from "select id, file_id, l2_distance(v,cast(? as vecf32(256))) as d from covered_docs where file_id=7 and l2_distance(cast(? as vecf32(256)),v) between 0e0 and ? order by d limit 4 by rank with option 'mode=pre'";
+set @origin=concat('[0',repeat(',0',255),']'), @other=concat('[1',repeat(',0',255),']');
+execute bounded_pre using @origin, @origin, @radius;
+➤ id[-5,64,0]  ¦  file_id[4,32,0]  ¦  d[8,53,31]  𝄀
+1  ¦  7  ¦  1.0  𝄀
+2  ¦  7  ¦  1.4142135381698608
+execute bounded_pre using @origin, @other, @radius;
+➤ id[-5,64,0]  ¦  file_id[4,32,0]  ¦  d[8,53,31]  𝄀
+1  ¦  7  ¦  1.0  𝄀
+2  ¦  7  ¦  1.4142135623730951
+set @negative_zero=concat('[-0',repeat(',0',255),']');
+execute bounded_pre using @origin, @negative_zero, @radius;
+➤ id[-5,64,0]  ¦  file_id[4,32,0]  ¦  d[8,53,31]  𝄀
+1  ¦  7  ¦  1.0  𝄀
+2  ¦  7  ¦  1.4142135381698608
+deallocate prepare bounded_pre;
 drop database ivf_pre_l2_bound;

@@ -69,7 +69,7 @@ func createPublicationFromRestoreInfo(ctx context.Context, bh BackgroundExec, pu
 	}
 	statement := publicationStatementForReplay(pub)
 	defer statement.Free()
-	return createPublicationWithTableSelection(ctx, bh, statement, pub.TablesStr == pubsub.TableAll, false, nil)
+	return createPublicationWithTableSelection(ctx, bh, statement, pub.TablesStr == pubsub.TableAll, publicationRestoreCluster, nil)
 }
 
 type queryPublicationRestoreKey struct{}
@@ -1111,7 +1111,7 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 	statement := publicationStatementForReplay(pub)
 	defer statement.Free()
 	statement.Query = selectStmt
-	return createPublicationWithTableSelection(ctx, bh, statement, false, false, definition)
+	return createPublicationWithTableSelection(ctx, bh, statement, false, publicationRestoreCluster, definition)
 }
 
 // remapReplayedQueryPublication preserves the frozen catalog definition while

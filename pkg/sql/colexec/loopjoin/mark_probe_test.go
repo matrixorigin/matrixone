@@ -32,6 +32,11 @@ import (
 
 func markTerm(t *testing.T, pos int32, qualified bool) *plan.Expr {
 	t.Helper()
+	return markComparisonTerm(t, "=", pos, qualified)
+}
+
+func markComparisonTerm(t *testing.T, op string, pos int32, qualified bool) *plan.Expr {
+	t.Helper()
 	col := func(side int32) *plan.Expr {
 		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: side, ColPos: pos}}}
 	}
@@ -44,11 +49,11 @@ func markTerm(t *testing.T, pos int32, qualified bool) *plan.Expr {
 		require.NoError(t, err)
 		return &plan.Expr{Typ: plan.Type{Id: int32(types.T_bool)}, Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: name, Obj: fn.GetEncodedOverloadID()}, Args: args}}}
 	}
-	eq := call("=", col(pos%2), col(1-pos%2))
+	term := call(op, col(pos%2), col(1-pos%2))
 	if qualified {
-		return call("istrue", eq)
+		return call("istrue", term)
 	}
-	return eq
+	return term
 }
 
 func markProbeFixture(t *testing.T, values []int32, qualified bool) (*LoopJoin, *process.Process, *mpool.AllocationAccount) {
@@ -239,4 +244,144 @@ func TestMarkProbeKeyProof(t *testing.T) {
 		})
 	}
 	require.Nil(t, markColumns(colexec.RewriteFilterExprList([]*plan.Expr{original, original, original})))
+}
+
+func TestRangeMarkProbe(t *testing.T) {
+	// Build values are [7, 7, NULL], [-1, 9]. A later batch can both
+	// resolve an earlier UNKNOWN to TRUE and extend the running bound.
+	for _, tc := range []struct {
+		op        string
+		qualified bool
+		want      []bool
+	}{
+		{"<", false, []bool{true, true, false, false, true, true, true, false}},
+		{"<=", true, []bool{true, true, true, false, true, true, true, false}},
+		{">", false, []bool{true, true, true, true, true, false, false, false}},
+		{">=", true, []bool{true, true, true, true, true, true, false, false}},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			values := []int32{6, 8, 9, 10, 0, -1, -2, 0}
+			join, proc, _ := markProbeFixture(t, values, tc.qualified)
+			join.NonEqCond = markComparisonTerm(t, tc.op, 0, tc.qualified)
+			probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+			probe.Vecs[0].GetNulls().Add(7)
+			join.ctr.mp.GetBatches()[0].Vecs[0].GetNulls().Add(2)
+			// Leave space in the result batch, but not enough for the next row.
+			join.ctr.resultBatchByteLimit = 3*5 + 1
+			require.NoError(t, join.Prepare(proc))
+			counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
+			join.ctr.expr = counter
+			seen := 0
+			for {
+				res, err := vm.Exec(join, proc)
+				require.NoError(t, err)
+				if res.Batch == nil {
+					break
+				}
+				require.LessOrEqual(t, res.Batch.RowCount(), 3)
+				marker := res.Batch.Vecs[1]
+				for i, v := range vector.MustFixedColNoTypeCheck[bool](marker) {
+					require.Less(t, seen, len(tc.want))
+					unknown := !tc.qualified && !tc.want[seen]
+					require.Equal(t, unknown, marker.IsNull(uint64(i)))
+					if !unknown {
+						require.Equal(t, tc.want[seen], v)
+					}
+					seen++
+				}
+			}
+			require.Equal(t, len(values), seen)
+			require.Zero(t, counter.evals)
+		})
+	}
+}
+
+func TestRangeMarkScanBoundary(t *testing.T) {
+	// Successive probes need the last value before the boundary, the
+	// first value after it, then the NULL at the end of the vector.
+	const n = colexec.DefaultBatchSize
+	values := make([]int32, n+2)
+	values[n-1], values[n], values[n+1] = 8, 9, 10
+	join, proc, _ := newLoopJoinCancellationFixture(t, plan.Node_MARK, [][]int32{{}, values})
+	build := join.ctr.mp.GetBatches()
+	build[1].Vecs[0].GetNulls().Add(n + 1)
+	probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+	probe.Vecs[0].Free(proc.Mp())
+	probe.Vecs[0] = testutil.MakeInt32Vector([]int32{7, 8, 9, 8}, nil, proc.Mp())
+	probe.SetRowCount(4)
+	fn, err := newRangeProbe(proc, markComparisonTerm(t, "<", 0, false), probe, build)
+	require.NoError(t, err)
+	require.NotNil(t, fn)
+	for row, want := range []bool{true, true, false, true} {
+		match, unknown, err := fn(row)
+		require.NoError(t, err)
+		require.Equal(t, want, match)
+		require.Equal(t, !want, unknown)
+	}
+}
+
+func TestRangeMarkEligibilityAndCancel(t *testing.T) {
+	join, proc, _ := markProbeFixture(t, []int32{8, 6}, false)
+	probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+	build := join.ctr.mp.GetBatches()
+	term := markComparisonTerm(t, ">", 0, false)
+	args := term.GetF().Args
+	args[0], args[1] = args[1], args[0]
+	// build > probe. The first build batch alone cannot match 8.
+	probeFn, err := newRangeProbe(proc, term, probe, build)
+	require.NoError(t, err)
+	require.NotNil(t, probeFn)
+	matched, unknown, err := probeFn(0)
+	require.NoError(t, err)
+	require.True(t, matched)
+	require.False(t, unknown)
+	for _, expr := range []*plan.Expr{join.NonEqCond, colexec.RewriteFilterExprList([]*plan.Expr{term, join.NonEqCond})} {
+		fn, err := newRangeProbe(proc, expr, probe, build)
+		require.NoError(t, err)
+		require.Nil(t, fn)
+	}
+	// Check cancellation inside the scan, after binding the inputs.
+	probeFn, err = newRangeProbe(proc, term, probe, build)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(proc.Ctx)
+	proc.Ctx = ctx
+	cancel()
+	_, _, err = probeFn(0)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestRangeMarkConstantBuild(t *testing.T) {
+	join, proc, _ := markProbeFixture(t, []int32{-2, 3, 4, 0}, false)
+	probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
+	probe.Vecs[0].GetNulls().Add(3)
+	build := join.ctr.mp.GetBatches()
+	for _, b := range build {
+		v, err := vector.NewConstFixed(types.T_int32.ToType(), int32(3), b.RowCount(), proc.Mp())
+		require.NoError(t, err)
+		b.Vecs[0].Free(proc.Mp())
+		b.Vecs[0] = v
+	}
+	term := markComparisonTerm(t, "<=", 0, false)
+	fn, err := newRangeProbe(proc, term, probe, build)
+	require.NoError(t, err)
+	require.NotNil(t, fn)
+	for row, want := range []bool{true, true, false, false} {
+		match, unknown, err := fn(row)
+		require.NoError(t, err)
+		require.Equal(t, want, match)
+		require.Equal(t, row == 3, unknown)
+	}
+	// A later NULL changes a miss into UNKNOWN, but cannot undo a match.
+	last := build[1]
+	last.Vecs[0].Free(proc.Mp())
+	last.Vecs[0] = vector.NewConstNull(types.T_int32.ToType(), last.RowCount(), proc.Mp())
+	fn, err = newRangeProbe(proc, term, probe, build)
+	require.NoError(t, err)
+	require.NotNil(t, fn)
+	for _, row := range []int{2, 0} {
+		match, unknown, err := fn(row)
+		require.NoError(t, err)
+		require.Equal(t, row == 0, match)
+		require.Equal(t, row == 2, unknown)
+	}
 }
