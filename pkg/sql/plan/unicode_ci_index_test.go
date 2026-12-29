@@ -207,6 +207,27 @@ func TestUnicodeCIIndexCopyReplay(t *testing.T) {
 	}
 }
 
+func TestUnicodeCICopyClassifiesNewAndSurvivingKeys(t *testing.T) {
+	const ddl = "create table ci_copy (id int primary key, k varchar(8) collate utf8mb4_unicode_ci, unique key uk(k))"
+	mock := NewMockOptimizer(true)
+	src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91500)
+	src.TableDef.Createsql = ddl
+	src.TableDef.Indexes[0].IndexAlgoParams = ""
+	src.IndexTables[0].Cols[0].Typ = src.TableDef.Cols[1].Typ
+
+	built, err := runOneStmt(mock, t, "alter table ci_copy rename key uk to old_key, "+
+		"add column v varchar(8) collate utf8mb4_unicode_ci unique, "+
+		"add column g bool as (v='ss') stored, algorithm=copy")
+	require.NoError(t, err)
+	alter := built.GetDdl().GetAlterTable()
+	dst := alter.CopyTableDef
+	require.Len(t, dst.Indexes, 2)
+	require.Equal(t, map[string]bool{"old_key": true}, AlterCopyRawUniqueIndexes(t.Context(), alter.TableDef, dst))
+	require.True(t, hasRawTextKey(dst, "k", true))
+	require.True(t, hasUnicodeCIIndex(dst, "v"))
+	require.Equal(t, types.T_varchar, types.T(FindColumn(dst.Cols, "v").Typ.Id))
+}
+
 func TestUnicodeCICopyPreservesLegacyComparison(t *testing.T) {
 	const ddl = "create table ci_legacy (id int primary key, k varchar(40) collate utf8mb4_unicode_ci)"
 	mock := NewMockOptimizer(true)

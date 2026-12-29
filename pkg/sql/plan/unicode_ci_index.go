@@ -52,38 +52,37 @@ func fullTextKeyParams(raw string) bool {
 	return order == "D" || order == "A"
 }
 
-// Decide the marker and physical key type together, after prefix and order
-// options have been recorded. All three ways to create a UNIQUE use this path.
-func (enc uniqueIndexEncoding) markTextWeightIndex(idx *IndexDef, key *ColDef) error {
+// Mark a new full-column UNIQUE after resolving prefix and order options.
+// Only the hidden key, never the source VARCHAR, needs a binary storage type.
+func (enc uniqueIndexEncoding) markTextWeightIndex(idx *IndexDef, typ Type) (bool, error) {
 	if !idx.Unique || len(idx.Parts) != 1 || !fullTextKeyParams(idx.IndexAlgoParams) ||
-		types.T(key.Typ.Id) != types.T_varchar ||
+		types.T(typ.Id) != types.T_varchar ||
 		enc.rawUnique[sqlcompat.ToLower(idx.IndexName)] {
-		return nil
+		return false, nil
 	}
 	var version string
 	switch {
 	case enc.columnCollations[idx.Parts[0]] == "utf8mb4_unicode_ci":
 		version = unicodeCIIndexVersion
-	case key.Typ.EnumEncoding == types.EnumCollationGeneralCI:
+	case typ.EnumEncoding == types.EnumCollationGeneralCI:
 		version = generalCIIndexVersion
-	case key.Typ.Scale == types.UTF8MB4BinColumnScale:
+	case typ.Scale == types.UTF8MB4BinColumnScale:
 		version = binPadIndexVersion
 	default:
-		return nil
+		return false, nil
 	}
 	values := map[string]string{"key_encoding": version}
 	if idx.IndexAlgoParams != "" {
 		if err := json.Unmarshal([]byte(idx.IndexAlgoParams), &values); err != nil {
-			return err
+			return false, err
 		}
 	}
 	params, err := catalog.IndexParamsMapToJsonString(values)
 	if err != nil {
-		return err
+		return false, err
 	}
 	idx.IndexAlgoParams = params
-	key.Typ = Type{Id: int32(types.T_varbinary), Width: types.MaxVarcharLen}
-	return nil
+	return true, nil
 }
 
 // AlterCopyRawUniqueIndexes preserves the physical representation of surviving

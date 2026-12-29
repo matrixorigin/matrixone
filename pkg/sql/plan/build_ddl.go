@@ -1667,15 +1667,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	var allColDefs []*ColDef
 	var isGeneratedCol []bool
 	for _, item := range stmt.Defs {
-		// Expressions can precede both the key declaration and its columns.
-		if pk, ok := item.(*tree.PrimaryKeyIndex); ok {
-			if len(primaryKeys) > 0 {
-				return moerr.NewInvalidInput(ctx.GetContext(), "more than one primary key defined")
-			}
-			for _, key := range pk.KeyParts {
-				primaryKeys = append(primaryKeys, key.ColName.ColName())
-			}
-		}
 		if def, ok := item.(*tree.ColumnTableDef); ok {
 			cType, err := getCreateColumnType(ctx.GetContext(), stmt, def, fallback)
 			if alias, ok := mysqlBooleanColumn(ctx, def); ok {
@@ -1705,11 +1696,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				switch attr.(type) {
 				case *tree.AttributeGeneratedAlways:
 					isGen = true
-				case *tree.AttributePrimaryKey, *tree.AttributeKey:
-					if len(primaryKeys) > 0 {
-						return moerr.NewInvalidInput(ctx.GetContext(), "more than one primary key defined")
-					}
-					primaryKeys = append(primaryKeys, def.Name.ColName())
 				case *tree.AttributeAutoIncrement:
 					cType.AutoIncr = true
 				}
@@ -1744,6 +1730,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					return moerr.NewInvalidInputf(ctx.GetContext(), "bit width (%d) is too long (max = %d) ", colType.GetWidth(), types.MaxBitLen)
 				}
 			}
+			var pks []string
 			var comment string
 			var auto_incr bool
 			var generatedCol *plan.GeneratedCol
@@ -1793,6 +1780,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					if isGeometryPlanType(&colType) {
 						return moerr.NewNotSupported(ctx.GetContext(), fmt.Sprintf("GEOMETRY column '%s' cannot be in primary key", colNameOrigin))
 					}
+					pks = append(pks, colName)
 				case *tree.AttributeComment:
 					comment = attribute.CMT.String()
 					if getNumOfCharacters(comment) > maxLengthOfColumnComment {
@@ -1816,6 +1804,12 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						Name:     colName,
 					})
 				}
+			}
+			if len(pks) > 0 {
+				if len(primaryKeys) > 0 {
+					return moerr.NewInvalidInput(ctx.GetContext(), "more than one primary key defined")
+				}
+				primaryKeys = pks
 			}
 
 			var defaultValue *plan.Default
@@ -1958,6 +1952,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			genColIdx++
 		case *tree.PrimaryKeyIndex:
+			if len(primaryKeys) > 0 {
+				return moerr.NewInvalidInput(ctx.GetContext(), "more than one primary key defined")
+			}
 			pksMap := map[string]bool{}
 			for _, key := range def.KeyParts {
 				name := key.ColName.ColName() // name of primary key column
@@ -1971,6 +1968,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					}
 				}
 
+				primaryKeys = append(primaryKeys, name)
 				pksMap[name] = true
 			}
 		case *tree.Index:
@@ -3256,8 +3254,12 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 				return err
 			}
 		}
-		if err := encoding.markTextWeightIndex(indexDef, tableDef.Cols[0]); err != nil {
+		weighted, err := encoding.markTextWeightIndex(indexDef, tableDef.Cols[0].Typ)
+		if err != nil {
 			return err
+		}
+		if weighted {
+			tableDef.Cols[0].Typ = Type{Id: int32(types.T_varbinary), Width: types.MaxVarcharLen}
 		}
 		createTable.IndexTables = append(createTable.IndexTables, tableDef)
 		createTable.TableDef.Indexes = append(createTable.TableDef.Indexes, indexDef)

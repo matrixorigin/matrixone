@@ -584,11 +584,6 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		alterTablePlan.Actions = append(alterTablePlan.Actions, alterAutoIncrementAction(autoIncrement.Value))
 	}
 
-	alterTableCtx.columnCollations = columnCollations
-	if err := remapAlterCopySchemaExpressions(cctx, tableDef, copyTableDef, alterTableCtx); err != nil {
-		return nil, err
-	}
-
 	// COPY must seed the replacement before INSERT ... SELECT backfills any
 	// newly added AUTO_INCREMENT column. The typed action still reconciles the
 	// durable predecessor after the copy, while this option controls generation
@@ -642,6 +637,27 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		}
 		copyTableDef.Indexes = append(copyTableDef.Indexes, addIndex.IndexInfo.TableDef.Indexes...)
 		alterTablePlan.Actions = append(alterTablePlan.Actions, &plan.AlterTable_Action{Action: &plan.AlterTable_Action_AddIndex{AddIndex: addIndex}})
+	}
+	// Inline UNIQUE declarations have no hidden table definition yet. Match
+	// CREATE replay's encoding before binding fresh expressions, without
+	// upgrading surviving raw keys or rebinding stored expressions.
+	encoding := uniqueIndexEncoding{
+		columnCollations: columnCollations,
+		rawUnique:        AlterCopyRawUniqueIndexes(ctx, tableDef, copyTableDef),
+	}
+	for _, idx := range copyTableDef.Indexes {
+		if !idx.Unique || len(idx.Parts) != 1 {
+			continue
+		}
+		if col := FindColumn(copyTableDef.Cols, idx.Parts[0]); col != nil {
+			if _, err := encoding.markTextWeightIndex(idx, col.Typ); err != nil {
+				return nil, err
+			}
+		}
+	}
+	alterTableCtx.columnCollations = columnCollations
+	if err := remapAlterCopySchemaExpressions(cctx, tableDef, copyTableDef, alterTableCtx); err != nil {
+		return nil, err
 	}
 	if err = addAlterCopyForeignKeys(cctx, alterTablePlan, alterTableCtx, pendingForeignKeys); err != nil {
 		return nil, err

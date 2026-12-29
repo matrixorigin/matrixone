@@ -151,6 +151,39 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		defer conn.ExecContext(ctx, "drop database pad_space_bin")
 		exec("use pad_space_bin")
 		for _, tc := range []struct {
+			table, column, index, literal string
+			want                          int
+		}{
+			{"copy_inline", "default 'A ' unique", "", "A", 1},
+			{"copy_general", "collate utf8mb4_general_ci default 'a ' unique", "", "A", 1},
+			{"copy_unicode", "collate utf8mb4_unicode_ci default 'ß' unique", "", "ss", 1},
+			{"copy_full", "default 'A '", ", add unique key uk(k)", "A", 1},
+			{"copy_prefix", "default 'A '", ", add unique key uk(k(3))", "A", 0},
+			{"copy_composite", "default 'A '", ", add unique key uk(id,k)", "A", 0},
+		} {
+			t.Run(tc.table, func(t *testing.T) {
+				_, err := conn.ExecContext(ctx, "create table "+tc.table+"(id int primary key)")
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, "insert into "+tc.table+" values(1)")
+				require.NoError(t, err)
+				expr := "k='" + tc.literal + "'"
+				_, err = conn.ExecContext(ctx, "alter table "+tc.table+" add column k varchar(8) "+tc.column+
+					", add column g bool as ("+expr+") stored"+tc.index+", algorithm=copy")
+				require.NoError(t, err)
+				var direct, generated int
+				require.NoError(t, conn.QueryRowContext(ctx, "select "+expr+",g from "+tc.table).Scan(&direct, &generated))
+				require.Equal(t, []int{tc.want, tc.want}, []int{direct, generated})
+				_, err = conn.ExecContext(ctx, "insert into "+tc.table+"(id,k) values(2,'"+tc.literal+"')")
+				if tc.want == 1 {
+					require.ErrorContains(t, err, "1062")
+				} else {
+					require.NoError(t, err)
+					require.NoError(t, conn.QueryRowContext(ctx, "select "+expr+",g from "+tc.table+" where id=2").Scan(&direct, &generated))
+					require.Equal(t, []int{1, 1}, []int{direct, generated})
+				}
+			})
+		}
+		for _, tc := range []struct {
 			table, collation, key string
 			want                  int
 		}{
