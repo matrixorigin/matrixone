@@ -422,6 +422,28 @@ func TestQueryPublicationEmptyEnumLabelDisplay(t *testing.T) {
 		GetColExpr(Type{Id: int32(types.T_char)}, 1, 0), Type{Id: int32(types.T_varchar), Width: 1}))
 }
 
+func TestQueryPublicationPhysicalCollation(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+	table := ctx.tables["terms"]
+	col := &ColDef{Name: "bin_text", Seqnum: 2, Typ: Type{
+		Id: int32(types.T_varchar), Width: 10, Scale: types.UTF8MB4BinColumnScale,
+	}}
+	table.Name2ColIndex[col.Name] = int32(len(table.Cols))
+	table.Cols = append(table.Cols, col)
+	stmt, err := mysql.ParseOne(t.Context(), "select bin_text from sales.terms", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	frozen, err := BuildQueryPublicationDefinition(ctx, stmt.(*tree.Select), ctx.meta, 1, "", 4)
+	require.NoError(t, err)
+	require.Len(t, frozen.Sources, 1)
+	require.Len(t, frozen.Sources[0].Columns, 1)
+	source := frozen.Sources[0].Columns[0]
+	require.True(t, source.MatchesSourceColumn(col))
+	changed := *col
+	changed.Typ.Scale = 0
+	require.False(t, source.MatchesSourceColumn(&changed))
+}
+
 func TestQueryPublicationEmptyEnumLabelKeepsResultMetadata(t *testing.T) {
 	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
 	members, encoding, err := types.EncodeEnumMembers([]string{""})

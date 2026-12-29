@@ -1065,6 +1065,44 @@ func TestPreparedNumericContextHandlesMergedJoinStarColumns(t *testing.T) {
 			want: types.T_decimal64,
 		},
 		{
+			name: "implicit natural key precedes arithmetic",
+			sql: "insert into constraint_test.emp (empno, sal) select * " +
+				"from (select 1) l natural right join (select ? + ? as rv, 1) r",
+			want: types.T_decimal64,
+		},
+		{
+			name: "natural common columns use left projection positions",
+			sql: "insert into constraint_test.emp (empno, sal) select * " +
+				"from (select 1 as a, ? + ? as v) x natural join (select 1 as v, 1 as a) y",
+			want: types.T_decimal64,
+		},
+		{
+			name: "nested natural right keeps right noncommon column first",
+			sql: "insert into constraint_test.emp (empno, sal, mgr) select * from " +
+				"((select 1 as k, 3 as lv) l natural right join (select 1 as k, ? + ? as rv) r) " +
+				"natural left join (select 1 as k, 2 as rv, 3 as lv) z",
+			want: types.T_decimal64,
+		},
+		{
+			name: "nested right using ranks common columns by right operand",
+			sql: "insert into constraint_test.emp (sal, empno) select * from " +
+				"((select 3 as a, 1 as b) l right join (select ? + ? as b, 3 as a) r using (a,b)) " +
+				"natural left join (select 1 as b, 3 as a) z",
+			want: types.T_decimal64,
+		},
+		{
+			name: "natural right without common columns",
+			sql: "insert into constraint_test.emp (sal, empno) select * from " +
+				"(select 1 as a) l natural right join (select ? + ? as b) r",
+			want: types.T_decimal64,
+		},
+		{
+			name: "right on keeps left columns first",
+			sql: "insert into constraint_test.emp (empno, sal) select * from " +
+				"(select 1 as a) l right join (select ? + ? as b) r on true",
+			want: types.T_decimal64,
+		},
+		{
 			name: "using join qualified star",
 			sql: "insert into constraint_test.emp (empno, sal) select y.* " +
 				"from (select 1 as a) x join (select 1 as a, ? + ? as v) y using (a)",

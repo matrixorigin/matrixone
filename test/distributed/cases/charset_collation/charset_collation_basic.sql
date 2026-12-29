@@ -652,9 +652,15 @@ SELECT HEX(added) AS payload_hex FROM t_inplace_charset;
 -- @case
 -- @desc: COPY must preserve raw unique key identity in UPDATE and DELETE
 -- @label:bvt
+CREATE TABLE t_ci_weighted (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL, UNIQUE KEY uk(k));
+INSERT INTO t_ci_weighted VALUES (1, 'AbC'), (2, 'abc');
+INSERT INTO t_ci_weighted VALUES (1, 'AbC');
+ALTER TABLE t_ci_weighted ADD COLUMN extra INT;
+SELECT id FROM t_ci_weighted WHERE k = 'abc ' ORDER BY id;
+-- Undeclared text retains the legacy bytewise unique-key control.
 CREATE TABLE t_ci_raw (
     id INT PRIMARY KEY,
-    k VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL,
+    k VARCHAR(32) NOT NULL,
     v INT,
     UNIQUE KEY uk(k)
 );

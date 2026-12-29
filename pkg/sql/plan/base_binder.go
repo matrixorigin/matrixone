@@ -1046,7 +1046,7 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		}
 		args[i] = arg
 	}
-	if hasRangeCollation(args) {
+	if useCollatedRange(args, b.ctx) {
 		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
 		if err != nil {
 			return nil, err
@@ -1985,12 +1985,7 @@ func (b *baseBinder) numericScalarStatementOutputs(
 					continue
 				}
 			}
-			col := ""
-			if selectExpr.As != nil && !selectExpr.As.Empty() {
-				col = sqlcompat.ToLower(selectExpr.As.Origin())
-			} else if name, ok := selectExpr.Expr.(*tree.UnresolvedName); ok {
-				col = sqlcompat.ToLower(name.ColName())
-			}
+			_, heading := scalarSelectExpr(selectExpr)
 			scan, err := b.numericAstTypesInternal(
 				selectExpr.Expr,
 				depth,
@@ -2001,7 +1996,7 @@ func (b *baseBinder) numericScalarStatementOutputs(
 			if err != nil {
 				return nil, nil, false, err
 			}
-			cols = append(cols, col)
+			cols = append(cols, sqlcompat.ToLower(heading))
 			scans = append(scans, scan)
 		}
 		return cols, scans, true, nil
@@ -4069,7 +4064,7 @@ func (b *baseBinder) bindFuncWithArgs(
 		// the unsigned magnitude until validation so a large literal cannot wrap.
 		if len(astArgs) == 5 || len(astArgs) == 6 {
 			if n, negative, ok := integerLiteralMagnitude(astArgs[4]); ok && (n.B0_63 > 1 || (negative && n.B0_63 != 0)) {
-				return nil, moerr.NewWrongArguments(b.GetContext(), name)
+				return nil, moerr.NewRegexpReturnOptionError(b.GetContext())
 			}
 		}
 	case "nullif":
@@ -4286,7 +4281,7 @@ func (b *baseBinder) bindFuncWithArgs(
 	// Reuse the integer conversion for signed, decimal and quoted constants.
 	if name == "regexp_instr" && (len(args) == 5 || len(args) == 6) {
 		if option, null, ok := resolveDecimalRoundingDigits(b.GetContext(), args[4], b.builder); ok && !null && option != 0 && option != 1 {
-			return nil, moerr.NewWrongArguments(b.GetContext(), name)
+			return nil, moerr.NewRegexpReturnOptionError(b.GetContext())
 		}
 	}
 	b.bindEnumVariableTypes(args)

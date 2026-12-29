@@ -66,13 +66,7 @@ func (a *nonEvictingDecodeAllocator) AllocateCacheDataWithHint(ctx context.Conte
 			if !m.closed.Load() && m.dataCache.Reserve(want, capacity) {
 				m.reservedBytes.Add(want)
 				reservation := &memoryCacheReservation{cache: m, bytes: want}
-				data, err := m.allocator.tryAllocateCacheBytes(size, hints)
-				if err != nil {
-					reservation.release()
-					panic(err)
-				}
-				data.reservation = reservation
-				return data
+				return reservation.allocate(size, hints)
 			}
 			m.releaseBackingBytes(want)
 		}
