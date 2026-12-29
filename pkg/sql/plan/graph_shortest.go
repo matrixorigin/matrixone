@@ -283,10 +283,9 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 	byStart := make(map[string][]int)
 	var constants []int
 	var volatile []int // on no variable, and may give another answer each time
-	// once marks the conditions in volatile. A search takes one of them
-	// without rewriting it to see: it reads no variable, path or match, so
-	// its rewrite succeeds for every search.
-	var once []bool
+	// Remember which candidates can only run once. A multi-table
+	// start cannot take them, so it need not clone them to find out.
+	var kinds []graphConditionReads
 	// classify reads the conditions once, after the predicate of the first
 	// search has passed, which may reject the query before.
 	classified := false
@@ -295,16 +294,17 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 			return
 		}
 		classified = true
-		once = make([]bool, len(conditions))
+		kinds = make([]graphConditionReads, len(conditions))
 		for i, condition := range conditions {
-			switch variable, reads := p.conditionReads(ctx, condition); reads {
-			case graphReadsStart:
+			variable, reads := p.conditionReads(ctx, condition)
+			kinds[i] = reads
+			switch reads {
+			case graphReadsStart, graphReadsStartOnce:
 				byStart[variable] = append(byStart[variable], i)
 			case graphReadsNothing:
 				constants = append(constants, i)
 			case graphReadsNothingOnce:
 				volatile = append(volatile, i)
-				once[i] = true
 			}
 		}
 	}
@@ -353,11 +353,11 @@ func (p *graphPatternPlanner) placeStartFilters(ctx context.Context) error {
 		}
 		took := false
 		for _, i := range candidates {
-			if moved[i] {
+			if moved[i] || !single && kinds[i] == graphReadsStartOnce {
 				continue
 			}
 			taken, readOnce := true, true
-			if !once[i] {
+			if kinds[i] != graphReadsNothingOnce {
 				// An error means that the condition reads something else.
 				var err error
 				if taken, readOnce, err = place(conditions[i]); err != nil {
@@ -406,11 +406,12 @@ func graphAndAll(conditions []tree.Expr) tree.Expr {
 
 // graphConditionReads tells which searches can take a condition of the graph
 // predicate.
-type graphConditionReads int
+type graphConditionReads uint8
 
 const (
 	graphReadsOther       graphConditionReads = iota // no search
 	graphReadsStart                                  // those that start at the one variable it reads
+	graphReadsStartOnce                              // a single-table start at the variable it reads
 	graphReadsNothing                                // every search
 	graphReadsNothingOnce                            // the first that can take it
 )
@@ -426,6 +427,9 @@ func (p *graphPatternPlanner) conditionReads(ctx context.Context, e tree.Expr) (
 		return "", graphReadsOther
 	}
 	if values.variable != "" {
+		if r.sawSubquery || r.sawVolatile {
+			return values.variable, graphReadsStartOnce
+		}
 		return values.variable, graphReadsStart
 	}
 	if r.sawSubquery || r.sawVolatile {
