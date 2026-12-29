@@ -1959,436 +1959,68 @@ func testSerialExtractNamedType[T types.Enum | types.MoYear](
 
 func Test_BuiltIn_Math(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	{
-		tc := tcTemp{
-			info: "test ln",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						1, math.Exp(0), math.Exp(1), math.Exp(10), math.Exp(100), math.Exp(99), math.Exp(-1),
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0, 0, 1, 10, 100, 99, -1}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+	defer proc.Free()
+	typ := types.T_float64.ToType()
+	input := func(values ...float64) FunctionTestInput {
+		return NewFunctionTestInput(typ, values, nil)
+	}
+	want := func(values ...float64) FunctionTestResult {
+		return NewFunctionTestResult(typ, false, values, nil)
+	}
+	wantNull := NewFunctionTestResult(typ, false, []float64{0}, []bool{true})
+	check := func(name string, fn fEvalFn, expected FunctionTestResult, args ...FunctionTestInput) {
+		t.Run(name, func(t *testing.T) {
+			fc := NewFunctionTestCase(proc, args, expected, fn)
+			ok, info := fc.RunAndFree()
+			require.True(t, ok, "%s", info)
+		})
 	}
 
-	{
-		tc := tcTemp{
-			info: "test ln with err",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						-1,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	check("ln", builtInLn,
+		want(0, 0, 1, 10, 100, 99, -1),
+		input(1, math.Exp(0), math.Exp(1), math.Exp(10), math.Exp(100), math.Exp(99), math.Exp(-1)))
+	check("ln returns NULL", builtInLn, wantNull, input(-1))
+	check("exp", builtInExp,
+		want(math.Exp(-1), math.Exp(0), math.Exp(1), math.Exp(2), math.Exp(10), math.Exp(100)),
+		input(-1, 0, 1, 2, 10, 100))
+	check("sin", builtInSin, want(-1, 0, 1), input(-math.Pi/2, 0, math.Pi/2))
+	check("cos", builtInCos, want(-1, 1, -1), input(-math.Pi, 0, math.Pi))
+	check("tan", builtInTan, want(0), input(0))
+	check("sinh", builtInSinh, want(0), input(0))
+	check("acos", builtInACos, want(0), input(1))
+	check("acos returns NULL", builtInACos, wantNull, input(1.0001))
+	check("asin", builtInASin,
+		want(0, 0.5235987755982989, 1.5707963267948966, -0.5235987755982989, -1.5707963267948966),
+		input(0, 0.5, 1, -0.5, -1))
+	check("asin returns NULL", builtInASin, wantNull, input(1.1))
+	check("atan", builtInATan, want(0), input(0))
+	check("atan2", builtInATan2,
+		want(0.7853981633974483, 1.5707963267948966, 0, -2.356194490192345, 2.356194490192345, -0.7853981633974483),
+		input(1, 1, 0, -1, 1, -1),
+		input(1, 0, 1, -1, -1, 1))
+	check("degrees", builtInDegrees,
+		want(0, 180, 90, 45, 360, -180),
+		input(0, math.Pi, math.Pi/2, math.Pi/4, 2*math.Pi, -math.Pi))
+	check("radians", builtInRadians,
+		want(0, math.Pi, math.Pi/2, math.Pi/4, 2*math.Pi, -math.Pi, math.Pi/6, math.Pi/3),
+		input(0, 180, 90, 45, 360, -180, 30, 60))
+	check("log", builtInLog, want(0.6826061944859853), input(5), input(3))
+	check("log returns NULL", builtInLog, wantNull, input(1), input(1))
+	check("log2", builtInLog2, want(3), input(8))
+	check("log2 returns NULL", builtInLog2, wantNull, input(-10))
+	check("log10", builtInLog10, want(2), input(100))
+	check("log10 returns NULL", builtInLog10, wantNull, input(-10))
 
-	{
-		tc := tcTemp{
-			info: "test exp",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						-1, 0, 1, 2, 10, 100,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{math.Exp(-1), math.Exp(0), math.Exp(1), math.Exp(2), math.Exp(10), math.Exp(100)}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInExp)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test sin",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						-math.Pi / 2, 0, math.Pi / 2,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{-1, 0, 1}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSin)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test cos",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						-math.Pi, 0, math.Pi,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{-1, 1, -1}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInCos)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test tan",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						0,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInTan)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test sinh",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						0,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInSinh)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test acos",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						1,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInACos)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test acos with err",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						1.0001,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInACos)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test asin",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						0,
-						0.5,
-						1,
-						-0.5,
-						-1,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0, 0.5235987755982989, 1.5707963267948966, -0.5235987755982989, -1.5707963267948966}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInASin)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test asin with err",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						1.1,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInASin)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test cot(0) returns out-of-range error",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						0,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), true,
-				[]float64{0}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInCot)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-
-		require.NoError(t, tcc.result.PreExtendAndReset(tcc.fnLength))
-		_, err := tcc.DebugRun()
+	t.Run("cot zero", func(t *testing.T) {
+		fc := NewFunctionTestCase(proc, []FunctionTestInput{input(0)},
+			NewFunctionTestResult(typ, true, []float64{0}, nil), builtInCot)
+		defer fc.Free()
+		ok, info := fc.Run()
+		require.True(t, ok, "%s", info)
+		require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+		_, err := fc.DebugRun()
 		require.ErrorContains(t, err, "DOUBLE value is out of range in 'cot(0)'")
-	}
-
-	{
-		tc := tcTemp{
-			info: "test atan",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						0,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInATan)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test atan2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						1, 1, 0, -1, 1, -1,
-					},
-					nil),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						1, 0, 1, -1, -1, 1,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0.7853981633974483, 1.5707963267948966, 0, -2.356194490192345, 2.356194490192345, -0.7853981633974483}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInATan2)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test degrees",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						0,
-						math.Pi,
-						math.Pi / 2,
-						math.Pi / 4,
-						2 * math.Pi,
-						-math.Pi,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0, 180, 90, 45, 360, -180}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInDegrees)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test radians",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						0,
-						180,
-						90,
-						45,
-						360,
-						-180,
-						30,
-						60,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0, math.Pi, math.Pi / 2, math.Pi / 4, 2 * math.Pi, -math.Pi, math.Pi / 6, math.Pi / 3}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInRadians)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test log",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						5,
-					},
-					nil),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						3,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0.6826061944859853}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLog)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test log with err",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						1,
-					},
-					nil),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						1,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLog)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test log2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						8,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{3}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLog2)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test log2 with err",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						-10,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLog2)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test log10",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						100,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{2}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLog10)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	{
-		tc := tcTemp{
-			info: "test log10 with err",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{
-						-10,
-					},
-					nil),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{0}, []bool{true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInLog10)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	})
 }
 
 // TestBuiltInCurrentTimestamp_ScaleValidation tests scale validation for builtInCurrentTimestamp

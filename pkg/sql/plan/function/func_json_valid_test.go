@@ -48,51 +48,30 @@ func initJsonValidTestCase() []tcTemp {
 }
 
 func TestJsonLength(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// Test 1 arg: array, object, scalar
-	t.Run("root level", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_length with varchar input",
+	runFunctionCases(t, JsonLength, []tcTemp{
+		{
+			info: "root level",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`[1,2,3]`, `{"a":1,"b":2}`, `"hello"`, `{}`, `[]`},
-					[]bool{false, false, false, false, false}),
+					[]string{`[1,2,3]`, `{"a":1,"b":2}`, `"hello"`, `{}`, `[]`}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{3, 2, 1, 0, 0},
-				[]bool{false, false, false, false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonLength)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	// Test 2 args: with path (missing path returns NULL)
-	t.Run("with path", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_length with path",
+				[]int64{3, 2, 1, 0, 0}, nil),
+		},
+		{
+			info: "with path",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":[1,2,3]}`, `{"a":[1,2,3]}`, `{"a":1}`, `[1,2,3]`},
-					[]bool{false, false, false, false}),
+					[]string{`{"a":[1,2,3]}`, `{"a":[1,2,3]}`, `{"a":1}`, `[1,2,3]`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.a`, `$.b`, `$.b`, `$[0]`},
-					[]bool{false, false, false, false}),
+					[]string{`$.a`, `$.b`, `$.b`, `$[0]`}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
 				[]int64{3, 0, 0, 1},
 				[]bool{false, true, true, false}), // missing path → NULL
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonLength)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	// Test null input
-	t.Run("null input", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_length with null",
+		},
+		{
+			info: "null input",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
 					[]string{`[1]`, `[1]`, ``},
@@ -101,10 +80,7 @@ func TestJsonLength(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
 				[]int64{1, 1, 0},
 				[]bool{false, false, true}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonLength)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		},
 	})
 }
 
@@ -176,62 +152,36 @@ func TestJsonKeys(t *testing.T) {
 }
 
 func TestJsonPretty(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	t.Run("scalar", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_pretty scalar",
+	runFunctionCases(t, JsonPretty, []tcTemp{
+		{
+			info: "scalar",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"123", `"hello"`, "true", "null"},
-					[]bool{false, false, false, false}),
+					[]string{"123", `"hello"`, "true", "null"}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"123", `"hello"`, "true", "null"},
-				[]bool{false, false, false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonPretty)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("empty_array", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_pretty empty array",
+				[]string{"123", `"hello"`, "true", "null"}, nil),
+		},
+		{
+			info: "empty_array",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"[]"},
-					[]bool{false}),
+					[]string{"[]"}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"[]"},
-				[]bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonPretty)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("empty_object", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_pretty empty object",
+				[]string{"[]"}, nil),
+		},
+		{
+			info: "empty_object",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"{}"},
-					[]bool{false}),
+					[]string{"{}"}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"{}"},
-				[]bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonPretty)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("null_input", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_pretty null",
+				[]string{"{}"}, nil),
+		},
+		{
+			info: "null_input",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
 					[]string{`{"a":1}`, ""},
@@ -240,59 +190,37 @@ func TestJsonPretty(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
 				[]string{"{\n  \"a\": 1\n}", ""},
 				[]bool{false, true}), // null → NULL
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonPretty)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		},
 	})
 }
 
 func TestJsonSchemaValid(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	t.Run("valid document", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid valid",
+	runFunctionCases(t, JsonSchemaValid, []tcTemp{
+		{
+			info: "valid document",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`, `{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`},
-					[]bool{false, false}),
+					[]string{`{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`, `{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"lat":60}`, `{"lat":60}`},
-					[]bool{false, false}),
+					[]string{`{"lat":60}`, `{"lat":60}`}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true},
-				[]bool{false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("invalid document", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid invalid",
+				[]bool{true, true}, nil),
+		},
+		{
+			info: "invalid document",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`, `{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`},
-					[]bool{false, false}),
+					[]string{`{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`, `{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{}`, `{"lat":100}`},
-					[]bool{false, false}),
+					[]string{`{}`, `{"lat":100}`}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{false, false}, // missing required lat; lat > max
-				[]bool{false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("null inputs", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid null",
+				nil),
+		},
+		{
+			info: "null inputs",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
 					[]string{`{"type":"object"}`, ``, `{"type":"object"}`},
@@ -304,82 +232,51 @@ func TestJsonSchemaValid(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{true, false, false},
 				[]bool{false, true, true}), // null → null
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("constant schema must be object", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid constant boolean schema",
+		},
+		{
+			info: "constant schema must be object",
 			inputs: []FunctionTestInput{
 				NewFunctionTestConstInput(types.T_varchar.ToType(),
-					[]string{`true`},
-					[]bool{false}),
+					[]string{`true`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`42`},
-					[]bool{false}),
+					[]string{`42`}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, []bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("invalid schema compile error", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid invalid pattern",
+			expect: NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
+		},
+		{
+			info: "invalid schema compile error",
 			inputs: []FunctionTestInput{
 				NewFunctionTestConstInput(types.T_varchar.ToType(),
-					[]string{`{"type":"string","pattern":"["}`},
-					[]bool{false}),
+					[]string{`{"type":"string","pattern":"["}`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`"abc"`},
-					[]bool{false}),
+					[]string{`"abc"`}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, []bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("constant invalid schema with null document", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid invalid const schema null document",
+			expect: NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
+		},
+		{
+			info: "constant invalid schema with null document",
 			inputs: []FunctionTestInput{
 				NewFunctionTestConstInput(types.T_varchar.ToType(),
-					[]string{`{"type":"string","pattern":"["}`},
-					[]bool{false}),
+					[]string{`{"type":"string","pattern":"["}`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
 					[]string{``},
 					[]bool{true}),
 			},
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		},
 	})
-
-	t.Run("constant invalid schema report with null document", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_validation_report invalid const schema null document",
+	runFunctionCases(t, JsonSchemaValidationReport, []tcTemp{
+		{
+			info: "constant invalid schema report with null document",
 			inputs: []FunctionTestInput{
 				NewFunctionTestConstInput(types.T_varchar.ToType(),
-					[]string{`{"type":"string","pattern":"["}`},
-					[]bool{false}),
+					[]string{`{"type":"string","pattern":"["}`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
 					[]string{``},
 					[]bool{true}),
 			},
 			expect: NewFunctionTestResult(types.T_json.ToType(), false, []string{``}, []bool{true}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValidationReport)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		},
 	})
 }
 
@@ -616,124 +513,76 @@ func TestJsonConstructorsTimestampUseSessionTimeZone(t *testing.T) {
 }
 
 func TestJsonValue(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	t.Run("string value", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_value string",
+	runFunctionCases(t, JsonValue, []tcTemp{
+		{
+			info: "string value",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"fname":"Joe","lname":"Palmer"}`},
-					[]bool{false}),
+					[]string{`{"fname":"Joe","lname":"Palmer"}`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.fname`},
-					[]bool{false}),
+					[]string{`$.fname`}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"Joe"},
-				[]bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonValue)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("number value", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_value number",
+				[]string{"Joe"}, nil),
+		},
+		{
+			info: "number value",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"item":"shoes","price":"49.95"}`},
-					[]bool{false}),
+					[]string{`{"item":"shoes","price":"49.95"}`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.price`},
-					[]bool{false}),
+					[]string{`$.price`}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"49.95"},
-				[]bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonValue)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("missing path", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_value missing",
+				[]string{"49.95"}, nil),
+		},
+		{
+			info: "missing path",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1}`},
-					[]bool{false}),
+					[]string{`{"a":1}`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.missing`},
-					[]bool{false}),
+					[]string{`$.missing`}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
 				[]string{""},
 				[]bool{true}), // NULL
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonValue)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("object and array matches return null", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_value non scalar",
+		},
+		{
+			info: "object and array matches return null",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":[1]}`, `{"a":{"b":1}}`, `{"a":true}`},
-					[]bool{false, false, false}),
+					[]string{`{"a":[1]}`, `{"a":{"b":1}}`, `{"a":true}`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.a`, `$.a`, `$.a`},
-					[]bool{false, false, false}),
+					[]string{`$.a`, `$.a`, `$.a`}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
 				[]string{"", "", "true"},
 				[]bool{true, true, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonValue)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("reject non simple path", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_value reject wildcard path",
+		},
+		{
+			info: "reject non simple path",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":[1,2],"b":[3,4]}`},
-					[]bool{false}),
+					[]string{`{"a":[1,2],"b":[3,4]}`}, nil),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.*`},
-					[]bool{false}),
+					[]string{`$.*`}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), true, nil, nil),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonValue)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
-	})
-
-	t.Run("null input", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_value null",
+		},
+		{
+			info: "null input",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
 					[]string{`{"a":1}`, ``},
 					[]bool{false, true}),
 				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.a`, `$.a`},
-					[]bool{false, false}),
+					[]string{`$.a`, `$.a`}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
 				[]string{"1", ""},
 				[]bool{false, true}), // null → NULL
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonValue)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		},
 	})
 }
 
