@@ -673,9 +673,10 @@ func TestBackupData(t *testing.T) {
 
 }
 
-// A committed appendable carrier is not a durable file until its first
-// append is flushed. Checkpointing before that append must leave WAL replay
-// responsible for the later payload, including after a backup checkpoint.
+// A committed appendable carrier is not a durable file until its first append is
+// flushed. A checkpoint before that append drops the empty carrier, because the
+// next checkpoint does not include its creation. WAL replay is then responsible
+// for the later payload in a new carrier, including after a backup checkpoint.
 func TestBackupCheckpointBeforeFirstAppend(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
@@ -710,7 +711,7 @@ func TestBackupCheckpointBeforeFirstAppend(t *testing.T) {
 	txn, rel = engine.GetRelation()
 	metas := testutil.GetAllAppendableMetas(rel, false)
 	require.Len(t, metas, 1)
-	require.Equal(t, carrierID, *metas[0].ID(), "the append must reuse the pre-checkpoint carrier")
+	require.NotEqual(t, carrierID, *metas[0].ID(), "no checkpoint would have the creation of the old carrier")
 	require.NoError(t, txn.Commit(ctx))
 	engine.Restart(ctx)
 	txn, rel = engine.GetRelation()
