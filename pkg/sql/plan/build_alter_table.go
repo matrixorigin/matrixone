@@ -451,7 +451,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 
 	const unsupportedErrorFmt = "unsupported alter option in copy mode: %s"
 	var autoIncrement *tree.TableOptionAutoIncrement
-	var pendingPrimaryKey *tree.PrimaryKeyIndex
+	var pendingPrimaryKey *pendingCopyPrimaryKey
 	var pendingIndexes []tree.TableDef
 	// Pending indexes own their names immediately, but their key parts are
 	// bound only after all column mutations. Keep them outside CopyTableDef
@@ -471,13 +471,9 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 				if pendingPrimaryKey != nil {
 					return nil, moerr.NewErrMultiplePriKey(ctx)
 				}
-				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
-				if moerr.IsMoErrCode(err, moerr.ErrKeyColumnDoesNotExist) {
-					// Like a deferred index, a new primary key may refer to a
-					// column introduced by a later clause. AddPrimaryKey checks
-					// every part before mutating the replacement definition.
-					pendingPrimaryKey = optionAdd
-					err = nil
+				pendingPrimaryKey, err = preparePendingCopyPrimaryKey(cctx, copyTableDef, optionAdd)
+				if err == nil && pendingPrimaryKey == nil {
+					err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
 				}
 			case *tree.Index, *tree.UniqueIndex, *tree.FullTextIndex:
 				names := alterIndexNames(copyTableDef.Indexes, pendingIndexNames)
@@ -505,6 +501,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 					return nil, moerr.NewInvalidInputf(ctx, unsupportedErrorFmt, formatTreeNode(option))
 				}
 			case tree.AlterTableDropPrimaryKey:
+				// An explicit key transition ends the pending key's lifetime.
+				if pendingPrimaryKey != nil {
+					if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+						return nil, err
+					}
+					pendingPrimaryKey = nil
+				}
 				err = DropPrimaryKey(cctx, alterTablePlan, alterTableCtx)
 			default:
 				// various indexes\fks dropping are handled in inplace mode.
@@ -586,22 +589,18 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		if err != nil {
 			return nil, err
 		}
-		// Bind a forward-referenced primary key as soon as all of its parts
-		// exist. Subsequent column renames and primary-key operations must
-		// still act on a materialized key in their normal clause order.
 		if pendingPrimaryKey != nil {
-			err = AddPrimaryKey(cctx, alterTablePlan, pendingPrimaryKey, alterTableCtx)
-			if err == nil {
+			pendingPrimaryKey.observe(spec)
+			if len(pendingPrimaryKey.parts) == 0 {
 				pendingPrimaryKey = nil
-			} else if !moerr.IsMoErrCode(err, moerr.ErrKeyColumnDoesNotExist) {
-				return nil, err
+			} else if copyTableDef.Pkey != nil && copyTableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName {
+				// An inline PRIMARY KEY must not coexist with a pending key.
+				return nil, moerr.NewErrMultiplePriKey(ctx)
 			}
-			err = nil
 		}
 	}
 	if pendingPrimaryKey != nil {
-		// A genuinely missing column remains an error at the end of ALTER.
-		if err = AddPrimaryKey(cctx, alterTablePlan, pendingPrimaryKey, alterTableCtx); err != nil {
+		if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
 			return nil, err
 		}
 	}

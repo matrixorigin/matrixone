@@ -59,4 +59,58 @@ select id,z from f;
 12  ¦  7
 insert into f values(13,7);
 Duplicate entry '7' for key 'z'
+insert into f values(13,null);
+Column 'z' cannot be null
+select id,z from f;
+➤ id[4,32,0]  ¦  z[4,32,0]  𝄀
+12  ¦  7
+create table g(a int,v int);
+insert into g values(1,10),(2,20);
+alter table g algorithm=copy, add primary key(a,k), rename column a to b, add column a int default 9, add column k int not null default 7;
+select b,a,k,v from g order by b;
+➤ b[4,32,0]  ¦  a[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  9  ¦  7  ¦  10  𝄀
+2  ¦  9  ¦  7  ¦  20
+insert into g(b,a,k,v) values(1,99,7,30);
+Duplicate entry '(1,7)' for key '(b,k)'
+insert into g(b,a,k,v) values(3,9,7,30);
+select b,a,k,v from g order by b;
+➤ b[4,32,0]  ¦  a[4,32,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  9  ¦  7  ¦  10  𝄀
+2  ¦  9  ¦  7  ¦  20  𝄀
+3  ¦  9  ¦  7  ¦  30
+create table h(a text,v int);
+insert into h values('one',1),('two',2);
+alter table h algorithm=copy, add primary key(a,k), modify column a varchar(32), add column k int not null default 7;
+select a,k,v from h order by v;
+➤ a[12,-1,0]  ¦  k[4,32,0]  ¦  v[4,32,0]  𝄀
+one  ¦  7  ¦  1  𝄀
+two  ¦  7  ¦  2
+insert into h(a,k,v) values('one',7,3);
+Duplicate entry '(one,7)' for key '(a,k)'
+create table i(v int);
+insert into i values(1);
+alter table i algorithm=copy, add primary key(k), add column k varchar(32) not null default 'key', modify column k text;
+not supported: text type in primary key
+select v from i;
+➤ v[4,32,0]  𝄀
+1
+create table j(a int,v int);
+insert into j values(1,10),(2,20);
+alter table j algorithm=copy, add primary key(k), add column k int not null default 7, drop primary key, add primary key(a);
+select a,v,k from j order by a;
+➤ a[4,32,0]  ¦  v[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  10  ¦  7  𝄀
+2  ¦  20  ¦  7
+insert into j(a,v,k) values(1,99,8);
+Duplicate entry '1' for key 'a'
+alter table g algorithm=copy, add primary key((b+1));
+Multiple primary key defined
+create table expression_pk(v int);
+insert into expression_pk values(1);
+alter table expression_pk algorithm=copy, add primary key((v+1));
+not supported: expression in primary key
+select v from expression_pk;
+➤ v[4,32,0]  𝄀
+1
 drop database alter_copy_pk_forward;

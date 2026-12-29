@@ -133,3 +133,151 @@ func TestAlterCopyPrimaryKeyForwardReferenceOrderAfterBinding(t *testing.T) {
 		})
 	}
 }
+
+// Compare the key's ordered identities with an already supported declaration
+// order, including a newly allocated column that reuses an old key spelling.
+func TestAlterCopyPrimaryKeyForwardReferenceIdentity(t *testing.T) {
+	for _, typ := range []string{"int", "bigint", "smallint", "decimal(10,2)", "varchar(12)", "varbinary(8)", "date"} {
+		for _, newPart := range []bool{false, true} {
+			for _, change := range []bool{false, true} {
+				for _, producerFirst := range []bool{false, true} {
+					for _, reuse := range []bool{false, true} {
+						for _, reverse := range []bool{false, true} {
+							for _, twice := range []bool{false, true} {
+								for _, index := range []string{"", ",key ix(v)", ",unique key ix(v)"} {
+									name := fmt.Sprintf("%s/new=%t/change=%t/producer-first=%t/reuse=%t/reverse=%t/twice=%t/index=%s", typ, newPart, change, producerFirst, reuse, reverse, twice, index)
+									t.Run(name, func(t *testing.T) {
+										ddl := "id int,v int"
+										literal := "7"
+										switch typ {
+										case "varchar(12)", "varbinary(8)":
+											literal = "'seven'"
+										case "date":
+											literal = "'2026-01-01'"
+										case "decimal(10,2)":
+											literal = "7.25"
+										}
+										var addA string
+										if newPart {
+											addA = "add column a " + typ + " not null default " + literal
+										} else {
+											ddl += ",a " + typ
+										}
+										ddl += index
+										rename := "rename column a to b"
+										if change {
+											rename = "change column a b " + typ + " default " + literal
+										}
+										final := "b"
+										mutations := []string{rename}
+										if twice {
+											final = "c"
+											mutations = append(mutations, "rename column b to c")
+										}
+										if reuse {
+											mutations = append(mutations, "add column a "+typ+" default "+literal)
+										}
+										addK := "add column k " + typ + " not null default " + literal
+										parts := []string{"a", "k"}
+										keys := []string{final, "k"}
+										if reverse {
+											parts = []string{"k", "a"}
+											keys = []string{"k", final}
+										}
+										pk := "add primary key(" + strings.Join(parts, ",") + ")"
+										forward := []string{pk}
+										control := []string{}
+										if newPart {
+											forward = append(forward, addA)
+											control = append(control, addA)
+										}
+										if producerFirst {
+											forward = append(forward, addK)
+										}
+										forward = append(forward, mutations...)
+										if !producerFirst {
+											forward = append(forward, addK)
+										}
+										control = append(control, addK, pk)
+										control = append(control, mutations...)
+										// The same effective key and type must be planned on either
+										// clause order. The old source is never modified.
+										var defs []*plan.TableDef
+										for _, clauses := range [][]string{forward, control} {
+											mock := NewMockOptimizer(false)
+											registerCreateTableWithIndexesForTest(t, mock, "create table t_identity("+ddl+")", 8230)
+											p, err := buildSingleStmt(mock, t, "alter table t_identity algorithm=copy, "+strings.Join(clauses, ", "))
+											require.NoError(t, err)
+											def := p.GetDdl().GetAlterTable().CopyTableDef
+											require.Equal(t, keys, def.Pkey.Names)
+											for _, key := range keys {
+												col := FindColumn(def.Cols, key)
+												require.NotNil(t, col)
+												require.NotNil(t, col.Default)
+												require.False(t, col.Default.NullAbility)
+											}
+											if reuse {
+												col := FindColumn(def.Cols, "a")
+												require.NotNil(t, col)
+												require.True(t, col.Default.NullAbility)
+											}
+											require.True(t, catalog.IsFakePkName(mock.ctxt.tables["t_identity"].Pkey.PkeyColName))
+											defs = append(defs, def)
+										}
+										for _, key := range keys {
+											require.Equal(t, FindColumn(defs[0].Cols, key).Typ, FindColumn(defs[1].Cols, key).Typ)
+										}
+									})
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestAlterCopyPrimaryKeyForwardReferenceFinalType(t *testing.T) {
+	for _, tc := range []struct {
+		ddl, forward, control string
+		code                  uint16
+		keys                  []string
+	}{
+		{"v int", "add primary key(k),add column k text not null,modify column k varchar(32) not null default 'key'", "add column k text not null,modify column k varchar(32) not null default 'key',add primary key(k)", 0, []string{"k"}},
+		{"v int", "add primary key(k),add column k varchar(32) not null default 'key',modify column k text", "add column k varchar(32) not null default 'key',modify column k text,add primary key(k)", moerr.ErrNotSupported, nil},
+		{"a text,v int", "add primary key(a,k),modify column a varchar(32),add column k int not null default 7", "modify column a varchar(32),add column k int not null default 7,add primary key(a,k)", 0, []string{"a", "k"}},
+		{"a varchar(32),v int", "add primary key(a,k),add column k int not null default 7,modify column a text", "modify column a text,add column k int not null default 7,add primary key(a,k)", moerr.ErrNotSupported, nil},
+		{"v int", "add primary key(k),add column k text not null,change column k z varchar(32) not null default 'key'", "add column k text not null,change column k z varchar(32) not null default 'key',add primary key(z)", 0, []string{"z"}},
+		{"a int,v int", "add primary key(a,k),drop column a,add column a int default 9,add column k int not null default 7", "add column k int not null default 7,add primary key(a,k),drop column a,add column a int default 9", 0, []string{"k"}},
+		{"a int primary key,v int", "add primary key((a+1))", "add primary key((a+1))", moerr.ErrMultiplePriKey, nil},
+		{"a int,v int", "add primary key((a+1))", "add primary key((a+1))", moerr.ErrNotSupported, nil},
+		{"v int", "add primary key(k,k),add column k int", "add column k int,add primary key(k,k)", moerr.ErrInvalidInput, nil},
+		{"v int", "add primary key(k),add column k int primary key", "add column k int primary key,add primary key(k)", moerr.ErrMultiplePriKey, nil},
+		{"a int,v int", "add primary key(a,k),rename column a to k", "rename column a to k,add primary key(k,k)", moerr.ErrInvalidInput, nil},
+	} {
+		t.Run(tc.forward, func(t *testing.T) {
+			var defs []*plan.TableDef
+			for _, clauses := range []string{tc.forward, tc.control} {
+				mock := NewMockOptimizer(false)
+				registerCreateTableWithIndexesForTest(t, mock, "create table t_final("+tc.ddl+")", 8231)
+				p, err := buildSingleStmt(mock, t, "alter table t_final algorithm=copy, "+clauses)
+				if tc.code != 0 {
+					require.Error(t, err)
+					require.True(t, moerr.IsMoErrCode(err, tc.code), err)
+					continue
+				}
+				require.NoError(t, err)
+				def := p.GetDdl().GetAlterTable().CopyTableDef
+				require.Equal(t, tc.keys, def.Pkey.Names)
+				defs = append(defs, def)
+			}
+			if tc.code == 0 {
+				for _, key := range tc.keys {
+					require.Equal(t, FindColumn(defs[0].Cols, key).Typ, FindColumn(defs[1].Cols, key).Typ)
+					require.False(t, FindColumn(defs[0].Cols, key).Default.NullAbility)
+				}
+			}
+		})
+	}
+}
