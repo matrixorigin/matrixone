@@ -72,6 +72,22 @@ When the shared 16 MiB sort buffer fills,
 readers [spill sorted runs](../../pkg/sql/colexec/table_scan/witness_spill.go)
 to one temporary file and reuse the buffer for merging.
 
+### Finding group boundaries
+
+The paired scan and the [grouped HAVING scan](../../pkg/sql/colexec/table_scan/group_having.go)
+need the row index of each change in an ordered integer key. For inputs of
+at least 128 rows, they check eight adjacent pairs at a time while the buffer
+has room for eight more boundaries. Each pair writes a candidate row index
+into the next unused slot. Only a change of key advances the slot. For eight
+equal pairs the loop skips the writes. It checks the interior keys even when
+the endpoints match, since a decrease invalidates the order guarantee.
+
+Both scans use the scalar loop for short inputs, tails and the last few
+slots in a buffer. The paired scan can append more boundaries. The HAVING
+scan stops at the start of group 257 so it can process the first 256 groups
+together. [Boundary tests](../../pkg/sql/colexec/table_scan/run_bounds_test.go)
+check boundary positions and surviving rows around this limit.
+
 ## Verification
 
 `EXPLAIN PHYPLAN ANALYZE` reports `WitnessInputRows`, `WitnessInputBytes`,
@@ -89,3 +105,8 @@ Stale statistics can hide long groups. With 96 keys spaced a million apart
 and 8,192 rows per key, an early version deferred every row and took 38.56 ms
 against 3.41 ms with ordinary joins. The distinct-count check declined that
 case at `a3902dc70a` (3.14 ms with sharing enabled, 3.10 ms disabled).
+
+With the shared boundary loop in [#36899](https://github.com/matrixorigin/matrixone/pull/36899),
+Q18 went from 477.6 to 417.1 ms and Q21 from 463.7 to 410.2 ms. The SF100
+comparison used four mirrored starts per build and five warm runs per start
+on ten ARM64 cores. Only ARM64 was measured.
