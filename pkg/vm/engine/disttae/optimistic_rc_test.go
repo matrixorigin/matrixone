@@ -13,6 +13,7 @@ package disttae
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -36,6 +37,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	mock_executor "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/stretchr/testify/require"
 )
@@ -275,6 +279,9 @@ func TestValidatePendingInsertSchemasAcrossInstantAdd(t *testing.T) {
 		op.EXPECT().Status().Return(pbtxn.TxnStatus_Active).AnyTimes()
 		op.EXPECT().IsSnapOp().Return(false).AnyTimes()
 		op.EXPECT().SnapshotTS().Return(curSnap).AnyTimes()
+		// This fixture already holds the schema at curSnap. The commit test
+		// below exercises independent SQL admission with a real operator.
+		op.EXPECT().CloneSnapshotOp(curSnap).Return(op).AnyTimes()
 		op.EXPECT().GetWorkspace().Return(ws).AnyTimes()
 		ws.op = op
 
@@ -886,4 +893,97 @@ func TestValidatePendingInsertSchemasAcrossInstantAdd(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestCommitPendingInsertCatalogMiss(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		nextSeq uint32
+		readErr error
+	}{
+		{"unchanged", 1, nil},
+		{"instant_add", 2, nil},
+		{"cancelled", 0, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			op, closeClient := client.NewTestTxnOperator(ctx)
+			defer closeClient()
+			exec := mock_executor.NewMockSQLExecutor(gomock.NewController(t))
+			eng, _, fixture, _ := newResultOwnershipFixture(t, exec, false)
+			eng.config.insertEntryMaxCount = 100
+			eng.config.cnTransferTxnLifespanThreshold = time.Hour
+			ws := fixture.CloneSnapshotWS().(*Transaction)
+			ws.writeWorkspaceThreshold, ws.commitWorkspaceThreshold = 1<<20, 1<<20
+			ws.BindTxnOp(op)
+			op.AddWorkspace(ws)
+			require.True(t, op.Txn().IsRCIsolation())
+			op.SetSnapshotTS(timestamp.Timestamp{PhysicalTime: 10})
+			ws.readOnly.Store(false)
+			bat := newIssue25590InsertBatchWithPKsForTest(t, ws, []int64{1})
+			ws.Lock()
+			ws.appendWorkspaceEntryLocked(Entry{
+				typ: INSERT, accountId: tempCatalogAccountID, databaseId: tempCatalogDatabaseID,
+				databaseName: tempCatalogDatabase, tableId: 42, tableName: "tbl",
+				bat: bat, attrs: []string{objectio.PhysicalAddr_Attr, "a"},
+				writtenNextColSeqnum: 1, tnStore: catalogCreateTNStoreForTest(),
+			})
+			ws.Unlock()
+			require.Equal(t, op.SnapshotTS(), ws.pendingInsertMinSnapshotTS)
+
+			// A reconnect replaced the catalog with one whose history starts
+			// after the advanced snapshot. The ID lookup must reach storage.
+			snap := timestamp.Timestamp{PhysicalTime: 20}
+			op.SetSnapshotTS(snap)
+			cc := cache.NewCatalog()
+			cc.UpdateDuration(types.BuildTS(30, 0), types.MaxTs())
+			eng.catalog.Store(cc)
+			insertTempCatalogDatabase(t, eng, ws, types.BuildTS(5, 0))
+			query := fmt.Sprintf(catalog.MoTablesQueryNameById, tempCatalogAccountID, 42)
+			exec.EXPECT().Exec(gomock.Any(), query, gomock.Any()).DoAndReturn(
+				func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
+					// Use the actual executor admission guard while Commit owns the parent.
+					_, err := client.EnterExecutorSQL(op, nil, sql)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnClosed), "%v", err)
+					reader := opts.Txn()
+					token, err := client.EnterExecutorSQL(reader, nil, sql)
+					if err != nil {
+						return executor.Result{}, err
+					}
+					defer reader.ExitRunSqlWithToken(token)
+					require.Equal(t, snap, reader.SnapshotTS())
+					if tc.readErr != nil {
+						return executor.Result{}, tc.readErr
+					}
+					// Supply the corresponding schema for the subsequent name lookup.
+					insertTempCatalogTable(t, eng, ws, catalog.Table{
+						AccountId: tempCatalogAccountID, DatabaseId: tempCatalogDatabaseID,
+						DatabaseName: tempCatalogDatabase, TableId: 42, TableName: "tbl",
+						ExtraInfo: api.MustMarshalTblExtra(&api.SchemaExtra{
+							FeatureFlag: features.SchemaEvolved, NextColSeqnum: tc.nextSeq,
+						}),
+					}, types.BuildTS(15, 0))
+					result := executor.NewMemResult([]types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()}, ws.proc.Mp())
+					result.NewBatchWithRowCount(1)
+					require.NoError(t, executor.AppendStringRows(result, 0, []string{"tbl"}))
+					require.NoError(t, executor.AppendStringRows(result, 1, []string{tempCatalogDatabase}))
+					return result.GetResult(), nil
+				})
+			err := op.Commit(ctx)
+			if tc.readErr != nil {
+				require.ErrorIs(t, err, tc.readErr)
+				require.True(t, ws.validatedInsertSnapshotTS.IsEmpty())
+			} else if tc.nextSeq == 1 {
+				require.NoError(t, err)
+				require.Equal(t, snap, ws.validatedInsertSnapshotTS)
+			} else {
+				// Commit joins the validation error with any rollback error.
+				var schemaErr *moerr.Error
+				require.ErrorAs(t, err, &schemaErr)
+				require.Equal(t, uint16(moerr.ErrTxnNeedRetryWithDefChanged), schemaErr.ErrorCode())
+				require.True(t, ws.validatedInsertSnapshotTS.IsEmpty())
+			}
+		})
+	}
 }

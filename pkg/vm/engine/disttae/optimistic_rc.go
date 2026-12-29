@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 )
@@ -189,12 +190,20 @@ func (txn *Transaction) validatePendingInsertSchemasLocked(ctx context.Context) 
 		}
 	}
 
+	var reader client.TxnOperator
 	for _, key := range needSlowLookup {
 		relCtx := defines.AttachAccountId(ctx, key.accountId)
 		_, _, rel, err := func() (string, string, engine.Relation, error) {
 			txn.Unlock()
 			defer txn.Lock()
-			return txn.engine.GetRelationById(relCtx, txn.op, key.tableId)
+			// Commit has sealed SQL admission on txn.op. A catalog miss can
+			// execute internal SQL, so read committed metadata at exactly the
+			// snapshot being validated, independent of the writer's table cache.
+			// Local DDL was excluded above. CloneSnapshotWS takes txn.Lock.
+			if reader == nil {
+				reader = txn.op.CloneSnapshotOp(curSnap)
+			}
+			return txn.engine.GetRelationById(relCtx, reader, key.tableId)
 		}()
 		if err != nil {
 			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
