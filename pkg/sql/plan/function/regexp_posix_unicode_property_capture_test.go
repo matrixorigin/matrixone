@@ -648,8 +648,14 @@ func TestRegexpCompatibilityFoldedPropertyComplement(t *testing.T) {
 			subject string
 			want    bool
 		}{
-			{subject: "A", want: false},
-			{subject: "a", want: false},
+			{subject: "A", want: property == "Lt"},
+			{subject: "a", want: property == "Lt"},
+			{subject: "ℂ", want: property != "Lu"},
+			{subject: "İ", want: property != "Lu"},
+			{subject: "ı", want: property != "Ll"},
+			{subject: "Ǆ", want: false},
+			{subject: "ǅ", want: false},
+			{subject: "ǆ", want: false},
 			{subject: "1", want: true},
 		} {
 			t.Run(property+"/"+tc.subject, func(t *testing.T) {

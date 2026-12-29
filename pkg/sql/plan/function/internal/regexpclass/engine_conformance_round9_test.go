@@ -18,24 +18,9 @@ import (
 	"testing"
 )
 
-// TestForkFoldPropertyEngineSplitR9 pins review round 9 finding 1: the
-// structural cardinality of shared folded Unicode property syntax
-// derives from the ICU compatibility contract, independently of the
-// fork's consuming behavior. ICU 77.1 (rev19 probes) and Go 1.27.1 RE2
-// agree at every probed fiber, including the runes where the production
-// fork engine diverges with its ToLower fiber (the runner lowercases
-// the input, so U+0130 is read as 'i', the cased-letter triple
-// expansion pulls U+0131/U+0149/... into (?i)\p{Lu}, and the lcTable
-// set-pieces leak Greek fold specials into (?i)\p{Ll}).
-//
-// Phase 1 proves classifier membership on the fork dialect equals the
-// Go RE2 engine (the portable encoding of the ICU contract) over the
-// full conformance spread. Phase 2 pins the named fork-engine
-// divergence witnesses per construct, so the runtime delta stays
-// visible and exact instead of hiding inside an aggregate assertion.
-// The RE2-route analogs already live in TestRE2EngineConformanceRound8;
-// the pre-round-8 rows asserting fork-engine agreement here promoted a
-// compatibility regression and were corrected under the review.
+// TestForkFoldPropertyEngineSplitR9 checks the former differences
+// between the fork and the ICU/Go contract. Both the classifier and
+// the consuming engine must agree with the independent Go RE2 oracle.
 func TestForkFoldPropertyEngineSplitR9(t *testing.T) {
 	high := []rune{
 		0x00B5, 0x017F, 0x212A, 0x039C, 0x03BC, 0x0130, 0x0131,
@@ -47,11 +32,11 @@ func TestForkFoldPropertyEngineSplitR9(t *testing.T) {
 		pattern string
 		note    string
 	}{
-		{`(?i)[\p{Lu}]`, "ICU closure of Lu; fiber misses the lcTable-only members"},
+		{`(?i)[\p{Lu}]`, "ICU closure of Lu"},
 		{`(?i)[\P{Lu}]`, "complement after the merge"},
 		{`(?i)[\p{Ll}]`, "U+0130 excluded: ToLower(0130)='i' but its SimpleFold orbit is a singleton"},
 		{`(?i)[\P{Ll}]`, "U+0130 included in the complement"},
-		{`(?i)[\p{Lt}]`, "no fiber-cased uppercase letters on the contract"},
+		{`(?i)[\p{Lt}]`, "ordinary uppercase letters are outside Lt"},
 		{`(?i)[\P{Lt}]`, "complement"},
 		{`(?i)[\p{L}]`, "0345 joins the letters"},
 		{`(?i)[\P{L}]`, "complement"},
@@ -71,56 +56,55 @@ func TestForkFoldPropertyEngineSplitR9(t *testing.T) {
 			t.Fatalf("pattern %q: classifier stayed conservative, conformance impossible (%s)", tc.pattern, tc.note)
 		}
 		want := engineMember(t, tc.pattern, false)
+		fork := forkEngineMember(t, tc.pattern)
 		for _, r := range conformanceRunes(high...) {
+			if fork(r) != want(r) {
+				t.Errorf("pattern %q rune U+%04X: fork %v, ICU/Go contract %v (%s)", tc.pattern, r, fork(r), want(r), tc.note)
+			}
 			if got(r) != want(r) {
 				t.Errorf("pattern %q rune U+%04X: classifier %v, ICU/Go contract %v (%s)", tc.pattern, r, got(r), want(r), tc.note)
 			}
 		}
 	}
 
-	// Phase 2: the fork divergence witnesses. For each named rune the
-	// classifier carries the ICU/Go contract value while the live fork
-	// engine keeps its own consuming verdict. Both values are pinned;
-	// the divergence is engine-level and this change only stops
-	// deriving masks from the fiber.
+	// Keep explicit expectations for each former divergence even if
+	// the standard library changes its Unicode tables.
 	for _, w := range []struct {
-		pattern       string
-		r             rune
-		wantContract  bool
-		wantForkFiber bool
-		note          string
+		pattern      string
+		r            rune
+		wantContract bool
 	}{
-		{`(?i)[\p{Lu}]`, 0x0131, false, true, "fork: ToLower-fiber Lu picks up dotless i"},
-		{`(?i)[\p{Lu}]`, 0x0138, false, true, "fork: lcTable set-piece"},
-		{`(?i)[\p{Lu}]`, 0x0149, false, true, "fork: apostrophe-n set-piece"},
-		{`(?i)[\P{Lu}]`, 0x0131, true, false, "complement direction"},
-		{`(?i)[\P{Lu}]`, 0x0149, true, false, "complement direction"},
-		{`(?i)[\p{Ll}]`, 0x0130, false, true, "fork reads 'i' under the fiber; ICU/Go exclude 0130"},
-		{`(?i)[\p{Ll}]`, 0x0345, true, false, "contract includes the combining iota"},
-		{`(?i)[\p{Ll}]`, 0x03D2, false, true, "fork fiber includes upsilon hooks"},
-		{`(?i)[\p{Ll}]`, 0x03D4, false, true, "fork fiber"},
-		{`(?i)[\p{Ll}]`, 0x2102, false, true, "fork reads 'c' under the fiber"},
-		{`(?i)[\P{Ll}]`, 0x0130, true, false, "complement direction"},
-		{`(?i)[\P{Ll}]`, 0x0345, false, true, "complement direction"},
-		{`(?i)[\p{Lt}]`, 0x0041, false, true, "fork triple expansion cased-letters the Lt entry"},
-		{`(?i)[\P{Lt}]`, 0x0041, true, false, "complement direction"},
-		{`(?i)[\p{L}]`, 0x0345, true, false, "letters include the combining iota"},
-		{`(?i)[\P{L}]`, 0x0345, false, true, "complement direction"},
-		{`(?i)[\p{Greek}]`, 0x00B5, true, false, "micro joins Greek only on the contract"},
-		{`(?i)[\P{Greek}]`, 0x00B5, false, true, "complement direction"},
-		{`(?i)[^\p{Lu}\P{Ll}]`, 0xFB00, true, false, "the review's FB00 witness: live on the contract"},
-		{`(?i)[^\p{Lu}\P{Ll}]`, 0x0149, true, false, "apostrophe-n stays live"},
-		{`(?i)[^\p{Lu}\P{Ll}]`, 0x0131, true, false, "dotless i stays live"},
+		{`(?i)[\p{Lu}]`, 0x0131, false},
+		{`(?i)[\p{Lu}]`, 0x0138, false},
+		{`(?i)[\p{Lu}]`, 0x0149, false},
+		{`(?i)[\P{Lu}]`, 0x0131, true},
+		{`(?i)[\P{Lu}]`, 0x0149, true},
+		{`(?i)[\p{Ll}]`, 0x0130, false},
+		{`(?i)[\p{Ll}]`, 0x0345, true},
+		{`(?i)[\p{Ll}]`, 0x03D2, false},
+		{`(?i)[\p{Ll}]`, 0x03D4, false},
+		{`(?i)[\p{Ll}]`, 0x2102, false},
+		{`(?i)[\P{Ll}]`, 0x0130, true},
+		{`(?i)[\P{Ll}]`, 0x0345, false},
+		{`(?i)[\p{Lt}]`, 0x0041, false},
+		{`(?i)[\P{Lt}]`, 0x0041, true},
+		{`(?i)[\p{L}]`, 0x0345, true},
+		{`(?i)[\P{L}]`, 0x0345, false},
+		{`(?i)[\p{Greek}]`, 0x00B5, true},
+		{`(?i)[\P{Greek}]`, 0x00B5, false},
+		{`(?i)[^\p{Lu}\P{Ll}]`, 0xFB00, true},
+		{`(?i)[^\p{Lu}\P{Ll}]`, 0x0149, true},
+		{`(?i)[^\p{Lu}\P{Ll}]`, 0x0131, true},
 	} {
 		got, conservative := captureClassMembers(t, w.pattern, DialectRegexp2)
 		if conservative {
-			t.Fatalf("pattern %q: classifier stayed conservative (%s)", w.pattern, w.note)
+			t.Fatalf("pattern %q: classifier stayed conservative", w.pattern)
 		}
 		if got(w.r) != w.wantContract {
-			t.Errorf("pattern %q rune U+%04X: classifier %v, want contract %v (%s)", w.pattern, w.r, got(w.r), w.wantContract, w.note)
+			t.Errorf("pattern %q rune U+%04X: classifier %v, want contract %v", w.pattern, w.r, got(w.r), w.wantContract)
 		}
-		if fork := forkEngineMember(t, w.pattern); fork(w.r) != w.wantForkFiber {
-			t.Errorf("pattern %q rune U+%04X: fork engine %v, want documented fiber %v (%s)", w.pattern, w.r, fork(w.r), w.wantForkFiber, w.note)
+		if fork := forkEngineMember(t, w.pattern); fork(w.r) != w.wantContract {
+			t.Errorf("pattern %q rune U+%04X: fork engine %v, want contract %v", w.pattern, w.r, fork(w.r), w.wantContract)
 		}
 	}
 }

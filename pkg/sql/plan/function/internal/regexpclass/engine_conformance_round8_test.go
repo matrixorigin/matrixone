@@ -83,12 +83,8 @@ func forkEngineMember(t *testing.T, pattern string) func(rune) bool {
 
 // TestRegexp2EngineConformanceRound8 compares the classifier's exact
 // member sets with the live fork engine for the round-8 constructs:
-// the fork's lowercase fold semantics for subtraction classes and
-// folded categories/properties (addLowercase at charclass.go:655-670
-// with the lcTable images, the Ll/Lu/Lt case-insensitive triple at
-// charclass.go:533-539, and the runner's ToLower-at-input at
-// runner.go:1181-1182) - never Go's SimpleFold orbits. Membership must
-// agree with the production engine on every probe rune.
+// ranges retain the fork's lowercase semantics, while each Unicode
+// property includes its own fold companions before negation.
 func TestRegexp2EngineConformanceRound8(t *testing.T) {
 	high := []rune{
 		0x00B5, 0x017F, 0x212A, 0x039C, 0x03BC, 0x0130, 0x0131,
@@ -137,14 +133,7 @@ func TestRegexp2EngineConformanceRound8(t *testing.T) {
 		{`(?i)[[:^digit:]]`, "complement of Nd category"},
 		{`(?i)[[:space:]]`, "ECMA space list"},
 		{`(?i)[[:^space:]]`, "complement"},
-		// Finding 1: folded properties. Round 9 re-derives their
-		// structural membership from the ICU compatibility contract
-		// (per-operand tab U fold-companion closure, complement after
-		// the merge), which the fork's consuming behavior diverges
-		// from at the fold-special fibers; those rows moved to
-		// TestForkFoldPropertyEngineSplitR9 with their documented
-		// divergence witnesses. The rows kept below are the cased
-		// property families whose closure agrees on both engines.
+		// TestForkFoldPropertyEngineSplitR9 covers the fold-special cases.
 		{`(?i)[\p{LC}]`, "preimage over LC: LC closure is engine-stable"},
 		{`(?i)[\P{LC}]`, "complement of preimage over Ll"},
 		{`(?i)[\p{Lm}]`, "modifier letters: no case pairs, engines agree"},
@@ -152,15 +141,8 @@ func TestRegexp2EngineConformanceRound8(t *testing.T) {
 		{`(?i)[\P{White_Space}]`, "complement"},
 		{`(?i)[^\p{L}\P{Lu}]`, "review example: empty on every reading"},
 		{`(?i)[^\p{White_Space}\S]`, "empty: superset pair"},
-		// Unfolded guards from earlier rounds. [^\P{Lu}\P{Ll}] is
-		// absent on purpose: the fork's first-hit category chain
-		// (charclass.go CharIn) evaluates a negative entry before later
-		// members are reached, so the fork engine reads that class as
-		// \p{Lu} while the classifier keeps ICU's De Morgan reading
-		// (empty, round-7 pins). The runtime divergence is
-		// engine-level, predates this change, and is unchanged by it,
-		// so an engine-membership row here would pin a known
-		// divergence, not a repair.
+		// Disjoint categories cannot both hold.
+		{`[^\P{Lu}\P{Ll}]`, "disjoint Lu and Ll"},
 		{`[^\p{L}\P{Lu}]`, "round-7 empty"},
 		{`[^[:digit:]\D]`, "round-7 empty"},
 		{`[^[:space:]\S]`, "round-7 empty"},

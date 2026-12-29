@@ -105,8 +105,14 @@ func TestRE2FoldedPropertyComplement(t *testing.T) {
 			subject string
 			want    bool
 		}{
-			{subject: "A", want: false},
-			{subject: "a", want: false},
+			{subject: "A", want: property == "Lt"},
+			{subject: "a", want: property == "Lt"},
+			{subject: "ℂ", want: property != "Lu"},
+			{subject: "İ", want: property != "Lu"},
+			{subject: "ı", want: property != "Ll"},
+			{subject: "Ǆ", want: false},
+			{subject: "ǅ", want: false},
+			{subject: "ǆ", want: false},
 			{subject: "1", want: true},
 			{subject: "!", want: true},
 		} {
@@ -275,3 +281,27 @@ func TestRE2EndZ_Singleline(t *testing.T) {
 		t.Fatal("Expected no match")
 	}
 }*/
+
+func TestRE2FoldedPropertyIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, subject string
+		want             bool
+	}{
+		{`(?i)\p{Ll}`, "ℂ", false},
+		{`(?i)\p{Lu}`, "ℂ", true},
+		{`(?i)\p{Lt}`, "A", false},
+		{`(?i)\p{Lt}`, "ǆ", true},
+		{`(?i)\P{Ll}`, "İ", true},
+		{`(?i)^[\P{Ll}[:digit:]]+$`, "ℂİ1", true},
+		{`(?i)^[[:digit:]\P{Ll}]+?$`, "ℂİ1", true},
+		{`(?i)^[\P{Ll}]{2}$`, "ℂİ", true},
+		{`(?i)^[^\P{Ll}]$`, "ℂ", false},
+		{`(?i)^[\P{Lt}\p{Ll}]$`, "Ǆ", true},
+		{`(?i)^[\P{Lt}-[a]]$`, "A", false},
+	} {
+		re := MustCompile(tc.pattern, RE2)
+		if got, err := re.MatchString(tc.subject); err != nil || got != tc.want {
+			t.Errorf("%s on %q returned %v, %v; want %v", tc.pattern, tc.subject, got, err, tc.want)
+		}
+	}
+}

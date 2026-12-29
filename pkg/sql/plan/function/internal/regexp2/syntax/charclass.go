@@ -19,9 +19,9 @@ type CharSet struct {
 }
 
 type category struct {
-	negate      bool
-	foldedGroup bool
-	cat         string
+	negate bool
+	folded bool
+	cat    string
 }
 
 type singleRange struct {
@@ -220,7 +220,7 @@ func (c CharSet) mapHashFill(buf *bytes.Buffer) {
 		} else {
 			buf.WriteByte(0)
 		}
-		if ct.foldedGroup {
+		if ct.folded {
 			buf.WriteByte(1)
 		} else {
 			buf.WriteByte(0)
@@ -235,6 +235,17 @@ func (c CharSet) mapHashFill(buf *bytes.Buffer) {
 // CharIn returns true if the rune is in our character set (either ranges or categories).
 // It handles negations and subtracted sub-charsets.
 func (c CharSet) CharIn(ch rune) bool {
+	return c.CharInWithCase(ch, false)
+}
+
+// CharInWithCase uses the runner's lowercase comparison for ranges and
+// ordinary members. A folded property needs the original rune: for example,
+// lowercasing İ yields i, but İ is outside the simple fold closure of Ll.
+func (c CharSet) CharInWithCase(original rune, ignoreCase bool) bool {
+	ch := original
+	if ignoreCase {
+		ch = unicode.ToLower(ch)
+	}
 	val := false
 	// in s && !s.subtracted
 
@@ -253,10 +264,17 @@ func (c CharSet) CharIn(ch rune) bool {
 	if !val && len(c.categories) > 0 {
 		for _, ct := range c.categories {
 			matches := false
-			if ct.foldedGroup {
-				matches = unicode.Is(unicodeCategories["Lu"], ch) ||
-					unicode.Is(unicodeCategories["Ll"], ch) ||
-					unicode.Is(unicodeCategories["Lt"], ch)
+			if ct.folded {
+				// Use the same per-property fold closure as regexpclass. Test
+				// the original rune before applying the member's complement.
+				matches = unicode.Is(unicodeCategories[ct.cat], original)
+				if !matches {
+					fold := unicode.FoldScript[ct.cat]
+					if fold == nil {
+						fold = unicode.FoldCategory[ct.cat]
+					}
+					matches = fold != nil && unicode.Is(fold, original)
+				}
 			} else {
 				switch ct.cat {
 				case spaceCategoryText:
@@ -284,7 +302,7 @@ func (c CharSet) CharIn(ch rune) bool {
 
 	// get subtracted recurse
 	if val && c.sub != nil {
-		val = !c.sub.CharIn(ch)
+		val = !c.sub.CharInWithCase(original, ignoreCase)
 	}
 
 	//log.Printf("Char '%v' in %v == %v", string(ch), c.String(), val)
@@ -467,7 +485,7 @@ func (c *CharSet) addCategories(cats ...category) {
 	for _, ct := range cats {
 		found := false
 		for _, ct2 := range c.categories {
-			if ct.cat == ct2.cat && ct.foldedGroup == ct2.foldedGroup {
+			if ct.cat == ct2.cat && ct.folded == ct2.folded {
 				if ct.negate != ct2.negate {
 					// oposite negations...this mean we just
 					// take us as anything and move on
@@ -529,19 +547,7 @@ func (c *CharSet) addCategory(categoryName string, negate, caseInsensitive bool,
 
 	}
 
-	if caseInsensitive && (categoryName == "Ll" || categoryName == "Lu" || categoryName == "Lt") {
-		if negate {
-			// Complement the complete folded group, not each member separately.
-			c.addCategories(category{cat: categoryName, negate: true, foldedGroup: true})
-			return
-		}
-		// Positive IgnoreCase properties match the union of all three categories.
-		c.addCategories(
-			category{cat: "Ll"},
-			category{cat: "Lu"},
-			category{cat: "Lt"})
-	}
-	c.addCategories(category{cat: categoryName, negate: negate})
+	c.addCategories(category{cat: categoryName, negate: negate, folded: caseInsensitive})
 }
 
 func (c *CharSet) addSubtraction(sub *CharSet) {
