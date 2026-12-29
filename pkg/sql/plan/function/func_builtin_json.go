@@ -34,6 +34,16 @@ import (
 	"github.com/xeipuuv/gojsonschema"
 )
 
+const JSONStringScalarName = "__mo_json_string_scalar"
+
+// Encode the bytes directly. CAST parses a document and JSON_QUOTE applies
+// SQL escape rules that can reject valid string contents such as NUL.
+func jsonStringScalar(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return opUnaryStrToBytesWithErrorCheck(parameters, result, proc, length, func(s string) ([]byte, error) {
+		return newTypedByteJson(bytejson.TpCodeString, s).Marshal()
+	}, selectList)
+}
+
 const JsonOrderingParamFunctionName = "__mo_json_ordering_param"
 
 func normalizeJsonOrderingParam(

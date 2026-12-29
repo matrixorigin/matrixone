@@ -1094,6 +1094,19 @@ var supportedStringBuiltIns = []FuncNew{
 		}},
 	},
 
+	{
+		functionId: JSON_STRING_SCALAR,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_json.ToType() },
+			newOp:      func() executeLogicOfOverload { return jsonStringScalar },
+		}},
+	},
+
 	// internal normalization for prepared JSON ordering parameters
 	{
 		functionId: INTERNAL_JSON_ORDERING_PARAM,

@@ -875,7 +875,8 @@ const (
 	DECIMAL_DIV_SCALE    = 671
 	JSON_NUMERIC_COMPARE = 672
 	JSON_NUMERIC_KEY     = 673
-	FUNCTION_END_NUMBER  = 674
+	JSON_STRING_SCALAR   = 674
+	FUNCTION_END_NUMBER  = 675
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1180,6 +1181,7 @@ var functionIdRegister = map[string]int32{
 	JsonOrderingParamFunctionName:    INTERNAL_JSON_ORDERING_PARAM,
 	JSONNumericCompareName:           JSON_NUMERIC_COMPARE,
 	JSONNumericKeyName:               JSON_NUMERIC_KEY,
+	JSONStringScalarName:             JSON_STRING_SCALAR,
 	"json_row":                       JSON_ROW,
 	"json_set":                       JSON_SET,
 	"json_insert":                    JSON_INSERT,

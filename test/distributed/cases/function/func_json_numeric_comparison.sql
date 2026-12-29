@@ -11,6 +11,8 @@ select id from t where 1=doc->'$.a' order by id;
 select id from t where doc->'$.a'>1 order by id;
 select id from t where (doc->'$.a'=1) is null order by id;
 select id from t where json_extract(doc,'$.a')<=>1 order by id;
+select id from t where doc->'$.a'='1' order by id;
+select id from t where '1'<=>doc->'$.a' order by id;
 prepare p from 'select id from t where json_extract(doc,''$.a'')=? order by id';
 set @v=1;
 execute p using @v;

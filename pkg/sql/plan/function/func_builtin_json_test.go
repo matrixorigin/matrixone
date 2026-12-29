@@ -388,3 +388,24 @@ func TestGetPaths_NonConst(t *testing.T) {
 	result = op.getPaths(1)
 	require.Equal(t, []*bytejson.Path{p2, p3}, result)
 }
+
+func TestJSONStringScalar(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	// JSON-looking bytes, embedded NUL, quotes and backslashes are data.
+	values := []string{"1", "null", "[1]", "", "a\x00b", `"a\b"`, ""}
+	nulls := []bool{false, false, false, false, false, false, true}
+	encoded := make([]string, len(values))
+	for i, s := range values {
+		doc, err := bytejson.CreateByteJSON(s)
+		require.NoError(t, err)
+		data, err := doc.Marshal()
+		require.NoError(t, err)
+		encoded[i] = string(data)
+	}
+	input := NewFunctionTestInput(types.T_varchar.ToType(), values, nulls)
+	want := NewFunctionTestResult(types.T_json.ToType(), false, encoded, nulls)
+	tc := NewFunctionTestCase(proc, []FunctionTestInput{input}, want, jsonStringScalar)
+	ok, info := tc.RunAndFree()
+	require.True(t, ok, info)
+}
