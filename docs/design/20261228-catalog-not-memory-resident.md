@@ -32,7 +32,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.3.3 | Find a table by ID alone through the logical ID index, also in `mo_catalog` | #36645 | merged |
 | 4.4 | Unload by cache replacement | | |
 | 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | merged |
-| 4.4.2 | Unload tables with a budget; the merge scheduler follows | #36660 | in review |
+| 4.4.2 | Unload tables with a budget; the merge scheduler follows | #36660 | merged |
 | 4.4.3 | Unload databases | #36929 | in review |
 | 4.5 | Restart without loading tables | #36692 | in review |
 | 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | in review |
@@ -42,10 +42,12 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.2 | Reduced-scale run after each phase | | planned |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
 | 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | planned |
-| **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
+| **6** | **SQL ready within 1 s of a restart, and the rest of the TN memory** (must fix, lower priority: after 1 to 4, before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
 | 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
 | 6.3 | The first seconds after a restart: SQL is accepted, but connections take many seconds | | planned |
+| 6.4 | TN memory overall: the resident memory is about four times the live heap | | open |
+| 6.5 | The lock service forgets tables that nobody locks | | planned |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
 
@@ -337,6 +339,26 @@ SQL must be ready within 1 s of a restart, whatever the number of tables. This h
 With 4.5, the first two steps are gone. The TN of the mini acceptance test is open after 2.7 s instead of 4.1 s, and a CN accepts SQL 2.3 s after the containers are up instead of 4.8 s. 2.2 s of this is the log: it has the creation of 13,557 of the 169,000 relations, and each of them is opened, with 32 loads at a time. A log with changes of fewer tables needs less. Item 6.2 looks at the rest.
 
 Item 6.1 was measured alone against `main`, with 6 restarts each. The time from the end of `open-tae` on the TN until a CN noticed it went from 432 ms (21 to 951) to 19 ms (3 to 37), median and range. 50 ms is the pause between two checks, not a limit: a check that itself is slow adds its own time.
+
+### TN memory overall (6.4, 6.5)
+
+After phase 4, the mini acceptance test (1,000 accounts, 20,000 tables, 10 sessions) ends with a peak RSS of 2.7 GiB on the TN, for a live heap of 637 MiB:
+
+| Part | Size | |
+| --- | ---: | --- |
+| Live Go heap | 637 MiB | open tables, log queues, network buffers, locks |
+| Rest of the Go heap | about 640 MiB | partly filled spans, and garbage until the next collection |
+| File cache | 520 MiB | its configured size |
+| mpool | 163 MiB | mostly rows that are not flushed |
+| Free memory in glibc malloc | about 600 MiB | see below |
+| Binary | 110 MiB | |
+
+- **glibc malloc.** 148,000 small objects that live long are spread over 27 arenas, and each keeps a page of 4 KiB. `malloc_trim` runs, but returns only pages that are completely free. With two arenas the peak was 2.0 GiB, with the jemalloc build 2.1 GiB (one run each). The CNs gain 300 to 700 MiB too. The effect on speed must be measured before a default changes.
+- **Go heap.** The settings (`GOGC`) are unchanged so far.
+- **Lock service.** The allocator on the TN keeps an entry for each table that was ever locked. This grows with the tables that were used, not with those in use (6.5).
+- **Global checkpoint.** Its index needs about 80 bytes for each table while it is written: 2.4 GB for 30M tables.
+
+The estimate for the full run is 4 to 6 GiB, and the index in addition while a global checkpoint is written. Phase 5.2 runs the same load with two numbers of accounts, to show that the memory does not follow the number of tables.
 
 ### Not part of this work
 
