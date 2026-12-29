@@ -60,7 +60,7 @@ func MergeCheckpoints(
 	fs fileservice.FileService,
 ) (_ *CheckpointData_V2, err error) {
 	m := checkpointMerger{
-		threshold: types.BuildTS(end.Physical()-versionInterval.Nanoseconds(), end.Logical()),
+		threshold: mergeThreshold(end, versionInterval, c.GetGCTS()),
 		catalog:   c,
 		data:      NewCheckpointData_V2(engine.CheckpointAllocator, 0, fs),
 		fs:        fs,
@@ -73,6 +73,19 @@ func MergeCheckpoints(
 		return nil, err
 	}
 	return m.data, nil
+}
+
+// mergeThreshold is the time before which dropped objects are left out: the
+// beginning of the version interval, or the last catalog GC if that is later.
+// The catalog does not have them any more after its GC, so a checkpoint from
+// the catalog does not have them either. Disk GC keeps the files of all objects
+// in the global checkpoint.
+func mergeThreshold(end types.TS, versionInterval time.Duration, catalogGC types.TS) types.TS {
+	threshold := types.BuildTS(end.Physical()-versionInterval.Nanoseconds(), end.Logical())
+	if catalogGC.GT(&threshold) {
+		return catalogGC
+	}
+	return threshold
 }
 
 type checkpointMerger struct {
