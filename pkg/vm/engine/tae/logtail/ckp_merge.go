@@ -62,6 +62,7 @@ func MergeCheckpoints(
 	m := checkpointMerger{
 		threshold: mergeThreshold(end, versionInterval, c.GetGCTS()),
 		catalog:   c,
+		tables:    c.NewTableLookup(),
 		data:      NewCheckpointData_V2(engine.CheckpointAllocator, 0, fs),
 		fs:        fs,
 	}
@@ -91,6 +92,7 @@ func mergeThreshold(end types.TS, versionInterval time.Duration, catalogGC types
 type checkpointMerger struct {
 	threshold types.TS // objects and tables that were dropped before are left out
 	catalog   *catalog.Catalog
+	tables    *catalog.TableLookup
 	fs        fileservice.FileService
 	files     []checkpointFile // not opened yet, ordered by first key
 	runs      checkpointRuns   // open files, a heap
@@ -203,7 +205,10 @@ func (m *checkpointMerger) mergeObject(ctx context.Context) error {
 	}
 	if m.table.id != row.table || m.table.db != row.db {
 		m.table.db, m.table.id = row.db, row.table
-		m.table.skip = m.isDropped(row.db, row.table)
+		var err error
+		if m.table.skip, err = m.isDropped(ctx, row.db, row.table); err != nil {
+			return err
+		}
 	}
 	if m.table.skip {
 		return nil
@@ -219,21 +224,21 @@ func (m *checkpointMerger) mergeObject(ctx context.Context) error {
 
 // isDropped tells if the table was dropped before the threshold. Such a table
 // may be gone from the catalog.
-func (m *checkpointMerger) isDropped(dbID, tableID uint64) bool {
+func (m *checkpointMerger) isDropped(ctx context.Context, dbID, tableID uint64) (bool, error) {
 	db, err := m.catalog.GetDatabaseByID(dbID)
 	if err != nil {
-		return true
+		return true, nil
 	}
-	table, err := db.GetTableEntryByID(tableID)
-	if err != nil {
-		return true
+	table, exists, err := m.tables.Get(ctx, db, tableID)
+	if err != nil || !exists {
+		return true, err
 	}
 	dropped := func(entry catalog.BaseEntry) bool {
 		entry.RLock()
 		defer entry.RUnlock()
 		return entry.DeleteBeforeLocked(m.threshold)
 	}
-	return dropped(db.BaseEntryImpl) || dropped(table.BaseEntryImpl)
+	return dropped(db.BaseEntryImpl) || table != nil && dropped(table.BaseEntryImpl), nil
 }
 
 func (m *checkpointMerger) write(ctx context.Context, row *checkpointRow) (err error) {

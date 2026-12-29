@@ -66,6 +66,8 @@ type Catalog struct {
 	// pointer to the interface because atomic.Value cannot store nil, while
 	// replay/write-mode transitions intentionally clear the notifier.
 	mergeNotifier atomic.Pointer[MergeNotifierOnCatalog]
+
+	opener tableOpener
 }
 
 func MockCatalog(dataFactory DataFactory) *Catalog {
