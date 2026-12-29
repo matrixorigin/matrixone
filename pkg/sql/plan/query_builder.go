@@ -6187,6 +6187,13 @@ type numericProjectionStarOutput struct {
 	refs []numericProjectionStarRef
 }
 
+// Only joins that merge columns put the preserved right operand first.
+// Use the same rule before binding (numeric targets) and at star expansion.
+func rightJoinUsingStar(join *tree.JoinTableExpr) bool {
+	_, using := join.Cond.(*tree.UsingJoinCond)
+	return join.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT || (join.JoinType == tree.JOIN_TYPE_RIGHT && using)
+}
+
 func numericProjectionStarOutputs(
 	tableExpr tree.TableExpr,
 	sources []numericProjectionSourceInfo,
@@ -6205,32 +6212,35 @@ func numericProjectionStarOutputs(
 		if !ok {
 			return nil, false
 		}
-		using, ok := numericProjectionUsingColumns(expr, left, right)
+		// Resolve sources in SQL order above, then project in visible order,
+		// even when a NATURAL RIGHT JOIN has no common columns.
+		first, second := left, right
+		if rightJoinUsingStar(expr) {
+			first, second = right, left
+		}
+		using, ok := numericProjectionUsingColumns(expr, first, second)
 		if !ok {
 			return nil, false
 		}
 		if len(using) == 0 {
-			return append(left, right...), true
+			return append(first, second...), true
 		}
-		merged := make([]numericProjectionStarOutput, 0, len(left)+len(right))
+		merged := make([]numericProjectionStarOutput, 0, len(first)+len(second))
 		usingSet := make(map[string]bool, len(using))
 		for _, name := range using {
-			leftPos, leftOK := uniqueNumericStarOutput(left, name)
-			rightPos, rightOK := uniqueNumericStarOutput(right, name)
-			if !leftOK || !rightOK {
+			i, firstOK := uniqueNumericStarOutput(first, name)
+			j, secondOK := uniqueNumericStarOutput(second, name)
+			if !firstOK || !secondOK {
 				return nil, false
 			}
 			usingSet[name] = true
-			refs := left[leftPos].refs
-			switch expr.JoinType {
-			case tree.JOIN_TYPE_RIGHT, tree.JOIN_TYPE_NATURAL_RIGHT:
-				refs = right[rightPos].refs
-			case tree.JOIN_TYPE_FULL, tree.JOIN_TYPE_NATURAL_FULL:
-				refs = append(append([]numericProjectionStarRef(nil), refs...), right[rightPos].refs...)
+			refs := first[i].refs
+			if expr.JoinType == tree.JOIN_TYPE_FULL || expr.JoinType == tree.JOIN_TYPE_NATURAL_FULL {
+				refs = append(append([]numericProjectionStarRef(nil), refs...), second[j].refs...)
 			}
 			merged = append(merged, numericProjectionStarOutput{name: name, refs: refs})
 		}
-		for _, output := range append(left, right...) {
+		for _, output := range append(first, second...) {
 			if !usingSet[output.name] {
 				merged = append(merged, output)
 			}
@@ -6259,13 +6269,19 @@ func numericProjectionStarOutputs(
 
 func numericProjectionUsingColumns(
 	join *tree.JoinTableExpr,
-	left []numericProjectionStarOutput,
-	right []numericProjectionStarOutput,
+	first, second []numericProjectionStarOutput,
 ) ([]string, bool) {
+	name := func(output numericProjectionStarOutput) string { return output.name }
 	if cond, ok := join.Cond.(*tree.UsingJoinCond); ok {
+		colName := func(col tree.Identifier) string { return sqlcompat.ToLower(string(col)) }
+		if rightJoinUsingStar(join) && len(cond.Cols) > 1 {
+			// RIGHT USING ranks the explicit list by the preserved operand.
+			ordered := commonJoinColumns(first, cond.Cols, name, colName)
+			return ordered, len(ordered) == len(cond.Cols)
+		}
 		columns := make([]string, len(cond.Cols))
 		for i, col := range cond.Cols {
-			columns[i] = sqlcompat.ToLower(string(col))
+			columns[i] = colName(col)
 		}
 		return columns, true
 	}
@@ -6273,24 +6289,7 @@ func numericProjectionUsingColumns(
 		join.JoinType != tree.JOIN_TYPE_NATURAL_RIGHT && join.JoinType != tree.JOIN_TYPE_NATURAL_FULL {
 		return nil, true
 	}
-	// Prepared INSERT ... SELECT * must infer parameter types using the
-	// same merged column positions as naturalJoinUsingColumns.
-	first, second := left, right
-	if join.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT {
-		first, second = right, left
-	}
-	columns := make([]string, 0)
-	seen := make(map[string]bool)
-	for _, output := range first {
-		if output.name == "" || seen[output.name] {
-			continue
-		}
-		if _, ok := uniqueNumericStarOutput(second, output.name); ok {
-			columns = append(columns, output.name)
-			seen[output.name] = true
-		}
-	}
-	return columns, true
+	return commonJoinColumns(first, second, name, name), true
 }
 
 func uniqueNumericStarOutput(outputs []numericProjectionStarOutput, name string) (int, bool) {
@@ -12849,19 +12848,27 @@ func (builder *QueryBuilder) naturalJoinUsingColumns(left, right *BindContext, j
 	if err != nil {
 		return nil, err
 	}
-	common := make(map[string]struct{}, len(secondCols))
-	for _, col := range secondCols {
-		common[sqlcompat.ToLower(col)] = struct{}{}
-	}
-	usingCols := make([]string, 0, min(len(firstCols), len(secondCols)))
-	for _, col := range firstCols {
-		col = sqlcompat.ToLower(col)
-		if _, ok := common[col]; ok {
-			usingCols = append(usingCols, col)
-			delete(common, col)
+	return commonJoinColumns(firstCols, secondCols, sqlcompat.ToLower, sqlcompat.ToLower), nil
+}
+
+// The binder has display names, while prepared assignments have column
+// references. Both need the same ordered intersection of visible names.
+func commonJoinColumns[A, B any](first []A, second []B, firstName func(A) string, secondName func(B) string) []string {
+	common := make(map[string]struct{}, len(second))
+	for _, col := range second {
+		if name := secondName(col); name != "" {
+			common[name] = struct{}{}
 		}
 	}
-	return usingCols, nil
+	usingCols := make([]string, 0, min(len(first), len(second)))
+	for _, col := range first {
+		name := firstName(col)
+		if _, ok := common[name]; ok {
+			usingCols = append(usingCols, name)
+			delete(common, name)
+		}
+	}
+	return usingCols
 }
 
 func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindContext) (int32, error) {
@@ -12930,10 +12937,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		return 0, err
 	}
 	if ctx.bindingTree != nil {
-		_, hasUsingClause := tbl.Cond.(*tree.UsingJoinCond)
-		ctx.bindingTree.rightJoinUsingStar = !builder.legacyRightJoinUsingStar &&
-			joinType == plan.Node_RIGHT &&
-			(hasUsingClause || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT)
+		ctx.bindingTree.rightJoinUsingStar = !builder.legacyRightJoinUsingStar && rightJoinUsingStar(tbl)
 	}
 
 	node := &plan.Node{

@@ -40,6 +40,7 @@ drop table issue_28258_r;
 -- Nested NATURAL JOIN star order must follow visible operands (#32599).
 drop view if exists issue_32599_v;
 drop table if exists issue_32599_sink;
+drop table if exists issue_32599_num;
 drop table if exists issue_32599_t1;
 drop table if exists issue_32599_t2;
 drop table if exists issue_32599_t3;
@@ -77,16 +78,26 @@ create table issue_32599_sink(first_col int, second_col int, third_col int);
 insert into issue_32599_sink select * from issue_32599_v;
 select * from issue_32599_sink order by 1,2,3;
 
+-- The merged rv must retain its own scale through the nested RIGHT JOIN.
+create table issue_32599_num(k int, rv decimal(12,4), lv decimal(7,2));
+prepare issue_32599_ins from 'insert into issue_32599_num select * from ((select 1 as k, 3 as lv) l natural right join (select 1 as k, ? + ? as rv) r) natural left join (select 1 as k, 2 as rv, 3 as lv) z';
+set @issue_32599_p = 1.0023, @issue_32599_q = 2.0034;
+execute issue_32599_ins using @issue_32599_p, @issue_32599_q;
+deallocate prepare issue_32599_ins;
+set @issue_32599_p = null, @issue_32599_q = null;
+select * from issue_32599_num;
+
 -- error ER_BAD_FIELD_ERROR
 select missing_col from issue_32599_v;
 select * from issue_32599_v where c = 3;
 
 drop view issue_32599_v;
 drop table issue_32599_sink;
+drop table issue_32599_num;
 drop table issue_32599_t1;
 drop table issue_32599_t2;
 drop table issue_32599_t3;
 select table_name from information_schema.tables
 where table_schema = database() and table_name in
-('issue_32599_v','issue_32599_sink','issue_32599_t1','issue_32599_t2','issue_32599_t3')
+('issue_32599_v','issue_32599_sink','issue_32599_num','issue_32599_t1','issue_32599_t2','issue_32599_t3')
 order by table_name;
