@@ -911,7 +911,7 @@ func constructCreateTableSQLWithAutoIncrement(
 				partition.PartitionMethod_LinearHash,
 				partition.PartitionMethod_Key,
 				partition.PartitionMethod_LinearKey:
-				partitionBy += fmt.Sprintf(" partitions %d", len(meta.Partitions))
+				partitionBy += hashKeyPartitionClause(meta.Partitions)
 			default:
 				partitionBy += " ("
 				for i, p := range meta.Partitions {
@@ -1205,6 +1205,27 @@ func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string
 		return extractTopLevelCheckDefs(tableDef)
 	}
 	return checks
+}
+
+// SHOW CREATE, LIKE and ALTER COPY all replay this clause. A count alone
+// reconstructs p0, p1, ...; any other layout needs every name in order.
+func hashKeyPartitionClause(parts []partition.Partition) string {
+	count := fmt.Sprintf(" partitions %d", len(parts))
+	for i, p := range parts {
+		if p.Name == "" || p.Name == fmt.Sprintf("p%d", i) {
+			continue
+		}
+		defs := make([]string, len(parts))
+		for j, part := range parts {
+			name := part.Name
+			if name == "" {
+				name = fmt.Sprintf("p%d", j)
+			}
+			defs[j] = "partition " + sqlquote.Ident(name)
+		}
+		return count + " (" + strings.Join(defs, ", ") + ")"
+	}
+	return count
 }
 
 func joinQuotedIdentifiers(names []string) string {

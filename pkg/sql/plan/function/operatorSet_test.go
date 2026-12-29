@@ -1612,3 +1612,26 @@ func TestCoalesceMixedBigintDomains(t *testing.T) {
 		require.False(t, ok)
 	}
 }
+
+func TestSQLUDFGuardLiteralSemantics(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	guard := newVectorByType(proc.Mp(), types.T_bool.ToType(), []bool{true, true}, nil)
+	defer guard.Free(proc.Mp())
+	body := newVectorByType(proc.Mp(), types.T_varchar.ToType(), []string{"1", "2"}, nil)
+	body.GetNulls().Add(1)
+	defer body.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(*body.GetType(), proc.Mp())
+	defer result.Free()
+	overload, err := GetFunctionById(t.Context(), SQLUDFGuardID)
+	require.NoError(t, err)
+	eval, _, _, _ := overload.GetExecuteMethod()
+	for _, binary := range []bool{true, false, true} {
+		body.SetIsBin(binary)
+		require.NoError(t, result.PreExtendAndReset(2))
+		require.NoError(t, eval([]*vector.Vector{guard, body}, result, proc, 2, nil))
+		got := result.GetResultVector()
+		require.Equal(t, binary, got.GetIsBin())
+		require.Equal(t, "1", got.GetStringAt(0))
+		require.True(t, got.IsNull(1))
+	}
+}
