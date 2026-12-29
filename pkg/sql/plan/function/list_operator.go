@@ -2795,7 +2795,9 @@ var supportedOperators = []FuncNew{
 				overloadId: 19,
 				args:       []types.T{types.T_time},
 				retType: func(parameters []types.Type) types.Type {
-					return types.T_time.ToType()
+					ret := types.T_time.ToType()
+					setMaxScaleFromSource(&ret, parameters)
+					return ret
 				},
 				newOp: func() executeLogicOfOverload {
 					return CoalesceGeneral[types.Time]

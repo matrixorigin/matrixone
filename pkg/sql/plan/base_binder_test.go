@@ -1459,6 +1459,20 @@ func TestIfNullScalarSubqueryDatetimeScale(t *testing.T) {
 	require.Equal(t, int32(6), result.Typ.Scale)
 }
 
+func TestIfNullScalarSubqueryTimeScale(t *testing.T) {
+	for _, scale := range []int32{0, 6} {
+		sql := fmt.Sprintf("select ifnull((select cast(null as time(0))), cast('03:04:05.123456' as time(%d)))", scale)
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		q, err := NewBaseOptimizer(NewMockCompilerContext(true)).Optimize(stmt, false)
+		require.NoError(t, err)
+		result := q.Nodes[q.Steps[0]].ProjectList[0]
+		require.Equal(t, int32(types.T_time), result.Typ.Id)
+		require.Equal(t, scale, result.Typ.Scale)
+	}
+}
+
 func TestSQLUDFGuardParameterReset(t *testing.T) {
 	b := &baseBinder{sysCtx: t.Context()}
 	param := &plan.Expr{
