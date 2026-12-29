@@ -254,20 +254,23 @@ func TestDownloadReadWaitBudget(t *testing.T) {
 
 func TestDownloadReadWaitReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var wait downloadReadWait
+		var v IOVector
 		p := &cacheFill{whole: true}
 		start := time.Now()
 		for range 2 {
 			o := newObjectDownload("", nil)
-			ok, expired := wait.waitFor(t.Context(), p, o, 0, 16)
+			_, ok, err := v.waitForDownload(t.Context(), p, o, 0, 16)
+			require.NoError(t, err)
 			require.False(t, ok)
-			require.True(t, expired)
+			require.True(t, v.downloadTimedOut)
+			v.downloadTimedOut = false
 			require.True(t, time.Now().After(start))
 			start = time.Now()
 			o.advance(0, 16)
-			ok, expired = wait.waitFor(t.Context(), p, o, 0, 16)
+			_, ok, err = v.waitForDownload(t.Context(), p, o, 0, 16)
+			require.NoError(t, err)
 			require.True(t, ok)
-			require.False(t, expired)
+			require.False(t, v.downloadTimedOut)
 		}
 	})
 }
@@ -284,12 +287,13 @@ func TestDownloadReadWaitOtherFills(t *testing.T) {
 			{withBackgroundRequests(t.Context()), &cacheFill{whole: true}},
 		} {
 			o := newObjectDownload("", nil)
-			var w downloadReadWait
+			var v IOVector
 			time.AfterFunc(time.Second, func() { o.advance(0, 16) })
-			ok, expired := w.waitFor(tt.ctx, tt.fill, o, 0, 16)
+			_, ok, err := v.waitForDownload(tt.ctx, tt.fill, o, 0, 16)
+			require.NoError(t, err)
 			require.True(t, ok)
-			require.False(t, expired)
-			require.Nil(t, w.download)
+			require.False(t, v.downloadTimedOut)
+			require.Nil(t, v.downloadWait)
 		}
 	})
 }
@@ -449,7 +453,7 @@ func TestDiskCacheDownloadReadsCountWhenEvictedOnPublish(t *testing.T) {
 		}, -1},
 		{"read across publication", acrossPublication(nil, func(ctx context.Context, cache *DiskCache, w blockingWriter) error {
 			entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
-			_, filled, err := cache.readFromDownload(ctx, cache.objectKey("obj"), &downloadReadWait{}, &entry, &IOVector{}, nil)
+			_, filled, err := cache.readFromDownload(ctx, cache.objectKey("obj"), &entry, &IOVector{}, nil)
 			if err == nil && !filled {
 				return io.ErrUnexpectedEOF
 			}
@@ -457,7 +461,7 @@ func TestDiskCacheDownloadReadsCountWhenEvictedOnPublish(t *testing.T) {
 		}), -1},
 		{"failed read across publication", acrossPublication(errors.New("injected writer error"), func(ctx context.Context, cache *DiskCache, w blockingWriter) error {
 			entry := IOEntry{Offset: 0, Size: 4096, WriterForRead: w}
-			_, _, err := cache.readFromDownload(ctx, cache.objectKey("obj"), &downloadReadWait{}, &entry, &IOVector{}, nil)
+			_, _, err := cache.readFromDownload(ctx, cache.objectKey("obj"), &entry, &IOVector{}, nil)
 			return err
 		}), 0},
 		{"capture", func(t *testing.T, ctx context.Context, cache *DiskCache, pw *io.PipeWriter, filled <-chan error) {
@@ -661,7 +665,7 @@ func TestDiskCacheDownloadReadShareOnlyCountsSuccessfulReads(t *testing.T) {
 				if stage == "after_publish" {
 					cache.preloads.readDownload(diskPath, o, o.takeServed())
 				}
-				downloading, filled, err := cache.readFromDownload(ctx, diskPath, &downloadReadWait{}, &entry, &IOVector{}, nil)
+				downloading, filled, err := cache.readFromDownload(ctx, diskPath, &entry, &IOVector{}, nil)
 				vector := IOVector{Entries: []IOEntry{entry}}
 				defer vector.Release()
 				require.True(t, downloading)
@@ -1226,4 +1230,74 @@ func TestUnsizedWholeAdmission(t *testing.T) {
 			require.Equal(t, tc.join, o.isPromoted())
 		})
 	}
+}
+
+func TestWholeDownloadWaitContract(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		p := &cacheFill{whole: true, ready: make(chan struct{})}
+		o := newObjectDownload("", nil)
+		p.started(o)
+		v := &IOVector{Entries: []IOEntry{{Offset: 10, Size: 4}}}
+		r := newFullObjectDiskCacheReader(v)
+		r.fill = p
+		start := time.Now()
+		captured, err := r.capture(ctx, o, nil, "object")
+		require.NoError(t, err)
+		require.False(t, captured)
+		require.True(t, v.downloadTimedOut)
+		elapsed := time.Since(start)
+		require.GreaterOrEqual(t, elapsed, time.Second)
+		// A second probe of the same fill cannot start the clock again.
+		_, err = p.readBytes(ctx, v, 20, 24)
+		require.ErrorIs(t, err, errPrefetchMissed)
+		require.Equal(t, elapsed, time.Since(start))
+		checkDownloadReadersReleased(t, o)
+	})
+}
+
+func TestWholeDownloadLateJoinError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{
+		{"source error", false},
+		{"caller cancellation", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				p := &cacheFill{whole: true, ready: make(chan struct{})}
+				o := newObjectDownload("", nil)
+				p.started(o)
+				v := &IOVector{}
+				want := errors.New("source failed")
+				if tc.cancel {
+					want = context.Canceled
+					time.AfterFunc(time.Millisecond, cancel)
+				} else {
+					time.AfterFunc(time.Millisecond, func() { o.endWith(false, want) })
+				}
+				_, err := p.readBytes(ctx, v, 0, 16)
+				require.ErrorIs(t, err, want)
+				require.False(t, v.downloadTimedOut)
+				checkDownloadReadersReleased(t, o)
+			})
+		})
+	}
+}
+
+func TestWholeDownloadLeaderSourceError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	want := errors.New("whole-object source failed")
+	g := newObjectStorageServer(nil, minRequestRoom)
+	cache, v, done := streamFillOn(t, ctx, g, func(context.Context, *int64, *int64) (io.ReadCloser, error) {
+		return nil, want
+	})
+	defer v.Release()
+	require.ErrorIs(t, waitResult(t, done), want)
+	require.False(t, v.downloadTimedOut)
+	waitFillsIdle(t, cache)
 }

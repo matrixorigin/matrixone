@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"cmp"
 	"container/heap"
 	"context"
 	"fmt"
@@ -232,7 +233,7 @@ type fillRead struct {
 // of its cache, a fill of its cache holding it, a fill of its own. It returns false when
 // the bytes are not all read, and the error of a failed read of object storage it waited
 // on.
-func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry, lo, hi int64) ([]byte, int, bool, bool, error) {
+func (d *DiskCache) readFills(ctx context.Context, r fillRead, vector *IOVector, lo, hi int64) ([]byte, int, bool, bool, error) {
 	if lo < 0 || hi <= lo {
 		return nil, 0, false, false, nil
 	}
@@ -242,6 +243,7 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 		}
 		return nil, 0, false, false, err
 	}
+	entries := vector.Entries
 	diskPath := d.objectKey(r.filePath)
 	var ranges []cachedRange
 	if !r.index {
@@ -534,7 +536,7 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 		var data []byte
 		var err error = errPrefetchMissed
 		if o != nil {
-			data, err = o.readBytes(ctx, b.start, b.end)
+			data, err = o.readBytes(ctx, vector, b.start, b.end)
 		}
 		release()
 		if err == nil {
@@ -679,17 +681,16 @@ func startInOrder(fills []*cacheFill) {
 	}()
 }
 
-// readDownload reads the bytes of download o from off into dst, once they are written. It
-// reports whether it read them, and whether the download wrote them.
-func readDownload(ctx context.Context, o *objectDownload, off int64, dst []byte) (read, written bool) {
-	if _, ok := o.waitFor(ctx, off, off+int64(len(dst))); !ok {
-		return false, false
-	}
+// readDownload copies bytes already covered by the download.
+func readDownload(o *objectDownload, off int64, dst []byte) error {
 	held, err := o.with(func(f io.ReaderAt) error {
 		_, err := f.ReadAt(dst, off)
 		return err
 	})
-	return held && err == nil, true
+	if !held || err != nil {
+		return errPrefetchMissed
+	}
+	return nil
 }
 
 // errPrefetchMissed is returned by a read of a fill that ended without the bytes.
@@ -1016,12 +1017,9 @@ func (p *cacheFill) release() {
 	}
 }
 
-// readAt waits until p began its download, then reads its bytes [off, off+len(dst)) of
-// the object into dst as they arrive. It returns the error p failed with, ctx's, or
-// errPrefetchMissed when it ended without them.
-// readBytes returns the bytes [off, end) of p once p wrote them; it allocates them only
-// then, so a range past the end of the object is not allocated. It fails as readAt does.
-func (p *cacheFill) readBytes(ctx context.Context, off, end int64) ([]byte, error) {
+// waitBytes holds no file handle while waiting for the requested bytes.
+// The caller holds the fill until it has copied the result.
+func (p *cacheFill) waitBytes(ctx context.Context, v *IOVector, off, end int64) (*objectDownload, error) {
 	if err := p.waitReady(ctx); err != nil {
 		return nil, err
 	}
@@ -1029,21 +1027,23 @@ func (p *cacheFill) readBytes(ctx context.Context, off, end int64) ([]byte, erro
 	if o == nil {
 		return nil, errPrefetchMissed
 	}
-	if _, covered := o.waitFor(ctx, off-p.start, end-p.start); !covered {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := o.failure(off-p.start, end-p.start); err != nil {
-			return nil, err
-		}
+	if _, ok, err := v.waitForDownload(ctx, p, o, off-p.start, end-p.start); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, errPrefetchMissed
 	}
+	return o, nil
+}
+
+// readBytes allocates only after the fill has written the requested bytes.
+func (p *cacheFill) readBytes(ctx context.Context, v *IOVector, off, end int64) ([]byte, error) {
+	o, err := p.waitBytes(ctx, v, off, end)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]byte, end-off)
-	if read, _ := readDownload(ctx, o, off-p.start, out); !read {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, errPrefetchMissed
+	if err := readDownload(o, off-p.start, out); err != nil {
+		return nil, cmp.Or(ctx.Err(), err)
 	}
 	return out, nil
 }
@@ -1061,23 +1061,15 @@ func (p *cacheFill) waitReady(ctx context.Context) error {
 	}
 }
 
+// readAt copies a dependency of a fill worker. Its lifetime belongs to
+// that worker, independent of any foreground reader.
 func (p *cacheFill) readAt(ctx context.Context, off int64, dst []byte) error {
-	if err := p.waitReady(ctx); err != nil {
+	o, err := p.waitBytes(ctx, nil, off, off+int64(len(dst)))
+	if err != nil {
 		return err
 	}
-	o := p.joinableDownload()
-	if o == nil {
-		return errPrefetchMissed
-	}
-	if read, written := readDownload(ctx, o, off-p.start, dst); !read {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// A failure that ended the download before it wrote the bytes fails the read.
-		if err := o.failure(off-p.start, off-p.start+int64(len(dst))); err != nil && !written {
-			return err
-		}
-		return errPrefetchMissed
+	if err := readDownload(o, off-p.start, dst); err != nil {
+		return cmp.Or(ctx.Err(), err)
 	}
 	return nil
 }

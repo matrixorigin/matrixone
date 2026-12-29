@@ -518,6 +518,12 @@ func (o *objectDownload) writtenTo(off, end int64) bool {
 // when end is negative, or ctx ends. It returns the end of the written bytes from off, and
 // false when they do not cover end.
 func (o *objectDownload) waitFor(ctx context.Context, off, end int64) (int64, bool) {
+	return o.waitForRead(ctx, nil, off, end)
+}
+
+// waitForRead starts a foreground budget only when bytes are missing.
+// Only the byte wait inherits the deadline, never the caller or worker.
+func (o *objectDownload) waitForRead(ctx context.Context, v *IOVector, off, end int64) (int64, bool) {
 	o.mu.Lock()
 	covered := func() bool { return end >= 0 && o.availableLocked(off) >= end || end < 0 && o.complete }
 	if covered() || o.ended {
@@ -526,9 +532,25 @@ func (o *objectDownload) waitFor(ctx context.Context, off, end int64) (int64, bo
 		return pos, ok
 	}
 
+	var deadline time.Time
+	if v != nil {
+		deadline = v.downloadDeadline(o, end-off)
+		if !time.Now().Before(deadline) {
+			pos := o.availableLocked(off)
+			o.mu.Unlock()
+			v.downloadTimedOut = true
+			return pos, false
+		}
+	}
 	done := o.idle.wait()
 	ch := o.addWaiterLocked(ctx, off, end)
 	o.mu.Unlock()
+	waitCtx := ctx
+	if v != nil {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	wait := ReadWaitTrackerFromContext(ctx)
 	start := wait.Start()
 	promoted := promotionOf(ctx)
@@ -538,7 +560,7 @@ waiting:
 		select {
 		case duration = <-ch:
 			break waiting
-		case <-ctx.Done():
+		case <-waitCtx.Done():
 			o.mu.Lock()
 			o.removeWaiterLocked(ch)
 			o.mu.Unlock()
@@ -567,7 +589,12 @@ waiting:
 	metric.FSFillWaiterDuration.Observe(duration.Seconds())
 	o.mu.Lock()
 	pos, ok := o.availableLocked(off), covered()
+	live := !o.ended
 	o.mu.Unlock()
+	if v != nil && !ok && live && waitCtx.Err() != nil && ctx.Err() == nil {
+		metric.FSDiskCacheDownloadReadTimedOutCounter.Inc()
+		v.downloadTimedOut = true
+	}
 	return pos, ok
 }
 
@@ -1227,42 +1254,51 @@ func (d *DiskCache) finishDownload(o *objectDownload, p *cacheFill) {
 	o.retire()
 }
 
-// Entries in one disk read share the time spent waiting for the same
-// whole-object download. A larger entry can use the rest of its own budget.
+// downloadReadWait lives for one foreground read. A new download gets a
+// fresh budget, but a new entry or a second cache probe does not.
 type downloadReadWait struct {
 	download *objectDownload
 	started  time.Time
 }
 
-func (w *downloadReadWait) waitFor(ctx context.Context, p *cacheFill, o *objectDownload, off, end int64) (ok, timedOut bool) {
-	if !p.whole || p.index || p.content || requestClassOf(ctx) == backgroundRequest {
-		_, ok = o.waitFor(ctx, off, end)
-		return ok, false
-	}
-	if w.download != o {
-		w.download, w.started = o, time.Now()
+func (v *IOVector) downloadDeadline(o *objectDownload, size int64) time.Time {
+	if v.downloadWait == nil || v.downloadWait.download != o {
+		v.downloadWait = &downloadReadWait{download: o, started: time.Now()}
 	}
 	c := rangeReadCosts.get()
-	cost := time.Duration((c.latency + float64(end-off)/c.bytesPerS) * float64(time.Second))
-	// A fast range read can cost almost nothing. Give a slow whole-object
-	// fill time to serve its readers even then, as for a shared decode fill.
-	deadline := w.started.Add(max(time.Second, cost+200*time.Millisecond))
-	if !time.Now().Before(deadline) {
-		ok = o.writtenTo(off, end)
-		return ok, !ok
+	// A read to EOF has no known transfer size.
+	cost := time.Duration((c.latency + float64(max(size, 0))/c.bytesPerS) * float64(time.Second))
+	// Give slow fills time to serve their readers even on low-latency storage.
+	return v.downloadWait.started.Add(max(time.Second, cost+200*time.Millisecond))
+}
+
+// Only foreground readers of an ordinary, file-backed whole-object fill
+// may switch to their own storage request.
+func (p *cacheFill) boundsReadWait(ctx context.Context, o *objectDownload) bool {
+	return p != nil && p.whole && !p.index && !p.content && !o.memory && requestClassOf(ctx) == foregroundRequest
+}
+
+// waitForDownload is shared by disk probes, the first reader of a fill
+// and range reads joining it later. A nil vector is an internal copy.
+func (v *IOVector) waitForDownload(ctx context.Context, p *cacheFill, o *objectDownload, off, end int64) (written int64, ok bool, err error) {
+	if v != nil && p.boundsReadWait(ctx, o) {
+		written, ok = o.waitForRead(ctx, v, off, end)
+	} else {
+		written, ok = o.waitFor(ctx, off, end)
 	}
-	// Bound just the wait. Neither the download nor the caller's range read
-	// should inherit this deadline.
-	waitCtx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	_, ok = o.waitFor(waitCtx, off, end)
-	return ok, !ok && waitCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+	if ok {
+		return written, true, nil
+	}
+	if end < 0 {
+		end = math.MaxInt64
+	}
+	return written, false, cmp.Or(ctx.Err(), o.failure(off, end))
 }
 
 // readFromDownload tries the file fill of the requested tier at diskPath.
 // It reports a miss if the caller should recheck published files and fall
 // back to a range read after the wait expires.
-func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, wait *downloadReadWait, entry *IOEntry, vector *IOVector, fill *readDecodeFill) (downloading, filled bool, err error) {
+func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, entry *IOEntry, vector *IOVector, fill *readDecodeFill) (downloading, filled bool, err error) {
 	p, o := d.fileFill(diskPath, vector.indexTier, entry.Offset, entry.Offset+entry.Size)
 	if p == nil {
 		if err := joinedFailure(ctx, vector, entry); err != nil {
@@ -1270,7 +1306,7 @@ func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, wait 
 		}
 		return false, false, nil
 	}
-	return d.readDownloadEntry(ctx, p, o, wait, entry, vector, fill)
+	return d.readDownloadEntry(ctx, p, o, entry, vector, fill)
 }
 
 // joinedFailure returns the storage error a fill vector joined ended with for the bytes of
@@ -1299,20 +1335,18 @@ func joinedFailure(ctx context.Context, vector *IOVector, entry *IOEntry) error 
 // readDownloadEntry is readFromDownload of entry from the fill p, whose download is o. A
 // read whose bytes are not written yet promotes p and waits for them. The caller
 // reads any bytes still missing when the wait ends.
-func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *objectDownload, wait *downloadReadWait, entry *IOEntry, vector *IOVector, fill *readDecodeFill) (downloading, filled bool, err error) {
+func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *objectDownload, entry *IOEntry, vector *IOVector, fill *readDecodeFill) (downloading, filled bool, err error) {
 	base := p.start
 	end := entry.Offset + entry.Size
 	if o.writtenTo(entry.Offset-base, end-base) {
 		metric.FSDiskCacheDownloadReadWrittenCounter.Inc()
 	} else {
 		d.promoteObject(p)
-		if ok, timedOut := wait.waitFor(ctx, p, o, entry.Offset-base, end-base); !ok {
-			if err := readFailure(ctx, vector.FilePath, fromSource, cmp.Or(ctx.Err(), o.failure(entry.Offset-base, end-base))); err != nil {
+		if _, ok, waitErr := vector.waitForDownload(ctx, p, o, entry.Offset-base, end-base); !ok {
+			if err := readFailure(ctx, vector.FilePath, fromSource, waitErr); err != nil {
 				return true, false, &failingReadError{err: err}
 			}
-			if timedOut {
-				metric.FSDiskCacheDownloadReadTimedOutCounter.Inc()
-				vector.downloadTimedOut = true
+			if vector.downloadTimedOut {
 				return false, false, nil
 			}
 			metric.FSDiskCacheDownloadReadStoppedCounter.Inc()

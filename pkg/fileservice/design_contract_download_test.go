@@ -247,3 +247,123 @@ func TestStalledWholeDownloadPrefetchFallback(t *testing.T) {
 	require.Same(t, download, fs.diskCache.download(fs.diskCache.objectKey("object")))
 	release()
 }
+
+// The first reader owns the download handle. A timeout must release that
+// handle and leave the admitted background fill free to publish.
+func TestWholeDownloadLeaderFallback(t *testing.T) {
+	fs, storage, data := newDownloadContractFS(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	v := &IOVector{FilePath: "object", Entries: []IOEntry{
+		{Offset: 4096, Size: 13},
+		{Offset: 6 << 20, Size: 17},
+	}}
+	defer v.Release()
+	require.NoError(t, fs.Read(ctx, v))
+	for _, e := range v.Entries {
+		require.Equal(t, data[e.Offset:e.Offset+e.Size], e.Data)
+	}
+	require.EqualValues(t, 1, storage.ranges.Load())
+	require.EqualValues(t, 17, storage.rangeBytes.Load())
+	o := fs.diskCache.download(fs.diskCache.objectKey("object"))
+	require.NotNil(t, o)
+	checkDownloadReadersReleased(t, o)
+	close(storage.release)
+	fs.FlushCache(t.Context())
+	require.FileExists(t, fs.diskCache.wholePath("object", int64(len(data))))
+	probeWaitIdle(t, fs)
+}
+
+// Model an ordinary range read that missed the disk cache before the
+// whole-object fill became visible. Its first join is inside readFills.
+func TestWholeDownloadLateJoinFallback(t *testing.T) {
+	fs, storage, data := newDownloadContractFS(t)
+	v := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | ExactRead, Entries: []IOEntry{
+		{Offset: 2 << 20, Size: 12},
+		{Offset: 6 << 20, Size: 17},
+	}}
+	defer v.Release()
+	require.NoError(t, fs.diskCache.Read(t.Context(), v))
+	require.Equal(t, data[1024:1028], requireReturns(t, storage.readAsync(fs, 1024, 4)))
+	p := fs.diskCache.wholeFill(fs.diskCache.objectKey("object"), false)
+	require.NotNil(t, p)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, fs.readStorage(ctx, v, true, true, false))
+	for _, e := range v.Entries {
+		require.Equal(t, data[e.Offset:e.Offset+e.Size], e.Data)
+	}
+	require.EqualValues(t, 2, storage.ranges.Load())
+	require.EqualValues(t, 29, storage.rangeBytes.Load())
+	checkDownloadReadersReleased(t, p.joinableDownload())
+	p.mu.Lock()
+	holds := p.holds
+	p.mu.Unlock()
+	require.Zero(t, holds)
+	close(storage.release)
+	fs.FlushCache(t.Context())
+	require.FileExists(t, fs.diskCache.wholePath("object", int64(len(data))))
+}
+
+func checkDownloadReadersReleased(t *testing.T, o *objectDownload) {
+	t.Helper()
+	require.NotNil(t, o)
+	o.mu.Lock()
+	waiters, readers := len(o.waiters), o.readers
+	o.mu.Unlock()
+	o.idle.mu.Lock()
+	idle := o.idle.waiting
+	o.idle.mu.Unlock()
+	require.Zero(t, waiters)
+	require.Zero(t, readers)
+	require.Zero(t, idle)
+}
+
+func TestWholeDownloadLeaderNoRoom(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset int64
+		ranges int64
+	}{
+		{"missing", 6 << 20, 1},
+		{"already captured", 4096, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, storage, data := newDownloadContractFS(t)
+			for fs.server.takeFill(0) {
+				defer fs.server.endFill()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			v := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: tc.offset, Size: 17}}}
+			defer v.Release()
+			require.NoError(t, fs.Read(ctx, v))
+			require.Equal(t, data[tc.offset:tc.offset+17], v.Entries[0].Data)
+			require.Equal(t, tc.ranges, storage.ranges.Load())
+			// No one releases the gate. Only stopping the owned worker can
+			// unregister the download and return its request room.
+			require.Eventually(t, func() bool {
+				running, _ := fs.server.counts()
+				return running[foregroundRequest] == 0 && !fs.diskCache.fillsUnderWay("object")
+			}, 5*time.Second, time.Millisecond)
+			require.Equal(t, fs.server.backgroundMax, fillsRunning(fs.server))
+		})
+	}
+}
+
+func TestWholeDownloadLeaderReadToEnd(t *testing.T) {
+	fs, storage, data := newDownloadContractFS(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	offset := int64(len(data) - 37)
+	v := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: offset, Size: -1}}}
+	defer v.Release()
+	require.NoError(t, fs.Read(ctx, v))
+	require.Equal(t, data[offset:], v.Entries[0].Data)
+	require.EqualValues(t, 37, v.Entries[0].Size)
+	require.EqualValues(t, 1, storage.ranges.Load())
+	require.Nil(t, v.downloadWait)
+	require.False(t, v.downloadTimedOut)
+	close(storage.release)
+	probeWaitIdle(t, fs)
+}
