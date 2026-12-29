@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -60,11 +61,58 @@ func (p *PartitionBinder) BindTimeWindowFunc(funcName string, astExpr *tree.Func
 	return nil, moerr.NewInvalidInputf(p.GetContext(), "cannot bind time window functions '%s'", funcName)
 }
 
+const maxHashKeyPartitions = 8192
+
+// Check the complete layout, including live partitions on ADD, before
+// building routing predicates or creating any physical tables.
+func validatePartitionLayout(ctx context.Context, option *tree.PartitionOption) error {
+	_, isRange := option.PartBy.PType.(*tree.RangeType)
+	_, isList := option.PartBy.PType.(*tree.ListType)
+	if !isRange && !isList {
+		count := option.HashKeyPartitionCount()
+		if count > maxHashKeyPartitions {
+			return moerr.NewErrTooManyPartitions(ctx)
+		}
+		if len(option.Partitions) > 0 && uint64(len(option.Partitions)) != count {
+			return moerr.NewParseError(ctx, "Wrong number of partitions defined, mismatch with previous setting")
+		}
+	}
+	names := make(map[string]struct{}, len(option.Partitions))
+	for _, part := range option.Partitions {
+		key := sqlcompat.ToLower(string(part.Name))
+		if _, exists := names[key]; exists {
+			return moerr.NewSameNamePartition(ctx, string(part.Name))
+		}
+		names[key] = struct{}{}
+		switch part.Values.(type) {
+		case *tree.ValuesLessThan:
+			if !isRange {
+				return moerr.NewErrPartitionWrongValues(ctx, "RANGE", "LESS THAN")
+			}
+		case *tree.ValuesIn:
+			if !isList {
+				return moerr.NewErrPartitionWrongValues(ctx, "LIST", "IN")
+			}
+		case nil:
+			if isRange {
+				return moerr.NewErrPartitionRequiresValues(ctx, "RANGE", "LESS THAN")
+			}
+			if isList {
+				return moerr.NewErrPartitionRequiresValues(ctx, "LIST", "IN")
+			}
+		}
+	}
+	return nil
+}
+
 func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.PartitionOption) (*plan.Partition, error) {
+	if err := validatePartitionLayout(ctx, option); err != nil {
+		return nil, err
+	}
 	var defs []*plan.PartitionDef
 	switch method := option.PartBy.PType.(type) {
 	case *tree.HashType:
-		num := option.PartBy.Num
+		num := option.HashKeyPartitionCount()
 		defs = make([]*plan.PartitionDef, int(num))
 		for i := uint64(0); i < num; i++ {
 			expr, err := p.constructHashExpression(
@@ -79,7 +127,10 @@ func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.P
 			defs[i] = &plan.PartitionDef{Def: expr}
 		}
 	case *tree.KeyType:
-		num := option.PartBy.Num
+		if len(method.ColumnList) == 0 {
+			return nil, moerr.NewNotSupportedNoCtx("none-column is not supported in KEY partition")
+		}
+		num := option.HashKeyPartitionCount()
 		defs = make([]*plan.PartitionDef, int(num))
 		for i := uint64(0); i < num; i++ {
 			expr, err := p.constructKeyExpression(
@@ -169,11 +220,11 @@ func (p *PartitionBinder) constructRangeExpression(
 	// - MAXVALUE must be the last partition
 	// - values must be strictly increasing: prev < curr
 	if isMaxValue && position != len(option.Partitions)-1 {
-		return nil, moerr.NewInvalidInput(ctx, "MAXVALUE must be the last RANGE partition")
+		return nil, moerr.NewErrPartitionMaxvalue(ctx)
 	}
 	if position > 0 {
 		if _, prevIsMax := condition2.(*tree.MaxValue); prevIsMax {
-			return nil, moerr.NewInvalidInput(ctx, "MAXVALUE can only appear in the last RANGE partition")
+			return nil, moerr.NewErrPartitionMaxvalue(ctx)
 		}
 		if !isMaxValue {
 			// check strictly increasing: condition2 < condition1
@@ -195,7 +246,7 @@ func (p *PartitionBinder) constructRangeExpression(
 			bs := vector.MustFixedColWithTypeCheck[bool](vec)
 			// constant expression, expect single row true
 			if len(bs) == 0 || !bs[0] {
-				return nil, moerr.NewInvalidInput(ctx, "VALUES LESS THAN value must be strictly increasing for each partition")
+				return nil, moerr.NewErrRangeNotIncreasing(ctx)
 			}
 		}
 	}

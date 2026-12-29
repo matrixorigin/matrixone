@@ -49,6 +49,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/filter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
@@ -2369,7 +2370,11 @@ func TestCompileBuildSideForBroadcastJoinSkipsEmptyCN(t *testing.T) {
 
 func TestCompileBuildSideForBroadcastJoinGroupsDuplicateCN(t *testing.T) {
 	testCompile := NewMockCompile(t)
-	testCompile.cnList = engine.Nodes{{Addr: "cn1:6001", Mcpu: 2}, {Addr: "cn2:6001", Mcpu: 2}}
+	testCompile.cnList = engine.Nodes{
+		{Addr: "cn1:6001", Mcpu: 4},
+		{Addr: "cn2:6001", Mcpu: 4},
+		{Addr: "cn3:6001", Mcpu: 4},
+	}
 	testCompile.addr = "cn1:6001"
 	testCompile.execType = plan2.ExecTypeAP_MULTICN
 	testCompile.anal = &AnalyzeModule{qry: &plan.Query{}}
@@ -2384,10 +2389,11 @@ func TestCompileBuildSideForBroadcastJoinGroupsDuplicateCN(t *testing.T) {
 	rs := []*Scope{
 		generateScopeWithRootOperator(testCompile.proc, []vm.OpType{vm.HashJoin}),
 		generateScopeWithRootOperator(testCompile.proc, []vm.OpType{vm.HashJoin}),
+		generateScopeWithRootOperator(testCompile.proc, []vm.OpType{vm.HashJoin}),
 	}
-	for _, scope := range rs {
-		scope.NodeInfo = engine.Node{Addr: "cn1:6001", Mcpu: 1}
-	}
+	rs[0].NodeInfo = engine.Node{Addr: "cn1:6001", Mcpu: 2}
+	rs[1].NodeInfo = engine.Node{Addr: "cn1:6001", Mcpu: 3}
+	rs[2].NodeInfo = engine.Node{Addr: "cn2:6001", Mcpu: 4}
 
 	testCompile.compileBuildSideForBroadcastJoin(node, rs, []*Scope{buildScope})
 
@@ -2398,7 +2404,12 @@ func TestCompileBuildSideForBroadcastJoinGroupsDuplicateCN(t *testing.T) {
 	dispatchOp, ok := buildScope.RootOp.(*dispatch.Dispatch)
 	require.True(t, ok)
 	require.Len(t, dispatchOp.LocalRegs, 1)
-	require.Empty(t, dispatchOp.RemoteRegs)
+	require.Len(t, dispatchOp.RemoteRegs, 1)
+
+	// Each parallel probe releases its own reference to the CN-local build.
+	require.Equal(t, int32(5), rs[0].PreScopes[1].RootOp.(*hashbuild.HashBuild).JoinMapRefCnt)
+	require.Len(t, rs[2].PreScopes, 1)
+	require.Equal(t, int32(4), rs[2].PreScopes[0].RootOp.(*hashbuild.HashBuild).JoinMapRefCnt)
 }
 
 func generateScopeWithRootOperator(proc *process.Process, operatorList []vm.OpType) *Scope {
