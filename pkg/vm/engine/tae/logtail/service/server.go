@@ -768,25 +768,16 @@ func (s *LogtailServer) getSubLogtailPhase(
 	sendCtx, cancel := context.WithTimeoutCause(collectCtx, sub.timeout, moerr.CauseGetSubLogtailPhase)
 	defer cancel()
 
-	var subErr error
-	defer func() {
-		if subErr != nil {
-			sub.session.unregisterGeneration(sub.tableID, sub.generation)
-		}
-	}()
-	if err := sendCtx.Err(); err != nil {
-		subErr = err
-		return nil, err
-	}
-
 	table := *sub.req.Table
-
 	var tail logtail.TableLogtail
 	var closeCB func()
-	moprobe.WithRegion(ctx, moprobe.SubscriptionPullLogTail, func() {
-		tail, closeCB, subErr = s.logtailer.TableLogtail(sendCtx, table, from, to)
-		subErr = moerr.AttachCause(sendCtx, subErr)
-	})
+	subErr := sendCtx.Err()
+	if subErr == nil {
+		moprobe.WithRegion(ctx, moprobe.SubscriptionPullLogTail, func() {
+			tail, closeCB, subErr = s.logtailer.TableLogtail(sendCtx, table, from, to)
+			subErr = moerr.AttachCause(sendCtx, subErr)
+		})
+	}
 	if subErr == nil && sendCtx.Err() != nil {
 		subErr = sendCtx.Err()
 	}
@@ -803,10 +794,9 @@ func (s *LogtailServer) getSubLogtailPhase(
 		}
 		subErrMsg := fmt.Sprintf("fail to fetch table total logtail:%s", subErr.Error())
 
-		if err := sub.session.SendErrorResponse(
-			sendCtx, table, subErrCode, subErrMsg,
+		if err := sub.session.failSubscription(
+			sub.tableID, sub.generation, table, subErrCode, subErrMsg,
 		); err != nil {
-			err = moerr.AttachCause(sendCtx, err)
 			s.logger.Error("fail to send error response", zap.Error(err))
 		}
 		return nil, subErr
