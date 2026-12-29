@@ -710,3 +710,88 @@ func TestIntegerAssignment15345R4Wire(t *testing.T) {
 		})
 	})
 }
+
+func TestIntegerAssignment15345R5Wire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, query string, args ...any) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query, args...)
+			require.NoError(t, err, query)
+		}
+		scalar := func(t *testing.T, query string) int64 {
+			t.Helper()
+			var n int64
+			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&n), query)
+			return n
+		}
+		exec(t, "CREATE TABLE r4_boundary(v BIGINT UNSIGNED)")
+		exec(t, "SET @f=CAST(100000008 AS FLOAT), @s='100000010', @i=7, @text7='7'")
+		const joined = "SELECT DISTINCT d.x FROM (SELECT ? AS x UNION ALL SELECT ?) d CROSS JOIN (SELECT 1 AS k) j"
+		const values = "SELECT DISTINCT x FROM (VALUES ROW(?), ROW(?)) AS d(x)"
+		const nested = "SELECT DISTINCT x FROM (" + values + ") n"
+		const predicate = " WHERE CAST(nextval('r4_boundary_seq') AS SIGNED) = 2"
+		// The FLOAT and string markers have identical visible text. No second
+		// distinct row exists to consume sequence value 2 or change the target.
+		for _, tc := range []struct {
+			name, verb, source string
+			binary, update     bool
+		}{
+			{"join", "INSERT IGNORE", joined, false, false},
+			{"strict", "INSERT", joined, false, false},
+			{"values", "INSERT IGNORE", values, false, false},
+			{"nested", "INSERT", nested, false, false},
+			{"binary", "INSERT IGNORE", joined, true, false},
+			{"update", "UPDATE", joined, false, true},
+			{"update_ignore", "UPDATE IGNORE", joined, false, true},
+			{"update_binary", "UPDATE IGNORE", values, true, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "DELETE FROM r4_boundary")
+				exec(t, "CREATE SEQUENCE r4_boundary_seq START WITH 1")
+				defer exec(t, "DROP SEQUENCE r4_boundary_seq")
+				source := "SELECT q.x FROM (" + tc.source + ") q" + predicate
+				query := tc.verb + " INTO r4_boundary " + source
+				params := "@f,@s"
+				if tc.update {
+					exec(t, "INSERT INTO r4_boundary VALUES (42)")
+					params = "@i,@text7"
+					query = tc.verb + " r4_boundary t CROSS JOIN (" + source + ") u SET t.v=u.x"
+				}
+				if tc.binary {
+					exec(t, query, int64(7), "7")
+				} else {
+					exec(t, "PREPARE p FROM '"+strings.ReplaceAll(query, "'", "''")+"'")
+					defer exec(t, "DEALLOCATE PREPARE p")
+					exec(t, "EXECUTE p USING "+params)
+				}
+				require.Zero(t, wire.LastWarningCount(t))
+				count := scalar(t, "SELECT COUNT(*) FROM r4_boundary")
+				cursor := scalar(t, "SELECT currval('r4_boundary_seq')")
+				if tc.update {
+					require.EqualValues(t, 1, count)
+					require.EqualValues(t, 42, scalar(t, "SELECT v FROM r4_boundary"), "currval=%d", cursor)
+				} else {
+					require.Zero(t, count, "currval=%d", cursor)
+				}
+				require.EqualValues(t, 1, cursor)
+			})
+		}
+		t.Run("warning_per_distinct_row", func(t *testing.T) {
+			exec(t, "DELETE FROM r4_boundary")
+			exec(t, "INSERT IGNORE INTO r4_boundary SELECT q.x FROM ("+joined+") q WHERE CAST(CONCAT(q.x,'x') AS SIGNED)>0", int64(7), "7")
+			require.EqualValues(t, 1, wire.LastWarningCount(t))
+			warnings := readShowWarnings(t, ctx, conn)
+			require.Len(t, warnings, 1)
+			require.EqualValues(t, 1292, warnings[0].Code)
+			require.Contains(t, warnings[0].Message, "7x")
+			require.EqualValues(t, 1, scalar(t, "SELECT COUNT(*) FROM r4_boundary WHERE v=7"))
+		})
+		t.Run("pure_visible_key", func(t *testing.T) {
+			exec(t, "DELETE FROM r4_boundary")
+			exec(t, "INSERT INTO r4_boundary SELECT q.x FROM ("+joined+") q WHERE q.x='7'", int64(7), "8")
+			require.Zero(t, wire.LastWarningCount(t))
+			require.EqualValues(t, 1, scalar(t, "SELECT COUNT(*) FROM r4_boundary"))
+			require.EqualValues(t, 7, scalar(t, "SELECT v FROM r4_boundary"))
+		})
+	})
+}

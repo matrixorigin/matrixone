@@ -176,6 +176,31 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		node.Children[0] = childID
 		return originalNodeID, filters
 
+	case plan.Node_DISTINCT:
+		// Late-lowered DISTINCT shares its input projection's tag. Only the
+		// visible keys are equal across duplicates. Trailing aggregate payloads
+		// and predicates with observable evaluations must see surviving rows.
+		input := builder.qry.Nodes[node.Children[0]]
+		var keys map[[2]int32]bool
+		width := len(input.ProjectList) - len(node.AggList)
+		if len(filters) > 0 && width > 0 && input.NodeType == plan.Node_PROJECT && len(input.BindingTags) == 1 {
+			keys = make(map[[2]int32]bool, width)
+			for i := range width {
+				keys[[2]int32{input.BindingTags[0], int32(i)}] = true
+			}
+		}
+		for _, filter := range filters {
+			if len(keys) == 0 || evaluationCountMatters(filter) || scalarResultMayChangeWhenRepeated(filter) ||
+				!exprColRefsSubsetOfIncludingLists(filter, keys) {
+				cantPushdown = append(cantPushdown, filter)
+			} else {
+				canPushdown = append(canPushdown, filter)
+			}
+		}
+		childID, residual := builder.pushdownFilters(node.Children[0], canPushdown, separateNonEquiConds)
+		node.Children[0] = childID
+		cantPushdown = append(cantPushdown, residual...)
+
 	case plan.Node_AGG:
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]

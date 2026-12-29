@@ -103,3 +103,58 @@ func TestIntegerAssignment15345GeneratedCastCompatibility(t *testing.T) {
 	stored.GetF().SyntaxExplicitCast = true
 	require.Same(t, stored, builder.applyGeneratedColumnAssignmentCast(stored, true))
 }
+
+func TestIntegerAssignment15345DistinctPredicateBoundary(t *testing.T) {
+	b := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true), false, false)
+	scan, project := b.genNewBindTag(), b.genNewBindTag()
+	num := Type{Id: int32(types.T_int64)}
+	str := Type{Id: int32(types.T_varchar), Width: 32}
+	bind := func(name string, args ...*Expr) *Expr {
+		t.Helper()
+		expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), name, args)
+		require.NoError(t, err)
+		return expr
+	}
+	key := GetColExpr(str, project, 0)
+	marker := GetColExpr(num, project, 1)
+	distinct := &Node{NodeType: planpb.Node_DISTINCT, Children: []int32{1}, AggList: []*Expr{bind("min", DeepCopyExpr(marker))}}
+	b.qry.Nodes = []*Node{
+		{NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{scan}},
+		{NodeType: planpb.Node_PROJECT, BindingTags: []int32{project}, Children: []int32{0},
+			ProjectList: []*Expr{GetColExpr(str, scan, 0), GetColExpr(num, scan, 1)}},
+		distinct,
+	}
+	cast, err := appendExplicitCastBeforeExpr(b.GetContext(), DeepCopyExpr(key), num)
+	require.NoError(t, err)
+	keep := []*Expr{
+		bind("isnotnull", bind("nextval", MakePlan2StringConstExprWithType("s"))),
+		bind(">", bind("rand"), makePlan2Float64ConstExprWithType(0.5)),
+		bind("isnotnull", bind("uuid")),
+		bind(">", cast, makePlan2Int64ConstExprWithType(0)),
+		bind(">", marker, makePlan2Int64ConstExprWithType(1)),
+	}
+	pure := bind("isnotnull", key)
+	root, remaining := b.pushdownFilters(2, append([]*Expr{pure}, keep...), false)
+	require.EqualValues(t, 2, root)
+	require.Equal(t, keep, remaining)
+	require.Equal(t, project, marker.GetCol().RelPos)
+	require.Empty(t, distinct.FilterList)
+	require.Equal(t, []int32{1}, distinct.Children)
+	require.Len(t, b.qry.Nodes[0].FilterList, 1)
+	require.Equal(t, scan, b.qry.Nodes[0].FilterList[0].GetF().Args[0].GetCol().RelPos)
+
+	// A key predicate blocked by the input projection must also survive.
+	b.qry.Nodes[1].Limit = makePlan2Int64ConstExprWithType(1)
+	blocked := bind("isnotnull", GetColExpr(str, project, 0))
+	_, remaining = b.pushdownFilters(2, []*Expr{blocked}, true)
+	require.Equal(t, []*Expr{blocked}, remaining)
+	require.Equal(t, []int32{1}, distinct.Children)
+	b.qry.Nodes[1].Limit = nil
+
+	// The same boundary can survive without any payload over a VALUES input.
+	distinct.AggList = nil
+	b.qry.Nodes[0] = &Node{NodeType: planpb.Node_VALUE_SCAN}
+	_, remaining = b.pushdownFilters(2, keep[:3], true)
+	require.Equal(t, keep[:3], remaining)
+	require.Equal(t, []int32{1}, distinct.Children)
+}
