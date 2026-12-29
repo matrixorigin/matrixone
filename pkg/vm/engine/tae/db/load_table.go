@@ -19,8 +19,12 @@ import (
 	"context"
 	"slices"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+
+	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -74,4 +78,29 @@ func (db *DB) TableVersion(
 	defer txn.Rollback(ctx)
 	loader := catalog.TableLoader{Scan: tables.ScanSysTableByKey}
 	return loader.Version(ctx, txn, database, account, name, id)
+}
+
+// TableIDs returns the IDs of all tables.
+func (db *DB) TableIDs(ctx context.Context) (*roaring64.Bitmap, error) {
+	txn, err := db.StartTxn(nil)
+	if err != nil {
+		return nil, err
+	}
+	defer txn.Rollback(ctx)
+	system, err := db.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	if err != nil {
+		return nil, err
+	}
+	table, err := system.GetTableEntryByID(pkgcatalog.MO_TABLES_ID)
+	if err != nil {
+		return nil, err
+	}
+	ids := roaring64.New()
+	if err = tables.ScanSysTableColumn(ctx, table, txn, pkgcatalog.SystemRelAttr_ID, func(values *vector.Vector, row int) error {
+		ids.Add(vector.GetFixedAtNoTypeCheck[uint64](values, row))
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }

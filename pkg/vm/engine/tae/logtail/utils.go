@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/intervals"
@@ -170,6 +171,9 @@ func GlobalCheckpointDataFactory(
 	fs fileservice.FileService,
 ) func(c *catalog.Catalog) (*CheckpointData_V2, error) {
 	return func(c *catalog.Catalog) (data *CheckpointData_V2, err error) {
+		if c.HasUnloadedTables() {
+			return nil, moerr.NewInternalErrorNoCtx("the catalog does not have all tables for a global checkpoint")
+		}
 		collector := NewGlobalCollector_V2(fs, end, versionInterval)
 		defer collector.Close()
 		if err = collector.Collect(c); err != nil {

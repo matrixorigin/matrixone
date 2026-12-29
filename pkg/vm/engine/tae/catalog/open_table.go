@@ -17,7 +17,10 @@ package catalog
 import (
 	"context"
 	"strconv"
+	"sync"
+	"sync/atomic"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"golang.org/x/sync/singleflight"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
@@ -32,11 +35,17 @@ type TableSource interface {
 	LoadTable(ctx context.Context, db *DBEntry, account uint32, name string, id uint64) (*TableEntry, error)
 	// TableVersion returns the schema version of a table in a snapshot.
 	TableVersion(ctx context.Context, db *DBEntry, account uint32, name string, id uint64, snapshot types.TS) (uint32, error)
+	// TableIDs returns the IDs of all tables.
+	TableIDs(ctx context.Context) (*roaring64.Bitmap, error)
 }
 
 type tableOpener struct {
 	source TableSource
 	loads  singleflight.Group
+
+	// unloading is held to unload tables, and shared by KeepTables.
+	unloading sync.RWMutex
+	unloaded  atomic.Bool
 }
 
 // SetTableSource is called once, before the catalog is used.
@@ -174,6 +183,52 @@ func (e *DBEntry) publishLoadedTable(table *TableEntry) error {
 	return nil
 }
 
+// KeepTables stops the unloading of tables until release is called. It is for
+// code that visits all open tables with changes since some checkpoint.
+func (catalog *Catalog) KeepTables() (release func()) {
+	catalog.opener.unloading.RLock()
+	return catalog.opener.unloading.RUnlock
+}
+
+// HasUnloadedTables tells if tables were unloaded since the start. Then a visit
+// of the catalog does not see all tables.
+func (catalog *Catalog) HasUnloadedTables() bool {
+	return catalog.opener.unloaded.Load()
+}
+
+// TableLookup tells which tables exist, open or not. It is for work on many
+// tables: it reads the IDs of all tables once, when the first one is not open.
+// It must be used only for tables that were created before it.
+type TableLookup struct {
+	catalog *Catalog
+	ids     *roaring64.Bitmap
+}
+
+func (catalog *Catalog) NewTableLookup() *TableLookup {
+	return &TableLookup{catalog: catalog}
+}
+
+// Get returns the entry of the table if it is open. An open table may be dropped.
+// If it is not open, exists tells if there is such a table.
+func (l *TableLookup) Get(ctx context.Context, db *DBEntry, id uint64) (table *TableEntry, exists bool, err error) {
+	if table, err = db.GetTableEntryByID(id); err == nil {
+		return table, true, nil
+	}
+	if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		return nil, false, err
+	}
+	// Without unloading, all tables are open.
+	if !l.catalog.HasUnloadedTables() {
+		return nil, false, nil
+	}
+	if l.ids == nil {
+		if l.ids, err = l.catalog.opener.source.TableIDs(ctx); err != nil {
+			return nil, false, err
+		}
+	}
+	return nil, l.ids.Contains(id), nil
+}
+
 // UnloadTable removes the entry of a table from the catalog, but not the table.
 // It returns false if the table is pinned or always open. The caller must know
 // that everything in the entry is also in finished checkpoints.
@@ -181,12 +236,16 @@ func (e *DBEntry) UnloadTable(table *TableEntry) bool {
 	if e.isSys && table.ID <= pkgcatalog.MO_RESERVED_MAX {
 		return false
 	}
+	e.catalog.opener.unloading.Lock()
+	defer e.catalog.opener.unloading.Unlock()
 	e.Lock()
 	defer e.Unlock()
 	node := e.entries[table.ID]
 	if node == nil || node.GetPayload() != table || !table.pins.CompareAndSwap(0, unloadedTable) {
 		return false
 	}
+	// Set this first: who does not find the entry must know that it may exist.
+	e.catalog.opener.unloaded.Store(true)
 	e.removeEntryLocked(table, node)
 	return true
 }

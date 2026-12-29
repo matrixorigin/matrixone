@@ -391,6 +391,57 @@ func ScanSysTableByKey(
 	return context.Cause(ctx)
 }
 
+// ScanSysTableColumn visits the values of one column in all visible rows, one
+// block at a time. The callback must copy anything it retains.
+func ScanSysTableColumn(
+	ctx context.Context,
+	entry *catalog.TableEntry,
+	readTxn txnif.AsyncTxn,
+	column string,
+	visit func(values *vector.Vector, row int) error,
+) error {
+	schema := entry.GetLastestSchema(false)
+	idx := schema.GetColIdx(column)
+	if idx < 0 {
+		return moerr.NewInternalErrorf(ctx, "system table %d has no column %s", entry.ID, column)
+	}
+	scanBlock := func(id *objectio.Blockid) error {
+		var bat *batch.BatchWithDeletes
+		defer func() {
+			if bat != nil {
+				bat.Close()
+			}
+		}()
+		if err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, []int{idx}, id, engine.CheckpointAllocator); err != nil || bat == nil {
+			return err
+		}
+		for row := range bat.Length() {
+			if bat.IsDeleted(row) {
+				continue
+			}
+			if err := visit(bat.Vecs[0], row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	it := entry.MakeDataVisibleObjectIt(readTxn)
+	defer it.Release()
+	for it.Next() {
+		obj := it.Item()
+		for block := range obj.BlockCnt() {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			id := objectio.NewBlockidWithObjectID(obj.ID(), uint16(block))
+			if err := scanBlock(&id); err != nil {
+				return err
+			}
+		}
+	}
+	return context.Cause(ctx)
+}
+
 // blocksByKey tells which blocks of an object can have the key in a column.
 func blocksByKey(ctx context.Context, obj *catalog.ObjectEntry, col *catalog.ColDef, key []byte) (func(block int) bool, error) {
 	mayHave := func(zm index.ZM) bool {
