@@ -79,7 +79,6 @@ func (s *store) doRead(ctx context.Context, request *txn.TxnRequest, response *t
 		return err
 	}
 	defer lease.release()
-	prepareResponse(request, response)
 	if err := lease.service.Read(lease.ctx, request, response); err != nil {
 		if ctxErr := context.Cause(ctx); ctxErr != nil {
 			return ctxErr
@@ -102,7 +101,6 @@ func (s *store) doWrite(ctx context.Context, request *txn.TxnRequest, response *
 		return err
 	}
 	defer lease.release()
-	prepareResponse(request, response)
 	return lease.service.Write(lease.ctx, request, response)
 }
 
@@ -112,7 +110,6 @@ func (s *store) doDebug(ctx context.Context, request *txn.TxnRequest, response *
 		return err
 	}
 	defer lease.release()
-	prepareResponse(request, response)
 	return lease.service.Debug(lease.ctx, request, response)
 }
 
@@ -126,7 +123,6 @@ func (s *store) handleCommit(ctx context.Context, request *txn.TxnRequest, respo
 		return err
 	}
 	defer lease.release()
-	prepareResponse(request, response)
 	return lease.service.Commit(lease.ctx, request, response)
 }
 
@@ -136,7 +132,6 @@ func (s *store) handleRollback(ctx context.Context, request *txn.TxnRequest, res
 		return err
 	}
 	defer lease.release()
-	prepareResponse(request, response)
 	return lease.service.Rollback(lease.ctx, request, response)
 }
 
@@ -156,6 +151,7 @@ func (s *store) acquireTNReplica(
 	request *txn.TxnRequest,
 	response *txn.TxnResponse,
 ) (*txnServiceLease, error) {
+	prepareResponse(request, response)
 	r := s.validTNShard(ctx, request, response)
 	if r == nil {
 		return nil, nil

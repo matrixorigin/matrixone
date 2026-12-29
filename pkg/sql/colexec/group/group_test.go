@@ -2444,13 +2444,28 @@ func TestGroupedOrderedPercentileSpill(t *testing.T) {
 
 func TestDistinctGroupConcatUsesConfiguredSpillThreshold(t *testing.T) {
 	var ctr container
-	ctr.setSpillMem(123)
+	ctr.setSpillMem(123, 2)
 	require.Equal(t, int64(123), ctr.spillMem)
 	require.False(t, ctr.autoSpill)
 
-	ctr.setSpillMem(0)
-	require.Positive(t, ctr.spillMem)
+	ctr.setSpillMem(0, 0)
+	threshold := ctr.spillMem
+	require.GreaterOrEqual(t, threshold, colexec.AutoSpillTarget(0))
 	require.True(t, ctr.autoSpill)
+
+	ctr.setSpillMem(0, 3)
+	require.Equal(t, threshold/3, ctr.spillMem)
+	require.True(t, ctr.autoSpill)
+
+	// A final merge registers as a single lane. Recomputing its target
+	// must not give it the entire trigger shared with the two partials.
+	gen, err := process.MustNewExecutionResourceBudget(1<<60, 1<<60).OpenGeneration(1)
+	require.NoError(t, err)
+	defer gen.Close()
+	ctr.budget, ctr.mtyp = gen, H8
+	require.NoError(t, ctr.ensureMemoryGrowthParticipant(1))
+	defer ctr.releaseMemoryGrowthParticipant()
+	require.Equal(t, threshold/3, ctr.spillMem)
 }
 
 func TestH0OrderedGroupConcatSpillsIndependently(t *testing.T) {

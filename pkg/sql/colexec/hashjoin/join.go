@@ -887,7 +887,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 		return moerr.NewInternalErrorNoCtx("hash join: a membership build map needs a key-only probe")
 	}
 	if ctr.itr == nil && membership == nil {
-		ctr.itr = ctr.mp.NewIterator()
+		ctr.itr = ctr.newProbeIterator(hashJoin)
 	}
 	if hashJoin.extremum != nil {
 		if err := hashJoin.offerExtremum(result); err != nil || ctr.leftBat == nil {
@@ -2421,4 +2421,15 @@ func fixedColumns(keys []*plan.Expr) bool {
 	return colexec.PlainColumns(keys) && !slices.ContainsFunc(keys, func(key *plan.Expr) bool {
 		return types.T(key.Typ.Id).ToType().IsVarlen()
 	})
+}
+
+// Choose once. A single chunk would pay for selection without reusing
+// the scratch allocated by the first Find. Spilled buckets stay generic.
+func (ctr *container) newProbeIterator(hashJoin *HashJoin) hashmap.Iterator {
+	it := ctr.mp.NewIterator()
+	if len(ctr.eqCondVecs) == 2 && ctr.leftBat.RowCount() > hashmap.UnitLimit && ctr.spillEngine == nil &&
+		hashJoin.ProbesBuildKeyOnly() && !hashJoin.NullAwareOuter && !hashJoin.NullAwareList {
+		return hashmap.WithInt64PairLookup(it, ctr.eqCondVecs)
+	}
+	return it
 }

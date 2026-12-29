@@ -32,6 +32,41 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func BenchmarkNewCatalogTableWithPrimaryKey(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		s := NewEmptySchema("test")
+		if err := s.AppendPKCol("id", types.T_int64.ToType(), 0); err != nil {
+			b.Fatal(err)
+		}
+		if err := s.Finalize(false); err != nil {
+			b.Fatal(err)
+		}
+		NewTableEntryWithTableId(nil, s, nil, nil, 42)
+	}
+}
+
+func TestSortKeyIndexMembership(t *testing.T) {
+	key := NewSortKey()
+	require.False(t, key.HasColumn(0))
+	first := &ColDef{Idx: 0, SortIdx: 1}
+	require.True(t, key.AddDef(first))
+	require.True(t, key.HasColumn(0))
+	require.False(t, key.AddDef(&ColDef{Idx: 0, Primary: true}))
+	require.False(t, key.IsPrimary())
+
+	require.True(t, key.AddDef(&ColDef{Idx: 5, SortIdx: 0, Primary: true}))
+	require.True(t, key.IsPrimary())
+	require.Equal(t, 5, key.GetDef(0).Idx)
+	require.Same(t, first, key.GetDef(1))
+	require.True(t, key.HasColumn(0))
+	require.True(t, key.HasColumn(5))
+	require.False(t, key.HasColumn(1))
+	require.False(t, key.AddDef(&ColDef{Idx: 0}))
+	require.False(t, key.AddDef(&ColDef{Idx: 5}))
+	require.Equal(t, 2, key.Size())
+}
+
 func TestSchemaReplayPreservesCaseVariantColumns(t *testing.T) {
 	legacy := NewEmptySchema("duplicate_column_case_replayed")
 	legacy.ColDefs = []*ColDef{

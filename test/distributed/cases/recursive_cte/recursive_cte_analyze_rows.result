@@ -205,4 +205,30 @@ Project  𝄀
                     ->  Sink Scan  𝄀
                           DataSource: Plan 0  𝄀
                           Analyze: timeConsumed=0ms waitTime=0ms inputRows=0 outputRows=3 (min=3, max=3) InputSize=0 bytes OutputSize=12 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=12 bytes (min=12 bytes, max=12 bytes)
+create table links(a bigint,b bigint);
+insert into links values (1,1),(1,2),(1,2),(2,1),(2,3),(2,null),(null,4),(3,3);
+set @saved_limit = @@cte_max_recursion_depth;
+set cte_max_recursion_depth = 4;
+prepare shortest from 'with recursive r(v,d) as (select cast(1 as bigint),0 union select b,d+1 from r join links on a=v where d<4) select v,min(d) as hops from r group by v order by v';
+execute shortest;
+➤ v[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+null  ¦  2  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  2
+set cte_max_recursion_depth = 2;
+execute shortest;
+recursive level out of range
+set cte_max_recursion_depth = 4;
+execute shortest;
+➤ v[-5,64,0]  ¦  hops[-5,64,0]  𝄀
+null  ¦  2  𝄀
+1  ¦  0  𝄀
+2  ¦  1  𝄀
+3  ¦  2
+deallocate prepare shortest;
+set cte_max_recursion_depth = @saved_limit;
+with recursive r(v,d) as (select cast(1 as bigint),0 union select b,d+1 from r join links on a=v where d<4) select min(d) as hops,count(*) as visits from r where v=1;
+➤ hops[-5,64,0]  ¦  visits[-5,64,0]  𝄀
+0  ¦  5
 drop database recursive_cte_analyze_rows;
