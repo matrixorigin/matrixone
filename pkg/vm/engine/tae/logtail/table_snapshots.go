@@ -122,7 +122,9 @@ type liveTables struct {
 	// accounts, so tables of another account than the one here are in otherAccounts.
 	accounts      map[uint64]uint32
 	otherAccounts map[uint64]uint32
-	// infos has the tables for which more must be known.
+	// infos has the tables for which more must be known: some of mo_catalog, and
+	// in a database with a PITR of a table, those with a parent or with a logical ID
+	// that is not their own ID.
 	infos map[uint64]*tableInfo
 	// snapshotTables has the database of the tables with a snapshot of a single
 	// table, by the ID that the snapshot has.
@@ -216,8 +218,8 @@ func (t *TableSnapshots) load(ctx context.Context) error {
 		} else if first != account {
 			live.otherAccounts[tid] = account
 		}
-		info := &tableInfo{accountID: account, dbID: dbID, tid: tid}
 		if dbID == catalog2.MO_CATALOG_ID {
+			info := &tableInfo{accountID: account, dbID: dbID, tid: tid}
 			info.pk = types.Tuple{account, catalog2.MO_CATALOG, bat.Vecs[3].GetStringAt(row)}.ErrString(nil)
 			if info.needsAllTenantSnapshots() || info.isDatabaseRestoreCatalog() {
 				live.infos[tid] = info
@@ -249,12 +251,16 @@ func (t *TableSnapshots) load(ctx context.Context) error {
 				return err
 			}
 			tid := vector.GetFixedAtNoTypeCheck[uint64](bat.Vecs[0], row)
+			logicalID := pitrLogicalID(bat.Vecs[3], row)
+			if parent == 0 && (logicalID == 0 || logicalID == tid) {
+				return nil // the table itself is all that a PITR can have
+			}
 			info := live.infos[tid]
 			if info == nil {
 				info = &tableInfo{accountID: vector.GetFixedAtNoTypeCheck[uint32](bat.Vecs[2], row), dbID: dbID, tid: tid}
 				live.infos[tid] = info
 			}
-			info.owner = pitrOwnership{parentID: parent, logicalID: pitrLogicalID(bat.Vecs[3], row)}
+			info.owner = pitrOwnership{parentID: parent, logicalID: logicalID}
 			return nil
 		}); err != nil {
 			return err

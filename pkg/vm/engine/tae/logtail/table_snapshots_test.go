@@ -17,6 +17,8 @@ package logtail
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -152,6 +154,27 @@ func TestProtectionOfLiveTables(t *testing.T) {
 		require.Equal(t, want.pitr, bound, tid)
 	}
 	require.Equal(t, 3, calls) // one more for the database under the PITR
+	infos := func(lookup *TableSnapshots) (ids []uint64) {
+		return slices.Sorted(maps.Keys(lookup.live.infos))
+	}
+	require.Equal(t, []uint64{1002, 1004, 1005}, infos(lookup))
+
+	// Other tables of this database are not in infos. A table that replaced
+	// another one is, because the PITR can have its logical ID.
+	more := slices.Clone(tables)
+	for id := uint64(2000); id < 2100; id++ {
+		more = append(more, liveTable{id: id, db: 100, logicalID: id, account: 1, name: "sibling"})
+	}
+	more = append(more, liveTable{id: 2100, db: 100, account: 1, name: "without logical ID"})
+	more = append(more, liveTable{id: 2101, db: 100, logicalID: 1001, account: 1, name: "replaced"})
+	siblings := sm.TableSnapshots(info, pitr, scanOf(t, new(int), more...))
+	for tid, want := range map[uint64]types.TS{1001: ts(5), 1002: ts(5), 2000: {}, 2100: {}, 2101: ts(5)} {
+		snapshots, bound, err := siblings.Get(ctx, 100, tid)
+		require.NoError(t, err)
+		require.Equal(t, []types.TS{ts(10), ts(30)}, snapshots, tid)
+		require.Equal(t, want, *bound, tid)
+	}
+	require.Equal(t, []uint64{1002, 1004, 1005, 2101}, infos(siblings))
 	snapshots, bound, err = lookup.Get(ctx, 100, 9999)
 	require.NoError(t, err)
 	require.Empty(t, snapshots)
