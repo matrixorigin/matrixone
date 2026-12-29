@@ -207,7 +207,9 @@ A dropped table stays open until a global checkpoint no longer contains it. The 
 
 **Streaming the global checkpoint.** The unit is a *run*: one data file of one checkpoint. A run is sorted by the encoded key (table ID, object type, object ID, deleted). A checkpoint with several files is several runs and is not sorted as a whole, so nothing may assume that. A run is read block by block, and the reader checks that keys do not go backwards.
 
-The merge has a heap with the current key of each run. It takes all rows of one object together; equal keys are ordered from the oldest checkpoint to the newest. It writes the object with its newest statistics, first the creation and then the deletion if there is one. It keeps the same rows as `GlobalCollector_V2`: it leaves out objects deleted before the version threshold, and all objects of tables and databases dropped before it. The second condition uses the set of dropped tables. The rows go through the same writer as today, so the file format, the order within files and the index of table ranges do not change.
+A run is opened only when the merge reaches its first key, which is in the statistics of the file (the zone map of the sort key), and closed after its last row. The zone map may have only a prefix of the key; a prefix is not larger than the key, so a run is never opened too late.
+
+The merge has a heap with the current key of each open run. It takes all rows of one object together; equal keys are ordered from the oldest checkpoint to the newest. It writes the object with its newest statistics, first the creation and then the deletion if there is one. It keeps the same rows as `GlobalCollector_V2`: it leaves out objects deleted before the version threshold, and all objects of tables and databases dropped before it. The second condition uses the set of dropped tables. The rows go through the same writer as today, so the file format, the order within files and the index of table ranges do not change.
 
 The input must cover all time up to the new checkpoint: one global checkpoint, or the beginning of time, and all incremental ones after it without a gap. If there is a gap, an old checkpoint format, or keys out of order, the TN visits every table as before. When 4.4 unloads tables, that visit reads the missing ones from the checkpoints. An unreadable checkpoint is then an error, and the old checkpoints and the log are kept.
 
@@ -215,12 +217,20 @@ Memory of one global checkpoint:
 
 | Part | Bound |
 | --- | --- |
-| Input | one block (at most 8,192 rows) for each run. The number of runs is limited by the number of incremental checkpoints that trigger a global one, and by file size |
+| Input, open runs | one block (at most 8,192 rows, about 2 MB) for each run that is open at the same time, see below |
+| Input, list of runs | the statistics of each file, about 200 bytes. A file has up to 512 MB of rows |
 | Output rows | the writer's buffer, which has a fixed size |
 | Dropped tables | recent drops only |
 | Index of table ranges | **not constant**: one row of about 210 bytes for each combination of table, object type and output file |
 
-The last part is the only one that grows with the number of tables. The format has the whole index in one block, sorted by table ID, and readers find a table by searching that block. So the writer must have it complete in memory, and splitting it would change the format. It is needed only while the checkpoint is written: about 200 MB for 1M tables with data, more with indexes and tombstones. Most of a row is the statistics of the output file, which are the same for all tables in that file. Storing those bytes once for each file reduces a row to about 80 bytes, and the block stays readable for existing code. This is part of 4.2.2. The memory is allocated from the checkpoint allocator, and counted there, not in the budget for open tables.
+Runs are open at the same time only if their key ranges overlap:
+
+- The files of a global checkpoint that was written by a merge do not overlap, because the merge writes in key order. However many files it has, one is open at a time. This is the only input that grows with the catalog.
+- The files of an incremental checkpoint, and of a global one written by visiting all tables, can overlap, because the writer sorts each file separately. All of them can be open at once. For incremental checkpoints, their number depends on the changes since the last global checkpoint, not on the catalog. The other case happens once after an upgrade or a fallback: 10 GB of rows are 20 files, or 40 MB.
+
+This cost is accepted, not bounded by a constant: a limit on open runs would need merges in several passes with temporary files, to save a few MB in a rare case. The log of each global checkpoint has the largest number of runs that were open, so that an unexpected value is seen.
+
+The index is the only part that grows with the number of tables. The format has the whole index in one block, sorted by table ID, and readers find a table by searching that block. So the writer must have it complete in memory, and splitting it would change the format. It is needed only while the checkpoint is written: about 200 MB for 1M tables with data, more with indexes and tombstones. Most of a row is the statistics of the output file, which are the same for all tables in that file. Storing those bytes once for each file reduces a row to about 80 bytes, and the block stays readable for existing code. This is part of 4.2.2. The memory is allocated from the checkpoint allocator, and counted there, not in the budget for open tables.
 
 Acceptance of the merge:
 
@@ -228,7 +238,10 @@ Acceptance of the merge:
 - For each table, reading the merged checkpoint through its index gives the same objects as reading the other one.
 - Restart from a merged checkpoint gives the same catalog.
 - A gap, an old format and unsorted input are detected.
-- Peak memory of the merge without the index does not depend on the number of tables.
+- One checkpoint with several files that do not overlap has one run open at a time.
+- With checkpoints of several overlapping files, the number of open runs is not larger than the number of files that overlap, and the result is still the same.
+- Memory for input is at most one block for each open run. For a fixed amount of changes between global checkpoints, it does not depend on the number of tables.
+- A failed merge deletes the files that it wrote, and returns the original error.
 
 **Merge scheduler.** Today it keeps a `todoSupporter` and a reference to the `TableEntry` for every table, until the table is dropped. The catalog becomes the only authority on which tables are open, and the scheduler follows it:
 
