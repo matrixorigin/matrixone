@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -53,6 +54,69 @@ const (
 type sendBatchOutcome struct {
 	receiverDone      bool
 	explicitlyStopped bool
+	observation       remoteSendObservation
+}
+
+// These are producer-local diagnostics. Submitted payload bytes exclude the
+// RPC envelope, and only successful writes count (even on partial failures).
+// Write time includes the transport's work; it is not a wire-only timer.
+type remoteSendObservation struct {
+	bytes, messages, batches        int64
+	lockTime, creditTime, writeTime time.Duration
+}
+
+type exchangeObservation struct {
+	encodedBytes                                    int64
+	encodeTime, localEnqueueTime, receiverReadyTime time.Duration
+	remote                                          remoteSendObservation
+}
+
+func (o *exchangeObservation) publish(stats *process.OperatorStats) {
+	stats.AddExtraStat("ExchangeSerializedBytes", o.encodedBytes)
+	stats.AddExtraStat("ExchangeSerializeNanos", o.encodeTime.Nanoseconds())
+	stats.AddExtraStat("ExchangeLocalEnqueueNanos", o.localEnqueueTime.Nanoseconds())
+	stats.AddExtraStat("ExchangeReceiverReadyWaitNanos", o.receiverReadyTime.Nanoseconds())
+	stats.AddExtraStat("ExchangeRemotePayloadBytes", o.remote.bytes)
+	stats.AddExtraStat("ExchangeRemoteMessages", o.remote.messages)
+	stats.AddExtraStat("ExchangeRemoteBatches", o.remote.batches)
+	stats.AddExtraStat("ExchangeRemoteLockWaitNanos", o.remote.lockTime.Nanoseconds())
+	stats.AddExtraStat("ExchangeRemoteCreditWaitNanos", o.remote.creditTime.Nanoseconds())
+	stats.AddExtraStat("ExchangeRemoteWriteNanos", o.remote.writeTime.Nanoseconds())
+}
+
+func (dispatch *Dispatch) encodeRemoteBatch(proc *process.Process, bat *batch.Batch) ([]byte, error) {
+	started := time.Now()
+	data, err := marshalRemoteBatch(proc, bat, &dispatch.sendBuf)
+	dispatch.ctr.observation.encodeTime += time.Since(started)
+	if err == nil {
+		dispatch.ctr.observation.encodedBytes += int64(len(data))
+	}
+	return data, err
+}
+
+func (dispatch *Dispatch) sendRemoteBatch(ctx context.Context, data []byte, receiver *process.WrapCs,
+	mode receiverFailureMode, receiverID string) (sendBatchOutcome, error) {
+	outcome, err := sendBatchToClientSessionOutcome(ctx, data, receiver, mode, receiverID)
+	o, r := &dispatch.ctr.observation.remote, outcome.observation
+	o.bytes += r.bytes
+	o.messages += r.messages
+	o.batches += r.batches
+	o.lockTime += r.lockTime
+	o.creditTime += r.creditTime
+	o.writeTime += r.writeTime
+	return outcome, err
+}
+
+func (dispatch *Dispatch) enqueueLocalBatch(proc *process.Process, receiver int, bat *batch.Batch) (bool, error) {
+	started := time.Now()
+	defer func() { dispatch.ctr.observation.localEnqueueTime += time.Since(started) }()
+	return dispatch.ctr.sp.SendBatch(proc.Ctx, receiver, bat, nil)
+}
+
+func (dispatch *Dispatch) notifyLocalBatch(proc *process.Process, receiver int) bool {
+	started := time.Now()
+	defer func() { dispatch.ctr.observation.localEnqueueTime += time.Since(started) }()
+	return dispatch.LocalRegs[receiver].SendData(proc.Ctx, dispatch.ctr.sp, receiver)
 }
 
 var (
@@ -94,15 +158,15 @@ func (ctr *container) removeIdxReceiver(idx int) {
 
 // common sender: send to all LocalReceiver
 func sendToAllLocalFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool, error) {
-	queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, pSpool.SendToAllLocal, bat, nil)
+	queryDone, err := ap.enqueueLocalBatch(proc, pSpool.SendToAllLocal, bat)
 	if err != nil {
 		return queryDone, err
 	}
 	if queryDone {
 		return true, process.ResolvePipelineSendError(proc, ap.LocalRegs...)
 	}
-	for i, reg := range ap.LocalRegs {
-		if !reg.SendData(proc.Ctx, ap.ctr.sp, i) {
+	for i := range ap.LocalRegs {
+		if !ap.notifyLocalBatch(proc, i) {
 			return true, process.ResolvePipelineSendError(proc, ap.LocalRegs[i:]...)
 		}
 	}
@@ -122,7 +186,7 @@ func sendToAllRemoteFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) 
 	}
 
 	{ // send to remote regs
-		encodeData, errEncode := marshalRemoteBatch(proc, bat, &ap.sendBuf)
+		encodeData, errEncode := ap.encodeRemoteBatch(proc, bat)
 		if errEncode != nil {
 			return false, errEncode
 		}
@@ -133,7 +197,7 @@ func sendToAllRemoteFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) 
 
 			// SendToAll requires strict failure checking
 			// If any receiver fails, we must report error to prevent data loss
-			outcome, err := sendBatchToClientSessionOutcome(proc.Ctx, encodeData, receiver, FailureModeStrict, receiverID)
+			outcome, err := ap.sendRemoteBatch(proc.Ctx, encodeData, receiver, FailureModeStrict, receiverID)
 			if err != nil {
 				return false, err
 			}
@@ -175,7 +239,7 @@ func sendBatToIndexOutcome(ap *Dispatch, proc *process.Process, bat *batch.Batch
 		if shuffleIndex == batIndex {
 			if bat != nil && (!bat.IsEmpty() || bat.IsListHasRowMark()) { // the mark has no rows and is sent
 				receiverID := fmt.Sprintf("%s(ShuffleIdx=%d)", r.Uid.String(), shuffleIndex)
-				encodeData, errEncode := marshalRemoteBatch(proc, bat, &ap.sendBuf)
+				encodeData, errEncode := ap.encodeRemoteBatch(proc, bat)
 				if errEncode != nil {
 					return false, errEncode
 				}
@@ -183,7 +247,7 @@ func sendBatToIndexOutcome(ap *Dispatch, proc *process.Process, bat *batch.Batch
 				// Shuffle requires strict failure checking. A certified consumer
 				// retirement is handled as a removal; an unqualified failure must
 				// still fail closed because this key has no alternate target.
-				outcome, errSend := sendBatchToClientSessionOutcome(proc.Ctx, encodeData, r, FailureModeStrict, receiverID)
+				outcome, errSend := ap.sendRemoteBatch(proc.Ctx, encodeData, r, FailureModeStrict, receiverID)
 				if errSend != nil {
 					return false, errSend
 				}
@@ -236,14 +300,14 @@ func sendBatToMultiMatchedRegOutcome(ap *Dispatch, proc *process.Process, bat *b
 		if shuffleIndex%localRegsCnt == batIndex%localRegsCnt {
 			if bat != nil && (!bat.IsEmpty() || bat.IsListHasRowMark()) { // the mark has no rows and is sent
 				receiverID := fmt.Sprintf("%s(ShuffleIdx=%d)", r.Uid.String(), shuffleIndex)
-				encodeData, errEncode := marshalRemoteBatch(proc, bat, &ap.sendBuf)
+				encodeData, errEncode := ap.encodeRemoteBatch(proc, bat)
 				if errEncode != nil {
 					return false, errEncode
 				}
 
 				// Shuffle requires strict failure checking. Certified retirement is
 				// removed and the remaining matched targets continue receiving data.
-				outcome, err := sendBatchToClientSessionOutcome(proc.Ctx, encodeData, r, FailureModeStrict, receiverID)
+				outcome, err := ap.sendRemoteBatch(proc.Ctx, encodeData, r, FailureModeStrict, receiverID)
 				if err != nil {
 					return false, err
 				}
@@ -278,7 +342,7 @@ func sendBatToMultiMatchedRegOutcome(ap *Dispatch, proc *process.Process, bat *b
 }
 
 func sendStrictLocalShuffle(ap *Dispatch, proc *process.Process, bat *batch.Batch, i int) (bool, error) {
-	queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, i, bat, nil)
+	queryDone, err := ap.enqueueLocalBatch(proc, i, bat)
 	if err != nil {
 		return queryDone, err
 	}
@@ -286,7 +350,7 @@ func sendStrictLocalShuffle(ap *Dispatch, proc *process.Process, bat *batch.Batc
 	if queryDone {
 		return true, process.ResolvePipelineSendError(proc, reg)
 	}
-	if !reg.SendData(proc.Ctx, ap.ctr.sp, i) {
+	if !ap.notifyLocalBatch(proc, i) {
 		if err = process.ResolvePipelineSendError(proc, reg); err == nil {
 			err = context.Canceled
 		}
@@ -329,7 +393,7 @@ func sendToAllFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool,
 }
 
 func onlyOneRegToDealThis(sendto int, ap *Dispatch, proc *process.Process) bool {
-	return ap.LocalRegs[sendto].SendData(proc.Ctx, ap.ctr.sp, sendto)
+	return ap.notifyLocalBatch(proc, sendto)
 }
 
 // common sender: send to any LocalReceiver
@@ -338,7 +402,7 @@ func onlyOneRegToDealThis(sendto int, ap *Dispatch, proc *process.Process) bool 
 func sendToAnyLocalFunc(bat *batch.Batch, ap *Dispatch, proc *process.Process) (bool, error) {
 	sendto := ap.ctr.sendCnt % ap.ctr.localRegsCnt
 
-	queryDone, err := ap.ctr.sp.SendBatch(proc.Ctx, sendto, bat, nil)
+	queryDone, err := ap.enqueueLocalBatch(proc, sendto, bat)
 	if err != nil || queryDone {
 		return true, err
 	}
@@ -378,7 +442,7 @@ func sendToAnyRemoteWithFallback(bat *batch.Batch, ap *Dispatch, proc *process.P
 	default:
 	}
 
-	encodeData, errEncode := marshalRemoteBatch(proc, bat, &ap.sendBuf)
+	encodeData, errEncode := ap.encodeRemoteBatch(proc, bat)
 	if errEncode != nil {
 		return false, errEncode
 	}
@@ -399,7 +463,7 @@ func sendToAnyRemoteWithFallback(bat *batch.Batch, ap *Dispatch, proc *process.P
 		receiverID := fmt.Sprintf("%s(Idx=%d)", reg.Uid.String(), regIdx)
 
 		// SendToAny uses tolerant mode - can failover to other receivers
-		outcome, err := sendBatchToClientSessionOutcome(proc.Ctx, encodeData, reg, FailureModeTolerant, receiverID)
+		outcome, err := ap.sendRemoteBatch(proc.Ctx, encodeData, reg, FailureModeTolerant, receiverID)
 		if err != nil {
 			// Network error or other critical error
 			return false, err
@@ -459,7 +523,11 @@ func sendBatchToClientSessionOutcome(
 	failureMode receiverFailureMode,
 	receiverID string,
 ) (outcome sendBatchOutcome, err error) {
+	var observed remoteSendObservation
+	defer func() { outcome.observation = observed }()
+	started := time.Now()
 	wcs.Lock()
+	observed.lockTime += time.Since(started)
 	defer wcs.Unlock()
 
 	if wcs.ReceiverDone {
@@ -491,7 +559,9 @@ func sendBatchToClientSessionOutcome(
 	var batchSequence uint64
 	batchSent := false
 	if wcs.ReserveBatch != nil {
+		started = time.Now()
 		batchSequence, err = wcs.ReserveBatch(ctx, uint64(len(encodeBatData)))
+		observed.creditTime += time.Since(started)
 		if err != nil {
 			if (errors.Is(err, context.Canceled) || errors.Is(err, process.ErrPipelineStopped)) &&
 				retireStoppedReceiver(ctx, wcs) {
@@ -508,6 +578,17 @@ func sendBatchToClientSessionOutcome(
 			}
 		}()
 	}
+	write := func(msg *pipeline.Message, payloadLen int) error {
+		started := time.Now()
+		writeErr := wcs.Cs.Write(ctx, msg)
+		observed.writeTime += time.Since(started)
+		if writeErr == nil {
+			// Do not access msg after the transport takes ownership.
+			observed.bytes += int64(payloadLen)
+			observed.messages++
+		}
+		return writeErr
+	}
 
 	// A logical batch uses one sequence number even when morpc fragmentation is
 	// required. The receiver acknowledges it only after all fragments have been
@@ -523,19 +604,20 @@ func sendBatchToClientSessionOutcome(
 			msg.AcceptedBatchCreditCount = wcs.BatchCredits
 			msg.AcceptedBatchCreditBytes = wcs.ByteCredits
 		}
-		if err = wcs.Cs.Write(ctx, msg); err != nil {
+		if err = write(msg, len(encodeBatData)); err != nil {
 			return sendBatchOutcome{}, err
 		}
 		batchSent = true
+		observed.batches++
 		return sendBatchOutcome{}, nil
 	}
 
-	// Send large message in chunks (original logic unchanged)
+	// A full-sized final fragment also terminates the logical batch.
 	start := 0
 	for start < len(encodeBatData) {
 		end := start + maxMessageSizeToMoRpc
 		sid := pipeline.Status_WaitingNext
-		if end > len(encodeBatData) {
+		if end >= len(encodeBatData) {
 			end = len(encodeBatData)
 			sid = pipeline.Status_Last
 		}
@@ -550,12 +632,13 @@ func sendBatchToClientSessionOutcome(
 			msg.AcceptedBatchCreditBytes = wcs.ByteCredits
 		}
 
-		if err = wcs.Cs.Write(ctx, msg); err != nil {
+		if err = write(msg, end-start); err != nil {
 			return sendBatchOutcome{}, err
 		}
 		start = end
 	}
 	batchSent = true
+	observed.batches++
 	return sendBatchOutcome{}, nil
 }
 

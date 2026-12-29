@@ -2226,6 +2226,32 @@ func (proc *Process) GetExecutionTransientMemoryAdmission() (func(uint64) (*Exec
 	return generation.ReserveTransientMemory, nil
 }
 
+// ExecutionQueryCapHint resolves the configured local query ceiling without
+// opening a generation or reserving resources. It is not a memory grant or a
+// guarantee of available memory on this or another CN.
+func (proc *Process) ExecutionQueryCapHint() (uint64, error) {
+	if proc == nil || proc.Base == nil {
+		return 0, &ExecutionResourceError{Kind: ExecutionResourceErrorInvalid, Message: "nil process for execution resource budget"}
+	}
+	ceiling, err := ResolveExecutionMemoryCeiling(proc.executionMemoryCeilingInputs())
+	return ceiling.QueryCap, err
+}
+
+func (proc *Process) executionMemoryCeilingInputs() ExecutionMemoryCeilingInputs {
+	inputs := executionResourceProcessMemoryInputs
+	inputs.GlobalMpoolCap, inputs.ProcessLimitationSize, inputs.FileCacheHint = 0, 0, 0
+	if cap := mpool.GlobalCap(); cap > 0 && cap < mpool.PB {
+		inputs.GlobalMpoolCap = uint64(cap)
+	}
+	if proc.Base.Lim.Size > 0 {
+		inputs.ProcessLimitationSize = uint64(proc.Base.Lim.Size)
+	}
+	if hint := fileservice.GlobalMemoryCacheSizeHint.Load(); hint > 0 {
+		inputs.FileCacheHint = uint64(hint)
+	}
+	return inputs
+}
+
 func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResourceGeneration, error) {
 	if proc == nil || proc.Base == nil {
 		return nil, &ExecutionResourceError{Kind: ExecutionResourceErrorInvalid, Message: "nil process for execution resource budget"}
@@ -2241,22 +2267,7 @@ func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResou
 		return proc.Base.executionResourceBudget, nil
 	}
 
-	globalCap := uint64(0)
-	if cap := mpool.GlobalCap(); cap > 0 && cap < mpool.PB {
-		globalCap = uint64(cap)
-	}
-	queryLimit := uint64(0)
-	if proc.Base.Lim.Size > 0 {
-		queryLimit = uint64(proc.Base.Lim.Size)
-	}
-	fileCacheHint := uint64(0)
-	if hint := fileservice.GlobalMemoryCacheSizeHint.Load(); hint > 0 {
-		fileCacheHint = uint64(hint)
-	}
-	initialInputs := executionResourceProcessMemoryInputs
-	initialInputs.GlobalMpoolCap = globalCap
-	initialInputs.FileCacheHint = fileCacheHint
-	initialInputs.ProcessLimitationSize = queryLimit
+	initialInputs := proc.executionMemoryCeilingInputs()
 	ceiling, err := ResolveExecutionMemoryCeiling(initialInputs)
 	if err != nil {
 		return nil, err
