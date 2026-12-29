@@ -400,6 +400,9 @@ const (
 	ErrCoalesceOnlyOnHashPartition  uint16 = 20835
 	ErrCoalescePartitionNoPartition uint16 = 20836
 	ErrDropLastPartition            uint16 = 20837
+	ErrUnknownPartition             uint16 = 20838
+	ErrPartitionRequiresValues      uint16 = 20839
+	ErrPartitionWrongValues         uint16 = 20840
 
 	// Group 9: streaming
 	ErrUnsupportedOption   uint16 = 20901
@@ -753,6 +756,9 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrAddPartitionNoNewPartition:   {ER_ADD_PARTITION_NO_NEW_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be added"},
 	ErrCoalesceOnlyOnHashPartition:  {ER_COALESCE_ONLY_ON_HASH_PARTITION, []string{MySQLDefaultSqlState}, "COALESCE PARTITION can only be used on HASH/KEY partitions"},
 	ErrCoalescePartitionNoPartition: {ER_COALESCE_PARTITION_NO_PARTITION, []string{MySQLDefaultSqlState}, "At least one partition must be coalesced"},
+	ErrUnknownPartition:             {ER_UNKNOWN_PARTITION, []string{MySQLDefaultSqlState}, "Unknown partition '%-.192s' in table '%-.192s'"},
+	ErrPartitionRequiresValues:      {ER_PARTITION_REQUIRES_VALUES_ERROR, []string{MySQLDefaultSqlState}, "Syntax error: %s PARTITIONING requires definition of VALUES %s for each partition"},
+	ErrPartitionWrongValues:         {ER_PARTITION_WRONG_VALUES_ERROR, []string{MySQLDefaultSqlState}, "Only %s PARTITIONING can use VALUES %s in partition definition"},
 	ErrDropLastPartition:            {ER_DROP_LAST_PARTITION, []string{MySQLDefaultSqlState}, "Cannot remove all partitions, use DROP TABLE instead"},
 
 	// Group 9: streaming
@@ -2130,6 +2136,18 @@ func NewErrCoalesceOnlyOnHashPartition(ctx context.Context) *Error {
 
 func NewErrCoalescePartitionNoPartition(ctx context.Context) *Error {
 	return newError(ctx, ErrCoalescePartitionNoPartition)
+}
+
+func NewErrUnknownPartition(ctx context.Context, name, table string) *Error {
+	return newError(ctx, ErrUnknownPartition, name, table)
+}
+
+func NewErrPartitionRequiresValues(ctx context.Context, method, kind string) *Error {
+	return newError(ctx, ErrPartitionRequiresValues, method, kind)
+}
+
+func NewErrPartitionWrongValues(ctx context.Context, method, kind string) *Error {
+	return newError(ctx, ErrPartitionWrongValues, method, kind)
 }
 
 func NewErrDropLastPartition(ctx context.Context) *Error {

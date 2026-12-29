@@ -704,6 +704,12 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 
+	if stmt.Level == tree.RESTORELEVELTABLE {
+		if err = validateRestoreTableTarget(ctx, ses.GetService(), bh, snapshotName, dbName, tblName, toAccountId); err != nil {
+			return stats, err
+		}
+	}
+
 	restoreOriginalAccount := restoreAccount == toAccountId ||
 		(stmt.ToAccountName == "" || stmt.ToAccountName == stmt.AccountName)
 	if stmt.Level == tree.RESTORELEVELCLUSTER ||
@@ -991,6 +997,20 @@ func checkRestorePriv(ctx context.Context, ses *Session, snapshot *snapshotRecor
 	if snapshot.accountName != string(stmt.AccountName) && snapshot.level != tree.RESTORELEVELCLUSTER.String() {
 		return moerr.NewInternalErrorf(ctx, "accountName(%v) does not match snapshot.accountName(%v)", string(stmt.AccountName), snapshot.accountName)
 	}
+	// An explicit destination must never be silently replaced with the source.
+	// Cross-account DATABASE/TABLE restoration is not supported. Keep an
+	// explicit same-account destination equivalent to ordinary restore.
+	if stmt.ToAccountName != "" && stmt.ToAccountName != stmt.AccountName {
+		if restoreLevel != tree.RESTORELEVELACCOUNT {
+			return moerr.NewNotSupported(ctx, "cross-account restore requires account level")
+		}
+		// A system-account snapshot uses the in-place system restore path.
+		// Restoring the system account into another account is not supported
+		// through that path; a cluster snapshot has a separate target resolver.
+		if stmt.AccountName == sysAccountName && snapshot.level != tree.RESTORELEVELCLUSTER.String() {
+			return moerr.NewNotSupported(ctx, "system account snapshot cannot be restored to another account")
+		}
+	}
 	return nil
 }
 
@@ -1002,6 +1022,11 @@ func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh Backgr
 		if srcAccount == sysAccountName {
 			fromAccountId = 0
 			toAccountId = 0
+			if toAccount != "" && toAccount != srcAccount {
+				// Cluster-snapshot restore resolves its destination separately for
+				// object restoration. Keep the outer target ID consistent too.
+				toAccountId, err = getAccountId(ctx, bh, toAccount)
+			}
 			return
 		} else {
 			if len(toAccount) > 0 {
@@ -1694,6 +1719,7 @@ type restoreViewCompilerContext struct {
 	*TxnCompilerContext
 	lowerCaseTableNames      int64
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
 }
@@ -1704,6 +1730,10 @@ func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
 
 func (c restoreViewCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
 	return c.legacyRightJoinUsingStar
+}
+
+func (c restoreViewCompilerContext) GetRestoreViewLegacyNaturalJoinStar() bool {
+	return c.legacyNaturalJoinStar
 }
 
 func (c restoreViewCompilerContext) GetRestoreViewLegacyIntegerCast() bool {
@@ -1735,6 +1765,7 @@ func collectRestoreViewDependencies(
 				TxnCompilerContext:       compCtx,
 				lowerCaseTableNames:      lowerCaseTableNames,
 				legacyRightJoinUsingStar: settings.legacyRightJoinUsingStar,
+				legacyNaturalJoinStar:    settings.legacyNaturalJoinStar,
 				legacyIntegerCast:        settings.legacyIntegerCast,
 				legacyEpoch:              settings.legacyEpoch,
 			}
@@ -1766,7 +1797,13 @@ func recreateTable(
 
 	var isMasterTable bool
 	isMasterTable, err = checkTableIsMaster(ctx, sid, bh, snapshotName, tblInfo.dbName, tblInfo.tblName)
+	if err != nil {
+		return err
+	}
 	if isMasterTable {
+		if level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType); level == tree.RestoreCloneLevelTable {
+			return newRestoreTableForeignKeyError(ctx, tblInfo.dbName, tblInfo.tblName)
+		}
 		// skip restore the table which is master table
 		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore master table: %v.%v", snapshotName, tblInfo.dbName, tblInfo.tblName))
 		return
@@ -1778,6 +1815,10 @@ func recreateTable(
 
 	if err = bh.Exec(ctx, useDatabaseSQL(tblInfo.dbName)); err != nil {
 		return
+	}
+
+	if isSequence(tblInfo) {
+		return restoreSequence(ctx, bh, tblInfo, snapshotTs, restoreAccount, toAccountId)
 	}
 
 	getLogger(sid).Debug(fmt.Sprintf("[%s] start to drop table: %v,", snapshotName, tblInfo.tblName))
@@ -2218,7 +2259,6 @@ func buildTableInfoListWhereClause(dbName string, tblName string, accountId uint
 	if len(tblName) > 0 {
 		whereClause += fmt.Sprintf(" and relname = %s", quoteSQLStringLiteral(tblName))
 	}
-	whereClause += fmt.Sprintf(" and relkind != %s", quoteSQLStringLiteral(catalog.SystemSequenceRel))
 	return whereClause
 }
 
@@ -2269,12 +2309,33 @@ func getTableInfos(
 		return nil, err
 	}
 
+	return loadRestoreDefinitions(ctx, sid, bh, snapshot, tableInfos)
+}
+
+func loadRestoreDefinitions(
+	ctx context.Context, sid string, bh BackgroundExec, snapshot *plan.Snapshot, tableInfos []*tableInfo,
+) ([]*tableInfo, error) {
 	return fillTableCreateSQLsForRestore(
 		ctx,
 		sid,
 		fmt.Sprint(snapshot),
 		tableInfos,
 		func(tblInfo *tableInfo) (string, error) {
+			if isSequence(tblInfo) {
+				sequenceCtx := ctx
+				if snapshot != nil && snapshot.Tenant != nil {
+					sequenceCtx = defines.AttachAccountId(sequenceCtx, snapshot.Tenant.TenantID)
+				}
+				return getCreateSequenceSQL(
+					sequenceCtx,
+					snapshotTimestamp(snapshot),
+					tblInfo.dbName,
+					tblInfo.tblName,
+					func(queryCtx context.Context, sql string, colIndices ...uint64) ([][]string, error) {
+						return getStringColsList(queryCtx, bh, sql, colIndices...)
+					},
+				)
+			}
 			return getCreateTableSql(ctx, bh, snapshot, tblInfo.dbName, tblInfo.tblName)
 		},
 	)
@@ -2287,6 +2348,7 @@ func fillTableCreateSQLsForRestore(
 	tableInfos []*tableInfo,
 	getCreateSQL func(*tableInfo) (string, error),
 ) ([]*tableInfo, error) {
+	var sequences []*tableInfo
 	restorable := make([]*tableInfo, 0, len(tableInfos))
 	for _, tblInfo := range tableInfos {
 		if tblInfo.typ == view {
@@ -2299,7 +2361,7 @@ func fillTableCreateSQLsForRestore(
 
 		createSQL, err := getCreateSQL(tblInfo)
 		if err != nil {
-			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			if !isSequence(tblInfo) && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
 				getLogger(sid).Warn(
 					"skip stale table metadata during restore",
 					zap.String("restore-source", restoreSource),
@@ -2313,9 +2375,17 @@ func fillTableCreateSQLsForRestore(
 		}
 
 		tblInfo.createSql = createSQL
-		restorable = append(restorable, tblInfo)
+		if isSequence(tblInfo) {
+			sequences = append(sequences, tblInfo)
+		} else {
+			restorable = append(restorable, tblInfo)
+		}
 	}
-	return restorable, nil
+	// A column default can reference a sequence in the same database.
+	if len(sequences) == 0 {
+		return restorable, nil
+	}
+	return append(sequences, restorable...), nil
 }
 
 const legacyViewParserSQLModeForRestore = "PIPES_AS_CONCAT"
@@ -2327,6 +2397,7 @@ type restoreViewCreationSettings struct {
 	parserSQLMode            string
 	securityType             string
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
 }
@@ -2340,6 +2411,7 @@ func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
 		parserSQLMode:            legacyViewParserSQLModeForRestore,
 		securityType:             viewSecurityDefiner,
 		legacyRightJoinUsingStar: true,
+		legacyNaturalJoinStar:    true,
 		legacyIntegerCast:        true,
 		legacyEpoch:              true,
 	}
@@ -2372,6 +2444,7 @@ func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
 		}
 	}
 	settings.legacyRightJoinUsingStar = !data.RightJoinUsingStarOrder
+	settings.legacyNaturalJoinStar = !data.NaturalJoinStarOrder
 	settings.legacyIntegerCast = !data.IntegerCastDiagnostics
 	settings.legacyEpoch = !data.FreshEpochSemantics
 	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
@@ -2756,7 +2829,7 @@ func getFkDepsFromTableInfos(
 func readTableDefinitionFKDeps(ctx context.Context, tableInfos []*tableInfo, inspect func(*tableInfo, *tree.CreateTable)) (map[string][]string, error) {
 	deps := make(map[string][]string)
 	for _, info := range tableInfos {
-		if info == nil || info.typ == view || info.createSql == "" {
+		if info == nil || info.typ == view || isSequence(info) || info.createSql == "" {
 			continue
 		}
 		statements, err := parsers.Parse(ctx, dialect.MYSQL, info.createSql, 0)
@@ -3454,6 +3527,18 @@ func validateRestoreDatabaseTarget(ctx context.Context, sid string, bh Backgroun
 	}
 	if referenced {
 		return newRestoreDatabaseForeignKeyError(ctx, dbName)
+	}
+	return nil
+}
+
+func validateRestoreTableTarget(ctx context.Context, sid string, bh BackgroundExec, restoreName, dbName, tblName string, accountID uint32) error {
+	toCtx := defines.AttachAccountId(ctx, accountID)
+	referenced, err := checkTableIsMaster(toCtx, sid, bh, restoreName, dbName, tblName)
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return newRestoreTableForeignKeyError(ctx, dbName, tblName)
 	}
 	return nil
 }

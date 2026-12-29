@@ -1501,8 +1501,6 @@ func TestDataBranchDiffOutputOwnershipRoundTrip(t *testing.T) {
 	}
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
-	defer cancel()
 	db, dbName := openBranchTestDatabase(t, c)
 	peer, err := c.GetCNService(1)
 	require.NoError(t, err)
@@ -1517,6 +1515,10 @@ func TestDataBranchDiffOutputOwnershipRoundTrip(t *testing.T) {
 		for _, composite := range []bool{false, true} {
 			for _, change := range []string{"none", "insert", "delete", "update", "mixed"} {
 				t.Run(fmt.Sprintf("shared=%t/composite=%t/change=%s", shared, composite, change), func(t *testing.T) {
+					// Each round trip owns its SQL deadline so slow cases cannot exhaust the budget for later ones.
+					ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+					defer cancel()
+
 					base := fmt.Sprintf("ownership_b_%t_%t_%s", shared, composite, change)
 					branch := fmt.Sprintf("ownership_t_%t_%t_%s", shared, composite, change)
 					key := "primary key(id)"

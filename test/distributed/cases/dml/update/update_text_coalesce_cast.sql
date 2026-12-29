@@ -64,5 +64,16 @@ replace into t_gen(id, t) values (1, 'ef');
 select id, t, g from t_gen order by id;
 drop table t_gen;
 
+-- A non-NULL TEXT fallback must not be parsed as a date in a write predicate.
+create table t_fallback (id int primary key, d date, m text);
+insert into t_fallback values (1, null, 'N/A'), (2, '2024-02-29', 'x'), (3, null, null);
+select id, coalesce(d, m) as v, ifnull(d, m) as v2 from t_fallback order by id;
+select id from t_fallback where d is null and m is null order by id;
+begin;
+delete from t_fallback where coalesce(d, m) is null;
+commit;
+select id from t_fallback order by id;
+drop table t_fallback;
+
 drop table t1;
 drop database update_text_coalesce_cast;

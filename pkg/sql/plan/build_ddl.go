@@ -87,6 +87,9 @@ func restoreViewBindingMode(ctx CompilerContext) (mode viewBindingMode) {
 	if provider, ok := ctx.(interface{ GetRestoreViewLegacyRightJoinUsingStar() bool }); ok {
 		mode.legacyRightJoinUsingStar = provider.GetRestoreViewLegacyRightJoinUsingStar()
 	}
+	if provider, ok := ctx.(interface{ GetRestoreViewLegacyNaturalJoinStar() bool }); ok {
+		mode.legacyNaturalJoinStar = provider.GetRestoreViewLegacyNaturalJoinStar()
+	}
 	return mode
 }
 
@@ -310,6 +313,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 		SQLMode:                 sqlMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
 		RightJoinUsingStarOrder: !mode.legacyRightJoinUsingStar,
+		NaturalJoinStarOrder:    !mode.legacyNaturalJoinStar,
 		IntegerCastDiagnostics:  !mode.legacyIntegerCast,
 		FreshEpochSemantics:     !mode.legacyEpoch,
 	})
@@ -5418,24 +5422,16 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 		alterTable.AlterPartition = &plan.AlterPartitionOption{}
 
 		switch p := stmt.PartitionOption.(type) {
-		case *tree.AlterPartitionCountClause:
-			sql, err := buildPartitionResizeSQL(ctx, tableDef, stmt.Table, p)
-			if err != nil {
+		case *tree.AlterPartitionCountClause, *tree.AlterPartitionAddPartitionClause:
+			if err := planAddOrResizePartitions(ctx, alterTable, stmt.Table, p); err != nil {
 				return nil, err
 			}
-			// Both directions change routing. Rebuild and copy the existing rows.
-			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
-			alterTable.RawSQL = sql
-		case *tree.AlterPartitionAddPartitionClause:
-			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_AddPartitionTables
-			defs, err := constructAddedPartitionDefs(ctx, tableDef, p)
-			if err != nil {
-				return nil, err
-			}
-			alterTable.AlterPartition.PartitionDefs = defs
 		case *tree.AlterPartitionDropPartitionClause:
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_DropPartitionTables
 		case *tree.AlterPartitionTruncatePartitionClause:
+			if !features.IsPartitioned(tableDef.FeatureFlag) {
+				return nil, moerr.NewErrPartitionMgmtOnNonpartitioned(ctx.GetContext())
+			}
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_TruncatePartitionTables
 		case *tree.AlterPartitionRedefinePartitionClause:
 			alterTable.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
@@ -6092,183 +6088,187 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 	}, nil
 }
 
-func buildPartitionResizeSQL(
-	ctx CompilerContext, tableDef *plan.TableDef, table *tree.TableName, change *tree.AlterPartitionCountClause,
-) (string, error) {
+func planAddOrResizePartitions(
+	ctx CompilerContext, alter *plan.AlterTable, table *tree.TableName, change tree.AlterPartitionOption,
+) error {
 	reqCtx := ctx.GetContext()
-	create, err := parsers.ParsePartitionCreate(reqCtx, tableDef, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
+	create, err := parsers.ParsePartitionCreate(reqCtx, alter.TableDef, ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer create.Free()
-	if create.PartitionOption == nil || create.PartitionOption.PartBy == nil {
-		return "", moerr.NewErrPartitionMgmtOnNonpartitioned(reqCtx)
-	}
-
 	option := create.PartitionOption
-	coalesce := change.Typ == tree.AlterPartitionCoalescePartition
-	switch option.PartBy.PType.(type) {
-	case *tree.HashType, *tree.KeyType:
-		// HASH and KEY share the count-based partition layout.
-	default:
-		if coalesce {
-			return "", moerr.NewErrCoalesceOnlyOnHashPartition(reqCtx)
-		}
-		if _, ok := option.PartBy.PType.(*tree.RangeType); ok {
-			return "", moerr.NewPartitionsMustBeDefined(reqCtx, "RANGE")
-		}
-		return "", moerr.NewPartitionsMustBeDefined(reqCtx, "LIST")
+	if option == nil || option.PartBy == nil {
+		return moerr.NewErrPartitionMgmtOnNonpartitioned(reqCtx)
 	}
 
-	current := max(option.PartBy.Num, uint64(len(option.Partitions)), 1)
+	var added []*tree.Partition
+	var delta uint64
+	var coalesce, named bool
+	switch p := change.(type) {
+	case *tree.AlterPartitionAddPartitionClause:
+		named = true
+		added = p.Partitions
+		delta = uint64(len(added))
+	case *tree.AlterPartitionCountClause:
+		coalesce = p.Typ == tree.AlterPartitionCoalescePartition
+		delta = p.Count
+	default:
+		return moerr.NewInternalError(reqCtx, "invalid partition resize operation")
+	}
+	switch option.PartBy.PType.(type) {
+	case *tree.RangeType, *tree.ListType:
+		if coalesce {
+			return moerr.NewErrCoalesceOnlyOnHashPartition(reqCtx)
+		}
+		if !named {
+			if _, ok := option.PartBy.PType.(*tree.RangeType); ok {
+				return moerr.NewPartitionsMustBeDefined(reqCtx, "RANGE")
+			}
+			return moerr.NewPartitionsMustBeDefined(reqCtx, "LIST")
+		}
+		defs, err := bindAddedPartitionDefs(ctx, alter.TableDef, option, added)
+		if err != nil {
+			return err
+		}
+		alter.AlterPartition.AlterType = plan.AlterPartitionType_AddPartitionTables
+		alter.AlterPartition.PartitionDefs = defs
+		return nil
+	case *tree.HashType, *tree.KeyType:
+		// Both named and count-based changes must reroute existing rows.
+	default:
+		return moerr.NewNotSupportedNoCtx("unsupported partition method in ADD PARTITION")
+	}
+
+	if err := validatePartitionLayout(reqCtx, option); err != nil {
+		return err
+	}
+	current := option.HashKeyPartitionCount()
+	// The parsed CREATE and ALTER own their definitions. Build a temporary
+	// layout for formatting without moving nodes between their reuse pools.
+	by := *option.PartBy
+	next := &tree.PartitionOption{PartBy: &by, SubPartBy: option.SubPartBy, Partitions: option.Partitions}
 	if coalesce {
-		if change.Count == 0 {
-			return "", moerr.NewErrCoalescePartitionNoPartition(reqCtx)
+		if delta == 0 {
+			return moerr.NewErrCoalescePartitionNoPartition(reqCtx)
 		}
-		if change.Count >= current {
-			return "", moerr.NewErrDropLastPartition(reqCtx)
+		if delta >= current {
+			return moerr.NewErrDropLastPartition(reqCtx)
 		}
-		option.PartBy.Num = current - change.Count
-		// Free the removed definitions along with the rest of the parsed CREATE.
-		if option.PartBy.Num < uint64(len(option.Partitions)) {
-			parts := option.Partitions
-			defer func() { option.Partitions = parts }()
-			option.Partitions = parts[:option.PartBy.Num]
+		by.Num = current - delta
+		if len(next.Partitions) != 0 {
+			next.Partitions = next.Partitions[:by.Num]
 		}
 	} else {
-		if change.Count == 0 {
-			return "", moerr.NewErrAddPartitionNoNewPartition(reqCtx)
+		if delta == 0 {
+			return moerr.NewErrAddPartitionNoNewPartition(reqCtx)
 		}
-		const maxPartitions = 8192
-		if current > maxPartitions || change.Count > maxPartitions-current {
-			return "", moerr.NewErrTooManyPartitions(reqCtx)
+		if delta > maxHashKeyPartitions-current {
+			return moerr.NewErrTooManyPartitions(reqCtx)
 		}
-		option.PartBy.Num = current + change.Count
-		if len(option.Partitions) > 0 {
-			names := make(map[string]struct{}, len(option.Partitions))
-			for _, part := range option.Partitions {
-				names[sqlcompat.ToLower(string(part.Name))] = struct{}{}
+		by.Num = current + delta
+		if len(option.Partitions) != 0 || named {
+			next.Partitions = make([]*tree.Partition, 0, by.Num)
+			next.Partitions = append(next.Partitions, option.Partitions...)
+			// A list of definitions must name every slot, including any
+			// implicit partitions preceding or following explicit names.
+			implicitEnd := by.Num
+			if named {
+				implicitEnd = current
 			}
-			for i := current; i < option.PartBy.Num; i++ {
-				name := fmt.Sprintf("p%d", i)
-				if _, exists := names[name]; exists {
-					return "", moerr.NewSameNamePartition(reqCtx, name)
-				}
-				option.Partitions = append(option.Partitions, tree.NewPartition(tree.Identifier(name), nil, nil, nil))
+			for i := uint64(len(next.Partitions)); i < implicitEnd; i++ {
+				next.Partitions = append(next.Partitions, &tree.Partition{Name: tree.Identifier(option.HashKeyPartitionName(i))})
+			}
+			next.Partitions = append(next.Partitions, added...)
+			if err := validatePartitionLayout(reqCtx, next); err != nil {
+				return err
 			}
 		}
 	}
 	redefine := &tree.AlterTable{
 		Table:           table,
-		PartitionOption: &tree.AlterPartitionRedefinePartitionClause{PartitionOption: option},
+		PartitionOption: &tree.AlterPartitionRedefinePartitionClause{PartitionOption: next},
 	}
-	return tree.StringWithOpts(redefine, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps()), nil
+	alter.AlterPartition.AlterType = plan.AlterPartitionType_RedefinePartitionTables
+	alter.RawSQL = tree.StringWithOpts(redefine, dialect.MYSQL, tree.WithQuoteIdentifier(), tree.WithSingleQuoteString(), tree.WithReplayableComparisonOps())
+	return nil
 }
 
-func constructAddedPartitionDefs(
-	ctx CompilerContext,
-	tableDef *plan.TableDef,
-	clause *tree.AlterPartitionAddPartitionClause,
+func bindAddedPartitionDefs(
+	ctx CompilerContext, tableDef *plan.TableDef, option *tree.PartitionOption, newParts []*tree.Partition,
 ) ([]*plan.PartitionDef, error) {
-	originTableStmt, err := parsers.ParseOneWithSQLMode(
-		ctx.GetContext(),
-		dialect.MYSQL,
-		tableDef.Createsql,
-		ctx.GetLowerCaseTableNames(),
-		"PIPES_AS_CONCAT",
-	)
-	if err != nil {
-		return nil, err
+	if len(newParts) == 0 {
+		return nil, moerr.NewErrAddPartitionNoNewPartition(ctx.GetContext())
 	}
-	defer originTableStmt.Free()
-
-	ct, ok := originTableStmt.(*tree.CreateTable)
-	if !ok {
-		return nil, moerr.NewNotSupportedNoCtx("unsupported ADD PARTITION not in create table")
-	}
-	if ct == nil || ct.PartitionOption == nil || ct.PartitionOption.PartBy == nil {
-		return nil, moerr.NewNotSupportedNoCtx("Partition management on a not partitioned table is not possible")
-	}
-
-	switch ct.PartitionOption.PartBy.PType.(type) {
-	case *tree.RangeType, *tree.ListType:
-		newParts := clause.Partitions
-		if len(newParts) == 0 {
-			return nil, moerr.NewErrAddPartitionNoNewPartition(ctx.GetContext())
-		}
-
-		// ADD and DROP update the partition catalog, not the parent CREATE.
-		// Check new members and range bounds against the current layout.
-		originParts := ct.PartitionOption.Partitions
-		if tableDef.TblId != 0 && ctx.GetProcess().GetPartitionService().Enabled() {
-			proc := ctx.GetProcess()
-			meta, err := proc.GetPartitionService().GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
-			if err != nil {
-				return nil, err
-			}
-			if len(meta.Partitions) == 0 {
-				return nil, moerr.NewErrPartitionMgmtOnNonpartitioned(ctx.GetContext())
-			}
-			var sql strings.Builder
-			sql.WriteString("alter table t add partition (")
-			for i, part := range meta.Partitions {
-				if i != 0 {
-					sql.WriteString(", ")
-				}
-				sql.WriteString("partition " + sqlquote.Ident(part.Name) + " " + part.ExprStr)
-			}
-			sql.WriteByte(')')
-			live, err := parsers.ParseOneWithSQLMode(ctx.GetContext(), dialect.MYSQL, sql.String(), ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
-			if err != nil {
-				return nil, err
-			}
-			defer live.Free()
-			alter, ok := live.(*tree.AlterTable)
-			if !ok {
-				return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition metadata")
-			}
-			add, ok := alter.PartitionOption.(*tree.AlterPartitionAddPartitionClause)
-			if !ok || len(add.Partitions) != len(meta.Partitions) {
-				return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definitions")
-			}
-			originParts = add.Partitions
-		}
-
-		merged := make([]*tree.Partition, 0, len(originParts)+len(newParts))
-		merged = append(merged, originParts...)
-		merged = append(merged, newParts...)
-
-		combined := tree.NewPartitionOption(
-			ct.PartitionOption.PartBy,
-			ct.PartitionOption.SubPartBy,
-			merged,
-		)
-
-		partBuilder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
-		partBindCtx := NewBindContext(partBuilder, nil)
-		nodeID := partBuilder.appendNode(&plan.Node{
-			NodeType:    plan.Node_TABLE_SCAN,
-			Stats:       nil,
-			ObjRef:      nil,
-			TableDef:    tableDef,
-			BindingTags: []int32{partBuilder.genNewBindTag()},
-		}, partBindCtx)
-		if err := partBuilder.addBinding(nodeID, tree.AliasClause{}, partBindCtx); err != nil {
-			return nil, err
-		}
-		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
-		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
+	// ADD and DROP update the partition catalog, not the parent CREATE.
+	// Check new members and range bounds against the current layout.
+	originParts := option.Partitions
+	if tableDef.TblId != 0 && ctx.GetProcess().GetPartitionService().Enabled() {
+		proc := ctx.GetProcess()
+		meta, err := proc.GetPartitionService().GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
 		if err != nil {
 			return nil, err
 		}
-		originCnt := len(originParts)
-		if originCnt > len(allDefs.PartitionDefs) {
-			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definition state")
+		if len(meta.Partitions) == 0 {
+			return nil, moerr.NewErrPartitionMgmtOnNonpartitioned(ctx.GetContext())
 		}
-		return allDefs.PartitionDefs[originCnt:], nil
-	default:
-		return nil, moerr.NewNotSupportedNoCtx("unsupported partition method in ADD PARTITION")
+		var sql strings.Builder
+		sql.WriteString("alter table t add partition (")
+		for i, part := range meta.Partitions {
+			if i != 0 {
+				sql.WriteString(", ")
+			}
+			sql.WriteString("partition " + sqlquote.Ident(part.Name) + " " + part.ExprStr)
+		}
+		sql.WriteByte(')')
+		live, err := parsers.ParseOneWithSQLMode(ctx.GetContext(), dialect.MYSQL, sql.String(), ctx.GetLowerCaseTableNames(), "PIPES_AS_CONCAT")
+		if err != nil {
+			return nil, err
+		}
+		defer live.Free()
+		alter, ok := live.(*tree.AlterTable)
+		if !ok {
+			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition metadata")
+		}
+		add, ok := alter.PartitionOption.(*tree.AlterPartitionAddPartitionClause)
+		if !ok || len(add.Partitions) != len(meta.Partitions) {
+			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definitions")
+		}
+		originParts = add.Partitions
 	}
+
+	merged := make([]*tree.Partition, 0, len(originParts)+len(newParts))
+	merged = append(merged, originParts...)
+	merged = append(merged, newParts...)
+
+	combined := tree.NewPartitionOption(
+		option.PartBy,
+		option.SubPartBy,
+		merged,
+	)
+
+	partBuilder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	partBindCtx := NewBindContext(partBuilder, nil)
+	nodeID := partBuilder.appendNode(&plan.Node{
+		NodeType:    plan.Node_TABLE_SCAN,
+		Stats:       nil,
+		ObjRef:      nil,
+		TableDef:    tableDef,
+		BindingTags: []int32{partBuilder.genNewBindTag()},
+	}, partBindCtx)
+	if err := partBuilder.addBinding(nodeID, tree.AliasClause{}, partBindCtx); err != nil {
+		return nil, err
+	}
+	partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
+	allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
+	if err != nil {
+		return nil, err
+	}
+	originCnt := len(originParts)
+	if originCnt > len(allDefs.PartitionDefs) {
+		return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definition state")
+	}
+	return allDefs.PartitionDefs[originCnt:], nil
 }
 
 // validateWriteFilePattern validates the WRITE_FILE_PATTERN option that makes an
