@@ -18,7 +18,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.1 | Load an account when it is first used, and evict it; compare with a cache of the whole catalog in tests | #36612 | merged |
 | 3.2 | Accounts with many tables load each table when it is first used | #36632 | merged |
 | 3.3 | Startup without replaying `mo_tables` or `mo_columns` | #36612 | merged |
-| 3.4 | One 640 MiB budget with metrics | | planned |
+| 3.4 | One 640 MiB budget with metrics | | in review |
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
 | **4** | **TN: tables on demand** | | |
@@ -314,8 +314,10 @@ All tables are replayed as before if the checkpoints do not have the whole histo
 ### Memory contract
 
 - **CN: 640 MiB in total**, for accounts, definitions and the change filter. Only the filter and the built-in definitions are permanent.
-- **What counts.** Accounts, decoded and encoded definitions, pinned ones, and loads in progress. Shared objects count once. This is wider than the current setting, which counts only eligible decoded definitions. The option keeps its name, and phase 3.4 documents the change. As today, it is an accounting target, not an RSS limit.
-- **Accounts (item 3.1)** have half of the budget, and decoded definitions the other half. The cache unloads idle accounts whenever it is over its half: after a load, when an account grows, and when one is released. Accounts being loaded are not counted yet, so at most 64 load at the same time. The last account stays loaded even if it is larger than the budget, because unloading it would only make each use load it again. This matters only for a budget that is too small for 1,024 tables: a partial account is unloaded like any other, and forgets the tables that were loaded.
+- **What counts.** Accounts with their databases and tables, and the definitions of the tables: decoded, encoded, and the few that stay decoded because they are too large or cannot be encoded. Definitions that an eviction dropped, but a query still uses, do not count. The option `memory-budget` in `[cn.Engine.catalog-schema-cache]` keeps its name. Before 3.4 it counted only accounts and decoded definitions, each with a fixed half. It is an accounting target, not an RSS limit.
+- **Who gets it.** Decoded definitions have a target of 2/5 of the budget. Above it, the coldest ones are encoded and dropped. Accounts can use everything that is left. The cache unloads idle accounts whenever the sum is above the budget: after a load, when an account or its definitions grow, and when an account is released. An account that is being loaded counts from the moment its rows were read. At most 64 load at the same time.
+- **The last account** stays loaded even if it is larger than the budget, because unloading it would only make each use load it again. This matters only for a budget that is too small for 1,024 tables: a partial account is unloaded like any other, and forgets the tables that were loaded.
+- **Metrics** (`mo_catalog_cache_*`, row "Catalog Cache" of the memory dashboard): memory by type and the budget, number of accounts, account hits, load times of accounts and tables and decode times (their counts are the misses), evictions, and lookups that had to read storage because the cache cannot serve their snapshot.
 - **When the budget is full of pinned definitions,** a load still succeeds for its caller but is not cached. The number of concurrent loads stays bounded. A definition above the size limit (1/32 of the budget, at most 16 MiB) is handled the same way.
 - **TN: a fixed budget for open tables**, `open-tables-budget` with a default of 1 GiB, or about 150,000 tables with one data object each. Tables that cannot be unloaded yet may exceed it, until the next checkpoint. Until phase 4 the TN still grows with the number of tables, at about 5 KB each.
 

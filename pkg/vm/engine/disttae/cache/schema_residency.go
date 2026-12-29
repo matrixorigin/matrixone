@@ -21,11 +21,13 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 )
 
-// MemoryBudget is a soft target for eligible decoded definitions. Zero
-// preserves the ordinary catalog without allocating per-version references.
+// MemoryBudget is a soft target for everything in the catalog cache: accounts,
+// and decoded and encoded definitions. It is not a limit of the resident memory.
+// With zero nothing is evicted, and no references per version are allocated.
 type SchemaCacheConfig struct {
 	MemoryBudget toml.ByteSize `toml:"memory-budget"`
 }
@@ -40,15 +42,16 @@ func (c SchemaCacheConfig) Validate() error {
 func NewCatalogWithSchemaCache(cfg SchemaCacheConfig) *CatalogCache {
 	cc := NewCatalog()
 	if cfg.MemoryBudget != 0 && cfg.Validate() == nil {
-		// Half of the budget is for the accounts, and half for decoded definitions.
+		cc.accountBudget = int64(cfg.MemoryBudget)
+		// Decoded definitions may use up to 4/5 of one half of it.
 		budget := int64(cfg.MemoryBudget) / 2
-		cc.accountBudget = budget
 		const concurrency = 4
 		cc.residency = &schemaResidency{
 			high: budget / 5 * 4, low: budget / 5 * 3,
 			// Reserve up to 1/8 of the budget in estimated weight across cold readers.
 			maxWeight: min(budget/(8*concurrency), 16<<20),
 			readers:   make(chan struct{}, concurrency),
+			grew:      cc.checkBudget,
 		}
 	}
 	return cc
@@ -70,11 +73,16 @@ type schemaRef struct {
 	loading *schemaLoad
 	slot    int
 	retired bool
+	charged int64 // the part of schemaResidency.bytes for this reference
 }
 
 type schemaResidency struct {
 	high, low, maxWeight int64
 	readers              chan struct{}
+	grew                 func() // must not block
+	// bytes counts all definitions: decoded, encoded, and the ones which are
+	// always decoded because they are too large or cannot be encoded.
+	bytes atomic.Int64
 
 	// Never enter the catalog, encode, decode or wait for a reader under mu.
 	mu            sync.Mutex
@@ -139,6 +147,7 @@ func schemaWeight(item *TableItem, cols Columns) int64 {
 
 func (m *schemaResidency) publish(item *TableItem, cols Columns) {
 	s := item.schema
+	item.unmanaged = 0
 	if s == nil || item.deleted || item.Id <= catalog.MO_TABLES_LOGICAL_ID_INDEX_ID {
 		return
 	}
@@ -150,6 +159,9 @@ func (m *schemaResidency) publish(item *TableItem, cols Columns) {
 	}
 	if n+int64(len(s.constraint.raw)) > m.maxWeight {
 		m.stats.Oversized++
+		item.unmanaged = n
+		m.bytes.Add(n)
+		m.grew()
 		return
 	}
 	r := &schemaRef{item: item, weight: n, constraint: s.constraint}
@@ -162,8 +174,23 @@ func (m *schemaResidency) admitLocked(r *schemaRef, s *candidateSchema) {
 	m.clock = append(m.clock, r)
 	m.stats.Resident++
 	m.stats.ResidentBytes += r.weight
+	m.chargeLocked(r, r.weight)
 	r.hot.Store(s)
 	m.scheduleLocked()
+	m.grew()
+}
+
+func (m *schemaResidency) chargeLocked(r *schemaRef, n int64) {
+	r.charged += n
+	m.bytes.Add(n)
+}
+
+// used returns the estimated memory of all definitions.
+func (m *schemaResidency) used() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.bytes.Load()
 }
 
 func (m *schemaResidency) removeLocked(r *schemaRef) {
@@ -180,8 +207,11 @@ func (m *schemaResidency) removeLocked(r *schemaRef) {
 	m.stats.ResidentBytes -= r.weight
 }
 
-func (m *schemaResidency) retire(r *schemaRef) {
+// retire is called once for a version that was removed from the catalog.
+func (m *schemaResidency) retire(item *TableItem) {
+	r := item.ref
 	if r == nil {
+		m.bytes.Add(-item.unmanaged)
 		return
 	}
 	m.mu.Lock()
@@ -189,6 +219,7 @@ func (m *schemaResidency) retire(r *schemaRef) {
 	if !r.retired {
 		r.retired = true
 		m.removeLocked(r)
+		m.chargeLocked(r, -r.charged)
 		if r.image != nil {
 			m.stats.EncodedBytes -= int64(len(r.image.data))
 		}
@@ -243,10 +274,13 @@ func (m *schemaResidency) trim() {
 			r.image = &img
 			m.stats.Encodes++
 			m.stats.EncodedBytes += int64(len(img.data))
+			m.chargeLocked(r, int64(len(img.data)))
 		}
 		if !r.recent.Load() {
 			m.removeLocked(r)
+			m.chargeLocked(r, -r.weight)
 			r.hot.Store(nil)
+			v2.CatalogCacheEvictDefinitionCounter.Inc()
 			skipped = 0
 		}
 		m.mu.Unlock()

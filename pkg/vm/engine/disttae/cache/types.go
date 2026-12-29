@@ -180,6 +180,7 @@ type TableItem struct {
 	Defs             []engine.TableDef
 	schema           *candidateSchema
 	ref              *schemaRef
+	unmanaged        int64 // see schemaResidency.publish
 	replayClusterKey *readutil.ClusterKeyDescriptor
 	Version          uint32
 	Owner            uint32

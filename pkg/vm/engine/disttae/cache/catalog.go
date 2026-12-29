@@ -208,7 +208,7 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 			} else {
 				cc.tableChange.Lock()
 				if removed, ok := cc.tables.delete(item); ok {
-					cc.residency.retire(removed.ref)
+					cc.residency.retire(removed)
 					cc.addWeightLocked(item.AccountId, -tableItemWeight(item))
 				}
 				cc.tableChange.Unlock()
@@ -270,6 +270,7 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		}
 	}
 	if cc.residency != nil {
+		cc.reportMemory()
 		logutil.Infof("catalog cache at GC: %+v, %+v", cc.SchemaCacheStats(), cc.AccountCacheStats())
 	}
 	return r
@@ -784,8 +785,8 @@ func (cc *CatalogCache) setTableItemLocked(item *TableItem, updateCPKey bool) {
 	if cc.residency != nil && !item.deleted && !item.schemaPublished() {
 		item.columnPending = 1
 	}
-	if old, replaced := cc.tables.set(item); replaced && old.ref != nil && old.ref != item.ref {
-		cc.residency.retire(old.ref)
+	if old, replaced := cc.tables.set(item); replaced && cc.residency != nil && old != item && (old.ref == nil || old.ref != item.ref) {
+		cc.residency.retire(old)
 	}
 	if updateCPKey {
 		cc.tables.cpkeyIndex.Set(item)

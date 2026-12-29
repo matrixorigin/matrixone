@@ -641,6 +641,7 @@ func (e *Engine) Database(
 				zap.String("cache-start", catalog.GetStartTS().ToString()),
 				zap.String("txn", op.Txn().DebugString()),
 			)
+			v2.CatalogCacheReadStorageCounter.Inc()
 			// read batch from storage
 			if item, err = e.loadDatabaseFromStorage(ctx, accountId, name, op); err != nil {
 				logutil.Error(
@@ -818,6 +819,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 			)
 		} else if !complete {
 			// not found in cache, try storage
+			v2.CatalogCacheReadStorageCounter.Inc()
 			logutil.Info(
 				"engine.relation.load.from.storage",
 				zap.String("txn", op.Txn().DebugString()),

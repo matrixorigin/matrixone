@@ -298,6 +298,10 @@ func TestCatalogSchemaReplayAndRejection(t *testing.T) {
 	require.EqualValues(t, 1, cc.SchemaCacheStats().Rejected)
 	require.NotNil(t, item.ref.hot.Load())
 	require.Nil(t, item.ref.image)
+	require.Equal(t, item.ref.weight, m.used(), "it still uses memory")
+	m.retire(item)
+	m.retire(item)
+	require.Zero(t, m.used())
 }
 
 func TestCatalogSchemaSizeLimit(t *testing.T) {
@@ -308,10 +312,20 @@ func TestCatalogSchemaSizeLimit(t *testing.T) {
 	require.NotNil(t, normal.ref)
 	_, wide, cols := columnUpdateFixture(t, 256)
 	original := wide.schema
+	before := cc.residency.used()
 	cc.residency.publish(wide, cols)
 	require.Nil(t, wide.ref)
+	require.Equal(t, before+schemaWeight(wide, cols), cc.residency.used(), "it still uses memory")
+	replacement := *wide
+	cc.setTableItem(wide, true)
+	cc.residency.publish(&replacement, cols)
+	cc.setTableItem(&replacement, true)
+	cc.setTableItem(&replacement, true)
+	require.Equal(t, before+schemaWeight(wide, cols), cc.residency.used(), "the replaced version does not count")
+	cc.residency.retire(&replacement)
+	require.Equal(t, before, cc.residency.used())
 	require.Same(t, original, wide.schema)
-	require.EqualValues(t, 1, cc.SchemaCacheStats().Oversized)
+	require.EqualValues(t, 2, cc.SchemaCacheStats().Oversized)
 	require.Zero(t, cc.SchemaCacheStats().Rejected)
 }
 

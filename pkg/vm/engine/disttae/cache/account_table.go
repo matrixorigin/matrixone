@@ -17,9 +17,11 @@ package cache
 import (
 	"bytes"
 	"context"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
 // An account with very many tables is loaded partially: with its databases and
@@ -107,6 +109,7 @@ func (cc *CatalogCache) EnsureTable(ctx context.Context, pin AccountPin, name Ta
 		after := load.since
 		cc.tableChange.Unlock()
 
+		start := time.Now()
 		item, cols, at, err := cc.accounts.tables.LoadTable(ctx, s.id, name, after)
 
 		cc.tableChange.Lock()
@@ -128,6 +131,8 @@ func (cc *CatalogCache) EnsureTable(ctx context.Context, pin AccountPin, name Ta
 			cc.addLoadedTableLocked(item, cols, load.since)
 		}
 		cc.tableChange.Unlock()
+		v2.CatalogCacheLoadTableDuration.Observe(time.Since(start).Seconds())
+		cc.reportMemory()
 		return ts.GreaterEq(load.since), nil
 	}
 }

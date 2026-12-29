@@ -58,6 +58,7 @@ func init() {
 	initShardingMetrics()
 	initGCMetrics()
 	initCCPRMetrics()
+	initCatalogCacheMetrics()
 	initExecutionResourceMetrics()
 	initHashBuildMetrics()
 	initArrowLoadMetrics()
