@@ -44,6 +44,36 @@ select * from p order by id;
 select * from unrelated;
 data branch diff b against p output count;
 
+-- Current logical operands include all physical members used by the collector.
+create table part_p (id int primary key, v int) partition by range columns(id) (partition p0 values less than (10), partition p1 values less than (MAXVALUE));
+insert into part_p values (1,10),(11,110);
+data branch create table part_b from part_p;
+create table part_unrelated (id int primary key, v int) partition by range columns(id) (partition p0 values less than (10), partition p1 values less than (MAXVALUE));
+insert into part_unrelated values (1,0),(11,0);
+create snapshot db_dirty_part_b for table branch_dirty_workspace part_b;
+begin;
+update part_b set v=999 where id=11;
+data branch diff part_b against part_p output count;
+data branch merge part_b into part_p when conflict accept;
+data branch diff part_b{snapshot="db_dirty_part_b"} against part_p output count;
+select * from part_b order by id;
+select * from part_p order by id;
+rollback;
+begin;
+insert into part_p values (2,20);
+data branch diff part_b against part_p output count;
+data branch merge part_b into part_p when conflict accept;
+select * from part_p order by id;
+rollback;
+update part_b set v=120 where id=11;
+begin;
+update part_unrelated set v=5 where id=11;
+data branch merge part_b into part_p when conflict accept;
+commit;
+select * from part_p order by id;
+select * from part_unrelated order by id;
+drop snapshot db_dirty_part_b;
+
 drop snapshot db_dirty_b;
 drop snapshot db_dirty_p;
 drop database branch_dirty_workspace;

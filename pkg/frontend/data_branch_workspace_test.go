@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -43,12 +44,19 @@ type branchGuardTestChecker struct {
 	branchGuardTestWorkspace
 	dirty  map[branchGuardTestKey]bool
 	probes []branchGuardTestKey
+	calls  int
 }
 
-func (w *branchGuardTestChecker) HasUncommittedTableWrites(account uint32, db, table uint64) bool {
-	key := branchGuardTestKey{account, db, table}
-	w.probes = append(w.probes, key)
-	return w.dirty[key]
+func (w *branchGuardTestChecker) HasUncommittedTableWrites(account uint32, db uint64, tables ...uint64) bool {
+	w.calls++
+	for _, table := range tables {
+		key := branchGuardTestKey{account, db, table}
+		w.probes = append(w.probes, key)
+		if w.dirty[key] {
+			return true
+		}
+	}
+	return false
 }
 
 type branchGuardTestTxn struct {
@@ -138,5 +146,64 @@ func TestRejectDataBranchUncommittedOperandWrites(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+type branchGuardPhysicalTestRel struct {
+	branchGuardTestRel
+	ids   []uint64
+	err   error
+	calls int
+}
+
+func (r *branchGuardPhysicalTestRel) GetPhysicalWriteTableIDs(context.Context) ([]uint64, error) {
+	r.calls++
+	return r.ids, r.err
+}
+
+func TestRejectDataBranchPhysicalMemberWrites(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 7)
+	pinned := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 42}}
+	broken := errors.New("membership resolver failed")
+	for _, tc := range []struct {
+		name     string
+		ids      []uint64
+		dirty    branchGuardTestKey
+		snapshot *plan.Snapshot
+		err      error
+		want     string
+		calls    int
+	}{
+		{name: "root dirty", ids: []uint64{21, 22, 23}, dirty: branchGuardTestKey{7, 11, 21}, want: "uncommitted writes", calls: 1},
+		{name: "first child dirty", ids: []uint64{21, 22, 23}, dirty: branchGuardTestKey{7, 11, 22}, want: "uncommitted writes", calls: 1},
+		{name: "last child dirty", ids: []uint64{21, 22, 23}, dirty: branchGuardTestKey{7, 11, 23}, want: "uncommitted writes", calls: 1},
+		{name: "unrelated child", ids: []uint64{21, 22, 23}, dirty: branchGuardTestKey{7, 11, 24}, calls: 2},
+		{name: "same id other database", ids: []uint64{21, 22, 23}, dirty: branchGuardTestKey{7, 12, 22}, calls: 2},
+		{name: "same id other account", ids: []uint64{21, 22, 23}, dirty: branchGuardTestKey{8, 11, 22}, calls: 2},
+		{name: "pinned dirty child", ids: []uint64{21, 22, 23}, dirty: branchGuardTestKey{7, 11, 22}, snapshot: pinned, calls: 1},
+		{name: "missing member metadata", err: broken, want: "membership resolver failed"},
+		{name: "empty current membership", want: "no tables"},
+		{name: "invalid child identity", ids: []uint64{21, 0}, want: "missing table identity"},
+		{name: "pinned failed resolver skipped", snapshot: pinned, err: broken, calls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &branchGuardTestChecker{dirty: map[branchGuardTestKey]bool{tc.dirty: true}}
+			ses := &Session{}
+			ses.txnHandler = &TxnHandler{optionBits: OPTION_BEGIN, txnOp: &branchGuardTestTxn{ws: w}}
+			r := &branchGuardPhysicalTestRel{branchGuardTestRel: branchGuardTestRel{db: 11, table: 21}, ids: tc.ids, err: tc.err}
+			tables := tableStuff{tarRel: r, baseRel: &branchGuardTestRel{db: 12, table: 25}, tarSnap: tc.snapshot}
+			err := rejectDataBranchUncommittedOperandWrites(ctx, ses, tables)
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+			require.Equal(t, tc.calls, w.calls)
+			if tc.snapshot != nil {
+				require.Zero(t, r.calls)
+			} else {
+				require.Equal(t, 1, r.calls)
+			}
+		})
 	}
 }

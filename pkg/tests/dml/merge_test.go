@@ -192,7 +192,8 @@ func runDataBranchMergePickExplicitTxn(t *testing.T, parentCtx context.Context, 
 	execSQLDB(t, ctx, db, "rollback")
 	var unpublished *mysql.MySQLError
 	require.ErrorAs(t, err, &unpublished)
-	require.Equal(t, moerr.ErrInternal, unpublished.Number)
+	require.Equal(t, moerr.ErrNotSupported, unpublished.Number)
+	require.Contains(t, unpublished.Message, "DATA BRANCH on a current table with uncommitted writes")
 	require.Equal(t, [][]string{{"1", "9"}, {"2", "2"}}, queryStringRows(t, ctx, db, "select id, v from base order by id"))
 }
 
