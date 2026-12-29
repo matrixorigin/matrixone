@@ -133,3 +133,44 @@ func TestCardinalityCoverage(t *testing.T) {
 	p.RemoteScope = p.LocalScope
 	require.Empty(t, CardinalityLines(q, p))
 }
+
+func TestCardinalityParallelTemplate(t *testing.T) {
+	scan := &plan.Node{NodeType: plan.Node_TABLE_SCAN, Stats: &plan.Stats{Outcnt: 200000},
+		AnalyzeInfo: &plan.AnalyzeInfo{OutputRows: 479}}
+	join := &plan.Node{NodeId: 1, NodeType: plan.Node_JOIN, JoinType: plan.Node_ANTI, Children: []int32{2, 0},
+		Stats: &plan.Stats{Outcnt: 200}, AnalyzeInfo: &plan.AnalyzeInfo{OutputRows: 150}}
+	probeInput := &plan.Node{NodeId: 2, NodeType: plan.Node_TABLE_SCAN, AnalyzeInfo: &plan.AnalyzeInfo{OutputRows: 200}}
+	q := &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{1}, Nodes: []*plan.Node{scan, join, probeInput}}
+	pipeline := func(rows int64) *models.PhyOperator {
+		return &models.PhyOperator{OpName: vm.HashBuild.String(), NodeIdx: 1, IsFirst: true,
+			OpStats: &process.OperatorStats{CallNum: 1, InputRows: rows}, Children: []*models.PhyOperator{measuredOutput(0, rows)}}
+	}
+	// The template carries the same logical boundaries as the workers.
+	template := pipeline(0)
+	template.OpStats = nil
+	template.Children[0].OpStats = nil
+	workers := []models.PhyScope{{Mcpu: 1, RootOperator: pipeline(200)}, {Mcpu: 1, RootOperator: pipeline(279)}}
+	source := models.PhyScope{Mcpu: 2, RootOperator: template, PreScopes: []models.PhyScope{{PreScopes: workers}}}
+	probe := measuredOutput(1, 150)
+	probe.OpName = vm.HashJoin.String()
+	probe.Children = []*models.PhyOperator{measuredOutput(2, 200)}
+	phy := &models.PhyPlan{LocalScope: []models.PhyScope{{Mcpu: 1, RootOperator: probe, PreScopes: []models.PhyScope{source}}}}
+	lines := CardinalityLines(q, phy)
+	require.Len(t, lines, 2)
+	require.Contains(t, lines[0], "actualRows=479")
+	require.Contains(t, lines[1], "hashBuilds=2 buildInputRows=479")
+
+	// The totals can agree even with one missing worker. No partial
+	// measurement should pass merely by ignoring every nil OpStats.
+	workers[1].RootOperator.Children[0].OpStats = nil
+	scan.AnalyzeInfo.OutputRows = 200
+	lines = CardinalityLines(q, phy)
+	require.Len(t, lines, 1)
+	require.Contains(t, lines[0], "Cardinality[1]")
+	workers[1].RootOperator = pipeline(279)
+	scan.AnalyzeInfo.OutputRows = 479
+	workers[1].RootOperator.OpName = vm.IndexBuild.String()
+	lines = CardinalityLines(q, phy)
+	require.Len(t, lines, 1)
+	require.NotContains(t, lines[0], "hashBuilds")
+}

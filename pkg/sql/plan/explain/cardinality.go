@@ -170,7 +170,46 @@ func collectMeasurements(scopes []models.PhyScope, measured []nodeMeasurement) {
 		}
 	}
 	for i := range scopes {
-		visit(scopes[i].RootOperator)
+		if !parallelTemplate(&scopes[i]) {
+			visit(scopes[i].RootOperator)
+		}
 		collectMeasurements(scopes[i].PreScopes, measured)
 	}
+}
+
+// compile.newParallelScope keeps an unused pipeline above a rootless
+// gather whose children execute copies of the pipeline. The template's
+// IsLast and build operators have no counters. Exclude that template
+// only when every worker matches. Missing counters on an actual worker
+// must still invalidate the measurement.
+func parallelTemplate(s *models.PhyScope) bool {
+	if s.Mcpu <= 1 || s.RootOperator == nil || len(s.PreScopes) == 0 {
+		return false
+	}
+	gather := &s.PreScopes[len(s.PreScopes)-1]
+	if gather.Mcpu != 0 || gather.RootOperator != nil || len(gather.PreScopes) != int(s.Mcpu) {
+		return false
+	}
+	for i := range gather.PreScopes {
+		worker := &gather.PreScopes[i]
+		if worker.Mcpu != 1 || !matchesWorker(s.RootOperator, worker.RootOperator) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesWorker(template, worker *models.PhyOperator) bool {
+	if template == nil || worker == nil || template.OpStats != nil ||
+		template.OpName != worker.OpName || template.NodeIdx != worker.NodeIdx ||
+		template.IsFirst != worker.IsFirst || template.IsLast != worker.IsLast ||
+		len(template.Children) != len(worker.Children) {
+		return false
+	}
+	for i, child := range template.Children {
+		if !matchesWorker(child, worker.Children[i]) {
+			return false
+		}
+	}
+	return true
 }
