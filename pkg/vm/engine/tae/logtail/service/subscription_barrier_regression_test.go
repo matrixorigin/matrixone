@@ -27,6 +27,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// These tests check the sequence of explicitly triggered publication events.
+// Keep normal periodic progress and transport probes outside the bounded test
+// lifetime; otherwise a filtered event can legitimately publish progress while
+// the read barrier is held, changing the expected wire sequence.
+func newSubscriptionBarrierRegressionServer(t *testing.T, logtailer *controlledLogtailer) *LogtailServer {
+	t.Helper()
+	server := newUnitLogtailServerWithStart(t, logtailer, false)
+	WithServerCollectInterval(time.Hour)(server)
+	WithServerHeartbeatInterval(time.Hour)(server)
+	startUnitLogtailServer(t, server, logtailer)
+	return server
+}
+
 // Exercise the public server request handlers and the real publisher. The
 // controlled logtailer only holds the read barrier reply until after a second
 // subscription has advanced the session, as in #33515.
@@ -49,7 +62,7 @@ func TestDelayedReadBarrierAfterSubscription(t *testing.T) {
 			}
 		},
 	}
-	server := newUnitLogtailServer(t, logtailer)
+	server := newSubscriptionBarrierRegressionServer(t, logtailer)
 	transport := newCaptureSession()
 	stream := newCaptureStream(transport)
 	tableA := mockTable(1, 1, 0)
@@ -252,7 +265,7 @@ func TestDelayedBarrierIsolatedAcrossTwoSubscribers(t *testing.T) {
 			return target, nil
 		},
 	}
-	server := newUnitLogtailServer(t, logtailer)
+	server := newSubscriptionBarrierRegressionServer(t, logtailer)
 	wireA, wireB := newCaptureSession(), newCaptureSession()
 	streamA := newCaptureStream(wireA)
 	streamB := mockMorpcStream(wireB, 2, 1024)
