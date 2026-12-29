@@ -27,15 +27,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const arrivalRows = 2_867_200
+
+// Planning only needs the workspace. A full test transaction client
+// replaces the default runtime shared by the planner tests.
+type arrivalTxn struct {
+	client.TxnOperator
+	workspace arrivalWorkspace
+}
+
+func (op *arrivalTxn) GetWorkspace() client.Workspace { return &op.workspace }
+
 type arrivalWorkspace struct{ outerDomainWorkspace }
 
 func (*arrivalWorkspace) NonNullRowBounds(context.Context, uint64, uint64, uint32, types.Type) (uint64, uint64, types.TS) {
-	return 2000000, 2000000, types.BuildTS(2, 0)
+	return arrivalRows, arrivalRows, types.BuildTS(2, 0)
 }
 
 type arrivalContext struct {
 	*recursiveStepContext
 	recorded int
+	maxDop   int64
+}
+
+func (c *arrivalContext) ResolveVariable(name string, system, global bool) (interface{}, error) {
+	if name == "max_dop" {
+		return c.maxDop, nil
+	}
+	return c.recursiveStepContext.ResolveVariable(name, system, global)
 }
 
 func (c *arrivalContext) RecordJoinDomain(JoinDomainDependency) { c.recorded++ }
@@ -43,8 +62,8 @@ func (c *arrivalContext) RecordJoinDomain(JoinDomainDependency) { c.recorded++ }
 func (c *arrivalContext) Stats(obj *planpb.ObjectRef, snap *Snapshot) (*statsinfo.StatsInfo, error) {
 	st, err := c.recursiveStepContext.Stats(obj, snap)
 	if st != nil {
-		st.TableCnt = 2000000
-		st.BlockNumber = 250
+		st.TableCnt = arrivalRows
+		st.BlockNumber = arrivalRows / 8192
 		st.NdvMap["id"] = st.TableCnt
 		st.NdvMap["parent"] = st.TableCnt
 		c.cache.Set(100001, st)
@@ -52,20 +71,24 @@ func (c *arrivalContext) Stats(obj *planpb.ObjectRef, snap *Snapshot) (*statsinf
 	return st, err
 }
 
-// A graph with one edge per departure can start the search from a
-// projection of the vertex table alone. Exercise the result join without
-// changing which input feeds the recursive member.
-func TestGraphArrivalBuild(t *testing.T) {
+func newArrivalCompiler(t *testing.T) *MockCompilerContext {
+	t.Helper()
 	compiler := newGraphTestCompiler(t, "create table orders (id bigint primary key, parent bigint not null)")
 	compiler.tables["orders"].TblId = 100001
-	op, closeClient := client.NewTestTxnOperator(t.Context())
-	t.Cleanup(closeClient)
-	op.AddWorkspace(&arrivalWorkspace{})
-	compiler.GetProcess().Base.TxnOperator = op
+	compiler.GetProcess().Base.TxnOperator = &arrivalTxn{}
 	registerGraph(t, compiler, `create property graph links
         vertex tables (orders as v key(id) label person properties(id,parent))
         edge tables (orders as e key(id) source key(id) references v(id)
             destination key(parent) references v(id) label edge no properties)`)
+	compiler.GetProcess().Base.Lim.Size = 0
+	return compiler
+}
+
+// A graph with one edge per departure can start the search from a
+// projection of the vertex table alone. Exercise the result join without
+// changing which input feeds the recursive member.
+func TestGraphArrivalBuild(t *testing.T) {
+	compiler := newArrivalCompiler(t)
 	for _, tc := range []struct {
 		pattern, property string
 		vertexBuild       bool
@@ -87,7 +110,7 @@ func TestGraphArrivalBuild(t *testing.T) {
 			p, err := buildGraphPlan(t, ctx, "select count(*),sum(src+dst) from graph_table(links match any shortest "+tc.pattern+" columns(a.id as src,b."+tc.property+" as dst)) g")
 			require.NoError(t, err)
 			want := tc.vertexBuild && system.GoMaxProcs() >= 2 &&
-				arrivalBuildMemoryFits(2000000, system.GoMaxProcs(), 128<<20, int64(system.MemoryTotal())-fileservice.GlobalMemoryCacheSizeHint.Load())
+				arrivalBuildMemoryFits(arrivalRows, system.GoMaxProcs(), 128<<20, int64(system.MemoryTotal())-fileservice.GlobalMemoryCacheSizeHint.Load())
 			require.Equal(t, want, ctx.recorded == 1)
 			q := p.GetQuery()
 			outer := &planpb.Query{Nodes: q.Nodes, Steps: q.Steps[len(q.Steps)-1:]}
@@ -96,6 +119,52 @@ func TestGraphArrivalBuild(t *testing.T) {
 				if n.NodeType == planpb.Node_JOIN {
 					require.Equal(t, want, q.Nodes[n.Children[1]].NodeType == planpb.Node_TABLE_SCAN)
 				}
+			}
+		})
+	}
+}
+
+// At this cardinality two workers justify a vertex build, but one does
+// not. Check the join after the normal DISTINCT rewrites and DOP pass.
+func TestGraphArrivalAggregateDOP(t *testing.T) {
+	compiler := newArrivalCompiler(t)
+	for _, tc := range []struct {
+		expr   string
+		maxDop int64
+		single bool
+	}{
+		{"sum(src), sum(distinct dst)", 2, true},
+		{"min(dst), count(*), sum(src), avg(distinct dst)", 2, true},
+		{"sum(src), sum(dst)", 2, false},
+		{"count(distinct src), sum(src+dst)", 2, false},
+		{"sum(src), sum(dst)", 1, true},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			ctx := &arrivalContext{
+				recursiveStepContext: &recursiveStepContext{MockCompilerContext: compiler, cache: NewStatsCache()},
+				maxDop:               tc.maxDop,
+			}
+			p, err := buildGraphPlan(t, ctx, "select "+tc.expr+" from graph_table(links match any shortest (a)->+(b) columns(a.id as src,b.id as dst)) g")
+			require.NoError(t, err)
+			q := p.GetQuery()
+			require.Equal(t, tc.maxDop, q.MaxDop)
+			cpus := int32(min(int(q.MaxDop), system.GoMaxProcs()))
+			CalcQueryDOP(p, cpus, 1, ExecTypeAP_ONECN)
+			outer := &planpb.Query{Nodes: q.Nodes, Steps: q.Steps[len(q.Steps)-1:]}
+			require.Equal(t, 1, countNodes(outer, planpb.Node_JOIN))
+			for _, n := range reachableNodes(outer) {
+				if n.NodeType != planpb.Node_JOIN {
+					continue
+				}
+				dop := cpus
+				if tc.single {
+					dop = 1
+				}
+				require.Equal(t, dop, n.Stats.Dop)
+				want := dop > 1 &&
+					arrivalBuildMemoryFits(arrivalRows, system.GoMaxProcs(), 128<<20, int64(system.MemoryTotal())-fileservice.GlobalMemoryCacheSizeHint.Load())
+				require.Equal(t, want, q.Nodes[n.Children[1]].NodeType == planpb.Node_TABLE_SCAN, "join DOP %d", n.Stats.Dop)
+				require.Equal(t, want, ctx.recorded == 1)
 			}
 		})
 	}

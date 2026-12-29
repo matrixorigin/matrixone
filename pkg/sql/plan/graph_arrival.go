@@ -46,6 +46,12 @@ func (builder *QueryBuilder) buildGraphArrival(root int32) {
 	}
 	join := q.Nodes[root]
 	for (join.NodeType == plan.Node_PROJECT || join.NodeType == plan.Node_AGG) && len(join.Children) == 1 {
+		// CalcNodeDOP forces the entire input of a single-stage aggregate
+		// to one worker, even for a shuffled join. Check the aggregate
+		// left by optimizeDistinctAgg before costing a parallel build.
+		if join.NodeType == plan.Node_AGG && RequiresSingleStageDistinctAgg(join) {
+			return
+		}
 		join = q.Nodes[join.Children[0]]
 	}
 	if join.NodeType != plan.Node_JOIN || join.JoinType != plan.Node_INNER || len(join.OnList) != 1 ||
