@@ -235,7 +235,44 @@ func collectRuntimeFilterTopology(roots []*Scope, tags []int32) runtimeFilterTop
 	return topology
 }
 
-func validateLocalRuntimeFilterTopology(qry *plan.Query, compiledNodeIDs []int32, roots []*Scope) error {
+// A complete broadcast build must still supply its local join even when no
+// scan on that CN consumes its optional scalar predicate. Bind only the
+// publication to the set of actual scan owners, before strict validation.
+func (c *Compile) placeScalarPublishers(tag int32, topology runtimeFilterTopology, owners map[*Scope]string) {
+	producers, consumers := topology.producers[tag], topology.consumers[tag]
+	if len(producers) < 2 || len(consumers) == 0 || owners == nil {
+		return
+	}
+	publishers := make(map[string]*hashbuild.HashBuild, len(producers))
+	for _, scope := range producers {
+		owner := owners[scope]
+		b := c.completeFilterPublisher(scope, tag)
+		if owner == "" || publishers[owner] != nil || b == nil ||
+			!b.RuntimeFilterSpec.ScalarPredicate || b.RuntimeFilterSpec.MustApply {
+			return
+		}
+		publishers[owner] = b
+	}
+	for _, scan := range consumers {
+		owner := owners[scan]
+		if _, ok := publishers[owner]; !ok {
+			return
+		}
+		publishers[owner] = nil // keep this publisher, even for multiple scans
+	}
+	kept := producers[:0]
+	for _, scope := range producers {
+		if unused := publishers[owners[scope]]; unused != nil {
+			unused.RuntimeFilterSpec = nil
+		} else {
+			kept = append(kept, scope)
+		}
+	}
+	topology.producers[tag] = kept
+}
+
+func (c *Compile) validateLocalRuntimeFilterTopology(qry *plan.Query, roots []*Scope) error {
+	compiledNodeIDs := c.compiledLocalRuntimeFilterNodes
 	tags := localRuntimeFilterTags(qry, compiledNodeIDs)
 	if len(tags) == 0 {
 		return nil
@@ -243,6 +280,10 @@ func validateLocalRuntimeFilterTopology(qry *plan.Query, compiledNodeIDs []int32
 
 	topology := collectRuntimeFilterTopology(roots, tags)
 	scalarTags := scalarRuntimeFilterTags(qry, compiledNodeIDs)
+	var owners map[*Scope]string
+	if len(scalarTags) != 0 && c.execType == plan2.ExecTypeAP_MULTICN {
+		owners, _ = c.runtimeFilterBoardOwners(roots)
+	}
 	for _, tag := range tags {
 		required := false
 		for _, id := range compiledNodeIDs {
@@ -260,6 +301,9 @@ func validateLocalRuntimeFilterTopology(qry *plan.Query, compiledNodeIDs []int32
 			continue
 		}
 		_, scalar := scalarTags[tag]
+		if scalar {
+			c.placeScalarPublishers(tag, topology, owners)
+		}
 		if err := localRuntimeFilterTopologyError(tag, topology, scalar); err != nil {
 			if scalar {
 				disableOptionalRuntimeFilter(tag, topology)

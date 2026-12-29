@@ -57,6 +57,40 @@ func checkCompressedExtent(t *testing.T, extent Extent, offset uint32, input, ou
 	}
 }
 
+func BenchmarkObjectWriterSmallFlush(b *testing.B) {
+	id := NewObjectid()
+	name := BuildObjectNameWithObjectID(&id)
+	input := bytes.Repeat([]byte("small batch "), 32)
+	arena := NewArena(4096)
+	b.Cleanup(arena.FreeBuffers)
+	b.ReportAllocs()
+	for b.Loop() {
+		arena.Reset()
+		w, err := newObjectWriterV1(name, nil, 0, []uint16{0}, arena)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, _, err := w.WriteWithCompress(0, input); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkObjectWriterReuse(b *testing.B) {
+	input := bytes.Repeat([]byte("large column "), 4096)
+	arena := NewArena(lz4.CompressBlockBound(len(input)))
+	b.Cleanup(arena.FreeBuffers)
+	w := &objectWriterV1{arena: arena}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(input)))
+	for b.Loop() {
+		arena.Reset()
+		if _, _, err := w.WriteWithCompress(0, input); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestWriteWithCompressDirectArena(t *testing.T) {
 	first := bytes.Repeat([]byte("first column "), 4000)
 	second := bytes.Repeat([]byte("second column "), 4000)

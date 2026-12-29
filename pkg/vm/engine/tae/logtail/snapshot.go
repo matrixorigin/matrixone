@@ -447,7 +447,18 @@ func (st *specialTableInfo) processObjects(
 	mp *mpool.MPool,
 	processor func(bat *batch.Batch, r int) error,
 ) error {
-	for _, object := range st.objects {
+	return processHistoryObjects(ctx, st.objects, fs, idxes, ds, mp, processor)
+}
+
+// GC and backup share the block reader. Backup keys its objects by the
+// complete object ID since one segment can contain several files.
+func processHistoryObjects[K comparable](
+	ctx context.Context, objects map[K]*objectInfo,
+	fs fileservice.FileService, idxes []uint16,
+	ds *BackupDeltaLocDataSource, mp *mpool.MPool,
+	processor func(bat *batch.Batch, r int) error,
+) error {
+	for _, object := range objects {
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
@@ -532,6 +543,15 @@ type SnapshotMeta struct {
 	// the key of snapshotTableIDs is the table id of a snapshot table
 	// each account has one dedicated snapshot table
 	snapshotTableIDs map[uint64]struct{}
+
+	// openObjects has the appendable objects of mo_tables that were created in a
+	// scanned checkpoint and not dropped yet. All their rows were consumed. A
+	// checkpoint has an object only if it was created or dropped in its interval,
+	// so it would be too late to consume the rows of the intervals in between
+	// when the object is dropped.
+	openObjects map[objectio.ObjectNameShort]struct{}
+	// laterDrops has the drops in openObjects after the scanned checkpoints.
+	laterDrops []tombstone
 }
 
 func NewSnapshotMeta() *SnapshotMeta {
@@ -543,6 +563,7 @@ func NewSnapshotMeta() *SnapshotMeta {
 		tableIDIndex:     make(map[uint64]*tableInfo),
 		snapshotTableIDs: make(map[uint64]struct{}),
 		tablePKIndex:     make(map[string][]*tableInfo),
+		openObjects:      make(map[objectio.ObjectNameShort]struct{}),
 	}
 	meta.pitr.init()
 	meta.iscp.init()
@@ -685,6 +706,29 @@ type tombstone struct {
 	ts    types.TS
 }
 
+// consumeObjectLocked tells which rows of an appendable object of mo_tables to
+// consume with the checkpoint from start to end: all of them, or only the ones in
+// the interval, or none because they were consumed before.
+//
+// The file is complete in the checkpoint in which the object was created, because
+// the checkpoint waits until the object is flushed. If GC restarted since then,
+// openObjects is lost, and the object can be consumed again in part. Then a dropped
+// table may count as not dropped, and its files are kept too long.
+func (sm *SnapshotMeta) consumeObjectLocked(obj *objectInfo, start, end types.TS) (all, skip bool) {
+	id := *obj.stats.ObjectShortName()
+	if obj.createAt.GE(&start) && obj.createAt.LE(&end) {
+		if obj.deleteAt.IsEmpty() {
+			sm.openObjects[id] = struct{}{}
+		}
+		return true, false
+	}
+	_, skip = sm.openObjects[id]
+	if !obj.deleteAt.IsEmpty() {
+		delete(sm.openObjects, id)
+	}
+	return false, skip
+}
+
 func (sm *SnapshotMeta) updateTableInfo(
 	ctx context.Context,
 	fs fileservice.FileService,
@@ -753,6 +797,10 @@ func (sm *SnapshotMeta) updateTableInfo(
 		if !obj.deleteAt.IsEmpty() {
 			sm.aobjDelTsMap[obj.deleteAt] = struct{}{}
 		}
+		all, skip := sm.consumeObjectLocked(obj, startts, endts)
+		if skip {
+			continue
+		}
 		location := obj.stats.ObjectLocation()
 		objectMeta, err := objectio.FastLoadObjectMeta(ctx, &location, false, fs)
 		if err != nil {
@@ -796,7 +844,9 @@ func (sm *SnapshotMeta) updateTableInfo(
 				continue
 			}
 			createAt := creates[i]
-			if createAt.LT(&startts) || createAt.GT(&endts) {
+			// A table that is created after the checkpoint is known early. That
+			// is harmless.
+			if !all && (createAt.LT(&startts) || createAt.GT(&endts)) {
 				continue
 			}
 			name := string(nameVarlena[i].GetByteSlice(nameArea))
@@ -882,8 +932,27 @@ func (sm *SnapshotMeta) updateTableInfo(
 		}
 	}
 
-	deleteRows := make([]tombstone, 0)
+	deleteRows, laterDrops := make([]tombstone, 0), make([]tombstone, 0)
+	addDrop := func(row tombstone) {
+		if row.ts.GT(&endts) {
+			// The table still exists at the end of this checkpoint.
+			laterDrops = append(laterDrops, row)
+			return
+		}
+		if _, ok := sm.aobjDelTsMap[row.ts]; ok {
+			logutil.Infof("yyyy skip table %v @ %v", row.pk.ErrString(nil), row.ts.ToString())
+			return
+		}
+		deleteRows = append(deleteRows, row)
+	}
+	for _, row := range sm.laterDrops {
+		addDrop(row)
+	}
 	for _, obj := range tTombstones {
+		all, skip := sm.consumeObjectLocked(obj, startts, endts)
+		if skip {
+			continue
+		}
 		if obj.stats.BlkCnt() != 1 {
 			logutil.Warn("GC-PANIC-UPDATE-TABLE-P4",
 				zap.String("object", obj.stats.ObjectName().String()),
@@ -922,20 +991,17 @@ func (sm *SnapshotMeta) updateTableInfo(
 			}
 			pk, _, _, _ := types.DecodeTuple(objectBat.Vecs[1].GetRawBytesAt(i))
 			commitTs := commitTSs[i]
-			if commitTs.LT(&startts) || commitTs.GT(&endts) {
+			if !all && (commitTs.LT(&startts) || commitTs.GT(&endts)) {
 				continue
 			}
-			if _, ok := sm.aobjDelTsMap[commitTs]; ok {
-				logutil.Infof("yyyy skip table %v @ %v", pk.ErrString(nil), commitTs.ToString())
-				continue
-			}
-			deleteRows = append(deleteRows, tombstone{
+			addDrop(tombstone{
 				rowid: rowIDs[i],
 				pk:    pk,
 				ts:    commitTs,
 			})
 		}
 	}
+	sm.laterDrops = laterDrops
 	slices.SortFunc(deleteRows, func(a, b tombstone) int {
 		return a.ts.Compare(&b.ts)
 	})
@@ -1234,11 +1300,6 @@ func (sm *SnapshotMeta) GetSnapshot(
 	sm.RUnlock()
 	snapshotInfo := NewSnapshotInfo()
 	idxes := []uint16{ColTS, ColLevel, ColObjId}
-	colTypes := []types.Type{
-		snapshotSchemaTypes[ColTS],
-		snapshotSchemaTypes[ColLevel],
-		snapshotSchemaTypes[ColObjId],
-	}
 	for tid, objMap := range objects {
 		select {
 		case <-ctx.Done():
@@ -1260,19 +1321,11 @@ func (sm *SnapshotMeta) GetSnapshot(
 		for _, object := range objMap {
 			for i := uint32(0); i < object.stats.BlkCnt(); i++ {
 				blk := object.stats.ConstructBlockInfo(uint16(i))
-				buildBatch := func() *batch.Batch {
-					result := batch.NewWithSize(len(colTypes))
-					for i, typ := range colTypes {
-						result.Vecs[i] = vector.NewVec(typ, mp)
-					}
-					return result
-				}
-
-				bat := buildBatch()
-				defer bat.Clean(mp)
+				var bat *batch.Batch
 				if bat, _, err = blockio.BlockDataReadBackup(
 					ctx, &blk, ds, idxes, types.TS{}, fs, mp,
 				); err != nil {
+					ds.Close()
 					return nil, err
 				}
 				tsList := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])
@@ -1347,8 +1400,10 @@ func (sm *SnapshotMeta) GetSnapshot(
 						continue
 					}
 				}
+				bat.Clean(mp)
 			}
 		}
+		ds.Close()
 	}
 
 	// Add extra cluster-level snapshot timestamps (e.g., for backup protection)
@@ -1509,6 +1564,25 @@ func (st *specialTableInfo) trimPitrHistory(start types.TS) {
 	}
 }
 
+// pitrRangeStart keeps backup selection and GC on the same calendar and
+// duration rules. Policy creation can further narrow a table or database range.
+func pitrRangeStart(gcTime time.Time, val int, unit string) types.TS {
+	var ts time.Time
+	if unit == PitrUnitYear {
+		ts = AddDate(gcTime, -val, 0, 0)
+	} else if unit == PitrUnitMonth {
+		ts = AddDate(gcTime, 0, -val, 0)
+	} else if unit == PitrUnitDay {
+		ts = gcTime.AddDate(0, 0, -val)
+	} else if unit == PitrUnitHour {
+		ts = gcTime.Add(-time.Duration(val) * time.Hour)
+	} else if unit == PitrUnitMinute {
+		ts = gcTime.Add(-time.Duration(val) * time.Minute)
+	}
+
+	return types.BuildTS(ts.UnixNano(), 0)
+}
+
 func (sm *SnapshotMeta) GetPITR(
 	ctx context.Context,
 	sid string,
@@ -1534,6 +1608,7 @@ func (sm *SnapshotMeta) GetPITR(
 	}
 	bindings := make(map[types.Uuid]pitrBinding)
 	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, pitrClone.getTombstonesStats())
+	defer ds.Close()
 	pitrInfo := &PitrInfo{
 		cluster:  make([]types.TS, 1),
 		account:  make(map[uint32][]types.TS),
@@ -1548,20 +1623,7 @@ func (sm *SnapshotMeta) GetPITR(
 		length := lengList[r]
 		val := int(length)
 		unit := bat.Vecs[3].GetStringAt(r)
-		var ts time.Time
-		if unit == PitrUnitYear {
-			ts = AddDate(gcTime, -val, 0, 0)
-		} else if unit == PitrUnitMonth {
-			ts = AddDate(gcTime, 0, -val, 0)
-		} else if unit == PitrUnitDay {
-			ts = gcTime.AddDate(0, 0, -val)
-		} else if unit == PitrUnitHour {
-			ts = gcTime.Add(-time.Duration(val) * time.Hour)
-		} else if unit == PitrUnitMinute {
-			ts = gcTime.Add(-time.Duration(val) * time.Minute)
-		}
-
-		pitrTS := types.BuildTS(ts.UnixNano(), 0)
+		pitrTS := pitrRangeStart(gcTime, val, unit)
 		account := objIDList[r]
 		level := bat.Vecs[0].GetStringAt(r)
 		if level == PitrLevelDatabase || level == PitrLevelTable {
@@ -1684,6 +1746,7 @@ func (sm *SnapshotMeta) GetISCP(
 
 	checkpointTS := types.BuildTS(time.Now().UTC().UnixNano(), 0)
 	ds := NewSnapshotDataSource(ctx, fs, checkpointTS, iscpClone.getTombstonesStats())
+	defer ds.Close()
 	tables := make(map[uint64]types.TS)
 
 	processor := func(bat *batch.Batch, r int) error {
