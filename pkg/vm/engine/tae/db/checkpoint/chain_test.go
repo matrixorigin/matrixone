@@ -48,6 +48,8 @@ func TestCheckpointChain(t *testing.T) {
 		{"ends too early", []*CheckpointEntry{first, second}, ts(30), 0},
 		{"ends elsewhere", []*CheckpointEntry{first, second}, ts(15), 0},
 		{"compacted", []*CheckpointEntry{entry(ET_Compacted, types.TS{}, after(20)), third}, ts(30), 0},
+		{"after a compacted one", []*CheckpointEntry{entry(ET_Compacted, types.TS{}, ts(20)), third}, ts(30), 2},
+		{"compacted without the beginning", []*CheckpointEntry{entry(ET_Compacted, ts(5), ts(20)), third}, ts(30), 0},
 		{"two global ones", []*CheckpointEntry{global, global}, ts(30), 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {

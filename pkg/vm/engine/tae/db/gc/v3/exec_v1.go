@@ -67,10 +67,8 @@ type CheckpointBasedGCJob struct {
 		canGCCacheSize     int
 	}
 	sourcer        engine.BaseReader
-	snapshotMeta   *logtail.SnapshotMeta
-	snapshots      *logtail.SnapshotInfo
+	tables         *logtail.TableSnapshots
 	iscpTables     map[uint64]types.TS
-	pitr           *logtail.PitrInfo
 	ts             *types.TS
 	globalCkpLoc   objectio.Location
 	globalCkpVer   uint32
@@ -88,10 +86,8 @@ func NewCheckpointBasedGCJob(
 	globalCkpLoc objectio.Location,
 	gckpVersion uint32,
 	sourcer engine.BaseReader,
-	pitr *logtail.PitrInfo,
-	snapshots *logtail.SnapshotInfo,
+	tables *logtail.TableSnapshots,
 	iscpTables map[uint64]types.TS,
-	snapshotMeta *logtail.SnapshotMeta,
 	checkpointCli checkpoint.Runner,
 	syncProtection *SyncProtectionManager,
 	buffer *batch.FreeList,
@@ -103,9 +99,7 @@ func NewCheckpointBasedGCJob(
 ) *CheckpointBasedGCJob {
 	e := &CheckpointBasedGCJob{
 		sourcer:        sourcer,
-		snapshotMeta:   snapshotMeta,
-		snapshots:      snapshots,
-		pitr:           pitr,
+		tables:         tables,
 		ts:             ts,
 		globalCkpLoc:   globalCkpLoc,
 		globalCkpVer:   gckpVersion,
@@ -128,9 +122,7 @@ func (e *CheckpointBasedGCJob) Close() error {
 		e.sourcer.Close()
 		e.sourcer = nil
 	}
-	e.snapshotMeta = nil
-	e.snapshots = nil
-	e.pitr = nil
+	e.tables = nil
 	e.ts = nil
 	e.globalCkpLoc = nil
 	e.globalCkpVer = 0
@@ -163,9 +155,7 @@ func (e *CheckpointBasedGCJob) Execute(ctx context.Context) error {
 
 	fineFilter, err := MakeSnapshotAndPitrFineFilter(
 		e.ts,
-		e.snapshots,
-		e.pitr,
-		e.snapshotMeta,
+		e.tables,
 		transObjects,
 		e.iscpTables,
 		e.checkpointCli,
@@ -330,9 +320,9 @@ func MakeBloomfilterCoarseFilter(
 }
 
 // makeTableExists returns a function that tells whether a table existed when
-// makeTableExists was called.
+// makeTableExists was called, or at the end of the last checkpoint that GC scanned.
 func makeTableExists(
-	snapshotMeta *logtail.SnapshotMeta, checkpointCli checkpoint.Runner,
+	tables *logtail.TableSnapshots, checkpointCli checkpoint.Runner,
 ) func(ctx context.Context, dbID, tableID uint64) (bool, error) {
 	cat := checkpointCli.GetCatalog()
 	var lookup *catalog.TableLookup
@@ -341,8 +331,8 @@ func makeTableExists(
 	}
 	now := types.BuildTS(time.Now().UTC().UnixNano(), 0)
 	return func(ctx context.Context, dbID, tableID uint64) (bool, error) {
-		if _, ok := snapshotMeta.GetAccountId(tableID); ok {
-			return true, nil
+		if _, ok, err := tables.Account(ctx, dbID, tableID); err != nil || ok {
+			return ok, err
 		}
 		if cat == nil {
 			return false, nil
@@ -366,9 +356,7 @@ func makeTableExists(
 
 func MakeSnapshotAndPitrFineFilter(
 	ts *types.TS,
-	snapshots *logtail.SnapshotInfo,
-	pitrs *logtail.PitrInfo,
-	snapshotMeta *logtail.SnapshotMeta,
+	tables *logtail.TableSnapshots,
 	transObjects map[string]map[uint64]*ObjectEntry,
 	iscpTables map[uint64]types.TS,
 	checkpointCli checkpoint.Runner,
@@ -383,8 +371,7 @@ func MakeSnapshotAndPitrFineFilter(
 		v2.GCCheckpointFilterDurationHistogram.Observe(duration)
 		v2.GCSnapshotCollectDurationHistogram.Observe(duration)
 	}()
-	tableExists := makeTableExists(snapshotMeta, checkpointCli)
-	tableSnapshots := snapshotMeta.TableSnapshots(snapshots, pitrs)
+	tableExists := makeTableExists(tables, checkpointCli)
 	return func(
 		ctx context.Context,
 		bm *bitmap.Bitmap,
@@ -393,6 +380,7 @@ func MakeSnapshotAndPitrFineFilter(
 	) error {
 		createTSs := vector.MustFixedColNoTypeCheck[types.TS](bat.Vecs[1])
 		deleteTSs := vector.MustFixedColNoTypeCheck[types.TS](bat.Vecs[2])
+		dbIDs := vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[3])
 		tableIDs := vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[4])
 		for i := 0; i < bat.Vecs[0].Length(); i++ {
 			buf := bat.Vecs[0].GetRawBytesAt(i)
@@ -402,7 +390,10 @@ func MakeSnapshotAndPitrFineFilter(
 			createTS := createTSs[i]
 			deleteTS := deleteTSs[i]
 
-			sp, pitr := tableSnapshots.Get(tableID)
+			sp, pitr, err := tables.Get(ctx, dbIDs[i], tableID)
+			if err != nil {
+				return err
+			}
 
 			if transObjects[name] != nil {
 				tables := transObjects[name]

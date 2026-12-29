@@ -228,6 +228,10 @@ func (d *BackupDeltaLocDataSource) SetTS(
 	ts types.TS,
 ) {
 	d.ts = ts
+	if len(d.tombstones) > 0 {
+		// Those that were loaded have only the deletes that the old timestamp sees.
+		clear(d.ds)
+	}
 }
 
 func (d *BackupDeltaLocDataSource) Next(
@@ -370,7 +374,12 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 					}
 				}
 				name := tombstone.ObjectName()
+				if d.ds[name.String()] != nil {
+					// It was loaded for another block.
+					return true, nil
+				}
 				logutil.Infof("[GetSnapshot] tombstone object: %v, block count: %d", name.String(), tombstone.BlkCnt())
+				data := make([]*batch.Batch, 0, tombstone.BlkCnt())
 				for id := uint32(0); id < tombstone.BlkCnt(); id++ {
 					location := tombstone.ObjectLocation()
 					location.SetID(uint16(id))
@@ -400,16 +409,16 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 							}
 						}
 					}
-					if id == 0 {
-						d.ds[name.String()] = &objData{
-							stats:      &tombstone,
-							dataType:   objectio.SchemaData,
-							sortKey:    uint16(math.MaxUint16),
-							data:       make([]*batch.Batch, 0),
-							appendable: true,
-						}
+					data = append(data, bat)
+				}
+				if len(data) > 0 {
+					d.ds[name.String()] = &objData{
+						stats:      &tombstone,
+						dataType:   objectio.SchemaData,
+						sortKey:    uint16(math.MaxUint16),
+						data:       data,
+						appendable: true,
 					}
-					d.ds[name.String()].data = append(d.ds[name.String()].data, bat)
 				}
 				return true, nil
 			},

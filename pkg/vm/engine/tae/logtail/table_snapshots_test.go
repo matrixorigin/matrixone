@@ -1,0 +1,205 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package logtail
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	catalog2 "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+)
+
+type liveTable struct {
+	id, db, logicalID, parent uint64
+	account                   uint32
+	name                      string
+}
+
+// scanOf returns a scan of these live tables that counts its calls.
+func scanOf(t *testing.T, calls *int, tables ...liveTable) ScanMoTables {
+	return func(_ context.Context, columns []uint16, visit func(*batch.Batch, int) error) error {
+		*calls++
+		mp := engine.DebugAllocator
+		bat := batch.NewWithSize(len(columns))
+		defer bat.Clean(mp)
+		for i, column := range columns {
+			bat.Vecs[i] = vector.NewVec(catalog2.MoTablesTypes[column], mp)
+			for _, table := range tables {
+				var value any
+				switch column {
+				case catalog2.MO_TABLES_REL_ID_IDX:
+					value = table.id
+				case catalog2.MO_TABLES_RELDATABASE_ID_IDX:
+					value = table.db
+				case catalog2.MO_TABLES_ACCOUNT_ID_IDX:
+					value = table.account
+				case catalog2.MO_TABLES_REL_NAME_IDX:
+					value = []byte(table.name)
+				case catalog2.MO_TABLES_LOGICAL_ID_IDX:
+					value = table.logicalID
+				case catalog2.MO_TABLES_EXTRA_INFO_IDX:
+					extra := api.SchemaExtra{ParentTableID: table.parent}
+					if table.parent != 0 {
+						extra.FeatureFlag = features.Partition
+					}
+					data, err := extra.Marshal()
+					require.NoError(t, err)
+					value = data
+				}
+				require.NoError(t, vector.AppendAny(bat.Vecs[i], value, false, mp))
+			}
+		}
+		for row := range tables {
+			if err := visit(bat, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+func TestProtectionOfLiveTables(t *testing.T) {
+	ctx := t.Context()
+	ts := func(i int64) types.TS { return types.BuildTS(i, 0) }
+	tables := []liveTable{
+		{id: 1000, db: 100, logicalID: 1000, account: 1, name: "t"},
+		{id: 1001, db: 100, logicalID: 1001, account: 1, name: "partitioned"},
+		{id: 1002, db: 100, logicalID: 1002, parent: 1001, account: 1, name: "p0"},
+		{id: 1003, db: 200, logicalID: 1003, account: 2, name: "t"},
+		// mo_catalog has the tables of all accounts.
+		{id: 1004, db: catalog2.MO_CATALOG_ID, account: 0, name: catalog2.MO_BRANCH_METADATA},
+		{id: 1005, db: catalog2.MO_CATALOG_ID, account: 1, name: catalog2.MO_USER},
+		{id: 1006, db: catalog2.MO_CATALOG_ID, account: 2, name: "other"},
+	}
+	calls := 0
+	sm := NewSnapshotMeta()
+	get := func(lookup *TableSnapshots, tid uint64) ([]types.TS, types.TS) {
+		for _, table := range tables {
+			if table.id == tid {
+				snapshots, bound, err := lookup.Get(ctx, table.db, tid)
+				require.NoError(t, err)
+				require.NotNil(t, bound)
+				return snapshots, *bound
+			}
+		}
+		t.Fatal("no such table")
+		return nil, types.TS{}
+	}
+
+	// Without a snapshot or PITR, mo_tables is not read for this.
+	lookup := sm.TableSnapshots(NewSnapshotInfo(), NewPitrInfo(), scanOf(t, &calls, tables...))
+	snapshots, bound, err := lookup.Get(ctx, 100, 1000)
+	require.NoError(t, err)
+	require.Empty(t, snapshots)
+	require.Nil(t, bound)
+	require.NoError(t, lookup.PruneDroppedTables(ctx))
+	require.Zero(t, calls)
+	for _, table := range tables {
+		account, ok, err := lookup.Account(ctx, table.db, table.id)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, table.account, account)
+	}
+	_, ok, err := lookup.Account(ctx, 100, 9999)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Equal(t, 1, calls)
+
+	info := NewSnapshotInfo()
+	info.account[1] = []types.TS{ts(10)}
+	info.database[200] = []types.TS{ts(20)}
+	info.tables[1000] = []types.TS{ts(30)}
+	info.databaseCatalog[1] = info.database[200] // the account of the snapshot
+	pitr := NewPitrInfo()
+	pitr.tables[1001] = []types.TS{ts(5)}
+	lookup = sm.TableSnapshots(info, pitr, scanOf(t, &calls, tables...))
+	for tid, want := range map[uint64]struct {
+		snapshots []types.TS
+		pitr      types.TS
+	}{
+		1000: {[]types.TS{ts(10), ts(30)}, types.TS{}},
+		1001: {[]types.TS{ts(10), ts(30)}, ts(5)},
+		1002: {[]types.TS{ts(10), ts(30)}, ts(5)}, // like its parent
+		1003: {[]types.TS{ts(20)}, types.TS{}},
+		1004: {[]types.TS{ts(10), ts(20), ts(30)}, ts(5)},
+		1005: {[]types.TS{ts(10), ts(20)}, ts(5)},
+		1006: {nil, ts(5)},
+	} {
+		snapshots, bound := get(lookup, tid)
+		require.Equal(t, want.snapshots, snapshots, tid)
+		require.Equal(t, want.pitr, bound, tid)
+	}
+	require.Equal(t, 3, calls) // one more for the database under the PITR
+	snapshots, bound, err = lookup.Get(ctx, 100, 9999)
+	require.NoError(t, err)
+	require.Empty(t, snapshots)
+	require.Nil(t, bound)
+
+	// A dropped partition is still under the PITR of its live parent, and a
+	// failed scan forgets no table.
+	sm.addTableLocked(&tableInfo{accountID: 1, dbID: 100, tid: 1007, createAt: ts(1), deleteAt: ts(8), owner: pitrOwnership{parentID: 1001, logicalID: 1007}})
+	sm.addTableLocked(&tableInfo{accountID: 2, dbID: 200, tid: 1008, createAt: ts(1), deleteAt: ts(8)})
+	failure := errors.New("cannot read mo_tables")
+	failed := sm.TableSnapshots(info, pitr, func(context.Context, []uint16, func(*batch.Batch, int) error) error { return failure })
+	require.ErrorIs(t, failed.PruneDroppedTables(ctx), failure)
+	_, _, err = failed.Get(ctx, 100, 1000)
+	require.ErrorIs(t, err, failure)
+	_, _, err = failed.Account(ctx, 100, 1000)
+	require.ErrorIs(t, err, failure)
+	require.Len(t, sm.tableIDIndex, 2)
+	require.NoError(t, sm.TableSnapshots(info, pitr, scanOf(t, &calls, tables...)).PruneDroppedTables(ctx))
+	_, ok = sm.GetTableDropAt(1007)
+	require.True(t, ok)
+	_, ok = sm.GetTableDropAt(1008)
+	require.False(t, ok)
+}
+
+// Older versions wrote all live tables to the file.
+func TestReadTableInfoOfOlderVersion(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("old-table-info", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	ts := func(i int64) types.TS { return types.BuildTS(i, 0) }
+	old := NewSnapshotMeta()
+	old.snapshotTableIDs[1] = struct{}{}
+	old.pitr.tid, old.iscp.tid = 2, 3
+	for tid := range uint64(100) {
+		old.addTableLocked(&tableInfo{accountID: uint32(tid % 3), dbID: 7, tid: tid + 1, createAt: ts(1), pk: "pk"})
+	}
+	old.tableIDIndex[50].deleteAt = ts(9)
+	_, err = old.SaveTableInfo("gc/old", fs)
+	require.NoError(t, err)
+
+	sm := NewSnapshotMeta()
+	require.NoError(t, sm.ReadTableInfo(ctx, "gc/old", fs))
+	require.Len(t, sm.tableIDIndex, 4)
+	for _, tid := range []uint64{1, 2, 3, 50} {
+		require.Contains(t, sm.tableIDIndex, tid)
+	}
+	dropAt, ok := sm.GetTableDropAt(50)
+	require.True(t, ok)
+	require.Equal(t, ts(9), dropAt)
+}

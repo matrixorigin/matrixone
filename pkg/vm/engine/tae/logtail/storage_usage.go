@@ -672,11 +672,9 @@ func FillUsageBatOfCompacted(
 	ctx context.Context,
 	usage *TNUsageMemo,
 	data *batch.Batch,
-	meta *SnapshotMeta,
-	snapshots *SnapshotInfo,
-	pitrs *PitrInfo,
+	tables *TableSnapshots,
 	_ int,
-) {
+) error {
 	start := time.Now()
 	var memoryUsed float64
 	usage.EnterProcessing()
@@ -686,9 +684,8 @@ func FillUsageBatOfCompacted(
 		usage.LeaveProcessing()
 	}()
 	usageData := make(map[[3]uint64]UsageData)
-	tableSnapshots := meta.TableSnapshots(snapshots, pitrs)
 	objectsName := make(map[string]struct{})
-	scan := func(bat *batch.Batch) {
+	scan := func(bat *batch.Batch) error {
 		insDeleteTSVec := vector.MustFixedColWithTypeCheck[types.TS](
 			bat.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx])
 		insCreateTSVec := vector.MustFixedColWithTypeCheck[types.TS](
@@ -699,20 +696,25 @@ func FillUsageBatOfCompacted(
 			bat.Vecs[ckputil.TableObjectsAttr_Table_Idx])
 		for i := 0; i < bat.RowCount(); i++ {
 			if insDeleteTSVec[i].IsEmpty() {
-				dropTs, ok := meta.GetTableDropAt(tableID[i])
-				if !ok || dropTs.IsEmpty() {
+				if _, dropped := tables.sm.GetTableDropAt(tableID[i]); !dropped {
 					continue
 				}
 			}
-			id, ok := meta.GetAccountId(tableID[i])
+			sp, pitr, err := tables.Get(ctx, dbid[i], tableID[i])
+			if err != nil {
+				return err
+			}
+			if len(sp) == 0 && (pitr == nil || pitr.IsEmpty()) {
+				continue
+			}
+			id, ok, err := tables.Account(ctx, dbid[i], tableID[i])
+			if err != nil {
+				return err
+			}
 			if !ok {
 				continue
 			}
 			accountId := uint64(id)
-			sp, pitr := tableSnapshots.Get(tableID[i])
-			if len(sp) == 0 && (pitr == nil || pitr.IsEmpty()) {
-				continue
-			}
 
 			buf := bat.Vecs[ckputil.TableObjectsAttr_ID_Idx].GetRawBytesAt(i)
 			stats := (objectio.ObjectStats)(buf)
@@ -740,8 +742,11 @@ func FillUsageBatOfCompacted(
 
 			objectsName[stats.ObjectName().String()] = struct{}{}
 		}
+		return nil
 	}
-	scan(data)
+	if err := scan(data); err != nil {
+		return err
+	}
 	iter := usage.cache.data.Iter()
 	update := make(map[[3]uint64]UsageData)
 	for iter.Next() {
@@ -766,6 +771,7 @@ func FillUsageBatOfCompacted(
 		usage.cache.SetOrReplace(v)
 	}
 	memoryUsed = usage.MemoryUsed()
+	return nil
 }
 
 func PairAccountVsDB(c *catalog.Catalog) map[uint64]uint64 {

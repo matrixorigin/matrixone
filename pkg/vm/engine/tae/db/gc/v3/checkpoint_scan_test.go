@@ -17,7 +17,6 @@ package gc
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"testing"
 
@@ -74,7 +73,8 @@ func (r *scanCheckpointRunner) ICKPSeekLT(ts types.TS, limit int) []*checkpoint.
 	return entries
 }
 
-// One real appendable catalog row, including the storage commit/abort columns.
+// One real appendable catalog row, including the storage commit/abort columns. It is
+// a table of snapshots, because only such live tables are kept in memory.
 func writeScanCatalogRow(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, tid uint64, ts int64) objectio.ObjectStats {
 	t.Helper()
 	bat := batch.NewWithSize(len(catalog.MoTablesTypes) + 2)
@@ -82,8 +82,8 @@ func writeScanCatalogRow(t *testing.T, fs fileservice.FileService, mp *mpool.MPo
 	packer := types.NewPacker()
 	defer packer.Close()
 	packer.EncodeUint32(1)
-	packer.EncodeStringType([]byte("gc_scan"))
-	packer.EncodeStringType([]byte(fmt.Sprintf("t%d", tid)))
+	packer.EncodeStringType([]byte(catalog.MO_CATALOG))
+	packer.EncodeStringType([]byte(catalog.MO_SNAPSHOTS))
 	seqnums := make([]uint16, len(bat.Vecs))
 	for i, typ := range catalog.MoTablesTypes {
 		seqnums[i] = uint16(i)
@@ -93,9 +93,9 @@ func writeScanCatalogRow(t *testing.T, fs fileservice.FileService, mp *mpool.MPo
 		case 0:
 			value = tid
 		case 1:
-			value = []byte(fmt.Sprintf("t%d", tid))
+			value = []byte(catalog.MO_SNAPSHOTS)
 		case 2:
-			value = []byte("gc_scan")
+			value = []byte(catalog.MO_CATALOG)
 		case 3:
 			value = uint64(2)
 		case 11:
@@ -147,19 +147,16 @@ func writeScanCheckpoint(t *testing.T, fs fileservice.FileService, mp *mpool.MPo
 	return entry
 }
 
-// Inspect only the indexes whose duplicate history/alias contract public getters
-// cannot express. This avoids adding production inspection APIs for this test.
+// Inspect only the indexes whose alias contract public getters cannot express. This
+// avoids adding production inspection APIs for this test.
 func scanTableHistory(meta *logtail.SnapshotMeta, tid uint64) (int, bool) {
 	state := reflect.ValueOf(meta).Elem()
 	info := state.FieldByName("tableIDIndex").MapIndex(reflect.ValueOf(tid))
 	if !info.IsValid() {
 		return 0, false
 	}
-	pk := info.Elem().FieldByName("pk").String()
-	history := state.FieldByName("tablePKIndex").MapIndex(reflect.ValueOf(pk))
 	account := state.FieldByName("tables").MapIndex(reflect.ValueOf(uint32(1)))
-	return history.Len(), info.Pointer() == account.MapIndex(reflect.ValueOf(tid)).Pointer() &&
-		info.Pointer() == history.Index(history.Len()-1).Pointer()
+	return 1, info.Pointer() == account.MapIndex(reflect.ValueOf(tid)).Pointer()
 }
 
 func TestCheckpointScanFailureReplay(t *testing.T) {

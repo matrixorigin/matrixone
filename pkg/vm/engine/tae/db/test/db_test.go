@@ -7819,7 +7819,7 @@ func TestSnapshotGC(t *testing.T) {
 	schema4 := catalog.MockSchemaAll(13, 2)
 	schema4.Extra.BlockMaxRows = 10
 	schema4.Extra.ObjectMaxBlocks = 2
-	var rele2, rel3, checkrel handle.Relation
+	var rele2, rel3 handle.Relation
 	{
 		txn, _ := db.StartTxn(nil)
 		database, err := testutil.CreateDatabase2(ctx, txn, "db")
@@ -7828,7 +7828,7 @@ func TestSnapshotGC(t *testing.T) {
 		assert.Nil(t, err)
 		_, err = testutil.CreateRelation2(ctx, txn, database, schema3)
 		assert.Nil(t, err)
-		checkrel, err = testutil.CreateRelation2(ctx, txn, database, schema2)
+		_, err = testutil.CreateRelation2(ctx, txn, database, schema2)
 		assert.Nil(t, err)
 		rel3, err = testutil.CreateRelation2(ctx, txn, database, snapshotSchema)
 		assert.Nil(t, err)
@@ -7853,10 +7853,6 @@ func TestSnapshotGC(t *testing.T) {
 	packer2.EncodeUint32(schema2.AcInfo.TenantID)
 	packer2.EncodeStringType([]byte("db"))
 	packer2.EncodeStringType([]byte("test2"))
-	tuple, _, _, err := types.DecodeTuple(packer2.Bytes())
-	assert.Nil(t, err)
-	checkPK := tuple.ErrString(nil)
-	assert.Nil(t, err)
 	txn, _ = db.StartTxn(nil)
 	catalogdb, err = txn.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	assert.Nil(t, err)
@@ -7968,7 +7964,6 @@ func TestSnapshotGC(t *testing.T) {
 	}
 	err = tbl2.RecurLoop(p)
 	assert.NoError(t, err)
-	assert.True(t, checkPK == db.DiskCleaner.GetCleaner().GetTablePK(checkrel.ID()))
 
 	require.NotNil(t, db.BGCheckpointRunner.GetCompacted(), "replay failure requires a compacted checkpoint")
 	require.NoError(t, fault.AddFaultPoint(ctx, "replay error UT", ":::", "echo", 0, "test error", false))

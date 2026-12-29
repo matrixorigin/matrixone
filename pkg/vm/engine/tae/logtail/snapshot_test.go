@@ -146,7 +146,6 @@ func TestSnapshotMetaUpdateRollsBackPartialRetryState(t *testing.T) {
 	table := &tableInfo{accountID: 1, dbID: 1, tid: 1, pk: "existing"}
 	meta.tables[1] = map[uint64]*tableInfo{1: table}
 	meta.tableIDIndex[1] = table
-	meta.tablePKIndex[table.pk] = []*tableInfo{table}
 
 	err := meta.Update(
 		context.Background(),
@@ -159,10 +158,8 @@ func TestSnapshotMetaUpdateRollsBackPartialRetryState(t *testing.T) {
 	require.ErrorContains(t, err, "checkpoint reader failure after snapshot update")
 	require.Len(t, meta.objects, 1)
 	require.Len(t, meta.tombstones, 1)
-	require.Len(t, meta.tablePKIndex[table.pk], 1)
 	require.Equal(t, table, meta.tables[1][1])
 	require.Equal(t, table, meta.tableIDIndex[1])
-	require.Equal(t, table, meta.tablePKIndex[table.pk][0])
 }
 
 func TestSnapshotMetaCloneRestore(t *testing.T) {
@@ -170,7 +167,6 @@ func TestSnapshotMetaCloneRestore(t *testing.T) {
 	info := &tableInfo{accountID: 1, dbID: 2, tid: 1, pk: "pk"}
 	meta.tables[1] = map[uint64]*tableInfo{1: info}
 	meta.tableIDIndex[1] = info
-	meta.tablePKIndex["pk"] = []*tableInfo{info}
 	meta.objects[1] = map[objectio.Segmentid]*objectInfo{{}: {createAt: types.BuildTS(10, 0)}}
 	meta.snapshotTableIDs[1] = struct{}{}
 	meta.aobjDelTsMap[types.BuildTS(1, 0)] = struct{}{}
@@ -180,7 +176,6 @@ func TestSnapshotMetaCloneRestore(t *testing.T) {
 	delete(meta.snapshotTableIDs, 1)
 	delete(meta.aobjDelTsMap, types.BuildTS(1, 0))
 	meta.pitr.tid = 3
-	meta.tablePKIndex["pk"] = append(meta.tablePKIndex["pk"], info)
 	meta.tableIDIndex[1].deleteAt = types.BuildTS(20, 0)
 	meta.objects[1][objectio.Segmentid{}].deleteAt = types.BuildTS(20, 0)
 	meta.RestoreFrom(snapshot)
@@ -188,18 +183,15 @@ func TestSnapshotMetaCloneRestore(t *testing.T) {
 	require.Contains(t, meta.snapshotTableIDs, uint64(1))
 	require.Contains(t, meta.aobjDelTsMap, types.BuildTS(1, 0))
 	require.Equal(t, uint64(2), meta.pitr.tid)
-	require.Len(t, meta.tablePKIndex["pk"], 1)
 	require.Empty(t, meta.tableIDIndex[1].deleteAt)
 	require.Empty(t, meta.objects[1][objectio.Segmentid{}].deleteAt)
 	require.Same(t, meta.tables[1][1], meta.tableIDIndex[1])
-	require.Same(t, meta.tableIDIndex[1], meta.tablePKIndex["pk"][0])
 
 	meta.tableIDIndex[1].deleteAt = types.BuildTS(30, 0)
 	meta.objects[1][objectio.Segmentid{}].deleteAt = types.BuildTS(30, 0)
 	require.Equal(t, types.BuildTS(30, 0), meta.tables[1][1].deleteAt)
 	require.Empty(t, snapshot.tableIDIndex[1].deleteAt, "Clone must remain independent")
 	require.Empty(t, snapshot.objects[1][objectio.Segmentid{}].deleteAt)
-	require.Len(t, snapshot.tablePKIndex["pk"], 1)
 }
 
 // TestSnapshotInfo tests the basic functionality of SnapshotInfo
@@ -359,12 +351,18 @@ func TestDatabaseSnapshotsKeepRoutineCatalogGenerations(t *testing.T) {
 	require.Empty(t, meta.tableIDIndex)
 }
 
+func noLiveTables(context.Context, []uint16, func(*batch.Batch, int) error) error { return nil }
+
+func (sm *SnapshotMeta) MergeTableInfo(snapshots *SnapshotInfo, pitr *PitrInfo) error {
+	return sm.TableSnapshots(snapshots, pitr, noLiveTables).PruneDroppedTables(context.Background())
+}
+
 // AccountToTableSnapshots looks up every table.
 func (sm *SnapshotMeta) AccountToTableSnapshots(snapshots *SnapshotInfo, pitr *PitrInfo) (map[uint64][]types.TS, map[uint64]*types.TS) {
-	lookup := sm.TableSnapshots(snapshots, pitr)
+	lookup := sm.TableSnapshots(snapshots, pitr, noLiveTables)
 	tableSnapshots, tablePitrs := make(map[uint64][]types.TS), make(map[uint64]*types.TS)
 	add := func(tid uint64) {
-		sp, bound := lookup.Get(tid)
+		sp, bound, _ := lookup.Get(context.Background(), 0, tid)
 		if len(sp) > 0 {
 			tableSnapshots[tid] = sp
 		}
@@ -654,13 +652,9 @@ func TestMergeTableInfo(t *testing.T) {
 	// Setup test tables
 	deleteTS := types.BuildTS(6000, 0) // deleted timestamp
 	sm.tables[1] = make(map[uint64]*tableInfo)
-	sm.tables[1][1001] = &tableInfo{accountID: 1, dbID: 100, tid: 1001, deleteAt: deleteTS}
-	sm.tables[1][1002] = &tableInfo{accountID: 1, dbID: 100, tid: 1002, deleteAt: deleteTS}
-	sm.tables[1][2001] = &tableInfo{accountID: 1, dbID: 200, tid: 2001, deleteAt: deleteTS}
-
-	sm.tableIDIndex[1001] = sm.tables[1][1001]
-	sm.tableIDIndex[1002] = sm.tables[1][1002]
-	sm.tableIDIndex[2001] = sm.tables[1][2001]
+	sm.addTableLocked(&tableInfo{accountID: 1, dbID: 100, tid: 1001, deleteAt: deleteTS})
+	sm.addTableLocked(&tableInfo{accountID: 1, dbID: 100, tid: 1002, deleteAt: deleteTS})
+	sm.addTableLocked(&tableInfo{accountID: 1, dbID: 200, tid: 2001, deleteAt: deleteTS})
 
 	t.Run("TableSnapshotProtectsAllTablesInDatabase", func(t *testing.T) {
 		// Create snapshots with table snapshot that should protect the table
@@ -690,9 +684,10 @@ func TestMergeTableInfo(t *testing.T) {
 
 	t.Run("NoSnapshotAllowsDeletion", func(t *testing.T) {
 		// Reset tables
+		clear(sm.tableIDIndex)
 		sm.tables[1] = make(map[uint64]*tableInfo)
-		sm.tables[1][1001] = &tableInfo{accountID: 1, dbID: 100, tid: 1001, deleteAt: deleteTS}
-		sm.tables[1][1002] = &tableInfo{accountID: 1, dbID: 100, tid: 1002, deleteAt: deleteTS}
+		sm.addTableLocked(&tableInfo{accountID: 1, dbID: 100, tid: 1001, deleteAt: deleteTS})
+		sm.addTableLocked(&tableInfo{accountID: 1, dbID: 100, tid: 1002, deleteAt: deleteTS})
 
 		// Create empty snapshots and PITR
 		snapshots := NewSnapshotInfo()
@@ -708,10 +703,11 @@ func TestMergeTableInfo(t *testing.T) {
 
 	t.Run("DatabaseSnapshotProtectsAllTablesInDatabase", func(t *testing.T) {
 		// Reset tables
+		clear(sm.tableIDIndex)
 		sm.tables[1] = make(map[uint64]*tableInfo)
-		sm.tables[1][1001] = &tableInfo{accountID: 1, dbID: 100, tid: 1001, deleteAt: deleteTS}
-		sm.tables[1][1002] = &tableInfo{accountID: 1, dbID: 100, tid: 1002, deleteAt: deleteTS}
-		sm.tables[1][2001] = &tableInfo{accountID: 1, dbID: 200, tid: 2001, deleteAt: deleteTS}
+		sm.addTableLocked(&tableInfo{accountID: 1, dbID: 100, tid: 1001, deleteAt: deleteTS})
+		sm.addTableLocked(&tableInfo{accountID: 1, dbID: 100, tid: 1002, deleteAt: deleteTS})
+		sm.addTableLocked(&tableInfo{accountID: 1, dbID: 200, tid: 2001, deleteAt: deleteTS})
 
 		// Create database snapshot
 		snapshots := NewSnapshotInfo()

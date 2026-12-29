@@ -273,7 +273,7 @@ func (job *checkpointJob) collectGlobalCheckpoint(
 }
 
 // checkpointChain returns the checkpoints that cover all changes up to end:
-// at most one global checkpoint, and the incremental ones after it. It returns
+// at most one global or compacted checkpoint, and the incremental ones after it. It returns
 // nil if there is a gap.
 //
 // If end is empty, it returns the longest such list.
@@ -284,6 +284,10 @@ func checkpointChain(entries []*CheckpointEntry, end types.TS) (chain []logtail.
 		switch {
 		case i == 0 && entry.GetType() == ET_Global:
 			next = entry.GetEnd()
+		case i == 0 && entry.IsCompact() && start.IsEmpty():
+			// Unlike a global checkpoint, it includes its end.
+			entryEnd := entry.GetEnd()
+			next = entryEnd.Next()
 		case entry.IsIncremental() && start.Equal(&next):
 			entryEnd := entry.GetEnd()
 			next = entryEnd.Next()
@@ -300,6 +304,35 @@ func checkpointChain(entries []*CheckpointEntry, end types.TS) (chain []logtail.
 	}
 	if end.IsEmpty() {
 		return chain
+	}
+	return nil
+}
+
+// CheckpointsUpTo returns checkpoints that together have all changes up to end,
+// and none after it. It returns nil if there are none.
+func (r *runner) CheckpointsUpTo(end types.TS) []logtail.CheckpointLocation {
+	r.store.RLock()
+	global, compacted := r.store.MaxFinishedGlobalCheckpointLocked(), r.store.compacted.Load()
+	incrementals := r.store.incrementals.Copy().Items()
+	r.store.RUnlock()
+	for _, base := range []*CheckpointEntry{global, compacted, nil} {
+		var entries []*CheckpointEntry
+		var next types.TS
+		if base != nil {
+			entries = append(entries, base)
+			if next = base.GetEnd(); base.IsGlobal() && next.Equal(&end) {
+				// It is the last one that GC scanned.
+				return []logtail.CheckpointLocation{{Version: base.GetVersion(), Location: base.GetLocation()}}
+			}
+		}
+		for _, entry := range incrementals {
+			if start := entry.GetStart(); entry.IsFinished() && start.GE(&next) {
+				entries = append(entries, entry)
+			}
+		}
+		if chain := checkpointChain(entries, end); chain != nil {
+			return chain
+		}
 	}
 	return nil
 }
