@@ -978,6 +978,9 @@ func repairGeneratedDeclarations(ctx context.Context, table *plan.TableDef, stmt
 	return nil
 }
 
+// Used only to prove a saved partition declaration, never to bind new SQL.
+type legacyDateFallbackBindingKey struct{}
+
 func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols []*ColDef, pos int) bool {
 	col := cols[pos]
 	gen := col.GeneratedCol
@@ -1034,6 +1037,23 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 		legacyCastCtx := context.WithValue(bindCtx, legacyIntegerCastBindingKey{}, true)
 		if matches(legacyCastCtx, cols) ||
 			matches(context.WithValue(legacyCastCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
+			return true
+		}
+	}
+
+	// An older IFNULL/COALESCE may have coerced the fallback to DATE.
+	// Retry only the proof, retaining the exact saved expression and casts.
+	hasDateConditional := false
+	_ = visitPlanExprTree(saved, func(node *Expr) error {
+		if node.Typ.Id == int32(types.T_date) && node.GetF() != nil {
+			id, _ := function.DecodeOverloadID(node.GetF().GetFunc().GetObj())
+			hasDateConditional = hasDateConditional || hasSelectiveArgs(id)
+		}
+		return nil
+	})
+	if hasDateConditional {
+		legacyCtx := context.WithValue(bindCtx, legacyDateFallbackBindingKey{}, true)
+		if matches(legacyCtx, cols) || matches(context.WithValue(legacyCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
 			return true
 		}
 	}
