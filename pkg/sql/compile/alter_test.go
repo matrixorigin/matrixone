@@ -2498,6 +2498,40 @@ func TestCheckAlterCopyForeignKeyUsesLiveChildMetadataWithoutGeneratedColumns(t 
 	require.ErrorContains(t, err, "db.child")
 }
 
+func TestAlterCopyResultPublication(t *testing.T) {
+	for _, rows := range []uint64{0, 1, 17, 8192, 1 << 32} {
+		for _, mode := range []string{"complete", "incomplete", "failure", "canceled"} {
+			t.Run(fmt.Sprintf("%s/%d", mode, rows), func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				c := NewCompile("test", "test", "alter table t", "", "", nil, proc, nil, false, nil, time.Now())
+				defer c.Release()
+				cleanup := newAlterAutoIncrementResetCleanup(c)
+				cleanup.copyRows = rows
+				cleanup.copyCompleted = mode != "incomplete"
+				var err error
+				if mode == "failure" {
+					err = errors.New("alter failed after copying rows")
+				}
+				if mode == "canceled" {
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					proc.Ctx = ctx
+				}
+				cleanup.finish(&err)
+				if mode == "complete" {
+					require.NoError(t, err)
+					require.Equal(t, rows, c.getAffectedRows())
+				} else {
+					require.Zero(t, c.getAffectedRows())
+				}
+				if mode == "canceled" {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			})
+		}
+	}
+}
+
 func TestAlterCopyAutoIncrementCleanupDiscardsTrackedReset(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	proc := testutil.NewProcess(t)
@@ -2702,6 +2736,7 @@ type alterCopyInsertSpyExecutor struct {
 	createErr       error
 	insertSQL       string
 	insertErr       error
+	insertResult    executor.Result
 	insertCtx       context.Context
 	insertOption    executor.StatementOption
 	results         map[string]executor.Result
@@ -3393,7 +3428,7 @@ func (e *alterCopyInsertSpyExecutor) Exec(
 	if sql == e.insertSQL {
 		e.insertCtx = ctx
 		e.insertOption = opts.StatementOption()
-		return executor.Result{}, e.insertErr
+		return e.insertResult, e.insertErr
 	}
 	if e.errs != nil {
 		if err, ok := e.errs[sql]; ok {
@@ -3996,7 +4031,8 @@ func TestAlterCopyFailsAfterPhysicalWorkWithoutReleasingGate(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 			exec := &alterCopyInsertSpyExecutor{
-				insertSQL: "insert into dept_copy select * from dept",
+				insertSQL:    "insert into dept_copy select * from dept",
+				insertResult: executor.Result{AffectedRows: 17},
 				errs: map[string]error{
 					databranchutils.LineageOwnerLifecyclePessimisticLockSQL(): tc.gateErr,
 				},
@@ -4012,6 +4048,7 @@ func TestAlterCopyFailsAfterPhysicalWorkWithoutReleasingGate(t *testing.T) {
 
 			err := scope.AlterTableCopy(c)
 			require.ErrorContains(t, err, tc.wantErr.Error())
+			require.Zero(t, c.getAffectedRows(), "failed publication must not publish the copy count")
 			insertIndex := slices.Index(exec.executedSQLs, exec.insertSQL)
 			gateIndex := slices.Index(
 				exec.executedSQLs, databranchutils.LineageOwnerLifecyclePessimisticLockSQL(),
@@ -4763,10 +4800,11 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			eng.EXPECT().Database(gomock.Any(), "test", gomock.Any()).Return(mockDb, nil).AnyTimes()
 
 			spyExec := &alterCopyInsertSpyExecutor{
-				createSQL: alterTable.CreateTmpTableSql,
-				createErr: tc.createErr,
-				insertSQL: alterTable.InsertTmpDataSql,
-				insertErr: insertErr,
+				createSQL:    alterTable.CreateTmpTableSql,
+				createErr:    tc.createErr,
+				insertSQL:    alterTable.InsertTmpDataSql,
+				insertErr:    insertErr,
+				insertResult: executor.Result{AffectedRows: 17},
 			}
 			rt := moruntime.DefaultRuntime()
 			priorExecutor, hadExecutor := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
@@ -4794,6 +4832,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			origCtx := proc.Ctx
 
 			err := s.AlterTableCopy(c)
+			require.Zero(t, c.getAffectedRows(), "failed copy must not publish executor count")
 			if tc.stale {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
 				require.NotContains(t, spyExec.executedSQLs, alterTable.CreateTmpTableSql)

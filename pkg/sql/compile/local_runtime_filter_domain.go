@@ -49,11 +49,18 @@ type localDomainBuild struct {
 
 func (c *Compile) bindLocalRuntimeFilterDomains(q *plan.Query, roots []*Scope) {
 	if c.isPrepare || c.IsTpQuery() || len(q.LocalRuntimeFilterDomains) == 0 ||
-		len(c.cnList) != 1 || c.cnList[0].Addr != c.addr || c.proc == nil || c.proc.GetMessageBoard() == nil {
+		c.proc == nil || c.proc.GetMessageBoard() == nil {
 		return
 	}
 	domains := plan2.ValidLocalRuntimeFilterDomains(q)
 	if len(domains) == 0 {
+		return
+	}
+	if len(c.cnList) > 1 {
+		c.bindDistributedJoinDomains(q, roots, domains)
+		return
+	}
+	if len(c.cnList) != 1 || c.cnList[0].Addr != c.addr {
 		return
 	}
 	scans := make(map[int32][]localDomainScan)
@@ -354,15 +361,11 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 					if len(sources) > 1 {
 						id, count = i, len(sources)
 					}
-					source.build.LocalDomain, source.build.LocalDomainID, source.build.LocalDomainSources = domain, id, count
+					bindJoinBuildDomain(source.build, domain, id, count)
 					// The domain filters the list of a null-aware RIGHT ANTI
 					// join by its outer keys: NULL outer keys are then handled
 					// as on main (see clearOuterFactUnderListFilter).
 					source.build.NullAwareOuter = false
-					// The domain reads the key of every input batch of the build.
-					if source.build.MembershipGroup != nil {
-						source.build.MembershipGroup.PassBatches()
-					}
 				}
 				for _, join := range joins[descriptor.SourceScanNodeId] {
 					join.NullAwareOuter = false
@@ -423,6 +426,14 @@ func localDomainTargets(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 		}
 	}
 	return probes, maxProbeNDV, len(targets) != 0
+}
+
+func bindJoinBuildDomain(build *hashbuild.HashBuild, domain *runtimefilter.LocalDomain, id, count int) {
+	build.LocalDomain, build.LocalDomainID, build.LocalDomainSources = domain, id, count
+	// The domain reads the key of every input batch of the build.
+	if build.MembershipGroup != nil {
+		build.MembershipGroup.PassBatches()
+	}
 }
 
 func bindLocalDomainProbes(descriptor *plan.LocalRuntimeFilterDomain, scans map[int32][]localDomainScan, domain *runtimefilter.LocalDomain) {
@@ -518,12 +529,15 @@ func localDomainScanColumn(q *plan.Query, id int32, name string, typ int32) bool
 // sized from: the join's hashmap size, or its build input's rows when that is
 // unknown, raised to the rows the planner kept for its capacity.
 func joinBuildDomainRows(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain) float64 {
-	node := q.Nodes[descriptor.SourceScanNodeId]
+	return max(joinBuildEstimate(q, q.Nodes[descriptor.SourceScanNodeId]), descriptor.BuildRows)
+}
+
+func joinBuildEstimate(q *plan.Query, node *plan.Node) float64 {
 	rows := node.Stats.HashmapStats.HashmapSize
 	if build := q.Nodes[node.Children[1]]; rows <= 0 && build.Stats != nil {
 		rows = build.Stats.Outcnt
 	}
-	return max(rows, descriptor.BuildRows)
+	return rows
 }
 
 // joinBuildDomainHeadroom is how many times the planner's build estimate a

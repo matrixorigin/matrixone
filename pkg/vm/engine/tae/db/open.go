@@ -149,6 +149,7 @@ func Open(
 		logutil.Error(Phase_Open+"-open-catalog-error", zap.Error(err))
 		return
 	}
+	db.Catalog.SetTableSource(db)
 	rollbackSteps.Add("rollback open catalog", func() error {
 		db.Catalog.Close()
 		return nil

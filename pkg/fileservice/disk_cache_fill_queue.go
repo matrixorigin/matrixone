@@ -42,6 +42,7 @@ type ObjectPrefetch struct {
 	Scan     *PrefetchScan
 	// indexObject publishes the download of the whole object into the index-file cache.
 	indexObject bool
+	startup     *ReadStartup
 }
 
 // PrefetchRange is a range of an object.
@@ -195,6 +196,101 @@ func (h *fillHeap) Pop() any {
 	return p
 }
 
+// Eligibility is shared by all fills with the same startup budget. Keep only
+// their best fill in the competition for room, ordered by the same priority
+// as within a group. A blocked group remains visible to eviction and close.
+// All operations are under prefetchObjects.mu.
+type fillQueue struct {
+	groups map[*ReadStartup]*fillGroup // nil key for ordinary prefetches
+	ready  fillHeads
+}
+
+type fillGroup struct {
+	fills fillHeap
+	pos   int // in ready, or -1 while waiting for the startup wakeup
+}
+
+type fillHeads []*fillGroup
+
+func (h fillHeads) Len() int           { return len(h) }
+func (h fillHeads) Less(i, j int) bool { return h[i].fills[0].before(h[j].fills[0]) }
+func (h fillHeads) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].pos, h[j].pos = i, j
+}
+func (h *fillHeads) Push(x any) {
+	g := x.(*fillGroup)
+	g.pos = len(*h)
+	*h = append(*h, g)
+}
+func (h *fillHeads) Pop() any {
+	last := len(*h) - 1
+	g := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	g.pos = -1
+	return g
+}
+
+func (q *fillQueue) push(p *cacheFill) {
+	s := p.req.startup
+	g := q.groups[s]
+	if g == nil {
+		if q.groups == nil {
+			q.groups = make(map[*ReadStartup]*fillGroup)
+		}
+		g = &fillGroup{pos: -1}
+		q.groups[s] = g
+	}
+	heap.Push(&g.fills, p)
+	if len(g.fills) == 1 {
+		heap.Push(&q.ready, g)
+	} else if p.pos == 0 && g.pos >= 0 {
+		heap.Fix(&q.ready, g.pos)
+	}
+}
+
+func (q *fillQueue) remove(p *cacheFill) {
+	s := p.req.startup
+	g := q.groups[s]
+	head := p.pos == 0
+	heap.Remove(&g.fills, p.pos)
+	if len(g.fills) == 0 {
+		if g.pos >= 0 {
+			heap.Remove(&q.ready, g.pos)
+		}
+		if s != nil { // reuse the ordinary queue, never retain a query
+			delete(q.groups, s)
+		}
+	} else if head && g.pos >= 0 {
+		heap.Fix(&q.ready, g.pos)
+	}
+}
+
+func (q *fillQueue) fix(p *cacheFill) {
+	g := q.groups[p.req.startup]
+	heap.Fix(&g.fills, p.pos)
+	if g.pos >= 0 && p.pos == 0 {
+		heap.Fix(&q.ready, g.pos)
+	}
+}
+
+func (q *fillQueue) wake(s *ReadStartup) {
+	if g := q.groups[s]; g != nil && g.pos < 0 && len(g.fills) != 0 {
+		heap.Push(&q.ready, g)
+	}
+}
+
+func (q *fillQueue) all(yield func(*cacheFill) bool) {
+	for _, g := range q.groups {
+		for _, p := range g.fills {
+			if !yield(p) {
+				return
+			}
+		}
+	}
+}
+
 // rangeFillPolicy is the policy a fill of ranges caches them under.
 const rangeFillPolicy = SkipMemoryCacheWrites | SkipFullFilePreloads | ColumnPrefetch
 
@@ -251,7 +347,7 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource, fc
 		}
 		if o.pos >= 0 {
 			o.merge(req)
-			heap.Fix(&f.waitingFills, o.pos)
+			f.waitingFills.fix(o)
 		} else {
 			o.kept = true
 		}
@@ -288,7 +384,7 @@ func (d *DiskCache) addWholeLocked(req ObjectPrefetch, key fillKey, src objectSo
 			metric.FSPrefetchMergedCounter.Inc()
 			if o.pos >= 0 {
 				o.merge(req)
-				heap.Fix(&f.waitingFills, o.pos)
+				f.waitingFills.fix(o)
 			} else {
 				o.kept = true
 			}
@@ -315,7 +411,7 @@ func (d *DiskCache) pushFillLocked(p *cacheFill, fc *fence) bool {
 	if !slices.Contains(p.scans, p.req.Scan) {
 		p.scans = append(p.scans, p.req.Scan)
 	}
-	heap.Push(&f.waitingFills, p)
+	f.waitingFills.push(p)
 	f.queuedBytes += p.size()
 	metric.FSPrefetchQueuedCounter.Inc()
 	return true
@@ -335,7 +431,7 @@ func (d *DiskCache) roomLocked(p *cacheFill) bool {
 	}
 	for f.queuedBytes+p.size() > limit {
 		var last *cacheFill
-		for _, o := range f.waitingFills {
+		for o := range f.waitingFills.all {
 			if o.isPromoted() {
 				continue
 			}
@@ -376,36 +472,48 @@ func (d *DiskCache) memoryBacked(n int64, background bool) bool {
 	return n <= d.memoryPrefetchMax && d.server.memoryFits(flightBufSize(n), c)
 }
 
-// startFillsLocked starts the waiting fills in order while the first can start: it is
-// foreground, or the server counts it as a background fill. A fill whose scans all ended
-// and no read joined is dropped instead.
+// startFillsLocked starts eligible fills in priority order. Skip a saturated
+// query without holding shared background room or blocking another scan.
 func (d *DiskCache) startFillsLocked() {
 	f := &d.prefetchObjects
-	for len(f.waitingFills) > 0 && !f.closed {
-		p := f.waitingFills[0]
+	q := &f.waitingFills
+	for len(q.ready) > 0 && !f.closed {
+		p := q.ready[0].fills[0]
 		if !p.liveScan() {
 			d.dropLocked(p)
 			continue
 		}
 		background := !p.isPromoted()
+		s := p.req.startup
+		held, eligible := s.reserveFill(d, !background)
+		if !eligible {
+			// reserveFill registered a wakeup before we park the group.
+			// The callback also takes f.mu, so no release can be missed.
+			heap.Pop(&q.ready)
+			continue
+		}
 		if background && !d.server.takeFill(f.fillsMax) {
+			s.release(held)
 			return
 		}
-		heap.Pop(&f.waitingFills)
 		if background {
 			f.queuedBytes -= p.size()
 		}
 		p.background = background
-		d.startFillLocked(p)
+		d.startFillLocked(p, s, held)
 	}
 }
 
-// startFillLocked starts p, taken from the waiting fills, on its own goroutine. Its
+// startFillLocked claims a queued fill on behalf of exactly one owner. Its
 // requests are background until it is promoted and wait in its order: its share, then its
 // due time. A fill of a range that finds its bytes cached or held by another fill ends
 // instead.
-func (d *DiskCache) startFillLocked(p *cacheFill) {
+func (d *DiskCache) startFillLocked(p *cacheFill, s *ReadStartup, held bool) {
 	f := &d.prefetchObjects
+	f.waitingFills.remove(p)
+	if held {
+		p.reserved.Store(s)
+	}
 	if !p.index && d.rangesCover(p) {
 		metric.FSPrefetchCachedCounter.Inc()
 		d.endLocked(p, nil)
@@ -420,7 +528,8 @@ func (d *DiskCache) startFillLocked(p *cacheFill) {
 	p.closing, _ = f.openLocked()
 	p.running = true
 	p.policy = rangeFillPolicy
-	p.setContext(withRequestOrder(withPromotion(context.Background(), p.promoted), requestOrder{share: p.req.share(), due: p.req.Due}))
+	ctx := WithReadStartup(context.Background(), s)
+	p.setContext(withRequestOrder(withPromotion(ctx, p.promoted), requestOrder{share: p.req.share(), due: p.req.Due}))
 	if !p.whole {
 		p.counted = true
 		f.reads.Add(1)
@@ -445,9 +554,16 @@ func (d *DiskCache) rangesCover(p *cacheFill) bool {
 // endFill ends a background fill the server counted, and starts the waiting fills.
 func (d *DiskCache) endFill() {
 	d.server.endFill()
+	d.startFills(nil)
+}
+
+func (d *DiskCache) startFills(s *ReadStartup) {
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if s != nil {
+		f.waitingFills.wake(s)
+	}
 	d.startFillsLocked()
 }
 
@@ -467,7 +583,9 @@ func (d *DiskCache) promoteObjectLocked(p *cacheFill) {
 		f := &d.prefetchObjects
 		metric.FSPrefetchMissedCounter.Inc()
 		f.queuedBytes -= p.size()
-		heap.Fix(&f.waitingFills, p.pos)
+		f.waitingFills.fix(p)
+		// Retry even a parked group to register foreground demand.
+		f.waitingFills.wake(p.req.startup)
 		d.startFillsLocked()
 	}
 }
@@ -478,6 +596,39 @@ func (d *DiskCache) promoteObject(p *cacheFill) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	d.promoteObjectLocked(p)
+}
+
+// A foreground reader can start a prefetch blocked on another query's
+// startup. Wait in the reader itself, without a cache lock, a list of
+// readers on the fill, or a global fill slot. The original scan remains
+// eligible through startFillsLocked.
+func (p *cacheFill) offerStartup(ctx context.Context) {
+	if p.req.startup == nil {
+		return
+	}
+	d := p.d
+	s := d.server.readStartup(ctx)
+	if s == p.req.startup {
+		return
+	}
+	f := &d.prefetchObjects
+	f.mu.Lock()
+	queued := p.pos >= 0 && p.isPromoted()
+	f.mu.Unlock()
+	if !queued {
+		return
+	}
+	held, err := s.wait(ctx, foregroundRequest, d.server.closedCh, p.ready)
+	if err != nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p.pos < 0 || f.closed || ctx.Err() != nil {
+		s.release(held)
+		return
+	}
+	d.startFillLocked(p, s, held)
 }
 
 // joinFills joins the fills a prefetch made of the cache of vector, waiting or running
@@ -516,6 +667,7 @@ func (s *S3FS) joinFills(ctx context.Context, vector *IOVector, src readSources)
 	}
 	vector.joined = append(vector.joined, joined...)
 	for _, p := range joined {
+		p.offerStartup(ctx)
 		select {
 		case <-p.ready:
 		case <-ctx.Done():
@@ -587,6 +739,8 @@ func (s *S3FS) PrefetchObject(ctx context.Context, req ObjectPrefetch) error {
 		}
 		req.indexObject = true
 	}
+	// Keep the admission budget, not the originating query or its cancellation.
+	req.startup = s.server.readStartup(ctx)
 	have := s.haveObject(req)
 	var src objectSource
 	if !have {
