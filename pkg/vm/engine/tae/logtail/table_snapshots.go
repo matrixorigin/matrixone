@@ -495,12 +495,19 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) e
 	return nil
 }
 
+// ErrNotFlushed means that SnapshotMeta cannot be updated with a checkpoint yet. It
+// can be when a newer checkpoint exists.
+var ErrNotFlushed = moerr.NewInternalErrorNoCtx("rows that were deleted after the checkpoint are not flushed yet")
+
 // loadDroppedTables reads the rows of mo_tables that the tombstones delete, and
 // returns the tables by ID. GC did not delete the objects of these rows, because
 // they were not dropped before the tombstones.
 // If rebuild is set, GC has no state of an earlier run. Then it may have deleted the
 // object of a table that was dropped long ago, and the table is left out.
-func loadDroppedTables(ctx context.Context, fs fileservice.FileService, rows []tombstone, rebuild bool) (map[uint64]*tableInfo, error) {
+// A tombstone object can have rows from after the end of the checkpoint, and they
+// can delete rows of an object that was created after it. If that object has no file
+// yet, the error is ErrNotFlushed.
+func loadDroppedTables(ctx context.Context, fs fileservice.FileService, rows []tombstone, end types.TS, rebuild bool) (map[uint64]*tableInfo, error) {
 	slices.SortFunc(rows, func(a, b tombstone) int { return a.rowid.Compare(&b.rowid) })
 	dropped := make(map[uint64]*tableInfo)
 	var current objectio.ObjectId
@@ -526,6 +533,10 @@ func loadDroppedTables(ctx context.Context, fs fileservice.FileService, rows []t
 				logutil.Warn("GC-Dropped-Tables-Not-Found", zap.String("object", name.String()), zap.Int("tables", n))
 				rows = rows[n:]
 				continue
+			}
+			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) &&
+				!slices.ContainsFunc(rows[:n], func(row tombstone) bool { return row.ts.LE(&end) }) {
+				return nil, ErrNotFlushed
 			}
 			if err != nil {
 				return nil, err

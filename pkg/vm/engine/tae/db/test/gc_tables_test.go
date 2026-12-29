@@ -16,6 +16,7 @@ package test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
@@ -131,7 +133,12 @@ func TestGCKnowsTables(t *testing.T) {
 		for _, entry := range tae.BGCheckpointRunner.ICKPSeekLT(c.end, checkpoints) {
 			reader, err := logtail.GetCheckpointReader(ctx, "", tae.Opts.Fs, entry.GetLocation(), entry.GetVersion())
 			require.NoError(t, err)
-			require.NoError(t, c.meta.Update(ctx, tae.Opts.Fs, reader, entry.GetStart(), entry.GetEnd(), t.Name()))
+			err = c.meta.Update(ctx, tae.Opts.Fs, reader, entry.GetStart(), entry.GetEnd(), t.Name())
+			if errors.Is(err, logtail.ErrNotFlushed) {
+				require.NoError(t, tae.DB.ForceFlush(ctx, tae.TxnMgr.Now()))
+				err = c.meta.Update(ctx, tae.Opts.Fs, reader, entry.GetStart(), entry.GetEnd(), t.Name())
+			}
+			require.NoError(t, err)
 			c.end = entry.GetEnd()
 		}
 	}
@@ -152,8 +159,9 @@ func TestGCKnowsTables(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, account)
 			// A drop after the end can be known early, also of a table that is
-			// created after the end. This only protects more.
-			early := !dropped && !table.dropped.IsEmpty()
+			// created after the end. An ALTER looks like a drop until its new row
+			// is read. This only protects more.
+			early := !dropped && (!table.dropped.IsEmpty() || table.altered)
 			if exists || !early {
 				require.Equal(t, exists && !c.pruned[table.id], ok, "%+v at %s", table, c.end.ToString())
 			}
@@ -164,7 +172,7 @@ func TestGCKnowsTables(t *testing.T) {
 				require.True(t, !hasDrop || dropAt.GE(&table.dropped), "%+v at %s", table, c.end.ToString())
 			case hasDrop:
 				// An ALTER also deletes the row of the table.
-				require.True(t, early || table.altered, "%+v at %s", table, c.end.ToString())
+				require.True(t, early, "%+v at %s", table, c.end.ToString())
 			}
 			protects, _, err := known.Get(ctx, dbID, table.id)
 			require.NoError(t, err)
@@ -253,4 +261,82 @@ func TestGCKnowsTables(t *testing.T) {
 	}
 	require.Greater(t, dropped, rounds)
 	require.Greater(t, len(tables)-dropped, 5)
+}
+
+// A tombstone object of the last checkpoint can have deletes from after its end,
+// also of rows in an object that was created after the end and has no file yet.
+func TestGCLeavesCheckpointWithUnflushedRows(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+
+	txn, err := tae.StartTxn(nil)
+	require.NoError(t, err)
+	_, err = testutil.CreateDatabase2(ctx, txn, testutil.DefaultTestDB)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit(ctx))
+	create := func(name string) uint64 {
+		schema := catalog.MockSchemaAll(3, 1)
+		schema.Name = name
+		txn, database := tae.GetTestDB()
+		rel, err := testutil.CreateRelation2(ctx, txn, database, schema)
+		require.NoError(t, err)
+		require.NoError(t, txn.Commit(ctx))
+		return rel.ID()
+	}
+	drop := func(name string) {
+		txn, database := tae.GetTestDB()
+		require.NoError(t, testutil.DropRelation2(ctx, txn, database, name))
+		require.NoError(t, txn.Commit(ctx))
+	}
+	create("first")
+	require.NoError(t, tae.DB.ForceCheckpoint(ctx, tae.TxnMgr.Now()))
+	create("before")
+	drop("first")
+	end := tae.TxnMgr.Now()
+
+	system, err := tae.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	require.NoError(t, err)
+	moTables, err := system.GetTableEntryByID(pkgcatalog.MO_TABLES_ID)
+	require.NoError(t, err)
+	it := moTables.MakeDataObjectIt()
+	for it.Next() {
+		if object := it.Item(); object.IsAppendable() {
+			object.GetObjectData().FreezeAppend()
+		}
+	}
+	it.Release()
+	dropped := create("after")
+	drop("after")
+	require.NoError(t, tae.DB.ForceCheckpoint(ctx, end))
+
+	checkpoints := tae.BGCheckpointRunner.ICKPSeekLT(types.TS{}, 100)
+	require.Len(t, checkpoints, 2)
+	update := func(meta *logtail.SnapshotMeta, entry *checkpoint.CheckpointEntry) error {
+		reader, err := logtail.GetCheckpointReader(ctx, "", tae.Opts.Fs, entry.GetLocation(), entry.GetVersion())
+		require.NoError(t, err)
+		return meta.Update(ctx, tae.Opts.Fs, reader, entry.GetStart(), entry.GetEnd(), t.Name())
+	}
+	meta := logtail.NewSnapshotMeta()
+	require.NoError(t, update(meta, checkpoints[0]))
+	require.ErrorIs(t, update(meta, checkpoints[1]), logtail.ErrNotFlushed)
+
+	// GC takes the other checkpoint, also if this is the only one that is left.
+	all := func(*checkpoint.CheckpointEntry) bool { return true }
+	cleaner := tae.DiskCleaner.GetCleaner()
+	for range 2 {
+		require.NoError(t, cleaner.Process(ctx, all))
+		require.NotNil(t, cleaner.GetScanWaterMark())
+		require.Equal(t, checkpoints[0].GetEnd(), cleaner.GetScanWaterMark().GetEnd())
+	}
+
+	// The next checkpoint waits until the object is flushed.
+	require.NoError(t, tae.DB.ForceCheckpoint(ctx, tae.TxnMgr.Now()))
+	last := tae.BGCheckpointRunner.MaxIncrementalCheckpoint()
+	require.NoError(t, update(meta, checkpoints[1]))
+	require.NoError(t, update(meta, last))
+	_, ok := meta.GetTableDropAt(dropped)
+	require.True(t, ok)
+	require.NoError(t, cleaner.Process(ctx, all))
+	require.Equal(t, last.GetEnd(), cleaner.GetScanWaterMark().GetEnd())
 }
