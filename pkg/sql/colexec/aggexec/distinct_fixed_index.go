@@ -154,9 +154,10 @@ func (ag *aggState) distinctFixedIndexContains(key []byte) bool {
 }
 
 func distinctFixedHash(group uint64, key uint64) uint64 {
-	// SplitMix64's finalizer gives a cheap, high-quality probe start even when
-	// values are sequential and all rows belong to one aggregate group.
-	x := key ^ (uint64(group) + 0x9e3779b97f4a7c15)
+	// Spread the group across the word before combining it with the key.
+	// Adding the group to a constant changes only low bits for small groups,
+	// so many distinct pairs with narrow keys enter the finalizer identically.
+	x := key ^ ((group + 1) * 0x9e3779b97f4a7c15)
 	x ^= x >> 30
 	x *= 0xbf58476d1ce4e5b9
 	x ^= x >> 27

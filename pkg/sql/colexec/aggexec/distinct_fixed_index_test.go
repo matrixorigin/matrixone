@@ -31,6 +31,23 @@ func fixedIndexKey(group uint16, value uint64) []byte {
 	return key
 }
 
+// With sorted input the first value for each successive group can itself
+// be a consecutive integer. At half load even generous collision tolerance
+// should leave far more initial slots than a few long probe chains.
+func TestDistinctFixedIndexSpreadsCorrelatedPairs(t *testing.T) {
+	const groups = 8192
+	var occupied [2 * groups]bool
+	starts := 0
+	for group := range uint64(groups) {
+		slot := distinctFixedHash(group, group+1) & (2*groups - 1)
+		if !occupied[slot] {
+			occupied[slot] = true
+			starts++
+		}
+	}
+	require.Greater(t, starts, groups/2)
+}
+
 func TestDistinctFixedIndexExactMembershipAndGrowth(t *testing.T) {
 	mp := mpool.MustNewZero()
 	index := distinctFixedIndex{}
