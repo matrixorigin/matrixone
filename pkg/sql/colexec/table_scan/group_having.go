@@ -46,6 +46,9 @@ const (
 	groupHavingMaxPause   = 256
 	// groupHavingRuns is the number of groups looked at together.
 	groupHavingRuns = 256
+
+	// Small inputs use the scalar loop to avoid setting up the unrolled loop.
+	minRunBlockRows = 128
 )
 
 type groupHavingState struct {
@@ -290,7 +293,18 @@ func findKeyRuns[T runValue](key *vector.Vector, start, count int, bounds *[grou
 	}
 	bounds[0] = int32(start)
 	runs := 1
-	for i := start + 1; i < len(keys); i++ {
+	i := start + 1
+	if count-start >= minRunBlockRows {
+		i, runs = compactRunStarts(keys, i, bounds[:], runs)
+		if runs < 0 {
+			return 0
+		}
+		if runs == len(bounds) {
+			return groupHavingRuns
+		}
+		last = keys[i-1]
+	}
+	for ; i < len(keys); i++ {
 		if k := keys[i]; k != last {
 			if k < last {
 				return 0
@@ -305,6 +319,61 @@ func findKeyRuns[T runValue](key *vector.Vector, start, count int, bounds *[grou
 	}
 	bounds[runs] = int32(count)
 	return runs
+}
+
+// compactRunStarts handles eight comparisons while even eight new runs fit.
+// A repeat overwrites the next unused slot. Only a change advances that
+// slot. Check every pair for a decrease, including equal-ended stretches.
+func compactRunStarts[T runValue, I int32 | int](keys []T, i int, out []I, n int) (int, int) {
+	for i+8 <= len(keys) && n <= len(out)-8 {
+		v := keys[i-1 : i+8]
+		last := v[0]
+		a, b, c, d := v[1], v[2], v[3], v[4]
+		e, f, g, h := v[5], v[6], v[7], v[8]
+		// If the endpoints match, verify all eight values are equal
+		// before skipping the stores. Equal endpoints alone can hide a dip.
+		if h == last && ((a^b)|(c^d)|(e^f)|(g^h)|(b^d)|(f^h)|(d^h)) == 0 {
+			i += 8
+			continue
+		}
+		if a < last || b < a || c < b || d < c || e < d || f < e || g < f || h < g {
+			return i, -1
+		}
+		out[n] = I(i)
+		if a != last {
+			n++
+		}
+		out[n] = I(i + 1)
+		if b != a {
+			n++
+		}
+		out[n] = I(i + 2)
+		if c != b {
+			n++
+		}
+		out[n] = I(i + 3)
+		if d != c {
+			n++
+		}
+		out[n] = I(i + 4)
+		if e != d {
+			n++
+		}
+		out[n] = I(i + 5)
+		if f != e {
+			n++
+		}
+		out[n] = I(i + 6)
+		if g != f {
+			n++
+		}
+		out[n] = I(i + 7)
+		if h != g {
+			n++
+		}
+		i += 8
+	}
+	return i, n
 }
 
 // resetGroupHaving ends one execution.
