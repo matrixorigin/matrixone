@@ -1322,13 +1322,18 @@ func TestCompactedCatalogMaskReuse(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(b.Vecs[3], i == 2, false, mp))
 	}
 	b.SetRowCount(len(objects))
-	w := ioutil.ConstructWriter(0, []uint16{0, 1, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}, 0, false, true, fs)
-	_, err = w.WriteBatch(b)
-	require.NoError(t, err)
-	_, _, err = w.Sync(ctx)
-	require.NoError(t, err)
-	mask := w.GetObjectStats()
-	require.False(t, mask.ZMIsEmpty())
+	writeMask := func() objectio.ObjectStats {
+		t.Helper()
+		w := ioutil.ConstructWriter(0, []uint16{0, 1, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}, 0, false, true, fs)
+		_, err := w.WriteBatch(b)
+		require.NoError(t, err)
+		_, _, err = w.Sync(ctx)
+		require.NoError(t, err)
+		mask := w.GetObjectStats()
+		require.False(t, mask.ZMIsEmpty())
+		return mask
+	}
+	mask := writeMask()
 	objects = append(objects, scanCatalogEntry{stats: mask, kind: ckputil.ObjectType_Tombstone})
 	entry := writeCatalogEntries(t, fs, mp, 0, 30, objects...)
 	failure := errors.New("catalog mask read failed")
@@ -1366,6 +1371,20 @@ func TestCompactedCatalogMaskReuse(t *testing.T) {
 		require.ErrorContains(t, replay(), "invalid mo_tables block index")
 		require.Len(t, meta.GetAllTableIDs(), b.RowCount())
 	}
+
+	// A zone map containing only the bad block must not hide the error.
+	b.Shrink([]int64{0}, false)
+	badBlock := objects[0].stats.ConstructBlockId(1)
+	require.NoError(t, vector.SetFixedAtWithTypeCheck(b.Vecs[0], 0, types.NewRowid(&badBlock, 0)))
+	badDelete := scanCatalogEntry{stats: writeMask(), kind: ckputil.ObjectType_Tombstone}
+	entry = writeCatalogEntries(t, fs, mp, 0, 30, objects[0], badDelete)
+	require.ErrorContains(t, replay(), "invalid catalog tombstone block offset")
+	require.Len(t, meta.GetAllTableIDs(), len(commits))
+
+	// A delete for an object absent from the checkpoint remains irrelevant.
+	entry = writeCatalogEntries(t, fs, mp, 0, 30, objects[1], badDelete)
+	require.NoError(t, replay())
+	require.Equal(t, map[uint64]bool{1101: true}, meta.GetAllTableIDs())
 }
 
 func TestCompactedCatalogReplacementAfterPruning(t *testing.T) {

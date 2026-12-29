@@ -69,7 +69,7 @@ func (st *specialTableInfo) visitCatalogBlocks(
 		if len(group) == 0 {
 			return nil
 		}
-		if err := loadCatalogMasks(ctx, fs, end, group, tombstones); err != nil {
+		if err := st.loadCatalogMasks(ctx, fs, end, group, tombstones); err != nil {
 			return err
 		}
 		for i := range group {
@@ -107,7 +107,7 @@ func (st *specialTableInfo) visitCatalogBlocks(
 	return flush()
 }
 
-func loadCatalogMasks(
+func (st *specialTableInfo) loadCatalogMasks(
 	ctx context.Context, fs fileservice.FileService, end types.TS, group []catalogBlock, tombstones []objectio.ObjectStats,
 ) error {
 	slices.SortFunc(group, func(a, b catalogBlock) int { return a.id.Compare(&b.id) })
@@ -119,7 +119,7 @@ func loadCatalogMasks(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !stats.ZMIsEmpty() && !catalogMaskOverlaps(group, stats.SortKeyZoneMap()) {
+		if !stats.ZMIsEmpty() && !st.catalogMaskOverlaps(group, stats.SortKeyZoneMap()) {
 			continue
 		}
 		if err := checkCatalogBlocks(ctx, fs, &stats); err != nil {
@@ -132,7 +132,7 @@ func loadCatalogMasks(
 			if err != nil {
 				return err
 			}
-			err = addCatalogDeletes(ctx, masks, b)
+			err = st.addCatalogDeletes(ctx, masks, b)
 			b.Clean(common.DebugAllocator)
 			if err != nil {
 				return err
@@ -143,22 +143,34 @@ func loadCatalogMasks(
 }
 
 // A missing or incomplete zone map cannot rule out any deletes.
-func catalogMaskOverlaps(group []catalogBlock, zm objectio.ZoneMap) bool {
+func (st *specialTableInfo) catalogMaskOverlaps(group []catalogBlock, zm objectio.ZoneMap) bool {
 	if zm.GetType() != types.T_Rowid || len(zm.GetMinBuf()) != types.RowidSize || len(zm.GetMaxBuf()) != types.RowidSize {
 		return true
 	}
 	first := (*types.Rowid)(zm.GetMinBuf()).CloneBlockID()
 	i, _ := slices.BinarySearchFunc(group, first, func(b catalogBlock, id types.Blockid) int { return b.id.Compare(&id) })
-	return i < len(group) && zm.RowidPrefixEq(group[i].id[:])
+	// The range can start past the last block of its first object.
+	// Read it to check visibility before reporting an invalid delete.
+	return (i < len(group) && zm.RowidPrefixEq(group[i].id[:])) || st.invalidCatalogBlock(first)
 }
 
-func addCatalogDeletes(ctx context.Context, masks map[types.Blockid]*bitmap.Bitmap, b *batch.Batch) error {
+func (st *specialTableInfo) invalidCatalogBlock(id types.Blockid) bool {
+	obj := st.objects[*id.Object()]
+	return obj != nil && uint32(id.Sequence()) >= obj.stats.BlkCnt()
+}
+
+func (st *specialTableInfo) addCatalogDeletes(ctx context.Context, masks map[types.Blockid]*bitmap.Bitmap, b *batch.Batch) error {
 	if len(b.Vecs) == 0 || b.Vecs[0] == nil || b.Vecs[0].GetType().Oid != types.T_Rowid || b.Vecs[0].HasNull() {
 		return moerr.NewInternalError(ctx, "invalid catalog tombstone rowids")
 	}
 	for _, row := range vector.MustFixedColWithTypeCheck[types.Rowid](b.Vecs[0]) {
-		mask := masks[row.CloneBlockID()]
+		id := row.CloneBlockID()
+		mask := masks[id]
 		if mask == nil {
+			// A valid block from another group will be visited there.
+			if st.invalidCatalogBlock(id) {
+				return moerr.NewInternalError(ctx, "invalid catalog tombstone block offset")
+			}
 			continue
 		}
 		if row.GetRowOffset() >= objectio.BlockMaxRows {
