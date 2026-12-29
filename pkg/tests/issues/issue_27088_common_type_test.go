@@ -743,6 +743,36 @@ func TestIssue27088PreparedDecimalCommonType(t *testing.T) {
 			require.NoError(t, rows.Err())
 		})
 
+		t.Run("COM_STMT CTAS keeps the return value of a compared parameter", func(t *testing.T) {
+			stmt := testutils.RequirePrepare(t, ctx, conn,
+				"create table ctas_nullif as select id, nullif(?, d) as v, d = ? as hit from common_type")
+			defer stmt.Close()
+			const input = "9007199254740992.0000000002tail"
+			_, err := stmt.ExecContext(ctx, input, input)
+			require.NoError(t, err)
+			testutils.RequireExec(t, ctx, conn, "create index ix_result on ctas_nullif(v)")
+
+			// The projected comparison and the one inside NULLIF must agree.
+			rows, err := conn.QueryContext(ctx, "select v, hit from ctas_nullif order by id")
+			require.NoError(t, err)
+			defer rows.Close()
+			type result struct {
+				value sql.NullString
+				hit   sql.NullBool
+			}
+			var got []result
+			for rows.Next() {
+				var row result
+				require.NoError(t, rows.Scan(&row.value, &row.hit))
+				got = append(got, row)
+			}
+			require.NoError(t, rows.Err())
+			text := sql.NullString{String: input, Valid: true}
+			miss := result{value: text, hit: sql.NullBool{Valid: true}}
+			match := result{hit: sql.NullBool{Bool: true, Valid: true}}
+			require.Equal(t, []result{miss, match, miss, {value: text}}, got)
+		})
+
 		t.Run("SQL EXECUTE specializes CTAS query", func(t *testing.T) {
 			testutils.RequireExec(t, ctx, conn, `prepare issue27088_ctas from
 				'create table ctas_result as select id from common_type where d = ?'`)
