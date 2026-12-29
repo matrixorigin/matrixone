@@ -31,7 +31,9 @@ package logservice
 
 import (
 	"context"
+	"maps"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,8 +55,8 @@ import (
 )
 
 // buildZombieCluster starts three log-services (service1, service2, service3)
-// sharing the same HAKeeper shard (shard=0, replicas {1, 2, 3}). Ports are
-// allocated in a distinct range to avoid clashing with runHAKeeperClusterTest.
+// sharing the same HAKeeper shard (shard=0, replicas {1, 2, 3}). Each listener
+// uses a distinct port probed by the package test allocator.
 // All three services register runtimes backed by `zlog` so the caller can
 // observe log messages from any of them.
 func buildZombieCluster(t *testing.T, zlog *zap.Logger) (
@@ -70,15 +72,15 @@ func buildZombieClusterWithReplicaIDs(t *testing.T, zlog *zap.Logger, replicaIDs
 ) {
 	t.Helper()
 
-	newCfg := func(dataDir string, logPort, raftPort, gossipPort int, seeds []string) Config {
+	newCfg := func(dataDir string, gossipPort int, seeds []string) Config {
 		c := DefaultConfig()
 		c.UUID = uuid.New().String()
 		c.FS = vfs.NewStrictMem()
 		c.DeploymentID = 1
 		c.RTTMillisecond = 5
 		c.DataDir = dataDir
-		c.LogServicePort = logPort
-		c.RaftPort = raftPort
+		c.LogServicePort = getTestServicePort()
+		c.RaftPort = getAvailablePort()
 		c.GossipPort = gossipPort
 		c.GossipSeedAddresses = seeds
 		c.DisableWorkers = true
@@ -91,10 +93,11 @@ func buildZombieClusterWithReplicaIDs(t *testing.T, zlog *zap.Logger, replicaIDs
 		// round-trip in the with-fix scenario.
 		return c
 	}
-	seeds := []string{"127.0.0.1:19101", "127.0.0.1:19201", "127.0.0.1:19301"}
-	cfg1 = newCfg("data-z1", 19102, 19100, 19101, seeds)
-	cfg2 = newCfg("data-z2", 19202, 19200, 19201, seeds)
-	cfg3 = newCfg("data-z3", 19302, 19300, 19301, seeds)
+	g1, g2, g3 := getTestGossipPort(), getTestGossipPort(), getTestGossipPort()
+	seeds := []string{getTestGossipAddress(g1), getTestGossipAddress(g2), getTestGossipAddress(g3)}
+	cfg1 = newCfg("data-z1", g1, seeds)
+	cfg2 = newCfg("data-z2", g2, seeds)
+	cfg3 = newCfg("data-z3", g3, seeds)
 
 	serviceAddrs := []string{
 		cfg1.LogServiceServiceAddr(),
@@ -105,14 +108,10 @@ func buildZombieClusterWithReplicaIDs(t *testing.T, zlog *zap.Logger, replicaIDs
 	cfg2.HAKeeperClientConfig.ServiceAddresses = serviceAddrs
 	cfg3.HAKeeperClientConfig.ServiceAddresses = serviceAddrs
 
-	rt1 := runtime.NewRuntime(metadata.ServiceType_LOG, cfg1.UUID, zlog)
-	rt2 := runtime.NewRuntime(metadata.ServiceType_LOG, cfg2.UUID, zlog)
-	rt3 := runtime.NewRuntime(metadata.ServiceType_LOG, cfg3.UUID, zlog)
-	runtime.SetupServiceBasedRuntime(cfg1.UUID, rt1)
-	runtime.SetupServiceBasedRuntime(cfg2.UUID, rt2)
-	runtime.SetupServiceBasedRuntime(cfg3.UUID, rt3)
-
-	mkSvc := func(c Config, rt runtime.Runtime) *Service {
+	mkSvc := func(c Config) *Service {
+		rt := runtime.NewRuntime(metadata.ServiceType_LOG, c.UUID, zlog)
+		runtime.SetupServiceBasedRuntime(c.UUID, rt)
+		t.Cleanup(func() { runtime.CompareAndDeleteServiceBasedRuntime(c.UUID, rt) })
 		s, err := NewService(c,
 			newFS(),
 			nil,
@@ -120,11 +119,13 @@ func buildZombieClusterWithReplicaIDs(t *testing.T, zlog *zap.Logger, replicaIDs
 			WithRuntime(rt),
 		)
 		require.NoError(t, err)
+		// Close is idempotent. Cover setup failures before the caller takes over.
+		t.Cleanup(func() { assert.NoError(t, s.Close()) })
 		return s
 	}
-	svc1 = mkSvc(cfg1, rt1)
-	svc2 = mkSvc(cfg2, rt2)
-	svc3 = mkSvc(cfg3, rt3)
+	svc1 = mkSvc(cfg1)
+	svc2 = mkSvc(cfg2)
+	svc3 = mkSvc(cfg3)
 
 	peers := map[uint64]dragonboat.Target{
 		replicaIDs[0]: svc1.ID(),
@@ -135,6 +136,67 @@ func buildZombieClusterWithReplicaIDs(t *testing.T, zlog *zap.Logger, replicaIDs
 	require.NoError(t, svc2.store.startHAKeeperReplica(replicaIDs[1], peers, false))
 	require.NoError(t, svc3.store.startHAKeeperReplica(replicaIDs[2], peers, false))
 	return
+}
+
+func TestColdRestartKeepsWALReplicas(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	logger, _ := captureLogger()
+	a, b, c, ca, cb, cc := buildZombieCluster(t, logger)
+	services := []*Service{a, b, c}
+	configs := []Config{ca, cb, cc}
+	defer func() {
+		for i, s := range services {
+			if s != nil {
+				assert.NoError(t, s.Close())
+			}
+			vfs.ReportLeakedFD(configs[i].FS, t)
+		}
+	}()
+	members := map[uint64]dragonboat.Target{11: a.ID(), 12: b.ID(), 13: c.ID()}
+	for i, s := range services {
+		require.NoError(t, s.store.startReplica(1, uint64(11+i), members, false))
+	}
+	waitForWAL := func() {
+		t.Helper()
+		waitForRecovery(t, t.Context(), "three WAL voters and a common leader", 12*time.Second, raftAttemptTimeout, func(ctx context.Context) bool {
+			var leader uint64
+			for i, s := range services {
+				id, _, ok, err := s.store.nh.GetLeaderID(1)
+				if err != nil || !ok || id == 0 || (i != 0 && id != leader) {
+					return false
+				}
+				leader = id
+				view, err := s.store.nh.SyncGetShardMembership(ctx, 1)
+				if err != nil || !maps.Equal(view.Nodes, members) {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	waitForWAL()
+	for i, s := range services {
+		require.NoError(t, s.Close())
+		services[i] = nil
+	}
+
+	// Reopen all three original stores concurrently, without waiting for any
+	// peer's registry to catch up before another store checks its membership.
+	var wg sync.WaitGroup
+	errs := make([]error, len(configs))
+	for i, cfg := range configs {
+		wg.Go(func() {
+			services[i], errs[i] = NewService(cfg, newFS(), nil, WithRuntime(runtime.ServiceRuntime(cfg.UUID)))
+		})
+	}
+	wg.Wait()
+	for i, s := range services {
+		require.NoError(t, errs[i])
+		require.False(t, s.store.isSkippedZombie(0, uint64(1+i)))
+		require.False(t, s.store.isSkippedZombie(1, uint64(11+i)))
+		require.True(t, s.store.localReplicaPresentWithRole(1, uint64(11+i), false))
+	}
+	waitForWAL()
 }
 
 func TestHAKeeperColdRestartWithHistoricalReplicas(t *testing.T) {

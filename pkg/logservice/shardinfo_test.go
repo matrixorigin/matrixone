@@ -488,6 +488,28 @@ func TestGetShardInfo_StaleExpiredLeaderFallsBackToSurvivingFollowers(t *testing
 	assert.False(t, leaderPresent)
 }
 
+func TestGetShardMembership_EmptyReply(t *testing.T) {
+	original := queryShardInfoRawFn
+	t.Cleanup(func() { queryShardInfoRawFn = original })
+	view := pb.ShardInfoQueryResult{ShardID: 1, Epoch: 3, Replicas: map[uint64]pb.ReplicaInfo{}}
+	queryShardInfoRawFn = func(context.Context, string, string, uint64, bool, bool) (pb.ShardInfoQueryResult, bool, error) {
+		return view, true, nil
+	}
+	members, epoch, ok, err := getShardMembership(t.Context(), "", "peer", 1)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, epoch)
+	require.Empty(t, members)
+
+	// A member without a resolved service address is still a known member.
+	view.Replicas[11] = pb.ReplicaInfo{UUID: "store"}
+	members, epoch, ok, err = getShardMembership(t.Context(), "", "peer", 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, view.Epoch, epoch)
+	require.Equal(t, map[uint64]string{11: ""}, members)
+}
+
 func TestGetShardMembership_IncludesExpiredReplicaAddresses(t *testing.T) {
 	orig := queryShardInfoRawFn
 	defer func() { queryShardInfoRawFn = orig }()

@@ -506,6 +506,10 @@ func (s *Service) handleGetCommittedShardMembership(ctx context.Context, req pb.
 			result.Replicas[replicaID] = pb.ReplicaInfo{UUID: uuid}
 		}
 	}
+	if len(result.Replicas) == 0 {
+		resp.ErrorCode, resp.ErrorMessage = toErrorCode(dragonboat.ErrShardNotReady)
+		return resp
+	}
 	resp.ShardInfo = &result
 	return resp
 }
