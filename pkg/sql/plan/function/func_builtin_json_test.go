@@ -15,6 +15,7 @@
 package function
 
 import (
+	"context"
 	"encoding/binary"
 	"testing"
 
@@ -408,4 +409,14 @@ func TestJSONStringScalar(t *testing.T) {
 	tc := NewFunctionTestCase(proc, []FunctionTestInput{input}, want, jsonStringScalar)
 	ok, info := tc.RunAndFree()
 	require.True(t, ok, info)
+}
+
+func TestJSONStringScalarOverloads(t *testing.T) {
+	for slot, oid := range []types.T{types.T_varchar, types.T_text, types.T_char} {
+		resolved, err := GetFunctionByName(context.Background(), JSONStringScalarName, []types.Type{oid.ToType()})
+		require.NoError(t, err)
+		require.Equal(t, int32(slot), resolved.overloadId)
+		_, cast := resolved.ShouldDoImplicitTypeCast()
+		require.False(t, cast, "unexpected cast for %s", oid)
+	}
 }

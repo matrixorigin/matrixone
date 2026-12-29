@@ -48,6 +48,27 @@ execute p using @v;
 ➤ id[4,32,0]  𝄀
 2
 deallocate prepare p;
+create table wide_strings(id int primary key, doc json, v longtext);
+insert into wide_strings values (1,json_object('k',repeat('a',65535)),repeat('a',65535)),(2,json_object('k',concat(repeat('a',65535),'b')),concat(repeat('a',65535),'b')),(3,json_object('k',repeat('a',65535)),concat(repeat('a',65535),'b'));
+select id from wide_strings where doc->'$.k'=v order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select id from wide_strings where v=doc->'$.k' order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select a.id as doc_id,b.id as peer_id from wide_strings a join wide_strings b on a.doc->'$.k'=b.v where a.id<=2 order by a.id,b.id;
+➤ doc_id[4,32,0]  ¦  peer_id[4,32,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+2  ¦  3
+prepare wide_p from 'select id from wide_strings where doc->''$.k''=? order by id';
+set @v=concat(repeat('a',65535),'b');
+execute wide_p using @v;
+➤ id[4,32,0]  𝄀
+2
+deallocate prepare wide_p;
 create table n(k bigint);
 insert into n values (1),(1),(2),(9007199254740993);
 insert into t(id,doc) values (10,'{"a":9007199254740992}'),(11,'{"a":9007199254740993}');
