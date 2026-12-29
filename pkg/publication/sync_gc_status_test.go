@@ -21,7 +21,9 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	gc "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -366,14 +368,26 @@ func TestUnregisterSyncProtection_ScanError(t *testing.T) {
 // ---- BuildBloomFilterFromObjectMap non-empty ----
 
 func TestBuildBloomFilterFromObjectMap_NonEmpty(t *testing.T) {
-	mp, _ := mpool.NewMPool("test_bf", 0, mpool.NoFixed)
-	objMap := make(map[objectio.ObjectId]*ObjectWithTableInfo)
-	var id objectio.ObjectId
-	copy(id[:], []byte("test-object-id-1234"))
-	objMap[id] = &ObjectWithTableInfo{}
-	s, err := BuildBloomFilterFromObjectMap(objMap, mp)
-	require.NoError(t, err)
-	assert.NotEmpty(t, s)
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	objects := make(map[objectio.ObjectId]*ObjectWithTableInfo)
+	for _, n := range []int{1, 257} {
+		for len(objects) < n {
+			objects[types.NewObjectid()] = &ObjectWithTableInfo{}
+		}
+		encoded, err := BuildBloomFilterFromObjectMap(objects, mp)
+		require.NoError(t, err)
+		require.NotEmpty(t, encoded)
+		require.Zero(t, mp.CurrNB())
+
+		manager := gc.NewSyncProtectionManager()
+		require.NoError(t, manager.RegisterSyncProtection("job", encoded, time.Now().Add(time.Minute).UnixNano(), "task"))
+		for id := range objects {
+			name := objectio.BuildObjectNameWithObjectID(&id).UnsafeString()
+			require.True(t, manager.IsProtected(name), name)
+		}
+	}
 }
 
 // ---- RegisterSyncProtectionWithRetry ----

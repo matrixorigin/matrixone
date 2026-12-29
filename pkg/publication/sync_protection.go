@@ -22,12 +22,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
 
 // Note: SyncProtectionTTLDuration and SyncProtectionRenewInterval are now
@@ -44,10 +45,6 @@ var RegisterSyncProtectionOnDownstreamFn = func(
 ) (jobID string, ttlExpireTS int64, retryable bool, err error) {
 	return registerSyncProtectionOnDownstreamImpl(ctx, downstreamExecutor, objectMap, mp, taskID)
 }
-
-// Note: BloomFilterExpectedItems and BloomFilterFalsePositiveRate are now
-// managed through the config center. Use GetBloomFilterExpectedItems() and
-// GetBloomFilterFalsePositiveRate() to access their values.
 
 // GCStatus represents the response from gc_status mo_ctl command
 type GCStatus struct {
@@ -284,38 +281,25 @@ func UnregisterSyncProtection(
 	return nil
 }
 
-// BuildBloomFilterFromObjectMap builds a bloom filter from the object map using object name strings
-// TODO(M4): Bloom filter false positive rate may cause unnecessary GC protection retention.
-// Consider evaluating the impact and tuning parameters, or using an exact-match structure
-// when the object count is small enough.
+// BuildBloomFilterFromObjectMap uses the TN's index.BloomFilter wire format.
+// GC probes the full object name, including the file number.
 func BuildBloomFilterFromObjectMap(objectMap map[objectio.ObjectId]*ObjectWithTableInfo, mp *mpool.MPool) (string, error) {
 	if len(objectMap) == 0 {
 		return "", nil
 	}
 
-	// Create bloom filter with appropriate size from config
-	expectedItems := len(objectMap)
-	configExpectedItems := GetBloomFilterExpectedItems()
-	if expectedItems < configExpectedItems {
-		expectedItems = configExpectedItems
-	}
-
-	bf := bloomfilter.New(int64(expectedItems), GetBloomFilterFalsePositiveRate())
-
-	// Add all object names (strings) to bloom filter
-	vec := vector.NewVec(types.T_varchar.ToType())
+	names := containers.MakeVector(types.T_varchar.ToType(), mp)
+	defer names.Close()
 	for objID := range objectMap {
-		// Convert ObjectId to ObjectName string
-		objName := objectio.BuildObjectNameWithObjectID(&objID).String()
-		if err := vector.AppendBytes(vec, []byte(objName), false, mp); err != nil {
-			vec.Free(mp)
+		name := objectio.BuildObjectNameWithObjectID(&objID).String()
+		if err := vector.AppendBytes(names.GetDownstreamVector(), []byte(name), false, names.GetAllocator()); err != nil {
 			return "", moerr.NewInternalErrorf(context.Background(), "failed to append to vector: %v", err)
 		}
 	}
-	bf.Add(vec)
-	vec.Free(mp)
-
-	// Marshal and encode to base64
+	bf, err := index.NewBloomFilter(names, nil, nil, nil)
+	if err != nil {
+		return "", err
+	}
 	bfBytes, err := bf.Marshal()
 	if err != nil {
 		return "", moerr.NewInternalErrorf(context.Background(), "failed to marshal bloom filter: %v", err)
