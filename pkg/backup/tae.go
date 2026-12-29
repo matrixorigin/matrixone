@@ -480,7 +480,8 @@ func execBackup(
 			checkpointFiles []string
 			tnLocation      objectio.Location
 		)
-		cnLocation, tnLocation, checkpointFiles, err = logtail.ReWriteCheckpointAndBlockFromKey(ctx, sid, srcFs, dstFs,
+		rewriteFS := &rewriteChecksumFS{FileService: dstFs}
+		cnLocation, tnLocation, checkpointFiles, err = logtail.ReWriteCheckpointAndBlockFromKey(ctx, sid, srcFs, rewriteFS,
 			cnLocation, lastData, uint32(version), start)
 		if err != nil {
 			return err
@@ -490,8 +491,13 @@ func execBackup(
 			if err != nil {
 				return err
 			}
+			sum, err := rewriteFS.checksum(ctx, name, dentry.Size)
+			if err != nil {
+				return err
+			}
 			taeFileList = append(taeFileList, &taeFile{
 				path:     dentry.Name,
+				checksum: sum,
 				size:     dentry.Size,
 				needCopy: true,
 				ts:       start,
@@ -517,7 +523,7 @@ func execBackup(
 			return err
 		}
 		taeFileList = append(taeFileList, newHistoryFiles...)
-		file, err := checkpoint.MergeCkpMeta(ctx, sid, dstFs, cnLocation, tnLocation, start, end, tableIDLocation)
+		file, err := checkpoint.MergeCkpMeta(ctx, sid, rewriteFS, cnLocation, tnLocation, start, end, tableIDLocation)
 		if err != nil {
 			return err
 		}
@@ -525,8 +531,13 @@ func execBackup(
 		if err != nil {
 			return err
 		}
+		sum, err := rewriteFS.checksum(ctx, file, dentry.Size)
+		if err != nil {
+			return err
+		}
 		taeFileList = append(taeFileList, &taeFile{
 			path:     "ckp/" + dentry.Name,
+			checksum: sum,
 			size:     dentry.Size,
 			needCopy: true,
 			ts:       start,
