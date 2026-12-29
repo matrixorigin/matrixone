@@ -8,6 +8,13 @@ SELECT PERIOD_ADD(200802, -3) AS subtract_3_months;
 SELECT PERIOD_ADD(200802, 0) AS no_change;
 
 # YYMM format (2-digit year)
+SELECT PERIOD_ADD(9912, 1) AS period_value;
+SELECT PERIOD_ADD(0001, -1) AS period_value;
+SELECT PERIOD_ADD(0012, 1) AS period_value;
+SELECT PERIOD_ADD(0, 1) AS period_value;
+SELECT PERIOD_ADD(202400, 1) AS period_value;
+SELECT PERIOD_ADD(-9912, 1) AS period_value;
+SELECT PERIOD_ADD(202413, 1) AS period_value;
 SELECT PERIOD_ADD(0802, 3) AS yymm_format;
 SELECT PERIOD_ADD(7002, 3) AS yymm_1970s;
 SELECT PERIOD_ADD(6902, 3) AS yymm_2060s;

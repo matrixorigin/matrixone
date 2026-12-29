@@ -115,6 +115,45 @@ func physicalCollationKeyReturnType(_ []types.Type) types.Type {
 	return typ
 }
 
+// PeriodCurrentOverload is the first corrected physical PERIOD slot.
+const PeriodCurrentOverload int32 = 7
+
+// The physical order is shared with v4.2. The first seven slots retain
+// released behavior, and slots 7..13 carry the corrected period arithmetic.
+var periodSignatures = [PeriodCurrentOverload][2]types.T{
+	{types.T_int64, types.T_int64},
+	{types.T_uint64, types.T_int64},
+	{types.T_int64, types.T_uint64},
+	{types.T_uint64, types.T_uint64},
+	{types.T_float64, types.T_int64},
+	{types.T_int64, types.T_float64},
+	{types.T_float64, types.T_float64},
+}
+
+// IsPeriodOverload reports whether the encoded ID is a registered PERIOD slot.
+func IsPeriodOverload(id int64) bool {
+	fid, slot := DecodeOverloadID(id)
+	return (fid == PERIOD_ADD || fid == PERIOD_DIFF) && slot >= 0 && slot < 2*PeriodCurrentOverload
+}
+
+func versionedPeriodBuiltin(id int, legacy, current executeLogicOfOverload) FuncNew {
+	overloads := make([]overload, 0, 2*len(periodSignatures))
+	for _, exec := range []executeLogicOfOverload{legacy, current} {
+		for _, signature := range periodSignatures {
+			overloads = append(overloads, scalarOverload(len(overloads), []types.T{signature[0], signature[1]}, returnsInt64, exec))
+		}
+	}
+	return FuncNew{
+		functionId:        id,
+		class:             plan.Function_STRICT,
+		integerParameters: []integerParameter{{position: 0, target: types.T_int64}, {position: 1, target: types.T_int64}},
+		bindingOverloads:  []int{len(periodSignatures)},
+		layout:            STANDARD_FUNCTION,
+		checkFn:           fixedTypeMatch,
+		Overloads:         overloads,
+	}
+}
+
 // Decimal epochs must reach the exact decimal overload. The generic numeric
 // cast costs tie decimal-to-float with decimal widening and pick the first
 // overload, losing both decimal digits and declared fractional precision.
@@ -8560,43 +8599,10 @@ var supportedControlBuiltIns = []FuncNew{
 		},
 	},
 
-	// function `period_add`
-	{
-		functionId:        PERIOD_ADD,
-		class:             plan.Function_STRICT,
-		integerParameters: []integerParameter{{position: 0, target: types.T_int64}, {position: 1, target: types.T_int64}},
-		bindingOverloads:  []int{0},
-		layout:            STANDARD_FUNCTION,
-		checkFn:           fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_int64, types.T_int64}, returnsInt64, PeriodAdd),
-			scalarOverload(1, []types.T{types.T_uint64, types.T_int64}, returnsInt64, PeriodAdd),
-			scalarOverload(2, []types.T{types.T_int64, types.T_uint64}, returnsInt64, PeriodAdd),
-			scalarOverload(3, []types.T{types.T_uint64, types.T_uint64}, returnsInt64, PeriodAdd),
-			scalarOverload(4, []types.T{types.T_float64, types.T_int64}, returnsInt64, PeriodAdd),
-			scalarOverload(5, []types.T{types.T_int64, types.T_float64}, returnsInt64, PeriodAdd),
-			scalarOverload(6, []types.T{types.T_float64, types.T_float64}, returnsInt64, PeriodAdd),
-		},
-	},
-
-	// function `period_diff`
-	{
-		functionId:        PERIOD_DIFF,
-		class:             plan.Function_STRICT,
-		integerParameters: []integerParameter{{position: 0, target: types.T_int64}, {position: 1, target: types.T_int64}},
-		bindingOverloads:  []int{0},
-		layout:            STANDARD_FUNCTION,
-		checkFn:           fixedTypeMatch,
-		Overloads: []overload{
-			scalarOverload(0, []types.T{types.T_int64, types.T_int64}, returnsInt64, PeriodDiff),
-			scalarOverload(1, []types.T{types.T_uint64, types.T_int64}, returnsInt64, PeriodDiff),
-			scalarOverload(2, []types.T{types.T_int64, types.T_uint64}, returnsInt64, PeriodDiff),
-			scalarOverload(3, []types.T{types.T_uint64, types.T_uint64}, returnsInt64, PeriodDiff),
-			scalarOverload(4, []types.T{types.T_float64, types.T_int64}, returnsInt64, PeriodDiff),
-			scalarOverload(5, []types.T{types.T_int64, types.T_float64}, returnsInt64, PeriodDiff),
-			scalarOverload(6, []types.T{types.T_float64, types.T_float64}, returnsInt64, PeriodDiff),
-		},
-	},
+	// PERIOD retains the seven released physical signatures; new SQL uses
+	// the current integer-argument contract at ordinal 7.
+	versionedPeriodBuiltin(PERIOD_ADD, legacyPeriodAdd, PeriodAdd),
+	versionedPeriodBuiltin(PERIOD_DIFF, legacyPeriodDiff, PeriodDiff),
 
 	// function `sec_to_time`
 	{

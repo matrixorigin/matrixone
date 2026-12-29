@@ -1111,6 +1111,10 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 		if len(args) == 1 && types.T(args[0].Typ.Id).IsMySQLString() {
 			return false
 		}
+	case PERIOD_ADD, PERIOD_DIFF:
+		// Both persisted and current PERIOD kernels can reject a numeric
+		// period even when both operands are non-NULL.
+		return false
 	case LAST_DAY, WEEK, WEEKOFYEAR, WEEKDAY, YEARWEEK, DAYOFWEEK, DAYOFYEAR, DAYNAME, MONTHNAME, FROM_DAYS:
 		// Calendar calculations reject zero dates; FROM_DAYS rejects values
 		// above the representable calendar even when the input is NOT NULL.

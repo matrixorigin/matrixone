@@ -566,7 +566,9 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	}
 
 	for _, col := range copyTableDef.Cols {
-		if !retainedGeneratedPower(col) {
+		legacyPower := retainedGeneratedPower(col)
+		storedPeriod := retainedGeneratedPeriod(col)
+		if !legacyPower && !storedPeriod {
 			continue
 		}
 		if replay == nil {
@@ -574,7 +576,10 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		}
 		if replay == nil || replay.columns[strings.ToLower(col.Name)] == nil ||
 			replay.columns[strings.ToLower(col.Name)].generated == nil {
-			return nil, retainedGeneratedPowerReplayError(ctx, col.Name)
+			if legacyPower {
+				return nil, retainedGeneratedPowerReplayError(ctx, col.Name)
+			}
+			return nil, retainedGeneratedPeriodReplayError(ctx, col.Name)
 		}
 	}
 
@@ -2387,10 +2392,17 @@ func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, original, table
 		}
 		old := oldByName[col.Name]
 		if old != nil && old.ColId == col.ColId && old.GeneratedCol != nil &&
-			old.GeneratedCol.OriginString == col.GeneratedCol.OriginString &&
-			!slices.ContainsFunc(changedDefaults, func(name string) bool { return astFindDefaultFunc(expr, name) }) {
-			stmt.Free()
-			continue
+			old.GeneratedCol.OriginString == col.GeneratedCol.OriginString {
+			if !slices.ContainsFunc(changedDefaults, func(name string) bool { return astFindDefaultFunc(expr, name) }) {
+				stmt.Free()
+				continue
+			}
+			// A changed DEFAULT needs a new binding. Keep the stored overload
+			// contract until the generated expression is explicitly reauthored.
+			if requiresPeriodReplay(old.GeneratedCol.Expr) {
+				stmt.Free()
+				return nil, retainedGeneratedPeriodReplayError(ctx, col.Name)
+			}
 		}
 		genExpr, err := bindGeneratedExprAST(bindCtx, expr, col.Name, col.Typ, tableDef.Cols, schemaName, proc)
 		stmt.Free()

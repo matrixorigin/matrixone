@@ -4229,9 +4229,14 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						return err
 					}
 				} else {
-					if replay != nil && replay.target != nil &&
-						retainedDefaultBinary(FindColumn(replay.target.Cols, colName)) {
-						return retainedDefaultBinaryReplayError(ctx.GetContext(), colNameOrigin)
+					if replay != nil && replay.target != nil {
+						targetCol := FindColumn(replay.target.Cols, colName)
+						if retainedDefaultBinary(targetCol) {
+							return retainedDefaultBinaryReplayError(ctx.GetContext(), colNameOrigin)
+						}
+						if requiresPeriodReplay(targetCol.GetDefault().GetExpr()) {
+							return retainedDefaultPeriodReplayError(ctx.GetContext(), colNameOrigin)
+						}
 					}
 					explicitOnUpdate := false
 					for _, attr := range def.Attributes {
@@ -4592,6 +4597,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				}
 				if retainedGeneratedPower(targetCol) {
 					return retainedGeneratedPowerReplayError(ctx.GetContext(), pg.colNameOrigin)
+				}
+				if retainedGeneratedPeriod(targetCol) {
+					return retainedGeneratedPeriodReplayError(ctx.GetContext(), pg.colNameOrigin)
 				}
 			}
 			bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)

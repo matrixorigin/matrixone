@@ -861,7 +861,8 @@ deallocate prepare temporal_join_case;
 prepare temporal_join_period from 'select count(*) from temporal_join_left a join temporal_join_right b on a.k = b.k + period_diff(?,202401)';
 set @temporal_join_value = 202413;
 execute temporal_join_period using @temporal_join_value;
-Incorrect arguments to PERIOD_DIFF
+➤ count(*)[-5,64,0]  𝄀
+0
 delete from temporal_join_left;
 execute temporal_join_period using @temporal_join_value;
 ➤ count(*)[-5,64,0]  𝄀

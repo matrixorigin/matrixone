@@ -10,6 +10,27 @@ subtract_3_months
 SELECT PERIOD_ADD(200802, 0) AS no_change;
 no_change
 200802
+SELECT PERIOD_ADD(9912, 1) AS period_value;
+period_value
+200001
+SELECT PERIOD_ADD(0001, -1) AS period_value;
+period_value
+199912
+SELECT PERIOD_ADD(0012, 1) AS period_value;
+period_value
+200101
+SELECT PERIOD_ADD(0, 1) AS period_value;
+period_value
+null
+SELECT PERIOD_ADD(202400, 1) AS period_value;
+period_value
+null
+SELECT PERIOD_ADD(-9912, 1) AS period_value;
+period_value
+null
+SELECT PERIOD_ADD(202413, 1) AS period_value;
+period_value
+null
 SELECT PERIOD_ADD(0802, 3) AS yymm_format;
 yymm_format
 200805
