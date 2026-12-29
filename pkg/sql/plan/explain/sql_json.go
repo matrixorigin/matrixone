@@ -340,6 +340,9 @@ func (b *sqlJSONPlanBuilder) addNodeDetails(item *sqlJSONNode, node *plan.Node) 
 			return err
 		}
 	case plan.Node_AGG:
+		if key := b.textOpts.firstVisit; key != nil && key.minimum == node {
+			item.Expressions = append(item.Expressions, "recursive_min_bypass=true")
+		}
 		item.GroupBy, err = sqlJSONExprList(b.ctx, node.GroupBy, &b.textOpts)
 		if err != nil {
 			return err

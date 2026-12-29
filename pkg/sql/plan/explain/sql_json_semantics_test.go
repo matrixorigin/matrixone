@@ -497,3 +497,30 @@ func TestExplainRecursiveFirstVisit(t *testing.T) {
 		}
 	}
 }
+
+func TestExplainRecursiveMinimum(t *testing.T) {
+	const sql = `with recursive r(s,v,d) as (
+        select a,a,0 from bvt_test1.t1 where a in (1,3)
+        union select s,e.a,d+1 from r join bvt_test1.t1 e on e.b=v where d<5
+    ) select z,count(*) from (select min(d) z from r group by s,v) f group by z`
+	stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t))).Optimize(stmt, false, nil)
+	require.NoError(t, err)
+	for format, marker := range map[ExplainFormat]string{
+		EXPLAIN_FORMAT_TEXT: "First Visit MIN: bypass",
+		EXPLAIN_FORMAT_JSON: "recursive_min_bypass=true",
+	} {
+		opts := NewExplainDefaultOptions()
+		opts.Format = format
+		for _, limit := range []int64{5, 4, 6} {
+			display := planpkg.DeepCopyQuery(query)
+			opts.SetFirstVisitKey(query, display, func(string) (any, error) { return limit, nil })
+			buffer := NewExplainDataBuffer()
+			require.NoError(t, NewExplainQueryImpl(display).ExplainPlan(t.Context(), buffer, opts))
+			text := strings.Join(buffer.Lines, "\n")
+			require.Equal(t, limit >= 5, strings.Contains(text, marker), text)
+		}
+	}
+}
