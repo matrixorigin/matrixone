@@ -27,8 +27,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -178,7 +180,93 @@ func TestTraceWatchStopsDuringFeatureFetch(t *testing.T) {
 	})
 }
 
+func TestTraceWatchPublishesQueuesOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		states := make(chan string, 1)
+		s := &service{
+			eventsReady: make(chan struct{}),
+			clock:       clock.NewHLCClock(func() int64 { return 0 }, 0),
+			logger:      runtime.DefaultRuntime().Logger(),
+			executor: executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+				if !strings.Contains(sql, FeaturesTables) {
+					return executor.Result{}, nil
+				}
+				str := types.T_varchar.ToType()
+				r := executor.NewMemResult([]types.Type{str, str}, mp)
+				r.NewBatchWithRowCount(1)
+				if err := executor.AppendStringRows(r, 0, []string{FeatureTraceStatement}); err != nil {
+					return r.GetResult(), err
+				}
+				err := executor.AppendStringRows(r, 1, []string{<-states})
+				return r.GetResult(), err
+			}),
+		}
+		s.options.bufferSize = 4
+		s.EnableFlush()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go s.watch(ctx)
+		synctest.Wait()
+		tick := func(next string) {
+			states <- next
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			require.Equal(t, next == StateEnable, s.Enabled(FeatureTraceStatement))
+		}
+		tick(StateDisable)
+		require.Nil(t, s.statementC)
+		tick(StateEnable)
+		require.Equal(t, 4, cap(s.statementC))
+		require.NotNil(t, s.txnActionC)
+		queue := s.statementC
+		tick(StateDisable)
+		tick(StateEnable)
+		require.Equal(t, queue, s.statementC)
+		cancel()
+		synctest.Wait()
+	})
+}
+
 type testTraceCSV struct{ started chan struct{} }
+
+func TestTraceQueuesOnFirstEnable(t *testing.T) {
+	const cn = "test-trace-queues"
+	runtime.SetupServiceBasedRuntime(cn, runtime.DefaultRuntime())
+	for _, mode := range []string{"disabled", "startup", "later"} {
+		t.Run(mode, func(t *testing.T) {
+			ts, err := NewService(t.TempDir(), cn, nil, nil, nil,
+				WithEnable(mode == "startup", nil), WithBufferSize(7))
+			require.NoError(t, err)
+			s := ts.(*service)
+			t.Cleanup(s.Close)
+			if mode != "startup" {
+				require.Nil(t, s.entryC)
+				require.Nil(t, s.txnC)
+				require.Nil(t, s.txnActionC)
+				require.Nil(t, s.statementC)
+				if mode == "disabled" {
+					return
+				}
+				s.initEventQueues()
+			}
+			for _, queue := range []chan event{s.entryC, s.txnC, s.txnActionC, s.statementC} {
+				require.Equal(t, 7, cap(queue))
+				started := make(chan struct{})
+				queue <- event{csv: testTraceCSV{started: started}}
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("event consumer did not start")
+				}
+			}
+			previous := s.txnC
+			s.initEventQueues()
+			require.Equal(t, previous, s.txnC)
+		})
+	}
+}
 
 func (e testTraceCSV) toCSVRecord(_ string, _ *buffer, records []string) {
 	records[0] = "event"
