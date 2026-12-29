@@ -61,8 +61,7 @@ func TestBranchRequirementToPrivilegeCopiesLightPrivilegeFields(t *testing.T) {
 }
 
 func TestLockDataBranchTargetAccount(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 
 	require.NoError(t, lockDataBranchTargetAccount(context.Background(), bh, nil))
 	require.Empty(t, bh.executedSQLs)
@@ -221,8 +220,7 @@ func TestValidateDataBranchDeleteDatabaseTargetUsesDatabaseIdentity(t *testing.T
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			ses := newValidateSession(t)
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[branchDatabaseTypeSQL(accountID, dbName)] = branchStringResult(
 				"dat_type", [][]interface{}{{test.databaseType}},
 			)
@@ -253,8 +251,7 @@ func TestLoadBranchDatabaseTypeRejectsMissingDatabase(t *testing.T) {
 	)
 	ctx := defines.AttachAccountId(context.Background(), accountID)
 	ses := newValidateSession(t)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[branchDatabaseTypeSQL(accountID, dbName)] = branchStringResult("dat_type", nil)
 
 	_, err := loadBranchDatabaseType(ctx, ses, bh, accountID, dbName)

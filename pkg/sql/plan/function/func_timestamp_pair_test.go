@@ -83,8 +83,7 @@ func TestTimestampPairTypeResolution(t *testing.T) {
 	}
 	for _, dateType := range dateTypes {
 		for _, timeType := range timeTypes {
-			fn, err := GetFunctionByName(proc.Ctx, "timestamp", []types.Type{dateType, timeType})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, "timestamp", []types.Type{dateType, timeType})
 			require.Equal(t, EncodeOverloadID(TIMESTAMP, 5), fn.GetEncodedOverloadID())
 			wantScale := int32(0)
 			for _, parameter := range []types.Type{dateType, timeType} {
@@ -109,8 +108,7 @@ func TestTimestampPairTypeResolution(t *testing.T) {
 		{args: []types.Type{types.T_datetime.ToTypeWithScale(3), types.T_time.ToTypeWithScale(0)}, wantScale: 3},
 		{args: []types.Type{types.T_timestamp.ToTypeWithScale(3), types.T_time.ToTypeWithScale(6)}, wantScale: 6},
 	} {
-		fn, err := GetFunctionByName(proc.Ctx, "timestamp", test.args)
-		require.NoError(t, err)
+		fn := mustResolveFunction(t, proc.Ctx, "timestamp", test.args)
 		require.Equal(t, types.New(types.T_datetime, test.wantScale, test.wantScale), fn.GetReturnType())
 	}
 
@@ -128,8 +126,7 @@ func TestTimestampPairTypeResolution(t *testing.T) {
 		{types.T_any.ToType(), 9, 6},
 	} {
 		t.Run(tc.input.String(), func(t *testing.T) {
-			fn, err := GetFunctionByName(proc.Ctx, "timestamp", []types.Type{tc.input})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, "timestamp", []types.Type{tc.input})
 			require.Equal(t, EncodeOverloadID(TIMESTAMP, tc.wantID), fn.GetEncodedOverloadID())
 			require.Equal(t, types.New(types.T_datetime, tc.wantScale, tc.wantScale), fn.GetReturnType())
 		})
@@ -154,10 +151,9 @@ func TestTimestampPairTypeResolution(t *testing.T) {
 		require.Error(t, err, "timestamp(%v) must be rejected", args)
 	}
 
-	nullPair, err := GetFunctionByName(proc.Ctx, "timestamp", []types.Type{
+	nullPair := mustResolveFunction(t, proc.Ctx, "timestamp", []types.Type{
 		types.T_any.ToType(), types.T_any.ToType(),
 	})
-	require.NoError(t, err)
 	targets, needCast := nullPair.ShouldDoImplicitTypeCast()
 	require.True(t, needCast)
 	require.Equal(t, []types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()}, targets)
@@ -373,8 +369,7 @@ func TestTimestampPairConstantAndSelectList(t *testing.T) {
 	timeVector, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("12:30:00.123456"), 3, proc.Mp())
 	require.NoError(t, err)
 	defer timeVector.Free(proc.Mp())
-	fn, err := GetFunctionByName(proc.Ctx, "timestamp", []types.Type{*dateVector.GetType(), *timeVector.GetType()})
-	require.NoError(t, err)
+	fn := mustResolveFunction(t, proc.Ctx, "timestamp", []types.Type{*dateVector.GetType(), *timeVector.GetType()})
 	constantResult, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{dateVector, timeVector}, 3)
 	require.NoError(t, err)
 	defer constantResult.Free(proc.Mp())
@@ -408,12 +403,12 @@ func TestUnaryTimestampDatetimeResults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := newTmpProcess(t)
 			proc.GetSessionInfo().TimeZone = time.FixedZone("UTC+8", 8*3600)
-			fn, err := GetFunctionByName(proc.Ctx, "timestamp", []types.Type{tc.input.typ})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, "timestamp", []types.Type{tc.input.typ})
 			require.Equal(t, types.New(types.T_datetime, tc.fsp, tc.fsp), fn.GetReturnType())
-			c := NewFunctionTestCase(proc, []FunctionTestInput{tc.input}, NewFunctionTestResult(fn.GetReturnType(), false, []types.Datetime{tc.want}, nil), timestampAsDatetime)
-			ok, info := c.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, timestampAsDatetime,
+				NewFunctionTestResult(fn.GetReturnType(), false, []types.Datetime{tc.want}, nil),
+				tc.input,
+			)
 		})
 	}
 	for _, offset := range []int{0, 8} {
@@ -422,8 +417,9 @@ func TestUnaryTimestampDatetimeResults(t *testing.T) {
 		value, err := types.ParseTimestamp(time.UTC, "2024-02-29 12:34:56.123", 3)
 		require.NoError(t, err)
 		wanted := types.DatetimeFromClock(2024, 2, 29, uint8(12+offset), 34, 56, 123000)
-		c := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{value}, nil)}, NewFunctionTestResult(types.New(types.T_datetime, 3, 3), false, []types.Datetime{wanted}, nil), timestampAsDatetime)
-		ok, info := c.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, timestampAsDatetime,
+			NewFunctionTestResult(types.New(types.T_datetime, 3, 3), false, []types.Datetime{wanted}, nil),
+			NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{value}, nil),
+		)
 	}
 }

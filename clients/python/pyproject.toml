@@ -96,7 +96,6 @@ Homepage = "https://github.com/matrixorigin/matrixone"
 Documentation = "https://matrixone.readthedocs.io/"
 Repository = "https://github.com/matrixorigin/matrixone"
 Issues = "https://github.com/matrixorigin/matrixone/issues"
-Changelog = "https://github.com/matrixorigin/matrixone/blob/main/clients/python/CHANGELOG.md"
 
 [project.scripts]
 mo-diag = "matrixone.cli_tools:main_cli"

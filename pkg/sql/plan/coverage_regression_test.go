@@ -36,18 +36,10 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeOffsetCompensationUsesCompensat
 
 	scanTag := scanNode.BindingTags[0]
 	scanNode.FilterList = []*planpb.Expr{
-		{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "="},
-					Args: []*planpb.Expr{
-						{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
-						makePlan2StringConstExprWithType("n2"),
-					},
-				},
-			},
-		},
+		planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "="}, []*planpb.Expr{
+			{Typ: scanNode.TableDef.Cols[4].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: scanTag, ColPos: 4, Name: "note"}}},
+			makePlan2StringConstExprWithType("n2"),
+		}),
 	}
 
 	vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "post", 0, 2, 4)
@@ -96,21 +88,13 @@ func TestApplyIndicesForSortUsingIvfflat_DistancePredicateOwnership(t *testing.T
 			vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, tc.mode, 0, 2)
 			setIvfIncludeModeTestPagination(vecCtx, 2, 1)
 			scanNode.FilterList = []*planpb.Expr{
-				{
-					Typ: planpb.Type{Id: int32(types.T_bool)},
-					Expr: &planpb.Expr_F{
-						F: &planpb.Function{
-							Func: &planpb.ObjectRef{ObjName: "<="},
-							Args: []*planpb.Expr{
-								{
-									Typ:  planpb.Type{Id: int32(types.T_float64)},
-									Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
-								},
-								MakePlan2Float64ConstExprWithType(0.5),
-							},
-						},
+				planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "<="}, []*planpb.Expr{
+					{
+						Typ:  planpb.Type{Id: int32(types.T_float64)},
+						Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
 					},
-				},
+					MakePlan2Float64ConstExprWithType(0.5),
+				}),
 			}
 
 			if tc.mode != "post" {
@@ -153,13 +137,11 @@ func TestApplyIndicesForSortUsingIvfflat_FallsBackOnResidualDistancePredicate(t 
 				Typ:  planpb.Type{Id: int32(types.T_float64)},
 				Expr: &planpb.Expr_F{F: vecCtx.distFnExpr},
 			}
-			scanNode.FilterList = []*planpb.Expr{{
-				Typ: planpb.Type{Id: int32(types.T_bool)},
-				Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "between"},
-					Args: []*planpb.Expr{distance, MakePlan2Float64ConstExprWithType(489.5), MakePlan2Float64ConstExprWithType(501.5)},
-				}},
-			}}
+			scanNode.FilterList = []*planpb.Expr{planpb.NewFunctionExpr(
+				planpb.Type{Id: int32(types.T_bool)},
+				&planpb.ObjectRef{ObjName: "between"},
+				[]*planpb.Expr{distance, MakePlan2Float64ConstExprWithType(489.5), MakePlan2Float64ConstExprWithType(501.5)},
+			)}
 			original := DeepCopyExprList(scanNode.FilterList)
 
 			root, err := builder.applyIndicesForSortUsingIvfflat(
@@ -183,7 +165,7 @@ func TestApplyIndicesForSortUsingIvfflat_FallsBackOnResidualDistancePredicate(t 
 }
 
 func TestRenameColumnUpdatesAlterContextAndClusterMetadata(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	origin := makeAlterCoverageTableDef()
 	copyTable := DeepCopyTableDef(origin, true)
 	alterCtx := initAlterTableContext(origin, copyTable, origin.DbName)
@@ -213,7 +195,7 @@ func TestRenameColumnUpdatesAlterContextAndClusterMetadata(t *testing.T) {
 }
 
 func TestRenameColumnRejectsMissingColumn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	origin := makeAlterCoverageTableDef()
 	copyTable := DeepCopyTableDef(origin, true)
 	alterCtx := initAlterTableContext(origin, copyTable, origin.DbName)
@@ -237,7 +219,7 @@ func TestRenameColumnRejectsMissingColumn(t *testing.T) {
 }
 
 func TestChangeColumnRenamesClusterByAndTracksIvfIncludeMetadata(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	origin := makeAlterCoverageTableDef()
 	copyTable := DeepCopyTableDef(origin, true)
 	alterCtx := initAlterTableContext(origin, copyTable, origin.DbName)
@@ -265,7 +247,7 @@ func TestChangeColumnRenamesClusterByAndTracksIvfIncludeMetadata(t *testing.T) {
 }
 
 func TestChangeColumnRewritesCheckOriginSQL(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	origin := makeAlterCoverageTableDef()
 	origin.Checks = []*planpb.CheckDef{
 		{
@@ -304,7 +286,7 @@ func TestChangeColumnRenamesPrefixLengthMetadata(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	origin := makeAlterCoverageTableDef()
 	origin.Indexes = append(origin.Indexes, &planpb.IndexDef{
 		IndexName:       "uq_title",
@@ -341,7 +323,7 @@ func TestChangeColumnEncodesDelimiterBearingPrefixLengthMetadata(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	origin := makeAlterCoverageTableDef()
 	origin.Indexes = append(origin.Indexes, &planpb.IndexDef{
 		IndexName:       "uq_title",
@@ -380,7 +362,7 @@ func TestInternalAliasPrefixIsRejectedForUserColumns(t *testing.T) {
 	require.False(t, checkTableColumnNameValid(aliasName))
 	require.True(t, checkTableColumnNameValid("payload"))
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	require.Error(t, checkColumnNameValid(mock.CurrentContext().GetContext(), aliasName))
 	require.NoError(t, checkColumnNameValid(mock.CurrentContext().GetContext(), "payload"))
 }
@@ -406,7 +388,7 @@ func TestAppendAffectedAlterColumnNamesKeepsOldNameForChangeColumn(t *testing.T)
 }
 
 func TestUpdateRenameColumnInTableDefRenamesPrimaryKeyMetadata(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := makeAlterCoverageTableDef()
 
 	sqls, err := updateRenameColumnInTableDef(
@@ -429,7 +411,7 @@ func TestUpdateRenameColumnInTableDefRenamesPrimaryKeyMetadata(t *testing.T) {
 }
 
 func TestUpdateRenameColumnInTableDefPreservesSecondaryPrimaryKeyAlias(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := makeAlterCoverageTableDef()
 	tableDef.Indexes = append(tableDef.Indexes, &planpb.IndexDef{
 		IndexName: "idx_title",
@@ -454,7 +436,7 @@ func TestUpdateRenameColumnInTableDefPreservesSecondaryPrimaryKeyAlias(t *testin
 }
 
 func TestUpdateRenameColumnInTableDefRenamesCompositePrimaryKeyMetadata(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := makeAlterCoverageTableDef()
 	tableDef.Pkey = &planpb.PrimaryKeyDef{
 		Names:       []string{"id", "title"},
@@ -479,7 +461,7 @@ func TestUpdateRenameColumnInTableDefRenamesCompositePrimaryKeyMetadata(t *testi
 }
 
 func TestUpdateRenameColumnInTableDefEscapesMoIndexesColumnNameUpdate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := &planpb.TableDef{
 		TblId: 7,
 		Cols: []*ColDef{
@@ -521,7 +503,7 @@ func TestUpdateRenameColumnInTableDefRenamesPrefixLengthMetadata(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := &planpb.TableDef{
 		TblId: 42,
 		Cols: []*ColDef{
@@ -626,7 +608,7 @@ func TestUpdateRenameColumnInTableDefEncodesDelimiterBearingPrefixName(t *testin
 	})
 	require.NoError(t, err)
 
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := &planpb.TableDef{
 		TblId: 7,
 		Cols: []*ColDef{
@@ -709,7 +691,7 @@ func TestRenameIndexPrefixLengthMetadataBoundaryCases(t *testing.T) {
 				Parts:           []string{"title"},
 			}},
 		}
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 
 		_, err := updateRenameColumnInTableDef(
 			mock.CurrentContext(),
@@ -751,7 +733,7 @@ func TestRenamePrefixIndexV2ProtocolGate(t *testing.T) {
 			},
 		},
 	}
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	proc := mock.CurrentContext().GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	original, hadOriginal := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -794,7 +776,7 @@ func TestRenamePrefixIndexV2ProtocolGate(t *testing.T) {
 }
 
 func TestUpdateRenameColumnInTableDefRejectsDuplicateTargetName(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := makeAlterCoverageTableDef()
 
 	_, err := updateRenameColumnInTableDef(
@@ -811,7 +793,7 @@ func TestUpdateRenameColumnInTableDefRejectsDuplicateTargetName(t *testing.T) {
 }
 
 func TestUpdateRenameColumnInTableDefRewritesCheckOriginSQL(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tableDef := makeAlterCoverageTableDef()
 	tableDef.Checks = []*planpb.CheckDef{
 		{
@@ -837,7 +819,7 @@ func TestUpdateRenameColumnInTableDefRewritesCheckOriginSQL(t *testing.T) {
 }
 
 func TestAlterColumnSetDefaultUpdatesCopiedColumn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	origin := makeAlterCoverageTableDef()
 	copyTable := DeepCopyTableDef(origin, true)
 	alterCtx := initAlterTableContext(origin, copyTable, origin.DbName)
@@ -893,7 +875,7 @@ func TestAlterColumnSetDefaultRejectsUnsupportedColumns(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			origin := makeAlterCoverageTableDef()
 			tc.configure(origin.Cols[3])
 			copyTable := DeepCopyTableDef(origin, true)
@@ -919,7 +901,7 @@ func TestAlterColumnSetDefaultRejectsUnsupportedColumns(t *testing.T) {
 }
 
 func TestOrderByColumnRejectsUnknownColumn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	origin := makeAlterCoverageTableDef()
 	copyTable := DeepCopyTableDef(origin, true)
 	alterCtx := initAlterTableContext(origin, copyTable, origin.DbName)

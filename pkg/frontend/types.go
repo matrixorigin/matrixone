@@ -351,6 +351,8 @@ type PrepareStmt struct {
 	// protocolVersion is the cluster protocol used to build PreparePlan.
 	// A version change can alter internal function IDs in generated DML plans.
 	protocolVersion int64
+	// First versions read by PreparePlan, independent of the request wrapper.
+	statsDeps planStatsDependencies
 	// needsRebuild marks a stale prepared plan after execution-time retry or
 	// a session planning setting changes. EXECUTE owns the actual rebuild.
 	needsRebuild bool
@@ -391,7 +393,7 @@ type PrepareStmt struct {
 	// merely to classify a runtime parameter.
 	fixedIntegerParamPositions []int32
 	hasPaginationParams        bool
-	hasLagLeadParams           bool
+	hasNthValueVariable        bool
 	paramKinds                 []types.StringConversionKind
 	// jsonComparisonParamPositions is computed once per prepared-plan
 	// generation; the protocol type decides those parameters' binding kind.
@@ -412,9 +414,8 @@ type PrepareStmt struct {
 	// that marker's canonical numeric parameter category, matching MySQL's
 	// one-way parameter-type evolution without retaining source-width limits.
 	bitCountOverloadParamPositions []int32
-	// bitCountNumericParamTypes is bounded by the statement parameter count and
-	// belongs to the current prepared-plan generation. A zero entry means that
-	// the corresponding BIT_COUNT marker has not observed a numeric value.
+	// bitCountNumericParamTypes follows the marker's binding across optimizer
+	// rebuilds. It has one slot per parameter. A zero slot has no numeric history.
 	bitCountNumericParamTypes []types.Type
 	// conversionParamPositions identifies BIN/CONV value markers once per
 	// prepared-plan generation. SQL EXECUTE uses it to restore the variable's
@@ -424,16 +425,7 @@ type PrepareStmt struct {
 	// prepared-plan generation. SQL EXECUTE uses it to carry temporal/JSON
 	// provenance only to INET_NTOA, without changing unrelated expressions.
 	inetNtoaParamPositions []int32
-	// runtimePlan/runtimeCompile form a one-entry bounded cache keyed by the
-	// stable parameter semantic category. The cached runtime plan retains
-	// ParamRefs, so equivalent values reuse the compile without embedding the
-	// preceding execution's literal.
-	runtimeSpecializationKey    string
-	runtimePlan                 *plan.Plan
-	runtimeDiagnosticCandidates []*plan.Expr
-	runtimeDecimalFloatProofs   []plan2.PreparedDecimalFloatProof
-	runtimeColDefData           [][]byte
-	runtimeCompile              *compile.Compile
+	runtime                preparedRuntime
 
 	// schedulingSQLMode freezes the lexical mode used when Sql was prepared.
 	// EXECUTE must not reinterpret optimizer comments after session sql_mode
@@ -848,68 +840,8 @@ func getStatementType(stmt tree.Statement) tree.StatementType {
 	}
 }
 
-func (prepareStmt *PrepareStmt) releaseRuntimeCompile(runtimeCompile *compile.Compile) {
-	if runtimeCompile == nil || prepareStmt.compiles.owns(runtimeCompile) {
-		return
-	}
-	// Compile/operator release resets execution-owned process state. Keep the
-	// current COM_STMT parameter generation detached while replacing an older
-	// runtime category, then restore it for the candidate that is about to run.
-	// Without this guard, a successful category replacement can publish the new
-	// compile but execute it with an empty prepare-parameter vector.
-	if prepareStmt.proc != nil {
-		prepareParams := prepareStmt.proc.DetachPrepareParams()
-		defer prepareStmt.proc.RestorePrepareParams(prepareParams)
-	}
-	runtimeCompile.FreeOperator()
-	runtimeCompile.SetIsPrepare(false)
-	runtimeCompile.Release()
-}
-
-func (prepareStmt *PrepareStmt) installRuntimeSpecializationCache(
-	key string,
-	runtimePlan *plan.Plan,
-	runtimeCompile *compile.Compile,
-	diagnosticCandidates []*plan.Expr,
-	decimalFloatProofs []plan2.PreparedDecimalFloatProof,
-	colDefData [][]byte,
-) *compile.Compile {
-	oldRuntimeCompile := prepareStmt.runtimeCompile
-	// AP scopes contain execution-specific placement and scan state. Cache only
-	// the specialized logical plan and leave the AP compile statement-owned.
-	if runtimeCompile != nil && !runtimeCompile.IsTpQuery() {
-		runtimeCompile = nil
-	}
-	if runtimeCompile != nil {
-		runtimeCompile.SetIsPrepare(true)
-	}
-	prepareStmt.runtimeSpecializationKey = key
-	prepareStmt.runtimePlan = runtimePlan
-	prepareStmt.runtimeDiagnosticCandidates = diagnosticCandidates
-	prepareStmt.runtimeDecimalFloatProofs = decimalFloatProofs
-	prepareStmt.runtimeColDefData = colDefData
-	prepareStmt.runtimeCompile = runtimeCompile
-	if oldRuntimeCompile == runtimeCompile {
-		return nil
-	}
-	// The caller must release the displaced compile only after the statement
-	// using runtimeCompile has finished. Both compiles share the session Process,
-	// and releasing the old one synchronously would clear the new one's state.
-	return oldRuntimeCompile
-}
-
-func (prepareStmt *PrepareStmt) clearRuntimeSpecializationCache() {
-	oldRuntimeCompile := prepareStmt.runtimeCompile
-	prepareStmt.runtimeSpecializationKey = ""
-	prepareStmt.runtimePlan = nil
-	prepareStmt.runtimeDiagnosticCandidates = nil
-	prepareStmt.runtimeDecimalFloatProofs = nil
-	prepareStmt.runtimeColDefData = nil
-	prepareStmt.runtimeCompile = nil
-	prepareStmt.releaseRuntimeCompile(oldRuntimeCompile)
-}
-
 func (prepareStmt *PrepareStmt) Close() {
+	prepareStmt.statsDeps = planStatsDependencies{}
 	prepareStmt.temporalTypes = nil
 	prepareStmt.temporalTypesResetPending = false
 	prepareStmt.fieldTypes = nil
@@ -938,6 +870,8 @@ func (prepareStmt *PrepareStmt) Close() {
 		prepareStmt.PrepareStmt.Free()
 	}
 	prepareStmt.integerArithmeticBindings = nil
+	prepareStmt.bitCountNumericParamTypes = nil
+	prepareStmt.bitCountOverloadParamPositions = nil
 	if prepareStmt.ParamTypes != nil {
 		prepareStmt.ParamTypes = nil
 	}

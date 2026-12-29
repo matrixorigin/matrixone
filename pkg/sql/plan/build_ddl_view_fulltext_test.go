@@ -34,7 +34,7 @@ func TestIndexRewritesDisabled(t *testing.T) {
 	rt := runtime.ServiceRuntime("")
 	require.NotNil(t, rt, "test runtime must exist")
 
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 
 	for _, tc := range []struct {
 		name string
@@ -79,7 +79,7 @@ func TestIndexRewritesDisabled(t *testing.T) {
 }
 
 func TestIndexRewritesDisabledStatementOverride(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	setPlanTestGlobalVariable(t, ctx.GetProcess().GetService(), "optimizer_hints", "applyIndices=1")
 	ctx.SetContext(context.WithValue(context.Background(), defines.OptimizerHints{}, "applyIndices=0"))
 	require.False(t, indexRewritesDisabled(ctx))

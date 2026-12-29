@@ -224,12 +224,7 @@ func TestResetRebuildsExpressionForNextAllocationGeneration(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
 	join := &LoopJoin{
-		NonEqCond: &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: true},
-			}},
-		},
+		NonEqCond: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}),
 	}
 	registry, err := mpool.NewAllocationAccountRegistry(1, 8)
 	require.NoError(t, err)
@@ -687,28 +682,10 @@ func TestMarkJoinEmitsOneRowPerProbeRowAcrossBuildBatches(t *testing.T) {
 	fr, err := function.GetFunctionByName(context.Background(), "=", []types.Type{int32Type, int32Type})
 	require.NoError(t, err)
 	fid := fr.GetEncodedOverloadID()
-	cond := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_int32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					}},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_int32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: 0,
-					}},
-				},
-			},
-			Func: &plan.ObjectRef{Obj: fid, ObjName: "="},
-		}},
-	}
+	cond := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{Obj: fid, ObjName: "="}, []*plan.Expr{
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, ""),
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 1, 0, ""),
+	})
 
 	tag++
 	join := &LoopJoin{
@@ -775,28 +752,10 @@ func TestMarkJoinResumesAfterDefaultBatchSize(t *testing.T) {
 	fr, err := function.GetFunctionByName(context.Background(), "=", []types.Type{int32Type, int32Type})
 	require.NoError(t, err)
 	fid := fr.GetEncodedOverloadID()
-	cond := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Args: []*plan.Expr{
-				{
-					Typ: plan.Type{Id: int32(types.T_int32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: 0,
-					}},
-				},
-				{
-					Typ: plan.Type{Id: int32(types.T_int32)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: 0,
-					}},
-				},
-			},
-			Func: &plan.ObjectRef{Obj: fid, ObjName: "="},
-		}},
-	}
+	cond := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{Obj: fid, ObjName: "="}, []*plan.Expr{
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, ""),
+		plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 1, 0, ""),
+	})
 
 	tag++
 	join := &LoopJoin{
@@ -997,12 +956,7 @@ func TestLoopJoinConditionEvaluationWindowsOnlyOversizedBuildBatches(t *testing.
 	joinMap.IncRef(1)
 
 	join := &LoopJoin{
-		NonEqCond: &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: false},
-			}},
-		},
+		NonEqCond: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: false}}),
 		ResultCols: []colexec.ResultPos{
 			colexec.NewResultPos(0, 0),
 			colexec.NewResultPos(-1, 0),
@@ -1326,12 +1280,7 @@ func TestLoopJoinBoundedProbeReusesScanAcrossAdmissionYield(t *testing.T) {
 	joinMap.IncRef(1)
 
 	join := &LoopJoin{
-		NonEqCond: &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: true},
-			}},
-		},
+		NonEqCond: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}),
 		ResultCols: []colexec.ResultPos{
 			colexec.NewResultPos(0, 0),
 			colexec.NewResultPos(-1, 0),
@@ -1377,12 +1326,7 @@ func TestLoopJoinEvalErrorInvalidatesResumeGeneration(t *testing.T) {
 		message.GroupSels{}, nil, nil, nil, []*batch.Batch{buildBat}, proc.Mp())
 	joinMap.IncRef(1)
 	join := &LoopJoin{
-		NonEqCond: &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: true},
-			}},
-		},
+		NonEqCond: plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}}),
 		ResultCols: []colexec.ResultPos{
 			colexec.NewResultPos(0, 0),
 			colexec.NewResultPos(1, 0),
@@ -1460,12 +1404,7 @@ func TestLoopJoinSingleRejectsRowsAcrossBuildBatches(t *testing.T) {
 
 func TestLoopJoinResultBatchAdmissionMatrix(t *testing.T) {
 	boolCondition := func(value bool) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_Bval{Bval: value},
-			}},
-		}
+		return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_bool)}, &plan.Literal{Value: &plan.Literal_Bval{Bval: value}})
 	}
 
 	tests := []struct {
@@ -1589,39 +1528,9 @@ func newTestCase(t *testing.T, ts []types.Type, rp []colexec.ResultPos) joinTest
 	fr, _ := function.GetFunctionByName(ctx, "=", ts)
 	fid := fr.GetEncodedOverloadID()
 	args := make([]*plan.Expr, 0, 2)
-	args = append(args, &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(ts[0].Oid),
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: 0,
-			},
-		},
-	})
-	args = append(args, &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(ts[0].Oid),
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 1,
-				ColPos: 0,
-			},
-		},
-	})
-	cond := &plan.Expr{
-		Typ: plan.Type{
-			Id: int32(types.T_bool),
-		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Args: args,
-				Func: &plan.ObjectRef{Obj: fid, ObjName: "="},
-			},
-		},
-	}
+	args = append(args, plan.NewColExpr(plan.Type{Id: int32(ts[0].Oid)}, 0, 0, ""))
+	args = append(args, plan.NewColExpr(plan.Type{Id: int32(ts[0].Oid)}, 1, 0, ""))
+	cond := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{Obj: fid, ObjName: "="}, args)
 	tag++
 	testCase := joinTestCase{
 		proc:   proc,

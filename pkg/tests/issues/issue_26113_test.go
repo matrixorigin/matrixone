@@ -16,13 +16,13 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,19 +31,15 @@ func TestIssue26113CloneCreatedTableInSameTransaction(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		exec := func(statement string) {
-			_, execErr := conn.ExecContext(ctx, statement)
-			require.NoError(t, execErr, statement)
+			testutils.RequireExec(t, ctx, conn, statement)
 		}
 		const (
 			dbName       = "issue_26113"
@@ -60,8 +56,7 @@ func TestIssue26113CloneCreatedTableInSameTransaction(t *testing.T) {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
 			cleanup := func(statement string) {
-				_, cleanupErr := conn.ExecContext(cleanupCtx, statement)
-				require.NoError(t, cleanupErr, statement)
+				testutils.RequireExec(t, cleanupCtx, conn, statement)
 			}
 			cleanup("rollback")
 			cleanup("drop snapshot if exists " + snapshotName)

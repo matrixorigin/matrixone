@@ -47,8 +47,7 @@ func TestIsUnrestrictedDelete(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
 			defer stmt.Free()
 			deleteStmt, ok := stmt.(*tree.Delete)
 			require.True(t, ok)
@@ -86,7 +85,7 @@ func TestDeleteCTETargetScope(t *testing.T) {
 				route = "legacy/"
 			}
 			t.Run(route+tc.name, func(t *testing.T) {
-				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				mock := newTestOptimizer(t)
 				stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
 				require.NoError(t, err)
 				defer stmt.Free()
@@ -120,10 +119,7 @@ func TestDeleteCTETargetScope(t *testing.T) {
 func TestNormalizeDeleteOldValueExprPreservesStoredSpecialValue(t *testing.T) {
 	ctx := context.Background()
 	enumType := planpb.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"}
-	enumRaw := &planpb.Expr{
-		Typ:  enumType,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 2}},
-	}
+	enumRaw := GetColExpr(enumType, 1, 2)
 	enumDisplay, err := makeEnumOrSetDisplayValue(ctx, enumRaw)
 	require.NoError(t, err)
 
@@ -133,10 +129,7 @@ func TestNormalizeDeleteOldValueExprPreservesStoredSpecialValue(t *testing.T) {
 	require.Equal(t, enumRaw.GetCol(), normalized.GetCol(), "ENUM deletion must retain the stored ordinal expression")
 
 	setType := planpb.Type{Id: int32(types.T_uint64), Enumvalues: "a,b,c"}
-	setRaw := &planpb.Expr{
-		Typ:  setType,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 3}},
-	}
+	setRaw := GetColExpr(setType, 1, 3)
 	setDisplay, err := makeEnumOrSetDisplayValue(ctx, setRaw)
 	require.NoError(t, err)
 
@@ -148,10 +141,7 @@ func TestNormalizeDeleteOldValueExprPreservesStoredSpecialValue(t *testing.T) {
 	require.Empty(t, normalized.GetF().GetArgs()[1].Typ.Enumvalues)
 
 	emptySetType := planpb.Type{Id: int32(types.T_uint64), Enumvalues: ",a,b"}
-	emptySetRaw := &planpb.Expr{
-		Typ:  emptySetType,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 4}},
-	}
+	emptySetRaw := GetColExpr(emptySetType, 1, 4)
 	emptySetDisplay, err := makeEnumOrSetDisplayValue(ctx, emptySetRaw)
 	require.NoError(t, err)
 
@@ -165,10 +155,7 @@ func TestNormalizeDeleteOldValueExprPreservesStoredSpecialValue(t *testing.T) {
 
 func TestNormalizeDeleteOldValueExprUsesFallbackCast(t *testing.T) {
 	ctx := context.Background()
-	plain := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_varchar)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 0}},
-	}
+	plain := GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, 1, 0)
 
 	enum, err := normalizeDeleteOldValueExpr(ctx, plain, planpb.Type{
 		Id: int32(types.T_enum), Enumvalues: "a,b",
@@ -195,10 +182,7 @@ func TestNormalizeDeleteOldValueExprUsesFallbackCast(t *testing.T) {
 
 func TestNormalizeDeleteOldValueProjectionFollowsOrderProjection(t *testing.T) {
 	enumType := planpb.Type{Id: int32(types.T_enum), Enumvalues: "a,b"}
-	raw := &planpb.Expr{
-		Typ:  enumType,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 10, ColPos: 0}},
-	}
+	raw := GetColExpr(enumType, 10, 0)
 	display, err := makeEnumOrSetDisplayValue(context.Background(), raw)
 	require.NoError(t, err)
 
@@ -384,12 +368,7 @@ func TestNormalizeDeleteOldValueProjectionAcceptsRawScan(t *testing.T) {
 }
 
 func TestIrregularIndexDeleteJoinIsRowScoped(t *testing.T) {
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(true, newPlanTestProcess(t)),
-		t,
-		"delete d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "delete d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno")
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -429,7 +408,7 @@ func TestIrregularIndexDeleteJoinIsRowScoped(t *testing.T) {
 }
 
 func TestLegacyMultiTargetDeleteKeepsIrregularFilterLocal(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := &updateIndexBuildTestContext{
 		MockCompilerContext: &mock.ctxt,
 		statsCache:          NewStatsCache(),
@@ -448,12 +427,10 @@ func TestLegacyMultiTargetDeleteKeepsIrregularFilterLocal(t *testing.T) {
 		ctx.statsByID[table.TblId] = stats
 		ctx.statsCache.Set(table.TblId, stats)
 	}
-	stmt, err := mysql.ParseOne(t.Context(),
-		"delete d,s from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(),
+		"delete d,s from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno")
 	t.Cleanup(stmt.Free)
-	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	logicPlan := mustBuildPlan(t, ctx, stmt)
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 
@@ -475,7 +452,7 @@ func TestLegacyMultiTargetDeleteKeepsIrregularFilterLocal(t *testing.T) {
 }
 
 func TestLegacyMultiTableDeleteNormalizesSpecialOldValues(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	dept := mock.ctxt.tables["dept"]
 	for _, col := range dept.Cols {
 		if col.Name == "dname" {
@@ -489,12 +466,7 @@ func TestLegacyMultiTableDeleteNormalizesSpecialOldValues(t *testing.T) {
 		}
 	}
 
-	logicPlan, err := runOneStmt(
-		mock,
-		t,
-		"delete s,d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "delete s,d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno")
 
 	query := logicPlan.GetQuery()
 	var enumExpr, setExpr *planpb.Expr
@@ -548,7 +520,7 @@ func TestLegacyMultiTableDeleteNormalizesSpecialOldValues(t *testing.T) {
 }
 
 func TestLegacyDeleteRejectsUnmaintainedSyncIrregularIndex(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, idx := range mock.ctxt.tables["docs_ft"].Indexes {
 		if !catalog.IsRegularIndexAlgo(idx.IndexAlgo) {
 			idx.IndexAlgo = "unknown_algo"

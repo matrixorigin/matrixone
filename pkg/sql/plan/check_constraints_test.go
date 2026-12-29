@@ -26,7 +26,7 @@ import (
 )
 
 func TestBuildCheckConstraintsProtocolGate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	builder := NewQueryBuilder(planpb.Query_SELECT, mock.CurrentContext(), false, true)
 	ctx := NewBindContext(builder, nil)
 	proc := builder.compCtx.GetProcess()
@@ -51,7 +51,7 @@ func TestBuildCheckConstraintsProtocolGate(t *testing.T) {
 }
 
 func TestPushdownLimitToCheckConstraintsFunctionScan(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	limit := MakePlan2Uint64ConstExprWithType(1)
 	functionScan := &planpb.Node{
 		NodeType: planpb.Node_FUNCTION_SCAN,
@@ -87,7 +87,7 @@ func TestPushdownLimitToCheckConstraintsFunctionScan(t *testing.T) {
 }
 
 func TestGuardConstraintByEligibility(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	ctx := mock.CurrentContext().GetContext()
 	constraintOK := makePlan2BoolConstExprWithType(false)
 
@@ -95,13 +95,7 @@ func TestGuardConstraintByEligibility(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, constraintOK, unguarded)
 
-	eligible := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 3,
-			ColPos: 7,
-		}},
-	}
+	eligible := GetColExpr(planpb.Type{Id: int32(types.T_bool), NotNullable: true}, 3, 7)
 	guarded, err := guardConstraintByEligibility(ctx, constraintOK, eligible)
 	require.NoError(t, err)
 	orFn := guarded.GetF()

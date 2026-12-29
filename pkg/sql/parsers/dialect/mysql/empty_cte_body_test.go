@@ -50,8 +50,7 @@ func TestNonEmptyCTEBodyStillParses(t *testing.T) {
 	}
 	for _, sql := range cases {
 		t.Run(sql, func(t *testing.T) {
-			_, err := ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err, sql)
+			mustParseStatement(t, context.Background(), sql)
 		})
 	}
 }

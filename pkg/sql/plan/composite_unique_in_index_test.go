@@ -99,10 +99,9 @@ func TestCompositeUniqueTrailingInPointAccess(t *testing.T) {
 		{name: "IN on leading part", fromAndWhere: "composite_unique_in_t use index(idx_c,uk_abc) where a in (1,2) and b=2 and c=3", wantIndex: "uk_abc", wantLookup: "in", wantItems: 2, wantBaseFilts: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
-			p, err := runOneStmt(mock, t, "select payload from "+tc.fromAndWhere)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select payload from "+tc.fromAndWhere)
 			require.Equal(t, tc.wantIndex, findFirstIndexScanName(p))
 			join := findCompositeUniqueInIndexJoin(p)
 			require.NotNil(t, join)
@@ -140,7 +139,7 @@ func TestCompositeUniqueTrailingInRejectsPrefixLengths(t *testing.T) {
 		{name: "malformed prefix metadata", params: `{bad json`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			table := mock.ctxt.tables["composite_unique_in_t"]
 			for _, col := range table.Cols {
@@ -149,9 +148,8 @@ func TestCompositeUniqueTrailingInRejectsPrefixLengths(t *testing.T) {
 				}
 			}
 			table.Indexes[1].IndexAlgoParams = tc.params
-			p, err := runOneStmt(mock, t, "select payload from composite_unique_in_t force index(uk_abc) "+
+			p := mustPlan(t, mock, "select payload from composite_unique_in_t force index(uk_abc) "+
 				"where a='abcdef' and b=2 and c in ('ghijkl','mnopqr')")
-			require.NoError(t, err)
 			require.Empty(t, findFirstIndexScanName(p))
 			require.Nil(t, findCompositeUniqueInIndexJoin(p))
 		})
@@ -170,7 +168,7 @@ func TestCompositeUniqueForcedOrderRejectsPrefixPointAccess(t *testing.T) {
 		{name: "trailing prefix singleton IN", params: `{"prefix_lengths":"c:3"}`, predicate: "a='abcdef' and b=2 and c in ('ghijkl')"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			table := mock.ctxt.tables["composite_unique_in_t"]
 			for _, col := range table.Cols {
@@ -179,9 +177,8 @@ func TestCompositeUniqueForcedOrderRejectsPrefixPointAccess(t *testing.T) {
 				}
 			}
 			table.Indexes[1].IndexAlgoParams = tc.params
-			p, err := runOneStmt(mock, t, "select payload from composite_unique_in_t force index(uk_abc) where "+
+			p := mustPlan(t, mock, "select payload from composite_unique_in_t force index(uk_abc) where "+
 				tc.predicate+" order by payload")
-			require.NoError(t, err)
 			require.Empty(t, findFirstIndexScanName(p))
 			require.Nil(t, findCompositeUniqueInIndexJoin(p))
 		})
@@ -221,14 +218,13 @@ func TestCompositeUniqueForcedOrderRejectsCompetingPrefixAccess(t *testing.T) {
 		{name: "known statistics full first", reverse: true, knownStats: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := addCompetingCompositeUniqueIndexesForTest(mock, tc.reverse)
 			builder := NewQueryBuilder(pb.Query_SELECT, &mock.ctxt, false, true)
 			tag := builder.genNewBindTag()
-			bFilter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*pb.Expr{
+			bFilter := mustBindFunction(t, builder.GetContext(), "=", []*pb.Expr{
 				GetColExpr(table.Cols[2].Typ, tag, 2), makePlan2StringConstExprWithType("abcdef"),
 			})
-			require.NoError(t, err)
 			inFilter := makeCompositeUniqueInt32VecInFilterExpr(t, tag, 3, 3, 4)
 			filters := []*pb.Expr{makeCompositeUniqueInt32EqualFilterExpr(tag, 1, 1), bFilter, inFilter}
 			filters[0].Selectivity = 0.01
@@ -291,7 +287,7 @@ func TestCompositeUniqueMissingStatsPreferCompleteEquality(t *testing.T) {
 		{name: "complete equality index first", reverse: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := addFullValueCompetingUniqueIndexesForTest(mock, tc.reverse)
 			builder := NewQueryBuilder(pb.Query_SELECT, &mock.ctxt, false, true)
 			tag := builder.genNewBindTag()
@@ -324,13 +320,10 @@ func TestCompositeUniqueMissingStatsPreferCompleteEquality(t *testing.T) {
 
 func makeCompositeUniqueInt32EqualFilterExpr(relPos, colPos, value int32) *pb.Expr {
 	typ := pb.Type{Id: int32(types.T_int32)}
-	return &pb.Expr{Typ: pb.Type{Id: int32(types.T_bool)}, Expr: &pb.Expr_F{F: &pb.Function{
-		Func: &pb.ObjectRef{ObjName: "="},
-		Args: []*pb.Expr{
-			GetColExpr(typ, relPos, colPos),
-			{Typ: typ, Expr: &pb.Expr_Lit{Lit: &pb.Literal{Value: &pb.Literal_I32Val{I32Val: value}}}},
-		},
-	}}}
+	return pb.NewFunctionExpr(pb.Type{Id: int32(types.T_bool)}, &pb.ObjectRef{ObjName: "="}, []*pb.Expr{
+		GetColExpr(typ, relPos, colPos),
+		{Typ: typ, Expr: &pb.Expr_Lit{Lit: &pb.Literal{Value: &pb.Literal_I32Val{I32Val: value}}}},
+	})
 }
 
 func makeCompositeUniqueInt32VecInFilterExpr(t *testing.T, relPos, colPos int32, values ...int32) *pb.Expr {
@@ -346,13 +339,10 @@ func makeCompositeUniqueInt32VecInFilterExpr(t *testing.T, relPos, colPos int32,
 	vec.Free(mp)
 
 	colType := pb.Type{Id: int32(types.T_int32)}
-	return &pb.Expr{Typ: pb.Type{Id: int32(types.T_bool)}, Expr: &pb.Expr_F{F: &pb.Function{
-		Func: &pb.ObjectRef{ObjName: "in"},
-		Args: []*pb.Expr{
-			{Typ: colType, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: relPos, ColPos: colPos}}},
-			{Typ: typ, Expr: &pb.Expr_Vec{Vec: &pb.LiteralVec{Len: int32(len(values)), Data: data}}},
-		},
-	}}}
+	return pb.NewFunctionExpr(pb.Type{Id: int32(types.T_bool)}, &pb.ObjectRef{ObjName: "in"}, []*pb.Expr{
+		{Typ: colType, Expr: &pb.Expr_Col{Col: &pb.ColRef{RelPos: relPos, ColPos: colPos}}},
+		{Typ: typ, Expr: &pb.Expr_Vec{Vec: &pb.LiteralVec{Len: int32(len(values)), Data: data}}},
+	})
 }
 
 func findCompositeUniqueSerializedKeySet(p *Plan) *pb.Node {
@@ -370,11 +360,10 @@ func findCompositeUniqueSerializedKeySet(p *Plan) *pb.Node {
 }
 
 func TestCompositeUniqueTrailingInIndexOnlyAccess(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addCompositeUniqueInTableForTest(mock)
-	p, err := runOneStmt(mock, t, "select a,b,c from composite_unique_in_t force index(uk_abc) "+
+	p := mustPlan(t, mock, "select a,b,c from composite_unique_in_t force index(uk_abc) "+
 		"where a=1 and b=2 and c in (3,4,5)")
-	require.NoError(t, err)
 	require.Nil(t, findCompositeUniqueInIndexJoin(p))
 	scan := findCompositeUniqueSerializedKeySet(p)
 	require.NotNil(t, scan)
@@ -402,15 +391,14 @@ func TestCompositeUniqueKeySetCardinalityAndFastPath(t *testing.T) {
 		{name: "multiple set dimensions are not zipped", predicate: "a in (1,2) and b in (2,3) and c=4"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addCompositeUniqueInTableForTest(mock)
 			if tc.strings {
 				table := mock.ctxt.tables["composite_unique_in_t"]
 				table.Cols[1].Typ = pb.Type{Id: int32(types.T_varchar), Width: 20}
 				table.Cols[3].Typ = pb.Type{Id: int32(types.T_varchar), Width: 20}
 			}
-			p, err := runOneStmt(mock, t, "select payload from composite_unique_in_t force index(uk_abc) where "+tc.predicate)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select payload from composite_unique_in_t force index(uk_abc) where "+tc.predicate)
 			scan := findCompositeUniqueSerializedKeySet(p)
 			if tc.want == 0 {
 				require.Nil(t, scan)
@@ -426,7 +414,7 @@ func TestCompositeUniqueKeySetCardinalityAndFastPath(t *testing.T) {
 }
 
 func TestFastExactKeySetMatchesSerialFolding(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addIndexHintChoiceTableForTest(mock)
 	builder := NewQueryBuilder(pb.Query_SELECT, &mock.ctxt, false, true)
 	idxDef := &pb.IndexDef{Unique: true, Parts: []string{"a", "b"}}
@@ -554,9 +542,7 @@ func TestIndexKeySetLiteralBoundVariants(t *testing.T) {
 		{name: "varbinary", typ: types.T_varbinary, value: "abc"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			expr := &pb.Expr{Typ: pb.Type{Id: int32(tc.typ)}, Expr: &pb.Expr_Lit{Lit: &pb.Literal{
-				Value: &pb.Literal_Sval{Sval: tc.value},
-			}}}
+			expr := pb.NewLiteralExpr(pb.Type{Id: int32(tc.typ)}, &pb.Literal{Value: &pb.Literal_Sval{Sval: tc.value}})
 			got, ok := indexKeySetLiteralBound(expr)
 			require.True(t, ok)
 			require.Equal(t, 2*uint64(len(tc.value))+3, got)
@@ -643,7 +629,7 @@ func TestIndexKeySetCostAndMalformedInputBoundaries(t *testing.T) {
 }
 
 func TestIndexKeySetWorkBudgetAndDynamicValues(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	addCompositeUniqueInTableForTest(mock)
 	builder := NewQueryBuilder(pb.Query_SELECT, &mock.ctxt, false, true)
 	tag := builder.genNewBindTag()
@@ -722,7 +708,7 @@ func TestIndexKeySetResolutionRetrySharesBudget(t *testing.T) {
 		{name: "changed input revalidates before alternate", roomForSecond: true, changeInput: true, wantIndex: "uk_one"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			table := addFullValueCompetingUniqueIndexesForTest(mock, false)
 			resolver := &compositeUniqueKeySetResolver{
 				MockCompilerContext: &mock.ctxt,
@@ -790,7 +776,7 @@ func TestIndexKeySetResolutionRetrySharesBudget(t *testing.T) {
 }
 
 func TestIndexKeySetCancellationIsNotADecline(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	table := addFullValueCompetingUniqueIndexesForTest(mock, false)
 	resolver := &compositeUniqueKeySetResolver{
 		MockCompilerContext: &mock.ctxt,

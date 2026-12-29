@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	index2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 )
@@ -72,10 +73,9 @@ func TestValidationCarriersDoNotAffectScheduling(t *testing.T) {
 func TestReCalcInnerJoinCardinality(t *testing.T) {
 	ctx := NewMockCompilerContext(false, nil)
 	typ := planpb.Type{Id: int32(types.T_int64)}
-	equality, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	equality := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(typ, 1, 0), GetColExpr(typ, 2, 0),
 	})
-	require.NoError(t, err)
 	equality.Ndv = 2
 	for _, tc := range []struct {
 		name                                 string
@@ -288,11 +288,7 @@ func TestStatsForTableDefUsesVersionAwareCompilerContext(t *testing.T) {
 
 func TestCalcBlockSelectivityUsingShuffleRangeBareColumn(t *testing.T) {
 	t.Run("bare column uses the generic overlap estimate", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_Col{
-				Col: &planpb.ColRef{Name: "enabled"},
-			},
-		}
+		expr := planpb.NewColExpr(planpb.Type{}, 0, 0, "enabled")
 
 		require.Equal(t, 1.0, calcBlockSelectivityUsingShuffleRange(nil, "enabled", expr, 0.5))
 	})
@@ -352,15 +348,10 @@ func TestResidualInequalityUsesInputAsHashBuildCapacityBound(t *testing.T) {
 			filter := &planpb.Node{
 				NodeType: planpb.Node_FILTER,
 				Children: []int32{1},
-				FilterList: []*planpb.Expr{{
-					Expr: &planpb.Expr_F{F: &planpb.Function{
-						Func: &planpb.ObjectRef{ObjName: test.operator},
-						Args: []*planpb.Expr{
-							{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}}},
-							{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 0}}},
-						},
-					}},
-				}},
+				FilterList: []*planpb.Expr{planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: test.operator}, []*planpb.Expr{
+					{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 0}}},
+					{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 0}}},
+				})},
 			}
 			join := &planpb.Node{
 				NodeType: planpb.Node_JOIN,
@@ -426,9 +417,8 @@ func TestUniqueKeyRowBound(t *testing.T) {
 	}
 	ctx := &MockCompilerContext{ctx: context.Background()}
 	equal := func(rel, pos int32) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=",
+		expr := mustBindFunction(t, ctx.GetContext(), "=",
 			[]*planpb.Expr{GetColExpr(typ, 1, pos), GetColExpr(typ, rel, pos)})
-		require.NoError(t, err)
 		return expr
 	}
 	for _, test := range []struct {
@@ -476,9 +466,8 @@ func TestUniqueKeyRowBound(t *testing.T) {
 			}
 			require.Equal(t, test.want, builder.uniqueKeyRowBound(2))
 
-			notEqual, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "<>",
+			notEqual := mustBindFunction(t, ctx.GetContext(), "<>",
 				[]*planpb.Expr{GetColExpr(typ, 1, 2), GetColExpr(typ, 2, 2)})
-			require.NoError(t, err)
 			rows, _ := builder.residualFilterRows(&planpb.Node{NodeType: planpb.Node_FILTER,
 				Children: []int32{2}, FilterList: []*planpb.Expr{notEqual}})
 			require.InDelta(t, test.want*0.9, rows, 1e-6)
@@ -490,10 +479,7 @@ func TestContainsResidualInequalityIgnoresNestedScalarComparison(t *testing.T) {
 	inequality := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
 		Func: &planpb.ObjectRef{ObjName: "<>"},
 	}}}
-	comparison := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
-		Func: &planpb.ObjectRef{ObjName: ">"},
-		Args: []*planpb.Expr{inequality},
-	}}}
+	comparison := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: ">"}, []*planpb.Expr{inequality})
 
 	require.False(t, containsInequalityExpr(comparison))
 }
@@ -549,13 +535,7 @@ func TestSafeStatsRatiosAvoidNonFiniteSelectivity(t *testing.T) {
 		node := &planpb.Node{
 			NodeType: planpb.Node_VALUE_SCAN,
 			Stats:    &planpb.Stats{},
-			Limit: &planpb.Expr{
-				Expr: &planpb.Expr_Lit{
-					Lit: &planpb.Literal{
-						Value: &planpb.Literal_U64Val{U64Val: 10},
-					},
-				},
-			},
+			Limit:    planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 10}}),
 		}
 		builder.qry.Nodes = []*planpb.Node{node}
 
@@ -594,16 +574,9 @@ func TestSafeStatsRatiosAvoidNonFiniteSelectivity(t *testing.T) {
 
 	t.Run("prefix equality over zero table count", func(t *testing.T) {
 		builder := NewQueryBuilder(planpb.Query_SELECT, &MockCompilerContext{ctx: context.Background()}, false, false)
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "prefix_eq"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "prefix_eq"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}},
+		})
 		stats := &pb.StatsInfo{TableCnt: 0}
 
 		selectivity := estimateExprSelectivity(expr, builder, stats)
@@ -632,42 +605,17 @@ func TestSafeStatsRatiosAvoidNonFiniteSelectivity(t *testing.T) {
 func TestStatsSelectivityClampAvoidsNonFiniteJoin(t *testing.T) {
 	t.Run("not over year equality stays in range", func(t *testing.T) {
 		builder := newStatsTestBuilderWithNDV("d", 1)
-		col := &planpb.Expr{
-			Expr: &planpb.Expr_Col{
-				Col: &planpb.ColRef{RelPos: 0, ColPos: 0, Name: "d"},
-			},
-		}
-		yearExpr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "year"},
-					Args: []*planpb.Expr{col},
+		col := planpb.NewColExpr(planpb.Type{}, 0, 0, "d")
+		yearExpr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "year"}, []*planpb.Expr{col})
+		eqExpr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "="}, []*planpb.Expr{
+			yearExpr,
+			{
+				Expr: &planpb.Expr_P{
+					P: &planpb.ParamRef{Pos: 0},
 				},
 			},
-		}
-		eqExpr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "="},
-					Args: []*planpb.Expr{
-						yearExpr,
-						{
-							Expr: &planpb.Expr_P{
-								P: &planpb.ParamRef{Pos: 0},
-							},
-						},
-					},
-				},
-			},
-		}
-		notExpr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "not"},
-					Args: []*planpb.Expr{eqExpr},
-				},
-			},
-		}
+		})
+		notExpr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "not"}, []*planpb.Expr{eqExpr})
 
 		selectivity := estimateExprSelectivity(notExpr, builder, nil)
 
@@ -752,14 +700,13 @@ func TestStatsSelectivityClampAvoidsNonFiniteJoin(t *testing.T) {
 }
 
 func TestAntiJoinCardinalityUsesPrimaryKeyLowerBound(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	makeEquality := func(leftPos, rightPos int32) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+		expr := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 			GetColExpr(intType, 10, leftPos),
 			GetColExpr(intType, 20, rightPos),
 		})
-		require.NoError(t, err)
 		return expr
 	}
 	makeBuilder := func(onList []*planpb.Expr) (*QueryBuilder, *planpb.Node) {
@@ -858,10 +805,9 @@ func TestAntiJoinCardinalityUsesPrimaryKeyLowerBound(t *testing.T) {
 }
 
 func TestSemiJoinCoverageDoesNotReuseMatchingFilterRatio(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	key := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
-	eq, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(key, 10, 0), GetColExpr(key, 20, 0)})
-	require.NoError(t, err)
+	eq := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{GetColExpr(key, 10, 0), GetColExpr(key, 20, 0)})
 	for _, tc := range []struct {
 		name                 string
 		right, want          float64
@@ -957,30 +903,16 @@ func TestEstimateAndSelectivityNormalizesSameColumnRanges(t *testing.T) {
 	}
 
 	decimalRange := func(column int32, name string, value int64) *planpb.Expr {
-		columnExpr := &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_decimal64), Scale: 2},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				RelPos: 0, ColPos: column, Name: builder.tag2Table[0].Cols[column].Name,
-			}},
-		}
-		literalExpr := &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_decimal64), Scale: 2},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: value}},
-			}},
-		}
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, []*planpb.Expr{columnExpr, literalExpr})
-		require.NoError(t, err)
+		columnExpr := planpb.NewColExpr(planpb.Type{Id: int32(types.T_decimal64), Scale: 2}, 0, column, builder.tag2Table[0].Cols[column].Name)
+		literalExpr := planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_decimal64), Scale: 2},
+			&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: value}}},
+		)
+		bound := mustBindFunction(t, context.Background(), name, []*planpb.Expr{columnExpr, literalExpr})
 		return bound
 	}
 	and := func(left, right *planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "and"},
-				Args: []*planpb.Expr{left, right},
-			}},
-		}
+		return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: "and"}, []*planpb.Expr{left, right})
 	}
 
 	// The four predicates represent one interval, [36, 45]. Their estimate
@@ -1150,7 +1082,7 @@ func TestOneSidedRangeSelectivityClipsToDomain(t *testing.T) {
 }
 
 func TestBoundBetweenSelectivityClipsToDomain(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	part := ctx.tables["part"]
 	require.NotNil(t, part)
 	stats := NewStatsInfo()
@@ -1176,8 +1108,7 @@ func TestBoundBetweenSelectivityClipsToDomain(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, stmts, 1)
 			defer stmts[0].Free()
-			built, err := BuildPlan(compiler, stmts[0], false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, compiler, stmts[0])
 			var scan *planpb.Node
 			for _, node := range built.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef.Name == "part" {
@@ -1249,7 +1180,7 @@ func TestEstimateRangeSelectivityPreservesClippedBoundaryMembership(t *testing.T
 }
 
 func TestBoundFilterListNormalizesSameColumnRanges(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	part := mock.tables["part"]
 	require.NotNil(t, part)
 	statsCache := NewStatsCache()
@@ -1271,8 +1202,7 @@ func TestBoundFilterListNormalizesSameColumnRanges(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stmts, 1)
 	defer stmts[0].Free()
-	built, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmts[0])
 
 	var scan *planpb.Node
 	for _, node := range built.GetQuery().Nodes {
@@ -1290,7 +1220,7 @@ func TestBoundFilterListNormalizesSameColumnRanges(t *testing.T) {
 // single constant-false filter, so the scan carrying that filter must be
 // estimated near zero, never as a full-table count.
 func TestContradictoryPredicateScanEstimate(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	part := mock.tables["part"]
 	require.NotNil(t, part)
 	nation := mock.tables["nation"]
@@ -1348,8 +1278,7 @@ func TestContradictoryPredicateScanEstimate(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, stmts, 1)
 		defer stmts[0].Free()
-		built, err := BuildPlan(ctx, stmts[0], false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, ctx, stmts[0])
 		var scan *planpb.Node
 		for _, node := range built.GetQuery().Nodes {
 			if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -1502,17 +1431,13 @@ func TestSignedZeroPointDomainSQLValueEquality(t *testing.T) {
 	one := makePlan2Float64ConstExprWithType(1)
 	negThreeHalves := makePlan2Float64ConstExprWithType(-1.5)
 	floatCol := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  planpb.Type{Id: int32(types.T_float64)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "f"}},
-		}
+		return planpb.NewColExpr(planpb.Type{Id: int32(types.T_float64)}, 0, 1, "f")
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	normalize := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -1563,14 +1488,10 @@ func TestUnicodeCollationPointDomainSQLValueEquality(t *testing.T) {
 	charPlanType := makePlan2Type(&charType)
 
 	col := func(ptype planpb.Type) *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  ptype,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "s"}},
-		}
+		return planpb.NewColExpr(ptype, 0, 1, "s")
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	eq := func(ptype planpb.Type, lit string) *planpb.Expr {
@@ -1580,7 +1501,7 @@ func TestUnicodeCollationPointDomainSQLValueEquality(t *testing.T) {
 		return bind("between", col(ptype), makePlan2StringConstExprWithType(lo), makePlan2StringConstExprWithType(hi))
 	}
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -1666,15 +1587,11 @@ func TestTemporalPrecisionPointDomainSQLValueEquality(t *testing.T) {
 		return makePlan2Type(&tt)
 	}
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	col := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  dtColPlanType,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "d"}},
-		}
+		return planpb.NewColExpr(dtColPlanType, 0, 1, "d")
 	}
 	dtLiteral := func(scale int32, v types.Datetime) *planpb.Expr {
 		e := makePlan2DateTimeConstExprWithType(int64(v))
@@ -1693,7 +1610,7 @@ func TestTemporalPrecisionPointDomainSQLValueEquality(t *testing.T) {
 		return v
 	}
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -1801,38 +1718,27 @@ func TestDecimalWidthPointDomainSQLValueEquality(t *testing.T) {
 	bigColType := types.New(types.T_decimal128, 38, 2)
 	bigColPlanType := makePlan2Type(&bigColType)
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	col := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  colPlanType,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "d"}},
-		}
+		return planpb.NewColExpr(colPlanType, 0, 1, "d")
 	}
 	bigCol := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  bigColPlanType,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "e"}},
-		}
+		return planpb.NewColExpr(bigColPlanType, 0, 1, "e")
 	}
 	// 19.00 is coefficient 1900 at scale 2; 81.25 is coefficient 8125.
 	decLit := func(width, scale int32, coeff int64) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_decimal64), Width: width, Scale: scale, NotNullable: true},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: coeff}},
-			}},
-		}
+		return planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_decimal64), Width: width, Scale: scale, NotNullable: true},
+			&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: coeff}}},
+		)
 	}
 	dec128Lit := func(width int32, coeff int64) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_decimal128), Width: width, Scale: 2, NotNullable: true},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value: &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{A: coeff}},
-			}},
-		}
+		return planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_decimal128), Width: width, Scale: 2, NotNullable: true},
+			&planpb.Literal{Value: &planpb.Literal_Decimal128Val{Decimal128Val: &planpb.Decimal128{A: coeff}}},
+		)
 	}
 	eqAt := func(width int32, coeff int64) *planpb.Expr {
 		return bind("=", col(), decLit(width, 2, coeff))
@@ -1844,7 +1750,7 @@ func TestDecimalWidthPointDomainSQLValueEquality(t *testing.T) {
 		return bind("=", bigCol(), dec128Lit(width, coeff))
 	}
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -1910,25 +1816,19 @@ func TestDecimalProvenancePointDomainSQLValueEquality(t *testing.T) {
 	colType := types.New(types.T_decimal64, 16, 2)
 	colPlanType := makePlan2Type(&colType)
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	col := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  colPlanType,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "d"}},
-		}
+		return planpb.NewColExpr(colPlanType, 0, 1, "d")
 	}
 	// The nonce literal mirrors the binder's plain decimal64 shape (width 18);
 	// 19.00 is coefficient 1900 at scale 2 and 81.25 is coefficient 8125.
 	plainLit := func(width int32, coeff int64) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_decimal64), Width: width, Scale: 2, NotNullable: true},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: coeff}},
-			}},
-		}
+		return planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_decimal64), Width: width, Scale: 2, NotNullable: true},
+			&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: coeff}}},
+		)
 	}
 	markedLit := func(width int32, coeff int64) *planpb.Expr {
 		e := plainLit(width, coeff)
@@ -1947,7 +1847,7 @@ func TestDecimalProvenancePointDomainSQLValueEquality(t *testing.T) {
 	require.True(t, markedLit(18, 1900).GetLit().GetDecimalLiteralRequiresV82())
 	require.False(t, plainLit(18, 1900).GetLit().GetDecimalLiteralRequiresV82())
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -2013,26 +1913,20 @@ func TestIntegerCastPointDomainSQLValueEquality(t *testing.T) {
 	colType := types.New(types.T_int64, 0, 0)
 	colPlanType := makePlan2Type(&colType)
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	col := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  colPlanType,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "v"}},
-		}
+		return planpb.NewColExpr(colPlanType, 0, 1, "v")
 	}
 	// The plain token mirrors the binder's makePlan2Int64ConstExprWithType
 	// shape (Width/Scale 0/0); the cast spelling mirrors the folded
 	// CAST('19' AS SIGNED) literal (Width 64/Scale -1). Both carry I64Val.
 	intLit := func(width, scale int32, v int64) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_int64), Width: width, Scale: scale, NotNullable: true},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value: &planpb.Literal_I64Val{I64Val: v},
-			}},
-		}
+		return planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_int64), Width: width, Scale: scale, NotNullable: true},
+			&planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: v}},
+		)
 	}
 	eqAt := func(width, scale int32, v int64) *planpb.Expr {
 		return bind("=", col(), intLit(width, scale, v))
@@ -2041,7 +1935,7 @@ func TestIntegerCastPointDomainSQLValueEquality(t *testing.T) {
 		return bind("between", col(), intLit(64, -1, lo), intLit(64, -1, hi))
 	}
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -2105,49 +1999,29 @@ func TestIntegerCastPointDomainSQLValueEquality(t *testing.T) {
 // guarding any path that delivers those shapes to domain normalization.
 func TestDoubleCastPointDomainSQLValueEquality(t *testing.T) {
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	eqNode := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: name},
-				Args: args,
-			}},
-		}
+		return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: name}, args)
 	}
 	dblCol := func() *planpb.Expr {
 		f64 := types.New(types.T_float64, 0, 0)
-		return &planpb.Expr{
-			Typ:  makePlan2Type(&f64),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "f"}},
-		}
+		return planpb.NewColExpr(makePlan2Type(&f64), 0, 1, "f")
 	}
 	f32Col := func() *planpb.Expr {
 		f32 := types.New(types.T_float32, 0, 0)
-		return &planpb.Expr{
-			Typ:  makePlan2Type(&f32),
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 2, Name: "g"}},
-		}
+		return planpb.NewColExpr(makePlan2Type(&f32), 0, 2, "g")
 	}
 	dblLit := func(width, scale int32, v float64) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_float64), Width: width, Scale: scale, NotNullable: true},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value: &planpb.Literal_Dval{Dval: v},
-			}},
-		}
+		return planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_float64), Width: width, Scale: scale, NotNullable: true},
+			&planpb.Literal{Value: &planpb.Literal_Dval{Dval: v}},
+		)
 	}
 	f32Lit := func(width, scale int32, v float64) *planpb.Expr {
 		f32 := types.New(types.T_float32, width, scale)
-		return &planpb.Expr{
-			Typ: makePlan2Type(&f32),
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value: &planpb.Literal_Fval{Fval: float32(v)},
-			}},
-		}
+		return planpb.NewLiteralExpr(makePlan2Type(&f32), &planpb.Literal{Value: &planpb.Literal_Fval{Fval: float32(v)}})
 	}
 	dblEq := func(width, scale int32, v float64) *planpb.Expr {
 		return eqNode("=", dblCol(), dblLit(width, scale, v))
@@ -2165,7 +2039,7 @@ func TestDoubleCastPointDomainSQLValueEquality(t *testing.T) {
 	// makePlan2Float32ConstExprWithType) and widened to its exact float64
 	// value at runtime comparisons.
 	f32Payload := func(v float64) float64 { return float64(float32(v)) }
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -2271,37 +2145,29 @@ func TestFoldedSourcePointDomainSQLValueEquality(t *testing.T) {
 	colType := types.New(types.T_int64, 0, 0)
 	colPlanType := makePlan2Type(&colType)
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		bound, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		bound := mustBindFunction(t, context.Background(), name, args)
 		return bound
 	}
 	col := func() *planpb.Expr {
-		return &planpb.Expr{
-			Typ:  colPlanType,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 0, ColPos: 1, Name: "v"}},
-		}
+		return planpb.NewColExpr(colPlanType, 0, 1, "v")
 	}
 	intLit := func(v int64) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_int64), Width: 0, Scale: 0, NotNullable: true},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value: &planpb.Literal_I64Val{I64Val: v},
-			}},
-		}
+		return planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_int64), Width: 0, Scale: 0, NotNullable: true},
+			&planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: v}},
+		)
 	}
 	// The decimal dividend mirrors the folded CAST('19.00' AS DECIMAL(8,2))
 	// literal: coefficient 1900 at scale 2.
 	decLit := func(coeff int64) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_decimal64), Width: 8, Scale: 2, NotNullable: true},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: coeff}},
-			}},
-		}
+		return planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_decimal64), Width: 8, Scale: 2, NotNullable: true},
+			&planpb.Literal{Value: &planpb.Literal_Decimal64Val{Decimal64Val: &planpb.Decimal64{A: coeff}}},
+		)
 	}
 	// A real bind-time DIV fold: the result materializes an int64 literal and
 	// retains the folded source expression in Literal.Src.
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	divFold := func(coeff int64) *planpb.Expr {
 		bound := bind("div", decLit(coeff), intLit(1))
 		folded, err := ConstantFold(batch.EmptyForConstFoldBatch, bound, proc, false, true)
@@ -2324,7 +2190,7 @@ func TestFoldedSourcePointDomainSQLValueEquality(t *testing.T) {
 	require.NotNil(t, div19.GetLit().Src, "integer-division fold must retain its source")
 	require.True(t, staticIntegerComparisonPeer(div19.GetLit().Src))
 
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, false)
 	keepSatisfiable := func(filters ...*planpb.Expr) []*planpb.Expr {
 		out := builder.normalizeColumnDomain(filters)
 		for _, f := range out {
@@ -2393,13 +2259,7 @@ func TestFoldedBooleanLiteralSelectivityBounds(t *testing.T) {
 	stats := wrapper.GetStats()
 
 	boolFn := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: name},
-				Args: args,
-			}},
-		}
+		return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{ObjName: name}, args)
 	}
 
 	falseExpr := MakeFalseExpr()
@@ -2410,10 +2270,7 @@ func TestFoldedBooleanLiteralSelectivityBounds(t *testing.T) {
 
 	require.Equal(t, 1.0, estimateExprSelectivity(makePlan2BoolConstExprWithType(true), builder, stats))
 
-	nullBool := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Isnull: true}},
-	}
+	nullBool := planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.Literal{Isnull: true})
 	require.Equal(t, 0.00000001, estimateExprSelectivity(nullBool, builder, stats))
 
 	require.Equal(t, 0.00000001,
@@ -2433,7 +2290,7 @@ func TestFoldedBooleanLiteralSelectivityBounds(t *testing.T) {
 // disjoint OR (and its equivalent IN list) must never estimate below either
 // per-value operand.
 func TestConsolidatedOrAndInListSelectivityControls(t *testing.T) {
-	mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+	mock := newTestCompiler(t, false)
 	part := mock.tables["part"]
 	require.NotNil(t, part)
 
@@ -2455,8 +2312,7 @@ func TestConsolidatedOrAndInListSelectivityControls(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, stmts, 1)
 		defer stmts[0].Free()
-		built, err := BuildPlan(ctx, stmts[0], false, nil)
-		require.NoError(t, err)
+		built := mustBuildPlan(t, ctx, stmts[0])
 		var scan *planpb.Node
 		for _, node := range built.GetQuery().Nodes {
 			if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -2619,13 +2475,7 @@ func makeQueryWithScan(tableType string, rowsize float64, blockNum int32) *planp
 }
 
 func makeLimitExprForStatsTest() *planpb.Expr {
-	return &planpb.Expr{
-		Expr: &planpb.Expr_Lit{
-			Lit: &planpb.Literal{
-				Value: &planpb.Literal_U64Val{U64Val: 10},
-			},
-		},
-	}
+	return planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 10}})
 }
 
 func TestGetExecType_VectorIndex_WideRows_OneCN(t *testing.T) {
@@ -2665,9 +2515,7 @@ func TestSparseScanFanoutUsesParallelReaders(t *testing.T) {
 		return &planpb.Expr{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}}
 	}
 	fn := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: name}, Args: args,
-		}}}
+		return planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: name}, args)
 	}
 	lit := func() *planpb.Expr {
 		return &planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{}}}
@@ -2780,7 +2628,7 @@ func TestGetExecType_IndexSearchScanRespectsOneCNAndDDL(t *testing.T) {
 }
 
 func TestDetermineBuildSidePreservesDeclaredRuntimeFilterDependency(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(false, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, false), false, true)
 	builder.qry.Nodes = []*planpb.Node{
 		{NodeId: 0, NodeType: planpb.Node_INDEX_SEARCH_SCAN, Stats: &planpb.Stats{Outcnt: 2}},
 		{NodeId: 1, NodeType: planpb.Node_TABLE_SCAN, Stats: &planpb.Stats{Outcnt: 100}},
@@ -2799,13 +2647,12 @@ func TestDetermineBuildSidePreservesDeclaredRuntimeFilterDependency(t *testing.T
 }
 
 func TestGuardedDiagnosticKeepsLoopJoinSupportedOrientation(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	intType := planpb.Type{Id: int32(types.T_int64)}
 	timeType := planpb.Type{Id: int32(types.T_time)}
 	leftTag, rightTag := int32(10), int32(20)
 	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, ctx.GetContext(), name, args)
 		return expr
 	}
 	key := bind("=", GetColExpr(intType, leftTag, 0), GetColExpr(intType, rightTag, 0))
@@ -2896,7 +2743,7 @@ func TestDetermineBuildSideCostsUnfilteredIndexByRetainedBytes(t *testing.T) {
 		}
 		statsCache.Set(2, indexStats)
 		ctx := &statsCacheCompilerContext{
-			MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			MockCompilerContext: newTestCompiler(t, false),
 			statsCache:          statsCache,
 		}
 		builder := NewQueryBuilder(planpb.Query_UPDATE, ctx, false, true)
@@ -2907,12 +2754,7 @@ func TestDetermineBuildSideCostsUnfilteredIndexByRetainedBytes(t *testing.T) {
 		}
 		dataProject := make([]*planpb.Expr, len(dataCols))
 		for i, col := range dataCols {
-			dataProject[i] = &planpb.Expr{
-				Typ: col.Typ,
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-					RelPos: 10, ColPos: int32(i),
-				}},
-			}
+			dataProject[i] = GetColExpr(col.Typ, 10, int32(i))
 		}
 		indexNode := &planpb.Node{
 			NodeId:   indexNodeID,
@@ -3006,12 +2848,7 @@ func TestDetermineBuildSideCostsUnfilteredIndexByRetainedBytes(t *testing.T) {
 			Stats:       &planpb.Stats{Outcnt: 100_000, Rowsize: 100},
 		}
 		for i, expr := range builder.qry.Nodes[dataNodeID].ProjectList {
-			outerProject.ProjectList = append(outerProject.ProjectList, &planpb.Expr{
-				Typ: expr.Typ,
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-					RelPos: 11, ColPos: int32(i),
-				}},
-			})
+			outerProject.ProjectList = append(outerProject.ProjectList, GetColExpr(expr.Typ, 11, int32(i)))
 		}
 		builder.qry.Nodes = append(builder.qry.Nodes, outerProject)
 		builder.tag2NodeID[11] = dataNodeID
@@ -3073,12 +2910,7 @@ func TestDetermineBuildSideCostsUnfilteredIndexByRetainedBytes(t *testing.T) {
 		scan.TableDef.Cols = append(scan.TableDef.Cols, rowIDCol)
 		project.ProjectList = make([]*planpb.Expr, len(scan.TableDef.Cols))
 		for i, col := range scan.TableDef.Cols {
-			project.ProjectList[i] = &planpb.Expr{
-				Typ: col.Typ,
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-					RelPos: 10, ColPos: int32(i),
-				}},
-			}
+			project.ProjectList[i] = GetColExpr(col.Typ, 10, int32(i))
 		}
 		builder.determineBuildAndProbeSide(joinNodeID, false)
 		require.Equal(t, []int32{dataNodeID, indexNodeID}, builder.qry.Nodes[joinNodeID].Children)
@@ -3660,13 +3492,12 @@ func TestHasRecursiveScanHandlesGeneralPlanGraphs(t *testing.T) {
 }
 
 func TestDetermineBuildSidePreservesCTEHashBuildDrainProof(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64)}
-	joinCond, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	joinCond := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(intType, 10, 0),
 		GetColExpr(intType, 20, 0),
 	})
-	require.NoError(t, err)
 
 	makeBuilder := func(scanOption string) *QueryBuilder {
 		builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
@@ -3716,13 +3547,12 @@ func TestDetermineBuildSidePreservesCTEHashBuildDrainProof(t *testing.T) {
 }
 
 func TestDetermineInnerBuildSidePreservesCTEHashBuildDrainProof(t *testing.T) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, false)
 	intType := planpb.Type{Id: int32(types.T_int64)}
-	joinCond, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "=", []*planpb.Expr{
+	joinCond := mustBindFunction(t, ctx.GetContext(), "=", []*planpb.Expr{
 		GetColExpr(intType, 10, 0),
 		GetColExpr(intType, 20, 0),
 	})
-	require.NoError(t, err)
 
 	makeBuilder := func(leftOption, rightOption string) *QueryBuilder {
 		builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
@@ -4116,12 +3946,7 @@ func TestCalcNodeDOP_ParallelMergeableDistinctAggregation(t *testing.T) {
 											ObjName: "count",
 										},
 										Args: []*planpb.Expr{
-											{
-												Typ: planpb.Type{Id: int32(types.T_int64)},
-												Expr: &planpb.Expr_Col{
-													Col: &planpb.ColRef{ColPos: 0},
-												},
-											},
+											GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0),
 										},
 									},
 								},
@@ -4179,12 +4004,7 @@ func TestCalcNodeDOP_NonDistinctAggregation(t *testing.T) {
 											ObjName: "count",
 										},
 										Args: []*planpb.Expr{
-											{
-												Typ: planpb.Type{Id: int32(types.T_int64)},
-												Expr: &planpb.Expr_Col{
-													Col: &planpb.ColRef{ColPos: 0},
-												},
-											},
+											GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0),
 										},
 									},
 								},
@@ -4234,24 +4054,9 @@ func TestCalcNodeDOP_NonMergeableDistinctAggregationWithNilStats(t *testing.T) {
 						Children: []int32{0},
 						Stats:    nil,
 						AggList: []*planpb.Expr{
-							{
-								Expr: &planpb.Expr_F{
-									F: &planpb.Function{
-										Func: &planpb.ObjectRef{
-											Obj:     avgWithDistinct,
-											ObjName: "avg",
-										},
-										Args: []*planpb.Expr{
-											{
-												Typ: planpb.Type{Id: int32(types.T_int64)},
-												Expr: &planpb.Expr_Col{
-													Col: &planpb.ColRef{ColPos: 0},
-												},
-											},
-										},
-									},
-								},
-							},
+							planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{Obj: avgWithDistinct, ObjName: "avg"}, []*planpb.Expr{
+								GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 0, 0),
+							}),
 						},
 					},
 				},
@@ -4304,226 +4109,128 @@ func TestGetExprNdv(t *testing.T) {
 	}
 
 	t.Run("year function", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "year"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "year"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+		})
 		ndv := getExprNdv(expr, builder)
 		// year divides by 365, so result can be negative if col ndv is -1
 		require.NotEqual(t, 0.0, ndv)
 	})
 
 	t.Run("substring function", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "substring"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "substring"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+		})
 		ndv := getExprNdv(expr, builder)
 		require.LessOrEqual(t, ndv, 25.0)
 	})
 
 	t.Run("mod with i64 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 10}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 10}}}},
+		})
 		ndv := getExprNdv(expr, builder)
 		// Unknown NDV should remain unknown
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with i32 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "mod"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: 5}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "mod"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: 5}}}},
+		})
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with i16 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I16Val{I16Val: 3}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I16Val{I16Val: 3}}}},
+		})
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with i8 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I8Val{I8Val: 2}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I8Val{I8Val: 2}}}},
+		})
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with u64 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 100}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U64Val{U64Val: 100}}}},
+		})
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with u32 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U32Val{U32Val: 50}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U32Val{U32Val: 50}}}},
+		})
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with u16 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U16Val{U16Val: 20}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U16Val{U16Val: 20}}}},
+		})
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with u8 literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U8Val{U8Val: 7}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_U8Val{U8Val: 7}}}},
+		})
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with negative literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: -5}}}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: -5}}}},
+		})
 		ndv := getExprNdv(expr, builder)
 		// Negative modValue falls back to column NDV
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with non-literal", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+		})
 		ndv := getExprNdv(expr, builder)
 		// Non-literal falls back to column NDV
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("mod with single arg", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "%"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "%"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+		})
 		ndv := getExprNdv(expr, builder)
 		// Single arg falls back to column NDV
 		require.Equal(t, -1.0, ndv)
 	})
 
 	t.Run("default function", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_F{
-				F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "abs"},
-					Args: []*planpb.Expr{
-						{Expr: &planpb.Expr_Col{Col: colRef}},
-					},
-				},
-			},
-		}
+		expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "abs"}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: colRef}},
+		})
 		ndv := getExprNdv(expr, builder)
 		// Default function returns column NDV
 		require.Equal(t, -1.0, ndv)
@@ -4558,11 +4265,7 @@ func TestGetExprNdv(t *testing.T) {
 	})
 
 	t.Run("unsupported expr type", func(t *testing.T) {
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_Lit{
-				Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 42}},
-			},
-		}
+		expr := planpb.NewLiteralExpr(planpb.Type{}, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 42}})
 		ndv := getExprNdv(expr, builder)
 		require.Equal(t, -1.0, ndv)
 	})
@@ -4623,7 +4326,7 @@ func TestStatsInfoCacheCompletion(t *testing.T) {
 }
 
 func TestCachedPlanStatsChanged(t *testing.T) {
-	ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+	ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: newTestCompiler(t, false)}
 	scan := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN,
 		ObjRef: &planpb.ObjectRef{Obj: 42}, TableDef: &planpb.TableDef{Name: "events", Version: 7},
 		Stats: &planpb.Stats{TableCnt: 5, Outcnt: 1},
@@ -4677,12 +4380,11 @@ func TestCachedPlanStatsChanged(t *testing.T) {
 }
 
 func TestCachedLimitZeroFinalPlan(t *testing.T) {
-	ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t))}
+	ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: newTestCompiler(t, false)}
 	statements, err := mysql.Parse(ctx.GetContext(), "select n_nationkey from nation limit 0", 1)
 	require.NoError(t, err)
 	defer statements[0].Free()
-	p, err := BuildPlan(ctx, statements[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, statements[0])
 	qry := p.GetQuery()
 	require.NotNil(t, qry)
 	root := qry.Nodes[qry.Steps[0]]
@@ -4775,7 +4477,7 @@ func TestCachedPlanStatsAdmissionQueryShapes(t *testing.T) {
 		{"select n_name from nation join region on n_regionkey=r_regionkey where n_nationkey=1", false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
-			ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			// The legacy TPCH mock uses cluster-key metadata with empty key
 			// names. Supply a real composite primary-key catalog for this test.
 			table := ctx.tables["partsupp"]
@@ -4787,8 +4489,7 @@ func TestCachedPlanStatsAdmissionQueryShapes(t *testing.T) {
 			stmts, err := mysql.Parse(ctx.GetContext(), tc.sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			p, err := BuildPlan(ctx, stmts[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, ctx, stmts[0])
 			require.Equal(t, tc.strict, cachedPlanRequiresExactStats(p.GetQuery()), "%s", p.String())
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_TABLE_SCAN {
@@ -4811,7 +4512,7 @@ func TestCachedPlanStatsAdmissionQueryShapes(t *testing.T) {
 }
 
 func BenchmarkCachedPointPlanAdmission(b *testing.B) {
-	ctx := NewMockCompilerContext(false, newPlanTestProcess(b))
+	ctx := newTestCompiler(b, false)
 	stmts, err := mysql.Parse(ctx.GetContext(), "select n_name from nation where n_nationkey=1", 1)
 	require.NoError(b, err)
 	defer stmts[0].Free()
@@ -4840,7 +4541,7 @@ func TestCachedPlanStrictStatsReachability(t *testing.T) {
 			q := &planpb.Query{Nodes: []*planpb.Node{scan,
 				{NodeType: planpb.Node_JOIN, JoinType: tc.joinType, IsRightJoin: tc.right, Children: []int32{0, 0}}}, Steps: []int32{0}}
 			p := &planpb.Plan{Plan: &planpb.Plan_Query{Query: q}}
-			ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), stats: &pb.StatsInfo{TableCnt: 129}}
+			ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: newTestCompiler(t, false), stats: &pb.StatsInfo{TableCnt: 129}}
 			changed, err := CachedPlanStatsChanged(p, ctx)
 			require.NoError(t, err)
 			require.False(t, changed, "abandoned construction joins are not executable")

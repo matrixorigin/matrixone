@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	hnswrt "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
 
@@ -27,10 +28,12 @@ import (
 // algo_options.
 type ScanOptions struct {
 	ThreadsSearch int64 `json:"threads_search,omitempty"`
-	// Iterative is set for mode=iterative: a membership search widens in rounds.
+	// Iterative widens a membership search in rounds for iterative and filtered auto.
 	Iterative bool `json:"iterative,omitempty"`
+	// Only auto retries a short final round within the index.
+	ExactFallbackOnShortPage bool `json:"exact_fallback_on_short_page,omitempty"`
 	// PrefilterExactThreshold is the largest membership a prefiltered search scans
-	// instead of traversing the graph; 0 always traverses the graph.
+	// instead of traversing the graph; 0 starts with the graph.
 	PrefilterExactThreshold int64 `json:"prefilter_exact_threshold,omitempty"`
 }
 
@@ -62,13 +65,11 @@ func SearchIndexConfig(algoParams string) (vectorindex.IndexConfig, error) {
 			return idxcfg, err
 		}
 	}
-	if len(param.M) > 0 {
-		val, err := strconv.Atoi(param.M)
-		if err != nil {
-			return idxcfg, err
-		}
-		idxcfg.Usearch.Connectivity = uint(val)
+	connectivity, err := hnswrt.ParseConnectivity(param.M)
+	if err != nil {
+		return idxcfg, err
 	}
+	idxcfg.Usearch.Connectivity = connectivity
 	metrictype, ok := metric.OpTypeToUsearchMetric[param.OpType]
 	if !ok {
 		return idxcfg, moerr.NewInternalErrorNoCtx("Invalid op_type")

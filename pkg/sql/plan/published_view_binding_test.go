@@ -128,8 +128,7 @@ func TestQueryPublicationProbeSkipsAdmittedViewSources(t *testing.T) {
 	require.NoError(t, err)
 	defer query[0].Free()
 
-	built, err := BuildPlan(compiler, query[0], false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, compiler, query[0])
 	require.Equal(t, []string{"sub"}, compiler.probes)
 	require.Equal(t, []string{"middle_v", "nation"}, compiler.reads)
 	require.Empty(t, built.GetQuery().GetQueryPublicationReferences())
@@ -182,8 +181,7 @@ func TestPrepareViewDDLCollectsBoundPublicationDependencies(t *testing.T) {
 			statements, err := mysql.Parse(t.Context(), "prepare p from '"+f.compiler.rootSQL+"'", 1)
 			require.NoError(t, err)
 			defer statements[0].Free()
-			p, err := BuildPlan(compiler, statements[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, compiler, statements[0])
 			refs := make(map[string]*ObjectRef)
 			for _, ref := range p.GetDcl().GetPrepare().GetSchemas() {
 				require.NotContains(t, refs, ref.ObjName)
@@ -253,8 +251,7 @@ func TestPublishedViewBindingRewritesSubscriberSystemSource(t *testing.T) {
 	stmt.RewriteOption = &tree.RewriteOption{Rewrites: map[string][]*tree.Rewrite{
 		rewriteTableKey(systemRef.SchemaName, systemRef.ObjName, 1): {{Stmt: layer[0].(*tree.Select)}},
 	}}
-	p, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, compiler, stmt)
 	require.True(t, p.GetQuery().GetHasTableRewrite())
 	require.Equal(t, []string{"information_schema.schemata", "tpch.nation"}, compiler.reads)
 	require.Equal(t, 1, ordinaryReads)

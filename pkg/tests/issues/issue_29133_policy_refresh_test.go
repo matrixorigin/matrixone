@@ -25,6 +25,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,16 +40,13 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 			var tenantPools []*sql.DB
 			open := func(index int, user string) (*sql.DB, *sql.Conn) {
 				t.Helper()
-				cn, err := c.GetCNService(index)
-				require.NoError(t, err)
-				db, err := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
-				require.NoError(t, err)
+				cn := testutils.RequireCN(t, c, index)
+				db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, cn.GetServiceConfig().CN.Frontend.Port))
 				t.Cleanup(func() { require.NoError(t, db.Close()) })
 				if user != "dump" {
 					tenantPools = append(tenantPools, db)
 				}
-				conn, err := db.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, db)
 				t.Cleanup(func() {
 					if err := conn.Close(); !errors.Is(err, sql.ErrConnDone) {
 						assert.NoError(t, err)
@@ -57,7 +55,7 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 				return db, conn
 			}
 			adminPool, admin := open(0, "dump")
-			mustExec(t, ctx, admin, "create account rule_refresh admin_name 'admin' identified by '111'")
+			testutils.RequireExec(t, ctx, admin, "create account rule_refresh admin_name 'admin' identified by '111'")
 			// Register before tenant resources so their LIFO cleanup completes before
 			// DROP ACCOUNT kills sessions. Use the pool so an earlier SQL
 			// cancellation cannot leave cleanup pinned to a discarded session.
@@ -89,7 +87,7 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 				"grant reader to learner", "grant connect on account * to reader",
 				"grant select on table app.t to reader",
 			} {
-				mustExec(t, ctx, owner, statement)
+				testutils.RequireExec(t, ctx, owner, statement)
 			}
 			waitForAuthCatalogReplay(t, ctx, c)
 			_, reader := open(1, "rule_refresh#learner#reader")
@@ -142,9 +140,9 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 			}
 			// Authorization reads must remain fresh even while user data reads retain
 			// an older repeatable-read transaction snapshot.
-			mustExec(t, ctx, reader, "set session transaction isolation level repeatable read")
-			mustExec(t, ctx, reader, "set enable_remap_hint=0")
-			mustExec(t, ctx, reader, "begin")
+			testutils.RequireExec(t, ctx, reader, "set session transaction isolation level repeatable read")
+			testutils.RequireExec(t, ctx, reader, "set enable_remap_hint=0")
+			testutils.RequireExec(t, ctx, reader, "begin")
 			transactionOpen := true
 			t.Cleanup(func() {
 				if transactionOpen {
@@ -157,10 +155,10 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 			check(reader, []int{1, 2})
 			binary := prepare()
 			checkStmt(binary, []int{1, 2})
-			mustExec(t, ctx, sqlReader, "prepare saved from '"+query+"'")
+			testutils.RequireExec(t, ctx, sqlReader, "prepare saved from '"+query+"'")
 			checkSQL([]int{1, 2})
 			// Unrelated DDL changes the broad catalog proof without changing policy.
-			mustExec(t, ctx, owner, "create table app.unrelated(id int)")
+			testutils.RequireExec(t, ctx, owner, "create table app.unrelated(id int)")
 			waitForAuthCatalogReplay(t, ctx, c)
 			checkStmt(binary, []int{1, 2})
 			checkSQL([]int{1, 2})
@@ -174,7 +172,7 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 				{"drop", "alter role reader drop rule on table app.t", []int{1, 2}},
 			} {
 				t.Logf("remote policy transition: %s", transition.name)
-				mustExec(t, ctx, owner, transition.ddl)
+				testutils.RequireExec(t, ctx, owner, transition.ddl)
 				waitForAuthCatalogReplay(t, ctx, c)
 				// The first binary request after remote commit must refresh too, without
 				// relying on a preceding text command on that connection.
@@ -187,8 +185,8 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 				require.NoError(t, binary.Close())
 				binary = prepare()
 				checkStmt(binary, transition.expected)
-				mustExec(t, ctx, sqlReader, "deallocate prepare saved")
-				mustExec(t, ctx, sqlReader, "prepare saved from '"+query+"'")
+				testutils.RequireExec(t, ctx, sqlReader, "deallocate prepare saved")
+				testutils.RequireExec(t, ctx, sqlReader, "prepare saved from '"+query+"'")
 				checkSQL(transition.expected)
 			}
 			var isolation string
@@ -223,7 +221,7 @@ func TestIssue29133RoleRulesTrackRemoteChanges(t *testing.T) {
 				needReprepare(func() (*sql.Rows, error) { return binary.QueryContext(ctx) })
 				needReprepare(func() (*sql.Rows, error) { return sqlReader.QueryContext(ctx, "execute saved") })
 			})
-			mustExec(t, ctx, reader, "rollback")
+			testutils.RequireExec(t, ctx, reader, "rollback")
 			transactionOpen = false
 		})
 	})

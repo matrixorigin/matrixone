@@ -29,23 +29,20 @@ func TestFilterAndAssertRemapRefreshesPredicateNullability(t *testing.T) {
 	for _, nodeType := range []planpb.Node_NodeType{planpb.Node_FILTER, planpb.Node_ASSERT} {
 		for _, nullable := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/nullable_%t", nodeType, nullable), func(t *testing.T) {
-				builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+				builder := NewQueryBuilder(planpb.Query_SELECT, newTestCompiler(t, true), false, false)
 				tag := builder.GenNewBindTag()
 				childType := planpb.Type{Id: int32(types.T_int64), NotNullable: !nullable}
 				staleType := childType
 				staleType.NotNullable = true
-				abs, err := BindFuncExprImplByPlanExpr(context.Background(), "abs", []*planpb.Expr{
+				abs := mustBindFunction(t, context.Background(), "abs", []*planpb.Expr{
 					GetColExpr(staleType, tag, 0),
 				})
-				require.NoError(t, err)
-				greater, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{
+				greater := mustBindFunction(t, context.Background(), ">", []*planpb.Expr{
 					abs, makePlan2Int64ConstExprWithType(1),
 				})
-				require.NoError(t, err)
-				isNull, err := BindFuncExprImplByPlanExpr(context.Background(), "isnull", []*planpb.Expr{
+				isNull := mustBindFunction(t, context.Background(), "isnull", []*planpb.Expr{
 					GetColExpr(staleType, tag, 0),
 				})
-				require.NoError(t, err)
 
 				builder.qry.Nodes = []*planpb.Node{
 					{
@@ -58,7 +55,7 @@ func TestFilterAndAssertRemapRefreshesPredicateNullability(t *testing.T) {
 						FilterList: []*planpb.Expr{greater, isNull},
 					},
 				}
-				_, err = builder.remapAllColRefs(1, 0,
+				_, err := builder.remapAllColRefs(1, 0,
 					make(map[[2]int32]int), make(map[[2]int32]bool), make(map[[2]int32]int))
 				require.NoError(t, err)
 

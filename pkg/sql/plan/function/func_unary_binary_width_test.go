@@ -43,8 +43,7 @@ func TestBinaryRegistrationUsesRestorableSourceBoundedTypes(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			fn, err := GetFunctionByName(context.Background(), "binary", []types.Type{test.source})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, context.Background(), "binary", []types.Type{test.source})
 			require.Equal(t, EncodeOverloadID(BINARY, 1), fn.GetEncodedOverloadID())
 			if test.source.Oid.IsMySQLString() {
 				_, needCast := fn.ShouldDoImplicitTypeCast()
@@ -94,12 +93,10 @@ func TestBinaryPreservesUnsizedBytes(t *testing.T) {
 				input = NewFunctionTestConstInput(types.T_varchar.ToType(), []string{string(test.value)}, []bool{test.null})
 			}
 			t.Run(name, func(t *testing.T) {
-				tc := NewFunctionTestCase(proc,
-					[]FunctionTestInput{input},
+				checkFunction(t, proc, Binary,
 					NewFunctionTestResult(types.T_blob.ToType(), false, []string{string(test.value)}, []bool{test.null}),
-					Binary)
-				ok, info := tc.RunAndFree()
-				require.True(t, ok, info)
+					input,
+				)
 			})
 		}
 	}
@@ -131,11 +128,9 @@ func TestBinaryLegacyOverloadRetainsReleaseBehavior(t *testing.T) {
 		}
 		proc := testutil.NewProcess(t)
 		defer proc.Free()
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), values, nulls)},
+		checkFunction(t, proc, ov.testEval(t),
 			NewFunctionTestResult(types.T_binary.ToType(), false, want, nulls),
-			executeLogicOfOverload(ov.newOp()))
-		ok, info := tc.RunAndFree()
-		require.True(t, ok, info)
+			NewFunctionTestInput(types.T_varchar.ToType(), values, nulls),
+		)
 	})
 }

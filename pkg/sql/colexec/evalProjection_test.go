@@ -42,36 +42,11 @@ func makeTestCases(t *testing.T) []projectionTestCase {
 			proc: testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero()),
 			Projection: Projection{
 				ProjectList: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-						Typ: plan.Type{
-							Id: int32(types.T_int32),
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-						Typ: plan.Type{
-							Id: int32(types.T_uuid),
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 2}},
-						Typ: plan.Type{
-							Id: int32(types.T_varchar),
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 3}},
-						Typ: plan.Type{
-							Id: int32(types.T_json),
-						},
-					},
-					{
-						Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 4}},
-						Typ: plan.Type{
-							Id: int32(types.T_datetime),
-						},
-					},
+					plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, ""),
+					plan.NewColExpr(plan.Type{Id: int32(types.T_uuid)}, 0, 1, ""),
+					plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 0, 2, ""),
+					plan.NewColExpr(plan.Type{Id: int32(types.T_json)}, 0, 3, ""),
+					plan.NewColExpr(plan.Type{Id: int32(types.T_datetime)}, 0, 4, ""),
 				},
 			},
 		},

@@ -30,12 +30,9 @@ import (
 // evaluated, so the cluster-wide side effect never fires unauthenticated.
 func TestMakeWindowFrameConstValueRejectsMoCtrl(t *testing.T) {
 	ctrlExpr := func(name string) *planpb.Expr {
-		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: name},
-			Args: []*planpb.Expr{
-				{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "cn"}}}},
-			},
-		}}}
+		return planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: name}, []*planpb.Expr{
+			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "cn"}}}},
+		})
 	}
 
 	for _, name := range []string{"mo_ctl", "fault_inject"} {
@@ -48,13 +45,10 @@ func TestMakeWindowFrameConstValueRejectsMoCtrl(t *testing.T) {
 	}
 
 	// A control call nested inside an otherwise ordinary bound expression is caught too.
-	nested := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
-		Func: &planpb.ObjectRef{ObjName: "+"},
-		Args: []*planpb.Expr{
-			{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}}}},
-			ctrlExpr("mo_ctl"),
-		},
-	}}}
+	nested := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{ObjName: "+"}, []*planpb.Expr{
+		{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}}}},
+		ctrlExpr("mo_ctl"),
+	})
 	bind := func(tree.Expr, int32, bool) (*Expr, error) { return nested, nil }
 	_, err := makeWindowFrameConstValue(bind, nil, context.Background(), nil, nil)
 	require.Error(t, err)

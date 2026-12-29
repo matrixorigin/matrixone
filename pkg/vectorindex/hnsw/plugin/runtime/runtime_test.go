@@ -142,6 +142,19 @@ func TestHnswParamsFromTree_NegativeM(t *testing.T) {
 	require.Contains(t, err.Error(), "M")
 }
 
+func TestHnswConnectivityCreate(t *testing.T) {
+	_, err := CatalogHooks{}.ParamsFromTree(&tree.Index{IndexOption: &tree.IndexOption{AlgoParamM: 1}})
+	require.EqualError(t, err, "Connectivity must be at least 2, otherwise the index degenerates into ropes")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidHNSWConnectivity))
+	var diagnostic *moerr.Error
+	require.ErrorAs(t, err, &diagnostic)
+	require.Equal(t, moerr.ER_INTERNAL_ERROR, diagnostic.MySQLCode())
+	require.Equal(t, "HY000", diagnostic.SqlState())
+
+	_, err = ParseConnectivity("1")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidHNSWConnectivity))
+}
+
 func TestHnswParamsFromTree_NegativeEfConstruction(t *testing.T) {
 	idx := &tree.Index{IndexOption: &tree.IndexOption{HnswEfConstruction: -1}}
 	_, err := CatalogHooks{}.ParamsFromTree(idx)
@@ -164,4 +177,68 @@ func TestHnswParamsFromTree_InvalidOpType(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 	require.Contains(t, err.Error(), "invalid op_type")
+}
+
+func TestHnswParamsFromTree_RejectsNonLowercaseOpType(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		async bool
+	}{
+		{name: "without_async_option", async: false},
+		{name: "with_async_option", async: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, opType := range []string{
+				"VECTOR_L2_OPS", "Vector_L2_OPS",
+				"VECTOR_L2SQ_OPS", "Vector_L2SQ_OPS",
+				"VECTOR_IP_OPS", "Vector_IP_OPS",
+				"VECTOR_COSINE_OPS", "Vector_Cosine_OPS",
+			} {
+				t.Run(opType, func(t *testing.T) {
+					idx := &tree.Index{IndexOption: &tree.IndexOption{
+						AlgoParamVectorOpType: opType,
+						Async:                 tc.async,
+					}}
+					_, err := CatalogHooks{}.ParamsFromTree(idx)
+					require.Error(t, err)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+					require.EqualError(t, err, "internal error: Invalid op_type")
+				})
+			}
+		})
+	}
+}
+
+func TestHnswParamsFromTree_OpTypeControls(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		async bool
+	}{
+		{name: "without_async_option", async: false},
+		{name: "with_async_option", async: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, opType := range []string{
+				metric.OpType_L2Distance,
+				metric.OpType_L2sqDistance,
+				metric.OpType_InnerProduct,
+				metric.OpType_CosineDistance,
+			} {
+				t.Run(opType, func(t *testing.T) {
+					idx := &tree.Index{IndexOption: &tree.IndexOption{
+						AlgoParamVectorOpType: opType,
+						Async:                 tc.async,
+					}}
+					got, err := CatalogHooks{}.ParamsFromTree(idx)
+					require.NoError(t, err)
+					require.Equal(t, opType, got[catalog.IndexAlgoParamOpType])
+					if tc.async {
+						require.Equal(t, "true", got[catalog.Async])
+					} else {
+						require.NotContains(t, got, catalog.Async)
+					}
+				})
+			}
+		})
+	}
 }

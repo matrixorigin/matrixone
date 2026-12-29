@@ -72,6 +72,10 @@ func TestISCPLogSQLBuildersEscapeStringLiterals(t *testing.T) {
 	jobStatus := `{"ErrorMsg":"can't open C:\\data","LSN":5,"Stage":1}`
 	watermark := types.BuildTS(4, 0)
 
+	tableSQL := CDCSQLBuilder.GetTableIDSQL(1, `db'one\path`, `o'brien\data`)
+	require.Contains(t, tableSQL, `reldatabase = 'db''one\\path'`)
+	require.Contains(t, tableSQL, `relname = 'o''brien\\data'`)
+
 	insertSQL := CDCSQLBuilder.ISCPLogInsertSQL(
 		1, 2, jobName, 3, jobSpec, 1, watermark, jobStatus,
 	)

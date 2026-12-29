@@ -85,10 +85,7 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 	}
 	andFn, err := function.GetFunctionByName(t.Context(), "and", []types.Type{types.T_bool.ToType(), types.T_bool.ToType()})
 	require.NoError(t, err)
-	compound := &pb.Expr{Typ: between.Typ, Expr: &pb.Expr_F{F: &pb.Function{
-		Func: &pb.ObjectRef{ObjName: "and", Obj: andFn.GetEncodedOverloadID()},
-		Args: []*pb.Expr{between, expr},
-	}}}
+	compound := pb.NewFunctionExpr(between.Typ, &pb.ObjectRef{ObjName: "and", Obj: andFn.GetEncodedOverloadID()}, []*pb.Expr{between, expr})
 	require.NotNil(t, compileExactScanFilter([]*pb.Expr{compound}, columns))
 	// Two different columns of one type: admitted. The same column, another
 	// scale or a varlen column: refused.
@@ -126,13 +123,10 @@ func TestCompileExactScanFilterAdmission(t *testing.T) {
 		boolType := types.T_bool.ToType()
 		// The planner types a constant list as a tuple; its vector carries
 		// the string type.
-		return &pb.Expr{Typ: plan.MakePlan2Type(&boolType), Expr: &pb.Expr_F{F: &pb.Function{
-			Func: &pb.ObjectRef{ObjName: "in", Obj: fn.GetEncodedOverloadID()},
-			Args: []*pb.Expr{lateTestCol(0, colType), {
-				Typ:  pb.Type{Id: int32(types.T_tuple)},
-				Expr: &pb.Expr_Vec{Vec: &pb.LiteralVec{Len: int32(list.Length()), Data: data}},
-			}},
-		}}}
+		return pb.NewFunctionExpr(plan.MakePlan2Type(&boolType), &pb.ObjectRef{ObjName: "in", Obj: fn.GetEncodedOverloadID()}, []*pb.Expr{lateTestCol(0, colType), {
+			Typ:  pb.Type{Id: int32(types.T_tuple)},
+			Expr: &pb.Expr_Vec{Vec: &pb.LiteralVec{Len: int32(list.Length()), Data: data}},
+		}})
 	}
 	require.NotNil(t, compileExactScanFilter([]*pb.Expr{inList(t, varchar, varchar, []string{"MAIL", "SHIP"}, false)}, strColumns))
 	require.Nil(t, compileExactScanFilter([]*pb.Expr{inList(t, varchar, varchar, []string{"MAIL"}, true)}, strColumns), "a NULL in the list")

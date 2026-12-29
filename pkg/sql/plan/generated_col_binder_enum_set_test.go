@@ -29,8 +29,7 @@ import (
 
 func bindGeneratedColRootForTest(t *testing.T, proc *process.Process, cols []string, colTypes []planpb.Type, sql string, display bool) (tree.Expr, *planpb.Expr) {
 	t.Helper()
-	stmt, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, proc.Ctx, sql)
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	binder := NewGeneratedColBinder(proc.Ctx, cols, colTypes)
@@ -268,8 +267,7 @@ func TestVolatileGateScopesDisplayConversionExemption(t *testing.T) {
 	// opted-in truth recovery only rewrites the wrapper binding itself
 	// synthesizes around a raw column reference, so an authored converter is
 	// never mistaken for one of those wrappers
-	stmtAuthNot, err := parsers.ParseOne(proc.Ctx, dialect.MYSQL, "select not cast_index_to_value('a,b', e)", 1)
-	require.NoError(t, err)
+	stmtAuthNot := mustParseStmt(t, proc.Ctx, "select not cast_index_to_value('a,b', e)")
 	defer stmtAuthNot.Free()
 	astAuthNot := stmtAuthNot.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	authBinderNot := NewGeneratedColBinder(proc.Ctx, names, colTypes)

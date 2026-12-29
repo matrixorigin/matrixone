@@ -18,7 +18,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"fmt"
+
 	"io"
 	"os"
 	"path/filepath"
@@ -81,9 +81,7 @@ func TestUnzipFile(t *testing.T) {
 			input = NewFunctionTestConstInput(tc.typ.ToType(), tc.paths, tc.nulls)
 		}
 		expect := NewFunctionTestResult(types.T_blob.ToType(), tc.errStr != "", tc.want, tc.nulls)
-		fcTC := NewFunctionTestCase(proc, []FunctionTestInput{input}, expect, unzipFile(open))
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+		checkNamedFunction(t, proc, unzipFile(open), tc.info, expect, input)
 	}
 }
 
@@ -119,9 +117,7 @@ func TestUnzipFileRequiresServerFileAuthority(t *testing.T) {
 	} {
 		input := NewFunctionTestInput(tc.typ.ToType(), []string{tc.path}, nil)
 		expect := NewFunctionTestResult(types.T_blob.ToType(), true, []string{""}, nil)
-		fcTC := NewFunctionTestCase(proc, []FunctionTestInput{input}, expect, unzipFile(tc.open))
-		s, info := fcTC.RunAndFree()
-		require.True(t, s, info)
+		checkFunction(t, proc, unzipFile(tc.open), expect, input)
 		_, err := tc.open(tc.path, proc)
 		require.ErrorContains(t, err, "only the sys account moadmin role can access SQL file paths")
 	}

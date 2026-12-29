@@ -60,7 +60,7 @@ func lastProjectedCol(t *testing.T, node *plan.Node) *plan.ColRef {
 
 // Regression coverage for issue #23882.
 func TestStackedWindowFilterKeepsPriorWindowSlot(t *testing.T) {
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 	sql := `
 SELECT x.o_custkey, x.second_cum_totalprice
 FROM (
@@ -77,8 +77,7 @@ FROM (
 WHERE x.rn = 2;
 `
 
-	logicPlan, err := runOneStmt(opt, t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, opt, sql)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
@@ -100,7 +99,7 @@ WHERE x.rn = 2;
 
 // Regression coverage for issue #23882.
 func TestCurrentWindowFilterUsesProjectedSlot(t *testing.T) {
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 	sql := `
 SELECT x.o_custkey, x.second_cum_totalprice
 FROM (
@@ -117,8 +116,7 @@ FROM (
 WHERE x.second_cum_totalprice > 0;
 `
 
-	logicPlan, err := runOneStmt(opt, t, sql)
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, opt, sql)
 
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)

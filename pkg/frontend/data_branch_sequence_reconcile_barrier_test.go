@@ -43,7 +43,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -728,8 +727,8 @@ func (f *seqBarrierFixture) assertNoViolations(t *testing.T) {
 // engine: through the txn handler only (no defines.EngineKey on proc.Ctx).
 func (f *seqBarrierFixture) sessionFor(t *testing.T) *Session {
 	t.Helper()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	eng := &seqBarrierEngine{store: f.store}
 	ses.proc = testutil.NewProc(t)

@@ -265,8 +265,8 @@ func TestQueryPublicationHistoricalSourceAvailability(t *testing.T) {
 }
 
 func TestEmptyTablePublicationReadsHistoricalPublisherIdentity(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newSes(nil, ctrl)
+
+	ses := newPrivilegeSession(t, nil)
 	ses.tenant = &TenantInfo{Tenant: "reader", TenantID: 7}
 	ctx := defines.AttachAccountId(t.Context(), 7)
 	data, authority := &backgroundExecTest{}, &backgroundExecTest{}
@@ -312,7 +312,7 @@ func TestEmptyTablePublicationReadsHistoricalPublisherIdentity(t *testing.T) {
 
 func TestQueryPublicationStatementUsesBoundSubscriber(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
-	ses := newSes(nil, gomock.NewController(t))
+	ses := newPrivilegeSession(t, nil)
 	ses.tenant = &TenantInfo{Tenant: sysAccountName, DefaultRole: moAdminRoleName, DefaultRoleID: moAdminRoleID}
 	data, authority := &backgroundExecTest{}, &backgroundExecTest{}
 	data.init()
@@ -671,8 +671,7 @@ func TestQueryPublicationCreateLockOrderAndTenantGroup(t *testing.T) {
 			)
 
 			ctx := defines.AttachAccount(t.Context(), tc.accountID, rootID, moAdminRoleID)
-			baseBH := &backgroundExecTest{}
-			baseBH.init()
+			baseBH := newBackgroundExecTest()
 			baseBH.beforeExec = func(sql string) {
 				switch {
 				case strings.HasPrefix(sql, "select account_id from mo_catalog.mo_account where account_id in"):
@@ -808,8 +807,7 @@ func TestQueryPublicationCreatePostBarrierDriftRetriesWithoutBackwardLock(t *tes
 				func() map[string]*plan.TableDef { return currentTables }, nil)
 
 			ctx := defines.AttachAccount(t.Context(), accountID, rootID, moAdminRoleID)
-			baseBH := &backgroundExecTest{}
-			baseBH.init()
+			baseBH := newBackgroundExecTest()
 			baseBH.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts([][]interface{}{
 				{int64(7), "tenant_pub", "open", uint64(1), nil},
 				{int64(11), "reader_a", "open", uint64(1), nil},
@@ -953,8 +951,7 @@ func TestQueryPublicationAlterLockOrderExpansionVsRevocation(t *testing.T) {
 		}
 
 		ctx := defines.AttachAccount(t.Context(), accountID, rootID, moAdminRoleID)
-		baseBH := &backgroundExecTest{}
-		baseBH.init()
+		baseBH := newBackgroundExecTest()
 		baseBH.beforeExec = func(sql string) {
 			switch {
 			case strings.HasPrefix(sql, "select account_id from mo_catalog.mo_account where account_id in"):
@@ -1226,8 +1223,7 @@ func TestQueryPublicationReplayLockOrderAndPostBarrierVerification(t *testing.T)
 		state.recreated[queryPublicationRestoreTarget{source: accountID, target: accountID, db: dbName, table: "z_orders"}] = 201
 		state.recreated[queryPublicationRestoreTarget{source: accountID, target: accountID, db: dbName, table: "a_customers"}] = 202
 
-		baseBH := &backgroundExecTest{}
-		baseBH.init()
+		baseBH := newBackgroundExecTest()
 		baseBH.beforeExec = func(sql string) {
 			switch {
 			case strings.HasPrefix(sql, "select account_id from mo_catalog.mo_account where account_id in"):

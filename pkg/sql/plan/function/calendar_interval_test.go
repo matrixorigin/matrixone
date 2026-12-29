@@ -96,9 +96,11 @@ func TestToCalendarIntervalTypedVectors(t *testing.T) {
 				if unit == types.Second {
 					want = []int64{1123456, -1123456, 0, 0, 1000001, 0}
 				}
-				tc := NewFunctionTestCase(proc, []FunctionTestInput{input, NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(unit)}, nil)}, NewFunctionTestResult(types.T_int64.ToType(), false, want, nil), ToCalendarInterval)
-				ok, info := tc.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, ToCalendarInterval,
+					NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
+					input,
+					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(unit)}, nil),
+				)
 			})
 		}
 	}
@@ -117,9 +119,11 @@ func TestToCalendarIntervalTypedVectors(t *testing.T) {
 		{"integer specialization", NewFunctionTestInput(types.T_int64.ToType(), []int64{1, -1, math.MaxInt64}, nil), types.Second, []int64{1000000, -1000000, math.MinInt64}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			def := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(tc.unit)}, nil)}, NewFunctionTestResult(types.T_int64.ToType(), false, tc.want, tc.nulls), ToCalendarInterval)
-			ok, info := def.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, ToCalendarInterval,
+				NewFunctionTestResult(types.T_int64.ToType(), false, tc.want, tc.nulls),
+				tc.input,
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(tc.unit)}, nil),
+			)
 		})
 	}
 }
@@ -176,9 +180,11 @@ func TestToCalendarIntervalDecimalSecondTextEquivalence(t *testing.T) {
 				}
 				input := NewFunctionTestInput(types.New(oid, width, scale), values, nil)
 				unit := NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(types.Second)}, nil)
-				tc := NewFunctionTestCase(proc, []FunctionTestInput{input, unit}, NewFunctionTestResult(types.T_int64.ToType(), false, wanted, nil), ToCalendarInterval)
-				ok, info := tc.RunAndFree()
-				require.True(t, ok, info)
+				checkFunction(t, proc, ToCalendarInterval,
+					NewFunctionTestResult(types.T_int64.ToType(), false, wanted, nil),
+					input,
+					unit,
+				)
 			})
 		}
 	}
@@ -202,9 +208,11 @@ func TestToCalendarIntervalDecimalNullAndMixedUnits(t *testing.T) {
 			}
 			input := NewFunctionTestInput(types.New(oid, width, 7), values, []bool{false, false, true, false})
 			units := NewFunctionTestInput(types.T_int64.ToType(), []int64{int64(types.Second), int64(types.Day), int64(types.Second), int64(types.Second)}, []bool{false, false, false, true})
-			tc := NewFunctionTestCase(proc, []FunctionTestInput{input, units}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1500000, 2, 0, 0}, []bool{false, false, true, true}), ToCalendarInterval)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, ToCalendarInterval,
+				NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1500000, 2, 0, 0}, []bool{false, false, true, true}),
+				input,
+				units,
+			)
 		})
 	}
 }
@@ -213,15 +221,13 @@ func TestToCalendarIntervalDecimalRejectsCompoundUnit(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	input := NewFunctionTestInput(types.New(types.T_decimal128, 38, 6), []types.Decimal128{types.Decimal128FromInt64(1500000)}, nil)
 	unit := NewFunctionTestConstInput(types.T_int64.ToType(), []int64{int64(types.Minute_Second)}, nil)
-	tc := NewFunctionTestCase(proc, []FunctionTestInput{input, unit}, NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil), ToCalendarInterval)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, ToCalendarInterval, wantFunctionError(types.T_int64.ToType()), input, unit)
 }
 
 // Keep the coefficient nonconstant so the benchmark measures dynamic DECIMAL
 // SECOND normalization rather than constant folding or a single repeated value.
 func BenchmarkToCalendarIntervalDecimalSecond(b *testing.B) {
-	proc := newMemoryFunctionTestProcess(b)
+	proc := testutil.NewPlanProcess(b)
 	const rows = 1024
 	for _, oid := range []types.T{types.T_decimal64, types.T_decimal128, types.T_decimal256} {
 		b.Run(oid.String(), func(b *testing.B) {

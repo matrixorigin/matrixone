@@ -200,20 +200,18 @@ func (f *BlockedFilter) AddVector(v *vector.Vector) bool {
 	return true
 }
 
-// blockedFilterAddChunk is how many keys a striped add sorts by stripe at a
-// time: a whole 8192-row batch. Each stripe lock then covers about 128 keys;
-// with 1024-key chunks, 16 keys per lock, 10 writers filling a 16 MiB filter
-// took as long as with one mutex, as the locks' cache lines moved between
-// cores.
-const blockedFilterAddChunk = 8192
+// A writer accumulates hashes across input batches. A short batch can touch
+// almost as many stripes as it has keys. Waiting for a full stripe buffer
+// amortizes the lock and the transfer of its cache line across many keys.
+const (
+	blockedFilterStripes      = 64
+	BlockedFilterScratchBytes = 128 << 10
+	// One uint64 per stripe holds the number of buffered hashes.
+	blockedFilterStripeKeys = BlockedFilterScratchBytes/(8*blockedFilterStripes) - 1
+)
 
-// blockedFilterStripes is how many stripes BlockedFilterLocks splits a filter
-// into: contiguous ranges of blocks, each with its own lock.
-const blockedFilterStripes = 64
-
-// BlockedFilterLocks lets several goroutines add to one filter at the same
-// time (AddVectorStriped). Each lock guards one stripe of the blocks, and sits
-// in a cache line of its own, so writers on different stripes share nothing.
+// BlockedFilterLocks guards contiguous ranges of filter blocks. Keep the
+// mutexes a cache line apart so independent stripes do not share a line.
 type BlockedFilterLocks struct {
 	stripes [blockedFilterStripes]struct {
 		sync.Mutex
@@ -221,27 +219,30 @@ type BlockedFilterLocks struct {
 	}
 }
 
-// BlockedFilterLocksBytes is the size of a BlockedFilterLocks: a 64-byte
-// cache line per stripe.
+// BlockedFilterLocksBytes is the size of a BlockedFilterLocks.
 const BlockedFilterLocksBytes = blockedFilterStripes * 64
 
-// BlockedFilterScratch is one writer's working memory for AddVectorStriped:
-// a chunk of hashed keys, and the same hashes sorted by stripe. It is too
-// large for the writer's stack (a goroutine stack that grows to hold it is
-// copied, and again after each time the runtime shrinks it), so each writer
-// keeps one for all its adds and the caller accounts for it.
+// BlockedFilterScratch buffers one writer's hashes for one filter. It owns
+// no input vectors. Each concurrent writer needs its own zeroed scratch and
+// must Flush before the filter is read or the scratch is reused.
 type BlockedFilterScratch struct {
-	hashes, sorted [blockedFilterAddChunk]uint64
+	used   [blockedFilterStripes]uint64
+	hashes [blockedFilterStripes][blockedFilterStripeKeys]uint64
 }
 
-// BlockedFilterScratchBytes is the size of a BlockedFilterScratch.
-const BlockedFilterScratchBytes = 2 * blockedFilterAddChunk * 8
-
-// AddVectorStriped is AddVector for a filter that other goroutines fill at the
-// same time, each with AddVectorStriped, the same locks and a scratch of its
-// own. It sets the same bits as AddVector. Tests of the filter must happen
-// after every add, ordered by the caller's synchronization, as for AddVector.
+// AddVectorStriped is AddVector for concurrent writers with shared locks
+// and private scratch. It drains even a partial batch before returning.
 func (f *BlockedFilter) AddVectorStriped(v *vector.Vector, locks *BlockedFilterLocks, scratch *BlockedFilterScratch) bool {
+	if !scratch.AddVector(f, v, locks) {
+		return false
+	}
+	scratch.Flush(f, locks)
+	return true
+}
+
+// AddVector buffers the non-NULL keys of v, adding full buffers to f under
+// the stripe locks. All calls through Flush must use the same f and locks.
+func (scratch *BlockedFilterScratch) AddVector(f *BlockedFilter, v *vector.Vector, locks *BlockedFilterLocks) bool {
 	keys, nulls, n, ok := blockedFilterInput(v)
 	if !ok {
 		return false
@@ -263,69 +264,46 @@ func (f *BlockedFilter) AddVectorStriped(v *vector.Vector, locks *BlockedFilterL
 	return true
 }
 
-// blockedFilterAddStriped hashes a chunk of keys, sorts the hashes by stripe
-// (a counting sort) and adds each stripe's hashes under its lock, with the
-// same vector loop AddVector uses. A writer holds one lock at a time and
-// passes over the stripes others hold, so writers seldom wait. Atomic ORs
-// would need no lock, but cost about 6x the vector add per key even with one
-// writer (eight ordered atomics per key on arm64): more than a shared mutex
-// loses to waiting.
+// blockedFilterAddStriped puts each hash directly into its stripe's
+// buffer. Writers take only one lock at a time, in the order their buffers
+// fill, without sorting the batch or visiting empty stripes.
 func blockedFilterAddStriped[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []uint64, locks *BlockedFilterLocks, scratch *BlockedFilterScratch) {
-	hashes, sorted := &scratch.hashes, &scratch.sorted
 	mask := uint64(len(blocks) - 1)
-	// A stripe is a run of len(blocks)/64 blocks, or one block in a smaller
-	// filter.
+	// Filters with fewer blocks than stripes use one stripe per block.
 	shift := max(bits.TrailingZeros64(uint64(len(blocks)))-bits.TrailingZeros64(blockedFilterStripes), 0)
-	for base := 0; base < len(keys); base += blockedFilterAddChunk {
-		chunk := keys[base:min(base+blockedFilterAddChunk, len(keys))]
-		n := 0
-		var start [blockedFilterStripes + 1]int
-		for i, k := range chunk {
-			if blockedFilterNull(nulls, base+i) {
-				continue
-			}
-			h := blockedFilterHash(uint64(int64(k)))
-			hashes[n] = h
-			n++
-			start[((h>>32)&mask)>>shift+1]++
+	m1, m2 := blockedFilterHashMul[0], blockedFilterHashMul[1]
+	for i, k := range keys {
+		if blockedFilterNull(nulls, i) {
+			continue
 		}
-		for s := 1; s <= blockedFilterStripes; s++ {
-			start[s] += start[s-1]
-		}
-		next := start
-		for _, h := range hashes[:n] {
-			s := ((h >> 32) & mask) >> shift
-			sorted[next[s]] = h
-			next[s]++
-		}
-		var pending uint64
-		for s := range blockedFilterStripes {
-			if start[s] != start[s+1] {
-				pending |= 1 << s
-			}
-		}
-		// Writers see the stripes in the same order: skip a stripe another
-		// writer holds and come back to it, rather than queue behind it.
-		// Wait only when every stripe left is held.
-		for pending != 0 {
-			waited := pending
-			for m := pending; m != 0; m &= m - 1 {
-				s := bits.TrailingZeros64(m)
-				if locks.stripes[s].TryLock() {
-					blockedFilterAddHashes(blocks, sorted[start[s]:start[s+1]])
-					locks.stripes[s].Unlock()
-					pending &^= 1 << s
-				}
-			}
-			if pending == waited {
-				s := bits.TrailingZeros64(pending)
-				locks.stripes[s].Lock()
-				blockedFilterAddHashes(blocks, sorted[start[s]:start[s+1]])
-				locks.stripes[s].Unlock()
-				pending &^= 1 << s
-			}
+		h := blockedFilterHashWith(uint64(int64(k)), m1, m2)
+		s := ((h >> 32) & mask) >> shift
+		n := scratch.used[s]
+		scratch.hashes[s][n] = h
+		scratch.used[s] = n + 1
+		if n+1 == blockedFilterStripeKeys {
+			scratch.flushStripe(blocks, locks, s)
 		}
 	}
+}
+
+// Flush adds the writer's remaining hashes to f. Other writers may still
+// be adding to the same filter.
+func (scratch *BlockedFilterScratch) Flush(f *BlockedFilter, locks *BlockedFilterLocks) {
+	for s := range scratch.used {
+		if scratch.used[s] != 0 {
+			scratch.flushStripe(f.blocks, locks, uint64(s))
+		}
+	}
+}
+
+func (scratch *BlockedFilterScratch) flushStripe(blocks [][8]uint32, locks *BlockedFilterLocks, s uint64) {
+	hashes := scratch.hashes[s][:scratch.used[s]]
+	mu := &locks.stripes[s]
+	mu.Lock()
+	blockedFilterAddHashes(blocks, hashes)
+	mu.Unlock()
+	scratch.used[s] = 0
 }
 
 // blockedFilterAddHashesScalar is the portable loop that sets the bits of
@@ -396,10 +374,23 @@ func blockedFilterKeys[T blockedFilterInt](data []byte, n int) []T {
 // blockedFilterHash is murmur3's 64-bit finalizer: a bijection that spreads
 // dense integer keys. The high half picks the block, the low half the bits.
 func blockedFilterHash(x uint64) uint64 {
+	return blockedFilterHashWith(x, blockedFilterMul1, blockedFilterMul2)
+}
+
+const (
+	blockedFilterMul1 = 0xff51afd7ed558ccd
+	blockedFilterMul2 = 0xc4ceb9fe1a85ec53
+)
+
+// Copying the multipliers into locals before a loop lets arm64 keep them
+// in registers instead of synthesizing both constants for every key.
+var blockedFilterHashMul = [2]uint64{blockedFilterMul1, blockedFilterMul2}
+
+func blockedFilterHashWith(x, m1, m2 uint64) uint64 {
 	x ^= x >> 33
-	x *= 0xff51afd7ed558ccd
+	x *= m1
 	x ^= x >> 33
-	x *= 0xc4ceb9fe1a85ec53
+	x *= m2
 	x ^= x >> 33
 	return x
 }
@@ -425,54 +416,97 @@ func blockedFilterAddScalar[T blockedFilterInt](blocks [][8]uint32, keys []T, nu
 	}
 }
 
-// blockedFilterProbeChunk is how many rows a probe dedupes and hashes at a
-// time, in scratch on the stack.
-const blockedFilterProbeChunk = 1024
+// For short batches, clearing a full chunk of stack scratch (11 KiB
+// for int64) can cost more than the probe itself.
+const (
+	blockedFilterShortProbe = 64
+	blockedFilterProbeChunk = 1024
+)
 
 // blockedFilterTest writes each key's membership to result in passes over
 // chunks of rows: a branchless pass keeps one copy of each run of equal keys
 // (a sorted scan repeats a key once per row of its group), a pass hashes the
-// copies, a pass tests their blocks and a last pass copies each answer back
+// copies and tests their blocks, and a last pass copies each answer back
 // over its run. Without a data-dependent branch between them, the block loads
 // of many keys are in flight at once; skipping repeats with a branch per row
 // mispredicts at every run boundary and drains them (measured 6.2 vs 3.6 ns
 // per row against a 32 MiB filter, on 10 threads). Keys that seldom repeat
-// (an unsorted column) do not repay the extra passes, so once a chunk finds
-// more than half of its keys distinct, the rest are tested in one pass.
+// (an unsorted column) do not repay the extra passes. As before, switch to
+// direct probes after compacting a chunk with more runs than repeats.
 //
 // After an edit, check with go tool objdump that the first pass's loop still
 // starts at a multiple of 8 bytes: Apple cores run it 12 to 18% slower if not.
 func blockedFilterTest[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
-	var hashes [blockedFilterProbeChunk]uint64
-	var run [blockedFilterProbeChunk]uint16
-	var found [blockedFilterProbeChunk]uint8
+	// Probe tiny batches directly, including a constant's one physical
+	// key. With small scratch, runs pay off earlier for scalar probes
+	// than for SIMD on ARM64.
+	if len(keys) < blockedFilterMinRunBatch {
+		blockedFilterTestKeys(blocks, keys, result)
+		return
+	}
+
+	var distinct []T
+	var run []uint16
+	var found []uint8
+	if len(keys) <= blockedFilterShortProbe {
+		var d [blockedFilterShortProbe]T
+		var r [blockedFilterShortProbe]uint16
+		var f [blockedFilterShortProbe]uint8
+		distinct, run, found = d[:], r[:], f[:]
+	} else {
+		var d [blockedFilterProbeChunk]T
+		var r [blockedFilterProbeChunk]uint16
+		var f [blockedFilterProbeChunk]uint8
+		distinct, run, found = d[:], r[:], f[:]
+	}
 	result = result[:len(keys)]
 	for len(keys) > 0 {
-		chunk := keys[:min(len(keys), blockedFilterProbeChunk)]
-		out := result[:len(chunk)]
-		n, prev := 0, ^chunk[0]
-		for i, k := range chunk {
-			hashes[n] = uint64(int64(k))
-			next := 0
-			if k != prev {
-				next = 1
-			}
-			n += next
-			run[i] = uint16(n - 1)
+		chunk := keys[:min(len(keys), len(run))]
+		run = run[:len(chunk)]
+		// Run numbers start at zero. Compare four adjacent pairs at a
+		// time so their loads and comparisons can overlap.
+		r, prev := 0, chunk[0]
+		i := 0
+		for ; i <= len(chunk)-4; i += 4 {
+			a, b, c, d := chunk[i], chunk[i+1], chunk[i+2], chunk[i+3]
+			r0 := blockedFilterRecordRun(distinct, r, prev, a)
+			r1 := blockedFilterRecordRun(distinct, r0, a, b)
+			r2 := blockedFilterRecordRun(distinct, r1, b, c)
+			r = blockedFilterRecordRun(distinct, r2, c, d)
+			run[i], run[i+1], run[i+2], run[i+3] = uint16(r0), uint16(r1), uint16(r2), uint16(r)
+			prev = d
+		}
+		for ; i < len(chunk); i++ {
+			k := chunk[i]
+			r = blockedFilterRecordRun(distinct, r, prev, k)
+			run[i] = uint16(r)
 			prev = k
 		}
-		for i, k := range hashes[:n] {
-			hashes[i] = blockedFilterHash(k)
-		}
-		blockedFilterTestHashes(blocks, hashes[:n], found[:n])
-		for i, r := range run[:len(chunk)] {
-			out[i] = found[r]
-		}
+		n := r + 1
+		blockedFilterTestKeys(blocks, distinct[:n], found[:n])
+		blockedFilterExpandRuns(run, found, result[:len(chunk)])
 		keys, result = keys[len(chunk):], result[len(chunk):]
 		if n*2 > len(chunk) {
 			blockedFilterTestKeys(blocks, keys, result)
 			return
 		}
+	}
+}
+
+// Repeated stores to the same run always write the same key. The index
+// advances at most once per row, so it never exceeds the current row.
+func blockedFilterRecordRun[T blockedFilterInt](distinct []T, r int, prev, k T) int {
+	if k != prev {
+		r++
+	}
+	distinct[r] = k
+	return r
+}
+
+func blockedFilterExpandRunsScalar(run []uint16, found, out []uint8) {
+	out = out[:len(run)]
+	for i, r := range run {
+		out[i] = found[r]
 	}
 }
 
@@ -488,24 +522,19 @@ func blockedFilterTestKeysScalar[T blockedFilterInt](blocks [][8]uint32, keys []
 
 // blockedFilterTestBlockScalar returns 1 if all eight bits of h32 are set in b.
 func blockedFilterTestBlockScalar(b *[8]uint32, h32 uint32) uint8 {
-	var missing uint32
-	for j := range b {
-		missing |= ^b[j] & (1 << ((h32 * blockedFilterSalt[j]) >> 27))
+	// Check the eight words independently so the scalar probe can overlap
+	// their mask calculations with the block loads.
+	miss := func(j int) uint32 {
+		return ^b[j] & (1 << ((h32 * blockedFilterSalt[j]) >> 27))
 	}
+	missing := miss(0) | miss(1) | miss(2) | miss(3) | miss(4) | miss(5) | miss(6) | miss(7)
+	// A single return lets the compiler select the result without a
+	// hard-to-predict branch when about half the keys pass.
+	var hit uint8
 	if missing == 0 {
-		return 1
+		hit = 1
 	}
-	return 0
-}
-
-// blockedFilterTestHashesScalar is the portable block test: found[i] is 1 if
-// every bit of hashes[i] is set in its block.
-func blockedFilterTestHashesScalar(blocks [][8]uint32, hashes []uint64, found []uint8) {
-	mask := uint64(len(blocks) - 1)
-	found = found[:len(hashes)]
-	for i, h := range hashes {
-		found[i] = blockedFilterTestBlockScalar(&blocks[(h>>32)&mask], uint32(h))
-	}
+	return hit
 }
 
 // blockedFilterInput returns the physical keys of v (one for a constant), the

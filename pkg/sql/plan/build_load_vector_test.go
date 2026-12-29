@@ -18,7 +18,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"strings"
 	"testing"
 
@@ -45,7 +44,7 @@ func TestMakeCastExprKeepsDirectParallelLoadVector(t *testing.T) {
 func TestParallelLoadBlobTextAssignmentUsesOriginalPayload(t *testing.T) {
 	for _, oid := range []types.T{types.T_text, types.T_blob} {
 		t.Run(oid.String(), func(t *testing.T) {
-			builder := NewQueryBuilder(plan.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+			builder := NewQueryBuilder(plan.Query_INSERT, newTestCompiler(t, true), false, false)
 			proc := builder.compCtx.GetProcess()
 			sink := &loadAssignmentWarningSink{}
 			proc.WarningSink = sink
@@ -56,8 +55,7 @@ func TestParallelLoadBlobTextAssignmentUsesOriginalPayload(t *testing.T) {
 			staged := makeCastExpr(load, "rows.csv", table, node, map[string]int32{"v": 0})[0]
 			expr, err := builder.forceAssignmentCastExpr(staged, typ, false)
 			require.NoError(t, err)
-			executor, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			executor := mustNewExecutor(t, proc, expr)
 			defer executor.Free()
 			input := batch.NewWithSize(1)
 			input.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
@@ -69,8 +67,7 @@ func TestParallelLoadBlobTextAssignmentUsesOriginalPayload(t *testing.T) {
 			require.Contains(t, err.Error(), "Src length 256")
 			ignored, err := builder.forceAssignmentCastExpr(staged, typ, true)
 			require.NoError(t, err)
-			ignoreExecutor, err := colexec.NewExpressionExecutor(proc, ignored)
-			require.NoError(t, err)
+			ignoreExecutor := mustNewExecutor(t, proc, ignored)
 			defer ignoreExecutor.Free()
 			result, err := ignoreExecutor.Eval(proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)

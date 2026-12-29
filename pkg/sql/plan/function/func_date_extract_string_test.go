@@ -62,8 +62,7 @@ func TestDateExtractFunctionsAcceptVarchar(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fn, err := GetFunctionByName(proc.Ctx, tc.name, []types.Type{types.T_varchar.ToType()})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, tc.name, []types.Type{types.T_varchar.ToType()})
 			require.Equal(t, tc.returnType, fn.GetReturnType().Oid)
 
 			out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
@@ -85,9 +84,7 @@ func TestDateExtractFunctionsAcceptVarchar(t *testing.T) {
 
 	boundaryInput := NewFunctionTestInput(types.T_varchar.ToType(), []string{"2005-01-01"}, nil)
 	boundaryExpect := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{53}, nil)
-	boundary := NewFunctionTestCase(proc, []FunctionTestInput{boundaryInput}, boundaryExpect, DateStringToWeekOfYear)
-	success, info := boundary.RunAndFree()
-	require.True(t, success, info)
+	checkFunction(t, proc, DateStringToWeekOfYear, boundaryExpect, boundaryInput)
 }
 
 func TestDateExtractFunctionsAcceptRelaxedDateDelimiters(t *testing.T) {
@@ -132,9 +129,7 @@ func TestDateExtractFunctionsAcceptRelaxedDateDelimiters(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ftc := NewFunctionTestCase(proc, []FunctionTestInput{input}, tc.expect, tc.fn)
-			success, info := ftc.RunAndFree()
-			require.True(t, success, info)
+			checkFunction(t, proc, tc.fn, tc.expect, input)
 		})
 	}
 }
@@ -157,8 +152,7 @@ func TestDateExtractFunctionsIncompleteDateVarchar(t *testing.T) {
 		{name: "dayname", returnType: types.T_varchar, wantNull: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fn, err := GetFunctionByName(proc.Ctx, tc.name, []types.Type{types.T_varchar.ToType()})
-			require.NoError(t, err)
+			fn := mustResolveFunction(t, proc.Ctx, tc.name, []types.Type{types.T_varchar.ToType()})
 			require.Equal(t, tc.returnType, fn.GetReturnType().Oid)
 
 			out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
@@ -188,8 +182,7 @@ func TestQuarterTimestampRegisteredOverload(t *testing.T) {
 	input := newVectorByType(proc.Mp(), types.T_timestamp.ToType(), []types.Timestamp{timestamp}, nil)
 	defer input.Free(proc.Mp())
 
-	fn, err := GetFunctionByName(proc.Ctx, "quarter", []types.Type{types.T_timestamp.ToType()})
-	require.NoError(t, err)
+	fn := mustResolveFunction(t, proc.Ctx, "quarter", []types.Type{types.T_timestamp.ToType()})
 	require.Equal(t, types.T_uint8, fn.GetReturnType().Oid)
 
 	out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
@@ -205,9 +198,7 @@ func TestTimestampToWeekOfYearValidValue(t *testing.T) {
 	require.NoError(t, err)
 	input := NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{timestamp}, nil)
 	expect := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil)
-	ftc := NewFunctionTestCase(proc, []FunctionTestInput{input}, expect, TimestampToWeekOfYear)
-	success, info := ftc.RunAndFree()
-	require.True(t, success, info)
+	checkFunction(t, proc, TimestampToWeekOfYear, expect, input)
 }
 
 func TestDateExtractStringFunctionsNullAndInvalidInputs(t *testing.T) {
@@ -253,9 +244,7 @@ func TestDateExtractStringFunctionsNullAndInvalidInputs(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ftc := NewFunctionTestCase(proc, []FunctionTestInput{input}, tc.expect, tc.fn)
-			success, info := ftc.RunAndFree()
-			require.True(t, success, info)
+			checkFunction(t, proc, tc.fn, tc.expect, input)
 		})
 	}
 }
@@ -302,9 +291,7 @@ func TestDateExtractStringFunctionsIncompleteDates(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ftc := NewFunctionTestCase(proc, []FunctionTestInput{input}, tc.expect, tc.fn)
-			success, info := ftc.RunAndFree()
-			require.True(t, success, info)
+			checkFunction(t, proc, tc.fn, tc.expect, input)
 		})
 	}
 }
@@ -317,8 +304,8 @@ func TestDateStringToStringCallbackInvalid(t *testing.T) {
 			return "", false
 		})
 	}
-	ftc := NewFunctionTestCase(proc, []FunctionTestInput{input},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}), fn)
-	success, info := ftc.RunAndFree()
-	require.True(t, success, info)
+	checkFunction(t, proc, fn,
+		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{""}, []bool{true}),
+		input,
+	)
 }

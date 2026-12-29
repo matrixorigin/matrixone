@@ -26,20 +26,18 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestPreparedPlansPreserveWorkspaceVisibility(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists prepared_stats_reuse")
 		inTxn := false
@@ -74,8 +72,7 @@ func TestPreparedPlansPreserveWorkspaceVisibility(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				exec := func(q string) {
 					t.Helper()
-					_, err := conn.ExecContext(ctx, q)
-					require.NoError(t, err, q)
+					testutils.RequireExec(t, ctx, conn, q)
 				}
 				inTxn := false
 				t.Cleanup(func() {
@@ -156,8 +153,7 @@ func TestPreparedPlansPreserveWorkspaceVisibility(t *testing.T) {
 		read, err := conn.PrepareContext(ctx, "select v from t where id=?") //nolint:sqlclosecheck // closed by the deferred Close below; the checkRead closure captures read, which defeats the analyzer's tracking
 		require.NoError(t, err)
 		defer read.Close()
-		update, err := conn.PrepareContext(ctx, "update t set v=v+1 where id=?")
-		require.NoError(t, err)
+		update := testutils.RequirePrepare(t, ctx, conn, "update t set v=v+1 where id=?")
 		defer update.Close()
 		checkRead := func(want int) {
 			var got int
@@ -219,8 +215,7 @@ func TestPreparedPlansPreserveWorkspaceVisibility(t *testing.T) {
 
 		exec("create table composite_t(a int, b int, v int, primary key(a,b))")
 		exec("insert into composite_t select id,1,v from t")
-		composite, err := conn.PrepareContext(ctx, "update composite_t set v=v+1 where a=? and b=?")
-		require.NoError(t, err)
+		composite := testutils.RequirePrepare(t, ctx, conn, "update composite_t set v=v+1 where a=? and b=?")
 		defer composite.Close()
 		exec("begin")
 		inTxn = true
@@ -275,8 +270,7 @@ func TestPreparedPlansPreserveWorkspaceVisibility(t *testing.T) {
 		}
 		prepare := func(query string) *sql.Stmt {
 			t.Helper()
-			stmt, err := conn.PrepareContext(ctx, query)
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, query)
 			return stmt
 		}
 		locked := prepare("select v from orders_t where w=? and id=? for update")
@@ -347,8 +341,7 @@ func TestPreparedPlansPreserveWorkspaceVisibility(t *testing.T) {
 		require.Equal(t, 100, restored, "composite-key prefix must isolate the other warehouse")
 		exec("create table string_t(id varchar(8) primary key,v int)")
 		exec("insert into string_t values('1',0),('01',0)")
-		stringUpdate, err := conn.PrepareContext(ctx, "update string_t set v=v+1 where id=?")
-		require.NoError(t, err)
+		stringUpdate := testutils.RequirePrepare(t, ctx, conn, "update string_t set v=v+1 where id=?")
 		defer stringUpdate.Close()
 		for _, tc := range []struct {
 			value    any

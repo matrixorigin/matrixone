@@ -35,6 +35,30 @@ func TestSketchCountsAndSaturates(t *testing.T) {
 	}
 }
 
+// Saturation of one counter must not stop the other counters, and a
+// completely saturated lookup must still advance a sweep in progress.
+func TestSketchPartialSaturation(t *testing.T) {
+	hash := hashInt(42)
+	for last := range 4 {
+		s := newSketch(0)
+		for i := range 4 {
+			w, shift := s.slot(spread(hash), i)
+			n := uint64(sketchMaxFrequency)
+			if i == last {
+				n--
+			}
+			s.table[w].Store(n << shift)
+		}
+		s.increment(hash, noReset)
+		require.Equal(t, sketchMaxFrequency, s.estimate(hash))
+		require.EqualValues(t, 1, s.additions.Load())
+		s.aging.Store(0)
+		s.increment(hash, noReset)
+		require.EqualValues(t, 1, s.additions.Load())
+		require.EqualValues(t, sketchBlockWords, s.aging.Load())
+	}
+}
+
 // A count-min sketch only overestimates, and with the table sized for the keys, by little:
 // keys looked up once read mostly 1, keys never looked up mostly 0.
 func TestSketchErrorIsSmall(t *testing.T) {

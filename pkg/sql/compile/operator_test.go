@@ -788,7 +788,7 @@ func TestConstructAggregateConfigOrderedPercentileNormalizesStaticCast(t *testin
 		{name: "discrete descending", fn: plan2.NamePercentileDisc, desc: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 			direction := ""
 			if tc.desc {
 				direction = " desc"
@@ -831,7 +831,7 @@ func TestConstructAggregateConfigOrderedPercentileNormalizesStaticCast(t *testin
 }
 
 func TestConstructAggregateConfigApproxPercentileNormalizesStaticCast(t *testing.T) {
-	ctx := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
+	ctx := plan2.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
 	stmt, err := parsers.ParseOne(
 		context.Background(), dialect.MYSQL,
 		"select approx_percentile(0.5) within group (order by n_nationkey) from nation", 1)
@@ -866,10 +866,7 @@ func TestConstructAggregateConfigOrderedPercentileRejectsInvalidInput(t *testing
 
 	value := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}}
 	percentile := plan2.MakePlan2Float64ConstExprWithType(0.5)
-	percentileColumn := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_float64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-	}
+	percentileColumn := plan.NewColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 1, "")
 
 	for _, fn := range []string{plan2.NamePercentileCont, plan2.NamePercentileDisc} {
 		t.Run(fn+" wrong argument count", func(t *testing.T) {
@@ -1172,32 +1169,15 @@ func TestDupOperatorDispatchRecCTE(t *testing.T) {
 }
 
 func TestConstructTimeWindowUsesRegularSumForCountCache(t *testing.T) {
-	arg := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 1},
-		},
-	}
-	ts := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 0},
-		},
-	}
+	arg := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 1, "")
+	ts := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime)}, 0, 0, "")
 	node := &plan.Node{
 		AggList: []*plan.Expr{
-			{
-				Typ: plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{
-							Obj:     function.AggSumOverloadID,
-							ObjName: "sum",
-						},
-						Args: []*plan.Expr{arg},
-					},
-				},
-			},
+			plan.NewFunctionExpr(
+				plan.Type{Id: int32(types.T_int64)},
+				&plan.ObjectRef{Obj: function.AggSumOverloadID, ObjName: "sum"},
+				[]*plan.Expr{arg},
+			),
 		},
 		GroupBy:   []*plan.Expr{ts},
 		Timestamp: ts,
@@ -1211,32 +1191,15 @@ func TestConstructTimeWindowUsesRegularSumForCountCache(t *testing.T) {
 }
 
 func TestConstructTimeWindowUsesRegularSumForPartialSum(t *testing.T) {
-	arg := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 0},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 1},
-		},
-	}
-	ts := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 0},
-		},
-	}
+	arg := plan.NewColExpr(plan.Type{Id: int32(types.T_decimal128), Width: 38, Scale: 0}, 0, 1, "")
+	ts := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime)}, 0, 0, "")
 	node := &plan.Node{
 		AggList: []*plan.Expr{
-			{
-				Typ: plan.Type{Id: int32(types.T_uint64)},
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: &plan.ObjectRef{
-							Obj:     function.AggSumOverloadID,
-							ObjName: "sum",
-						},
-						Args: []*plan.Expr{arg},
-					},
-				},
-			},
+			plan.NewFunctionExpr(
+				plan.Type{Id: int32(types.T_uint64)},
+				&plan.ObjectRef{Obj: function.AggSumOverloadID, ObjName: "sum"},
+				[]*plan.Expr{arg},
+			),
 		},
 		GroupBy:   []*plan.Expr{ts},
 		Timestamp: ts,
@@ -1284,10 +1247,7 @@ func TestConstructTimeWindowApproxPercentileRejectsInvalidConfig(t *testing.T) {
 		types.T_int32.ToType(), types.T_float64.ToType(),
 	})
 	require.NoError(t, err)
-	nonConstant := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_float64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 2}},
-	}
+	nonConstant := plan.NewColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 2, "")
 
 	for _, tc := range []struct {
 		name       string
@@ -1421,14 +1381,8 @@ func TestConstructAggregateConfigRejectsOrderedPercentileErrors(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
 
-	value := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int32)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-	}
-	nonConstant := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_float64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 2}},
-	}
+	value := plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 1, "")
+	nonConstant := plan.NewColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 2, "")
 	for _, name := range []string{plan2.NamePercentileCont, plan2.NamePercentileDisc} {
 		for _, tc := range []struct {
 			name   string
@@ -1471,10 +1425,7 @@ func TestConstructAggregateConfigRejectsOrderedPercentileErrors(t *testing.T) {
 func TestConstructAggregateConfigPropagatesConfigExpressionErrors(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
-	value := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int32)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-	}
+	value := plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 1, "")
 	invalidConfig := &plan.Expr{Typ: plan.Type{Id: int32(types.T_float64)}}
 	for _, name := range []string{plan2.NamePercentileCont, plan2.NamePercentileDisc} {
 		f := &plan.Function{
@@ -1551,10 +1502,7 @@ func TestConstructAggregateConfigPreservesOtherSpecialConfigs(t *testing.T) {
 		require.False(t, global)
 		return int64(1024), nil
 	})
-	value := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int32)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-	}
+	value := plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 1, "")
 
 	for _, tc := range []struct {
 		name       string
@@ -1576,22 +1524,14 @@ func TestConstructAggregateConfigPreservesOtherSpecialConfigs(t *testing.T) {
 }
 
 func makeTimeWindowAggNode(functionID int64, name string, config *plan.Expr) *plan.Node {
-	value := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int32)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-	}
-	ts := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_datetime)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	value := plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 1, "")
+	ts := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime)}, 0, 0, "")
 	node := &plan.Node{
-		AggList: []*plan.Expr{{
-			Typ: plan.Type{Id: int32(types.T_float64)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: functionID, ObjName: name},
-				Args: []*plan.Expr{value, config},
-			}},
-		}},
+		AggList: []*plan.Expr{plan.NewFunctionExpr(
+			plan.Type{Id: int32(types.T_float64)},
+			&plan.ObjectRef{Obj: functionID, ObjName: name},
+			[]*plan.Expr{value, config},
+		)},
 		GroupBy:   []*plan.Expr{ts},
 		Timestamp: ts,
 		Interval:  makeTimeWindowIntervalExpr(1, "second"),
@@ -1628,18 +1568,8 @@ func TestConstructGapFillDisablesTumblingFastPath(t *testing.T) {
 }
 
 func TestConstructTimeWindowPromotesDateBoundaryRuntimeType(t *testing.T) {
-	dateTs := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_date)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 0},
-		},
-	}
-	datetimeGroup := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 1, ColPos: 0},
-		},
-	}
+	dateTs := plan.NewColExpr(plan.Type{Id: int32(types.T_date)}, 0, 0, "")
+	datetimeGroup := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 0, "")
 	node := &plan.Node{
 		NodeType:    plan.Node_TIME_WINDOW,
 		Interval:    makeTimeWindowIntervalExpr(1, "minute"),
@@ -1649,29 +1579,13 @@ func TestConstructTimeWindowPromotesDateBoundaryRuntimeType(t *testing.T) {
 		ProjectList: []*plan.Expr{},
 		BindingTags: []int32{},
 		AggList: []*plan.Expr{
-			{
-				Typ: plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{
-						Obj:     function.AggSumOverloadID,
-						ObjName: "sum",
-					},
-					Args: []*plan.Expr{{
-						Typ: plan.Type{Id: int32(types.T_int64)},
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{RelPos: 0, ColPos: 1},
-						},
-					}},
-				}},
-			},
-			{
-				Typ:  plan.Type{Id: int32(types.T_datetime), NotNullable: true},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: plan2.TimeWindowStart}},
-			},
-			{
-				Typ:  plan.Type{Id: int32(types.T_datetime), NotNullable: true},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: plan2.TimeWindowEnd}},
-			},
+			plan.NewFunctionExpr(
+				plan.Type{Id: int32(types.T_int64)},
+				&plan.ObjectRef{Obj: function.AggSumOverloadID, ObjName: "sum"},
+				[]*plan.Expr{plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 1, "")},
+			),
+			plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), NotNullable: true}, 0, 0, plan2.TimeWindowStart),
+			plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), NotNullable: true}, 0, 0, plan2.TimeWindowEnd),
 		},
 	}
 
@@ -1828,10 +1742,7 @@ func TestDupOperatorAssignsSharedShuffleConsumerIndex(t *testing.T) {
 }
 
 func TestConstructShuffleOperatorForJoinSupportsColumnsAndExpressions(t *testing.T) {
-	left := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 3}},
-	}
+	left := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 3, "")
 	right := &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_varchar)},
 		Expr: &plan.Expr_F{F: &plan.Function{
@@ -1864,14 +1775,8 @@ func TestRangeShuffleJoinSingleBucketSkewedBatch(t *testing.T) {
 		rowCount  = 8192
 		bucketNum = int32(1)
 	)
-	left := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
-	right := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-	}
+	left := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
+	right := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, "")
 	node := &plan.Node{
 		OnList: []*plan.Expr{{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{left, right}}}}},
 		Stats: &plan.Stats{
@@ -2075,10 +1980,7 @@ func TestGetPercentileConfigRejectsInvalidVectors(t *testing.T) {
 }
 
 func TestValidateApproxPercentileExpr(t *testing.T) {
-	column := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_float64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-	}
+	column := plan.NewColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 1, "")
 	parameter := &plan.Expr{
 		Typ:  plan.Type{Id: int32(types.T_float64)},
 		Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
@@ -2086,21 +1988,13 @@ func TestValidateApproxPercentileExpr(t *testing.T) {
 
 	require.Error(t, validateApproxPercentileExpr(nil))
 	require.Error(t, validateApproxPercentileExpr(column))
-	literal := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_I64Val{I64Val: 1},
-		}},
-	}
+	literal := plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}})
 	require.NoError(t, validateApproxPercentileExpr(literal))
 	require.NoError(t, validateApproxPercentileExpr(parameter))
 }
 
 func TestValidateOrderedPercentileExpr(t *testing.T) {
-	column := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_float64)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-	}
+	column := plan.NewColExpr(plan.Type{Id: int32(types.T_float64)}, 0, 1, "")
 	parameter := &plan.Expr{
 		Typ:  plan.Type{Id: int32(types.T_float64)},
 		Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
@@ -2118,20 +2012,8 @@ func makeTimeWindowIntervalExpr(value int64, unit string) *plan.Expr {
 		Expr: &plan.Expr_List{
 			List: &plan.ExprList{
 				List: []*plan.Expr{
-					{
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{
-								Value: &plan.Literal_I64Val{I64Val: value},
-							},
-						},
-					},
-					{
-						Expr: &plan.Expr_Lit{
-							Lit: &plan.Literal{
-								Value: &plan.Literal_Sval{Sval: unit},
-							},
-						},
-					},
+					plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: value}}),
+					plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_Sval{Sval: unit}}),
 				},
 			},
 		},
@@ -2248,31 +2130,6 @@ func TestNullAwareHashJoinFieldsSurviveDupAndRemote(t *testing.T) {
 	dj := decoded.(*hashjoin.HashJoin)
 	require.True(t, dj.NullAwareOuter && dj.NullAwareList)
 	dj.Release()
-}
-
-// A null-aware RIGHT ANTI join on a reused shuffle keeps main's plain join
-// when its list key is unproven, or its outer key is unproven and a bucket
-// runs on another CN; the plan node itself keeps the facts.
-func TestNullAwareStaysPlainOnReuse(t *testing.T) {
-	node := &plan.Node{JoinType: plan.Node_ANTI, IsRightJoin: true}
-	for _, tc := range []struct {
-		outer, list, reuse, remote, plain bool
-	}{
-		{false, true, true, false, true},
-		{true, false, true, true, true},
-		{true, false, true, false, false},
-		{true, true, false, true, false},
-		{false, false, true, true, false},
-	} {
-		node.NullAwareOuter, node.NullAwareList = tc.outer, tc.list
-		require.Equal(t, tc.plain, nullAwareStaysPlainOnReuse(node, tc.reuse, tc.remote), "%+v", tc)
-	}
-	node.NullAwareOuter, node.NullAwareList = true, true
-	plain := plainNullAwareJoin(node)
-	require.False(t, plain.NullAwareOuter || plain.NullAwareList)
-	require.True(t, node.NullAwareOuter && node.NullAwareList)
-	node.IsRightJoin = false
-	require.False(t, nullAwareStaysPlainOnReuse(node, true, true), "a left ANTI join builds its list")
 }
 
 // The dedup join checks an assignment by the labels of its target, an ENUM or SET.

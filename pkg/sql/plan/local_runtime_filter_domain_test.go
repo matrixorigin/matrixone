@@ -23,8 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/stretchr/testify/require"
 )
 
@@ -142,12 +140,11 @@ func TestLocalRuntimeFilterDomainStatsAndCopy(t *testing.T) {
 }
 
 func TestLocalRuntimeFilterDomainParsedQuery(t *testing.T) {
-	stmt, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	stmt := mustPlanSQL(t, `
 		select l.l_orderkey from lineitem l
 		join partsupp ps on l.l_partkey = ps.ps_partkey and l.l_suppkey = ps.ps_suppkey
 		join part p on ps.ps_partkey = p.p_partkey
 		where p.p_name like '%green%'`)
-	require.NoError(t, err)
 	q := stmt.GetQuery()
 	for _, n := range q.Nodes {
 		if n.NodeType != planpb.Node_TABLE_SCAN {
@@ -232,14 +229,13 @@ func TestLocalDomainBoundPreparedPlanningSkipsPostFoldPass(t *testing.T) {
 	for _, bound := range []bool{false, true} {
 		reads := make([]int, 2)
 		for join := range 2 {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			ctx := &localDomainFoldContext{CompilerContext: mock.CurrentContext(), cache: NewStatsCache()}
 			sql := "select l.l_orderkey from lineitem l"
 			if join != 0 {
 				sql += " join part p on l.l_partkey = p.p_partkey"
 			}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			t.Cleanup(stmt.Free)
 			if bound {
 				plan, err := BuildPreparedExecutionPlan(ctx, stmt, nil, nil)
@@ -281,9 +277,8 @@ func TestLocalRuntimeFilterDomainOptimizedQ19(t *testing.T) {
 		{name: "prepared stays conservative", prepare: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
-			stmt, err := runOneStmt(mock, t, "select\n\tsum(l_extendedprice* (1 - l_discount)) as revenue\nfrom\n\tlineitem,\n\tpart\nwhere\n\t(\n\t\tp_partkey = l_partkey\n\t\tand p_brand = 'Brand#12'\n\t\tand p_container in ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG')\n\t\tand l_quantity >= 1 and l_quantity <= 1 + 10\n\t\tand p_size between 1 and 5\n\t\tand l_shipmode in ('AIR', 'AIR REG')\n\t\tand l_shipinstruct = 'DELIVER IN PERSON'\n\t)\n\tor\n\t(\n\t\tp_partkey = l_partkey\n\t\tand p_brand = 'Brand#23'\n\t\tand p_container in ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK')\n\t\tand l_quantity >= 10 and l_quantity <= 10 + 10\n\t\tand p_size between 1 and 10\n\t\tand l_shipmode in ('AIR', 'AIR REG')\n\t\tand l_shipinstruct = 'DELIVER IN PERSON'\n\t)\n\tor\n\t(\n\t\tp_partkey = l_partkey\n\t\tand p_brand = 'Brand#34'\n\t\tand p_container in ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG')\n\t\tand l_quantity >= 20 and l_quantity <= 20 + 10\n\t\tand p_size between 1 and 15\n\t\tand l_shipmode in ('AIR', 'AIR REG')\n\t\tand l_shipinstruct = 'DELIVER IN PERSON'\n\t)")
-			require.NoError(t, err)
+			mock := newTestOptimizer(t)
+			stmt := mustPlan(t, mock, "select\n\tsum(l_extendedprice* (1 - l_discount)) as revenue\nfrom\n\tlineitem,\n\tpart\nwhere\n\t(\n\t\tp_partkey = l_partkey\n\t\tand p_brand = 'Brand#12'\n\t\tand p_container in ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG')\n\t\tand l_quantity >= 1 and l_quantity <= 1 + 10\n\t\tand p_size between 1 and 5\n\t\tand l_shipmode in ('AIR', 'AIR REG')\n\t\tand l_shipinstruct = 'DELIVER IN PERSON'\n\t)\n\tor\n\t(\n\t\tp_partkey = l_partkey\n\t\tand p_brand = 'Brand#23'\n\t\tand p_container in ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK')\n\t\tand l_quantity >= 10 and l_quantity <= 10 + 10\n\t\tand p_size between 1 and 10\n\t\tand l_shipmode in ('AIR', 'AIR REG')\n\t\tand l_shipinstruct = 'DELIVER IN PERSON'\n\t)\n\tor\n\t(\n\t\tp_partkey = l_partkey\n\t\tand p_brand = 'Brand#34'\n\t\tand p_container in ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG')\n\t\tand l_quantity >= 20 and l_quantity <= 20 + 10\n\t\tand p_size between 1 and 15\n\t\tand l_shipmode in ('AIR', 'AIR REG')\n\t\tand l_shipinstruct = 'DELIVER IN PERSON'\n\t)")
 			q := stmt.GetQuery()
 			cache := NewStatsCache()
 			for _, n := range q.Nodes {

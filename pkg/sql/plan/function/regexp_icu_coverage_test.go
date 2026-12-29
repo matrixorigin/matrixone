@@ -43,27 +43,20 @@ func TestRegexp2FunctionEntryPointsPreserveNullSemantics(t *testing.T) {
 		{name: "not_regexp", fn: newOpBuiltInRegexp().builtInNotRegMatch, want: []bool{false, true, false, false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			caseRun := NewFunctionTestCase(
-				proc,
-				inputs,
+			checkFunction(t, proc, tc.fn,
 				NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, []bool{false, false, true, true}),
-				tc.fn,
+				inputs...,
 			)
-			succeed, info := caseRun.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 
 	likeInputs := append(append([]FunctionTestInput(nil), inputs...),
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"c", "c", "c", "c"}, nil))
-	like := NewFunctionTestCase(
-		proc,
-		likeInputs,
-		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false, false}, []bool{false, false, true, true}),
-		newOpBuiltInRegexp().builtInRegexpLike,
+	checkFunction(t, proc, newOpBuiltInRegexp().builtInRegexpLike,
+		NewFunctionTestResult(types.T_bool.ToType(), false,
+			[]bool{true, false, false, false}, []bool{false, false, true, true}),
+		likeInputs...,
 	)
-	succeed, info := like.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestRegexp2FunctionEntryPointsValidateICUPatternBeforeNull(t *testing.T) {
@@ -79,17 +72,11 @@ func TestRegexp2FunctionEntryPointsValidateICUPatternBeforeNull(t *testing.T) {
 		{name: "substr", fn: newOpBuiltInRegexp().builtInRegexpSubstr, want: types.T_varchar.ToType()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			caseRun := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{`(?=a)[`}, nil),
-				},
-				NewFunctionTestResult(tc.want, true, nil, nil),
-				tc.fn,
+			checkFunction(t, proc, tc.fn,
+				wantFunctionError(tc.want),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{`(?=a)[`}, nil),
 			)
-			succeed, info := caseRun.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }

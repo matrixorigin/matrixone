@@ -1,27 +1,62 @@
 name: MatrixOne ALL CI
+run-name: >-
+  ${{ github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id &&
+      format('PR #{0} {1} · {2}', github.event.number, github.event.action, github.event.pull_request.title) ||
+      format('PR {0} {1}', github.event.number, github.event.pull_request.title) }}
 
 on:
   pull_request_target:
     types: [ opened, synchronize, reopened, ready_for_review ]
-    # pull_request_target reads this entrypoint from the default branch.
     branches: [ main, 4.2-dev, v4.2.8-hotfix, '[0-9]+.[0-9]+*' ]
+  workflow_call:
+    outputs:
+      verified_attempt:
+        value: ${{ jobs.ci-required.outputs.verified_attempt }}
 
-concurrency: 
-  group: ${{ github.event.pull_request.head.repo.full_name}}/${{ github.event.pull_request.head.ref }}/${{ github.workflow }}
+concurrency:
+  # A delayed event for an old SHA must not cancel the current head before
+  # preflight. Cross-revision cleanup verifies the live PR in ci-cancellation.
+  group: >-
+    ${{ github.event.action == 'labeled' && format('ci-label-{0}', github.run_id) ||
+        (github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id &&
+         format('ci-main-{0}-{1}', github.event.number, github.event.pull_request.head.sha)) ||
+        format('{0}/{1}/{2}', github.event.pull_request.head.repo.full_name, github.event.pull_request.head.ref, github.workflow) }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  # Only fork syncs by Mergify can need the hosted external merge proof.
   preflight:
     name: CI preflight
-    runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    permissions:
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      ((github.event.action != 'labeled' &&
+        (github.workflow_ref == format('{0}/.github/workflows/entrypoint.yaml@refs/heads/{1}', github.repository, github.event.repository.default_branch) ||
+         github.workflow_ref == format('{0}/.github/workflows/entrypoint.yaml@refs/heads/{1}', github.repository, github.base_ref))) ||
+       (github.event.action == 'labeled' && github.base_ref == 'main' &&
+        github.workflow_ref == format('{0}/.github/workflows/approved-pr-ci.yml@refs/heads/main', github.repository) &&
+        vars.FORK_CI_REPOSITORY == github.repository_id && github.event.label.name == 'ci:run-approved' &&
+        github.event.sender.id == 37929162 && github.event.sender.type == 'Bot' &&
+        github.event.sender.login == 'mergify[bot]'))
+    runs-on: >-
+      ${{ github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id &&
+          github.event.action == 'synchronize' && github.event.sender.id == 37929162 &&
+          github.event.pull_request.head.repo.id != github.repository_id &&
+          'ubuntu-latest' || vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions: &read-admission
       contents: read
       pull-requests: read
+      issues: read
+      actions: read
+      checks: read
     outputs:
+      admission: ${{ steps.admit.outputs.revision }}
+      # Failed-only retries keep the previous preflight outputs. External
+      # revisions must revalidate approval before consuming any test pool.
+      allowed_attempt: ${{ startsWith(steps.admit.outputs.revision, 'external:') && github.run_attempt || 'any' }}
       pr_valid: ${{ steps.check_pr_valid.outputs.pull_valid }}
       scope: ${{ steps.scope.outputs.scope }}
       sdk_required: ${{ steps.scope.outputs.sdk_required }}
@@ -44,16 +79,10 @@ jobs:
             echo "- PR base SHA: ${PR_BASE_SHA}"
             echo "- PR head SHA: ${PR_HEAD_SHA}"
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: matrixorigin/CI/actions/pulls-content-check@main
-        id: check_pr_valid
-        with:
-          github_token: ${{ secrets.TOKEN_ACTION }}
-          title_for_find_issue: "Which issue(s) this PR fixes:"
-          title_for_find_content: "What this PR does / why we need it:"
-      # pull_request_target must execute only the classifier from the trusted
-      # commit that supplied this workflow, not from the PR head or a moving ref.
+      # Load admission and scope from the frozen workflow commit before
+      # using any credentials for the PR content check.
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        if: ${{ steps.check_pr_valid.outputs.pull_valid == 'true' && github.base_ref != '3.0-dev' }}
+        if: ${{ github.base_ref != '3.0-dev' }}
         with:
           fetch-depth: 1
           repository: ${{ github.repository }}
@@ -61,15 +90,39 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/ci
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        id: admit
+        if: github.base_ref == 'main' && vars.FORK_CI_REPOSITORY == github.repository_id
+        env:
+          FORK_CI_REPOSITORY: ${{ vars.FORK_CI_REPOSITORY }}
+        with:
+          script: |
+            const { admit } = require('./.github/ci/external-ci.cjs');
+            let pending;
+            const revision = await admit({ github, context, onPending: message => { pending = message; } });
+            core.setOutput('revision', revision);
+            if (!revision) {
+              if (pending) core.notice(pending);
+              await core.summary.addRaw(pending || 'Waiting for approval. A writer can review the current head and comment /ok-to-test followed by its full commit SHA.').write();
+            }
+      - uses: matrixorigin/CI/actions/pulls-content-check@main
+        id: check_pr_valid
+        if: github.base_ref != 'main' || vars.FORK_CI_REPOSITORY != github.repository_id || steps.admit.outputs.revision != ''
+        with:
+          github_token: ${{ secrets.TOKEN_ACTION }}
+          title_for_find_issue: "Which issue(s) this PR fixes:"
+          title_for_find_content: "What this PR does / why we need it:"
       - uses: actions/github-script@v7
         id: scope
         if: ${{ steps.check_pr_valid.outputs.pull_valid == 'true' && github.base_ref != '3.0-dev' }}
         env:
           FORCE_FULL: ${{ vars.CI_FORCE_FULL }}
+          ADMISSION: ${{ steps.admit.outputs.revision }}
         with:
           script: |
             const { resolveScope } = require('./.github/ci/change-scope.cjs');
-            const plan = await resolveScope({ github, context, forceFull: process.env.FORCE_FULL === 'true' });
+            const plan = await resolveScope({ github, context, admitted: Boolean(process.env.ADMISSION),
+              forceFull: process.env.FORCE_FULL === 'true' });
             core.setOutput('scope', plan.scope);
             core.setOutput('sdk_required', String(plan.sdk_required));
             await core.summary.addHeading('CI change scope').addRaw(`Selected: ${plan.scope}; SDK required: ${plan.sdk_required}`).write();
@@ -90,7 +143,7 @@ jobs:
         if: steps.shared_ut.outputs.enabled == 'true'
         with:
           repository: matrixorigin/CI
-          ref: cb38facbd2d9aa7717de131c35bbdd85f1962530
+          ref: f6bc6aa9b1aa5c12f3a538f4179be42501ce5676
           path: .shared-entry
           sparse-checkout: scripts/coverage_pr_entry.py
           sparse-checkout-cone-mode: false
@@ -110,6 +163,7 @@ jobs:
           CS_PR_METADATA_TOKEN: ${{ secrets.TOKEN_ACTION }}
           CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
           COVERAGE_ENABLE_4_2_DEV: ${{ github.base_ref == '4.2-dev' }}
+          COVERAGE_ADMISSION: ${{ steps.admit.outputs.revision }}
         run: PYTHONPATH="$GITHUB_WORKSPACE/.shared-reviewed/scripts" python3 .shared-entry/scripts/coverage_pr_entry.py
       - id: plan
         name: Assign both BVT groups
@@ -134,7 +188,7 @@ jobs:
   docs-check:
     name: Documentation whitespace check
     needs: preflight
-    if: ${{ needs.preflight.outputs.scope == 'docs' && github.base_ref != '3.0-dev' }}
+    if: ${{ needs.preflight.outputs.scope == 'docs' && github.base_ref != '3.0-dev' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -159,14 +213,14 @@ jobs:
   matrixone-shared-build:
     name: Matrixone Shared Build
     needs: [preflight]
-    if: ${{ needs.preflight.outputs.pr_valid == 'true' && contains(fromJSON('["full","bvt"]'), needs.preflight.outputs.scope) && github.base_ref != '3.0-dev' }}
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && contains(fromJSON('["full","bvt"]'), needs.preflight.outputs.scope) && github.base_ref != '3.0-dev' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     uses: matrixorigin/CI/.github/workflows/build-mo.yaml@main
 
   # ============ 非 3.0-dev 分支使用 @main ============
   matrixone-ci:
     name: Matrixone CI execution
     needs: [preflight]
-    if: ${{ needs.preflight.outputs.pr_valid == 'true' && contains(fromJSON('["full","ut"]'), needs.preflight.outputs.scope) && github.base_ref != '3.0-dev' && needs.preflight.outputs.shared_ut != 'true' }}
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && contains(fromJSON('["full","ut"]'), needs.preflight.outputs.scope) && github.base_ref != '3.0-dev' && needs.preflight.outputs.shared_ut != 'true' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     uses: matrixorigin/CI/.github/workflows/ci.yaml@main
     with:
       ut_parallel: 8
@@ -176,23 +230,24 @@ jobs:
   matrixone-ut-coverage:
     name: Matrixone UT Coverage execution
     needs: [preflight]
-    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' && needs.preflight.outputs.shared_ut != 'true' }}
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' && needs.preflight.outputs.shared_ut != 'true' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     # Only the GitHub-hosted single-group dispatcher uses actions:write.
     # The pinned reusable workflow narrows the test jobs to read.
     permissions:
       contents: read
       actions: write
     # Updating this pin on main rolls out Coverage to eligible main and 4.2-dev PRs together.
-    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@cb38facbd2d9aa7717de131c35bbdd85f1962530
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@f6bc6aa9b1aa5c12f3a538f4179be42501ce5676
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
+      admission: ${{ needs.preflight.outputs.admission }}
       enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
     secrets: inherit
 
   matrixone-ci-shared-sca:
     name: Matrixone SCA alongside shared UT
     needs: [preflight]
-    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && needs.preflight.outputs.shared_ut == 'true' }}
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && needs.preflight.outputs.shared_ut == 'true' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     uses: matrixorigin/CI/.github/workflows/ci.yaml@4b8413ca5a7428303387bb9479989ce0cdd6c4fd
     with:
       run_ut: false
@@ -201,7 +256,7 @@ jobs:
   matrixone-shared-ut:
     name: Matrixone shared CS Coverage and Race
     needs: [preflight]
-    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && needs.preflight.outputs.shared_ut == 'true' }}
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && needs.preflight.outputs.shared_ut == 'true' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     permissions:
       contents: read
       actions: write
@@ -215,7 +270,7 @@ jobs:
   matrixone-upgrade-ci:
     name: Matrixone Upgrade CI
     needs: [preflight]
-    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' }}
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     uses: matrixorigin/CI/.github/workflows/e2e-upgrade.yaml@main
     secrets: inherit
 
@@ -230,7 +285,7 @@ jobs:
   matrixone-compose-ci:
     name: Matrixone Compose CI execution
     needs: [preflight, matrixone-shared-build]
-    if: ${{ !cancelled() && needs.preflight.outputs.pr_valid == 'true' && contains(fromJSON('["full","bvt"]'), needs.preflight.outputs.scope) && needs.preflight.result == 'success' && needs.matrixone-shared-build.result != 'cancelled' && github.base_ref != '3.0-dev' }}
+    if: ${{ !cancelled() && needs.preflight.outputs.pr_valid == 'true' && contains(fromJSON('["full","bvt"]'), needs.preflight.outputs.scope) && needs.preflight.result == 'success' && needs.matrixone-shared-build.result != 'cancelled' && github.base_ref != '3.0-dev' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     uses: matrixorigin/CI/.github/workflows/e2e-compose-parallel.yaml@main
     with:
       bvt_group: ${{ needs.preflight.outputs.compose_group }}
@@ -241,7 +296,7 @@ jobs:
   matrixone-standalone-ci:
     name: Matrixone Standlone CI execution
     needs: [preflight, matrixone-shared-build]
-    if: ${{ !cancelled() && needs.preflight.outputs.pr_valid == 'true' && contains(fromJSON('["full","bvt"]'), needs.preflight.outputs.scope) && needs.preflight.result == 'success' && needs.matrixone-shared-build.result != 'cancelled' && github.base_ref != '3.0-dev' }}
+    if: ${{ !cancelled() && needs.preflight.outputs.pr_valid == 'true' && contains(fromJSON('["full","bvt"]'), needs.preflight.outputs.scope) && needs.preflight.result == 'success' && needs.matrixone-shared-build.result != 'cancelled' && github.base_ref != '3.0-dev' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     uses: matrixorigin/CI/.github/workflows/e2e-standalone-parallel.yaml@main
     with:
       bvt_group: ${{ needs.preflight.outputs.launch_group }}
@@ -253,7 +308,7 @@ jobs:
   python-sdk:
     name: Python SDK execution
     needs: preflight
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.sdk_required == 'true' && github.base_ref != '3.0-dev' }}
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.sdk_required == 'true' && github.base_ref != '3.0-dev' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     permissions:
       contents: read
     uses: ./.github/workflows/python-sdk.yml
@@ -261,19 +316,23 @@ jobs:
   matrixone-utils-ci:
     name: Matrixone Utils CI
     needs: preflight
-    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope != 'sdk' && github.base_ref != '3.0-dev' }}
+    if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope != 'sdk' && github.base_ref != '3.0-dev' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
+    permissions:
+      pull-requests: write
     uses: matrixorigin/CI/.github/workflows/utils-parallel.yaml@main
-    secrets: inherit
+    # GITHUB_TOKEN keeps size labels from triggering another pull_request_target run.
+    secrets:
+      TOKEN_ACTION: ${{ secrets.GITHUB_TOKEN }}
 
   matrixone-coverage-merge:
     name: Matrixone Coverage execution
     needs: [preflight, matrixone-ut-coverage, matrixone-shared-ut, matrixone-compose-ci, matrixone-standalone-ci]
-    if: ${{ !cancelled() && needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' }}
+    if: ${{ !cancelled() && needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' && (needs.preflight.outputs.allowed_attempt == 'any' || needs.preflight.outputs.allowed_attempt == github.run_attempt) }}
     permissions:
       contents: read
       pull-requests: read
       actions: read
-    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@cb38facbd2d9aa7717de131c35bbdd85f1962530
+    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@f6bc6aa9b1aa5c12f3a538f4179be42501ce5676
     with:
       prerequisites_ready: >-
         ${{ needs.preflight.result == 'success' &&
@@ -292,10 +351,13 @@ jobs:
   # One required check validates the selected suite as an AND gate; failed/cancelled/missing
   # prerequisites cannot become a green check through dependent-job skipping.
   ci-required:
-    name: CI Required
-    # Keep cancellation fail-closed. ci-cancellation.yml independently escalates
-    # cancellation of superseded runs if this always() job holds the group.
-    if: ${{ always() && github.base_ref != '3.0-dev' }}
+    # Even a skipped check named CI Required would satisfy branch protection.
+    name: ${{ needs.preflight.result != 'skipped' && github.event.action != 'labeled' && (needs.preflight.outputs.admission != '' || github.base_ref != 'main' || vars.FORK_CI_REPOSITORY != github.repository_id) && 'CI Required' || 'CI verification' }}
+    permissions: *read-admission
+    outputs:
+      # Only this gate decides which jobs are required, including after a BVT rebuild.
+      verified_attempt: ${{ job.status == 'success' && steps.verify.outcome == 'success' && github.run_attempt || '' }}
+    if: ${{ always() && github.base_ref != '3.0-dev' && needs.preflight.result != 'skipped' && (needs.preflight.outputs.admission != '' || (github.event.action != 'labeled' && (github.base_ref != 'main' || vars.FORK_CI_REPOSITORY != github.repository_id))) }}
     needs: [preflight, docs-check, python-sdk, matrixone-ci, matrixone-ut-coverage, matrixone-ci-shared-sca, matrixone-shared-ut, matrixone-compose-ci, matrixone-standalone-ci, matrixone-coverage-merge]
     runs-on: ${{ vars.CI_CONTROL_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -319,14 +381,25 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: .github/ci
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        id: verify
         env:
           SCOPE: ${{ needs.preflight.outputs.scope }}
+          FORK_CI_REPOSITORY: ${{ vars.FORK_CI_REPOSITORY }}
           JOB_RESULTS: ${{ toJSON(needs) }}
         with:
           script: |
             const { verifyResults } = require('./.github/ci/change-scope.cjs');
-            const message = verifyResults(process.env.SCOPE, JSON.parse(process.env.JOB_RESULTS));
+            const results = JSON.parse(process.env.JOB_RESULTS);
+            const approved = results.preflight.outputs.admission;
+            if (approved?.startsWith('external:') && results.preflight.outputs.allowed_attempt !== process.env.GITHUB_RUN_ATTEMPT) {
+              throw Error('Select Re-run all jobs to recheck approval for this external commit.');
+            }
+            const message = verifyResults(process.env.SCOPE, results);
+            if (approved) {
+              const { admit } = require('./.github/ci/external-ci.cjs');
+              if (await admit({ github, context }) !== approved) throw Error('CI admission changed');
+            }
             await core.summary.addRaw(message).write();
 
   # ============ 3.0-dev 分支使用 @release/3.0-dev ============

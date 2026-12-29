@@ -19,12 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
-	"github.com/prashantv/gostub"
 	"github.com/smartystreets/goconvey/convey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,8 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
-	"github.com/matrixorigin/matrixone/pkg/config"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -250,34 +247,16 @@ func Test_checkPitrValidOrNot_RejectsOtherAccountForScopedRestore(t *testing.T) 
 
 func Test_createPubByPitr(t *testing.T) {
 	convey.Convey("createPubByPitr success", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
+		ctx := attachTestRoutine(t, ses)
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
@@ -310,34 +289,16 @@ func Test_createPubByPitr(t *testing.T) {
 	})
 
 	convey.Convey("createPubByPitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
+		ctx := attachTestRoutine(t, ses)
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
@@ -352,34 +313,16 @@ func Test_createPubByPitr(t *testing.T) {
 	})
 
 	convey.Convey("createPubByPitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
+		ctx := attachTestRoutine(t, ses)
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
@@ -401,34 +344,16 @@ func Test_createPubByPitr(t *testing.T) {
 // certifying under a guess. The account-level replay above stays the proof
 // that a shape which certifies nothing never consults the mode.
 func Test_createPubByPitrTableScopeModeResolution(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
 
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	defer ses.Close()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+	bh, bhStub := stubBackgroundExec()
 	defer bhStub.Reset()
 
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
+	ctx := attachTestRoutine(t, ses)
 
-	ses.SetTenantInfo(&TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	})
+	ses.SetTenantInfo(GetBackgroundTenant())
 
 	ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
 	sql := getPubInfoWithPitr(ts, 0, "test")
@@ -470,8 +395,7 @@ func Test_getPubInfoWithPitrLayout(t *testing.T) {
 	require.Contains(t, pitrSQL, "database_name = 'db1'")
 
 	// The new-layout reader must parse a realistic row into the right fields.
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[pitrSQL] = newMrsForSqlForGetPubs([][]interface{}{
 		{int64(0), "sys", "pub01", "db1", uint64(42), "t1, t2", "acc01", "", "", uint64(1), uint64(2), ""},
 	})
@@ -492,1049 +416,210 @@ func Test_getPubInfoWithPitrLayout(t *testing.T) {
 	require.Equal(t, uint32(2), pubInfos[0].Creator)
 }
 
+const restorePolicySQL = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
+
+type pitrRestoreTest struct {
+	ctx  context.Context
+	ses  *Session
+	bh   *backgroundExecTest
+	stmt tree.RestorePitr
+	ts   int64
+}
+
+func newPitrRestoreTest(t *testing.T) *pitrRestoreTest {
+	t.Helper()
+	ses, bh, ctx := newPitrLifecycleTestSession(t)
+	ctx = defines.AttachAccountId(ctx, sysAccountID)
+	ts := time.Now().Add(-2 * time.Hour).Truncate(time.Second).UTC()
+	check, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
+	require.NoError(t, err)
+	bh.sql2result[catalog.FeatureRegistryCatalogGateSQL] = newMrsForSqlForShowDatabases([][]interface{}{{1}})
+	bh.sql2result[check] = newMrsForPitrRecord([][]interface{}{{"id"}})
+	return &pitrRestoreTest{
+		ctx: ctx, ses: ses, bh: bh, ts: ts.UnixNano(),
+		stmt: tree.RestorePitr{Level: tree.RESTORELEVELACCOUNT, Name: "pitr01", TimeStamp: ts.Format("2006-01-02 15:04:05 -07:00")},
+	}
+}
+
+func (r *pitrRestoreTest) policy(level tree.PitrLevel, id uint64, owner string) {
+	created := r.ts - int64(24*time.Hour)
+	r.bh.sql2result[restorePolicySQL] = newMrsForPitrRecord([][]interface{}{{
+		"id", "pitr01", uint64(0), created, created, level.String(), id, owner, "", "", id, uint8(1), "d",
+	}})
+}
+
+func (r *pitrRestoreTest) requireRollback(t *testing.T) error {
+	t.Helper()
+	_, err := doRestorePitr(r.ctx, r.ses, &r.stmt)
+	require.Error(t, err)
+	sqls := r.bh.executedSQLs
+	require.NotEmpty(t, sqls, "restore failed before transaction %v", err)
+	require.Equal(t, "begin;", sqls[0])
+	require.Equal(t, "rollback;", sqls[len(sqls)-1])
+	require.NotContains(t, sqls, "commit;")
+	return err
+}
+
+func (r *pitrRestoreTest) failAt(t *testing.T, query string) {
+	t.Helper()
+	fault := errors.New("injected failure at " + query)
+	r.bh.sql2err[query] = fault
+	require.ErrorIs(t, r.requireRollback(t), fault)
+	require.Contains(t, r.bh.executedSQLs, query)
+}
+
 func Test_doRestorePitr(t *testing.T) {
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(0),
-			"sys",
-			"",
-			"",
-			uint64(0),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckAccountWithPitr(ctx, ts, ses.GetTenantName())
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{}})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	// sys account
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(0),
-			"sys",
-			"",
-			"",
-			uint64(0),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, ses.GetTenantName())
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	// normal account
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "acc01",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(1),
-			"acc01",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	// normal account
-	// pitrRecord account name is not restore account name
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "acc01",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(0),
-			"sys",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	// db
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELDATABASE,
-			Name:  "pitr01",
-
-			AccountName:  "",
-			DatabaseName: "db01",
-			TimeStamp:    nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(0),
-			"sys",
-			"db01",
-			"",
-			uint64(0),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "sys")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys where db_name = 'db01'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d} where db_name = 'db01'", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	// table
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELTABLE,
-			Name:  "pitr01",
-
-			AccountName:  "",
-			DatabaseName: "db01",
-			TableName:    "tbl01",
-			TimeStamp:    nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(0),
-			"sys",
-			"db01",
-			"tbl01",
-			uint64(222222),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "sys")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys where db_name = 'db01' and table_name = 'tbl01'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d} where db_name = 'db01' and table_name = 'tbl01'", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckTableWithPitr(ctx, resovleTs, "db01", "tbl01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	// cluster pitr restore db
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELDATABASE,
-			Name:  "pitr01",
-
-			AccountName:  "",
-			DatabaseName: "db01",
-			TimeStamp:    nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"CLUSTER",
-			uint64(0),
-			"",
-			"",
-			"",
-			0,
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "sys")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys where db_name = 'db01'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d} where db_name = 'db01'", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	// cluster pitr restore table
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELTABLE,
-			Name:  "pitr01",
-
-			AccountName:  "",
-			DatabaseName: "db01",
-			TableName:    "tbl01",
-			TimeStamp:    nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"CLUSTER",
-			uint64(0),
-			"",
-			"",
-			"",
-			0,
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "sys")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys where db_name = 'db01' and table_name = 'tbl01'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d} where db_name = 'db01' and table_name = 'tbl01'", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckTableWithPitr(ctx, resovleTs, "db01", "tbl01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	// normal account
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName:    "acc01",
-			TimeStamp:      nanoTimeFormat(ts),
-			SrcAccountName: "sys",
-		}
-
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(1),
-			"acc01",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName:    "acc01",
-			TimeStamp:      nanoTimeFormat(ts),
-			SrcAccountName: "sys",
-		}
-
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"CLUSTER",
-			uint64(1),
-			"acc01",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
+	for _, tc := range []struct {
+		name  string
+		scope tree.RestoreLevel
+		table tree.Identifier
+		kind  string
+	}{
+		{"database", tree.RESTORELEVELDATABASE, "", "database restore"},
+		{"table", tree.RESTORELEVELTABLE, "tbl01", "table restore"},
+	} {
+		t.Run(tc.name+"/cluster policy rejected", func(t *testing.T) {
+			r := newPitrRestoreTest(t)
+			r.policy(tree.PITRLEVELCLUSTER, 0, "")
+			r.stmt.Level, r.stmt.DatabaseName, r.stmt.TableName = tc.scope, "db01", tc.table
+			require.ErrorContains(t, r.requireRollback(t), "is not allowed for "+tc.kind)
+		})
+		t.Run(tc.name+"/external table lookup", func(t *testing.T) {
+			r := newPitrRestoreTest(t)
+			r.policy(tree.PITRLEVELACCOUNT, 0, sysAccountName)
+			r.stmt.Level, r.stmt.DatabaseName, r.stmt.TableName = tc.scope, "db01", tc.table
+			account, err := getSqlForCheckAccountWithPitr(r.ctx, r.ts, sysAccountName)
+			require.NoError(t, err)
+			r.bh.sql2result[account] = newMrsForPitrRecord([][]interface{}{{uint64(0)}})
+			query := fmt.Sprintf("select relname, rel_createsql from mo_catalog.mo_tables {MO_TS = %d} where account_id = 0 and reldatabase = 'db01' and relkind = 'e'", r.ts)
+			if tc.table != "" {
+				query += " and relname = 'tbl01'"
+			}
+			r.failAt(t, query)
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		level  tree.PitrLevel
+		id     uint64
+		owner  string
+		source tree.Identifier
+		want   string
+	}{
+		{"implicit sys source", tree.PITRLEVELACCOUNT, 0, "sys", "", "can not restore sys account to new account acc01"},
+		{"explicit source requires cluster", tree.PITRLEVELACCOUNT, 1, "acc01", "sys", "the pitr level is not cluster"},
+		{"explicit sys source", tree.PITRLEVELCLUSTER, 0, "", "sys", "can not restore sys account to new account acc01"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newPitrRestoreTest(t)
+			r.policy(tc.level, tc.id, tc.owner)
+			r.stmt.AccountName, r.stmt.SrcAccountName = "acc01", tc.source
+			require.ErrorContains(t, r.requireRollback(t), tc.want)
+		})
+	}
 }
 
 func Test_doRestorePitrValid(t *testing.T) {
-	// sys account
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+	for _, created := range []string{"2024-05-34 00:00:00", "2024-05-21 00:00:00"} {
+		t.Run(created, func(t *testing.T) {
+			r := newPitrRestoreTest(t)
+			r.bh.sql2result[restorePolicySQL] = newMrsForPitrRecord([][]interface{}{{
+				"id", "pitr01", uint64(0), created, created, "ACCOUNT", uint64(0), "sys", "", "", uint64(0), uint8(1), "d",
+			}})
+			var numErr *strconv.NumError
+			require.ErrorAs(t, r.requireRollback(t), &numErr)
+			require.Equal(t, created, numErr.Num)
+		})
+	}
+}
 
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
+func Test_doRestorePitr_Account(t *testing.T) {
+	for _, stage := range []string{"lookup failed", "absent", "CDC schema unavailable", "CDC schema incomplete"} {
+		t.Run(stage, func(t *testing.T) {
+			r := newPitrRestoreTest(t)
+			r.policy(tree.PITRLEVELACCOUNT, 0, sysAccountName)
+			query, err := getSqlForCheckAccountWithPitr(r.ctx, r.ts, sysAccountName)
+			require.NoError(t, err)
+			switch stage {
+			case "lookup failed":
+				r.failAt(t, query)
+			case "absent":
+				r.bh.sql2result[query] = newMrsForPitrRecord(nil)
+				require.ErrorContains(t, r.requireRollback(t), "does not exists at timestamp")
+			default:
+				r.bh.sql2result[query] = newMrsForPitrRecord([][]interface{}{{uint64(0)}})
+				schema := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", r.ts)
+				if stage == "CDC schema unavailable" {
+					r.failAt(t, schema)
+					return
+				}
+				r.bh.sql2result[schema] = newMrsForRestoreStringRows([]string{"attname"}, nil)
+				require.ErrorContains(t, r.requireRollback(t), "incompatible schema")
+			}
+		})
+	}
+}
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
+func Test_RestoreOtherAccount(t *testing.T) {
+	for _, tc := range []struct {
+		level  tree.PitrLevel
+		source string
+		id     uint32
+		target tree.Identifier
+	}{
+		{tree.PITRLEVELACCOUNT, "acc01", 1, "acc01"},
+		{tree.PITRLEVELACCOUNT, "acc01", 1, "acc02"},
+		{tree.PITRLEVELACCOUNT, "acc02", 2, "acc01"},
+		{tree.PITRLEVELCLUSTER, "acc01", 1, "acc01"},
+		{tree.PITRLEVELCLUSTER, "acc01", 1, "acc02"},
+		{tree.PITRLEVELCLUSTER, "acc02", 2, "acc01"},
+	} {
+		name := fmt.Sprintf("%s/%s to %s", tc.level, tc.source, tc.target)
+		for _, stage := range []string{"account lookup", "CDC lookup", "pending CDC tasks"} {
+			t.Run(name+"/"+stage, func(t *testing.T) {
+				r := newPitrRestoreTest(t)
+				r.stmt.AccountName = tc.target
+				if tc.level == tree.PITRLEVELCLUSTER {
+					r.policy(tc.level, 0, "")
+					r.stmt.SrcAccountName = tree.Identifier(tc.source)
+				} else {
+					r.policy(tc.level, uint64(tc.id), tc.source)
+				}
+				query := fmt.Sprintf("select account_id, account_name, admin_name, comments from mo_catalog.mo_account {MO_TS = %d } where account_name = '%s';", r.ts, tc.source)
+				if stage == "account lookup" {
+					r.failAt(t, query)
+					return
+				}
+				r.bh.sql2result[query] = newMrsForPitrRecord([][]interface{}{{uint64(tc.id), tc.source, "root", ""}})
+				tasks := registerEmptyHistoricalCDCTasks(r.bh, r.ts, tc.id)
+				if stage == "CDC lookup" {
+					r.failAt(t, tasks)
+					return
+				}
+				r.bh.sql2result[tasks] = newMrsForRestoreStringRows([]string{"1"}, [][]interface{}{{"1"}})
+				require.ErrorContains(t, r.requireRollback(t), "CDC tasks at the restore point")
+			})
 		}
-		ses.SetTenantInfo(tenant)
+	}
+}
 
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
+func TestRestoreSystemDatabaseCloneFailure(t *testing.T) {
+	_, bh, ctx := newPitrLifecycleTestSession(t)
+	ctx = defines.AttachAccountId(ctx, sysAccountID)
+	const ts = int64(123)
+	tables := buildTableInfoListSQL(moCatalog, "", timestamp.Timestamp{PhysicalTime: ts}, sysAccountID)
+	bh.sql2result[tables] = newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{{"mo_user", "BASE TABLE", "r", ""}})
+	master := fmt.Sprintf(checkTableIsMasterFormat, quoteSQLStringLiteral(moCatalog), quoteSQLStringLiteral("mo_user"))
+	bh.sql2result[master] = newMrsForRestoreStringRows([]string{"db_name", "table_name"}, nil)
+	// Only a cross-account restore clones by snapshot name.
+	byTime := errors.New("timestamp clone failed")
+	byName := errors.New("named snapshot clone failed")
+	bh.sql2err[restoreTableDataByTsSQL(moCatalog, "mo_user", ts)] = byTime
+	bh.sql2err[restoreTableDataByNameSQL(moCatalog, "mo_user", "pitr01")] = byName
 
-			AccountName: "",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			"2024-05-34 00:00:00",
-			"2024-05-34 00:00:00",
-			"ACCOUNT",
-			uint64(0),
-			"sys",
-			"",
-			"",
-			uint64(0),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, ses.GetTenantName())
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			types.CurrentTimestamp().String2(time.UTC, 0),
-			types.CurrentTimestamp().String2(time.UTC, 0),
-			"ACCOUNT",
-			uint64(0),
-			"sys",
-			"",
-			"",
-			uint64(0),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, ses.GetTenantName())
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
+	require.ErrorIs(t, restoreSystemDatabaseWithPitr(ctx, "", bh, "pitr01", ts, sysAccountID), byTime)
+	require.ErrorIs(t, restoreSystemDatabase(ctx, "", bh, "pitr01", sysAccountID, ts, sysAccountID), byTime)
+	require.ErrorIs(t, restoreSystemDatabase(ctx, "", bh, "pitr01", 42, ts, sysAccountID), byName)
 }
 
 func TestGetSqlForCheckPitrDup(t *testing.T) {
@@ -1627,1162 +712,18 @@ func TestGetSqlForCheckPitrDup(t *testing.T) {
 	}
 }
 
-func Test_doRestorePitr_Account(t *testing.T) {
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(0),
-			"sys",
-			"",
-			"",
-			uint64(0),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, ses.GetTenantName())
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d}", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = "show databases"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("show databases {MO_TS = %d}", resovleTs)
-		mrs = newMrsForSqlForShowDatabases([][]interface{}{
-			{"db1"},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db1")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = 'db1' and account_id = 0", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{{"db1", "create database db1;", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where 1=1 and database_name = 'db1'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-
-		sql = fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral("db1"), quoteSQLStringLiteral("db1"))
-		mrs = newMrsForPitrRecord([][]interface{}{{"db2"}})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-}
-
-func Test_doRestorePitr_Account_Sys_Restore_Normal(t *testing.T) {
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "acc01",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(1),
-			"acc01",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"1"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d}", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = "show databases"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("show databases {MO_TS = %d}", resovleTs)
-		mrs = newMrsForSqlForShowDatabases([][]interface{}{
-			{"db1"},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db1")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = 'db1' and account_id = 0", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{{"db1", "create database db1;", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where 1=1 and database_name = 'db1'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-}
-
-func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new(t *testing.T) {
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "acc01",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(2),
-			"acc02",
-			"",
-			"",
-			uint64(2),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc02")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"1"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1 and account_name = 'acc01'"
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "open", uint64(1), nil}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d}", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = "show databases"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("show databases {MO_TS = %d}", resovleTs)
-		mrs = newMrsForSqlForShowDatabases([][]interface{}{
-			{"db1"},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db1")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = 'db1' and account_id = 0", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{{"db1", "create database db1;", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where 1=1 and database_name = 'db1'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "acc01",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(2),
-			"acc02",
-			"",
-			"",
-			uint64(2),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc02")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"1"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d}", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = "show databases"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("show databases {MO_TS = %d}", resovleTs)
-		mrs = newMrsForSqlForShowDatabases([][]interface{}{
-			{"db1"},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db1")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = 'db1' and account_id = 0", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{{"db1", "create database db1;", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where 1=1 and database_name = 'db1'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-}
-
-func Test_doRestorePitr_Account_Sys_Restore_Normal_Using_cluster(t *testing.T) {
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName:    "acc01",
-			SrcAccountName: "acc01",
-			TimeStamp:      nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"CLUSTER",
-			uint64(1),
-			"",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"1"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1 and account_name = 'acc01'"
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "open", uint64(1), nil}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d}", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = "show databases"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("show databases {MO_TS = %d}", resovleTs)
-		mrs = newMrsForSqlForShowDatabases([][]interface{}{
-			{"db1"},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db1")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = 'db1' and account_id = 0", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{{"db1", "create database db1;", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where 1=1 and database_name = 'db1'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName:    "acc01",
-			SrcAccountName: "acc01",
-			TimeStamp:      nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"CLUSTER",
-			uint64(1),
-			"",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc01")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"1"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d}", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = "show databases"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("show databases {MO_TS = %d}", resovleTs)
-		mrs = newMrsForSqlForShowDatabases([][]interface{}{
-			{"db1"},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db1")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = 'db1' and account_id = 0", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{{"db1", "create database db1;", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where 1=1 and database_name = 'db1'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-}
-
-func Test_doRestorePitr_Account_Sys_Restore_Normal_To_new_Using_cluster(t *testing.T) {
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName:    "acc01",
-			SrcAccountName: "acc02",
-			TimeStamp:      nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"CLUSTER",
-			uint64(1),
-			"",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc02")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"1"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1 and account_name = 'acc01'"
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "open", uint64(1), nil}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1 and account_name = 'acc02'"
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(2), "acc01", "open", uint64(1), nil}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d}", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = "show databases"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("show databases {MO_TS = %d}", resovleTs)
-		mrs = newMrsForSqlForShowDatabases([][]interface{}{
-			{"db1"},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db1")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = 'db1' and account_id = 0", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{{"db1", "create database db1;", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where 1=1 and database_name = 'db1'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName:    "acc01",
-			SrcAccountName: "acc02",
-			TimeStamp:      nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"CLUSTER",
-			uint64(1),
-			"",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc02")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"1"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1 and account_name = 'acc02'"
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(2), "acc01", "open", uint64(1), nil}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d}", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = "show databases"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("show databases {MO_TS = %d}", resovleTs)
-		mrs = newMrsForSqlForShowDatabases([][]interface{}{
-			{"db1"},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db1")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = 'db1' and account_id = 0", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{{"db1", "create database db1;", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where 1=1 and database_name = 'db1'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName:    "acc01",
-			SrcAccountName: "acc02",
-			TimeStamp:      nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"CLUSTER",
-			uint64(1),
-			"",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-		sql, err = getSqlForCheckAccountWithPitr(ctx, resovleTs, "acc02")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"1"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1 and account_name = 'acc01'"
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "open", uint64(1), nil}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys {MO_TS = %d}", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = "show databases"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("show databases {MO_TS = %d}", resovleTs)
-		mrs = newMrsForSqlForShowDatabases([][]interface{}{
-			{"db1"},
-		})
-		bh.sql2result[sql] = mrs
-
-		sql, err = getSqlForCheckDatabaseWithPitr(ctx, resovleTs, "db1")
-		assert.NoError(t, err)
-		mrs = newMrsForPitrRecord([][]interface{}{{"0"}})
-		bh.sql2result[sql] = mrs
-
-		sql = fmt.Sprintf("select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = 'db1' and account_id = 0", resovleTs)
-		mrs = newMrsForPitrRecord([][]interface{}{{"db1", "create database db1;", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select pub_name, database_name, database_id, table_list, account_list, created_time, update_time, owner, creator, comment from mo_catalog.mo_pubs where 1=1 and database_name = 'db1'"
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		sql = buildTableInfoListSQL("db1", "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForPitrRecord([][]interface{}{})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-
-		sql = buildTableInfoListSQL(moCatalog, "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
-			{"mo_user", "BASE TABLE", "r"},
-		})
-		bh.sql2result[sql] = mrs
-
-		masterSQL := fmt.Sprintf(checkTableIsMasterFormat,
-			quoteSQLStringLiteral(moCatalog), quoteSQLStringLiteral("mo_user"))
-		bh.sql2result[masterSQL] = newMrsForRestoreStringRows([]string{"db_name", "table_name"}, nil)
-
-		// CLONE owns the historical schema lookup; inject its failure rather
-		// than relying on an absent result for a redundant SHOW CREATE.
-		cloneSQL := restoreTableDataByTsSQL(moCatalog, "mo_user", resovleTs)
-		cloneFailure := moerr.NewInternalErrorNoCtx("catalog clone failed")
-		bh.sql2err[cloneSQL] = cloneFailure
-		err = restoreSystemDatabaseWithPitr(ctx, "", bh, "pitr01", resovleTs, 0)
-		assert.ErrorIs(t, err, cloneFailure)
-
-		sql = buildTableInfoListSQL(moCatalog, "", timestamp.Timestamp{PhysicalTime: resovleTs}, uint32(sysAccountID))
-		mrs = newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, [][]interface{}{
-			{"mo_user", "BASE TABLE", "r"},
-		})
-		bh.sql2result[sql] = mrs
-
-		err = restoreSystemDatabase(ctx, "", bh, "pitr01", 0, resovleTs, 0)
-		assert.Error(t, err)
-	})
-}
-
 func Test_doCreatePitr(t *testing.T) {
 	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
+		ctx := attachTestRoutine(t, ses)
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		stmt := &tree.CreatePitr{
@@ -2795,11 +736,6 @@ func Test_doCreatePitr(t *testing.T) {
 
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
 
 		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
 		assert.NoError(t, err)
@@ -2895,34 +831,16 @@ func Test_doCreatePitr(t *testing.T) {
 
 func Test_RestorePitrBadTimeStamp(t *testing.T) {
 	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		_, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
+		ctx := attachTestRoutine(t, ses)
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		stmt := &tree.RestorePitr{
@@ -2941,196 +859,33 @@ func Test_RestorePitrBadTimeStamp(t *testing.T) {
 }
 
 func Test_RestorePitrFaultTolerance(t *testing.T) {
-	convey.Convey("doRestorePitr BackgroundExec.Exec('begin')", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		stmt := &tree.RestorePitr{
-			Level:     tree.RESTORELEVELACCOUNT,
-			Name:      "pitr01",
-			TimeStamp: "2024-05-21 00:00:00",
-		}
-
-		_, err := doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
+	check, err := getSqlForCheckPitr(t.Context(), "pitr01", sysAccountID)
+	require.NoError(t, err)
+	t.Run("begin fails", func(t *testing.T) {
+		r := newPitrRestoreTest(t)
+		fault := errors.New("begin failed")
+		r.bh.sql2err["begin;"] = fault
+		_, err := doRestorePitr(r.ctx, r.ses, &r.stmt)
+		require.ErrorIs(t, err, fault)
+		require.Equal(t, []string{"begin;"}, r.bh.executedSQLs)
 	})
-
-	convey.Convey("doRestorePitr check Pitr", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		stmt := &tree.RestorePitr{
-			Level:     tree.RESTORELEVELACCOUNT,
-			Name:      "pitr01",
-			TimeStamp: "2024-05-21 00:00:00",
-		}
-
-		_, err := doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
+	t.Run("policy lookup fails", func(t *testing.T) {
+		newPitrRestoreTest(t).failAt(t, check)
 	})
-
-	convey.Convey("doRestorePitr check Pitr database name", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		stmt := &tree.RestorePitr{
-			Level:     tree.RESTORELEVELACCOUNT,
-			Name:      "pitr01",
-			TimeStamp: "2024-05-21 00:00:00",
-		}
-
-		_, err := doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
+	t.Run("missing policy", func(t *testing.T) {
+		r := newPitrRestoreTest(t)
+		r.bh.sql2result[check] = newMrsForPitrRecord(nil)
+		require.ErrorContains(t, r.requireRollback(t), "pitr pitr01 does not exist")
 	})
-
-	convey.Convey("doRestorePitr check Pitr is legal", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		stmt := &tree.RestorePitr{
-			Level:     tree.RESTORELEVELACCOUNT,
-			Name:      "pitr01",
-			TimeStamp: "2024-05-21 00:00:00",
-		}
-
-		_, err := doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
+	t.Run("system database", func(t *testing.T) {
+		r := newPitrRestoreTest(t)
+		r.stmt.Level, r.stmt.DatabaseName = tree.RESTORELEVELDATABASE, "mo_catalog"
+		require.ErrorContains(t, r.requireRollback(t), "database mo_catalog can not be restore")
+	})
+	t.Run("incompatible policy", func(t *testing.T) {
+		r := newPitrRestoreTest(t)
+		r.policy(tree.PITRLEVELDATABASE, 0, sysAccountName)
+		require.ErrorContains(t, r.requireRollback(t), "not allowed for account restore")
 	})
 }
 
@@ -3179,42 +934,19 @@ func TestCheckDbIsSubDb(t *testing.T) {
 
 func Test_restoreViews(t *testing.T) {
 	convey.Convey("restoreViews", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
+		ctx := attachTestRoutine(t, ses)
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
 
 		var (
 			err         error
@@ -3284,34 +1016,16 @@ func Test_restoreViews(t *testing.T) {
 
 func Test_restoreViewsSkipMissingDependency(t *testing.T) {
 	convey.Convey("restoreViews skips missing dependency for clone", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
+		ctx := attachTestRoutine(t, ses)
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
@@ -3413,43 +1127,20 @@ func Test_canSkipRestoreViewError(t *testing.T) {
 
 func Test_restoreViewsWithPitr(t *testing.T) {
 	convey.Convey("restoreViewsWithPitr", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
+		ctx := attachTestRoutine(t, ses)
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
 		ses.GetTxnCompileCtx().SetExecCtx(&ExecCtx{reqCtx: ctx, ses: ses})
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
 
 		viewMap := map[string]*tableInfo{}
 		err := restoreViewsWithPitr(ctx, ses, bh, "sp01", 0, viewMap, "sys", 0)
@@ -3479,401 +1170,16 @@ func Test_restoreViewsWithPitr(t *testing.T) {
 	})
 }
 
-func Test_RestoreOtherAccount(t *testing.T) {
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "acc01",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(1),
-			"acc01",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-
-		sql = fmt.Sprintf("select account_id, account_name, admin_name, comments from mo_catalog.mo_account {MO_TS = %d } where account_name = '%s';", resovleTs, "acc01")
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "root", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1 and account_name = 'acc01'"
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "open", uint64(1), nil}})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName: "acc02",
-			TimeStamp:   nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"ACCOUNT",
-			uint64(1),
-			"acc01",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-
-		sql = fmt.Sprintf("select account_id, account_name, admin_name, comments from mo_catalog.mo_account {MO_TS = %d } where account_name = '%s';", resovleTs, "acc01")
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "root", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1 and account_name = 'acc01'"
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "open", uint64(1), nil}})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName:    "acc01",
-			SrcAccountName: "acc01",
-			TimeStamp:      nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"CLUSTER",
-			uint64(1),
-			"acc01",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-
-		sql = fmt.Sprintf("select account_id, account_name, admin_name, comments from mo_catalog.mo_account {MO_TS = %d } where account_name = '%s';", resovleTs, "acc01")
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "root", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1 and account_name = 'acc01'"
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "open", uint64(1), nil}})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-
-	convey.Convey("doRestorePitr fail", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		ses := newTestSession(t, ctrl)
-		defer ses.Close()
-
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-		defer bhStub.Reset()
-
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
-
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses.SetTenantInfo(tenant)
-
-		ts := time.Now().Add(time.Duration(-2) * time.Hour).UnixNano()
-		stmt := &tree.RestorePitr{
-			Level: tree.RESTORELEVELACCOUNT,
-			Name:  "pitr01",
-
-			AccountName:    "acc02",
-			SrcAccountName: "acc01",
-			TimeStamp:      nanoTimeFormat(ts),
-		}
-
-		ses.SetTenantInfo(tenant)
-		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
-
-		//no result set
-		bh.sql2result["begin;"] = nil
-		bh.sql2result["commit;"] = nil
-		bh.sql2result["rollback;"] = nil
-
-		sql, err := getSqlForCheckPitr(ctx, "pitr01", sysAccountID)
-		assert.NoError(t, err)
-		mrs := newMrsForPitrRecord([][]interface{}{{"018ee4cd-5991-7caa-b75d-f9290144bd9f"}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select * from mo_catalog.mo_pitr where pitr_name = 'pitr01' and create_account = 0"
-		mrs = newMrsForPitrRecord([][]interface{}{{
-			"018ee4cd-5991-7caa-b75d-f9290144bd9f",
-			"pitr01",
-			uint64(0),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			time.Now().UnixNano() - 60*24*time.Hour.Nanoseconds(),
-			"CLUSTER",
-			uint64(1),
-			"acc01",
-			"",
-			"",
-			uint64(1),
-			uint8(1),
-			"d",
-		}})
-		bh.sql2result[sql] = mrs
-
-		resovleTs, err := doResolveTimeStamp(stmt.TimeStamp)
-		assert.NoError(t, err)
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-
-		sql = fmt.Sprintf("select account_id, account_name, admin_name, comments from mo_catalog.mo_account {MO_TS = %d } where account_name = '%s';", resovleTs, "acc01")
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "root", ""}})
-		bh.sql2result[sql] = mrs
-
-		sql = "select account_id, account_name, status, version, suspended_time from mo_catalog.mo_account where 1=1 and account_name = 'acc01'"
-		mrs = newMrsForPitrRecord([][]interface{}{{uint64(1), "acc01", "open", uint64(1), nil}})
-		bh.sql2result[sql] = mrs
-
-		_, err = doRestorePitr(ctx, ses, stmt)
-		assert.Error(t, err)
-	})
-}
-
 func newPitrLifecycleTestSession(
 	t *testing.T,
 ) (*Session, *backgroundExecTest, context.Context) {
 	t.Helper()
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
-	bh := &backgroundExecTest{}
-	bh.init()
+	ses := newTestSession(t)
+	t.Cleanup(ses.Close)
+	bh, stub := stubBackgroundExec()
+	t.Cleanup(stub.Reset)
 	registerEmptyHistoricalLineageResults(bh)
-	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
-	t.Cleanup(func() {
-		bhStub.Reset()
-		ses.Close()
-		ctrl.Finish()
-	})
-
-	pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-	pu.SV.SetDefaultValues()
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ctx := context.WithValue(context.Background(), config.ParameterUnitKey, pu)
-	rm, _ := NewRoutineManager(ctx, "")
-	ses.rm = rm
-	ses.SetTenantInfo(&TenantInfo{
-		Tenant:        sysAccountName,
-		User:          rootName,
-		DefaultRole:   moAdminRoleName,
-		TenantID:      sysAccountID,
-		UserID:        rootID,
-		DefaultRoleID: moAdminRoleID,
-	})
-
-	bh.sql2result["begin;"] = nil
-	bh.sql2result["commit;"] = nil
-	bh.sql2result["rollback;"] = nil
+	ctx := attachTestRoutine(t, ses)
 	return ses, bh, ctx
 }
 
@@ -3918,9 +1224,7 @@ func registerPitrRecordResultWithStatus(
 	}
 	mrs := newMrsForPitrRecord(nil)
 	if pitrStatus != nil {
-		statusColumn := &MysqlColumn{}
-		statusColumn.SetName("pitr_status")
-		statusColumn.SetColumnType(defines.MYSQL_TYPE_TINY)
+		statusColumn := resultColumn("pitr_status", defines.MYSQL_TYPE_TINY)
 		mrs.AddColumn(statusColumn)
 		row = append(row, *pitrStatus)
 	}
@@ -4158,16 +1462,15 @@ func TestPitrMutationUsesLifecycleOwnerTxn(t *testing.T) {
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
+
 			ctx := context.Background()
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			defer ses.Close()
 			ses.SetTenantInfo(&TenantInfo{
 				Tenant:      sysAccountName,
 				DefaultRole: moAdminRoleName,
 			})
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			beginErr := errors.New("begin failed")
 			bh.sql2err["begin;"] = beginErr
 			oldNewBackgroundExec := NewBackgroundExec
@@ -4248,34 +1551,16 @@ func Test_unservableViewErrorIsIdentifiable(t *testing.T) {
 // Test_unservableViewErrorIsIdentifiable, which is what both paths key on.
 func Test_restoreViewsSkipsUnservableView(t *testing.T) {
 	convey.Convey("restoreViews skips a view that can never run", t, func() {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
 
-		ses := newTestSession(t, ctrl)
+		ses := newTestSession(t)
 		defer ses.Close()
 
-		bh := &backgroundExecTest{}
-		bh.init()
-
-		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		bh, bhStub := stubBackgroundExec()
 		defer bhStub.Reset()
 
-		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
-		pu.SV.SetDefaultValues()
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ctx := context.WithValue(context.TODO(), config.ParameterUnitKey, pu)
-		rm, _ := NewRoutineManager(ctx, "")
-		ses.rm = rm
+		ctx := attachTestRoutine(t, ses)
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
+		tenant := GetBackgroundTenant()
 		ses.SetTenantInfo(tenant)
 		ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(sysAccountID))
 
@@ -4359,9 +1644,8 @@ func Test_restoreViewsSkipsUnservableView(t *testing.T) {
 // near-verbatim copies, and the third never got the tolerance at all — a cluster restore
 // still aborted on a view the other two skipped.
 func Test_markUnservableViewInSort(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	ctx := context.Background()
 
@@ -4403,9 +1687,8 @@ func Test_markUnservableViewInSort(t *testing.T) {
 
 // Test_skipUnservableViewInRestore: a marked view is left ENTIRELY alone by the create loop.
 func Test_skipUnservableViewInRestore(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 
 	require.True(t, skipUnservableViewInRestore(ses, "sp01",

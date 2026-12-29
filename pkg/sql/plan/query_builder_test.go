@@ -51,13 +51,7 @@ func TestChooseRowCarrier(t *testing.T) {
 		return &plan.Expr{Typ: plan.Type{Id: int32(typ), Width: width}}
 	}
 	makeAgg := func(name string, typ types.T, width int32, args ...*plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(typ), Width: width},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: aggObjectRef(name),
-				Args: args,
-			}},
-		}
+		return plan.NewFunctionExpr(plan.Type{Id: int32(typ), Width: width}, aggObjectRef(name), args)
 	}
 
 	t.Run("fixed width before varlen", func(t *testing.T) {
@@ -150,7 +144,7 @@ func TestChooseRowCarrier(t *testing.T) {
 }
 
 func TestLegacySourceTableFailsClosed(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.dbs["db"] = true
 	mock.ctxt.objects["src"] = &plan.ObjectRef{DbName: "db", ObjName: "src", Obj: 42}
 	mock.ctxt.tables["src"] = &plan.TableDef{
@@ -164,7 +158,7 @@ func TestLegacySourceTableFailsClosed(t *testing.T) {
 }
 
 func TestMongoDBExternalScanPruningKeepsResidualColumnsAndPlansPushdown(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.dbs["telemetry_source"] = true
 	mock.ctxt.objects["events_external"] = &plan.ObjectRef{DbName: "telemetry_source", ObjName: "events_external", Obj: 42}
 	mapping := sqlmongodb.TableMapping{
@@ -185,9 +179,7 @@ func TestMongoDBExternalScanPruningKeepsResidualColumnsAndPlansPushdown(t *testi
 		},
 	}
 
-	logicPlan, err := runOneStmt(mock, t,
-		"select count(*) from telemetry_source.events_external where ts >= '2026-07-27 10:55:00' and ts < '2026-07-27 11:02:00'")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "select count(*) from telemetry_source.events_external where ts >= '2026-07-27 10:55:00' and ts < '2026-07-27 11:02:00'")
 	var scanNode *plan.Node
 	for _, node := range logicPlan.GetQuery().Nodes {
 		if node.NodeType == plan.Node_EXTERNAL_SCAN {
@@ -206,7 +198,7 @@ func TestMongoDBExternalScanPruningKeepsResidualColumnsAndPlansPushdown(t *testi
 
 func TestMongoDBExternalScanAddsHiddenQuerySelectorColumn(t *testing.T) {
 	newMock := func() *MockOptimizer {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.dbs["telemetry_source"] = true
 		mock.ctxt.objects["events_external"] = &plan.ObjectRef{
 			DbName: "telemetry_source", ObjName: "events_external", Obj: 42,
@@ -242,9 +234,7 @@ func TestMongoDBExternalScanAddsHiddenQuerySelectorColumn(t *testing.T) {
 	}
 
 	t.Run("hidden from select star but retained for selector", func(t *testing.T) {
-		logicalPlan, err := runOneStmt(newMock(), t,
-			`select * from telemetry_source.events_external where __mo_query = '{"filter":{"device_id":"pump-1"}}'`)
-		require.NoError(t, err)
+		logicalPlan := mustPlan(t, newMock(), `select * from telemetry_source.events_external where __mo_query = '{"filter":{"device_id":"pump-1"}}'`)
 		scanNode := findScan(t, logicalPlan)
 		require.NotEmpty(t, scanNode.TableDef.Cols)
 		queryColumn := scanNode.TableDef.Cols[len(scanNode.TableDef.Cols)-1]
@@ -257,9 +247,7 @@ func TestMongoDBExternalScanAddsHiddenQuerySelectorColumn(t *testing.T) {
 	})
 
 	t.Run("explicit projection remains addressable", func(t *testing.T) {
-		logicalPlan, err := runOneStmt(newMock(), t,
-			`select __mo_query from telemetry_source.events_external where __mo_query = '{"pipeline":[{"$count":"measurement"}]}'`)
-		require.NoError(t, err)
+		logicalPlan := mustPlan(t, newMock(), `select __mo_query from telemetry_source.events_external where __mo_query = '{"pipeline":[{"$count":"measurement"}]}'`)
 		scanNode := findScan(t, logicalPlan)
 		require.Len(t, scanNode.TableDef.Cols, 1)
 		require.Equal(t, catalog.ExternalQuery, scanNode.TableDef.Cols[0].Name)
@@ -288,9 +276,7 @@ func TestMongoDBExternalScanAddsHiddenQuerySelectorColumn(t *testing.T) {
 			}},
 		}
 
-		logicalPlan, err := runOneStmt(mock, t,
-			`select __mo_query from telemetry_source.events_external where __mo_query = 'legacy-value'`)
-		require.NoError(t, err)
+		logicalPlan := mustPlan(t, mock, `select __mo_query from telemetry_source.events_external where __mo_query = 'legacy-value'`)
 		scanNode := findScan(t, logicalPlan)
 		require.Len(t, scanNode.TableDef.Cols, 1)
 		require.Equal(t, uint64(7), scanNode.TableDef.Cols[0].ColId)
@@ -302,7 +288,7 @@ func TestMongoDBExternalScanAddsHiddenQuerySelectorColumn(t *testing.T) {
 
 func TestMongoDBExternalScanRejectsInvalidCatalogState(t *testing.T) {
 	newMock := func(createSQL string) *MockOptimizer {
-		mock := NewMockOptimizer(false, newPlanTestProcess(t))
+		mock := newTestOptimizer(t)
 		mock.ctxt.dbs["telemetry_source"] = true
 		mock.ctxt.objects["events_external"] = &plan.ObjectRef{
 			DbName: "telemetry_source", ObjName: "events_external", Obj: 42,
@@ -386,10 +372,7 @@ func findMongoDBScanNode(logicPlan *Plan) *plan.Node {
 
 func TestCanPruneSampleExprs(t *testing.T) {
 	makeCol := func(tag, pos int32, notNullable bool) *plan.Expr {
-		return &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64), NotNullable: notNullable},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: pos}},
-		}
+		return GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: notNullable}, tag, pos)
 	}
 	makeScan := func(tag int32, notNullable ...bool) *plan.Node {
 		cols := make([]*plan.ColDef, len(notNullable))
@@ -437,8 +420,7 @@ func TestCanPruneSampleExprs(t *testing.T) {
 
 func TestExprCanRemoveProjectFunctionMetadata(t *testing.T) {
 	bind := func(name string, args ...*plan.Expr) *plan.Expr {
-		expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-		require.NoError(t, err)
+		expr := mustBindFunction(t, context.Background(), name, args)
 		return expr
 	}
 	sequence := func(name string) *plan.Expr {
@@ -472,12 +454,9 @@ func TestRemoveSimpleProjectionsVolatileRefCount(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			builder, bindCtx := genBuilderAndCtx(t)
-			volatileExpr, err := BindFuncExprImplByPlanExpr(
-				context.Background(),
+			volatileExpr := mustBindFunction(t, context.Background(),
 				"nextval",
-				[]*plan.Expr{MakePlan2StringConstExprWithType("sample_seq")},
-			)
-			require.NoError(t, err)
+				[]*plan.Expr{MakePlan2StringConstExprWithType("sample_seq")})
 
 			scanID := builder.appendNode(&plan.Node{NodeType: plan.Node_TABLE_SCAN}, bindCtx)
 			projectTag := builder.genNewBindTag()
@@ -677,13 +656,13 @@ func TestBindViewSequenceFunctionsUseStoredDatabase(t *testing.T) {
 }
 
 func TestSequenceDatabaseArgumentIsInternal(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select nextval('seq1', 'db1')")
+	_, err := runOneStmt(newTestOptimizer(t), t, "select nextval('seq1', 'db1')")
 	require.ErrorContains(t, err, "invalid argument function nextval")
 
-	_, err = runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select currval('seq1', 'db1')")
+	_, err = runOneStmt(newTestOptimizer(t), t, "select currval('seq1', 'db1')")
 	require.ErrorContains(t, err, "invalid argument function currval")
 
-	_, err = runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "select setval('seq1', '50', false, 'db1')")
+	_, err = runOneStmt(newTestOptimizer(t), t, "select setval('seq1', '50', false, 'db1')")
 	require.ErrorContains(t, err, "invalid argument function setval")
 
 	for _, test := range []struct {
@@ -696,8 +675,7 @@ func TestSequenceDatabaseArgumentIsInternal(t *testing.T) {
 		{name: "quoted boolean", sql: "select setval('seq1', '50', 'false')", wantArgs: 3, wantOverload: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			queryPlan, buildErr := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, buildErr)
+			queryPlan := mustPlanSQL(t, test.sql)
 			setvalPlanExpr := findPlanFunctionExpr(queryPlan, "setval")
 			require.NotNil(t, setvalPlanExpr)
 			setvalExpr := setvalPlanExpr.GetF()
@@ -973,7 +951,7 @@ func Test_cte(t *testing.T) {
 		"select table_catalog, table_schema, table_name, table_type, engine\nfrom information_schema.tables\nwhere table_schema = 'mo_catalog' and table_type = 'BASE TABLE'\norder by table_name;",
 	}
 	testutil.NewProc(t)
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	for _, sql := range sqls {
 		logicPlan, err := runOneStmt(mock, t, sql)
@@ -1030,7 +1008,7 @@ var rightCases = []Kase{
 
 func TestRightCases(t *testing.T) {
 	testutil.NewProc(t)
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, kase := range rightCases {
 		_, err := runOneStmt(mock, t, kase.sql)
 		require.NoError(t, err, kase.comment, kase.sql)
@@ -1066,7 +1044,7 @@ var wrongCases = []Kase{
 
 func TestWrongCases(t *testing.T) {
 	testutil.NewProc(t)
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, kase := range wrongCases {
 		_, err := runOneStmt(mock, t, kase.sql)
 		require.Error(t, err, kase.comment, kase.sql)
@@ -1075,7 +1053,7 @@ func TestWrongCases(t *testing.T) {
 
 func TestMissingBaseTableUsesNoSuchTableError(t *testing.T) {
 	testutil.NewProc(t)
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	_, err := runOneStmt(mock, t, "select * from mo_odbc_missing_state")
 	require.Error(t, err)
@@ -1093,7 +1071,7 @@ func TestDefaultBigStats(t *testing.T) {
 }
 
 func TestAppendSelectListNameConstHeading(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, "select name_const('myname', 14), name_const(123, -456), name_const('myname', 14) as alias_name, name_const(('paren_name'), (14))", 1)
@@ -1106,7 +1084,7 @@ func TestAppendSelectListNameConstHeading(t *testing.T) {
 }
 
 func genBuilderAndCtx(t testing.TB) (builder *QueryBuilder, bindCtx *BindContext) {
-	builder = NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder = newSelectBuilder(t)
 	bindCtx = NewBindContext(builder, nil)
 
 	typ := types.T_int64.ToType()
@@ -1259,10 +1237,7 @@ func TestQueryBuilderBindGroupingSetLiteralAlias(t *testing.T) {
 }
 
 func TestQueryBuilderBuildGroupingSetAliases(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"window alias", "select n_regionkey as x,sum(n_nationkey),row_number() over(order by sum(n_nationkey) desc) from nation group by x with rollup"},
 		{"window having alias", "select n_regionkey as x,sum(n_nationkey) as s,row_number() over(order by sum(n_nationkey) desc) from nation group by x with rollup having s>0"},
 		{"window mixed ordinal", "select row_number() over(order by sum(n_nationkey) desc) as rn,n_regionkey as x,n_name as y,sum(n_nationkey) from nation group by x,3 with rollup"},
@@ -1285,8 +1260,7 @@ func TestQueryBuilderBuildGroupingSetAliases(t *testing.T) {
 		{"repeated cte", "with r as (select n_regionkey as x,count(*) from nation group by x with rollup) select a.x,b.x from r a join r b on a.x=b.x"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 			if tc.name == "source takes precedence" {
 				found := false
 				for _, node := range logicPlan.GetQuery().Nodes {
@@ -1319,7 +1293,7 @@ func TestQueryBuilderBuildGroupingSetAliasErrors(t *testing.T) {
 		{"subquery alias", "select (select max(n_regionkey) from nation) as x from nation group by x with rollup", "subquery in GROUP BY"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.ErrorContains(t, err, tc.want)
 		})
 	}
@@ -1337,8 +1311,7 @@ func TestQueryBuilderBuildRollupOrderByGroupingExpression(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	query := queryPlan.GetQuery()
 	require.NotEmpty(t, query.Steps)
@@ -1381,8 +1354,7 @@ func TestQueryBuilderBuildSortRollupPlan(t *testing.T) {
 		1,
 	)
 	require.NoError(t, err)
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	query := queryPlan.GetQuery()
 	var aggregate *plan.Node
@@ -1449,8 +1421,7 @@ func TestQueryBuilderDirectSortRollupPlanModes(t *testing.T) {
 			rt.SetGlobalVariables("optimizer_hints", tc.hint)
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
-			queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 			if tc.sort {
 				require.True(t, planHasSortRollup(queryPlan.GetQuery()))
@@ -1492,8 +1463,7 @@ func TestQueryBuilderSortRollupPreservesDistinctAggregates(t *testing.T) {
 				}
 				stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, sql, 1)
 				require.NoError(t, err)
-				queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-				require.NoError(t, err)
+				queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 				query := queryPlan.GetQuery()
 				seen := make(map[int32]bool)
 				var aggregates []*plan.Node
@@ -1563,8 +1533,7 @@ func TestQueryBuilderSortRollupFallsBackForDistinct(t *testing.T) {
 				t.Run(fmt.Sprintf("query-%d", i), func(t *testing.T) {
 					stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, sql, 1)
 					require.NoError(t, err)
-					queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-					require.NoError(t, err)
+					queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 					require.False(t, planHasSortRollup(queryPlan.GetQuery()),
 						"SELECT DISTINCT must use the legacy NULL-normalizing rollup path under %s", algorithm)
 					if algorithm == "SORT" {
@@ -1595,43 +1564,29 @@ func TestQueryBuilderSortRollupFailsClosed(t *testing.T) {
 	}()
 	rt.SetGlobalVariables("optimizer_hints", "rollupSort=1")
 
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "repeated grouping expression",
-			sql: `select a, count(*) from select_test.bind_select
-				group by a, a with rollup`,
-		},
-		{
-			name: "complex grouping expression",
-			sql: `select a + 1, count(*) from select_test.bind_select
-				group by a + 1 with rollup`,
-		},
-		{
-			name: "window expression",
-			sql: `select a, count(*), row_number() over ()
-				from select_test.bind_select group by a with rollup`,
-		},
-		{
-			name: "input-order-sensitive aggregate",
-			sql: `select a, group_concat(b) from select_test.bind_select
-				group by a with rollup`,
-		},
-		{
-			name: "hidden input-order-sensitive aggregate",
-			sql: `select a, count(*) from select_test.bind_select
-				group by a with rollup having group_concat(b) is not null`,
-		},
+	tests := []namedSQL{
+		{"repeated grouping expression",
+			`select a, count(*) from select_test.bind_select
+				group by a, a with rollup`},
+		{"complex grouping expression",
+			`select a + 1, count(*) from select_test.bind_select
+				group by a + 1 with rollup`},
+		{"window expression",
+			`select a, count(*), row_number() over ()
+				from select_test.bind_select group by a with rollup`},
+		{"input-order-sensitive aggregate",
+			`select a, group_concat(b) from select_test.bind_select
+				group by a with rollup`},
+		{"hidden input-order-sensitive aggregate",
+			`select a, count(*) from select_test.bind_select
+				group by a with rollup having group_concat(b) is not null`},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, test.sql, 1)
 			require.NoError(t, err)
-			queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 			for _, node := range queryPlan.GetQuery().Nodes {
 				require.False(t, node.NodeType == plan.Node_AGG &&
 					IsSortRollupOption(node.ExtraOptions))
@@ -1654,14 +1609,13 @@ func TestQueryBuilderSortRollupFallsBackForUnprovenKeyTypes(t *testing.T) {
 
 	for _, oid := range []types.T{types.T_float32, types.T_float64, types.T_json} {
 		t.Run(oid.String(), func(t *testing.T) {
-			mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+			mock := newTestCompiler(t, true)
 			mock.tables["bind_select"].Cols[0].Typ.Id = int32(oid)
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL,
 				`select a, b, count(*) from select_test.bind_select
 				 group by a, b with rollup`, 1)
 			require.NoError(t, err)
-			queryPlan, err := BuildPlan(mock, stmts[0], false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, mock, stmts[0])
 			for _, node := range queryPlan.GetQuery().Nodes {
 				require.False(t, node.NodeType == plan.Node_AGG &&
 					IsSortRollupOption(node.ExtraOptions))
@@ -1687,8 +1641,7 @@ func TestQueryBuilderSortRollupFallsBackForDerivedSource(t *testing.T) {
 			(select a from select_test.bind_select) d
 			group by d.a with rollup`, 1)
 	require.NoError(t, err)
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 	for _, node := range queryPlan.GetQuery().Nodes {
 		require.False(t, node.NodeType == plan.Node_AGG &&
 			IsSortRollupOption(node.ExtraOptions))
@@ -1714,8 +1667,7 @@ func TestQueryBuilderSortRollupFallsBackForNestedDerivedRollup(t *testing.T) {
 			group by a with rollup
 		) d`, 1)
 	require.NoError(t, err)
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 	require.False(t, planHasSortRollup(queryPlan.GetQuery()))
 }
 
@@ -1736,8 +1688,7 @@ func TestQueryBuilderSortRollupReusesOrderedDerivedSource(t *testing.T) {
 			(select a, b from select_test.bind_select order by a, b) d
 			group by d.a, d.b with rollup`, 1)
 	require.NoError(t, err)
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	var rollupAgg *plan.Node
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -1786,8 +1737,7 @@ func TestQueryBuilderOrderedDerivedRollupPlanModes(t *testing.T) {
 			rt.SetGlobalVariables("optimizer_hints", tc.hint)
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
-			queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 			counts := make(map[plan.Node_NodeType]int)
 			for _, node := range queryPlan.GetQuery().Nodes {
@@ -1816,7 +1766,7 @@ func TestSortRollupTypeProbeDoesNotMutateAST(t *testing.T) {
 		 group by a, b with rollup`, 1)
 	require.NoError(t, err)
 	selectClause := stmt[0].(*tree.Select).Select.(*tree.SelectClause)
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	ctx := NewBindContext(builder, nil)
 	ctx.defaultDatabase = "select_test"
 	ctx.lower = 1
@@ -1866,8 +1816,7 @@ func TestQueryBuilderSortRollupFilterIsAggregateBoundary(t *testing.T) {
 			group by a, b with rollup
 			having a = 1`, 1)
 	require.NoError(t, err)
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	var aggregate *plan.Node
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -1882,13 +1831,9 @@ func TestQueryBuilderSortRollupFilterIsAggregateBoundary(t *testing.T) {
 }
 
 func TestQueryBuilderBuildRollupWithGroupingFunctionExpressions(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "grouping expressions match case-insensitively",
-			sql: `select year(o.a) as order_year,
+	tests := []namedSQL{
+		{"grouping expressions match case-insensitively",
+			`select year(o.a) as order_year,
 		month(o.a) as order_month,
 		o.b,
 		count(*) as total_sales,
@@ -1897,32 +1842,23 @@ func TestQueryBuilderBuildRollupWithGroupingFunctionExpressions(t *testing.T) {
 		grouping(O.B) as city_grouping
 		from select_test.bind_select as o
 		group by year(o.a), month(o.a), o.b with rollup
-		order by order_year, order_month, o.b`,
-		},
-		{
-			name: "group by expressions match case-insensitively",
-			sql: `select grouping(year(o.a)), grouping(month(o.a)), grouping(o.b), count(*)
+		order by order_year, order_month, o.b`},
+		{"group by expressions match case-insensitively",
+			`select grouping(year(o.a)), grouping(month(o.a)), grouping(o.b), count(*)
 		from select_test.bind_select as o
-		group by YEAR(O.A), MONTH(O.A), O.B with rollup`,
-		},
-		{
-			name: "database-qualified grouping argument matches unqualified group by",
-			sql: `select grouping(select_test.bind_select.a), count(*)
+		group by YEAR(O.A), MONTH(O.A), O.B with rollup`},
+		{"database-qualified grouping argument matches unqualified group by",
+			`select grouping(select_test.bind_select.a), count(*)
 		from select_test.bind_select
-		group by a with rollup`,
-		},
-		{
-			name: "unqualified grouping argument matches database-qualified group by",
-			sql: `select grouping(a), count(*)
+		group by a with rollup`},
+		{"unqualified grouping argument matches database-qualified group by",
+			`select grouping(a), count(*)
 		from select_test.bind_select
-		group by select_test.bind_select.a with rollup`,
-		},
-		{
-			name: "nested expression matches across qualification depth",
-			sql: `select grouping(year(select_test.bind_select.a)), count(*)
+		group by select_test.bind_select.a with rollup`},
+		{"nested expression matches across qualification depth",
+			`select grouping(year(select_test.bind_select.a)), count(*)
 		from select_test.bind_select
-		group by year(a) with rollup`,
-		},
+		group by year(a) with rollup`},
 	}
 
 	for _, test := range tests {
@@ -1930,8 +1866,7 @@ func TestQueryBuilderBuildRollupWithGroupingFunctionExpressions(t *testing.T) {
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, test.sql, 1)
 			require.NoError(t, err)
 
-			queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 			require.NotNil(t, queryPlan.GetQuery())
 		})
 	}
@@ -1943,31 +1878,16 @@ func TestQueryBuilderBuildRollupWithGroupingFunctionExpressions(t *testing.T) {
 		group by IF(O.A = 1, 'X', 'same') with rollup`, 1,
 	)
 	require.NoError(t, err)
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 	require.Error(t, err, "string literal case must remain significant in grouping-expression matching")
 }
 
 func TestQueryBuilderRejectsGroupingOutsideGroupingExtensions(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "plain select",
-			sql:  `select grouping(a) from select_test.bind_select order by a, b`,
-		},
-		{
-			name: "ordinary group by",
-			sql:  `select a, grouping(a), count(*) from select_test.bind_select group by a order by a`,
-		},
-		{
-			name: "having",
-			sql:  `select a, count(*) from select_test.bind_select group by a having grouping(a) = 0 order by a`,
-		},
-		{
-			name: "order by",
-			sql:  `select a from select_test.bind_select order by grouping(a), a`,
-		},
+	tests := []namedSQL{
+		{"plain select", `select grouping(a) from select_test.bind_select order by a, b`},
+		{"ordinary group by", `select a, grouping(a), count(*) from select_test.bind_select group by a order by a`},
+		{"having", `select a, count(*) from select_test.bind_select group by a having grouping(a) = 0 order by a`},
+		{"order by", `select a from select_test.bind_select order by grouping(a), a`},
 	}
 
 	for _, test := range tests {
@@ -1975,7 +1895,7 @@ func TestQueryBuilderRejectsGroupingOutsideGroupingExtensions(t *testing.T) {
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, test.sql, 1)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+			_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 			require.Error(t, err)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidGroupFuncUse), err)
 
@@ -1997,8 +1917,7 @@ func TestQueryBuilderAllowsGroupingWithSingleGroupingSet(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 	require.NotNil(t, queryPlan.GetQuery())
 }
 
@@ -2059,7 +1978,7 @@ func TestQueryBuilderBuildRollupRejectsNonGroupByGroupingArguments(t *testing.T)
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, test.sql, 1)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+			_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 			require.ErrorContains(t, err, test.errorContains)
 		})
 	}
@@ -2071,8 +1990,7 @@ func TestQueryBuilderBuildRollupRejectsNonGroupByGroupingArguments(t *testing.T)
 		group by a+1, b with rollup`, 1,
 	)
 	require.NoError(t, err)
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 }
 
 func TestQueryBuilderBuildRollupOrderByWrappedGroupingColumns(t *testing.T) {
@@ -2087,8 +2005,7 @@ func TestQueryBuilderBuildRollupOrderByWrappedGroupingColumns(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	query := queryPlan.GetQuery()
 	require.NotEmpty(t, query.Steps)
@@ -2162,8 +2079,7 @@ func TestQueryBuilderBuildRollupOrderByWrappedGroupingColumnResolution(t *testin
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, testCase.sql, 1)
 			require.NoError(t, err)
 
-			queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 			var sortNode *plan.Node
 			for _, node := range queryPlan.GetQuery().Nodes {
@@ -2194,8 +2110,7 @@ func TestQueryBuilderBuildRollupOrderByLiteralCaseDifference(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	var sortNode *plan.Node
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -2234,8 +2149,7 @@ func TestQueryBuilderBuildGroupingSetOrderByIdentifierCaseDifference(t *testing.
 			)
 			require.NoError(t, err)
 
-			queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 			var sortNode *plan.Node
 			for _, node := range queryPlan.GetQuery().Nodes {
@@ -2263,8 +2177,7 @@ func TestQueryBuilderBuildRollupOrderByCorrelatedScalarSubquery(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	var sortNode *plan.Node
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -2297,8 +2210,7 @@ func TestQueryBuilderBuildGroupingSetOrderByWrappedGroupingColumns(t *testing.T)
 			)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 		})
 	}
 }
@@ -2315,7 +2227,7 @@ func TestQueryBuilderBuildDistinctRollupRejectsUnselectedGroupingColumnOrder(t *
 	)
 	require.NoError(t, err)
 
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 	require.Error(t, err)
 }
 
@@ -2339,8 +2251,7 @@ func TestQueryBuilderBuildRollupOrderByGroupingExpressionWithStar(t *testing.T) 
 			)
 			require.NoError(t, err)
 
-			queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 			query := queryPlan.GetQuery()
 			rootNode := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -2373,8 +2284,7 @@ func TestQueryBuilderBuildRollupOrderByGroupingExpressionUsesSourceColumn(t *tes
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	foundHiddenProject := false
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -2407,8 +2317,7 @@ func TestQueryBuilderBuildGroupingSetNestedOrderUsesSourcePrecedence(t *testing.
 			)
 			require.NoError(t, err)
 
-			queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 			matchedBranches := 0
 			for _, node := range queryPlan.GetQuery().Nodes {
@@ -2499,8 +2408,7 @@ func TestQueryBuilderBuildGroupingSetWindowNestedOrderUsesBranchSemantics(t *tes
 			)
 			require.NoError(t, err)
 
-			queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 			matchedBranches := 0
 			for _, node := range queryPlan.GetQuery().Nodes {
@@ -2563,8 +2471,7 @@ func TestQueryBuilderBuildGroupingSetWindowKeepsOuterOrderReferences(t *testing.
 	} {
 		stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
-		_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-		require.NoError(t, err)
+		mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 	}
 }
 
@@ -2598,8 +2505,7 @@ func TestQueryBuilderBuildGroupingSetWindowRewritesAliasFallbackPredicates(t *te
 				selectStmt := stmts[0].(*tree.Select)
 				require.IsType(t, testCase.astType, selectStmt.OrderBy[0].Expr)
 
-				_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-				require.NoError(t, err)
+				mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 			})
 		}
 	}
@@ -2617,7 +2523,7 @@ func TestQueryBuilderBuildGroupingSetWindowRejectsDifferentSourceAliases(t *test
 			)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+			_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 			require.ErrorContains(t, err, "Column 'duplicate_alias' in order clause is ambiguous",
 				"group by %s order by %s", groupBy, orderBy)
 		}
@@ -2631,7 +2537,7 @@ func TestQueryBuilderBuildGroupingSetWindowMatchesUngroupedSourceResolution(t *t
 			group by %s order by a + 0`, windowExpr, groupBy)
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, selectSQL, 1)
 			require.NoError(t, err)
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+			_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 			require.ErrorContains(t, err, `column "bind_select.a" must appear in the GROUP BY clause`)
 		}
 	}
@@ -2735,8 +2641,7 @@ func TestQueryBuilderBuildGroupingSetNestedOrderFallsBackToAlias(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	matchedBranches := 0
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -2783,7 +2688,7 @@ func TestQueryBuilderBuildDistinctGroupingSetNestedOrderUsesProjectedSource(t *t
 			)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+			_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 			if testCase.wantError {
 				require.ErrorContains(t, err, "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
 			} else {
@@ -2810,8 +2715,7 @@ func TestQueryBuilderBuildGroupingSetDuplicateOrderAliases(t *testing.T) {
 	} {
 		stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
-		_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-		require.NoError(t, err)
+		mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 	}
 
 	stmts, err := parsers.Parse(
@@ -2820,7 +2724,7 @@ func TestQueryBuilderBuildGroupingSetDuplicateOrderAliases(t *testing.T) {
 		group by a, b with rollup order by x`, 1,
 	)
 	require.NoError(t, err)
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 	require.ErrorContains(t, err, "Column 'x' in order clause is ambiguous")
 
 	stmts, err = parsers.Parse(
@@ -2830,7 +2734,7 @@ func TestQueryBuilderBuildGroupingSetDuplicateOrderAliases(t *testing.T) {
 		group by t1.a, t2.a with rollup order by a`, 1,
 	)
 	require.NoError(t, err)
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 	require.ErrorContains(t, err, "Column 'a' in order clause is ambiguous")
 }
 
@@ -2864,7 +2768,7 @@ func TestQueryBuilderBuildRollupOrderByGroupingExpressionIsReentrant(t *testing.
 			orderExpr := tree.String(selectStmt.OrderBy[0].Expr, dialect.MYSQL)
 			firstNodeCount := 0
 			for buildIndex := range 2 {
-				queryPlan, buildErr := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], isPrepare, nil)
+				queryPlan, buildErr := BuildPlan(newTestCompiler(t, true), stmts[0], isPrepare, nil)
 				require.NoError(t, buildErr)
 				require.NotNil(t, queryPlan.GetQuery())
 				require.Equal(t, orderExpr, tree.String(selectStmt.OrderBy[0].Expr, dialect.MYSQL))
@@ -2895,8 +2799,7 @@ func TestQueryBuilderBuildRollupOrderByQualifiedGroupingColumn(t *testing.T) {
 	orderFunc := selectStmt.OrderBy[0].Expr.(*tree.FuncExpr)
 	orderFunc.Exprs[0] = tree.NewUnresolvedName(tree.NewCStr("t", 0), tree.NewCStr("a", 0))
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	query := queryPlan.GetQuery()
 	rootNode := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -2929,8 +2832,7 @@ func TestQueryBuilderBuildRollupOrderByGroupingExpressionIgnoresAliasShadowing(t
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	query := queryPlan.GetQuery()
 	var sortNode *plan.Node
@@ -2959,8 +2861,7 @@ func TestQueryBuilderBuildRollupOrderByGroupingBinaryExpression(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	query := queryPlan.GetQuery()
 	var sortNode *plan.Node
@@ -2989,8 +2890,7 @@ func TestQueryBuilderBuildRollupOrderByNestedGroupingExpression(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-	require.NoError(t, err)
+	queryPlan := mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 
 	query := queryPlan.GetQuery()
 	var sortNode *plan.Node
@@ -3019,7 +2919,7 @@ func TestQueryBuilderBuildRollupOrderByAmbiguousGroupingColumn(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 	require.Error(t, err)
 }
 
@@ -3185,7 +3085,7 @@ func TestQueryBuilderBuildRollupOrderByGroupingExpressionDistinctRejectsHiddenKe
 	)
 	require.NoError(t, err)
 
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
 }
@@ -3194,32 +3094,24 @@ func TestQueryBuilderBuildRollupOrderByGroupingExpressionDistinctRejectsHiddenKe
 // select-list expression only by function-name case or by outer parentheses is
 // a valid visible-projection match and must not be rejected.
 func TestQueryBuilderBuildRollupOrderByGroupingExpressionDistinctAcceptsEquivalent(t *testing.T) {
-	testCases := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "function name case",
-			sql: `select distinct GROUPING(A)
+	testCases := []namedSQL{
+		{"function name case",
+			`select distinct GROUPING(A)
 				from select_test.bind_select
 				group by a with rollup
-				order by grouping(a)`,
-		},
-		{
-			name: "outer parens",
-			sql: `select distinct grouping(a)
+				order by grouping(a)`},
+		{"outer parens",
+			`select distinct grouping(a)
 				from select_test.bind_select
 				group by a with rollup
-				order by (grouping(a))`,
-		},
+				order by (grouping(a))`},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, testCase.sql, 1)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 		})
 	}
 }
@@ -3237,7 +3129,7 @@ func TestQueryBuilderBuildRollupOrderByGroupingExpressionDistinctPreservesOuterQ
 	stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
 }
@@ -3468,7 +3360,7 @@ func genBuilderAndCtxWithColumnType(t testing.TB, typ types.T, colName string) (
 }
 
 func genBuilderAndCtxWithColumnTypesType(t testing.TB, typesType types.Type, colName string) (*QueryBuilder, *BindContext) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	plan2Type := makePlan2Type(&typesType)
@@ -3641,12 +3533,7 @@ func TestQueryBuilder_bindTimeWindowRejectsUnsupportedUnitsBeforeCompile(t *test
 
 			helpFunc, err := makeHelpFuncForTimeWindow(astTimeWindow)
 			require.NoError(t, err)
-			timeWindowGroup := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_datetime)},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{RelPos: 1, ColPos: 0},
-				},
-			}
+			timeWindowGroup := GetColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 0)
 
 			_, _, _, _, _, _, _, _, _, _, err = builder.bindTimeWindow(
 				bindCtx,
@@ -3713,12 +3600,7 @@ func TestQueryBuilder_bindTimeWindowRejectsNonPositiveValuesBeforeCompile(t *tes
 
 			helpFunc, err := makeHelpFuncForTimeWindow(astTimeWindow)
 			require.NoError(t, err)
-			timeWindowGroup := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_datetime)},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{RelPos: 1, ColPos: 0},
-				},
-			}
+			timeWindowGroup := GetColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 0)
 
 			_, _, _, _, _, _, _, _, _, _, err = builder.bindTimeWindow(
 				bindCtx,
@@ -3747,12 +3629,10 @@ func TestQueryBuilderTimeWindowMicrosecondBoundaryTypes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mockTimeWindowScaleTable(t, mock, tt.typ)
 
-			logicPlan, err := runOneStmt(mock, t,
-				"select _wstart, _wend, count(*) from tw_scale interval(ts, 1, microsecond)")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "select _wstart, _wend, count(*) from tw_scale interval(ts, 1, microsecond)")
 
 			query := logicPlan.GetQuery()
 			require.NotEmpty(t, query.Steps)
@@ -3789,11 +3669,9 @@ func TestQueryBuilderTimeWindowMicrosecondBoundaryTypes(t *testing.T) {
 func TestPreparedGapFillPreservesLiteralTemporalBounds(t *testing.T) {
 	for _, oid := range []types.T{types.T_date, types.T_datetime} {
 		t.Run(oid.String(), func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mockTimeWindowScaleTable(t, mock, oid.ToType())
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"select _wstart, sum(v) from tw_scale where ts >= '2026-01-01' and ts < '2026-01-04' interval(ts, 1, day) gapfill(partition) fill(null)", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "select _wstart, sum(v) from tw_scale where ts >= '2026-01-01' and ts < '2026-01-04' interval(ts, 1, day) gapfill(partition) fill(null)")
 			defer stmt.Free()
 			logicPlan, err := BuildPlan(mock.CurrentContext(), stmt, true, nil)
 			require.NoError(t, err)
@@ -3841,21 +3719,13 @@ func TestInferGapFillBoundsNormalizesTemporalTypesToDatetime(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			timestamp := &plan.Expr{
-				Typ: plan.Type{Id: int32(tc.oid), Scale: tc.scale},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: 1,
-					ColPos: 0,
-				}},
-			}
+			timestamp := GetColExpr(plan.Type{Id: int32(tc.oid), Scale: tc.scale}, 1, 0)
 			boundFilter := func(op string, bound *plan.Expr) *plan.Expr {
-				return &plan.Expr{
-					Typ: plan.Type{Id: int32(types.T_bool)},
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: &plan.ObjectRef{ObjName: op},
-						Args: []*plan.Expr{DeepCopyExpr(timestamp), bound},
-					}},
-				}
+				return plan.NewFunctionExpr(
+					plan.Type{Id: int32(types.T_bool)},
+					&plan.ObjectRef{ObjName: op},
+					[]*plan.Expr{DeepCopyExpr(timestamp), bound},
+				)
 			}
 
 			start, finish, err := inferGapFillBounds(
@@ -3878,23 +3748,15 @@ func TestInferGapFillBoundsNormalizesTemporalTypesToDatetime(t *testing.T) {
 }
 
 func TestInferGapFillBoundsPreservesTimestampInstantBounds(t *testing.T) {
-	timestamp := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_timestamp), Scale: 6},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{
-			RelPos: 1,
-			ColPos: 0,
-		}},
-	}
+	timestamp := GetColExpr(plan.Type{Id: int32(types.T_timestamp), Scale: 6}, 1, 0)
 	boundFilter := func(op string, value int64) *plan.Expr {
 		bound := makePlan2TimestampConstExprWithType(value)
 		bound.Typ.Scale = timestamp.Typ.Scale
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: op},
-				Args: []*plan.Expr{DeepCopyExpr(timestamp), bound},
-			}},
-		}
+		return plan.NewFunctionExpr(
+			plan.Type{Id: int32(types.T_bool)},
+			&plan.ObjectRef{ObjName: op},
+			[]*plan.Expr{DeepCopyExpr(timestamp), bound},
+		)
 	}
 
 	start, finish, err := inferGapFillBounds(t.Context(), []*plan.Expr{
@@ -3910,12 +3772,10 @@ func TestInferGapFillBoundsPreservesTimestampInstantBounds(t *testing.T) {
 }
 
 func TestQueryBuilderTimeWindowLinearFillKeepsTimestampBoundaryTypes(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mockTimeWindowScaleTable(t, mock, types.T_timestamp.ToTypeWithScale(3))
 
-	logicPlan, err := runOneStmt(mock, t,
-		"select _wstart, _wend, max(v), _wstart from tw_scale interval(ts, 10, minute) sliding(5, minute) fill(linear)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "select _wstart, _wend, max(v), _wstart from tw_scale interval(ts, 10, minute) sliding(5, minute) fill(linear)")
 
 	query := logicPlan.GetQuery()
 	require.NotEmpty(t, query.Steps)
@@ -3963,15 +3823,13 @@ func TestQueryBuilderTimeWindowLinearFillKeepsTimestampBoundaryTypes(t *testing.
 }
 
 func TestQueryBuilderTimeWindowOuterFilterKeepsBoundaryCarrier(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mockTimeWindowScaleTable(t, mock, types.T_timestamp.ToTypeWithScale(6))
 
-	logicPlan, err := runOneStmt(mock, t,
-		"select count(*) from ("+
-			"select _wstart, _wend, count(*) as n from tw_scale "+
-			"interval(ts, 1, hour) sliding(1, hour)"+
-			") q where _wend is null")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "select count(*) from ("+
+		"select _wstart, _wend, count(*) as n from tw_scale "+
+		"interval(ts, 1, hour) sliding(1, hour)"+
+		") q where _wend is null")
 
 	var timeWindowNode *plan.Node
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -4010,12 +3868,8 @@ func mockTimeWindowScaleTable(t *testing.T, mock *MockOptimizer, typ types.Type)
 
 func TestGapFillBoundContainsColumnTraversesExpressionTrees(t *testing.T) {
 	timestamp := &plan.ColRef{RelPos: 1, ColPos: 2}
-	timestampExpr := &plan.Expr{
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: timestamp.RelPos, ColPos: timestamp.ColPos}},
-	}
-	otherColumn := &plan.Expr{
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 3, ColPos: 4}},
-	}
+	timestampExpr := GetColExpr(plan.Type{}, timestamp.RelPos, timestamp.ColPos)
+	otherColumn := GetColExpr(plan.Type{}, 3, 4)
 
 	require.False(t, gapFillBoundContainsColumn(nil, timestamp))
 	require.True(t, gapFillBoundContainsColumn(timestampExpr, timestamp))
@@ -4031,23 +3885,14 @@ func TestGapFillBoundContainsColumnTraversesExpressionTrees(t *testing.T) {
 }
 
 func TestInferGapFillBoundsAcceptsReversedHalfOpenEdges(t *testing.T) {
-	timestamp := &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_datetime)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 2}},
-	}
+	timestamp := GetColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 2)
 	bound := func(value int64) *plan.Expr {
 		expr := makePlan2Int64ConstExprWithType(value)
 		expr.Typ = timestamp.Typ
 		return expr
 	}
 	filter := func(name string, left, right *plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: name},
-				Args: []*plan.Expr{left, right},
-			}},
-		}
+		return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: name}, []*plan.Expr{left, right})
 	}
 
 	start, finish, err := inferGapFillBounds(t.Context(), []*plan.Expr{
@@ -4186,17 +4031,7 @@ func TestQueryBuilder_bindTimeWindow(t *testing.T) {
 			require.NoError(t, err)
 
 			// Create a time window group expression (mock)
-			timeWindowGroup := &plan.Expr{
-				Typ: plan.Type{
-					Id: int32(types.T_datetime),
-				},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: 0,
-					},
-				},
-			}
+			timeWindowGroup := GetColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 0)
 
 			// Create projection binder
 			havingBinder := NewHavingBinder(builder, bindCtx)
@@ -4284,12 +4119,7 @@ func TestQueryBuilder_bindTimeWindow_WithSliding(t *testing.T) {
 	helpFunc, err := makeHelpFuncForTimeWindow(astTimeWindow)
 	require.NoError(t, err)
 
-	timeWindowGroup := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 1, ColPos: 0},
-		},
-	}
+	timeWindowGroup := GetColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 0)
 
 	havingBinder := NewHavingBinder(builder, bindCtx)
 	projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
@@ -4314,12 +4144,7 @@ func TestQueryBuilder_bindTimeWindow_WithFill(t *testing.T) {
 
 	// Set up context with times for fill
 	bindCtx.times = []*plan.Expr{
-		{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 1, ColPos: 0},
-			},
-		},
+		GetColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0),
 	}
 
 	fillTests := []struct {
@@ -4378,12 +4203,7 @@ func TestQueryBuilder_bindTimeWindow_WithFill(t *testing.T) {
 			helpFunc, err := makeHelpFuncForTimeWindow(astTimeWindow)
 			require.NoError(t, err)
 
-			timeWindowGroup := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_datetime)},
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{RelPos: 1, ColPos: 0},
-				},
-			}
+			timeWindowGroup := GetColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 0)
 
 			havingBinder := NewHavingBinder(builder, bindCtx)
 			projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
@@ -4516,14 +4336,7 @@ func TestQueryBuilder_bindTimeWindowLinearFillTypeValidation(t *testing.T) {
 				if i < len(tt.fillNames) {
 					name = tt.fillNames[i]
 				}
-				bindCtx.times[i] = &plan.Expr{
-					Typ: makePlan2Type(&fillType),
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: int32(i),
-						Name:   name,
-					}},
-				}
+				bindCtx.times[i] = plan.NewColExpr(makePlan2Type(&fillType), 1, int32(i), name)
 			}
 
 			fillVal := tree.Expr(nil)
@@ -4541,13 +4354,7 @@ func TestQueryBuilder_bindTimeWindowLinearFillTypeValidation(t *testing.T) {
 
 			helpFunc, err := makeHelpFuncForTimeWindow(astTimeWindow)
 			require.NoError(t, err)
-			timeWindowGroup := &plan.Expr{
-				Typ: plan.Type{Id: int32(types.T_datetime)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: 1,
-					ColPos: 0,
-				}},
-			}
+			timeWindowGroup := GetColExpr(plan.Type{Id: int32(types.T_datetime)}, 1, 0)
 			havingBinder := NewHavingBinder(builder, bindCtx)
 			projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
 
@@ -4574,7 +4381,7 @@ func TestQueryBuilder_bindTimeWindowLinearFillTypeValidation(t *testing.T) {
 }
 
 func TestQueryBuilder_bindTimeWindowLinearFillRejectsOrderByOnlyAggregate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.objects["tw_order"] = &plan.ObjectRef{DbName: "test", ObjName: "tw_order", Obj: 42}
 	mock.ctxt.tables["tw_order"] = &plan.TableDef{
 		Name: "tw_order",
@@ -4597,7 +4404,7 @@ order by max(value), series_id, _wstart`)
 }
 
 func TestQueryBuilder_bindTimeWindowLinearFillKeepsOrderByOnlyNumericAggregate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.objects["tw_numeric_order"] = &plan.ObjectRef{DbName: "test", ObjName: "tw_numeric_order", Obj: 42}
 	mock.ctxt.tables["tw_numeric_order"] = &plan.TableDef{
 		Name: "tw_numeric_order",
@@ -4609,11 +4416,10 @@ func TestQueryBuilder_bindTimeWindowLinearFillKeepsOrderByOnlyNumericAggregate(t
 		},
 	}
 
-	queryPlan, err := runOneStmt(mock, t, `select series_id, _wstart, max(shown) as shown_fill
+	queryPlan := mustPlan(t, mock, `select series_id, _wstart, max(shown) as shown_fill
 from tw_numeric_order
 group by series_id interval(ts, 1, minute) gapfill(partition) fill(linear)
 order by max(sort_key), series_id, _wstart`)
-	require.NoError(t, err)
 
 	var timeWindowNode, fillNode *plan.Node
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -4633,7 +4439,7 @@ order by max(sort_key), series_id, _wstart`)
 }
 
 func TestQueryBuilder_bindTimeWindowLinearFillDeduplicatesSelectedOrderByAggregate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.objects["tw_numeric_order_selected"] = &plan.ObjectRef{DbName: "test", ObjName: "tw_numeric_order_selected", Obj: 42}
 	mock.ctxt.tables["tw_numeric_order_selected"] = &plan.TableDef{
 		Name: "tw_numeric_order_selected",
@@ -4645,11 +4451,10 @@ func TestQueryBuilder_bindTimeWindowLinearFillDeduplicatesSelectedOrderByAggrega
 		},
 	}
 
-	queryPlan, err := runOneStmt(mock, t, `select series_id, _wstart, max(shown) as shown_fill
+	queryPlan := mustPlan(t, mock, `select series_id, _wstart, max(shown) as shown_fill
 from tw_numeric_order_selected
 group by series_id interval(ts, 1, minute) gapfill(partition) fill(linear)
 order by max(shown), max(sort_key), series_id, _wstart`)
-	require.NoError(t, err)
 
 	var timeWindowNode, fillNode *plan.Node
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -4669,7 +4474,7 @@ order by max(shown), max(sort_key), series_id, _wstart`)
 }
 
 func TestQueryBuilder_bindTimeWindowLinearFillKeepsHavingOnlyNumericAggregate(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.objects["tw_numeric_having"] = &plan.ObjectRef{DbName: "test", ObjName: "tw_numeric_having", Obj: 42}
 	mock.ctxt.tables["tw_numeric_having"] = &plan.TableDef{
 		Name: "tw_numeric_having",
@@ -4681,13 +4486,12 @@ func TestQueryBuilder_bindTimeWindowLinearFillKeepsHavingOnlyNumericAggregate(t 
 		},
 	}
 
-	queryPlan, err := runOneStmt(mock, t, `select series_id, _wstart, max(shown) as shown_fill
+	queryPlan := mustPlan(t, mock, `select series_id, _wstart, max(shown) as shown_fill
 from tw_numeric_having
 group by series_id
 having max(sort_key) > 0
 interval(ts, 1, minute) gapfill(partition) fill(linear)
 order by series_id, _wstart`)
-	require.NoError(t, err)
 
 	var timeWindowNode, fillNode *plan.Node
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -4718,7 +4522,7 @@ order by series_id, _wstart`)
 }
 
 func TestQueryBuilder_bindTimeWindowLinearFillKeepsHavingOnlyAggregateWithoutSelection(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.objects["tw_having_only"] = &plan.ObjectRef{DbName: "test", ObjName: "tw_having_only", Obj: 42}
 	mock.ctxt.tables["tw_having_only"] = &plan.TableDef{
 		Name: "tw_having_only",
@@ -4729,13 +4533,12 @@ func TestQueryBuilder_bindTimeWindowLinearFillKeepsHavingOnlyAggregateWithoutSel
 		},
 	}
 
-	queryPlan, err := runOneStmt(mock, t, `select series_id, _wstart
+	queryPlan := mustPlan(t, mock, `select series_id, _wstart
 from tw_having_only
 group by series_id
 having max(sort_key) > 0
 interval(ts, 1, minute) gapfill(partition) fill(linear)
 order by series_id, _wstart`)
-	require.NoError(t, err)
 
 	var timeWindowNode, fillNode *plan.Node
 	for _, node := range queryPlan.GetQuery().Nodes {
@@ -4950,26 +4753,11 @@ func bindOrderByWithTestContext(
 }
 
 func TestQueryBuilder_bindOrderByExpressionAliasPrecedence(t *testing.T) {
-	for _, testCase := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "unary expression",
-			sql:  "select a, -a as a from select_test.bind_select order by a",
-		},
-		{
-			name: "binary expression",
-			sql:  "select a, b + 0 as a from select_test.bind_select order by a",
-		},
-		{
-			name: "constant expression",
-			sql:  "select a, 20 as a from select_test.bind_select order by a",
-		},
-		{
-			name: "parenthesized root name",
-			sql:  "select a, -a as a from select_test.bind_select order by (a)",
-		},
+	for _, testCase := range []namedSQL{
+		{"unary expression", "select a, -a as a from select_test.bind_select order by a"},
+		{"binary expression", "select a, b + 0 as a from select_test.bind_select order by a"},
+		{"constant expression", "select a, 20 as a from select_test.bind_select order by a"},
+		{"parenthesized root name", "select a, -a as a from select_test.bind_select order by (a)"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			_, bindCtx, boundOrderBys, _, err := bindOrderByForTest(t, testCase.sql, false)
@@ -5025,14 +4813,9 @@ func TestQueryBuilder_bindOrderByExpressionAliasPrecedence(t *testing.T) {
 		require.Equal(t, int32(0), col.ColPos)
 	})
 
-	for _, testCase := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "bare column alias collides with selected column",
-			sql:  "select a, b as a from select_test.bind_select order by a",
-		},
+	for _, testCase := range []namedSQL{
+		{"bare column alias collides with selected column",
+			"select a, b as a from select_test.bind_select order by a"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			_, _, _, _, err := bindOrderByForTest(t, testCase.sql, false)
@@ -5432,8 +5215,7 @@ func TestQueryBuilder_buildSetOperationOrderByNull(t *testing.T) {
 
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tt.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tt.sql)
 
 			sortNodes := collectReachableSortNodes(logicPlan.GetQuery())
 			require.Equal(t, tt.sortCount, len(sortNodes))
@@ -5525,8 +5307,7 @@ func TestSetOperationMixedCharVarcharUsesSeparatePadSpaceKey(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 
 			var setNode *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -5583,8 +5364,7 @@ func TestSetOperationMixedWidthCharUsesCommonPaddedType(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 
 			query := logicPlan.GetQuery()
 			var setNode *plan.Node
@@ -5623,8 +5403,7 @@ func TestSetOperationMixedWidthBinaryUsesCommonPaddedType(t *testing.T) {
 		{"reversed", "select cast('a' as binary(4)) union select cast('a' as binary(1))", plan.Node_UNION},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 			query := logicPlan.GetQuery()
 			var setNode *plan.Node
 			for _, node := range query.Nodes {
@@ -5659,8 +5438,7 @@ func TestSetOperationUnspecifiedBinaryWidthRemainsUnbounded(t *testing.T) {
 		{"unbounded last distinct", "select cast('x' as binary(1)) v union select cast('hello-long' as binary)", plan.Node_UNION},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 			query := logicPlan.GetQuery()
 			var setNode *plan.Node
 			for _, node := range query.Nodes {
@@ -5684,17 +5462,13 @@ func TestSetOperationUnspecifiedBinaryWidthRemainsUnbounded(t *testing.T) {
 }
 
 func TestSetOperationTextAndDatetimeKeepsFullTemporalWidth(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{"literal first", "select '2026-01-01' as d union all select cast('2026-02-02 10:20:30' as datetime)"},
 		{"datetime first", "select cast('2026-02-02 10:20:30' as datetime) as d union all select '2026-01-01'"},
 		{"fractional seconds", "select 'x' as d union all select cast('2026-02-02 10:20:30.123456' as datetime(6))"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 			query := logicPlan.GetQuery()
 			var setNode *plan.Node
 			for _, node := range query.Nodes {
@@ -5706,7 +5480,7 @@ func TestSetOperationTextAndDatetimeKeepsFullTemporalWidth(t *testing.T) {
 			require.NotNil(t, setNode)
 			require.Len(t, setNode.ProjectList, 1)
 			require.Equal(t, int32(types.T_varchar), setNode.ProjectList[0].Typ.Id)
-			require.GreaterOrEqual(t, setNode.ProjectList[0].Typ.Width, int32(26))
+			require.Equal(t, int32(26), setNode.ProjectList[0].Typ.Width)
 			for _, childID := range setNode.Children {
 				child := query.Nodes[childID]
 				require.Len(t, child.ProjectList, 1)
@@ -5717,22 +5491,12 @@ func TestSetOperationTextAndDatetimeKeepsFullTemporalWidth(t *testing.T) {
 }
 
 func TestSetOperationMixedCharVarcharCommonTypeIsOrderIndependent(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "char first",
-			sql:  "select cast('MO' as char(8)) intersect select cast('MO' as varchar(8))",
-		},
-		{
-			name: "varchar first",
-			sql:  "select cast('MO' as varchar(8)) intersect select cast('MO' as char(8))",
-		},
+	for _, tc := range []namedSQL{
+		{"char first", "select cast('MO' as char(8)) intersect select cast('MO' as varchar(8))"},
+		{"varchar first", "select cast('MO' as varchar(8)) intersect select cast('MO' as char(8))"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 
 			var intersect *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -5789,8 +5553,7 @@ func TestSetOperationMixedTextBinaryKeepsByteWidth(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 			var setNode *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
 				if node.NodeType == plan.Node_UNION_ALL {
@@ -5811,9 +5574,7 @@ func TestSetOperationMixedTextBinaryKeepsByteWidth(t *testing.T) {
 	}
 
 	t.Run("explicit Unicode collation keeps unbounded text", func(t *testing.T) {
-		logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-			"select cast('Á' as char(1)) collate utf8mb4_unicode_ci union all select cast('a ' as binary)")
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, "select cast('Á' as char(1)) collate utf8mb4_unicode_ci union all select cast('a ' as binary)")
 		var setNode *plan.Node
 		for _, node := range logicPlan.GetQuery().Nodes {
 			if node.NodeType == plan.Node_UNION_ALL {
@@ -5833,9 +5594,7 @@ func TestSetOperationMixedTextBinaryKeepsByteWidth(t *testing.T) {
 }
 
 func TestPreparedSetOperationPureCharUsesCommonPaddedType(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare pure_char_set from 'select ? as v union all select ? as v'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare pure_char_set from 'select ? as v union all select ? as v'")
 	preparedPlan := prepared.GetDcl().GetPrepare().Plan
 	cached := DeepCopyPlan(preparedPlan)
 
@@ -5871,9 +5630,7 @@ func TestPreparedSetOperationPureCharUsesCommonPaddedType(t *testing.T) {
 	require.True(t, proto.Equal(cached, preparedPlan),
 		"prepared specialization must not mutate the cached template")
 
-	mixed, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare mixed_char_set from 'select ? as v union all select ? as v'")
-	require.NoError(t, err)
+	mixed := mustPlanSQL(t, "prepare mixed_char_set from 'select ? as v union all select ? as v'")
 	mixedFilled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 		context.Background(), mixed.GetDcl().GetPrepare().Plan, []any{ParamValue{
 			Value: "MO", IsBinaryProtocol: true,
@@ -5897,9 +5654,7 @@ func TestPreparedSetOperationPureCharUsesCommonPaddedType(t *testing.T) {
 }
 
 func TestSumIntPlannerResultIsDecimal(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"select sum(cast(n_nationkey as int)) from nation")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "select sum(cast(n_nationkey as int)) from nation")
 	root := p.GetQuery().Nodes[p.GetQuery().Steps[0]]
 	require.Len(t, root.ProjectList, 1)
 	require.Equal(t, int32(types.T_decimal128), root.ProjectList[0].Typ.Id)
@@ -5945,8 +5700,7 @@ func TestDistinctPromotedCharUsesSeparatePadSpaceKey(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 
 			var distinctAgg *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -5971,26 +5725,16 @@ func TestDistinctPromotedCharUsesSeparatePadSpaceKey(t *testing.T) {
 }
 
 func TestDistinctPromotedCharKeepsPadSpaceKeyAcrossDerivedTable(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "derived table",
-			sql:  "select distinct x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d",
-		},
-		{
-			name: "cte",
-			sql:  "with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select distinct x from d",
-		},
-		{
-			name: "union all",
-			sql:  "select distinct x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation union all select cast(r_name as varchar(8)) from region) d",
-		},
+	for _, tc := range []namedSQL{
+		{"derived table",
+			"select distinct x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d"},
+		{"cte",
+			"with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select distinct x from d"},
+		{"union all",
+			"select distinct x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation union all select cast(r_name as varchar(8)) from region) d"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 
 			var distinctAgg *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -6007,26 +5751,16 @@ func TestDistinctPromotedCharKeepsPadSpaceKeyAcrossDerivedTable(t *testing.T) {
 }
 
 func TestPromotedCharPadSpaceMetadataCrossesTransparentBoundaries(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "derived table",
-			sql:  "select x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d",
-		},
-		{
-			name: "cte",
-			sql:  "with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select x from d",
-		},
-		{
-			name: "union all",
-			sql:  "select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) from nation union all select cast(r_name as varchar(8)) from region",
-		},
+	for _, tc := range []namedSQL{
+		{"derived table",
+			"select x from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d"},
+		{"cte",
+			"with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select x from d"},
+		{"union all",
+			"select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) from nation union all select cast(r_name as varchar(8)) from region"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 			root := logicPlan.GetQuery().Nodes[logicPlan.GetQuery().Steps[0]]
 			require.NotEmpty(t, root.ProjectList)
 			require.True(t, root.ProjectList[0].Typ.PadSpace)
@@ -6052,12 +5786,7 @@ func TestWindowValueFunctionsPreservePromotedCharPadSpaceKey(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)),
-				t,
-				"select distinct y from (select "+tc.windowExpr+" as y from nation) d",
-			)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, "select distinct y from (select "+tc.windowExpr+" as y from nation) d")
 
 			var distinctAgg *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -6099,13 +5828,8 @@ func TestAggregateValueFunctionsPreservePromotedCharPadSpaceKey(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)),
-				t,
-				"select distinct x from (select "+tc.expr+
-					" as x from nation group by n_regionkey) d",
-			)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, "select distinct x from (select "+tc.expr+
+				" as x from nation group by n_regionkey) d")
 
 			var distinctAgg *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -6139,12 +5863,7 @@ func TestLeastGreatestPreservePromotedCharPadSpaceKey(t *testing.T) {
 		{name: "varchar control", expr: "least(cast(n_comment as varchar(8)), cast(n_comment as varchar(8)))"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(
-				NewMockOptimizer(true, newPlanTestProcess(t)),
-				t,
-				"select distinct x from (select "+tc.expr+" as x from nation) d",
-			)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, "select distinct x from (select "+tc.expr+" as x from nation) d")
 
 			var distinctAgg *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -6165,34 +5884,20 @@ func TestLeastGreatestPreservePromotedCharPadSpaceKey(t *testing.T) {
 }
 
 func TestGroupByPromotedCharUsesSeparatePadSpaceKey(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "coalesce char and literal",
-			sql:  "select coalesce(cast(n_name as char(8)), ''), count(*) from nation group by coalesce(cast(n_name as char(8)), '')",
-		},
-		{
-			name: "ifnull char and literal",
-			sql:  "select ifnull(cast(n_name as char(8)), ''), count(*) from nation group by ifnull(cast(n_name as char(8)), '')",
-		},
-		{
-			name: "direct",
-			sql:  "select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))), count(*) from nation group by coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8)))",
-		},
-		{
-			name: "derived table",
-			sql:  "select x, count(*) from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d group by x",
-		},
-		{
-			name: "cte",
-			sql:  "with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select x, count(*) from d group by x",
-		},
+	for _, tc := range []namedSQL{
+		{"coalesce char and literal",
+			"select coalesce(cast(n_name as char(8)), ''), count(*) from nation group by coalesce(cast(n_name as char(8)), '')"},
+		{"ifnull char and literal",
+			"select ifnull(cast(n_name as char(8)), ''), count(*) from nation group by ifnull(cast(n_name as char(8)), '')"},
+		{"direct",
+			"select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))), count(*) from nation group by coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8)))"},
+		{"derived table",
+			"select x, count(*) from (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) d group by x"},
+		{"cte",
+			"with d as (select coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8))) as x from nation) select x, count(*) from d group by x"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 
 			var aggregate *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -6244,8 +5949,7 @@ func TestDistinctAggregatePromotedCharUsesSeparatePadSpaceKey(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 
 			var innerAggregate *plan.Node
 			for _, node := range logicPlan.GetQuery().Nodes {
@@ -6273,8 +5977,7 @@ func TestDistinctAggregatePromotedCharUsesCanonicalArgumentsWhenNotRewritten(t *
 		"select count(distinct " + value + ", 1) from nation",
 		"select group_concat(distinct " + value + ") from nation",
 	} {
-		logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, sql)
 
 		var aggregate *plan.Node
 		for _, node := range logicPlan.GetQuery().Nodes {
@@ -6303,8 +6006,7 @@ func TestDistinctMinMaxPreservePromotedCharArgument(t *testing.T) {
 			arguments := make([]*plan.Expr, 0, 2)
 			for _, distinct := range []string{"", "distinct "} {
 				sql := "select " + name + "(" + distinct + value + ") from nation"
-				logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, sql)
-				require.NoError(t, err)
+				logicPlan := mustPlanSQL(t, sql)
 				var aggregate *plan.Expr
 				for _, node := range logicPlan.GetQuery().Nodes {
 					if node.NodeType == plan.Node_AGG && len(node.AggList) == 1 {
@@ -6328,9 +6030,7 @@ func TestDistinctMinMaxPreservePromotedCharArgument(t *testing.T) {
 
 func TestDistinctAggregatePromotedCharCanonicalizesWhenRewriteIsSkipped(t *testing.T) {
 	value := "coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8)))"
-	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"select count(distinct "+value+"), sum(n_regionkey) from nation")
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select count(distinct "+value+"), sum(n_regionkey) from nation")
 
 	var countDistinct *plan.Expr
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -6351,12 +6051,10 @@ func TestDistinctAggregatePromotedCharCanonicalizesWhenRewriteIsSkipped(t *testi
 
 func TestDistinctAggregatePromotedCharCanonicalizesWhenGroupingSetsSkipRewrite(t *testing.T) {
 	value := "coalesce(cast(n_name as char(8)), cast(n_comment as varchar(8)))"
-	optimizer := NewMockOptimizer(true, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	useLegacyGroupingSetPlan(t, optimizer)
-	logicPlan, err := runOneStmt(optimizer, t,
-		"select n_regionkey, count(distinct "+value+
-			") from nation group by rollup(n_regionkey)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, optimizer, "select n_regionkey, count(distinct "+value+
+		") from nation group by rollup(n_regionkey)")
 
 	var countDistinct *plan.Expr
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -6392,19 +6090,17 @@ func TestWindowPadSpaceKeysUseCanonicalArguments(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			if tc.charColumn {
 				table := DeepCopyTableDef(mock.ctxt.tables["nation"], true)
 				table.Cols[1].Typ = plan.Type{Id: int32(types.T_char), Width: 8}
 				mock.ctxt.tables["nation"] = table
 			}
 
-			logicPlan, err := runOneStmt(mock, t,
-				"select count(*) over (partition by "+tc.value+"), "+
-					"dense_rank() over (order by "+tc.value+"), "+
-					"sum(n_regionkey) over (order by "+tc.value+
-					" range between unbounded preceding and current row) from nation")
-			require.NoError(t, err)
+			logicPlan := mustPlan(t, mock, "select count(*) over (partition by "+tc.value+"), "+
+				"dense_rank() over (order by "+tc.value+"), "+
+				"sum(n_regionkey) over (order by "+tc.value+
+				" range between unbounded preceding and current row) from nation")
 
 			var partition *plan.Node
 			windowsByName := make(map[string]*plan.WindowSpec)
@@ -6441,13 +6137,8 @@ func requireWindowPadSpaceComparisonCast(t *testing.T, expr *plan.Expr) {
 }
 
 func TestGroupConcatOrderByIsBoundPerAggregate(t *testing.T) {
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(true, newPlanTestProcess(t)),
-		t,
-		"select group_concat(n_name order by n_nationkey desc separator '|'), "+
-			"group_concat(n_name order by n_regionkey asc) from nation",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "select group_concat(n_name order by n_nationkey desc separator '|'), "+
+		"group_concat(n_name order by n_regionkey asc) from nation")
 
 	var aggNode *plan.Node
 	for _, node := range logicPlan.GetQuery().Nodes {
@@ -6608,7 +6299,7 @@ func requireIcebergScan(t *testing.T, p *Plan) *plan.IcebergScan {
 }
 
 func TestQueryBuilderLegacyExternalTableNotDispatchedAsIceberg(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.objects["legacy_orders"] = &plan.ObjectRef{
 		DbName:  "tpch",
 		ObjName: "legacy_orders",
@@ -6651,7 +6342,7 @@ func TestQueryBuilderLegacyExternalTableNotDispatchedAsIceberg(t *testing.T) {
 }
 
 func TestQueryBuilderExternalFilepathIdentitySurvivesColumnPruning(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	ctx.objects["pruned_external"] = &plan.ObjectRef{
 		DbName:  "tpch",
 		ObjName: "pruned_external",
@@ -6805,7 +6496,7 @@ func TestQueryBuilderIcebergTimeTravelRejectsNativeSnapshotMix(t *testing.T) {
 }
 
 func TestQueryBuilderIcebergTimeTravelRequiresIcebergTable(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 
 	_, err := buildIcebergTestPlan(t, ctx, "select n_name from nation for iceberg snapshot 1")
 	require.Error(t, err)
@@ -6813,7 +6504,7 @@ func TestQueryBuilderIcebergTimeTravelRequiresIcebergTable(t *testing.T) {
 }
 
 func TestQueryBuilder_bindOrderByEnum(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	enumType := types.T_enum.ToType()
@@ -6860,7 +6551,7 @@ func TestQueryBuilder_bindOrderByEnum(t *testing.T) {
 }
 
 func TestQueryBuilder_bindOrderByEnumDistinct(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 	bindCtx.isDistinct = true
 
@@ -6941,18 +6632,11 @@ func TestQueryBuilder_bindOrderByDistinctLargeExpr(t *testing.T) {
 }
 
 func TestAppendOrderByProjectExprLargeExprDedup(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	stringType := types.T_varchar.ToType()
-	expr := &plan.Expr{
-		Typ: makePlan2Type(&stringType),
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Value: &plan.Literal_Sval{Sval: strings.Repeat("x", 300)},
-			},
-		},
-	}
+	expr := plan.NewLiteralExpr(makePlan2Type(&stringType), &plan.Literal{Value: &plan.Literal_Sval{Sval: strings.Repeat("x", 300)}})
 
 	firstPos, err := appendOrderByProjectExpr(bindCtx, expr)
 	require.NoError(t, err)
@@ -7022,7 +6706,7 @@ func TestQueryBuilderBindLimitKeepsVariableDynamic(t *testing.T) {
 }
 
 func TestQueryBuilder_bindValues(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	stmts, _ := parsers.Parse(context.TODO(), dialect.MYSQL, "select a from (values row(1)) as tmp(a)", 1)
@@ -7041,7 +6725,7 @@ func TestQueryBuilder_bindValues(t *testing.T) {
 func TestQueryBuilderBindValuesUsesColumnCommonType(t *testing.T) {
 	bindValues := func(t *testing.T, rows string) (*plan.Node, error) {
 		t.Helper()
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		bindCtx := NewBindContext(builder, nil)
 
 		stmts, err := parsers.Parse(
@@ -7260,7 +6944,7 @@ func TestQueryBuilderBindValuesUsesColumnCommonType(t *testing.T) {
 	})
 
 	t.Run("parameter-only column remains unresolved", func(t *testing.T) {
-		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		exprs := []*plan.Expr{
 			{Typ: plan.Type{Id: int32(types.T_any)}},
 			{Typ: plan.Type{Id: int32(types.T_any)}},
@@ -7305,14 +6989,13 @@ func TestQueryBuilderBuildValuesAndTableSubqueries(t *testing.T) {
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
-			require.NoError(t, err)
+			mustBuildPlan(t, newTestCompiler(t, true), stmts[0])
 		})
 	}
 }
 
 func TestQueryBuilder_appendWhereNode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	stmts, _ := parsers.Parse(context.TODO(), dialect.MYSQL, "select * from select_test.bind_select where a = 0", 1)
@@ -7342,7 +7025,7 @@ func TestQueryBuilder_appendWhereNode(t *testing.T) {
 func TestQueryBuilder_appendSampleNode(t *testing.T) {}
 
 func TestQueryBuilder_appendAggNode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	stmts, _ := parsers.Parse(context.TODO(), dialect.MYSQL, "select a from select_test.bind_select group by a having a > 0", 1)
@@ -7382,7 +7065,7 @@ func TestQueryBuilder_appendAggNode(t *testing.T) {
 func TestQueryBuilder_appendTimeWindowNode(t *testing.T) {}
 
 func TestQueryBuilder_appendWindowNode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	builder.sortSpillMem = 4096
 	bindCtx := NewBindContext(builder, nil)
 	bindCtx.groupTag = builder.GenNewBindTag()
@@ -7431,7 +7114,7 @@ func TestQueryBuilder_appendWindowNode(t *testing.T) {
 }
 
 func TestSplitWindowDependentHavingFilters_WithSubqueryChild(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 	bindCtx.groupTag = builder.GenNewBindTag()
 	bindCtx.aggregateTag = builder.GenNewBindTag()
@@ -7460,7 +7143,7 @@ func TestSplitWindowDependentHavingFilters_WithSubqueryChild(t *testing.T) {
 }
 
 func TestQueryBuilder_appendProjectionNode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	stmts, _ := parsers.Parse(context.TODO(), dialect.MYSQL, "select a from select_test.bind_select", 1)
@@ -7482,7 +7165,7 @@ func TestQueryBuilder_appendProjectionNode(t *testing.T) {
 }
 
 func TestQueryBuilder_appendDistinctNode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	stmts, _ := parsers.Parse(context.TODO(), dialect.MYSQL, "select distinct a from select_test.bind_select", 1)
@@ -7502,7 +7185,7 @@ func TestQueryBuilder_appendDistinctNode(t *testing.T) {
 }
 
 func TestQueryBuilder_appendSortNode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	stmts, _ := parsers.Parse(context.TODO(), dialect.MYSQL, "select a from select_test.bind_select order by a", 1)
@@ -7526,7 +7209,7 @@ func TestQueryBuilder_appendSortNode(t *testing.T) {
 }
 
 func TestQueryBuilder_appendResultProjectionNode(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	stmts, _ := parsers.Parse(context.TODO(), dialect.MYSQL, "select a from select_test.bind_select order by a", 1)
@@ -7555,7 +7238,7 @@ func TestQueryBuilder_appendResultProjectionNode(t *testing.T) {
 }
 
 func TestQueryBuilder_buildRemapErrorMessage(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, newTestCompiler(t, true), false, false)
 	builder.nameByColRef = map[[2]int32]string{
 		{1, 0}: "col1",
 		{1, 1}: "col2",
@@ -7602,34 +7285,10 @@ func TestQueryBuilder_buildRemapErrorMessage(t *testing.T) {
 					NodeId:   10,
 					NodeType: plan.Node_FILTER,
 					FilterList: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_bool)},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: &plan.ObjectRef{ObjName: "="},
-									Args: []*plan.Expr{
-										{
-											Typ: plan.Type{Id: int32(types.T_int64)},
-											Expr: &plan.Expr_Col{
-												Col: &plan.ColRef{
-													RelPos: 1,
-													ColPos: 2,
-													Name:   "missing_col",
-												},
-											},
-										},
-										{
-											Typ: plan.Type{Id: int32(types.T_int64)},
-											Expr: &plan.Expr_Lit{
-												Lit: &plan.Literal{
-													Value: &plan.Literal_I64Val{I64Val: 1},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
+						plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "="}, []*plan.Expr{
+							plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 2, "missing_col"),
+							plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
+						}),
 					},
 				},
 				tip:        "FilterList",
@@ -7657,16 +7316,7 @@ func TestQueryBuilder_buildRemapErrorMessage(t *testing.T) {
 					NodeId:   20,
 					NodeType: plan.Node_PROJECT,
 					ProjectList: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_int64)},
-							Expr: &plan.Expr_Col{
-								Col: &plan.ColRef{
-									RelPos: 1,
-									ColPos: 2,
-									Name:   "missing_col",
-								},
-							},
-						},
+						plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 2, "missing_col"),
 					},
 				},
 				tip:        "ProjectList",
@@ -7692,26 +7342,9 @@ func TestQueryBuilder_buildRemapErrorMessage(t *testing.T) {
 					NodeId:   30,
 					NodeType: plan.Node_AGG,
 					AggList: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_int64)},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: aggObjectRef("sum"),
-									Args: []*plan.Expr{
-										{
-											Typ: plan.Type{Id: int32(types.T_int64)},
-											Expr: &plan.Expr_Col{
-												Col: &plan.ColRef{
-													RelPos: 1,
-													ColPos: 2,
-													Name:   "missing_col",
-												},
-											},
-										},
-									},
-								},
-							},
-						},
+						plan.NewFunctionExpr(plan.Type{Id: int32(types.T_int64)}, aggObjectRef("sum"), []*plan.Expr{
+							plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 2, "missing_col"),
+						}),
 					},
 				},
 				srcExprIdx: 0,
@@ -8164,7 +7797,7 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 			sql:       "string_col ILIKE 'test%'",
 			expectErr: false,
 			setupFunc: func() (*QueryBuilder, *BindContext) {
-				builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+				builder := newSelectBuilder(t)
 				bindCtx := NewBindContext(builder, nil)
 				typ := types.T_varchar.ToType()
 				plan2Type := makePlan2Type(&typ)
@@ -8200,7 +7833,7 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 			sql:       "string_col NOT ILIKE 'test%'",
 			expectErr: false,
 			setupFunc: func() (*QueryBuilder, *BindContext) {
-				builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+				builder := newSelectBuilder(t)
 				bindCtx := NewBindContext(builder, nil)
 				typ := types.T_varchar.ToType()
 				plan2Type := makePlan2Type(&typ)
@@ -8405,7 +8038,7 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 			sql:       "string_col REGEXP 'pattern'",
 			expectErr: false,
 			setupFunc: func() (*QueryBuilder, *BindContext) {
-				builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+				builder := newSelectBuilder(t)
 				bindCtx := NewBindContext(builder, nil)
 				typ := types.T_varchar.ToType()
 				plan2Type := makePlan2Type(&typ)
@@ -8441,7 +8074,7 @@ func TestBaseBinder_bindComparisonExpr(t *testing.T) {
 			sql:       "string_col NOT REGEXP 'pattern'",
 			expectErr: false,
 			setupFunc: func() (*QueryBuilder, *BindContext) {
-				builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+				builder := newSelectBuilder(t)
 				bindCtx := NewBindContext(builder, nil)
 				typ := types.T_varchar.ToType()
 				plan2Type := makePlan2Type(&typ)
@@ -9108,7 +8741,7 @@ func TestAppendGroupingSetOrderByProjectsOrdinalOneWithinVisibleLen(t *testing.T
 //
 // bind_select has columns (a, b, c), so `*, count(*)` yields 4 visible columns.
 func TestGroupingSetOrderByOrdinalStarExpansion(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// Valid visible ordinals (3 -> c, 4 -> count(*)) must be accepted even though
 	// the raw AST select list has only 2 entries.
@@ -9138,19 +8771,15 @@ func TestGroupingSetOrderByOrdinalStarExpansion(t *testing.T) {
 // grouping() ORDER BY key must sort by the appended hidden projection column,
 // not by a visible column shifted in by '*' expansion.
 func TestGroupingSetOrderByGroupingResolvesHiddenColumnWithStar(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
-	starPlan, err := runOneStmt(mock, t,
-		"select *, count(*) from select_test.bind_select group by a, b, c with rollup order by grouping(a)")
-	require.NoError(t, err)
+	starPlan := mustPlan(t, mock, "select *, count(*) from select_test.bind_select group by a, b, c with rollup order by grouping(a)")
 	starSort := firstSortColPos(t, starPlan)
 
 	// Without '*' the visible list is [a, b, c, count(*)] and the hidden
 	// grouping(a) column lands right after it. With '*' the visible list is the
 	// same width, so the hidden column position must be identical.
-	explicitPlan, err := runOneStmt(mock, t,
-		"select a, b, c, count(*) from select_test.bind_select group by a, b, c with rollup order by grouping(a)")
-	require.NoError(t, err)
+	explicitPlan := mustPlan(t, mock, "select a, b, c, count(*) from select_test.bind_select group by a, b, c with rollup order by grouping(a)")
 	explicitSort := firstSortColPos(t, explicitPlan)
 
 	require.Equal(t, explicitSort, starSort,
@@ -9181,16 +8810,12 @@ func firstSortColPos(t *testing.T, p *Plan) int32 {
 // columns and grouping(a) must sort by 0-based ColPos 3 — the same position as
 // in the explicit-column spelling.
 func TestGroupingSetDistinctOrderByStarExpansion(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
-	starPlan, err := runOneStmt(mock, t,
-		"select distinct *, grouping(a) as ga from select_test.bind_select group by a, b, c with rollup order by grouping(a)")
-	require.NoError(t, err)
+	starPlan := mustPlan(t, mock, "select distinct *, grouping(a) as ga from select_test.bind_select group by a, b, c with rollup order by grouping(a)")
 	starSort := firstSortColPos(t, starPlan)
 
-	explicitPlan, err := runOneStmt(mock, t,
-		"select distinct a, b, c, grouping(a) as ga from select_test.bind_select group by a, b, c with rollup order by grouping(a)")
-	require.NoError(t, err)
+	explicitPlan := mustPlan(t, mock, "select distinct a, b, c, grouping(a) as ga from select_test.bind_select group by a, b, c with rollup order by grouping(a)")
 	explicitSort := firstSortColPos(t, explicitPlan)
 
 	require.Equal(t, explicitSort, starSort,
@@ -9203,7 +8828,7 @@ func TestGroupingSetDistinctOrderByStarExpansion(t *testing.T) {
 // select list. Nested names prefer source columns over aliases, matching the
 // ordinary distinctOrderBinder.
 func TestGroupingSetDistinctOrderByAliasShadowing(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	p, err := runOneStmt(mock, t,
 		"select distinct a as b, grouping(a) + b from select_test.bind_select group by a, b with rollup order by grouping(a) + b")
@@ -9212,14 +8837,12 @@ func TestGroupingSetDistinctOrderByAliasShadowing(t *testing.T) {
 
 	// Sanity: without shadowing the same shape must still be accepted, sorting
 	// by the matched visible column (0-based ColPos 1).
-	p, err = runOneStmt(mock, t,
-		"select distinct a, grouping(a) + b from select_test.bind_select group by a, b with rollup order by grouping(a) + b")
-	require.NoError(t, err)
+	p = mustPlan(t, mock, "select distinct a, grouping(a) + b from select_test.bind_select group by a, b with rollup order by grouping(a) + b")
 	require.Equal(t, int32(1), firstSortColPos(t, p))
 }
 
 func TestGroupingSetDistinctOrderAliasResolutionParity(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	_, err := runOneStmt(mock, t,
 		"select distinct grouping(a), abs(b) as b from select_test.bind_select "+
@@ -9227,10 +8850,8 @@ func TestGroupingSetDistinctOrderAliasResolutionParity(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
 
-	p, err := runOneStmt(mock, t,
-		"select distinct grouping(a), abs(b) as x, -abs(b) as x from select_test.bind_select "+
-			"group by a, b with rollup order by grouping(a) + x")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select distinct grouping(a), abs(b) as x, -abs(b) as x from select_test.bind_select "+
+		"group by a, b with rollup order by grouping(a) + x")
 	require.True(t, hasAggAboveUnionAll(p))
 }
 
@@ -9240,16 +8861,14 @@ func TestGroupingSetDistinctOrderAliasResolutionParity(t *testing.T) {
 // t1 (bind_select) expands to 3 columns (a, b, c), so grouping(a) as ga lands
 // at 0-based ColPos 3.
 func TestGroupingSetDistinctOrderByBetweenStars(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
-	p, err := runOneStmt(mock, t,
-		"select distinct t1.*, grouping(a) as ga, t2.* from select_test.bind_select as t1, nation as t2 group by a, b, c, n_nationkey, n_name, n_regionkey, n_comment with rollup order by grouping(a)")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select distinct t1.*, grouping(a) as ga, t2.* from select_test.bind_select as t1, nation as t2 group by a, b, c, n_nationkey, n_name, n_regionkey, n_comment with rollup order by grouping(a)")
 	require.Equal(t, int32(3), firstSortColPos(t, p))
 }
 
 func TestGroupingSetDistinctOrderByBoundIdentity(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	// The unqualified b in ORDER BY resolves unambiguously to t1.b and therefore
 	// matches the selected bound expression grouping(a) + t1.b.
@@ -9335,20 +8954,16 @@ func hasAggAboveUnionAll(p *Plan) bool {
 // survives) and a single DISTINCT step (rewritten to AGG) sits above the union.
 // The non-distinct form has no such de-dup step.
 func TestGroupingSetDistinctGlobalDedup(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	useLegacyGroupingSetPlan(t, mock)
 
-	distinctPlan, err := runOneStmt(mock, t,
-		"select distinct a, grouping(a) as ga from select_test.bind_select group by a, b with rollup")
-	require.NoError(t, err)
+	distinctPlan := mustPlan(t, mock, "select distinct a, grouping(a) as ga from select_test.bind_select group by a, b with rollup")
 	require.True(t, hasNodeType(distinctPlan, plan.Node_UNION_ALL),
 		"DISTINCT grouping-set must keep UNION ALL so ROLLUP rows survive")
 	require.True(t, hasAggAboveUnionAll(distinctPlan),
 		"DISTINCT grouping-set must de-duplicate the whole result above the union")
 
-	allPlan, err := runOneStmt(mock, t,
-		"select a, grouping(a) as ga from select_test.bind_select group by a, b with rollup")
-	require.NoError(t, err)
+	allPlan := mustPlan(t, mock, "select a, grouping(a) as ga from select_test.bind_select group by a, b with rollup")
 	require.True(t, hasNodeType(allPlan, plan.Node_UNION_ALL),
 		"non-distinct grouping-set keeps UNION ALL")
 	require.False(t, hasAggAboveUnionAll(allPlan),
@@ -9379,7 +8994,7 @@ func countAggInSingleChildBranch(nodes []*plan.Node, nodeID int32) int {
 }
 
 func TestGroupingSetDistinctKeepsBranchDedup(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, test := range []struct {
 		name       string
 		groupBy    string
@@ -9390,9 +9005,7 @@ func TestGroupingSetDistinctKeepsBranchDedup(t *testing.T) {
 		{name: "grouping sets", groupBy: "grouping sets ((a, b), (a), ())", wantLeaves: 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t,
-				"select distinct 1 from select_test.bind_select group by "+test.groupBy)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select distinct 1 from select_test.bind_select group by "+test.groupBy)
 			require.True(t, hasAggAboveUnionAll(p),
 				"global DISTINCT must remain above the grouping-set union")
 
@@ -9416,7 +9029,7 @@ func TestGroupingSetDistinctKeepsBranchDedup(t *testing.T) {
 }
 
 func TestGroupingSetMaterializesVolatileProjectionOnce(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	tests := []struct {
 		name         string
 		groupBy      string
@@ -9430,10 +9043,8 @@ func TestGroupingSetMaterializesVolatileProjectionOnce(t *testing.T) {
 	for _, distinct := range []string{"", "distinct "} {
 		for _, test := range tests {
 			t.Run(distinct+test.name, func(t *testing.T) {
-				p, err := runOneStmt(mock, t,
-					"select "+distinct+"nextval('grouping_distinct_seq') "+
-						"from select_test.bind_select group by "+test.groupBy)
-				require.NoError(t, err)
+				p := mustPlan(t, mock, "select "+distinct+"nextval('grouping_distinct_seq') "+
+					"from select_test.bind_select group by "+test.groupBy)
 
 				nextvals := 0
 				var countNextvals func(*plan.Expr)
@@ -9462,11 +9073,9 @@ func TestGroupingSetMaterializesVolatileProjectionOnce(t *testing.T) {
 }
 
 func TestGroupingSetDistinctOrderByHiddenKeyAfterDedup(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
-	p, err := runOneStmt(mock, t,
-		"select distinct a from select_test.bind_select group by a, b with rollup order by rand()")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select distinct a from select_test.bind_select group by a, b with rollup order by rand()")
 
 	nodes := p.GetQuery().Nodes
 	lastUnion := -1
@@ -9499,7 +9108,7 @@ func TestGroupingSetDistinctOrderByHiddenKeyAfterDedup(t *testing.T) {
 }
 
 func TestGroupingSetDistinctDerivedGroupingOrder(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, testCase := range []struct {
 		name    string
 		groupBy string
@@ -9508,10 +9117,8 @@ func TestGroupingSetDistinctDerivedGroupingOrder(t *testing.T) {
 		{name: "cube", groupBy: "cube(a, b)"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t,
-				"select distinct grouping(a) as ga, b from select_test.bind_select "+
-					"group by "+testCase.groupBy+" order by grouping(a) + cast(b as int)")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select distinct grouping(a) as ga, b from select_test.bind_select "+
+				"group by "+testCase.groupBy+" order by grouping(a) + cast(b as int)")
 			require.True(t, hasAggAboveUnionAll(p))
 		})
 	}
@@ -9523,7 +9130,7 @@ func TestGroupingSetDistinctDerivedGroupingOrder(t *testing.T) {
 }
 
 func TestGroupingSetDistinctListGroupingOrder(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, testCase := range []struct {
 		name    string
 		groupBy string
@@ -9551,10 +9158,8 @@ func TestGroupingSetDistinctListGroupingOrder(t *testing.T) {
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t,
-				"select distinct grouping(a), b from select_test.bind_select "+
-					"group by "+testCase.groupBy+" order by "+testCase.orderBy)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select distinct grouping(a), b from select_test.bind_select "+
+				"group by "+testCase.groupBy+" order by "+testCase.orderBy)
 			require.True(t, hasAggAboveUnionAll(p))
 		})
 	}
@@ -9617,7 +9222,7 @@ func TestRemapGroupingSetDistinctOrderExprList(t *testing.T) {
 }
 
 func TestGroupingSetDistinctOrderProjectionBoundaries(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	_, err := runOneStmt(mock, t,
 		"select distinct grouping(a) + b from select_test.bind_select "+
@@ -9625,10 +9230,8 @@ func TestGroupingSetDistinctOrderProjectionBoundaries(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
 
-	p, err := runOneStmt(mock, t,
-		"select distinct grouping(a), abs(b) as x from select_test.bind_select "+
-			"group by a, b with rollup order by grouping(a) + x")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select distinct grouping(a), abs(b) as x from select_test.bind_select "+
+		"group by a, b with rollup order by grouping(a) + x")
 	require.True(t, hasAggAboveUnionAll(p))
 
 	_, err = runOneStmt(mock, t,
@@ -9645,7 +9248,7 @@ func TestGroupingSetDistinctOrderProjectionBoundaries(t *testing.T) {
 }
 
 func TestGroupingSetDistinctOrderAliasIdentity(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	queries := []string{
 		"select distinct grouping(a), abs(b) as x, abs(b) as y " +
 			"from select_test.bind_select group by a, b with rollup order by grouping(a) + y",
@@ -9656,18 +9259,15 @@ func TestGroupingSetDistinctOrderAliasIdentity(t *testing.T) {
 			"order by grouping(a) + ((x, x + 1) in ((1, 2), (2, 3)))",
 	}
 	for _, query := range queries {
-		p, err := runOneStmt(mock, t, query)
-		require.NoError(t, err, query)
+		p := mustPlan(t, mock, query)
 		require.True(t, hasAggAboveUnionAll(p), query)
 	}
 }
 
 func TestGroupingSetDistinctOrderKeepsNestedVolatileCall(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	p, err := runOneStmt(mock, t,
-		"select distinct grouping(a), rand() as r from select_test.bind_select "+
-			"group by a, b with rollup order by grouping(a) + rand()")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	p := mustPlan(t, mock, "select distinct grouping(a), rand() as r from select_test.bind_select "+
+		"group by a, b with rollup order by grouping(a) + rand()")
 
 	containsRand := func(expr *plan.Expr) bool {
 		var visit func(*plan.Expr) bool
@@ -9715,15 +9315,13 @@ func TestGroupingSetDistinctVectorProjects(t *testing.T) {
 		types.T_array_uint8,
 	} {
 		t.Run(typ.String(), func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			vectorCol := mock.ctxt.tables["bind_select"].Cols[0]
 			vectorCol.Name = "v"
 			vectorCol.OriginName = "v"
 			vectorCol.Typ = plan.Type{Id: int32(typ), Width: 3}
 			for _, groupBy := range []string{"v with rollup", "cube(v)"} {
-				_, err := runOneStmt(mock, t,
-					"select distinct v from select_test.bind_select group by "+groupBy)
-				require.NoError(t, err)
+				mustPlan(t, mock, "select distinct v from select_test.bind_select group by "+groupBy)
 			}
 		})
 	}
@@ -9732,15 +9330,13 @@ func TestGroupingSetDistinctVectorProjects(t *testing.T) {
 func TestGroupingSetDistinctBinaryProjects(t *testing.T) {
 	for _, typ := range []types.T{types.T_binary, types.T_varbinary} {
 		t.Run(typ.String(), func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			binaryCol := mock.ctxt.tables["bind_select"].Cols[0]
 			binaryCol.Name = "v"
 			binaryCol.OriginName = "v"
 			binaryCol.Typ = plan.Type{Id: int32(typ), Width: 8}
 
-			p, err := runOneStmt(mock, t,
-				"select distinct v from select_test.bind_select group by v with rollup")
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select distinct v from select_test.bind_select group by v with rollup")
 
 			foundNormalization := false
 			for _, node := range p.GetQuery().Nodes {
@@ -9759,7 +9355,7 @@ func TestGroupingSetDistinctBinaryProjects(t *testing.T) {
 }
 
 func TestBindVectorBetween(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		query string
 		want  bool
@@ -9769,8 +9365,7 @@ func TestBindVectorBetween(t *testing.T) {
 		{"select cast('[1,2,3]' as vecf32(3)) between cast('[0,0,0]' as vecf64(3)) and cast('[0,0,1]' as vecf8(3))", false},
 		{"select cast('[1,2,3]' as vecint8(3)) between cast('[0,0,0]' as vecf16(3)) and cast('[9,9,9]' as vecf4(3))", true},
 	} {
-		p, err := runOneStmt(mock, t, tc.query)
-		require.NoError(t, err, tc.query)
+		p := mustPlan(t, mock, tc.query)
 		root := p.GetQuery().Nodes[p.GetQuery().Steps[0]]
 		expr := root.ProjectList[0]
 		require.NotContains(t, expr.String(), `obj_name:"between"`, tc.query)
@@ -9783,13 +9378,12 @@ func TestBindVectorBetween(t *testing.T) {
 }
 
 func TestIffVectorCommonType(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, query := range []string{
 		"select if(false, cast('[0,0]' as vecf32(2)), cast('[1.0000000001,2]' as vecf64(2)))",
 		"select if(false, cast('[1.0000000001,2]' as vecf64(2)), cast('[0,0]' as vecf32(2)))",
 	} {
-		p, err := runOneStmt(mock, t, query)
-		require.NoError(t, err)
+		p := mustPlan(t, mock, query)
 		root := p.GetQuery().Nodes[p.GetQuery().Steps[0]]
 		require.Equal(t, int32(types.T_array_float64), root.ProjectList[0].Typ.Id)
 		require.Equal(t, int32(2), root.ProjectList[0].Typ.Width)
@@ -9877,7 +9471,7 @@ func TestNormalizeGroupingSetProjectsTypedNull(t *testing.T) {
 		})
 	}
 
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	_, err := runOneStmt(mock, t,
 		"select distinct snapshot_id from mo_catalog.mo_snapshots group by snapshot_id with rollup")
 	require.NoError(t, err, "UUID grouping-set DISTINCT must build without an ANY-to-UUID cast")
@@ -9923,13 +9517,12 @@ func TestBoundViewReferencesSurviveNodeCompaction(t *testing.T) {
 }
 
 func TestGroupingSetOutputNullability(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	useLegacyGroupingSetPlan(t, mock)
 	for _, col := range mock.ctxt.tables["bind_select"].Cols[:2] {
 		col.Typ.NotNullable = true
 	}
-	p, err := runOneStmt(mock, t, "select a,b,count(*),grouping(a,b) from select_test.bind_select group by grouping sets ((a,b),(a))")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select a,b,count(*),grouping(a,b) from select_test.bind_select group by grouping sets ((a,b),(a))")
 	root := p.GetQuery().Nodes[p.GetQuery().Steps[0]]
 	require.Len(t, root.ProjectList, 4)
 	require.True(t, root.ProjectList[0].Typ.NotNullable, "always-active NOT NULL key")
@@ -9941,8 +9534,7 @@ func TestGroupingSetOutputNullability(t *testing.T) {
 	require.Nil(t, root.ProjectList[2].GetF(), "COUNT needs no result copy")
 	require.Nil(t, root.ProjectList[3].GetF(), "explicit GROUPING value is already ordinary SQL")
 
-	ordinary, err := runOneStmt(mock, t, "select a,b,count(*) from select_test.bind_select group by a,b")
-	require.NoError(t, err)
+	ordinary := mustPlan(t, mock, "select a,b,count(*) from select_test.bind_select group by a,b")
 	for _, node := range ordinary.GetQuery().Nodes {
 		for _, expr := range node.ProjectList {
 			require.NotContains(t, expr.String(), "grouping", "ordinary GROUP BY gains no normalization")
@@ -9975,8 +9567,7 @@ func TestCTEDeclarationBareStarJoinHeadings(t *testing.T) {
 	builder := &QueryBuilder{}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "with x as ("+tc.body+") select * from x", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "with x as ("+tc.body+") select * from x")
 			defer stmt.Free()
 			require.Equal(t, tc.want, builder.cteDeclarationOutputNames(&CTERef{ast: stmt.(*tree.Select).With.CTEs[0]}, nil))
 		})
@@ -10001,7 +9592,7 @@ func (c *cteHeadingCatalogProbe) Resolve(db, table string, snapshot *Snapshot, b
 }
 
 func TestCTEDeclarationStarUsesDeclarationScope(t *testing.T) {
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	probe := &cteHeadingCatalogProbe{CompilerContext: mock, table: &plan.TableDef{
 		Name: "paging_physical",
 		Cols: []*plan.ColDef{
@@ -10037,8 +9628,7 @@ func TestCTEDeclarationStarUsesDeclarationScope(t *testing.T) {
 			decl.defaultDatabase, decl.snapshot = "declaration_db", declSnapshot
 			use := NewBindContext(builder, nil)
 			use.defaultDatabase, use.snapshot = "caller_db", useSnapshot
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), tc.sql)
 			defer stmt.Free()
 			require.NoError(t, builder.preprocessCte(stmt.(*tree.Select), decl))
 			ref := decl.findCTE("x")
@@ -10066,7 +9656,7 @@ func TestCTEDeclarationStarUsesDeclarationScope(t *testing.T) {
 }
 
 func TestPaginationCatalogStarUsesTenantVisibility(t *testing.T) {
-	mock := NewMockCompilerContext(true, newPlanTestProcess(t))
+	mock := newTestCompiler(t, true)
 	clusterColumn := util.GetClusterTableAttributeName()
 	mock.tables["paging_cluster"] = &plan.TableDef{
 		Name: "paging_cluster", TableType: catalog.SystemClusterRel,
@@ -10090,7 +9680,7 @@ func TestPaginationCatalogStarUsesTenantVisibility(t *testing.T) {
 }
 
 func TestExplainScanAliasClones(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(newPlanTestProcess(t)), false, false)
+	builder := NewQueryBuilder(plan.Query_SELECT, NewEmptyCompilerContext(testutil.NewPlanProcess(t)), false, false)
 	ctx := NewBindContext(builder, nil)
 	tag := builder.genNewBindTag()
 	keyType := plan.Type{Id: int32(types.T_int64)}

@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -214,8 +213,8 @@ func TestMigrateConnectionFromPreservesPreparedVariableBinding(t *testing.T) {
 }
 
 func TestMigrateConnectionFromWaitsForBoundStatementDeallocate(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	p := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{Nodes: []*plan.Node{{ProjectList: []*plan.Expr{{
 		Typ:  plan.Type{Id: int32(types.T_text), Charset: uint32(types.CharsetUTF8)},
 		Expr: &plan.Expr_V{V: &plan.VarRef{Name: "s", BoundStringDomain: 1}},

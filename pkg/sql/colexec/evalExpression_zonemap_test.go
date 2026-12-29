@@ -50,12 +50,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 	}
 	makeExpr := func(t *testing.T, timestamp types.Timestamp, scale int32) *plan.Expr {
 		t.Helper()
-		column := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "request_at"},
-			},
-		}
+		column := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "request_at")
 		constant := plan2.MakePlan2TimestampConstExprWithType(int64(timestamp))
 		constant.Typ.Scale = scale
 		expr, err := plan2.BindFuncExprImplByPlanExpr(context.Background(), ">", []*plan.Expr{column, constant})
@@ -113,7 +108,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		require.True(t, selected, "ambiguous local-time ranges must remain for residual evaluation")
 	})
 
-	t.Run("timestamp scale is applied before pruning", func(t *testing.T) {
+	t.Run("submillisecond datetime is greater than millisecond timestamp", func(t *testing.T) {
 		proc.GetSessionInfo().TimeZone = time.UTC
 		value := parseDatetime(t, "2026-08-10 12:00:00.123456")
 		threshold := value.ToTimestamp(time.UTC).TruncateToScale(3)
@@ -122,18 +117,13 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		zms, vecs := makeZoneMapEvalScratch(expr)
 
 		selected := colexec.EvaluateFilterByZoneMap(proc.Ctx, proc, expr, meta, map[int]int{0: 0}, zms, vecs)
-		require.False(t, selected, "comparison must retain the prior TIMESTAMP(3) cast precision")
+		require.True(t, selected, "the stored DATETIME fraction must survive pruning")
 	})
 
 	t.Run("between prunes", func(t *testing.T) {
 		zone := time.FixedZone("UTC+08", 8*3600)
 		proc.GetSessionInfo().TimeZone = zone
-		column := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "request_at"},
-			},
-		}
+		column := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "request_at")
 		lower := plan2.MakePlan2TimestampConstExprWithType(int64(parseDatetime(t, "2026-08-10 12:00:00").ToTimestamp(zone)))
 		upper := plan2.MakePlan2TimestampConstExprWithType(int64(parseDatetime(t, "2026-08-10 13:00:00").ToTimestamp(zone)))
 		expr, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, "between", []*plan.Expr{column, lower, upper})
@@ -148,15 +138,10 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 	})
 
-	t.Run("between preserves common value scale", func(t *testing.T) {
+	t.Run("between preserves datetime microseconds", func(t *testing.T) {
 		proc.GetSessionInfo().TimeZone = time.UTC
 		value := parseDatetime(t, "2026-08-10 12:00:00.123456")
-		column := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "request_at"},
-			},
-		}
+		column := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "request_at")
 		lower := plan2.MakePlan2TimestampConstExprWithType(int64(value.ToTimestamp(time.UTC).TruncateToScale(3)))
 		lower.Typ.Scale = 3
 		upperValue, err := types.ParseTimestamp(time.UTC, "2026-08-10 12:00:00.123100", 6)
@@ -170,7 +155,7 @@ func TestEvaluateFilterByZoneMapDatetimeTimestampComparison(t *testing.T) {
 		selected := colexec.EvaluateFilterByZoneMap(
 			proc.Ctx, proc, expr, makeDatetimeBlockMeta(value), map[int]int{0: 0}, zms, vecs,
 		)
-		require.True(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
+		require.False(t, selected, sqlutil.FormatExpr(expr, sqlutil.FormatOption{}))
 	})
 }
 
@@ -494,22 +479,11 @@ func makeNativeVarcharInExpr(t *testing.T, ctx context.Context, args []*plan.Exp
 	fGet, err := function.GetFunctionByName(ctx, "in", []types.Type{varcharType, varcharType})
 	require.NoError(t, err)
 	returnType := fGet.GetReturnType()
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:    int32(returnType.Oid),
-			Width: returnType.Width,
-			Scale: returnType.Scale,
-		},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     fGet.GetEncodedOverloadID(),
-					ObjName: "in",
-				},
-				Args: args,
-			},
-		},
-	}
+	return plan.NewFunctionExpr(
+		plan.Type{Id: int32(returnType.Oid), Width: returnType.Width, Scale: returnType.Scale},
+		&plan.ObjectRef{Obj: fGet.GetEncodedOverloadID(), ObjName: "in"},
+		args,
+	)
 }
 
 func evalVarcharPredicate(t *testing.T, proc *process.Process, expr *plan.Expr, values ...string) *vector.Vector {
@@ -554,30 +528,15 @@ func makeVarcharColExpr() *plan.Expr {
 }
 
 func makeVarcharColExprAt(pos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_varchar), Width: 16},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: pos, Name: "k"},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_varchar), Width: 16}, 0, pos, "k")
 }
 
 func makeBoolColExpr() *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "flag"},
-		},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(types.T_bool)}, 0, 0, "flag")
 }
 
 func makeBareNullExpr() *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_any)},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{Isnull: true},
-		},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_any)}, &plan.Literal{Isnull: true})
 }
 
 func TestEvaluateFilterByZoneMapRoundOverflowCleanup(t *testing.T) {

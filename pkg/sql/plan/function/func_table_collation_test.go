@@ -60,12 +60,10 @@ func TestInternalTableCollationDomain(t *testing.T) {
 			if tc.malformed != "" {
 				data = []byte(tc.malformed)
 			}
-			caseTest := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{string(data)}, []bool{tc.null})},
+			checkFunction(t, proc, builtInInternalTableCollation,
 				NewFunctionTestResult(types.New(types.T_varchar, 64, 0), tc.failure, []string{tc.expected}, []bool{tc.null}),
-				builtInInternalTableCollation)
-			ok, info := caseTest.RunAndFree()
-			require.True(t, ok, info)
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{string(data)}, []bool{tc.null}),
+			)
 		})
 	}
 }

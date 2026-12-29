@@ -19,8 +19,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,11 +33,53 @@ type defaultsMigrationBackground struct {
 
 func (b *defaultsMigrationBackground) Close() { b.closed++ }
 
+func TestMigrationExportsDatabaseDefaultsFromOneRead(t *testing.T) {
+	setProtocolVersionForTest(t, "", defines.MORPCVersion118)
+	ses := newTestSession(t)
+	defer ses.Close()
+	ses.SetDatabaseName("migration_defaults")
+	ses.GetTxnCompileCtx().execCtx = &ExecCtx{ses: ses}
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(ses)
+
+	base := newBackgroundExecTest()
+	base.beforeExec = func(sql string) {
+		// Model an ALTER DATABASE committed after the first catalog read.
+		if len(base.executedSQLs) == 0 {
+			base.sql2result[sql] = defaultsRestoreRows([][]interface{}{{"10", "1", "3"}})
+		} else {
+			base.sql2result[sql] = defaultsRestoreRows([][]interface{}{{"9", "1", "4"}})
+		}
+	}
+	previous := NewBackgroundExec
+	t.Cleanup(func() { NewBackgroundExec = previous })
+	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
+		return &defaultsMigrationBackground{accountRecordingBackgroundExec: &accountRecordingBackgroundExec{backgroundExecTest: base}}
+	}
+
+	for i, want := range []string{"utf8mb4/utf8mb4_unicode_ci", "utf8/utf8_unicode_ci"} {
+		resp := &query.MigrateConnFromResponse{}
+		require.NoError(t, rt.migrateConnectionFromWithContext(t.Context(), resp))
+		require.True(t, resp.SystemVariablesExported)
+		var charset, collation string
+		for _, v := range resp.SystemVariables {
+			switch v.Name {
+			case "character_set_database":
+				charset = v.Value.GetLit().GetSval()
+			case "collation_database":
+				collation = v.Value.GetLit().GetSval()
+			}
+		}
+		require.Equal(t, want, charset+"/"+collation)
+		require.Len(t, base.executedSQLs, i+1)
+	}
+}
+
 func TestDatabaseDefaultsMigrationWithoutRequestContext(t *testing.T) {
 	setProtocolVersionForTest(t, "", defines.MORPCVersion118)
 	for _, state := range []string{"between_requests", "finished_request", "active_request"} {
 		t.Run(state, func(t *testing.T) {
-			ses := newTestSession(t, gomock.NewController(t))
+			ses := newTestSession(t)
 			defer ses.Close()
 			tenant := *ses.GetTenantInfo()
 			tenant.TenantID = 7
@@ -60,8 +102,7 @@ func TestDatabaseDefaultsMigrationWithoutRequestContext(t *testing.T) {
 				}
 				compiler.execCtx.reqCtx = request
 			}
-			base := &backgroundExecTest{}
-			base.init()
+			base := newBackgroundExecTest()
 			const query = "select cast(dd.collation_id as varchar(10)), cast(dd.collation_revision as varchar(10)), cast(dd.version as varchar(20)) from mo_catalog.mo_database db join mo_catalog.mo_database_defaults dd on dd.account_id=db.account_id and dd.database_id=db.dat_id where db.account_id=7 and db.datname='migration_defaults'"
 			base.sql2result[query] = defaultsRestoreRows([][]interface{}{{"10", "1", "3"}})
 			background := &defaultsMigrationBackground{accountRecordingBackgroundExec: &accountRecordingBackgroundExec{backgroundExecTest: base}}
@@ -93,9 +134,9 @@ func TestDatabaseDefaultsMigrationWithoutRequestContext(t *testing.T) {
 				}
 			}
 			require.Equal(t, map[string]string{"character_set_database": "utf8mb4", "collation_database": "utf8mb4_unicode_ci"}, values)
-			require.Equal(t, 2, opened)
+			require.Equal(t, 1, opened)
 			require.Equal(t, opened, background.closed, "close every independently owned background executor")
-			require.Equal(t, []string{query, query}, base.executedSQLs)
+			require.Equal(t, []string{query}, base.executedSQLs)
 			require.Equal(t, uint32(7), background.accountID)
 			if state == "between_requests" {
 				expectOperation = false
@@ -133,7 +174,7 @@ func TestDatabaseDefaultsMigrationWithoutRequestContext(t *testing.T) {
 
 func TestDatabaseDefaultsGetterWithoutRequestContext(t *testing.T) {
 	setProtocolVersionForTest(t, "", defines.MORPCVersion118)
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	defer ses.Close()
 	ses.GetTxnCompileCtx().execCtx = &ExecCtx{ses: ses}
 	for _, database := range []string{"", "information_schema"} {

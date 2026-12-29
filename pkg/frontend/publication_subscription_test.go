@@ -60,8 +60,7 @@ func mockPublicationTargetRows(bh *backgroundExecTest, ids ...int32) {
 
 func TestLockPublicationTargetAccounts(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 7)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	require.NoError(t, lockPublicationTargetAccounts(ctx, bh, nil, false))
 	const query = "select account_id from mo_catalog.mo_account where account_id in (3,8)"
 	targets := map[int32]*pubsub.AccountInfo{8: {Id: 8}, 3: {Id: 3}}
@@ -150,16 +149,15 @@ func TestPublicationMutationUsesLifecycleOwnerTxn(t *testing.T) {
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
+
 			ctx := context.Background()
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			defer ses.Close()
 			ses.SetTenantInfo(&TenantInfo{
 				Tenant:      sysAccountName,
 				DefaultRole: moAdminRoleName,
 			})
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			beginErr := errors.New("begin failed")
 			bh.sql2err["begin;"] = beginErr
 			oldNewBackgroundExec := NewBackgroundExec
@@ -377,8 +375,7 @@ func newCreatePublicationIfNotExistsTest(
 
 	ctx := defines.AttachAccount(context.Background(), sysAccountID, rootID, moAdminRoleID)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[getAccountIdNamesSql] = newMrsForGetAllAccounts([][]interface{}{
 		{int64(sysAccountID), sysAccountName, "open", uint64(1), nil},
 		{int64(1), "acc1", "open", uint64(1), nil},
@@ -737,8 +734,7 @@ func TestResolvePubTableNamesDeduplicatesExplicitTables(t *testing.T) {
 	result.AddColumn(column)
 	result.AddRow([]interface{}{"t1"})
 	result.AddRow([]interface{}{"t2"})
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[showTablesSQL] = result
 
 	tableNames, err := resolvePubTableNames(ctx, bh, "db", statements[0].(*tree.CreatePublication).Table)
@@ -862,15 +858,8 @@ func Test_doAlterPublication(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -986,15 +975,8 @@ func Test_doAlterPublication2(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1129,16 +1111,9 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 			t.Cleanup(lockStub.Reset)
 			memberLockStub := gostub.StubFunc(&lockQueryPublicationSourceRow, nil)
 			t.Cleanup(memberLockStub.Reset)
-			ctrl := gomock.NewController(t)
-			tenant := &TenantInfo{
-				Tenant:        sysAccountName,
-				User:          rootName,
-				DefaultRole:   moAdminRoleName,
-				TenantID:      sysAccountID,
-				UserID:        rootID,
-				DefaultRoleID: moAdminRoleID,
-			}
-			ses := newSes(nil, ctrl)
+
+			tenant := GetBackgroundTenant()
+			ses := newPrivilegeSession(t, nil)
 			ses.tenant = tenant
 
 			pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1148,8 +1123,7 @@ func TestDoAlterPublicationDataBranchIdentityCapability(t *testing.T) {
 			ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
 			setProtocolVersionForTest(t, ses.GetService(), test.protocol)
 
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 			t.Cleanup(bhStub.Reset)
 
@@ -1408,7 +1382,7 @@ func TestShowPublicationsEmptyResultMetadata(t *testing.T) {
 	setPu("", pu)
 	ctx := context.WithValue(t.Context(), config.ParameterUnitKey, pu)
 	ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(t, nil)
 	ses.tenant = &TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID}
 
 	bh := mock_frontend.NewMockBackgroundExec(ctrl)
@@ -1443,15 +1417,8 @@ func Test_doShowSubscriptions(t *testing.T) {
 		ctx := context.WithValue(context.Background(), config.ParameterUnitKey, pu)
 		ctx = defines.AttachAccount(ctx, sysAccountID, rootID, moAdminRoleID)
 		// ses
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 		// ss
 		stmts, err := mysql.Parse(ctx, "show subscriptions all", 1)
@@ -1715,15 +1682,8 @@ func Test_doDropCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1765,15 +1725,8 @@ func Test_doDropCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1813,15 +1766,8 @@ func Test_doDropCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1863,15 +1809,8 @@ func Test_doResumeCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1913,15 +1852,8 @@ func Test_doResumeCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -1963,15 +1895,8 @@ func Test_doPauseCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2013,15 +1938,8 @@ func Test_doPauseCcprSubscription(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2149,15 +2067,8 @@ func Test_doShowCcprSubscriptions(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2434,7 +2345,7 @@ func Test_doShowPublicationCoverage(t *testing.T) {
 				UserID:        rootID,
 				DefaultRoleID: moAdminRoleID,
 			}
-			ses := newSes(nil, ctrl)
+			ses := newPrivilegeSession(t, nil)
 			ses.tenant = tenant
 
 			pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2671,7 +2582,7 @@ func Test_doCreateSubscription_NotAdmin(t *testing.T) {
 			UserID:        1,
 			DefaultRoleID: 1,
 		}
-		ses := newSes(nil, ctrl)
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2699,15 +2610,8 @@ func Test_doCreateSubscription_InvalidUri(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2738,15 +2642,8 @@ func Test_doCreateSubscription_TableLevelMissingDbName(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 		ses.SetDatabaseName("") // No current database
 
@@ -2796,15 +2693,8 @@ func Test_doCreateSubscription_TableLevelMissingTableName(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -2853,15 +2743,8 @@ func Test_doCreateSubscription_NoDataKey(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
-		tenant := &TenantInfo{
-			Tenant:        sysAccountName,
-			User:          rootName,
-			DefaultRole:   moAdminRoleName,
-			TenantID:      sysAccountID,
-			UserID:        rootID,
-			DefaultRoleID: moAdminRoleID,
-		}
-		ses := newSes(nil, ctrl)
+		tenant := GetBackgroundTenant()
+		ses := newPrivilegeSession(t, nil)
 		ses.tenant = tenant
 
 		pu := config.NewParameterUnit(&config.FrontendParameters{}, nil, nil, nil)
@@ -3251,7 +3134,7 @@ func Test_getSubscriptionMeta_ErrorPropagation(t *testing.T) {
 	mockTxn := mock_frontend.NewMockTxnOperator(ctrl)
 	mockBh := mock_frontend.NewMockBackgroundExec(ctrl)
 
-	ses := newSes(nil, ctrl)
+	ses := newPrivilegeSession(t, nil)
 
 	// Override StorageEngine after newSes (which sets its own pu with nil engine)
 	pu := getPu(ses.GetService())

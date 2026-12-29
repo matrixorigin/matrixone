@@ -108,7 +108,7 @@ func compileAndRunRecursiveSQL(
 		return nil, nil
 	})
 
-	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 	compilerCtx.SetContext(ctx)
 	stmts, err := mysql.Parse(ctx, sql, 1)
 	require.NoError(t, err)
@@ -797,10 +797,7 @@ FROM (SELECT 1 AS k WHERE rand() < 0) t`
 
 	t.Run("effectful or unproven functions like llm_chat and RoutineCall are rejected by MarkWitnessCond", func(t *testing.T) {
 		ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
-		rightColStr := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_varchar)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
-		}
+		rightColStr := plan.NewColExpr(plan.Type{Id: int32(types.T_varchar)}, 1, 0, "")
 		emptyStr := plan2.MakePlan2StringConstExprWithType("")
 		llmCall, err := plan2.BindFuncExprImplByPlanExpr(ctx, "llm_chat", []*plan.Expr{
 			plan2.MakePlan2StringConstExprWithType("echo"),
@@ -851,7 +848,7 @@ WITH RECURSIVE r(n) AS (
 SELECT 'ok' IN (SELECT llm_chat('echo', '', '', '', CAST(n AS VARCHAR)) FROM r)`
 		proc := testutil.NewProcess(t)
 		defer proc.Free()
-		compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+		compilerCtx := plan2.NewEmptyCompilerContext(testutil.NewPlanProcess(t))
 		compilerCtx.SetContext(ctx)
 		stmts, err := mysql.Parse(ctx, sql, 1)
 		require.NoError(t, err)
@@ -907,21 +904,10 @@ SELECT 'ok' IN (SELECT llm_chat('echo', '', '', '', CAST(n AS VARCHAR)) FROM r)`
 		require.True(t, facts.plainBuild, "expected ordinary MARK build")
 
 		// Invalid oIndex on CAST must be rejected by exprOnlyReferencesRightCols.
-		invalidCastExpr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_varchar)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{
-						Obj:     int64(function.CAST)<<32 | 0x7fffffff,
-						ObjName: "cast",
-					},
-					Args: []*plan.Expr{
-						rightColStr,
-						{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
-					},
-				},
-			},
-		}
+		invalidCastExpr := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_varchar)}, &plan.ObjectRef{Obj: int64(function.CAST)<<32 | 0x7fffffff, ObjName: "cast"}, []*plan.Expr{
+			rightColStr,
+			{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+		})
 		require.False(t, exprOnlyReferencesRightCols(invalidCastExpr))
 
 		// Direct tryInstallRecursiveJoinEarlyStop check with eqLLM in OnList.
@@ -958,10 +944,7 @@ SELECT 'ok' IN (SELECT llm_chat('echo', '', '', '', CAST(n AS VARCHAR)) FROM r)`
 		require.Nil(t, hb.MarkWitnessCond)
 
 		// Positive control on the same fixture with a pure CAST expression.
-		rightColInt := &plan.Expr{
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
-		}
+		rightColInt := plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 1, 0, "")
 		castRight, err := plan2.BindFuncExprImplByPlanExpr(ctx, "cast", []*plan.Expr{
 			rightColInt,
 			{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_T{T: &plan.TargetType{}}},

@@ -18,7 +18,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -130,8 +129,8 @@ func TestSQLForRecordRejectsStaleFragments(t *testing.T) {
 }
 
 func TestParseSQLFragmentReuseRequiresMatchingOptions(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+
+	ses := newTestSession(t)
 	defer ses.Close()
 	require.NoError(t, ses.SetSessionSysVar(context.Background(), "sql_mode", ""))
 	for _, tc := range []struct {
@@ -153,7 +152,7 @@ func TestParseSQLFragmentReuseRequiresMatchingOptions(t *testing.T) {
 			if tc.publication {
 				ctx = defines.WithPublicationViewBinding(ctx)
 			}
-			execCtx := newTestExecCtx(ctx, ctrl)
+			execCtx := &ExecCtx{reqCtx: ctx}
 			execCtx.ses = ses
 			execCtx.input = &UserInput{sql: "select * from DbName.MixedName"}
 			parser := ses.GetMySQLParser()

@@ -2107,6 +2107,9 @@ func buildCTASDefaultFromOrigin(
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), defaultExpr); err != nil {
 		return nil, err
 	}
+	if err = rejectJSONSearchInPersistedExpr(ctx.GetContext(), defaultExpr); err != nil {
+		return nil, err
+	}
 	if exprHasLocalColumnRef(defaultExpr) {
 		if err := requireExpressionDefaultProtocol(ctx.GetProcess()); err != nil {
 			return nil, err
@@ -2149,6 +2152,9 @@ func finalizeCTASDefaults(ctx CompilerContext, cols []*ColDef) error {
 				return err
 			}
 			if err := RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), col.Default.Expr); err != nil {
+				return err
+			}
+			if err := rejectJSONSearchInPersistedExpr(ctx.GetContext(), col.Default.Expr); err != nil {
 				return err
 			}
 			if err := requireExpressionDefaultProtocol(ctx.GetProcess()); err != nil {
@@ -3864,17 +3870,9 @@ func normalizeLegacyTextCollationForCreateLike(tableDef *plan.TableDef) *plan.Ta
 
 func makeClusterTableAttributeDefault(colType plan.Type) *plan.Default {
 	return &plan.Default{
-		Expr: &Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{
-					Value: &plan.Literal_U32Val{U32Val: catalog.System_Account},
-				},
-			},
-			Typ: plan.Type{
-				Id:          colType.Id,
-				NotNullable: true,
-			},
-		},
+		Expr: plan.NewLiteralExpr(plan.Type{Id: colType.Id, NotNullable: true}, &Const{
+			Value: &plan.Literal_U32Val{U32Val: catalog.System_Account},
+		}),
 		NullAbility: false,
 	}
 }
@@ -5393,6 +5391,9 @@ func bindCheckDef(
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(binding, ctx.GetProcess(), checkExpr); err != nil {
 		return err
 	}
+	if err = rejectJSONSearchInPersistedExpr(binding, checkExpr); err != nil {
+		return err
+	}
 	if err = validateCheckExpr(binding, tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
@@ -5992,7 +5993,13 @@ func buildSecondaryIndexDef(createTable *plan.CreateTable, indexInfos []*tree.In
 			// (BuildSecondaryIndexDefs). Any KeyType registered with the
 			// plugin registry is supported; anything else is rejected.
 			if p, ok := indexplugin.Get(indexInfo.KeyType.ToString()); ok {
-				indexDef, tableDef, err = p.Plan().BuildSecondaryIndexDefs(ctx, indexInfo, colMap, existedIndexes, pkeyName)
+				// CREATE TABLE builds indexes in this loop. ALTER and CREATE INDEX
+				// supply the current table's indexes separately.
+				priorIndexes := existedIndexes
+				if priorIndexes == nil {
+					priorIndexes = createTable.TableDef.Indexes
+				}
+				indexDef, tableDef, err = p.Plan().BuildSecondaryIndexDefs(ctx, indexInfo, colMap, priorIndexes, pkeyName)
 			} else {
 				return moerr.NewInvalidInputNoCtxf("unsupported index type: %s", indexInfo.KeyType.ToString())
 			}
@@ -10139,14 +10146,7 @@ func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
 		return nil
 	}
 	for _, part := range parts {
-		var values tree.Exprs
-		switch v := part.Values.(type) {
-		case *tree.ValuesLessThan:
-			values = v.ValueList
-		case *tree.ValuesIn:
-			values = v.ValueList
-		}
-		if err := check(values); err != nil {
+		if err := check(partitionBoundValues(part)); err != nil {
 			return err
 		}
 	}

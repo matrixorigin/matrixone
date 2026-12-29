@@ -41,8 +41,7 @@ func TestAggPullupPreservesFallibleInputEvaluation(t *testing.T) {
 			intType := pbplan.Type{Id: int32(types.T_int64), NotNullable: true}
 			payload := GetColExpr(intType, 10, 2)
 			bind := func(name string, args ...*pbplan.Expr) *pbplan.Expr {
-				expr, err := BindFuncExprImplByPlanExpr(context.Background(), name, args)
-				require.NoError(t, err)
+				expr := mustBindFunction(t, context.Background(), name, args)
 				return expr
 			}
 
@@ -111,17 +110,11 @@ func aggPullupInputSafetyFixture(
 		NodeId: 2, NodeType: pbplan.Node_TABLE_SCAN, BindingTags: []int32{30},
 		TableDef: rightTable, Stats: &pbplan.Stats{Outcnt: 1},
 	}
-	joinCondition := &pbplan.Expr{
-		Typ: pbplan.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &pbplan.Expr_F{F: &pbplan.Function{
-			Func: getFunctionObjRef(
-				function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
-			Args: []*pbplan.Expr{
-				GetColExpr(intType, 20, 0),
-				GetColExpr(intType, 30, 0),
-			},
-		}},
-	}
+	joinCondition := pbplan.NewFunctionExpr(pbplan.Type{Id: int32(types.T_bool), NotNullable: true}, getFunctionObjRef(
+		function.EncodeOverloadID(int32(function.EQUAL), 0), "="), []*pbplan.Expr{
+		GetColExpr(intType, 20, 0),
+		GetColExpr(intType, 30, 0),
+	})
 	join := &pbplan.Node{
 		NodeId: 3, NodeType: pbplan.Node_JOIN, JoinType: pbplan.Node_INNER,
 		Children: []int32{1, 2}, OnList: []*pbplan.Expr{joinCondition},

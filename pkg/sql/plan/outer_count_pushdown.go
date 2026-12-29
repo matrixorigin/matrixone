@@ -190,6 +190,7 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 	nullableMeasure := measure.Typ
 	nullableMeasure.NotNullable = false
 	restored := GetColExpr(nullableMeasure, partialTags[1], 0)
+	var partialMeasure *plan.Expr
 	if !extremum {
 		zero := makePlan2Int64ConstExprWithType(0)
 		var err error
@@ -200,6 +201,16 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 		// Both COALESCE arguments have COUNT's exact int64 domain, and zero is
 		// non-NULL. This restores the original public COUNT metadata as well.
 		restored.Typ = measure.Typ
+
+		// The partial sees only filtered scan rows, before null extension.
+		// A write can build its source as a SELECT and rerun shuffle planning
+		// with the original sort-key position after pruning. Keep its column.
+		if col := right.TableDef.Cols[arg.ColPos]; !builder.isBindingDMLWrite && col != nil && col.Typ.NotNullable {
+			partialMeasure = builder.bindJoinStarcount(measure.Typ)
+		}
+	}
+	if partialMeasure == nil {
+		partialMeasure = DeepCopyExpr(measure)
 	}
 	ctx := builder.ctxByNode[agg.NodeId]
 	factID := right.NodeId
@@ -208,7 +219,7 @@ func (builder *QueryBuilder) pushOuterCount(agg *plan.Node, owners map[int32]int
 	}
 	partialID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_AGG, Children: []int32{factID}, BindingTags: partialTags,
-		GroupBy: []*plan.Expr{key}, AggList: []*plan.Expr{DeepCopyExpr(measure)}, SpillMem: builder.aggSpillMem,
+		GroupBy: []*plan.Expr{key}, AggList: []*plan.Expr{partialMeasure}, SpillMem: builder.aggSpillMem,
 	}, ctx)
 	join.Children[1], join.OnList, join.IsRightJoin = partialID, []*plan.Expr{newOn}, false
 	project := []*plan.Expr{DeepCopyExpr(agg.GroupBy[0]), restored}
@@ -237,20 +248,29 @@ func outerCountCostAllows(fact, preserved *plan.Stats, groups float64) bool {
 // Without complete membership, even identical NDVs and bounds can hide a
 // selective join that should prune rows before computing MIN or MAX.
 func (builder *QueryBuilder) outerExtremumWorthwhile(left, right *plan.Node, leftKey, rightKey *plan.ColRef) bool {
-	pk, unique := exactJoinDomain(left, leftKey, builder)
-	if pk == nil || pk.NullRows != 0 || pk.NonNullRows != unique {
+	pk := exactJoinDomain(left, leftKey, builder)
+	if pk == nil || pk.NullRows != 0 || pk.NonNullRows != pk.distinct {
 		return false
 	}
-	fact, distinct := exactJoinDomain(right, rightKey, builder)
-	if fact == nil || !analyzestats.IntegerDomainContains(pk, fact) {
+	fact := exactJoinDomain(right, rightKey, builder)
+	if fact == nil || !analyzestats.IntegerDomainContains(pk.IntegerDomain, fact.IntegerDomain) {
 		return false
 	}
-	joined := float64(fact.NonNullRows) + float64(unique-distinct)
-	groups := distinct
+	joined := float64(fact.NonNullRows) + float64(pk.distinct-fact.distinct)
+	groups := fact.distinct
 	if fact.NullRows > 0 {
 		groups++
 	}
-	return outerExtremumCostAllows(right.Stats, left.Stats, float64(groups), joined)
+	if !outerExtremumCostAllows(right.Stats, left.Stats, float64(groups), joined) {
+		return false
+	}
+	// Only accepted rewrites depend on both exact key sets. A rejected
+	// proposal must not keep invalidating the join-first fallback.
+	if recorder, ok := builder.compCtx.(interface{ RecordJoinDomain(JoinDomainDependency) }); ok {
+		recorder.RecordJoinDomain(pk.dependency)
+		recorder.RecordJoinDomain(fact.dependency)
+	}
+	return true
 }
 
 const outerExtremumMinJoinAggregateFraction = 0.9

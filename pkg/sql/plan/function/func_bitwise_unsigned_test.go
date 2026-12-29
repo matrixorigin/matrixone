@@ -26,70 +26,47 @@ import (
 
 func TestBitwiseUint64UsesUnsignedResult(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{math.MaxUint64, math.MaxUint64}, nil),
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{8, 1}, nil),
-		},
-		NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{math.MaxUint64, math.MaxUint64}, nil),
-		operatorOpBitOrUint64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, operatorOpBitOrUint64Fn,
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxUint64, math.MaxUint64}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{math.MaxUint64, math.MaxUint64}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{8, 1}, nil),
+	)
 }
 
 func TestBitwiseUint64RightShiftIsLogical(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{math.MaxUint64, math.MaxUint64, 1}, nil),
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 64, math.MaxUint64}, nil),
-		},
-		NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{math.MaxInt64, 0, 0}, nil),
-		operatorOpBitShiftRightUint64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, operatorOpBitShiftRightUint64Fn,
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxInt64, 0, 0}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{math.MaxUint64, math.MaxUint64, 1}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{1, 64, math.MaxUint64}, nil),
+	)
 }
 
 func TestBitwiseUint64PreservesHighBit(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{uint64(math.MaxInt64) + 1}, nil),
-			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{8}, nil),
-		},
-		NewFunctionTestResult(types.T_uint64.ToType(), false,
-			[]uint64{uint64(math.MaxInt64) + 1 + 8}, nil),
-		operatorOpBitOrUint64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, operatorOpBitOrUint64Fn,
+		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{uint64(math.MaxInt64) + 1 + 8}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{uint64(math.MaxInt64) + 1}, nil),
+		NewFunctionTestInput(types.T_uint64.ToType(), []uint64{8}, nil),
+	)
 }
 
 func TestBitwiseInt64UsesUnsignedBitPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{8}, nil),
-		},
+	checkFunction(t, proc, operatorOpBitOrInt64Fn,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxUint64}, nil),
-		operatorOpBitOrInt64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{-1}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{8}, nil),
+	)
 }
 
 func TestBitwiseInt64RightShiftUsesUnsignedBitPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, -1}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 64}, nil),
-		},
+	checkFunction(t, proc, operatorOpBitShiftRightInt64Fn,
 		NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxInt64, 0}, nil),
-		operatorOpBitShiftRightInt64Fn)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, -1}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 64}, nil),
+	)
 }
 
 func TestBitwiseMixedIntegerInputsUseUnsignedBitPatterns(t *testing.T) {
@@ -132,8 +109,7 @@ func TestBitwiseNumericArgumentsKeepSignedAndUnsignedPaths(t *testing.T) {
 	} {
 		for _, op := range []string{"&", "|", "^"} {
 			t.Run(tc.name+"/"+op, func(t *testing.T) {
-				get, err := GetFunctionByName(ctx, op, tc.args)
-				require.NoError(t, err)
+				get := mustResolveFunction(t, ctx, op, tc.args)
 				targets, cast := get.ShouldDoImplicitTypeCast()
 				require.Equal(t, tc.shouldCast, cast)
 				require.Equal(t, tc.targetTypes, targets)
@@ -156,16 +132,14 @@ func TestBitwiseNumericArgumentsKeepSignedAndUnsignedPaths(t *testing.T) {
 	} {
 		for _, op := range []string{"<<", ">>"} {
 			t.Run(tc.name+"/"+op, func(t *testing.T) {
-				get, err := GetFunctionByName(ctx, op, tc.args)
-				require.NoError(t, err)
+				get := mustResolveFunction(t, ctx, op, tc.args)
 				require.Equal(t, tc.overloadID, get.overloadId)
 				require.Equal(t, types.T_uint64, get.GetReturnType().Oid)
 			})
 		}
 	}
 
-	get, err := GetFunctionByName(ctx, "unary_tilde", []types.Type{types.T_varchar.ToType()})
-	require.NoError(t, err)
+	get := mustResolveFunction(t, ctx, "unary_tilde", []types.Type{types.T_varchar.ToType()})
 	targets, cast := get.ShouldDoImplicitTypeCast()
 	require.True(t, cast)
 	require.Equal(t, []types.Type{types.T_int64.ToType()}, targets)
@@ -182,16 +156,14 @@ func TestBitwiseBinaryArgumentsKeepBytewiseOverloads(t *testing.T) {
 	require.Equal(t, int32(1), get.overloadId)
 	require.Equal(t, types.T_binary, get.GetReturnType().Oid)
 
-	get, err = GetFunctionByName(ctx, "|", []types.Type{types.T_varbinary.ToType(), types.T_varbinary.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "|", []types.Type{types.T_varbinary.ToType(), types.T_varbinary.ToType()})
 	targets, cast = get.ShouldDoImplicitTypeCast()
 	require.False(t, cast)
 	require.Nil(t, targets)
 	require.Equal(t, int32(2), get.overloadId)
 	require.Equal(t, types.T_varbinary, get.GetReturnType().Oid)
 
-	get, err = GetFunctionByName(ctx, "|", []types.Type{types.T_varbinary.ToType(), types.T_varchar.ToType()})
-	require.NoError(t, err)
+	get = mustResolveFunction(t, ctx, "|", []types.Type{types.T_varbinary.ToType(), types.T_varchar.ToType()})
 	targets, cast = get.ShouldDoImplicitTypeCast()
 	require.True(t, cast)
 	require.Equal(t, []types.Type{types.T_varbinary.ToType(), types.T_varbinary.ToType()}, targets)
@@ -203,9 +175,8 @@ func TestBitwiseBlobArgumentsSelectBytewiseOverloads(t *testing.T) {
 	ctx := context.Background()
 	for _, operator := range []string{"&", "|", "^"} {
 		t.Run(operator, func(t *testing.T) {
-			get, err := GetFunctionByName(ctx, operator,
+			get := mustResolveFunction(t, ctx, operator,
 				[]types.Type{types.T_blob.ToType(), types.T_blob.ToType()})
-			require.NoError(t, err)
 			targets, cast := get.ShouldDoImplicitTypeCast()
 			require.False(t, cast)
 			require.Nil(t, targets)

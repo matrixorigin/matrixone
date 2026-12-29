@@ -30,15 +30,12 @@ import (
 
 func TestRenameTableImplicitCommit(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
@@ -80,7 +77,7 @@ func TestRenameTableImplicitCommit(t *testing.T) {
 		exec("create table occupied(id int)")
 		exec("begin")
 		exec("insert into markers values(2)")
-		_, err = conn.ExecContext(ctx, "rename table nc_automation_executions to occupied")
+		_, err := conn.ExecContext(ctx, "rename table nc_automation_executions to occupied")
 		require.Error(t, err)
 		exec("rollback")
 		marker(2, 1)
@@ -106,8 +103,7 @@ func TestRenameTableImplicitCommit(t *testing.T) {
 		exec("deallocate prepare rename_stmt")
 		exec("begin")
 		exec("insert into markers values(5)")
-		prepared, err := conn.PrepareContext(ctx, "rename table prepared_name to binary_name")
-		require.NoError(t, err)
+		prepared := testutils.RequirePrepare(t, ctx, conn, "rename table prepared_name to binary_name")
 		defer func() { require.NoError(t, prepared.Close()) }()
 		marker(5, 0)
 		_, err = prepared.ExecContext(ctx)
@@ -177,13 +173,11 @@ func TestRenameTableImplicitCommit(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 				defer cancel()
-				conn, err := db.Conn(ctx)
-				require.NoError(t, err)
+				conn := testutils.RequireConn(t, ctx, db)
 				defer conn.Close()
 				exec := func(statement string) {
 					t.Helper()
-					_, err := conn.ExecContext(ctx, statement)
-					require.NoError(t, err, statement)
+					testutils.RequireExec(t, ctx, conn, statement)
 				}
 				exec("use issue29295")
 				explicitName := "named_" + tc.name
@@ -218,19 +212,15 @@ func TestRenameTableImplicitCommit(t *testing.T) {
 // ALTER continue to see the pinned session's temporary aliases (#31085).
 func TestRenameTableIgnoresTemporaryAliases(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists rename_shadow")
-		owner, err := db.Conn(ctx)
-		require.NoError(t, err)
+		owner := testutils.RequireConn(t, ctx, db)
 		defer owner.Close()
-		observer, err := db.Conn(ctx)
-		require.NoError(t, err)
+		observer := testutils.RequireConn(t, ctx, db)
 		defer observer.Close()
 		exec := func(s string) { t.Helper(); _, err := owner.ExecContext(ctx, s); require.NoError(t, err, s) }
 		value := func(conn *sql.Conn, s string, want int) {
@@ -254,8 +244,7 @@ func TestRenameTableIgnoresTemporaryAliases(t *testing.T) {
 		}
 		exec("create database rename_shadow")
 		exec("use rename_shadow")
-		_, err = observer.ExecContext(ctx, "use rename_shadow")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, observer, "use rename_shadow")
 		exec("create table src(x int)")
 		exec("insert into src values(11)")
 		id := identity("src")
@@ -331,10 +320,8 @@ func TestRenameTableIgnoresTemporaryAliases(t *testing.T) {
 		exec("create temporary table replaced_src(y int)")
 		exec("insert into replaced_src values(101)")
 		exec("prepare replaced_source from 'rename table replaced_src to replaced_dst'")
-		_, err = observer.ExecContext(ctx, "drop table replaced_src")
-		require.NoError(t, err)
-		_, err = observer.ExecContext(ctx, "create view replaced_src as select 202 as x")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, observer, "drop table replaced_src")
+		testutils.RequireExec(t, ctx, observer, "create view replaced_src as select 202 as x")
 		_, preparedErr := owner.ExecContext(ctx, "execute replaced_source")
 		var preparedSQL *mysql.MySQLError
 		require.ErrorAs(t, preparedErr, &preparedSQL)
@@ -358,10 +345,8 @@ func TestRenameTableIgnoresTemporaryAliases(t *testing.T) {
 		exec("create temporary table prepared_dst(y int)")
 		exec("insert into prepared_dst values(404)")
 		exec("prepare occupied_target from 'rename table prepared_src to prepared_dst'")
-		_, err = observer.ExecContext(ctx, "create table prepared_dst(x int)")
-		require.NoError(t, err)
-		_, err = observer.ExecContext(ctx, "insert into prepared_dst values(505)")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, observer, "create table prepared_dst(x int)")
+		testutils.RequireExec(t, ctx, observer, "insert into prepared_dst values(505)")
 		preparedTargetID := identity("prepared_dst")
 		fails(owner, "execute occupied_target", 1050)
 		exec("deallocate prepare occupied_target")

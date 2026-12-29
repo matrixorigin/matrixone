@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/stretchr/testify/require"
 
@@ -76,8 +77,7 @@ func TestCollectCloneDatabaseSourceReusesFKDefinitions(t *testing.T) {
 				accounts.snapshot = &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: ts}}
 				spec = fmt.Sprintf(" {MO_TS = %d}", ts)
 			}
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result["SELECT 1 FROM mo_catalog.mo_database"+spec+" WHERE datname = 'source_db' AND account_id = 7 LIMIT 1"] = newMrsForCheckDatabase([][]interface{}{{1}})
 			listSQL := buildTableInfoListSQL(database, "", timestamp.Timestamp{PhysicalTime: ts}, 7)
 			bh.sql2result[listSQL] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{
@@ -169,10 +169,7 @@ func (bt *erroringBackgroundExec) Exec(ctx context.Context, sql string) error {
 func newStoredProcedureMetadataResultSet(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 	for _, name := range []string{"name", "args", "lang", "body", "sql_mode"} {
-		column := &MysqlColumn{}
-		column.SetName(name)
-		column.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-		mrs.AddColumn(column)
+		mrs.AddColumn(resultColumn(name, defines.MYSQL_TYPE_VARCHAR))
 	}
 	for _, row := range rows {
 		mrs.AddRow(row)
@@ -183,10 +180,7 @@ func newStoredProcedureMetadataResultSet(rows [][]interface{}) *MysqlResultSet {
 func newUserDefinedFunctionMetadataResultSet(rows [][]interface{}) *MysqlResultSet {
 	mrs := &MysqlResultSet{}
 	for _, name := range []string{"name", "args", "retType", "body", "language", "sql_mode"} {
-		column := &MysqlColumn{}
-		column.SetName(name)
-		column.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
-		mrs.AddColumn(column)
+		mrs.AddColumn(resultColumn(name, defines.MYSQL_TYPE_VARCHAR))
 	}
 	for _, row := range rows {
 		mrs.AddRow(row)
@@ -202,8 +196,7 @@ func TestGetStoredProcedureInfosUsesSnapshotAndTenant(t *testing.T) {
 	}
 	querySQL := "select name, args, lang, body, sql_mode from mo_catalog.mo_stored_procedure {MO_TS = 42} where db = 'source_db' order by name"
 	modeSQL := "select attname from mo_catalog.mo_columns {MO_TS = 42} where account_id = 7 and att_database = 'mo_catalog' and att_relname = 'mo_stored_procedure' and attname = 'sql_mode' limit 2"
-	base := &backgroundExecTest{}
-	base.init()
+	base := newBackgroundExecTest()
 	base.sql2result[modeSQL] = newMrsForSqlForShowDatabases([][]interface{}{{"sql_mode"}})
 	base.sql2result[querySQL] = newStoredProcedureMetadataResultSet([][]interface{}{
 		{"p_answer", "[]", "sql", "begin select 42; end", "PIPES_AS_CONCAT"},
@@ -223,8 +216,7 @@ func TestGetStoredProcedureInfosUsesSnapshotAndTenant(t *testing.T) {
 	}}, procedures)
 
 	t.Run("catalog query failure is propagated", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[modeSQL] = newMrsForSqlForShowDatabases([][]interface{}{{"sql_mode"}})
 		wantErr := errors.New("stored procedure query failed")
 		bh.sql2err[querySQL] = wantErr
@@ -234,8 +226,7 @@ func TestGetStoredProcedureInfosUsesSnapshotAndTenant(t *testing.T) {
 		require.Nil(t, procedures)
 	})
 	t.Run("legacy snapshot has no sql_mode", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[modeSQL] = newMrsForSqlForShowDatabases(nil)
 		legacySQL := strings.Replace(querySQL, "sql_mode", "'PIPES_AS_CONCAT'", 1)
 		bh.sql2result[legacySQL] = newStoredProcedureMetadataResultSet([][]interface{}{
@@ -257,8 +248,7 @@ func TestGetUserDefinedFunctionInfosUsesSnapshotAndTenant(t *testing.T) {
 	}
 	querySQL := "select name, args, retType, body, language, sql_mode from mo_catalog.mo_user_defined_function {MO_TS = 42} where db = 'source_db' order by name"
 	modeSQL := "select attname from mo_catalog.mo_columns {MO_TS = 42} where account_id = 7 and att_database = 'mo_catalog' and att_relname = 'mo_user_defined_function' and attname = 'sql_mode' limit 2"
-	base := &backgroundExecTest{}
-	base.init()
+	base := newBackgroundExecTest()
 	base.sql2result[modeSQL] = newMrsForSqlForShowDatabases([][]interface{}{{"sql_mode"}})
 	base.sql2result[querySQL] = newUserDefinedFunctionMetadataResultSet([][]interface{}{
 		{"f_answer", `[{"name":"arg","type":"int"}]`, "int", "select 42", "sql", "PIPES_AS_CONCAT"},
@@ -280,8 +270,7 @@ func TestGetUserDefinedFunctionInfosUsesSnapshotAndTenant(t *testing.T) {
 	}}, functions)
 
 	t.Run("catalog query failure is propagated", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[modeSQL] = newMrsForSqlForShowDatabases([][]interface{}{{"sql_mode"}})
 		wantErr := errors.New("user defined function query failed")
 		bh.sql2err[querySQL] = wantErr
@@ -291,8 +280,7 @@ func TestGetUserDefinedFunctionInfosUsesSnapshotAndTenant(t *testing.T) {
 		require.Nil(t, functions)
 	})
 	t.Run("legacy snapshot has no sql_mode", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[modeSQL] = newMrsForSqlForShowDatabases(nil)
 		legacySQL := strings.Replace(querySQL, "sql_mode", "'PIPES_AS_CONCAT'", 1)
 		bh.sql2result[legacySQL] = newUserDefinedFunctionMetadataResultSet([][]interface{}{
@@ -305,8 +293,7 @@ func TestGetUserDefinedFunctionInfosUsesSnapshotAndTenant(t *testing.T) {
 		require.Equal(t, []string{modeSQL, legacySQL}, bh.executedSQLs)
 	})
 	t.Run("metadata error prevents routine query", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		wantErr := errors.New("historical column lookup failed")
 		bh.sql2err[modeSQL] = wantErr
 		_, err := getUserDefinedFunctionInfos(context.Background(), bh, snapshot, dbName)
@@ -358,8 +345,7 @@ func TestGetCloneDatabaseRoutineInfosRespectsSubscriptionBoundary(t *testing.T) 
 		const dbName = "source_db"
 		functionQuerySQL := "select name, args, retType, body, language, sql_mode from mo_catalog.mo_user_defined_function where db = 'source_db' order by name"
 		procedureQuerySQL := "select name, args, lang, body, sql_mode from mo_catalog.mo_stored_procedure where db = 'source_db' order by name"
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[functionQuerySQL] = newUserDefinedFunctionMetadataResultSet([][]interface{}{
 			{"f_answer", "{}", "int", "select 42", "sql", "PIPES_AS_CONCAT"},
 		})
@@ -389,8 +375,7 @@ func TestGetCloneDatabaseRoutineInfosRespectsSubscriptionBoundary(t *testing.T) 
 	})
 
 	t.Run("subscription source skips publisher routine catalogs", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 
 		functions, procedures, err := getCloneDatabaseRoutineInfos(
 			context.Background(),
@@ -408,8 +393,7 @@ func TestGetCloneDatabaseRoutineInfosRespectsSubscriptionBoundary(t *testing.T) 
 	t.Run("imported package functions are rejected before target creation", func(t *testing.T) {
 		const dbName = "source_db"
 		functionQuerySQL := "select name, args, retType, body, language, sql_mode from mo_catalog.mo_user_defined_function where db = 'source_db' order by name"
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[functionQuerySQL] = newUserDefinedFunctionMetadataResultSet([][]interface{}{{
 			"f_imported", "{}", "int", `{"handler":"f_imported","import":true,"body":"shared:udf/f_imported.py"}`, "python", "",
 		}})
@@ -425,8 +409,7 @@ func TestGetCloneDatabaseRoutineInfosRespectsSubscriptionBoundary(t *testing.T) 
 func TestResolveCloneDatabaseRoutineTenantUsesTargetAdministrator(t *testing.T) {
 	const targetAccountID = uint32(7)
 	query := "select account_name, admin_name from mo_catalog.mo_account where account_id = 7"
-	base := &backgroundExecTest{}
-	base.init()
+	base := newBackgroundExecTest()
 	base.sql2result[query] = newMrsForRestoreStringRows(
 		[]string{"account_name", "admin_name"}, [][]interface{}{{"acc1", "root1"}},
 	)
@@ -461,8 +444,7 @@ func TestRestoreCloneDatabaseUserDefinedFunctions(t *testing.T) {
 		sqlMode: "PIPES_AS_CONCAT",
 	}
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	seedAccountUser(bh, 0, "root1")
 	bh.sql2result[functionRevisionCatalogSchemaCheck] = emptyCatalogProbeResult(20)
 	configureSQLFunctionIdentityLookup(bh, 1)
@@ -481,8 +463,7 @@ func TestRestoreCloneDatabaseUserDefinedFunctions(t *testing.T) {
 	require.Contains(t, bh.executedSQLs[2], "PIPES_AS_CONCAT")
 	require.NotContains(t, bh.executedSQLs, "begin;")
 
-	failingBase := &backgroundExecTest{}
-	failingBase.init()
+	failingBase := newBackgroundExecTest()
 	failingBase.sql2result[functionRevisionCatalogSchemaCheck] = emptyCatalogProbeResult(20)
 	wantErr := errors.New("function persistence failed")
 	failing := &erroringBackgroundExec{backgroundExecTest: failingBase, err: wantErr}
@@ -552,8 +533,7 @@ func TestRestoreCloneDatabasePythonRoutineRepublishesTargetArtifact(t *testing.T
 		canonicalInputDescriptor: inputDescriptor,
 	}
 	findSQL := `select function_id from mo_catalog.mo_user_defined_function where name = "cloned_python" and db = "target_db" and canonical_input_descriptor = "` + escapeSQLStringForDoubleQuotes(inputDescriptor) + `" and language = 'python' order by function_id desc limit 1;`
-	background := &backgroundExecTest{}
-	background.init()
+	background := newBackgroundExecTest()
 	seedAccountUser(background, 0, "root1")
 	background.sql2result[findSQL] = singleInt64Result("function_id", 97)
 	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
@@ -570,8 +550,7 @@ func TestRestoreCloneDatabasePythonRoutineRepublishesTargetArtifact(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, decoded.Source, resolved)
 
-	withoutStore := &backgroundExecTest{}
-	withoutStore.init()
+	withoutStore := newBackgroundExecTest()
 	err = restoreCloneDatabaseUserDefinedFunctions(
 		ctx, withoutStore, tenant, []userDefinedFunctionDefinition{definition}, "target_db",
 	)
@@ -591,8 +570,7 @@ func TestRestoreCloneDatabaseStoredProcedures(t *testing.T) {
 	}
 	checkSQL := getSqlForCheckProcedureExistence(procedure.name, "target_db")
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	seedAccountUser(bh, 0, "root1")
 	bh.sql2result[checkSQL] = newMrsForPasswordOfUser(nil)
 	require.NoError(t, restoreCloneDatabaseStoredProcedures(ctx, bh, tenant, []storedProcedureDefinition{procedure}, "target_db"))
@@ -1332,7 +1310,7 @@ func TestCloneSQLUdfPreservesPowerDefinition(t *testing.T) {
 			require.Contains(t, text, "`tpch`.`nation`")
 
 			compiler := &clonedPowerUdfCompiler{
-				MockCompilerContext: sqlplan.NewMockCompilerContext(true, newPlanTestProcess(t)),
+				MockCompilerContext: sqlplan.NewMockCompilerContext(true, testutil.NewPlanProcess(t)),
 				definition:          function.Udf{Body: text, Language: "sql", LegacyPower: !current},
 			}
 			const call = "select cloned_pow(cast(? as double))"
@@ -1406,7 +1384,7 @@ func TestCloneScalarSQLUdfRemapsPowerSubquery(t *testing.T) {
 
 			mode := sqlMode
 			compiler := &clonedPowerUdfCompiler{
-				MockCompilerContext: sqlplan.NewMockCompilerContext(true, newPlanTestProcess(t)),
+				MockCompilerContext: sqlplan.NewMockCompilerContext(true, testutil.NewPlanProcess(t)),
 				definition:          function.Udf{Body: text, Language: "sql", LegacyPower: legacy, SQLMode: &mode},
 			}
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select cloned_pow(cast(? as signed))", 1)

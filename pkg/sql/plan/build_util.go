@@ -1138,6 +1138,20 @@ func persistedStoredDefaultExpr(col *tree.ColumnTableDef, columns []*ColDef) *pl
 	return nil
 }
 
+// Views store the defining SQL. Other persisted expression definitions
+// do not support JSON_SEARCH in the initial compatibility subset.
+func rejectJSONSearchInPersistedExpr(ctx context.Context, expr *plan.Expr) error {
+	return plan.VisitExprTree(expr, func(current *plan.Expr) error {
+		if ref := current.GetF().GetFunc(); ref != nil {
+			id, _ := function.DecodeOverloadID(ref.GetObj())
+			if id == function.JSON_SEARCH {
+				return moerr.NewNotSupported(ctx, "JSON_SEARCH is not supported in non-view persisted expressions")
+			}
+		}
+		return nil
+	})
+}
+
 // buildDefaultExprWithColumnsForceDomain is the single-chain binder behind
 // buildDefaultExprWithColumnsObserved. With signedDecimalLiteralDomain the
 // bare signed-decimal shape takes the numeric literal domain regardless of the
@@ -1273,6 +1287,9 @@ func buildDefaultExprWithColumnsForceDomain(
 		return nil, err
 	}
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, planExpr); err != nil {
+		return nil, err
+	}
+	if err = rejectJSONSearchInPersistedExpr(bindCtx, planExpr); err != nil {
 		return nil, err
 	}
 	if exprHasLocalColumnRef(planExpr) {
@@ -1506,6 +1523,9 @@ func bindOnUpdate(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Ty
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, planExpr); err != nil {
 		return nil, err
 	}
+	if err = rejectJSONSearchInPersistedExpr(bindCtx, planExpr); err != nil {
+		return nil, err
+	}
 
 	onUpdateExpr, err := makePlan2AssignmentCastExprForColumn(bindCtx, planExpr, typ, col.Name.ColName())
 	if err != nil {
@@ -1689,6 +1709,9 @@ func bindGeneratedExprAST(
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, planExpr); err != nil {
 		return nil, err
 	}
+	if err = rejectJSONSearchInPersistedExpr(bindCtx, planExpr); err != nil {
+		return nil, err
+	}
 	if planExpr, err = foldConstMySQLSpecialTypeDisplayWrappers(bindCtx, planExpr); err != nil {
 		return nil, err
 	}
@@ -1722,6 +1745,9 @@ func bindGeneratedExprAST(
 	// Validate the final stored expression so this cast cannot be authored
 	// while the cluster is below the protocol floor.
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, genExpr); err != nil {
+		return nil, err
+	}
+	if err = rejectJSONSearchInPersistedExpr(bindCtx, genExpr); err != nil {
 		return nil, err
 	}
 	return genExpr, nil
@@ -2448,13 +2474,7 @@ func (builder *QueryBuilder) appendMaterializedExprProjections(
 	for _, columns := range levels {
 		stage := make([]*plan.Expr, len(currentProjection))
 		for pos, expr := range currentProjection {
-			stage[pos] = &plan.Expr{
-				Typ: expr.Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: currentTag,
-					ColPos: int32(pos),
-				}},
-			}
+			stage[pos] = GetColExpr(expr.Typ, currentTag, int32(pos))
 		}
 		for _, colIdx := range columns {
 			raw := expressions[colIdx]
@@ -3360,12 +3380,7 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef, ownerDb string) (*Expr,
 		}
 		typ := d.Typ
 		typ.NotNullable = false
-		return &Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{Isnull: true},
-			},
-			Typ: typ,
-		}, nil
+		return plan.NewLiteralExpr(typ, &Const{Isnull: true}), nil
 	}
 	if !d.Default.NullAbility && d.Default.Expr == nil && !d.Typ.AutoIncr {
 		return nil, moerr.NewInvalidInputf(ctx, "invalid default value for column '%s'", d.Name)
@@ -3373,14 +3388,9 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef, ownerDb string) (*Expr,
 	if d.Default.Expr == nil {
 		typ := d.Typ
 		typ.NotNullable = false
-		return &Expr{
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{
-					Isnull: true,
-				},
-			},
-			Typ: typ,
-		}, nil
+		return plan.NewLiteralExpr(typ, &Const{
+			Isnull: true,
+		}), nil
 	}
 	newDefExpr := DeepCopyExpr(d.Default.Expr)
 	restoreStoredTemporalPrecision(newDefExpr)

@@ -19,7 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/stretchr/testify/require"
 )
 
 func TestLPadASCIIFastPathCompatibility(t *testing.T) {
@@ -46,18 +45,12 @@ func TestLPadASCIIFastPathCompatibility(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
-			caseData := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{test.source}, []bool{test.sourceNull}),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{test.target}, []bool{test.targetNull}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{test.pad}, []bool{test.padNull}),
-				},
+			checkFunction(t, proc, builtInLpad,
 				NewFunctionTestResult(types.T_varchar.ToType(), false, []string{test.want}, []bool{test.wantNull}),
-				builtInLpad,
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{test.source}, []bool{test.sourceNull}),
+				NewFunctionTestInput(types.T_int64.ToType(), []int64{test.target}, []bool{test.targetNull}),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{test.pad}, []bool{test.padNull}),
 			)
-			succeed, info := caseData.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }

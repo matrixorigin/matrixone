@@ -23,6 +23,7 @@ import (
 
 	mysql "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,8 +35,8 @@ func runNonblockingReadAcrossCNs(t *testing.T, check func(*testing.T, context.Co
 		defer cancel()
 		var dbs [2]*sql.DB
 		for i := range dbs {
-			cn, err := cluster.GetCNService(i)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, cluster, i)
+			var err error
 			dbs[i], err = sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?timeout=5s&readTimeout=15s&writeTimeout=15s", cn.GetServiceConfig().CN.Frontend.Port))
 			require.NoError(t, err)
 			defer dbs[i].Close()
@@ -55,8 +56,7 @@ func runNonblockingReadAcrossCNs(t *testing.T, check func(*testing.T, context.Co
 			t.Run(fmt.Sprintf("holder_CN%d_reader_CN%d", holderCN, 1-holderCN), func(t *testing.T) {
 				var sessions [3]*sql.Conn // holder, reader, independent grant probe
 				for i, db := range []*sql.DB{dbs[holderCN], dbs[1-holderCN], dbs[holderCN]} {
-					conn, err := db.Conn(ctx)
-					require.NoError(t, err)
+					conn := testutils.RequireConn(t, ctx, db)
 					defer conn.Close()
 					defer func() {
 						cleanup, done := context.WithTimeout(context.Background(), 10*time.Second)
@@ -75,8 +75,7 @@ func runNonblockingReadAcrossCNs(t *testing.T, check func(*testing.T, context.Co
 
 func lockReadExec(t *testing.T, ctx context.Context, conn *sql.Conn, query string) {
 	t.Helper()
-	_, err := conn.ExecContext(ctx, query)
-	require.NoError(t, err, query)
+	testutils.RequireExec(t, ctx, conn, query)
 }
 
 func lockReadInts(t *testing.T, ctx context.Context, conn *sql.Conn, query string) []int {
@@ -121,12 +120,11 @@ func TestNoWaitAcrossCNs(t *testing.T) {
 			lockReadNoWait(t, ctx, reader, "SELECT id FROM t WHERE id=1 FOR "+mode+" NOWAIT")
 			lockReadNoWait(t, ctx, reader, "SELECT id FROM t WHERE id=1 AND id=(SELECT (SELECT t.id)) FOR "+mode+" NOWAIT")
 			func() {
-				stmt, err := reader.PrepareContext(ctx, "SELECT id FROM t WHERE id=? FOR "+mode+" NOWAIT")
-				require.NoError(t, err)
+				stmt := testutils.RequirePrepare(t, ctx, reader, "SELECT id FROM t WHERE id=? FOR "+mode+" NOWAIT")
 				defer stmt.Close()
 				bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
-				_, err = stmt.ExecContext(bounded, 1)
+				_, err := stmt.ExecContext(bounded, 1)
 				lockReadConflict(t, err)
 			}()
 		}

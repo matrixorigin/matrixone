@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
@@ -27,7 +28,7 @@ import (
 
 func TestHiveRuntimeFilterCompleteLocalBuild(t *testing.T) {
 	const tag int32 = 7
-	c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
+	c := &Compile{proc: testutil.NewPlanProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
 	c.proc.SetMessageBoard(message.NewMessageBoard())
 	cn := engine.Node{Addr: c.addr, Mcpu: 1}
 	build, b := makeRuntimeFilterProducerScope(tag, cn)
@@ -74,7 +75,7 @@ func TestHiveRuntimeFilterDormantProducers(t *testing.T) {
 		{"scalar", func(s *plan.RuntimeFilterSpec) { s.ScalarPredicate = true }, tag, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
+			c := &Compile{proc: testutil.NewPlanProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
 			c.proc.SetMessageBoard(message.NewMessageBoard())
 			build, b := makeRuntimeFilterProducerScope(tag, engine.Node{Addr: c.addr, Mcpu: 1})
 			defer b.Release()
@@ -84,6 +85,42 @@ func TestHiveRuntimeFilterDormantProducers(t *testing.T) {
 			c.enableLocalHiveRuntimeFilters([]int32{tc.requested}, []*Scope{build})
 			require.Equal(t, tc.removed, b.RuntimeFilterSpec == nil)
 			require.Zero(t, b.OptionalRuntimeFilterMaxKeyBytes)
+		})
+	}
+}
+
+func TestHiveRuntimeFilterLazyBranches(t *testing.T) {
+	const tag int32 = 7
+	for _, tc := range []struct {
+		name      string
+		catalog   bool
+		lazyBuild bool
+	}{
+		{"ordinary lazy reader", false, false},
+		{"build inside Hive wave", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Compile{proc: testutil.NewPlanProcess(t), addr: "local:6001", deepRuntimeFilterTags: map[int32]bool{tag: true}}
+			c.proc.SetMessageBoard(message.NewMessageBoard())
+			cn := engine.Node{Addr: c.addr, Mcpu: 1}
+			build, b := makeRuntimeFilterProducerScope(tag, cn)
+			defer b.Release()
+			build.Proc = c.proc.NewNoContextChildProc(0)
+			c.noteCompleteBroadcastRuntimeFilterBuild(b)
+			reader := external.NewArgument()
+			defer reader.Release()
+			reader.HiveRuntimeProbe = &plan.RuntimeFilterSpec{Tag: tag}
+			scan := &Scope{RootOp: reader, Proc: c.proc, NodeInfo: cn}
+			lazy := &Scope{Proc: c.proc, LazyPreScopes: true, hiveCatalogWaves: tc.catalog}
+			roots := []*Scope{lazy, build}
+			lazy.PreScopes = []*Scope{scan}
+			if tc.lazyBuild {
+				roots = []*Scope{lazy, scan}
+				lazy.PreScopes = []*Scope{build}
+			}
+			c.enableLocalHiveRuntimeFilters([]int32{tag}, roots)
+			require.False(t, reader.HiveRuntimeEnabled)
+			require.Nil(t, b.RuntimeFilterSpec)
 		})
 	}
 }

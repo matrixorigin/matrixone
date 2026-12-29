@@ -813,7 +813,9 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	// decorrelation. An independent aggregate elsewhere in the subquery must
 	// not turn a previously supported scalar expression into NYI.
 	var crossedAggregate bool
-	subID, preds, err := builder.pullupCorrelatedPredicates(subID, subCtx, subquery.Typ, true, &crossedAggregate)
+	paginationWindowID := int32(-1)
+	subID, preds, err := builder.pullupCorrelatedPredicates(
+		subID, subCtx, subquery.Typ, true, &crossedAggregate, &paginationWindowID)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1087,6 +1089,11 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 				FilterList: filterPreds,
 			}, ctx)
 		}
+		// Explicit grouping emits no group for a missing match. An implicit
+		// aggregate still emits one row over empty input unless pagination
+		// removes that row.
+		guardPagination := subID == paginationWindowID &&
+			(!crossedAggregate || len(subCtx.groups) != 0 || aggregateRowDeleted)
 		if subquery.Child != nil {
 			if finalizeProjection {
 				newExpr, err := builder.generateRowComparisonWithProjects(
@@ -1111,6 +1118,17 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 			if err != nil {
 				return 0, nil, err
 			}
+			if guardPagination {
+				for i, project := range projects {
+					if project.GetCol() == nil {
+						continue // A lifted projection already has its own match guard.
+					}
+					projects[i], err = builder.guardCorrelatedPaginationResult(subID, project)
+					if err != nil {
+						return 0, nil, err
+					}
+				}
+			}
 			newExpr, err := builder.generateRowComparisonWithProjects(subquery.Op, subquery.Child, projects, true)
 			return nodeID, newExpr, err
 		}
@@ -1126,16 +1144,14 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 			}
 			retExpr = postJoinProjections[0]
 		} else if retExpr == nil {
-			retExpr = &plan.Expr{
-				Typ: subCtx.results[0].Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: subCtx.topTag(),
-						ColPos: 0,
-					},
-				},
-			}
+			retExpr = GetColExpr(subCtx.results[0].Typ, subCtx.topTag(), 0)
 			retExpr.Typ.NotNullable = false // the scalar join can have no matching row
+			if guardPagination {
+				retExpr, err = builder.guardCorrelatedPaginationResult(subID, retExpr)
+				if err != nil {
+					return 0, nil, err
+				}
+			}
 		}
 		if len(scalarOuterResults) > 0 && scalarOuterResults[0] != nil {
 			retExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{
@@ -1542,14 +1558,22 @@ func (builder *QueryBuilder) appendPerOuterLimitOne(
 	partitionKey, orderKey *plan.Expr,
 	ctx *BindContext,
 ) (int32, error) {
+	return builder.appendPartitionRowLimit(nodeID, ctx, []*plan.Expr{partitionKey}, []*plan.OrderBySpec{{
+		Expr: DeepCopyExpr(orderKey),
+		Flag: plan.OrderBySpec_INTERNAL,
+	}}, 1)
+}
+
+func (builder *QueryBuilder) appendPartitionRowLimit(nodeID int32, ctx *BindContext, keys []*plan.Expr, order []*plan.OrderBySpec, limit int64) (int32, error) {
 	windowTag := builder.genNewBindTag()
+	partition := make([]*plan.OrderBySpec, len(keys))
+	for i, key := range keys {
+		partition[i] = &plan.OrderBySpec{Expr: DeepCopyExpr(key), Flag: plan.OrderBySpec_INTERNAL}
+	}
 	partitionID := builder.appendNode(&plan.Node{
-		NodeType: plan.Node_PARTITION,
-		Children: []int32{nodeID},
-		OrderBy: []*plan.OrderBySpec{{
-			Expr: DeepCopyExpr(partitionKey),
-			Flag: plan.OrderBySpec_INTERNAL,
-		}},
+		NodeType:    plan.Node_PARTITION,
+		Children:    []int32{nodeID},
+		OrderBy:     partition,
 		BindingTags: []int32{windowTag},
 	}, ctx)
 
@@ -1562,11 +1586,8 @@ func (builder *QueryBuilder) appendPerOuterLimitOne(
 		Expr: &plan.Expr_W{W: &plan.WindowSpec{
 			WindowFunc:  rowNumberFunc,
 			Name:        "row_number",
-			PartitionBy: []*plan.Expr{DeepCopyExpr(partitionKey)},
-			OrderBy: []*plan.OrderBySpec{{
-				Expr: DeepCopyExpr(orderKey),
-				Flag: plan.OrderBySpec_INTERNAL,
-			}},
+			PartitionBy: keys,
+			OrderBy:     order,
 			Frame: &plan.FrameClause{
 				Type:  plan.FrameClause_ROWS,
 				Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, UnBounded: true},
@@ -1576,7 +1597,7 @@ func (builder *QueryBuilder) appendPerOuterLimitOne(
 	}
 	rowFilter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "<=", []*plan.Expr{
 		GetColExpr(rowNumberFunc.Typ, windowTag, 0),
-		makePlan2Int64ConstExprWithType(1),
+		makePlan2Int64ConstExprWithType(limit),
 	})
 	if err != nil {
 		return 0, err
@@ -1827,18 +1848,7 @@ func (builder *QueryBuilder) insertMarkJoin(left, right int32, joinPreds []*plan
 		SpillMem:          builder.joinSpillMem,
 	}, ctx)
 
-	markExpr = &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_bool),
-			NotNullable: markNotNullable,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: markTag,
-				ColPos: 0,
-			},
-		},
-	}
+	markExpr = GetColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: markNotNullable}, markTag, 0)
 
 	if existential {
 		markExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "istrue", []*plan.Expr{markExpr})
@@ -1897,15 +1907,7 @@ func getProjectExpr(idx int, ctx *BindContext, strip bool) *plan.Expr {
 		newProj, _ := decreaseDepth(ctx.results[idx])
 		return newProj
 	} else {
-		return &plan.Expr{
-			Typ: ctx.results[idx].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: ctx.rootTag(),
-					ColPos: int32(idx),
-				},
-			},
-		}
+		return GetColExpr(ctx.results[idx].Typ, ctx.rootTag(), int32(idx))
 	}
 }
 
@@ -3502,13 +3504,7 @@ func (builder *QueryBuilder) pushdownScalarAggregateKeys(subID int32, preds []*p
 	joinPreds := make([]*plan.Expr, len(pairs))
 	for i, pair := range pairs {
 		innerKey := DeepCopyExpr(aggNode.GroupBy[pair.groupPos])
-		domainKey := &plan.Expr{
-			Typ: *outerBinding.types[pair.outerPos],
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: domainTag,
-				ColPos: pair.outerPos,
-			}},
-		}
+		domainKey := GetColExpr(*outerBinding.types[pair.outerPos], domainTag, pair.outerPos)
 		cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{innerKey, domainKey})
 		if err != nil {
 			return
@@ -4222,10 +4218,7 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 	}
 	outerGroupBy := make([]*plan.Expr, 0, len(outerBinding.cols))
 	for i := range outerBinding.cols {
-		outerGroupBy = append(outerGroupBy, &plan.Expr{
-			Typ:  *outerBinding.types[i],
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: outerBinding.tag, ColPos: int32(i)}},
-		})
+		outerGroupBy = append(outerGroupBy, GetColExpr(*outerBinding.types[i], outerBinding.tag, int32(i)))
 	}
 	passthrough := make([]scalarReaggAlias, 0, len(outerOutputs))
 	aliased := make(map[[2]int32]bool)
@@ -4252,12 +4245,7 @@ func (builder *QueryBuilder) flattenScalarSubqueryWithNonEqAgg(
 				aliased[alias] = true
 			}
 		}
-		outerGroupBy = append(outerGroupBy, &plan.Expr{
-			Typ: output.typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: output.ref[0], ColPos: output.ref[1],
-			}},
-		})
+		outerGroupBy = append(outerGroupBy, GetColExpr(output.typ, output.ref[0], output.ref[1]))
 	}
 	// Reuse the outer binding tag as groupTag so outer column refs
 	// (RelPos == outerBinding.tag) resolve through the AGG node directly.
@@ -4519,10 +4507,7 @@ func (builder *QueryBuilder) findRowIDColRef(nodeID int32) *plan.Expr {
 			col := node.TableDef.Cols[idx]
 			typ := col.Typ
 			typ.NotNullable = true
-			return &plan.Expr{
-				Typ:  typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: node.BindingTags[0], ColPos: idx}},
-			}
+			return GetColExpr(typ, node.BindingTags[0], idx)
 		}
 		if len(node.Children) != 1 {
 			return nil
@@ -4790,6 +4775,7 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	subqueryType plan.SubqueryRef_Type,
 	isSubqueryRoot bool,
 	crossedAggregate *bool,
+	paginationWindowID *int32,
 ) (int32, []*plan.Expr, error) {
 	node := builder.qry.Nodes[nodeID]
 
@@ -4800,7 +4786,7 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	childIsSubqueryRoot := isSubqueryRoot && isTransparentSubqueryRoot(node)
 	for i, childID := range node.Children {
 		node.Children[i], subPreds, err = builder.pullupCorrelatedPredicates(
-			childID, ctx, subqueryType, childIsSubqueryRoot, crossedAggregate)
+			childID, ctx, subqueryType, childIsSubqueryRoot, crossedAggregate, paginationWindowID)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -4907,14 +4893,51 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	}
 
 	if len(preds) > 0 && (node.Limit != nil || node.Offset != nil) {
+		originalID := nodeID
 		nodeID, err = builder.rewriteCorrelatedPagination(
 			nodeID, node, preds, ctx, subqueryType, isSubqueryRoot)
 		if err != nil {
 			return 0, nil, err
 		}
+		if subqueryType == plan.SubqueryRef_SCALAR && isSubqueryRoot && nodeID != originalID &&
+			builder.qry.Nodes[nodeID].NodeType == plan.Node_WINDOW {
+			*paginationWindowID = nodeID
+		}
 	}
 
 	return nodeID, preds, err
+}
+
+// guardCorrelatedPaginationResult keeps absence distinct from a real row with
+// NULL values when projection removal moves the scalar above its join.
+func (builder *QueryBuilder) guardCorrelatedPaginationResult(windowID int32, result *plan.Expr) (*plan.Expr, error) {
+	window := builder.qry.Nodes[windowID]
+	inputIDs := window.Children
+	expr := result
+	for expr.GetCol() != nil {
+		projected, children, ok := builder.findProjectedExpr(inputIDs, expr.GetCol())
+		if !ok {
+			return result, nil
+		}
+		expr, inputIDs = projected, children
+	}
+	if expr.GetLit().GetIsnull() || !exprCanRemoveProject(expr) {
+		return result, nil
+	}
+
+	rowNumber := GetColExpr(window.WinSpecList[0].Typ, window.BindingTags[0], window.WindowIdx)
+	rowNumber.Typ.NotNullable = false
+	noMatch, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnull", []*plan.Expr{rowNumber})
+	if err != nil {
+		return nil, err
+	}
+	// Both arms already have the scalar result's storage type. Bind the
+	// lazy selector directly, as for typed UPDATE guards, to preserve its
+	// exact type rather than running SQL conditional coercion.
+	nullResult := plan.NewLiteralExpr(result.Typ, &plan.Literal{Isnull: true})
+	return plan.NewFunctionExpr(result.Typ,
+		getFunctionObjRef(function.EncodeOverloadID(function.IFF, 0), "if"),
+		[]*plan.Expr{noMatch, nullResult, result}), nil
 }
 
 // rewriteCorrelatedPagination preserves the evaluation boundary of LIMIT and
@@ -5369,15 +5392,7 @@ func (builder *QueryBuilder) pullupThroughAgg(ctx *BindContext, node *plan.Node,
 			builder.nameByColRef[newMapId] = builder.nameByColRef[oldMapId]
 		}
 
-		return &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tag,
-					ColPos: colPos,
-				},
-			},
-		}
+		return GetColExpr(expr.Typ, tag, colPos)
 	}
 
 	switch exprImpl := expr.Expr.(type) {
@@ -5416,15 +5431,7 @@ func (builder *QueryBuilder) pullupThroughProj(ctx *BindContext, node *plan.Node
 			builder.nameByColRef[newMapId] = builder.nameByColRef[oldMapId]
 		}
 
-		return &plan.Expr{
-			Typ: expr.Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: tag,
-					ColPos: colPos,
-				},
-			},
-		}
+		return GetColExpr(expr.Typ, tag, colPos)
 	}
 
 	switch exprImpl := expr.Expr.(type) {

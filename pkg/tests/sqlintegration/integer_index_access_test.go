@@ -23,26 +23,23 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIntegerIndexAccess(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		defer cleanupSQLIntegration(t, cn, "drop database if exists integer_index_access")
 		exec := func(q string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
+			testutils.RequireExec(t, ctx, conn, q)
 		}
 		query := func(q string) [][]string {
 			t.Helper()
@@ -91,8 +88,7 @@ func TestIntegerIndexAccess(t *testing.T) {
 			defer func() {
 				rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer rollbackCancel()
-				_, err := conn.ExecContext(rollbackCtx, "rollback")
-				require.NoError(t, err)
+				testutils.RequireExec(t, rollbackCtx, conn, "rollback")
 			}()
 			exec("update t set k=2 where id=1")
 			require.Equal(t, query("select id,k from t ignore index(uq) order by id"), query("select id,k from t force index(uq) order by id"))
@@ -221,8 +217,7 @@ func TestIntegerIndexAccess(t *testing.T) {
 					defer func() {
 						rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 10*time.Second)
 						defer rollbackCancel()
-						_, err := conn.ExecContext(rollbackCtx, "rollback")
-						require.NoError(t, err)
+						testutils.RequireExec(t, rollbackCtx, conn, "rollback")
 					}()
 					exec("delete from " + backfill.name + " where v=2")
 					exec("update " + backfill.name + " set k=1 where v=4")

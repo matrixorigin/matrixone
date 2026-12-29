@@ -32,41 +32,37 @@ func TestIssue26882ComQueryCacheTracksViewIdentity(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		require.NoError(t, err)
+		db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		defer db.Close()
 		db.SetMaxOpenConns(2)
 
-		reader, err := db.Conn(ctx)
-		require.NoError(t, err)
+		reader := testutils.RequireConn(t, ctx, db)
 		defer reader.Close()
-		ddl, err := db.Conn(ctx)
-		require.NoError(t, err)
+		ddl := testutils.RequireConn(t, ctx, db)
 		defer ddl.Close()
 
 		database := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, ddl, fmt.Sprintf("create database `%s`", database))
+		testutils.RequireExec(t, ctx, ddl, fmt.Sprintf("create database `%s`", database))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
 			_, _ = ddl.ExecContext(cleanupCtx, fmt.Sprintf("drop database if exists `%s`", database))
 		}()
-		mustExec(t, ctx, reader, fmt.Sprintf("use `%s`", database))
-		mustExec(t, ctx, ddl, fmt.Sprintf("use `%s`", database))
-		mustExec(t, ctx, ddl, "create table t (id int primary key, v varchar(10))")
-		mustExec(t, ctx, ddl, "insert into t values (1, 'old')")
-		mustExec(t, ctx, ddl, "create view vv as select id from t")
+		testutils.RequireExec(t, ctx, reader, fmt.Sprintf("use `%s`", database))
+		testutils.RequireExec(t, ctx, ddl, fmt.Sprintf("use `%s`", database))
+		testutils.RequireExec(t, ctx, ddl, "create table t (id int primary key, v varchar(10))")
+		testutils.RequireExec(t, ctx, ddl, "insert into t values (1, 'old')")
+		testutils.RequireExec(t, ctx, ddl, "create view vv as select id from t")
 
 		const exactSQL = "select * from vv order by id"
 		columns, values := queryIssue26882Row(t, ctx, reader, exactSQL)
 		require.Equal(t, []string{"id"}, columns)
 		require.Equal(t, []string{"1"}, values)
 
-		mustExec(t, ctx, ddl, "drop view vv")
-		mustExec(t, ctx, ddl,
+		testutils.RequireExec(t, ctx, ddl, "drop view vv")
+		testutils.RequireExec(t, ctx, ddl,
 			"create view vv as select id, v, concat(v, 'x') as label from t")
 
 		for range 2 {
@@ -75,7 +71,7 @@ func TestIssue26882ComQueryCacheTracksViewIdentity(t *testing.T) {
 			require.Equal(t, []string{"1", "old", "oldx"}, values)
 		}
 
-		mustExec(t, ctx, ddl, "drop view vv")
+		testutils.RequireExec(t, ctx, ddl, "drop view vv")
 		rows, err := reader.QueryContext(ctx, exactSQL)
 		if rows != nil {
 			defer rows.Close()
@@ -102,33 +98,30 @@ func TestIssue26882ComQueryCacheTracksViewIdentity(t *testing.T) {
 		cleanupAccounts()
 		defer cleanupAccounts()
 
-		mustExec(t, ctx, ddl,
+		testutils.RequireExec(t, ctx, ddl,
 			"create account `"+publisherAccount+"` admin_name 'admin' identified by '111'")
-		mustExec(t, ctx, ddl,
+		testutils.RequireExec(t, ctx, ddl,
 			"create account `"+subscriberAccount+"` admin_name 'admin' identified by '111'")
 
-		publisherDB, err := sql.Open("mysql", fmt.Sprintf(
+		publisherDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#admin#accountadmin:111@tcp(127.0.0.1:%d)/", publisherAccount, port,
 		))
-		require.NoError(t, err)
 		defer publisherDB.Close()
-		execSQLRequire(t, ctx, publisherDB, "create database `"+publishedDB+"`")
-		execSQLRequire(t, ctx, publisherDB,
+		testutils.RequireExec(t, ctx, publisherDB, "create database `"+publishedDB+"`")
+		testutils.RequireExec(t, ctx, publisherDB,
 			"create view `"+publishedDB+"`.scanless_view as select 1 as value")
-		execSQLRequire(t, ctx, publisherDB,
+		testutils.RequireExec(t, ctx, publisherDB,
 			"create publication `"+publicationName+"` database `"+publishedDB+"` account `"+subscriberAccount+"`")
 
-		subscriberDB, err := sql.Open("mysql", fmt.Sprintf(
+		subscriberDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s#admin#accountadmin:111@tcp(127.0.0.1:%d)/", subscriberAccount, port,
 		))
-		require.NoError(t, err)
 		defer subscriberDB.Close()
-		execSQLRequire(t, ctx, subscriberDB,
+		testutils.RequireExec(t, ctx, subscriberDB,
 			"create database `"+subscriptionDB+"` from `"+publisherAccount+"` publication `"+publicationName+"`")
-		subscriptionReader, err := subscriberDB.Conn(ctx)
-		require.NoError(t, err)
+		subscriptionReader := testutils.RequireConn(t, ctx, subscriberDB)
 		defer subscriptionReader.Close()
-		mustExec(t, ctx, subscriptionReader, "use `"+subscriptionDB+"`")
+		testutils.RequireExec(t, ctx, subscriptionReader, "use `"+subscriptionDB+"`")
 
 		const subscriptionSQL = "select * from scanless_view"
 		for range 2 {

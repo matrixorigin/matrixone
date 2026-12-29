@@ -19,12 +19,14 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
@@ -793,6 +795,38 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		return colGroup
 	}
 
+	// MARK and ANTI preserve input equalities even when ON is false or
+	// unknown. Only the deductions made in this ON list must stay local.
+	var inputMap map[[2]int32]int
+	if node.NodeType == plan.Node_JOIN && (node.JoinType == plan.Node_MARK || node.JoinType == plan.Node_ANTI) {
+		inputMap, parentColGroup = colMap, colGroup
+		colMap, colGroup = make(map[[2]int32]int), nil
+	}
+
+	// Copy only referenced groups, so a chain of MARK joins doesn't copy
+	// every earlier input at each step. Path compression below is local.
+	localRoots := make(map[int]int)
+	groupFor := func(col *plan.ColRef) int {
+		key := [2]int32{col.RelPos, col.ColPos}
+		if id, ok := colMap[key]; ok {
+			return id
+		}
+		id := len(colGroup)
+		if root, ok := inputMap[key]; ok {
+			for parentColGroup[root] != root {
+				root = parentColGroup[root]
+			}
+			if local, ok := localRoots[root]; ok {
+				colMap[key] = local
+				return local
+			}
+			localRoots[root] = id
+		}
+		colMap[key] = id
+		colGroup = append(colGroup, id)
+		return id
+	}
+
 	newOnList := make([]*plan.Expr, 0)
 	for _, expr := range node.OnList {
 		if exprf := expr.GetF(); exprf != nil {
@@ -800,18 +834,7 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 				leftcol := exprf.Args[0].GetCol()
 				rightcol := exprf.Args[1].GetCol()
 				if leftcol != nil && rightcol != nil {
-					left, leftok := colMap[[2]int32{leftcol.RelPos, leftcol.ColPos}]
-					if !leftok {
-						left = len(colGroup)
-						colGroup = append(colGroup, left)
-						colMap[[2]int32{leftcol.RelPos, leftcol.ColPos}] = left
-					}
-					right, rightok := colMap[[2]int32{rightcol.RelPos, rightcol.ColPos}]
-					if !rightok {
-						right = len(colGroup)
-						colGroup = append(colGroup, right)
-						colMap[[2]int32{rightcol.RelPos, rightcol.ColPos}] = right
-					}
+					left, right := groupFor(leftcol), groupFor(rightcol)
 					for colGroup[left] != colGroup[colGroup[left]] {
 						colGroup[left] = colGroup[colGroup[left]]
 					}
@@ -838,7 +861,7 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		node.OnList = removeImpliedIntegerJoinConditions(node.OnList)
 	}
 
-	if outerJoin {
+	if outerJoin || inputMap != nil {
 		return parentColGroup
 	}
 	return colGroup
@@ -1115,7 +1138,7 @@ func determineHashOnPK(nodeID int32, builder *QueryBuilder) map[uint64][]uint64 
 	}
 
 	exprs := make([]*plan.Expr, 0)
-	for _, expr := range node.OnList {
+	for _, expr := range colexec.SplitAndExprs(node.OnList) {
 		if equi := isEquiCond(expr, leftTags, rightTags); equi {
 			exprs = append(exprs, expr)
 		}
@@ -1150,8 +1173,11 @@ func determineHashOnPK(nodeID int32, builder *QueryBuilder) map[uint64][]uint64 
 			return nil
 		}
 		exprLeftCols[i] = (uint64(leftCol.RelPos) << 32) | uint64(leftCol.ColPos)
-		// The build/right primary-key expression must remain non-nullable.
-		if !fn.Args[1].Typ.NotNullable {
+		// Skipping a NULL or NaN key breaks the correspondence between
+		// group numbers and physical rows, even with a unique primary key.
+		buildKey := fn.Args[1]
+		if hashmap.KeyNeedsNaNCheck(types.T(buildKey.Typ.Id)) ||
+			!builder.exprEffectivelyNotNullableBeforeRemap(buildKey, node.Children[1]) {
 			return nil
 		}
 		exprRightCols[i] = (uint64(rightCol.RelPos) << 32) | uint64(rightCol.ColPos)
@@ -1178,6 +1204,19 @@ func determineHashOnPK(nodeID int32, builder *QueryBuilder) map[uint64][]uint64 
 	}
 
 	node.Stats.HashmapStats.HashOnPK = true
+
+	// The local proof bounds matches per probe row. Only an INNER join also
+	// guarantees that emitted rows satisfy the equality between both inputs.
+	switch node.JoinType {
+	case plan.Node_INNER:
+	case plan.Node_LEFT, plan.Node_ASOF_LEFT, plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE, plan.Node_MARK:
+		if !node.IsRightJoin {
+			return leftColMap
+		}
+		return nil
+	default:
+		return nil
+	}
 	if leftColMap == nil {
 		return nil
 	}

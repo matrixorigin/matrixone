@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -59,6 +60,114 @@ func TestDetermineHashOnPKRequiresNonNullableJoinKeys(t *testing.T) {
 
 			require.Equal(t, tt.wantHashOnPK, builder.qry.Nodes[2].Stats.HashmapStats.HashOnPK)
 		})
+	}
+}
+
+func TestDetermineHashOnPKPropagatesOnlyValidJoinKeys(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		joinType  plan.Node_JoinType
+		rightJoin bool
+		wantLeft  bool
+		wantRight bool
+	}{
+		{name: "inner", joinType: plan.Node_INNER, wantLeft: true, wantRight: true},
+		{name: "left", joinType: plan.Node_LEFT, wantLeft: true},
+		{name: "asof left", joinType: plan.Node_ASOF_LEFT, wantLeft: true},
+		{name: "right", joinType: plan.Node_RIGHT, rightJoin: true},
+		{name: "full outer", joinType: plan.Node_OUTER, rightJoin: true},
+		{name: "semi", joinType: plan.Node_SEMI, wantLeft: true},
+		{name: "right semi", joinType: plan.Node_SEMI, rightJoin: true},
+		{name: "anti", joinType: plan.Node_ANTI, wantLeft: true},
+		{name: "right anti", joinType: plan.Node_ANTI, rightJoin: true},
+		{name: "single", joinType: plan.Node_SINGLE, wantLeft: true},
+		{name: "mark", joinType: plan.Node_MARK, wantLeft: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			builder := buildHashOnPKTestBuilder(true, true)
+			nodes := builder.qry.Nodes
+			nodes[0].TableDef.Pkey = &plan.PrimaryKeyDef{PkeyColName: "l_col", Names: []string{"l_col"}}
+			lower := nodes[2]
+			lower.JoinType, lower.IsRightJoin = tt.joinType, tt.rightJoin
+
+			probe := &plan.Node{NodeId: 3, NodeType: plan.Node_TABLE_SCAN,
+				BindingTags: []int32{3}, TableDef: nodes[0].TableDef}
+			upper := &plan.Node{NodeId: 4, NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER,
+				Children: []int32{3, 2}, Stats: &plan.Stats{HashmapStats: &plan.HashMapStats{}}}
+			builder.qry.Nodes = append(nodes, probe, upper)
+
+			// Read the result proof directly, including join sides that do
+			// not expose both inputs as columns.
+			colMap := determineHashOnPK(lower.NodeId, builder)
+			require.True(t, lower.Stats.HashmapStats.HashOnPK)
+			left, right := uint64(1)<<32, uint64(2)<<32
+			_, hasLeft := colMap[left]
+			require.Equal(t, tt.wantLeft, hasLeft)
+			require.Equal(t, tt.wantRight, slices.Contains(colMap[left], right))
+			if tt.joinType != plan.Node_LEFT && tt.joinType != plan.Node_INNER {
+				return
+			}
+
+			// A physical build above the lower join may use either column.
+			// Supply the operands in reverse order to exercise orientation.
+			for _, key := range []struct {
+				tag  int32
+				want bool
+			}{{1, tt.wantLeft}, {2, tt.wantRight}} {
+				eq := DeepCopyExpr(lower.OnList[0])
+				args := eq.GetF().Args
+				args[0].GetCol().RelPos = key.tag
+				args[1].GetCol().RelPos = 3
+				upper.OnList = []*plan.Expr{eq}
+				determineHashOnPK(upper.NodeId, builder)
+				require.Equal(t, key.want, upper.Stats.HashmapStats.HashOnPK)
+			}
+
+			// The preserved key still proves uniqueness when both lower
+			// columns are used. An additional null-extended key can
+			// nevertheless make the hash table skip the physical row.
+			rightEq := upper.OnList[0]
+			leftEq := DeepCopyExpr(rightEq)
+			leftEq.GetF().Args[1].GetCol().RelPos = 1
+			upper.OnList = []*plan.Expr{leftEq, rightEq}
+			determineHashOnPK(upper.NodeId, builder)
+			require.Equal(t, tt.wantRight, upper.Stats.HashmapStats.HashOnPK)
+		})
+	}
+}
+
+func TestDetermineHashOnPKChecksAllBuildKeys(t *testing.T) {
+	builder := buildHashOnPKTestBuilder(true, true)
+	join := builder.qry.Nodes[2]
+	pkEq := join.OnList[0]
+	extraEq := DeepCopyExpr(pkEq)
+	for i, arg := range extraEq.GetF().Args {
+		arg.GetCol().ColPos = 1
+		scan := builder.qry.Nodes[i]
+		scan.TableDef.Cols = append(scan.TableDef.Cols, &plan.ColDef{Name: "extra", Typ: arg.Typ})
+	}
+	join.OnList = []*plan.Expr{plan.NewFunctionExpr(pkEq.Typ,
+		getFunctionObjRef(function.AndFunctionEncodedID, "and"), []*plan.Expr{pkEq, extraEq})}
+
+	determineHashOnPK(join.NodeId, builder)
+	require.True(t, join.Stats.HashmapStats.HashOnPK, "both build keys are non-nullable")
+
+	extraEq.GetF().Args[0].Typ.NotNullable = false
+	determineHashOnPK(join.NodeId, builder)
+	require.True(t, join.Stats.HashmapStats.HashOnPK, "a nullable probe key cannot skip a build row")
+
+	extraEq.GetF().Args[1].Typ.NotNullable = false
+	determineHashOnPK(join.NodeId, builder)
+	require.False(t, join.Stats.HashmapStats.HashOnPK, "a nullable extra build key invalidates the proof")
+
+	for _, oid := range []types.T{types.T_float32, types.T_float64} {
+		typ := plan.Type{Id: int32(oid), NotNullable: true}
+		for i, arg := range extraEq.GetF().Args {
+			arg.Typ = typ
+			builder.qry.Nodes[i].TableDef.Cols[1].Typ = typ
+		}
+		determineHashOnPK(join.NodeId, builder)
+		require.False(t, join.Stats.HashmapStats.HashOnPK, "the hash table can skip NaN for %s", oid)
 	}
 }
 
@@ -170,13 +279,7 @@ func TestDetermineHashOnPKRequiresDirectColumnEquality(t *testing.T) {
 			rightKey := joinFn.Args[1]
 			rightKey.GetCol().RelPos = 0
 			if test.wrapRightKey {
-				joinFn.Args[1] = &plan.Expr{
-					Typ: rightKey.Typ,
-					Expr: &plan.Expr_F{F: &plan.Function{
-						Func: getFunctionObjRef(0, "cast"),
-						Args: []*plan.Expr{rightKey},
-					}},
-				}
+				joinFn.Args[1] = plan.NewFunctionExpr(rightKey.Typ, getFunctionObjRef(0, "cast"), []*plan.Expr{rightKey})
 			}
 
 			determineHashOnPK(2, builder)
@@ -261,15 +364,11 @@ func buildHashOnPKTestBuilder(leftNotNullable bool, rightNotNullable bool) *Quer
 
 	leftExpr := GetColExpr(leftType, 1, 0)
 	rightExpr := GetColExpr(rightType, 2, 0)
-	eqExpr := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool), NotNullable: true},
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
-				Args: []*plan.Expr{leftExpr, rightExpr},
-			},
-		},
-	}
+	eqExpr := plan.NewFunctionExpr(
+		plan.Type{Id: int32(types.T_bool), NotNullable: true},
+		getFunctionObjRef(function.EncodeOverloadID(int32(function.EQUAL), 0), "="),
+		[]*plan.Expr{leftExpr, rightExpr},
+	)
 
 	return &QueryBuilder{
 		qry: &plan.Query{
@@ -320,15 +419,7 @@ func TestRemapWindowClause(t *testing.T) {
 	}
 
 	t.Run("current window output maps to appended column", func(t *testing.T) {
-		expr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 7,
-					ColPos: 1,
-				},
-			},
-		}
+		expr := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 7, 1)
 		b.nameByColRef[[2]int32{7, 1}] = "rank_in_product"
 
 		err := b.remapWindowClause(expr, 7, 1, 3, map[[2]int32][2]int32{}, nil)
@@ -339,15 +430,7 @@ func TestRemapWindowClause(t *testing.T) {
 	})
 
 	t.Run("previous window output remaps through child projection", func(t *testing.T) {
-		expr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_decimal128)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 7,
-					ColPos: 0,
-				},
-			},
-		}
+		expr := GetColExpr(plan.Type{Id: int32(types.T_decimal128)}, 7, 0)
 		b.nameByColRef[[2]int32{7, 0}] = "product_total"
 
 		colMap := map[[2]int32][2]int32{
@@ -361,80 +444,24 @@ func TestRemapWindowClause(t *testing.T) {
 	})
 
 	t.Run("function expression remaps current and previous window outputs", func(t *testing.T) {
-		prevExpr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_decimal128)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 7,
-					ColPos: 0,
-				},
-			},
-		}
-		currExpr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_int64)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 7,
-					ColPos: 1,
-				},
-			},
-		}
+		prevExpr := GetColExpr(plan.Type{Id: int32(types.T_decimal128)}, 7, 0)
+		currExpr := GetColExpr(plan.Type{Id: int32(types.T_int64)}, 7, 1)
 		b.nameByColRef[[2]int32{7, 0}] = "product_total"
 		b.nameByColRef[[2]int32{7, 1}] = "rank_in_product"
 
-		filterExpr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_bool)},
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: getFunctionObjRef(0, "and"),
-					Args: []*plan.Expr{
-						{
-							Typ: plan.Type{Id: int32(types.T_bool)},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: getFunctionObjRef(0, ">"),
-									Args: []*plan.Expr{
-										prevExpr,
-										{
-											Typ: plan.Type{Id: int32(types.T_decimal128)},
-											Expr: &plan.Expr_Lit{
-												Lit: &plan.Literal{
-													Value: &plan.Literal_Decimal128Val{
-														Decimal128Val: &plan.Decimal128{
-															A: 500,
-															B: 0,
-														},
-													},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-						{
-							Typ: plan.Type{Id: int32(types.T_bool)},
-							Expr: &plan.Expr_F{
-								F: &plan.Function{
-									Func: getFunctionObjRef(0, "="),
-									Args: []*plan.Expr{
-										currExpr,
-										{
-											Typ: plan.Type{Id: int32(types.T_int64)},
-											Expr: &plan.Expr_Lit{
-												Lit: &plan.Literal{
-													Value: &plan.Literal_I64Val{I64Val: 1},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		}
+		filterExpr := plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, getFunctionObjRef(0, "and"), []*plan.Expr{
+			plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, getFunctionObjRef(0, ">"), []*plan.Expr{
+				prevExpr,
+				plan.NewLiteralExpr(
+					plan.Type{Id: int32(types.T_decimal128)},
+					&plan.Literal{Value: &plan.Literal_Decimal128Val{Decimal128Val: &plan.Decimal128{A: 500, B: 0}}},
+				),
+			}),
+			plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, getFunctionObjRef(0, "="), []*plan.Expr{
+				currExpr,
+				plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int64)}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}),
+			}),
+		})
 
 		colMap := map[[2]int32][2]int32{
 			{7, 0}: {0, 2},
@@ -450,16 +477,7 @@ func TestRemapWindowClause(t *testing.T) {
 	})
 
 	t.Run("missing remap still returns error", func(t *testing.T) {
-		expr := &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_timestamp)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 3,
-					ColPos: 3,
-					Name:   "test",
-				},
-			},
-		}
+		expr := plan.NewColExpr(plan.Type{Id: int32(types.T_timestamp)}, 3, 3, "test")
 
 		f := &Expr{
 			Expr: &plan.Expr_F{
@@ -567,11 +585,8 @@ func TestReplaceColumnsForExprTraversesEveryNestedExpressionContainer(t *testing
 		wantReplacements int
 	}{
 		{
-			name: "literal source",
-			expr: &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_I64Val{I64Val: 1},
-				Src:   oldCol(),
-			}}},
+			name:             "literal source",
+			expr:             plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}, Src: oldCol()}),
 			wantReplacements: 1,
 		},
 		{
@@ -661,7 +676,7 @@ func TestAggregateDependsOnInputOrder(t *testing.T) {
 }
 
 func TestBuildWindowFilterOnNonProjectedColumns(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 
 	sqls := []string{
 		`WITH ranked AS (
@@ -685,8 +700,7 @@ func TestBuildWindowFilterOnNonProjectedColumns(t *testing.T) {
 	}
 
 	for _, sql := range sqls {
-		_, err := buildSingleStmt(mock, t, sql)
-		require.NoError(t, err, sql)
+		mustBuildAndCopy(t, mock, sql)
 	}
 }
 

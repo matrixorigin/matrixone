@@ -43,7 +43,7 @@ func TestJSONTableDefaultAdmission(t *testing.T) {
 		{"unsupported_fractional_integer", `n INT PATH '$' DEFAULT '1.25' ON EMPTY`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			_, err := runOneStmt(newTestOptimizer(t), t,
 				`SELECT * FROM JSON_TABLE('[]','$[*]' COLUMNS(`+tc.column+`)) jt`)
 			if tc.valid {
 				require.NoError(t, err)
@@ -80,7 +80,7 @@ func TestJSONTableColumnCharset(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Bind even an empty source: admission must not depend on emitted rows.
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			p, err := runOneStmt(newTestOptimizer(t), t,
 				`SELECT * FROM JSON_TABLE('[]','$[*]' COLUMNS(`+tc.column+`)) jt`)
 			if tc.errCode != 0 {
 				require.True(t, moerr.IsMoErrCode(err, tc.errCode), "unexpected error: %v", err)
@@ -123,8 +123,7 @@ func TestJSONTableCorrelatedJoinConditions(t *testing.T) {
 		{"on", `JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(n_nationkey INT PATH '$')) jt ON n.n_nationkey=jt.n_nationkey`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `SELECT n.n_name FROM nation n `+tc.join)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, `SELECT n.n_name FROM nation n `+tc.join)
 			var applies, equalities int
 			for _, node := range p.GetQuery().Nodes {
 				if node.NodeType == planpb.Node_APPLY {
@@ -144,8 +143,7 @@ func TestJSONTableCorrelatedJoinConditions(t *testing.T) {
 }
 
 func TestJSONTableLeftJoinOnTrue(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `SELECT n.n_name,jt.v FROM nation n LEFT JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(v INT PATH '$')) jt ON true`)
-	require.NoError(t, err)
+	p := mustPlanSQL(t, `SELECT n.n_name,jt.v FROM nation n LEFT JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(v INT PATH '$')) jt ON true`)
 	for _, node := range p.GetQuery().Nodes {
 		if node.NodeType == planpb.Node_APPLY {
 			require.Equal(t, planpb.Node_OUTERAPPLY, node.ApplyType)
@@ -156,9 +154,7 @@ func TestJSONTableLeftJoinOnTrue(t *testing.T) {
 }
 
 func TestJSONTableIndependentLeftJoin(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		`SELECT n.n_nationkey,jt.v FROM nation n LEFT JOIN JSON_TABLE('[1,2]','$[*]' COLUMNS(v INT PATH '$')) jt ON n.n_nationkey=jt.v`)
-	require.NoError(t, err)
+	p := mustPlanSQL(t, `SELECT n.n_nationkey,jt.v FROM nation n LEFT JOIN JSON_TABLE('[1,2]','$[*]' COLUMNS(v INT PATH '$')) jt ON n.n_nationkey=jt.v`)
 
 	nodes := p.GetQuery().Nodes
 	joins, scans := 0, 0
@@ -191,15 +187,14 @@ func TestJSONTableViewStoredLiterals(t *testing.T) {
 				tc.escapedBackslash + `b''c"' columns(v varchar(20) path '$.missing' default '"a` +
 				tc.escapedBackslash + `b''c"' on empty)) jt`
 			ctx := &rootSQLCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				rootSQL:             authored,
 			}
 			ctx.SetSqlModeOverride(tc.mode)
 			stmt, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, authored, 1, tc.mode)
 			require.NoError(t, err)
 			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustBuildPlan(t, ctx, stmt)
 
 			persisted := built.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()
 			parsed, err := parsePersistedViewDefinition(ctx, persisted)
@@ -224,8 +219,7 @@ func TestJSONTableViewStoredLiterals(t *testing.T) {
 			require.NoError(t, err)
 
 			ctx.SetContext(WithRestoredViewDefinition(t.Context(), ctx.DefaultDatabase(), "v", persisted, authored))
-			restored, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			restored := mustBuildPlan(t, ctx, stmt)
 
 			for _, def := range []string{
 				persisted,
@@ -252,15 +246,14 @@ func TestJSONTableViewPreservesLongSourceLiteral(t *testing.T) {
 	doc := `["\n","` + strings.Repeat("x", 65536) + `",7]`
 	authored := "create view v as select * from json_table('" + doc + "', '$[2]' columns(n int path '$')) jt"
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             authored,
 	}
 	ctx.SetSqlModeOverride(mode)
 	stmt, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, authored, 1, mode)
 	require.NoError(t, err)
 	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmt)
 
 	tableDef := built.GetDdl().GetCreateView().GetTableDef()
 	parsed, err := parsePersistedViewDefinition(ctx, tableDef.GetViewSql().GetView())
@@ -280,14 +273,13 @@ func TestJSONTableViewPreservesLongSourceLiteral(t *testing.T) {
 func TestJSONTableViewCommentLiteral(t *testing.T) {
 	const authored = `create view v as/* remove */select jt.v from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a/*keep*/b"' on empty)) jt`
 	ctx := &rootSQLCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		rootSQL:             authored,
 	}
 	stmt, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, authored, 1, "")
 	require.NoError(t, err)
 	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustBuildPlan(t, ctx, stmt)
 
 	persisted := built.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()
 	parsed, err := parsePersistedViewDefinition(ctx, persisted)
@@ -304,16 +296,14 @@ func TestJSONTableCoreFailClosed(t *testing.T) {
 		{`SELECT * FROM JSON_TABLE(1,'$[*]' COLUMNS(v INT PATH '$')) jt`, "source must be JSON, text or DATALINK"},
 	} {
 		t.Run(tc.errorText, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, tc.sql)
 			require.ErrorContains(t, err, tc.errorText)
 		})
 	}
 }
 
 func TestJSONTableLeftJoinPredicateOnlyColumn(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"SELECT jt.v FROM nation n LEFT JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(v INT PATH '$')) jt ON n.n_nationkey = jt.v")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "SELECT jt.v FROM nation n LEFT JOIN JSON_TABLE(n.n_name,'$[*]' COLUMNS(v INT PATH '$')) jt ON n.n_nationkey = jt.v")
 	nodes := p.GetQuery().Nodes
 	for _, n := range nodes {
 		if n.NodeType != planpb.Node_APPLY || n.ApplyType != planpb.Node_OUTERAPPLY {

@@ -28,16 +28,12 @@ import (
 )
 
 func TestOrderedCollectionCompatibilityAliases(t *testing.T) {
-	listAgg, err := GetFunctionByName(
-		t.Context(), "listagg", []types.Type{types.T_varchar.ToType()})
-	require.NoError(t, err)
+	listAgg := mustResolveFunction(t, t.Context(), "listagg", []types.Type{types.T_varchar.ToType()})
 	listAggID, _ := DecodeOverloadID(listAgg.GetEncodedOverloadID())
 	require.Equal(t, int32(GROUP_CONCAT), listAggID)
 	require.Equal(t, types.T_text, listAgg.GetReturnType().Oid)
 
-	arrayAgg, err := GetFunctionByName(
-		t.Context(), "array_agg", []types.Type{types.T_varchar.ToType()})
-	require.NoError(t, err)
+	arrayAgg := mustResolveFunction(t, t.Context(), "array_agg", []types.Type{types.T_varchar.ToType()})
 	arrayAggID, _ := DecodeOverloadID(arrayAgg.GetEncodedOverloadID())
 	require.Equal(t, int32(JSON_ARRAYAGG), arrayAggID)
 	require.Equal(t, types.T_json, arrayAgg.GetReturnType().Oid)
@@ -63,8 +59,7 @@ func TestJSONObjectAggNumericKeyResolution(t *testing.T) {
 		types.New(types.T_decimal256, 76, 8),
 	} {
 		t.Run(keyType.Oid.String(), func(t *testing.T) {
-			resolved, err := GetFunctionByName(ctx, "json_objectagg", []types.Type{keyType, valueType})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, ctx, "json_objectagg", []types.Type{keyType, valueType})
 			targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			require.Equal(t, []types.Type{types.T_varchar.ToType(), valueType}, targets)
@@ -87,8 +82,7 @@ func TestMySQLNumericAggTypeCheck(t *testing.T) {
 				{types.T_blob.ToType(), types.T_float64.ToType()},
 				{types.T_date.ToType(), types.New(types.T_decimal128, 38, 0)},
 			} {
-				got, err := GetFunctionByName(context.Background(), name, []types.Type{input.typ})
-				require.NoError(t, err)
+				got := mustResolveFunction(t, context.Background(), name, []types.Type{input.typ})
 				castTypes, shouldCast := got.ShouldDoImplicitTypeCast()
 				require.True(t, shouldCast)
 				require.Equal(t, []types.Type{input.want}, castTypes)
@@ -106,8 +100,7 @@ func TestStatisticalAggBoolEnumResolution(t *testing.T) {
 			{types.T_enum, types.T_uint16},
 		} {
 			t.Run(name+"/"+input.typ.String(), func(t *testing.T) {
-				got, err := GetFunctionByName(t.Context(), name, []types.Type{input.typ.ToType()})
-				require.NoError(t, err)
+				got := mustResolveFunction(t, t.Context(), name, []types.Type{input.typ.ToType()})
 				casts, shouldCast := got.ShouldDoImplicitTypeCast()
 				require.True(t, shouldCast)
 				require.Equal(t, []types.Type{input.target.ToType()}, casts)
@@ -123,8 +116,7 @@ func TestJSONNumericAggResolution(t *testing.T) {
 		"variance", "std", "stddev",
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, err := GetFunctionByName(context.Background(), name, []types.Type{types.T_json.ToType()})
-			require.NoError(t, err)
+			got := mustResolveFunction(t, context.Background(), name, []types.Type{types.T_json.ToType()})
 			castTypes, shouldCast := got.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			require.Equal(t, []types.Type{types.T_float64.ToType()}, castTypes)
@@ -154,8 +146,7 @@ func TestMySQLStatisticalAggResultDomain(t *testing.T) {
 	} {
 		for _, name := range []string{"var_pop", "var_samp", "stddev_pop", "stddev_samp", "variance", "std", "stddev"} {
 			t.Run(name+"/"+input.String(), func(t *testing.T) {
-				got, err := GetFunctionByName(t.Context(), name, []types.Type{input})
-				require.NoError(t, err)
+				got := mustResolveFunction(t, t.Context(), name, []types.Type{input})
 				require.Equal(t, types.T_float64.ToType(), got.GetReturnType())
 				_, cast := got.ShouldDoImplicitTypeCast()
 				require.False(t, cast, "native numeric input must retain its exact domain")
@@ -164,8 +155,7 @@ func TestMySQLStatisticalAggResultDomain(t *testing.T) {
 	}
 	for _, name := range []string{"var_pop", "var_samp", "stddev_pop", "stddev_samp"} {
 		for _, input := range []types.Type{types.T_date.ToType(), types.New(types.T_time, 0, 6), types.New(types.T_datetime, 0, 6), types.New(types.T_timestamp, 0, 6)} {
-			got, err := GetFunctionByName(t.Context(), name, []types.Type{input})
-			require.NoError(t, err)
+			got := mustResolveFunction(t, t.Context(), name, []types.Type{input})
 			require.Equal(t, types.T_float64.ToType(), got.GetReturnType())
 			casts, cast := got.ShouldDoImplicitTypeCast()
 			require.True(t, cast)
@@ -173,8 +163,7 @@ func TestMySQLStatisticalAggResultDomain(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"sum", "avg"} {
-		got, err := GetFunctionByName(t.Context(), name, []types.Type{types.New(types.T_decimal128, 38, 18)})
-		require.NoError(t, err)
+		got := mustResolveFunction(t, t.Context(), name, []types.Type{types.New(types.T_decimal128, 38, 18)})
 		require.True(t, got.GetReturnType().Oid.IsDecimal(), "exact SUM/AVG domain is independent")
 	}
 }
@@ -182,13 +171,11 @@ func TestMySQLStatisticalAggResultDomain(t *testing.T) {
 func TestBitSumAvgUsesExistingUnsignedDomain(t *testing.T) {
 	for _, name := range []string{"sum", "avg"} {
 		for _, width := range []int32{1, 8, 64} {
-			got, err := GetFunctionByName(context.Background(), name, []types.Type{types.New(types.T_bit, width, 0)})
-			require.NoError(t, err)
+			got := mustResolveFunction(t, context.Background(), name, []types.Type{types.New(types.T_bit, width, 0)})
 			casts, cast := got.ShouldDoImplicitTypeCast()
 			require.True(t, cast)
 			require.Equal(t, []types.Type{types.T_uint64.ToType()}, casts)
-			unsigned, err := GetFunctionByName(context.Background(), name, []types.Type{types.T_uint64.ToType()})
-			require.NoError(t, err)
+			unsigned := mustResolveFunction(t, context.Background(), name, []types.Type{types.T_uint64.ToType()})
 			require.Equal(t, unsigned.GetReturnType(), got.GetReturnType())
 		}
 	}
@@ -197,13 +184,11 @@ func TestBitSumAvgUsesExistingUnsignedDomain(t *testing.T) {
 func TestEnumBitwiseAggregatesUseOrdinalDomain(t *testing.T) {
 	for _, name := range []string{"bit_and", "bit_or", "bit_xor"} {
 		t.Run(name, func(t *testing.T) {
-			got, err := GetFunctionByName(context.Background(), name, []types.Type{types.T_enum.ToType()})
-			require.NoError(t, err)
+			got := mustResolveFunction(t, context.Background(), name, []types.Type{types.T_enum.ToType()})
 			casts, cast := got.ShouldDoImplicitTypeCast()
 			require.True(t, cast)
 			require.Equal(t, []types.Type{types.T_uint16.ToType()}, casts)
-			ordinal, err := GetFunctionByName(context.Background(), name, casts)
-			require.NoError(t, err)
+			ordinal := mustResolveFunction(t, context.Background(), name, casts)
 			require.Equal(t, ordinal.GetReturnType(), got.GetReturnType())
 			for _, inputs := range [][]types.Type{nil, {types.T_enum.ToType(), types.T_enum.ToType()}, {types.T_uuid.ToType()}} {
 				_, err := GetFunctionByName(context.Background(), name, inputs)
@@ -215,8 +200,7 @@ func TestEnumBitwiseAggregatesUseOrdinalDomain(t *testing.T) {
 
 func TestEnumSumAvgUsesDoubleDomain(t *testing.T) {
 	for _, name := range []string{"sum", "avg"} {
-		got, err := GetFunctionByName(context.Background(), name, []types.Type{types.T_enum.ToType()})
-		require.NoError(t, err)
+		got := mustResolveFunction(t, context.Background(), name, []types.Type{types.T_enum.ToType()})
 		casts, cast := got.ShouldDoImplicitTypeCast()
 		require.True(t, cast)
 		require.Equal(t, []types.Type{types.T_float64.ToType()}, casts)
@@ -236,14 +220,12 @@ func TestSumAvgCoercionPreservesExistingDomains(t *testing.T) {
 				types.New(types.T_decimal64, 18, 4), types.New(types.T_decimal128, 38, 6),
 				types.New(types.T_decimal256, 65, 30), types.T_year.ToType(),
 			} {
-				got, err := GetFunctionByName(t.Context(), name, []types.Type{input})
-				require.NoError(t, err)
+				got := mustResolveFunction(t, t.Context(), name, []types.Type{input})
 				_, shouldCast := got.ShouldDoImplicitTypeCast()
 				require.False(t, shouldCast, "input=%s", input)
 			}
 
-			got, err := GetFunctionByName(t.Context(), name, []types.Type{types.T_any.ToType()})
-			require.NoError(t, err)
+			got := mustResolveFunction(t, t.Context(), name, []types.Type{types.T_any.ToType()})
 			casts, shouldCast := got.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			require.Equal(t, []types.Type{types.T_uint8.ToType()}, casts)
@@ -271,8 +253,7 @@ func TestLegacyBitAggregateStateRemainsReadable(t *testing.T) {
 	for _, name := range []string{"sum", "avg"} {
 		mp := mpool.MustNewZero()
 		func() {
-			bound, err := GetFunctionByName(context.Background(), name, []types.Type{types.T_uint64.ToType()})
-			require.NoError(t, err)
+			bound := mustResolveFunction(t, context.Background(), name, []types.Type{types.T_uint64.ToType()})
 			legacy, err := aggexec.MakeAgg(mp, bound.GetEncodedOverloadID(), false, types.New(types.T_bit, 64, 0))
 			require.NoError(t, err)
 			defer legacy.Free()
@@ -316,8 +297,7 @@ func TestBoundBitSumAvgPartialStateRoundTrip(t *testing.T) {
 			t.Run(name+"/"+tc.sum, func(t *testing.T) {
 				mp := mpool.MustNewZero()
 				defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
-				bound, err := GetFunctionByName(context.Background(), name, []types.Type{types.New(types.T_bit, 64, 0)})
-				require.NoError(t, err)
+				bound := mustResolveFunction(t, context.Background(), name, []types.Type{types.New(types.T_bit, 64, 0)})
 				cast, _ := bound.ShouldDoImplicitTypeCast()
 				makeExec := func() aggexec.AggFuncExec {
 					x, err := aggexec.MakeAgg(mp, bound.GetEncodedOverloadID(), false, cast[0])
@@ -360,8 +340,7 @@ func TestMySQLNumericAggTypeCheckPreservesTemporalScale(t *testing.T) {
 			for _, oid := range []types.T{types.T_time, types.T_datetime, types.T_timestamp} {
 				for scale := int32(0); scale <= 6; scale++ {
 					input := types.New(oid, 0, scale)
-					got, err := GetFunctionByName(context.Background(), name, []types.Type{input})
-					require.NoError(t, err)
+					got := mustResolveFunction(t, context.Background(), name, []types.Type{input})
 					castTypes, shouldCast := got.ShouldDoImplicitTypeCast()
 					require.True(t, shouldCast)
 					require.Equal(t, []types.Type{
@@ -391,8 +370,7 @@ func TestMySQLNumericAggTypeCheckRejectsAndHandlesSpecialTypes(t *testing.T) {
 func TestJSONObjectAggJSONKeyResolution(t *testing.T) {
 	jsonType := types.T_json.ToType()
 	for _, valueType := range []types.Type{types.T_float64.ToType(), jsonType} {
-		resolved, err := GetFunctionByName(t.Context(), "json_objectagg", []types.Type{jsonType, valueType})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, t.Context(), "json_objectagg", []types.Type{jsonType, valueType})
 		targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 		require.True(t, shouldCast)
 		require.Equal(t, []types.Type{types.T_text.ToType(), valueType}, targets)
@@ -404,8 +382,7 @@ func TestJSONObjectAggKeyTypeBoundaries(t *testing.T) {
 	valueType := types.T_varchar.ToType()
 
 	t.Run("any becomes varchar", func(t *testing.T) {
-		resolved, err := GetFunctionByName(ctx, "json_objectagg", []types.Type{types.T_any.ToType(), valueType})
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, ctx, "json_objectagg", []types.Type{types.T_any.ToType(), valueType})
 		targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 		require.True(t, shouldCast)
 		require.Equal(t, []types.Type{valueType, valueType}, targets)
@@ -420,8 +397,7 @@ func TestJSONObjectAggKeyTypeBoundaries(t *testing.T) {
 		types.T_blob.ToType(),
 	} {
 		t.Run("string/"+keyType.Oid.String(), func(t *testing.T) {
-			resolved, err := GetFunctionByName(ctx, "json_objectagg", []types.Type{keyType, valueType})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, ctx, "json_objectagg", []types.Type{keyType, valueType})
 			targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			require.Equal(t, keyType, targets[0])
@@ -458,8 +434,7 @@ func TestJSONObjectAggKeyTypeBoundaries(t *testing.T) {
 		types.T_blob.ToType(),
 	} {
 		t.Run("value/"+valueType.Oid.String(), func(t *testing.T) {
-			resolved, err := GetFunctionByName(ctx, "json_objectagg", []types.Type{types.T_int64.ToType(), valueType})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, ctx, "json_objectagg", []types.Type{types.T_int64.ToType(), valueType})
 			targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			require.Equal(t, []types.Type{types.T_varchar.ToType(), valueType}, targets)
@@ -487,8 +462,7 @@ func TestJSONArrayAggOpaqueValueTypeCheck(t *testing.T) {
 		types.T_blob.ToType(),
 	} {
 		t.Run(valueType.Oid.String(), func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), "json_arrayagg", []types.Type{valueType})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), "json_arrayagg", []types.Type{valueType})
 			require.Equal(t, types.T_json, resolved.GetReturnType().Oid)
 			_, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, shouldCast, "opaque value type must retain its OID and width")
@@ -506,15 +480,13 @@ func TestJSONAggregatesWidenLowPrecisionValues(t *testing.T) {
 	} {
 		t.Run(tc.input.Oid.String(), func(t *testing.T) {
 			ctx := context.Background()
-			array, err := GetFunctionByName(ctx, "json_arrayagg", []types.Type{tc.input})
-			require.NoError(t, err)
+			array := mustResolveFunction(t, ctx, "json_arrayagg", []types.Type{tc.input})
 			targets, shouldCast := array.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			require.Equal(t, []types.Type{tc.want}, targets)
 
 			key := types.T_varchar.ToType()
-			object, err := GetFunctionByName(ctx, "json_objectagg", []types.Type{key, tc.input})
-			require.NoError(t, err)
+			object := mustResolveFunction(t, ctx, "json_objectagg", []types.Type{key, tc.input})
 			targets, shouldCast = object.ShouldDoImplicitTypeCast()
 			require.True(t, shouldCast)
 			require.Equal(t, []types.Type{key, tc.want}, targets)

@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -32,26 +31,27 @@ func TestDirectTemporalCandidateCoversScalarMatches(t *testing.T) {
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).UnixNano()
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
+	col := GetColExpr(Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0)
+	predicate := mustBindFunction(t, proc.Ctx, "<", []*Expr{col, now})
+	comparison, ok := analyzeIndexComparison(proc.Ctx, predicate)
+	require.True(t, ok)
+	candidate, err := buildTemporalCandidate(proc.Ctx, col, now, nil, comparison.op, comparison.scale)
 	require.NoError(t, err)
-	col := GetColExpr(Type{Id: int32(types.T_datetime)}, 0, 0)
-	candidate, err := buildTemporalCandidate(proc.Ctx, col, now, nil, types.ComparisonLess, 0)
-	require.NoError(t, err)
-	executor, err := colexec.NewExpressionExecutor(proc, candidate)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, candidate)
 	defer executor.Free()
 	bat := batch.NewWithSize(1)
 	defer bat.Clean(proc.Mp())
-	bat.Vecs[0] = vector.NewVec(types.T_datetime.ToType(), proc.Mp())
+	bat.Vecs[0] = vector.NewVec(types.T_datetime.ToTypeWithScale(6), proc.Mp())
 	center := types.DatetimeFromClock(2026, 6, 1, 12, 0, 0, 0)
-	rows := []types.Datetime{-1, center - 1000000, center, center + 1000000}
+	rows := []types.Datetime{-1, center - 1000000, center - 1, center, center + 1, center + 1000000}
 	require.NoError(t, vector.AppendFixedList(bat.Vecs[0], rows, nil, proc.Mp()))
 	bat.SetRowCount(len(rows))
 	result, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
 	require.NoError(t, err)
 	bound := types.UnixNanoToTimestamp(proc.Base.UnixTime).TruncateToScale(0)
 	for i, row := range rows {
-		if row.ToTimestamp(time.UTC).TruncateToScale(0) < bound {
+		if row.ToTimestamp(time.UTC) < bound {
 			require.True(t, vector.GetFixedAtWithTypeCheck[bool](result, i), "matching row %d", i)
 		}
 	}
@@ -63,17 +63,18 @@ func TestTemporalRowCandidateRefreshesClockAfterExecutorReset(t *testing.T) {
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).UnixNano()
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
+	col := GetColExpr(Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0)
+	predicate := mustBindFunction(t, proc.Ctx, "<", []*Expr{col, now})
+	comparison, ok := analyzeIndexComparison(proc.Ctx, predicate)
+	require.True(t, ok)
+	candidate, err := buildTemporalCandidate(proc.Ctx, col, now, nil, comparison.op, comparison.scale)
 	require.NoError(t, err)
-	col := GetColExpr(Type{Id: int32(types.T_datetime)}, 0, 0)
-	candidate, err := buildTemporalCandidate(proc.Ctx, col, now, nil, types.ComparisonLess, 0)
-	require.NoError(t, err)
-	executor, err := colexec.NewExpressionExecutor(proc, candidate)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, candidate)
 	defer executor.Free()
 	bat := batch.NewWithSize(1)
 	defer bat.Clean(proc.Mp())
-	bat.Vecs[0] = vector.NewVec(types.T_datetime.ToType(), proc.Mp())
+	bat.Vecs[0] = vector.NewVec(types.T_datetime.ToTypeWithScale(6), proc.Mp())
 	require.NoError(t, vector.AppendFixed(bat.Vecs[0], types.DatetimeFromClock(2026, 6, 1, 13, 0, 0, 0), false, proc.Mp()))
 	bat.SetRowCount(1)
 	first, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
@@ -91,22 +92,22 @@ func TestEncodedTemporalCandidateCoversScalarMatches(t *testing.T) {
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 	proc.Base.UnixTime = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC).UnixNano()
-	now, err := BindFuncExprImplByPlanExpr(proc.Ctx, "now", nil)
-	require.NoError(t, err)
-	component := GetColExpr(Type{Id: int32(types.T_datetime)}, 0, 0)
+	now := mustBindFunction(t, proc.Ctx, "now", nil)
+	component := GetColExpr(Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0)
 	key := GetColExpr(Type{Id: int32(types.T_varchar)}, 0, 0)
-	candidate, err := buildTemporalCandidate(proc.Ctx, component, now, key, types.ComparisonLess, 0)
+	predicate := mustBindFunction(t, proc.Ctx, "<", []*Expr{component, now})
+	comparison, ok := analyzeIndexComparison(proc.Ctx, predicate)
+	require.True(t, ok)
+	candidate, err := buildTemporalCandidate(proc.Ctx, component, now, key, comparison.op, comparison.scale)
 	require.NoError(t, err)
-	serial, err := BindFuncExprImplByPlanExpr(proc.Ctx, indexTableComparisonSerialFunc(), []*plan.Expr{component, MakePlan2Int64ConstExprWithType(7)})
-	require.NoError(t, err)
-	encoder, err := colexec.NewExpressionExecutor(proc, serial)
-	require.NoError(t, err)
+	serial := mustBindFunction(t, proc.Ctx, indexTableComparisonSerialFunc(), []*plan.Expr{component, MakePlan2Int64ConstExprWithType(7)})
+	encoder := mustNewExecutor(t, proc, serial)
 	defer encoder.Free()
 	bat := batch.NewWithSize(1)
 	defer bat.Clean(proc.Mp())
-	bat.Vecs[0] = vector.NewVec(types.T_datetime.ToType(), proc.Mp())
+	bat.Vecs[0] = vector.NewVec(types.T_datetime.ToTypeWithScale(6), proc.Mp())
 	center := types.DatetimeFromClock(2026, 6, 1, 12, 0, 0, 0)
-	rows := []types.Datetime{-1, center - 1000000, center, center + 1000000}
+	rows := []types.Datetime{-1, center - 1000000, center - 1, center, center + 1, center + 1000000}
 	require.NoError(t, vector.AppendFixedList(bat.Vecs[0], rows, nil, proc.Mp()))
 	bat.SetRowCount(len(rows))
 	encoded, err := encoder.Eval(proc, []*batch.Batch{bat}, nil)
@@ -114,14 +115,13 @@ func TestEncodedTemporalCandidateCoversScalarMatches(t *testing.T) {
 	encodedBatch := batch.NewWithSize(1)
 	encodedBatch.Vecs[0] = encoded // owned by encoder
 	encodedBatch.SetRowCount(len(rows))
-	executor, err := colexec.NewExpressionExecutor(proc, candidate)
-	require.NoError(t, err)
+	executor := mustNewExecutor(t, proc, candidate)
 	defer executor.Free()
 	result, err := executor.Eval(proc, []*batch.Batch{encodedBatch}, nil)
 	require.NoError(t, err)
 	bound := types.UnixNanoToTimestamp(proc.Base.UnixTime).TruncateToScale(0)
 	for i, row := range rows {
-		if row.ToTimestamp(time.UTC).TruncateToScale(0) < bound {
+		if row.ToTimestamp(time.UTC) < bound {
 			require.True(t, vector.GetFixedAtWithTypeCheck[bool](result, i), "matching row %d", i)
 		}
 	}

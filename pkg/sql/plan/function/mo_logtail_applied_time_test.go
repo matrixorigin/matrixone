@@ -36,8 +36,7 @@ func (logtailWatermarkEngine) LatestLogtailAdmissionTime(context.Context) (times
 
 func TestMoLogtailAppliedTime(t *testing.T) {
 	ctx := t.Context()
-	bound, err := GetFunctionByName(ctx, "mo_logtail_applied_time", nil)
-	require.NoError(t, err)
+	bound := mustResolveFunction(t, ctx, "mo_logtail_applied_time", nil)
 	require.Equal(t, types.T_varchar, bound.GetReturnType().Oid)
 	overload, err := GetFunctionById(ctx, bound.GetEncodedOverloadID())
 	require.NoError(t, err)
@@ -47,7 +46,7 @@ func TestMoLogtailAppliedTime(t *testing.T) {
 	result := vector.NewFunctionResultWrapper(bound.GetReturnType(), proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(2))
-	execute := overload.newOp()
+	execute := overload.testEval(t)
 
 	err = execute(nil, result, proc, 2)
 	require.ErrorContains(t, err, "storage engine is unavailable")

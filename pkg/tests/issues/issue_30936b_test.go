@@ -34,9 +34,8 @@ const issue30936ConnectTemplate = "dump:111@tcp(127.0.0.1:%d)/?interpolateParams
 
 func issue30936Open(t *testing.T, c embed.Cluster, cn embed.ServiceOperator) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("mysql", fmt.Sprintf(
+	db := testutils.OpenMySQL(t, fmt.Sprintf(
 		issue30936ConnectTemplate, cn.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	return db
@@ -70,17 +69,16 @@ func TestIssue30936IndexPrefixSubPartMetadata(t *testing.T) {
 		dbName := testutils.GetDatabaseName(t)
 		schemaName := strings.ToLower(dbName)
 
-		writer, err := c.GetCNService(0)
-		require.NoError(t, err)
+		writer := testutils.RequireCN(t, c, 0)
 		stmt := issue30936Open(t, c, writer)
 		defer stmt.Close()
-		execSQLRequire(t, ctx, stmt, "create database `"+dbName+"`")
+		testutils.RequireExec(t, ctx, stmt, "create database `"+dbName+"`")
 		defer execSQLMaybe(t, ctx, stmt, "drop database if exists `"+dbName+"`")
 
 		// idx_v / idx_txt / idx_name retain prefixes; idx_full and the
 		// PRIMARY KEY index whole columns. The multibyte name pins the
 		// reported multibyte VARCHAR case against the prefix metadata.
-		execSQLRequire(t, ctx, stmt, "create table `"+dbName+"`.t30936pi ("+
+		testutils.RequireExec(t, ctx, stmt, "create table `"+dbName+"`.t30936pi ("+
 			"id int primary key,"+
 			"v varchar(64) default 'value',"+
 			"txt text,"+
@@ -89,7 +87,7 @@ func TestIssue30936IndexPrefixSubPartMetadata(t *testing.T) {
 			"key idx_txt (txt(100)),"+
 			"key idx_name (name(12)),"+
 			"key idx_full (v, name))")
-		execSQLRequire(t, ctx, stmt,
+		testutils.RequireExec(t, ctx, stmt,
 			"insert into `"+dbName+"`.t30936pi values (1, 'value', '中长文本值', '中中中中')")
 
 		expect := map[[2]string]sql.NullInt64{
@@ -116,8 +114,7 @@ order by index_name, seq_in_index`
 		showStatement := "show index from `" + dbName + "`.t30936pi"
 
 		for _, cnIdx := range []int{0, 1} {
-			cn, err := c.GetCNService(cnIdx)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, cnIdx)
 			db := issue30936Open(t, c, cn)
 			defer db.Close()
 
@@ -173,11 +170,10 @@ func TestIssue30936GeneratedExpressionMetadataLength(t *testing.T) {
 		dbName := testutils.GetDatabaseName(t)
 		schemaName := strings.ToLower(dbName)
 
-		writer, err := c.GetCNService(0)
-		require.NoError(t, err)
+		writer := testutils.RequireCN(t, c, 0)
 		stmt := issue30936Open(t, c, writer)
 		defer stmt.Close()
-		execSQLRequire(t, ctx, stmt, "create database `"+dbName+"`")
+		testutils.RequireExec(t, ctx, stmt, "create database `"+dbName+"`")
 		defer execSQLMaybe(t, ctx, stmt, "drop database if exists `"+dbName+"`")
 
 		blocks := make([]string, 12)
@@ -193,11 +189,11 @@ func TestIssue30936GeneratedExpressionMetadataLength(t *testing.T) {
 		headMarker := blocks[0]
 		tailMarker := blocks[len(blocks)-1]
 
-		execSQLRequire(t, ctx, stmt, "create table `"+dbName+"`.t30936gen ("+
+		testutils.RequireExec(t, ctx, stmt, "create table `"+dbName+"`.t30936gen ("+
 			"id int primary key,"+
 			"g varchar(2048) generated always as ("+longExpression+"),"+
 			"short varchar(16) generated always as (concat('ab','cd')))")
-		execSQLRequire(t, ctx, stmt,
+		testutils.RequireExec(t, ctx, stmt,
 			"insert into `"+dbName+"`.t30936gen (id) values (1)")
 
 		// The evaluated value never depended on metadata rendering; keep it
@@ -219,8 +215,7 @@ from information_schema.columns
 where table_schema = ? and table_name = 't30936gen'
 order by ordinal_position`
 		for _, cnIdx := range []int{0, 1} {
-			cn, err := c.GetCNService(cnIdx)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, cnIdx)
 			db := issue30936Open(t, c, cn)
 			defer db.Close()
 
@@ -267,14 +262,13 @@ func TestIssue30936DeclaredLabelEncodingBoundary(t *testing.T) {
 		dbName := testutils.GetDatabaseName(t)
 		schemaName := strings.ToLower(dbName)
 
-		writer, err := c.GetCNService(0)
-		require.NoError(t, err)
+		writer := testutils.RequireCN(t, c, 0)
 		stmt := issue30936Open(t, c, writer)
 		defer stmt.Close()
-		execSQLRequire(t, ctx, stmt, "create database `"+dbName+"`")
+		testutils.RequireExec(t, ctx, stmt, "create database `"+dbName+"`")
 		defer execSQLMaybe(t, ctx, stmt, "drop database if exists `"+dbName+"`")
 
-		execSQLRequire(t, ctx, stmt, "create table `"+dbName+"`.t30936eb ("+
+		testutils.RequireExec(t, ctx, stmt, "create table `"+dbName+"`.t30936eb ("+
 			"id int primary key,"+
 			"e_collide enum('a,b'),"+
 			"e_split enum('a','b'),"+
@@ -282,7 +276,7 @@ func TestIssue30936DeclaredLabelEncodingBoundary(t *testing.T) {
 
 		// A comma inside a SET member is the one declaration the encoding
 		// cannot survive; it must never reach the catalog.
-		_, err = stmt.ExecContext(ctx, "create table `"+dbName+"`.t30936eb_bad (s set('a,b'))")
+		_, err := stmt.ExecContext(ctx, "create table `"+dbName+"`.t30936eb_bad (s set('a,b'))")
 		require.Error(t, err, "SET('a,b') must be rejected at declaration")
 		require.Contains(t, err.Error(), "set member",
 			"the declaration rejection must name the offending set member")
@@ -299,8 +293,7 @@ from information_schema.columns
 where table_schema = ? and table_name = 't30936eb'
 and column_name in ('e_collide', 'e_split', 'e_control')`
 		for _, cnIdx := range []int{0, 1} {
-			cn, err := c.GetCNService(cnIdx)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, cnIdx)
 			db := issue30936Open(t, c, cn)
 			defer db.Close()
 
@@ -325,8 +318,7 @@ and column_name in ('e_collide', 'e_split', 'e_control')`
 
 		// SHOW CREATE preserves the distinction across both CNs.
 		for _, cnIdx := range []int{0, 1} {
-			cn, err := c.GetCNService(cnIdx)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, cnIdx)
 			db := issue30936Open(t, c, cn)
 			defer db.Close()
 

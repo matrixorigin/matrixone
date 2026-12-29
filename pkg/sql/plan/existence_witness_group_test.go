@@ -35,7 +35,7 @@ func TestUnequalWitnessScope(t *testing.T) {
 		{"large retained relation is not eliminated work", "a.l_suppkey <> b.l_suppkey and z.ps_partkey = a.l_partkey", 100, 2, 1000000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+			mock := newTestCompiler(t, false)
 			cache := NewStatsCache()
 			sql := probe
 			if tc.extraRows > 0 {

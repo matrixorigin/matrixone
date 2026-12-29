@@ -1,0 +1,1820 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const { tmpdir } = require('node:os');
+const { runInNewContext } = require('node:vm');
+const { controller, admit, publish } = require('./external-ci.cjs');
+const { verifyResults } = require('./change-scope.cjs');
+const { proveSync } = require('./sync-proof.cjs');
+
+const base = 'a'.repeat(40), head = 'b'.repeat(40), after = 'c'.repeat(40);
+const user = { type: 'User', id: 7, login: 'reviewer' };
+const bot = { type: 'Bot', id: 37929162, login: 'mergify[bot]' };
+const contributor = { id: 22, login: 'fork', type: 'User' };
+const created = '2026-12-26T10:01:01Z';
+
+function fixture() {
+  const repository = { id: 8, default_branch: 'main', full_name: 'pilot/test', private: false };
+  const pr = { number: 2, user: contributor, state: 'open', draft: false, base: { ref: 'main', sha: base, repo: repository },
+    head: { sha: head, ref: 'topic', repo: { id: 22, owner: contributor, name: 'test' } } };
+  const issue = { number: 2, url: 'https://api.github.com/repos/pilot/test/issues/2', pull_request: {} };
+  const comment = { id: 'IC_11', body: '/ok-to-test ' + head, author: { databaseId: user.id },
+    issue: { number: 2, repository: { databaseId: 8 } }, createdAt: created, updatedAt: created, lastEditedAt: null };
+  const payload = { repository, action: 'created', sender: user, issue, comment: {
+    node_id: comment.id, body: comment.body, user, created_at: created, updated_at: created, issue_url: issue.url } };
+  const context = { eventName: 'issue_comment', payload, repo: { owner: 'pilot', repo: 'test' }, runId: 31 };
+  const checks = [], signals = [], receipts = new Map();
+  const access = { permission: 'write', user };
+  const timeline = { pageInfo: { hasNextPage: false }, nodes: [] };
+  const api = {
+    pulls: { get: () => ({ data: structuredClone(pr) }) },
+    repos: {
+      compareCommitsWithBasehead: () => ({ data: { status: 'diverged' } }),
+      getCollaboratorPermissionLevel: ({ username }) => ({ data: username === contributor.login ?
+        { user: contributor, permission: 'read' } : access }),
+      getCommit: ({ ref }) => ({ data: { sha: ref, author: bot, committer: { id: 19864447 },
+        commit: { verification: { verified: true, reason: 'valid' } } } }),
+    },
+    checks: {
+      create: args => {
+        if (args.name === 'External CI request') {
+          const data = { ...args, app: { id: 15368 }, id: 101 + signals.length };
+          signals.push(data);
+          return { data };
+        }
+        checks.push({ ...args, app: { id: 15368 }, id: checks.length + 1 });
+      },
+      update: args => Object.assign(signals.find(s => s.id === args.check_run_id), args),
+      listForRef: ({ ref, page, per_page, check_name }) => {
+        const rows = [...signals, ...checks].filter(c => c.head_sha === ref && c.name === check_name);
+        return { data: { total_count: rows.length, check_runs: rows.slice((page - 1) * per_page, page * per_page) } };
+      },
+    },
+    actions: {
+      listWorkflowRuns: ({ workflow_id, event, head_sha }) => {
+        assert.equal(event, 'pull_request_target');
+        if (workflow_id === 'entrypoint.yaml' || workflow_id === 'external-ci-admission.yml')
+          return { data: { total_count: 0, workflow_runs: [] } };
+        assert.equal(workflow_id, 'approved-pr-ci.yml');
+        const runs = signals.filter(s => s.head_sha === head_sha).map(s => ({
+          event, head_sha, id: s.id - 11, run_attempt: 1, status: s.status,
+          display_title: 'CI label 2 ' + head_sha, created_at: s.started_at,
+          path: '.github/workflows/approved-pr-ci.yml', repository,
+          actor: bot, head_repository: pr.head.repo, head_branch: pr.head.ref,
+        }));
+        return { data: { total_count: runs.length, workflow_runs: runs } };
+      },
+      getWorkflowRun: ({ run_id }) => ({ data: { id: run_id, status: 'completed', repository,
+        created_at: created, actor: run_id === 31 ? user : bot, path: '.github/workflows/external-ci-admission.yml',
+        head_branch: 'main', run_attempt: 1, event: run_id === 31 ? 'issue_comment' : 'pull_request_target',
+        conclusion: 'success' } }),
+      listJobsForWorkflowRun: ({ run_id }) => ({ data: { jobs: [{ name: 'Admission receipt', conclusion: 'success',
+        steps: [{ name: 'Confirm ' + receipts.get(run_id), conclusion: 'success' }] }] } }),
+    },
+  };
+  const github = { rest: api, graphql(query, args) {
+    if (query.includes('query Command')) {
+      assert.equal(args.id, comment.id);
+      return { node: comment };
+    }
+    assert.match(query, /timelineItems.*since: .since.*itemTypes/);
+    assert.equal(args.number, 2);
+    assert.equal(Date.parse(args.since), Date.parse(comment.createdAt) - 1000);
+    return { repository: { pullRequest: { timelineItems: timeline } } };
+  } };
+  const options = { github, context,
+    env: { GITHUB_RUN_ATTEMPT: '1', GITHUB_REF: 'refs/heads/main', FORK_CI_REPOSITORY: '8', GITHUB_ACTOR_ID: String(user.id) },
+    core: { notice() {}, setOutput(key, value) { assert.equal(key, 'receipt'); receipts.set(context.runId, value); } },
+    now: () => Date.parse(created) + 1000, wait: async () => {}, proof: () => 'merge' };
+  function sync(next = after) {
+    const before = pr.head.sha;
+    pr.head.sha = next;
+    context.runId++;
+    options.env.GITHUB_ACTOR_ID = String(bot.id);
+    context.eventName = 'pull_request_target';
+    context.payload = { repository, action: 'synchronize', pull_request: structuredClone(pr),
+      before, after: next, sender: bot };
+  }
+  function label(runId = 90, event = {}) {
+    const payload = { repository, action: 'labeled', pull_request: structuredClone(pr),
+      sender: bot, label: { name: 'ci:run-approved' }, ...event };
+    return admit({ ...options, env: { ...options.env, GITHUB_ACTOR_ID: String(payload.sender.id) },
+      context: { ...context, eventName: 'pull_request_target', payload, runId } });
+  }
+  return { run: () => controller(options), sync, label, signals, options, context, api, checks, receipts, pr,
+    timeline, access, comment, event: payload.comment };
+}
+
+function writerPR({ action = 'opened', internal = false, owner = user, author = user, sender = user } = {}) {
+  const f = fixture();
+  const repository = f.pr.base.repo;
+  repository.full_name = 'matrixorigin/matrixone';
+  f.pr.user = author;
+  f.pr.head.repo = internal ? repository : { ...f.pr.head.repo, owner };
+  f.context.eventName = 'pull_request_target';
+  f.context.payload = { repository, action, sender, pull_request: structuredClone(f.pr),
+    ...(action === 'synchronize' ? { before: '1'.repeat(40), after: head } : {}) };
+  f.options.env.GITHUB_ACTOR_ID = String(sender.id);
+  f.options.wait = async () => assert.fail('unexpected receipt wait');
+  return { ...f, route: () => admit(f.options) };
+}
+
+for (const internal of [true, false]) {
+  for (const action of ['opened', 'synchronize']) {
+    test('writer ' + action + (internal ? ' on a base branch' : ' from a personal fork') + ' uses native CI', async () => {
+      const f = writerPR({ internal, action });
+      assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+      f.options.env.GITHUB_RUN_ATTEMPT = '2';
+      assert.equal(await f.route(), 'writer:' + f.pr.head.sha);
+      f.access.permission = 'read';
+      assert.equal(await f.route(), '');
+    });
+  }
+}
+
+for (const [name, change] of Object.entries({
+  'external author with a safe label': { author: contributor, owner: contributor, sender: contributor },
+  'maintainer updating an external fork': { author: contributor, owner: contributor, action: 'synchronize' },
+  'third-party push to a writer fork': { sender: contributor, action: 'synchronize' },
+  'writer opening another user’s branch': { owner: contributor },
+  'unprivileged user on the base repository': { internal: true, sender: contributor },
+})) test(name + ' cannot start privileged jobs', async () => {
+  const f = writerPR(change);
+  f.pr.labels = [{ name: 'safe-to-test' }];
+  assert.equal(await f.route(), '');
+  assert.equal(f.checks.length, 0);
+});
+
+test('a read-only collaborator cannot authorize their own fork on the control runner', async () => {
+  const f = writerPR({ action: 'synchronize' });
+  f.context.payload.pull_request.author_association = 'COLLABORATOR';
+  f.access.permission = 'read';
+  assert.equal(await f.route(), '');
+  assert.equal(f.checks.length, 0);
+  assert.equal(f.receipts.size, 0);
+});
+
+test('admission confirms the receipt on the deciding runner', () => {
+  const workflow = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  assert.deepEqual(workflow.split('\njobs:\n')[1].match(/^  [\w-]+:$/gm), ['  decide:']);
+  assert.match(workflow, /^    name: Admission receipt$/m);
+  assert.match(workflow, /^      - name: Confirm \$\{\{ steps\.admit\.outputs\.receipt \|\| 'admission' \}\}$/m);
+  assert.match(workflow, /^        if: steps\.admit\.outputs\.receipt != ''$/m);
+});
+
+test('a static receipt check requires the exact successful proof step', async () => {
+  for (const change of [
+    job => { job.name = 'decide'; },
+    job => { job.conclusion = 'skipped'; },
+    job => { delete job.steps; },
+    job => { job.steps[0].name += 'x'; },
+    job => { job.steps[0].conclusion = 'skipped'; },
+  ]) {
+    const f = fixture();
+    await f.run();
+    const list = f.api.actions.listJobsForWorkflowRun;
+    f.api.actions.listJobsForWorkflowRun = args => {
+      const result = list(args);
+      change(result.data.jobs[0]);
+      return result;
+    };
+    await assert.rejects(f.label(), /Missing controller receipt/);
+  }
+});
+
+test('a comment cannot start a second pipeline for the writer’s own revision', async () => {
+  const f = fixture();
+  f.pr.user = f.pr.head.repo.owner = user;
+  await assert.rejects(f.run(), /external fork/);
+  assert.equal(f.checks.length, 0);
+});
+
+function forkUpdate(f, change = {}) {
+  const ref = f.pr.head.sha;
+  const list = f.api.actions.listWorkflowRuns;
+  f.api.actions.listWorkflowRuns = args => {
+    const { data } = list(args);
+    if (args.workflow_id === 'entrypoint.yaml' && args.head_sha === ref) {
+      data.workflow_runs.push({ id: 80, event: 'pull_request_target', path: '.github/workflows/entrypoint.yaml',
+        repository: f.pr.base.repo, head_repository: f.pr.head.repo, head_branch: f.pr.head.ref,
+        head_sha: ref, display_title: 'PR #2 synchronize · reviewed change', actor: contributor,
+        status: 'completed', run_attempt: 1, ...change });
+      data.total_count++;
+    }
+    return { data };
+  };
+}
+
+test('a helper push to a writer fork requires the ordinary external approval for that revision', async () => {
+  const f = fixture();
+  f.pr.user = f.pr.head.repo.owner = user;
+  const helper = { type: 'User', login: 'helper', id: 51 };
+  const event = { action: 'synchronize', repository: f.pr.base.repo, sender: helper,
+    pull_request: structuredClone(f.pr), before: base, after: head };
+  const submission = { ...f.options, env: { ...f.options.env, GITHUB_ACTOR_ID: '51' },
+    context: { ...f.context, eventName: 'pull_request_target', payload: event, runId: 80 } };
+  assert.equal(await admit(submission), '');
+  forkUpdate(f, { actor: helper });
+  await f.run();
+  assert.equal(await f.label(), 'external:' + head);
+  assert.equal(await admit(submission), '');
+  assert.equal(await f.label(90, { action: 'ready_for_review', sender: user }), 'writer:' + head);
+  f.sync();
+  await f.run();
+  assert.equal(f.checks.length, 1);
+  assert.equal(await admit(f.options), 'writer:' + after);
+});
+
+function renew(f, command, time) {
+  const runId = f.context.runId + 1;
+  Object.assign(f.context, command, { runId });
+  f.options.env.GITHUB_ACTOR_ID = String(user.id);
+  const body = '/ok-to-test ' + f.pr.head.sha;
+  Object.assign(f.comment, { id: 'IC_12', createdAt: time, updatedAt: time, body });
+  Object.assign(f.context.payload.comment, { node_id: f.comment.id, created_at: time, updated_at: time, body });
+  const get = f.api.actions.getWorkflowRun;
+  f.api.actions.getWorkflowRun = args => args.run_id === runId ?
+    { data: { ...get(args).data, actor: user, event: 'issue_comment' } } : get(args);
+}
+
+test('an automatic writer revision or unrelated run cannot enable a second route', async () => {
+  for (const change of [
+    { actor: user }, { actor: bot }, { actor: null }, { actor: { type: 'User' } },
+    { display_title: 'PR #2 reopened · title' }, { display_title: 'PR #3 synchronize · title' },
+    { display_title: 'PR 2 synchronize · title' }, { head_repository: { id: 8 } },
+    { head_branch: 'unrelated' }, { head_sha: after }, { repository: { id: 9 } },
+    { event: 'pull_request' }, { path: '.github/workflows/other.yml' },
+  ]) {
+    const f = fixture();
+    f.pr.user = f.pr.head.repo.owner = user;
+    forkUpdate(f, change);
+    await assert.rejects(f.run(), /writer|external fork/);
+    assert.equal(f.signals.length, 0);
+  }
+  const f = fixture();
+  f.pr.user = f.pr.head.repo.owner = user;
+  forkUpdate(f);
+  forkUpdate(f, { id: 81, actor: user, display_title: 'PR #2 opened · title' });
+  await assert.rejects(f.run(), /writer|external fork/);
+  assert.equal(f.signals.length, 0);
+});
+
+for (const action of ['ready_for_review', 'reopened']) {
+  test('approval of a helper push is rejected while ' + action + ' CI is active', async () => {
+    const f = fixture();
+    f.pr.user = f.pr.head.repo.owner = user;
+    forkUpdate(f);
+    const run = { id: 81, actor: user, display_title: 'PR #2 ' + action + ' · title' };
+    forkUpdate(f, run);
+    for (const status of ['queued', 'in_progress']) {
+      run.status = status;
+      await assert.rejects(f.run(), /automatic CI/);
+      assert.equal(f.signals.length, 0);
+      assert.equal(f.checks.length, 0);
+    }
+    run.status = 'completed';
+    run.conclusion = 'cancelled';
+    await f.run();
+    assert.equal(await f.label(), 'external:' + head);
+  });
+}
+
+test('an outside fork can still be approved while its ready event is queued', async () => {
+  const f = fixture();
+  forkUpdate(f, { display_title: 'PR #2 ready_for_review · title', status: 'queued', actor: user });
+  await f.run();
+  assert.equal(await f.label(), 'external:' + head);
+});
+
+test('an external submission with no original workflow can start ALL CI on the selected repository', async () => {
+  const f = fixture();
+  const repo = f.pr.base.repo;
+  repo.full_name = 'matrixorigin/matrixone';
+  f.context.payload.issue.url = f.event.issue_url = 'https://api.github.com/repos/matrixorigin/matrixone/issues/2';
+  await f.run();
+  assert.equal(JSON.parse(f.checks[0].output.summary).route, 'external');
+  assert.equal(await f.label(), 'external:' + head);
+  f.sync();
+  await f.run();
+  assert.equal(await admit(f.options), 'external:' + after);
+  assert.equal(f.signals.length, 1);
+});
+
+test('an approval can start exactly the first matching Mergify run, even on retry', async () => {
+  const f = fixture();
+  await f.run();
+  assert.equal(f.signals[0].conclusion, 'success');
+  assert.equal(JSON.parse(f.checks[0].output.summary).entry, 90);
+  assert.equal(await f.label(89), '');
+  assert.equal(await f.label(90, { sender: user }), '');
+  assert.equal(await f.label(90, { label: { name: 'safe-to-test' } }), '');
+  assert.equal(await f.label(90, { action: 'unlabeled' }), '');
+  await assert.rejects(f.label(91), /matching approval/);
+  f.options.env.GITHUB_RUN_ATTEMPT = '2';
+  assert.equal(await f.label(), 'external:' + head);
+  f.access.permission = 'read';
+  await assert.rejects(f.label(), /write access/);
+  f.access.permission = 'write';
+  f.comment.lastEditedAt = created;
+  await assert.rejects(f.label(), /unedited/);
+  f.comment.lastEditedAt = null;
+  f.options.now = () => Date.parse(created) + 86400000;
+  await assert.rejects(f.label(), /expired/);
+});
+
+test('label preflight waits for its own successful receipt without blocking the controller', async () => {
+  const f = fixture();
+  let polls = 0;
+  f.options.wait = async () => {
+    polls++;
+    await controller({ ...f.options, wait: async () => {} });
+  };
+  assert.equal(await f.label(), 'external:' + head);
+  assert.equal(polls, 1);
+  f.receipts.clear();
+  await assert.rejects(f.label(), /receipt/);
+});
+
+for (const [name, change] of Object.entries({
+  'other workflow': r => { r.path = '.github/workflows/other.yml'; },
+  'native workflow with a label title': r => { r.path = '.github/workflows/entrypoint.yaml'; },
+  'approval workflow with a native title': r => { r.display_title = 'PR #2 synchronize · test'; },
+  'different actor': r => { r.actor = user; },
+  'wrong fork': r => { r.head_repository = { id: 9 }; },
+  'wrong PR': r => { r.display_title = 'CI label 3 ' + head; },
+  'late previous run': r => { r.created_at = created; },
+  'rerun': r => { r.run_attempt = 2; },
+  'completed run': r => { r.status = 'completed'; },
+  'two matches': (r, data) => { data.workflow_runs.push({ ...r, id: 91 }); data.total_count++; },
+  'incomplete history': (_, data) => { data.total_count++; },
+})) test('no admission for ' + name + ' during label delivery', async () => {
+  const f = fixture();
+  const list = f.api.actions.listWorkflowRuns;
+  f.api.actions.listWorkflowRuns = args => {
+    const { data } = list(args);
+    if (data.total_count) change(data.workflow_runs[0], data);
+    return { data };
+  };
+  await assert.rejects(f.run(), /trigger CI|one new|Incomplete/);
+  assert.equal(f.signals[0].conclusion, 'failure');
+  assert.equal(f.checks.length, 0);
+  assert.equal(f.receipts.size, 0);
+});
+
+function labelHistory(f, count, mutate = () => {}) {
+  const list = f.api.actions.listWorkflowRuns;
+  const ignored = Array.from({ length: count }, (_, i) => ({
+    id: 1000 + i, event: 'pull_request_target', head_sha: head, status: 'completed',
+    path: '.github/workflows/approved-pr-ci.yml', display_title: 'CI label ignored', actor: bot,
+    repository: f.pr.base.repo, head_repository: f.pr.head.repo, head_branch: f.pr.head.ref,
+  }));
+  f.api.actions.listWorkflowRuns = args => {
+    if (args.workflow_id !== 'approved-pr-ci.yml') return list(args);
+    const rows = [...ignored, ...list(args).data.workflow_runs];
+    const offset = ((args.page ?? 1) - 1) * args.per_page;
+    const data = { total_count: rows.length, workflow_runs: rows.slice(offset, offset + args.per_page) };
+    mutate(data, args.page);
+    return { data };
+  };
+}
+
+test('ordinary label history cannot hide a new approval or an active earlier run', async () => {
+  for (const count of [99, 100, 101, 999]) {
+    const f = fixture();
+    labelHistory(f, count);
+    await f.run();
+    assert.equal(await f.label(), 'external:' + head);
+  }
+  const f = fixture();
+  activeRun(f, 'CI label 2 ' + head);
+  labelHistory(f, 100);
+  await assert.rejects(f.run(), /previous CI request/);
+  assert.equal(f.signals.length, 0);
+});
+
+test('incomplete, overlapping, changing or excessive label history grants nothing', async () => {
+  for (const change of [
+    data => { data.workflow_runs.pop(); },
+    data => { data.workflow_runs[0].id = 1000; },
+    data => { data.total_count++; },
+  ]) {
+    const f = fixture();
+    labelHistory(f, 100, (data, page) => {
+      if (page === 2) change(data);
+    });
+    await assert.rejects(f.run(), /history/);
+    assert.equal(f.signals[0].conclusion, 'failure');
+    assert.equal(f.receipts.size, 0);
+  }
+  const full = fixture();
+  labelHistory(full, 1000);
+  await assert.rejects(full.run(), /exceeds the admission limit/);
+  assert.equal(full.signals[0].conclusion, 'failure');
+  assert.equal(full.receipts.size, 0);
+});
+
+test('a missing wake-up fails within twelve polls, and an uncleared label blocks a second request', async () => {
+  const f = fixture();
+  let elapsed = 0;
+  f.options.wait = async ms => { elapsed += ms; };
+  f.api.actions.listWorkflowRuns = () => ({ data: { workflow_runs: [], total_count: 0 } });
+  await assert.rejects(f.run(), /Mergify/);
+  assert.equal(elapsed, 120000);
+  assert.equal(f.signals[0].conclusion, 'failure');
+  f.pr.labels = [{ name: 'ci:run-approved' }];
+  await assert.rejects(f.run(), /label to clear/);
+  assert.equal(f.signals.length, 1);
+});
+
+test('only stopped requests can be cleared and cleanup cannot itself authorize CI', async () => {
+  const f = fixture();
+  await f.run();
+  f.signals[0].status = 'in_progress';
+  f.checks.length = 0;
+  f.receipts.clear();
+  f.context.runId++;
+  const get = f.api.actions.getWorkflowRun;
+  f.api.actions.getWorkflowRun = args => ({ data: { ...get(args).data, status: 'in_progress' } });
+  await assert.rejects(f.run(), /previous CI request/);
+  assert.equal(f.signals[0].status, 'in_progress');
+  f.api.actions.getWorkflowRun = get;
+  await assert.rejects(f.run(), /Cleared a stopped/);
+  assert.equal(f.signals[0].conclusion, 'cancelled');
+  assert.equal(f.receipts.size, 0);
+});
+
+function activeRun(f, display_title) {
+  const list = f.api.actions.listWorkflowRuns;
+  f.api.actions.listWorkflowRuns = args => {
+    const { data } = list(args);
+    const workflow = display_title.startsWith('CI label ') ? 'approved-pr-ci.yml' : 'entrypoint.yaml';
+    if (args.workflow_id !== workflow) return { data };
+    data.workflow_runs.push({ id: 88, path: '.github/workflows/' + workflow, actor: bot,
+      head_repository: f.pr.head.repo, repository: f.pr.base.repo, head_branch: f.pr.head.ref,
+      head_sha: f.pr.head.sha, display_title, status: 'in_progress', event: 'pull_request_target' });
+    data.total_count++;
+    return { data };
+  };
+}
+
+test('a fresh command can replace a waiting sync and only its selected run may start', async () => {
+  const f = fixture();
+  const command = structuredClone(f.context);
+  f.sync();
+  const sync = structuredClone(f.context);
+  activeRun(f, 'PR #2 synchronize · merged main');
+  Object.assign(f.context, command);
+  f.options.env.GITHUB_ACTOR_ID = String(user.id);
+  f.context.payload.comment.body = f.comment.body = '/ok-to-test ' + after;
+  await f.run();
+  assert.equal(await f.label(), 'external:' + after);
+  Object.assign(f.context, sync);
+  f.options.env.GITHUB_ACTOR_ID = String(bot.id);
+  f.options.wait = async () => assert.fail('a late sync must yield immediately');
+  await f.run();
+  assert.equal(f.checks.length, 1);
+  assert.equal(await admit(f.options), '');
+  assert.equal(await f.label(), 'external:' + after);
+});
+
+test('a second comment cannot displace an active label run', async () => {
+  const label = fixture();
+  activeRun(label, 'CI label 2 ' + head);
+  await assert.rejects(label.run(), /previous CI request/);
+  assert.equal(label.signals.length, 0);
+});
+
+for (const failed of [false, true]) test(failed ?
+  'a failed sync publisher does not block a fresh approval' :
+  'a second comment cannot displace an admitted sync', async () => {
+  const f = fixture();
+  const command = structuredClone(f.context);
+  await f.run();
+  f.sync();
+  await f.run();
+  activeRun(f, 'PR #2 synchronize · merged main');
+  Object.assign(f.context, command, { runId: 33 });
+  f.options.env.GITHUB_ACTOR_ID = String(user.id);
+  f.context.payload.comment.node_id = f.comment.id = 'IC_12';
+  f.context.payload.comment.body = f.comment.body = '/ok-to-test ' + after;
+  if (failed) {
+    const get = f.api.actions.getWorkflowRun;
+    f.api.actions.getWorkflowRun = args => ({ data: { ...get(args).data, conclusion: 'failure' } });
+    await f.run();
+    assert.equal(f.signals.length, 2);
+    assert.equal(JSON.parse(f.checks.at(-1).output.summary).entry, 91);
+  } else {
+    await assert.rejects(f.run(), /previous CI request/);
+    assert.equal(f.signals.length, 1);
+  }
+});
+
+test('a head change or revoked command while the app is delivering cannot mint a receipt', async () => {
+  for (const change of [
+    f => { f.pr.head.sha = after; },
+    f => { f.comment.lastEditedAt = created; },
+    f => { f.access.permission = 'read'; },
+  ]) {
+    const f = fixture();
+    f.options.wait = async () => change(f);
+    await assert.rejects(f.run(), /changed|unedited|write access/);
+    assert.equal(f.receipts.size, 0);
+    assert.equal(f.checks.length, 0);
+  }
+});
+
+test('new commits on main do not invalidate the tested head, but a rewritten base or a push does', async () => {
+  for (const outside of [true, false]) {
+    const f = outside ? fixture() : writerPR();
+    if (outside) await f.run();
+    const event = { pull_request: structuredClone(f.pr) };
+    const decision = () => outside ? f.label(90, event) : f.route();
+    const admitted = await decision();
+    assert.equal(admitted, (outside ? 'external:' : 'writer:') + head);
+    f.pr.base.sha = after;
+    let status = 'ahead';
+    f.api.repos.compareCommitsWithBasehead = ({ basehead }) => {
+      assert.equal(basehead, base + '...' + after);
+      return { data: { status, merge_base_commit: { sha: base } } };
+    };
+    assert.equal(await decision(), admitted);
+    status = 'diverged';
+    await assert.rejects(decision(), /changed/);
+    status = 'ahead';
+    f.pr.head.sha = '1'.repeat(40);
+    await assert.rejects(decision(), /changed/);
+  }
+});
+
+function allowAdvance(f, from, to) {
+  f.api.repos.compareCommitsWithBasehead = ({ basehead }) => {
+    assert.equal(basehead, from + '...' + to);
+    return { data: { status: 'ahead', merge_base_commit: { sha: from } } };
+  };
+}
+
+for (const action of ['ready_for_review', 'reopened']) {
+  test(action + ' reuses a writer submission only across a proven main advance', async () => {
+    const f = writerPR();
+    f.pr.base.sha = after;
+    f.context.payload.action = action;
+    await assert.rejects(f.route(), /base changed/);
+    allowAdvance(f, base, after);
+    assert.equal(await f.route(), 'writer:' + head);
+  });
+}
+
+for (const sync of [false, true]) {
+  test('main advancing during ' + (sync ? 'merge proof' : 'approval delivery') + ' preserves the event base', async () => {
+    for (const valid of [true, false]) {
+      const f = fixture();
+      const nextBase = 'd'.repeat(40);
+      if (valid) allowAdvance(f, base, nextBase);
+      if (sync) {
+        await f.run();
+        f.sync();
+        f.options.proof = () => { f.pr.base.sha = nextBase; return 'merge'; };
+      } else {
+        f.options.wait = async () => { f.pr.base.sha = nextBase; };
+      }
+      if (!valid) {
+        await assert.rejects(f.run(), /base changed/);
+        assert.equal(f.receipts.size, sync ? 1 : 0);
+        continue;
+      }
+      await f.run();
+      const grant = JSON.parse(f.checks.at(-1).output.summary);
+      assert.equal(grant.base, base);
+      assert.equal(grant.historyOnly, false);
+      assert.equal(sync ? await admit(f.options) : await f.label(), 'external:' + f.pr.head.sha);
+    }
+  });
+}
+
+test('routing fails closed for missing input, wrong repository, stale PR or unavailable permissions', async () => {
+  for (const mutate of [
+    f => { delete f.options.env.FORK_CI_REPOSITORY; },
+    f => { f.options.env.FORK_CI_REPOSITORY = '08'; },
+    f => { f.pr.head.sha = after; },
+    f => { f.pr.base.sha = after; },
+    f => { f.pr.head.repo.id++; },
+    f => { f.api.repos.getCollaboratorPermissionLevel = () => { throw Error('API unavailable'); }; },
+  ]) {
+    const f = writerPR();
+    mutate(f);
+    await assert.rejects(f.route());
+    assert.equal(f.checks.length, 0);
+  }
+  const f = writerPR();
+  f.options.env.GITHUB_ACTOR_ID = '777';
+  assert.equal(await f.route(), '');
+  await assert.rejects(f.run(), /actor/);
+});
+
+
+const updater = { id: 51, login: 'updater', type: 'User' };
+
+for (const sender of [updater, bot]) {
+  test(sender.login + ' can update a writer fork without any admission history', async () => {
+    const f = writerPR({ action: 'synchronize', sender });
+    const access = { user: updater, permission: 'maintain' };
+    const get = f.api.repos.getCollaboratorPermissionLevel;
+    f.api.repos.getCollaboratorPermissionLevel = args => args.username === updater.login ? { data: access } : get(args);
+    f.api.checks.listForRef = f.api.actions.listWorkflowRuns = f.api.actions.getWorkflowRun =
+      () => assert.fail('writer CI must not depend on prior jobs or receipts');
+    f.options.proof = () => assert.fail('unexpected external proof');
+    assert.equal(await f.route(), 'writer:' + head);
+    if (sender === bot) {
+      await f.run();
+      assert.equal(f.checks.length, 0);
+    }
+    f.options.env.GITHUB_RUN_ATTEMPT = '2';
+    assert.equal(await f.route(), 'writer:' + head);
+    if (sender === updater) {
+      access.permission = 'read';
+      assert.equal(await f.route(), '');
+      access.permission = 'write';
+    }
+    f.access.permission = 'read';
+    if (sender === bot) {
+      f.api.checks.listForRef = () => ({ data: { total_count: 0, check_runs: [] } });
+      f.api.repos.getCommit = ({ ref }) => ({ data: { sha: ref, author: user } });
+    }
+    assert.equal(await f.route(), '');
+  });
+}
+
+for (const action of ['reopened', 'ready_for_review']) {
+  test(action + ' requires a current writer and a trusted source', async () => {
+    assert.equal(await writerPR({ action }).route(), 'writer:' + head);
+    for (const change of [{ sender: contributor }, { owner: contributor }, { sender: bot }])
+      assert.equal(await writerPR({ action, ...change }).route(), '');
+  });
+}
+
+test('only an authenticated sync of the event head can run on a writer branch', async () => {
+  for (const change of [
+    f => { f.context.payload.after = after; },
+    f => { f.context.payload.before = head; },
+    f => { f.options.env.GITHUB_ACTOR_ID = '42'; },
+    f => { f.context.payload.sender = { ...bot, id: 42 }; },
+    f => { f.context.payload.sender = { ...bot, login: 'another[bot]' }; },
+  ]) {
+    const f = writerPR({ action: 'synchronize', sender: bot });
+    change(f);
+    assert.equal(await f.route(), '');
+  }
+});
+
+test('only a fork sync by Mergify schedules an external proof alongside preflight', () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  const entry = fs.readFileSync(path.join(__dirname, '../workflows/entrypoint.yaml'), 'utf8');
+  assert.match(yaml, /pull_request_target:\n    types: \[synchronize\]/);
+  const decide = yaml.split('  decide:')[1];
+  const condition = decide.split('if: >-')[1].split('runs-on:')[0];
+  const runner = job => job.match(/^    runs-on: (?:>-\s*)?\$\{\{ ([\s\S]*?) \}\}$/m)[1];
+  const preflight = runner(entry.split('  preflight:')[1]);
+  const receipt = runner(decide);
+  for (const [action, sender, internal, proof] of [
+    ['opened', user, false, false], ['synchronize', user, false, false],
+    ['synchronize', updater, false, false], ['synchronize', contributor, false, false],
+    ['synchronize', bot, false, true], ['synchronize', bot, true, false],
+    ['labeled', bot, false, false], ['reopened', user, false, false], ['ready_for_review', user, false, false],
+  ]) {
+    const event = { action, sender, pull_request: { user, head: { repo: { id: internal ? 8 : 22 } } } };
+    const github = { event, event_name: 'pull_request_target', repository_id: '8',
+      base_ref: 'main', run_attempt: 1, ref: 'refs/heads/main' };
+    for (const label of ['control', '', undefined]) {
+      const vars = { CI_CONTROL_RUNNER_LABEL: label, FORK_CI_REPOSITORY: '8' };
+      const enabled = action === 'synchronize' && runInNewContext('(' + condition + ')', { github, vars });
+      assert.equal(enabled, proof);
+      if (proof) assert.equal(runInNewContext(receipt, { github, vars }), 'ubuntu-latest');
+      const select = overrides => runInNewContext(preflight, { github: { ...github, ...overrides }, vars });
+      assert.equal(select({}), proof ? 'ubuntu-latest' : label || 'ubuntu-latest');
+      assert.equal(select({ base_ref: '4.2-dev' }), label || 'ubuntu-latest');
+      assert.equal(select({ repository_id: '9' }), label || 'ubuntu-latest');
+      assert.equal(runInNewContext(receipt, { github: { event_name: 'issue_comment' }, vars }), label || 'ubuntu-latest');
+    }
+  }
+  assert.match(yaml, /Bound the proof filesystem\n        if: github.event_name == 'pull_request_target'/);
+  assert.match(yaml, /timeout-minutes: 5/);
+  assert.match(yaml, /size=2G,nosuid,nodev,noexec,uid=\$\(id -u\),mode=0700/);
+});
+
+test('a successful controller can precede visibility of its receipt job and step', async () => {
+  const f = fixture();
+  await f.run();
+  const list = f.api.actions.listJobsForWorkflowRun;
+  let polls = 0;
+  f.api.actions.listJobsForWorkflowRun = args => {
+    const result = list(args);
+    if (polls === 0) result.data.jobs = [];
+    if (polls === 1) result.data.jobs[0].steps = [];
+    return result;
+  };
+  f.options.wait = async ms => {
+    assert.equal(ms, 3000);
+    polls++;
+  };
+  assert.equal(await f.label(), 'external:' + head);
+  assert.equal(polls, 2);
+});
+
+for (const [name, retries] of [['missing', 2], ['replaced', 1], ['mismatched', 0], ['failed', 0]]) {
+  test('receipt confirmation stops on a ' + name + ' proof', async () => {
+    const f = fixture();
+    await f.run();
+    const list = f.api.actions.listJobsForWorkflowRun;
+    f.api.actions.listJobsForWorkflowRun = args => {
+      const result = list(args);
+      const step = result.data.jobs[0].steps[0];
+      if (name === 'mismatched') step.name += 'x';
+      else if (name === 'failed') step.conclusion = 'failure';
+      else result.data.jobs = [];
+      return result;
+    };
+    let polls = 0;
+    f.options.wait = async () => {
+      if (name === 'replaced') f.checks[0].id++;
+      polls++;
+    };
+    await assert.rejects(f.label(), /Missing controller receipt/);
+    assert.equal(polls, retries);
+  });
+}
+
+test('a fork changing owners while admission is in progress cannot retain the grant', async () => {
+  const f = writerPR();
+  f.api.repos.getCollaboratorPermissionLevel = () => {
+    f.pr.head.repo.owner = contributor;
+    return { data: f.access };
+  };
+  await assert.rejects(f.route(), /changed/);
+  assert.equal(f.checks.length, 0);
+});
+
+
+async function pendingSync() {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  const run = { event: 'pull_request_target', id: f.context.runId, actor: bot, head_sha: after,
+    head_branch: f.pr.head.ref, head_repository: f.pr.head.repo, repository: f.pr.base.repo,
+    run_attempt: 1, path: '.github/workflows/external-ci-admission.yml', display_title: 'CI admission PR 2',
+    status: 'queued', conclusion: null };
+  const runs = [run];
+  f.api.actions.listWorkflowRuns = () => ({ data: { total_count: runs.length, workflow_runs: runs } });
+  return { f: { ...f, runs, route: () => admit(f.options) }, run };
+}
+
+for (const status of ['queued', 'in_progress']) {
+  test('preflight defers a sync with ' + status + ' admission until a full rerun', async () => {
+    const { f, run } = await pendingSync();
+    run.status = status;
+    let elapsed = 0, message;
+    f.options.wait = async ms => { elapsed += ms; };
+    f.options.onPending = text => { message = text; };
+    assert.equal(await f.route(), '');
+    assert.equal(elapsed, 240000);
+    assert.match(message, new RegExp('/actions/runs/' + run.id));
+    assert.match(message, /Re-run all jobs/);
+    assert.doesNotMatch(message, /push|ok-to-test/i);
+    assert.equal(f.checks.length, 1);
+
+    await f.run();
+    f.options.env.GITHUB_RUN_ATTEMPT = '2';
+    f.options.wait = async () => assert.fail('receipt is ready');
+    assert.equal(await f.route(), 'external:' + f.pr.head.sha);
+  });
+}
+
+for (const [state, error] of [
+  ['pending'], ['not visible'], ['missing', /No matching approval/],
+  ['still pending', /No matching approval/], ['different run', /No matching approval/],
+  ['replaced', /receipt changed/], ['wrong digest', /Missing controller receipt/],
+  ['missing step', /Missing controller receipt/], ['superseded head', /PR changed/],
+]) {
+  test('receipt verification when admission finishes at the deadline: ' + state, async () => {
+    const { f, run } = await pendingSync();
+    await f.run();
+    const hidden = ['not visible', 'missing', 'different run'].includes(state) && f.checks.pop();
+    let elapsed = 0, lookups = 0;
+    f.options.wait = async ms => { elapsed += ms; };
+    const get = f.api.actions.getWorkflowRun;
+    f.api.actions.getWorkflowRun = args => {
+      const { data } = get(args);
+      if (!lookups || state === 'still pending') return { data: { ...data, status: 'in_progress', conclusion: null } };
+      return { data };
+    };
+    const list = f.api.actions.listWorkflowRuns;
+    f.api.actions.listWorkflowRuns = args => {
+      assert.equal(++lookups, 1);
+      Object.assign(run, { status: 'completed', conclusion: 'success' });
+      if (state === 'not visible' || state === 'different run') f.checks.push(hidden);
+      if (state === 'different run') run.id++;
+      if (state === 'replaced') f.checks.at(-1).id++;
+      if (state === 'wrong digest') f.receipts.set(run.id, 'wrong');
+      if (state === 'missing step') f.api.actions.listJobsForWorkflowRun = () => ({ data: { jobs: [] } });
+      if (state === 'superseded head') f.pr.head.sha = 'd'.repeat(40);
+      return list(args);
+    };
+    if (error) await assert.rejects(f.route(), error);
+    else assert.equal(await f.route(), 'external:' + f.pr.head.sha);
+    assert.equal(elapsed, 240000);
+    assert.equal(lookups, 1);
+  });
+}
+
+test('an unrelated or ambiguous admission cannot turn missing evidence into a queue notice', async () => {
+  for (const change of [
+    { display_title: 'CI admission PR 22' }, { head_branch: 'another' }, { head_repository: { id: 44 } },
+    { head_sha: head }, { actor: user }, { run_attempt: 2 }, { status: 'unknown' },
+  ]) {
+    const { f, run } = await pendingSync();
+    Object.assign(run, change);
+    f.options.onPending = () => assert.fail('unrelated run');
+    await assert.rejects(f.route(), /No matching approval/);
+  }
+  const { f, run } = await pendingSync();
+  f.runs.push({ ...run, id: run.id + 1 });
+  await assert.rejects(f.route(), /Multiple admission runs/);
+});
+
+test('preflight reports a failed controller separately from a missing receipt', async () => {
+  const { f, run } = await pendingSync();
+  Object.assign(run, { status: 'completed', conclusion: 'failure' });
+  await assert.rejects(f.route(), /admission.*failure.*actions\/runs\//i);
+});
+
+for (const [name, mutate] of Object.entries({
+  'invalid signature': c => { c.commit.verification.verified = false; },
+  'unsigned commit': c => { delete c.commit.verification; },
+  'different GitHub signer': c => { c.committer.id++; },
+  'different merge author': c => { c.author = contributor; },
+  'wrong commit': c => { c.sha = head; },
+})) test('external Mergify admission rejects ' + name, async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  const get = f.api.repos.getCommit;
+  f.api.repos.getCommit = args => {
+    const result = get(args);
+    mutate(result.data);
+    return result;
+  };
+  f.options.proof = () => assert.fail('unverified bot must be rejected before Git work');
+  await assert.rejects(f.run(), /GitHub-verified/);
+  assert.equal(f.checks.length, 1);
+});
+
+test('maintainer approval and two verified updates keep expiry and distinct head checks', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  await f.run();
+  f.sync('d'.repeat(40));
+  await f.run();
+  const results = f.checks.map(c => JSON.parse(c.output.summary));
+  assert.deepEqual(results.map(g => g.depth), [0,1,2]);
+  assert.ok(results.every(g => g.issued === Date.parse(created)));
+  assert.equal(new Set(f.checks.map(c => c.head_sha)).size, 3);
+  assert.ok(f.checks.every(c => c.name !== 'CI Required'));
+});
+
+test('the lifecycle query excludes ordinary discussion and old closures', async () => {
+  const f = fixture();
+  const read = f.options.github.graphql;
+  let queried = false;
+  f.options.github.graphql = (query, args) => {
+    if (query.includes('query Lifecycle')) {
+      queried = true;
+      assert.match(query, /CLOSED_EVENT, BASE_REF_CHANGED_EVENT, CONVERT_TO_DRAFT_EVENT, HEAD_REF_FORCE_PUSHED_EVENT/);
+      f.timeline.nodes.push({ createdAt: '2026-12-26T10:01:00Z' });
+    }
+    return read(query, args);
+  };
+  await f.run();
+  assert.ok(queried);
+  assert.equal(f.checks.length, 1);
+});
+
+for (const [name, change] of Object.entries({
+  'read access': f => { f.access.permission = 'read'; },
+  'edited comment': f => { f.comment.lastEditedAt = created; },
+  'edited event': f => { f.context.payload.action = 'edited'; },
+  'missing author': f => { f.comment.author = null; },
+  'extra command': f => { f.event.body += '\nmore'; },
+  'missing SHA': f => { f.event.body = '/ok-to-test'; },
+  'short SHA': f => { f.event.body = '/ok-to-test ' + head.slice(0, 12); },
+  'different live command': f => { f.comment.body = '/ok-to-test ' + after; },
+  'wrong run attempt': f => { f.options.env.GITHUB_RUN_ATTEMPT = '2'; },
+  'wrong repository selector': f => { f.options.env.FORK_CI_REPOSITORY = '9'; },
+  'non-numeric selector': f => { f.options.env.FORK_CI_REPOSITORY = 'test'; },
+  'non-fork PR': f => { f.pr.head.repo = f.pr.base.repo; },
+  'private pilot': f => { f.pr.base.repo.private = true; },
+  'issue instead of PR': f => { delete f.context.payload.issue.pull_request; },
+  'comment URL mismatch': f => { f.event.issue_url += '0'; },
+  'comment on another PR': f => { f.comment.issue.number++; },
+  'different base repository': f => { f.comment.issue.repository.databaseId++; },
+  'different author': f => { f.comment.author.databaseId++; },
+  'different sender': f => { f.context.payload.sender = { ...user, id: 19 }; },
+  'bot command': f => { f.context.payload.sender = f.event.user = bot; },
+  'mismatched creation time': f => { f.comment.createdAt = '2026-12-26T10:01:00Z'; },
+  'different comment node': f => { f.comment.id = 'IC_12'; },
+  'review approval': f => { f.context.eventName = 'pull_request_review'; },
+  'ordinary comment': f => { f.event.body = 'Looks good'; },
+  'untrusted command ref': f => { f.options.env.GITHUB_REF = 'refs/heads/topic'; },
+  'retargeted PR': f => { f.pr.base.ref = 'release'; },
+  'draft PR': f => { f.pr.draft = true; },
+  'missing original SHA': f => { f.pr.head.sha = null; },
+  'stale SHA': f => { f.pr.head.sha = after; },
+  'partial history': f => { f.timeline.pageInfo.hasNextPage = true; },
+  'closed and reopened': f => { f.timeline.nodes.push({ event: 'closed', createdAt: created }); },
+  'permission service failure': f => { f.api.repos.getCollaboratorPermissionLevel = () => { throw Error('503'); }; },
+  'race before publication': f => { f.api.checks.listForRef = () => {
+    f.pr.head.sha = after;
+    return { data: { total_count: 0, check_runs: [] } };
+  }; },
+})) test('reject ' + name, async () => {
+  const f = fixture();
+  change(f);
+  await assert.rejects(f.run());
+  assert.equal(f.checks.length, 0);
+});
+
+for (const [name, change] of Object.entries({
+  'different bot name': f => { f.context.payload.sender = { ...bot, login: 'other[bot]' }; },
+  'different bot type': f => { f.context.payload.sender = { ...bot, type: 'User' }; },
+  'forged bot': f => { f.context.payload.sender = { ...bot, id: 2 }; },
+  'external force push': f => { f.timeline.nodes.push({event: 'head_ref_force_pushed', actor: user, createdAt: created}); },
+  'bot force push': f => { f.timeline.nodes.push({ createdAt: created, actor: { databaseId: bot.id } }); },
+  'changed original command': f => { f.comment.body = '/ok-to-test ' + after; },
+  'changed PR identity': f => { f.context.payload.pull_request.head.repo.id++; },
+  'different event head': f => { f.context.payload.after = head; },
+  'revocation during proof': f => {
+    f.options.proof = () => { f.comment.lastEditedAt = created; return 'merge'; };
+  },
+  'permission loss during proof': f => {
+    f.options.proof = () => { f.access.permission = 'read'; return 'merge'; };
+  },
+  'revoked writer': f => { f.access.permission = 'read'; },
+  'missing receipt': f => f.receipts.clear(),
+  'forged summary': f => { f.checks[0].output.summary += ' '; },
+  'deleted command': f => {
+    const read = f.options.github.graphql;
+    f.options.github.graphql = (q, args) => q.includes('query Command') ? { node: null } : read(q, args);
+  },
+  'unexpected proof result': f => { f.options.proof = () => 'rebase'; },
+  'old policy': f => {
+    const output = f.checks[0].output;
+    output.summary = JSON.stringify({ ...JSON.parse(output.summary), version: 'other' });
+  },
+  'different branch': f => { f.pr.head.ref = 'other'; },
+  'expiry': f => { f.options.now = () => Date.parse(created) + 86400000; },
+  'unverified tree': f => { f.options.proof = () => { throw Error('conflict'); }; },
+})) test('cannot inherit after ' + name, async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  change(f);
+  await assert.rejects(f.run());
+  assert.equal(f.checks.length, 1);
+});
+
+test('other PRs sharing the same commit cannot shadow the matching receipt', async () => {
+  const f = fixture();
+  await f.run();
+  const other = structuredClone(f.checks[0]);
+  other.id++;
+  other.output.summary = JSON.stringify({ ...JSON.parse(other.output.summary), key: 'another PR' });
+  f.checks.push(other);
+  f.sync();
+  await f.run();
+  assert.equal(JSON.parse(f.checks.at(-1).output.summary).predecessor, 31);
+});
+
+for (const delay of [2, 13]) test('receipt pending for ' + delay + ' polls', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  const get = f.api.actions.getWorkflowRun;
+  let waits = 0;
+  f.options.wait = async ms => { assert.equal(ms, 10000); waits++; };
+  f.api.actions.getWorkflowRun = args => waits < delay ?
+    { data: { ...get(args).data, status: 'in_progress', conclusion: null } } : get(args);
+  if (delay > 12) {
+    await assert.rejects(f.run(), /No prior grant/);
+    assert.equal(f.checks.length, 1);
+  } else {
+    await f.run();
+    assert.equal(f.checks.length, 2);
+  }
+  assert.equal(waits, Math.min(12, delay));
+});
+
+test('invalid issuing workflow metadata stops inheritance without waiting', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  const get = f.api.actions.getWorkflowRun;
+  f.api.actions.getWorkflowRun = args => ({ data: { ...get(args).data, status: 'queued', run_attempt: 2 } });
+  f.options.wait = async () => assert.fail('a rerun cannot complete a first-attempt receipt');
+  await assert.rejects(f.run(), /origin/);
+  assert.equal(f.checks.length, 1);
+});
+
+test('time spent reading the predecessor counts against the two-minute deadline', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  const get = f.api.actions.getWorkflowRun;
+  let elapsed = 0;
+  f.options.now = () => Date.parse(created) + 1000 + elapsed;
+  f.api.actions.getWorkflowRun = args => { elapsed += 120001; return get(args); };
+  await assert.rejects(f.run(), /No prior grant/);
+  assert.equal(f.checks.length, 1);
+});
+
+test('a sync without a committed predecessor stops before comment lookup or Git work', async () => {
+  const f = fixture();
+  f.sync();
+  f.api.repos.getCommit = ({ ref }) => ({ data: { sha: ref, author: contributor, commit: {} } });
+  f.options.wait = async () => assert.fail('ordinary external commit cannot issue its own receipt');
+  f.options.github.graphql = () => assert.fail('missing predecessor');
+  f.options.proof = () => assert.fail('missing predecessor');
+  await assert.rejects(f.run(), /No prior grant.*ok-to-test/);
+  assert.equal(f.checks.length, 0);
+  assert.equal(f.receipts.size, 0);
+});
+
+test('an ordinary unapproved parent cannot leave sync preflight polling for a receipt', async () => {
+  const f = fixture();
+  const original = structuredClone(f.context);
+  f.sync();
+  const sync = structuredClone(f.context);
+  f.api.repos.getCommit = ({ ref }) => ({ data: { sha: ref, author: contributor, commit: {} } });
+  f.options.wait = async () => assert.fail('nothing can publish this sync');
+  assert.equal(await admit(f.options), '');
+  assert.equal(f.signals.length, 0);
+  assert.equal(f.checks.length, 0);
+  renew(f, original, new Date(f.options.now()).toISOString());
+  f.options.wait = async () => {};
+  await f.run();
+  assert.equal(await f.label(), 'external:' + after);
+  assert.equal(await admit({ ...f.options, context: sync,
+    env: { ...f.options.env, GITHUB_ACTOR_ID: String(bot.id) } }), '');
+});
+
+test('an expired outside approval cannot leave the new sync waiting for inheritance', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  f.options.now = () => Date.parse(created) + 86400000;
+  f.options.wait = async () => assert.fail('approval expired before the merge');
+  assert.equal(await admit(f.options), '');
+  await assert.rejects(f.run(), /expired/);
+  assert.equal(f.checks.length, 1);
+});
+
+test('a failed prior controller without a new approval stops sync preflight immediately', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  const get = f.api.actions.getWorkflowRun;
+  f.api.actions.getWorkflowRun = args => ({ data: { ...get(args).data, conclusion: 'failure' } });
+  f.options.wait = async () => assert.fail('the previous controller has stopped');
+  assert.equal(await admit(f.options), '');
+  await assert.rejects(f.run(), /Untrusted grant origin/);
+  assert.equal(f.checks.length, 1);
+});
+
+// The label was delivered, but the admission check is not yet visible.
+async function syncDuringApproval(previous) {
+  const f = fixture();
+  const command = structuredClone(f.context);
+  await f.run();
+  if (previous) {
+    if (previous === 'expired') f.options.now = () => Date.parse(created) + 86400001;
+    renew(f, command, new Date(f.options.now()).toISOString());
+    await f.run();
+  }
+  const approval = f.checks.pop();
+  const commit = f.api.repos.getCommit;
+  f.api.repos.getCommit = args => args.ref === head ?
+    { data: { sha: head, author: contributor, commit: {} } } : commit(args);
+  f.sync();
+  return { f, approval };
+}
+
+for (const previous of [undefined, 'expired', 'failed']) {
+  test('a clean sync waits for approval publication with ' + (previous || 'no') + ' prior approval', async () => {
+    const { f, approval } = await syncDuringApproval(previous);
+    const publisher = Number(approval.external_id);
+    const get = f.api.actions.getWorkflowRun;
+    f.api.actions.getWorkflowRun = args => {
+      const { data } = get(args);
+      if (previous === 'failed' && args.run_id === 31) data.conclusion = 'failure';
+      if (args.run_id === publisher && !f.checks.includes(approval))
+        Object.assign(data, { status: 'in_progress', conclusion: null });
+      return { data };
+    };
+    f.options.wait = async () => {
+      assert.ok(!f.checks.includes(approval));
+      f.checks.push(approval);
+    };
+    assert.equal(await admit({ ...f.options, wait: f.run }), 'external:' + after);
+    assert.equal(JSON.parse(f.checks.at(-1).output.summary).predecessor, publisher);
+  });
+}
+
+test('a successful label request alone never authorizes a sync', async () => {
+  const { f } = await syncDuringApproval();
+  let elapsed = 0;
+  f.options.wait = async ms => { elapsed += ms; };
+  await assert.rejects(f.run(), /No prior grant/);
+  assert.equal(elapsed, 120000);
+  await assert.rejects(admit(f.options), /No matching approval/);
+  assert.equal(f.checks.length, 0);
+});
+
+test('a failed publisher or a request on another PR cannot keep an outside sync waiting', async () => {
+  for (const unrelated of [true, false]) {
+    const { f } = await syncDuringApproval();
+    if (unrelated) f.signals[0].output.title = 'CI triggered for PR #3';
+    else {
+      const get = f.api.actions.getWorkflowRun;
+      f.api.actions.getWorkflowRun = args => ({ data: { ...get(args).data, conclusion: 'failure' } });
+    }
+    f.options.wait = async () => assert.fail('no matching publisher');
+    assert.equal(await admit(f.options), '');
+    await assert.rejects(f.run(), /No prior grant/);
+    assert.equal(f.checks.length, 0);
+  }
+});
+
+test('external sync preflight waits for a pending approval or a signed intermediate merge', async () => {
+  for (const intermediate of [false, true]) {
+    const f = fixture();
+    await f.run();
+    f.sync();
+    const first = structuredClone(f.context);
+    if (intermediate) f.sync('d'.repeat(40));
+    const get = f.api.repos.getCommit;
+    f.api.repos.getCommit = args => {
+      assert.notEqual(args.ref, head, 'an existing receipt needs no commit lookup');
+      return get(args);
+    };
+    const last = structuredClone(f.context);
+    let waits = 0;
+    f.options.wait = async () => {
+      assert.equal(++waits, 1);
+      if (intermediate) {
+        Object.assign(f.context, first);
+        await f.run();
+        Object.assign(f.context, last);
+      }
+      await f.run();
+    };
+    assert.equal(await admit(f.options), 'external:' + f.pr.head.sha);
+    assert.equal(waits, 1);
+  }
+});
+
+test('a fresh command on the live tip recovers a missed synchronization', async () => {
+  const f = fixture();
+  const original = structuredClone(f.context);
+  f.sync();
+  await assert.rejects(f.run(), /No prior grant/);
+  Object.assign(f.context, original, { runId: 33 });
+  f.options.env.GITHUB_ACTOR_ID = String(user.id);
+  f.context.payload.comment.body = f.comment.body = '/ok-to-test ' + after;
+  await f.run();
+  assert.equal(f.checks.length, 1);
+  const grant = JSON.parse(f.checks[0].output.summary);
+  assert.equal(grant.head, after);
+  assert.equal(grant.original, after);
+  assert.equal(grant.depth, 0);
+  assert.equal(grant.predecessor, undefined);
+});
+
+test('out-of-order merges wait for the exact external receipt', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  const earlier = structuredClone(f.context);
+  f.sync('d'.repeat(40));
+  const later = structuredClone(f.context);
+  let waits = 0;
+  f.options.wait = async ms => {
+    assert.equal(ms, 10000);
+    assert.equal(++waits, 1);
+    Object.assign(f.context, earlier);
+    await f.run();
+    Object.assign(f.context, later);
+  };
+  await f.run();
+  assert.equal(waits, 1);
+  const [, prior, current] = f.checks.map(c => JSON.parse(c.output.summary));
+  assert.equal(prior.historyOnly, true);
+  assert.equal(current.predecessor, prior.run);
+  assert.equal(current.historyOnly, false);
+  assert.equal(await admit(f.options), 'external:' + f.pr.head.sha);
+});
+
+for (const timing of ['before', 'during']) test('second merge arrives ' + timing + ' first proof', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  const first = structuredClone(f.context);
+  const secondHead = 'd'.repeat(40);
+  const secondBase = 'e'.repeat(40);
+  f.pr.base.sha = secondBase;
+  allowAdvance(f, base, secondBase);
+  f.sync(secondHead);
+  const second = structuredClone(f.context);
+  Object.assign(f.context, first);
+  if (timing === 'during') Object.assign(f.pr, structuredClone(first.payload.pull_request));
+  f.options.proof = (_, prior, next) => {
+    assert.equal(prior.head, head);
+    assert.equal(next.head, after);
+    assert.equal(next.base, base);
+    Object.assign(f.pr, structuredClone(second.payload.pull_request));
+    return 'merge';
+  };
+  await f.run();
+  const predecessor = JSON.parse(f.checks[1].output.summary);
+  assert.equal(predecessor.historyOnly, true);
+  await assert.rejects(admit(f.options), /PR changed/);
+  assert.equal(f.checks.length, 2);
+  assert.equal(predecessor.head, after);
+  assert.equal(predecessor.predecessor, 31);
+  // Even if GitHub returns the previous revision, it cannot schedule CI.
+  Object.assign(f.pr, structuredClone(first.payload.pull_request));
+  assert.equal(await admit(f.options), '');
+  Object.assign(f.pr, structuredClone(second.payload.pull_request));
+  Object.assign(f.context, second);
+  f.options.proof = (_, prior, next) => {
+    assert.equal(prior.head, after);
+    assert.equal(next.head, secondHead);
+    return 'merge';
+  };
+  await f.run();
+  const latest = JSON.parse(f.checks[2].output.summary);
+  assert.equal(latest.predecessor, 32);
+  assert.equal(latest.issued, predecessor.issued);
+  assert.equal(latest.historyOnly, false);
+  assert.equal(await admit(f.options), 'external:' + secondHead);
+});
+
+test('a second sync cannot skip a missing predecessor', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  f.sync('d'.repeat(40));
+  await assert.rejects(f.run(), /No prior grant/);
+  assert.equal(f.checks.length, 1);
+});
+
+test('a verified sync cannot carry authorization across an ordinary contributor push', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  f.pr.head.sha = 'd'.repeat(40);
+  await f.run();
+  await assert.rejects(admit(f.options), /PR changed/);
+  f.sync('e'.repeat(40));
+  await assert.rejects(f.run(), /No prior grant/);
+});
+
+function addOtherChecks(f, count) {
+  const other = structuredClone(f.checks[0]);
+  other.output.summary = JSON.stringify({ ...JSON.parse(other.output.summary), key: 'another PR' });
+  for (let i = 0; i < count; i++) f.checks.unshift({ ...other, id: i + 2 });
+}
+
+for (const count of [101, 1000]) test('last page of ' + count + ' checks controls deduplication and inheritance', async () => {
+  const f = fixture();
+  await f.run();
+  addOtherChecks(f, count - 1);
+  await assert.rejects(f.run(), /Duplicate/);
+  f.sync();
+  await f.run();
+  assert.equal(JSON.parse(f.checks.at(-1).output.summary).predecessor, 31);
+});
+
+for (const [name, change] of Object.entries({
+  'over limit': data => { data.total_count = 1001; },
+  'short page': data => { data.check_runs.pop(); },
+  'overlapping pages': data => { data.check_runs[0].id = 101; },
+  'changed count': data => { data.total_count++; },
+})) test('deny incomplete check history: ' + name, async () => {
+  const f = fixture();
+  await f.run();
+  addOtherChecks(f, 100);
+  const read = f.api.checks.listForRef;
+  let calls = 0;
+  f.api.checks.listForRef = args => {
+    const result = read(args);
+    if (args.ref === head) {
+      calls++;
+      if (args.page === (name === 'over limit' ? 1 : 2)) change(result.data);
+    }
+    return result;
+  };
+  f.sync();
+  await assert.rejects(f.run(), /history/);
+  assert.equal(calls, name === 'over limit' ? 1 : 2);
+  assert.equal(f.checks.length, 101);
+});
+
+test('expiry during the final live read prevents publication', async () => {
+  const f = fixture();
+  let reads = 0;
+  let time = Date.parse(created) + 1000;
+  f.options.now = () => time;
+  const get = f.api.pulls.get;
+  f.api.pulls.get = args => {
+    if (++reads === 2) time = Date.parse(created) + 86400000;
+    return get(args);
+  };
+  await assert.rejects(f.run(), /expired/);
+  assert.equal(reads, 2);
+  assert.equal(f.checks.length, 0);
+});
+
+for (const [status, conclusion, retry] of [
+  ['completed', 'failure', true], ['completed', 'cancelled', true], ['completed', 'timed_out', true],
+  ['in_progress', null, false], ['completed', 'success', false], ['completed', null, false],
+]) test('redelivery after ' + status + ' / ' + conclusion, async () => {
+  const f = fixture();
+  await f.run();
+  f.receipts.clear();
+  f.context.runId++;
+  const get = f.api.actions.getWorkflowRun;
+  f.api.actions.getWorkflowRun = args => ({ data: { ...get(args).data, status, conclusion } });
+  if (retry) {
+    await f.run();
+    assert.equal(f.checks.length, 2);
+    assert.equal(JSON.parse(f.checks[1].output.summary).issued, Date.parse(created));
+    assert.ok(f.receipts.has(f.context.runId));
+  } else {
+    await assert.rejects(f.run(), /Duplicate/);
+    assert.equal(f.checks.length, 1);
+  }
+});
+
+test('real clean merge succeeds, wrong parents, changed content, conflicts and rebases fail', async t => {
+  const cwd = fs.mkdtempSync(path.join(tmpdir(), 'ci-history-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-c','user.name=test','-c','user.email=test@example.org',
+    '-c','core.hooksPath=/dev/null',...args], {cwd, encoding: 'utf8', stdio: 'pipe'}).trim();
+  function commit(name, text) {
+    fs.writeFileSync(path.join(cwd,name), text);
+    git('add', name);
+    git('commit','-qm','update');
+    return git('rev-parse','HEAD');
+  }
+  git('init','-q','-b','main');
+  const root = commit('shared', 'original');
+  git('checkout','-qb','topic');
+  const first = commit('shared', 'approved');
+  const old = { base: root, head: commit('file','second') };
+  git('checkout','-q','main');
+  const base = commit('other','new');
+  git('checkout','-q','topic');
+  git('merge','--no-edit',base);
+  const merged = git('rev-parse','HEAD');
+  const prove = head => proveSync(cwd,old,{ base,head });
+  const f = fixture();
+  f.pr.head.sha = old.head;
+  f.pr.base.sha = old.base;
+  f.event.body = f.comment.body = '/ok-to-test ' + old.head;
+  f.options.proof = (_, before, next) => proveSync(cwd, before, next);
+  await f.run();
+  f.pr.base.sha = base;
+  f.sync(merged);
+  await f.run();
+  assert.equal(JSON.parse(f.checks[1].output.summary).method, 'merge');
+  assert.equal(f.checks[1].head_sha, merged);
+  const forged = (...parents) => git('commit-tree', git('rev-parse', 'HEAD^{tree}'),
+    ...parents.flatMap(p => ['-p',p]), '-m','merge');
+  assert.throws(() => prove(forged(base,old.head)), /parents/);
+  fs.chmodSync(path.join(cwd, 'file'), 0o755);
+  git('add', '--chmod=+x', 'file');
+  git('commit', '-qm', 'mode change');
+  assert.throws(() => prove(forged(old.head,base)), /tree/);
+  commit('extra','unexpected');
+  assert.throws(() => prove(forged(old.head,base)), /tree/);
+  git('checkout','-q','--detach',base);
+  git('cherry-pick',first,old.head);
+  assert.throws(() => prove(git('rev-parse','HEAD')), /parents/);
+  const tip = git('rev-parse','HEAD');
+  assert.throws(() => proveSync(cwd, { head: old.head, base: null }, { base, head: tip }), /Invalid revision/);
+  git('checkout','-q','main');
+  const advanced = commit('more', 'advanced');
+  git('checkout', '-q', '--detach', merged);
+  git('merge', '--no-edit', advanced);
+  const latest = { base: advanced, head: git('rev-parse', 'HEAD') };
+  assert.equal(proveSync(cwd, { base, head: merged }, latest), 'merge');
+  assert.throws(() => proveSync(cwd, { base, head: tip }, latest), /parents/);
+  git('checkout', '-q', 'main');
+  const conflict = commit('shared','conflict');
+  assert.throws(() => proveSync(cwd,old,{ base: conflict,head: forged(old.head,conflict) }));
+});
+
+test('duplicate delivery, replay and sync depth are bounded', async () => {
+  const f = fixture();
+  await f.run();
+  f.context.runId = 39;
+  await assert.rejects(f.run(), /Duplicate/);
+  for (let i = 0; i < 8; i++) {
+    f.sync(String(i).repeat(40));
+    await f.run();
+  }
+  f.sync(after);
+  await assert.rejects(f.run(), /limit/);
+  assert.equal(f.checks.length, 9);
+  f.options.wait = async () => assert.fail('the ninth merge needs fresh approval');
+  assert.equal(await admit(f.options), '');
+});
+
+test('failed check publication cannot issue a receipt', async () => {
+  const f = fixture();
+  f.api.checks.create = () => { throw Error('unavailable'); };
+  await assert.rejects(f.run(), /unavailable/);
+  assert.equal(f.receipts.size, 0);
+});
+
+test('an approval check without a trusted originating workflow cannot be inherited', async () => {
+  const f = fixture();
+  await f.run();
+  f.sync();
+  const read = f.api.actions.getWorkflowRun;
+  f.api.actions.getWorkflowRun = args => {
+    const run = read(args);
+    run.data.path = '.github/workflows/other.yml';
+    return run;
+  };
+  await assert.rejects(f.run(), /origin/);
+});
+
+test('ordinary labels never trigger ALL CI and only the protected relay can call it', () => {
+  const entry = fs.readFileSync(path.join(__dirname, '../workflows/entrypoint.yaml'), 'utf8');
+  const relay = fs.readFileSync(path.join(__dirname, '../workflows/approved-pr-ci.yml'), 'utf8');
+  assert.match(entry, /pull_request_target:\n    types: \[ opened, synchronize, reopened, ready_for_review \]/);
+  assert.match(entry, /\n  workflow_call:/);
+  assert.match(relay, /pull_request_target:\n    types: \[labeled\]\n    branches: \[main\]/);
+  assert.match(relay, /uses: \.\/\.github\/workflows\/entrypoint\.yaml/);
+  assert.doesNotMatch(relay, /concurrency:|secrets\.TOKEN_ACTION|^    name: .*\$\{\{/m);
+  const tests = relay.split('\n  tests:')[1].split('\n  result:')[0];
+  assert.match(tests, /checks: read/);
+  assert.doesNotMatch(tests, /checks: write|\*publish/);
+  assert.match(relay, /needs: \[start, tests\]/);
+  const invoke = relay.match(/    if: >-\n((?:      [^\n]+\n)+)/)[1];
+  const relayTitle = relay.match(/run-name: >-\n  \$\{\{ ([\s\S]*?) \}\}\n/)[1];
+  const title = entry.match(/run-name: >-\n  \$\{\{ ([\s\S]*?) \}\}\n/)[1];
+  const group = entry.match(/^  group: >-\n\s*\$\{\{ ([\s\S]*?) \}\}$/m)[1];
+  const preflight = entry.match(/name: CI preflight\n    if: >-\n([\s\S]*?)\n    runs-on:/)[1];
+  const content = entry.match(/id: check_pr_valid\n        if: (.*)/)[1];
+  const format = (s, ...args) => s.replace(/\{(\d+)\}/g, (_, i) => args[i]);
+  for (const [action, sender, name, base_ref, enabled, runs] of [
+    ['labeled', bot, 'ci:run-approved', 'main', true, true],
+    ['labeled', bot, 'ci:run-approved', 'main', false, false],
+    ['labeled', bot, 'ci:run-approved', '4.2-dev', true, false],
+    ['labeled', user, 'ci:run-approved', 'main', true, false],
+    ['labeled', { ...bot, id: user.id }, 'ci:run-approved', 'main', true, false],
+    ['labeled', user, 'kind/bug', 'main', true, false],
+    ['labeled', bot, 'kind/enhancement', 'main', false, false],
+    ['labeled', bot, 'kind/test-ci', 'main', true, false],
+    ['labeled', bot, 'size/M', 'main', true, false],
+    ['labeled', bot, 'kind/test-ci', '3.0-dev', false, false],
+    ['opened', contributor, '', 'main', true, true],
+    ['synchronize', bot, '', 'main', true, true],
+    ['synchronize', user, '', 'main', false, true],
+    ['synchronize', bot, '', '4.2-dev', true, true],
+    ['reopened', user, '', '4.2-dev', false, true],
+    ['ready_for_review', user, '', 'main', true, true],
+  ]) {
+    const event = { action, number: 2, sender, label: { name }, repository: { default_branch: 'main' }, pull_request: {
+      title: 'CI label ignored', head: { sha: head, repo: { full_name: 'user/repo' }, ref: 'topic' },
+    } };
+    const ref = file => 'pilot/test/.github/workflows/' + file + '@refs/heads/main';
+    const options = { format, vars: { FORK_CI_REPOSITORY: enabled ? '8' : '' },
+      github: { event, base_ref, repository_id: '8', run_id: 90, workflow: 'MatrixOne ALL CI',
+        event_name: 'pull_request_target', repository: 'pilot/test',
+        workflow_ref: ref(action === 'labeled' ? 'approved-pr-ci.yml' : 'entrypoint.yaml') } };
+    for (const file of ['other.yml', action === 'labeled' ? 'entrypoint.yaml' : 'approved-pr-ci.yml']) {
+      assert.equal(runInNewContext(preflight, { ...options, github: { ...options.github, workflow_ref: ref(file) } }), false);
+    }
+    assert.equal(runInNewContext(preflight, options), runs);
+    assert.equal(runInNewContext(preflight, { ...options, github: { ...options.github, event_name: 'pull_request' } }), false);
+    if (action === 'labeled') {
+      assert.equal(base_ref === 'main' && runInNewContext(invoke, options), runs);
+      assert.equal(runInNewContext(group, options), 'ci-label-90');
+      if (runs) assert.equal(runInNewContext(relayTitle, options), 'CI label 2 ' + head);
+      else if (sender !== bot || name !== 'ci:run-approved') assert.equal(runInNewContext(relayTitle, options), 'CI label ignored');
+    } else if (enabled && base_ref === 'main') {
+      assert.equal(runInNewContext(title, options), 'PR #2 ' + action + ' · CI label ignored');
+      const current = runInNewContext(group, options);
+      event.pull_request.head.sha = after;
+      assert.notEqual(runInNewContext(group, options), current);
+      event.pull_request.head.sha = head;
+      event.number++;
+      assert.notEqual(runInNewContext(group, options), current);
+      event.number--;
+    } else {
+      assert.equal(runInNewContext(group, options), 'user/repo/topic/MatrixOne ALL CI');
+      assert.match(runInNewContext(title, options), /^PR 2 /);
+    }
+    if (!runs) continue;
+    for (const revision of ['', 'external:' + head, 'writer:' + head]) {
+      const steps = { admit: { outputs: { revision } } };
+      assert.equal(runInNewContext(content, { ...options, steps }),
+        !enabled || base_ref !== 'main' || !!revision);
+    }
+  }
+  assert.ok(entry.indexOf('id: admit') < entry.indexOf('secrets.TOKEN_ACTION'));
+  assert.match(entry, /admission: \$\{\{ needs\.preflight\.outputs\.admission \}\}/);
+  assert.match(entry, /await admit\(\{ github, context \}\) !== approved/);
+  const rules = fs.readFileSync(path.join(__dirname, '../mergify.yml'), 'utf8');
+  assert.match(rules, /- base=main\n +\- "check-pending = @github-actions\/External CI request"\n +actions:\n +label:\n +toggle:\n +- ci:run-approved/);
+});
+
+test('ordinary labels reserve no runner and a partial retry cannot start the shared suite', () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/approved-pr-ci.yml'), 'utf8');
+  const condition = job => yaml.split('\n  ' + job + ':')[1].match(/^    if: (.*)$/m)[1];
+  const start = condition('tests');
+  const finish = condition('result');
+  for (const [check_id, attempt, tests, publisher] of [
+    ['', '', false, false], ['200', '1', false, true], ['201', '2', true, true],
+  ]) {
+    const scope = { needs: { start: { outputs: { check_id, attempt } } },
+      github: { run_attempt: '2' }, always: () => true, cancelled: () => false };
+    assert.equal(runInNewContext(start, scope), tests);
+    assert.equal(runInNewContext(finish, scope), publisher);
+    assert.equal(runInNewContext(finish, { ...scope, cancelled: () => true }), publisher);
+  }
+  assert.match(yaml, /CHECK_ATTEMPT: \$\{\{ needs\.start\.outputs\.attempt \}\}/);
+  assert.match(yaml, /VERIFIED_ATTEMPT: \$\{\{ needs\.tests\.outputs\.verified_attempt \}\}/);
+  assert.match(yaml, /CHECK_ID: \$\{\{ needs\.start\.outputs\.check_id \}\}/);
+  assert.match(yaml, /CALL_RESULT: \$\{\{ needs\.tests\.result \}\}/);
+  assert.match(yaml, /ref: \$\{\{ github\.workflow_sha \}\}/);
+  assert.doesNotMatch(yaml, /ref: .*head|download-artifact|checks: write-all/);
+});
+
+async function approvedRun() {
+  const f = fixture();
+  await f.run();
+  const checks = [];
+  const updates = [];
+  const env = { ...f.options.env, GITHUB_ACTOR_ID: String(bot.id),
+    GITHUB_WORKFLOW_REF: 'pilot/test/.github/workflows/approved-pr-ci.yml@refs/heads/main',
+    PHASE: 'start', CALL_RESULT: 'success', VERIFIED_ATTEMPT: '1' };
+  const context = { ...f.context, eventName: 'pull_request_target', runId: 90, payload: {
+    repository: f.pr.base.repo, action: 'labeled', pull_request: structuredClone(f.pr),
+    sender: bot, label: { name: 'ci:run-approved' },
+  } };
+  const core = { setOutput(key, value) {
+    assert.equal(key, 'check_id');
+    env.CHECK_ID = value;
+    env.CHECK_ATTEMPT = env.GITHUB_RUN_ATTEMPT;
+  } };
+  const get = id => checks.find(check => check.id === id);
+  Object.assign(f.api.checks, {
+    create(args) {
+      const data = { ...args, id: 200 + checks.length, app: { id: 15368 } };
+      checks.push(data);
+      return { data };
+    },
+    get: ({ check_run_id }) => ({ data: get(check_run_id) }),
+    update(args) {
+      updates.push(args);
+      Object.assign(get(args.check_run_id), args);
+    },
+  });
+  const run = () => publish({ ...f.options, env, context, core });
+  return { ...f, checks, updates, env, context, start: run, finish() { env.PHASE = 'finish'; return run(); } };
+}
+
+test('only an admitted external run creates a pending check and finishes its own attempt', async () => {
+  const f = await approvedRun();
+  await f.start();
+  assert.equal(f.env.CHECK_ID, '200');
+  assert.equal(f.checks[0].name, 'CI Required');
+  assert.equal(f.checks[0].head_sha, head);
+  assert.equal(f.checks[0].external_id, 'approved-pr-ci/90/1');
+  assert.equal(f.checks[0].status, 'in_progress');
+  assert.equal(f.checks[0].details_url, 'https://github.com/pilot/test/actions/runs/90/attempts/1');
+  await f.finish();
+  assert.equal(f.checks[0].conclusion, 'success');
+  await assert.rejects(f.finish(), /does not belong/);
+  Object.assign(f.env, { PHASE: 'start', GITHUB_RUN_ATTEMPT: '2', VERIFIED_ATTEMPT: '2' });
+  await f.start();
+  assert.equal(f.checks[1].status, 'in_progress');
+  assert.equal(f.checks[1].external_id, 'approved-pr-ci/90/2');
+  await f.finish();
+  assert.deepEqual(f.updates.map(u => [u.check_run_id, u.conclusion]), [[200, 'success'], [201, 'success']]);
+});
+
+test('cancellation closes the current check and a full retry owns a new one', async () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/approved-pr-ci.yml'), 'utf8');
+  const result = yaml.split('\n  result:')[1];
+  const finish = result.match(/^    if: (.*)$/m)[1];
+  const checkout = yaml.match(/id: trusted\n +if: (.*)/)[1];
+  const cleanup = result.match(/name: Close cancelled check\n +if: (.*)/)[1];
+  const cancelled = result.match(/^          CALL_RESULT: (\w+)$/m)[1];
+  for (const [call, stopped] of [['cancelled', false], ['cancelled', true], ['success', true]]) {
+    const f = await approvedRun();
+    await f.start();
+    const needs = { start: { outputs: { check_id: f.env.CHECK_ID } }, tests: { result: call } };
+    const steps = { trusted: { outcome: 'success' }, publish: { outcome: stopped ? 'skipped' : 'success' } };
+    const ctx = { needs, steps, env: { PHASE: 'finish' }, always: () => true,
+      cancelled: () => stopped, success: () => !stopped };
+    assert.ok(runInNewContext(finish, ctx));
+    assert.ok(runInNewContext(checkout, ctx));
+    f.env.CALL_RESULT = runInNewContext(cleanup, ctx) ? cancelled : call;
+    await f.finish();
+    assert.equal(f.checks[0].status, 'completed');
+    assert.equal(f.checks[0].conclusion, 'cancelled');
+    steps.publish.outcome = 'success';
+    assert.equal(runInNewContext(cleanup, ctx), false);
+    Object.assign(f.env, { PHASE: 'start', GITHUB_RUN_ATTEMPT: '2', VERIFIED_ATTEMPT: '2', CALL_RESULT: 'success' });
+    await f.start();
+    await f.finish();
+    assert.deepEqual(f.updates.map(u => [u.check_run_id, u.conclusion]), [[200, 'cancelled'], [201, 'success']]);
+  }
+});
+
+test('partial retries direct the operator to a full rerun without touching the previous check', async () => {
+  const f = await approvedRun();
+  await f.start();
+  f.env.GITHUB_RUN_ATTEMPT = '2';
+  f.api.checks.get = () => assert.fail('an earlier check must not be reused');
+  for (const result of ['skipped', 'cancelled']) {
+    f.env.CALL_RESULT = result;
+    await assert.rejects(f.finish(), /Re-run all jobs/);
+  }
+  assert.deepEqual(f.updates, []);
+});
+
+test('approval follows the native gate when a reusable workflow reports failure', async () => {
+  const entry = fs.readFileSync(path.join(__dirname, '../workflows/entrypoint.yaml'), 'utf8');
+  const gate = entry.split('\n  ci-required:')[1].split('\n  matrixone-ci-30:')[0];
+  const output = gate.match(/^      verified_attempt: \$\{\{ (.*) \}\}$/m)[1];
+  const attempt = (status, outcome) => runInNewContext(output, {
+    job: { status }, steps: { verify: { outcome } }, github: { run_attempt: '1' },
+  });
+  assert.match(entry, /value: \$\{\{ jobs\.ci-required\.outputs\.verified_attempt \}\}/);
+  const pass = { result: 'success' };
+  const jobs = {
+    preflight: { ...pass, outputs: { pr_valid: 'true', sdk_required: 'false',
+      compose_group: '0', launch_group: '1', generation: '90-1' } },
+    'docs-check': pass, 'matrixone-ci': pass, 'matrixone-coverage-merge': pass,
+    'matrixone-ut-coverage': { ...pass, outputs: { coverage_ready: 'true' } },
+    'matrixone-compose-ci': pass, 'matrixone-standalone-ci': pass,
+  };
+  for (const [scope, failed, required] of [
+    ['bvt', 'matrixone-shared-build', false],
+    ['full', 'matrixone-shared-build', false],
+    ['docs', 'matrixone-utils-ci', false],
+    ['ut', 'matrixone-ci', true],
+    ['sdk', 'python-sdk', true],
+    ['bvt', 'matrixone-compose-ci', true],
+    ['full', 'matrixone-coverage-merge', true],
+    ['docs', 'docs-check', true],
+  ]) {
+    const needs = { ...jobs, [failed]: { result: 'failure' } };
+    needs.preflight.outputs.sdk_required = String(scope === 'sdk');
+    let result = 'success';
+    try {
+      verifyResults(scope, needs);
+    } catch (error) {
+      assert.equal(error.message, failed + ': failure');
+      result = 'failure';
+    }
+    assert.equal(result, required ? 'failure' : 'success', failed);
+    const f = await approvedRun();
+    await f.start();
+    f.env.CALL_RESULT = 'failure';
+    f.env.VERIFIED_ATTEMPT = attempt(result, result);
+    if (required) await assert.rejects(f.finish());
+    else await f.finish();
+    assert.equal(f.checks[0].conclusion, result, failed);
+  }
+  for (const [job, step] of [['success', 'skipped'], ['success', 'failure'], ['failure', 'success'], ['cancelled', 'success']])
+    assert.equal(attempt(job, step), '');
+});
+
+test('ordinary labels, missing receipts, wrong sources and unselected runs create no required check', async () => {
+  for (const change of [
+    f => { f.context.payload.label.name = 'kind/bug'; },
+    f => { f.context.payload.sender = user; }, f => { f.env.GITHUB_ACTOR_ID = '7'; },
+    f => { f.context.runId--; }, f => { f.receipts.clear(); }, f => { f.pr.head.sha = after; },
+    f => { f.context.eventName = 'workflow_dispatch'; }, f => { f.env.GITHUB_WORKFLOW_REF = 'other'; },
+    f => { f.env.FORK_CI_REPOSITORY = ''; }, f => { f.access.permission = 'read'; },
+  ]) {
+    const f = await approvedRun();
+    change(f);
+    await assert.rejects(f.start());
+    assert.deepEqual(f.checks, []);
+    assert.deepEqual(f.updates, []);
+  }
+});
+
+test('an unverified result or a revoked grant closes the admitted check as failed', async () => {
+  for (const change of [
+    f => { f.env.CALL_RESULT = 'skipped'; },
+    f => { delete f.env.CALL_RESULT; }, f => { f.env.CALL_RESULT = 'failure'; f.env.VERIFIED_ATTEMPT = '2'; },
+    f => { delete f.env.VERIFIED_ATTEMPT; }, f => { f.env.VERIFIED_ATTEMPT = '2'; },
+    f => { f.access.permission = 'read'; }, f => { f.pr.head.sha = after; },
+    f => { f.comment.lastEditedAt = created; }, f => { f.receipts.clear(); },
+  ]) {
+    const f = await approvedRun();
+    await f.start();
+    change(f);
+    await assert.rejects(f.finish());
+    assert.deepEqual(f.updates.map(u => u.conclusion), ['failure']);
+  }
+});
+
+test('a retry cannot update another attempt, app, head or check', async () => {
+  for (const change of [
+    f => { f.env.GITHUB_RUN_ATTEMPT = '2'; }, f => { f.checks[0].name = 'other'; },
+    f => { f.env.CALL_RESULT = 'cancelled'; f.checks[0].external_id = 'approved-pr-ci/90/2'; },
+    f => { f.checks[0].app.id++; }, f => { f.checks[0].head_sha = after; },
+    f => { f.checks[0].external_id = 'approved-pr-ci/91/1'; }, f => { f.context.runId++; },
+    f => { f.env.CHECK_ID = '0'; }, f => { f.checks[0].status = 'completed'; },
+  ]) {
+    const f = await approvedRun();
+    await f.start();
+    change(f);
+    await assert.rejects(f.finish());
+    assert.deepEqual(f.updates, []);
+  }
+});
+
+test('check creation and publication failures propagate without a passing result', async () => {
+  const f = await approvedRun();
+  f.api.checks.create = () => { throw Error('create failed'); };
+  await assert.rejects(f.start(), /create failed/);
+  assert.equal(f.env.CHECK_ID, undefined);
+  const g = await approvedRun();
+  await g.start();
+  g.api.checks.update = () => { throw Error('update failed'); };
+  await assert.rejects(g.finish(), /update failed/);
+  assert.equal(g.checks[0].status, 'in_progress');
+});
+
+test('admission serializes commands and pushes per PR and head through receipt publication', () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  const expression = yaml.match(/group: >-\n\s*\$\{\{ ([\s\S]*?) \}\}\n  queue: max/)[1];
+  const group = event => runInNewContext(expression, {
+    github: { event, run_id: 42 }, fromJSON: JSON.parse,
+    startsWith: (text, prefix) => text.startsWith(prefix), contains: (list, val) => list.includes(val),
+    format: (s, ...args) => s.replace(/\{(\d+)\}/g, (_, i) => args[i]),
+  });
+  const push = (number, sha) => group({ pull_request: { number, head: { sha } } });
+  const command = (body, author_association = 'MEMBER') => group({
+    issue: { pull_request: {}, number: 2 }, comment: { body, author_association },
+  });
+  assert.equal(push(2, head), command('/ok-to-test ' + head));
+  assert.notEqual(push(2, head), push(3, head));
+  assert.notEqual(push(2, head), push(2, after));
+  assert.notEqual(push(2, head), command('/ok-to-test ' + head, 'NONE'));
+  assert.notEqual(push(2, head), command('hello'));
+});
+
+test('only a new PR conversation command may request comment admission', () => {
+  const yaml = fs.readFileSync(path.join(__dirname, '../workflows/external-ci-admission.yml'), 'utf8');
+  assert.match(yaml, /issue_comment:\n    types: \[created\]/);
+  assert.match(yaml, /github.event.issue.pull_request/);
+  assert.doesNotMatch(yaml, /pull_request_review|workflow_run:|\$\{\{\s*github.event.comment.body\s*\}\}/);
+  assert.match(yaml, /^concurrency:\n  group: [\s\S]*?^  queue: max$/m);
+  assert.doesNotMatch(yaml, /cancel-in-progress/);
+  assert.doesNotMatch(yaml, /download-artifact|actions\/cache/);
+  assert.doesNotMatch(yaml, /workflow_dispatch:|inputs\./);
+  assert.match(yaml, /vars.FORK_CI_REPOSITORY == github.repository_id/);
+  assert.match(yaml, /ref: \$\{\{ github.workflow_sha \}\}/);
+  assert.match(yaml, /persist-credentials: false/);
+  assert.doesNotMatch(yaml, /CI Required|secrets:|self-hosted|actions: write/);
+  assert.doesNotMatch(yaml.split('\njobs:')[1], /pull_request.head.sha/);
+  assert.match(yaml, /size=2G,nosuid,nodev,noexec/);
+  for (const [, action] of yaml.matchAll(/uses: (\S+)/g)) assert.match(action, /@[a-f0-9]{40}$/);
+});

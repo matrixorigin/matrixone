@@ -31,7 +31,6 @@ import (
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
@@ -95,10 +94,9 @@ func TestWideExplicitConstantConsumers(t *testing.T) {
 		"id<(select cast(3 as decimal(65,1)))",
 	} {
 		t.Run(predicate, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			addIndexHintChoiceTableForTest(mock)
-			query, err := runOneStmt(mock, t, "select id from index_hint_t use index() where "+predicate)
-			require.NoError(t, err)
+			query := mustPlan(t, mock, "select id from index_hint_t use index() where "+predicate)
 			require.NotNil(t, query.GetQuery())
 		})
 	}
@@ -107,7 +105,7 @@ func TestWideExplicitConstantConsumers(t *testing.T) {
 func TestDecimal256ConstantFoldBoundaries(t *testing.T) {
 	for _, api := range []string{"public", "rule"} {
 		t.Run(api, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			sink := &loadAssignmentWarningSink{}
 			proc.WarningSink = sink
 			wide := types.New(types.T_decimal256, 65, 1)
@@ -267,16 +265,10 @@ func TestConstantFoldPreservesSerializedLiteralProvenance(t *testing.T) {
 			registered, err := function.GetFunctionByName(context.Background(), test.function, []types.Type{test.inputType})
 			require.NoError(t, err)
 
-			expr := &planpb.Expr{
-				Typ: planpb.Type{Id: int32(types.T_varchar)},
-				Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: test.function},
-					Args: []*planpb.Expr{{
-						Typ:  planpb.Type{Id: int32(test.inputType.Oid)},
-						Expr: &planpb.Expr_Lit{Lit: test.input},
-					}},
-				}},
-			}
+			expr := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_varchar)}, &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: test.function}, []*planpb.Expr{{
+				Typ:  planpb.Type{Id: int32(test.inputType.Oid)},
+				Expr: &planpb.Expr_Lit{Lit: test.input},
+			}})
 
 			folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, proc, false, true)
 			require.NoError(t, err)
@@ -299,10 +291,9 @@ func TestConstantFoldPreservesSerializedLiteralProvenance(t *testing.T) {
 }
 
 func TestOptimizerConstantFoldsNegativeSecToTime(t *testing.T) {
-	stmt, err := mysql.ParseOne(t.Context(), "select sec_to_time(-2378)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select sec_to_time(-2378)")
 
-	query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+	query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, query.Steps)
 	root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -322,22 +313,16 @@ func TestConstantFoldDefersLegacyTimeAssignmentCast(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	expr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_time), Scale: 6},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "cast_strict"},
-			Args: []*planpb.Expr{
-				{
-					Typ:  planpb.Type{Id: int32(types.T_varchar)},
-					Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "2562047788:00:00"}}},
-				},
-				{
-					Typ:  planpb.Type{Id: int32(types.T_time), Scale: 6},
-					Expr: &planpb.Expr_T{T: &planpb.TargetType{}},
-				},
-			},
-		}},
-	}
+	expr := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_time), Scale: 6}, &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "cast_strict"}, []*planpb.Expr{
+		{
+			Typ:  planpb.Type{Id: int32(types.T_varchar)},
+			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "2562047788:00:00"}}},
+		},
+		{
+			Typ:  planpb.Type{Id: int32(types.T_time), Scale: 6},
+			Expr: &planpb.Expr_T{T: &planpb.TargetType{}},
+		},
+	})
 
 	folded, err := ConstantFold(batch.EmptyForConstFoldBatch, expr, proc, false, true)
 	require.NoError(t, err)
@@ -352,27 +337,18 @@ func TestConstantFoldPreservesSerialCastSemantics(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	serialExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{
-				Obj:     registered.GetEncodedOverloadID(),
-				ObjName: function.SerialFunctionName,
-			},
-			Args: []*planpb.Expr{{
-				Typ:  planpb.Type{Id: int32(types.T_bool)},
-				Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Bval{Bval: true}}},
-			}},
-		}},
-	}
-	castExpr, err := BindFuncExprImplByPlanExpr(context.Background(), "cast", []*planpb.Expr{
+	serialExpr := planpb.NewFunctionExpr(
+		planpb.Type{Id: int32(types.T_varchar)},
+		&planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: function.SerialFunctionName},
+		[]*planpb.Expr{planpb.NewLiteralExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.Literal{Value: &planpb.Literal_Bval{Bval: true}})},
+	)
+	castExpr := mustBindFunction(t, context.Background(), "cast", []*planpb.Expr{
 		serialExpr,
 		{
 			Typ:  planpb.Type{Id: int32(types.T_uint64)},
 			Expr: &planpb.Expr_T{T: &planpb.TargetType{}},
 		},
 	})
-	require.NoError(t, err)
 
 	runtimeResult, runtimeFree, runtimeErr := colexec.GetReadonlyResultFromExpression(
 		proc, DeepCopyExpr(castExpr), []*batch.Batch{batch.EmptyForConstFoldBatch},
@@ -412,16 +388,8 @@ func TestReplaceFoldExprKeepsChildWhenConstantFoldFails(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	column := &planpb.Expr{
-		Typ: makePlan2Type(&target),
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			Name: "d",
-		}},
-	}
-	filter, err := BindFuncExprImplByPlanExpr(
-		context.Background(), "=", []*planpb.Expr{column, badCast},
-	)
-	require.NoError(t, err)
+	column := planpb.NewColExpr(makePlan2Type(&target), 0, 0, "d")
+	filter := mustBindFunction(t, context.Background(), "=", []*planpb.Expr{column, badCast})
 
 	var executors []colexec.ExpressionExecutor
 	t.Cleanup(func() {
@@ -456,10 +424,9 @@ func TestOptimizerPreservesByteIdenticalSerializedProvenance(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
 
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			require.NotEmpty(t, query.Steps)
 			root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -493,9 +460,8 @@ func TestOptimizerPreservesSerializedListProvenance(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
-			require.NoError(t, err)
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
+			query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 
 			literalVecExpr := findFirstLiteralVecExpr(query)
@@ -524,14 +490,10 @@ func TestOptimizerDoesNotTreatSerializedProvenanceAsFilterValue(t *testing.T) {
 		{name: "different values control", serialized: "false", wantFalse: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(
-				t.Context(),
-				"select n_name from nation where n_name = serial("+test.serialized+") and n_name = ''''",
-				1,
-			)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(),
+				"select n_name from nation where n_name = serial("+test.serialized+") and n_name = ''''")
 
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+			query, err := NewBaseOptimizer(newTestCompiler(t, true)).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 
 			seenScan := false
@@ -556,13 +518,10 @@ func TestOptimizerDoesNotTreatSerializedProvenanceAsFilterValue(t *testing.T) {
 func TestConstantFoldPreservesSerializedListProvenance(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	stringLiteral := func(value string, serialized bool) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_varchar)},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value:        &planpb.Literal_Sval{Sval: value},
-				IsSerialized: serialized,
-			}},
-		}
+		return planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_varchar)},
+			&planpb.Literal{Value: &planpb.Literal_Sval{Sval: value}, IsSerialized: serialized},
+		)
 	}
 	expr := &planpb.Expr{
 		Typ: planpb.Type{Id: int32(types.T_varchar)},
@@ -585,13 +544,7 @@ func TestConstantListFoldPreservesPerItemStringProvenance(t *testing.T) {
 		Charset: uint32(types.CharsetBinary),
 	}
 	literal := func(form planpb.StringLiteralForm) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: binaryType,
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value:       &planpb.Literal_Sval{Sval: "same-bytes"},
-				LiteralForm: form,
-			}},
-		}
+		return planpb.NewLiteralExpr(binaryType, &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "same-bytes"}, LiteralForm: form})
 	}
 	crossDomainList := &planpb.Expr{
 		Typ: binaryType,
@@ -639,13 +592,10 @@ func TestConstantListFoldPreservesPerItemStringProvenance(t *testing.T) {
 	}
 
 	textType := planpb.Type{Id: int32(types.T_varchar)}
-	ordinaryLiteral := &planpb.Expr{
-		Typ: textType,
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value:       &planpb.Literal_Sval{Sval: "ordinary"},
-			LiteralForm: planpb.StringLiteralForm_STRING_LITERAL_TEXT,
-		}},
-	}
+	ordinaryLiteral := planpb.NewLiteralExpr(textType, &planpb.Literal{
+		Value:       &planpb.Literal_Sval{Sval: "ordinary"},
+		LiteralForm: planpb.StringLiteralForm_STRING_LITERAL_TEXT,
+	})
 	ordinaryList := &planpb.Expr{
 		Typ: textType,
 		Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{
@@ -670,11 +620,9 @@ func TestConstantListFoldPreservesPerItemStringProvenance(t *testing.T) {
 }
 
 func TestConstantFoldPreservesExplicitCastSource(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-	stmt, err := mysql.ParseOne(t.Context(), "select cast('x' as char)", 1)
-	require.NoError(t, err)
-	pl, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, true)
+	stmt := mustParseStmt(t, t.Context(), "select cast('x' as char)")
+	pl := mustBuildPlan(t, ctx, stmt)
 	query := pl.GetQuery()
 	root := query.Nodes[query.Steps[len(query.Steps)-1]]
 	require.Len(t, root.ProjectList, 1)
@@ -709,13 +657,7 @@ func TestMakeInExprRuntimePayloadKeepsExpressionSource(t *testing.T) {
 	scanKeys.Free(proc.Mp())
 
 	typ := planpb.Type{Id: int32(types.T_varchar)}
-	inExpr := sqlutil.MakeInExpr(t.Context(), &planpb.Expr{
-		Typ: typ,
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0,
-			ColPos: 0,
-		}},
-	}, 1, data, false)
+	inExpr := sqlutil.MakeInExpr(t.Context(), GetColExpr(typ, 0, 0), 1, data, false)
 	runtimePayload := inExpr.GetF().Args[1]
 	require.Zero(t, runtimePayload.GetVec().GetStringSource())
 }
@@ -734,11 +676,9 @@ func TestConstantFoldPreservesSelectedStringDomain(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
-			require.NoError(t, err)
-			pl, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			ctx := newTestCompiler(t, true)
+			stmt := mustParseStmt(t, t.Context(), test.sql)
+			pl := mustBuildPlan(t, ctx, stmt)
 			query := pl.GetQuery()
 			require.NotEmpty(t, query.Steps)
 			root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -780,9 +720,8 @@ func TestConstantFoldPreservesSelectedStringDomain(t *testing.T) {
 }
 
 func TestConstantFoldDynamicIPFunctionLosesFunctionNode(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-	stmt, err := mysql.ParseOne(t.Context(), "select inet_ntoa('1.6')", 1)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, true)
+	stmt := mustParseStmt(t, t.Context(), "select inet_ntoa('1.6')")
 	defer stmt.Free()
 
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
@@ -848,8 +787,7 @@ func TestConstantFoldDefersGuardedKernelFailure(t *testing.T) {
 					require.Equal(t, [2]int64{}, [2]int64{proc.Mp().CurrNB(), proc.Mp().OnHeapCurrNB()})
 				})
 				bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
-					expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, name, args)
-					require.NoError(t, err)
+					expr := mustBindFunction(t, proc.Ctx, name, args)
 					return expr
 				}
 				bad := bind("round", MakePlan2Int64ConstExprWithType(5000000000000000000), MakePlan2Int64ConstExprWithType(-19))

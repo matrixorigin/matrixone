@@ -57,21 +57,10 @@ func (b *stubWindowBinder) bindPreparedNumericFuncExpr(name string, args []tree.
 	return b.bindFuncExprImplByAstExpr(name, args, depth)
 }
 
-func (b *stubWindowBinder) bindPreparedWindowFrameBound(expr tree.Expr, typ *planpb.Type) (*planpb.Expr, error) {
-	return b.bindPreparedWindowFrameBoundFunc(expr, typ)
-}
-
-// The stub never binds a YEAR numeric RANGE frame, so the integer-distance
-// specializations delegate to the same generic stub hooks.
-func (b *stubWindowBinder) bindYearPreparedWindowFrameBound(expr tree.Expr, typ *planpb.Type, roundsUp bool) (*planpb.Expr, error) {
-	return b.bindPreparedWindowFrameBoundFunc(expr, typ)
-}
-
-func (b *stubWindowBinder) makeFrameConstValue(expr tree.Expr, typ *planpb.Type) (*planpb.Expr, error) {
-	return b.makeFrameValueFunc(expr, typ)
-}
-
-func (b *stubWindowBinder) makeYearFrameConstValue(expr tree.Expr, typ *planpb.Type, roundsUp bool) (*planpb.Expr, error) {
+func (b *stubWindowBinder) bindWindowFrameBound(expr tree.Expr, typ *planpb.Type, _ rangeRounding) (*planpb.Expr, error) {
+	if isWindowFrameParam(expr) || isDirectPreparedWindowIntervalBound(expr) {
+		return b.bindPreparedWindowFrameBoundFunc(expr, typ)
+	}
 	return b.makeFrameValueFunc(expr, typ)
 }
 
@@ -201,7 +190,7 @@ func testWindowValidationBinder() *stubWindowBinder {
 const preparedWindowFrameSQL = "select sum(n_nationkey) over (order by n_nationkey rows between ? preceding and ? following) from nation"
 
 func TestPreparedWindowFrameMarkers(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, preparedWindowFrameSQL, 1)
 	require.NoError(t, err)
 
@@ -213,7 +202,7 @@ func TestPreparedWindowFrameMarkers(t *testing.T) {
 }
 
 func TestBuildPlanRejectsNegativeTemporalWindowBounds(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	units := []string{"microsecond", "second", "minute", "hour", "day", "month", "year"}
 	for _, unit := range units {
 		t.Run(unit, func(t *testing.T) {
@@ -243,12 +232,15 @@ func TestWindowFrameOrderingDiagnostics(t *testing.T) {
 		{name: "unbounded end", frame: "rows between unbounded preceding and unbounded preceding", wantErr: "SQL parser error: Window '<unnamed window>': frame end cannot be UNBOUNDED PRECEDING."},
 		// Keep the ordering domain valid so this case reaches value validation.
 		{name: "negative interval", frame: "range between interval -1 day preceding and current row", orderBy: "cast('2026-01-01' as datetime)", wantErr: valueError},
+		{name: "rows fractional start", frame: "rows 3.14 preceding", wantErr: valueError},
+		{name: "rows fractional end", frame: "rows between current row and 3.4 following", wantErr: valueError},
 		{name: "valid rows", frame: "rows between 1 preceding and current row"},
+		{name: "valid zero rows", frame: "rows 0 preceding"},
 		{name: "valid range", frame: "range between current row and 1 following"},
 		{name: "same direction preceding", frame: "rows between 2 preceding and 3 preceding"},
 		{name: "same direction following", frame: "rows between 3 following and 2 following"},
 	}
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			orderBy := tc.orderBy
@@ -274,16 +266,14 @@ func TestWindowFrameOrderingDiagnostics(t *testing.T) {
 }
 
 func TestWindowJSONConstantFoldUsesRequestContext(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	previous, cancelPrevious := context.WithCancel(t.Context())
 	cancelPrevious()
 	proc.Ctx = previous
 	compiler := NewMockCompilerContext(true, proc)
 
 	const sizeExpr = `json_length(json_extract('{"n":[1]}', '$.n'))`
-	for _, tc := range []struct {
-		name, sql string
-	}{
+	for _, tc := range []namedSQL{
 		{"nth_value", "select nth_value(v, " + sizeExpr + ") over (order by v) from (select 7 as v) as input"},
 		{"ema", "select ema(v, " + sizeExpr + ") over (order by v) from (select 7 as v) as input"},
 		{"range frame", "select count(*) over (order by d range between interval " + sizeExpr +
@@ -295,8 +285,7 @@ func TestWindowJSONConstantFoldUsesRequestContext(t *testing.T) {
 			compiler.SetContext(current)
 			build := func() (*Plan, error) {
 				t.Helper()
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), tc.sql)
 				defer stmt.Free()
 				return BuildPlan(compiler, stmt, false, nil)
 			}
@@ -321,7 +310,7 @@ func TestWindowJSONConstantFoldUsesRequestContext(t *testing.T) {
 }
 
 func TestNthValueRequiresConstantPositiveOffset(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	tests := []struct {
 		name    string
 		sql     string
@@ -330,6 +319,20 @@ func TestNthValueRequiresConstantPositiveOffset(t *testing.T) {
 		{
 			name: "constant positive expression",
 			sql:  "select nth_value(a, 1 + 1) over (order by a) from select_test.bind_select",
+		},
+		{
+			name: "positive user variable",
+			sql:  "select nth_value(a, @n) over (order by a) from select_test.bind_select",
+		},
+		{
+			name:    "null offset",
+			sql:     "select nth_value(a, null) over (order by a) from select_test.bind_select",
+			wantErr: true,
+		},
+		{
+			name:    "fractional offset",
+			sql:     "select nth_value(a, 2.5) over (order by a) from select_test.bind_select",
+			wantErr: true,
 		},
 		{
 			name: "warning-free speculative constant",
@@ -378,7 +381,7 @@ func TestNthValueRequiresConstantPositiveOffset(t *testing.T) {
 }
 
 func TestLagLeadRejectInvalidConstantOffset(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, name := range []string{"lag", "lead"} {
 		for _, offset := range []string{
 			"-1",
@@ -407,22 +410,15 @@ func TestLagLeadRejectInvalidConstantOffset(t *testing.T) {
 				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 				require.NoError(t, err)
 
-				_, err = BuildPlan(ctx, stmt, false, nil)
-				require.NoError(t, err)
+				mustBuildPlan(t, ctx, stmt)
 			})
 		}
 	}
 }
 
 func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(
-		context.Background(),
-		dialect.MYSQL,
-		"select nth_value(a, ?) over (order by a) from select_test.bind_select",
-		1,
-	)
-	require.NoError(t, err)
+	ctx := newTestCompiler(t, true)
+	stmt := mustParseStmt(t, context.Background(), "select nth_value(a, ?) over (order by a) from select_test.bind_select")
 
 	queryPlan, err := BuildPlan(ctx, stmt, true, nil)
 	require.NoError(t, err)
@@ -444,9 +440,8 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 	}{
 		{name: "zero", value: int64(0)},
 		{name: "negative", value: int64(-1)},
-		{name: "null", value: nil},
 		{name: "float", value: float64(2.5)},
-		{name: "string", value: "2"},
+		{name: "SQL string", value: "2"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := FillValuesOfParamsInPlan(context.Background(), queryPlan, []any{test.value})
@@ -455,6 +450,18 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 		})
 	}
 
+	nullFilled, err := FillValuesOfParamsInPlan(context.Background(), queryPlan, []any{nil})
+	require.NoError(t, err)
+	require.True(t, firstWindowSpec(t, nullFilled).WindowFunc.GetF().Args[1].GetLit().GetIsnull())
+
+	binaryStringFilled, err := FillValuesOfParamsInPlan(context.Background(), queryPlan, []any{
+		ParamValue{Value: "2", IsBinaryProtocol: true},
+	})
+	require.NoError(t, err)
+	binaryStringOffset := firstWindowSpec(t, binaryStringFilled).WindowFunc.GetF().Args[1]
+	require.Equal(t, int32(types.T_int64), binaryStringOffset.Typ.Id)
+	require.Equal(t, int64(2), binaryStringOffset.GetLit().GetI64Val())
+
 	binaryFilled, err := FillValuesOfParamsInPlan(context.Background(), queryPlan, []any{comStmtIntParam(2)})
 	require.NoError(t, err)
 	// A COM_STMT integer offset is a native integer, materialized as an integer literal.
@@ -462,12 +469,7 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 	require.NotNil(t, offsetLit)
 	require.Equal(t, int64(2), offsetLit.GetI64Val(), offsetLit.String())
 
-	logicPlan, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"prepare nth_param from 'select nth_value(a, ?) over (order by a) from select_test.bind_select'",
-	)
-	require.NoError(t, err)
+	logicPlan := mustPlanSQL(t, "prepare nth_param from 'select nth_value(a, ?) over (order by a) from select_test.bind_select'")
 	prepare := logicPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 	require.Equal(t, []int32{int32(types.T_any)}, prepare.ParamTypes)
@@ -476,8 +478,19 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 	require.NotNil(t, preparedOffset.GetP())
 }
 
+func requirePreparedRangeFloor(t *testing.T, expr *planpb.Expr, pos int32) {
+	t.Helper()
+	require.Equal(t, int32(types.T_int64), expr.Typ.Id)
+	require.Equal(t, "cast", expr.GetF().GetFunc().GetObjName())
+	floor := expr.GetF().Args[0]
+	require.Equal(t, "floor", floor.GetF().GetFunc().GetObjName())
+	actual, ok := firstPlanParamPosition(floor)
+	require.True(t, ok)
+	require.Equal(t, pos, actual)
+}
+
 func TestPreparedWindowRangeFrameMarkers(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := parsers.Parse(
 		optimizer.CurrentContext().GetContext(),
 		dialect.MYSQL,
@@ -489,13 +502,13 @@ func TestPreparedWindowRangeFrameMarkers(t *testing.T) {
 	queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
 	require.NoError(t, err)
 	window := firstWindowSpec(t, queryPlan)
-	requirePreparedWindowFrameParam(t, window.Frame.Start.Val, types.T_int64, 1)
+	requirePreparedRangeFloor(t, window.Frame.Start.Val, 1)
 	require.Equal(t, planpb.FrameBound_CURRENT_ROW, window.Frame.End.Type)
 	require.Nil(t, window.Frame.End.Val)
 }
 
 func TestPreparedWindowRangeFrameMarkersInBothBounds(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := parsers.Parse(
 		optimizer.CurrentContext().GetContext(),
 		dialect.MYSQL,
@@ -507,12 +520,12 @@ func TestPreparedWindowRangeFrameMarkersInBothBounds(t *testing.T) {
 	queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
 	require.NoError(t, err)
 	window := firstWindowSpec(t, queryPlan)
-	requirePreparedWindowFrameParam(t, window.Frame.Start.Val, types.T_int64, 1)
-	requirePreparedWindowFrameParam(t, window.Frame.End.Val, types.T_int64, 2)
+	requirePreparedRangeFloor(t, window.Frame.Start.Val, 1)
+	requirePreparedRangeFloor(t, window.Frame.End.Val, 2)
 }
 
 func TestPreparedWindowRangeFrameMarkerRequiresNumericOrder(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	stmts, err := parsers.Parse(
 		optimizer.CurrentContext().GetContext(),
 		dialect.MYSQL,
@@ -527,9 +540,7 @@ func TestPreparedWindowRangeFrameMarkerRequiresNumericOrder(t *testing.T) {
 
 func TestPreparedWindowIntervalFrameMarkers(t *testing.T) {
 	ctx := context.Background()
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare frame_interval from select sum(n_nationkey) over (order by cast('2026-01-01' as datetime) range between interval ? second preceding and interval ? day following) from nation")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare frame_interval from select sum(n_nationkey) over (order by cast('2026-01-01' as datetime) range between interval ? second preceding and interval ? day following) from nation")
 	prepare := prepared.GetDcl().GetPrepare()
 	require.Len(t, prepare.ParamTypes, 2)
 	original := prepare.Plan.String()
@@ -566,7 +577,7 @@ func TestWindowIntervalFrameRequiresTemporalRange(t *testing.T) {
 		{"range", "n_nationkey", "requires a temporal ORDER BY"},
 	} {
 		for _, value := range []string{"?", "1", "-1"} {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL,
 				"select sum(n_nationkey) over (order by "+tc.order+" "+tc.frame+" interval "+value+" day preceding) from nation", 1)
 			require.NoError(t, err)
@@ -610,7 +621,7 @@ func TestYearKeyNumericRangeFrameBindsIntegerDistance(t *testing.T) {
 				orderBy += " desc"
 			}
 			sql := "select sum(x) over (order by " + orderBy + " " + tc.frame + ") from (select 1 x) t"
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
@@ -650,7 +661,7 @@ func TestYearKeyIntervalRangeFrameRejectedAtBinding(t *testing.T) {
 	} {
 		t.Run(frame, func(t *testing.T) {
 			sql := "select sum(x) over (order by cast(2020 as year) " + frame + ") from (select 1 x) t"
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
@@ -666,7 +677,7 @@ func TestYearKeyIntervalRangeFrameRejectedAtBinding(t *testing.T) {
 func TestPreparedWindowNestedIntervalFrameMarkersAreUnsupported(t *testing.T) {
 	for _, frameType := range []string{"rows", "range"} {
 		t.Run(frameType, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			stmts, err := parsers.Parse(
 				optimizer.CurrentContext().GetContext(),
 				dialect.MYSQL,
@@ -809,7 +820,7 @@ func buildNamedWindowPlan(t *testing.T, sql string) (*planpb.Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	return BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+	return BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 }
 
 func TestNamedWindowSpecHelpers(t *testing.T) {
@@ -1069,32 +1080,16 @@ func TestBuildPlanDefaultValueWindowFrames(t *testing.T) {
 }
 
 func TestPreparedNamedWindowParameterMetadata(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "used",
-			sql:  "select sum(n_nationkey) over w from nation window w as (order by n_nationkey rows ? preceding)",
-		},
-		{
-			name: "unused",
-			sql:  "select 1 from nation window w as (order by n_nationkey rows ? preceding)",
-		},
-		{
-			name: "reused by multiple functions",
-			sql:  "select sum(n_nationkey) over w, avg(n_nationkey) over w from nation window w as (order by n_nationkey rows ? preceding)",
-		},
+	tests := []namedSQL{
+		{"used", "select sum(n_nationkey) over w from nation window w as (order by n_nationkey rows ? preceding)"},
+		{"unused", "select 1 from nation window w as (order by n_nationkey rows ? preceding)"},
+		{"reused by multiple functions",
+			"select sum(n_nationkey) over w, avg(n_nationkey) over w from nation window w as (order by n_nationkey rows ? preceding)"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logicPlan, err := runOneStmt(
-				NewMockOptimizer(false, newPlanTestProcess(t)),
-				t,
-				"prepare named_window_param from '"+test.sql+"'",
-			)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, "prepare named_window_param from '"+test.sql+"'")
 			prepare := logicPlan.GetDcl().GetPrepare()
 			require.Equal(t, []int32{int32(types.T_any)}, prepare.ParamTypes)
 			require.Len(t, prepare.Plan.GetQuery().Params, 1)
@@ -1103,17 +1098,12 @@ func TestPreparedNamedWindowParameterMetadata(t *testing.T) {
 	}
 
 	t.Run("nested definitions are globally deduplicated", func(t *testing.T) {
-		logicPlan, err := runOneStmt(
-			NewMockOptimizer(false, newPlanTestProcess(t)),
-			t,
-			`prepare nested_named_window_param from '
+		logicPlan := mustPlanSQL(t, `prepare nested_named_window_param from '
 				select 1 from nation
 				window outer_w as (order by (
 					select 1 from nation
 					window inner_w as (order by n_nationkey rows ? preceding)
-				))'`,
-		)
-		require.NoError(t, err)
+				))'`)
 		prepare := logicPlan.GetDcl().GetPrepare()
 		require.Equal(t, []int32{int32(types.T_any)}, prepare.ParamTypes)
 		require.Len(t, prepare.Plan.GetQuery().Params, 1)
@@ -1160,11 +1150,7 @@ func TestNamedWindowValidationRetainsDependencies(t *testing.T) {
 	})
 
 	t.Run("prepare schema invalidation", func(t *testing.T) {
-		logicPlan, err := runOneStmt(
-			NewMockOptimizer(false, newPlanTestProcess(t)), t,
-			"prepare unused_named_window_dependency from '"+sql+"'",
-		)
-		require.NoError(t, err)
+		logicPlan := mustPlanSQL(t, "prepare unused_named_window_dependency from '"+sql+"'")
 		prepare := logicPlan.GetDcl().GetPrepare()
 		require.Len(t, prepare.GetSchemas(), 2)
 		refs := map[string]bool{}
@@ -1218,9 +1204,8 @@ func TestOptimizerRetainsNamedWindowValidationPrivilegeCarriers(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
-			require.NoError(t, err)
-			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			stmt := mustParseStmt(t, context.Background(), test.sql)
+			ctx := newTestCompiler(t, true)
 			query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			if test.dependent {
@@ -1243,8 +1228,8 @@ func TestOptimizerRetainsNamedWindowValidationPrivilegeCarriers(t *testing.T) {
 }
 
 func TestWindowValidationPrivilegeCarriersAreCompactAndDeduplicated(t *testing.T) {
-	owner := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
-	validation := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	owner := newSelectBuilder(t)
+	validation := newSelectBuilder(t)
 	wideTable := &planpb.TableDef{
 		TableType: "ordinary", Name: "region", TblId: 42, Version: 7, DbName: "tpch", DbId: 3,
 		Cols: make([]*planpb.ColDef, 1024),
@@ -1416,7 +1401,7 @@ func TestNamedWindowLimitPerQueryBlock(t *testing.T) {
 }
 
 func TestSnapshotWindowValidationCTEState(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	ctx := NewBindContext(builder, nil)
 	declarationCtx := NewBindContext(builder, nil)
 	declarationCtx.views = []string{"original_view"}
@@ -1572,7 +1557,7 @@ func requirePreparedWindowFrameParam(t *testing.T, expr *planpb.Expr, typ types.
 }
 
 func TestProjectionAndHavingBinderBindExprOnWindowAlias(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 	bindCtx.windowTag = builder.GenNewBindTag()
 
@@ -1595,7 +1580,7 @@ func TestProjectionAndHavingBinderBindExprOnWindowAlias(t *testing.T) {
 }
 
 func TestProjectionBinderBindWinFuncCachesWindowExpr(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 	bindCtx.windowTag = builder.GenNewBindTag()
 
@@ -1645,7 +1630,7 @@ func TestProjectionBinderRejectsNestedWindowFuncFromSQL(t *testing.T) {
 }
 
 func TestBuildPlanWindowDependencyValidation(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 
 	tests := []struct {
 		name    string
@@ -1703,7 +1688,7 @@ func TestBuildPlanWindowDependencyValidation(t *testing.T) {
 
 func TestHavingBinderBindWinFuncCoversFrameAndGuard(t *testing.T) {
 	t.Run("inside aggregate rejects window func", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		bindCtx := NewBindContext(builder, nil)
 		bindCtx.windowTag = builder.GenNewBindTag()
 
@@ -1715,7 +1700,7 @@ func TestHavingBinderBindWinFuncCoversFrameAndGuard(t *testing.T) {
 	})
 
 	t.Run("range frame binds frame constants", func(t *testing.T) {
-		builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+		builder := newSelectBuilder(t)
 		bindCtx := NewBindContext(builder, nil)
 		bindCtx.windowTag = builder.GenNewBindTag()
 
@@ -1892,13 +1877,7 @@ func TestBindWindowFuncExprValidationAndHelpers(t *testing.T) {
 	t.Run("bound window result in frame is rejected", func(t *testing.T) {
 		binder := testWindowValidationBinder()
 		binder.makeFrameValueFunc = func(tree.Expr, *planpb.Type) (*planpb.Expr, error) {
-			return &planpb.Expr{
-				Typ: planpb.Type{Id: int32(types.T_int64)},
-				Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-					RelPos: 9,
-					ColPos: 0,
-				}},
-			}, nil
+			return GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 9, 0), nil
 		}
 		ctx := &BindContext{windowTag: 9, windowByAst: make(map[string]int32)}
 		ws := testRowsWindowSpec()
@@ -2231,17 +2210,17 @@ func TestResetWindowIntervalExprRejectsNegativeValues(t *testing.T) {
 }
 
 func TestBinderMakeFrameConstValueWrappers(t *testing.T) {
-	builder := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	havingBinder := NewHavingBinder(builder, bindCtx)
 	projectionBinder := NewProjectionBinder(builder, bindCtx, havingBinder)
 
-	projExpr, err := projectionBinder.makeFrameConstValue(testNumVal(5), &planpb.Type{Id: int32(types.T_int64)})
+	projExpr, err := projectionBinder.bindWindowFrameBound(testNumVal(5), &planpb.Type{Id: int32(types.T_int64)}, rangeUnchanged)
 	require.NoError(t, err)
 	require.Equal(t, int64(5), projExpr.GetLit().Value.(*planpb.Literal_I64Val).I64Val)
 
-	havingExpr, err := havingBinder.makeFrameConstValue(testNumVal(6), &planpb.Type{Id: int32(types.T_int64)})
+	havingExpr, err := havingBinder.bindWindowFrameBound(testNumVal(6), &planpb.Type{Id: int32(types.T_int64)}, rangeUnchanged)
 	require.NoError(t, err)
 	require.Equal(t, int64(6), havingExpr.GetLit().Value.(*planpb.Literal_I64Val).I64Val)
 }
@@ -2250,21 +2229,13 @@ func TestContainsTagCoversWindowSubAndCorrBranches(t *testing.T) {
 	windowExpr := &planpb.Expr{
 		Expr: &planpb.Expr_W{
 			W: &planpb.WindowSpec{
-				WindowFunc: &planpb.Expr{
-					Expr: &planpb.Expr_Col{
-						Col: &planpb.ColRef{RelPos: 1},
-					},
-				},
+				WindowFunc: GetColExpr(planpb.Type{}, 1, 0),
 				PartitionBy: []*planpb.Expr{
 					{
 						Expr: &planpb.Expr_List{
 							List: &planpb.ExprList{
 								List: []*planpb.Expr{
-									{
-										Expr: &planpb.Expr_Col{
-											Col: &planpb.ColRef{RelPos: 2},
-										},
-									},
+									GetColExpr(planpb.Type{}, 2, 0),
 								},
 							},
 						},
@@ -2291,11 +2262,7 @@ func TestContainsTagCoversWindowSubAndCorrBranches(t *testing.T) {
 	require.True(t, containsTag(&planpb.Expr{
 		Expr: &planpb.Expr_Sub{
 			Sub: &planpb.SubqueryRef{
-				Child: &planpb.Expr{
-					Expr: &planpb.Expr_Col{
-						Col: &planpb.ColRef{RelPos: 4},
-					},
-				},
+				Child: GetColExpr(planpb.Type{}, 4, 0),
 			},
 		},
 	}, 4))
@@ -2317,11 +2284,10 @@ func TestWindowScalarInputsAreLowered(t *testing.T) {
 		{"stacked windows", "select row_number() over(order by (select 1)),sum((select n_nationkey)) over(partition by n_regionkey) from nation", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			opt := NewMockOptimizer(false, newPlanTestProcess(t))
+			opt := newTestOptimizer(t)
 			stmts, err := parsers.Parse(opt.CurrentContext().GetContext(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
-			p, err := BuildPlan(opt.CurrentContext(), stmts[0], false, nil)
-			require.NoError(t, err)
+			p := mustBuildPlan(t, opt.CurrentContext(), stmts[0])
 			windows := allWindowSpecs(p)
 			require.NotEmpty(t, windows)
 			for _, w := range windows {
@@ -2351,7 +2317,7 @@ func TestScalarInputsRejectMultipleColumns(t *testing.T) {
 		"select row_number() over(partition by (select 1,2)) from nation",
 		"select row_number() over(order by (select n_nationkey,n_regionkey from nation limit 1)) from nation",
 	} {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		stmts, err := parsers.Parse(ctx.GetContext(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
 		_, err = BuildPlan(ctx, stmts[0], false, nil)
@@ -2363,7 +2329,7 @@ func TestScalarInputsRejectMultipleColumns(t *testing.T) {
 		"select (1,2)=(select n_nationkey,n_regionkey from nation limit 1)",
 		"select exists(select n_nationkey,n_regionkey from nation)",
 	} {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+		ctx := newTestCompiler(t, true)
 		stmts, err := parsers.Parse(ctx.GetContext(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
 		_, err = BuildPlan(ctx, stmts[0], false, nil)
@@ -2387,7 +2353,7 @@ func TestNtileRequiresRowIndependentBuckets(t *testing.T) {
 		{"constant expression", "select ntile(1 + 1) over (order by n_nationkey) from nation", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			_, err := runOneStmt(mock, t, tc.sql)
 			if tc.invalid {
 				require.EqualError(t, err, "Incorrect arguments to ntile")
@@ -2516,6 +2482,7 @@ func TestRangeFrameBoundTypeWidening(t *testing.T) {
 		{name: "smallint", orderType: types.T_int16, boundType: types.T_int64},
 		{name: "int", orderType: types.T_int32, boundType: types.T_int64},
 		{name: "bigint", orderType: types.T_int64, boundType: types.T_int64},
+		{name: "bit", orderType: types.T_bit, boundType: types.T_uint64},
 		{name: "uint", orderType: types.T_uint32, boundType: types.T_uint32},
 		{name: "decimal", orderType: types.T_decimal64, boundType: types.T_decimal64},
 	} {
@@ -2523,5 +2490,239 @@ func TestRangeFrameBoundTypeWidening(t *testing.T) {
 			got := rangeFrameBoundType(tc.orderType.ToType().PlanType())
 			require.Equal(t, int32(tc.boundType), got.Id)
 		})
+	}
+}
+
+func TestWindowRangeDistanceFoldsAtKeyScale(t *testing.T) {
+	for _, tc := range []struct {
+		frame              string
+		wantStart, wantEnd int64
+	}{
+		{"range between 0.999 preceding and 0.001 preceding", 99, 1},
+		{"desc range between 0.999 preceding and 0.001 preceding", 99, 1},
+		{"range between 0.00000000000000000001 following and 1.009 following", 1, 100},
+		{"desc range between 0.00000000000000000001 following and 1.009 following", 1, 100},
+		{"range between 1.00000000000000000001 preceding and 0.01000000000000000001 preceding", 100, 2},
+		{"range between 0.01 preceding and 1 following", 1, 100},
+		{"range between 1e-66 preceding and 1e-67 preceding", 0, 1},
+		{"desc range between 1e-76 following and 1e-67 following", 1, 0},
+	} {
+		t.Run(tc.frame, func(t *testing.T) {
+			optimizer := newTestOptimizer(t)
+			sql := "select count(*) over (order by cast(n_nationkey as decimal(6,2)) " + tc.frame + ") from nation"
+			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			query, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
+			require.NoError(t, err)
+			spec := firstWindowSpec(t, query)
+			coefficient := func(bound *planpb.FrameBound) int64 {
+				t.Helper()
+				require.Equal(t, int32(types.T_decimal64), bound.Val.Typ.Id)
+				require.Equal(t, int32(2), bound.Val.Typ.Scale)
+				value := bound.Val.GetLit().GetDecimal64Val()
+				require.NotNil(t, value)
+				return value.A
+			}
+			require.Equal(t, tc.wantStart, coefficient(spec.Frame.Start))
+			require.Equal(t, tc.wantEnd, coefficient(spec.Frame.End))
+		})
+	}
+}
+
+func TestWindowRangeScientificDistanceAtKeyScale(t *testing.T) {
+	for _, tc := range []struct {
+		frame, start, end string
+	}{
+		{"range between 12.125e0 preceding and 11.875e0 preceding", "12.125", "11.875"},
+		{"desc range between 11.875e0 following and 12.125e0 following", "11.875", "12.125"},
+		{"range between 12.124999999999998e0 preceding and 11.875000000000002e0 preceding", "12.124999999999998", "11.875000000000002"},
+		{"range between 1.234567890123456e-6 following and 2.345678901234567e-6 following", "0.00000123456789012346", "0.00000234567890123456"},
+	} {
+		t.Run(tc.frame, func(t *testing.T) {
+			opt := newTestOptimizer(t)
+			sql := "select count(*) over (order by cast(n_nationkey as decimal(22,20)) " + tc.frame + ") from nation"
+			stmt, err := parsers.ParseOne(opt.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			q, err := BuildPlan(opt.CurrentContext(), stmt, true, nil)
+			require.NoError(t, err)
+			frame := firstWindowSpec(t, q).Frame
+			check := func(bound *planpb.FrameBound, want string) {
+				t.Helper()
+				require.Equal(t, int32(20), bound.Val.Typ.Scale)
+				d := bound.Val.GetLit().GetDecimal128Val()
+				require.NotNil(t, d)
+				expected, err := types.ParseDecimal128(want, 22, 20)
+				require.NoError(t, err)
+				require.Equal(t, expected, types.Decimal128{B0_63: uint64(d.A), B64_127: uint64(d.B)})
+			}
+			check(frame.Start, tc.start)
+			check(frame.End, tc.end)
+		})
+	}
+}
+
+func TestWindowRangeUnsignedDistanceWidth(t *testing.T) {
+	for _, tc := range []struct {
+		key types.T
+		max int64
+	}{
+		{types.T_uint8, 255},
+		{types.T_uint16, 65535},
+		{types.T_uint32, 4294967295},
+	} {
+		t.Run(tc.key.String(), func(t *testing.T) {
+			frame := &tree.FrameClause{Type: tree.Range,
+				Start: &tree.FrameBound{Type: tree.Preceding, Expr: testNumVal(tc.max)},
+				End:   &tree.FrameBound{Type: tree.Following, Expr: testNumVal(1)}}
+			require.Equal(t, tc.key, rangeOrderType(tc.key, frame))
+			frame.End.Expr = testNumVal(tc.max + 1)
+			require.Equal(t, types.T_uint64, rangeOrderType(tc.key, frame))
+			frame.End.Expr = testNumVal(1)
+			frame.Start.Expr = &tree.ParamExpr{}
+			require.Equal(t, types.T_uint64, rangeOrderType(tc.key, frame))
+		})
+	}
+}
+
+func TestPreparedWindowRangeValidatesBothDistances(t *testing.T) {
+	stmt, err := runOneStmt(newTestOptimizer(t), t,
+		"prepare bounds from 'select count(*) over (order by cast(n_nationkey as decimal(6,2)) desc range between ? preceding and ? preceding) from nation'")
+	require.NoError(t, err)
+	query := stmt.GetDcl().GetPrepare().GetPlan()
+	spec := firstWindowSpec(t, query)
+	require.Equal(t, int32(2), spec.Frame.Start.Val.Typ.Scale)
+	require.Equal(t, int32(2), spec.Frame.End.Val.Typ.Scale)
+	check := func(start, end any) error {
+		return ValidatePreparedWindowParams(context.Background(), query, []any{start, end})
+	}
+	require.NoError(t, check(1, 0.001))
+	require.ErrorContains(t, check(-0.001, 0), "finite non-negative")
+	require.ErrorContains(t, check(1, -0.001), "finite non-negative")
+	require.ErrorContains(t, check(1, "-1e-77"), "finite non-negative")
+	require.NoError(t, check("-0e-100", 0))
+	require.ErrorContains(t, check(1, nil), "cannot be NULL")
+	require.NoError(t, check(1.001, 0))
+}
+
+func TestPreparedWindowRangeConversion(t *testing.T) {
+	mock := newTestOptimizer(t)
+	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
+		"select count(*) over (order by cast(n_nationkey as decimal(6,2)) range ? preceding) from nation", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	for _, tc := range []struct {
+		source types.T
+		value  any
+	}{
+		{types.T_text, "0.00999999999999999999"},
+		{types.T_text, "0.01"},
+		{types.T_int64, "1"},
+		{types.T_float64, 0.29},
+		{types.T_float64, 0.2899999999999999},
+	} {
+		spelling := preparedNumericValueSpelling(tc.value)
+		t.Run(spelling, func(t *testing.T) {
+			proc := mock.ctxt.GetProcess()
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
+			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
+			require.NoError(t, vector.AppendBytes(params, []byte(spelling), false, proc.Mp()))
+			proc.SetPrepareParams(params)
+			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt,
+				[]PreparedSourceBinding{{Position: 0, Type: tc.source.ToType()}},
+				[]any{ParamValue{Value: tc.value, IsBinaryProtocol: true}})
+			require.NoError(t, err)
+			if tc.source.IsFloat() {
+				require.Len(t, bound.RangeProofs, 1)
+				bindings := []PreparedSourceBinding{{Position: 0, Type: tc.source.ToType()}}
+				for _, next := range []any{0.375, 1.5, 0.2899999999999999} {
+					require.True(t, MatchPreparedRangeProofs(bound.RangeProofs, bindings, []any{next}))
+				}
+				for _, next := range []any{1e-20, -0.01, nil, "0.29"} {
+					require.False(t, MatchPreparedRangeProofs(bound.RangeProofs, bindings, []any{next}))
+				}
+				bindings[0].Type = types.T_float32.ToType()
+				require.False(t, MatchPreparedRangeProofs(bound.RangeProofs, bindings, []any{0.29}))
+			}
+			require.False(t, bound.ValueDependent)
+			if tc.source.IsMySQLString() {
+				require.Len(t, bound.RangeProofs, 1)
+			}
+			value := firstWindowSpec(t, bound.Plan).Frame.Start.Val
+			require.True(t, function.ContainsParameter(value))
+			require.Equal(t, int32(2), value.Typ.Scale)
+		})
+	}
+}
+
+func TestPreparedWindowRangeFloatDomainReuse(t *testing.T) {
+	bindings := []PreparedSourceBinding{{Position: 0, Type: types.T_float64.ToType()}}
+	for _, tc := range []struct {
+		scale                  int32
+		first, same, different float64
+	}{
+		{20, 12.125, 11.875, 1e-21},
+		{20, 1e-21, 9e-21, 12.125},
+		{20, 1e-21, 9e-21, 1e-22},
+		{2, 1e-67, 9e-67, 1e-66},
+		// As DECIMAL(65,2), the shortest spelling of this DOUBLE ends
+		// in 020. A detour through Decimal128 would instead end in 016.
+		{2, 100000000000000016, 1e17, 0.29},
+		{2, 0.29, 0.375, 100000000000000016},
+	} {
+		ctx := withPreparedSourceBindings(context.Background(), bindings, []any{tc.first})
+		state := preparedBindingState(ctx)
+		state.selectStatement = true
+		e := &planpb.Expr{
+			Typ:  bindings[0].Type.PlanType(),
+			Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}},
+		}
+		conversion, ok := rangeFloor.bindPreparedRange(ctx, e, tc.scale)
+		require.True(t, ok)
+		if tc.first >= 1<<53 {
+			require.Equal(t, types.Type{}, conversion.domain)
+		}
+		require.False(t, state.valueDependent)
+		require.Len(t, state.rangeProofs, 1)
+		match := func(value any) bool {
+			return MatchPreparedRangeProofs(state.rangeProofs, bindings,
+				[]any{ParamValue{IsBinaryProtocol: true, Value: value}})
+		}
+		require.True(t, match(tc.same))
+		require.False(t, match(tc.different))
+		require.False(t, match(1e-100))
+		require.False(t, match(nil))
+	}
+}
+
+func TestPreparedWindowRangeTextReuse(t *testing.T) {
+	bindings := []PreparedSourceBinding{{Position: 0, Type: types.T_text.ToType()}}
+	below := "0.00" + strings.Repeat("9", 80)
+	above := "0.01" + strings.Repeat("0", 80) + "1"
+	for _, tc := range []struct {
+		first, same, different string
+	}{
+		{"0.01", "1.009", "1e-67"},
+		{"1e-67", "9e-67", "1e-77"},
+		{below, "1.00" + strings.Repeat("9", 80), above},
+		{above, "1e-77", below},
+	} {
+		for _, round := range []rangeRounding{rangeFloor, rangeCeil} {
+			ctx := withPreparedSourceBindings(context.Background(), bindings, []any{tc.first})
+			state := preparedBindingState(ctx)
+			state.selectStatement = true
+			e := &planpb.Expr{Typ: bindings[0].Type.PlanType(), Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
+			_, ok := round.bindPreparedRange(ctx, e, 2)
+			require.True(t, ok)
+			require.False(t, state.valueDependent)
+			require.Len(t, state.rangeProofs, 1)
+			match := func(value any) bool {
+				return MatchPreparedRangeProofs(state.rangeProofs, bindings, []any{ParamValue{Value: value, IsBinaryProtocol: true}})
+			}
+			require.True(t, match([]byte(tc.same)), tc.first)
+			for _, v := range []any{tc.different, nil, "invalid", "-1e-77", "-0.1", 0.01} {
+				require.False(t, match(v), "%s -> %v", tc.first, v)
+			}
+		}
 	}
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,7 +49,7 @@ func TestPersistedJSONConsumersReplayPredecessorPlan(t *testing.T) {
 		"sha2":     "0a07083d20800140033a3f0a0d2080808080a01842047368613212210a04084740033a190a0f208080808080024206636f6e63617412060a02083e2a00120b0a04081710011203288002",
 		"soundex":  "0a0a084720ffffffff0740033a350a102080808080d02c4207736f756e64657812210a04084740033a190a0f208080808080024206636f6e63617412060a02083e2a00",
 	}
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	b := batch.NewWithSize(1)
 	defer b.Clean(proc.Mp())

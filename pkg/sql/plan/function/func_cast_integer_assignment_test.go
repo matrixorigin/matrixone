@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -62,20 +63,18 @@ func TestTemporalToBigIntAssignmentRoundsBeforePacking(t *testing.T) {
 			{"ordinary", castModeNormal, source.truncated},
 		} {
 			t.Run(source.input.typ.Oid.String()+"/"+tc.name, func(t *testing.T) {
-				proc := newMemoryFunctionTestProcess(t)
+				proc := testutil.NewPlanProcess(t)
 				t.Cleanup(func() {
 					proc.Free()
 					require.Zero(t, proc.Mp().CurrNB())
 				})
-				test := NewFunctionTestCase(proc, []FunctionTestInput{
+				checkNamedFunction(t, proc, func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+					return newCast(parameters, result, proc, length, tc.mode, false)
+				}, "",
+					NewFunctionTestResult(target, false, tc.want, nulls),
 					source.input,
 					NewFunctionTestInput(target, []int64{}, nil),
-				}, NewFunctionTestResult(target, false, tc.want, nulls),
-					func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-						return newCast(parameters, result, proc, length, tc.mode, false)
-					})
-				ok, info := test.RunAndFree()
-				require.True(t, ok, info)
+				)
 			})
 		}
 	}
@@ -92,7 +91,7 @@ func TestIntegerAssignmentClampsTypedSourceOutsideStrictMode(t *testing.T) {
 		{"ignore", "STRICT_TRANS_TABLES", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newMemoryFunctionTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			defer proc.Free()
 			proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 				if name == "sql_mode" {
@@ -111,10 +110,10 @@ func TestIntegerAssignmentClampsTypedSourceOutsideStrictMode(t *testing.T) {
 			if tc.ignore {
 				fn = NewAssignIgnoreCast
 			}
-			testCase := NewFunctionTestCase(proc, inputs,
-				NewFunctionTestResult(types.T_uint8.ToType(), tc.wantError, []uint8{255, 0}, nil), fn)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, fn,
+				NewFunctionTestResult(types.T_uint8.ToType(), tc.wantError, []uint8{255, 0}, nil),
+				inputs...,
+			)
 			if tc.wantError {
 				require.Empty(t, warnings.warnings)
 			} else {
@@ -129,7 +128,7 @@ func TestIntegerAssignmentClampsTypedSourceOutsideStrictMode(t *testing.T) {
 }
 
 func TestIntegerAssignmentClampsExact64BitBoundaries(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 		if name == "sql_mode" {
@@ -154,9 +153,7 @@ func TestIntegerAssignmentClampsExact64BitBoundaries(t *testing.T) {
 			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0}, nil)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, tc.target}, tc.want, NewAssignCast)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, NewAssignCast, tc.want, tc.input, tc.target)
 		})
 	}
 	require.Zero(t, proc.Mp().CurrNB())
@@ -164,7 +161,7 @@ func TestIntegerAssignmentClampsExact64BitBoundaries(t *testing.T) {
 
 func TestFloatAssignmentClampsOutsideStrictMode(t *testing.T) {
 	for _, ignore := range []bool{false, true} {
-		proc := newMemoryFunctionTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 			if name == "sql_mode" {
 				if ignore {
@@ -184,10 +181,10 @@ func TestFloatAssignmentClampsOutsideStrictMode(t *testing.T) {
 			NewFunctionTestInput(types.T_float64.ToType(), []float64{300.4, -1}, nil),
 			NewFunctionTestInput(types.T_uint8.ToType(), []uint8{0, 0}, nil),
 		}
-		testCase := NewFunctionTestCase(proc, inputs,
-			NewFunctionTestResult(types.T_uint8.ToType(), false, []uint8{255, 0}, nil), fn)
-		ok, info := testCase.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			NewFunctionTestResult(types.T_uint8.ToType(), false, []uint8{255, 0}, nil),
+			inputs...,
+		)
 		require.Len(t, warnings.warnings, 2)
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -196,7 +193,7 @@ func TestFloatAssignmentClampsOutsideStrictMode(t *testing.T) {
 
 func TestNonStrictIntegerAssignmentAdjustsTextSources(t *testing.T) {
 	for _, ignore := range []bool{false, true} {
-		proc := newMemoryFunctionTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 			if name == "sql_mode" {
 				if ignore {
@@ -216,10 +213,10 @@ func TestNonStrictIntegerAssignmentAdjustsTextSources(t *testing.T) {
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{"300", "bad"}, nil),
 			NewFunctionTestInput(types.T_uint8.ToType(), []uint8{0, 0}, nil),
 		}
-		testCase := NewFunctionTestCase(proc, inputs,
-			NewFunctionTestResult(types.T_uint8.ToType(), false, []uint8{255, 0}, nil), fn)
-		ok, info := testCase.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn,
+			NewFunctionTestResult(types.T_uint8.ToType(), false, []uint8{255, 0}, nil),
+			inputs...,
+		)
 		require.Len(t, warnings.warnings, 2)
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -227,7 +224,7 @@ func TestNonStrictIntegerAssignmentAdjustsTextSources(t *testing.T) {
 }
 
 func TestStrictIntegerAssignmentRejectsTextOverflow(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	defer proc.Free()
 	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 		if name == "sql_mode" {
@@ -239,15 +236,12 @@ func TestStrictIntegerAssignmentRejectsTextOverflow(t *testing.T) {
 		NewFunctionTestInput(types.T_varchar.ToType(), []string{"300"}, nil),
 		NewFunctionTestInput(types.T_uint8.ToType(), []uint8{0}, nil),
 	}
-	testCase := NewFunctionTestCase(proc, inputs,
-		NewFunctionTestResult(types.T_uint8.ToType(), true, []uint8{0}, nil), NewAssignCast)
-	ok, info := testCase.RunAndFree()
-	require.True(t, ok, info)
+	checkFunction(t, proc, NewAssignCast, wantFunctionError(types.T_uint8.ToType()), inputs...)
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
 func TestIntegerAssignmentContracts(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -418,7 +412,7 @@ func TestIntegerAssignmentContracts(t *testing.T) {
 
 func TestMediumIntAssignmentBounds(t *testing.T) {
 	newProc := func(sqlMode string) *process.Process {
-		proc := newMemoryFunctionTestProcess(t)
+		proc := testutil.NewPlanProcess(t)
 		proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 			if name == "sql_mode" {
 				return sqlMode, nil
@@ -487,10 +481,7 @@ func TestMediumIntAssignmentBounds(t *testing.T) {
 				NewFunctionTestInput(tc.source, tc.values, nil),
 				NewFunctionTestInput(tc.target, tc.want, nil),
 			}
-			testCase := NewFunctionTestCase(proc, inputs,
-				NewFunctionTestResult(tc.target, tc.fail, tc.want, nil), NewAssignCast)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, NewAssignCast, NewFunctionTestResult(tc.target, tc.fail, tc.want, nil), inputs...)
 		})
 	}
 
@@ -517,10 +508,7 @@ func TestMediumIntAssignmentBounds(t *testing.T) {
 				NewFunctionTestInput(tc.source, tc.values, nil),
 				NewFunctionTestInput(tc.target, tc.want, nil),
 			}
-			testCase := NewFunctionTestCase(proc, inputs,
-				NewFunctionTestResult(tc.target, false, tc.want, nil), NewAssignCast)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, NewAssignCast, NewFunctionTestResult(tc.target, false, tc.want, nil), inputs...)
 			require.Len(t, warnings.warnings, i+1)
 			require.Equal(t, numericWarning{
 				code: moerr.ER_WARN_DATA_OUT_OF_RANGE,

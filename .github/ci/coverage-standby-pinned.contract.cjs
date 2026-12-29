@@ -64,20 +64,23 @@ test('only an eligible full PR switches both UT jobs, including on the release b
   assert.match(selector, /if: steps\.shared_ut\.outputs\.enabled == 'true'/);
   assert.match(selector, /python3 \.shared-entry\/scripts\/coverage_pr_entry\.py/);
   assert.match(selector, /COVERAGE_ENABLE_4_2_DEV: \$\{\{ github\.base_ref == '4\.2-dev' \}\}/);
+  assert.match(selector, /COVERAGE_ADMISSION: \$\{\{ steps\.admit\.outputs\.revision \}\}/);
   const normal = ['matrixone-ci', 'matrixone-ut-coverage'];
   const shared = ['matrixone-ci-shared-sca', 'matrixone-shared-ut'];
   for (const base of ['main', '4.2-dev']) {
     for (const allowed of ['true', 'false', '']) {
-      const outputs = { pr_valid: 'true', scope: 'full', shared_ut: allowed };
-      const chosen = [...normal, ...shared].filter(name => {
+      const chosen = (allowed_attempt) => [...normal, ...shared].filter(name => {
+        const outputs = { pr_valid: 'true', scope: 'full', shared_ut: allowed, allowed_attempt };
         const block = entry.split(`\n  ${name}:\n`)[1];
         const condition = block.match(/^    if: \$\{\{ (.*) \}\}$/m)[1];
         return runInNewContext(condition, {
-          needs: { preflight: { outputs } }, github: { base_ref: base },
+          needs: { preflight: { outputs } }, github: { base_ref: base, run_attempt: '2' },
           contains: (items, value) => items.includes(value), fromJSON: JSON.parse,
         });
       });
-      assert.deepEqual(chosen, allowed === 'true' ? shared : normal);
+      assert.deepEqual(chosen('any'), allowed === 'true' ? shared : normal);
+      assert.deepEqual(chosen('2'), allowed === 'true' ? shared : normal);
+      assert.deepEqual(chosen('1'), []);
     }
   }
 });

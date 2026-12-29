@@ -56,8 +56,7 @@ func TestJSONStringConsumerJSONOverloads(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := GetFunctionByName(context.Background(), tc.name, tc.args)
-			require.NoError(t, err)
+			got := mustResolveFunction(t, context.Background(), tc.name, tc.args)
 			_, overloadIndex := DecodeOverloadID(got.GetEncodedOverloadID())
 			wantOverload := int32(0)
 			if tc.name == "elt" {
@@ -90,8 +89,7 @@ func TestJSONStringConsumerRemainingFunctionsKeepJSONAsSource(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name+"/"+tc.args[len(tc.args)-1].Oid.String(), func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), tc.name, tc.args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), tc.name, tc.args)
 			_, overloadIndex := DecodeOverloadID(resolved.GetEncodedOverloadID())
 			require.Equal(t, tc.wantOverload, overloadIndex)
 			casts, shouldCast := resolved.ShouldDoImplicitTypeCast()
@@ -118,8 +116,7 @@ func TestJSONStringConsumerNonJSONTypesKeepExistingOverloads(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), tc.name, tc.args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), tc.name, tc.args)
 			_, shouldCast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, shouldCast)
 		})
@@ -136,8 +133,7 @@ func TestJSONStringConsumerJSONResultBounds(t *testing.T) {
 		{name: "soundex", want: types.NewWithCharset(types.T_text, types.MaxLongTextLen, 0, types.CharsetUTF8)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(context.Background(), tc.name, []types.Type{types.T_json.ToType()})
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, context.Background(), tc.name, []types.Type{types.T_json.ToType()})
 			require.Equal(t, tc.want, resolved.GetReturnType())
 		})
 	}
@@ -185,8 +181,7 @@ func TestJSONStringConsumerRegisteredExecutors(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := GetFunctionByName(proc.Ctx, tc.name, tc.args)
-			require.NoError(t, err)
+			got := mustResolveFunction(t, proc.Ctx, tc.name, tc.args)
 			_, overloadIndex := DecodeOverloadID(got.GetEncodedOverloadID())
 			wantOverload := int32(0)
 			if tc.name == "elt" {
@@ -221,8 +216,7 @@ func runRegisteredJSONStringConsumer(
 ) []byte {
 	t.Helper()
 	require.Len(t, values, len(argTypes))
-	resolved, err := GetFunctionByName(proc.Ctx, name, argTypes)
-	require.NoError(t, err)
+	resolved := mustResolveFunction(t, proc.Ctx, name, argTypes)
 	inputs := make([]*vector.Vector, len(argTypes))
 	for i := range argTypes {
 		inputs[i] = newVectorByType(proc.Mp(), argTypes[i], values[i], nil)
@@ -431,8 +425,7 @@ func TestJSONStringConsumerBinaryReturnType(t *testing.T) {
 				"concat_ws": {types.T_json.ToType(), binaryType},
 				"elt":       {types.T_int64.ToType(), types.T_json.ToType(), binaryType},
 			}[name]
-			got, err := GetFunctionByName(context.Background(), name, args)
-			require.NoError(t, err)
+			got := mustResolveFunction(t, context.Background(), name, args)
 			_, overloadIndex := DecodeOverloadID(got.GetEncodedOverloadID())
 			wantOverload := int32(0)
 			if name == "elt" {
@@ -608,8 +601,7 @@ func TestJSONStringConsumerCastsOnlyNonJSONOperands(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := GetFunctionByName(proc.Ctx, tc.name, tc.args)
-			require.NoError(t, err)
+			got := mustResolveFunction(t, proc.Ctx, tc.name, tc.args)
 			_, overloadIndex := DecodeOverloadID(got.GetEncodedOverloadID())
 			wantOverload := int32(0)
 			if tc.name == "elt" {
@@ -723,13 +715,7 @@ func TestConcatWsJSONStringOperands(t *testing.T) {
 	otherNulls := []bool{false, false, true, false, false}
 	separatorNulls := []bool{false, false, false, false, true}
 
-	tc := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(), separator, separatorNulls),
-			NewFunctionTestInput(types.T_json.ToType(), values, valueNulls),
-			NewFunctionTestInput(types.T_varchar.ToType(), other, otherNulls),
-		},
+	checkFunction(t, proc, ConcatWs,
 		NewFunctionTestResult(types.T_text.ToType(), false,
 			[]string{
 				`null"|"z`,
@@ -738,10 +724,10 @@ func TestConcatWsJSONStringOperands(t *testing.T) {
 				"z",
 				"",
 			}, []bool{false, false, false, false, true}),
-		ConcatWs,
+		NewFunctionTestInput(types.T_json.ToType(), separator, separatorNulls),
+		NewFunctionTestInput(types.T_json.ToType(), values, valueNulls),
+		NewFunctionTestInput(types.T_varchar.ToType(), other, otherNulls),
 	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestEltJSONStringOperandsAndSelection(t *testing.T) {

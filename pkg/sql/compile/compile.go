@@ -245,6 +245,7 @@ func (c *Compile) Release() {
 	if c == nil {
 		return
 	}
+	c.releaseWitness()
 	c.releaseAdaptiveDOPSlot()
 	c.discardLoadPromotionRanges()
 	if c.preflightPending {
@@ -342,6 +343,7 @@ func (c *Compile) FreezeResultMetadata() {
 }
 
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string, diagnosticProof ...bool) error {
+	c.releaseWitness()
 	c.releaseAdaptiveDOPSlot()
 	c.queryNCPU = 0
 	c.discardLoadPromotionRanges()
@@ -538,6 +540,7 @@ func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
 }
 
 func (c *Compile) clear() {
+	c.releaseWitness()
 	if c.anal != nil {
 		c.anal.release()
 	}
@@ -1015,6 +1018,7 @@ func closeMaterializedSourceGenerations(sources []*materialized.Source) {
 // after it returns, all submitted scope goroutines have quiesced and the
 // attempt closes both executed and statically planned-but-unstarted owners.
 func (c *Compile) runPipelineAttempt(run func() error) (err error) {
+	defer c.releaseWitness()
 	// Logical window arguments remain execution-time errors when LIMIT 0
 	// removes their physical operator. Check each retry before sources start.
 	if err = window.ValidateIntervalFrameBounds(c.proc, c.pn); err != nil {
@@ -1583,6 +1587,13 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		dopPlan = &plan.Plan{Plan: &plan.Plan_Query{Query: qry}, IsPrepare: c.pn.IsPrepare}
 	}
 	plan2.CalcQueryDOP(dopPlan, ncpu, len(c.cnList), c.execType)
+
+	// Keep the logical plan intact for prepared execution, retries, and
+	// runtime domain validation. The entire scan must share one generation.
+	if !hasSequence {
+		c.witness = c.localWitness(qry)
+		defer func() { c.witness = nil }()
+	}
 
 	c.initAnalyzeModule(qry)
 	firstStep := c.firstStepToCompile(qry)
@@ -2312,6 +2323,22 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 		ss = c.compileProjection(node, c.compileRestrict(node, c.compileFill(node, ss)))
 		return ss, nil
 	case plan.Node_JOIN:
+		if c.witness.Removes(curNodeIdx) {
+			side := 0
+			if node.IsRightJoin {
+				side = 1
+			}
+			ss, err = c.compilePlanScope(step, node.Children[side], nodes)
+			if err != nil {
+				return nil, err
+			}
+			c.setAnalyzeCurrent(ss, int(curNodeIdx))
+			project := &plan.Node{NodeType: plan.Node_PROJECT, ProjectList: plan2.DeepCopyExprList(node.ProjectList)}
+			for _, expr := range project.ProjectList {
+				expr.GetCol().RelPos = 0
+			}
+			return c.compileProjection(project, ss), nil
+		}
 		leftNode := nodes[node.Children[0]]
 		unionProbe := canPreserveParallelUnionAllBranches(leftNode)
 		membership := unionProbe && c.canPartitionMembershipBranches(node)
@@ -2323,7 +2350,10 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 		if err != nil {
 			return nil, err
 		}
-		if lookedUp, err := c.compileRecursiveLookupJoin(node, nodes, curNodeIdx, left); err != nil {
+		// Pagination identifies its owner by the logical node pointer. Only
+		// join operators (including recursive lookup) take the physical copy.
+		physical := c.physicalAntiJoin(node)
+		if lookedUp, err := c.compileRecursiveLookupJoin(physical, nodes, curNodeIdx, left); err != nil {
 			return nil, err
 		} else if lookedUp {
 			return c.compileSort(node, left), nil
@@ -2358,7 +2388,7 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 				c.productL2IgnoredOf[node] = ig
 			}
 		}
-		ss = c.compileSort(node, c.compileJoin(node, nodes[node.Children[0]], nodes[node.Children[1]], left, right))
+		ss = c.compileSort(node, c.compileJoin(physical, nodes[node.Children[0]], nodes[node.Children[1]], left, right))
 		return ss, nil
 	case plan.Node_SORT:
 		ss, err = c.compilePlanScopeWithUnionAllDemand(
@@ -5939,6 +5969,10 @@ func (c *Compile) compileTableScanWithNode(node *plan.Node, engNode engine.Node,
 		node: node,
 	}
 
+	if w := c.witness; w != nil && w.Scan == node.NodeId {
+		s.DataSource.witness = w
+		s.DataSource.markKeyRuns = true
+	}
 	op := constructTableScan(node)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 	s.setRootOperator(op)
@@ -6022,6 +6056,80 @@ func requiredVectorMembership(node *plan.Node) bool {
 		}
 	}
 	return false
+}
+
+// The Compile owns the buffer reservation across all readers, including
+// failures before any reader starts. A retry compiles a fresh attempt.
+func (c *Compile) reserveWitnessMemory() bool {
+	if c.witnessMemory != nil {
+		return false
+	}
+	budget, err := c.proc.GetExecutionResourceBudget()
+	if err != nil {
+		return false
+	}
+	c.witnessMemory, err = budget.ReserveTransientMemory(table_scan.WitnessSortBytes)
+	if err != nil {
+		return false
+	}
+	// Leave room for scan output and the remaining joins, at both the
+	// statement and CN limits. No pipeline has been issued yet.
+	if !budget.HalfMemoryFree() {
+		c.releaseWitness()
+		return false
+	}
+	return true
+}
+
+func (c *Compile) releaseWitness() {
+	// The single local scan owns one set. After workers quiesce, close
+	// even lanes that never reached Pipeline.RunWithReader. Closing a
+	// witness reader again does nothing.
+	if c.closeWitnessReaders != nil {
+		c.closeWitnessReaders()
+		c.closeWitnessReaders = nil
+	}
+	c.witnessProof = nil
+	if c.witnessMemory != nil {
+		c.witnessMemory.Release()
+		c.witnessMemory = nil
+	}
+}
+
+func (c *Compile) witnessPlacement() bool {
+	// Cached physical pipelines must never retain a statement's admission.
+	// Remote workers do not carry the local reader set.
+	return !c.isPrepare && !c.pn.GetIsPrepare() && c.addr != "" && len(c.cnList) == 1 && c.cnList[0].Addr == c.addr
+}
+
+func (c *Compile) localWitness(q *plan.Query) *plan2.WitnessPlan {
+	if !c.witnessPlacement() {
+		return nil
+	}
+	w := plan2.ChooseWitness(q)
+	if w == nil {
+		return nil
+	}
+	if resolve := c.proc.GetResolveVariableFunc(); resolve != nil {
+		v, err := resolve("optimizer_hints", true, false)
+		hints, _ := v.(string)
+		if err != nil || !plan2.SharedWitnessEnabled(hints) {
+			return nil
+		}
+	}
+	rel, _, ctx, err := c.handleDbRelContext(q.Nodes[w.Scan], false)
+	layout, ok := rel.(interface {
+		OrderedKeyRuns(context.Context) *engine.KeyRunProof
+	})
+	if err != nil || !ok {
+		return nil
+	}
+	proof := layout.OrderedKeyRuns(ctx)
+	if proof == nil || !c.reserveWitnessMemory() {
+		return nil
+	}
+	c.witnessProof = proof
+	return w
 }
 
 func (c *Compile) indexSearchScanParallelism(node *plan.Node, capacity int) (int, error) {
@@ -6215,6 +6323,9 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	storageFilters := filterScanStorageExprs(c.proc, node.FilterList, c.preparedJoinDiagnosticFree)
 	blockFilters := filterScanStorageExprs(c.proc, node.BlockFilterList, c.preparedJoinDiagnosticFree)
 	storageFilters = appendCandidateStorageHints(storageFilters, blockFilters)
+	if s.DataSource.witness != nil {
+		storageFilters, blockFilters = nil, nil
+	}
 	s.DataSource.allowReplayFilter = allowReplayFilter(node, storageFilters)
 	filters, executors, rebuilt, err := prepareFoldedFilterExprs(
 		c.proc, storageFilters, s.DataSource.FilterList, c.filterExprExes, true)
@@ -6378,6 +6489,11 @@ func (c *Compile) compileIndexSearchScanDataSource(s *Scope) error {
 func (c *Compile) compileTableScanFiltersAndProjection(node *plan.Node, ss []*Scope) []*Scope {
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 
+	// The shared reader evaluates the candidate predicate as it observes
+	// both domains. Its output contains only the two escaping columns.
+	if c.witness != nil && c.witness.Scan == node.NodeId {
+		return c.compileProjection(node, ss)
+	}
 	hasUserLevelLockFilter := hasUserLevelLockFunction(node.FilterList)
 	hasConstantWarning := c.needsCoordinatorConstantFilterDiagnostic(node)
 
@@ -7409,37 +7525,16 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 		probeScopes, buildScopes = rightscopes, leftscopes
 		probeIsLogicalLeft = false
 	}
-	reuse := !asofBuildLeft &&
-		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse
-	if nullAwareStaysPlainOnReuse(node, reuse, false) {
-		node = plainNullAwareJoin(node)
-	}
-	// Every bucket of a local shuffle has its consumer on this CN. Counting
-	// the query workers again would add buckets that no consumer owns when
-	// the caller pinned the join to the coordinator.
-	bucketNum := int(node.Stats.Dop)
+	layout := c.planJoinShuffle(node, probeIsLogicalLeft, probeScopes, nil)
 	for i := range probeScopes {
 		probeScopes[i].PreScopes = append(probeScopes[i].PreScopes, buildScopes[i])
-		if !reuse {
-			shuffleOpForProbe := constructShuffleOperatorForJoin(
-				int32(bucketNum), node, probeIsLogicalLeft)
-			if asofBuildLeft && len(node.RuntimeFilterProbeList) > 0 {
-				// Shuffle HashBuild publishes PASS as its build-completion signal.
-				// After swapping the physical sides, move that wait to the logical
-				// right (physical probe); waiting on the logical-left build stream
-				// would create a self-dependency.
-				shuffleOpForProbe.RuntimeFilterSpec =
-					plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
-			}
+		if !layout.reuseProbe {
+			shuffleOpForProbe := layout.input(node, true)
 			shuffleOpForProbe.SetAnalyzeControl(c.anal.curNodeIdx, false)
 			probeScopes[i].setRootOperator(shuffleOpForProbe)
 		}
 
-		shuffleOpForBuild := constructShuffleOperatorForJoin(
-			int32(bucketNum), node, !probeIsLogicalLeft)
-		if asofBuildLeft {
-			shuffleOpForBuild.RuntimeFilterSpec = nil
-		}
+		shuffleOpForBuild := layout.input(node, false)
 		shuffleOpForBuild.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScopes[i].setRootOperator(shuffleOpForBuild)
 	}
@@ -7470,25 +7565,6 @@ func constructShuffleJoinOP(
 ) {
 	constructShuffleJoinOPWithBuildLeft(
 		c, shuffleJoins, node, left, right, sharedPool, false)
-}
-
-// nullAwareStaysPlainOnReuse reports whether a null-aware RIGHT ANTI join
-// whose list reuses the shuffle of the join below runs as main's plain ANTI
-// join, with main's reuse and main's answer. A reused shuffle cannot tell
-// the other buckets that the list has a NULL key (in bucket 0 only), and
-// across CNs nothing carries "the list has a row" for it.
-func nullAwareStaysPlainOnReuse(node *plan.Node, reuse, remote bool) bool {
-	return reuse && isNullAwareAnti(node) && node.IsRightJoin &&
-		(node.NullAwareList || node.NullAwareOuter && remote)
-}
-
-// plainNullAwareJoin returns a copy of node without the null-aware facts,
-// for building operators; the plan itself, which a prepared statement may
-// run again on another layout, keeps them.
-func plainNullAwareJoin(node *plan.Node) *plan.Node {
-	plain := *node
-	plain.NullAwareOuter, plain.NullAwareList = false, false
-	return &plain
 }
 
 // scopesRunInThisProcess reports whether every scope runs on this CN.
@@ -7590,9 +7666,6 @@ func (c *Compile) compileDistributedShuffleJoin(
 	}
 	shuffleJoins := c.newShuffleJoinScopeListAtSides(
 		probeScopes, buildScopes, node, stageNodes, attachRemoteSources, probeIsLogicalLeft)
-	if plain, ok := c.nullAwarePlain[node]; ok {
-		node = plain
-	}
 	constructShuffleJoinOPWithBuildLeft(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
@@ -10862,32 +10935,10 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	if len(cnlist) == 0 {
 		cnlist = c.shuffleStageNodes(probeScopes)
 	}
-	if len(cnlist) <= 1 {
-		node.Stats.HashmapStats.ShuffleTypeForMultiCN = plan.ShuffleTypeForMultiCN_Simple
-	}
-
+	layout := c.planJoinShuffle(node, probeIsLogicalLeft, probeScopes, cnlist)
 	dop := int(node.Stats.Dop)
-	bucketNum := len(cnlist) * dop
-	reuse := probeIsLogicalLeft &&
-		node.Stats.HashmapStats.ShuffleMethod == plan.ShuffleMethod_Reuse &&
-		canReuseDistributedShuffleJoin(probeScopes, cnlist, dop)
-	// Multi-CN DEDUP normalizes the probe scopes below by merging them, so the
-	// per-bucket layout cannot be reused by the distributed join.
-	if node.JoinType == plan.Node_DEDUP && len(cnlist) > 1 {
-		reuse = false
-	}
-	// A bucket on another CN cannot share "the list has a row" through one
-	// hashjoin.ListFacts; the list's shuffle then sends it as a mark.
-	nullAwareRemote := !(len(cnlist) == 1 && sameExecutionAddr(cnlist[0].Addr, c.addr))
-	if nullAwareStaysPlainOnReuse(node, reuse, nullAwareRemote) {
-		plain := plainNullAwareJoin(node)
-		if c.nullAwarePlain == nil {
-			c.nullAwarePlain = make(map[*plan.Node]*plan.Node)
-		}
-		c.nullAwarePlain[node] = plain
-		node = plain
-	}
-	if !reuse {
+	bucketNum := int(layout.buckets)
+	if !layout.reuseProbe {
 		probeScopes = c.mergeShuffleJoinInput(node, probeScopes)
 	}
 	buildScopes = c.mergeShuffleJoinInput(node, buildScopes)
@@ -10907,7 +10958,7 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	lenLeft := len(probeScopes)
 	lenRight := len(buildScopes)
 
-	if !reuse {
+	if !layout.reuseProbe {
 		for _, cn := range cnlist {
 			probes := make([]*Scope, dop)
 			builds := make([]*Scope, dop)
@@ -10948,18 +10999,10 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	}
 
 	currentFirstFlag := c.anal.isFirst
-	if !reuse {
+	if !layout.reuseProbe {
 		for i := range probeScopes {
-			shuffleProbeOp := constructShuffleOperatorForJoin(
-				int32(bucketNum), node, probeIsLogicalLeft)
-			if !probeIsLogicalLeft && len(node.RuntimeFilterProbeList) > 0 {
-				shuffleProbeOp.RuntimeFilterSpec =
-					plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
-			}
+			shuffleProbeOp := layout.input(node, true)
 			shuffleProbeOp.DrainAllBuckets = true
-			shuffleProbeOp.SendRowMark = node.NullAwareOuter && nullAwareRemote &&
-				isNullAwareListShuffle(node, probeIsLogicalLeft)
-			//shuffleProbeOp.SetIdx(c.anal.curNodeIdx)
 			shuffleProbeOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			probeScopes[i].setRootOperator(shuffleProbeOp)
 
@@ -10967,7 +11010,7 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 				probeScopes[i] = c.newMergeScopeByCN([]*Scope{probeScopes[i]}, probeScopes[i].NodeInfo)
 			}
 
-			dispatchArg := constructDispatch(i, shuffleProbes, probeScopes[i], node, true)
+			dispatchArg := constructShuffleDispatch(i, shuffleProbes, probeScopes[i], layout.routing, true)
 			dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 			probeScopes[i].setRootOperator(dispatchArg)
 			probeScopes[i].IsEnd = true
@@ -10978,15 +11021,8 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 
 	c.anal.isFirst = currentFirstFlag
 	for i := range buildScopes {
-		shuffleBuildOp := constructShuffleOperatorForJoin(
-			int32(bucketNum), node, !probeIsLogicalLeft)
-		if !probeIsLogicalLeft {
-			shuffleBuildOp.RuntimeFilterSpec = nil
-		}
+		shuffleBuildOp := layout.input(node, false)
 		shuffleBuildOp.DrainAllBuckets = true
-		shuffleBuildOp.SendRowMark = node.NullAwareOuter && nullAwareRemote &&
-			isNullAwareListShuffle(node, !probeIsLogicalLeft)
-		//shuffleBuildOp.SetIdx(c.anal.curNodeIdx)
 		shuffleBuildOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		buildScopes[i].setRootOperator(shuffleBuildOp)
 
@@ -10994,7 +11030,7 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 			buildScopes[i] = c.newMergeScopeByCN([]*Scope{buildScopes[i]}, buildScopes[i].NodeInfo)
 		}
 
-		dispatchArg := constructDispatch(i, shuffleBuilds, buildScopes[i], node, false)
+		dispatchArg := constructShuffleDispatch(i, shuffleBuilds, buildScopes[i], layout.routing, false)
 		dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScopes[i].setRootOperator(dispatchArg)
 		buildScopes[i].IsEnd = true
@@ -11003,9 +11039,9 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 	}
 	// Each shuffle at a source counts its stream as the node's input. A reused
 	// probe partition has no such shuffle, so its consumer, the join, counts it.
-	c.anal.isFirst = reuse && currentFirstFlag
+	c.anal.isFirst = layout.reuseProbe && currentFirstFlag
 	c.hasMergeOp = true
-	if !reuse {
+	if !layout.reuseProbe {
 		for i := range shuffleProbes {
 			mergeOp := merge.NewArgument()
 			mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
@@ -11130,6 +11166,9 @@ func (c *Compile) expandRanges(
 		Rsp:                rsp,
 		DontSupportRelData: false,
 		MarkKeyRuns:        markKeyRuns,
+	}
+	if markKeyRuns && c.witnessProof != nil && c.witnessProof.TableID == node.TableDef.GetTblId() {
+		rangesParam.KeyRunProof = c.witnessProof
 	}
 	relData, err := rel.Ranges(newCtx, rangesParam)
 	if err != nil {

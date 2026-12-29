@@ -19,7 +19,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -31,12 +30,10 @@ import (
 
 func TestRoleRuleMergeAfterAddingRuleToLegacyTarget(t *testing.T) {
 	ctx := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(0))
-	ses := newSes(&privilege{}, gomock.NewController(t))
-	t.Cleanup(ses.Close)
+	ses := newPrivilegeSession(t, &privilege{})
 	ses.sesSysVars.Set("lower_case_table_names", int64(1))
 	ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	stub := gostub.StubFunc(&NewBackgroundExec, bh)
 	t.Cleanup(stub.Reset)
 
@@ -115,12 +112,10 @@ func TestLoadRuleCacheLegacyTargetComparison(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newSes(&privilege{}, gomock.NewController(t))
-			t.Cleanup(ses.Close)
+			ses := newPrivilegeSession(t, &privilege{})
 			ses.sesSysVars.Set("lower_case_table_names", tc.mode)
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			stub := gostub.StubFunc(&NewBackgroundExec, bh)
 			t.Cleanup(stub.Reset)
 			bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{{20, false}})
@@ -153,12 +148,10 @@ func TestRewritePolicyRejectsInvalidLegacyRulesForOrdinaryStatements(t *testing.
 		{"earlier role", 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newSes(&privilege{}, gomock.NewController(t))
-			t.Cleanup(ses.Close)
+			ses := newPrivilegeSession(t, &privilege{})
 			ses.sesSysVars.Set("lower_case_table_names", int64(1))
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			stub := gostub.StubFunc(&NewBackgroundExec, bh)
 			t.Cleanup(stub.Reset)
 			bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId([][]interface{}{{20, false}})

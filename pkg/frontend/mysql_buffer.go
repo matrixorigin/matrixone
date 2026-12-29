@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -203,8 +204,10 @@ type Conn struct {
 	conn                  net.Conn
 	livenessProbe         *socketLivenessProbe
 	localAddr, remoteAddr string
-	sequenceId            uint8
-	header                [4]byte
+	// Set after a valid ExtraInfo frame; remains with the transport across session resets.
+	proxyPeer  netip.Addr
+	sequenceId uint8
+	header     [4]byte
 	// static buffer block for read & write in general cases
 	fixBuf MemBlock
 	// bufferSize is the allocation unit for the fixed and dynamic write

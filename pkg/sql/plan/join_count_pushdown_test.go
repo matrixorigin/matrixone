@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,7 +29,7 @@ import (
 func joinCountContext(t *testing.T) *fixedStatsCompilerContext {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	for name, table := range map[string]struct {
 		rows float64
@@ -89,11 +88,7 @@ func TestJoinCountPushdownSQL(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := joinCountContext(t)
-			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			p := mustPlanWithContext(t, ctx.GetContext(), ctx, tc.sql)
 			query := p.GetQuery()
 			counted, sums := "", 0
 			for _, node := range reachableNodes(query) {
@@ -121,7 +116,7 @@ func TestJoinCountPushdownSQL(t *testing.T) {
 func joinCountTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 	t.Helper()
 	ctx := &fixedStatsCompilerContext{&statsCacheCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: NewStatsCache(),
+		MockCompilerContext: newTestCompiler(t, false), statsCache: NewStatsCache(),
 	}}
 	b := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 	keyType := plan.Type{Id: int32(types.T_int64)}
@@ -137,11 +132,9 @@ func joinCountTestBuilder(t *testing.T) (*QueryBuilder, int32) {
 		b.tag2Table[tag] = def
 		ctx.statsCache.Set(def.TblId, &statsinfo.StatsInfo{TableCnt: rows, NdvMap: map[string]float64{"k": float64(100 / (i + 1))}})
 	}
-	on, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*plan.Expr{GetColExpr(keyType, tags[0], 0), GetColExpr(keyType, tags[1], 0)})
-	require.NoError(t, err)
+	on := mustBindFunction(t, b.GetContext(), "=", []*plan.Expr{GetColExpr(keyType, tags[0], 0), GetColExpr(keyType, tags[1], 0)})
 	join := b.appendNode(&plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: scans, OnList: []*plan.Expr{on}}, nil)
-	count, err := BindFuncExprImplByPlanExpr(b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
-	require.NoError(t, err)
+	count := mustBindFunction(t, b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
 	countTag := b.genNewBindTag()
 	agg := b.appendNode(&plan.Node{NodeType: plan.Node_AGG, Children: []int32{join},
 		BindingTags: []int32{b.genNewBindTag(), countTag}, AggList: []*plan.Expr{count}}, nil)

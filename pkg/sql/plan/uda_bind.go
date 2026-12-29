@@ -324,14 +324,7 @@ func udaColumns(groups ...[]types.Type) []*plan.Expr {
 	for _, group := range groups {
 		for i := range group {
 			pos := len(cols)
-			cols = append(cols, &plan.Expr{
-				Typ: makePlan2Type(&group[i]),
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: udaColumnRelPos,
-					ColPos: int32(pos),
-					Name:   fmt.Sprintf("$%d", pos+1),
-				}},
-			})
+			cols = append(cols, plan.NewColExpr(makePlan2Type(&group[i]), udaColumnRelPos, int32(pos), fmt.Sprintf("$%d", pos+1)))
 		}
 	}
 	return cols

@@ -42,19 +42,16 @@ func TestIssue28680IgnoreConversionExecutionBoundaries(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false",
 			cn.GetServiceConfig().CN.Frontend.Port,
 		))
-		require.NoError(t, err)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
@@ -89,12 +86,10 @@ func TestIssue28680IgnoreConversionExecutionBoundaries(t *testing.T) {
 		// The same server-side prepared statement must apply IGNORE conversion
 		// for each execution. The valid middle execution also catches stale
 		// warning/parameter state from the first execution.
-		insertStmt, err := conn.PrepareContext(ctx,
-			"insert ignore into "+dbName+".target(id, i, d, dt) values (?, ?, ?, ?)")
-		require.NoError(t, err)
+		insertStmt := testutils.RequirePrepare(t, ctx, conn, "insert ignore into "+dbName+".target(id, i, d, dt) values (?, ?, ?, ?)")
 		defer insertStmt.Close()
 
-		_, err = insertStmt.ExecContext(ctx, 1, "abc", "abc", "2024-02-30")
+		_, err := insertStmt.ExecContext(ctx, 1, "abc", "abc", "2024-02-30")
 		require.NoError(t, err)
 		requireWarningCodes(t, ctx, conn, map[uint16]int{1264: 1, 1366: 2})
 
@@ -167,13 +162,11 @@ func TestIssue28680IgnoreConversionExecutionBoundaries(t *testing.T) {
 			} {
 				t.Run(operation.name+"/"+source, func(t *testing.T) {
 					id := id + operationIndex
-					statement, prepareErr := conn.PrepareContext(ctx, operation.sql)
-					require.NoError(t, prepareErr)
+					statement := testutils.RequirePrepare(t, ctx, conn, operation.sql)
 					defer statement.Close()
 					for _, value := range []string{"abc", "1.25", "abc"} {
 						if operation.existingRow {
-							_, createErr := conn.ExecContext(ctx, fmt.Sprintf("insert into %s.target(id,d) values (%d,0)", dbName, id))
-							require.NoError(t, createErr)
+							testutils.RequireExec(t, ctx, conn, fmt.Sprintf("insert into %s.target(id,d) values (%d,0)", dbName, id))
 						}
 						_, execErr := statement.ExecContext(ctx, value)
 						require.NoError(t, execErr)
@@ -189,8 +182,7 @@ func TestIssue28680IgnoreConversionExecutionBoundaries(t *testing.T) {
 							want = "1.25"
 						}
 						require.Equal(t, want, result)
-						_, deleteErr := conn.ExecContext(ctx, fmt.Sprintf("delete from %s.target where id=%d", dbName, id))
-						require.NoError(t, deleteErr)
+						testutils.RequireExec(t, ctx, conn, fmt.Sprintf("delete from %s.target where id=%d", dbName, id))
 					}
 				})
 			}
@@ -202,9 +194,7 @@ func TestIssue28680IgnoreConversionExecutionBoundaries(t *testing.T) {
 			{"select sum(x) from (select ? as x) d", "1.25"},
 		} {
 			t.Run(source.sql, func(t *testing.T) {
-				statement, prepareErr := conn.PrepareContext(ctx,
-					"insert ignore into "+dbName+".target(id,d) select 949,x from ("+source.sql+") as src(x)")
-				require.NoError(t, prepareErr)
+				statement := testutils.RequirePrepare(t, ctx, conn, "insert ignore into "+dbName+".target(id,d) select 949,x from ("+source.sql+") as src(x)")
 				defer statement.Close()
 				_, execErr := statement.ExecContext(ctx, "1.25")
 				require.NoError(t, execErr)
@@ -220,9 +210,7 @@ func TestIssue28680IgnoreConversionExecutionBoundaries(t *testing.T) {
 		// statement with a zero-match predicate must not manufacture warnings.
 		exec("update " + dbName + ".target set i=5, d=5.00, dt='2024-01-01' where id=1")
 		exec("update " + dbName + ".target set i=6, d=6.00, dt='2024-01-02' where id=2")
-		updateStmt, err := conn.PrepareContext(ctx,
-			"update ignore "+dbName+".target set i=?, d=?, dt=? where id = ? or id = ?")
-		require.NoError(t, err)
+		updateStmt := testutils.RequirePrepare(t, ctx, conn, "update ignore "+dbName+".target set i=?, d=?, dt=? where id = ? or id = ?")
 		defer updateStmt.Close()
 		result, err := updateStmt.ExecContext(ctx, "abc", "abc", "2024-02-30", 1, 2)
 		require.NoError(t, err)
@@ -310,9 +298,7 @@ func TestIssue28680IgnoreConversionExecutionBoundaries(t *testing.T) {
 		tx, err := conn.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback() }()
-		_, err = tx.ExecContext(ctx,
-			"insert ignore into "+dbName+".target values (50, 'abc', 'abc', '2024-02-30')")
-		require.NoError(t, err)
+		testutils.RequireExec(t, ctx, tx, "insert ignore into "+dbName+".target values (50, 'abc', 'abc', '2024-02-30')")
 		require.NoError(t, tx.Rollback())
 		var count int
 		require.NoError(t, queryRow(

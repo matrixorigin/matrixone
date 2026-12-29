@@ -31,235 +31,115 @@ import (
 
 func Test_Operator_Unary_Tilde(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	{
-		tc := tcTemp{
-			info: "select unary_tilde(num) with num = 5, -5, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, -5, 0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{18446744073709551610, 4, 0}, []bool{false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[int64])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, operatorUnaryTilde[int64], "select unary_tilde(num) with num = 5, -5, null",
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
+			[]uint64{18446744073709551610, 4, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{5, -5, 0}, []bool{false, false, true}),
+	)
 	{
 		// issue #31905: ~ on an unsigned column must be taken in the unsigned
 		// 64-bit numeric domain, whatever the storage width is. zero is the
 		// discriminating row: a width-typed complement would return 255 here.
-		tc := tcTemp{
-			info: "select unary_tilde(tinyint unsigned) with num = 0, 1, 255, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{0, 1, 255, 0}, []bool{false, false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
+		checkNamedFunction(t, proc, operatorUnaryTilde[uint8], "select unary_tilde(tinyint unsigned) with num = 0, 1, 255, null",
+			NewFunctionTestResult(types.T_uint64.ToType(), false,
 				[]uint64{math.MaxUint64, math.MaxUint64 - 1, 18446744073709551360, 0}, []bool{false, false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[uint8])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+			NewFunctionTestInput(types.T_uint8.ToType(), []uint8{0, 1, 255, 0}, []bool{false, false, false, true}),
+		)
 	}
-	{
-		tc := tcTemp{
-			info: "select unary_tilde(smallint unsigned) with num = 0, 65535, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{0, 65535, 0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{math.MaxUint64, 18446744073709486080, 0}, []bool{false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[uint16])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
-	{
-		tc := tcTemp{
-			info: "select unary_tilde(int unsigned) with num = 0, 1, 4294967295, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{0, 1, 4294967295, 0}, []bool{false, false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{math.MaxUint64, math.MaxUint64 - 1, 18446744069414584320, 0}, []bool{false, false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[uint32])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, operatorUnaryTilde[uint16], "select unary_tilde(smallint unsigned) with num = 0, 65535, null",
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
+			[]uint64{math.MaxUint64, 18446744073709486080, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_uint16.ToType(), []uint16{0, 65535, 0}, []bool{false, false, true}),
+	)
+	checkNamedFunction(t, proc, operatorUnaryTilde[uint32], "select unary_tilde(int unsigned) with num = 0, 1, 4294967295, null",
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
+			[]uint64{math.MaxUint64, math.MaxUint64 - 1, 18446744069414584320, 0}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_uint32.ToType(), []uint32{0, 1, 4294967295, 0}, []bool{false, false, false, true}),
+	)
 	{
 		// bigint unsigned already complemented in the 64-bit domain, keep it.
-		tc := tcTemp{
-			info: "select unary_tilde(bigint unsigned) with num = 0, max, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{0, math.MaxUint64, 0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{math.MaxUint64, 0, 0}, []bool{false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[uint64])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorUnaryTilde[uint64], "select unary_tilde(bigint unsigned) with num = 0, max, null",
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxUint64, 0, 0}, []bool{false, false, true}),
+			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0, math.MaxUint64, 0}, []bool{false, false, true}),
+		)
 	}
 	{
 		// signed neighbors must keep the sign-extension complement behavior.
-		tc := tcTemp{
-			info: "select unary_tilde(tinyint) with num = -1, -128, 127, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{-1, -128, 127, 0}, []bool{false, false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
+		checkNamedFunction(t, proc, operatorUnaryTilde[int8], "select unary_tilde(tinyint) with num = -1, -128, 127, null",
+			NewFunctionTestResult(types.T_uint64.ToType(), false,
 				[]uint64{0, 127, 18446744073709551488, 0}, []bool{false, false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[int8])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+			NewFunctionTestInput(types.T_int8.ToType(), []int8{-1, -128, 127, 0}, []bool{false, false, false, true}),
+		)
 	}
-	{
-		tc := tcTemp{
-			info: "select unary_tilde(smallint) with num = -32768, 32767, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{-32768, 32767, 0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{32767, 18446744073709518848, 0}, []bool{false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[int16])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
-	{
-		tc := tcTemp{
-			info: "select unary_tilde(int) with num = -2147483648, 2147483647, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{-2147483648, 2147483647, 0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{2147483647, 18446744071562067968, 0}, []bool{false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[int32])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
-	{
-		tc := tcTemp{
-			info: "select unary_tilde(bigint) with num = min, max, 0, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{math.MinInt64, math.MaxInt64, 0, 0}, []bool{false, false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{9223372036854775807, 9223372036854775808, math.MaxUint64, 0}, []bool{false, false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[int64])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, operatorUnaryTilde[int16], "select unary_tilde(smallint) with num = -32768, 32767, null",
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
+			[]uint64{32767, 18446744073709518848, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_int16.ToType(), []int16{-32768, 32767, 0}, []bool{false, false, true}),
+	)
+	checkNamedFunction(t, proc, operatorUnaryTilde[int32], "select unary_tilde(int) with num = -2147483648, 2147483647, null",
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
+			[]uint64{2147483647, 18446744071562067968, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_int32.ToType(), []int32{-2147483648, 2147483647, 0}, []bool{false, false, true}),
+	)
+	checkNamedFunction(t, proc, operatorUnaryTilde[int64], "select unary_tilde(bigint) with num = min, max, 0, null",
+		NewFunctionTestResult(types.T_uint64.ToType(), false,
+			[]uint64{9223372036854775807, 9223372036854775808, math.MaxUint64, 0}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_int64.ToType(),
+			[]int64{math.MinInt64, math.MaxInt64, 0, 0}, []bool{false, false, false, true}),
+	)
 	{
 		// constant input column takes the same numeric-domain path.
-		tc := tcTemp{
-			info: "select unary_tilde(const tinyint unsigned zero)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_uint8.ToType(), []uint8{0}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{math.MaxUint64}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[uint8])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorUnaryTilde[uint8], "select unary_tilde(const tinyint unsigned zero)",
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{math.MaxUint64}, nil),
+			NewFunctionTestConstInput(types.T_uint8.ToType(), []uint8{0}, nil),
+		)
 	}
 }
 
 func Test_Operator_Unary_Minus(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	{
-		tc := tcTemp{
-			info: "select -(num) with num = 5, -5, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, -5, 0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{-5, 5, 0}, []bool{false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryMinus[int64])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, operatorUnaryMinus[int64], "select -(num) with num = 5, -5, null",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{-5, 5, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{5, -5, 0}, []bool{false, false, true}),
+	)
 
-	{
-		tc := tcTemp{
-			info: "select -(decimal64) with num = 123, 234, 345, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal64.ToType(),
-					[]types.Decimal64{123, 234, 345, 0}, []bool{false, false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal64.ToType(), false,
-				[]types.Decimal64{types.Decimal64(123).Minus(), types.Decimal64(234).Minus(), types.Decimal64(345).Minus(), types.Decimal64(0)}, []bool{false, false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryMinusDecimal64)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, operatorUnaryMinusDecimal64, "select -(decimal64) with num = 123, 234, 345, null",
+		NewFunctionTestResult(types.T_decimal64.ToType(), false,
+			[]types.Decimal64{types.Decimal64(123).Minus(), types.Decimal64(234).Minus(), types.Decimal64(345).Minus(), types.Decimal64(0)}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_decimal64.ToType(),
+			[]types.Decimal64{123, 234, 345, 0}, []bool{false, false, false, true}),
+	)
 
-	{
-		tc := tcTemp{
-			info: "select -(decimal128) with num = 123, 234, 345, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_decimal128.ToType(),
-					[]types.Decimal128{
-						{B0_63: 123, B64_127: 0},
-						{B0_63: 234, B64_127: 0},
-						{B0_63: 345, B64_127: 0},
-						{B0_63: 0, B64_127: 0},
-					},
-					[]bool{false, false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{
-					types.Decimal128{B0_63: 123, B64_127: 0}.Minus(),
-					types.Decimal128{B0_63: 234, B64_127: 0}.Minus(),
-					types.Decimal128{B0_63: 345, B64_127: 0}.Minus(),
-					{B0_63: 0, B64_127: 0},
-				},
-				[]bool{false, false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryMinusDecimal128)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, operatorUnaryMinusDecimal128, "select -(decimal128) with num = 123, 234, 345, null",
+		NewFunctionTestResult(types.T_decimal128.ToType(), false,
+			[]types.Decimal128{
+				types.Decimal128{B0_63: 123, B64_127: 0}.Minus(),
+				types.Decimal128{B0_63: 234, B64_127: 0}.Minus(),
+				types.Decimal128{B0_63: 345, B64_127: 0}.Minus(),
+				{B0_63: 0, B64_127: 0},
+			}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_decimal128.ToType(),
+			[]types.Decimal128{
+				{B0_63: 123, B64_127: 0},
+				{B0_63: 234, B64_127: 0},
+				{B0_63: 345, B64_127: 0},
+				{B0_63: 0, B64_127: 0},
+			}, []bool{false, false, false, true}),
+	)
 }
 
 func Test_Operator_Unary_Plus(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	{
-		tc := tcTemp{
-			info: "select +(num) with num = 5, -5, null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, -5, 0}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{5, -5, 0}, []bool{false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryPlus[int64])
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
+	checkNamedFunction(t, proc, operatorUnaryPlus[int64], "select +(num) with num = 5, -5, null",
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{5, -5, 0}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{5, -5, 0}, []bool{false, false, true}),
+	)
 }
 
 func Test_Operator_Is(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{true, false, false}, []bool{false, false, true}),
@@ -269,13 +149,11 @@ func Test_Operator_Is(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{true, false, false}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorOpIs)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorOpIs, tc.info, tc.expect, tc.inputs...)
 	}
 
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{true, false, false}, []bool{false, false, true}),
@@ -285,16 +163,14 @@ func Test_Operator_Is(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{false, true, false}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorOpIs)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorOpIs, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 func Test_Operator_Is_Not(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{true, false, true, false, false, true}, nil),
@@ -304,13 +180,11 @@ func Test_Operator_Is_Not(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{false, true, false, true, true, false}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorOpIsNot)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorOpIsNot, tc.info, tc.expect, tc.inputs...)
 	}
 
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{true, false, true, false, false, true}, nil),
@@ -320,13 +194,11 @@ func Test_Operator_Is_Not(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{true, false, true, false, false, true}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorOpIsNot)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorOpIsNot, tc.info, tc.expect, tc.inputs...)
 	}
 
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{false}, []bool{true}),
@@ -336,16 +208,14 @@ func Test_Operator_Is_Not(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{true}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorOpIsNot)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorOpIsNot, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 func Test_Operator_Is_True(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{true, false, false}, []bool{false, false, true}),
@@ -353,16 +223,14 @@ func Test_Operator_Is_True(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{true, false, false}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorIsTrue)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorIsTrue, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 func Test_Operator_Is_Not_True(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{true, false, false}, []bool{false, false, true}),
@@ -370,16 +238,14 @@ func Test_Operator_Is_Not_True(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{false, true, true}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorIsNotTrue)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorIsNotTrue, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 func Test_Operator_Is_False(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{true, false, false}, []bool{false, false, true}),
@@ -387,16 +253,14 @@ func Test_Operator_Is_False(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{false, true, false}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorIsFalse)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorIsFalse, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 func Test_Operator_Is_Not_False(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{true, false, false}, []bool{false, false, true}),
@@ -404,16 +268,14 @@ func Test_Operator_Is_Not_False(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{true, false, true}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorIsNotFalse)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorIsNotFalse, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 func Test_Operator_Is_Null(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{true, false, false}, []bool{false, false, true}),
@@ -421,16 +283,14 @@ func Test_Operator_Is_Null(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{false, false, true}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorOpIsNull)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorOpIsNull, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 func Test_Operator_Is_Not_Null(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bool.ToType(),
 					[]bool{true, false, false}, []bool{false, false, true}),
@@ -438,16 +298,14 @@ func Test_Operator_Is_Not_Null(t *testing.T) {
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{true, true, false}, nil),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorOpIsNotNull)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, operatorOpIsNotNull, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 func Test_Operator_And(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				// 3 true + 3 false + 3 null
 				NewFunctionTestInput(types.T_bool.ToType(),
@@ -466,16 +324,14 @@ func Test_Operator_And(t *testing.T) {
 				[]bool{true, false, false, false, false, false, false, false, false},
 				[]bool{false, false, true, false, false, false, true, false, true}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opMultiAnd)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, opMultiAnd, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
 func Test_Operator_Or(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				// 3 true + 3 false + 3 null
 				NewFunctionTestInput(types.T_bool.ToType(),
@@ -494,9 +350,7 @@ func Test_Operator_Or(t *testing.T) {
 				[]bool{true, true, true, true, false, false, true, false, false},
 				[]bool{false, false, false, false, false, true, false, true, true}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opMultiOr)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, opMultiOr, tc.info, tc.expect, tc.inputs...)
 	}
 }
 
@@ -508,7 +362,7 @@ func Test_Operator_Xor(t *testing.T) {
 		require.Zero(t, proc.Mp().CurrNB())
 	})
 	{
-		tc := tcTemp{
+		tc := scalarCase{
 			inputs: []FunctionTestInput{
 				// 3 true + 3 false + 3 null
 				NewFunctionTestInput(types.T_bool.ToType(),
@@ -527,9 +381,7 @@ func Test_Operator_Xor(t *testing.T) {
 				[]bool{false, true, false, true, false, false, false, false, false},
 				[]bool{false, false, true, false, false, true, true, true, true}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, xorFn)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
+		checkNamedFunction(t, proc, xorFn, tc.info, tc.expect, tc.inputs...)
 	}
 
 	for _, tc := range []struct {
@@ -676,8 +528,7 @@ func TestMediumIntCommonResultTypeIsOrderIndependent(t *testing.T) {
 		{ordinary, medium},
 		{medium, types.T_any.ToType(), ordinary},
 	} {
-		resolved, err := GetFunctionByName(context.Background(), "coalesce", inputs)
-		require.NoError(t, err)
+		resolved := mustResolveFunction(t, context.Background(), "coalesce", inputs)
 		require.Equal(t, types.T_int32, resolved.GetReturnType().Oid)
 		require.False(t, resolved.GetReturnType().IsMediumInt())
 		targets, shouldCast := resolved.ShouldDoImplicitTypeCast()
@@ -738,13 +589,11 @@ func TestCaseCheckVectorResultTypes(t *testing.T) {
 			require.Equal(t, typ, result.finalType[1])
 			require.Equal(t, typ, result.finalType[2])
 
-			resolved, err = GetFunctionByName(context.Background(), "case", withNull)
-			require.NoError(t, err)
+			resolved = mustResolveFunction(t, context.Background(), "case", withNull)
 			require.Equal(t, typ, resolved.GetReturnType())
 
 			withoutElse := []types.Type{types.T_bool.ToType(), typ}
-			resolved, err = GetFunctionByName(context.Background(), "case", withoutElse)
-			require.NoError(t, err)
+			resolved = mustResolveFunction(t, context.Background(), "case", withoutElse)
 			require.Equal(t, typ, resolved.GetReturnType())
 		})
 	}
@@ -875,9 +724,10 @@ func TestCaseFixedNullElseControls(t *testing.T) {
 		{"multiple-when", []FunctionTestInput{cond, value, cond, value, NewFunctionTestConstInput(types.T_int64.ToType(), []int64{0}, []bool{true})}, []int64{1, 0}, []bool{false, true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			tc := NewFunctionTestCase(proc, test.inputs, NewFunctionTestResult(types.T_int64.ToType(), false, test.want, test.nulls), caseFn)
-			ok, info := tc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, caseFn,
+				NewFunctionTestResult(types.T_int64.ToType(), false, test.want, test.nulls),
+				test.inputs...,
+			)
 		})
 	}
 }
@@ -937,31 +787,21 @@ func TestCaseFnVectorResults(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false, true}, []bool{false, false, true, false}),
-					NewFunctionTestInput(tt.typ, tt.trueValues, []bool{false, false, false, true}),
-					NewFunctionTestInput(tt.typ, tt.falseValues, nil),
-				},
+			checkFunction(t, proc, caseFn,
 				NewFunctionTestResult(tt.typ, false, tt.want, []bool{false, false, false, true}),
-				caseFn,
+				NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false, true}, []bool{false, false, true, false}),
+				NewFunctionTestInput(tt.typ, tt.trueValues, []bool{false, false, false, true}),
+				NewFunctionTestInput(tt.typ, tt.falseValues, nil),
 			)
-			succeed, info := tc.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 
 	typ := types.New(types.T_array_float32, 2, 0)
-	withoutElse := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
-			NewFunctionTestInput(typ, [][]float32{{1, 2}, {3, 4}}, nil),
-		},
+	checkFunction(t, proc, caseFn,
 		NewFunctionTestResult(typ, false, [][]float32{{1, 2}, nil}, []bool{false, true}),
-		caseFn,
+		NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
+		NewFunctionTestInput(typ, [][]float32{{1, 2}, {3, 4}}, nil),
 	)
-	succeed, info := withoutElse.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestIffCheck_PreservesBinaryResultTypes(t *testing.T) {
@@ -1095,15 +935,12 @@ func TestIffConditionTruthyAt(t *testing.T) {
 
 func TestIffFn_StringCondition(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"0", "0x10", "  -2.5 "}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{10, 11, 12}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{20, 21, 22}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20, 11, 12}, nil), iffFn)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, iffFn,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20, 11, 12}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"0", "0x10", "  -2.5 "}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{10, 11, 12}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{20, 21, 22}, nil),
+	)
 }
 
 // ENUM storage is admitted as an IF condition and keeps its own numeric
@@ -1116,16 +953,12 @@ func TestIffFn_EnumCondition(t *testing.T) {
 		[]types.Type{enumType, types.T_int64.ToType(), types.T_int64.ToType()})
 	require.NoError(t, err, "registry must admit ENUM storage as an IF condition")
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(enumType, []types.Enum{0, 1, 2, 2}, []bool{false, false, false, true}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{10, 11, 12, 13}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{20, 21, 22, 23}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false,
-			[]int64{20, 11, 12, 23}, nil), iffFn)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, iffFn,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20, 11, 12, 23}, nil),
+		NewFunctionTestInput(enumType, []types.Enum{0, 1, 2, 2}, []bool{false, false, false, true}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{10, 11, 12, 13}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{20, 21, 22, 23}, nil),
+	)
 }
 
 func TestIffFn_JsonCondition(t *testing.T) {
@@ -1159,16 +992,12 @@ func TestIffFn_JsonCondition(t *testing.T) {
 		elseValues = append(elseValues, int64(20+i))
 	}
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(jsonType, conditions, nulls),
-			NewFunctionTestInput(types.T_int64.ToType(), thenValues, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), elseValues, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false,
-			[]int64{20, 11, 12, 23, 14, 25, 26}, nil), iffFn)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, iffFn,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20, 11, 12, 23, 14, 25, 26}, nil),
+		NewFunctionTestInput(jsonType, conditions, nulls),
+		NewFunctionTestInput(types.T_int64.ToType(), thenValues, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), elseValues, nil),
+	)
 }
 
 // MySQL conditional truth coerces a JSON STRING through its leading numeric
@@ -1227,15 +1056,12 @@ func TestIffFn_JsonStringCondition(t *testing.T) {
 		thenValues[i] = 1
 	}
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(jsonType, conditions, nulls),
-			NewFunctionTestInput(types.T_int64.ToType(), thenValues, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), elseValues, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, result, nil), iffFn)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, iffFn,
+		NewFunctionTestResult(types.T_int64.ToType(), false, result, nil),
+		NewFunctionTestInput(jsonType, conditions, nulls),
+		NewFunctionTestInput(types.T_int64.ToType(), thenValues, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), elseValues, nil),
+	)
 }
 
 // Searched CASE shares IF's conditional JSON kernel: a JSON condition stays
@@ -1348,17 +1174,12 @@ func TestIffFn_BinaryResults(t *testing.T) {
 		types.New(types.T_varbinary, 4, 0),
 	} {
 		t.Run(typ.Oid.String(), func(t *testing.T) {
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
-					NewFunctionTestInput(typ, []string{"\x00\x01\xfe\xff", "\x10\x20"}, nil),
-					NewFunctionTestInput(typ, []string{"\xaa\xbb", "\x80\x00\x7f\xff"}, nil),
-				},
+			checkFunction(t, proc, iffFn,
 				NewFunctionTestResult(typ, false, []string{"\x00\x01\xfe\xff", "\x80\x00\x7f\xff"}, nil),
-				iffFn,
+				NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
+				NewFunctionTestInput(typ, []string{"\x00\x01\xfe\xff", "\x10\x20"}, nil),
+				NewFunctionTestInput(typ, []string{"\xaa\xbb", "\x80\x00\x7f\xff"}, nil),
 			)
-			succeed, info := tc.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
@@ -1425,30 +1246,24 @@ func TestIffFn_VectorResults(t *testing.T) {
 			case types.T_array_uint8:
 				falseValues = [][]uint8{{7, 8, 9}, {8, 9, 10}}
 			}
-			tc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
-					NewFunctionTestInput(tt.typ, tt.values, nil),
-					NewFunctionTestInput(tt.typ, falseValues, nil),
-				},
-				NewFunctionTestResult(tt.typ, false, tt.want, nil), iffFn)
-			succeed, info := tc.RunAndFree()
-			require.True(t, succeed, info)
+			checkFunction(t, proc, iffFn,
+				NewFunctionTestResult(tt.typ, false, tt.want, nil),
+				NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
+				NewFunctionTestInput(tt.typ, tt.values, nil),
+				NewFunctionTestInput(tt.typ, falseValues, nil),
+			)
 		})
 	}
 }
 
 func TestIffFn_DecimalConditionBatch(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.New(types.T_decimal64, 10, 1), []types.Decimal64{0, 1, 1}, []bool{false, false, true}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{10, 11, 12}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{20, 21, 22}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20, 11, 22}, nil), iffFn)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, iffFn,
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20, 11, 22}, nil),
+		NewFunctionTestInput(types.New(types.T_decimal64, 10, 1), []types.Decimal64{0, 1, 1}, []bool{false, false, true}),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{10, 11, 12}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{20, 21, 22}, nil),
+	)
 }
 
 func Test_CaseCheck_MixedStringNumeric(t *testing.T) {
@@ -1774,8 +1589,7 @@ func TestCoalesceSignedUnsignedIntegerCommonType(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, "coalesce", test.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "coalesce", test.inputs)
 			require.Equal(t, types.T_decimal128, resolved.GetReturnType().Oid)
 			require.Equal(t, int32(20), resolved.GetReturnType().Width)
 			require.Zero(t, resolved.GetReturnType().Scale)
@@ -1804,8 +1618,7 @@ func TestCoalesceNarrowUnsignedBigintCommonType(t *testing.T) {
 			{unsigned.ToType(), types.T_uint16.ToType(), types.T_int64.ToType()},
 		} {
 			t.Run(fmt.Sprint(inputs), func(t *testing.T) {
-				resolved, err := GetFunctionByName(context.Background(), "coalesce", inputs)
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, context.Background(), "coalesce", inputs)
 				require.Equal(t, types.T_int64, resolved.GetReturnType().Oid)
 				castTypes, shouldCast := resolved.ShouldDoImplicitTypeCast()
 				require.True(t, shouldCast)
@@ -2404,6 +2217,18 @@ func TestConditionalTextFamilyMarkersStayBounded(t *testing.T) {
 		length int
 	}{
 		{
+			name:   "tinytext fits 63 utf8mb4 characters",
+			result: iffCheck(nil, []types.Type{types.T_bool.ToType(), tiny, types.New(types.T_varchar, 63, 0)}),
+			width:  types.MaxTinyTextLen,
+			length: 3,
+		},
+		{
+			name:   "tinytext cannot hold 64 utf8mb4 characters",
+			result: iffCheck(nil, []types.Type{types.T_bool.ToType(), types.New(types.T_char, 64, 0), tiny}),
+			width:  0, // ordinary TEXT
+			length: 3,
+		},
+		{
 			name:   "case mediumtext",
 			result: caseCheck(nil, []types.Type{types.T_bool.ToType(), medium, types.New(types.T_varchar, 10, 0)}),
 			width:  types.MaxMediumTextLen,
@@ -2455,11 +2280,10 @@ func TestConditionalTextFamilyMarkersStayBounded(t *testing.T) {
 	require.Equal(t, int32(types.MaxMediumTextLen),
 		coalesceStringReturnType(types.T_text, []types.Type{medium, medium}).Width)
 
-	// Plain TEXT has no persisted subtype bound. It must keep the existing
-	// conservative width when combined with a bounded TEXT-family marker.
-	result := caseCheck(nil, []types.Type{types.T_bool.ToType(), types.T_text.ToType(), medium})
-	require.NotEqual(t, failedFunctionParametersWrong, result.status)
-	require.Zero(t, caseReturnType([]types.Type{types.T_bool.ToType(), types.T_text.ToType(), medium}).Width)
+	// An unbounded expression must not erase the capacity of a wider peer
+	// when the result is materialized as a table column.
+	require.Equal(t, int32(types.MaxLongTextLen),
+		caseReturnType([]types.Type{types.T_bool.ToType(), types.T_text.ToType(), medium}).Width)
 }
 
 func TestConditionalStringCollationRevisionPreserved(t *testing.T) {
@@ -2591,8 +2415,7 @@ func TestCoalesceBoundedStringBranchesKeepTheirDomain(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resolved, err := GetFunctionByName(proc.Ctx, "coalesce", test.inputs)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, "coalesce", test.inputs)
 			require.Equal(t, test.oid, resolved.GetReturnType().Oid)
 			require.Equal(t, test.width, resolved.GetReturnType().Width)
 			require.Equal(t, test.cs, resolved.GetReturnType().Charset)
@@ -2619,8 +2442,7 @@ func TestConditionalJSONResultBranches(t *testing.T) {
 		{"late JSON after numeric", "case", []types.Type{b, v, b, n, b, null, j}, []types.T{types.T_bool, types.T_text, types.T_bool, types.T_text, types.T_bool, types.T_text, types.T_text}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			res, err := GetFunctionByName(ctx, tt.fn, tt.inputs)
-			require.NoError(t, err)
+			res := mustResolveFunction(t, ctx, tt.fn, tt.inputs)
 			require.Equal(t, types.T_text, res.GetReturnType().Oid)
 			require.Zero(t, res.GetReturnType().Width)
 			casts, ok := res.ShouldDoImplicitTypeCast()
@@ -2637,8 +2459,7 @@ func TestConditionalJSONResultBranches(t *testing.T) {
 
 	for _, fn := range []string{"case", "if"} {
 		for _, peer := range []types.Type{j, null} {
-			res, err := GetFunctionByName(ctx, fn, []types.Type{b, j, peer})
-			require.NoError(t, err)
+			res := mustResolveFunction(t, ctx, fn, []types.Type{b, j, peer})
 			require.Equal(t, types.T_json, res.GetReturnType().Oid)
 		}
 		for _, binary := range []types.T{types.T_binary, types.T_varbinary, types.T_blob} {
@@ -2731,8 +2552,7 @@ func Test_CoalesceCheck_JSONCharacterResolution(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := GetFunctionByName(proc.Ctx, "coalesce", tt.inputs)
-			require.NoError(t, err)
+			result := mustResolveFunction(t, proc.Ctx, "coalesce", tt.inputs)
 			require.Equal(t, tt.wantReturn, result.GetReturnType().Oid)
 			if tt.wantReturn == types.T_text {
 				require.Zero(t, result.GetReturnType().Width)
@@ -2866,36 +2686,23 @@ func Test_CaseFn_Decimal256Execution(t *testing.T) {
 	require.NoError(t, err)
 	retType := types.New(types.T_decimal256, 76, 0)
 	// CASE WHEN TRUE THEN d1 ELSE d2 → row0=d1; CASE WHEN FALSE THEN d1 ELSE d2 → row1=d2
-	tc := tcTemp{
-		info: "caseFn decimal256: CASE WHEN c THEN d1 ELSE d2",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
-			NewFunctionTestInput(retType, []types.Decimal256{d1, d1}, nil),
-			NewFunctionTestInput(retType, []types.Decimal256{d2, d2}, nil),
-		},
-		expect: NewFunctionTestResult(retType, false,
-			[]types.Decimal256{d1, d2}, nil),
-	}
-	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, caseFn)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, tc.info, info)
+	checkNamedFunction(t, proc, caseFn, "caseFn decimal256: CASE WHEN c THEN d1 ELSE d2",
+		NewFunctionTestResult(retType, false, []types.Decimal256{d1, d2}, nil),
+		NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
+		NewFunctionTestInput(retType, []types.Decimal256{d1, d1}, nil),
+		NewFunctionTestInput(retType, []types.Decimal256{d2, d2}, nil),
+	)
 }
 
 func Test_CaseFn_VarBinaryExecution(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	retType := types.New(types.T_varbinary, 6, 0)
-	tc := tcTemp{
-		info: "caseFn varbinary: CASE WHEN c THEN a ELSE bc",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
-			NewFunctionTestInput(retType, []string{"a", "a"}, nil),
-			NewFunctionTestInput(retType, []string{"bc", "bc"}, nil),
-		},
-		expect: NewFunctionTestResult(retType, false, []string{"a", "bc"}, nil),
-	}
-	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, caseFn)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, tc.info, info)
+	checkNamedFunction(t, proc, caseFn, "caseFn varbinary: CASE WHEN c THEN a ELSE bc",
+		NewFunctionTestResult(retType, false, []string{"a", "bc"}, nil),
+		NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
+		NewFunctionTestInput(retType, []string{"a", "a"}, nil),
+		NewFunctionTestInput(retType, []string{"bc", "bc"}, nil),
+	)
 }
 
 func Test_IffFn_Decimal256Execution(t *testing.T) {
@@ -2906,19 +2713,12 @@ func Test_IffFn_Decimal256Execution(t *testing.T) {
 	require.NoError(t, err)
 	retType := types.New(types.T_decimal256, 76, 0)
 	// IFF(TRUE, d1, d2) → d1; IFF(FALSE, d1, d2) → d2
-	tc := tcTemp{
-		info: "iffFn decimal256: IFF(c, d1, d2)",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
-			NewFunctionTestInput(retType, []types.Decimal256{d1, d1}, nil),
-			NewFunctionTestInput(retType, []types.Decimal256{d2, d2}, nil),
-		},
-		expect: NewFunctionTestResult(retType, false,
-			[]types.Decimal256{d1, d2}, nil),
-	}
-	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, iffFn)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, tc.info, info)
+	checkNamedFunction(t, proc, iffFn, "iffFn decimal256: IFF(c, d1, d2)",
+		NewFunctionTestResult(retType, false, []types.Decimal256{d1, d2}, nil),
+		NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
+		NewFunctionTestInput(retType, []types.Decimal256{d1, d1}, nil),
+		NewFunctionTestInput(retType, []types.Decimal256{d2, d2}, nil),
+	)
 }
 
 func Test_CaseWhen_WithNullAndStringComparison(t *testing.T) {
@@ -2929,7 +2729,7 @@ func Test_CaseWhen_WithNullAndStringComparison(t *testing.T) {
 	// Test: CASE 1/0 WHEN 'a' THEN 'true' ELSE 'false' END
 	// 1/0 returns NULL, NULL = 'a' should return NULL (false in bool context)
 	// So result should be 'false' (from ELSE clause)
-	tc := tcTemp{
+	tc := scalarCase{
 		info: "CASE NULL WHEN 'a' THEN 'true' ELSE 'false' END",
 		inputs: []FunctionTestInput{
 			// Condition: NULL = 'a' -> false
@@ -2946,9 +2746,7 @@ func Test_CaseWhen_WithNullAndStringComparison(t *testing.T) {
 			[]string{"false"}, []bool{false}),
 	}
 
-	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, strCaseFn)
-	succeed, info := tcc.RunAndFree()
-	require.True(t, succeed, tc.info, info)
+	checkNamedFunction(t, proc, strCaseFn, tc.info, tc.expect, tc.inputs...)
 }
 
 // TestConditionalBooleanModeGates pins the D11 two-carrier contract at the
@@ -2983,8 +2781,7 @@ func TestConditionalBooleanModeGates(t *testing.T) {
 	// while the pre-contract admission rejected them - the display-wrapped
 	// VARCHAR is what base silently consumed as text truth.
 	enumType := types.T_enum.ToType()
-	_, err = GetFunctionByName(mysqlCtx, "if", []types.Type{enumType, intType, intType})
-	require.NoError(t, err)
+	mustResolveFunction(t, mysqlCtx, "if", []types.Type{enumType, intType, intType})
 	_, err = GetFunctionByName(nativeCtx, "if", []types.Type{enumType, intType, intType})
 	require.Error(t, err, "the pre-contract admission rejected a raw ENUM condition")
 
@@ -2994,8 +2791,7 @@ func TestConditionalBooleanModeGates(t *testing.T) {
 	// pre-contract table rejected. The display-wrapped operand a native
 	// statement actually binds is handled below by the byte-identical legacy
 	// string path.
-	_, err = GetFunctionByName(mysqlCtx, "case", []types.Type{enumType, intType, intType})
-	require.NoError(t, err)
+	mustResolveFunction(t, mysqlCtx, "case", []types.Type{enumType, intType, intType})
 	_, err = GetFunctionByName(nativeCtx, "case", []types.Type{enumType, intType, intType})
 	require.Error(t, err, "native statement rejects a raw ENUM CASE WHEN condition like the pre-contract behavior")
 }
@@ -3047,4 +2843,120 @@ func TestEnumBoolCastContractBoundaries(t *testing.T) {
 	_, err := GetFunctionByName(mysqlCtx, "and", []types.Type{enumType, int64Type})
 	require.Error(t, err,
 		"the binding seam stays mode-free: a raw ENUM operand still rejects AND even in MySQL mode; the rewiring belongs to the binder-side recovery")
+}
+
+func TestConditionalTemporalTextBranchResolution(t *testing.T) {
+	boolType := types.T_bool.ToType()
+	textType := types.New(types.T_varchar, 3, 0)
+	for _, mode := range []struct {
+		name  string
+		mysql bool
+	}{{"mysql", true}, {"native", false}} {
+		for _, name := range []string{"if", "case"} {
+			for _, temporal := range []types.Type{
+				types.T_year.ToType(), types.T_date.ToType(), types.New(types.T_datetime, 6, 6),
+				types.New(types.T_timestamp, 6, 6), types.New(types.T_time, 6, 6),
+			} {
+				t.Run(mode.name+"/"+name+"/"+temporal.Oid.String(), func(t *testing.T) {
+					ctx := WithMySQLConditionalBooleanContracts(t.Context(), mode.mysql)
+					for _, branches := range [][2]types.Type{{temporal, textType}, {textType, temporal}} {
+						resolved := mustResolveFunction(t, ctx, name, []types.Type{boolType, branches[0], branches[1]})
+						require.Equal(t, types.T_varchar, resolved.GetReturnType().Oid)
+					}
+					temporalOnly := mustResolveFunction(t, ctx, name, []types.Type{boolType, temporal, temporal})
+					// Without a string branch, YEAR keeps its existing integer promotion.
+					want := temporal.Oid
+					if want == types.T_year {
+						want = types.T_int64
+					}
+					require.Equal(t, want, temporalOnly.GetReturnType().Oid)
+					require.Equal(t, temporal.Scale, temporalOnly.GetReturnType().Scale)
+				})
+			}
+		}
+	}
+}
+
+func TestCoalesceTemporalVarcharWidth(t *testing.T) {
+	for _, tc := range []struct {
+		temporal    types.Type
+		width, want int32
+	}{
+		{types.T_year.ToType(), 1, 4},
+		{types.T_year.ToType(), 12, 12},
+		{types.T_date.ToType(), 3, 10},
+		{types.T_time.ToTypeWithScale(6), 3, 17},
+		{types.T_datetime.ToType(), 48, 48},
+		{types.T_timestamp.ToTypeWithScale(6), 10, 26},
+	} {
+		text := types.New(types.T_varchar, tc.width, 0)
+		for _, inputs := range [][]types.Type{{text, tc.temporal}, {tc.temporal, text}} {
+			resolved := mustResolveFunction(t, t.Context(), "coalesce", inputs)
+			require.Equal(t, tc.want, resolved.GetReturnType().Width, inputs)
+			casts, ok := resolved.ShouldDoImplicitTypeCast()
+			require.True(t, ok)
+			for _, cast := range casts {
+				require.Equal(t, types.T_varchar, cast.Oid)
+				require.Equal(t, tc.want, cast.Width, inputs)
+			}
+		}
+	}
+}
+
+func TestConditionalTemporalTextBoundaries(t *testing.T) {
+	b, d := types.T_bool.ToType(), types.T_date.ToType()
+	txt := types.NewWithCharset(types.T_text, types.MaxMediumTextLen, 0, types.CharsetUTF8MB4UnicodeCI)
+	for _, tc := range []struct {
+		name   string
+		fn     string
+		inputs []types.Type
+		want   types.T
+	}{
+		{"empty literal", "case", []types.Type{b, types.New(types.T_char, 0, 0), d}, types.T_varchar},
+		{"wide text", "if", []types.Type{b, txt, types.T_time.ToType()}, types.T_text},
+		{"untyped null", "case", []types.Type{b, d, b, types.T_any.ToType(), txt}, types.T_text},
+		{"year with wide text", "coalesce", []types.Type{types.T_year.ToType(), txt}, types.T_text},
+		{"coalesce temporal first", "coalesce", []types.Type{d, txt}, types.T_text},
+		{"coalesce text first", "coalesce", []types.Type{txt, types.T_any.ToType(), types.T_timestamp.ToType()}, types.T_text},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved := mustResolveFunction(t, t.Context(), tc.fn, tc.inputs)
+			result := resolved.GetReturnType()
+			require.Equal(t, tc.want, result.Oid)
+			casts, ok := resolved.ShouldDoImplicitTypeCast()
+			require.True(t, ok)
+			require.Len(t, casts, len(tc.inputs))
+			if tc.want == types.T_text {
+				require.Equal(t, txt.Charset, result.Charset)
+				require.Equal(t, txt.CollationVersion, result.CollationVersion)
+				require.Equal(t, txt.Width, result.Width)
+			}
+			for i, typ := range tc.inputs {
+				if typ.Oid != types.T_bool {
+					require.Equal(t, result, casts[i])
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		input types.Type
+		width int32
+	}{
+		{types.New(types.T_text, types.MaxTinyTextLen, 0), types.MaxTinyTextLen},
+		{types.New(types.T_text, types.MaxLongTextLen, 0), types.MaxLongTextLen},
+		{types.T_text.ToType(), types.MaxLongTextLen},
+		{types.New(types.T_varchar, types.MaxVarcharLen+1, 0), types.MaxMediumTextLen},
+		{types.New(types.T_varchar, -1, 0), types.MaxLongTextLen},
+	} {
+		result, ok := mixedConditionalStringType([]types.Type{d, tc.input})
+		require.True(t, ok)
+		require.Equal(t, types.T_text, result.Oid)
+		require.Equal(t, tc.width, result.Width)
+	}
+
+	// A binary literal can have a VARCHAR-shaped container.
+	raw := types.NewWithCharset(types.T_varchar, 3, 0, types.CharsetBinary)
+	_, ok := mixedConditionalStringType([]types.Type{d, raw})
+	require.False(t, ok)
 }

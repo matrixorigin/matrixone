@@ -29,61 +29,31 @@ func makeDecimal128ConstExpr(val string, width int32, scale int32) *plan.Expr {
 	if err != nil {
 		panic(err)
 	}
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_decimal128),
-			Width:       width,
-			Scale:       scale,
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_Decimal128Val{
-					Decimal128Val: &plan.Decimal128{
-						A: int64(dec.B0_63),
-						B: int64(dec.B64_127),
-					},
-				},
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_decimal128), Width: width, Scale: scale, NotNullable: true}, &plan.Literal{
+		Isnull: false,
+		Value: &plan.Literal_Decimal128Val{
+			Decimal128Val: &plan.Decimal128{
+				A: int64(dec.B0_63),
+				B: int64(dec.B64_127),
 			},
 		},
-	}
+	})
 }
 
 // makeInt64ConstPlanExpr creates an int64 constant plan.Expr.
 func makeInt64ConstPlanExpr(val int64) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_I64Val{
-					I64Val: val,
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_int64), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_I64Val{I64Val: val}},
+	)
 }
 
 // makeInt32ConstPlanExpr creates an int32 constant plan.Expr.
 func makeInt32ConstPlanExpr(val int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_int32),
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Lit{
-			Lit: &plan.Literal{
-				Isnull: false,
-				Value: &plan.Literal_I32Val{
-					I32Val: val,
-				},
-			},
-		},
-	}
+	return plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_int32), NotNullable: true},
+		&plan.Literal{Isnull: false, Value: &plan.Literal_I32Val{I32Val: val}},
+	)
 }
 
 // isCastExpr checks if an expression is a cast function wrapping.
@@ -108,8 +78,7 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultCast(t *testing.T) {
 		offsetExpr := makeInt64ConstPlanExpr(1)
 		defaultExpr := makeInt64ConstPlanExpr(-1)
 
-		result, err := BindFuncExprImplByPlanExpr(ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
 		require.NotNil(t, result)
 
 		funcExpr := result.GetF()
@@ -129,8 +98,7 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultCast(t *testing.T) {
 		offsetExpr := makeInt64ConstPlanExpr(1)
 		defaultExpr := makeInt64ConstPlanExpr(-1)
 
-		result, err := BindFuncExprImplByPlanExpr(ctx, "lag", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "lag", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
 		require.NotNil(t, result)
 
 		funcExpr := result.GetF()
@@ -149,8 +117,7 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultCast(t *testing.T) {
 		offsetExpr := makeInt64ConstPlanExpr(1)
 		defaultExpr := makeInt64ConstPlanExpr(0)
 
-		result, err := BindFuncExprImplByPlanExpr(ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
 		require.NotNil(t, result)
 
 		funcExpr := result.GetF()
@@ -168,8 +135,7 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultCast(t *testing.T) {
 		valueExpr := makeDecimal128ConstExpr("100.1234", 10, 4)
 		offsetExpr := makeInt64ConstPlanExpr(1)
 
-		result, err := BindFuncExprImplByPlanExpr(ctx, "lead", []*plan.Expr{valueExpr, offsetExpr})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "lead", []*plan.Expr{valueExpr, offsetExpr})
 		require.NotNil(t, result)
 
 		funcExpr := result.GetF()
@@ -181,8 +147,7 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultCast(t *testing.T) {
 	t.Run("lead decimal(10,4) with only value", func(t *testing.T) {
 		valueExpr := makeDecimal128ConstExpr("100.1234", 10, 4)
 
-		result, err := BindFuncExprImplByPlanExpr(ctx, "lead", []*plan.Expr{valueExpr})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "lead", []*plan.Expr{valueExpr})
 		require.NotNil(t, result)
 
 		funcExpr := result.GetF()
@@ -219,8 +184,7 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultNoCast(t *testing.T) {
 		offsetExpr := makeInt64ConstPlanExpr(1)
 		defaultExpr := makeInt64ConstPlanExpr(-1)
 
-		result, err := BindFuncExprImplByPlanExpr(ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
 		require.NotNil(t, result)
 
 		funcExpr := result.GetF()
@@ -238,8 +202,7 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultNoCast(t *testing.T) {
 		offsetExpr := makeInt64ConstPlanExpr(1)
 		defaultExpr := makeInt64ConstPlanExpr(0)
 
-		result, err := BindFuncExprImplByPlanExpr(ctx, "lag", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "lag", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
 		require.NotNil(t, result)
 
 		funcExpr := result.GetF()
@@ -257,8 +220,7 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultNoCast(t *testing.T) {
 		offsetExpr := makeInt64ConstPlanExpr(1)
 		defaultExpr := makeDecimal128ConstExpr("-1.0000", 10, 4)
 
-		result, err := BindFuncExprImplByPlanExpr(ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
 		require.NotNil(t, result)
 
 		funcExpr := result.GetF()
@@ -278,8 +240,7 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultNoCast(t *testing.T) {
 		offsetExpr := makeInt64ConstPlanExpr(1)
 		defaultExpr := makeInt64ConstPlanExpr(-1)
 
-		result, err := BindFuncExprImplByPlanExpr(ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
 		require.NotNil(t, result)
 
 		funcExpr := result.GetF()
@@ -310,8 +271,7 @@ func TestBindFuncExprImplByPlanExpr_LeadLagDefaultCastDifferentDecimalScale(t *t
 		offsetExpr := makeInt64ConstPlanExpr(1)
 		defaultExpr := makeDecimal128ConstExpr("-1.00", 10, 2) // DECIMAL(10,2)
 
-		result, err := BindFuncExprImplByPlanExpr(ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "lead", []*plan.Expr{valueExpr, offsetExpr, defaultExpr})
 		require.NotNil(t, result)
 
 		funcExpr := result.GetF()
@@ -344,10 +304,9 @@ func TestLeadLagDomainlessNullValueUsesDefaultDomain(t *testing.T) {
 			{"text default", MakePlan2NullTextConstExprWithType(""), types.New(types.T_text, types.MaxLongTextLen, 0)},
 		} {
 			t.Run(name+"/"+tc.name, func(t *testing.T) {
-				result, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*plan.Expr{
+				result := mustBindFunction(t, t.Context(), name, []*plan.Expr{
 					nullExpr(types.T_any.ToType()), makeInt64ConstPlanExpr(1), tc.defaultArg,
 				})
-				require.NoError(t, err)
 				require.Equal(t, int32(tc.want.Oid), result.Typ.Id)
 				require.Equal(t, tc.want.Width, result.Typ.Width)
 				require.Equal(t, tc.want.Scale, result.Typ.Scale)
@@ -359,10 +318,9 @@ func TestLeadLagDomainlessNullValueUsesDefaultDomain(t *testing.T) {
 			})
 		}
 		t.Run(name+"/two arguments keep NULL transport", func(t *testing.T) {
-			result, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*plan.Expr{
+			result := mustBindFunction(t, t.Context(), name, []*plan.Expr{
 				nullExpr(types.T_any.ToType()), makeInt64ConstPlanExpr(1),
 			})
-			require.NoError(t, err)
 			require.Equal(t, int32(types.T_text), result.Typ.Id)
 		})
 	}
@@ -381,10 +339,9 @@ func TestLeadLagJSONBinaryDefaultDomain(t *testing.T) {
 			{"BLOB value JSON default", types.T_blob.ToType(), types.T_json.ToType(), 2},
 		} {
 			t.Run(name+"/"+tc.name, func(t *testing.T) {
-				result, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*plan.Expr{
+				result := mustBindFunction(t, t.Context(), name, []*plan.Expr{
 					{Typ: makePlan2Type(&tc.value)}, makeInt64ConstPlanExpr(0), {Typ: makePlan2Type(&tc.defaultArg)},
 				})
-				require.NoError(t, err)
 				require.Equal(t, int32(types.T_blob), result.Typ.Id)
 				for _, idx := range []int{0, 2} {
 					arg := result.GetF().Args[idx]
@@ -398,10 +355,9 @@ func TestLeadLagJSONBinaryDefaultDomain(t *testing.T) {
 		}
 		t.Run(name+"/same domain controls", func(t *testing.T) {
 			for _, typ := range []types.Type{types.T_json.ToType(), types.New(types.T_varbinary, 20, 0)} {
-				result, err := BindFuncExprImplByPlanExpr(t.Context(), name, []*plan.Expr{
+				result := mustBindFunction(t, t.Context(), name, []*plan.Expr{
 					{Typ: makePlan2Type(&typ)}, makeInt64ConstPlanExpr(0), {Typ: makePlan2Type(&typ)},
 				})
-				require.NoError(t, err)
 				require.Equal(t, int32(typ.Oid), result.Typ.Id)
 			}
 		})

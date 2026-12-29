@@ -96,24 +96,20 @@ func TestJsonStorageSize(t *testing.T) {
 	})
 
 	t.Run("varchar", func(t *testing.T) {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), texts, nil)},
+		checkFunction(t, proc, JsonStorageSize,
 			NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
-			JsonStorageSize)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+			NewFunctionTestInput(types.T_varchar.ToType(), texts, nil),
+		)
 	})
 	for _, typ := range []types.Type{
 		types.T_char.ToType(), types.T_text.ToType(),
 		types.T_binary.ToType(), types.T_varbinary.ToType(), types.T_blob.ToType(),
 	} {
 		t.Run(typ.String(), func(t *testing.T) {
-			fc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{NewFunctionTestInput(typ, texts, nil)},
+			checkFunction(t, proc, JsonStorageSize,
 				NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
-				JsonStorageSize)
-			succeed, info := fc.RunAndFree()
-			require.True(t, succeed, info)
+				NewFunctionTestInput(typ, texts, nil),
+			)
 		})
 	}
 
@@ -122,21 +118,17 @@ func TestJsonStorageSize(t *testing.T) {
 		encoded[i] = mustJsonBinaryString(t, text)
 	}
 	t.Run("json", func(t *testing.T) {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_json.ToType(), encoded, nil)},
+		checkFunction(t, proc, JsonStorageSize,
 			NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
-			JsonStorageSize)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+			NewFunctionTestInput(types.T_json.ToType(), encoded, nil),
+		)
 	})
 
 	t.Run("null propagation and const", func(t *testing.T) {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"", ""}, []bool{true, true})},
+		checkFunction(t, proc, JsonStorageSize,
 			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0}, []bool{true, true}),
-			JsonStorageSize)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"", ""}, []bool{true, true}),
+		)
 	})
 
 	t.Run("NULL row skips malformed value", func(t *testing.T) {
@@ -172,12 +164,10 @@ func TestJsonStorageFree(t *testing.T) {
 	}
 
 	t.Run("const null", func(t *testing.T) {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"", ""}, []bool{true, true})},
+		checkFunction(t, proc, JsonStorageFree,
 			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0}, []bool{true, true}),
-			JsonStorageFree)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"", ""}, []bool{true, true}),
+		)
 	})
 
 	t.Run("NULL row skips malformed value", func(t *testing.T) {
@@ -206,11 +196,10 @@ func TestJsonStorageFree(t *testing.T) {
 func TestJsonStorageRejectsInvalidJSON(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, fn := range []executeLogicOfOverload{JsonStorageSize, JsonStorageFree} {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-json"}, nil)},
-			NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil), fn)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, fn,
+			wantFunctionError(types.T_int64.ToType()),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-json"}, nil),
+		)
 	}
 }
 
@@ -234,12 +223,10 @@ func TestJsonStorageSizeNumericTextUsesByteJsonMarshal(t *testing.T) {
 		want[i] = int64(len(encoded))
 	}
 
-	fc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), texts, nil)},
+	checkFunction(t, proc, JsonStorageSize,
 		NewFunctionTestResult(types.T_int64.ToType(), false, want, nil),
-		JsonStorageSize)
-	succeed, info := fc.RunAndFree()
-	require.True(t, succeed, info)
+		NewFunctionTestInput(types.T_varchar.ToType(), texts, nil),
+	)
 }
 
 func TestJsonStorageSizeUsesPersistedSpecialByteJson(t *testing.T) {
@@ -283,11 +270,10 @@ func TestJsonStorageRejectsPreparedNonStringDomains(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	for _, fn := range []executeLogicOfOverload{JsonStorageSize, JsonStorageFree} {
-		fc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil)},
-			NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil), fn)
-		succeed, info := fc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, fn,
+			wantFunctionError(types.T_int64.ToType()),
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
+		)
 	}
 	fc := NewFunctionTestCase(proc,
 		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"1"}, nil)},

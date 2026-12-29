@@ -25,16 +25,7 @@ import (
 )
 
 func generatedColumnRefExpr(typ planpb.Type, pos int32, name string) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: typ,
-		Expr: &planpb.Expr_Col{
-			Col: &planpb.ColRef{
-				RelPos: 0,
-				ColPos: pos,
-				Name:   name,
-			},
-		},
-	}
+	return planpb.NewColExpr(typ, 0, pos, name)
 }
 
 func generatedDependencyTestTable() *planpb.TableDef {
@@ -222,7 +213,7 @@ func configureMockOnUpdateGeneratedUniqueIndex(t *testing.T, mock *MockOptimizer
 }
 
 func TestInsertOnDupOnUpdateGeneratedUniqueKeyRejected(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	configureMockOnUpdateGeneratedUniqueIndex(t, mock)
 
 	_, err := runOneStmt(mock, t,
@@ -277,7 +268,7 @@ func configureMockGeneratedPrimaryKey(t *testing.T, mock *MockOptimizer) {
 }
 
 func TestInsertOnDupGeneratedUniqueKeyRejected(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	configureMockGeneratedIndex(t, mock, true)
 
 	_, err := runOneStmt(mock, t,
@@ -287,17 +278,15 @@ func TestInsertOnDupGeneratedUniqueKeyRejected(t *testing.T) {
 }
 
 func TestInsertOnDupUnrelatedColumnWithGeneratedUniqueKeySucceeds(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	configureMockGeneratedIndex(t, mock, true)
 
-	_, err := runOneStmt(mock, t,
-		"insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
-			"on duplicate key update updated_at = values(updated_at)")
-	require.NoError(t, err)
+	mustPlan(t, mock, "insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
+		"on duplicate key update updated_at = values(updated_at)")
 }
 
 func TestInsertOnDupGeneratedPrimaryKeyRejected(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	configureMockGeneratedPrimaryKey(t, mock)
 
 	_, err := runOneStmt(mock, t,
@@ -307,7 +296,7 @@ func TestInsertOnDupGeneratedPrimaryKeyRejected(t *testing.T) {
 }
 
 func TestInsertOnDupSelfPrimaryKeyKeepsGeneratedUniqueKeyImmutable(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	configureMockGeneratedIndex(t, mock, true)
 	base := mock.ctxt.tables["t_on_update_gen"]
 	idPos := mockTableColPos(t, base, "id")
@@ -346,13 +335,11 @@ func hasTableScanForTable(query *planpb.Query, tableName string) bool {
 }
 
 func TestInsertOnDupGeneratedNonUniqueIndexMaintainsOldAndNewKeys(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	indexTableName := configureMockGeneratedIndex(t, mock, false)
 
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
-			"on duplicate key update val = values(val)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
+		"on duplicate key update val = values(val)")
 
 	indexUpdateCtx := findUpdateCtxByTableName(logicPlan.GetQuery(), indexTableName)
 	require.NotNil(t, indexUpdateCtx)
@@ -362,13 +349,11 @@ func TestInsertOnDupGeneratedNonUniqueIndexMaintainsOldAndNewKeys(t *testing.T) 
 }
 
 func TestInsertOnDupUnrelatedColumnSkipsGeneratedIndexDelete(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	indexTableName := configureMockGeneratedIndex(t, mock, false)
 
-	logicPlan, err := runOneStmt(mock, t,
-		"insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
-			"on duplicate key update updated_at = values(updated_at)")
-	require.NoError(t, err)
+	logicPlan := mustPlan(t, mock, "insert into constraint_test.t_on_update_gen (id, val, updated_at) values (1, 1, null) "+
+		"on duplicate key update updated_at = values(updated_at)")
 
 	indexUpdateCtx := findUpdateCtxByTableName(logicPlan.GetQuery(), indexTableName)
 	require.NotNil(t, indexUpdateCtx)

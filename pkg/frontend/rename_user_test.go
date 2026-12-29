@@ -60,8 +60,7 @@ func renameStatement(names ...string) *tree.RenameUser {
 }
 func newRenameFixture(t *testing.T) (*Session, *backgroundExecTest) {
 	ses := newSetDefaultRoleTestSession(t, "tenant", "admin", 1)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	seedAccountUser(bh, 1, "admin")
 	seedAccountUser(bh, 8, "alice")
 	bh.sql2result["select admin_name from mo_catalog.mo_account where account_id = 17 for update;"] = renameRows([]interface{}{"admin"})
@@ -135,16 +134,14 @@ func TestRenameUserGuards(t *testing.T) {
 	}
 }
 func TestAccountUserBindingRevalidation(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	seedAccountUser(bh, 8, "new")
 	require.Error(t, lockAccountUserBindings(context.Background(), bh, []accountUserBinding{{8, "old", "localhost"}}))
 	require.NoError(t, lockAccountUserBindings(context.Background(), bh, []accountUserBinding{{8, "new", "localhost"}}))
 }
 func TestCanonicalRoutineDefinerUsesCurrentID(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 17)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	seedAccountUser(bh, 8, "o'brien\\test")
 	name, err := canonicalRoutineDefiner(ctx, bh, &TenantInfo{TenantID: 17, UserID: 8, User: "old"})
 	require.NoError(t, err)
@@ -152,8 +149,7 @@ func TestCanonicalRoutineDefinerUsesCurrentID(t *testing.T) {
 	require.Contains(t, bh.executedSQLs[0], "user_id = 8 order by user_id for update")
 }
 func TestLoginBookkeepingRemainsOnResolvedID(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	ctx := context.Background()
 	for _, f := range []func(context.Context, int64, BackgroundExec) error{setUserUnlock, setUserLock, increaseLoginAttempts, updateLockTime} {
 		require.NoError(t, f(ctx, 8, bh))
@@ -167,8 +163,7 @@ func TestLoginBookkeepingRemainsOnResolvedID(t *testing.T) {
 	require.Error(t, err)
 }
 func TestCloneNoRoutineTransactionUnchanged(t *testing.T) {
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	require.NoError(t, validateCloneRoutineTransaction(context.Background(), bh, cloneDatabaseSource{}))
 	require.Error(t, validateCloneRoutineTransaction(context.Background(), bh, cloneDatabaseSource{userDefinedFuncs: []userDefinedFunctionDefinition{{}}}))
 	require.Error(t, validateCloneRoutineTransaction(context.Background(), bh, cloneDatabaseSource{storedProcedures: []storedProcedureDefinition{{}}}))
@@ -193,10 +188,9 @@ func TestCloneRoutineTransactionModesBeforeTargetCreation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newTestSession(t, ctrl)
+			ses := newTestSession(t)
 			t.Cleanup(ses.Close)
-			raw := &backgroundExecTest{}
-			raw.init()
+			raw := newBackgroundExecTest()
 			seedAccountUser(raw, 0, "root")
 			raw.sql2err[functionRevisionCatalogSchemaCheck] = moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_function_revisions")
 			op := mock_frontend.NewMockTxnOperator(ctrl)
@@ -204,7 +198,7 @@ func TestCloneRoutineTransactionModesBeforeTargetCreation(t *testing.T) {
 			bh := &renameTxnExec{raw, op}
 			source := &cloneDatabaseSource{srcResolveDBName: "source", opAccountId: sysAccountID, toAccountId: sysAccountID, userDefinedFuncs: []userDefinedFunctionDefinition{{name: "f", args: "{}", retType: "int", body: "select 42", lang: "sql", dbName: "source"}}}
 			stmt := &tree.CloneDatabase{DstDatabase: tree.Identifier("destination"), SrcDatabase: tree.Identifier("source"), AtTsExpr: &tree.AtTimeStamp{}}
-			_, err := handleCloneDatabaseWithSource(newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl), ses, bh, stmt, source, nil)
+			_, err := handleCloneDatabaseWithSource(&ExecCtx{reqCtx: defines.AttachAccountId(context.Background(), sysAccountID)}, ses, bh, stmt, source, nil)
 			if tc.ok {
 				require.NoError(t, err)
 				require.Contains(t, raw.executedSQLs, "create database `destination`")
@@ -235,8 +229,7 @@ func TestCanonicalRoutineDefinerAuthenticatedSpecialIdentity(t *testing.T) {
 		{"fake sys name", 17, 0, math.MaxUint32, "sys", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			tenant := &TenantInfo{Tenant: tc.tenant, TenantID: tc.account, UserID: tc.id, User: name}
 			ctx := defines.AttachAccountId(context.Background(), tc.contextAccount)
 			if tc.id == 8 {
@@ -263,8 +256,7 @@ func TestAuthenticateUserNameReuseKeepsCredentialIdentity(t *testing.T) {
 	for _, branch := range []string{"locked", "deleted", "bad password", "success"} {
 		t.Run(branch, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			ses := newSes(determinePrivilegeSetOfStatement(renameStatement("alice", "bob")), ctrl)
-			t.Cleanup(ses.Close)
+			ses := newPrivilegeSession(t, determinePrivilegeSetOfStatement(renameStatement("alice", "bob")))
 			ses.rt = &Routine{}
 			ses.rt.protocol.Store(&holder[MysqlRrWr]{value: ses.GetResponser().(*MysqlResp).mysqlRrWr})
 			pu := getPu(ses.GetService())
@@ -292,8 +284,7 @@ func TestAuthenticateUserNameReuseKeepsCredentialIdentity(t *testing.T) {
 			ExeSqlInBgSes = func(context.Context, BackgroundExec, string) ([]ExecResult, error) {
 				return []ExecResult{renameRows([]interface{}{ConnectionControlFailedConnectionsThreshold, "3"}, []interface{}{ConnectionControlMaxConnectionDelay, "1000"}, []interface{}{DefaultPasswordLifetime, "1"})}, nil
 			}
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			stubSetDefaultRoleBackgroundExec(t, bh, nil)
 			tenantSQL, e := getSqlForCheckTenant(context.Background(), "tenant")
 			require.NoError(t, e)
@@ -352,8 +343,7 @@ func TestRoutineDefinerLiteralCreateAndReplace(t *testing.T) {
 	for _, kind := range []string{"function", "procedure"} {
 		for _, replace := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/%v", kind, replace), func(t *testing.T) {
-				bh := &backgroundExecTest{}
-				bh.init()
+				bh := newBackgroundExecTest()
 				name := "o'brien\\test"
 				seedAccountUser(bh, 8, name)
 				ctx := defines.AttachAccountId(context.Background(), 17)
@@ -407,10 +397,9 @@ func TestDropUserRejectsRenamedBinding(t *testing.T) {
 
 func TestCloneProcedureRejectsBeforeSessionMutation(t *testing.T) {
 	ctrl := gomock.NewController(t)
-	ses := newTestSession(t, ctrl)
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
-	raw := &backgroundExecTest{}
-	raw.init()
+	raw := newBackgroundExecTest()
 	op := mock_frontend.NewMockTxnOperator(ctrl)
 	op.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic, Isolation: txn.TxnIsolation_SI}).AnyTimes()
 	bh := &renameTxnExec{raw, op}
@@ -418,7 +407,7 @@ func TestCloneProcedureRejectsBeforeSessionMutation(t *testing.T) {
 	require.NoError(t, err)
 	source := &cloneDatabaseSource{srcResolveDBName: "source", opAccountId: sysAccountID, toAccountId: sysAccountID, hasFkCycle: true, storedProcedures: []storedProcedureDefinition{{name: "p", args: "[]", lang: "sql", body: "begin select 1; end", dbName: "source"}}}
 	stmt := &tree.CloneDatabase{DstDatabase: "destination", SrcDatabase: "source", AtTsExpr: &tree.AtTimeStamp{}}
-	_, err = handleCloneDatabaseWithSource(newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl), ses, bh, stmt, source, nil)
+	_, err = handleCloneDatabaseWithSource(&ExecCtx{reqCtx: defines.AttachAccountId(context.Background(), sysAccountID)}, ses, bh, stmt, source, nil)
 	require.ErrorContains(t, err, "requires pessimistic RC")
 	require.Empty(t, raw.executedSQLs)
 	after, err := ses.GetSessionSysVar("foreign_key_checks")

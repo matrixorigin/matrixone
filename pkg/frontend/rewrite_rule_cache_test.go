@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/prashantv/gostub"
@@ -35,13 +34,12 @@ func TestPreparedRefreshFailureReleasesProtocolResources(t *testing.T) {
 	for _, command := range []CommandType{COM_STMT_EXECUTE, COM_STMT_FETCH} {
 		for _, failure := range []string{"rule read", "canceled", "deadline"} {
 			t.Run(fmt.Sprintf("command_%d/%s", command, failure), func(t *testing.T) {
-				ctrl := gomock.NewController(t)
-				ses := newTestSession(t, ctrl)
+
+				ses := newTestSession(t)
 				ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
 				seedRewriteRuleCacheProofForTest(ses)
 				ses.ruleCache = map[string]string{}
-				bh := &backgroundExecTest{}
-				bh.init()
+				bh := newBackgroundExecTest()
 				bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId(nil)
 				want := errors.New("rule read failed")
 				bh.sql2err[getSqlForRoleRulesOfRoleIDs([]int64{10})] = want
@@ -70,7 +68,7 @@ func TestPreparedRefreshFailureReleasesProtocolResources(t *testing.T) {
 				binary.LittleEndian.PutUint32(data, 321)
 				binary.LittleEndian.PutUint32(data[4:], 1)
 				ctx := context.Background()
-				execCtx := newTestExecCtx(ctx, ctrl)
+				execCtx := &ExecCtx{reqCtx: ctx}
 				resp, err := ExecRequest(ses, execCtx, &Request{cmd: command, data: data})
 				require.NoError(t, err)
 				require.NotNil(t, resp)
@@ -94,7 +92,7 @@ func TestPreparedRefreshFailureReleasesProtocolResources(t *testing.T) {
 func TestPreparedFreshnessAdmissionRequestScope(t *testing.T) {
 	for _, change := range []string{"stable", "text capture", "next request", "different session", "principal", "generation", "revision", "canceled", "failure retry", "ended request"} {
 		t.Run(change, func(t *testing.T) {
-			ses := newSes(&privilege{}, gomock.NewController(t))
+			ses := newPrivilegeSession(t, &privilege{})
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
 			ses.ruleCache = map[string]string{}
 			seedRewriteRuleCacheProofForTest(ses)
@@ -181,7 +179,7 @@ func TestPreparedFreshnessAdmissionRequestScope(t *testing.T) {
 }
 
 func TestPreparedFreshnessRequestEndsDuringRefresh(t *testing.T) {
-	ses := newSes(&privilege{}, gomock.NewController(t))
+	ses := newPrivilegeSession(t, &privilege{})
 	ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
 	ses.ruleCache = map[string]string{}
 	seedRewriteRuleCacheProofForTest(ses)
@@ -234,7 +232,7 @@ func seedRewriteRuleCacheProofForTest(ses *Session) {
 }
 
 func TestPreparedRefreshDoesNotMaterializeOrAliasPolicy(t *testing.T) {
-	ses := newTestSession(t, gomock.NewController(t))
+	ses := newTestSession(t)
 	t.Cleanup(ses.Close)
 	ctx := t.Context()
 	ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
@@ -268,10 +266,9 @@ func TestRewriteRuleCacheFreshness(t *testing.T) {
 			for _, scenario := range []string{"stable", "unrelated catalog change", "changed rules", "changed competing source", "table name mode", "single legacy key mode", "default database", "unknown proof", "proof error", "proof and read error", "proof canceled", "proof deadline", "pre-read stamp", "account change", "role change", "secondary roles"} {
 				t.Run(scenario, func(t *testing.T) {
 					ctx := context.Background()
-					ses := newSes(&privilege{}, gomock.NewController(t))
+					ses := newPrivilegeSession(t, &privilege{})
 					ses.SetTenantInfo(&TenantInfo{TenantID: 7, UserID: 42, DefaultRoleID: 10})
-					bh := &backgroundExecTest{}
-					bh.init()
+					bh := newBackgroundExecTest()
 					bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId(nil)
 					roleIDs := []int64{10}
 					switch scenario {
@@ -468,15 +465,13 @@ func TestPreparedRoleRuleParserModeChange(t *testing.T) {
 		{"same bytes with different meaning", `select id from db.t where name = 'A\nB'`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ses := newSes(&privilege{}, gomock.NewController(t))
-			t.Cleanup(ses.Close)
+			ses := newPrivilegeSession(t, &privilege{})
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
 			seedRewriteRuleCacheProofForTest(ses)
 			ctx := context.WithValue(t.Context(), rewritePolicyRequestKey{}, &rewritePolicyRequest{owner: ses})
 			require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", ""))
 
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			stub := gostub.StubFunc(&NewBackgroundExec, bh)
 			t.Cleanup(stub.Reset)
 			query := getSqlForRoleRulesOfRoleIDs([]int64{10})
@@ -502,10 +497,9 @@ func TestPreparedRoleRuleParserModeChange(t *testing.T) {
 func TestLoadRuleCacheTransactionFailures(t *testing.T) {
 	for _, failing := range []string{"begin;", getSqlForInheritedRoleIDsForRuleCache(10), getSqlForRoleRulesOfRoleIDs([]int64{10}), "commit;"} {
 		t.Run(failing, func(t *testing.T) {
-			ses := newSes(&privilege{}, gomock.NewController(t))
+			ses := newPrivilegeSession(t, &privilege{})
 			ses.SetTenantInfo(&TenantInfo{DefaultRoleID: 10})
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[getSqlForInheritedRoleIDsForRuleCache(10)] = newMrsForInheritedRoleIdOfRoleId(nil)
 			bh.sql2result[getSqlForRoleRulesOfRoleIDs([]int64{10})] = newMrsForRewriteRules(nil)
 			failure := errors.New("catalog transaction failed")

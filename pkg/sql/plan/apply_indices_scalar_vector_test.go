@@ -66,8 +66,7 @@ func scalarVectorPlanFixtureForIndex(t *testing.T, sql string, hnsw bool) *plan.
 	require.NoError(t, err)
 	require.Len(t, statements, 1)
 	defer statements[0].Free()
-	p, err := BuildPlan(ctx, statements[0], false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, ctx, statements[0])
 	if prepare := p.GetDcl().GetPrepare(); prepare != nil {
 		return prepare.Plan.GetQuery()
 	}
@@ -278,7 +277,7 @@ func TestScalarVectorQueryHnswPreparedProvider(t *testing.T) {
 }
 
 func TestScalarVectorQueryConservativeBoundaries(t *testing.T) {
-	for _, tc := range []struct{ name, sql string }{
+	for _, tc := range []namedSQL{
 		{"multirow", `select id from scalar_vector_items order by l2_distance(v,(select v from scalar_vector_items ref where ref.id>'a')) limit 2`},
 		{"correlated", `select t.id from scalar_vector_items t order by l2_distance(t.v,(select v from scalar_vector_items ref where ref.id=t.id)) limit 2`},
 		{"two_order_keys", `select id from scalar_vector_items order by l2_distance(v,(select v from scalar_vector_items ref where ref.id='ref')),id limit 2`},

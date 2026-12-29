@@ -18,8 +18,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -37,9 +35,8 @@ import (
 // strip happens on a serialization copy, so the plan builder stays reusable.
 func TestCreateExternalTableParamMetadataRoundTrips(t *testing.T) {
 	buildProperty := func(t *testing.T, sql string) (*tree.CreateTable, *tree.ExternParam) {
-		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-		stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		ctx := newTestCompiler(t, true)
+		stmt := mustParseStmt(t, ctx.GetContext(), sql)
 		t.Cleanup(func() { stmt.Free() })
 		create, ok := stmt.(*tree.CreateTable)
 		require.True(t, ok)

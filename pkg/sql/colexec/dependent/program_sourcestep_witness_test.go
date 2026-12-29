@@ -161,16 +161,10 @@ func TestShareAuditKeepsDecimalConversionsPerRow(t *testing.T) {
 			target := types.New(types.T_decimal64, targetType.Width, targetType.Scale)
 			overload, err := function.GetFunctionByName(context.Background(), tc.operator, []types.Type{source, target})
 			require.NoError(t, err)
-			owner.ProjectList[0] = &plan.Expr{
-				Typ: targetType,
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{Obj: overload.GetEncodedOverloadID(), ObjName: tc.operator},
-					Args: []*plan.Expr{
-						value,
-						{Typ: targetType, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
-					},
-				}},
-			}
+			owner.ProjectList[0] = plan.NewFunctionExpr(targetType, &plan.ObjectRef{Obj: overload.GetEncodedOverloadID(), ObjName: tc.operator}, []*plan.Expr{
+				value,
+				{Typ: targetType, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
+			})
 			program.OutputTypes[0] = targetType
 			require.Equal(t, map[uint32]bool{call.OccurrenceId: true}, icebergMergeGuardedPayloadOccurrences(query))
 			require.Equal(t, tc.eligible, auditShareEligibleProgram(query, call.ProgramId),

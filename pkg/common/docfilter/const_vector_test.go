@@ -29,6 +29,18 @@ type constProbeFilter interface {
 	Free()
 }
 
+func TestPagedBitmapConstVector(t *testing.T) {
+	runConstVectorFilterTest(t, func(t *testing.T, v *vector.Vector) constProbeFilter {
+		p, err := NewPagedBitmap(nil)
+		require.NoError(t, err)
+		defer p.Free()
+		require.NoError(t, p.Add(v))
+		// Build would turn these small sets into a dense bitmap.
+		require.NoError(t, p.finalize())
+		return p.membership()
+	})
+}
+
 // runConstVectorFilterTest covers #25621 for an integer membership filter: constant vectors
 // carry a single physical value but a logical Length() of the row count, so TestVector must test
 // that one value and broadcast the result to all rows (const-null -> all zero, no panic), and

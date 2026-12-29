@@ -57,64 +57,24 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 	}
 
 	if colPos, ok := lookupGroupByAst(b.ctx, astExpr, astStr); ok {
-		return &plan.Expr{
-			Typ: b.ctx.groupOutputType(colPos),
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.groupTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.groupOutputType(colPos), b.ctx.groupTag, colPos), nil
 	}
 
 	if colPos, ok := b.ctx.groupConcatAggregatePosition(astExpr); ok {
-		return &plan.Expr{
-			Typ: b.ctx.aggregates[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.aggregateTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.aggregates[colPos].Typ, b.ctx.aggregateTag, colPos), nil
 	}
 
 	if colPos, ok := b.ctx.aggregateByAst[astStr]; ok &&
 		(!isGroupConcatAggregateExpr(astExpr) || b.allowGroupConcatReuse) {
-		return &plan.Expr{
-			Typ: b.ctx.aggregates[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.aggregateTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.aggregates[colPos].Typ, b.ctx.aggregateTag, colPos), nil
 	}
 
 	if colPos, ok := b.ctx.windowByAst[astStr]; ok {
-		return &plan.Expr{
-			Typ: b.ctx.windows[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.windowTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.windows[colPos].Typ, b.ctx.windowTag, colPos), nil
 	}
 
 	if colPos, ok := b.ctx.sampleByAst[astStr]; ok {
-		return &plan.Expr{
-			Typ: b.ctx.sampleFunc.columns[colPos].Typ,
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: b.ctx.sampleTag,
-					ColPos: colPos,
-				},
-			},
-		}, nil
+		return GetColExpr(b.ctx.sampleFunc.columns[colPos].Typ, b.ctx.sampleTag, colPos), nil
 	}
 
 	// A numeric assignment target only shapes an expression that is bound fresh
@@ -170,10 +130,6 @@ func isNRange(f *tree.FrameClause) bool {
 		return false
 	}
 	return true
-}
-
-func (b *ProjectionBinder) makeFrameConstValue(expr tree.Expr, typ *plan.Type) (*plan.Expr, error) {
-	return makeWindowFrameConstValue(b.baseBindExpr, b.builder.compCtx.GetProcess(), b.GetContext(), expr, typ)
 }
 
 func (b *ProjectionBinder) resetInterval(e *Expr) (*Expr, error) {

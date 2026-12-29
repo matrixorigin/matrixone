@@ -19,6 +19,7 @@ import (
 	plan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	analyzestats "github.com/matrixorigin/matrixone/pkg/statistics/analyze"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type exactJoinScan struct {
@@ -60,42 +61,59 @@ func exactJoinScanForNode(node *plan.Node, builder *QueryBuilder) (*exactJoinSca
 	return &exactJoinScan{node: node, distribution: d}, true
 }
 
+// JoinDomainDependency keeps just the identity and observation timestamp
+// of a domain that justified a rewrite. The bitmap belongs to the stats cache.
+type JoinDomainDependency struct {
+	database, table uint64
+	analyzed        types.TS
+}
+
+func (d JoinDomainDependency) current(proc *process.Process) bool {
+	if proc == nil || proc.Base == nil || proc.GetTxnOperator() == nil {
+		return false
+	}
+	reader, ok := proc.GetTxnOperator().GetWorkspace().(interface {
+		JoinDomainCurrent(db, table uint64, analyzed types.TS) bool
+	})
+	return ok && reader.JoinDomainCurrent(d.database, d.table, d.analyzed)
+}
+
+type exactJoinKeyDomain struct {
+	*pbstats.IntegerDomain
+	distinct   uint64
+	dependency JoinDomainDependency
+}
+
 // exactJoinDomain accepts only the column from this ANALYZE generation.
 // Ordinary extrema, NULL counts and NDV can all come from a row sample.
-func exactJoinDomain(node *plan.Node, ref *plan.ColRef, builder *QueryBuilder) (*pbstats.IntegerDomain, uint64) {
+func exactJoinDomain(node *plan.Node, ref *plan.ColRef, builder *QueryBuilder) *exactJoinKeyDomain {
 	scan, ok := exactJoinScanForNode(node, builder)
 	if !ok || ref == nil || ref.RelPos != node.BindingTags[0] || ref.ColPos < 0 || int(ref.ColPos) >= len(node.TableDef.Cols) {
-		return nil, 0
+		return nil
 	}
 	col := node.TableDef.Cols[ref.ColPos]
 	dist := scan.distribution
 	domains := dist.IntegerDomains
 	if col == nil || len(domains) == 0 || len(domains) > analyzestats.MaxIntegerDomains ||
 		dist.ProtoSize() > pbstats.ExactJoinMaxProtoBytes || len(dist.IntegerDomainSnapshot) != len(types.TS{}) {
-		return nil, 0
+		return nil
 	}
 	var found *pbstats.IntegerDomain
 	var count uint64
 	for i, d := range domains {
 		ndv, valid := analyzestats.IntegerDomainNDV(d, dist.PopulationRows)
 		if !valid || (i > 0 && (domains[0].Name == d.Name || domains[0].Seqnum == d.Seqnum)) {
-			return nil, 0
+			return nil
 		}
 		if d.Name == col.Name && d.Seqnum == col.Seqnum && d.TypeId == uint32(col.Typ.Id) {
 			found, count = d, ndv
 		}
 	}
-	proc := builder.compCtx.GetProcess()
-	if found == nil || proc == nil || proc.Base == nil || proc.GetTxnOperator() == nil {
-		return nil, 0
+	dep := JoinDomainDependency{database: node.TableDef.DbId, table: node.TableDef.TblId, analyzed: types.TS(dist.IntegerDomainSnapshot)}
+	if found == nil || !dep.current(builder.compCtx.GetProcess()) {
+		return nil
 	}
-	reader, ok := proc.GetTxnOperator().GetWorkspace().(interface {
-		JoinDomainCurrent(db, table uint64, analyzed types.TS) bool
-	})
-	if !ok || !reader.JoinDomainCurrent(node.TableDef.DbId, node.TableDef.TblId, types.TS(dist.IntegerDomainSnapshot)) {
-		return nil, 0
-	}
-	return found, count
+	return &exactJoinKeyDomain{IntegerDomain: found, distinct: count, dependency: dep}
 }
 
 func exactJoinColumn(scan *exactJoinScan, ref *plan.ColRef) (*pbstats.JoinColumnDistribution, int, bool) {

@@ -50,9 +50,9 @@ func TestIssue26875ForeignKeyActions(t *testing.T) {
 		// The database is created through CN0 and selected through CN1. Publish
 		// the DDL commit before CN1 resolves the database; otherwise its catalog
 		// snapshot can still predate the successful CREATE DATABASE.
-		mustExec(t, ctx, conn2, "select mo_ctl('cn', 'SYNCCOMMIT', '')")
+		testutils.RequireExec(t, ctx, conn2, "select mo_ctl('cn', 'SYNCCOMMIT', '')")
 		selectStarted := time.Now()
-		mustExec(t, ctx, conn2, fmt.Sprintf("use `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn2, fmt.Sprintf("use `%s`", dbName))
 		t.Logf("MO_UT_SETUP fixture=issue26875 phase=second-connection-select duration=%s", time.Since(selectStarted))
 
 		// The scenarios only use uniquely prefixed tables and do not change
@@ -100,17 +100,16 @@ func runIssue26875Case(
 }
 
 func runIssue26875ReplaceMaintainsIndexedForeignKeyChildren(t *testing.T, ctx context.Context, conn, conn2 *sql.Conn) {
-	mustExec(t, ctx, conn, "create table cascade_p(id int primary key, note varchar(20))")
+	testutils.RequireExec(t, ctx, conn, "create table cascade_p(id int primary key, note varchar(20))")
 
-	mustExec(t, ctx, conn, `create table cascade_c(
+	testutils.RequireExec(t, ctx, conn, `create table cascade_c(
 				id int primary key, pid int, index idx_pid(pid),
 				foreign key(pid) references cascade_p(id) on delete cascade)`)
-	mustExec(t, ctx, conn, "replace into cascade_p values(1, 'first'),(2, 'unaffected')")
-	mustExec(t, ctx, conn, "insert into cascade_c values(10, 1),(20, 2)")
-	stmt, err := conn.PrepareContext(ctx, "replace into cascade_p values(?, ?)")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "replace into cascade_p values(1, 'first'),(2, 'unaffected')")
+	testutils.RequireExec(t, ctx, conn, "insert into cascade_c values(10, 1),(20, 2)")
+	stmt := testutils.RequirePrepare(t, ctx, conn, "replace into cascade_p values(?, ?)")
 	defer stmt.Close()
-	_, err = stmt.ExecContext(ctx, 1, "replaced")
+	_, err := stmt.ExecContext(ctx, 1, "replaced")
 	require.NoError(t, err)
 	var count int
 	require.NoError(t, conn.QueryRowContext(ctx,
@@ -120,14 +119,13 @@ func runIssue26875ReplaceMaintainsIndexedForeignKeyChildren(t *testing.T, ctx co
 		"select count(*) from cascade_c force index(idx_pid) where pid=2 and id=20").Scan(&count))
 	require.Equal(t, 1, count)
 
-	mustExec(t, ctx, conn, "create table setnull_p(id int primary key, note varchar(20))")
-	mustExec(t, ctx, conn, `create table setnull_c(
+	testutils.RequireExec(t, ctx, conn, "create table setnull_p(id int primary key, note varchar(20))")
+	testutils.RequireExec(t, ctx, conn, `create table setnull_c(
 				id int primary key, pid int, index idx_pid(pid),
 				foreign key(pid) references setnull_p(id) on delete set null)`)
-	mustExec(t, ctx, conn, "replace into setnull_p values(1, 'first'),(2, 'unaffected')")
-	mustExec(t, ctx, conn, "insert into setnull_c values(10, 1),(20, 2)")
-	setNullStmt, err := conn.PrepareContext(ctx, "replace into setnull_p values(?, ?)")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "replace into setnull_p values(1, 'first'),(2, 'unaffected')")
+	testutils.RequireExec(t, ctx, conn, "insert into setnull_c values(10, 1),(20, 2)")
+	setNullStmt := testutils.RequirePrepare(t, ctx, conn, "replace into setnull_p values(?, ?)")
 	defer setNullStmt.Close()
 	_, err = setNullStmt.ExecContext(ctx, 1, "replaced")
 	require.NoError(t, err)
@@ -140,21 +138,20 @@ func runIssue26875ReplaceMaintainsIndexedForeignKeyChildren(t *testing.T, ctx co
 	require.NoError(t, conn.QueryRowContext(ctx,
 		"select count(*) from setnull_c force index(idx_pid) where pid=2 and id=20").Scan(&count))
 	require.Equal(t, 1, count)
-	mustExec(t, ctx, conn, "insert into setnull_p values(5, 'select target'),(6, 'select unaffected')")
-	mustExec(t, ctx, conn, "insert into setnull_c values(50, 5),(60, 6)")
-	mustExec(t, ctx, conn, "replace into setnull_p select 5, 'selected replacement'")
+	testutils.RequireExec(t, ctx, conn, "insert into setnull_p values(5, 'select target'),(6, 'select unaffected')")
+	testutils.RequireExec(t, ctx, conn, "insert into setnull_c values(50, 5),(60, 6)")
+	testutils.RequireExec(t, ctx, conn, "replace into setnull_p select 5, 'selected replacement'")
 	require.NoError(t, conn.QueryRowContext(ctx,
 		"select count(*) from setnull_c force index(idx_pid) where pid=6 and id=60").Scan(&count))
 	require.Equal(t, 1, count)
 
-	mustExec(t, ctx, conn, "create table unique_cascade_p(id int primary key, note varchar(20))")
-	mustExec(t, ctx, conn, `create table unique_cascade_c(
+	testutils.RequireExec(t, ctx, conn, "create table unique_cascade_p(id int primary key, note varchar(20))")
+	testutils.RequireExec(t, ctx, conn, `create table unique_cascade_c(
 				id int primary key, pid int, unique key uk_pid(pid),
 				foreign key(pid) references unique_cascade_p(id) on delete cascade)`)
-	mustExec(t, ctx, conn, "insert into unique_cascade_p values(1, 'first'),(2, 'empty'),(3, 'unaffected')")
-	mustExec(t, ctx, conn, "insert into unique_cascade_c values(10, 1),(11, null),(13, 3)")
-	uniqueCascadeStmt, err := conn2.PrepareContext(ctx, "replace into unique_cascade_p values(?, ?)")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "insert into unique_cascade_p values(1, 'first'),(2, 'empty'),(3, 'unaffected')")
+	testutils.RequireExec(t, ctx, conn, "insert into unique_cascade_c values(10, 1),(11, null),(13, 3)")
+	uniqueCascadeStmt := testutils.RequirePrepare(t, ctx, conn2, "replace into unique_cascade_p values(?, ?)")
 	defer uniqueCascadeStmt.Close()
 	_, err = uniqueCascadeStmt.ExecContext(ctx, 1, "replaced")
 	require.NoError(t, err)
@@ -170,21 +167,20 @@ func runIssue26875ReplaceMaintainsIndexedForeignKeyChildren(t *testing.T, ctx co
 	_, err = conn.ExecContext(ctx, "insert into unique_cascade_c values(14, 3)")
 	require.Error(t, err)
 
-	mustExec(t, ctx, conn, "create table unique_setnull_p(id int primary key, note varchar(20))")
-	mustExec(t, ctx, conn, `create table unique_setnull_c(
+	testutils.RequireExec(t, ctx, conn, "create table unique_setnull_p(id int primary key, note varchar(20))")
+	testutils.RequireExec(t, ctx, conn, `create table unique_setnull_c(
 				id int primary key, pid int, marker int,
 				unique key uk_pid_marker(pid, marker),
 				foreign key(pid) references unique_setnull_p(id) on delete set null)`)
-	mustExec(t, ctx, conn, "insert into unique_setnull_p values(1, 'first'),(2, 'delete'),(3, 'empty'),(4, 'unaffected')")
-	mustExec(t, ctx, conn, "insert into unique_setnull_c values(10, 1, 7),(11, 2, 8),(12, null, 9),(14, 4, 10)")
-	uniqueSetNullStmt, err := conn2.PrepareContext(ctx, "replace into unique_setnull_p values(?, ?)")
-	require.NoError(t, err)
+	testutils.RequireExec(t, ctx, conn, "insert into unique_setnull_p values(1, 'first'),(2, 'delete'),(3, 'empty'),(4, 'unaffected')")
+	testutils.RequireExec(t, ctx, conn, "insert into unique_setnull_c values(10, 1, 7),(11, 2, 8),(12, null, 9),(14, 4, 10)")
+	uniqueSetNullStmt := testutils.RequirePrepare(t, ctx, conn2, "replace into unique_setnull_p values(?, ?)")
 	defer uniqueSetNullStmt.Close()
 	_, err = uniqueSetNullStmt.ExecContext(ctx, 1, "replaced")
 	require.NoError(t, err)
 	_, err = uniqueSetNullStmt.ExecContext(ctx, 3, "still empty")
 	require.NoError(t, err)
-	mustExec(t, ctx, conn2, "delete from unique_setnull_p where id=2")
+	testutils.RequireExec(t, ctx, conn2, "delete from unique_setnull_p where id=2")
 	for _, childID := range []int{10, 11, 12} {
 		require.NoError(t, conn2.QueryRowContext(ctx,
 			"select count(*) from unique_setnull_c where id=? and pid is null", childID).Scan(&count))
@@ -206,16 +202,15 @@ func runIssue26875ReplaceMaintainsIndexedForeignKeyChildren(t *testing.T, ctx co
 		{tableName: "self_setnull_sk", indexDDL: "index idx_pid(pid)"},
 		{tableName: "self_setnull_uk", indexDDL: "unique key uk_pid(pid)"},
 	} {
-		mustExec(t, ctx, conn, fmt.Sprintf(`create table %s(
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`create table %s(
 					id int primary key, pid int, %s,
 					foreign key(pid) references %s(id) on delete set null)`, tc.tableName, tc.indexDDL, tc.tableName))
-		mustExec(t, ctx, conn, fmt.Sprintf("insert into %s values(1,null),(2,1)", tc.tableName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("insert into %s values(1,null),(2,1)", tc.tableName))
 		// The table is created on CN0 while the prepared REPLACE runs on CN1.
 		// Publish CN0's DDL commit before CN1 plans the statement; otherwise CN1
 		// can legally prepare against a catalog snapshot that predates the table.
-		mustExec(t, ctx, conn2, "select mo_ctl('cn', 'SYNCCOMMIT', '')")
-		selfStmt, prepareErr := conn2.PrepareContext(ctx, fmt.Sprintf("replace into %s values(?,?)", tc.tableName))
-		require.NoError(t, prepareErr)
+		testutils.RequireExec(t, ctx, conn2, "select mo_ctl('cn', 'SYNCCOMMIT', '')")
+		selfStmt := testutils.RequirePrepare(t, ctx, conn2, fmt.Sprintf("replace into %s values(?,?)", tc.tableName))
 		defer selfStmt.Close()
 		_, execErr := selfStmt.ExecContext(ctx, 1, nil)
 		require.NoError(t, execErr)
@@ -234,30 +229,29 @@ func runIssue26875MixedIndexedSetNullAndCascadeActions(t *testing.T, ctx context
 		t.Run(suffix, func(t *testing.T) {
 			parent := "mixed_parent_" + suffix
 			child := "mixed_child_" + suffix
-			mustExec(t, ctx, conn, fmt.Sprintf("create table %s(id int primary key)", parent))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create table %s(id int primary key)", parent))
 			foreignKeys := fmt.Sprintf(`foreign key(set_id) references %s(id) on delete set null,
 				foreign key(cascade_id) references %s(id) on delete cascade`, parent, parent)
 			if prepared {
 				foreignKeys = fmt.Sprintf(`foreign key(cascade_id) references %s(id) on delete cascade,
 					foreign key(set_id) references %s(id) on delete set null`, parent, parent)
 			}
-			mustExec(t, ctx, conn, fmt.Sprintf(`create table %s(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`create table %s(
 				id int primary key, set_id int, cascade_id int, marker int,
 				key sk_set(set_id), key sk_cascade(cascade_id),
 				%s)`, child, foreignKeys))
-			mustExec(t, ctx, conn, fmt.Sprintf("insert into %s values(1),(2)", parent))
-			mustExec(t, ctx, conn, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("insert into %s values(1),(2)", parent))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 				"insert into %s values(10,1,2,10),(20,2,1,20),(30,1,1,30),(40,2,2,40)", child))
 			if prepared {
 				func() {
-					stmt, err := conn.PrepareContext(ctx, fmt.Sprintf("replace into %s values(?)", parent))
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, fmt.Sprintf("replace into %s values(?)", parent))
 					defer stmt.Close()
-					_, err = stmt.ExecContext(ctx, 1)
+					_, err := stmt.ExecContext(ctx, 1)
 					require.NoError(t, err)
 				}()
 			} else {
-				mustExec(t, ctx, conn, fmt.Sprintf("replace into %s values(1)", parent))
+				testutils.RequireExec(t, ctx, conn, fmt.Sprintf("replace into %s values(1)", parent))
 			}
 
 			var setID sql.NullInt64
@@ -290,7 +284,7 @@ func runIssue26875CombinedSetNullAndCascadeActions(t *testing.T, ctx context.Con
 		t.Run(suffix, func(t *testing.T) {
 			parent := "combined_parent_" + suffix
 			child := "combined_child_" + suffix
-			mustExec(t, ctx, conn, fmt.Sprintf("create table %s(id int primary key)", parent))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create table %s(id int primary key)", parent))
 			foreignKeys := fmt.Sprintf(`foreign key(set_a) references %s(id) on delete set null,
 				foreign key(set_b) references %s(id) on delete set null,
 				foreign key(cascade_id) references %s(id) on delete cascade`, parent, parent, parent)
@@ -299,23 +293,22 @@ func runIssue26875CombinedSetNullAndCascadeActions(t *testing.T, ctx context.Con
 					foreign key(set_b) references %s(id) on delete set null,
 					foreign key(set_a) references %s(id) on delete set null`, parent, parent, parent)
 			}
-			mustExec(t, ctx, conn, fmt.Sprintf(`create table %s(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`create table %s(
 				id int primary key, set_a int, set_b int, cascade_id int,
 				key sk_a(set_a), key sk_b(set_b), key sk_c(cascade_id),
 				%s)`, child, foreignKeys))
-			mustExec(t, ctx, conn, fmt.Sprintf("insert into %s values(1),(2)", parent))
-			mustExec(t, ctx, conn, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("insert into %s values(1),(2)", parent))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 				"insert into %s values(10,1,2,2),(11,2,1,2),(20,2,2,1),(30,1,1,1),(40,2,2,2)", child))
 			if prepared {
 				func() {
-					stmt, err := conn.PrepareContext(ctx, fmt.Sprintf("replace into %s values(?)", parent))
-					require.NoError(t, err)
+					stmt := testutils.RequirePrepare(t, ctx, conn, fmt.Sprintf("replace into %s values(?)", parent))
 					defer stmt.Close()
-					_, err = stmt.ExecContext(ctx, 1)
+					_, err := stmt.ExecContext(ctx, 1)
 					require.NoError(t, err)
 				}()
 			} else {
-				mustExec(t, ctx, conn, fmt.Sprintf("replace into %s values(1)", parent))
+				testutils.RequireExec(t, ctx, conn, fmt.Sprintf("replace into %s values(1)", parent))
 			}
 
 			var setA, setB sql.NullInt64
@@ -358,27 +351,26 @@ func runIssue26875MultiRowSelfSetNullExcludesReplaceOwnedRows(t *testing.T, ctx 
 		run  func(*testing.T, context.Context, *sql.Conn, string)
 	}{
 		{name: "literal forward", run: func(t *testing.T, ctx context.Context, conn *sql.Conn, table string) {
-			mustExec(t, ctx, conn, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 				"replace into %s values(1,null,11,'p-new'),(2,null,22,'c1-new')", table))
 		}},
 		{name: "literal reverse", run: func(t *testing.T, ctx context.Context, conn *sql.Conn, table string) {
-			mustExec(t, ctx, conn, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 				"replace into %s values(2,null,22,'c1-new'),(1,null,11,'p-new')", table))
 		}},
 		{name: "prepared", run: func(t *testing.T, ctx context.Context, conn *sql.Conn, table string) {
-			stmt, err := conn.PrepareContext(ctx, fmt.Sprintf("replace into %s values(?,?,?,?),(?,?,?,?)", table))
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, conn, fmt.Sprintf("replace into %s values(?,?,?,?),(?,?,?,?)", table))
 			defer stmt.Close()
-			_, err = stmt.ExecContext(ctx, 1, nil, 11, "p-new", 2, nil, 22, "c1-new")
+			_, err := stmt.ExecContext(ctx, 1, nil, 11, "p-new", 2, nil, 22, "c1-new")
 			require.NoError(t, err)
 		}},
 		{name: "select", run: func(t *testing.T, ctx context.Context, conn *sql.Conn, table string) {
 			source := table + "_src"
-			mustExec(t, ctx, conn, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 				"create table %s(seq int primary key, id int, pid int, marker int, v varchar(20))", source))
-			mustExec(t, ctx, conn, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 				"insert into %s values(1,1,null,11,'p-new'),(2,2,null,22,'c1-new')", source))
-			mustExec(t, ctx, conn, fmt.Sprintf(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(
 				"replace into %s select id,pid,marker,v from %s order by seq", table, source))
 		}},
 	}
@@ -386,11 +378,11 @@ func runIssue26875MultiRowSelfSetNullExcludesReplaceOwnedRows(t *testing.T, ctx 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			table := fmt.Sprintf("self_setnull_owned_%d", i)
-			mustExec(t, ctx, conn, fmt.Sprintf(`create table %s(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`create table %s(
 				id int primary key, pid int, marker int, v varchar(20),
 				key sk_pid(pid), unique key uk_marker(marker),
 				foreign key(pid) references %s(id) on delete set null)`, table, table))
-			mustExec(t, ctx, conn, fmt.Sprintf(`insert into %s values
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`insert into %s values
 				(1,null,1,'p'),(2,1,2,'c1'),(3,2,3,'c2'),
 				(4,1,4,'c3'),(9,null,9,'keep')`, table))
 
@@ -410,23 +402,22 @@ func runIssue26875MultiRowSelfSetNullExcludesReplaceOwnedRows(t *testing.T, ctx 
 }
 
 func runIssue26875MultipleUniqueSetNullActionsTerminate(t *testing.T, ctx context.Context, conn *sql.Conn) {
-	mustExec(t, ctx, conn, "create table multi_unique_p(id int primary key)")
-	mustExec(t, ctx, conn, `create table multi_unique_c(
+	testutils.RequireExec(t, ctx, conn, "create table multi_unique_p(id int primary key)")
+	testutils.RequireExec(t, ctx, conn, `create table multi_unique_c(
 		id int primary key, p1 int, p2 int,
 		unique key uk_p1(p1), unique key uk_p2(p2),
 		foreign key(p1) references multi_unique_p(id) on delete set null,
 		foreign key(p2) references multi_unique_p(id) on delete set null)`)
-	mustExec(t, ctx, conn, "insert into multi_unique_p values(1),(2),(3),(9)")
+	testutils.RequireExec(t, ctx, conn, "insert into multi_unique_p values(1),(2),(3),(9)")
 	emptyExecCtx, emptyExecCancel := context.WithTimeout(ctx, 10*time.Second)
 	_, err := conn.ExecContext(emptyExecCtx, "replace into multi_unique_p values(3)")
 	emptyExecCancel()
 	require.NoError(t, err)
-	mustExec(t, ctx, conn, "insert into multi_unique_c values(10,1,1),(20,2,2),(90,9,9)")
+	testutils.RequireExec(t, ctx, conn, "insert into multi_unique_c values(10,1,1),(20,2,2),(90,9,9)")
 
 	execCtx, execCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer execCancel()
-	_, err = conn.ExecContext(execCtx, "replace into multi_unique_p values(1)")
-	require.NoError(t, err)
+	testutils.RequireExec(t, execCtx, conn, "replace into multi_unique_p values(1)")
 
 	var count int
 	require.NoError(t, conn.QueryRowContext(ctx,
@@ -439,22 +430,21 @@ func runIssue26875MultipleUniqueSetNullActionsTerminate(t *testing.T, ctx contex
 		"select count(*) from multi_unique_c force index(uk_p2) where p2=9").Scan(&count))
 	require.Equal(t, 1, count)
 
-	mustExec(t, ctx, conn, "create table multi_unique_mixed_p(id int primary key)")
-	mustExec(t, ctx, conn, `create table multi_unique_mixed_c(
+	testutils.RequireExec(t, ctx, conn, "create table multi_unique_mixed_p(id int primary key)")
+	testutils.RequireExec(t, ctx, conn, `create table multi_unique_mixed_c(
 		id int primary key, p1 int, p2 int,
 		unique key uk_p1(p1), unique key uk_p2(p2),
 		foreign key(p1) references multi_unique_mixed_p(id) on delete set null,
 		foreign key(p2) references multi_unique_mixed_p(id) on delete set null)`)
-	mustExec(t, ctx, conn, "insert into multi_unique_mixed_p values(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13)")
-	mustExec(t, ctx, conn, `insert into multi_unique_mixed_c values
+	testutils.RequireExec(t, ctx, conn, "insert into multi_unique_mixed_p values(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13)")
+	testutils.RequireExec(t, ctx, conn, `insert into multi_unique_mixed_c values
 		(10,1,8),(11,9,1),(20,2,2),
 		(30,3,6),(31,7,3),(40,4,10),(41,11,4),
 		(50,5,12),(51,13,5)`)
 
 	mixedExecCtx, mixedExecCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer mixedExecCancel()
-	_, err = conn.ExecContext(mixedExecCtx, "replace into multi_unique_mixed_p values(1)")
-	require.NoError(t, err)
+	testutils.RequireExec(t, mixedExecCtx, conn, "replace into multi_unique_mixed_p values(1)")
 	require.NoError(t, conn.QueryRowContext(ctx,
 		"select count(*) from multi_unique_mixed_c where id=10 and p1 is null and p2=8").Scan(&count))
 	require.Equal(t, 1, count)
@@ -472,8 +462,7 @@ func runIssue26875MultipleUniqueSetNullActionsTerminate(t *testing.T, ctx contex
 	_, err = conn.ExecContext(ctx, "insert into multi_unique_mixed_c values(13,9,null)")
 	require.Error(t, err)
 
-	prepared, err := conn.PrepareContext(ctx, "replace into multi_unique_mixed_p values(?)")
-	require.NoError(t, err)
+	prepared := testutils.RequirePrepare(t, ctx, conn, "replace into multi_unique_mixed_p values(?)")
 	defer prepared.Close()
 	preparedCtx, preparedCancel := context.WithTimeout(ctx, 10*time.Second)
 	_, err = prepared.ExecContext(preparedCtx, 3)
@@ -529,18 +518,18 @@ func runIssue26875MultilevelCascadeRemapClosure(t *testing.T, ctx context.Contex
 				mIndex = fmt.Sprintf(indexDDL, "pid", "pid")
 				gIndex = fmt.Sprintf(indexDDL, "mid", "mid")
 			}
-			mustExec(t, ctx, conn, fmt.Sprintf("create table %s(id int primary key)", p))
-			mustExec(t, ctx, conn, fmt.Sprintf(`create table %s(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create table %s(id int primary key)", p))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`create table %s(
 				id int primary key, pid int%s,
 				foreign key(pid) references %s(id) on delete cascade)`, m, mIndex, p))
-			mustExec(t, ctx, conn, fmt.Sprintf(`create table %s(
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`create table %s(
 				id int primary key, mid int%s,
 				foreign key(mid) references %s(id) on delete cascade)`, g, gIndex, m))
-			mustExec(t, ctx, conn, fmt.Sprintf("insert into %s values(1),(2)", p))
-			mustExec(t, ctx, conn, fmt.Sprintf("insert into %s values(10,1),(20,2)", m))
-			mustExec(t, ctx, conn, fmt.Sprintf("insert into %s values(100,10),(200,20)", g))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("insert into %s values(1),(2)", p))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("insert into %s values(10,1),(20,2)", m))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("insert into %s values(100,10),(200,20)", g))
 
-			mustExec(t, ctx, conn, fmt.Sprintf("replace into %s values(1)", p))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("replace into %s values(1)", p))
 
 			var count int
 			require.NoError(t, conn.QueryRowContext(ctx, fmt.Sprintf(
@@ -558,22 +547,18 @@ func runIssue26875MultilevelCascadeRemapClosure(t *testing.T, ctx context.Contex
 
 func openIssue26875Conn(t *testing.T, ctx context.Context, c embed.Cluster, cnIndex int) *sql.Conn {
 	t.Helper()
-	cn, err := c.GetCNService(cnIndex)
-	require.NoError(t, err)
-	db, err := sql.Open("mysql", fmt.Sprintf(
-		"dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-	require.NoError(t, err)
+	cn := testutils.RequireCN(t, c, cnIndex)
+	db := testutils.OpenCN(t, cn)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	conn, err := db.Conn(ctx)
-	require.NoError(t, err)
+	conn := testutils.RequireConn(t, ctx, db)
 	return conn
 }
 
 func createIssue26875Database(t *testing.T, ctx context.Context, conn *sql.Conn) string {
 	t.Helper()
 	dbName := testutils.GetDatabaseName(t)
-	mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
-	mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+	testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+	testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
 	return dbName
 }
 
@@ -587,7 +572,7 @@ func dropIssue26875Database(t *testing.T, conn *sql.Conn, dbName string) {
 	}()
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cleanupCancel()
-	mustExec(t, cleanupCtx, conn, "use mo_catalog")
-	mustExec(t, cleanupCtx, conn, fmt.Sprintf("drop database if exists `%s`", dbName))
+	testutils.RequireExec(t, cleanupCtx, conn, "use mo_catalog")
+	testutils.RequireExec(t, cleanupCtx, conn, fmt.Sprintf("drop database if exists `%s`", dbName))
 	cleanupStatus = "ready"
 }

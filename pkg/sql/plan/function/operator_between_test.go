@@ -38,20 +38,16 @@ func TestBetweenDatetimeTimestampPreservesInstantSemantics(t *testing.T) {
 	require.NoError(t, err)
 	want := datetime.ToTimestamp(zone) >= lower && datetime.ToTimestamp(zone) <= upper
 
-	testCase := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{datetime, datetime}, []bool{false, true}),
-			NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{lower}, nil),
-			NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{upper}, nil),
-		},
+	checkFunction(t, proc, betweenImpl,
 		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{want, false}, []bool{false, true}),
-		betweenImpl,
+		NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6),
+			[]types.Datetime{datetime, datetime}, []bool{false, true}),
+		NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{lower}, nil),
+		NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{upper}, nil),
 	)
-	ok, info := testCase.RunAndFree()
-	require.True(t, ok, info)
 }
 
-func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
+func TestBetweenDatetimeTimestampPreservesMicroseconds(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
@@ -62,17 +58,50 @@ func TestBetweenDatetimeTimestampPreservesCommonValueScale(t *testing.T) {
 	upper, err := types.ParseTimestamp(time.UTC, "2026-08-10 12:00:00.123100", 6)
 	require.NoError(t, err)
 
-	testCase := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{value}, nil),
-			NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{lower}, nil),
-			NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{upper}, nil),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
-		betweenImpl,
+	checkFunction(t, proc, betweenImpl,
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, true, true, false}, nil),
+		NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6),
+			[]types.Datetime{value, value - 456, value - 356, value - 457}, nil),
+		NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(3), []types.Timestamp{lower}, nil),
+		NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(6), []types.Timestamp{upper}, nil),
 	)
-	ok, info := testCase.RunAndFree()
-	require.True(t, ok, info)
+}
+
+func TestBetweenDatetimeTimestampNullBoundPreservesMicroseconds(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.GetSessionInfo().TimeZone = time.UTC
+
+	dates := []types.Datetime{
+		types.DatetimeFromClock(2024, 1, 1, 12, 34, 56, 123400),
+		types.DatetimeFromClock(2024, 1, 1, 12, 34, 56, 123600),
+	}
+	second := types.DatetimeFromClock(2024, 1, 1, 12, 34, 56, 0).ToTimestamp(time.UTC)
+	lowerType := types.T_timestamp.ToTypeWithScale(3)
+	for _, test := range []struct {
+		name       string
+		lower      types.Timestamp
+		upper      types.Timestamp
+		upperScale int32
+		lowerNull  bool
+		upperNull  bool
+		wantNull   []bool
+	}{
+		{"rounding up would reject an included value", 0, second + 123600, 6, true, false, []bool{true, true}},
+		{"rounding down would include an excluded value", 0, second + 123200, 6, true, false, []bool{false, false}},
+		{"both values fall below the lower bound", second + 124000, 0, 6, false, true, []bool{false, false}},
+		{"both values satisfy the lower bound", second + 123000, 0, 6, false, true, []bool{true, true}},
+		{"both values exceed the upper bound at millisecond precision", 0, second + 123000, 3, true, false, []bool{false, false}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, test.wantNull),
+				NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), dates, nil),
+				NewFunctionTestConstInput(lowerType, []types.Timestamp{test.lower}, []bool{test.lowerNull}),
+				NewFunctionTestConstInput(types.T_timestamp.ToTypeWithScale(test.upperScale), []types.Timestamp{test.upper}, []bool{test.upperNull}),
+			)
+		})
+	}
 }
 
 func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
@@ -80,23 +109,17 @@ func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
 	defer proc.Free()
 	proc.GetSessionInfo().TimeZone = time.UTC
 
-	valueDatetime, err := types.ParseDatetime("2026-08-10 12:00:00", 6)
-	require.NoError(t, err)
-	lowerDatetime, err := types.ParseDatetime("2026-08-10 11:00:00", 6)
-	require.NoError(t, err)
-	upperDatetime, err := types.ParseDatetime("2026-08-10 13:00:00", 6)
-	require.NoError(t, err)
-	valueTimestamp := valueDatetime.ToTimestamp(time.UTC)
-	lowerTimestamp := lowerDatetime.ToTimestamp(time.UTC)
-	upperTimestamp := upperDatetime.ToTimestamp(time.UTC)
-
-	datetimeType := types.T_datetime.ToTypeWithScale(6)
-	timestampType := types.T_timestamp.ToTypeWithScale(6)
-	datetimeInput := func(value types.Datetime, nulls []bool) FunctionTestInput {
-		return NewFunctionTestInput(datetimeType, []types.Datetime{value, value}, nulls)
+	center := types.DatetimeFromClock(2026, 8, 10, 12, 0, 0, 0)
+	const fraction = 100000
+	stamp := center.ToTimestamp(time.UTC)
+	valueNulls := []bool{false, false, true}
+	datetimeInput := func(second types.Datetime, nulls []bool) FunctionTestInput {
+		return NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6),
+			[]types.Datetime{center, second, center}, nulls)
 	}
-	timestampInput := func(value types.Timestamp, nulls []bool) FunctionTestInput {
-		return NewFunctionTestInput(timestampType, []types.Timestamp{value, value}, nulls)
+	timestampInput := func(nulls []bool) FunctionTestInput {
+		return NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(0),
+			[]types.Timestamp{stamp, stamp, stamp}, nulls)
 	}
 
 	tests := []struct {
@@ -106,58 +129,51 @@ func TestBetweenDatetimeTimestampTypeArrangements(t *testing.T) {
 		{
 			name: "datetime value datetime lower timestamp upper",
 			inputs: []FunctionTestInput{
-				datetimeInput(valueDatetime, []bool{false, true}),
-				datetimeInput(lowerDatetime, nil),
-				timestampInput(upperTimestamp, nil),
+				datetimeInput(center+fraction, valueNulls),
+				datetimeInput(center, nil),
+				timestampInput(nil),
 			},
 		},
 		{
 			name: "datetime value timestamp lower datetime upper",
 			inputs: []FunctionTestInput{
-				datetimeInput(valueDatetime, []bool{false, true}),
-				timestampInput(lowerTimestamp, nil),
-				datetimeInput(upperDatetime, nil),
+				datetimeInput(center-fraction, valueNulls),
+				timestampInput(nil),
+				datetimeInput(center, nil),
 			},
 		},
 		{
 			name: "timestamp value timestamp lower datetime upper",
 			inputs: []FunctionTestInput{
-				timestampInput(valueTimestamp, []bool{false, true}),
-				timestampInput(lowerTimestamp, nil),
-				datetimeInput(upperDatetime, nil),
+				timestampInput(valueNulls),
+				timestampInput(nil),
+				datetimeInput(center-fraction, nil),
 			},
 		},
 		{
 			name: "timestamp value datetime lower timestamp upper",
 			inputs: []FunctionTestInput{
-				timestampInput(valueTimestamp, []bool{false, true}),
-				datetimeInput(lowerDatetime, nil),
-				timestampInput(upperTimestamp, nil),
+				timestampInput(valueNulls),
+				datetimeInput(center+fraction, nil),
+				timestampInput(nil),
 			},
 		},
 		{
 			name: "timestamp value datetime bounds",
 			inputs: []FunctionTestInput{
-				timestampInput(valueTimestamp, []bool{false, true}),
-				datetimeInput(lowerDatetime, nil),
-				datetimeInput(upperDatetime, nil),
+				timestampInput(valueNulls),
+				datetimeInput(center+fraction, nil),
+				datetimeInput(center+fraction, nil),
 			},
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(
-				proc,
-				test.inputs,
-				NewFunctionTestResult(
-					types.T_bool.ToType(), false,
-					[]bool{true, false}, []bool{false, true},
-				),
-				betweenImpl,
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, valueNulls),
+				test.inputs...,
 			)
-			ok, info := testCase.RunAndFree()
-			require.True(t, ok, info)
 		})
 	}
 }
@@ -212,13 +228,12 @@ func TestOpBetweenBool(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fn := NewFunctionTestCase(proc,
-				[]FunctionTestInput{tc.input, tc.lb, tc.ub},
+			checkFunction(t, proc, betweenImpl,
 				NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, tc.wantNul),
-				betweenImpl,
+				tc.input,
+				tc.lb,
+				tc.ub,
 			)
-			ok, info := fn.RunAndFree()
-			require.True(t, ok, info)
 		})
 	}
 }
@@ -236,38 +251,97 @@ func TestOpBetweenRowsFalseDominatesNull(t *testing.T) {
 		{name: "bytes", typ: types.T_varchar.ToType(), values: []string{"3", "1"}, lower: []string{"", "2"}, upper: []string{"2", ""}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			fn := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(test.typ, test.values, nil),
-					NewFunctionTestInput(test.typ, test.lower, []bool{true, false}),
-					NewFunctionTestInput(test.typ, test.upper, []bool{false, true}),
-				},
-				NewFunctionTestResult(types.T_bool.ToType(), false,
-					[]bool{false, false}, []bool{false, false}),
-				betweenImpl,
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, nil),
+				NewFunctionTestInput(test.typ, test.values, nil),
+				NewFunctionTestInput(test.typ, test.lower, []bool{true, false}),
+				NewFunctionTestInput(test.typ, test.upper, []bool{false, true}),
 			)
-			ok, info := fn.RunAndFree()
-			require.True(t, ok, info)
 		})
 	}
 }
 
-func TestOpBetweenFixedNullBound(t *testing.T) {
+func TestOpBetweenNullBounds(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	int64Type := types.T_int64.ToType()
+	defer proc.Free()
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(int64Type, []int64{1, 2, 3}, nil),
-			NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}),
-			NewFunctionTestConstInput(int64Type, []int64{5}, nil),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{false, false, false}, []bool{true, true, true}),
-		betweenImpl,
-	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	for _, test := range []struct {
+		name   string
+		typ    types.Type
+		values any
+		low    any
+		high   any
+	}{
+		{"boolean", types.T_bool.ToType(), []bool{false, true, false}, []bool{false}, []bool{true}},
+		{"integer", types.T_int64.ToType(), []int64{1, 2, 0}, []int64{1}, []int64{2}},
+		{"decimal", types.T_decimal64.ToType(), []types.Decimal64{1, 2, 0}, []types.Decimal64{1}, []types.Decimal64{2}},
+		{"text", types.T_varchar.ToType(), []string{"a", "b", ""}, []string{"a"}, []string{"b"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			values := NewFunctionTestInput(test.typ, test.values, []bool{false, false, true})
+			nullBound := NewFunctionTestConstInput(test.typ, test.low, []bool{true})
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{true, false, true}),
+				values, nullBound, NewFunctionTestConstInput(test.typ, test.low, nil),
+			)
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{false, true, true}),
+				values, NewFunctionTestConstInput(test.typ, test.high, nil), nullBound,
+			)
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{true, true, true}),
+				values, nullBound, nullBound,
+			)
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, nil),
+				NewFunctionTestInput(test.typ, test.low, nil),
+				NewFunctionTestConstInput(test.typ, test.high, nil),
+				NewFunctionTestInput(test.typ, test.low, []bool{true}),
+			)
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
+				NewFunctionTestInput(test.typ, test.low, nil),
+				NewFunctionTestConstInput(test.typ, test.low, nil),
+				NewFunctionTestInput(test.typ, test.low, []bool{true}),
+			)
+		})
+	}
+}
+
+func TestBetweenDatetimeTimestampNullBounds(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	zone := time.FixedZone("+01:00", 3600)
+	proc.GetSessionInfo().TimeZone = zone
+
+	input := func(oid types.T, hours []int, nulls []bool) FunctionTestInput {
+		values := make([]types.Datetime, len(hours))
+		for i, hour := range hours {
+			values[i] = types.DatetimeFromClock(2024, 1, 1, uint8(hour), 0, 0, 0)
+		}
+		if oid == types.T_datetime {
+			return NewFunctionTestInput(oid.ToType(), values, nulls)
+		}
+		timestamps := make([]types.Timestamp, len(values))
+		for i, value := range values {
+			timestamps[i] = value.ToTimestamp(zone)
+		}
+		return NewFunctionTestInput(oid.ToType(), timestamps, nulls)
+	}
+
+	dt, ts := types.T_datetime, types.T_timestamp
+	for _, oids := range [][3]types.T{{dt, dt, ts}, {dt, ts, dt}, {dt, ts, ts}, {ts, dt, dt}, {ts, dt, ts}, {ts, ts, dt}} {
+		t.Run(oids[0].String()+"/"+oids[1].String()+"/"+oids[2].String(), func(t *testing.T) {
+			checkFunction(t, proc, betweenImpl,
+				NewFunctionTestResult(types.T_bool.ToType(), false,
+					[]bool{false, false, false, false, false, false, true},
+					[]bool{false, false, true, true, true, true, false}),
+				input(oids[0], []int{12, 12, 12, 12, 12, 12, 12}, []bool{false, false, false, false, false, true, false}),
+				input(oids[1], []int{11, 13, 11, 11, 11, 13, 11}, []bool{true, false, true, false, true, false, false}),
+				input(oids[2], []int{11, 13, 13, 13, 13, 11, 13}, []bool{false, true, false, true, true, false, false}),
+			)
+		})
+	}
 }
 
 func TestOpBetweenFixedRowBounds(t *testing.T) {
@@ -275,18 +349,13 @@ func TestOpBetweenFixedRowBounds(t *testing.T) {
 	defer proc.Free()
 	int64Type := types.T_int64.ToType()
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(int64Type, []int64{1, 2, 3, 4}, nil),
-			NewFunctionTestInput(int64Type, []int64{1, 1, 4, 4}, []bool{false, false, true, false}),
-			NewFunctionTestInput(int64Type, []int64{1, 2, 5, 3}, nil),
-		},
+	checkFunction(t, proc, betweenImpl,
 		NewFunctionTestResult(types.T_bool.ToType(), false,
 			[]bool{true, true, false, false}, []bool{false, false, true, false}),
-		betweenImpl,
+		NewFunctionTestInput(int64Type, []int64{1, 2, 3, 4}, nil),
+		NewFunctionTestInput(int64Type, []int64{1, 1, 4, 4}, []bool{false, false, true, false}),
+		NewFunctionTestInput(int64Type, []int64{1, 2, 5, 3}, nil),
 	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestOpBetweenBytesRowBounds(t *testing.T) {
@@ -294,18 +363,12 @@ func TestOpBetweenBytesRowBounds(t *testing.T) {
 	defer proc.Free()
 	varcharType := types.T_varchar.ToType()
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(varcharType, []string{"b", "c", "d"}, nil),
-			NewFunctionTestInput(varcharType, []string{"a", "d", "c"}, nil),
-			NewFunctionTestInput(varcharType, []string{"b", "z", "e"}, []bool{false, false, true}),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{true, false, false}, []bool{false, false, true}),
-		betweenImpl,
+	checkFunction(t, proc, betweenImpl,
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, false, true}),
+		NewFunctionTestInput(varcharType, []string{"b", "c", "d"}, nil),
+		NewFunctionTestInput(varcharType, []string{"a", "d", "c"}, nil),
+		NewFunctionTestInput(varcharType, []string{"b", "z", "e"}, []bool{false, false, true}),
 	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
 }
 
 func TestInRangeBool(t *testing.T) {
@@ -326,36 +389,25 @@ func TestInRangeBool(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fn := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(boolType, []bool{true, false}, nil),
-					NewFunctionTestConstInput(boolType, []bool{false}, nil),
-					NewFunctionTestConstInput(boolType, []bool{true}, nil),
-					NewFunctionTestConstInput(uint8Type, []uint8{tc.flag}, nil),
-				},
+			checkFunction(t, proc, inRangeImpl,
 				NewFunctionTestResult(types.T_bool.ToType(), false, tc.want, nil),
-				inRangeImpl,
+				NewFunctionTestInput(boolType, []bool{true, false}, nil),
+				NewFunctionTestConstInput(boolType, []bool{false}, nil),
+				NewFunctionTestConstInput(boolType, []bool{true}, nil),
+				NewFunctionTestConstInput(uint8Type, []uint8{tc.flag}, nil),
 			)
-			ok, info := fn.RunAndFree()
-			require.True(t, ok, info)
 		})
 	}
 
 	// null bound produces all nulls
 	t.Run("null bound", func(t *testing.T) {
-		fn := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(boolType, []bool{true, false}, nil),
-				NewFunctionTestConstInput(boolType, []bool{false}, nil),
-				NewFunctionTestConstInput(boolType, []bool{true}, []bool{true}),
-				NewFunctionTestConstInput(uint8Type, []uint8{0}, nil),
-			},
-			NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false}, []bool{true, true}),
-			inRangeImpl,
+		checkFunction(t, proc, inRangeImpl,
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, []bool{true, true}),
+			NewFunctionTestInput(boolType, []bool{true, false}, nil),
+			NewFunctionTestConstInput(boolType, []bool{false}, nil),
+			NewFunctionTestConstInput(boolType, []bool{true}, []bool{true}),
+			NewFunctionTestConstInput(uint8Type, []uint8{0}, nil),
 		)
-		ok, info := fn.RunAndFree()
-		require.True(t, ok, info)
 	})
 }
 
@@ -364,17 +416,11 @@ func TestInRangeFixedNullBound(t *testing.T) {
 	int64Type := types.T_int64.ToType()
 	uint8Type := types.T_uint8.ToType()
 
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(int64Type, []int64{1, 2, 3}, nil),
-			NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}),
-			NewFunctionTestConstInput(int64Type, []int64{5}, nil),
-			NewFunctionTestConstInput(uint8Type, []uint8{0}, nil),
-		},
-		NewFunctionTestResult(types.T_bool.ToType(), false,
-			[]bool{false, false, false}, []bool{true, true, true}),
-		inRangeImpl,
+	checkFunction(t, proc, inRangeImpl,
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, false}, []bool{true, true, true}),
+		NewFunctionTestInput(int64Type, []int64{1, 2, 3}, nil),
+		NewFunctionTestConstInput(int64Type, []int64{0}, []bool{true}),
+		NewFunctionTestConstInput(int64Type, []int64{5}, nil),
+		NewFunctionTestConstInput(uint8Type, []uint8{0}, nil),
 	)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
 }

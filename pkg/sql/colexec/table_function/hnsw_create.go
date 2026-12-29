@@ -234,13 +234,11 @@ func (u *hnswCreateState) start(tf *TableFunction, proc *process.Process, nthRow
 		}
 	}
 
-	if len(u.param.M) > 0 {
-		val, err := strconv.Atoi(u.param.M)
-		if err != nil {
-			return err
-		}
-		u.idxcfg.Usearch.Connectivity = uint(val)
+	connectivity, err := hnswrt.ParseConnectivity(u.param.M)
+	if err != nil {
+		return err
 	}
+	u.idxcfg.Usearch.Connectivity = connectivity
 
 	metrictype, ok := metric.OpTypeToUsearchMetric[u.param.OpType]
 	if !ok {
@@ -387,6 +385,14 @@ func (u *hnswCreateState) addAll(proc *process.Process) (err error) {
 }
 
 func (u *hnswCreateState) addResult(res executor.Result) error {
+	// A random sample can miss every storable row. Train once on the first
+	// streamed result containing one, before adding it to any model.
+	if !u.bounds.Set && hnsw.NeedsQuantizeBounds(u.idxcfg.Usearch.Quantization) {
+		u.bounds = hnsw.QuantizeBoundsFromBatches(res.Batches, 1, int(u.tblcfg.KeyPartWidth))
+		if u.bounds.Set {
+			u.build.SetQuantizeBounds(u.bounds)
+		}
+	}
 	for _, bat := range res.Batches {
 		if bat == nil || len(bat.Vecs) < 2 {
 			continue

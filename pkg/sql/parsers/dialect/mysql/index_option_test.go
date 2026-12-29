@@ -40,12 +40,10 @@ func TestIndexOptionOpTypeRoundTrip(t *testing.T) {
 				nil, {tree.WithQuoteString(true)}, {tree.WithSingleQuoteString()},
 			} {
 				func() {
-					stmt, err := ParseOne(context.Background(), sql, 1)
-					require.NoError(t, err)
+					stmt := mustParseStatement(t, context.Background(), sql)
 					defer stmt.Free()
 					formatted := tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
-					reparsed, err := ParseOne(context.Background(), formatted, 1)
-					require.NoError(t, err, formatted)
+					reparsed := mustParseStatement(t, context.Background(), formatted)
 					defer reparsed.Free()
 					require.Equal(t, formatted, tree.StringWithOpts(reparsed, dialect.MYSQL, opts...))
 					if first, ok := stmt.(*tree.CreateIndex); ok {

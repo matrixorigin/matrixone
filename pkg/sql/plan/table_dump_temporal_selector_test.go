@@ -37,7 +37,7 @@ func TestTableDumpPriorTemporalSelector(t *testing.T) {
   t timestamp DEFAULT CURRENT_TIMESTAMP(),
   PRIMARY KEY (id)
 ) COLLATE=utf8mb4_general_ci`
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	compiler := newTestCompiler(t, false)
 	target := tableDumpDDLCreate(t, compiler, ddl)
 	data, err := base64.StdEncoding.DecodeString(tableDumpTemporalSelectorWire)
 	require.NoError(t, err)
@@ -58,8 +58,7 @@ func TestTableDumpPriorTemporalSelector(t *testing.T) {
 	require.False(t, hasLegacyTemporalSelectorIntegerArm(target.Cols[3].GeneratedCol.Expr))
 	require.True(t, hasLegacyTemporalSelectorIntegerArm(restored.Cols[3].GeneratedCol.Expr))
 	require.False(t, hasLegacyTemporalSelectorIntegerArm(restored.Cols[4].GeneratedCol.Expr))
-	_, err = AnalyzeTableDumpBindings(compiler, target, restored)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, target, restored)
 	require.True(t, proto.Equal(original, restored), "verification must preserve the archived tree")
 
 	forged := proto.Clone(restored).(*planpb.TableDef)

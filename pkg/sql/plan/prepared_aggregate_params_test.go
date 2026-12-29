@@ -24,17 +24,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
 func buildPreparedAggregatePlan(t *testing.T, sql string) *planpb.Prepare {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicPlan, err := runOneStmt(mock, t, fmt.Sprintf("prepare stmt1 from '%s'", sql))
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicPlan := mustPlan(t, mock, fmt.Sprintf("prepare stmt1 from '%s'", sql))
 	prepare := logicPlan.GetDcl().GetPrepare()
 	require.NotNil(t, prepare)
 	require.NotNil(t, prepare.GetPlan().GetQuery())
@@ -86,7 +83,7 @@ func TestPreparedPercentileParameters(t *testing.T) {
 		"select percentile_disc(0.5) within group (order by n_name) from nation")
 	require.False(t, PreparedPlanHasPercentileParams(literal.Plan))
 
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+	_, err := runOneStmt(newTestOptimizer(t), t,
 		"select percentile_disc(n_regionkey) within group (order by n_name) from nation")
 	require.ErrorContains(t, err, "non-null constant or parameter")
 }
@@ -108,10 +105,7 @@ func TestPreparedPercentileParameterExpressions(t *testing.T) {
 }
 
 func TestPreparedPercentilePreservesSupportedDecimalConfigType(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
+	for _, tc := range []namedSQL{
 		{
 			name: NameApproxPercentile,
 			sql:  "select approx_percentile(n_nationkey, cast(? as decimal(19,18))) from nation",
@@ -169,7 +163,7 @@ func TestPreparedPercentileParameterExpressionsRejectRowDependentOrArbitraryFunc
 		"prepare stmt_string_cast from 'select percentile_cont(cast(? as char) / 100.0) within group (order by n_nationkey) from nation'",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			_, err := runOneStmt(newTestOptimizer(t), t, sql)
 			require.ErrorContains(t, err, "non-null constant or parameter")
 		})
 	}
@@ -359,64 +353,37 @@ func TestPreparedAggregateParametersAreDiscoveredAndExecutable(t *testing.T) {
 }
 
 func TestPreparedNumericAggregateParameters(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{name: "direct sum", sql: "select sum(?) from nation"},
-		{name: "direct avg", sql: "select avg(?) from nation"},
-		{name: "window sum", sql: "select sum(?) over () from nation"},
-		{name: "window avg", sql: "select avg(?) over () from nation"},
-		{name: "derived parameter", sql: "select sum(n) from (select ? as n) d"},
-		{name: "nonrecursive cte parameter", sql: "with c(n) as (select ?) select avg(n) from c"},
-		{
-			name: "recursive cte sum",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(n) from r",
-		},
-		{
-			name: "recursive cte avg",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select avg(n) from r",
-		},
-		{
-			name: "recursive cte window",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(n) over () from r",
-		},
-		{
-			name: "recursive cte aggregate in window order",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(1) over (order by sum(n)) from r",
-		},
-		{
-			name: "recursive cte aggregate in window partition",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select avg(1) over (partition by sum(n)) from r",
-		},
-		{
-			name: "recursive cte having",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select count(*) from r having sum(n) > 0",
-		},
-		{
-			name: "recursive cte order by",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select count(*) from r order by sum(n)",
-		},
-		{
-			name: "recursive cte joined source",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n) from r cross join nation",
-		},
-		{
-			name: "recursive cte comma joined source",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n) from r, nation",
-		},
-		{
-			name: "recursive cte nested derived source",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(d.n) from (select n from r) d",
-		},
-		{
-			name: "recursive cte compatible consumer targets",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n), sum(r.n + cast(1 as signed)) from r",
-		},
-		{
-			name: "recursive cte compatible targets across aliases",
-			sql:  "with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(a.n), sum(b.n + cast(1 as signed)) from r a cross join r b",
-		},
+	tests := []namedSQL{
+		{"direct sum", "select sum(?) from nation"},
+		{"direct avg", "select avg(?) from nation"},
+		{"window sum", "select sum(?) over () from nation"},
+		{"window avg", "select avg(?) over () from nation"},
+		{"derived parameter", "select sum(n) from (select ? as n) d"},
+		{"nonrecursive cte parameter", "with c(n) as (select ?) select avg(n) from c"},
+		{"recursive cte sum",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(n) from r"},
+		{"recursive cte avg",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select avg(n) from r"},
+		{"recursive cte window",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(n) over () from r"},
+		{"recursive cte aggregate in window order",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(1) over (order by sum(n)) from r"},
+		{"recursive cte aggregate in window partition",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select avg(1) over (partition by sum(n)) from r"},
+		{"recursive cte having",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select count(*) from r having sum(n) > 0"},
+		{"recursive cte order by",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select count(*) from r order by sum(n)"},
+		{"recursive cte joined source",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n) from r cross join nation"},
+		{"recursive cte comma joined source",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n) from r, nation"},
+		{"recursive cte nested derived source",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(d.n) from (select n from r) d"},
+		{"recursive cte compatible consumer targets",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(r.n), sum(r.n + cast(1 as signed)) from r"},
+		{"recursive cte compatible targets across aliases",
+			"with recursive r(n) as (select ? union all select n + 1 from r where n < 2) select sum(a.n), sum(b.n + cast(1 as signed)) from r a cross join r b"},
 	}
 
 	for _, test := range tests {
@@ -770,9 +737,7 @@ func TestPreparedBitwiseAggregateProjectionRefreshPreservesPrivateCast(t *testin
 }
 
 func TestPreparedRuntimeSpecializationCoversBinaryStringSemantics(t *testing.T) {
-	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
-		"prepare binary_domains from 'select charset(left(?, 1)), char_length(?), ord(?)'")
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare binary_domains from 'select charset(left(?, 1)), char_length(?), ord(?)'")
 	preparedPlan := prepared.GetDcl().GetPrepare().Plan
 
 	binaryParam := ParamValue{
@@ -879,10 +844,9 @@ func TestPreparedNtileParameter(t *testing.T) {
 	template := prepare.Plan.String()
 	for _, source := range []types.T{types.T_text, types.T_varchar} {
 		t.Run("runtime_source/"+source.String(), func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			t.Cleanup(stmt.Free)
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			proc := mock.ctxt.GetProcess()
 			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
@@ -926,7 +890,9 @@ func TestPreparedLagLeadOffsetParameter(t *testing.T) {
 			))
 			require.Equal(t, []int32{int32(types.T_any)}, prepare.ParamTypes)
 			require.Equal(t, []int32{0}, preparedParamPositions(prepare))
-			require.Equal(t, []int32{0}, PreparedLagLeadParamPositions(prepare.Plan))
+			positions, hasNthVariable := PreparedWindowOffsets(prepare.Plan)
+			require.Equal(t, []int32{0}, positions)
+			require.False(t, hasNthVariable)
 
 			originalTypes := preparedEffectiveParamTypes(t, prepare)
 			require.Equal(t, int32(types.T_int64), originalTypes[0].Id)
@@ -970,7 +936,7 @@ func TestNtileRequiresIntegerArgument(t *testing.T) {
 		"select ntile(cast(? as char)) over (order by n_nationkey) from nation",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			_, err := runOneStmt(mock, t, fmt.Sprintf("prepare stmt1 from '%s'", sql))
 			require.ErrorContains(t, err, "invalid argument function ntile")
 		})
@@ -1143,14 +1109,14 @@ func TestPreparedQuantileExactWeightedParameters(t *testing.T) {
 	})
 
 	t.Run("the level argument must be configuration", func(t *testing.T) {
-		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		_, err := runOneStmt(newTestOptimizer(t), t,
 			"select quantileExactWeighted(n_nationkey, n_regionkey, n_regionkey) from nation")
 		require.ErrorContains(t, err,
 			"level argument of quantileexactweighted must be a non-null constant or parameter")
 	})
 
 	t.Run("three arguments are required", func(t *testing.T) {
-		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		_, err := runOneStmt(newTestOptimizer(t), t,
 			"select quantileExactWeighted(n_nationkey, n_regionkey) from nation")
 		require.ErrorContains(t, err,
 			"quantileexactweighted requires a value, a weight, and a level argument")

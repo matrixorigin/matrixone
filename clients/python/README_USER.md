@@ -298,6 +298,17 @@ with client.analytics.query('SELECT * FROM features WHERE id > %s', (10,),
   loss fails. Nested lists/structs/maps, duration inputs and untyped all-NULL
   columns require a different mapping and are rejected. String columns use `TEXT`,
   avoiding charset-dependent VARCHAR length ceilings.
+- When you supply an upload schema, the SDK checks conversions in batches
+  before creating or appending to the table. A failed conversion leaves the
+  destination untouched. A supplied Arrow reader must already match the schema.
+- Use a consistent temporal type in each pandas column. Mixing dates and
+  timestamps can discard the time of day. The SDK rejects lossy inference
+  and timestamps with sub-microsecond precision on upload.
+- Queries and uploads check the actual values for exact numeric conversion.
+  For example, `DECIMAL(8,2)` accepts the integer `999999` and rejects
+  `1000000`. Decimal or text `0.125` fits a float exactly. Decimal or text
+  `0.1` raises `ValueError`. To allow rounding, convert explicitly before
+  uploading or cast in SQL before fetching.
 - Results use a PyMySQL **unbuffered cursor**, converted into Arrow batches.
   This is not Arrow Flight or zero-copy result transport. SQL protocol metadata
   preserves empty/all-NULL result types; supply `schema=pa.schema(...)` for an
@@ -307,6 +318,15 @@ with client.analytics.query('SELECT * FROM features WHERE id > %s', (10,),
   usual batch memory size. Close streams before exiting a file relation.
   Checked result casts reject fractional-to-integer conversion, inexact float
   narrowing, sub-unit timestamp loss and timestamp-to-date information loss.
+  For SQL `DECIMAL`, omit `schema` to keep exact decimal values. A failed
+  conversion stops the stream before the affected batch is returned.
+  SQL `TIME` values are rescaled from microseconds. Integers supplied for
+  clock fields count ticks in the requested unit. Clock values must fit
+  within one day and `date64` values must represent whole days.
+  Dictionary and extension fields use the same checks as plain values.
+  Each batch preserves the requested encoding and field metadata. Choose a
+  dictionary index wide enough for the distinct values in one batch. For
+  example, `int8` holds 128 distinct non-null values.
 - Queries enable strict SQL mode and use UTC for protocol timestamps. Normal
   stream exhaustion restores both session settings and returns the connection;
   early close or conversion failure discards it instead of draining unread rows.

@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -54,8 +53,7 @@ func TestMissingColumnWithStaleAliasUsesBadFieldError(t *testing.T) {
 }
 
 func TestSerialExtractBinaryAssignment(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select serial_extract(serial(x'4142'),0 as binary(255))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "select serial_extract(serial(x'4142'),0 as binary(255))")
 	defer stmt.Free()
 	ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 	require.True(t, valuesExprIsFuncCall(ast))
@@ -72,8 +70,7 @@ func TestSerialExtractBinaryAssignment(t *testing.T) {
 	require.Same(t, bound, assigned.GetF().Args[0])
 	proc := testutil.NewProcess(t)
 	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return "STRICT_TRANS_TABLES", nil })
-	exec, err := colexec.NewExpressionExecutor(proc, assigned)
-	require.NoError(t, err)
+	exec := mustNewExecutor(t, proc, assigned)
 	t.Cleanup(func() { exec.Free() })
 	value, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 	require.NoError(t, err)
@@ -98,8 +95,7 @@ func TestStoredProcedureVariablesUseDeclaredDecimalType(t *testing.T) {
 	ctx = context.WithValue(ctx, defines.VarScopeTypeKey{}, &typeScopes)
 	ctx = context.WithValue(ctx, defines.InSp{}, true)
 
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select v1 > p1", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx, "select v1 > p1")
 	defer stmt.Free()
 
 	comparison := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
@@ -133,8 +129,7 @@ func TestStoredProcedureVariableQualification(t *testing.T) {
 	bindCtx.bindingByCol["x"] = table
 	bindCtx.bindingByTable["t"] = table
 
-	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select x, t.x, db.t.x from t", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, ctx, "select x, t.x, db.t.x from t")
 	defer stmt.Free()
 	for i, item := range stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs {
 		qualified, err := bindCtx.qualifyColumnNames(item.Expr, NoAlias)
@@ -199,7 +194,7 @@ func TestIgnoreSpaceGenericFunctionsDoNotUseBuiltins(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+			_, err = BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 			if test.wantErr {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), "function '")
@@ -219,8 +214,7 @@ func TestBindFuncExprImplByPlanExpr_PowAlias(t *testing.T) {
 	t.Run("pow with two int args", func(t *testing.T) {
 		x := makeInt64ConstPlanExpr(2)
 		y := makeInt64ConstPlanExpr(10)
-		result, err := BindFuncExprImplByPlanExpr(ctx, "pow", []*plan.Expr{x, y})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "pow", []*plan.Expr{x, y})
 		require.NotNil(t, result)
 
 		f := result.GetF()
@@ -233,8 +227,7 @@ func TestBindFuncExprImplByPlanExpr_PowAlias(t *testing.T) {
 	t.Run("power with two int args", func(t *testing.T) {
 		x := makeInt64ConstPlanExpr(3)
 		y := makeInt64ConstPlanExpr(4)
-		result, err := BindFuncExprImplByPlanExpr(ctx, "power", []*plan.Expr{x, y})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "power", []*plan.Expr{x, y})
 		require.NotNil(t, result)
 
 		f := result.GetF()
@@ -247,19 +240,17 @@ func TestBindFuncExprImplByPlanExpr_PowAlias(t *testing.T) {
 func TestBindFuncExprImplByPlanExpr_OctKeepsNumericConsumersNumeric(t *testing.T) {
 	ctx := context.Background()
 	makeOct := func(value int64) *plan.Expr {
-		oct, err := BindFuncExprImplByPlanExpr(ctx, "oct", []*plan.Expr{
+		oct := mustBindFunction(t, ctx, "oct", []*plan.Expr{
 			makePlan2Int64ConstExprWithType(value),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_varchar), oct.Typ.Id)
 		return oct
 	}
 
-	result, err := BindFuncExprImplByPlanExpr(ctx, "+", []*plan.Expr{
+	result := mustBindFunction(t, ctx, "+", []*plan.Expr{
 		makeOct(8),
 		makeOct(1),
 	})
-	require.NoError(t, err)
 	require.Equal(t, "+", result.GetF().GetFunc().GetObjName())
 	require.Equal(t, int32(types.T_float64), result.Typ.Id)
 	for _, arg := range result.GetF().Args {
@@ -267,11 +258,10 @@ func TestBindFuncExprImplByPlanExpr_OctKeepsNumericConsumersNumeric(t *testing.T
 		require.Equal(t, int32(types.T_float64), arg.Typ.Id)
 	}
 
-	ordinaryText, err := BindFuncExprImplByPlanExpr(ctx, "+", []*plan.Expr{
+	ordinaryText := mustBindFunction(t, ctx, "+", []*plan.Expr{
 		makePlan2StringConstExprWithType("1"),
 		makePlan2StringConstExprWithType("2"),
 	})
-	require.NoError(t, err)
 	require.Equal(t, "concat", ordinaryText.GetF().GetFunc().GetObjName())
 }
 
@@ -293,8 +283,7 @@ func TestOctExactDecimal(t *testing.T) {
 		{"cast('0.9' as decimal(18,1))", "0"},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select oct("+tc.input+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx, "select oct("+tc.input+")")
 			defer stmt.Free()
 			ast := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			bound, err := NewDefaultBinder(ctx, nil, nil, plan.Type{}, nil).BindExpr(ast, 0, false)
@@ -315,8 +304,7 @@ func TestOctDecimalColumnBinding(t *testing.T) {
 				Typ:  plan.Type{Id: int32(oid), Scale: 1, NotNullable: notNullable},
 				Expr: &plan.Expr_Col{Col: &plan.ColRef{}},
 			}
-			bound, err := BindFuncExprImplByPlanExpr(context.Background(), "oct", []*plan.Expr{input})
-			require.NoError(t, err)
+			bound := mustBindFunction(t, context.Background(), "oct", []*plan.Expr{input})
 			cast := bound.GetF().Args[0]
 			require.Equal(t, int32(types.T_varchar), cast.Typ.Id)
 			require.GreaterOrEqual(t, cast.Typ.Width, int32(78))
@@ -398,6 +386,57 @@ func TestValidateNthValueArgsAllowsParamWithoutProcess(t *testing.T) {
 	require.NoError(t, validateNthValueArgs(context.Background(), nil, args))
 	require.Equal(t, int32(types.T_text), args[1].Typ.Id)
 	require.Equal(t, int32(1), args[1].GetP().Pos)
+}
+
+func TestValidateNthValueArgsAllowsUserVariableWithoutProcess(t *testing.T) {
+	variable := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_int64)},
+		Expr: &plan.Expr_V{V: &plan.VarRef{Name: "n"}},
+	}
+	args := []*plan.Expr{makePlan2Int64ConstExprWithType(1), variable}
+
+	require.NoError(t, validateNthValueArgs(context.Background(), nil, args))
+	require.Same(t, variable, args[1])
+}
+
+func TestNthValueOffsetUsesCurrentUserVariableType(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		variable string
+		current  types.T
+	}{
+		{name: "integer prepare text execute", variable: "int_var", current: types.T_text},
+		{name: "text prepare integer execute", variable: "str_var", current: types.T_int64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			optimizer := newTestOptimizer(t)
+			sql := "select ?,n_nationkey,nth_value(n_nationkey,@" + tc.variable + ") over " +
+				"(order by n_nationkey rows between unbounded preceding and unbounded following) from nation"
+			seed := mustPlan(t, optimizer, "prepare seed from '"+sql+"'")
+			prepared := seed.GetDcl().GetPrepare().GetPlan()
+			require.NotNil(t, prepared)
+
+			optimizer.ctxt.ResolveVariableTypeFunc = func(name string, _, _ bool) (Type, error) {
+				if strings.EqualFold(name, tc.variable) {
+					return makeSimplePlan2Type(tc.current), nil
+				}
+				return Type{}, nil
+			}
+			optimizer.CurrentContext().SetContext(
+				WithPreparedUserVariableBindings(context.Background(), prepared))
+			stmt := mustParseStmt(t, optimizer.CurrentContext().GetContext(), sql)
+			defer stmt.Free()
+			bound, err := BuildPreparedExecutionPlan(optimizer.CurrentContext(), stmt,
+				[]PreparedSourceBinding{{Position: 0, Type: types.T_int64.ToType()}},
+				[]any{&ParamValue{Value: int64(7), IsBinaryProtocol: true}})
+			require.NoError(t, err)
+			require.True(t, bound.ValueDependent)
+			spec := firstWindowSpec(t, bound.Plan)
+			offset := spec.WindowFunc.GetF().Args[1]
+			require.NotNil(t, offset.GetV())
+			require.Equal(t, int32(tc.current), offset.Typ.Id)
+		})
+	}
 }
 
 func TestBindSQLUDFUsesStoredParserMode(t *testing.T) {
@@ -521,13 +560,8 @@ func (c *sqlUdfMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) (*fu
 }
 
 func TestSQLUDFRetainsNestedZeroScalarRewriteSources(t *testing.T) {
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select f_discard((select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n union all select 1))", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+	built := mustPlanWithContext(t, context.Background(), ctx, "select f_discard((select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n union all select 1))")
 	retained := make(map[string]bool)
 	for _, node := range built.GetQuery().Nodes {
 		if IsValidationPrivilegeCarrier(node) && node.ObjRef != nil {
@@ -538,10 +572,8 @@ func TestSQLUDFRetainsNestedZeroScalarRewriteSources(t *testing.T) {
 }
 
 func TestSQLIdentityUDFKeepsNestedZeroScalarSources(t *testing.T) {
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select f_identity((select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1))", 1)
-	require.NoError(t, err)
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+	stmt := mustParseStmt(t, context.Background(), "select f_identity((select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1))")
 	defer stmt.Free()
 	query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 	require.NoError(t, err)
@@ -571,13 +603,8 @@ func TestSQLIdentityUDFKeepsNestedZeroScalarSources(t *testing.T) {
 }
 
 func TestBuiltinRetainsNestedZeroScalarRewriteSources(t *testing.T) {
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select null + (select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1)", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+	built := mustPlanWithContext(t, context.Background(), ctx, "select null + (select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1)")
 	retained := make(map[string]bool)
 	for _, node := range built.GetQuery().Nodes {
 		if IsValidationPrivilegeCarrier(node) && node.ObjRef != nil {
@@ -601,9 +628,8 @@ func TestBuiltinFoldedZeroScalarRetainsSources(t *testing.T) {
 		{"folded argument to UDF", "select f_identity(null + (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0)) from nation n", []string{"region"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
 			query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
@@ -625,10 +651,8 @@ func TestBuiltinFoldedZeroScalarRetainsSources(t *testing.T) {
 }
 
 func TestSQLUDFDiscardsFoldedWrapperAndRetainsSources(t *testing.T) {
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select f_discard(null + (select null + (select c.c_custkey from region r where r.r_regionkey > c.c_custkey limit 0) from customer c limit 1))", 1)
-	require.NoError(t, err)
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+	stmt := mustParseStmt(t, context.Background(), "select f_discard(null + (select null + (select c.c_custkey from region r where r.r_regionkey > c.c_custkey limit 0) from customer c limit 1))")
 	defer stmt.Free()
 	query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 	require.NoError(t, err)
@@ -668,13 +692,12 @@ func TestZeroScalarSavedResultAuthorization(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, folded := range []bool{false, true} {
-				ctx := &zeroScalarSavedResultContext{NewMockCompilerContext(true, newPlanTestProcess(t))}
+				ctx := &zeroScalarSavedResultContext{newTestCompiler(t, true)}
 				wrapper := fmt.Sprintf("(select (select q.%s from region r where r.r_regionkey > q.%s limit 0) from %s q limit 1)", tc.column, tc.column, tc.source)
 				if folded {
 					wrapper = "null + " + wrapper
 				}
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+wrapper, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), "select "+wrapper)
 				query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 				stmt.Free()
 				if folded {
@@ -689,7 +712,7 @@ func TestZeroScalarSavedResultAuthorization(t *testing.T) {
 				}))
 				require.True(t, found, "live source must reach frontend authorization")
 			}
-			ctx := &zeroScalarSavedResultContext{NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &zeroScalarSavedResultContext{newTestCompiler(t, true)}
 			windowSQL := fmt.Sprintf("select n.n_nationkey from nation n window w as (order by (select null + (select q.%s from region r where r.r_regionkey > q.%s limit 0) from %s q limit 1))", tc.column, tc.column, tc.source)
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, windowSQL, 1)
 			require.NoError(t, err)
@@ -697,10 +720,9 @@ func TestZeroScalarSavedResultAuthorization(t *testing.T) {
 			stmt.Free()
 			require.ErrorContains(t, err, "special source in correlated scalar LIMIT 0 wrapper")
 
-			ctx = &zeroScalarSavedResultContext{NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx = &zeroScalarSavedResultContext{newTestCompiler(t, true)}
 			windowSQL = fmt.Sprintf("select n.n_nationkey from nation n window w as (order by null + (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0), (select q.%s from %s q limit 1))", tc.column, tc.source)
-			stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL, windowSQL, 1)
-			require.NoError(t, err)
+			stmt = mustParseStmt(t, t.Context(), windowSQL)
 			_, err = BuildPlan(ctx, stmt, false, nil)
 			stmt.Free()
 			require.ErrorContains(t, err, "special source in correlated scalar LIMIT 0 wrapper")
@@ -709,15 +731,14 @@ func TestZeroScalarSavedResultAuthorization(t *testing.T) {
 }
 
 func TestZeroScalarControlAuthorization(t *testing.T) {
-	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	ctx := newTestCompiler(t, true)
 	for _, expr := range []string{
 		"(select mo_ctl('cn', 'GetProtocolVersion', '') limit 0)",
 		"exists(select mo_ctl('cn', 'GetProtocolVersion', '') limit 0)",
 		"(select mo_ctl('cn', 'GetProtocolVersion', '') from nation n where (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) is null limit 0)",
 	} {
 		t.Run(expr, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select "+expr, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "select "+expr)
 			defer stmt.Free()
 			query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
@@ -736,16 +757,12 @@ func TestZeroScalarControlAuthorization(t *testing.T) {
 	stmt.Free()
 	require.ErrorContains(t, err, "special source in correlated scalar LIMIT 0 wrapper")
 
-	stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select null + (select mo_ctl('cn', 'GetProtocolVersion', '') from nation n where (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) is null limit 1) from nation", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, t.Context(), "select null + (select mo_ctl('cn', 'GetProtocolVersion', '') from nation n where (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) is null limit 1) from nation")
 	_, err = NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 	stmt.Free()
 	require.ErrorContains(t, err, "special source in correlated scalar LIMIT 0 wrapper")
 
-	stmt, err = parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"select (select null + mo_ctl('cn', 'GetProtocolVersion', '') from nation n where (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) is null limit 0)", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, t.Context(), "select (select null + mo_ctl('cn', 'GetProtocolVersion', '') from nation n where (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) is null limit 0)")
 	defer stmt.Free()
 	_, err = NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 	require.ErrorContains(t, err, "special source in correlated scalar LIMIT 0 wrapper")
@@ -773,10 +790,8 @@ func TestZeroScalarRetentionIgnoresLiteralSourceMetadata(t *testing.T) {
 }
 
 func TestSQLIdentityUDFKeepsZeroScalarDependentProgram(t *testing.T) {
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select f_identity((select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0)) from nation n", 1)
-	require.NoError(t, err)
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+	stmt := mustParseStmt(t, context.Background(), "select f_identity((select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0)) from nation n")
 	defer stmt.Free()
 
 	query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
@@ -831,7 +846,7 @@ func TestSQLUDFBindsPowerInDefinitionScope(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := &powerUdfCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, true),
 				bodies: map[string]function.Udf{
 					"old_scalar":       {Body: "power($1,0.5)", LegacyPower: true},
 					"old_query":        {Body: "select power($1,0.5)", LegacyPower: true},
@@ -847,11 +862,7 @@ func TestSQLUDFBindsPowerInDefinitionScope(t *testing.T) {
 			}
 			caller := function.WithPersistedPowerBinding(t.Context(), tc.callerLegacy)
 			ctx.SetContext(caller)
-			stmt, err := parsers.ParseOne(caller, dialect.MYSQL, "select "+tc.expression+" from nation", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, caller, ctx, "select "+tc.expression+" from nation")
 			seen := make(map[int32]struct{})
 			require.NoError(t, plan.VisitExpressionsInOwner(built.GetQuery(), func(expr *plan.Expr) error {
 				return plan.VisitExprTree(expr, func(e *plan.Expr) error {
@@ -888,7 +899,7 @@ func TestPreparedSQLUDFRetainsBoundPowerSemantics(t *testing.T) {
 		{"current wraps legacy", "current_outer(?)", true, []int32{1, 0}, true, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := newPlanTestProcess(t)
+			proc := testutil.NewPlanProcess(t)
 			compiler := &powerUdfCompilerContext{
 				MockCompilerContext: NewMockCompilerContext(false, proc),
 				bodies: map[string]function.Udf{
@@ -901,11 +912,7 @@ func TestPreparedSQLUDFRetainsBoundPowerSemantics(t *testing.T) {
 			// Prepared SET takes the parameter-fill path at execution even
 			// when a pure SELECT could use its cached compile or rebind its AST.
 			sql := "prepare p from 'set @answer = " + tc.call + "'"
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			prepared, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			prepared := mustPlanWithContext(t, t.Context(), compiler, sql)
 			preparePlan := prepared.GetDcl().GetPrepare().GetPlan()
 			original := preparePlan.GetDcl().GetSetVariables().Items[0].Value
 
@@ -941,8 +948,7 @@ func TestPreparedSQLUDFRetainsBoundPowerSemantics(t *testing.T) {
 					require.NoError(t, err)
 					bound := filled.GetDcl().GetSetVariables().Items[0].Value
 					checkPower(t, bound)
-					exec, err := colexec.NewExpressionExecutor(proc, bound)
-					require.NoError(t, err)
+					exec := mustNewExecutor(t, proc, bound)
 					defer exec.Free()
 					result, err := exec.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 					if !values.valid && tc.negativeError {
@@ -979,14 +985,12 @@ func TestSQLUDFBindsTableAndValuesQueryTerms(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := &powerUdfCompilerContext{
-				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				MockCompilerContext: newTestCompiler(t, false),
 				bodies: map[string]function.Udf{
 					"query_term": {Body: tc.body, SQLMode: &mode},
 				},
 			}
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-				"select query_term(cast(? as signed))", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "select query_term(cast(? as signed))")
 			defer stmt.Free()
 			built, err := BuildPlan(ctx, stmt, true, nil)
 			require.NoError(t, err)
@@ -1018,24 +1022,20 @@ func TestSQLUDFBindsTableAndValuesQueryTerms(t *testing.T) {
 
 func TestBindSQLUDFPerformIdentifiers(t *testing.T) {
 	ctx := &powerUdfCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, false),
 		bodies: map[string]function.Udf{
 			"bare_column":      {Body: "perform + $1"},
 			"qualified_column": {Body: "perform.perform + $1"},
 		},
 	}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `select bare_column(2), qualified_column(3)
-		from (select n_nationkey as perform from nation) as perform`, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, t.Context(), ctx, `select bare_column(2), qualified_column(3)
+		from (select n_nationkey as perform from nation) as perform`)
 	require.NotNil(t, built.GetQuery())
 }
 
 func TestSQLUDFReportsInvalidBody(t *testing.T) {
 	ctx := &powerUdfCompilerContext{
-		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
+		MockCompilerContext: newTestCompiler(t, true),
 		bodies: map[string]function.Udf{
 			"incomplete_query": {Body: "(select 1) union all"},
 		},
@@ -1061,9 +1061,8 @@ func TestBindSQLUDFTableReadCorrelatesColumnArgument(t *testing.T) {
 		}
 	}()
 
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-	built, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+	built := mustBuildPlan(t, ctx, stmts[0])
 
 	query := built.GetQuery()
 	require.NotNil(t, query)
@@ -1079,9 +1078,8 @@ func TestBindSQLUDFRetainsDiscardedSetOperationZeroLimitSource(t *testing.T) {
 			stmt.Free()
 		}
 	}()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-	built, err := BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+	built := mustBuildPlan(t, ctx, stmts[0])
 	retained := false
 	for _, node := range built.GetQuery().Nodes {
 		retained = retained || IsValidationPrivilegeCarrier(node) &&
@@ -1179,9 +1177,8 @@ func TestBindSQLUDFIdentityRetainsZeroLimitSource(t *testing.T) {
 			stmt.Free()
 		}
 	}()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-	_, err = BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+	mustBuildPlan(t, ctx, stmts[0])
 }
 
 func TestBindSQLUDFDirectIdentityRetainsZeroLimitSource(t *testing.T) {
@@ -1193,9 +1190,8 @@ func TestBindSQLUDFDirectIdentityRetainsZeroLimitSource(t *testing.T) {
 			stmt.Free()
 		}
 	}()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-	_, err = BuildPlan(ctx, stmts[0], false, nil)
-	require.NoError(t, err)
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+	mustBuildPlan(t, ctx, stmts[0])
 }
 
 func TestBindSQLUDFQueryBodyIdentityFailsClosedForZeroLimitSource(t *testing.T) {
@@ -1207,7 +1203,7 @@ func TestBindSQLUDFQueryBodyIdentityFailsClosedForZeroLimitSource(t *testing.T) 
 			stmt.Free()
 		}
 	}()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	_, err = BuildPlan(ctx, stmts[0], false, nil)
 	require.ErrorContains(t, err, "SQL UDF query body with a correlated scalar LIMIT 0 argument")
 }
@@ -1221,7 +1217,7 @@ func TestBindSQLUDFRepeatedArgumentFailsClosedForZeroLimitSource(t *testing.T) {
 			stmt.Free()
 		}
 	}()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	_, err = BuildPlan(ctx, stmts[0], false, nil)
 	require.ErrorContains(t, err, "SQL UDF with a repeated correlated scalar LIMIT 0 argument")
 }
@@ -1233,7 +1229,7 @@ func TestBindSQLUDFRepeatedUnrelatedArgument(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			_, err = NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 		})
@@ -1263,9 +1259,8 @@ func TestBindSQLUDFArgumentMarkersFollowLexerSemantics(t *testing.T) {
 				}
 			}()
 
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-			_, err = BuildPlan(ctx, stmts[0], false, nil)
-			require.NoError(t, err)
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+			mustBuildPlan(t, ctx, stmts[0])
 		})
 	}
 }
@@ -1433,9 +1428,7 @@ func TestReplaceSQLUdfArgMarkers(t *testing.T) {
 
 func TestCorrelateSQLUdfArgumentTraversesNestedExpressions(t *testing.T) {
 	column := func(relPos, colPos int32) *plan.Expr {
-		return &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: relPos, ColPos: colPos}},
-		}
+		return GetColExpr(plan.Type{}, relPos, colPos)
 	}
 
 	original := &plan.Expr{
@@ -1552,18 +1545,7 @@ func TestCombinePlanExprsBalancedHasLogarithmicDepth(t *testing.T) {
 
 	exprs := make([]*plan.Expr, leafCount)
 	for i := range exprs {
-		exprs[i] = &plan.Expr{
-			Typ: plan.Type{
-				Id:          int32(types.T_bool),
-				NotNullable: true,
-			},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{
-					RelPos: 0,
-					ColPos: int32(i),
-				},
-			},
-		}
+		exprs[i] = GetColExpr(plan.Type{Id: int32(types.T_bool), NotNullable: true}, 0, int32(i))
 	}
 
 	combined, err := combinePlanExprsBalanced(context.Background(), "or", exprs)
@@ -1608,18 +1590,7 @@ func TestHandleTupleInBuildsBalancedTree(t *testing.T) {
 }
 
 func makeTupleInTestColumn(colPos int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:          int32(types.T_int64),
-			NotNullable: true,
-		},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{
-				RelPos: 0,
-				ColPos: colPos,
-			},
-		},
-	}
+	return GetColExpr(plan.Type{Id: int32(types.T_int64), NotNullable: true}, 0, colPos)
 }
 
 func planExprDepthAndLeaves(expr *plan.Expr) (int, int) {
@@ -1655,8 +1626,7 @@ func TestBindSerialFunctionMapsExprListItems(t *testing.T) {
 				},
 			}
 
-			result, err := BindFuncExprImplByPlanExpr(ctx, name, []*plan.Expr{arg})
-			require.NoError(t, err)
+			result := mustBindFunction(t, ctx, name, []*plan.Expr{arg})
 			require.Same(t, arg, result)
 			require.Equal(t, int32(types.T_varchar), result.Typ.Id)
 
@@ -1715,8 +1685,7 @@ func TestBindScoreBinaryHexnumKeepsBinarySemanticsExceptNumericCast(t *testing.T
 			T: &plan.TargetType{},
 		},
 	}
-	explicitCast, err := BindFuncExprImplByPlanExpr(context.Background(), "cast", []*plan.Expr{rawExpr, target})
-	require.NoError(t, err)
+	explicitCast := mustBindFunction(t, context.Background(), "cast", []*plan.Expr{rawExpr, target})
 	explicitCastFunc := explicitCast.GetF()
 	require.NotNil(t, explicitCastFunc)
 	require.Equal(t, int32(types.T_varbinary), explicitCastFunc.Args[0].Typ.Id)
@@ -1734,12 +1703,10 @@ func TestBindScoreBinaryHexnumKeepsBinarySemanticsExceptNumericCast(t *testing.T
 	require.Equal(t, plan.StringLiteralForm_STRING_LITERAL_BIT,
 		bitExpr.GetLit().GetLiteralForm())
 
-	bitOrExpr, err := BindFuncExprImplByPlanExpr(context.Background(), "|", []*plan.Expr{rawExpr, plainHexExpr})
-	require.NoError(t, err)
+	bitOrExpr := mustBindFunction(t, context.Background(), "|", []*plan.Expr{rawExpr, plainHexExpr})
 	require.Equal(t, int32(types.T_varbinary), bitOrExpr.Typ.Id)
 
-	bitCountExpr, err := BindFuncExprImplByPlanExpr(context.Background(), "bit_count", []*plan.Expr{rawExpr})
-	require.NoError(t, err)
+	bitCountExpr := mustBindFunction(t, context.Background(), "bit_count", []*plan.Expr{rawExpr})
 	require.Equal(t, int32(types.T_uint64), bitCountExpr.Typ.Id)
 	require.Equal(t, int32(types.T_varbinary), bitCountExpr.GetF().Args[0].Typ.Id)
 }
@@ -1777,16 +1744,14 @@ func TestBinaryLiteralComparisonKeepsVarbinaryColumnUncast(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			mock := newTestOptimizer(t)
 			mock.ctxt.tables["bind_select"].Cols[0].Typ = plan.Type{
 				Id:      int32(types.T_varbinary),
 				Width:   8,
 				Charset: uint32(types.CharsetBinary),
 			}
 
-			p, err := runOneStmt(mock, t,
-				"select a from select_test.bind_select where "+tc.filter)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, "select a from select_test.bind_select where "+tc.filter)
 
 			var filter *plan.Expr
 			for _, node := range p.GetQuery().Nodes {
@@ -1812,11 +1777,9 @@ func TestBinaryLiteralComparisonKeepsVarbinaryColumnUncast(t *testing.T) {
 }
 
 func TestMinMaxSerialExpressionsKeepBinaryCollation(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"select min(serial(a, b)), max(serial(a, b)), "+
-			"min(serial_full(a, b)), max(serial_full(a, b)) "+
-			"from select_test.bind_select")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "select min(serial(a, b)), max(serial(a, b)), "+
+		"min(serial_full(a, b)), max(serial_full(a, b)) "+
+		"from select_test.bind_select")
 
 	var aggregates []*plan.Expr
 	for _, node := range p.GetQuery().Nodes {
@@ -1837,17 +1800,15 @@ func TestMinMaxSerialExpressionsKeepBinaryCollation(t *testing.T) {
 }
 
 func TestMinMaxConcatExpressionsKeepBinaryCollation(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[2].Typ = plan.Type{
 		Id:      int32(types.T_varchar),
 		Width:   10,
 		Charset: uint32(types.CharsetUTF8MB4Bin),
 	}
 
-	p, err := runOneStmt(mock, t,
-		"select min(concat(c, c)), max(concat_ws('-', c, c)) "+
-			"from select_test.bind_select")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select min(concat(c, c)), max(concat_ws('-', c, c)) "+
+		"from select_test.bind_select")
 
 	var aggregates []*plan.Expr
 	for _, node := range p.GetQuery().Nodes {
@@ -1872,10 +1833,8 @@ func TestMinMaxConcatExpressionsKeepBinaryCollation(t *testing.T) {
 }
 
 func TestMinMaxCastTextUsesExplicitGeneralCICollation(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"select min(cast(c as char)), max(cast(c as varchar(20))), "+
-			"min(cast(c as text)) from select_test.bind_select")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "select min(cast(c as char)), max(cast(c as varchar(20))), "+
+		"min(cast(c as text)) from select_test.bind_select")
 
 	var aggregates []*plan.Expr
 	for _, node := range p.GetQuery().Nodes {
@@ -1897,19 +1856,17 @@ func TestMinMaxCastTextUsesExplicitGeneralCICollation(t *testing.T) {
 }
 
 func TestMinMaxDerivedStringExpressionsKeepCollation(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[2].Typ = plan.Type{
 		Id:      int32(types.T_varchar),
 		Width:   10,
 		Charset: uint32(types.CharsetUTF8MB4Bin),
 	}
 
-	p, err := runOneStmt(mock, t,
-		"select min(convert(c using binary)), max(convert(c using utf8mb4)), "+
-			"min(substring(c, 1)), max(left(c, 1)), min(right(c, 1)), "+
-			"max(replace(c, 'x', 'y')), min(trim(c)), max(ltrim(c)), min(rtrim(c)) "+
-			"from select_test.bind_select")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select min(convert(c using binary)), max(convert(c using utf8mb4)), "+
+		"min(substring(c, 1)), max(left(c, 1)), min(right(c, 1)), "+
+		"max(replace(c, 'x', 'y')), min(trim(c)), max(ltrim(c)), min(rtrim(c)) "+
+		"from select_test.bind_select")
 
 	var aggregates []*plan.Expr
 	for _, node := range p.GetQuery().Nodes {
@@ -1945,7 +1902,7 @@ func TestMinMaxDerivedStringExpressionsKeepCollation(t *testing.T) {
 }
 
 func TestMinMaxConditionalStringExpressionsKeepCollation(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[1].Typ = plan.Type{
 		Id:      int32(types.T_varchar),
 		Width:   80,
@@ -1957,11 +1914,9 @@ func TestMinMaxConditionalStringExpressionsKeepCollation(t *testing.T) {
 		Charset: uint32(types.CharsetUTF8MB4Bin),
 	}
 
-	p, err := runOneStmt(mock, t,
-		"select min(case when a > 0 then c else c end), min(coalesce(c, c)), min(if(a > 0, c, c)), "+
-			"max(case when a > 0 then c else b end), max(coalesce(c, b)), max(if(a > 0, c, b)) "+
-			"from select_test.bind_select")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select min(case when a > 0 then c else c end), min(coalesce(c, c)), min(if(a > 0, c, c)), "+
+		"max(case when a > 0 then c else b end), max(coalesce(c, b)), max(if(a > 0, c, b)) "+
+		"from select_test.bind_select")
 
 	var aggregates []*plan.Expr
 	for _, node := range p.GetQuery().Nodes {
@@ -1989,9 +1944,7 @@ func TestMinMaxConditionalStringExpressionsKeepCollation(t *testing.T) {
 }
 
 func TestMinMaxParseJSONLStringUsesExplicitGeneralCICollation(t *testing.T) {
-	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
-		"select min(col0), max(col0) from parse_jsonl_data($$[\"a\"]\n[\"B\"]$$, 's') t")
-	require.NoError(t, err)
+	p := mustPlanSQL(t, "select min(col0), max(col0) from parse_jsonl_data($$[\"a\"]\n[\"B\"]$$, 's') t")
 
 	var aggregates []*plan.Expr
 	for _, node := range p.GetQuery().Nodes {
@@ -2040,8 +1993,7 @@ func TestMinMaxGeneratedTableFunctionStringsUseExplicitGeneralCICollation(t *tes
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, test.query)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, test.query)
 
 			var aggregates []*plan.Expr
 			for _, node := range p.GetQuery().Nodes {
@@ -2063,7 +2015,7 @@ func TestMinMaxGeneratedTableFunctionStringsUseExplicitGeneralCICollation(t *tes
 }
 
 func TestMinOverUnionTreatsPureNullAsCollationNeutral(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[2].Typ = plan.Type{
 		Id:      int32(types.T_varchar),
 		Width:   1,
@@ -2099,8 +2051,7 @@ func TestMinOverUnionTreatsPureNullAsCollationNeutral(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, test.query)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, test.query)
 
 			var minExpr *plan.Expr
 			for _, node := range p.GetQuery().Nodes {
@@ -2118,9 +2069,7 @@ func TestMinOverUnionTreatsPureNullAsCollationNeutral(t *testing.T) {
 		})
 	}
 
-	p, err := runOneStmt(mock, t,
-		"select min(x) from (select null as x union all select null as x) s")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select min(x) from (select null as x union all select null as x) s")
 	for _, node := range p.GetQuery().Nodes {
 		for _, aggregate := range node.AggList {
 			if aggregate.GetF().GetFunc().GetObjName() == "min" {
@@ -2133,18 +2082,16 @@ func TestMinOverUnionTreatsPureNullAsCollationNeutral(t *testing.T) {
 }
 
 func TestMinOverGroupConcatPreservesTextShapedBinaryCollation(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	mock.ctxt.tables["bind_select"].Cols[2].Typ = plan.Type{
 		Id:      int32(types.T_varchar),
 		Width:   10,
 		Charset: uint32(types.CharsetUTF8MB4Bin),
 	}
 
-	p, err := runOneStmt(mock, t,
-		"select min(binary_gc), min(bin_gc) from ("+
-			"select group_concat(convert(c using binary)) as binary_gc, group_concat(c) as bin_gc "+
-			"from select_test.bind_select group by a) s")
-	require.NoError(t, err)
+	p := mustPlan(t, mock, "select min(binary_gc), min(bin_gc) from ("+
+		"select group_concat(convert(c using binary)) as binary_gc, group_concat(c) as bin_gc "+
+		"from select_test.bind_select group by a) s")
 
 	var groupConcatCharsets []uint32
 	var minCharsets []uint32
@@ -2173,10 +2120,9 @@ func TestConvertUsingCharsetAdmissionMatchesEvaluator(t *testing.T) {
 		for _, prefix := range []string{"", "create view select_test.c01_convert_view as "} {
 			sql := prefix + "select convert(c using " + charset + ") as c from select_test.bind_select"
 			t.Run(sql, func(t *testing.T) {
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), sql)
 				defer stmt.Free()
-				p, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
+				p, err := BuildPlan(newTestCompiler(t, true), stmt, false, nil)
 				require.ErrorContains(t, err, "for CONVERT USING")
 				if charset == "latin1" {
 					require.ErrorContains(t, err, "unsupported character set 'latin1' for CONVERT USING")
@@ -2191,21 +2137,16 @@ func TestConvertUsingCharsetAdmissionMatchesEvaluator(t *testing.T) {
 		for _, prefix := range []string{"", "create view select_test.c01_convert_view as "} {
 			sql := prefix + "select convert(c using " + charset + ") as c from select_test.bind_select"
 			t.Run(sql, func(t *testing.T) {
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), sql)
 				defer stmt.Free()
-				p, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
-				require.NoError(t, err)
+				p := mustBuildPlan(t, newTestCompiler(t, true), stmt)
 				require.NotNil(t, p)
 			})
 		}
 	}
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
-		"create table c01_utf32_ddl(c varchar(1)) default charset=utf32", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, t.Context(), "create table c01_utf32_ddl(c varchar(1)) default charset=utf32")
 	defer stmt.Free()
-	p, err := BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
-	require.NoError(t, err)
+	p := mustBuildPlan(t, newTestCompiler(t, false), stmt)
 	require.Equal(t, uint32(types.CharsetUTF8), p.GetDdl().GetCreateTable().GetTableDef().DefaultCharset)
 }
 
@@ -2221,8 +2162,7 @@ func TestBindSerialFunctionOverEmptyExprListDoesNotPanic(t *testing.T) {
 				},
 			}
 
-			result, err := BindFuncExprImplByPlanExpr(ctx, name, []*plan.Expr{arg})
-			require.NoError(t, err)
+			result := mustBindFunction(t, ctx, name, []*plan.Expr{arg})
 			require.Same(t, arg, result)
 			require.NotNil(t, result.GetList())
 			require.Empty(t, result.GetList().List)
@@ -2287,8 +2227,7 @@ func TestBindFuncExprImplByPlanExpr_JsonValid(t *testing.T) {
 
 	t.Run("json_valid with varchar literal", func(t *testing.T) {
 		arg := makePlan2StringConstExprWithType(`{"a":1}`)
-		result, err := BindFuncExprImplByPlanExpr(ctx, "json_valid", []*plan.Expr{arg})
-		require.NoError(t, err)
+		result := mustBindFunction(t, ctx, "json_valid", []*plan.Expr{arg})
 		require.NotNil(t, result)
 
 		f := result.GetF()
@@ -2299,17 +2238,8 @@ func TestBindFuncExprImplByPlanExpr_JsonValid(t *testing.T) {
 	})
 
 	t.Run("json_valid with json column ref", func(t *testing.T) {
-		arg := &plan.Expr{
-			Typ: plan.Type{
-				Id:          int32(types.T_json),
-				NotNullable: true,
-			},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{ColPos: 0, Name: "a"},
-			},
-		}
-		result, err := BindFuncExprImplByPlanExpr(ctx, "json_valid", []*plan.Expr{arg})
-		require.NoError(t, err)
+		arg := plan.NewColExpr(plan.Type{Id: int32(types.T_json), NotNullable: true}, 0, 0, "a")
+		result := mustBindFunction(t, ctx, "json_valid", []*plan.Expr{arg})
 		require.NotNil(t, result)
 
 		f := result.GetF()
@@ -2319,9 +2249,7 @@ func TestBindFuncExprImplByPlanExpr_JsonValid(t *testing.T) {
 }
 
 func TestBindMemberOfOperator(t *testing.T) {
-	stmt, err := parsers.ParseOne(
-		context.Background(), dialect.MYSQL, "select 1 member of ('[1]')", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "select 1 member of ('[1]')")
 	defer stmt.Free()
 
 	selectStmt := stmt.(*tree.Select)
@@ -2335,20 +2263,13 @@ func TestBindMemberOfOperator(t *testing.T) {
 }
 
 func TestBindFuncExprImplByPlanExpr_DatetimeTimestampComparisonRemainsCrossTyped(t *testing.T) {
-	datetimeColumn := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{ColPos: 0, Name: "request_at"},
-		},
-	}
-	timestampValue, err := BindFuncExprImplByPlanExpr(context.Background(), "now", nil)
-	require.NoError(t, err)
+	datetimeColumn := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "request_at")
+	timestampValue := mustBindFunction(t, context.Background(), "now", nil)
 
-	comparison, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*plan.Expr{
+	comparison := mustBindFunction(t, context.Background(), ">", []*plan.Expr{
 		datetimeColumn,
 		timestampValue,
 	})
-	require.NoError(t, err)
 	require.Equal(t, int32(types.T_bool), comparison.Typ.Id)
 	require.Len(t, comparison.GetF().Args, 2)
 	require.NotNil(t, comparison.GetF().Args[0].GetCol())
@@ -2357,36 +2278,29 @@ func TestBindFuncExprImplByPlanExpr_DatetimeTimestampComparisonRemainsCrossTyped
 }
 
 func TestBindFuncExprImplByPlanExpr_NonConstantTemporalComparisonUsesCommonKeyType(t *testing.T) {
-	datetimeColumn := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_datetime), Scale: 6},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "d"},
-		},
-	}
-	timestampColumn := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_timestamp), Scale: 3},
-		Expr: &plan.Expr_Col{
-			Col: &plan.ColRef{RelPos: 1, ColPos: 0, Name: "t"},
-		},
-	}
+	datetimeColumn := plan.NewColExpr(plan.Type{Id: int32(types.T_datetime), Scale: 6}, 0, 0, "d")
+	timestampColumn := plan.NewColExpr(plan.Type{Id: int32(types.T_timestamp), Scale: 3}, 1, 0, "t")
 
-	comparison, err := BindFuncExprImplByPlanExpr(context.Background(), "=", []*plan.Expr{
+	comparison := mustBindFunction(t, context.Background(), "=", []*plan.Expr{
 		datetimeColumn,
 		timestampColumn,
 	})
-	require.NoError(t, err)
 	require.Len(t, comparison.GetF().Args, 2)
 	cast := comparison.GetF().Args[0].GetF()
 	require.NotNil(t, cast)
 	require.Equal(t, "cast", cast.Func.ObjName)
 	require.Equal(t, int32(types.T_timestamp), comparison.GetF().Args[0].Typ.Id)
-	require.Equal(t, int32(3), comparison.GetF().Args[0].Typ.Scale)
-	require.NotNil(t, comparison.GetF().Args[1].GetCol())
-	require.Equal(t, int32(types.T_timestamp), comparison.GetF().Args[1].Typ.Id)
+	require.Equal(t, int32(6), comparison.GetF().Args[0].Typ.Scale)
+	require.Same(t, timestampColumn, comparison.GetF().Args[1])
+	require.Equal(t, int32(3), comparison.GetF().Args[1].Typ.Scale)
+
+	reverse := mustBindFunction(t, context.Background(), "=", []*plan.Expr{timestampColumn, datetimeColumn})
+	require.Same(t, timestampColumn, reverse.GetF().Args[0])
+	require.Equal(t, int32(6), reverse.GetF().Args[1].Typ.Scale)
 }
 
 func TestBuildPlan_DatetimeTimestampComparisonIsZonemappable(t *testing.T) {
-	compilerCtx := NewMockCompilerContext(true, newPlanTestProcess(t))
+	compilerCtx := newTestCompiler(t, true)
 	compilerCtx.dbs["system"] = true
 	compilerCtx.objects["statement_info"] = &plan.ObjectRef{
 		SchemaName: "system",
@@ -2400,12 +2314,7 @@ func TestBuildPlan_DatetimeTimestampComparisonIsZonemappable(t *testing.T) {
 		}},
 	}
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-		"select request_at from system.statement_info where request_at > date_sub(now(), interval 1 hour)", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	queryPlan, err := BuildPlan(compilerCtx, stmt, false, nil)
-	require.NoError(t, err)
+	queryPlan := mustPlanWithContext(t, context.Background(), compilerCtx, "select request_at from system.statement_info where request_at > date_sub(now(), interval 1 hour)")
 
 	var scan *plan.Node
 	for _, node := range queryPlan.GetQuery().GetNodes() {
@@ -2428,12 +2337,7 @@ func TestBindFuncExprImplByPlanExpr_JsonComparisonWithDynamicParam(t *testing.T)
 	ctx := context.Background()
 
 	makeJsonExpr := func() *plan.Expr {
-		return &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_json)},
-			Expr: &plan.Expr_Col{
-				Col: &plan.ColRef{ColPos: 0, Name: "j"},
-			},
-		}
+		return plan.NewColExpr(plan.Type{Id: int32(types.T_json)}, 0, 0, "j")
 	}
 	makeParamExpr := func(pos int32) *plan.Expr {
 		return &plan.Expr{
@@ -2450,10 +2354,9 @@ func TestBindFuncExprImplByPlanExpr_JsonComparisonWithDynamicParam(t *testing.T)
 	})
 
 	t.Run("member of preserves the direct prepared parameter type", func(t *testing.T) {
-		result, err := BindFuncExprImplByPlanExpr(ctx, "member of", []*plan.Expr{
+		result := mustBindFunction(t, ctx, "member of", []*plan.Expr{
 			makeParamExpr(0), makePlan2StringConstExprWithType("[1]"),
 		})
-		require.NoError(t, err)
 		require.Equal(t, int32(types.T_int64), result.Typ.Id)
 		require.Len(t, result.GetF().Args, 2)
 		// MEMBER OF owns its scalar conversion. A generic JSON adapter here
@@ -2479,58 +2382,20 @@ func TestBindFuncExprImplByPlanExpr_JsonComparisonWithDynamicParam(t *testing.T)
 }
 
 func TestBindNameConstConstArgs(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "collated string literal",
-			sql:  "select name_const('myname', _utf8mb4'Á' collate utf8mb4_unicode_ci)",
-		},
-		{
-			name: "collated numeric literal",
-			sql:  "select name_const('myname', 1 collate utf8mb4_unicode_ci)",
-		},
-		{
-			name: "derived collated literal",
-			sql:  "select sub.myname from (select name_const('myname', ('Á') collate utf8mb4_unicode_ci)) sub",
-		},
-		{
-			name: "string name and int value",
-			sql:  "select name_const('myname', 14)",
-		},
-		{
-			name: "numeric name and negative value",
-			sql:  "select name_const(123, -456)",
-		},
-		{
-			name: "parenthesized literals",
-			sql:  "select name_const(('myname'), (14))",
-		},
-		{
-			name: "null value",
-			sql:  "select name_const('myname', null)",
-		},
-		{
-			name: "decimal value",
-			sql:  "select name_const('myname', 12.34)",
-		},
-		{
-			name: "negative decimal value",
-			sql:  "select name_const('myname', -12.34)",
-		},
-		{
-			name: "positive signed integer value",
-			sql:  "select name_const('myname', +1)",
-		},
-		{
-			name: "positive signed decimal value",
-			sql:  "select name_const('myname', +12.34)",
-		},
-		{
-			name: "string value with backslash",
-			sql:  `select name_const('myname', 'a\\b')`,
-		},
+	for _, tc := range []namedSQL{
+		{"collated string literal", "select name_const('myname', _utf8mb4'Á' collate utf8mb4_unicode_ci)"},
+		{"collated numeric literal", "select name_const('myname', 1 collate utf8mb4_unicode_ci)"},
+		{"derived collated literal",
+			"select sub.myname from (select name_const('myname', ('Á') collate utf8mb4_unicode_ci)) sub"},
+		{"string name and int value", "select name_const('myname', 14)"},
+		{"numeric name and negative value", "select name_const(123, -456)"},
+		{"parenthesized literals", "select name_const(('myname'), (14))"},
+		{"null value", "select name_const('myname', null)"},
+		{"decimal value", "select name_const('myname', 12.34)"},
+		{"negative decimal value", "select name_const('myname', -12.34)"},
+		{"positive signed integer value", "select name_const('myname', +1)"},
+		{"positive signed decimal value", "select name_const('myname', +12.34)"},
+		{"string value with backslash", `select name_const('myname', 'a\\b')`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, bindNameConstSelect(t, tc.sql))
@@ -2539,70 +2404,22 @@ func TestBindNameConstConstArgs(t *testing.T) {
 }
 
 func TestBindNameConstInvalidArgs(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "collated name",
-			sql:  "select name_const('myname' collate utf8mb4_unicode_ci, 'a')",
-		},
-		{
-			name: "collated function value",
-			sql:  "select name_const('myname', lower('A') collate utf8mb4_unicode_ci)",
-		},
-		{
-			name: "collated explicit cast value",
-			sql:  "select name_const('myname', cast('a' as char) collate utf8mb4_unicode_ci)",
-		},
-		{
-			name: "collated column value",
-			sql:  "select name_const('myname', a collate utf8mb4_unicode_ci) from t",
-		},
-		{
-			name: "wrong arg count",
-			sql:  "select name_const('myname')",
-		},
-		{
-			name: "null name",
-			sql:  "select name_const(null, 1)",
-		},
-		{
-			name: "unary minus name",
-			sql:  "select name_const(-123, -456)",
-		},
-		{
-			name: "column name",
-			sql:  "select name_const(a, 1) from t",
-		},
-		{
-			name: "column value",
-			sql:  "select name_const('myname', a) from t",
-		},
-		{
-			name: "cast function value",
-			sql:  "select name_const('myname', cast(14 as signed))",
-		},
-		{
-			name: "decimal cast function value",
-			sql:  "select name_const('myname', cast('12.34' as decimal(10,2)))",
-		},
-		{
-			name: "cast hex name",
-			sql:  "select name_const(cast(0x61 as varchar), 1)",
-		},
-		{
-			name: "cast hex value",
-			sql:  "select name_const('x', cast(0x31 as varchar))",
-		},
-		{
-			name: "foldable function value",
-			sql:  "select name_const('myname', abs(-1))",
-		},
-		{
-			name: "non-foldable function value",
-			sql:  "select name_const('myname', now())",
-		},
+	for _, tc := range []namedSQL{
+		{"collated name", "select name_const('myname' collate utf8mb4_unicode_ci, 'a')"},
+		{"collated function value", "select name_const('myname', lower('A') collate utf8mb4_unicode_ci)"},
+		{"collated explicit cast value", "select name_const('myname', cast('a' as char) collate utf8mb4_unicode_ci)"},
+		{"collated column value", "select name_const('myname', a collate utf8mb4_unicode_ci) from t"},
+		{"wrong arg count", "select name_const('myname')"},
+		{"null name", "select name_const(null, 1)"},
+		{"unary minus name", "select name_const(-123, -456)"},
+		{"column name", "select name_const(a, 1) from t"},
+		{"column value", "select name_const('myname', a) from t"},
+		{"cast function value", "select name_const('myname', cast(14 as signed))"},
+		{"decimal cast function value", "select name_const('myname', cast('12.34' as decimal(10,2)))"},
+		{"cast hex name", "select name_const(cast(0x61 as varchar), 1)"},
+		{"cast hex value", "select name_const('x', cast(0x31 as varchar))"},
+		{"foldable function value", "select name_const('myname', abs(-1))"},
+		{"non-foldable function value", "select name_const('myname', now())"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Error(t, bindNameConstSelect(t, tc.sql))
@@ -2657,7 +2474,7 @@ func bindNameConstSelect(t testing.TB, sql string) error {
 	if err != nil {
 		return err
 	}
-	_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmts[0], false, nil)
+	_, err = BuildPlan(newTestCompiler(t, true), stmts[0], false, nil)
 	return err
 }
 
@@ -2721,7 +2538,7 @@ func TestSQLUDFDiscardedPredicateOnlyCorrelatedArgument(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select "+name+"("+args+") from nation n", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			_, err = NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 		})
@@ -2733,7 +2550,7 @@ func TestSQLUDFForwardedRepeatedZeroScalarArgument(t *testing.T) {
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+	ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 	_, err = NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 	require.ErrorContains(t, err, "SQL UDF with a repeated correlated scalar LIMIT 0 argument")
 }
@@ -2741,11 +2558,9 @@ func TestSQLUDFForwardedRepeatedZeroScalarArgument(t *testing.T) {
 func TestSQLUDFDiscardedZeroScalarKeepsTableDependency(t *testing.T) {
 	for _, call := range []string{"f_discard(%s)", "f_constant_query(%s)", "f_keep_second(%s, 1)"} {
 		t.Run(call, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
-				"select "+strings.Replace(call, "%s", "(select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0)", 1)+" from nation n", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "select "+strings.Replace(call, "%s", "(select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0)", 1)+" from nation n")
 			defer stmt.Free()
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			found := false
@@ -2764,12 +2579,10 @@ func TestSQLUDFFoldedZeroScalarRetainsValidationSources(t *testing.T) {
 	const wrapped = "f_identity(null + (select (select c.c_custkey from region r where r.r_regionkey > c.c_custkey limit 0) from customer c limit 1))"
 	build := func(t *testing.T, sql string) *plan.Plan {
 		t.Helper()
-		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
+		stmt := mustParseStmt(t, context.Background(), sql)
 		defer stmt.Free()
-		ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-		built, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
+		built := mustBuildPlan(t, ctx, stmt)
 		return built
 	}
 
@@ -2831,10 +2644,9 @@ func TestSQLUDFArgumentDemand(t *testing.T) {
 		{"exists predicate", "select exists(select 1 from nation where f_discard(" + arg + ") = 1)", "direct"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tc.sql)
 			defer stmt.Free()
-			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: newTestCompiler(t, true)}
 			q, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			require.True(t, hasExistsPrivilegeCarrier(q, "region"))
@@ -2852,7 +2664,7 @@ func TestSQLUDFArgumentDemand(t *testing.T) {
 }
 
 func TestSQLUDFGuardedLiteralPreparation(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	for _, version := range []int64{defines.MORPCVersion134, defines.MORPCVersion135} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			databaseDefaultsProtocol(t, version)
@@ -2865,8 +2677,7 @@ func TestSQLUDFGuardedLiteralPreparation(t *testing.T) {
 				{"select cast(f_keep_second(4, ?) as double)", false},
 				{"select cast(f_keep_second((select r_regionkey from region), ?) as double)", true},
 			} {
-				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), tc.sql)
 				ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, proc)}
 				q, err := NewBaseOptimizer(ctx).Optimize(stmt, true, nil)
 				stmt.Free()
@@ -2884,15 +2695,14 @@ func TestSQLUDFGuardedLiteralPreparation(t *testing.T) {
 }
 
 func TestSQLUDFGuardedMakeTimePrecision(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	databaseDefaultsProtocol(t, defines.MORPCVersion135)
 	for _, sql := range []string{
 		"select maketime(1, 1, f_hex(4))",
 		"select maketime(1, 1, f_hex((select r_regionkey from region)))",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), sql)
 			defer stmt.Free()
 			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, proc)}
 			q, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)

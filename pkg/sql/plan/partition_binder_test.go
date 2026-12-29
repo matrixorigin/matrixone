@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,7 +41,7 @@ func TestBuildPartitionDefs(t *testing.T) {
 }
 
 func TestPartitionJSONBoundsUseRequestContext(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	previous, cancelPrevious := context.WithCancel(t.Context())
 	cancelPrevious()
 	proc.Ctx = previous
@@ -61,8 +62,7 @@ func TestPartitionJSONBoundsUseRequestContext(t *testing.T) {
 				sql := "create table t (a int) partition by " + tc.method + " (a) (partition p0 " +
 					tc.clause + " (1), partition p1 " + tc.clause +
 					" (json_length(json_extract('" + document + "', '$.n'))))"
-				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-				require.NoError(t, err)
+				stmt := mustParseStmt(t, t.Context(), sql)
 				defer stmt.Free()
 				return BuildPlan(compiler, stmt, false, nil)
 			}
@@ -166,8 +166,7 @@ func TestConstructRangeExpression(t *testing.T) {
 func TestConstructRangeExpressionWithMaxValue(t *testing.T) {
 	ctx := context.Background()
 	sql := "create table t3 ( a int NOT NULL AUTO_INCREMENT, key_num int NOT NULL DEFAULT '0', hiredate date NOT NULL, PRIMARY KEY (a), KEY key_num (key_num) ) PARTITION BY RANGE COLUMNS(a) ( PARTITION p0 VALUES LESS THAN(10), PARTITION p1 VALUES LESS THAN(20), PARTITION p2 VALUES LESS THAN(30), PARTITION p3 VALUES LESS THAN(MAXVALUE) );"
-	ast, err := mysql.ParseOne(ctx, sql, 1)
-	require.NoError(t, err)
+	ast := mustParseStmt(t, ctx, sql)
 
 	option := ast.(*tree.CreateTable).PartitionOption
 	method := option.PartBy.PType.(*tree.RangeType)
@@ -202,8 +201,7 @@ func TestConstructRangeExpressionWithMaxValue(t *testing.T) {
 func TestConstructRangeExpressionWithMaxValueFirstPartition(t *testing.T) {
 	ctx := context.Background()
 	sql := "create table t4 ( a int NOT NULL ) PARTITION BY RANGE COLUMNS(a) ( PARTITION p0 VALUES LESS THAN(MAXVALUE) );"
-	ast, err := mysql.ParseOne(ctx, sql, 1)
-	require.NoError(t, err)
+	ast := mustParseStmt(t, ctx, sql)
 
 	option := ast.(*tree.CreateTable).PartitionOption
 	method := option.PartBy.PType.(*tree.RangeType)
@@ -288,7 +286,7 @@ func TestConstructHashExpression(t *testing.T) {
 }
 
 func newTestPartitionBinder(t testing.TB) *PartitionBinder {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	builder := NewQueryBuilder(plan.Query_SELECT, mock.CurrentContext(), false, false)
 	bindContext := NewBindContext(builder, nil)
 
@@ -376,4 +374,39 @@ func TestDecodePartitionExpressionErrors(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, plain)
 	require.Nil(t, shifted)
+}
+
+func TestJSONSearchRejectedInPartitionDefinition(t *testing.T) {
+	ctx := newTestCompiler(t, false)
+	build := func(partition string) (*Plan, error) {
+		t.Helper()
+		sql := "CREATE TABLE j(id INT, doc VARCHAR(32), search_mode VARCHAR(8), term VARCHAR(32)) " + partition
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		return BuildPlan(ctx, stmt, false, nil)
+	}
+
+	const ordinary = "PARTITION BY HASH(id) PARTITIONS 2 SUBPARTITION BY HASH(LENGTH(doc)) SUBPARTITIONS 2"
+	planned, err := build(ordinary)
+	require.NoError(t, err)
+	require.Len(t, planned.GetDdl().GetCreateTable().GetTableDef().GetPartition().GetPartitionDefs(), 2)
+
+	const key = "JSON_LENGTH(JSON_SEARCH(doc, search_mode, term))"
+	const bound = `JSON_LENGTH(JSON_SEARCH('["x"]','one','x'))`
+	for _, partition := range []string{
+		"PARTITION BY HASH(" + key + ")",
+		"PARTITION BY HASH(" + key + ") PARTITIONS 2",
+		"PARTITION BY HASH(id) PARTITIONS 2 SUBPARTITION BY HASH(" + key + ") SUBPARTITIONS 2",
+		"PARTITION BY RANGE(id) SUBPARTITION BY HASH(" + key + ") SUBPARTITIONS 2 (PARTITION p0 VALUES LESS THAN (MAXVALUE))",
+		"PARTITION BY RANGE(" + key + ") (PARTITION p0 VALUES LESS THAN (2))",
+		"PARTITION BY LIST(" + key + ") (PARTITION p0 VALUES IN (2))",
+		"PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (" + bound + "))",
+		"PARTITION BY LIST(id) (PARTITION p0 VALUES IN (0), PARTITION p1 VALUES IN (2, " + bound + "))",
+		"PARTITION BY RANGE COLUMNS(id, doc) (PARTITION p0 VALUES LESS THAN (1, " + bound + "))",
+		"PARTITION BY LIST COLUMNS(id, doc) (PARTITION p0 VALUES IN ((1, 'a'), (2, " + bound + ")))",
+	} {
+		_, err = build(partition)
+		require.ErrorContains(t, err, "JSON_SEARCH is not supported in non-view persisted expressions", partition)
+	}
 }

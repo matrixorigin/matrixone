@@ -21,8 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/gogo/protobuf/proto"
@@ -30,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -81,8 +78,7 @@ func TestLegacyFloatStringFoldedDefaults(t *testing.T) {
 			expr, err := getDefaultExprForAssignment(compiler.GetContext(), execution.Cols[1], execution.DbName, compiler.GetProcess(), false)
 			require.NoError(t, err)
 			proc := compiler.GetProcess()
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			t.Cleanup(exec.Free)
 			bat := batch.NewWithSize(1)
 			t.Cleanup(func() { bat.Clean(proc.Mp()) })
@@ -226,11 +222,7 @@ func TestLegacyFloatDefaultSessionWitnesses(t *testing.T) {
 			if tc.explicit {
 				value = "cast(a as char(32))"
 			}
-			stmt, err := parsers.ParseOne(creation, dialect.MYSQL, "create table t(a double, g varchar(100) default (concat("+value+","+tc.suffix+")))", 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(compiler, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, creation, compiler, "create table t(a double, g varchar(100) default (concat("+value+","+tc.suffix+")))")
 			source := built.GetDdl().GetCreateTable().TableDef
 			require.Equal(t, !tc.explicit, hasLegacyFloatStringCast(source.Cols[1].Default.Expr))
 			snapshot := proto.Clone(source)
@@ -252,8 +244,7 @@ func TestLegacyFloatDefaultSessionWitnesses(t *testing.T) {
 			require.NoError(t, MigrateLegacyFloatStringTableDef(compiler, execution))
 			expr, err := getDefaultExprForAssignment(reading, execution.Cols[1], execution.DbName, proc, false)
 			require.NoError(t, err)
-			exec, err := colexec.NewExpressionExecutor(proc, expr)
-			require.NoError(t, err)
+			exec := mustNewExecutor(t, proc, expr)
 			defer exec.Free()
 			bat := batch.NewWithSize(1)
 			defer bat.Clean(proc.Mp())
@@ -277,8 +268,7 @@ func TestLegacyFloatDefaultSessionWitnesses(t *testing.T) {
 			require.Equal(t, "ja_JP", proc.GetSessionInfo().LCTimeNames)
 			require.Equal(t, reading, proc.Ctx)
 			require.False(t, warnings.Warned())
-			_, err = AnalyzeTableDumpBindings(compiler, source, execution)
-			require.NoError(t, err)
+			mustAnalyzeDumpBindings(t, compiler, source, execution)
 			if tc.name == "timezone" {
 				col := source.Cols[1]
 				item := tableDumpExpression{kind: "default", name: col.Name, col: col, expr: col.Default.Expr, origin: col.Default.OriginString}
@@ -305,12 +295,7 @@ func TestLegacyFloatDefaultSessionWitnesses(t *testing.T) {
 
 func TestHistoricalFloatJSONFoldingAdmission(t *testing.T) {
 	compiler := floatCatalogCompiler(t)
-	stmt, err := parsers.ParseOne(compiler.GetContext(), dialect.MYSQL,
-		"create table t(g varchar(100) default(json_unquote(json_array(cast('1e20' as double)))))", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	built, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+	built := mustPlanWithContext(t, compiler.GetContext(), compiler, "create table t(g varchar(100) default(json_unquote(json_array(cast('1e20' as double)))))")
 	def := built.GetDdl().GetCreateTable().TableDef
 	expr := def.Cols[0].Default.Expr
 	require.NotNil(t, expr.GetF(), "ordinary binding preserves JSON admission identity")
@@ -435,11 +420,10 @@ func TestLegacyFloatStringProofBindGuards(t *testing.T) {
 // is the dtype/varchar_ddl_width.sql and sysview DEFAULT_ENCRYPTION
 // regression shape.
 func TestExplicitCastValidLiteralNullability75(t *testing.T) {
-	opt := NewMockOptimizer(false, newPlanTestProcess(t))
+	opt := newTestOptimizer(t)
 
 	// Schema consumer (CTAS): the literal cast column must be authored NOT NULL.
-	ctasPlan, err := runOneStmt(opt, t, "create table explicit_cast_literal_ctas75 as select cast('old' as varchar(65535)) as v")
-	require.NoError(t, err)
+	ctasPlan := mustPlan(t, opt, "create table explicit_cast_literal_ctas75 as select cast('old' as varchar(65535)) as v")
 	ddl := ctasPlan.GetDdl()
 	require.NotNil(t, ddl)
 	ct := ddl.GetCreateTable()
@@ -466,8 +450,7 @@ func TestExplicitCastValidLiteralNullability75(t *testing.T) {
 		// base_binder.binaryLiteralUnderExplicitTextCast): NOT NULL.
 		"select cast(x'6F6C64' as char)",
 	} {
-		p, err := runOneStmt(opt, t, sql)
-		require.NoError(t, err)
+		p := mustPlan(t, opt, sql)
 		q := p.GetQuery()
 		require.NotNil(t, q)
 		root := q.Nodes[q.Steps[0]]
@@ -494,8 +477,7 @@ func TestExplicitCastValidLiteralNullability75(t *testing.T) {
 		"select cast(null as varchar(64))",
 		"select cast(x'FF' as char)",
 	} {
-		p, err := runOneStmt(opt, t, sql)
-		require.NoError(t, err)
+		p := mustPlan(t, opt, sql)
 		q := p.GetQuery()
 		require.NotNil(t, q)
 		root := q.Nodes[q.Steps[0]]
@@ -521,14 +503,10 @@ func TestCreateViewCastLiteralNullability87(t *testing.T) {
 	buildView := func(t *testing.T, sql string) *planpb.TableDef {
 		t.Helper()
 		ctx := &rootSQLCompilerContext{
-			MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+			MockCompilerContext: newTestCompiler(t, false),
 			rootSQL:             sql,
 		}
-		stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
-		require.NoError(t, err)
-		defer stmt.Free()
-		p, err := BuildPlan(ctx, stmt, false, nil)
-		require.NoError(t, err)
+		p := mustPlanWithContext(t, context.Background(), ctx, sql)
 		cv := p.GetDdl().GetCreateView()
 		require.NotNil(t, cv, sql)
 		return cv.GetTableDef()

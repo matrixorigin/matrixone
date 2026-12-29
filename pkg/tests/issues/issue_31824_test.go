@@ -33,19 +33,16 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
-		db, err := sql.Open("mysql", fmt.Sprintf(
+		db := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-		require.NoError(t, err)
 		defer db.Close()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 
 		dbName := testutils.GetDatabaseName(t)
-		mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cleanupCancel()
@@ -53,7 +50,7 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 				t.Errorf("drop test database %s: %v", dbName, err)
 			}
 		}()
-		mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+		testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
 
 		originalRows := []string{"1,1,10,100", "2,1,20,200"}
 		conflictTests := []struct {
@@ -149,7 +146,7 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 						tt.indexName, tt.indexPredicate)))
 
 				// A rejected statement must leave the connection usable for a retry.
-				mustExec(t, ctx, conn, "update t set v=v+10 where id=2")
+				testutils.RequireExec(t, ctx, conn, "update t set v=v+10 where id=2")
 				require.Equal(t, []string{"1,1,10,100", "2,1,20,210"},
 					queryIssue31824Rows(t, ctx, conn, "select id,g,k,v from t order by id"))
 			})
@@ -193,7 +190,7 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 		for _, tt := range successTests {
 			t.Run(tt.name, func(t *testing.T) {
 				createIssue31824Table(t, ctx, conn, tt.uniqueDef)
-				mustExec(t, ctx, conn, tt.update)
+				testutils.RequireExec(t, ctx, conn, tt.update)
 				require.Equal(t, tt.want,
 					queryIssue31824Rows(t, ctx, conn, "select id,g,k,v from t order by id"))
 			})
@@ -201,7 +198,7 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 
 		t.Run("one target matches multiple rows", func(t *testing.T) {
 			createIssue31824Table(t, ctx, conn, "unique key uk_k(k)")
-			mustExec(t, ctx, conn, "insert into t values (3,1,30,300)")
+			testutils.RequireExec(t, ctx, conn, "insert into t values (3,1,30,300)")
 			_, err := conn.ExecContext(ctx, `update t as x join t as y on x.id=1 and y.id in (2,3)
 				set x.v=x.v+1, y.k=40`)
 			requireIssue31824Duplicate(t, err)
@@ -210,7 +207,7 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 			require.Empty(t, queryIssue31824Rows(t, ctx, conn,
 				"select id,g,k,v from t force index(uk_k) where k=40 order by id"))
 
-			mustExec(t, ctx, conn, `update t as x join t as y on x.id=1 and y.id in (2,3)
+			testutils.RequireExec(t, ctx, conn, `update t as x join t as y on x.id=1 and y.id in (2,3)
 				set x.v=x.v+1, y.k=y.k+100`)
 			require.Equal(t, []string{"1,1,10,101", "2,1,120,200", "3,1,130,300"},
 				queryIssue31824Rows(t, ctx, conn, "select id,g,k,v from t order by id"))
@@ -218,8 +215,8 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 
 		t.Run("conflict rolls back another physical target", func(t *testing.T) {
 			createIssue31824Table(t, ctx, conn, "unique key uk_k(k)")
-			mustExec(t, ctx, conn, "create table aux (id int primary key, v int not null)")
-			mustExec(t, ctx, conn, "insert into aux values (1,500)")
+			testutils.RequireExec(t, ctx, conn, "create table aux (id int primary key, v int not null)")
+			testutils.RequireExec(t, ctx, conn, "insert into aux values (1,500)")
 			_, err := conn.ExecContext(ctx, `update t as x join t as y on x.id=1 and y.id=2
 				join aux as z on z.id=x.id set x.v=x.v+1, y.k=10, z.v=z.v+1`)
 			requireIssue31824Duplicate(t, err)
@@ -232,15 +229,15 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 
 		t.Run("same physical row self exemption", func(t *testing.T) {
 			createIssue31824Table(t, ctx, conn, "unique key uk_k(k)")
-			mustExec(t, ctx, conn, `update t as x join t as y on x.id=y.id and x.id=1
+			testutils.RequireExec(t, ctx, conn, `update t as x join t as y on x.id=y.id and x.id=1
 				set x.k=30, y.v=201`)
 			require.Equal(t, []string{"1,1,30,201", "2,1,20,200"},
 				queryIssue31824Rows(t, ctx, conn, "select id,g,k,v from t order by id"))
-			mustExec(t, ctx, conn, `update t as x join t as y on x.id=y.id and x.id=1
+			testutils.RequireExec(t, ctx, conn, `update t as x join t as y on x.id=y.id and x.id=1
 				set x.k=x.k, y.v=202`)
 			require.Equal(t, []string{"1,1,30,202", "2,1,20,200"},
 				queryIssue31824Rows(t, ctx, conn, "select id,g,k,v from t order by id"))
-			mustExec(t, ctx, conn, `update t as x join t as y on x.id=y.id and x.id=1
+			testutils.RequireExec(t, ctx, conn, `update t as x join t as y on x.id=y.id and x.id=1
 				set x.k=40, y.k=40`)
 			require.Equal(t, []string{"1,1,40,202", "2,1,20,200"},
 				queryIssue31824Rows(t, ctx, conn, "select id,g,k,v from t order by id"))
@@ -248,7 +245,7 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 
 		t.Run("key swap preserves uniqueness", func(t *testing.T) {
 			createIssue31824Table(t, ctx, conn, "unique key uk_k(k)")
-			mustExec(t, ctx, conn, `update t as x join t as y on x.id=1 and y.id=2
+			testutils.RequireExec(t, ctx, conn, `update t as x join t as y on x.id=1 and y.id=2
 				set x.k=20, y.k=10`)
 			require.Equal(t, []string{"1,1,20,100", "2,1,10,200"},
 				queryIssue31824Rows(t, ctx, conn, "select id,g,k,v from t order by id"))
@@ -257,14 +254,14 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 
 		t.Run("three aliases non conflicting and conflicting", func(t *testing.T) {
 			createIssue31824Table(t, ctx, conn, "unique key uk_k(k)")
-			mustExec(t, ctx, conn, "insert into t values (3,1,30,300)")
-			mustExec(t, ctx, conn, `update t as x join t as y on x.id=1 and y.id=2
+			testutils.RequireExec(t, ctx, conn, "insert into t values (3,1,30,300)")
+			testutils.RequireExec(t, ctx, conn, `update t as x join t as y on x.id=1 and y.id=2
 				join t as z on z.id=3 set x.k=40, y.k=50, z.k=60`)
 			require.Equal(t, []string{"1,1,40,100", "2,1,50,200", "3,1,60,300"},
 				queryIssue31824Rows(t, ctx, conn, "select id,g,k,v from t order by id"))
 
 			createIssue31824Table(t, ctx, conn, "unique key uk_k(k)")
-			mustExec(t, ctx, conn, "insert into t values (3,1,30,300)")
+			testutils.RequireExec(t, ctx, conn, "insert into t values (3,1,30,300)")
 			_, err := conn.ExecContext(ctx, `update t as x join t as y on x.id=1 and y.id=2
 				join t as z on z.id=3 set x.k=40, y.k=40, z.v=301`)
 			requireIssue31824Duplicate(t, err)
@@ -297,7 +294,7 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 			t.Run(tt.name, func(t *testing.T) {
 				createIssue31824Table(t, ctx, conn, "unique key uk_k(k), unique key uk_v(v)")
 				if tt.want != nil {
-					mustExec(t, ctx, conn, tt.update)
+					testutils.RequireExec(t, ctx, conn, tt.update)
 					require.Equal(t, tt.want,
 						queryIssue31824Rows(t, ctx, conn, "select id,g,k,v from t order by id"))
 					return
@@ -310,7 +307,7 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 		}
 		t.Run("two unique indexes non conflicting", func(t *testing.T) {
 			createIssue31824Table(t, ctx, conn, "unique key uk_k(k), unique key uk_v(v)")
-			mustExec(t, ctx, conn, `update t as x join t as y on x.id=1 and y.id=2
+			testutils.RequireExec(t, ctx, conn, `update t as x join t as y on x.id=1 and y.id=2
 				set x.k=30, y.k=40, x.v=300, y.v=400`)
 			require.Equal(t, []string{"1,1,30,300", "2,1,40,400"},
 				queryIssue31824Rows(t, ctx, conn, "select id,g,k,v from t order by id"))
@@ -327,7 +324,7 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 
 		t.Run("prefix unique allows different prefixes", func(t *testing.T) {
 			createIssue31824VarcharTable(t, ctx, conn, "", "unique key uk_k(k(2))")
-			mustExec(t, ctx, conn, `update t as x join t as y on x.id=1 and y.id=2
+			testutils.RequireExec(t, ctx, conn, `update t as x join t as y on x.id=1 and y.id=2
 				set x.k='cc1', y.k='dd1'`)
 			require.Equal(t, []string{"1,1,cc1,100", "2,1,dd1,200"},
 				queryIssue31824VarcharRows(t, ctx, conn, "select id,g,k,v from t order by id"))
@@ -335,7 +332,7 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 
 		t.Run("update ignore existing conflict preserves uniqueness", func(t *testing.T) {
 			createIssue31824Table(t, ctx, conn, "unique key uk_k(k)")
-			mustExec(t, ctx, conn, `update ignore t as x join t as y on x.id=1 and y.id=2
+			testutils.RequireExec(t, ctx, conn, `update ignore t as x join t as y on x.id=1 and y.id=2
 				set x.v=x.v+1, y.k=10`)
 			requireIssue31824UniqueRowCount(t, ctx, conn, 2)
 		})
@@ -344,21 +341,21 @@ func TestIssue31824SelfJoinMultiTargetUpdateUnique(t *testing.T) {
 
 func createIssue31824Table(t *testing.T, ctx context.Context, conn *sql.Conn, uniqueDef string) {
 	t.Helper()
-	mustExec(t, ctx, conn, "drop table if exists t")
-	mustExec(t, ctx, conn, fmt.Sprintf(`create table t (
+	testutils.RequireExec(t, ctx, conn, "drop table if exists t")
+	testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`create table t (
 		id int primary key, g int not null, k int, v int not null, %s)`, uniqueDef))
-	mustExec(t, ctx, conn, "insert into t values (1,1,10,100),(2,1,20,200)")
+	testutils.RequireExec(t, ctx, conn, "insert into t values (1,1,10,100),(2,1,20,200)")
 }
 
 func createIssue31824VarcharTable(
 	t *testing.T, ctx context.Context, conn *sql.Conn, collation, uniqueDef string,
 ) {
 	t.Helper()
-	mustExec(t, ctx, conn, "drop table if exists t")
-	mustExec(t, ctx, conn, fmt.Sprintf(`create table t (
+	testutils.RequireExec(t, ctx, conn, "drop table if exists t")
+	testutils.RequireExec(t, ctx, conn, fmt.Sprintf(`create table t (
 		id int primary key, g int not null, k varchar(20) %s, v int not null, %s)`,
 		collation, uniqueDef))
-	mustExec(t, ctx, conn, "insert into t values (1,1,'aa1',100),(2,1,'bb1',200)")
+	testutils.RequireExec(t, ctx, conn, "insert into t values (1,1,'aa1',100),(2,1,'bb1',200)")
 }
 
 func queryIssue31824VarcharRows(

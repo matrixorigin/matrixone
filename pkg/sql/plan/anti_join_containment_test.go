@@ -70,17 +70,15 @@ func TestRemoveImpliedAntiJoin(t *testing.T) {
 }
 
 func TestAntiContainmentRejectsVolatilePredicate(t *testing.T) {
-	random, err := BindFuncExprImplByPlanExpr(context.Background(), "rand", nil)
-	require.NoError(t, err)
-	predicate, err := BindFuncExprImplByPlanExpr(context.Background(), ">", []*planpb.Expr{
+	random := mustBindFunction(t, context.Background(), "rand", nil)
+	predicate := mustBindFunction(t, context.Background(), ">", []*planpb.Expr{
 		random, semiContainmentTestColumn(20, 1),
 	})
-	require.NoError(t, err)
 	require.False(t, antiContainmentSafePredicateExpr(predicate))
 }
 
 func TestImpliedAntiJoinPlanRewrite(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select count(*)
 		from supplier s
 		where not exists (
@@ -90,23 +88,21 @@ func TestImpliedAntiJoinPlanRewrite(t *testing.T) {
 		and not exists (
 			select 1 from partsupp ps where ps.ps_suppkey = s.s_suppkey
 		)`)
-	require.NoError(t, err)
 	query := logicPlan.GetQuery()
 	require.Equal(t, 1, countReachableAntiJoins(query))
 	require.Equal(t, 1, countReachableTableScans(query, "partsupp"))
 
-	control, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	control := mustPlanSQL(t, `
 		select count(*)
 		from supplier s
 		where not exists (
 			select 1 from partsupp ps where ps.ps_suppkey = s.s_suppkey
 		)`)
-	require.NoError(t, err)
 	require.Equal(t, 1, countReachableAntiJoins(control.GetQuery()))
 }
 
 func TestImpliedAntiJoinRejectsIndependentWitnesses(t *testing.T) {
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select count(*)
 		from supplier s
 		where not exists (
@@ -117,7 +113,6 @@ func TestImpliedAntiJoinRejectsIndependentWitnesses(t *testing.T) {
 			select 1 from partsupp ps
 			where ps.ps_suppkey = s.s_suppkey and ps.ps_availqty < 0
 		)`)
-	require.NoError(t, err)
 	require.Equal(t, 2, countReachableAntiJoins(logicPlan.GetQuery()))
 }
 
@@ -234,7 +229,7 @@ func TestImpliedAntiJoinRejectsProjectedDifferentKeys(t *testing.T) {
 	// relations. Slot-position equality does not prove the keys are the
 	// same column: merging these witnesses admits rows that violate the
 	// removed membership condition.
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select count(*)
 		from supplier s
 		where not exists (
@@ -245,7 +240,6 @@ func TestImpliedAntiJoinRejectsProjectedDifferentKeys(t *testing.T) {
 			select 1 from (select ps_availqty from partsupp) q
 			where q.ps_availqty = s.s_suppkey
 		)`)
-	require.NoError(t, err)
 	require.Equal(t, 2, countReachableAntiJoins(logicPlan.GetQuery()))
 }
 
@@ -253,7 +247,7 @@ func TestImpliedAntiJoinKeepsProjectedSameKey(t *testing.T) {
 	// Positive control: both witnesses project the same full-width,
 	// original-order column list, so slot positions preserve their lineage
 	// to the underlying columns and the contained witness is still implied.
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select count(*)
 		from supplier s
 		where not exists (
@@ -264,7 +258,6 @@ func TestImpliedAntiJoinKeepsProjectedSameKey(t *testing.T) {
 			select 1 from (select ps_partkey, ps_suppkey, ps_availqty, ps_supplycost, ps_comment from partsupp) q
 			where q.ps_suppkey = s.s_suppkey
 		)`)
-	require.NoError(t, err)
 	require.Equal(t, 1, countReachableAntiJoins(logicPlan.GetQuery()))
 }
 
@@ -273,7 +266,7 @@ func TestImpliedAntiJoinKeepsReorderedSameKey(t *testing.T) {
 	// reorder: the slot-lineage check resolves each referenced slot to its
 	// underlying column on both sides, so the keys are provably the same
 	// column and the contained witness is still implied.
-	logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, `
+	logicPlan := mustPlanSQL(t, `
 		select count(*)
 		from supplier s
 		where not exists (
@@ -284,6 +277,5 @@ func TestImpliedAntiJoinKeepsReorderedSameKey(t *testing.T) {
 			select 1 from (select ps_suppkey, ps_partkey from partsupp) q
 			where q.ps_suppkey = s.s_suppkey
 		)`)
-	require.NoError(t, err)
 	require.Equal(t, 1, countReachableAntiJoins(logicPlan.GetQuery()))
 }

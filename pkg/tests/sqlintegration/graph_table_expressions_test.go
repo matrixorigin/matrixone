@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,8 +77,7 @@ func TestGraphTableScalarExpressions(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		_, conn, done := openBankGraph(t, ctx, cn, "pgq_scalar_exprs")
 		defer done()
 
@@ -138,8 +138,7 @@ func TestGraphTableAggregates(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		_, conn, done := openBankGraph(t, ctx, cn, "pgq_aggregates")
 		defer done()
 
@@ -185,8 +184,7 @@ func TestGraphTableSubqueries(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		_, conn, done := openBankGraph(t, ctx, cn, "pgq_subqueries")
 		defer done()
 
@@ -335,8 +333,7 @@ func TestGraphTableExpressionRejections(t *testing.T) {
 	runSQLIntegration(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		_, conn, done := openBankGraph(t, ctx, cn, "pgq_expr_rejections")
 		defer done()
 		for _, tc := range []struct{ query, err string }{

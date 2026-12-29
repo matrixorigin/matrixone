@@ -46,13 +46,7 @@ func TestGetResultColumnsFromPlanCarriesConstraintMetadata(t *testing.T) {
 
 	scanProjects := make([]*planpb.Expr, len(tableDef.Cols))
 	for i, col := range tableDef.Cols {
-		scanProjects[i] = &planpb.Expr{
-			Typ: col.Typ,
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-				ColPos: int32(i),
-				Name:   "t." + col.Name,
-			}},
-		}
+		scanProjects[i] = planpb.NewColExpr(col.Typ, 0, int32(i), "t."+col.Name)
 	}
 	resultProjects := make([]*planpb.Expr, len(tableDef.Cols))
 	for i, col := range tableDef.Cols {
@@ -157,10 +151,8 @@ func TestGetResultColumnsFromPlanPreservesReorderedConstraintMetadata(t *testing
 }
 
 func TestGetResultColumnsFromPlanCarriesJoinedColumnMetadata(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicalPlan, err := runOneStmt(mock, t,
-		"select n.n_nationkey from nation n join region r on n.n_regionkey = r.r_regionkey")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicalPlan := mustPlan(t, mock, "select n.n_nationkey from nation n join region r on n.n_regionkey = r.r_regionkey")
 
 	columns := GetResultColumnsFromPlan(logicalPlan)
 	require.Len(t, columns, 1)
@@ -170,10 +162,8 @@ func TestGetResultColumnsFromPlanCarriesJoinedColumnMetadata(t *testing.T) {
 }
 
 func TestGetResultColumnsFromPlanClearsNotNullForOuterJoinedColumn(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicalPlan, err := runOneStmt(mock, t,
-		"select r.r_regionkey from nation n left join region r on n.n_regionkey = r.r_regionkey")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicalPlan := mustPlan(t, mock, "select r.r_regionkey from nation n left join region r on n.n_regionkey = r.r_regionkey")
 
 	columns := GetResultColumnsFromPlan(logicalPlan)
 	require.Len(t, columns, 1)
@@ -183,10 +173,8 @@ func TestGetResultColumnsFromPlanClearsNotNullForOuterJoinedColumn(t *testing.T)
 }
 
 func TestGetResultColumnsFromPlanCarriesOriginMetadata(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicalPlan, err := runOneStmt(mock, t,
-		"select n.n_nationkey as key_alias from nation as n")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicalPlan := mustPlan(t, mock, "select n.n_nationkey as key_alias from nation as n")
 
 	columns := GetResultColumnsFromPlan(logicalPlan)
 	require.Len(t, columns, 1)
@@ -204,10 +192,8 @@ func TestGetResultColumnsFromPlanCarriesOriginMetadata(t *testing.T) {
 }
 
 func TestGetResultColumnsFromPlanLeavesComputedOriginEmpty(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	logicalPlan, err := runOneStmt(mock, t,
-		"select n.n_nationkey + 1 as derived_key from nation as n")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	logicalPlan := mustPlan(t, mock, "select n.n_nationkey + 1 as derived_key from nation as n")
 
 	columns := GetResultColumnsFromPlan(logicalPlan)
 	require.Len(t, columns, 1)
@@ -218,7 +204,7 @@ func TestGetResultColumnsFromPlanLeavesComputedOriginEmpty(t *testing.T) {
 }
 
 func TestGetResultColumnsFromPlanPreservesBooleanExpressionKind(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -241,8 +227,7 @@ func TestGetResultColumnsFromPlanPreservesBooleanExpressionKind(t *testing.T) {
 		{name: "derived computed", sql: "select x from (select with_grant_option = 1 x from mo_catalog.mo_role_privs) u", kind: planpb.ResultColumnKind_RESULT_COLUMN_KIND_COMPUTED},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			cols := GetResultColumnsFromPlan(p)
 			require.Len(t, cols, 1)
 			require.Equal(t, tc.kind, cols[0].ResultColumnKind)
@@ -251,7 +236,7 @@ func TestGetResultColumnsFromPlanPreservesBooleanExpressionKind(t *testing.T) {
 }
 
 func TestGetResultColumnsFromPlanPreservesJoinedBooleanProvenance(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, barrier := range []string{"distinct", "group by"} {
 		for _, nativeSide := range []string{"a", "b"} {
 			for _, join := range []string{"cross join", "inner join", "left join", "right join"} {
@@ -277,8 +262,7 @@ func TestGetResultColumnsFromPlanPreservesJoinedBooleanProvenance(t *testing.T) 
 							if join != "cross join" {
 								sql += " on a.v = b.v"
 							}
-							p, err := runOneStmt(mock, t, sql)
-							require.NoError(t, err)
+							p := mustPlan(t, mock, sql)
 							columns := GetResultColumnsFromPlan(p)
 							require.Len(t, columns, 2)
 							firstSide := "a"
@@ -358,10 +342,8 @@ func TestResultColumnJoinRouteUsesOwningChildOutput(t *testing.T) {
 }
 
 func TestGetResultColumnsFromPlanPreservesStoredBooleanBesideWindowResult(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	p, err := runOneStmt(mock, t,
-		"select with_grant_option, max(with_grant_option is null) over () as p from mo_catalog.mo_role_privs")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	p := mustPlan(t, mock, "select with_grant_option, max(with_grant_option is null) over () as p from mo_catalog.mo_role_privs")
 
 	columns := GetResultColumnsFromPlan(p)
 	require.Len(t, columns, 2)
@@ -370,13 +352,11 @@ func TestGetResultColumnsFromPlanPreservesStoredBooleanBesideWindowResult(t *tes
 }
 
 func TestGetResultColumnsFromPlanPreservesComputedStackedWindowResult(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
-	p, err := runOneStmt(mock, t,
-		"select first_value(with_grant_option) over (order by role_id), "+
-			"max(with_grant_option is null) over (), "+
-			"first_value(with_grant_option is null) over (order by role_id desc) "+
-			"from mo_catalog.mo_role_privs")
-	require.NoError(t, err)
+	mock := newTestOptimizer(t)
+	p := mustPlan(t, mock, "select first_value(with_grant_option) over (order by role_id), "+
+		"max(with_grant_option is null) over (), "+
+		"first_value(with_grant_option is null) over (order by role_id desc) "+
+		"from mo_catalog.mo_role_privs")
 
 	columns := GetResultColumnsFromPlan(p)
 	require.Len(t, columns, 3)
@@ -386,7 +366,7 @@ func TestGetResultColumnsFromPlanPreservesComputedStackedWindowResult(t *testing
 }
 
 func TestGetResultColumnsFromPlanPreservesTwoWindowOutputOrder(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -414,8 +394,7 @@ func TestGetResultColumnsFromPlanPreservesTwoWindowOutputOrder(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(mock, t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlan(t, mock, tc.sql)
 			columns := GetResultColumnsFromPlan(p)
 			require.Len(t, columns, len(tc.want))
 			for i, want := range tc.want {
@@ -428,13 +407,9 @@ func TestGetResultColumnsFromPlanPreservesTwoWindowOutputOrder(t *testing.T) {
 func TestResultColumnWindowProjectionUsesOutputSlot(t *testing.T) {
 	boolType := planpb.Type{Id: int32(types.T_bool)}
 	stored := func(col int32, name string) *planpb.Expr {
-		return &planpb.Expr{Typ: boolType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-			RelPos: 0, ColPos: col, Name: name,
-		}}}
+		return planpb.NewColExpr(boolType, 0, col, name)
 	}
-	computedWindow := &planpb.Expr{Typ: boolType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-		RelPos: -1, ColPos: 2, Name: "MAX(t.flag IS NULL) OVER ()",
-	}}}
+	computedWindow := planpb.NewColExpr(boolType, -1, 2, "MAX(t.flag IS NULL) OVER ()")
 	query := &planpb.Query{Nodes: []*planpb.Node{
 		{
 			NodeType:    planpb.Node_TABLE_SCAN,
@@ -445,12 +420,11 @@ func TestResultColumnWindowProjectionUsesOutputSlot(t *testing.T) {
 			Children:    []int32{0},
 			ProjectList: []*planpb.Expr{stored(0, "t.flag"), stored(2, "FIRST_VALUE(t.flag) OVER ()"), computedWindow},
 			WinSpecList: []*planpb.Expr{{Expr: &planpb.Expr_W{W: &planpb.WindowSpec{
-				WindowFunc: &planpb.Expr{Typ: boolType, Expr: &planpb.Expr_F{F: &planpb.Function{
-					Func: &planpb.ObjectRef{ObjName: "max"},
-					Args: []*planpb.Expr{{Typ: boolType, Expr: &planpb.Expr_F{F: &planpb.Function{
-						Func: &planpb.ObjectRef{ObjName: "isnull"}, Args: []*planpb.Expr{stored(0, "t.flag")},
-					}}}},
-				}}},
+				WindowFunc: planpb.NewFunctionExpr(
+					boolType,
+					&planpb.ObjectRef{ObjName: "max"},
+					[]*planpb.Expr{planpb.NewFunctionExpr(boolType, &planpb.ObjectRef{ObjName: "isnull"}, []*planpb.Expr{stored(0, "t.flag")})},
+				),
 			}}}},
 		},
 		{

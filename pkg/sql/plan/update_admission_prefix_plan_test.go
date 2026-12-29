@@ -20,7 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,12 +34,8 @@ const admissionPrefixTimestampType = types.T_timestamp
 // admission-vs-write fixtures do.
 func admissionPrefixFixtureContext(t *testing.T, ddl string) *MockCompilerContext {
 	t.Helper()
-	ctx := NewMockOptimizer(false, newPlanTestProcess(t)).CurrentContext().(*MockCompilerContext)
-	stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	ctx := newTestOptimizer(t).CurrentContext().(*MockCompilerContext)
+	p := mustPlanWithContext(t, t.Context(), ctx, ddl)
 	def := p.GetDdl().GetCreateTable().TableDef
 	require.NotNil(t, def)
 	// The mock catalog resolves update targets through the hidden rowid
@@ -64,11 +59,7 @@ func admissionPrefixFixtureContext(t *testing.T, ddl string) *MockCompilerContex
 
 func admissionPrefixBuildPlan(t *testing.T, ctx *MockCompilerContext, sql string) *Plan {
 	t.Helper()
-	stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, false, nil)
-	require.NoError(t, err)
+	p := mustPlanWithContext(t, t.Context(), ctx, sql)
 	require.NotNil(t, p.GetQuery())
 	return p
 }
@@ -431,11 +422,7 @@ func TestUpdateIgnorePrefixAdmissionRelationsPlan(t *testing.T) {
 			sql := "update ignore constraint_test.t_on_update_gen a " +
 				"join constraint_test.t_on_update_gen b on a.id = b.id set " + tc.assignments
 
-			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
-			require.NoError(t, err)
-			defer stmt.Free()
-			built, err := BuildPlan(ctx, stmt, false, nil)
-			require.NoError(t, err)
+			built := mustPlanWithContext(t, t.Context(), ctx, sql)
 			query := built.GetQuery()
 
 			checkFilters := []int32{}

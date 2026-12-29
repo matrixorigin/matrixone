@@ -42,11 +42,7 @@ func initTestSessionSysVars(ses *Session) {
 func stubGlobalSysVarPersistence(t *testing.T, vars ...sysVarSet) *backgroundExecTest {
 	t.Helper()
 
-	bh := &backgroundExecTest{}
-	bh.init()
-	bh.sql2result["begin;"] = nil
-	bh.sql2result["commit;"] = nil
-	bh.sql2result["rollback;"] = nil
+	bh := newBackgroundExecTest()
 
 	for _, v := range vars {
 		bh.sql2result[getSqlForGetSysVarWithAccount(sysAccountID, v.name)] = newMrsForSystemVariableNameOfAccount([][]interface{}{})

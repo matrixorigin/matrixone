@@ -16,6 +16,7 @@ package mergetop
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"testing"
@@ -588,4 +589,16 @@ func benchmarkMergeTopResident(b *testing.B, accounted bool) {
 		require.Zero(b, proc.Mp().CurrNB())
 		b.StartTimer()
 	}
+}
+
+func TestMergeTopPhysicalAdmissionDetails(t *testing.T) {
+	cause := errors.Join(mpool.ErrAllocationAccountCapacity, &process.ExecutionResourceError{
+		Kind: process.ExecutionResourceErrorAdmission, Component: process.ExecutionResourceComponentMemory,
+		Requested: 24, Used: 100, Cap: 100, PhysicalMemory: &process.ExecutionPhysicalMemoryPressure{SampledAvailable: 90, SafetyReserve: 100},
+	})
+	err := mergeTopTerminalCapacityError(context.Background(), cause)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrOOM))
+	require.ErrorContains(t, err, "requested=24")
+	require.ErrorContains(t, err, "sampled_available=90 safety_reserve=100")
+	require.NotContains(t, err.Error(), "increase processLimitationSize")
 }

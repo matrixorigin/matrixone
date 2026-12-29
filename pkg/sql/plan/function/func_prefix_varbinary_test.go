@@ -25,10 +25,9 @@ import (
 )
 
 func TestPrefixInVarbinaryCandidate(t *testing.T) {
-	_, err := GetFunctionByName(context.Background(), "prefix_in", []types.Type{
+	mustResolveFunction(t, context.Background(), "prefix_in", []types.Type{
 		types.T_varchar.ToType(), types.T_varbinary.ToType(),
 	})
-	require.NoError(t, err)
 
 	proc := testutil.NewProcess(t)
 	defer proc.Free()

@@ -1,0 +1,58 @@
+drop database if exists mixed_float_division;
+create database mixed_float_division;
+use mixed_float_division;
+create table t (id int primary key, f float, d double, bt bit(64));
+insert into t values (1,1.5,3,5), (2,-7.5,2,0), (3,7,0.07,7), (4,0.07,7,7), (5,1,0.09090909090909091,null), (6,16777216,16777217,18446744073709551615), (7,0,2,1), (8,2,0,1), (9,null,2,5), (10,2,null,5);
+select id, f / bt, bt / f, d / bt, bt / d from t where id <= 7 order by id;
+➤ id[4,32,0]  ¦  f / bt[8,53,31]  ¦  bt / f[8,53,31]  ¦  d / bt[8,53,31]  ¦  bt / d[8,53,31]  𝄀
+1  ¦  0.3  ¦  3.3333333333333335  ¦  0.6  ¦  1.6666666666666667  𝄀
+2  ¦  null  ¦  -0.0  ¦  null  ¦  0.0  𝄀
+3  ¦  1.0  ¦  1.0  ¦  0.01  ¦  99.99999999999999  𝄀
+4  ¦  0.010000000042574746  ¦  99.99999957425254  ¦  1.0  ¦  1.0  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+6  ¦  9.094947017729282E-13  ¦  1.099511627776E12  ¦  9.094947559830369E-13  ¦  1.0995115622400039E12  𝄀
+7  ¦  0.0  ¦  null  ¦  2.0  ¦  0.5
+select id, f / d, d / f from t where id in (1,2,6,7,8,9,10) order by id;
+➤ id[4,32,0]  ¦  f / d[8,53,31]  ¦  d / f[8,53,31]  𝄀
+1  ¦  0.5  ¦  2.0  𝄀
+2  ¦  -3.75  ¦  -0.26666666666666666  𝄀
+6  ¦  0.9999999403953588  ¦  1.0000000596046448  𝄀
+7  ¦  0.0  ¦  null  𝄀
+8  ¦  null  ¦  0.0  𝄀
+9  ¦  null  ¦  null  𝄀
+10  ¦  null  ¦  null
+select id, f div d, d div f from t order by id;
+➤ id[4,32,0]  ¦  f div d[-5,64,0]  ¦  d div f[-5,64,0]  𝄀
+1  ¦  0  ¦  2  𝄀
+2  ¦  -3  ¦  0  𝄀
+3  ¦  100  ¦  0  𝄀
+4  ¦  0  ¦  99  𝄀
+5  ¦  10  ¦  0  𝄀
+6  ¦  0  ¦  1  𝄀
+7  ¦  0  ¦  null  𝄀
+8  ¦  null  ¦  0  𝄀
+9  ¦  null  ¦  null  𝄀
+10  ¦  null  ¦  null
+select id from t where f div d = 100 order by id;
+➤ id[4,32,0]  𝄀
+3
+select f div 2.5e0, 2.5e0 div f from t where id = 2;
+➤ f div 2.5e0[-5,64,0]  ¦  2.5e0 div f[-5,64,0]  𝄀
+-3  ¦  0
+select cast(7 as float) div cast(0.07 as double), cast(7 as double) div cast(0.07 as float);
+➤ cast(7 as float) div cast(0.07 as double)[-5,64,0]  ¦  cast(7 as double) div cast(0.07 as float)[-5,64,0]  𝄀
+100  ¦  99
+prepare p from 'select id, f div ?, ? div f from t where id in (3,4) order by id';
+set @d = 0.07e0;
+set @n = 7e0;
+execute p using @d, @n;
+➤ id[4,32,0]  ¦  t.f div ?[-5,64,0]  ¦  ? div t.f[-5,64,0]  𝄀
+3  ¦  100  ¦  1  𝄀
+4  ¦  1  ¦  99
+set @d = 2e0;
+execute p using @d, @n;
+➤ id[4,32,0]  ¦  t.f div ?[-5,64,0]  ¦  ? div t.f[-5,64,0]  𝄀
+3  ¦  3  ¦  1  𝄀
+4  ¦  0  ¦  99
+deallocate prepare p;
+drop database mixed_float_division;

@@ -140,6 +140,7 @@ func TestBackupDataProtectionOrder(t *testing.T) {
 		{"no TN", `{"result":[]}`, nil, nil},
 		{"malformed", `{"result":`, nil, nil},
 		{"rejected", `{"result":[{"returnStr":"busy"}]}`, nil, nil},
+		{"one TN rejected", `{"result":[{"returnStr":"OK"},{"returnStr":"busy"}]}`, nil, nil},
 		{"checkpoint failed", protectionOK, nil, queryErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -205,6 +206,176 @@ func TestBackupProtectionRenewal(t *testing.T) {
 		require.Contains(t, calls[0], "'register_backup_protection.")
 		require.Equal(t, strings.Replace(calls[0], "register_backup_protection.", "renew_backup_protection.", 1), calls[1])
 		require.Equal(t, strings.Replace(calls[0], "register_backup_protection.", "unregister_backup_protection.", 1), calls[2])
+		require.Zero(t, mp.CurrNB())
+	})
+}
+
+func TestBackupProtectionDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		parent, delay time.Duration
+		cancel        bool
+		want          error
+	}{
+		{"timely", time.Hour, 5*time.Minute - time.Nanosecond, false, nil},
+		{"boundary", time.Hour, 5 * time.Minute, false, context.DeadlineExceeded},
+		{"late OK", time.Hour, 21 * time.Minute, false, context.DeadlineExceeded},
+		{"short parent", time.Minute, 2 * time.Minute, false, context.DeadlineExceeded},
+		{"parent canceled", time.Hour, 0, true, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mp := mpool.MustNewZero()
+				defer mpool.DeleteMPool(mp)
+				ctx, cancel := context.WithTimeout(t.Context(), tc.parent)
+				defer cancel()
+				var calls []string
+				var budget time.Duration
+				exec := &mockSQLExecutor{execFunc: func(req context.Context, sql string, _ executor.Options) (executor.Result, error) {
+					calls = append(calls, sql)
+					deadline, ok := req.Deadline()
+					require.True(t, ok)
+					if len(calls) == 1 {
+						budget = time.Until(deadline)
+						if tc.cancel {
+							cancel()
+						}
+						// A transport can deliver a successful result despite cancellation.
+						time.Sleep(tc.delay)
+					} else {
+						require.NoError(t, req.Err())
+						require.Equal(t, 30*time.Second, time.Until(deadline))
+					}
+					return protectionResponse(mp, protectionOK)
+				}}
+				started := false
+				err := withBackupProtection(ctx, exec, executor.Options{}, func(context.Context) error {
+					started = true
+					return nil
+				})
+				require.ErrorIs(t, err, tc.want)
+				require.Equal(t, tc.want == nil, started)
+				require.Equal(t, min(tc.parent, 5*time.Minute), budget)
+				require.Len(t, calls, 2)
+				require.Contains(t, calls[0], "'register_backup_protection.")
+				require.Equal(t, strings.Replace(calls[0], "'register_", "'unregister_", 1), calls[1])
+				require.Zero(t, mp.CurrNB())
+			})
+		})
+	}
+}
+
+func TestBackupProtectionLateRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		begin := time.Now()
+		var calls []string
+		var released time.Duration
+		exec := &mockSQLExecutor{execFunc: func(ctx context.Context, sql string, _ executor.Options) (executor.Result, error) {
+			calls = append(calls, sql)
+			switch {
+			case strings.Contains(sql, "'renew_"):
+				// Keep the request in flight past its deadline, then return OK.
+				time.Sleep(6 * time.Minute)
+			case strings.Contains(sql, "'unregister_"):
+				released = time.Since(begin)
+			}
+			return protectionResponse(mp, protectionOK)
+		}}
+		var stopped time.Duration
+		err := withBackupProtection(t.Context(), exec, executor.Options{}, func(ctx context.Context) error {
+			select {
+			case <-ctx.Done():
+				stopped = time.Since(begin)
+				return ctx.Err()
+			case <-time.After(12 * time.Minute):
+				return nil
+			}
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 10*time.Minute, stopped, "cancel the copy at the renewal deadline")
+		require.Equal(t, 11*time.Minute, released, "join the late renewal before removing the lease")
+		require.Len(t, calls, 3)
+		require.Equal(t, strings.Replace(calls[0], "'register_", "'renew_", 1), calls[1])
+		require.Equal(t, strings.Replace(calls[0], "'register_", "'unregister_", 1), calls[2])
+		require.Zero(t, mp.CurrNB())
+	})
+}
+
+func TestBackupProtectionRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		busy := errors.New("busy")
+		var calls []string
+		exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+			calls = append(calls, sql)
+			if len(calls) == 1 {
+				return executor.Result{}, busy
+			}
+			return protectionResponse(mp, `{"result":[{"returnStr":"OK"},{"returnStr":"OK"}]}`)
+		})
+		run := func() error {
+			return withBackupProtection(t.Context(), exec, executor.Options{}, func(ctx context.Context) error {
+				time.Sleep(11 * time.Minute) // Two timely renewals must leave the copy running.
+				return context.Cause(ctx)
+			})
+		}
+		require.ErrorIs(t, run(), busy)
+		require.NoError(t, run())
+		require.Len(t, calls, 6)
+		require.NotEqual(t, calls[0], calls[2], "a retry must use a fresh owner")
+		require.Equal(t, strings.Replace(calls[0], "'register_", "'unregister_", 1), calls[1])
+		require.Equal(t, strings.Replace(calls[2], "'register_", "'renew_", 1), calls[3])
+		require.Equal(t, calls[3], calls[4])
+		require.Equal(t, strings.Replace(calls[2], "'register_", "'unregister_", 1), calls[5])
+		require.Zero(t, mp.CurrNB())
+	})
+}
+
+func TestBackupControlShape(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		batches, rows, values int
+		null                  bool
+	}{
+		{"multiple batches", 2, 1, 1, false},
+		{"multiple rows", 1, 2, 2, false},
+		{"inconsistent length", 1, 1, 2, false},
+		{"null", 1, 1, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+				res := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mp)
+				for range tc.batches {
+					res.NewBatchWithRowCount(tc.rows)
+					require.NoError(t, executor.AppendStringRows(res, 0, []string{`{"result":["cp"]}`, "extra"}[:tc.values]))
+				}
+				out := res.GetResult()
+				if tc.null {
+					out.Batches[0].Vecs[0].SetNull(0)
+				}
+				return out, nil
+			})
+			names, err := getBackupFileNames(t.Context(), exec, executor.Options{})
+			require.Error(t, err)
+			require.Empty(t, names)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+	t.Run("nil batch alongside owned data", func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+			out, err := protectionResponse(mp, `{"result":["cp"]}`)
+			out.Batches = append(out.Batches, nil)
+			return out, err
+		})
+		_, err := getBackupFileNames(t.Context(), exec, executor.Options{})
+		require.Error(t, err)
 		require.Zero(t, mp.CurrNB())
 	})
 }

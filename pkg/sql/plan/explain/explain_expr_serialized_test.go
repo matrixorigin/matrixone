@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	planpkg "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -122,30 +123,16 @@ func TestSerializedLiteralRedactionAppliesAcrossExpressionLayouts(t *testing.T) 
 	}
 
 	stringExpr := func(value string, serialized bool) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_varchar)},
-			Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-				Value:        &planpb.Literal_Sval{Sval: value},
-				IsSerialized: serialized,
-			}},
-		}
+		return planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(types.T_varchar)},
+			&planpb.Literal{Value: &planpb.Literal_Sval{Sval: value}, IsSerialized: serialized},
+		)
 	}
-	expr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "between"},
-			Args: []*planpb.Expr{
-				{
-					Typ: planpb.Type{Id: int32(types.T_varchar)},
-					Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-						Name: catalog.CPrimaryKeyColName,
-					}},
-				},
-				stringExpr(string([]byte{0x27}), true),
-				stringExpr("ordinary text", false),
-			},
-		}},
-	}
+	expr := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "between"}, []*planpb.Expr{
+		planpb.NewColExpr(planpb.Type{Id: int32(types.T_varchar)}, 0, 0, catalog.CPrimaryKeyColName),
+		stringExpr(string([]byte{0x27}), true),
+		stringExpr("ordinary text", false),
+	})
 
 	var buf bytes.Buffer
 	if err := describeExpr(context.Background(), expr, NewExplainDefaultOptions(), &buf); err != nil {
@@ -166,13 +153,10 @@ func TestCompositeKeyInExplainShowsRedaction(t *testing.T) {
 	registered, err := function.GetFunctionByName(context.Background(), "in",
 		[]types.Type{types.T_varchar.ToType(), types.T_varchar.ToType()})
 	require.NoError(t, err)
-	expr := &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
-		Func: &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "in"},
-		Args: []*planpb.Expr{
-			{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: catalog.CPrimaryKeyColName}}},
-			{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Data: data, Len: 1, IsSerialized: true}}},
-		},
-	}}}
+	expr := planpb.NewFunctionExpr(planpb.Type{}, &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: "in"}, []*planpb.Expr{
+		{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: catalog.CPrimaryKeyColName}}},
+		{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Data: data, Len: 1, IsSerialized: true}}},
+	})
 	var text bytes.Buffer
 	require.NoError(t, describeExpr(context.Background(), expr, NewExplainDefaultOptions(), &text))
 	require.Equal(t, catalog.CPrimaryKeyColName+" in (<opaque>)", text.String())
@@ -234,12 +218,10 @@ func TestJSONExplainPreservesTimestampPrecisionAndCompleteLiteralVector(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	timestamp := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_timestamp), Scale: 6},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Timestampval{Timestampval: int64(ts)},
-		}},
-	}
+	timestamp := planpb.NewLiteralExpr(
+		planpb.Type{Id: int32(types.T_timestamp), Scale: 6},
+		&planpb.Literal{Value: &planpb.Literal_Timestampval{Timestampval: int64(ts)}},
+	)
 	var timestampBuf bytes.Buffer
 	if err := describeExpr(t.Context(), timestamp, &ExplainOptions{Format: EXPLAIN_FORMAT_JSON}, &timestampBuf); err != nil {
 		t.Fatal(err)
@@ -503,7 +485,7 @@ func explainSQLForSerializedTest(t *testing.T, sql string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+	query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t))).Optimize(stmt, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,28 +533,13 @@ func describeComparisonForLiteralTest(
 	if err != nil {
 		t.Fatalf("resolve comparison %q: %v", op, err)
 	}
-	expr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: op},
-			Args: []*planpb.Expr{
-				{
-					Typ: planpb.Type{Id: int32(typ)},
-					Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
-						Name: columnName,
-					}},
-				},
-				{
-					Typ: planpb.Type{Id: int32(typ)},
-					Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-						Value:        &planpb.Literal_Sval{Sval: literal},
-						IsBin:        isBinary,
-						IsSerialized: isSerialized,
-					}},
-				},
-			},
-		}},
-	}
+	expr := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{Obj: registered.GetEncodedOverloadID(), ObjName: op}, []*planpb.Expr{
+		planpb.NewColExpr(planpb.Type{Id: int32(typ)}, 0, 0, columnName),
+		planpb.NewLiteralExpr(
+			planpb.Type{Id: int32(typ)},
+			&planpb.Literal{Value: &planpb.Literal_Sval{Sval: literal}, IsBin: isBinary, IsSerialized: isSerialized},
+		),
+	})
 
 	var buf bytes.Buffer
 	if err := describeExpr(context.Background(), expr, NewExplainDefaultOptions(), &buf); err != nil {

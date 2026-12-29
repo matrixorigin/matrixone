@@ -19,13 +19,14 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 // summation, l1_norm and l2_norm take the narrow vector types directly and return DOUBLE;
 // subvector slices them and keeps their type (#31666).
 func TestNarrowArrayReductionsAndSubvector(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	bf16 := func(v ...float32) []types.BF16 { return types.Float32ToBF16Slice(v) }
 	f16 := func(v ...float32) []types.Float16 { return types.Float32ToFloat16Slice(v) }
 	i64 := func(v int64) FunctionTestInput { return NewFunctionTestInput(types.T_int64.ToType(), []int64{v}, nil) }
@@ -109,17 +110,14 @@ func TestNarrowArrayReductionsAndSubvector(t *testing.T) {
 			for i := range c.inputs {
 				args[i] = c.inputs[i].typ
 			}
-			resolved, err := GetFunctionByName(proc.Ctx, c.function, args)
-			require.NoError(t, err)
+			resolved := mustResolveFunction(t, proc.Ctx, c.function, args)
 			_, cast := resolved.ShouldDoImplicitTypeCast()
 			require.False(t, cast, "the narrow type is taken directly")
 			require.Equal(t, c.expected.typ.Oid, resolved.GetReturnType().Oid)
 			registered, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
 			require.NoError(t, err)
 			execute, _, _, _ := registered.GetExecuteMethod()
-			fc := NewFunctionTestCase(proc, c.inputs, c.expected, execute)
-			ok, info := fc.RunAndFree()
-			require.True(t, ok, info)
+			checkFunction(t, proc, execute, c.expected, c.inputs...)
 		})
 	}
 }

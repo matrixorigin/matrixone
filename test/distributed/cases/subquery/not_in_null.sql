@@ -111,6 +111,12 @@ select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 whe
 -- The list reuses the shuffle of the inner join below it.
 select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select u.id from b1m u join a1m t on u.id = t.id where u.id > 500000);
 
+-- Grouping the NOT IN list can make RIGHT ANTI reuse its buckets.
+-- With one missing partner the group for NULL rules out every outer row.
+-- Matching that partner leaves the same disjoint keys without NULL.
+select count(*) from m200k o where o.id not in (select t.k from a1m x left join b1m t on x.id = t.id and x.id <> 500000 where x.id >= 400000 group by t.k);
+select count(*) from m200k o where o.id not in (select t.k from a1m x left join b1m t on x.id = t.id where x.id >= 400000 group by t.k);
+
 -- A runtime filter or an index join on the list of a RIGHT ANTI join must not
 -- drop its NULL key: a small, filtered outer side and a large list with one
 -- NULL key (x.id = 1 has no partner), without and with a shuffle.
@@ -208,18 +214,23 @@ select id from cx where id not in (select m from cv) limit 1;
 with c as (select max(id) as m from cx where id not in (select max(k) from cy where k < 0)) select id from cx where id not in (select m from c) and id not in (select m from c) limit 1;
 drop view cv;
 
--- A prepared statement keeps one compile per sql_select_limit setting: an
--- execution with the other setting does not reuse the null-aware one, and the
--- unlimited one stays right after it.
+-- #35912. A simple scan must filter UNKNOWN before taking a prefix.
+-- MAX over zero rows emits one NULL, unlike a genuinely empty list.
+-- Reuse each prepared statement across session limits and list contents.
 create table px (id bigint not null);
 create table py (k bigint not null);
 insert into px values (1),(2);
 insert into py values (1);
+select id from px where id not in (select max(k) from py where k < 0) limit 1;
+select id from px where id = 2 and id not in (select k from py where k < 0) limit 1;
+select id from px where id not in (select max(k) from py) limit 1;
+select id from px where id not in (select max(k) from py) limit 0;
 prepare pnull from 'select id from px where id not in (select max(k) from py where k < 0)';
 prepare pnonull from 'select id from px where id not in (select k from py)';
 prepare pparam from 'select id from px where id > ? and id not in (select max(k) from py where k < ?)';
 execute pnull;
 set sql_select_limit = 1;
+execute pnull;
 execute pnonull;
 set sql_select_limit = default;
 execute pnull;
@@ -229,8 +240,16 @@ set @b = 0;
 execute pparam using @a, @b;
 set @b = 5;
 execute pparam using @a, @b;
--- A statement that depends on the setting, run with each: its list here has
--- no NULL, so both compiles give the same rows.
+set sql_select_limit = 1;
+set @b = 0;
+execute pparam using @a, @b;
+set @b = 5;
+execute pparam using @a, @b;
+set @b = 0;
+execute pparam using @a, @b;
+set sql_select_limit = default;
+execute pparam using @a, @b;
+-- A non-NULL list still returns the unmatched row under both settings.
 prepare pdep from 'select id from px where id not in (select max(k) from py where k < 9)';
 execute pdep;
 set sql_select_limit = 1;

@@ -53,8 +53,7 @@ func TestMathFunctionsAcceptBoolInNumericContext(t *testing.T) {
 	for _, name := range []string{
 		"abs", "sign", "round", "truncate",
 	} {
-		resolved, err := GetFunctionByName(ctx, name, []types.Type{boolType})
-		require.NoError(t, err, name)
+		resolved := mustResolveFunction(t, ctx, name, []types.Type{boolType})
 		require.True(t, resolved.needCast, name)
 		require.Equal(t, intType.Oid, resolved.targetTypes[0].Oid, name)
 	}
@@ -64,8 +63,7 @@ func TestMathFunctionsAcceptBoolInNumericContext(t *testing.T) {
 		"cot", "exp", "ln", "log", "log2", "log10", "sin", "sinh", "tan",
 		"tanh", "cosh", "asinh", "acosh", "atanh",
 	} {
-		resolved, err := GetFunctionByName(ctx, name, []types.Type{boolType})
-		require.NoError(t, err, name)
+		resolved := mustResolveFunction(t, ctx, name, []types.Type{boolType})
 		require.True(t, resolved.needCast, name)
 		require.Equal(t, floatType.Oid, resolved.targetTypes[0].Oid, name)
 	}
@@ -82,8 +80,7 @@ func TestMathFunctionsAcceptBoolInNumericContext(t *testing.T) {
 		{name: "round", args: []types.Type{boolType, boolType}, want: []types.T{types.T_int64, types.T_int64}},
 		{name: "truncate", args: []types.Type{boolType, boolType}, want: []types.T{types.T_int64, types.T_int64}},
 	} {
-		resolved, err := GetFunctionByName(ctx, tc.name, tc.args)
-		require.NoError(t, err, tc.name)
+		resolved := mustResolveFunction(t, ctx, tc.name, tc.args)
 		require.True(t, resolved.needCast, tc.name)
 		require.Len(t, resolved.targetTypes, len(tc.want), tc.name)
 		for i, want := range tc.want {
@@ -94,8 +91,7 @@ func TestMathFunctionsAcceptBoolInNumericContext(t *testing.T) {
 
 func TestMathBooleanCeilFloorKeepExistingStringFallback(t *testing.T) {
 	for _, name := range []string{"ceil", "floor"} {
-		resolved, err := GetFunctionByName(context.Background(), name, []types.Type{types.T_bool.ToType()})
-		require.NoError(t, err, name)
+		resolved := mustResolveFunction(t, context.Background(), name, []types.Type{types.T_bool.ToType()})
 		require.True(t, resolved.needCast, name)
 		require.Equal(t, types.T_varchar, resolved.targetTypes[0].Oid, name)
 		require.Equal(t, types.T_float64, resolved.retType.Oid, name)
@@ -118,16 +114,14 @@ func TestMathPreparedMarkersKeepNumericTargetsForBooleanValues(t *testing.T) {
 		{name: "power", prepared: []types.Type{anyType, anyType}, bound: []types.Type{boolType, boolType}, want: []types.T{types.T_float64, types.T_float64}},
 		{name: "round", prepared: []types.Type{anyType, anyType}, bound: []types.Type{boolType, boolType}, want: []types.T{types.T_uint64, types.T_int64}},
 	} {
-		prepared, err := GetFunctionByName(ctx, tc.name, tc.prepared)
-		require.NoError(t, err, tc.name)
+		prepared := mustResolveFunction(t, ctx, tc.name, tc.prepared)
 		require.True(t, prepared.needCast, tc.name)
 		require.Len(t, prepared.targetTypes, len(tc.want), tc.name)
 		for i, want := range tc.want {
 			require.Equal(t, want, prepared.targetTypes[i].Oid, tc.name)
 		}
 
-		bound, err := GetFunctionByName(ctx, tc.name, tc.bound)
-		require.NoError(t, err, tc.name)
+		bound := mustResolveFunction(t, ctx, tc.name, tc.bound)
 		require.True(t, bound.needCast, tc.name)
 		if tc.name == "sin" {
 			require.Equal(t, floatType.Oid, prepared.targetTypes[0].Oid, tc.name)
@@ -149,16 +143,11 @@ func TestMathBoolCastTargetsPreserveValuesAndNulls(t *testing.T) {
 		{name: "float64", targetType: types.T_float64.ToType(), target: []float64{}, want: []float64{1, 0, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			caseTest := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, []bool{false, true, false}),
-					NewFunctionTestInput(tc.targetType, tc.target, nil),
-				},
+			checkFunction(t, proc, NewCast,
 				NewFunctionTestResult(tc.targetType, false, tc.want, []bool{false, true, false}),
-				NewCast)
-
-			succeed, info := caseTest.RunAndFree()
-			require.True(t, succeed, info)
+				NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, []bool{false, true, false}),
+				NewFunctionTestInput(tc.targetType, tc.target, nil),
+			)
 		})
 	}
 }
@@ -174,8 +163,7 @@ func TestMathBooleanValuesReachMathExecutors(t *testing.T) {
 		}, NewFunctionTestResult(types.T_float64.ToType(), false, wanted, nil), NewCast)
 	}
 
-	sin, err := GetFunctionByName(ctx, "sin", []types.Type{types.T_bool.ToType()})
-	require.NoError(t, err)
+	sin := mustResolveFunction(t, ctx, "sin", []types.Type{types.T_bool.ToType()})
 	sinCase := castInput([]bool{true, false}, []float64{1, 0})
 	defer sinCase.Free()
 	ok, info := sinCase.Run()
@@ -186,8 +174,7 @@ func TestMathBooleanValuesReachMathExecutors(t *testing.T) {
 	defer sinOutput.Free(proc.Mp())
 	require.Equal(t, []float64{0.8414709848078965, 0}, vector.MustFixedColNoTypeCheck[float64](sinOutput))
 
-	power, err := GetFunctionByName(ctx, "power", []types.Type{types.T_bool.ToType(), types.T_bool.ToType()})
-	require.NoError(t, err)
+	power := mustResolveFunction(t, ctx, "power", []types.Type{types.T_bool.ToType(), types.T_bool.ToType()})
 	leftCase := castInput([]bool{true, false}, []float64{1, 0})
 	defer leftCase.Free()
 	ok, info = leftCase.Run()

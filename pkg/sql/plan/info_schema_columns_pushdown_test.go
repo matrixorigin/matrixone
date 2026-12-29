@@ -36,20 +36,11 @@ func TestIsInfoSchemaColumnsDatabaseEqFilter(t *testing.T) {
 	}
 	noViewNode := &planpb.Node{NodeType: planpb.Node_APPLY}
 
-	colExpr := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_varchar)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 1, ColPos: 0}},
-	}
-	castColExpr := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "cast"},
-			Args: []*planpb.Expr{
-				colExpr,
-				{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}},
-			},
-		}},
-	}
+	colExpr := GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, 1, 0)
+	castColExpr := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_varchar), Width: 256}, &planpb.ObjectRef{ObjName: "cast"}, []*planpb.Expr{
+		colExpr,
+		{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}},
+	})
 	dbFnExpr := &planpb.Expr{
 		Typ: planpb.Type{Id: int32(types.T_varchar)},
 		Expr: &planpb.Expr_F{F: &planpb.Function{
@@ -63,13 +54,11 @@ func TestIsInfoSchemaColumnsDatabaseEqFilter(t *testing.T) {
 		}},
 	}
 	mkEq := func(lhs, rhs *planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="},
-				Args: []*planpb.Expr{lhs, rhs},
-			}},
-		}
+		return planpb.NewFunctionExpr(
+			planpb.Type{Id: int32(types.T_bool)},
+			&planpb.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="},
+			[]*planpb.Expr{lhs, rhs},
+		)
 	}
 
 	require.True(t, builder.isInfoSchemaColumnsDatabaseEqFilter(colsNode, mkEq(colExpr, dbFnExpr)))
@@ -129,20 +118,11 @@ func TestPushdownInfoSchemaColumnsDatabaseFilterBelowApply(t *testing.T) {
 		ViewPath: viewPath,
 	})
 
-	colOnLeft := &planpb.Expr{
-		Typ:  planpb.Type{Id: int32(types.T_varchar)},
-		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: leftScanTag, ColPos: 0}},
-	}
-	castColOnLeft := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: "cast"},
-			Args: []*planpb.Expr{
-				colOnLeft,
-				{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}},
-			},
-		}},
-	}
+	colOnLeft := GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, leftScanTag, 0)
+	castColOnLeft := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_varchar), Width: 256}, &planpb.ObjectRef{ObjName: "cast"}, []*planpb.Expr{
+		colOnLeft,
+		{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}},
+	})
 
 	leftProjTag := builder.genNewBindTag()
 	leftProjID := addNode(&planpb.Node{
@@ -165,11 +145,8 @@ func TestPushdownInfoSchemaColumnsDatabaseFilterBelowApply(t *testing.T) {
 		NodeType:    planpb.Node_PROJECT,
 		Children:    []int32{rightScanID},
 		BindingTags: []int32{rightProjTag},
-		ProjectList: []*planpb.Expr{{
-			Typ:  planpb.Type{Id: int32(types.T_varchar)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rightScanTag, ColPos: 0}},
-		}},
-		ViewPath: viewPath,
+		ProjectList: []*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, rightScanTag, 0)},
+		ViewPath:    viewPath,
 	})
 
 	unionTag := builder.genNewBindTag()
@@ -180,24 +157,15 @@ func TestPushdownInfoSchemaColumnsDatabaseFilterBelowApply(t *testing.T) {
 		ViewPath:    viewPath,
 	})
 
-	dbFilter := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_bool)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="},
-			Args: []*planpb.Expr{
-				{
-					Typ:  planpb.Type{Id: int32(types.T_varchar)},
-					Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: unionTag, ColPos: 0}},
-				},
-				{
-					Typ: planpb.Type{Id: int32(types.T_varchar)},
-					Expr: &planpb.Expr_F{F: &planpb.Function{
-						Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.DATABASE, 0), ObjName: "database"},
-					}},
-				},
-			},
-		}},
-	}
+	dbFilter := planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="}, []*planpb.Expr{
+		GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, unionTag, 0),
+		{
+			Typ: planpb.Type{Id: int32(types.T_varchar)},
+			Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.DATABASE, 0), ObjName: "database"},
+			}},
+		},
+	})
 
 	_, cantPush := builder.pushdownFilters(unionID, []*planpb.Expr{dbFilter}, true)
 	require.Empty(t, cantPush, "DATABASE() equality filter must push past UNION_ALL and APPLY")
@@ -256,11 +224,8 @@ func TestPushdownInfoSchemaColumnsDatabaseFilterBelowInnerJoin(t *testing.T) {
 		NodeType:    planpb.Node_PROJECT,
 		Children:    []int32{applyID},
 		BindingTags: []int32{leftProjTag},
-		ProjectList: []*planpb.Expr{{
-			Typ:  planpb.Type{Id: int32(types.T_varchar)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: leftScanTag, ColPos: 0}},
-		}},
-		ViewPath: viewPath,
+		ProjectList: []*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, leftScanTag, 0)},
+		ViewPath:    viewPath,
 	})
 
 	rightScanTag := builder.genNewBindTag()
@@ -275,11 +240,8 @@ func TestPushdownInfoSchemaColumnsDatabaseFilterBelowInnerJoin(t *testing.T) {
 		NodeType:    planpb.Node_PROJECT,
 		Children:    []int32{rightScanID},
 		BindingTags: []int32{rightProjTag},
-		ProjectList: []*planpb.Expr{{
-			Typ:  planpb.Type{Id: int32(types.T_varchar)},
-			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: rightScanTag, ColPos: 0}},
-		}},
-		ViewPath: viewPath,
+		ProjectList: []*planpb.Expr{GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, rightScanTag, 0)},
+		ViewPath:    viewPath,
 	})
 
 	unionTag := builder.genNewBindTag()
@@ -295,19 +257,10 @@ func TestPushdownInfoSchemaColumnsDatabaseFilterBelowInnerJoin(t *testing.T) {
 		NodeType:    planpb.Node_PROJECT,
 		Children:    []int32{unionID},
 		BindingTags: []int32{viewProjTag},
-		ProjectList: []*planpb.Expr{{
-			Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{ObjName: "cast"},
-				Args: []*planpb.Expr{
-					{
-						Typ:  planpb.Type{Id: int32(types.T_varchar)},
-						Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: unionTag, ColPos: 0}},
-					},
-					{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}},
-				},
-			}},
-		}},
+		ProjectList: []*planpb.Expr{planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_varchar), Width: 256}, &planpb.ObjectRef{ObjName: "cast"}, []*planpb.Expr{
+			GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, unionTag, 0),
+			{Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}},
+		})},
 		ViewPath: viewPath,
 	})
 
@@ -325,24 +278,15 @@ func TestPushdownInfoSchemaColumnsDatabaseFilterBelowInnerJoin(t *testing.T) {
 	})
 
 	mkDBFilter := func(tag int32) *planpb.Expr {
-		return &planpb.Expr{
-			Typ: planpb.Type{Id: int32(types.T_bool)},
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="},
-				Args: []*planpb.Expr{
-					{
-						Typ:  planpb.Type{Id: int32(types.T_varchar), Width: 256},
-						Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: tag, ColPos: 0}},
-					},
-					{
-						Typ: planpb.Type{Id: int32(types.T_varchar)},
-						Expr: &planpb.Expr_F{F: &planpb.Function{
-							Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.DATABASE, 0), ObjName: "database"},
-						}},
-					},
-				},
-			}},
-		}
+		return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_bool)}, &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.EQUAL, 0), ObjName: "="}, []*planpb.Expr{
+			GetColExpr(planpb.Type{Id: int32(types.T_varchar), Width: 256}, tag, 0),
+			{
+				Typ: planpb.Type{Id: int32(types.T_varchar)},
+				Expr: &planpb.Expr_F{F: &planpb.Function{
+					Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.DATABASE, 0), ObjName: "database"},
+				}},
+			},
+		})
 	}
 
 	// Non-inner joins and non-COLUMNS inputs must not bypass the join barrier.

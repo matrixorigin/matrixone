@@ -50,18 +50,12 @@ func kafkaTestNode(autocommit bool, filters ...*plan.Expr) *plan.Node {
 }
 
 func kafkaStartEq(val int64) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_bool)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32},
-			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: catalog.KafkaReadStartID}}},
-				{Typ: plan.Type{Id: int32(types.T_int64)},
-					Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: val}}}},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{Id: int32(types.T_bool)}, &plan.ObjectRef{ObjName: "=", Obj: int64(function.EQUAL) << 32}, []*plan.Expr{
+		{Typ: plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1, Name: catalog.KafkaReadStartID}}},
+		{Typ: plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: val}}}},
+	})
 }
 
 func TestCompileKafkaScan(t *testing.T) {

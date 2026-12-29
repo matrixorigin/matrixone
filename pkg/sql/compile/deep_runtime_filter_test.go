@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -40,7 +41,7 @@ func TestDeepRuntimeFilterPhysicalAdmission(t *testing.T) {
 		{name: "unproved logical dependency order", unsafeLogical: true},
 		{name: "remote placement", edit: func(_ *Compile, _, p *Scope) { p.NodeInfo.Addr = "remote:6001" }},
 		{name: "different board", edit: func(_ *Compile, _, p *Scope) {
-			p.Proc = newPlanTestProcess(t)
+			p.Proc = testutil.NewPlanProcess(t)
 			p.Proc.SetMessageBoard(message.NewMessageBoard())
 		}},
 		{name: "lazy startup", edit: func(_ *Compile, c, _ *Scope) { c.LazyPreScopes = true }},
@@ -55,7 +56,7 @@ func TestDeepRuntimeFilterPhysicalAdmission(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", execType: plan2.ExecTypeAP_ONECN,
+			c := &Compile{proc: testutil.NewPlanProcess(t), addr: "local:6001", execType: plan2.ExecTypeAP_ONECN,
 				deepRuntimeFilterTags: map[int32]bool{tag: true}}
 			c.proc.SetMessageBoard(message.NewMessageBoard())
 			cn := engine.Node{Id: "local", Addr: c.addr, Mcpu: 1}
@@ -115,7 +116,7 @@ func TestDeepRuntimeFilterSerialOrder(t *testing.T) {
 		{"another step", func(scan, producer *Scope) []*Scope { return []*Scope{producer, scan} }, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &Compile{proc: newPlanTestProcess(t), addr: "local:6001", execType: plan2.ExecTypeAP_ONECN,
+			c := &Compile{proc: testutil.NewPlanProcess(t), addr: "local:6001", execType: plan2.ExecTypeAP_ONECN,
 				deepRuntimeFilterTags: map[int32]bool{tag: true}}
 			if tc.serial {
 				c.execType = plan2.ExecTypeTP

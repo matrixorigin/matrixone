@@ -15,8 +15,11 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -383,8 +386,7 @@ func TestAuthenticateUserWaitsForLogtailBarrierBeforeBackgroundTransaction(t *te
 		feSessionImpl: feSessionImpl{service: service},
 		timestampMap:  make(map[TS]time.Time),
 	}
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	wantErr := moerr.NewInternalErrorNoCtx("stop after transaction begin")
 	bh.sql2err["begin;"] = wantErr
 
@@ -452,8 +454,7 @@ func TestAuthenticateUserMarksCanonicalCatalogRejection(t *testing.T) {
 		rt:            &Routine{},
 		timestampMap:  make(map[TS]time.Time),
 	}
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	tenantSQL, err := getSqlForCheckTenant(t.Context(), "tenant")
 	require.NoError(t, err)
 	tenantResult := mock_frontend.NewMockExecResult(ctrl)
@@ -583,8 +584,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	publicSQL := getSqlForRoleNameOfUserRole(userID, publicRoleID)
 
 	t.Run("granted default role", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = newMrsForRoleName([][]interface{}{{"reader"}})
 
 		roleID, roleName, err := resolveImplicitDefaultRole(ctx, bh, userID, readerID, true)
@@ -601,8 +601,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 		"empty default role name",
 	} {
 		t.Run(name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			switch name {
 			case "NULL default role name":
 				bh.sql2result[readerSQL] = newMrsForRoleName([][]interface{}{{nil}})
@@ -630,8 +629,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 		{name: "negative catalog default", id: -1, valid: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[publicSQL] = newMrsForRoleName([][]interface{}{{publicRoleName}})
 
 			roleID, roleName, err := resolveImplicitDefaultRole(ctx, bh, userID, tc.id, tc.valid)
@@ -643,8 +641,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	}
 
 	t.Run("regrant restores stored default", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = newMrsForRoleName([][]interface{}{{"reader"}})
 
 		roleID, roleName, err := resolveImplicitDefaultRole(ctx, bh, userID, readerID, true)
@@ -654,8 +651,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	})
 
 	t.Run("missing public grant rejects login", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = newMrsForRoleName(nil)
 		bh.sql2result[publicSQL] = newMrsForRoleName(nil)
 
@@ -672,8 +668,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 		{name: "mismatched public role name", value: "reader"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[publicSQL] = newMrsForRoleName([][]interface{}{{tc.value}})
 
 			_, _, err := resolveImplicitDefaultRole(ctx, bh, userID, 0, false)
@@ -682,8 +677,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	}
 
 	t.Run("catalog query error is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		wantErr := moerr.NewInternalErrorNoCtx("role lookup failed")
 		bh.sql2err[readerSQL] = wantErr
 
@@ -693,8 +687,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	})
 
 	t.Run("public fallback query error is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = newMrsForRoleName(nil)
 		wantErr := moerr.NewInternalErrorNoCtx("public role lookup failed")
 		bh.sql2err[publicSQL] = wantErr
@@ -706,8 +699,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 	})
 
 	t.Run("invalid role name type is returned", func(t *testing.T) {
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = newMrsForRoleName([][]interface{}{{struct{}{}}})
 
 		_, _, err := resolveImplicitDefaultRole(ctx, bh, userID, readerID, true)
@@ -721,8 +713,7 @@ func TestResolveImplicitDefaultRole(t *testing.T) {
 		wantErr := moerr.NewInternalErrorNoCtx("role name NULL check failed")
 		result.EXPECT().ColumnIsNull(gomock.Any(), uint64(0), uint64(0)).Return(false, wantErr)
 
-		bh := &backgroundExecTest{}
-		bh.init()
+		bh := newBackgroundExecTest()
 		bh.sql2result[readerSQL] = result
 
 		_, _, err := resolveImplicitDefaultRole(ctx, bh, userID, readerID, true)
@@ -765,4 +756,305 @@ func TestReadStoredDefaultRoleID(t *testing.T) {
 		_, _, err := readStoredDefaultRoleID(ctx, result)
 		require.Error(t, err)
 	})
+}
+
+func TestPrepareAuthenticationSnapshotPreAuthTransientSemantics(t *testing.T) {
+	t.Run("stream closed retains 20503 and pre-auth marker", func(t *testing.T) {
+		ses := newAuthenticationSnapshotTestSession(t, 100, 0)
+		moruntime.ServiceRuntime(ses.GetService()).SetGlobalVariables(
+			moruntime.MOProtocolVersion, defines.MORPCVersion39)
+		ctrl := gomock.NewController(t)
+		setPu(ses.GetService(), &mo_config.ParameterUnit{
+			TxnClient: mock_frontend.NewMockTxnClient(ctrl),
+			StorageEngine: &authenticationBarrierEngine{acquire: func(context.Context) (timestamp.Timestamp, error) {
+				return timestamp.Timestamp{}, moerr.NewStreamClosedNoCtx()
+			}},
+		})
+
+		err := ses.prepareAuthenticationSnapshot(t.Context())
+		require.Error(t, err)
+		require.True(t, isAuthenticationPreAuthUnavailable(err))
+		require.False(t, isAuthenticationRejected(err))
+		code, state, msg := RewriteError(err, "tenant:user")
+		require.Equal(t, moerr.ErrStreamClosed, code)
+		require.Equal(t, "HY000", state)
+		require.Contains(t, msg, "rpc stream closed")
+	})
+
+	t.Run("deadline with attached internal cause maps to 20506 not 1815 or 1045", func(t *testing.T) {
+		ses := newAuthenticationSnapshotTestSession(t, 100, 0)
+		moruntime.ServiceRuntime(ses.GetService()).SetGlobalVariables(
+			moruntime.MOProtocolVersion, defines.MORPCVersion39)
+		ctrl := gomock.NewController(t)
+		setPu(ses.GetService(), &mo_config.ParameterUnit{
+			TxnClient: mock_frontend.NewMockTxnClient(ctrl),
+			StorageEngine: &authenticationBarrierEngine{acquire: func(context.Context) (timestamp.Timestamp, error) {
+				causeCtx, cancel := context.WithTimeoutCause(t.Context(), time.Nanosecond, moerr.NewInternalErrorNoCtx("barrier timed out while reconnecting"))
+				defer cancel()
+				return timestamp.Timestamp{}, moerr.AttachCause(causeCtx, context.DeadlineExceeded)
+			}},
+		})
+
+		err := ses.prepareAuthenticationSnapshot(t.Context())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.True(t, isAuthenticationPreAuthUnavailable(err))
+		require.False(t, isAuthenticationRejected(err))
+		code, state, _ := RewriteError(err, "tenant:user")
+		require.Equal(t, moerr.ErrServiceUnavailable, code)
+		require.Equal(t, "HY000", state)
+	})
+
+	t.Run("pre-auth error containing suspended text never maps to 1045", func(t *testing.T) {
+		ses := newAuthenticationSnapshotTestSession(t, 100, 0)
+		moruntime.ServiceRuntime(ses.GetService()).SetGlobalVariables(
+			moruntime.MOProtocolVersion, defines.MORPCVersion39)
+		ctrl := gomock.NewController(t)
+		wantErr := moerr.NewInternalErrorNoCtx("logtail stream suspended during recovery")
+		setPu(ses.GetService(), &mo_config.ParameterUnit{
+			TxnClient: mock_frontend.NewMockTxnClient(ctrl),
+			StorageEngine: &authenticationBarrierEngine{acquire: func(context.Context) (timestamp.Timestamp, error) {
+				return timestamp.Timestamp{}, wantErr
+			}},
+		})
+
+		err := ses.prepareAuthenticationSnapshot(t.Context())
+		require.ErrorIs(t, err, wantErr)
+		require.True(t, isAuthenticationPreAuthUnavailable(err))
+		require.False(t, isAuthenticationRejected(err))
+		code, state, _ := RewriteError(err, "tenant:user")
+		require.Equal(t, moerr.ErrInternal, code)
+		require.Equal(t, "HY000", state)
+	})
+
+	t.Run("backend PushClient cancel with live caller maps to 20506", func(t *testing.T) {
+		ses := newAuthenticationSnapshotTestSession(t, 100, 0)
+		moruntime.ServiceRuntime(ses.GetService()).SetGlobalVariables(
+			moruntime.MOProtocolVersion, defines.MORPCVersion39)
+		ctrl := gomock.NewController(t)
+		setPu(ses.GetService(), &mo_config.ParameterUnit{
+			TxnClient: mock_frontend.NewMockTxnClient(ctrl),
+			StorageEngine: &authenticationBarrierEngine{acquire: func(context.Context) (timestamp.Timestamp, error) {
+				return timestamp.Timestamp{}, context.Canceled
+			}},
+		})
+
+		err := ses.prepareAuthenticationSnapshot(t.Context())
+		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, isAuthenticationPreAuthUnavailable(err))
+		require.False(t, isAuthenticationRejected(err))
+		code, state, _ := RewriteError(err, "tenant:user")
+		require.Equal(t, moerr.ErrServiceUnavailable, code)
+		require.Equal(t, "HY000", state)
+	})
+
+	t.Run("caller-canceled context does not map to 20506 or 1045", func(t *testing.T) {
+		ses := newAuthenticationSnapshotTestSession(t, 100, 0)
+		moruntime.ServiceRuntime(ses.GetService()).SetGlobalVariables(
+			moruntime.MOProtocolVersion, defines.MORPCVersion39)
+		ctrl := gomock.NewController(t)
+		setPu(ses.GetService(), &mo_config.ParameterUnit{
+			TxnClient: mock_frontend.NewMockTxnClient(ctrl),
+			StorageEngine: &authenticationBarrierEngine{acquire: func(ctx context.Context) (timestamp.Timestamp, error) {
+				return timestamp.Timestamp{}, ctx.Err()
+			}},
+		})
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := ses.prepareAuthenticationSnapshot(canceledCtx)
+		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, isAuthenticationPreAuthUnavailable(err))
+		require.False(t, isAuthenticationRejected(err))
+		code, state, _ := RewriteError(err, "tenant:user")
+		require.Equal(t, moerr.ER_INTERNAL_ERROR, code)
+		require.Equal(t, "HY000", state)
+	})
+}
+
+func TestAuthenticateUserBarrierBlocksAuthTransactionsAndObservesPasswordChange(t *testing.T) {
+	const (
+		totalLogins = 48
+		accountID   = 17042
+		userID      = 7
+		oldPass     = "old-password"
+		newPass     = "new-password"
+	)
+	service := "auth-barrier-concurrent-" + t.Name()
+	rt := moruntime.NewRuntime(
+		metadata.ServiceType_CN,
+		service,
+		nil,
+		moruntime.WithClock(clock.NewHLCClock(func() int64 { return 100 }, 0)),
+	)
+	moruntime.SetupServiceBasedRuntime(service, rt)
+	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion39)
+	InitServerLevelVars(service)
+
+	GSysVarsMgr.Lock()
+	previousAccountVars, hadAccountVars := GSysVarsMgr.accountsGlobalSysVarsMap[accountID]
+	GSysVarsMgr.Unlock()
+	t.Cleanup(func() {
+		GSysVarsMgr.Lock()
+		if hadAccountVars {
+			GSysVarsMgr.accountsGlobalSysVarsMap[accountID] = previousAccountVars
+		} else {
+			delete(GSysVarsMgr.accountsGlobalSysVarsMap, accountID)
+		}
+		GSysVarsMgr.Unlock()
+	})
+
+	barrierEntered := make(chan struct{}, totalLogins)
+	releaseBarrier := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(releaseBarrier) }) }
+	frontier := timestamp.Timestamp{PhysicalTime: 500, LogicalTime: 1}
+
+	ctrl := gomock.NewController(t)
+	txnClient := mock_frontend.NewMockTxnClient(ctrl)
+	txnClient.EXPECT().WaitLogTailAppliedAt(gomock.Any(), frontier).
+		Return(frontier.Next(), nil).Times(totalLogins)
+	fp := &mo_config.FrontendParameters{}
+	fp.SetDefaultValues()
+	setPu(service, &mo_config.ParameterUnit{
+		SV:        fp,
+		TxnClient: txnClient,
+		StorageEngine: &authenticationBarrierEngine{acquire: func(ctx context.Context) (timestamp.Timestamp, error) {
+			barrierEntered <- struct{}{}
+			select {
+			case <-releaseBarrier:
+				return frontier, nil
+			case <-ctx.Done():
+				return timestamp.Timestamp{}, ctx.Err()
+			}
+		}},
+	})
+
+	var (
+		authTxnStarted  atomic.Int32
+		activePassMu    sync.RWMutex
+		currentPassword = HashPassWordWithByte([]byte(oldPass))
+	)
+	expectedNewHash, err := GetPassWord(HashPassWordWithByte([]byte(newPass)))
+	require.NoError(t, err)
+
+	prevExe := ExeSqlInBgSes
+	previous := NewBackgroundExec
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		releaseAll()
+		wg.Wait()
+		NewBackgroundExec = previous
+		ExeSqlInBgSes = prevExe
+	})
+
+	ExeSqlInBgSes = func(context.Context, BackgroundExec, string) ([]ExecResult, error) {
+		return []ExecResult{renameRows(
+			[]interface{}{ConnectionControlFailedConnectionsThreshold, "3"},
+			[]interface{}{ConnectionControlMaxConnectionDelay, "1000"},
+			[]interface{}{DefaultPasswordLifetime, "0"},
+		)}, nil
+	}
+
+	tenantSQL, err := getSqlForCheckTenant(context.Background(), "tenant")
+	require.NoError(t, err)
+	userSQL, err := getSqlForPasswordOfUser(context.Background(), "alice")
+	require.NoError(t, err)
+	roleSQL, err := getSqlForRoleIdOfRole(context.Background(), publicRoleName)
+	require.NoError(t, err)
+	membershipSQL, err := getSqlForRoleOfUser(context.Background(), userID, publicRoleName)
+	require.NoError(t, err)
+
+	NewBackgroundExec = func(_ context.Context, _ FeSession, _ ...*BackgroundExecOption) BackgroundExec {
+		authTxnStarted.Add(1)
+		activePassMu.RLock()
+		pass := currentPassword
+		activePassMu.RUnlock()
+
+		bh := newBackgroundExecTest()
+		bh.sql2result[tenantSQL] = renameRows([]interface{}{int64(accountID), "tenant", "open", uint64(1), "", "1.0.0"})
+		bh.sql2result[userSQL] = newMrsForPasswordOfUser([][]interface{}{{int64(userID), pass, int64(publicRoleID)}})
+		bh.sql2result[roleSQL] = renameRows([]interface{}{int64(publicRoleID)})
+		bh.sql2result[membershipSQL] = renameRows([]interface{}{int64(publicRoleID)})
+		bh.sql2result[loginUserStateSQL(userID, false)] = renameRows([]interface{}{userStatusUnlock, uint64(0), time.Now().UTC().Format("2006-01-02 15:04:05")})
+		bh.sql2result[loginUserStateSQL(userID, true)] = renameRows([]interface{}{time.Now().UTC().Format("2006-01-02 15:04:05")})
+		return bh
+	}
+
+	rm := &RoutineManager{
+		accountRoutine: &AccountRoutineManager{
+			accountId2Routine: make(map[int64]map[*Routine]uint64),
+		},
+	}
+
+	type loginResult struct {
+		useNew bool
+		psw    []byte
+		err    error
+	}
+	results := make(chan loginResult, totalLogins)
+	for i := range totalLogins {
+		useNew := i%2 == 0
+		candidate := oldPass
+		if useNew {
+			candidate = newPass
+		}
+		candidateHash, err := GetPassWord(HashPassWordWithByte([]byte(candidate)))
+		require.NoError(t, err)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			routine := &Routine{}
+			routine.protocol.Store(&holder[MysqlRrWr]{value: &MysqlProtocolImpl{}})
+			ses := &Session{
+				feSessionImpl: feSessionImpl{service: service},
+				rt:            routine,
+				rm:            rm,
+				timestampMap:  make(map[TS]time.Time),
+			}
+			psw, err := ses.AuthenticateUser(
+				t.Context(),
+				"tenant:alice:public",
+				"",
+				candidateHash,
+				nil,
+				func(stored, _, authResp []byte) bool {
+					return bytes.Equal(stored, authResp)
+				},
+			)
+			results <- loginResult{useNew: useNew, psw: psw, err: err}
+		}()
+	}
+
+	for range totalLogins {
+		<-barrierEntered
+	}
+	require.Zero(t, authTxnStarted.Load(),
+		"no authentication transaction may begin before the read barrier completes")
+
+	// Rotate password during the disconnect/barrier wait window.
+	activePassMu.Lock()
+	currentPassword = HashPassWordWithByte([]byte(newPass))
+	activePassMu.Unlock()
+	releaseAll()
+	wg.Wait()
+
+	var oldFailed, newSucceeded int
+	for range totalLogins {
+		res := <-results
+		if res.useNew {
+			require.NoError(t, res.err)
+			require.Equal(t, expectedNewHash, res.psw)
+			newSucceeded++
+		} else {
+			require.Error(t, res.err)
+			require.True(t, isAuthenticationRejected(res.err))
+			code, state, _ := RewriteError(res.err, "tenant:alice")
+			require.Equal(t, moerr.ER_ACCESS_DENIED_ERROR, code)
+			require.Equal(t, "28000", state)
+			oldFailed++
+		}
+	}
+	require.Equal(t, totalLogins/2, oldFailed)
+	require.Equal(t, totalLogins/2, newSucceeded)
+	require.EqualValues(t, totalLogins, authTxnStarted.Load())
 }

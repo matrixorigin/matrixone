@@ -26,8 +26,7 @@ func TestDataStreamCreateExternalTable(t *testing.T) {
 	ctx := context.Background()
 
 	sql := "create external table t (col1 int, col2 timestamp, col3 varchar(100), col4 text) engine = datastream with ('server' = '127.0.0.1', 'port' = '4444', 'table' = 'src_t', 'recheck' = 'true')"
-	stmt, err := ParseOne(ctx, sql, 1)
-	require.NoError(t, err)
+	stmt := mustParseStatement(t, ctx, sql)
 	ct, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
 	require.NotNil(t, ct.DataStreamParam)
@@ -39,17 +38,14 @@ func TestDataStreamCreateExternalTable(t *testing.T) {
 	// format round-trip must reparse identically
 	formatted := tree.String(stmt, dialect.MYSQL)
 	require.Contains(t, formatted, "engine = datastream with (")
-	stmt2, err := ParseOne(ctx, formatted, 1)
-	require.NoError(t, err, formatted)
+	stmt2 := mustParseStatement(t, ctx, formatted)
 	require.Equal(t, formatted, tree.String(stmt2, dialect.MYSQL))
 
 	// no options form parses too (rejected later at DDL build time)
-	stmt3, err := ParseOne(ctx, "create external table t (a int) engine = datastream", 1)
-	require.NoError(t, err)
+	stmt3 := mustParseStatement(t, ctx, "create external table t (a int) engine = datastream")
 	require.NotNil(t, stmt3.(*tree.CreateTable).DataStreamParam)
 	require.Nil(t, stmt3.(*tree.CreateTable).DataStreamParam.Options)
 
 	// datastream stays usable as a regular identifier
-	_, err = ParseOne(ctx, "create table datastream (datastream int)", 1)
-	require.NoError(t, err)
+	mustParseStatement(t, ctx, "create table datastream (datastream int)")
 }

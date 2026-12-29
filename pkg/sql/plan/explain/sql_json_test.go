@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	planpkg "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/stretchr/testify/require"
@@ -171,13 +172,10 @@ func TestBuildSQLJSONPlanDoesNotTreatQualifiedPhysicalNameAsAlias(t *testing.T) 
 		StmtType: plan.Query_SELECT,
 		Steps:    []int32{0},
 		Nodes: []*plan.Node{{
-			NodeId:   7,
-			NodeType: plan.Node_TABLE_SCAN,
-			TableDef: &plan.TableDef{DbName: "db", Name: "source", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
-			ProjectList: []*plan.Expr{{
-				Typ:  plan.Type{Id: int32(types.T_int32)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "db.source.id"}},
-			}},
+			NodeId:      7,
+			NodeType:    plan.Node_TABLE_SCAN,
+			TableDef:    &plan.TableDef{DbName: "db", Name: "source", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
+			ProjectList: []*plan.Expr{plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, "db.source.id")},
 		}},
 	})
 	require.NoError(t, err)
@@ -199,13 +197,10 @@ func TestBuildSQLJSONPlanPreservesCommonNodeSemantics(t *testing.T) {
 		StmtType: plan.Query_SELECT,
 		Steps:    []int32{0},
 		Nodes: []*plan.Node{{
-			NodeId:   1,
-			NodeType: plan.Node_TABLE_SCAN,
-			TableDef: &plan.TableDef{DbName: "db", Name: "t", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
-			ProjectList: []*plan.Expr{{
-				Typ:  plan.Type{Id: int32(types.T_int32)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "t.id"}},
-			}},
+			NodeId:          1,
+			NodeType:        plan.Node_TABLE_SCAN,
+			TableDef:        &plan.TableDef{DbName: "db", Name: "t", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
+			ProjectList:     []*plan.Expr{plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, "t.id")},
 			FilterList:      []*plan.Expr{sqlJSONTestInt32(1)},
 			BlockFilterList: []*plan.Expr{sqlJSONTestInt32(2)},
 			Limit:           sqlJSONTestInt32(3),
@@ -645,13 +640,10 @@ func TestResolveUpdateProducerOutputs(t *testing.T) {
 func TestBuildSQLJSONPlanUsesBoundAliasesForSelfJoin(t *testing.T) {
 	newScan := func(id int32, alias string) *plan.Node {
 		return &plan.Node{
-			NodeId:   id,
-			NodeType: plan.Node_TABLE_SCAN,
-			TableDef: &plan.TableDef{Name: "source", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
-			ProjectList: []*plan.Expr{{
-				Typ:  plan.Type{Id: int32(types.T_int32)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: alias + ".id"}},
-			}},
+			NodeId:      id,
+			NodeType:    plan.Node_TABLE_SCAN,
+			TableDef:    &plan.TableDef{Name: "source", Cols: []*plan.ColDef{sqlJSONTestColumn("id")}},
+			ProjectList: []*plan.Expr{plan.NewColExpr(plan.Type{Id: int32(types.T_int32)}, 0, 0, alias+".id")},
 		}
 	}
 	data, err := BuildSQLJSONPlan(context.Background(), &plan.Query{
@@ -680,12 +672,7 @@ func TestBuildSQLJSONPlanUsesBoundAliasesForSelfJoin(t *testing.T) {
 }
 
 func sqlJSONTestInt32(value int32) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_int32)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_I32Val{I32Val: value},
-		}},
-	}
+	return plan.NewLiteralExpr(plan.Type{Id: int32(types.T_int32)}, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: value}})
 }
 
 func TestBuildSQLJSONPlanRejectsInvalidReachability(t *testing.T) {
@@ -967,7 +954,7 @@ func buildPlannerSQLJSONNodes(t *testing.T, sql string) []sqlJSONNode {
 	t.Helper()
 	stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 	require.NoError(t, err)
-	query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
+	query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t))).Optimize(stmt, false, nil)
 	require.NoError(t, err)
 	data, err := BuildSQLJSONPlan(t.Context(), query)
 	require.NoError(t, err)

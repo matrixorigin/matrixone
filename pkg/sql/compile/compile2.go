@@ -155,6 +155,7 @@ func (c *Compile) Compile(
 	queryPlan *plan.Plan,
 	resultWriteBack func(batch *batch.Batch, crs *perfcounter.CounterSet) error) (err error) {
 	// A pooled Compile may be reused after any previous terminal path.
+	c.releaseWitness()
 	c.releaseAdaptiveDOPSlot()
 	c.queryNCPU = 0
 	// statistical information record and trace.
@@ -171,6 +172,7 @@ func (c *Compile) Compile(
 		}
 		if err != nil {
 			c.discardLoadPromotionRanges()
+			c.releaseWitness()
 			c.releaseAdaptiveDOPSlot()
 		}
 		c.loadPromotionRangeRetry = nil
@@ -296,9 +298,8 @@ func (c *Compile) Compile(
 	if restorePreparedLimit != nil {
 		defer restorePreparedLimit()
 	}
-	if restore := c.clearNullAwareWithoutFullConsumer(queryPlan.GetQuery()); restore != nil {
-		defer restore()
-	}
+	c.planNullAwareConsumers(queryPlan.GetQuery())
+	defer func() { c.nullAwarePlain = nil }()
 	if offloaded, offloadErr := c.tryCompileSiriusRead(c.proc.GetTopContext(), queryPlan); offloadErr != nil {
 		return offloadErr
 	} else if offloaded {
@@ -475,6 +476,7 @@ func expressionsContainUnresolvedFullText(expressions []*plan.Expr) bool {
 
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
+	defer c.releaseWitness()
 	defer c.releaseAdaptiveDOPSlot()
 	defer func() { err = process.UnwrapPipelineFailure(err) }()
 	defer c.discardLoadPromotionRanges()

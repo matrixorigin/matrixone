@@ -29,12 +29,7 @@ import (
 )
 
 func TestPrimaryKeyGroupEliminationUnlocksScanLimit(t *testing.T) {
-	logical, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"select empno, count(*) from constraint_test.emp group by empno limit 10",
-	)
-	require.NoError(t, err)
+	logical := mustPlanSQL(t, "select empno, count(*) from constraint_test.emp group by empno limit 10")
 
 	query := logical.GetQuery()
 	require.NotNil(t, query)
@@ -47,7 +42,7 @@ func TestPrimaryKeyGroupEliminationUnlocksScanLimit(t *testing.T) {
 }
 
 func TestNotNullUniqueGroupEliminationUnlocksScanLimit(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")]
 	require.NotNil(t, table)
 	var unique *planpb.IndexDef
@@ -66,12 +61,7 @@ func TestNotNullUniqueGroupEliminationUnlocksScanLimit(t *testing.T) {
 		table.Cols[pos].Typ.NotNullable = true
 	}
 
-	logical, err := runOneStmt(
-		optimizer,
-		t,
-		"select deptno, mgr, count(*) from constraint_test.emp group by deptno, mgr limit 10",
-	)
-	require.NoError(t, err)
+	logical := mustPlan(t, optimizer, "select deptno, mgr, count(*) from constraint_test.emp group by deptno, mgr limit 10")
 
 	query := logical.GetQuery()
 	require.False(t, reachableNodeType(query, planpb.Node_AGG))
@@ -108,7 +98,7 @@ func TestNotNullUniqueGroupEliminationFailsClosed(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")]
 			require.NotNil(t, table)
 			var unique *planpb.IndexDef
@@ -130,8 +120,7 @@ func TestNotNullUniqueGroupEliminationFailsClosed(t *testing.T) {
 				test.configure(table, unique)
 			}
 
-			logical, err := runOneStmt(optimizer, t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlan(t, optimizer, test.sql)
 			query := logical.GetQuery()
 			require.True(t, reachableNodeType(query, planpb.Node_AGG))
 			scan := firstReachableNode(query, planpb.Node_TABLE_SCAN)
@@ -142,17 +131,12 @@ func TestNotNullUniqueGroupEliminationFailsClosed(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationSupportsSingleRowAggregates(t *testing.T) {
-	logical, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		`select empno,
+	logical := mustPlanSQL(t, `select empno,
 		        count(comm), sum(sal), avg(sal), min(ename), max(ename),
 		        any_value(job)
 		   from constraint_test.emp
 		  group by empno
-		  limit 7`,
-	)
-	require.NoError(t, err)
+		  limit 7`)
 
 	query := logical.GetQuery()
 	require.False(t, reachableNodeType(query, planpb.Node_AGG))
@@ -163,28 +147,18 @@ func TestPrimaryKeyGroupEliminationSupportsSingleRowAggregates(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationRemapsAggregateReferencesInExpressionLists(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "select list",
-			sql:  "select empno, count(*) in (count(*), sum(empno)) from constraint_test.emp group by empno limit 1",
-		},
-		{
-			name: "order by",
-			sql:  "select empno from constraint_test.emp group by empno order by count(*) in (count(*), sum(empno)) limit 1",
-		},
-		{
-			name: "having",
-			sql:  "select empno from constraint_test.emp group by empno having count(*) in (count(*), sum(empno)) limit 1",
-		},
+	tests := []namedSQL{
+		{"select list",
+			"select empno, count(*) in (count(*), sum(empno)) from constraint_test.emp group by empno limit 1"},
+		{"order by",
+			"select empno from constraint_test.emp group by empno order by count(*) in (count(*), sum(empno)) limit 1"},
+		{"having",
+			"select empno from constraint_test.emp group by empno having count(*) in (count(*), sum(empno)) limit 1"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 
 			query := logical.GetQuery()
 			require.NotNil(t, query)
@@ -234,8 +208,7 @@ func TestPrimaryKeyGroupEliminationRequiresExactSingleRowAggregateLaw(t *testing
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 			require.Equal(t, test.wantAgg, reachableNodeType(logical.GetQuery(), planpb.Node_AGG))
 		})
 	}
@@ -271,8 +244,7 @@ func TestPrimaryKeyGroupEliminationRequiresTruncationSafeExpressions(t *testing.
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 			query := logical.GetQuery()
 			require.Equal(t, test.wantAgg, reachableNodeType(query, planpb.Node_AGG))
 
@@ -333,8 +305,7 @@ func TestPrimaryKeyGroupEliminationRequiresTruncationSafeScanPredicates(t *testi
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 			query := logical.GetQuery()
 			require.Equal(t, test.wantAgg, reachableNodeType(query, planpb.Node_AGG))
 
@@ -403,7 +374,7 @@ func TestPrimaryKeyGroupEliminationRequiresTotalResolvedComparisons(t *testing.T
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")]
 			require.NotNil(t, table)
 			// Keep the plan on the direct table-scan path whose predicate owner and
@@ -421,8 +392,7 @@ func TestPrimaryKeyGroupEliminationRequiresTotalResolvedComparisons(t *testing.T
 				require.True(t, found, "missing mock column %s", name)
 			}
 
-			logical, err := runOneStmt(optimizer, t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlan(t, optimizer, test.sql)
 			query := logical.GetQuery()
 			require.Equal(t, test.wantAgg, reachableNodeType(query, planpb.Node_AGG))
 
@@ -462,8 +432,7 @@ func TestPrimaryKeyGroupEliminationRequiresTruncationSafeHavingPredicates(t *tes
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 			query := logical.GetQuery()
 			require.Equal(t, test.wantAgg, reachableNodeType(query, planpb.Node_AGG))
 			if test.wantAgg {
@@ -568,7 +537,7 @@ func TestSingleRowCastIsTotal(t *testing.T) {
 }
 
 func TestSingleRowAggregateExprRequiresWellTypedReplacement(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	builder := &QueryBuilder{compCtx: optimizer.CurrentContext()}
 	intType := planpb.Type{Id: int32(types.T_int64), NotNullable: true}
 	int32Type := planpb.Type{Id: int32(types.T_int32)}
@@ -576,22 +545,10 @@ func TestSingleRowAggregateExprRequiresWellTypedReplacement(t *testing.T) {
 	functionExpr := func(name string, resultType planpb.Type, args ...*planpb.Expr) *planpb.Expr {
 		functionID, ok := singleRowAggregateFunctionID(name)
 		require.True(t, ok)
-		return &planpb.Expr{
-			Typ: resultType,
-			Expr: &planpb.Expr_F{F: &planpb.Function{
-				Func: &planpb.ObjectRef{
-					ObjName: name,
-					Obj:     function.EncodeOverloadID(functionID, 0),
-				},
-				Args: args,
-			}},
-		}
+		return planpb.NewFunctionExpr(resultType, &planpb.ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(functionID, 0)}, args)
 	}
 
-	starCountArg := &planpb.Expr{
-		Typ:  intType,
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}}},
-	}
+	starCountArg := planpb.NewLiteralExpr(intType, &planpb.Literal{Value: &planpb.Literal_I64Val{I64Val: 1}})
 	_, ok := builder.singleRowAggregateExpr(functionExpr("starcount", intType, starCountArg))
 	require.True(t, ok)
 	_, ok = builder.singleRowAggregateExpr(functionExpr("starcount", intType))
@@ -760,8 +717,7 @@ func TestPrimaryKeyGroupEliminationPreservesBoundedDemand(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 			query := logical.GetQuery()
 			require.False(t, reachableNodeType(query, planpb.Node_AGG))
 			scan := firstReachableNode(query, planpb.Node_TABLE_SCAN)
@@ -780,7 +736,7 @@ func TestPrimaryKeyGroupEliminationPreservesBoundedDemand(t *testing.T) {
 
 func TestPrimaryKeyGroupEliminationSupportsPreparedBoundedDemand(t *testing.T) {
 	prepared, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
+		newTestOptimizer(t),
 		t,
 		"prepare pk_group_page from 'select empno, count(*) from constraint_test.emp group by empno limit ? offset ?'",
 	)
@@ -798,12 +754,7 @@ func TestPrimaryKeyGroupEliminationSupportsPreparedBoundedDemand(t *testing.T) {
 	require.Equal(t, "cast", scan.Offset.GetF().Func.ObjName)
 	require.Equal(t, int32(1), scan.Offset.GetF().Args[0].GetP().Pos)
 
-	prepared, err = runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"prepare pk_group_filter from 'select empno, count(*) from constraint_test.emp where empno in (?, ?) group by empno limit ?'",
-	)
-	require.NoError(t, err)
+	prepared = mustPlanSQL(t, "prepare pk_group_filter from 'select empno, count(*) from constraint_test.emp where empno in (?, ?) group by empno limit ?'")
 	query = prepared.GetDcl().GetPrepare().GetPlan().GetQuery()
 	require.NotNil(t, query)
 	require.True(t, reachableNodeType(query, planpb.Node_AGG),
@@ -816,12 +767,7 @@ func TestPrimaryKeyGroupEliminationSupportsPreparedBoundedDemand(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationKeepsAggregateFreeLegacyPathUnbounded(t *testing.T) {
-	logical, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"select empno from constraint_test.emp group by empno",
-	)
-	require.NoError(t, err)
+	logical := mustPlanSQL(t, "select empno from constraint_test.emp group by empno")
 	require.False(t, reachableNodeType(logical.GetQuery(), planpb.Node_AGG),
 		"the bounded-demand gate applies only to aggregate-bearing rewrites")
 }
@@ -883,8 +829,7 @@ func TestPrimaryKeyGroupEliminationRemovesProvenConstantOrder(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 
 			query := logical.GetQuery()
 			require.False(t, reachableNodeType(query, planpb.Node_AGG))
@@ -904,40 +849,22 @@ func TestPrimaryKeyGroupEliminationRemovesProvenConstantOrder(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationKeepsNonConstantOrObservableOrder(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "mixed row key",
-			sql:  "select empno, count(*) c from constraint_test.emp group by empno order by c, empno limit 10",
-		},
-		{
-			name: "nullable count",
-			sql:  "select empno, count(comm) c from constraint_test.emp group by empno order by c limit 10",
-		},
-		{
-			name: "row value aggregate",
-			sql:  "select empno, min(empno) c from constraint_test.emp group by empno order by c limit 10",
-		},
-		{
-			name: "varying sum",
-			sql:  "select empno, sum(sal) c from constraint_test.emp group by empno order by c limit 10",
-		},
-		{
-			name: "volatile expression",
-			sql:  "select empno, count(*) c from constraint_test.emp group by empno order by c + rand() limit 10",
-		},
-		{
-			name: "division by zero",
-			sql:  "select empno, count(*) c from constraint_test.emp group by empno order by c / 0 limit 10",
-		},
+	tests := []namedSQL{
+		{"mixed row key",
+			"select empno, count(*) c from constraint_test.emp group by empno order by c, empno limit 10"},
+		{"nullable count", "select empno, count(comm) c from constraint_test.emp group by empno order by c limit 10"},
+		{"row value aggregate",
+			"select empno, min(empno) c from constraint_test.emp group by empno order by c limit 10"},
+		{"varying sum", "select empno, sum(sal) c from constraint_test.emp group by empno order by c limit 10"},
+		{"volatile expression",
+			"select empno, count(*) c from constraint_test.emp group by empno order by c + rand() limit 10"},
+		{"division by zero",
+			"select empno, count(*) c from constraint_test.emp group by empno order by c / 0 limit 10"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 
 			query := logical.GetQuery()
 			require.True(t, reachableNodeType(query, planpb.Node_SORT))
@@ -950,12 +877,7 @@ func TestPrimaryKeyGroupEliminationKeepsNonConstantOrObservableOrder(t *testing.
 }
 
 func TestPrimaryKeyGroupEliminationKeepsPreparedOrderParameter(t *testing.T) {
-	prepared, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"prepare pk_group_order from 'select empno, count(*) c from constraint_test.emp group by empno order by c + ? limit 10'",
-	)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare pk_group_order from 'select empno, count(*) c from constraint_test.emp group by empno order by c + ? limit 10'")
 
 	query := prepared.GetDcl().GetPrepare().GetPlan().GetQuery()
 	require.NotNil(t, query)
@@ -966,12 +888,7 @@ func TestPrimaryKeyGroupEliminationKeepsPreparedOrderParameter(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationSupportsPreparedConstantOrderPagination(t *testing.T) {
-	prepared, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"prepare pk_group_order_page from 'select empno, count(*) c from constraint_test.emp group by empno order by c limit ? offset ?'",
-	)
-	require.NoError(t, err)
+	prepared := mustPlanSQL(t, "prepare pk_group_order_page from 'select empno, count(*) c from constraint_test.emp group by empno order by c limit ? offset ?'")
 
 	query := prepared.GetDcl().GetPrepare().GetPlan().GetQuery()
 	require.NotNil(t, query)
@@ -994,7 +911,7 @@ func TestPrimaryKeyGroupEliminationRejectsStandaloneIntervalOrder(t *testing.T) 
 	}
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ctx := newTestCompiler(t, false)
 			stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
@@ -1055,7 +972,7 @@ func TestConstantSingletonGroupSortRemovalPreservesRootAndBarriers(t *testing.T)
 
 	t.Run("unsupported constant type retains sort without panic", func(t *testing.T) {
 		builder, rewritten := newBuilder()
-		builder.compCtx = NewMockCompilerContext(false, newPlanTestProcess(t))
+		builder.compCtx = newTestCompiler(t, false)
 		builder.qry.Nodes[3].OrderBy[0].Expr = &planpb.Expr{
 			Typ: planpb.Type{Id: int32(types.T_interval)},
 			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{
@@ -1077,12 +994,7 @@ func TestConstantSingletonGroupSortRemovalPreservesRootAndBarriers(t *testing.T)
 }
 
 func TestPrimaryKeyGroupEliminationPreservesSQLCalcFoundRowsStream(t *testing.T) {
-	logical, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"select sql_calc_found_rows empno, count(*) c from constraint_test.emp group by empno order by c limit 10",
-	)
-	require.NoError(t, err)
+	logical := mustPlanSQL(t, "select sql_calc_found_rows empno, count(*) c from constraint_test.emp group by empno order by c limit 10")
 
 	query := logical.GetQuery()
 	require.False(t, reachableNodeType(query, planpb.Node_AGG),
@@ -1097,30 +1009,20 @@ func TestPrimaryKeyGroupEliminationPreservesSQLCalcFoundRowsStream(t *testing.T)
 }
 
 func TestPrimaryKeyGroupEliminationDoesNotCrossJoin(t *testing.T) {
-	logical, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		`select e.empno, count(*)
+	logical := mustPlanSQL(t, `select e.empno, count(*)
 		   from constraint_test.emp e
 		   join constraint_test.dept d on e.deptno = d.deptno
 		  group by e.empno
-		  limit 10`,
-	)
-	require.NoError(t, err)
+		  limit 10`)
 	require.True(t, reachableNodeType(logical.GetQuery(), planpb.Node_AGG))
 }
 
 func TestPrimaryKeyGroupEliminationDoesNotCrossSetOperation(t *testing.T) {
-	logical, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		`select * from (
+	logical := mustPlanSQL(t, `select * from (
 			select empno, count(*) c from constraint_test.emp group by empno
 			union all
 			select empno, count(*) c from constraint_test.emp group by empno
-		) u limit 1`,
-	)
-	require.NoError(t, err)
+		) u limit 1`)
 	require.Equal(t, 2, reachableNodeTypeCount(logical.GetQuery(), planpb.Node_AGG),
 		"outer bounded demand must not enter either UNION branch")
 }
@@ -1174,7 +1076,7 @@ func TestPrimaryKeyGroupEliminationDoesNotCrossSemanticFilters(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationRequiresCompleteCompositeKey(t *testing.T) {
-	optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+	optimizer := newTestOptimizer(t)
 	partsupp := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("tpch", "partsupp")]
 	require.NotNil(t, partsupp)
 	require.NotNil(t, partsupp.Pkey)
@@ -1196,15 +1098,10 @@ func TestPrimaryKeyGroupEliminationRequiresCompleteCompositeKey(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, reachableNodeType(logical.GetQuery(), planpb.Node_AGG))
 
-	logical, err = runOneStmt(
-		optimizer,
-		t,
-		`select ps_partkey, count(*)
+	logical = mustPlan(t, optimizer, `select ps_partkey, count(*)
 		   from tpch.partsupp
 		  group by ps_partkey
-		  limit 10`,
-	)
-	require.NoError(t, err)
+		  limit 10`)
 	require.True(t, reachableNodeType(logical.GetQuery(), planpb.Node_AGG))
 }
 
@@ -1220,24 +1117,15 @@ func TestPrimaryKeyGroupEliminationRequiresGroupingCompatiblePrimaryKey(t *testi
 			Id: int32(types.T_varchar), Width: 8, Charset: uint32(types.CharsetUTF8),
 		}},
 	}
-	queries := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "aggregate-bearing rewrite",
-			sql:  "select empno, count(*) from constraint_test.emp group by empno limit 1",
-		},
-		{
-			name: "aggregate-free rewrite",
-			sql:  "select empno from constraint_test.emp group by empno limit 1",
-		},
+	queries := []namedSQL{
+		{"aggregate-bearing rewrite", "select empno, count(*) from constraint_test.emp group by empno limit 1"},
+		{"aggregate-free rewrite", "select empno from constraint_test.emp group by empno limit 1"},
 	}
 
 	for _, primaryKeyType := range primaryKeyTypes {
 		for _, query := range queries {
 			t.Run(primaryKeyType.name+"/"+query.name, func(t *testing.T) {
-				optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+				optimizer := newTestOptimizer(t)
 				table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")]
 				require.NotNil(t, table)
 				require.NotNil(t, table.Pkey)
@@ -1253,8 +1141,7 @@ func TestPrimaryKeyGroupEliminationRequiresGroupingCompatiblePrimaryKey(t *testi
 				primaryKeyColumn.Typ = primaryKeyType.typ
 				table.Pkey.CompPkeyCol = primaryKeyColumn
 
-				logical, err := runOneStmt(optimizer, t, query.sql)
-				require.NoError(t, err)
+				logical := mustPlan(t, optimizer, query.sql)
 				queryPlan := logical.GetQuery()
 				require.True(t, reachableNodeType(queryPlan, planpb.Node_AGG),
 					"storage-distinct primary keys may still belong to one SQL group")
@@ -1356,7 +1243,7 @@ func TestOnlyFullGroupByRequiresGroupingCompatiblePrimaryKey(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			optimizer.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
 			table := optimizer.ctxt.tablesByQualifiedName[mockQualifiedTableName("constraint_test", "emp")]
 			require.NotNil(t, table)
@@ -1388,30 +1275,17 @@ func TestOnlyFullGroupByRequiresGroupingCompatiblePrimaryKey(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationPreservesInactiveGroupingSetsWithoutAggregates(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "rollup",
-			sql:  "select empno from constraint_test.emp group by rollup(empno) limit 10",
-		},
-		{
-			name: "cube",
-			sql:  "select empno from constraint_test.emp group by cube(empno) limit 10",
-		},
-		{
-			name: "grouping sets",
-			sql:  "select empno from constraint_test.emp group by grouping sets ((empno), ()) limit 10",
-		},
+	tests := []namedSQL{
+		{"rollup", "select empno from constraint_test.emp group by rollup(empno) limit 10"},
+		{"cube", "select empno from constraint_test.emp group by cube(empno) limit 10"},
+		{"grouping sets", "select empno from constraint_test.emp group by grouping sets ((empno), ()) limit 10"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			useLegacyGroupingSetPlan(t, optimizer)
-			logical, err := runOneStmt(optimizer, t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlan(t, optimizer, test.sql)
 			// Detail groups contain one input row per primary key; only the
 			// inactive grand-total branch needs an aggregate.
 			query := logical.GetQuery()
@@ -1427,12 +1301,7 @@ func TestPrimaryKeyGroupEliminationPreservesInactiveGroupingSetsWithoutAggregate
 		})
 	}
 
-	logical, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"select empno from constraint_test.emp group by empno limit 10",
-	)
-	require.NoError(t, err)
+	logical := mustPlanSQL(t, "select empno from constraint_test.emp group by empno limit 10")
 	require.False(t, reachableNodeType(logical.GetQuery(), planpb.Node_AGG))
 }
 
@@ -1445,10 +1314,9 @@ func TestPrimaryKeyRollupCountGuardFailsClosed(t *testing.T) {
 		"select empno from constraint_test.emp where cast(ename as signed)>0 group by rollup(empno) limit 10",
 	} {
 		t.Run(sql, func(t *testing.T) {
-			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			optimizer := newTestOptimizer(t)
 			useLegacyGroupingSetPlan(t, optimizer)
-			logical, err := runOneStmt(optimizer, t, sql)
-			require.NoError(t, err)
+			logical := mustPlan(t, optimizer, sql)
 			require.Equal(t, 2, reachableNodeTypeCount(logical.GetQuery(), planpb.Node_AGG))
 		})
 	}
@@ -1513,63 +1381,38 @@ func TestPrimaryKeyRollupCountGuardMetadata(t *testing.T) {
 }
 
 func TestPrimaryKeyGroupEliminationFailsClosed(t *testing.T) {
-	tests := []struct {
-		name string
-		sql  string
-	}{
-		{
-			name: "missing primary key",
-			sql:  "select deptno, count(*) from constraint_test.emp group by deptno limit 10",
-		},
-		{
-			name: "distinct aggregate",
-			sql:  "select empno, count(distinct deptno) from constraint_test.emp group by empno limit 10",
-		},
-		{
-			name: "unsupported aggregate",
-			sql:  "select empno, group_concat(ename) from constraint_test.emp group by empno limit 10",
-		},
-		{
-			name: "unbounded aggregate keeps established plan",
-			sql:  "select empno, count(*) from constraint_test.emp group by empno",
-		},
-		{
-			name: "grouping family stays atomic",
-			sql:  "select empno, count(*) from constraint_test.emp group by cube(empno) limit 10",
-		},
+	tests := []namedSQL{
+		{"missing primary key", "select deptno, count(*) from constraint_test.emp group by deptno limit 10"},
+		{"distinct aggregate",
+			"select empno, count(distinct deptno) from constraint_test.emp group by empno limit 10"},
+		{"unsupported aggregate",
+			"select empno, group_concat(ename) from constraint_test.emp group by empno limit 10"},
+		{"unbounded aggregate keeps established plan",
+			"select empno, count(*) from constraint_test.emp group by empno"},
+		{"grouping family stays atomic",
+			"select empno, count(*) from constraint_test.emp group by cube(empno) limit 10"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logical, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, test.sql)
-			require.NoError(t, err)
+			logical := mustPlanSQL(t, test.sql)
 			require.True(t, reachableNodeType(logical.GetQuery(), planpb.Node_AGG))
 		})
 	}
 }
 
 func TestPrimaryKeyGroupEliminationPreservesHavingSemantics(t *testing.T) {
-	logical, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		"select empno, sum(sal) from constraint_test.emp group by empno having sum(sal) > 100 limit 10",
-	)
-	require.NoError(t, err)
+	logical := mustPlanSQL(t, "select empno, sum(sal) from constraint_test.emp group by empno having sum(sal) > 100 limit 10")
 	require.False(t, reachableNodeType(logical.GetQuery(), planpb.Node_AGG))
 }
 
 func TestPrimaryKeyGroupEliminationPreservesCombinedWhereAndHavingSemantics(t *testing.T) {
-	logical, err := runOneStmt(
-		NewMockOptimizer(false, newPlanTestProcess(t)),
-		t,
-		`select empno, sum(sal)
+	logical := mustPlanSQL(t, `select empno, sum(sal)
 		   from constraint_test.emp
 		  where deptno > 0
 		  group by empno
 		 having sum(sal) > 100
-		  limit 1 offset 1`,
-	)
-	require.NoError(t, err)
+		  limit 1 offset 1`)
 	query := logical.GetQuery()
 	require.False(t, reachableNodeType(query, planpb.Node_AGG))
 	scan := firstReachableNode(query, planpb.Node_TABLE_SCAN)

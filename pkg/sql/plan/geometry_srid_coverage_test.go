@@ -101,13 +101,7 @@ func TestGeometrySRIDRuntimeValueMatrix(t *testing.T) {
 }
 
 func geometrySRIDFunctionExpr(name string, args ...*planpb.Expr) *planpb.Expr {
-	return &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_geometry)},
-		Expr: &planpb.Expr_F{F: &planpb.Function{
-			Func: &planpb.ObjectRef{ObjName: name},
-			Args: args,
-		}},
-	}
+	return planpb.NewFunctionExpr(planpb.Type{Id: int32(types.T_geometry)}, &planpb.ObjectRef{ObjName: name}, args)
 }
 
 func geometrySRIDParamExpr(pos int32) *planpb.Expr {
@@ -152,17 +146,15 @@ func TestGeometrySRIDBinderBoundaryCases(t *testing.T) {
 	_, defined := decodeGeometrySRIDWidth(got.Typ.Width)
 	require.False(t, defined)
 
-	got, err = BindFuncExprImplByPlanExpr(ctx, "st_geomfromtext", []*planpb.Expr{text(true), numeric(-1)})
-	require.NoError(t, err)
+	got = mustBindFunction(t, ctx, "st_geomfromtext", []*planpb.Expr{text(true), numeric(-1)})
 	_, defined = decodeGeometrySRIDWidth(got.Typ.Width)
 	require.False(t, defined)
 
 	_, err = BindFuncExprImplByPlanExpr(ctx, "st_geomfromtext", []*planpb.Expr{text(false), {Typ: planpb.Type{Id: int32(types.T_float64)}, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Dval{Dval: 1.5}}}}})
 	require.Error(t, err)
-	setter, err := BindFuncExprImplByPlanExpr(ctx, "st_srid", []*planpb.Expr{
+	setter := mustBindFunction(t, ctx, "st_srid", []*planpb.Expr{
 		{Typ: *geometryPlanType(types.T_geometry, "POINT", 0, false)}, numeric(4326),
 	})
-	require.NoError(t, err)
 	srid, defined := decodeGeometrySRIDWidth(setter.Typ.Width)
 	require.True(t, defined)
 	require.Equal(t, uint32(4326), srid)
@@ -171,8 +163,7 @@ func TestGeometrySRIDBinderBoundaryCases(t *testing.T) {
 	// text constructors must retain their bind-time constant contract.
 	_, err = BindFuncExprImplByPlanExpr(ctx, "st_geomfromtext", []*planpb.Expr{text(false), geometrySRIDParamExpr(0)})
 	require.Error(t, err)
-	_, err = BindFuncExprImplByPlanExpr(ctx, "st_srid", []*planpb.Expr{{Typ: *geometryPlanType(types.T_geometry, "POINT", 0, false)}, geometrySRIDParamExpr(0)})
-	require.NoError(t, err)
+	mustBindFunction(t, ctx, "st_srid", []*planpb.Expr{{Typ: *geometryPlanType(types.T_geometry, "POINT", 0, false)}, geometrySRIDParamExpr(0)})
 }
 
 func TestGeometrySRIDNumericLimitsRemainExplicit(t *testing.T) {

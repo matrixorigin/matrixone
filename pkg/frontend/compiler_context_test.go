@@ -67,9 +67,7 @@ func (c sequenceShowContext) Resolve(db, name string, snapshot *plan2.Snapshot, 
 }
 
 func TestSequenceShowSession(t *testing.T) {
-	fs := testutil.NewFS(nil)
-	t.Cleanup(func() { fs.Close(context.Background()) })
-	proc := testutil.NewProcess(t, testutil.WithFileService(fs))
+	proc := testutil.NewPlanProcess(t)
 	mock := plan2.NewMockCompilerContext(false, proc)
 	client := func(program string) *Session {
 		ses := &Session{}
@@ -233,8 +231,7 @@ func TestResolveUdfBindsExactPythonRevisionAndNamespace(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 0)
 	ses := &Session{feSessionImpl: feSessionImpl{}}
 	ses.SetAccountId(0)
-	background := &backgroundExecTestWithHistory{}
-	background.init()
+	background := newBackgroundExecTest()
 	previousNewBackgroundExec := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
 		return background
@@ -288,17 +285,16 @@ func TestResolveUdfBindsExactPythonRevisionAndNamespace(t *testing.T) {
 	require.Equal(t, body, resolved.Body)
 	require.False(t, resolved.LegacyPower)
 	require.Equal(t, []types.Type{types.T_int64.ToType()}, resolved.ArgsType)
-	require.Contains(t, background.executedSqls, candidateSQL)
-	require.Contains(t, background.executedSqls, pythonRevisionCatalogSQL(nil, 44))
-	require.Contains(t, background.executedSqls, namespaceSQL)
+	require.Contains(t, background.executedSQLs, candidateSQL)
+	require.Contains(t, background.executedSQLs, pythonRevisionCatalogSQL(nil, 44))
+	require.Contains(t, background.executedSQLs, namespaceSQL)
 }
 
 func TestResolveUdfKeepsLegacySQLRoutineReadableWithoutRevisionCatalog(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 0)
 	ses := &Session{feSessionImpl: feSessionImpl{}}
 	ses.SetAccountId(0)
-	background := &backgroundExecTestWithHistory{}
-	background.init()
+	background := newBackgroundExecTest()
 	previousNewBackgroundExec := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
 		return background
@@ -321,15 +317,14 @@ func TestResolveUdfKeepsLegacySQLRoutineReadableWithoutRevisionCatalog(t *testin
 	require.Equal(t, "sql", resolved.Language)
 	require.Zero(t, resolved.Revision, "a legacy SQL definition stays on its existing body while the shared revision table is absent")
 	require.Equal(t, []types.Type{types.T_int64.ToType()}, resolved.ArgsType)
-	require.Contains(t, background.executedSqls, "select active_revision, namespace_version, security_type from mo_catalog.mo_user_defined_function where function_id = 52;")
+	require.Contains(t, background.executedSQLs, "select active_revision, namespace_version, security_type from mo_catalog.mo_user_defined_function where function_id = 52;")
 }
 
 func TestResolveUdfDecodesActiveSQLPowerRevision(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), 0)
 	ses := &Session{feSessionImpl: feSessionImpl{}}
 	ses.SetAccountId(0)
-	background := &backgroundExecTestWithHistory{}
-	background.init()
+	background := newBackgroundExecTest()
 	previousNewBackgroundExec := NewBackgroundExec
 	NewBackgroundExec = func(context.Context, FeSession, ...*BackgroundExecOption) BackgroundExec {
 		return background
@@ -436,8 +431,7 @@ func TestSubscriptionMetadataEnumerationObservesCancellation(t *testing.T) {
 	require.ErrorIs(t, err, wantErr)
 	require.Nil(t, metas)
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	visible, err := getVisibleSubscriptionMetadata(ctx, bh, []*pbplan.SubscriptionMeta{{
 		SubName: "sub_db",
 	}}, defines.MORPCVersion41)
@@ -481,8 +475,7 @@ func TestActiveSubscriptionMetadataCandidatesAreBoundedAtCatalogQuery(t *testing
 				test.maxCandidates+1,
 			)
 			candidates := subscriptionCandidateResult(test.rowCount, test.modernCatalog)
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[columnCheckSQL] = columnExists
 			bh.sql2result[candidateSQL] = candidates
 
@@ -574,8 +567,7 @@ func TestLegacySubscriptionMetadataResolvesPublisherAccountAtCatalogBoundary(t *
 		" and sub_account_id = 7 and status = 0 and sub_name is not null and sub_name <> '' limit 2"
 	lookupSQL := subscriptionPublisherAccountLookupSQL([]string{"publisher"})
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[columnCheckSQL] = &MysqlResultSet{}
 	bh.sql2result[candidateSQL] = subscriptionCandidateResult(1, false)
 	bh.sql2result[lookupSQL] = subscriptionPublisherAccountResult(
@@ -635,8 +627,7 @@ func TestLegacySubscriptionMetadataPublisherResolutionFailsClosed(t *testing.T) 
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			lookupSQL := subscriptionPublisherAccountLookupSQL([]string{"publisher"})
-			bh := &backgroundExecTest{}
-			bh.init()
+			bh := newBackgroundExecTest()
 			bh.sql2result[lookupSQL] = subscriptionPublisherAccountResult(test.lookupRows...)
 			subInfos := []*pubsub.SubInfo{{
 				SubName: "sub_db", PubAccountName: "publisher",
@@ -680,8 +671,7 @@ func TestLegacySubscriptionMetadataPublisherResolutionIsBatched(t *testing.T) {
 	}
 	secondRows := [][]interface{}{{int64(publisherCount), secondBatch[0]}}
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[firstSQL] = subscriptionPublisherAccountResult(firstRows...)
 	bh.sql2result[secondSQL] = subscriptionPublisherAccountResult(secondRows...)
 
@@ -720,8 +710,7 @@ func TestLegacySubscriptionMetadataPublisherResolutionDoesNotPartiallyMutateAcro
 		firstRows = append(firstRows, []interface{}{int64(i + 1), accountName})
 	}
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[firstSQL] = subscriptionPublisherAccountResult(firstRows...)
 	bh.sql2result[secondSQL] = subscriptionPublisherAccountResult()
 
@@ -740,8 +729,7 @@ func TestLegacySubscriptionMetadataPublisherResolutionObservesCancellation(t *te
 	wantErr := errors.New("stop legacy publisher identity resolution")
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(wantErr)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	err := resolveMissingSubscriptionPublisherAccountIDs(ctx, bh, []*pubsub.SubInfo{{
 		SubName: "sub_db", PubAccountName: "publisher",
 	}})
@@ -771,8 +759,7 @@ func TestGetVisibleSubscriptionMetadata(t *testing.T) {
 	result.AddRow([]interface{}{"table_visible", int64(1), uint64(0)})
 	result.AddRow([]interface{}{"unknown", int64(1), uint64(0)})
 
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	bh.sql2result[query] = result
 	got, err := getVisibleSubscriptionMetadata(
 		context.Background(), bh, metas, defines.MORPCVersion41,

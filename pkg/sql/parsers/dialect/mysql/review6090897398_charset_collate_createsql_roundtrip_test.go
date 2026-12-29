@@ -79,8 +79,7 @@ func TestReview6090QuotedCharsetCollateCreatesqlRoundtrip(t *testing.T) {
 	roundtrip(t,
 		"create table t_quoted_plain (a int) charset 'utf8mb4' collate 'utf8mb4_bin'",
 		"utf8mb4", "utf8mb4_bin")
-	bareCtl, berr := ParseOne(ctx, "create table t_bare (a int) charset utf8mb4 collate utf8mb4_bin", 1)
-	require.NoError(t, berr)
+	bareCtl := mustParseStatement(t, ctx, "create table t_bare (a int) charset utf8mb4 collate utf8mb4_bin")
 	require.Contains(t, tree.String(bareCtl.(*tree.CreateTable), dialect.MYSQL),
 		"charset = utf8mb4 Collate = utf8mb4_bin",
 		"an ident-origin option keeps its established render (the separable collate table option keeps its historical Collate form)")

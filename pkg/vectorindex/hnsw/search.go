@@ -33,6 +33,7 @@ import (
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
+	usearch "github.com/unum-cloud/usearch/golang"
 )
 
 var runSql = sqlexec.RunSql
@@ -49,7 +50,7 @@ type HnswSearch[T types.ArrayElement] struct {
 	ThreadsSearch int64
 
 	// Generation captured at Load for the cross-CN cache freshness check (IsStale): a CONTENT
-	// fingerprint over the per-model file checksums (MD5s) plus the model-row count — see
+	// fingerprint over the per-model file checksums and key encodings plus the model-row count — see
 	// hnswGenerationSql. loadedFp moves on ANY content change (CDC append/delete rewrites a model
 	// file, REBUILD/MERGE, or a model emptied) and is clock-independent, so it survives an
 	// intermediate empty state that a timestamp-based generation could not. cnUUID/accountID re-query
@@ -148,6 +149,40 @@ func (s *HnswSearch[T]) Search(sqlproc *sqlexec.SqlProcess, anyquery any, rt vec
 	return s.searchOnce(sqlproc, query, indexCounts, limit, rt.Membership, exact, rt.OrigFuncName)
 }
 
+type scorePrecision uint8
+
+const (
+	floatScores scorePrecision = iota
+	byteScores
+	wideByteScores
+)
+
+// Native byte ranking uses integral keys. Up to 2^24 float32 slots are
+// exact, but SQL still needs a double square root. Above that bound even
+// the raw score must cross the shard boundary in a wide slot.
+func searchPrecision[T types.ArrayElement](q []T, cfg usearch.IndexConfig, bounds QuantizeBounds) scorePrecision {
+	if !NeedsQuantizeBounds(cfg.Quantization) || !storedAsIs(q, cfg.Quantization, bounds) {
+		return floatScores
+	}
+	// Both signed and unsigned L2 differences can span the full byte.
+	maxTerm := 255 * 255
+	switch cfg.Metric {
+	case usearch.InnerProduct:
+		// Both dot and 1-dot must fit. The most negative signed product
+		// has magnitude 128*127, leaving room for the extra one.
+		if cfg.Quantization == usearch.I8 {
+			maxTerm = 128 * 128
+		}
+	case usearch.L2sq:
+	default:
+		return floatScores
+	}
+	if len(q) > (1<<24)/maxTerm {
+		return wideByteScores
+	}
+	return byteScores
+}
+
 // searchOnce searches every sub-index for its nearest limit keys that membership holds
 // (every key when membership is nil) and returns the global best limit, nearest first.
 func (s *HnswSearch[T]) searchOnce(
@@ -172,6 +207,8 @@ func (s *HnswSearch[T]) searchOnce(
 		hlimit = uint(math.MaxInt)
 	}
 	heap := vectorindex.NewSearchResultSafeHeap(int(hlimit))
+	// LoadModels assigns the same quantization bounds to every shard.
+	precision := searchPrecision(query, s.Idxcfg.Usearch, s.Indexes[0].Bounds)
 
 	nthread := int(vectorindex.GetConcurrency(0))
 	if nthread > len(s.Indexes) {
@@ -188,13 +225,13 @@ func (s *HnswSearch[T]) searchOnce(
 					return ctx.Err()
 				}
 
-				keys, distances, err2 := subindex[j].SearchWithMembership(query, indexLimits[start+j], membership, exact)
+				keys, scores, err2 := subindex[j].searchShard(query, indexLimits[start+j], membership, exact, precision == wideByteScores)
 				if err2 != nil {
 					return err2
 				}
 
 				for k := range keys {
-					heap.Push(&vectorindex.SearchResult{Id: int64(keys[k]), Distance: float64(distances[k])})
+					heap.Push(&vectorindex.SearchResult{Id: int64(keys[k]), Distance: scores.at(k)})
 				}
 			}
 			return
@@ -208,6 +245,11 @@ func (s *HnswSearch[T]) searchOnce(
 	// buffers back-to-front to produce ascending (nearest-first) order.
 	n := heap.Len()
 	reskeys := make([]int64, n)
+	origMetric := metric.DistFuncNameToMetricType[origFuncName]
+	transform := metric.DistanceTransformHnsw
+	if precision != floatScores {
+		transform = metric.DistanceTransformHnsw64
+	}
 	resdistances := make([]float64, n)
 	for i := n - 1; i >= 0; i-- {
 		srif := heap.Pop()
@@ -216,8 +258,7 @@ func (s *HnswSearch[T]) searchOnce(
 			return nil, nil, moerr.NewInternalError(sqlproc.GetContext(), "heap return key is not int64")
 		}
 		reskeys[i] = sr.Id
-		sr.Distance = metric.DistanceTransformHnsw(sr.Distance, metric.DistFuncNameToMetricType[origFuncName], s.Idxcfg.Usearch.Metric)
-		resdistances[i] = sr.Distance
+		resdistances[i] = transform(sr.Distance, origMetric, s.Idxcfg.Usearch.Metric)
 	}
 
 	// usearch returns the distance as float32 (usearch_distance_t), so a float64 base whose distance
@@ -258,7 +299,7 @@ func (s *HnswSearch[T]) Contains(key int64) (bool, error) {
 	defer s.unlock()
 
 	for _, idx := range s.Indexes {
-		found, err := idx.Index.Contains(uint64(key))
+		found, err := idx.Contains(key)
 		if err != nil {
 			return false, err
 		}

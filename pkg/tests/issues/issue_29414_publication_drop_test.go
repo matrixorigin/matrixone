@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,14 +40,11 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 
-		cn0, err := cluster.GetCNService(0)
-		require.NoError(t, err)
-		cn1, err := cluster.GetCNService(1)
-		require.NoError(t, err)
+		cn0 := testutils.RequireCN(t, cluster, 0)
+		cn1 := testutils.RequireCN(t, cluster, 1)
 		openDB := func(t *testing.T, port int64, user string) *sql.DB {
 			t.Helper()
-			db, openErr := sql.Open("mysql", fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, port))
-			require.NoError(t, openErr)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("%s:111@tcp(127.0.0.1:%d)/", user, port))
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
 			return db
 		}
@@ -68,7 +66,7 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 			execSQLMaybe(t, ctx, sys0, "drop publication if exists issue_29414_pub_"+arm)
 		}
 		execSQLMaybe(t, ctx, sys0, "drop account if exists `"+accountName+"`")
-		execSQLRequire(t, ctx, sys0,
+		testutils.RequireExec(t, ctx, sys0,
 			"create account `"+accountName+"` admin_name = 'admin' identified by '111'")
 		tenant := openDB(t, cn0.GetServiceConfig().CN.Frontend.Port, accountName+"#admin#accountadmin")
 
@@ -82,7 +80,7 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 					execSQLMaybe(t, cleanCtx, sys0, "drop publication if exists "+pubName)
 					execSQLMaybe(t, cleanCtx, tenant, "drop database if exists `"+dbName+"`")
 				})
-				execSQLRequire(t, ctx, tenant, "create database `"+dbName+"`")
+				testutils.RequireExec(t, ctx, tenant, "create database `"+dbName+"`")
 				var oldID uint64
 				require.NoError(t, tenant.QueryRowContext(ctx,
 					"select dat_id from mo_catalog.mo_database where datname = ?", dbName,
@@ -90,15 +88,13 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 				// CN1 must see the source created on CN0 before racing the DROP.
 				waitForAuthCatalogReplay(t, ctx, cluster)
 
-				publisher, err := sys1.Conn(ctx)
-				require.NoError(t, err)
+				publisher := testutils.RequireConn(t, ctx, sys1)
 				defer func() { require.NoError(t, publisher.Close()) }()
 				var publisherConnectionID uint64
 				require.NoError(t, publisher.QueryRowContext(ctx,
 					"select connection_id()").Scan(&publisherConnectionID))
 
-				holder, err := tenant.Conn(ctx)
-				require.NoError(t, err)
+				holder := testutils.RequireConn(t, ctx, tenant)
 				holderOpen := false
 				var pubDone chan error
 				var pubCancel context.CancelFunc
@@ -126,10 +122,9 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 					}
 					require.NoError(t, holder.Close())
 				}()
-				_, err = holder.ExecContext(ctx, "begin")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, holder, "begin")
 				holderOpen = true
-				_, err = holder.ExecContext(ctx, "drop database `"+dbName+"`")
+				_, err := holder.ExecContext(ctx, "drop database `"+dbName+"`")
 				require.NoError(t, err)
 
 				pubCtx, cancelPub := context.WithTimeout(ctx, 45*time.Second)
@@ -166,7 +161,7 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 					require.NoError(t, err)
 					holderOpen = false
 					if arm == "replace" {
-						execSQLRequire(t, ctx, tenant, "create database `"+dbName+"`")
+						testutils.RequireExec(t, ctx, tenant, "create database `"+dbName+"`")
 					}
 				}
 				select {
@@ -205,17 +200,16 @@ func TestIssue29414PublicationWaitsForPhysicalDatabaseDrop(t *testing.T) {
 					require.NotEqual(t, oldID, newID)
 				}
 				if arm == "cancel" {
-					_, err = holder.ExecContext(ctx, "rollback")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, holder, "rollback")
 					holderOpen = false
 					// The lock service retires a canceled waiter when its holder
 					// releases. Check that it cannot affect subsequent operations.
 					require.Eventually(t, func() bool {
 						return !catalogRowHasWaiter(cluster, catalog.MO_DATABASE_ID, dbName)
 					}, 20*time.Second, 10*time.Millisecond)
-					execSQLRequire(t, ctx, sys0,
+					testutils.RequireExec(t, ctx, sys0,
 						"create publication "+pubName+" database `"+dbName+"` account `"+accountName+"`")
-					execSQLRequire(t, ctx, sys0, "drop publication "+pubName)
+					testutils.RequireExec(t, ctx, sys0, "drop publication "+pubName)
 				}
 			})
 		}

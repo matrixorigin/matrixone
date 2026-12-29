@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -127,7 +128,7 @@ func TestImplicitFilledChildDefaultExprMirrorsRuntimeFill(t *testing.T) {
 
 	// Exercise the conversion, not only the selected function name: a
 	// width-constrained assignment must still mirror the runtime zero fill.
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	foldedBinary, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(binExpr), proc, false, true)
 	require.NoError(t, err)
 	require.NotNil(t, foldedBinary.GetLit())
@@ -229,10 +230,7 @@ func TestImplicitGeneratedColFillExpr(t *testing.T) {
 // colRefForTest builds a row-local column reference like a generated-column
 // expression stores it.
 func colRefForTest(pos int32, typ plan.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ:  typ,
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos}},
-	}
+	return GetColExpr(typ, 0, pos)
 }
 
 // TestCoalesceGeneratedColIgnoreFillRefsRewritesFillTargets pins the
@@ -244,7 +242,7 @@ func colRefForTest(pos int32, typ plan.Type) *plan.Expr {
 // without any implicit default (geometry) stay raw, and references that
 // cannot be supplied NULL stay raw.
 func TestCoalesceGeneratedColIgnoreFillRefsRewritesFillTargets(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_INSERT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := NewQueryBuilder(plan.Query_INSERT, newTestCompiler(t, true), false, true)
 	int64Typ := plan.Type{Id: int32(types.T_int64)}
 	tableDef := &plan.TableDef{
 		Cols: []*plan.ColDef{
@@ -264,10 +262,7 @@ func TestCoalesceGeneratedColIgnoreFillRefsRewritesFillTargets(t *testing.T) {
 		}
 	}
 	plusOf := func(args ...*plan.Expr) *plan.Expr {
-		return &plan.Expr{
-			Typ:  int64Typ,
-			Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{}, Args: args}},
-		}
+		return plan.NewFunctionExpr(int64Typ, &plan.ObjectRef{}, args)
 	}
 	t.Run("wrapped reference inside function arguments", func(t *testing.T) {
 		expr := plusOf(colRefForTest(0, int64Typ), makePlan2Int64ConstExprWithType(1))

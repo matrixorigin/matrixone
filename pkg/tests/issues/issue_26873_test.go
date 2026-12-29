@@ -38,21 +38,18 @@ func TestIssue26873BinaryPreparedEnumAndYearCoveringIndex(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 			defer cancel()
 
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, 0)
 
 			port := cn.GetServiceConfig().CN.Frontend.Port
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
-			require.NoError(t, err)
+			db := testutils.OpenMySQL(t, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?interpolateParams=false", port))
 			defer db.Close()
 
-			conn, err := db.Conn(ctx)
-			require.NoError(t, err)
+			conn := testutils.RequireConn(t, ctx, db)
 			defer conn.Close()
 
 			dbName := testutils.GetDatabaseName(t)
-			mustExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
-			mustExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("create database `%s`", dbName))
+			testutils.RequireExec(t, ctx, conn, fmt.Sprintf("use `%s`", dbName))
 			defer func() {
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cleanupCancel()
@@ -86,25 +83,22 @@ func TestIssue26873BinaryPreparedEnumAndYearCoveringIndex(t *testing.T) {
 
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
-					mustExec(t, ctx, conn, tc.create)
-					mustExec(t, ctx, conn, tc.insert)
+					testutils.RequireExec(t, ctx, conn, tc.create)
+					testutils.RequireExec(t, ctx, conn, tc.insert)
 
-					forceStmt, err := conn.PrepareContext(ctx, fmt.Sprintf(
+					forceStmt := testutils.RequirePrepare(t, ctx, conn, fmt.Sprintf(
 						"select id from %s force index(%s) where %s=?", tc.table, tc.index, tc.column,
 					))
-					require.NoError(t, err)
 					defer forceStmt.Close()
 
-					ignoreStmt, err := conn.PrepareContext(ctx, fmt.Sprintf(
+					ignoreStmt := testutils.RequirePrepare(t, ctx, conn, fmt.Sprintf(
 						"select id from %s ignore index(%s) where %s=?", tc.table, tc.index, tc.column,
 					))
-					require.NoError(t, err)
 					defer ignoreStmt.Close()
 
-					backfillStmt, err := conn.PrepareContext(ctx, fmt.Sprintf(
+					backfillStmt := testutils.RequirePrepare(t, ctx, conn, fmt.Sprintf(
 						"select id from %s force index(%s) where %s=? and payload='one'", tc.table, tc.index, tc.column,
 					))
-					require.NoError(t, err)
 					defer backfillStmt.Close()
 
 					var literalID, scannedID, backfillID, forcedID int
@@ -120,7 +114,7 @@ func TestIssue26873BinaryPreparedEnumAndYearCoveringIndex(t *testing.T) {
 					require.Equal(t, backfillID, forcedID)
 
 					var ignoredID int
-					err = forceStmt.QueryRowContext(ctx, nil).Scan(&ignoredID)
+					err := forceStmt.QueryRowContext(ctx, nil).Scan(&ignoredID)
 					require.ErrorIs(t, err, sql.ErrNoRows)
 				})
 			}

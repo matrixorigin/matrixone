@@ -40,10 +40,8 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 		defer cancel()
-		sourceCN, err := c.GetCNService(0)
-		require.NoError(t, err)
-		targetCN, err := c.GetCNService(1)
-		require.NoError(t, err)
+		sourceCN := testutils.RequireCN(t, c, 0)
+		targetCN := testutils.RequireCN(t, c, 1)
 		require.NotEqual(t, sourceCN.ServiceID(), targetCN.ServiceID())
 
 		for _, tc := range []struct {
@@ -60,8 +58,7 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 				dbName := "issue29148_owner_" + tc.name
 				roleName, userName := dbName+"_role", dbName+"_user"
 				deniedRole, deniedUser := dbName+"_denied_role", dbName+"_denied_user"
-				adminDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", sourceCN.GetServiceConfig().CN.Frontend.Port))
-				require.NoError(t, err)
+				adminDB := testutils.OpenCN(t, sourceCN)
 				t.Cleanup(func() { require.NoError(t, adminDB.Close()) })
 				t.Cleanup(func() {
 					cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
@@ -74,30 +71,30 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 					execSQLMaybe(t, cleanup, adminDB, "drop role if exists "+roleName)
 					execSQLMaybe(t, cleanup, adminDB, "drop database if exists "+dbName)
 				})
-				execSQLRequire(t, ctx, adminDB, "create database "+dbName)
-				execSQLRequire(t, ctx, adminDB, "create table "+dbName+".t(id int, tenant int)")
-				execSQLRequire(t, ctx, adminDB, "insert into "+dbName+".t values (1,1),(2,2)")
+				testutils.RequireExec(t, ctx, adminDB, "create database "+dbName)
+				testutils.RequireExec(t, ctx, adminDB, "create table "+dbName+".t(id int, tenant int)")
+				testutils.RequireExec(t, ctx, adminDB, "insert into "+dbName+".t values (1,1),(2,2)")
 				if tc.migrate {
 					// Dedicated control state; do not alter the table or SELECT
 					// whose original owner-policy migration oracles follow.
-					execSQLRequire(t, ctx, adminDB, "create table "+dbName+".migration_seed(id bigint unsigned auto_increment primary key, marker int)")
+					testutils.RequireExec(t, ctx, adminDB, "create table "+dbName+".migration_seed(id bigint unsigned auto_increment primary key, marker int)")
 				}
-				execSQLRequire(t, ctx, adminDB, "create role "+roleName)
-				execSQLRequire(t, ctx, adminDB, "grant connect on account * to "+roleName)
-				execSQLRequire(t, ctx, adminDB, "grant select on table "+dbName+".t to "+roleName)
+				testutils.RequireExec(t, ctx, adminDB, "create role "+roleName)
+				testutils.RequireExec(t, ctx, adminDB, "grant connect on account * to "+roleName)
+				testutils.RequireExec(t, ctx, adminDB, "grant select on table "+dbName+".t to "+roleName)
 				if tc.migrate {
-					execSQLRequire(t, ctx, adminDB, "grant insert on table "+dbName+".migration_seed to "+roleName)
+					testutils.RequireExec(t, ctx, adminDB, "grant insert on table "+dbName+".migration_seed to "+roleName)
 				}
 				// CALL currently uses the database CREATE VIEW privilege contract.
-				execSQLRequire(t, ctx, adminDB, "grant create view on database "+dbName+" to "+roleName)
-				execSQLRequire(t, ctx, adminDB, "create user "+userName+" identified by '123456' default role "+roleName)
+				testutils.RequireExec(t, ctx, adminDB, "grant create view on database "+dbName+" to "+roleName)
+				testutils.RequireExec(t, ctx, adminDB, "create user "+userName+" identified by '123456' default role "+roleName)
 				if tc.migrate {
 					// Same account and database, but no SELECT on t. INSERT on the
 					// separate seed table permits USE without changing source grants.
-					execSQLRequire(t, ctx, adminDB, "create role "+deniedRole)
-					execSQLRequire(t, ctx, adminDB, "grant connect on account * to "+deniedRole)
-					execSQLRequire(t, ctx, adminDB, "grant insert on table "+dbName+".migration_seed to "+deniedRole)
-					execSQLRequire(t, ctx, adminDB, "create user "+deniedUser+" identified by '123456' default role "+deniedRole)
+					testutils.RequireExec(t, ctx, adminDB, "create role "+deniedRole)
+					testutils.RequireExec(t, ctx, adminDB, "grant connect on account * to "+deniedRole)
+					testutils.RequireExec(t, ctx, adminDB, "grant insert on table "+dbName+".migration_seed to "+deniedRole)
+					testutils.RequireExec(t, ctx, adminDB, "create user "+deniedUser+" identified by '123456' default role "+deniedRole)
 				}
 
 				innerSQL := "select id from " + dbName + ".t order by id"
@@ -108,14 +105,12 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 				case "typed":
 					body = "prepare owner_handle from " + innerSQL + ";"
 				}
-				execSQLRequire(t, ctx, adminDB, "create procedure "+dbName+".make_handle() 'begin "+body+" end'")
+				testutils.RequireExec(t, ctx, adminDB, "create procedure "+dbName+".make_handle() 'begin "+body+" end'")
 				openUser := func(cn embed.ServiceOperator, name string, disposable bool) *sql.Conn {
 					t.Helper()
-					db, err := sql.Open("mysql", fmt.Sprintf("%s:123456@tcp(127.0.0.1:%d)/%s", name, cn.GetServiceConfig().CN.Frontend.Port, dbName))
-					require.NoError(t, err)
+					db := testutils.OpenMySQL(t, fmt.Sprintf("%s:123456@tcp(127.0.0.1:%d)/%s", name, cn.GetServiceConfig().CN.Frontend.Port, dbName))
 					t.Cleanup(func() { require.NoError(t, db.Close()) })
-					conn, err := db.Conn(ctx)
-					require.NoError(t, err)
+					conn := testutils.RequireConn(t, ctx, db)
 					t.Cleanup(func() {
 						err := conn.Close()
 						if disposable && errors.Is(err, sql.ErrConnDone) {
@@ -123,8 +118,7 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 						}
 						require.NoError(t, err)
 					})
-					_, err = conn.ExecContext(ctx, "set enable_remap_hint = 0")
-					require.NoError(t, err)
+					testutils.RequireExec(t, ctx, conn, "set enable_remap_hint = 0")
 					return conn
 				}
 				conn := openUser(sourceCN, userName, false)
@@ -132,8 +126,7 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 				if tc.name == "sql_migration" {
 					prepare = "prepare owner_handle from '" + innerSQL + "'"
 				}
-				_, err = conn.ExecContext(ctx, prepare)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, prepare)
 				assertRows := func(statement string, want []int) {
 					t.Helper()
 					rows, err := conn.QueryContext(ctx, statement)
@@ -164,10 +157,10 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 					// No PREPARE on the target: this handle must have come from RPC replay.
 					assertRows("execute owner_handle", []int{1, 2})
 				}
-				_, err = conn.ExecContext(ctx, "set role issue29148_missing_owner_role")
+				_, err := conn.ExecContext(ctx, "set role issue29148_missing_owner_role")
 				require.Error(t, err)
 				assertRows("execute owner_handle", []int{1, 2})
-				execSQLRequire(t, ctx, adminDB, "alter role "+roleName+" add rule \"select id from "+dbName+".t where tenant = 1\" on table "+dbName+".t")
+				testutils.RequireExec(t, ctx, adminDB, "alter role "+roleName+" add rule \"select id from "+dbName+".t where tenant = 1\" on table "+dbName+".t")
 				if tc.migrate {
 					// The admin and migrated reader are different sessions on different CNs.
 					// Make the committed rule visible before SET ROLE clears the reader's cache.
@@ -180,13 +173,10 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 				assertRows(innerSQL, []int{1})
 				_, err = conn.ExecContext(ctx, "execute owner_handle")
 				requireNeedReprepare(t, err)
-				_, err = conn.ExecContext(ctx, "deallocate prepare owner_handle")
-				require.NoError(t, err)
-				_, err = conn.ExecContext(ctx, prepare)
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "deallocate prepare owner_handle")
+				testutils.RequireExec(t, ctx, conn, prepare)
 				assertRows("execute owner_handle", []int{1})
-				_, err = conn.ExecContext(ctx, "deallocate prepare owner_handle")
-				require.NoError(t, err)
+				testutils.RequireExec(t, ctx, conn, "deallocate prepare owner_handle")
 			})
 		}
 	})
@@ -295,7 +285,7 @@ func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sour
 	role := snapshot.Principal.PrimaryRoleName
 	applyGrant := func(statement string) {
 		t.Helper()
-		execSQLRequire(t, ctx, admin, statement)
+		testutils.RequireExec(t, ctx, admin, statement)
 		ts := sourceCN.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
 		testutils.WaitLogtailApplied(t, ts, targetCN)
 	}
@@ -335,8 +325,7 @@ func TestIssue29148PreparedRowRuleProtocolLifecycle(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 		defer cancel()
 
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 
 		const (
@@ -348,11 +337,10 @@ func TestIssue29148PreparedRowRuleProtocolLifecycle(t *testing.T) {
 			password  = "123456"
 		)
 
-		adminDB, err := sql.Open("mysql", fmt.Sprintf(
+		adminDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", port))
-		require.NoError(t, err)
 		defer adminDB.Close()
-		execSQLRequire(t, ctx, adminDB, "set role moadmin")
+		testutils.RequireExec(t, ctx, adminDB, "set role moadmin")
 		defer func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanupCancel()
@@ -362,44 +350,41 @@ func TestIssue29148PreparedRowRuleProtocolLifecycle(t *testing.T) {
 			execSQLMaybe(t, cleanupCtx, adminDB, "drop database if exists "+dbName)
 		}()
 
-		execSQLRequire(t, ctx, adminDB, "drop user if exists "+userName)
-		execSQLRequire(t, ctx, adminDB, "drop role if exists "+roleName)
-		execSQLRequire(t, ctx, adminDB, "drop database if exists "+dbName)
-		execSQLRequire(t, ctx, adminDB, "create database "+dbName)
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "drop user if exists "+userName)
+		testutils.RequireExec(t, ctx, adminDB, "drop role if exists "+roleName)
+		testutils.RequireExec(t, ctx, adminDB, "drop database if exists "+dbName)
+		testutils.RequireExec(t, ctx, adminDB, "create database "+dbName)
+		testutils.RequireExec(t, ctx, adminDB,
 			"create table "+dbName+"."+tableName+" (id int, amount int, tenant int)")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"insert into "+dbName+"."+tableName+" values (1, 100, 1), (2, 200, 2)")
-		execSQLRequire(t, ctx, adminDB, "create role "+roleName)
-		execSQLRequire(t, ctx, adminDB, "create role "+emptyRole)
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "create role "+roleName)
+		testutils.RequireExec(t, ctx, adminDB, "create role "+emptyRole)
+		testutils.RequireExec(t, ctx, adminDB,
 			"alter role "+roleName+" add rule \"select id, amount from "+dbName+"."+tableName+" where tenant = 1\" on table "+dbName+"."+tableName)
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"create user "+userName+" identified by '"+password+"' default role "+roleName)
-		execSQLRequire(t, ctx, adminDB, "grant "+roleName+" to "+userName)
-		execSQLRequire(t, ctx, adminDB, "grant "+emptyRole+" to "+userName)
-		execSQLRequire(t, ctx, adminDB, "grant connect on account * to "+roleName)
-		execSQLRequire(t, ctx, adminDB, "grant connect on account * to "+emptyRole)
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB, "grant "+roleName+" to "+userName)
+		testutils.RequireExec(t, ctx, adminDB, "grant "+emptyRole+" to "+userName)
+		testutils.RequireExec(t, ctx, adminDB, "grant connect on account * to "+roleName)
+		testutils.RequireExec(t, ctx, adminDB, "grant connect on account * to "+emptyRole)
+		testutils.RequireExec(t, ctx, adminDB,
 			"grant select on table "+dbName+"."+tableName+" to "+roleName)
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"grant select on table "+dbName+"."+tableName+" to "+emptyRole)
 
-		userDB, err := sql.Open("mysql", fmt.Sprintf(
+		userDB := testutils.OpenMySQL(t, fmt.Sprintf(
 			"%s:%s@tcp(127.0.0.1:%d)/?multiStatements=true&interpolateParams=false&maxAllowedPacket=1048576",
 			userName, password, port))
-		require.NoError(t, err)
 		userDB.SetMaxOpenConns(1)
 		userDB.SetMaxIdleConns(1)
 		defer userDB.Close()
-		userConn, err := userDB.Conn(ctx)
-		require.NoError(t, err)
+		userConn := testutils.RequireConn(t, ctx, userDB)
 		defer userConn.Close()
 
 		execOnUser := func(statement string) {
 			t.Helper()
-			_, execErr := userConn.ExecContext(ctx, statement)
-			require.NoError(t, execErr, statement)
+			testutils.RequireExec(t, ctx, userConn, statement)
 		}
 		var id, amount int
 		assertPreparedRows := func(name string, expected [][2]int) {
@@ -489,11 +474,9 @@ func TestIssue29148PreparedRowRuleProtocolLifecycle(t *testing.T) {
 		}()
 
 		func() {
-			stmt, err := userConn.PrepareContext(ctx,
-				"select id, amount from "+dbName+"."+tableName+" order by id")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, userConn, "select id, amount from "+dbName+"."+tableName+" order by id")
 			defer stmt.Close()
-			execSQLRequire(t, ctx, adminDB,
+			testutils.RequireExec(t, ctx, adminDB,
 				"alter role "+emptyRole+" add rule \"select id, amount from "+dbName+"."+tableName+" where tenant = 1\" on table "+dbName+"."+tableName)
 			_, err = userConn.ExecContext(ctx, "set role issue29148_nonexistent_role")
 			require.Error(t, err)
@@ -509,21 +492,19 @@ func TestIssue29148PreparedRowRuleProtocolLifecycle(t *testing.T) {
 			require.Equal(t, 100, amount)
 			_, err = userConn.ExecContext(ctx, "execute issue29148_empty_role_handle")
 			requireNeedReprepare(t, err)
-			fresh, err := userConn.PrepareContext(ctx,
-				"select id, amount from "+dbName+"."+tableName+" order by id")
-			require.NoError(t, err)
+			fresh := testutils.RequirePrepare(t, ctx, userConn, "select id, amount from "+dbName+"."+tableName+" order by id")
 			defer fresh.Close()
 			require.NoError(t, fresh.QueryRowContext(ctx).Scan(&id, &amount))
 			require.Equal(t, 1, id)
 			require.Equal(t, 100, amount)
 		}()
 		execOnUser("deallocate prepare issue29148_empty_role_handle")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"alter role "+emptyRole+" drop rule on table "+dbName+"."+tableName)
 		execOnUser("set role " + emptyRole)
 		// Independently exercise COM_QUERY's cache reload before SQL EXECUTE.
 		execOnUser("prepare issue29148_failed_switch from 'select id, amount from " + dbName + "." + tableName + " order by id'")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"alter role "+emptyRole+" add rule \"select id, amount from "+dbName+"."+tableName+" where tenant = 1\" on table "+dbName+"."+tableName)
 		_, err = userConn.ExecContext(ctx, "set role issue29148_nonexistent_role")
 		require.Error(t, err)
@@ -534,7 +515,7 @@ func TestIssue29148PreparedRowRuleProtocolLifecycle(t *testing.T) {
 		_, err = userConn.ExecContext(ctx, "execute issue29148_failed_switch")
 		requireNeedReprepare(t, err)
 		execOnUser("deallocate prepare issue29148_failed_switch")
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"alter role "+emptyRole+" drop rule on table "+dbName+"."+tableName)
 		execOnUser("set role " + emptyRole)
 		execOnUser("prepare issue29148_empty_role_handle from 'select id, amount from " + dbName + "." + tableName + " order by id'")
@@ -560,7 +541,7 @@ func TestIssue29148PreparedRowRuleProtocolLifecycle(t *testing.T) {
 		require.Equal(t, 1, id)
 		require.Equal(t, 100, amount)
 
-		execSQLRequire(t, ctx, adminDB,
+		testutils.RequireExec(t, ctx, adminDB,
 			"alter role "+roleName+" add rule \"select id, amount from "+dbName+"."+tableName+" where tenant = 2\" on table "+dbName+"."+tableName)
 		execOnUser("set role " + roleName + "; prepare issue29148_multi from 'select id, amount from " + dbName + "." + tableName + " order by id'")
 
@@ -571,13 +552,11 @@ func TestIssue29148PreparedRowRuleProtocolLifecycle(t *testing.T) {
 		// refresh the same session again. A large parameter makes the Go MySQL
 		// driver emit COM_STMT_SEND_LONG_DATA before COM_STMT_EXECUTE.
 		func() {
-			stmt, err := userConn.PrepareContext(ctx,
-				"select id, amount from "+dbName+"."+tableName+" where amount > ? order by id")
-			require.NoError(t, err)
+			stmt := testutils.RequirePrepare(t, ctx, userConn, "select id, amount from "+dbName+"."+tableName+" where amount > ? order by id")
 			defer stmt.Close()
 
 			adminRule := "alter role " + roleName + " add rule \"select id, amount from " + dbName + "." + tableName + " where tenant = 1\" on table " + dbName + "." + tableName
-			execSQLRequire(t, ctx, adminDB, adminRule)
+			testutils.RequireExec(t, ctx, adminDB, adminRule)
 			execOnUser("set role " + roleName)
 
 			_, err = stmt.ExecContext(ctx, []byte(strings.Repeat("x", 700*1024)))
@@ -591,9 +570,7 @@ func TestIssue29148PreparedRowRuleProtocolLifecycle(t *testing.T) {
 		require.NoError(t, userConn.QueryRowContext(ctx, "select 1").Scan(&one))
 		require.Equal(t, 1, one)
 
-		reprepared, err := userConn.PrepareContext(ctx,
-			"select id, amount from "+dbName+"."+tableName+" order by id")
-		require.NoError(t, err)
+		reprepared := testutils.RequirePrepare(t, ctx, userConn, "select id, amount from "+dbName+"."+tableName+" order by id")
 		defer reprepared.Close()
 		require.NoError(t, reprepared.QueryRowContext(ctx).Scan(&id, &amount))
 		require.Equal(t, 1, id)

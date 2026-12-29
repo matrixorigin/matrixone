@@ -40,8 +40,7 @@ func TestRangeReaggregationHashesOnRowID(t *testing.T) {
 			`(SELECT COUNT(*) FROM REGION r WHERE r.R_REGIONKEY < d.N_NATIONKEY)`, false, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			p := mustPlanSQL(t, tc.sql)
 			query := p.GetQuery()
 			require.Nil(t, query.Correlation, "the subqueries become joins")
 			grouped := 0

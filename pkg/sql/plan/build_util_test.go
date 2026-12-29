@@ -38,35 +38,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 func Test_replaceFuncId(t *testing.T) {
-	case1 := &Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &ObjectRef{
-					ObjName: "current_timestamp",
-					Obj:     function.CURRENT_TIMESTAMP,
-				},
-				Args: []*Expr{
-					{
-						Expr: &plan.Expr_Col{
-							Col: &plan.ColRef{
-								RelPos: 1,
-								ColPos: 10,
-								Name:   "a",
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	case1 := plan.NewFunctionExpr(plan.Type{}, &ObjectRef{ObjName: "current_timestamp", Obj: function.CURRENT_TIMESTAMP}, []*Expr{
+		plan.NewColExpr(plan.Type{}, 1, 10, "a"),
+	})
 
 	err := replaceFuncId(context.Background(), case1)
 	assert.NoError(t, err)
@@ -147,14 +127,10 @@ func TestStoredGeneratedFunctionIdentities(t *testing.T) {
 // declarations against a newly bound target. Historical IDs must pass both
 // comparisons without changing either definition.
 func TestArchiveWithPreviousMainFunctionIDs(t *testing.T) {
-	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `create table g (
+	compiler := newTestCompiler(t, false)
+	bound := mustPlanWithContext(t, t.Context(), compiler, `create table g (
 		id int primary key, t varchar(20), n bigint, u bigint unsigned, f uuid,
-		ver smallint generated always as (uuid_extract_version(f)) stored)`, 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	bound, err := BuildPlan(compiler, stmt, false, nil)
-	require.NoError(t, err)
+		ver smallint generated always as (uuid_extract_version(f)) stored)`)
 	target := bound.GetDdl().GetCreateTable().GetTableDef()
 	source := DeepCopyTableDef(target, true)
 	fixtures := generatedFunctionFixtures(t)
@@ -165,10 +141,8 @@ func TestArchiveWithPreviousMainFunctionIDs(t *testing.T) {
 	}
 	before, err := source.Marshal()
 	require.NoError(t, err)
-	_, err = AnalyzeTableDumpBindings(compiler, source, source)
-	require.NoError(t, err)
-	_, err = AnalyzeTableDumpBindings(compiler, target, source)
-	require.NoError(t, err)
+	mustAnalyzeDumpBindings(t, compiler, source, source)
+	mustAnalyzeDumpBindings(t, compiler, target, source)
 	after, err := source.Marshal()
 	require.NoError(t, err)
 	require.Equal(t, before, after)
@@ -192,8 +166,7 @@ func TestStoredEnumConversionsWithUnannotatedOperands(t *testing.T) {
 			col := func(pos int32, typ types.T) *Expr {
 				return &Expr{Typ: plan.Type{Id: int32(typ)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}}
 			}
-			expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, tc.name, []*Expr{col(0, types.T_varchar), col(1, tc.operand)})
-			require.NoError(t, err)
+			expr := mustBindFunction(t, proc.Ctx, tc.name, []*Expr{col(0, types.T_varchar), col(1, tc.operand)})
 			raw, err := (&plan.Default{Expr: expr}).Marshal()
 			require.NoError(t, err)
 			var saved plan.Default
@@ -232,17 +205,7 @@ func TestStoredEnumConversionsWithUnannotatedOperands(t *testing.T) {
 
 func makeSequenceFuncExpr(t *testing.T, name string, fid, overloadIdx int32, args ...*Expr) *Expr {
 	t.Helper()
-	return &Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &ObjectRef{
-					ObjName: name,
-					Obj:     function.EncodeOverloadID(fid, overloadIdx),
-				},
-				Args: args,
-			},
-		},
-	}
+	return plan.NewFunctionExpr(plan.Type{}, &ObjectRef{ObjName: name, Obj: function.EncodeOverloadID(fid, overloadIdx)}, args)
 }
 
 func requireSequencePin(t *testing.T, expr *Expr, wantFid, wantOverloadIdx int32, wantArgs int) {
@@ -420,16 +383,9 @@ func TestRewriteCountNotNullColToStarcount(t *testing.T) {
 
 	node := &plan.Node{
 		AggList: []*plan.Expr{
-			{
-				Expr: &plan.Expr_F{
-					F: &plan.Function{
-						Func: aggObjectRef("count"),
-						Args: []*plan.Expr{
-							{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
-						},
-					},
-				},
-			},
+			plan.NewFunctionExpr(plan.Type{}, aggObjectRef("count"), []*plan.Expr{
+				{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
+			}),
 		},
 	}
 	tableDef := &plan.TableDef{
@@ -491,8 +447,7 @@ func TestConvertCharBinaryTypeResolution(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
-			logicPlan, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
-			require.NoError(t, err)
+			logicPlan := mustPlanSQL(t, tc.sql)
 			require.NotNil(t, logicPlan.GetQuery())
 
 			var expr *plan.Expr
@@ -526,9 +481,8 @@ func TestGetTypeFromAstAssignsExplicitStringCharset(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.definition, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(),
-				"create table t (v "+testCase.definition+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(),
+				"create table t (v "+testCase.definition+")")
 			defer stmt.Free()
 
 			column := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
@@ -554,8 +508,7 @@ func TestGetTypeFromAstLowPrecFloat(t *testing.T) {
 		{"float4", types.T_float4},
 	} {
 		t.Run(tc.def, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), "create table t (v "+tc.def+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "create table t (v "+tc.def+")")
 			defer stmt.Free()
 
 			column := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
@@ -585,8 +538,7 @@ func TestGetTypeFromAstVectorTypes(t *testing.T) {
 		{"vecf4(65535)", types.T_array_float4, types.MaxArrayDimension},
 	} {
 		t.Run(tc.def, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), "create table t (v "+tc.def+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "create table t (v "+tc.def+")")
 			defer stmt.Free()
 
 			column := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
@@ -623,9 +575,8 @@ func TestGetTypeFromAstCharCastCharset(t *testing.T) {
 		{charset: "binary", id: types.T_varbinary, width: 3, charsetID: uint32(types.CharsetBinary)},
 	} {
 		t.Run(tc.charset, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(ctx,
-				"select cast('abc' as char(3) character set "+tc.charset+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, ctx,
+				"select cast('abc' as char(3) character set "+tc.charset+")")
 			defer stmt.Free()
 
 			selectStmt := stmt.(*tree.Select)
@@ -686,9 +637,8 @@ func TestGetTypeFromAstBuildsMediumIntAliases(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.definition, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(),
-				"create table t (v "+testCase.definition+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(),
+				"create table t (v "+testCase.definition+")")
 			defer stmt.Free()
 
 			column := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
@@ -701,15 +651,14 @@ func TestGetTypeFromAstBuildsMediumIntAliases(t *testing.T) {
 }
 
 func TestBuildCastToMediumIntIsRejected(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, "SELECT CAST(1 AS MEDIUMINT)")
+	_, err := runOneStmt(newTestOptimizer(t), t, "SELECT CAST(1 AS MEDIUMINT)")
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNYI), err)
 	require.Contains(t, strings.ToLower(err.Error()), "mediumint")
 }
 
 func TestGetTypeFromAstGeometrySubtype(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "create table t (g point)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t (g point)")
 
 	createTable, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
@@ -727,8 +676,7 @@ func TestGetTypeFromAstGeometrySubtype(t *testing.T) {
 	_, sridDefined := geometrySRIDValue(&typ)
 	require.False(t, sridDefined)
 
-	stmt, err = mysql.ParseOne(context.Background(), "create table t (g geometry)", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, context.Background(), "create table t (g geometry)")
 	createTable, ok = stmt.(*tree.CreateTable)
 	require.True(t, ok)
 	colDef, ok = createTable.Defs[0].(*tree.ColumnTableDef)
@@ -741,8 +689,7 @@ func TestGetTypeFromAstGeometrySubtype(t *testing.T) {
 	_, sridDefined = geometrySRIDValue(&typ)
 	require.False(t, sridDefined)
 
-	stmt, err = mysql.ParseOne(context.Background(), "create table t (g point srid 4326)", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, context.Background(), "create table t (g point srid 4326)")
 	createTable, ok = stmt.(*tree.CreateTable)
 	require.True(t, ok)
 	colDef, ok = createTable.Defs[0].(*tree.ColumnTableDef)
@@ -756,8 +703,7 @@ func TestGetTypeFromAstGeometrySubtype(t *testing.T) {
 	require.True(t, sridDefined)
 	require.Equal(t, uint32(4326), srid)
 
-	stmt, err = mysql.ParseOne(context.Background(), "create table t (g geometry srid 0)", 1)
-	require.NoError(t, err)
+	stmt = mustParseStmt(t, context.Background(), "create table t (g geometry srid 0)")
 	createTable, ok = stmt.(*tree.CreateTable)
 	require.True(t, ok)
 	colDef, ok = createTable.Defs[0].(*tree.ColumnTableDef)
@@ -789,8 +735,7 @@ func TestGetTypeFromAstGeometryAliases(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.col, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), "create table t (g "+c.col+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "create table t (g "+c.col+")")
 			createTable := stmt.(*tree.CreateTable)
 			colDef := createTable.Defs[0].(*tree.ColumnTableDef)
 
@@ -818,8 +763,7 @@ func TestGetTypeFromAstLongStringAliases(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.typeSQL, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), "create table t (value "+test.typeSQL+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "create table t (value "+test.typeSQL+")")
 			defer stmt.Free()
 
 			createTable, ok := stmt.(*tree.CreateTable)
@@ -836,8 +780,7 @@ func TestGetTypeFromAstLongStringAliases(t *testing.T) {
 }
 
 func TestGetTypeFromAstArrayAsJson(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "create table t (tags array(varchar(20)))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t (tags array(varchar(20)))")
 
 	createTable, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
@@ -852,8 +795,7 @@ func TestGetTypeFromAstArrayAsJson(t *testing.T) {
 }
 
 func TestGetTypeFromAstTinyTextPreservesByteLimit(t *testing.T) {
-	stmt, err := mysql.ParseOne(context.Background(), "create table t (value tinytext)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t (value tinytext)")
 
 	createTable := stmt.(*tree.CreateTable)
 	colDef := createTable.Defs[0].(*tree.ColumnTableDef)
@@ -874,8 +816,7 @@ func TestGetTypeFromAstPreservesTextFamilyCapacity(t *testing.T) {
 		{name: "longtext", sql: "longtext", width: types.MaxLongTextLen},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), "create table t (value "+tc.sql+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "create table t (value "+tc.sql+")")
 			defer stmt.Free()
 			createTable := stmt.(*tree.CreateTable)
 			colDef := createTable.Defs[0].(*tree.ColumnTableDef)
@@ -899,8 +840,7 @@ func TestGetTypeFromAstPreservesBlobFamilyCapacity(t *testing.T) {
 		{name: "longblob", sql: "longblob", width: types.MaxLongTextLen},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), "create table t (value "+tc.sql+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "create table t (value "+tc.sql+")")
 			defer stmt.Free()
 			createTable := stmt.(*tree.CreateTable)
 			colDef := createTable.Defs[0].(*tree.ColumnTableDef)
@@ -960,8 +900,7 @@ func TestApplyColumnAttributesToTypeRejectsNonGeometrySRID(t *testing.T) {
 
 	for _, sql := range tests {
 		t.Run(sql, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 
 			createTable, ok := stmt.(*tree.CreateTable)
 			require.True(t, ok)
@@ -980,8 +919,7 @@ func TestApplyColumnAttributesToTypeRejectsNonGeometrySRID(t *testing.T) {
 func TestBuildDefaultExprGeometryDisallowsNonNullDefault(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	stmt, err := mysql.ParseOne(context.Background(), "create table t (g geometry default 'POINT(1 1)')", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t (g geometry default 'POINT(1 1)')")
 
 	createTable, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
@@ -999,8 +937,7 @@ func TestBuildDefaultExprGeometryDisallowsNonNullDefault(t *testing.T) {
 func TestBuildDefaultExprGeometryAllowsNullDefault(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	stmt, err := mysql.ParseOne(context.Background(), "create table t (g geometry default null)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t (g geometry default null)")
 
 	createTable, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
@@ -1058,8 +995,7 @@ func TestBuildDefaultExprJSONExpressionDefaults(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), tt.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tt.sql)
 
 			createTable, ok := stmt.(*tree.CreateTable)
 			require.True(t, ok)
@@ -1108,8 +1044,7 @@ func TestBuildDefaultExprParenthesizedNullMatchesNullDefault(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), tt.sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), tt.sql)
 
 			createTable, ok := stmt.(*tree.CreateTable)
 			require.True(t, ok)
@@ -1134,8 +1069,7 @@ func TestBuildDefaultExprParenthesizedNullMatchesNullDefault(t *testing.T) {
 func TestBuildDefaultExprAllowsParenthesizedUuidForStringDefault(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	stmt, err := mysql.ParseOne(context.Background(), "create table t (id varchar(191) not null default (uuid()))", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t (id varchar(191) not null default (uuid()))")
 
 	createTable, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
@@ -1155,8 +1089,7 @@ func TestBuildDefaultExprAllowsParenthesizedUuidForStringDefault(t *testing.T) {
 func TestBuildDefaultExprKeepsBareUuidTypeGuard(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	stmt, err := mysql.ParseOne(context.Background(), "create table t (a int default uuid())", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(), "create table t (a int default uuid())")
 
 	createTable, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
@@ -1305,7 +1238,7 @@ func TestBuildZeroTemporalDefaultRespectsSQLMode(t *testing.T) {
 }
 
 func TestBuildPlanFencesHexDefaultBeforeConstantFold(t *testing.T) {
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	proc := mock.CurrentContext().GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	defer rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
@@ -1320,8 +1253,7 @@ func TestBuildPlanFencesHexDefaultBeforeConstantFold(t *testing.T) {
 	require.ErrorContains(t, err, "protocol version 85")
 
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion85)
-	built, err := buildSingleStmt(mock, t, ddl)
-	require.NoError(t, err)
+	built := mustBuildAndCopy(t, mock, ddl)
 	def := built.GetDdl().GetCreateTable().GetTableDef().GetCols()[0].GetDefault()
 	require.Equal(t, "F", def.Expr.GetLit().GetSval())
 	require.NotNil(t, def.Expr.GetLit().GetSrc())
@@ -1621,9 +1553,8 @@ func TestBuildGeneratedExprUsesStrictForCharVarchar(t *testing.T) {
 		moruntime.MOProtocolVersion,
 		defines.MORPCVersion5,
 	)
-	stmt, err := mysql.ParseOne(context.Background(),
-		"create table t (t text, g varchar(1) generated always as (coalesce(t, '')) stored)", 1)
-	require.NoError(t, err)
+	stmt := mustParseStmt(t, context.Background(),
+		"create table t (t text, g varchar(1) generated always as (coalesce(t, '')) stored)")
 	createTable, ok := stmt.(*tree.CreateTable)
 	require.True(t, ok)
 
@@ -1680,8 +1611,7 @@ func TestBuildGeneratedExprFunctionsAreDeterministic(t *testing.T) {
 				"create table t (%s %s, g %s generated always as (%s) stored)",
 				tc.baseColumn, tc.baseSQLType, tc.generatedSQLType, tc.expr,
 			)
-			stmt, err := mysql.ParseOne(context.Background(), sql, 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), sql)
 			createTable, ok := stmt.(*tree.CreateTable)
 			require.True(t, ok)
 
@@ -1721,7 +1651,7 @@ func TestBuildGeneratedExprFunctionsAreDeterministic(t *testing.T) {
 }
 
 func TestApplyGeneratedColumnAssignmentCastCompatibility(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	proc := builder.compCtx.GetProcess()
 	rt := moruntime.ServiceRuntime(proc.GetService())
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion5)
@@ -1780,7 +1710,7 @@ func TestApplyGeneratedColumnAssignmentCastCompatibility(t *testing.T) {
 }
 
 func TestGeneratedTemporalBigIntAssignmentBinding(t *testing.T) {
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	compiler := NewMockCompilerContext(true, proc)
 	ctx := compiler.GetContext()
 	target := plan.Type{Id: int32(types.T_int64)}
@@ -1801,16 +1731,14 @@ func TestGeneratedTemporalBigIntAssignmentBinding(t *testing.T) {
 			col := &ColDef{Name: "g", Typ: target, GeneratedCol: generated}
 			table := &plan.TableDef{Cols: []*ColDef{base, col}}
 
-			sensitive, err := AnalyzeTableDumpBindings(compiler, table, table)
-			require.NoError(t, err)
+			sensitive := mustAnalyzeDumpBindings(t, compiler, table, table)
 			require.True(t, sensitive, "new archives must carry the rounding wrapper")
 
 			recovered, _, err := RecoverTableDumpV1Bindings(compiler, table)
 			require.NoError(t, err)
 			require.NotNil(t, recovered)
 			require.True(t, sameTableDumpBoundExpression(legacy, recovered.Cols[1].GeneratedCol.Expr))
-			sensitive, err = AnalyzeTableDumpBindings(compiler, table, recovered)
-			require.NoError(t, err)
+			sensitive = mustAnalyzeDumpBindings(t, compiler, table, recovered)
 			require.False(t, sensitive, "a supplied legacy tree can be proved against the same SQL")
 			require.Equal(t, "cast_strict", col.GeneratedCol.Expr.GetF().GetFunc().GetObjName())
 		})
@@ -1964,10 +1892,8 @@ func TestSubstituteColRefsInExprPreservesAggregateConfig(t *testing.T) {
 	source := &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_text)},
 		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: NameGroupConcat},
-			Args: []*plan.Expr{{
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}},
-			}},
+			Func:      &plan.ObjectRef{ObjName: NameGroupConcat},
+			Args:      []*plan.Expr{GetColExpr(plan.Type{}, 0, 0)},
 			AggConfig: testOrderedGroupConcatConfig(),
 		}},
 	}
@@ -1983,7 +1909,7 @@ func TestSubstituteColRefsInExprPreservesAggregateConfig(t *testing.T) {
 }
 
 func TestDefaultBlobTextAssignmentPolicy(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder := newSelectBuilder(t)
 	proc := builder.compCtx.GetProcess()
 	for _, oid := range []types.T{types.T_blob, types.T_text} {
 		target := plan.Type{Id: int32(oid), Width: types.MaxTinyTextLen}
@@ -2041,8 +1967,7 @@ func TestEmptyDomainTypeReplay(t *testing.T) {
 		{"enum('a  ','  B ','c')", types.T_enum, "a,  B,c", "ENUM('a','  B','c')"},
 	} {
 		t.Run(tc.ddl, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), "create table t(v "+tc.ddl+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "create table t(v "+tc.ddl+")")
 			defer stmt.Free()
 			typ, err := getTypeFromAst(context.Background(), stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef).Type)
 			require.NoError(t, err)
@@ -2060,8 +1985,7 @@ func TestEmptyDomainTypeReplay(t *testing.T) {
 			var recovered plan.Type
 			require.NoError(t, recovered.Unmarshal(encoded))
 			require.Equal(t, typ, recovered)
-			replay, err := mysql.ParseOne(context.Background(), "create table replay(v "+FormatColType(recovered)+")", 1)
-			require.NoError(t, err)
+			replay := mustParseStmt(t, context.Background(), "create table replay(v "+FormatColType(recovered)+")")
 			defer replay.Free()
 			replayType, err := getTypeFromAst(context.Background(), replay.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef).Type)
 			require.NoError(t, err)
@@ -2082,8 +2006,7 @@ func TestEnumDDLNormalizesMembersBeforeDuplicateValidation(t *testing.T) {
 		{"enum(' a','a')", []string{" a", "a"}},
 	} {
 		t.Run(tc.ddl, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), "create table t(v "+tc.ddl+")", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, context.Background(), "create table t(v "+tc.ddl+")")
 			defer stmt.Free()
 			typ, err := getTypeFromAst(context.Background(), stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef).Type)
 			require.NoError(t, err)
@@ -2097,8 +2020,7 @@ func TestEnumDDLNormalizesMembersBeforeDuplicateValidation(t *testing.T) {
 func TestExternalRoutineTypeRejectsUnrepresentableDecimalAttributes(t *testing.T) {
 	for _, suffix := range []string{"", " unsigned", " zerofill"} {
 		t.Run(suffix, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(t.Context(), "create function f(x decimal(8,2)"+suffix+") returns decimal(8,2)"+suffix+" language python as 'def f(ctx, x): return x' handler 'f'", 1)
-			require.NoError(t, err)
+			stmt := mustParseStmt(t, t.Context(), "create function f(x decimal(8,2)"+suffix+") returns decimal(8,2)"+suffix+" language python as 'def f(ctx, x): return x' handler 'f'")
 			defer stmt.Free()
 			cf := stmt.(*tree.CreateFunction)
 			for _, ref := range []tree.ResolvableTypeReference{cf.Args[0].(*tree.FunctionArgDecl).Type, cf.ReturnType.SingleType()} {

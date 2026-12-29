@@ -219,6 +219,12 @@ select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 whe
 select count(*) from m200k left join mb200k on m200k.id = mb200k.id + 100000 where mb200k.k not in (select u.id from b1m u join a1m t on u.id = t.id where u.id > 500000);
 ➤ count(*)[-5,64,0]  𝄀
 100000
+select count(*) from m200k o where o.id not in (select t.k from a1m x left join b1m t on x.id = t.id and x.id <> 500000 where x.id >= 400000 group by t.k);
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from m200k o where o.id not in (select t.k from a1m x left join b1m t on x.id = t.id where x.id >= 400000 group by t.k);
+➤ count(*)[-5,64,0]  𝄀
+200000
 select count(*) from m200k where m200k.id > 199990 and m200k.id not in (select t.k from a1m x left join b1m t on x.id = t.id + 1);
 ➤ count(*)[-5,64,0]  𝄀
 0
@@ -351,12 +357,24 @@ create table px (id bigint not null);
 create table py (k bigint not null);
 insert into px values (1),(2);
 insert into py values (1);
+select id from px where id not in (select max(k) from py where k < 0) limit 1;
+➤ id[-5,64,0]
+select id from px where id = 2 and id not in (select k from py where k < 0) limit 1;
+➤ id[-5,64,0]  𝄀
+2
+select id from px where id not in (select max(k) from py) limit 1;
+➤ id[-5,64,0]  𝄀
+2
+select id from px where id not in (select max(k) from py) limit 0;
+➤ id[-5,64,0]
 prepare pnull from 'select id from px where id not in (select max(k) from py where k < 0)';
 prepare pnonull from 'select id from px where id not in (select k from py)';
 prepare pparam from 'select id from px where id > ? and id not in (select max(k) from py where k < ?)';
 execute pnull;
 ➤ id[-5,64,0]
 set sql_select_limit = 1;
+execute pnull;
+➤ id[-5,64,0]
 execute pnonull;
 ➤ id[-5,64,0]  𝄀
 2
@@ -374,6 +392,20 @@ set @b = 5;
 execute pparam using @a, @b;
 ➤ id[-5,64,0]  𝄀
 2
+set sql_select_limit = 1;
+set @b = 0;
+execute pparam using @a, @b;
+➤ id[-5,64,0]
+set @b = 5;
+execute pparam using @a, @b;
+➤ id[-5,64,0]  𝄀
+2
+set @b = 0;
+execute pparam using @a, @b;
+➤ id[-5,64,0]
+set sql_select_limit = default;
+execute pparam using @a, @b;
+➤ id[-5,64,0]
 prepare pdep from 'select id from px where id not in (select max(k) from py where k < 9)';
 execute pdep;
 ➤ id[-5,64,0]  𝄀

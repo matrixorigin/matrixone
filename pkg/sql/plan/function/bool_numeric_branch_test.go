@@ -67,8 +67,7 @@ func TestBoolNumericValueBranchesResolveToNumeric(t *testing.T) {
 		{"if(c, bool, bool)", "iff", []types.Type{b, b, b}, types.T_bool},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			get, err := GetFunctionByName(ctx, tc.fn, tc.args)
-			require.NoError(t, err)
+			get := mustResolveFunction(t, ctx, tc.fn, tc.args)
 			require.Equal(t, tc.ret, get.GetReturnType().Oid)
 			if targets, shouldCast := get.ShouldDoImplicitTypeCast(); shouldCast {
 				for i, arg := range tc.args {
@@ -113,8 +112,7 @@ func TestBoolDecimalHighScaleValueBranches(t *testing.T) {
 		{"if(c, bool, decimal(65,57))", "iff", []types.Type{b, b, d57}, d57},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			get, err := GetFunctionByName(ctx, tc.fn, tc.args)
-			require.NoError(t, err)
+			get := mustResolveFunction(t, ctx, tc.fn, tc.args)
 			require.Equal(t, types.T_decimal256, get.GetReturnType().Oid)
 			require.Equal(t, tc.want.Width, get.GetReturnType().Width, "width")
 			require.Equal(t, tc.want.Scale, get.GetReturnType().Scale, "scale")
@@ -321,9 +319,7 @@ func TestBoolToDecimalAssignmentValues(t *testing.T) {
 			NewFunctionTestInput(d21, []types.Decimal64{}, []bool{}),
 		}
 		expect := NewFunctionTestResult(d21, false, []types.Decimal64{one21}, []bool{false})
-		tcc := NewFunctionTestCase(proc, inputs, expect, NewCast)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, NewCast, expect, inputs...)
 	})
 
 	t.Run("false and null fit the narrow domain", func(t *testing.T) {
@@ -332,9 +328,7 @@ func TestBoolToDecimalAssignmentValues(t *testing.T) {
 			NewFunctionTestInput(d11, []types.Decimal64{}, []bool{}),
 		}
 		expect := NewFunctionTestResult(d11, false, []types.Decimal64{0, 0}, []bool{false, true})
-		tcc := NewFunctionTestCase(proc, inputs, expect, NewCast)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, NewCast, expect, inputs...)
 	})
 
 	t.Run("high scale keeps the exact coefficient", func(t *testing.T) {
@@ -343,8 +337,6 @@ func TestBoolToDecimalAssignmentValues(t *testing.T) {
 			NewFunctionTestInput(d58, []types.Decimal256{}, []bool{}),
 		}
 		expect := NewFunctionTestResult(d58, false, []types.Decimal256{one256}, []bool{false})
-		tcc := NewFunctionTestCase(proc, inputs, expect, NewCast)
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, info)
+		checkFunction(t, proc, NewCast, expect, inputs...)
 	})
 }

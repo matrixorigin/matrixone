@@ -1112,12 +1112,10 @@ func TestAccountedGroupProjectionClosesBeforePreparedAttemptTerminal(t *testing.
 		[]*plan.Expr{colExpr(0, types.T_int32)},
 		[]aggexec.AggFuncExecExpression{countStarAgg()},
 	)
-	g.ProjectList = []*plan.Expr{{
-		Typ: plan.Type{Id: int32(types.T_varchar)},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Sval{Sval: "accounted-projection-result-payload"},
-		}},
-	}}
+	g.ProjectList = []*plan.Expr{plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_varchar)},
+		&plan.Literal{Value: &plan.Literal_Sval{Sval: "accounted-projection-result-payload"}},
+	)}
 	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
 	g.AppendChild(child)
 	allocation := installGroupTestAllocation(t, g, proc, 64<<20)
@@ -2019,15 +2017,7 @@ func TestAccountedGroupSpillPreservesStringKeys(t *testing.T) {
 }
 
 func testAllocationColumnExpr(pos int32, typ types.Type) *plan.Expr {
-	return &plan.Expr{
-		Typ: plan.Type{
-			Id:      int32(typ.Oid),
-			Width:   typ.Width,
-			Scale:   typ.Scale,
-			Charset: uint32(typ.Charset),
-		},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}},
-	}
+	return plan.NewColExpr(plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale, Charset: uint32(typ.Charset)}, 0, pos, "")
 }
 
 func makeSupportedAggregateSpillInput(

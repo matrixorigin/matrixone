@@ -32,10 +32,9 @@ import (
 // holds the given ordinary base tables.
 func newGraphTestCompiler(t testing.TB, ddls ...string) *MockCompilerContext {
 	t.Helper()
-	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	mock := newTestOptimizer(t)
 	for _, ddl := range ddls {
-		p, err := runOneStmt(mock, t, ddl)
-		require.NoError(t, err, ddl)
+		p := mustPlan(t, mock, ddl)
 		def := p.GetDdl().GetCreateTable().GetTableDef()
 		def.TableType = catalog.SystemOrdinaryRel // the engine reports the relkind on resolution
 		mock.ctxt.tables[def.Name] = def
@@ -46,8 +45,7 @@ func newGraphTestCompiler(t testing.TB, ddls ...string) *MockCompilerContext {
 
 func buildGraphStatement(t *testing.T, compiler CompilerContext, sql string) (*Plan, error) {
 	t.Helper()
-	stmt, err := mysql.ParseOne(compiler.GetContext(), sql, 1)
-	require.NoError(t, err, sql)
+	stmt := mustParseStmt(t, compiler.GetContext(), sql)
 	defer stmt.Free()
 	return BuildPlan(compiler, stmt, false, nil)
 }
@@ -323,8 +321,7 @@ func TestStoredGraphDeclarationKeepsIdentifierCase(t *testing.T) {
 
 	// A declaration created under lower_case_table_names=1 is stored folded
 	// and is read back as it is.
-	folded, err := mysql.ParseOne(context.Background(), ddl, 1)
-	require.NoError(t, err)
+	folded := mustParseStmt(t, context.Background(), ddl)
 	defer folded.Free()
 	foldedStored := GraphDeclarationSQL(folded.(*tree.CreatePropertyGraph))
 	foldedDecl, err := ParseGraphDeclaration(context.Background(), foldedStored)

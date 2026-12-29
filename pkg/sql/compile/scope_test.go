@@ -393,26 +393,19 @@ func BenchmarkCompileTableScanOrdinaryFilterInlineOnly(b *testing.B) {
 
 func makeOrdinaryTableScanFilterNode() *plan.Node {
 	return &plan.Node{
-		FilterList: []*plan.Expr{{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_Bval{Bval: true},
-		}}}},
+		FilterList:  []*plan.Expr{plan.NewLiteralExpr(plan.Type{}, &plan.Literal{Value: &plan.Literal_Bval{Bval: true}})},
 		ProjectList: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
 	}
 }
 
 func makeUserLevelLockExpr(fid int64) *plan.Expr {
-	return &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(fid) << 32},
-			Args: []*plan.Expr{
-				{Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "concat"},
-					Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
-				}}},
-				{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dval{Dval: 0}}}},
-			},
-		}},
-	}
+	return plan.NewFunctionExpr(plan.Type{}, &plan.ObjectRef{Obj: int64(fid) << 32}, []*plan.Expr{
+		{Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{ObjName: "concat"},
+			Args: []*plan.Expr{{Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0}}}},
+		}}},
+		{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Dval{Dval: 0}}}},
+	})
 }
 
 func TestScopeSerialization(t *testing.T) {
@@ -862,7 +855,7 @@ func generateScopeCases(t *testing.T, testCases []string) []*Scope {
 		db.rels["nation"] = newStubRelation("nation")
 		db.rels["region"] = newStubRelation("region")
 		e.dbs["tpch"] = db
-		compilerCtx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t1))
+		compilerCtx := plan2.NewMockCompilerContext(true, testutil.NewPlanProcess(t1))
 		compilerCtx.SetContext(defines.AttachAccountId(context.Background(), catalog.System_Account))
 		opt := plan2.NewBaseOptimizer(compilerCtx)
 		ctx := compilerCtx.GetContext()
@@ -1114,10 +1107,7 @@ func TestNewParallelScopeConsolidatesOrderedTopStreams(t *testing.T) {
 	external.OrderedStream = true
 	limitExpr := plan2.MakePlan2Uint64ConstExprWithType(100000)
 	orderBy := []*plan.OrderBySpec{{
-		Expr: &plan.Expr{
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
-			Typ:  plan.Type{Id: int32(types.T_int64)},
-		},
+		Expr: plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0, ""),
 	}}
 	localTop := top.NewArgument().WithLimit(limitExpr).WithFs(orderBy).WithOrderedOutput()
 	localTop.AppendChild(table_scan.NewArgument())
@@ -3568,12 +3558,10 @@ func TestIVFFlatPreservesMembershipBuildFailure(t *testing.T) {
 	scan := &plan.IndexSearchScan{
 		Index:       &plan.IndexDef{IndexAlgo: "ivfflat"},
 		SourceTable: &plan.ObjectRef{},
-		QueryPayload: &plan.Expr{
-			Typ: plan.Type{Id: int32(types.T_array_float32), Width: 2},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))},
-			}},
-		},
+		QueryPayload: plan.NewLiteralExpr(
+			plan.Type{Id: int32(types.T_array_float32), Width: 2},
+			&plan.Literal{Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))}},
+		),
 		CandidateLimit: plan2.MakePlan2Uint64ConstExprWithType(1),
 	}
 	scope := &Scope{Proc: proc, DataSource: &Source{
@@ -3780,12 +3768,10 @@ func TestBuildVectorIndexReadersRejectsIncompleteRuntimeState(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, readers, 1)
 
-	query := &plan.Expr{
-		Typ: plan.Type{Id: int32(types.T_array_float32), Width: 2},
-		Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))},
-		}},
-	}
+	query := plan.NewLiteralExpr(
+		plan.Type{Id: int32(types.T_array_float32), Width: 2},
+		&plan.Literal{Value: &plan.Literal_VecVal{VecVal: string(types.ArrayToBytes([]float32{1, 2}))}},
+	)
 	nullLimit := &plan.IndexSearchScan{
 		Index:          &plan.IndexDef{IndexAlgo: "ivfflat"},
 		QueryPayload:   query,

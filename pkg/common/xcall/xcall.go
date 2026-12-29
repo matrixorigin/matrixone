@@ -190,6 +190,11 @@ func cFrameLayout() (i, p, r uintptr) {
 	return unsafe.Offsetof(f.i), unsafe.Offsetof(f.p), unsafe.Offsetof(f.r)
 }
 
+// pbitmapLayout is checked by XCPBitmap_V1 before returning its table.
+func pbitmapLayout() (table, fixed uintptr) {
+	return unsafe.Sizeof(pbitmapAPI{}), unsafe.Sizeof(fixedKeys{})
+}
+
 func sliceData[T any](s []T) unsafe.Pointer {
 	if len(s) == 0 {
 		return nil
@@ -361,15 +366,17 @@ type sdkFuncs struct {
 	jitAvailable, jitCompile, jitSymbol, jitFree uintptr
 	// usearchSearch is XCUsearch_FilteredSearch, or 0 for an SDK built
 	// without it.
-	usearchSearch uintptr
-	runtimes      uint64
+	usearchSearch   uintptr
+	usearchSearch64 uintptr // distinct symbol so the SDK cannot write float slots into a double buffer
+	pbitmap         *pbitmapAPI
+	runtimes        uint64
 	// funcs holds the XCall_* functions resolved so far. It is never written
 	// once published; Lookup publishes a copy with the new function.
 	funcs map[string]Func
 }
 
-// LoadAtStartup loads the SDK named by cfg. A failure is logged, not
-// returned: the service runs, and an XCall function fails when used.
+// LoadAtStartup loads the SDK named by cfg and logs failures. The service
+// checks Ready before starting. Standalone callers see errors on first use.
 //
 // With no path configured it tries lib/<LibName> beside the running binary,
 // where make stages it, then <LibName> on the dynamic loader's search path,
@@ -489,6 +496,13 @@ func Load(path string) (err error) {
 	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch"); err == nil {
 		f.usearchSearch = p
 	}
+	if p, err := purego.Dlsym(h, "XCUsearch_FilteredSearch64"); err == nil {
+		f.usearchSearch64 = p
+	}
+	if p, err := purego.Dlsym(h, "XCPBitmap_V1"); err == nil {
+		table, fixed := pbitmapLayout()
+		f.pbitmap = bindPBitmap(p, table, fixed)
+	}
 	ok = true
 	sdk.err = nil
 	sdk.loaded.Store(f)
@@ -527,8 +541,7 @@ func Loaded() bool {
 	return sdk.loaded.Load() != nil
 }
 
-// Ready reports why a server cannot run on the SDK as loaded: it is not
-// loaded, or it lacks the usearch filtered search that HNSW queries need.
+// Ready checks that the loaded SDK supports filtered search and paged bitmaps.
 // mo-service checks it after LoadAtStartup and refuses to start on an error.
 func Ready() error {
 	f := sdk.loaded.Load()
@@ -539,6 +552,9 @@ func Ready() error {
 	}
 	if f.usearchSearch == 0 {
 		return errNoUsearchSearch()
+	}
+	if f.pbitmap == nil {
+		return errNoPBitmap()
 	}
 	return nil
 }
@@ -877,6 +893,16 @@ func errNoUsearchSearch() error {
 // A process that has not loaded the SDK (an embedded service, a test) loads
 // it from the default places on first use.
 func UsearchFilteredSearch(s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []float32) (int, error) {
+	return usearchFilteredSearch(s, query, keys, distances)
+}
+
+// UsearchFilteredSearch64 preserves distances that cannot be represented by
+// the legacy float slots. An older SDK must fail before writing any slot.
+func UsearchFilteredSearch64(s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []float64) (int, error) {
+	return usearchFilteredSearch(s, query, keys, distances)
+}
+
+func usearchFilteredSearch[D float32 | float64](s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []D) (int, error) {
 	if len(keys) == 0 || len(keys) != len(distances) {
 		return 0, moerr.NewInternalErrorNoCtx("xcall: usearch search needs result slots")
 	}
@@ -889,13 +915,19 @@ func UsearchFilteredSearch(s *UsearchSearch, query unsafe.Pointer, keys []uint64
 			return 0, notLoaded()
 		}
 	}
-	if f.usearchSearch == 0 {
+	entry := f.usearchSearch
+	if _, wide := any(distances).([]float64); wide {
+		entry = f.usearchSearch64
+		if entry == 0 {
+			return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_FilteredSearch64")
+		}
+	} else if entry == 0 {
 		return 0, errNoUsearchSearch()
 	}
 	s.Count = uint64(len(keys))
 	s.found, s.err = 0, 0
 	// The SDK refuses a struct of another size rather than write into it.
-	rc := callC(f.usearchSearch, Ptr(s), Int(unsafe.Sizeof(*s)), Arg{p: query}, Ptr(&keys[0]), Ptr(&distances[0]))
+	rc := callC(entry, Ptr(s), Int(unsafe.Sizeof(*s)), Arg{p: query}, Ptr(&keys[0]), Ptr(&distances[0]))
 	if int32(rc) != 0 {
 		return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK's XCUsearchSearch layout differs from this binary's")
 	}

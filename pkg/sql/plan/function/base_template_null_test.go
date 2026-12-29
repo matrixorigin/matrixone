@@ -22,12 +22,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
 func TestTernaryStrFixedStrToFixedPreservesNullAndSelectionSemantics(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -50,53 +51,35 @@ func TestTernaryStrFixedStrToFixedPreservesNullAndSelectionSemantics(t *testing.
 	}
 
 	t.Run("all operands constant", func(t *testing.T) {
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a"}, nil),
-				NewFunctionTestConstInput(types.T_uint64.ToType(), []uint64{2}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"xyz"}, nil),
-			},
-			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{6}, []bool{false}),
-			eval,
+		checkFunction(t, proc, eval,
+			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{6}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a"}, nil),
+			NewFunctionTestConstInput(types.T_uint64.ToType(), []uint64{2}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"xyz"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 
 	t.Run("operand nulls are merged by row", func(t *testing.T) {
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b", "c"}, []bool{false, true, false}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{2, 3, 4}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"x", "y", "z"}, []bool{true, false, false}),
-			},
+		checkFunction(t, proc, eval,
 			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 0, 0}, []bool{true, true, true}),
-			eval,
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b", "c"}, []bool{false, true, false}),
+			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{2, 3, 4}, []bool{false, false, true}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"x", "y", "z"}, []bool{true, false, false}),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 
 	t.Run("constant null operand", func(t *testing.T) {
-		caseData := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b"}, nil),
-				NewFunctionTestConstInput(types.T_uint64.ToType(), []uint64{0}, []bool{true}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"x", "y"}, nil),
-			},
+		checkFunction(t, proc, eval,
 			NewFunctionTestResult(types.T_uint64.ToType(), false, []uint64{0, 0}, []bool{true, true}),
-			eval,
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b"}, nil),
+			NewFunctionTestConstInput(types.T_uint64.ToType(), []uint64{0}, []bool{true}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"x", "y"}, nil),
 		)
-		succeed, info := caseData.RunAndFree()
-		require.True(t, succeed, info)
 	})
 }
 
 func TestUnaryFixedToStrConstNullPreservesResultCardinality(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -133,7 +116,7 @@ func TestUnaryFixedToStrConstNullPreservesResultCardinality(t *testing.T) {
 }
 
 func TestBinaryStrFixedToStrMixedNullPreservesRowPositions(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -171,41 +154,31 @@ func TestBinaryStrFixedToStrMixedNullPreservesRowPositions(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(
-				proc,
-				test.inputs,
-				NewFunctionTestResult(
-					types.T_varchar.ToType(),
-					false,
-					test.expected,
-					[]bool{false, true, false},
-				),
-				func(
-					parameters []*vector.Vector,
-					result vector.FunctionResultWrapper,
-					proc *process.Process,
-					length int,
-				) error {
-					return opBinaryStrFixedToStrWithErrorCheck[int64](
-						parameters,
-						result,
-						proc,
-						length,
-						func(value string, suffix int64) (string, error) {
-							return fmt.Sprintf("%s%d", value, suffix), nil
-						},
-					)
-				},
+			checkNamedFunction(t, proc, func(
+				parameters []*vector.Vector,
+				result vector.FunctionResultWrapper,
+				proc *process.Process,
+				length int,
+			) error {
+				return opBinaryStrFixedToStrWithErrorCheck[int64](
+					parameters,
+					result,
+					proc,
+					length,
+					func(value string, suffix int64) (string, error) {
+						return fmt.Sprintf("%s%d", value, suffix), nil
+					},
+				)
+			}, "",
+				NewFunctionTestResult(types.T_varchar.ToType(), false, test.expected, []bool{false, true, false}),
+				test.inputs...,
 			)
-
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
 
 func TestVarlenaConstResultsShareNonInlinePayload(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -337,7 +310,7 @@ func TestVarlenaConstResultsShareNonInlinePayload(t *testing.T) {
 }
 
 func TestVarlenaConstNullTemplatesPreserveResultCardinality(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -478,26 +451,16 @@ func TestVarlenaConstNullTemplatesPreserveResultCardinality(t *testing.T) {
 			if resultType.Oid == types.T_any {
 				resultType = types.T_varchar.ToType()
 			}
-			testCase := NewFunctionTestCase(
-				proc,
-				test.inputs,
-				NewFunctionTestResult(
-					resultType,
-					false,
-					[]string{"", ""},
-					[]bool{true, true},
-				),
-				test.fn,
+			checkFunction(t, proc, test.fn,
+				NewFunctionTestResult(resultType, false, []string{"", ""}, []bool{true, true}),
+				test.inputs...,
 			)
-
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
 
 func TestVarlenaConstErrorAndInvalidInputsPreserveResultCardinality(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -535,26 +498,16 @@ func TestVarlenaConstErrorAndInvalidInputsPreserveResultCardinality(t *testing.T
 			if resultType.Oid == types.T_any {
 				resultType = types.T_varchar.ToType()
 			}
-			testCase := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{test.input},
-				NewFunctionTestResult(
-					resultType,
-					false,
-					[]string{"", ""},
-					[]bool{true, true},
-				),
-				test.fn,
+			checkFunction(t, proc, test.fn,
+				NewFunctionTestResult(resultType, false, []string{"", ""}, []bool{true, true}),
+				test.input,
 			)
-
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
 		})
 	}
 }
 
 func TestMoTupleExprMixedNullPreservesRowPositions(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
@@ -583,7 +536,7 @@ func TestMoTupleExprMixedNullPreservesRowPositions(t *testing.T) {
 }
 
 func TestMoTupleExprConstNonInlineResultSharesPayload(t *testing.T) {
-	proc := newMemoryFunctionTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() {
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())

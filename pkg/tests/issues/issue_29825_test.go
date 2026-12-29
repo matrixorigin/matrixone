@@ -37,12 +37,11 @@ func TestIssue29825AutoIncrementExhaustionAcrossCNs(t *testing.T) {
 		var conns [2]*sql.Conn
 		var services [2]cnservice.Service
 		for i := range conns {
-			cn, err := c.GetCNService(i)
-			require.NoError(t, err)
+			cn := testutils.RequireCN(t, c, i)
 			services[i] = cn.RawService().(cnservice.Service)
-			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-			require.NoError(t, err)
+			db := testutils.OpenCN(t, cn)
 			defer db.Close()
+			var err error
 			conns[i], err = db.Conn(ctx)
 			require.NoError(t, err)
 			defer conns[i].Close()

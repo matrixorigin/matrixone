@@ -1104,7 +1104,9 @@ func ReWriteCheckpointAndBlockFromKey(
 	defer encoder.Close()
 	if len(insertObjBatch) > 0 {
 		objectInfoMeta := ckputil.NewObjectListBatch(ckpReader.mp)
+		defer objectInfoMeta.Clean(ckpReader.mp)
 		tombstoneInfoMeta := ckputil.NewObjectListBatch(ckpReader.mp)
+		defer tombstoneInfoMeta.Clean(ckpReader.mp)
 		infoInsert := make(map[int]*objData, 0)
 		infoInsertTombstone := make(map[int]*objData, 0)
 		for tid := range insertObjBatch {
@@ -1192,6 +1194,7 @@ func ReWriteCheckpointAndBlockFromKey(
 
 	} else {
 		dest := ckputil.NewObjectListBatch(ckpReader.mp)
+		defer dest.Clean(ckpReader.mp)
 		if err = ckpReader.ForEachRow(
 			ctx,
 			func(

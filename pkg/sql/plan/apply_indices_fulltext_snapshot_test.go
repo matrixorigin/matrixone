@@ -41,7 +41,7 @@ func coveredFulltext2Fixture(t *testing.T, snapshot *plan.Snapshot) (
 ) {
 	t.Helper()
 
-	builder = NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	builder = newSelectBuilder(t)
 	bindCtx := NewBindContext(builder, nil)
 
 	scanTag := builder.genNewBindTag()
@@ -65,19 +65,13 @@ func coveredFulltext2Fixture(t *testing.T, snapshot *plan.Snapshot) (
 		BindingTags:  []int32{scanTag},
 		ScanSnapshot: snapshot,
 		// match(body, 'x' IN NATURAL LANGUAGE MODE)
-		FilterList: []*plan.Expr{{
-			Typ: plan.Type{Id: int32(types.T_float32)},
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &ObjectRef{ObjName: "match_against"},
-				Args: []*plan.Expr{
-					makePlan2StringConstExprWithType("x"),
-					{
-						Typ:  plan.Type{Id: int32(types.T_int64)},
-						Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: int64(tree.FULLTEXT_NL)}}},
-					},
-				},
-			}},
-		}},
+		FilterList: []*plan.Expr{plan.NewFunctionExpr(plan.Type{Id: int32(types.T_float32)}, &ObjectRef{ObjName: "match_against"}, []*plan.Expr{
+			makePlan2StringConstExprWithType("x"),
+			{
+				Typ:  plan.Type{Id: int32(types.T_int64)},
+				Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: int64(tree.FULLTEXT_NL)}}},
+			},
+		})},
 	}
 	nodeID = builder.appendNode(scanNode, bindCtx)
 	for i := 0; i < 10; i++ {
@@ -88,10 +82,7 @@ func coveredFulltext2Fixture(t *testing.T, snapshot *plan.Snapshot) (
 		NodeType: plan.Node_PROJECT,
 		Children: []int32{nodeID},
 		// pk only
-		ProjectList: []*plan.Expr{{
-			Typ:  plan.Type{Id: int32(types.T_int64), Width: 64},
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 0}},
-		}},
+		ProjectList: []*plan.Expr{GetColExpr(plan.Type{Id: int32(types.T_int64), Width: 64}, scanTag, 0)},
 	}
 	sortNode = &plan.Node{NodeType: plan.Node_SORT, Children: []int32{nodeID}}
 
@@ -167,10 +158,10 @@ func TestCoveredFulltext2ScoreLimitOnlyForEquivalentSort(t *testing.T) {
 				Expr: GetColExpr(plan.Type{Id: int32(types.T_float32)}, ctx.projectTag, 1),
 				Flag: plan.OrderBySpec_DESC | plan.OrderBySpec_INTERNAL,
 			}
-			scanNode.FilterList = append(scanNode.FilterList, fnExpr("is_null", &plan.Expr{
-				Typ:  plan.Type{Id: int32(types.T_int64)},
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanNode.BindingTags[0], ColPos: 2, Name: "tag"}},
-			}))
+			scanNode.FilterList = append(
+				scanNode.FilterList,
+				fnExpr("is_null", plan.NewColExpr(plan.Type{Id: int32(types.T_int64)}, scanNode.BindingTags[0], 2, "tag")),
+			)
 			if tc.keys == nil {
 				sortNode.OrderBy = []*plan.OrderBySpec{scoreKey}
 			} else {
@@ -305,8 +296,7 @@ func TestCoveredFulltext2ScoreLimitOnBoundSQL(t *testing.T) {
 			if tc.wrap {
 				statement = "SELECT id FROM (" + statement + ") AS page"
 			}
-			p, err := runOneStmt(optimizer, t, statement)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, statement)
 			query := p.GetQuery()
 			planned := &QueryBuilder{qry: query}
 			scans := collectFullTextFunctionScans(planned, query.Steps[0])
@@ -368,8 +358,7 @@ func TestJoinFulltext2ScoreLimitOnBoundSQL(t *testing.T) {
 				statement += " ORDER BY " + tc.orderBy
 			}
 			statement += " " + tc.pagination
-			p, err := runOneStmt(optimizer, t, statement)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, statement)
 			query := p.GetQuery()
 			planned := &QueryBuilder{qry: query}
 			scans := collectFullTextFunctionScans(planned, query.Steps[0])
@@ -408,8 +397,7 @@ func TestFulltext2PeeledIncludeFiltersStayOnBaseScans(t *testing.T) {
 			statement := `SELECT ft.id, ft.title FROM ft
 				WHERE MATCH(title, body) AGAINST('hello' IN BOOLEAN MODE)
 				AND base_id IS NULL` + tc.residual + " " + tc.pagination
-			p, err := runOneStmt(optimizer, t, statement)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, statement)
 			query := p.GetQuery()
 			planned := &QueryBuilder{qry: query}
 			scans := collectFullTextFunctionScans(planned, query.Steps[0])
@@ -463,8 +451,7 @@ func TestFulltext2ScoreLimitParityWithIncludeFilters(t *testing.T) {
 				statement += " ORDER BY " + tc.orderBy
 			}
 			statement += " LIMIT 2"
-			p, err := runOneStmt(optimizer, t, statement)
-			require.NoError(t, err)
+			p := mustPlan(t, optimizer, statement)
 			query := p.GetQuery()
 			planned := &QueryBuilder{qry: query}
 			scans := collectFullTextFunctionScans(planned, query.Steps[0])
@@ -504,8 +491,7 @@ func TestFulltext2ScoreLimitParityWithMembershipPrefilter(t *testing.T) {
 		if strings.Contains(limit, "?") {
 			statement = "prepare p from '" + statement + "'"
 		}
-		p, err := runOneStmt(optimizer, t, statement)
-		require.NoError(t, err)
+		p := mustPlan(t, optimizer, statement)
 		query := p.GetQuery()
 		if prepare := p.GetDcl().GetPrepare(); prepare != nil {
 			query = prepare.Plan.GetQuery()

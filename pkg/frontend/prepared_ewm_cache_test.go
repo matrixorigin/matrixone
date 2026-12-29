@@ -139,7 +139,7 @@ func TestPreparedEwmDisablesMixedRuntimeSpecializationCache(t *testing.T) {
 		require.NotNil(t, p)
 		require.True(t, prepared.hasEwmParams)
 		require.Nil(t, comp, "a value-bound ewm decay must not reuse a compile")
-		require.Nil(t, cw.runtimeCacheTarget, "mixed ABS specialization must not admit the ewm compile")
+		require.Nil(t, cw.pendingRuntime.owner, "mixed ABS specialization must not admit the ewm compile")
 	}
 	// successive EXECUTEs of the same statement with different decay values
 	for _, alpha := range []string{"0.25", "0.75"} {
@@ -234,7 +234,7 @@ func TestPreparedEwmRealTimeConfigIsExcludedFromBothCaches(t *testing.T) {
 		"a real-time decay/policy configuration must mark the statement ewm-parameterized")
 	require.Nil(t, comp,
 		"a clock-evaluated ewm configuration must rebuild on every EXECUTE")
-	require.Nil(t, cw.runtimeCacheTarget,
+	require.Nil(t, cw.pendingRuntime.owner,
 		"the runtime-specialization cache must not admit a clock-dependent configuration")
 
 	// the literal-only twin keeps the caches: no execution dependency

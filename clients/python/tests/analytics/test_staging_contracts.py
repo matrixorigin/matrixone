@@ -6,25 +6,29 @@
 import os
 import threading
 from concurrent.futures import CancelledError
+from datetime import date, datetime
+from decimal import Decimal
 
 import pytest
 
-pa = pytest.importorskip('pyarrow', minversion='18.0.0')
-
 from matrixone.analytics import _plan_files, _stage_arrow
+
+pa = pytest.importorskip('pyarrow', minversion='18.0.0')
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('asynchronous', [False, True])
 @pytest.mark.parametrize('formats,rejected', [(('arrow', 'parquet'), True), (('parquet', 'arrow'), False)])
 async def test_upload_requalifies_format_before_target_mutation(tmp_path, monkeypatch, asynchronous, formats, rejected):
-    from contextlib import contextmanager, asynccontextmanager
+    from contextlib import asynccontextmanager, contextmanager
     from types import SimpleNamespace
+
     from sqlalchemy.exc import OperationalError
-    from matrixone import Client, AsyncClient
-    from matrixone.exceptions import QueryError
+
     import matrixone.analytics as sync_module
     import matrixone.async_analytics as async_module
+    from matrixone import AsyncClient, Client
+    from matrixone.exceptions import QueryError
 
     probes = iter(formats)
     statements, loaded = [], []
@@ -95,33 +99,140 @@ async def test_upload_requalifies_format_before_target_mutation(tmp_path, monkey
         client._engine = None
 
 
-def stage(data, tmp_path, limit=1 << 20, cancelled=None, file_format='arrow'):
+def stage(data, tmp_path, limit=1 << 20, cancelled=None, file_format='arrow', schema=None):
     paths = []
     try:
-        result = _stage_arrow(data, tmp_path, None, 2, limit, paths.append, cancelled, file_format=file_format)
+        result = _stage_arrow(data, tmp_path, schema, 2, limit, paths.append, cancelled, file_format=file_format)
         return result, paths
     except BaseException as error:
         error.test_owned_paths = paths
         raise
 
 
+def assert_rejected_input(data, tmp_path, schema, column):
+    with pytest.raises(ValueError, match='input column ' + column) as caught:
+        stage(data, tmp_path, schema=schema)
+    for path in caught.value.test_owned_paths:
+        os.unlink(path)
+
+
+@pytest.mark.parametrize(
+    'values,target',
+    [
+        (pa.array([Decimal('9007199254740993')]).dictionary_encode(), pa.float64()),
+        (pa.array([0.1]), pa.float32()),
+        (pa.array([1.25]), pa.decimal128(8, 1)),
+        (pa.array([0.1]), pa.decimal128(38, 6)),
+        (pa.array([Decimal(2**64 - 1)], pa.decimal128(20, 0)), pa.decimal128(38, 30)),
+        (pa.array(['1e500']), pa.float64()),
+        (pa.array(['9007199254740993']), pa.dictionary(pa.int8(), pa.dictionary(pa.int16(), pa.float64()))),
+        (pa.array([b'0.1']), pa.float32()),
+        (pa.array([2]), pa.bool_()),
+        (pa.array([1], pa.int64()), pa.date64()),
+        (pa.array([-1], pa.time64('us')), pa.time64('us')),
+    ],
+)
+def test_checked_staging_rejects_inexact_or_invalid_values(tmp_path, values, target):
+    assert_rejected_input(pa.table({'v': values}), tmp_path, pa.schema([('v', target)]), 'v')
+
+
+def test_checked_staging_normalizes_nested_dictionary_values(tmp_path):
+    dtype = pa.dictionary(pa.int8(), pa.dictionary(pa.int16(), pa.decimal128(8, 2)))
+    schema = pa.schema([('v', dtype)])
+    staged, paths = stage(pa.table({'v': ['1.25', None]}), tmp_path, schema=schema)
+    try:
+        with pa.ipc.open_file(staged.path) as reader:
+            assert reader.schema.types == [pa.decimal128(19, 2)]
+            assert reader.read_all()['v'].to_pylist() == [Decimal('1.25'), None]
+    finally:
+        for path in paths:
+            os.unlink(path)
+
+
+def test_checked_staging_projects_pandas_before_casting(tmp_path):
+    pd = pytest.importorskip('pandas')
+    import numpy as np
+
+    frame = pd.DataFrame(
+        {
+            'ignored': [object(), object(), object()],
+            'amount': [Decimal('1.9'), 100, None],
+            'whole': [1, 2, None],
+            'id': [np.uint64(2**64 - 1), 1, None],
+        },
+        dtype=object,
+    )
+    assert_rejected_input(frame, tmp_path, pa.schema([('amount', pa.int64())]), 'amount')
+    money = pa.decimal128(8, 2)
+    target = pa.schema([('id', pa.uint64()), ('amount', money), ('whole', money)])
+    staged, paths = stage(frame, tmp_path, schema=target)
+    try:
+        with pa.ipc.open_file(staged.path) as reader:
+            assert reader.read_all().to_pydict() == {
+                'id': [2**64 - 1, 1, None],
+                'amount': [Decimal('1.90'), Decimal('100.00'), None],
+                'whole': [Decimal('1.00'), Decimal('2.00'), None],
+            }
+    finally:
+        for path in paths:
+            os.unlink(path)
+
+
+@pytest.mark.parametrize(
+    'values,target',
+    [([1, None, 1000000], pa.decimal128(8, 2)), (['0.125', '9007199254740993'], pa.float64())],
+)
+def test_checked_staging_rejects_lossy_pandas_numbers(tmp_path, values, target):
+    pd = pytest.importorskip('pandas')
+    frame = pd.DataFrame({'v': values}, dtype=object)
+    assert_rejected_input(frame, tmp_path, pa.schema([('v', target)]), 'v')
+
+
+@pytest.mark.parametrize('explicit', [False, True])
+def test_checked_staging_rejects_lossy_pandas_time_inference(tmp_path, explicit):
+    pd = pytest.importorskip('pandas')
+    schema = pa.schema([('ts', pa.timestamp('ns'))]) if explicit else None
+    mixed = [date(2024, 6, 7), datetime(2024, 6, 8, 23, 59)]
+    for values in (mixed, mixed[::-1], [None, pd.Timestamp('2026-01-02 11:23:02.123456789')]):
+        frame = pd.DataFrame({'ts': values}, dtype=object)
+        assert_rejected_input(frame, tmp_path, schema, 'ts')
+
+
+def test_checked_staging_keeps_reader_ownership_and_column_order(tmp_path):
+    table = pa.table({'a': [1], 'b': [2]})
+    with pytest.raises(ValueError, match='names/order'):
+        stage(table, tmp_path, schema=pa.schema([('b', pa.int64()), ('a', pa.int64())]))
+    with table.to_reader() as reader:
+        with pytest.raises(ValueError, match='Reader schema'):
+            stage(reader, tmp_path, schema=pa.schema([('a', pa.float64()), ('b', pa.int64())]))
+        assert reader.read_all().equals(table)
+    assert not list(tmp_path.glob('mo_py_arrow_*'))
+
+
 @pytest.mark.parametrize('file_format', ['arrow', 'parquet'])
-def test_staging_is_readable_with_checked_types(tmp_path, file_format):
+@pytest.mark.parametrize('explicit', [False, True])
+def test_checked_staging_preserves_values_and_batch_bounds(tmp_path, file_format, explicit):
     table = pa.table({'id': [1, 2, None], 'value': ['a', '', 'b']})
-    staged, paths = stage(table, tmp_path, file_format=file_format)
+    expected = table
+    if explicit:
+        decimals = pa.array([Decimal('0.125'), None, Decimal('2')], pa.decimal128(30, 11))
+        floats = pa.array([0.125, None, 2.0])
+        table = table.append_column('a', decimals.dictionary_encode()).append_column('b', floats)
+        expected = expected.append_column('a', floats).append_column('b', decimals)
+    staged, paths = stage(table, tmp_path, file_format=file_format, schema=expected.schema if explicit else None)
     try:
         assert staged.rows == 3
         assert paths == [staged.path]
         assert staged.path.endswith('.' + file_format)
         if file_format == 'arrow':
             with pa.ipc.open_file(staged.path) as reader:
-                assert reader.read_all().equals(table)
+                assert reader.read_all().equals(expected)
                 assert reader.num_record_batches == 2
         else:
             import pyarrow.parquet as pq
 
             with pq.ParquetFile(staged.path) as reader:
-                assert reader.read().equals(table)
+                assert reader.read().equals(expected)
                 assert reader.num_row_groups == 2
     finally:
         for path in paths:

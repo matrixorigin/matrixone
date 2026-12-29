@@ -18,7 +18,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -49,11 +48,9 @@ func parseOneGrantOrRevoke(t *testing.T, sql string) tree.Statement {
 
 func newSessionForPrivilegeOwner(t *testing.T, stmt tree.Statement) *Session {
 	t.Helper()
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+
 	priv := determinePrivilegeSetOfStatement(stmt)
-	ses := newSes(priv, ctrl)
-	return ses
+	return newPrivilegeSession(t, priv)
 }
 
 // Test_doGrantPrivilegeRejectsColumnQualifiedPrivileges proves that a parsed
@@ -147,11 +144,7 @@ func Test_doGrantPrivilegePlainPrivilegeListStillGrants(t *testing.T) {
 	require.Equal(t, 0, countColumnQualifiedPrivileges(gp.Privileges))
 
 	ses := newSessionForPrivilegeOwner(t, gp)
-	bh := &backgroundExecTest{}
-	bh.init()
-	bh.sql2result["begin;"] = nil
-	bh.sql2result["commit;"] = nil
-	bh.sql2result["rollback;"] = nil
+	bh := newBackgroundExecTest()
 	sql, err := getSqlForRoleIdOfRole(ctx, "r1")
 	require.NoError(t, err)
 	bh.sql2result[sql] = newMrsForRoleIdOfRole([][]interface{}{{int64(5)}})
@@ -179,8 +172,7 @@ func Test_doRevokePrivilegePlainPrivilegeListStillRevokes(t *testing.T) {
 	require.Equal(t, 0, countColumnQualifiedPrivileges(rp.Privileges))
 
 	ses := newSessionForPrivilegeOwner(t, rp)
-	bh := &backgroundExecTest{}
-	bh.init()
+	bh := newBackgroundExecTest()
 	sql, err := getSqlForRoleIdOfRole(ctx, "r1")
 	require.NoError(t, err)
 	bh.sql2result[sql] = newMrsForRoleIdOfRole([][]interface{}{{int64(5)}})

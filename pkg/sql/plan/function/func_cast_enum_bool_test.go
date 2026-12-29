@@ -37,15 +37,14 @@ func TestCastEnumToBool(t *testing.T) {
 	expected := []bool{false, true, true, false}
 
 	require.True(t, IfTypeCastSupported(enumType.Oid, types.T_bool))
-	_, err := GetFunctionByName(context.Background(), "cast", []types.Type{enumType, types.T_bool.ToType()})
-	require.NoError(t, err)
+	mustResolveFunction(t, context.Background(), "cast", []types.Type{enumType, types.T_bool.ToType()})
 
 	inputs := []FunctionTestInput{
 		NewFunctionTestInput(enumType, values, nulls),
 		NewFunctionTestInput(types.T_bool.ToType(), []bool{}, []bool{}),
 	}
-	tc := NewFunctionTestCase(proc, inputs,
-		NewFunctionTestResult(types.T_bool.ToType(), false, expected, nulls), NewCast)
-	succeed, info := tc.RunAndFree()
-	require.True(t, succeed, info)
+	checkFunction(t, proc, NewCast,
+		NewFunctionTestResult(types.T_bool.ToType(), false, expected, nulls),
+		inputs...,
+	)
 }

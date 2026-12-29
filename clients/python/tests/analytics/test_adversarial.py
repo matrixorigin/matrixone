@@ -8,20 +8,17 @@ cleanup cannot turn a partially committed failure into a passing assertion.
 """
 
 import csv
-import io
 import math
 import os
 import random
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import event
 
 from matrixone import Client
-from matrixone.exceptions import QueryError
 from matrixone.analytics import _identifier
 
 pa = pytest.importorskip("pyarrow", minversion="18.0.0")
@@ -112,6 +109,18 @@ def test_decimal_extremes(trial, precision, scale):
     name = trial.table()
     trial.analytics.upload_arrow(name, data, trial.directory, batch_size=1)
     assert sorted(str(v) for v in trial.rows(name, schema=schema)["v"].to_pylist()) == sorted(str(v) for v in values)
+
+
+def test_checked_upload_fails_before_append_and_releases_staging(trial):
+    name = trial.table()
+    schema = pa.schema([("amount", pa.float64())])
+    data = pa.table({"amount": pa.array([Decimal("0.125"), Decimal("9007199254740993")], pa.decimal128(30, 11))})
+    assert trial.analytics.upload_arrow(name, data.slice(0, 1), trial.directory, schema=schema) == 1
+    with pytest.raises(ValueError, match="input column amount") as caught:
+        trial.analytics.upload_arrow(name, data, trial.directory, schema=schema, create=False, batch_size=1)
+    assert caught.value.phase == "staging" and caught.value.committed is False
+    assert not list(trial.directory.glob("mo_py_arrow_*"))
+    assert trial.rows(name)["amount"].to_pylist() == [0.125]
 
 
 @pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()], ids=str)
@@ -328,6 +337,12 @@ def test_result_conversion_failure_releases_connection(trial):
         ("SELECT CAST(1.5 AS DOUBLE) AS n", pa.int64()),
         ("SELECT CAST(0.1 AS DOUBLE) AS n", pa.float32()),
         ("SELECT CAST(9007199254740993 AS BIGINT) AS n", pa.float64()),
+        ("SELECT CAST(9007199254740993 AS DECIMAL(30,0)) AS n", pa.float64()),
+        ("SELECT CAST(16777217 AS DECIMAL(10,0)) AS n", pa.float32()),
+        ("SELECT CAST(2049 AS INT) AS n", pa.float16()),
+        ("SELECT '9007199254740993' AS n", pa.float64()),
+        ("SELECT '9007199254740993' AS n", pa.dictionary(pa.int32(), pa.float64())),
+        ("SELECT '16777217' AS n", pa.dictionary(pa.int32(), pa.float32())),
         ("SELECT CAST('2026-10-13 01:02:03.000001' AS DATETIME(6)) AS n", pa.timestamp("ms")),
         ("SELECT CAST('2026-10-13 01:02:03' AS DATETIME(6)) AS n", pa.date32()),
     ],
@@ -356,7 +371,7 @@ def test_small_pool_exhaustion_recovers(trial):
     from sqlalchemy.exc import TimeoutError
 
     try:
-        with c.analytics.query("SELECT 1 AS n") as held:
+        with c.analytics.query("SELECT 1 AS n"):
             with pytest.raises(TimeoutError):
                 c.analytics.query("SELECT 2 AS n")
         with c.analytics.query("SELECT 3 AS n") as result:

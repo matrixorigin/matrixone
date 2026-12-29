@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -380,7 +381,7 @@ func TestValidateLocalRuntimeFilterTopology(t *testing.T) {
 
 func TestOptionalRuntimeFilterFallbackSurvivesDataSourceInitialization(t *testing.T) {
 	const tag int32 = 7
-	proc := newPlanTestProcess(t)
+	proc := testutil.NewPlanProcess(t)
 	ctrl := gomock.NewController(t)
 	tx := mock_frontend.NewMockTxnOperator(ctrl)
 	tx.EXPECT().GetWorkspace().Return(&disttae.Transaction{}).AnyTimes()

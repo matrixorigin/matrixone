@@ -32,9 +32,7 @@ func TestLeastGreatestCollationCharTieAndNull(t *testing.T) {
 		fn, err := GetFunctionById(t.Context(), EncodeOverloadID(id, LeastGreatestCollationOverload))
 		require.NoError(t, err)
 		result := NewFunctionTestResult(typ, false, []string{"a ", "", ""}, []bool{false, true, true})
-		fc := NewFunctionTestCase(proc, inputs, result, fn.newOp())
-		ok, info := fc.RunAndFree()
-		require.True(t, ok, info)
+		checkFunction(t, proc, fn.testEval(t), result, inputs...)
 	}
 }
 
@@ -77,8 +75,7 @@ func TestLeastGreatestCollationOverloadSelection(t *testing.T) {
 				if types.IsUnicodeCollation(typ.Charset) {
 					typ.CollationVersion = 1
 				}
-				resolved, err := GetFunctionByName(t.Context(), name, []types.Type{typ, typ})
-				require.NoError(t, err)
+				resolved := mustResolveFunction(t, t.Context(), name, []types.Type{typ, typ})
 				_, overload := DecodeOverloadID(resolved.GetEncodedOverloadID())
 				require.Equal(t, tc.want, overload)
 			})

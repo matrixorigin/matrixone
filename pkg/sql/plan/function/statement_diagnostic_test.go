@@ -163,8 +163,7 @@ func diagnosticTestCall(t *testing.T, name string, kinds ...types.T) *plan.Expr 
 		argTypes[i] = kind.ToType()
 		args[i] = &plan.Expr{Typ: plan.Type{Id: int32(kind)}, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: int32(i)}}}
 	}
-	fn, err := GetFunctionByName(context.Background(), name, argTypes)
-	require.NoError(t, err)
+	fn := mustResolveFunction(t, context.Background(), name, argTypes)
 	return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
 		Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: name}, Args: args,
 	}}}

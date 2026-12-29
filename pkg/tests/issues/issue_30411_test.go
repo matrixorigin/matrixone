@@ -16,7 +16,6 @@ package issues
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,6 +26,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,13 +34,11 @@ func TestLoadRejectsDuplicatePrimaryKeys(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 		defer cancel()
-		cn, err := c.GetCNService(0)
-		require.NoError(t, err)
-		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
-		require.NoError(t, err)
+		cn := testutils.RequireCN(t, c, 0)
+		db := testutils.OpenCN(t, cn)
 		defer db.Close()
 		const database = "load_duplicate_primary_keys"
-		execSQLRequire(t, ctx, db, "create database "+database)
+		testutils.RequireExec(t, ctx, db, "create database "+database)
 		defer func() {
 			if t.Failed() {
 				// The shared fixture retires this generation on failure.
@@ -48,15 +46,13 @@ func TestLoadRejectsDuplicatePrimaryKeys(t *testing.T) {
 			}
 			cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			defer stop()
-			execSQLRequire(t, cleanup, db, "drop database "+database)
+			testutils.RequireExec(t, cleanup, db, "drop database "+database)
 		}()
-		conn, err := db.Conn(ctx)
-		require.NoError(t, err)
+		conn := testutils.RequireConn(t, ctx, db)
 		defer conn.Close()
 		exec := func(t *testing.T, query string) {
 			t.Helper()
-			_, err := conn.ExecContext(ctx, query)
-			require.NoError(t, err, query)
+			testutils.RequireExec(t, ctx, conn, query)
 		}
 		// Prove enforcement independently of optional TN full PK checking.
 		exec(t, "set session mo_pk_check_by_dn=off")
@@ -112,8 +108,7 @@ func TestLoadRejectsDuplicatePrimaryKeys(t *testing.T) {
 			var enabled int
 			require.NoError(t, conn.QueryRowContext(ctx, "select @@session.mo_pk_check_by_cn").Scan(&enabled))
 			require.Zero(t, enabled)
-			other, err := db.Conn(ctx)
-			require.NoError(t, err)
+			other := testutils.RequireConn(t, ctx, db)
 			defer other.Close()
 			exec(t, "create table switch_load(id bigint primary key,name varchar(20))")
 			exec(t, "create table switch_other(id bigint primary key,name varchar(20))")
@@ -127,7 +122,7 @@ func TestLoadRejectsDuplicatePrimaryKeys(t *testing.T) {
 			requireDuplicate(t, "insert into switch_load values(1,'a'),(1,'b')")
 			require.NoError(t, other.QueryRowContext(ctx, "select @@session.mo_pk_check_by_cn").Scan(&enabled))
 			require.Zero(t, enabled, "another live connection must not inherit ON")
-			_, err = other.ExecContext(ctx, load(filepath.Join(inputDir, "switch.csv"), database+".switch_other"))
+			_, err := other.ExecContext(ctx, load(filepath.Join(inputDir, "switch.csv"), database+".switch_other"))
 			require.NoError(t, err)
 			require.Equal(t, 2, count(t, "switch_other"))
 			_, err = conn.ExecContext(ctx, "set global mo_pk_check_by_cn=on")
