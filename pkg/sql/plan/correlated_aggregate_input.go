@@ -624,5 +624,80 @@ func (builder *QueryBuilder) estimateDetached(rootID int32) (*planpb.Stats, floa
 	if stats == nil {
 		return nil, 0
 	}
-	return DeepCopyStats(stats), builder.cteProducerCost(root, make(map[int32]bool))
+	cost := builder.cteProducerCost(root, make(map[int32]bool))
+	result := DeepCopyStats(stats)
+	if _, domain := builder.scalarAggregateKeyDomains[rootID]; domain {
+		builder.refineCorrelatedInputRows(builder.qry.Nodes[root], result)
+	}
+	return result, cost
+}
+
+// refineCorrelatedInputRows costs a filtered chain of comma joins before
+// predicate pushdown. The detached joins still look like cross products,
+// even when the WHERE clause matches each new table on a unique key.
+// Such joins can only remove rows from the first table. Estimate its
+// membership in the correlation domain, ignoring any further reductions.
+// The membership selectivity is an estimate, not a bound under skew.
+func (builder *QueryBuilder) refineCorrelatedInputRows(domain *planpb.Node, stats *planpb.Stats) {
+	nodes := builder.qry.Nodes
+	if domain.NodeType != planpb.Node_JOIN || domain.JoinType != planpb.Node_SEMI ||
+		len(domain.Children) != 2 || len(domain.OnList) == 0 || !finitePositive(stats.Outcnt) {
+		return
+	}
+	filter, keys := nodes[domain.Children[0]], nodes[domain.Children[1]]
+	if filter.NodeType != planpb.Node_FILTER || len(filter.Children) != 1 ||
+		keys.NodeType != planpb.Node_TABLE_SCAN || len(keys.BindingTags) != 1 || len(keys.FilterList) == 0 ||
+		keys.Stats == nil || IsDefaultStats(keys.Stats) || !finitePositive(keys.Stats.Outcnt) {
+		return
+	}
+	first := nodes[filter.Children[0]]
+	var dimensions []*planpb.Node
+	for first.NodeType == planpb.Node_JOIN {
+		if first.JoinType != planpb.Node_INNER || len(first.Children) != 2 || len(first.OnList) != 0 {
+			return
+		}
+		right := nodes[first.Children[1]]
+		if right.NodeType != planpb.Node_TABLE_SCAN || len(right.BindingTags) != 1 {
+			return
+		}
+		dimensions = append(dimensions, right)
+		first = nodes[first.Children[0]]
+	}
+	if len(dimensions) == 0 || first.NodeType != planpb.Node_TABLE_SCAN || len(first.BindingTags) != 1 ||
+		first.Stats == nil || IsDefaultStats(first.Stats) || !finitePositive(first.Stats.Outcnt) {
+		return
+	}
+
+	// Check the domain before adding any dimension tags. Looking up a
+	// dimension's key instead of a column of the first table is different.
+	seen := map[int32]bool{first.BindingTags[0]: true}
+	cols := make([]int32, 0, len(domain.OnList))
+	for _, eq := range domain.OnList {
+		pair, ok := correlationEquality(eq, keys, seen)
+		if !ok {
+			return
+		}
+		cols = append(cols, pair[2])
+	}
+	if !scanUniqueOn(keys, cols) {
+		return
+	}
+	conjuncts := splitPlanConjunctions(filter.FilterList)
+	for i := len(dimensions) - 1; i >= 0; i-- {
+		right := dimensions[i]
+		cols = cols[:0]
+		for _, pred := range conjuncts {
+			if pair, ok := correlationEquality(pred, right, seen); ok {
+				cols = append(cols, pair[2])
+			}
+		}
+		if !scanUniqueOn(right, cols) {
+			return
+		}
+		seen[right.BindingTags[0]] = true
+	}
+	rows := estimateSemiJoinOutcnt(domain, builder, first.NodeId, keys.NodeId, first.Stats, keys.Stats)
+	if finitePositive(rows) && rows < stats.Outcnt {
+		stats.Outcnt = rows
+	}
 }

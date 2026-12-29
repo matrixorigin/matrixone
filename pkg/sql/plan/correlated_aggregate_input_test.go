@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -165,4 +166,29 @@ func sinkScans(q *planpb.Query) (n int) {
 		}
 	}
 	return
+}
+
+func TestCorrelatedAggregateDimensionCost(t *testing.T) {
+	data, err := os.ReadFile("tpch/q2.sql")
+	require.NoError(t, err)
+	sql := string(data)
+	plan := tpchSF100PlanSQL(t, sql)
+	disabled := tpchSF100PlanSQLWithHints(t, sql, "sharedComputation=1")
+	require.Equal(t, 2, sinkScans(plan))
+	require.Zero(t, sinkScans(disabled))
+	require.Equal(t, resultColumnOrigins(disabled), resultColumnOrigins(plan))
+
+	// Keep the aggregate and outer restrictions identical in both cases.
+	// Joining suppliers by nation instead of their primary key can multiply
+	// each partsupp row. A missing equality can do the same.
+	for _, tc := range []namedSQL{
+		{"non-unique supplier key", "s_nationkey = ps_suppkey"},
+		{"cartesian step", "s_suppkey > 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := strings.ReplaceAll(sql, "s_suppkey = ps_suppkey", tc.sql)
+			require.NotEqual(t, sql, query)
+			require.Zero(t, sinkScans(tpchSF100PlanSQL(t, query)))
+		})
+	}
 }
