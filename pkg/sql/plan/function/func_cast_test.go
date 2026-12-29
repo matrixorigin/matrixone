@@ -25,12 +25,28 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRoundedTinyIntBounds(t *testing.T) {
+	for _, x := range []float64{-129, -128.5, -128.25, 127.25, 127.5, 128} {
+		for _, err := range []error{
+			overflowForNumericToNumeric[float32, int8](t.Context(), []float32{float32(x)}, &nulls.Nulls{}),
+			overflowForNumericToNumeric[float64, int8](t.Context(), []float64{x}, &nulls.Nulls{}),
+		} {
+			if x <= -128.5 || x >= 127.5 {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "input %v: %v", x, err)
+			} else {
+				require.NoError(t, err)
+			}
+		}
+	}
+}
 
 func TestStringToFloatDefaultCompatibilityUsesNumericPrefix(t *testing.T) {
 	proc := testutil.NewProcess(t)

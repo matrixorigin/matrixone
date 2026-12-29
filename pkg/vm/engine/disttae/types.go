@@ -529,10 +529,8 @@ func (txn *Transaction) ProtectCloneFiles(names ...string) {
 }
 
 // TrackLoadFiles records object files physically created by LOAD TABLE. They
-// are protected from the generic clone GC and synchronously removed by the
-// statement/transaction rollback path while LOAD's global install lock is
-// still held. This avoids both orphaning partial installs and deleting an
-// object that a concurrent LOAD has begun to reuse.
+// are protected from generic clone GC. Until workspace preparation succeeds,
+// rollback can remove these files synchronously under the LOAD install lock.
 func (txn *Transaction) TrackLoadFiles(names ...string) {
 	txn.Lock()
 	defer txn.Unlock()
