@@ -184,9 +184,11 @@ func textStringCommonType(source []types.Type) (types.Type, bool, bool) {
 		switch input.Oid {
 		case types.T_text:
 			hasText = true
-		case types.T_any:
+		case types.T_any, types.T_char, types.T_varchar:
 			aligned = false
-		case types.T_char, types.T_varchar:
+		case types.T_date, types.T_datetime, types.T_timestamp, types.T_time, types.T_year:
+			// With a TEXT arm, preserve the selected string. Parsing it as a
+			// temporal value can turn a non-NULL fallback into NULL.
 			aligned = false
 		default:
 			return types.Type{}, false, false
