@@ -202,7 +202,18 @@ func (builder *QueryBuilder) projectedIntegerParamAssignment(expr *Expr, target 
 	if !found {
 		return nil, true, moerr.NewInternalError(ctx, "integer assignment source marker changed during binding")
 	}
-	cases := make([]*Expr, 0, 2*len(markers)+1)
+	result, err := builder.forceAssignmentCastExpr(expr, target, ignore)
+	if err != nil {
+		return nil, true, err
+	}
+	// NULL belongs to the surviving relational value, even when the
+	// input row had a numeric parameter before grouping or null extension.
+	isNull, err := BindFuncExprImplByPlanExpr(ctx, "isnull", []*Expr{DeepCopyExpr(expr)})
+	if err != nil {
+		return nil, true, err
+	}
+	cases := make([]*Expr, 0, 2*len(markers)+3)
+	cases = append(cases, isNull, DeepCopyExpr(result))
 	for _, pos := range slices.Sorted(maps.Keys(markers)) {
 		condition, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{DeepCopyExpr(ordinal), makePlan2Int64ConstExprWithType(int64(pos))})
 		if err != nil {
@@ -213,10 +224,6 @@ func (builder *QueryBuilder) projectedIntegerParamAssignment(expr *Expr, target 
 			return nil, true, err
 		}
 		cases = append(cases, condition, converted)
-	}
-	result, err := builder.forceAssignmentCastExpr(expr, target, ignore)
-	if err != nil {
-		return nil, true, err
 	}
 	value, err := BindFuncExprImplByPlanExpr(ctx, "case", append(cases, result))
 	return value, true, err
@@ -282,11 +289,37 @@ func (builder *QueryBuilder) materializeIntegerSourceMarker(expr *Expr, params i
 			node.RowsetData.Cols = append(node.RowsetData.Cols, data)
 			node.TableDef.Cols = append(node.TableDef.Cols, &plan.ColDef{Name: "_assignment_marker", Typ: markerType, Hidden: true})
 		}
-	} else if node.NodeType == plan.Node_UNION || node.NodeType == plan.Node_UNION_ALL {
-		for _, childID := range node.Children {
+	} else if isSetOperation(node.NodeType) {
+		union := node.NodeType == plan.Node_UNION || node.NodeType == plan.Node_UNION_ALL
+		for side, childID := range node.Children {
 			child := builder.qry.Nodes[childID]
 			if len(child.BindingTags) != 1 || int(col.ColPos) >= len(child.ProjectList) {
 				return nil, false, nil
+			}
+			if !union && side == 1 {
+				// Membership and counts need a matching tuple layout.
+				// The right input never supplies assignment provenance,
+				// so pad its output without walking or altering its keys.
+				if len(child.ProjectList) != int(position) {
+					return nil, false, nil
+				}
+				if !probe {
+					if child.NodeType != plan.Node_PROJECT {
+						tag := builder.genNewBindTag()
+						projects := make([]*Expr, len(child.ProjectList))
+						for i, expr := range child.ProjectList {
+							projects[i] = GetColExpr(expr.Typ, child.BindingTags[0], int32(i))
+							builder.nameByColRef[[2]int32{tag, int32(i)}] = builder.nameByColRef[[2]int32{child.BindingTags[0], int32(i)}]
+						}
+						child = &plan.Node{
+							NodeType: plan.Node_PROJECT, ProjectList: projects,
+							BindingTags: []int32{tag}, Children: []int32{childID},
+						}
+						node.Children[side] = builder.appendNode(child, nil)
+					}
+					child.ProjectList = append(child.ProjectList, makePlan2Int64ConstExprWithType(0))
+				}
+				continue
 			}
 			marker, found, err := builder.materializeIntegerSourceMarker(GetColExpr(child.ProjectList[col.ColPos].Typ, child.BindingTags[0], col.ColPos), params, probe, distinctInputs, slots, markers)
 			if err != nil || !found || marker.GetCol() == nil || marker.GetCol().ColPos != position {
@@ -296,18 +329,27 @@ func (builder *QueryBuilder) materializeIntegerSourceMarker(expr *Expr, params i
 		if !probe {
 			leftTag := builder.qry.Nodes[node.Children[0]].BindingTags[0]
 			node.ProjectList = append(node.ProjectList, GetColExpr(markerType, leftTag, position))
-			if node.NodeType == plan.Node_UNION {
-				// UNION groups only its visible equality columns. The marker
-				// is a payload of an actually surviving row. Prefer the common
-				// text domain (ordinal zero) when an ordinary value shares a key.
+			switch node.NodeType {
+			case plan.Node_UNION, plan.Node_MINUS, plan.Node_INTERSECT:
+				// DISTINCT compares only visible columns. Prefer the common
+				// text domain (ordinal zero) when an ordinary row shares a key.
 				payload, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "min", []*Expr{GetColExpr(markerType, 0, position)})
 				if err != nil {
 					return nil, false, err
 				}
 				node.AggList = append(node.AggList, payload)
+			case plan.Node_MINUS_ALL, plan.Node_INTERSECT_ALL:
+				// ALL preserves the payload of each surviving left row.
+				// Record its slot so membership excludes it from counting.
+				node.AggList = append(node.AggList, GetColExpr(markerType, 0, position))
 			}
 		}
 	} else if node.NodeType == plan.Node_AGG && len(node.BindingTags) == 2 && col.RelPos == node.BindingTags[0] && int(col.ColPos) < len(node.GroupBy) {
+		if int(col.ColPos) < len(node.GroupingFlag) && !node.GroupingFlag[col.ColPos] {
+			marker := makePlan2Int64ConstExprWithType(0)
+			slots[key] = marker
+			return marker, true, nil
+		}
 		marker, found, err := builder.materializeIntegerSourceMarker(node.GroupBy[col.ColPos], params, probe, distinctInputs, slots, markers)
 		if err != nil || !found {
 			return nil, false, err
@@ -340,7 +382,7 @@ func (builder *QueryBuilder) materializeIntegerSourceMarker(expr *Expr, params i
 	}
 	if !probe {
 		for _, distinct := range distinctInputs[nodeID] {
-			payload, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "min", []*Expr{GetColExpr(markerType, 0, position)})
+			payload, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "min", []*Expr{GetColExpr(markerType, col.RelPos, position)})
 			if err != nil {
 				return nil, false, err
 			}

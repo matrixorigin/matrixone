@@ -4735,9 +4735,31 @@ func (c *Compile) attachSetMembership(scope *Scope, nodeType plan.Node_NodeType,
 }
 
 func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right []*Scope, nodeType plan.Node_NodeType) ([]*Scope, error) {
+	visibleWidth := len(node.ProjectList) - len(node.AggList)
+	keyNode := node
+	if len(node.AggList) != 0 {
+		if nodeType == plan.Node_MINUS || nodeType == plan.Node_INTERSECT {
+			// First choose one representative payload per left equality key.
+			// The same coordinator-local grouping used by UNION prefers
+			// ordinal zero across all batches and workers.
+			var err error
+			left, err = c.compileUnion(node, left, nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(node.GroupByHashKey) == 0 {
+			keys := *node
+			keys.GroupByHashKey = make([]int32, visibleWidth)
+			for i := range keys.GroupByHashKey {
+				keys.GroupByHashKey[i] = int32(i)
+			}
+			keyNode = &keys
+		}
+	}
 	var hashKey []int32
 	var inputProjection []*plan.Expr
-	needsKeys := len(node.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
+	needsKeys := len(keyNode.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
 		return expr != nil && (types.T(expr.Typ.Id) == types.T_enum ||
 			(types.T(expr.Typ.Id).IsMySQLString() && expr.Typ.EnumEncoding == uint32(types.CharsetUTF8)))
 	})
@@ -4747,7 +4769,7 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 			inputProjection[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
 		}
 		var err error
-		inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, node)
+		inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, keyNode)
 		if err != nil {
 			return nil, err
 		}

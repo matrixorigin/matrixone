@@ -231,3 +231,33 @@ func TestWarningProbeTracksPresenceWithoutFormatting(t *testing.T) {
 	require.Empty(t, records)
 	require.Zero(t, charge)
 }
+
+func TestWarningDiagnosticAssignmentAtomicEviction(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		want []string
+	}{
+		{"fits_after_multiple_evictions", 105, []string{"note", strings.Repeat("x", 105)}},
+		{"cannot_fit", 300, []string{"note", "later", "latest"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := NewWarningDiagnosticBudget(WarningDiagnosticRecordBytes("note") + WarningDiagnosticRecordBytes("later") + WarningDiagnosticRecordBytes("latest"))
+			batch := NewWarningDiagnosticBatch(3, true, budget)
+			batch.AddNote(1291, func() string { return "note" })
+			batch.AddIntegerAssignmentWarning(3, 0, 0, func() string { return "later" })
+			batch.AddIntegerAssignmentWarning(4, 0, 0, func() string { return "latest" })
+			batch.AddIntegerAssignmentWarning(1, 0, 0, func() string { return strings.Repeat("x", tc.size) })
+			total, records, owner, charge, _ := batch.Take()
+			require.EqualValues(t, 4, total)
+			require.Equal(t, charge, owner.Used())
+			owner.Release(charge)
+			require.Zero(t, owner.Used())
+			var messages []string
+			for _, record := range records {
+				messages = append(messages, record.Message)
+			}
+			require.Equal(t, tc.want, messages)
+		})
+	}
+}

@@ -94,8 +94,9 @@ func (builder *QueryBuilder) applyEnumSetHashKeys() {
 		for _, pos := range displays {
 			rawSlots[pos] = struct{}{}
 		}
-		keys := make([]int32, 0, len(node.ProjectList)-len(rawSlots))
-		for i := range node.ProjectList {
+		visibleWidth := len(node.ProjectList) - len(node.AggList)
+		keys := make([]int32, 0, visibleWidth-len(rawSlots))
+		for i := range visibleWidth {
 			pos := int32(i)
 			if _, hidden := rawSlots[pos]; hidden {
 				continue

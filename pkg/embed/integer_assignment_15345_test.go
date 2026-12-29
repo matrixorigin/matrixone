@@ -589,3 +589,124 @@ func TestIntegerAssignment15345R3Wire(t *testing.T) {
 		}
 	})
 }
+
+func TestIntegerAssignment15345R4Wire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, query string, args ...any) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query, args...)
+			require.NoError(t, err, query)
+		}
+		exec(t, "CREATE TABLE r4_target(v BIGINT UNSIGNED)")
+		exec(t, "CREATE TABLE r4_pair(id INT,v BIGINT UNSIGNED)")
+		exec(t, "CREATE TABLE r4_keys(id INT, s VARCHAR(20) COLLATE utf8mb4_unicode_ci, e ENUM('a','b'))")
+		exec(t, "INSERT INTO r4_keys VALUES (1,'a','a'),(2,'A','a')")
+		exec(t, "SET @r4_f=CAST(100000008 AS FLOAT),@r4_s='100000010',@r4_one='1',@r4_null=NULL")
+		for _, tc := range []struct {
+			name, source, params, want string
+			pair                       bool
+		}{
+			{"distinct_values", "SELECT DISTINCT x FROM (VALUES ROW(?),ROW(?)) AS d(x)", "@r4_f,@r4_s", "100000010", false},
+			{"distinct_filter", "SELECT DISTINCT x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) WHERE id>=1", "@r4_f,@r4_s", "100000010", false},
+			{"distinct_union", "SELECT DISTINCT x FROM (SELECT ? AS x UNION ALL SELECT ?) d", "@r4_f,@r4_s", "100000010", false},
+			{"distinct_join", "SELECT DISTINCT x FROM (SELECT ? AS x UNION ALL SELECT ?) d CROSS JOIN (SELECT 1 AS k) j", "@r4_f,@r4_s", "100000010", false},
+			{"distinct_nested", "SELECT DISTINCT x FROM (SELECT DISTINCT x FROM (VALUES ROW(?),ROW(?)) AS d(x)) q", "@r4_f,@r4_s", "100000010", false},
+			{"distinct_pruned", "SELECT x FROM (SELECT DISTINCT id,x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x)) q", "@r4_f,@r4_s", "100000008,100000010", false},
+			{"distinct_two_payloads", "SELECT DISTINCT x,y FROM (VALUES ROW(?,?),ROW(?,?)) AS d(x,y)", "@r4_f,@r4_f,@r4_s,@r4_s", "100000010:100000010", true},
+			{"distinct_pair", "SELECT DISTINCT id,x FROM (VALUES ROW(1,?),ROW(1,?)) AS d(id,x)", "@r4_f,@r4_s", "1:100000010", true},
+			{"distinct_unicode_enum", "SELECT x FROM (SELECT DISTINCT k.s,k.e,d.x FROM r4_keys k JOIN (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) ON k.id=d.id) q", "@r4_f,@r4_s", "100000010", false},
+			{"rollup", "SELECT x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) WHERE id=1 GROUP BY x WITH ROLLUP", "@r4_f,@r4_s", "100000008,NULL", false},
+			{"cube", "SELECT x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) WHERE id=1 GROUP BY CUBE(x)", "@r4_f,@r4_s", "100000008,NULL", false},
+			{"grouping_sets", "SELECT x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) WHERE id=1 GROUP BY GROUPING SETS ((x),())", "@r4_f,@r4_s", "100000008,NULL", false},
+			{"rollup_real_null", "SELECT x FROM (VALUES ROW(1,?),ROW(2,?),ROW(3,?)) AS d(id,x) WHERE id<>2 GROUP BY x WITH ROLLUP", "@r4_f,@r4_s,@r4_null", "100000008,NULL,NULL", false},
+			{"except", "SELECT ? EXCEPT SELECT ?", "@r4_f,@r4_one", "100000008", false},
+			{"intersect", "SELECT ? INTERSECT SELECT ?", "@r4_f,@r4_s", "100000008", false},
+			{"intersect_all", "SELECT ? INTERSECT ALL SELECT ?", "@r4_f,@r4_s", "100000008", false},
+			{"except_all", "SELECT ? EXCEPT ALL SELECT ?", "@r4_f,@r4_one", "100000008", false},
+			{"except_removed", "SELECT ? EXCEPT SELECT ?", "@r4_f,@r4_s", "", false},
+			{"intersect_missing", "SELECT ? INTERSECT SELECT ?", "@r4_f,@r4_one", "", false},
+			{"except_duplicate", "(SELECT ? UNION ALL SELECT ?) EXCEPT SELECT ?", "@r4_f,@r4_s,@r4_one", "100000010", false},
+			{"intersect_duplicate", "(SELECT ? UNION ALL SELECT ?) INTERSECT SELECT ?", "@r4_f,@r4_s,@r4_s", "100000010", false},
+			{"intersect_all_duplicate", "(SELECT ? UNION ALL SELECT ?) INTERSECT ALL (SELECT ? UNION ALL SELECT ?)", "@r4_f,@r4_s,@r4_s,@r4_s", "100000008,100000010", false},
+			{"except_all_duplicate", "(SELECT ? UNION ALL SELECT ?) EXCEPT ALL SELECT ?", "@r4_f,@r4_s,@r4_one", "100000008,100000010", false},
+			{"intersect_pair", "SELECT 1,? INTERSECT SELECT 1,?", "@r4_f,@r4_s", "1:100000008", true},
+			{"intersect_pair_missing", "SELECT 1,? INTERSECT SELECT 2,?", "@r4_f,@r4_s", "", true},
+			{"intersect_two_payloads", "SELECT ?,? INTERSECT SELECT ?,?", "@r4_f,@r4_f,@r4_s,@r4_s", "100000008:100000008", true},
+			{"except_all_matched", "(SELECT ? UNION ALL SELECT ?) EXCEPT ALL (SELECT ? UNION ALL SELECT ?)", "@r4_f,@r4_s,@r4_s,@r4_s", "", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				table, value := "r4_target", "COALESCE(CAST(v AS CHAR),'NULL')"
+				if tc.pair {
+					table, value = "r4_pair", "CONCAT(id,':',COALESCE(CAST(v AS CHAR),'NULL'))"
+				}
+				for _, verb := range []string{"INSERT IGNORE", "INSERT"} {
+					exec(t, "PREPARE r4_p FROM '"+verb+" INTO "+table+" "+tc.source+"'")
+					for range 2 {
+						exec(t, "DELETE FROM "+table)
+						exec(t, "EXECUTE r4_p USING "+tc.params)
+						require.EqualValues(t, 0, wire.LastWarningCount(t))
+						var got string
+						require.NoError(t, conn.QueryRowContext(ctx, "SELECT COALESCE(GROUP_CONCAT("+value+" ORDER BY v IS NULL,v),'') FROM "+table).Scan(&got))
+						require.Equal(t, tc.want, got, verb)
+					}
+					exec(t, "DEALLOCATE PREPARE r4_p")
+				}
+			})
+		}
+		t.Run("rollup_empty_and_null_constraints", func(t *testing.T) {
+			exec(t, "CREATE TABLE r4_required(v BIGINT UNSIGNED NOT NULL)")
+			const source = "SELECT x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) WHERE id=1 GROUP BY x WITH ROLLUP"
+			exec(t, "DELETE FROM r4_target")
+			exec(t, "PREPARE r4_empty FROM 'INSERT IGNORE INTO r4_target SELECT x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) WHERE id=0 GROUP BY x WITH ROLLUP'")
+			defer exec(t, "DEALLOCATE PREPARE r4_empty")
+			exec(t, "EXECUTE r4_empty USING @r4_f,@r4_s")
+			require.EqualValues(t, 0, wire.LastWarningCount(t))
+			var count, nonNull int
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*),COUNT(v) FROM r4_target").Scan(&count, &nonNull))
+			require.Zero(t, nonNull)
+			var expectedCount int
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM (SELECT x FROM (VALUES ROW(1,100000008),ROW(2,100000010)) AS d(id,x) WHERE id=0 GROUP BY x WITH ROLLUP) q").Scan(&expectedCount))
+			require.Equal(t, expectedCount, count)
+			for _, verb := range []string{"INSERT", "INSERT IGNORE"} {
+				exec(t, "DELETE FROM r4_required")
+				_, controlErr := conn.ExecContext(ctx, verb+" INTO r4_required SELECT 100000008 UNION ALL SELECT NULL")
+				exec(t, "DELETE FROM r4_required")
+				exec(t, "PREPARE r4_required_p FROM '"+verb+" INTO r4_required "+source+"'")
+				_, actualErr := conn.ExecContext(ctx, "EXECUTE r4_required_p USING @r4_f,@r4_s")
+				exec(t, "DEALLOCATE PREPARE r4_required_p")
+				if controlErr != nil {
+					var control, actual *mysql.MySQLError
+					require.ErrorAs(t, controlErr, &control)
+					require.ErrorAs(t, actualErr, &actual)
+					require.Equal(t, control.Number, actual.Number)
+				} else {
+					require.NoError(t, actualErr)
+					var got string
+					require.NoError(t, conn.QueryRowContext(ctx, "SELECT GROUP_CONCAT(v ORDER BY v) FROM r4_required").Scan(&got))
+					require.Equal(t, "0,100000008", got)
+				}
+			}
+		})
+		t.Run("rollup_range_warning", func(t *testing.T) {
+			exec(t, "CREATE TABLE r4_small(v TINYINT UNSIGNED)")
+			exec(t, "PREPARE r4_small_p FROM 'INSERT IGNORE INTO r4_small SELECT x FROM (VALUES ROW(1,?),ROW(2,?)) AS d(id,x) WHERE id=1 GROUP BY x WITH ROLLUP'")
+			defer exec(t, "DEALLOCATE PREPARE r4_small_p")
+			exec(t, "EXECUTE r4_small_p USING @r4_f,@r4_s")
+			require.EqualValues(t, 1, wire.LastWarningCount(t))
+			warnings := readShowWarnings(t, ctx, conn)
+			require.Len(t, warnings, 1)
+			require.EqualValues(t, 1264, warnings[0].Code)
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT CONCAT(COUNT(*),':',COUNT(v),':',SUM(v)) FROM r4_small").Scan(&got))
+			require.Equal(t, "2:1:255", got)
+		})
+		t.Run("except_uint64", func(t *testing.T) {
+			exec(t, "DELETE FROM r4_target")
+			exec(t, "INSERT IGNORE INTO r4_target SELECT ? EXCEPT SELECT ?", math.Nextafter(math.Exp2(64), 0), "1")
+			require.EqualValues(t, 0, wire.LastWarningCount(t))
+			var got string
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT CAST(v AS CHAR) FROM r4_target").Scan(&got))
+			require.Equal(t, "18446744073709549568", got)
+		})
+	})
+}

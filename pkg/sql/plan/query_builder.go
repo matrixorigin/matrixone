@@ -2800,47 +2800,85 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		node.ProjectList = newProjList
 
 	case plan.Node_DISTINCT:
-		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
-		if err != nil {
-			return nil, err
-		}
-
-		// Rewrite DISTINCT to AGG
-		node.NodeType = plan.Node_AGG
+		// Keep all DISTINCT keys live through input projection pruning.
+		// Markers are trailing aggregate payloads, never equality columns.
 		preNode := builder.qry.Nodes[node.Children[0]]
-		// An assignment marker is an aggregate payload of the representative
-		// row and must not participate in DISTINCT's equality keys.
-		visibleWidth := len(preNode.ProjectList) - len(node.AggList)
-		node.GroupBy = make([]*Expr, visibleWidth)
-		node.ProjectList = make([]*Expr, len(preNode.ProjectList))
+		payloadCount := len(node.AggList)
+		if payloadCount > 0 {
+			for len(preNode.BindingTags) == 0 && len(preNode.ProjectList) == 0 && len(preNode.Children) == 1 {
+				preNode = builder.qry.Nodes[preNode.Children[0]]
+			}
+			if preNode.NodeType != plan.Node_PROJECT || len(preNode.BindingTags) != 1 || len(preNode.ProjectList) <= payloadCount {
+				return nil, moerr.NewInternalError(builder.GetContext(), "invalid DISTINCT assignment payload input")
+			}
+			tag := preNode.BindingTags[0]
+			outputWidth := len(preNode.ProjectList)
+			visibleWidth := outputWidth - payloadCount
+			visible := *preNode
+			visible.ProjectList = preNode.ProjectList[:visibleWidth]
+			groups, keys, err := builder.distinctGroupKeys(&visible)
+			if err != nil {
+				return nil, err
+			}
+			// Compute exactly the same physical keys as ordinary DISTINCT
+			// in the input projection. Retain them only inside the aggregate.
+			preNode.ProjectList = append(preNode.ProjectList, groups[visibleWidth:]...)
+			for i := range preNode.ProjectList {
+				colRefCnt[[2]int32{tag, int32(i)}]++
+			}
+			childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
+			if err != nil {
+				return nil, err
+			}
+			input := builder.qry.Nodes[node.Children[0]].ProjectList
+			node.GroupBy = make([]*Expr, len(groups))
+			node.GroupByHashKey = keys
+			node.ProjectList = make([]*Expr, outputWidth)
+			for i := range groups {
+				pos := i
+				if i >= visibleWidth {
+					pos += payloadCount
+				}
+				ref := [2]int32{tag, int32(pos)}
+				mapped, ok := childRemapping.globalToLocal[ref]
+				if !ok || mapped[1] < 0 || int(mapped[1]) >= len(input) {
+					return nil, moerr.NewInternalError(builder.GetContext(), "missing DISTINCT equality input")
+				}
+				node.GroupBy[i] = GetColExpr(input[mapped[1]].Typ, mapped[0], mapped[1])
+				if i < visibleWidth {
+					node.ProjectList[i] = GetColExpr(node.GroupBy[i].Typ, -1, int32(i))
+				}
+			}
+			remapInfo.tip = "DISTINCT payload"
+			for i, payload := range node.AggList {
+				remapInfo.srcExprIdx = i
+				if err := builder.remapColRefForExpr(payload, childRemapping.globalToLocal, &remapInfo); err != nil {
+					return nil, err
+				}
+				node.ProjectList[visibleWidth+i] = GetColExpr(payload.Typ, -2, int32(len(node.GroupBy)+i))
+			}
+			for i := range outputWidth + len(groups) - visibleWidth {
+				ref := [2]int32{tag, int32(i)}
+				colRefCnt[ref]--
+				if i < outputWidth {
+					remapping.addColRef(ref)
+				}
+			}
+		} else {
+			childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
+			if err != nil {
+				return nil, err
+			}
+			node.GroupBy = make([]*Expr, len(preNode.ProjectList))
+			node.ProjectList = make([]*Expr, len(preNode.ProjectList))
+			for i, expr := range preNode.ProjectList {
+				node.GroupBy[i] = GetColExpr(expr.Typ, 0, int32(i))
+				node.ProjectList[i] = GetColExpr(expr.Typ, -1, int32(i))
+			}
+			remapping = childRemapping
+		}
+		node.NodeType = plan.Node_AGG
 		node.SpillMem = builder.aggSpillMem
-
-		for i, prjExpr := range preNode.ProjectList[:visibleWidth] {
-			node.GroupBy[i] = &plan.Expr{
-				Typ: prjExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(i),
-					},
-				},
-			}
-
-			node.ProjectList[i] = &plan.Expr{
-				Typ: prjExpr.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: -1,
-						ColPos: int32(i),
-					},
-				},
-			}
-		}
-
-		for i, payload := range node.AggList {
-			node.ProjectList[visibleWidth+i] = GetColExpr(payload.Typ, -2, int32(i))
-		}
-		remapping = childRemapping
 
 	case plan.Node_VALUE_SCAN:
 		node.NotCacheable = true

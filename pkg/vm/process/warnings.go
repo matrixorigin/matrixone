@@ -202,21 +202,16 @@ func (b *WarningDiagnosticBatch) AddIntegerAssignmentWarning(row, group uint64, 
 		// would otherwise be lost at the count or byte limit. Reserve only
 		// the additional charge so another producer cannot take the old
 		// reservation between release and replacement.
+		var reclaim uint64
+		tail := last
 		for last >= 0 && assignmentWarningBefore(row, group, column, b.records[last]) {
-			oldCharge := WarningDiagnosticRecordBytes(b.records[last].Message)
-			if charge <= oldCharge || b.budget.Reserve(charge-oldCharge) {
-				if charge < oldCharge {
-					b.budget.Release(oldCharge - charge)
-				}
-				b.charge = b.charge - oldCharge + charge
+			reclaim += WarningDiagnosticRecordBytes(b.records[last].Message)
+			// Reserve the net increase while all existing records are still
+			// charged. If no eligible suffix can fund the new warning, leave
+			// both the retained records and their reservations intact.
+			if charge <= reclaim || b.budget.Reserve(charge-reclaim) {
 				break
 			}
-			b.budget.Release(oldCharge)
-			b.charge -= oldCharge
-			b.sealed = true
-			copy(b.records[last:], b.records[last+1:])
-			b.records[len(b.records)-1] = WarningDiagnostic{}
-			b.records = b.records[:len(b.records)-1]
 			last--
 			for last >= 0 && b.records[last].assignmentRow == 0 {
 				last--
@@ -224,6 +219,24 @@ func (b *WarningDiagnosticBatch) AddIntegerAssignmentWarning(row, group uint64, 
 		}
 		if last < 0 || !assignmentWarningBefore(row, group, column, b.records[last]) {
 			return
+		}
+		if charge < reclaim {
+			b.budget.Release(reclaim - charge)
+		}
+		b.charge = b.charge - reclaim + charge
+		if last != tail {
+			b.sealed = true
+			// Keep unrelated records, compacting only the later assignments
+			// whose reservations funded the replacement.
+			keep := last + 1
+			for _, existing := range b.records[keep:] {
+				if existing.assignmentRow == 0 {
+					b.records[keep] = existing
+					keep++
+				}
+			}
+			clear(b.records[keep:])
+			b.records = b.records[:keep]
 		}
 	}
 	// Shift only assignment records: unrelated diagnostics keep their slots.

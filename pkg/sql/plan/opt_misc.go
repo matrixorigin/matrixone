@@ -1038,7 +1038,9 @@ func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 			}
 		}
 	}
-	if node.NodeType != plan.Node_DISTINCT {
+	// Payload-bearing DISTINCT is lowered once the complete input tuple
+	// and its hidden aggregate slots have been remapped.
+	if node.NodeType != plan.Node_DISTINCT || len(node.AggList) > 0 {
 		return nil
 	}
 	project := builder.qry.Nodes[node.Children[0]]
