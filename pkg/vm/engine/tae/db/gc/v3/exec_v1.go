@@ -328,45 +328,33 @@ func MakeBloomfilterCoarseFilter(
 	}, release, nil
 }
 
-// buildTableExistenceMap creates a combined map of table IDs from both snapshotMeta and catalog
-// This avoids the need for locking on every table existence check
-func buildTableExistenceMap(snapshotMeta *logtail.SnapshotMeta, checkpointCli checkpoint.Runner) (map[uint64]bool, error) {
-	// First, copy all table IDs from snapshotMeta
-	tableExistenceMap := snapshotMeta.GetAllTableIDs()
-	catalog := checkpointCli.GetCatalog()
-	count := len(tableExistenceMap)
-	defer func() {
-		logutil.Info("GC-TRACE-TABLE-LIST",
-			zap.Int("gc-table-count", count),
-			zap.Int("all-table-count", len(tableExistenceMap)))
-	}()
-	if catalog == nil {
-		return tableExistenceMap, nil
-	}
-	it := catalog.MakeDBIt(true)
-	for ; it.Valid(); it.Next() {
-		db := it.Get().GetPayload()
-
-		itTable := db.MakeTableIt(true)
-		for itTable.Valid() {
-			table := itTable.Get().GetPayload()
-			// The MVCC chain behind GetDeleteAtLocked is mutated by concurrent
-			// catalog drops (DBEntry.DropTableEntryByID holds the entry write
-			// lock around DropEntryLocked -> DeleteLocked -> InsertLocked), so
-			// the GC reader must hold the same entry's read lock while taking
-			// the delete-at snapshot for this table.
-			table.RLock()
-			drop := table.GetDeleteAtLocked()
-			if drop.IsEmpty() {
-				tableID := table.GetID()
-				tableExistenceMap[tableID] = true
-			}
-			table.RUnlock()
-			itTable.Next()
+// makeTableExists returns a function that tells whether a table existed when
+// makeTableExists was called.
+func makeTableExists(snapshotMeta *logtail.SnapshotMeta, checkpointCli checkpoint.Runner) func(dbID, tableID uint64) bool {
+	cat := checkpointCli.GetCatalog()
+	now := types.BuildTS(time.Now().UTC().UnixNano(), 0)
+	return func(dbID, tableID uint64) bool {
+		if _, ok := snapshotMeta.GetAccountId(tableID); ok {
+			return true
 		}
+		if cat == nil {
+			return false
+		}
+		db, err := cat.GetDatabaseByID(dbID)
+		if err != nil {
+			return false
+		}
+		table, err := db.GetTableEntryByID(tableID)
+		if err != nil {
+			return false
+		}
+		// The MVCC chain behind GetDeleteAtLocked is mutated by concurrent
+		// catalog drops, under the lock of the entry.
+		table.RLock()
+		defer table.RUnlock()
+		drop := table.GetDeleteAtLocked()
+		return drop.IsEmpty() || drop.GT(&now)
 	}
-
-	return tableExistenceMap, nil
 }
 
 func MakeSnapshotAndPitrFineFilter(
@@ -388,16 +376,8 @@ func MakeSnapshotAndPitrFineFilter(
 		v2.GCCheckpointFilterDurationHistogram.Observe(duration)
 		v2.GCSnapshotCollectDurationHistogram.Observe(duration)
 	}()
-	// Build combined table existence map from both snapshotMeta and catalog
-	tableExistenceMap, err := buildTableExistenceMap(snapshotMeta, checkpointCli)
-	if err != nil {
-		return nil, err
-	}
-
-	tableSnapshots, tablePitrs := snapshotMeta.AccountToTableSnapshots(
-		snapshots,
-		pitrs,
-	)
+	tableExists := makeTableExists(snapshotMeta, checkpointCli)
+	tableSnapshots := snapshotMeta.TableSnapshots(snapshots, pitrs)
 	return func(
 		ctx context.Context,
 		bm *bitmap.Bitmap,
@@ -415,16 +395,13 @@ func MakeSnapshotAndPitrFineFilter(
 			createTS := createTSs[i]
 			deleteTS := deleteTSs[i]
 
-			sp := tableSnapshots[tableID]
-			pitr := tablePitrs[tableID]
+			sp, pitr := tableSnapshots.Get(tableID)
 
 			if transObjects[name] != nil {
 				tables := transObjects[name]
 				if objectEntry := tables[tableID]; objectEntry != nil {
-					// Check if the table still exists using the combined map
-					ok := tableExistenceMap[tableID]
 					// The table has not been dropped, and the dropTS is empty, so it cannot be deleted.
-					if objectEntry.dropTS.IsEmpty() && ok {
+					if objectEntry.dropTS.IsEmpty() && tableExists(objectEntry.db, tableID) {
 						continue
 					}
 
