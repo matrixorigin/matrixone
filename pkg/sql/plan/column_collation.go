@@ -99,26 +99,30 @@ func applyTextDefault(typ *Type, attrs []tree.ColumnAttribute, fallback string) 
 	}
 }
 
-// Use the scan's bytewise comparison for raw text keys without changing
-// the column definition. Replayed expressions retain their saved binding.
-func freshSchemaColumns(ctx context.Context, table *TableDef, cols []*ColDef) []*ColDef {
+type schemaUnicodeCIKey struct{}
+
+// Use the same key and comparison domains as a scan. Unicode and general
+// share a storage type, so pass their distinction only to the local binder.
+func freshSchemaColumns(ctx context.Context, table *TableDef, cols []*ColDef, declared map[string]string) ([]*ColDef, context.Context) {
 	inputs := &TableDef{Cols: cols, Pkey: table.Pkey, Indexes: table.Indexes, Createsql: table.Createsql}
-	bound, _ := bindTextColumns(ctx, inputs, true)
-	return bound.Cols
+	bound, unicodeCI := bindTextColumns(ctx, inputs, true, declared)
+	if unicodeCI != nil {
+		ctx = context.WithValue(ctx, schemaUnicodeCIKey{}, unicodeCI)
+	}
+	return bound.Cols, ctx
 }
 
 // Bind from the catalog once, keeping the logical Unicode comparison
 // separate from the vector encoding shared with general_ci. A raw primary
 // or full unique key must still address one stored value on upgraded tables.
 func bindTableTextColumns(ctx context.Context, table *TableDef) (*TableDef, []bool) {
-	return bindTextColumns(ctx, table, false)
+	return bindTextColumns(ctx, table, false, nil)
 }
 
-func bindTextColumns(ctx context.Context, table *TableDef, schemaExpr bool) (*TableDef, []bool) {
+func bindTextColumns(ctx context.Context, table *TableDef, schemaExpr bool, declared map[string]string) (*TableDef, []bool) {
 	bound := table
 	var unicodeCI []bool
-	var declared map[string]string
-	checked := false
+	checked := declared != nil
 	for i, col := range table.Cols {
 		if !supportsColumnCharset(&col.Typ) {
 			continue
@@ -453,7 +457,12 @@ func createColumnCollations(create *tree.CreateTable) (map[string]string, enumDD
 	var declared map[string]string
 	for _, def := range create.Defs {
 		if col, ok := def.(*tree.ColumnTableDef); ok {
-			if name := columnCollationAttribute(col.Attributes); name != "" {
+			// Keep a charset-only declaration distinct from an absent one.
+			// The empty value does not synthesize a COLLATE clause on replay.
+			if name := columnCollationAttribute(col.Attributes); name != "" || slices.ContainsFunc(col.Attributes, func(attr tree.ColumnAttribute) bool {
+				cs, ok := attr.(*tree.AttributeCharset)
+				return ok && strings.EqualFold(cs.Charset, "utf8mb4")
+			}) {
 				if declared == nil {
 					declared = make(map[string]string)
 				}

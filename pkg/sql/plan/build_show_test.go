@@ -950,11 +950,13 @@ func TestStrToDateRuntimeFormatType(t *testing.T) {
 
 func TestTruncatePreservesCharsetOnlyColumnCollation(t *testing.T) {
 	mock := NewMockOptimizer(false)
-	const ddl = "CREATE TABLE charset_only (c VARCHAR(8) CHARACTER SET utf8mb4, b VARCHAR(8) COLLATE utf8mb4_bin) COLLATE=utf8mb4_general_ci"
+	const ddl = "CREATE TABLE charset_only (c VARCHAR(8) CHARACTER SET utf8mb4, b VARCHAR(8) COLLATE utf8mb4_bin, a VARCHAR(8)) COLLATE=utf8mb4_general_ci"
 	table, err := buildTestCreateTableStmt(mock, ddl)
 	require.NoError(t, err)
 	table.Createsql = ddl
-	const expected = "case col.attname when 'c' then 'utf8mb4_general_ci' when 'b' then 'utf8mb4_bin' else null end"
+	require.True(t, hasExplicitUTF8MB4Bin(&FindColumn(table.Cols, "c").Typ))
+	require.Equal(t, types.EnumCollationGeneralCI, FindColumn(table.Cols, "a").Typ.EnumEncoding)
+	const expected = "case col.attname when 'c' then 'utf8mb4_bin' when 'b' then 'utf8mb4_bin' when 'a' then 'utf8mb4_general_ci' else null end"
 	require.Equal(t, expected, showColumnCollationSQL(t.Context(), table))
 	truncateDDL, _, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
 	require.NoError(t, err)

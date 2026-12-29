@@ -292,7 +292,7 @@ func TestBindRawTextKeys(t *testing.T) {
 			tc.table.Cols = []*ColDef{col, other}
 			bound, _ := bindTableTextColumns(t.Context(), &tc.table)
 			require.Equal(t, tc.want, bound.Cols[0].Typ.EnumEncoding)
-			inputs := freshSchemaColumns(t.Context(), &tc.table, tc.table.Cols)
+			inputs, _ := freshSchemaColumns(t.Context(), &tc.table, tc.table.Cols, nil)
 			require.Equal(t, tc.want, inputs[0].Typ.EnumEncoding)
 			require.Same(t, other, inputs[1])
 			require.Equal(t, types.EnumCollationGeneralCI, tc.table.Cols[0].Typ.EnumEncoding)

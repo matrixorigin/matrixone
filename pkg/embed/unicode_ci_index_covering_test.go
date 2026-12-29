@@ -91,6 +91,29 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		exec("create database pad_space_8 default character set utf8mb4 collate utf8mb4_general_ci")
 		defer conn.ExecContext(ctx, "drop database pad_space_8")
 		exec("use pad_space_8")
+		t.Run("column_charset_overrides_inherited_default", func(t *testing.T) {
+			_, err := conn.ExecContext(ctx, "create table col_defaults(a varchar(8), b varchar(8) character set utf8mb4, c varchar(8) collate utf8mb4_bin, d varchar(8) character set utf8mb4 collate utf8mb4_general_ci)")
+			require.NoError(t, err)
+			_, err = conn.ExecContext(ctx, "insert into col_defaults values('a ','a ','a ','a ')")
+			require.NoError(t, err)
+			var a, b, c, d int
+			require.NoError(t, conn.QueryRowContext(ctx, "select a='A',b='A',c='A',d='A' from col_defaults").Scan(&a, &b, &c, &d))
+			require.Equal(t, []int{1, 0, 0, 1}, []int{a, b, c, d})
+			rows, err := conn.QueryContext(ctx, "show full columns from col_defaults")
+			require.NoError(t, err)
+			defer rows.Close()
+			got := make(map[string]string)
+			for rows.Next() {
+				var field, collation string
+				var discard any
+				require.NoError(t, rows.Scan(&field, &discard, &collation, &discard, &discard, &discard, &discard, &discard, &discard))
+				got[field] = collation
+			}
+			require.NoError(t, rows.Err())
+			require.Equal(t, map[string]string{
+				"a": "utf8mb4_general_ci", "b": "utf8mb4_bin", "c": "utf8mb4_bin", "d": "utf8mb4_general_ci",
+			}, got)
+		})
 		exec("set names utf8mb4 collate utf8mb4_general_ci")
 		var inside, outside int
 		var unknown sql.NullInt64
@@ -127,6 +150,48 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		exec("create database pad_space_bin default character set utf8mb4 collate utf8mb4_bin")
 		defer conn.ExecContext(ctx, "drop database pad_space_bin")
 		exec("use pad_space_bin")
+		for _, tc := range []struct {
+			table, collation, key string
+			want                  int
+		}{
+			{"raw_composite", "", "unique (id,k)", 0},
+			{"raw_prefix", "", "unique (k(3))", 0},
+			{"general_composite", " collate utf8mb4_general_ci", "unique (k,id)", 0},
+			{"weighted_full", "", "unique (k)", 1},
+			{"unicode_prefix", " collate utf8mb4_unicode_ci", "unique (k(3))", 1},
+		} {
+			t.Run(tc.table, func(t *testing.T) {
+				_, err := conn.ExecContext(ctx, "create table "+tc.table+"(id int primary key,g bool as (k='A') stored,k varchar(8)"+tc.collation+",check(k<>'B'),"+tc.key+")")
+				require.NoError(t, err)
+				_, err = conn.ExecContext(ctx, "insert into "+tc.table+"(id,k) values(1,'A ')")
+				require.NoError(t, err)
+				var direct, generated int
+				require.NoError(t, conn.QueryRowContext(ctx, "select k='A',g from "+tc.table).Scan(&direct, &generated))
+				require.Equal(t, tc.want, direct)
+				require.Equal(t, direct, generated)
+				_, err = conn.ExecContext(ctx, "insert into "+tc.table+"(id,k) values(2,'B ')")
+				if tc.want == 0 {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "3819")
+				}
+				_, err = conn.ExecContext(ctx, "insert into "+tc.table+"(id,k) values(3,'B')")
+				require.ErrorContains(t, err, "3819")
+				_, err = conn.ExecContext(ctx, "alter table "+tc.table+" add column h bool as (k='A') stored, algorithm=copy")
+				require.NoError(t, err)
+				var added int
+				require.NoError(t, conn.QueryRowContext(ctx, "select k='A',g,h from "+tc.table+" where id=1").Scan(&direct, &generated, &added))
+				require.Equal(t, []int{tc.want, tc.want, tc.want}, []int{direct, generated, added})
+			})
+		}
+		exec("create table unicode_pair(id int primary key, k varchar(8) collate utf8mb4_unicode_ci, g bool as (k='ss') stored, check(k<>'xss'), unique (id,k))")
+		exec("insert into unicode_pair(id,k) values(1,'ß')")
+		_, err = conn.ExecContext(ctx, "insert into unicode_pair(id,k) values(2,'xß')")
+		require.ErrorContains(t, err, "3819")
+		exec("alter table unicode_pair add column h bool as (k='ss') stored, algorithm=copy")
+		var scanSS, generatedSS, addedSS int
+		require.NoError(t, conn.QueryRowContext(ctx, "select k='ss',g,h from unicode_pair").Scan(&scanSS, &generatedSS, &addedSS))
+		require.Equal(t, []int{1, 1, 1}, []int{scanSS, generatedSS, addedSS})
 		exec("create table pairs(id int primary key, a varchar(8), g bool as (a='A') stored)")
 		exec("insert into pairs(id,a) values(1,'A '),(2,'a')")
 		var direct, generated int

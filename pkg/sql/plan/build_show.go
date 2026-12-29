@@ -853,7 +853,12 @@ func showColumnCollationSQL(ctx context.Context, table *TableDef) string {
 			name = types.EnumCollationName(col.Typ.EnumCollation)
 		}
 		if name == "" {
-			name = declared[col.Name]
+			if declaredName, explicit := declared[col.Name]; explicit {
+				name = declaredName
+				if name == "" && hasExplicitUTF8MB4Bin(&col.Typ) {
+					name = "utf8mb4_bin"
+				}
+			}
 		}
 		if name == "" {
 			name = collation

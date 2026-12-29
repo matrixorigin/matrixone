@@ -225,8 +225,8 @@ func buildColumnAndConstraint(
 				return nil, err
 			}
 			if !deferGenerated {
-				inputs := freshSchemaColumns(ctx.GetContext(), targetTableDef, targetTableDef.Cols)
-				generatedCol.Expr, err = bindGeneratedExpr(attribute.Expr, colType, inputs, ctx.GetContext())
+				inputs, bindCtx := freshSchemaColumns(ctx.GetContext(), targetTableDef, targetTableDef.Cols, nil)
+				generatedCol.Expr, err = bindGeneratedExpr(attribute.Expr, colType, inputs, bindCtx)
 				if err != nil {
 					return nil, err
 				}

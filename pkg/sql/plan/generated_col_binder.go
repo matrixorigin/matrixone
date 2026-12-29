@@ -53,6 +53,11 @@ func (b *GeneratedColBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot boo
 // Bind comparisons with the same logical identity as a scan. Only after
 // lowering to key/compare functions can references use the storage type.
 func (b *GeneratedColBinder) bindSchemaExpr(ast tree.Expr, root bool) (*plan.Expr, error) {
+	if unicodeCI, ok := b.sysCtx.Value(schemaUnicodeCIKey{}).([]bool); ok {
+		// Schema column references have relation tag zero.
+		b.ctx = NewBindContext(nil, nil)
+		b.ctx.bindingByTag[0] = &Binding{unicodeCI: unicodeCI}
+	}
 	legacy, _ := b.sysCtx.Value(legacyBinBindingKey{}).(bool)
 	for i := range b.colTypes {
 		typ := &b.colTypes[i]

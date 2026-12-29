@@ -609,6 +609,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, ref *Objec
 		alterTablePlan.Actions = append(alterTablePlan.Actions, alterAutoIncrementAction(autoIncrement.Value))
 	}
 
+	alterTableCtx.columnCollations = columnCollations
 	if err := remapAlterCopySchemaExpressions(cctx, tableDef, copyTableDef, alterTableCtx); err != nil {
 		return nil, err
 	}
@@ -783,6 +784,7 @@ type AlterTableContext struct {
 	generatedIdentity map[string]int
 	nextGeneratedID   int
 	pendingGenerated  map[int]tree.Expr
+	columnCollations  map[string]string
 	UpdateSqls        []string
 }
 
@@ -861,7 +863,8 @@ func remapAlterCopySchemaExpressions(cctx CompilerContext, source, target *Table
 	for _, col := range target.Cols {
 		ast := alterCtx.pendingGenerated[alterCtx.generatedIdentity[col.Name]]
 		if ast != nil {
-			bound, err := bindGeneratedExpr(ast, col.Typ, freshSchemaColumns(ctx, target, target.Cols), ctx)
+			inputs, bindCtx := freshSchemaColumns(ctx, target, target.Cols, alterCtx.columnCollations)
+			bound, err := bindGeneratedExpr(ast, col.Typ, inputs, bindCtx)
 			if err != nil {
 				return err
 			}

@@ -849,7 +849,7 @@ func bindLegacyChecks(
 	for _, def := range createStmt.Defs {
 		switch typedDef := def.(type) {
 		case *tree.CheckIndex:
-			if err := appendCheckDefWithContext(ctx, legacyBindCtx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced); err != nil {
+			if err := appendCheckDef(ctx, legacyBindCtx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, nil, typedDef.Enforced, nil); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -869,7 +869,7 @@ func bindLegacyChecks(
 						typedDef.Name.ColNameOrigin(),
 					)
 				}
-				if err := appendCheckDefWithContext(ctx, legacyBindCtx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced); err != nil {
+				if err := appendCheckDef(ctx, legacyBindCtx, scratch, check.Name, check.Expr, columnPos, nil, check.Enforced, nil); err != nil {
 					return nil, true, err
 				}
 			}
@@ -1642,6 +1642,12 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		enforced   bool
 	}
 	pendingChecks := make([]pendingCheckDef, 0)
+	type pendingGeneratedDef struct {
+		def *tree.ColumnTableDef
+		col *ColDef
+		pos int
+	}
+	var pendingGenerated []pendingGeneratedDef
 
 	if stmt.Param != nil || stmt.IcebergParam != nil || stmt.MongoDBParam != nil {
 		if err := rejectExternalTableInlineIndexes(ctx.GetContext(), stmt); err != nil {
@@ -1712,10 +1718,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 
-	if len(primaryKeys) > 0 {
-		// Only the names are needed until the physical key is built below.
-		createTable.TableDef.Pkey = &PrimaryKeyDef{Names: primaryKeys}
-	}
 	genColIdx := 0 // tracks the current column's position in allColDefs
 	for _, item := range stmt.Defs {
 		switch def := item.(type) {
@@ -1743,7 +1745,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			var comment string
 			var auto_incr bool
-			var isGenerated bool
+			var generatedCol *plan.GeneratedCol
 			colName := def.Name.ColName()
 			// only used in error message and ColDef.OriginName
 			colNameOrigin := def.Name.ColNameOrigin()
@@ -1762,7 +1764,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 						return err
 					}
 				case *tree.AttributeGeneratedAlways:
-					isGenerated = true
+					// Primary-key validation needs the storage mode before binding.
+					generatedCol = &plan.GeneratedCol{IsStored: attribute.Stored}
 				case *tree.AttributePrimaryKey, *tree.AttributeKey:
 					if colType.GetId() == int32(types.T_blob) {
 						return moerr.NewNotSupported(ctx.GetContext(), "blob type in primary key")
@@ -1816,27 +1819,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 			var defaultValue *plan.Default
 			var onUpdateExpr *plan.OnUpdate
-			var generatedCol *plan.GeneratedCol
 
-			if isGenerated {
-				// Build generated column expression using the full column list
-				// so that base columns defined later can be referenced (forward reference).
-				inputs := allColDefs
-				if stmt.InheritedGenerated[colName].Expr == nil {
-					inputs = freshSchemaColumns(ctx.GetContext(), createTable.TableDef, allColDefs)
-				}
-				generatedCol, err = buildGeneratedExpr(def, colType, inputs, ctx.GetContext(), stmt.InheritedGenerated)
-				if err != nil {
-					return err
-				}
-				// Self-reference is still invalid even though base-column forward references are allowed.
-				if exprReferencesColumn(generatedCol.Expr, colName, allColDefs) {
-					return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", colNameOrigin)
-				}
-				// Validate: no forward reference to generated columns defined later
-				if err := validateNoForwardGenRef(ctx.GetContext(), generatedCol.Expr, genColIdx, allColDefs, isGeneratedCol); err != nil {
-					return err
-				}
+			if generatedCol != nil {
 				// Generated columns preserve declared nullability but use no default expr for storage layer compatibility
 				defaultValue = &plan.Default{
 					NullAbility:  getColumnNullAbility(def),
@@ -1918,6 +1902,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				Comment:      comment,
 				GeneratedCol: generatedCol,
 				Hidden:       lowerKeys[colName],
+			}
+			if generatedCol != nil {
+				pendingGenerated = append(pendingGenerated, pendingGeneratedDef{def, col, genColIdx})
 			}
 			// if same name col in asSelectCols, overwrite it; add into colMap && createTable.TableDef.Cols later
 			if idx := slices.IndexFunc(asSelectCols, func(c *ColDef) bool { return c.Name == col.Name }); idx != -1 {
@@ -2156,25 +2143,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		createTable.CreateAsSelectSql = insertSqlBuilder.String()
 	}
 
-	for _, check := range pendingChecks {
-		columnPos := -1
-		if check.columnName != "" {
-			columnPos = slices.IndexFunc(
-				createTable.TableDef.Cols,
-				func(col *ColDef) bool { return col.Name == check.columnName },
-			)
-			if columnPos == -1 {
-				return moerr.NewInternalErrorf(
-					ctx.GetContext(),
-					"column check constraint references missing column '%s'",
-					check.columnName,
-				)
-			}
-		}
-		if err := appendCheckDef(ctx, createTable.TableDef, check.name, check.expr, columnPos, stmt.InheritedChecks, check.enforced); err != nil {
-			return err
-		}
-	}
+	// CHECKs may reference declared columns, not later synthetic key columns.
+	checkCols := createTable.TableDef.Cols
 
 	// table must have one visible column
 	if len(createTable.TableDef.Cols) == 0 {
@@ -2358,8 +2328,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	// build index table
+	var collations map[string]string
+	if len(uniqueIndexInfos)+len(pendingGenerated)+len(pendingChecks) != 0 {
+		collations, _ = createColumnCollations(stmt)
+	}
 	if len(uniqueIndexInfos) != 0 {
-		collations, _ := createColumnCollations(stmt)
 		encoding := uniqueIndexEncoding{
 			columnCollations:   collations,
 			legacyBinaryPrefix: stmt.InheritedLegacyBinaryPrefixIndexes,
@@ -2368,6 +2341,56 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		if err = buildUniqueIndexTable(createTable, uniqueIndexInfos, colMap, pkeyName, encoding, ctx); err != nil {
 			return err
 		}
+	}
+
+	// Bind once the final key metadata distinguishes raw composite, prefix
+	// and inherited UNIQUE keys from weighted keys, regardless of DDL order.
+	var freshInputs []*ColDef
+	var freshCtx context.Context
+	for _, pending := range pendingGenerated {
+		col := pending.col
+		inputs, bindCtx := allColDefs, ctx.GetContext()
+		if stmt.InheritedGenerated[sqlcompat.ToLower(col.Name)].Expr == nil {
+			if freshInputs == nil {
+				freshInputs, freshCtx = freshSchemaColumns(bindCtx, createTable.TableDef, allColDefs, collations)
+			}
+			inputs, bindCtx = freshInputs, freshCtx
+		}
+		gen, err := buildGeneratedExpr(pending.def, col.Typ, inputs, bindCtx, stmt.InheritedGenerated)
+		if err != nil {
+			return err
+		}
+		if exprReferencesColumn(gen.Expr, col.Name, allColDefs) {
+			return moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", col.OriginName)
+		}
+		if err := validateNoForwardGenRef(ctx.GetContext(), gen.Expr, pending.pos, allColDefs, isGeneratedCol); err != nil {
+			return err
+		}
+		col.GeneratedCol = gen
+	}
+	if len(pendingChecks) != 0 {
+		target := *createTable.TableDef
+		target.Cols = checkCols
+		for _, check := range pendingChecks {
+			columnPos := -1
+			if check.columnName != "" {
+				columnPos = slices.IndexFunc(
+					checkCols,
+					func(col *ColDef) bool { return col.Name == check.columnName },
+				)
+				if columnPos == -1 {
+					return moerr.NewInternalErrorf(
+						ctx.GetContext(),
+						"column check constraint references missing column '%s'",
+						check.columnName,
+					)
+				}
+			}
+			if err := appendCheckDef(ctx, ctx.GetContext(), &target, check.name, check.expr, columnPos, stmt.InheritedChecks, check.enforced, collations); err != nil {
+				return err
+			}
+		}
+		createTable.TableDef.Checks, createTable.TableDef.Props = target.Checks, target.Props
 	}
 	if len(fullTextIndexInfos) != 0 {
 		err = buildFullTextIndexTable(createTable, fullTextIndexInfos, colMap, nil, pkeyName, ctx)
@@ -2429,18 +2452,6 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 
 func appendCheckDef(
 	ctx CompilerContext,
-	tableDef *TableDef,
-	name string,
-	astExpr tree.Expr,
-	columnPos int,
-	inherited map[string]tree.InheritedSchemaExpr,
-	enforced bool,
-) error {
-	return appendCheckDefWithContext(ctx, ctx.GetContext(), tableDef, name, astExpr, columnPos, inherited, enforced)
-}
-
-func appendCheckDefWithContext(
-	ctx CompilerContext,
 	bindCtx context.Context,
 	tableDef *TableDef,
 	name string,
@@ -2448,6 +2459,7 @@ func appendCheckDefWithContext(
 	columnPos int,
 	inherited map[string]tree.InheritedSchemaExpr,
 	enforced bool,
+	collations map[string]string,
 ) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
@@ -2462,7 +2474,11 @@ func appendCheckDefWithContext(
 		return err
 	}
 	if checkExpr == nil || changed != nil {
-		rebound, err := bindCheckExpr(schemaExprRebindContext(bindCtx, checkExpr), tableDef, originSQL, columnPos)
+		input := *tableDef
+		if checkExpr == nil && bindCtx.Value(legacyBinBindingKey{}) == nil {
+			input.Cols, bindCtx = freshSchemaColumns(bindCtx, tableDef, tableDef.Cols, collations)
+		}
+		rebound, err := bindCheckExpr(schemaExprRebindContext(bindCtx, checkExpr), &input, originSQL, columnPos)
 		if err != nil {
 			return err
 		}
@@ -2494,13 +2510,9 @@ func appendCheckDefWithContext(
 }
 
 func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, columnPos int) (*plan.Expr, error) {
-	cols := tableDef.Cols
-	if ctx.Value(legacyBinBindingKey{}) == nil {
-		cols = freshSchemaColumns(ctx, tableDef, cols)
-	}
 	colNames := make([]string, len(tableDef.Cols))
 	colTypes := make([]plan.Type, len(tableDef.Cols))
-	for i, col := range cols {
+	for i, col := range tableDef.Cols {
 		// Keep the schema ordinal when COPY adds a column after the row ID.
 		if col.Name != catalog.Row_ID {
 			colNames[i] = col.Name
