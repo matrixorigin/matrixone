@@ -102,18 +102,23 @@ func TestModifyArrayIndex(t *testing.T) {
 }
 
 func TestModifyArrayIndexLegacyBinding(t *testing.T) {
-	for _, tt := range []struct{ input, path, want string }{
-		{"null", "$[1]", "null"},
-		{"4", "$[0]", "[4, 7]"},
-		{"[1,2]", "$[last-2]", "[1, 2, 7]"},
+	values := []ByteJson{mustParseByteJson(t, "7")}
+	for _, tt := range []struct{ input, path, pre30806, laterSet, laterInsert string }{
+		{"null", "$[1]", "null", "null", "null"},
+		{"4", "$[0]", "[4, 7]", "7", "4"},
+		{"4", "$[0][1]", "4", "4", "4"},
+		{"[1,2]", "$[last-2]", "[1, 2, 7]", "[1, 2, 7]", "[1, 2, 7]"},
 	} {
 		doc := mustParseByteJson(t, tt.input)
 		path, err := ParseJsonPath(tt.path)
 		require.NoError(t, err)
-		for _, op := range []JsonModifyType{JsonModifySet, JsonModifyInsert} {
-			got, err := doc.ModifyForLegacyBinding([]*Path{&path}, []ByteJson{mustParseByteJson(t, "7")}, op)
+		for op, want := range map[JsonModifyType]string{JsonModifySet: tt.laterSet, JsonModifyInsert: tt.laterInsert} {
+			got, err := doc.ModifyForLegacyBinding([]*Path{&path}, values, op)
 			require.NoError(t, err)
-			require.Equal(t, tt.want, mustMarshalByteJson(t, got))
+			require.Equal(t, tt.pre30806, mustMarshalByteJson(t, got))
+			got, err = doc.ModifyForLegacyInsertion([]*Path{&path}, values, op)
+			require.NoError(t, err)
+			require.Equal(t, want, mustMarshalByteJson(t, got))
 		}
 	}
 }

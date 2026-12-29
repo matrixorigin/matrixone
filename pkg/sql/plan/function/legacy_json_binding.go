@@ -17,15 +17,28 @@ package function
 import "context"
 
 type legacyJSONBindingContextKey struct{}
+type jsonBindingEra uint8
+
+const (
+	currentJSONBinding jsonBindingEra = iota
+	preInsertionFixJSONBinding
+	pre30806JSONBinding
+)
 
 // WithLegacyJSONBinding reconstructs the pre-#30806 JSON semantics only while
 // verifying complete persisted expression trees for DUMP/LOAD. It must not be
 // used by ordinary SQL or new DDL, nor escape the verifier's private process.
 func WithLegacyJSONBinding(ctx context.Context) context.Context {
-	return context.WithValue(ctx, legacyJSONBindingContextKey{}, true)
+	return context.WithValue(ctx, legacyJSONBindingContextKey{}, pre30806JSONBinding)
 }
 
-func legacyJSONBinding(ctx context.Context) bool {
-	legacy, _ := ctx.Value(legacyJSONBindingContextKey{}).(bool)
-	return legacy
+// WithLegacyJSONInsertion replays the intermediate DUMP/LOAD era. It keeps
+// the #30806 JSON_LENGTH and JSON null results for the entire expression.
+func WithLegacyJSONInsertion(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacyJSONBindingContextKey{}, preInsertionFixJSONBinding)
+}
+
+func jsonBinding(ctx context.Context) jsonBindingEra {
+	era, _ := ctx.Value(legacyJSONBindingContextKey{}).(jsonBindingEra)
+	return era
 }

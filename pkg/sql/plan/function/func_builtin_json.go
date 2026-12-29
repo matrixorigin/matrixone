@@ -779,7 +779,7 @@ func isJsonNumericType(tp bytejson.TpCode) bool {
 // JsonLength counts the selected value. An unmatched path and a SQL NULL
 // both yield SQL NULL. A JSON null is a scalar except under legacy binding.
 func JsonLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	legacy := legacyJSONBinding(proc.Ctx)
+	legacy := jsonBinding(proc.Ctx) == pre30806JSONBinding
 	jsonVec := parameters[0]
 	jsonWrapper := vector.GenerateFunctionStrParameter(jsonVec)
 	rs := vector.MustFunctionResult[int64](result)
@@ -1592,7 +1592,7 @@ func jsonMergeDocument(
 }
 
 func (op *opBuiltInJsonSet) buildJsonFunction(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, jsonFuncType bytejson.JsonModifyType) error {
-	legacy := legacyJSONBinding(proc.Ctx)
+	era := jsonBinding(proc.Ctx)
 	// implement json_set function
 	// the first parameter is the json object
 	// the rest of the parameters are the path-value pairs
@@ -1640,7 +1640,7 @@ func (op *opBuiltInJsonSet) buildJsonFunction(parameters []*vector.Vector, resul
 	default:
 		return moerr.NewInvalidInput(proc.Ctx, "invalid json function type")
 	}
-	if legacy {
+	if era != currentJSONBinding {
 		isJSON := jsonVec.GetType().Oid == types.T_json
 		fn = func(raw []byte, paths []*bytejson.Path, values []bytejson.ByteJson) (bytejson.ByteJson, error) {
 			var document bytejson.ByteJson
@@ -1652,6 +1652,9 @@ func (op *opBuiltInJsonSet) buildJsonFunction(parameters []*vector.Vector, resul
 				if err != nil {
 					return bytejson.Null, err
 				}
+			}
+			if era == preInsertionFixJSONBinding {
+				return document.ModifyForLegacyInsertion(paths, values, jsonFuncType)
 			}
 			return document.ModifyForLegacyBinding(paths, values, jsonFuncType)
 		}
@@ -1712,7 +1715,7 @@ rowLoop:
 		if err != nil {
 			return err
 		}
-		if legacy && out.IsNull() && jsonFuncType != bytejson.JsonModifyArrayAppend && jsonFuncType != bytejson.JsonModifyArrayInsert {
+		if era == pre30806JSONBinding && out.IsNull() && jsonFuncType != bytejson.JsonModifyArrayAppend && jsonFuncType != bytejson.JsonModifyArrayInsert {
 			if err := rs.AppendBytes(nil, true); err != nil {
 				return err
 			}

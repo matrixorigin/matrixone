@@ -1566,16 +1566,23 @@ func (bj ByteJson) QuerySimpleWithExists(paths []*Path) (ByteJson, bool) {
 }
 
 func (bj ByteJson) Modify(pathList []*Path, valList []ByteJson, modifyType JsonModifyType) (ByteJson, error) {
-	return bj.modify(pathList, valList, modifyType, false)
+	return bj.modify(pathList, valList, modifyType, currentModifier)
 }
 
 // ModifyForLegacyBinding reconstructs array-index behavior for pre-#30806
 // persisted DDL verification. Ordinary JSON modifiers must use Modify.
 func (bj ByteJson) ModifyForLegacyBinding(pathList []*Path, valList []ByteJson, modifyType JsonModifyType) (ByteJson, error) {
-	return bj.modify(pathList, valList, modifyType, true)
+	return bj.modify(pathList, valList, modifyType, preScalarIndexFix)
 }
 
-func (bj ByteJson) modify(pathList []*Path, valList []ByteJson, modifyType JsonModifyType, legacyBinding bool) (ByteJson, error) {
+// ModifyForLegacyInsertion reproduces the post-#30806 DDL binding before
+// #36450 and #36449. Scalar [0] selects an existing value, but insertion
+// into a missing index still follows the old parent and append rules.
+func (bj ByteJson) ModifyForLegacyInsertion(pathList []*Path, valList []ByteJson, modifyType JsonModifyType) (ByteJson, error) {
+	return bj.modify(pathList, valList, modifyType, preArrayInsertionFix)
+}
+
+func (bj ByteJson) modify(pathList []*Path, valList []ByteJson, modifyType JsonModifyType, binding modifierBinding) (ByteJson, error) {
 	var (
 		err error
 	)
@@ -1598,7 +1605,7 @@ func (bj ByteJson) modify(pathList []*Path, valList []ByteJson, modifyType JsonM
 		path := pathList[i]
 		val := valList[i]
 
-		modifier := &bytejsonModifier{bj: bj, legacyBinding: legacyBinding}
+		modifier := &bytejsonModifier{bj: bj, binding: binding}
 
 		switch modifyType {
 		case JsonModifySet:
