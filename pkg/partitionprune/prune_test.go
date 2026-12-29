@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 
@@ -353,6 +354,11 @@ func TestPrune(t *testing.T) {
 		_, err := Prune(proc, bat, metadata, -1)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "Table has no partition for value from column_list")
+		var diagnostic *moerr.Error
+		require.ErrorAs(t, err, &diagnostic)
+		require.Equal(t, moerr.ErrInvalidInput, diagnostic.ErrorCode())
+		require.Equal(t, moerr.ER_NO_PARTITION_FOR_GIVEN_VALUE, diagnostic.MySQLCode())
+		require.Equal(t, "HY000", diagnostic.SqlState())
 	})
 }
 
