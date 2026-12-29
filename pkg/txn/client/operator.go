@@ -1983,7 +1983,11 @@ func (tc *txnOperator) checkTxnError(txnError *txn.TxnError, possibleErrorMap ma
 	// use txn internal error code to check error
 	txnCode := uint16(txnError.TxnErrCode)
 	if txnCode == moerr.ErrTNShardNotFound {
-		// do we still have the uuid and shard id?
+		var cause moerr.Error
+		if err := cause.UnmarshalBinary(txnError.Error); err == nil && cause.ErrorCode() == txnCode {
+			return &cause
+		}
+		// Preserve the shard-not-found classification if the payload is missing or invalid.
 		return moerr.NewTNShardNotFoundNoCtx("", 0xDEADBEAF)
 	}
 
