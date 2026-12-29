@@ -236,6 +236,30 @@ func TestConvertScalarReportsIndependentStatusClasses(t *testing.T) {
 	}
 }
 
+func TestConvertScalarBooleanTargets(t *testing.T) {
+	for _, tc := range []struct {
+		target              types.Type
+		wantTrue, wantFalse any
+	}{
+		{types.T_float32.ToType(), float32(1), float32(0)},
+		{types.T_float64.ToType(), float64(1), float64(0)},
+		{types.New(types.T_decimal64, 12, 2), types.Decimal64(100), types.Decimal64(0)},
+		{types.New(types.T_decimal128, 20, 2), types.Decimal128{B0_63: 100}, types.Decimal128{}},
+		{types.New(types.T_decimal256, 40, 2), types.Decimal256{B0_63: 100}, types.Decimal256{}},
+		{types.New(types.T_varchar, 5, 0), []byte("true"), []byte("false")},
+	} {
+		t.Run(tc.target.Oid.String(), func(t *testing.T) {
+			require.Equal(t, Result{Status: StatusSuccess, Value: tc.wantTrue}, ConvertScalar(parseConversionValue(t, `true`), tc.target))
+			require.Equal(t, Result{Status: StatusSuccess, Value: tc.wantFalse}, ConvertScalar(parseConversionValue(t, `false`), tc.target))
+		})
+	}
+
+	// DECIMAL(2,2) can hold zero but has no room for an integer digit.
+	fraction := types.New(types.T_decimal64, 2, 2)
+	require.Equal(t, StatusRangeError, ConvertScalar(parseConversionValue(t, `true`), fraction).Status)
+	require.Equal(t, StatusSuccess, ConvertScalar(parseConversionValue(t, `false`), fraction).Status)
+}
+
 func TestConvertScalarTruncationAndTimestampLocation(t *testing.T) {
 	short := ConvertScalar(
 		parseConversionValue(t, `"四文字"`),
