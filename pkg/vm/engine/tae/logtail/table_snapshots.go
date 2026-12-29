@@ -386,14 +386,15 @@ func (t *TableSnapshots) pitrOfTableLocked(table *tableInfo) *types.TS {
 	return &ts
 }
 
-// PruneDroppedTables forgets the dropped tables that no snapshot and no PITR
-// protects. It must be called after GC used t for all objects.
-func (t *TableSnapshots) PruneDroppedTables(ctx context.Context) error {
+// PruneDroppedTables forgets the tables dropped until end that no snapshot and no
+// PITR protects. The snapshots and PITRs are known until end: a table that was dropped
+// later may be in a newer one. It must be called after GC used t for all objects.
+func (t *TableSnapshots) PruneDroppedTables(ctx context.Context, end types.TS) error {
 	sm := t.sm
 	sm.RLock()
 	hasDropped := false
 	for _, table := range sm.tableIDIndex {
-		if hasDropped = !table.deleteAt.IsEmpty(); hasDropped {
+		if hasDropped = !table.deleteAt.IsEmpty() && table.deleteAt.LE(&end); hasDropped {
 			break
 		}
 	}
@@ -417,7 +418,7 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context) error {
 		hasDatabaseHistory := !catalogPITR.IsEmpty()
 		var drop []*tableInfo
 		for _, table := range sm.tableIDIndex {
-			if table.deleteAt.IsEmpty() {
+			if table.deleteAt.IsEmpty() || table.deleteAt.GT(&end) {
 				continue
 			}
 			snapshots, ts := slices.Concat(
@@ -459,7 +460,9 @@ func (t *TableSnapshots) PruneDroppedTables(ctx context.Context) error {
 // loadDroppedTables reads the rows of mo_tables that the tombstones delete, and
 // returns the tables by ID. GC did not delete the objects of these rows, because
 // they were not dropped before the tombstones.
-func loadDroppedTables(ctx context.Context, fs fileservice.FileService, rows []tombstone) (map[uint64]*tableInfo, error) {
+// If rebuild is set, GC has no state of an earlier run. Then it may have deleted the
+// object of a table that was dropped long ago, and the table is left out.
+func loadDroppedTables(ctx context.Context, fs fileservice.FileService, rows []tombstone, rebuild bool) (map[uint64]*tableInfo, error) {
 	slices.SortFunc(rows, func(a, b tombstone) int { return a.rowid.Compare(&b.rowid) })
 	dropped := make(map[uint64]*tableInfo)
 	var current objectio.ObjectId
@@ -472,6 +475,7 @@ func loadDroppedTables(ctx context.Context, fs fileservice.FileService, rows []t
 			n++
 		}
 		if object := id.Object(); location == nil || *object != current {
+			location = nil
 			current = *object
 			name := objectio.BuildObjectNameWithObjectID(object)
 			reader, err := objectio.NewObjectReaderWithStr(name.String(), fs)
@@ -480,6 +484,11 @@ func loadDroppedTables(ctx context.Context, fs fileservice.FileService, rows []t
 			}
 			// Only the ID of the object is known, so read its header first.
 			header, err := reader.ReadAllMeta(ctx, engine.DebugAllocator)
+			if rebuild && moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+				logutil.Warn("GC-Dropped-Tables-Not-Found", zap.String("object", name.String()), zap.Int("tables", n))
+				rows = rows[n:]
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}

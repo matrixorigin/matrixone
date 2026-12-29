@@ -167,7 +167,7 @@ func TestGCKnowsTables(t *testing.T) {
 		}
 	}
 	prune := func(c *cleaner, snapshot types.TS) {
-		require.NoError(t, lookup(c, snapshot).PruneDroppedTables(ctx))
+		require.NoError(t, lookup(c, snapshot).PruneDroppedTables(ctx, c.end))
 		for _, table := range tables {
 			if table.dropped.IsEmpty() || table.dropped.GT(&c.end) || c.pruned[table.id] {
 				continue

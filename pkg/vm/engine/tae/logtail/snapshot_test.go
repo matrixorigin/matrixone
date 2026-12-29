@@ -354,7 +354,7 @@ func TestDatabaseSnapshotsKeepRoutineCatalogGenerations(t *testing.T) {
 func noLiveTables(context.Context, []uint16, func(*batch.Batch, int) error) error { return nil }
 
 func (sm *SnapshotMeta) MergeTableInfo(snapshots *SnapshotInfo, pitr *PitrInfo) error {
-	return sm.TableSnapshots(snapshots, pitr, noLiveTables).PruneDroppedTables(context.Background())
+	return sm.TableSnapshots(snapshots, pitr, noLiveTables).PruneDroppedTables(context.Background(), types.MaxTs())
 }
 
 // AccountToTableSnapshots looks up every table.

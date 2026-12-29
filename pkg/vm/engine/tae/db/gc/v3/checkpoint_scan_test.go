@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -271,4 +272,121 @@ func TestCheckpointScanFailureReplay(t *testing.T) {
 			require.Equal(t, after, c.mutation.snapshotMeta.Clone())
 		})
 	}
+}
+
+// scanObject is an object of mo_tables in a checkpoint.
+type scanObject struct {
+	stats        objectio.ObjectStats
+	kind         int8
+	create, drop int64
+	dropped      bool
+}
+
+func writeScanCheckpointOf(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, start, end int64, objects ...scanObject) *checkpoint.CheckpointEntry {
+	t.Helper()
+	bat := ckputil.NewObjectListBatch(mp)
+	defer bat.Clean(mp)
+	packer := types.NewPacker()
+	defer packer.Close()
+	for _, object := range objects {
+		packer.Reset()
+		ckputil.EncodeCluser(packer, catalog.MO_TABLES_ID, object.kind, object.stats.ObjectName().ObjectId(), object.dropped)
+		var drop types.TS
+		if object.dropped {
+			drop = types.BuildTS(object.drop, 0)
+		}
+		for col, value := range []any{uint32(0), uint64(catalog.MO_CATALOG_ID), uint64(catalog.MO_TABLES_ID), object.kind,
+			object.stats[:], types.BuildTS(object.create, 0), drop, packer.Bytes()} {
+			require.NoError(t, vector.AppendAny(bat.Vecs[col], value, false, mp))
+		}
+	}
+	bat.SetRowCount(len(objects))
+	sinker := ckputil.NewDataSinker(mp, fs, ioutil.WithMemorySizeThreshold(mpool.MB))
+	defer sinker.Close()
+	require.NoError(t, sinker.Write(t.Context(), bat))
+	data := logtail.NewCheckpointDataWithSinker(sinker, mp)
+	location, _, err := data.Sync(t.Context(), fs)
+	require.NoError(t, err)
+	entry := createMockCheckpointEntry(start, end)
+	entry.SetLocation(location, location)
+	return entry
+}
+
+// An appendable object that is open for a whole checkpoint interval is only in the
+// checkpoints before and after it. The table dropped in between must be known in
+// time, or its files are deleted although a snapshot has them.
+func TestScanFindsDropBetweenCheckpoints(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-span", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := engine.DebugAllocator
+	const tid = 1000
+	table := writeScanCatalogRow(t, fs, mp, tid, 5)
+
+	// The drop at 15, in an object that was created at 8 and flushed at 25.
+	bat := batch.NewWithSize(4)
+	defer bat.Clean(mp)
+	seqnums := []uint16{0, 1, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeUint32(1)
+	packer.EncodeStringType([]byte(catalog.MO_CATALOG))
+	packer.EncodeStringType([]byte(catalog.MO_SNAPSHOTS))
+	block := objectio.NewBlockidWithObjectID(table.ObjectName().ObjectId(), 0)
+	for i, column := range []struct {
+		typ   types.Type
+		value any
+	}{
+		{objectio.RowidType, types.NewRowid(&block, 0)},
+		{types.T_varchar.ToType(), packer.Bytes()},
+		{objectio.TSType, types.BuildTS(15, 0)},
+		{types.T_bool.ToType(), false},
+	} {
+		bat.Vecs[i] = vector.NewVec(column.typ, mp)
+		require.NoError(t, vector.AppendAny(bat.Vecs[i], column.value, false, mp))
+	}
+	bat.SetRowCount(1)
+	writer := ioutil.ConstructWriter(0, seqnums, 0, true, true, fs)
+	writer.SetAppendable()
+	_, err = writer.WriteBatch(bat)
+	require.NoError(t, err)
+	_, _, err = writer.Sync(ctx)
+	require.NoError(t, err)
+	drop := writer.GetObjectStats(objectio.WithAppendable())
+
+	meta := logtail.NewSnapshotMeta()
+	noTables := func(context.Context, []uint16, func(*batch.Batch, int) error) error { return nil }
+	scan := func(ckp *checkpoint.CheckpointEntry) {
+		reader := logtail.NewCKPReader(ckp.GetVersion(), ckp.GetLocation(), mp, fs)
+		require.NoError(t, reader.ReadMeta(ctx))
+		require.NoError(t, meta.Update(ctx, fs, reader, ckp.GetStart(), ckp.GetEnd(), t.Name()))
+	}
+	prune := func(end int64) {
+		// The only snapshot, at 1, is older than the table.
+		snapshots, err := logtail.NewSnapshotMeta().GetSnapshot(ctx, "", fs, mp, types.BuildTS(1, 0))
+		require.NoError(t, err)
+		require.NoError(t, meta.TableSnapshots(snapshots, logtail.NewPitrInfo(), noTables).PruneDroppedTables(ctx, types.BuildTS(end, 0)))
+	}
+	dropAt := func() types.TS {
+		ts, _ := meta.GetTableDropAt(tid)
+		return ts
+	}
+	scan(writeScanCheckpointOf(t, fs, mp, 0, 10,
+		scanObject{stats: table, kind: ckputil.ObjectType_Data, create: 4},
+		scanObject{stats: drop, kind: ckputil.ObjectType_Tombstone, create: 8}))
+	require.Equal(t, types.BuildTS(15, 0), dropAt())
+	// A snapshot between 10 and 15 is not known yet.
+	prune(10)
+	require.Equal(t, types.BuildTS(15, 0), dropAt())
+
+	scan(writeScanCheckpointOf(t, fs, mp, 11, 20))
+	require.Equal(t, types.BuildTS(15, 0), dropAt())
+	prune(20)
+	require.Equal(t, types.TS{}, dropAt())
+
+	// The object is listed again when it is flushed, but its rows are not new.
+	scan(writeScanCheckpointOf(t, fs, mp, 21, 30,
+		scanObject{stats: drop, kind: ckputil.ObjectType_Tombstone, create: 8, drop: 25, dropped: true}))
+	require.Equal(t, types.TS{}, dropAt())
 }

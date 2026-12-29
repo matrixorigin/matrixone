@@ -668,6 +668,21 @@ type tombstone struct {
 	ts    types.TS
 }
 
+// hasRow tells if a row of an appendable object belongs to the checkpoint from
+// start to end.
+//
+// A checkpoint has the object only if it was created or dropped in the interval of
+// the checkpoint. So an object that is open for a whole later interval is not in the
+// checkpoint of that interval, and its rows would be lost. They all belong to the
+// checkpoint in which the object was created, also the ones after its end. The file
+// is complete: the checkpoint waits until the object is flushed.
+func (o *objectInfo) hasRow(commitTS, start, end types.TS) bool {
+	if o.createAt.GE(&start) && o.createAt.LE(&end) {
+		return true
+	}
+	return commitTS.GE(&start) && commitTS.LE(&end)
+}
+
 func (sm *SnapshotMeta) updateTableInfo(
 	ctx context.Context,
 	fs fileservice.FileService,
@@ -773,7 +788,7 @@ func (sm *SnapshotMeta) updateTableInfo(
 			}
 			pk, _, _, _ := types.DecodeTuple(objectBat.Vecs[1].GetRawBytesAt(i))
 			commitTs := commitTSs[i]
-			if commitTs.LT(&startts) || commitTs.GT(&endts) {
+			if !obj.hasRow(commitTs, startts, endts) {
 				continue
 			}
 			if _, ok := sm.aobjDelTsMap[commitTs]; ok {
@@ -787,7 +802,7 @@ func (sm *SnapshotMeta) updateTableInfo(
 			})
 		}
 	}
-	dropped, err := loadDroppedTables(ctx, fs, deleteRows)
+	dropped, err := loadDroppedTables(ctx, fs, deleteRows, startts.IsEmpty())
 	if err != nil {
 		return err
 	}
@@ -841,7 +856,7 @@ func (sm *SnapshotMeta) updateTableInfo(
 				continue
 			}
 			createAt := creates[i]
-			if createAt.LT(&startts) || createAt.GT(&endts) {
+			if !obj.hasRow(createAt, startts, endts) {
 				continue
 			}
 			name := string(nameVarlena[i].GetByteSlice(nameArea))

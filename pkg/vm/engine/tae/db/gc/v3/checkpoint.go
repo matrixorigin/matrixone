@@ -1486,7 +1486,7 @@ func (c *checkpointCleaner) doGCAgainstGlobalCheckpointLocked(
 	// gcWaterMark: GCKP[t200, t400)
 	now = time.Now()
 	c.updateGCWaterMark(gckp)
-	if pruneErr := tables.PruneDroppedTables(ctx); pruneErr != nil {
+	if pruneErr := tables.PruneDroppedTables(ctx, c.GetScanWaterMark().GetEnd()); pruneErr != nil {
 		// The next run does it. The files must be deleted now: a later scan does
 		// not find them again.
 		logutil.Warn("GC-Prune-Dropped-Tables-Failed", zap.String("task", c.TaskNameLocked()), zap.Error(pruneErr))
