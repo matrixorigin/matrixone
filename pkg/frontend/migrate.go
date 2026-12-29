@@ -345,6 +345,8 @@ func migrationReplayableSetValue(expr tree.Expr) bool {
 		return migrationReplayableSetValue(e.Left) && migrationReplayableSetValue(e.Right)
 	case *tree.CastExpr:
 		return migrationReplayableSetValue(e.Expr)
+	case *tree.CollateExpr:
+		return migrationReplayableSetValue(e.Expr)
 	case *tree.FuncExpr:
 		ref, ok := e.Func.FunctionReference.(*tree.UnresolvedName)
 		if !ok || ref.NumParts != 1 || ref.Star || e.Type != tree.FUNC_TYPE_DEFAULT ||

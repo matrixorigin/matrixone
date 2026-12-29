@@ -310,3 +310,78 @@ func TestConstantFoldPreservesStrToDateWarningsAndFoldsValid(t *testing.T) {
 		})
 	}
 }
+
+func TestConstantFoldListVectorSanitizesPlannerOnlyUCACharsets(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+
+	for _, tc := range []struct {
+		name        string
+		enc         uint32
+		wantCharset uint8
+	}{
+		{"0900_ai_ci_255", 255, 0},
+		{"unicode_ci_224", 224, uint8(types.CharsetUTF8)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			litType := plan.Type{Id: int32(types.T_varchar), Width: 16, EnumEncoding: tc.enc}
+			listExpr := &plan.Expr{
+				Typ: litType,
+				Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
+					{Typ: litType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "x"}}}},
+					{Typ: litType, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "y"}}}},
+				}}},
+			}
+			folded := NewConstantFold(false).constantFold(listExpr, proc)
+			ev := folded.GetVec()
+			require.NotNil(t, ev)
+			var decoded vector.Vector
+			require.NoError(t, decoded.UnmarshalBinary(ev.Data))
+			require.Equal(t, tc.wantCharset, decoded.GetType().Charset)
+			pbVec, err := vector.VectorToProtoVector(&decoded)
+			require.NoError(t, err)
+			_, err = vector.ProtoVectorToVector(pbVec)
+			require.NoError(t, err)
+		})
+	}
+
+	// Non-string list and isVec function-over-list folding paths.
+	t.Run("non_string_and_isVec_paths", func(t *testing.T) {
+		intTyp := plan.Type{Id: int32(types.T_int64)}
+		intList := &plan.Expr{
+			Typ: intTyp,
+			Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
+				{Typ: intTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}}},
+				{Typ: intTyp, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 2}}}},
+			}}},
+		}
+		foldedInt := NewConstantFold(false).constantFold(intList, proc)
+		require.NotNil(t, foldedInt.GetVec())
+
+		upperFn, err := function.GetFunctionByName(proc.Ctx, "upper", []types.Type{types.T_varchar.ToType()})
+		require.NoError(t, err)
+		lit255 := plan.Type{Id: int32(types.T_varchar), Width: 16, EnumEncoding: 255}
+		vecFnExpr := &plan.Expr{
+			Typ: lit255,
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{Obj: upperFn.GetEncodedOverloadID(), ObjName: "upper"},
+				Args: []*plan.Expr{{
+					Typ: lit255,
+					Expr: &plan.Expr_List{List: &plan.ExprList{List: []*plan.Expr{
+						{Typ: lit255, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "a"}}}},
+						{Typ: lit255, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "b"}}}},
+					}}},
+				}},
+			}},
+		}
+		foldedVecFn := NewConstantFold(false).constantFold(vecFnExpr, proc)
+		require.NotNil(t, foldedVecFn.GetVec())
+		var decoded vector.Vector
+		require.NoError(t, decoded.UnmarshalBinary(foldedVecFn.GetVec().Data))
+		require.LessOrEqual(t, decoded.GetType().Charset, uint8(types.CharsetUTF8))
+		pbVec, err := vector.VectorToProtoVector(&decoded)
+		require.NoError(t, err)
+		_, err = vector.ProtoVectorToVector(pbVec)
+		require.NoError(t, err)
+	})
+}

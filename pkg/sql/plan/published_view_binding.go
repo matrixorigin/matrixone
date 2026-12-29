@@ -572,6 +572,8 @@ func (a publishedViewAdmission) exprAllowed(expr tree.Expr) bool {
 		return true
 	case *tree.ParenExpr:
 		return a.exprAllowed(e.Expr)
+	case *tree.CollateExpr:
+		return a.exprAllowed(e.Expr)
 	case *tree.NotExpr:
 		return a.exprAllowed(e.Expr)
 	case *tree.IsNullExpr:

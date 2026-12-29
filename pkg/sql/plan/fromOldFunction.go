@@ -56,14 +56,16 @@ type legacyJSONCastBindingKey struct{}
 type legacyIntegerCastBindingKey struct{}
 
 // Restore the saved function semantics when rebinding schema SQL.
-// The released binder used the same mode for every call in an expression.
+// Historical scalar modes apply to the whole expression; collation carriers
+// are restored per saved call.
 func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 	var legacyStrToDate, legacyPeriod, legacyEpoch, legacyFormat, legacyIntegerCast bool
-	var legacyJSONCast, explicitJSONCast bool
+	var legacyJSONCast, explicitJSONCast, legacyCollation bool
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
 		call := node.GetF()
 		obj := call.GetFunc().GetObj()
 		id, slot := function.DecodeOverloadID(obj)
+		legacyCollation = legacyCollation || hasLegacyCollationBinding(call)
 		if id == function.CAST && node.Typ.Id == int32(types.T_json) {
 			legacyJSONCast = legacyJSONCast || slot == 0
 			explicitJSONCast = explicitJSONCast || slot == 1
@@ -103,6 +105,11 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 	if legacyJSONCast || explicitJSONCast {
 		ctx = context.WithValue(ctx, legacyJSONCastBindingKey{}, legacyJSONCast && !explicitJSONCast)
 	}
+	// Keep the saved tree for per-occurrence collation rebind. A catalog
+	// can contain both historical VARCHAR and native TEXT signatures.
+	if legacyCollation {
+		ctx = context.WithValue(ctx, legacyCollationBindingKey{}, expr)
+	}
 	if legacyIntegerCast {
 		ctx = context.WithValue(ctx, legacyIntegerCastBindingKey{}, true)
 	}
@@ -124,7 +131,7 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 func exprHasFreshIntegerCast(expr *Expr) bool {
 	found := false
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
-		if fn := node.GetF(); fn != nil && fn.SyntaxExplicitCast {
+		if fn := node.GetF(); fn != nil && fn.SyntaxExplicitCast && !types.T(node.Typ.Id).IsMySQLString() {
 			found = true
 		}
 		return nil

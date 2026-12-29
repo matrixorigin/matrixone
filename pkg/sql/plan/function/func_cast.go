@@ -1005,6 +1005,41 @@ func NewExplicitCast(parameters []*vector.Vector, result vector.FunctionResultWr
 	return newCast(parameters, result, proc, length, selectList, castModeExplicit, false)
 }
 
+// CollationValidationCastOverload is an internal, lossless string conversion.
+// CAST 0 performs SQL width conversion; collation validation must preserve
+// complete character values even when they exceed their declared width.
+const CollationValidationCastOverload int32 = 14
+
+func collationValidationCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	from, target := parameters[0], parameters[1].GetType()
+	characterTarget := target.Oid == types.T_char || target.Oid == types.T_varchar || target.Oid == types.T_text
+	if !from.GetType().Oid.IsMySQLString() || !characterTarget ||
+		(target.Charset != types.CharsetUTF8 && target.Charset != types.CharsetUTF8MB4Bin) {
+		return moerr.NewInternalError(proc.Ctx, "invalid collation validation cast")
+	}
+	if err := validateUTF8CastInput(proc.Ctx, from, length, selectList); err != nil {
+		return err
+	}
+	return copyUnboundedStringValues(vector.GenerateFunctionStrParameter(from), vector.MustFunctionResult[types.Varlena](result), length)
+}
+
+func validateUTF8CastInput(ctx context.Context, from *vector.Vector, length int, selectList *FunctionSelectList) error {
+	values := vector.GenerateFunctionStrParameter(from)
+	for row := uint64(0); row < uint64(length); row++ {
+		if functionRowSkipped(selectList, row) {
+			continue
+		}
+		value, null := values.GetStrValue(row)
+		if !null && !utf8.Valid(value) {
+			return moerr.NewCannotConvertString(ctx, string(value), "binary", "utf8mb4")
+		}
+		if from.IsConst() {
+			break
+		}
+	}
+	return nil
+}
+
 func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, mode castMode, allowTrailingSpaceTrim bool) error {
 	var err error
 	execProc := proc
@@ -1021,18 +1056,8 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 		(toType.Charset == types.CharsetUTF8 || toType.Charset == types.CharsetUTF8MB4Bin) &&
 		(fromType.Oid == types.T_binary || fromType.Oid == types.T_varbinary || fromType.Oid == types.T_blob ||
 			fromType.Charset == types.CharsetBinary || from.GetIsBin()) {
-		values := vector.GenerateFunctionStrParameter(from)
-		for row := uint64(0); row < uint64(length); row++ {
-			if functionRowSkipped(selectList, row) {
-				continue
-			}
-			value, null := values.GetStrValue(row)
-			if !null && !utf8.Valid(value) {
-				return moerr.NewCannotConvertString(proc.Ctx, string(value), "binary", "utf8mb4")
-			}
-			if from.IsConst() {
-				break
-			}
+		if err := validateUTF8CastInput(proc.Ctx, from, length, selectList); err != nil {
+			return err
 		}
 	}
 	if mode.explicit() && toType.IsDecimal() && fromType.IsNumeric() {
@@ -7765,17 +7790,16 @@ func strToStr(
 			}
 		}
 	} else {
-		for i = 0; i < l; i++ {
-			v, null := from.GetStrValue(i)
-			if null {
-				if err := to.AppendBytes(nil, true); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := to.AppendBytes(v, false); err != nil {
-				return err
-			}
+		return copyUnboundedStringValues(from, to, length)
+	}
+	return nil
+}
+
+func copyUnboundedStringValues(from vector.FunctionParameterWrapper[types.Varlena], to *vector.FunctionResult[types.Varlena], length int) error {
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := from.GetStrValue(i)
+		if err := to.AppendBytes(v, null); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -4707,7 +4707,7 @@ func (c *Compile) attachSetMembership(scope *Scope, nodeType plan.Node_NodeType,
 func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right []*Scope, nodeType plan.Node_NodeType) ([]*Scope, error) {
 	var hashKey []int32
 	var inputProjection []*plan.Expr
-	needsKeys := len(node.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
+	needsKeys := len(node.GroupBy) != 0 || len(node.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
 		return expr != nil && (types.T(expr.Typ.Id) == types.T_enum ||
 			(types.T(expr.Typ.Id).IsMySQLString() && expr.Typ.EnumEncoding == uint32(types.CharsetUTF8)))
 	})
@@ -4721,13 +4721,13 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 		if err != nil {
 			return nil, err
 		}
-		if len(inputProjection) > len(node.ProjectList) {
-			for _, scope := range append(slices.Clone(left), right...) {
-				op := projection.NewArgument()
-				op.ProjectList = inputProjection
-				op.SetAnalyzeControl(c.anal.curNodeIdx, false)
-				scope.setRootOperator(op)
-			}
+	}
+	if len(inputProjection) > len(node.ProjectList) {
+		for _, scope := range append(slices.Clone(left), right...) {
+			op := projection.NewArgument()
+			op.ProjectList = inputProjection
+			op.SetAnalyzeControl(c.anal.curNodeIdx, false)
+			scope.setRootOperator(op)
 		}
 	}
 	var rs []*Scope

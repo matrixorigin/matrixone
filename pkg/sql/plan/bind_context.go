@@ -437,9 +437,7 @@ func (bc *BindContext) addUsingCol(col string, typ plan.Node_JoinType, left, rig
 	if err != nil {
 		return nil, err
 	}
-	expr, err := BindFuncExprImplByPlanExpr(bc.binder.GetContext(), "=", []*plan.Expr{leftEq, rightEq})
-
-	return expr, err
+	return bindUsingEqExpr(bc, leftEq, rightEq)
 }
 
 // buildUsingEqOperand returns the operand for one side of a USING equality.
@@ -786,10 +784,16 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 				}
 			}
 			col := exprImpl.ColName()
+			preserveExplicitCollation := func(replaced tree.Expr) tree.Expr {
+				if exprImpl.ExplicitCollation == "" {
+					return replaced
+				}
+				return &tree.CollateExpr{Expr: replaced, Collation: exprImpl.ExplicitCollation}
+			}
 			if expandAlias == AliasBeforeColumn {
 				if selectItem, ok := bc.aliasMap[col]; ok {
 					if selectItem.astExpr != nil {
-						return selectItem.astExpr, nil
+						return preserveExplicitCollation(selectItem.astExpr), nil
 					}
 					// aliasMap entry exists but astExpr is nil (e.g., UNION context)
 					// Return the original expression unchanged - let the binder handle it
@@ -800,7 +804,7 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 			if binding, ok := bc.bindingByCol[col]; ok {
 				if binding != nil {
 					if list := bc.outerUsingCols[col]; len(list) >= 2 {
-						return makeCoalesceUsingExprFromList(list, col, bc.lower), nil
+						return preserveExplicitCollation(makeCoalesceUsingExprFromList(list, col, bc.lower)), nil
 					}
 					exprImpl.NumParts = 2
 					exprImpl.CStrParts[1] = tree.NewCStr(binding.table, bc.lower)
@@ -813,7 +817,7 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 			if expandAlias == AliasAfterColumn {
 				if selectItem, ok := bc.aliasMap[col]; ok {
 					if selectItem.astExpr != nil {
-						return selectItem.astExpr, nil
+						return preserveExplicitCollation(selectItem.astExpr), nil
 					}
 					// aliasMap entry exists but astExpr is nil (e.g., UNION context)
 					// Return the original expression unchanged - let the binder handle it
@@ -823,6 +827,9 @@ func (bc *BindContext) qualifyColumnNames(astExpr tree.Expr, expandAlias ExpandA
 		}
 
 	case *tree.CastExpr:
+		exprImpl.Expr, err = bc.qualifyColumnNames(exprImpl.Expr, expandAlias)
+
+	case *tree.CollateExpr:
 		exprImpl.Expr, err = bc.qualifyColumnNames(exprImpl.Expr, expandAlias)
 
 	case *tree.IsNullExpr:

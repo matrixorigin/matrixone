@@ -205,7 +205,11 @@ func correlatedSetExpressionSafeWithColumns(expr *plan.Expr, columns integerColu
 	// Group keys and their matching predicates use the same deterministic
 	// collation conversion. Prove the operand, including its display wrapper.
 	f := expr.GetF()
-	if len(f.Args) == 1 && (f.Func.ObjName == "_collation_utf8_bin_key" || f.Func.ObjName == "_enum_general_ci_key") {
+	if (len(f.Args) == 1 && (f.Func.ObjName == "_collation_utf8_bin_key" ||
+		f.Func.ObjName == "_enum_general_ci_key" ||
+		f.Func.ObjName == "_unicode_ci_key" ||
+		f.Func.ObjName == "_uca0900_ai_ci_key")) ||
+		(len(f.Args) == 2 && f.Func.ObjName == "_uca0900_ai_ci_key" && f.Args[1].GetLit() != nil) {
 		return correlatedSetExpressionSafeWithColumns(f.Args[0], columns)
 	}
 	if mysqlSpecialDisplayColumn(expr) != nil {

@@ -125,7 +125,7 @@ func (b *GroupBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*pl
 			}
 			b.ctx.groupByParamAst[key] = int32(len(b.ctx.groups))
 		}
-		if _, bare := unwrapParenExpr(astExpr).(*tree.UnresolvedName); bare {
+		if _, bare := bareUnresolvedName(astExpr); bare {
 			raw := mysqlSpecialDisplayColumn(expr)
 			if raw.GetCol() != nil && !mysqlSpecialOrderTypeReversible(&raw.Typ) {
 				// Preserve an actual ordinal or bitmap when a label cannot identify

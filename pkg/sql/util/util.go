@@ -368,7 +368,13 @@ func ConvertAccountToAccountIdWithTableCheck(astExpr tree.Expr, isSystemAccount 
 	case *tree.ParenExpr:
 		newExpr, converted := ConvertAccountToAccountIdWithTableCheck(expr.Expr, isSystemAccount, currentAccountName, currentAccountID, tableAliasMap, accountIdResolver)
 		if converted {
-			return &tree.ParenExpr{Expr: newExpr}, true
+			return &tree.ParenExpr{Expr: newExpr, ExplicitCollation: expr.ExplicitCollation}, true
+		}
+
+	case *tree.CollateExpr:
+		newExpr, converted := ConvertAccountToAccountIdWithTableCheck(expr.Expr, isSystemAccount, currentAccountName, currentAccountID, tableAliasMap, accountIdResolver)
+		if converted {
+			return &tree.CollateExpr{Expr: newExpr, Collation: expr.Collation}, true
 		}
 	}
 
@@ -383,7 +389,7 @@ func ConvertAccountToAccountIdWithTableCheck(astExpr tree.Expr, isSystemAccount 
 // refers to statement_info or metric table using tableAliasMap. If tableAliasMap is nil, it only checks if table name is "statement_info" or "metric".
 // For unqualified column names, it returns true (will be checked by hasStatementInfoOrMetricTable in caller).
 func isAccountColumnFromStatementInfoOrMetric(expr tree.Expr, tableAliasMap map[string]bool) bool {
-	if unresolvedName, ok := expr.(*tree.UnresolvedName); ok {
+	if unresolvedName, ok := expr.(*tree.UnresolvedName); ok && unresolvedName.ExplicitCollation == "" {
 		colName := unresolvedName.ColName()
 		if !strings.EqualFold(colName, "account") {
 			return false

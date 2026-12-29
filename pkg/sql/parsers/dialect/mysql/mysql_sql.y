@@ -16289,7 +16289,7 @@ func setExplicitCollation(operandExpr tree.Expr, name string) tree.Expr {
     expr := operandExpr
     for {
         paren, ok := expr.(*tree.ParenExpr)
-        if !ok {
+        if !ok || paren.ExplicitCollation != "" {
             break
         }
         expr = paren.Expr
@@ -16300,24 +16300,42 @@ func setExplicitCollation(operandExpr tree.Expr, name string) tree.Expr {
         "utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8_general_ci":
         switch operand := expr.(type) {
         case *tree.UnresolvedName:
-            operand.ExplicitCollation = normalized
+            if operand.ExplicitCollation == "" {
+                operand.ExplicitCollation = normalized
+                return operandExpr
+            }
         case *tree.ParamExpr:
-            operand.ExplicitCollation = normalized
+            if operand.ExplicitCollation == "" {
+                operand.ExplicitCollation = normalized
+                return operandExpr
+            }
         case *tree.NumVal:
-            // String literals are handled below.
+            if operand.ValType == tree.P_char {
+                if operand.ExplicitCollation == "" {
+                    operand.ExplicitCollation = name
+                    return operandExpr
+                }
+            }
+        case *tree.ParenExpr:
+            // Preserve chained COLLATE clauses via CollateExpr below.
         default:
             group, ok := operandExpr.(*tree.ParenExpr)
             if !ok {
                 group = tree.NewParentExpr(operandExpr)
             }
-            group.ExplicitCollation = normalized
-            return group
+            if group.ExplicitCollation == "" {
+                group.ExplicitCollation = normalized
+                return group
+            }
         }
-    default:
-        return operandExpr
+        return &tree.CollateExpr{Expr: operandExpr, Collation: name}
     }
-    if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char {
-        lit.ExplicitCollation = name
+    if lit, ok := expr.(*tree.NumVal); ok && lit.ValType == tree.P_char && lit.ExplicitCollation == "" {
+        switch normalized {
+        case "utf8_unicode_ci", "utf8mb3_unicode_ci", "utf8mb3_general_ci", "utf8mb3_bin":
+            lit.ExplicitCollation = name
+            return operandExpr
+        }
     }
-    return operandExpr
+    return &tree.CollateExpr{Expr: operandExpr, Collation: name}
 }

@@ -83,7 +83,7 @@ func leftJoinScalarMaxOperand(term tree.Expr) int {
 }
 
 func leftJoinColumnName(expr tree.Expr) bool {
-	col, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	col, ok := bareUnresolvedName(expr)
 	return ok && !col.Star
 }
 

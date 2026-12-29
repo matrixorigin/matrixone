@@ -478,6 +478,8 @@ func recoverGeneratedKeywordLiterals(ast tree.Expr, bound *Expr, cols []*ColDef)
 		node.Expr = walk(node.Expr, bound)
 	case *tree.CastExpr:
 		node.Expr = walk(node.Expr, bound)
+	case *tree.CollateExpr:
+		node.Expr = walk(node.Expr, bound)
 	case *tree.BitCastExpr:
 		if len(args) == 2 {
 			node.Expr = walk(node.Expr, args[0])

@@ -867,8 +867,10 @@ const (
 	// Generated only for DML comparison keys. Never persisted in table expressions.
 	CONSTRAINT_KEY = 664
 	// Byte-exact prefix extraction for BINARY/VARBINARY/BLOB index keys.
-	INDEX_BINARY_PREFIX = 665
-	// Slots 666..668 remain unassigned for pending 4.2-dev work.
+	INDEX_BINARY_PREFIX   = 665
+	UCA0900_AI_CI_KEY     = 666
+	UNICODE_CI_ORDER_KEY  = 667
+	UCA0900_AI_CI_LIKE    = 668
 	JSON_SEARCH           = 669
 	MO_DATABASE_COLLATION = 670
 	// Planner-only scale calculation for mixed-scale decimal division.
@@ -882,6 +884,9 @@ const (
 var functionIdRegister = map[string]int32{
 	"_index_binary_prefix":         INDEX_BINARY_PREFIX,
 	"_unicode_ci_key":              UNICODE_CI_KEY,
+	"_unicode_ci_order_key":        UNICODE_CI_ORDER_KEY,
+	"_uca0900_ai_ci_key":           UCA0900_AI_CI_KEY,
+	"_uca0900_ai_ci_like":          UCA0900_AI_CI_LIKE,
 	"_mo_database_collation":       MO_DATABASE_COLLATION,
 	"_mo_view_sql":                 MO_VIEW_SQL,
 	"_unicode_ci_like":             UNICODE_CI_LIKE,

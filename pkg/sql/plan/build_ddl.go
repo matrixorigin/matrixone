@@ -287,6 +287,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 			cols[idx].Typ = *typ
 			cols[idx].Typ.NotNullable = expr.Typ.NotNullable
 		}
+		sanitizePlannerCollationType(&cols[idx].Typ, true)
 	}
 	tableDef.Cols = cols
 
@@ -406,6 +407,7 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 			Typ:     *typ,
 			Default: defaultVal,
 		}
+		sanitizePlannerCollationType(&cols[i].Typ, true)
 	}
 	// PREPARE must see every placeholder, including unused projections that
 	// optimization can prune. Keep its complete binding graph independently.
@@ -444,6 +446,7 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 		}
 	}
 	if prepareQuery != nil {
+		sanitizeQueryPlanCollations(prepareQuery)
 		query = prepareQuery
 	}
 	return cols, query, nil
@@ -2510,10 +2513,14 @@ func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, co
 	if err != nil {
 		return nil, err
 	}
+	sanitizePlanExprCollations(checkExpr)
 	if checkExpr.Typ.Id != int32(types.T_bool) {
-		return makePlan2CastExpr(ctx, checkExpr, plan.Type{Id: int32(types.T_bool)})
+		checkExpr, err = makePlan2CastExpr(ctx, checkExpr, plan.Type{Id: int32(types.T_bool)})
+		if err != nil {
+			return nil, err
+		}
 	}
-	return checkExpr, nil
+	return restoreSavedCollationBindings(ctx, checkExpr), nil
 }
 
 func schemaSelectExpr(stmt tree.Statement) tree.Expr {
@@ -2599,7 +2606,26 @@ func preserveRetypedSchemaSubtree(old, rebound *Expr, changed []bool) (*Expr, bo
 				return nil, false
 			}
 		}
-		if !preserveRetypedSchemaArgs(oldFn.Args, newFn.Args, changed) {
+		argc := len(oldFn.Args)
+		if id == newID && id == function.EncodeOverloadID(function.CAST, function.CollationValidationCastOverload) &&
+			!oldFn.SyntaxExplicitCast && !newFn.SyntaxExplicitCast && len(oldFn.Args) == 2 &&
+			oldFn.Args[1].GetT() != nil && newFn.Args[1].GetT() != nil &&
+			oldFn.Args[1].Typ.Id == newFn.Args[1].Typ.Id &&
+			oldFn.Args[1].Typ.Scale == newFn.Args[1].Typ.Scale &&
+			sameTypeMemberDomain(&oldFn.Args[1].Typ, &newFn.Args[1].Typ) &&
+			sameTypeMemberDomain(&oldCore.Typ, &(*newCore).Typ) &&
+			oldCore.Typ.Width == oldFn.Args[1].Typ.Width && (*newCore).Typ.Width == newFn.Args[1].Typ.Width &&
+			!schemaExprColumnTypeIDChanged(oldFn.Args[0], newFn.Args[0]) {
+			oldSource := unwrapCollationValidationBlobBridge(oldFn.Args[0])
+			newSource := unwrapCollationValidationBlobBridge(newFn.Args[0])
+			if oldSource.Typ.Id == newSource.Typ.Id && sameTypeMemberDomain(&oldSource.Typ, &newSource.Typ) &&
+				oldFn.Args[1].Typ.Width == oldSource.Typ.Width && newFn.Args[1].Typ.Width == newSource.Typ.Width {
+				// CAST14 validates the whole value. Its width marker is derived from
+				// the input; preserve the freshly validated target on a width retype.
+				argc = 1
+			}
+		}
+		if !preserveRetypedSchemaArgs(oldFn.Args[:argc], newFn.Args[:argc], changed) {
 			return nil, false
 		}
 	case oldCore.GetList() != nil && (*newCore).GetList() != nil:

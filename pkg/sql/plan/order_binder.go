@@ -86,7 +86,7 @@ func newMaterializedOrderBinder(projectionBinder *ProjectionBinder, aliasFirst b
 // Resolve a source column with the same qualified-table and enclosing-scope
 // rules as baseBinder.resolveColRef.
 func (b *distinctOrderBinder) sourceColumnIdentity(expr tree.Expr) ([2]int32, bool) {
-	name, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	name, ok := bareUnresolvedName(expr)
 	if !ok || name.Star || name.NumParts < 1 || name.NumParts > 3 {
 		return [2]int32{}, false
 	}
@@ -135,7 +135,7 @@ func (b *distinctOrderBinder) mergedUsingColumnIdentity(expr tree.Expr) (string,
 	if !ok || name.NumParts != 1 || !strings.EqualFold(name.ColName(), "coalesce") {
 		return "", false
 	}
-	first, ok := unwrapParenExpr(fn.Exprs[0]).(*tree.UnresolvedName)
+	first, ok := bareUnresolvedName(fn.Exprs[0])
 	if !ok {
 		return "", false
 	}
@@ -535,10 +535,14 @@ func (b *OrderBinder) usesSubqueryAlias(expr tree.Expr) bool {
 }
 
 func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
-	// Parentheses do not change name resolution. Only a bare integer
-	// denotes a positional ORDER BY below.
-	rootExpr := unwrapParenExpr(astExpr)
-	if colRef, ok := rootExpr.(*tree.UnresolvedName); ok && colRef.NumParts == 1 {
+	// Parentheses and outer COLLATE clauses on a bare SELECT alias reuse the
+	// materialized projection slot rather than re-expanding the alias AST.
+	// Under SELECT DISTINCT, wrapped COLLATE expressions stay on the
+	// materialized DISTINCT binder so source-column precedence is preserved.
+	// Only a bare integer denotes a positional ORDER BY below.
+	rootExpr, explicitCollations := unwrapCollateAndParenExpr(astExpr)
+	if colRef, ok := rootExpr.(*tree.UnresolvedName); ok && colRef.NumParts == 1 &&
+		(!b.ctx.isDistinct || len(explicitCollations) == 0) {
 		if frequency, ok := b.ctx.aliasFrequency[colRef.ColName()]; ok && frequency > 1 {
 			return nil, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", colRef.ColName())
 		}
@@ -548,13 +552,17 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				if selectField.aliasName != "" {
 					continue
 				}
-				if projectField, ok1 := selectField.ast.(*tree.UnresolvedName); ok1 && projectField.ColName() == colRef.ColName() {
+				if projectField, ok1 := bareUnresolvedName(selectField.ast); ok1 && projectField.ColName() == colRef.ColName() {
 					return nil, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", colRef.ColName())
 				}
 			}
 
-			return makeProjectColRef(b.ctx, selectItem.idx), nil
-		} else {
+			expr := makeProjectColRef(b.ctx, selectItem.idx)
+			if len(explicitCollations) > 0 {
+				return applyExplicitCollationChain(b.GetContext(), b.builder, b.ctx, expr, explicitCollations)
+			}
+			return expr, nil
+		} else if len(explicitCollations) == 0 {
 			// SelectField index used to record matches
 			matchedFields := make(map[string]int)
 			var matchedExpr *plan.Expr // Used to save matched expr
@@ -563,7 +571,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 				// alias has already been matched earlier, no further processing is needed
 				if selectField.aliasName != "" {
 					continue
-				} else if projectField, ok1 := selectField.ast.(*tree.UnresolvedName); ok1 && projectField.ColName() == colRef.ColName() {
+				} else if projectField, ok1 := bareUnresolvedName(selectField.ast); ok1 && projectField.ColName() == colRef.ColName() {
 					// Record the selectField index that matches
 					field := tree.String(selectField.ast, dialect.MYSQL)
 					matchedFields[field] += 1

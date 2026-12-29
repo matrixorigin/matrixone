@@ -1184,7 +1184,8 @@ func retypeAlterCopyGeneratedColumn(
 	if err == nil {
 		name := target.GetOriginCaseName()
 		switch {
-		case verified && bindCtx.Value(legacyStrToDateBindingKey{}) == nil && bindCtx.Value(legacyPeriodBindingKey{}) == nil:
+		case verified && bindCtx.Value(legacyStrToDateBindingKey{}) == nil &&
+			bindCtx.Value(legacyPeriodBindingKey{}) == nil && bindCtx.Value(legacyCollationBindingKey{}) == nil:
 			// The origin reproduces the entire source binding. The new type
 			// may select a different lowering, such as expanding BETWEEN.
 			target.GeneratedCol.OriginString = rebound.OriginString
@@ -1192,7 +1193,7 @@ func retypeAlterCopyGeneratedColumn(
 		case !slices.Equal(schemaExprColumnOccurrences(bound), schemaExprColumnOccurrences(rebound.Expr)):
 			err = moerr.NewInvalidInputf(ctx, "generated column '%s' changed column dependencies", name)
 		default:
-			// A released temporal binding can differ from today's binder.
+			// A historical temporal or collation binding can differ from today's binder.
 			// Retain unchanged subtrees and prove each changed path.
 			if preserved, ok := preserveRetypedSchemaSubtree(bound, rebound.Expr, changed); ok {
 				return preserved, nil

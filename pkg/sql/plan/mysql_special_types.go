@@ -56,14 +56,18 @@ func enumHasEmptyMember(typ *plan.Type) bool {
 
 // retainMemberProject keeps the typed ordinal or bitmap alongside its
 // visible label. The DISTINCT equality key excludes this payload slot.
+// An explicitly collated label is a string result with no storage payload.
 func retainMemberProject(ctx *BindContext, visible int32) (int32, bool, error) {
-	if pos, ok := ctx.mysqlSpecialRawProjectPositions[visible]; ok {
-		return pos, true, nil
-	}
 	if visible < 0 || int(visible) >= len(ctx.projects) {
 		return 0, false, nil
 	}
 	display := ctx.projects[visible]
+	if hasExplicitCollation(display) {
+		return 0, false, nil
+	}
+	if pos, ok := ctx.mysqlSpecialRawProjectPositions[visible]; ok {
+		return pos, true, nil
+	}
 	if !isEnumOrSetDisplayValueExpr(display) {
 		return 0, false, nil
 	}
@@ -644,7 +648,7 @@ func mysqlSpecialTypeFuncNames(typ *plan.Type) (string, string, string, error) {
 // projections and set operations that retain its logical type. NULL inputs
 // carry a typed NULL ordinal. A DISTINCT projection cannot be widened here.
 func (builder *QueryBuilder) canProjectEnumOrdinal(col *Expr, domain *plan.Type) bool {
-	if col == nil || col.GetCol() == nil || !isEnumPlanType(domain) {
+	if col == nil || hasExplicitCollation(col) || col.GetCol() == nil || !isEnumPlanType(domain) {
 		return false
 	}
 	nodeID, ok := builder.tag2NodeID[col.GetCol().RelPos]
@@ -671,7 +675,7 @@ func (builder *QueryBuilder) canProjectEnumOrdinal(col *Expr, domain *plan.Type)
 			return true
 		}
 		raw := enumDisplayColumn(e)
-		return raw.GetCol() != nil && sameTypeMemberDomain(&raw.Typ, domain)
+		return !hasExplicitCollation(e) && raw.GetCol() != nil && sameTypeMemberDomain(&raw.Typ, domain)
 	}
 	return builder.projectedExprMatches(col, isOrdinalColumn, true, transparent, nil)
 }
@@ -702,9 +706,10 @@ func (builder *QueryBuilder) projectedNonReversibleEnumOrdinal(binding *Binding,
 // mysqlSpecialOrderTypeForExpr returns the storage type whose definition order
 // belongs to a visible string expression. Provenance is deliberately narrow:
 // an exact ENUM/SET display call originates it, and an exact ColRef may carry it
-// through a query boundary. Any cast or other string expression clears it.
+// through a query boundary. An explicit COLLATE creates a text result and
+// clears storage provenance, just as a cast or other string expression does.
 func (bc *BindContext) mysqlSpecialOrderTypeForExpr(expr *plan.Expr) *plan.Type {
-	if expr == nil || !types.T(expr.Typ.Id).IsMySQLString() {
+	if expr == nil || hasExplicitCollation(expr) || !types.T(expr.Typ.Id).IsMySQLString() {
 		return nil
 	}
 
@@ -746,6 +751,9 @@ func (bc *BindContext) setMySQLSpecialOrderType(colPos int32, typ *plan.Type) {
 }
 
 func (bc *BindContext) mysqlSpecialOrderTypeForProject(colPos int32) *plan.Type {
+	if colPos >= 0 && int(colPos) < len(bc.projects) && hasExplicitCollation(bc.projects[colPos]) {
+		return nil
+	}
 	if typ, recorded := bc.mysqlSpecialOrderTypes[colPos]; recorded {
 		return DeepCopyType(typ)
 	}
@@ -856,8 +864,8 @@ func (bc *BindContext) mysqlSpecialNumericTypeForExpr(expr *plan.Expr) *plan.Typ
 }
 
 func (bc *BindContext) mysqlSpecialNumericTypeForProject(colPos int32) *plan.Type {
-	if typ, recorded := bc.mysqlSpecialOrderTypes[colPos]; recorded {
-		return DeepCopyType(typ)
+	if _, recorded := bc.mysqlSpecialOrderTypes[colPos]; recorded {
+		return bc.mysqlSpecialOrderTypeForProject(colPos)
 	}
 	if colPos < 0 || int(colPos) >= len(bc.projects) {
 		return nil
@@ -1220,7 +1228,7 @@ func (builder *QueryBuilder) noFromSpecialScalarProjection(bindCtx *BindContext,
 		len(clause.Exprs) != 1 || clause.From == nil || len(clause.From.Tables) != 1 {
 		return nil
 	}
-	if _, ok := unwrapParenExpr(clause.Exprs[0].Expr).(*tree.UnresolvedName); !ok {
+	if _, ok := bareUnresolvedName(clause.Exprs[0].Expr); !ok {
 		return nil
 	}
 	project := builder.singletonMemberProjection(expr.GetSub().NodeId)
