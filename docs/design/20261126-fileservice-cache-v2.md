@@ -575,22 +575,24 @@ its leader's caller code ends with its own context.
   the completion of deletes of its own object. Memory-cache callbacks (`PostSet`,
   `PostEvict`) are serialized per exact key only while that key is active. With no
   `PostSet`, insertion returns immediately and never waits for an eviction callback.
-  Otherwise an owner records the key and sequence under a short lock, verifies the current
-  sequence, and runs every `PostSet` callback outside that lock. Removing that active
-  generation sets a flag and returns. The caller owns the value until insertion
-  returns. After the last callback, the owner delivers the eviction if the key is
-  absent, or suppresses it if a replacement is present. A replacement removed
-  before it could announce its own set does not need a separate notification
-  during this handoff. Combined-mode insertions wait for the owner and recheck
-  their sequence. Removals
-  with `PostEvict` alone deliver synchronously, providing bounded removal backpressure
-  without a retained queue or worker. State is removed when no callback or waiter remains;
-  panic and `Goexit` cleanup performs the same handoff and wakeup. Distinct keys, including
-  keys that collided in the former callback shards, are independent. Recursively inserting
-  the same key from a callback while `PostSet` is enabled remains an unsupported dependency
-  cycle. A `PostEvict` callback that reinserts and then synchronously removes the same key
-  likewise waits for itself and is unsupported. A `PostEvict`-only nested read that only
-  reinserts does not wait for its own callback.
+  With both callbacks, waiting for an earlier notification during insertion
+  would let a nested read wait on the very I/O merge whose leader is publishing
+  the value. This also affects followers that joined before the cache update.
+  Instead, 256 shards track active keys. The owner runs callbacks outside the
+  shard lock. A concurrent insertion records only its sequence and returns,
+  leaving the leader free to complete the merge. At handoff the owner retains
+  the replacement under the cache index lock only if that sequence is current.
+  It releases that reference after notification. This lookup does not affect
+  admission or eviction priority. Superseded values cannot build up a backlog.
+  Removing the generation being announced marks it for eviction after the
+  last set callback, unless the key has since been replaced. The initial
+  notification borrows the caller's reference. Eviction-only removals retain
+  synchronous backpressure. The last owner clears the state and wakes any
+  waiters, including during panic or `Goexit`.
+  Callbacks must be short and must not call back into the file service or
+  its caches. The self-delete and nested-read tests defend against specific
+  cycles, not arbitrary reentrancy (for example, recursively removing the
+  same key from an eviction-only callback can still wait on itself).
   `CacheConfig.SetRemoteCacheCallback` does nothing unless `RemoteCacheEnabled` is true
   and `KeyRouterFactory` is non-nil. When enabled, it initializes the key router once and
   appends two routing callbacks: `PostSet` queues `gossip.Operation_Set`, and `PostEvict`

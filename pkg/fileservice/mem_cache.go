@@ -17,6 +17,7 @@ package fileservice
 import (
 	"context"
 	"errors"
+	"hash/maphash"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,8 +45,7 @@ type MemCache struct {
 	reads          cacheReads
 	cache          memoryCacheBacking
 	counterSets    []*perfcounter.CounterSet
-	callbacksMu    sync.Mutex
-	callbackStates map[fscache.CacheKey]*memCacheCallbackState
+	callbackShards [256]memCacheCallbackShard
 	postGet        []CacheCallbackFunc
 
 	// allocator is dedicated to this cache. Do not use DefaultCacheDataAllocator
@@ -271,122 +271,147 @@ func recomputeMemoryCachePressureTargetLocked(now int64) (int64, int64) {
 	return percent, deadline
 }
 
-// Only keys with callbacks in progress or waiting need state. The mutex
-// protects the handoff, never the execution of application callbacks.
+var memCacheCallbackSeed = maphash.MakeSeed()
+
+type memCacheCallbackShard struct {
+	sync.Mutex
+	active map[fscache.CacheKey]memCacheCallbackState
+}
+
+// A map entry designates one owner for this key. Only the newest replacement
+// can still be present after that owner returns. Remember its sequence, never
+// the buffer: a slow callback must not keep evicted replacements alive.
 type memCacheCallbackState struct {
-	cond    *sync.Cond
-	active  bool
-	waiters int
-	// Only a running PostSet has a nonzero setSeq. Its caller still owns
-	// the value until OnInsert returns, including during deferred eviction.
-	setSeq  uint64
+	setSeq  uint64 // zero during PostEvict
 	removed bool
+	pending uint64
+	done    chan struct{} // only for contended, eviction-only notifications
 }
 
-func (m *MemCache) callbackStateLocked(key fscache.CacheKey) *memCacheCallbackState {
-	if state := m.callbackStates[key]; state != nil {
-		return state
-	}
-	if m.callbackStates == nil {
-		m.callbackStates = make(map[fscache.CacheKey]*memCacheCallbackState)
-	}
-	state := &memCacheCallbackState{cond: sync.NewCond(&m.callbacksMu)}
-	m.callbackStates[key] = state
-	return state
-}
-
-func (s *memCacheCallbackState) waitLocked() {
-	s.waiters++
-	for s.active {
-		s.cond.Wait()
-	}
-	s.waiters--
-}
-
-func (m *MemCache) finishCallbackLocked(key fscache.CacheKey, s *memCacheCallbackState) {
-	s.active = false
-	if s.waiters == 0 {
-		delete(m.callbackStates, key)
-	} else {
-		s.cond.Broadcast()
-	}
-}
-
-func (m *MemCache) finishCallback(key fscache.CacheKey, s *memCacheCallbackState) {
-	m.callbacksMu.Lock()
-	m.finishCallbackLocked(key, s)
-	m.callbacksMu.Unlock()
+func (m *MemCache) callbackShard(key fscache.CacheKey) *memCacheCallbackShard {
+	return &m.callbackShards[maphash.Comparable(memCacheCallbackSeed, key)%uint64(len(m.callbackShards))]
 }
 
 func (m *MemCache) notifyPostSet(cache *s3fifo.DataCache, callbacks *CacheCallbacks, key fscache.CacheKey, value fscache.Data, seq uint64) {
-	m.callbacksMu.Lock()
-	s := m.callbackStateLocked(key)
-	s.waitLocked()
+	shard := m.callbackShard(key)
+	shard.Lock()
 	if current, ok := cache.CurrentSeq(key); !ok || current != seq {
-		m.finishCallbackLocked(key, s)
-		m.callbacksMu.Unlock()
+		shard.Unlock()
 		return
 	}
-	s.active = true
-	s.setSeq = seq
-	m.callbacksMu.Unlock()
-
-	// DeletePaths can run synchronously from a callback. Finish the entire
-	// set notification first, including on panic or Goexit. Decide whether
-	// to hand off or suppress a stale eviction before allowing a replacement
-	// removal to inspect the state.
-	defer func() {
-		m.callbacksMu.Lock()
-		s.setSeq = 0
-		removed := s.removed
-		s.removed = false
-		_, cached := cache.CurrentSeq(key)
-		if !removed || cached {
-			m.finishCallbackLocked(key, s)
-			m.callbacksMu.Unlock()
-			return
-		}
-		m.callbacksMu.Unlock()
-		defer m.finishCallback(key, s)
-		for _, fn := range callbacks.PostEvict {
-			fn(key, value)
-		}
-	}()
-	for _, fn := range callbacks.PostSet {
-		fn(key, value)
+	if s, busy := shard.active[key]; busy {
+		// Never block the read publishing this value. A callback may
+		// already be waiting on that read's I/O merge generation.
+		s.pending = seq
+		shard.active[key] = s
+		shard.Unlock()
+		return
 	}
+	if shard.active == nil {
+		shard.active = make(map[fscache.CacheKey]memCacheCallbackState)
+	}
+	shard.active[key] = memCacheCallbackState{setSeq: seq}
+	shard.Unlock()
+	shard.deliver(cache, callbacks, key, value, true)
 }
 
 func (m *MemCache) notifyPostEvict(cache *s3fifo.DataCache, callbacks *CacheCallbacks, key fscache.CacheKey, value fscache.Data, seq uint64) {
-	m.callbacksMu.Lock()
-	s := m.callbackStateLocked(key)
-	if s.active && len(callbacks.PostSet) > 0 {
-		// A replacement can be visible before its OnInsert acquires this
-		// key. It cannot have announced a set while a callback owns the key.
-		// Removing it must not wait for that callback (which may be the
-		// deleter). The owner's eviction is either in progress, recorded
-		// below, or still due from OnRemove for the announced generation.
-		if seq == s.setSeq {
-			s.removed = true
+	shard := m.callbackShard(key)
+	shard.Lock()
+	for {
+		s, busy := shard.active[key]
+		if !busy {
+			break
 		}
-		m.callbacksMu.Unlock()
-		return
+		if len(callbacks.PostSet) > 0 {
+			// An unannounced replacement needs no eviction. Its sequence
+			// will fail the owner's check at handoff.
+			if seq == s.setSeq {
+				s.removed = true
+				shard.active[key] = s
+			}
+			shard.Unlock()
+			return
+		}
+		// Eviction-only callbacks receive synchronous backpressure.
+		if s.done == nil {
+			s.done = make(chan struct{})
+			shard.active[key] = s
+		}
+		shard.Unlock()
+		<-s.done
+		shard.Lock()
 	}
-	// With only PostEvict, removals are synchronous and bound the
-	// backlog. Insertion never waits here, so a callback can join a
-	// matching file read even before that read publishes its value.
-	s.waitLocked()
 	if current, ok := cache.CurrentSeq(key); ok && current != seq {
-		m.finishCallbackLocked(key, s)
-		m.callbacksMu.Unlock()
+		shard.Unlock()
 		return
 	}
-	s.active = true
-	m.callbacksMu.Unlock()
-	defer m.finishCallback(key, s)
-	for _, fn := range callbacks.PostEvict {
+	if shard.active == nil {
+		shard.active = make(map[fscache.CacheKey]memCacheCallbackState)
+	}
+	shard.active[key] = memCacheCallbackState{}
+	shard.Unlock()
+	shard.deliver(cache, callbacks, key, value, false)
+}
+
+// The initial value is borrowed from OnInsert or OnRemove. Subsequent
+// values are retained at handoff. Drain iteratively even under heavy churn.
+func (shard *memCacheCallbackShard) deliver(cache *s3fifo.DataCache, callbacks *CacheCallbacks, key fscache.CacheKey, value fscache.Data, set bool) {
+	retained := false
+	for value != nil {
+		value = shard.deliverOne(cache, callbacks, key, value, set, retained)
+		set, retained = true, true
+	}
+}
+
+func (shard *memCacheCallbackShard) deliverOne(cache *s3fifo.DataCache, callbacks *CacheCallbacks, key fscache.CacheKey, value fscache.Data, set, retained bool) (next fscache.Data) {
+	if retained {
+		defer value.Release()
+	}
+	// A callback may panic or call Goexit. Always complete the handoff,
+	// including a self-delete. A replacement has its own reference.
+	returned := false
+	defer func() {
+		next = shard.handoff(cache, callbacks, key, value)
+		if !returned && next != nil {
+			defer next.Release()
+			shard.deliver(cache, callbacks, key, next, true)
+		}
+	}()
+	fns := callbacks.PostEvict
+	if set {
+		fns = callbacks.PostSet
+	}
+	for _, fn := range fns {
 		fn(key, value)
 	}
+	returned = true
+	return nil
+}
+
+func (shard *memCacheCallbackShard) handoff(cache *s3fifo.DataCache, callbacks *CacheCallbacks, key fscache.CacheKey, value fscache.Data) (next fscache.Data) {
+	shard.Lock()
+	s := shard.active[key]
+	if s.pending != 0 {
+		if data := cache.RetainIfCurrent(key, s.pending); data != nil {
+			shard.active[key] = memCacheCallbackState{setSeq: s.pending}
+			shard.Unlock()
+			return data
+		}
+	}
+	if s.removed {
+		if _, cached := cache.CurrentSeq(key); !cached {
+			shard.active[key] = memCacheCallbackState{}
+			shard.Unlock()
+			return shard.deliverOne(cache, callbacks, key, value, false, false)
+		}
+	}
+	delete(shard.active, key)
+	if s.done != nil {
+		close(s.done)
+	}
+	shard.Unlock()
+	return nil
 }
 
 func NewMemCache(

@@ -194,10 +194,8 @@ func TestMemCacheCallbackPanicReleasesPending(t *testing.T) {
 	}
 }
 
-var testCallbackCollisionSeed = maphash.MakeSeed()
-
 func testCallbackCollisionShard(key fscache.CacheKey) uint64 {
-	return maphash.Comparable(testCallbackCollisionSeed, key) % 256
+	return maphash.Comparable(memCacheCallbackSeed, key) % 256
 }
 
 func testCallbackCollidingPath(t *testing.T, target fscache.CacheKey, collide bool) string {
@@ -372,12 +370,16 @@ func TestMemCachePostEvictOnlyBackpressureBoundsPending(t *testing.T) {
 	secondDeleteDone := make(chan error, 1)
 	workers.Go(func() { secondDeleteDone <- cache.DeletePaths(ctx, []string{"object"}) })
 	require.Eventually(t, func() bool {
-		cache.callbacksMu.Lock()
-		defer cache.callbacksMu.Unlock()
-		for _, s := range cache.callbackStates {
-			if s.waiters > 0 {
-				return true
+		for i := range cache.callbackShards {
+			shard := &cache.callbackShards[i]
+			shard.Lock()
+			for _, s := range shard.active {
+				if s.done != nil {
+					shard.Unlock()
+					return true
+				}
 			}
+			shard.Unlock()
 		}
 		return false
 	}, time.Second, time.Millisecond, "second removal must enter backpressure")
@@ -598,5 +600,59 @@ func TestMemCachePostSetDeletesReplacement(t *testing.T) {
 	require.Zero(t, cache.cache.Used())
 	require.Equal(t, int32(1), a.refs.Load())
 	require.Equal(t, int32(1), b.refs.Load())
-	require.Empty(t, cache.callbackStates)
+	require.Empty(t, cache.callbackShard(key).active)
+}
+
+// A replacement may lose its cache reference before the old callback
+// returns. Only a still-current value may be announced, even on panic.
+func TestMemCacheCallbackPendingSetLifetime(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panic=%v", fail), func(t *testing.T) {
+			ctx := t.Context()
+			var cache *MemCache
+			key := fscache.CacheKey{Path: "object", Sz: 1}
+			var events []string
+			var fresh *Bytes
+			insert := func(text string) *Bytes {
+				d := cache.CopyToCacheData(ctx, []byte(text)).(*Bytes)
+				requireDataCacheSet(t, cache.cache, ctx, key, d)
+				d.Release()
+				return d
+			}
+			cache = NewMemCache(fscache.ConstCapacity(1024), &CacheCallbacks{
+				PostSet: []CacheCallbackFunc{func(k fscache.CacheKey, d fscache.Data) {
+					events = append(events, "set:"+string(d.Bytes()))
+				}},
+				PostEvict: []CacheCallbackFunc{func(k fscache.CacheKey, d fscache.Data) {
+					events = append(events, "evict:"+string(d.Bytes()))
+					if string(d.Bytes()) != "a" {
+						return
+					}
+					stale := insert("b")
+					cache.cache.DeletePaths(ctx, []string{k.Path})
+					require.Zero(t, stale.refs.Load())
+					fresh = insert("c")
+					require.Equal(t, int32(1), fresh.refs.Load())
+					events = append(events, "return")
+					if fail {
+						panic("eviction")
+					}
+				}},
+			}, nil, "")
+			defer cache.Close(ctx)
+			a := insert("a")
+			remove := func() { cache.cache.DeletePaths(ctx, []string{key.Path}) }
+			if fail {
+				require.PanicsWithValue(t, "eviction", remove)
+			} else {
+				remove()
+			}
+			require.Zero(t, a.refs.Load())
+			require.Equal(t, int32(1), fresh.refs.Load())
+			remove()
+			require.Zero(t, fresh.refs.Load())
+			require.Equal(t, []string{"set:a", "evict:a", "return", "set:c", "evict:c"}, events)
+			require.Empty(t, cache.callbackShard(key).active)
+		})
+	}
 }

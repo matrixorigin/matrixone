@@ -1221,22 +1221,32 @@ func TestMemCacheSerializesSameKeyCallbacks(t *testing.T) {
 	}()
 
 	<-evictStarted
+	// Make the replacement win admission. The cache can now evict
+	// unannounced replacements before the original callback returns.
+	for range 10 {
+		if d, ok := cache.cache.Get(ctx, key1); ok {
+			d.Release()
+		}
+	}
 	secondSetDone := make(chan error, 1)
 	go func() {
 		_, err := cache.cache.Set(ctx, key1, staticTestData([]byte("c")))
 		secondSetDone <- err
 	}()
 
+	// The publisher must be free to finish its I/O merge, but its
+	// notification must still follow the in-progress eviction.
 	select {
 	case err := <-secondSetDone:
 		assert.NoError(t, err)
-		t.Fatal("same-key post-set callback was not serialized behind post-evict")
-	default:
+	case <-time.After(5 * time.Second):
+		close(evictUnblock)
+		t.Fatal("same-key publication waited for PostEvict")
 	}
-
+	assert.Empty(t, events)
 	close(evictUnblock)
 	assert.NoError(t, <-firstSetDone)
-	assert.NoError(t, <-secondSetDone)
+	require.Len(t, events, 2)
 	assert.Equal(t, "evict", <-events)
 	assert.Equal(t, "set", <-events)
 }

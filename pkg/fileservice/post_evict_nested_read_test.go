@@ -63,20 +63,28 @@ func awaitEvictNested[T any](t *testing.T, ctx context.Context, done <-chan T) T
 }
 
 func TestLocalFSPostEvictNestedReadDuringUpdate(t *testing.T) {
-	testPostEvictRead(t, true, false)
+	testPostEvictRead(t, true, false, false)
 }
 
 func TestS3FSPostEvictNestedReadJoinedBeforeUpdate(t *testing.T) {
-	testPostEvictRead(t, false, true)
+	testPostEvictRead(t, false, true, false)
 }
 
 func TestMemoryCachePostEvictOnlyCallbackReadDoesNotJoinCacheUpdate(t *testing.T) {
-	testPostEvictRead(t, false, false)
+	testPostEvictRead(t, false, false, false)
+}
+
+func TestLocalFSPostEvictNestedReadWithPostSet(t *testing.T) {
+	testPostEvictRead(t, true, false, true)
+}
+
+func TestS3FSPostEvictNestedReadWithPostSet(t *testing.T) {
+	testPostEvictRead(t, false, true, true)
 }
 
 // In the pre-publication case the callback must join the merge before the
 // leader can update the cache. In the other cases it starts after publication.
-func testPostEvictRead(t *testing.T, local, beforeUpdate bool) {
+func testPostEvictRead(t *testing.T, local, beforeUpdate, withPostSet bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	callbackStarted := make(chan struct{})
@@ -111,6 +119,10 @@ func testPostEvictRead(t *testing.T, local, beforeUpdate bool) {
 			nestedDone <- result
 		})
 	}}}
+	var sets atomic.Int32
+	if withPostSet {
+		callbacks.PostSet = []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) { sets.Add(1) }}
+	}
 	var mem *MemCache
 	gate := &evictReadStorage{outerStarted: make(chan struct{}), releaseOuter: make(chan struct{})}
 	release := sync.OnceFunc(func() { close(gate.releaseOuter) })
@@ -205,6 +217,9 @@ func testPostEvictRead(t *testing.T, local, beforeUpdate bool) {
 	require.NoError(t, nested.err)
 	require.NoError(t, evictErr)
 	require.NoError(t, outerErr)
+	if withPostSet {
+		require.Equal(t, int32(2), sets.Load(), "both warm and fresh values must be announced")
+	}
 	require.False(t, nested.cached, "the callback read must not insert into the cache")
 	require.Equal(t, "bc", string(nested.data))
 	require.NotNil(t, outer.Entries[0].CachedData)
