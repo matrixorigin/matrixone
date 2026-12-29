@@ -206,7 +206,7 @@ func GetTransferMap(rowCnt int) []api.TransferDestPos {
 var ErrNoMoreBlocks = moerr.NewInternalErrorNoCtx("no more blocks")
 
 // ErrMergeTargetDropped stops the entire merge, not just one object's scan.
-var ErrMergeTargetDropped = errors.New("merge target table or database dropped")
+var ErrMergeTargetDropped = moerr.NewInternalErrorNoCtx("merge target table or database dropped")
 
 // TransferTable holds the slab-based block-to-block row mapping produced by a
 // merge. The slab is indexed by blockIdx*Stride + rowIdx, with BlockActive
