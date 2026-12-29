@@ -57,6 +57,13 @@ type tableOpener struct {
 		sync.Mutex
 		slots [4096]types.TS
 	}
+
+	// A load serves all callers that wait for it, so no caller owns it. It
+	// belongs to the catalog, and ends when it is done or in StopLoading.
+	ctx     context.Context
+	stop    context.CancelCauseFunc
+	mu      sync.Mutex // orders running.Add before running.Wait
+	running sync.WaitGroup
 }
 
 func (o *tableOpener) rememberDML(table *TableEntry) {
@@ -77,9 +84,44 @@ func (o *tableOpener) recallDML(table *TableEntry) {
 	}
 }
 
-// SetTableSource is called once, before the catalog is used.
+// ErrCatalogClosed is returned for tables that are not open after StopLoading.
+var ErrCatalogClosed = moerr.NewInternalErrorNoCtx("the catalog is closed")
+
+// SetTableSource is called once, before the catalog is used. After it,
+// StopLoading must be called before the source is closed.
 func (catalog *Catalog) SetTableSource(source TableSource) {
 	catalog.opener.source = source
+	catalog.opener.ctx, catalog.opener.stop = context.WithCancelCause(context.Background())
+}
+
+// StopLoading cancels all loads of tables, waits until they returned, and lets
+// no other one start. Tables that are open can still be used.
+func (catalog *Catalog) StopLoading() {
+	opener := &catalog.opener
+	if opener.source == nil {
+		return
+	}
+	opener.mu.Lock()
+	opener.stop(ErrCatalogClosed)
+	opener.mu.Unlock()
+	opener.running.Wait()
+}
+
+// load runs f as work of the catalog.
+func (o *tableOpener) load(f func(ctx context.Context) error) error {
+	o.mu.Lock()
+	if o.ctx.Err() != nil {
+		o.mu.Unlock()
+		return context.Cause(o.ctx)
+	}
+	o.running.Add(1)
+	o.mu.Unlock()
+	defer o.running.Done()
+	err := f(o.ctx)
+	if err != nil && o.ctx.Err() != nil {
+		return context.Cause(o.ctx)
+	}
+	return err
 }
 
 // unloadedTable is the number of pins of an entry that is not in the catalog
@@ -137,6 +179,9 @@ func (e *DBEntry) PinTable(id uint64) (*TableEntry, error) {
 // load, OpenTable checks that the schema is the same in that snapshot, and
 // returns a retryable error otherwise. An empty snapshot needs no check.
 //
+// If ctx ends first, OpenTable returns its cause. A load that is running goes on
+// for the other callers.
+//
 // OpenTable can read from storage, so it must not be called in the ordered part
 // of a commit.
 func (catalog *Catalog) OpenTable(
@@ -154,21 +199,25 @@ func (catalog *Catalog) OpenTable(
 		if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) || catalog.opener.source == nil {
 			return nil, err
 		}
-		// The load serves all callers, so it does not end with the first one.
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		load := catalog.opener.loads.DoChan(strconv.FormatUint(id, 10), func() (any, error) {
 			if table, err := db.PinTable(id); err == nil {
 				table.Unpin()
 				return nil, nil
 			}
-			table, err := catalog.opener.source.LoadTable(context.WithoutCancel(ctx), db, account, name, id)
-			if err != nil {
-				return nil, err
-			}
-			// The entry is there already if a try to unload it was given up.
-			if err = db.publishLoadedTable(table); moerr.IsMoErrCode(err, moerr.OkExpectedDup) {
-				err = nil
-			}
-			return nil, err
+			return nil, catalog.opener.load(func(ctx context.Context) error {
+				table, err := catalog.opener.source.LoadTable(ctx, db, account, name, id)
+				if err != nil {
+					return err
+				}
+				// The entry is there already if a try to unload it was given up.
+				if err = db.publishLoadedTable(table); moerr.IsMoErrCode(err, moerr.OkExpectedDup) {
+					return nil
+				}
+				return err
+			})
 		})
 		select {
 		case <-ctx.Done():
