@@ -594,3 +594,79 @@ func TestUnloadTablesWhileWriting(t *testing.T) {
 	tae.Restart(ctx)
 	check()
 }
+
+// A start opens only the tables that changed after the last checkpoint.
+func TestRestartOpensTablesOfLog(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	const written, altered, dropped, idle = 0, 1, 2, 3
+	_, tables := newCleanTables(t, tae, 4)
+	_, want := describeTable(t, tables[idle])
+	maxID := tables[idle].ID
+
+	tae.BindSchema(tables[written].GetLastestSchema(false))
+	require.NoError(t, tae.DeleteAll(true))
+	txn, database := tae.GetTestDB()
+	require.NoError(t, testutil.DropRelation2(ctx, txn, database, "t2"))
+	require.NoError(t, txn.Commit(ctx))
+	tae.BindSchema(tables[altered].GetLastestSchema(false))
+	txn, rel := tae.GetRelation()
+	old := rel.Schema(false).(*catalog.Schema)
+	require.NoError(t, rel.AlterTable(ctx, api.NewUpdateCommentReq(0, 0, "changed")))
+	database, err := txn.GetDatabase(testutil.DefaultTestDB)
+	require.NoError(t, err)
+	require.NoError(t, testutil.ReplaceRelationCatalogRows(ctx, txn, database, rel, old))
+	require.NoError(t, txn.Commit(ctx))
+	schema := catalog.MockSchemaAll(3, 1)
+	schema.Name = "created"
+	tae.BindSchema(schema)
+	bat := testutils.MockSchemaBatch(schema, 25)
+	defer bat.Close()
+	tae.CreateRelAndAppend2(bat, false)
+
+	check := func(open map[int]bool) {
+		db, err := tae.Catalog.TxnGetDBEntryByName(testutil.DefaultTestDB, mustStart(t, tae))
+		require.NoError(t, err)
+		for i, table := range tables {
+			_, err := db.GetTableEntryByID(table.ID)
+			require.Equal(t, open[i], err == nil, "table %d", i)
+		}
+		require.Greater(t, tae.Catalog.NextTable(), maxID)
+
+		for name, rows := range map[string]int{"t0": 0, "t1": 25, "t3": 25, "created": 25} {
+			s := catalog.MockSchemaAll(3, 1)
+			s.Name = name
+			tae.BindSchema(s)
+			tae.CheckRowsByScan(rows, true)
+		}
+		txn, database := tae.GetTestDB()
+		_, err = database.GetRelationByName("t2")
+		require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "%v", err)
+		rel, err := database.GetRelationByName("t1")
+		require.NoError(t, err)
+		require.Equal(t, "changed", rel.Schema(false).(*catalog.Schema).Comment)
+		require.NoError(t, txn.Commit(ctx))
+		opened, err := db.GetTableEntryByID(tables[idle].ID)
+		require.NoError(t, err)
+		_, got := describeTable(t, opened)
+		require.Equal(t, want, got)
+	}
+	// The log can be replayed again.
+	for range 2 {
+		tae.Restart(ctx)
+		check(map[int]bool{written: true, altered: true, dropped: true})
+	}
+	// After a checkpoint, the log has no change of a table.
+	tae.ForceCheckpoint()
+	tae.ForceCheckpoint()
+	tae.Restart(ctx)
+	check(nil)
+}
+
+func mustStart(t *testing.T, tae *testutil.TestEngine) txnif.AsyncTxn {
+	txn, err := tae.StartTxn(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = txn.Rollback(context.Background()) })
+	return txn
+}

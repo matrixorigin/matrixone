@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
@@ -74,19 +75,9 @@ func (db *DB) UnloadTables(budget int) (size, unloaded int) {
 // changedSinceCheckpoint returns all tables with changes that are not in the
 // finished checkpoints, or nil if that is not known.
 func (db *DB) changedSinceCheckpoint() *model.Tree {
-	last := db.BGCheckpointRunner.MaxCheckpoint()
+	last := db.lastOfCompleteCheckpoints()
 	if last == nil {
 		return nil
-	}
-	// The checkpoints must have the whole history of the tables, without a gap.
-	chain := db.BGCheckpointRunner.FinishedCheckpoints()
-	if len(chain) == 0 || !bytes.Equal(chain[len(chain)-1].Location, last.GetLocation()) {
-		return nil
-	}
-	for _, checkpoint := range chain {
-		if checkpoint.Version <= logtail.CheckpointVersion12 {
-			return nil
-		}
 	}
 	// A global checkpoint does not include its end.
 	from := last.GetEnd()
@@ -94,4 +85,20 @@ func (db *DB) changedSinceCheckpoint() *model.Tree {
 		from = from.Next()
 	}
 	return db.BGCheckpointRunner.GetDirtyCollector().ChangedTables(from, db.TxnMgr.Now())
+}
+
+// lastOfCompleteCheckpoints returns the last finished checkpoint, if the finished
+// checkpoints have the whole history of all tables, without a gap, and can be
+// merged. Otherwise it returns nil, and all tables must stay open.
+func (db *DB) lastOfCompleteCheckpoints() *checkpoint.CheckpointEntry {
+	last, chain := db.BGCheckpointRunner.MaxCheckpoint(), db.BGCheckpointRunner.FinishedCheckpoints()
+	if last == nil || len(chain) == 0 || !bytes.Equal(chain[len(chain)-1].Location, last.GetLocation()) {
+		return nil
+	}
+	for _, ckp := range chain {
+		if ckp.Version <= logtail.CheckpointVersion12 {
+			return nil
+		}
+	}
+	return last
 }

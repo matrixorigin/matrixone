@@ -34,7 +34,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | in review |
 | 4.4.2 | Unload tables with a budget; the merge scheduler follows | #PR442 | in review |
 | 4.4.3 | Unload databases | | planned |
-| 4.5 | Restart without loading tables | | planned |
+| 4.5 | Restart without loading tables | #PR45 | in review |
 | 4.6 | `SnapshotMeta` and the storage usage cache keep no entry for each live table | | planned |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
@@ -272,7 +272,7 @@ Acceptance of the merge:
 - *Settings.* `mo_merge_settings` is the authority. Settings are applied when a table registers, from a map that has only tables with their own settings. A table that was paused by a user stays open, as pausing is not persistent today.
 - *Budget.* The weight of an open table includes its scheduler state. There is no second cache and no second eviction policy.
 
-A table that nobody opens is not checked for merges. That is right: its objects do not change, and it was checked before it was unloaded. Tables that are not open after a restart may have a merge pending from before it. The TN finds those with many small objects while it merges the global checkpoint, which reads all object statistics anyway, and opens them, a limited number at a time.
+A table that nobody opens is not checked for merges. That is right: its objects do not change, and it was checked before it was unloaded. A table that is not open after a restart may have a merge pending from before it. Its first use opens it on the TN, also a read, because the CN subscribes to its logtail. Then it is registered and checked. Until then, no one waits for the merge.
 
 **State of disk GC (item 4.6).** `SnapshotMeta` has a record of about 350 bytes for every table, live or dropped, and copies all of them several times in each GC run. It needs the account, the database and the creation time of a table to find the snapshots that protect its files. For a live table, all of this is in `mo_tables`; only dropped tables need a record. The cache of storage usage has one entry for every table and needs the same change. This comes after 4.4, because a table entry needs 30 times as much.
 
@@ -282,7 +282,9 @@ A table that nobody opens is not checked for merges. That is right: its objects 
 
 **6. Databases** need about 1 KB each, and 100,000 databases would need about 100 MB. A database is loaded with its first table and unloaded with its last one. It no longer lists all its tables: `DROP DATABASE` and name conflicts read `mo_tables`.
 
-**7. Restart** (4.5). Replay reads the object lists of the catalog tables, applies the log, and opens the tables that the log mentions. Tables not in the log are not read.
+**7. Restart** (4.5). The start replays the object lists of the catalog tables, and all databases. Then it applies the log. The first change of a table opens it, as of the end of the last checkpoint. Loads start as soon as a transaction is read from the log, 32 at a time, while earlier transactions are applied. Only the goroutine that applies the log adds tables to the catalog, so the order stays that of the log. A table that the log creates is looked up too: the log is applied again after each restart, and the table can be in the checkpoint.
+
+All tables are replayed as before if the checkpoints do not have the whole history (see "clean and dirty"), and on a TN in replay mode. That TN applies the log of another one for an unlimited time, while the other one deletes the checkpoint that the loads need.
 
 **Order of work.** 4.2 is useful alone and changes no ownership: checkpoints and GC stop depending on resident tables. 4.3 adds `OpenTable` and pins with every table still resident, and compares a loaded table with the resident one in tests. 4.4 starts to unload. 4.5 removes the full load at startup.
 

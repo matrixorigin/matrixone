@@ -68,6 +68,9 @@ type Catalog struct {
 	mergeNotifier atomic.Pointer[MergeNotifierOnCatalog]
 
 	opener tableOpener
+
+	// replayTables is set only while the log is replayed.
+	replayTables *replayTables
 }
 
 func MockCatalog(dataFactory DataFactory) *Catalog {

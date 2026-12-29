@@ -351,6 +351,8 @@ func (replayer *WalReplayer) runReplay(ctx context.Context, ctl *replayCtl, cmdQ
 
 	err = replayer.db.Wal.Replay(ctx, replayer.MakeReplayHandle(cmdQueue), ctl.GetMode, nil)
 	closeQueueAndWait()
+	opened := replayer.db.Catalog.StopReplayTables()
+	logutil.Info("Wal-Replay-Open-Tables", zap.Int("count", opened))
 	if err == nil {
 		err = replayer.postReplayWal()
 	}
@@ -385,6 +387,9 @@ func (replayer *WalReplayer) MakeReplayHandle(
 		}
 		txnCmd := entry.(*txnbase.TxnCmd)
 		txnCmd.Lsn = lsn
+		if txnCmd.Memo != nil && txnCmd.PrepareTS.GE(&replayer.fromTS) {
+			replayer.db.Catalog.PrefetchReplayTables(txnCmd.Memo.GetDirty())
+		}
 		sender <- txnCmd
 		return driver.RE_Nomal
 	}

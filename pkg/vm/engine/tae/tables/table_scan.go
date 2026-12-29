@@ -528,3 +528,30 @@ func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, read
 	}
 	return bat
 }
+
+// SysTableColumnMax returns the maximum of an unsigned column in the objects of a
+// system table, also of deleted rows. It reads no rows, so all of them must be in
+// persisted objects.
+func SysTableColumnMax(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, column string) (value uint64, err error) {
+	schema := entry.GetLastestSchema(false)
+	idx := schema.GetColIdx(column)
+	if idx < 0 {
+		return 0, moerr.NewInternalErrorf(ctx, "system table %d has no column %s", entry.ID, column)
+	}
+	it := entry.MakeDataVisibleObjectIt(readTxn)
+	defer it.Release()
+	for it.Next() {
+		obj := it.Item()
+		location := obj.ObjectLocation()
+		meta, err := objectio.FastLoadObjectMeta(ctx, &location, false, obj.GetObjectData().GetFs())
+		if err != nil {
+			return 0, err
+		}
+		zm := meta.MustDataMeta().MustGetColumn(schema.ColDefs[idx].SeqNum).ZoneMap()
+		if !zm.IsInited() || zm.GetType() != types.T_uint64 {
+			return 0, moerr.NewInternalErrorf(ctx, "object %s has no range of column %s", obj.ID().String(), column)
+		}
+		value = max(value, types.DecodeUint64(zm.GetMaxBuf()))
+	}
+	return value, nil
+}
