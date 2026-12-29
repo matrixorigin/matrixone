@@ -1069,6 +1069,38 @@ func TestCDCRestartFactoryFailureDoesNotReleaseUnattachedClaim(t *testing.T) {
 	require.Equal(t, r.runnerID, rows[0].TaskRunner)
 }
 
+func TestRunnerStopUnblocksFullCompletionQueue(t *testing.T) {
+	r, _ := newDaemonHandleTestRunner(t)
+	r.started.Store(true)
+	r.doneC = make(chan runningTask, 1)
+	consumerStopped := make(chan struct{})
+	require.NoError(t, r.stopper.RunTask(func(ctx context.Context) {
+		defer close(consumerStopped)
+		r.done(ctx)
+	}))
+	r.RegisterExecutor(task.TaskCode_TestOnly, func(context.Context, task.Task) error {
+		<-consumerStopped
+		r.doneC <- runningTask{}
+		return nil
+	})
+	r.runTask(t.Context(), runningTask{
+		ctx: t.Context(), task: task.AsyncTask{Metadata: task.TaskMetadata{Executor: task.TaskCode_TestOnly}},
+	})
+	stopped := make(chan error, 1)
+	go func() { stopped <- r.Stop() }()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		// Release the producer if it regressed to an unconditional send.
+		select {
+		case <-r.doneC:
+		default:
+		}
+		t.Fatal("runner stop blocked on full completion queue")
+	}
+}
+
 func TestRunnerStopUnblocksFullDaemonQueue(t *testing.T) {
 	r, _ := newDaemonHandleTestRunner(t)
 	r.started.Store(true)

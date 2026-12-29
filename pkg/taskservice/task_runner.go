@@ -530,11 +530,11 @@ func (r *taskRunner) run(rt runningTask) {
 		}()
 
 		if executor, err := r.getExecutor(rt.task.Metadata.Executor); err != nil {
-			r.taskExecResult(rt, err, false)
+			r.taskExecResult(ctx, rt, err, false)
 		} else if err := executor(rt.ctx, &rt.task); err != nil {
-			r.taskExecResult(rt, err, true)
+			r.taskExecResult(ctx, rt, err, true)
 		} else {
-			r.taskExecResult(rt, nil, false)
+			r.taskExecResult(ctx, rt, nil, false)
 		}
 	})
 	if err != nil {
@@ -542,7 +542,7 @@ func (r *taskRunner) run(rt runningTask) {
 	}
 }
 
-func (r *taskRunner) taskExecResult(rt runningTask, err error, mayRetry bool) {
+func (r *taskRunner) taskExecResult(ctx context.Context, rt runningTask, err error, mayRetry bool) {
 	if err == nil {
 		rt.task.ExecuteResult = &task.ExecuteResult{
 			Code: task.ResultCode_Success,
@@ -567,12 +567,12 @@ func (r *taskRunner) taskExecResult(rt runningTask, err error, mayRetry bool) {
 		}
 		return
 	}
-	r.addDoneTask(rt)
-}
-
-func (r *taskRunner) addDoneTask(rt runningTask) {
 	r.releaseParallel()
-	r.doneC <- rt
+	// The completion worker can exit before an executor returns during Stop.
+	select {
+	case r.doneC <- rt:
+	case <-ctx.Done():
+	}
 }
 
 func (r *taskRunner) addRetryTask(task runningTask) bool {
