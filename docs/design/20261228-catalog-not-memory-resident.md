@@ -29,7 +29,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.3 | Load a table when it is opened | | |
 | 4.3.1 | Load one table from the system tables and the checkpoints; compare with the resident one in tests | #36640 | in review |
 | 4.3.2 | `OpenTable` and pins: requests and logtail subscriptions open their tables, transactions pin them | #PR432 | in review |
-| 4.3.3 | Find a table of `mo_catalog` by ID alone through the logical ID index. Until then this reads all of `mo_tables` | | planned |
+| 4.3.3 | Find a table by ID alone through the logical ID index, also in `mo_catalog` | #PR433 | in review |
 | 4.4 | Unload by cache replacement, with pins and a budget | | planned |
 | 4.5 | Restart without loading tables | | planned |
 | 4.6 | `SnapshotMeta` and the storage usage cache keep no entry for each live table | | planned |
@@ -168,7 +168,7 @@ The TN catalog holds, for every table, its entry, schemas, object lists, table d
 **1. Opening a table.** `Catalog.OpenTable(ctx, db, account, name, id, snapshot)` returns the entry with a pin. If the table is not open, it loads it:
 
 1. Take a *checkpoint view*: the latest global checkpoint and all incremental ones after it. If checkpoint GC deletes one of their files during the load, the load starts again with a new view.
-2. Read the schema. If the name is known, this is a primary-key read of `mo_tables` and a range read of `mo_columns`. If only the ID is known, or the table was renamed, the load reads the rows of the database in `mo_tables`. The database is always known, and these rows are next to each other. Only `mo_catalog` has tables of all accounts. There, `mo_tables_logical_id_index` gives the key (4.3.3). A cluster that was upgraded may have tables without a row in that index. For them the load reads the ID column of `mo_tables`.
+2. Read the schema. If the name is known, this is a primary-key read of `mo_tables` and a range read of `mo_columns`. If only the ID is known, or the table was renamed, `mo_tables_logical_id_index` gives the primary key. The index does not have a table whose ID was changed by an `ALTER TABLE` that copies it, or that is older than the index. For such a table the load reads the rows of the database in `mo_tables`, which are next to each other. `mo_catalog` has tables of all accounts, so there the load reads the ID column of `mo_tables`.
 3. Read the object lists. Rows in a checkpoint are sorted by (table ID, type, object ID), and its metadata has the range of each table, so this reads a few blocks per checkpoint.
 4. Build the entry, and publish it if no other load did so first.
 

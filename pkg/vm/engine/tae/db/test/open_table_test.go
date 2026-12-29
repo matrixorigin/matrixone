@@ -24,10 +24,15 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 )
@@ -183,4 +188,100 @@ func TestOpenTableWithOldSnapshot(t *testing.T) {
 	// The table did not exist.
 	_, err = tae.Catalog.OpenTable(ctx, db, db.GetTenantID(), "t0", tables[0].ID, types.BuildTS(1, 0))
 	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "%v", err)
+}
+
+// A table is found by its ID alone, and the load reads all of mo_tables only if
+// nothing else finds it.
+func TestLoadTableByID(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, tableEntries := newCleanTables(t, tae, 3)
+
+	// Tables of the system database, which has tables of all accounts.
+	txn, err := tae.StartTxn(nil)
+	require.NoError(t, err)
+	system, err := txn.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	require.NoError(t, err)
+	for i := range 2 {
+		schema := catalog.MockSchemaAll(3, 1)
+		schema.Name = fmt.Sprintf("s%d", i)
+		rel, err := testutil.CreateRelation2(ctx, txn, system, schema)
+		require.NoError(t, err)
+		tableEntries = append(tableEntries, rel.GetMeta().(*catalog.TableEntry))
+	}
+	// The index has some of the tables, and one row is out of date.
+	index, err := system.GetRelationByID(pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID)
+	require.NoError(t, err)
+	addToIndex := func(table *catalog.TableEntry, database, name string) {
+		packer := types.NewPacker()
+		defer packer.Close()
+		packer.EncodeUint32(0)
+		packer.EncodeStringType([]byte(database))
+		packer.EncodeStringType([]byte(name))
+		mp := engine.DebugAllocator
+		bat := batch.NewBatchWithDeletes(0)
+		defer bat.Close()
+		for _, typ := range []types.T{types.T_uint64, types.T_varchar} {
+			bat.AddVector(vector.NewVec(typ.ToType(), mp))
+		}
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], table.ID, false, mp))
+		require.NoError(t, vector.AppendBytes(bat.Vecs[1], packer.Bytes(), false, mp))
+		require.NoError(t, index.Append(ctx, bat))
+	}
+	addToIndex(tableEntries[0], testutil.DefaultTestDB, "t0")
+	addToIndex(tableEntries[1], testutil.DefaultTestDB, "t2")
+	addToIndex(tableEntries[3], pkgcatalog.MO_CATALOG, "s0")
+	require.NoError(t, txn.Commit(ctx))
+	sysDB, err := tae.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	require.NoError(t, err)
+
+	const (
+		byName   = "2 " + pkgcatalog.SystemRelAttr_CPKey
+		byIndex  = "4 " + pkgcatalog.IndexTableIndexColName
+		byColumn = "2 " + pkgcatalog.SystemRelAttr_ID
+	)
+	check := func() {
+		for _, c := range []struct {
+			db    *catalog.DBEntry
+			table int
+			name  string
+			scans []string
+		}{
+			{db, 0, "t0", []string{byName}},
+			{db, 0, "", []string{byIndex, byName}},
+			{db, 0, "old", []string{byName, byIndex, byName}},
+			{db, 1, "", []string{byIndex, byName, byName}},
+			{db, 2, "", []string{byIndex, byName}},
+			{sysDB, 3, "", []string{byIndex, byName}},
+			{sysDB, 4, "", []string{byIndex, byColumn}},
+			{sysDB, 4, "s1", []string{byName}},
+		} {
+			txn, err := tae.StartTxn(nil)
+			require.NoError(t, err)
+			var scans []string
+			loader := catalog.TableLoader{Scan: func(ctx context.Context, table *catalog.TableEntry, txn txnif.AsyncTxn,
+				column string, key []byte, visit func(*batch.BatchWithDeletes, int) error) error {
+				scans = append(scans, fmt.Sprint(table.ID, " ", column))
+				return tables.ScanSysTableByKey(ctx, table, txn, column, key, visit)
+			}}
+			_, err = loader.Version(ctx, txn, c.db, 0, c.name, tableEntries[c.table].ID)
+			require.NoError(t, err)
+			require.Equal(t, c.scans, scans, "table %d, name %q", c.table, c.name)
+			_, err = loader.Version(ctx, txn, c.db, 0, c.name, 1<<40)
+			require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "%v", err)
+			require.NoError(t, txn.Rollback(ctx))
+		}
+	}
+	check() // from memory
+	tae.ForceCheckpoint()
+	tae.ForceCheckpoint()
+	check() // from objects
+
+	txn, err = tae.StartTxn(nil)
+	require.NoError(t, err)
+	defer txn.Rollback(ctx)
+	moTables, err := sysDB.GetTableEntryByID(pkgcatalog.MO_TABLES_ID)
+	require.NoError(t, err)
+	require.ErrorContains(t, tables.ScanSysTableByKey(ctx, moTables, txn, "missing", []byte("key"), nil), "no column missing")
 }
