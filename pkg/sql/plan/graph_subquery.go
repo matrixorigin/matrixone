@@ -219,7 +219,7 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 
 // A statement can have an ORDER BY outside its parentheses, or a WITH
 // visited before its FROM. Keep declared qualifiers for the SQL binder even
-// there. Only shadowed, the narrower clause scope, influences the first plan.
+// there. Only shadowed, the narrower clause scope, guides initial placement.
 func (r *graphExprRewriter) widen(s tree.SelectStatement) map[string]bool {
 	var names map[string]bool
 	add := func(name string) {

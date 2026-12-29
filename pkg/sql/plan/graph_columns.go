@@ -60,9 +60,11 @@ type graphExprPlan struct {
 type graphSlotKind int
 
 const (
-	graphSlotValue  graphSlotKind = iota // the property value
-	graphSlotExists                      // PROPERTY_EXISTS
-	graphSlotLength                      // PATH_LENGTH; the variable is a path
+	graphSlotValue   graphSlotKind = iota // the property value
+	graphSlotExists                       // PROPERTY_EXISTS
+	graphSlotLength                       // PATH_LENGTH; the variable is a path
+	graphStartColumn                      // physical input of a bound start condition
+	graphRawProperty                      // property before its conversion for display
 )
 
 type graphSlotKey struct {

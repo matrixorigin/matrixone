@@ -30,8 +30,8 @@ import (
 // into relational expressions of one consumer: a branch, or the query over the
 // union of branches.
 type graphValues interface {
-	// scoped leaves a declared qualifier to SQL. local is a hint for slot
-	// allocation and start placement in the first plan only.
+	// scoped leaves a declared qualifier to SQL. local is a hint for
+	// initial slot allocation and start placement.
 	scoped(name *tree.UnresolvedName, local bool)
 	// property reads the property reference "variable.property".
 	property(name *tree.UnresolvedName) (tree.Expr, error)

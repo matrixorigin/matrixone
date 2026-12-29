@@ -110,7 +110,7 @@ func (bc *BindContext) graphVariable(table string) *graphScopeEntry {
 }
 
 // A table with no such property allows the normal outward SQL lookup.
-// A known property without a column means the first plan's hint was wrong.
+// A known property without a column means the initial slot list omitted it.
 // Never let that miss reach an enclosing table of the same name.
 func (bc *BindContext) bindGraphVariable(binding *Binding, name *tree.UnresolvedName) (bool, error) {
 	e := bc.graphVariable(name.TblName())

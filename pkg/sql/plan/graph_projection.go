@@ -83,9 +83,20 @@ func (p *graphPatternPlanner) projectProperty(id int32, key graphSlotKey) (int32
 	switch branch, leaf := p.inputs[c]; {
 	case n.NodeType == plan.Node_PROJECT && leaf:
 		var ast tree.Expr
-		ast, err = branch.property(b.GetContext(), graphColumn(key.variable, key.property))
+		if key.kind == graphStartColumn {
+			// The anchor has already expanded virtual properties into
+			// their inputs. The start is the very same table in every
+			// branch, including inputs not exposed as graph properties.
+			ast = graphColumn(branch.vars[key.variable].alias, key.property)
+		} else {
+			ast, err = branch.property(b.GetContext(), graphColumn(key.variable, key.property))
+		}
 		if err == nil {
-			col, err = NewProjectionBinder(b, c, nil).BindExpr(ast, 0, true)
+			// Private slots feed the ordinary column binder or an already
+			// bound predicate. Both own ENUM/SET display conversion.
+			binder := NewProjectionBinder(b, c, nil)
+			binder.bindRawMySQLSpecialType = true
+			col, err = binder.BindExpr(ast, 0, true)
 		}
 	case n.NodeType == plan.Node_PROJECT || n.NodeType == plan.Node_UNION_ALL:
 		left := n.Children[0]
@@ -223,11 +234,23 @@ func (c graphBoundCondition) place(p *graphPatternPlanner, input *Binding) error
 		}
 		var key graphSlotKey
 		if *tag == a.source.tag {
-			key = graphSlotKey{kind: graphSlotValue, variable: a.start, property: a.source.cols[*pos]}
+			key = graphSlotKey{kind: graphStartColumn, variable: a.start, property: a.source.cols[*pos]}
 		} else if v := a.captures[*tag]; v != nil {
 			key = graphSlotKey{kind: graphSlotValue, variable: v.variable.name, property: v.binding.cols[*pos]}
 		} else {
 			return nil
+		}
+		// Reuse a preplanned slot only if its representation agrees
+		// with that of the bound operand.
+		logical := graphSlotKey{kind: graphSlotValue, variable: key.variable, property: key.property}
+		if i, ok := p.exprs.slotIndex[logical]; ok {
+			if input.types[i].Id == e.Typ.Id {
+				*tag, *pos = input.tag, int32(i)
+				return nil
+			}
+			if key.kind == graphSlotValue {
+				key.kind = graphRawProperty
+			}
 		}
 		i, err := p.projectProperty(input.nodeId, key)
 		if err != nil {
