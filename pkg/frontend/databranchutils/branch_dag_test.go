@@ -357,6 +357,21 @@ func TestComponentHasAlterLineageKeepsUnrelatedComponentsIndependent(t *testing.
 	require.ElementsMatch(t, []uint64{1, 2, 3, 10, 11}, dag.ComponentsIDs([]uint64{2, 3, 11}))
 }
 
+func TestDropDefersOnlyPhysicalAlterHistory(t *testing.T) {
+	dag := NewBranchReclaimDag([]DataBranchMetadata{
+		{TableID: 11, PTableID: 10, Level: "table"},
+		{TableID: 21, PTableID: 20, Level: AlterLineageLevel},
+		{TableID: 22, PTableID: 21, Level: AlterLineageLevel},
+		{TableID: 31, PTableID: 30, Level: "alter:table", TableDeleted: true},
+		{TableID: 32, PTableID: 31, Level: AlterLineageLevel},
+		{TableID: 41, PTableID: 40, Level: TruncateLineageLevel},
+	})
+	require.True(t, dag.ComponentHasAlterLineage(22))
+	require.False(t, dag.NeedsSynchronousRebuildReclaim([]uint64{11, 21, 22}))
+	require.True(t, dag.NeedsSynchronousRebuildReclaim([]uint64{22, 32}))
+	require.True(t, dag.NeedsSynchronousRebuildReclaim([]uint64{41}))
+}
+
 func TestComputeAlterLineageCompactionPlanReclaimsDeletedRebuildGenerations(t *testing.T) {
 	rows := []DataBranchMetadata{
 		{TableID: 2, PTableID: 1, CloneTS: 100, Level: "alter", TableDeleted: true},

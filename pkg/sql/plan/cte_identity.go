@@ -261,10 +261,10 @@ func (cte *CTERef) declaredIn(owner *BindContext) bool {
 // publication; invocation-local or captured sources are not eligible.
 func (builder *QueryBuilder) admitStatementSharedCTE(root int32, statementOwner *BindContext) bool {
 	pending := make(map[int32]bool)
-	// The outermost publication must be declared by the MERGE statement.
+	// The outermost publication must be declared by the DML statement.
 	// A nested producer may be declared inside the body of a publication
 	// already reached by this closure: that body runs once in region zero.
-	// Do not generalize this to an arbitrary descendant of the MERGE block,
+	// Do not generalize this to an arbitrary descendant of the DML block,
 	// or to a declaration inside a private recursive member.
 	bodyOwners := make(map[*BindContext]bool)
 	owned := func(declaration *BindContext) bool {
@@ -362,7 +362,7 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32, statementOwner *B
 		if bound := builder.semanticCTESinks[id]; bound != nil && bound.evaluation.valueUnstable {
 			ref := bound.ref
 			if !ref.declaredIn(owner) {
-				// A guarded MERGE clause may read a nonrecursive CTE owned
+				// A guarded DML expression may read a nonrecursive CTE owned
 				// by the statement itself. Keep its once-run producer in
 				// region zero; dependent calls read independent cursors on
 				// that producer instead of rebinding or re-evaluating it.
@@ -385,7 +385,8 @@ func (builder *QueryBuilder) validateCTEInvocation(root int32, statementOwner *B
 					}
 				}
 				if declaredRound != round {
-					if statementOwner != nil && declaredRound == nil && builder.admitInvocationSharedCTE(id, owner) {
+					if statementOwner != nil && declaredRound == nil && builder.qry.StmtType == planpb.Query_MERGE &&
+						builder.admitInvocationSharedCTE(id, owner) {
 						return nil
 					}
 					return moerr.NewNYI(builder.GetContext(), "shared CTE capture across recursive rounds")
