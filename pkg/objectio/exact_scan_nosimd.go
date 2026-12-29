@@ -23,8 +23,7 @@ func exactRange32[T exactOrdered](rows *[64]T, lo, span uint32) uint64 {
 	panic("exact scan SIMD disabled")
 }
 
-const exactSIMDDict = false
-
-func andExactDict16(words []uint64, codes []uint8, pass *[256]uint8) {
-	panic("exact scan SIMD disabled")
+// Leave all words for the scalar loop.
+func andExactDictPrefix(words []uint64, codes []uint8, _ *[256]uint8, _ int) ([]uint64, []uint8) {
+	return words, codes
 }

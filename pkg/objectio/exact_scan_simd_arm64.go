@@ -89,7 +89,15 @@ func exactRange32[T exactOrdered](rows *[64]T, lo, span uint32) uint64 {
 	return word
 }
 
-const exactSIMDDict = true
+// Process complete small-dictionary words and return the aligned suffix.
+func andExactDictPrefix(words []uint64, codes []uint8, pass *[256]uint8, entries int) ([]uint64, []uint8) {
+	if entries > 16 || len(codes) < 64 {
+		return words, codes
+	}
+	full := len(codes) / 64
+	andExactDict16(words[:full], codes[:full*64], pass)
+	return words[full:], codes[full*64:]
+}
 
 // andExactDict16 filters full words of a small dictionary. Out-of-range
 // codes (including NULL) select zero. Shift each 0/1 answer into its bit
