@@ -1900,6 +1900,14 @@ func (it *tombstoneBlockIterator) loadNextBlock(ctx context.Context) bool {
 	blk := it.blocks[it.blockIdx]
 	it.blockIdx++
 
+	// The merge consumes the data immediately after the metadata. For small
+	// objects let a cold metadata GET fill the same disk cache that ReadDeletes
+	// would otherwise populate with a second GET. Do not preload large objects
+	// just to obtain a head, or change the policy of subsequent blocks.
+	if size := it.obj.Size(); it.blockIdx == 1 && size > 0 && size <= 4<<20 {
+		ctx = objectio.WithFullObjectRead(ctx, *it.obj.ObjectShortName())
+	}
+
 	cnCreated := it.obj.GetCNCreated()
 	if _, it.release, it.err = ioutil.ReadDeletes(
 		ctx, blk.MetaLoc[:], it.fs, cnCreated, it.persistedDel, nil,
@@ -1923,6 +1931,10 @@ func (it *tombstoneBlockIterator) loadNextBlock(ctx context.Context) bool {
 }
 
 func (it *tombstoneBlockIterator) next() bool {
+	return it.nextWithContext(it.ctx)
+}
+
+func (it *tombstoneBlockIterator) nextWithContext(ctx context.Context) bool {
 	if it.inMemRows != nil {
 		for it.rowIdx < len(it.inMemRows) {
 			if it.objectVisible(it.inMemRows[it.rowIdx].BorrowObjectID()) {
@@ -1955,7 +1967,7 @@ func (it *tombstoneBlockIterator) next() bool {
 			return true
 		}
 
-		if !it.loadNextBlock(it.ctx) {
+		if !it.loadNextBlock(ctx) {
 			return false
 		}
 	}
@@ -1996,34 +2008,72 @@ func (h *minHeap) Pop() interface{} {
 	return x
 }
 
-// The merge needs the head of every stream. Overlap independent first-block
-// reads, not visibility lookups or heap updates. Each worker owns distinct
-// vectors. Wait for all workers before the caller releases any loaded blocks.
-func loadTombstoneHeads(ctx context.Context, streams []*tombstoneBlockIterator) error {
-	const maxReaders = 8
-	if len(streams) < 4 {
-		return ctx.Err() // small merges load lazily in next
+// Keep the ordinary eight readers per large merge. Share the extra I/O
+// parallelism across all high fan-out counts on this CN, without queueing
+// callers for permits or multiplying the extra load by concurrent queries.
+var extraTombstoneReaders = make(chan struct{}, 24)
+
+// Find the first visible row in each stream. Each worker owns one iterator at
+// a time and writes only its own slot. Exhausted streams release their blocks
+// immediately, so a slow read need not hold up the next batch of objects.
+func loadTombstoneHeads(ctx context.Context, streams []*tombstoneBlockIterator) (minHeap, error) {
+	heads := make(minHeap, len(streams), len(streams)+1)
+	load := func(ctx context.Context, i int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		it := streams[i]
+		if it.nextWithContext(ctx) {
+			heads[i] = heapItem{rowId: it.current(), iter: it}
+		}
+		return it.err
 	}
+	compact := func() minHeap {
+		return slices.DeleteFunc(heads, func(item heapItem) bool { return item.iter == nil })
+	}
+	if len(streams) < 4 {
+		// Keep tiny merges on the caller, without spawning I/O workers.
+		for i := range streams {
+			if err := load(ctx, i); err != nil {
+				return nil, err
+			}
+		}
+		return compact(), nil
+	}
+	readers := min(8, len(streams))
 	group, readCtx := errgroup.WithContext(ctx)
 	var next atomic.Int64
-	for range min(maxReaders, len(streams)) {
-		group.Go(func() error {
-			for {
-				if err := readCtx.Err(); err != nil {
-					return err
-				}
-				i := int(next.Add(1)) - 1
-				if i >= len(streams) {
-					return nil
-				}
-				it := streams[i]
-				if !it.loadNextBlock(readCtx) {
-					return it.err
-				}
+	read := func() error {
+		for {
+			i := int(next.Add(1)) - 1
+			if i >= len(streams) {
+				return readCtx.Err()
 			}
-		})
+			if err := load(readCtx, i); err != nil {
+				return err
+			}
+		}
 	}
-	return group.Wait()
+	for range readers {
+		group.Go(read)
+	}
+	// Reserve at least four streams per reader before expanding the pool.
+extra:
+	for i := readers; i < min(len(streams)/4, readers+cap(extraTombstoneReaders)); i++ {
+		select {
+		case extraTombstoneReaders <- struct{}{}:
+			group.Go(func() error {
+				defer func() { <-extraTombstoneReaders }()
+				return read()
+			})
+		default:
+			break extra
+		}
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	return compact(), nil
 }
 
 // A visible tombstone object can outlive all the data objects it targets
@@ -2151,20 +2201,9 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 
 		iterators = append(iterators, it)
 	}
-	// Limit prefetched heads that may turn out to be entirely invisible.
-	// next releases exhausted streams before we start another batch.
-	h := make(minHeap, 0, len(iterators))
-	for batch := range slices.Chunk(iterators, 32) {
-		if err := loadTombstoneHeads(ctx, batch); err != nil {
-			return stats, err
-		}
-		for _, it := range batch {
-			if it.next() {
-				h = append(h, heapItem{rowId: it.current(), iter: it})
-			} else if it.err != nil {
-				return stats, it.err
-			}
-		}
+	h, err := loadTombstoneHeads(ctx, iterators)
+	if err != nil {
+		return stats, err
 	}
 
 	// The heap merges sorted RowID streams. HandleRowsDelete indexes by
