@@ -406,7 +406,7 @@ func (ctr *container) probe(
 	var marks []markProbeSlot
 	var ordered rangeProbe
 	if ap.JoinType == plan.Node_MARK && !ctr.probeScanValid {
-		ordered, err = newRangeProbe(proc, ap.NonEqCond, inbat, mpbat)
+		ordered, err = ctr.newRangeProbe(proc, ap.NonEqCond, inbat)
 		if err != nil {
 			return err
 		}
