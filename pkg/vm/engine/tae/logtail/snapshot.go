@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -194,13 +195,21 @@ type tableInfo struct {
 }
 
 var (
+	accountCatalogKey    = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, "mo_account"}.ErrString(nil)
+	sysUniqueIndexPrefix = strings.TrimSuffix(types.Tuple{
+		uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.UniqueIndexTableNamePrefix,
+	}.ErrString(nil), ")")
 	pitrCatalogKey           = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_PITR}.ErrString(nil)
 	branchOriginCatalogKey   = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_ORIGIN}.ErrString(nil)
 	branchMetadataCatalogKey = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_METADATA}.ErrString(nil)
 )
 
 func (table *tableInfo) needsAllTenantSnapshots() bool {
-	return table.pk == pitrCatalogKey || table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey
+	// Restoring a tenant resolves its historical identity in sys.mo_account.
+	// Its account_name index has a generated name and GC has no owner mapping.
+	// Conservatively retain sys.mo_catalog unique indexes at the same timestamps.
+	return table.pk == pitrCatalogKey || table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey ||
+		table.pk == accountCatalogKey || strings.HasPrefix(table.pk, sysUniqueIndexPrefix)
 }
 
 func (table *tableInfo) isDatabaseRestoreCatalog() bool {
