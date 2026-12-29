@@ -33,6 +33,12 @@ auxiliary blocks record that replay drained both indexes. An incomplete
 pair fails recovery. A released snapshot without catalog evidence requires
 reconstruction before GC can rely on it.
 
+GC reads the catalog columns and MVCC timestamps from each sealed
+appendable file. It keeps the file reference while any committed row is
+newer than the scan. Up to 8 MiB of projected column payload per catalog
+can be reused across scan windows. Restart and eviction reload the same
+files. Each window checks row visibility and transferred deletes again.
+
 The GC window commits the catalog start alongside the scan range. Readers
 of the original GCS1 proof still see the same range in column zero. The
 additional start column identifies the matching snapshot and account files.

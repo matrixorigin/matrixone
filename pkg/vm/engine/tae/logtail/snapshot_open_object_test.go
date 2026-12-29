@@ -115,9 +115,14 @@ func (m *moTablesTest) object(kind int8, create, drop int64, rows ...moTablesRow
 	return moTablesObject{kind: kind, stats: stats, create: create, drop: drop}
 }
 
-// scan consumes a checkpoint. Like a real one, it has an object only if it was
-// created or dropped in the interval.
 func (m *moTablesTest) scan(start, end int64, objects ...moTablesObject) {
+	m.t.Helper()
+	require.NoError(m.t, m.tryScan(start, end, objects...))
+}
+
+// A checkpoint lists objects only on creation or retirement.
+func (m *moTablesTest) tryScan(start, end int64, objects ...moTablesObject) error {
+	m.t.Helper()
 	ctx := m.t.Context()
 	bat := ckputil.NewObjectListBatch()
 	defer bat.Clean(m.mp)
@@ -147,7 +152,9 @@ func (m *moTablesTest) scan(start, end int64, objects ...moTablesObject) {
 	require.NoError(m.t, err)
 	reader := NewCKPReader(CheckpointCurrentVersion, location, m.mp, m.fs)
 	require.NoError(m.t, reader.ReadMeta(ctx))
-	require.NoError(m.t, m.sm.updateTableInfo(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0), false))
+	return m.sm.ApplyScan(false, func(next *SnapshotMeta) error {
+		return next.Update(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0), "open-object")
+	})
 }
 
 // protected tells if GC keeps the files of the table for a snapshot of its account.
@@ -166,6 +173,33 @@ func newMoTablesTest(t *testing.T) *moTablesTest {
 	return &moTablesTest{t: t, fs: fs, mp: common.DebugAllocator, sm: NewSnapshotMeta(), rows: make(map[uint64]types.Rowid)}
 }
 
+type objectReadCounter struct {
+	fileservice.FileService
+	name  string
+	reads int
+}
+
+func (fs *objectReadCounter) Read(ctx context.Context, v *fileservice.IOVector) error {
+	if v.FilePath == fs.name {
+		fs.reads++
+	}
+	return fs.FileService.Read(ctx, v)
+}
+
+func TestCatalogRejectsInvalidBlockCount(t *testing.T) {
+	m := newMoTablesTest(t)
+	data := m.object(ckputil.ObjectType_Data, 5, 25, moTablesRow{1001, 5, "t"})
+	tomb := m.object(ckputil.ObjectType_Tombstone, 7, 25, moTablesRow{1001, 7, "t"})
+	for i := range 2 {
+		objects := []moTablesObject{data, tomb}
+		require.NoError(t, objectio.SetObjectStatsBlkCnt(&objects[i].stats, 2))
+		require.ErrorContains(t, m.tryScan(1, 10, objects...), "expected one appendable mo_tables block")
+		require.Empty(t, m.sm.tableIDIndex)
+	}
+	m.scan(1, 10, data, tomb)
+	require.Equal(t, types.BuildTS(7, 0), m.sm.tableIDIndex[1001].deleteAt)
+}
+
 // The objects of mo_tables are flushed late: they are open for the whole second
 // checkpoint, so only the first and the third have them. GC must know in time which
 // tables were created and dropped. Otherwise it deletes files of a table that a
@@ -176,18 +210,26 @@ func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
 		m.object(ckputil.ObjectType_Data, 5, 25,
 			moTablesRow{1001, 5, "t1001"}, moTablesRow{1002, 13, "t1002"}, moTablesRow{1003, 14, "t1003"}, moTablesRow{1004, 24, "t1004"}),
 		m.object(ckputil.ObjectType_Tombstone, 8, 25,
-			moTablesRow{1009, 8, "t1009"}, moTablesRow{1002, 17, "t1002"}, moTablesRow{1001, 18, "t1001"}, moTablesRow{1004, 25, "t1004"}),
+			moTablesRow{1009, 8, "t1009"}, moTablesRow{1004, 25, "t1004"}, moTablesRow{1001, 18, "t1001"}, moTablesRow{1002, 17, "t1002"}),
 	}
 	dropAt := func(tid uint64) types.TS {
 		require.Contains(t, m.sm.tableIDIndex, tid)
 		return m.sm.tableIDIndex[tid].deleteAt
 	}
+	data := &objectReadCounter{FileService: m.fs, name: objects[0].stats.ObjectName().String()}
+	tomb := &objectReadCounter{FileService: data, name: objects[1].stats.ObjectName().String()}
+	m.fs = tomb
 	m.scan(1, 10, objects...)
+	require.Positive(t, data.reads)
+	require.Positive(t, tomb.reads)
+	data.reads, tomb.reads = 0, 0
 	// The later drops do not count yet: a snapshot of that time is not known.
 	require.Equal(t, types.TS{}, dropAt(1001))
 	require.True(t, m.protected(1001, 9))
 
 	m.scan(11, 20, objects...)
+	require.Zero(t, data.reads)
+	require.Zero(t, tomb.reads)
 	require.Equal(t, types.BuildTS(18, 0), dropAt(1001))
 	require.Equal(t, types.BuildTS(17, 0), dropAt(1002))
 	require.Equal(t, types.TS{}, dropAt(1003))
@@ -201,6 +243,8 @@ func TestTablesOfObjectOpenForWholeCheckpoint(t *testing.T) {
 
 	// The objects are in the third checkpoint, but no row counts twice.
 	m.scan(21, 30, objects...)
+	require.Zero(t, data.reads)
+	require.Zero(t, tomb.reads)
 	require.NotContains(t, m.sm.tableIDIndex, uint64(1001))
 	require.NotContains(t, m.sm.tableIDIndex, uint64(1002))
 	require.Equal(t, types.TS{}, dropAt(1003))

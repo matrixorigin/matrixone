@@ -30,7 +30,8 @@ import (
 
 // Only live blocks need delete masks. A group owns at most 8 MiB of
 // bitmap payload, even if a single object spans more than one group.
-const catalogMaskBlocks = (8 << 20) * 8 / objectio.BlockMaxRows
+const catalogReadBudget = 8 << 20
+const catalogMaskBlocks = catalogReadBudget * 8 / objectio.BlockMaxRows
 
 type catalogBlock struct {
 	obj  *objectInfo
@@ -40,18 +41,18 @@ type catalogBlock struct {
 
 // A short checkpoint count would omit rows. A long one would index
 // past the object's block metadata.
-func checkCatalogBlocks(ctx context.Context, fs fileservice.FileService, stats *objectio.ObjectStats) error {
+func loadCatalogDataMeta(ctx context.Context, fs fileservice.FileService, stats *objectio.ObjectStats) (objectio.ObjectDataMeta, error) {
 	loc := stats.ObjectLocation()
 	meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	data, ok := meta.DataMeta()
 	count := stats.BlkCnt()
 	if !ok || count == 0 || data.BlockCount() != count || data.BlockIndex().BlockCount() != count {
-		return moerr.NewInternalErrorf(ctx, "invalid mo_tables block index for %s (expected %d blocks)", loc.Name().String(), count)
+		return nil, moerr.NewInternalErrorf(ctx, "invalid mo_tables block index for %s (expected %d blocks)", loc.Name().String(), count)
 	}
-	return nil
+	return data, nil
 }
 
 func (st *specialTableInfo) visitCatalogBlocks(
@@ -82,7 +83,7 @@ func (st *specialTableInfo) visitCatalogBlocks(
 		return nil
 	}
 	for _, obj := range st.objects {
-		if err := checkCatalogBlocks(ctx, fs, &obj.stats); err != nil {
+		if _, err := loadCatalogDataMeta(ctx, fs, &obj.stats); err != nil {
 			return err
 		}
 		for i := range obj.stats.BlkCnt() {
@@ -122,7 +123,7 @@ func (st *specialTableInfo) loadCatalogMasks(
 		if !stats.ZMIsEmpty() && !st.catalogMaskOverlaps(group, stats.SortKeyZoneMap()) {
 			continue
 		}
-		if err := checkCatalogBlocks(ctx, fs, &stats); err != nil {
+		if _, err := loadCatalogDataMeta(ctx, fs, &stats); err != nil {
 			return err
 		}
 		for i := range stats.BlkCnt() {

@@ -497,10 +497,11 @@ type SnapshotMeta struct {
 
 	aobjDelTsMap map[types.TS]struct{} // used for filering out transferred tombstones
 
-	// Appendable mo_tables objects whose retirement has not passed the scan watermark.
-	pendingCatalog specialTableInfo
-	pitr           specialTableInfo
-	iscp           specialTableInfo
+	// Appendable mo_tables objects with committed rows beyond the scan watermark.
+	pendingCatalog     specialTableInfo
+	catalogProjections map[objectio.ObjectStats]*catalogProjection
+	pitr               specialTableInfo
+	iscp               specialTableInfo
 
 	// tables records all the table information of mo, the key is account id,
 	// and the map is the mapping of table id and table information.
@@ -557,6 +558,7 @@ func (sm *SnapshotMeta) ApplyScan(rebuild bool, scan func(*SnapshotMeta) error) 
 	sm.objects, sm.tombstones = next.objects, next.tombstones
 	sm.aobjDelTsMap, sm.snapshotTableIDs = next.aobjDelTsMap, next.snapshotTableIDs
 	sm.pendingCatalog, sm.pitr, sm.iscp = next.pendingCatalog, next.pitr, next.iscp
+	sm.catalogProjections = next.catalogProjections
 	if rebuild {
 		sm.tables, sm.tableIDIndex, sm.liveNames = next.tables, next.tableIDIndex, next.liveNames
 	} else {
@@ -581,6 +583,7 @@ func (sm *SnapshotMeta) stageScanLocked() *SnapshotMeta {
 	next.aobjDelTsMap = maps.Clone(sm.aobjDelTsMap)
 	next.snapshotTableIDs = maps.Clone(sm.snapshotTableIDs)
 	next.pendingCatalog = *sm.pendingCatalog.clone()
+	next.catalogProjections = sm.catalogProjections
 	next.pitr = *sm.pitr.clone()
 	next.iscp = *sm.iscp.clone()
 	return next
@@ -607,69 +610,16 @@ type tombstone struct {
 	ts       types.TS
 }
 
-// Catalog inserts and deletes use the same checkpoint interval. Resolve
-// storage-only columns from metadata, including the optional abort flag.
-func visitCatalogChanges(
-	ctx context.Context, fs fileservice.FileService, obj *objectInfo, start, end types.TS,
-	columns []uint16, apply func([]*vector.Vector, int, types.TS) error,
-) (bool, error) {
-	if obj.stats.BlkCnt() != 1 {
-		return false, moerr.NewInternalErrorf(ctx, "expected one appendable mo_tables block, got %d", obj.stats.BlkCnt())
-	}
-	b, _, layout, err := ioutil.LoadOneBlockWithSpecialLayout(ctx, fs, obj.stats.ObjectLocation(), objectio.SchemaData)
-	if err != nil {
-		return false, err
-	}
-	defer b.Clean(common.DebugAllocator)
-	pos, ok := layout.Resolve(objectio.SEQNUM_COMMITTS)
-	if !ok || int(pos) >= len(b.Vecs) || b.Vecs[pos].GetType().Oid != types.T_TS || b.Vecs[pos].HasNull() {
-		return false, moerr.NewInternalError(ctx, "invalid mo_tables commit timestamp column")
-	}
-	commits := b.Vecs[pos]
-	var aborts *vector.Vector
-	if pos, ok := layout.Resolve(objectio.SEQNUM_ABORT); ok {
-		if int(pos) >= len(b.Vecs) || b.Vecs[pos].GetType().Oid != types.T_bool || b.Vecs[pos].Length() != commits.Length() || b.Vecs[pos].HasNull() {
-			return false, moerr.NewInternalError(ctx, "invalid mo_tables abort column")
-		}
-		aborts = b.Vecs[pos]
-	}
-	projected := make([]*vector.Vector, len(columns))
-	for i, idx := range columns {
-		if int(idx) >= len(b.Vecs) || b.Vecs[idx].Length() != commits.Length() {
-			return false, moerr.NewInternalErrorf(ctx, "invalid mo_tables column %d", idx)
-		}
-		projected[i] = b.Vecs[idx]
-	}
-	pending := false
-	for i := range commits.Length() {
-		if aborts != nil && vector.GetFixedAtNoTypeCheck[bool](aborts, i) {
-			continue
-		}
-		at := vector.GetFixedAtNoTypeCheck[types.TS](commits, i)
-		if at.GT(&end) {
-			pending = true
-		} else if !at.LT(&start) {
-			if err := apply(projected, i, at); err != nil {
-				return false, err
-			}
-		}
-	}
-	return pending, nil
-}
-
 func (sm *SnapshotMeta) updateTableInfo(
 	ctx context.Context,
 	fs fileservice.FileService,
 	data *CKPReader, startts, endts types.TS, compacted bool,
 ) error {
-	// Keep active appendable objects for later appends without a new checkpoint row.
-	tObjects := sm.pendingCatalog.objects
-	tTombstones := sm.pendingCatalog.tombstones
+	// A checkpoint lists creation and retirement, not every append.
 	// A compacted checkpoint can retain a flushed replacement after the
 	// original appendable object has been reclaimed. Incrementals only need
 	// the MVCC events, never the replacement rows.
 	var baseline specialTableInfo
-	var creates []*tableInfo
 	if compacted {
 		baseline.init()
 	}
@@ -682,13 +632,13 @@ func (sm *SnapshotMeta) updateTableInfo(
 		switch kind {
 		case ckputil.ObjectType_Data:
 			if stats.GetAppendable() {
-				recordCatalogObject(tObjects, stats, created, dropped)
+				recordCatalogObject(sm.pendingCatalog.objects, stats, created, dropped)
 			} else if compacted {
 				recordCatalogObject(baseline.objects, stats, created, dropped)
 			}
 		case ckputil.ObjectType_Tombstone:
 			if stats.GetAppendable() {
-				recordCatalogObject(tTombstones, stats, created, dropped)
+				recordCatalogObject(sm.pendingCatalog.tombstones, stats, created, dropped)
 			}
 			if compacted {
 				recordCatalogObject(baseline.tombstones, stats, created, dropped)
@@ -699,65 +649,19 @@ func (sm *SnapshotMeta) updateTableInfo(
 	if err != nil {
 		return err
 	}
-	orderedInfos := make([]*objectInfo, 0, len(tObjects))
-	for _, info := range tObjects {
-		orderedInfos = append(orderedInfos, info)
-	}
-	slices.SortFunc(orderedInfos, func(a, b *objectInfo) int {
-		return a.createAt.Compare(&b.createAt)
-	})
-
-	var packer types.Packer
-	defer packer.Close()
-	addTable := func(cols []*vector.Vector, i int, at types.TS) error {
-		table, err := sm.readCatalogRow(&packer, cols, i, at)
-		if err != nil {
-			return err
-		}
-		creates = append(creates, table)
-		return nil
-	}
-	for _, obj := range orderedInfos {
-		if !obj.deleteAt.IsEmpty() {
-			sm.aobjDelTsMap[obj.deleteAt] = struct{}{}
-		}
-		pending, err := visitCatalogChanges(ctx, fs, obj, startts, endts, catalogRowColumns[:], addTable)
-		if err != nil {
-			return err
-		}
-		if !pending && !obj.deleteAt.IsEmpty() && !obj.deleteAt.GT(&endts) {
-			delete(tObjects, *obj.stats.ObjectName().ObjectId())
-		}
-	}
-	var deleteRows []tombstone
-	addDelete := func(cols []*vector.Vector, i int, at types.TS) error {
-		if _, ok := sm.aobjDelTsMap[at]; ok {
-			return nil
-		}
-		pk, err := decodeCatalogKey(cols[1].GetRawBytesAt(i))
-		if err != nil {
-			return err
-		}
-		rid := vector.GetFixedAtWithTypeCheck[types.Rowid](cols[0], i)
-		deleteRows = append(deleteRows, tombstone{rowid: rid, pk: pk, ts: at})
-		return nil
-	}
-	for id, obj := range tTombstones {
-		pending, err := visitCatalogChanges(ctx, fs, obj, startts, endts, objectio.TombstoneSeqnums_CN_Created, addDelete)
-		if err != nil {
-			return err
-		}
-		if !pending && !obj.deleteAt.IsEmpty() && !obj.deleteAt.GT(&endts) {
-			delete(tTombstones, id)
-		}
+	creates, drops, err := sm.readCatalogChanges(ctx, fs, startts, endts)
+	if err != nil {
+		return err
 	}
 	var live []*tableInfo
 	if compacted {
-		if err := sm.restoreFlushedTables(ctx, fs, data.mp, &packer, endts, &baseline, deleteRows, &live); err != nil {
+		var packer types.Packer
+		defer packer.Close()
+		if err := sm.restoreFlushedTables(ctx, fs, data.mp, &packer, endts, &baseline, drops, &live); err != nil {
 			return err
 		}
 	}
-	sm.replayCatalog(creates, deleteRows)
+	sm.replayCatalog(creates, drops)
 	// A visible immutable row is authoritative at the checkpoint horizon,
 	// even if compaction removed the corresponding appendable CREATE.
 	for _, table := range live {
@@ -1855,11 +1759,6 @@ func appendSnapshotObjects(
 	return nil
 }
 
-// Earlier writers used four ordinary blocks or marked a drained catalog
-// with schema version 1. New files keep the released data schema and store
-// the two catalog indexes in ObjectIO's first auxiliary schema.
-const catalogSnapshotVersion uint32 = 1
-
 func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint32, error) {
 	return sm.saveMeta(name, fs, common.DebugAllocator)
 }
@@ -2251,7 +2150,6 @@ type snapshotFile struct {
 	reader     *ioutil.BlockReader
 	blocks     []objectio.BlockObject
 	hasCatalog bool
-	auxiliary  bool
 }
 
 func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservice.FileService) error {
@@ -2293,24 +2191,20 @@ func openSnapshot(ctx context.Context, name string, fs fileservice.FileService) 
 		return nil, err
 	}
 	version := header.SchemaVersion()
-	if version > catalogSnapshotVersion {
+	if version != 0 {
 		return nil, moerr.NewInternalErrorf(ctx, "unsupported snapshot metadata version %d", version)
 	}
 	blocks, subCount, err := reader.LoadAllBlocksWithSubCount(ctx, common.DebugAllocator)
 	if err != nil {
 		return nil, err
 	}
-	if len(blocks) != 1 && len(blocks) != 2 && len(blocks) != 4 {
+	if len(blocks) != 1 && len(blocks) != 2 {
 		return nil, moerr.NewInternalErrorf(ctx, "unexpected snapshot metadata block count %d", len(blocks))
-	}
-	if subCount != 0 && (version != 0 || len(blocks) > 2) {
-		return nil, moerr.NewInternalError(ctx, "conflicting catalog metadata")
 	}
 	return &snapshotFile{
 		reader:     reader,
 		blocks:     blocks,
-		hasCatalog: subCount != 0 || version == catalogSnapshotVersion || len(blocks) == 4,
-		auxiliary:  subCount != 0,
+		hasCatalog: subCount != 0,
 	}, nil
 }
 
@@ -2329,9 +2223,6 @@ func LoadPendingCatalogLocations(ctx context.Context, name string, fs fileservic
 	if err != nil || !file.hasCatalog {
 		return nil, false, err
 	}
-	if !file.auxiliary && len(file.blocks) < 4 {
-		return nil, true, nil
-	}
 	var pending specialTableInfo
 	if err := file.readPendingCatalog(ctx, snapshotColumns(), &pending); err != nil {
 		return nil, false, err
@@ -2349,7 +2240,7 @@ func LoadPendingCatalogLocations(ctx context.Context, name string, fs fileservic
 func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFile) error {
 	reader, bs := file.reader, file.blocks
 	idxes := snapshotColumns()
-	for i, block := range bs[:min(2, len(bs))] {
+	for i, block := range bs {
 		if block.GetRows() == 0 {
 			continue
 		}
@@ -2385,6 +2276,7 @@ func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFi
 	}
 	sm.Lock()
 	sm.pendingCatalog = pending
+	sm.catalogProjections = nil
 	sm.Unlock()
 	return nil
 }
@@ -2392,39 +2284,20 @@ func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFi
 func (file *snapshotFile) readPendingCatalog(ctx context.Context, idxes []uint16, pending *specialTableInfo) error {
 	pending.init()
 	indexes := []objectIndex{pending.objects, pending.tombstones}
-	if file.auxiliary {
-		batches, release, err := file.reader.LoadSubColumns(ctx, idxes, nil, 0, common.DebugAllocator)
-		if release != nil {
-			defer release()
-		}
-		if err != nil {
-			return err
-		}
-		if len(batches) != len(indexes) {
-			return moerr.NewInternalError(ctx, "incomplete pending catalog")
-		}
-		for i, b := range batches {
-			if err := restorePendingBlock(ctx, b, indexes[i]); err != nil {
-				return err
-			}
-		}
-		return nil
+
+	batches, release, err := file.reader.LoadSubColumns(ctx, idxes, nil, 0, common.DebugAllocator)
+	if release != nil {
+		defer release()
 	}
-	// Older catalog snapshots carried pending rows after the data blocks.
-	if len(file.blocks) == 4 {
-		for i, objects := range indexes {
-			block := file.blocks[2+i]
-			if block.GetRows() == 0 {
-				continue
-			}
-			b, release, err := file.reader.LoadColumns(ctx, idxes, nil, block.GetID(), common.DebugAllocator)
-			if err != nil {
-				return err
-			}
-			defer release()
-			if err := restorePendingBlock(ctx, b, objects); err != nil {
-				return err
-			}
+	if err != nil {
+		return err
+	}
+	if len(batches) != len(indexes) {
+		return moerr.NewInternalError(ctx, "incomplete pending catalog")
+	}
+	for i, b := range batches {
+		if err := restorePendingBlock(ctx, b, indexes[i]); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2455,12 +2328,25 @@ func restorePendingBlock(ctx context.Context, b *batch.Batch, objects objectInde
 	return nil
 }
 
+func loadAccountBlocks(ctx context.Context, reader *ioutil.BlockReader, name string) ([]objectio.BlockObject, error) {
+	bs, err := reader.LoadAllBlocks(ctx, common.DebugAllocator)
+	if err != nil {
+		return nil, err
+	}
+	// Empty special indexes still occupy their fixed slots. A missing
+	// slot must not be interpreted as an empty retention policy.
+	if len(bs) <= int(IscpTidIdx) {
+		return nil, moerr.NewInternalErrorf(ctx, "incomplete GC account metadata in %s: got %d blocks", name, len(bs))
+	}
+	return bs, nil
+}
+
 func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs fileservice.FileService) error {
 	reader, err := ioutil.NewFileReaderNoCache(fs, name)
 	if err != nil {
 		return err
 	}
-	bs, err := reader.LoadAllBlocks(ctx, common.DebugAllocator)
+	bs, err := loadAccountBlocks(ctx, reader, name)
 	if err != nil {
 		return err
 	}

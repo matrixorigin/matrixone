@@ -153,13 +153,6 @@ func TestLegacySnapshotDoesNotCertifyCatalog(t *testing.T) {
 	recovered, err := LoadScanMeta(ctx, "legacy.snap", "legacy.acct", fs)
 	require.NoError(t, err)
 	require.Nil(t, recovered)
-	// The first implementation persisted pending state in four unversioned blocks.
-	_, err = writeSnapshotBatches("prior.snap", fs, 0, data, delta, data, delta)
-	require.NoError(t, err)
-	recovered, err = LoadScanMeta(ctx, "prior.snap", "legacy.acct", fs)
-	require.NoError(t, err)
-	require.NotNil(t, recovered)
-
 	// One auxiliary block cannot prove that the tombstone index was saved.
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "incomplete.snap", fs)
 	require.NoError(t, err)
@@ -172,7 +165,7 @@ func TestLegacySnapshotDoesNotCertifyCatalog(t *testing.T) {
 	_, err = LoadScanMeta(ctx, "incomplete.snap", "legacy.acct", fs)
 	require.ErrorContains(t, err, "incomplete pending catalog")
 
-	_, err = writeSnapshotBatches("future.snap", fs, catalogSnapshotVersion+1, data)
+	_, err = writeSnapshotBatches("future.snap", fs, 1, data)
 	require.NoError(t, err)
 	_, err = LoadScanMeta(ctx, "future.snap", "legacy.acct", fs)
 	require.ErrorContains(t, err, "unsupported snapshot metadata version")
@@ -218,6 +211,16 @@ func TestScanMetaCompactLayout(t *testing.T) {
 	_, err = LoadScanMeta(ctx, "empty.snap", "missing.acct", fs)
 	require.Error(t, err)
 
+	// A valid first page alone must not certify an empty PITR index.
+	page := containers.BuildBatch(tableInfoSchemaAttr, tableInfoSchemaTypes, containers.Options{Allocator: mp})
+	defer page.Close()
+	_, err = writeSnapshotBatches("partial.acct", fs, 0, page)
+	require.NoError(t, err)
+	incomplete, err := LoadScanMeta(ctx, "empty.snap", "partial.acct", fs)
+	require.ErrorContains(t, err, "incomplete GC account metadata")
+	require.Nil(t, incomplete)
+	require.Error(t, ExportLegacyTableInfo(ctx, fs, fs, "partial.acct"))
+
 	// Interior empty blocks must not shift the delete index or special tables.
 	ts := types.BuildTS(42, 0)
 	sm.aobjDelTsMap[ts] = struct{}{}
@@ -248,7 +251,6 @@ func TestScanMetaCompactLayout(t *testing.T) {
 	require.ElementsMatch(t, want, locations)
 	require.NoError(t, pending.ReadMeta(ctx, "empty.snap", fs))
 	require.Empty(t, pending.pendingCatalog.objects)
-
 }
 
 func TestCatalogKeyRejectsMalformedTuple(t *testing.T) {
@@ -456,52 +458,24 @@ func TestSnapshotMetaCatalogSpansCheckpoints(t *testing.T) {
 		checkDrop(101, types.TS{})
 	})
 
-	// Keep active appendable objects after their current rows are consumed.
-	// They can receive more rows before the next object event, which may be retirement.
+	// A new checkpoint event replaces the stats of a pending file. Once
+	// the last committed row is consumed, a restart needs neither reference.
 	active := NewSnapshotMeta()
-	activeData := row(100)
-	activeTombstone := makeTombstones(activeData)
-	activeDataStats := write(activeData, false, 11)
-	activeTombstoneStats := write(activeTombstone, true, 20)
-	require.NoError(t, applyWindow(active, 1, 10, &catalogCheckpointReader{
-		t: t, data: activeDataStats, tombstone: activeTombstoneStats,
-	}))
+	initial := &catalogCheckpointReader{t: t, data: carrier.data, tombstone: carrier.tombstone}
+	require.NoError(t, objectio.SetObjectStatsRowCnt(&initial.data, 1))
+	require.NoError(t, applyWindow(active, 1, 5, initial))
+	require.NoError(t, applyWindow(active, 6, 10, carrier))
+	require.Equal(t, carrier.data, active.pendingCatalog.objects[*carrier.data.ObjectName().ObjectId()].stats)
 	require.NoError(t, applyWindow(active, 11, 20, &catalogCheckpointReader{t: t}))
-	require.NotEmpty(t, active.pendingCatalog.objects)
-	require.NotEmpty(t, active.pendingCatalog.tombstones)
-	_, err = active.SaveMeta("active-catalog", fs)
-	require.NoError(t, err)
-	restoredActive := NewSnapshotMeta()
-	require.NoError(t, restoredActive.ReadMeta(ctx, "active-catalog", fs))
-	require.Equal(t, active.pendingCatalog, restoredActive.pendingCatalog)
-	active = restoredActive
-	require.NoError(t, applyWindow(active, 21, 30, &catalogCheckpointReader{t: t}))
-	require.NotEmpty(t, active.pendingCatalog.objects)
-	require.NotEmpty(t, active.pendingCatalog.tombstones)
-	updatedDataStats := activeDataStats
-	updatedTombstoneStats := activeTombstoneStats
-	require.NoError(t, objectio.SetObjectStatsRowCnt(&updatedDataStats, activeDataStats.Rows()+1))
-	require.NoError(t, objectio.SetObjectStatsRowCnt(&updatedTombstoneStats, activeTombstoneStats.Rows()+1))
-	require.NoError(t, applyWindow(active, 21, 30, &catalogCheckpointReader{
-		t: t, data: updatedDataStats, tombstone: updatedTombstoneStats,
-	}))
-	require.Equal(t, updatedDataStats.Rows(), active.pendingCatalog.objects[*activeDataStats.ObjectName().ObjectId()].stats.Rows())
-	require.Equal(t, updatedTombstoneStats.Rows(), active.pendingCatalog.tombstones[*activeTombstoneStats.ObjectName().ObjectId()].stats.Rows())
-	require.NoError(t, applyWindow(active, 31, 40, &catalogCheckpointReader{
-		t: t, data: updatedDataStats, tombstone: updatedTombstoneStats, drop: ts(40),
-	}))
-	require.Empty(t, active.pendingCatalog.objects)
-	require.Empty(t, active.pendingCatalog.tombstones)
-
-	// Replay selects the newest snapshot. Retiring the last pending object
-	// must leave a durable snapshot that supersedes the earlier references.
-	size, err := active.SaveMeta("retired-catalog", fs)
+	require.Equal(t, ts(20), active.tableIDIndex[100].deleteAt)
+	require.Contains(t, active.tableIDIndex, uint64(101))
+	size, err := active.SaveMeta("drained.snap", fs)
 	require.NoError(t, err)
 	require.NotZero(t, size)
-	retired := NewSnapshotMeta()
-	require.NoError(t, retired.ReadMeta(ctx, "retired-catalog", fs))
-	require.Empty(t, retired.pendingCatalog.objects)
-	require.Empty(t, retired.pendingCatalog.tombstones)
+	drained := NewSnapshotMeta()
+	require.NoError(t, drained.ReadMeta(ctx, "drained.snap", fs))
+	require.Empty(t, drained.pendingCatalog.objects)
+	require.Empty(t, drained.pendingCatalog.tombstones)
 
 	// Change only the checkpoint boundaries. Keep the physical blocks and policy identical.
 	p := NewPitrInfo()

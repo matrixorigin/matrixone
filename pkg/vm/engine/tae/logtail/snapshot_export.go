@@ -42,12 +42,9 @@ func ExportLegacyTableInfo(ctx context.Context, src, dst fileservice.FileService
 	if header.SchemaVersion() != 0 {
 		return moerr.NewInvalidInputf(ctx, "unsupported account metadata version %d", header.SchemaVersion())
 	}
-	blocks, err := reader.LoadAllBlocks(ctx, mp)
+	blocks, err := loadAccountBlocks(ctx, reader, name)
 	if err != nil {
 		return err
-	}
-	if len(blocks) == 0 {
-		return moerr.NewInvalidInputf(ctx, "missing account table block")
 	}
 	tables := batch.NewWithSchema(false, tableInfoSchemaAttr, tableInfoSchemaTypes)
 	defer tables.Clean(mp)
