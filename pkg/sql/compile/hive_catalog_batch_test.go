@@ -28,12 +28,16 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/hive/hms"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/external"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
 )
 
@@ -218,9 +222,14 @@ func TestHiveCatalogWavesKeepBroadcastBuildRunnable(t *testing.T) {
 			c.addr, c.execType = "local:6001", plan2.ExecTypeAP_MULTICN
 			c.cnList = engine.Nodes{{Id: "local", Addr: c.addr, Mcpu: 1}, {Id: "peer", Addr: "peer:6001", Mcpu: 1}}
 			c.anal = &AnalyzeModule{qry: &plan.Query{}}
+			const tag int32 = 7
+			c.proc.SetMessageBoard(message.NewMessageBoard())
+			c.deepRuntimeFilterTags = map[int32]bool{tag: true}
 			param, shards := catalogBatchFixture(fileCount)
+			param.HivePartitioning = true
 			param.ScanType, param.Format, param.HiveTable = tree.S3, tree.PARQUET, &tree.HiveTableRef{}
 			scan := &plan.Node{TableDef: &plan.TableDef{}, ExternScan: &plan.ExternScan{}}
+			scan.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{{Tag: tag}}
 			files := append(shards[0].fileList, shards[1].fileList...)
 			sizes := append(shards[0].fileSize, shards[1].fileSize...)
 			scopes, err := c.compileExternScanHiveFileFanout(scan, param, files, sizes, true)
@@ -230,6 +239,7 @@ func TestHiveCatalogWavesKeepBroadcastBuildRunnable(t *testing.T) {
 			t.Cleanup(func() { probe.FreeOperator(c); probe.release(); c.proc.Free() })
 			join := hashjoin.NewArgument()
 			join.EqConds = [][]*plan.Expr{nil, nil}
+			join.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{Tag: tag, Expr: &plan.Expr{}}}
 			probe.setRootOperator(join)
 			input := newScope(Remote)
 			input.Proc = c.proc.NewNoContextChildProc(0)
@@ -239,11 +249,36 @@ func TestHiveCatalogWavesKeepBroadcastBuildRunnable(t *testing.T) {
 			require.False(t, probe.LazyPreScopes, "JOIN must start independent build PreScopes immediately")
 			producer := probe.PreScopes[len(probe.PreScopes)-1]
 			require.Equal(t, vm.HashBuild, producer.RootOp.OpType())
+			c.enableLocalHiveRuntimeFilters([]int32{tag}, scopes)
+			build := producer.RootOp.(*hashbuild.HashBuild)
+			require.NotNil(t, build.RuntimeFilterSpec)
+			require.Equal(t, runtimefilter.HiveMaxKeyBytes, build.OptionalRuntimeFilterMaxKeyBytes)
+
+			waves := scopes
 			if fileCount == 530 {
 				require.Len(t, probe.PreScopes, 2)
-				waves := probe.PreScopes[0]
-				require.True(t, waves.LazyPreScopes)
-				require.Len(t, waves.PreScopes, 2, "only actual file waves belong to the scheduler")
+				scheduler := probe.PreScopes[0]
+				require.True(t, scheduler.LazyPreScopes)
+				waves = scheduler.PreScopes
+				require.Len(t, waves, 2, "only actual file waves belong to the scheduler")
+			}
+			for i, wave := range waves {
+				local, peer := 0, 0
+				for _, lane := range wave.PreScopes {
+					if lane == producer {
+						continue
+					}
+					reader := vm.GetLeafOp(lane.RootOp).(*external.External)
+					if lane.NodeInfo.Addr == c.addr {
+						local++
+						require.True(t, reader.HiveRuntimeEnabled, "wave %d", i)
+					} else {
+						peer++
+						require.False(t, reader.HiveRuntimeEnabled, "wave %d", i)
+					}
+				}
+				require.Equal(t, 1, local)
+				require.Equal(t, 1, peer)
 			}
 		})
 	}

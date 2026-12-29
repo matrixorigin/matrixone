@@ -81,34 +81,31 @@ func (i *ioEntriesReader) Read(buf []byte) (n int, err error) {
 		// copy data
 		var bytesRead int
 
-		if entry.ReaderForWrite != nil && entry.Size < 0 {
-			// read from size unknown reader
-			bytesRead, err = entry.ReaderForWrite.Read(buf)
-			i.entries[0].Offset += int64(bytesRead)
-			if err == io.EOF {
-				i.entries = i.entries[1:]
-			} else if err != nil {
-				return
+		if entry.ReaderForWrite != nil {
+			// Read the source directly. ReadFull would discard a non-EOF
+			// error returned with the last byte of a chunk.
+			dst := buf
+			if entry.Size >= 0 {
+				dst = buf[:min(int64(len(buf)), entry.Size)]
 			}
-
-		} else if entry.ReaderForWrite != nil {
-			bytesToRead := entry.Size
-			if l := int64(len(buf)); bytesToRead > l {
-				bytesToRead = l
+			if len(dst) > 0 {
+				bytesRead, err = entry.ReaderForWrite.Read(dst)
 			}
-			r := io.LimitReader(entry.ReaderForWrite, int64(bytesToRead))
-			bytesRead, err = io.ReadFull(r, buf[:bytesToRead])
-			if err != nil {
-				return
-			}
-			if int64(bytesRead) != bytesToRead {
-				err = moerr.NewSizeNotMatchNoCtx("")
-				return
+			if err != nil && err != io.EOF {
+				return n, err
 			}
 			i.entries[0].Offset += int64(bytesRead)
-			i.entries[0].Size -= int64(bytesRead)
-			if i.entries[0].Size == 0 {
+			if entry.Size >= 0 {
+				i.entries[0].Size -= int64(bytesRead)
+				// An unknown-size entry elsewhere can disable the backend's
+				// total length check. Enforce this entry's size here.
+				if err == io.EOF && i.entries[0].Size != 0 {
+					return n, moerr.NewSizeNotMatchNoCtx("")
+				}
+			}
+			if err == io.EOF || i.entries[0].Size == 0 {
 				i.entries = i.entries[1:]
+				err = nil // Only this entry ended.
 			}
 
 		} else {
