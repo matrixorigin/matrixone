@@ -147,6 +147,46 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from bin_t where v='A'").Scan(&n))
 		require.Equal(t, 1, n)
 
+		t.Run("modify_inherited_unique", func(t *testing.T) {
+			run := func(sql string) {
+				t.Helper()
+				_, err := conn.ExecContext(ctx, sql)
+				require.NoError(t, err, sql)
+			}
+			run("create table widen(id int primary key,k varchar(8) collate utf8mb4_bin unique)")
+			run("insert into widen values(1,'A '),(2,'a')")
+			run("alter table widen modify k varchar(12) collate utf8mb4_bin, algorithm=inplace")
+			// Removing the override inherits the database's general_ci. The
+			// conflicting rows must prevent publication of both column and key.
+			_, err := conn.ExecContext(ctx, "alter table widen modify k varchar(16)")
+			require.ErrorContains(t, err, "1062")
+			var matched int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from widen where k='a'").Scan(&matched))
+			require.Equal(t, 1, matched)
+			run("delete from widen where id=2")
+			run("alter table widen modify k varchar(16)")
+			run("alter table widen modify k varchar(24), algorithm=inplace")
+			var raw string
+			var equal, id int
+			require.NoError(t, conn.QueryRowContext(ctx, "select hex(k),k='a' from widen").Scan(&raw, &equal))
+			require.Equal(t, "4120", raw)
+			require.Equal(t, 1, equal)
+			require.NoError(t, conn.QueryRowContext(ctx, "select id from widen where k='a'").Scan(&id))
+			require.Equal(t, 1, id)
+			_, err = conn.ExecContext(ctx, "insert into widen values(3,'a')")
+			require.ErrorContains(t, err, "1062")
+
+			// Same width, different weights. Ensure the new key distinguishes
+			// case again without losing PAD SPACE comparisons.
+			run("alter table widen modify k varchar(24) collate utf8mb4_bin")
+			run("insert into widen values(3,'a')")
+			require.NoError(t, conn.QueryRowContext(ctx, "select id,k='a' from widen where k='A'").Scan(&id, &equal))
+			require.Equal(t, 1, id)
+			require.Zero(t, equal)
+			require.NoError(t, conn.QueryRowContext(ctx, "select id from widen where k='a'").Scan(&id))
+			require.Equal(t, 3, id)
+		})
+
 		exec("create database pad_space_bin default character set utf8mb4 collate utf8mb4_bin")
 		defer conn.ExecContext(ctx, "drop database pad_space_bin")
 		exec("use pad_space_bin")

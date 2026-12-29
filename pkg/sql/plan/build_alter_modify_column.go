@@ -25,30 +25,43 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+func applyAlterColumnType(ctx context.Context, table *TableDef, typ *Type, attrs []tree.ColumnAttribute) error {
+	if err := applyColumnAttributesToType(ctx, typ, attrs); err != nil {
+		return err
+	}
+	if !isEnumOrSetPlanType(typ) && !applyColumnCharset(typ, attrs) {
+		return moerr.NewNotSupported(ctx, "only utf8mb4 and utf8mb4_bin are supported on CHAR, VARCHAR and TEXT columns")
+	}
+	applyAlterTextDefault(ctx, table, typ, attrs)
+	return nil
+}
+
 func updateNewColumnInTableDef(
 	cctx CompilerContext,
 	tableDef *TableDef,
 	oCol *ColDef,
 	nColSpec *tree.ColumnTableDef,
 	nPos *tree.ColumnPosition,
-	deferGenerated bool,
+	resolved *Type,
+	copyMode bool,
 	pendingIndexes []*plan.IndexDef,
 ) error {
 	ctx := cctx.GetContext()
 
-	nTy, err := getTableDDLColumnType(cctx, nColSpec, tableDef)
-	if err != nil {
-		return err
-	}
-	if err = applyColumnAttributesToType(ctx, &nTy, nColSpec.Attributes); err != nil {
-		return err
+	var nTy Type
+	var err error
+	if resolved != nil {
+		nTy = *resolved
+	} else {
+		nTy, err = getTableDDLColumnType(cctx, nColSpec, tableDef)
+		if err != nil {
+			return err
+		}
+		if err = applyAlterColumnType(ctx, tableDef, &nTy, nColSpec.Attributes); err != nil {
+			return err
+		}
 	}
 
-	if !isEnumOrSetPlanType(&nTy) && !applyColumnCharset(&nTy, nColSpec.Attributes) {
-		return moerr.NewNotSupported(ctx, "only utf8mb4 and utf8mb4_bin are supported on CHAR, VARCHAR and TEXT columns")
-	}
-
-	applyAlterTextDefault(ctx, tableDef, &nTy, nColSpec.Attributes)
 	if err = checkTypeCapSize(ctx, &nTy, nColSpec.Name.ColName()); err != nil {
 		return err
 	}
@@ -58,7 +71,7 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
-	nCol, err := buildColumnAndConstraint(cctx, tableDef, oCol, nColSpec, nTy, deferGenerated, pendingIndexes)
+	nCol, err := buildColumnAndConstraint(cctx, tableDef, oCol, nColSpec, nTy, copyMode, pendingIndexes)
 	if err != nil {
 		return err
 	}
@@ -72,8 +85,17 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
+	// Update the detached COPY definition before clone and dedup decisions.
+	// CHANGE has not renamed the index parts yet.
+	if copyMode {
+		version, changed := changedTextWeightIndexes(tableDef, oCol.Name, nTy, columnCollationAttribute(nColSpec.Attributes))
+		for _, idx := range changed {
+			if err := setTextWeightVersion(idx, version); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
-
 }
 
 // ModifyColumn Can change a column definition but not its name.
@@ -84,6 +106,16 @@ func ModifyColumn(
 	alterPlan *plan.AlterTable,
 	spec *tree.AlterTableModifyColumnClause,
 	pendingIndexes ...*plan.IndexDef,
+) error {
+	return modifyColumn(cctx, alterPlan, spec, nil, pendingIndexes)
+}
+
+func modifyColumn(
+	cctx CompilerContext,
+	alterPlan *plan.AlterTable,
+	spec *tree.AlterTableModifyColumnClause,
+	resolved *Type,
+	pendingIndexes []*plan.IndexDef,
 ) error {
 	tableDef := alterPlan.CopyTableDef
 	nColSpec := spec.NewColumn
@@ -110,7 +142,7 @@ func ModifyColumn(
 		}
 	}
 
-	return updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos, alterPlan.AlgorithmType == plan.AlterTable_COPY, pendingIndexes)
+	return updateNewColumnInTableDef(cctx, tableDef, oCol, nColSpec, nPos, resolved, alterPlan.AlgorithmType == plan.AlterTable_COPY, pendingIndexes)
 }
 
 // modifyColPosition Check the position information of the newly formed column

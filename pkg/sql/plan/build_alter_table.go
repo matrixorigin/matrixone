@@ -1416,7 +1416,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 		if stmt.Options != nil {
 			return nil, moerr.NewParseError(ctx.GetContext(), "Unsupported multi schema change")
 		}
-		return buildAlterTableInplace(stmt, ctx, objRef, tableDef, schemaName)
+		return buildAlterTableInplace(stmt, ctx, objRef, tableDef, schemaName, nil)
 	}
 
 	// Keep any recovered CHECKs on a private header shared by dependency
@@ -1434,7 +1434,8 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if err := checkAlterColumnCheckDependencies(ctx, &source, stmt.Options); err != nil {
 		return nil, err
 	}
-	algorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, &source)
+	modifyTypes := make(inplaceModifyTypes)
+	algorithm, err := resolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, &source, modifyTypes)
 	if err != nil {
 		return nil, err
 	}
@@ -1446,11 +1447,11 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if algorithm == plan.AlterTable_COPY {
 		// An ignored option alone must not cause a rebuild, even with a COPY hint.
 		if !tableHasAutoIncrementColumn(tableDef) && onlyAutoIncrementOptions(stmt.Options) {
-			return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName)
+			return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName, nil)
 		}
 		return BuildAlterTableCopy(stmt, ctx, nil)
 	} else {
-		return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName)
+		return buildAlterTableInplace(stmt, ctx, objRef, &source, schemaName, modifyTypes)
 	}
 }
 
@@ -1596,6 +1597,19 @@ func ResolveAlterTableAlgorithm(
 	ctx context.Context,
 	validAlterSpecs []tree.AlterTableOption,
 	tableDef *TableDef,
+) (plan.AlterTable_AlgorithmType, error) {
+	return resolveAlterTableAlgorithm(ctx, validAlterSpecs, tableDef, nil)
+}
+
+// Only INPLACE consumes the types checked during selection. COPY resolves
+// against its own source snapshot and the evolving replacement schema.
+type inplaceModifyTypes map[*tree.AlterTableModifyColumnClause]Type
+
+func resolveAlterTableAlgorithm(
+	ctx context.Context,
+	validAlterSpecs []tree.AlterTableOption,
+	tableDef *TableDef,
+	modifyTypes inplaceModifyTypes,
 ) (algorithm plan.AlterTable_AlgorithmType, err error) {
 	algorithm = plan.AlterTable_INPLACE
 	requiresCopy := false
@@ -1671,7 +1685,7 @@ func ResolveAlterTableAlgorithm(
 			requiresCopy = true
 		case *tree.AlterTableModifyColumnClause:
 			var ok bool
-			ok, err = isInplaceModifyColumn(ctx, option, tableDef)
+			ok, err = isInplaceModifyColumn(ctx, option, tableDef, modifyTypes)
 			if err != nil {
 				return
 			}
@@ -1778,6 +1792,7 @@ func isInplaceModifyColumn(
 	ctx context.Context,
 	clause *tree.AlterTableModifyColumnClause,
 	tableDef *TableDef,
+	modifyTypes inplaceModifyTypes,
 ) (ok bool, err error) {
 	oCol := FindColumn(tableDef.Cols, clause.NewColumn.Name.ColName())
 	if oCol == nil {
@@ -1794,22 +1809,14 @@ func isInplaceModifyColumn(
 		return
 	}
 
-	ok, err = storageAgnosticType(ctx, clause.NewColumn, oCol)
-	if err != nil {
-		return
+	typ, ok, err := storageAgnosticType(ctx, clause.NewColumn, oCol, tableDef)
+	if err != nil || !ok {
+		return false, err
 	}
-	if !ok {
-		return
-	}
-
 	ok, err = storageAgnosticAttrs(ctx, clause.NewColumn, oCol)
-	if err != nil {
-		return
+	if ok && err == nil && modifyTypes != nil {
+		modifyTypes[clause] = typ
 	}
-	if !ok {
-		return
-	}
-
 	return
 }
 
@@ -1912,48 +1919,38 @@ func storageAgnosticType(
 	ctx context.Context,
 	nCol *tree.ColumnTableDef,
 	oCol *ColDef,
-) (ok bool, err error) {
+	tableDef *TableDef,
+) (nTy Type, ok bool, err error) {
 	oTy := oCol.Typ
 	if oTy.Id != int32(types.T_varchar) && oTy.Id != int32(types.T_char) {
-		return false, nil
+		return
 	}
 	// Only character types can qualify for an in-place width increase. Leave
 	// all other type validation to the COPY planner, which has the effective
 	// column and table collation available.
 	astType, isBuiltin := nCol.Type.(*tree.T)
 	if !isBuiltin {
-		return false, nil
+		return
 	}
 	switch defines.MysqlType(astType.InternalType.Oid) {
 	case defines.MYSQL_TYPE_STRING, defines.MYSQL_TYPE_VAR_STRING, defines.MYSQL_TYPE_VARCHAR:
 	default:
-		return false, nil
+		return
 	}
-	nTy, err := getTypeFromAst(ctx, nCol.Type)
+	nTy, err = getTypeFromAst(ctx, nCol.Type)
 	if err != nil {
 		return
 	}
-	if err = applyColumnAttributesToType(ctx, &nTy, nCol.Attributes); err != nil {
+	if err = applyAlterColumnType(ctx, tableDef, &nTy, nCol.Attributes); err != nil {
 		return
 	}
-
-	if nTy.Id != int32(types.T_varchar) && nTy.Id != int32(types.T_char) {
+	if !ColumnStorageScalesEqual(&oTy, &nTy) || !sameTypeMemberDomain(&oTy, &nTy) || oTy.Width > nTy.Width {
 		return
 	}
-
-	if !applyColumnCharset(&nTy, nCol.Attributes) ||
-		!ColumnStorageScalesEqual(&oTy, &nTy) ||
-		!sameTypeMemberDomain(&oTy, &nTy) {
-		return
-	}
-
-	widthIncrease := oTy.Width <= nTy.Width
-	if !widthIncrease {
-		return
-	}
-
-	ok = true
-	return
+	// Equal storage types can still use different UNIQUE weights (notably
+	// Unicode vs general CI, and PAD SPACE vs unmarked binary text).
+	_, changed := changedTextWeightIndexes(tableDef, oCol.Name, nTy, columnCollationAttribute(nCol.Attributes))
+	return nTy, len(changed) == 0, nil
 }
 
 func storageAgnosticAttrs(

@@ -4734,7 +4734,7 @@ func finalAlterCheckEnforcement(options []tree.AlterTableOption, start int, name
 	return final
 }
 
-func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string) (*Plan, error) {
+func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *ObjectRef, tableDef *TableDef, databaseName string, modifyTypes inplaceModifyTypes) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 
 	if tableDef.IsTemporary {
@@ -5280,8 +5280,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 			continue
 
 		case *tree.AlterTableModifyColumnClause:
-			// defensively check again
-			ok, _ := isInplaceModifyColumn(ctx.GetContext(), opt, tableDef)
+			typ, ok := modifyTypes[opt]
 			if !ok {
 				return nil, moerr.NewInvalidInputf(
 					ctx.GetContext(),
@@ -5296,7 +5295,7 @@ func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, ref *Obj
 
 			// update new column info to copy_table_def
 			original := FindColumn(tableDef.Cols, opt.NewColumn.Name.ColName())
-			if err := ModifyColumn(ctx, alterTable, opt); err != nil {
+			if err := modifyColumn(ctx, alterTable, opt, &typ, nil); err != nil {
 				return nil, err
 			}
 			if len(tableDef.RefChildTbls) != 0 || len(tableDef.Fkeys) != 0 {

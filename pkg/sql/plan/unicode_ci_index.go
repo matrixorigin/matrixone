@@ -52,37 +52,58 @@ func fullTextKeyParams(raw string) bool {
 	return order == "D" || order == "A"
 }
 
+func textWeightVersionForType(typ Type, collation string) string {
+	if types.T(typ.Id) != types.T_varchar {
+		return ""
+	}
+	switch {
+	case collation == "utf8mb4_unicode_ci":
+		return unicodeCIIndexVersion
+	case typ.EnumEncoding == types.EnumCollationGeneralCI:
+		return generalCIIndexVersion
+	case typ.Scale == types.UTF8MB4BinColumnScale:
+		return binPadIndexVersion
+	default:
+		return ""
+	}
+}
+
 // Mark a new full-column UNIQUE after resolving prefix and order options.
 // Only the hidden key, never the source VARCHAR, needs a binary storage type.
 func (enc uniqueIndexEncoding) markTextWeightIndex(idx *IndexDef, typ Type) (bool, error) {
 	if !idx.Unique || len(idx.Parts) != 1 || !fullTextKeyParams(idx.IndexAlgoParams) ||
-		types.T(typ.Id) != types.T_varchar ||
 		enc.rawUnique[sqlcompat.ToLower(idx.IndexName)] {
 		return false, nil
 	}
-	var version string
-	switch {
-	case enc.columnCollations[idx.Parts[0]] == "utf8mb4_unicode_ci":
-		version = unicodeCIIndexVersion
-	case typ.EnumEncoding == types.EnumCollationGeneralCI:
-		version = generalCIIndexVersion
-	case typ.Scale == types.UTF8MB4BinColumnScale:
-		version = binPadIndexVersion
-	default:
+	version := textWeightVersionForType(typ, enc.columnCollations[idx.Parts[0]])
+	if version == "" {
 		return false, nil
 	}
-	values := map[string]string{"key_encoding": version}
+	return true, setTextWeightVersion(idx, version)
+}
+
+func setTextWeightVersion(idx *IndexDef, version string) error {
+	values := make(map[string]string)
 	if idx.IndexAlgoParams != "" {
 		if err := json.Unmarshal([]byte(idx.IndexAlgoParams), &values); err != nil {
-			return false, err
+			return err
 		}
+	}
+	if version == "" {
+		delete(values, "key_encoding")
+		if len(values) == 0 {
+			idx.IndexAlgoParams = ""
+			return nil
+		}
+	} else {
+		values["key_encoding"] = version
 	}
 	params, err := catalog.IndexParamsMapToJsonString(values)
 	if err != nil {
-		return false, err
+		return err
 	}
 	idx.IndexAlgoParams = params
-	return true, nil
+	return nil
 }
 
 // AlterCopyRawUniqueIndexes preserves the physical representation of surviving
@@ -124,7 +145,11 @@ func textWeightTransform(idx *IndexDef) int {
 	if err != nil {
 		return 0
 	}
-	switch params["key_encoding"] {
+	return textWeightTransformForVersion(params["key_encoding"])
+}
+
+func textWeightTransformForVersion(version string) int {
+	switch version {
 	case unicodeCIIndexVersion:
 		return unicodeCIWeightPart
 	case generalCIIndexVersion:
@@ -133,6 +158,22 @@ func textWeightTransform(idx *IndexDef) int {
 		return binPadWeightPart
 	}
 	return 0
+}
+
+// Use the same comparison for INPLACE eligibility and COPY reconstruction.
+// An unmarked released key must remain raw even when the column is widened.
+func changedTextWeightIndexes(table *TableDef, name string, typ Type, collation string) (string, []*IndexDef) {
+	version := textWeightVersionForType(typ, collation)
+	target := textWeightTransformForVersion(version)
+	var changed []*IndexDef
+	for _, idx := range table.Indexes {
+		if len(idx.Parts) == 1 && idx.Parts[0] == name {
+			if old := textWeightTransform(idx); old != 0 && old != target {
+				changed = append(changed, idx)
+			}
+		}
+	}
+	return version, changed
 }
 
 func IsUnicodeCIIndex(idx *IndexDef) bool { return textWeightTransform(idx) == unicodeCIWeightPart }

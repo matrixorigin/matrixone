@@ -84,6 +84,51 @@ func TestDatabaseBinaryDefaultSurvivesAddColumn(t *testing.T) {
 	}
 }
 
+func TestModifyUniqueTextDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name, table, source, target string
+		algorithm                   pb.AlterTable_AlgorithmType
+		transform                   int
+	}{
+		{"inherit general", " collate utf8mb4_general_ci", "", "", pb.AlterTable_INPLACE, generalCIWeightPart},
+		{"keep override", " collate utf8mb4_general_ci", " collate utf8mb4_bin", " collate utf8mb4_bin", pb.AlterTable_INPLACE, binPadWeightPart},
+		{"drop override", " collate utf8mb4_general_ci", " collate utf8mb4_bin", "", pb.AlterTable_COPY, generalCIWeightPart},
+		{"override inherited", " collate utf8mb4_general_ci", "", " collate utf8mb4_bin", pb.AlterTable_COPY, binPadWeightPart},
+		{"same storage different weights", "", " collate utf8mb4_unicode_ci", " collate utf8mb4_general_ci", pb.AlterTable_COPY, generalCIWeightPart},
+		{"remove padding", "", " collate utf8mb4_bin", "", pb.AlterTable_COPY, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			ddl := "create table widen(id int primary key,k varchar(8)" + tc.source + ",unique key uk(k desc))" + tc.table
+			src := registerCreateTableWithIndexesForTest(t, mock, ddl, 91502)
+			src.TableDef.Createsql = ddl
+			sql := "alter table widen modify k varchar(16)" + tc.target
+			built, err := runOneStmt(mock, t, sql)
+			require.NoError(t, err)
+			alter := built.GetDdl().GetAlterTable()
+			require.Equal(t, tc.algorithm, alter.AlgorithmType)
+			require.EqualValues(t, 16, FindColumn(alter.CopyTableDef.Cols, "k").Typ.Width)
+			idx := alter.CopyTableDef.Indexes[0]
+			require.Equal(t, tc.transform, textWeightTransform(idx))
+			require.Contains(t, idx.IndexAlgoParams, `"key_part_order":"D"`)
+			if tc.algorithm == pb.AlterTable_COPY {
+				require.False(t, alter.Options.SkipIndexesCopy["uk"])
+				require.False(t, alter.Options.SkipUniqueIdxDedup["uk"])
+				_, err = runOneStmt(mock, t, sql+", algorithm=inplace")
+				require.ErrorContains(t, err, "requires ALGORITHM=COPY")
+				// A width change must not be the only reason to reject a clone.
+				sameWidth, err := runOneStmt(mock, t, "alter table widen modify k varchar(8)"+tc.target)
+				require.NoError(t, err)
+				copyPlan := sameWidth.GetDdl().GetAlterTable()
+				require.Equal(t, pb.AlterTable_COPY, copyPlan.AlgorithmType)
+				require.Equal(t, tc.transform, textWeightTransform(copyPlan.CopyTableDef.Indexes[0]))
+				require.False(t, copyPlan.Options.SkipIndexesCopy["uk"])
+				require.False(t, copyPlan.Options.SkipUniqueIdxDedup["uk"])
+			}
+		})
+	}
+}
+
 func TestUnicodeCIIndexEncoding(t *testing.T) {
 	for _, tc := range []struct {
 		collation string

@@ -83,7 +83,7 @@ func ChangeColumn(
 	}
 
 	err := updateNewColumnInTableDef(
-		cctx, tableDef, oCol, specNewColumn, spec.Position, true, pendingIndexes,
+		cctx, tableDef, oCol, specNewColumn, spec.Position, nil, true, pendingIndexes,
 	)
 	if err != nil {
 		return err
