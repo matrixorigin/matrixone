@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -915,165 +916,87 @@ func Test_CastVarcharToGeometry(t *testing.T) {
 	})
 }
 
-func initCastTestCase() []tcTemp {
-	var testCases []tcTemp
+func castCase[T any](name string, from, to types.Type, input any, want []T, nulls []bool) tcTemp {
+	return tcTemp{
+		info: name,
+		inputs: []FunctionTestInput{
+			NewFunctionTestInput(from, input, nulls),
+			NewFunctionTestInput(to, []T{}, nil),
+		},
+		expect: NewFunctionTestResult(to, false, want, nulls),
+	}
+}
 
-	// used on case.
-	f1251ToDec128, _ := types.Decimal128FromFloat64(125.1, 38, 1)
-	s01date, _ := types.ParseDateCast("2004-04-03")
-	s02date, _ := types.ParseDateCast("2021-10-03")
-	s01ts, _ := types.ParseTimestamp(time.Local, "2020-08-23 11:52:21", 6)
+// Use explicit destination values so the conversion under test never computes its own oracle.
+func numericCastCases[T types.Ints | types.UInts | types.Floats](oid types.T) []tcTemp {
+	from := oid.ToType()
+	prefix := "nullable " + strings.TrimPrefix(oid.OidString(), "T_") + " to "
+	input := []T{125, 126, 0}
+	nulls := []bool{false, false, true}
+	cases := []tcTemp{
+		castCase(prefix+"int8", from, types.T_int8.ToType(), input, []int8{125, 126, 0}, nulls),
+		castCase(prefix+"int16", from, types.T_int16.ToType(), input, []int16{125, 126, 0}, nulls),
+		castCase(prefix+"int32", from, types.T_int32.ToType(), input, []int32{125, 126, 0}, nulls),
+		castCase(prefix+"int64", from, types.T_int64.ToType(), input, []int64{125, 126, 0}, nulls),
+		castCase(prefix+"uint8", from, types.T_uint8.ToType(), input, []uint8{125, 126, 0}, nulls),
+		castCase(prefix+"uint16", from, types.T_uint16.ToType(), input, []uint16{125, 126, 0}, nulls),
+		castCase(prefix+"uint32", from, types.T_uint32.ToType(), input, []uint32{125, 126, 0}, nulls),
+		castCase(prefix+"uint64", from, types.T_uint64.ToType(), input, []uint64{125, 126, 0}, nulls),
+		castCase(prefix+"float32", from, types.T_float32.ToType(), input, []float32{125, 126, 0}, nulls),
+		castCase(prefix+"float64", from, types.T_float64.ToType(), input, []float64{125, 126, 0}, nulls),
+	}
+	if oid.IsInteger() || oid == types.T_bit {
+		cases = append(cases, castCase(prefix+"decimal128", from, types.T_decimal128.ToType(), []T{125, 0}, []types.Decimal128{{B0_63: 125}, {}}, []bool{false, true}))
+	}
+	if oid.IsInteger() {
+		cases = append(cases, castCase(prefix+"bit", from, types.T_bit.ToType(), input, []uint64{125, 126, 0}, nulls))
+	}
+	return cases
+}
 
-	castToSameTypeCases := []tcTemp{
-		// cast to same type.
-		{
-			info: "int8 to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{-23}, []bool{false}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{-23}, []bool{false}),
-		},
-		{
-			info: "int16 to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{-23}, []bool{false}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{-23}, []bool{false}),
-		},
-		{
-			info: "int32 to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{-23}, []bool{false}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{-23}, []bool{false}),
-		},
-		{
-			info: "int64 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-23}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{-23}, []bool{false}),
-		},
-		{
-			info: "uint8 to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{23}, []bool{false}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{23}, []bool{false}),
-		},
-		{
-			info: "uint16 to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{23}, []bool{false}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{23}, []bool{false}),
-		},
-		{
-			info: "uint32 to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{23}, []bool{false}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{23}, []bool{false}),
-		},
-		{
-			info: "uint64 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{23}, []bool{false}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{23}, []bool{false}),
-		},
-		{
-			info: "float32 to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{23.5}, []bool{false}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{23.5}, []bool{false}),
-		},
-		{
-			info: "float64 to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{23.5}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{23.5}, []bool{false}),
-		},
-		{
-			info: "date to date",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(),
-					[]types.Date{729848}, []bool{false}),
-				NewFunctionTestInput(types.T_date.ToType(), []types.Date{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_date.ToType(), false,
-				[]types.Date{729848}, []bool{false}),
-		},
-		{
-			info: "datetime to datetime",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_datetime.ToType(),
-					[]types.Datetime{66122056321728512}, []bool{false}),
-				NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{}, []bool{}),
-			},
-			// When casting to datetime(0), .728512 microseconds should round to next second
-			expect: NewFunctionTestResult(types.T_datetime.ToType(), false,
-				[]types.Datetime{66122056322000000}, []bool{false}),
-		},
-		{
-			info: "timestamp to timestamp",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_timestamp.ToType(),
-					[]types.Timestamp{66122026122739712}, []bool{false}),
-				NewFunctionTestInput(types.T_timestamp.ToType(), []types.Timestamp{}, []bool{}),
-			},
-			// When casting to timestamp(0), .739712 microseconds should round to next second
-			expect: NewFunctionTestResult(types.T_timestamp.ToType(), false,
-				[]types.Timestamp{66122026123000000}, []bool{false}),
-		},
-		{
-			info: "time to time",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_time.ToType(),
-					[]types.Time{661220261227}, []bool{false}),
-				NewFunctionTestInput(types.T_time.ToType(), []types.Time{}, []bool{}),
-			},
-			// When casting to time(0), .261227 microseconds should be truncated (2 < 5, no rounding)
-			expect: NewFunctionTestResult(types.T_time.ToType(), false,
-				[]types.Time{661220000000}, []bool{false}),
-		},
+func initCastTestCase(t testing.TB) []tcTemp {
+	t.Helper()
+	date1, err := types.ParseDateCast("2004-04-03")
+	require.NoError(t, err)
+	date2, err := types.ParseDateCast("2021-10-03")
+	require.NoError(t, err)
+	ts, err := types.ParseTimestamp(time.Local, "2020-08-23 11:52:21", 6)
+	require.NoError(t, err)
+
+	cases := []tcTemp{
+		castCase("int8 to int8", types.T_int8.ToType(), types.T_int8.ToType(),
+			[]int8{-23}, []int8{-23}, []bool{false}),
+		castCase("int16 to int16", types.T_int16.ToType(), types.T_int16.ToType(),
+			[]int16{-23}, []int16{-23}, []bool{false}),
+		castCase("int32 to int32", types.T_int32.ToType(), types.T_int32.ToType(),
+			[]int32{-23}, []int32{-23}, []bool{false}),
+		castCase("int64 to int64", types.T_int64.ToType(), types.T_int64.ToType(),
+			[]int64{-23}, []int64{-23}, []bool{false}),
+		castCase("uint8 to uint8", types.T_uint8.ToType(), types.T_uint8.ToType(),
+			[]uint8{23}, []uint8{23}, []bool{false}),
+		castCase("uint16 to uint16", types.T_uint16.ToType(), types.T_uint16.ToType(),
+			[]uint16{23}, []uint16{23}, []bool{false}),
+		castCase("uint32 to uint32", types.T_uint32.ToType(), types.T_uint32.ToType(),
+			[]uint32{23}, []uint32{23}, []bool{false}),
+		castCase("uint64 to uint64", types.T_uint64.ToType(), types.T_uint64.ToType(),
+			[]uint64{23}, []uint64{23}, []bool{false}),
+		castCase("float32 to float32", types.T_float32.ToType(), types.T_float32.ToType(),
+			[]float32{23.5}, []float32{23.5}, []bool{false}),
+		castCase("float64 to float64", types.T_float64.ToType(), types.T_float64.ToType(),
+			[]float64{23.5}, []float64{23.5}, []bool{false}),
+		castCase("date to date", types.T_date.ToType(), types.T_date.ToType(),
+			[]types.Date{729848}, []types.Date{729848}, []bool{false}),
+		castCase("datetime rounds to whole seconds", types.T_datetime.ToType(), types.T_datetime.ToType(),
+			[]types.Datetime{66122056321728512}, []types.Datetime{66122056322000000}, []bool{false}),
+		castCase("timestamp rounds to whole seconds", types.T_timestamp.ToType(), types.T_timestamp.ToType(),
+			[]types.Timestamp{66122026122739712}, []types.Timestamp{66122026123000000}, []bool{false}),
+		castCase("time rounds to whole seconds", types.T_time.ToType(), types.T_time.ToType(),
+			[]types.Time{661220261227}, []types.Time{661220000000}, []bool{false}),
 		{
 			info: "vecf32 to vecf32",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{{1, 2, 3}}, []bool{false}),
-				NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{{}}, []bool{}),
+				NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{{}}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_array_float32.ToType(), false, [][]float32{{1, 2, 3}}, []bool{false}),
 		},
@@ -1081,1650 +1004,152 @@ func initCastTestCase() []tcTemp {
 			info: "vecf64 to vecf64",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{{1, 2, 3}}, []bool{false}),
-				NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{{}}, []bool{}),
+				NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{{}}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_array_float64.ToType(), false, [][]float64{{1, 2, 3}}, []bool{false}),
 		},
-		{
-			info: "bit to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{23}, []bool{false}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false, []uint64{23}, []bool{false}),
-		},
-	}
-	castInt8ToOthers := []tcTemp{
-		// test cast int8 to others.
-		{
-			info: "int8 to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int8 to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int8 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int8 to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int8 to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int8 to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int8 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int8 to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int8 to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int8 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(),
-					[]int8{125, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{{B0_63: 125, B64_127: 0}, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
-		{
-			info: "int8 to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-	}
-	castInt16ToOthers := []tcTemp{
-		// test cast int16 to others.
-		{
-			info: "int16 to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int16 to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int16 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int16 to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int16 to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int16 to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int16 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int16 to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int16 to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int16 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(),
-					[]int16{125, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{{B0_63: 125, B64_127: 0}, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
-		{
-			info: "int16 to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-	}
-	castInt32ToOthers := []tcTemp{
-		// test cast int32 to others.
-		{
-			info: "int32 to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int32 to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int32 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int32 to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int32 to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int32 to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int32 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int32 to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int32 to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int32 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(),
-					[]int32{125, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{{B0_63: 125, B64_127: 0}, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
-		{
-			info: "int32 to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-	}
-	castInt64ToOthers := []tcTemp{
-		// test cast int64 to others.
-		{
-			info: "int64 to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int64 to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int64 to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int64 to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int64 to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int64 to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int64 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int64 to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int64 to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int64 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{125, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{{B0_63: 125, B64_127: 0}, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
-		{
-			info: "int64 to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "int64 to char truncates to width",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{12345}, []bool{false}),
-				NewFunctionTestInput(types.New(types.T_char, 3, 0), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_char, 3, 0), false,
-				[]string{"123"}, []bool{false}),
-		},
-	}
-	castUint8ToOthers := []tcTemp{
-		// test cast uint8 to others.
-		{
-			info: "uint8 to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint8 to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint8 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint8 to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint8 to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint8 to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint8 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint8 to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint8 to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint8 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{125, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{{B0_63: 125, B64_127: 0}, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
-		{
-			info: "uint8 to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-	}
-	castUint16ToOthers := []tcTemp{
-		// test cast uint16 to others.
-		{
-			info: "uint16 to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint16 to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint16 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint16 to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint16 to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint16 to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint16 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint16 to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint16 to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint16 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(),
-					[]uint16{125, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{{B0_63: 125, B64_127: 0}, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
-		{
-			info: "uint16 to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-	}
-	castUint32ToOthers := []tcTemp{
-		// test cast uint32 to others.
-		{
-			info: "uint32 to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint32 to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint32 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint32 to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint32 to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint32 to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint32 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint32 to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint32 to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint32 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(),
-					[]uint32{125, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{{B0_63: 125, B64_127: 0}, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
-		{
-			info: "uint32 to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-	}
-	castUint64ToOthers := []tcTemp{
-		// test cast uint64 to others.
-		{
-			info: "uint64 to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint64 to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint64 to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint64 to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint64 to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint64 to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint64 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint64 to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint64 to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "uint64 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{125, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{{B0_63: 125, B64_127: 0}, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
-		{
-			info: "uint64 to bit",
+		castCase("bit to bit", types.T_bit.ToType(), types.T_bit.ToType(),
+			[]uint64{23}, []uint64{23}, []bool{false}),
+		castCase("int64 to char truncates to width", types.T_int64.ToType(), types.New(types.T_char, 3, 0),
+			[]int64{12345}, []string{"123"}, []bool{false}),
+		{
+			info: "uint64 overflows bit(5)",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.New(types.T_bit, 5, 0), []uint64{}, []bool{}),
+				NewFunctionTestInput(types.New(types.T_bit, 5, 0), []uint64{}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_bit.ToType(), true, []uint64{}, []bool{}),
 		},
-		{
-			info: "uint64 to char truncates to width",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{12345}, []bool{false}),
-				NewFunctionTestInput(types.New(types.T_char, 3, 0), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_char, 3, 0), false,
-				[]string{"123"}, []bool{false}),
-		},
-	}
-	castFloat32ToOthers := []tcTemp{
-		// test cast float32 to others.
-		{
-			info: "float32 to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float32 to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float32 to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float32 to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float32 to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float32 to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float32 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float32 to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float32 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float32 to str type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{23.56, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_char.ToType(), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_char.ToType(), false,
-				[]string{"23.56", "126", "0"}, []bool{false, false, true}),
-		},
-		{
-			info: "float32 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(),
-					[]float32{125.1, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.New(types.T_decimal128, 8, 1), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_decimal128, 8, 1), false,
-				[]types.Decimal128{f1251ToDec128, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
-		{
-			info: "float32 to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{125.4999, 125.55555, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-	}
-	castFloat64ToOthers := []tcTemp{
-		// test cast float64 to others.
-		{
-			info: "float64 to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float64 to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float64 to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float64 to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float64 to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float64 to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float64 to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float64 to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float64 to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "float64 to str type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{23.56, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_char.ToType(), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_char.ToType(), false,
-				[]string{"23.56", "126", "0"}, []bool{false, false, true}),
-		},
-		{
-			info: "float64 to char truncates to width",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{12.34}, []bool{false}),
-				NewFunctionTestInput(types.New(types.T_char, 3, 0), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_char, 3, 0), false,
-				[]string{"12."}, []bool{false}),
-		},
-		{
-			info: "float64 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{125.1, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.New(types.T_decimal128, 8, 1), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_decimal128, 8, 1), false,
-				[]types.Decimal128{f1251ToDec128, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
-		{
-			info: "float64 to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{125.4999, 125.55555, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{125, 126, 0}, []bool{false, false, true}),
-		},
-	}
-	castStrToOthers := []tcTemp{
-		{
-			info: "str type to int8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"15", "16"}, nil),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int8.ToType(), false,
-				[]int8{15, 16}, []bool{false, false}),
-		},
-		{
-			info: "str type to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"15", "16"}, nil),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{15, 16}, []bool{false, false}),
-		},
-		{
-			info: "str type to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"15", "16"}, nil),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{15, 16}, []bool{false, false}),
-		},
-		{
-			info: "str type to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"1501", "16", ""}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1501, 16, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "str type to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"15", "16"}, nil),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{15, 16}, []bool{false, false}),
-		},
-		{
-			info: "str type to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"15", "16"}, nil),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{15, 16}, []bool{false, false}),
-		},
-		{
-			info: "str type to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"15", "16"}, nil),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{15, 16}, []bool{false, false}),
-		},
-		{
-			info: "str type to uint64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"1501", "+0012", "16", ""}, []bool{false, false, false, true}),
-				NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{1501, 12, 16, 0}, []bool{false, false, false, true}),
-		},
-		{
-			info: "str type to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"15", "  -7.5e1", "16"}, nil),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{15, -75, 16}, []bool{false, false, false}),
-		},
-		{
-			info: "str type to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"1501.12", "  +7e0", "16", ""}, []bool{false, false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{1501.12, 7, 16, 0}, []bool{false, false, false, true}),
-		},
-		{
-			info: "str type to str type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"1501.12", "16", ""}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_text.ToType(), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_text.ToType(), false,
-				[]string{"1501.12", "16", ""}, []bool{false, false, true}),
-		},
-		{
-			info: "str type to date",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"2004-04-03", "2004-04-03", "2021-10-03"},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_date.ToType(), []types.Date{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(
-				types.T_date.ToType(), false,
-				[]types.Date{
-					s01date, s01date, s02date,
-				},
-				[]bool{false, false, false}),
-		},
-		{
-			info: "str type to vecf32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"[1,2,3]", "[4,5,6]"}, nil),
-				NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_array_float32.ToType(), false, [][]float32{{1, 2, 3}, {4, 5, 6}}, []bool{false, false}),
-		},
-		{
-			info: "str type to vecf64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"[1,2,3]", "[4,5,6]"}, nil),
-				NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_array_float64.ToType(), false, [][]float64{{1, 2, 3}, {4, 5, 6}}, []bool{false, false}),
-		},
-		{
-			info: "str type to bit",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"15", "ab"}, nil),
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_bit.ToType(), false,
-				[]uint64{12597, 24930}, []bool{false, false}),
-		},
-	}
-	castDecToOthers := []tcTemp{
-		{
-			info: "decimal64 to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 10, 0),
-					[]types.Decimal64{types.Decimal64(333333000)}, nil),
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 20, 0),
-					[]types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(
-				types.New(types.T_decimal128, 20, 0), false,
-				[]types.Decimal128{{B0_63: 333333000, B64_127: 0}}, nil),
-		},
+		castCase("uint64 to char truncates to width", types.T_uint64.ToType(), types.New(types.T_char, 3, 0),
+			[]uint64{12345}, []string{"123"}, []bool{false}),
+		castCase("float32 to str type", types.T_float32.ToType(), types.T_char.ToType(),
+			[]float32{23.56, 126, 0}, []string{"23.56", "126", "0"}, []bool{false, false, true}),
+		castCase("float32 to decimal128", types.T_float32.ToType(), types.New(types.T_decimal128, 8, 1),
+			[]float32{125.1, 0}, []types.Decimal128{{B0_63: 1251}, {}}, []bool{false, true}),
+		castCase("float32 to bit", types.T_float32.ToType(), types.T_bit.ToType(),
+			[]float32{125.4999, 125.55555, 0}, []uint64{125, 126, 0}, []bool{false, false, true}),
+		castCase("float64 to str type", types.T_float64.ToType(), types.T_char.ToType(),
+			[]float64{23.56, 126, 0}, []string{"23.56", "126", "0"}, []bool{false, false, true}),
+		castCase("float64 to char truncates to width", types.T_float64.ToType(), types.New(types.T_char, 3, 0),
+			[]float64{12.34}, []string{"12."}, []bool{false}),
+		castCase("float64 to decimal128", types.T_float64.ToType(), types.New(types.T_decimal128, 8, 1),
+			[]float64{125.1, 0}, []types.Decimal128{{B0_63: 1251}, {}}, []bool{false, true}),
+		castCase("float64 to bit", types.T_float64.ToType(), types.T_bit.ToType(),
+			[]float64{125.4999, 125.55555, 0}, []uint64{125, 126, 0}, []bool{false, false, true}),
+		castCase("str type to int8", types.T_varchar.ToType(), types.T_int8.ToType(),
+			[]string{"15", "16"}, []int8{15, 16}, []bool{false, false}),
+		castCase("str type to int16", types.T_varchar.ToType(), types.T_int16.ToType(),
+			[]string{"15", "16"}, []int16{15, 16}, []bool{false, false}),
+		castCase("str type to int32", types.T_varchar.ToType(), types.T_int32.ToType(),
+			[]string{"15", "16"}, []int32{15, 16}, []bool{false, false}),
+		castCase("str type to int64", types.T_varchar.ToType(), types.T_int64.ToType(),
+			[]string{"1501", "16", ""}, []int64{1501, 16, 0}, []bool{false, false, true}),
+		castCase("str type to uint8", types.T_varchar.ToType(), types.T_uint8.ToType(),
+			[]string{"15", "16"}, []uint8{15, 16}, []bool{false, false}),
+		castCase("str type to uint16", types.T_varchar.ToType(), types.T_uint16.ToType(),
+			[]string{"15", "16"}, []uint16{15, 16}, []bool{false, false}),
+		castCase("str type to uint32", types.T_varchar.ToType(), types.T_uint32.ToType(),
+			[]string{"15", "16"}, []uint32{15, 16}, []bool{false, false}),
+		castCase("str type to uint64", types.T_varchar.ToType(), types.T_uint64.ToType(),
+			[]string{"1501", "+0012", "16", ""}, []uint64{1501, 12, 16, 0}, []bool{false, false, false, true}),
+		castCase("str type to float32", types.T_varchar.ToType(), types.T_float32.ToType(),
+			[]string{"15", "  -7.5e1", "16"}, []float32{15, -75, 16}, []bool{false, false, false}),
+		castCase("str type to float64", types.T_varchar.ToType(), types.T_float64.ToType(),
+			[]string{"1501.12", "  +7e0", "16", ""}, []float64{1501.12, 7, 16, 0}, []bool{false, false, false, true}),
+		castCase("str type to str type", types.T_varchar.ToType(), types.T_text.ToType(),
+			[]string{"1501.12", "16", ""}, []string{"1501.12", "16", ""}, []bool{false, false, true}),
+		castCase("str type to date", types.T_varchar.ToType(), types.T_date.ToType(),
+			[]string{"2004-04-03", "2004-04-03", "2021-10-03"}, []types.Date{date1, date1, date2}, []bool{false, false, false}),
+		castCase("str type to vecf32", types.T_varchar.ToType(), types.T_array_float32.ToType(),
+			[]string{"[1,2,3]", "[4,5,6]"}, [][]float32{{1, 2, 3}, {4, 5, 6}}, []bool{false, false}),
+		castCase("str type to vecf64", types.T_varchar.ToType(), types.T_array_float64.ToType(),
+			[]string{"[1,2,3]", "[4,5,6]"}, [][]float64{{1, 2, 3}, {4, 5, 6}}, []bool{false, false}),
+		castCase("str type to bit", types.T_varchar.ToType(), types.T_bit.ToType(),
+			[]string{"15", "ab"}, []uint64{12597, 24930}, []bool{false, false}),
+		castCase("decimal64 to decimal128", types.New(types.T_decimal64, 10, 0), types.New(types.T_decimal128, 20, 0),
+			[]types.Decimal64{types.Decimal64(333333000)}, []types.Decimal128{{B0_63: 333333000, B64_127: 0}}, nil),
 		{
 			info: "decimal64(10,5) to decimal64(10, 4)",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 10, 5),
-					[]types.Decimal64{types.Decimal64(33333300)}, nil),
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 10, 4),
-					[]types.Decimal64{0}, nil),
+				NewFunctionTestInput(types.New(types.T_decimal64, 10, 5), []types.Decimal64{types.Decimal64(33333300)}, nil),
+				NewFunctionTestInput(types.New(types.T_decimal64, 10, 4), []types.Decimal64{0}, nil),
 			},
-			expect: NewFunctionTestResult(
-				types.New(types.T_decimal64, 10, 4), false,
-				[]types.Decimal64{types.Decimal64(3333330)}, nil),
+			expect: NewFunctionTestResult(types.New(types.T_decimal64, 10, 4), false, []types.Decimal64{types.Decimal64(3333330)}, nil),
 		},
+		castCase("decimal64(10,5) to decimal128(20, 5)", types.New(types.T_decimal64, 10, 5), types.New(types.T_decimal128, 20, 5),
+			[]types.Decimal64{types.Decimal64(333333000)}, []types.Decimal128{{B0_63: 333333000, B64_127: 0}}, nil),
+		castCase("decimal128(20,5) to decimal128(20, 4)", types.New(types.T_decimal128, 20, 5), types.New(types.T_decimal128, 20, 4),
+			[]types.Decimal128{{B0_63: 333333000, B64_127: 0}}, []types.Decimal128{{B0_63: 33333300, B64_127: 0}}, nil),
+		castCase("decimal64 to str type", types.New(types.T_decimal64, 10, 5), types.T_varchar.ToType(),
+			[]types.Decimal64{types.Decimal64(1234)}, []string{"0.01234"}, nil),
+		castCase("decimal64 to char truncates to width", types.New(types.T_decimal64, 10, 5), types.New(types.T_char, 4, 0),
+			[]types.Decimal64{types.Decimal64(1234)}, []string{"0.01"}, nil),
+		castCase("decimal128 to str type", types.New(types.T_decimal128, 20, 2), types.T_varchar.ToType(),
+			[]types.Decimal128{{B0_63: 1234, B64_127: 0}}, []string{"12.34"}, nil),
+		castCase("date to char truncates to width", types.T_date.ToType(), types.New(types.T_char, 4, 0),
+			[]types.Date{date1}, []string{"2004"}, []bool{false}),
+		castCase("timestamp to str type", types.T_timestamp.ToType(), types.T_varchar.ToType(),
+			[]types.Timestamp{ts}, []string{"2020-08-23 11:52:21"}, nil),
+		castCase("timestamp to char truncates to width", types.T_timestamp.ToType(), types.New(types.T_char, 4, 0),
+			[]types.Timestamp{ts}, []string{"2020"}, nil),
+		castCase("vecf32 type to vecf64", types.T_array_float32.ToType(), types.T_array_float64.ToType(),
+			[][]float32{{1, 2, 3}, {4, 5, 6}}, [][]float64{{1, 2, 3}, {4, 5, 6}}, []bool{false, false}),
+		castCase("vecf64 type to vecf32", types.T_array_float64.ToType(), types.T_array_float32.ToType(),
+			[][]float64{{1, 2, 3}, {4, 5, 6}}, [][]float32{{1, 2, 3}, {4, 5, 6}}, []bool{false, false}),
 		{
-			info: "decimal64(10,5) to decimal128(20, 5)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 10, 5),
-					[]types.Decimal64{types.Decimal64(333333000)}, nil),
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 20, 5),
-					[]types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(
-				types.New(types.T_decimal128, 20, 5), false,
-				[]types.Decimal128{{B0_63: 333333000, B64_127: 0}}, nil),
-		},
-		{
-			info: "decimal128(20,5) to decimal128(20, 4)",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 20, 5),
-					[]types.Decimal128{{B0_63: 333333000, B64_127: 0}}, nil),
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 20, 4),
-					[]types.Decimal128{}, nil),
-			},
-			expect: NewFunctionTestResult(
-				types.New(types.T_decimal128, 20, 4), false,
-				[]types.Decimal128{{B0_63: 33333300, B64_127: 0}}, nil),
-		},
-		{
-			info: "decimal64 to str type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 10, 5),
-					[]types.Decimal64{types.Decimal64(1234)}, nil),
-				NewFunctionTestInput(
-					types.T_varchar.ToType(),
-					[]string{}, nil),
-			},
-			expect: NewFunctionTestResult(
-				types.T_varchar.ToType(), false,
-				[]string{"0.01234"}, nil),
-		},
-		{
-			info: "decimal64 to char truncates to width",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal64, 10, 5),
-					[]types.Decimal64{types.Decimal64(1234)}, nil),
-				NewFunctionTestInput(
-					types.New(types.T_char, 4, 0),
-					[]string{}, nil),
-			},
-			expect: NewFunctionTestResult(
-				types.New(types.T_char, 4, 0), false,
-				[]string{"0.01"}, nil),
-		},
-		{
-			info: "decimal128 to str type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.New(types.T_decimal128, 20, 2),
-					[]types.Decimal128{{B0_63: 1234, B64_127: 0}}, nil),
-				NewFunctionTestInput(
-					types.T_varchar.ToType(),
-					[]string{}, nil),
-			},
-			expect: NewFunctionTestResult(
-				types.T_varchar.ToType(), false,
-				[]string{"12.34"}, nil),
-		},
-	}
-	castDateToOthers := []tcTemp{
-		{
-			info: "date to char truncates to width",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_date.ToType(), []types.Date{s01date}, []bool{false}),
-				NewFunctionTestInput(types.New(types.T_char, 4, 0), []string{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.New(types.T_char, 4, 0), false,
-				[]string{"2004"}, []bool{false}),
-		},
-	}
-	castTimestampToOthers := []tcTemp{
-		{
-			info: "timestamp to str type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.T_timestamp.ToType(),
-					[]types.Timestamp{s01ts}, nil),
-				NewFunctionTestInput(
-					types.T_varchar.ToType(), []string{}, nil),
-			},
-			expect: NewFunctionTestResult(
-				types.T_varchar.ToType(), false,
-				[]string{"2020-08-23 11:52:21"}, nil),
-		},
-		{
-			info: "timestamp to char truncates to width",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(
-					types.T_timestamp.ToType(),
-					[]types.Timestamp{s01ts}, nil),
-				NewFunctionTestInput(
-					types.New(types.T_char, 4, 0), []string{}, nil),
-			},
-			expect: NewFunctionTestResult(
-				types.New(types.T_char, 4, 0), false,
-				[]string{"2020"}, nil),
-		},
-	}
-
-	castArrayFloat32ToOthers := []tcTemp{
-		{
-			info: "vecf32 type to vecf64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{{1, 2, 3}, {4, 5, 6}}, nil),
-				NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_array_float64.ToType(), false, [][]float64{{1, 2, 3}, {4, 5, 6}}, []bool{false, false}),
-		},
-	}
-
-	castArrayFloat64ToOthers := []tcTemp{
-		{
-			info: "vecf64 type to vecf32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_array_float64.ToType(), [][]float64{{1, 2, 3}, {4, 5, 6}}, nil),
-				NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_array_float32.ToType(), false, [][]float32{{1, 2, 3}, {4, 5, 6}}, []bool{false, false}),
-		},
-	}
-
-	castBitToOthers := []tcTemp{
-		// test cast bit to others.
-		{
-			info: "bit to int8",
+			info: "bit overflows int8",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 256, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, []bool{}),
+				NewFunctionTestInput(types.T_int8.ToType(), []int8{}, nil),
 			},
 			expect: NewFunctionTestResult(types.T_int8.ToType(), true, []int8{}, []bool{}),
 		},
-		{
-			info: "bit to int16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int16.ToType(), []int16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int16.ToType(), false,
-				[]int16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "bit to int32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int32.ToType(), []int32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int32.ToType(), false,
-				[]int32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "bit to uint8",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint8.ToType(), []uint8{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint8.ToType(), false,
-				[]uint8{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "bit to uint16",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint16.ToType(), []uint16{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint16.ToType(), false,
-				[]uint16{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "bit to uint32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_uint32.ToType(), []uint32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_uint32.ToType(), false,
-				[]uint32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "bit to int64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "bit to float32",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float32.ToType(), []float32{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float32.ToType(), false,
-				[]float32{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "bit to float64",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 126, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_float64.ToType(), false,
-				[]float64{125, 126, 0}, []bool{false, false, true}),
-		},
-		{
-			info: "bit to decimal128",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bit.ToType(), []uint64{125, 0}, []bool{false, true}),
-				NewFunctionTestInput(types.T_decimal128.ToType(), []types.Decimal128{}, []bool{}),
-			},
-			expect: NewFunctionTestResult(types.T_decimal128.ToType(), false,
-				[]types.Decimal128{{B0_63: 125, B64_127: 0}, {B0_63: 0, B64_127: 0}},
-				[]bool{false, true}),
-		},
 	}
-
-	// init the testCases
-	testCases = append(testCases, castFloat64ToOthers...)
-	testCases = append(testCases, castFloat32ToOthers...)
-	testCases = append(testCases, castStrToOthers...)
-	testCases = append(testCases, castDecToOthers...)
-	testCases = append(testCases, castDateToOthers...)
-	testCases = append(testCases, castTimestampToOthers...)
-	testCases = append(testCases, castArrayFloat32ToOthers...)
-	testCases = append(testCases, castArrayFloat64ToOthers...)
-	testCases = append(testCases, castBitToOthers...)
-	testCases = append(testCases, castToSameTypeCases...)
-	testCases = append(testCases, castInt8ToOthers...)
-	testCases = append(testCases, castInt16ToOthers...)
-	testCases = append(testCases, castInt32ToOthers...)
-	testCases = append(testCases, castInt64ToOthers...)
-	testCases = append(testCases, castUint8ToOthers...)
-	testCases = append(testCases, castUint16ToOthers...)
-	testCases = append(testCases, castUint32ToOthers...)
-	testCases = append(testCases, castUint64ToOthers...)
-
-	return testCases
+	return slices.Concat(cases,
+		numericCastCases[int8](types.T_int8),
+		numericCastCases[int16](types.T_int16),
+		numericCastCases[int32](types.T_int32),
+		numericCastCases[int64](types.T_int64),
+		numericCastCases[uint8](types.T_uint8),
+		numericCastCases[uint16](types.T_uint16),
+		numericCastCases[uint32](types.T_uint32),
+		numericCastCases[uint64](types.T_uint64),
+		numericCastCases[float32](types.T_float32),
+		numericCastCases[float64](types.T_float64),
+		numericCastCases[uint64](types.T_bit),
+	)
 }
 
 func TestCast(t *testing.T) {
-	testCases := initCastTestCase()
-
-	// do the test work.
 	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc,
-			tc.inputs, tc.expect, NewCast)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
+	defer proc.Free()
+	for _, tc := range initCastTestCase(t) {
+		t.Run(tc.info, func(t *testing.T) {
+			fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
+			ok, info := fc.RunAndFree()
+			require.True(t, ok, info)
+		})
 	}
 }
 
 func BenchmarkCast(b *testing.B) {
-	testCases := initCastTestCase()
 	proc := testutil.NewProcess(b)
-
-	b.StartTimer()
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc,
-			tc.inputs, tc.expect, NewCast)
-		_ = fcTC.BenchMarkRun()
+	defer proc.Free()
+	for _, tc := range initCastTestCase(b) {
+		b.Run(tc.info, func(b *testing.B) {
+			fc := NewFunctionTestCase(proc, tc.inputs, tc.expect, NewCast)
+			defer fc.Free()
+			for b.Loop() {
+				if err := fc.result.PreExtendAndReset(fc.fnLength); err != nil {
+					b.Fatal(err)
+				}
+				err := NewCast(fc.parameters, fc.result, proc, fc.fnLength, nil)
+				if (err != nil) != tc.expect.wantErr {
+					b.Fatalf("want error %t, got %v", tc.expect.wantErr, err)
+				}
+			}
+		})
 	}
-	b.StopTimer()
 }
 
 func Test_strToSigned_Binary(t *testing.T) {

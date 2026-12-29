@@ -1118,29 +1118,21 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 		s := vector.GenerateFunctionFixedTypeParameter[uint64](from)
 		err = bitToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	case types.T_int8:
-		s := vector.GenerateFunctionFixedTypeParameter[int8](from)
-		err = int8ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = integerToOthers[int8](execProc, from, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	case types.T_int16:
-		s := vector.GenerateFunctionFixedTypeParameter[int16](from)
-		err = int16ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = integerToOthers[int16](execProc, from, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	case types.T_int32:
-		s := vector.GenerateFunctionFixedTypeParameter[int32](from)
-		err = int32ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = integerToOthers[int32](execProc, from, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	case types.T_int64:
-		s := vector.GenerateFunctionFixedTypeParameter[int64](from)
-		err = int64ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = integerToOthers[int64](execProc, from, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	case types.T_uint8:
-		s := vector.GenerateFunctionFixedTypeParameter[uint8](from)
-		err = uint8ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = integerToOthers[uint8](execProc, from, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	case types.T_uint16:
-		s := vector.GenerateFunctionFixedTypeParameter[uint16](from)
-		err = uint16ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = integerToOthers[uint16](execProc, from, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	case types.T_uint32:
-		s := vector.GenerateFunctionFixedTypeParameter[uint32](from)
-		err = uint32ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = integerToOthers[uint32](execProc, from, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	case types.T_uint64:
-		s := vector.GenerateFunctionFixedTypeParameter[uint64](from)
-		err = uint64ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = integerToOthers[uint64](execProc, from, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	case types.T_float32:
 		s := vector.GenerateFunctionFixedTypeParameter[float32](from)
 		err = float32ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
@@ -1200,7 +1192,6 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 		s := vector.GenerateFunctionFixedTypeParameter[types.Enum](from)
 		err = enumToOthers(execProc.Ctx, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
 	default:
-		// XXX we set the function here to adapt to the BVT cases.
 		err = formatCastError(proc.Ctx, from, *toType, "")
 	}
 	return err
@@ -1441,538 +1432,60 @@ func bitToOthers(proc *process.Process,
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from %s to %s", source.GetType(), toType))
 }
 
-// although we can merge the int8ToOthers / int16ToOthers ... into intToOthers (use the generic).
-// but for extensibility, we didn't do that.
-// uint and float are the same.
-func int8ToOthers(proc *process.Process,
-	source vector.FunctionParameterWrapper[int8],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+func integerToOthers[T types.Ints | types.UInts](
+	proc *process.Process, from *vector.Vector, toType types.Type, result vector.FunctionResultWrapper,
+	length int, selectList *FunctionSelectList, strictStringWidth ...bool,
+) error {
 	ctx := proc.Ctx
-	switch toType.Oid {
-	case types.T_bool:
-		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
-	case types.T_bit:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
-	case types.T_int8:
-		rs := vector.MustFunctionResult[int8](result)
-		return rs.DupFromParameter(source, length)
-	case types.T_int16:
-		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int32:
-		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int64:
-		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint8:
-		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint16:
-		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint32:
-		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint64:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float32:
-		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float64:
-		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_decimal64:
-		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return integerToDecimal64(source, rs, length)
-	case types.T_decimal128:
-		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return integerToDecimal128(source, rs, length)
-	case types.T_decimal256:
-		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return integerToDecimal256(source, rs, length)
-	case types.T_char, types.T_varchar, types.T_blob,
-		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
-		// string type.
-		rs := vector.MustFunctionResult[types.Varlena](result)
-		return signedToStr(ctx, source, rs, length, toType, strictStringWidth...)
-	case types.T_time:
-		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(ctx, source, rs, length, selectList)
-	case types.T_timestamp:
-		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+	source := vector.GenerateFunctionFixedTypeParameter[T](from)
+	oid := from.GetType().Oid
+	if oid == toType.Oid {
+		return vector.MustFunctionResult[T](result).DupFromParameter(source, length)
 	}
-	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int8 to %s", toType))
-}
-
-func int16ToOthers(proc *process.Process,
-	source vector.FunctionParameterWrapper[int16],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
-	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
-		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, vector.MustFunctionResult[bool](result), length, selectList)
 	case types.T_bit:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, vector.MustFunctionResult[uint64](result), int(toType.Width), length, selectList)
 	case types.T_int8:
-		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[int8](result), length, selectList)
 	case types.T_int16:
-		rs := vector.MustFunctionResult[int16](result)
-		return rs.DupFromParameter(source, length)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[int16](result), length, selectList)
 	case types.T_int32:
-		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[int32](result), length, selectList)
 	case types.T_int64:
-		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[int64](result), length, selectList)
 	case types.T_uint8:
-		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[uint8](result), length, selectList)
 	case types.T_uint16:
-		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[uint16](result), length, selectList)
 	case types.T_uint32:
-		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[uint32](result), length, selectList)
 	case types.T_uint64:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[uint64](result), length, selectList)
 	case types.T_float32:
-		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[float32](result), length, selectList)
 	case types.T_float64:
-		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[float64](result), length, selectList)
 	case types.T_decimal64:
-		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return integerToDecimal64(source, rs, length)
+		return integerToDecimal64(source, vector.MustFunctionResult[types.Decimal64](result), length)
 	case types.T_decimal128:
-		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return integerToDecimal128(source, rs, length)
-	case types.T_decimal256:
-		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return integerToDecimal256(source, rs, length)
-	case types.T_char, types.T_varchar, types.T_blob,
-		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
-		// string type.
-		rs := vector.MustFunctionResult[types.Varlena](result)
-		return signedToStr(ctx, source, rs, length, toType, strictStringWidth...)
-	case types.T_time:
-		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(ctx, source, rs, length, selectList)
-	case types.T_timestamp:
-		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
-	}
-	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int16 to %s", toType))
-}
-
-func int32ToOthers(proc *process.Process,
-	source vector.FunctionParameterWrapper[int32],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
-	ctx := proc.Ctx
-	switch toType.Oid {
-	case types.T_bool:
-		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
-	case types.T_bit:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
-	case types.T_int8:
-		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int16:
-		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int32:
-		rs := vector.MustFunctionResult[int32](result)
-		return rs.DupFromParameter(source, length)
-	case types.T_int64:
-		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint8:
-		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint16:
-		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint32:
-		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint64:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float32:
-		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float64:
-		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_decimal64:
-		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return integerToDecimal64(source, rs, length)
-	case types.T_decimal128:
-		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return integerToDecimal128(source, rs, length)
-	case types.T_decimal256:
-		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return integerToDecimal256(source, rs, length)
-	case types.T_char, types.T_varchar, types.T_blob,
-		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
-		// string type.
-		rs := vector.MustFunctionResult[types.Varlena](result)
-		return signedToStr(ctx, source, rs, length, toType, strictStringWidth...)
-	case types.T_time:
-		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(ctx, source, rs, length, selectList)
-	case types.T_timestamp:
-		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
-	}
-	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int32 to %s", toType))
-}
-
-func int64ToOthers(proc *process.Process,
-	source vector.FunctionParameterWrapper[int64],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
-	ctx := proc.Ctx
-	switch toType.Oid {
-	case types.T_bool:
-		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
-	case types.T_bit:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
-	case types.T_int8:
-		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int16:
-		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int32:
-		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int64:
-		rs := vector.MustFunctionResult[int64](result)
-		return rs.DupFromParameter(source, length)
-	case types.T_uint8:
-		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint16:
-		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint32:
-		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint64:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float32:
-		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float64:
-		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_decimal64:
-		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return integerToDecimal64(source, rs, length)
-	case types.T_decimal128:
-		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return integerToDecimal128(source, rs, length)
-	case types.T_decimal256:
-		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return integerToDecimal256(source, rs, length)
+		return integerToDecimal128(source, vector.MustFunctionResult[types.Decimal128](result), length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
-		// string type.
-		rs := vector.MustFunctionResult[types.Varlena](result)
-		return signedToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return integerToStr(ctx, source, vector.MustFunctionResult[types.Varlena](result), length, toType, strictStringWidth...)
 	case types.T_time:
-		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(ctx, source, rs, length, selectList)
+		return integerToTime(ctx, source, vector.MustFunctionResult[types.Time](result), length, selectList)
 	case types.T_timestamp:
-		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+		return integerToTimestamp(source, vector.MustFunctionResult[types.Timestamp](result), length, selectList)
 	case types.T_enum:
-		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
+		// Only BIGINT and unsigned integers support a direct conversion to ENUM.
+		if oid == types.T_int64 || oid.IsUnsignedInt() {
+			return integerToEnum(ctx, source, vector.MustFunctionResult[types.Enum](result), length, selectList)
+		}
 	}
-	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int64 to %s", toType))
-}
-
-func uint8ToOthers(proc *process.Process,
-	source vector.FunctionParameterWrapper[uint8],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
-	ctx := proc.Ctx
-	switch toType.Oid {
-	case types.T_bool:
-		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
-	case types.T_bit:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
-	case types.T_int8:
-		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int16:
-		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int32:
-		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int64:
-		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint8:
-		rs := vector.MustFunctionResult[uint8](result)
-		return rs.DupFromParameter(source, length)
-	case types.T_uint16:
-		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint32:
-		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint64:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float32:
-		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float64:
-		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_decimal64:
-		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return integerToDecimal64(source, rs, length)
-	case types.T_decimal128:
-		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return integerToDecimal128(source, rs, length)
-	case types.T_decimal256:
-		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return integerToDecimal256(source, rs, length)
-	case types.T_char, types.T_varchar, types.T_blob,
-		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
-		rs := vector.MustFunctionResult[types.Varlena](result)
-		return unsignedToStr(ctx, source, rs, length, toType, strictStringWidth...)
-	case types.T_time:
-		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(ctx, source, rs, length, selectList)
-	case types.T_timestamp:
-		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
-	case types.T_enum:
-		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
-	}
-	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint8 to %s", toType))
-}
-
-func uint16ToOthers(proc *process.Process,
-	source vector.FunctionParameterWrapper[uint16],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
-	ctx := proc.Ctx
-	switch toType.Oid {
-	case types.T_bool:
-		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
-	case types.T_bit:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
-	case types.T_int8:
-		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int16:
-		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int32:
-		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int64:
-		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint8:
-		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint16:
-		rs := vector.MustFunctionResult[uint16](result)
-		return rs.DupFromParameter(source, length)
-	case types.T_uint32:
-		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint64:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float32:
-		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float64:
-		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_decimal64:
-		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return integerToDecimal64(source, rs, length)
-	case types.T_decimal128:
-		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return integerToDecimal128(source, rs, length)
-	case types.T_decimal256:
-		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return integerToDecimal256(source, rs, length)
-	case types.T_char, types.T_varchar, types.T_blob,
-		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
-		rs := vector.MustFunctionResult[types.Varlena](result)
-		return unsignedToStr(ctx, source, rs, length, toType, strictStringWidth...)
-	case types.T_time:
-		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(ctx, source, rs, length, selectList)
-	case types.T_timestamp:
-		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
-	case types.T_enum:
-		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
-	}
-	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint16 to %s", toType))
-}
-
-func uint32ToOthers(proc *process.Process,
-	source vector.FunctionParameterWrapper[uint32],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
-	ctx := proc.Ctx
-	switch toType.Oid {
-	case types.T_bool:
-		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
-	case types.T_bit:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
-	case types.T_int8:
-		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int16:
-		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int32:
-		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int64:
-		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint8:
-		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint16:
-		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint32:
-		rs := vector.MustFunctionResult[uint32](result)
-		return rs.DupFromParameter(source, length)
-	case types.T_uint64:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float32:
-		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float64:
-		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_decimal64:
-		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return integerToDecimal64(source, rs, length)
-	case types.T_decimal128:
-		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return integerToDecimal128(source, rs, length)
-	case types.T_decimal256:
-		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return integerToDecimal256(source, rs, length)
-	case types.T_char, types.T_varchar, types.T_blob,
-		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
-		rs := vector.MustFunctionResult[types.Varlena](result)
-		return unsignedToStr(ctx, source, rs, length, toType, strictStringWidth...)
-	case types.T_time:
-		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(ctx, source, rs, length, selectList)
-	case types.T_timestamp:
-		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
-	case types.T_enum:
-		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
-	}
-	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint32 to %s", toType))
-}
-
-func uint64ToOthers(proc *process.Process,
-	source vector.FunctionParameterWrapper[uint64],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
-	ctx := proc.Ctx
-	switch toType.Oid {
-	case types.T_bool:
-		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
-	case types.T_bit:
-		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
-	case types.T_int8:
-		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int16:
-		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int32:
-		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_int64:
-		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint8:
-		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint16:
-		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint32:
-		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_uint64:
-		rs := vector.MustFunctionResult[uint64](result)
-		return rs.DupFromParameter(source, length)
-	case types.T_float32:
-		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_float64:
-		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
-	case types.T_decimal64:
-		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return integerToDecimal64(source, rs, length)
-	case types.T_decimal128:
-		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return integerToDecimal128(source, rs, length)
-	case types.T_decimal256:
-		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return integerToDecimal256(source, rs, length)
-	case types.T_char, types.T_varchar, types.T_blob,
-		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
-		rs := vector.MustFunctionResult[types.Varlena](result)
-		return unsignedToStr(ctx, source, rs, length, toType, strictStringWidth...)
-	case types.T_time:
-		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(ctx, source, rs, length, selectList)
-	case types.T_timestamp:
-		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
-	case types.T_enum:
-		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
-	}
-	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint64 to %s", toType))
+	var zero T
+	return moerr.NewInternalErrorf(ctx, "unsupported cast from %T to %s", zero, toType)
 }
 
 func float32ToOthers(proc *process.Process,
@@ -3794,100 +3307,48 @@ func floatToDecimal256[T constraints.Float](
 	return nil
 }
 
-func signedToStr[T constraints.Integer](
-	ctx context.Context,
-	from vector.FunctionParameterWrapper[T],
-	to *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
-	var i uint64
-	l := uint64(length)
-	// Here cast using cast(data_type as binary[(n)]).
-	if toType.Oid == types.T_binary && toType.Scale == -1 {
-		for i = 0; i < l; i++ {
-			v, null := from.GetValue(i)
-			v1 := []byte(strconv.FormatInt(int64(v), 10))
-			if err := explicitCastToBinary(toType, v1, null, to); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	for i = 0; i < l; i++ {
+func integerToStr[T types.Ints | types.UInts](
+	ctx context.Context, from vector.FunctionParameterWrapper[T], to *vector.FunctionResult[types.Varlena],
+	length int, toType types.Type, strictStringWidth ...bool,
+) error {
+	// The longest decimal representations of int64 and uint64 both fit in 20 bytes.
+	var buf [20]byte
+	for i := range uint64(length) {
 		v, null := from.GetValue(i)
 		if null {
 			if err := to.AppendBytes(nil, true); err != nil {
 				return err
 			}
-		} else {
-			result := []byte(strconv.FormatInt(int64(v), 10))
-			if toType.Oid == types.T_binary || toType.Oid == types.T_varbinary {
-				if int32(len(result)) > toType.Width {
-					return moerr.NewDataTruncatedNoCtx("Signed", " truncated for binary/varbinary")
-				}
-			}
-			if toType.Oid == types.T_binary && len(result) < int(toType.Width) {
-				add0 := int(toType.Width) - len(result)
-				for ; add0 != 0; add0-- {
-					result = append(result, 0)
-				}
-			}
-			result = truncateCastBytesResult(result, toType, strictStringWidth...)
-			if len(result) > int(toType.Width) && toType.Oid != types.T_text && toType.Oid != types.T_blob && toType.Oid != types.T_datalink {
-				return formatDataTruncationError(ctx, from.GetSourceVector(), toType, fmt.Sprintf(
-					"%v is larger than Dest length %v", v, toType.Width), assignmentCast(strictStringWidth))
-			}
-			if err := to.AppendBytes(result, false); err != nil {
-				return err
-			}
+			continue
 		}
-	}
-	return nil
-}
-
-func unsignedToStr[T constraints.Unsigned](
-	ctx context.Context,
-	from vector.FunctionParameterWrapper[T],
-	to *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
-	var i uint64
-	l := uint64(length)
-	// Here cast using cast(data_type as binary[(n)]).
-	if toType.Oid == types.T_binary && toType.Scale == -1 {
-		for i = 0; i < l; i++ {
-			v, null := from.GetValue(i)
-			v1 := []byte(strconv.FormatUint(uint64(v), 10))
-			if err := explicitCastToBinary(toType, v1, null, to); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
-		if null {
-			if err := to.AppendBytes(nil, true); err != nil {
-				return err
-			}
+		var result []byte
+		if v < 0 {
+			result = strconv.AppendInt(buf[:0], int64(v), 10)
 		} else {
-			result := []byte(strconv.FormatUint(uint64(v), 10))
-			if toType.Oid == types.T_binary || toType.Oid == types.T_varbinary {
-				if int32(len(result)) > toType.Width {
-					return moerr.NewDataTruncatedNoCtx("Unsigned", "truncated for binary/varbinary")
-				}
-			}
-			if toType.Oid == types.T_binary && len(result) < int(toType.Width) {
-				add0 := int(toType.Width) - len(result)
-				for ; add0 != 0; add0-- {
-					result = append(result, 0)
-				}
-			}
-			result = truncateCastBytesResult(result, toType, strictStringWidth...)
-			if len(result) > int(toType.Width) && toType.Oid != types.T_text && toType.Oid != types.T_blob && toType.Oid != types.T_datalink {
-				return formatDataTruncationError(ctx, from.GetSourceVector(), toType, fmt.Sprintf(
-					"%v is larger than Dest length %v", v, toType.Width), assignmentCast(strictStringWidth))
-			}
-			if err := to.AppendBytes(result, false); err != nil {
+			result = strconv.AppendUint(buf[:0], uint64(v), 10)
+		}
+		if toType.Oid == types.T_binary && toType.Scale == -1 {
+			if err := explicitCastToBinary(toType, result, false, to); err != nil {
 				return err
 			}
+			continue
+		}
+		if (toType.Oid == types.T_binary || toType.Oid == types.T_varbinary) && int32(len(result)) > toType.Width {
+			if from.GetType().Oid.IsUnsignedInt() {
+				return moerr.NewDataTruncatedNoCtx("Unsigned", "truncated for binary/varbinary")
+			}
+			return moerr.NewDataTruncatedNoCtx("Signed", " truncated for binary/varbinary")
+		}
+		if toType.Oid == types.T_binary && len(result) < int(toType.Width) {
+			result = append(result, make([]byte, int(toType.Width)-len(result))...)
+		}
+		result = truncateCastBytesResult(result, toType, strictStringWidth...)
+		if len(result) > int(toType.Width) && toType.Oid != types.T_text && toType.Oid != types.T_blob && toType.Oid != types.T_datalink {
+			return formatDataTruncationError(ctx, from.GetSourceVector(), toType, fmt.Sprintf(
+				"%v is larger than Dest length %v", v, toType.Width), assignmentCast(strictStringWidth))
+		}
+		if err := to.AppendBytes(result, false); err != nil {
+			return err
 		}
 	}
 	return nil
