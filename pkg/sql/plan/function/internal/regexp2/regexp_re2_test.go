@@ -99,6 +99,60 @@ func TestRE2NamedAscii_Concat(t *testing.T) {
 	}
 }
 
+func TestRE2FoldedPropertyComplement(t *testing.T) {
+	for _, property := range []string{"Lu", "Ll", "Lt"} {
+		for _, tc := range []struct {
+			subject string
+			want    bool
+		}{
+			{subject: "A", want: false},
+			{subject: "a", want: false},
+			{subject: "1", want: true},
+			{subject: "!", want: true},
+		} {
+			t.Run(property+"/"+tc.subject, func(t *testing.T) {
+				r := MustCompile(`(?i)^[\P{`+property+`}]$`, RE2)
+				got, err := r.MatchString(tc.subject)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != tc.want {
+					t.Fatalf("MatchString(%q) = %v, want %v", tc.subject, got, tc.want)
+				}
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name, pattern, subject string
+		want                   bool
+	}{
+		{name: "standalone_upper_A", pattern: `(?i)^\P{Lu}$`, subject: "A", want: false},
+		{name: "standalone_upper_a", pattern: `(?i)^\P{Lu}$`, subject: "a", want: false},
+		{name: "standalone_sensitive_A", pattern: `^\P{Lu}$`, subject: "A", want: false},
+		{name: "standalone_sensitive_a", pattern: `^\P{Lu}$`, subject: "a", want: true},
+		{name: "union_A", pattern: `(?i)^[\P{Lu}[:digit:]]$`, subject: "A", want: false},
+		{name: "union_reversed_A", pattern: `(?i)^[[:digit:]\P{Lu}]$`, subject: "A", want: false},
+		{name: "union_number", pattern: `(?i)^[\P{Lu}[:digit:]]$`, subject: "1", want: true},
+		{name: "outer_negation_A", pattern: `(?i)^[^\P{Lu}\P{Ll}]$`, subject: "A", want: true},
+		{name: "outer_negation_number", pattern: `(?i)^[^\P{Lu}\P{Ll}]$`, subject: "1", want: false},
+		{name: "subtraction_A", pattern: `(?i)^[\P{Lu}-[1]]$`, subject: "A", want: false},
+		{name: "subtraction_removed", pattern: `(?i)^[\P{Lu}-[1]]$`, subject: "1", want: false},
+		{name: "subtraction_other_number", pattern: `(?i)^[\P{Lu}-[2]]$`, subject: "2", want: false},
+		{name: "subtraction_surviving_one", pattern: `(?i)^[\P{Lu}-[2]]$`, subject: "1", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := MustCompile(tc.pattern, RE2)
+			got, err := r.MatchString(tc.subject)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("MatchString(%q) = %v, want %v", tc.subject, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRE2Dollar_Singleline(t *testing.T) {
 	// PCRE allows for \n after the $ and RE2 doesn't
 	r := MustCompile(`^ac$\n`, RE2)

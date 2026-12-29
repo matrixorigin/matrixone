@@ -1394,18 +1394,106 @@ func translateRegexp2CharClass(pattern string, start, end int, binary, closed, c
 	return pattern[start:bodyStart] + body.String() + pattern[bodyEnd:end], nil
 }
 
+// translateRegexp2FoldProperties renders regexp2's Unicode binary
+// properties in the syntax understood by Go's fold parser. The surrounding
+// class applies FoldCase, so positive members need only explicit ranges. A
+// complemented member must fold the property before taking its complement;
+// folding the complement instead would admit case variants excluded by the
+// source property. Rendered members are cached only for this invocation to
+// avoid repeated table scans without shared mutable state.
+func translateRegexp2FoldProperties(body string) (string, error) {
+	var out strings.Builder
+	out.Grow(len(body))
+	members := make(map[string]string)
+	for i := 0; i < len(body); {
+		length := 1
+		if body[i] == '\\' {
+			length = regexpEscapeTokenLen(body, i)
+			if i+length > len(body) {
+				length = len(body) - i
+			}
+		}
+		token := body[i : i+length]
+		replaced := false
+		if length >= 5 && (body[i+1] == 'p' || body[i+1] == 'P') &&
+			body[i+2] == '{' && body[i+length-1] == '}' {
+			name := body[i+3 : i+length-1]
+			if table := unicode.Properties[name]; table != nil {
+				cacheKey := body[i+1 : i+length]
+				member, cached := members[cacheKey]
+				if !cached {
+					var raw strings.Builder
+					appendRegexpRE2UnicodeTable(&raw, table)
+					if raw.Len() > regexp2MaxTranslatedPatternBytes {
+						return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
+					}
+					member = raw.String()
+					if body[i+1] == 'P' {
+						// RE2 folds the members before applying the outer ^.
+						complemented, err := stdregexpsyntax.Parse(`[^`+member+`]`, stdregexpsyntax.Perl|stdregexpsyntax.FoldCase)
+						if err != nil {
+							return "", err
+						}
+						complementRanges := regexpRE2ClassRanges(complemented)
+						if complementRanges == nil && complemented.Op != stdregexpsyntax.OpCharClass {
+							return "", regexp2InvalidInputf("invalid regular expression character class")
+						}
+						var rendered strings.Builder
+						appendRegexpRE2ClassRanges(&rendered, complementRanges)
+						member = rendered.String()
+					}
+					if len(member) > regexp2MaxTranslatedPatternBytes {
+						return "", regexp2InvalidInputf("translated regular expression pattern exceeds the maximum supported size of %d bytes", regexp2MaxTranslatedPatternBytes)
+					}
+					members[cacheKey] = member
+				}
+				// A property is a set, not a range endpoint. RE2's empty
+				// set keeps a neighboring dash from binding to the first
+				// or last rune of the expansion. It also preserves the
+				// syntax error in a range such as a-\p{Dash}.
+				const boundary = `\P{Any}`
+				if i > 0 && body[i-1] == '-' {
+					if err := appendRegexpTranslatedPart(&out, boundary); err != nil {
+						return "", err
+					}
+				}
+				if err := appendRegexpTranslatedPart(&out, member); err != nil {
+					return "", err
+				}
+				if i+length < len(body) && body[i+length] == '-' {
+					if err := appendRegexpTranslatedPart(&out, boundary); err != nil {
+						return "", err
+					}
+				}
+				replaced = true
+			}
+		}
+		if !replaced {
+			if err := appendRegexpTranslatedPart(&out, token); err != nil {
+				return "", err
+			}
+		}
+		i += length
+	}
+	return out.String(), nil
+}
+
 // foldRegexp2CharClass resolves the complete class with
 // RE2's fold-then-complement rules and emits an explicit set under disabled
 // case folding. This covers outer negation and unions without asking regexp2
 // to reinterpret any complemented member. The existing output-size limit
 // bounds the rendered ranges.
 func foldRegexp2CharClass(body string, outerNegated bool) (string, error) {
+	translated, err := translateRegexp2FoldProperties(body)
+	if err != nil {
+		return "", err
+	}
 	var class strings.Builder
 	class.WriteByte('[')
 	if outerNegated {
 		class.WriteByte('^')
 	}
-	class.WriteString(body)
+	class.WriteString(translated)
 	class.WriteByte(']')
 	expr, err := stdregexpsyntax.Parse(class.String(), stdregexpsyntax.Perl|stdregexpsyntax.FoldCase)
 	if err != nil {

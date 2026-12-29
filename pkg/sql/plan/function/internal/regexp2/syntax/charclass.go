@@ -19,8 +19,9 @@ type CharSet struct {
 }
 
 type category struct {
-	negate bool
-	cat    string
+	negate      bool
+	foldedGroup bool
+	cat         string
 }
 
 type singleRange struct {
@@ -219,6 +220,11 @@ func (c CharSet) mapHashFill(buf *bytes.Buffer) {
 		} else {
 			buf.WriteByte(0)
 		}
+		if ct.foldedGroup {
+			buf.WriteByte(1)
+		} else {
+			buf.WriteByte(0)
+		}
 	}
 
 	if c.sub != nil {
@@ -246,35 +252,28 @@ func (c CharSet) CharIn(ch rune) bool {
 	//check categories if we haven't already found a range
 	if !val && len(c.categories) > 0 {
 		for _, ct := range c.categories {
-			// special categories...then unicode
-			if ct.cat == spaceCategoryText {
-				if unicode.IsSpace(ch) {
-					// we found a space so we're done
-					// negate means this is a "bad" thing
-					val = !ct.negate
-					break
-				} else if ct.negate {
-					val = true
-					break
+			matches := false
+			if ct.foldedGroup {
+				matches = unicode.Is(unicodeCategories["Lu"], ch) ||
+					unicode.Is(unicodeCategories["Ll"], ch) ||
+					unicode.Is(unicodeCategories["Lt"], ch)
+			} else {
+				switch ct.cat {
+				case spaceCategoryText:
+					matches = unicode.IsSpace(ch)
+				case wordCategoryText:
+					matches = IsWordChar(ch)
+				default:
+					matches = unicode.Is(unicodeCategories[ct.cat], ch)
 				}
-			} else if ct.cat == wordCategoryText {
-				if IsWordChar(ch) {
-					val = !ct.negate
-					break
-				} else if ct.negate {
-					val = true
-					break
-				}
-			} else if unicode.Is(unicodeCategories[ct.cat], ch) {
-				// if we're in this unicode category then we're done
-				// if negate=true on this category then we "failed" our test
-				// otherwise we're good that we found it
-				val = !ct.negate
-				break
-			} else if ct.negate {
-				val = true
-				break
 			}
+			if matches == ct.negate {
+				// A member that does not match cannot reject the union.
+				// Later positive or complemented members may still match.
+				continue
+			}
+			val = true
+			break
 		}
 	}
 
@@ -468,7 +467,7 @@ func (c *CharSet) addCategories(cats ...category) {
 	for _, ct := range cats {
 		found := false
 		for _, ct2 := range c.categories {
-			if ct.cat == ct2.cat {
+			if ct.cat == ct2.cat && ct.foldedGroup == ct2.foldedGroup {
 				if ct.negate != ct2.negate {
 					// oposite negations...this mean we just
 					// take us as anything and move on
@@ -531,11 +530,16 @@ func (c *CharSet) addCategory(categoryName string, negate, caseInsensitive bool,
 	}
 
 	if caseInsensitive && (categoryName == "Ll" || categoryName == "Lu" || categoryName == "Lt") {
-		// when RegexOptions.IgnoreCase is specified then {Ll} {Lu} and {Lt} cases should all match
+		if negate {
+			// Complement the complete folded group, not each member separately.
+			c.addCategories(category{cat: categoryName, negate: true, foldedGroup: true})
+			return
+		}
+		// Positive IgnoreCase properties match the union of all three categories.
 		c.addCategories(
-			category{cat: "Ll", negate: negate},
-			category{cat: "Lu", negate: negate},
-			category{cat: "Lt", negate: negate})
+			category{cat: "Ll"},
+			category{cat: "Lu"},
+			category{cat: "Lt"})
 	}
 	c.addCategories(category{cat: categoryName, negate: negate})
 }

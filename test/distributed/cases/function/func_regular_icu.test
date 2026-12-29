@@ -582,3 +582,28 @@ SELECT REGEXP_LIKE('b', @regexp_posix_escaped_trailing_dash, 'i') AS escaped_das
        REGEXP_LIKE('c', @regexp_posix_escaped_trailing_dash, 'i') AS escaped_dash_c_folded,
        REGEXP_LIKE('-', @regexp_posix_escaped_trailing_dash, 'i') AS escaped_dash_literal_folded,
        REGEXP_LIKE('1', @regexp_posix_escaped_trailing_dash, 'i') AS escaped_dash_digit_folded;
+SELECT REGEXP_LIKE('A', '^(?<v>[\\P{Lu}[:alpha:]])$', 'c') AS union_complement_before_alpha,
+       REGEXP_LIKE('A', '^(?<v>[[:alpha:]\\P{Lu}])$', 'c') AS union_alpha_before_complement,
+       REGEXP_LIKE('A', '^(?<v>[\\P{Lu}[:digit:]])$', 'c') AS union_complement_later_reject,
+       REGEXP_LIKE('A', '^(?<v>[^\\P{Lu}[:alpha:]])$', 'c') AS union_outer_negation,
+       REGEXP_SUBSTR('A', '^(?<v>[\\P{Lu}[:alpha:]])$', 1, 1, 'c') = 'A' AS union_substr,
+       REGEXP_INSTR('A', '^(?<v>[\\P{Lu}[:alpha:]])$', 1, 1, 0, 'c') = 1 AS union_instr,
+       REGEXP_REPLACE('A', '^(?<v>[\\P{Lu}[:alpha:]])$', '<${v}>', 1, 0, 'c') = '<A>' AS union_replace;
+SELECT REGEXP_LIKE(' ', '^(?<v>[[:upper:][:digit:]\\p{White_Space}])$', 'i') AS whitespace_folded_space,
+       REGEXP_LIKE(' ', '^(?<v>[[:upper:][:digit:]\\p{White_Space}])$', 'c') AS whitespace_sensitive_space,
+       REGEXP_LIKE(CONVERT(UNHEX('C2A0') USING utf8mb4), '^(?<v>[[:upper:][:digit:]\\p{White_Space}])$', 'i') AS whitespace_folded_nbsp,
+       REGEXP_LIKE('a', '^(?<v>[[:upper:][:digit:]\\p{White_Space}])$', 'c') AS whitespace_sensitive_lower,
+       REGEXP_LIKE('a', '^(?<v>[[:upper:][:digit:]\\p{White_Space}])$', 'i') AS whitespace_folded_lower,
+       REGEXP_LIKE('!', '^(?<v>[[:upper:][:digit:]\\p{White_Space}])$', 'i') AS whitespace_folded_reject,
+       REGEXP_LIKE(' ', '^(?<v>[[:upper:]\\P{White_Space}])$', 'i') AS whitespace_complement_space,
+       REGEXP_LIKE('!', '^(?<v>[[:upper:]\\P{White_Space}])$', 'i') AS whitespace_complement_punct,
+       REGEXP_REPLACE(' ', '^(?<v>[[:upper:][:digit:]\\p{White_Space}])$', '<${v}>', 1, 0, 'i') = '< >' AS whitespace_replace;
+SELECT REGEXP_LIKE('A', '^(?<v>[\\P{Lu}])$', 'i') AS folded_complement_upper_A,
+       REGEXP_LIKE('a', '^(?<v>[\\P{Lu}])$', 'i') AS folded_complement_upper_a,
+       REGEXP_LIKE('1', '^(?<v>[\\P{Lu}])$', 'i') AS folded_complement_upper_number,
+       REGEXP_LIKE('a', '^(?<v>[\\P{Lu}])$', 'c') AS folded_complement_sensitive_a,
+       REGEXP_LIKE('A', '^(?<v>[\\P{Lu}[:digit:]])$', 'i') AS folded_complement_union_A,
+       REGEXP_LIKE('A', '^(?<v>[[:digit:]\\P{Lu}])$', 'i') AS folded_complement_union_reversed_A,
+       REGEXP_LIKE('A', '^(?<v>[^\\P{Lu}\\P{Ll}])$', 'i') AS folded_complement_outer_A,
+       REGEXP_LIKE('2', '^(?<v>[\\P{Lu}-[2]])$', 'i') AS folded_complement_subtract_two,
+       REGEXP_LIKE('1', '^(?<v>[\\P{Lu}-[2]])$', 'i') AS folded_complement_subtract_one;
