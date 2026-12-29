@@ -263,6 +263,7 @@ func TestExecBackupRejectsIncompleteCheckpointResponse(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			err := execBackup(
 				context.Background(),
+				noCatalogPITR(),
 				"",
 				nil,
 				nil,
@@ -456,7 +457,7 @@ func TestSelectBackupObjectsFromIncrementalCheckpointOmitsHistoricalObject(t *te
 					require.Nil(t, objects)
 					require.Nil(t, loaded)
 					names := []string{"2026-10-03 00:00:00", fmt.Sprintf("%s:%d:30-0:%s:20-1", checkpointLocation, logtail.CheckpointCurrentVersion, checkpointLocation)}
-					require.ErrorIs(t, execBackup(ctx, "", broken, dst, names, 1, types.TS{}, "full", nil, nil, backupFileCopier{}), failure)
+					require.ErrorIs(t, execBackup(ctx, noCatalogPITR(), "", broken, dst, names, 1, types.TS{}, "full", nil, nil, backupFileCopier{}), failure)
 					for _, name := range []string{taeList, taeSum} {
 						_, err := dst.StatFile(ctx, name)
 						require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), err)
@@ -710,6 +711,10 @@ func TestExecBackupKeepsSnapshotRetainedObjectFromCompactedCheckpoint(t *testing
 	var calls []string
 	rt.SetGlobalVariables(runtime.InternalSQLExecutor, executor.NewMemExecutor(func(sql string) (executor.Result, error) {
 		switch {
+		case strings.HasPrefix(sql, "select pitr_length,"):
+			require.Contains(t, sql, "mo_catalog.mo_pitr {MO_TS = '20-1'}")
+			calls = append(calls, "pitr")
+			return executor.Result{}, nil
 		case sql == "select mo_ctl('dn','Backup','')":
 			calls = append(calls, "checkpoint")
 			return backupControlResponse(mp, fmt.Sprintf(`{"result":[%q]}`, strings.Join(names, ";")))
@@ -729,7 +734,7 @@ func TestExecBackupKeepsSnapshotRetainedObjectFromCompactedCheckpoint(t *testing
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrGCIsRunning), "%v", err)
 	require.Equal(t, []string{"register", "remove"}, calls)
 	require.NoError(t, BackupData(ctx, sid, src, dst, "", cfg, nil))
-	require.Equal(t, []string{"register", "remove", "register", "checkpoint", "remove"}, calls)
+	require.Equal(t, []string{"register", "remove", "register", "checkpoint", "pitr", "remove"}, calls)
 	require.Zero(t, mp.CurrNB())
 	_, compactedMeta := ioutil.TryDecodeTSRangeFile(compactedMetaName)
 	_, err = dst.StatFile(ctx, compactedMeta.GetCKPFullName())
@@ -1057,7 +1062,7 @@ func TestBackupData(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
+	err = execBackup(ctx, noCatalogPITR(), "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -1164,7 +1169,7 @@ func TestBackupData2(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
+	err = execBackup(ctx, noCatalogPITR(), "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -1235,7 +1240,7 @@ func TestBackupData3(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
+	err = execBackup(ctx, noCatalogPITR(), "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -1339,7 +1344,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 			}
 		}
 		var files []*taeFile
-		require.NoError(t, execBackup(ctx, "", opts.Fs, dstFs, locations, 1, types.TS{}, "full", &files, nil, backupFileCopier{}))
+		require.NoError(t, execBackup(ctx, noCatalogPITR(), "", opts.Fs, dstFs, locations, 1, types.TS{}, "full", &files, nil, backupFileCopier{}))
 		var backup *checkpoint.CheckpointEntry
 		metadataFiles, err := fileservice.SortedList(dstFs.List(ctx, ioutil.GetCheckpointDir()))
 		require.NoError(t, err)
@@ -1528,7 +1533,7 @@ func TestBackupData4(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
+	err = execBackup(ctx, noCatalogPITR(), "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -1662,7 +1667,7 @@ func TestBackupData5(t *testing.T) {
 			},
 		},
 	})
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
+	err = execBackup(ctx, noCatalogPITR(), "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {

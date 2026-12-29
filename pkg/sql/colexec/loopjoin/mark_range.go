@@ -27,7 +27,15 @@ import (
 
 type rangeProbe func(row int) (matched, unknown bool, err error)
 
-func newRangeProbe(proc *process.Process, cond *plan.Expr, input *batch.Batch, build []*batch.Batch) (rangeProbe, error) {
+type rangeBuildState uint8
+
+const (
+	rangeUnchecked rangeBuildState = iota
+	rangeFallback
+	rangeEligible
+)
+
+func (ctr *container) newRangeProbe(proc *process.Process, cond *plan.Expr, input *batch.Batch) (rangeProbe, error) {
 	fn, id, qualified := markComparison(cond)
 	switch id {
 	case function.LESS_THAN, function.LESS_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL:
@@ -42,20 +50,17 @@ func newRangeProbe(proc *process.Process, cond *plan.Expr, input *batch.Batch, b
 	if probe == nil {
 		return nil, nil
 	}
-	nonempty := false
-	for _, b := range build {
-		if err, canceled := vm.CancelCheck(proc); canceled {
+	// The build layout and comparison are fixed until Reset. Only cache
+	// eligibility: the probe vector and scan cursor belong to this call.
+	build := ctr.mp.GetBatches()
+	if ctr.rangeBuild == rangeUnchecked {
+		var err error
+		ctr.rangeBuild, err = checkRangeBuild(proc, key, build)
+		if err != nil {
 			return nil, err
 		}
-		if b.RowCount() == 0 {
-			continue
-		}
-		if key.vector(b, key.build) == nil {
-			return nil, nil
-		}
-		nonempty = true
 	}
-	if !nonempty {
+	if ctr.rangeBuild != rangeEligible {
 		return nil, nil
 	}
 
@@ -84,6 +89,23 @@ func newRangeProbe(proc *process.Process, cond *plan.Expr, input *batch.Batch, b
 	default:
 		return nil, nil
 	}
+}
+
+func checkRangeBuild(proc *process.Process, key markColumn, build []*batch.Batch) (rangeBuildState, error) {
+	state := rangeFallback
+	for _, b := range build {
+		if err, canceled := vm.CancelCheck(proc); canceled {
+			return rangeUnchecked, err
+		}
+		if b.RowCount() == 0 {
+			continue
+		}
+		if key.vector(b, key.build) == nil {
+			return rangeFallback, nil
+		}
+		state = rangeEligible
+	}
+	return state, nil
 }
 
 // A witness in the visited prefix proves a match. Only advance the cursor

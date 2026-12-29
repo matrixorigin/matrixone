@@ -115,7 +115,7 @@ func BackupData(
 		if err != nil {
 			return err
 		}
-		return execBackup(ctx, sid, srcFs, dstFs, fileName, int(config.Parallelism), config.BackupTs, config.BackupType, nil, globalIndex, config.copyFiles)
+		return execBackup(ctx, exec, sid, srcFs, dstFs, fileName, int(config.Parallelism), config.BackupTs, config.BackupType, nil, globalIndex, config.copyFiles)
 	})
 }
 
@@ -287,6 +287,7 @@ func (c backupFileCopier) parallelCopyData(ctx context.Context, srcFs, dstFs fil
 
 func execBackup(
 	ctx context.Context,
+	exec executor.SQLExecutor,
 	sid string,
 	srcFs, dstFs fileservice.FileService,
 	names []string,
@@ -359,6 +360,10 @@ func execBackup(
 	}
 
 	startTime := time.Now()
+	pitr, err := backupPITR(ctx, exec, start)
+	if err != nil {
+		return err
+	}
 	baseTS := ts
 	// When rewriting the checkpoint and trimming the aobject,
 	// you need to collect the atombstone in the last checkpoint
@@ -395,6 +400,9 @@ func execBackup(
 		if err != nil {
 			return err
 		}
+		if pitr != nil {
+			pitr.AddCheckpoint(key, uint32(version), oneNames)
+		}
 		oNames = append(oNames, oneNames...)
 		checkpointObjects[metaLoc] = oneNames
 		if i == len(names)-1 {
@@ -424,7 +432,7 @@ func execBackup(
 	if err != nil {
 		return err
 	}
-	files = selectBackupObjects(oNames, start, dstHave, globalIndex, retention)
+	files = selectBackupObjects(oNames, start, nil, nil, retention)
 
 	// Pin the metadata and copy the exact predecessor's history before the
 	// potentially long data copy. These root-level index objects are not part
@@ -439,6 +447,16 @@ func execBackup(
 	if err != nil {
 		return err
 	}
+
+	if pitr != nil {
+		if err := addPITRPrefix(ctx, sid, dstFs, checkpointMetaFiles, pitr, start); err != nil {
+			return err
+		}
+		if err := pitr.AddFiles(ctx, sid, srcFs, files); err != nil {
+			return err
+		}
+	}
+	markReusableBackupFiles(files, dstHave, globalIndex)
 
 	// copy data
 	taeFileList, err := copyFiles.parallelCopyData(ctx, srcFs, dstFs, files, parallelNum, gcFileMap)
@@ -847,14 +865,6 @@ func selectBackupObjects(
 				continue
 			}
 		}
-		// Check if file already exists in current backup directory
-		if dstHave[objName] {
-			oName.NeedCopy = false
-		}
-		// Check if file exists in global index (already backed up in previous backups)
-		if globalIndex != nil && globalIndex.Has(objName) {
-			oName.NeedCopy = false
-		}
 		if files[objName] == nil {
 			files[objName] = oName
 		} else {
@@ -863,7 +873,21 @@ func selectBackupObjects(
 			files[objName].NeedCopy = files[objName].NeedCopy || oName.NeedCopy
 		}
 	}
+	markReusableBackupFiles(files, dstHave, globalIndex)
 	return files
+}
+
+// Apply local resume and backup-chain reuse after all required references
+// have been collected, including the PITR replay dependencies.
+func markReusableBackupFiles(files map[string]*objectio.BackupObject, dstHave map[string]bool, globalIndex *GlobalFileIndex) {
+	if len(dstHave) == 0 && globalIndex == nil {
+		return
+	}
+	for name, file := range files {
+		if dstHave[name] || (globalIndex != nil && globalIndex.Has(name)) {
+			file.NeedCopy = false
+		}
+	}
 }
 
 // CopyCheckpointDir copy checkpoint dir from srcFs to dstFs

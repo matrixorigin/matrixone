@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -26,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -309,7 +311,7 @@ func TestRangeMarkScanBoundary(t *testing.T) {
 	probe.Vecs[0].Free(proc.Mp())
 	probe.Vecs[0] = testutil.MakeInt32Vector([]int32{7, 8, 9, 8}, nil, proc.Mp())
 	probe.SetRowCount(4)
-	fn, err := newRangeProbe(proc, markComparisonTerm(t, "<", 0, false), probe, build)
+	fn, err := join.ctr.newRangeProbe(proc, markComparisonTerm(t, "<", 0, false), probe)
 	require.NoError(t, err)
 	require.NotNil(t, fn)
 	for row, want := range []bool{true, true, false, true} {
@@ -323,12 +325,11 @@ func TestRangeMarkScanBoundary(t *testing.T) {
 func TestRangeMarkEligibilityAndCancel(t *testing.T) {
 	join, proc, _ := markProbeFixture(t, []int32{8, 6}, false)
 	probe := join.GetChildren(0).(*colexec.MockOperator).GetBatchs()[0]
-	build := join.ctr.mp.GetBatches()
 	term := markComparisonTerm(t, ">", 0, false)
 	args := term.GetF().Args
 	args[0], args[1] = args[1], args[0]
 	// build > probe. The first build batch alone cannot match 8.
-	probeFn, err := newRangeProbe(proc, term, probe, build)
+	probeFn, err := join.ctr.newRangeProbe(proc, term, probe)
 	require.NoError(t, err)
 	require.NotNil(t, probeFn)
 	matched, unknown, err := probeFn(0)
@@ -336,18 +337,64 @@ func TestRangeMarkEligibilityAndCancel(t *testing.T) {
 	require.True(t, matched)
 	require.False(t, unknown)
 	for _, expr := range []*plan.Expr{join.NonEqCond, colexec.RewriteFilterExprList([]*plan.Expr{term, join.NonEqCond})} {
-		fn, err := newRangeProbe(proc, expr, probe, build)
+		fn, err := join.ctr.newRangeProbe(proc, expr, probe)
 		require.NoError(t, err)
 		require.Nil(t, fn)
 	}
 	// Check cancellation inside the scan, after binding the inputs.
-	probeFn, err = newRangeProbe(proc, term, probe, build)
+	probeFn, err = join.ctr.newRangeProbe(proc, term, probe)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(proc.Ctx)
 	proc.Ctx = ctx
 	cancel()
 	_, _, err = probeFn(0)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestRangeMarkBuildLifetime(t *testing.T) {
+	join, proc, account := markProbeFixture(t, []int32{6, 10}, true)
+	join.NonEqCond = markComparisonTerm(t, "<", 0, true)
+	child := join.GetChildren(0).(*colexec.MockOperator)
+	// An unsupported probe batch must still fall back after a fast batch.
+	grouped := makeInt32LoopJoinBatch(proc.Mp(), []int32{6, 10})
+	grouped.Vecs[0].GetGrouping().Add(0)
+	child.WithBatchs([]*batch.Batch{grouped})
+
+	run := func(want []bool, fallback bool) {
+		t.Helper()
+		counter := &countingLoopJoinExpression{delegate: join.ctr.expr}
+		join.ctr.expr = counter
+		res, err := vm.Exec(join, proc)
+		join.ctr.expr = counter.delegate
+		require.NoError(t, err)
+		require.NotNil(t, res.Batch)
+		require.Equal(t, want, vector.MustFixedColNoTypeCheck[bool](res.Batch.Vecs[1]))
+		require.False(t, res.Batch.Vecs[1].HasNull())
+		require.Equal(t, fallback, counter.evals > 0)
+	}
+	require.NoError(t, join.Prepare(proc))
+	run([]bool{true, false}, false)
+	run([]bool{true, false}, true)
+	join.Reset(proc, false, nil)
+	require.Zero(t, account.Snapshot().Used)
+
+	// A new build has a supported first batch and an unsupported last one.
+	// The expression must handle the entire input, even the early match.
+	child.Free(proc, false, nil)
+	child.WithBatchs([]*batch.Batch{makeInt32LoopJoinBatch(proc.Mp(), []int32{1, 5, 10})})
+	build := []*batch.Batch{
+		makeInt32LoopJoinBatch(proc.Mp(), []int32{2}),
+		makeInt32LoopJoinBatch(proc.Mp(), []int32{7}),
+	}
+	build[1].Vecs[0].GetGrouping().Add(0)
+	join.ctr.mp = message.NewJoinMap(message.GroupSels{}, nil, nil, nil, build, proc.Mp())
+	join.ctr.mp.IncRef(1)
+	join.ctr.state = Probe
+	require.NoError(t, join.Prepare(proc))
+	run([]bool{true, true, false}, true)
+	res, err := vm.Exec(join, proc)
+	require.NoError(t, err)
+	require.Nil(t, res.Batch)
 }
 
 func TestRangeMarkConstantBuild(t *testing.T) {
@@ -362,7 +409,7 @@ func TestRangeMarkConstantBuild(t *testing.T) {
 		b.Vecs[0] = v
 	}
 	term := markComparisonTerm(t, "<=", 0, false)
-	fn, err := newRangeProbe(proc, term, probe, build)
+	fn, err := join.ctr.newRangeProbe(proc, term, probe)
 	require.NoError(t, err)
 	require.NotNil(t, fn)
 	for row, want := range []bool{true, true, false, false} {
@@ -375,7 +422,7 @@ func TestRangeMarkConstantBuild(t *testing.T) {
 	last := build[1]
 	last.Vecs[0].Free(proc.Mp())
 	last.Vecs[0] = vector.NewConstNull(types.T_int32.ToType(), last.RowCount(), proc.Mp())
-	fn, err = newRangeProbe(proc, term, probe, build)
+	fn, err = join.ctr.newRangeProbe(proc, term, probe)
 	require.NoError(t, err)
 	require.NotNil(t, fn)
 	for _, row := range []int{2, 0} {
