@@ -191,8 +191,10 @@ func (p *PartitionState) handleDataObjectEntry(
 		p.lastFlushTimestamp = commitTS
 	}
 
-	if objEntry.Size() == 0 || (objEntry.GetAppendable() && objEntry.DeleteTime.IsEmpty()) {
-		// CN doesn't consume the create event of appendable object
+	// A checkpoint creation row can already describe a flushed appendable
+	// object even if its drop belongs to a later checkpoint. The live
+	// logtail handlers below still filter appendable creation events.
+	if objEntry.Size() == 0 {
 		return
 	}
 
@@ -314,7 +316,8 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 	if commitTS.GT(&p.lastFlushTimestamp) {
 		p.lastFlushTimestamp = commitTS
 	}
-	if objEntry.Size() == 0 || (objEntry.GetAppendable() && objEntry.DeleteTime.IsEmpty()) {
+	// Persisted appendable tombstones follow the same rule as data objects.
+	if objEntry.Size() == 0 {
 		return
 	}
 
@@ -344,7 +347,7 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 	}
 
 	// for appendable object, gc rows when delete object
-	if !objEntry.GetAppendable() {
+	if !objEntry.GetAppendable() || objEntry.DeleteTime.IsEmpty() {
 		return
 	}
 
