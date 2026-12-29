@@ -1862,6 +1862,36 @@ func TestInsertValuesCommitKeepsTxnInstalledNewerEpoch(t *testing.T) {
 	})
 }
 
+// startBlockedInsert waits for GetColumns and returns a function that resumes
+// the insert and joins its result. Defer it as well so failed assertions unblock the worker.
+func (store *blockingGetColumnsStore) startBlockedInsert(t *testing.T, ctx context.Context, s *service, epoch uint32) func() error {
+	t.Helper()
+	input := newAutoIDVector(t)
+	started, release := store.blockNext()
+	result := make(chan error, 1)
+	go func() {
+		_, err := s.InsertValues(ctx, 0, epoch, nil, []*vector.Vector{input}, 1, 0)
+		result <- err
+	}()
+	select {
+	case <-started:
+	case err := <-result:
+		t.Fatalf("InsertValues returned before GetColumns: %v", err)
+	case <-ctx.Done():
+		close(release)
+		t.Fatal(ctx.Err())
+	}
+	return sync.OnceValue(func() error {
+		close(release)
+		select {
+		case err := <-result:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+}
+
 func TestInsertValuesRejectsOlderBuilderFinishingAfterNewerEpoch(t *testing.T) {
 	client.RunTxnTests(func(tc client.TxnClient, _ rpc.TxnSender) {
 		ctx, cancel := context.WithTimeout(defines.AttachAccountId(context.Background(), catalog.System_Account), 10*time.Second)
@@ -1874,18 +1904,12 @@ func TestInsertValuesRejectsOlderBuilderFinishingAfterNewerEpoch(t *testing.T) {
 		require.NoError(t, s.Create(ctx, 0, newTestTableDef(1), op))
 		require.NoError(t, op.Commit(ctx))
 
-		started, release := store.blockNext()
-		oldErr := make(chan error, 1)
-		go func(input *vector.Vector) {
-			_, err := s.InsertValues(ctx, 0, 7, nil, []*vector.Vector{input}, 1, 0)
-			oldErr <- err
-		}(newAutoIDVector(t))
-		<-started
+		finish := store.startBlockedInsert(t, ctx, s, 7)
+		defer finish()
 		input := newAutoIDVector(t)
 		_, err = s.InsertValues(ctx, 0, 8, nil, []*vector.Vector{input}, 1, 0)
 		require.NoError(t, err)
-		close(release)
-		require.True(t, moerr.IsMoErrCode(<-oldErr, moerr.ErrTxnNeedRetryWithDefChanged))
+		require.True(t, moerr.IsMoErrCode(finish(), moerr.ErrTxnNeedRetryWithDefChanged))
 		require.Equal(t, uint32(8), s.getTableCache(0).epoch())
 	})
 }
@@ -2070,23 +2094,17 @@ func testBlockedBuilderInvalidation(t *testing.T, closeService bool) {
 		defer cancel()
 		store := &blockingGetColumnsStore{IncrValueStore: NewMemStore()}
 		s := NewIncrService("", store, Config{CountPerAllocate: 10}).(*service)
-		if !closeService {
-			defer s.Close()
-		}
+		defer s.Close()
 		op, err := tc.New(ctx, timestamp.Timestamp{})
 		require.NoError(t, err)
 		require.NoError(t, s.Create(ctx, 0, newTestTableDef(1), op))
 		require.NoError(t, op.Commit(ctx))
 
-		started, release := store.blockNext()
-		result := make(chan error, 1)
-		go func(input *vector.Vector) {
-			_, err := s.InsertValues(ctx, 0, 8, nil, []*vector.Vector{input}, 1, 0)
-			result <- err
-		}(newAutoIDVector(t))
-		<-started
+		finish := store.startBlockedInsert(t, ctx, s, 8)
+		defer finish()
+		var closed chan struct{}
 		if closeService {
-			closed := make(chan struct{})
+			closed = make(chan struct{})
 			go func() {
 				s.Close()
 				close(closed)
@@ -2096,13 +2114,17 @@ func testBlockedBuilderInvalidation(t *testing.T, closeService bool) {
 				defer s.mu.Unlock()
 				return s.mu.closed
 			}, time.Second, time.Millisecond)
-			close(release)
-			<-closed
 		} else {
 			require.NoError(t, s.Reload(ctx, 0))
-			close(release)
 		}
-		require.True(t, moerr.IsMoErrCode(<-result, moerr.ErrTxnNeedRetryWithDefChanged))
+		require.True(t, moerr.IsMoErrCode(finish(), moerr.ErrTxnNeedRetryWithDefChanged))
+		if closeService {
+			select {
+			case <-closed:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
 		s.mu.Lock()
 		cache, installed := s.mu.tables[0]
 		_, generationExists := s.mu.generation[0]

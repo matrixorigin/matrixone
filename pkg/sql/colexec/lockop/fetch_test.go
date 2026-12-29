@@ -221,10 +221,10 @@ func TestFetchRowsSkipsPartialNull(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 
 	fixed := vector.NewVec(types.T_uint64.ToType())
+	defer fixed.Free(mp)
 	require.NoError(t, vector.AppendFixed(fixed, uint64(0), true, mp))
 	require.NoError(t, vector.AppendFixed(fixed, uint64(0), false, mp))
 	require.NoError(t, vector.AppendFixed(fixed, uint64(1), false, mp))
-	defer fixed.Free(mp)
 	fetcher := GetFetchRowsFunc(types.T_uint64.ToType())
 	packer := types.NewPacker()
 	defer packer.Close()
@@ -240,10 +240,10 @@ func TestFetchRowsSkipsPartialNull(t *testing.T) {
 	require.Equal(t, packer.Bytes(), rows[1])
 
 	text := vector.NewVec(types.T_varchar.ToType())
+	defer text.Free(mp)
 	require.NoError(t, vector.AppendBytes(text, nil, true, mp))
 	require.NoError(t, vector.AppendBytes(text, []byte{}, false, mp))
 	require.NoError(t, vector.AppendBytes(text, []byte("x"), false, mp))
-	defer text.Free(mp)
 	fetcher = GetFetchRowsFunc(types.T_varchar.ToType())
 	ok, rows, granularity = fetcher(text, packer, types.T_varchar.ToType(), 10, false, nil, nil)
 	require.True(t, ok)
