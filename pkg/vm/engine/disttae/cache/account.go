@@ -41,9 +41,11 @@ import (
 type AccountLoader func(ctx context.Context, account uint32, after timestamp.Timestamp) (AccountRows, error)
 
 // AccountRows is the catalog content of one account at a snapshot. The
-// timestamps of the items are not used.
+// timestamps of the items are not used. If Partial is set, Tables and Columns
+// hold only the tables in mo_catalog.
 type AccountRows struct {
 	At        timestamp.Timestamp
+	Partial   bool
 	Databases []*DatabaseItem
 	Tables    []*TableItem
 	Columns   map[TableItemKey]Columns
@@ -72,9 +74,12 @@ func (r *AccountRows) AddColumns(bat *batch.Batch) {
 
 type accountSet struct {
 	load   AccountLoader
+	tables TableLoader
 	limit  int64 // 0 means no limit
-	clock  atomic.Int64
-	states sync.Map // uint32 -> *accountState
+	// maxWhole is the number of tables up to which an account is loaded whole.
+	maxWhole atomic.Int64
+	clock    atomic.Int64
+	states   sync.Map // uint32 -> *accountState
 	// loads has a slot for each account that may be loading. The rows being
 	// loaded are not part of weight, so this bounds them.
 	loads chan struct{}
@@ -108,12 +113,15 @@ type accountState struct {
 	// the state has been removed from accountSet.
 	done, gone chan struct{}
 
-	// start is the oldest snapshot this account can serve. Set before loaded.
-	start timestamp.Timestamp
+	// start is the oldest snapshot this account can serve, and partial tells
+	// that tables may be missing. Set before loaded.
+	start   timestamp.Timestamp
+	partial bool
 
 	// Protected by CatalogCache.tableChange.
-	queued []accountChange
-	weight int64
+	queued     []accountChange
+	weight     int64
+	tableLoads map[TableName]*tableLoad
 }
 
 type accountChange struct {
@@ -136,8 +144,9 @@ func (p AccountPin) Release() {
 
 // LoadAccountsOnDemand makes cc hold only the accounts in use. It must be called
 // before cc is shared.
-func (cc *CatalogCache) LoadAccountsOnDemand(load AccountLoader) {
-	cc.accounts = &accountSet{load: load, limit: cc.accountBudget, loads: make(chan struct{}, maxAccountsLoading)}
+func (cc *CatalogCache) LoadAccountsOnDemand(load AccountLoader, tables TableLoader) {
+	cc.accounts = &accountSet{load: load, tables: tables, limit: cc.accountBudget, loads: make(chan struct{}, maxAccountsLoading)}
+	cc.SetMaxWholeAccountTables(maxWholeAccountTables)
 }
 
 // AcquireAccount returns when the account is loaded. Until the pin is released,
@@ -260,14 +269,15 @@ func (cc *CatalogCache) loadAccount(ctx context.Context, s *accountState, after 
 
 	// The rows are the content at rows.At. The account did not change between its
 	// last change and rows.At, so they are also the content since then.
-	cc.tableChange.RLock()
+	cc.tableChange.Lock()
+	s.partial = rows.Partial
 	s.start = after
 	for _, change := range s.queued {
 		if change.ts.LessEq(rows.At) && change.ts.Greater(s.start) {
 			s.start = change.ts
 		}
 	}
-	cc.tableChange.RUnlock()
+	cc.tableChange.Unlock()
 	if first := cc.GetStartTS().ToTimestamp(); first.Greater(s.start) {
 		s.start = first
 	}
@@ -394,9 +404,9 @@ func (cc *CatalogCache) wakeEvictor() {
 }
 
 // evictAccounts unloads the least recently used accounts until the cache is
-// within its budget, or the others are all in use. It keeps the last account:
-// if that alone exceeds the budget, unloading it would only make every use of
-// it load it again.
+// within its budget, or the others are all in use. It keeps the last account if
+// that would be loaded as a whole again: if it alone exceeds the budget,
+// unloading it would only make every use of it load it again.
 func (cc *CatalogCache) evictAccounts() {
 	set := cc.accounts
 	for set.over.Load() {
@@ -413,7 +423,7 @@ func (cc *CatalogCache) evictAccounts() {
 			}
 			return true
 		})
-		if victim == nil || loaded == 1 {
+		if victim == nil || loaded == 1 && !cc.becomesPartial(victim) {
 			return
 		}
 		if victim.users.CompareAndSwap(0, accountEvicting) {
