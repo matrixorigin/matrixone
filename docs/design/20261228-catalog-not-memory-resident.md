@@ -284,7 +284,7 @@ A table that nobody opens is not checked for merges. That is right: its objects 
 
 **7. Restart** (4.5). The start replays the object lists of the catalog tables, and all databases. Then it applies the log. The first change of a table opens it, as of the end of the last checkpoint. Loads start as soon as a transaction is read from the log, 32 at a time, while earlier transactions are applied. Only the goroutine that applies the log adds tables to the catalog, so the order stays that of the log. A table that the log creates is looked up too: the log is applied again after each restart, and the table can be in the checkpoint.
 
-All tables are replayed as before if the checkpoints do not have the whole history (see "clean and dirty"), and on a TN in replay mode. That TN applies the log of another one for an unlimited time, while the other one deletes the checkpoint that the loads need.
+All tables are replayed as before if the checkpoints do not have the whole history (see "clean and dirty"), and on a TN in replay mode. That TN applies the log of another one for an unlimited time, while the other one deletes the checkpoint that the loads need. A TN that changes from write to replay mode does not apply a log yet. When it does, it must first open all tables.
 
 **Order of work.** 4.2 is useful alone and changes no ownership: checkpoints and GC stop depending on resident tables. 4.3 adds `OpenTable` and pins with every table still resident, and compares a loaded table with the resident one in tests. 4.4 starts to unload. 4.5 removes the full load at startup.
 
@@ -308,6 +308,8 @@ SQL must be ready within 1 s of a restart, whatever the number of tables. This h
 | TN: from the end of log replay to open | 0.51 s | 4.2, 4.5, 6.2 |
 | CN: notice that the TN is ready | up to 1 s, here 0.86 s | 6.1 |
 | CN: start, bootstrap check, first login | about 0.6 s | 6.2 |
+
+With 4.5, the first two steps are gone. The TN of the mini acceptance test is open after 2.7 s instead of 4.1 s, and a CN accepts SQL 2.3 s after the containers are up instead of 4.8 s. 2.2 s of this is the log: it has the creation of 13,557 of the 169,000 relations, and each of them is opened, with 32 loads at a time. A log with changes of fewer tables needs less. Item 6.2 looks at the rest.
 
 Item 6.1 was measured alone against `main`, with 6 restarts each. The time from the end of `open-tae` on the TN until a CN noticed it went from 432 ms (21 to 951) to 19 ms (3 to 37), median and range. 50 ms is the pause between two checks, not a limit: a check that itself is slow adds its own time.
 
