@@ -16,6 +16,7 @@ package plan
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -789,6 +790,31 @@ func TestPrimaryKeyUpdatedDetectsSingleAndCompositeKeys(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, primaryKeyUpdated(tt.tableDef, tt.updateCols))
+		})
+	}
+}
+
+func TestUpdateIgnoreRepeatedTargetGeneratedColumnProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "repeated target first",
+			sql: "UPDATE IGNORE constraint_test.t_on_update_gen a, constraint_test.t_on_update_gen b, " +
+				"constraint_test.t_on_update j SET a.val=2, b.val=2, j.val=3",
+		},
+		{
+			name: "independent target first",
+			sql: "UPDATE IGNORE constraint_test.t_on_update j, constraint_test.t_on_update_gen b, " +
+				"constraint_test.t_on_update_gen a SET j.val=3, b.val=2, a.val=2",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			built := mustPlan(t, newTestOptimizer(t), tc.sql)
+			require.True(t, slices.ContainsFunc(built.GetQuery().Nodes, func(node *planpb.Node) bool {
+				return node.NodeType == planpb.Node_MULTI_UPDATE
+			}), "expected a write plan")
 		})
 	}
 }

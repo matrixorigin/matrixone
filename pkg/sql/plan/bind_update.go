@@ -3110,9 +3110,9 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignments(
 	if len(tableIDs) == 0 {
 		return lastNodeID, selectNode, selectNodeTag, nil
 	}
-	// Reserve the final-row positions needed by every alias before branching.
-	// Every physical-target branch must expose exactly the same schema to the
-	// outer UNION ALL, including columns assigned through a sibling alias.
+	// Reserve one shared final-row layout before constructing any branch.
+	// Use the effective writes (including generated and automatic columns),
+	// because the repeated-target branch composes those same contributions.
 	for _, tableID := range tableIDs {
 		targets := targetsByTableID[tableID]
 		if len(targets) < 2 {
@@ -3120,18 +3120,23 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignments(
 		}
 		updatedCols := make(map[string]struct{})
 		for _, targetIdx := range targets {
-			for colName := range dmlCtx.updateCol2Expr[targetIdx] {
+			for colName := range assignedColsByTarget[targetIdx] {
 				updatedCols[colName] = struct{}{}
 			}
 		}
+		colNames := slices.Sorted(maps.Keys(updatedCols))
 		for _, targetIdx := range targets {
 			alias := dmlCtx.aliases[targetIdx]
-			for colName := range updatedCols {
+			for _, colName := range colNames {
 				key := alias + "." + colName
 				if _, exists := newColName2Idx[key]; exists {
 					continue
 				}
-				oldPos := oldColName2Idx[key]
+				oldPos, exists := oldColName2Idx[key]
+				if !exists || oldPos < 0 || int(oldPos) >= len(selectNode.ProjectList) {
+					return 0, nil, 0, moerr.NewInternalErrorf(builder.GetContext(),
+						"missing OLD update projection for repeated target column %s", key)
+				}
 				newColName2Idx[key] = oldPos
 				oldColName2Idx[key] = int32(len(selectNode.ProjectList))
 				selectNode.ProjectList = append(
@@ -5308,12 +5313,9 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 		for _, colName := range updatedCols {
 			key := alias + "." + colName
 			targetPos, exists := newColName2Idx[key]
-			if !exists {
-				oldPos := oldColName2Idx[key]
-				oldColName2Idx[key] = int32(len(finalProject))
-				finalProject = append(finalProject, canonicalResultExpr(int32(tableDef.Name2ColIndex[colName])))
-				targetPos = oldPos
-				newColName2Idx[key] = targetPos
+			if !exists || targetPos < 0 || int(targetPos) >= len(finalProject) {
+				return 0, nil, moerr.NewInternalErrorf(builder.GetContext(),
+					"missing NEW update projection for repeated target column %s", key)
 			}
 			finalProject[targetPos] = DeepCopyExpr(finalUpdatedExprs[colName])
 		}
