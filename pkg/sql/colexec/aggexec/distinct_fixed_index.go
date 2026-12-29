@@ -391,6 +391,15 @@ func (index *distinctFixedIndex) grow(
 	return nil
 }
 
+// fitsBatch is the no-growth case of ensureCapacityFor. Check the log
+// too, since its capacity can run out before the slot table reaches 70%.
+func (index *distinctFixedIndex) fitsBatch(rows int) bool {
+	required := uint64(index.count) + uint64(rows)
+	return required <= uint64(len(index.logKeys)) && required <= math.MaxUint32 &&
+		required*distinctFixedIndexLoadDenominator <
+			uint64(len(index.slotKeys))*distinctFixedIndexLoadNumerator
+}
+
 func (index *distinctFixedIndex) ensureCapacityFor(
 	mp *mpool.MPool,
 	allocation *AllocationAccount,
