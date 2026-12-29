@@ -15,7 +15,6 @@
 package fileservice
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"io"
@@ -897,6 +896,8 @@ type cacheFill struct {
 	readyOnce sync.Once
 	endedCh   chan struct{}
 	dropped   atomic.Bool
+	// Only the winning owner's first GET or endLocked takes this permit.
+	reserved atomic.Pointer[ReadStartup]
 
 	mu          sync.Mutex
 	download    *objectDownload
@@ -1053,6 +1054,7 @@ func (p *cacheFill) waitReady(ctx context.Context) error {
 	wait := ReadWaitTrackerFromContext(ctx)
 	start := wait.Start()
 	defer wait.Stop(start)
+	p.offerStartup(ctx)
 	select {
 	case <-p.ready:
 		return nil
@@ -1135,9 +1137,12 @@ func (d *DiskCache) endLocked(p *cacheFill, err error) bool {
 		return false
 	}
 	p.done = true
+	if s := p.reserved.Swap(nil); s != nil {
+		s.release(true)
+	}
 	f := &d.prefetchObjects
 	if p.pos >= 0 {
-		heap.Remove(&f.waitingFills, p.pos)
+		f.waitingFills.remove(p)
 		if !p.isPromoted() {
 			f.queuedBytes -= p.size()
 		}
@@ -1285,7 +1290,7 @@ type prefetchObjects struct {
 	closed bool
 	// waitingFills are the fills waiting to start, in order; queuedBytes are the bytes of
 	// the waiting background fills.
-	waitingFills fillHeap
+	waitingFills fillQueue
 	queuedBytes  int64
 	fillSeq      uint64
 	// fillsMax is the most background fills of the cache run at once, 0 for the server's
@@ -1370,8 +1375,10 @@ func (d *DiskCache) closePrefetches(ctx context.Context) {
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	f.closed = true
-	for len(f.waitingFills) > 0 {
-		d.endLocked(f.waitingFills[0], nil)
+	for _, g := range f.waitingFills.groups {
+		for len(g.fills) > 0 {
+			d.endLocked(g.fills[0], nil)
+		}
 	}
 	for _, fills := range f.m {
 		for _, p := range fills {
