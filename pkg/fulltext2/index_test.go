@@ -114,3 +114,53 @@ func TestIndexPhraseAcrossSegments(t *testing.T) {
 	require.ElementsMatch(t, []any{int64(1), int64(2)}, iquery(t, idx, "quick brown fox"))
 	require.Empty(t, iquery(t, idx, "fox brown")) // not contiguous anywhere
 }
+
+// TestIndexResolveEqualRecencyTailBeatsBase verifies the #36846 defense-in-depth rule:
+// if a concurrent MERGE (base) and CDC tail flush ever share the same Recency R > 0,
+// the tail UPSERT and tail DELETE must supersede the base copy rather than silently
+// dropping the update or preserving a ghost row.
+func TestIndexResolveEqualRecencyTailBeatsBase(t *testing.T) {
+	base := buildSeg(t, "base", 101, []Doc{
+		{int64(1), []byte("alpha stale")},
+		{int64(2), []byte("beta ghost")},
+		{int64(3), []byte("gamma stay")},
+	})
+	tail := buildSeg(t, "tail-101", 101, []Doc{
+		{int64(1), []byte("alpha fresh")},
+	})
+	tail.isTail = true
+
+	// pk 2 deleted at equal recency 101; pk 1 updated at equal recency 101.
+	idx := NewIndex([]*Segment{base, tail}, map[any]int64{normalizeKey(int64(2)): 101})
+	require.Equal(t, int64(2), idx.NumDocs())
+	require.Empty(t, iquery(t, idx, "stale"), "equal-recency tail upsert must supersede base")
+	require.Equal(t, []any{int64(1)}, iquery(t, idx, "fresh"))
+	require.Empty(t, iquery(t, idx, "ghost"), "equal-recency tail delete must shadow base")
+	require.Equal(t, []any{int64(3)}, iquery(t, idx, "stay"))
+
+	// Subsequent MERGE reconstruction must also preserve the tail update and drop the deleted pk.
+	docs, err := collectLiveDocs(idx, false)
+	require.NoError(t, err)
+	require.Len(t, docs, 2)
+	byPk := make(map[int64][]string, len(docs))
+	for _, d := range docs {
+		byPk[d.Pk.(int64)] = d.Terms
+	}
+	require.Equal(t, []string{"alpha", "fresh"}, byPk[1])
+	require.NotContains(t, byPk, int64(2))
+	require.Equal(t, []string{"gamma", "stay"}, byPk[3])
+
+	// Re-insert in a higher-recency tail frame (102) stays live over delete at 101.
+	reinsert := buildSeg(t, "tail-102", 102, []Doc{
+		{int64(2), []byte("beta reborn")},
+	})
+	reinsert.isTail = true
+	idx2 := NewIndex([]*Segment{base, tail, reinsert}, map[any]int64{normalizeKey(int64(2)): 101})
+	require.Equal(t, int64(3), idx2.NumDocs())
+	require.Equal(t, []any{int64(2)}, iquery(t, idx2, "reborn"))
+
+	// Later tail delete (102) still shadows an earlier tail upsert (101).
+	idx3 := NewIndex([]*Segment{base, tail}, map[any]int64{normalizeKey(int64(1)): 102})
+	require.Empty(t, iquery(t, idx3, "fresh"))
+	require.Empty(t, iquery(t, idx3, "stale"))
+}

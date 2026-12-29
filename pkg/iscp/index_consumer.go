@@ -27,8 +27,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -141,6 +143,76 @@ func (c *IndexConsumer) validateOutputTables(ctx context.Context, accountID uint
 		}
 		if rel.GetTableID(ctx) != output.id {
 			return moerr.NewInternalErrorf(ctx, "iscp index output table %s changed", output.name)
+		}
+	}
+	return nil
+}
+
+var getLockServiceByServiceID = lockservice.GetLockServiceByServiceID
+
+// lockOutputTablesForWrite serializes a FULLTEXT2 ISCP flush against concurrent
+// MERGE / REBUILD / DDL operations before reading NextTailChunkId. ALTER TABLE
+// acquires exclusive table locks on hidden index tables in TableDef.Indexes order
+// (the same order captured in c.outputTables). Acquiring exclusive table locks in
+// that order blocks behind any in-flight MERGE and checks the table's latest commit
+// timestamp under SI: if a concurrent MERGE committed after our snapshot (whether
+// we waited on its lock or it already unlocked), abort with ErrTxnWWConflict so
+// ISCP retries on a fresh snapshot where NextTailChunkId strictly exceeds base.recency.
+func (c *IndexConsumer) lockOutputTablesForWrite(sqlproc *sqlexec.SqlProcess) error {
+	if len(c.outputTables) == 0 || sqlproc == nil {
+		return nil
+	}
+	txnOp := sqlproc.Txn()
+	if txnOp == nil || !txnOp.Txn().IsPessimistic() {
+		return nil
+	}
+	txn := txnOp.Txn()
+	serviceID := txn.LockService
+	if serviceID == "" {
+		serviceID = c.cnUUID
+	}
+	ls := getLockServiceByServiceID(serviceID)
+	if ls == nil {
+		return nil
+	}
+
+	// Both FULLTEXT2 hidden tables (storage: __mo_cpkey_col, metadata: index_id)
+	// have T_varchar primary keys; match lockop's table-lock range key encoding.
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeStringType([]byte{})
+	minKey := packer.Bytes()
+	packer.Reset()
+	packer.EncodeStringTypeMax()
+	maxKey := packer.Bytes()
+	rows := [][]byte{minKey, maxKey}
+
+	ctx := sqlproc.GetContext()
+	snapshotTS := txn.SnapshotTS
+	opts := lock.LockOptions{
+		Granularity: lock.Granularity_Range,
+		Mode:        lock.LockMode_Exclusive,
+		Policy:      lock.WaitPolicy_Wait,
+		SnapShotTs:  txnOp.CreateTS(),
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		opts.LockWaitDeadline = dl.UnixNano()
+	}
+	for _, output := range c.outputTables {
+		if txnOp.LockSkipped(output.id, opts.Mode) {
+			continue
+		}
+		result, err := ls.Lock(ctx, output.id, rows, txn.ID, opts)
+		if err != nil {
+			return err
+		}
+		if err := txnOp.AddLockTable(result.LockedOn); err != nil {
+			return err
+		}
+		if !result.Timestamp.IsEmpty() &&
+			(snapshotTS.Less(result.Timestamp) ||
+				(result.HasConflict && result.HasPrevCommit && !result.Timestamp.Less(snapshotTS))) {
+			return moerr.NewTxnWWConflict(ctx, output.id, "iscp fulltext2 output table changed concurrently")
 		}
 	}
 	return nil

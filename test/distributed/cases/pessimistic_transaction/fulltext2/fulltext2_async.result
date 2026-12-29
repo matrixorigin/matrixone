@@ -515,6 +515,64 @@ alter table src rename to src1;
 select id from src1 where match(body, title) against('green') order by id;
 id
 0
+create table ft2_merge_cdc(id bigint primary key, body text);
+insert into ft2_merge_cdc values (1, 'alpha stale'), (2, 'beta ghost'), (3, 'gamma stay');
+create fulltext2 index ftm on ft2_merge_cdc(body);
+set @ftm_store = (
+select index_table_name from mo_catalog.mo_indexes
+where name = 'ftm' and algo = 'fulltext2' and algo_table_type = 'ftv2_index'
+and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'ft2_merge_cdc')
+limit 1
+);
+set @ftm_meta = (
+select index_table_name from mo_catalog.mo_indexes
+where name = 'ftm' and algo = 'fulltext2' and algo_table_type = 'ftv2_metadata'
+and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'ft2_merge_cdc')
+limit 1
+);
+insert into ft2_merge_cdc values (4, 'delta seed');
+set @wait_ftm_sql = concat(
+'select coalesce(max(chunk_id), -1) >= 0 as ftm_seed_ready from `', database(), '`.`', @ftm_store,
+'` where index_id = ''cdc_tail'' and tag = 1'
+);
+prepare wait_ftm from @wait_ftm_sql;
+execute wait_ftm;
+➤ ftm_seed_ready[-7,1,0]  𝄀
+1
+deallocate prepare wait_ftm;
+alter table ft2_merge_cdc alter reindex ftm fulltext2 merge force_sync;
+set @capture_ftm_rec_sql = concat(
+'set @ftm_base_rec = (select coalesce(max(recency), 0) from `', database(), '`.`', @ftm_meta, '`)'
+);
+prepare capture_ftm_rec from @capture_ftm_rec_sql;
+execute capture_ftm_rec;
+deallocate prepare capture_ftm_rec;
+begin;
+update ft2_merge_cdc set body = 'alpha fresh' where id = 1;
+delete from ft2_merge_cdc where id = 2;
+commit;
+set @wait_ftm_sql = concat(
+'select coalesce(max(chunk_id), 0) > ', @ftm_base_rec,
+' as ftm_tail_newer from `', database(), '`.`', @ftm_store,
+'` where index_id = ''cdc_tail'' and tag = 1'
+);
+prepare wait_ftm from @wait_ftm_sql;
+execute wait_ftm;
+➤ ftm_tail_newer[-7,1,0]  𝄀
+1
+deallocate prepare wait_ftm;
+alter table ft2_merge_cdc alter reindex ftm fulltext2 merge force_sync;
+select id from ft2_merge_cdc where match(body) against('stale') order by id;
+id
+select id from ft2_merge_cdc where match(body) against('fresh') order by id;
+id
+1
+select id from ft2_merge_cdc where match(body) against('ghost') order by id;
+id
+select id from ft2_merge_cdc where match(body) against('stay') order by id;
+id
+3
+drop table ft2_merge_cdc;
 drop table src1;
 drop table src2;
 drop table json_null_cdc;

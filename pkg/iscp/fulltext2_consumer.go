@@ -89,6 +89,9 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 				}
 				err = c.RunTxn(ctx, r, time.Hour,
 					func(sqlproc *sqlexec.SqlProcess) (err error) {
+						if err := c.lockOutputTablesForWrite(sqlproc); err != nil {
+							return err
+						}
 						startChunk, err := fulltext2.NextTailChunkId(sqlproc, w.cfg)
 						if err != nil {
 							return err

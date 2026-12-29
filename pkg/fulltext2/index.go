@@ -80,7 +80,8 @@ func (idx *Index) resolve() {
 		for ord := 0; ord < nd; ord++ {
 			key := normalizeKey(seg.pk(int64(ord)))
 			cand := best{seg.Recency, docLoc{si, int64(ord)}}
-			if cur, ok := top[key]; !ok || cand.rec > cur.rec {
+			if cur, ok := top[key]; !ok || cand.rec > cur.rec ||
+				(cand.rec == cur.rec && seg.isTail && !idx.segments[cur.loc.si].isTail) {
 				top[key] = cand
 			}
 		}
@@ -92,8 +93,9 @@ func (idx *Index) resolve() {
 	liveLoc := make(map[any]docLoc, len(top))
 	var sumDocLen int64
 	for key, b := range top {
-		if d, ok := idx.deletes[key]; ok && b.rec < d {
-			continue // shadowed by a later delete
+		if d, ok := idx.deletes[key]; ok &&
+			(b.rec < d || (b.rec == d && d > 0 && !idx.segments[b.loc.si].isTail)) {
+			continue // shadowed by a later (or concurrent tail) delete
 		}
 		liveLoc[key] = b.loc
 		sumDocLen += int64(idx.segments[b.loc.si].docLen[b.loc.ord])
