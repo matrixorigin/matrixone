@@ -1218,13 +1218,13 @@ func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx
 	colTypes := make([]plan.Type, len(existingCols))
 	for i, c := range existingCols {
 		colNames[i] = c.Name
-		colTypes[i] = storedExprType(c.Typ)
+		colTypes[i] = c.Typ
 		colTypes[i].Table = ""
 		colTypes[i].NotNullable = false
 	}
 
 	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
-	planExpr, err := binder.BindExpr(ast, 0, false)
+	planExpr, err := binder.bindSchemaExpr(ast, false)
 	if err != nil {
 		return nil, err
 	}

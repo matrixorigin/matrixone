@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -47,6 +48,32 @@ func (b *GeneratedColBinder) enableCanonicalNameConstValueCast() {
 
 func (b *GeneratedColBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return b.baseBindExpr(astExpr, depth, isRoot)
+}
+
+// Bind comparisons with the same logical identity as a scan. Only after
+// lowering to key/compare functions can references use the storage type.
+func (b *GeneratedColBinder) bindSchemaExpr(ast tree.Expr, root bool) (*plan.Expr, error) {
+	legacy, _ := b.sysCtx.Value(legacyBinBindingKey{}).(bool)
+	for i := range b.colTypes {
+		typ := &b.colTypes[i]
+		if !legacy && hasExplicitUTF8MB4Bin(typ) && typ.EnumEncoding == types.EnumCollationLegacy {
+			typ.EnumEncoding = types.EnumCollationUTF8Bin
+		}
+	}
+	expr, err := b.BindExpr(ast, 0, root)
+	if err != nil {
+		return nil, err
+	}
+	_ = visitPlanExprTree(expr, func(node *Expr) error {
+		if hasExplicitUTF8MB4Bin(&node.Typ) {
+			node.Typ = storedExprType(node.Typ)
+			if node.Typ.EnumEncoding == types.EnumCollationUTF8Bin && !node.Typ.CollationCoercibilitySet {
+				node.Typ.EnumEncoding = types.EnumCollationLegacy
+			}
+		}
+		return nil
+	})
+	return expr, nil
 }
 
 func (b *GeneratedColBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _ bool) (*plan.Expr, error) {

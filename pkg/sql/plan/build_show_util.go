@@ -57,8 +57,15 @@ func ConstructCreateTableSQL(
 		parseCtx = ctx.GetContext()
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	columnCollations, _ := declaredColumnCollations(parseCtx, tableDef)
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, nil, false, false, true)
+	columnCollations, declared := declaredColumnCollations(parseCtx, tableDef)
+	var saved *enumDDLDefault
+	// An implicit server default rendered as explicit COLLATE would turn
+	// bytewise comparisons into PAD SPACE when rebinding schema SQL.
+	if tableDef.DefaultCharset == types.EnumCollationUTF8Bin && effectiveTextDefault(tableDef, declared) == "" &&
+		(len(tableDef.Checks) != 0 || slices.ContainsFunc(tableDef.Cols, func(c *ColDef) bool { return c.GetGeneratedCol() != nil })) {
+		saved = &declared
+	}
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, saved, false, false, true)
 }
 
 // ConstructCreateTableSQLForTruncate preserves the catalog's declarations

@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
@@ -30,18 +31,24 @@ import (
 
 // Resolve declared defaults once at CREATE time. Session collation controls
 // literals, not stored columns. An explicit charset starts a new default.
-func createTextDefault(ctx CompilerContext, db string, stmt *tree.CreateTable) string {
+func createTextDefault(ctx CompilerContext, db string, stmt *tree.CreateTable, table *TableDef) string {
 	d := enumCreateTableDefault(stmt.Options)
-	if inherited := stmt.InheritedTableDefault; inherited != nil && d.collation == "" && d.charset == "" && inherited.DefaultCharset == types.EnumCollationGeneralCI {
-		return "utf8mb4_general_ci"
+	if inherited := stmt.InheritedTableDefault; inherited != nil {
+		if inherited.DatabaseBinDefault {
+			table.FeatureFlag |= features.DatabaseBinDefault
+		}
+		return effectiveTextDefault(table, d)
 	}
-	if d.collation != "" || d.charset != "" || db == "" || stmt.InheritedTableDefault != nil || stmt.Param != nil || stmt.IcebergParam != nil || stmt.MongoDBParam != nil {
+	if d.collation != "" || d.charset != "" || db == "" || stmt.Param != nil || stmt.IcebergParam != nil || stmt.MongoDBParam != nil {
 		return strings.ToLower(d.collation)
 	}
 	if getter, ok := ctx.(databaseCreateSQLGetter); ok {
 		if sql, err := getter.GetDatabaseCreateSql(db, nil); err == nil && strings.Contains(strings.ToLower(sql), "collate") {
 			_, name, valid := sysview.ExtractDeclaredDatabaseCharsetCollation(ctx.GetContext(), sql)
 			if valid {
+				if name == "utf8mb4_bin" {
+					table.FeatureFlag |= features.DatabaseBinDefault
+				}
 				return name
 			}
 		}
@@ -56,10 +63,15 @@ func applyAlterTextDefault(ctx context.Context, table *TableDef, typ *Type, attr
 		return
 	}
 	_, d := declaredColumnCollations(ctx, table)
-	if d.collation == "" && d.charset == "" && table.DefaultCharset == types.EnumCollationGeneralCI {
-		d.collation = "utf8mb4_general_ci"
+	applyTextDefault(typ, attrs, effectiveTextDefault(table, d))
+}
+
+func effectiveTextDefault(table *TableDef, d enumDDLDefault) string {
+	if d.collation == "" && d.charset == "" &&
+		(table.FeatureFlag&features.DatabaseBinDefault != 0 || table.DefaultCharset == types.EnumCollationGeneralCI) {
+		return types.EnumCollationName(table.DefaultCharset)
 	}
-	applyTextDefault(typ, attrs, d.collation)
+	return strings.ToLower(d.collation)
 }
 
 func applyTextDefault(typ *Type, attrs []tree.ColumnAttribute, fallback string) {

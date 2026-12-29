@@ -24,6 +24,42 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDatabaseBinaryDefaultSurvivesAddColumn(t *testing.T) {
+	for _, tc := range []struct {
+		name, database string
+		transform      int
+	}{
+		{"inherited", "create database tpch collate utf8mb4_bin", binPadWeightPart},
+		{"undeclared", "create database tpch", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			mock.ctxt.GetDatabaseCreateSqlFunc = func(string, *Snapshot) (string, error) {
+				return tc.database, nil
+			}
+			const ddl = "create table pad_cols(id int primary key, a varchar(8))"
+			src, err := buildTestCreateTableStmt(mock, ddl)
+			require.NoError(t, err)
+			src.Createsql = ddl
+			registerCopyTestTable(mock, src)
+			mock.ctxt.GetDatabaseCreateSqlFunc = func(string, *Snapshot) (string, error) {
+				return "create database tpch collate utf8mb4_general_ci", nil
+			}
+			built, err := runOneStmt(mock, t, "alter table pad_cols add column b varchar(8), algorithm=copy")
+			require.NoError(t, err)
+			dst := built.GetDdl().GetAlterTable().CopyTableDef
+			dst.Name = "pad_cols"
+			registerCopyTestTable(mock, dst)
+			for _, name := range []string{"a", "b"} {
+				require.Equal(t, FindColumn(src.Cols, "a").Typ.Scale, FindColumn(dst.Cols, name).Typ.Scale, name)
+				index, err := runOneStmt(mock, t, "create unique index uk on pad_cols("+name+")")
+				require.NoError(t, err)
+				require.Equal(t, tc.transform, textWeightTransform(index.GetDdl().GetCreateIndex().GetIndex().TableDef.Indexes[0]), name)
+			}
+		})
+	}
+}
+
 func TestUnicodeCIIndexEncoding(t *testing.T) {
 	for _, tc := range []struct {
 		collation string

@@ -123,5 +123,22 @@ func TestPadSpaceTextWeights(t *testing.T) {
 		exec("alter table bin_t modify v varchar(20)")
 		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from bin_t where v='A'").Scan(&n))
 		require.Equal(t, 1, n)
+
+		exec("create database pad_space_bin default character set utf8mb4 collate utf8mb4_bin")
+		defer conn.ExecContext(ctx, "drop database pad_space_bin")
+		exec("use pad_space_bin")
+		exec("create table pairs(id int primary key, a varchar(8), g bool as (a='A') stored)")
+		exec("insert into pairs(id,a) values(1,'A '),(2,'a')")
+		var direct, generated int
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(a='A'),sum(g) from pairs").Scan(&direct, &generated))
+		require.Equal(t, []int{1, 1}, []int{direct, generated})
+		exec("alter table pairs add column b varchar(8), algorithm=copy")
+		exec("update pairs set b=a")
+		exec("create unique index uk_b on pairs(b)")
+		_, err = conn.ExecContext(ctx, "insert into pairs(id,a,b) values(3,'z','A')")
+		require.ErrorContains(t, err, "1062")
+		exec("insert into pairs(id,a,b) values(3,'A  ','z')")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from pairs where a='A' and g and (b='A' or b='z')").Scan(&n))
+		require.Equal(t, 2, n)
 	})
 }

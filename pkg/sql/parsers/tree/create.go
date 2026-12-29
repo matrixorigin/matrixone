@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
@@ -986,12 +987,14 @@ type InheritedTableDefault struct {
 	// must use the same spelling for every member of a renamed index.
 	IndexNames             map[string]string
 	TextColumns            map[string]planpb.Type
+	DatabaseBinDefault     bool
 	DefaultCharset         uint32
 	EnumUnsupportedDefault *planpb.EnumUnsupportedDefault
 }
 
 func NewInheritedTableDefault(table *planpb.TableDef) *InheritedTableDefault {
 	inherited := &InheritedTableDefault{
+		DatabaseBinDefault:     table.FeatureFlag&features.DatabaseBinDefault != 0,
 		DefaultCharset:         table.DefaultCharset,
 		EnumUnsupportedDefault: table.EnumUnsupportedDefault,
 	}

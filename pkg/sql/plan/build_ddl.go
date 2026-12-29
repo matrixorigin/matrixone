@@ -1649,7 +1649,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 
-	textDefault := createTextDefault(ctx, createTable.Database, stmt)
+	textDefault := createTextDefault(ctx, createTable.Database, stmt, createTable.TableDef)
 	// Persist the inherited database default for SHOW CREATE, LIKE and ALTER COPY.
 	if stmt.InheritedTableDefault == nil && (textDefault == "utf8mb4_general_ci" || textDefault == "utf8mb4_bin") && createTable.TableDef.EnumUnsupportedDefault == nil {
 		createTable.TableDef.DefaultCharset = uint32(types.TextCollationForName(textDefault))
@@ -2494,7 +2494,7 @@ func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, co
 		// Keep the schema ordinal when COPY adds a column after the row ID.
 		if col.Name != catalog.Row_ID {
 			colNames[i] = col.Name
-			colTypes[i] = storedExprType(col.Typ)
+			colTypes[i] = col.Typ
 		}
 	}
 
@@ -2510,7 +2510,7 @@ func bindCheckExpr(ctx context.Context, tableDef *TableDef, originSQL string, co
 
 	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
-	checkExpr, err := binder.BindExpr(canonicalExpr, 0, true)
+	checkExpr, err := binder.bindSchemaExpr(canonicalExpr, true)
 	if err != nil {
 		return nil, err
 	}
