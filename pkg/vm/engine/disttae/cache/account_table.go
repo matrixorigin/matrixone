@@ -151,9 +151,10 @@ func (cc *CatalogCache) EnsureTableID(ctx context.Context, pin AccountPin, id ui
 		return false, err
 	}
 	if found {
-		// If the table had another name at ts, then this name is newer than ts,
-		// and the result is false.
-		return cc.EnsureTable(ctx, pin, name, ts)
+		complete, err := cc.EnsureTable(ctx, pin, name, ts)
+		// Knowing the name at ts is not enough: the table may have had another
+		// name then, and this name may have belonged to another table.
+		return complete && cc.GetTableByIdAndTime(pin.state.id, 0, id, ts) != nil, err
 	}
 	return ts.GreaterEq(after) && changed().Equal(after), nil
 }

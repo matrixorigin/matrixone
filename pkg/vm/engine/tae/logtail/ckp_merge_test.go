@@ -124,6 +124,25 @@ func TestMergeManyObjects(t *testing.T) {
 	require.Equal(t, len(want), creations)
 	require.Equal(t, dropped, deletions)
 
+	// Readers find the objects of one table with the index of the checkpoint.
+	for _, table := range append(ids, unknown) {
+		reader := NewCKPReaderWithTableID_V2(CheckpointCurrentVersion, location, table, engine.CheckpointAllocator, fs)
+		require.NoError(t, reader.ReadMeta(ctx))
+		found := make(map[string]int64)
+		require.NoError(t, reader.ConsumeCheckpointWithTableID(ctx, func(_ context.Context, _ fileservice.FileService, o objectio.ObjectEntry, tombstone bool) error {
+			require.False(t, tombstone)
+			found[o.ObjectName().String()] = o.DeleteTime.Physical()
+			return nil
+		}))
+		expected := make(map[string]int64)
+		for name, o := range want {
+			if o.table == table {
+				expected[name] = o.dropped
+			}
+		}
+		require.Equal(t, expected, found)
+	}
+
 	// Errors.
 	_, err = MergeCheckpoints(ctx, types.BuildTS(400, 0), 200, []CheckpointLocation{{CheckpointVersion12, location}}, c, fs)
 	require.ErrorContains(t, err, "version 12")

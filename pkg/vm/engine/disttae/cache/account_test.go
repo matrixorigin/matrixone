@@ -262,6 +262,13 @@ func (m *accountModel) run(rnd *rand.Rand, commits int) {
 		case rnd.IntN(3) == 0:
 			m.dropTable(ts, account, "db", name)
 			delete(m.live, key)
+		case m.live[[2]int{int(account), (n + 1) % modelTables}] == nil: // rename
+			to := (n + 1) % modelTables
+			tbl.version++
+			m.live[[2]int{int(account), to}] = tbl
+			delete(m.live, key)
+			m.dropTable(ts, account, "db", name)
+			m.createTable(ts, account, modelDatabaseID(account), "db", tbl.id, fmt.Sprintf("t%d", to), tbl.version)
 		case rnd.IntN(2) == 0: // alter
 			tbl.version++
 			m.dropTable(ts, account, "db", name)
