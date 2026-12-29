@@ -11114,6 +11114,27 @@ func numericProjectionUsingColumns(
 				columns = append(columns, name)
 			}
 		}
+		if len(columns) <= 1 {
+			return columns, true
+		}
+		switch join.JoinType {
+		case "", tree.JOIN_TYPE_INNER, tree.JOIN_TYPE_LEFT, tree.JOIN_TYPE_RIGHT, tree.JOIN_TYPE_CROSS, tree.JOIN_TYPE_STRAIGHT:
+			// RIGHT has already swapped the operands in numericProjectionStarOutputs.
+			pending := make(map[string]bool, len(columns))
+			for _, name := range columns {
+				pending[name] = true
+			}
+			columns = columns[:0]
+			for _, output := range left {
+				if pending[output.name] {
+					columns = append(columns, output.name)
+					delete(pending, output.name)
+				}
+			}
+			if len(pending) != 0 {
+				return nil, false
+			}
+		}
 		return columns, true
 	}
 	if join.JoinType != tree.JOIN_TYPE_NATURAL && join.JoinType != tree.JOIN_TYPE_NATURAL_LEFT &&
@@ -18986,6 +19007,57 @@ func (builder *QueryBuilder) addBindingWithColumns(nodeID int32, alias tree.Alia
 	return nil
 }
 
+// bindUsing keeps equality predicates and errors in SQL order. Only the
+// merged columns of an unqualified star follow the chosen operand's order.
+func (builder *QueryBuilder) bindUsing(
+	ctx, left, right *BindContext, cond *tree.UsingJoinCond, joinType plan.Node_JoinType, predicates []*plan.Expr,
+) ([]*plan.Expr, error) {
+	for _, col := range cond.Cols {
+		expr, err := ctx.addUsingCol(string(col), joinType, left, right)
+		if err != nil {
+			return nil, err
+		}
+		predicates = append(predicates, expr)
+	}
+
+	using := ctx.bindingTree.using
+	if len(using) < 2 || (joinType != plan.Node_INNER && joinType != plan.Node_LEFT && joinType != plan.Node_RIGHT) {
+		return predicates, nil
+	}
+	first := left
+	if joinType == plan.Node_RIGHT {
+		first = right
+	}
+	accountID, err := builder.compCtx.GetAccountId()
+	if err != nil {
+		return nil, err
+	}
+	_, names, _, err := first.unfoldStar(builder.GetContext(), "", accountID == catalog.System_Account)
+	if err != nil {
+		return nil, err
+	}
+	pending := make(map[string]NameTuple, len(using))
+	for _, key := range using {
+		pending[key.col] = key
+	}
+	ordered := make([]NameTuple, 0, len(using))
+	for _, name := range names {
+		name = strings.ToLower(name)
+		if key, ok := pending[name]; ok {
+			ordered = append(ordered, key)
+			delete(pending, name)
+		}
+	}
+	// A bound key can be hidden from the operand's star.
+	for _, key := range using {
+		if _, ok := pending[key.col]; ok {
+			ordered = append(ordered, key)
+		}
+	}
+	ctx.bindingTree.using = ordered
+	return predicates, nil
+}
+
 // naturalJoinUsingColumns follows the operands' visible schemas, not their
 // underlying bindings: a nested USING/NATURAL join has already merged and
 // reordered its common columns. RIGHT JOIN treats its preserved operand first.
@@ -19123,12 +19195,9 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 					}
 				}
 			case *tree.UsingJoinCond:
-				for _, col := range cond.Cols {
-					filter, err := ctx.addUsingCol(string(col), joinType, leftCtx, rightCtx)
-					if err != nil {
-						return 0, err
-					}
-					filters = append(filters, filter)
+				filters, err = builder.bindUsing(ctx, leftCtx, rightCtx, cond, joinType, filters)
+				if err != nil {
+					return 0, err
 				}
 			default:
 				if tbl.JoinType == tree.JOIN_TYPE_NATURAL || tbl.JoinType == tree.JOIN_TYPE_NATURAL_LEFT {
@@ -19281,12 +19350,9 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 				node.OnList = append(node.OnList, expr)
 			}
 		} else {
-			for _, col := range cond.Cols {
-				expr, err := ctx.addUsingCol(string(col), joinType, leftCtx, rightCtx)
-				if err != nil {
-					return 0, err
-				}
-				node.OnList = append(node.OnList, expr)
+			node.OnList, err = builder.bindUsing(ctx, leftCtx, rightCtx, cond, joinType, node.OnList)
+			if err != nil {
+				return 0, err
 			}
 		}
 	default:
