@@ -49,18 +49,20 @@ func totalProbePrefix(expr *planpb.Expr) bool {
 	return function.IsGeneralCIPrefixPattern([]byte(lit.GetSval()))
 }
 
-// pushdownProbePrefix replaces a string crossing a shuffle with the only
+// WithProbePrefix replaces a string crossing a shuffle with the only
 // value consumed from it, a nullable CASE condition. The join still supplies
 // all matching rows, including duplicates. Leave the entire SUM and its
-// decimal arithmetic above the join.
-func pushdownProbePrefix(q *planpb.Query) {
-	if len(q.Steps) != 1 || len(q.LocalRuntimeFilterDomains) != 1 || q.Correlation != nil {
-		return
+// decimal arithmetic above the join. Call only for a scheduled local query
+// with join-build filter support. The three changed owners are private to
+// this compilation, so a distributed retry still sees the original query.
+func WithProbePrefix(q *planpb.Query) *planpb.Query {
+	if q.GetStmtType() != planpb.Query_SELECT || len(q.Steps) != 1 || len(q.LocalRuntimeFilterDomains) != 1 || q.Correlation != nil {
+		return q
 	}
 	domain := q.LocalRuntimeFilterDomains[0]
 	if domain == nil || len(domain.Targets) != 1 || domain.Targets[0] == nil ||
 		domain.SourceScanNodeId < 0 || int(domain.SourceScanNodeId) >= len(q.Nodes) {
-		return
+		return q
 	}
 	joinID, target := domain.SourceScanNodeId, domain.Targets[0]
 	join := q.Nodes[joinID]
@@ -68,31 +70,35 @@ func pushdownProbePrefix(q *planpb.Query) {
 		join.IsRightJoin || len(join.Children) != 2 || join.Children[0] != target.ScanNodeId ||
 		target.ScanNodeId < 0 || int(target.ScanNodeId) >= len(q.Nodes) ||
 		!probePrefixShuffle(join) || !groupExpressionHasHashKey(join.OnList) {
-		return
+		return q
 	}
-	// The join-build domain was just derived on an unshared tree. The probe
-	// applies it before projecting. Estimate survivors from build coverage,
-	// and only move LIKE if we expect no increase in the number of calls.
+	// The local scan applies its join-build domain before projecting.
+	// Estimate survivors from build coverage and only move LIKE if we
+	// expect no increase in the number of calls.
 	probe := q.Nodes[target.ScanNodeId]
 	rows := max(join.Stats.HashmapStats.HashmapSize, domain.BuildRows)
 	if probe.GetNodeType() != planpb.Node_TABLE_SCAN || !groupExpressionOrdinaryNode(probe) ||
 		!finitePositive(rows) || !ValidLocalDomainNDV(target.ProbeNdv) ||
 		!finitePositive(probe.GetStats().GetOutcnt()) || !finitePositive(join.Stats.Outcnt) ||
 		probe.Stats.Outcnt/target.ProbeNdv > join.Stats.Outcnt/rows {
-		return
+		return q
+	}
+	// A cached annotation does not by itself prove a single owner.
+	if len(ValidLocalRuntimeFilterDomains(q)) != 1 {
+		return q
 	}
 	aggID := planParents(q)[joinID]
 	if aggID < 0 {
-		return
+		return q
 	}
 	agg := q.Nodes[aggID]
 	if agg.NodeType != planpb.Node_AGG || len(agg.Children) != 1 || !groupExpressionOrdinaryNode(agg) {
-		return
+		return q
 	}
 	for _, node := range []*planpb.Node{join, probe} {
 		for _, expr := range node.ProjectList {
 			if expr.GetCol() == nil || expr.PreparedNumeric != nil || expr.AuxId < 0 {
-				return
+				return q
 			}
 		}
 	}
@@ -124,10 +130,10 @@ func pushdownProbePrefix(q *planpb.Query) {
 		// Each replaced column must have just the one known reference,
 		// including ON, other aggregates, and hidden provenance.
 		if uses, ok := groupExpressionReferences(join, 0, col.ColPos); !ok || uses != 1 {
-			return
+			return q
 		}
 		if uses, ok := groupExpressionReferences(agg, 0, outPos); !ok || uses != 1 {
-			return
+			return q
 		}
 
 		j, a, p := *join, *agg, *probe
@@ -146,10 +152,11 @@ func pushdownProbePrefix(q *planpb.Query) {
 		next.Nodes = slices.Clone(q.Nodes)
 		next.Nodes[aggID], next.Nodes[joinID], next.Nodes[target.ScanNodeId] = &a, &j, &p
 		if len(ValidLocalRuntimeFilterDomains(&next)) == 1 {
-			agg.AggList, join.ProjectList, probe.ProjectList = a.AggList, j.ProjectList, p.ProjectList
+			return &next
 		}
-		return
+		return q
 	}
+	return q
 }
 
 // The matching, expression-free specs are the shuffle dependency created by

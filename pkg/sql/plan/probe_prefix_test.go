@@ -82,6 +82,11 @@ func TestOptimizeProbePrefix(t *testing.T) {
 	require.NoError(t, restored.Unmarshal(wire))
 	require.True(t, proto.Equal(q, restored))
 	require.Len(t, ValidLocalRuntimeFilterDomains(restored), 1)
+	logical := restored
+	restored = WithProbePrefix(logical)
+	require.NotSame(t, logical, restored)
+	require.True(t, proto.Equal(q, logical), "placement must not change the logical plan")
+	require.Len(t, ValidLocalRuntimeFilterDomains(restored), 1)
 	domain := restored.LocalRuntimeFilterDomains[0]
 	join := restored.Nodes[domain.SourceScanNodeId]
 	scan := restored.Nodes[domain.Targets[0].ScanNodeId]
@@ -105,6 +110,9 @@ func TestOptimizeProbePrefix(t *testing.T) {
 	}{{"SaLe%", "prepare"}, {"SaLe%", "deferred"}, {"Sa_e%", "direct"}} {
 		t.Run(tc.mode, func(t *testing.T) {
 			q := prefixGuardPlan(t, tc.pattern, tc.mode)
+			if tc.mode == "direct" {
+				require.Same(t, q, WithProbePrefix(q))
+			}
 			for _, node := range q.Nodes {
 				if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef.Name == "part" {
 					require.NotNil(t, node.ProjectList[1].GetCol())
@@ -116,21 +124,8 @@ func TestOptimizeProbePrefix(t *testing.T) {
 	}
 }
 
-// Start from the actual unoptimized aggregate. Only the pattern changes from
-// a wildcard to a literal prefix of the same width.
-func probePrefixCandidate(t *testing.T) *planpb.Query {
-	t.Helper()
-	q := prefixGuardPlan(t, "Sa_e%", "direct")
-	require.Len(t, ValidLocalRuntimeFilterDomains(q), 1)
-	agg := q.Nodes[planParents(q)[q.LocalRuntimeFilterDomains[0].SourceScanNodeId]]
-	guard := agg.AggList[0].GetF().Args[0].GetF().Args[0]
-	guard.GetF().Args[1].GetLit().Value = &planpb.Literal_Sval{Sval: "SaLe%"}
-	require.True(t, totalProbePrefix(guard))
-	return q
-}
-
 func TestProbePrefixFallback(t *testing.T) {
-	base := probePrefixCandidate(t)
+	base := prefixGuardPlan(t, "SaLe%", "direct")
 	for _, name := range []string{
 		"other sum", "join key", "hidden reference", "alias", "real filter", "shared probe",
 		"missing domain", "stale domain", "missing stats", "missing ndv", "overestimate", "binary", "unicode", "collation conflict",
@@ -188,7 +183,7 @@ func TestProbePrefixFallback(t *testing.T) {
 				guard.AuxId = -1
 			}
 			before := DeepCopyQuery(q)
-			pushdownProbePrefix(q)
+			require.Same(t, q, WithProbePrefix(q))
 			require.True(t, proto.Equal(before, q))
 		})
 	}
@@ -199,7 +194,7 @@ func TestProbePrefixFallback(t *testing.T) {
 // text in the projected batch.
 func TestProbePrefixCaseValues(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
-	q := probePrefixCandidate(t)
+	q := prefixGuardPlan(t, "SaLe%", "direct")
 	domain := q.LocalRuntimeFilterDomains[0]
 	probe := q.Nodes[domain.Targets[0].ScanNodeId]
 	agg := q.Nodes[planParents(q)[domain.SourceScanNodeId]]
@@ -209,12 +204,13 @@ func TestProbePrefixCaseValues(t *testing.T) {
 	cols[0], cols[1] = cols[1], cols[0]
 	probe.ProjectList[0].GetCol().ColPos = 1
 	probe.ProjectList[1].GetCol().ColPos = 0
-	pushdownProbePrefix(q)
-	require.Len(t, ValidLocalRuntimeFilterDomains(q), 1)
-	moved := probe.ProjectList[1]
+	physical := WithProbePrefix(q)
+	require.NotSame(t, q, physical)
+	require.Len(t, ValidLocalRuntimeFilterDomains(physical), 1)
+	moved := physical.Nodes[probe.NodeId].ProjectList[1]
 	require.True(t, totalProbePrefix(moved))
 	require.Zero(t, moved.GetF().Args[0].GetCol().ColPos)
-	rewritten := agg.AggList[0].GetF().Args[0]
+	rewritten := physical.Nodes[agg.NodeId].AggList[0].GetF().Args[0]
 	require.True(t, proto.Equal(original.GetF().Args[1], rewritten.GetF().Args[1]))
 	require.True(t, proto.Equal(original.GetF().Args[2], rewritten.GetF().Args[2]))
 

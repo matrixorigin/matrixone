@@ -72,13 +72,7 @@ func (opt *BaseOptimizer) OptimizeWithExecutionOwner(stmt tree.Statement, isPrep
 	skipLocalDomains := opt.skipLocalDomains
 	opt.skipLocalDomains = skipLocalDomains || isPrepareStmt
 	defer func() { opt.skipLocalDomains = skipLocalDomains }()
-	q, err := opt.optimize()
-	// Constant folding resolves the LIKE pattern. The final local domains
-	// are derived after folding and node renumbering, before this projection.
-	if _, direct := stmt.(*tree.Select); direct && err == nil && !opt.skipLocalDomains && q.StmtType == plan.Query_SELECT {
-		pushdownProbePrefix(q)
-	}
-	return q, err
+	return opt.optimize()
 }
 
 func (opt *BaseOptimizer) optimize() (*Query, error) {

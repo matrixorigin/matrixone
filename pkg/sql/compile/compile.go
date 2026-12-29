@@ -1594,6 +1594,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	}
 
 	c.initAnalyzeModule(qry)
+	// Decide after worker placement. Any private nodes must share the
+	// AnalyzeInfo counters just initialized on the logical plan.
+	qry = c.probePrefixQuery(qry)
 	firstStep := c.firstStepToCompile(qry)
 	// Deal with sink scans first. A final literal LIMIT 0 has no demand for
 	// producer steps; compiling recursive CTE producers would otherwise leave
