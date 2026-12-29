@@ -396,7 +396,7 @@ func TestReadConsumesTNShardNotFoundTxnError(t *testing.T) {
 		require.Nil(t, result)
 		require.Error(t, err)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTNShardNotFound), err)
-		require.NotContains(t, err.Error(), "invalid txn error")
+		require.EqualError(t, err, moerr.NewTNShardNotFound(ctx, "tn-uuid", 1).Error())
 	})
 }
 
