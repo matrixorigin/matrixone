@@ -151,13 +151,13 @@ func appendCheckConstraintPlan(
 	lastNodeID int32,
 	inputTag int32,
 	colName2Idx map[string]int32,
-	ignoreMode bool,
+	ignoreMode bool, ordinal ...*plan.Expr,
 ) (int32, error) {
 	return appendCheckConstraintPlanWithColLookup(builder, bindCtx, tableDef, lastNodeID, inputTag,
 		func(name string, _ int32) (int32, bool) {
 			pos, ok := colName2Idx[tableDef.Name+"."+name]
 			return pos, ok
-		}, ignoreMode)
+		}, ignoreMode, ordinal...)
 }
 
 func appendCheckConstraintPlanWithColLookup(
@@ -167,7 +167,7 @@ func appendCheckConstraintPlanWithColLookup(
 	lastNodeID int32,
 	inputTag int32,
 	lookupColPos func(name string, tablePos int32) (int32, bool),
-	ignoreMode bool,
+	ignoreMode bool, ordinal ...*plan.Expr,
 ) (int32, error) {
 	if len(tableDef.EnforcedChecks()) == 0 {
 		return lastNodeID, nil
@@ -198,7 +198,7 @@ func appendCheckConstraintPlanWithColLookup(
 		}
 	}
 
-	filterList, err := buildCheckConstraintExprs(builder, tableDef, tableColProjList, ignoreMode)
+	filterList, err := buildCheckConstraintExprs(builder, tableDef, tableColProjList, ignoreMode, ordinal...)
 	if err != nil {
 		return 0, err
 	}
@@ -2729,7 +2729,7 @@ func bindPrimaryKeyIdentityExpr(builder *QueryBuilder, expr *Expr, typ plan.Type
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", []*Expr{expr})
 }
 
-func buildCheckConstraintExprs(builder *QueryBuilder, tableDef *TableDef, tableColProjList []*plan.Expr, ignoreMode bool) ([]*plan.Expr, error) {
+func buildCheckConstraintExprs(builder *QueryBuilder, tableDef *TableDef, tableColProjList []*plan.Expr, ignoreMode bool, ordinal ...*plan.Expr) ([]*plan.Expr, error) {
 	if len(tableDef.Checks) > 0 {
 		if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
 			return nil, err
@@ -2754,18 +2754,10 @@ func buildCheckConstraintExprs(builder *QueryBuilder, tableDef *TableDef, tableC
 		if err != nil {
 			return nil, err
 		}
-		if ignoreMode {
-			filterList = append(filterList, passExpr)
-			continue
-		}
 		errMsg := makePlan2StringConstExprWithType(
 			fmt.Sprintf("Check constraint '%s' is violated", check.Name),
 		)
-		assertExpr, err := BindFuncExprImplByPlanExpr(
-			builder.GetContext(),
-			"_check_constraint_assert",
-			[]*plan.Expr{passExpr, errMsg},
-		)
+		assertExpr, err := bindCheckAssertion(builder, passExpr, errMsg, ignoreMode, ordinal...)
 		if err != nil {
 			return nil, err
 		}
@@ -2773,4 +2765,15 @@ func buildCheckConstraintExprs(builder *QueryBuilder, tableDef *TableDef, tableC
 	}
 
 	return filterList, nil
+}
+
+func bindCheckAssertion(builder *QueryBuilder, pass, message *plan.Expr, ignore bool, ordinal ...*plan.Expr) (*plan.Expr, error) {
+	args := []*plan.Expr{pass, message}
+	if ignore {
+		args = append(args, makePlan2BoolConstExprWithType(true))
+		if len(ordinal) != 0 && ordinal[0] != nil {
+			args = append(args, DeepCopyExpr(ordinal[0]))
+		}
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "_check_constraint_assert", args)
 }
