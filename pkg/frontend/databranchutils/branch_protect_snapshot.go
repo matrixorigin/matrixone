@@ -321,11 +321,11 @@ func computeAlterLineageCompactionPlan(
 
 // Filter only the components still eligible after checking system owners.
 // Each component is visited once, including any retired logical branches.
-func (dag BranchReclaimDag) filterLineageOwners(
+func (d BranchReclaimDag) filterLineageOwners(
 	edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
 	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
 ) (AlterLineageCompactionPlan, []HistoricalSource, []uint64, error) {
-	plan := ComputeAlterLineageCompactionPlan(dag, edges, sources)
+	plan := ComputeAlterLineageCompactionPlan(d, edges, sources)
 	if len(plan.TableIDs) == 0 {
 		return plan, sources, nil, nil
 	}
@@ -334,12 +334,12 @@ func (dag BranchReclaimDag) filterLineageOwners(
 	var retired []uint64
 	visited := make(map[uint64]struct{})
 	for _, start := range plan.TableIDs {
-		component, _ := dag.connectedComponent(start, visited)
+		component, _ := d.connectedComponent(start, visited)
 		for _, id := range component {
 			if edge, ok := edges[id]; ok && edge.AccountName != "" && edge.AccountName != "sys" {
 				accounts[edge.AccountName] = struct{}{}
 			}
-			if node, ok := dag.Info[id]; ok && node.Deleted && isLogicalBranchOwnerLevel(node.Level) {
+			if node, ok := d.Info[id]; ok && node.Deleted && isLogicalBranchOwnerLevel(node.Level) {
 				retired = append(retired, id)
 				if node.Creator != 0 {
 					branchOwners[uint32(node.Creator)] = struct{}{}
@@ -354,7 +354,7 @@ func (dag BranchReclaimDag) filterLineageOwners(
 		}
 		if len(local) != 0 {
 			sources = append(sources, local...)
-			plan = ComputeAlterLineageCompactionPlan(dag, edges, sources)
+			plan = ComputeAlterLineageCompactionPlan(d, edges, sources)
 		}
 	}
 	return plan, sources, retired, nil
