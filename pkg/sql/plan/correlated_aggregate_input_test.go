@@ -172,6 +172,15 @@ func TestCorrelatedAggregateDimensionCost(t *testing.T) {
 	data, err := os.ReadFile("tpch/q2.sql")
 	require.NoError(t, err)
 	sql := string(data)
+	t.Run("unknown inventory", func(t *testing.T) {
+		setPlanTestCNs(t, 0)
+		require.Zero(t, sinkScans(tpchSF100PlanSQL(t, sql)))
+	})
+	t.Run("multiple CNs", func(t *testing.T) {
+		setPlanTestCNs(t, 2)
+		require.Zero(t, sinkScans(tpchSF100PlanSQL(t, sql)))
+	})
+	setPlanTestCNs(t, 1)
 	plan := tpchSF100PlanSQL(t, sql)
 	disabled := tpchSF100PlanSQLWithHints(t, sql, "sharedComputation=1")
 	require.Equal(t, 2, sinkScans(plan))

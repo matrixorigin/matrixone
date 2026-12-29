@@ -697,7 +697,11 @@ func (builder *QueryBuilder) refineCorrelatedInputRows(domain *planpb.Node, stat
 		seen[right.BindingTags[0]] = true
 	}
 	rows := estimateSemiJoinOutcnt(domain, builder, first.NodeId, keys.NodeId, first.Stats, keys.Stats)
-	if finitePositive(rows) && rows < stats.Outcnt {
+	// The local saving does not include transferring the wide shared
+	// input between CNs. Retain the original estimate when placement is
+	// uncertain, just as for the local scalar-total window cost.
+	if finitePositive(rows) && rows < stats.Outcnt &&
+		!builder.isPrepareStatement && builder.runsOnOneCN() {
 		stats.Outcnt = rows
 	}
 }
