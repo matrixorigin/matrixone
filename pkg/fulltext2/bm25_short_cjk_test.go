@@ -46,6 +46,7 @@ func TestBagOfWordsShortCJKPrefixRecall(t *testing.T) {
 		got := make(map[int64]float32)
 		err := idx.StreamBagOfWords([]byte(pattern), parser, BM25, nil, false, func(out *vectorindex.SearchOutput) error {
 			for i, pk := range int64ColumnBuffer(out.Keys) {
+				require.NotContains(t, got, pk)
 				got[pk] = out.Dists[i]
 			}
 			return nil
@@ -90,4 +91,26 @@ func TestBagOfWordsShortCJKPrefixRecall(t *testing.T) {
 	resJSON, err := idx.SearchBagOfWords([]byte("苹果"), ParserJSON, BM25, 10, nil)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []any{int64(1), int64(2), int64(3)}, resultIDs(resJSON))
+
+	// A NULL update shadows the old hit. A new row ends in the exact two-rune
+	// token, which prefix expansion must also include, exactly once.
+	tail := NewBuilder("tail", int32(types.T_int64))
+	tail.SetDoc(int64(1), nil, nil)
+	feed(t, tail, int64(5), "苹果", "果")
+	newer := loadedSeg(t, tail)
+	t.Cleanup(func() { _ = newer.dict.Close() })
+	newer.Recency = seg.Recency + 1
+	idx = NewIndex([]*Segment{seg, newer}, nil)
+	all, err := idx.SearchBagOfWords([]byte("苹果"), ParserJSON, BM25, 10, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []any{int64(2), int64(3), int64(5)}, resultIDs(all))
+	streamed := streamIDs("苹果 苹果", ParserJSON)
+	require.Len(t, streamed, len(all))
+	for _, r := range all {
+		require.Contains(t, streamed, r.Pk)
+		require.Equal(t, r.Score, streamed[r.Pk.(int64)])
+	}
+	top, err := idx.SearchBagOfWords([]byte("苹果 苹果"), ParserJSON, BM25, 1, nil)
+	require.NoError(t, err)
+	require.Equal(t, all[:1], top)
 }

@@ -49,8 +49,17 @@ select id from t where match(body) against('三个人' in bm25 mode) order by id
 create table t_pf_merge (id bigint primary key, body text);
 insert into t_pf_merge values (1, concat(repeat('apple ', 300), 'rare')), (2, 'apple rare');
 create fulltext2 index ft_pf on t_pf_merge(body) with parser gojieba position_free = true;
-create table pf_before as select id, round(match(body) against('rare' in bm25 mode), 6) as s from t_pf_merge where match(body) against('rare' in bm25 mode);
+-- A third, nonmatching row makes IDF nonzero and gives MERGE a real CDC delta.
+insert into t_pf_merge values (3, 'banana');
+set @pf_store = (select index_table_name from mo_catalog.mo_indexes where name = 'ft_pf' and algo_table_type = 'ftv2_index' and table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 't_pf_merge') limit 1);
+set @pf_sql = concat('select count(*) > 0 as has_tail from `', database(), '`.`', @pf_store, '` where index_id = ''cdc_tail'' and tag = 1');
+prepare pf_tail from @pf_sql;
+-- @wait_expect(2, 120)
+execute pf_tail;
+create table pf_before as select id, match(body) against('rare' in bm25 mode) as s from t_pf_merge where match(body) against('rare' in bm25 mode);
 alter table t_pf_merge alter reindex ft_pf fulltext2 merge force_sync;
-select b.id, b.s = round(a.s, 6) as preserved from pf_before b join (select id, match(body) against('rare' in bm25 mode) as s from t_pf_merge where match(body) against('rare' in bm25 mode)) a on b.id = a.id order by b.id;
+execute pf_tail;
+deallocate prepare pf_tail;
+select b.id, b.s > 0 and b.s = a.s as preserved from pf_before b join (select id, match(body) against('rare' in bm25 mode) as s from t_pf_merge where match(body) against('rare' in bm25 mode)) a on b.id = a.id order by b.id;
 
 drop database ft2_posfree;
