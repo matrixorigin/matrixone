@@ -70,6 +70,11 @@ func (a *MergeScheduler) PreparePromotion(
 	for id, supp := range a.supps {
 		supp.baseTrigger = settings[id]
 	}
+	// Tables that are not open get their settings when they are opened.
+	clear(a.configs)
+	for id, trigger := range settings {
+		a.configs[id] = MMsgConfig{ID: id, Trigger: trigger}
+	}
 	a.bootstrapMsg = nil
 	a.allPaused = true
 	return nil

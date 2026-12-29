@@ -32,7 +32,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.3.3 | Find a table by ID alone through the logical ID index, also in `mo_catalog` | #36645 | in review |
 | 4.4 | Unload by cache replacement | | |
 | 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | in review |
-| 4.4.2 | Unload tables with a budget; the merge scheduler follows | | planned |
+| 4.4.2 | Unload tables with a budget; the merge scheduler follows | #PR442 | in review |
 | 4.4.3 | Unload databases | | planned |
 | 4.5 | Restart without loading tables | | planned |
 | 4.6 | `SnapshotMeta` and the storage usage cache keep no entry for each live table | | planned |
@@ -265,19 +265,18 @@ Acceptance of the merge:
 
 **Merge scheduler.** Today it keeps a `todoSupporter` and a reference to the `TableEntry` for every table, until the table is dropped. The catalog becomes the only authority on which tables are open, and the scheduler follows it:
 
-- *Registration.* When the catalog publishes an entry, it registers it, as `OnCreateTableCommit` does now. The scheduler keeps the table ID and the generation of the entry, not a pointer to it. To work on a table it asks the catalog for that generation. If it is gone, the scheduler drops its state.
-- *Release.* Unloading sends a message through the existing non-blocking notification path. The main loop then removes the queue item, the supporter and pending object counts, exactly as for a dropped table. A late message of an old generation is ignored, so it cannot remove the state of a table that was opened again.
-- *Outstanding work.* A pin is held by each running merge, from its admission until `OnMergeDone` or its cancellation; by a vacuum scan, until its result is consumed; and by a one-shot trigger of a user, until it runs or expires. A pinned table is not unloaded, so none of these outlives the entry.
-- *Pending work.* A table whose objects changed since its last policy check is not unloaded before it is checked. If the budget is exceeded, that check is moved to the front of the queue. So no merge is lost because its table was unloaded.
+- *Registration.* When the catalog publishes an entry, it registers it with `OnCreateTableCommit`, as before. For each check, the scheduler pins the entry. If that fails, the table was unloaded, and the scheduler drops its state.
+- *Release.* Unloading sends a message through the existing non-blocking notification path. The main loop then removes the queue item and the supporter, exactly as for a dropped table. The message has the entry, so a late one cannot remove the state of a table that was opened again.
+- *Pending and outstanding work.* The scheduler marks an entry as *idle* when a check found nothing to merge and it has no running merge, no vacuum scan, no trigger and no pause for the table. A new object clears the mark. Only idle tables are unloaded. If the unloader finds a clean table that is not idle, it moves its check to the front of the queue. So no merge is lost because its table was unloaded.
 - *What may be lost.* The time of the last merge and the current interval. A loaded table starts with the values that a table has after a restart.
-- *Settings.* `mo_merge_settings` is the authority. Settings are applied when a table registers, from a map that has only tables with their own settings. A table that was paused by a user stays in a set of paused IDs, as pausing is not persistent today.
+- *Settings.* `mo_merge_settings` is the authority. Settings are applied when a table registers, from a map that has only tables with their own settings. A table that was paused by a user stays open, as pausing is not persistent today.
 - *Budget.* The weight of an open table includes its scheduler state. There is no second cache and no second eviction policy.
 
 A table that nobody opens is not checked for merges. That is right: its objects do not change, and it was checked before it was unloaded. Tables that are not open after a restart may have a merge pending from before it. The TN finds those with many small objects while it merges the global checkpoint, which reads all object statistics anyway, and opens them, a limited number at a time.
 
 **State of disk GC (item 4.6).** `SnapshotMeta` has a record of about 350 bytes for every table, live or dropped, and copies all of them several times in each GC run. It needs the account, the database and the creation time of a table to find the snapshots that protect its files. For a live table, all of this is in `mo_tables`; only dropped tables need a record. The cache of storage usage has one entry for every table and needs the same change. This comes after 4.4, because a table entry needs 30 times as much.
 
-**5. Unloading.** Open tables are in a clock list, with an estimated weight that depends on the number of objects. When the weight exceeds the budget, a background goroutine unloads clean tables without pins. Unloading takes the table's lock, checks both conditions again, and removes the entry. Each entry has a generation, so a late pin on a removed entry fails and opens the table again. If too few tables are clean, the TN requests a checkpoint.
+**5. Unloading.** Every 5 s, a background job adds up the estimated memory of all open tables: 5 KB for each, and 1 KB for each object. If it exceeds the budget, the job selects clean tables that were not used since its last run, and unloads them down to 90% of the budget. A removed entry cannot be pinned again; who still has it opens the table again. Regular checkpoints make changed tables clean, so the job does not request one.
 
 `latestKnownDMLPrepare` is the only value that is in no checkpoint. On unload it is merged into a fixed array of timestamps, indexed by a hash of the table ID. A load starts from that value. A collision can only make an `AUTO_INCREMENT` reset retry with a newer snapshot.
 
@@ -293,7 +292,7 @@ A table that nobody opens is not checked for merges. That is right: its objects 
 - **What counts.** Accounts, decoded and encoded definitions, pinned ones, and loads in progress. Shared objects count once. This is wider than the current setting, which counts only eligible decoded definitions. The option keeps its name, and phase 3.4 documents the change. As today, it is an accounting target, not an RSS limit.
 - **Accounts (item 3.1)** have half of the budget, and decoded definitions the other half. The cache unloads idle accounts whenever it is over its half: after a load, when an account grows, and when one is released. Accounts being loaded are not counted yet, so at most 64 load at the same time. The last account stays loaded even if it is larger than the budget, because unloading it would only make each use load it again. This matters only for a budget that is too small for 1,024 tables: a partial account is unloaded like any other, and forgets the tables that were loaded.
 - **When the budget is full of pinned definitions,** a load still succeeds for its caller but is not cached. The number of concurrent loads stays bounded. A definition above the size limit (1/32 of the budget, at most 16 MiB) is handled the same way.
-- **TN: a fixed budget for open tables**, proposed as 1 GiB, or about 150,000 tables with one data object each. Tables that cannot be unloaded yet may exceed it. In that case the TN starts a checkpoint, which makes them unloadable. Until phase 4 the TN still grows with the number of tables, at about 5 KB each.
+- **TN: a fixed budget for open tables**, `open-tables-budget` with a default of 1 GiB, or about 150,000 tables with one data object each. Tables that cannot be unloaded yet may exceed it, until the next checkpoint. Until phase 4 the TN still grows with the number of tables, at about 5 KB each.
 
 ### Restart time
 

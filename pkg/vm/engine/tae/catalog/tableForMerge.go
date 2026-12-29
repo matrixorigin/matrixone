@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"iter"
 	"sync"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -49,6 +50,13 @@ type MergeNotifierOnCatalog interface {
 	// OnCreateTableRollback reports terminal rollback of an uncommitted table
 	// creation. Implementations must not block on scheduler capacity.
 	OnCreateTableRollback(table MergeTable)
+	// OnTableNeedsCheck asks to check a table for merges soon, so that it can be
+	// unloaded. Implementations must not block.
+	OnTableNeedsCheck(table MergeTable)
+	// OnUnloadTable is called after the entry was removed from the catalog. The
+	// table still exists, and can be open again as another entry. Implementations
+	// must not block.
+	OnUnloadTable(table MergeTable)
 }
 
 type CatalogEventSource interface {
@@ -88,6 +96,14 @@ type MergeTable interface {
 
 	IsSpecialBigTable() bool // upgrade: old objects in big table is not merged by default
 	IsFromPublication() bool // check if table is created by publication, should skip merge
+
+	// Pin keeps the entry in the catalog until Unpin. It returns false if the
+	// entry was unloaded.
+	Pin() bool
+	Unpin()
+	// SetMergeIdle tells if the scheduler has nothing to do for the table. Only
+	// then it can be unloaded.
+	SetMergeIdle(idle bool)
 }
 
 type TNTombstoneItem struct {
@@ -200,47 +216,80 @@ func (t TNMergeTable) IsSpecialBigTable() bool {
 	return false
 }
 
+func (t TNMergeTable) Pin() bool { return t.TableEntry.tryPin() }
+
+// Unpin does not mark the table as used: checks for merges must not keep tables
+// open that no one else uses. A merge has its own pin.
+func (t TNMergeTable) Unpin() { t.TableEntry.unpinUnused() }
+
+func (t TNMergeTable) SetMergeIdle(idle bool) { t.TableEntry.mergeIdle.Store(idle) }
+
 // IsFromPublication checks if the table is created by publication
 // This flag is set when parsing properties in DefsToSchema
 // It also recursively checks parent tables (for index tables and partition tables)
 func (t TNMergeTable) IsFromPublication() bool {
-	return t.isTableFromPublication(t.TableEntry)
+	const no, yes = 1, 2
+	if known := t.TableEntry.fromPublication.Load(); known != 0 {
+		return known == yes
+	}
+	from, err := t.isTableFromPublication(t.TableEntry)
+	if err != nil {
+		// Do not merge while it is not known.
+		logutil.Warn("CCPR MergeTable failed to get parent table", zap.Uint64("table", t.TableEntry.ID), zap.Error(err))
+		return true
+	}
+	if from {
+		t.TableEntry.fromPublication.Store(yes)
+	} else {
+		t.TableEntry.fromPublication.Store(no)
+	}
+	return from
 }
 
 // isTableFromPublication recursively checks if the table or any of its parent tables
 // is created by publication (CCPR). Index tables and partition tables inherit this property
 // from their parent tables.
-func (t TNMergeTable) isTableFromPublication(entry *TableEntry) bool {
+func (t TNMergeTable) isTableFromPublication(entry *TableEntry) (bool, error) {
 	if entry == nil {
-		return false
+		return false, nil
 	}
 
 	schema := entry.GetLastestSchema(false)
 	if schema == nil {
-		return false
+		return false, nil
 	}
 
 	// If this table itself is from publication, return true immediately
 	if schema.FromPublication {
-		return true
+		return true, nil
 	}
 
 	// Check parent table if exists (for index tables and partition tables)
 	if schema.Extra == nil || schema.Extra.ParentTableID == 0 {
-		return false
+		return false, nil
 	}
 
 	// Get parent table from the same database
 	db := entry.GetDB()
 	if db == nil {
 		logutil.Warn("CCPR MergeTable failed to get db")
-		return false
+		return false, nil
 	}
 
 	parentEntry, err := db.GetTableEntryByID(schema.Extra.ParentTableID)
-	if err != nil {
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) && db.catalog.HasUnloadedTables() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if parentEntry, err = db.catalog.OpenTable(ctx, db, schema.AcInfo.TenantID, "", schema.Extra.ParentTableID, types.TS{}); err == nil {
+			defer parentEntry.Unpin()
+		}
+	}
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 		logutil.Warn("CCPR MergeTable failed to get parent table", zap.Error(err))
-		return false
+		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 
 	// Recursively check parent table

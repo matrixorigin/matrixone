@@ -31,6 +31,8 @@ type testMergeNotifier struct{}
 func (*testMergeNotifier) OnCreateTableCommit(MergeTable)     {}
 func (*testMergeNotifier) OnCreateNonAppendObject(MergeTable) {}
 func (*testMergeNotifier) OnCreateTableRollback(MergeTable)   {}
+func (*testMergeNotifier) OnTableNeedsCheck(MergeTable)       {}
+func (*testMergeNotifier) OnUnloadTable(MergeTable)           {}
 
 func TestCatalogMergeNotifierCanBeCleared(t *testing.T) {
 	catalog := MockCatalog(nil)
