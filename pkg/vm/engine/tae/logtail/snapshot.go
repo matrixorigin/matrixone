@@ -883,7 +883,18 @@ func catalogNameKey(raw []byte, account uint32, db, name []byte) string {
 	if bytes.IndexByte(db, ',') >= 0 || bytes.IndexByte(name, ',') >= 0 {
 		return string(raw)
 	}
-	return "(" + strconv.FormatUint(uint64(account), 10) + "," + string(db) + "," + string(name) + ")"
+	var digits [10]byte // decimal uint32
+	id := strconv.AppendUint(digits[:0], uint64(account), 10)
+	var b strings.Builder
+	b.Grow(len(id) + len(db) + len(name) + len("(,,)"))
+	b.WriteByte('(')
+	b.Write(id)
+	b.WriteByte(',')
+	b.Write(db)
+	b.WriteByte(',')
+	b.Write(name)
+	b.WriteByte(')')
+	return b.String()
 }
 
 func decodeCatalogKey(raw []byte) (string, error) {
