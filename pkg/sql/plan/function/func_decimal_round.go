@@ -49,13 +49,13 @@ func init() {
 	decimal256HalfPow10[77], _ = decimal256Pow10[76].Mul256(five)
 }
 
-func decimalMathMulti[T types.Decimal64 | types.Decimal128 | types.Decimal256](
+func decimalMathMulti[T, R types.Decimal64 | types.Decimal128 | types.Decimal256](
 	funcName string,
 	ivecs []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	cb func(T, int64) (T, error),
+	cb func(T, int64) (R, error),
 	selectList *FunctionSelectList,
 ) error {
 	digits := int64(0)
@@ -66,7 +66,7 @@ func decimalMathMulti[T types.Decimal64 | types.Decimal128 | types.Decimal256](
 		digits = vector.MustFixedColWithTypeCheck[int64](ivecs[1])[0]
 	}
 
-	return opUnaryFixedToFixedWithErrorCheck[T, T](ivecs, result, proc, length, func(x T) (T, error) {
+	return opUnaryFixedToFixedWithErrorCheck[T, R](ivecs, result, proc, length, func(x T) (R, error) {
 		return cb(x, digits)
 	}, selectList)
 }
@@ -175,6 +175,14 @@ func evalDecimal64Rounding(
 ) error {
 	srcScale := ivecs[0].GetType().Scale
 	dstType := result.GetResultVector().GetType()
+	// A bound position can require a wider result at the original scale.
+	// Select the output once per vector and keep reading the input in place.
+	if dstType.Oid == types.T_decimal128 {
+		return decimalMathMulti(funcName, ivecs, result, proc, length, func(x types.Decimal64, digits int64) (types.Decimal128, error) {
+			r, err := roundDecimal256Value(proc.Ctx, funcName, "decimal128", 38, types.Decimal256FromInt64(int64(x)), srcScale, dstType.Width, dstType.Scale, digits, mode)
+			return types.Decimal128{B0_63: r.B0_63, B64_127: r.B64_127}, err
+		}, selectList)
+	}
 	return decimalMathMulti(funcName, ivecs, result, proc, length, func(x types.Decimal64, digits int64) (types.Decimal64, error) {
 		r, err := roundDecimal256Value(proc.Ctx, funcName, "decimal64", 18, types.Decimal256FromInt64(int64(x)), srcScale, dstType.Width, dstType.Scale, digits, mode)
 		if err != nil {
@@ -195,6 +203,11 @@ func evalDecimal128Rounding(
 ) error {
 	srcScale := ivecs[0].GetType().Scale
 	dstType := result.GetResultVector().GetType()
+	if dstType.Oid == types.T_decimal256 {
+		return decimalMathMulti(funcName, ivecs, result, proc, length, func(x types.Decimal128, digits int64) (types.Decimal256, error) {
+			return roundDecimal256Value(proc.Ctx, funcName, "decimal256", 76, types.Decimal256FromDecimal128(x), srcScale, dstType.Width, dstType.Scale, digits, mode)
+		}, selectList)
+	}
 	return decimalMathMulti(funcName, ivecs, result, proc, length, func(x types.Decimal128, digits int64) (types.Decimal128, error) {
 		r, err := roundDecimal256Value(proc.Ctx, funcName, "decimal128", 38, types.Decimal256FromDecimal128(x), srcScale, dstType.Width, dstType.Scale, digits, mode)
 		if err != nil {
