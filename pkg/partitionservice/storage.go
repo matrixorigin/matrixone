@@ -47,7 +47,12 @@ const (
 	txnBasedMetadataCacheKey = "partitionservice.metadata.%d"
 )
 
+// PredicateRestorer adapts persisted predicates to the live partition order.
+// The binder lives above storage in the dependency graph.
+type PredicateRestorer func(ctx context.Context, method partition.PartitionMethod, previous, current *plan.Expr) (*plan.Expr, error)
+
 type storage struct {
+	restorePredicate  PredicateRestorer
 	sid               string
 	exec              executor.SQLExecutor
 	eng               engine.Engine
@@ -67,12 +72,14 @@ func NewStorage(
 	exec executor.SQLExecutor,
 	eng engine.Engine,
 	validateGenerated func(context.Context, *plan.TableDef, *tree.CreateTable) error,
+	restorePredicate PredicateRestorer,
 ) PartitionStorage {
 	s := &storage{
 		sid:               sid,
 		exec:              exec,
 		eng:               eng,
 		validateGenerated: validateGenerated,
+		restorePredicate:  restorePredicate,
 	}
 	return s
 }
@@ -213,10 +220,10 @@ func (s *storage) GetMetadata(
 					found = true
 					for i := 0; i < rows; i++ {
 						v := []byte(executor.GetStringRows(cols[5])[i])
-						expr := &plan.Expr{}
-						err = expr.Unmarshal(v)
+						var expr, shifted *plan.Expr
+						expr, shifted, err = s.decodePredicate(ctx, &metadata, v)
 						if err != nil {
-							panic(err)
+							return false
 						}
 						metadata.Partitions = append(
 							metadata.Partitions,
@@ -228,7 +235,7 @@ func (s *storage) GetMetadata(
 								Position:           executor.GetFixedRows[uint32](cols[3])[i],
 								ExprStr:            executor.GetStringRows(cols[4])[i],
 								Expr:               expr,
-								ExprWithRowID:      getExprWithRowID(v),
+								ExprWithRowID:      shifted,
 							},
 						)
 					}
@@ -237,6 +244,9 @@ func (s *storage) GetMetadata(
 			)
 			res.Close()
 
+			if err != nil {
+				return err
+			}
 			if n != uint32(len(metadata.Partitions)) {
 				panic(
 					fmt.Sprintf("partition count not match, expect %d, got %d",
@@ -249,7 +259,7 @@ func (s *storage) GetMetadata(
 		},
 		opts,
 	)
-	if found && txnOp != nil {
+	if err == nil && found && txnOp != nil {
 		txnOp.Set(key, metadata)
 	}
 	return metadata, found, err
@@ -1740,6 +1750,32 @@ func getInsertMetadataSQL(
 		metadata.Description,
 		len(metadata.Partitions),
 	)
+}
+
+func (s *storage) decodePredicate(ctx context.Context, meta *partition.PartitionMetadata, data []byte) (*plan.Expr, *plan.Expr, error) {
+	expr := &plan.Expr{}
+	if err := expr.Unmarshal(data); err != nil {
+		return nil, nil, err
+	}
+	if s.restorePredicate != nil && (meta.Method == partition.PartitionMethod_List || meta.Method == partition.PartitionMethod_Range) {
+		var prev *plan.Expr
+		if n := len(meta.Partitions); n > 0 {
+			prev = meta.Partitions[n-1].Expr
+		}
+		restored, err := s.restorePredicate(ctx, meta.Method, prev, expr)
+		if err != nil {
+			return nil, nil, err
+		}
+		if restored != expr {
+			// Both row layouts must use the same repaired predicate.
+			expr = restored
+			data, err = expr.Marshal()
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return expr, getExprWithRowID(data), nil
 }
 
 func getExprWithRowID(v []byte) *plan.Expr {
