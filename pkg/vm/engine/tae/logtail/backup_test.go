@@ -1031,3 +1031,59 @@ func TestBackupRewriteReleasesInputBatches(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotTombstonesReleaseOwnedBatches(t *testing.T) {
+	ctx := t.Context()
+	fs := testutil.NewSharedFS()
+	defer fs.Close(ctx)
+	input := newBackupTombstoneTestBatch(t, types.T_int64, []types.T{types.T_TS, types.T_bool})
+	defer input.Clean(engine.DebugAllocator)
+	writer := ioutil.ConstructTombstoneWriter(objectio.HiddenColumnSelection_CommitTS|objectio.HiddenColumnSelection_Abort, fs)
+	writer.SetAppendable()
+	_, err := writer.WriteBatch(input)
+	require.NoError(t, err)
+	_, _, err = writer.Sync(ctx)
+	require.NoError(t, err)
+	stats := writer.GetObjectStats(objectio.WithAppendable())
+	missing := stats
+	require.NoError(t, objectio.SetObjectStatsObjectName(&missing, objectio.MockObjectName()))
+
+	ts := types.BuildTS(15, 0)
+	for _, tc := range []struct {
+		name  string
+		files []objectio.ObjectStats
+		fail  bool
+	}{
+		{"replace", []objectio.ObjectStats{stats}, false},
+		{"missing second object", []objectio.ObjectStats{stats, missing}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := engine.DebugAllocator.CurrNB()
+			ds := NewSnapshotDataSource(ctx, fs, ts, tc.files)
+			defer ds.Close()
+			for range 2 {
+				rows, err := ds.GetTombstones(ctx, &types.Blockid{})
+				if tc.fail {
+					require.Error(t, err)
+					continue
+				}
+				require.NoError(t, err)
+				got := rows.ToI64Array(nil)
+				rows.Release()
+				require.Equal(t, []int64{0}, got)
+			}
+			ds.Close()
+			require.Equal(t, before, engine.DebugAllocator.CurrNB())
+			require.Empty(t, ds.ds)
+		})
+	}
+
+	t.Run("borrowed", func(t *testing.T) {
+		borrowed := map[string]*objData{"caller": {stats: &stats, data: []*batch.Batch{input}, appendable: true}}
+		ds := NewBackupDeltaLocDataSource(ctx, fs, ts, borrowed)
+		ds.Close()
+		require.Contains(t, borrowed, "caller")
+		require.Same(t, input, borrowed["caller"].data[0])
+		require.Equal(t, 3, input.RowCount())
+	})
+}
