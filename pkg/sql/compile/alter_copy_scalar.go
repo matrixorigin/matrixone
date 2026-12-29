@@ -194,15 +194,14 @@ func (c *Compile) scalarAlterCopyEligible(q *plan.AlterTable, rel engine.Relatio
 	return !protected && err == nil, err
 }
 
-// An explicit user transaction can rebuild an independent ordinary table while
-// retaining shared admission. FK endpoints and special storage owners keep the
-// broad protocol. Include unresolved catalog FKs even when the relation has
-// no materialized ForeignKeyDef.
-func (c *Compile) explicitAlterCopyEligible(
-	q *plan.AlterTable, rel engine.Relation, source *plan.TableDef, database string,
+// The scoped COPY protocol preserves snapshot owners for explicit transactions
+// and for independent autocommit tables with physical ALTER history. Check
+// unresolved catalog FKs as well as materialized relation dependencies.
+func (c *Compile) lineageAlterCopyEligible(
+	q *plan.AlterTable, rel engine.Relation, source *plan.TableDef, database string, onlyAlterHistory bool,
 ) (bool, error) {
 	opts := c.proc.GetTxnOperator().TxnOptions()
-	if !opts.UserTxn() || !isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit()) ||
+	if !opts.UserTxn() || (!onlyAlterHistory && !isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit())) ||
 		plan2.IsFkBannedDatabase(database) || q.IsClusterTable || q.AlterPartition != nil ||
 		len(q.UpdateFkSqls) != 0 || len(q.DetectSqls) != 0 ||
 		!scopedAlterCopyDefinition(source) || !scopedAlterCopyDefinition(q.CopyTableDef) {
