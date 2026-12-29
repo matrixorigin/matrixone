@@ -736,19 +736,13 @@ func TestTruncationDropNewestOnTimeout(t *testing.T) {
 	runServiceTest(t, false, true, fn)
 }
 
-func TestShouldDoImport(t *testing.T) {
+func TestImportLimit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	t.Run("dir is null, do no import", func(t *testing.T) {
-		st := &store{}
-		st.runtime = runtime.DefaultRuntime()
-		assert.False(t, st.shouldDoImport(ctx, 1, 0, 0, ""))
-	})
-
 	t.Run("no hakeeper, failed", func(t *testing.T) {
 		fn := func(t *testing.T, s *Service) {
-			assert.False(t, s.store.shouldDoImport(ctx, 1, 0, 0, "test-dir"))
+			assert.Zero(t, s.store.importLimit(ctx, 1, 10))
 		}
 		runServiceTest(t, false, true, fn)
 	})
@@ -769,12 +763,12 @@ func TestShouldDoImport(t *testing.T) {
 			_, err := s.store.addTNStoreHeartbeat(ctx, hb)
 			assert.NoError(t, err)
 
-			assert.False(t, s.store.shouldDoImport(ctx, 1, 0, 0, "test-dir"))
+			assert.Zero(t, s.store.importLimit(ctx, 1, 0))
 		}
 		runServiceTest(t, false, true, fn)
 	})
 
-	t.Run("replayed lsn is too small, failed", func(t *testing.T) {
+	t.Run("follower bounds import", func(t *testing.T) {
 		fn := func(t *testing.T, s *Service) {
 			// start hakeeper
 			peers := make(map[uint64]dragonboat.Target)
@@ -790,12 +784,12 @@ func TestShouldDoImport(t *testing.T) {
 			_, err := s.store.addTNStoreHeartbeat(ctx, hb)
 			assert.NoError(t, err)
 
-			assert.False(t, s.store.shouldDoImport(ctx, 1, 100, 100, "test-dir"))
+			assert.Equal(t, uint64(90), s.store.importLimit(ctx, 1, 100))
 		}
 		runServiceTest(t, false, true, fn)
 	})
 
-	t.Run("not all replayed lsn are big enough, failed", func(t *testing.T) {
+	t.Run("slowest follower bounds import", func(t *testing.T) {
 		fn := func(t *testing.T, s *Service) {
 			// start hakeeper
 			peers := make(map[uint64]dragonboat.Target)
@@ -818,7 +812,7 @@ func TestShouldDoImport(t *testing.T) {
 			_, err = s.store.addTNStoreHeartbeat(ctx, hb)
 			assert.NoError(t, err)
 
-			assert.False(t, s.store.shouldDoImport(ctx, 1, 100, 100, "test-dir"))
+			assert.Equal(t, uint64(90), s.store.importLimit(ctx, 1, 100))
 		}
 		runServiceTest(t, false, true, fn)
 	})
@@ -839,7 +833,7 @@ func TestShouldDoImport(t *testing.T) {
 			_, err := s.store.addTNStoreHeartbeat(ctx, hb)
 			assert.NoError(t, err)
 
-			assert.True(t, s.store.shouldDoImport(ctx, 1, 10, 10, "test-dir"))
+			assert.Equal(t, uint64(10), s.store.importLimit(ctx, 1, 10))
 		}
 		runServiceTest(t, false, true, fn)
 	})

@@ -15,11 +15,20 @@
 package logservice
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"os"
 	"time"
 
 	"github.com/lni/dragonboat/v4"
+	"github.com/lni/dragonboat/v4/raftpb"
+	"github.com/lni/dragonboat/v4/tools"
+	"github.com/lni/vfs"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -251,6 +260,8 @@ func (l *store) exportSnapshot(ctx context.Context, shardID uint64, replicaID ui
 	return nil
 }
 
+var errSnapshotNotInstalled = errors.New("snapshot not yet installed")
+
 func (l *store) importSnapshot(
 	ctx context.Context, shardID uint64, replicaID uint64, lsn uint64, dir string,
 ) error {
@@ -259,20 +270,185 @@ func (l *store) importSnapshot(
 		l.runtime.Logger().Error("import snapshot failed", zap.Error(err))
 		return err
 	}
+	// Dragonboat can return nil for an already-finalized directory even
+	// when an earlier fsync failed before the snapshot reached LogDB.
+	installed, err := l.installedSnapshotIndex(shardID, replicaID)
+	if err != nil {
+		return err
+	}
+	if installed < lsn {
+		return fmt.Errorf("%w for %d/%d at %d (installed %d)", errSnapshotNotInstalled, shardID, replicaID, lsn, installed)
+	}
 	l.runtime.Logger().Info("import snapshot success",
 		zap.Uint64("shard", shardID),
 		zap.Uint64("replica", replicaID),
 		zap.Uint64("index", lsn),
 		zap.String("dir", dir),
 	)
+	// The import has already compacted Raft state. Cleanup may need a later
+	// retry, but it must not hold back the in-memory truncation watermark.
+	l.shardSnapshotInfo.forwardTruncate(shardID, lsn)
 	// Then remove the exported snapshot in manager.
 	if err := l.snapshotMgr.Remove(shardID, replicaID, lsn); err != nil {
-		l.runtime.Logger().Error("remove exported snapshots failed")
-		return err
+		l.runtime.Logger().Warn("retry imported snapshot cleanup on next tick", zap.Error(err))
 	}
-	// forward the truncate lsn.
-	l.shardSnapshotInfo.forwardTruncate(shardID, lsn)
 	return nil
+}
+
+// importCandidateValid distinguishes a damaged export from a transient read
+// error. Only a proven bad image may be removed to try an older candidate.
+func (l *store) importCandidateValid(ctx context.Context, dir string, shardID, index uint64) (bool, error) {
+	directory, err := l.cfg.FS.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !directory.IsDir() {
+		return false, nil
+	}
+	file, err := tools.GetSnapshotFilepath(dir, l.cfg.FS)
+	if errors.Is(err, tools.ErrIncompleteSnapshot) || errors.Is(err, tools.ErrPathNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	metadata, err := l.cfg.FS.Stat(l.cfg.FS.PathJoin(dir, "snapshot.metadata"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !metadata.Mode().IsRegular() {
+		return false, nil
+	}
+	ss, err := tools.GetSnapshotRecord(dir, "snapshot.metadata", l.cfg.FS)
+	if errors.Is(err, tools.ErrIncompleteSnapshot) || errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	expected := fmt.Sprintf(snapshotPathPattern+".gbsnap", index)
+	if ss.Index != index || ss.ShardID != shardID || l.cfg.FS.PathBase(file) != expected || l.cfg.FS.PathBase(ss.Filepath) != expected {
+		return false, nil
+	}
+	info, err := l.cfg.FS.Stat(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || uint64(info.Size()) != ss.FileSize {
+		return false, nil
+	}
+	complete, err := tools.IsCompleteSnapshotImage(file, ss, l.cfg.FS)
+	if errors.Is(err, tools.ErrIncompleteSnapshot) {
+		return false, nil
+	}
+	if err != nil || !complete {
+		return complete, err
+	}
+	return validSnapshotPayloadBlocks(ctx, file, info.Size(), l.cfg.FS)
+}
+
+// Dragonboat V2 writes a 1024-byte header, CRC32IEEE after each 2 MiB payload
+// block, and a 16-byte trailer. IsCompleteSnapshotImage checks the header and
+// the stored CRC words against metadata, but does not hash the block contents.
+// Do that before importing an export, because import can compact its WAL.
+func validSnapshotPayloadBlocks(ctx context.Context, path string, size int64, fs vfs.FS) (valid bool, err error) {
+	const headerSize, blockSize, checksumSize, trailerSize = int64(1024), int64(2 << 20), int64(4), int64(16)
+	if size <= headerSize+trailerSize+checksumSize {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	f, err := fs.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			valid, err = false, errors.Join(err, closeErr)
+		}
+	}()
+	// Local V2 exports place their header checksum inside the protobuf.
+	// Dragonboat also accepts a zero external checksum for those images.
+	var raw [headerSize]byte
+	if _, err := f.ReadAt(raw[:], 0); err != nil {
+		return false, err
+	}
+	n := binary.LittleEndian.Uint64(raw[:8])
+	if n == 0 || n > uint64(headerSize)-8 {
+		return false, nil
+	}
+	var header raftpb.SnapshotHeader
+	if err := header.Unmarshal(raw[8 : 8+n]); err != nil {
+		return false, nil
+	}
+	if len(header.HeaderChecksum) != 0 {
+		expected := header.HeaderChecksum
+		header.HeaderChecksum = nil
+		encoded, err := header.Marshal()
+		if err != nil {
+			return false, err
+		}
+		if len(expected) != 4 || binary.BigEndian.Uint32(expected) != crc32.ChecksumIEEE(encoded) {
+			return false, nil
+		}
+	} else if n+12 > uint64(headerSize) || binary.BigEndian.Uint32(raw[8+n:12+n]) == 0 {
+		return false, nil
+	}
+	var trailer [trailerSize]byte
+	if _, err := f.ReadAt(trailer[:], size-trailerSize); err != nil {
+		return false, err
+	}
+	if binary.LittleEndian.Uint64(trailer[:8]) != uint64(size-headerSize-trailerSize) ||
+		!bytes.Equal(trailer[8:], []byte{0x3F, 0x5B, 0xCB, 0xF1, 0xFA, 0xBA, 0x81, 0x9F}) {
+		return false, nil
+	}
+	var buffer [64 << 10]byte
+	h := crc32.NewIEEE()
+	for offset := headerSize; offset < size-trailerSize; {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		blockLength := min(blockSize+checksumSize, size-trailerSize-offset)
+		if blockLength <= checksumSize {
+			return false, nil
+		}
+		h.Reset()
+		payloadLength := blockLength - checksumSize
+		for read := int64(0); read < payloadLength; {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			want := min(int64(len(buffer)), payloadLength-read)
+			n, err := f.ReadAt(buffer[:want], offset+read)
+			if err != nil {
+				return false, err
+			}
+			if int64(n) != want {
+				return false, io.ErrUnexpectedEOF
+			}
+			_, _ = h.Write(buffer[:n])
+			read += int64(n)
+		}
+		var stored [checksumSize]byte
+		if _, err := f.ReadAt(stored[:], offset+payloadLength); err != nil {
+			return false, err
+		}
+		if binary.BigEndian.Uint32(stored[:]) != h.Sum32() {
+			return false, nil
+		}
+		offset += blockLength
+	}
+	return true, nil
 }
 
 // shouldProcess checks whether we should do the truncation for the shard.
@@ -283,72 +459,38 @@ func (l *store) shouldProcess(shardID uint64, lsn uint64) bool {
 	return lsn > 1
 }
 
-// shouldDoImport checks whether compact logs and import snapshot.
-// The param lsn is the biggest one from exported snapshots that are
-// managed by snapshotManager.
-// This check avoid doing the truncation at the same lsn.
-func (l *store) shouldDoImport(
-	ctx context.Context, shardID uint64, lsnInSM uint64, lsn uint64, dir string,
-) bool {
-	if len(dir) == 0 {
-		// Normal path: no exported snapshot with index <= lsnInSM yet.
-		// Happens every tick until TN advances TruncatedLsn past the
-		// oldest exported snapshot. DEBUG to avoid log spam.
-		l.runtime.Logger().Debug("skip import snapshot: no eligible exported snapshot",
-			zap.Uint64("shardID", shardID),
-			zap.Uint64("lsnInSM", lsnInSM),
-		)
-		return false
+// importLimit bounds the requested truncation index by every follower TN's replay watermark.
+// A zero result leaves the installed snapshot and WAL unchanged.
+func (l *store) importLimit(ctx context.Context, shardID, requested uint64) uint64 {
+	if requested <= l.shardSnapshotInfo.getTruncatedLsn(shardID) {
+		return 0
 	}
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Second*5, moerr.CauseProcessTruncationReadState)
 	defer cancel()
 	v, err := l.read(ctx, hakeeper.DefaultHAKeeperShardID, &hakeeper.StateQuery{})
 	if err != nil {
 		l.runtime.Logger().Error("read state from HAKeeper failed",
-			zap.Uint64("shardID", shardID),
-			zap.Uint64("lsnInSM", lsnInSM),
-			zap.Uint64("evalImportLsn", lsn),
-			zap.Error(err),
-		)
-		return false
+			zap.Uint64("shardID", shardID), zap.Error(err))
+		return 0
 	}
-	tnStore := v.(*pb.CheckerState).TNState
-	// the replayed LSN of all TN instances should greater than the request LSN.
-	// otherwise, return false.
-	// if the replayed LSN is 0, do not check it, because it is the master TN.
-	for id, ss := range tnStore.Stores {
-		if ss.ReplayedLsn > 0 && ss.ReplayedLsn < lsn {
-			l.runtime.Logger().Warn("cannot import snapshot, as the replayed "+
-				"LSN is lower than the requested LSN",
-				zap.Uint64("shardID", shardID),
-				zap.Uint64("lsnInSM", lsnInSM),
-				zap.String("tn uuid", id),
-				zap.Uint64("replayed LSN", ss.ReplayedLsn),
-				zap.Uint64("requested LSN", lsn),
-			)
-			return false
+	limit := requested
+	for _, tn := range v.(*pb.CheckerState).TNState.Stores {
+		// The master TN reports a replay watermark of zero.
+		if tn.ReplayedLsn > 0 {
+			limit = min(limit, tn.ReplayedLsn)
 		}
 	}
-	if lsn <= l.shardSnapshotInfo.getTruncatedLsn(shardID) {
-		// Normal path: EvalImportSnapshot picked the same snapshot that
-		// was already imported on a previous tick. DEBUG to avoid log
-		// spam while waiting for TN to advance.
-		l.runtime.Logger().Debug("skip import snapshot: lsn not greater than last truncated",
-			zap.Uint64("shardID", shardID),
-			zap.Uint64("lsnInSM", lsnInSM),
-			zap.Uint64("evalImportLsn", lsn),
-			zap.Uint64("lastTruncatedLsn", l.shardSnapshotInfo.getTruncatedLsn(shardID)),
-		)
-		return false
+	if limit <= l.shardSnapshotInfo.getTruncatedLsn(shardID) {
+		return 0
 	}
-	return true
+	return limit
 }
 
 // shouldDoExport checks whether current applied index is greater than
 // snapshot index, which is last applied index. Means that, if applied
 // index does not advance, do not do export.
 func (l *store) shouldDoExport(ctx context.Context, shardID uint64, replicaID uint64) bool {
-	if l.snapshotMgr.Count(shardID, replicaID) >= l.cfg.MaxExportedSnapshot {
+	if l.snapshotMgr.ExportSlotsUsed(shardID, replicaID) >= l.cfg.MaxExportedSnapshot {
 		// Normal path: the gap between two successful imports naturally
 		// fills the quota. DEBUG to avoid log spam; processShardTruncateLog
 		// already emits an INFO when the escape valve actually drains the
@@ -399,11 +541,7 @@ func (l *store) shouldDoExport(ctx context.Context, shardID uint64, replicaID ui
 // and the WAL will grow until SyncRead recovers. See issue #24315.
 func (l *store) dropNewestOnTimeout(shardID uint64, replicaID uint64) {
 	before := l.snapshotMgr.Count(shardID, replicaID)
-	if before <= 1 {
-		// Preserve the sole importable candidate. See function comment.
-		return
-	}
-	droppedIdx, err := l.snapshotMgr.DropNewest(shardID, replicaID)
+	droppedIdx, err := l.snapshotMgr.dropNewest(shardID, replicaID, 1)
 	if err != nil {
 		l.runtime.Logger().Error("drop newest exported snapshot failed",
 			zap.Uint64("shardID", shardID),
@@ -438,7 +576,46 @@ func (l *store) processShardTruncateLog(ctx context.Context, shardID uint64) err
 	return l.processShardTruncateLogWithReplica(ctx, shardID, uint64(replicaID))
 }
 
+func (l *store) installedSnapshotIndex(shardID, replicaID uint64) (uint64, error) {
+	// A concurrent StartReplica must not change the reader's identity between
+	// checking the active node and acquiring that reader.
+	l.mu.Lock()
+	node, err := l.nh.GetNodeUser(shardID)
+	defer l.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	if node.ReplicaID() != replicaID {
+		return 0, dragonboat.ErrShardNotFound
+	}
+	reader, err := l.nh.GetLogReader(shardID)
+	if err != nil {
+		return 0, err
+	}
+	snapshot := reader.Snapshot()
+	if snapshot.Index == 0 {
+		return 0, nil
+	}
+	// Received snapshots may omit their origin shard and Imported flag.
+	// The active replica's reader determines which durable state they cover.
+	return snapshot.Index, snapshot.Unref()
+}
+
 func (l *store) processShardTruncateLogWithReplica(ctx context.Context, shardID uint64, replicaID uint64) error {
+	// An import may have committed before the process could rename its
+	// exported directory. Reconcile against this replica's installed Raft
+	// snapshot before selecting or evicting candidates, including on timeout.
+	installed, err := l.installedSnapshotIndex(shardID, replicaID)
+	if errors.Is(err, dragonboat.ErrShardNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	l.shardSnapshotInfo.forwardTruncate(shardID, installed)
+	if err := l.snapshotMgr.Remove(shardID, replicaID, installed); err != nil {
+		l.runtime.Logger().Warn("retry snapshot cleanup", zap.Uint64("shard", shardID), zap.Error(err))
+	}
 	// Do NOT process before leader is OK.
 	leaderID, err := l.leaderID(shardID)
 	if err != nil {
@@ -452,12 +629,13 @@ func (l *store) processShardTruncateLogWithReplica(ctx context.Context, shardID 
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeoutCause(ctx, 3*time.Second, moerr.CauseProcessShardTruncateLog)
-	defer cancel()
-
-	lsnInSM, err := l.getTruncatedLsn(ctx, shardID)
+	readCtx, cancelRead := context.WithTimeoutCause(ctx, 3*time.Second, moerr.CauseProcessShardTruncateLog)
+	lsnInSM, err := l.getTruncatedLsn(readCtx, shardID)
 	if err != nil {
-		err = moerr.AttachCause(ctx, err)
+		err = moerr.AttachCause(readCtx, err)
+	}
+	cancelRead()
+	if err != nil {
 		if !errors.Is(err, dragonboat.ErrTimeout) && !errors.Is(err, dragonboat.ErrInvalidDeadline) {
 			l.runtime.Logger().Error("get truncated lsn in state machine failed",
 				zap.Uint64("shard ID", shardID), zap.Error(err))
@@ -470,7 +648,7 @@ func (l *store) processShardTruncateLogWithReplica(ctx context.Context, shardID 
 		// of wedging permanently. See issue #24315.
 		l.runtime.Logger().Warn("get truncated lsn timed out, tick skipped",
 			zap.Uint64("shardID", shardID), zap.Error(err))
-		if l.snapshotMgr.Count(shardID, replicaID) >= l.cfg.MaxExportedSnapshot {
+		if l.snapshotMgr.ExportSlotsUsed(shardID, replicaID) >= l.cfg.MaxExportedSnapshot {
 			l.dropNewestOnTimeout(shardID, replicaID)
 		}
 		return nil
@@ -480,9 +658,60 @@ func (l *store) processShardTruncateLogWithReplica(ctx context.Context, shardID 
 		return nil
 	}
 
-	dir, lsn := l.snapshotMgr.EvalImportSnapshot(shardID, replicaID, lsnInSM)
-	if l.shouldDoImport(ctx, shardID, lsnInSM, lsn, dir) {
-		if err := l.importSnapshot(ctx, shardID, replicaID, lsn, dir); err != nil {
+	upper := lsnInSM
+	for {
+		dir, lsn := l.snapshotMgr.EvalImportSnapshot(shardID, replicaID, upper)
+		if dir == "" || lsn <= l.shardSnapshotInfo.getTruncatedLsn(shardID) {
+			break
+		}
+		limit := l.importLimit(ctx, shardID, lsnInSM)
+		if limit == 0 {
+			break
+		}
+		if limit < lsn {
+			upper = limit
+			continue
+		}
+		valid, err := l.importCandidateValid(ctx, dir, shardID, lsn)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			removed, err := l.snapshotMgr.DropInvalid(shardID, replicaID, lsn)
+			if err != nil {
+				return err
+			}
+			if !removed {
+				return moerr.NewInternalErrorf(ctx, "invalid exported snapshot %d disappeared", lsn)
+			}
+			l.shardSnapshotInfo.setSnapshotIndex(shardID,
+				l.snapshotMgr.NewestIndex(shardID, replicaID))
+			l.runtime.Logger().Warn("removed invalid exported snapshot",
+				zap.Uint64("shardID", shardID), zap.Uint64("replicaID", replicaID),
+				zap.Uint64("index", lsn), zap.String("dir", dir))
+			continue
+		}
+		importCtx, cancelImport := context.WithTimeoutCause(ctx, 3*time.Second, moerr.CauseProcessShardTruncateLog)
+		err = l.importSnapshot(importCtx, shardID, replicaID, lsn, dir)
+		cancelImport()
+		if errors.Is(err, errSnapshotNotInstalled) {
+			// A finalized Raft directory can survive a failed install. Retry
+			// earlier eligible images and allow fresh exports while Raft keeps
+			// the WAL. Never manipulate Dragonboat's live snapshot directory.
+			l.runtime.Logger().Warn("snapshot installation remains unconfirmed", zap.Error(err))
+			if limit > lsn && l.snapshotMgr.NewestIndex(shardID, replicaID) == lsn &&
+				l.snapshotMgr.ExportSlotsUsed(shardID, replicaID) >= l.cfg.MaxExportedSnapshot {
+				// A later safe watermark and a full quota require rotating
+				// this unusable index to admit a replacement export.
+				if _, err := l.snapshotMgr.DropInvalid(shardID, replicaID, lsn); err != nil {
+					return err
+				}
+				l.shardSnapshotInfo.setSnapshotIndex(shardID, l.snapshotMgr.NewestIndex(shardID, replicaID))
+			}
+			upper = lsn - 1
+			continue
+		}
+		if err != nil {
 			l.runtime.Logger().Error("do truncate log failed",
 				zap.Uint64("shard ID", shardID),
 				zap.Uint64("replica ID", replicaID),
@@ -494,25 +723,13 @@ func (l *store) processShardTruncateLogWithReplica(ctx context.Context, shardID 
 		return nil
 	}
 
-	// Note on non-timeout-path escape valves: an earlier iteration tried
-	// to free quota slots here by calling snapshotMgr.Remove(..., lsnInSM)
-	// whenever shouldDoImport declined. That was never safe: the <= lsnInSM
-	// items are exactly the importable candidates, and deleting them
-	// would leave a quiescent shard with no import possible until fresh
-	// traffic arrived. A truncatedLsn-based variant is theoretically
-	// safe but unreachable in practice -- importSnapshot itself already
-	// removes every item <= the imported lsn as its last step, so there
-	// is no obsolete residue for a post-hoc purge to clean up.
-	//
-	// The quota-full / no-import stall is therefore handled exclusively
-	// by the timeout-path DropNewest escape valve above. See #24315.
-
+	ctx, cancel := context.WithTimeoutCause(ctx, 3*time.Second, moerr.CauseProcessShardTruncateLog)
+	defer cancel()
 	if l.shouldDoExport(ctx, shardID, replicaID) {
 		if err := l.exportSnapshot(ctx, shardID, replicaID); err != nil {
 			l.runtime.Logger().Error("export snapshot failed",
 				zap.Uint64("shard ID", shardID),
 				zap.Uint64("replica ID", replicaID),
-				zap.Uint64("lsn", lsn),
 				zap.Error(err))
 			return err
 		}

@@ -15,8 +15,12 @@
 package logservice
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 
@@ -96,7 +100,33 @@ func (si *snapshotItem) Exists() bool {
 
 // Remove implements the ISnapshotItem interface.
 func (si *snapshotItem) Remove() error {
+	// A partial RemoveAll must never leave a canonical, selectable export.
 	return si.fs.RemoveAll(si.dir)
+}
+
+func (ss *snapshotRecord) removeAt(i int) error {
+	si := ss.items[i]
+	removing := fmt.Sprintf("%s-%d.removing", si.dir, ss.nodeID.replicaID)
+	if err := si.fs.Rename(si.dir, removing); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if _, statErr := si.fs.Stat(si.dir); !errors.Is(statErr, os.ErrNotExist) {
+			return errors.Join(err, statErr)
+		}
+	}
+	ss.items = slices.Delete(ss.items, i, i+1)
+	putSnapshotItem(si)
+	if err := syncDir(filepath.Dir(removing), ss.fs); err != nil {
+		// The candidate left the selection set as soon as Rename succeeded.
+		// RetryRemovals syncs the parent before deleting queued directories.
+		ss.pendingRemoval[removing] = struct{}{}
+		return nil
+	}
+	if err := ss.fs.RemoveAll(removing); err != nil {
+		ss.pendingRemoval[removing] = struct{}{}
+	}
+	return nil
 }
 
 // Valid implements the ISnapshotItem interface.
@@ -129,14 +159,21 @@ type snapshotRecord struct {
 	fs     vfs.FS
 	nodeID nodeID
 	// items are sorted by .index
-	items []*snapshotItem
+	items          []*snapshotItem
+	pendingRemoval map[string]struct{}
+	// Canonical directories awaiting retirement, including legacy partial deletes.
+	pendingRename map[snapshotIndex]struct{}
+	pendingScan   map[snapshotIndex]struct{}
 }
 
 func newNodeSnapshot(fs vfs.FS, nodeID nodeID) *snapshotRecord {
 	return &snapshotRecord{
-		fs:     fs,
-		nodeID: nodeID,
-		items:  make([]*snapshotItem, 0),
+		fs:             fs,
+		nodeID:         nodeID,
+		items:          make([]*snapshotItem, 0),
+		pendingRemoval: make(map[string]struct{}),
+		pendingRename:  make(map[snapshotIndex]struct{}),
+		pendingScan:    make(map[snapshotIndex]struct{}),
 	}
 }
 
@@ -164,6 +201,9 @@ func (ss *snapshotRecord) release() {
 
 func (ss *snapshotRecord) add(index snapshotIndex, dir string) error {
 	last := ss.last()
+	if _, retired := ss.pendingRename[index]; retired {
+		return nil
+	}
 	if last != nil {
 		if index < last.index {
 			return moerr.NewInternalErrorNoCtxf("snapshot with smaller index %d than current biggest one %d",
@@ -183,55 +223,17 @@ func (ss *snapshotRecord) add(index snapshotIndex, dir string) error {
 		return err
 	}
 	if v {
+		delete(ss.pendingScan, index)
 		ss.items = append(ss.items, si)
 	}
 	return nil
 }
 
-// removeFirst removes the first snapshot from snapshot item list.
-func (ss *snapshotRecord) removeFirst() error {
-	if first := ss.first(); first != nil {
-		if err := first.Remove(); err != nil {
-			return err
-		}
-	}
-	putSnapshotItem(ss.items[0])
-	ss.items = ss.items[1:]
-	return nil
-}
-
-// removeLast removes the last (newest) snapshot from the snapshot item
-// list. Used by the truncation loop's timeout-path escape valve to
-// prefer preserving older items, which are more likely to be importable
-// once the next SyncRead recovers. See issue #24315.
-func (ss *snapshotRecord) removeLast() error {
-	l := len(ss.items)
-	if l == 0 {
-		return nil
-	}
-	last := ss.items[l-1]
-	if err := last.Remove(); err != nil {
-		return err
-	}
-	putSnapshotItem(last)
-	ss.items = ss.items[:l-1]
-	return nil
-}
-
-// remove the snapshots whose index is LE than the index.
-func (ss *snapshotRecord) remove(index snapshotIndex) error {
-	items := make([]*snapshotItem, len(ss.items))
-	copy(items, ss.items)
-	for _, si := range items {
-		if si.index <= index {
-			if err := ss.removeFirst(); err != nil {
-				return err
-			}
-		} else {
-			break
-		}
-	}
-	return nil
+func (ss *snapshotRecord) retireAt(i int) {
+	item := ss.items[i]
+	ss.pendingRename[item.index] = struct{}{}
+	ss.items = slices.Delete(ss.items, i, i+1)
+	putSnapshotItem(item)
 }
 
 // snapshotManager manages the exported snapshots created by dragonboat.
@@ -284,6 +286,9 @@ func (sm *snapshotManager) snapshotPath(nodeID nodeID, index snapshotIndex) stri
 func (sm *snapshotManager) prepareDir(path string) error {
 	s, err := sm.cfg.FS.Stat(path)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		if e := sm.cfg.FS.MkdirAll(path, defaultExportedDirMode); e != nil {
 			return e
 		}
@@ -295,8 +300,8 @@ func (sm *snapshotManager) prepareDir(path string) error {
 	return nil
 }
 
-func (sm *snapshotManager) parse(dir string) (int, error) {
-	var index int
+func (sm *snapshotManager) parse(dir string) (snapshotIndex, error) {
+	var index snapshotIndex
 	_, err := fmt.Sscanf(dir, snapshotPathPattern, &index)
 	if err != nil {
 		return 0, err
@@ -317,28 +322,140 @@ func (sm *snapshotManager) Init(shardID uint64, replicaID uint64) error {
 	if err != nil {
 		return err
 	}
-	indexes := make([]int, 0, len(names))
-	for _, name := range names {
-		index, err := sm.parse(name)
-		if err != nil {
-			continue
-		}
-		indexes = append(indexes, index)
-	}
-	// The snapshots in the manager must be sorted.
-	sort.Ints(indexes)
 	nid := nodeID{shardID: shardID, replicaID: replicaID}
 	snapshots := newNodeSnapshot(sm.cfg.FS, nid)
-	for _, idx := range indexes {
-		if idx > 0 {
-			_ = snapshots.add(snapshotIndex(idx), sm.snapshotPath(nid, snapshotIndex(idx)))
+	current := sm.snapshots[nid]
+	for _, name := range names {
+		index, err := sm.parse(name)
+		if err != nil || index == 0 {
+			continue
+		}
+		canonical := fmt.Sprintf(snapshotPathPattern, index)
+		dir := sm.cfg.FS.PathJoin(path, name)
+		if name == fmt.Sprintf("%s-%d.removing", canonical, replicaID) {
+			snapshots.pendingRemoval[dir] = struct{}{}
+			continue
+		}
+		if name != canonical {
+			continue
+		}
+		if current != nil {
+			if _, retiring := current.pendingRename[index]; retiring {
+				snapshots.pendingRename[index] = struct{}{}
+				continue
+			}
+		}
+		// Repeated StartReplica can overlap an export. Only a cold scan or
+		// a previously registered path can establish abandoned partial state.
+		known := current == nil
+		if current != nil {
+			_, known = slices.BinarySearchFunc(current.items, index, func(item *snapshotItem, i snapshotIndex) int { return cmp.Compare(item.index, i) })
+			if _, pending := current.pendingScan[index]; pending {
+				known = true
+			}
+		}
+		if err := snapshots.loadCandidate(index, dir, known); err != nil {
+			if current != nil {
+				if _, pending := current.pendingScan[index]; !pending {
+					snapshots.release()
+					return err
+				}
+			}
+			// Unreadable exports take a quota slot but need not prevent Raft
+			// from serving. An ordinary tick retries just these paths.
+			snapshots.pendingScan[index] = struct{}{}
 		}
 	}
+	slices.SortFunc(snapshots.items, func(a, b *snapshotItem) int { return cmp.Compare(a.index, b.index) })
 	if current, ok := sm.snapshots[nid]; ok {
 		current.release()
 	}
 	sm.snapshots[nid] = snapshots
 	return nil
+}
+
+func (ss *snapshotRecord) loadCandidate(index snapshotIndex, dir string, known bool) error {
+	info, err := ss.fs.Stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		ss.pendingRename[index] = struct{}{}
+		return nil
+	}
+	files, err := ss.fs.List(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	image := fmt.Sprintf(snapshotPathPattern+".gbsnap", index)
+	// On cold scan or for an already known export, an interrupted commit
+	// may leave Dragonboat's marker alongside a complete or partial pair.
+	if known {
+		files = slices.DeleteFunc(files, func(name string) bool { return name == "dragonboat.snapshot.message" })
+	}
+	hasPair := slices.Contains(files, image) && slices.Contains(files, "snapshot.metadata")
+	if hasPair && len(files) == 2 {
+		ss.items = append(ss.items, getSnapshotItem(snapshotItem{fs: ss.fs, index: index, dir: dir}))
+	} else if known && (len(files) == 0 || len(files) == 1 && (files[0] == image || files[0] == "snapshot.metadata")) {
+		ss.pendingRename[index] = struct{}{}
+	}
+	return nil
+}
+
+// RetryRemovals runs independently of candidate selection. Re-sync the parent
+// before deleting tombstones found after restart.
+func (sm *snapshotManager) RetryRemovals(shardID, replicaID uint64) error {
+	return sm.Remove(shardID, replicaID, 0)
+}
+
+func (sm *snapshotManager) retryRemovalsLocked(ss *snapshotRecord) error {
+	shardID, replicaID := ss.nodeID.shardID, ss.nodeID.replicaID
+	if len(ss.pendingRemoval)+len(ss.pendingRename) == 0 {
+		return nil
+	}
+	var cleanupErr error
+	for index := range ss.pendingRename {
+		dir := sm.snapshotPath(ss.nodeID, index)
+		removing := fmt.Sprintf("%s-%d.removing", dir, replicaID)
+		if err := ss.fs.Rename(dir, removing); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				cleanupErr = errors.Join(cleanupErr, err)
+				continue
+			}
+			if _, statErr := ss.fs.Stat(dir); !errors.Is(statErr, os.ErrNotExist) {
+				cleanupErr = errors.Join(cleanupErr, err, statErr)
+				continue
+			}
+		}
+		delete(ss.pendingRename, index)
+		ss.pendingRemoval[removing] = struct{}{}
+	}
+	if err := syncDir(sm.exportPath(shardID, replicaID), sm.cfg.FS); err != nil {
+		return err
+	}
+	for path := range ss.pendingRemoval {
+		if e := sm.cfg.FS.RemoveAll(path); e != nil {
+			cleanupErr = errors.Join(cleanupErr, e)
+			continue
+		}
+		delete(ss.pendingRemoval, path)
+	}
+	return cleanupErr
+}
+
+func (sm *snapshotManager) ExportSlotsUsed(shardID, replicaID uint64) int {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if ss := sm.snapshots[nodeID{shardID, replicaID}]; ss != nil {
+		return len(ss.items) + len(ss.pendingRemoval) + len(ss.pendingRename) + len(ss.pendingScan)
+	}
+	return 0
 }
 
 // Count implements the ISnapshotManager interface.
@@ -374,12 +491,28 @@ func (sm *snapshotManager) addLocked(shardID uint64, replicaID uint64, index uin
 func (sm *snapshotManager) Remove(shardID uint64, replicaID uint64, index uint64) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	si := snapshotIndex(index)
-	nid := nodeID{shardID: shardID, replicaID: replicaID}
-	if ss, ok := sm.snapshots[nid]; ok {
-		return ss.remove(si)
+	ss := sm.snapshots[nodeID{shardID, replicaID}]
+	if ss == nil {
+		return nil
 	}
-	return nil
+	var scanErr error
+	before := len(ss.items)
+	for i := range ss.pendingScan {
+		if uint64(i) <= index {
+			ss.pendingRename[i] = struct{}{}
+		} else if err := ss.loadCandidate(i, sm.snapshotPath(ss.nodeID, i), true); err != nil {
+			scanErr = errors.Join(scanErr, err)
+			continue
+		}
+		delete(ss.pendingScan, i)
+	}
+	if len(ss.items) > before {
+		slices.SortFunc(ss.items, func(a, b *snapshotItem) int { return cmp.Compare(a.index, b.index) })
+	}
+	for len(ss.items) > 0 && uint64(ss.items[0].index) <= index {
+		ss.retireAt(0)
+	}
+	return errors.Join(scanErr, sm.retryRemovalsLocked(ss))
 }
 
 // RemoveReplica removes all exported snapshots tracked for the specified
@@ -431,6 +564,10 @@ func (sm *snapshotManager) NewestIndex(shardID uint64, replicaID uint64) uint64 
 // direct path back to a successful import. The cost is at most one
 // redundant export round. See issue #24315.
 func (sm *snapshotManager) DropNewest(shardID uint64, replicaID uint64) (uint64, error) {
+	return sm.dropNewest(shardID, replicaID, 0)
+}
+
+func (sm *snapshotManager) dropNewest(shardID, replicaID uint64, retain int) (uint64, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	nid := nodeID{shardID: shardID, replicaID: replicaID}
@@ -438,15 +575,34 @@ func (sm *snapshotManager) DropNewest(shardID uint64, replicaID uint64) (uint64,
 	if !ok {
 		return 0, nil
 	}
-	last := ss.last()
-	if last == nil {
+	if len(ss.items) <= retain {
 		return 0, nil
 	}
-	idx := uint64(last.index)
-	if err := ss.removeLast(); err != nil {
+	idx := uint64(ss.last().index)
+	if err := ss.removeAt(len(ss.items) - 1); err != nil {
 		return 0, err
 	}
 	return idx, nil
+}
+
+// DropInvalid removes exactly the checked candidate, keeping earlier exports
+// available for import under the TN replay watermark.
+func (sm *snapshotManager) DropInvalid(shardID, replicaID, index uint64) (bool, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	ss := sm.snapshots[nodeID{shardID: shardID, replicaID: replicaID}]
+	if ss != nil {
+		for i, item := range ss.items {
+			if item.index == snapshotIndex(index) {
+				ss.retireAt(i)
+				// Leave failed cleanup queued. An independently valid older
+				// candidate can be imported while this path remains unwritable.
+				_ = sm.retryRemovalsLocked(ss)
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // EvalImportSnapshot implements the ISnapshotManager interface.
