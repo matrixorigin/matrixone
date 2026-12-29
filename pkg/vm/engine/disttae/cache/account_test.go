@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -129,7 +131,7 @@ func (m *accountModel) load(ctx context.Context, account uint32, after timestamp
 func (m *accountModel) row(item *TableItem, database string) (*TableItem, Columns) {
 	cols, _ := m.columns.Load(columnsKey{item.Id, item.Version})
 	return &TableItem{AccountId: item.AccountId, DatabaseId: item.DatabaseId, DatabaseName: database, Id: item.Id, Name: item.Name,
-		Version: item.Version, CPKey: item.CPKey, Kind: item.Kind, ExtraInfo: item.ExtraInfo,
+		Version: item.Version, CPKey: item.CPKey, Kind: item.Kind, ExtraInfo: item.ExtraInfo, Constraint: item.ConstraintBytes(),
 		PrimaryIdx: -1, PrimarySeqnum: -1, ClusterByIdx: -1}, slices.Clone(cols.(Columns))
 }
 
@@ -198,8 +200,11 @@ func (m *accountModel) createDatabase(ts int64, account uint32, id uint64, name 
 }
 
 func (m *accountModel) createTable(ts int64, account uint32, db uint64, dbName string, id uint64, name string, version uint32) {
+	constraint, err := (&engine.ConstraintDef{Cts: []engine.Constraint{&engine.PrimaryKeyDef{
+		Pkey: &plan.PrimaryKeyDef{PkeyColName: strings.Repeat("k", int(id%50))}}}}).MarshalBinary()
+	require.NoError(m.t, err)
 	tables, err := catalog.GenCreateTableTuple(catalog.Table{AccountId: account, DatabaseId: db, DatabaseName: dbName,
-		TableId: id, TableName: name, Version: version, Kind: catalog.SystemOrdinaryRel}, m.mp, m.packer)
+		TableId: id, TableName: name, Version: version, Kind: catalog.SystemOrdinaryRel, Constraint: constraint}, m.mp, m.packer)
 	tables = m.stamped(tables, err, ts)
 	cols, err := catalog.GenColumnsFromDefs(account, name, dbName, id, db, []engine.TableDef{
 		&engine.AttributeDef{Attr: engine.Attribute{Name: fmt.Sprintf("c_%d_%d", id, version), Type: types.T_int64.ToType()}}})
@@ -468,6 +473,37 @@ func requireMemoryMatchesItems(t *testing.T, cc *CatalogCache) {
 	})
 	require.Equal(t, accounts, cc.accounts.weight.Load())
 	require.Equal(t, definitions, m.used())
+	decoded, encoded := m.usedParts()
+	require.Equal(t, definitions, decoded+encoded)
+	require.GreaterOrEqual(t, decoded, int64(0))
+}
+
+// A table counts the same if it is loaded and if it arrives from logtail, before
+// and after its columns, and nothing is left when it is replaced.
+func TestTableWeightDoesNotDependOnItsSource(t *testing.T) {
+	m := newAccountModel(t, 0)
+	m.createDatabase(1, 1, modelDatabaseID(1), "db")
+	m.createTable(2, 1, modelDatabaseID(1), "db", 100_040, "t", 0)
+	m.applied.Store(2)
+	pin, err := m.lazy.AcquireAccount(context.Background(), 1)
+	require.NoError(t, err)
+	loaded := m.lazy.AccountCacheStats().Bytes
+	m.createTable(3, 1, modelDatabaseID(1), "db", 100_090, "u", 0) // the same sizes
+	m.applied.Store(3)
+	logtail := m.lazy.AccountCacheStats().Bytes - loaded
+	pin.Release()
+	requireMemoryMatchesItems(t, m.lazy)
+
+	weights := map[string]int64{}
+	m.lazy.tables.data.Scan(func(item *TableItem) bool {
+		require.NotEmpty(t, item.ConstraintBytes())
+		weights[item.Name] = tableItemWeight(item)
+		return true
+	})
+	require.Equal(t, weights["t"], weights["u"])
+	require.Equal(t, weights["u"], logtail)
+	unloadAll(m.lazy)
+	require.Zero(t, m.lazy.memoryUsed())
 }
 
 // Readers find a loaded account without a lock. They must not find it before the

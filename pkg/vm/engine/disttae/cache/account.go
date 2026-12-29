@@ -516,12 +516,13 @@ func (cc *CatalogCache) addWeightLocked(account uint32, n int64) {
 }
 
 // The weights estimate the heap that an item uses, with its tree entries but
-// without the definition: see schemaResidency.used.
+// without the definition: see schemaResidency.used. The weight of a table is the
+// same before and after its columns arrive.
 func tableItemWeight(item *TableItem) int64 {
 	if item.deleted {
 		return 640
 	}
-	n := 1024 + len(item.Name) + len(item.DatabaseName) + len(item.ViewDef) + len(item.Constraint) +
+	n := 1024 + len(item.Name) + len(item.DatabaseName) + len(item.ViewDef) + len(item.constraintBytes()) +
 		len(item.Comment) + len(item.Partition) + len(item.CreateSql) + 2*len(item.CPKey)
 	return int64(n)
 }
@@ -568,11 +569,11 @@ func (cc *CatalogCache) AccountCacheStats() (stats AccountCacheStats) {
 // evictions. Changes from logtail alone show up with the next of them, or with
 // the next GC of the cache.
 func (cc *CatalogCache) reportMemory() {
-	schemas, accounts := cc.SchemaCacheStats(), cc.AccountCacheStats()
-	used := cc.residency.used()
+	accounts := cc.AccountCacheStats()
+	decoded, encoded := cc.residency.usedParts()
 	v2.CatalogCacheAccountBytesGauge.Set(float64(accounts.Bytes))
-	v2.CatalogCacheDecodedBytesGauge.Set(float64(used - schemas.EncodedBytes))
-	v2.CatalogCacheEncodedBytesGauge.Set(float64(schemas.EncodedBytes))
+	v2.CatalogCacheDecodedBytesGauge.Set(float64(decoded))
+	v2.CatalogCacheEncodedBytesGauge.Set(float64(encoded))
 	v2.CatalogCacheAccountsGauge.Set(float64(accounts.Accounts))
 	if cc.accounts != nil {
 		v2.CatalogCacheBudgetGauge.Set(float64(cc.accounts.limit))

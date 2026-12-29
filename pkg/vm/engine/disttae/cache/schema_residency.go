@@ -193,6 +193,16 @@ func (m *schemaResidency) used() int64 {
 	return m.bytes.Load()
 }
 
+// usedParts returns the two parts of used at one moment.
+func (m *schemaResidency) usedParts() (decoded, encoded int64) {
+	if m == nil {
+		return 0, 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.bytes.Load() - m.stats.EncodedBytes, m.stats.EncodedBytes
+}
+
 func (m *schemaResidency) removeLocked(r *schemaRef) {
 	if r.slot < 0 {
 		return
