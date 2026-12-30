@@ -21,7 +21,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.4 | One 640 MiB budget with metrics | #36933 | merged |
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
-| 3.7 | Count the tables of an account before reading them | #37000 | in review |
+| 3.7 | Count the tables of an account before reading them | #37000 | merged |
 | 3.8 | `SHOW TABLES`, `SHOW COLUMNS` and similar queries read only the rows of their account | #37003 | in review |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | #36633 | merged |
@@ -39,13 +39,13 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.5 | Restart without loading tables | #36929 | merged |
 | 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | merged |
 | 4.7 | The storage usage cache keeps no entry for each live table | #36929 | merged |
-| 4.8 | Close tables that no CN subscribes to; a subscription does not open a table without new changes | #37000 | in review |
+| 4.8 | Close tables that no CN subscribes to; a subscription does not open a table without new changes | #37000 | merged |
 | 4.9 | Found with 1M tables | | |
-| 4.9.1 | The merge scheduler does not wait for itself, and does not pause with low memory | #36983 | in review |
+| 4.9.1 | The merge scheduler does not wait for itself, and does not pause with low memory | #37000 | merged |
 | 4.9.2 | Merge large objects that a flush wrote, also those of the catalog tables | #36990 | merged |
-| 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | in review |
-| 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #37000 | in review |
-| 4.9.5 | A CN asks once for a table that was dropped | #37000 | in review |
+| 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | merged |
+| 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #37000 | merged |
+| 4.9.5 | A CN asks once for a table that was dropped | #37000 | merged |
 | 4.9.6 | Create tables faster: the duplicate check copies no key columns, and background tasks look only at tasks of their table | #37039 | in review |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
@@ -386,6 +386,8 @@ Item 6.2 looked at the rest:
 | SQL ready, same log (one run) | not measured | 0.52 s |
 
 So a restart is within the target, unless very many tables changed since the last checkpoint. The time then depends on the changed tables, not on the tables that exist. With a cache of 2 GiB instead of 512 MiB, the TN opens in 1.3 s, so a larger cache is not the solution.
+
+The worst case is a restart in the middle of a load that creates tables, because the log then has the changes of up to five minutes. With 9.5M relations, the log had 175,000 transactions and the TN needed 365 s. It looked for each new table in the last checkpoint, and a table that is not there costs the most to look for. The TN knows the largest table ID in the checkpoint, and now skips the search for larger ones (6.11). With 11.7M relations and 270,000 transactions in the log it took 86 s. A CN waits 30 s for the TN and then exits, as on `main`, so after such a restart something must start the CNs again.
 
 These times are for connections to a CN. Clients use the proxy, and it took 5 to 30 s longer (6.3). It waited until HAKeeper gave up on its own previous process, because a proxy did not say when it closed. Then it did not know the CNs until its next refresh, up to 5 s later. Now a proxy withdraws when it closes, and looks for CNs when a connection has none: the first query through the proxy succeeds within 0.3 s after the containers are up, in 6 restarts. After a crash a new proxy still waits up to 30 s, because the old one could still be routing.
 
