@@ -128,3 +128,39 @@ func TestTableDumpHistoricalDecimalBoundPayload(t *testing.T) {
 		})
 	}
 }
+
+// A v4.2.9 catalog and a fresh CREATE have the same SQL but compute different
+// decimals. Exercise the writer and loader with both sets of wire IDs.
+func TestTableDumpJSONDecimalV429Payload(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "sql", "plan", "testdata", "json_decimal_v429.json"))
+	require.NoError(t, err)
+	var fixture struct{ Table []byte }
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	var old pb.TableDef
+	require.NoError(t, old.Unmarshal(fixture.Table))
+	compiler := sqlplan.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+		"create table json_prices(j json, a decimal(18,2) as (cast(j as decimal(18,2))) stored, b decimal(30,2) as (cast(j as decimal(30,2))) stored, c decimal(18,2) as (j) stored)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := sqlplan.BuildPlan(compiler, stmt, false, nil)
+	require.NoError(t, err)
+	target := built.GetDdl().GetCreateTable().TableDef
+	before := proto.Clone(target)
+	for _, source := range []*pb.TableDef{&old, target} {
+		sensitive, err := sqlplan.AnalyzeTableDumpBindings(compiler, source, source)
+		require.NoError(t, err)
+		require.True(t, sensitive)
+		payload, digest, err := tableDumpBoundExpressions(source)
+		require.NoError(t, err)
+		restored, changed, err := tableDumpRestoredExpressions(target, payload, digest)
+		require.NoError(t, err)
+		require.Equal(t, source == &old, changed)
+		_, err = sqlplan.AnalyzeTableDumpBindings(compiler, target, restored)
+		require.NoError(t, err)
+		for i := 1; i <= 3; i++ {
+			require.True(t, proto.Equal(source.Cols[i].GeneratedCol, restored.Cols[i].GeneratedCol))
+		}
+		require.True(t, proto.Equal(before, target))
+	}
+}

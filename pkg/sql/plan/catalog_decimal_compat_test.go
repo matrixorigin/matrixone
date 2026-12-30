@@ -473,18 +473,29 @@ func TestPersistedDecimalNormalizationPreservesExplicitCasts(t *testing.T) {
 // v4.2.9 (6c05e42f9f) produced the TableDef and materialized rows below.
 // Build the DDL with that release's BuildPlan, marshal the TableDef, and
 // evaluate each stored expression with colexec.NewExpressionExecutor.
-func TestStoredJSONDecimalV429(t *testing.T) {
-	const ddl = "create table json_prices(j json, a decimal(18,2) generated always as (cast(j as decimal(18,2))) stored, b decimal(30,2) generated always as (cast(j as decimal(30,2))) stored, c decimal(18,2) generated always as (j) stored)"
+const jsonPricesColumns = "j json, a decimal(18,2) generated always as (cast(j as decimal(18,2))) stored, " +
+	"b decimal(30,2) generated always as (cast(j as decimal(30,2))) stored, c decimal(18,2) generated always as (j) stored"
+const jsonPricesDDL = "create table json_prices(" + jsonPricesColumns + ")"
+
+type jsonPricesFixture struct {
+	Table  []byte
+	Inputs []string
+	Rows   map[string][]string
+}
+
+func readJSONPrices(t *testing.T) jsonPricesFixture {
+	t.Helper()
 	data, err := os.ReadFile("testdata/json_decimal_v429.json")
 	require.NoError(t, err)
-	var fixture struct {
-		Table  []byte
-		Inputs []string
-		Rows   map[string][]string
-	}
+	var fixture jsonPricesFixture
 	require.NoError(t, json.Unmarshal(data, &fixture))
+	return fixture
+}
+
+func TestStoredJSONDecimalV429(t *testing.T) {
+	fixture := readJSONPrices(t)
 	proc := testutil.NewPlanProcess(t)
-	stmt := mustParseStmt(t, proc.Ctx, ddl)
+	stmt := mustParseStmt(t, proc.Ctx, jsonPricesDDL)
 	defer stmt.Free()
 	fresh := mustBuildPlan(t, NewMockCompilerContext(false, proc), stmt).GetDdl().GetCreateTable().GetTableDef()
 	wire, err := fresh.Marshal()
@@ -541,4 +552,106 @@ func TestStoredJSONDecimalV429(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJSONDecimalDumpV429(t *testing.T) {
+	compiler := newTestCompiler(t, false)
+	fresh := mustPlanWithContext(t, t.Context(), compiler, jsonPricesDDL).GetDdl().GetCreateTable().TableDef
+	old := new(pb.TableDef)
+	require.NoError(t, old.Unmarshal(readJSONPrices(t).Table))
+	for _, pair := range []struct {
+		name             string
+		target, supplied *pb.TableDef
+	}{
+		{"old dump", old, old}, {"old load", fresh, old}, {"new dump", fresh, fresh}, {"new target", fresh, nil},
+	} {
+		t.Run(pair.name, func(t *testing.T) {
+			require.True(t, mustAnalyzeDumpBindings(t, compiler, pair.target, pair.supplied))
+		})
+	}
+	_, _, err := RecoverTableDumpV1Bindings(compiler, fresh)
+	require.ErrorContains(t, err, "cannot verify persisted expression bindings")
+	recovered, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, fresh)
+	require.NoError(t, err)
+	require.NotNil(t, recovered)
+	for i := 1; i <= 3; i++ {
+		require.Equal(t, old.Cols[i].GeneratedCol.Expr.GetF().Func.Obj, recovered.Cols[i].GeneratedCol.Expr.GetF().Func.Obj)
+	}
+	require.True(t, mustAnalyzeDumpBindings(t, compiler, fresh, recovered))
+	old.Cols[2].GeneratedCol.Expr.Typ.Scale++
+	_, err = AnalyzeTableDumpBindings(compiler, fresh, old)
+	require.ErrorContains(t, err, "cannot verify bound generated expression b")
+}
+
+func TestJSONDecimalAlterV429(t *testing.T) {
+	old := new(pb.TableDef)
+	require.NoError(t, old.Unmarshal(readJSONPrices(t).Table))
+	for _, tc := range []struct {
+		name, clause, column, original string
+		changed                        bool
+	}{
+		{"comment", "modify b decimal(30,2) as (cast(j as decimal(30,2))) stored comment 'doc'", "b", "b", false},
+		{"rename and reorder", "change a price decimal(18,2) as (cast(j as decimal(18,2))) stored after b", "price", "a", false},
+		{"implicit", "modify c decimal(18,2) as (j) stored after j", "c", "c", false},
+		{"new expression", "modify b decimal(30,2) as (cast(k as decimal(30,2))) stored", "b", "b", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table json_prices("+jsonPricesColumns+", k json, unique key (b))")
+			source := mock.ctxt.tables["json_prices"]
+			source.Name2ColIndex = make(map[string]int32)
+			original := FindColumn(source.Cols, tc.original)
+			fresh := original.GeneratedCol
+			for i, col := range source.Cols {
+				col.ColId = uint64(i + 1)
+				source.Name2ColIndex[col.Name] = int32(i)
+				if col.GeneratedCol != nil {
+					col.GeneratedCol = FindColumn(old.Cols, col.Name).GeneratedCol
+				}
+			}
+			require.True(t, alterCopyGeneratedDefinitionMayChangeValues(original.GeneratedCol, fresh))
+			want := original.GeneratedCol.Expr.GetF().Func.Obj
+			if tc.changed {
+				want = fresh.Expr.GetF().Func.Obj
+			}
+			alter := mustPlan(t, mock, "alter table json_prices algorithm=copy, "+tc.clause).GetDdl().GetAlterTable()
+			target := alter.CopyTableDef
+			if tc.changed {
+				require.Len(t, target.Indexes, 1)
+				require.False(t, alter.Options.SkipIndexesCopy[target.Indexes[0].IndexName])
+			}
+			affected, err := AlterCopyAffectedForeignKeyColumns(t.Context(), alter.TableDef, target, alter.ChangeTblColIdMap)
+			require.NoError(t, err)
+			_, keyAffected := affected[original.ColId]
+			require.Equal(t, tc.changed, keyAffected)
+			require.Equal(t, want, FindColumn(target.Cols, tc.column).GeneratedCol.Expr.GetF().Func.Obj)
+			parent, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, target)
+			require.NoError(t, err)
+			mock.ctxt.SetContext(parent)
+			rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql).GetDdl().GetCreateTable().TableDef
+			expr := FindColumn(rebuilt.Cols, tc.column).GeneratedCol.Expr
+			require.Equal(t, want, expr.GetF().Func.Obj)
+			operand := "j"
+			if tc.changed {
+				operand = "k"
+			}
+			require.Equal(t, operand, rebuilt.Cols[expr.GetF().Args[0].GetCol().ColPos].Name)
+		})
+	}
+}
+
+func TestJSONDecimalDumpNested(t *testing.T) {
+	compiler := newTestCompiler(t, false)
+	fresh := mustPlanWithContext(t, t.Context(), compiler, `create table amounts (
+ j json, p decimal(30,2) as (j) stored,
+ n decimal(30,2) as (abs(cast(j as decimal(30,2)))) stored,
+ constraint positive check (cast(j as decimal(18,2)) >= 0))`).GetDdl().GetCreateTable().TableDef
+	require.True(t, mustAnalyzeDumpBindings(t, compiler, fresh, fresh))
+	recovered, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, fresh)
+	require.NoError(t, err)
+	require.NotNil(t, recovered)
+	for _, item := range tableDumpExpressions(recovered) {
+		require.True(t, hasLegacyJSONDecimalCast(item.expr), item.name)
+	}
+	require.True(t, mustAnalyzeDumpBindings(t, compiler, fresh, recovered))
+	require.True(t, mustAnalyzeDumpBindings(t, compiler, recovered, recovered))
 }

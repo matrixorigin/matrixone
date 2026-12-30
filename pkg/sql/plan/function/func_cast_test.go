@@ -4910,3 +4910,23 @@ func TestJSONDecimalCastBindings(t *testing.T) {
 		}
 	}
 }
+
+func TestReleasedJSONDecimalOverflow(t *testing.T) {
+	for _, x := range []float64{1e308, -1e308, 1e280, -1e280, math.Inf(1), math.Inf(-1), math.NaN()} {
+		for _, scale := range []int32{2, 38} {
+			done := make(chan error, 1)
+			go func() {
+				_, err := releasedDecimal128(x, 38, scale)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("decimal128 scaling did not terminate for %g at scale %d", x, scale)
+			}
+			_, err := releasedDecimal64(x, 18, 2)
+			require.Error(t, err)
+		}
+	}
+}

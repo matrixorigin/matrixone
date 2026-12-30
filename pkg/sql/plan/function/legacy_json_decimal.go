@@ -30,6 +30,18 @@ import (
 // v4.2.9 persisted CAST 0 for assignments and CAST 1 for explicit decimals.
 const exactJSONDecimalCastOverload = 14
 
+type legacyJSONDecimalBindingKey struct{}
+
+// WithLegacyJSONDecimalBinding reconstructs pre-exact CASTs for DUMP/LOAD
+// without opting newer catalogs into unrelated v4.2 coercion rules.
+func WithLegacyJSONDecimalBinding(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacyJSONDecimalBindingKey{}, true)
+}
+
+func legacyJSONDecimalBinding(ctx context.Context) bool {
+	return ctx != nil && (V42TableDumpBinding(ctx) || ctx.Value(legacyJSONDecimalBindingKey{}) != nil)
+}
+
 func isJSONDecimalCast(from, to types.T) bool {
 	return from == types.T_json && (to == types.T_decimal64 || to == types.T_decimal128)
 }
@@ -129,6 +141,11 @@ func releasedDecimal128(x float64, width, scale int32) (types.Decimal128, error)
 		nScale -= 19
 	}
 	z *= float64(types.Pow10[nScale])
+	// A finite JSON number can overflow during either multiplication.
+	// Dividing infinity by ten would never reduce it.
+	if math.IsInf(z, 0) {
+		return y, invalid()
+	}
 	if z > types.FloatHigh {
 		var n int32
 		for z > types.FloatHigh {

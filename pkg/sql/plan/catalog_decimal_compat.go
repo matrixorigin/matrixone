@@ -274,3 +274,23 @@ func normalizeCatalogArgs(ctx context.Context, args []*plan.Expr) (owned []*plan
 	}
 	return owned, typeChanged, nil
 }
+
+// JSON decimal conversions can occur at the assignment boundary or inside
+// another generated expression or CHECK. Only CAST 0/1 used the float path.
+func isJSONDecimalConversion(expr *plan.Expr) bool {
+	fn := expr.GetF()
+	return fn != nil && fn.Func != nil && fn.Func.ObjName == "cast" &&
+		len(fn.Args) == 2 && fn.Args[0] != nil && fn.Args[0].Typ.Id == int32(types.T_json) &&
+		(expr.Typ.Id == int32(types.T_decimal64) || expr.Typ.Id == int32(types.T_decimal128))
+}
+
+func hasLegacyJSONDecimalCast(expr *plan.Expr) bool {
+	found := false
+	_ = plan.VisitExprTree(expr, func(node *plan.Expr) error {
+		if isJSONDecimalConversion(node) && (isCastOverload(node, 0) || isCastOverload(node, 1)) {
+			found = true
+		}
+		return nil
+	})
+	return found
+}

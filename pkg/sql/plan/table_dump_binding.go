@@ -381,6 +381,7 @@ const tableDumpBindingLegacyFloat tableDumpBindingMode = 1 << 11
 const tableDumpBindingLegacyFloatFormatting tableDumpBindingMode = 1 << 12
 const tableDumpBindingFrozenFloatDefaults tableDumpBindingMode = 1 << 13
 const tableDumpBindingPreJSONFolding tableDumpBindingMode = 1 << 14
+const tableDumpBindingLegacyJSONDecimal tableDumpBindingMode = 1 << 35
 
 const tableDumpBindingReleasedBitCount = tableDumpBindingLegacyBitCount | tableDumpBindingReleasedFloatCasts
 
@@ -628,6 +629,10 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	bindCtx := function.WithDivPrecisionIncrement(ctx.GetContext(), int32(increment))
 	if item.kind == "generated" || item.kind == "check" {
 		bindCtx = WithLegacyTableExpressionReplay(bindCtx)
+	}
+	if mode&tableDumpBindingLegacyJSONDecimal != 0 {
+		bindCtx = function.WithLegacyJSONDecimalBinding(bindCtx)
+		mode &^= tableDumpBindingLegacyJSONDecimal
 	}
 	if mode&(tableDumpBindingReleasedRandomBytes|tableDumpBindingReleasedJSONType) != 0 ||
 		item.kind == "check" && mode&tableDumpBindingReleasedBitCount == tableDumpBindingReleasedBitCount {
@@ -1909,7 +1914,9 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			want = sourceItems[i].expr
 		}
 		var previousRegistry, hasBoundLegacyClock, hasWholeSecondsUnix, hasBoundLegacyTemporalSelector bool
+		var hasJSONDecimal bool
 		_ = planpb.VisitExprTree(want, func(node *planpb.Expr) error {
+			hasJSONDecimal = hasJSONDecimal || isJSONDecimalConversion(node)
 			hasBoundLegacyClock = hasBoundLegacyClock || legacyNoArgCurrentTimestamp(node) != nil
 			hasBoundLegacyTemporalSelector = hasBoundLegacyTemporalSelector || hasLegacyTemporalSelectorIntegerArm(node)
 			if fn := node.GetF(); fn != nil && fn.Func != nil && fn.RoutineCall == nil {
@@ -2002,6 +2009,9 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			// expression, including calls nested inside another default.
 			if verifiedRelease && visit.hasUnixTimestamp {
 				releasedModes |= tableDumpBindingReleasedUnixTimestamp
+			}
+			if verifiedRelease && hasJSONDecimal {
+				releasedModes |= tableDumpBindingLegacyJSONDecimal
 			}
 			if verifiedRelease && hasJSONTypeBinding {
 				releasedModes |= tableDumpBindingReleasedJSONType
@@ -2199,6 +2209,13 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				// every applicable radix era, before accepting a supplied tree.
 				for _, mode := range modes {
 					modes = append(modes, mode|tableDumpBindingLegacyTemporalSelector)
+				}
+			}
+			if hasJSONDecimal && !verifiedRelease {
+				// Pre-change main also wrote CAST 0/1, independently of other
+				// v4.2 policies. Rebind the entire SQL under each applicable era.
+				for _, mode := range modes {
+					modes = append(modes, mode|tableDumpBindingLegacyJSONDecimal)
 				}
 			}
 			if visit.hasDatetimeFractionalString {

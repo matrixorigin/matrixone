@@ -1350,7 +1350,8 @@ func alterCopyGeneratedDefinitionMayChangeValues(source, target *plan.GeneratedC
 		source.OriginString != target.OriginString {
 		return true
 	}
-	if isTemporalBigIntAssignmentWrapper(source.Expr) != isTemporalBigIntAssignmentWrapper(target.Expr) {
+	if isTemporalBigIntAssignmentWrapper(source.Expr) != isTemporalBigIntAssignmentWrapper(target.Expr) ||
+		hasLegacyJSONDecimalCast(source.Expr) != hasLegacyJSONDecimalCast(target.Expr) {
 		return true
 	}
 	// Only generated expressions referencing DEFAULT(...) fold base-column

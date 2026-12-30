@@ -769,7 +769,7 @@ func getFunctionByName(
 	}
 
 	check := f.checkArgumentTypesWidening(args, stringDomainModes)
-	if r.fid == CAST && check.idx == exactJSONDecimalCastOverload && V42TableDumpBinding(ctx) {
+	if r.fid == CAST && check.idx == exactJSONDecimalCastOverload && legacyJSONDecimalBinding(ctx) {
 		check.idx = 0
 	}
 	releasedRandomBytes := r.fid == RANDOM_BYTES && V42TableDumpBinding(ctx)
