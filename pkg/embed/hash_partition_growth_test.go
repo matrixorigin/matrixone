@@ -500,49 +500,45 @@ func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
 			require.NoError(t, rows.Err())
 		}
 
-		// 1. Empty signed TINYINT created on CN A; resize on CN B must fail before
-		// replacing the source table so CN A can still allocate id = 1.
-		_, err = cnA.ExecContext(ctx,
-			"create table "+dbName+".tiny_empty (id tinyint auto_increment primary key, v int) partition by hash(id) partitions 2")
-		require.NoError(t, err)
-		waitTableVisible(cnB, "tiny_empty")
+		checkOffset := func(db *sql.DB, tbl string, want uint64) {
+			t.Helper()
+			var offset uint64
+			require.NoError(t, db.QueryRowContext(ctx,
+				"select offset from mo_catalog.mo_increment_columns where table_id = (select rel_id from mo_catalog.mo_tables where reldatabase = ? and relname = ?) and col_name = 'id'",
+				dbName, tbl).Scan(&offset))
+			require.Equal(t, want, offset)
+		}
+		checkParts := func(db *sql.DB, tbl string, want int) {
+			t.Helper()
+			var parts int
+			require.NoError(t, db.QueryRowContext(ctx,
+				"select count(*) from information_schema.partitions where table_schema = ? and table_name = ?",
+				dbName, tbl).Scan(&parts))
+			require.Equal(t, want, parts)
+		}
 
-		_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_empty add partition partitions 2")
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
+		// Default narrow AUTO_INCREMENT reserves only issued IDs. An empty
+		// table remains at offset zero even when SHOW TABLE STATUS warms CN B.
+		for _, tbl := range []string{"tiny_empty", "tiny_show"} {
+			_, err = cnA.ExecContext(ctx, "create table "+dbName+"."+tbl+" (id tinyint auto_increment primary key, v int) partition by hash(id) partitions 2")
+			require.NoError(t, err)
+			waitTableVisible(cnB, tbl)
+			if tbl == "tiny_show" {
+				showTableStatus(cnB, tbl)
+			}
+			checkOffset(cnB, tbl, 0)
+			_, err = cnB.ExecContext(ctx, "alter table "+dbName+"."+tbl+" add partition partitions 2")
+			require.NoError(t, err)
+			checkParts(cnB, tbl, 4)
+			checkOffset(cnB, tbl, 0)
+			_, err = cnA.ExecContext(ctx, "insert into "+dbName+"."+tbl+" (v) values (10)")
+			require.NoError(t, err)
+			var firstID int64
+			require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+"."+tbl+" where v = 10").Scan(&firstID))
+			require.EqualValues(t, 1, firstID)
+		}
 
-		var parts int
-		require.NoError(t, cnA.QueryRowContext(ctx,
-			"select count(*) from information_schema.partitions where table_schema = ? and table_name = ?",
-			dbName, "tiny_empty",
-		).Scan(&parts))
-		require.Equal(t, 2, parts)
-
-		_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_empty (v) values (10)")
-		require.NoError(t, err)
-		var firstID int64
-		require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_empty where v = 10").Scan(&firstID))
-		require.EqualValues(t, 1, firstID)
-
-		// SHOW TABLE STATUS warms CN B's allocator without issuing an ID. The
-		// resize must still reject the unresolved reservation and leave CN A able
-		// to issue the first value.
-		_, err = cnA.ExecContext(ctx,
-			"create table "+dbName+".tiny_show (id tinyint auto_increment primary key, v int) partition by hash(id) partitions 2")
-		require.NoError(t, err)
-		waitTableVisible(cnB, "tiny_show")
-		showTableStatus(cnB, "tiny_show")
-		_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_show add partition partitions 2")
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
-		_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_show (v) values (10)")
-		require.NoError(t, err)
-		require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_show where v = 10").Scan(&firstID))
-		require.EqualValues(t, 1, firstID)
-
-		// 2. Deleted-highest TINYINT control: insert 1..3 on CN A, delete 3;
-		// cross-CN resize on CN B rejects without replacing source, and next insert
-		// on CN A allocates 4 (never reusing 3).
+		// Deleting the highest issued ID must preserve its durable watermark.
 		_, err = cnA.ExecContext(ctx,
 			"create table "+dbName+".tiny_del (id tinyint auto_increment primary key, v int) partition by key(id) partitions 2")
 		require.NoError(t, err)
@@ -552,18 +548,59 @@ func TestHashKeyPartitionGrowthCrossCNTinyIntReservation(t *testing.T) {
 		require.NoError(t, err)
 		waitTableVisible(cnB, "tiny_del")
 		showTableStatus(cnB, "tiny_del")
-
+		checkOffset(cnB, "tiny_del", 3)
 		_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_del add partition partitions 2")
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
-
+		require.NoError(t, err)
+		checkParts(cnB, "tiny_del", 4)
+		checkOffset(cnB, "tiny_del", 3)
 		_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_del (v) values (40)")
 		require.NoError(t, err)
 		var nextTiny int64
 		require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_del where v = 40").Scan(&nextTiny))
 		require.EqualValues(t, 4, nextTiny)
 
-		// 3. Cross-CN INT deleted-highest control: unresolved reservation (10000)
+		// An explicit speculative cache still requires the fail-closed guard.
+		_, err = cnA.ExecContext(ctx,
+			"create table "+dbName+".tiny_cached (id tinyint auto_increment primary key, v int) auto_id_cache=1000 partition by hash(id) partitions 2")
+		require.NoError(t, err)
+		_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_cached (v) values (10)")
+		require.NoError(t, err)
+		waitTableVisible(cnB, "tiny_cached")
+		checkOffset(cnB, "tiny_cached", 1000)
+		_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_cached add partition partitions 2")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "unresolved AUTO_INCREMENT reservation")
+		checkParts(cnB, "tiny_cached", 2)
+		checkOffset(cnB, "tiny_cached", 1000)
+		_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_cached (v) values (20)")
+		require.NoError(t, err)
+		require.NoError(t, cnA.QueryRowContext(ctx, "select id from "+dbName+".tiny_cached where v = 20").Scan(&nextTiny))
+		require.EqualValues(t, 2, nextTiny)
+
+		// An exhausted default narrow column has no unused reservation to
+		// reclaim. Resize preserves exhaustion even if the highest row is gone.
+		_, err = cnA.ExecContext(ctx,
+			"create table "+dbName+".tiny_exhausted (id tinyint auto_increment primary key, v int) partition by hash(id) partitions 2")
+		require.NoError(t, err)
+		_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_exhausted (id, v) values (127, 10)")
+		require.NoError(t, err)
+		_, err = cnA.ExecContext(ctx, "delete from "+dbName+".tiny_exhausted where id = 127")
+		require.NoError(t, err)
+		waitTableVisible(cnB, "tiny_exhausted")
+		checkOffset(cnB, "tiny_exhausted", 127)
+		_, err = cnB.ExecContext(ctx, "alter table "+dbName+".tiny_exhausted add partition partitions 2")
+		require.NoError(t, err)
+		checkParts(cnB, "tiny_exhausted", 4)
+		checkOffset(cnB, "tiny_exhausted", 127)
+		_, err = cnA.ExecContext(ctx, "insert into "+dbName+".tiny_exhausted (v) values (20)")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "data out of range")
+		checkOffset(cnA, "tiny_exhausted", 127)
+		var count int
+		require.NoError(t, cnB.QueryRowContext(ctx, "select count(*) from "+dbName+".tiny_exhausted").Scan(&count))
+		require.Zero(t, count)
+
+		// Cross-CN INT deleted-highest control: unresolved reservation (10000)
 		// does not exhaust INT, so CN B resize succeeds and preserves > 3 continuity.
 		_, err = cnA.ExecContext(ctx,
 			"create table "+dbName+".int_del (id int auto_increment primary key, v int) partition by hash(id) partitions 2")

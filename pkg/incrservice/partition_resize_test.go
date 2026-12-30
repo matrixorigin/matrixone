@@ -19,6 +19,8 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/stretchr/testify/require"
 )
@@ -76,4 +78,42 @@ func TestPartitionResizeOffsetPrivateReset(t *testing.T) {
 		require.False(t, authoritative)
 		require.NoError(t, ops[1].Rollback(ctx))
 	})
+}
+
+func TestPartitionResizeOffsetDemandOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		oid              types.T
+		cacheSize, limit uint64
+		authoritative    bool
+	}{
+		{name: "tinyint", oid: types.T_int8, limit: math.MaxInt8, authoritative: true},
+		{name: "tinyint unsigned", oid: types.T_uint8, limit: math.MaxUint8, authoritative: true},
+		{name: "smallint", oid: types.T_int16, limit: math.MaxInt16, authoritative: true},
+		{name: "smallint unsigned", oid: types.T_uint16, limit: math.MaxUint16, authoritative: true},
+		{name: "explicit cache one", oid: types.T_int32, cacheSize: 1, limit: math.MaxInt32, authoritative: true},
+		{name: "explicit speculative cache", oid: types.T_int8, cacheSize: 1000, limit: math.MaxInt8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runServiceTests(t, 1, func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+				const tableID = 42
+				s := ss[0]
+				cols := GetAutoColumnFromDef(&plan.TableDef{TblId: tableID, AutoIdCache: tc.cacheSize, Cols: []*plan.ColDef{
+					{Name: "id", Typ: plan.Type{Id: int32(tc.oid), AutoIncr: true}},
+				}})
+				require.Len(t, cols, 1)
+				require.Equal(t, tc.authoritative, cols[0].demandOnly())
+				require.NoError(t, s.store.Create(ctx, tableID, cols, nil))
+				// Model a DDL snapshot taken before the peer advances the durable
+				// offset. This CN has no local allocator cache for the table.
+				require.NoError(t, s.store.SetOffset(ctx, tableID, "id", tc.limit-1, ops[0]))
+				require.NoError(t, s.store.SetOffset(ctx, tableID, "id", tc.limit, nil))
+				defer func() { require.NoError(t, ops[0].Rollback(ctx)) }()
+				offset, authoritative, err := PartitionResizeOffset(ctx, s, tableID, 0, tc.cacheSize, cols[0].ColIndex, ops[0])
+				require.NoError(t, err)
+				require.Equal(t, tc.limit, offset)
+				require.Equal(t, tc.authoritative, authoritative)
+			})
+		})
+	}
 }

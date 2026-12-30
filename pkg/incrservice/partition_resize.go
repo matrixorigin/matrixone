@@ -70,6 +70,11 @@ func PartitionResizeOffset(ctx context.Context, svc AutoIncrementService, tableI
 	if persisted == 0 {
 		return 0, true, nil
 	}
+	// Demand-only columns have no speculative suffix to reclaim. Their
+	// durable watermark is authoritative even when the highest row is gone.
+	if source.demandOnly() {
+		return persisted, true, nil
+	}
 	if private {
 		return persisted, false, nil
 	}
