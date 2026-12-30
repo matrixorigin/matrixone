@@ -16,6 +16,8 @@ package plan
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -137,4 +139,36 @@ func TestImpliedDateBlockFilterAdmission(t *testing.T) {
 	require.Equal(t, int32(0), derived.Args[0].GetCol().ColPos)
 	require.NotSame(t, a.GetCol(), derived.Args[0].GetCol())
 	require.NotSame(t, scan.BlockFilterList[0].GetF().Args[1].GetLit(), derived.Args[1].GetLit())
+}
+
+func TestImpliedDateBlockFiltersNativeTPCH(t *testing.T) {
+	for n := 1; n <= 22; n++ {
+		t.Run(fmt.Sprintf("q%d", n), func(t *testing.T) {
+			sql := lateGroupFetchTPCHQuery(t, n)
+			// blockFilter=2 disables ordinary zone maps as well. Compare the
+			// default block predicates with the original scan predicates, so
+			// even a redundant new date bound fails this check.
+			disabled := tpchSF100PlanSQLWithHints(t, sql, "blockFilter=2")
+			normal := tpchSF100PlanSQL(t, sql)
+			scans := 0
+			for _, scan := range normal.Nodes {
+				if scan.NodeType != planpb.Node_TABLE_SCAN {
+					continue
+				}
+				scans++
+				control := disabled.Nodes[scan.NodeId]
+				require.Equal(t, scan.TableDef.Name, control.GetTableDef().GetName())
+				require.Empty(t, control.BlockFilterList)
+				for _, block := range scan.BlockFilterList {
+					require.True(t, slices.ContainsFunc(control.FilterList, func(row *planpb.Expr) bool {
+						return blockFilterSemanticallyEquivalent(block, row)
+					}), "%s: unexpected block predicate %s", scan.TableDef.Name, block)
+				}
+				if n == 12 && scan.TableDef.Name == "lineitem" {
+					require.NotEmpty(t, scan.BlockFilterList)
+				}
+			}
+			require.Positive(t, scans)
+		})
+	}
 }
