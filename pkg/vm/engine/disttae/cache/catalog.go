@@ -26,6 +26,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
 	"github.com/tidwall/btree"
@@ -209,7 +210,7 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 			} else {
 				cc.tableChange.Lock()
 				if removed, ok := cc.tables.delete(item); ok {
-					cc.residency.retire(removed.ref)
+					cc.residency.retire(removed)
 					cc.addWeightLocked(item.AccountId, -tableItemWeight(item))
 				}
 				cc.tableChange.Unlock()
@@ -271,6 +272,7 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		}
 	}
 	if cc.residency != nil {
+		cc.reportMemory()
 		logutil.Infof("catalog cache at GC: %+v, %+v", cc.SchemaCacheStats(), cc.AccountCacheStats())
 	}
 	return r
@@ -785,8 +787,8 @@ func (cc *CatalogCache) setTableItemLocked(item *TableItem, updateCPKey bool) {
 	if cc.residency != nil && !item.deleted && !item.schemaPublished() {
 		item.columnPending = 1
 	}
-	if old, replaced := cc.tables.set(item); replaced && old.ref != nil && old.ref != item.ref {
-		cc.residency.retire(old.ref)
+	if old, replaced := cc.tables.set(item); replaced && cc.residency != nil && old != item && (old.ref == nil || old.ref != item.ref) {
+		cc.residency.retire(old)
 	}
 	if updateCPKey {
 		cc.tables.cpkeyIndex.Set(item)
@@ -1295,6 +1297,20 @@ func assembleTableDef(tblItem *TableItem, coldefs []engine.TableDef, cols []*pla
 			Value: tblItem.CreateSql,
 		})
 		Createsql = tblItem.CreateSql
+	}
+
+	var physicalColumns uint32
+	for _, col := range cols {
+		if col.Name != catalog.Row_ID {
+			physicalColumns++
+		}
+	}
+	if extra := tblItem.ExtraInfo; extra != nil &&
+		(features.IsSchemaEvolved(extra.FeatureFlag) || extra.NextColSeqnum > physicalColumns) {
+		properties = append(properties, &plan.Property{
+			Key:   catalog.PropSchemaExtra,
+			Value: string(api.MustMarshalTblExtra(&api.SchemaExtra{NextColSeqnum: extra.NextColSeqnum})),
+		})
 	}
 
 	if len(properties) > 0 {

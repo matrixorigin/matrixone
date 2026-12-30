@@ -1414,8 +1414,8 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 		Relations:               make([]tableDumpRelation, 0, len(refs)),
 	}
 	if tableDumpHasBoundExpressions(def) {
-		var sensitive bool
-		sensitive, err = sqlplan.AnalyzeTableDumpBindings(ses.GetTxnCompileCtx(), def, def)
+		var sensitive, historicalMixedBitInteger bool
+		sensitive, historicalMixedBitInteger, err = sqlplan.AnalyzeTableDumpWriteBindings(ses.GetTxnCompileCtx(), def)
 		if err != nil {
 			return err
 		}
@@ -1423,6 +1423,16 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 			manifest.Version = tableDumpBoundFormatVersion
 			manifest.BoundExpressions, manifest.ExpressionHash, err = tableDumpBoundExpressions(def)
 			if err != nil {
+				return err
+			}
+		}
+		if historicalMixedBitInteger {
+			// A bound expression can be authentic even when its CREATE
+			// declaration cannot reconstruct the physical schema. Do not
+			// publish an archive that the current loader would reject.
+			proof := *manifest
+			proof.Relations = []tableDumpRelation{refs[0].tableDumpRelation}
+			if _, err = replayTableDumpTarget(ctx, ses, &proof, dbName, "__table_dump_target__", false, false); err != nil {
 				return err
 			}
 		}
@@ -3016,6 +3026,14 @@ func matchTableDumpReleasedSchema(
 func createTableDumpTarget(
 	ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string, verifiedRelease bool,
 ) (string, error) {
+	return replayTableDumpTarget(ctx, ses, manifest, dbName, tableName, verifiedRelease, true)
+}
+
+// replayTableDumpTarget applies the loader's fingerprint checks and can stop
+// before creating anything when used as DUMP's publication preflight.
+func replayTableDumpTarget(
+	ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string, verifiedRelease, createTarget bool,
+) (string, error) {
 	ctx = sqlplan.WithTableDumpSchemaReplay(ctx, manifest.CheckOrdinals)
 	ctx = sqlplan.WithTableDumpRadixReplay(ctx, manifest.Version != tableDumpFormatVersion)
 	// The archive's objects are copied as they are, so the target stores
@@ -3025,8 +3043,8 @@ func createTableDumpTarget(
 	// can mix both). The manifest names the RuneX columns; the schema
 	// fingerprint, which covers them, proves the recreated layout.
 	if len(manifest.RuneColumns) != 0 {
-		mode, ok, err := createTableDumpTargetWithStorage(
-			sqlplan.WithShortCharColumnStorage(ctx, manifest.RuneColumns), ses, manifest, dbName, tableName, verifiedRelease)
+		mode, ok, err := replayTableDumpTargetWithStorage(
+			sqlplan.WithShortCharColumnStorage(ctx, manifest.RuneColumns), ses, manifest, dbName, tableName, verifiedRelease, createTarget)
 		if err != nil || ok {
 			return mode, err
 		}
@@ -3036,8 +3054,8 @@ func createTableDumpTarget(
 	// table without RuneX columns. Every eligible column is then legacy; the
 	// all-RuneX attempt is kept for archives written before RuneColumns.
 	for _, runes := range [2]bool{true, false} {
-		mode, ok, err := createTableDumpTargetWithStorage(
-			sqlplan.WithShortCharStorage(ctx, runes), ses, manifest, dbName, tableName, verifiedRelease)
+		mode, ok, err := replayTableDumpTargetWithStorage(
+			sqlplan.WithShortCharStorage(ctx, runes), ses, manifest, dbName, tableName, verifiedRelease, createTarget)
 		if err != nil || ok {
 			return mode, err
 		}
@@ -3045,11 +3063,10 @@ func createTableDumpTarget(
 	return "", moerr.NewInvalidInput(ctx, "table dump CREATE TABLE definition does not match its schema fingerprint")
 }
 
-// createTableDumpTargetWithStorage is createTableDumpTarget for the short
-// CHAR / VARCHAR storage fixed in ctx. ok is false when no definition
-// matches the schema fingerprint.
-func createTableDumpTargetWithStorage(
-	ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string, verifiedRelease bool,
+// replayTableDumpTargetWithStorage fixes short CHAR / VARCHAR storage in ctx.
+// ok is false when no definition matches the schema fingerprint.
+func replayTableDumpTargetWithStorage(
+	ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string, verifiedRelease, createTarget bool,
 ) (string, bool, error) {
 	lower := parserLowerCaseTableNames(ses)
 	parent := ses.GetTxnCompileCtx()
@@ -3127,6 +3144,23 @@ func createTableDumpTargetWithStorage(
 			}
 		}
 		if match.hash != "" {
+			if !createTarget {
+				if manifest.Version == tableDumpLegacyBoundFormatVersion || manifest.Version == tableDumpBoundFormatVersion {
+					// CREATE planning does not include the engine-owned physical
+					// row ID. Reconstruct that independent catalog declaration
+					// before applying the reader's strict column/metadata proof.
+					if sqlplan.FindColumn(def.Cols, catalog.Row_ID) == nil {
+						rowID := sqlplan.MakeRowIdColDef()
+						rowID.Typ.Table = def.Name
+						rowID.Typ.NotNullable = true
+						def.Cols = append(def.Cols, rowID)
+					}
+					if _, _, err = proveTableDumpBoundTarget(ctx, &compiler, def, manifest, match, mode); err != nil {
+						return "", false, err
+					}
+				}
+				return mode, true, nil
+			}
 			exec := ses.GetShareTxnBackgroundExec(ctx, false)
 			defer exec.Close()
 			if err := exec.ExecWithSQLMode(ctx, sql, mode); err != nil {
@@ -3168,6 +3202,50 @@ func isVerifiedTableDumpRelease(release string) bool {
 	default:
 		return false
 	}
+}
+
+// proveTableDumpBoundTarget applies the loader's complete typed expression
+// proof to a target declaration, including during the writer's dry run.
+func proveTableDumpBoundTarget(
+	ctx context.Context, compiler sqlplan.CompilerContext, targetDef *plan.TableDef, manifest *tableDumpManifest, match tableDumpSchemaMatch, ddlMode string,
+) (tableDumpExpressionRestore, bool, error) {
+	var releasedPower bool
+	restored, err := prepareTableDumpRestoredExpressions(
+		targetDef, manifest.BoundExpressions, manifest.ExpressionHash, match.checkAliases, false)
+	releasedBindings := false
+	if err != nil && manifest.Version == tableDumpBoundFormatVersion {
+		// A released schema fingerprint can reflect only an old CHECK name
+		// or collation. Use the ordinary expression proof whenever it fits.
+		releasedBindings = match.released
+		if !releasedBindings && tableDumpNativeCompositePK(targetDef) &&
+			tableDumpMainRelationHasHash(manifest, match.hash) {
+			sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL, ddlMode)
+			if sourceDDL != nil {
+				releasedBindings = sqlplan.MatchesCatalogTableName(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable) &&
+					tableDumpMatchesReleasedCompositeShow(ctx, targetDef, sourceDDL)
+				sourceDDL.Free()
+			}
+		}
+		if releasedBindings {
+			restored, err = prepareTableDumpRestoredExpressions(
+				targetDef, manifest.BoundExpressions, manifest.ExpressionHash, match.checkAliases, true)
+		}
+	}
+	if err != nil {
+		return tableDumpExpressionRestore{}, false, err
+	}
+	if manifest.Version == tableDumpBoundFormatVersion && (match.released || releasedBindings || len(targetDef.Indexes) != 0) {
+		releasedPower, err = sqlplan.ProveTableDumpReleasedPower(compiler, restored.bindingScope, restored.definition)
+		if err != nil {
+			return tableDumpExpressionRestore{}, false, err
+		}
+		if releasedBindings && !releasedPower {
+			return tableDumpExpressionRestore{}, false, moerr.NewInvalidInputNoCtx("target table schema does not match table dump")
+		}
+	} else if _, err = sqlplan.AnalyzeTableDumpBindings(compiler, restored.bindingScope, restored.definition); err != nil {
+		return tableDumpExpressionRestore{}, false, err
+	}
+	return restored, releasedPower, nil
 }
 
 func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (err error) {
@@ -3286,42 +3364,12 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 	targetRefs[0].SchemaHash = match.hash
 	targetRefs[0].LogicalSchemaHash = match.hash
 	if manifest.Version == tableDumpLegacyBoundFormatVersion || manifest.Version == tableDumpBoundFormatVersion {
-		restored, err := prepareTableDumpRestoredExpressions(
-			targetDef, manifest.BoundExpressions, manifest.ExpressionHash, match.checkAliases, false)
-		releasedBindings := false
-		if err != nil && manifest.Version == tableDumpBoundFormatVersion {
-			// A released schema fingerprint can reflect only an old CHECK name
-			// or collation. Use the ordinary expression proof whenever it fits.
-			releasedBindings = match.released
-			if !releasedBindings && tableDumpNativeCompositePK(targetDef) &&
-				tableDumpMainRelationHasHash(manifest, match.hash) {
-				sourceDDL := parseTableDumpCreateDeclaration(ctx, manifest.CreateSQL, ddlMode)
-				if sourceDDL != nil {
-					releasedBindings = sqlplan.MatchesCatalogTableName(&sourceDDL.Table, manifest.SourceDatabase, manifest.SourceTable) &&
-						tableDumpMatchesReleasedCompositeShow(ctx, targetDef, sourceDDL)
-					sourceDDL.Free()
-				}
-			}
-			if releasedBindings {
-				restored, err = prepareTableDumpRestoredExpressions(
-					targetDef, manifest.BoundExpressions, manifest.ExpressionHash, match.checkAliases, true)
-			}
-		}
+		var restored tableDumpExpressionRestore
+		restored, releasedPower, err = proveTableDumpBoundTarget(ctx, ses.GetTxnCompileCtx(), targetDef, manifest, match, ddlMode)
 		if err != nil {
 			return err
 		}
 		restoredDef, restoreExpressions = restored.definition, restored.changed
-		if manifest.Version == tableDumpBoundFormatVersion && (match.released || releasedBindings || len(targetDef.Indexes) != 0) {
-			releasedPower, err = sqlplan.ProveTableDumpReleasedPower(ses.GetTxnCompileCtx(), restored.bindingScope, restoredDef)
-			if err != nil {
-				return err
-			}
-			if releasedBindings && !releasedPower {
-				return moerr.NewInvalidInputNoCtx("target table schema does not match table dump")
-			}
-		} else if _, err = sqlplan.AnalyzeTableDumpBindings(ses.GetTxnCompileCtx(), restored.bindingScope, restoredDef); err != nil {
-			return err
-		}
 	}
 	if len(targetRefs) != len(manifest.Relations) {
 		return moerr.NewInvalidInputNoCtx("target table index topology does not match table dump")

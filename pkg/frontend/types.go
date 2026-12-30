@@ -1226,6 +1226,9 @@ type ExecCtx struct {
 	// singleStatementQuery is true only for a raw COM_QUERY containing one
 	// statement, which is the only input the proxy records for raw replay.
 	singleStatementQuery bool
+	// Only prepared SET lends pending user-variable values and binding
+	// metadata to RHS expressions. Direct SET keeps its writes private.
+	stagedUserVariables map[string]*UserDefinedVar
 	// diagnosticCountsSnapshot holds the two values exposed to diagnostic
 	// system-variable expressions while this statement is being evaluated.
 	// The live diagnostic records are still reset normally at the statement
@@ -1373,6 +1376,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.txnUnlockWait = 0
 	execCtx.suppressFallbackRollbackAccounting = false
 	execCtx.singleStatementQuery = false
+	execCtx.stagedUserVariables = nil
 	execCtx.clearDiagnosticCountsSnapshot()
 	execCtx.tenant = ""
 	execCtx.userName = ""
