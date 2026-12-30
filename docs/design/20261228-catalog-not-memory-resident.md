@@ -44,7 +44,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | planned |
 | **6** | **SQL ready within 1 s of a restart, and the rest of the TN memory** (must fix, lower priority: after 1 to 4, before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
-| 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
+| 6.2 | Replay of a log with many changed tables; a CN notices at once that logtail is ready | #36936 | in review |
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
 | 6.4 | TN memory overall: the resident memory is about four times the live heap | | open |
 | 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
@@ -337,7 +337,24 @@ SQL must be ready within 1 s of a restart, whatever the number of tables. This h
 | CN: notice that the TN is ready | up to 1 s, here 0.86 s | 6.1 |
 | CN: start, bootstrap check, first login | about 0.6 s | 6.2 |
 
-With 4.5, the first two steps are gone. The TN of the mini acceptance test is open after 2.7 s instead of 4.1 s, and a CN accepts SQL 2.3 s after the containers are up instead of 4.8 s. 2.2 s of this is the log: it has the creation of 13,557 of the 169,000 relations, and each of them is opened, with 32 loads at a time. A log with changes of fewer tables needs less. Item 6.2 looks at the rest.
+With 4.5, the first two steps are gone. The TN of the mini acceptance test is open after 2.7 s instead of 4.1 s, and a CN accepts SQL 2.3 s after the containers are up instead of 4.8 s. 2.1 s of this is the log: it has changes of 13,557 of the 169,000 relations, and each of them is opened.
+
+Item 6.2 looked at the rest:
+
+- *Order of the loads.* Tables were loaded in the order of the log, at most 100 transactions ahead. Most of the 32 workers waited for a block that another one was reading, and blocks were decoded again after they left the cache. Now the log is read ahead by up to 16,384 transactions or 64 MiB. A worker takes a range of tables that are next to each other in the system tables. A table that the log needs now is loaded at once.
+- *Copies.* Reading the objects of one table from a checkpoint copied the whole block. It now uses the block in the cache. The CN does the same when it subscribes to a table.
+- *CN.* It looked once per second if the logtail service is ready. Now every 20 ms.
+
+| Restart of the mini acceptance test | Before | After |
+| --- | ---: | ---: |
+| TN open, log with changes of 13,557 tables (median of 3) | 2.6 s | 1.5 s |
+| SQL ready after the containers are up, same log (median of 3) | 2.3 s | 1.1 s |
+| TN open, log with changes of 11 tables (one run) | not measured | 0.41 s |
+| SQL ready, same log (one run) | not measured | 0.52 s |
+
+So a restart is within the target, unless very many tables changed since the last checkpoint. The time then depends on the changed tables, not on the tables that exist. With a cache of 2 GiB instead of 512 MiB, the TN opens in 1.3 s, so a larger cache is not the solution.
+
+These times are for connections to a CN. Clients use the proxy, and it took 5 to 30 s longer (6.3). It waited until HAKeeper gave up on its own previous process, because a proxy did not say when it closed. Then it did not know the CNs until its next refresh, up to 5 s later. Now a proxy withdraws when it closes, and looks for CNs when a connection has none: the first query through the proxy succeeds within 0.3 s after the containers are up, in 6 restarts. After a crash a new proxy still waits up to 30 s, because the old one could still be routing.
 
 Item 6.1 was measured alone against `main`, with 6 restarts each. The time from the end of `open-tae` on the TN until a CN noticed it went from 432 ms (21 to 951) to 19 ms (3 to 37), median and range. 50 ms is the pause between two checks, not a limit: a check that itself is slow adds its own time.
 
