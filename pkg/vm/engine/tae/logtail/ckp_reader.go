@@ -559,12 +559,13 @@ func (reader *CKPReader) visitLocations(byBlock bool, visit func(objectio.Locati
 func (reader *CKPReader) PrefetchData(sid string) {
 	// The pipeline prefetches a whole file. Enqueue each file once, even
 	// when it holds many blocks or appears in multiple checkpoint ranges.
-	reader.visitFiles(func(loc objectio.Location) {
+	reader.ForEachFile(func(loc objectio.Location) {
 		ioutil.Prefetch(sid, reader.fs, loc)
 	})
 }
 
-func (reader *CKPReader) visitFiles(visit func(objectio.Location)) {
+// ForEachFile visits each physical checkpoint data file once, regardless of block count.
+func (reader *CKPReader) ForEachFile(visit func(objectio.Location)) {
 	seen := make(map[string]struct{})
 	reader.visitLocations(false, func(loc objectio.Location) {
 		name := loc.Name().String()
@@ -576,26 +577,43 @@ func (reader *CKPReader) visitFiles(visit func(objectio.Location)) {
 	})
 }
 
-func (reader *CKPReader) GetCheckpointData(ctx context.Context) (ckpData *batch.Batch, err error) {
+// ForEachBatch consumes the reader one batch at a time. The callback may
+// filter the batch in place but must not retain it after returning.
+func (reader *CKPReader) ForEachBatch(ctx context.Context, visit func(*batch.Batch) error) error {
 	if reader.withTableID {
 		panic("not support")
 	}
-	ckpData = ckputil.MakeDataScanTableIDBatch()
-	tmpBatch := ckputil.MakeDataScanTableIDBatch()
-	defer tmpBatch.Clean(reader.mp)
+	data := ckputil.MakeDataScanTableIDBatch()
+	defer data.Clean(reader.mp)
 	for {
-		tmpBatch.CleanOnlyData()
-		var end bool
-		if end, err = reader.Read(ctx, tmpBatch, reader.mp); err != nil {
-			return
+		if err := context.Cause(ctx); err != nil {
+			return err
 		}
-		if end {
-			return
+		data.CleanOnlyData()
+		end, err := reader.Read(ctx, data, reader.mp)
+		if err != nil || end {
+			return err
 		}
-		if _, err = ckpData.Append(ctx, reader.mp, tmpBatch); err != nil {
-			return
+		if err := data.CheckLength(); err != nil {
+			return err
+		}
+		if err := visit(data); err != nil {
+			return err
 		}
 	}
+}
+
+func (reader *CKPReader) GetCheckpointData(ctx context.Context) (*batch.Batch, error) {
+	data := ckputil.MakeDataScanTableIDBatch()
+	err := reader.ForEachBatch(ctx, func(bat *batch.Batch) error {
+		_, err := data.Append(ctx, reader.mp, bat)
+		return err
+	})
+	if err != nil {
+		data.Clean(reader.mp)
+		return nil, err
+	}
+	return data, nil
 }
 
 func (reader *CKPReader) LoadBatchData(
@@ -684,19 +702,9 @@ func (reader *CKPReader) ForEachRow(
 	if reader.withTableID {
 		panic("not support")
 	}
-	tmpBatch := ckputil.MakeDataScanTableIDBatch()
-	defer tmpBatch.Clean(reader.mp)
 	defer reader.ckpDataReader.Reset(ctx)
-	for {
-		tmpBatch.CleanOnlyData()
-		var end bool
-		if end, err = reader.Read(ctx, tmpBatch, reader.mp); err != nil {
-			return
-		}
-		if end {
-			return
-		}
-		accouts := vector.MustFixedColNoTypeCheck[uint32](tmpBatch.Vecs[ckputil.TableObjectsAttr_Accout_Idx])
+	return reader.ForEachBatch(ctx, func(tmpBatch *batch.Batch) error {
+		accounts := vector.MustFixedColNoTypeCheck[uint32](tmpBatch.Vecs[ckputil.TableObjectsAttr_Accout_Idx])
 		dbids := vector.MustFixedColNoTypeCheck[uint64](tmpBatch.Vecs[ckputil.TableObjectsAttr_DB_Idx])
 		tableIds := vector.MustFixedColNoTypeCheck[uint64](tmpBatch.Vecs[ckputil.TableObjectsAttr_Table_Idx])
 		objectTypes := vector.MustFixedColNoTypeCheck[int8](tmpBatch.Vecs[ckputil.TableObjectsAttr_ObjectType_Idx])
@@ -705,8 +713,8 @@ func (reader *CKPReader) ForEachRow(
 		deleteTSs := vector.MustFixedColNoTypeCheck[types.TS](tmpBatch.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx])
 		rowids := vector.MustFixedColNoTypeCheck[types.Rowid](tmpBatch.Vecs[ckputil.TableObjectsAttr_PhysicalAddr_Idx])
 		for i, rows := 0, tmpBatch.RowCount(); i < rows; i++ {
-			if err = forEachRow(
-				accouts[i],
+			if err := forEachRow(
+				accounts[i],
 				dbids[i],
 				tableIds[i],
 				objectTypes[i],
@@ -715,10 +723,11 @@ func (reader *CKPReader) ForEachRow(
 				deleteTSs[i],
 				rowids[i],
 			); err != nil {
-				return
+				return err
 			}
 		}
-	}
+		return nil
+	})
 }
 
 func (reader *CKPReader) ConsumeCheckpointWithTableID(
@@ -963,23 +972,6 @@ func getMetaInfo(
 		TombstoneCnt: len(tombstone),
 	}
 	return
-}
-func LoadCheckpointLocations(
-	ctx context.Context,
-	sid string,
-	reader *CKPReader,
-) (map[string]objectio.Location, error) {
-	select {
-	case <-ctx.Done():
-		return nil, context.Cause(ctx)
-	default:
-	}
-	locationMap := make(map[string]objectio.Location)
-	locations := reader.GetLocations()
-	for _, loc := range locations {
-		locationMap[loc.Name().String()] = loc
-	}
-	return locationMap, nil
 }
 
 func GetTableIDsFromCheckpoint(

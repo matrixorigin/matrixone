@@ -835,72 +835,96 @@ func TestCannotHungWithUnstableNetwork(t *testing.T) {
 		})
 }
 
-func TestOrphanTxnHolderCanBeRelease(t *testing.T) {
-	ch := make(chan struct{})
-	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second*5)
-	runLockServiceTests(
-		t,
-		[]string{"s1", "s2"},
-		func(alloc *lockTableAllocator, s []*service) {
-			s1 := s[0]
-			s2 := s[1]
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
-			defer cancel()
+func TestRetireRemoteAdmissionBeforeDeadline(t *testing.T) {
+	h := &mapBasedTxnHolder{}
+	id := []byte("canceled")
+	shard := h.getActiveTxnShard(string(id))
+	cutoff := time.Now().Add(time.Hour).UnixNano()
+	require.True(t, h.retireRemoteAdmission(id, cutoff))
+	// A pooled RPC buffer can be reused as soon as Unlock returns.
+	id[0] = 'x'
+	id = []byte("canceled")
+	require.True(t, h.retireRemoteAdmission(id, cutoff-1))
+	require.Nil(t, h.admitRemoteTxn(id, "owner", cutoff))
+	require.True(t, h.remoteAdmissionExpired(id, cutoff))
+	require.False(t, h.remoteAdmissionExpired(id, cutoff+1))
+	require.False(t, shard.admissionExpired("other", cutoff))
+	require.False(t, h.remoteAdmissionExpired(id, 0))
+	require.False(t, h.retireRemoteAdmission(make([]byte, maxRetiredTxnIDBytes+1), cutoff))
 
-			txn1 := []byte("txn1")
-			txn2 := []byte("txn2")
-			txn3 := []byte("txn3")
-			table := uint64(10)
-			rows := newTestRows(1)
+	// A live fence cannot be evicted to make room for another cancellation.
+	for i := 1; i < maxRetiredTxnsPerShard; i++ {
+		shard.retiredTxns[string(rune(i))] = cutoff
+	}
+	delete(shard.retiredTxns, string(id))
+	shard.retiredTxns["other"] = cutoff
+	require.False(t, h.retireRemoteAdmission(id, cutoff))
+	require.True(t, shard.admissionExpired("other", cutoff))
+	expired := time.Now().Add(-time.Second).UnixNano()
+	shard.retiredTxns["other"] = expired
+	require.True(t, h.retireRemoteAdmission(id, cutoff))
+	require.Equal(t, expired, shard.retiredAdmissionDeadline)
+	require.Len(t, shard.retiredTxns, maxRetiredTxnsPerShard)
+}
 
-			mustAddTestLock(t, ctx, s1, table, txn1, rows, pb.Granularity_Row)
-			require.NoError(t, s1.Unlock(ctx, txn1, timestamp.Timestamp{}))
-
-			_, err := s2.Lock(ctx2, table, rows, txn2, newTestRowExclusiveOptions())
-			require.Error(t, err)
-
-			// make unlock use new connection
-			client := s2.remote.client.(*client)
-			require.NoError(t, client.client.CloseBackend())
-			require.NoError(t, s2.Unlock(ctx, txn2, timestamp.Timestamp{}))
-			close(ch)
-
-			v, err := s1.getLockTable(context.Background(), 0, table)
-			require.NoError(t, err)
-			lt := v.(*localLockTable)
-
-		OUT:
-			for {
-				select {
-				case <-ctx.Done():
-					t.Fail()
-					return
-				default:
-					lt.mu.RLock()
-					_, ok := lt.mu.store.Get(rows[0])
-					lt.mu.RUnlock()
-					if ok {
-						break OUT
-					}
-				}
-				time.Sleep(time.Millisecond * 10)
+func TestLateRemoteLockCannotGrantAfterSourceUnlock(t *testing.T) {
+	previous := remoteLockAdmissionWindow
+	remoteLockAdmissionWindow = 500 * time.Millisecond
+	defer func() { remoteLockAdmissionWindow = previous }()
+	runLockServiceTests(t, []string{"origin", "owner"}, func(_ *lockTableAllocator, nodes []*service) {
+		source, owner := nodes[0], nodes[1]
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		id, row := []byte("late"), []byte("row")
+		opts := newTestRowExclusiveOptions()
+		const table = 988
+		seed := []byte("seed")
+		_, err := owner.Lock(ctx, table, [][]byte{row}, seed, opts)
+		require.NoError(t, err)
+		require.NoError(t, owner.Unlock(ctx, seed, timestamp.Timestamp{}))
+		gate := make(chan struct{})
+		entered := make(chan struct{})
+		var first sync.Once
+		owner.option.beforeRemoteLockBindCheck = func() { first.Do(func() { close(entered); <-gate }) }
+		released := false
+		defer func() {
+			if !released {
+				close(gate)
 			}
-
-			mustAddTestLock(t, ctx, s1, table, txn3, rows, pb.Granularity_Row)
-			require.NoError(t, s1.Unlock(ctx, txn3, timestamp.Timestamp{}))
-		},
-		func(s *service) {
-			s.option.serverOpts = append(s.option.serverOpts,
-				WithServerMessageFilter(func(r *pb.Request) bool {
-					// make handle lock after unlock
-					if r.Method == pb.Method_Lock {
-						cancel2()
-						<-ch
-					}
-					return true
-				}))
-		},
-	)
+		}()
+		callCtx, cancelCall := context.WithCancel(ctx)
+		defer cancelCall()
+		done := make(chan error, 1)
+		go func() { _, err := source.Lock(callCtx, table, [][]byte{row}, id, opts); done <- err }()
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("request did not reach owner")
+		}
+		cancelCall()
+		select {
+		case err := <-done:
+			require.Error(t, err)
+		case <-ctx.Done():
+			t.Fatal("source Lock did not return")
+		}
+		require.NoError(t, source.Unlock(ctx, id, timestamp.Timestamp{}))
+		close(gate)
+		released = true
+		require.Eventually(t, func() bool {
+			owner.mu.RLock()
+			defer owner.mu.RUnlock()
+			return owner.mu.lockAdmissions == 0
+		}, time.Second, time.Millisecond, "the delayed owner handler must finish before inspecting the row")
+		id2 := []byte("contender")
+		opts.Policy = pb.WaitPolicy_FastFail
+		_, err = source.Lock(ctx, table, [][]byte{row}, id2, opts)
+		require.NoError(t, err)
+		require.NoError(t, source.Unlock(ctx, id2, timestamp.Timestamp{}))
+		_, locked, err := owner.GetLockHolder(ctx, table, row, opts)
+		require.NoError(t, err)
+		require.False(t, locked)
+	})
 }
 
 func TestValidTxnWithLocalTxn(t *testing.T) {

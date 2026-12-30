@@ -476,12 +476,12 @@ func TestExecBackupKeepsSnapshotRetainedObjectFromCompactedCheckpoint(t *testing
 	)
 	incrementalEntry.SetLocation(incrementalLocation, incrementalLocation)
 	metaRecorder := &backupCheckpointMetaRecorder{files: make(map[string]struct{})}
-	_, _, compactedEntry, compactedRows, err := gc.MergeCheckpoint(
+	_, _, compactedEntry, err := gc.MergeCheckpoint(
 		ctx, "snapshot-retained-test", "backup-test", []*checkpoint.CheckpointEntry{incrementalEntry},
 		&filter, &checkpointEnd, metaRecorder, common.CheckpointAllocator, src,
+		func(*batch.Batch) {},
 	)
 	require.NoError(t, err)
-	defer compactedRows.Clean(common.CheckpointAllocator)
 	require.Equal(t, checkpoint.ET_Compacted, compactedEntry.GetType())
 	require.Len(t, metaRecorder.files, 1)
 	compactedObjects, _, err := logtail.LoadCheckpointEntriesFromKey(
