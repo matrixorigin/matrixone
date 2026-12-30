@@ -529,6 +529,24 @@ func TestRegexDialectBoundaries(t *testing.T) {
 		{`(a\1)`, "x", true},
 		{`((a)\2)`, "aa", true},
 		{`((a)\2)`, "ab", false},
+		{`(a)?b\1`, "b", false},
+		{`(a)?b\1`, "aba", true},
+		{`(a*)b\1`, "b", true},
+		{`(?:(a)|b)\1`, "b", false},
+		{`(?:(a)|b)\1`, "aa", true},
+		{`(?!(a))b\1`, "b", false},
+		{`(?=(a))\1`, "a", true},
+		{`(a)?b\1+`, "b", false},
+		{`(a)?b\1*`, "b", true},
+		{`(a)?b\1+`, "abaa", true},
+		{`(a)?(b)\2\1`, "bb", false},
+		{`(a)?(b)\2\1`, "abba", true},
+		{`a{20}{50}`, strings.Repeat("a", 1000), true},
+		{`a{7}{143}`, strings.Repeat("a", 1001), true},
+		{`a{32}{32}`, strings.Repeat("a", 1024), true},
+		{`a{0032}{0032}`, "b", false},
+		{`(?:a{0032}){0032}`, strings.Repeat("a", 1024), true},
+		{`(a{32}){32}`, strings.Repeat("a", 1023), false},
 	} {
 		for _, prefix := range []string{"", "(?=.)"} {
 			pat := "^" + prefix + tc.pattern + "$"
@@ -582,6 +600,17 @@ func TestRegexECMATranslation(t *testing.T) {
 		{`(?!z)z`, RegexStatusValidTier2},
 		{`(a)\1`, RegexStatusValidTier2},
 		{`a{1001}`, RegexStatusValidTier2},
+		{`a{20}{50}`, RegexStatusValidTier1},
+		{`a{7}{143}`, RegexStatusValidTier2},
+		{`a{0032}{0032}`, RegexStatusValidTier2},
+		{`(?:a{32}){32}`, RegexStatusValidTier2},
+		{`(a{32}){32}`, RegexStatusValidTier2},
+		{`(?:a{20}b{20}){50}`, RegexStatusValidTier1},
+		{`(?:a{20}|b{21}){50}`, RegexStatusValidTier2},
+		{`(?:a{1,21}b){50}`, RegexStatusValidTier2},
+		{`(?:a{21,}){50}`, RegexStatusValidTier2},
+		{`a{1000}{0}{1000}`, RegexStatusValidTier1},
+		{`a` + strings.Repeat(`{1000}`, 10), RegexStatusValidTier2},
 		{`(?<=a)b`, RegexStatusSyntaxInvalid},
 		{`(?<!a)b`, RegexStatusSyntaxInvalid},
 		{`(?<n>a)`, RegexStatusSyntaxInvalid},
@@ -637,6 +666,8 @@ func FuzzRegexTranslate(f *testing.F) {
 	for _, seed := range []string{
 		`^[a-z]+$`, `(?=a)a`, `(?!z)z`, `[[:alpha:]]`, `[a-z-[aeiou]]`,
 		`\u0041`, `\cA`, `[^]`, `[]`, `(a)\1`, `{foo}`, `a{,2}`, `(?<=a)b`, `[`,
+		`^(a)?b\1$`, `^(?:(a)|b)\1$`, `^(a*)b\1$`,
+		`^a{32}{32}$`, `^(?:a{32}){32}$`, `^a{0032}{0032}$`, `^(?:a{0032}){0032}$`,
 	} {
 		f.Add(seed)
 	}
@@ -772,6 +803,10 @@ func TestRegexBackrefLiteralBoundary(t *testing.T) {
 }
 
 func TestRegexExpansionBudget(t *testing.T) {
+	_, _, compileErr := DefaultRegexCompiler{}.CompileRegex("private{1001}", RegexTier1)
+	require.ErrorContains(t, compileErr, "cannot be compiled")
+	require.NotContains(t, compileErr.Error(), "1001")
+
 	pat := `{"pattern":"(?:` + strings.Repeat("a", 64) + `){1000}"}`
 	ctx := context.Background()
 	one, err := Compile(ctx, "json_schema_valid", parseTestJSON(t, pat), nil)

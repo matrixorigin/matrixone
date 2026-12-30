@@ -1,0 +1,102 @@
+"""Cold upgrade of JSON Schema expressions (#36458).
+
+Use an empty, isolated database instance and PyMySQL. Set MO_TEST_PASSWORD.
+Run "python3 json_schema_upgrade.py seed --port PORT" with the legacy
+gojsonschema service (v4.2.9 or pre-change main). Stop it cleanly, start
+the candidate on the same storage, then run the command with "verify".
+"""
+
+import argparse
+import json
+import os
+
+import pymysql
+
+
+def check(cur, query, expected):
+    cur.execute(query)
+    rows = cur.fetchall()
+    if rows != expected:
+        raise AssertionError((query, rows, expected))
+
+
+def flags(cur, stored, current):
+    check(cur, "SELECT id, saved, live FROM docs ORDER BY id",
+          tuple((i, a, b) for i, (a, b) in enumerate(zip(stored, current), 1)))
+    check(cur, "SELECT id, ok FROM audit_docs ORDER BY id", tuple(enumerate(current, 1)))
+    for value in (0, 1):
+        query = f"SELECT id FROM docs FORCE INDEX (by_flag) WHERE saved={value} ORDER BY id"
+        cur.execute("EXPLAIN " + query)
+        plan = cur.fetchall()
+        if not any("Index Table Scan on docs.by_flag" in row[0] for row in plan):
+            raise AssertionError(plan)
+        check(cur, query, tuple((i,) for i, flag in enumerate(stored, 1) if flag == value))
+    cur.execute("SELECT id, saved_report, report FROM audit_docs ORDER BY id")
+    rows = cur.fetchall()
+    if len(rows) != len(stored):
+        raise AssertionError(rows)
+    for i, saved, report in rows:
+        for raw, valid in ((saved, stored[i - 1]), (report, current[i - 1])):
+            expected = {"valid": True}
+            if not valid:
+                keyword = "type" if i == 1 else "enum"
+                expected = {"valid": False, "schema-location": "#", "document-location": "#",
+                            "schema-failed-keyword": keyword,
+                            "reason": f"The JSON document location '#' failed requirement '{keyword}' at JSON Schema location '#'"}
+            if json.loads(raw) != expected:
+                raise AssertionError((i, raw, expected))
+
+
+def seed(cur):
+    cur.execute("CREATE DATABASE issue36458")
+    cur.execute("USE issue36458")
+    cur.execute("""CREATE TABLE docs (
+        id INT PRIMARY KEY, s VARCHAR(100), doc JSON, guard_doc JSON,
+        saved BOOL GENERATED ALWAYS AS (JSON_SCHEMA_VALID(s,doc)) STORED,
+        live BOOL GENERATED ALWAYS AS (JSON_SCHEMA_VALID(s,doc)) VIRTUAL,
+        saved_report JSON GENERATED ALWAYS AS (JSON_SCHEMA_VALIDATION_REPORT(s,doc)) STORED,
+        KEY by_flag (saved),
+        CONSTRAINT integer_guard CHECK (JSON_SCHEMA_VALID('{"type":"integer"}',guard_doc))
+    )""")
+    cur.execute("""CREATE VIEW audit_docs AS SELECT id, saved_report,
+        JSON_SCHEMA_VALID(s,doc) AS ok, JSON_SCHEMA_VALIDATION_REPORT(s,doc) AS report FROM docs""")
+    cur.execute("""INSERT INTO docs (id,s,doc,guard_doc) VALUES
+        (1,'{"type":"integer"}','1.0','1.0'),
+        (2,'{"enum":[9007199254740993]}','9007199254740992','1'),
+        (3,'{"enum":[9007199254740993]}','9007199254740993','1')""")
+    flags(cur, (1, 1, 1), (1, 1, 1))
+
+
+def verify(cur):
+    cur.execute("USE issue36458")
+    flags(cur, (1, 1, 1), (0, 0, 1))
+    for statement in (
+        """INSERT INTO docs (id,s,doc,guard_doc) VALUES (4,'{}','1','1.0')""",
+        "UPDATE docs SET guard_doc='1.0' WHERE id=1",
+    ):
+        try:
+            cur.execute(statement)
+        except pymysql.MySQLError as exc:
+            if "Check constraint 'integer_guard' is violated" not in str(exc):
+                raise
+        else:
+            raise AssertionError(statement)
+    cur.execute("""INSERT INTO docs (id,s,doc,guard_doc) VALUES
+        (4,'{"enum":[9007199254740993]}','9007199254740992','1')""")
+    flags(cur, (1, 1, 1, 0), (0, 0, 1, 0))
+    cur.execute("UPDATE docs SET guard_doc='1', doc=doc WHERE id IN (1,2)")
+    flags(cur, (0, 0, 1, 0), (0, 0, 1, 0))
+    cur.execute("ALTER TABLE docs DROP INDEX by_flag")
+    cur.execute("ALTER TABLE docs ADD INDEX by_flag (saved)")
+    flags(cur, (0, 0, 1, 0), (0, 0, 1, 0))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("seed", "verify"))
+    parser.add_argument("--port", type=int, required=True)
+    args = parser.parse_args()
+    with pymysql.connect(host="127.0.0.1", port=args.port, user="root",
+                         password=os.environ["MO_TEST_PASSWORD"], autocommit=True) as db:
+        with db.cursor() as cursor:
+            (seed if args.phase == "seed" else verify)(cursor)

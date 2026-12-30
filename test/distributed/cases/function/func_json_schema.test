@@ -155,6 +155,8 @@ insert into json_schema_draft4_rows values (11, '{"pattern":"^\\\\01$"}', '"x"')
 insert into json_schema_draft4_rows values (15, '{"enum":[0]}', concat(repeat('[',100),'1',repeat(']',100))), (16, '{"not":{"enum":[0]}}', concat(repeat('{"a":',100),'1',repeat('}',100)));
 insert into json_schema_draft4_rows values (17, '{"pattern":"^[[:d:]]$"}', '"x"'), (18, '{"patternProperties":{"^(?=.)[[:DIGIT:]]$":{"type":"number"}}}', '{"1":false}'), (19, '{"pattern":"^(?=.)[[:W:]]$"}', '"_"'), (20, '{"pattern":"^[[:bogus:]]$"}', '"x"');
 insert into json_schema_draft4_rows values (21, '{"pattern":"^[[:d:]]++$"}', '"x"'), (22, '{"patternProperties":{"^(?=.)[[=a=]]$":{"type":"number"}}}', '{"A":false}'), (23, '{"pattern":"^[[.space.]]$"}', '" "');
+insert into json_schema_draft4_rows values (24, '{"pattern":"^(a)?b\\\\1$"}', '"b"'), (25, '{"pattern":"^(a*)b\\\\1$"}', '"b"'), (26, '{"patternProperties":{"^(a)?b\\\\1$":{"type":"integer"}}}', '{"b":"x"}'), (27, '{"patternProperties":{"^(a*)b\\\\1$":{"type":"integer"}}}', '{"b":"x"}');
+insert into json_schema_draft4_rows values (28, '{"pattern":"^a{0032}{0032}$"}', '"b"'), (29, '{"pattern":"^(?:a{32}){32}$"}', concat('"', repeat('a',1024), '"'));
 select id, json_schema_valid(s, d), json_schema_validation_report(s, d) from json_schema_draft4_rows order by id;
 drop table json_schema_draft4_rows;
 
@@ -211,7 +213,7 @@ select json_schema_validation_report('{"type":"object","properties":{"a":{"type"
 select json_schema_validation_report('{"type":"object","properties":{"a":{"type":"string"}},"patternProperties":{"^a":{"type":"integer"}}}', '{"a":"x"}');
 select json_schema_validation_report('{"type":"object","dependencies":{"a":["b"]}}', '{"a":1}');
 
--- Frozen legacy gojsonschema results vs re-evaluation on stored JSON after upgrade.
+-- Same-version controls for the cold upgrade in test/manual/issue36458/json_schema_upgrade.py.
 drop table if exists json_schema_legacy;
 create table json_schema_legacy (id int primary key, s varchar(100), doc json, old_flag bool, old_report json);
 insert into json_schema_legacy values (1, '{"type":"integer"}', '1.0', true, '{"valid":true}'), (2, '{"enum":[9007199254740993]}', '9007199254740992', true, '{"valid":true}'), (3, '{"enum":[9007199254740993]}', '9007199254740993', true, '{"valid":true}');

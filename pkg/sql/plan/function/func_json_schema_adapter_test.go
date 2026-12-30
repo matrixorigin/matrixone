@@ -33,16 +33,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type jsonSchemaOverloadCase struct {
+	name      string
+	schema    string
+	doc       string
+	valid     bool
+	reportErr string // optional exact report for an invalid document
+}
+
 func TestJsonSchemaIssue36458LargeIntegerMatrix(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	type testCase struct {
-		name      string
-		schema    string
-		doc       string
-		valid     bool
-		reportErr string // non-empty when valid == false
-	}
-	cases := []testCase{
+	checkJsonSchemaOverloads(t, []jsonSchemaOverloadCase{
 		{
 			name:      "enum int64 max vs max-1",
 			schema:    `{"enum":[9223372036854775807]}`,
@@ -155,7 +155,32 @@ func TestJsonSchemaIssue36458LargeIntegerMatrix(t *testing.T) {
 			doc:    `{"id":9223372036854775806}`,
 			valid:  false,
 		},
-	}
+	})
+}
+
+func TestJsonSchemaRegexOverloads(t *testing.T) {
+	defer regexp2.StopTimeoutClock()
+	before := jsonSchemaRegexp2ActiveBytes.Load()
+	const patternErr = `{"document-location":"#","reason":"The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'","schema-failed-keyword":"pattern","schema-location":"#","valid":false}`
+	const propertyErr = `{"document-location":"#/b","reason":"The JSON document location '#/b' failed requirement 'patternProperties' at JSON Schema location '#'","schema-failed-keyword":"patternProperties","schema-location":"#","valid":false}`
+	checkJsonSchemaOverloads(t, []jsonSchemaOverloadCase{
+		{"absent", `{"pattern":"^(a)?b\\1$"}`, `"b"`, false, patternErr},
+		{"alternate", `{"pattern":"^(?:(a)|b)\\1$"}`, `"b"`, false, patternErr},
+		{"empty", `{"pattern":"^(a*)b\\1$"}`, `"b"`, true, ""},
+		{"present", `{"pattern":"^(a)?b\\1$"}`, `"aba"`, true, ""},
+		{"property absent", `{"patternProperties":{"^(a)?b\\1$":{"type":"integer"}}}`, `{"b":"x"}`, true, ""},
+		{"property empty", `{"patternProperties":{"^(a*)b\\1$":{"type":"integer"}}}`, `{"b":"x"}`, false, propertyErr},
+		{"stacked", `{"pattern":"^a{0032}{0032}$"}`, `"b"`, false, patternErr},
+		{"nested", `{"pattern":"^(?:a{32}){32}$"}`, `"` + strings.Repeat("a", 1024) + `"`, true, ""},
+		{"property nested", `{"patternProperties":{"^(?:b{32}){32}$":{"type":"integer"}}}`, `{"b":"x"}`, true, ""},
+		{"property stacked", `{"patternProperties":{"^b{32}{32}$":{"type":"integer"}},"additionalProperties":false}`, `{"` + strings.Repeat("b", 1024) + `":1}`, true, ""},
+	})
+	require.Equal(t, before, jsonSchemaRegexp2ActiveBytes.Load())
+}
+
+func checkJsonSchemaOverloads(t *testing.T, cases []jsonSchemaOverloadCase) {
+	t.Helper()
+	proc := testutil.NewProcess(t)
 
 	overloads := [][2]types.Type{
 		{types.T_varchar.ToType(), types.T_varchar.ToType()},

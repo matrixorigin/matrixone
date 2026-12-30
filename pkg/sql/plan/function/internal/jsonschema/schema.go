@@ -76,7 +76,8 @@ func (DefaultRegexCompiler) CompileRegex(translated string, tier RegexTier) (Reg
 	owned := strings.Clone(translated)
 	re, err := regexp.Compile(owned)
 	if err != nil {
-		return nil, 0, err
+		// regexp/syntax errors include the offending source fragment.
+		return nil, 0, sentinelError("JSON Schema regular expression cannot be compiled")
 	}
 	return &stdlibTier1Matcher{re: re}, 256 + len(owned)*4, nil
 }

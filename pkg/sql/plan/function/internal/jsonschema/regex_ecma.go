@@ -119,7 +119,12 @@ func TranslateMySQLRegex(pat string) RegexTranslation {
 	if p.pos != len(p.src) {
 		return RegexTranslation{Status: RegexStatusSyntaxInvalid}
 	}
-	if p.needsTier2 {
+	var programBytes int64
+	var fitsRE2 bool
+	if !p.needsTier2 {
+		programBytes, fitsRE2 = re2ProgramBytes(ast, re2MaxQuantifierValue)
+	}
+	if !fitsRE2 {
 		var b strings.Builder
 		b.Grow(len(pat) + 32)
 		emitRegexp2(&b, ast)
@@ -128,7 +133,6 @@ func TranslateMySQLRegex(pat string) RegexTranslation {
 			Translated: b.String(),
 		}
 	}
-	programBytes := re2ProgramBytes(ast)
 	if programBytes > MaxSchemaBytes {
 		return RegexTranslation{Status: RegexStatusBudgetExceeded}
 	}
@@ -352,9 +356,6 @@ func (p *ecmaParser) parseQuantifier(atom *regexNode) (*regexNode, RegexStatus) 
 	}
 	if minQ > maxRegexQuantifierValue || (maxQ >= 0 && maxQ > maxRegexQuantifierValue) {
 		return nil, RegexStatusBudgetExceeded
-	}
-	if minQ > re2MaxQuantifierValue || maxQ > re2MaxQuantifierValue {
-		p.needsTier2 = true
 	}
 	return &regexNode{
 		kind:      rnRepeat,
@@ -648,21 +649,45 @@ func (p *ecmaParser) parseClassAtom() (ccItem, RegexStatus) {
 // before regexp.Compile expands it. Each instruction reserves 96 bytes for
 // syntax.Inst, slice growth and rune/prefix storage. Saturate at each node
 // so even nested repeats cannot overflow the estimate.
-func re2ProgramBytes(n *regexNode) int64 {
+// Like regexp/syntax.repeatIsValid, divide the remaining count along each
+// path. Siblings share the same limit, and an unbounded repeat uses its
+// minimum. A false result selects Tier 2 before expanding anything in RE2.
+func re2ProgramBytes(n *regexNode, limit int) (int64, bool) {
 	const inst int64 = 96
 	var size int64
 	switch n.kind {
 	case rnRepeat:
 		copies := max(1, n.minRepeat, n.maxRepeat)
-		size = int64(copies) * (re2ProgramBytes(n.child) + inst)
+		if copies > limit {
+			return 0, false
+		}
+		limit /= copies
+		if n.maxRepeat == 0 {
+			// The operand must parse on its own but is never expanded.
+			limit = re2MaxQuantifierValue
+			copies = 0
+		}
+		child, ok := re2ProgramBytes(n.child, limit)
+		if !ok {
+			return 0, false
+		}
+		size = int64(copies) * (child + inst)
 	case rnGroup:
-		size = re2ProgramBytes(n.child)
+		var ok bool
+		size, ok = re2ProgramBytes(n.child, limit)
+		if !ok {
+			return 0, false
+		}
 		if n.capturing {
 			size += 2 * inst
 		}
 	case rnConcat, rnAlt:
 		for _, child := range n.children {
-			size += re2ProgramBytes(child)
+			part, ok := re2ProgramBytes(child, limit)
+			if !ok {
+				return 0, false
+			}
+			size += part
 			if n.kind == rnAlt {
 				size += inst
 			}
@@ -672,7 +697,7 @@ func re2ProgramBytes(n *regexNode) int64 {
 	default:
 		size = inst
 	}
-	return min(size, MaxSchemaBytes+1)
+	return min(size, MaxSchemaBytes+1), true
 }
 
 func emitRE2(b *strings.Builder, n *regexNode) {
@@ -757,8 +782,15 @@ func emitRegexp2(b *strings.Builder, n *regexNode) {
 	case rnCharClass:
 		emitCharClass(b, n, true)
 	case rnBackref:
-		b.WriteByte('\\')
-		b.WriteString(strconv.Itoa(n.backref))
+		// regexp2 ECMAScript lets an unmatched capture match empty.
+		// libstdc++ requires participation, even for a zero-length match.
+		// Keep the test and reference in one atom for quantified references.
+		group := strconv.Itoa(n.backref)
+		b.WriteString(`(?(`)
+		b.WriteString(group)
+		b.WriteString(`)\`)
+		b.WriteString(group)
+		b.WriteString(`|(?!))`)
 	case rnGroup:
 		if n.capturing {
 			b.WriteByte('(')
