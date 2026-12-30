@@ -102,6 +102,9 @@ type accountSet struct {
 const (
 	accountEvicting    = math.MinInt32
 	maxAccountsLoading = 64
+	// Estimate the state, its two channels and map entry even after GC
+	// removes the last database and table.
+	accountStateWeight = 512
 )
 
 type accountState struct {
@@ -188,7 +191,7 @@ func (cc *CatalogCache) AcquireAccount(ctx context.Context, account uint32) (Acc
 			continue
 		}
 		if wait == nil {
-			s := &accountState{id: account, done: make(chan struct{}), gone: make(chan struct{})}
+			s := &accountState{id: account, weight: accountStateWeight, done: make(chan struct{}), gone: make(chan struct{})}
 			s.users.Store(1)
 			set.states.Store(account, s)
 			after := set.changed[tableChangeBucket(account)]
@@ -272,13 +275,16 @@ func (cc *CatalogCache) loadAccount(ctx context.Context, s *accountState, after 
 	// last change and rows.At, so they are also the content since then.
 	cc.tableChange.Lock()
 	s.partial = rows.Partial
+	// Logtail only appends. The loader guarantees that this immutable prefix
+	// contains every queued change through rows.At.
+	queued := s.queued
+	cc.tableChange.Unlock()
 	s.start = after
-	for _, change := range s.queued {
+	for _, change := range queued {
 		if change.ts.LessEq(rows.At) && change.ts.Greater(s.start) {
 			s.start = change.ts
 		}
 	}
-	cc.tableChange.Unlock()
 	if first := cc.GetStartTS().ToTimestamp(); first.Greater(s.start) {
 		s.start = first
 	}
@@ -320,10 +326,23 @@ func (cc *CatalogCache) loadAccount(ctx context.Context, s *accountState, after 
 
 	cc.tableChange.Lock()
 	defer cc.finishTableChanges()
-	for _, change := range s.queued {
-		if change.ts.Greater(rows.At) {
-			change.apply()
+	// New arrivals append behind the remaining changes between batches.
+	// Keep the final empty check and publication in one critical section.
+	for len(s.queued) > 0 {
+		n := min(len(s.queued), accountLockBatch)
+		batch := s.queued[:n]
+		s.queued = s.queued[n:]
+		for _, change := range batch {
+			if change.ts.Greater(rows.At) {
+				change.apply()
+			}
 		}
+		clear(batch)
+		if len(s.queued) == 0 {
+			break
+		}
+		cc.finishTableChanges()
+		cc.tableChange.Lock()
 	}
 	s.queued = nil
 	cc.addTotalWeightLocked(s.weight)

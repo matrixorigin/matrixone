@@ -455,6 +455,61 @@ func TestAccountIsVisibleAfterQueuedChanges(t *testing.T) {
 	require.True(t, applied)
 }
 
+func TestAccountReplayYieldsBetweenBatches(t *testing.T) {
+	m := newAccountModel(t, 0)
+	cc := m.lazy
+	applied := 0
+	cc.accounts.load = func(_ context.Context, account uint32, _ timestamp.Timestamp) (AccountRows, error) {
+		cc.tableChange.Lock()
+		defer cc.finishTableChanges()
+		cc.changeAccountLocked(account, physical(1), func() { t.Fatal("replayed change included in snapshot") })
+		for i := range accountLockBatch + 1 {
+			cc.changeAccountLocked(account, physical(int64(i+2)), func() {
+				require.Equal(t, i, applied)
+				applied++
+				if i == 0 {
+					// Simulate a logtail arrival while the account is still unpublished.
+					cc.changeAccountLocked(account, physical(accountLockBatch+3), func() {
+						require.Nil(t, cc.accounts.pin(account))
+						require.Equal(t, accountLockBatch+1, applied)
+						applied++
+					})
+				}
+				if i == accountLockBatch {
+					require.False(t, cc.tableChange.byAccount[tableChangeBucket(account)].held,
+						"first batch still holds its change bucket")
+				}
+			})
+		}
+		return AccountRows{At: physical(1)}, nil
+	}
+	pin, err := cc.AcquireAccount(t.Context(), 1)
+	require.NoError(t, err)
+	defer pin.Release()
+	require.Equal(t, accountLockBatch+2, applied)
+	require.Nil(t, pin.state.queued)
+}
+
+func TestEmptyAccountsRemainBudgetedAfterGC(t *testing.T) {
+	m := newAccountModel(t, 2*accountStateWeight)
+	m.applied.Store(1)
+	var pins []AccountPin
+	for account := uint32(1); account <= 3; account++ {
+		pin, err := m.lazy.AcquireAccount(t.Context(), account)
+		require.NoError(t, err)
+		pins = append(pins, pin)
+		m.createDatabase(2, account, modelDatabaseID(account), "db")
+		m.dropDatabase(3, account, "db")
+	}
+	m.lazy.GC(physical(4))
+	require.EqualValues(t, 3*accountStateWeight, m.lazy.AccountCacheStats().Bytes)
+	for _, pin := range pins {
+		pin.Release()
+	}
+	requireWithinBudget(t, m.lazy)
+	require.Equal(t, AccountCacheStats{Accounts: 2, Bytes: 2 * accountStateWeight}, m.lazy.AccountCacheStats())
+}
+
 func requireWithinBudget(t *testing.T, cc *CatalogCache) {
 	t.Helper()
 	require.Eventually(t, func() bool {

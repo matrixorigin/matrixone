@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
@@ -174,6 +175,44 @@ func TestTableLoadIsShared(t *testing.T) {
 	require.NoError(t, <-results)
 	require.EqualValues(t, 1, m.tableLoads.Load())
 	require.Empty(t, pin.state.tableLoads)
+}
+
+func TestTableMissIsSharedOnlyWithCurrentWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, pin, name := newPartialAccount(t)
+		defer pin.Release()
+		// The table was dropped before it was ever loaded.
+		m.dropTable(2, 1, name.Database, name.Table)
+		m.applied.Store(2)
+		proceed := make(chan struct{})
+		m.lazy.accounts.tables = hookedTables{accountModel: m, before: func() error {
+			<-proceed
+			return nil
+		}}
+		lookup := func(ts int64) <-chan bool {
+			result := make(chan bool, 1)
+			go func() {
+				complete, err := m.lazy.EnsureTable(t.Context(), pin, name, physical(ts))
+				if err != nil {
+					t.Error(err)
+				}
+				result <- complete
+			}()
+			return result
+		}
+		first := lookup(2)
+		synctest.Wait()
+		current, historical := lookup(2), lookup(1)
+		synctest.Wait()
+		close(proceed)
+		require.True(t, <-first)
+		require.True(t, <-current)
+		require.False(t, <-historical, "the earlier snapshot must fall back to storage")
+		require.EqualValues(t, 1, m.tableLoads.Load())
+
+		require.True(t, <-lookup(2))
+		require.EqualValues(t, 2, m.tableLoads.Load(), "a miss must not outlive the load")
+	})
 }
 
 func TestTableLoadFailure(t *testing.T) {

@@ -65,6 +65,8 @@ type tableLoad struct {
 	since timestamp.Timestamp
 	pk    []byte // its primary key in mo_tables
 	done  chan struct{}
+	// A validated miss is shared only with callers already waiting on done.
+	missing bool
 }
 
 // Partial reports whether tables may be missing from the acquired account.
@@ -99,6 +101,9 @@ func (cc *CatalogCache) EnsureTable(ctx context.Context, pin AccountPin, name Ta
 			cc.tableChange.Unlock()
 			select {
 			case <-other.done:
+				if other.missing {
+					return ts.GreaterEq(other.since), nil
+				}
 			case <-ctx.Done():
 				return false, context.Cause(ctx)
 			}
@@ -117,13 +122,14 @@ func (cc *CatalogCache) EnsureTable(ctx context.Context, pin AccountPin, name Ta
 
 		cc.tableChange.Lock()
 		delete(s.tableLoads, name)
-		close(load.done)
 		if err != nil {
+			close(load.done)
 			cc.tableChange.Unlock()
 			return false, err
 		}
 		if known, _ := cc.tableKnown(s.id, name, ts); known || load.since.Greater(at) {
 			// The table changed during the load.
+			close(load.done)
 			cc.tableChange.Unlock()
 			continue
 		}
@@ -132,7 +138,10 @@ func (cc *CatalogCache) EnsureTable(ctx context.Context, pin AccountPin, name Ta
 		}
 		if item != nil {
 			cc.addLoadedTableLocked(item, cols, load.since)
+		} else {
+			load.missing = true
 		}
+		close(load.done)
 		cc.finishTableChanges()
 		return ts.GreaterEq(load.since), nil
 	}

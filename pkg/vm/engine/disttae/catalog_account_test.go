@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	mocklock "github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
@@ -148,6 +149,36 @@ func TestPrefetchCatalogTablesWarm(t *testing.T) {
 	// The slice of names, the pin and nothing else.
 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() { e.PrefetchCatalogTables(t.Context(), 7, names...) }), 1.0)
 	require.EqualValues(t, 1, loads.Load())
+}
+
+func TestLoadNameByIDReleasesResult(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime(t.Name(), rt)
+	defer runtime.RemoveServiceBasedRuntime(t.Name(), rt)
+	op, txn := newResetTxnForTest(t, &Engine{service: t.Name()})
+	locks := mocklock.NewMockLockService(gomock.NewController(t))
+	locks.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: t.Name()}).AnyTimes()
+	txn.proc.Base.LockService = locks
+	mp := txn.proc.Mp()
+	rt.SetGlobalVariables(runtime.InternalSQLExecutor, queryPublicationFenceExecutor{
+		read: func(context.Context, string, executor.Options) (executor.Result, error) {
+			res := executor.NewResult(mp)
+			b := batch.NewWithSize(2)
+			for i, name := range []string{"tbl", "db"} {
+				b.Vecs[i] = vector.NewVec(types.T_varchar.ToType())
+				require.NoError(t, vector.AppendBytes(b.Vecs[i], []byte(name), false, mp))
+			}
+			b.SetRowCount(1)
+			res.Batches = append(res.Batches, b)
+			return res, nil
+		},
+	})
+	before := mp.OnHeapCurrNB()
+	db, table, err := loadNameByIdFromStorage(t.Context(), op, 7, 101)
+	require.NoError(t, err)
+	require.Equal(t, "db", db)
+	require.Equal(t, "tbl", table)
+	require.Equal(t, before, mp.OnHeapCurrNB())
 }
 
 func TestLoadAccountFixedSnapshotAndColumnScope(t *testing.T) {
