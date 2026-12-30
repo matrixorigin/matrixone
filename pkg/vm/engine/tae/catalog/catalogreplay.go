@@ -135,9 +135,11 @@ func (catalog *Catalog) onReplayUpdateTable(cmd *EntryCommand[*TableMVCCNode, *T
 	if err != nil {
 		panic(err)
 	}
-	tbl, err := db.GetTableEntryByID(cmd.ID.TableID)
-
 	un := cmd.mvccNode
+	tbl, err := catalog.GetReplayTable(db, un.BaseNode.Schema.Name, cmd.ID.TableID)
+	if err != nil && !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		panic(err)
+	}
 	if err != nil {
 		db.Lock()
 		defer db.Unlock()
@@ -214,7 +216,7 @@ func (catalog *Catalog) onReplayUpdateObject(
 		}
 		panic(err)
 	}
-	rel, err := db.GetTableEntryByID(cmd.ID.TableID)
+	rel, err := catalog.GetReplayTable(db, "", cmd.ID.TableID)
 	if err != nil {
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			return
@@ -458,13 +460,16 @@ func requireReplayFields(bat replayBatch, row int, names ...string) error {
 // The synthetic timestamp identifies catalog nodes reconstructed from a checkpoint.
 var checkpointCatalogTS = types.BuildTS(42424242, 0)
 
+// SysTableScan visits the rows of a system table.
+type SysTableScan = func(context.Context, *TableEntry, txnif.AsyncTxn, func(*batch.BatchWithDeletes, int) error) error
+
 // ReplayFromSysTableObjects rebuilds the catalog without retaining raw system
 // table batches. Only owned schemas and their lookup by table identity remain
 // live while columns are read. Replay tasks do not borrow scanner buffers.
 func (catalog *Catalog) ReplayFromSysTableObjects(
 	ctx context.Context,
 	readTxn txnif.AsyncTxn,
-	scan func(context.Context, *TableEntry, txnif.AsyncTxn, func(*batch.BatchWithDeletes, int) error) error,
+	scan SysTableScan,
 	replayer ObjectListReplayer,
 ) error {
 	db, err := catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
@@ -484,25 +489,8 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 		return err
 	}
 
-	// Keep checkpoint-created entries before WAL operations that may drop them.
-	txnNode := &txnbase.TxnMVCCNode{Start: checkpointCatalogTS, Prepare: checkpointCatalogTS, End: checkpointCatalogTS}
-	if err = scan(ctx, dbTbl, readTxn, func(rows *batch.BatchWithDeletes, row int) error {
-		bat := replayBatch{rows, dbTbl.GetLastestSchema(false)}
-		if err := requireReplayFields(bat, row, pkgcatalog.SystemDBAttr_ID, pkgcatalog.SystemDBAttr_Name); err != nil {
-			return err
-		}
-		catalog.onReplayCreateDB(
-			replayFixed[uint64](bat, pkgcatalog.SystemDBAttr_ID, row),
-			replayString(bat, pkgcatalog.SystemDBAttr_Name, row), txnNode,
-			replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_AccID, row),
-			replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_Creator, row),
-			replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_Owner, row),
-			replayFixed[types.Timestamp](bat, pkgcatalog.SystemDBAttr_CreateAt, row),
-			replayString(bat, pkgcatalog.SystemDBAttr_CreateSQL, row),
-			replayString(bat, pkgcatalog.SystemDBAttr_Type, row),
-		)
-		return nil
-	}); err != nil {
+	txnNode, err := catalog.replayDatabases(ctx, dbTbl, readTxn, scan)
+	if err != nil {
 		return err
 	}
 
@@ -583,41 +571,80 @@ func (catalog *Catalog) ReplayFromSysTableObjects(
 	return nil
 }
 
-func (catalog *Catalog) onReplayCreateDB(
-	dbid uint64, name string, txnNode *txnbase.TxnMVCCNode,
-	tenantID, userID, roleID uint32, createAt types.Timestamp, createSql, datType string) {
-	catalog.OnReplayDBID(dbid)
-	db, _ := catalog.GetDatabaseByID(dbid)
-	if db != nil {
-		dbCreatedAt := db.GetCreatedAtLocked()
-		if !dbCreatedAt.Equal(&txnNode.End) {
-			panic(moerr.NewInternalErrorNoCtxf("logic err expect %s, get %s",
-				txnNode.End.ToString(), dbCreatedAt.ToString()))
-		}
-		return
+// ReplayDatabasesFromSysTable is ReplayFromSysTableObjects without tables, which
+// must be loaded when they are needed.
+func (catalog *Catalog) ReplayDatabasesFromSysTable(
+	ctx context.Context,
+	readTxn txnif.AsyncTxn,
+	scan SysTableScan,
+) error {
+	db, err := catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	if err != nil {
+		return err
 	}
-	db = NewReplayDBEntry()
+	databases, err := db.GetTableEntryByID(pkgcatalog.MO_DATABASE_ID)
+	if err != nil {
+		return err
+	}
+	_, err = catalog.replayDatabases(ctx, databases, readTxn, scan)
+	return err
+}
+
+func (catalog *Catalog) replayDatabases(
+	ctx context.Context, dbTbl *TableEntry, readTxn txnif.AsyncTxn, scan SysTableScan,
+) (*txnbase.TxnMVCCNode, error) {
+	// Keep checkpoint-created entries before WAL operations that may drop them.
+	txnNode := &txnbase.TxnMVCCNode{Start: checkpointCatalogTS, Prepare: checkpointCatalogTS, End: checkpointCatalogTS}
+	err := scan(ctx, dbTbl, readTxn, func(rows *batch.BatchWithDeletes, row int) error {
+		db, err := catalog.newCheckpointDatabase(replayBatch{rows, dbTbl.GetLastestSchema(false)}, row, txnNode)
+		if err == nil {
+			catalog.onReplayCreateDB(db)
+		}
+		return err
+	})
+	return txnNode, err
+}
+
+// newCheckpointDatabase makes the entry of a row in mo_database, and does not add
+// it to the catalog.
+func (catalog *Catalog) newCheckpointDatabase(bat replayBatch, row int, txnNode *txnbase.TxnMVCCNode) (*DBEntry, error) {
+	if err := requireReplayFields(bat, row, pkgcatalog.SystemDBAttr_ID, pkgcatalog.SystemDBAttr_Name); err != nil {
+		return nil, err
+	}
+	db := NewReplayDBEntry()
 	db.catalog = catalog
-	db.ID = dbid
+	db.ID = replayFixed[uint64](bat, pkgcatalog.SystemDBAttr_ID, row)
 	db.DBNode = &DBNode{
 		acInfo: accessInfo{
-			TenantID: tenantID,
-			UserID:   userID,
-			RoleID:   roleID,
-			CreateAt: createAt,
+			TenantID: replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_AccID, row),
+			UserID:   replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_Creator, row),
+			RoleID:   replayFixed[uint32](bat, pkgcatalog.SystemDBAttr_Owner, row),
+			CreateAt: replayFixed[types.Timestamp](bat, pkgcatalog.SystemDBAttr_CreateAt, row),
 		},
-		createSql: createSql,
-		datType:   datType,
-		name:      name,
+		createSql: replayString(bat, pkgcatalog.SystemDBAttr_CreateSQL, row),
+		datType:   replayString(bat, pkgcatalog.SystemDBAttr_Type, row),
+		name:      replayString(bat, pkgcatalog.SystemDBAttr_Name, row),
 	}
-	_ = catalog.AddEntryLocked(db, nil, true)
-	un := &MVCCNode[*EmptyMVCCNode]{
+	db.InsertLocked(&MVCCNode[*EmptyMVCCNode]{
 		EntryMVCCNode: EntryMVCCNode{
 			CreatedAt: txnNode.End,
 		},
 		TxnMVCCNode: *txnNode,
+	})
+	return db, nil
+}
+
+func (catalog *Catalog) onReplayCreateDB(db *DBEntry) {
+	catalog.OnReplayDBID(db.ID)
+	if old, _ := catalog.GetDatabaseByID(db.ID); old != nil {
+		createdAt, dbCreatedAt := db.GetCreatedAtLocked(), old.GetCreatedAtLocked()
+		if !dbCreatedAt.Equal(&createdAt) {
+			panic(moerr.NewInternalErrorNoCtxf("logic err expect %s, get %s",
+				createdAt.ToString(), dbCreatedAt.ToString()))
+		}
+		return
 	}
-	db.InsertLocked(un)
+	_ = catalog.AddEntryLocked(db, nil, true)
 }
 
 func (catalog *Catalog) onReplayCreateTable(db *DBEntry, tid uint64, schema *Schema, txnNode *txnbase.TxnMVCCNode) {

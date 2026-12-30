@@ -15,7 +15,6 @@
 package table_scan
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"sync"
@@ -273,8 +272,18 @@ func summarizeEdge[T witnessInteger](v, x, y *vector.Vector, lo, hi int) witness
 	return a
 }
 
-func keyBounds[T cmp.Ordered](bounds []int, keys []T) ([]int, bool) {
-	for i := 1; i < len(keys); i++ {
+func keyBounds[T runValue](bounds []int, keys []T) ([]int, bool) {
+	i := 1
+	// Reuse the reader's existing space. Append as before if it fills.
+	if len(keys) >= minRunBlockRows && cap(bounds)-len(bounds) >= 8 {
+		var n int
+		i, n = compactRunStarts(keys, i, bounds[:cap(bounds)], len(bounds))
+		if n < 0 {
+			return bounds[:0], false
+		}
+		bounds = bounds[:n]
+	}
+	for ; i < len(keys); i++ {
 		if keys[i] != keys[i-1] {
 			if keys[i] < keys[i-1] {
 				return bounds[:0], false

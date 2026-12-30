@@ -174,9 +174,7 @@ func (w *GCWindow) MakeFilesReader(
 func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	ctx context.Context,
 	gCkp *checkpoint.CheckpointEntry,
-	snapshots *logtail.SnapshotInfo,
-	pitrs *logtail.PitrInfo,
-	snapshotMeta *logtail.SnapshotMeta,
+	tables *logtail.TableSnapshots,
 	iscpTables map[uint64]types.TS,
 	checkpointCli checkpoint.Runner,
 	syncProtection *SyncProtectionManager,
@@ -207,10 +205,8 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 		gCkp.GetLocation(),
 		gCkp.GetVersion(),
 		sourcer,
-		pitrs,
-		snapshots,
+		tables,
 		iscpTables,
-		snapshotMeta,
 		checkpointCli,
 		syncProtection,
 		buffer,
@@ -854,7 +850,7 @@ type TableStats struct {
 	TotalSize  uint64
 }
 
-func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMeta, mp *mpool.MPool) (map[uint32]*TableStats, error) {
+func (w *GCWindow) Details(ctx context.Context, tableInfos *logtail.TableSnapshots, mp *mpool.MPool) (map[uint32]*TableStats, error) {
 	buffer := MakeGCWindowBuffer(16 * mpool.MB)
 	defer buffer.Close(mp)
 	bat := buffer.Get(ObjectTableTypes, mp)
@@ -904,7 +900,10 @@ func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMe
 		if len(tables) > 1 {
 			shard := false
 			for tid, entry := range tables {
-				accountID, ok := snapshotMeta.GetAccountId(tid)
+				accountID, ok, err := tableInfos.Account(ctx, entry.db, tid)
+				if err != nil {
+					return nil, err
+				}
 				if !ok {
 					continue
 				}
@@ -929,11 +928,11 @@ func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMe
 
 			continue
 		}
-		if snapshotMeta == nil {
-			continue
-		}
 		for tid, entry := range tables {
-			accountID, ok := snapshotMeta.GetAccountId(tid)
+			accountID, ok, err := tableInfos.Account(ctx, entry.db, tid)
+			if err != nil {
+				return nil, err
+			}
 			if !ok {
 				continue
 			}
