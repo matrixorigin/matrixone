@@ -46,6 +46,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
 | 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
+| 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
 | 6.4 | TN memory overall: the resident memory is about four times the live heap | | open |
 | 6.5 | The lock service forgets tables that nobody locks | | planned |
 
@@ -377,6 +378,20 @@ Component numbers are at 1M tables of the target shape. Every PR reports before/
 | 4 | TN memory unchanged when unused tables are added. No catalog I/O in the ordered part of commit. TPC-C and sysbench within 3% of `main`. |
 | 5 | The acceptance test passes at full scale. |
 | 6 | SQL ready within 1 s of a restart, independent of the number of tables. |
+
+### Lock service (6.5)
+
+A table that was ever locked used 960 bytes on the CN that owns its lock table, and 180 bytes in the allocator on the TN, until the process ended. Now a lock service looks every 20 s for tables that nobody uses:
+
+- It forgets the route to a table of another CN after 20 to 40 s.
+- It gives back its own table after 80 to 100 s, if no transaction has a reference to it. The TN then forgets it too. The next lock asks the TN for the table again, which is one request.
+
+What must stay true:
+
+- *A bind has a new version each time.* The TN does not know the last version of a forgotten table, so it keeps one number for all of them: the next version is higher than that of any forgotten bind. A delayed commit with an old bind is rejected.
+- *Order.* A transaction fails if it uses a route to a bind that its owner has replaced. So routes go long before the owner's table. Each use of a route is also a use at the owner.
+- *Changed definitions.* A lock table knows when the definition of its table was last changed, and statements that were compiled before are compiled again. The TN keeps the latest such time of all forgotten tables, and a new lock table starts with it.
+- *Rolling upgrade.* The TN says that it can forget tables. A CN keeps its own tables if the TN does not.
 
 ## Acceptance test
 
