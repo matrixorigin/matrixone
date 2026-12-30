@@ -728,6 +728,33 @@ func runLCAProbeWithReaderFallbackWithPreopened(
 	snapshotTS types.TS,
 	preopenedRel engine.Relation,
 	preopenedDef *plan2.TableDef,
+) (executor.Result, error) {
+	return runLCAProbeWithSnapshotScan(ctx, ses, tBat, tblStuff, snapshotTS, preopenedRel, preopenedDef, scanSnapshotRelationByIDWithFallback)
+}
+
+type lcaSnapshotScan func(
+	ctx context.Context,
+	caller string,
+	ses *Session,
+	tableID uint64,
+	snapshotTS types.TS,
+	fallbackRangeRel engine.Relation,
+	attrs []string,
+	colTypes []types.Type,
+	filterExpr *plan2.Expr,
+	scanParallelism int,
+	onBatch func(*batch.Batch) error,
+) error
+
+func runLCAProbeWithSnapshotScan(
+	ctx context.Context,
+	ses *Session,
+	tBat *batch.Batch,
+	tblStuff tableStuff,
+	snapshotTS types.TS,
+	preopenedRel engine.Relation,
+	preopenedDef *plan2.TableDef,
+	scan lcaSnapshotScan,
 ) (sqlRet executor.Result, err error) {
 	start := time.Now()
 	sqlRet.Mp = ses.proc.Mp()
@@ -857,7 +884,7 @@ func runLCAProbeWithReaderFallbackWithPreopened(
 	}()
 
 	scanStart := time.Now()
-	err = scanSnapshotRelationByIDWithFallback(
+	err = scan(
 		ctx,
 		"lca-reader-fallback",
 		ses,
@@ -970,21 +997,6 @@ func runLCAProbeWithReaderFallbackWithPreopened(
 			err = out.Vecs[colIdx+1].UnionBatch(nullConst, 0, rowCount, nil, mp)
 			nullConst.Free(mp)
 			if err != nil {
-				return executor.Result{}, err
-			}
-		}
-	} else if len(missedRows) == 0 {
-		for targetIdx, sourceIdx := range sourceIdxByTarget {
-			if sourceIdx < 0 {
-				nullConst := vector.NewConstNull(tblStuff.def.colTypes[targetIdx], rowCount, mp)
-				err = out.Vecs[targetIdx+1].UnionBatch(nullConst, 0, rowCount, nil, mp)
-				nullConst.Free(mp)
-				if err != nil {
-					return executor.Result{}, err
-				}
-				continue
-			}
-			if err = out.Vecs[targetIdx+1].UnionBatch(tmp.Vecs[sourceIdx], 0, rowCount, nil, mp); err != nil {
 				return executor.Result{}, err
 			}
 		}

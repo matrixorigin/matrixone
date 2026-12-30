@@ -1474,6 +1474,65 @@ func TestRunLCAProbeWithReaderFallback_PrepareAndPropagateReaderError(t *testing
 	ret.Close()
 }
 
+func TestRunLCAProbeWithReaderFallback_AllHitsPreserveInputOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		keys  []int64
+		names []string
+	}{
+		{"reversed", []int64{2, 1}, []string{"two", "one"}},
+		{"duplicate", []int64{2, 1, 2}, []string{"two", "one", "two"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := newValidateSession(t)
+			mp := ses.proc.Mp()
+			ctrl := gomock.NewController(t)
+			lca := mock_frontend.NewMockRelation(ctrl)
+			lca.EXPECT().GetTableDef(gomock.Any()).Return(newTestBranchTableDef("lca", "name")).AnyTimes()
+			lca.EXPECT().GetTableID(gomock.Any()).Return(uint64(77)).AnyTimes()
+			tblStuff := newTestBranchTableStuff(ctrl)
+			tblStuff.lcaRel = lca
+			tblStuff.def.tarOnlyIdxes = []int{2}
+
+			request := batch.NewWithSize(1)
+			defer request.Clean(mp)
+			request.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+			require.NoError(t, vector.AppendFixedList(request.Vecs[0], tc.keys, nil, mp))
+			request.SetRowCount(len(tc.keys))
+
+			scan := func(
+				_ context.Context, _ string, _ *Session, _ uint64, _ types.TS,
+				_ engine.Relation, attrs []string, colTypes []types.Type, _ *plan.Expr,
+				_ int, onBatch func(*batch.Batch) error,
+			) error {
+				require.Equal(t, []string{"id", "name"}, attrs)
+				rows := batch.NewWithSize(len(attrs))
+				defer rows.Clean(mp)
+				for i, typ := range colTypes {
+					rows.Vecs[i] = vector.NewVec(typ)
+				}
+				require.NoError(t, vector.AppendFixedList(rows.Vecs[0], []int64{1, 2}, nil, mp))
+				require.NoError(t, vector.AppendBytes(rows.Vecs[1], []byte("one"), false, mp))
+				require.NoError(t, vector.AppendBytes(rows.Vecs[1], []byte("two"), false, mp))
+				rows.SetRowCount(2)
+				return onBatch(rows)
+			}
+			ret, err := runLCAProbeWithSnapshotScan(context.Background(), ses, request, tblStuff, types.BuildTS(10, 0), nil, nil, scan)
+			require.NoError(t, err)
+			defer ret.Close()
+			require.Len(t, ret.Batches, 1)
+			rows := ret.Batches[0]
+			require.Equal(t, len(tc.keys), rows.RowCount())
+			require.Equal(t, tc.keys, vector.MustFixedColWithTypeCheck[int64](rows.Vecs[1]))
+			for i, name := range tc.names {
+				require.Equal(t, int64(i), vector.GetFixedAtWithTypeCheck[int64](rows.Vecs[0], i))
+				require.Equal(t, name, rows.Vecs[2].GetStringAt(i))
+				require.True(t, rows.Vecs[3].GetNulls().Contains(uint64(i)))
+			}
+		})
+	}
+}
+
 func TestHandleDelsOnLCA_EarlyPaths(t *testing.T) {
 	ses := newValidateSession(t)
 	ctrl := gomock.NewController(t)
