@@ -1619,6 +1619,41 @@ func TestCollectRestoreViewDependenciesTreatsQueryPublicationAsLeaf(t *testing.T
 	require.Positive(t, ctx.publisherUse)
 }
 
+func TestCollectRestoreViewDependenciesRetainsCTESnapshot(t *testing.T) {
+	ctx := &queryPublicationRestoreContext{
+		queryPublicationOptimizerContext: newQueryPublicationOptimizerContext(t, "select id as exposed_id from terms"),
+		snapshot:                         &Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 123}, Tenant: &SnapshotTenant{TenantID: 42}},
+	}
+	ctx.dbs["local_db"] = true
+	sentinel := errors.New("pending table subscription")
+	resolve := func(schema string) (*SubscriptionMeta, error) {
+		if schema == "sub" {
+			return nil, sentinel
+		}
+		return nil, nil
+	}
+	for _, selectSQL := range []string{
+		"with chosen as (select exposed_id from sub.export) select exposed_id from chosen",
+		"with a as (select exposed_id from sub.export), b as (select exposed_id from a) select exposed_id from b",
+		"select exposed_id from (with a as (select exposed_id from sub.export) select exposed_id from a) q",
+	} {
+		t.Run(selectSQL, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), "create view local_db.restored as "+selectSQL, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			before := ctx.snapshot
+			_, err = CollectRestoreViewDependencies(ctx, stmt.(*tree.CreateView), before, resolve)
+			require.ErrorIs(t, err, sentinel)
+			require.Same(t, before, ctx.snapshot)
+		})
+	}
+	stmt, err := mysql.ParseOne(t.Context(), "create view local_db.restored as with unused as (select exposed_id from sub.export) select 1", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	_, err = CollectRestoreViewDependencies(ctx, stmt.(*tree.CreateView), ctx.snapshot, resolve)
+	require.NoError(t, err)
+}
+
 func planQueryPublicationForTest(t *testing.T, ctx CompilerContext, sql string) *Plan {
 	t.Helper()
 	return planQueryPublicationForTestWithPrepare(t, ctx, sql, false)

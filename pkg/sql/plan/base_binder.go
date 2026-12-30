@@ -2235,6 +2235,55 @@ func isNumericContextFunction(name string) bool {
 	}
 }
 
+// dateFallbackType keeps a selected non-NULL fallback from being parsed as a
+// DATE. Only conditional value arms participate, never predicates or UNION.
+func dateFallbackType(name string, args []*Expr, typs []types.Type) (types.Type, bool) {
+	switch name {
+	case "coalesce", "case", "if", "iff":
+	default:
+		return types.Type{}, false
+	}
+	var hasDate bool
+	var domain types.T
+	width := int32(len("2006-01-02"))
+	for _, i := range controlFlowValueIndexes(name, len(args)) {
+		t := typs[i]
+		switch t.Oid {
+		case types.T_date:
+			hasDate = true
+			continue
+		case types.T_any:
+			if !args[i].GetLit().GetIsnull() {
+				return types.Type{}, false
+			}
+			continue
+		case types.T_varbinary:
+		case types.T_char, types.T_varchar:
+			// Text COALESCE already has its own conversion rules.
+			if name == "coalesce" || t.Charset == types.CharsetBinary || args[i].GetLit().GetIsBin() {
+				return types.Type{}, false
+			}
+			t.Oid = types.T_varchar
+		default:
+			return types.Type{}, false
+		}
+		// A zero-width expression may have an unknown bound. Only an
+		// actual empty literal can safely contribute zero bytes.
+		if t.Width < 0 || t.Width > types.MaxVarBinaryLen || (t.Width == 0 && args[i].GetLit() == nil) {
+			return types.Type{}, false
+		}
+		if domain != types.T_any && domain != t.Oid {
+			return types.Type{}, false
+		}
+		domain = t.Oid
+		width = max(width, t.Width)
+	}
+	if !hasDate || domain == types.T_any {
+		return types.Type{}, false
+	}
+	return types.New(domain, width, 0), true
+}
+
 // controlFlowValueIndexes identifies the arguments that can become the
 // result of a conditional expression. Conditions do not supply its type.
 func controlFlowValueIndexes(name string, count int) []int {
@@ -6071,6 +6120,24 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
+	collationArgs := args
+	dateTarget, dateFallback := dateFallbackType(name, args, argsType)
+	if dateFallback && ctx.Value(legacyDateFallbackBindingKey{}) == true {
+		dateFallback = false
+	}
+	if dateFallback {
+		// The implicit DATE cast must not outrank the original text column.
+		args = slices.Clone(args)
+		for _, i := range controlFlowValueIndexes(name, len(args)) {
+			if argsType[i].Oid == types.T_date {
+				cast, err := appendCastBeforeExpr(ctx, args[i], makePlan2Type(&dateTarget))
+				if err != nil {
+					return nil, err
+				}
+				args[i], argsType[i] = cast, dateTarget
+			}
+		}
+	}
 	var normalizedTemporal bool
 	legacyTemporal, _ := ctx.Value(legacyTemporalComparisonBindingKey{}).(bool)
 	if legacyTemporal {
@@ -6193,7 +6260,7 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
 	// Resolve the logical result before overload casts can promote a
 	// literal or NULL to the precedence of a user-written CAST.
-	resultCollation, hasCollation := bindCtx.stringResultCollation(name, args, returnType.Oid)
+	resultCollation, hasCollation := bindCtx.stringResultCollation(name, collationArgs, returnType.Oid)
 
 	// Optimization: avoid casting columns in comparisons to preserve index usage
 	switch name {
@@ -6564,6 +6631,11 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 			},
 		},
 		Typ: Typ,
+	}
+	// On 4.2 binary COALESCE uses the BLOB overload. Keep the bounded
+	// VARBINARY result for materialized columns without adding an overload.
+	if dateFallback && name == "coalesce" && returnType.Oid == types.T_blob {
+		return appendCastBeforeExpr(ctx, expr, makePlan2Type(&dateTarget))
 	}
 	if impossibleCol != nil {
 		return bindImpossibleKey(ctx, bindCtx, expr, impossibleCol)

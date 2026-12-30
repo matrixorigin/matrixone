@@ -382,8 +382,8 @@ func (s *TableChangeStream) Run(ctx context.Context, ar *ActiveRoutine) {
 	)
 
 	// 2. Register with CDC detector
-	if detector != nil && detector.cdcStateManager != nil {
-		detector.cdcStateManager.AddActiveRunner(s.tableInfo)
+	if state := s.tableInfo.runnerState; state != nil {
+		state.AddActiveRunner(s.tableInfo)
 	}
 
 	// 3. Register with observability manager
@@ -680,8 +680,8 @@ func (s *TableChangeStream) cleanup(ctx context.Context) {
 	)
 
 	// Unregister from CDC detector
-	if detector != nil && detector.cdcStateManager != nil {
-		detector.cdcStateManager.RemoveActiveRunner(s.tableInfo)
+	if state := s.tableInfo.runnerState; state != nil {
+		state.RemoveActiveRunner(s.tableInfo)
 	}
 
 	// Clean up table-level metrics to prevent stale metrics after task deletion
@@ -1251,9 +1251,9 @@ func (s *TableChangeStream) processWithTxn(
 	s.progressTracker.SetTargetWatermark(toTs)
 
 	// Update CDC detector
-	if detector != nil && detector.cdcStateManager != nil {
-		detector.cdcStateManager.UpdateActiveRunner(s.tableInfo, fromTs, toTs, true)
-		defer detector.cdcStateManager.UpdateActiveRunner(s.tableInfo, fromTs, toTs, false)
+	if state := s.tableInfo.runnerState; state != nil {
+		state.UpdateActiveRunner(s.tableInfo, fromTs, toTs, true)
+		defer state.UpdateActiveRunner(s.tableInfo, fromTs, toTs, false)
 	}
 
 	// Collect changes
