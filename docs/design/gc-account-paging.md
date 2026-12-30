@@ -58,22 +58,43 @@ Do not promote a compacted-only scan to an incremental proof.
 
 ### Restoring ownership
 
-Use the newest committed window with a matching, readable snapshot and
-account index that can be continued without a gap. The account index omits
-parent and logical table links. Rebuild them from the retained `mo_tables`
-objects before using that catalog. Restart and backup use the same roots:
+Every retained physical table must resolve to the same logical table and
+parent before and after restart. In particular, a hidden index retired by
+TRUNCATE must inherit the old parent's table PITR until the policy expires.
+A global checkpoint can already omit the only catalog object that links
+them. Using the latest global plus its suffix loses that link when there is
+no compacted checkpoint. Reopening all older incrementals would add I/O
+proportional to history and depend on files outside the saved scan.
 
-- the compacted checkpoint, when available
-- the latest finished global checkpoint, when available
-- finished incrementals after the compacted end, or after the global end
-  when there is no compacted checkpoint, or from the beginning otherwise
+Save the sparse ownership map in the same `.snap` as the pending catalog.
+The second ObjectIO auxiliary schema contains one block of three non-null
+uint64 columns (physical ID, parent ID, logical ID). Zero denotes an absent
+link. Only replacements and children have rows. Write the block even when
+empty. A staged scan overlays changed links on the preceding catalog and
+omits pruned IDs. The GC window commits the snapshot and account index
+together. This leaves the released account layout and paging setting alone.
 
-Select history at the saved catalog cut as well as for table snapshots and
-PITR. The cut is a point, not the start of another PITR interval. A snapshot
-created after that cut can still need a physical generation dropped in the
-suffix. Backup must include the objects needed to recover these links.
-A failed required read is an error. Guessing the owner can cause the GC of
-a protected child or a generation replaced by TRUNCATE.
+Use the newest committed pair that can be continued without a gap. Load
+the links with the catalog before publishing it. Reject incomplete auxiliary
+data, malformed rows, duplicate physical IDs or IDs absent from the matched
+account index. A failed read or cancellation must not enable GC. The next
+replay can retry from disk. Neither the presence of a global checkpoint
+nor the absence of a compacted checkpoint changes these rules.
+
+Backup copies the snapshot intact with the account index, pending objects
+and required replay suffix. It still needs historical data files for PITR
+itself. Retain the compacted prefix when present, the last global at or
+before the policy floor and later globals above the compacted prefix,
+and the retained incremental history needed through the backup cut.
+The owner block replaces only the restart walk of historical catalog
+objects. It does not grant access to data or extend a policy.
+
+For N retained links the additional uncompressed payload is 24N bytes
+plus block metadata. Save and load traverse the links once. Ordinary tables
+add no rows and no SQL operation writes this state. Verify the same index
+survives a filtered global and restart while protected, then becomes
+collectible after expiry. Check backup restore and malformed snapshots
+separately, and compare snapshot cost for empty and dense ownership maps.
 
 ### Publishing after fallback
 
