@@ -637,10 +637,20 @@ func TestFilteredSearch64L2MatchesSQL(t *testing.T) {
 // The two squared distances reverse order when amd64 fuses the second
 // square of each pair. A Go rescore cannot recover a discarded winner.
 func TestFilteredSearch64L2FusedCutoff(t *testing.T) {
-	vectors := [][]float64{
+	for _, vectors := range [][][]float64{{
 		{0.08544456782884936, 0.27752924203497065, 0.5342467865054034, 0.7938873451269304, 0, 0, 0, 0},
 		{0.5463350835092154, 0.21154159597669278, 0.444688030085919, 0.6775106534932991, 0, 0, 0, 0},
+	}, {
+		// Debug builds can fuse the tail but leave the first pair unfused.
+		{0.3035983769307029, 0.9528001286364773, 0, 0, 0, 0, 0, 0},
+		{0.12264681628418012, 0.992450410882075, 0, 0, 0, 0, 0, 0},
+	}} {
+		checkL2Cutoff(t, vectors)
 	}
+}
+
+func checkL2Cutoff(t *testing.T, vectors [][]float64) {
+	t.Helper()
 	cfg := usearch.DefaultConfig(8)
 	cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
 	idx, err := usearch.NewIndex(cfg)
