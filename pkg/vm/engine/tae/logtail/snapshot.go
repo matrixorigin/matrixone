@@ -61,6 +61,7 @@ const (
 	ColDatabaseName
 	ColTableName
 	ColObjId
+	ColKind
 )
 
 const (
@@ -1065,6 +1066,113 @@ func NewSnapshotDataSource(
 	}
 }
 
+// DROP ACCOUNT retires the tenant's snapshot, user and role catalogs in
+// one transaction. Require that exact generation in the checkpoint. A
+// missing table, a catalog replacement or a name reused by another account
+// is not evidence that a snapshot can be retired.
+type droppedSnapshotCatalog struct {
+	owner          uint32
+	since, dropped types.TS
+}
+
+func (sm *SnapshotMeta) droppedSnapshotCatalogLocked(tid uint64, table *tableInfo) (droppedSnapshotCatalog, bool) {
+	var source droppedSnapshotCatalog
+	key := func(name string) string {
+		return (types.Tuple{table.accountID, catalog2.MO_CATALOG, name}).ErrString(nil)
+	}
+	if _, ok := sm.snapshotTableIDs[tid]; !ok || table.accountID == catalog2.System_Account ||
+		table.deleteAt.IsEmpty() || table.deleteAt == types.MaxTs() || table.tid != tid ||
+		sm.tables[table.accountID][tid] != table || table.pk != key(catalog2.MO_SNAPSHOTS) {
+		return source, false
+	}
+	seen := map[string]bool{table.pk: false, key(catalog2.MO_USER): false, key("mo_role"): false}
+	for id, t := range sm.tables[table.accountID] {
+		if t == nil {
+			return source, false
+		}
+		duplicate, relevant := seen[t.pk]
+		if !relevant {
+			continue
+		}
+		if duplicate || t.accountID != table.accountID || t.dbID != catalog2.MO_CATALOG_ID ||
+			t.tid != id || sm.tableIDIndex[id] != t || t.createAt.IsEmpty() || t.deleteAt != table.deleteAt {
+			return source, false
+		}
+		seen[t.pk] = true
+		if t.createAt.GT(&source.since) {
+			source.since = t.createAt
+		}
+	}
+	for _, found := range seen {
+		if !found {
+			return source, false
+		}
+	}
+	source.owner, source.dropped = table.accountID, table.deleteAt
+	return source, true
+}
+
+// Classify the entire source, never subtract a timestamp from the merged
+// account list. Mixed catalogs must remain readable by subsequent GC passes.
+func (src droppedSnapshotCatalog) selfOwnedOnly(
+	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool,
+	objects map[objectio.Segmentid]*objectInfo,
+) (bool, error) {
+	for _, object := range objects {
+		if object.stats.BlkCnt() == 0 {
+			return false, nil
+		}
+		for i := uint32(0); i < object.stats.BlkCnt(); i++ {
+			blk := object.stats.ConstructBlockInfo(uint16(i))
+			loc := blk.MetaLocation()
+			meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
+			if err != nil {
+				return false, err
+			}
+			// Legacy blocks may have a hidden commit timestamp instead of kind.
+			b := meta.MustDataMeta().GetBlockMeta(uint32(loc.ID()))
+			if b.GetMaxSeqnum() < ColKind || b.GetMetaColumnCount() <= ColKind ||
+				types.T(b.ColumnMeta(ColKind).DataType()) != types.T_varchar ||
+				types.T(b.ColumnMeta(ColSName).DataType()) != types.T_varchar {
+				return false, nil
+			}
+			// Check every physical row. Aborted rows can only veto retirement.
+			bat, _, err := ioutil.LoadOneBlockWithIndex(ctx, fs,
+				[]uint16{ColTS, ColLevel, ColObjId, ColSName, ColKind}, loc, objectio.SchemaData)
+			if err != nil {
+				return false, err
+			}
+			ok := bat.RowCount() > 0 && bat.RowCount() == int(b.GetRows()) && src.onlyUserAccountSnapshots(bat)
+			bat.Clean(mp)
+			if !ok {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+func (src droppedSnapshotCatalog) onlyUserAccountSnapshots(bat *batch.Batch) bool {
+	for i := 0; i < bat.RowCount(); i++ {
+		for _, v := range bat.Vecs {
+			if v.IsNull(uint64(i)) {
+				return false
+			}
+		}
+		ts := types.BuildTS(vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[0], i), 0)
+		name := bat.Vecs[3].UnsafeGetStringAt(i)
+		// CCPR snapshots also have kind=user.
+		if ts.LT(&src.since) || !ts.LT(&src.dropped) ||
+			vector.GetFixedAtWithTypeCheck[types.Enum](bat.Vecs[1], i) != SnapshotTypeAccount ||
+			vector.GetFixedAtWithTypeCheck[uint64](bat.Vecs[2], i) != uint64(src.owner) ||
+			bat.Vecs[4].UnsafeGetStringAt(i) != "user" || name == "" ||
+			strings.HasPrefix(strings.ToLower(name), "ccpr_") {
+			return false
+		}
+	}
+	return true
+}
+
 func (sm *SnapshotMeta) GetSnapshot(
 	ctx context.Context,
 	sid string,
@@ -1090,6 +1198,15 @@ func (sm *SnapshotMeta) GetSnapshot(
 	sm.RLock()
 	objects := copyObjectsLocked(sm.objects)
 	tombstones := copyObjectsLocked(sm.tombstones)
+	dropped := make(map[uint64]droppedSnapshotCatalog)
+	for tid := range objects {
+		if table := sm.tableIDIndex[tid]; table != nil && !table.deleteAt.IsEmpty() &&
+			len(extraClusterTS) == 0 && len(tombstones[tid]) == 0 {
+			if source, ok := sm.droppedSnapshotCatalogLocked(tid, table); ok {
+				dropped[tid] = source
+			}
+		}
+	}
 	sm.RUnlock()
 	snapshotInfo := NewSnapshotInfo()
 	idxes := []uint16{ColTS, ColLevel, ColObjId}
@@ -1103,6 +1220,24 @@ func (sm *SnapshotMeta) GetSnapshot(
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
 		default:
+		}
+		if source, ok := dropped[tid]; ok && len(objMap) > 0 {
+			release, inspectErr := source.selfOwnedOnly(ctx, fs, mp, objMap)
+			if inspectErr != nil {
+				if err = context.Cause(ctx); err != nil {
+					return nil, err
+				}
+				// Without proof of ownership, keep this source on the normal
+				// visibility scan. A failure there still aborts the entire pass.
+				logutil.Warn("GC-Snapshot-Catalog-Inspection-Failed",
+					zap.Uint32("owner", source.owner), zap.Uint64("tid", tid),
+					zap.Error(inspectErr))
+			} else if release {
+				logutil.Info("GC-Retired-Snapshot-Catalog",
+					zap.Uint32("owner", source.owner), zap.Uint64("tid", tid),
+					zap.String("dropped", source.dropped.ToString()))
+				continue
+			}
 		}
 		tombstonesStats := make([]objectio.ObjectStats, 0)
 		for tombstoneTid, tombstoneMap := range tombstones {

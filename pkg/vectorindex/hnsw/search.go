@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/cachegen"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
@@ -52,6 +53,7 @@ type HnswSearch[T types.RealNumbers] struct {
 	// intermediate empty state that a timestamp-based generation could not. cnUUID/accountID re-query
 	// in the background. genValid=false (capture failed) ⇒ IsStale reports stale so the entry is
 	// evicted and reloaded.
+	genMu       sync.RWMutex
 	cnUUID      string
 	accountID   uint32
 	loadedFp    uint64
@@ -302,12 +304,25 @@ func (s *HnswSearch[T]) Load(sqlproc *sqlexec.SqlProcess) error {
 	// generation matches the loaded snapshot. If capture fails here, genValid stays false and
 	// IsStale reports the entry as uncheckable-hence-stale (evict + reload to retry capture)
 	// rather than pinning it forever — see IsStale.
-	s.cnUUID = sqlproc.GetService()
+	cnUUID := sqlproc.GetService()
+	var (
+		accountID   uint32
+		loadedFp    uint64
+		loadedCount int64
+		genValid    bool
+	)
 	if acc, e := sqlproc.GetAccountID(); e == nil {
 		if fp, count, e2 := loadHnswGeneration(sqlproc, s.Tblcfg); e2 == nil {
-			s.accountID, s.loadedFp, s.loadedCount, s.genValid = acc, fp, count, true
+			accountID, loadedFp, loadedCount, genValid = acc, fp, count, true
 		}
 	}
+	s.genMu.Lock()
+	s.cnUUID = cnUUID
+	s.accountID = accountID
+	s.loadedFp = loadedFp
+	s.loadedCount = loadedCount
+	s.genValid = genValid
+	s.genMu.Unlock()
 	return nil
 }
 
@@ -315,23 +330,30 @@ func (s *HnswSearch[T]) Load(sqlproc *sqlexec.SqlProcess) error {
 // change (CDC append/delete rewriting a model file, REBUILD/MERGE, or an emptied model) changes the
 // checksum fingerprint / model count — for the VectorIndexCache cross-CN freshness check.
 // Runs on the housekeeping goroutine via a background auto-commit txn (cnUUID/accountID captured
-// at load). A query error ⇒ (true, err): the index was likely dropped/rebuilt, so reclaim the
-// dead entry. No captured generation (capture failed at load, or no service to re-query) ⇒
-// (true, nil): the entry cannot self-check freshness, so evict it to force a reload that retries
-// capture. Returning (false, nil) here would pin a hot entry — whose TTL keeps sliding on every
-// search — in cache indefinitely, serving pre-CDC/rebuild data forever; the bounded reload (one
-// per freshness sweep) self-heals the moment capture succeeds.
+// at load). A query error returns (true, err) ONLY when cachegen.IsIndexRelationGone confirms the
+// hidden index table was dropped (ErrNoSuchTable); transient errors return (false, err) so a brief
+// TN/catalog blip cannot trigger a CN-wide reload storm. No captured generation (capture failed at
+// load, or no service to re-query) ⇒ (true, nil): the entry cannot self-check freshness, so evict
+// it to force a reload that retries capture.
 func (s *HnswSearch[T]) IsStale() (bool, error) {
-	if !s.genValid || s.cnUUID == "" {
+	s.genMu.RLock()
+	genValid := s.genValid
+	cnUUID := s.cnUUID
+	accountID := s.accountID
+	loadedFp := s.loadedFp
+	loadedCount := s.loadedCount
+	s.genMu.RUnlock()
+
+	if !genValid || cnUUID == "" {
 		return true, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	fp, count, err := queryHnswGeneration(ctx, s.cnUUID, s.accountID, s.Tblcfg)
+	fp, count, err := queryHnswGeneration(ctx, cnUUID, accountID, s.Tblcfg)
 	if err != nil {
-		return true, err
+		return cachegen.IsIndexRelationGone(ctx, err), err
 	}
-	return fp != s.loadedFp || count != s.loadedCount, nil
+	return fp != loadedFp || count != loadedCount, nil
 }
 
 // check config and update some parameters such as ef_search

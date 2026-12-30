@@ -179,7 +179,7 @@ func TestNewFulltextSqlWriterUpsert(t *testing.T) {
 
 	bytes, err := writer.ToSql()
 	require.Nil(t, err)
-	require.Equal(t, "REPLACE INTO `mydb`.`fulltext_tbl` WITH src as (SELECT CAST(column_0 as BIGINT) as `id`, CAST(column_1 as VARCHAR(256)) as `body` FROM (VALUES ROW(1000,'hello world'),ROW(2000,CAST(NULL as VARCHAR(256)))) as __mo_iscp_values) SELECT f.* FROM src CROSS APPLY fulltext_index_tokenize('{\"parser\":\"ngram\"}', 23, `id`, `body`) as f", string(bytes))
+	require.Equal(t, "REPLACE INTO `mydb`.`fulltext_tbl` WITH src as (SELECT CAST(column_0 as BIGINT) as `id`, CAST(column_1 as VARCHAR(256)) as `body` FROM (VALUES ROW(1000,'hello world'),ROW(2000,CAST(NULL as VARCHAR(256)))) as __mo_iscp_values) SELECT src.`id`, f.pos, f.word FROM src CROSS APPLY fulltext_index_tokenize('{\"parser\":\"ngram\"}', 23, `id`, `body`) as f", string(bytes))
 }
 
 func TestNewFulltextSqlWriterInsert(t *testing.T) {
@@ -202,7 +202,7 @@ func TestNewFulltextSqlWriterInsert(t *testing.T) {
 
 	bytes, err := writer.ToSql()
 	require.Nil(t, err)
-	require.Equal(t, "REPLACE INTO `mydb`.`fulltext_tbl` WITH src as (SELECT CAST(column_0 as BIGINT) as `id`, CAST(column_1 as VARCHAR(256)) as `body` FROM (VALUES ROW(1000,'hello world'),ROW(2000,CAST(NULL as VARCHAR(256)))) as __mo_iscp_values) SELECT f.* FROM src CROSS APPLY fulltext_index_tokenize('{\"parser\":\"ngram\"}', 23, `id`, `body`) as f", string(bytes))
+	require.Equal(t, "REPLACE INTO `mydb`.`fulltext_tbl` WITH src as (SELECT CAST(column_0 as BIGINT) as `id`, CAST(column_1 as VARCHAR(256)) as `body` FROM (VALUES ROW(1000,'hello world'),ROW(2000,CAST(NULL as VARCHAR(256)))) as __mo_iscp_values) SELECT src.`id`, f.pos, f.word FROM src CROSS APPLY fulltext_index_tokenize('{\"parser\":\"ngram\"}', 23, `id`, `body`) as f", string(bytes))
 }
 
 func TestNewFulltextSqlWriterDelete(t *testing.T) {
@@ -228,6 +228,20 @@ func TestNewFulltextSqlWriterDelete(t *testing.T) {
 	require.Equal(t, "DELETE FROM `test_db`.`fulltext_tbl` WHERE `doc_id` IN (1000,2000)", string(bytes))
 }
 
+func TestNewFulltextSqlWriterDecimalDelete(t *testing.T) {
+	table := newTestFulltextTableDef("id", types.T_decimal128, "body", types.T_varchar, 256)
+	table.Cols[0].Typ.Width, table.Cols[0].Typ.Scale = 20, 3
+	writer, err := NewFulltextSqlWriter("fulltext", newTestJobID(), newTestConsumerInfo(), table, table.Indexes)
+	require.NoError(t, err)
+	for _, id := range []string{"9007199254740992.001", "9007199254740992.003"} {
+		require.NoError(t, writer.Delete(context.Background(), []any{id}))
+	}
+	query, err := writer.ToSql()
+	require.NoError(t, err)
+	require.Equal(t, "DELETE FROM `test_db`.`fulltext_tbl` WHERE `doc_id` IN ("+
+		"CAST('9007199254740992.001' AS DECIMAL(20,3)),CAST('9007199254740992.003' AS DECIMAL(20,3)))", string(query))
+}
+
 func TestNewFulltextSqlWriterCPkey(t *testing.T) {
 	var ctx context.Context
 
@@ -248,7 +262,7 @@ func TestNewFulltextSqlWriterCPkey(t *testing.T) {
 
 	bytes, err := writer.ToSql()
 	require.Nil(t, err)
-	require.Equal(t, "REPLACE INTO `mydb`.`fulltext_tbl` WITH src as (SELECT CAST(column_0 as VARBINARY(0)) as `__mo_cpkey`, CAST(column_1 as VARCHAR(256)) as `body`, CAST(column_2 as VARCHAR(256)) as `title` FROM (VALUES ROW(x'6162636465663132','hello world','one title'),ROW(x'616263','hello world','two title')) as __mo_iscp_values) SELECT f.* FROM src CROSS APPLY fulltext_index_tokenize('{\"parser\":\"ngram\"}', 65, `__mo_cpkey`, `body`, `title`) as f", string(bytes))
+	require.Equal(t, "REPLACE INTO `mydb`.`fulltext_tbl` WITH src as (SELECT CAST(column_0 as VARBINARY(0)) as `__mo_cpkey`, CAST(column_1 as VARCHAR(256)) as `body`, CAST(column_2 as VARCHAR(256)) as `title` FROM (VALUES ROW(x'6162636465663132','hello world','one title'),ROW(x'616263','hello world','two title')) as __mo_iscp_values) SELECT src.`__mo_cpkey`, f.pos, f.word FROM src CROSS APPLY fulltext_index_tokenize('{\"parser\":\"ngram\"}', 65, `__mo_cpkey`, `body`, `title`) as f", string(bytes))
 }
 
 func TestNewHnswSqlWriter(t *testing.T) {
