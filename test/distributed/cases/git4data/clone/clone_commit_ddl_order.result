@@ -1,0 +1,61 @@
+drop database if exists clone_commit_ddl_order;
+create database clone_commit_ddl_order;
+use clone_commit_ddl_order;
+create table a(k int);
+begin;
+alter table a rename to x;
+create table a clone x;
+commit;
+select count(*) from a;
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from x;
+➤ count(*)[-5,64,0]  𝄀
+0
+drop table a,x;
+create table a(k int);
+insert into a values(10);
+begin;
+alter table a rename to x;
+data branch create table a from x;
+commit;
+select k from a order by k;
+➤ k[4,32,0]  𝄀
+10
+select k from x order by k;
+➤ k[4,32,0]  𝄀
+10
+drop table a,x;
+create table src(id int primary key,k int);
+insert into src values(1,10);
+begin;
+insert into src values(2,20);
+alter table src rename column k to kk;
+create table dst clone src;
+commit;
+select id,kk from src order by id;
+➤ id[4,32,0]  ¦  kk[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20
+select id,kk from dst order by id;
+➤ id[4,32,0]  ¦  kk[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20
+drop table src,dst;
+create table src(id int primary key,k int);
+insert into src values(1,10),(2,20);
+begin;
+update src set k=11 where id=1;
+alter table src rename column k to kk;
+data branch create table dst from src;
+commit;
+select id,kk from src order by id;
+➤ id[4,32,0]  ¦  kk[4,32,0]  𝄀
+1  ¦  11  𝄀
+2  ¦  20
+select id,kk from dst order by id;
+➤ id[4,32,0]  ¦  kk[4,32,0]  𝄀
+1  ¦  11  𝄀
+2  ¦  20
+drop table src,dst;
+drop database clone_commit_ddl_order;
