@@ -396,6 +396,23 @@ func TestHandleWrite(t *testing.T) {
 	})
 }
 
+func TestCommitAcquisitionFailurePreservesHeader(t *testing.T) {
+	s := &store{cfg: &Config{UUID: "tn"}, replicas: &sync.Map{}}
+	for _, method := range []txn.TxnMethod{txn.TxnMethod_Commit, txn.TxnMethod_CommitAutoIncrEpochFence, txn.TxnMethod_Rollback} {
+		req := service.NewTestCommitRequest(service.NewTestTxn(1, 1, 2))
+		req.Method, req.Flag, req.RequestID = method, 1, 42
+		var resp txn.TxnResponse
+		lease, err := s.acquireTNReplica(context.Background(), &req, &resp)
+		require.NoError(t, err)
+		require.Nil(t, lease)
+		require.NotNil(t, resp.TxnError)
+		require.EqualError(t, resp.TxnError.UnwrapError(), moerr.NewTNShardNotFoundNoCtx("tn", 2).Error())
+		require.Equal(t, method, resp.Method)
+		require.Equal(t, req.Flag, resp.Flag)
+		require.Equal(t, req.RequestID, resp.RequestID)
+	}
+}
+
 func TestHandleCommit(t *testing.T) {
 	runTNStoreTest(t, func(s *store) {
 		shard := newTestTNShard(1, 2, 3)

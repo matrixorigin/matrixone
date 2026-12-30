@@ -19,9 +19,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/matrixorigin/matrixone/pkg/clusterservice"
-	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
-	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
 	"slices"
 	"strconv"
@@ -775,45 +772,25 @@ func (h *Handle) HandleDiskCleaner(
 		err = h.db.Controller.SwitchTxnMode(ctx, 4, "")
 		return
 	case cmd_util.ForceGC:
-		selector := clusterservice.NewSelectAll()
-		client := h.client
-		maxTS := types.MaxTs()
-		minTS := maxTS
-		var reqError error
-		clusterservice.GetMOCluster(client.ServiceID()).GetCNService(
-			selector,
-			func(cn metadata.CNService) bool {
-				mintsReq := client.NewRequest(querypb.CmdMethod_MinTimestamp)
-				mintsCtx, cancel := context.WithTimeoutCause(ctx, time.Second*10,
-					moerr.NewInternalError(ctx, "Get MinTimestamp"))
-				defer cancel()
-
-				mintsResp, mintsErr := client.SendMessage(mintsCtx, cn.QueryAddress, mintsReq)
-				if mintsErr != nil {
-					reqError = moerr.AttachCause(mintsCtx, mintsErr)
-					return false
-				}
-				ts := types.BuildTS(mintsResp.MinTimestampResponse.MinTimestamp.PhysicalTime,
-					mintsResp.MinTimestampResponse.MinTimestamp.LogicalTime)
-				if !ts.IsEmpty() && ts.LT(&maxTS) && ts.LT(&minTS) {
-					minTS = ts
-				}
-				return false
-			})
-		if reqError != nil {
-			err = reqError
-			return
+		// A route can expire while its reader still holds a snapshot.
+		// This sample is only a request. The cleaner must still check the
+		// actual global checkpoint, which can advance during a retry.
+		opts := h.db.Opts
+		if opts == nil || opts.ObserveGCReaders == nil || opts.MinActiveSnapshot == nil {
+			return nil, moerr.NewInternalError(ctx, "manual GC requires TN reader protection")
 		}
-		if minTS.Equal(&maxTS) {
-			return
+		minTS, err := opts.ObserveGCReaders(ctx)
+		if err != nil || minTS.IsEmpty() {
+			return nil, err
 		}
-		histroyRetention := time.Now().UTC().UnixNano() - minTS.Physical()
-		err = h.db.ForceGlobalCheckpoint(ctx, minTS, time.Duration(histroyRetention))
-		if err != nil {
-			return
+		retention := time.Since(time.Unix(0, minTS.Physical()))
+		if !minTS.Valid() || retention < 0 {
+			return nil, moerr.NewInternalErrorf(ctx, "invalid manual GC snapshot %s", minTS.ToString())
 		}
-		err = h.db.DiskCleaner.ForceGC(ctx, &minTS)
-		return
+		if err := h.db.ForceGlobalCheckpoint(ctx, minTS, retention); err != nil {
+			return nil, err
+		}
+		return nil, h.db.DiskCleaner.ForceGC(ctx, &minTS)
 	case cmd_util.GCDetails:
 		var tables map[uint32]*gc.TableStats
 		tables, err = h.db.DiskCleaner.GetDetails(ctx)

@@ -851,6 +851,7 @@ func TestSendMultiRequestCommitResponseLossReturnsTxnUnknown(t *testing.T) {
 	defer func() {
 		assert.NoError(t, s.Close())
 	}()
+	var commits atomic.Int32
 	s.RegisterRequestHandler(func(
 		ctx context.Context,
 		message morpc.RPCMessage,
@@ -859,6 +860,7 @@ func TestSendMultiRequestCommitResponseLossReturnsTxnUnknown(t *testing.T) {
 	) error {
 		request := message.Message.(*txn.TxnRequest)
 		if request.Method == txn.TxnMethod_Commit {
+			commits.Add(1)
 			// The server has accepted Commit, then the response path is lost.
 			return moerr.NewInternalError(ctx, "connection reset by peer")
 		}
@@ -893,6 +895,7 @@ func TestSendMultiRequestCommitResponseLossReturnsTxnUnknown(t *testing.T) {
 			CommitRequest: &txn.TxnCommitRequest{},
 		},
 	})
+	require.Equal(t, int32(1), commits.Load())
 	assert.Nil(t, result)
 	assert.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnUnknown))
 }

@@ -22,6 +22,10 @@ const (
 	DataStreamExternal = 1 << iota
 	ForeignExternal    = 1 << iota
 	KafkaExternal      = 1 << iota
+	// Database text defaults are independent of the ENUM/SET server fallback.
+	DatabaseBinDefault       = 1 << iota
+	DatabaseGeneralCIDefault = 1 << iota
+	DatabaseTextDefaults     = DatabaseBinDefault | DatabaseGeneralCIDefault
 )
 
 func IsPartitioned(f uint64) bool {
