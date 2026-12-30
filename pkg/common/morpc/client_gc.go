@@ -19,6 +19,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -42,9 +43,11 @@ const (
 	// Increased from 1024 to 4096 to reduce request drops in high-load scenarios.
 	DefaultGCChannelBufferSize = 4096
 
-	// backendCreateWorkerCount is a process-wide hard bound on concurrent
-	// factory.Create calls admitted through automatic backend creation.
-	backendCreateWorkerCount = 4
+	// Four shared workers, plus one direct-handoff worker for sustained
+	// exclusive contention. Leave a shared worker free for other clients.
+	backendCreateWorkerCount  = 4
+	maxSharedStreamCreates    = backendCreateWorkerCount - 1
+	maxStreamCreatesPerRemote = maxSharedStreamCreates + 1
 )
 
 var (
@@ -188,6 +191,9 @@ type clientGCManager struct {
 	// Channels for coordinating GC tasks
 	gcInactiveC chan gcInactiveRequest
 	createC     chan createRequest
+	burstC      chan createRequest
+	// Include dequeued work and stale requests until their worker returns.
+	outstandingCreates atomic.Int64
 	// gcIdleIntervalC carries live ticker resets for an active manager. Capacity
 	// one coalesces rapid config updates to the newest interval.
 	gcIdleIntervalC chan time.Duration
@@ -256,6 +262,7 @@ func newClientGCManager() *clientGCManager {
 		channelBufferSize:          bufferSize,
 		gcInactiveC:                make(chan gcInactiveRequest, bufferSize),
 		createC:                    make(chan createRequest, bufferSize),
+		burstC:                     make(chan createRequest),
 		gcIdleIntervalC:            make(chan time.Duration, 1),
 		logger:                     logutil.GetPanicLoggerWithLevel(zap.ErrorLevel).Named("morpc-gc"),
 		gcInactiveDropCounter:      gcInactiveDropCounter,
@@ -291,7 +298,7 @@ func (m *clientGCManager) register(c *client) {
 func (m *clientGCManager) ensureStartedLocked() {
 	if !m.started {
 		m.started = true
-		workerCount := 2 + backendCreateWorkerCount
+		workerCount := 2 + backendCreateWorkerCount + 1
 		m.wg.Add(workerCount)
 		// "started" is also a readiness contract for callers such as package
 		// initialization. Do not return while a newly launched loop is still
@@ -311,9 +318,13 @@ func (m *clientGCManager) ensureStartedLocked() {
 		for worker := range backendCreateWorkerCount {
 			go func() {
 				startedC <- struct{}{}
-				m.runCreateLoop(worker == 0)
+				m.runCreateLoop(m.createC, worker == 0)
 			}()
 		}
+		go func() {
+			startedC <- struct{}{}
+			m.runCreateLoop(m.burstC, false)
+		}()
 		for range workerCount {
 			<-startedC
 		}
@@ -399,31 +410,65 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 	return m.enqueueCreateLocked(c, backend, generation, nil)
 }
 
-// The caller holds c.mu and has checked capacity for this slot. A companion
-// shares the same worker and queue limits as an ordinary create.
+// The caller holds c.mu. Keep one shared slot free even if an ordinary
+// creation finishes before the burst worker and a replacement is requested.
 func (m *clientGCManager) enqueueCreateLocked(
 	c *client, backend string, generation *backendGeneration, head *backendCreateState,
 ) (*backendCreateState, bool) {
+	var tail *backendCreateState
+	count, shared := 0, 0
+	for claim := head; claim != nil; claim = claim.companion {
+		tail = claim
+		count++
+		if !claim.burst {
+			shared++
+		}
+	}
+	if count >= maxStreamCreatesPerRemote ||
+		(count > 0 && len(c.mu.backends[backend])+count >= c.options.maxBackendsPerHost) ||
+		(count >= 2 && head.reuse.Load().exclusiveMisses < 2*count) {
+		return nil, false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.stopping {
 		return nil, false
 	}
-	pending := newBackendCreateState(generation, m.createCtx)
-	if head == nil {
-		c.mu.creating[backend] = pending
+	// An empty queue alone is insufficient: another destination may
+	// already be using a worker, even after its generation was reset.
+	if count >= 2 {
+		if len(m.createC) != 0 || !m.outstandingCreates.CompareAndSwap(int64(count), int64(count+1)) {
+			return nil, false
+		}
 	} else {
-		head.companion = pending
+		m.outstandingCreates.Add(1)
+	}
+	pending := newBackendCreateState(generation, m.createCtx)
+	queue := m.createC
+	if shared == maxSharedStreamCreates {
+		pending.burst = true
+		pending.ctx = context.WithValue(pending.ctx, burstCreateKey{}, true)
+		queue = m.burstC
 	}
 	select {
-	case m.createC <- createRequest{
+	case queue <- createRequest{
 		c:       c,
 		backend: backend,
 		state:   pending,
 	}:
+		// Workers acquire c.mu before checking claim identity.
+		if tail == nil {
+			c.mu.creating[backend] = pending
+		} else {
+			tail.companion = pending
+		}
 		return pending, true
 	default:
-		c.releaseBackendCreateLocked(backend, pending)
+		m.outstandingCreates.Add(-1)
+		pending.stop()
+		if pending.burst {
+			return nil, false // optional direct handoff, not a queue drop
+		}
 		// Channel is full: release the exact claim so the caller can surface
 		// local backpressure and a later operation can retry admission.
 		m.createDropCounter.Inc()
@@ -524,7 +569,7 @@ func (m *clientGCManager) runGCInactiveLoop() {
 }
 
 // runCreateLoop handles backend creation requests.
-func (m *clientGCManager) runCreateLoop(updateQueueGauge bool) {
+func (m *clientGCManager) runCreateLoop(queue <-chan createRequest, updateQueueGauge bool) {
 	defer m.wg.Done()
 	m.logger.Debug("global create loop started")
 	defer m.logger.Debug("global create loop stopped")
@@ -547,7 +592,7 @@ func (m *clientGCManager) runCreateLoop(updateQueueGauge bool) {
 		case <-tickerC:
 			// Update queue length gauge
 			m.createQueueLengthGauge.Set(float64(len(m.createC)))
-		case req, ok := <-m.createC:
+		case req, ok := <-queue:
 			if !ok {
 				// Channel closed, exit
 				return
@@ -562,6 +607,7 @@ func (m *clientGCManager) runCreateLoop(updateQueueGauge bool) {
 			m.mu.RUnlock()
 			if stopping {
 				req.c.releaseBackendCreate(req.backend, req.state)
+				m.outstandingCreates.Add(-1)
 				return
 			}
 			if registered {
@@ -588,6 +634,7 @@ func (m *clientGCManager) runCreateLoop(updateQueueGauge bool) {
 			} else {
 				req.c.releaseBackendCreate(req.backend, req.state)
 			}
+			m.outstandingCreates.Add(-1)
 		}
 	}
 }
@@ -661,6 +708,7 @@ func (m *clientGCManager) stop() {
 	m.stopC = make(chan struct{})
 	m.gcInactiveC = make(chan gcInactiveRequest, m.channelBufferSize)
 	m.createC = make(chan createRequest, m.channelBufferSize)
+	m.burstC = make(chan createRequest)
 	m.gcIdleIntervalC = make(chan time.Duration, 1)
 	m.registeredClientsGauge.Set(0)
 	m.gcInactiveQueueLengthGauge.Set(0)
@@ -712,6 +760,7 @@ func (m *clientGCManager) drainCreateQueue() {
 		select {
 		case req := <-m.createC:
 			req.c.releaseBackendCreate(req.backend, req.state)
+			m.outstandingCreates.Add(-1)
 		default:
 			return
 		}

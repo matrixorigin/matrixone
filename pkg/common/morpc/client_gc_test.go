@@ -61,6 +61,157 @@ func (f *cappedCreateFactory) Create(
 	}, nil
 }
 
+// After one successful expansion, keep three other creations in flight.
+// A burst of exclusive streams must still be able to use a healthy fourth
+// path before their cumulative wait expires. Use real backend locks and
+// publication signals, but gate the factory instead of relying on packet loss.
+func TestPipelineBurstProgress(t *testing.T) {
+	testRPCServer(t, func(_ *server) {
+		first := make(chan struct{})
+		stalled := make(chan struct{})
+		fourth := make(chan struct{})
+		releaseFourth := make(chan struct{})
+		resume := sync.OnceFunc(func() { close(releaseFourth) })
+		var calls atomic.Int32
+		factory := NewGoettyBasedBackendFactory(newTestCodec(), func(*remoteBackend) {
+			switch calls.Add(1) {
+			case 2:
+				<-first
+			case 3, 4, 5:
+				<-stalled
+			case 6:
+				close(fourth)
+				<-releaseFourth
+			}
+		})
+		rc, err := NewClient(t.Name(), factory, WithClientParallelStreamExpansion(),
+			WithClientMaxBackendPerHost(12), WithClientAutoCreateWaitTimeout(5*time.Second))
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, rc.Close()) }()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		warm, err := rc.NewStream(ctx, testAddr, true)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, warm.Close(false)) }()
+
+		const burst = 10
+		results := make(chan error, burst)
+		var wg sync.WaitGroup
+		publish := sync.OnceFunc(func() { close(first) })
+		defer func() {
+			cancel()
+			publish()
+			resume()
+			close(stalled)
+			wg.Wait()
+		}()
+		for range burst {
+			wg.Go(func() {
+				s, err := rc.NewStream(ctx, testAddr, true)
+				results <- err
+				if err == nil {
+					<-ctx.Done() // do not allow reuse to mask a stalled expansion
+					_ = s.Close(false)
+				}
+			})
+		}
+		c := rc.(*client)
+		require.Eventually(t, func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return calls.Load() == 3 && atomic.LoadUint64(&c.mu.ops[testAddr].seq) >= burst+1
+		}, 3*time.Second, time.Millisecond)
+		publish()
+		progress := func() {
+			t.Helper()
+			select {
+			case err := <-results:
+				require.NoError(t, err, "factory calls: %d", calls.Load())
+			case <-ctx.Done():
+				t.Fatal("no stream progress")
+			}
+		}
+		progress()
+		select {
+		case <-fourth:
+		case err := <-results:
+			t.Fatalf("no burst worker: %v (factory calls: %d)", err, calls.Load())
+		case <-ctx.Done():
+			t.Fatal("no fourth creation")
+		}
+		// Even with all four blocked, another client must retain both
+		// a manager worker and a lower-level Goetty dial slot.
+		other := newTestClient(t)
+		defer func() { assert.NoError(t, other.Close()) }()
+		s, err := other.NewStream(ctx, testAddr, true)
+		require.NoError(t, err)
+		require.NoError(t, s.Close(false))
+		require.Equal(t, int32(6), calls.Load())
+		resume()
+		progress()
+	})
+}
+
+func TestPipelineBurstAdmissionAndReset(t *testing.T) {
+	// Drain requests by hand so an empty queue can be distinguished from
+	// a worker that has dequeued a different client's request.
+	m := newClientGCManager()
+	defer m.stop()
+	c := &client{gcManager: m, logger: m.logger}
+	c.options.enableAutoCreate = true
+	c.options.maxBackendsPerHost = 3
+	WithClientParallelStreamExpansion()(c)
+	rb := &remoteBackend{}
+	rb.atomic.lastActiveTime.Store(time.Now())
+	rb.Lock()
+	defer rb.Unlock()
+	c.mu.backends = map[string][]Backend{"peer": {rb}}
+	c.mu.ops = map[string]*op{"peer": {}}
+	c.mu.creating = make(map[string]*backendCreateState)
+	g := c.backendGenerationLocked("peer")
+	g.publications = 1
+	miss := func(prior *backendGeneration) {
+		t.Helper()
+		progress := streamExpansionProgress{generation: prior}
+		_, _, err := c.lookupBackend("peer", true, &progress)
+		require.ErrorIs(t, err, ErrBackendCreating)
+	}
+	for range 10 {
+		miss(g)
+	}
+	require.Len(t, m.createC, 2, "respect the host limit including pending claims")
+	head, middle := (<-m.createC).state, (<-m.createC).state
+	c.options.maxBackendsPerHost = 8
+	miss(nil)
+	miss(&backendGeneration{})
+	c.mu.backends["other"] = nil
+	miss(g)
+	delete(c.mu.backends, "other")
+	m.outstandingCreates.Add(1)
+	miss(g)
+	m.outstandingCreates.Add(-1)
+	require.Empty(t, m.createC, "fresh, stale and competing lookups must not borrow a third slot")
+	miss(g)
+	require.Len(t, m.createC, 1)
+	tail := (<-m.createC).state
+	miss(g) // no worker listening on the direct handoff
+	require.Empty(t, m.createC)
+	require.Equal(t, int64(3), m.outstandingCreates.Load())
+	require.True(t, c.expireBackendCreateQueue("peer", middle))
+	c.releaseBackendCreate("peer", middle) // late worker after expiry
+	require.Same(t, tail, head.companion)
+	c.releaseBackendCreate("peer", head)
+	require.Same(t, tail, c.mu.creating["peer"])
+	c.invalidateBackendCreateLocked("peer")
+	require.Empty(t, c.mu.creating)
+	for _, claim := range []*backendCreateState{head, middle, tail} {
+		require.True(t, backendCreateDone(claim))
+		require.ErrorIs(t, claim.ctx.Err(), context.Canceled)
+		m.outstandingCreates.Add(-1)
+	}
+	require.Zero(t, m.outstandingCreates.Load())
+}
+
 // Helper function to get backend while the manager completes async creation.
 func getBackendWithRetry(t *testing.T, client *client, backend string, lock bool) Backend {
 	var b Backend
@@ -422,7 +573,7 @@ func TestGlobalClientGC_StopGateRejectsDequeuedRegisteredCreate(t *testing.T) {
 	mgr.mu.Lock()
 	mgr.clients[c] = struct{}{}
 	mgr.wg.Add(1)
-	go mgr.runCreateLoop(false)
+	go mgr.runCreateLoop(mgr.createC, false)
 	dequeueDeadline := time.Now().Add(5 * time.Second)
 	for len(mgr.createC) != 0 && time.Now().Before(dequeueDeadline) {
 		runtime.Gosched()
