@@ -409,7 +409,7 @@ count(*)
 alter table t4 add unique key `title01`(`col1`);
 show create table t4;
 Table    Create Table
-t4    CREATE TABLE `t4` (\n  `col1` varchar(256) NOT NULL,\n  `col2` int DEFAULT NULL,\n  PRIMARY KEY (`col1`),\n  UNIQUE KEY `title01` (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t4    CREATE TABLE `t4` (\n  `col1` varchar(256) NOT NULL,\n  `col2` int DEFAULT NULL,\n  PRIMARY KEY (`col1`),\n  UNIQUE KEY `title01` (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 select count(*) from t4;
 count(*)
 500000
@@ -423,7 +423,7 @@ count(*)
 alter table t5 add unique key `title01`(`col1`) using btree;
 show create table t5;
 Table    Create Table
-t5    CREATE TABLE `t5` (\n  `col1` varchar(256) NOT NULL,\n  `col2` int DEFAULT NULL,\n  PRIMARY KEY (`col1`),\n  UNIQUE KEY `title01` (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t5    CREATE TABLE `t5` (\n  `col1` varchar(256) NOT NULL,\n  `col2` int DEFAULT NULL,\n  PRIMARY KEY (`col1`),\n  UNIQUE KEY `title01` (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 select count(*) from t5;
 count(*)
 500000
@@ -473,7 +473,7 @@ insert into test01 values (3, 372.324, '00');
 alter table test01 rename column col1 to newCol;
 show create table test01;
 Table    Create Table
-test01    CREATE TABLE `test01` (\n  `newCol` int DEFAULT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` varchar(50) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+test01    CREATE TABLE `test01` (\n  `newCol` int DEFAULT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` varchar(50) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 drop database test;
 set global lower_case_table_names = 1;
 drop database if exists test01;
@@ -515,7 +515,7 @@ id    name    email
 2    Bob    bob@example.com
 show create table t1;
 Table    Create Table
-t1    CREATE TABLE `t1` (\n  `id` int NOT NULL,\n  `name` varchar(80) DEFAULT NULL,\n  `email` varchar(150) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t1    CREATE TABLE `t1` (\n  `id` int NOT NULL,\n  `name` varchar(80) DEFAULT NULL,\n  `email` varchar(150) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4
 create table t2 (
 id int primary key,
 name varchar(20) not null,
@@ -531,7 +531,7 @@ id    name    description
 2    Test2    Description2
 show create table t2;
 Table    Create Table
-t2    CREATE TABLE `t2` (\n  `id` int NOT NULL,\n  `name` varchar(80) NOT NULL,\n  `description` varchar(200) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t2    CREATE TABLE `t2` (\n  `id` int NOT NULL,\n  `name` varchar(80) NOT NULL,\n  `description` varchar(200) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4
 create table t3 (
 id int primary key,
 col1 varchar(10),
@@ -550,7 +550,7 @@ id    col1    col2    col3
 2    aa    bbbb    cccccc
 show create table t3;
 Table    Create Table
-t3    CREATE TABLE `t3` (\n  `id` int NOT NULL,\n  `col1` varchar(50) DEFAULT NULL,\n  `col2` varchar(100) NOT NULL,\n  `col3` varchar(150) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t3    CREATE TABLE `t3` (\n  `id` int NOT NULL,\n  `col1` varchar(50) DEFAULT NULL,\n  `col2` varchar(100) NOT NULL,\n  `col3` varchar(150) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4
 create table t4 (
 id int primary key,
 name varchar(20) not null,
@@ -567,7 +567,7 @@ id    name    email    status
 2    User2    user2@test.com    inactive
 show create table t4;
 Table    Create Table
-t4    CREATE TABLE `t4` (\n  `id` int NOT NULL,\n  `name` varchar(100) NOT NULL,\n  `email` varchar(200) DEFAULT NULL,\n  `status` varchar(10) DEFAULT 'active',\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t4    CREATE TABLE `t4` (\n  `id` int NOT NULL,\n  `name` varchar(100) NOT NULL,\n  `email` varchar(200) DEFAULT NULL,\n  `status` varchar(10) DEFAULT 'active',\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4
 create table t5 (
 id int primary key,
 content varchar(100)
@@ -581,7 +581,7 @@ id    content
 2    This is a longer content that tests the varchar modification functionality
 show create table t5;
 Table    Create Table
-t5    CREATE TABLE `t5` (\n  `id` int NOT NULL,\n  `content` varchar(1000) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t5    CREATE TABLE `t5` (\n  `id` int NOT NULL,\n  `content` varchar(1000) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4
 begin;
 alter table t5 rename column content to new_content;
 select mo_ctl('dn', 'flush', 'mo_catalog.mo_columns');
@@ -593,7 +593,7 @@ sleep(0.51)
 commit;
 show create table t5;
 Table    Create Table
-t5    CREATE TABLE `t5` (\n  `id` int NOT NULL,\n  `new_content` varchar(1000) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t5    CREATE TABLE `t5` (\n  `id` int NOT NULL,\n  `new_content` varchar(1000) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4
 create table v1 (a int primary key, b int);
 insert into v1 values (1, 1), (2, 1);
 alter table v1 modify column b int unique key; -- dup, join dedup path

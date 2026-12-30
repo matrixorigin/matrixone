@@ -16,6 +16,7 @@ package compile
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -41,10 +43,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
 )
@@ -552,18 +556,21 @@ func TestPublishedViewScanPlacementEstimates(t *testing.T) {
 		{Parent: 0, Node: 0, Step: -1, Consumer: -1, Kind: catalog.SystemOrdinaryRel, Alias: "sub", Database: "src", Name: "t", Publisher: 23, DatabaseID: 8, TableID: 11, LogicalID: 12},
 	}}
 	c := &Compile{proc: proc, e: eng}
-	require.NoError(t, c.sizePublishedViewScans(q)) // no authorized handoff, no stats lookup
+	_, err := c.sizePublishedViewScans(q) // no authorized handoff, no stats lookup
+	require.NoError(t, err)
 	require.NoError(t, c.SetAuthorizedPublishedViewExecution(bound, meta.ID, meta.SnapshotTS))
 	streams, err := plan2.ValidatePublishedViewStreams(proc.Ctx, q, bound.Requirements)
 	require.NoError(t, err)
 	require.Equal(t, []int32{0}, streams.LiveScans)
 	c.publishedView.streams = streams
 	meta.SnapshotTS.LogicalTime++
-	require.True(t, moerr.IsMoErrCode(c.sizePublishedViewScans(q), moerr.ErrTxnNeedRetryWithDefChanged))
+	_, err = c.sizePublishedViewScans(q)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
 	meta.SnapshotTS.LogicalTime--
 	key := statsinfo.StatsInfoKey{AccId: 23, DatabaseID: 8, TableID: 11, DbName: "src", TableName: "t"}
 	eng.EXPECT().Stats(gomock.Any(), key, false).Return(nil)
-	require.NoError(t, c.sizePublishedViewScans(q))
+	_, err = c.sizePublishedViewScans(q)
+	require.NoError(t, err)
 	require.Equal(t, plan2.ExecTypeTP, plan2.GetExecType(q, false, false))
 	eng.EXPECT().Stats(gomock.Any(), key, false).DoAndReturn(func(ctx context.Context, _ statsinfo.StatsInfoKey, _ bool) *statsinfo.StatsInfo {
 		account, err := defines.GetAccountId(ctx)
@@ -571,7 +578,8 @@ func TestPublishedViewScanPlacementEstimates(t *testing.T) {
 		require.EqualValues(t, 23, account)
 		return &statsinfo.StatsInfo{BlockNumber: 600, TableCnt: 2_000_000}
 	})
-	require.NoError(t, c.sizePublishedViewScans(q))
+	_, err = c.sizePublishedViewScans(q)
+	require.NoError(t, err)
 	require.Equal(t, plan2.ExecTypeAP_MULTICN, plan2.GetExecType(q, false, false))
 	require.Equal(t, plan2.DefaultStats(), q.Nodes[3].Stats, "placement must not resize the visible consumer")
 
@@ -579,12 +587,296 @@ func TestPublishedViewScanPlacementEstimates(t *testing.T) {
 	c.publishedView.streams, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, bound.Requirements)
 	require.NoError(t, err)
 	require.Empty(t, c.publishedView.streams.LiveScans)
-	require.NoError(t, c.sizePublishedViewScans(q))
+	_, err = c.sizePublishedViewScans(q)
+	require.NoError(t, err)
 
 	counted, err := plan2.ValidatePublishedViewStreamsWithFoundRows(proc.Ctx, q, bound.Requirements, q.Nodes[3])
 	require.NoError(t, err)
 	require.Equal(t, []int32{0}, counted.LiveScans)
 	require.Equal(t, streams.LiveConsumers, counted.LiveConsumers)
+}
+
+type publishedViewObjectStatsHandle struct {
+	engine.Relation
+	visit func(context.Context, timestamp.Timestamp, int, func(objectio.ObjectStats) bool) bool
+}
+
+func (h publishedViewObjectStatsHandle) VisitLocalDataObjectStats(
+	ctx context.Context, snapshot timestamp.Timestamp, limit int, visit func(objectio.ObjectStats) bool,
+) bool {
+	return h.visit(ctx, snapshot, limit, visit)
+}
+
+func TestPublishedViewBlockRangePlacement(t *testing.T) {
+	for _, tc := range []struct {
+		mode   string
+		blocks int64
+		exec   plan2.ExecType
+		reads  int
+	}{
+		{"incl boundary", 512, plan2.ExecTypeAP_ONECN, 1},
+		{"strict bound", 1, plan2.ExecTypeAP_ONECN, 1},
+		{"513 blocks", 0, plan2.ExecTypeAP_MULTICN, 1},
+		{"wide bound", 0, plan2.ExecTypeAP_MULTICN, 1},
+		{"no cached metadata", 0, plan2.ExecTypeAP_MULTICN, 1},
+		{"no zonemap", 0, plan2.ExecTypeAP_MULTICN, 1},
+		{"bad object rows", 0, plan2.ExecTypeAP_MULTICN, 1},
+		{"stats row mismatch", 0, plan2.ExecTypeAP_MULTICN, 1},
+		{"stats block mismatch", 0, plan2.ExecTypeAP_MULTICN, 1},
+		{"stats object mismatch", 0, plan2.ExecTypeAP_MULTICN, 1},
+		{"object budget", 0, plan2.ExecTypeAP_MULTICN, 0},
+		{"low cost", 0, plan2.ExecTypeAP_ONECN, 0},
+		{"block filter disabled", 0, plan2.ExecTypeAP_MULTICN, 0},
+		{"workspace write", 0, plan2.ExecTypeAP_MULTICN, 0},
+		{"older scan", 0, plan2.ExecTypeAP_MULTICN, 0},
+		{"snapshot transaction", 0, plan2.ExecTypeAP_MULTICN, 0},
+		{"changed table identity", 0, plan2.ExecTypeAP_MULTICN, 0},
+		{"exclude current CN", 0, plan2.ExecTypeAP_MULTICN, 0},
+		{"forced multi CN", 0, plan2.ExecTypeAP_MULTICN, 0},
+		{"another large scan", 0, plan2.ExecTypeAP_MULTICN, 1},
+		{"two narrow scans", 512, plan2.ExecTypeAP_ONECN, 2},
+		{"two narrow and another large scan", 0, plan2.ExecTypeAP_MULTICN, 2},
+		{"vector query stays local", 512, plan2.ExecTypeAP_ONECN, 1},
+		{"transaction DDL stays local", 512, plan2.ExecTypeAP_ONECN, 1},
+		{"cancelled", 0, plan2.ExecTypeAP_MULTICN, 1},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			ctx, cancel := context.WithCancel(proc.Ctx)
+			proc.Ctx = ctx
+			defer cancel()
+			ctl := gomock.NewController(t)
+			tx := mock.NewMockTxnOperator(ctl)
+			ws := mock.NewMockWorkspace(ctl)
+			proc.Base.TxnOperator = tx
+			meta := txn.TxnMeta{ID: []byte("D"), SnapshotTS: timestamp.Timestamp{PhysicalTime: 44}}
+			tx.EXPECT().Txn().Return(meta).AnyTimes()
+			tx.EXPECT().GetWorkspace().Return(ws).AnyTimes()
+			tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+			tx.EXPECT().IsSnapOp().Return(tc.mode == "snapshot transaction").AnyTimes()
+			ws.EXPECT().Readonly().Return(tc.mode != "workspace write").AnyTimes()
+			ws.EXPECT().GetHaveDDL().Return(tc.mode == "transaction DDL stays local").AnyTimes()
+			eng := mock.NewMockEngine(ctl)
+			typ := plan.Type{Id: int32(types.T_int64), Scale: -1}
+			def := &plan.TableDef{DbId: 8, DbName: "src", TblId: 11, LogicalId: 12, Name: "t", TableType: catalog.SystemOrdinaryRel,
+				Cols: []*plan.ColDef{{Name: "k", Typ: typ, Primary: true}}, Name2ColIndex: map[string]int32{"k": 0},
+				Pkey: &plan.PrimaryKeyDef{PkeyColName: "k", Names: []string{"k"}},
+			}
+			slot := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "t.k", TblName: "t"}}}
+			op, boundValue, leftBlocks := "<=", int64(10), uint32(512)
+			switch tc.mode {
+			case "strict bound":
+				op = "<"
+			case "wide bound":
+				boundValue = 50
+			case "513 blocks":
+				leftBlocks++
+			}
+			predicate, err := plan2.BindFuncExprImplByPlanExpr(proc.Ctx, op, []*plan.Expr{slot, plan2.MakePlan2Int64ConstExprWithType(boundValue)})
+			require.NoError(t, err)
+			n := &plan.Node{NodeType: plan.Node_TABLE_SCAN, Stats: plan2.DefaultStats(), TableDef: def, BlockFilterList: []*plan.Expr{predicate},
+				ObjRef: &plan.ObjectRef{Obj: 11, ObjName: "t", SchemaName: "src", SubscriptionName: "sub", PubInfo: &plan.PubInfo{TenantId: 23}},
+			}
+			q := &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{2, 3}, Nodes: []*plan.Node{
+				n,
+				{NodeType: plan.Node_PROJECT, Children: []int32{0}, ProjectList: []*plan.Expr{slot}, Stats: plan2.DefaultStats()},
+				{NodeType: plan.Node_SINK, Children: []int32{1}, ProjectList: []*plan.Expr{slot}, ExtraOptions: plan2.PublishedViewStreamOption, Stats: plan2.DefaultStats()},
+				{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ExtraOptions: plan2.PublishedViewStreamOption, Stats: plan2.DefaultStats()},
+			}}
+			switch tc.mode {
+			case "another large scan", "two narrow and another large scan", "vector query stays local", "transaction DDL stays local":
+				q.Steps[1] = 5
+				q.Nodes = append(q.Nodes,
+					&plan.Node{NodeType: plan.Node_TABLE_SCAN, Stats: &plan.Stats{BlockNum: 600, Cost: 10_000_000}},
+					&plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{3, 4}, Stats: plan2.DefaultStats()},
+				)
+			}
+			bound := &plan2.PublishedViewBindingPlan{Plan: &plan.Plan{Plan: &plan.Plan_Query{Query: q}}, Requirements: []plan2.PublishedViewBindingRequirement{
+				{Parent: -1, Node: -1, Step: 0, Consumer: 3, Kind: catalog.SystemViewRel, Output: []plan.Type{typ}},
+				{Parent: 0, Node: 0, Step: -1, Consumer: -1, Kind: catalog.SystemOrdinaryRel, Alias: "sub", Database: "src", Name: "t", Publisher: 23, DatabaseID: 8, TableID: 11, LogicalID: 12},
+			}}
+			if tc.mode == "vector query stays local" {
+				root := int32(len(q.Nodes))
+				q.Nodes = append(q.Nodes, &plan.Node{NodeType: plan.Node_VECTOR_QUERY_TOP, Children: []int32{q.Steps[1]}, Stats: plan2.DefaultStats()})
+				q.Steps[1] = root
+			}
+			scans := []*plan.Node{n}
+			if tc.mode == "two narrow scans" || tc.mode == "two narrow and another large scan" {
+				second := plan2.DeepCopyNode(n)
+				secondID := int32(len(q.Nodes))
+				q.Nodes = append(q.Nodes, second, &plan.Node{
+					NodeType: plan.Node_JOIN, JoinType: plan.Node_INNER, Children: []int32{0, secondID}, ProjectList: []*plan.Expr{slot}, Stats: plan2.DefaultStats(),
+				})
+				q.Nodes[1].Children = []int32{secondID + 1}
+				secondRequirement := bound.Requirements[1]
+				secondRequirement.Node = secondID
+				bound.Requirements = append(bound.Requirements, secondRequirement)
+				scans = append(scans, second)
+			}
+			c := &Compile{proc: proc, e: eng}
+			require.NoError(t, c.SetAuthorizedPublishedViewExecution(bound, meta.ID, meta.SnapshotTS))
+			c.publishedView.streams, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, bound.Requirements)
+			require.NoError(t, err)
+			const tableRows = 1024 * objectio.BlockMaxRows
+			info := &statsinfo.StatsInfo{
+				BlockNumber: 1024, AccurateObjectNumber: 2, TableCnt: tableRows,
+				// Column statistics only sampled the second, nonmatching object.
+				MinValMap: map[string]float64{"k": 20}, MaxValMap: map[string]float64{"k": 30},
+			}
+			actual := *def
+			switch tc.mode {
+			case "stats row mismatch":
+				info.TableCnt++
+			case "stats block mismatch":
+				info.BlockNumber++
+			case "stats object mismatch":
+				info.AccurateObjectNumber++
+			case "object budget":
+				info.AccurateObjectNumber = publishedViewPlacementObjectLimit + 1
+			case "low cost":
+				info.TableCnt = 100
+			case "block filter disabled":
+				n.BlockFilterList = nil
+			case "older scan":
+				old := meta.SnapshotTS.Prev()
+				n.ScanSnapshot = &plan.Snapshot{TS: &old}
+			case "changed table identity":
+				actual.Version++
+			case "exclude current CN":
+				c.querySchedulingIntent.CurrentCNPolicy = schedule.CurrentCNExcluded
+			case "forced multi CN":
+				old := plan2.GetForceScanOnMultiCN()
+				plan2.SetForceScanOnMultiCN(true)
+				defer plan2.SetForceScanOnMultiCN(old)
+			}
+			eng.EXPECT().Stats(gomock.Any(), gomock.Any(), false).Return(info).Times(len(scans))
+			db := mock.NewMockDatabase(ctl)
+			rel := mock.NewMockRelation(ctl)
+			eng.EXPECT().Database(gomock.Any(), "src", tx).Return(db, nil).AnyTimes()
+			db.EXPECT().GetDatabaseId(gomock.Any()).Return("8").AnyTimes()
+			rel.EXPECT().GetDBID(gomock.Any()).Return(uint64(8)).AnyTimes()
+			rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(11)).AnyTimes()
+			rel.EXPECT().GetTableDef(gomock.Any()).Return(&actual).AnyTimes()
+			reads := 0
+			handle := publishedViewObjectStatsHandle{Relation: rel,
+				visit: func(ctx context.Context, snapshot timestamp.Timestamp, limit int, visit func(objectio.ObjectStats) bool) bool {
+					reads++
+					account, err := defines.GetAccountId(ctx)
+					require.NoError(t, err)
+					require.EqualValues(t, 23, account)
+					require.Equal(t, meta.SnapshotTS, snapshot)
+					require.GreaterOrEqual(t, limit, 2)
+					first := publishedViewPlacementObject(t, 1, leftBlocks, 10, 19)
+					switch tc.mode {
+					case "no cached metadata":
+						return false
+					case "no zonemap":
+						require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&first, index.NewZM(types.T_int64, 0)))
+					case "bad object rows":
+						require.NoError(t, objectio.SetObjectStatsRowCnt(&first, 1))
+					case "cancelled":
+						cancel()
+						return false
+					}
+					return visit(first) && visit(publishedViewPlacementObject(t, 2, 1024-leftBlocks, 20, 30))
+				},
+			}
+			db.EXPECT().Relation(gomock.Any(), "t", proc).Return(checkedSourceCanonical{handle: handle}, nil).AnyTimes()
+			c.pn = bound.Plan
+			// Stop at the real scheduling entry point, before creating scans
+			// or consulting cluster discovery. Observe the estimates there.
+			c.querySchedulingIntent.WorkerSet.Mode = schedule.WorkerSetMode(255)
+			var scheduledBlocks []int32
+			defer SetQueryScheduleObserverForTesting(proc.GetService(), func(QueryScheduleObservation) {
+				for _, scan := range scans {
+					scheduledBlocks = append(scheduledBlocks, scan.Stats.BlockNum)
+				}
+			})()
+			_, err = c.compileQuery(q)
+			if tc.mode == "cancelled" {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Empty(t, scheduledBlocks)
+			} else {
+				require.ErrorContains(t, err, schedule.ReasonInvalidWorkerSetPolicy)
+				require.Len(t, scheduledBlocks, len(scans))
+				require.Equal(t, tc.exec, c.execType)
+			}
+			require.Equal(t, tc.reads, reads)
+			wantBlocks := tc.blocks
+			if wantBlocks == 0 {
+				wantBlocks = info.BlockNumber
+			}
+			for _, blocks := range scheduledBlocks {
+				require.EqualValues(t, wantBlocks, blocks, "block estimate at scheduler entry")
+			}
+			for _, scan := range scans {
+				require.EqualValues(t, wantBlocks, scan.Stats.BlockNum)
+				require.Equal(t, info.TableCnt, scan.Stats.Cost)
+			}
+			if tc.mode != "block filter disabled" {
+				require.Same(t, predicate, n.BlockFilterList[0])
+			}
+		})
+	}
+}
+
+func TestPublishedViewPlacementIntegerBounds(t *testing.T) {
+	for _, tc := range []struct {
+		oid     types.T
+		literal *plan.Literal
+		value   any
+	}{
+		{types.T_int8, &plan.Literal{Value: &plan.Literal_I8Val{I8Val: math.MinInt8}}, int8(math.MinInt8)},
+		{types.T_int16, &plan.Literal{Value: &plan.Literal_I16Val{I16Val: math.MinInt16}}, int16(math.MinInt16)},
+		{types.T_int32, &plan.Literal{Value: &plan.Literal_I32Val{I32Val: math.MinInt32}}, int32(math.MinInt32)},
+		{types.T_int64, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: math.MinInt64}}, int64(math.MinInt64)},
+		{types.T_uint8, &plan.Literal{Value: &plan.Literal_U8Val{U8Val: math.MaxUint8}}, uint8(math.MaxUint8)},
+		{types.T_uint16, &plan.Literal{Value: &plan.Literal_U16Val{U16Val: math.MaxUint16}}, uint16(math.MaxUint16)},
+		{types.T_uint32, &plan.Literal{Value: &plan.Literal_U32Val{U32Val: math.MaxUint32}}, uint32(math.MaxUint32)},
+		{types.T_uint64, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: math.MaxUint64}}, uint64(math.MaxUint64)},
+	} {
+		t.Run(tc.oid.String(), func(t *testing.T) {
+			zm := index.NewZM(tc.oid, 0)
+			require.NoError(t, zm.Update(tc.value))
+			bound := publishedViewPlacementInteger(tc.literal, tc.oid)
+			require.NotEmpty(t, bound)
+			require.True(t, publishedViewPlacementObjectMatches(zm, "=", 0, bound))
+			for _, op := range []string{"<=", ">="} {
+				for columnIndex := range 2 {
+					require.True(t, publishedViewPlacementObjectMatches(zm, op, columnIndex, bound))
+				}
+			}
+			for _, op := range []string{"<", ">"} {
+				for columnIndex := range 2 {
+					require.False(t, publishedViewPlacementObjectMatches(zm, op, columnIndex, bound))
+				}
+			}
+			require.Nil(t, publishedViewPlacementInteger(tc.literal, types.T_float64))
+		})
+	}
+	require.Nil(t, publishedViewPlacementInteger(&plan.Literal{Value: &plan.Literal_I8Val{I8Val: 128}}, types.T_int8))
+	require.Nil(t, publishedViewPlacementInteger(&plan.Literal{Value: &plan.Literal_I16Val{I16Val: 32768}}, types.T_int16))
+	require.Nil(t, publishedViewPlacementInteger(&plan.Literal{Value: &plan.Literal_U8Val{U8Val: 256}}, types.T_uint8))
+	require.Nil(t, publishedViewPlacementInteger(&plan.Literal{Value: &plan.Literal_U16Val{U16Val: 65536}}, types.T_uint16))
+	zm := index.NewZM(types.T_uint64, 0)
+	require.NoError(t, zm.Update(uint64(math.MaxUint64)))
+	below := publishedViewPlacementInteger(&plan.Literal{Value: &plan.Literal_U64Val{U64Val: math.MaxUint64 - 1}}, types.T_uint64)
+	require.False(t, publishedViewPlacementObjectMatches(zm, "<=", 0, below))
+	require.True(t, publishedViewPlacementObjectMatches(zm, "<", 1, below))
+}
+
+func publishedViewPlacementObject(t *testing.T, id byte, blocks uint32, lo, hi int64) objectio.ObjectStats {
+	t.Helper()
+	stats := objectio.NewObjectStatsWithObjectID(&objectio.ObjectId{id}, false, true, false)
+	// A persisted BIGINT zonemap encodes the display scale -1 as 63.
+	zm := index.NewZM(types.T_int64, 63)
+	index.UpdateZMAny(zm, lo)
+	index.UpdateZMAny(zm, hi)
+	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(stats, zm))
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, blocks))
+	require.NoError(t, objectio.SetObjectStatsRowCnt(stats, blocks*objectio.BlockMaxRows))
+	return *stats
 }
 
 func TestPublishedViewExecutionGeneration(t *testing.T) {

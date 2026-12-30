@@ -36,7 +36,7 @@ id    parent_id    payload
 20    2    c2
 show create table fk_clone_alter_child_dst.child;
 Table    Create Table
-child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `parent_id` int DEFAULT NULL,\n  `payload` varchar(64) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_child_parent` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `parent_id` int DEFAULT NULL,\n  `payload` varchar(64) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_child_parent` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4
 delete from fk_clone_alter_child_dst.parent where id = 1;
 Cannot delete or update a parent row: a foreign key constraint fails
 insert into fk_clone_alter_child_dst.child values (30, 999, 'invalid');
@@ -69,7 +69,7 @@ alter table fk_clone_alter_both_src.child add column created_at datetime;
 create database fk_clone_alter_both_dst clone fk_clone_alter_both_src;
 show create table fk_clone_alter_both_dst.parent;
 Table    Create Table
-parent    CREATE TABLE `parent` (\n  `id` int NOT NULL,\n  `code` varchar(16) DEFAULT NULL,\n  `description` varchar(128) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `code` (`code`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+parent    CREATE TABLE `parent` (\n  `id` int NOT NULL,\n  `code` varchar(16) DEFAULT NULL,\n  `description` varchar(128) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `code` (`code`)\n) DEFAULT CHARACTER SET utf8mb4
 show create table fk_clone_alter_both_dst.child;
 Table    Create Table
 child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `parent_id` int DEFAULT NULL,\n  `created_at` datetime DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_both` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -170,7 +170,7 @@ alter table fk_clone_composite_src.child modify column payload varchar(64);
 create database fk_clone_composite_dst clone fk_clone_composite_src;
 show create table fk_clone_composite_dst.child;
 Table    Create Table
-child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `tenant_id` int DEFAULT NULL,\n  `object_id` int DEFAULT NULL,\n  `payload` varchar(64) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_composite` FOREIGN KEY (`tenant_id`,`object_id`) REFERENCES `parent` (`tenant_id`,`object_id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `tenant_id` int DEFAULT NULL,\n  `object_id` int DEFAULT NULL,\n  `payload` varchar(64) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_composite` FOREIGN KEY (`tenant_id`,`object_id`) REFERENCES `parent` (`tenant_id`,`object_id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4
 insert into fk_clone_composite_dst.child(id, tenant_id, object_id) values (2, 1, 999);
 Cannot add or update a child row: a foreign key constraint fails
 drop database fk_clone_composite_dst;
@@ -195,7 +195,7 @@ alter table fk_clone_multi_parent_src.child add column note varchar(32);
 create database fk_clone_multi_parent_dst clone fk_clone_multi_parent_src;
 show create table fk_clone_multi_parent_dst.child;
 Table    Create Table
-child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `parent_a_id` int DEFAULT NULL,\n  `parent_b_id` int DEFAULT NULL,\n  `payload` int DEFAULT 0,\n  `note` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_multi_a` FOREIGN KEY (`parent_a_id`) REFERENCES `parent_a` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,\n  CONSTRAINT `fk_multi_b` FOREIGN KEY (`parent_b_id`) REFERENCES `parent_b` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `parent_a_id` int DEFAULT NULL,\n  `parent_b_id` int DEFAULT NULL,\n  `payload` int DEFAULT 0,\n  `note` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_multi_a` FOREIGN KEY (`parent_a_id`) REFERENCES `parent_a` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,\n  CONSTRAINT `fk_multi_b` FOREIGN KEY (`parent_b_id`) REFERENCES `parent_b` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4
 insert into fk_clone_multi_parent_dst.child(id, parent_a_id, parent_b_id) values (1, 1, 1);
 Cannot add or update a child row: a foreign key constraint fails
 drop database fk_clone_multi_parent_dst;
@@ -220,7 +220,7 @@ id    parent_id
 2    1
 show create table fk_clone_self_dst.node;
 Table    Create Table
-node    CREATE TABLE `node` (\n  `id` int NOT NULL,\n  `parent_id` int DEFAULT NULL,\n  `label` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `idx_label` (`label`),\n  CONSTRAINT `fk_node_parent` FOREIGN KEY (`parent_id`) REFERENCES `node` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+node    CREATE TABLE `node` (\n  `id` int NOT NULL,\n  `parent_id` int DEFAULT NULL,\n  `label` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `idx_label` (`label`),\n  CONSTRAINT `fk_node_parent` FOREIGN KEY (`parent_id`) REFERENCES `node` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4
 insert into fk_clone_self_dst.node(id, parent_id) values (3, 999);
 Cannot add or update a child row: a foreign key constraint fails
 drop database fk_clone_self_dst;
@@ -245,7 +245,7 @@ alter table fk_clone_recreate_fk_src.child add column note varchar(32);
 create database fk_clone_recreate_fk_dst clone fk_clone_recreate_fk_src;
 show create table fk_clone_recreate_fk_dst.child;
 Table    Create Table
-child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `parent_id` int DEFAULT NULL,\n  `payload` varchar(32) DEFAULT NULL,\n  `note` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_recreated` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `parent_id` int DEFAULT NULL,\n  `payload` varchar(32) DEFAULT NULL,\n  `note` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_recreated` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4
 insert into fk_clone_recreate_fk_dst.child(id, parent_id) values (1, 999);
 Cannot add or update a child row: a foreign key constraint fails
 drop database fk_clone_recreate_fk_dst;
@@ -380,7 +380,7 @@ create database fk_clone_snapshot_dst clone fk_clone_snapshot_src
 {snapshot = 'fk_clone_alter_snapshot'};
 show create table fk_clone_snapshot_dst.child;
 Table    Create Table
-child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `parent_id` int DEFAULT NULL,\n  `before_snapshot` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_snapshot` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+child    CREATE TABLE `child` (\n  `id` int NOT NULL,\n  `parent_id` int DEFAULT NULL,\n  `before_snapshot` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_snapshot` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4
 select id, parent_id from fk_clone_snapshot_dst.child order by id;
 id    parent_id
 1    1
@@ -433,7 +433,7 @@ alter table fk_clone_rename_src.renamed_child add column payload varchar(32);
 create database fk_clone_rename_dst clone fk_clone_rename_src;
 show create table fk_clone_rename_dst.renamed_child;
 Table    Create Table
-renamed_child    CREATE TABLE `renamed_child` (\n  `id` int NOT NULL,\n  `parent_key` int DEFAULT NULL,\n  `payload` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_rename` FOREIGN KEY (`parent_key`) REFERENCES `renamed_parent` (`parent_key`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+renamed_child    CREATE TABLE `renamed_child` (\n  `id` int NOT NULL,\n  `parent_key` int DEFAULT NULL,\n  `payload` varchar(32) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  CONSTRAINT `fk_rename` FOREIGN KEY (`parent_key`) REFERENCES `renamed_parent` (`parent_key`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4
 insert into fk_clone_rename_dst.renamed_child(id, parent_key) values (1, 999);
 Cannot add or update a child row: a foreign key constraint fails
 drop database fk_clone_rename_dst;
