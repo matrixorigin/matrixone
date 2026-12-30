@@ -82,6 +82,20 @@ select id from docs where match(body) against('learning') and status = 'active' 
 select count(*) from docs where match(body) against('learning') and status = 'active';
 select count(*) from docs where match(body) against('learning') and prio between 15 and 30;
 
+-- #36847: non-covered query with an INCLUDE WHERE predicate must keep Filter Cond on the
+-- base Table Scan so live base-table values are rechecked without adding a second scan.
+-- @separator:table
+-- @regex("Table Function on fulltext2_search", true)
+-- @regex("(?m)^ *Filter Cond: [(]docs[.]prio = 20[)]", true)
+explain select id, body, prio from docs where match(body) against('learning') and prio = 20;
+
+-- The uncommitted update is visible to the base scan while the index still has prio = 20.
+begin;
+update docs set prio = 0 where id = 2;
+select id, body, prio from docs where match(body) against('learning') and prio = 20 order by id;
+rollback;
+select id, body, prio from docs where match(body) against('learning') and prio = 20 order by id;
+
 -- ================= multi-column SQL NULL content + INCLUDE =================
 -- A NULL content column must not suppress a non-NULL sibling. INCLUDE values
 -- retain their own NULL/non-NULL semantics and remain available to filtering and
