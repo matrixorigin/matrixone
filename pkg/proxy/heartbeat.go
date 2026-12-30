@@ -57,16 +57,7 @@ func (s *Server) doHeartbeat(ctx context.Context) {
 		timeout = defaultHeartbeatTimeout
 	}
 	heartbeatCtx, heartbeatCancel := context.WithTimeoutCause(ctx, timeout, moerr.CauseDoHeartbeat)
-	batch, err := s.haKeeperClient.SendProxyHeartbeat(heartbeatCtx, pb.ProxyHeartbeat{
-		UUID:                            s.config.UUID,
-		ListenAddress:                   s.config.ListenAddress,
-		ConfigData:                      s.configData.GetData(),
-		ViewMetadataAdmissionSupported:  s.viewMetadataAdmissionGeneration != 0,
-		ViewMetadataAdmissionGeneration: s.viewMetadataAdmissionGeneration,
-		ViewMetadataObservedEpoch:       s.viewMetadataObservedEpoch.Load(),
-		CatalogMetadataCapabilities:     &pb.CatalogMetadataCapabilities{BarrierParticipantProtocol: 1},
-		CatalogMetadataAck:              s.catalogMetadataParticipant.Ack(s.viewMetadataAdmissionGeneration),
-	})
+	batch, err := s.haKeeperClient.SendProxyHeartbeat(heartbeatCtx, s.newHeartbeat())
 	if err != nil {
 		err = moerr.AttachCause(heartbeatCtx, err)
 		heartbeatCancel()
@@ -82,4 +73,43 @@ func (s *Server) doHeartbeat(ctx context.Context) {
 		}
 	}
 	s.configData.DecrCount()
+}
+
+func (s *Server) newHeartbeat() pb.ProxyHeartbeat {
+	return pb.ProxyHeartbeat{
+		UUID:                            s.config.UUID,
+		ListenAddress:                   s.config.ListenAddress,
+		ConfigData:                      s.configData.GetData(),
+		ViewMetadataAdmissionSupported:  s.viewMetadataAdmissionGeneration != 0,
+		ViewMetadataAdmissionGeneration: s.viewMetadataAdmissionGeneration,
+		ViewMetadataObservedEpoch:       s.viewMetadataObservedEpoch.Load(),
+		CatalogMetadataCapabilities:     &pb.CatalogMetadataCapabilities{BarrierParticipantProtocol: 1},
+		CatalogMetadataAck:              s.catalogMetadataParticipant.Ack(s.viewMetadataAdmissionGeneration),
+	}
+}
+
+// withdrawViewMetadataAdmission tells HAKeeper that this proxy does not route
+// anymore. Otherwise the next proxy with this UUID has to wait until this one
+// expires. It is called when all sessions have ended and no other heartbeat can
+// follow. A failure only means that the next proxy waits.
+func (s *Server) withdrawViewMetadataAdmission() {
+	// While the admission is being prepared, HAKeeper waits for the proxies that
+	// it knows. Leave this one to its timeout.
+	admission := s.viewMetadataAdmission.Load()
+	if admission == nil || !admission.Enabled ||
+		admission.Generation != s.viewMetadataAdmissionGeneration {
+		return
+	}
+	timeout := s.config.HAKeeper.HeartbeatTimeout.Duration
+	if timeout <= 0 {
+		timeout = defaultHeartbeatTimeout
+	}
+	ctx, cancel := context.WithTimeoutCause(context.Background(), timeout, moerr.CauseDoHeartbeat)
+	defer cancel()
+	hb := s.newHeartbeat()
+	hb.ViewMetadataAdmissionSupported = false
+	if _, err := s.haKeeperClient.SendProxyHeartbeat(ctx, hb); err != nil {
+		s.runtime.Logger().Warn("failed to withdraw the proxy from view metadata admission",
+			zap.Error(moerr.AttachCause(ctx, err)))
+	}
 }

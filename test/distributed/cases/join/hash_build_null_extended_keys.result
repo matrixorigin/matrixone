@@ -41,6 +41,13 @@ ORDER BY a.k;
 ➤ k[4,32,0]  ¦  k[4,32,0]  ¦  k[4,32,0]  𝄀
 1  ¦  null  ¦  null  𝄀
 2  ¦  2  ¦  2
+SELECT a.k,b.k,c.k FROM t a
+LEFT JOIN t b ON a.k=b.k AND b.k>1
+LEFT JOIN t c ON a.k=c.k AND b.k=b.k
+ORDER BY a.k;
+➤ k[4,32,0]  ¦  k[4,32,0]  ¦  k[4,32,0]  𝄀
+1  ¦  null  ¦  null  𝄀
+2  ¦  2  ¦  2
 SELECT a.k FROM t a
 WHERE a.k IN (
 SELECT c.k+0 FROM t b LEFT JOIN t c ON b.k=c.k AND b.k>1
@@ -88,6 +95,11 @@ INSERT INTO bb VALUES
 INSERT INTO cc VALUES
 (1,1,10),(2,1,11),(4,2,20),(5,3,NULL),(6,4,31),(7,NULL,30),
 (9,6,60),(12,1,10),(14,7,70),(19,8,81),(20,9,90);
+SELECT a.id,c.id FROM aa a LEFT JOIN aa c ON a.id=c.id AND a.v=a.v
+WHERE a.id IN (1,3) ORDER BY a.id;
+➤ id[4,32,0]  ¦  id[4,32,0]  𝄀
+1  ¦  1  𝄀
+3  ¦  null
 SELECT a.id,c.id
 FROM aa a LEFT JOIN cc c ON a.k=c.k
 WHERE c.v IN (
@@ -108,6 +120,12 @@ SET SESSION max_dop=1;
 CREATE TABLE nan_keys(k INT PRIMARY KEY, x DOUBLE NOT NULL, v INT NOT NULL);
 INSERT INTO nan_keys VALUES
 (1,bit_cast(unhex('000000000000f87f') AS DOUBLE),11),(2,7,22);
+SELECT a.k,b.v FROM nan_keys a LEFT JOIN nan_keys b
+ON a.k=b.k AND a.x=a.x
+ORDER BY a.k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  22
 SELECT a.k,b.v FROM nan_keys a LEFT JOIN nan_keys b
 ON a.k=b.k AND a.x=b.x
 ORDER BY a.k;

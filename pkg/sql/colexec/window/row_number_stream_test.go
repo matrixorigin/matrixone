@@ -55,11 +55,15 @@ func (c *ordinalChild) Call(_ *process.Process) (vm.CallResult, error) {
 	return c.results[c.calls-1], nil
 }
 func newStreamingRowNumber(t *testing.T) *Window {
-	ag := newRowNumberAggExpr(t)
+	return newStreamingWindow(t, "row_number")
+}
+
+func newStreamingWindow(t *testing.T, name string) *Window {
+	ag := newOrderWindowAggExpr(t, name)
 	typ := plan.Type{Id: int32(types.T_uint64)}
 	return &Window{Aggs: []aggexec.AggFuncExecExpression{ag}, WinSpecList: []*plan.Expr{{Typ: typ, Expr: &plan.Expr_W{W: &plan.WindowSpec{
-		Name:       "row_number",
-		WindowFunc: &plan.Expr{Typ: typ, Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: ag.GetAggID(), ObjName: "row_number"}}}},
+		Name:       name,
+		WindowFunc: &plan.Expr{Typ: typ, Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: ag.GetAggID(), ObjName: name}}}},
 		Frame:      &plan.FrameClause{Type: plan.FrameClause_ROWS, Start: &plan.FrameBound{Type: plan.FrameBound_PRECEDING, UnBounded: true}, End: &plan.FrameBound{Type: plan.FrameBound_FOLLOWING, UnBounded: true}},
 	}}}}}
 }
@@ -88,6 +92,90 @@ func rowNumberInput(t *testing.T, proc *process.Process, view *mpool.MPool, star
 	}
 	b.SetRowCount(n)
 	return b
+}
+
+func TestRankStream(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	defer func() {
+		proc.Free()
+		require.Zero(t, mp.CurrNB())
+	}()
+	arg := newStreamingWindow(t, "rank")
+	registry, err := mpool.NewAllocationAccountRegistry(1, 64)
+	require.NoError(t, err)
+	account, err := registry.Open(1 << 20)
+	require.NoError(t, err)
+	defer func() {
+		require.Zero(t, account.Snapshot().Used)
+		require.NoError(t, arg.ClearAllocationAccount(account))
+		terminal, _, err := registry.CompleteTerminal(account)
+		require.NoError(t, err)
+		require.Zero(t, terminal.LiveAllocations)
+	}()
+	require.NoError(t, arg.SetAllocationAccount(account))
+	rows := colexec.DefaultBatchSize + 3
+	first := rowNumberInput(t, proc, nil, 0, rows)
+	last := rowNumberInput(t, proc, nil, rows, 3)
+	child := &ordinalChild{MockOperator: colexec.NewMockOperator().WithBatchs([]*batch.Batch{first, last}), results: []vm.CallResult{
+		{Batch: first, Status: vm.ExecNext}, {Batch: last, Status: vm.ExecNext}, {Status: vm.ExecStop},
+	}}
+	defer child.Free(proc, false, nil)
+	arg.AppendChild(child)
+	defer arg.Free(proc, false, nil)
+
+	require.NoError(t, arg.Prepare(proc))
+	result, err := vm.Exec(arg, proc)
+	require.NoError(t, err)
+	require.Equal(t, 1, child.calls, "first output must precede the second input")
+	require.NotNil(t, result.Batch)
+	require.Equal(t, colexec.DefaultBatchSize, result.Batch.RowCount())
+	arg.Reset(proc, false, nil)
+	require.Zero(t, account.Snapshot().Used)
+	require.Equal(t, strings.Repeat("x", 64), first.Vecs[1].GetStringAt(0))
+
+	child.calls = 0
+	require.NoError(t, arg.Prepare(proc))
+	count := 0
+	for {
+		result, err = vm.Exec(arg, proc)
+		require.NoError(t, err)
+		if result.Status == vm.ExecStop {
+			break
+		}
+		require.NotNil(t, result.Batch)
+		input, offset := first, count
+		if count >= rows {
+			input, offset = last, count-rows
+		}
+		cols := result.Batch.Vecs
+		require.Len(t, cols, 3)
+		require.Positive(t, result.Batch.RowCount())
+		require.LessOrEqual(t, result.Batch.RowCount(), input.RowCount()-offset)
+		require.Equal(t, types.T_uint64, cols[2].GetType().Oid)
+		require.Equal(t, result.Batch.RowCount(), cols[2].Length())
+		require.False(t, cols[2].HasNull())
+		// Long strings live in the area, so address equality detects payload copies.
+		require.Same(t, &input.Vecs[1].GetBytesAt(offset)[0], &cols[1].GetBytesAt(0)[0])
+		for i := range result.Batch.RowCount() {
+			require.Equal(t, int64(count), vector.GetFixedAtNoTypeCheck[int64](cols[0], i))
+			require.Equal(t, (offset+i)%3 == 1, cols[1].GetNulls().Contains(uint64(i)))
+			if (offset+i)%3 != 1 {
+				require.Equal(t, strings.Repeat("x", 64), cols[1].GetStringAt(i))
+			}
+			require.Equal(t, uint64(1), vector.GetFixedAtNoTypeCheck[uint64](cols[2], i))
+			count++
+		}
+	}
+	require.Equal(t, rows+3, count)
+	arg.Reset(proc, false, nil)
+	child.calls = 0
+	child.results = []vm.CallResult{{Status: vm.ExecStop}}
+	require.NoError(t, arg.Prepare(proc))
+	result, err = vm.Exec(arg, proc)
+	require.NoError(t, err)
+	require.Equal(t, vm.ExecStop, result.Status)
+	require.Nil(t, result.Batch)
 }
 
 func TestRowNumberStreamStreaming(t *testing.T) {
@@ -179,7 +267,7 @@ func TestRowNumberStreamStreaming(t *testing.T) {
 					require.Equal(t, sourceUsed, source.Snapshot().Used)
 				}
 				require.Zero(t, account.Snapshot().Used)
-				require.Nil(t, arg.ctr.rowNumberInput)
+				require.Nil(t, arg.ctr.streamInput)
 				require.Zero(t, arg.ctr.rowNumberCounter)
 				require.Equal(t, int64(3), vector.GetFixedAtNoTypeCheck[int64](last.Vecs[0], 0), "child backing remains owned by child")
 				require.NoError(t, arg.ClearAllocationAccount(account))
@@ -241,7 +329,7 @@ func TestRowNumberStreamTerminalFailures(t *testing.T) {
 				require.ErrorIs(t, err, ordinalChildError)
 			}
 			require.Zero(t, account.Snapshot().Used)
-			require.Nil(t, arg.ctr.rowNumberInput)
+			require.Nil(t, arg.ctr.streamInput)
 			require.Zero(t, arg.ctr.rowNumberCounter)
 			require.Nil(t, arg.ctr.rBat)
 			arg.Free(proc, false, err)
@@ -255,26 +343,39 @@ func TestRowNumberStreamTerminalFailures(t *testing.T) {
 }
 
 func TestRowNumberStreamEligibility(t *testing.T) {
-	for _, kind := range []string{"eligible", "order", "partition", "function", "arguments", "multiple", "topn"} {
-		t.Run(kind, func(t *testing.T) {
-			arg := newStreamingRowNumber(t)
-			spec := arg.WinSpecList[0].GetW()
-			switch kind {
-			case "order":
-				spec.OrderBy = []*plan.OrderBySpec{{}}
-			case "partition":
-				spec.PartitionBy = []*plan.Expr{{}}
-			case "function":
-				arg.Aggs[0] = aggexec.MakeAggFunctionExpression(aggexec.WinIdOfRank, false, nil, nil)
-			case "arguments":
-				arg.Aggs[0] = aggexec.MakeAggFunctionExpression(aggexec.WinIdOfRowNumber, false, []*plan.Expr{{}}, nil)
-			case "multiple":
-				arg.WinSpecList = append(arg.WinSpecList, arg.WinSpecList[0])
-			case "topn":
-				arg.PartitionTopN = true
-			}
-			require.Equal(t, kind == "eligible", arg.canStreamRowNumber())
-		})
+	for name, mode := range map[string]rankingStreamMode{"row_number": streamRowNumber, "rank": streamRank} {
+		for _, kind := range []string{"eligible", "order", "partition", "function", "arguments", "distinct", "multiple", "topn"} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				arg := newStreamingWindow(t, name)
+				spec := arg.WinSpecList[0].GetW()
+				id := arg.Aggs[0].GetAggID()
+				switch kind {
+				case "order":
+					spec.OrderBy = []*plan.OrderBySpec{{}}
+				case "partition":
+					spec.PartitionBy = []*plan.Expr{{}}
+				case "function":
+					if name == "rank" {
+						arg.Aggs[0] = newRowNumberAggExpr(t)
+					} else {
+						arg.Aggs[0] = newOrderWindowAggExpr(t, "rank")
+					}
+				case "arguments":
+					arg.Aggs[0] = aggexec.MakeAggFunctionExpression(id, false, []*plan.Expr{{}}, nil)
+				case "distinct":
+					arg.Aggs[0] = aggexec.MakeAggFunctionExpression(id, true, nil, nil)
+				case "multiple":
+					arg.WinSpecList = append(arg.WinSpecList, arg.WinSpecList[0])
+				case "topn":
+					arg.PartitionTopN = true
+				}
+				want := streamDisabled
+				if kind == "eligible" {
+					want = mode
+				}
+				require.Equal(t, want, arg.rankingStreamMode())
+			})
+		}
 	}
 }
 

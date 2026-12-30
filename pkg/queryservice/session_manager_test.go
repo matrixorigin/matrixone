@@ -125,3 +125,25 @@ func TestSessionManagerParallel(t *testing.T) {
 	assert.NotNil(t, ss)
 	assert.Equal(t, count, len(ss))
 }
+
+func TestSessionManagerSwitchedTenant(t *testing.T) {
+	sm := NewSessionManager()
+	old := &mockSession{id: "connection", tenant: "sys"}
+	sm.AddSession(old)
+	old.tenant = "a"
+	sm.RemoveSession(old)
+	assert.Empty(t, sm.GetSessionsByTenant("sys"))
+	assert.Empty(t, sm.GetAllSessions())
+
+	old.tenant = "sys"
+	sm.AddSession(old)
+	old.tenant = "b"
+	replacement := &mockSession{id: old.id, tenant: "sys"}
+	sm.AddSession(replacement)
+	sm.RemoveSession(old)
+	assert.Equal(t, []Session{replacement}, sm.GetSessionsByTenant("sys"))
+	replacement.tenant = "a"
+	sm.RemoveSession(replacement)
+	assert.Empty(t, sm.GetSessionsByTenant("sys"))
+	assert.Empty(t, sm.GetAllSessions())
+}

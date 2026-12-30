@@ -16,30 +16,38 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 2.3 | Resolve a name once, when binding; use the ID afterwards | | planned |
 | **3** | **CN: nothing resident per table** | | |
 | 3.1 | Load an account when it is first used, and evict it; compare with a cache of the whole catalog in tests | #36612 | merged |
-| 3.2 | Accounts with many tables load each table when it is first used | #36632 | in review |
+| 3.2 | Accounts with many tables load each table when it is first used | #36632 | merged |
 | 3.3 | Startup without replaying `mo_tables` or `mo_columns` | #36612 | merged |
-| 3.4 | One 640 MiB budget with metrics | | planned |
+| 3.4 | One 640 MiB budget with metrics | #36933 | in review |
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
 | **4** | **TN: tables on demand** | | |
-| 4.1 | Detailed design | #36633 | in review |
+| 4.1 | Detailed design | #36633 | merged |
 | 4.2 | Work that walks all tables stops doing so | | |
-| 4.2.1 | Incremental checkpoints visit the changed tables; the global checkpoint merges earlier ones | #36634 | in review |
-| 4.2.2 | Disk GC looks up only the tables whose files it checks; smaller index of checkpoints | #36639 | in review |
+| 4.2.1 | Incremental checkpoints visit the changed tables; the global checkpoint merges earlier ones | #36634 | merged |
+| 4.2.2 | Disk GC looks up only the tables whose files it checks; smaller index of checkpoints | #36639 | merged |
 | 4.3 | Load a table when it is opened | | |
-| 4.3.1 | Load one table from the system tables and the checkpoints; compare with the resident one in tests | #36640 | in review |
-| 4.3.2 | `OpenTable` and pins: every use of a table opens it first | | planned |
-| 4.4 | Unload by cache replacement, with pins and a budget | | planned |
-| 4.5 | Restart without loading tables | | planned |
-| 4.6 | `SnapshotMeta` and the storage usage cache keep no entry for each live table | | planned |
+| 4.3.1 | Load one table from the system tables and the checkpoints; compare with the resident one in tests | #36640 | merged |
+| 4.3.2 | `OpenTable` and pins: requests and logtail subscriptions open their tables, transactions pin them | #36643 | merged |
+| 4.3.3 | Find a table by ID alone through the logical ID index, also in `mo_catalog` | #36645 | merged |
+| 4.4 | Unload by cache replacement | | |
+| 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | merged |
+| 4.4.2 | Unload tables with a budget; the merge scheduler follows | #36660 | merged |
+| 4.4.3 | Unload databases | #36929 | merged |
+| 4.5 | Restart without loading tables | #36929 | merged |
+| 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | merged |
+| 4.7 | The storage usage cache keeps no entry for each live table | #36929 | merged |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Reduced-scale run after each phase | | planned |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
-| **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
+| 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | planned |
+| **6** | **SQL ready within 1 s of a restart, and the rest of the TN memory** (must fix, lower priority: after 1 to 4, before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
-| 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
-| 6.3 | The first seconds after a restart: SQL is accepted, but connections take many seconds | | planned |
+| 6.2 | Replay of a log with many changed tables; a CN notices at once that logtail is ready | #36936 | in review |
+| 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
+| 6.4 | TN memory overall: the resident memory is about four times the live heap | | open |
+| 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
 
@@ -164,22 +172,24 @@ The TN catalog holds, for every table, its entry, schemas, object lists, table d
 
 **Terms.** A table is *open* when its `TableEntry` is in the TN catalog. It is *clean* when everything in the entry is also in finished checkpoints, and *dirty* otherwise. Only clean tables without pins can be unloaded.
 
-**1. Opening a table.** `Catalog.OpenTable(ctx, account, db, table)` returns the entry with a pin. If the table is not open, it loads it:
+**1. Opening a table.** `Catalog.OpenTable(ctx, db, account, name, id, snapshot)` returns the entry with a pin. If the table is not open, it loads it:
 
 1. Take a *checkpoint view*: the latest global checkpoint and all incremental ones after it. If checkpoint GC deletes one of their files during the load, the load starts again with a new view.
-2. Read the schema. The commit request has the database and table names, so this is normally a primary-key read of `mo_tables` and a range read of `mo_columns`. If only the ID is known, `mo_tables_logical_id_index` gives the key. A cluster that was upgraded may have tables without a row in that index. For them the load reads the ID column of `mo_tables`.
+2. Read the schema. If the name is known, this is a primary-key read of `mo_tables` and a range read of `mo_columns`. If only the ID is known, or the table was renamed, `mo_tables_logical_id_index` gives the primary key. The index does not have a table whose ID was changed by an `ALTER TABLE` that copies it, or that is older than the index. For such a table the load reads the rows of the database in `mo_tables`, which are next to each other. `mo_catalog` has tables of all accounts, so there the load reads the ID column of `mo_tables`.
 3. Read the object lists. Rows in a checkpoint are sorted by (table ID, type, object ID), and its metadata has the range of each table, so this reads a few blocks per checkpoint.
 4. Build the entry, and publish it if no other load did so first.
 
 Steps 2 and 3 use one snapshot, the *load snapshot*. No state can be missed in between: a table that changed after the checkpoint view was taken had to be opened for the change, and concurrent opens of one table share one load.
 
+A load belongs to the catalog, not to the caller that started it, because others can wait for the same load. A canceled caller stops waiting and gets the cause of its cancellation; the load goes on. When the TN closes, `StopLoading` cancels all loads and waits for them before it stops anything that they use. Callers then get `ErrCatalogClosed`.
+
 The catalog tables themselves are always open, so a load never needs itself.
 
-**Schema versions of a loaded table.** Today an entry has a chain with every schema version since the last restart, and three kinds of readers use it. A loaded entry has one committed version, the one visible at the load snapshot, with its original commit timestamp from `mo_tables`. That timestamp is the entry's *floor*. The entry guarantees all versions from the floor on: a later DDL has to open the table, and adds to the chain. An entry never answers for a time before its floor.
+**Schema versions of a loaded table.** Today an entry has a chain with every schema version since the last restart, and three kinds of readers use it. A loaded entry has one version, the one visible at the load snapshot. The load snapshot is the entry's *floor*. The entry has all versions from the floor on: a later DDL has to open the table, and adds to the chain. An entry never answers for a time before its floor.
 
 | Reader | What it asks for | How a loaded table answers |
 | --- | --- | --- |
-| Transaction (`GetVisibleSchema`, name and drop checks) | the version at its snapshot, plus its own DDL | From the chain if the snapshot is not before the floor. Otherwise it reads `mo_tables` and `mo_columns` at the snapshot of the transaction, before the transaction enters the ordered commit queue, and adds the result to the chain. The floor moves down only if the versions in between are also added. If the catalog rows for that time are garbage collected, the transaction fails with a retryable error |
+| Transaction (`GetVisibleSchema`, name and drop checks) | the version at its snapshot, plus its own DDL | From the chain if the snapshot is not before the floor. Otherwise `OpenTable` reads the version number from `mo_tables` at that snapshot, before the transaction enters the ordered commit queue. Every change of a schema increments the number. If it is the same, there was no change in between, and the floor moves down to the snapshot. If not, the transaction fails with the same retryable error as for a changed definition |
 | Prepare (`GetAppendSchemaAtPrepare`) | the newest version at the prepare timestamp, waiting for earlier prepares | From the chain. The pin is taken before the prepare timestamp is assigned, so the load snapshot is before it, and every version after the load snapshot is in the chain |
 | Log replay (the same call) | the version at a prepare timestamp in the past | Replay loads the table as of the checkpoint from which it starts, and applies the DDL in the log in order |
 | Flush and logtail of rows in memory (`GetVersionSchema`) | the version with a given number, for rows written under it | From the chain. A table with unflushed rows is dirty and is not unloaded, so the versions of its rows stay. The same is true while a logtail reader has a pin |
@@ -188,13 +198,21 @@ The catalog tables themselves are always open, so a load never needs itself.
 
 `GetVersionSchema` for a number that is not in the chain keeps returning nothing, which callers report as an error. It must not fall back to the newest version. The tests of 4.3 compare all these calls on a loaded and on a resident entry, for snapshots before, at and after the floor.
 
-**2. Where tables are opened.** `Handle.handleRequests` runs before the transaction enters the ordered commit queue. It opens and pins every table that the request names, and the transaction keeps the pins until it ends. Later code (`txnDB`, conflict checks, `PrepareCommit`, `ApplyCommit`) finds the entry in memory. A lookup that misses there is a bug and returns an error. Flush, merge, logtail subscription and GC open tables in the same way, but in the background.
+**2. Where tables are opened.** `Handle.handleRequests` runs before the transaction enters the ordered commit queue. Each request opens its table there. The transaction takes its own pin when it first uses a table, and keeps it until the transaction manager forgets it. Read-only transactions do the same. Later code (`txnDB`, conflict checks, `PrepareCommit`, `ApplyCommit`) finds the entry in memory. A lookup that misses there is a bug and returns an error. A logtail subscription opens the table and keeps the pin until its response is sent.
 
-**3. Clean and dirty.** The checkpoint already collects a tree of the tables that each transaction changed. A table gets the commit timestamp of its last change (`dirtyTS`). It is clean when
+Flush and checkpoint work on dirty tables, which are always open. A merge starts from an open table, and its transaction has the pin. `CREATE TABLE` and renames with the name of a table that is not open fail when they write to `mo_tables`, because its primary key has the name.
 
-- `dirtyTS` is not after the end of the last finished checkpoint,
-- all its appendable objects are flushed. The flush for a checkpoint commits after the end of that checkpoint, and it changes the object list too. So it counts as a change, and the table is clean after the next checkpoint, and
-- it has no uncommitted DDL.
+Code that asks if a table still exists uses a `TableLookup` (4.4.1): the open entry, or else the IDs in `mo_tables`. It reads them once for each global checkpoint or GC run, and only if a table is not open. They are in a compressed bitmap, about 4 MB for 30M IDs without large gaps. If they cannot be read, the work fails and no file is deleted. A backup writes a file from the open tables, so nothing is unloaded meanwhile.
+
+**3. Clean and dirty.** The logtail already has the tables that each transaction changed. To unload tables, the TN
+
+1. clears the *used* mark of the candidates. `Unpin` sets it,
+2. collects the tables that changed after the end of the last finished checkpoint, and
+3. unloads the candidates that are not among them, have no pin, and are still not marked.
+
+A transaction that commits a change has a pin until after its commit is in the logtail. So the change is seen in step 2, or the pin or the mark in step 3. No timestamp for each table is needed.
+
+The flush for a checkpoint commits after the end of that checkpoint, and it changes the object list too. So a table is clean after the next checkpoint.
 
 A dropped table stays open until a global checkpoint no longer contains it. The number of such tables depends on the number of recent drops, not on the number of tables.
 
@@ -207,7 +225,7 @@ A dropped table stays open until a global checkpoint no longer contains it. The 
 | Catalog GC (`GCByTS`) | walks everything | visits open tables only |
 | Disk GC: does the table still exist? Which snapshots protect it? | maps of all tables, built for each run | looked up for the tables whose files are checked |
 | Merge scheduler | registers every table at startup | has state for open tables only, see below (4.4) |
-| Storage usage: account of each database | walks databases and tables | visits databases only |
+| Storage usage | walks databases and tables, and has an entry for each table with snapshot data | has one number for each account, see below (4.7) |
 | Replay: `PreReplayWal`, `postReplayWal`, `ReplayTableRows` | walk every object | done per table when it is opened (4.5) |
 | Inspection and debug commands | walk everything | keep walking, over open tables; a full walk reads the checkpoints |
 
@@ -215,9 +233,9 @@ A dropped table stays open until a global checkpoint no longer contains it. The 
 
 A run is opened only when the merge reaches its first key, which is in the statistics of the file (the zone map of the sort key), and closed after its last row. The zone map may have only a prefix of the key; a prefix is not larger than the key, so a run is never opened too late.
 
-The merge has a heap with the current key of each open run. It takes all rows of one object together; equal keys are ordered from the oldest checkpoint to the newest. It writes the object with its newest statistics, first the creation and then the deletion if there is one. It keeps the same rows as `GlobalCollector_V2`: it leaves out objects deleted before the version threshold, and all objects of tables and databases dropped before it. The second condition uses the set of dropped tables. The rows go through the same writer as today, so the file format, the order within files and the index of table ranges do not change.
+The merge has a heap with the current key of each open run. It takes all rows of one object together; equal keys are ordered from the oldest checkpoint to the newest. It writes the object with its newest statistics, first the creation and then the deletion if there is one. It keeps the same rows as `GlobalCollector_V2`: it leaves out objects deleted before the version threshold or before the last catalog GC, and all objects of tables and databases dropped before it. A table that is neither open nor in `mo_tables` was dropped. The rows go through the same writer as today, so the file format, the order within files and the index of table ranges do not change.
 
-The input must cover all time up to the new checkpoint: one global checkpoint, or the beginning of time, and all incremental ones after it without a gap. If there is a gap, an old checkpoint format, or keys out of order, the TN visits every table as before. When 4.4 unloads tables, that visit reads the missing ones from the checkpoints. An unreadable checkpoint is then an error, and the old checkpoints and the log are kept.
+The input must cover all time up to the new checkpoint: one global checkpoint, or the beginning of time, and all incremental ones after it without a gap. If there is a gap, an old checkpoint format, or keys out of order, the TN visits every table as before. That visit needs all tables open. So no table is unloaded while there is such a gap. After tables were unloaded, a failed merge is an error, and the old checkpoints and the log are kept.
 
 Memory of one global checkpoint:
 
@@ -226,7 +244,7 @@ Memory of one global checkpoint:
 | Input, open runs | one block (at most 8,192 rows, about 2 MB) for each run that is open at the same time, see below |
 | Input, list of runs | the statistics of each file, about 200 bytes. A file has about 16 MB of rows, so 10 GB of rows are 640 files, or 128 kB |
 | Output rows | the writer's buffer, which has a fixed size |
-| Dropped tables | recent drops only |
+| IDs in `mo_tables` | a compressed bitmap, only if a table is not open. About 4 MB for 30M IDs without large gaps |
 | Index of table ranges | **not constant**: one row of about 210 bytes for each combination of table, object type and output file |
 
 Runs are open at the same time only if their key ranges overlap:
@@ -251,35 +269,60 @@ Acceptance of the merge:
 
 **Merge scheduler.** Today it keeps a `todoSupporter` and a reference to the `TableEntry` for every table, until the table is dropped. The catalog becomes the only authority on which tables are open, and the scheduler follows it:
 
-- *Registration.* When the catalog publishes an entry, it registers it, as `OnCreateTableCommit` does now. The scheduler keeps the table ID and the generation of the entry, not a pointer to it. To work on a table it asks the catalog for that generation. If it is gone, the scheduler drops its state.
-- *Release.* Unloading sends a message through the existing non-blocking notification path. The main loop then removes the queue item, the supporter and pending object counts, exactly as for a dropped table. A late message of an old generation is ignored, so it cannot remove the state of a table that was opened again.
-- *Outstanding work.* A pin is held by each running merge, from its admission until `OnMergeDone` or its cancellation; by a vacuum scan, until its result is consumed; and by a one-shot trigger of a user, until it runs or expires. A pinned table is not unloaded, so none of these outlives the entry.
-- *Pending work.* A table whose objects changed since its last policy check is not unloaded before it is checked. If the budget is exceeded, that check is moved to the front of the queue. So no merge is lost because its table was unloaded.
+- *Registration.* When the catalog publishes an entry, it registers it with `OnCreateTableCommit`, as before. For each check, the scheduler pins the entry. If that fails, the table was unloaded, and the scheduler drops its state.
+- *Release.* Unloading sends a message through the existing non-blocking notification path. The main loop then removes the queue item and the supporter, exactly as for a dropped table. The message has the entry, so a late one cannot remove the state of a table that was opened again.
+- *Pending and outstanding work.* The scheduler marks an entry as *idle* when a check found nothing to merge and it has no running merge, no vacuum scan, no trigger and no pause for the table. A new object clears the mark. Only idle tables are unloaded. If the unloader finds a clean table that is not idle, it moves its check to the front of the queue. So no merge is lost because its table was unloaded.
 - *What may be lost.* The time of the last merge and the current interval. A loaded table starts with the values that a table has after a restart.
-- *Settings.* `mo_merge_settings` is the authority. Settings are applied when a table registers, from a map that has only tables with their own settings. A table that was paused by a user stays in a set of paused IDs, as pausing is not persistent today.
+- *Settings.* `mo_merge_settings` is the authority. Settings are applied when a table registers, from a map that has only tables with their own settings. A table that was paused by a user stays open, as pausing is not persistent today.
 - *Budget.* The weight of an open table includes its scheduler state. There is no second cache and no second eviction policy.
 
-A table that nobody opens is not checked for merges. That is right: its objects do not change, and it was checked before it was unloaded. Tables that are not open after a restart may have a merge pending from before it. The TN finds those with many small objects while it merges the global checkpoint, which reads all object statistics anyway, and opens them, a limited number at a time.
+A table that nobody opens is not checked for merges. That is right: its objects do not change, and it was checked before it was unloaded. A table that is not open after a restart may have a merge pending from before it. Its first use opens it on the TN, also a read, because the CN subscribes to its logtail. Then it is registered and checked. Until then, no one waits for the merge.
 
-**State of disk GC (item 4.6).** `SnapshotMeta` has a record of about 350 bytes for every table, live or dropped, and copies all of them several times in each GC run. It needs the account, the database and the creation time of a table to find the snapshots that protect its files. For a live table, all of this is in `mo_tables`; only dropped tables need a record. The cache of storage usage has one entry for every table and needs the same change. This comes after 4.4, because a table entry needs 30 times as much.
+**State of disk GC (item 4.6), decided.** Disk GC does not keep, copy or write live tables. That list is too big for a big system.
 
-**5. Unloading.** Open tables are in a clock list, with an estimated weight that depends on the number of objects. When the weight exceeds the budget, a background goroutine unloads clean tables without pins. Unloading takes the table's lock, checks both conditions again, and removes the entry. Each entry has a generation, so a late pin on a removed entry fails and opens the table again. If too few tables are clean, the TN requests a checkpoint.
+- *In memory and in the table file*: only dropped tables that a snapshot or PITR may still need, and the few tables that hold snapshots, PITRs and ISCP state. The file format does not change.
+- *Finding a dropped table*: a delete in `mo_tables` has the row ID of the old row. GC reads the table from there. The object still exists, because GC deletes no object that was dropped after its scan position. A delete with a later or simultaneous insert of the same ID is an ALTER.
+- *Order of the rows*: a checkpoint has an appendable object only if it was created or dropped in its interval. So all rows of an object are read with the checkpoint in which it was created, also the later ones (#36765). A drop after the scan position is kept until GC reaches it. A new row can be read before the delete of the old one, so a live table can look dropped. The list of live tables corrects this before GC forgets anything.
+- *Rows that are not flushed*: a file of deletes can have rows from after the end of the checkpoint. They can delete rows of an object that is newer than the checkpoint and has no file yet. This is only possible in the newest checkpoint, because the next one waits for the flush. So GC leaves the newest checkpoint to its next run.
+- *Live tables*: a GC run reads `mo_tables` once, as of its scan position, and keeps a bitmap of the IDs and a map from database to account. A few tables need more: some in `mo_catalog`, and, in a database with a table-level PITR, those with a parent or with a logical ID that is not their own ID. The view is built from the checkpoints up to exactly the scan position, because the last global checkpoint can be newer. If it cannot be built, the run fails and deletes nothing.
+- *Downgrade*: an older version takes a table that is not in the file as unprotected, and can delete files that a snapshot or PITR of a live table needs. So a downgrade past this phase is not safe for them.
+
+*If one run is still too big*: GC can handle a part of the tables in each run, split by table ID, and the next part in the next run. This bounds memory and time of a run. It frees space later, and each part needs its own scan position. It becomes a phase of its own if the full-scale run (5.3) shows the need.
+
+**State of the storage usage (item 4.7).** `SHOW ACCOUNTS` asks the TN for the size of the files that only snapshots and PITRs need. The size of live data comes from `mo_table_stats`.
+
+- The TN has one number for each account with such files. GC adds them up again each time it merges checkpoints, and at the start.
+- The merge of checkpoints in GC reads one block at a time. It had all rows in memory.
+- An object can have several rows, in different files. The visitor of the global checkpoint merge (4.2.1) brings them together, so no list of object names is needed.
+- If `mo_table_stats` has no size, the TN adds up the open tables of the account, as since 4.4. This is too small if tables are not open.
+
+**5. Unloading.** Every 5 s, a background job adds up the estimated memory of all open tables: 5 KB for each, and 1 KB for each object. If it exceeds the budget, the job selects clean tables that were not used since its last run, and unloads them down to 90% of the budget. A removed entry cannot be pinned again; who still has it opens the table again. Regular checkpoints make changed tables clean, so the job does not request one.
 
 `latestKnownDMLPrepare` is the only value that is in no checkpoint. On unload it is merged into a fixed array of timestamps, indexed by a hash of the table ID. A load starts from that value. A collision can only make an `AUTO_INCREMENT` reset retry with a newer snapshot.
 
-**6. Databases** need about 1 KB each, and 100,000 databases would need about 100 MB. A database is loaded with its first table and unloaded with its last one. It no longer lists all its tables: `DROP DATABASE` and name conflicts read `mo_tables`.
+**6. Databases** (4.4.3) need about 1 KB each, and 100,000 databases would need about 100 MB. A database follows the rules of tables: it has pins and a used mark, and the same job unloads it, after its last table. It is opened by its ID with a scan of the ID column of `mo_database` (13 blocks for 100,000 databases), or by its name with the primary key.
 
-**7. Restart** (4.5). Replay reads the object lists of the catalog tables, applies the log, and opens the tables that the log mentions. Tables not in the log are not read.
+- A transaction pins the databases that it uses. An open table keeps its database in the catalog. A load of a table has its own pin, because it can go on after its callers gave up.
+- A database is never altered, and its row has all that the entry has. So it does not need a finished checkpoint before it is unloaded.
+- `CREATE DATABASE` with the name of a closed database fails on the primary key of `mo_database`.
+- Work on many databases (global checkpoint, disk GC, list of changed tables) does not open them. It reads the IDs and accounts of all databases once.
+- A restart replays all databases, and the job unloads them afterwards.
+
+**7. Restart** (4.5). The start replays the object lists of the catalog tables, and all databases. Then it applies the log. The first change of a table opens it, as of the end of the last checkpoint. Loads start as soon as a transaction is read from the log, 32 at a time, while earlier transactions are applied. Only the goroutine that applies the log adds tables to the catalog, so the order stays that of the log. A table that the log creates is looked up too: the log is applied again after each restart, and the table can be in the checkpoint.
+
+All tables are replayed as before if the checkpoints do not have the whole history (see "clean and dirty"), and on a TN in replay mode. That TN applies the log of another one for an unlimited time, while the other one deletes the checkpoint that the loads need. A TN that changes from write to replay mode does not apply a log yet. When it does, it must first open all tables.
 
 **Order of work.** 4.2 is useful alone and changes no ownership: checkpoints and GC stop depending on resident tables. 4.3 adds `OpenTable` and pins with every table still resident, and compares a loaded table with the resident one in tests. 4.4 starts to unload. 4.5 removes the full load at startup.
 
 ### Memory contract
 
 - **CN: 640 MiB in total**, for accounts, definitions and the change filter. Only the filter and the built-in definitions are permanent.
-- **What counts.** Accounts, decoded and encoded definitions, pinned ones, and loads in progress. Shared objects count once. This is wider than the current setting, which counts only eligible decoded definitions. The option keeps its name, and phase 3.4 documents the change. As today, it is an accounting target, not an RSS limit.
-- **Accounts (item 3.1)** have half of the budget, and decoded definitions the other half. The cache unloads idle accounts whenever it is over its half: after a load, when an account grows, and when one is released. Accounts being loaded are not counted yet, so at most 64 load at the same time. The last account stays loaded even if it is larger than the budget, because unloading it would only make each use load it again. This matters only for a budget that is too small for 1,024 tables: a partial account is unloaded like any other, and forgets the tables that were loaded.
+- **What counts.** Accounts with their databases and tables, and the definitions of the tables: decoded, encoded, and the few that stay decoded because they are too large or cannot be encoded. Definitions that an eviction dropped, but a query still uses, do not count. The option `memory-budget` in `[cn.Engine.catalog-schema-cache]` keeps its name. Before 3.4 it counted only accounts and decoded definitions, each with a fixed half. It is an accounting target, not an RSS limit.
+- **Who gets it.** Decoded definitions have a target of 2/5 of the budget. Above it, the coldest ones are encoded and dropped. Accounts can use everything that is left. The cache unloads idle accounts whenever the sum is above the budget: after a load, when an account or its definitions grow, and when an account is released. An account that is being loaded counts from the moment its rows were read. At most 64 load at the same time.
+- **The last account** stays loaded even if it is larger than the budget, because unloading it would only make each use load it again. This matters only for a budget that is too small for 1,024 tables: a partial account is unloaded like any other, and forgets the tables that were loaded.
+- **Metrics** (`mo_catalog_cache_*`, row "Catalog Cache" of the memory dashboard): memory by type and the budget, number of accounts, account hits, load times of accounts and tables and decode times (their counts are the misses), evictions, and lookups that had to read storage because the cache cannot serve their snapshot.
 - **When the budget is full of pinned definitions,** a load still succeeds for its caller but is not cached. The number of concurrent loads stays bounded. A definition above the size limit (1/32 of the budget, at most 16 MiB) is handled the same way.
-- **TN: a fixed budget for open tables**, proposed as 1 GiB, or about 150,000 tables with one data object each. Tables that cannot be unloaded yet may exceed it. In that case the TN starts a checkpoint, which makes them unloadable. Until phase 4 the TN still grows with the number of tables, at about 5 KB each.
+- **TN: a fixed budget for open tables**, `open-tables-budget` with a default of 1 GiB, or about 150,000 tables with one data object each. Tables that cannot be unloaded yet may exceed it, until the next checkpoint. Until phase 4 the TN still grows with the number of tables, at about 5 KB each.
 
 ### Restart time
 
@@ -294,7 +337,46 @@ SQL must be ready within 1 s of a restart, whatever the number of tables. This h
 | CN: notice that the TN is ready | up to 1 s, here 0.86 s | 6.1 |
 | CN: start, bootstrap check, first login | about 0.6 s | 6.2 |
 
+With 4.5, the first two steps are gone. The TN of the mini acceptance test is open after 2.7 s instead of 4.1 s, and a CN accepts SQL 2.3 s after the containers are up instead of 4.8 s. 2.1 s of this is the log: it has changes of 13,557 of the 169,000 relations, and each of them is opened.
+
+Item 6.2 looked at the rest:
+
+- *Order of the loads.* Tables were loaded in the order of the log, at most 100 transactions ahead. Most of the 32 workers waited for a block that another one was reading, and blocks were decoded again after they left the cache. Now the log is read ahead by up to 16,384 transactions or 64 MiB. A worker takes a range of tables that are next to each other in the system tables. A table that the log needs now is loaded at once.
+- *Copies.* Reading the objects of one table from a checkpoint copied the whole block. It now uses the block in the cache. The CN does the same when it subscribes to a table.
+- *CN.* It looked once per second if the logtail service is ready. Now every 20 ms.
+
+| Restart of the mini acceptance test | Before | After |
+| --- | ---: | ---: |
+| TN open, log with changes of 13,557 tables (median of 3) | 2.6 s | 1.5 s |
+| SQL ready after the containers are up, same log (median of 3) | 2.3 s | 1.1 s |
+| TN open, log with changes of 11 tables (one run) | not measured | 0.41 s |
+| SQL ready, same log (one run) | not measured | 0.52 s |
+
+So a restart is within the target, unless very many tables changed since the last checkpoint. The time then depends on the changed tables, not on the tables that exist. With a cache of 2 GiB instead of 512 MiB, the TN opens in 1.3 s, so a larger cache is not the solution.
+
+These times are for connections to a CN. Clients use the proxy, and it took 5 to 30 s longer (6.3). It waited until HAKeeper gave up on its own previous process, because a proxy did not say when it closed. Then it did not know the CNs until its next refresh, up to 5 s later. Now a proxy withdraws when it closes, and looks for CNs when a connection has none: the first query through the proxy succeeds within 0.3 s after the containers are up, in 6 restarts. After a crash a new proxy still waits up to 30 s, because the old one could still be routing.
+
 Item 6.1 was measured alone against `main`, with 6 restarts each. The time from the end of `open-tae` on the TN until a CN noticed it went from 432 ms (21 to 951) to 19 ms (3 to 37), median and range. 50 ms is the pause between two checks, not a limit: a check that itself is slow adds its own time.
+
+### TN memory overall (6.4, 6.5)
+
+After phase 4, the mini acceptance test (1,000 accounts, 20,000 tables, 10 sessions) ends with a peak RSS of 2.7 GiB on the TN, for a live heap of 637 MiB:
+
+| Part | Size | |
+| --- | ---: | --- |
+| Live Go heap | 637 MiB | open tables, log queues, network buffers, locks |
+| Rest of the Go heap | about 640 MiB | partly filled spans, and garbage until the next collection |
+| File cache | 520 MiB | its configured size |
+| mpool | 163 MiB | mostly rows that are not flushed |
+| Free memory in glibc malloc | about 600 MiB | see below |
+| Binary | 110 MiB | |
+
+- **glibc malloc.** 148,000 small objects that live long are spread over 27 arenas, and each keeps a page of 4 KiB. `malloc_trim` runs, but returns only pages that are completely free. With two arenas the peak was 2.0 GiB, with the jemalloc build 2.1 GiB (one run each). The CNs gain 300 to 700 MiB too. The effect on speed must be measured before a default changes.
+- **Go heap.** The settings (`GOGC`) are unchanged so far.
+- **Lock service.** The allocator on the TN keeps an entry for each table that was ever locked. This grows with the tables that were used, not with those in use (6.5).
+- **Global checkpoint.** Its index needs about 80 bytes for each table while it is written: 2.4 GB for 30M tables.
+
+The estimate for the full run is 4 to 6 GiB, and the index in addition while a global checkpoint is written. Phase 5.2 runs the same load with two numbers of accounts, to show that the memory does not follow the number of tables.
 
 ### Not part of this work
 
@@ -312,6 +394,20 @@ Component numbers are at 1M tables of the target shape. Every PR reports before/
 | 4 | TN memory unchanged when unused tables are added. No catalog I/O in the ordered part of commit. TPC-C and sysbench within 3% of `main`. |
 | 5 | The acceptance test passes at full scale. |
 | 6 | SQL ready within 1 s of a restart, independent of the number of tables. |
+
+### Lock service (6.5)
+
+A table that was ever locked used 960 bytes on the CN that owns its lock table, and 180 bytes in the allocator on the TN, until the process ended. Now a lock service looks every 20 s for tables that nobody uses:
+
+- It forgets the route to a table of another CN after 20 to 40 s.
+- It gives back its own table after 80 to 100 s, if no transaction has a reference to it. The TN then forgets it too. The next lock asks the TN for the table again, which is one request.
+
+What must stay true:
+
+- *A bind has a new version each time.* The TN does not know the last version of a forgotten table, so it keeps one number for all of them: the next version is higher than that of any forgotten bind. A delayed commit with an old bind is rejected.
+- *Order.* A transaction fails if it uses a route to a bind that its owner has replaced. So routes go long before the owner's table. Each use of a route is also a use at the owner.
+- *Changed definitions.* A lock table knows when the definition of its table was last changed, and statements that were compiled before are compiled again. The TN keeps the latest such time of all forgotten tables, and a new lock table starts with it.
+- *Rolling upgrade.* The TN says that it can forget tables. A CN keeps its own tables if the TN does not.
 
 ## Acceptance test
 
@@ -337,12 +433,37 @@ Servers are restarted before the run, so that every table starts cold.
 **Pass**
 
 - No errors and no wrong results.
+- The GC stress test below passes.
 - SQL ready within 1 s of a restart.
 - Connect plus first query within 0.5 s p99, and the cold-open limits of phase 3.
 - CN catalog memory within 640 MiB, and the whole cluster runs on one 64 GB machine.
 - Warm latency and memory at full scale match a run with 1% of the accounts and the same sessions.
 
 The tool takes every size as a flag. Until phase 4 the full scale does not fit, so each phase is measured at a reduced scale and compared with `main`. TPC-C and sysbench are also compared with `main`, to catch regressions with few tables.
+
+**GC stress test** (5.4)
+
+Phase 4.6 is the riskiest change of this work: a mistake in disk GC deletes data. So the acceptance also needs this test. It runs for many rounds on one TN and at least two CNs, with short checkpoint and GC intervals, so that GC deletes files in every round.
+
+Many sessions on all CNs run a random mix, over many accounts:
+
+- Create, drop, truncate, rename and alter tables, also partitioned ones and ones with indexes. Create and drop databases and accounts. Create a table again with the name of a dropped one.
+- Insert, update and delete, so that objects are flushed, merged and dropped.
+- Clone tables and databases, also from a snapshot, and drop the source. Create and delete data branches.
+- Create and drop snapshots and PITRs at the level of cluster, account, database and table.
+- Read from snapshots and PITR times, and restore from them, also objects that were dropped since.
+- Restart the TN and the CNs, also by kill, at random times, and also during a GC run.
+
+The test records what each snapshot and PITR time must contain: the tables, and row count and checksum of each. After every round, and after every restart, it checks all of them that still exist, all live tables and all clones, on every CN.
+
+It passes only if:
+
+- No check finds a missing file, a wrong row or a missing table, in any round.
+- GC did delete files in the rounds. A run in which GC deletes nothing does not count.
+- Space is freed: after all snapshots and PITRs are dropped, the files of dropped tables are gone after the next GC runs.
+- The memory of GC, and the size of its table file, do not grow with the number of live tables.
+
+The same test runs on `main` first, to separate its bugs from new ones. A short version runs for the PR of 4.6, before the full one.
 
 **Baseline at reduced scale**
 

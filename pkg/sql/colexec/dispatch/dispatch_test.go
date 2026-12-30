@@ -1463,11 +1463,14 @@ func TestSendBatchToClientSessionRollsBackBatchCreditOnWriteFailure(t *testing.T
 		},
 	}
 
-	done, err := sendBatchToClientSession(
+	outcome, err := sendBatchToClientSessionOutcome(
 		context.Background(), []byte("batch"), wcs, FailureModeStrict, "receiver")
 	require.ErrorIs(t, err, wantErr)
-	require.False(t, done)
+	require.False(t, outcome.receiverDone)
 	require.Equal(t, uint64(7), rolledBack)
+	require.Zero(t, outcome.observation.bytes)
+	require.Zero(t, outcome.observation.messages)
+	require.Zero(t, outcome.observation.batches)
 }
 
 func TestSendBatchToClientSessionReturnsBatchCreditReservationError(t *testing.T) {
@@ -1491,12 +1494,15 @@ func TestSendBatchToClientSessionReturnsBatchCreditReservationError(t *testing.T
 func TestSendBatchToClientSessionKeepsOneCreditAcrossFragments(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	session := mock_morpc.NewMockClientSession(ctrl)
-	payload := make([]byte, maxMessageSizeToMoRpc+1)
+	// The last fragment can fill its entire frame. The receiver cannot
+	// acknowledge a completed batch until the sender marks that frame Last.
+	payload := make([]byte, 2*maxMessageSizeToMoRpc)
 	writes := 0
 	session.EXPECT().Write(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, message any) error {
 			writes++
 			msg := message.(*pipeline.Message)
+			require.Equal(t, writes == 2, msg.IsLast())
 			require.Equal(t, uint64(11), msg.GetBatchSequence())
 			require.Equal(t, uint32(2), msg.GetAcceptedBatchCreditCount())
 			require.Equal(t, uint64(len(payload)), msg.GetAcceptedBatchCreditBytes())
@@ -1516,12 +1522,35 @@ func TestSendBatchToClientSessionKeepsOneCreditAcrossFragments(t *testing.T) {
 		},
 	}
 
-	done, err := sendBatchToClientSession(
+	outcome, err := sendBatchToClientSessionOutcome(
 		context.Background(), payload, wcs, FailureModeStrict, "receiver")
 	require.NoError(t, err)
-	require.False(t, done)
+	require.False(t, outcome.receiverDone)
 	require.Equal(t, 1, reserveCalls)
 	require.Equal(t, 2, writes)
+	require.EqualValues(t, len(payload), outcome.observation.bytes)
+	require.EqualValues(t, 2, outcome.observation.messages)
+	require.EqualValues(t, 1, outcome.observation.batches)
+
+	// Reuse the same payload: one fragment is accepted before the second
+	// fails. Count that work, but not a completed batch or failed bytes.
+	failed := mock_morpc.NewMockClientSession(ctrl)
+	wantErr := moerr.NewInternalErrorNoCtx("second fragment failed")
+	gomock.InOrder(
+		failed.EXPECT().Write(gomock.Any(), gomock.Any()).Return(nil),
+		failed.EXPECT().Write(gomock.Any(), gomock.Any()).Return(wantErr),
+	)
+	wcs.Cs = failed
+	rolledBack := uint64(0)
+	wcs.RollbackBatch = func(sequence uint64) { rolledBack = sequence }
+	outcome, err = sendBatchToClientSessionOutcome(
+		context.Background(), payload, wcs, FailureModeStrict, "receiver")
+	require.ErrorIs(t, err, wantErr)
+	require.EqualValues(t, 11, rolledBack)
+	require.Equal(t, 2, reserveCalls)
+	require.EqualValues(t, maxMessageSizeToMoRpc, outcome.observation.bytes)
+	require.EqualValues(t, 1, outcome.observation.messages)
+	require.Zero(t, outcome.observation.batches)
 }
 
 // TestSendToAllRemoteFunc_ReceiverFailure tests SendToAll scenario with receiver failure

@@ -24,12 +24,14 @@ import (
 	"iter"
 	"math"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -160,7 +162,8 @@ var memoryAvailable = system.MemoryAvailableIncludingCache
 // fills. A running request is never stopped. Memory is taken only when it fits at once: a foreground take within
 // the budget, a background one also within half of it.
 type objectStorageServer struct {
-	raw ObjectStorage
+	raw    ObjectStorage
+	shared bool
 
 	rangeRecovery   rangeRecoveryConfig
 	rangeRecoveries chan struct{}
@@ -177,11 +180,17 @@ type objectStorageServer struct {
 	backgroundMax int
 	running       [2]int
 	fills         int
-	waiting       [2]roomWaiters
-	seq           uint64
-	memoryUsed    [2]int64
-	closed        bool
-	closedCh      chan struct{}
+	roomQueue
+	memoryUsed [2]int64
+	closed     bool
+	closedCh   chan struct{}
+}
+
+// roomQueue is shared by the server and the startup allowance. Each
+// owner serializes admission, promotion and withdrawal under its own lock.
+type roomQueue struct {
+	waiting [2]roomWaiters
+	seq     uint64
 }
 
 type roomWaiter struct {
@@ -242,8 +251,9 @@ func newObjectStorageServer(raw ObjectStorage, capacity int) *objectStorageServe
 	return g
 }
 
-// setName labels the memory gauges of g with the name of its file service.
+// setName identifies the service and labels its memory gauges before use.
 func (g *objectStorageServer) setName(name string) {
+	g.shared = strings.EqualFold(name, defines.SharedFileServiceName)
 	g.memory[foregroundRequest] = metric.FSObjectStorageMemoryGauge.WithLabelValues(name, "foreground")
 	g.memory[backgroundRequest] = metric.FSObjectStorageMemoryGauge.WithLabelValues(name, "background")
 }
@@ -287,10 +297,7 @@ func (g *objectStorageServer) wait(ctx context.Context, c requestClass) (request
 		g.mu.Unlock()
 		return c, nil
 	}
-	g.seq++
-	w := &roomWaiter{class: c, order: requestOrderOf(ctx), seq: g.seq, granted: make(chan struct{}), promoted: promoted}
-	heap.Push(&g.waiting[c], w)
-	waitingGauge(c).Inc()
+	w := g.enqueue(ctx, c, promoted)
 	g.mu.Unlock()
 	for {
 		select {
@@ -307,6 +314,26 @@ func (g *objectStorageServer) wait(ctx context.Context, c requestClass) (request
 	}
 }
 
+func (q *roomQueue) enqueue(ctx context.Context, c requestClass, promoted <-chan struct{}) *roomWaiter {
+	q.seq++
+	w := &roomWaiter{class: c, order: requestOrderOf(ctx), seq: q.seq, granted: make(chan struct{}), promoted: promoted}
+	heap.Push(&q.waiting[c], w)
+	waitingGauge(c).Inc()
+	return w
+}
+
+func (q *roomQueue) remove(w *roomWaiter) {
+	heap.Remove(&q.waiting[w.class], w.pos)
+	waitingGauge(w.class).Dec()
+}
+
+func (q *roomQueue) promoteLocked(w *roomWaiter) {
+	q.remove(w)
+	w.class = foregroundRequest
+	heap.Push(&q.waiting[foregroundRequest], w)
+	waitingGauge(foregroundRequest).Inc()
+}
+
 // promote moves w, while it waits as a background request, to the foreground waiters.
 func (g *objectStorageServer) promote(w *roomWaiter) {
 	g.mu.Lock()
@@ -314,19 +341,15 @@ func (g *objectStorageServer) promote(w *roomWaiter) {
 	if w.pos < 0 || w.class == foregroundRequest {
 		return
 	}
-	heap.Remove(&g.waiting[backgroundRequest], w.pos)
-	waitingGauge(backgroundRequest).Dec()
-	w.class = foregroundRequest
-	heap.Push(&g.waiting[foregroundRequest], w)
-	waitingGauge(foregroundRequest).Inc()
+	g.promoteLocked(w)
 	g.grantLocked()
 }
 
 // movePromotedLocked moves the background waiters whose promotion closed to the
 // foreground waiters.
-func (g *objectStorageServer) movePromotedLocked() {
+func (q *roomQueue) movePromotedLocked() {
 	var moved []*roomWaiter
-	for _, w := range g.waiting[backgroundRequest] {
+	for _, w := range q.waiting[backgroundRequest] {
 		if w.promoted == nil {
 			continue
 		}
@@ -337,11 +360,7 @@ func (g *objectStorageServer) movePromotedLocked() {
 		}
 	}
 	for _, w := range moved {
-		heap.Remove(&g.waiting[backgroundRequest], w.pos)
-		waitingGauge(backgroundRequest).Dec()
-		w.class = foregroundRequest
-		heap.Push(&g.waiting[foregroundRequest], w)
-		waitingGauge(foregroundRequest).Inc()
+		q.promoteLocked(w)
 	}
 }
 
@@ -354,8 +373,7 @@ func (g *objectStorageServer) abandon(w *roomWaiter, err error) (requestClass, e
 		g.done(c)
 		return c, err
 	}
-	heap.Remove(&g.waiting[c], w.pos)
-	waitingGauge(c).Dec()
+	g.remove(w)
 	g.grantLocked()
 	g.mu.Unlock()
 	return c, err
@@ -384,8 +402,8 @@ func (g *objectStorageServer) grantLocked() {
 	g.movePromotedLocked()
 	for _, c := range []requestClass{foregroundRequest, backgroundRequest} {
 		for g.waiting[c].Len() > 0 && g.canRunLocked(c) {
-			w := heap.Pop(&g.waiting[c]).(*roomWaiter)
-			waitingGauge(c).Dec()
+			w := g.waiting[c][0]
+			g.remove(w)
 			g.startLocked(c)
 			close(w.granted)
 		}
@@ -535,14 +553,16 @@ func (g *objectStorageServer) memoryInUse() [2]int64 {
 // requestRoom is the room of a request: held while the request runs and while a retry of
 // it does not wait.
 type requestRoom struct {
-	g     *objectStorageServer
-	class requestClass
+	g       *objectStorageServer
+	startup *ReadStartup
+	class   requestClass
 	// perPage, for a listing, has each page request take the room and free it when it
 	// returns.
 	perPage bool
 
-	mu   sync.Mutex
-	held bool
+	mu      sync.Mutex
+	held    bool
+	hasSlot bool
 	// unroomed is set for a request a closed server makes without room; it and its
 	// retries take no room.
 	unroomed bool
@@ -575,22 +595,42 @@ func (r *requestRoom) resume(ctx context.Context) error {
 		return nil
 	}
 	r.mu.Lock()
-	held, unroomed := r.held, r.unroomed
+	held, unroomed, class := r.held, r.unroomed, r.class
 	r.mu.Unlock()
 	if held || unroomed {
 		return nil
 	}
-	c, err := r.g.wait(ctx, r.class)
+	c, hasSlot, err := r.take(ctx, class)
 	if err != nil {
 		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.held {
-		r.g.done(r.class)
+		r.give(c, hasSlot)
+		return nil
 	}
-	r.class, r.held = c, true
+	r.class, r.held, r.hasSlot = c, true, hasSlot
 	return nil
+}
+
+// take acquires the query's allowance before waiting for server room.
+func (r *requestRoom) take(ctx context.Context, class requestClass) (requestClass, bool, error) {
+	hasSlot, err := r.startup.acquire(ctx, class, r.g.closedCh)
+	if err != nil {
+		return class, false, err
+	}
+	c, err := r.g.wait(ctx, class)
+	if err != nil {
+		r.startup.release(hasSlot)
+		return c, false, err
+	}
+	return c, hasSlot, nil
+}
+
+func (r *requestRoom) give(c requestClass, hasSlot bool) {
+	r.g.done(c)
+	r.startup.release(hasSlot)
 }
 
 // end frees the room r holds.
@@ -602,18 +642,28 @@ func (r *requestRoom) end() {
 	defer r.mu.Unlock()
 	if r.held {
 		r.held = false
-		r.g.done(r.class)
+		r.give(r.class, r.hasSlot)
+		r.hasSlot = false
 	}
+}
+
+func (g *objectStorageServer) readStartup(ctx context.Context) *ReadStartup {
+	if !g.shared || g.capacity <= minRequestRoom {
+		return nil
+	}
+	return ReadStartupFromContext(ctx)
 }
 
 // acquire waits for room for a request under ctx, in the class and order of ctx, and
 // returns it held, for doHeld.
 func (g *objectStorageServer) acquire(ctx context.Context) (*requestRoom, error) {
-	c, err := g.wait(ctx, requestClassOf(ctx))
+	r := &requestRoom{g: g, startup: g.readStartup(ctx)}
+	c, hasSlot, err := r.take(ctx, requestClassOf(ctx))
 	if err != nil {
 		return nil, err
 	}
-	return &requestRoom{g: g, class: c, held: true}, nil
+	r.class, r.held, r.hasSlot = c, true, hasSlot
+	return r, nil
 }
 
 // pauseRequest frees the room of the request ctx runs under, for a retry to wait, and
@@ -714,6 +764,9 @@ type result struct {
 // the room.
 func (g *objectStorageServer) Do(ctx context.Context, req request) (result, error) {
 	r := &requestRoom{g: g, class: requestClassOf(ctx)}
+	if req.op() == opRead {
+		r.startup = g.readStartup(ctx)
+	}
 	if q, ok := req.(listRequest); ok {
 		r = q.l.room
 	}

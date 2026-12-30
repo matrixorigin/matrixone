@@ -1547,6 +1547,12 @@ var supportedOperators = []FuncNew{
 		layout:     BINARY_ARITHMETIC_OPERATOR,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
+				if inputs[0].Oid == types.T_enum && inputs[1].Oid == types.T_enum {
+					// In MySQL numeric context, two ENUM fields add their
+					// ordinals as DOUBLE, not as labels or uint16 values.
+					double := types.T_float64.ToType()
+					return newCheckResultWithCast(0, []types.Type{double, double})
+				}
 				if operands, _, mixed, ok := resolveIntegerAddMulExecution(numericOpAdd, inputs[0], inputs[1]); ok {
 					overload := 0
 					if mixed {

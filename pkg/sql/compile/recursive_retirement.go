@@ -233,7 +233,7 @@ func (s *recursiveRetirementState) recordStepScopes(step int32, scopes []*Scope)
 		}
 	}
 	for _, root := range scopes {
-		walkScopeTree(root, func(sc *Scope) bool {
+		walkScopes([]*Scope{root}, func(sc *Scope) bool {
 			sc.recursiveProducer = group
 			// A publishing or anchor merge with one input must see the FIFO
 			// prefix before the error. Cancelling it from the child loses rows.
@@ -301,14 +301,12 @@ func (s *recursiveRetirementState) releasePrunedReaders(materializedSources map[
 // PreScopes includes parallel generations until Reset releases them.
 func (s *recursiveRetirementState) finalizeDeferredSpools() {
 	for _, group := range s.groups {
-		for _, root := range group.scopes {
-			walkScopeTree(root, func(sc *Scope) bool {
-				if sender, ok := sc.RootOp.(interface{ FinalizeDeferredSpool() }); ok {
-					sender.FinalizeDeferredSpool()
-				}
-				return false
-			})
-		}
+		walkScopes(group.scopes, func(sc *Scope) bool {
+			if sender, ok := sc.RootOp.(interface{ FinalizeDeferredSpool() }); ok {
+				sender.FinalizeDeferredSpool()
+			}
+			return false
+		})
 	}
 }
 
