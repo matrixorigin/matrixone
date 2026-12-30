@@ -6,9 +6,7 @@ create table dimension (dim_key int primary key);
 insert into dimension select result from generate_series(1, 16384) g;
 insert into fact select result, result % 4, 10 * result, 1 + (result - 1) % 16384 from generate_series(1, 32768) g;
 -- Persist multiple scan blocks so one AP worker can run parallel connectors.
--- @separator:table
 select mo_ctl('dn','flush','single_worker_anti_join.fact');
--- @separator:table
 select mo_ctl('dn','flush','single_worker_anti_join.dimension');
 create view v1 as
 select f.id, f.bucket, f.amount from fact f join dimension d on f.dim_id = d.dim_key where f.bucket < 3;
