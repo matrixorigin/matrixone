@@ -2149,8 +2149,7 @@ func doExplainStmt(reqCtx context.Context, ses *Session, stmt *tree.ExplainStmt,
 	if err != nil {
 		return err
 	}
-	//get query optimizer and execute Optimize
-	exPlan, err := buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement)
+	exPlan, err := buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt)
 	if err != nil {
 		return err
 	}
@@ -3745,7 +3744,7 @@ func buildPlanWithPrepareMode(
 	stmt tree.Statement,
 	forcePrepare bool,
 ) (*plan2.Plan, error) {
-	return buildPlanWithPrepareOptions(reqCtx, ses, ctx, stmt, forcePrepare, forcePrepare)
+	return buildPlanWithPrepareOptions(reqCtx, ses, ctx, stmt, forcePrepare, forcePrepare, nil)
 }
 
 func buildPlanWithPrepareOptions(
@@ -3755,6 +3754,7 @@ func buildPlanWithPrepareOptions(
 	stmt tree.Statement,
 	forcePrepare bool,
 	normalizeParams bool,
+	explainSelect *tree.Select,
 ) (ret *plan2.Plan, err error) {
 	// Prepared SHOW rebuilding refreshes admission. Admit that exact statement
 	// before planning, so neither a stale decision nor a legacy plan is reused.
@@ -3827,7 +3827,13 @@ func buildPlanWithPrepareOptions(
 			*tree.ShowDatabases, *tree.ShowTables, *tree.ShowSequences, *tree.ShowColumns, *tree.ShowColumnNumber,
 			*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex,
 			*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
-			optimized, err := plan2.NewBaseOptimizer(ctx).Optimize(stmt, isPrepareStmt)
+			opt := plan2.NewBaseOptimizer(ctx)
+			var optimized *plan2.Query
+			if explainSelect != nil {
+				optimized, err = opt.OptimizeExplainSelect(explainSelect, isPrepareStmt)
+			} else {
+				optimized, err = opt.Optimize(stmt, isPrepareStmt)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -3933,8 +3939,14 @@ var buildPlanWithAuthorization = func(reqCtx context.Context, ses FeSession, ctx
 	planContext := ctx.GetContext()
 	stats := statistic.StatsInfoFromContext(planContext)
 
-	// Step 1: Call buildPlan to construct the execution plan
-	plan, err := buildPlan(reqCtx, ses, ctx, stmt)
+	var explainSelect *tree.Select
+	if explain, ok := stmt.(*tree.ExplainStmt); ok {
+		// Authorize the inner SELECT before checking whether its plan can
+		// be shown. EXPLAIN EXECUTE still builds and authorizes EXECUTE.
+		stmt = explain.Statement
+		explainSelect, _ = stmt.(*tree.Select)
+	}
+	plan, err := buildPlanWithPrepareOptions(reqCtx, ses, ctx, stmt, false, false, explainSelect)
 	if err != nil {
 		return nil, err
 	}
