@@ -3279,6 +3279,17 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 		)
 	case plan.AlterPartitionType_RedefinePartitionTables:
 		txnOp := c.proc.GetTxnOperator()
+		lifecycleAdmitted := !c.disableLock && c.isLifecycleRC()
+		if lifecycleAdmitted {
+			// Enter C/G/D before taking the source definition lock. Admission
+			// resolves the source again at the applied frontier and checks its ID.
+			if _, _, err := c.admitBroadTableLifecycleRC(qry.Database, qry.TableDef.Name, qry.TableDef.TblId); err != nil {
+				if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
+					return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+				}
+				return err
+			}
+		}
 		if !c.disableLock && txnOp.Txn().IsPessimistic() {
 			if err := c.lockPartitionRedefinition(qry); err != nil {
 				if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
@@ -3307,12 +3318,17 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 			return moerr.NewInternalError(c.proc.Ctx, "missing partition redefinition option")
 		}
 
-		if err := ps.Redefine(
-			c.proc.Ctx,
-			qry.TableDef.TblId,
-			clause.PartitionOption,
-			txnOp,
-		); err != nil {
+		redefine := func() error {
+			return ps.Redefine(c.proc.Ctx, qry.TableDef.TblId, clause.PartitionOption, txnOp)
+		}
+		if lifecycleAdmitted {
+			// All internal CREATE/DROP statements borrow the broad gate from
+			// this transaction, including DROP of its old partition children.
+			err = c.withDropLifecycle(dropLifecycleAdmission{}, redefine)
+		} else {
+			err = redefine()
+		}
+		if err != nil {
 			return err
 		}
 		return c.rebindReplacedPitr(qry.Database, qry.TableDef.Name, qry.TableDef.TblId, plan2.SnapshotTableID(qry.TableDef))

@@ -445,7 +445,10 @@ func (s *storage) Redefine(
 			txn.Use(def.DbName)
 			rs, err := txn.Exec(
 				"create table "+tmpIdent+" like "+sourceIdent,
-				replacement.WithTrustedCheckConstraintNames().WithKeepRelKind(def.TableType),
+				// The UUID-named replica is private, as in ALTER COPY. Its
+				// creation must not attempt public-name admission through the
+				// DROP receipt, which owns the source name.
+				replacement.WithDisableLock().WithTrustedCheckConstraintNames().WithKeepRelKind(def.TableType),
 			)
 			if err != nil {
 				return err
@@ -496,18 +499,37 @@ func (s *storage) Redefine(
 				}
 			}
 
-			rs, err = txn.Exec("drop table "+sourceIdent, replacement)
+			db, err := s.eng.Database(ctx, def.DbName, txn.Txn())
+			if err != nil {
+				return err
+			}
+			newRel, err := db.Relation(ctx, tmp, nil)
+			if err != nil {
+				return err
+			}
+			newID := newRel.GetTableID(ctx)
+			metadata, found, err := s.GetMetadata(ctx, newID, txn.Txn())
+			if err != nil {
+				return err
+			}
+			if !found {
+				return moerr.NewInternalError(ctx, "missing partition replacement metadata")
+			}
+
+			// The logical table survives the physical replacement. Keep its
+			// publication membership and branch origin, like ALTER COPY.
+			rs, err = txn.Exec("drop table "+sourceIdent, replacement.WithIgnorePublish().WithSkipDataBranchReclaim())
 			if err != nil {
 				return err
 			}
 			rs.Close()
 
-			rs, err = txn.Exec("rename table "+tmpIdent+" to "+sourceIdent, executor.StatementOption{})
-			if err != nil {
+			// Publish the private replica with the source name and owner.
+			// Neither this swap nor its hidden-child renames are user renames.
+			if err := newRel.RenameAsReplacement(ctx, source); err != nil {
 				return err
 			}
-			rs.Close()
-			return nil
+			return s.renamePartitions(ctx, metadata, def.Name, txn)
 		},
 		opts,
 	)
@@ -665,56 +687,64 @@ func (s *storage) Rename(
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
-			for _, p := range metadata.Partitions {
-				txn.Use(metadata.DatabaseName)
-				res, err := txn.Exec(
-					fmt.Sprintf(
-						"rename table `%s` to `%s`",
-						p.PartitionTableName,
-						GetPartitionTableName(newName, p.Name),
-					),
-					executor.StatementOption{}.
-						WithIgnoreForeignKey().
-						WithIgnorePublish().
-						WithTrustedCheckConstraintNames(),
-				)
-				if err != nil {
-					return err
-				}
-				res.Close()
-
-				txn.Use(catalog.MO_CATALOG)
-				res, err = txn.Exec(
-					fmt.Sprintf("update %s set partition_table_name = '%s' where partition_table_name = '%s' and primary_table_id = %d",
-						catalog.MOPartitionTables,
-						GetPartitionTableName(newName, p.Name),
-						p.PartitionTableName,
-						metadata.TableID,
-					),
-					executor.StatementOption{},
-				)
-				if err != nil {
-					return err
-				}
-				res.Close()
-
-				res, err = txn.Exec(
-					fmt.Sprintf("update %s set table_name = '%s' where table_id = %d",
-						catalog.MOPartitionMetadata,
-						newName,
-						metadata.TableID,
-					),
-					executor.StatementOption{},
-				)
-				if err != nil {
-					return err
-				}
-				res.Close()
-			}
-			return nil
+			return s.renamePartitions(ctx, metadata, newName, txn)
 		},
 		opts,
 	)
+}
+
+// renamePartitions maintains the physical backing names under the parent's
+// definition lock. The caller has already admitted the parent operation.
+func (s *storage) renamePartitions(
+	ctx context.Context,
+	metadata partition.PartitionMetadata,
+	newName string,
+	txn executor.TxnExecutor,
+) error {
+	db, err := s.eng.Database(ctx, metadata.DatabaseName, txn.Txn())
+	if err != nil {
+		return err
+	}
+	for _, p := range metadata.Partitions {
+		child, err := db.Relation(ctx, p.PartitionTableName, nil)
+		if err != nil {
+			return err
+		}
+		if child.GetTableID(ctx) != p.PartitionID {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		childName := GetPartitionTableName(newName, p.Name)
+		req := api.NewRenameTableReq(child.GetDBID(ctx), p.PartitionID, p.PartitionTableName, childName)
+		if err := child.AlterTable(ctx, nil, []*api.AlterTableReq{req}); err != nil {
+			return err
+		}
+
+		txn.Use(catalog.MO_CATALOG)
+		res, err := txn.Exec(
+			fmt.Sprintf("update %s set partition_table_name = %s where partition_id = %d and primary_table_id = %d",
+				catalog.MOPartitionTables, sqlquote.String(childName), p.PartitionID, metadata.TableID,
+			),
+			executor.StatementOption{},
+		)
+		if err != nil {
+			return err
+		}
+		res.Close()
+	}
+
+	txn.Use(catalog.MO_CATALOG)
+	res, err := txn.Exec(
+		fmt.Sprintf("update %s set table_name = %s where table_id = %d",
+			catalog.MOPartitionMetadata, sqlquote.String(newName), metadata.TableID,
+		),
+		executor.StatementOption{},
+	)
+	if err != nil {
+		return err
+	}
+	res.Close()
+	txn.Txn().Delete(fmt.Sprintf(txnBasedMetadataCacheKey, metadata.TableID))
+	return nil
 }
 
 func (s *storage) AddPartitions(
