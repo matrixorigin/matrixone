@@ -187,6 +187,10 @@ func check(l limits, stats *[stepCount]histogram, failed int) error {
 
 func (w *worker) loop(ctx context.Context, hot bool) {
 	account := w.rnd.IntN(w.accounts)
+	if w.think > 0 {
+		// Users do not all log in at the same moment.
+		w.sleep(ctx, time.Duration(w.rnd.Int64N(int64(w.think*time.Duration(1+w.rounds*5)))))
+	}
 	for ctx.Err() == nil {
 		if err := w.visit(ctx, account, hot); err != nil && !errors.Is(err, errRunOver) {
 			w.fail(fmt.Errorf("account %s: %w", w.accountName(account), err))
@@ -263,9 +267,13 @@ func (w *worker) pause(ctx context.Context) {
 	if w.think == 0 {
 		return
 	}
+	w.sleep(ctx, time.Duration(w.rnd.Int64N(int64(2*w.think))))
+}
+
+func (w *worker) sleep(ctx context.Context, d time.Duration) {
 	select {
 	case <-ctx.Done():
-	case <-time.After(time.Duration(w.rnd.Int64N(int64(2 * w.think)))):
+	case <-time.After(d):
 	}
 }
 
