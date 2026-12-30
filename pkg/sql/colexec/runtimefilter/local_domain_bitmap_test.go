@@ -807,3 +807,37 @@ func BenchmarkLocalDomainFiltersInTurn(b *testing.B) {
 func TestLocalDomainProbeSize(t *testing.T) {
 	require.EqualValues(t, 64, reflect.TypeFor[LocalDomainProbe]().Size())
 }
+
+func TestLocalDomainPreferSelected(t *testing.T) {
+	const n = 1027 // both limits round down
+	mp := mpool.MustNewZero()
+	for _, tc := range []struct {
+		name              string
+		bytes, run, limit int
+	}{
+		{"small", 1 << 20, 1, n / 4},
+		{"large", 2 << 20, 1, n / 3},
+		{"hot", 8 << 20, 1, n / 3},
+		{"pairs", 2 << 20, 2, n / 4},
+		{"long runs", 8 << 20, 16, n / 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bloom, ok := bloomfilter.NewBlockedFilter(int64(tc.bytes / 2))
+			require.True(t, ok)
+			defer bloom.Free()
+			require.EqualValues(t, tc.bytes, bloom.Bytes())
+			probe := &LocalDomainProbe{bloom: bloom, bloomForGood: true}
+			input := make([]int32, n)
+			for i := range input {
+				input[i] = int32(i / tc.run)
+				if tc.name == "hot" {
+					input[i] %= 128
+				}
+			}
+			keys := testutil.MakeInt32Vector(input, nil, mp)
+			defer keys.Free(mp)
+			require.True(t, probe.PreferSelected(keys, tc.limit))
+			require.False(t, probe.PreferSelected(keys, tc.limit+1))
+		})
+	}
+}
