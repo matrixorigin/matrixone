@@ -21,16 +21,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -86,19 +83,31 @@ func (s *limitPipelineSink) Call(proc *process.Process) (vm.CallResult, error) {
 }
 
 func TestRealLimitStopsBackpressuredProducerAndRetiresAttempt(t *testing.T) {
-	testBackpressuredPublishedView(t, nil, false)
+	testBackpressuredPublishedView(t, 1, nil, false)
 }
 
 func TestPublishedViewStopsBackpressuredProducerOnFailure(t *testing.T) {
 	t.Run("consumer error", func(t *testing.T) {
-		testBackpressuredPublishedView(t, errors.New("consumer expression failure"), false)
+		testBackpressuredPublishedView(t, 1, errors.New("consumer expression failure"), false)
 	})
 	t.Run("query cancelled", func(t *testing.T) {
-		testBackpressuredPublishedView(t, context.Canceled, true)
+		testBackpressuredPublishedView(t, 1, context.Canceled, true)
 	})
 }
 
-func testBackpressuredPublishedView(t *testing.T, wantErr error, cancelQuery bool) {
+func TestPublishedViewReusedMergeStopsBackpressuredProducer(t *testing.T) {
+	t.Run("reordered output with limit", func(t *testing.T) {
+		testBackpressuredPublishedView(t, 2, nil, false)
+	})
+	t.Run("consumer error", func(t *testing.T) {
+		testBackpressuredPublishedView(t, 3, errors.New("consumer expression failure"), false)
+	})
+	t.Run("query cancelled", func(t *testing.T) {
+		testBackpressuredPublishedView(t, 3, context.Canceled, true)
+	})
+}
+
+func testBackpressuredPublishedView(t *testing.T, depth int, wantErr error, cancelQuery bool) {
 	t.Helper()
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
@@ -107,43 +116,36 @@ func testBackpressuredPublishedView(t *testing.T, wantErr error, cancelQuery boo
 	query := proc.Base.GetContextBase().BuildQueryCtx(request)
 	proc.BuildPipelineContext(query)
 	defer proc.Cancel(nil)
-	source := batch.NewWithSize(1)
+	source := batch.NewWithSize(2)
 	defer source.Clean(proc.Mp())
 	source.Vecs[0] = vector.NewVec(types.T_int64.ToType())
 	require.NoError(t, vector.AppendFixedList(source.Vecs[0], []int64{11, 12}, nil, proc.Mp()))
+	source.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+	require.NoError(t, vector.AppendFixedList(source.Vecs[1], []int64{21, 22}, nil, proc.Mp()))
 	source.SetRowCount(2)
 	baseline := proc.Mp().AllocatedBytes()
 	producer := &limitPipelineSource{MockOperator: colexec.NewMockOperator(), data: source}
 	// Compile the protected stream through the same SINK_SCAN branch as a
 	// query. Replace only the source with a deterministic unbounded fixture.
-	typ := plan.Type{Id: int32(types.T_int64)}
-	slot := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
-	q := &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{2, 3}, Nodes: []*plan.Node{
-		{NodeType: plan.Node_VALUE_SCAN},
-		{NodeType: plan.Node_PROJECT, Children: []int32{0}, ProjectList: []*plan.Expr{slot}},
-		{NodeType: plan.Node_SINK, Children: []int32{1}, ProjectList: []*plan.Expr{slot}, ExtraOptions: plan2.PublishedViewStreamOption},
-		{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ExtraOptions: plan2.PublishedViewStreamOption},
-	}}
-	wire, err := plan2.ValidatePublishedViewStreams(proc.Ctx, q, []plan2.PublishedViewBindingRequirement{
-		{Parent: -1, Node: -1, Step: 0, Consumer: 3, Kind: catalog.SystemViewRel, Output: []plan.Type{typ}},
-	})
+	q, reqs := nestedPublishedViewPlan(depth)
+	wire, err := plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
 	require.NoError(t, err)
 	c := &Compile{proc: proc, counterSet: new(perfcounter.CounterSet), publishedView: &publishedViewExecution{streams: wire}}
 	c.initAnalyzeModule(q)
 	defer c.anal.release()
-	scopes, err := c.compilePlanScope(1, 3, q.Nodes)
+	scopes, err := c.compilePlanScope(int32(depth), q.Steps[depth], q.Nodes)
 	require.NoError(t, err)
 	defer ReleaseScopes(scopes)
 	require.Len(t, scopes, 1)
 	parent := scopes[0]
 	require.Len(t, parent.PreScopes, 1)
-	receive := parent.RootOp.(*merge.Merge)
+	require.Empty(t, parent.PreScopes[0].PreScopes)
 	send := parent.PreScopes[0].RootOp.(*connector.Connector)
 	send.GetChildren(0).Release()
 	send.SetChild(producer, 0)
 	edge := parent.Proc.Reg.MergeReceivers[0]
 	one := limit.NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1))
-	one.AppendChild(receive)
+	one.AppendChild(parent.RootOp)
 	sink := &limitPipelineSink{MockOperator: colexec.NewMockOperator(), edge: edge}
 	if wantErr != nil {
 		sink.onFull = func() error {
@@ -179,7 +181,11 @@ func testBackpressuredPublishedView(t *testing.T, wantErr error, cancelQuery boo
 	require.True(t, sink.reachedFull)
 	require.GreaterOrEqual(t, producer.calls, 1)
 	if wantErr == nil {
-		require.Equal(t, []int64{11}, sink.values)
+		want := int64(11)
+		if depth%2 == 0 {
+			want = 21
+		}
+		require.Equal(t, []int64{want}, sink.values)
 		require.NoError(t, query.Err(), "successful LIMIT only stops the pipeline")
 		require.NoError(t, edge.Err())
 	} else {
