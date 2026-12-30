@@ -237,6 +237,16 @@ func (l *RecursiveLookup) CoveringScan(ctx context.Context, base *plan.Node, hid
 		hidden.Cols[0].Name != catalog.IndexTableIndexColName || hidden.Cols[1].Name != catalog.IndexTablePrimaryColName {
 		return nil
 	}
+	// The base scan admits at most two integers (8 bytes each). A packed
+	// index also embeds the primary key, even after projection drops it.
+	// Apply the same per-component limit before opening either index reader.
+	pk := hidden.Cols[1].Typ
+	pkType := types.T(pk.Id)
+	shortBinary := (pkType == types.T_binary || pkType == types.T_varbinary) &&
+		pk.Width > 0 && int(pk.Width) <= types.T_int64.TypeLen()
+	if !types.T(l.TableKey.Typ.Id).IsInteger() || (!pkType.IsInteger() && !shortBinary) {
+		return nil
+	}
 	key := GetColExpr(hidden.Cols[0].Typ, 0, 0)
 	key.GetCol().Name = catalog.IndexTableIndexColName
 	value, probe := key, l.ProbeKey

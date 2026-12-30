@@ -205,3 +205,57 @@ func TestRecursiveCoveringIndex(t *testing.T) {
 		require.True(t, found, sql)
 	}
 }
+
+func TestRecursiveCoveringIndexWidth(t *testing.T) {
+	// Only the indexed column is projected. A wide primary key would
+	// otherwise be invisible to canFilterRecursiveScan.
+	bigint := planpb.Type{Id: int32(types.T_int64)}
+	binary := func(width int32) planpb.Type {
+		return planpb.Type{Id: int32(types.T_varbinary), Width: width}
+	}
+	for _, tc := range []struct {
+		name        string
+		indexed, pk planpb.Type
+		want        bool
+	}{
+		{"below", bigint, binary(7), true},
+		{"at", bigint, binary(8), true},
+		{"above", bigint, binary(9), false},
+		{"wide primary key", bigint, binary(512), false},
+		{"unknown width", bigint, binary(0), false},
+		{"integer", bigint, bigint, true},
+		{"wide index", binary(512), bigint, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, unique := range []bool{true, false} {
+				info := planpb.IndexScanInfo{IndexTableName: "idx_dst", IsUnique: unique, Parts: []string{"dst"}}
+				key := tc.indexed
+				if !unique {
+					info.Parts = append(info.Parts, catalog.CreateAlias("id"))
+					key = planpb.Type{Id: int32(types.T_varchar)}
+				}
+				scan := &planpb.Node{
+					IndexScanInfo: info,
+					TableDef: &planpb.TableDef{
+						Pkey: &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+						Cols: []*planpb.ColDef{{Name: "dst", Typ: tc.indexed}},
+					},
+					ProjectList: []*planpb.Expr{GetColExpr(tc.indexed, 0, 0)},
+				}
+				hidden := &planpb.TableDef{Name: info.IndexTableName, Cols: []*planpb.ColDef{
+					{Name: catalog.IndexTableIndexColName, Typ: key},
+					{Name: catalog.IndexTablePrimaryColName, Typ: tc.pk},
+				}}
+				lookup := RecursiveLookup{NonLeading: true, ProbeKey: GetColExpr(tc.indexed, 0, 0), TableKey: GetColExpr(tc.indexed, 0, 0)}
+				lookup.TableKey.GetCol().Name = "dst"
+				cover := lookup.CoveringScan(t.Context(), scan, hidden)
+				require.Equal(t, tc.want, cover != nil, "unique=%v", unique)
+				require.Equal(t, tc.want && !unique, lookup.MatchPrefix)
+				if !tc.want {
+					require.Equal(t, "dst", lookup.TableKey.GetCol().Name)
+					require.NotNil(t, lookup.ProbeKey.GetCol())
+				}
+			}
+		})
+	}
+}
