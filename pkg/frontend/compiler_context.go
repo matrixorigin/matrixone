@@ -316,6 +316,16 @@ func (tcc *TxnCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
 	return execCtx.input.restoreView.legacyRightJoinUsingStar
 }
 
+func (tcc *TxnCompilerContext) GetRestoreViewLegacyNaturalJoinStar() bool {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	if execCtx == nil || execCtx.input == nil || execCtx.input.restoreView == nil {
+		return false
+	}
+	return execCtx.input.restoreView.legacyNaturalJoinStar
+}
+
 // GetRestoreViewLegacyIntegerCast applies only while replaying stored CREATE VIEW SQL.
 func (tcc *TxnCompilerContext) GetRestoreViewLegacyIntegerCast() bool {
 	tcc.mu.Lock()
@@ -724,6 +734,13 @@ func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *
 		return nil, nil, err
 	}
 
+	return tcc.resolveTableWithSubscription(dbName, tableName, sub, snapshot, local, normalize)
+}
+
+// resolveTableWithSubscription continues ordinary relation resolution after
+// subscription metadata has been checked. Callers must obtain sub through
+// the normal subscription validation path.
+func (tcc *TxnCompilerContext) resolveTableWithSubscription(dbName, tableName string, sub *plan.SubscriptionMeta, snapshot *plan2.Snapshot, local *bool, normalize bool) (*plan2.ObjectRef, *plan2.TableDef, error) {
 	if sub != nil {
 		isSubMetaTable := pubsub.InSubMetaTables(sub, tableName)
 		if !isSubMetaTable {

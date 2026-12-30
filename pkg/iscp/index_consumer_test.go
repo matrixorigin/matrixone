@@ -43,6 +43,7 @@ import (
 )
 
 const testDeadlockAlgo = "test-deadlock-algo"
+const testEmptyInputAlgo = "test-empty-input"
 
 func stubIndexConsumerTxnRunner() *gostub.Stubs {
 	return gostub.Stub(&runTxnWithSqlContext, func(
@@ -130,6 +131,7 @@ func snapshotRowsRemain() executor.Result {
 
 func init() {
 	Register(testDeadlockAlgo, flushEveryRowHooks{})
+	Register(testEmptyInputAlgo, stubHooks{})
 }
 
 type MockRetriever struct {
@@ -734,21 +736,40 @@ func TestIndexConsumerCanceledContextReturnsErrorWithEmptyWriter(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+type notifyingDataRetriever struct {
+	*DataRetrieverImpl
+	enteredNext chan struct{}
+}
+
+func (r *notifyingDataRetriever) Next() *ISCPData {
+	close(r.enteredNext)
+	return r.DataRetrieverImpl.Next()
+}
+
 func TestIndexConsumerContextCancelUnblocksRetrieverNext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// With no input rows, only the retriever needs to observe cancellation.
 	consumer := &IndexConsumer{
 		sqlWriter: &flushEveryRowWriter{},
-		algo:      testDeadlockAlgo,
+		algo:      testEmptyInputAlgo,
 	}
-	retriever := NewDataRetriever(ctx, 0, 0, "job", 0, &JobStatus{}, 0, ISCPDataType_Snapshot)
+	retriever := &notifyingDataRetriever{
+		DataRetrieverImpl: NewDataRetriever(ctx, 0, 0, "job", 0, &JobStatus{}, 0, ISCPDataType_Snapshot),
+		enteredNext:       make(chan struct{}),
+	}
 
 	done := make(chan error, 1)
 	go func() {
 		done <- consumer.Consume(ctx, retriever)
 	}()
 
+	select {
+	case <-retriever.enteredNext:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Consume did not reach DataRetriever.Next")
+	}
 	cancel()
 	select {
 	case err := <-done:

@@ -34,12 +34,14 @@ import (
 // BackupPITR is private to one backup cut. Visible policy UUIDs authorize
 // historical bindings. A table name alone is never evidence of ownership.
 type BackupPITR struct {
-	cut, floor  types.TS
-	policies    *PitrInfo
-	bindings    map[types.Uuid]pitrBinding
-	policyTable uint64
-	checkpoints map[string]pitrCheckpoint
-	parents     map[uint64]pitrOwnership
+	cut, floor       types.TS
+	accounts         map[uint32][]types.TS
+	catalogSnapshots []types.TS
+	policies         *PitrInfo
+	bindings         map[types.Uuid]pitrBinding
+	policyTable      uint64
+	checkpoints      map[string]pitrCheckpoint
+	parents          map[uint64]pitrOwnership
 }
 
 type pitrCheckpoint struct {
@@ -102,7 +104,32 @@ func (b pitrBinding) include(obj uint64) {
 	}
 }
 
-func (p *BackupPITR) HistoryStart() types.TS { return p.floor }
+// SetAccountSnapshots takes ownership of points. An account snapshot needs
+// the shared catalog as well as the original tenant data. Individual points
+// must not enlarge a PITR window over already collected generations.
+func (p *BackupPITR) SetAccountSnapshots(points map[uint32][]types.TS) {
+	p.accounts = points
+	p.catalogSnapshots = nil
+	for _, list := range points {
+		slices.SortFunc(list, types.CompareTSTSAligned)
+		p.catalogSnapshots = append(p.catalogSnapshots, list...)
+	}
+	slices.SortFunc(p.catalogSnapshots, types.CompareTSTSAligned)
+}
+
+func (p *BackupPITR) HistoryStart() types.TS {
+	if len(p.catalogSnapshots) > 0 && (p.floor.IsEmpty() || p.catalogSnapshots[0].LT(&p.floor)) {
+		return p.catalogSnapshots[0]
+	}
+	return p.floor
+}
+
+type historyObject struct {
+	id      objectio.ObjectId
+	table   uint64
+	kind    int8
+	created types.TS
+}
 
 // AddCheckpoint receives the TN selection before any additional replay
 // prefix. A nil object list denotes a checkpoint omitted by TN.
@@ -192,7 +219,7 @@ func (p *BackupPITR) AddFiles(ctx context.Context, sid string, fs fileservice.Fi
 	if err := p.resolve(ctx, fs); err != nil {
 		return err
 	}
-	extra := make(map[objectio.ObjectId]objectio.Location)
+	extra := make(map[historyObject]objectio.Location)
 	for _, cp := range p.checkpoints {
 		if !cp.scan {
 			continue
@@ -202,16 +229,16 @@ func (p *BackupPITR) AddFiles(ctx context.Context, sid string, fs fileservice.Fi
 			return err
 		}
 		if cp.prefix {
-			extra[*cp.loc.Name().ObjectId()] = cp.loc
+			extra[historyObject{id: *cp.loc.Name().ObjectId()}] = cp.loc
 			for _, part := range r.GetLocations() {
-				extra[*part.Name().ObjectId()] = part
+				extra[historyObject{id: *part.Name().ObjectId()}] = part
 			}
 		}
-		err = r.ForEachRow(ctx, func(acc uint32, db, tid uint64, _ int8, stats objectio.ObjectStats, create, drop types.TS, _ types.Rowid) error {
+		err = r.ForEachRow(ctx, func(acc uint32, db, tid uint64, kind int8, stats objectio.ObjectStats, create, drop types.TS, _ types.Rowid) error {
 			if stats.Extent().End() == 0 || create.GT(&p.cut) || (drop.IsEmpty() && (!cp.prefix || stats.GetAppendable())) {
 				return nil
 			}
-			p.selectHistory(extra, acc, db, tid, stats, drop)
+			p.selectHistory(extra, acc, db, tid, kind, stats, create, drop)
 			return nil
 		})
 		if err != nil {
@@ -232,22 +259,27 @@ func (p *BackupPITR) AddFiles(ctx context.Context, sid string, fs fileservice.Fi
 }
 
 func (p *BackupPITR) selectHistory(
-	extra map[objectio.ObjectId]objectio.Location, acc uint32,
-	db, tid uint64, stats objectio.ObjectStats, drop types.TS,
+	extra map[historyObject]objectio.Location, acc uint32,
+	db, tid uint64, kind int8, stats objectio.ObjectStats, create, drop types.TS,
 ) {
 	lower := p.lowerBound(acc, db, tid)
-	if lower.IsEmpty() {
+	points := p.accounts[acc]
+	if db == mocatalog.MO_CATALOG_ID {
+		points = p.catalogSnapshots
+	}
+	i, _ := slices.BinarySearchFunc(points, create, types.CompareTSTSAligned)
+	if lower.IsEmpty() && i == len(points) {
 		return
 	}
-	id := *stats.ObjectName().ObjectId()
-	// A retired table can have only create records. Conversely, an expired
-	// drop must suppress a create even if it appears in a different root.
-	if !drop.IsEmpty() && !drop.GT(&lower) {
-		extra[id] = nil
+	// A drop only supersedes the create of the same logical generation.
+	// A different table (e.g. a clone) may still need this physical object.
+	key := historyObject{*stats.ObjectName().ObjectId(), tid, kind, create}
+	if !drop.IsEmpty() && (lower.IsEmpty() || !drop.GT(&lower)) && (i == len(points) || !points[i].LT(&drop)) {
+		extra[key] = nil
 		return
 	}
-	if _, seen := extra[id]; !seen {
-		extra[id] = stats.ObjectLocation()
+	if _, seen := extra[key]; !seen {
+		extra[key] = stats.ObjectLocation()
 	}
 }
 

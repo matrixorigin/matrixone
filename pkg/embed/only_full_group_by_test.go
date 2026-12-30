@@ -279,12 +279,17 @@ func TestOnlyFullGroupByFunctionalDependenciesMySQLWire(t *testing.T) {
 			requireMySQLErrCode(t, queryErr("SELECT k, payload, COUNT(*) FROM t_enum_uk GROUP BY k"), 1055, "enum unique key")
 			execOK(t, "CREATE TABLE t_ci_uk(k VARCHAR(16) COLLATE utf8mb4_unicode_ci NOT NULL, payload VARCHAR(20), UNIQUE KEY uk_ci(k))")
 			requireMySQLErrCode(t, queryErr("SELECT k, payload, COUNT(*) FROM t_ci_uk GROUP BY k"), 1055, "collated unicode_ci unique key")
-			// On 4.2-dev, explicit VARCHAR COLLATE utf8mb4_bin uses raw bytewise NO-PAD text keys and grouping.
+			// PAD SPACE makes these duplicate keys. A bytewise key still
+			// distinguishes them and permits functional dependency inference.
 			execOK(t, "CREATE TABLE t_bin_uk(k VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, payload VARCHAR(20), UNIQUE KEY uk_bin(k))")
-			execOK(t, "INSERT INTO t_bin_uk VALUES ('a','p1'),('a ','p2')")
+			execOK(t, "INSERT INTO t_bin_uk VALUES ('a','p1')")
+			requireMySQLErrCode(t, queryErr("INSERT INTO t_bin_uk VALUES ('a ','p2')"), 1062, "PAD SPACE unique key")
+			requireMySQLErrCode(t, queryErr("SELECT k, payload, COUNT(*) FROM t_bin_uk GROUP BY k"), 1055, "collated binary unique key")
+			execOK(t, "CREATE TABLE t_bytes_uk(k VARBINARY(16) NOT NULL, payload VARCHAR(20), UNIQUE KEY uk_bytes(k))")
+			execOK(t, "INSERT INTO t_bytes_uk VALUES ('a','p1'),('a ','p2')")
 			require.Equal(t,
-				queryAllRowsStrings(t, ctx, conn, "SELECT k, payload, COUNT(*) FROM t_bin_uk GROUP BY k, payload ORDER BY LENGTH(k)"),
-				queryAllRowsStrings(t, ctx, conn, "SELECT k, payload, COUNT(*) FROM t_bin_uk GROUP BY k ORDER BY LENGTH(k)"))
+				queryAllRowsStrings(t, ctx, conn, "SELECT k, payload, COUNT(*) FROM t_bytes_uk GROUP BY k, payload ORDER BY LENGTH(k)"),
+				queryAllRowsStrings(t, ctx, conn, "SELECT k, payload, COUNT(*) FROM t_bytes_uk GROUP BY k ORDER BY LENGTH(k)"))
 		})
 
 		t.Run("derived_cte_view_and_join_closure", func(t *testing.T) {
