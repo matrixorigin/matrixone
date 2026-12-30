@@ -31,10 +31,10 @@ batch keeps the ordinary iterator for its lifetime.
 
 [WithInt64PairLookup](../../pkg/common/hashmap/iterator.go) accepts a
 string-map iterator whose key format omits NULL markers. Each input must
-be a flat signed or unsigned BIGINT vector with no nulls. Each subsequent
-lookup checks the current vectors again. A constant, dictionary, null or
-type change sends that lookup through ordinary `Find`. Later chunks can
-still use pair encoding.
+be a flat signed or unsigned BIGINT vector with no nulls. The iterator
+checks both vectors on every lookup. A constant, a dictionary, a null or
+a type other than BIGINT sends that lookup through ordinary `Find`.
+Later chunks can still use pair encoding.
 
 ## Why the same table works
 
