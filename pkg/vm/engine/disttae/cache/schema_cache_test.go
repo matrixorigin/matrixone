@@ -349,6 +349,67 @@ func TestCatalogBudgetSplit(t *testing.T) {
 	require.Nil(t, uncapped.residency)
 }
 
+func TestCatalogConstraintAccounting(t *testing.T) {
+	_, src, cols := columnUpdateFixture(t, 1)
+	// An empty child list has a wire header but no decoded IDs.
+	for _, tc := range []struct {
+		name string
+		ids  []uint64
+	}{
+		{"no constraint", nil},
+		{"empty list", []uint64{}},
+		{"child tables", []uint64{11, 12, 13}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw []byte
+			if tc.ids != nil {
+				var err error
+				raw, err = (&engine.ConstraintDef{Cts: []engine.Constraint{
+					&engine.RefChildTableDef{Tables: tc.ids},
+				}}).MarshalBinary()
+				require.NoError(t, err)
+				require.NotEmpty(t, raw)
+			}
+			header := *src
+			header.schema, header.Constraint = nil, raw
+			want := tableItemWeight(src) + int64(len(raw))
+			require.Equal(t, want, tableItemWeight(&header))
+			direct := header
+			InitTableItemWithColumns(&direct, cols)
+			require.Nil(t, direct.Constraint)
+			require.Equal(t, want, tableItemWeight(&direct))
+
+			cc := newAccountModel(t, 0).lazy
+			cc.accounts.load = func(context.Context, uint32, timestamp.Timestamp) (AccountRows, error) {
+				return AccountRows{At: physical(100), Tables: []*TableItem{&header},
+					Columns: map[TableItemKey]Columns{tableItemKey(&header): cols}}, nil
+			}
+			pin, err := cc.AcquireAccount(t.Context(), header.AccountId)
+			require.NoError(t, err)
+			pin.Release()
+			check := func() {
+				t.Helper()
+				require.Equal(t, raw, header.ConstraintBytes())
+				require.Equal(t, want, tableItemWeight(&header))
+				require.Equal(t, accountStateWeight+want, cc.AccountCacheStats().Bytes)
+			}
+			check()
+			decoded := schemaWeight(src, cols) + int64(8*len(tc.ids))
+			require.Equal(t, decoded, cc.SchemaCacheStats().ResidentBytes)
+			forceCold(t, cc)
+			check()
+			_, err = cc.residency.resolve(t.Context(), header.ref)
+			require.NoError(t, err)
+			check()
+			require.Equal(t, decoded, cc.SchemaCacheStats().ResidentBytes)
+			unloadAll(cc)
+			require.Zero(t, cc.AccountCacheStats().Bytes)
+			require.Zero(t, cc.SchemaCacheStats().ResidentBytes)
+			require.Zero(t, cc.SchemaCacheStats().EncodedBytes)
+		})
+	}
+}
+
 func TestCatalogSchemaConstraintWeight(t *testing.T) {
 	// Keep 1 MiB for decoded schemas so the constraint fits the single-item limit.
 	cc := NewCatalogWithSchemaCache(SchemaCacheConfig{MemoryBudget: 2 << 20})

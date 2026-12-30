@@ -526,7 +526,8 @@ func tableItemWeight(item *TableItem) int64 {
 	if item.deleted {
 		return 640
 	}
-	n := 1024 + len(item.Name) + len(item.DatabaseName) + len(item.ViewDef) + len(item.Constraint) +
+	// The original constraint stream stays with the table even when its schema is cold.
+	n := 1024 + len(item.Name) + len(item.DatabaseName) + len(item.ViewDef) + len(item.constraintBytes()) +
 		len(item.Comment) + len(item.Partition) + len(item.CreateSql) + 2*len(item.CPKey)
 	return int64(n)
 }
