@@ -3159,6 +3159,7 @@ func buildCreateTable(
 				// CLONE have no user-supplied column or key declarations, so
 				// the private CREATE can carry existing auto-increment tails.
 				if cloneStmt != nil || partitionLike || restoreReplay {
+					replay.retainForeignKeyLayout = true
 					replay.allowedAutoIncrementTails = autoIncrementTailColumns(tableDef)
 				}
 				if cloneStmt != nil || partitionLike {
@@ -7705,12 +7706,12 @@ type foreignKeyBoundIndexRebind struct {
 	newIndexName   string
 }
 
-// foreignKeyReferencedIndexCovered reports whether the parent currently has a
-// real PRIMARY/UNIQUE key under the given name that covers the foreign key's
-// referenced columns. A bare name match proves nothing: a table without a
-// declared primary key still carries a fake physical primary, and a dropped
-// index's name can be recreated on unrelated columns.
-func foreignKeyReferencedIndexCovered(parentTableDef *TableDef, name string, referredColumns []string) bool {
+// foreignKeyRecordedIndexCovered confirms the identity of an existing
+// recorded PRIMARY/UNIQUE binding. Historical prefix parts are retained here;
+// selecting a different binding always uses full-part eligibility. A bare name
+// match proves nothing: a fake physical primary or recreated index on unrelated
+// columns must not be mistaken for the recorded key.
+func foreignKeyRecordedIndexCovered(parentTableDef *TableDef, name string, referredColumns []string) bool {
 	if parentTableDef == nil || name == "" || len(referredColumns) == 0 {
 		return false
 	}
@@ -7721,7 +7722,7 @@ func foreignKeyReferencedIndexCovered(parentTableDef *TableDef, name string, ref
 	}
 	for _, index := range parentTableDef.Indexes {
 		if index.IndexName == name && index.Unique &&
-			foreignKeyFullReferencedParts(index, referredColumns) {
+			foreignKeyReferencedColumnsMatch(index.Parts, referredColumns) {
 			return true
 		}
 	}
@@ -7806,7 +7807,7 @@ func resolveForeignKeyBoundIndexDrops(
 				continue
 			}
 			if fk.ReferencedIndexName != droppedIndexName {
-				if !foreignKeyReferencedIndexCovered(parentTableDef, fk.ReferencedIndexName, referredColumns) {
+				if !foreignKeyRecordedIndexCovered(parentTableDef, fk.ReferencedIndexName, referredColumns) {
 					// The recorded binding names a key this parent no longer
 					// has: catalog binding updates applied by an earlier
 					// rebind may not be visible in this resolved child yet.
@@ -9298,7 +9299,7 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 		name2ColDef[colDef.Name] = colDef
 	}
 	gctx := ctx.GetContext()
-	fkData.preserveHistoricalPrefix = ddlReplayForTable(gctx, tableDef.Name) != nil || trustedForeignKeyLayoutRebuild(gctx)
+	fkData.preserveHistoricalPrefix = trustedForeignKeyLayoutRebuild(gctx)
 	// SET NULL writes the child key directly. Check before resolving the
 	// parent, including when foreign_key_checks=0 defers binding.
 	// Physical reconstruction can carry an already existing layout.
@@ -9339,6 +9340,16 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	}
 	for i, part := range refer.KeyParts {
 		fkData.ColsReferred.Cols[i] = part.ColName.ColName()
+	}
+
+	// Restore the specific binding only for a retained, planner-owned
+	// schema. Expression replay alone (including ordinary CREATE LIKE) does
+	// not authorize a newly selected historical prefix key.
+	if replay := ddlReplayForTable(gctx, tableDef.Name); replay != nil && replay.retainForeignKeyLayout {
+		if existing := retainedReplayForeignKey(replay.target, fkData.Def.Name, fkData.Cols.Cols); existing != nil {
+			fkData.preserveHistoricalPrefix = true
+			fkData.Def.ReferencedIndexName = existing.ReferencedIndexName
+		}
 	}
 
 	// get foreign table & their columns
@@ -9428,6 +9439,32 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	fkData.UpdateSql = getSqlForAddFkWithCatalogLayout(dbName, tableDef.Name, &fkData, fkData.catalogLayout)
 
 	return &fkData, nil
+}
+
+// retainedReplayForeignKey matches the planner-owned constraint being replayed
+// by name and ordered child-column identity. Unrelated new declarations do not
+// inherit the compatibility exception from the table's expression replay.
+func retainedReplayForeignKey(target *TableDef, name string, columns []string) *plan.ForeignKeyDef {
+	if target == nil || name == "" || len(columns) == 0 {
+		return nil
+	}
+	for _, existing := range target.Fkeys {
+		if existing == nil || !strings.EqualFold(existing.Name, name) || len(existing.Cols) != len(columns) {
+			continue
+		}
+		match := true
+		for i, id := range existing.Cols {
+			col := FindColumnByColId(target.Cols, id)
+			if col == nil || !strings.EqualFold(col.Name, columns[i]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return existing
+		}
+	}
+	return nil
 }
 
 func foreignKeyActionOrigin(option tree.ReferenceOptionType) plan.ForeignKeyDef_RefActionOrigin {

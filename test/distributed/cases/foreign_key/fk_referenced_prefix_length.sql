@@ -37,4 +37,16 @@ show tables;
 select unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and constraint_name='fk';
 drop table c;
 drop table p;
+-- The new LIKE declaration still chooses a complete referenced key, not a
+-- lexicographically earlier prefix key from the copied schema.
+create table p(id int primary key,x varchar(20),unique key a_prefix(x(3)),unique key z_full(x));
+create table c(id int primary key,x varchar(20),constraint fk_like foreign key(x) references p(x));
+create table c_like like c;
+select table_name,unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and table_name in ('c','c_like') order by table_name;
+insert into p values(1,'abc678');
+insert into c_like values(1,'abc678');
+select * from c_like;
+drop table c_like;
+drop table c;
+drop table p;
 drop database fk_referenced_prefix_length;

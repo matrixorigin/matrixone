@@ -61,4 +61,19 @@ select unique_constraint_name from information_schema.referential_constraints wh
 leading_full
 drop table c;
 drop table p;
+create table p(id int primary key,x varchar(20),unique key a_prefix(x(3)),unique key z_full(x));
+create table c(id int primary key,x varchar(20),constraint fk_like foreign key(x) references p(x));
+create table c_like like c;
+select table_name,unique_constraint_name from information_schema.referential_constraints where constraint_schema=database() and table_name in ('c','c_like') order by table_name;
+➤ table_name[12,5000,0]  ¦  unique_constraint_name[12,5000,0]  𝄀
+c  ¦  z_full  𝄀
+c_like  ¦  z_full
+insert into p values(1,'abc678');
+insert into c_like values(1,'abc678');
+select * from c_like;
+➤ id[4,32,0]  ¦  x[12,20,0]  𝄀
+1  ¦  abc678
+drop table c_like;
+drop table c;
+drop table p;
 drop database fk_referenced_prefix_length;

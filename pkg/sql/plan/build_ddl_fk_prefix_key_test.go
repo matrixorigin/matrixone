@@ -89,7 +89,7 @@ func TestFKReferencedPrefixLengthEligibilityAndRebind(t *testing.T) {
 							require.Equal(t, wantName, got)
 							_, preferred := selectForeignKeyReferencedIndex(surviving, referred, "a_prefix")
 							require.Equal(t, eligible, preferred)
-							require.Equal(t, eligible, foreignKeyReferencedIndexCovered(surviving, "a_prefix", referred))
+							require.True(t, foreignKeyRecordedIndexCovered(surviving, "a_prefix", referred))
 							// Existing historical binding can be retained as-is, but
 							// a different binding must be newly eligible.
 							require.True(t, ForeignKeyReferencedIndexMatches(surviving, ids, "a_prefix"))
