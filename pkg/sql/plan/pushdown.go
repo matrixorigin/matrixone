@@ -139,6 +139,38 @@ func splitPushdownFilters(node *plan.Node, filters []*plan.Expr) (push, keep []*
 	return push, keep
 }
 
+func hasJoinDiagnostic(expr *plan.Expr) bool {
+	if f := expr.GetF(); f != nil {
+		if ov, ok := function.GetFunctionByIdWithoutError(f.Func.GetObj()); ok &&
+			(ov.HasRowScopedDiagnostics() || function.MayWarnOnIntegerCast(f)) {
+			return true
+		}
+	}
+	for _, child := range scalarExprChildren(expr) {
+		if hasJoinDiagnostic(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// A single-input predicate can move as a whole. A predicate spanning
+// both inputs must be an independent equality to become a join key.
+// Leave all other observable calls on their original candidate pairs.
+func (builder *QueryBuilder) joinPredicateSensitive(node *Node, expr *Expr, side int8, publicationScope bool) bool {
+	if !publicationScope && (node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_LEFT) {
+		switch side {
+		case JoinSideLeft, JoinSideRight:
+			return hasSensitiveEvaluation(expr, func(e *Expr) bool { return builder.jsonReadColumn(e) != nil })
+		case JoinSideBoth:
+			if doc, _ := builder.jsonJoinOperand(expr); node.JoinType == plan.Node_INNER && doc != nil {
+				return false
+			}
+		}
+	}
+	return evaluationCountMatters(expr)
+}
+
 func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr, separateNonEquiConds bool) (int32, []*plan.Expr) {
 	originalNodeID := nodeID
 	// Record before pushdownFilters
@@ -371,6 +403,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			}
 		}
 
+		onStart := len(filters)
 		var leftPushdown, rightPushdown []*plan.Expr
 		if node.JoinType == plan.Node_INNER {
 			for _, cond := range node.OnList {
@@ -383,7 +416,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				conj := builder.splitPushdownConjunction(cond, publicationScope)
 				for _, conjElem := range conj {
 					side := getJoinSideForPushdown(conjElem, leftTags, rightTags, markTag)
-					if side&JoinSideLeft == 0 && !evaluationCountMatters(conjElem) {
+					if side&JoinSideLeft == 0 && !builder.joinPredicateSensitive(node, conjElem, side, publicationScope) {
 						rightPushdown = append(rightPushdown, conjElem)
 					} else {
 						newOnList = append(newOnList, conjElem)
@@ -394,17 +427,31 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			node.OnList = newOnList
 		}
 
-		// A join may drop or multiply input rows. Keep non-repeatable predicates
-		// on the joined rows, before deriving or copying any input filters.
+		// A write must check conversions before later residuals can discard
+		// the pair. Input filters and independent hash keys define the candidate
+		// pairs. Keep ON separate from the enclosing filter on repeated passes.
 		var postJoin []*plan.Expr
 		joinSides := make([]int8, 0, len(filters))
-		for _, filter := range filters {
-			if evaluationCountMatters(filter) {
+		writeJoin := node.JoinType == plan.Node_INNER && (builder.legacyDMLSource || builder.qry.StmtType != plan.Query_SELECT)
+		ordered := false
+		for i, filter := range filters {
+			if i == onStart {
+				ordered = false
+			}
+			side := getJoinSideForPushdown(filter, leftTags, rightTags, markTag)
+			if builder.joinPredicateSensitive(node, filter, side, publicationScope) {
+				if writeJoin && side == JoinSideBoth && hasJoinDiagnostic(filter) {
+					ordered = true
+				}
+				postJoin = append(postJoin, filter)
+				continue
+			}
+			if ordered && side == JoinSideBoth && !isEquiCond(filter, leftTags, rightTags) {
 				postJoin = append(postJoin, filter)
 				continue
 			}
 			filters[len(joinSides)] = filter
-			joinSides = append(joinSides, getJoinSideForPushdown(filter, leftTags, rightTags, markTag))
+			joinSides = append(joinSides, side)
 		}
 		filters = filters[:len(joinSides)]
 
@@ -791,7 +838,7 @@ func (builder *QueryBuilder) rejectsNullExtendedRightSide(
 	if separateNonEquiConds {
 		joinSide = getJoinSideWithOuterScope
 	}
-	if joinSide(filter, leftTags, rightTags, 0) != JoinSideRight || evaluationCountMatters(filter) {
+	if joinSide(filter, leftTags, rightTags, 0) != JoinSideRight || builder.joinPredicateSensitive(node, filter, JoinSideRight, publicationScope) {
 		return false
 	}
 	if f := filter.GetF(); f != nil {

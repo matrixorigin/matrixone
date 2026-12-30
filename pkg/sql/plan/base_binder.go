@@ -986,15 +986,36 @@ func (b *baseBinder) bindCaseExpr(astExpr *tree.CaseExpr, depth int32, isRoot bo
 	return b.bindFuncExprImplByAstExpr("case", args, depth)
 }
 
+// Recognize the parser's ->> expansion before NOT BETWEEN can split
+// numeric ENUM/SET comparisons. Do not look through casts or other calls.
+func isUnquotedJSONExtractAST(expr tree.Expr) bool {
+	unquote, ok := unwrapParenExpr(expr).(*tree.FuncExpr)
+	if !ok || numericAstFunctionName(unquote) != "json_unquote" || len(unquote.Exprs) != 1 {
+		return false
+	}
+	extract, ok := unwrapParenExpr(unquote.Exprs[0]).(*tree.FuncExpr)
+	return ok && numericAstFunctionName(extract) == "json_extract"
+}
+
 func (b *baseBinder) bindRangeCond(astExpr *tree.RangeCond, depth int32, isRoot bool) (*Expr, error) {
 	bind := func() (*Expr, error) {
 		if astExpr.Not {
-			// Tuples and numeric ENUM/SET comparisons need pair-specific
-			// binding. Scalar text ranges must resolve collation as a whole.
-			if _, tuple := unwrapParenExpr(astExpr.Left).(*tree.Tuple); !tuple &&
+			_, tuple := unwrapParenExpr(astExpr.Left).(*tree.Tuple)
+			if !tuple &&
 				!b.mysqlSpecialTypeNumericComparison(astExpr.Left, astExpr.From) &&
 				!b.mysqlSpecialTypeNumericComparison(astExpr.Left, astExpr.To) {
 				return b.bindScalarNotBetween(astExpr, depth)
+			}
+			// Resolve a numeric ENUM/SET range with ->> before splitting
+			// can coerce just one pair to REAL.
+			operands := []tree.Expr{astExpr.Left, astExpr.From, astExpr.To}
+			if !tuple && slices.ContainsFunc(operands, isUnquotedJSONExtractAST) &&
+				b.GetContext().Value(legacyJSONTextComparisonKey{}) == nil {
+				rng, err := b.bindFuncExprImplByAstExpr("between", operands, depth)
+				if err != nil {
+					return nil, err
+				}
+				return BindFuncExprImplByPlanExpr(b.GetContext(), "not", []*Expr{rng})
 			}
 			// rewrite 'col not between 1, 20' to 'col < 1 or col > 20'
 			newLeftExpr := tree.NewComparisonExpr(tree.LESS_THAN, astExpr.Left, astExpr.From)
@@ -1046,7 +1067,9 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		}
 		args[i] = arg
 	}
-	if useCollatedRange(args, b.ctx) {
+	// Retain the ordinary split binding for plain text, including saved
+	// ->> declarations. Only mixed numeric ranges require the REAL domain.
+	if useCollatedRange(args, b.ctx) || jsonTextNumericOperand(b.GetContext(), args) >= 0 {
 		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
 		if err != nil {
 			return nil, err
@@ -4361,7 +4384,7 @@ func (b *baseBinder) bindFuncWithArgs(
 		return nil, err
 	}
 	if name == "between" {
-		name, args, err = rewriteCollatedRange(b.GetContext(), args, b.ctx)
+		name, args, err = b.bindRangeComparison(args)
 	} else {
 		args, err = rewriteEnumTextComparison(b.GetContext(), name, args, b.ctx, b.builder)
 	}
@@ -7438,19 +7461,126 @@ func isCharacterStringType(typeID int32) bool {
 	}
 }
 
+// The parser expands ->> to JSON_UNQUOTE(JSON_EXTRACT(...)). Do not
+// change ordinary VARCHAR comparisons or look through an explicit cast.
+func isUnquotedJSONExtract(expr *Expr) bool {
+	if expr.Typ.Id != int32(types.T_varchar) {
+		return false
+	}
+	fn := expr.GetF()
+	return fn.GetFunc().GetObjName() == "json_unquote" && len(fn.Args) == 1 &&
+		fn.Args[0].GetF().GetFunc().GetObjName() == "json_extract"
+}
+
+// jsonTextNumericOperand returns the direct ->> operand when SQL numeric
+// comparison applies. A marker may supply a number at execution. A typed
+// JSON operand has its own comparison rules, even alongside ->>.
+func jsonTextNumericOperand(ctx context.Context, args []*Expr) int {
+	extract := -1
+	for i, arg := range args {
+		if arg.Typ.Id == int32(types.T_json) {
+			return -1
+		}
+		if isUnquotedJSONExtract(arg) {
+			extract = i
+		}
+	}
+	if extract >= 0 && ctx.Value(legacyJSONTextComparisonKey{}) == nil {
+		for _, arg := range args {
+			if isDirectDynamicParam(arg) || makeTypeByPlan2Expr(arg).IsNumeric() {
+				return extract
+			}
+		}
+	}
+	return -1
+}
+
+// The numeric peer of unquoted JSON participates in a REAL comparison.
+// A scaled FLOAT needs its SQL value without the range check of assignment.
+func bindJSONTextNumber(ctx context.Context, arg *Expr) (*Expr, error) {
+	if types.T(arg.Typ.Id) == types.T_float32 && arg.Typ.Width > 0 && arg.Typ.Scale > 0 {
+		return BindFuncExprImplByPlanExpr(ctx, function.JSONNumericKeyName, []*Expr{arg})
+	}
+	return appendCastBeforeExpr(ctx, arg, makeSimplePlan2Type(types.T_float64))
+}
+
+func (b *baseBinder) bindRangeComparison(args []*Expr) (string, []*Expr, error) {
+	ctx := b.GetContext()
+	if len(args) != 3 || jsonTextNumericOperand(ctx, args) < 0 || useCollatedRange(args, b.ctx) {
+		return rewriteCollatedRange(ctx, args, b.ctx)
+	}
+
+	// A third operand may have a numeric representation only in this
+	// comparison (e.g. an ENUM ordinal). Ask BETWEEN for that conversion
+	// without guessing from the storage type or casting the JSON text
+	// through an integer. Leave nonnumeric contracts to ordinary binding.
+	for i, arg := range args {
+		t := makeTypeByPlan2Expr(arg)
+		if t.IsNumeric() || t.Oid.IsMySQLString() || isNullLiteralExpr(arg) {
+			continue
+		}
+		targets, ok := mysqlSpecialNumericFunctionTargets(ctx, "between", args)
+		if !ok || !targets[i].IsNumeric() {
+			return "between", args, nil
+		}
+		var err error
+		args[i], err = appendCastBeforeExpr(ctx, arg, makePlan2Type(&targets[i]))
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	for i, arg := range args {
+		var err error
+		t := makeTypeByPlan2Expr(arg)
+		switch {
+		case t.Oid == types.T_float64:
+			continue
+		case t.IsNumeric():
+			args[i], err = bindJSONTextNumber(ctx, arg)
+		case isNullLiteralExpr(arg):
+			args[i], err = appendCastBeforeExpr(ctx, arg, makeSimplePlan2Type(types.T_varchar))
+		}
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	return function.JSONNumericCompareName, args, nil
+}
+
 // Preserve both operand types. Neither a cast of the document
 // nor a hash/index lookup on its raw bytes implements mixed numeric equality.
 func bindJSONNumericComparison(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {
 	if len(args) != 2 {
 		return args, nil
 	}
-	doc := 0
-	if args[0].Typ.Id != int32(types.T_json) {
+	var doc int
+	switch {
+	case args[0].Typ.Id == int32(types.T_json):
+		doc = 0
+	case args[1].Typ.Id == int32(types.T_json):
 		doc = 1
+	default:
+		doc = jsonTextNumericOperand(ctx, args)
+		if doc < 0 {
+			return args, nil
+		}
 	}
 	peer := args[1-doc]
-	if args[doc].Typ.Id != int32(types.T_json) || (!function.IsJSONNumericPeer(types.T(peer.Typ.Id)) && !isDirectDynamicParam(peer)) {
+	typed := args[doc].Typ.Id == int32(types.T_json)
+	if typed && !function.IsJSONNumericPeer(types.T(peer.Typ.Id)) && !isDirectDynamicParam(peer) {
 		return args, nil
+	}
+	if !typed && makeTypeByPlan2Expr(peer).IsNumeric() {
+		// Separate REAL keys retain hash joins. Only the unquoted
+		// side needs text conversion and truncation diagnostics.
+		keys := make([]*Expr, 2)
+		key, err := BindFuncExprImplByPlanExpr(ctx, function.JSONNumericKeyName, []*Expr{args[doc]})
+		if err != nil {
+			return nil, err
+		}
+		keys[doc] = key
+		keys[1-doc], err = bindJSONTextNumber(ctx, peer)
+		return keys, err
 	}
 	// A single expression spanning both sides of a join would force a
 	// quadratic pairwise scan. Bind each key in the same numeric domain.
@@ -7951,6 +8081,18 @@ func mysqlSpecialNumericFunctionTargets(ctx context.Context, name string, args [
 	displayTypes := make([]types.Type, len(args))
 	for i, arg := range args {
 		displayTypes[i] = makeTypeByPlan2Expr(arg)
+	}
+	// A numeric peer fixes the entire unquoted JSON range to REAL. The
+	// ordinary BETWEEN overload resolves two comparisons independently
+	// and can leave an ENUM or SET display label in one of them.
+	if name == "between" && len(args) == 3 && jsonTextNumericOperand(ctx, args) >= 0 &&
+		slices.ContainsFunc(displayTypes, types.Type.IsNumeric) {
+		if !slices.ContainsFunc(displayTypes, func(t types.Type) bool {
+			return !t.IsNumeric() && !t.Oid.IsMySQLString() && t.Oid != types.T_enum
+		}) {
+			real := types.T_float64.ToType()
+			return []types.Type{real, real, real}, true
+		}
 	}
 	resolved, err := function.GetFunctionByName(ctx, name, displayTypes)
 	if err != nil {

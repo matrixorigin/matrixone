@@ -169,6 +169,28 @@ func (b *WarningDiagnosticBatch) AddWarning(code uint16, message func() string) 
 	b.add("Warning", code, message)
 }
 
+// AddRepeatedWarning reports a constant conversion once per selected row.
+// Format the message only if the batch can retain at least one copy.
+func (b *WarningDiagnosticBatch) AddRepeatedWarning(code uint16, count uint64, message func() string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || count == 0 {
+		return
+	}
+	b.total += min(count, ^uint64(0)-b.total)
+	if code == moerr.ER_CUT_VALUE_GROUP_CONCAT {
+		b.groupConcatCuts += min(count, ^uint64(0)-b.groupConcatCuts)
+	}
+	if b.sealed || len(b.records) >= b.maxCount {
+		return
+	}
+	msg := message()
+	for count > 0 && !b.sealed && len(b.records) < b.maxCount {
+		b.retainLocked("Warning", 0, code, msg)
+		count--
+	}
+}
+
 // AddConstraintWarning counts a rejected row and retains the earliest
 // diagnostics independently of the conversion warning budget. An explicit
 // ordinal is the input-row number, before any constraint filters or joins.

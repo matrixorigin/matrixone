@@ -159,6 +159,11 @@ func (b *baseBinder) bindOrdinaryVariableStringComparison(name string, args []*E
 		if variable == nil || variable.ValueKindBound {
 			continue
 		}
+		// Let the JSON comparator consume the variable's original type,
+		// just as it does for a numeric literal, column or range bound.
+		if jsonTextNumericOperand(b.GetContext(), args) >= 0 {
+			return nil
+		}
 		if _, enum := enumComparisonIdentity(args, b.ctx); enum {
 			continue
 		}

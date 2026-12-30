@@ -16,6 +16,7 @@ package function
 
 import (
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -529,6 +531,194 @@ func TestJSONNumericParameterTypes(t *testing.T) {
 		require.False(t, result.GetResultVector().IsNull(0))
 		require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[int64](result.GetResultVector(), 0))
 	}
+}
+
+func TestJSONExtractTextParameterKinds(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	values, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("01.0"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer values.Free(proc.Mp())
+	peer, err := vector.NewConstBytes(types.T_text.ToType(), []byte("1"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer peer.Free(proc.Mp())
+	mode, err := vector.NewConstFixed(types.T_int64.ToType(), JSONCompareEquality, 1, proc.Mp())
+	require.NoError(t, err)
+	defer mode.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
+	defer result.Free()
+	// Reuse the same result across parameter domains, with both masked and NULL input.
+	docs := vector.NewVec(types.T_varchar.ToType())
+	defer docs.Free(proc.Mp())
+	require.NoError(t, vector.AppendStringList(docs, []string{"01.0", "0", "", "1", "2"}, []bool{false, false, true, false, false}, proc.Mp()))
+	rows := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true, true, true}}
+	for _, tc := range []struct {
+		kind vector.PrepareParamKind
+		want int64
+	}{
+		{vector.PrepareParamInteger, 0},
+		{vector.PrepareParamNone, -1},
+		{vector.PrepareParamDecimal, 0},
+		{vector.PrepareParamBinaryString, -1},
+		{vector.PrepareParamFloat, 0},
+	} {
+		peer.SetPrepareParamKind(tc.kind)
+		require.NoError(t, result.PreExtendAndReset(1))
+		require.NoError(t, jsonTextParamCompare([]*vector.Vector{values, peer, mode}, result, proc, 1, nil))
+		require.False(t, result.GetResultVector().IsNull(0))
+		require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[int64](result.GetResultVector(), 0))
+
+		require.NoError(t, result.PreExtendAndReset(5))
+		require.NoError(t, jsonTextParamCompare([]*vector.Vector{docs, peer, mode}, result, proc, 5, rows))
+		got := result.GetResultVector()
+		for i, want := range []int64{tc.want, 0, 0, 0, 1} {
+			require.Equal(t, i == 1 || i == 2, got.IsNull(uint64(i)))
+			if !got.IsNull(uint64(i)) {
+				require.Equal(t, want, vector.GetFixedAtNoTypeCheck[int64](got, i))
+			}
+		}
+	}
+}
+
+func TestJSONExtractTextRange(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	value, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("01"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer value.Free(proc.Mp())
+	lo, err := vector.NewConstBytes(types.T_text.ToType(), []byte("1"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer lo.Free(proc.Mp())
+	hi, err := vector.NewConstBytes(types.T_text.ToType(), []byte("1"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer hi.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+	defer result.Free()
+	for _, tc := range []struct {
+		lower, upper vector.PrepareParamKind
+		want         bool
+	}{
+		{vector.PrepareParamInteger, vector.PrepareParamNone, true},
+		{vector.PrepareParamNone, vector.PrepareParamNone, false},
+		{vector.PrepareParamNone, vector.PrepareParamDecimal, true},
+	} {
+		lo.SetPrepareParamKind(tc.lower)
+		hi.SetPrepareParamKind(tc.upper)
+		require.NoError(t, result.PreExtendAndReset(1))
+		require.NoError(t, jsonTextBetween([]*vector.Vector{value, lo, hi}, result, proc, 1, nil))
+		require.False(t, result.GetResultVector().IsNull(0))
+		require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[bool](result.GetResultVector(), 0))
+	}
+}
+
+func TestJSONExtractTextRangeSubject(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	subject, err := vector.NewConstFixed(types.T_float64.ToType(), float64(16777216), 1, proc.Mp())
+	require.NoError(t, err)
+	defer subject.Free(proc.Mp())
+	bound, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("16777217"), 1, proc.Mp())
+	require.NoError(t, err)
+	defer bound.Free(proc.Mp())
+	missing := vector.NewConstNull(types.T_varchar.ToType(), 1, proc.Mp())
+	defer missing.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+	defer result.Free()
+	for _, tc := range []struct {
+		lo, hi     *vector.Vector
+		want, null bool
+	}{
+		{subject, bound, true, false},
+		{bound, missing, false, false},
+		{missing, bound, false, true},
+	} {
+		require.NoError(t, result.PreExtendAndReset(1))
+		require.NoError(t, jsonTextBetween([]*vector.Vector{subject, tc.lo, tc.hi}, result, proc, 1, nil))
+		require.Equal(t, tc.null, result.GetResultVector().IsNull(0))
+		if !tc.null {
+			require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[bool](result.GetResultVector(), 0))
+		}
+	}
+}
+
+func TestJSONExtractTextConstantWarnings(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return "STRICT_TRANS_TABLES", nil })
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
+	for _, tc := range []struct {
+		input string
+		rows  *FunctionSelectList
+		want  int
+	}{
+		{"x", nil, 3},
+		{"2x", &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true}}, 2},
+		{"x", &FunctionSelectList{AnyNull: true, AllNull: true}, 0},
+		{"2.5", nil, 0},
+		{"", nil, 0},
+		{" \t\r\n\v\f", nil, 0},
+		{"\u00a0", nil, 3},
+	} {
+		func() {
+			warnings := process.NewWarningDiagnosticBatch(1, true, process.NewWarningDiagnosticBudget(4096))
+			proc.SetWarningDiagnosticBatch(warnings)
+			defer warnings.Discard()
+			input, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(tc.input), 3, proc.Mp())
+			require.NoError(t, err)
+			defer input.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(types.T_float64.ToType(), proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(3))
+			require.NoError(t, jsonTextRealKey([]*vector.Vector{input}, result, proc, 3, tc.rows))
+			count, records, budget, charge, _ := warnings.Take()
+			budget.Release(charge)
+			require.EqualValues(t, tc.want, count)
+			require.Len(t, records, min(1, tc.want))
+			for i := 0; i < 3; i++ {
+				require.Equal(t, functionRowSkipped(tc.rows, uint64(i)), result.GetResultVector().IsNull(uint64(i)))
+			}
+		}()
+	}
+}
+
+func TestJSONTextRealRounding(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for _, input := range []string{"-0", "-.0", "+01", "0.1", "1.", ".03", "-23.0001", "999999999999999", "0.0000000000001", "9007199254740993", "1.0000000000000002", "1e-300"} {
+		want, err := strconv.ParseFloat(input, 64)
+		require.NoError(t, err)
+		got, err := jsonTextReal(proc, SQLCompatibilityMySQL, input)
+		require.NoError(t, err)
+		require.Equal(t, math.Float64bits(want), math.Float64bits(got), input)
+	}
+}
+
+func TestJSONExtractTextTruncation(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return "STRICT_TRANS_TABLES", nil })
+	warnings := process.NewWarningDiagnosticBatch(2, true, process.NewWarningDiagnosticBudget(4096))
+	proc.SetWarningDiagnosticBatch(warnings)
+	defer warnings.Discard()
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Select", "DQL", false)
+	for input, want := range map[string]float64{"x": 0, "1xyz": 1, " 1.5 ": 1.5, "1e0": 1} {
+		got, err := jsonTextReal(proc, SQLCompatibilityMySQL, input)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	count, _, budget, charge, _ := warnings.Take()
+	budget.Release(charge)
+	require.EqualValues(t, 2, count)
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Delete", "DML", false)
+	for _, input := range []string{"", " \t\r\n\v\f"} {
+		got, err := jsonTextReal(proc, SQLCompatibilityMySQL, input)
+		require.NoError(t, err)
+		require.Zero(t, got)
+	}
+	_, err := jsonTextReal(proc, SQLCompatibilityMySQL, "x")
+	require.EqualError(t, err, "Truncated incorrect DOUBLE value: 'x'")
 }
 
 func TestJSONIntegerKeyDecimalZero(t *testing.T) {

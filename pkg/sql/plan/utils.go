@@ -439,28 +439,30 @@ func splitAstConjunction(astExpr tree.Expr) []tree.Expr {
 // Parameters and session variables are statement inputs. Expressions with
 // their own evaluation scope (subqueries, windows) cannot be shared here.
 func evaluationCountMatters(expr *plan.Expr) bool {
-	return hasSensitiveEvaluation(expr, false)
+	return hasSensitiveEvaluation(expr, nil)
 }
 
 // An unused generator result may be discarded even when separate calls
 // cannot be shared. Never apply that exception to a retained predicate.
 func mustEvaluate(expr *plan.Expr) bool {
-	return hasSensitiveEvaluation(expr, true)
+	return hasSensitiveEvaluation(expr, func(e *Expr) bool { return discardableGenerator(e.GetF()) })
 }
 
-func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
+// An exception applies only to the call itself. Its arguments still have
+// to be safe at the new evaluation site.
+func hasSensitiveEvaluation(expr *plan.Expr, exempt func(*Expr) bool) bool {
 	var args []*plan.Expr
 	switch e := expr.GetExpr().(type) {
 	case *plan.Expr_Col, *plan.Expr_Corr, *plan.Expr_P, *plan.Expr_V,
 		*plan.Expr_T, *plan.Expr_Vec, *plan.Expr_Max:
 		return false
 	case *plan.Expr_Lit:
-		return e.Lit == nil || (e.Lit.Src != nil && hasSensitiveEvaluation(e.Lit.Src, discarding))
+		return e.Lit == nil || (e.Lit.Src != nil && hasSensitiveEvaluation(e.Lit.Src, exempt))
 	case *plan.Expr_F:
 		if e.F == nil || e.F.Func == nil {
 			return true
 		}
-		if (function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) || function.MayWarnOnIntegerCast(e.F)) && !(discarding && discardableGenerator(e.F)) {
+		if (function.EvaluationCountMatters(e.F.Func.Obj, e.F.Args...) || function.MayWarnOnIntegerCast(e.F)) && (exempt == nil || !exempt(expr)) {
 			return true
 		}
 		args = e.F.Args
@@ -473,7 +475,7 @@ func hasSensitiveEvaluation(expr *plan.Expr, discarding bool) bool {
 		return true
 	}
 	for _, arg := range args {
-		if hasSensitiveEvaluation(arg, discarding) {
+		if hasSensitiveEvaluation(arg, exempt) {
 			return true
 		}
 	}
