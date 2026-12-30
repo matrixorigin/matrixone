@@ -317,8 +317,8 @@ func WithClientEnableAutoCreateBackend() ClientOption {
 	}
 }
 
-// WithClientParallelStreamExpansion allows a second concurrent connection to
-// a peer when multiple exclusive streams miss a fully locked pool.
+// WithClientParallelStreamExpansion permits bounded parallel creation for
+// competing exclusive streams. Cold pools and shared lookups still coalesce.
 func WithClientParallelStreamExpansion() ClientOption {
 	return func(c *client) {
 		c.options.parallelStreamExpansion = true
@@ -682,6 +682,7 @@ func (c *client) NewStream(ctx context.Context, backend string, lock bool) (Stre
 
 	policy := c.options.retryPolicy
 	var retry backendOperationRetry
+	var progress streamExpansionProgress
 
 	for {
 		// Check context before attempting
@@ -697,7 +698,7 @@ func (c *client) NewStream(ctx context.Context, backend string, lock bool) (Stre
 			return nil, admitErr
 		}
 
-		b, backendCreate, err := c.getBackendForOperation(backend, lock)
+		b, backendCreate, err := c.lookupBackend(backend, lock, &progress)
 		if err != nil {
 			if isBackendCreateQueueCongestion(err) {
 				return nil, err
@@ -1031,12 +1032,34 @@ func (c *client) getBackendForOperation(
 	backend string,
 	lock bool,
 ) (Backend, *backendCreateState, error) {
+	return c.lookupBackend(backend, lock, nil)
+}
+
+// All callers wait on the head but a companion may publish first. Compare
+// publications under c.mu, not the identity of the worker that woke us.
+type streamExpansionProgress struct {
+	generation   *backendGeneration
+	publications uint64
+}
+
+func (p *streamExpansionProgress) missedPublication(g *backendGeneration) bool {
+	if p == nil {
+		return false
+	}
+	missed := p.generation == g && p.publications != g.publications
+	p.generation, p.publications = g, g.publications
+	return missed
+}
+
+func (c *client) lookupBackend(
+	backend string, lock bool, progress *streamExpansionProgress,
+) (Backend, *backendCreateState, error) {
 	c.mu.Lock()
 	if lock && c.options.enableAutoCreate && !c.mu.closing && !c.mu.closed {
 		state := c.mu.creating[backend]
 		if c.hasBackendCreateLocked(backend, state) && state.poolLocked() {
 			if c.options.parallelStreamExpansion {
-				c.tryParallelExpansionLocked(backend, state)
+				c.tryParallelExpansionLocked(backend, state, progress.missedPublication(state.generation))
 			}
 			// This is a full unsuccessful rotation. Preserve the cursor for
 			// when the next backend is published without revisiting each lock.
@@ -1128,6 +1151,9 @@ func (c *client) getBackendForOperation(
 			generation,
 		)
 		if queued {
+			if lock && c.options.parallelStreamExpansion {
+				progress.missedPublication(backendCreate.generation)
+			}
 			if hasBackends {
 				backendCreate.watchPoolUnlockLocked(c.mu.backends[backend])
 			}
@@ -1147,19 +1173,26 @@ func (c *client) getBackendForOperation(
 	return nil, nil, moerr.NewNoAvailableBackendNoCtx()
 }
 
-// A single new transport cannot serve two exclusive streams. Let another
-// worker make progress if one dial stalls, without using the draining slot
-// or retrying a full queue on every miss.
-func (c *client) tryParallelExpansionLocked(backend string, head *backendCreateState) {
+// Keep the first wave at two. A caller that lost a successful publication
+// in this generation can demonstrate sustained demand. Only expand further
+// when the current locked-pool observation has seen multiple misses per
+// pending creation. Never borrow the slot reserved for a draining backend.
+func (c *client) tryParallelExpansionLocked(backend string, head *backendCreateState, sustained bool) {
 	n := len(c.mu.backends[backend])
-	if head.companion != nil || n == 0 || n+2 > c.options.maxBackendsPerHost {
+	if n == 0 || n+2 > c.options.maxBackendsPerHost {
 		return
 	}
-	signal := head.reuse.Load() // poolLocked checked this observation under c.mu
-	if !signal.expansionAttempted {
+	signal := head.reuse.Load()
+	signal.exclusiveMisses++
+	if head.companion == nil {
+		if signal.expansionAttempted {
+			return
+		}
 		signal.expansionAttempted = true
-		c.gcManager.enqueueCreateLocked(c, backend, head.generation, head)
+	} else if !sustained || len(c.mu.backends) != 1 {
+		return
 	}
+	c.gcManager.enqueueCreateLocked(c, backend, head.generation, head)
 }
 
 func (c *client) getBackendLocked(backend string, lock bool) (Backend, error) {
@@ -1397,6 +1430,11 @@ func (c *client) createBackendForClaimedState(
 	state.generation.connectTimedOut = false
 	rb, measured := b.(*remoteBackend)
 	state.generation.fastDial = measured && rb.fastInitialDial
+	// Retire this create under the same lock as publication and claim
+	// removal. A waiter that loses the new connection can immediately
+	// compare the remaining claims with the manager's outstanding work.
+	state.retireCreate()
+	state.generation.publications++
 	// Waiters share the head. If its companion won, invalidate the busy
 	// pool snapshot and let them select the new backend through normal admission.
 	if head := c.mu.creating[backend]; head != state {
@@ -1433,6 +1471,7 @@ type backendGeneration struct {
 	// Protected by c.mu. Suppress the optional first-dial split for this
 	// remote after budget exhaustion until a backend is published or reset.
 	connectTimedOut bool
+	publications    uint64
 	fastDial        bool // last published connection's handshake took less than one tick
 }
 
@@ -1453,8 +1492,14 @@ func (g *backendGeneration) initialDialOption(expanding bool) BackendOption {
 }
 
 type backendCreateState struct {
-	// Only the head in c.mu.creating can have a companion. Protected by c.mu.
+	// Set before enqueue. Only the worker (or the queue drain in its
+	// place) owns this credit; expiring or resetting a claim is not enough
+	// to release it while the corresponding work is still outstanding.
+	outstanding *atomic.Int64
+	// Short list per generation, protected by c.mu. Waiters always observe
+	// the head; each companion has its own cancellation and queue deadline.
 	companion  *backendCreateState
+	burst      bool // assigned to the dedicated worker, not a shared slot
 	generation *backendGeneration
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -1492,6 +1537,7 @@ type backendReuseSignal struct {
 	done               chan struct{}
 	allLocked          bool
 	expansionAttempted bool // protected by c.mu, once per locked-pool observation
+	exclusiveMisses    int  // protected by c.mu, not a live waiter count
 }
 
 // Removal cannot make a locked pool selectable. Unlock or a companion's
@@ -1565,6 +1611,15 @@ func newBackendCreateState(
 	}
 }
 
+// Successful publication retires the credit early. Worker cleanup covers
+// all other exits, including stale work. Synchronous creates have no credit.
+func (s *backendCreateState) retireCreate() {
+	if s != nil && s.outstanding != nil {
+		s.outstanding.Add(-1)
+		s.outstanding = nil
+	}
+}
+
 func (s *backendCreateState) stop() {
 	if s != nil && s.cancel != nil {
 		s.cancel()
@@ -1607,7 +1662,12 @@ func (s *backendCreateState) completionTime() (time.Time, bool) {
 }
 
 func (s *backendCreateState) contains(state *backendCreateState) bool {
-	return s != nil && state != nil && (s == state || s.companion == state)
+	for ; s != nil; s = s.companion {
+		if s == state {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *client) hasBackendCreateLocked(
@@ -1623,7 +1683,7 @@ func (c *client) releaseBackendCreateLocked(
 	state *backendCreateState,
 ) {
 	head := c.mu.creating[backend]
-	if !head.contains(state) {
+	if state == nil || head == nil {
 		return
 	}
 	if head == state {
@@ -1632,8 +1692,17 @@ func (c *client) releaseBackendCreateLocked(
 		} else {
 			c.mu.creating[backend] = head.companion
 		}
+	} else {
+		prev := head
+		for prev != nil && prev.companion != state {
+			prev = prev.companion
+		}
+		if prev == nil {
+			return // an expired or reset claim cannot detach a replacement
+		}
+		prev.companion = state.companion
 	}
-	head.companion = nil
+	state.companion = nil
 	state.stop()
 	close(state.done)
 }

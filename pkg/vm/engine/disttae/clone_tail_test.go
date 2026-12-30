@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -132,4 +133,186 @@ func TestCloneImportedObjectsPrecedeRowDeletes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The final commit ordering is deliberately different from Adjust for a
+// single UPDATE statement. It must preserve the chronology of catalog DDL
+// and old-schema writes while admitting any late imported source objects.
+func TestCloneCommitAttachmentOrder(t *testing.T) {
+	txn := &Transaction{statementID: 3, writes: []Entry{
+		{typ: INSERT, tableId: 1, fileName: "create source"},
+		{typ: INSERT, accountId: 0, databaseId: 7, tableId: 8, fileName: "old schema rows"},
+		{typ: ALTER, accountId: 0, databaseId: 7, tableId: 8, fileName: "rename column"},
+		{typ: DELETE, tableId: 1, fileName: "rename old name"},
+		{typ: INSERT, tableId: 1, fileName: "reuse old name"},
+		{typ: DELETE, accountId: 0, databaseId: 7, tableId: 9, fileName: "inherited delete"},
+		{typ: INSERT, accountId: 1, databaseId: 7, tableId: 9, cloneSourceObjects: true, fileName: "other tenant attachment"},
+		{typ: INSERT, accountId: 0, databaseId: 7, tableId: 9, cloneSourceObjects: true, fileName: "late attachment"},
+		{typ: INSERT, accountId: 0, databaseId: 7, tableId: 9, fileName: "new rows"},
+	}}
+	txn.orderCloneCommitAttachmentsLocked()
+	names := func() []string {
+		v := make([]string, 0, len(txn.writes))
+		for _, e := range txn.writes {
+			v = append(v, e.fileName)
+		}
+		return v
+	}
+	want := []string{"create source", "old schema rows", "rename column", "rename old name", "reuse old name", "late attachment", "inherited delete", "other tenant attachment", "new rows"}
+	require.Equal(t, want, names())
+	// The operation is idempotent once attachments precede their deletes.
+	txn.orderCloneCommitAttachmentsLocked()
+	require.Equal(t, want, names())
+}
+
+func TestCloneCommitAttachmentOrderPermutations(t *testing.T) {
+	entries := []Entry{
+		{typ: INSERT, tableId: 1, fileName: "catalog insert"},
+		{typ: DELETE, tableId: 1, fileName: "catalog delete"},
+		{typ: ALTER, accountId: 0, databaseId: 7, tableId: 8, fileName: "alter"},
+		{typ: INSERT, accountId: 0, databaseId: 7, tableId: 8, cloneSourceObjects: true, fileName: "source A"},
+		{typ: DELETE, accountId: 0, databaseId: 7, tableId: 8, fileName: "delete A"},
+		{typ: INSERT, accountId: 0, databaseId: 7, tableId: 9, cloneSourceObjects: true, fileName: "source B"},
+		{typ: DELETE, accountId: 0, databaseId: 7, tableId: 9, fileName: "delete B"},
+	}
+	cases := 0
+	var permute func(int)
+	permute = func(n int) {
+		if n < len(entries) {
+			for j := n; j < len(entries); j++ {
+				entries[n], entries[j] = entries[j], entries[n]
+				permute(n + 1)
+				entries[n], entries[j] = entries[j], entries[n]
+			}
+			return
+		}
+		cases++
+		txn := &Transaction{statementID: 3, writes: append([]Entry(nil), entries...)}
+		txn.orderCloneCommitAttachmentsLocked()
+
+		// Independently check conservation, required object dependency, and
+		// the unchanged relative order of every non-moved entry.
+		positions := make(map[string]int)
+		for i, e := range txn.writes {
+			_, duplicate := positions[e.fileName]
+			require.False(t, duplicate)
+			positions[e.fileName] = i
+		}
+		require.Len(t, positions, len(entries))
+		require.Less(t, positions["source A"], positions["delete A"])
+		require.Less(t, positions["source B"], positions["delete B"])
+		original := make(map[string]int)
+		for i, e := range entries {
+			original[e.fileName] = i
+		}
+		isMoved := func(e Entry) bool {
+			return e.fileName == "source A" && original["source A"] > original["delete A"] ||
+				e.fileName == "source B" && original["source B"] > original["delete B"]
+		}
+		previous := -1
+		for _, e := range entries {
+			if !isMoved(e) {
+				require.Greater(t, positions[e.fileName], previous)
+				previous = positions[e.fileName]
+			}
+		}
+
+		before := append([]Entry(nil), txn.writes...)
+		txn.orderCloneCommitAttachmentsLocked()
+		require.Equal(t, before, txn.writes)
+	}
+	permute(0)
+	require.Equal(t, 5040, cases)
+}
+
+func TestCloneCommitSpilledDeletesOrder(t *testing.T) {
+	oldDelete := batch.NewWithSize(0)
+	txn := &Transaction{statementID: 3, writes: []Entry{
+		{typ: INSERT, tableId: 1, fileName: "create source"},
+		{typ: INSERT, databaseId: 7, tableId: 8, note: "old rows"},
+		{typ: ALTER, databaseId: 7, tableId: 8, note: "rename"},
+		{typ: DELETE, tableId: 1, note: "catalog remove"},
+		{typ: INSERT, tableId: 1, note: "catalog reuse"},
+		{typ: INSERT, databaseId: 7, tableId: 8, note: "new rows A"},
+		{typ: INSERT, databaseId: 7, tableId: 8, fileName: "attachment", cloneSourceObjects: true},
+		{typ: INSERT, databaseId: 7, tableId: 9, note: "new rows B"},
+		{typ: INSERT, accountId: 1, databaseId: 7, tableId: 8, note: "other tenant"},
+		{typ: DELETE, databaseId: 7, tableId: 8, fileName: "old delete", bat: oldDelete},
+		{typ: DELETE, databaseId: 7, tableId: 8, fileName: "new delete A", bat: batch.NewWithSize(0)},
+		{typ: DELETE, databaseId: 7, tableId: 9, fileName: "new delete B", bat: batch.NewWithSize(0)},
+	}}
+	old := map[*batch.Batch]struct{}{oldDelete: {}}
+	names := func() []string {
+		var result []string
+		for _, e := range txn.writes {
+			if e.note != "" {
+				result = append(result, e.note)
+			} else {
+				result = append(result, e.fileName)
+			}
+		}
+		return result
+	}
+	txn.orderCloneCommitSpilledDeletesLocked(old)
+	require.Equal(t, []string{"create source", "old rows", "rename", "catalog remove", "catalog reuse", "new delete A", "new rows A", "attachment", "new delete B", "new rows B", "other tenant", "old delete"}, names())
+	txn.orderCloneCommitAttachmentsLocked()
+	require.Equal(t, []string{"create source", "old rows", "rename", "catalog remove", "catalog reuse", "attachment", "new delete A", "new rows A", "new delete B", "new rows B", "other tenant", "old delete"}, names())
+}
+
+func TestCloneCommitSpilledDeletesOrderPermutations(t *testing.T) {
+	prefix := []Entry{
+		{typ: INSERT, databaseId: 7, tableId: 8, note: "row A1"},
+		{typ: ALTER, databaseId: 7, tableId: 8, note: "alter A"},
+		{typ: INSERT, databaseId: 7, tableId: 8, note: "row A2"},
+		{typ: INSERT, tableId: 1, note: "catalog insert"},
+		{typ: DELETE, tableId: 1, note: "catalog delete"},
+		{typ: INSERT, databaseId: 7, tableId: 8, cloneSourceObjects: true, note: "source A"},
+		{typ: INSERT, accountId: 1, databaseId: 7, tableId: 8, note: "row B"},
+	}
+	a := Entry{typ: DELETE, databaseId: 7, tableId: 8, fileName: "tomb A", note: "tomb A", bat: batch.NewWithSize(0)}
+	b := Entry{typ: DELETE, accountId: 1, databaseId: 7, tableId: 8, fileName: "tomb B", note: "tomb B", bat: batch.NewWithSize(0)}
+	cases := 0
+	var permute func(int)
+	permute = func(n int) {
+		if n < len(prefix) {
+			for j := n; j < len(prefix); j++ {
+				prefix[n], prefix[j] = prefix[j], prefix[n]
+				permute(n + 1)
+				prefix[n], prefix[j] = prefix[j], prefix[n]
+			}
+			return
+		}
+		for _, suffix := range [][]Entry{{a, b}, {b, a}} {
+			cases++
+			writes := append(append([]Entry(nil), prefix...), suffix...)
+			txn := &Transaction{statementID: 4, writes: writes}
+			txn.orderCloneCommitSpilledDeletesLocked(nil)
+
+			positions := make(map[string]int, len(writes))
+			for i, e := range txn.writes {
+				_, duplicate := positions[e.note]
+				require.False(t, duplicate)
+				positions[e.note] = i
+			}
+			require.Len(t, positions, len(writes))
+			// Every entry in the old workspace keeps relative order,
+			// including both catalog changes and the prior ALTER.
+			last := -1
+			for _, e := range prefix {
+				require.Greater(t, positions[e.note], last)
+				last = positions[e.note]
+			}
+			// The final-schema tombstone cannot move across the ALTER,
+			// and it must precede every ordinary final-schema INSERT.
+			require.Greater(t, positions["tomb A"], positions["alter A"])
+			for _, name := range []string{"row A1", "row A2"} {
+				if positions[name] > positions["alter A"] {
+					require.Less(t, positions["tomb A"], positions[name])
+				}
+			}
+			require.Less(t, positions["tomb B"], positions["row B"])
+		}
+	}
+	permute(0)
+	require.Equal(t, 10080, cases)
 }
