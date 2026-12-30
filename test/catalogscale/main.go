@@ -46,6 +46,7 @@ type config struct {
 	rounds         int
 	duration       time.Duration
 	think          time.Duration
+	slow           time.Duration
 	timeout        time.Duration
 	seed           uint64
 
@@ -99,6 +100,7 @@ func run(args []string, env environment) error {
 	fs.IntVar(&cfg.rounds, "rounds", 10, "insert/select/update/select/delete rounds per table")
 	fs.DurationVar(&cfg.duration, "duration", 10*time.Minute, "how long to run")
 	fs.DurationVar(&cfg.think, "think", 0, "average pause of a session before each statement; without one, many sessions measure the queue for the CPUs")
+	fs.DurationVar(&cfg.slow, "slow", 0, "print each statement that takes longer, with the time when it ended; 0 disables")
 	fs.DurationVar(&cfg.timeout, "timeout", time.Minute, "timeout of one statement")
 	fs.Uint64Var(&cfg.seed, "seed", 1, "random seed")
 	fs.StringVar(&processes, "process", "", "comma-separated name=debug-http-url[@pid] of the servers to sample memory from")

@@ -225,7 +225,7 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 		s.close()
 	}()
 	if !hot {
-		w.stats[stepConnect].add(time.Since(start))
+		w.record(stepConnect, time.Since(start))
 	}
 	for i := range w.tablesPerVisit {
 		t := tableRef{account, w.rnd.IntN(w.databases), w.rnd.IntN(w.tables)}
@@ -248,10 +248,10 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 		case i == 0:
 			// This query also pays for the new account and session.
 			if newAccount {
-				w.stats[stepFirstQuery].add(time.Since(start))
+				w.record(stepFirstQuery, time.Since(start))
 			}
 		case cold:
-			w.stats[stepColdSelect].add(time.Since(begin))
+			w.record(stepColdSelect, time.Since(begin))
 		}
 		for round := range w.rounds {
 			if err := w.round(ctx, s, t, cold && round == 0, hot); err != nil {
@@ -260,6 +260,13 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 		}
 	}
 	return nil
+}
+
+func (w *worker) record(kind step, d time.Duration) {
+	w.stats[kind].add(d)
+	if w.slow > 0 && d > w.slow {
+		printf("  slow: %s session %d %s %v\n", time.Now().UTC().Format("15:04:05.000"), w.id, stepNames[kind], round(d))
+	}
 }
 
 // pause waits between 0 and twice the think time.
@@ -309,7 +316,7 @@ func (w *worker) round(ctx context.Context, s *session, t tableRef, cold, hot bo
 				kind = stepHotDML
 			}
 		}
-		w.stats[kind].add(time.Since(start))
+		w.record(kind, time.Since(start))
 		return nil
 	}
 	insert := stepInsert

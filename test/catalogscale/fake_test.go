@@ -277,7 +277,7 @@ func TestCreateAndRun(t *testing.T) {
 	db.requireSeedsOnly(t)
 
 	db.before = nil
-	require.NoError(t, db.command("run", "-think", "1us"))
+	require.NoError(t, db.command("run", "-think", "1us", "-slow", "1ns"))
 }
 
 func TestSomeTablesHaveNoRows(t *testing.T) {
