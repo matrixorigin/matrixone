@@ -59,15 +59,19 @@ func TestInternalSQLConsumerCompositeDecimal256Delete(t *testing.T) {
 	packer := types.NewPacker()
 	defer packer.Close()
 	packer.EncodeDecimal256(value)
+	decimal128Type := types.New(types.T_decimal128, 20, 3)
+	decimal64Type := types.New(types.T_decimal64, 9, 1)
+	packer.EncodeDecimal128(types.Decimal128{B0_63: 7001})
+	packer.EncodeDecimal64(types.Decimal64(42))
 	packer.EncodeInt64(7)
 
 	intType := types.T_int64.ToType()
 	consumer := interalSqlConsumer{
-		pkColNames:         []string{"d", "i"},
-		deleteTypes:        []*types.Type{&decimalType, &intType},
+		pkColNames:         []string{"d", "medium", "small", "i"},
+		deleteTypes:        []*types.Type{&decimalType, &decimal128Type, &decimal64Type, &intType},
 		deleteRow:          []any{packer.Bytes()},
 		deleteColSeparator: []byte(" and "),
 	}
 	require.NoError(t, consumer.getDeleteRowBuf(context.Background()))
-	require.Equal(t, "d='123.45' and i=7", string(consumer.rowBuf))
+	require.Equal(t, "d='123.45' and medium='7.001' and small='4.2' and i=7", string(consumer.rowBuf))
 }
