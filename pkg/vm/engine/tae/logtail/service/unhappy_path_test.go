@@ -606,11 +606,23 @@ func TestSubscriptionWaitsOnlyWhileQueueIsFull(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		server := newUnitLogtailServerWithStart(t, &controlledLogtailer{}, false)
 		stream := newCaptureStream(newCaptureSession())
-		ctx, cancel := context.WithCancel(t.Context())
+		// The deadline ends the test if the request hangs. It is in the clock of the
+		// bubble, so it costs no time.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		var running sync.WaitGroup
-		// The requests are canceled first, so that a failed check ends the test.
-		defer running.Wait()
-		defer cancel()
+		defer func() {
+			cancel()
+			joined := make(chan struct{})
+			go func() {
+				running.Wait()
+				close(joined)
+			}()
+			select {
+			case <-joined:
+			case <-time.After(time.Minute):
+				t.Error("the request or the worker ignores its canceled context")
+			}
+		}()
 		subscribe := func(id uint64) error {
 			table := mockTable(1, id, 1)
 			return server.onSubscription(ctx, stream, &logtail.SubscribeRequest{Table: &table})
@@ -628,7 +640,12 @@ func TestSubscriptionWaitsOnlyWhileQueueIsFull(t *testing.T) {
 		synctest.Wait()
 		require.Empty(t, done, "it must wait for room in the queue")
 		running.Go(func() { server.logtailPullWorker(ctx) })
-		require.NoError(t, <-done)
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			require.Fail(t, "the request did not end")
+		}
 		require.Zero(t, time.Since(start), "it waited for the ticker")
 	})
 }
