@@ -652,6 +652,19 @@ async def test_mapped_wildcard_preserves_names_types_and_nulls(query_client, pro
     assert all(len(row) == 3 for row in rows)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('star', ['*', 'r.*'])
+async def test_inferred_wildcard_decodes_json_rows_and_scalar(query_client, star):
+    records = sa.table('records', sa.column('payload', sa.JSON), sa.column('id', sa.Integer))
+    await resolve(query_client.execute('CREATE TABLE records (payload TEXT, id INT)'))
+    await resolve(query_client.execute("""INSERT INTO records VALUES ('{"n":7}', 1), (NULL, 2)"""))
+
+    query = query_client.query(sa.literal_column(star)).alias('r').filter(records.c.id > 0).order_by('r.id')
+    assert await resolve(query.scalar()) == {'n': 7}
+    assert [tuple(row) for row in await resolve(query.all())] == [({'n': 7}, 1), (None, 2)]
+    assert await resolve(query.limit(0).scalar()) is None
+
+
 def test_async_export_manager_is_stable_public_entry():
     from matrixone.export import AsyncExportManager
 
