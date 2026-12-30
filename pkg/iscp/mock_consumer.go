@@ -592,6 +592,9 @@ func (s *interalSqlConsumer) getDeleteRowBuf(ctx context.Context) (err error) {
 			}
 			//transform column into text values
 			s.rowBuf = appendBytes(s.rowBuf, []byte(s.pkColNames[i]+"="))
+			if d, ok := pkEle.(types.Decimal256); ok {
+				pkEle = d.Format(s.deleteTypes[i].Scale)
+			}
 			if s.rowBuf, err = convertColIntoSql(ctx, pkEle, s.deleteTypes[i], s.rowBuf); err != nil {
 				return
 			}

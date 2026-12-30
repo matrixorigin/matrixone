@@ -19,6 +19,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
@@ -49,4 +50,24 @@ func TestInternalSQLConsumerFlushReturnsError(t *testing.T) {
 	}
 
 	require.ErrorIs(t, consumer.tryFlushSqlBuf(context.Background(), nil, []byte("insert")), expected)
+}
+
+func TestInternalSQLConsumerCompositeDecimal256Delete(t *testing.T) {
+	decimalType := types.New(types.T_decimal256, 42, 2)
+	value, err := types.ParseDecimal256("123.45", decimalType.Width, decimalType.Scale)
+	require.NoError(t, err)
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeDecimal256(value)
+	packer.EncodeInt64(7)
+
+	intType := types.T_int64.ToType()
+	consumer := interalSqlConsumer{
+		pkColNames:         []string{"d", "i"},
+		deleteTypes:        []*types.Type{&decimalType, &intType},
+		deleteRow:          []any{packer.Bytes()},
+		deleteColSeparator: []byte(" and "),
+	}
+	require.NoError(t, consumer.getDeleteRowBuf(context.Background()))
+	require.Equal(t, "d='123.45' and i=7", string(consumer.rowBuf))
 }
