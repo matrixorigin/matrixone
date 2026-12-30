@@ -88,6 +88,15 @@ func (hashBuild *HashBuild) offerLocalDomainTable(jm *message.JoinMap, spilled b
 		return
 	}
 	if jm != nil && (spilled || !hashBuild.NeedBatches) {
+		// The probe's trial records no decision when a build declines
+		// before offering its keys. Count builds that see this obstacle.
+		if hashBuild.OpAnalyzer != nil && hashBuild.LocalDomain.WantsProbeRows() {
+			reason := "RuntimeDomainBitmapNoBatches"
+			if spilled {
+				reason = "RuntimeDomainBitmapSpilled"
+			}
+			hashBuild.OpAnalyzer.GetOpStats().AddExtraStat(reason, 1)
+		}
 		hashBuild.LocalDomain.DeclineBitmap()
 		return
 	}

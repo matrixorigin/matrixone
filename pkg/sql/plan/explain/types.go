@@ -149,6 +149,8 @@ type ExplainOptions struct {
 	// SELECT cardinality when role rules protect the input.
 	ResultRowsOnly bool
 	ResultRowsLine string
+	// Cardinality contains detached observations of the top-level SELECT.
+	Cardinality []string
 	// CompleteLiteralVectors keeps SQL JSON literals and their function arguments
 	// complete, including serialized scalars/vectors. Text EXPLAIN retains its
 	// existing redaction and bounded vector rendering.
