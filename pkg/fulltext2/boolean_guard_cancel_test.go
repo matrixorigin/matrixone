@@ -209,6 +209,40 @@ func TestBooleanTermCancellationBetweenBlocks(t *testing.T) {
 	}
 }
 
+func TestBooleanPhraseCancellationDuringEmission(t *testing.T) {
+	b := NewBuilder("phrases", int32(types.T_int64))
+	for i := int64(0); i < 257; i++ {
+		feed(t, b, i, "alpha", "beta")
+	}
+	seg := loadedSeg(t, b)
+	idx := NewIndex([]*Segment{seg}, nil)
+
+	// Cancel after matching, while emitting scores or MUST-NOT exclusions.
+	// A group emits from a temporary map instead of the phrase hit list.
+	for _, pattern := range []string{`"alpha beta"`, `("alpha beta" missing)`} {
+		t.Run(pattern, func(t *testing.T) {
+			q, err := buildBooleanQuery(pattern, ParserDefault)
+			require.NoError(t, err)
+			require.Len(t, q.should, 1)
+			for _, scored := range []bool{true, false} {
+				ctx, cancel := context.WithCancel(context.Background())
+				gs := idx.withDone(ctx.Done()).newGlobalStats()
+				seen := 0
+				err := seg.evalClauseInto(q.should[0], BM25, gs.avgDocLen, gs, scored, func(int64, float32) {
+					seen++
+					if seen == 1 {
+						cancel()
+					}
+				})
+				cancel()
+				require.ErrorIs(t, err, context.Canceled, "scored=%t", scored)
+				require.Positive(t, seen)
+				require.LessOrEqual(t, seen, 256, "scored=%t", scored)
+			}
+		})
+	}
+}
+
 // Compare the block walk with flat postings, including the final partial
 // block and a negative prefix weight applied after the per-document maximum.
 func TestBooleanPostingBlockParity(t *testing.T) {

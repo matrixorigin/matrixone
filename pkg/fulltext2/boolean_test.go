@@ -134,6 +134,8 @@ func TestBooleanGroupsLoaded(t *testing.T) {
 	t.Cleanup(func() { _ = loaded.dict.Close() })
 
 	require.ElementsMatch(t, []any{int64(1), int64(4)}, bquery(t, loaded, "+(lazy high) +fox"))
+	// A grouped phrase must preserve adjacency both when scored and when excluded.
+	require.ElementsMatch(t, []any{int64(2), int64(3)}, bquery(t, loaded, `+("brown fox" sleeps) -("fox jumps" "quick fox")`))
 	// {2,5} rank above {1,4}; order within each tied group is unspecified (see TestBooleanTilde).
 	got := bqueryOrdered(t, loaded, "fox ~jumps")
 	require.Len(t, got, 4)
