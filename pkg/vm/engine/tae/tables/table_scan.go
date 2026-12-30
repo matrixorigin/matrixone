@@ -291,6 +291,13 @@ func RangeScanInMemoryByObject(
 	return
 }
 
+// withoutCopy makes scans return the columns as they are in the file cache. The
+// batch must not be changed, so it keeps the rows that the transaction
+// cannot see, as deleted ones.
+func withoutCopy(ctx context.Context) context.Context {
+	return WithPreservePhysicalRows(withScanBorrow(ctx))
+}
+
 // ScanSysTable visits snapshot-visible rows one block at a time. The callback
 // must copy anything it retains; the batch is released before the next block.
 func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
@@ -328,6 +335,7 @@ func ScanSysTableByKey(
 			return moerr.NewInternalErrorf(ctx, "system table %d has no column %s", entry.ID, column)
 		}
 	}
+	scanCtx := withoutCopy(ctx)
 	for it.Next() {
 		obj := it.Item()
 		var mayMatch func(block int) bool
@@ -347,7 +355,7 @@ func ScanSysTableByKey(
 					continue
 				}
 				// Read the other columns only if the key is there.
-				found, err := blockHasKey(ctx, entry, readTxn, schema, keyIdx, &blkid, key)
+				found, err := blockHasKey(scanCtx, entry, readTxn, schema, keyIdx, &blkid, key)
 				if err != nil {
 					return err
 				}
@@ -356,7 +364,7 @@ func ScanSysTableByKey(
 				}
 			}
 			var bat *batch.BatchWithDeletes
-			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.CheckpointAllocator)
+			err := HybridScanByBlock(scanCtx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.CheckpointAllocator)
 			if err != nil {
 				if bat != nil {
 					bat.Close()
@@ -412,7 +420,7 @@ func ScanSysTableColumn(
 				bat.Close()
 			}
 		}()
-		if err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, []int{idx}, id, engine.CheckpointAllocator); err != nil || bat == nil {
+		if err := HybridScanByBlock(withoutCopy(ctx), entry, readTxn, &bat, schema, []int{idx}, id, engine.CheckpointAllocator); err != nil || bat == nil {
 			return err
 		}
 		for row := range bat.Length() {

@@ -314,6 +314,14 @@ func (c *Controller) handleToReplayCmd(cmd *controlCmd) {
 		}
 		return nil
 	})
+	unloadRunning := c.db.CronJobs.GetJob(CronJobs_Name_UnloadTables) != nil
+	RemoveCronJob(c.db, CronJobs_Name_UnloadTables)
+	rollbackSteps.Add("restore unloading of tables", func() error {
+		if unloadRunning {
+			return AddCronJob(c.db, CronJobs_Name_UnloadTables, true)
+		}
+		return nil
+	})
 	// RemoveCronJob(c.db, CronJobs_Name_Scanner)
 	if err = c.db.DiskCleaner.SwitchToReplayMode(ctx); err != nil {
 		// Rollback
@@ -452,6 +460,7 @@ func (c *Controller) handleToWriteCmd(cmd *controlCmd) {
 				RemoveCronJob(c.db, CronJobs_Name_GCDisk)
 				RemoveCronJob(c.db, CronJobs_Name_GCCheckpoint)
 				RemoveCronJob(c.db, CronJobs_Name_GCLockMerge)
+				RemoveCronJob(c.db, CronJobs_Name_UnloadTables)
 			}
 		}
 		logger(
@@ -479,6 +488,7 @@ func (c *Controller) handleToWriteCmd(cmd *controlCmd) {
 		CronJobs_Name_GCCheckpoint,
 		CronJobs_Name_GCLockMerge,
 		CronJobs_Name_GCDisk,
+		CronJobs_Name_UnloadTables,
 	} {
 		if c.db.CronJobs.GetJob(name) != nil {
 			err = moerr.NewTxnControlErrorNoCtxf("cron job %s already exists before promotion", name)
@@ -528,12 +538,13 @@ func (c *Controller) handleToWriteCmd(cmd *controlCmd) {
 	if err = c.db.MergeScheduler.ResumePromotion(ctx); err != nil {
 		return
 	}
-	// Preflight verified all three names absent. The caller excludes concurrent
+	// Preflight verified that all these names are absent. The caller excludes concurrent
 	// job changes, so AddJob cannot fail for a duplicate after the first starts.
 	for _, name := range []string{
 		CronJobs_Name_GCCheckpoint,
 		CronJobs_Name_GCLockMerge,
 		CronJobs_Name_GCDisk,
+		CronJobs_Name_UnloadTables,
 	} {
 		if name == CronJobs_Name_GCDisk && c.db.Opts.GCCfg.DisableGC {
 			continue

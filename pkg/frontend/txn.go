@@ -75,7 +75,11 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 	if ses.GetTxnHandler().InMultiStmtTransactionMode() && ses.GetTxnHandler().InActiveTxn() {
 		ses.cleanCache()
 	}
-	if isTxnCommitResultUnknown(execErr) {
+	// Commit drops the transaction of the session if its result is unknown. If the
+	// session still has one, the error is of an inner transaction, such as the one
+	// of DROP SNAPSHOT, and the transaction of the session must end here.
+	unknownCommit := isTxnCommitResultUnknown(execErr)
+	if unknownCommit && ses.GetTxnHandler().GetTxn() == nil {
 		ses.Error(execCtx.reqCtx, execErr.Error())
 		logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, execErr)
 		return execErr
@@ -125,7 +129,7 @@ func rollbackTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) error {
 		// A nested fatal error may already have sealed the cleanup owner. Keep
 		// the original typed failure for the client instead of masking it with
 		// that owner's terminal rejection (or a secondary cleanup failure).
-		if moerr.MustRollbackTxn(execErr) {
+		if unknownCommit || moerr.MustRollbackTxn(execErr) {
 			ses.Error(execCtx.reqCtx, txnErr.Error())
 			logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, execErr)
 			return execErr

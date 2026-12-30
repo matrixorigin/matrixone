@@ -68,6 +68,13 @@ type TableEntry struct {
 
 	// pins is the number of users that need the entry in the catalog.
 	pins atomic.Int64
+	// used is set when a pin is released, and cleared to find tables that are
+	// not used. See Catalog.UnloadTables.
+	used atomic.Bool
+	// mergeIdle is set while the merge scheduler has nothing to do for the table.
+	mergeIdle atomic.Bool
+	// fromPublication caches TNMergeTable.IsFromPublication: 0 is not known.
+	fromPublication atomic.Int32
 	// floor is set if the entry was loaded after the restart. The entry has all
 	// schema versions since then, but no older ones.
 	floor atomic.Pointer[types.TS]
@@ -125,11 +132,21 @@ func (entry *TableEntry) ResolveReplayedPreparedDML(txnID string, visibilityTS *
 	delete(entry.replayedPreparedDML.txns, txnID)
 }
 
-func (entry *TableEntry) ShouldRetryAutoIncrementAlter(startTS types.TS) bool {
+func (entry *TableEntry) hasUnresolvedDML() bool {
 	entry.replayedPreparedDML.Lock()
-	unresolved := len(entry.replayedPreparedDML.txns) > 0
-	entry.replayedPreparedDML.Unlock()
-	if unresolved {
+	defer entry.replayedPreparedDML.Unlock()
+	return len(entry.replayedPreparedDML.txns) > 0
+}
+
+// MemorySize estimates the memory of the entry. It was fitted to the live heap
+// of empty tables and of tables with one object.
+func (entry *TableEntry) MemorySize() int {
+	const tableSize, objectSize = 5 << 10, 1 << 10
+	return tableSize + objectSize*(entry.dataObjects.loadTree().Len()+entry.tombstoneObjects.loadTree().Len())
+}
+
+func (entry *TableEntry) ShouldRetryAutoIncrementAlter(startTS types.TS) bool {
+	if entry.hasUnresolvedDML() {
 		return true
 	}
 	latestDML := entry.GetLatestKnownDMLPrepare()
