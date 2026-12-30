@@ -5260,28 +5260,18 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 }
 
 func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildScopes []*Scope) []*Scope {
-	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
-		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
-		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
-	}
-
 	if len(rs) == 1 { // broadcast join on single cn
+		if !c.IsSingleScope(buildScopes) {
+			buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
+			buildScopes = []*Scope{c.newMergeScope(buildScopes)}
+		}
 		buildScopes[0].setRootOperator(constructJoinBuildOperator(c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu)))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs
 	}
 
-	buildScopeAttached := false
-	for i := range rs {
-		if sameExecutionNode(rs[i].NodeInfo, buildScopes[0].NodeInfo) {
-			rs[i].PreScopes = append(rs[i].PreScopes, buildScopes[0])
-			buildScopeAttached = true
-			break
-		}
-	}
-	if !buildScopeAttached {
-		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
-	}
+	host, build := c.multiProbeBroadcastBuild(rs, buildScopes)
+	host.PreScopes = append(host.PreScopes, build)
 
 	groups := c.groupBroadcastProbeScopesByCN(rs, c.queryWorkerStageNodes())
 	buildOpScopes := make([]*Scope, 0, len(groups))
@@ -5308,9 +5298,9 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		buildOpScopes = append(buildOpScopes, bs)
 	}
 
-	dispatchArg := constructDispatch(0, buildOpScopes, buildScopes[0], node, false)
+	dispatchArg := constructDispatch(0, buildOpScopes, build, node, false)
 	dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	buildScopes[0].setRootOperator(dispatchArg)
+	build.setRootOperator(dispatchArg)
 	return rs
 }
 
@@ -6775,13 +6765,21 @@ func (c *Compile) newDeleteMergeScope(arg *deletion.Deletion, ss []*Scope, node 
 }
 
 func (c *Compile) newEmptyMergeScope() *Scope {
+	return newEmptyMergeScopeOnNode(toEngineNode(c.currentCNWorker()))
+}
+
+func newEmptyMergeScopeOnNode(node engine.Node) *Scope {
 	rs := newScope(Merge)
-	rs.NodeInfo = scopeNodeWithMcpu(toEngineNode(c.currentCNWorker()), 1) //merge scope is single parallel by default
+	rs.NodeInfo = scopeNodeWithMcpu(node, 1)
 	return rs
 }
 
 func (c *Compile) newMergeScope(ss []*Scope) *Scope {
-	rs := c.newEmptyMergeScope()
+	return c.newMergeScopeOnNode(ss, toEngineNode(c.currentCNWorker()))
+}
+
+func (c *Compile) newMergeScopeOnNode(ss []*Scope, node engine.Node) *Scope {
+	rs := newEmptyMergeScopeOnNode(node)
 	ss = c.groupRemoteRunDependenciesByCNIfNeeded(ss, rs.NodeInfo)
 	rs.PreScopes = ss
 

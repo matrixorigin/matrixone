@@ -93,14 +93,14 @@ func (c *Compile) colocateBroadcastJoinInputs(probe, build []*Scope) ([]*Scope, 
 	return c.singleCoordinatorInput(probe), c.singleCoordinatorInput(build)
 }
 
-// Multi-probe broadcast leaves each probe in place and dispatches build batches
-// to a HashBuild on each probe CN. The local SINK_SCAN or WINDOW that
-// produces those batches needs a coordinator probe to host it.
+// Multi-probe broadcast dispatches build batches to a HashBuild on each probe
+// CN. Build scopes with coordinator-local execution or dependencies need a
+// coordinator probe to host them.
 func (c *Compile) placeMultiProbeBroadcastBuild(probe, build []*Scope) ([]*Scope, []*Scope) {
 	if c.joinInputsOnCoordinator(probe, build) {
 		return probe, build
 	}
-	if !broadcastInputNeedsCoordinator(build) {
+	if !multiProbeBroadcastBuildNeedsCoordinator(build) {
 		return probe, build
 	}
 	build = c.singleCoordinatorInput(build)
@@ -112,4 +112,38 @@ func (c *Compile) placeMultiProbeBroadcastBuild(probe, build []*Scope) ([]*Scope
 		}
 	}
 	return c.singleCoordinatorInput(probe), build
+}
+
+func multiProbeBroadcastBuildNeedsCoordinator(build []*Scope) bool {
+	for _, scope := range build {
+		// Existing local scopes have edges and operator state tied to the
+		// coordinator. A Merge child runs wherever its parent runs.
+		if scope.Magic != Remote || scope.NodeInfo.Addr == "" {
+			return true
+		}
+	}
+	return broadcastInputNeedsCoordinator(build)
+}
+
+// Choose the host before wiring the Merge and Dispatch. Local inputs contribute
+// one terminal per parallel pipeline; a RemoteRun bridge contributes one.
+func (c *Compile) multiProbeBroadcastBuild(probe, build []*Scope) (host, source *Scope) {
+	if len(build) == 1 && build[0].NodeInfo.Mcpu == 1 {
+		for _, p := range probe {
+			if sameExecutionNode(p.NodeInfo, build[0].NodeInfo) {
+				return p, build[0]
+			}
+		}
+	}
+
+	host = probe[0]
+	coordinator := toEngineNode(c.currentCNWorker())
+	for _, p := range probe {
+		if sameExecutionNode(p.NodeInfo, coordinator) {
+			host = p
+			break
+		}
+	}
+	build = c.mergeShuffleScopesIfNeeded(build, false)
+	return host, c.newMergeScopeOnNode(build, host.NodeInfo)
 }

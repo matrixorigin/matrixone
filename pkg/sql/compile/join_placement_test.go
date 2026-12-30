@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,6 +50,7 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 		preserveProbe    bool
 		wantRemoteInputs int
 		windowBuild      bool
+		assembledBuild   bool
 		distributed      bool
 		extraBuild       bool
 		shuffle          bool
@@ -63,6 +65,7 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 		{name: "window_owner_last", probes: []engine.Node{remote, local}, build: local, windowBuild: true, distributed: true},
 		{name: "window_and_peer_build_input", probes: []engine.Node{local, remote}, build: local, windowBuild: true, distributed: true, extraBuild: true},
 		{name: "no_probe_owns_window", probes: []engine.Node{remote, peer}, build: local, windowBuild: true, wantLocal: true, wantRemoteInputs: 2},
+		{name: "no_probe_owns_assembled_merge", probes: []engine.Node{remote, peer}, build: scopeNodeWithMcpu(local, 4), assembledBuild: true, wantLocal: true, wantRemoteInputs: 2},
 		{name: "shuffle_with_window", probes: []engine.Node{remote, local}, build: local, windowBuild: true, shuffle: true, wantLocal: true, wantRemoteInputs: 1},
 		{name: "forced_single_with_window", probes: []engine.Node{remote, local}, build: local, windowBuild: true, fullOuter: true, wantLocal: true, wantRemoteInputs: 1},
 		{name: "sink_owner_first", probes: []engine.Node{local, remote}, sink: true, distributed: true},
@@ -143,6 +146,9 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 				require.Same(t, edge, producer.RootOp.(*dispatch.Dispatch).LocalRegs[0])
 			} else {
 				build = newScan(tc.build)
+				if tc.assembledBuild {
+					build = c.newMergeScope([]*Scope{build})
+				}
 				if tc.windowBuild {
 					build.Magic = Merge
 					build.setRootOperator(window.NewArgument())
@@ -184,6 +190,12 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 				}
 			}
 			require.Equal(t, 1, buildCount)
+			if tc.assembledBuild {
+				require.Same(t, build, stage.PreScopes[len(stage.PreScopes)-1])
+				require.Equal(t, local.Addr, build.NodeInfo.Addr)
+				require.Equal(t, tc.build.Mcpu, build.Proc.Reg.MergeReceivers[0].NilBatchCnt)
+				require.Same(t, build.Proc.Reg.MergeReceivers[0], build.PreScopes[0].RootOp.(*connector.Connector).Reg)
+			}
 			if tc.sink {
 				require.IsType(t, &merge.Merge{}, build.RootOp.GetOperatorBase().GetChildren(0))
 			}
@@ -266,4 +278,141 @@ func checkTwoCNBroadcast(t *testing.T, coordinator string, probes, builds, stage
 	receiver := peerBuild.RemoteReceivRegInfos[0]
 	require.Equal(t, sender.RemoteRegs[0].Uuid, receiver.Uuid)
 	require.Equal(t, source.NodeInfo.Addr, receiver.FromAddr)
+}
+
+func TestMultiProbeBroadcastJoinDispatchOwnership(t *testing.T) {
+	coordinator := engine.Node{Id: "a", Addr: "cn-a:6001", Mcpu: 1}
+	workerB := engine.Node{Id: "b", Addr: "cn-b:6001", Mcpu: 3}
+	workerC := engine.Node{Id: "c", Addr: "cn-c:6001", Mcpu: 5}
+	for _, tc := range []struct {
+		name       string
+		probes     engine.Nodes
+		inputs     engine.Nodes
+		sender     engine.Node
+		senderEnds []int
+	}{
+		{
+			name:   "parallel_build_on_first_probe",
+			probes: engine.Nodes{workerB, workerC}, inputs: engine.Nodes{workerB},
+			sender: workerB, senderEnds: []int{3},
+		},
+		{
+			name:   "reversed_probes",
+			probes: engine.Nodes{workerC, workerB}, inputs: engine.Nodes{workerC},
+			sender: workerC, senderEnds: []int{5},
+		},
+		{
+			name:   "local_and_remote_parallel_build_inputs",
+			probes: engine.Nodes{workerB, workerC}, inputs: engine.Nodes{workerB, workerC, coordinator},
+			sender: workerB, senderEnds: []int{3, 1, 1},
+		},
+		{
+			name:   "coordinator_probe_owns_parallel_merge",
+			probes: engine.Nodes{workerB, coordinator}, inputs: engine.Nodes{workerB},
+			sender: coordinator, senderEnds: []int{1},
+		},
+		{
+			name:   "serial_build_matches_second_probe",
+			probes: engine.Nodes{workerB, workerC}, inputs: engine.Nodes{scopeNodeWithMcpu(workerC, 1)},
+			sender: workerC,
+		},
+		{
+			name:   "serial_build_on_another_cn",
+			probes: engine.Nodes{workerB, workerC}, inputs: engine.Nodes{coordinator},
+			sender: workerB, senderEnds: []int{1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, tc.probes)
+			c.addr = coordinator.Addr
+			c.execType = plan2.ExecTypeAP_MULTICN
+			newScan := func(worker engine.Node) *Scope {
+				s := newScope(Remote)
+				s.NodeInfo = worker
+				s.Proc = c.proc.NewNoContextChildProc(0)
+				s.setRootOperator(table_scan.NewArgument().WithTypes([]plan.Type{{Id: int32(types.T_int64)}}))
+				return s
+			}
+			probes := []*Scope{newScan(tc.probes[0]), newScan(tc.probes[1])}
+			inputs := make([]*Scope, len(tc.inputs))
+			for i, input := range tc.inputs {
+				inputs[i] = newScan(input)
+			}
+			join := newShuffleJoinTestNode(1)
+			join.Stats.HashmapStats.Shuffle = false
+			left := &plan.Node{ProjectList: []*plan.Expr{join.OnList[0].GetF().Args[0]}}
+			right := &plan.Node{ProjectList: []*plan.Expr{join.OnList[0].GetF().Args[1]}}
+			stages := c.compileJoin(join, left, right, probes, inputs)
+			for _, stage := range stages {
+				t.Cleanup(stage.release)
+			}
+			require.Len(t, stages, 2)
+
+			var sender, localBuild, peerBuild *Scope
+			for i, stage := range stages {
+				require.Same(t, probes[i], stage)
+				require.Nil(t, findPipelineExternalLocalReceiver(stage))
+				wire, err := encodeScope(stage)
+				require.NoError(t, err)
+				decoded, err := decodeScope(wire, testutil.NewProcess(t), true, nil)
+				require.NoError(t, err)
+				t.Cleanup(decoded.release)
+				require.Equal(t, tc.probes[i].Addr, decoded.NodeInfo.Addr)
+				probe := decoded.RootOp.(*hashjoin.HashJoin)
+				for _, pre := range decoded.PreScopes {
+					switch op := pre.RootOp.(type) {
+					case *dispatch.Dispatch:
+						require.Nil(t, sender, "only one probe tree may dispatch the build")
+						assert.Equal(t, tc.sender.Addr, decoded.NodeInfo.Addr, "dispatch belongs to this probe tree")
+						sender = pre
+					case *hashbuild.HashBuild:
+						require.Equal(t, tc.probes[i].Addr, pre.NodeInfo.Addr)
+						require.Equal(t, probe.JoinMapTag, op.JoinMapTag)
+						require.EqualValues(t, tc.probes[i].Mcpu, op.JoinMapRefCnt)
+						if decoded.NodeInfo.Addr == tc.sender.Addr {
+							localBuild = pre
+						} else {
+							peerBuild = pre
+						}
+					}
+				}
+			}
+			require.NotNil(t, sender)
+			require.NotNil(t, localBuild)
+			require.NotNil(t, peerBuild)
+			assert.Equal(t, tc.sender.Addr, sender.NodeInfo.Addr, "dispatch address must match its execution CN")
+			if len(tc.senderEnds) == 0 {
+				require.Empty(t, sender.PreScopes)
+				require.IsType(t, &table_scan.TableScan{}, sender.RootOp.GetOperatorBase().GetChildren(0))
+			} else if assert.Len(t, sender.PreScopes, len(tc.senderEnds)) {
+				require.Equal(t, Merge, sender.Magic)
+				require.IsType(t, &merge.Merge{}, sender.RootOp.GetOperatorBase().GetChildren(0))
+				for i, input := range sender.PreScopes {
+					require.Equal(t, Remote, input.Magic)
+					require.Equal(t, tc.inputs[i].Addr, input.NodeInfo.Addr)
+					require.Equal(t, tc.inputs[i].Mcpu, input.NodeInfo.Mcpu)
+					reg := sender.Proc.Reg.MergeReceivers[i]
+					require.Same(t, reg, input.RootOp.(*connector.Connector).Reg)
+					assert.Equal(t, tc.senderEnds[i], reg.NilBatchCnt, "input %d terminal senders", i)
+				}
+			}
+
+			dispatchOp := sender.RootOp.(*dispatch.Dispatch)
+			if assert.Len(t, dispatchOp.LocalRegs, 1) {
+				require.Same(t, localBuild.Proc.Reg.MergeReceivers[0], dispatchOp.LocalRegs[0])
+				require.Equal(t, 1, dispatchOp.LocalRegs[0].NilBatchCnt)
+			}
+			assert.Empty(t, localBuild.RemoteReceivRegInfos)
+			if assert.Len(t, dispatchOp.RemoteRegs, 1) && assert.Len(t, peerBuild.RemoteReceivRegInfos, 1) {
+				require.Equal(t, peerBuild.NodeInfo.Addr, dispatchOp.RemoteRegs[0].NodeAddr)
+				reg := peerBuild.RemoteReceivRegInfos[0]
+				require.Equal(t, dispatchOp.RemoteRegs[0].Uuid, reg.Uuid)
+				require.Equal(t, 0, reg.Idx)
+				require.Equal(t, tc.sender.Addr, reg.FromAddr)
+				edge := peerBuild.Proc.Reg.MergeReceivers[reg.Idx]
+				require.True(t, edge.TrySendEnd())
+				require.False(t, edge.TrySendEnd(), "one remote terminal must complete the edge")
+			}
+		})
+	}
 }
