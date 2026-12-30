@@ -6226,7 +6226,7 @@ func absInt64Within(value, limit int64) bool {
 // The scan performs no input-length allocation, even for a
 // max_allowed_packet-sized value.
 func PreparedDecimalRuntimeTypes(value string) (normalized, visible types.Type, ok bool) {
-	normalized, visible, _, ok = preparedDecimalRuntimeDomains(value, false)
+	normalized, visible, _, ok = parseDecimalLiteral(value, decimalWireTypes)
 	return normalized, visible, ok
 }
 
@@ -6237,12 +6237,20 @@ func PreparedDecimalRuntimeTypes(value string) (normalized, visible types.Type, 
 // trailing zeroes are represented by the target type's scale instead of by
 // an oversized coefficient.
 func PreparedDecimalRuntimeDomains(value string) (normalized, visible types.Type, canonical string, ok bool) {
-	return preparedDecimalRuntimeDomains(value, true)
+	return parseDecimalLiteral(value, decimalWireValue)
 }
 
-func preparedDecimalRuntimeDomains(
+type decimalParseMode uint8
+
+const (
+	decimalWireTypes decimalParseMode = iota
+	decimalWireValue
+	decimalForComparison
+)
+
+func parseDecimalLiteral(
 	value string,
-	materialize bool,
+	mode decimalParseMode,
 ) (normalized, visible types.Type, canonical string, ok bool) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -6303,6 +6311,11 @@ func preparedDecimalRuntimeDomains(
 	}
 	coefficientDigits := digitCount - leadingZeros
 	if coefficientDigits == 0 {
+		// The entire token, including the exponent, is valid. Comparison
+		// needs no digits for zero, regardless of its wire display scale.
+		if mode == decimalForComparison {
+			return types.New(types.T_decimal64, 0, 0), types.Type{}, "0", true
+		}
 		// Zero is representable independently of a positive exponent. Only the
 		// effective negative scale can exceed Decimal256.
 		var scale int64
@@ -6325,7 +6338,7 @@ func preparedDecimalRuntimeDomains(
 			return types.Type{}, types.Type{}, "", false
 		}
 		canonical := ""
-		if materialize {
+		if mode == decimalWireValue {
 			canonical = "0"
 		}
 		return types.New(types.T_decimal64, 1, 0), visible, canonical, true
@@ -6356,7 +6369,7 @@ func preparedDecimalRuntimeDomains(
 		// normalization or materializing the unbounded visible spelling.
 		visible = normalized
 	}
-	if !materialize {
+	if mode == decimalWireTypes {
 		return normalized, visible, "", true
 	}
 	var canonicalBuilder strings.Builder
