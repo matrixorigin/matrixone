@@ -77,6 +77,20 @@ var stripContents = map[string]int8{
 }
 
 var HandleSqlForRecord = func(sql string) []string {
+	return handleSQLForRecord(sql, "")
+}
+
+func HandleSQLForRecordWithSQLMode(sql, sqlMode string) []string {
+	if sqlMode == "" {
+		return HandleSqlForRecord(sql)
+	}
+	return handleSQLForRecord(sql, sqlMode)
+}
+
+func handleSQLForRecord(sql, sqlMode string) []string {
+	if mysql.ContainsIdentified(sql) {
+		sql = mysql.RedactAccountPasswords(sql, mysql.ParseSQLModeFlags(sqlMode))
+	}
 	split := SplitSqlBySemicolon(sql)
 	for i := range split {
 		stripScanner := mysql.NewScanner(dialect.MYSQL, split[i])
@@ -111,11 +125,7 @@ var HandleSqlForRecord = func(sql string) []string {
 			split[i] = strings.TrimSpace(builder.String())
 		}
 
-		// Hide secret key for split[i],
-		// for example:
-		// before: create account nihao admin_name 'admin' identified with '123'
-		// after: create account nihao admin_name 'admin' identified with '******'
-
+		// Hide external storage keys.
 		// Slice indexes helps to get the final ranges from split[i],
 		// for example:
 		// Secret keys' indexes ranges in split[i] are:
@@ -128,17 +138,9 @@ var HandleSqlForRecord = func(sql string) []string {
 		indexes := []int{-1}
 		eq := int('=')
 		for scanner.Pos < len(split[i]) {
-			typ, s := scanner.Scan()
-			if typ == mysql.IDENTIFIED {
-				typ, _ = scanner.Scan()
-				if typ == mysql.BY || typ == mysql.WITH {
-					typ, s = scanner.Scan()
-					if typ != mysql.RANDOM {
-						indexes = append(indexes, scanner.Pos-len(s)-1, scanner.Pos-2)
-					}
-				}
-			} else if strings.ToLower(s) == "access_key_id" || strings.ToLower(s) == "secret_access_key" {
-				typ, _ = scanner.Scan()
+			_, s := scanner.Scan()
+			if strings.ToLower(s) == "access_key_id" || strings.ToLower(s) == "secret_access_key" {
+				typ, _ := scanner.Scan()
 				if typ == eq {
 					_, s = scanner.Scan()
 					indexes = append(indexes, scanner.Pos-len(s)-1, scanner.Pos-2)
@@ -652,7 +654,7 @@ func HandleSqlForRecordByStatementWithSQLMode(ctx context.Context, sql string, s
 	}
 	records := make([]string, len(fragments))
 	for i, fragment := range fragments {
-		records[i] = strings.Join(HandleSqlForRecord(fragment), ";")
+		records[i] = strings.Join(HandleSQLForRecordWithSQLMode(fragment, sqlMode), ";")
 	}
 	return records, nil
 }

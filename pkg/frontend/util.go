@@ -1239,7 +1239,7 @@ func makeExecuteSql(ctx context.Context, ses *Session, stmt tree.Statement, binE
 		if err != nil || prepareStmt == nil {
 			return ""
 		}
-		preSql = strings.TrimSpace(prepareStmt.Sql)
+		preSql = redactUserSQLForLogging(ses, strings.TrimSpace(prepareStmt.Sql))
 		bb.WriteString(preSql)
 		bb.WriteString(" ; ")
 		if len(Variables) != 0 {
@@ -2149,13 +2149,14 @@ func sqlSourcesByFragment(ctx context.Context, sql, sqlMode string, fragments []
 // lexical failure. These entries are for recording only, not execution.
 func (ui *UserInput) parseErrorRecords(ses FeSession) ([]string, []string) {
 	sql := ui.getSql()
-	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(sessionSQLModeForParser(ses)))
+	mode := sessionSQLModeForParser(ses)
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(mode))
 	defer mysql.PutScanner(scanner)
 	var records, sources []string
 	start := 0
 	source := constant.ExternSql
 	appendRecord := func(end int) {
-		records = append(records, strings.Join(parsers.HandleSqlForRecord(sql[start:end]), ";"))
+		records = append(records, strings.Join(parsers.HandleSQLForRecordWithSQLMode(sql[start:end], mode), ";"))
 		sources = append(sources, source)
 	}
 	for {

@@ -9317,6 +9317,15 @@ user_identified:
         Str: tree.NewNumVal($3, $3, false, tree.P_char),
     }
     }
+|   IDENTIFIED WITH name_string BY STRING
+    {
+        plugin := $3
+        $$ = &tree.AccountIdentified{
+            Typ: tree.AccountIdentifiedByPassword,
+            Plugin: &plugin,
+            Str: tree.NewNumVal($5, $5, false, tree.P_char),
+        }
+    }
 
 name_string:
     ident
