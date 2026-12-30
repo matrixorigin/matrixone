@@ -31,9 +31,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -519,4 +521,36 @@ func TestManualGCUsesMinActiveSnapshot(t *testing.T) {
 	h := &Handle{db: &db.DB{Opts: &options.Options{}}}
 	_, err := h.HandleDiskCleaner(ctx, txn.TxnMeta{}, &cmd_util.DiskCleaner{Op: cmd_util.ForceGC}, &api.TNStringResponse{})
 	require.ErrorContains(t, err, "snapshot collector")
+}
+
+// Every account in the request gets an answer, so that the CN can cache it.
+func TestHandleStorageUsageAnswersEveryAccount(t *testing.T) {
+	ctx := context.Background()
+	h := mockTAEHandle(ctx, t, &options.Options{})
+	defer h.HandleClose(ctx)
+
+	const account = 7
+	schema := catalog.MockSchemaAll(3, 1)
+	data := testutils.MockSchemaBatch(schema, 10)
+	defer data.Close()
+	tx, err := h.db.StartTxn(nil)
+	require.NoError(t, err)
+	tx.BindAccessInfo(account, 0, 0)
+	database, err := testutil.CreateDatabase2(ctx, tx, "db")
+	require.NoError(t, err)
+	rel, err := testutil.CreateRelation2(ctx, tx, database, schema)
+	require.NoError(t, err)
+	require.NoError(t, rel.Append(ctx, data))
+	require.NoError(t, tx.Commit(ctx))
+	testutil.CompactBlocks(t, account, h.db, "db", schema, false)
+
+	var resp cmd_util.StorageUsageResp_V3
+	_, err = h.HandleStorageUsage(ctx, txn.TxnMeta{}, &cmd_util.StorageUsageReq{AccIds: []int64{account, 8}}, &resp)
+	require.NoError(t, err)
+	require.True(t, resp.Succeed)
+	require.Equal(t, []int64{account, 8}, resp.AccIds)
+	require.NotZero(t, resp.Sizes[0])
+	require.Zero(t, resp.Sizes[1])
+	require.Equal(t, []uint64{0, 0}, resp.SnapshotSizes)
+	require.Len(t, resp.ObjCnts, 2)
 }
