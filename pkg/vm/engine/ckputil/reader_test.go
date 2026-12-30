@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -122,6 +123,18 @@ func Test_Reader1(t *testing.T) {
 	require.NoError(t, err)
 	t.Log(common.MoBatchToString(ranges, 100))
 	require.Equal(t, 11, ranges.RowCount())
+	// There is one copy of the statistics of each file, also after a round trip.
+	stats := ranges.Vecs[MetaAttr_ObjectStats_Idx]
+	require.Equal(t, len(files)*objectio.ObjectStatsLen, len(stats.GetArea()))
+	data, err := stats.MarshalBinary()
+	require.NoError(t, err)
+	var copied vector.Vector
+	require.NoError(t, copied.UnmarshalBinary(data))
+	require.Equal(t, len(files)*objectio.ObjectStatsLen, len(copied.GetArea()))
+	for i := range ranges.RowCount() {
+		require.Equal(t, stats.GetBytesAt(i), copied.GetBytesAt(i))
+		require.Contains(t, files, objectio.ObjectStats(copied.GetBytesAt(i)))
+	}
 	tableIds := vector.MustFixedColNoTypeCheck[uint64](ranges.Vecs[0])
 	require.Equal(t, []uint64{1, 1, 2, 2, 2, 3, 3, 4, 5, 5, 5}, tableIds)
 	objectTypes := vector.MustFixedColNoTypeCheck[int8](ranges.Vecs[1])
@@ -132,6 +145,9 @@ func Test_Reader1(t *testing.T) {
 	tableDataRows := make(map[uint64]int)
 	tableTombstoneRows := make(map[uint64]int)
 	for i := range tableIds {
+		id := objectio.ObjectStats(copied.GetBytesAt(i))
+		require.Equal(t, *startRows[i].BorrowObjectID(), *id.ObjectName().ObjectId())
+		require.Equal(t, *endRows[i].BorrowObjectID(), *id.ObjectName().ObjectId())
 		if objectTypes[i] == ObjectType_Data {
 			rows := endRows[i].GetRowOffset() - startRows[i].GetRowOffset() + 1
 			tableDataRows[tableIds[i]] += int(rows)
