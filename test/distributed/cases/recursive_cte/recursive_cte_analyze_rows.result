@@ -251,5 +251,10 @@ execute histogram;
 0  ¦  1  𝄀
 1  ¦  3
 deallocate prepare histogram;
+with recursive r(s,v,d) as (select cast(1 as bigint),cast(1 as bigint),0 union select s,b,d+1 from r join paths on a=v where d<4) select hops,starcount(get_lock(if(hops=0,'gmin_bvt_lock',NULL),0)) from (select min(d) as hops from r group by s,v) f group by hops;
+Incorrect user-level lock name 'NULL'.
+select is_free_lock('gmin_bvt_lock') as lock_free;
+➤ lock_free[-5,64,0]  𝄀
+1
 set cte_max_recursion_depth = @saved_limit;
 drop database recursive_cte_analyze_rows;

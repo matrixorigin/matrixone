@@ -309,6 +309,12 @@ func RecursiveMinimumBound(q *plan.Query, agg *plan.Node) int64 {
 		!IsBuiltinFunction(parent.AggList[0].GetF(), function.STARCOUNT) || len(parent.GroupBy) != 1 {
 		return 0
 	}
+	// STARCOUNT can also take an arbitrary expression. Streaming changes
+	// input batch boundaries, which can change the effects of evaluating
+	// such an argument before an error in another row.
+	if _, ok := countOfLiteralOne(parent.AggList[0]); !ok {
+		return 0
+	}
 	group := parent.GroupBy[0].GetCol()
 	if group == nil || group.RelPos != 0 || group.ColPos != 0 {
 		return 0

@@ -76,6 +76,10 @@ execute histogram;
 set cte_max_recursion_depth = 4;
 execute histogram;
 deallocate prepare histogram;
+-- A computed STARCOUNT argument must see the original group batch.
+-- The invalid lock name in its second row prevents acquiring any lock.
+with recursive r(s,v,d) as (select cast(1 as bigint),cast(1 as bigint),0 union select s,b,d+1 from r join paths on a=v where d<4) select hops,starcount(get_lock(if(hops=0,'gmin_bvt_lock',NULL),0)) from (select min(d) as hops from r group by s,v) f group by hops;
+select is_free_lock('gmin_bvt_lock') as lock_free;
 set cte_max_recursion_depth = @saved_limit;
 
 drop database recursive_cte_analyze_rows;

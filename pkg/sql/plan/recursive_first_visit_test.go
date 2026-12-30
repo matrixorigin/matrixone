@@ -121,6 +121,8 @@ func TestRecursiveMinimumBound(t *testing.T) {
             union select s,d+1,e.a from r join bvt_test1.t1 e on e.b=v where d<5
         ) ` + histogram, 0},
 		{"additional reader", prefix + strings.TrimSuffix(histogram, " order by z") + " union all select d,count(*) from r group by d", 0},
+		{"computed count", change("count(*)", "starcount(z+1)"), 0},
+		{"user lock", change("count(*)", "starcount(get_lock(if(z=0,'min_probe',NULL),0))"), 0},
 		{"other aggregate", change("count(*)", "sum(z)"), 0},
 		{"no outer count", prefix + "select min(d) from r group by s,v", 0},
 		{"target", prefix + "select min(d) from r where v=17", 0},
