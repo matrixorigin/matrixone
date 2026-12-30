@@ -64,6 +64,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.10 | TN: opening a table finds its rows in memory with the primary key index, not with a scan of all catalog blocks in memory | #37052 | in review |
 | 6.11 | A restart does not search the last checkpoint for tables that the log creates | #37052 | in review |
 | 6.12 | The table statistics job opens tables in the order of the catalog, so the TN reads each catalog block once | #37052 | in review |
+| 6.13 | TN: a database frees the maps of its tables when the tables are unloaded | #37052 | in review |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
@@ -333,7 +334,7 @@ A removed entry cannot be pinned again; who still has it opens the table again. 
 
 `latestKnownDMLPrepare` is the only value that is in no checkpoint. On unload it is merged into a fixed array of timestamps, indexed by a hash of the table ID. A load starts from that value. A collision can only make an `AUTO_INCREMENT` reset retry with a newer snapshot.
 
-**6. Databases** (4.4.3) need about 1 KB each, and 100,000 databases would need about 100 MB. A database follows the rules of tables: it has pins and a used mark, and the same job unloads it, after its last table. It is opened by its ID with a scan of the ID column of `mo_database` (13 blocks for 100,000 databases), or by its name with the primary key.
+**6. Databases** (4.4.3) need about 1 KB each, and 100,000 databases would need about 100 MB. (That is without the maps of their tables. A Go map keeps its memory when entries are deleted, so each database kept about 20 KB for the 300 relations that it once had open. With 20M relations this was 650 MB, and the estimate of the TN did not count it. Now a database makes new maps when three quarters of its tables are unloaded, and the estimate counts them, 6.13.) A database follows the rules of tables: it has pins and a used mark, and the same job unloads it, after its last table. It is opened by its ID with a scan of the ID column of `mo_database` (13 blocks for 100,000 databases), or by its name with the primary key.
 
 - A transaction pins the databases that it uses. An open table keeps its database in the catalog. A load of a table has its own pin, because it can go on after its callers gave up.
 - A database is never altered, and its row has all that the entry has. So it does not need a finished checkpoint before it is unloaded.
