@@ -223,6 +223,16 @@ func constructCreateTableSQLWithAutoIncrement(
 			// Preserve an absent declaration when the caller reconstructs a
 			// table using its original table options.
 			tableDefaultClause = formatDeclaredTableDefault(*savedTableDefault)
+		case showCreate && savedTableDefault != nil && tableDef.DefaultCharset == types.EnumCollationUTF8Bin &&
+			databaseTextDefault == "" && savedTableDefault.collation == "" &&
+			slices.ContainsFunc(tableDef.Cols, func(col *ColDef) bool {
+				return !col.Hidden && supportsColumnCharset(&col.Typ) && columnCollations[col.Name] == "" &&
+					!hasExplicitUTF8MB4Bin(&col.Typ) && col.Typ.EnumEncoding == types.EnumCollationLegacy
+			}):
+			// The catalog fallback is not an explicit text collation. Replaying
+			// COLLATE utf8mb4_bin would enable PAD SPACE for bytewise columns.
+			// Charset alone pins the ENUM/SET default without changing equality.
+			tableDefaultClause = " DEFAULT CHARACTER SET utf8mb4"
 		case savedTableDefault != nil && (savedTableDefault.charset != "" || savedTableDefault.collation != ""):
 			declared := *savedTableDefault
 			if declared.collation == "" && enumUTF8Charset(declared.charset) && catalogCollation != "" {
