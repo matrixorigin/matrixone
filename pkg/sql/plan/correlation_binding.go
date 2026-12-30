@@ -662,6 +662,13 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef, statem
 		rhs := make([]*plan.Expr, len(program.OutputTypes))
 		for i, e := range call.Lhs {
 			lhs[i] = GetColExpr(e.Typ, 0, int32(i))
+			// Materializing a literal as a column must not give it the
+			// coercibility of a column, or it can conflict with the projection.
+			virtual, _ := collationForExpression(lhs[i])
+			if source, ok := collationForExpression(e); ok && source != virtual {
+				source.apply(&e.Typ)
+				lhs[i].Typ = e.Typ
+			}
 		}
 		for i, typ := range program.OutputTypes {
 			rhs[i] = GetColExpr(typ, 1, int32(i))
