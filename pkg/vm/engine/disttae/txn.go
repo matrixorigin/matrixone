@@ -2700,12 +2700,28 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 	if dumpAll {
 		if forceFlush || txn.approximateInMemDeleteCnt >= txn.engine.config.insertEntryMaxCount ||
 			(txn.approximateInMemDeleteCnt > 0 && txn.scanInMemWriteSize(0, DELETE) >= txn.commitWorkspaceThreshold) {
+			// The delete dump appends its new file entries at the tail and
+			// retires their raw sources. For a clone transaction remember
+			// already materialized deletes so that only newly appended
+			// tombstones participate in the terminal spill ordering.
+			var oldDeletes map[*batch.Batch]struct{}
+			if txn.isCloneTxn.Load() {
+				oldDeletes = make(map[*batch.Batch]struct{})
+				for _, e := range txn.writes {
+					if e.typ == DELETE && e.fileName != "" {
+						oldDeletes[e.bat] = struct{}{}
+					}
+				}
+			}
 			if err := txn.dumpDeleteBatchLocked(ctx, fs, offset); err != nil {
 				return err
 			}
-			//After flushing inserts/deletes in memory into S3, the entries in txn.writes will be unordered,
-			//should adjust the order to make sure deletes are in front of the inserts.
-			if err := txn.adjustUpdateOrderLocked(0); err != nil {
+			// Do not apply single-statement ordering to all of a clone's
+			// earlier catalog and schema changes just because one table
+			// spilled. Restore only the new tombstones' DML dependencies.
+			if oldDeletes != nil {
+				txn.orderCloneCommitSpilledDeletesLocked(oldDeletes)
+			} else if err := txn.adjustUpdateOrderLocked(0); err != nil {
 				return err
 			}
 		}
@@ -5618,11 +5634,9 @@ func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err 
 	txn.compactNilWorkspaceSlotsLocked()
 	if txn.isCloneTxn.Load() {
 		// Compaction can re-append unchanged imported objects after their
-		// inherited deletes. TN must attach them before applying deletes.
-		if err := txn.adjustUpdateOrderLocked(0); err != nil {
-			txn.Unlock()
-			return nil, err
-		}
+		// inherited deletes. Move only those attachments; sorting the complete
+		// transaction would reorder earlier DDL and DML statements.
+		txn.orderCloneCommitAttachmentsLocked()
 	}
 	txn.Unlock()
 
