@@ -152,7 +152,7 @@ json_schema_valid({"properties":{"id":{"$ref":"#/$defs/id"}},"$defs":{"id":{"typ
 1
 select json_schema_validation_report('{"properties":{"id":{"$ref":"#/$defs/id"}},"$defs":{"id":{"type":"integer"}}}', '{"id":"bad"}');
 json_schema_validation_report({"properties":{"id":{"$ref":"#/$defs/id"}},"$defs":{"id":{"type":"integer"}}}, {"id":"bad"})
-{"document-location": "#/id", "reason": "The JSON document location '#/id' failed requirement 'type' at JSON Schema location '#/$defs/id'", "schema-failed-keyword": "type", "schema-location": "#/$defs/id", "valid": false}
+{"document-location": "#/id", "reason": "The JSON document location '#/id' failed requirement 'type' at JSON Schema location '#/%24defs/id'", "schema-failed-keyword": "type", "schema-location": "#/%24defs/id", "valid": false}
 select json_schema_valid('{"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"x-annotation":{"id":"#/definitions/safe","type":"string"}}', '1');
 json_schema_valid({"$ref":"#/definitions/safe","definitions":{"safe":{"type":"integer"}},"x-annotation":{"id":"#/definitions/safe","type":"string"}}, 1)
 1
