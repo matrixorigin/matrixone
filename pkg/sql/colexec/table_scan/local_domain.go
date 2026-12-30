@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -57,6 +58,8 @@ type localDomainProbeState struct {
 	ndv      float64
 	reason   runtimefilter.LocalDomainPassReason
 	snapshot runtimefilter.LocalDomainSnapshot
+	// Rows for which the exact predicate ran before the key test.
+	exactFirst int64
 }
 
 func (tableScan *TableScan) localDomainColumn(name string) int {
@@ -424,12 +427,13 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 		PredicatesTotal: plan2.LocalDomainPredicatesAreTotal(tableScan.FilterExprs) && plan2.LocalDomainPredicatesAreTotal(tableScan.RuntimeFilterExprs),
 	}
 	if request.Membership.PredicatesTotal && request.Exact != nil {
-		// The membership stage tests the join keys on the cached key column
-		// before any row is copied, and runs the predicates on its survivors
-		// only. The exact program would copy every row its predicates keep and
-		// let the domain drop them afterwards, so park it while the domain is
-		// live. retireReaderMembership restores it.
+		// Keep the exact program for its mask, without copying payload for
+		// rows the domain will reject. Retirement restores the ordinary read.
 		tableScan.ctr.parkedExact, request.Exact = request.Exact, nil
+		if len(predicateColumns) == 1 && types.T(tableScan.Types[predicateColumns[0]].Id).IsFixedLen() &&
+			len(tableScan.ctr.domainProbes) == 1 {
+			tableScan.preparePredicateFirst(request.Membership)
+		}
 	}
 	tableScan.ctr.earlyColumns = tableScan.ctr.earlyColumns[:0]
 	tableScan.ctr.lateColumns = tableScan.ctr.lateColumns[:0]
@@ -464,6 +468,55 @@ func (tableScan *TableScan) prepareReaderMembership(proc *process.Process) {
 			request.Membership.OutputRows += int64(len(rows))
 		}
 		return engine.ReaderFilterResult{Sels: rows, All: all}, nil
+	}
+}
+
+// A sparse mask saves enough probes to pay for decoding its row list and
+// gathering the surviving keys. On a broad block, keep testing membership
+// first for a few blocks before sampling again in case the distribution
+// changes. The counter belongs to this worker's prepared request.
+func (tableScan *TableScan) preparePredicateFirst(member *engine.ReaderMembershipFilter) {
+	probe := &tableScan.ctr.domainProbes[0]
+	cooldown := 0
+	member.SelectBoth = func(bat *batch.Batch, early []int) ([]int64, int, bool) {
+		n := bat.RowCount()
+		// While a bitmap is possible the full probe owns the trial
+		// counts and any wait for its fill.
+		if n < 1024 || n > len(probe.mask) || probe.pass || probe.probe.WantsRowsRead() {
+			return nil, 0, false
+		}
+		if cooldown != 0 {
+			cooldown--
+			return nil, 0, false
+		}
+		keys := bat.Vecs[probe.column]
+		if keys.GetType().Oid != probe.domain.KeyType() || keys.IsConst() || keys.IsDict() {
+			return nil, 0, false
+		}
+		kept, count, ok := tableScan.ctr.parkedExact.SelectRows(bat.Vecs, n)
+		if !ok || count > n/4 {
+			cooldown = 15
+			return nil, 0, false
+		}
+		rows := bitmap.AppendRows(kept, tableScan.ctr.domainRows[:0])
+		if !probe.probe.TestSelected(keys, rows, probe.mask) {
+			return nil, 0, false
+		}
+		out := rows[:0]
+		for i, keep := range probe.mask[:count] {
+			if keep != 0 {
+				out = append(out, rows[i])
+			}
+		}
+		tableScan.recordFilterInput(bat, early)
+		tableScan.ctr.filterLateMaterialized = len(early) < len(tableScan.Types)
+		tableScan.ctr.membershipApplied = true
+		member.InputRows += int64(count)
+		member.OutputRows += int64(len(out))
+		probe.exactFirst += int64(n)
+		probe.tested += int64(count)
+		probe.recordRejections(int64(count - len(out)))
+		return out, count, true
 	}
 }
 
@@ -598,6 +651,9 @@ func (tableScan *TableScan) releaseLocalDomains() {
 			stats := tableScan.OpAnalyzer.GetOpStats()
 			if tableScan.ParallelID == 0 && probe.reason == runtimefilter.LocalDomainUnprofitable {
 				stats.AddExtraStat("RuntimeDomainProbeUnprofitable", 1)
+			}
+			if probe.exactFirst != 0 {
+				stats.AddExtraStat("RuntimeDomainPredicateFirstRows", probe.exactFirst)
 			}
 			stats.AddExtraStat("RuntimeDomainTestedRows", probe.tested)
 			stats.AddExtraStat("RuntimeDomainRejectedRows", probe.rejected)
