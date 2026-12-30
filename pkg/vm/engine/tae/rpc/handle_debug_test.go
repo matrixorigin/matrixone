@@ -153,26 +153,26 @@ func TestTryGetChangedListFromTableIDBatchReadsCompleteIndex(t *testing.T) {
 	require.Equal(t, start, historyStart)
 	require.Equal(t, end, historyEnd)
 
-	acceptAll := func([]uint64, uint64, types.TS, types.TS) bool { return true }
-	_, _, _, _, ok := tryGetChangedListFromTableIDBatch(
+	acceptAll := func(uint64, types.TS, types.TS) bool { return true }
+	_, _, ok := tryGetChangedListFromTableIDBatch(
 		context.Background(), start.Prev(), end, locations, h.Handle, acceptAll,
 	)
 	require.False(t, ok, "an index must not be trusted before its declared history range")
-	_, _, _, _, ok = tryGetChangedListFromTableIDBatch(
+	_, _, ok = tryGetChangedListFromTableIDBatch(
 		context.Background(), start, end.Next(), locations, h.Handle, acceptAll,
 	)
 	require.False(t, ok, "an index must not be trusted past its declared history range")
 
-	accIDs, dbIDs, tableIDs, oldest, ok := tryGetChangedListFromTableIDBatch(
+	tables, oldest, ok := tryGetChangedListFromTableIDBatch(
 		context.Background(), start, end, locations, h.Handle, acceptAll,
 	)
 	require.True(t, ok)
 	require.Equal(t, start, oldest)
-	require.Len(t, accIDs, rowCount)
-	require.Len(t, dbIDs, rowCount)
-	require.Len(t, tableIDs, rowCount)
-	require.Equal(t, uint64(1000), tableIDs[0])
-	require.Equal(t, uint64(1000+rowCount-1), tableIDs[rowCount-1])
+	require.Len(t, tables.accIds, rowCount)
+	require.Len(t, tables.dbIds, rowCount)
+	require.Len(t, tables.tblIds, rowCount)
+	require.Equal(t, uint64(1000), tables.tblIds[0])
+	require.Equal(t, uint64(1000+rowCount-1), tables.tblIds[rowCount-1])
 }
 
 func TestTableIDRangeIntersectsWindow(t *testing.T) {
@@ -276,13 +276,13 @@ func TestGetChangedListFromCheckpointsPropagatesDataReadError(t *testing.T) {
 		failPath:    reader.GetLocations()[0].Name().UnsafeString(),
 	}
 
-	_, _, _, _, err = getChangedListFromCheckpoints(
+	_, _, err = getChangedListFromCheckpoints(
 		ctx,
 		types.BuildTS(1, 0),
 		types.BuildTS(3, 0),
 		h.Handle,
-		func([]uint64, uint64, types.TS) bool { return true },
-		func([]uint64, uint64, types.TS, types.TS) bool { return false },
+		func(uint64, types.TS) bool { return true },
+		func(uint64, types.TS, types.TS) bool { return false },
 	)
 	require.ErrorContains(t, err, "checkpoint data read failure")
 }
