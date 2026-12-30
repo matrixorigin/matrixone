@@ -162,7 +162,7 @@ t3  ¦  CREATE TABLE `t3` (
   `col2` varchar(225) DEFAULT NULL,
   `col3` text DEFAULT NULL,
   `col4` varchar(225) DEFAULT NULL
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table t3;
 drop stage stage03;
 drop stage substage03;
@@ -305,7 +305,7 @@ show create table t6;
 t6  ¦  CREATE TABLE `t6` (
   `col1` varchar(20) DEFAULT NULL,
   `col2` varchar(20) DEFAULT NULL
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table t6;
 drop stage stage06;
 drop stage substage06;
@@ -340,7 +340,7 @@ show create table t7;
 t7  ¦  CREATE TABLE `t7` (
   `col1` text DEFAULT NULL,
   `col2` text DEFAULT NULL
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table t7;
 drop stage stage07;
 drop stage substage07;
@@ -375,7 +375,7 @@ show create table t8;
 t8  ¦  CREATE TABLE `t8` (
   `col1` text DEFAULT NULL,
   `col2` text DEFAULT NULL
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table t8;
 drop stage stage08;
 drop stage substage08;
@@ -416,7 +416,7 @@ t9  ¦  CREATE TABLE `t9` (
   `col2` bigint DEFAULT NULL,
   `col3` varchar(30) DEFAULT NULL,
   UNIQUE KEY `col1` (`col1`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table t9;
 drop stage stage09;
 select * from mo_catalog.mo_stages;
@@ -544,7 +544,7 @@ t15  ¦  CREATE TABLE `t15` (
   `col2` bigint DEFAULT NULL,
   `col3` varchar(30) DEFAULT NULL,
   UNIQUE KEY `col1` (`col1`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table t15;
 drop stage alter_stage01;
 drop stage alter_substage01;

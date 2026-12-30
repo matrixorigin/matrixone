@@ -5,7 +5,7 @@ b varchar(10)
 );
 show create table t1;
 Table    Create Table
-t1    CREATE TABLE `t1` (\n  `a` bigint NOT NULL AUTO_INCREMENT,\n  `b` varchar(10) DEFAULT NULL,\n  PRIMARY KEY (`a`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t1    CREATE TABLE `t1` (\n  `a` bigint NOT NULL AUTO_INCREMENT,\n  `b` varchar(10) DEFAULT NULL,\n  PRIMARY KEY (`a`)\n) DEFAULT CHARACTER SET utf8mb4
 insert into t1(b) values ('bbb');
 insert into t1 values (1, 'ccc');
 Duplicate entry '1' for key 'a'
