@@ -96,6 +96,9 @@ func dropAlterCopyIndex(cctx CompilerContext, table *TableDef, alterCtx *AlterTa
 		if len(cols) == 0 && !(allowOrdinary && ordinaryCopyDropIndex(index)) {
 			return moerr.NewNotSupported(ctx, "combined COPY DROP INDEX requires a functional index")
 		}
+		if err := rememberAlterCopyIndexDrop(cctx.GetContext(), table, alterCtx, index); err != nil {
+			return err
+		}
 		// DROP/ADD may reuse the index name with a different expression or
 		// key. Never reuse the retired index table's contents by name.
 		if rebuild != nil {
@@ -149,4 +152,80 @@ func dropCopyIndexDependencies(cctx CompilerContext, table *TableDef, alterCtx *
 		}
 	}
 	return nil
+}
+
+// pendingCopyIndexRebind describes a retired UNIQUE key at the ordinal where
+// it was still live. Keep actual column identities rather than names: a later
+// CHANGE may rename a surviving key part, while a dropped part's spelling can
+// be reused by an unrelated new column.
+type pendingCopyIndexRebind struct {
+	name  string
+	parts []pendingCopyIndexPart
+}
+
+type pendingCopyIndexPart struct {
+	name       string
+	columnID   uint64
+	column     bool
+	copySource string
+}
+
+func rememberAlterCopyIndexDrop(ctx context.Context, table *TableDef, alterCtx *AlterTableContext, index *IndexDef) error {
+	if alterCtx == nil || !index.Unique || len(table.RefChildTbls) == 0 {
+		return nil
+	}
+	key := pendingCopyIndexRebind{name: index.IndexName, parts: make([]pendingCopyIndexPart, 0, len(index.Parts))}
+	for _, part := range index.Parts {
+		bound := pendingCopyIndexPart{name: part}
+		// An implicit primary-key suffix is not a declared referenced part.
+		if !catalog.IsAlias(part) {
+			col := FindColumn(table.Cols, part)
+			if col == nil {
+				return moerr.NewInternalErrorf(ctx, "retired foreign key index %s references missing column %s", index.IndexName, part)
+			}
+			bound.columnID, bound.column = col.ColId, true
+			if source, ok := alterCtx.alterColMap[col.Name]; ok && source.sexprType == exprColumnName {
+				bound.copySource = source.sexprStr
+			}
+		}
+		key.parts = append(key.parts, bound)
+	}
+	alterCtx.pendingIndexRebinds = append(alterCtx.pendingIndexRebinds, key)
+	return nil
+}
+
+func applyAlterCopyIndexRebinds(cctx CompilerContext, copyTableDef *TableDef, alterCtx *AlterTableContext) error {
+	if alterCtx == nil || len(copyTableDef.RefChildTbls) == 0 {
+		return nil
+	}
+	for _, key := range alterCtx.pendingIndexRebinds {
+		columns := key.finalColumns(copyTableDef, alterCtx)
+		if err := applyAlterCopyKeyRebind(cctx, copyTableDef, alterCtx, key.name, columns); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (key pendingCopyIndexRebind) finalColumns(copyTableDef *TableDef, alterCtx *AlterTableContext) []string {
+	columns := make([]string, len(key.parts))
+	for i, part := range key.parts {
+		if !part.column {
+			columns[i] = part.name
+		} else if col := FindColumnByColId(copyTableDef.Cols, part.columnID); col != nil {
+			// A COPY may reuse a removed column's ID and spelling. Match the
+			// original SELECT source as well when the part had one.
+			if part.copySource != "" {
+				source, ok := alterCtx.alterColMap[col.Name]
+				if !ok || source.sexprType != exprColumnName || source.sexprStr != part.copySource {
+					continue
+				}
+			}
+			columns[i] = col.Name
+		}
+		// A removed part deliberately keeps an empty (non-identifier)
+		// slot. Do not shorten the old leading prefix or match a recycled
+		// spelling. A surviving FK cannot itself reference a dropped part.
+	}
+	return columns
 }
