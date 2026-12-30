@@ -20,6 +20,7 @@ type CharSet struct {
 
 type category struct {
 	negate bool
+	folded bool
 	cat    string
 }
 
@@ -219,6 +220,11 @@ func (c CharSet) mapHashFill(buf *bytes.Buffer) {
 		} else {
 			buf.WriteByte(0)
 		}
+		if ct.folded {
+			buf.WriteByte(1)
+		} else {
+			buf.WriteByte(0)
+		}
 	}
 
 	if c.sub != nil {
@@ -229,6 +235,40 @@ func (c CharSet) mapHashFill(buf *bytes.Buffer) {
 // CharIn returns true if the rune is in our character set (either ranges or categories).
 // It handles negations and subtracted sub-charsets.
 func (c CharSet) CharIn(ch rune) bool {
+	return c.CharInWithCase(ch, false)
+}
+
+// Unicode supplies fold companions for categories and scripts. Binary
+// properties have no companion table, so check the small SimpleFold orbit
+// directly. The caller negates only after the full orbit has been tested.
+func inFoldedProperty(name string, r rune) bool {
+	table := unicodeCategories[name]
+	if unicode.Is(table, r) {
+		return true
+	}
+	if unicode.Properties[name] != nil {
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if unicode.Is(table, f) {
+				return true
+			}
+		}
+		return false
+	}
+	fold := unicode.FoldScript[name]
+	if fold == nil {
+		fold = unicode.FoldCategory[name]
+	}
+	return fold != nil && unicode.Is(fold, r)
+}
+
+// CharInWithCase uses the runner's lowercase comparison for ranges and
+// ordinary members. A folded property needs the original rune: for example,
+// lowercasing İ yields i, but İ is outside the simple fold closure of Ll.
+func (c CharSet) CharInWithCase(original rune, ignoreCase bool) bool {
+	ch := original
+	if ignoreCase {
+		ch = unicode.ToLower(ch)
+	}
 	val := false
 	// in s && !s.subtracted
 
@@ -246,35 +286,26 @@ func (c CharSet) CharIn(ch rune) bool {
 	//check categories if we haven't already found a range
 	if !val && len(c.categories) > 0 {
 		for _, ct := range c.categories {
-			// special categories...then unicode
-			if ct.cat == spaceCategoryText {
-				if unicode.IsSpace(ch) {
-					// we found a space so we're done
-					// negate means this is a "bad" thing
-					val = !ct.negate
-					break
-				} else if ct.negate {
-					val = true
-					break
+			matches := false
+			if ct.folded {
+				matches = inFoldedProperty(ct.cat, original)
+			} else {
+				switch ct.cat {
+				case spaceCategoryText:
+					matches = unicode.IsSpace(ch)
+				case wordCategoryText:
+					matches = IsWordChar(ch)
+				default:
+					matches = unicode.Is(unicodeCategories[ct.cat], ch)
 				}
-			} else if ct.cat == wordCategoryText {
-				if IsWordChar(ch) {
-					val = !ct.negate
-					break
-				} else if ct.negate {
-					val = true
-					break
-				}
-			} else if unicode.Is(unicodeCategories[ct.cat], ch) {
-				// if we're in this unicode category then we're done
-				// if negate=true on this category then we "failed" our test
-				// otherwise we're good that we found it
-				val = !ct.negate
-				break
-			} else if ct.negate {
-				val = true
-				break
 			}
+			if matches == ct.negate {
+				// A member that does not match cannot reject the union.
+				// Later positive or complemented members may still match.
+				continue
+			}
+			val = true
+			break
 		}
 	}
 
@@ -285,7 +316,7 @@ func (c CharSet) CharIn(ch rune) bool {
 
 	// get subtracted recurse
 	if val && c.sub != nil {
-		val = !c.sub.CharIn(ch)
+		val = !c.sub.CharInWithCase(original, ignoreCase)
 	}
 
 	//log.Printf("Char '%v' in %v == %v", string(ch), c.String(), val)
@@ -468,7 +499,7 @@ func (c *CharSet) addCategories(cats ...category) {
 	for _, ct := range cats {
 		found := false
 		for _, ct2 := range c.categories {
-			if ct.cat == ct2.cat {
+			if ct.cat == ct2.cat && ct.folded == ct2.folded {
 				if ct.negate != ct2.negate {
 					// oposite negations...this mean we just
 					// take us as anything and move on
@@ -530,14 +561,7 @@ func (c *CharSet) addCategory(categoryName string, negate, caseInsensitive bool,
 
 	}
 
-	if caseInsensitive && (categoryName == "Ll" || categoryName == "Lu" || categoryName == "Lt") {
-		// when RegexOptions.IgnoreCase is specified then {Ll} {Lu} and {Lt} cases should all match
-		c.addCategories(
-			category{cat: "Ll", negate: negate},
-			category{cat: "Lu", negate: negate},
-			category{cat: "Lt", negate: negate})
-	}
-	c.addCategories(category{cat: categoryName, negate: negate})
+	c.addCategories(category{cat: categoryName, negate: negate, folded: caseInsensitive})
 }
 
 func (c *CharSet) addSubtraction(sub *CharSet) {

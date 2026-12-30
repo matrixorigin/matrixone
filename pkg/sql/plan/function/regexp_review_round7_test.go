@@ -29,8 +29,8 @@ import (
 // families, subset relationships, or De Morgan property complements -
 // resolves to an empty class instead of conservatively masking the
 // parallel \nx arm. Expected values match the ICU 77.1 probes rev16
-// rows R7A1..R7A17 and rev16b rows R7A13..R7A17. Plain rows exercise
-// the RE2 route; the (?=) rows force the regexp2 route.
+// rows R7A1..R7A17 and rev16b rows R7A13..R7A17. Ordinary ICU syntax
+// stays on RE2. The lookahead cases exercise regexp2.
 func TestRegexpReviewMixedClassCoverage(t *testing.T) {
 	op := newOpBuiltInRegexp()
 	const (
@@ -82,8 +82,8 @@ func TestRegexpReviewMixedClassCoverage(t *testing.T) {
 		})
 	}
 
-	// Positional/replacement fidelity on the revived match [2,4), on
-	// both routes (plain = RE2, (?=) = regexp2).
+	// Positional/replacement fidelity on the revived match [2,4), through
+	// ordinary routing and an explicit regexp2 lookahead.
 	for _, pattern := range []string{
 		`^(?:[^[:digit:]\D]|\nx)`,
 		`^(?:[^[:digit:]\D]|\nx)(?=)`,
@@ -105,10 +105,8 @@ func TestRegexpReviewMixedClassCoverage(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(0), pos)
 
-	// Bare-class pins: the empty mixed classes match nothing live on the
-	// regexp2 route, and the fork's POSIX digit table is Unicode Nd
-	// while the RE2 route keeps ASCII [0-9] (divergence documented by
-	// the engine-conformance unit test).
+	// Bare-class pins: the empty mixed classes match nothing live, and
+	// POSIX digit uses Unicode Nd on both SQL routes after issue #33214.
 	for _, tc := range []struct {
 		pattern string
 		subject string
@@ -125,7 +123,7 @@ func TestRegexpReviewMixedClassCoverage(t *testing.T) {
 		{`^[^\p{L}\P{Lu}](?=)`, "5", false},
 		{`^[^\p{L}\P{Lu}](?=)`, "\n", false},
 		{`^[[:digit:]](?=)`, "٩", true}, // fork: Nd
-		{`^[[:digit:]]`, "٩", false},    // RE2 route: [0-9]
+		{`^[[:digit:]]`, "٩", true},     // Unicode Nd on the ordinary SQL route
 		{`^[[:space:]](?=)`, " ", true}, // fork: ECMA space includes NBSP
 		{`^[[:space:]]`, " ", false},    // RE2 route: ASCII space
 	} {
