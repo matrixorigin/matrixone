@@ -149,39 +149,37 @@ func (l catalogLoader) LoadAccount(ctx context.Context, account uint32, after ti
 	group.Go(func() error {
 		return l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoDatabaseAccountQueryFormat, account), rows.AddDatabases)
 	})
-	// Do not wait for the columns of an account that turns out to be large.
-	wholeCtx, stopWhole := context.WithCancel(groupCtx)
-	defer stopWhole()
-	var columnsErr error
-	columnsDone := make(chan struct{})
-	go func() {
-		defer close(columnsDone)
-		columnsErr = l.readRows(wholeCtx, at, fmt.Sprintf(catalog.MoColumnsAccountQueryFormat, account), rows.AddColumns)
-	}()
+	// The tables in mo_catalog are needed in any case. Whether the others are too
+	// depends on their number, which takes only one small column.
 	group.Go(func() error {
-		err := l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoTablesAccountQueryFormat+" limit %d", account, mostTables+1), rows.AddTables)
-		if err != nil {
-			stopWhole()
-		}
-		large := len(rows.Tables) > mostTables
-		if large {
-			stopWhole()
-		}
-		<-columnsDone
-		if err != nil {
-			return err
-		}
-		if !large {
-			return columnsErr
-		}
-		rows.Partial, rows.Tables, rows.Columns = true, nil, nil
-		if err = l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoTablesInCatalogQueryFormat, account), rows.AddTables); err != nil {
-			return err
-		}
+		return l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoTablesInCatalogQueryFormat, account), rows.AddTables)
+	})
+	group.Go(func() error {
 		return l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoColumnsInCatalogQueryFormat, account), rows.AddColumns)
+	})
+	tables := 0
+	group.Go(func() error {
+		return l.read(groupCtx, at, fmt.Sprintf(catalog.MoTablesIDsAccountQueryFormat+" limit %d", account, mostTables+1),
+			func(bat *batch.Batch, _ *mpool.MPool) error {
+				tables += bat.RowCount()
+				return nil
+			})
 	})
 	if err = group.Wait(); err != nil {
 		return rows, err
+	}
+	rows.Partial = tables > mostTables
+	if !rows.Partial && tables > len(rows.Tables) {
+		group, groupCtx = errgroup.WithContext(ctx)
+		group.Go(func() error {
+			return l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoTablesNotInCatalogQueryFormat, account), rows.AddTables)
+		})
+		group.Go(func() error {
+			return l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoColumnsNotInCatalogQueryFormat, account), rows.AddColumns)
+		})
+		if err = group.Wait(); err != nil {
+			return rows, err
+		}
 	}
 	if cost := time.Since(start); cost > time.Second {
 		logutil.Info("catalog.cache.load.account.slow", zap.Uint32("account", account),
