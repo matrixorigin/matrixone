@@ -48,9 +48,9 @@ func (c *Compile) prepareBranchReclaimRC(deadTIDs []uint64, exclusiveSnapshotGat
 	if err != nil {
 		return nil, databranchutils.BranchReclaimDag{}, err
 	}
-	// An ALTER generation first published between the admission probe and K
+	// A mixed component first published between the admission probe and K
 	// must restart with G exclusive before physical DROP work or compaction.
-	if !exclusiveSnapshotGate && dag.ComponentsHaveAlterLineage(deadTIDs) {
+	if !exclusiveSnapshotGate && dag.NeedsSynchronousRebuildReclaim(deadTIDs) {
 		if err := c.admitLifecycleRC(nil, true); err != nil {
 			return nil, databranchutils.BranchReclaimDag{}, err
 		}
@@ -135,8 +135,8 @@ func (c *Compile) prepareBranchReclaimRC(deadTIDs []uint64, exclusiveSnapshotGat
 		}
 		// A different admitted component may require G exclusive. Do not
 		// rescan the ALTER catalog for this member unless its own current
-		// component still contains ALTER lineage.
-		if exclusiveSnapshotGate && dag.ComponentsHaveAlterLineage(selected) {
+		// component still requires synchronous compaction.
+		if exclusiveSnapshotGate && dag.NeedsSynchronousRebuildReclaim(selected) {
 			removed, err := c.compactExpiredAlterDataBranchLineageRC(selected)
 			if err != nil {
 				return err

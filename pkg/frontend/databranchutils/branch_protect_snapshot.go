@@ -347,42 +347,64 @@ func addDateClamped(t time.Time, years int, months int) time.Time {
 	return targetMonth.AddDate(0, 0, day-1)
 }
 
-func historicalSourceOwnsComponent(
-	source HistoricalSource,
-	nodeIDs map[uint64]struct{},
-	edges []HistoricalLineageEdge,
-) bool {
-	switch strings.ToLower(source.Level) {
-	case "cluster":
-		return true
-	case "account":
-		for _, edge := range edges {
-			if source.AccountName == edge.AccountName {
-				return true
-			}
-		}
-	case "database":
-		for _, edge := range edges {
-			if source.AccountName == edge.AccountName &&
-				source.DatabaseName == edge.DatabaseName {
-				return true
-			}
-		}
-	case "table":
-		if source.ObjectID != 0 {
-			if _, ok := nodeIDs[source.ObjectID]; ok {
-				return true
-			}
-		}
-		for _, edge := range edges {
-			if source.AccountName == edge.AccountName &&
-				source.DatabaseName == edge.DatabaseName &&
-				source.TableName == edge.TableName {
-				return true
-			}
+// A generation is protected if any matching source starts at or before its
+// clone timestamp. Index the earliest boundary per scope once, instead of
+// scanning and copying all owners for every disconnected lineage.
+type historicalScope struct {
+	level, account, database, table string
+	objectID                        uint64
+}
+
+type historicalBounds map[historicalScope]int64
+
+func indexHistoricalSources(sources []HistoricalSource) historicalBounds {
+	bounds := make(historicalBounds, len(sources))
+	record := func(key historicalScope, ts int64) {
+		if old, ok := bounds[key]; !ok || ts < old {
+			bounds[key] = ts
 		}
 	}
-	return false
+	for _, source := range sources {
+		key := historicalScope{level: strings.ToLower(source.Level)}
+		switch key.level {
+		case "table":
+			if source.ObjectID != 0 {
+				record(historicalScope{objectID: source.ObjectID}, source.OldestTS)
+			}
+			key.table = source.TableName
+			fallthrough
+		case "database":
+			key.database = source.DatabaseName
+			fallthrough
+		case "account":
+			key.account = source.AccountName
+		case "cluster":
+		default:
+			continue
+		}
+		record(key, source.OldestTS)
+	}
+	return bounds
+}
+
+func (bounds historicalBounds) oldest(component []uint64, edges map[uint64]HistoricalLineageEdge) (int64, bool) {
+	oldest, found := bounds[historicalScope{level: "cluster"}]
+	include := func(key historicalScope) {
+		if ts, ok := bounds[key]; ok && (!found || ts < oldest) {
+			oldest, found = ts, true
+		}
+	}
+	for _, id := range component {
+		// A table snapshot may name a root without a metadata row, or an
+		// earlier physical ID whose name has changed.
+		include(historicalScope{objectID: id})
+		if edge, ok := edges[id]; ok {
+			include(historicalScope{level: "account", account: edge.AccountName})
+			include(historicalScope{level: "database", account: edge.AccountName, database: edge.DatabaseName})
+			include(historicalScope{level: "table", account: edge.AccountName, database: edge.DatabaseName, table: edge.TableName})
+		}
+	}
+	return oldest, found
 }
 
 // ComputeAlterLineageCompactionPlan finds ALTER-only generations that no
@@ -402,6 +424,7 @@ func computeAlterLineageCompactionPlan(
 ) AlterLineageCompactionPlan {
 	visited := make(map[uint64]struct{}, len(dag.Info))
 	plan := AlterLineageCompactionPlan{}
+	bounds := indexHistoricalSources(sources)
 
 	for start := range dag.Info {
 		if _, ok := visited[start]; ok {
@@ -415,20 +438,7 @@ func computeAlterLineageCompactionPlan(
 		}) {
 			continue
 		}
-		componentNodeIDs := make(map[uint64]struct{}, len(component))
-		componentEdges := make([]HistoricalLineageEdge, 0, len(component))
-		for _, tableID := range component {
-			componentNodeIDs[tableID] = struct{}{}
-			if edge, ok := edges[tableID]; ok {
-				componentEdges = append(componentEdges, edge)
-			}
-		}
-		componentSources := make([]HistoricalSource, 0, len(sources))
-		for _, source := range sources {
-			if historicalSourceOwnsComponent(source, componentNodeIDs, componentEdges) {
-				componentSources = append(componentSources, source)
-			}
-		}
+		oldest, owned := bounds.oldest(component, edges)
 		for _, tableID := range component {
 			meta, ok := dag.Info[tableID]
 			if !ok || !IsRebuildLineageLevel(meta.Level) {
@@ -448,14 +458,7 @@ func computeAlterLineageCompactionPlan(
 			if !ok && !meta.Deleted {
 				continue
 			}
-			covered := false
-			for _, source := range componentSources {
-				if source.OldestTS <= meta.CloneTS {
-					covered = true
-					break
-				}
-			}
-			if covered {
+			if owned && oldest <= meta.CloneTS {
 				continue
 			}
 			plan.TableIDs = append(plan.TableIDs, tableID)
@@ -594,32 +597,60 @@ func (d BranchReclaimDag) connectedComponent(
 	return component, hasLiveLogicalBranch
 }
 
+// LineageComponent returns connected IDs and live logical ownership in one
+// traversal. Size the visited set by what we reach, not the whole catalog.
+func (d BranchReclaimDag) LineageComponent(start uint64) ([]uint64, bool) {
+	return d.connectedComponent(start, make(map[uint64]struct{}))
+}
+
 // ComponentHasLiveLogicalBranch reports whether the lineage component that
 // contains start has a live logical branch owner. Plain "alter" rows only pin
 // historical physical generations and do not represent logical branches.
 func (d BranchReclaimDag) ComponentHasLiveLogicalBranch(start uint64) bool {
-	_, hasLiveLogicalBranch := d.connectedComponent(
-		start,
-		make(map[uint64]struct{}, len(d.Info)),
-	)
+	_, hasLiveLogicalBranch := d.LineageComponent(start)
 	return hasLiveLogicalBranch
 }
 
-// ComponentHasAlterLineage reports whether a DROP of this connected component
-// can require historical Snapshot/PITR owner validation before compaction.
+// OnlyAlterHistory excludes even retired logical branches: their snapshots
+// can still depend on the last live descendant. Roots need not have a row.
+func (d BranchReclaimDag) OnlyAlterHistory(component []uint64) bool {
+	for _, id := range component {
+		if node, ok := d.Info[id]; ok && node.Level != AlterLineageLevel {
+			return false
+		}
+	}
+	return true
+}
+
+// ComponentHasAlterLineage reports whether this component has rebuild history.
 func (d BranchReclaimDag) ComponentHasAlterLineage(start uint64) bool {
 	return d.ComponentsHaveAlterLineage([]uint64{start})
 }
 
-// ComponentsHaveAlterLineage visits each connected component at most once,
-// even when a database DROP supplies many table IDs in the same component.
+// ComponentsHaveAlterLineage includes both ordinary and branch-owned history.
 func (d BranchReclaimDag) ComponentsHaveAlterLineage(starts []uint64) bool {
-	visited := make(map[uint64]struct{}, len(d.Info))
+	return d.componentsHaveRebuild(starts, false)
+}
+
+// NeedsSynchronousRebuildReclaim reports whether a DROP must exclude
+// Snapshot/PITR publishers before taking component locks. A plain ALTER
+// chain only needs its retired rows marked. Scheduled GC checks its owners.
+// Mixed components (including retired logical branches) and TRUNCATE keep
+// synchronous compaction. Unrelated roots cannot confer ownership.
+func (d BranchReclaimDag) NeedsSynchronousRebuildReclaim(starts []uint64) bool {
+	return d.componentsHaveRebuild(starts, true)
+}
+
+func (d BranchReclaimDag) componentsHaveRebuild(starts []uint64, skipPlainAlter bool) bool {
+	visited := make(map[uint64]struct{})
 	for _, start := range starts {
 		if _, ok := visited[start]; ok {
 			continue
 		}
 		component, _ := d.connectedComponent(start, visited)
+		if skipPlainAlter && d.OnlyAlterHistory(component) {
+			continue
+		}
 		for _, id := range component {
 			if meta, ok := d.Info[id]; ok && IsRebuildLineageLevel(meta.Level) {
 				return true
@@ -632,7 +663,8 @@ func (d BranchReclaimDag) ComponentsHaveAlterLineage(starts []uint64) bool {
 // ComponentIDs returns every row connected to start, including siblings
 // reached through an ancestor that may itself have been physically dropped.
 func (d BranchReclaimDag) ComponentIDs(start uint64) []uint64 {
-	return d.ComponentsIDs([]uint64{start})
+	ids, _ := d.LineageComponent(start)
+	return ids
 }
 
 // ComponentsIDs traverses the union of connected components once.

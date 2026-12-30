@@ -1,0 +1,56 @@
+drop database if exists alter_copy_affected_rows;
+create database alter_copy_affected_rows;
+use alter_copy_affected_rows;
+create table t(id int primary key, v int, d decimal(10,4), s varchar(12), key iv(v));
+alter table t algorithm=copy, modify v bigint;
+select row_count() as copied_rows;
+➤ copied_rows[-5,64,0]  𝄀
+0
+insert into t values (1,10,1.1200,'a'),(2,20,2.3400,'b'),(3,30,3.5600,'c');
+alter table t modify d decimal(8,2);
+select row_count() as copied_rows;
+➤ copied_rows[-5,64,0]  𝄀
+3
+alter table t algorithm=copy, add column x int default 9;
+select row_count() as copied_rows;
+➤ copied_rows[-5,64,0]  𝄀
+3
+select id,v,d,ascii(s) as ascii_s,x from t order by id;
+➤ id[4,32,0]  ¦  v[-5,64,0]  ¦  d[3,8,2]  ¦  ascii_s[4,32,0]  ¦  x[4,32,0]  𝄀
+1  ¦  10  ¦  1.12  ¦  97  ¦  9  𝄀
+2  ¦  20  ¦  2.34  ¦  98  ¦  9  𝄀
+3  ¦  30  ¦  3.56  ¦  99  ¦  9
+alter table t add index ix(x);
+select row_count() as copied_rows;
+➤ copied_rows[-5,64,0]  𝄀
+0
+alter table t algorithm=copy, change column s label varchar(24);
+select row_count() as copied_rows;
+➤ copied_rows[-5,64,0]  𝄀
+3
+select id,v,d,ascii(label) as ascii_label,x from t force index(iv) where v >= 20 order by id;
+➤ id[4,32,0]  ¦  v[-5,64,0]  ¦  d[3,8,2]  ¦  ascii_label[4,32,0]  ¦  x[4,32,0]  𝄀
+2  ¦  20  ¦  2.34  ¦  98  ¦  9  𝄀
+3  ¦  30  ¦  3.56  ¦  99  ¦  9
+create table dup(v int, tag varchar(12));
+insert into dup values (1,'a'),(1,'a'),(2,'b');
+alter table dup algorithm=copy, modify v bigint;
+select row_count() as copied_rows;
+➤ copied_rows[-5,64,0]  𝄀
+3
+select v,ascii(tag) as ascii_tag,count(*) as copies from dup group by v,tag order by v,tag;
+➤ v[-5,64,0]  ¦  ascii_tag[4,32,0]  ¦  copies[-5,64,0]  𝄀
+1  ¦  97  ¦  2  𝄀
+2  ¦  98  ¦  1
+create table failcopy(id int primary key,v int);
+insert into failcopy values (1,1),(2,1);
+alter table failcopy algorithm=copy, add unique key uk(v);
+Duplicate entry '1' for key 'v'
+select count(*) as retained_rows from failcopy;
+➤ retained_rows[-5,64,0]  𝄀
+2
+alter table failcopy algorithm=copy, modify v bigint;
+select row_count() as copied_rows;
+➤ copied_rows[-5,64,0]  𝄀
+2
+drop database alter_copy_affected_rows;

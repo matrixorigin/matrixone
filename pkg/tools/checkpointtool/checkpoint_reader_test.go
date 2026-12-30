@@ -372,6 +372,30 @@ func TestCheckpointReaderInfoSummarizesEntries(t *testing.T) {
 	require.Equal(t, types.BuildTS(30, 0), info.LatestTS)
 }
 
+func TestSnapshotNeedsCheckpointPrefix(t *testing.T) {
+	ctx := t.Context()
+	ts := types.BuildTS(15, 0)
+	start := types.BuildTS(10, 0)
+	end := types.BuildTS(20, 0)
+	tail := checkpoint.NewCheckpointEntry("", start, end, checkpoint.ET_Incremental)
+	reader := &CheckpointReader{
+		ctx:     ctx,
+		entries: []*checkpoint.CheckpointEntry{tail},
+		getTablesForTest: func(_ *CheckpointReader, _ *checkpoint.CheckpointEntry) ([]*TableInfo, error) {
+			return []*TableInfo{{TableID: moTablesID}, {TableID: moColumnsID}}, nil
+		},
+	}
+	// Even with both catalogs present, a suffix may omit earlier table data.
+	err := reader.ValidateSnapshot(ctx, ts)
+	require.ErrorContains(t, err, "no usable global checkpoint")
+	require.ErrorContains(t, err, start.ToString())
+
+	reader.entries = append(reader.entries, checkpoint.NewCheckpointEntry("", types.TS{}, start, checkpoint.ET_Global))
+	require.NoError(t, reader.ValidateSnapshot(ctx, ts))
+	reader.entries = []*checkpoint.CheckpointEntry{checkpoint.NewCheckpointEntry("", types.TS{}, end, checkpoint.ET_Incremental)}
+	require.NoError(t, reader.ValidateSnapshot(ctx, ts))
+}
+
 func TestValidateSnapshotRequiresCatalogTables(t *testing.T) {
 	entry := checkpoint.NewCheckpointEntry("", types.BuildTS(1, 0), types.BuildTS(10, 0), checkpoint.ET_Global)
 	reader := &CheckpointReader{

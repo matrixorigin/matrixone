@@ -17,6 +17,7 @@ package dispatch
 import (
 	"bytes"
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -213,6 +214,8 @@ func (dispatch *Dispatch) Call(proc *process.Process) (vm.CallResult, error) {
 }
 
 func (dispatch *Dispatch) waitRemoteRegsReady(proc *process.Process) (bool, error) {
+	started := time.Now()
+	defer func() { dispatch.ctr.observation.receiverReadyTime += time.Since(started) }()
 	cnt := len(dispatch.RemoteRegs)
 
 	for cnt > 0 {

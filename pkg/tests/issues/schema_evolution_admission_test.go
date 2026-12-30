@@ -1566,8 +1566,13 @@ func createSchemaEvolvedTableOnCN(
 
 func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
-		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-		defer cancel()
+		// Setup and each scenario have their own deadline on the same cluster.
+		caseContext := func(t *testing.T) context.Context {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+			t.Cleanup(cancel)
+			return ctx
+		}
+		ctx := caseContext(t)
 
 		cn0 := testutils.RequireCN(t, cluster, 0)
 		cn1 := testutils.RequireCN(t, cluster, 1)
@@ -1584,25 +1589,6 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			return db
 		}
 		sqlCN0, sqlCN1 := connect(cn0), connect(cn1)
-
-		testutils.RequireExec(t, ctx, sqlCN0, "create account se_guard_sub1 admin_name 'admin' identified by '111'")
-		testutils.RequireExec(t, ctx, sqlCN0, "create account se_guard_sub2 admin_name 'admin' identified by '111'")
-		testutils.RequireExec(t, ctx, sqlCN0, "create account se_guard_sub3 admin_name 'admin' identified by '111'")
-		testutils.RequireExec(t, ctx, sqlCN0, "create database se_tmpl_db")
-		testutils.RequireExec(t, ctx, sqlCN0, "create table se_tmpl_db.tmpl (id int primary key, val int)")
-		testutils.RequireExec(t, ctx, sqlCN0, "create database se_evo_db")
-		testutils.RequireExec(t, ctx, sqlCN0, "create table se_evo_db.plain_t (id int primary key, val int)")
-		testutils.RequireExec(t, ctx, sqlCN0, "insert into se_evo_db.plain_t values (1, 10)")
-		createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_evo_db", "evo_t")
-		testutils.RequireExec(t, ctx, sqlCN0, "insert into se_evo_db.evo_t values (1, 100)")
-		createViewInDB := func(t *testing.T, db *sql.DB, dbName, viewSQL string) {
-			t.Helper()
-			conn := testutils.RequireConn(t, ctx, db)
-			defer conn.Close()
-			testutils.RequireExec(t, ctx, conn, "use "+dbName)
-			testutils.RequireExec(t, ctx, conn, viewSQL)
-		}
-		createViewInDB(t, sqlCN0, "se_evo_db", "create view v_on_plain as select id from plain_t")
 
 		t.Cleanup(func() {
 			clean, stop := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1635,6 +1621,25 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 			}
 		})
 
+		testutils.RequireExec(t, ctx, sqlCN0, "create account se_guard_sub1 admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sqlCN0, "create account se_guard_sub2 admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sqlCN0, "create account se_guard_sub3 admin_name 'admin' identified by '111'")
+		testutils.RequireExec(t, ctx, sqlCN0, "create database se_tmpl_db")
+		testutils.RequireExec(t, ctx, sqlCN0, "create table se_tmpl_db.tmpl (id int primary key, val int)")
+		testutils.RequireExec(t, ctx, sqlCN0, "create database se_evo_db")
+		testutils.RequireExec(t, ctx, sqlCN0, "create table se_evo_db.plain_t (id int primary key, val int)")
+		testutils.RequireExec(t, ctx, sqlCN0, "insert into se_evo_db.plain_t values (1, 10)")
+		createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_evo_db", "evo_t")
+		testutils.RequireExec(t, ctx, sqlCN0, "insert into se_evo_db.evo_t values (1, 100)")
+		createViewInDB := func(t *testing.T, ctx context.Context, db *sql.DB, dbName, viewSQL string) {
+			t.Helper()
+			conn := testutils.RequireConn(t, ctx, db)
+			defer conn.Close()
+			testutils.RequireExec(t, ctx, conn, "use "+dbName)
+			testutils.RequireExec(t, ctx, conn, viewSQL)
+		}
+		createViewInDB(t, ctx, sqlCN0, "se_evo_db", "create view v_on_plain as select id from plain_t")
+
 		waitForAuthCatalogReplay(t, ctx, cluster)
 
 		// Verify CN1 sees the evolved extra_info flag cleanly.
@@ -1646,6 +1651,7 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		require.True(t, isEvo)
 
 		t.Run("publication admission rejects evolved tables, views on evolved DB, and query pubs while preserving revoke and comment-only", func(t *testing.T) {
+			ctx := caseContext(t)
 			// DATABASE * rejected because account owns se_evo_db.evo_t.
 			_, err := sqlCN1.ExecContext(ctx, "create publication se_pub_all database * account se_guard_sub1")
 			require.ErrorContains(t, err, "schema-evolved")
@@ -1698,6 +1704,7 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("RENAME TABLE and CDC exclude escape guards", func(t *testing.T) {
+			ctx := caseContext(t)
 			testutils.RequireExec(t, ctx, sqlCN0, "create database se_ren_db")
 			testutils.RequireExec(t, ctx, sqlCN0, "create table se_ren_db.pub_slot (id int primary key, val int)")
 			testutils.RequireExec(t, ctx, sqlCN0, "create publication se_pub_ren database se_ren_db table pub_slot account se_guard_sub1")
@@ -1747,6 +1754,7 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("CLONE evolved table into covered DB rejected while non-evolved CLONE succeeds", func(t *testing.T) {
+			ctx := caseContext(t)
 			testutils.RequireExec(t, ctx, sqlCN0, "create database se_pub_dst_db")
 			testutils.RequireExec(t, ctx, sqlCN0, "create publication se_pub_dst database se_pub_dst_db account se_guard_sub1")
 			testutils.RequireExec(t, ctx, sqlCN0, "create database se_uncovered_db")
@@ -1769,6 +1777,7 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("RESTORE TABLE and RESTORE DATABASE reject restoring evolved table into covered DB", func(t *testing.T) {
+			ctx := caseContext(t)
 			testutils.RequireExec(t, ctx, sqlCN0, "create database se_res_db")
 			testutils.RequireExec(t, ctx, sqlCN0, "create table se_res_db.plain_r (id int primary key, val int)")
 			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_res_db", "evo_r")
@@ -1803,6 +1812,7 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("same-name recreate as VIEW while mo_pubs lists name is rejected on evolved DB", func(t *testing.T) {
+			ctx := caseContext(t)
 			testutils.RequireExec(t, ctx, sqlCN0, "create database se_vg_db")
 			testutils.RequireExec(t, ctx, sqlCN0, "create table se_vg_db.v (id int primary key, val int)")
 			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_vg_db", "evo_t")
@@ -1828,6 +1838,7 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("mixed account restore replays published views in another database", func(t *testing.T) {
+			ctx := caseContext(t)
 			const tenant = "se_guard_sub3"
 			openTenant := func(cn embed.ServiceOperator) *sql.DB {
 				db := testutils.OpenMySQL(t, fmt.Sprintf("%s#admin:111@tcp(127.0.0.1:%d)/", tenant, cn.GetServiceConfig().CN.Frontend.Port))
@@ -1870,6 +1881,7 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("ordinary published view replacement succeeds", func(t *testing.T) {
+			ctx := caseContext(t)
 			testutils.RequireExec(t, ctx, sqlCN0, "create database se_ordinary_view_db")
 			testutils.RequireExec(t, ctx, sqlCN0, "create view se_ordinary_view_db.v as select 1 as x")
 			testutils.RequireExec(t, ctx, sqlCN0, "create publication se_pub_ordinary_view database se_ordinary_view_db table v account se_guard_sub1")
@@ -1878,6 +1890,7 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("explicit publication waits for same name view recreation", func(t *testing.T) {
+			ctx := caseContext(t)
 			testutils.RequireExec(t, ctx, sqlCN0, "create database se_slot_db")
 			testutils.RequireExec(t, ctx, sqlCN0, "create table se_slot_db.v (id int primary key)")
 			createSchemaEvolvedTableOnCN(t, ctx, svc0, "se_tmpl_db", "tmpl", "se_slot_db", "evo_t")
@@ -1949,9 +1962,10 @@ func TestSchemaEvolutionViewAndDDLGuardsTwoCN(t *testing.T) {
 		})
 
 		t.Run("concurrent two-CN race: CREATE PUBLICATION TABLE v waits on A-X and rejects after barrier", func(t *testing.T) {
+			ctx := caseContext(t)
 			testutils.RequireExec(t, ctx, sqlCN0, "create database se_race_db")
 			testutils.RequireExec(t, ctx, sqlCN0, "create table se_race_db.base_t (id int primary key, val int)")
-			createViewInDB(t, sqlCN0, "se_race_db", "create view v_pub as select id from base_t")
+			createViewInDB(t, ctx, sqlCN0, "se_race_db", "create view v_pub as select id from base_t")
 			waitForAuthCatalogReplay(t, ctx, cluster)
 
 			admissionKey := encodeMoTablesLockKey(catalog.System_Account, catalog.MO_CATALOG, catalog.MO_PUBS)

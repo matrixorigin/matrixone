@@ -760,7 +760,7 @@ func (builder *QueryBuilder) remapWindowClause(
 	return nil
 }
 
-// if join cond is a=b and a=c, we can remove a=c to improve join performance
+// Remove join equalities implied by previously retained equalities.
 func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2]int32]int, colGroup []int) []int {
 	if builder.optimizerHints != nil && builder.optimizerHints.removeRedundantJoinCond != 0 {
 		return colGroup
@@ -806,25 +806,26 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 	// Copy only referenced groups, so a chain of MARK joins doesn't copy
 	// every earlier input at each step. Path compression below is local.
 	localRoots := make(map[int]int)
-	groupFor := func(col *plan.ColRef) int {
+	groupFor := func(col *plan.ColRef) (int, bool) {
 		key := [2]int32{col.RelPos, col.ColPos}
 		if id, ok := colMap[key]; ok {
-			return id
+			return id, true
 		}
 		id := len(colGroup)
-		if root, ok := inputMap[key]; ok {
+		root, inherited := inputMap[key]
+		if inherited {
 			for parentColGroup[root] != root {
 				root = parentColGroup[root]
 			}
 			if local, ok := localRoots[root]; ok {
 				colMap[key] = local
-				return local
+				return local, true
 			}
 			localRoots[root] = id
 		}
 		colMap[key] = id
 		colGroup = append(colGroup, id)
-		return id
+		return id, inherited
 	}
 
 	newOnList := make([]*plan.Expr, 0)
@@ -834,14 +835,17 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 				leftcol := exprf.Args[0].GetCol()
 				rightcol := exprf.Args[1].GetCol()
 				if leftcol != nil && rightcol != nil {
-					left, right := groupFor(leftcol), groupFor(rightcol)
+					left, leftKnown := groupFor(leftcol)
+					right, rightKnown := groupFor(rightcol)
 					for colGroup[left] != colGroup[colGroup[left]] {
 						colGroup[left] = colGroup[colGroup[left]]
 					}
 					for colGroup[right] != colGroup[colGroup[right]] {
 						colGroup[right] = colGroup[colGroup[right]]
 					}
-					if colGroup[left] == colGroup[right] {
+					// A new singleton group cannot prove x = x. That predicate
+					// rejects NULL (including null-extended rows) and NaN.
+					if leftKnown && rightKnown && colGroup[left] == colGroup[right] {
 						continue
 					}
 					newOnList = append(newOnList, expr)

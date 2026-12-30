@@ -521,6 +521,9 @@ func (e *Engine) Create(ctx context.Context, name string, op client.TxnOperator)
 		op:           op,
 		databaseId:   databaseId,
 		databaseName: name,
+		// Database() returns this entry until commit. A view created
+		// in this transaction must already see a subscription as such.
+		databaseType: typ,
 	})
 	return nil
 }

@@ -255,7 +255,7 @@ func (job *checkpointJob) doGlobalCheckpoint(
 
 // collectGlobalCheckpoint merges the checkpoints up to predecessorEnd. If they
 // do not cover everything, or cannot be merged, it visits every table instead
-// and returns merged = 0.
+// and returns merged = 0. That is an error if not all tables are open.
 func (job *checkpointJob) collectGlobalCheckpoint(
 	predecessorEnd, end types.TS,
 	interval time.Duration,
@@ -263,7 +263,7 @@ func (job *checkpointJob) collectGlobalCheckpoint(
 	ctx, runner := job.executor.ctx, job.executor.runner
 	if checkpoints := checkpointChain(runner.store.GetAllCheckpoints(), predecessorEnd); checkpoints != nil {
 		data, err = logtail.MergeCheckpoints(ctx, end, interval, checkpoints, runner.catalog, runner.rt.Fs)
-		if err == nil || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil || runner.catalog.HasUnloadedTables() {
 			return data, len(checkpoints), err
 		}
 		logutil.Warn("GCKP-Merge-Failed", zap.String("end", end.ToString()), zap.Error(err))
@@ -273,8 +273,10 @@ func (job *checkpointJob) collectGlobalCheckpoint(
 }
 
 // checkpointChain returns the checkpoints that cover all changes up to end:
-// at most one global checkpoint, and the incremental ones after it. It returns
+// at most one global or compacted checkpoint, and the incremental ones after it. It returns
 // nil if there is a gap.
+//
+// If end is empty, it returns the longest such list.
 func checkpointChain(entries []*CheckpointEntry, end types.TS) (chain []logtail.CheckpointLocation) {
 	var next types.TS
 	for i, entry := range entries {
@@ -282,10 +284,17 @@ func checkpointChain(entries []*CheckpointEntry, end types.TS) (chain []logtail.
 		switch {
 		case i == 0 && entry.GetType() == ET_Global:
 			next = entry.GetEnd()
+		case i == 0 && entry.IsCompact() && start.IsEmpty():
+			// Unlike a global checkpoint, it includes its end.
+			entryEnd := entry.GetEnd()
+			next = entryEnd.Next()
 		case entry.IsIncremental() && start.Equal(&next):
 			entryEnd := entry.GetEnd()
 			next = entryEnd.Next()
 		default:
+			if end.IsEmpty() {
+				return chain
+			}
 			return nil
 		}
 		chain = append(chain, logtail.CheckpointLocation{Version: entry.GetVersion(), Location: entry.GetLocation()})
@@ -293,7 +302,45 @@ func checkpointChain(entries []*CheckpointEntry, end types.TS) (chain []logtail.
 			return chain
 		}
 	}
+	if end.IsEmpty() {
+		return chain
+	}
 	return nil
+}
+
+// CheckpointsUpTo returns checkpoints that together have all changes up to end,
+// and none after it. It returns nil if there are none.
+func (r *runner) CheckpointsUpTo(end types.TS) []logtail.CheckpointLocation {
+	r.store.RLock()
+	global, compacted := r.store.MaxFinishedGlobalCheckpointLocked(), r.store.compacted.Load()
+	incrementals := r.store.incrementals.Copy().Items()
+	r.store.RUnlock()
+	for _, base := range []*CheckpointEntry{global, compacted, nil} {
+		var entries []*CheckpointEntry
+		var next types.TS
+		if base != nil {
+			entries = append(entries, base)
+			if next = base.GetEnd(); base.IsGlobal() && next.Equal(&end) {
+				// It is the last one that GC scanned.
+				return []logtail.CheckpointLocation{{Version: base.GetVersion(), Location: base.GetLocation()}}
+			}
+		}
+		for _, entry := range incrementals {
+			if start := entry.GetStart(); entry.IsFinished() && start.GE(&next) {
+				entries = append(entries, entry)
+			}
+		}
+		if chain := checkpointChain(entries, end); chain != nil {
+			return chain
+		}
+	}
+	return nil
+}
+
+// FinishedCheckpoints returns the checkpoints that together have all changes up
+// to the end of the last finished one.
+func (r *runner) FinishedCheckpoints() []logtail.CheckpointLocation {
+	return checkpointChain(r.store.GetAllCheckpoints(), types.TS{})
 }
 
 // resolveICKPTableIDPredecessor pins the newest authoritative, finished
