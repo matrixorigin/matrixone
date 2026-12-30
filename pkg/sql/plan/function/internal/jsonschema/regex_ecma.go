@@ -33,8 +33,9 @@ const (
 
 // RegexTranslation is the output of parsing and translating a schema regex.
 type RegexTranslation struct {
-	Status     RegexStatus
-	Translated string
+	Status       RegexStatus
+	Translated   string
+	programBytes int // expanded RE2 instructions and character tables
 }
 
 const (
@@ -133,12 +134,17 @@ func TranslateMySQLRegex(pat string) RegexTranslation {
 			Translated: b.String(),
 		}
 	}
+	programBytes := re2ProgramBytes(ast)
+	if programBytes > MaxSchemaBytes {
+		return RegexTranslation{Status: RegexStatusBudgetExceeded}
+	}
 	var b strings.Builder
 	b.Grow(len(pat) + 32)
 	emitRE2(&b, ast)
 	return RegexTranslation{
-		Status:     RegexStatusValidTier1,
-		Translated: b.String(),
+		Status:       RegexStatusValidTier1,
+		Translated:   b.String(),
+		programBytes: int(programBytes),
 	}
 }
 
@@ -650,6 +656,37 @@ func (p *ecmaParser) resolveBackrefs(n *regexNode) RegexStatus {
 
 // --- RE2 Emitter (Tier 1) ---
 
+// RE2 lowers counted repeats into copies of their operand. Bound that work
+// before regexp.Compile expands it. Each instruction reserves 96 bytes for
+// syntax.Inst, slice growth and rune/prefix storage. Saturate at each node
+// so even nested repeats cannot overflow the estimate.
+func re2ProgramBytes(n *regexNode) int64 {
+	const inst int64 = 96
+	var size int64
+	switch n.kind {
+	case rnRepeat:
+		copies := max(1, n.minRepeat, n.maxRepeat)
+		size = int64(copies) * (re2ProgramBytes(n.child) + inst)
+	case rnGroup:
+		size = re2ProgramBytes(n.child)
+		if n.capturing {
+			size += 2 * inst
+		}
+	case rnConcat, rnAlt:
+		for _, child := range n.children {
+			size += re2ProgramBytes(child)
+			if n.kind == rnAlt {
+				size += inst
+			}
+		}
+	case rnCharClass:
+		size = inst + 64*int64(len(n.ccItems))
+	default:
+		size = inst
+	}
+	return min(size, MaxSchemaBytes+1)
+}
+
 func emitRE2(b *strings.Builder, n *regexNode) {
 	switch n.kind {
 	case rnEmpty:
@@ -800,7 +837,9 @@ func emitRegexp2(b *strings.Builder, n *regexNode) {
 }
 
 func emitRegexp2Rune(b *strings.Builder, r rune) {
-	if r < 0x20 || r == 0x7f {
+	// A decoded digit after a numeric backreference would extend the
+	// reference (or turn it into an octal escape) in the emitted pattern.
+	if r < 0x20 || r == 0x7f || ('0' <= r && r <= '9') {
 		emitHexEscape2(b, r)
 		return
 	}

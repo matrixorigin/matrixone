@@ -343,22 +343,18 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 	if err := c.budget.chargeNode(); err != nil {
 		return nil, err
 	}
-	uriPtr := c.index.uris[internalPtr]
-	if uriPtr == "" {
-		uriPtr = "#"
+	indexed := c.index.nodes[internalPtr]
+	if indexed == nil || indexed.value.Kind() != KindObject {
+		// A scalar is typeless. Do not retain its (potentially long) path.
+		return &schemaNode{}, nil
 	}
-	ownedURI := strings.Clone(uriPtr)
-	if err := c.budget.chargeBytes(len(ownedURI)); err != nil {
+	node := &schemaNode{}
+	c.memo[internalPtr] = node
+	val := indexed.value
+	if err := c.budget.chargeBytes(len(indexed.uriPointer)); err != nil {
 		return nil, err
 	}
-	node := &schemaNode{pointer: ownedURI}
-	c.memo[internalPtr] = node
-
-	val, exists := c.index.values[internalPtr]
-	if !exists || val.Kind() != KindObject {
-		// D1: non-object subschema compiles as typeless (matches all values).
-		return node, nil
-	}
+	node.pointer = indexed.uriPointer
 
 	// String $ref replaces sibling keywords in Draft 4 (D7).
 	if targetPtr, isRef := c.index.refs[internalPtr]; isRef {
@@ -836,6 +832,9 @@ func (c *schemaCompiler) compilePattern(raw string) (RegexMatcher, error) {
 	case RegexStatusBudgetExceeded:
 		return nil, errCompileBudgetExceeded
 	case RegexStatusValidTier1:
+		if err := c.budget.chargeBytes(tr.programBytes); err != nil {
+			return nil, err
+		}
 		m, est, err := c.regexCompiler.CompileRegex(tr.Translated, RegexTier1)
 		if err != nil {
 			return nil, err

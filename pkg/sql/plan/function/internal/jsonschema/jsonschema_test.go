@@ -654,3 +654,65 @@ func TestLargeStringDocumentDoesNotTripAuxBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, res.Valid)
 }
+
+func TestRegexBackrefLiteralBoundary(t *testing.T) {
+	defer regexp2.StopTimeoutClock()
+	ctx := context.Background()
+	for _, suffix := range []string{`\x32`, `\u0032`} {
+		tr := TranslateMySQLRegex(`^(a)\1` + suffix + "$")
+		require.Equal(t, RegexStatusValidTier2, tr.Status)
+		m, _, err := testTier2Compiler{}.CompileRegex(tr.Translated, RegexTier2)
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			subject string
+			want    bool
+		}{{"aa2", true}, {"a\n", false}} {
+			got, err := m.Match(ctx, nil, []byte(tc.subject))
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got, tr.Translated)
+		}
+	}
+}
+
+func TestRegexExpansionBudget(t *testing.T) {
+	pat := `{"pattern":"(?:` + strings.Repeat("a", 64) + `){1000}"}`
+	ctx := context.Background()
+	one, err := Compile(ctx, "json_schema_valid", parseTestJSON(t, pat), nil)
+	require.NoError(t, err)
+	require.Greater(t, one.EstimatedBytes(), 4<<20)
+	group := `{"allOf":[` + strings.Repeat(pat+",", 15) + pat + "]}"
+	_, err = Compile(ctx, "json_schema_valid", parseTestJSON(t, group), nil)
+	require.ErrorContains(t, err, errCompileBudgetExceeded.Error())
+}
+
+func TestSchemaIndexPathBudget(t *testing.T) {
+	ctx := context.Background()
+	// A long, percent-encoded parent is shared by all array elements.
+	key := strings.Repeat(" ", 1024)
+	root := parseTestJSON(t, `{"`+key+`":[`+strings.Repeat("{},", 4095)+`{}]}`)
+	_, err := indexSchemaValue(ctx, root)
+	require.ErrorIs(t, err, errCompileBudgetExceeded)
+
+	// Scalar leaves do not require index entries, but refs must still resolve.
+	root = parseTestJSON(t, `{"`+key+`":[`+strings.Repeat("0,", 4095)+`0],"$ref":"#/`+key+`/4095"}`)
+	_, err = Compile(ctx, "json_schema_valid", root, nil)
+	require.NoError(t, err)
+}
+
+func TestUniqueItemsAuxBudget(t *testing.T) {
+	ctx := context.Background()
+	obj, err := Compile(ctx, "json_schema_valid", parseTestJSON(t, `{"uniqueItems":true}`), nil)
+	require.NoError(t, err)
+	doc := parseTestJSON(t, `[1,2,3,1]`)
+	for _, limit := range []int64{63, 64} {
+		wb := &workBudget{visitsLeft: 100, equalityLeft: 100, auxBytesCap: limit}
+		violation, err := validateArray(ctx, obj.root, doc, nil, true, wb, nil)
+		if limit == 63 {
+			require.ErrorIs(t, err, errAuxMemoryBudgetExceeded)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, "uniqueItems", violation.Keyword)
+			require.Equal(t, "#/3", violation.DocumentLocation)
+		}
+	}
+}

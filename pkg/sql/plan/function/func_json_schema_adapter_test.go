@@ -424,6 +424,15 @@ func TestJsonSchemaConstCacheOversizedNotRetained(t *testing.T) {
 	require.True(t, s, info)
 	require.False(t, op.hasCached)
 	require.Zero(t, op.retainedBytes())
+
+	// Small source, large expanded RE2 program. It can be evaluated but
+	// must not survive in the constant-schema cache.
+	pattern := `{"pattern":"(?:` + strings.Repeat("a", 64) + `){1000}"}`
+	compiled, err := op.compileOrReuseConst(proc.Ctx, []byte(pattern), true)
+	require.NoError(t, err)
+	require.Greater(t, compiled.EstimatedBytes(), jsonSchemaCacheMaxTotalBytes)
+	require.False(t, op.hasCached)
+	require.Zero(t, op.retainedBytes())
 }
 
 func TestJsonSchemaMalformedStoredBinaryRejected(t *testing.T) {

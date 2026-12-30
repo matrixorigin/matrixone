@@ -301,11 +301,19 @@ func validateArray(
 	needElemLoop := node.hasItemList || node.hasItemTuple || node.uniqueItems
 
 	if needElemLoop && n > 0 {
-		var seen map[uint64][]int
-		var seenElems []Value
+		// A fixed-size table uses exactly 16 bytes per item. Each entry
+		// doubles as a bucket head and a link in its own hash chain.
+		// Indices are one-based so zero is the end of a chain.
+		type uniqueEntry struct {
+			hash       uint64
+			head, next uint32
+		}
+		var seen []uniqueEntry
 		if node.uniqueItems {
-			seen = make(map[uint64][]int, min(n, 64))
-			seenElems = make([]Value, 0, min(n, 64))
+			if err := wb.chargeAuxBytes(int64(n) * 16); err != nil {
+				return nil, err
+			}
+			seen = make([]uniqueEntry, n)
 		}
 		var idxBuf [24]byte
 
@@ -349,15 +357,26 @@ func validateArray(
 			// 2. Interleaved uniqueItems check immediately after element i
 			//    (verified Phase 0: order_items_vs_unique_interleaved reports uniqueItems at #/1).
 			if node.uniqueItems {
-				if err := wb.chargeAuxBytes(48); err != nil {
-					return nil, err
-				}
 				h, err := hashValue(ctx, elem, 1, wb)
 				if err != nil {
 					return nil, err
 				}
-				for _, prevIdx := range seen[h] {
-					eq, err := valuesEqual(ctx, elem, seenElems[prevIdx], 1, wb)
+				bucket := &seen[h%uint64(n)]
+				for pos := bucket.head; pos != 0; pos = seen[pos-1].next {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					if err := wb.chargeEquality(1); err != nil {
+						return nil, err
+					}
+					if seen[pos-1].hash != h {
+						continue
+					}
+					prev, err := doc.ArrayElem(int(pos - 1))
+					if err != nil {
+						return nil, err
+					}
+					eq, err := valuesEqual(ctx, elem, prev, 1, wb)
 					if err != nil {
 						return nil, err
 					}
@@ -365,9 +384,8 @@ func validateArray(
 						return makeViolationWithChild("uniqueItems", node.pointer, docPath, idxToken, needReport), nil
 					}
 				}
-				pos := len(seenElems)
-				seenElems = append(seenElems, elem)
-				seen[h] = append(seen[h], pos)
+				seen[i].hash, seen[i].next = h, bucket.head
+				bucket.head = uint32(i + 1)
 			}
 		}
 	}

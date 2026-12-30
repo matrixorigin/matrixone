@@ -68,11 +68,6 @@ func pointerChildString(parent string, token []byte) string {
 	return string(buf)
 }
 
-func pointerChildIndex(parent string, index int) string {
-	var numBuf [24]byte
-	return pointerChildString(parent, strconv.AppendInt(numBuf[:0], int64(index), 10))
-}
-
 func buildDocPointer(tokens [][]byte) string {
 	if len(tokens) == 0 {
 		return "#"

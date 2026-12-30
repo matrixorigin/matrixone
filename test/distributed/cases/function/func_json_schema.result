@@ -369,6 +369,9 @@ json_schema_valid({"type":"string","pattern":"^([a-z]+)-\\\\1$"}, "ab-ab")
 select json_schema_valid('{"type":"string","pattern":"^([a-z]+)-\\\\1$"}', '"ab-cd"');
 json_schema_valid({"type":"string","pattern":"^([a-z]+)-\\\\1$"}, "ab-cd")
 0
+select json_schema_valid('{"pattern":"^(a)\\\\1\\\\x32$"}', '"aa2"') as escaped_digit, json_schema_valid('{"pattern":"^(a)\\\\1\\\\x32$"}', '"a\\n"') as octal_mismatch;
+escaped_digit	octal_mismatch
+1	0
 select json_schema_valid('{"type":"object","patternProperties":{"^(?=a).*":{"type":"integer"}}}', '{"abc":1,"def":"ok"}');
 json_schema_valid({"type":"object","patternProperties":{"^(?=a).*":{"type":"integer"}}}, {"abc":1,"def":"ok"})
 1
@@ -384,6 +387,15 @@ json_schema_validation_report({"type":"object","properties":{"a":{"type":"string
 select json_schema_validation_report('{"type":"object","dependencies":{"a":["b"]}}', '{"a":1}');
 json_schema_validation_report({"type":"object","dependencies":{"a":["b"]}}, {"a":1})
 {"document-location": "#", "reason": "The JSON document location '#' failed requirement 'dependencies' at JSON Schema location '#'", "schema-failed-keyword": "dependencies", "schema-location": "#", "valid": false}
+drop table if exists json_schema_legacy;
+create table json_schema_legacy (id int primary key, s varchar(100), doc json, old_flag bool, old_report json);
+insert into json_schema_legacy values (1, '{"type":"integer"}', '1.0', true, '{"valid":true}'), (2, '{"enum":[9007199254740993]}', '9007199254740992', true, '{"valid":true}'), (3, '{"enum":[9007199254740993]}', '9007199254740993', true, '{"valid":true}');
+select id, old_flag, old_report, json_schema_valid(s,doc) as current_flag, json_schema_validation_report(s,doc) as current_report from json_schema_legacy order by id;
+id	old_flag	old_report	current_flag	current_report
+1	1	{"valid": true}	0	{"document-location": "#", "reason": "The JSON document location '#' failed requirement 'type' at JSON Schema location '#'", "schema-failed-keyword": "type", "schema-location": "#", "valid": false}
+2	1	{"valid": true}	0	{"document-location": "#", "reason": "The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'", "schema-failed-keyword": "enum", "schema-location": "#", "valid": false}
+3	1	{"valid": true}	1	{"valid": true}
+drop table json_schema_legacy;
 drop view if exists json_schema_v;
 drop table if exists json_schema_ctas;
 drop table if exists json_schema_persisted;
@@ -413,6 +425,21 @@ select id, ok from json_schema_v order by id;
 id	ok
 1	1
 2	0
+insert into json_schema_persisted (id, doc) values (3, '[]');
+constraint violation: Check constraint 'chk_doc_obj' is violated
+update json_schema_persisted set doc = '[]' where id = 1;
+constraint violation: Check constraint 'chk_doc_obj' is violated
+update json_schema_persisted set doc = '{"n":9223372036854775807}' where id = 2;
+alter table json_schema_persisted drop index idx_is_valid;
+alter table json_schema_persisted add index idx_is_valid (is_valid);
+select id, is_valid, is_valid_v from json_schema_persisted where is_valid = true order by id;
+id	is_valid	is_valid_v
+1	1	1
+2	1	1
+select id, ok from json_schema_v order by id;
+id	ok
+1	1
+2	1
 drop view json_schema_v;
 drop table json_schema_ctas;
 drop table json_schema_persisted;

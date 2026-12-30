@@ -17,6 +17,7 @@ package jsonschema
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,7 +64,6 @@ type PreflightStats struct {
 type schemaIndexNode struct {
 	value                      Value
 	uriPointer                 string
-	containment                []string
 	edges                      []string
 	refEdgePositions           map[int]struct{}
 	evaluationEdges            []string
@@ -72,11 +72,9 @@ type schemaIndexNode struct {
 }
 
 type schemaIndex struct {
-	nodes  map[string]*schemaIndexNode
-	values map[string]Value
-	uris   map[string]string
-	refs   map[string]string // source internal pointer -> target internal pointer
-	stats  PreflightStats
+	nodes map[string]*schemaIndexNode
+	refs  map[string]string // source internal pointer -> target internal pointer
+	stats PreflightStats
 }
 
 func wrapSchemaError(ctx context.Context, fnName string, err error) error {
@@ -120,9 +118,7 @@ func isContainerKind(k Kind) bool {
 
 func indexSchemaValue(ctx context.Context, root Value) (*schemaIndex, error) {
 	index := &schemaIndex{
-		nodes:  make(map[string]*schemaIndexNode),
-		values: make(map[string]Value),
-		uris:   make(map[string]string),
+		nodes: make(map[string]*schemaIndexNode),
 	}
 	type pending struct {
 		pointer      string
@@ -131,6 +127,9 @@ func indexSchemaValue(ctx context.Context, root Value) (*schemaIndex, error) {
 		depth        int
 		baseExternal bool
 	}
+	// Only containers can be schema nodes. Bound both internal and report
+	// paths before pushing children, including siblings still on the stack.
+	pathBudget := newCompileBudget()
 	stack := []pending{{pointer: "#", uriPointer: "#", value: root, depth: 1}}
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -150,11 +149,6 @@ func indexSchemaValue(ctx context.Context, root Value) (*schemaIndex, error) {
 				return nil, err
 			}
 		}
-		index.values[item.pointer] = item.value
-		index.uris[item.pointer] = item.uriPointer
-		if !isContainerKind(item.value.Kind()) {
-			continue
-		}
 		index.stats.NodeVisits++
 		if index.stats.NodeVisits > MaxSchemaNodes {
 			return nil, errCompileBudgetExceeded
@@ -166,91 +160,58 @@ func indexSchemaValue(ctx context.Context, root Value) (*schemaIndex, error) {
 		}
 		index.nodes[item.pointer] = node
 
-		switch item.value.Kind() {
-		case KindObject:
-			n := item.value.ObjectLen()
-			// Object keys are already strictly sorted by Value invariant.
-			node.containment = make([]string, 0, n)
-			for i := 0; i < n; i++ {
-				if i&63 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				key := item.value.ObjectKey(i)
-				child, err := item.value.ObjectVal(i)
-				if err != nil {
-					return nil, err
-				}
-				ptr := internalPointerChild(item.pointer, key)
-				uriPtr := pointerChildString(item.uriPointer, key)
-				index.values[ptr] = child
-				index.uris[ptr] = uriPtr
-				if isContainerKind(child.Kind()) {
-					node.containment = append(node.containment, ptr)
-					index.stats.EdgeVisits++
-				}
-			}
-			// Push in reverse so stack visits in deterministic ascending key order.
-			for i := n - 1; i >= 0; i-- {
-				key := item.value.ObjectKey(i)
-				child, err := item.value.ObjectVal(i)
-				if err != nil {
-					return nil, err
-				}
-				if !isContainerKind(child.Kind()) {
-					continue
-				}
-				ptr := internalPointerChild(item.pointer, key)
-				stack = append(stack, pending{
-					pointer:      ptr,
-					uriPointer:   index.uris[ptr],
-					value:        child,
-					depth:        item.depth + 1,
-					baseExternal: baseExternal,
-				})
-			}
-		case KindArray:
-			n := item.value.ArrayLen()
-			node.containment = make([]string, 0, n)
-			for i := 0; i < n; i++ {
-				if i&63 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				child, err := item.value.ArrayElem(i)
-				if err != nil {
-					return nil, err
-				}
-				ptr := internalPointerChildIndex(item.pointer, i)
-				uriPtr := pointerChildIndex(item.uriPointer, i)
-				index.values[ptr] = child
-				index.uris[ptr] = uriPtr
-				if isContainerKind(child.Kind()) {
-					node.containment = append(node.containment, ptr)
-					index.stats.EdgeVisits++
-				}
-			}
-			for i := n - 1; i >= 0; i-- {
-				child, err := item.value.ArrayElem(i)
-				if err != nil {
-					return nil, err
-				}
-				if !isContainerKind(child.Kind()) {
-					continue
-				}
-				ptr := internalPointerChildIndex(item.pointer, i)
-				stack = append(stack, pending{
-					pointer:      ptr,
-					uriPointer:   index.uris[ptr],
-					value:        child,
-					depth:        item.depth + 1,
-					baseExternal: baseExternal,
-				})
-			}
+		// Keep the same deterministic ascending traversal as the reference graph.
+		isObject := item.value.Kind() == KindObject
+		var n int
+		if isObject {
+			n = item.value.ObjectLen()
+		} else {
+			n = item.value.ArrayLen()
 		}
-		node.edges = append(node.edges, node.containment...)
+		first := len(stack)
+		for i := 0; i < n; i++ {
+			if i&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			var child Value
+			var err error
+			if isObject {
+				child, err = item.value.ObjectVal(i)
+			} else {
+				child, err = item.value.ArrayElem(i)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !isContainerKind(child.Kind()) {
+				continue
+			}
+			var num [24]byte
+			var token []byte
+			if isObject {
+				token = item.value.ObjectKey(i)
+			} else {
+				token = strconv.AppendInt(num[:0], int64(i), 10)
+			}
+			// One slash per path, at most two internal and three URI bytes
+			// per token byte. Do not allocate a wide frontier before checking.
+			if index.stats.EdgeVisits >= MaxSchemaNodes-1 {
+				return nil, errCompileBudgetExceeded
+			}
+			if err := pathBudget.chargeBytes(len(item.pointer) + len(item.uriPointer) + 2 + 5*len(token)); err != nil {
+				return nil, err
+			}
+			ptr := internalPointerChild(item.pointer, token)
+			node.edges = append(node.edges, ptr)
+			index.stats.EdgeVisits++
+			stack = append(stack, pending{
+				pointer: ptr, uriPointer: pointerChildString(item.uriPointer, token),
+				value: child, depth: item.depth + 1, baseExternal: baseExternal,
+			})
+		}
+		slices.Reverse(stack[first:])
 	}
 	return index, nil
 }
@@ -367,14 +328,11 @@ func resolveLocalSchemaRef(index *schemaIndex, raw string) (string, error) {
 	}
 
 	ptr := "#"
-	current, exists := index.values[ptr]
+	current := index.nodes[ptr].value
 	for _, tok := range tokens {
-		if !exists {
-			return "", errRefTarget
-		}
 		switch current.Kind() {
 		case KindObject:
-			_, found, err := current.ObjectLookup([]byte(tok))
+			child, found, err := current.ObjectLookup([]byte(tok))
 			if err != nil {
 				return "", err
 			}
@@ -382,7 +340,7 @@ func resolveLocalSchemaRef(index *schemaIndex, raw string) (string, error) {
 				return "", errRefTarget
 			}
 			ptr = internalPointerChild(ptr, []byte(tok))
-			current, exists = index.values[ptr]
+			current = child
 		case KindArray:
 			if !validPointerArrayIndex(tok) {
 				return "", errRefSyntax
@@ -392,7 +350,10 @@ func resolveLocalSchemaRef(index *schemaIndex, raw string) (string, error) {
 				return "", errRefTarget
 			}
 			ptr = internalPointerChildIndex(ptr, int(pos))
-			current, exists = index.values[ptr]
+			current, err = current.ArrayElem(int(pos))
+			if err != nil {
+				return "", err
+			}
 		default:
 			return "", errRefTarget
 		}
