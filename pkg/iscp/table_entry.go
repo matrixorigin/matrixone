@@ -324,17 +324,17 @@ func (t *TableEntry) markIterationPending(iter *IterationContext) error {
 
 // rollbackPending undoes only the optimistic admission. No consumer has run
 // and the claim transaction never committed, so progress is unchanged.
-func (iter *IterationContext) rollbackPending() {
-	if iter.reservation == nil {
+func (iterCtx *IterationContext) rollbackPending() {
+	if iterCtx.reservation == nil {
 		return
 	}
-	t := iter.reservation.table
+	t := iterCtx.reservation.table
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for i, name := range iter.jobNames {
-		job := t.jobs[JobKey{JobName: name, JobID: iter.jobIDs[i]}]
-		if job == nil || job.reservation != iter.reservation ||
-			job.state != ISCPJobState_Pending || job.currentLSN != iter.lsn[i] {
+	for i, name := range iterCtx.jobNames {
+		job := t.jobs[JobKey{JobName: name, JobID: iterCtx.jobIDs[i]}]
+		if job == nil || job.reservation != iterCtx.reservation ||
+			job.state != ISCPJobState_Pending || job.currentLSN != iterCtx.lsn[i] {
 			continue
 		}
 		job.reservation = nil
