@@ -2742,10 +2742,13 @@ func (ae *aggExec) batchFillFixedDistinctArgs(
 				return moerr.NewInternalErrorNoCtx(
 					"agg fillArg: too many distinct arguments")
 			}
+			before := state.distinctIndex.count
 			if err := state.distinctIndex.insert(y, plan.values[i]); err != nil {
 				return err
 			}
-			state.argCnt[y]++
+			if state.distinctIndex.count != before {
+				state.argCnt[y]++
+			}
 		}
 		return nil
 	}
