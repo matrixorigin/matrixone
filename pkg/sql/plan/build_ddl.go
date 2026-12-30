@@ -582,6 +582,14 @@ func stableViewSQLWithExpandedStarsAndSelect(
 	// aliases are applied, retaining subsequent statements byte for byte.
 	var suffix string
 	if len(stmts) > 1 {
+		// With multiple view definitions the root SQL does not identify
+		// which definition supplied the bound projection.
+		for _, stmt := range stmts[1:] {
+			switch stmt.(type) {
+			case *tree.CreateView, *tree.AlterView:
+				return viewSql, stableSelect, false
+			}
+		}
 		fragments, err := mysql.SplitSqlByStatementFragmentsWithSQLMode(ctx.GetContext(), viewSql, ctx.GetLowerCaseTableNames(), parserSQLMode)
 		if err != nil || len(fragments) == 0 || fragments[0].SQL != viewSql[fragments[0].Start:fragments[0].End] {
 			return viewSql, stableSelect, false
