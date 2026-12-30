@@ -655,3 +655,27 @@ func TestJSONDecimalDumpNested(t *testing.T) {
 	require.True(t, mustAnalyzeDumpBindings(t, compiler, fresh, recovered))
 	require.True(t, mustAnalyzeDumpBindings(t, compiler, recovered, recovered))
 }
+
+func TestJSONDecimal64FoldedDefault(t *testing.T) {
+	compiler := newTestCompiler(t, false)
+	for origin, sign := range map[string]int64{
+		`cast(cast('"-1.005"' as json) as decimal(16,2))`:                  -1,
+		`json_extract('{"p":"-1.005"}', '$.p')`:                            -1,
+		`abs(cast(json_extract('{"p":"1.005"}', '$.p') as decimal(16,2)))`: 1,
+	} {
+		ddl := "create table prc(a decimal(16,2) default (" + origin + "))"
+		fresh := mustPlanWithContext(t, t.Context(), compiler, ddl).GetDdl().GetCreateTable().TableDef
+		require.Equal(t, sign*101, fresh.Cols[0].Default.Expr.GetLit().GetDecimal64Val().GetA())
+		_, _, err := RecoverTableDumpV1Bindings(compiler, fresh)
+		require.ErrorContains(t, err, "cannot verify persisted expression bindings")
+		old, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, fresh)
+		require.NoError(t, err)
+		require.NotNil(t, old)
+		require.Equal(t, sign*100, old.Cols[0].Default.Expr.GetLit().GetDecimal64Val().GetA())
+		require.True(t, mustAnalyzeDumpBindings(t, compiler, fresh, old))
+		require.True(t, mustAnalyzeDumpBindings(t, compiler, old, old))
+		old.Cols[0].Default.Expr.GetLit().GetDecimal64Val().A += 10
+		_, err = AnalyzeTableDumpBindings(compiler, fresh, old)
+		require.ErrorContains(t, err, "cannot verify bound default")
+	}
+}

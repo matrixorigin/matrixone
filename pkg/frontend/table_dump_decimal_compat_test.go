@@ -164,3 +164,64 @@ func TestTableDumpJSONDecimalV429Payload(t *testing.T) {
 		require.True(t, proto.Equal(before, target))
 	}
 }
+
+// Frozen CREATE plans from v4.2.9 (6c05e42f9f) and pre-exact main (b7fd24e72c).
+// The fingerprint is from the v4.2.9 canonical CREATE emitter. Neither the
+// fingerprint nor the folded literal retains the original CAST overload.
+func TestTableDumpJSONDecimalFoldedDefaults(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "sql", "plan", "testdata", "json_decimal_defaults.json"))
+	require.NoError(t, err)
+	var fixtures []struct {
+		SQL, Name, Hash string
+		Release, Base   []byte
+	}
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	require.Len(t, fixtures, 3)
+	for _, fixture := range fixtures {
+		t.Run(fixture.Name, func(t *testing.T) {
+			var release, base pb.TableDef
+			require.NoError(t, release.Unmarshal(fixture.Release))
+			require.NoError(t, base.Unmarshal(fixture.Base))
+			compiler := sqlplan.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, fixture.SQL, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := sqlplan.BuildPlan(compiler, stmt, false, nil)
+			require.NoError(t, err)
+			target := built.GetDdl().GetCreateTable().TableDef
+			before := proto.Clone(target)
+			hash, err := tableDumpReleasedV1Fingerprint(target)
+			require.NoError(t, err)
+			require.Equal(t, fixture.Hash, hash)
+			fresh := target.Cols[0].Default.Expr.GetLit()
+			require.NotNil(t, fresh)
+			require.Nil(t, fresh.Src)
+			require.Equal(t, int64(100000000000000001), fresh.GetDecimal128Val().GetA())
+			require.Equal(t, int64(100000000000000000), base.Cols[0].Default.Expr.GetLit().GetDecimal128Val().GetA())
+			t.Run("v1", func(t *testing.T) {
+				recovered, _, err := sqlplan.RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
+				require.NoError(t, err)
+				require.NotNil(t, recovered)
+				require.True(t, proto.Equal(release.Cols[0].Default.Expr, recovered.Cols[0].Default.Expr))
+				_, _, err = sqlplan.RecoverTableDumpV1Bindings(compiler, target)
+				require.ErrorContains(t, err, "cannot verify persisted expression bindings")
+			})
+			for name, source := range map[string]*pb.TableDef{"release": &release, "base": &base, "fresh": target} {
+				t.Run(name, func(t *testing.T) {
+					sensitive, err := sqlplan.AnalyzeTableDumpBindings(compiler, source, source)
+					require.NoError(t, err)
+					require.True(t, sensitive)
+					payload, digest, err := tableDumpBoundExpressions(source)
+					require.NoError(t, err)
+					restored, changed, err := tableDumpRestoredExpressions(target, payload, digest)
+					require.NoError(t, err)
+					require.Equal(t, source != target, changed)
+					_, err = sqlplan.AnalyzeTableDumpBindings(compiler, target, restored)
+					require.NoError(t, err)
+					require.True(t, proto.Equal(source.Cols[0].Default.Expr, restored.Cols[0].Default.Expr))
+				})
+			}
+			require.True(t, proto.Equal(before, target))
+		})
+	}
+}
