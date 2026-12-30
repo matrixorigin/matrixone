@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -426,6 +427,101 @@ func TestPublishedViewCompileStream(t *testing.T) {
 	defer ReleaseScopes(pruned)
 	require.Len(t, pruned, 1)
 	require.Empty(t, pruned[0].PreScopes)
+}
+
+// nestedPublishedViewPlan uses distinct column order at each layer so dropping
+// a boundary projection is observable even when all columns have the same type.
+func nestedPublishedViewPlan(depth int) (*plan.Query, []plan2.PublishedViewBindingRequirement) {
+	typ := plan.Type{Id: int32(types.T_int64)}
+	slot := func(pos int32) *plan.Expr {
+		return &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}}
+	}
+	q := &plan.Query{StmtType: plan.Query_SELECT, Nodes: []*plan.Node{{NodeType: plan.Node_VALUE_SCAN}}}
+	reqs := make([]plan2.PublishedViewBindingRequirement, depth)
+	for i := range depth {
+		project := int32(len(q.Nodes))
+		sink, scan := project+1, project+2
+		first, second := int32(0), int32(1)
+		if i > 0 {
+			first, second = second, first
+		}
+		q.Nodes = append(q.Nodes,
+			&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{project - 1}, ProjectList: []*plan.Expr{slot(first), slot(second)}},
+			&plan.Node{NodeType: plan.Node_SINK, Children: []int32{project}, ProjectList: []*plan.Expr{slot(0), slot(1)}, ExtraOptions: plan2.PublishedViewStreamOption},
+			&plan.Node{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{int32(i)}, ProjectList: []*plan.Expr{slot(0), slot(1)}, ExtraOptions: plan2.PublishedViewStreamOption},
+		)
+		q.Steps = append(q.Steps, sink)
+		parent := depth - i - 2
+		reqs[parent+1] = plan2.PublishedViewBindingRequirement{
+			Parent: int32(parent), Node: -1, Step: int32(i), Consumer: scan,
+			Kind: catalog.SystemViewRel, Output: []plan.Type{typ, typ},
+		}
+	}
+	q.Steps = append(q.Steps, int32(len(q.Nodes)-1))
+	return q, reqs
+}
+
+func TestPublishedViewReusesCoordinatorMerge(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		change    func(*plan.Node)
+		wantEdges int
+	}{
+		{name: "three layers", wantEdges: 1},
+		{name: "filter", change: func(n *plan.Node) {
+			n.FilterList = []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(true)}
+		}, wantEdges: 2},
+		{name: "computed output", change: func(n *plan.Node) {
+			n.ProjectList[0] = plan2.MakePlan2Int64ConstExprWithType(1)
+		}, wantEdges: 2},
+		{name: "limit", change: func(n *plan.Node) {
+			n.Limit = plan2.MakePlan2Uint64ConstExprWithType(1)
+		}, wantEdges: 2},
+		{name: "message", change: func(n *plan.Node) {
+			n.SendMsgList = []plan.MsgHeader{{MsgTag: 42, MsgType: int32(message.MsgTopValue)}}
+		}, wantEdges: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			q, reqs := nestedPublishedViewPlan(3)
+			if tc.change != nil {
+				tc.change(q.Nodes[4])
+			}
+			streams, err := plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+			require.NoError(t, err)
+			c := &Compile{proc: proc, publishedView: &publishedViewExecution{streams: streams}}
+			c.initAnalyzeModule(q)
+			defer c.anal.release()
+			scopes, err := c.compilePlanScope(3, 9, q.Nodes)
+			require.NoError(t, err)
+			defer ReleaseScopes(scopes)
+			require.Len(t, scopes, 1)
+			scope := scopes[0]
+			if tc.change == nil {
+				// Project and scan operators retain their own analysis node and
+				// see the same slot positions as in the original pipelines.
+				op := scope.RootOp
+				for _, id := range []int{9, 7, 6, 4, 3} {
+					p, ok := op.(*projection.Projection)
+					require.True(t, ok, "expected projection for node %d, got %T", id, op)
+					require.Equal(t, id, p.GetIdx())
+					require.Equal(t, q.Nodes[id].ProjectList, p.ProjectList)
+					op = p.GetChildren(0)
+				}
+				require.IsType(t, &merge.Merge{}, op)
+				require.Equal(t, 3, op.GetOperatorBase().GetIdx())
+			}
+			var edges int
+			for len(scope.PreScopes) != 0 {
+				require.Len(t, scope.PreScopes, 1)
+				scope = scope.PreScopes[0]
+				require.IsType(t, &connector.Connector{}, scope.RootOp)
+				edges++
+			}
+			require.Equal(t, tc.wantEdges, edges)
+		})
+	}
 }
 
 func TestPublishedViewScanPlacementEstimates(t *testing.T) {

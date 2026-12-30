@@ -839,3 +839,100 @@ func TestFulltext2ExplicitScoreLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestFulltext2RepeatedMatchProjection(t *testing.T) {
+	const mHello = "match(title, body) against('hello' in boolean mode)"
+	const mWorld = "match(title, body) against('world' in boolean mode)"
+
+	collect := func(q *plan.Query) (scans []*plan.Node, proj *plan.Node, sorts []*plan.Node) {
+		var visit func(int32)
+		visit = func(id int32) {
+			n := q.Nodes[id]
+			if n.NodeType == plan.Node_PROJECT && proj == nil {
+				proj = n
+			}
+			if n.NodeType == plan.Node_SORT {
+				sorts = append(sorts, n)
+			}
+			if n.NodeType == plan.Node_FUNCTION_SCAN && n.TableDef.GetTblFunc().GetName() == fulltext2_search_func_name {
+				scans = append(scans, n)
+			}
+			for _, child := range n.Children {
+				visit(child)
+			}
+		}
+		visit(q.Steps[0])
+		return scans, proj, sorts
+	}
+
+	assertRepeatedScoreCols := func(t *testing.T, proj *plan.Node, scans []*plan.Node, sorts []*plan.Node, wantSorts int) {
+		t.Helper()
+		require.Len(t, scans, 1)
+		require.NotNil(t, proj)
+		require.Len(t, proj.ProjectList, 4)
+		idCol := proj.ProjectList[0].GetCol()
+		s1 := proj.ProjectList[2].GetCol()
+		s2 := proj.ProjectList[3].GetCol()
+		require.NotNil(t, idCol)
+		require.NotNil(t, s1)
+		require.NotNil(t, s2)
+		require.Equal(t, int32(types.T_float32), proj.ProjectList[2].Typ.Id)
+		require.Equal(t, int32(types.T_float32), proj.ProjectList[3].Typ.Id)
+		require.Equal(t, s1.RelPos, s2.RelPos)
+		require.Equal(t, s1.ColPos, s2.ColPos)
+		require.False(t, s2.RelPos == idCol.RelPos && s2.ColPos == idCol.ColPos,
+			"repeated MATCH score must not bind to unrelated column (RelPos=%d ColPos=%d)", s2.RelPos, s2.ColPos)
+		require.Len(t, sorts, wantSorts)
+		for _, s := range sorts {
+			require.Len(t, s.OrderBy, 1)
+		}
+	}
+
+	t.Run("lookup_with_where", func(t *testing.T) {
+		sql := "select ft.id, ft.title, " + mHello + " as s1, " + mHello + " as s2 from ft where " + mHello
+		p, err := runOneStmt(newFulltext2ScoreOptimizer(), t, sql)
+		require.NoError(t, err)
+		scans, proj, sorts := collect(p.GetQuery())
+		assertRepeatedScoreCols(t, proj, scans, sorts, 1)
+	})
+
+	t.Run("covered_with_where", func(t *testing.T) {
+		sql := "select ft.id, ft.base_id, " + mHello + " as s1, " + mHello + " as s2 from ft where " + mHello
+		p, err := runOneStmt(newFulltext2ScoreOptimizer(), t, sql)
+		require.NoError(t, err)
+		scans, proj, sorts := collect(p.GetQuery())
+		assertRepeatedScoreCols(t, proj, scans, sorts, 1)
+	})
+
+	t.Run("without_where_reuses_single_stream", func(t *testing.T) {
+		sql := "select ft.id, ft.title, " + mHello + " as s1, " + mHello + " as s2 from ft"
+		p, err := runOneStmt(newFulltext2ScoreOptimizer(), t, sql)
+		require.NoError(t, err)
+		scans, proj, sorts := collect(p.GetQuery())
+		assertRepeatedScoreCols(t, proj, scans, sorts, 1)
+	})
+
+	t.Run("repeated_vs_distinct_under_limit", func(t *testing.T) {
+		sameSQL := "select ft.id, ft.title, " + mHello + " as s1, " + mHello + " as s2 from ft where " + mHello + " order by s1 desc limit 2"
+		pSame, err := runOneStmt(newFulltext2ScoreOptimizer(), t, sameSQL)
+		require.NoError(t, err)
+		scansSame, projSame, sortsSame := collect(pSame.GetQuery())
+		assertRepeatedScoreCols(t, projSame, scansSame, sortsSame, 2)
+		require.NotNil(t, scansSame[0].Limit)
+		require.Equal(t, uint64(2), scansSame[0].Limit.GetLit().GetU64Val())
+
+		diffSQL := "select ft.id, ft.title, " + mHello + " as s1, " + mWorld + " as s2 from ft where " + mHello + " order by s1 desc limit 2"
+		pDiff, err := runOneStmt(newFulltext2ScoreOptimizer(), t, diffSQL)
+		require.NoError(t, err)
+		scansDiff, projDiff, _ := collect(pDiff.GetQuery())
+		require.Len(t, scansDiff, 2)
+		for _, s := range scansDiff {
+			require.Nil(t, s.Limit)
+		}
+		s1 := projDiff.ProjectList[2].GetCol()
+		s2 := projDiff.ProjectList[3].GetCol()
+		require.NotNil(t, s1)
+		require.NotNil(t, s2)
+		require.False(t, s1.RelPos == s2.RelPos && s1.ColPos == s2.ColPos)
+	})
+}
