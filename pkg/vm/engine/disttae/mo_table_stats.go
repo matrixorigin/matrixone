@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -2144,6 +2145,12 @@ func (d *dynamicCtx) alphaTask(
 	if len(tbls) == 0 {
 		return
 	}
+
+	// The TN opens these tables. Their catalog rows are sorted by account and
+	// database, so in this order it reads each catalog block once.
+	slices.SortFunc(tbls, func(a, b tablePair) int {
+		return cmp.Or(cmp.Compare(a.acc, b.acc), cmp.Compare(a.db, b.db), cmp.Compare(a.tbl, b.tbl))
+	})
 
 	for i := range tbls {
 		tbls[i].alphaOrder = orderCounter

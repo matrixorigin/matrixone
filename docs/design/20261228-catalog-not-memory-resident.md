@@ -62,6 +62,8 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.8 | The lock service keeps nothing for an account without locks | | in review |
 | 6.9 | A CN forgets the counters of idle tables without a primary key | | in review |
 | 6.10 | TN: opening a table finds its rows in memory with the primary key index, not with a scan of all catalog blocks in memory | | in review |
+| 6.11 | A restart does not search the last checkpoint for tables that the log creates | | in review |
+| 6.12 | The table statistics job opens tables in the order of the catalog, so the TN reads each catalog block once | | in review |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
