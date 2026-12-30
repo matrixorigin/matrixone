@@ -566,9 +566,12 @@ func HasExecutionSideEffects(fid int32) bool {
 // answer; callers with arguments must still check the arguments themselves.
 func EvaluationCountMatters(overloadID int64, args ...*plan.Expr) bool {
 	ov, ok := GetFunctionByIdWithoutError(overloadID)
-	if !ok || ov.HasRowScopedDiagnostics() {
-		return true
-	}
+	return !ok || ov.HasRowScopedDiagnostics() || hasObservableEvaluation(overloadID, args)
+}
+
+// hasObservableEvaluation reports effects that an isolated warning sink
+// cannot contain, such as reading a clock or advancing a sequence.
+func hasObservableEvaluation(overloadID int64, args []*plan.Expr) bool {
 	fid, index := DecodeOverloadID(overloadID)
 	if HasExecutionSideEffects(fid) || IsUserLevelLockFunctionID(fid) {
 		return true

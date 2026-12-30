@@ -655,9 +655,163 @@ d    444    d    454
 d    444    d    454
 null    null    f    666
 null    null    g    777
+prepare branch_count from 'select * from (select 1 tag, count(*) n from t17 where rid < 0 union all select 2, count(*) from t17) u where tag = ?';
+set @branch_tag = 1;
+execute branch_count using @branch_tag;
+tag    n
+1    0
+set @branch_tag = null;
+execute branch_count using @branch_tag;
+tag    n
+set @branch_tag = 2;
+execute branch_count using @branch_tag;
+tag    n
+2    10
+deallocate prepare branch_count;
+prepare branch_filters from 'select * from (select 1 tag, 10 v, count(*) n from t17 union all select 2, 20, count(*) from t17) u where tag = ? and v = ?';
+set @no_branch = 3;
+set @bad_value = 'invalid';
+execute branch_filters using @no_branch, @bad_value;
+tag    v    n
+execute branch_filters using @bad_value, @no_branch;
+invalid argument cast to int, bad value invalid
+set @value = 20;
+execute branch_filters using @branch_tag, @value;
+tag    v    n
+2    20    10
+deallocate prepare branch_filters;
+create table branch_bits(b bit(64));
+insert into branch_bits values (9223372036854775808);
+begin;
+insert into branch_bits values (9223372036854775808);
+select sum(b) as total from branch_bits having false;
+total
+select avg(b) as total from branch_bits having null;
+total
+select sum(b) as total from branch_bits having count(*) < 0;
+Data truncation: data out of range: data type uint64, (9223372036854775808 + 9223372036854775808)
+rollback;
+select sum(b) as total from branch_bits;
+total
+9223372036854775808
+drop table branch_bits;
+create table branch_src(b bigint, g int, u tinyint unsigned);
+insert into branch_src values (9223372036854775807, 1, 255);
+select sum(b+g) as total from branch_src having 0 in (1,3);
+total
+select sum(b+g) as total from branch_src having ifnull(0,0) = 1;
+total
+prepare guarded_join from 'select sum(b+g) as total from branch_src join t17 on t17.rid = branch_src.g having case when cast(? as signed) = 1 then true else false end';
+set @guard = 0;
+execute guarded_join using @guard;
+total
+set @guard = 1;
+execute guarded_join using @guard;
+Data truncation: data out of range: data type int64, (9223372036854775807 + 1)
+set @guard = null;
+execute guarded_join using @guard;
+total
+set @guard = 0;
+execute guarded_join using @guard;
+total
+deallocate prepare guarded_join;
+prepare branch_sum from 'select * from (select 1 tag, 1 n union all select 2, sum(b+g) from branch_src) u where tag = ? and n > 0';
+set @branch_tag = 1;
+execute branch_sum using @branch_tag;
+tag    n
+1    1
+set @branch_tag = null;
+execute branch_sum using @branch_tag;
+tag    n
+set @branch_tag = 2;
+execute branch_sum using @branch_tag;
+Data truncation: data out of range: data type int64, (9223372036854775807 + 1)
+begin;
+update branch_src set g = 0;
+execute branch_sum using @branch_tag;
+tag    n
+2    9223372036854775807
+rollback;
+execute branch_sum using @branch_tag;
+Data truncation: data out of range: data type int64, (9223372036854775807 + 1)
+set @branch_tag = 1;
+execute branch_sum using @branch_tag;
+tag    n
+1    1
+deallocate prepare branch_sum;
+prepare late_guard from 'select * from (select 2 tag, max(g) n from branch_src) v where n < 0 and tag = ?';
+execute late_guard using @bad_value;
+tag    n
+begin;
+update branch_src set g = -1;
+execute late_guard using @bad_value;
+invalid argument cast to int, bad value invalid
+rollback;
+deallocate prepare late_guard;
+prepare nested_sum from 'select * from (select 1 tag, 1 n union all select 2, sum(v) from (select sum(b+g) v from branch_src group by g) s) u where tag = ?';
+execute nested_sum using @branch_tag;
+tag    n
+1    1
+set @branch_tag = 2;
+execute nested_sum using @branch_tag;
+Data truncation: data out of range: data type int64, (9223372036854775807 + 1)
+deallocate prepare nested_sum;
+create table branch_dst as select * from (select 1 tag, 1 n union all select 2, sum(b+g) from branch_src) u where tag = 1 and n > 0;
+insert into branch_dst select * from (select 1 tag, 1 n union all select 2, sum(b+g) from branch_src join t17 on t17.rid = branch_src.g) u where abs(n) > 0 and tag = 1;
+select * from branch_dst;
+tag    n
+1    1
+1    1
+drop table branch_dst;
+select max(cast(u as bit(7))) as v from branch_src having false;
+v
+select max(cast(u as bit(7))) as v from branch_src having true;
+Data truncation: data out of range: data type int7, value 255
+select sum(cast(u as bit(8))) as total from branch_src having null;
+total
+select max(cast(u as double(3,1))) as v from branch_src having false;
+v
+select max(cast(u - 156 as double(3,1))) as v from branch_src having true;
+v
+99
+select max(cast(u - 155 as double(3,1))) as v from branch_src having null;
+v
+select max(cast(u - 155 as double(3,1))) as v from branch_src having true;
+Data truncation: data out of range: data type float, value '100'
+select max(cast(u - 155 as double(3,1))) as v from branch_src having count(*) < 0;
+Data truncation: data out of range: data type float, value '100'
+select max(cast(cast(b as signed) as double(3,1))) as v from branch_src having false;
+v
+select max(cast(cast(b as signed) as double(3,1))) as v from branch_src having count(*) < 0;
+Data truncation: data out of range: data type float, value '9223372036854775807'
+select count(*) as n from branch_src having cast(max(b) as double(3,1)) > 0 and false;
+Data truncation: data out of range: data type float, value '9223372036854775807'
+select count(*) as n from branch_src having false and cast(max(b) as double(3,1)) > 0;
+n
+drop table branch_src;
 drop table t17;
 select * from (select 'tb1' as name, 1 as count union all select 'tb3' as name, 3 as count union all select 'tb2' as name, 2 as count) as u order by count;
 name    count
 tb1    1
 tb2    2
 tb3    3
+SELECT
+check_id,
+status,
+check_id <> 'excluded' AS should_block
+FROM (
+SELECT
+'bronze' AS gate_name,
+'keep' AS check_id,
+CASE WHEN COUNT(*) > 0 THEN 'PASS' ELSE 'FAIL' END AS status
+FROM (SELECT 1 AS n) t
+UNION ALL
+SELECT
+'bronze',
+'excluded',
+CASE WHEN COUNT(*) >= 2 THEN 'PASS' ELSE 'FAIL' END
+FROM (SELECT 1 AS n) t
+) v
+WHERE status = 'FAIL'
+AND check_id <> 'excluded';
+check_id    status    should_block

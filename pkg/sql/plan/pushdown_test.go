@@ -47,6 +47,29 @@ type fixedProcessCompilerContext struct {
 	proc *process.Process
 }
 
+func TestAggFilterPushdownKeepsColumnFreePredicatesOnGlobalAggregate(t *testing.T) {
+	// A set branch may supply a literal for the column used by an outer filter.
+	// Neither FALSE nor UNKNOWN can eliminate the result by filtering the input.
+	for _, filter := range []*plan.Expr{
+		makePlan2BoolConstExprWithType(false),
+		makeTypedNull(plan.Type{Id: int32(types.T_bool)}),
+	} {
+		builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, false)
+		scan := &plan.Node{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{builder.genNewBindTag()}}
+		agg := &plan.Node{
+			NodeType:    plan.Node_AGG,
+			Children:    []int32{0},
+			BindingTags: []int32{builder.genNewBindTag(), builder.genNewBindTag()},
+		}
+		builder.qry.Nodes = []*plan.Node{scan, agg}
+
+		_, residual := builder.pushdownFilters(1, []*plan.Expr{filter}, false)
+		require.Empty(t, residual)
+		require.Empty(t, scan.FilterList)
+		require.Equal(t, []*plan.Expr{filter}, agg.FilterList)
+	}
+}
+
 func TestSetFilterPushdownKeepsVolatilePredicateAboveSet(t *testing.T) {
 	ctx := NewMockCompilerContext(true)
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)

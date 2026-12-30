@@ -20,11 +20,26 @@ import "github.com/matrixorigin/matrixone/pkg/pb/plan"
 // value without per-row diagnostics for a scan, matching the planner's
 // index-filter and zonemap admission rules.
 func IsRuntimeConstant(expr *plan.Expr) bool {
+	return isRuntimeConstant(expr, false)
+}
+
+// CanProbeRuntimeConstant permits a row-independent expression to be tested
+// with the current bindings and an isolated warning sink. On a warning or
+// error the caller must leave evaluation to the original operator.
+func CanProbeRuntimeConstant(expr *plan.Expr) bool {
+	return isRuntimeConstant(expr, true)
+}
+
+func isRuntimeConstant(expr *plan.Expr, probe bool) bool {
 	if expr == nil {
 		return false
 	}
 	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_Vec, *plan.Expr_T:
+	case *plan.Expr_Lit:
+		return !probe || exprImpl.Lit != nil && exprImpl.Lit.Src == nil
+	case *plan.Expr_V:
+		return !probe
+	case *plan.Expr_P, *plan.Expr_Vec, *plan.Expr_T:
 		return true
 
 	case *plan.Expr_F:
@@ -32,11 +47,18 @@ func IsRuntimeConstant(expr *plan.Expr) bool {
 			return false
 		}
 		f, exists := GetFunctionByIdWithoutError(exprImpl.F.Func.GetObj())
-		if !exists || f.CannotFold() || f.HasRowScopedDiagnostics() || MayWarnOnIntegerCast(exprImpl.F) {
+		if !exists || f.CannotFold() {
+			return false
+		}
+		if probe {
+			if hasObservableEvaluation(exprImpl.F.Func.Obj, exprImpl.F.Args) {
+				return false
+			}
+		} else if f.HasRowScopedDiagnostics() || MayWarnOnIntegerCast(exprImpl.F) {
 			return false
 		}
 		for _, subExpr := range exprImpl.F.Args {
-			if !IsRuntimeConstant(subExpr) {
+			if !isRuntimeConstant(subExpr, probe) {
 				return false
 			}
 		}
@@ -47,7 +69,7 @@ func IsRuntimeConstant(expr *plan.Expr) bool {
 			return false
 		}
 		for _, subExpr := range exprImpl.List.List {
-			if !IsRuntimeConstant(subExpr) {
+			if !isRuntimeConstant(subExpr, probe) {
 				return false
 			}
 		}
