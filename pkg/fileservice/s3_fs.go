@@ -1722,10 +1722,27 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 		}
 		return err
 	}
+	// Only uncached TN data merges opt in. Read the first range normally:
+	// it establishes the offset past which a 416 means a short object.
+	pair := apart && vector.Policy == SkipAllCache|SplitExpensiveRanges &&
+		len(groups) >= 3 && s.SupportsReadCancellation()
 	validated := int64(math.MaxInt64)
-	for gi, g := range groups {
+	for gi := 0; gi < len(groups); gi++ {
+		g := groups[gi]
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if pair && gi+1 < len(groups) {
+			i, j := g.entries[0], groups[gi+1].entries[0]
+			if vector.Entries[i].Offset > validated {
+				if ok, err := s.tryMergeReadPair(ctx, vector, i, j); ok {
+					if err != nil {
+						return err
+					}
+					gi++
+					continue
+				}
+			}
 		}
 		if streams(g) && !grant.taken {
 			if err := grant.acquire(ctx, int64(len(groups)-gi)); err != nil {
@@ -1765,6 +1782,58 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 		}
 	}
 	return nil
+}
+
+// Limit speculation across all TN merges in this process, in addition to the
+// object server's normal request admission. Never wait for a lookahead slot.
+var mergeReadAhead = make(chan struct{}, 4)
+
+// tryMergeReadPair overlaps two already planned GETs. Only raw bytes for the
+// second range are fetched off-thread: decoders, destinations and errors must
+// still be processed in offset order. Neither range can lower validated.
+func (s *S3FS) tryMergeReadPair(ctx context.Context, v *IOVector, i, j int) (bool, error) {
+	a, b := &v.Entries[i], &v.Entries[j]
+	if a.streams() || b.streams() || a.Size <= 0 || b.Size <= 0 ||
+		b.Size > 1<<20 || b.Data != nil || b.readAtMost || b.Offset > math.MaxInt64-b.Size {
+		return false, nil
+	}
+	select {
+	case mergeReadAhead <- struct{}{}:
+	default:
+		return false, nil
+	}
+	defer func() { <-mergeReadAhead }()
+
+	next := IOVector{FilePath: v.FilePath, Policy: v.Policy,
+		Entries: []IOEntry{{Offset: b.Offset, Size: b.Size}}}
+	child, cancel := context.WithCancel(WithoutReadWaitTracking(ctx))
+	done := make(chan struct{})
+	var nextErr error
+	go func() {
+		defer close(done)
+		nextErr = s.read(child, &next, true, true)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	first := IOVector{FilePath: v.FilePath, Policy: v.Policy, Entries: v.Entries[i : i+1]}
+	if err := s.read(ctx, &first, true, true); err != nil {
+		return true, err
+	}
+	wait := ReadWaitTrackerFromContext(ctx)
+	start := wait.Start()
+	<-done
+	wait.Stop(start)
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	if nextErr != nil {
+		return true, nextErr
+	}
+	b.borrowData(next.Entries[0].Data)
+	return true, b.setCachedData(ctx, s)
 }
 
 // readStream reads the streamed entry of vector not done by streams of its bytes: one
