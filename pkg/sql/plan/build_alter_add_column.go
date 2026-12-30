@@ -70,6 +70,7 @@ func AddColumn(
 	// other charset declarations, as with CREATE TABLE.
 	if !isEnumOrSetPlanType(&colType) {
 		applyColumnCharset(&colType, specNewColumn.Attributes)
+		applyAlterTextDefault(ctx.GetContext(), tableDef, &colType, specNewColumn.Attributes)
 	}
 	if err = checkTypeCapSize(ctx.GetContext(), &colType, newColName); err != nil {
 		return err

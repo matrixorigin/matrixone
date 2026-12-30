@@ -31,17 +31,18 @@ import (
 
 // replica tn shard replica.
 type replica struct {
-	rt           runtime.Runtime
-	logger       *log.MOLogger
-	shard        metadata.TNShard
-	service      service.TxnService
-	serviceC     chan struct{}
-	startedC     chan struct{}
-	createCtx    context.Context
-	cancelCreate context.CancelFunc
-	startedOnce  sync.Once
-	closeOnce    sync.Once
-	closeErr     error
+	rt            runtime.Runtime
+	logger        *log.MOLogger
+	shard         metadata.TNShard
+	service       service.TxnService
+	serviceC      chan struct{}
+	startedC      chan struct{}
+	storeStopping <-chan struct{}
+	createCtx     context.Context
+	cancelCreate  context.CancelFunc
+	startedOnce   sync.Once
+	closeOnce     sync.Once
+	closeErr      error
 
 	mu struct {
 		sync.RWMutex
@@ -196,12 +197,12 @@ func (r *replica) started() bool {
 }
 
 func (r *replica) handleLocalRequest(ctx context.Context, request *txn.TxnRequest, response *txn.TxnResponse) error {
+	prepareResponse(request, response)
 	lease, err := r.acquireService(ctx)
 	if err != nil {
 		return err
 	}
 	defer lease.release()
-	prepareResponse(request, response)
 
 	return moerr.NewNotSupportedf(lease.ctx, "unknown txn request method: %s", request.Method.String())
 }
@@ -213,22 +214,33 @@ func (r *replica) waitStarted(ctx context.Context) error {
 	if err := context.Cause(r.createCtx); err != nil {
 		return err
 	}
+	// Only interrupt startup waits. A ready replica must still serve
+	// calls admitted before the store closed its gates.
 	select {
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	case <-r.createCtx.Done():
-		return context.Cause(r.createCtx)
 	case <-r.startedC:
-		if err := context.Cause(ctx); err != nil {
-			return err
-		}
-		r.mu.RLock()
-		defer r.mu.RUnlock()
-		if r.mu.cancelled {
+	default:
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-r.createCtx.Done():
+			return context.Cause(r.createCtx)
+		case <-r.storeStopping:
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
 			return context.Canceled
+		case <-r.startedC:
 		}
-		return r.mu.startErr
 	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.mu.cancelled {
+		return context.Canceled
+	}
+	return r.mu.startErr
 }
 
 // acquireService pins the transaction service until release is called. Closing

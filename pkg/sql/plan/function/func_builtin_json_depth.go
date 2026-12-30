@@ -140,7 +140,7 @@ func JsonDepth(
 			if proc != nil && proc.Ctx != nil {
 				ctx = proc.Ctx
 			}
-			return 0, moerr.NewInvalidJSONTextInParam(ctx, 1, "json_depth")
+			return 0, jsonDocumentError(ctx, value, 1, "json_depth")
 		}
 		valueDepth, err := document.DepthWithCheck(checkCancelled)
 		if err != nil {

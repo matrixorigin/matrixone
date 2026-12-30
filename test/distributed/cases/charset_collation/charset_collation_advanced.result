@@ -221,10 +221,12 @@ INSERT INTO t_where_case VALUES (3, 'Abc123');
 INSERT INTO t_where_case VALUES (4, 'DEF456');
 SELECT COUNT(*) FROM t_where_case WHERE code = 'abc123';
 ➤ COUNT(*)[-5,64,0]  𝄀
-1
+3
 SELECT * FROM t_where_case WHERE code LIKE 'abc%' ORDER BY id;
 ➤ id[4,32,0]  ¦  code[12,-1,0]  𝄀
-2  ¦  abc123
+1  ¦  ABC123  𝄀
+2  ¦  abc123  𝄀
+3  ¦  Abc123
 CREATE TABLE t_agg_test (
 id INT,
 category VARCHAR(50),
@@ -237,25 +239,16 @@ INSERT INTO t_agg_test VALUES (4, 'Banana', 40);
 INSERT INTO t_agg_test VALUES (5, 'banana', 50);
 SELECT category, SUM(value) as total FROM t_agg_test GROUP BY category ORDER BY category;
 ➤ category[12,-1,0]  ¦  total[-5,64,0]  𝄀
-APPLE  ¦  30  𝄀
-Apple  ¦  10  𝄀
-Banana  ¦  40  𝄀
-apple  ¦  20  𝄀
-banana  ¦  50
+Apple  ¦  60  𝄀
+Banana  ¦  90
 SELECT category, AVG(value) as avg_val FROM t_agg_test GROUP BY category ORDER BY category;
 ➤ category[12,-1,0]  ¦  avg_val[8,54,0]  𝄀
-APPLE  ¦  30.0  𝄀
-Apple  ¦  10.0  𝄀
-Banana  ¦  40.0  𝄀
-apple  ¦  20.0  𝄀
-banana  ¦  50.0
+Apple  ¦  20.0  𝄀
+Banana  ¦  45.0
 SELECT category, COUNT(*) as cnt FROM t_agg_test GROUP BY category ORDER BY category;
 ➤ category[12,-1,0]  ¦  cnt[-5,64,0]  𝄀
-APPLE  ¦  1  𝄀
-Apple  ¦  1  𝄀
-Banana  ¦  1  𝄀
-apple  ¦  1  𝄀
-banana  ¦  1
+Apple  ¦  3  𝄀
+Banana  ¦  2
 CREATE TABLE t_outer (
 id INT PRIMARY KEY,
 name VARCHAR(100)
@@ -267,9 +260,13 @@ name VARCHAR(100)
 INSERT INTO t_outer VALUES (1, 'Apple'), (2, 'Banana'), (3, 'Cherry');
 INSERT INTO t_inner VALUES (1, 'apple'), (2, 'BANANA');
 SELECT * FROM t_outer WHERE name IN (SELECT name FROM t_inner) ORDER BY id;
-➤ id[4,32,0]  ¦  name[12,-1,0]
+➤ id[4,32,0]  ¦  name[12,-1,0]  𝄀
+1  ¦  Apple  𝄀
+2  ¦  Banana
 SELECT * FROM t_outer WHERE EXISTS (SELECT 1 FROM t_inner WHERE t_inner.name = t_outer.name) ORDER BY id;
-➤ id[4,32,0]  ¦  name[12,-1,0]
+➤ id[4,32,0]  ¦  name[12,-1,0]  𝄀
+1  ¦  Apple  𝄀
+2  ¦  Banana
 CREATE TABLE t_having_test (
 id INT,
 category VARCHAR(50)
@@ -282,7 +279,9 @@ FROM t_having_test
 GROUP BY category
 HAVING COUNT(*) > 1
 ORDER BY category;
-➤ category[12,-1,0]  ¦  cnt[-5,64,0]
+➤ category[12,-1,0]  ¦  cnt[-5,64,0]  𝄀
+Apple  ¦  3  𝄀
+Banana  ¦  2
 CREATE TABLE t_pk_ci (
 name VARCHAR(100) PRIMARY KEY
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
@@ -333,7 +332,8 @@ SELECT * FROM v_upper ORDER BY id;
 2  ¦  BANANA  𝄀
 3  ¦  CHERRY
 SELECT * FROM v_filter;
-➤ id[4,32,0]  ¦  name[12,-1,0]
+➤ id[4,32,0]  ¦  name[12,-1,0]  𝄀
+1  ¦  Apple
 CREATE TABLE t_prepare (
 id INT PRIMARY KEY,
 name VARCHAR(100)
@@ -399,12 +399,14 @@ data VARCHAR(100)
 INSERT INTO t_trailing_space VALUES (1, 'test');
 INSERT INTO t_trailing_space VALUES (2, 'test ');
 INSERT INTO t_trailing_space VALUES (3, 'test  ');
-SELECT * FROM t_trailing_space WHERE data = 'test' ORDER BY id;
-➤ id[4,32,0]  ¦  data[12,-1,0]  𝄀
-1  ¦  test
+SELECT id, HEX(data) AS data_hex FROM t_trailing_space WHERE data = 'test' ORDER BY id;
+➤ id[4,32,0]  ¦  data_hex[12,-1,0]  𝄀
+1  ¦  74657374  𝄀
+2  ¦  7465737420  𝄀
+3  ¦  746573742020
 SELECT COUNT(*) FROM t_trailing_space WHERE data = 'test';
 ➤ COUNT(*)[-5,64,0]  𝄀
-1
+3
 CREATE TABLE t_large_types (
 id INT PRIMARY KEY,
 text_data TEXT CHARACTER SET utf8mb4,
@@ -544,8 +546,6 @@ INSERT INTO t_delete_ci VALUES (4, 'Banana');
 DELETE FROM t_delete_ci WHERE name = 'apple';
 SELECT * FROM t_delete_ci ORDER BY id;
 ➤ id[4,32,0]  ¦  name[12,-1,0]  𝄀
-1  ¦  Apple  𝄀
-3  ¦  APPLE  𝄀
 4  ¦  Banana
 CREATE TABLE t_transaction (
 id INT PRIMARY KEY,

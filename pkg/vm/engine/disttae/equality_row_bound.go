@@ -16,6 +16,8 @@ package disttae
 
 import (
 	"context"
+	"slices"
+	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -28,12 +30,13 @@ import (
 )
 
 const (
-	equalityBoundObjects = 128
-	equalityBoundBlocks  = 512
+	equalityBoundObjects  = 128
+	equalityBoundBlocks   = 512
+	equalityDomainObjects = 32 // caps data/tombstone range comparisons
 )
 
 // BoundEqualityRows counts physical rows and those potentially matching in
-// one already subscribed snapshot. Deletions are not deducted. Zero totals
+// one already subscribed snapshot, or a tighter primary-key domain. Zero totals
 // mean the observation was unavailable.
 func (e *Engine) BoundEqualityRows(
 	ctx context.Context, op client.TxnOperator, proc *process.Process, table *plan.TableDef, column *plan.ColDef, filter *plan.Expr,
@@ -53,7 +56,11 @@ func (e *Engine) BoundEqualityRows(
 	}
 	generation := push.replayVersion.Load()
 	state, sub, ok := push.pointSamplePartition(table.DbId, table.TblId, snapshot)
-	if !ok || generation == 0 || state.ApproxDataObjectsNum() > equalityBoundObjects {
+	if !ok || generation == 0 {
+		return 0, 0
+	}
+	dataObjects := state.ApproxDataObjectsNum()
+	if dataObjects > equalityBoundObjects {
 		return 0, 0
 	}
 	matcher, ok := equalityBlockMatcher(proc, table, column, filter)
@@ -68,9 +75,26 @@ func (e *Engine) BoundEqualityRows(
 	defer iter.Close()
 
 	// This count includes old versions and can overcount persisted rows.
-	bound := uint64(state.ApproxInMemRows())
+	memoryRows := uint64(state.ApproxInMemRows())
+	bound := memoryRows
 	snapshotRows := bound
 	objects, blocks := 0, 0
+	value, useDomain := equalityDomainValue(table, column, filter, dataObjects, state.ApproxTombstoneObjectsNum())
+	domain := equalityDomain{value: value}
+	var excluded uint64
+	match := matcher
+	if useDomain {
+		// Only look inside candidate blocks. Whole-block exclusions are
+		// already counted by CachedMatchingBlockRows.
+		match = func(i int, block objectio.BlockObject) (bool, bool, error) {
+			stop, mayMatch, err := matcher(i, block)
+			if mayMatch && err == nil {
+				meta := objectio.GetColumnMeta(uint16(column.Seqnum), block)
+				excluded += domain.nonMatches(meta, block.GetRows())
+			}
+			return stop, mayMatch, err
+		}
+	}
 	for iter.Next() {
 		objects++
 		if objects > equalityBoundObjects || context.Cause(ctx) != nil {
@@ -85,16 +109,35 @@ func (e *Engine) BoundEqualityRows(
 			return 0, 0
 		}
 		snapshotRows += rows
+		var known uint64
 		count := int(obj.BlkCnt())
 		if !obj.GetAppendable() && count <= equalityBoundBlocks-blocks {
 			blocks += count
+			excluded = 0
 			if candidate, observed := objectio.CachedMatchingBlockRows(
-				ctx, obj.Location(), uint16(column.Seqnum), types.T(column.Typ.Id), count, obj.Rows(), matcher,
+				ctx, obj.Location(), uint16(column.Seqnum), types.T(column.Typ.Id), count, obj.Rows(), match,
 			); observed {
+				known = rows - candidate + excluded
 				rows = candidate
 			}
 		}
 		bound += rows
+		if useDomain && !domain.add(obj, known) {
+			useDomain = false
+			match = matcher
+		}
+	}
+	if useDomain && bound > 0 {
+		memDeletes := uint64(state.ApproxInMemTombstones())
+		if domain.prepareDiscounts(bound, memoryRows, memDeletes) &&
+			state.VisitVisibleTombstoneObjects(ctx, ts, domain.discount) == nil {
+			matches, width := domain.estimate(memoryRows, memDeletes)
+			// Costing charges at least one row, even for a zero bound.
+			if matches < width && matches <= bound &&
+				float64(max(matches, 1))*float64(snapshotRows) < float64(bound)*float64(width) {
+				bound, snapshotRows = matches, width
+			}
+		}
 	}
 	latest, latestSub, valid := push.pointSamplePartition(table.DbId, table.TblId, snapshot)
 	if !valid || latest != state || latestSub != sub || generation != push.replayVersion.Load() ||
@@ -129,4 +172,133 @@ func equalityBlockMatcher(proc *process.Process, table *plan.TableDef, column *p
 	return func(i int, b objectio.BlockObject) (bool, bool, error) {
 		return match(i, b, nil)
 	}, true
+}
+
+// A unique integer key interval can hold at most one live row per key.
+// Count guaranteed nonmatches occupying that space, even when historical
+// versions make every physical block look like a candidate. Costing only.
+type equalityDomain struct {
+	value   int64
+	lo, hi  int64
+	objects [equalityDomainObjects]domainNonMatches
+	n       int
+}
+
+type domainNonMatches struct {
+	id   types.Objectid
+	rows uint64
+}
+
+func equalityDomainValue(table *plan.TableDef, column *plan.ColDef, filter *plan.Expr, data, tombstones int) (int64, bool) {
+	if data < 1 || data > equalityDomainObjects || tombstones < 1 || tombstones > equalityDomainObjects ||
+		table.Pkey == nil || table.ClusterBy != nil || len(table.Pkey.Names) != 1 ||
+		types.T(column.Typ.Id) != types.T_int32 {
+		return 0, false
+	}
+	pos, ok := table.Name2ColIndex[table.Pkey.PkeyColName]
+	if !ok || pos < 0 || int(pos) >= len(table.Cols) || table.Cols[pos] == nil || types.T(table.Cols[pos].Typ.Id) != types.T_int32 {
+		return 0, false
+	}
+	for _, a := range filter.GetF().GetArgs() {
+		if lit := a.GetLit(); lit != nil && !lit.Isnull {
+			if v, ok := lit.Value.(*plan.Literal_I32Val); ok {
+				return int64(v.I32Val), true
+			}
+		}
+	}
+	return 0, false
+}
+
+// Each match above the minimum consumes at least (value-min) of the
+// block sum above its floor. The symmetric bound applies below the max.
+// INT sums over a block fit in int64. Absent sums give no evidence.
+func (d *equalityDomain) nonMatches(meta objectio.ColumnMeta, rows uint32) uint64 {
+	zm := meta.ZoneMap()
+	if !zm.IsInited() || zm.GetType() != types.T_int32 || meta.NullCnt() >= rows {
+		return 0
+	}
+	lo, hi := int64(types.DecodeInt32(zm.GetMinBuf())), int64(types.DecodeInt32(zm.GetMaxBuf()))
+	n, sum := int64(rows-meta.NullCnt()), types.DecodeInt64(zm.GetSumBuf())
+	if lo >= hi || sum == 0 || sum < n*lo || sum > n*hi {
+		return 0
+	}
+	matches := n
+	if d.value > lo {
+		matches = min(matches, (sum-n*lo)/(d.value-lo))
+	}
+	if d.value < hi {
+		matches = min(matches, (n*hi-sum)/(hi-d.value))
+	}
+	return uint64(int64(rows) - matches)
+}
+
+func (d *equalityDomain) add(obj objectio.ObjectEntry, known uint64) bool {
+	zm := obj.SortKeyZoneMap()
+	if d.n == len(d.objects) || obj.GetAppendable() || known > uint64(obj.Rows()) ||
+		!zm.IsInited() || zm.GetType() != types.T_int32 {
+		return false
+	}
+	lo, hi := int64(types.DecodeInt32(zm.GetMinBuf())), int64(types.DecodeInt32(zm.GetMaxBuf()))
+	if lo > hi {
+		return false
+	}
+	if d.n == 0 {
+		d.lo, d.hi = lo, hi
+	}
+	d.lo, d.hi = min(d.lo, lo), max(d.hi, hi)
+	d.objects[d.n] = domainNonMatches{*obj.ObjectName().ObjectId(), known}
+	d.n++
+	return true
+}
+
+func (d *equalityDomain) keySpan() uint64 {
+	return uint64(d.hi - d.lo + 1)
+}
+
+func (d *equalityDomain) knownRows() uint64 {
+	var known uint64
+	for _, obj := range d.objects[:d.n] {
+		known += obj.rows
+	}
+	return known
+}
+
+// Even before discounting persisted deletes, a cold cache or a wide key
+// interval can leave too little evidence to beat the physical bound.
+func (d *equalityDomain) prepareDiscounts(bound, memRows, memDeletes uint64) bool {
+	known := d.knownRows()
+	if known <= memDeletes || d.keySpan()+memRows > bound+(known-memDeletes) {
+		return false
+	}
+	// Object names are byte-ordered. Row IDs compare file numbers numerically.
+	slices.SortFunc(d.objects[:d.n], func(a, b domainNonMatches) int { return a.id.Compare(&b.id) })
+	return true
+}
+
+// Debit every possible target for the entire tombstone count. Overlap,
+// duplicates and invisible deletes can only weaken the observation.
+func (d *equalityDomain) discount(t objectio.ObjectEntry) {
+	lo, hi, ok := tombstoneObjectBlockRange(&t.ObjectStats)
+	if !ok || t.Rows() == 0 || lo.GT(&hi) {
+		d.n = 0
+		return
+	}
+	first, last := lo.Object(), hi.Object()
+	start := sort.Search(d.n, func(i int) bool { return d.objects[i].id.GE(first) })
+	for i := start; i < d.n && d.objects[i].id.LE(last); i++ {
+		o := &d.objects[i]
+		o.rows -= min(o.rows, uint64(t.Rows()))
+	}
+}
+
+func (d *equalityDomain) estimate(memRows, memDeletes uint64) (uint64, uint64) {
+	known := d.knownRows()
+	// Unflushed rows can introduce keys outside the persisted interval.
+	// Include every entry as a potential match, even superseded versions.
+	width := d.keySpan()
+	if known <= memDeletes || known-memDeletes > width {
+		return 0, 0
+	}
+	width += memRows
+	return width - (known - memDeletes), width
 }

@@ -54,16 +54,21 @@ type legacyEpochBindingKey struct{}
 type legacyFormatBindingKey struct{}
 type legacyJSONCastBindingKey struct{}
 type legacyIntegerCastBindingKey struct{}
+type legacyBinBindingKey struct{}
 
 // Restore the saved function semantics when rebinding schema SQL.
 // The released binder used the same mode for every call in an expression.
 func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 	var legacyStrToDate, legacyPeriod, legacyEpoch, legacyFormat, legacyIntegerCast bool
 	var legacyJSONCast, explicitJSONCast bool
+	var binComparison bool
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
 		call := node.GetF()
 		obj := call.GetFunc().GetObj()
 		id, slot := function.DecodeOverloadID(obj)
+		if id == function.COLLATION_UTF8_BIN_KEY || id == function.COLLATION_UTF8_BIN_COMPARE {
+			binComparison = true
+		}
 		if id == function.CAST && node.Typ.Id == int32(types.T_json) {
 			legacyJSONCast = legacyJSONCast || slot == 0
 			explicitJSONCast = explicitJSONCast || slot == 1
@@ -96,6 +101,11 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 		legacyFormat = legacyFormat || (id == function.FORMAT && (slot == 0 || slot == 1))
 		return nil
 	})
+	// A replay can add the binary selector to a released column. Don't
+	// introduce PAD SPACE into an existing bytewise comparison on rebind.
+	if expr != nil {
+		ctx = context.WithValue(ctx, legacyBinBindingKey{}, !binComparison)
+	}
 	// Released JSON CAST syntax used overload 0. A fresh expression may
 	// contain both an implicit JSON assignment cast (0) and an explicit
 	// CAST (1). The saved explicit overload identifies the newer binding

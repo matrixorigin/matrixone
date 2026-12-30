@@ -134,39 +134,74 @@ func numTest[T int32 | int64](t *testing.T, typ types.T) {
 	}
 
 	proc := testutil.NewProc(t)
-	for _, kase := range kases {
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(typ.ToType())
+	defer bat.Clean(proc.Mp())
+
+	check := func(kase Kase[T]) {
+		t.Helper()
+		startVec, err := vector.NewConstFixed[T](typ.ToType(), kase.start, 1, proc.Mp())
+		require.NoError(t, err)
+		defer startVec.Free(proc.Mp())
+		endVec, err := vector.NewConstFixed[T](typ.ToType(), kase.end, 1, proc.Mp())
+		require.NoError(t, err)
+		defer endVec.Free(proc.Mp())
+		stepVec, err := vector.NewConstFixed[T](typ.ToType(), kase.step, 1, proc.Mp())
+		require.NoError(t, err)
+		defer stepVec.Free(proc.Mp())
+
 		var gs genNumState[int64]
-		startVec, _ := vector.NewConstFixed[T](typ.ToType(), kase.start, 1, proc.Mp())
-		endVec, _ := vector.NewConstFixed[T](typ.ToType(), kase.end, 1, proc.Mp())
-		stepVec, _ := vector.NewConstFixed[T](typ.ToType(), kase.step, 1, proc.Mp())
-
-		err := initStartAndEndNumNoTypeCheck(&gs, proc, startVec, endVec, stepVec, 0)
-		if err != nil {
-			require.True(t, kase.err)
-			continue
+		err = initStartAndEndNumNoTypeCheck(&gs, proc, startVec, endVec, stepVec, 0)
+		if kase.err {
+			require.Error(t, err)
+			return
 		}
+		require.NoError(t, err)
 
-		bat := batch.NewWithSize(1)
-		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
-
-		var result []T
+		result := make([]T, 0, len(kase.res))
 		for {
 			bat.CleanOnlyData()
-			buildNextNumBatch[T](&gs, bat, 3, proc)
+			require.NoError(t, buildNextNumBatch[T](&gs, bat, 3, proc))
 			if bat.RowCount() == 0 {
 				break
 			}
-			vec := bat.GetVector(0)
-			for i := 0; i < bat.RowCount(); i++ {
-				val := vector.GetFixedAtWithTypeCheck[int64](vec, i)
-				result = append(result, T(val))
+			require.LessOrEqual(t, len(result)+bat.RowCount(), len(kase.res))
+			result = append(result, vector.MustFixedColWithTypeCheck[T](bat.Vecs[0])...)
+		}
+		require.Equal(t, kase.res, result)
+	}
+	for _, kase := range kases {
+		check(kase)
+	}
+}
+
+func TestIntegerSeriesBatchBoundaries(t *testing.T) {
+	proc := testutil.NewProc(t)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	defer bat.Clean(proc.Mp())
+
+	for _, tc := range []struct {
+		name             string
+		start, end, step int64
+		batches          [][]int64
+	}{
+		{"exact full batch", 0, math.MinInt64, math.MinInt64, [][]int64{{0, math.MinInt64}, nil}},
+		{"partial last batch", math.MinInt64, math.MaxInt64, math.MaxInt64, [][]int64{{math.MinInt64, -1}, {math.MaxInt64 - 1}, nil}},
+		// The complete series has 2^64 rows. Check only the first two batches.
+		{"full width", math.MinInt64, math.MaxInt64, 1, [][]int64{{math.MinInt64, math.MinInt64 + 1}, {math.MinInt64 + 2, math.MinInt64 + 3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gs := genNumState[int64]{start: tc.start, next: tc.start, end: tc.end, step: tc.step}
+			for _, want := range tc.batches {
+				bat.CleanOnlyData()
+				require.NoError(t, buildNextNumBatch[int64](&gs, bat, 2, proc))
+				require.Equal(t, len(want), bat.RowCount())
+				for i, value := range want {
+					require.Equal(t, value, vector.GetFixedAtWithTypeCheck[int64](bat.Vecs[0], i))
+				}
 			}
-		}
-		if len(kase.res) == 0 {
-			require.True(t, len(result) == 0)
-		} else {
-			require.Equal(t, kase.res, result)
-		}
+		})
 	}
 }
 

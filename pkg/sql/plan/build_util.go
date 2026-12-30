@@ -409,7 +409,17 @@ func buildDefaultExpr(col *tree.ColumnTableDef, typ plan.Type, proc *process.Pro
 	return buildDefaultExprForColumn(col, typ, proc, true, nil)
 }
 
+// The binary marker belongs to column storage, not the persisted
+// expression type. SHOW CREATE may spell out an implicit table default.
+func storedExprType(typ plan.Type) plan.Type {
+	if hasExplicitUTF8MB4Bin(&typ) {
+		typ.Scale = 0
+	}
+	return typ
+}
+
 func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *process.Process, validateLiteralDefault bool, invalidLiteralDefault *bool) (*plan.Default, error) {
+	typ = storedExprType(typ)
 	nullAbility := true
 	var expr tree.Expr = nil
 	for _, attr := range col.Attributes {
@@ -978,6 +988,9 @@ func repairGeneratedDeclarations(ctx context.Context, table *plan.TableDef, stmt
 	return nil
 }
 
+// Used only to prove a saved partition declaration, never to bind new SQL.
+type legacyDateFallbackBindingKey struct{}
+
 func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols []*ColDef, pos int) bool {
 	col := cols[pos]
 	gen := col.GeneratedCol
@@ -1034,6 +1047,24 @@ func generatedDeclarationMatchesBinding(ctx context.Context, ast tree.Expr, cols
 		legacyCastCtx := context.WithValue(bindCtx, legacyIntegerCastBindingKey{}, true)
 		if matches(legacyCastCtx, cols) ||
 			matches(context.WithValue(legacyCastCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
+			return true
+		}
+	}
+
+	// A DATE arm can also occur in a saved binary result, for example
+	// COALESCE(date, varbinary, varbinary). Retry by conditional kind and
+	// still require the entire saved binding, including casts, to match.
+	hasConditional := false
+	_ = visitPlanExprTree(saved, func(node *Expr) error {
+		if fn := node.GetF(); !hasConditional && fn != nil {
+			id, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
+			hasConditional = hasSelectiveArgs(id)
+		}
+		return nil
+	})
+	if hasConditional {
+		legacyCtx := context.WithValue(bindCtx, legacyDateFallbackBindingKey{}, true)
+		if matches(legacyCtx, cols) || matches(context.WithValue(legacyCtx, legacyTemporalComparisonBindingKey{}, true), cols) {
 			return true
 		}
 	}
@@ -1214,7 +1245,7 @@ func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx
 	}
 
 	binder := NewGeneratedColBinder(ctx, colNames, colTypes)
-	planExpr, err := binder.BindExpr(ast, 0, false)
+	planExpr, err := binder.bindSchemaExpr(ast, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1234,6 +1265,15 @@ func bindGeneratedExpr(ast tree.Expr, typ plan.Type, existingCols []*ColDef, ctx
 				}
 			}
 		}
+	}
+
+	// A direct copy between different charset selectors needs the released
+	// assignment cast. Normalize a shared selector, not a conversion boundary.
+	if ref := planExpr.GetCol(); ref != nil && supportsColumnCharset(&typ) &&
+		ColumnStorageScalesEqual(&planExpr.Typ, &typ) && colTypes[ref.ColPos].Scale != typ.Scale {
+		planExpr.Typ.Scale = colTypes[ref.ColPos].Scale
+	} else {
+		typ = storedExprType(typ)
 	}
 
 	// Persist only stable function IDs in generated-column catalog metadata.

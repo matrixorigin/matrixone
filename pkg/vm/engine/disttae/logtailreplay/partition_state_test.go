@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
@@ -3519,4 +3520,64 @@ func TestTruncatePreservesRetainedSnapshotCoverage(t *testing.T) {
 	start := state.GetStart()
 	state.truncate(ids, ts(10))
 	require.Equal(t, start, state.GetStart())
+}
+
+func TestCheckpointDurableAppendableObjectReplay(t *testing.T) {
+	for _, tombstone := range []bool{false, true} {
+		t.Run(map[bool]string{false: "data", true: "tombstone"}[tombstone], func(t *testing.T) {
+			state := NewPartitionState("", false, 42, false)
+			objectID := objectio.NewObjectid()
+			stats := objectio.NewObjectStatsWithObjectID(&objectID, true, false, false)
+			require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
+			require.NoError(t, objectio.SetObjectStatsRowCnt(stats, 1))
+			entry := objectio.ObjectEntry{ObjectStats: *stats, CreateTime: types.BuildTS(1, 0)}
+			index := state.dataObjectsNameIndex
+			if tombstone {
+				index = state.tombstoneObjectsNameIndex
+			}
+			require.NoError(t, state.HandleObjectEntry(t.Context(), nil, entry, tombstone))
+			require.Equal(t, 0, index.Len(), "zero-sized creation has no durable rows")
+			require.NoError(t, objectio.SetObjectStatsSize(&entry.ObjectStats, 1000))
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			live := batch.NewWithSize(10)
+			defer live.Clean(mp)
+			for i := range live.Vecs {
+				var err error
+				switch i {
+				case 2:
+					live.Vecs[i], err = vector.NewConstBytes(types.T_binary.ToType(), entry.ObjectStats.Marshal(), 1, mp)
+				case 6:
+					live.Vecs[i], err = vector.NewConstFixed(types.T_TS.ToType(), entry.DeleteTime, 1, mp)
+				default:
+					live.Vecs[i], err = vector.NewConstFixed(types.T_TS.ToType(), entry.CreateTime, 1, mp)
+				}
+				require.NoError(t, err)
+			}
+			live.SetRowCount(1)
+			liveProto, err := batch.BatchToProtoBatch(live)
+			require.NoError(t, err)
+			if tombstone {
+				state.HandleTombstoneObjectList(t.Context(), &api.Entry{Bat: liveProto}, nil, mp)
+			} else {
+				state.HandleDataObjectList(t.Context(), &api.Entry{Bat: liveProto}, nil, mp)
+			}
+			require.Zero(t, index.Len(), "live creation is filtered even when stats are nonzero")
+			require.NoError(t, state.HandleObjectEntry(t.Context(), nil, entry, tombstone))
+			require.NoError(t, state.HandleObjectEntry(t.Context(), nil, entry, tombstone))
+			require.Equal(t, 1, index.Len(), "checkpoint duplicate cannot duplicate an object")
+			loaded, ok := index.Get(entry)
+			require.True(t, ok)
+			require.True(t, loaded.Visible(types.BuildTS(2, 0)))
+			deleted := entry
+			deleted.DeleteTime = types.BuildTS(3, 0)
+			require.NoError(t, state.HandleObjectEntry(t.Context(), nil, deleted, tombstone))
+			require.NoError(t, state.HandleObjectEntry(t.Context(), nil, entry, tombstone))
+			loaded, ok = index.Get(entry)
+			require.True(t, ok)
+			require.Equal(t, deleted.DeleteTime, loaded.DeleteTime, "lazy checkpoint cannot resurrect a deleted object")
+			require.True(t, loaded.Visible(types.BuildTS(2, 0)))
+			require.False(t, loaded.Visible(types.BuildTS(4, 0)))
+		})
+	}
 }
