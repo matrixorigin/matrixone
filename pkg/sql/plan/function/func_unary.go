@@ -6525,10 +6525,24 @@ func Int64ToTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pr
 	})
 }
 
+// SQL time expressions prefer a valid YYYYMMDDhhmmss[.fraction] over
+// the wide duration that ParseTime would read from the same digits.
+func parseTimeExpressionText(s string, scale int32) (types.Time, error) {
+	if len(s) >= 14 {
+		text := strings.TrimSpace(s)
+		if isCompactDatetimeText(text) {
+			if dt, err := types.ParseDatetime(text, scale); err == nil && dt != types.ZeroDatetime {
+				return types.Time(dt - dt.ToDate().ToDatetime()), nil
+			}
+		}
+	}
+	return types.ParseTime(s, scale)
+}
+
 func DateStringToTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	scale := result.GetResultVector().GetType().Scale
 	return opUnaryBytesToFixedWithNullOnError[types.Time](ivecs, result, proc, length, func(v []byte) (types.Time, error) {
-		t, e := types.ParseTime(string(v), scale)
+		t, e := parseTimeExpressionText(string(v), scale)
 		if e != nil {
 			// MySQL doctrine: TIME() yields NULL with a truncation warning for
 			// an invalid argument instead of failing the whole statement.

@@ -10011,6 +10011,10 @@ func strToTime(
 	to *vector.FunctionResult[types.Time], length int, mode castMode) error {
 	ctx := proc.Ctx
 	isBinary := to.ArgumentIsBin(0)
+	parse := types.ParseTime
+	if mode == castModeNormal && !isBinary && isTemporalTextSource(from.GetType().Oid) {
+		parse = parseTimeExpressionText
+	}
 	var i uint64
 	var l = uint64(length)
 	var dft types.Time
@@ -10053,7 +10057,7 @@ func strToTime(
 				}
 				s = truncateTemporalFractionForParse(s, 6)
 			}
-			val, err := types.ParseTime(s, parseScale)
+			val, err := parse(s, parseScale)
 			if err != nil {
 				if mode.isAssignment() {
 					if isCompactTimeText(s) {

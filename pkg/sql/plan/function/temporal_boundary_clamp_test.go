@@ -205,3 +205,35 @@ func TestDateStringToTimeInvalidInputBecomesRowLocalNull(t *testing.T) {
 	ok, info = caseConst.RunAndFree()
 	require.True(t, ok, info)
 }
+
+func TestTimeExpressionCompactDatetime(t *testing.T) {
+	timeType := types.T_time.ToTypeWithScale(6)
+	input := NewFunctionTestInput(types.T_varchar.ToType(), []string{
+		"20240229123456.789000", "20240229123456", " 30000101235959.123456 ",
+		"123456.789000", "-123456", "20230229123456",
+	}, nil)
+	want := NewFunctionTestResult(timeType, false, []types.Time{
+		types.TimeFromClock(false, 12, 34, 56, 789000),
+		types.TimeFromClock(false, 12, 34, 56, 0),
+		types.TimeFromClock(false, 23, 59, 59, 123456),
+		types.TimeFromClock(false, 12, 34, 56, 789000),
+		types.TimeFromClock(true, 12, 34, 56, 0),
+		types.MySQLTimeMax, // Invalid leap day falls back to a duration.
+	}, nil)
+
+	t.Run("TIME", func(t *testing.T) {
+		proc := newTmpProcess(t)
+		warnings := &numericWarningSession{}
+		proc.WarningSink = warnings
+		tc := NewFunctionTestCase(proc, []FunctionTestInput{input}, want, DateStringToTime)
+		ok, info := tc.RunAndFree()
+		require.True(t, ok, info)
+		require.Len(t, warnings.warnings, 1)
+	})
+	t.Run("implicit cast for TIME_TO_SEC", func(t *testing.T) {
+		target := NewFunctionTestInput(timeType, []types.Time{}, nil)
+		tc := NewFunctionTestCase(newTmpProcess(t), []FunctionTestInput{input, target}, want, NewCast)
+		ok, info := tc.RunAndFree()
+		require.True(t, ok, info)
+	})
+}
