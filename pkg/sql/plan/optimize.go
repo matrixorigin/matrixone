@@ -105,6 +105,7 @@ func (opt *BaseOptimizer) optimize() (*Query, error) {
 	opt.pruneUsedNodes(opt.qry)
 	if !opt.skipLocalDomains && opt.qry.StmtType == plan.Query_SELECT {
 		opt.qry.LocalRuntimeFilterDomains = keepBuildRows(deriveFoldedLocalDomains(opt.qry, opt.ctx), opt.qry.LocalRuntimeFilterDomains)
+		restrictDomainBuildRows(opt.qry)
 	}
 
 	return opt.qry, nil

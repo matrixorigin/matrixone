@@ -26,6 +26,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
 	"github.com/tidwall/btree"
@@ -208,7 +209,7 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 			} else {
 				cc.tableChange.Lock()
 				if removed, ok := cc.tables.delete(item); ok {
-					cc.residency.retire(removed.ref)
+					cc.residency.retire(removed)
 					cc.addWeightLocked(item.AccountId, -tableItemWeight(item))
 				}
 				cc.tableChange.Unlock()
@@ -270,6 +271,7 @@ func (cc *CatalogCache) GC(ts timestamp.Timestamp) GCReport {
 		}
 	}
 	if cc.residency != nil {
+		cc.reportMemory()
 		logutil.Infof("catalog cache at GC: %+v, %+v", cc.SchemaCacheStats(), cc.AccountCacheStats())
 	}
 	return r
@@ -505,6 +507,8 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 	var find bool
 	// before is the oldest snapshot whose later drops are all known.
 	var before timestamp.Timestamp
+	// partial is the change filter if tables may be missing from the account.
+	var partial *accountSet
 	if set := cc.accounts; set != nil &&
 		!(qry.AccountId == catalog.System_Account && qry.DatabaseId == catalog.MO_CATALOG_ID && catalog.IsSystemTableByName(qry.Name)) {
 		s := set.pin(qry.AccountId)
@@ -519,6 +523,9 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		}
 		defer AccountPin{cc, s}.Release()
 		before = s.start
+		if s.partial {
+			partial = set
+		}
 	}
 	if qry.DatabaseName != "" {
 		key := cc.databaseQueryProbePool.Get().(*DatabaseItem)
@@ -547,8 +554,14 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		if qry.DatabaseId == 0 {
 			cc.tableChange.RLock()
 			latest := cc.tableChange.byAccount[tableChangeBucket(qry.AccountId)]
+			if cc.accounts != nil {
+				// byAccount does not have changes of tables that were not loaded.
+				if changed := cc.accounts.changed[tableChangeBucket(qry.AccountId)]; changed.Greater(latest) {
+					latest = changed
+				}
+			}
 			cc.tableChange.RUnlock()
-			return latest.Greater(qry.Ts)
+			return latest.Greater(qry.Ts) || qry.Ts.Less(before)
 		}
 		// A database-only marker protects the target database identity. The
 		// database lookup above already detected deletion/recreation, and table
@@ -579,6 +592,13 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		return false
 	})
 	releaseTableQueryProbe(&cc.tableQueryProbePool, key)
+	if !known && partial != nil {
+		cc.tableChange.RLock()
+		if latest := partial.changed[tableChangeBucket(qry.AccountId)]; latest.Greater(before) {
+			before = latest
+		}
+		cc.tableChange.RUnlock()
+	}
 	return find || !known && qry.Ts.Less(before)
 }
 
@@ -614,6 +634,9 @@ func (cc *CatalogCache) DeleteTable(bat *batch.Batch) {
 
 func (cc *CatalogCache) deleteTableLocked(pk []byte, ts timestamp.Timestamp) {
 	cc.tables.cpkeyIndex.Ascend(&TableItem{CPKey: pk, Ts: ts}, func(item *TableItem) bool {
+		if !bytes.Equal(item.CPKey, pk) {
+			return false // the account may be partial
+		}
 		newItem := &TableItem{
 			deleted:    true,
 			Id:         item.Id,
@@ -645,6 +668,7 @@ func (cc *CatalogCache) deleteRowLocked(pk []byte, ts timestamp.Timestamp, apply
 		pk = bytes.Clone(pk) // the change may be queued
 	}
 	cc.changeAccountLocked(account, ts, func() { apply(pk, ts) })
+	cc.tableChangedLocked(account, ts, func(load *tableLoad) bool { return bytes.Equal(load.pk, pk) })
 }
 
 func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
@@ -659,6 +683,9 @@ func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
 
 func (cc *CatalogCache) deleteDatabaseLocked(pk []byte, ts timestamp.Timestamp) {
 	cc.databases.cpkeyIndex.Ascend(&DatabaseItem{CPKey: pk, Ts: ts}, func(item *DatabaseItem) bool {
+		if !bytes.Equal(item.CPKey, pk) {
+			return false // the database is not known
+		}
 		newItem := &DatabaseItem{
 			deleted:   true,
 			Id:        item.Id,
@@ -744,6 +771,7 @@ func (cc *CatalogCache) InsertTable(bat *batch.Batch) {
 			cc.setTableItemLocked(item, true)
 			cc.addWeightLocked(item.AccountId, tableItemWeight(item))
 		})
+		cc.tableChangedLocked(item.AccountId, item.Ts, func(load *tableLoad) bool { return bytes.Equal(load.pk, item.CPKey) })
 	})
 }
 
@@ -758,8 +786,8 @@ func (cc *CatalogCache) setTableItemLocked(item *TableItem, updateCPKey bool) {
 	if cc.residency != nil && !item.deleted && !item.schemaPublished() {
 		item.columnPending = 1
 	}
-	if old, replaced := cc.tables.set(item); replaced && old.ref != nil && old.ref != item.ref {
-		cc.residency.retire(old.ref)
+	if old, replaced := cc.tables.set(item); replaced && cc.residency != nil && old != item && (old.ref == nil || old.ref != item.ref) {
+		cc.residency.retire(old)
 	}
 	if updateCPKey {
 		cc.tables.cpkeyIndex.Set(item)
@@ -909,6 +937,9 @@ func (cc *CatalogCache) InsertColumns(bat *batch.Batch) {
 				continue
 			}
 			cc.changeAccountLocked(k.AccountId, k.Ts.toTs(), func() { cc.insertColumnsLocked(k, cols) })
+			cc.tableChangedLocked(k.AccountId, k.Ts.toTs(), func(load *tableLoad) bool {
+				return load.name.DatabaseID == k.DatabaseId && load.name.Table == k.Name
+			})
 		}
 	})
 }
@@ -924,6 +955,9 @@ func (cc *CatalogCache) insertColumnsLocked(k TableItemKey, cols Columns) {
 	item, exist := cc.tables.data.Get(queryKey)
 	if !exist && cc.columnUpdateLeavesProjectionUnchanged(queryKey, cols) {
 		return
+	}
+	if !exist && cc.isPartialLocked(k.AccountId) {
+		return // the table is not loaded
 	}
 	if !exist || item.deleted || item.Id != k.Id {
 		logutil.Errorf(
@@ -1262,6 +1296,20 @@ func assembleTableDef(tblItem *TableItem, coldefs []engine.TableDef, cols []*pla
 			Value: tblItem.CreateSql,
 		})
 		Createsql = tblItem.CreateSql
+	}
+
+	var physicalColumns uint32
+	for _, col := range cols {
+		if col.Name != catalog.Row_ID {
+			physicalColumns++
+		}
+	}
+	if extra := tblItem.ExtraInfo; extra != nil &&
+		(features.IsSchemaEvolved(extra.FeatureFlag) || extra.NextColSeqnum > physicalColumns) {
+		properties = append(properties, &plan.Property{
+			Key:   catalog.PropSchemaExtra,
+			Value: string(api.MustMarshalTblExtra(&api.SchemaExtra{NextColSeqnum: extra.NextColSeqnum})),
+		})
 	}
 
 	if len(properties) > 0 {

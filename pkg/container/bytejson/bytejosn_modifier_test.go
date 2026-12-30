@@ -67,6 +67,62 @@ func Test_Modify(t *testing.T) {
 	}
 }
 
+func TestModifyArrayIndex(t *testing.T) {
+	value := mustParseByteJson(t, "7")
+	for _, tt := range []struct {
+		name, input, path   string
+		wantSet, wantInsert string
+	}{
+		{"null root", "null", "$[1]", "[null, 7]", "[null, 7]"},
+		{"wrapped parent", "null", "$[0][1]", "[null, 7]", "[null, 7]"},
+		{"null member", `{"a":null}`, "$.a[1]", `{"a": [null, 7]}`, `{"a": [null, 7]}`},
+		{"null element", "[null,null]", "$[1][last-1]", "[null, [7, null]]", "[null, [7, null]]"},
+		{"missing member", "{}", "$.a[1]", "{}", "{}"},
+		{"missing element", "[]", "$[1][1]", "[]", "[]"},
+		{"member on null", "null", "$.a", "null", "null"},
+		{"existing null", "null", "$[0]", "7", "null"},
+		{"before first", "[1,2]", "$[last-2]", "[7, 1, 2]", "[7, 1, 2]"},
+		{"before scalar", "4", "$[last-2]", "[7, 4]", "[7, 4]"},
+		{"before object", "{}", "$[last-1]", "[7, {}]", "[7, {}]"},
+		{"empty array", "[]", "$[last]", "[7]", "[7]"},
+		{"first", "[1,2]", "$[last-1]", "[7, 2]", "[1, 2]"},
+		{"past end", "[1,2]", "$[2]", "[1, 2, 7]", "[1, 2, 7]"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := mustParseByteJson(t, tt.input)
+			path, err := ParseJsonPath(tt.path)
+			require.NoError(t, err)
+			for op, want := range map[JsonModifyType]string{JsonModifySet: tt.wantSet, JsonModifyInsert: tt.wantInsert} {
+				got, err := doc.Modify([]*Path{&path}, []ByteJson{value}, op)
+				require.NoError(t, err)
+				require.Equal(t, want, mustMarshalByteJson(t, got), "modify type %v", op)
+			}
+		})
+	}
+}
+
+func TestModifyArrayIndexLegacyBinding(t *testing.T) {
+	values := []ByteJson{mustParseByteJson(t, "7")}
+	for _, tt := range []struct{ input, path, pre30806, laterSet, laterInsert string }{
+		{"null", "$[1]", "null", "null", "null"},
+		{"4", "$[0]", "[4, 7]", "7", "4"},
+		{"4", "$[0][1]", "4", "4", "4"},
+		{"[1,2]", "$[last-2]", "[1, 2, 7]", "[1, 2, 7]", "[1, 2, 7]"},
+	} {
+		doc := mustParseByteJson(t, tt.input)
+		path, err := ParseJsonPath(tt.path)
+		require.NoError(t, err)
+		for op, want := range map[JsonModifyType]string{JsonModifySet: tt.laterSet, JsonModifyInsert: tt.laterInsert} {
+			got, err := doc.ModifyForLegacyBinding([]*Path{&path}, values, op)
+			require.NoError(t, err)
+			require.Equal(t, tt.pre30806, mustMarshalByteJson(t, got))
+			got, err = doc.ModifyForLegacyInsertion([]*Path{&path}, values, op)
+			require.NoError(t, err)
+			require.Equal(t, want, mustMarshalByteJson(t, got))
+		}
+	}
+}
+
 func TestRemove(t *testing.T) {
 	tests := []struct {
 		name  string

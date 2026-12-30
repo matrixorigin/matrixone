@@ -81,7 +81,7 @@ func TestReplayAutomaticallyConfirmsNamedDelta(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, cli.Close()) })
 			e := &Engine{service: sid, cli: cli, mp: mp, ls: blocker, partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{tailC: make(chan statsLogtail, 16)}, packerPool: fileservice.NewPool(1, func() *types.Packer { return packer }, func(p *types.Packer) { p.Reset() }, nil)}
 			cc := cache.NewCatalog()
-			cc.LoadAccountsOnDemand(e.loadCatalogAccount(cc))
+			cc.LoadAccountsOnDemand(catalogLoader{e, cc}.LoadAccount, catalogLoader{e, cc})
 			e.catalog.Store(cc)
 			tw := client.NewTimestampWaiter(runtime.GetLogger(sid))
 			t.Cleanup(tw.Close)

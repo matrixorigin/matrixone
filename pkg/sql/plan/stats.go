@@ -372,9 +372,14 @@ func AdjustNDV(info *TableStatsInfo, tableDef *TableDef, s *pb.StatsInfo) {
 		if s.NdvMap[colName] > s.TableCnt {
 			s.NdvMap[colName] = s.TableCnt * 0.99
 		}
-		// The guesses above extrapolate per-object NDVs; an integer column
-		// cannot hold more values than its zone-map span (l_suppkey: 1..N).
-		s.NdvMap[colName] = boundNDVByExactIntegerSpan(s.NdvMap[colName], info.DataTypes[i].Oid,
+		// Overlapping objects may count the same values many times. DATE
+		// stores an int32 day number, so its zone-map span also bounds the
+		// estimated domain. Only use this representation for NDV estimation.
+		spanType := info.DataTypes[i].Oid
+		if spanType == types.T_date {
+			spanType = types.T_int32
+		}
+		s.NdvMap[colName] = boundNDVByExactIntegerSpan(s.NdvMap[colName], spanType,
 			s.MinValMap[colName], s.MaxValMap[colName], s.NullCntMap[colName] > 0)
 	}
 }
@@ -2376,7 +2381,17 @@ func fewKeysJoinRows(node *plan.Node, builder *QueryBuilder, leftStats, rightSta
 // child, its input cardinality is a more conservative planning bound that does
 // not require accurate predicate statistics.
 func residualInequalityBuildCapacityBound(nodeID int32, builder *QueryBuilder) (float64, bool) {
-	node := builder.qry.Nodes[nodeID]
+	return ResidualInequalityBuildCapacityBound(builder.qry, nodeID)
+}
+
+// ResidualInequalityBuildCapacityBound is the same prefilter risk estimate
+// used by shuffle admission, exposed to physical-plan review after remapping.
+// It is conditional on the input cardinality estimate, not an actual row cap.
+func ResidualInequalityBuildCapacityBound(query *plan.Query, nodeID int32) (float64, bool) {
+	if query == nil || nodeID < 0 || int(nodeID) >= len(query.Nodes) {
+		return 0, false
+	}
+	node := query.Nodes[nodeID]
 	if node == nil || node.Stats == nil {
 		return 0, false
 	}
@@ -2385,7 +2400,10 @@ func residualInequalityBuildCapacityBound(nodeID int32, builder *QueryBuilder) (
 		!containsResidualInequality(node.FilterList) {
 		return 0, false
 	}
-	child := builder.qry.Nodes[node.Children[0]]
+	if node.Children[0] < 0 || int(node.Children[0]) >= len(query.Nodes) {
+		return 0, false
+	}
+	child := query.Nodes[node.Children[0]]
 	if child != nil && child.Stats != nil && child.Stats.Outcnt > cardinality {
 		return child.Stats.Outcnt, true
 	}

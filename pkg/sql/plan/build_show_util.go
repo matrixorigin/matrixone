@@ -2328,7 +2328,7 @@ func formatDefaultWithoutBackslashEscapes(origin string) (string, error) {
 		return "", moerr.NewInternalErrorNoCtx("invalid stored default expression")
 	}
 	return tree.StringWithOpts(clause.Exprs[0].Expr, dialect.MYSQL,
-		tree.WithSingleQuoteString(), tree.WithNoBackslashEscape()), nil
+		tree.WithSingleQuoteString(), tree.WithNoBackslashEscape(), tree.WithQuoteIdentifierIf(mysql.IdentifierNeedsQuoting)), nil
 }
 
 func getTimeStampByTsHint(ctx CompilerContext, AtTsExpr *tree.AtTimeStamp) (snapshot *plan.Snapshot, err error) {

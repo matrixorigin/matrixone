@@ -195,6 +195,7 @@ func (s *store) newTAEStorage(
 		SID:                     s.cfg.UUID,
 	}
 	options.WithCatalogGCInterval(s.cfg.GCCfg.CatalogGCInterval.Duration)(opt)
+	opt.CatalogCfg.OpenTablesBudget = int(s.cfg.GCCfg.OpenTablesBudget)
 	return taestorage.NewTAEStorage(
 		ctx,
 		s.cfg.Txn.Storage.dataDir,

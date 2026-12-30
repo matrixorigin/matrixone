@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/stretchr/testify/require"
 )
@@ -137,15 +138,19 @@ func TestCheckpointCollectorReturnsWriteError(t *testing.T) {
 			*objectio.NewObjectStatsWithObjectID(&id, false, false, false), types.BuildTS(1, 0), types.TS{})
 	}
 
-	data, err := IncrementalCheckpointDataFactory(types.TS{}, types.BuildTS(10, 0), 1<<20, &failSecond{FileService: fs})(c)
-	if err == nil {
-		_, _, err = data.Sync(t.Context(), fs)
-		require.NoError(t, err)
-		t.Fatalf("published %d of %d objects", data.rows, objects)
-	}
-	require.ErrorIs(t, err, errWrite)
-	for file, err := range fs.List(t.Context(), "") {
-		require.NoError(t, err)
-		t.Errorf("file %s was not deleted", file.Name)
+	changed := model.NewTree()
+	changed.AddTable(db.ID, table.ID)
+	for _, tree := range []*model.Tree{nil, changed} {
+		data, err := IncrementalCheckpointDataFactory(types.TS{}, types.BuildTS(10, 0), 1<<20, &failSecond{FileService: fs}, tree)(c)
+		if err == nil {
+			_, _, err = data.Sync(t.Context(), fs)
+			require.NoError(t, err)
+			t.Fatalf("published %d of %d objects", data.rows, objects)
+		}
+		require.ErrorIs(t, err, errWrite)
+		for file, err := range fs.List(t.Context(), "") {
+			require.NoError(t, err)
+			t.Errorf("file %s was not deleted", file.Name)
+		}
 	}
 }

@@ -44,10 +44,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -769,6 +771,18 @@ func (tbl *txnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, er
 	return tableVal, tableTypes, nil
 }
 
+type metadataScanNullCounts struct{}
+
+// WithMetadataScanNullCounts requests column summaries for wildcard scans.
+// Inventory-only queries can use object statistics without loading metadata.
+func WithMetadataScanNullCounts(ctx context.Context, need bool) context.Context {
+	return context.WithValue(ctx, metadataScanNullCounts{}, need)
+}
+
+func needsMetadataScanNullCounts(ctx context.Context, name string, visitTombstone bool) bool {
+	return name == AllColumns && !visitTombstone && ctx.Value(metadataScanNullCounts{}) == true
+}
+
 func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, visitTombstone bool) ([]*plan.MetadataScanInfo, error) {
 	state, err := tbl.getPartitionState(ctx)
 	if err != nil {
@@ -808,6 +822,7 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 	if err != nil {
 		return nil, err
 	}
+	readNullCounts := needsMetadataScanNullCounts(ctx, name, visitTombstone)
 	infoList := make([]*plan.MetadataScanInfo, 0, state.ApproxDataObjectsNum())
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
 		createTs, err := obj.CreateTime.Marshal()
@@ -822,8 +837,21 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		location := obj.Location()
 		objName := location.Name().String()
 		if name == AllColumns && readSpec == nil && obj.StatsValid() {
-			// no need to load object meta
+			// Wildcard sizes and rows describe the whole object. Only NULL
+			// counts need the per-column summary, loaded once per object.
+			var meta objectio.ObjectDataMeta
+			if readNullCounts {
+				objMeta, err := objectio.FastLoadObjectMeta(objCtx, &location, false, fs)
+				if err != nil {
+					return err
+				}
+				meta = objMeta.MustDataMeta()
+			}
 			for _, col := range needCols {
+				var nullCnt int64
+				if meta != nil {
+					nullCnt = int64(meta.MustGetColumn(uint16(col.Seqnum)).NullCnt())
+				}
 				infoList = append(infoList, &plan.MetadataScanInfo{
 					ColName:      col.Name,
 					IsHidden:     col.Hidden,
@@ -832,6 +860,7 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 					CreateTs:     createTs,
 					DeleteTs:     deleteTs,
 					RowCnt:       int64(obj.Rows()),
+					NullCnt:      nullCnt,
 					ZoneMap:      objectio.EmptyZm[:],
 					CompressSize: int64(obj.ObjectStats.Size()),
 					OriginSize:   int64(obj.ObjectStats.OriginSize()),
@@ -1322,7 +1351,7 @@ func (tbl *txnTable) getObjList(ctx context.Context, rangesParam engine.RangesPa
 	}
 
 	if rangesParam.MarkKeyRuns {
-		if whole := tbl.objectsWithKeyRuns(part, int(objRelData.TotalBlocks)); len(whole) > 0 {
+		if whole := tbl.objectsWithKeyRuns(part, int(objRelData.TotalBlocks), rangesParam.KeyRunProof); len(whole) > 0 {
 			for i := range objRelData.Objlist {
 				if _, ok := whole[*objRelData.Objlist[i].ObjectName().ObjectId()]; ok {
 					objRelData.Objlist[i][objectio.ObjectStatsLen-1] |= objectio.ObjectFlag_KeyRuns
@@ -1435,7 +1464,7 @@ func (tbl *txnTable) doRanges(ctx context.Context, rangesParam engine.RangesPara
 	}
 
 	if rangesParam.MarkKeyRuns {
-		if whole := tbl.objectsWithKeyRuns(part, blocks.Len()); len(whole) > 0 {
+		if whole := tbl.objectsWithKeyRuns(part, blocks.Len(), rangesParam.KeyRunProof); len(whole) > 0 {
 			for i := range blocks.Len() {
 				if blk := blocks.Get(i); !blk.IsMemBlk() {
 					if _, ok := whole[*blk.BlockID.Object()]; ok {
@@ -1930,6 +1959,18 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 			Createsql = tbl.createSql
 		}
 
+		physicalColumns := len(cols)
+		if hasRowId {
+			physicalColumns--
+		}
+		if extra := tbl.extraInfo; extra != nil &&
+			(features.IsSchemaEvolved(extra.FeatureFlag) || extra.NextColSeqnum > uint32(physicalColumns)) {
+			properties = append(properties, &plan.Property{
+				Key:   catalog.PropSchemaExtra,
+				Value: string(api.MustMarshalTblExtra(&api.SchemaExtra{NextColSeqnum: extra.NextColSeqnum})),
+			})
+		}
+
 		if len(properties) > 0 {
 			defs = append(defs, &plan.TableDef_DefType{
 				Def: &plan.TableDef_DefType_Properties{
@@ -2169,19 +2210,41 @@ func (tbl *txnTable) RenameAsReplacement(ctx context.Context, source engine.Rela
 func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq, owner uint32) error {
 	tbl.getTxn().beginCatalogMutation()
 	defer tbl.getTxn().endCatalogMutation()
-	// AlterTale Inplace do not touch columns, we don't use NextSeqNum at the moment.
 	if tbl.db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("cannot alter table in snapshot operation")
 	}
 	var autoIncrResetCount uint64
+	var replaceDefReq *api.AlterTableReq
+	var add *api.AlterTableAddColumn
 	for _, req := range reqs {
-		if req.GetKind() == api.AlterKind_UpdateAutoIncrement {
+		switch req.GetKind() {
+		case api.AlterKind_UpdateAutoIncrement:
 			autoIncrResetCount++
-		}
-		if req.GetKind() == api.AlterKind_ReplaceDef {
+		case api.AlterKind_ReplaceDef:
+			replaceDefReq = req
 			if err := validateReplaceDefVersion(tbl.version, req.GetReplaceDef()); err != nil {
 				return err
 			}
+		case api.AlterKind_AddColumn:
+			if add != nil || req.GetAddColumn().GetColumn() == nil {
+				return moerr.NewInvalidInput(ctx, "invalid ADD COLUMN request")
+			}
+			add = req.GetAddColumn()
+		}
+	}
+	if add != nil {
+		replacement := replaceDefReq.GetReplaceDef()
+		cols := replacement.GetDef().GetCols()
+		pos := int(add.GetInsertPosition())
+		if !replacement.GetCheckVersion() || pos < 0 || pos >= len(cols) || !proto.Equal(add.Column, cols[pos]) {
+			return moerr.NewInvalidInput(ctx, "ADD COLUMN requires a matching guarded replacement definition")
+		}
+		seq := add.Column.Seqnum
+		if seq >= objectio.SEQNUM_UPPER {
+			return moerr.NewErrTooManyFields(ctx)
+		}
+		if seq == 0 || seq != tbl.extraInfo.NextColSeqnum {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
 		}
 	}
 	if err := validateAutoIncrEpochAdvance(tbl.extraInfo.AutoIncrEpoch, autoIncrResetCount); err != nil {
@@ -2206,6 +2269,8 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	oldCreateSQL := tbl.createSql
 	olddefs := tbl.defs
 	oldVersion := tbl.version
+	oldSeqnums, oldTyps := tbl.seqnums, tbl.typs
+	oldFeatureFlag, oldNextSeq := tbl.extraInfo.FeatureFlag, tbl.extraInfo.NextColSeqnum
 	oldPart := tbl.partitioned
 	oldPartInfo := tbl.partition
 	oldComment := tbl.comment
@@ -2248,6 +2313,9 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 				tbl.extraInfo.AutoIncrEpoch = oldAutoIncrEpoch
 			}
 		}
+		tbl.createSql = oldCreateSQL
+		tbl.seqnums, tbl.typs = oldSeqnums, oldTyps
+		tbl.extraInfo.FeatureFlag, tbl.extraInfo.NextColSeqnum = oldFeatureFlag, oldNextSeq
 		tbl.source = oldSource
 		if oldSource.Valid() {
 			tbl.defs = nil
@@ -2268,7 +2336,6 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	// update tbl properties and reconstruct supplement TableDef
 	var hasReplaceDef bool
-	var replaceDefReq *api.AlterTableReq
 	renameColMap := make(map[string]string)
 	for _, req := range reqs {
 		switch req.GetKind() {
@@ -2311,9 +2378,12 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 				}
 			}
 			tbl.tableName = rename.NewName
+		case api.AlterKind_AddColumn:
+			tbl.extraInfo.FeatureFlag |= features.SchemaEvolved
+			tbl.extraInfo.NextColSeqnum = add.Column.Seqnum + 1
+			tbl.seqnums, tbl.typs = nil, nil
 		case api.AlterKind_ReplaceDef:
 			hasReplaceDef = true
-			replaceDefReq = req
 			// ReplaceDef precedes composed rename actions. Publish its CHECKs
 			// here so later requests retain their final names and expressions.
 			tbl.extraInfo.Checks = api.CloneExtra(&api.SchemaExtra{Checks: req.GetReplaceDef().GetDef().GetChecks()}).Checks
@@ -2359,6 +2429,9 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		tbl.extraInfo.DefaultCharset = replacementExtra.DefaultCharset
 		tbl.extraInfo.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(replacementExtra.EnumUnsupportedDefault)
 		tbl.extraInfo.CollationVersion = replacementExtra.CollationVersion
+		if add != nil {
+			tbl.createSql = replaceDef.Def.Createsql
+		}
 		baseDefs = append(baseDefs, engine.PlanColsToExeCols(replaceDef.Def.Cols)...)
 	} else {
 		baseDefs = append([]engine.TableDef{}, tbl.defs...)
@@ -2482,7 +2555,7 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string
 		tbl.getTxn().hasS3Op.Store(true)
 		//bocks maybe come from different S3 object, here we just need to make sure fileName is not Nil.
 		fileName := objectio.DecodeBlockInfo(bat.Vecs[0].GetBytesAt(0)).MetaLocation().Name().String()
-		return tbl.getTxn().writeFileWithAutoIncrEpoch(
+		return tbl.getTxn().writeFileWithAutoIncrEpochAndSeqnum(
 			INSERT,
 			tbl.accountId,
 			tbl.db.databaseId,
@@ -2492,7 +2565,10 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string
 			fileName,
 			bat,
 			attrs,
-			tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch)
+			tbl.getTxn().tnStores[0],
+			tbl.extraInfo.AutoIncrEpoch,
+			tbl.effectiveNextColSeqnum(),
+		)
 	}
 	txn := tbl.getTxn()
 	if bat.RowCount() > options.DefaultBlockMaxRows {
@@ -2501,6 +2577,7 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string
 			accountId: tbl.accountId, databaseId: tbl.db.databaseId, tableId: tbl.tableId,
 			databaseName: tbl.db.databaseName, tableName: tbl.writeTableName(ctx),
 			tnStore: txn.tnStores[0], autoIncrEpoch: tbl.extraInfo.AutoIncrEpoch, autoIncrEpochKnown: true,
+			writtenNextColSeqnum: tbl.effectiveNextColSeqnum(),
 		})
 		if err != nil {
 			return err
@@ -2511,7 +2588,7 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string
 			return err
 		}
 		tableName := tbl.writeTableName(ctx)
-		if _, err := txn.writeBatchWithAutoIncrEpoch(
+		if _, err := txn.writeBatchWithAutoIncrEpochAndSeqnum(
 			ctx,
 			INSERT,
 			"",
@@ -2524,6 +2601,7 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string
 			attrs,
 			txn.tnStores[0],
 			tbl.extraInfo.AutoIncrEpoch,
+			tbl.effectiveNextColSeqnum(),
 		); err != nil {
 			txn.takeWorkspaceCopy(ibat)
 			ibat.Clean(txn.workspaceMP())
@@ -2544,6 +2622,26 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string
 		}
 	}
 	return nil
+}
+
+func (tbl *txnTable) effectiveNextColSeqnum() uint32 {
+	if catalog.IsSystemTable(tbl.tableId) {
+		return 0
+	}
+	if tbl.extraInfo != nil && tbl.extraInfo.NextColSeqnum != 0 {
+		return tbl.extraInfo.NextColSeqnum
+	}
+	var next uint32
+	for _, def := range tbl.defs {
+		if attr, ok := def.(*engine.AttributeDef); ok &&
+			!objectio.IsPhysicalAddr(attr.Attr.Name) &&
+			attr.Attr.Seqnum != objectio.SEQNUM_ROWID {
+			if uint32(attr.Attr.Seqnum)+1 > next {
+				next = uint32(attr.Attr.Seqnum) + 1
+			}
+		}
+	}
+	return next
 }
 
 func (tbl *txnTable) ensureSeqnumsAndTypesExpectRowid() {
@@ -2963,6 +3061,47 @@ func (tbl *txnTable) AddTableDef(ctx context.Context, def engine.TableDef) error
 
 func (tbl *txnTable) DelTableDef(ctx context.Context, def engine.TableDef) error {
 	return nil
+}
+
+// GetPhysicalWriteTableIDs also covers transaction-created relations returned
+// directly from tableOps, before a combined delegate exists. Use the same
+// transaction's partition metadata as the DML router, never a root-only
+// fallback for a known partitioned table.
+func (tbl *txnTable) GetPhysicalWriteTableIDs(ctx context.Context) ([]uint64, error) {
+	if tbl == nil || tbl.tableId == 0 {
+		return nil, moerr.NewInternalError(ctx, "cannot establish physical write table membership: missing relation")
+	}
+	id := tbl.tableId
+	if !features.IsPartitioned(tbl.extraInfo.GetFeatureFlag()) && tbl.partitioned == 0 {
+		return []uint64{id}, nil
+	}
+	proc := tbl.proc.Load()
+	if proc == nil || tbl.db == nil || tbl.db.op == nil {
+		return nil, moerr.NewNotSupported(ctx, "DATA BRANCH cannot verify current partitioned table membership")
+	}
+	metadata, err := proc.GetPartitionService().GetPartitionMetadata(ctx, id, tbl.db.op)
+	if err != nil {
+		return nil, err
+	}
+	return partitionPhysicalWriteTableIDs(ctx, id, metadata)
+}
+
+func partitionPhysicalWriteTableIDs(ctx context.Context, rootID uint64, metadata partition.PartitionMetadata) ([]uint64, error) {
+	if rootID == 0 || metadata.TableID != rootID || len(metadata.Partitions) == 0 {
+		return nil, moerr.NewNotSupported(ctx, "DATA BRANCH cannot verify current partitioned table membership")
+	}
+	ids := make([]uint64, 1, len(metadata.Partitions)+1)
+	ids[0] = rootID
+	seen := make(map[uint64]struct{}, len(metadata.Partitions))
+	for _, member := range metadata.Partitions {
+		if _, duplicate := seen[member.PartitionID]; duplicate || member.PartitionID == 0 || member.PartitionID == rootID ||
+			member.PrimaryTableID != rootID || member.PartitionTableName == "" {
+			return nil, moerr.NewNotSupported(ctx, "DATA BRANCH cannot verify current partitioned table membership: invalid member")
+		}
+		seen[member.PartitionID] = struct{}{}
+		ids = append(ids, member.PartitionID)
+	}
+	return ids, nil
 }
 
 func (tbl *txnTable) GetTableID(ctx context.Context) uint64 {

@@ -235,16 +235,24 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 				continue
 			}
 		} else {
+			// A witness reader can consume a full block without returning
+			// a single row, then emit several batches at EOF without reading.
+			input := tableScan.ctr.buf
+			if w, ok := tableScan.Reader.(*witnessReader); ok {
+				input = w.input
+				if w.done {
+					input = nil
+				}
+			}
+			if input != nil && !input.IsEmpty() {
+				analyzer.InputBlock()
+				analyzer.ScanBytes(input)
+				analyzer.Input(input)
+				tableScan.ctr.maxAllocSize = max(tableScan.ctr.maxAllocSize, input.Size())
+			}
 			if tableScan.ctr.buf.IsEmpty() {
 				continue
 			}
-
-			// record storage I/O metrics before filtering
-			analyzer.InputBlock()
-			analyzer.ScanBytes(tableScan.ctr.buf)
-			analyzer.Input(tableScan.ctr.buf) // record pre-filter rows for EXPLAIN ANALYZE inputRows
-			batSize := tableScan.ctr.buf.Size()
-			tableScan.ctr.maxAllocSize = max(tableScan.ctr.maxAllocSize, batSize)
 
 			// inline filter evaluation: filter rows before returning to caller
 			if len(tableScan.ctr.allFilterExecutors) > 0 {
@@ -290,6 +298,13 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 
 // endScan completes what depends on the whole scan, after its last rows went out.
 func (tableScan *TableScan) endScan(analyzer process.Analyzer) {
+	if w, ok := tableScan.Reader.(*witnessReader); ok && analyzer != nil {
+		stats := analyzer.GetOpStats()
+		stats.AddExtraStat("WitnessInputRows", w.seen)
+		stats.AddExtraStat("WitnessInputBytes", w.bytes)
+		stats.AddExtraStat("WitnessWinners", w.winners)
+		stats.AddExtraStat("WitnessDeferredRows", w.deferred)
+	}
 	for i := range tableScan.ctr.domainSources {
 		source := &tableScan.ctr.domainSources[i]
 		source.elapsed += source.producer.Complete(false)

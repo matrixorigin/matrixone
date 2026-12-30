@@ -99,6 +99,22 @@ func TestRemoveRedundantJoinCondWithinOuterJoinOnList(t *testing.T) {
 	require.Len(t, root.OnList, 2, "deduplication within the same ON clause should be preserved")
 }
 
+func TestRemoveRedundantJoinCondSelfEquality(t *testing.T) {
+	self := makeRedundantJoinCondEquality(t, 0, 0)
+	key := makeRedundantJoinCondEquality(t, 1, 2)
+	root := &planpb.Node{
+		NodeType: planpb.Node_JOIN, JoinType: planpb.Node_LEFT,
+		OnList: []*planpb.Expr{
+			key, self,
+			makeRedundantJoinCondEquality(t, 0, 0), // duplicate
+			makeRedundantJoinCondEquality(t, 1, 1), // implied by the join key
+		},
+	}
+	builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{root}}}
+	builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
+	require.Equal(t, []*planpb.Expr{key, self}, root.OnList)
+}
+
 func TestRemoveRedundantJoinCondDoesNotCrossOuterJoinWithoutOnList(t *testing.T) {
 	builder, root := makeRedundantJoinCondPlan(t, planpb.Node_LEFT, planpb.Node_LEFT, false)
 	builder.qry.Nodes[1].OnList = nil

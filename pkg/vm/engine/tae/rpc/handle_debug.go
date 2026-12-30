@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/google/shlex"
-	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -33,8 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
-	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
-	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
@@ -42,7 +39,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
-	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -116,12 +112,12 @@ func (h *Handle) HandleSnapshotRead(
 		resp.Succeed = false
 		return nil, nil
 	}
-	checkpoints, err := checkpoint.ListSnapshotCheckpoint(
+	checkpoints, err := checkpoint.ListLatestSnapshotCheckpoint(
 		ctx,
 		"",
 		h.db.Runtime.Fs,
 		snapshot,
-		h.db.BGCheckpointRunner.GetCheckpointMetaFiles())
+		h.db.BGCheckpointRunner.GetCheckpointMetaFiles)
 	if err != nil {
 		resp.Succeed = false
 		return nil, err
@@ -152,56 +148,28 @@ func (h *Handle) HandleStorageUsage(ctx context.Context, meta txn.TxnMeta,
 		v2.TaskStorageUsageReqDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	memo.EnterProcessing()
-	defer func() {
-		resp.Magic = logtail.StorageUsageMagic
-		memo.LeaveProcessing()
-	}()
-
-	usages := memo.GatherAllAccSize()
-
-	newIds := make([]uint64, 0)
+	resp.Magic = logtail.StorageUsageMagic
+	add := func(id, size, snapshotSize uint64, hint string) {
+		memo.AddReqTrace(id, size, start, hint)
+		resp.AccIds = append(resp.AccIds, int64(id))
+		resp.Sizes = append(resp.Sizes, size)
+		resp.SnapshotSizes = append(resp.SnapshotSizes, snapshotSize)
+	}
+	// Also the other accounts with snapshots, because the CN caches the answer.
+	snapshotSizes := memo.SnapshotSizes()
+	sizes := sizesOfOpenTables(h.db.Catalog, req.AccIds)
 	for _, id := range req.AccIds {
-		if usages != nil {
-			if size, exist := usages[uint64(id)]; exist {
-				memo.AddReqTrace(uint64(id), size[0], start, "req")
-				resp.AccIds = append(resp.AccIds, int64(id))
-				resp.Sizes = append(resp.Sizes, size[0])
-				resp.SnapshotSizes = append(resp.SnapshotSizes, size[1])
-				delete(usages, uint64(id))
-				continue
-			}
-		}
-		// new account which haven't been collect
-		newIds = append(newIds, uint64(id))
+		add(uint64(id), sizes[uint64(id)], snapshotSizes[uint64(id)], "req")
 	}
-
-	for accId, size := range usages {
-		memo.AddReqTrace(uint64(accId), size[0], start, "oth")
-		resp.AccIds = append(resp.AccIds, int64(accId))
-		resp.Sizes = append(resp.Sizes, size[0])
-		resp.SnapshotSizes = append(resp.SnapshotSizes, size[1])
-	}
-
-	// new accounts
-	traverseCatalogForNewAccounts(h.db.Catalog, memo, newIds)
-	for idx := range newIds {
-		if size, snapshotSize, exist := memo.GatherNewAccountSize(uint64(newIds[idx])); exist {
-			resp.AccIds = append(resp.AccIds, int64(newIds[idx]))
-			resp.Sizes = append(resp.Sizes, size)
-			resp.SnapshotSizes = append(resp.SnapshotSizes, snapshotSize)
-			memo.AddReqTrace(uint64(newIds[idx]), size, start, "new, ready")
+	for id, snapshotSize := range snapshotSizes {
+		if _, ok := sizes[id]; !ok {
+			add(id, 0, snapshotSize, "oth")
 		}
 	}
-
-	memo.ClearNewAccCache()
-
-	abstract := memo.GatherObjectAbstractForAllAccount()
-	for _, acc := range resp.AccIds {
-		resp.ObjCnts = append(resp.ObjCnts, uint64(abstract[uint64(acc)].TotalObjCnt))
-		resp.BlkCnts = append(resp.BlkCnts, uint64(abstract[uint64(acc)].TotalBlkCnt))
-		resp.RowCnts = append(resp.RowCnts, uint64(abstract[uint64(acc)].TotalRowCnt))
-	}
+	// The counts are not known.
+	resp.ObjCnts = make([]uint64, len(resp.AccIds))
+	resp.BlkCnts = make([]uint64, len(resp.AccIds))
+	resp.RowCnts = make([]uint64, len(resp.AccIds))
 
 	resp.Succeed = true
 
@@ -218,14 +186,8 @@ func getChangedListFromCheckpoints(
 ) (accIds, dbIds, tblIds []uint64, oldest types.TS, err error) {
 
 	var (
-		dbEntry *catalog2.DBEntry
+		databases = h.GetDB().Catalog.NewTableLookup()
 	)
-
-	logErr := func(e error, hint string) {
-		logutil.Info("handle get changed table list from ckp failed",
-			zap.Error(e),
-			zap.String("hint", hint))
-	}
 
 	ckp := h.GetDB().BGCheckpointRunner.MaxCheckpoint()
 	if ckp == nil {
@@ -312,15 +274,14 @@ func getChangedListFromCheckpoints(
 				if !isTheTblIWant(tblIds, tid, commit) {
 					return nil
 				}
-				dbEntry, err = h.GetDB().Catalog.GetDatabaseByID(dbid)
-				if err != nil {
-					logErr(err, fmt.Sprintf("get db entry failed: %d", dbid))
-					return nil
+				account, exists, err := databases.Account(ctx, dbid)
+				if err != nil || !exists {
+					return err
 				}
 
 				tblIds = append(tblIds, tid)
 				dbIds = append(dbIds, dbid)
-				accIds = append(accIds, uint64(dbEntry.GetTenantID()))
+				accIds = append(accIds, uint64(account))
 				return nil
 			},
 		); err != nil {
@@ -410,9 +371,9 @@ func getChangedListFromDirtyTree(
 ) (accIds, dbIds, tblIds []uint64, err error) {
 
 	var (
-		dbEntry  *catalog2.DBEntry
-		truncate = h.db.LogtailMgr.GetTruncateTS()
-		reader   *logtail.Reader
+		databases = h.GetDB().Catalog.NewTableLookup()
+		truncate  = h.db.LogtailMgr.GetTruncateTS()
+		reader    *logtail.Reader
 	)
 
 	if truncate.GT(&from) {
@@ -432,14 +393,17 @@ func getChangedListFromDirtyTree(
 			continue
 		}
 
-		dbEntry, err = h.GetDB().Catalog.GetDatabaseByID(v.DbID)
+		account, exists, err := databases.Account(ctx, v.DbID)
 		if err != nil {
+			return nil, nil, nil, err
+		}
+		if !exists {
 			continue
 		}
 
 		tblIds = append(tblIds, v.ID)
 		dbIds = append(dbIds, v.DbID)
-		accIds = append(accIds, uint64(dbEntry.GetTenantID()))
+		accIds = append(accIds, uint64(account))
 	}
 
 	return
@@ -750,45 +714,20 @@ func (h *Handle) HandleDiskCleaner(
 		err = h.db.Controller.SwitchTxnMode(ctx, 4, "")
 		return
 	case cmd_util.ForceGC:
-		selector := clusterservice.NewSelectAll()
-		client := h.client
-		maxTS := types.MaxTs()
-		minTS := maxTS
-		var reqError error
-		clusterservice.GetMOCluster(client.ServiceID()).GetCNService(
-			selector,
-			func(cn metadata.CNService) bool {
-				mintsReq := client.NewRequest(querypb.CmdMethod_MinTimestamp)
-				mintsCtx, cancel := context.WithTimeoutCause(ctx, time.Second*10,
-					moerr.NewInternalError(ctx, "Get MinTimestamp"))
-				defer cancel()
-
-				mintsResp, mintsErr := client.SendMessage(mintsCtx, cn.QueryAddress, mintsReq)
-				if mintsErr != nil {
-					reqError = moerr.AttachCause(mintsCtx, mintsErr)
-					return false
-				}
-				ts := types.BuildTS(mintsResp.MinTimestampResponse.MinTimestamp.PhysicalTime,
-					mintsResp.MinTimestampResponse.MinTimestamp.LogicalTime)
-				if !ts.IsEmpty() && ts.LT(&maxTS) && ts.LT(&minTS) {
-					minTS = ts
-				}
-				return false
-			})
-		if reqError != nil {
-			err = reqError
-			return
+		// Use the same membership and reader generations as automatic GC.
+		// Routing may already exclude a process that still holds a snapshot.
+		if h.db.Opts == nil || h.db.Opts.MinActiveSnapshot == nil {
+			return nil, moerr.NewInternalError(ctx, "manual GC requires the TN snapshot collector")
 		}
-		if minTS.Equal(&maxTS) {
-			return
+		minTS, err := h.db.Opts.MinActiveSnapshot(ctx)
+		if err != nil || minTS.IsEmpty() {
+			return nil, err
 		}
-		histroyRetention := time.Now().UTC().UnixNano() - minTS.Physical()
-		err = h.db.ForceGlobalCheckpoint(ctx, minTS, time.Duration(histroyRetention))
-		if err != nil {
-			return
+		retention := time.Since(time.Unix(0, minTS.Physical()))
+		if err := h.db.ForceGlobalCheckpoint(ctx, minTS, retention); err != nil {
+			return nil, err
 		}
-		err = h.db.DiskCleaner.ForceGC(ctx, &minTS)
-		return
+		return nil, h.db.DiskCleaner.ForceGC(ctx, &minTS)
 	case cmd_util.GCDetails:
 		var tables map[uint32]*gc.TableStats
 		tables, err = h.db.DiskCleaner.GetDetails(ctx)

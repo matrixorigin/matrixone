@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
@@ -769,6 +770,11 @@ func (db *txnDatabase) getTableItem(
 		return nil, err
 	}
 	defer pin.Release()
+	complete, err := c.EnsureTable(ctx, pin,
+		cache.TableName{DatabaseID: db.databaseId, Database: db.databaseName, Table: name}, item.Ts)
+	if err != nil {
+		return nil, err
+	}
 	ok, err := c.GetTableWithSchema(ctx, &item)
 	if err != nil {
 		return nil, err
@@ -792,7 +798,8 @@ func (db *txnDatabase) getTableItem(
 			}
 		}
 		var tableitem *cache.TableItem
-		if !c.CanServeAccount(pin, types.TimestampToTS(db.op.SnapshotTS())) {
+		if !complete {
+			v2.CatalogCacheReadStorageCounter.Inc()
 			logutil.Info("FIND_TABLE loadTableFromStorage", zap.String("table", name), zap.Uint32("accountID", accountID), zap.String("txn", db.op.Txn().DebugString()), zap.String("cacheTS", c.GetStartTS().ToString()))
 			if tableitem, err = db.loadTableFromStorage(ctx, accountID, name); err != nil {
 				return nil, err

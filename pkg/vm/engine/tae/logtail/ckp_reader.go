@@ -840,6 +840,37 @@ func (reader *CKPReader) ConsumeCheckpointWithTableID(
 	}
 }
 
+// VisitTableInCheckpoints visits the objects of one table, oldest checkpoint
+// first. An object can be visited several times: when it is created, when it is
+// dropped, and in checkpoints that repeat it.
+func VisitTableInCheckpoints(
+	ctx context.Context,
+	checkpoints []CheckpointLocation,
+	tableID uint64,
+	fs fileservice.FileService,
+	visit func(objectType int8, stats objectio.ObjectStats, create, drop types.TS),
+) error {
+	for _, ckp := range checkpoints {
+		reader := NewCKPReaderWithTableID_V2(ckp.Version, ckp.Location, tableID, engine.CheckpointAllocator, fs)
+		if err := reader.ReadMeta(ctx); err != nil {
+			return err
+		}
+		if err := reader.ConsumeCheckpointWithTableID(ctx, func(
+			_ context.Context, _ fileservice.FileService, object objectio.ObjectEntry, isTombstone bool,
+		) error {
+			objectType := ckputil.ObjectType_Data
+			if isTombstone {
+				objectType = ckputil.ObjectType_Tombstone
+			}
+			visit(objectType, object.ObjectStats, object.CreateTime, object.DeleteTime)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func consumeCheckpointWithTableID(
 	ctx context.Context,
 	forEachObject func(ctx context.Context, fs fileservice.FileService, obj objectio.ObjectEntry, isTombstone bool) (err error),
