@@ -466,25 +466,31 @@ name VARCHAR(100)
 CREATE TABLE t_union2_ci (
 name VARCHAR(100)
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
-INSERT INTO t_union1_ci VALUES ('Apple'), ('Banana');
-INSERT INTO t_union2_ci VALUES ('apple'), ('Cherry');
+INSERT INTO t_union1_ci VALUES ('ApPle'), ('Banana');
+INSERT INTO t_union2_ci VALUES ('aPple'), ('Cherry');
+SELECT LOWER(name) AS folded,
+IF(HEX(name) IN (HEX('ApPle'), HEX('aPple'), HEX('Banana'), HEX('Cherry')), 1, 0) AS is_original
+FROM (
 SELECT name FROM t_union1_ci
 UNION
 SELECT name FROM t_union2_ci
-ORDER BY name;
-name
-apple
-Banana
-Cherry
+) AS u
+ORDER BY folded;
+folded    is_original
+apple    1
+banana    1
+cherry    1
+SELECT name FROM (
 SELECT name FROM t_union1_ci
 UNION ALL
 SELECT name FROM t_union2_ci
-ORDER BY name;
+) AS u
+ORDER BY HEX(name);
 name
-Apple
+ApPle
 Banana
 Cherry
-apple
+aPple
 CREATE TABLE t_functions (
 id INT PRIMARY KEY,
 data VARCHAR(200)
