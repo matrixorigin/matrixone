@@ -152,19 +152,29 @@ func TestPipelineBurstProgress(t *testing.T) {
 	})
 }
 
-func TestPipelineBurstAdmissionAndReset(t *testing.T) {
-	// Drain requests by hand so an empty queue can be distinguished from
-	// a worker that has dequeued a different client's request.
+type burstPublicationFactory struct{}
+
+func (burstPublicationFactory) Create(string, ...BackendOption) (Backend, error) {
+	rb := &remoteBackend{}
+	rb.atomic.lastActiveTime.Store(time.Now())
+	return rb, nil
+}
+
+func newBurstAdmissionClient(t *testing.T) (*client, *backendGeneration, func(*backendGeneration)) {
+	t.Helper()
 	m := newClientGCManager()
-	defer m.stop()
-	c := &client{gcManager: m, logger: m.logger}
+	t.Cleanup(m.stop)
+	c := &client{
+		gcManager: m, logger: m.logger,
+		metrics: newMetrics(t.Name()), factory: burstPublicationFactory{},
+	}
 	c.options.enableAutoCreate = true
 	c.options.maxBackendsPerHost = 3
 	WithClientParallelStreamExpansion()(c)
 	rb := &remoteBackend{}
 	rb.atomic.lastActiveTime.Store(time.Now())
 	rb.Lock()
-	defer rb.Unlock()
+	t.Cleanup(rb.Unlock)
 	c.mu.backends = map[string][]Backend{"peer": {rb}}
 	c.mu.ops = map[string]*op{"peer": {}}
 	c.mu.creating = make(map[string]*backendCreateState)
@@ -176,6 +186,76 @@ func TestPipelineBurstAdmissionAndReset(t *testing.T) {
 		_, _, err := c.lookupBackend("peer", true, &progress)
 		require.ErrorIs(t, err, ErrBackendCreating)
 	}
+	return c, g, miss
+}
+
+func TestPipelineBurstPublicationAccounting(t *testing.T) {
+	c, g, miss := newBurstAdmissionClient(t)
+	m := c.gcManager
+	c.options.maxBackendsPerHost = 8
+	for range 6 {
+		miss(g)
+	}
+	require.Len(t, m.createC, 2)
+	head, second := <-m.createC, <-m.createC
+	miss(g)
+	require.Len(t, m.createC, 1)
+	third := <-m.createC
+	observed := head.state.reuse.Load().done
+	// Execute just the publication, not the manager's subsequent metrics
+	// bookkeeping. A woken waiter can run at precisely this boundary.
+	b, err := c.createBackendForClaimedState("peer", false, third.state, true)
+	require.NoError(t, err)
+	select {
+	case <-observed:
+	default:
+		t.Fatal("companion did not signal publication")
+	}
+	require.Equal(t, int64(2), m.outstandingCreates.Load())
+	b.Lock() // another stream won the published backend
+	defer b.Unlock()
+	for range 8 {
+		miss(g)
+	}
+	require.Len(t, m.createC, 1, "waiters must be able to replace the third creation immediately")
+	require.Same(t, second.state, head.state.companion)
+	third.state.retireCreate() // returning worker must not retire the replacement
+	require.Equal(t, int64(3), m.outstandingCreates.Load())
+	replacement := <-m.createC
+	miss(g)
+	require.Len(t, m.burstC, 1)
+	fourth := <-m.burstC
+	burst, err := c.createBackendForClaimedState("peer", false, fourth.state, true)
+	require.NoError(t, err)
+	burst.Lock()
+	defer burst.Unlock()
+	// No worker is receiving yet. Retain exactly one eligible replacement
+	// even when every waiter runs before the worker's next receive.
+	for range 10 {
+		miss(g)
+	}
+	require.Len(t, m.burstC, 1)
+	require.Empty(t, m.createC)
+	fourth.state.retireCreate()
+	require.Equal(t, int64(4), m.outstandingCreates.Load())
+	queuedBurst := replacement.state.companion
+	require.NotNil(t, queuedBurst)
+	m.stop()
+	require.True(t, backendCreateDone(queuedBurst))
+	require.Equal(t, int64(3), m.outstandingCreates.Load())
+	for _, req := range []createRequest{head, second, replacement} {
+		req.state.retireCreate()
+		c.releaseBackendCreate(req.backend, req.state)
+	}
+	require.Zero(t, m.outstandingCreates.Load())
+	require.Empty(t, c.mu.creating)
+}
+
+func TestPipelineBurstAdmissionAndReset(t *testing.T) {
+	// Drain requests by hand so an empty queue can be distinguished from
+	// a worker that has dequeued a different client's request.
+	c, g, miss := newBurstAdmissionClient(t)
+	m := c.gcManager
 	for range 10 {
 		miss(g)
 	}
@@ -194,9 +274,10 @@ func TestPipelineBurstAdmissionAndReset(t *testing.T) {
 	miss(g)
 	require.Len(t, m.createC, 1)
 	tail := (<-m.createC).state
-	miss(g) // no worker listening on the direct handoff
+	miss(g)
 	require.Empty(t, m.createC)
-	require.Equal(t, int64(3), m.outstandingCreates.Load())
+	require.Len(t, m.burstC, 1)
+	require.Equal(t, int64(4), m.outstandingCreates.Load())
 	require.True(t, c.expireBackendCreateQueue("peer", middle))
 	c.releaseBackendCreate("peer", middle) // late worker after expiry
 	require.Same(t, tail, head.companion)
@@ -204,11 +285,14 @@ func TestPipelineBurstAdmissionAndReset(t *testing.T) {
 	require.Same(t, tail, c.mu.creating["peer"])
 	c.invalidateBackendCreateLocked("peer")
 	require.Empty(t, c.mu.creating)
+	require.Equal(t, int64(4), m.outstandingCreates.Load(), "reset must not retire queued or in-flight work")
 	for _, claim := range []*backendCreateState{head, middle, tail} {
 		require.True(t, backendCreateDone(claim))
 		require.ErrorIs(t, claim.ctx.Err(), context.Canceled)
-		m.outstandingCreates.Add(-1)
+		claim.retireCreate()
 	}
+	require.Equal(t, int64(1), m.outstandingCreates.Load())
+	m.stop() // discard the stale queued burst
 	require.Zero(t, m.outstandingCreates.Load())
 }
 

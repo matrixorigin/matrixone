@@ -1430,6 +1430,10 @@ func (c *client) createBackendForClaimedState(
 	state.generation.connectTimedOut = false
 	rb, measured := b.(*remoteBackend)
 	state.generation.fastDial = measured && rb.fastInitialDial
+	// Retire this create under the same lock as publication and claim
+	// removal. A waiter that loses the new connection can immediately
+	// compare the remaining claims with the manager's outstanding work.
+	state.retireCreate()
 	state.generation.publications++
 	// Waiters share the head. If its companion won, invalidate the busy
 	// pool snapshot and let them select the new backend through normal admission.
@@ -1488,6 +1492,10 @@ func (g *backendGeneration) initialDialOption(expanding bool) BackendOption {
 }
 
 type backendCreateState struct {
+	// Set before enqueue. Only the worker (or the queue drain in its
+	// place) owns this credit; expiring or resetting a claim is not enough
+	// to release it while the corresponding work is still outstanding.
+	outstanding *atomic.Int64
 	// Short list per generation, protected by c.mu. Waiters always observe
 	// the head; each companion has its own cancellation and queue deadline.
 	companion  *backendCreateState
@@ -1600,6 +1608,15 @@ func newBackendCreateState(
 		queuedAt:   time.Now(),
 		started:    make(chan struct{}),
 		done:       make(chan struct{}),
+	}
+}
+
+// Successful publication retires the credit early. Worker cleanup covers
+// all other exits, including stale work. Synchronous creates have no credit.
+func (s *backendCreateState) retireCreate() {
+	if s != nil && s.outstanding != nil {
+		s.outstanding.Add(-1)
+		s.outstanding = nil
 	}
 }
 

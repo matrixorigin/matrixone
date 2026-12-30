@@ -43,7 +43,7 @@ const (
 	// Increased from 1024 to 4096 to reduce request drops in high-load scenarios.
 	DefaultGCChannelBufferSize = 4096
 
-	// Four shared workers, plus one direct-handoff worker for sustained
+	// Four shared workers, plus one dedicated worker for sustained
 	// exclusive contention. Leave a shared worker free for other clients.
 	backendCreateWorkerCount  = 4
 	maxSharedStreamCreates    = backendCreateWorkerCount - 1
@@ -191,8 +191,10 @@ type clientGCManager struct {
 	// Channels for coordinating GC tasks
 	gcInactiveC chan gcInactiveRequest
 	createC     chan createRequest
-	burstC      chan createRequest
-	// Include dequeued work and stale requests until their worker returns.
+	// One slot retains a replacement while the dedicated worker finishes
+	// post-publication bookkeeping. Admission still counts queued work.
+	burstC chan createRequest
+	// Count until publication, or until failed/stale work is disposed of.
 	outstandingCreates atomic.Int64
 	// gcIdleIntervalC carries live ticker resets for an active manager. Capacity
 	// one coalesces rapid config updates to the newest interval.
@@ -262,7 +264,7 @@ func newClientGCManager() *clientGCManager {
 		channelBufferSize:          bufferSize,
 		gcInactiveC:                make(chan gcInactiveRequest, bufferSize),
 		createC:                    make(chan createRequest, bufferSize),
-		burstC:                     make(chan createRequest),
+		burstC:                     make(chan createRequest, 1),
 		gcIdleIntervalC:            make(chan time.Duration, 1),
 		logger:                     logutil.GetPanicLoggerWithLevel(zap.ErrorLevel).Named("morpc-gc"),
 		gcInactiveDropCounter:      gcInactiveDropCounter,
@@ -444,6 +446,7 @@ func (m *clientGCManager) enqueueCreateLocked(
 		m.outstandingCreates.Add(1)
 	}
 	pending := newBackendCreateState(generation, m.createCtx)
+	pending.outstanding = &m.outstandingCreates
 	queue := m.createC
 	if shared == maxSharedStreamCreates {
 		pending.burst = true
@@ -464,10 +467,10 @@ func (m *clientGCManager) enqueueCreateLocked(
 		}
 		return pending, true
 	default:
-		m.outstandingCreates.Add(-1)
+		pending.retireCreate()
 		pending.stop()
 		if pending.burst {
-			return nil, false // optional direct handoff, not a queue drop
+			return nil, false // optional expansion, not a shared queue drop
 		}
 		// Channel is full: release the exact claim so the caller can surface
 		// local backpressure and a later operation can retry admission.
@@ -606,8 +609,8 @@ func (m *clientGCManager) runCreateLoop(queue <-chan createRequest, updateQueueG
 			stopping := m.stopping
 			m.mu.RUnlock()
 			if stopping {
+				req.state.retireCreate()
 				req.c.releaseBackendCreate(req.backend, req.state)
-				m.outstandingCreates.Add(-1)
 				return
 			}
 			if registered {
@@ -634,7 +637,7 @@ func (m *clientGCManager) runCreateLoop(queue <-chan createRequest, updateQueueG
 			} else {
 				req.c.releaseBackendCreate(req.backend, req.state)
 			}
-			m.outstandingCreates.Add(-1)
+			req.state.retireCreate()
 		}
 	}
 }
@@ -699,7 +702,8 @@ func (m *clientGCManager) stop() {
 	// the channel replacement below. Every unprocessed exact state is
 	// terminated so waiters cannot remain blocked on done forever.
 	m.drainGCInactiveQueue()
-	m.drainCreateQueue()
+	m.drainCreateQueue(m.createC)
+	m.drainCreateQueue(m.burstC)
 
 	m.mu.Lock()
 	m.started = false
@@ -708,7 +712,7 @@ func (m *clientGCManager) stop() {
 	m.stopC = make(chan struct{})
 	m.gcInactiveC = make(chan gcInactiveRequest, m.channelBufferSize)
 	m.createC = make(chan createRequest, m.channelBufferSize)
-	m.burstC = make(chan createRequest)
+	m.burstC = make(chan createRequest, 1)
 	m.gcIdleIntervalC = make(chan time.Duration, 1)
 	m.registeredClientsGauge.Set(0)
 	m.gcInactiveQueueLengthGauge.Set(0)
@@ -755,12 +759,12 @@ func (m *clientGCManager) drainGCInactiveQueue() {
 	}
 }
 
-func (m *clientGCManager) drainCreateQueue() {
+func (m *clientGCManager) drainCreateQueue(queue <-chan createRequest) {
 	for {
 		select {
-		case req := <-m.createC:
+		case req := <-queue:
+			req.state.retireCreate()
 			req.c.releaseBackendCreate(req.backend, req.state)
-			m.outstandingCreates.Add(-1)
 		default:
 			return
 		}
