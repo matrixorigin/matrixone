@@ -23,20 +23,29 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
+// IsGeneralCIPrefixPattern is shared with the planner. This subset of LIKE
+// compares prefix weights without compiling a pattern or decoding the suffix.
+func IsGeneralCIPrefixPattern(pattern []byte) bool {
+	if len(pattern) < 2 || pattern[len(pattern)-1] != '%' {
+		return false
+	}
+	for _, b := range pattern[:len(pattern)-1] {
+		if b >= utf8.RuneSelf || b == '%' || b == '_' || b == DefaultEscapeChar {
+			return false
+		}
+	}
+	return true
+}
+
 func tryGeneralCIPrefixLike(
 	ctx context.Context, values, patterns vector.FunctionParameterWrapper[types.Varlena],
 	result *vector.FunctionResult[bool], length int,
 ) (bool, error) {
 	pattern, null := patterns.GetStrValue(0)
-	if null || len(pattern) < 2 || pattern[len(pattern)-1] != '%' {
+	if null || !IsGeneralCIPrefixPattern(pattern) {
 		return false, nil
 	}
 	prefix := pattern[:len(pattern)-1]
-	for _, b := range prefix {
-		if b >= utf8.RuneSelf || b == '%' || b == '_' || b == DefaultEscapeChar {
-			return false, nil
-		}
-	}
 	for row := uint64(0); row < uint64(length); row++ {
 		if likeBatchCanceled(ctx, row) {
 			return true, ctx.Err()

@@ -90,3 +90,32 @@ above the CTE does not stop the search when the target appears. In the
 CTE input fell from 256,229,846 to 34,893,298 rows and output fell from
 4,586,571 to 561,340 rows. Both executions returned the same distance
 histogram.
+
+## Checking dense pairs in a recursive CTE
+
+When the key is a pair of integers such as `(source, vertex)`,
+[MergeCTE](../../pkg/sql/colexec/mergecte/bit_matrix.go) can assign a
+number to each distinct value on either axis. A bit at the intersection
+records whether the pair has appeared. Late in a search, most candidate
+pairs may already have their bit set.
+
+After several large batches with stable numbering and few new pairs,
+[two readers](../../pkg/sql/colexec/mergecte/matrix_probe.go) can check
+disjoint halves of a batch against the same matrix. Each reader borrows
+an existing iterator and its fixed array to record possible first visits.
+Neither reader changes the matrix. If the same new pair appears in both
+halves, both readers can report it. The caller rechecks the bits in input
+order after both readers finish, so only the earlier row survives.
+
+An unknown value, a missing matrix word or a full list discards both
+lists. The original serial loop handles the entire batch. It also handles
+DOP 1, small batches, dictionary vectors, NULL-bearing keys and competing
+queries detected by adaptive admission. Successful probes keep the same
+256-row boundaries for conversion to packed keys. This preserves the order
+of allocations even when the last new pair in a unit triggers conversion.
+
+In the [SF10 comparison](https://github.com/matrixorigin/matrixone/pull/36637),
+reachability from 100 sources took 6,343 ms on the base build and 5,588 ms
+with the two readers. Four concurrent searches took 6,404 and 6,403 ms
+per wave. Across eight paired starts, the intervals for the four-client
+and DOP 1 differences both included zero.

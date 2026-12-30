@@ -117,6 +117,37 @@ func (a *allocator) allocate(
 	return from.Load(), to.Load(), lastAllocateAt, err
 }
 
+// The plan owns only immutable input and private output storage: the caller
+// can stop waiting while an accepted allocator action still owns its borrow.
+func (a *allocator) allocatePlanned(
+	ctx context.Context,
+	tableID uint64,
+	col string,
+	plan offsetPlan,
+	txnOp client.TxnOperator,
+) error {
+	accountID, err := getAccountID(ctx)
+	if err != nil {
+		return err
+	}
+	result := make(chan error, 1)
+	if err := a.enqueue(ctx, action{
+		ctx: ctx, txnOp: txnOp, accountID: accountID, actionType: allocType,
+		tableID: tableID, col: col, plan: plan,
+		applyAllocate: func(_, _ uint64, _ timestamp.Timestamp, err error) { result <- err },
+	}); err != nil {
+		return err
+	}
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-a.done:
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+}
+
 func (a *allocator) asyncAllocate(
 	ctx context.Context,
 	tableID uint64,
@@ -315,12 +346,14 @@ func (a *allocator) doAllocate(act action) {
 	ctx, cancel := context.WithTimeoutCause(ctx, defaultAllocateTimeout, moerr.CauseDoAllocate)
 	defer cancel()
 
-	from, to, lastAllocateAt, err := a.store.Allocate(
-		ctx,
-		act.tableID,
-		act.col,
-		act.count,
-		act.txnOp)
+	var from, to uint64
+	var lastAllocateAt timestamp.Timestamp
+	var err error
+	if act.plan == nil {
+		from, to, lastAllocateAt, err = a.store.Allocate(ctx, act.tableID, act.col, act.count, act.txnOp)
+	} else {
+		from, to, lastAllocateAt, err = a.store.AllocatePlanned(ctx, act.tableID, act.col, act.plan, act.txnOp)
+	}
 	err = moerr.AttachCause(ctx, err)
 	if a.logger.Enabled(zap.DebugLevel) {
 		a.logger.Debug(
@@ -397,6 +430,7 @@ type action struct {
 	col           string
 	colIndex      int
 	count         int
+	plan          offsetPlan
 	minValue      uint64
 	applyAllocate func(uint64, uint64, timestamp.Timestamp, error)
 	applyUpdate   func(error)

@@ -28,10 +28,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -335,7 +337,9 @@ func TestMergeReservationContinuesAfterDenial(t *testing.T) {
 	})
 	sched.handleTaskTrigger(trigger)
 	supp := sched.supps[table.ID()]
+	denied := testutil.ToFloat64(v2.TaskMergeDeniedCounter)
 	sched.doSched(nil, supp.todo)
+	require.Equal(t, denied+1, testutil.ToFloat64(v2.TaskMergeDeniedCounter), "one of three merges was denied")
 	require.Len(t, executor.tasks, 2)
 	first, second := <-executor.tasks, <-executor.tasks
 	t.Cleanup(func() {
@@ -359,6 +363,7 @@ func TestMergeReservationContinuesAfterDenial(t *testing.T) {
 	clock.Advance(5 * time.Second)
 	sched.doSched(nil, supp.todo)
 	require.Len(t, executor.tasks, 1, "already submitted candidates must not run again")
+	require.Equal(t, denied+1, testutil.ToFloat64(v2.TaskMergeDeniedCounter), "the retry had memory")
 	retried := <-executor.tasks
 	t.Cleanup(func() { retried.doneCB.OnExecDone(nil) })
 	require.Equal(t, table.stats[3:6], retried.objs)
@@ -434,6 +439,16 @@ func TestMergeReservationInlineCompletion(t *testing.T) {
 
 // The simulated RSS and reservations let gathering and aggregate admission
 // see different available budgets without relying on the test host's memory.
+// strictRscController denies what does not fit into its limit.
+type strictRscController struct{ *testRscController }
+
+func (r strictRscController) Acquire(ask int64) (int64, bool) {
+	if available := r.Available(); ask > available {
+		return available, false
+	}
+	return r.testRscController.Acquire(ask)
+}
+
 type manualMergeAdmissionProbe struct {
 	*testRscController
 	budget    int64
@@ -821,11 +836,11 @@ func TestExpiredManualMergeRetryReleasesMetadataUnderMemoryPressure(t *testing.T
 	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
 	sched := NewMergeScheduler(100*time.Second,
 		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, clock)
-	sched.PatchTestRscController(rc)
+	sched.PatchTestRscController(strictRscController{rc})
 	supp := sched.supps[table.ID()]
 	retry := NewMMsgTaskTrigger(table).WithByUser(true)
 	retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
-	retry.assigns = []mergeTask{{eSize: 40 * mpool.MB, note: "expire under pressure"}}
+	retry.assigns = []mergeTask{{eSize: 500 * mpool.MB, note: "expire under pressure"}}
 	sched.handleTaskTrigger(retry)
 	sched.pq.Update(supp.todo, clock.Now())
 	sched.Start()
@@ -1195,11 +1210,11 @@ func TestManualMergeRetryRechecksAfterMemoryPressure(t *testing.T) {
 	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
 	sched := NewMergeScheduler(100*time.Second,
 		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, clock)
-	sched.PatchTestRscController(rc)
+	sched.PatchTestRscController(strictRscController{rc})
 	supp := sched.supps[table.ID()]
 	retry := NewMMsgTaskTrigger(table).WithByUser(true)
 	retry.retryUntil = clock.Now().Add(manualMergeRetryWindow)
-	retry.assigns = []mergeTask{{eSize: 40 * mpool.MB, note: "pressure retry"}}
+	retry.assigns = []mergeTask{{eSize: 500 * mpool.MB, note: "pressure retry"}}
 	sched.handleTaskTrigger(retry)
 	sched.pq.Update(supp.todo, clock.Now())
 	sched.Start()
@@ -1211,7 +1226,7 @@ func TestManualMergeRetryRechecksAfterMemoryPressure(t *testing.T) {
 	require.NotEmpty(t, answer.Triggers)
 	require.Empty(t, executor.tasks)
 	// The query reply can precede the next loop iteration. Wait until the
-	// low-memory branch has actually armed its retry timer.
+	// denied retry has actually armed its timer.
 	for {
 		select {
 		case reset := <-clock.resets:
@@ -1237,7 +1252,7 @@ retryArmed:
 				clock.Advance(reset.delay)
 			}
 		case <-ctx.Done():
-			t.Fatal("low-memory gate did not recheck the queued manual retry")
+			t.Fatal("the scheduler did not recheck the queued manual retry")
 		}
 	}
 retryCompleted:
@@ -1326,7 +1341,6 @@ func BenchmarkMergeRetryWithIdleTables(b *testing.B) {
 			for b.Loop() {
 				sched.handleReservationReleased()
 				sched.pruneExpiredManualRetries(now)
-				sched.nextPendingManualRetryDue(now)
 			}
 		})
 	}
