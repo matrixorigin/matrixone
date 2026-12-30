@@ -277,7 +277,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			if err = rejectNonReversibleCorrelatedNumeric(b.GetContext(), b.ctx, expr); err != nil {
 				return nil, err
 			}
-			expr, _, err = storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, expr)
+			expr, _, err = b.builder.storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, expr)
 			if err != nil {
 				return nil, err
 			}
@@ -8067,7 +8067,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 			if err := rejectNonReversibleCorrelatedNumeric(b.GetContext(), b.ctx, item); err != nil {
 				return nil, err
 			}
-			recovered, changed, err := storedMySQLSpecialNumericExpr(
+			recovered, changed, err := b.builder.storedMySQLSpecialNumericExpr(
 				b.GetContext(), b.ctx, item,
 			)
 			if err != nil {
@@ -8088,7 +8088,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 		if err := rejectNonReversibleCorrelatedNumeric(b.GetContext(), b.ctx, left); err != nil {
 			return nil, err
 		}
-		recovered, changed, err := storedMySQLSpecialNumericExpr(
+		recovered, changed, err := b.builder.storedMySQLSpecialNumericExpr(
 			b.GetContext(), b.ctx, left,
 		)
 		if err != nil {
@@ -8189,7 +8189,7 @@ func (b *baseBinder) subqueryNodeAndContext(expr *Expr) (*plan.Node, *BindContex
 	return node, bindCtx
 }
 
-func storedMySQLSpecialNumericExpr(
+func (builder *QueryBuilder) storedMySQLSpecialNumericExpr(
 	ctx context.Context, bindCtx *BindContext, expr *Expr,
 ) (*Expr, bool, error) {
 	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
@@ -8202,7 +8202,7 @@ func storedMySQLSpecialNumericExpr(
 	if storageType == nil || !mysqlSpecialOrderTypeReversible(storageType) {
 		return expr, false, nil
 	}
-	recovered, err := makeMySQLSpecialNumericValue(ctx, expr, storageType)
+	recovered, err := builder.numericOrderOperand(ctx, bindCtx, expr, storageType)
 	if err != nil {
 		return nil, false, err
 	}

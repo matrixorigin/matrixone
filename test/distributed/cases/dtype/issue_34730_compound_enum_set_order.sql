@@ -12,7 +12,7 @@ select x from enum_values union all select null order by x+0 limit 1;
 select x from enum_values union all select null order by x+0 limit 1 offset 1;
 select x from enum_values union all select null order by x+0 limit 1 offset 2;
 -- @regex("Output: .*_enum_display_to_index", true)
-explain verbose select x from enum_values union all select null order by x+0;
+explain verbose select x from enum_values union distinct select null order by x+0;
 select x from (select x from enum_values union all select null) d order by x+0;
 select x from enum_values union all select null order by x;
 select x as label from enum_values union all select null order by label+0 desc limit 1;

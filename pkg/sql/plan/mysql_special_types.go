@@ -169,7 +169,7 @@ func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bi
 	default:
 		return expr, nil
 	}
-	raw, ok, err := storedMySQLSpecialNumericExpr(ctx, bindCtx, operand)
+	raw, ok, err := builder.storedMySQLSpecialNumericExpr(ctx, bindCtx, operand)
 	if err != nil {
 		return nil, err
 	}
@@ -883,6 +883,49 @@ func (bc *BindContext) mysqlSpecialNumericOperandType(expr *plan.Expr) *plan.Typ
 	return bc.mysqlSpecialNumericTypeForExpr(expr)
 }
 
+// For a direct UNION ALL, carry the stored number alongside the label
+// instead of decoding the label for every row.
+func (builder *QueryBuilder) numericOrderOperand(ctx context.Context, bc *BindContext, expr *Expr, domain *Type) (*Expr, error) {
+	if builder != nil && bc.compoundNumericOrderTypeForExpr(expr) != nil && builder.canProjectOrderStorage(expr.GetCol(), domain) {
+		nullType := domain
+		if isSetPlanType(domain) {
+			nullType = &Type{Id: int32(types.T_uint64)}
+		}
+		if raw, found, err := builder.materializeProjectedMySQLSpecialStorage(expr, nil, nil, nullType); found || err != nil {
+			return raw, err
+		}
+	}
+	return makeMySQLSpecialNumericValue(ctx, expr, domain)
+}
+
+// Check both arms before adding a hidden slot. Do not change a set equality
+// key or duplicate the evaluation of a computed expression.
+func (builder *QueryBuilder) canProjectOrderStorage(col *plan.ColRef, domain *Type) bool {
+	id, ok := builder.tag2NodeID[col.RelPos]
+	if !ok {
+		return false
+	}
+	union := builder.qry.Nodes[id]
+	if union.NodeType != plan.Node_UNION_ALL || col.ColPos < 0 || int(col.ColPos) >= len(union.ProjectList) {
+		return false
+	}
+	for _, child := range union.Children {
+		arm := builder.qry.Nodes[child]
+		if arm.NodeType != plan.Node_PROJECT || len(arm.ProjectList) != len(union.ProjectList) {
+			return false
+		}
+		value := unwrapSpecialDisplayWidening(arm.ProjectList[col.ColPos])
+		if isNullLiteralExpr(value) {
+			continue
+		}
+		raw := mysqlSpecialDisplayColumn(value)
+		if raw.GetCol() == nil || !mysqlSpecialOrderTypesCompatible(&raw.Typ, domain) {
+			return false
+		}
+	}
+	return true
+}
+
 // useStoredMySQLSpecialTypesForNumericContractWithProvenance extends the
 // structural row-level rewrite with a narrow recovery for display values that
 // crossed a GROUP BY or transparent query boundary. It only rewrites operands
@@ -966,7 +1009,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct {
 			storageType := operandType(args[0])
 			if storageType != nil && mysqlSpecialOrderTypeReversible(storageType) {
-				recovered, err := makeMySQLSpecialNumericValue(ctx, args[0], storageType)
+				recovered, err := b.builder.numericOrderOperand(ctx, b.ctx, args[0], storageType)
 				if err != nil {
 					return nil, err
 				}
@@ -998,7 +1041,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 			continue
 		}
 
-		recovered, err := makeMySQLSpecialNumericValue(ctx, arg, storageType)
+		recovered, err := b.builder.numericOrderOperand(ctx, b.ctx, arg, storageType)
 		if err != nil {
 			return nil, err
 		}

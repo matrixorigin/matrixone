@@ -20,7 +20,7 @@ select x from enum_values union all select null order by x+0 limit 1 offset 1;
 select x from enum_values union all select null order by x+0 limit 1 offset 2;
 ➤ x[12,0,0]  𝄀
 2
-explain verbose select x from enum_values union all select null order by x+0;
+explain verbose select x from enum_values union distinct select null order by x+0;
 -- @regex("Output: .*_enum_display_to_index", true)
 ➤ TP QUERY PLAN[12,0,0]  𝄀
 Output: _enum_display_to_index

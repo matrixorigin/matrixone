@@ -325,7 +325,7 @@ func TestGroupedNumericCorrelatedProvenance(t *testing.T) {
 	corr := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: 10, ColPos: 0, Depth: 2}}}
 
 	require.Equal(t, outerType, leaf.mysqlSpecialNumericTypeForExpr(corr))
-	recovered, changed, err := storedMySQLSpecialNumericExpr(context.Background(), leaf, corr)
+	recovered, changed, err := new(QueryBuilder).storedMySQLSpecialNumericExpr(context.Background(), leaf, corr)
 	require.NoError(t, err)
 	require.True(t, changed)
 	foundCorr := false
@@ -568,21 +568,23 @@ func TestCompoundMySQLSpecialNumericOrder(t *testing.T) {
 		query, fn string
 		want      bool
 	}{
-		{"select e as x from enum_order_t union all select null order by x+0", moEnumDisplayToIndexFun, true},
-		{"select null as x union all select s from enum_order_t order by x+0", moSetCastValueToIndexFun, true},
-		{"select e from enum_order_t union all select null order by cast(e as signed)", moEnumDisplayToIndexFun, true},
-		{"select e from enum_order_t union all select null order by cast(e as bit(16)) desc limit 1", moEnumDisplayToIndexFun, true},
+		{"select e as x from enum_order_t union all select null order by x+0", moEnumDisplayToIndexFun, false},
+		{"select null as x union all select s from enum_order_t order by x+0", moSetCastValueToIndexFun, false},
+		{"select e from enum_order_t union all select null order by cast(e as signed)", moEnumDisplayToIndexFun, false},
+		{"select e from enum_order_t union all select null order by cast(e as bit(16)) desc limit 1", moEnumDisplayToIndexFun, false},
 		{"select e from enum_order_t union all select null order by cast(e as char)+0", moEnumDisplayToIndexFun, false},
 		{"select e from enum_order_t union all select null order by length(e)", moEnumDisplayToIndexFun, false},
 		{"select cast(e as char) as x from enum_order_t union all select null order by x+0", moEnumDisplayToIndexFun, false},
 		{"select e from enum_order_t union all select e from enum_order_t order by e+0", moEnumDisplayToIndexFun, false},
+		{"select e from enum_order_t union distinct select null order by e+0", moEnumDisplayToIndexFun, true},
+		{"select s from enum_order_t union distinct select null order by s+0", moSetCastValueToIndexFun, true},
 		// In a quantified subquery the bare NULL leaves the display as VARCHAR.
 		{"select 'a' in (select s from set_empty_member_t union all select null order by s+s desc limit 1)", "concat", true},
 		{"select 'same' in (select e from enum_duplicate_t union all select null order by e+e desc limit 1)", "concat", true},
 		{"select 'red' in (select s from enum_order_t union all select null order by s+s desc limit 1)", "concat", true},
 		{"select 'red' = any (select e from enum_order_t union all select null order by e+e desc limit 1)", "concat", true},
 		{"select ('a','red') in (select a.s x,b.s y from set_empty_member_t a cross join enum_order_t b union all select null,null order by x+y desc limit 1)", "concat", true},
-		{"select 'red' in (select s from enum_order_t union all select null order by s+0 desc limit 1)", moSetCastValueToIndexFun, true},
+		{"select 'red' in (select s from enum_order_t union all select null order by s+0 desc limit 1)", moSetCastValueToIndexFun, false},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, tc.query)
@@ -590,4 +592,20 @@ func TestCompoundMySQLSpecialNumericOrder(t *testing.T) {
 			require.Equal(t, tc.want, len(groupedNumericFunctions(p, tc.fn)) > 0)
 		})
 	}
+}
+
+func TestCompoundOrderReusesStoredValues(t *testing.T) {
+	p, err := runOneStmt(newMySQLSpecialOrderMock(), t,
+		"select e,s from enum_order_t union all select null,null order by e+0,s+0,e*2")
+	require.NoError(t, err)
+	for _, n := range p.GetQuery().Nodes {
+		if n.NodeType == planpb.Node_UNION_ALL {
+			require.Len(t, n.ProjectList, 4)
+			require.Equal(t, types.T_enum, types.T(n.ProjectList[2].Typ.Id))
+			require.Equal(t, types.T_uint64, types.T(n.ProjectList[3].Typ.Id))
+			require.Empty(t, n.ProjectList[3].Typ.Enumvalues)
+			return
+		}
+	}
+	t.Fatal("missing UNION ALL")
 }
