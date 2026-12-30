@@ -74,6 +74,7 @@ type LockOptions struct {
 // LockOp lock op argument.
 type LockOp struct {
 	SkipLocked bool
+	SkipLimit  *uint64
 	NoWait     bool
 	vm.OperatorBase
 
@@ -154,6 +155,7 @@ type state struct {
 	relations            []engine.Relation
 	hasNewVersionInRange hasNewVersionInRangeFunc
 	lockCount            int64
+	accepted             uint64
 	noWaitCollected      bool
 	noWaitBatches        []*batch.Batch
 	noWaitNextIdx        int

@@ -270,6 +270,7 @@ func TestGroupByPrimaryKeyMetadataAndDomainGuards(t *testing.T) {
 	require.Equal(t, int32(0), pos)
 
 	// Single-value expression and nested AND filter edge cases
+	filterListHasSingleValueEqualityOnCol := (&BindContext{}).filterListHasSingleValueEqualityOnCol
 	colExpr := &Expr{Typ: intType, Expr: &pbplan.Expr_Col{Col: &pbplan.ColRef{RelPos: 1, ColPos: 0}}}
 	litExpr := makePlan2Int32ConstExprWithType(7)
 	litInt64Expr := makePlan2Int64ConstExprWithType(7)

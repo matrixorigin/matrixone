@@ -15,14 +15,69 @@
 package jobs
 
 import (
+	"context"
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
 	"github.com/stretchr/testify/require"
 )
+
+type mergeDropProbe struct{ handle.Object }
+
+func (*mergeDropProbe) HybridScan(context.Context, **containers.Batch, uint16, []int, *mpool.MPool) error {
+	return context.Canceled // indicates that the scan was reached
+}
+
+func TestMergeObjectsStopOnlyAfterCommittedDrop(t *testing.T) {
+	for _, target := range []string{"table", "database"} {
+		t.Run(target, func(t *testing.T) {
+			db := catalog.NewSystemDBEntry(&catalog.Catalog{})
+			tbl := catalog.NewSystemTableEntry(db, 100, catalog.MockSchema(1, 0))
+			task := &mergeObjectsTask{
+				tableEntry:       tbl,
+				mergedObjs:       []*catalog.ObjectEntry{nil},
+				mergedObjsHandle: []handle.Object{&mergeDropProbe{}},
+				tnDataBats:       make([]*containers.Batch, 1),
+				nMergedBlk:       []int{1},
+				blkCnt:           []int{2},
+			}
+			drop := &tbl.GetLatestCommittedNodeLocked().DeletedAt
+			if target == "database" {
+				drop = &db.GetLatestCommittedNodeLocked().DeletedAt
+			}
+			// Simulate the catalog's deletion timestamp through intent, rollback
+			// and commit. Only the committed drop may short-circuit the scan.
+			for _, ts := range []types.TS{{}, txnif.UncommitTS, {}} {
+				*drop = ts
+				_, _, _, err := task.LoadNextBatch(context.Background(), 0, nil)
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			*drop = types.SystemDBTS.Next()
+			for _, tombstone := range []bool{false, true} {
+				task.isTombstone = tombstone
+				_, _, _, err := task.LoadNextBatch(context.Background(), 0, nil)
+				require.ErrorIs(t, err, mergesort.ErrMergeTargetDropped)
+				require.NotErrorIs(t, err, mergesort.ErrNoMoreBlocks)
+				require.Equal(t, 1, task.nMergedBlk[0])
+			}
+			// DROP after the last write but before transaction registration.
+			transfer := &mergesort.TransferTable{BlockActive: []bool{true}}
+			task.SetTransferTable(transfer)
+			require.ErrorIs(t, task.checkMergeTarget(), mergesort.ErrMergeTargetDropped)
+			require.Nil(t, transfer.BlockActive)
+			require.Nil(t, task.transferTable)
+		})
+	}
+}
 
 func TestMergeObjectsPrepareNewWriterSequenceWrap(t *testing.T) {
 	dataSchema := catalog.MockSchema(1, 0)

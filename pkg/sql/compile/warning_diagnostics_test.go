@@ -19,6 +19,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -193,4 +198,102 @@ func TestGroupConcatWritePolicy(t *testing.T) {
 		require.Equal(t, wantStrict, proc.StrictDataWrite())
 		require.Equal(t, !wantStrict, c.needsWriteWarnings())
 	}
+}
+
+func TestIgnoreWarningAttemptFailureDiscardsDiagnostics(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	budget := process.NewWarningDiagnosticBudget(4096)
+	parent := process.NewWarningDiagnosticBatch(64, false, budget)
+	defer parent.Discard()
+	proc.SetWarningDiagnosticBatch(parent)
+	c := &Compile{proc: proc}
+	child := c.ensureWarningBatch()
+	require.NotNil(t, child)
+	c.bindWarningBatch(child)
+	child.AddConstraintWarning(3819, func() (string, bool) { return "old", true })
+	c.finishRunWarnings(false)
+	c.restoreWarningBindings()
+	child.AddWarning(1062, func() string { return "late" })
+	require.False(t, parent.Warned())
+	require.Zero(t, budget.Used())
+	c2 := &Compile{proc: proc}
+	retry := c2.ensureWarningBatch()
+	require.NotNil(t, retry)
+	c2.bindWarningBatch(retry)
+	retry.AddWarning(1062, func() string { return "current" })
+	c2.finishRunWarnings(true)
+	c2.restoreWarningBindings()
+	total, records, owner, charge, _ := parent.Take()
+	defer owner.Release(charge)
+	require.EqualValues(t, 1, total)
+	require.Equal(t, "current", records[0].Message)
+}
+
+func TestIgnoreHashJoinWarningRoundTrip(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	arg := hashjoin.NewArgument()
+	defer arg.Release()
+	arg.JoinType = plan.Node_ANTI
+	col := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+	arg.EqConds = [][]*plan.Expr{{col}, {col}}
+	arg.LeftTypes = []types.Type{types.T_int32.ToType()}
+	arg.RightTypes = []types.Type{types.T_int32.ToType()}
+	arg.DuplicateWarningName = "uk"
+	arg.DuplicateWarningTypes = []plan.Type{{Id: int32(types.T_int32)}}
+	arg.WarningOrdinal = 2
+	arg.LeftTypes = append(arg.LeftTypes, types.T_int64.ToType())
+	clone := dupOperatorWithContext(arg, 0, 1, newOperatorDupContext()).(*hashjoin.HashJoin)
+	defer clone.Release()
+	require.Equal(t, arg.DuplicateWarningName, clone.DuplicateWarningName)
+	require.Equal(t, arg.DuplicateWarningTypes, clone.DuplicateWarningTypes)
+	require.Equal(t, arg.WarningOrdinal, clone.WarningOrdinal)
+	data, err := encodeScope(&Scope{Proc: proc, NodeInfo: engine.Node{Addr: "worker:6001"}, RootOp: clone})
+	require.NoError(t, err)
+	decoded, err := decodeScope(data, proc, true, nil)
+	require.NoError(t, err)
+	restored := decoded.RootOp.(*hashjoin.HashJoin)
+	defer decoded.release()
+	require.Equal(t, arg.DuplicateWarningName, restored.DuplicateWarningName)
+	require.Equal(t, arg.DuplicateWarningTypes, restored.DuplicateWarningTypes)
+	require.Equal(t, arg.WarningOrdinal, restored.WarningOrdinal)
+}
+
+func TestIgnoreWarningLateRemoteTerminalAfterRetry(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	budget := process.NewWarningDiagnosticBudget(4096)
+	parent := process.NewWarningDiagnosticBatch(64, false, budget)
+	defer parent.Discard()
+	proc.SetWarningDiagnosticBatch(parent)
+	first := &Compile{proc: proc}
+	old := first.ensureWarningBatch()
+	require.NotNil(t, old)
+	first.bindWarningBatch(old)
+	sender := &messageSenderOnClient{warningBatch: old}
+	encoded, err := json.Marshal(remoteTerminalEnvelope{WarningTotal: 1, WarningRecords: []process.WarningDiagnostic{{Level: "Warning", Code: 3819, Message: "old worker"}}})
+	require.NoError(t, err)
+	ready, proceed, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		close(ready)
+		<-proceed
+		finished <- sender.dealRemoteTerminal(encoded, true)
+	}()
+	<-ready
+	first.finishRunWarnings(false)
+	first.restoreWarningBindings()
+	second := &Compile{proc: proc}
+	current := second.ensureWarningBatch()
+	second.bindWarningBatch(current)
+	current.AddWarning(1062, func() string { return "retry worker" })
+	close(proceed)
+	require.NoError(t, <-finished)
+	second.finishRunWarnings(true)
+	second.restoreWarningBindings()
+	total, records, owner, charge, _ := parent.Take()
+	defer owner.Release(charge)
+	require.EqualValues(t, 1, total)
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Warning", Code: 1062, Message: "retry worker"}}, records)
 }

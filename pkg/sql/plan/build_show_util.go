@@ -57,8 +57,15 @@ func ConstructCreateTableSQL(
 		parseCtx = ctx.GetContext()
 		sqlMode = *parserSQLModeFromContext(ctx)
 	}
-	columnCollations, _ := declaredColumnCollations(parseCtx, tableDef)
-	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, nil, false, false, true)
+	columnCollations, declared := declaredColumnCollations(parseCtx, tableDef)
+	var saved *enumDDLDefault
+	// An implicit server default rendered as explicit COLLATE would turn
+	// bytewise comparisons into PAD SPACE when rebinding schema SQL.
+	if tableDef.DefaultCharset == types.EnumCollationUTF8Bin && effectiveTextDefault(tableDef, declared) == "" &&
+		(len(tableDef.Checks) != 0 || slices.ContainsFunc(tableDef.Cols, func(c *ColDef) bool { return c.GetGeneratedCol() != nil })) {
+		saved = &declared
+	}
+	return constructCreateTableSQLWithFormat(ctx, tableDef, snapshot, useDbName, cloneStmt, true, false, sqlMode, columnCollations, saved, false, false, true)
 }
 
 // ConstructCreateTableSQLForTruncate preserves the catalog's declarations
@@ -207,14 +214,31 @@ func constructCreateTableSQLWithAutoIncrement(
 	var err error
 	var createStr string
 	var unrecoveredGenerated bool
+	bytewiseText := func(col *ColDef) bool {
+		return !col.Hidden && supportsColumnCharset(&col.Typ) && columnCollations[col.Name] == "" &&
+			!hasExplicitUTF8MB4Bin(&col.Typ) && col.Typ.EnumEncoding == types.EnumCollationLegacy
+	}
+	var preserveBytewiseText bool
 	var tableDefaultClause, redundantCollation string
 	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
 		catalogCollation := types.EnumCollationName(tableDef.DefaultCharset)
+		databaseTextDefault := effectiveTextDefault(tableDef, enumDDLDefault{})
+		implicitTextDefault := showCreate && savedTableDefault != nil &&
+			savedTableDefault.collation == "" && databaseTextDefault == ""
+		// A charset-only table clause would reset the ENUM/SET default to binary.
+		// Keep general_ci on the table and pin bytewise text columns separately.
+		preserveBytewiseText = implicitTextDefault && tableDef.DefaultCharset == types.EnumCollationGeneralCI
 		switch {
 		case savedTableDefault != nil && !showCreate:
 			// Preserve an absent declaration when the caller reconstructs a
 			// table using its original table options.
 			tableDefaultClause = formatDeclaredTableDefault(*savedTableDefault)
+		case implicitTextDefault && tableDef.DefaultCharset == types.EnumCollationUTF8Bin &&
+			slices.ContainsFunc(tableDef.Cols, bytewiseText):
+			// The catalog fallback is not an explicit text collation. Replaying
+			// COLLATE utf8mb4_bin would enable PAD SPACE for bytewise columns.
+			// Charset alone pins the ENUM/SET default without changing equality.
+			tableDefaultClause = " DEFAULT CHARACTER SET utf8mb4"
 		case savedTableDefault != nil && (savedTableDefault.charset != "" || savedTableDefault.collation != ""):
 			declared := *savedTableDefault
 			if declared.collation == "" && enumUTF8Charset(declared.charset) && catalogCollation != "" {
@@ -222,6 +246,9 @@ func constructCreateTableSQLWithAutoIncrement(
 			}
 			tableDefaultClause = formatDeclaredTableDefault(declared)
 			redundantCollation = declared.collation
+		case databaseTextDefault != "":
+			tableDefaultClause = formatDeclaredTableDefault(enumDDLDefault{collation: databaseTextDefault})
+			redundantCollation = databaseTextDefault
 		case tableDef.EnumUnsupportedDefault != nil:
 			unsupported := tableDef.EnumUnsupportedDefault
 			tableDefaultClause = formatDeclaredTableDefault(enumDDLDefault{charset: unsupported.Charset, collation: unsupported.Collation})
@@ -352,6 +379,9 @@ func constructCreateTableSQLWithAutoIncrement(
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
 			name := columnCollations[col.Name]
+			if preserveBytewiseText && bytewiseText(col) {
+				name = "utf8_bin"
+			}
 			// Older catalogs may carry only the case-insensitive matcher.
 			// Respect the declared spelling whenever it is available.
 			if name == "" && inheritGenerated && !showCreate && supportsColumnCharset(&col.Typ) &&
@@ -841,7 +871,7 @@ func constructCreateTableSQLWithAutoIncrement(
 			fkRefDbName = schemaName
 		}
 		fkRefDbTblName := sqlquote.Ident(fkTableDef.Name)
-		if cloneStmt != nil || tableDef.DbName != fkTableDef.DbName {
+		if useDbName || cloneStmt != nil || tableDef.DbName != fkTableDef.DbName {
 			fkRefDbTblName = sqlquote.QualifiedIdent(fkRefDbName, fkTableDef.Name)
 		}
 		createStr += fmt.Sprintf("  CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s) ON DELETE %s ON UPDATE %s",
@@ -911,7 +941,7 @@ func constructCreateTableSQLWithAutoIncrement(
 				partition.PartitionMethod_LinearHash,
 				partition.PartitionMethod_Key,
 				partition.PartitionMethod_LinearKey:
-				partitionBy += fmt.Sprintf(" partitions %d", len(meta.Partitions))
+				partitionBy += hashKeyPartitionClause(meta.Partitions)
 			default:
 				partitionBy += " ("
 				for i, p := range meta.Partitions {
@@ -1207,6 +1237,27 @@ func constructCheckDefs(tableDef *plan.TableDef, legacySchemaHash bool) []string
 	return checks
 }
 
+// SHOW CREATE, LIKE and ALTER COPY all replay this clause. A count alone
+// reconstructs p0, p1, ...; any other layout needs every name in order.
+func hashKeyPartitionClause(parts []partition.Partition) string {
+	count := fmt.Sprintf(" partitions %d", len(parts))
+	for i, p := range parts {
+		if p.Name == "" || p.Name == fmt.Sprintf("p%d", i) {
+			continue
+		}
+		defs := make([]string, len(parts))
+		for j, part := range parts {
+			name := part.Name
+			if name == "" {
+				name = fmt.Sprintf("p%d", j)
+			}
+			defs[j] = "partition " + sqlquote.Ident(name)
+		}
+		return count + " (" + strings.Join(defs, ", ") + ")"
+	}
+	return count
+}
+
 func joinQuotedIdentifiers(names []string) string {
 	quoted := make([]string, len(names))
 	for i, name := range names {
@@ -1455,6 +1506,10 @@ func formatColType(colType plan.Type, replayableEnum, noBackslashEscapes bool) (
 
 	suffix := ""
 	switch types.T(colType.Id) {
+	case types.T_int8:
+		if colType.Width == 1 {
+			suffix = "(1)"
+		}
 	case types.T_enum:
 		fallthrough
 	case types.T_uint64:

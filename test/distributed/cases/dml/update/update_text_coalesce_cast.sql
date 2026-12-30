@@ -64,5 +64,34 @@ replace into t_gen(id, t) values (1, 'ef');
 select id, t, g from t_gen order by id;
 drop table t_gen;
 
+-- A non-NULL TEXT fallback must not be parsed as a date in a write predicate.
+create table t_fallback (id int primary key, d date, m text);
+insert into t_fallback values (1, null, 'N/A'), (2, '2024-02-29', 'x'), (3, null, null);
+select id, coalesce(d, m) as v, ifnull(d, m) as v2 from t_fallback order by id;
+select id from t_fallback where d is null and m is null order by id;
+begin;
+delete from t_fallback where coalesce(d, m) is null;
+commit;
+select id from t_fallback order by id;
+drop table t_fallback;
+
+create table t_bytes(id int primary key, d date, b varbinary(3));
+insert into t_bytes values (1, null, unhex('00FF80')), (2, '2024-02-29', null), (3, null, null), (4, null, '');
+create table t_saved as select id, coalesce(d, b) as v, ifnull(d, b) as w from t_bytes;
+select id, concat('[', hex(v), ']') as v_hex, concat('[', hex(w), ']') as w_hex from t_saved order by id;
+drop table t_saved;
+begin;
+delete from t_bytes where coalesce(d, b) is null;
+commit;
+select id from t_bytes order by id;
+drop table t_bytes;
+create table t_orders(id int primary key, d date, reason varchar(16) collate utf8mb4_general_ci, amount int);
+insert into t_orders values (1, null, 'HOLD', 1250), (2, '2024-02-29', 'unused', 2450), (3, null, null, 4100), (4, null, '20250103', 8800);
+select id from t_orders where ifnull(d, reason) = 'hold' order by id;
+create table t_bill as select id, ifnull(d, reason) as status_text, ifnull(d, 'PENDING') as label, if(ifnull(d, reason) is null, 0, amount) as billed from t_orders;
+select * from t_bill order by id;
+drop table t_bill;
+drop table t_orders;
+
 drop table t1;
 drop database update_text_coalesce_cast;

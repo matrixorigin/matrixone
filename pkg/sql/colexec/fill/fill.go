@@ -97,17 +97,6 @@ func (fill *Fill) Prepare(proc *process.Process) (err error) {
 				ctr.linPre[i] = fillCoord{seq: -1, row: -1}
 			}
 		}
-		if len(ctr.exes) == 0 {
-			ctr.valVecs = make([]*vector.Vector, len(fill.FillVal))
-			for _, v := range fill.FillVal {
-				resetColRef(v, 0)
-				exe, err := colexec.NewExpressionExecutor(proc, v)
-				if err != nil {
-					return err
-				}
-				ctr.exes = append(ctr.exes, exe)
-			}
-		}
 		ctr.process = processLinear
 	default:
 		ctr.process = processDefault
@@ -130,19 +119,6 @@ func (fill *Fill) Call(proc *process.Process) (vm.CallResult, error) {
 	result, err := ctr.process(ctr, fill, proc, analyzer)
 
 	return result, err
-}
-
-func resetColRef(expr *plan.Expr, idx int) {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		exprImpl.Col.RelPos = -1
-		exprImpl.Col.ColPos = int32(idx)
-
-	case *plan.Expr_F:
-		for i, arg := range exprImpl.F.Args {
-			resetColRef(arg, i)
-		}
-	}
 }
 
 func processValue(ctr *container, ap *Fill, proc *process.Process, analyzer process.Analyzer) (vm.CallResult, error) {
@@ -532,30 +508,22 @@ func (ctr *container) consumeLinear(ap *Fill, bat *batch.Batch, seq int, proc *p
 // interpolateRun writes the midpoint of the pre and cur values into every row
 // of column col's pending run.
 func (ctr *container) interpolateRun(col int, pre fillCoord, curSeq, curRow int, proc *process.Process) error {
-	var preBatch *batch.Batch
-	preRow := pre.row
-	if pre.seq >= 0 {
-		preBatch = ctr.batAt(pre.seq)
+	var left linearCell
+	if pre.seq < 0 {
+		left = linearCell{ctr.linSeed[col], 0}
 	} else {
-		preBatch = batch.NewWithSize(col + 1)
-		preBatch.SetVector(int32(col), ctr.linSeed[col])
-		preBatch.SetRowCount(1)
-		preRow = 0
+		left = linearCell{ctr.batAt(pre.seq).Vecs[col], pre.row}
 	}
-	valVec, owned, err := linearFillValue(ctr, proc, col, preBatch, preRow, ctr.batAt(curSeq), curRow)
-	if err != nil {
+	right := linearCell{ctr.batAt(curSeq).Vecs[col], curRow}
+	run := ctr.linRun[col]
+	first := linearCell{ctr.batAt(run[0].seq).Vecs[col], run[0].row}
+	if err := setLinearMidpoint(first, left, right); err != nil {
 		return err
 	}
-	for _, cd := range ctr.linRun[col] {
-		if err = setValue(ctr.batAt(cd.seq).Vecs[col], valVec, cd.row, 0, proc); err != nil {
-			if owned {
-				valVec.Free(proc.Mp())
-			}
+	for _, cd := range run[1:] {
+		if err := setValue(ctr.batAt(cd.seq).Vecs[col], first.vec, cd.row, first.row, proc); err != nil {
 			return err
 		}
-	}
-	if owned {
-		valVec.Free(proc.Mp())
 	}
 	return nil
 }
@@ -574,54 +542,6 @@ func (ctr *container) recomputeFlushableLinear(ap *Fill) {
 		}
 	}
 	ctr.flushable = minSeq - ctr.baseSeq
-}
-
-func linearFillValue(ctr *container, proc *process.Process, idx int, preBatch *batch.Batch, preRow int, curBatch *batch.Batch, curRow int) (*vector.Vector, bool, error) {
-	preVec := preBatch.Vecs[idx]
-	curVec := curBatch.Vecs[idx]
-	if preVec.GetType().Oid == types.T_decimal128 && curVec.GetType().Oid == types.T_decimal128 {
-		result := vector.NewVec(*preVec.GetType())
-		left := vector.GetFixedAtNoTypeCheck[types.Decimal128](preVec, preRow)
-		right := vector.GetFixedAtNoTypeCheck[types.Decimal128](curVec, curRow)
-		value, err := decimal128LinearMidpoint(left, right, preVec.GetType().Scale)
-		if err != nil {
-			result.Free(proc.Mp())
-			return nil, false, err
-		}
-		if err = vector.AppendFixed(result, value, false, proc.Mp()); err != nil {
-			result.Free(proc.Mp())
-			return nil, false, err
-		}
-		return result, true, nil
-	}
-
-	b := batch.NewWithSize(2)
-	b.Vecs[0] = vector.NewVec(*preVec.GetType())
-	if err := appendValue(b.Vecs[0], preVec, preRow, proc); err != nil {
-		b.Clean(proc.Mp())
-		return nil, false, err
-	}
-	b.Vecs[1] = vector.NewVec(*curVec.GetType())
-	if err := appendValue(b.Vecs[1], curVec, curRow, proc); err != nil {
-		b.Clean(proc.Mp())
-		return nil, false, err
-	}
-	b.SetRowCount(1)
-	defer b.Clean(proc.Mp())
-	result, err := ctr.exes[idx].Eval(proc, []*batch.Batch{b}, nil)
-	return result, false, err
-}
-
-func decimal128LinearMidpoint(left, right types.Decimal128, scale int32) (types.Decimal128, error) {
-	sum, err := left.Add128(right)
-	if err != nil {
-		return types.Decimal128{}, err
-	}
-	value, valueScale, err := sum.Div(types.Decimal128FromInt64(2), scale, 0)
-	if err != nil {
-		return types.Decimal128{}, err
-	}
-	return value.Scale(scale - valueScale)
 }
 
 func processNext(ctr *container, ap *Fill, proc *process.Process, analyzer process.Analyzer) (vm.CallResult, error) {
@@ -654,7 +574,7 @@ func (ctr *container) driveFill(
 				return vm.NewCallResult(), err
 			}
 		}
-		bat, err := ctr.spill.replayNext(ctr, ap, proc)
+		bat, err := ctr.spill.replayNext(ap, proc)
 		if err == io.EOF {
 			if err = ctr.finishSpillReplay(ap, proc); err != nil {
 				return vm.NewCallResult(), err

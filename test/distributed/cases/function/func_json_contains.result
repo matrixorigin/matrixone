@@ -302,11 +302,11 @@ select json_contains('{"a":"x"}', '"x"', '$.a');
 ➤ json_contains({"a":"x"}, "x", $.a)[-5,64,0]  𝄀
 1
 select json_contains('{"a":"x"}', 'x', '$.a');
-Data truncation: Invalid JSON text in argument 2 to function json_contains: invalid JSON document.
+Data truncation: Invalid JSON text in argument 2 to function json_contains: "Invalid value." at position 0.
 select json_contains('invalid', '1');
-Data truncation: Invalid JSON text in argument 1 to function json_contains: invalid JSON document.
+Data truncation: Invalid JSON text in argument 1 to function json_contains: "Invalid value." at position 0.
 select json_contains('{"a":1}', 'invalid');
-Data truncation: Invalid JSON text in argument 2 to function json_contains: invalid JSON document.
+Data truncation: Invalid JSON text in argument 2 to function json_contains: "Invalid value." at position 0.
 select json_contains('{"a":1}', '1', '');
 Invalid JSON path expression.
 select json_contains('{"a":[1,2]}', '1', '$.a[*]');

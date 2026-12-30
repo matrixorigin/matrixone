@@ -162,6 +162,7 @@ func GetBoundFunction(ctx context.Context, fn *plan.Function) (overload, error) 
 		op.volatile = true
 		op.newOp = nil
 		op.newOpWithFree = diagnosticCastOperator
+		op.diagnosticIntegerCast = true
 	}
 	return op, err
 }
@@ -704,7 +705,8 @@ type overload struct {
 	// if realTimeRelated, overload cannot be folded when `Prepare`.
 	realTimeRelated bool
 	// Emits per-evaluated-row diagnostics that folding must not collapse away.
-	rowScopedDiagnostics bool
+	rowScopedDiagnostics  bool
+	diagnosticIntegerCast bool
 	// Some released schemas accepted a volatile builtin before its execution
 	// metadata was corrected. Keep those definitions replayable in 4.2.
 	allowInSchema bool
@@ -712,6 +714,12 @@ type overload struct {
 
 func (ov *overload) CannotFold() bool {
 	return ov.volatile || ov.sessionDependent
+}
+
+// IsDiagnosticIntegerCast identifies the bound string-to-integer operator
+// that skips masked rows and emits NULL in their original positions.
+func (ov *overload) IsDiagnosticIntegerCast() bool {
+	return ov.diagnosticIntegerCast
 }
 
 func (ov *overload) HasRowScopedDiagnostics() bool {

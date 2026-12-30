@@ -1157,12 +1157,28 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 	if dumpAll {
 		if forceFlush || txn.approximateInMemDeleteCnt >= txn.engine.config.insertEntryMaxCount ||
 			(txn.approximateInMemDeleteCnt > 0 && txn.scanInMemWriteSize(0, DELETE) >= txn.commitWorkspaceThreshold) {
+			// The delete dump appends its new file entries at the tail and
+			// retires their raw sources. For a clone transaction remember
+			// already materialized deletes so that only newly appended
+			// tombstones participate in the terminal spill ordering.
+			var oldDeletes map[*batch.Batch]struct{}
+			if txn.isCloneTxn.Load() {
+				oldDeletes = make(map[*batch.Batch]struct{})
+				for _, e := range txn.writes {
+					if e.typ == DELETE && e.fileName != "" {
+						oldDeletes[e.bat] = struct{}{}
+					}
+				}
+			}
 			if err := txn.dumpDeleteBatchLocked(ctx, fs, offset); err != nil {
 				return err
 			}
-			//After flushing inserts/deletes in memory into S3, the entries in txn.writes will be unordered,
-			//should adjust the order to make sure deletes are in front of the inserts.
-			if err := txn.adjustUpdateOrderLocked(0); err != nil {
+			// Do not apply single-statement ordering to all of a clone's
+			// earlier catalog and schema changes just because one table
+			// spilled. Restore only the new tombstones' DML dependencies.
+			if oldDeletes != nil {
+				txn.orderCloneCommitSpilledDeletesLocked(oldDeletes)
+			} else if err := txn.adjustUpdateOrderLocked(0); err != nil {
 				return err
 			}
 		}
@@ -2917,6 +2933,42 @@ func (txn *Transaction) forEachTableHasDeletesLocked(
 	return nil
 }
 
+// HasUncommittedTableWrites reports whether this transaction has an active
+// write entry for any identified physical table. It does not expose batches
+// or claim that the eventual committed row delta is nonzero.
+func (txn *Transaction) HasUncommittedTableWrites(accountID uint32, databaseID uint64, tableIDs ...uint64) bool {
+	if len(tableIDs) == 0 {
+		return false
+	}
+	// The ordinary single-table path needs no map; combined relations use a
+	// set so membership costs one workspace traversal, not one per member.
+	var ids map[uint64]struct{}
+	if len(tableIDs) > 1 {
+		ids = make(map[uint64]struct{}, len(tableIDs))
+		for _, id := range tableIDs {
+			ids[id] = struct{}{}
+		}
+	}
+	txn.Lock()
+	defer txn.Unlock()
+	for _, entry := range txn.writes {
+		if entry.accountId != accountID || entry.databaseId != databaseID {
+			continue
+		}
+		if ids == nil {
+			if entry.tableId != tableIDs[0] {
+				continue
+			}
+		} else if _, ok := ids[entry.tableId]; !ok {
+			continue
+		}
+		if entry.fileName != "" || (entry.bat != nil && entry.bat.RowCount() > 0) || entry.typ == SOFT_DELETE_OBJECT {
+			return true
+		}
+	}
+	return false
+}
+
 func (txn *Transaction) ForEachTableWrites(databaseId uint64, tableId uint64, offset int, f func(Entry)) {
 	txn.Lock()
 	defer txn.Unlock()
@@ -3041,13 +3093,9 @@ func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err 
 	}
 	if txn.isCloneTxn.Load() {
 		// Compaction can re-append unchanged imported objects after their
-		// inherited row deletes, including during the final commit merge.
-		// Re-establish source attachment before delete application even when
-		// the remaining deletes are too small to trigger a tombstone spill.
-		if err := txn.adjustUpdateOrderLocked(0); err != nil {
-			txn.Unlock()
-			return nil, err
-		}
+		// inherited row deletes. Move only those attachments; sorting the
+		// complete transaction reorders earlier DDL and DML statements.
+		txn.orderCloneCommitAttachmentsLocked()
 	}
 	txn.Unlock()
 
@@ -3098,6 +3146,14 @@ func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err 
 		return nil, err
 	}
 
+	// After successful preparation the operator may unlock before calling
+	// Rollback on a failed commit. Another LOAD can then adopt these names.
+	// Relinquish deletion rights but keep clone protections through teardown.
+	if txn.isCloneTxn.Load() {
+		txn.Lock()
+		txn.loadFiles = nil
+		txn.Unlock()
+	}
 	return reqs, nil
 }
 

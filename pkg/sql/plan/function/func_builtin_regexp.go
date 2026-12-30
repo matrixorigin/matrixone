@@ -661,7 +661,7 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 				masked = true
 			} else {
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
+				pureMatchType, err = getPureMatchType("regexp_substr", functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
 					return err
 				}
@@ -716,6 +716,7 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 }
 
 func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	variableOption := len(parameters) >= 5 && !parameters[4].IsConst()
 	rs := vector.MustFunctionResult[int64](result)
 	if len(parameters) == 2 {
 		return opBinaryStrStrToFixedWithErrorCheck[int64](parameters, result, proc, length, func(v1, v2 string) (int64, error) {
@@ -731,14 +732,20 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 	positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
 	var occurrences vector.FunctionParameterWrapper[int64]
-	var resultOption vector.FunctionParameterWrapper[int8]
+	var resultOption vector.FunctionParameterWrapper[int64]
+	var legacyOption vector.FunctionParameterWrapper[int8]
 	var matchTypes vector.FunctionParameterWrapper[types.Varlena]
 	var defaultCI bool
 	if len(parameters) >= 4 {
 		occurrences = vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
 	}
 	if len(parameters) >= 5 {
-		resultOption = vector.GenerateFunctionFixedTypeParameter[int8](parameters[4])
+		// Plans bound before the return option was widened carry an int8 vector.
+		if parameters[4].GetType().Oid == types.T_int8 {
+			legacyOption = vector.GenerateFunctionFixedTypeParameter[int8](parameters[4])
+		} else {
+			resultOption = vector.GenerateFunctionFixedTypeParameter[int64](parameters[4])
+		}
 	}
 	if len(parameters) == 6 {
 		matchTypes = vector.GenerateFunctionStrParameter(parameters[5])
@@ -754,7 +761,7 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 				masked = true
 			} else {
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
+				pureMatchType, err = getPureMatchType("regexp_instr", functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
 					return err
 				}
@@ -768,9 +775,12 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 			if occurrences != nil {
 				ocur, null4 = occurrences.GetValue(i)
 			}
-			resOp, null5 := int8(0), false
+			resOp, null5 := int64(0), false
 			if resultOption != nil {
 				resOp, null5 = resultOption.GetValue(i)
+			} else if legacyOption != nil {
+				opt, isNull := legacyOption.GetValue(i)
+				resOp, null5 = int64(opt), isNull
 			}
 			if !null2 {
 				pat := functionUtil.QuickBytesToStr(v2)
@@ -782,6 +792,11 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 				}
 				if !otherNull {
 					expr := functionUtil.QuickBytesToStr(v1)
+					// MySQL checks constant return options at bind time. For a
+					// row expression, any nonzero value requests the end position.
+					if resOp != 0 && variableOption {
+						resOp = 1
+					}
 					index, err := op.regMap.regularInstrWithMatchType(pat, expr, pos, ocur, resOp, pureMatchType)
 					if err != nil {
 						return err
@@ -801,6 +816,16 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 }
 
 func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	// A binary character set is distinct from a case-sensitive text
+	// collation. Match flags cannot convert binary input into text.
+	left, right := parameters[0].GetType().Charset, parameters[1].GetType().Charset
+	if (left == types.CharsetBinary) != (right == types.CharsetBinary) {
+		first, second := "binary", proc.GetSessionInfo().GetCollation()
+		if right == types.CharsetBinary {
+			first, second = second, first
+		}
+		return moerr.WithMySQLDiagnostic(moerr.NewInvalidInputNoCtxf("Character set '%s' cannot be used in conjunction with '%s' in call to regexp_like.", first, second), moerr.ER_CHARACTER_SET_MISMATCH, "HY000")
+	}
 	_, defaultCI := patternCharset(parameters[:2])
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
@@ -827,7 +852,7 @@ func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result
 					masked = true
 				} else {
 					var err error
-					pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
+					pureMatchType, err = getPureMatchType("regexp_like", functionUtil.QuickBytesToStr(mt), defaultCI)
 					if err != nil {
 						return err
 					}
@@ -900,7 +925,7 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 				masked = true
 			} else {
 				var err error
-				pureMatchType, err = getPureMatchType(functionUtil.QuickBytesToStr(mt), defaultCI)
+				pureMatchType, err = getPureMatchType("regexp_replace", functionUtil.QuickBytesToStr(mt), defaultCI)
 				if err != nil {
 					return err
 				}
@@ -1890,6 +1915,9 @@ func validateRegexpRawPattern(pat string) error {
 }
 
 func regexpCompileError(functionName, pat string, err error) error {
+	if moerr.IsMoErrCode(err, moerr.ErrRegexpIllegalArgument) {
+		return err
+	}
 	if functionName == "regexp_instr" || functionName == "regexp_replace" {
 		return moerr.NewInvalidArgNoCtx(functionName+" have invalid regexp pattern arg", "["+pat+"]")
 	}
@@ -1913,10 +1941,7 @@ func (rs *regexpSet) regularSubstr(pat string, str string, pos, occurrence int64
 	// Preserve legacy 4.2-dev range-before-compile precedence for 2/3/4-arg arities.
 	start := regexpStartOffset(str, pos)
 	if pos < 1 || (start == len(str) && pos > int64(utf8.RuneCountInString(str))+1) {
-		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
-	}
-	if occurrence < 1 {
-		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
+		return false, "", moerr.NewRegexpPositionError(context.Background(), "regexp_substr", pos)
 	}
 	reg, ext, err := rs.compileRegexpForSubject(pat, "", str, regexp2MaxPatternBytes)
 	if err != nil {
@@ -1930,15 +1955,16 @@ func regularSubstrWithCompiled(reg *regexp.Regexp, ext *regexp2.Regexp, str stri
 	// A position immediately after the last character is searchable;
 	// offsets beyond it map to the same byte offset but remain invalid.
 	if pos < 1 || (start == len(str) && pos > int64(utf8.RuneCountInString(str))+1) {
-		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
-	}
-	if occurrence < 1 {
-		return false, "", moerr.NewInvalidInputNoCtxf("regexp_substr have Index out of bounds in regular expression search, return occurrence %d", occurrence)
+		return false, "", moerr.NewRegexpPositionError(context.Background(), "regexp_substr", pos)
 	}
 	return regexpSubstrFrom(reg, ext, str, start, occurrence)
 }
 
 func regexpSubstrFrom(reg *regexp.Regexp, ext *regexp2.Regexp, str string, start int, occurrence int64) (bool, string, error) {
+	// MySQL returns the first match for nonpositive REGEXP_SUBSTR occurrences.
+	if occurrence < 1 {
+		occurrence = 1
+	}
 	if ext != nil {
 		m, err := regexp2NthMatch(ext, str, start, occurrence)
 		if err != nil || m == nil {
@@ -1964,7 +1990,7 @@ func (rs *regexpSet) regularReplaceWithMatchType(pat string, str string, repl st
 	}
 	start := regexpStartOffset(str, pos)
 	if pos < 1 || (len(str) == 0 && pos > 1) || (len(str) > 0 && start == len(str)) {
-		return "", moerr.NewInvalidInputNoCtxf("regexp_replace: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
+		return "", moerr.NewRegexpPositionError(context.Background(), "regexp_replace", pos)
 	}
 	// check occurrence
 	if occurrence < 0 {
@@ -2024,10 +2050,10 @@ func regularReplaceLiteral(reg *regexp.Regexp, str, repl string, startByte int, 
 // it depends on the value of retOption, if 0 then return start, if 1 then return end.
 // return 0 if match failed.
 func (rs *regexpSet) regularInstr(pat string, str string, pos, occurrence int64, retOption int8) (index int64, err error) {
-	return rs.regularInstrWithMatchType(pat, str, pos, occurrence, retOption, "")
+	return rs.regularInstrWithMatchType(pat, str, pos, occurrence, int64(retOption), "")
 }
 
-func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occurrence int64, retOption int8, pureMatchType string) (index int64, err error) {
+func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occurrence int64, retOption int64, pureMatchType string) (index int64, err error) {
 	start := regexpStartOffset(str, pos)
 	reg, ext, err := rs.compileRegexpForSubject(pat, pureMatchType, str[start:], regexp2MaxPatternBytes)
 	if err != nil {
@@ -2035,7 +2061,7 @@ func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occu
 	}
 	// check position
 	if pos < 1 || (len(str) == 0 && pos > 1) || (len(str) > 0 && start == len(str)) {
-		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, utf8.RuneCountInString(str))
+		return 0, moerr.NewRegexpPositionError(context.Background(), "regexp_instr", pos)
 	}
 	// check occurrence
 	if occurrence < 1 {
@@ -2043,7 +2069,7 @@ func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occu
 	}
 	// check retOption
 	if retOption < 0 || retOption > 1 {
-		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr have Index out of bounds in regular expression search, return option %d", retOption)
+		return 0, moerr.NewRegexpReturnOptionError(context.Background())
 	}
 
 	// The start position defines the input to the matcher, including its
@@ -2053,7 +2079,7 @@ func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occu
 		if err != nil || m == nil {
 			return 0, err
 		}
-		return pos + int64(m.Index) + int64(retOption)*int64(m.Length), nil
+		return pos + int64(m.Index) + retOption*int64(m.Length), nil
 	}
 	match, found := regexpNthMatchFrom(reg, str[start:], 0, occurrence)
 	if !found {
@@ -2063,7 +2089,7 @@ func (rs *regexpSet) regularInstrWithMatchType(pat string, str string, pos, occu
 }
 
 func (rs *regexpSet) regularLike(pat string, str string, matchType string, defaultCI bool) (bool, error) {
-	mt, err := getPureMatchType(matchType, defaultCI)
+	mt, err := getPureMatchType("regexp_like", matchType, defaultCI)
 	if err != nil {
 		return false, err
 	}
@@ -2080,7 +2106,7 @@ func (rs *regexpSet) regularLikeWithPureMatchType(pat string, str string, pureMa
 // m: multiple line mode (wide MySQL line terminators unless u is also set).
 // n: '.' can match line terminator.
 // u: Unix-only line endings (LF-only multiline boundary policy).
-func getPureMatchType(input string, defaultCI bool) (string, error) {
+func getPureMatchType(function, input string, defaultCI bool) (string, error) {
 	retstring := ""
 	caseType := ""
 	if defaultCI {
@@ -2114,7 +2140,7 @@ func getPureMatchType(input string, defaultCI bool) (string, error) {
 				foundu = true
 			}
 		default:
-			return "", moerr.NewInvalidInputNoCtx("regexp_like got invalid match_type input!")
+			return "", moerr.NewWrongArguments(context.Background(), function)
 		}
 	}
 

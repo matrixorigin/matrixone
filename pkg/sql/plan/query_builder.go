@@ -1438,6 +1438,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
 
+		if node.WarningOrdinal != nil {
+			increaseRefCnt(node.WarningOrdinal, 1, colRefCnt)
+		}
 		if node.SingleJoinDistinctKey != nil {
 			increaseRefCnt(node.SingleJoinDistinctKey, 1, colRefCnt)
 		}
@@ -1506,6 +1509,12 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			node.Stats.HashmapStats.ShuffleColIdx = -1
 		}
 
+		if ordinal := node.WarningOrdinal; ordinal != nil {
+			increaseRefCnt(ordinal, -1, colRefCnt)
+			if err := builder.remapColRefForExpr(ordinal, internalMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
 		if key := node.SingleJoinDistinctKey; key != nil {
 			remapInfo.tip = "SingleJoinDistinctKey"
 			increaseRefCnt(key, -1, colRefCnt)
@@ -2391,10 +2400,6 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		// TIME_WINDOW projects. That child prunes the aggregates the outer
 		// query does not reference, so drop the matching fill columns here or
 		// the operator walks off the end of the batch.
-		//
-		// The decision has to be made before the FillVal refcounts below,
-		// because fill(linear) builds its FillVal out of references to those
-		// very aggregates and would otherwise keep every one of them alive.
 		var sideEffectRefs [][2]int32
 		// fill(prev/next/linear) must not carry values across a partition
 		// boundary, so the operator needs the partition keys in its input.
@@ -3596,9 +3601,11 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.ctxByNode = append(builder.ctxByNode, nil)
 	}
 	if builder.publishedViews != nil {
-		if _, err := ValidatePublishedViewStreams(builder.GetContext(), builder.qry, builder.publishedViews.requirements); err != nil {
+		streams, err := ValidatePublishedViewStreams(builder.GetContext(), builder.qry, builder.publishedViews.requirements)
+		if err != nil {
 			return nil, err
 		}
+		builder.addPublishedViewBlockRanges(streams)
 	}
 	if builder.hasUntrackedSessionDependency && len(builder.qry.Steps) != 0 {
 		// Contexts without a dependency owner cannot reuse session-bound plans.
@@ -3813,6 +3820,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// domain a bare NULL must not turn numeric keys into text.
 	comparison := ctx.isCorrelated || ctx.memberConsumer == quantifiedMember
 	var unicodeOutputs []int
+	var literalOutputs []int
 	for columnIdx, argsType := range projectTypList {
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
@@ -3886,6 +3894,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					branches[i] = branch.results[columnIdx]
 				}
 				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
+				// Legacy literals need no physical conversion. Preserve their
+				// resolved rank on the set output, even when casts wrap a branch.
+				if !hasSetCollation && setCollation.identity == types.EnumCollationLegacy && setCollation.rank == 4 {
+					literalOutputs = append(literalOutputs, columnIdx)
+				}
 				if hasSetCollation {
 					setCollation.apply(&targetType)
 					// Resolve the logical domain in each branch before casts
@@ -3965,6 +3978,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			if i < len(ctx.headings) {
 				builder.nameByColRef[[2]int32{thisTag, int32(i)}] = ctx.headings[i]
 			}
+		}
+		for _, idx := range literalOutputs {
+			(stringCollation{identity: types.EnumCollationLegacy, rank: 4}).apply(&projectList[idx].Typ)
 		}
 		// Keep the resolved identity on intermediate set outputs too. A
 		// repeated UNION may also become a DISTINCT on this projection.
@@ -4478,7 +4494,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	if builder.qry.Nodes[lastNodeID].NodeType != plan.Node_PROJECT {
 		for i := 0; i < resultLen; i++ {
 			ctx.results = append(ctx.results, &plan.Expr{
-				Typ: ctx.projects[i].Typ,
+				Typ: *projectedColumnType(ctx.projects[i]),
 				Expr: &plan.Expr_Col{
 					Col: &plan.ColRef{
 						RelPos: resultSourceTag,
@@ -5381,8 +5397,8 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 			return
 		}
 		if effectiveSelectLockInfo != nil && effectiveSelectLockInfo.LockType == tree.SelectLockForUpdateSkipLocked {
-			if lockNode == nil || len(lockNode.LockTargets) != 1 || astLimit != nil || lockNode.LockTargets[0].HasPartitionCol {
-				return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a single non-partitioned lock target without LIMIT")
+			if lockNode == nil || len(lockNode.LockTargets) != 1 || lockNode.LockTargets[0].HasPartitionCol {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a single non-partitioned lock target")
 			}
 			lockNode.ExtraOptions = LockSkipLocked
 			lockNode.LockTargets[0].RequireExactRows = true
@@ -5507,6 +5523,33 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 		}
 
 		if astLimit != nil && lockNode != nil {
+			if lockNode.ExtraOptions == LockSkipLocked {
+				// An accepted lock is a result row only for row-preserving
+				// projections. Never count input rows toward a group or DISTINCT limit.
+				if ctx.isDistinct || ctx.isGroupingSet || len(ctx.groups) > 0 || len(ctx.aggregates) > 0 ||
+					len(ctx.windows) > 0 || len(ctx.times) > 0 || ctx.sampleFunc.hasSampleFunc ||
+					len(boundHavingList) > 0 || (havingBinder != nil && havingBinder.rowAlias != nil) ||
+					builder.sqlCalcFoundRows || astTimeWindow != nil {
+					return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED LIMIT requires a row-preserving projection")
+				}
+				// Order candidates before probing. A top-N here would lose
+				// later candidates when one of the first N rows is busy.
+				if _, literal := getLiteralUint64(boundCountExpr); !literal || boundOffsetExpr != nil || rankOption != nil {
+					return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED requires a literal LIMIT without OFFSET")
+				}
+				if len(boundOrderBys) != 0 {
+					keys := make([]*plan.OrderBySpec, len(boundOrderBys))
+					for i, order := range boundOrderBys {
+						col := order.Expr.GetCol()
+						if col == nil || col.RelPos != ctx.projectTag || col.ColPos < 0 || int(col.ColPos) >= len(ctx.projects) || ctx.projects[col.ColPos].GetCol() == nil {
+							return 0, moerr.NewNotSupported(builder.GetContext(), "SKIP LOCKED LIMIT requires column order keys")
+						}
+						keys[i] = &plan.OrderBySpec{Expr: DeepCopyExpr(ctx.projects[col.ColPos]), Flag: order.Flag}
+					}
+					nodeID = builder.appendSortNode(ctx, nodeID, keys)
+				}
+				lockNode.Limit = DeepCopyExpr(boundCountExpr)
+			}
 			lockNode.Children[0] = nodeID
 			nodeID = builder.appendNode(lockNode, ctx)
 		}
@@ -5618,16 +5661,22 @@ func (builder *QueryBuilder) bindSelectWithGroupingOrder(
 	// type and access checks still apply. DISTINCT with OFFSET observes values.
 	if ctx.existenceOnly && (!ctx.isDistinct || boundOffsetExpr == nil) && rankOption == nil {
 		for i, project := range ctx.projects {
-			if !hasSubquery(project) && !(ctx.witnessJoin && exprHasColRef(project)) {
-				continue
-			}
+			discard := ctx.witnessJoin && exprHasColRef(project)
 			if err = visitPlanExprTree(project, func(e *Expr) error {
 				if sub := e.GetSub(); sub != nil {
+					discard = true
 					return builder.retainZeroScalarAuthorizationSources(sub.NodeId, false)
+				}
+				// A guard may have side effects even without a subquery.
+				if e.GetF().GetFunc().GetObj() == function.SQLUDFGuardID {
+					discard = true
 				}
 				return nil
 			}); err != nil {
 				return
+			}
+			if !discard {
+				continue
 			}
 			// Keep the original type for set-operation binding.
 			ctx.projects[i] = makePlan2NullConstExprWithType()
@@ -6146,6 +6195,13 @@ type numericProjectionStarOutput struct {
 	refs []numericProjectionStarRef
 }
 
+// Only joins that merge columns put the preserved right operand first.
+// Use the same rule before binding (numeric targets) and at star expansion.
+func rightJoinUsingStar(join *tree.JoinTableExpr) bool {
+	_, using := join.Cond.(*tree.UsingJoinCond)
+	return join.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT || (join.JoinType == tree.JOIN_TYPE_RIGHT && using)
+}
+
 func numericProjectionStarOutputs(
 	tableExpr tree.TableExpr,
 	sources []numericProjectionSourceInfo,
@@ -6164,32 +6220,35 @@ func numericProjectionStarOutputs(
 		if !ok {
 			return nil, false
 		}
-		using, ok := numericProjectionUsingColumns(expr, left, right)
+		// Resolve sources in SQL order above, then project in visible order,
+		// even when a NATURAL RIGHT JOIN has no common columns.
+		first, second := left, right
+		if rightJoinUsingStar(expr) {
+			first, second = right, left
+		}
+		using, ok := numericProjectionUsingColumns(expr, first, second)
 		if !ok {
 			return nil, false
 		}
 		if len(using) == 0 {
-			return append(left, right...), true
+			return append(first, second...), true
 		}
-		merged := make([]numericProjectionStarOutput, 0, len(left)+len(right))
+		merged := make([]numericProjectionStarOutput, 0, len(first)+len(second))
 		usingSet := make(map[string]bool, len(using))
 		for _, name := range using {
-			leftPos, leftOK := uniqueNumericStarOutput(left, name)
-			rightPos, rightOK := uniqueNumericStarOutput(right, name)
-			if !leftOK || !rightOK {
+			i, firstOK := uniqueNumericStarOutput(first, name)
+			j, secondOK := uniqueNumericStarOutput(second, name)
+			if !firstOK || !secondOK {
 				return nil, false
 			}
 			usingSet[name] = true
-			refs := left[leftPos].refs
-			switch expr.JoinType {
-			case tree.JOIN_TYPE_RIGHT, tree.JOIN_TYPE_NATURAL_RIGHT:
-				refs = right[rightPos].refs
-			case tree.JOIN_TYPE_FULL, tree.JOIN_TYPE_NATURAL_FULL:
-				refs = append(append([]numericProjectionStarRef(nil), refs...), right[rightPos].refs...)
+			refs := first[i].refs
+			if expr.JoinType == tree.JOIN_TYPE_FULL || expr.JoinType == tree.JOIN_TYPE_NATURAL_FULL {
+				refs = append(append([]numericProjectionStarRef(nil), refs...), second[j].refs...)
 			}
 			merged = append(merged, numericProjectionStarOutput{name: name, refs: refs})
 		}
-		for _, output := range append(left, right...) {
+		for _, output := range append(first, second...) {
 			if !usingSet[output.name] {
 				merged = append(merged, output)
 			}
@@ -6218,13 +6277,19 @@ func numericProjectionStarOutputs(
 
 func numericProjectionUsingColumns(
 	join *tree.JoinTableExpr,
-	left []numericProjectionStarOutput,
-	right []numericProjectionStarOutput,
+	first, second []numericProjectionStarOutput,
 ) ([]string, bool) {
+	name := func(output numericProjectionStarOutput) string { return output.name }
 	if cond, ok := join.Cond.(*tree.UsingJoinCond); ok {
+		colName := func(col tree.Identifier) string { return sqlcompat.ToLower(string(col)) }
+		if rightJoinUsingStar(join) && len(cond.Cols) > 1 {
+			// RIGHT USING ranks the explicit list by the preserved operand.
+			ordered := commonJoinColumns(first, cond.Cols, name, colName)
+			return ordered, len(ordered) == len(cond.Cols)
+		}
 		columns := make([]string, len(cond.Cols))
 		for i, col := range cond.Cols {
-			columns[i] = sqlcompat.ToLower(string(col))
+			columns[i] = colName(col)
 		}
 		return columns, true
 	}
@@ -6232,18 +6297,7 @@ func numericProjectionUsingColumns(
 		join.JoinType != tree.JOIN_TYPE_NATURAL_RIGHT && join.JoinType != tree.JOIN_TYPE_NATURAL_FULL {
 		return nil, true
 	}
-	columns := make([]string, 0)
-	seen := make(map[string]bool)
-	for _, output := range right {
-		if output.name == "" || seen[output.name] {
-			continue
-		}
-		if _, ok := uniqueNumericStarOutput(left, output.name); ok {
-			columns = append(columns, output.name)
-			seen[output.name] = true
-		}
-	}
-	return columns, true
+	return commonJoinColumns(first, second, name, name), true
 }
 
 func uniqueNumericStarOutput(outputs []numericProjectionStarOutput, name string) (int, bool) {
@@ -6524,10 +6578,6 @@ func numericProjectionStatementOutputNames(
 		}
 		names := make([]string, 0, len(clause.Exprs))
 		for _, expr := range clause.Exprs {
-			if expr.As != nil && !expr.As.Empty() {
-				names = append(names, sqlcompat.ToLower(expr.As.Origin()))
-				continue
-			}
 			switch item := expr.Expr.(type) {
 			case tree.UnqualifiedStar:
 				if clause.From == nil || len(clause.From.Tables) != 1 {
@@ -6541,6 +6591,7 @@ func numericProjectionStatementOutputNames(
 				for _, output := range outputs {
 					names = append(names, output.name)
 				}
+				continue
 			case *tree.UnresolvedName:
 				if item.Star {
 					sourceIdx := uniqueNumericStarSource(sources, item.ColName())
@@ -6548,12 +6599,11 @@ func numericProjectionStatementOutputNames(
 						return nil
 					}
 					names = append(names, sources[sourceIdx].outputNames...)
-				} else {
-					names = append(names, sqlcompat.ToLower(item.ColName()))
+					continue
 				}
-			default:
-				names = append(names, "")
 			}
+			_, heading := scalarSelectExpr(expr)
+			names = append(names, sqlcompat.ToLower(heading))
 		}
 		return names
 	default:
@@ -7511,7 +7561,7 @@ func (builder *QueryBuilder) bindSelectClause(
 
 	// SQL_CALC_FOUND_ROWS needs a real table scan even for SELECT * LIMIT 0.
 	// A columns-only descriptor lacks the relation identity used by the reader.
-	if !builder.sqlCalcFoundRows && len(clause.Exprs) == 1 {
+	if !builder.sqlCalcFoundRows && !builder.isForUpdate && len(clause.Exprs) == 1 {
 		switch clause.Exprs[0].Expr.(type) {
 		case tree.UnqualifiedStar:
 			if astLimit != nil && astLimit.Count != nil {
@@ -8513,32 +8563,10 @@ func (builder *QueryBuilder) bindTimeWindowFill(
 		fillCols = append(fillCols, t)
 	}
 
-	if astTimeWindow.Fill.Mode == tree.FillLinear {
-		if err = builder.validateLinearFillTypes(fillCols); err != nil {
-			return
-		}
-
-		// BindTimeWindowFunc records one AST for each unique aggregate, in slot order.
-		for i, timeAst := range ctx.timeAsts {
-			b := &tree.BinaryExpr{
-				Op: tree.DIV,
-				Left: &tree.ParenExpr{
-					Expr: &tree.BinaryExpr{
-						Op:    tree.PLUS,
-						Left:  timeAst,
-						Right: timeAst,
-					},
-				},
-				Right: tree.NewNumVal(int64(2), "2", false, tree.P_int64),
-			}
-			if v, err = projectionBinder.BindExpr(b, 0, true); err != nil {
-				return
-			}
-			if castedExpr, err = appendCastBeforeExpr(builder.GetContext(), v, fillCols[i].Typ); err != nil {
-				return
-			}
-			fillVals = append(fillVals, castedExpr)
-		}
+	if fillType == plan.Node_LINEAR {
+		// LINEAR uses the two observed aggregate values in the fill operator.
+		// Only VALUE has a user expression to bind and evaluate.
+		err = builder.validateLinearFillTypes(fillCols)
 	}
 	return
 }
@@ -8554,7 +8582,7 @@ func isTimeWindowFillBoundary(expr *Expr) bool {
 func (builder *QueryBuilder) validateLinearFillTypes(fillCols []*Expr) error {
 	for _, fillCol := range fillCols {
 		fillColType := makeTypeByPlan2Type(fillCol.Typ)
-		if !fillColType.IsNumeric() {
+		if !fillColType.IsNumeric() || fillColType.Oid == types.T_decimal256 || fillColType.Oid == types.T_bit {
 			return moerr.NewNotSupportedf(
 				builder.GetContext(),
 				"FILL(LINEAR) does not support aggregate result type %s",
@@ -9916,7 +9944,7 @@ func (builder *QueryBuilder) bindValues(
 	valuesBinder := NewWhereBinder(builder, ctx)
 	ctx.binder = valuesBinder
 	for i := 0; i < colCnt; i++ {
-		rowSetData.Cols[i] = &plan.ColData{}
+		rowSetData.Cols[i] = &plan.ColData{Data: make([]*plan.RowsetExpr, 0, rowCount)}
 
 		colName := fmt.Sprintf("column_%d", i) // like MySQL
 		selectList = append(selectList, tree.SelectExpr{
@@ -9942,10 +9970,13 @@ func (builder *QueryBuilder) bindValues(
 				return
 			}
 
-			tableDef.Cols[i].Typ = planExpr.Typ
 			rowSetData.Cols[i].Data = append(rowSetData.Cols[i].Data, &plan.RowsetExpr{
 				Expr: planExpr,
 			})
+		}
+		tableDef.Cols[i].Typ, err = bindValuesColumn(builder.GetContext(), rowSetData.Cols[i].Data)
+		if err != nil {
+			return
 		}
 	}
 	nodeUUID, _ := uuid.NewV7()
@@ -9960,6 +9991,139 @@ func (builder *QueryBuilder) bindValues(
 
 	err = builder.addBinding(nodeID, tree.AliasClause{Alias: "_valuescan"}, ctx)
 	return
+}
+
+// A VALUE_SCAN allocates one vector per column. Both the constant loader and
+// the executor copy into that vector without converting the source value.
+// Resolve the domain once, before either path can see a row.
+func bindValuesColumn(ctx context.Context, rows []*plan.RowsetExpr) (Type, error) {
+	target := rows[0].Expr.Typ
+	if len(rows) == 1 {
+		return target, nil
+	}
+
+	notNull := true
+	mixed := false
+	for _, row := range rows {
+		typ := row.Expr.Typ
+		notNull = notNull && typ.NotNullable
+		if typ.Id == int32(types.T_any) {
+			continue
+		}
+		if target.Id == int32(types.T_any) {
+			target = typ
+		}
+		if typ.Id != target.Id || typ.Scale != target.Scale || typ.Width != target.Width {
+			mixed = true
+		}
+	}
+	if mixed {
+		// Follow UNION's COALESCE overload resolution. Bare NULL contributes
+		// only nullability. A typed NULL still participates in type inference.
+		inputs := make([]types.Type, 0, len(rows))
+		for _, row := range rows {
+			if row.Expr.Typ.Id != int32(types.T_any) {
+				inputs = append(inputs, makeTypeByPlan2Expr(row.Expr))
+			}
+		}
+		fn, err := function.GetFunctionByName(ctx, "coalesce", inputs)
+		if err != nil {
+			return Type{}, err
+		}
+		casts, implicit := fn.ShouldDoImplicitTypeCast()
+		if implicit {
+			target = makePlan2Type(&casts[0])
+		}
+		switch {
+		case types.T(target.Id).IsFloat():
+			target.Width, target.Scale = valuesFloatDomain(types.T(target.Id), inputs)
+		case !implicit:
+			// Direct matches can differ in string width or temporal precision.
+			for _, input := range inputs {
+				target.Width = max(target.Width, input.Width)
+				target.Scale = max(target.Scale, input.Scale)
+			}
+		case types.T(target.Id).IsMySQLString():
+			// COALESCE keeps the width of inputs already in the result
+			// domain. A short first string must not truncate converted rows.
+			for _, cast := range casts[1:] {
+				target.Width = max(target.Width, cast.Width)
+			}
+		}
+	}
+
+	if types.T(target.Id).IsMySQLString() {
+		args := make([]*Expr, len(rows))
+		for i, row := range rows {
+			args[i] = row.Expr
+		}
+		if collation, ok := stringComparisonCollation(args, nil); ok {
+			collation.apply(&target)
+			converted, err := coerceWeakerBinaryStrings(ctx, args, collation)
+			if err != nil {
+				return Type{}, err
+			}
+			for i, row := range rows {
+				row.Expr = converted[i]
+			}
+		}
+	}
+
+	target.NotNullable = notNull
+	for _, row := range rows {
+		expr := row.Expr
+		if isNullLiteralExpr(expr) {
+			expr.Typ = target
+			continue
+		}
+		// Widening metadata alone does not change the in-vector representation.
+		if expr.Typ.Id == target.Id && (expr.Typ.Scale == target.Scale || types.T(target.Id).IsFloat()) {
+			continue
+		}
+		castType := target
+		var overload int32
+		switch {
+		case types.T(target.Id) == types.T_float64 && types.T(expr.Typ.Id) == types.T_float32:
+			// Ordinary CAST reapplies the source FLOAT(M,D) scale even for
+			// unrestricted DOUBLE. Widen the stored value without rounding.
+			overload = function.WidenFloatCastOverload
+		case types.T(target.Id).IsFloat() && types.T(expr.Typ.Id).IsDecimal():
+			// The column already accommodates the decimal's scale. Convert to
+			// the physical float once: rounding it again to (M,D) can erase
+			// small negative values. Keep (M,D) on the column itself.
+			castType.Width, castType.Scale = tree.NotDefineDisplayWidth, tree.NotDefineDec
+		}
+		cast, err := appendCastBeforeExprWithOverload(ctx, expr, castType, overload)
+		if err != nil {
+			return Type{}, err
+		}
+		row.Expr = cast
+	}
+	return target, nil
+}
+
+// COALESCE selects the floating type, but its per-argument casts do not
+// describe the original ranges. A fixed (M,D) must fit both the largest
+// integral part and the largest scale. Never round an unrestricted input.
+func valuesFloatDomain(oid types.T, inputs []types.Type) (int32, int32) {
+	var integral, scale int32
+	for _, input := range inputs {
+		if digits, ok := function.IntegerDecimalDigits(input); ok {
+			integral = max(integral, digits)
+			continue
+		}
+		if !(input.IsFloat() || input.IsDecimal()) || input.Width <= 0 || input.Scale < 0 {
+			return tree.NotDefineDisplayWidth, tree.NotDefineDec
+		}
+		integral = max(integral, input.Width-input.Scale)
+		scale = max(scale, input.Scale)
+	}
+	width := integral + scale
+	// Stay within the SQL declaration limits (FLOAT with M >= 24 is DOUBLE).
+	if width > 255 || scale > 30 || (oid == types.T_float32 && width >= 24) {
+		return tree.NotDefineDisplayWidth, tree.NotDefineDec
+	}
+	return width, scale
 }
 
 func (builder *QueryBuilder) appendWhereNode(
@@ -10626,7 +10790,9 @@ func (builder *QueryBuilder) appendResultProjectionNode(
 		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreMember {
 			pos = raw
 		}
-		ref := GetColExpr(ctx.projects[pos].Typ, sourceTag, pos)
+		// The transparent result slot after ORDER BY or DISTINCT must
+		// retain the original expression's collation precedence.
+		ref := GetColExpr(*projectedColumnType(ctx.projects[pos]), sourceTag, pos)
 		// HAVING read the shared, unrounded slot. Apply its visible type in
 		// the existing result projection without re-evaluating the alias.
 		if display, ok := ctx.quotients.columns[pos]; ok && !ctx.division.working {
@@ -10706,6 +10872,38 @@ func makeHelpFuncForTimeWindow(astTimeWindow *tree.TimeWindow) (*helpFunc, error
 	return h, nil
 }
 
+// scalarSelectExpr returns the expression to bind and its visible heading,
+// before qualification changes it. Derived-table type inference needs exactly
+// this heading: even an unaliased expression can be a NATURAL JOIN key.
+func scalarSelectExpr(item tree.SelectExpr) (tree.Expr, string) {
+	expr := item.Expr
+	if literal, ok := expr.(*tree.NumVal); ok && literal.ValType == tree.P_null {
+		// SELECT exposes NULL as text. Keep the caller's AST reusable.
+		copy := *literal
+		copy.ValType = tree.P_nulltext
+		expr = &copy
+	}
+	if item.As != nil && !item.As.Empty() {
+		return expr, item.As.Origin()
+	}
+	switch e := expr.(type) {
+	case *tree.UnresolvedName:
+		return expr, e.ColNameOrigin()
+	case *tree.NumVal:
+		return expr, tree.String(e, dialect.MYSQL)
+	}
+	// Parentheses may carry COLLATE. Strip them only for the heading.
+	display := expr
+	if item.DisplayExpr != nil {
+		display = item.DisplayExpr
+	}
+	display = unwrapParenExpr(display)
+	if name, ok := nameConstHeading(display); ok {
+		return expr, name
+	}
+	return expr, tree.String(display, dialect.MYSQL)
+}
+
 func appendSelectList(
 	builder *QueryBuilder,
 	ctx *BindContext,
@@ -10759,77 +10957,27 @@ func appendSelectList(
 
 			ctx.sampleFunc.SetStartOffset(oldLen, sampleCount)
 
-		case *tree.UnresolvedName:
-			if expr.Star {
+		default:
+			if name, ok := selectExpr.Expr.(*tree.UnresolvedName); ok && name.Star {
 				// Star names omit the '*' part, so db.table.* occupies slots 1 and 0.
-				cols, names, err := ctx.unfoldStar(builder.GetContext(), expr.TblName(), expr.ColName(), accountId == catalog.System_Account)
+				cols, names, err := ctx.unfoldStar(builder.GetContext(), name.TblName(), name.ColName(), accountId == catalog.System_Account)
 				if err != nil {
 					return nil, err
 				}
 				selectList = append(selectList, cols...)
 				ctx.headings = append(ctx.headings, names...)
-			} else {
-				if selectExpr.As != nil && !selectExpr.As.Empty() {
-					ctx.headings = append(ctx.headings, selectExpr.As.Origin())
-				} else {
-					ctx.headings = append(ctx.headings, expr.ColNameOrigin())
-				}
+				break
+			}
 
-				newExpr, err := ctx.qualifyColumnNames(expr, NoAlias)
+			value, heading := scalarSelectExpr(selectExpr)
+			ctx.headings = append(ctx.headings, heading)
+			if _, literal := value.(*tree.NumVal); !literal {
+				value, err = ctx.qualifyColumnNames(value, NoAlias)
 				if err != nil {
 					return nil, err
 				}
-
-				selectList = append(selectList, tree.SelectExpr{
-					Expr: newExpr,
-					As:   selectExpr.As,
-				})
 			}
-		case *tree.NumVal:
-			if expr.ValType == tree.P_null {
-				// SELECT exposes an untyped NULL as text. Do not rewrite the
-				// caller's AST: it can also be used by SET or a prepared plan.
-				copy := *expr
-				copy.ValType = tree.P_nulltext
-				expr = &copy
-			}
-
-			if selectExpr.As != nil && !selectExpr.As.Empty() {
-				ctx.headings = append(ctx.headings, selectExpr.As.Origin())
-			} else {
-				ctx.headings = append(ctx.headings, tree.String(expr, dialect.MYSQL))
-			}
-
-			selectList = append(selectList, tree.SelectExpr{
-				Expr: expr,
-				As:   selectExpr.As,
-			})
-		default:
-			if selectExpr.As != nil && !selectExpr.As.Empty() {
-				ctx.headings = append(ctx.headings, selectExpr.As.Origin())
-			} else {
-				// Parentheses may carry COLLATE. Strip them for the heading
-				// only, keeping the complete expression for binding.
-				headingExpr := unwrapParenExpr(expr)
-				if selectExpr.DisplayExpr != nil {
-					headingExpr = unwrapParenExpr(selectExpr.DisplayExpr)
-				}
-				if heading, ok := nameConstHeading(headingExpr); ok {
-					ctx.headings = append(ctx.headings, heading)
-				} else {
-					ctx.headings = append(ctx.headings, tree.String(headingExpr, dialect.MYSQL))
-				}
-			}
-
-			newExpr, err := ctx.qualifyColumnNames(expr, NoAlias)
-			if err != nil {
-				return nil, err
-			}
-
-			selectList = append(selectList, tree.SelectExpr{
-				Expr: newExpr,
-				As:   selectExpr.As,
-			})
+			selectList = append(selectList, tree.SelectExpr{Expr: value, As: selectExpr.As})
 		}
 		if ctx.normalizeGroupingSetDistinct {
 			// Qualification of a bare merged USING column and unqualified
@@ -11362,6 +11510,7 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 	// Views persisted before MySQL 8.0 RIGHT JOIN USING star ordering omit this
 	// flag and expect the released left-then-right non-common expansion order.
 	builder.legacyRightJoinUsingStar = !viewData.RightJoinUsingStarOrder
+	builder.legacyNaturalJoinStar = !viewData.NaturalJoinStarOrder
 	builder.legacyIntegerCast = !viewData.IntegerCastDiagnostics
 	// Missing on v4.2.9. Bind the entire SELECT in the saved mode, including
 	// filters and joins whose results cannot be recovered by a projection cast.
@@ -12639,6 +12788,75 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 	return nil
 }
 
+func legacyNaturalJoinColumns(left, right *BindContext) []string {
+	leftCols := make(map[string]bool)
+	for _, binding := range left.bindings {
+		for i, col := range binding.cols {
+			if binding.colIsHidden[i] {
+				continue
+			}
+			leftCols[col] = true
+		}
+	}
+
+	var usingCols []string
+	for _, binding := range right.bindings {
+		for _, col := range binding.cols {
+			if leftCols[col] {
+				usingCols = append(usingCols, col)
+			}
+		}
+	}
+	return usingCols
+}
+
+// naturalJoinUsingColumns follows the operands' visible schemas, not their
+// underlying bindings: a nested USING/NATURAL join has already merged and
+// reordered its common columns. RIGHT JOIN treats its preserved operand first.
+func (builder *QueryBuilder) naturalJoinUsingColumns(left, right *BindContext, joinType plan.Node_JoinType) ([]string, error) {
+	if builder.legacyNaturalJoinStar {
+		// 4.2 rebinds stored view SQL. Preserve ordinal aliases on older views.
+		return legacyNaturalJoinColumns(left, right), nil
+	}
+	accountID, err := builder.compCtx.GetAccountId()
+	if err != nil {
+		return nil, err
+	}
+	first, second := left, right
+	if joinType == plan.Node_RIGHT {
+		first, second = right, left
+	}
+	_, firstCols, err := first.unfoldStar(builder.GetContext(), "", "", accountID == catalog.System_Account)
+	if err != nil {
+		return nil, err
+	}
+	_, secondCols, err := second.unfoldStar(builder.GetContext(), "", "", accountID == catalog.System_Account)
+	if err != nil {
+		return nil, err
+	}
+	return commonJoinColumns(firstCols, secondCols, sqlcompat.ToLower, sqlcompat.ToLower), nil
+}
+
+// The binder has display names, while prepared assignments have column
+// references. Both need the same ordered intersection of visible names.
+// Empty headings are valid keys. numericProjectionStarOutputs rejects unknown
+// schemas via outputKnown before computing this intersection.
+func commonJoinColumns[A, B any](first []A, second []B, firstName func(A) string, secondName func(B) string) []string {
+	common := make(map[string]struct{}, len(second))
+	for _, col := range second {
+		common[secondName(col)] = struct{}{}
+	}
+	usingCols := make([]string, 0, min(len(first), len(second)))
+	for _, col := range first {
+		name := firstName(col)
+		if _, ok := common[name]; ok {
+			usingCols = append(usingCols, name)
+			delete(common, name)
+		}
+	}
+	return usingCols
+}
+
 func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindContext) (int32, error) {
 	joinType := plan.Node_INNER
 
@@ -12705,10 +12923,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		return 0, err
 	}
 	if ctx.bindingTree != nil {
-		_, hasUsingClause := tbl.Cond.(*tree.UsingJoinCond)
-		ctx.bindingTree.rightJoinUsingStar = !builder.legacyRightJoinUsingStar &&
-			joinType == plan.Node_RIGHT &&
-			(hasUsingClause || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT)
+		ctx.bindingTree.rightJoinUsingStar = !builder.legacyRightJoinUsingStar && rightJoinUsingStar(tbl)
 	}
 
 	node := &plan.Node{
@@ -12795,25 +13010,10 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		}
 	default:
 		if tbl.JoinType == tree.JOIN_TYPE_NATURAL || tbl.JoinType == tree.JOIN_TYPE_NATURAL_LEFT || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT || tbl.JoinType == tree.JOIN_TYPE_NATURAL_FULL {
-			leftCols := make(map[string]bool)
-			for _, binding := range leftCtx.bindings {
-				for i, col := range binding.cols {
-					if binding.colIsHidden[i] {
-						continue
-					}
-					leftCols[col] = true
-				}
+			usingCols, err := builder.naturalJoinUsingColumns(leftCtx, rightCtx, joinType)
+			if err != nil {
+				return 0, err
 			}
-
-			var usingCols []string
-			for _, binding := range rightCtx.bindings {
-				for _, col := range binding.cols {
-					if leftCols[col] {
-						usingCols = append(usingCols, col)
-					}
-				}
-			}
-
 			for _, col := range usingCols {
 				expr, err := ctx.addUsingCol(col, joinType, leftCtx, rightCtx)
 				if err != nil {

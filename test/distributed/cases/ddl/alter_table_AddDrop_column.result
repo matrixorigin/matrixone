@@ -39,7 +39,7 @@ alter table add01 add column col8 int not null;
 alter table add01 add column col9 int not null first;
 show create table add01;
 Table    Create Table
-add01    CREATE TABLE `add01` (\n  `col9` int NOT NULL,\n  `col1` int NOT NULL AUTO_INCREMENT,\n  `col2` varchar(30) NOT NULL,\n  `col2_3` varchar(20) DEFAULT NULL,\n  `col3` varchar(20) NOT NULL,\n  `col4` varchar(4) NOT NULL,\n  `col5` int NOT NULL,\n  `col7` varchar(30) NOT NULL,\n  `col8` int NOT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+add01    CREATE TABLE `add01` (\n  `col9` int NOT NULL,\n  `col1` int NOT NULL AUTO_INCREMENT,\n  `col2` varchar(30) NOT NULL,\n  `col2_3` varchar(20) DEFAULT NULL,\n  `col3` varchar(20) NOT NULL,\n  `col4` varchar(4) NOT NULL,\n  `col5` int NOT NULL,\n  `col7` varchar(30) NOT NULL,\n  `col8` int NOT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 insert into add01 values(1,3,'nihao','hei','hu','jj',2,'varchar',1);
 insert into add01 values(2,3,'nihao',null,'hu','jj',2,'varchar',1);
 Duplicate entry '3' for key 'col1'
@@ -47,7 +47,7 @@ insert into add01 values(3,4,'nihao','hi','hu','jj',2,'varchar',null);
 Column 'col8' cannot be null
 show create table add01;
 Table    Create Table
-add01    CREATE TABLE `add01` (\n  `col9` int NOT NULL,\n  `col1` int NOT NULL AUTO_INCREMENT,\n  `col2` varchar(30) NOT NULL,\n  `col2_3` varchar(20) DEFAULT NULL,\n  `col3` varchar(20) NOT NULL,\n  `col4` varchar(4) NOT NULL,\n  `col5` int NOT NULL,\n  `col7` varchar(30) NOT NULL,\n  `col8` int NOT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+add01    CREATE TABLE `add01` (\n  `col9` int NOT NULL,\n  `col1` int NOT NULL AUTO_INCREMENT,\n  `col2` varchar(30) NOT NULL,\n  `col2_3` varchar(20) DEFAULT NULL,\n  `col3` varchar(20) NOT NULL,\n  `col4` varchar(4) NOT NULL,\n  `col5` int NOT NULL,\n  `col7` varchar(30) NOT NULL,\n  `col8` int NOT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 select * from add01;
 col9    col1    col2    col2_3    col3    col4    col5    col7    col8
 0    1    数据库    null    shujuku    abcd    1        0
@@ -122,7 +122,7 @@ insert into drop01 values('ahsekafe',1,2);
 insert into drop01 values('efuiwojq',23,23);
 show create table drop01;
 Table    Create Table
-drop01    CREATE TABLE `drop01` (\n  `a` text DEFAULT NULL,\n  `id` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+drop01    CREATE TABLE `drop01` (\n  `a` text DEFAULT NULL,\n  `id` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 alter table drop01 drop column a, add column c text first;
 select * from drop01;
 c    id    b
@@ -130,7 +130,7 @@ null    1    2
 null    23    23
 show create table drop01;
 Table    Create Table
-drop01    CREATE TABLE `drop01` (\n  `c` text DEFAULT NULL,\n  `id` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+drop01    CREATE TABLE `drop01` (\n  `c` text DEFAULT NULL,\n  `id` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 drop table drop01;
 drop table if exists drop01;
 create table drop01(col1 int);
@@ -194,7 +194,7 @@ Carol    23
 Dora    29
 show create table t1;
 Table    Create Table
-t1    CREATE TABLE `t1` (\n  `name` varchar(255) DEFAULT NULL,\n  `age` int DEFAULT NULL,\n  UNIQUE KEY `idx` (`name`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t1    CREATE TABLE `t1` (\n  `name` varchar(255) DEFAULT NULL,\n  `age` int DEFAULT NULL,\n  UNIQUE KEY `idx` (`name`)\n) DEFAULT CHARACTER SET utf8mb4
 drop table t1;
 drop table if exists index01;
 create table index01(id int,name varchar(20),unique index(id));
@@ -202,7 +202,7 @@ insert into index01 values(1,'323414');
 alter table index01 drop column id;
 show create table index01;
 Table    Create Table
-index01    CREATE TABLE `index01` (\n  `name` varchar(20) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+index01    CREATE TABLE `index01` (\n  `name` varchar(20) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 drop table index01;
 drop table if exists index02;
 create table index02(col1 int,col2 varchar(20),col3 char(20), index(col1,col2));
@@ -210,14 +210,14 @@ alter table index02 drop column col1;
 alter table index02 drop column col2;
 show create table index02;
 Table    Create Table
-index02    CREATE TABLE `index02` (\n  `col3` char(20) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+index02    CREATE TABLE `index02` (\n  `col3` char(20) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 drop table index02;
 drop table if exists index03;
 create table index03(col1 int,col2 binary(10),col3 text,unique key(col2));
 alter table index03 drop column col2;
 show create table index03;
 Table    Create Table
-index03    CREATE TABLE `index03` (\n  `col1` int DEFAULT NULL,\n  `col3` text DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+index03    CREATE TABLE `index03` (\n  `col1` int DEFAULT NULL,\n  `col3` text DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 drop table index03;
 drop table if exists cluster01;
 create table cluster01(a int, b int, c varchar(10)) cluster by(a,b,c);
@@ -238,7 +238,7 @@ col3 int primary key,
 constraint `c1` foreign key(col1) references foreign01(col1));
 show create table foreign01;
 Table    Create Table
-foreign01    CREATE TABLE `foreign01` (\n  `col1` int NOT NULL,\n  `col2` varchar(20) DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `col4` bigint DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+foreign01    CREATE TABLE `foreign01` (\n  `col1` int NOT NULL,\n  `col2` varchar(20) DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `col4` bigint DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 show create table foreign02;
 Table    Create Table
 foreign02    CREATE TABLE `foreign02` (\n  `col1` int DEFAULT NULL,\n  `col2` int DEFAULT NULL,\n  `col3` int NOT NULL,\n  PRIMARY KEY (`col3`),\n  CONSTRAINT `c1` FOREIGN KEY (`col1`) REFERENCES `foreign01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -278,7 +278,7 @@ alter table test01 add column col4 binary after col2;
 alter table test01 drop column col1;
 show create table test01;
 Table    Create Table
-test01    CREATE TABLE `test01` (\n  `col3` text DEFAULT NULL,\n  `col2` char(1) DEFAULT NULL,\n  `col4` binary(1) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+test01    CREATE TABLE `test01` (\n  `col3` text DEFAULT NULL,\n  `col2` char(1) DEFAULT NULL,\n  `col4` binary(1) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 select * from test01;
 col3    col2    col4
 null    a    null
@@ -391,7 +391,7 @@ a    b    c
 2    aaaa    2020-09-08 00:00:00
 show create table conflict_test;
 Table    Create Table
-conflict_test    CREATE TABLE `conflict_test` (\n  `a` int NOT NULL AUTO_INCREMENT,\n  `b` varchar(25) NOT NULL,\n  `c` datetime DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `bstr` (`b`),\n  KEY `cdate` (`c`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+conflict_test    CREATE TABLE `conflict_test` (\n  `a` int NOT NULL AUTO_INCREMENT,\n  `b` varchar(25) NOT NULL,\n  `c` datetime DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `bstr` (`b`),\n  KEY `cdate` (`c`)\n) DEFAULT CHARACTER SET utf8mb4
 drop table conflict_test;
 drop table if exists update01;
 create table update01(col1 int, col2 int, col3 varchar(20));
@@ -409,7 +409,7 @@ col1    col1_2    col2    col3    col5
 2    null    3    329382    null
 show create table update01;
 Table    Create Table
-update01    CREATE TABLE `update01` (\n  `col1` int DEFAULT NULL,\n  `col1_2` binary(1) DEFAULT NULL,\n  `col2` int DEFAULT NULL,\n  `col3` varchar(20) DEFAULT NULL,\n  `col5` blob DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+update01    CREATE TABLE `update01` (\n  `col1` int DEFAULT NULL,\n  `col1_2` binary(1) DEFAULT NULL,\n  `col2` int DEFAULT NULL,\n  `col3` varchar(20) DEFAULT NULL,\n  `col5` blob DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 insert into update01 values(1,'1',3,'ew83u829d3qcefq','q3829ff2e3qe');
 insert into update01 values(2,'3',6,'3214()_)_)','00');
 select * from update01;
@@ -460,13 +460,13 @@ alter table rename03 rename to rename_03;
 alter table rename04 rename to rename04;
 show create table rename_02;
 Table    Create Table
-rename_02    CREATE TABLE `rename_02` (\n  `a` int NOT NULL,\n  `b` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`a`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+rename_02    CREATE TABLE `rename_02` (\n  `a` int NOT NULL,\n  `b` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`a`)\n) DEFAULT CHARACTER SET utf8mb4
 show create table rename_03;
 Table    Create Table
-rename_03    CREATE TABLE `rename_03` (\n  `col1` int DEFAULT NULL,\n  `col2` char(1) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+rename_03    CREATE TABLE `rename_03` (\n  `col1` int DEFAULT NULL,\n  `col2` char(1) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 show create table rename04;
 Table    Create Table
-rename04    CREATE TABLE `rename04` (\n  `col1` binary(1) DEFAULT NULL,\n  `col2` text DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+rename04    CREATE TABLE `rename04` (\n  `col1` binary(1) DEFAULT NULL,\n  `col2` text DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 drop table rename_02;
 drop table rename_03;
 drop table rename04;
@@ -562,7 +562,7 @@ a    b    c
 2    aaaa    2020-09-08 00:00:00
 show create table conflict_test;
 Table    Create Table
-conflict_test    CREATE TABLE `conflict_test` (\n  `a` int NOT NULL AUTO_INCREMENT,\n  `b` varchar(25) NOT NULL,\n  `c` datetime DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `bstr` (`b`),\n  KEY `cdate` (`c`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+conflict_test    CREATE TABLE `conflict_test` (\n  `a` int NOT NULL AUTO_INCREMENT,\n  `b` varchar(25) NOT NULL,\n  `c` datetime DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `bstr` (`b`),\n  KEY `cdate` (`c`)\n) DEFAULT CHARACTER SET utf8mb4
 drop table conflict_test;
 drop table if exists `t+1`;
 drop table if exists `t+2`;
@@ -657,11 +657,11 @@ alter table t1 add column c char(10);
 alter table t1 comment = "no comment";
 show create table t1;
 Table    Create Table
-t1    CREATE TABLE `t1` (\n  `i` int unsigned NOT NULL AUTO_INCREMENT,\n  `c` char(10) DEFAULT NULL,\n  PRIMARY KEY (`i`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT='no comment'
+t1    CREATE TABLE `t1` (\n  `i` int unsigned NOT NULL AUTO_INCREMENT,\n  `c` char(10) DEFAULT NULL,\n  PRIMARY KEY (`i`)\n) DEFAULT CHARACTER SET utf8mb4 COMMENT='no comment'
 alter table t1 comment = 'this is a comment';
 show create table t1;
 Table    Create Table
-t1    CREATE TABLE `t1` (\n  `i` int unsigned NOT NULL AUTO_INCREMENT,\n  `c` char(10) DEFAULT NULL,\n  PRIMARY KEY (`i`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT='this is a comment'
+t1    CREATE TABLE `t1` (\n  `i` int unsigned NOT NULL AUTO_INCREMENT,\n  `c` char(10) DEFAULT NULL,\n  PRIMARY KEY (`i`)\n) DEFAULT CHARACTER SET utf8mb4 COMMENT='this is a comment'
 drop table t1;
 drop role if exists role_r1;
 drop user if exists role_u1;

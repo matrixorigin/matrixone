@@ -329,7 +329,9 @@ func (builder *QueryBuilder) flattenSubqueriesWithContext(
 		childNullResultRejected := nullResultRejected && nullPropagatesThroughDeepScalarConsumer(exprImpl.F.Func)
 		functionID, _ := function.DecodeOverloadID(exprImpl.F.Func.Obj)
 		for i, arg := range exprImpl.F.Args {
-			conditional := i > 0 && hasSelectiveArgs(functionID)
+			// A SQL UDF guard is always true. Both arguments inherit the
+			// caller's demand. Replaying the guard could repeat side effects.
+			conditional := i > 0 && hasSelectiveArgs(functionID) && exprImpl.F.Func.Obj != function.SQLUDFGuardID
 			childSelective := selective || conditional
 			childDemand := demand
 			// Even a plain scalar can raise a cardinality error. Its demand
@@ -763,7 +765,10 @@ func (builder *QueryBuilder) flattenSubquery(
 
 	// Strip unnecessary subqueries which have no FROM clause
 	subNode := builder.noFromSubqueryProject(subID)
-	if subNode != nil && subNode.RankOption == nil {
+	// The no-FROM scalar shortcut returns only the first projection. Keep
+	// row comparisons on the scalar join path, including LIMIT 0 and OFFSET.
+	rowComparison := subquery.Typ == plan.SubqueryRef_SCALAR && subquery.Child != nil && subquery.RowSize > 1
+	if !rowComparison && subNode != nil && subNode.RankOption == nil {
 		// A SELECT without FROM produces one row before pagination. Do not
 		// replace it with that row when LIMIT/OFFSET make the result empty.
 		empty, knownBounds := false, true
@@ -1231,6 +1236,13 @@ func (builder *QueryBuilder) flattenSubquery(
 				Children:   []int32{nodeID},
 				FilterList: filterPreds,
 			}, ctx)
+		}
+
+		// Compare after the scalar join so an empty input yields a NULL
+		// row and multiple rows still trigger the SINGLE join error.
+		if rowComparison {
+			comparison, err := builder.generateRowComparison(subquery.Op, subquery.Child, subCtx, false)
+			return nodeID, comparison, err
 		}
 
 		retExpr := scalarMatch
@@ -2010,7 +2022,9 @@ func (builder *QueryBuilder) generateRowComparison(op string, child *plan.Expr, 
 			return project
 		}
 		return &plan.Expr{
-			Typ: ctx.results[idx].Typ,
+			// Preserve the source's coercibility before it becomes a join
+			// column. A projected literal must not override a column's collation.
+			Typ: *projectedColumnType(ctx.results[idx]),
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{
 				RelPos: ctx.rootTag(),
 				ColPos: int32(idx),
@@ -3405,9 +3419,29 @@ func (builder *QueryBuilder) pullupThroughProj(ctx *BindContext, node *plan.Node
 		}
 	}
 
+	id, _ := function.DecodeOverloadID(expr.GetF().GetFunc().GetObj())
 	children := scalarExprChildren(expr)
 	for i, arg := range children {
-		children[i] = builder.pullupThroughProj(ctx, node, tag, arg)
+		if i > 0 && hasSelectiveArgs(id) {
+			children[i] = builder.pullupBranchInputs(ctx, node, tag, arg)
+		} else {
+			children[i] = builder.pullupThroughProj(ctx, node, tag, arg)
+		}
+	}
+
+	return expr
+}
+
+// Project maximal safe inner expressions once per inner row. Descend through
+// guarded operations without moving them out of the branch that selects them.
+func (builder *QueryBuilder) pullupBranchInputs(ctx *BindContext, node *plan.Node, tag int32, expr *plan.Expr) *plan.Expr {
+	if expr.GetCol() != nil || (expr.GetF() != nil && !hasCorrCol(expr) &&
+		exprHasColRef(expr) && scalarPredicateSafe(expr, false)) {
+		return builder.pullupThroughProj(ctx, node, tag, expr)
+	}
+	children := scalarExprChildren(expr)
+	for i, arg := range children {
+		children[i] = builder.pullupBranchInputs(ctx, node, tag, arg)
 	}
 
 	return expr

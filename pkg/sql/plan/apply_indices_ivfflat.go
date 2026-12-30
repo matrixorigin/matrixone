@@ -1718,7 +1718,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 		usePreFilter = usePreFilter || len(businessFilters) != 0
 	}
-	if (vecCtx.hasMembership || (usePreFilter && len(remainingFilters) > 0)) &&
+	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(remainingFilters) > 0)
+	if pushdownEnabled &&
 		types.T(ivfCtx.pkType.Id).IsInteger() &&
 		!localProtocolEnablesSortedMembershipFilter(
 			builder.compCtx.GetProcess().GetService()) {
@@ -1727,10 +1728,13 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// original relational plan until the deployment-wide protocol gate rises.
 		return nodeID, nil
 	}
-	if IsSnapshotValid(scanNode.ScanSnapshot) {
-		// An explicit IVF search omits NULL distances before pagination. Rank the
-		// same domain using the source snapshot, after the usual applicability
-		// and protocol checks, without reading current index tables.
+	preL2 := pushdownEnabled && vecCtx.rankOption.GetMode() == "pre" && ivfUsesSourceF32L2(ivfCtx, asyncIndex)
+	// Rank on the source for snapshots and conditional probes. Keep the probe
+	// inside its guard and omit NULL distances before pagination, regardless
+	// of whether the SELECT list includes the score.
+	if IsSnapshotValid(scanNode.ScanSnapshot) || (preL2 && slices.ContainsFunc(remainingFilters, func(filter *plan.Expr) bool {
+		return guardedIvfL2(filter, false)
+	})) {
 		nonNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(orderExpr)})
 		if err != nil {
 			return nodeID, err
@@ -1741,8 +1745,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			vecCtx.rankOption.Mode = "force"
 		}
 		builder.stabilizeExactVectorSort(vecCtx)
-		historicalSort := DeepCopyNode(sortNode)
-		historicalSort.Children[0] = builder.appendNode(&plan.Node{
+		exactSort := DeepCopyNode(sortNode)
+		exactSort.Children[0] = builder.appendNode(&plan.Node{
 			NodeType: plan.Node_FILTER, Children: []int32{sortNode.Children[0]}, FilterList: []*plan.Expr{nonNull},
 		}, ctx)
 		if sortNode.Limit == nil {
@@ -1753,13 +1757,21 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			} else {
 				projNode.Limit, projNode.Offset = nil, nil
 			}
-			historicalSort.Limit, historicalSort.Offset = vectorResultPagination(vecCtx)
+			exactSort.Limit, exactSort.Offset = vectorResultPagination(vecCtx)
 		}
-		projNode.Children[0] = builder.appendNode(historicalSort, ctx)
+		projNode.Children[0] = builder.appendNode(exactSort, ctx)
 		return nodeID, nil
 	}
 	canIndexOnly := !vecCtx.hasMembership &&
 		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
+	var preScoreMatch *plan.Expr
+	projectsScore := scorePredicate == nil && projectsIvfOrderScore(projNode, childNode, orderExpr)
+	if preL2 && projectsScore {
+		preScoreMatch, err = builder.ivfPreScoreMatch(ivfCtx, remainingFilters)
+		if err != nil {
+			return nodeID, err
+		}
+	}
 	// Persist the inferred auto mode back to the plan nodes so downstream
 	// adaptive-vector-search checks see the same mode consistently.
 	if ivfCtx.isAutoMode && (vecCtx.rankOption == nil || vecCtx.rankOption.Mode == "") {
@@ -1933,8 +1945,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	//   no pre-filter: JOIN(scanNode, ivf_search)
 	//   pre-filter:    JOIN(scanNode, JOIN(ivf_search, secondScan))
 	var joinRootID int32
-
-	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(remainingFilters) > 0)
 	if !pushdownEnabled {
 		scanNode.FilterList = remainingFilters
 	}
@@ -2293,8 +2303,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	f64 := types.T(ivfCtx.partType.Id) == types.T_array_float64
 	needsSQLScore := scorePredicate != nil
-	if !needsSQLScore && projectsIvfOrderScore(projNode, childNode, orderExpr) {
-		needsSQLScore = f64 || ((ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex))
+	if projectsScore {
+		// Keep the raw rank key, but expose the same F32 distance as the
+		// source WHERE regardless of where the bound was evaluated.
+		needsSQLScore = f64 || preScoreMatch != nil ||
+			((ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex))
 	}
 	if needsSQLScore {
 		// The F64 conversion stays in the final projection: POST filters
@@ -2309,6 +2322,14 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		projectedScore = &plan.Expr{
 			Typ:  makeSimplePlan2Type(types.T_float64),
 			Expr: &plan.Expr_F{F: &plan.Function{Func: ref, Args: args}},
+		}
+	}
+
+	if preScoreMatch != nil && preScoreMatch.GetLit() == nil {
+		rawScore := GetColExpr(tableFuncNode.TableDef.Cols[1].Typ, tableFuncTag, 1)
+		projectedScore, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{preScoreMatch, projectedScore, rawScore})
+		if err != nil {
+			return nodeID, err
 		}
 	}
 
@@ -2461,6 +2482,75 @@ func ivfPostNeedsRawScore(ivf *ivfIndexContext) bool {
 	// F64 input and affine rescaling can collapse distinct scores.
 	return entryType == types.T_array_int8 || entryType == types.T_array_uint8 ||
 		ivf.origFuncName == metric.DistFn_L2Distance && entryType != types.T_array_float32
+}
+
+func guardedIvfL2(expr *plan.Expr, guarded bool) bool {
+	switch expr.GetF().GetFunc().GetObjName() {
+	case metric.DistFn_L2Distance:
+		return guarded
+	case "case", "if", "iff", "coalesce", "ifnull", "and", "or":
+		guarded = true
+	}
+	for _, child := range scalarExprChildren(expr) {
+		if guardedIvfL2(child, guarded) {
+			return true
+		}
+	}
+	return false
+}
+
+// Match the ranked L2 call in the source predicate, independent of the
+// enclosing comparison. This does not make a predicate a reader range.
+// Fixed probes decide at planning time. For bound probes, the expression
+// executor folds the typed equalities on each execution, before projection.
+// A nil match leaves the original score alone.
+func (builder *QueryBuilder) ivfPreScoreMatch(ivf *ivfIndexContext, filters []*plan.Expr) (*plan.Expr, error) {
+	query := ivf.vecLitArg
+	if !isRuntimeConstExpr(query) {
+		return nil, nil
+	}
+	tag := ivf.vecCtx.scanNode.BindingTags[0]
+	var probes []*plan.Expr
+	var match func(*plan.Expr) bool
+	match = func(expr *plan.Expr) bool {
+		f := expr.GetF()
+		if len(f.GetArgs()) != 2 || f.GetFunc().GetObjName() != ivf.origFuncName {
+			return slices.ContainsFunc(scalarExprChildren(expr), match)
+		}
+		col, probe := f.Args[0], f.Args[1]
+		if col.GetCol() == nil {
+			col, probe = probe, col
+		}
+		if !exprIsCol(col, tag, ivf.partPos) || probe.Typ.Id != ivf.partType.Id || !isRuntimeConstExpr(probe) {
+			return false
+		}
+		a, b := query.GetLit(), probe.GetLit()
+		if a != nil && b != nil && a.Src == nil && b.Src == nil {
+			x, y := a.GetVecVal(), b.GetVecVal()
+			if len(x) == 0 || len(x) != len(y) || len(x)%types.T_array_float32.ToType().GetArrayElementSize() != 0 {
+				return false
+			}
+			return types.CompareArrayFromBytes[float32]([]byte(x), []byte(y), false) == 0
+		}
+		probes = append(probes, probe)
+		return false
+	}
+	if slices.ContainsFunc(filters, match) {
+		return MakePlan2BoolConstExprWithType(true), nil
+	}
+	if len(probes) == 0 {
+		return nil, nil
+	}
+	// Unlike =, <=> compares coordinates even for inline vectors. Both
+	// paths must treat signed zeros alike, independent of storage size.
+	for i, probe := range probes {
+		eq, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "<=>", []*plan.Expr{DeepCopyExpr(query), DeepCopyExpr(probe)})
+		if err != nil {
+			return nil, err
+		}
+		probes[i] = eq
+	}
+	return combinePlanDisjunction(builder.GetContext(), probes)
 }
 
 func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {

@@ -105,7 +105,6 @@ func TestBindUpdateSkipsKeyOrderWhenUnneeded(t *testing.T) {
 	for _, sql := range []string{
 		"UPDATE nation SET n_name = 'x'",
 		"UPDATE nation SET n_nationkey = n_nationkey WHERE n_nationkey = 1",
-		"UPDATE IGNORE nation SET n_nationkey = n_nationkey + 1",
 		"UPDATE nation SET n_nationkey = n_nationkey + 1 LIMIT 0",
 		"UPDATE nation SET n_nationkey = n_nationkey + 1 LIMIT 1",
 		"UPDATE nation SET n_nationkey = n_nationkey + 1 ORDER BY n_nationkey DESC LIMIT 1",
@@ -116,6 +115,14 @@ func TestBindUpdateSkipsKeyOrderWhenUnneeded(t *testing.T) {
 			require.Zero(t, countUpdateKeyOrderAsserts(query))
 		})
 	}
+}
+
+func TestBindUpdateIgnoreNumbersRowsWithoutKeyOrder(t *testing.T) {
+	query := bindUpdateForKeyOrderTest(t, "UPDATE IGNORE nation SET n_nationkey = n_nationkey + 1")
+	window := updateKeyOrderWindow(query)
+	require.NotNil(t, window, "IGNORE diagnostics need the selected input row ordinal")
+	require.Empty(t, window.WinSpecList[0].GetW().OrderBy)
+	require.Zero(t, countUpdateKeyOrderAsserts(query))
 }
 
 func TestBindUpdateKeyOrderKeepsLimitBelowWindow(t *testing.T) {

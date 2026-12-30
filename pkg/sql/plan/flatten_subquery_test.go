@@ -3286,3 +3286,36 @@ func assertDeepExistenceMarkPredicates(t *testing.T, ctx CompilerContext, sql st
 	// The outermost mark is from the innermost NOT EXISTS in the SQL.
 	require.Equal(t, wantWrappers, wrappers)
 }
+
+func TestPullupPreservesConditionalArguments(t *testing.T) {
+	const mixed = "case when o_orderkey < l_orderkey then cast(o_comment as signed) > length(reverse(o_comment)) else false end"
+	const query = "select exists(select 1 from orders where %s) from lineitem"
+	for _, tc := range []struct {
+		condition string
+		function  string
+		inJoin    bool
+	}{
+		{"case when o_orderkey < l_orderkey then cast(o_comment as signed) > 0 else false end", "cast", true},
+		{"if(o_orderkey < l_orderkey, cast(trim(o_comment) as signed) > 0, false)", "cast", true},
+		{"coalesce(case when o_orderkey >= l_orderkey then false end, cast(o_comment as signed) > 0)", "cast", true},
+		{"ifnull(case when o_orderkey >= l_orderkey then false end, cast(o_comment as signed) > 0)", "cast", true},
+		{"case when o_orderkey < l_orderkey then length(o_comment) > 0 else false end", "length", false},
+		{mixed, "cast", true},
+		{mixed, "length", false},
+		{"if(o_orderkey < l_orderkey, rand() > length(o_comment), false)", "rand", true},
+	} {
+		p, err := runOneStmt(NewMockOptimizer(false), t, fmt.Sprintf(query, tc.condition))
+		require.NoError(t, err)
+		var inJoin, inProject bool
+		for _, node := range p.GetQuery().Nodes {
+			for _, pred := range node.OnList {
+				inJoin = inJoin || exprContainsFuncName(pred, tc.function)
+			}
+			for _, expr := range node.ProjectList {
+				inProject = inProject || exprContainsFuncName(expr, tc.function)
+			}
+		}
+		require.Equal(t, tc.inJoin, inJoin, tc.condition)
+		require.Equal(t, !tc.inJoin, inProject, tc.condition)
+	}
+}

@@ -275,6 +275,7 @@ type ViewData struct {
 	DefaultDatabase         string
 	SQLMode                 *string `json:"sql_mode,omitempty"`
 	SecurityType            string  `json:"security_type,omitempty"`
+	NaturalJoinStarOrder    bool    `json:"natural_join_star_order,omitempty"`
 	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
 	// Absent on released views. Only newly authored views opt in.
 	IntegerCastDiagnostics bool `json:"integer_cast_diagnostics,omitempty"`
@@ -284,6 +285,7 @@ type ViewData struct {
 // These switches belong to a single view body. A nested view supplies its own.
 type viewBindingMode struct {
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
 }
@@ -674,8 +676,6 @@ type BindContext struct {
 	numericTableProjectionAmbiguous map[string][]bool
 	numericCteByName                map[string]*tree.CTE
 
-	timeAsts []tree.Expr
-
 	aliasMap       map[string]*aliasItem
 	aliasFrequency map[string]int
 	outerAliasRefs int // uses of this SELECT's aliases by nested queries
@@ -688,6 +688,9 @@ type BindContext struct {
 	// subqueries are being flattened. It is cleared/replaced with the
 	// flattened filters once the walk is complete.
 	whereFilters []*plan.Expr
+	// Original bare-marker equalities keyed by the specialized WHERE expression.
+	// Local to this bind, never retained in the executable plan.
+	logicalEqualities map[*Expr]*Expr
 	// outerUsingCols maps an unqualified column name to the ordered list of
 	// leaf tables whose values must be COALESCEd to produce the merged value.
 	// Only populated when the column has been merged through at least one

@@ -962,7 +962,23 @@ func TestStorageTruncatePartitionsSetsPartitionExtraAndUpdatesMetadata(t *testin
 	require.Contains(t, executedSQL[2], fmt.Sprintf("set partition_id = %d", newPartID))
 	require.Contains(t, executedSQL[2], fmt.Sprintf("primary_table_id = %d", parentID))
 
-	err := st.TruncatePartitions(ctx, def, meta, []string{"missing_part"}, nil)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "partition missing_part not found")
+	// Validate the whole list before truncating any partition.
+	executedSQL = nil
+	err := st.TruncatePartitions(ctx, def, meta, []string{"p0", "missing_part"}, nil)
+	var sqlErr *moerr.Error
+	require.ErrorAs(t, err, &sqlErr)
+	require.Equal(t, moerr.ER_UNKNOWN_PARTITION, sqlErr.MySQLCode())
+	require.Equal(t, "HY000", sqlErr.SqlState())
+	require.Contains(t, err.Error(), "missing_part")
+	require.Empty(t, executedSQL)
+
+	ambiguous := meta
+	ambiguous.Partitions = append(ambiguous.Partitions, partition.Partition{Name: "P0", PartitionTableName: "other"})
+	err = st.TruncatePartitions(ctx, def, ambiguous, []string{"p0"}, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrSameNamePartition))
+	require.Empty(t, executedSQL)
+
+	require.NoError(t, st.TruncatePartitions(ctx, def, meta, []string{"P0", "p0"}, nil))
+	require.Len(t, executedSQL, 3)
+	require.Equal(t, "truncate table `%!%p0%!%p1`", executedSQL[0])
 }

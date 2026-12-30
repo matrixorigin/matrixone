@@ -39,6 +39,50 @@ type markColumn struct {
 	qualified    bool
 }
 
+// Only a direct comparison of like-typed integer columns can bypass the
+// expression executor. An outer IS TRUE maps an unknown comparison to false.
+func markComparison(term *plan.Expr) (fn *plan.Function, id int32, qualified bool) {
+	fn = term.GetF()
+	id, _ = function.DecodeOverloadID(fn.GetFunc().GetObj())
+	if id == function.ISTRUE && len(fn.Args) == 1 {
+		qualified = true
+		fn = fn.Args[0].GetF()
+		id, _ = function.DecodeOverloadID(fn.GetFunc().GetObj())
+	}
+	return
+}
+
+func markPair(fn *plan.Function, qualified bool) (markColumn, bool) {
+	if fn.GetFunc() == nil || len(fn.Args) != 2 {
+		return markColumn{}, false
+	}
+	a, b := fn.Args[0], fn.Args[1]
+	left, right := a.GetCol(), b.GetCol()
+	if left == nil || right == nil || a.Typ.Id != b.Typ.Id {
+		return markColumn{}, false
+	}
+	if left.RelPos == 1 {
+		left, right = right, left
+	}
+	typ := types.T(a.Typ.Id)
+	if left.RelPos != 0 || right.RelPos != 1 || !typ.IsInteger() {
+		return markColumn{}, false
+	}
+	return markColumn{probe: left.ColPos, build: right.ColPos, typ: typ, qualified: qualified}, true
+}
+
+func (k markColumn) vector(bat *batch.Batch, pos int32) *vector.Vector {
+	if pos < 0 || int(pos) >= len(bat.Vecs) {
+		return nil
+	}
+	v := bat.Vecs[pos]
+	if v == nil || v.GetType().Oid != k.typ || v.GetType().TypeSize() != k.typ.TypeLen() ||
+		v.HasGrouping() || v.Length() != bat.RowCount() {
+		return nil
+	}
+	return v
+}
+
 // A loop MARK can contain a conjunction of (a = b) IS TRUE terms, e.g.
 // the final check of a nullable, non-unique foreign key. Only index exact
 // column pairs whose complete tuple fits the integer hash map. Preserve
@@ -51,33 +95,19 @@ func markColumns(expr *plan.Expr) []markColumn {
 	keys := make([]markColumn, 0, len(terms))
 	width := 0
 	for _, term := range terms {
-		fn := term.GetF()
-		id, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
-		qualified := id == function.ISTRUE && len(fn.Args) == 1
-		if qualified {
-			fn = fn.Args[0].GetF()
-			id, _ = function.DecodeOverloadID(fn.GetFunc().GetObj())
-		}
-		if fn.GetFunc() == nil || id != function.EQUAL || len(fn.Args) != 2 {
+		fn, id, qualified := markComparison(term)
+		if id != function.EQUAL {
 			return nil
 		}
-		a, b := fn.Args[0], fn.Args[1]
-		left, right := a.GetCol(), b.GetCol()
-		if left == nil || right == nil || a.Typ.Id != b.Typ.Id {
+		key, ok := markPair(fn, qualified)
+		if !ok {
 			return nil
 		}
-		if left.RelPos == 1 {
-			left, right = right, left
-		}
-		typ := types.T(a.Typ.Id)
-		if left.RelPos != 0 || right.RelPos != 1 || !typ.IsInteger() {
-			return nil
-		}
-		width += typ.TypeLen()
+		width += key.typ.TypeLen()
 		if width > 8 {
 			return nil
 		}
-		keys = append(keys, markColumn{probe: left.ColPos, build: right.ColPos, typ: typ, qualified: qualified})
+		keys = append(keys, key)
 	}
 	return keys
 }
@@ -91,12 +121,8 @@ func markVectors(keys []markColumn, bat *batch.Batch, probe bool, vecs []*vector
 		if probe {
 			pos = k.probe
 		}
-		if pos < 0 || int(pos) >= len(bat.Vecs) {
-			return false
-		}
-		v := bat.Vecs[pos]
-		if v == nil || v.GetType().Oid != k.typ || v.GetType().TypeSize() != k.typ.TypeLen() ||
-			v.HasGrouping() || (!k.qualified && v.HasNull()) {
+		v := k.vector(bat, pos)
+		if v == nil || (!k.qualified && v.HasNull()) {
 			return false
 		}
 		vecs[i] = v

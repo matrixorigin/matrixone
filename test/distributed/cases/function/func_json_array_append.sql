@@ -36,4 +36,16 @@ DEALLOCATE PREPARE append_values;
 SELECT doc, JSON_TYPE(JSON_EXTRACT(doc, '$.arr[3]')) AS amount_type
 FROM json_array_append_docs
 WHERE JSON_CONTAINS(doc, '12.30', '$.arr') AND 12.30 MEMBER OF(JSON_EXTRACT(doc, '$.arr'));
+
+-- #36509: use the same bindings in constructors and document edits.
+SET @json_id = 2;
+PREPARE json_values FROM "INSERT INTO json_array_append_docs VALUES (?, JSON_ARRAY(JSON_ARRAY(?), JSON_OBJECT('n', ?), JSON_SET('{}', '$.n', ?), JSON_INSERT('{}', '$.n', ?), JSON_REPLACE(JSON_OBJECT('n', 0), '$.n', ?)))";
+EXECUTE json_values USING @json_id, @append_amount, @append_amount, @append_amount, @append_amount, @append_amount;
+SET @json_id = 3;
+EXECUTE json_values USING @json_id, @append_text, @append_text, @append_text, @append_text, @append_text;
+SET @json_id = 4;
+EXECUTE json_values USING @json_id, @append_null, @append_null, @append_null, @append_null, @append_null;
+DEALLOCATE PREPARE json_values;
+SELECT id, doc FROM json_array_append_docs WHERE id > 1 ORDER BY id;
+SELECT id FROM json_array_append_docs WHERE id > 1 AND JSON_CONTAINS(doc, '12.30', '$[0]') AND JSON_CONTAINS(doc, '12.30', '$[4].n');
 DROP TABLE json_array_append_docs;

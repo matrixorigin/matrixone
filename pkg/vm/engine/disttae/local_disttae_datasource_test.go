@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,20 +26,24 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type fixedObjectIter struct {
@@ -859,4 +864,189 @@ func TestLocalDisttaeDataSource_getBlockZMs_ColumnNameExtraction(t *testing.T) {
 	// Verify that blockZMS was initialized (even if empty)
 	require.NotNil(t, ls.blockZMS, "blockZMS should be initialized")
 	require.Equal(t, 0, len(ls.blockZMS), "blockZMS should be empty when rangeSlice is empty")
+}
+
+type localPrefetchLockService struct {
+	lockservice.LockService
+	sid string
+}
+
+func (s localPrefetchLockService) GetConfig() lockservice.Config {
+	return lockservice.Config{ServiceID: s.sid}
+}
+
+// Count synchronous submissions to the prefetch pipeline independently of
+// when its workers get scheduled.
+type localTopPrefetchRuntime struct {
+	runtime.Runtime
+	submissions atomic.Int32
+}
+
+func (r *localTopPrefetchRuntime) GetGlobalVariables(name string) (any, bool) {
+	if name == "blockio" {
+		r.submissions.Add(1)
+	}
+	return r.Runtime.GetGlobalVariables(name)
+}
+
+func TestLocalTopPrefetch(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS(t.Name(), fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	sid := t.Name()
+	rt := &localTopPrefetchRuntime{Runtime: runtime.DefaultRuntime()}
+	runtime.SetupServiceBasedRuntime(sid, rt)
+	ioutil.Start(sid)
+	t.Cleanup(func() { ioutil.Stop(sid) })
+	proc := &process.Process{Base: &process.BaseProcess{LockService: localPrefetchLockService{sid: sid}}}
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	typ := plan.Type{Id: int32(types.T_int64)}
+	key := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "k"}}}
+	var blocks objectio.BlockInfoSlice
+	for _, v := range []int64{1, 2, 3, 4} {
+		writer := ioutil.ConstructWriter(0, []uint16{0}, -1, false, false, fs)
+		bat := batch.NewWithSize(1)
+		defer bat.Clean(mp)
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], v, false, mp))
+		bat.SetRowCount(1)
+		_, err := writer.WriteBatch(bat)
+		require.NoError(t, err)
+		_, _, err = writer.Sync(ctx)
+		require.NoError(t, err)
+		stats := writer.GetObjectStats()
+		blk := stats.ConstructBlockInfo(0)
+		blocks.AppendBlockInfo(&blk)
+	}
+	newSource := func(t *testing.T) *LocalDisttaeDataSource {
+		rt.submissions.Store(0)
+		def := &plan.TableDef{TableType: catalog.SystemOrdinaryRel, Cols: []*plan.ColDef{{Name: "k", Typ: typ}}}
+		tbl := &txnTable{db: &txnDatabase{}, tableDef: def}
+		tbl.proc.Store(proc)
+		ds := &LocalDisttaeDataSource{ctx: ctx, table: tbl, fs: fs, rangeSlice: blocks, iteratePhase: engine.Persisted}
+		t.Cleanup(ds.Close)
+		ds.SetOrderBy([]*plan.OrderBySpec{{Expr: key, Flag: plan.OrderBySpec_DESC}})
+		return ds
+	}
+	setBound := func(ds *LocalDisttaeDataSource, v int64) {
+		zm := objectio.NewZM(types.T_int64, 0)
+		index.UpdateZM(zm, types.EncodeInt64(&v))
+		ds.SetFilterZM(zm)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		flag     plan.OrderBySpec_OrderByFlag
+		after    int
+		bounds   []int64
+		want     []int
+		prefetch int32
+	}{
+		{"descending", plan.OrderBySpec_DESC, 1, []int64{4}, []int{3}, 0},
+		{"ascending", plan.OrderBySpec_ASC, 1, []int64{1}, []int{0}, 0},
+		{"equal key retained", plan.OrderBySpec_DESC, 1, []int64{3}, []int{3, 2}, 1},
+		{"heap not full", plan.OrderBySpec_DESC, -1, nil, []int{3, 2, 1, 0}, 3},
+		{"memory rows win", plan.OrderBySpec_DESC, 0, []int64{5}, nil, 0},
+		// Top can tighten its bound over multiple memory batches before sorting.
+		{"memory descending", plan.OrderBySpec_DESC, 0, []int64{1, 4, 2}, []int{3}, 0},
+		{"memory ascending", plan.OrderBySpec_ASC, 0, []int64{4, 1, 3}, []int{0}, 0},
+		{"memory excludes all", plan.OrderBySpec_DESC, 0, []int64{1, 5}, nil, 0},
+		// Two blocks were scheduled after the first read. The next bound
+		// stops the fourth block from being scheduled.
+		{"late bound", plan.OrderBySpec_DESC, 2, []int64{3}, []int{3, 2}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := newSource(t)
+			ds.OrderBy[0].Flag = tc.flag
+			for i := 0; i <= len(tc.want); i++ {
+				if i == tc.after {
+					for _, bound := range tc.bounds {
+						setBound(ds, bound)
+					}
+				}
+				blk, state, err := ds.Next(ctx, []string{"k"}, nil, nil, -1, &readutil.MemPKFilter{}, mp, nil)
+				require.NoError(t, err)
+				if i == 0 {
+					require.Zero(t, rt.submissions.Load())
+				}
+				if i == len(tc.want) {
+					require.Equal(t, engine.End, state)
+					require.Nil(t, blk)
+				} else {
+					require.Equal(t, engine.Persisted, state)
+					require.Equal(t, blocks.Get(tc.want[i]), blk)
+				}
+			}
+			require.Equal(t, tc.prefetch, rt.submissions.Load())
+		})
+	}
+
+	t.Run("unknown bounds and interleaved objects", func(t *testing.T) {
+		ds := newSource(t)
+		ds.sorted = true
+		ds.blockZMS = make([]index.ZM, blocks.Len())
+		setBound(ds, 5)
+		ds.rangeSlice = nil
+		for _, i := range []int{0, 1, 0, 1} {
+			ds.rangeSlice.AppendBlockInfo(blocks.Get(i))
+		}
+		ds.rangesCursor = 1
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		ds.batchPrefetch(cancelled)
+		require.Zero(t, rt.submissions.Load())
+		ds.batchPrefetch(ctx)
+		require.Equal(t, int32(1), rt.submissions.Load())
+		ds.rangesCursor++
+		ds.batchPrefetch(ctx)
+		require.Equal(t, blocks.Len(), ds.rc.batchPrefetchCursor)
+		require.Equal(t, int32(1), rt.submissions.Load())
+	})
+
+	t.Run("bounded lookahead and deduplication", func(t *testing.T) {
+		const n = readutil.BatchPrefetchSize
+		ds := newSource(t)
+		ds.sorted = true
+		ds.rangeSlice = objectio.MakeBlockInfoSlice(2*n + 1)
+		ds.blockZMS = make([]index.ZM, ds.rangeSlice.Len())
+		for i := range ds.rangeSlice.Len() {
+			ds.rangeSlice.Set(i, blocks.Get(0))
+		}
+		ds.rangesCursor = n
+		ds.batchPrefetch(ctx)
+		require.Zero(t, rt.submissions.Load())
+		require.Equal(t, 2*n, ds.rc.batchPrefetchCursor)
+		for range n {
+			require.True(t, ds.markOrderedPrefetch(types.NewObjectid()))
+		}
+		require.LessOrEqual(t, len(ds.rc.orderedPrefetchObjects), n)
+	})
+
+	t.Run("unordered scan waits for the next batch", func(t *testing.T) {
+		ds := newSource(t)
+		ds.SetOrderBy(nil)
+		ds.rangeSlice = objectio.MakeBlockInfoSlice(readutil.BatchPrefetchSize + 1)
+		for i := range ds.rangeSlice.Len() {
+			ds.rangeSlice.Set(i, blocks.Get(0))
+		}
+		ds.batchPrefetch(ctx)
+		require.Equal(t, readutil.BatchPrefetchSize, ds.rc.batchPrefetchCursor)
+		ds.rangesCursor++
+		ds.batchPrefetch(ctx)
+		require.Equal(t, int32(1), rt.submissions.Load())
+	})
+
+	t.Run("static limit and index scans keep the original batch", func(t *testing.T) {
+		ds := newSource(t)
+		ds.Limit = 1
+		ds.batchPrefetch(ctx)
+		require.Equal(t, int32(4), rt.submissions.Load())
+
+		ds = newSource(t)
+		ds.table.tableDef.TableType = catalog.SystemIndexRel
+		ds.batchPrefetch(ctx)
+		require.Equal(t, int32(4), rt.submissions.Load())
+	})
 }

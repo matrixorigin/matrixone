@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -229,6 +230,9 @@ func (m *Merge) Main(ctx context.Context) error {
 	var totalSize int64
 
 	m.logger.Debug(fmt.Sprintf("merge task with max file: %v MB", m.MaxFileSize/mpool.MB))
+	// Finish each listing before merging. A listing holds a storage slot until
+	// its iteration ends, and merging opens further storage streams.
+	accounts := make([]string, 0, 8)
 	for account, err := range m.fs.List(ctx, "/") {
 		if err != nil {
 			return err
@@ -237,8 +241,11 @@ func (m *Merge) Main(ctx context.Context) error {
 			m.logger.Warn(fmt.Sprintf("path is not dir: %s", account.Name))
 			continue
 		}
+		accounts = append(accounts, account.Name)
+	}
+	for _, account := range accounts {
 		// build targetPath like "${account}/logs/*/*/*/${table_name}"
-		targetPath := m.pathBuilder.Build(account.Name, table.MergeLogTypeLogs, table.ETLParamTSAll, m.table.GetDatabase(), m.table.GetName())
+		targetPath := m.pathBuilder.Build(account, table.MergeLogTypeLogs, table.ETLParamTSAll, m.table.GetDatabase(), m.table.GetName())
 
 		// search all paths like:
 		// 0: ${account}/logs/2023/05/31/${table_name}
@@ -254,8 +261,7 @@ func (m *Merge) Main(ctx context.Context) error {
 			m.logger.Info("start merge", logutil.TableField(m.table.GetIdentify()), logutil.PathField(rootPath),
 				zap.String("metadata.ID", m.task.Metadata.ID))
 
-			files = files[:0]
-			totalSize = 0
+			var entries []*FileMeta
 			for f, err := range m.fs.List(ctx, rootPath) {
 				if err != nil {
 					return err
@@ -263,9 +269,13 @@ func (m *Merge) Main(ctx context.Context) error {
 				if f.IsDir || !isETLFile(f.Name) {
 					continue
 				}
-				filepath := path.Join(rootPath, f.Name)
-				totalSize += f.Size
-				files = append(files, &FileMeta{filepath, f.Size})
+				entries = append(entries, &FileMeta{path.Join(rootPath, f.Name), f.Size})
+			}
+			files = files[:0]
+			totalSize = 0
+			for _, f := range entries {
+				totalSize += f.FileSize
+				files = append(files, f)
 				if totalSize > m.MaxFileSize {
 					if err = m.doMergeFiles(ctx, files); err != nil {
 						m.logger.Error(fmt.Sprintf("merge task meet error: %v", err))
@@ -328,6 +338,34 @@ func (m *Merge) getAllTargetPath(ctx context.Context, filePath string) ([]string
 	return fileList, nil
 }
 
+// importFile loads one ETL file and closes its reader before returning.
+func (m *Merge) importFile(ctx context.Context, reader ETLReader) error {
+	defer reader.Close()
+	read := func() ([]string, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		row, err := reader.ReadLine()
+		if err != nil {
+			v2.TraceETLMergeReadFailedCounter.Inc()
+		}
+		return row, err
+	}
+	first, err := read()
+	if err != nil || first == nil {
+		return err
+	}
+	var fenceID string
+	if csv, ok := reader.(*ContentReader); ok && csv.statement != nil {
+		fenceID = csv.statement.firstArchivedID
+	}
+	if err := db_holder.WriteMergeFile(ctx, m.table, first, read, MAX_MERGE_INSERT_TIME, fenceID); err != nil {
+		v2.TraceETLMergeWriteFailedCounter.Inc()
+		return err
+	}
+	return nil
+}
+
 // doMergeFiles handle merge (read->write->delete) ops for all files in the target directory.
 // Handle the files one by one, act uploadFile and do the deletion if upload is success.
 // Upload the files to SQL table
@@ -353,26 +391,9 @@ func (m *Merge) doMergeFiles(ctx context.Context, files []*FileMeta) error {
 			v2.TraceETLMergeOpenFailedCounter.Inc()
 			return err
 		}
-		defer reader.Close()
-		read := func() ([]string, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			row, err := reader.ReadLine()
-			if err != nil {
-				v2.TraceETLMergeReadFailedCounter.Inc()
-			}
-			return row, err
-		}
-		first, err := read()
-		if err != nil {
+		// Release the input stream before deleting the file.
+		if err := m.importFile(ctx, reader); err != nil {
 			return err
-		}
-		if first != nil {
-			if err := db_holder.WriteMergeFile(ctx, m.table, first, read, MAX_MERGE_INSERT_TIME); err != nil {
-				v2.TraceETLMergeWriteFailedCounter.Inc()
-				return err
-			}
 		}
 		if err := m.fs.Delete(ctx, fp.FilePath); err != nil {
 			v2.TraceETLMergeDeleteFailedCounter.Inc()
@@ -436,7 +457,13 @@ type ContentReader struct {
 	buffer      *bufio.Reader
 	reader      *csv.Reader
 	recordLimit int64
+	statement   *statementCSVRecovery
+	staged      *os.File // the object from stagedBase to EOF, after the first recovery
+	stagedBase  int64
+	failed      error
 }
+
+var errCSVReadBudget = moerr.NewInvalidInputNoCtx("ETL CSV record exceeds the input byte limit")
 
 type recordInput struct {
 	ctx       context.Context
@@ -450,7 +477,7 @@ func (r *recordInput) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	if r.remaining == 0 {
-		return 0, moerr.NewInvalidInput(r.ctx, "ETL CSV record exceeds the input byte limit")
+		return 0, errCSVReadBudget
 	}
 	if r.remaining > 0 && int64(len(p)) > r.remaining {
 		p = p[:r.remaining]
@@ -466,16 +493,36 @@ func (r *recordInput) Read(p []byte) (int, error) {
 func newContentReader(ctx context.Context, raw io.ReadCloser) *ContentReader {
 	input := &recordInput{ctx: ctx, raw: raw, remaining: -1}
 	buffer := bufio.NewReader(input)
+	return &ContentReader{ctx: ctx, raw: raw, input: input, buffer: buffer, reader: newETLCSVDecoder(buffer), recordLimit: int64(config.LargestEntryLimit)}
+}
+
+func newETLCSVDecoder(buffer *bufio.Reader) *csv.Reader {
 	reader := csv.NewReader(buffer)
 	reader.Comma = table.CommonCsvOptions.FieldTerminator
 	reader.FieldsPerRecord = -1
 	reader.LazyQuotes = true
 	reader.TrimLeadingSpace = true
 	reader.ReuseRecord = true
-	return &ContentReader{ctx: ctx, raw: raw, input: input, buffer: buffer, reader: reader, recordLimit: int64(config.LargestEntryLimit)}
+	return reader
 }
 
 func (s *ContentReader) ReadLine() ([]string, error) {
+	for {
+		if s.failed != nil {
+			return nil, s.failed
+		}
+		row, err := s.readLine()
+		if err == errArchivedStatementRow {
+			continue
+		}
+		if s.statement != nil && row != nil {
+			s.statement.started = true
+		}
+		return row, err
+	}
+}
+
+func (s *ContentReader) readLine() ([]string, error) {
 	if err := s.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -526,11 +573,30 @@ func (s *ContentReader) ReadLine() ([]string, error) {
 	s.input.remaining = max(0, s.recordLimit+1-int64(s.buffer.Buffered()))
 	row, err := s.reader.Read()
 	s.input.remaining = -1
-	if err != nil && err != io.EOF {
+	if err != nil && err != io.EOF && !errors.Is(err, errCSVReadBudget) {
 		return nil, err
 	}
-	if s.input.offset-int64(s.buffer.Buffered())-start > s.recordLimit {
-		return nil, moerr.NewInvalidInput(s.ctx, "ETL CSV record exceeds the input byte limit")
+	if errors.Is(err, errCSVReadBudget) || s.input.offset-int64(s.buffer.Buffered())-start > s.recordLimit {
+		if s.statement != nil {
+			return s.recoverStatementRecord(start)
+		}
+		return nil, errCSVReadBudget
+	}
+	if s.statement != nil && len(row) == len(s.statement.columns) {
+		archived := false
+		for _, idx := range s.statement.diagnostics {
+			if len(row[idx]) <= db_holder.StatementInfoTextLimit {
+				continue
+			}
+			if !archived {
+				end := s.input.offset - int64(s.buffer.Buffered())
+				if err := s.preserveDecoded(start, end); err != nil {
+					return nil, err
+				}
+				archived = true
+			}
+			row[idx] = renderLargeDiagnostic(s.statement.columns[idx].Name, row[idx], len(row[idx]))
+		}
 	}
 	return row, nil
 }
@@ -540,7 +606,8 @@ func (s *ContentReader) ReadRow(row *table.Row) error {
 }
 
 func (s *ContentReader) Close() {
-	_ = s.raw.Close()
+	s.releaseInput()
+	s.releaseStaged()
 }
 
 func newETLReader(
@@ -554,7 +621,17 @@ func newETLReader(
 ) (ETLReader, error) {
 	switch path.Ext(filePath) {
 	case table.CsvExtension:
-		return NewCSVReader(ctx, service, fs, filePath)
+		reader, err := NewCSVReader(ctx, service, fs, filePath)
+		if err == nil && tbl != nil && db_holder.IsStatementInfo(tbl.Database, tbl.Table) {
+			recovery := &statementCSVRecovery{fs: fs, path: filePath, columns: tbl.Columns}
+			for i, col := range tbl.Columns {
+				if isStatementDiagnostic(col.Name) {
+					recovery.diagnostics = append(recovery.diagnostics, i)
+				}
+			}
+			reader.(*ContentReader).statement = recovery
+		}
+		return reader, err
 	case table.TaeExtension:
 		r, err := etl.NewTaeReader(ctx, tbl, filePath, size, fs, mp)
 		if err != nil {
@@ -585,24 +662,11 @@ func NewCSVReader(
 	fs fileservice.FileService,
 	path string,
 ) (ETLReader, error) {
-	// external.ReadFile
-	var reader io.ReadCloser
-	vec := fileservice.IOVector{
-		FilePath: path,
-		Entries: []fileservice.IOEntry{
-			0: {
-				Offset:            0,
-				Size:              -1,
-				ReadCloserForRead: &reader,
-			},
-		},
-	}
-	// open file reader
-	if err := fs.Read(ctx, &vec); err != nil {
+	raw, err := openCSVRange(ctx, fs, path, 0, -1, 0)
+	if err != nil {
 		return nil, err
 	}
-
-	return newContentReader(ctx, reader), nil
+	return newContentReader(ctx, raw), nil
 }
 
 func LongRunETLMerge(

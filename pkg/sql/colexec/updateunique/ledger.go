@@ -367,10 +367,20 @@ func (c updateKeyCandidate) move(mp *mpool.MPool) error {
 // key. If an allocation fails while applying an accepted candidate, the caller
 // must discard the stage without publishing its output.
 func acceptUpdateKeys(mp *mpool.MPool, candidates []updateKeyCandidate) (bool, error) {
-	for _, candidate := range candidates {
+	return acceptUpdateKeysWithWarning(mp, candidates, nil)
+}
+
+func acceptUpdateKeysWithWarning(mp *mpool.MPool, candidates []updateKeyCandidate, onConflict func(int)) (bool, error) {
+	for i, candidate := range candidates {
 		conflict, err := candidate.conflicts()
-		if err != nil || conflict {
+		if err != nil {
 			return false, err
+		}
+		if conflict {
+			if onConflict != nil {
+				onConflict(i)
+			}
+			return false, nil
 		}
 	}
 	for _, candidate := range candidates {

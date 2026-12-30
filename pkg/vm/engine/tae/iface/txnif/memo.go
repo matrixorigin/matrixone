@@ -21,9 +21,19 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
+// CompactionSource distinguishes dedicated TN tasks from merge requests
+// attached to a caller's transaction. Only the former certify the whole txn.
+type CompactionSource uint8
+
+const (
+	NoCompaction CompactionSource = iota
+	TNCompaction
+	CNCompaction
+)
+
 type TxnMemo struct {
 	*model.Tree
-	IsFlushOrMerge   bool
+	Compaction       CompactionSource
 	isCatalogChanged bool
 }
 

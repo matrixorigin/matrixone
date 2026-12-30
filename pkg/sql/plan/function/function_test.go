@@ -40,6 +40,34 @@ func TestGetFunctionByIdWithoutErrorRejectsInvalidOverload(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestWidenFloatCast(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	src, dst := types.New(types.T_float32, 20, 18), types.New(types.T_float64, 22, 18)
+	ordinary, err := GetFunctionByName(proc.Ctx, "cast", []types.Type{src, dst})
+	require.NoError(t, err)
+	require.Equal(t, EncodeOverloadID(CAST, 0), ordinary.GetEncodedOverloadID())
+
+	values := []float32{-1e-18, 1e-18, 0, 0.1}
+	input := testutil.NewVector(len(values), src, proc.Mp(), false, values)
+	defer input.Free(proc.Mp())
+	input.GetNulls().Add(2)
+	target := vector.NewConstNull(dst, 1, proc.Mp())
+	defer target.Free(proc.Mp())
+	out, err := RunFunctionDirectly(proc, EncodeOverloadID(CAST, WidenFloatCastOverload),
+		[]*vector.Vector{input, target}, len(values))
+	require.NoError(t, err)
+	defer out.Free(proc.Mp())
+	require.Equal(t, dst, *out.GetType())
+	got := vector.MustFixedColWithTypeCheck[float64](out)
+	for i, v := range values {
+		require.Equal(t, i == 2, out.GetNulls().Contains(uint64(i)))
+		if i != 2 {
+			require.Equal(t, float64(v), got[i])
+		}
+	}
+}
+
 func TestBitwiseAggregateCastOverloadRegistration(t *testing.T) {
 	ctx := context.Background()
 	args := []types.Type{types.T_float64.ToType(), types.T_int64.ToType()}
@@ -117,6 +145,56 @@ func TestBitwiseAggregateCastNumericBoundaries(t *testing.T) {
 			require.Equal(t, len(tc.want), result.Length())
 			require.False(t, result.GetNulls().Any())
 		})
+	}
+}
+
+func TestFixedCastRuleDirections(t *testing.T) {
+	for _, tc := range []struct {
+		left, right                  types.T
+		wantArithmetic, wantDivision types.T
+	}{
+		{types.T_int8, types.T_uint16, types.T_int32, types.T_float64},
+		{types.T_uint16, types.T_int8, types.T_int16, types.T_float64},
+		{types.T_int64, types.T_uint32, types.T_int64, types.T_int64},
+		{types.T_uint32, types.T_int64, types.T_int64, types.T_float64},
+		{types.T_decimal64, types.T_decimal256, types.T_decimal256, types.T_decimal256},
+		{types.T_decimal256, types.T_decimal128, types.T_decimal256, types.T_decimal256},
+	} {
+		left, right := tc.left.ToType(), tc.right.ToType()
+		ok, a, b := fixedTypeCastRule1(left, right)
+		require.True(t, ok, "%s and %s", tc.left, tc.right)
+		require.Equal(t, tc.wantArithmetic, a.Oid)
+		require.Equal(t, tc.wantArithmetic, b.Oid)
+		ok, a, b = fixedTypeCastRule2(left, right)
+		require.True(t, ok, "%s / %s", tc.left, tc.right)
+		require.Equal(t, tc.wantDivision, a.Oid)
+		require.Equal(t, tc.wantDivision, b.Oid)
+	}
+	// These pairs fall through to overload resolution.
+	for _, pair := range [][2]types.T{
+		{types.T_float32, types.T_float64}, {types.T_float64, types.T_float32},
+		{types.T_date, types.T_decimal256}, {types.T_int32, types.T_array_float32},
+	} {
+		ok, _, _ := fixedTypeCastRule2(pair[0].ToType(), pair[1].ToType())
+		require.False(t, ok, "%s / %s", pair[0], pair[1])
+	}
+}
+
+func TestImplicitCastPreferences(t *testing.T) {
+	for _, tc := range []struct {
+		from, to types.T
+		cost     int
+	}{
+		{types.T_int16, types.T_float32, 1}, {types.T_int32, types.T_float32, 2},
+		{types.T_uint16, types.T_int64, 2}, {types.T_uint32, types.T_int64, 1},
+		{types.T_char, types.T_int64, 1}, {types.T_binary, types.T_int64, 2},
+		{types.T_varchar, types.T_array_int8, 2}, {types.T_char, types.T_array_int8, 0},
+		{types.T_array_float32, types.T_array_float64, 2}, {types.T_array_float64, types.T_array_float32, 1},
+		{types.T_enum, types.T_uint16, 1}, {types.T_enum, types.T_uint128, 2},
+	} {
+		ok, cost := fixedImplicitTypeCast(tc.from.ToType(), tc.to)
+		require.Equal(t, tc.cost != 0, ok, "%s to %s", tc.from, tc.to)
+		require.Equal(t, tc.cost, cost, "%s to %s", tc.from, tc.to)
 	}
 }
 

@@ -78,10 +78,14 @@ func TestSnapshotInfo(t *testing.T) {
 
 // TestAccountToTableSnapshots tests the core logic of snapshot distribution
 func TestAccountToTableSnapshots(t *testing.T) {
-	t.Run("BranchHistoryRetainsTenantSnapshots", func(t *testing.T) {
+	t.Run("SharedCatalogHistoryRetainsTenantSnapshots", func(t *testing.T) {
 		const originTableID = uint64(5001)
 		const tenantTableID = uint64(5002)
 		const metadataTableID = uint64(5003)
+		const accountTableID = uint64(5004)
+		const indexTableID = uint64(5005)
+		const otherTableID = uint64(5006)
+		protected := []uint64{originTableID, metadataTableID, accountTableID, indexTableID}
 		accountAt := types.BuildTS(1000, 0)
 		tableAt := types.BuildTS(2000, 0)
 		snapshots := NewSnapshotInfo()
@@ -101,25 +105,34 @@ func TestAccountToTableSnapshots(t *testing.T) {
 		meta := &SnapshotMeta{tableIDIndex: map[uint64]*tableInfo{
 			originTableID:   catalogInfo(originTableID, catalog.MO_BRANCH_ORIGIN),
 			metadataTableID: catalogInfo(metadataTableID, catalog.MO_BRANCH_METADATA),
+			accountTableID:  catalogInfo(accountTableID, "mo_account"),
+			indexTableID:    catalogInfo(indexTableID, catalog.UniqueIndexTableNamePrefix+"42"),
+			otherTableID:    catalogInfo(otherTableID, "mo_account_extra"),
 			tenantTableID:   {tid: tenantTableID, dbID: 42, accountID: 7},
 		}}
 		meta.tables = map[uint32]map[uint64]*tableInfo{catalog.System_Account: {
+			accountTableID:  meta.tableIDIndex[accountTableID],
+			indexTableID:    meta.tableIDIndex[indexTableID],
+			otherTableID:    meta.tableIDIndex[otherTableID],
 			originTableID:   meta.tableIDIndex[originTableID],
 			metadataTableID: meta.tableIDIndex[metadataTableID],
 		}}
 		pitr := NewPitrInfo()
 		require.NoError(t, meta.MergeTableInfo(snapshots, pitr))
 		tableSnapshots, _ := meta.AccountToTableSnapshots(snapshots, pitr)
-		for _, id := range []uint64{originTableID, metadataTableID} {
+		require.NotContains(t, meta.tableIDIndex, otherTableID)
+		for _, id := range protected {
 			require.Equal(t, []types.TS{accountAt, tableAt}, tableSnapshots[id], "table %d", id)
 		}
 		pitr.account[7] = []types.TS{accountAt}
 		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), pitr))
-		require.Contains(t, meta.tableIDIndex, originTableID)
-		require.Contains(t, meta.tableIDIndex, metadataTableID)
+		for _, id := range protected {
+			require.Contains(t, meta.tableIDIndex, id)
+		}
 		require.NoError(t, meta.MergeTableInfo(NewSnapshotInfo(), NewPitrInfo()))
-		require.NotContains(t, meta.tableIDIndex, originTableID)
-		require.NotContains(t, meta.tableIDIndex, metadataTableID)
+		for _, id := range protected {
+			require.NotContains(t, meta.tableIDIndex, id)
+		}
 	})
 
 	// Create a mock SnapshotMeta

@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -358,7 +360,23 @@ func appendRepeatedIndexAdmission(
 			}
 			projection[lookup.hit] = hit
 		}
-		keys[i] = planpb.UpdateUniqueKey{
+		var parts []string
+		if lookup.primary {
+			parts = table.Pkey.Names
+		} else {
+			parts = lookup.index.Parts
+		}
+		names := make([]string, len(parts))
+		keyTypes := make([]planpb.Type, len(parts))
+		for j, part := range parts {
+			names[j] = catalog.ResolveAlias(part)
+			keyTypes[j] = table.Cols[table.Name2ColIndex[names[j]]].Typ
+		}
+		name := strings.Join(names, ",")
+		if len(names) > 1 {
+			name = "(" + name + ")"
+		}
+		keys[i] = planpb.UpdateUniqueKey{WarningName: name, WarningTypes: keyTypes,
 			Original: int32(lookup.original), Current: int32(lookup.current), Proposed: int32(lookup.proposed), SnapshotHit: int32(lookup.hit),
 		}
 	}

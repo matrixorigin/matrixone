@@ -54,6 +54,8 @@ type functionInformationForEval struct {
 	rowScopedDiagnostics        bool
 	subtreeRowScopedDiagnostics bool
 	shortCircuitLogical         bool
+	diagnosticIntegerCast       bool
+	buildCast                   buildCastState
 
 	// the function's evalFn and freeFn.
 	evalFn func(
@@ -93,6 +95,7 @@ func (fI *functionInformationForEval) reset() {
 }
 
 func (expr *FunctionExpressionExecutor) ResetForNextQuery() {
+	expr.buildCast = castUnbound
 	// reset the constant folding state.
 	expr.folded.reset(expr.m)
 	// reset the function information.

@@ -21,10 +21,11 @@ import (
 )
 
 type repeatedUpdateTarget struct {
-	roles   []int
-	step    int32
-	markers []int
-	values  [][]int
+	roles          []int
+	step           int32
+	markers        []int
+	values         [][]int
+	warningOrdinal int
 }
 
 // buildRepeatedUpdatePlan gives each physical table a single direct writer.
@@ -79,6 +80,17 @@ func buildRepeatedUpdatePlan(
 			return nil, err
 		}
 		target.markers, target.values = markers, values
+		target.warningOrdinal = -1
+		if stmt.Ignore {
+			project := getProjectionByLastNodeWithTag(builder, root, tag)
+			target.warningOrdinal = len(project)
+			window, ordinal, e := builder.numberDMLRows(bindCtx, root)
+			if e != nil {
+				return nil, e
+			}
+			tag = builder.genNewBindTag()
+			root = builder.appendNode(&planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{window}, BindingTags: []int32{tag}, ProjectList: append(project, ordinal)}, bindCtx)
+		}
 		sink := appendSinkNodeWithTag(builder, bindCtx, root, tag)
 		builder.preserveSinkProjection[sink] = struct{}{}
 		target.step = builder.appendStep(sink)
@@ -95,7 +107,7 @@ func buildRepeatedUpdatePlan(
 		for i, role := range target.roles {
 			rolePlans[i] = plans[role]
 		}
-		target.step, err = appendRepeatedImages(builder, NewBindContext(builder, nil), target.step, rolePlans, target.markers, target.values, stmt.Ignore, countChanges, -1)
+		target.step, err = appendRepeatedImages(builder, NewBindContext(builder, nil), target.step, rolePlans, target.markers, target.values, stmt.Ignore, countChanges, target.warningOrdinal)
 		if err != nil {
 			return nil, err
 		}

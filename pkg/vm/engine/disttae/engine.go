@@ -220,8 +220,8 @@ func (e *Engine) Close() error {
 	gcErr := e.CloseStatementObjects()
 	poolErr := e.CloseGCPool()
 
-	e.cloneTxnCache = nil
-	e.ccprTxnCache = nil
+	// Replay rollback can outlive Close. Keep both transaction caches
+	// reachable for late cleanup until the engine itself is collected.
 
 	return errors.Join(err, gcErr, poolErr)
 }

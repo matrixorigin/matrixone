@@ -124,3 +124,13 @@ func AbsSigned[T constraints.Signed | constraints.Float](v T) (T, error) {
 	}
 	return v, nil
 }
+
+// FloatMidpoint averages two floating-point values without overflowing
+// on finite inputs or losing equal subnormals by halving them separately.
+func FloatMidpoint[T constraints.Float](a, b T) T {
+	sum := a + b
+	if math.IsInf(float64(sum), 0) {
+		return a/2 + b/2
+	}
+	return sum / 2
+}

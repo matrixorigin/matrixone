@@ -15,14 +15,18 @@
 package system
 
 import (
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/elastic/gosigar"
+	"github.com/elastic/gosigar/cgroup"
 	"github.com/lni/goutils/leaktest"
 	"github.com/stretchr/testify/require"
 
@@ -360,4 +364,153 @@ func TestHostPressureUsage(t *testing.T) {
 		m.ActualFree = v
 		require.Equal(t, uint64(97), hostPressureUsage(m))
 	}
+}
+
+var cgroupV1Unlimited = uint64(1<<63) - uint64(os.Getpagesize())
+
+func TestCgroupV1PageCounterMax(t *testing.T) {
+	for _, page := range []uint64{4096, 16384, 65536} {
+		unlimited := uint64(1<<63) - page
+		require.Zero(t, normalizeMemoryCapacity(unlimited, page))
+		require.Equal(t, unlimited-page, normalizeMemoryCapacity(unlimited-page, page))
+	}
+}
+
+func TestNormalizeCgroupMemoryLimit(t *testing.T) {
+	require.Equal(t, uint64(0), NormalizeMemoryCapacity(0))
+	require.Equal(t, uint64(8<<30), NormalizeMemoryCapacity(8<<30))
+	require.Equal(t, cgroupV1Unlimited-4096, NormalizeMemoryCapacity(cgroupV1Unlimited-4096))
+	require.Equal(t, uint64(0), NormalizeMemoryCapacity(cgroupV1Unlimited))
+	require.Equal(t, uint64(0), NormalizeMemoryCapacity(math.MaxInt64))
+	require.Equal(t, uint64(0), NormalizeMemoryCapacity(math.MaxUint64))
+
+	require.Equal(t, uint64(0), normalizeCgroupLimit(-1))
+	require.Equal(t, uint64(0), normalizeCgroupLimit(0))
+	require.Equal(t, uint64(16<<30), normalizeCgroupLimit(16<<30))
+	require.Equal(t, uint64(0), normalizeCgroupLimit(int64(cgroupV1Unlimited)))
+	require.Equal(t, uint64(0), normalizeCgroupLimit(math.MaxInt64))
+
+	const hostRAM = uint64(251 << 30)
+	require.Equal(t, uint64(16<<30), effectiveContainerMemoryTotal(16<<30, hostRAM))
+	require.Equal(t, hostRAM, effectiveContainerMemoryTotal(int64(cgroupV1Unlimited), hostRAM))
+	require.Equal(t, hostRAM, effectiveContainerMemoryTotal(math.MaxInt64, hostRAM))
+	require.Equal(t, uint64(0), effectiveContainerMemoryTotal(int64(cgroupV1Unlimited), cgroupV1Unlimited))
+}
+
+func TestMinHierarchicalCgroupLimitIgnoresV1Unlimited(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "tenant")
+	child := filepath.Join(parent, "query")
+	require.NoError(t, os.MkdirAll(child, 0o700))
+
+	// Unlimited cgroup v1 sentinel at every level must return 0 (unbounded),
+	// not 9.22 EB.
+	require.NoError(t, os.WriteFile(filepath.Join(root, "memory.limit_in_bytes"), []byte(strconv.FormatUint(cgroupV1Unlimited, 10)+"\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "memory.limit_in_bytes"), []byte("9223372036854775807\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(child, "memory.limit_in_bytes"), []byte(strconv.FormatUint(cgroupV1Unlimited, 10)+"\n"), 0o600))
+	require.Equal(t, uint64(0), minHierarchicalLimit(child, root, "memory.limit_in_bytes"))
+
+	// A finite ancestor limit still governs even when the leaf is unlimited.
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "memory.limit_in_bytes"), []byte("2147483648\n"), 0o600))
+	require.Equal(t, uint64(2<<30), minHierarchicalLimit(child, root, "memory.limit_in_bytes"))
+}
+
+func TestRefreshQuotaConfigUnlimitedCgroupFallsBackToHost(t *testing.T) {
+	origMem := memoryTotal.Load()
+	origCPU := cpuNum.Load()
+	origRefresh := lastQuotaRefreshTime.Load()
+	t.Cleanup(func() {
+		memoryTotal.Store(origMem)
+		cpuNum.Store(origCPU)
+		lastQuotaRefreshTime.Store(origRefresh)
+	})
+
+	const hostRAM = uint64(251 << 30)
+	okCPU := func(int) (cgroup.CPUSubsystem, error) {
+		return cgroup.CPUSubsystem{}, nil
+	}
+	okHost := func() (gosigar.Mem, error) {
+		return gosigar.Mem{Total: hostRAM}, nil
+	}
+
+	t.Run("cgroup v1 PAGE_COUNTER_MAX falls back to host RAM", func(t *testing.T) {
+		memoryTotal.Store(0)
+		refreshQuotaConfigFrom(quotaSources{
+			inContainer: true,
+			cpuStats:    okCPU,
+			memLimit:    func(int) (int64, error) { return int64(cgroupV1Unlimited), nil },
+			hostMemory:  okHost,
+		})
+		require.Equal(t, hostRAM, MemoryTotal())
+	})
+
+	t.Run("cgroup v1 LONG_MAX falls back to host RAM", func(t *testing.T) {
+		memoryTotal.Store(0)
+		refreshQuotaConfigFrom(quotaSources{
+			inContainer: true,
+			cpuStats:    okCPU,
+			memLimit:    func(int) (int64, error) { return math.MaxInt64, nil },
+			hostMemory:  okHost,
+		})
+		require.Equal(t, hostRAM, MemoryTotal())
+	})
+
+	t.Run("cgroup memLimit error falls back to host RAM", func(t *testing.T) {
+		memoryTotal.Store(0)
+		refreshQuotaConfigFrom(quotaSources{
+			inContainer: true,
+			cpuStats:    okCPU,
+			memLimit:    func(int) (int64, error) { return 0, errors.New("no cgroup memory controller") },
+			hostMemory:  okHost,
+		})
+		require.Equal(t, hostRAM, MemoryTotal())
+	})
+
+	t.Run("zero reading at startup falls back to host RAM", func(t *testing.T) {
+		memoryTotal.Store(0)
+		refreshQuotaConfigFrom(quotaSources{
+			inContainer: true,
+			cpuStats:    okCPU,
+			memLimit:    func(int) (int64, error) { return 0, nil },
+			hostMemory:  okHost,
+		})
+		require.Equal(t, hostRAM, MemoryTotal())
+	})
+
+	t.Run("failed refresh preserves finite limit until recovery", func(t *testing.T) {
+		memoryTotal.Store(0)
+		src := quotaSources{
+			inContainer: true,
+			cpuStats:    okCPU,
+			memLimit:    func(int) (int64, error) { return 8 << 30, nil },
+			hostMemory:  okHost,
+		}
+		refreshQuotaConfigFrom(src)
+		require.Equal(t, uint64(8<<30), MemoryTotal())
+		src.memLimit = func(int) (int64, error) { return 0, errors.New("read failed") }
+		refreshQuotaConfigFrom(src)
+		require.Equal(t, uint64(8<<30), MemoryTotal())
+		for _, limit := range []int64{0, -1} {
+			src.memLimit = func(int) (int64, error) { return limit, nil }
+			refreshQuotaConfigFrom(src)
+			require.Equal(t, uint64(8<<30), MemoryTotal())
+		}
+		src.memLimit = func(int) (int64, error) { return 16 << 30, nil }
+		refreshQuotaConfigFrom(src)
+		require.Equal(t, uint64(16<<30), MemoryTotal())
+		src.memLimit = func(int) (int64, error) { return int64(cgroupV1Unlimited), nil }
+		refreshQuotaConfigFrom(src)
+		require.Equal(t, hostRAM, MemoryTotal())
+	})
+
+	t.Run("host fallback error keeps prior MemoryTotal", func(t *testing.T) {
+		memoryTotal.Store(32 << 30)
+		refreshQuotaConfigFrom(quotaSources{
+			inContainer: true,
+			cpuStats:    okCPU,
+			memLimit:    func(int) (int64, error) { return int64(cgroupV1Unlimited), nil },
+			hostMemory:  func() (gosigar.Mem, error) { return gosigar.Mem{}, errors.New("proc unavailable") },
+		})
+		require.Equal(t, uint64(32<<30), MemoryTotal())
+	})
 }

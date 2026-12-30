@@ -290,6 +290,7 @@ type DedupJoin struct {
 	DedupColName              string
 	SpillThreshold            int64
 	DedupColTypes             []plan.Type
+	WarningOrdinal            int32
 	DelColIdx                 int32
 	DedupDeleteMarkerColIdx   int32
 	DedupDeleteKeepColIdxList []int32

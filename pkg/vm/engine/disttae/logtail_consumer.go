@@ -3057,7 +3057,9 @@ func updatePartitionOfPush(
 	}
 
 	state, doneMutate := partition.MutateState()
-	contentChanged := len(tl.Commands) > 0 || len(tl.CkpLocation) > 0
+	// Always replay physical changes and advance the applied timestamp.
+	// Only a certified incremental rewrite can reuse the content version.
+	contentChanged := tl.CkpLocation != "" || (len(tl.Commands) > 0 && (isSub || !tl.PhysicalOnly))
 
 	var (
 		ckpStart types.TS

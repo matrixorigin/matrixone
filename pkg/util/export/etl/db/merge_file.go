@@ -42,7 +42,7 @@ var mergeFileSlot = make(chan struct{}, 1)
 // WriteMergeFile consumes borrowed rows synchronously. A file that takes more
 // than one LOAD uses one transaction, so a failed import cannot leave a first
 // row that would cause the next run to skip the rest.
-func WriteMergeFile(ctx context.Context, tbl *table.Table, first []string, next func() ([]string, error), timeout time.Duration) error {
+func WriteMergeFile(ctx context.Context, tbl *table.Table, first []string, next func() ([]string, error), timeout time.Duration, originalFirstID ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -90,14 +90,14 @@ func WriteMergeFile(ctx context.Context, tbl *table.Table, first []string, next 
 	cancel()
 	// The driver reserves one byte from the negotiated limit and counts the
 	// COM_QUERY command byte against the remaining budget.
-	err = writeMergeFile(ctx, conn, tbl, first, next, min(mergeSQLLimit, packetLimit-2), mergeSQLTarget, timeout)
+	err = writeMergeFile(ctx, conn, tbl, first, next, min(mergeSQLLimit, packetLimit-2), mergeSQLTarget, timeout, originalFirstID...)
 	if err == nil {
 		DBConnErrCount.Reset()
 	}
 	return err
 }
 
-func writeMergeFile(ctx context.Context, conn *sql.Conn, tbl *table.Table, row []string, next func() ([]string, error), limit, target int, timeout time.Duration) (result error) {
+func writeMergeFile(ctx context.Context, conn *sql.Conn, tbl *table.Table, row []string, next func() ([]string, error), limit, target int, timeout time.Duration, originalFirstID ...string) (result error) {
 	suffix := "' INTO TABLE " + tbl.Database + "." + tbl.Table + " FIELDS TERMINATED BY ','"
 	overhead := len(mergeLoadPrefix) + len(suffix)
 	target = min(limit, target)
@@ -125,7 +125,9 @@ func writeMergeFile(ctx context.Context, conn *sql.Conn, tbl *table.Table, row [
 			return err
 		}
 		queryCtx, cancel := context.WithTimeoutCause(ctx, timeout, moerr.CauseWriteRowRecords)
-		err = lockStatementBatch(queryCtx, tx, row, true)
+		// A quarantined first row still owns the live writer's fence. The
+		// first importable row is the durable marker for this replay.
+		err = lockStatementBatch(queryCtx, tx, row, true, originalFirstID...)
 		var exists bool
 		if err == nil {
 			exists, err = isStatementRecordExisted(queryCtx, tx, row)

@@ -44,7 +44,7 @@ renamed  ¦  CREATE TABLE `renamed` (
   `prio` int DEFAULT NULL,
   PRIMARY KEY (`id`),
  FULLTEXT2 `ft_ren`(`body`) INCLUDE (`state`, `prio`) WITH PARSER ngram
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 execute find_index;
 select @index_table <> @old_index_table as rebuilt;
 ➤ rebuilt[-7,1,0]  𝄀
@@ -92,7 +92,7 @@ renamed  ¦  CREATE TABLE `renamed` (
   `prio` int DEFAULT NULL,
   PRIMARY KEY (`id`),
  FULLTEXT2 `ft_ren`(`body`) INCLUDE (`state`, `prio`) WITH PARSER ngram
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 execute find_index;
 select @index_table <> @old_index_table as rebuilt;
 ➤ rebuilt[-7,1,0]  𝄀
@@ -132,7 +132,7 @@ renamed  ¦  CREATE TABLE `renamed` (
   `body` text DEFAULT NULL,
   `state` bigint DEFAULT NULL,
   PRIMARY KEY (`id`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 execute find_index;
 select @index_table is null as removed;
 ➤ removed[-7,1,0]  𝄀
@@ -185,7 +185,7 @@ renamed  ¦  CREATE TABLE `renamed` (
   `state` bigint DEFAULT NULL,
   PRIMARY KEY (`pk`),
  FULLTEXT2 `ft_ren`(`body`) INCLUDE (`state`) WITH PARSER ngram
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 execute find_index;
 select @index_table = @old_index_table as preserved;
 ➤ preserved[-7,1,0]  𝄀

@@ -200,6 +200,12 @@ func (loopJoin *LoopJoin) build(proc *process.Process, analyzer process.Analyzer
 	loopJoin.ctr.mp, err = process.MeasureWait(analyzer, resource.WaitOther, func() (*message.JoinMap, error) {
 		return message.ReceiveJoinMap(loopJoin.JoinMapTag, false, 0, proc.GetMessageBoard(), proc.Ctx)
 	})
+	if err == nil && loopJoin.ctr.expr != nil && !loopJoin.recursiveProbe {
+		bats := loopJoin.ctr.mp.GetBatches()
+		if len(bats) == 1 && bats[0].RowCount() <= conditionWindowRowLimit(bats[0]) {
+			colexec.BindLoopJoinBuild(loopJoin.ctr.expr)
+		}
+	}
 	return err
 }
 

@@ -337,7 +337,7 @@ t5  ¦  CREATE TABLE `t5` (
   `p` bool DEFAULT NULL,
   `q` decimal(5,2) DEFAULT NULL,
   `r` text DEFAULT NULL
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT='comment_3'
+) DEFAULT CHARACTER SET utf8mb4 COMMENT='comment_3'
 show columns from t5;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  𝄀
 a  ¦  int  ¦  YES  ¦    ¦  null  ¦    𝄀

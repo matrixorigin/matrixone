@@ -18,9 +18,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -30,6 +32,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/cnservice/cnclient"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -433,6 +436,8 @@ func (s *service) Start() (err error) {
 		return err
 	}
 
+	s.tableDetector = cdc.InitTableDetector(runtime.ServiceRuntime(s.cfg.UUID), s.sqlExecutor)
+
 	s.initSqlWriterFactory()
 
 	if err = s.queryService.Start(); err != nil {
@@ -472,6 +477,14 @@ func (s *service) closeService() error {
 			// Signal both owners before joining either: their tasks may wait on
 			// each other. Task storage can use this CN's SQL frontend.
 			s.stopTaskOwners,
+			// A claimed CDC task may still be registering while its runner stops.
+			// Join the runner first, then drain detector SQL while dependencies are live.
+			func() error {
+				if s.tableDetector != nil {
+					s.tableDetector.Close()
+				}
+				return nil
+			},
 			s.closeQueryService,
 			s.stopFrontend,
 			s.closeBootstrapService,
@@ -1120,6 +1133,7 @@ func (s *service) initPartitionService() {
 		s.sqlExecutor,
 		s.storeEngine,
 		sqlplan.ValidatePartitionGeneratedDeclarations,
+		sqlplan.RestorePartitionPredicate,
 	)
 	s.partitionService = partitionservice.NewService(
 		s.getPartitionServiceConfig(),
@@ -1305,7 +1319,9 @@ func (s *service) initIncrService() {
 
 func (s *service) bootstrap() error {
 	s.initIncrService()
-	s.initTxnTraceService()
+	if err := s.initTxnTraceService(); err != nil {
+		return err
+	}
 
 	rt := runtime.ServiceRuntime(s.cfg.UUID)
 	s.bootstrapMu.Lock()
@@ -1362,10 +1378,17 @@ func handleBootstrapErr(ctx context.Context, err error) error {
 	return moerr.AttachCause(ctx, err)
 }
 
-func (s *service) initTxnTraceService() {
+func (s *service) initTxnTraceService() error {
+	if s.options.traceDataPath == "" || s.cfg.UUID == "" {
+		return moerr.NewBadConfigNoCtx("transaction trace requires a root directory and CN UUID")
+	}
+	// NewService clears its directory even when tracing is disabled.
+	// Match the stable per-CN layout so a restart clears only this spool.
+	key := sha256.Sum256([]byte(s.cfg.UUID))
+	dir := filepath.Join(s.options.traceDataPath, "cn-"+hex.EncodeToString(key[:]))
 	rt := runtime.ServiceRuntime(s.cfg.UUID)
 	ts, err := trace.NewService(
-		s.options.traceDataPath,
+		dir,
 		s.cfg.UUID,
 		s._txnClient,
 		rt.Clock(),
@@ -1377,10 +1400,11 @@ func (s *service) initTxnTraceService() {
 		trace.WithLoadToS3(!s.cfg.Txn.Trace.LoadToMO, s.etlFS),
 	)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	s.txnTraceService = ts
 	rt.SetGlobalVariables(runtime.TxnTraceService, s.txnTraceService)
+	return nil
 }
 
 // SaveProfile saves profile into etl fs

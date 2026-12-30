@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"math"
 
 	"github.com/gogo/protobuf/proto"
@@ -141,7 +142,34 @@ func buildPreparedStatementWithProof(ctx CompilerContext, preparedStmt tree.Stat
 			return buildQueryPublicationPreparedStatement(ctx, preparedStmt, params, bound.Length(), build)
 		}
 	}
-	return build(preparedStmt, nil)
+	return build(PreparedStatementForBinding(ctx.GetContext(), preparedStmt), nil)
+}
+
+// PreparedStatementForBinding gives the binder a private tree for parameterized
+// queries that can be rebound. Qualification mutates expressions in place,
+// including the expressions that name columns in derived tables. Preserve the
+// original parser ordinals and rewrites, just as for publication proof retries.
+// Only planning (including compile retry) needs the copy, never a cache hit.
+func PreparedStatementForBinding(ctx context.Context, stmt tree.Statement) tree.Statement {
+	if _, ok := ctx.Value(integerEqualityContextKey{}).(integerEqualityBinding); !ok {
+		return stmt
+	}
+	switch s := stmt.(type) {
+	case *tree.Select, *tree.ParenSelect, *tree.Update, *tree.Delete, *tree.Merge,
+		*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+	case *tree.Insert:
+		// Don't copy bulk VALUES payloads for ordinary parameterized inserts.
+		if _, values := s.Rows.Select.(*tree.ValuesClause); values && s.With == nil && !s.HasReturning() && len(s.OnDuplicateUpdate) == 0 {
+			return stmt
+		}
+	case *tree.Replace:
+		if _, values := s.Rows.Select.(*tree.ValuesClause); values {
+			return stmt
+		}
+	default:
+		return stmt
+	}
+	return cloneTreeNodeWithContext(ctx, stmt)
 }
 
 func buildQueryPublicationPreparedStatement(

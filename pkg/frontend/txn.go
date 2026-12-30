@@ -706,6 +706,11 @@ func (th *TxnHandler) shouldFinishTxnUnsafe(execCtx *ExecCtx) bool {
 	if !th.inActiveTxnUnsafe() {
 		return false
 	}
+	// Sequence DDL during restore belongs to the outer transaction, which
+	// must still be able to roll back a later copy or validation error.
+	if IsCreateDropSequence(execCtx.stmt) && execCtx.reqCtx != nil && execCtx.reqCtx.Value(restoreSequenceDDLKey{}) == true {
+		return false
+	}
 	// A standalone SET owns its temporary transaction. A SET that reuses
 	// a transaction leaves it open unless SetAutocommit commits it on an
 	// OFF-to-ON transition.

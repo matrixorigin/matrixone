@@ -80,7 +80,7 @@ func (builder *QueryBuilder) mysqlFullGroupByAllowsExprColumns(ctx *BindContext,
 }
 
 func (builder *QueryBuilder) mysqlFullGroupByAllowsColumn(ctx *BindContext, binding *Binding, columnPos int32, groupedKeys map[*Binding]bool) bool {
-	if filterListHasSingleValueEqualityOnCol(ctx.whereFilters, binding.tag, columnPos, fullGroupByBindingColumnType(binding, columnPos)) {
+	if ctx.filterListHasSingleValueEqualityOnCol(ctx.whereFilters, binding.tag, columnPos, fullGroupByBindingColumnType(binding, columnPos)) {
 		return true
 	}
 	grouped, ok := groupedKeys[binding]
@@ -253,14 +253,19 @@ func isFullGroupByEqualityFunc(fn *pbplan.Function) bool {
 	return false
 }
 
-func filterListHasSingleValueEqualityOnCol(filters []*Expr, tag, columnPos int32, colType *pbplan.Type) bool {
+func (bc *BindContext) filterListHasSingleValueEqualityOnCol(filters []*Expr, tag, columnPos int32, colType *pbplan.Type) bool {
 	for _, filter := range filters {
+		// Consult the logical predicate only at its original conjunct. A
+		// marker inside OR/NOT cannot establish a single-value constraint.
+		if original := bc.logicalEqualities[filter]; original != nil {
+			filter = original
+		}
 		fn := filter.GetF()
 		if fn == nil || fn.Func == nil {
 			continue
 		}
 		if fn.Func.ObjName == "and" {
-			if filterListHasSingleValueEqualityOnCol(fn.Args, tag, columnPos, colType) {
+			if bc.filterListHasSingleValueEqualityOnCol(fn.Args, tag, columnPos, colType) {
 				return true
 			}
 			continue

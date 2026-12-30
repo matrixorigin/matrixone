@@ -1046,7 +1046,7 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		}
 		args[i] = arg
 	}
-	if hasRangeCollation(args) {
+	if useCollatedRange(args, b.ctx) {
 		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
 		if err != nil {
 			return nil, err
@@ -1985,12 +1985,7 @@ func (b *baseBinder) numericScalarStatementOutputs(
 					continue
 				}
 			}
-			col := ""
-			if selectExpr.As != nil && !selectExpr.As.Empty() {
-				col = sqlcompat.ToLower(selectExpr.As.Origin())
-			} else if name, ok := selectExpr.Expr.(*tree.UnresolvedName); ok {
-				col = sqlcompat.ToLower(name.ColName())
-			}
+			_, heading := scalarSelectExpr(selectExpr)
 			scan, err := b.numericAstTypesInternal(
 				selectExpr.Expr,
 				depth,
@@ -2001,7 +1996,7 @@ func (b *baseBinder) numericScalarStatementOutputs(
 			if err != nil {
 				return nil, nil, false, err
 			}
-			cols = append(cols, col)
+			cols = append(cols, sqlcompat.ToLower(heading))
 			scans = append(scans, scan)
 		}
 		return cols, scans, true, nil
@@ -2238,6 +2233,55 @@ func isNumericContextFunction(name string) bool {
 	default:
 		return false
 	}
+}
+
+// dateFallbackType keeps a selected non-NULL fallback from being parsed as a
+// DATE. Only conditional value arms participate, never predicates or UNION.
+func dateFallbackType(name string, args []*Expr, typs []types.Type) (types.Type, bool) {
+	switch name {
+	case "coalesce", "case", "if", "iff":
+	default:
+		return types.Type{}, false
+	}
+	var hasDate bool
+	var domain types.T
+	width := int32(len("2006-01-02"))
+	for _, i := range controlFlowValueIndexes(name, len(args)) {
+		t := typs[i]
+		switch t.Oid {
+		case types.T_date:
+			hasDate = true
+			continue
+		case types.T_any:
+			if !args[i].GetLit().GetIsnull() {
+				return types.Type{}, false
+			}
+			continue
+		case types.T_varbinary:
+		case types.T_char, types.T_varchar:
+			// Text COALESCE already has its own conversion rules.
+			if name == "coalesce" || t.Charset == types.CharsetBinary || args[i].GetLit().GetIsBin() {
+				return types.Type{}, false
+			}
+			t.Oid = types.T_varchar
+		default:
+			return types.Type{}, false
+		}
+		// A zero-width expression may have an unknown bound. Only an
+		// actual empty literal can safely contribute zero bytes.
+		if t.Width < 0 || t.Width > types.MaxVarBinaryLen || (t.Width == 0 && args[i].GetLit() == nil) {
+			return types.Type{}, false
+		}
+		if domain != types.T_any && domain != t.Oid {
+			return types.Type{}, false
+		}
+		domain = t.Oid
+		width = max(width, t.Width)
+	}
+	if !hasDate || domain == types.T_any {
+		return types.Type{}, false
+	}
+	return types.New(domain, width, 0), true
 }
 
 // controlFlowValueIndexes identifies the arguments that can become the
@@ -2828,6 +2872,43 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 		}
 	}
 
+	// A row subquery is scalar: retain the single-row check, unlike IN/ANY.
+	if tuple, ok := leftAst.(*tree.Tuple); ok && len(tuple.Exprs) > 1 {
+		if sub, ok := rightAst.(*tree.Subquery); ok && !sub.Exists {
+			switch op {
+			case "=", "<>", "<", "<=", ">", ">=":
+				left, err := b.impl.BindExpr(astExpr.Left, depth, false)
+				if err != nil {
+					return nil, err
+				}
+				right, err := b.bindQuantifiedRight(astExpr.Right, depth)
+				if err != nil {
+					return nil, err
+				}
+				ref := right.GetSub()
+				if ref == nil || left.GetList() == nil || int(ref.RowSize) != len(left.GetList().List) {
+					return nil, moerr.NewOperandColumns(b.GetContext(), len(tuple.Exprs))
+				}
+				_, ctx := b.subqueryNodeAndContext(right)
+				if ctx == nil || ctx.isCorrelated {
+					return nil, moerr.NewNYI(b.GetContext(), "correlated row subquery comparison")
+				}
+				// Ordered comparisons expand each non-final component into
+				// both an ordering and an equality test. The right operands
+				// are projected columns, but the left expressions would run twice.
+				if op != "=" && op != "<>" {
+					items := left.GetList().List
+					for _, item := range items[:len(items)-1] {
+						if scalarResultMayChangeWhenRepeated(item) {
+							return nil, moerr.NewNotSupported(b.GetContext(), "volatile row comparison prefix")
+						}
+					}
+				}
+				return b.bindQuantifiedComparison(left, right, plan.SubqueryRef_SCALAR, op)
+			}
+		}
+	}
+
 	args := []tree.Expr{astExpr.Left, astExpr.Right}
 	if (op == "like" || op == "ilike") && astExpr.Escape != nil {
 		args = append(args, astExpr.Escape)
@@ -2893,7 +2974,7 @@ func (b *baseBinder) bindQuantifiedComparison(left, right *Expr, kind plan.Subqu
 
 	sub.Typ = kind
 	sub.Child = left
-	if kind == plan.SubqueryRef_ANY || kind == plan.SubqueryRef_ALL {
+	if kind == plan.SubqueryRef_ANY || kind == plan.SubqueryRef_ALL || kind == plan.SubqueryRef_SCALAR {
 		sub.Op = op
 	}
 	right.Typ = plan.Type{
@@ -3983,6 +4064,9 @@ func (b *baseBinder) allowInternalIndexBinaryPrefix() bool {
 func (b *baseBinder) bindFuncWithArgs(
 	name string, astArgs []tree.Expr, depth int32, repeatedLeft, repeatedRight bool, args []*Expr,
 ) (boundExpr *plan.Expr, bindErr error) {
+	if strings.EqualFold(name, "_check_constraint_assert") && len(astArgs) >= 3 {
+		return nil, moerr.NewNotSupported(b.GetContext(), "_check_constraint_assert with IGNORE arguments")
+	}
 	if strings.EqualFold(name, indexBinaryPrefixFuncName) && !b.allowInternalIndexBinaryPrefix() {
 		return nil, moerr.NewNotSupported(b.GetContext(), indexBinaryPrefixFuncName)
 	}
@@ -4024,6 +4108,14 @@ func (b *baseBinder) bindFuncWithArgs(
 
 	// rewrite some ast Exprs before binding
 	switch name {
+	case "regexp_instr":
+		// MySQL checks a literal return option before NULL propagation. Keep
+		// the unsigned magnitude until validation so a large literal cannot wrap.
+		if len(astArgs) == 5 || len(astArgs) == 6 {
+			if n, negative, ok := integerLiteralMagnitude(astArgs[4]); ok && (n.B0_63 > 1 || (negative && n.B0_63 != 0)) {
+				return nil, moerr.NewRegexpReturnOptionError(b.GetContext())
+			}
+		}
 	case "nullif":
 		// rewrite 'nullif(expr1, expr2)' to 'case when expr1=expr2 then null else expr1'
 		if len(astArgs) != 2 {
@@ -4036,7 +4128,7 @@ func (b *baseBinder) bindFuncWithArgs(
 		name = "case"
 
 	case "ifnull":
-		// rewrite 'ifnull(expr1, expr2)' to 'case when isnull(expr1) then expr2 else null'
+		// rewrite 'ifnull(expr1, expr2)' to 'case when isnull(expr1) then expr2 else expr1'
 		if len(astArgs) != 2 {
 			return nil, moerr.NewInvalidArg(b.GetContext(), "ifnull function need two args", len(astArgs))
 		}
@@ -4147,6 +4239,18 @@ func (b *baseBinder) bindFuncWithArgs(
 			)
 		}
 		for idx, arg := range astArgs {
+			// The CASE lowering of IFNULL binds its source twice. Reuse the
+			// first binding via COALESCE when repeating it could execute a
+			// subquery or a volatile call twice, including inside a UDF argument.
+			if isIfNull && idx == 2 {
+				cond := args[0].GetF()
+				if cond.GetFunc().GetObjName() == "isnull" && exprMayChangeWhenRepeated(cond.Args[0]) {
+					name, isIfNull = "coalesce", false
+					args = []*Expr{cond.Args[0], args[1]}
+					astArgs = []tree.Expr{astArgs[2], astArgs[1]}
+					break
+				}
+			}
 			paramType := b.numericParamType
 			subqueryTarget := b.numericSubqueryTarget
 			if paramType != nil && numericFunctionHasSelectiveContext(name) &&
@@ -4222,8 +4326,26 @@ func (b *baseBinder) bindFuncWithArgs(
 		typ := types.T_text.ToType()
 		args[valueIndexes[0]].Typ = makePlan2Type(&typ)
 	}
+	// Check converted constants before a NULL subject can skip the matcher.
+	// Reuse the integer conversion for signed, decimal and quoted constants.
+	if name == "regexp_instr" && (len(args) == 5 || len(args) == 6) {
+		if option, null, ok := resolveDecimalRoundingDigits(b.GetContext(), args[4], b.builder); ok && !null && option != 0 && option != 1 {
+			return nil, moerr.NewRegexpReturnOptionError(b.GetContext())
+		}
+	}
 	b.bindEnumVariableTypes(args)
 	var err error
+	// Boolean arithmetic has integer results. Preserve the native boolean
+	// domain for logical operators and predicates.
+	if (name == "unary_minus" && len(args) == 1 && args[0].Typ.Id == int32(types.T_bool)) ||
+		((name == "+" || name == "-" || name == "*") && len(args) == 2 && args[0].Typ.Id == int32(types.T_bool) && args[1].Typ.Id == int32(types.T_bool)) {
+		for i, arg := range args {
+			args[i], err = appendCastBeforeExpr(b.GetContext(), arg, Type{Id: int32(types.T_int64), NotNullable: arg.Typ.NotNullable})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	args, err = b.bindSpecialScalarArgs(name, astArgs, args)
 	if err != nil {
 		return nil, err
@@ -4691,6 +4813,20 @@ func bindFuncExprImplUdf(
 
 	switch udf.Language {
 	case string(tree.SQL):
+		// Expansion or a later rewrite can remove an argument entirely.
+		// Authorize its sources independently of runtime demand.
+		if b.builder != nil {
+			for _, arg := range boundArgs {
+				if err := visitPlanExprTree(arg, func(e *plan.Expr) error {
+					if sub := e.GetSub(); sub != nil {
+						return b.builder.retainZeroScalarAuthorizationSources(sub.NodeId, false)
+					}
+					return nil
+				}); err != nil {
+					return nil, err
+				}
+			}
+		}
 		parserSQLMode := "PIPES_AS_CONCAT"
 		if udf.SQLMode != nil {
 			parserSQLMode = *udf.SQLMode
@@ -4751,7 +4887,7 @@ func bindFuncExprImplUdf(
 				return nil, err
 			}
 		}
-		return expr, nil
+		return b.evaluateUnusedSQLUDFArgs(boundArgs, udfArgs, expr)
 	case string(tree.PYTHON):
 		expr, err := b.bindPythonUdf(udf, astArgs, depth)
 		if err != nil {
@@ -4761,6 +4897,70 @@ func bindFuncExprImplUdf(
 	default:
 		return nil, moerr.NewInvalidArg(b.GetContext(), "function language", udf.Language)
 	}
+}
+
+// Use a single searched CASE so neither the body nor an omitted argument
+// is duplicated. IS NULL is total, so its IS NOT NULL test demands the
+// expression without suppressing the body for NULL or an empty scalar.
+func (b *baseBinder) evaluateUnusedSQLUDFArgs(args []*plan.Expr, markers map[string]*plan.Expr, body *plan.Expr) (*plan.Expr, error) {
+	if len(markers) == len(args) {
+		return body, nil
+	}
+	used := make(map[*plan.Expr]struct{}, len(markers))
+	for _, arg := range markers {
+		used[arg] = struct{}{}
+	}
+	var guard *plan.Expr
+	for _, arg := range args {
+		if _, ok := used[arg]; ok || arg.GetLit() != nil || arg.GetCol() != nil || arg.GetCorr() != nil || arg.GetP() != nil {
+			continue
+		}
+		test, err := BindFuncExprImplByPlanExpr(b.GetContext(), "isnull", []*plan.Expr{arg})
+		if err != nil {
+			return nil, err
+		}
+		test, err = BindFuncExprImplByPlanExpr(b.GetContext(), "isnotnull", []*plan.Expr{test})
+		if err != nil {
+			return nil, err
+		}
+		if guard == nil {
+			guard = test
+		} else {
+			guard, err = BindFuncExprImplByPlanExpr(b.GetContext(), "and", []*plan.Expr{guard, test})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if guard == nil {
+		return body, nil
+	}
+	// There is only one possible value. General CASE reconciliation
+	// can change its type or reject it (for example a vector result).
+	switch types.T(body.Typ.Id) {
+	case types.T_any:
+		// A bare NULL has no physical type. Use the same type as an
+		// all-NULL conditional, without changing the caller's expression.
+		body = DeepCopyExpr(body)
+		body.Typ.Id = int32(types.T_text)
+	case types.T_tuple, types.T_interval:
+		return nil, moerr.NewInvalidInput(b.GetContext(), "SQL UDF body must return a scalar value")
+	}
+	return &plan.Expr{
+		Typ: body.Typ,
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: getFunctionObjRef(function.SQLUDFGuardID, "case"),
+			Args: []*plan.Expr{guard, body},
+		}},
+	}, nil
+}
+
+// Only inspect the unwrapped body for metadata. Execution still needs the guard.
+func sqlUDFGuardBody(expr *plan.Expr) *plan.Expr {
+	for expr.GetF().GetFunc().GetObj() == function.SQLUDFGuardID && len(expr.GetF().Args) == 2 {
+		expr = expr.GetF().Args[1]
+	}
+	return expr
 }
 
 // expandSQLUdfArguments replaces each $n parameter with an identifier that is
@@ -5419,6 +5619,15 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	if listExpr, ok, err := bindSerialFuncOverExprList(ctx, name, args); ok || err != nil {
 		return listExpr, err
 	}
+	var impossibleCol *Expr
+	if name == "=" && len(args) == 2 && (args[0].GetP() != nil || args[1].GetP() != nil) {
+		switch domain, col, param := classifyIntegerEquality(ctx, args); domain {
+		case decimalKey:
+			return bindDecimalKey(ctx, col, param)
+		case impossibleKey:
+			impossibleCol = col
+		}
+	}
 	if err := normalizeTimeStringComparisonArgs(ctx, name, args); err != nil {
 		return nil, err
 	}
@@ -5453,7 +5662,10 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		if err := convertValueIntoBool(name, args, false); err != nil {
 			return nil, err
 		}
-		if err := adjustJsonOrderingDynamicParamType(ctx, name, args); err != nil {
+		fallthrough
+	case "<=>", "!=":
+		args, err = bindJSONNumericComparison(ctx, name, args)
+		if err != nil {
 			return nil, err
 		}
 
@@ -5908,6 +6120,24 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
+	collationArgs := args
+	dateTarget, dateFallback := dateFallbackType(name, args, argsType)
+	if dateFallback && ctx.Value(legacyDateFallbackBindingKey{}) == true {
+		dateFallback = false
+	}
+	if dateFallback {
+		// The implicit DATE cast must not outrank the original text column.
+		args = slices.Clone(args)
+		for _, i := range controlFlowValueIndexes(name, len(args)) {
+			if argsType[i].Oid == types.T_date {
+				cast, err := appendCastBeforeExpr(ctx, args[i], makePlan2Type(&dateTarget))
+				if err != nil {
+					return nil, err
+				}
+				args[i], argsType[i] = cast, dateTarget
+			}
+		}
+	}
 	var normalizedTemporal bool
 	legacyTemporal, _ := ctx.Value(legacyTemporalComparisonBindingKey{}).(bool)
 	if legacyTemporal {
@@ -6030,7 +6260,7 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
 	// Resolve the logical result before overload casts can promote a
 	// literal or NULL to the precedence of a user-written CAST.
-	resultCollation, hasCollation := bindCtx.stringResultCollation(name, args, returnType.Oid)
+	resultCollation, hasCollation := bindCtx.stringResultCollation(name, collationArgs, returnType.Oid)
 
 	// Optimization: avoid casting columns in comparisons to preserve index usage
 	switch name {
@@ -6236,7 +6466,7 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		// IsBin. They are integral seconds, so they retain TIME(0) metadata even
 		// though the VARCHAR seconds overload normally advertises TIME(6).
 		if len(args) == 3 {
-			if literal := args[2].GetLit(); literal != nil && literal.IsBin {
+			if literal := sqlUDFGuardBody(args[2]).GetLit(); literal != nil && literal.IsBin {
 				returnType.Scale = 0
 			}
 		}
@@ -6402,6 +6632,14 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		},
 		Typ: Typ,
 	}
+	// On 4.2 binary COALESCE uses the BLOB overload. Keep the bounded
+	// VARBINARY result for materialized columns without adding an overload.
+	if dateFallback && name == "coalesce" && returnType.Oid == types.T_blob {
+		return appendCastBeforeExpr(ctx, expr, makePlan2Type(&dateTarget))
+	}
+	if impossibleCol != nil {
+		return bindImpossibleKey(ctx, bindCtx, expr, impossibleCol)
+	}
 	if hasCollation && types.T(Typ.Id).IsMySQLString() {
 		bindCtx.applyTextCollation(expr, resultCollation)
 	}
@@ -6424,9 +6662,8 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	return expr, nil
 }
 
-// refineDecimalRoundingReturnType derives metadata from the input domain and a
-// constant digits argument. Keep the physical decimal family and its overload
-// so the plan remains executable across a rolling upgrade.
+// refineDecimalRoundingReturnType derives the result domain from the input
+// and the digits expression. A bound parameter needs one type for every execution.
 func refineDecimalRoundingReturnType(
 	ctx context.Context,
 	name string,
@@ -6466,10 +6703,24 @@ func refineDecimalRoundingReturnType(
 			return
 		}
 		if !ok {
-			// Runtime or non-constant digits retain the input scale and
-			// reserve room for a carry within the decimal family.
 			if directed {
 				returnType.Width = maxPrecision
+				// A negative position can produce a power of ten anywhere in
+				// the literal's integer domain. Keep that many integer digits
+				// alongside the original scale for positive positions. For
+				// example, DECIMAL(16,15) needs 18+15 digits, not 18 total.
+				if input.Scale > 0 && containsDynamicParam(args[1]) {
+					width := maxPrecision + input.Scale
+					switch input.Oid {
+					case types.T_decimal64:
+						*returnType = types.New(types.T_decimal128, width, input.Scale)
+					case types.T_decimal128:
+						*returnType = types.New(types.T_decimal256, width, input.Scale)
+					case types.T_decimal256:
+						// SQL inputs can still use spare physical precision for the scale.
+						returnType.Width = min(width, physicalPrecision)
+					}
+				}
 			} else if name == "round" {
 				returnType.Width = min(inputWidth+1, maxPrecision)
 			}
@@ -7187,27 +7438,59 @@ func isCharacterStringType(typeID int32) bool {
 	}
 }
 
-func adjustJsonOrderingDynamicParamType(ctx context.Context, name string, args []*Expr) error {
+// Preserve both operand types. Neither a cast of the document
+// nor a hash/index lookup on its raw bytes implements mixed numeric equality.
+func bindJSONNumericComparison(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {
+	if len(args) != 2 {
+		return args, nil
+	}
+	doc := 0
+	if args[0].Typ.Id != int32(types.T_json) {
+		doc = 1
+	}
+	peer := args[1-doc]
+	if args[doc].Typ.Id != int32(types.T_json) || (!function.IsJSONNumericPeer(types.T(peer.Typ.Id)) && !isDirectDynamicParam(peer)) {
+		return args, nil
+	}
+	// A single expression spanning both sides of a join would force a
+	// quadratic pairwise scan. Bind each key in the same numeric domain.
+	if (name == "=" || name == "<=>") && function.IsJSONNumericPeer(types.T(peer.Typ.Id)) &&
+		!rule.IsConstant(peer, true) && !rule.IsConstant(args[doc], true) {
+		keys := make([]*Expr, 2)
+		if types.T(peer.Typ.Id).IsInteger() {
+			key, err := BindFuncExprImplByPlanExpr(ctx, function.JSONNumericKeyName, []*Expr{args[doc]})
+			if err != nil {
+				return nil, err
+			}
+			keys[doc] = key
+			keys[1-doc], err = appendCastBeforeExpr(ctx, peer, Type{Id: int32(types.T_decimal128), Width: 20})
+			return keys, err
+		}
+		for i, arg := range args {
+			key, err := BindFuncExprImplByPlanExpr(ctx, function.JSONNumericKeyName, []*Expr{arg, makePlan2Int64ConstExprWithType(int64(peer.Typ.Id))})
+			if err != nil {
+				return nil, err
+			}
+			keys[i] = key
+		}
+		return keys, nil
+	}
+	mode := function.JSONCompareEquality
 	switch name {
 	case "<", "<=", ">", ">=":
-	default:
-		return nil
+		mode = function.JSONCompareOrdering
+	case "<=>":
+		mode = function.JSONCompareNullSafe
 	}
-	if len(args) != 2 {
-		return nil
+	cmp, err := BindFuncExprImplByPlanExpr(ctx, function.JSONNumericCompareName, []*Expr{
+		args[doc], peer, makePlan2Int64ConstExprWithType(mode),
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	if args[0].Typ.Id == int32(types.T_json) && isDirectDynamicParam(args[1]) {
-		var err error
-		args[1], err = BindFuncExprImplByPlanExpr(ctx, function.JsonOrderingParamFunctionName, []*Expr{args[1]})
-		return err
-	}
-	if args[1].Typ.Id == int32(types.T_json) && isDirectDynamicParam(args[0]) {
-		var err error
-		args[0], err = BindFuncExprImplByPlanExpr(ctx, function.JsonOrderingParamFunctionName, []*Expr{args[0]})
-		return err
-	}
-	return nil
+	out := make([]*Expr, 2)
+	out[doc], out[1-doc] = cmp, makePlan2Int64ConstExprWithType(0)
+	return out, nil
 }
 
 func isDirectDynamicParam(expr *Expr) bool {
@@ -7733,6 +8016,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 		return left, nil
 	}
 	projectList := node.ProjectList[:rowSize]
+	var rewrittenProjects []*Expr
 
 	// A dynamically typed operand may be numeric at execution even when the
 	// prepared plan currently exposes it as text. Do not bind that comparison
@@ -7747,11 +8031,26 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 			if item == nil || project == nil {
 				continue
 			}
+			// A SET payload looks numeric, even when the other operand is
+			// text. Resolve that slot before either side chooses a numeric
+			// domain. Numeric peers still consume the original bitmap.
+			if node.NodeType == plan.Node_PROJECT && isSetPlanType(&project.Typ) && types.T(item.Typ.Id).IsMySQLString() {
+				if display := subCtx.visibleMemberResult(project, int32(i)); display != nil {
+					if rewrittenProjects == nil {
+						rewrittenProjects = slices.Clone(node.ProjectList)
+					}
+					rewrittenProjects[i] = display
+				}
+			}
 			if (!makeTypeByPlan2Expr(project).IsNumeric() && containsDynamicParam(project) && correlatedMySQLSpecialDisplay(b.ctx, item)) ||
 				(!makeTypeByPlan2Expr(item).IsNumeric() && containsDynamicParam(item) && correlatedMySQLSpecialDisplay(subCtx, project)) {
 				return nil, moerr.NewNYI(b.GetContext(), "dynamic quantified comparison with correlated ENUM/SET display")
 			}
 		}
+	}
+
+	if rewrittenProjects != nil {
+		projectList = rewrittenProjects[:rowSize]
 	}
 
 	// Decide each side from the original bound pair. Do not let rewriting one
@@ -7801,7 +8100,6 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 		}
 	}
 
-	var rewrittenProjects []*Expr
 	for i, project := range projectList {
 		if project == nil || i >= len(leftItems) {
 			continue
@@ -7849,11 +8147,12 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 	// Flattening reads ctx.results as well as the root node's ProjectList, so
 	// keep those output slots in sync even when the slices do not alias.
 	if rewrittenProjects != nil {
+		original := node.ProjectList
 		node.ProjectList = rewrittenProjects
 		if subCtx != nil {
 			var rewrittenResults []*Expr
 			for i := range projectList {
-				if i >= len(subCtx.results) || rewrittenProjects[i] == projectList[i] {
+				if i >= len(subCtx.results) || rewrittenProjects[i] == original[i] {
 					continue
 				}
 				if rewrittenResults == nil {

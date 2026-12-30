@@ -76,7 +76,7 @@ func TestVarbinaryPrefixIndexPartitionReplay(t *testing.T) {
 			captured = append(captured, extractInheritedLegacyBinaryPrefixIndexes(t, opts))
 		}
 		store := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: tx},
-			visibilityReplayEngine{t: t, txn: txn, def: source}, sqlplan.ValidatePartitionGeneratedDeclarations)
+			visibilityReplayEngine{t: t, txn: txn, def: source}, sqlplan.ValidatePartitionGeneratedDeclarations, sqlplan.RestorePartitionPredicate)
 
 		meta := partition.PartitionMetadata{
 			TableID:      source.TblId,
@@ -103,7 +103,7 @@ func TestVarbinaryPrefixIndexPartitionReplay(t *testing.T) {
 			captured = append(captured, extractInheritedLegacyBinaryPrefixIndexes(t, opts))
 		}
 		store := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: tx},
-			visibilityReplayEngine{t: t, txn: txn, def: source}, sqlplan.ValidatePartitionGeneratedDeclarations)
+			visibilityReplayEngine{t: t, txn: txn, def: source}, sqlplan.ValidatePartitionGeneratedDeclarations, sqlplan.RestorePartitionPredicate)
 
 		redefStmt := parse("create table src (id int, k int, b varbinary(40), primary key (id, k)) partition by hash(k) partitions 2")
 		require.NoError(t, store.Redefine(ctx, source.TblId, redefStmt.PartitionOption, txn))
@@ -118,7 +118,7 @@ func TestVarbinaryPrefixIndexPartitionReplay(t *testing.T) {
 		txn := &visibilityReplayTxn{}
 		tx := &visibilityReplayTxnExecutor{t: t, txn: txn, tableID: bad.TblId}
 		store := partitionservice.NewStorage("test", visibilityReplayExecutor{t: t, txn: tx},
-			visibilityReplayEngine{t: t, txn: txn, def: bad}, sqlplan.ValidatePartitionGeneratedDeclarations)
+			visibilityReplayEngine{t: t, txn: txn, def: bad}, sqlplan.ValidatePartitionGeneratedDeclarations, sqlplan.RestorePartitionPredicate)
 
 		meta := partition.PartitionMetadata{
 			TableID:      bad.TblId,

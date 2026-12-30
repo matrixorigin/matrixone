@@ -310,6 +310,77 @@ func TestKeeperIntervalJitterIsBounded(t *testing.T) {
 	require.Equal(t, time.Duration(0), jitterKeeperInterval(0))
 }
 
+type keeperScanTable struct {
+	lockTable
+	bind  pb.LockTable
+	reads atomic.Int64
+}
+
+func (t *keeperScanTable) getBind() pb.LockTable {
+	t.reads.Add(1)
+	return t.bind
+}
+
+func (t *keeperScanTable) close(closeReason) {}
+
+func TestKeepRemoteLockLocalOnlyInvalidation(t *testing.T) {
+	tables := &lockTableHolders{service: "local", logger: getLogger(""), holders: make(map[uint32]*lockTableHolder)}
+	add := func(id, version uint64, owner string) *keeperScanTable {
+		table := &keeperScanTable{bind: pb.LockTable{
+			Table: id, OriginTable: id, Version: version, ServiceID: owner, Valid: true,
+		}}
+		tables.set(0, id, table)
+		return table
+	}
+	collect := func() []pb.LockTable { return collectKeepRemoteLockBinds("local", tables, nil) }
+	local := add(1, 1, "local")
+	require.Empty(t, collect())
+	scans := local.reads.Load()
+	require.Empty(t, collect())
+	require.Equal(t, scans, local.reads.Load())
+	require.Equal(t, []pb.LockTable{local.bind}, collectKeepRemoteLockBinds("other", tables, nil))
+	peer := add(2, 1, "remote")
+	require.Equal(t, []pb.LockTable{peer.bind}, collect())
+	require.Equal(t, []pb.LockTable{peer.bind}, collect())
+	add(2, 2, "local")
+	require.Empty(t, collect())
+	peer = add(1, 2, "remote")
+	require.Equal(t, []pb.LockTable{peer.bind}, collect())
+}
+
+func TestKeeperScanConcurrentReplacement(t *testing.T) {
+	tables := &lockTableHolders{service: "local", logger: getLogger(""), holders: make(map[uint32]*lockTableHolder)}
+	tables.set(0, 1, &keeperScanTable{bind: pb.LockTable{Table: 1, ServiceID: "local", Version: 1, Valid: true}})
+	peer := &keeperScanTable{bind: pb.LockTable{Table: 1, ServiceID: "remote", Version: 2, Valid: true}}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			collectKeepRemoteLockBinds("local", tables, nil)
+		}()
+	}
+	close(start)
+	tables.set(0, 1, peer)
+	wg.Wait()
+	require.Equal(t, []pb.LockTable{peer.bind}, collectKeepRemoteLockBinds("local", tables, nil))
+}
+
+func BenchmarkKeeperLocalTables(b *testing.B) {
+	tables := &lockTableHolders{service: "local", logger: getLogger(""), holders: make(map[uint32]*lockTableHolder)}
+	for id := uint64(1); id <= 50000; id++ {
+		tables.set(0, id, &localLockTable{bind: pb.LockTable{Table: id, ServiceID: "local", Version: 1, Valid: true}})
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if len(collectKeepRemoteLockBinds("local", tables, nil)) != 0 {
+			b.Fatal("unexpected remote bind")
+		}
+	}
+}
+
 func TestKeepRemoteLockReusesBindScratch(t *testing.T) {
 	logger := getLogger("")
 	client := &bindCursorClient{submitted: make(map[uint64]int)}

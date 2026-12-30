@@ -3247,3 +3247,53 @@ func TestParseCSVRowOrder(t *testing.T) {
 	_, err = ParseCSVRowOrder("unknown")
 	require.Error(t, err)
 }
+
+func TestRenderCreateTableDDLDeclaredAutoIncrement(t *testing.T) {
+	const ddl = "CREATE TABLE t (id BIGINT AUTO_INCREMENT PRIMARY KEY) auto_increment = 100"
+	for _, tc := range []struct {
+		name, sql  string
+		auto, want bool
+	}{
+		{"explicit", ddl, true, true},
+		{"last nonzero", strings.Replace(ddl, "100", "50", 1) + " AUTO_INCREMENT=100 AUTO_INCREMENT=0", true, true},
+		{"removed", ddl, false, false},
+		{"implicit", "CREATE TABLE t (id BIGINT AUTO_INCREMENT PRIMARY KEY) COMMENT='AUTO_INCREMENT=500'", true, false},
+		{"missing", "", true, false},
+		{"invalid", "broken AUTO_INCREMENT=500", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := &TableSchema{TableName: "t", CreateSQL: tc.sql, Columns: []TableColumn{{Name: "id", SQLType: "BIGINT", AutoIncrement: tc.auto}}}
+			got := RenderCreateTableDDLFromSchema(schema)
+			require.NotEmpty(t, got)
+			if tc.want {
+				require.Contains(t, got, ") AUTO_INCREMENT=100")
+			} else {
+				require.NotContains(t, got, "AUTO_INCREMENT=")
+			}
+		})
+	}
+}
+
+func TestCreateTableDDLFromCatalogViews_DeclaredAutoIncrement(t *testing.T) {
+	for name, sql := range map[string]string{
+		"unicode":   "CREATE TABLE t (id BIGINT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=100 COMMENT='中文'",
+		"multiline": "CREATE\nTABLE t (id BIGINT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=100",
+	} {
+		t.Run(name, func(t *testing.T) {
+			tables := &LogicalTableView{
+				Headers: []string{"object", "block", "row", "rel_id", "relname", "reldatabase", "reldatabase_id", "col_4", "col_5", "col_6", "rel_createsql"},
+				Rows:    [][]string{{"obj1", "0", "0", "12345", "t", "db", "100", "", "", "", sql}},
+			}
+			columns := &LogicalTableView{
+				Headers: []string{"object", "block", "row", "att_relname_id", "attname", "atttyp", "attnum", "att_is_hidden", "att_is_auto_increment"},
+				Rows:    [][]string{{"obj1", "0", "0", "12345", "id", encodedSQLType(t, types.T_int64.ToType()), "1", "0", "1"}},
+			}
+			schema := buildTableSchemaFromCatalogViews(12345, tables, columns)
+			require.Empty(t, schema.CreateSQL)
+			require.Contains(t, RenderCreateTableDDLFromSchema(cloneTableSchema(schema)), ") AUTO_INCREMENT=100")
+			ddl, err := createTableDDLFromCatalogViews(12345, tables, columns)
+			require.NoError(t, err)
+			require.Contains(t, ddl, ") AUTO_INCREMENT=100")
+		})
+	}
+}

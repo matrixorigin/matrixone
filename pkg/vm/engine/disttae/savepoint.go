@@ -34,6 +34,12 @@ func (txn *Transaction) findSavepointLocked(name string) int {
 	return slices.IndexFunc(txn.savepoints, func(s workspaceSavepoint) bool { return strings.EqualFold(name, s.name) })
 }
 
+func (txn *Transaction) HasSavepoints() bool {
+	txn.Lock()
+	defer txn.Unlock()
+	return len(txn.savepoints) > 0
+}
+
 func (txn *Transaction) CreateSavepoint(name string) {
 	txn.Lock()
 	defer txn.Unlock()
@@ -69,8 +75,11 @@ func (txn *Transaction) savepointTarget(ctx context.Context, name string) (works
 		return m, 0, true, moerr.NewNotSupported(ctx, "savepoint rollback across rewritten workspace entries")
 	}
 	for _, entry := range txn.writes[m.writes:] {
-		if entry.typ != INSERT || entry.fileName != "" {
-			return m, 0, true, moerr.NewNotSupported(ctx, "savepoint rollback requires in-memory inserts")
+		// A delete of persisted rows appends a tombstone batch. The
+		// offset rollback drops it just like an insert. Deletes rewriting
+		// earlier batches are still rejected by the marker checks above.
+		if (entry.typ != INSERT && !(entry.typ == DELETE && entry.bat != nil)) || entry.fileName != "" {
+			return m, 0, true, moerr.NewNotSupported(ctx, "savepoint rollback requires in-memory inserts or tombstones")
 		}
 	}
 	return m, count, true, nil

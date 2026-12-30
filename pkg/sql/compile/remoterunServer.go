@@ -435,7 +435,7 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 			if warnings := runCompile.proc.GetWarningDiagnosticBatch(); warnings != nil {
 				warnings.CloseForWrites()
 				receiver.warningTotal, receiver.warningRecords, receiver.warningExpressions,
-					receiver.warningBudget, receiver.warningCharge, _, receiver.warningGroupConcatCuts = warnings.TakeRemoteWithCuts()
+					receiver.warningBudget, receiver.warningCharge, _, receiver.warningGroupConcatCuts, receiver.warningConstraintCount, receiver.warningConstraintCutoff = warnings.TakeRemoteWithConstraints()
 				runCompile.proc.SetWarningDiagnosticBatch(nil)
 			}
 			if allocationAttempt != nil {
@@ -875,6 +875,8 @@ type messageReceiverOnServer struct {
 	resourceMissingMemoryDomains      uint64
 	resourcePendingAllocationGroups   []remoteAllocationGroupPending
 	resourceCompletedAllocationGroups []string
+	warningConstraintCutoff           *process.WarningDiagnostic
+	warningConstraintCount            uint64
 	warningGroupConcatCuts            uint64
 	groupConcatCut                    uint64
 	groupConcatComplete               bool
@@ -1014,7 +1016,7 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 	proc.Base.SessionInfo = pHelper.sessionInfo
 	proc.Base.SessionInfo.StorageEngine = cnInfo.storeEngine
 	if pHelper.collectWarnings {
-		budget := process.NewWarningDiagnosticBudget(remoteWarningBudget(pHelper.lim, pHelper.remoteFragmentCounts))
+		budget := process.NewWarningDiagnosticBudgetWithConstraintLimit(remoteWarningBudget(pHelper.lim, pHelper.remoteFragmentCounts), remoteWarningBudget(pHelper.lim, nil))
 		warnings := process.NewWarningDiagnosticBatch(int(pHelper.warningRetentionLimit), false, budget)
 		warnings.SetExpressionCount(pHelper.warningExpressionCount)
 		proc.SetWarningDiagnosticBatch(warnings)
@@ -1239,6 +1241,8 @@ func (receiver *messageReceiverOnServer) setTerminalAnalysis(message *pipeline.M
 		PendingAllocationGroups:   receiver.resourcePendingAllocationGroups,
 		CompletedAllocationGroups: receiver.resourceCompletedAllocationGroups,
 		WarningGroupConcatCuts:    receiver.warningGroupConcatCuts,
+		WarningConstraintCount:    receiver.warningConstraintCount,
+		WarningConstraintCutoff:   receiver.warningConstraintCutoff,
 		GroupConcatCut:            receiver.groupConcatCut,
 		GroupConcatComplete:       receiver.groupConcatComplete,
 		WarningTotal:              receiver.warningTotal,

@@ -1055,23 +1055,50 @@ func rejectNonReversibleCorrelatedNumeric(ctx context.Context, bindCtx *BindCont
 	return nil
 }
 
-// DISTINCT retains a hidden storage key for a parent relation. A scalar
-// consumes the visible label, even when its caller later needs a number.
+// DISTINCT and ORDER BY can forward a hidden ordinal/bitmap in place of
+// the visible member. An intervening order projection can change the tag
+// but preserves both slot positions. Never invert the display string.
+func (bc *BindContext) visibleMemberResult(project *Expr, pos int32) *Expr {
+	if bc == nil || pos < 0 || int(pos) >= len(bc.projects) {
+		return nil
+	}
+	visible := bc.projects[pos]
+	if col := project.GetCol(); col != nil {
+		if raw, ok := bc.mysqlSpecialRawProjectPositions[pos]; ok && col.ColPos == raw {
+			return GetColExpr(*projectedColumnType(visible), col.RelPos, pos)
+		}
+		return nil
+	}
+
+	// For a non-reversible SET, appendResultProjectionNode materializes
+	// the bitmap from the visible slot itself. Reuse that slot for text
+	// peers without undoing a conversion from another slot or domain.
+	fn := project.GetF()
+	if fn == nil || fn.Func.GetObjName() != moSetCastValueToIndexFun || len(fn.Args) < 2 ||
+		!ambiguousSetDisplay(visible) || !sameTypeMemberDomain(&project.Typ, &visible.GetF().Args[1].Typ) {
+		return nil
+	}
+	col := fn.Args[1].GetCol()
+	if col == nil || col.ColPos != pos {
+		return nil
+	}
+	return GetColExpr(*projectedColumnType(visible), col.RelPos, pos)
+}
+
+// A scalar consumes the visible label, even when its caller later needs a number.
 func (b *baseBinder) useVisibleScalarResult(expr *plan.Expr) {
 	sub := expr.GetSub()
 	if sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.RowSize != 1 || !isEnumOrSetPlanType(&expr.Typ) {
 		return
 	}
 	node, ctx := b.subqueryNodeAndContext(expr)
-	if node == nil || node.NodeType != plan.Node_PROJECT || ctx == nil || len(ctx.results) != 1 || len(ctx.projects) == 0 || len(node.ProjectList) != 1 {
+	if node == nil || node.NodeType != plan.Node_PROJECT || ctx == nil || len(ctx.results) != 1 || len(node.ProjectList) != 1 {
 		return
 	}
-	raw, ok := ctx.mysqlSpecialRawProjectPositions[0]
-	col := node.ProjectList[0].GetCol()
-	if !ok || col == nil || col.ColPos != raw {
+	display := ctx.visibleMemberResult(node.ProjectList[0], 0)
+	if display == nil {
 		return
 	}
-	display := GetColExpr(ctx.projects[0].Typ, col.RelPos, 0)
 	node.ProjectList[0], ctx.results[0] = display, display
 	expr.Typ = display.Typ
 	expr.Typ.NotNullable = false

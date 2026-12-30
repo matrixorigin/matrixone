@@ -46,6 +46,7 @@ func (receiver *messageReceiverOnServer) releaseWarningBudget() {
 		receiver.warningCharge = 0
 	}
 	receiver.warningRecords = nil
+	receiver.warningConstraintCutoff = nil
 	receiver.warningExpressions = nil
 }
 

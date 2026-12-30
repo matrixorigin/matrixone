@@ -883,7 +883,7 @@ func TestShowCreateImplicitTableCollationReplay(t *testing.T) {
 	rendered, parsed, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
 	require.NoError(t, err)
 	defer parsed.Free()
-	require.True(t, strings.HasSuffix(rendered, ") DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"), rendered)
+	require.True(t, strings.HasSuffix(rendered, ") DEFAULT CHARACTER SET utf8mb4"), rendered)
 	require.Contains(t, rendered, "`a` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci")
 	require.Contains(t, rendered, "`plain` varchar(16) DEFAULT NULL")
 	require.Contains(t, rendered, "`pct%s` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
@@ -894,8 +894,9 @@ func TestShowCreateImplicitTableCollationReplay(t *testing.T) {
 	replayedTable.Createsql = rendered
 	require.Equal(t, "case col.attname when 'a' then 'utf8mb4_general_ci' when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8_bin' else null end",
 		showColumnCollationSQL(t.Context(), table))
-	require.Equal(t, "case col.attname when 'a' then 'utf8mb4_general_ci' when 'pct%s' then 'utf8mb4_unicode_ci' when 'plain' then 'utf8mb4_bin' else null end",
+	require.Equal(t, showColumnCollationSQL(t.Context(), table),
 		showColumnCollationSQL(t.Context(), replayedTable))
+	require.False(t, hasExplicitUTF8MB4Bin(&FindColumn(replayedTable.Cols, "plain").Typ))
 
 	truncateDDL, _, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
 	require.NoError(t, err)
@@ -904,6 +905,109 @@ func TestShowCreateImplicitTableCollationReplay(t *testing.T) {
 	require.NoError(t, err)
 	replacement.Createsql = truncateDDL
 	require.Equal(t, showColumnCollationSQL(t.Context(), table), showColumnCollationSQL(t.Context(), replacement))
+}
+
+// #36954: SHOW CREATE must distinguish a bytewise default from an
+// explicitly selected utf8mb4_bin, which ignores trailing spaces.
+func TestShowCreateTextEqualityReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name, options string
+		padSpace      bool
+	}{
+		{"implicit", "", false},
+		{"charset only", " DEFAULT CHARSET=utf8mb4", false},
+		{"explicit bin", " COLLATE=utf8mb4_bin", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false)
+			ddl := "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(16), c CHAR(8), note TEXT, " +
+				"b VARCHAR(16) COLLATE utf8mb4_bin, e ENUM('x','y'), UNIQUE KEY uk (v))" + tc.options
+			var first string
+			for i := 0; i < 2; i++ {
+				table, err := buildTestCreateTableStmt(mock, ddl)
+				require.NoError(t, err)
+				table.Createsql = ddl
+				require.Equal(t, uint32(types.EnumCollationUTF8Bin), table.DefaultCharset)
+				for _, name := range []string{"v", "c", "note"} {
+					require.Equal(t, tc.padSpace, hasExplicitUTF8MB4Bin(&FindColumn(table.Cols, name).Typ), name)
+				}
+				require.True(t, hasExplicitUTF8MB4Bin(&FindColumn(table.Cols, "b").Typ))
+				rendered, stmt, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
+				require.NoError(t, err)
+				stmt.Free()
+				if i == 0 {
+					first = rendered
+				} else {
+					require.Equal(t, first, rendered)
+				}
+				ddl = rendered
+			}
+		})
+	}
+}
+
+func TestShowCreateGeneralCIServerReplay(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	server := "utf8mb4_general_ci"
+	mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
+		if name == "collation_server" {
+			return server, nil
+		}
+		return (&MockCompilerContext{}).ResolveVariable(name, true, false)
+	}
+
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	input := batch.NewWithSize(1)
+	defer input.Clean(proc.Mp())
+	input.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+	for _, s := range [][]byte{[]byte("a"), []byte("a "), nil, []byte("a\t"), []byte("A")} {
+		require.NoError(t, vector.AppendBytes(input.Vecs[0], s, s == nil, proc.Mp()))
+	}
+	input.SetRowCount(input.Vecs[0].Length())
+
+	ddl := "CREATE TABLE t (v VARCHAR(16), b VARCHAR(16) COLLATE utf8mb4_bin, " +
+		"g VARCHAR(16) COLLATE utf8mb4_general_ci, e ENUM('x','y'), s SET('x','y'))"
+	for i := 0; i < 2; i++ {
+		table, err := buildTestCreateTableStmt(mock, ddl)
+		require.NoError(t, err)
+		table.Createsql = ddl
+		require.EqualValues(t, types.EnumCollationGeneralCI, table.DefaultCharset)
+		for _, name := range []string{"e", "s"} {
+			require.EqualValues(t, types.EnumCollationGeneralCI, FindColumn(table.Cols, name).Typ.EnumCollation)
+		}
+		assert.Contains(t, showColumnCollationSQL(t.Context(), table), "when 'v' then 'utf8_bin'")
+		bound, _ := bindTableTextColumns(t.Context(), table)
+		for name, want := range map[string][]int{"v": {1}, "b": {1, 2}, "g": {1, 2, 5}} {
+			col := GetColExpr(FindColumn(bound.Cols, name).Typ, 0, 0)
+			args, err := rewriteEnumTextComparison(t.Context(), "=", []*Expr{col, makePlan2StringConstExprWithType("a")}, nil, nil)
+			require.NoError(t, err)
+			pred, err := BindFuncExprImplByPlanExpr(t.Context(), "=", args)
+			require.NoError(t, err)
+			eval, err := colexec.NewExpressionExecutor(proc, pred)
+			require.NoError(t, err)
+			defer eval.Free()
+			out, err := eval.Eval(proc, []*batch.Batch{input}, nil)
+			require.NoError(t, err)
+			require.True(t, out.IsNull(2))
+			var ids []int
+			for row := 0; row < input.RowCount(); row++ {
+				if !out.IsNull(uint64(row)) && vector.GetFixedAtWithTypeCheck[bool](out, row) {
+					ids = append(ids, row+1)
+				}
+			}
+			require.Equal(t, want, ids, name)
+		}
+		rendered, stmt, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
+		require.NoError(t, err)
+		stmt.Free()
+		if i == 1 {
+			require.Equal(t, ddl, rendered)
+		}
+		// The replay must not depend on the destination's server default.
+		server = "utf8mb4_bin"
+		ddl = rendered
+	}
 }
 
 func TestShowCreateDeclaredTableCollationReplay(t *testing.T) {
@@ -950,11 +1054,13 @@ func TestStrToDateRuntimeFormatType(t *testing.T) {
 
 func TestTruncatePreservesCharsetOnlyColumnCollation(t *testing.T) {
 	mock := NewMockOptimizer(false)
-	const ddl = "CREATE TABLE charset_only (c VARCHAR(8) CHARACTER SET utf8mb4, b VARCHAR(8) COLLATE utf8mb4_bin) COLLATE=utf8mb4_general_ci"
+	const ddl = "CREATE TABLE charset_only (c VARCHAR(8) CHARACTER SET utf8mb4, b VARCHAR(8) COLLATE utf8mb4_bin, a VARCHAR(8)) COLLATE=utf8mb4_general_ci"
 	table, err := buildTestCreateTableStmt(mock, ddl)
 	require.NoError(t, err)
 	table.Createsql = ddl
-	const expected = "case col.attname when 'c' then 'utf8mb4_general_ci' when 'b' then 'utf8mb4_bin' else null end"
+	require.True(t, hasExplicitUTF8MB4Bin(&FindColumn(table.Cols, "c").Typ))
+	require.Equal(t, types.EnumCollationGeneralCI, FindColumn(table.Cols, "a").Typ.EnumEncoding)
+	const expected = "case col.attname when 'c' then 'utf8mb4_bin' when 'b' then 'utf8mb4_bin' when 'a' then 'utf8mb4_general_ci' else null end"
 	require.Equal(t, expected, showColumnCollationSQL(t.Context(), table))
 	truncateDDL, _, err := ConstructCreateTableSQLForTruncate(&mock.ctxt, table)
 	require.NoError(t, err)
@@ -1024,14 +1130,16 @@ func TestAlterCopyPreservesDeclaredTableCollation(t *testing.T) {
 	source.Createsql = ddl
 	mock.ctxt.objects[source.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: source.Name}
 	mock.ctxt.tables[source.Name] = source
-	p, err := runOneStmt(mock, t, "ALTER TABLE t ADD COLUMN n INT, ALGORITHM=COPY")
+	p, err := runOneStmt(mock, t, "ALTER TABLE t ADD COLUMN n VARCHAR(8), ALGORITHM=COPY")
 	require.NoError(t, err)
 	copySQL := p.GetDdl().GetAlterTable().CreateTmpTableSql
 	require.Contains(t, copySQL, "`c` varchar(8) CHARACTER SET utf8mb4 DEFAULT NULL")
 	rebuilt, err := buildTestCreateTableStmt(mock, copySQL)
 	require.NoError(t, err)
 	rebuilt.Createsql = copySQL
-	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_general_ci' else null end",
+	require.True(t, hasExplicitUTF8MB4Bin(&FindColumn(rebuilt.Cols, "c").Typ))
+	require.Equal(t, types.EnumCollationGeneralCI, FindColumn(rebuilt.Cols, "n").Typ.EnumEncoding)
+	require.Equal(t, "case col.attname when 'c' then 'utf8mb4_bin' when 'n' then 'utf8mb4_general_ci' else null end",
 		showColumnCollationSQL(t.Context(), rebuilt))
 }
 
