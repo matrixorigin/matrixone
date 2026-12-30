@@ -237,6 +237,28 @@ func TestRowFromVector(t *testing.T) {
 
 }
 
+func TestDecimal256RowValue(t *testing.T) {
+	ctx := context.Background()
+	mp := mpool.MustNewZero()
+	typ := types.New(types.T_decimal256, 42, 2)
+	vec := vector.NewVec(typ)
+	defer vec.Free(mp)
+
+	const id = "-9999999999999999999999999999999999999999.01"
+	value, err := types.ParseDecimal256(id, typ.Width, typ.Scale)
+	require.NoError(t, err)
+	require.NoError(t, vector.AppendFixed(vec, value, false, mp))
+
+	row := make([]any, 1)
+	require.NoError(t, extractRowFromVector(ctx, vec, 0, row, 0, ReprSQLString))
+	literal, err := convertColIntoSql(ctx, row[0], &typ, nil)
+	require.NoError(t, err)
+	require.Equal(t, "'"+id+"'", string(literal))
+
+	require.NoError(t, extractRowFromVector(ctx, vec, 0, row, 0, ReprNative))
+	require.Equal(t, value, row[0])
+}
+
 // TestExtractRowNativeRepr covers the ReprNative path added for binary CDC consumers
 // (the WAND retrieval index): the temporal / decimal / uuid types must come out as
 // their exact native Go value under ReprNative, while ReprSQLString keeps yielding the

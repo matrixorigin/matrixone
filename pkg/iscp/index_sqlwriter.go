@@ -197,7 +197,7 @@ func (w *BaseIndexSqlWriter) writeDeleteRow(ctx context.Context, row []any) erro
 			return err
 		}
 	} else {
-		w.vbuf, err = convertColIntoSql(ctx, row[0], w.pkType, w.vbuf)
+		w.vbuf, err = appendDeleteKeyLiteral(ctx, w.vbuf, row[0], w.pkType)
 		if err != nil {
 			return err
 		}
@@ -360,7 +360,9 @@ func (w *FulltextSqlWriter) toFulltextUpsert(upsert bool) ([]byte, error) {
 	}
 
 	sql += fmt.Sprintf("WITH src as (SELECT %s FROM (VALUES %s) as __mo_iscp_values) ", cols, string(w.vbuf))
-	sql += fmt.Sprintf("SELECT f.* FROM src CROSS APPLY fulltext_index_tokenize(%s, %d, %s) as f", sqlquote.String(w.param), w.pkType.Oid, cnames_str)
+	// The tokenizer's doc_id carries only the OID. Project the typed source
+	// key so inserting the token rows preserves its decimal scale.
+	sql += fmt.Sprintf("SELECT src.%s, f.pos, f.word FROM src CROSS APPLY fulltext_index_tokenize(%s, %d, %s) as f", cnames[0], sqlquote.String(w.param), w.pkType.Oid, cnames_str)
 
 	return []byte(sql), nil
 }
