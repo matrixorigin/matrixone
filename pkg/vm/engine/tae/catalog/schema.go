@@ -101,36 +101,49 @@ func (def *ColDef) IsCompositeColumn() bool { return def.Name == pkgcatalog.CPri
 
 type SortKey struct {
 	Defs      []*ColDef
-	search    map[int]int
+	firstIdx  int
+	extraIdx  map[int]struct{}
 	isPrimary bool
 }
 
 func NewSortKey() *SortKey {
-	return &SortKey{
-		Defs:   make([]*ColDef, 0),
-		search: make(map[int]int),
-	}
+	return &SortKey{Defs: make([]*ColDef, 0)}
 }
 
 func (cpk *SortKey) AddDef(def *ColDef) (ok bool) {
-	_, found := cpk.search[def.Idx]
-	if found {
+	if cpk.HasColumn(def.Idx) {
 		return false
+	}
+	// Finalize uses one sort column, even for composite primary keys.
+	// Keep insertion-time membership independent of the order of Defs.
+	if len(cpk.Defs) == 0 {
+		cpk.firstIdx = def.Idx
+	} else {
+		if cpk.extraIdx == nil {
+			cpk.extraIdx = make(map[int]struct{})
+		}
+		cpk.extraIdx[def.Idx] = struct{}{}
 	}
 	if def.IsPrimary() {
 		cpk.isPrimary = true
 	}
 	cpk.Defs = append(cpk.Defs, def)
 	slices.SortFunc(cpk.Defs, func(a, b *ColDef) int { return cmp.Compare(a.SortIdx, b.SortIdx) })
-	cpk.search[def.Idx] = int(def.SortIdx)
 	return true
 }
 
-func (cpk *SortKey) IsPrimary() bool                { return cpk.isPrimary }
-func (cpk *SortKey) Size() int                      { return len(cpk.Defs) }
-func (cpk *SortKey) GetDef(pos int) *ColDef         { return cpk.Defs[pos] }
-func (cpk *SortKey) HasColumn(idx int) (found bool) { _, found = cpk.search[idx]; return }
-func (cpk *SortKey) GetSingleIdx() int              { return cpk.Defs[0].Idx }
+func (cpk *SortKey) HasColumn(idx int) bool {
+	if len(cpk.Defs) != 0 && idx == cpk.firstIdx {
+		return true
+	}
+	_, ok := cpk.extraIdx[idx]
+	return ok
+}
+
+func (cpk *SortKey) IsPrimary() bool        { return cpk.isPrimary }
+func (cpk *SortKey) Size() int              { return len(cpk.Defs) }
+func (cpk *SortKey) GetDef(pos int) *ColDef { return cpk.Defs[pos] }
+func (cpk *SortKey) GetSingleIdx() int      { return cpk.Defs[0].Idx }
 
 type Schema struct {
 	Version        uint32
@@ -273,14 +286,50 @@ func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 			return moerr.NewErrTooManyFields(context.Background())
 		}
 		add := req.GetAddColumn()
-		logutil.Infof("[Alter] add column %s(%s)@%d", add.Column.Name, types.T(add.Column.Typ.Id), add.InsertPosition)
-		logicalIdx := int(add.InsertPosition)
-		// assume there is a rowid column at the end when alter normal table
-		if logicalIdx < 0 || logicalIdx >= len(s.ColDefs)-1 {
-			logicalIdx = len(s.ColDefs) - 1
+		col := add.GetColumn()
+		if col == nil || col.Name == "" || len(s.ColDefs) == 0 {
+			return moerr.NewInvalidInputNoCtx("ADD COLUMN requires a column definition")
+		}
+		for _, existing := range s.ColDefs {
+			if strings.EqualFold(existing.Name, col.GetOriginCaseName()) {
+				return moerr.NewInvalidInputNoCtxf("duplicate column %q", col.GetOriginCaseName())
+			}
 		}
 
-		newcol := colDefFromPlan(add.Column, logicalIdx, uint16(s.Extra.NextColSeqnum))
+		tail := len(s.ColDefs) - 1
+		logicalIdx := int(add.InsertPosition)
+		instant := col.Seqnum != 0
+		if instant {
+			if col.Seqnum != s.Extra.NextColSeqnum {
+				return moerr.NewTxnNeedRetryWithDefChangedNoCtx()
+			}
+			if _, err := types.TypeFromPlan(col.Typ); err != nil {
+				return err
+			}
+			def := col.GetDefault()
+			expr := def.GetExpr()
+			if logicalIdx != tail || !s.ColDefs[tail].IsPhyAddr() ||
+				col.NotNull || col.Typ.NotNullable || col.Typ.AutoIncr ||
+				col.Hidden || col.Primary || col.Unique || col.ClusterBy ||
+				col.OnUpdate != nil || col.GeneratedCol != nil ||
+				(def != nil && !def.NullAbility) || (expr != nil && !expr.GetLit().GetIsnull()) {
+				return moerr.NewNotSupportedNoCtx("instant ADD COLUMN requires a nullable tail column with a NULL default")
+			}
+		} else {
+			if features.IsSchemaEvolved(s.Extra.FeatureFlag) {
+				return moerr.NewNotSupportedNoCtx("ADD COLUMN on an evolved table requires an explicit column sequence")
+			}
+			// Retain the legacy position normalization for ordinary tables.
+			if logicalIdx < 0 || logicalIdx >= tail {
+				logicalIdx = tail
+			}
+		}
+
+		logutil.Infof("[Alter] add column %s(%s)@%d", col.Name, types.T(col.Typ.Id), logicalIdx)
+		newcol := colDefFromPlan(col, logicalIdx, uint16(s.Extra.NextColSeqnum))
+		if instant {
+			newcol.NullAbility = true
+		}
 		s.NameMap[newcol.Name] = logicalIdx
 		s.SeqnumMap[newcol.SeqNum] = logicalIdx
 
@@ -296,8 +345,14 @@ func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 		}
 
 		s.Extra.ColumnChanged = true
-		s.Extra.NextColSeqnum += 1
-		return s.Finalize(true) // rebuild sortkey
+		s.Extra.NextColSeqnum++
+		if err := s.Finalize(true); err != nil { // rebuild sortkey
+			return err
+		}
+		if instant {
+			s.Extra.FeatureFlag |= features.SchemaEvolved
+		}
+		return nil
 	case apipb.AlterKind_DropColumn:
 		drop := req.GetDropColumn()
 		coldef := s.ColDefs[drop.LogicalIdx]

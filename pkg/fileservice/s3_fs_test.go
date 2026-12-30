@@ -3029,6 +3029,177 @@ func TestS3FSOrdinarySparseRangeRead(t *testing.T) {
 	}
 }
 
+func TestS3FSSplitExpensiveRanges(t *testing.T) {
+	// Five extents: four Sysbench columns and the hidden primary key.
+	// A block only needs its own extents, not the other blocks between them.
+	for _, tc := range []struct {
+		name   string
+		stride int64
+		size   int64
+		reads  int
+	}{
+		{"wide sparse block", 4 << 20, 4096, 5},
+		{"too little span per request", 2 << 20, 4096, 1},
+		{"low amplification", 3 << 20, 1 << 20, 1},
+		{"contiguous", 4096, 4096, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "merge", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{}, nil, true, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			storage := &generatedRangeObjectStorage{}
+			fs.server.raw = storage
+			v := &IOVector{FilePath: "block", Policy: SkipAllCache | SplitExpensiveRanges}
+			for i := range 5 {
+				v.Entries = append(v.Entries, IOEntry{Offset: int64(i) * tc.stride, Size: tc.size})
+			}
+			defer v.Release()
+			require.NoError(t, fs.Read(ctx, v))
+			reads := storage.readRanges()
+			require.Len(t, reads, tc.reads)
+			for i, r := range reads {
+				require.Equal(t, v.Entries[i].Offset, *r.min)
+				end := *r.min + tc.size
+				if tc.reads == 1 {
+					end = 4*tc.stride + tc.size
+				}
+				require.Equal(t, end, *r.max)
+			}
+			for _, e := range v.Entries {
+				require.Len(t, e.Data, int(tc.size))
+			}
+		})
+	}
+}
+
+// Five column ranges from #36949, with the observed GET durations rounded
+// to milliseconds. The synctest clock checks scheduling, not real S3 speed.
+var mergeReadTrace = [...]struct {
+	offset, size int64
+	ms           time.Duration
+}{
+	{1218696, 32936, 45},
+	{3448466, 32936, 36},
+	{41617130, 991539, 376},
+	{91739571, 514760, 51},
+	{108938279, 32836, 40},
+}
+
+type mergeRangeStorage struct {
+	dummyObjectStorage
+	active, peak, gets atomic.Int32
+	failAt             int
+}
+
+func (m *mergeRangeStorage) Read(ctx context.Context, _ string, start, end *int64) (io.ReadCloser, error) {
+	m.gets.Add(1)
+	n := m.active.Add(1)
+	defer m.active.Add(-1)
+	for p := m.peak.Load(); p < n && !m.peak.CompareAndSwap(p, n); p = m.peak.Load() {
+	}
+	for i, r := range mergeReadTrace {
+		if *start != r.offset || *end != r.offset+r.size {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(r.ms * time.Millisecond):
+		}
+		if i == m.failAt {
+			return nil, rangeStatusError{}
+		}
+		return io.NopCloser(bytes.NewReader(bytes.Repeat([]byte{byte(i)}, int(r.size)))), nil
+	}
+	return nil, errors.New("unexpected merge range")
+}
+
+func TestS3FSMergeReadAhead(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		serial, busy, deadline bool
+		failAt                 int
+		wantGets, wantPeak     int32
+		wantMS                 time.Duration
+	}{
+		{name: "uncancellable", serial: true, failAt: -1, wantGets: 5, wantPeak: 1, wantMS: 548},
+		{name: "bounded pairs", failAt: -1, wantGets: 5, wantPeak: 2, wantMS: 472},
+		{name: "no room", busy: true, failAt: -1, wantGets: 5, wantPeak: 1, wantMS: 548},
+		{name: "first 416", failAt: 0, wantGets: 1, wantPeak: 1, wantMS: 45},
+		{name: "foreground 416 cancels lookahead", failAt: 1, wantGets: 3, wantPeak: 2, wantMS: 81},
+		{name: "lookahead 416", failAt: 2, wantGets: 3, wantPeak: 2, wantMS: 421},
+		{name: "deadline", deadline: true, failAt: -1, wantGets: 3, wantPeak: 2, wantMS: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, wait := WithReadWaitTracking(t.Context())
+				fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "merge", Endpoint: "disk", Bucket: t.TempDir()}, DisabledCacheConfig, nil, true, false)
+				require.NoError(t, err)
+				defer fs.Close(ctx)
+				backend := &mergeRangeStorage{failAt: tc.failAt}
+				fs.server.raw = backend
+				if !tc.serial {
+					fs.rawStorage = &QCloudSDK{} // cancellation capability; GETs still use backend
+				}
+				if tc.busy {
+					for range cap(mergeReadAhead) {
+						select {
+						case mergeReadAhead <- struct{}{}:
+							defer func() { <-mergeReadAhead }()
+						default:
+							t.Fatal("unexpected outstanding lookahead")
+						}
+					}
+				}
+				slots := len(mergeReadAhead)
+				v := &IOVector{FilePath: "block", Policy: SkipAllCache | SplitExpensiveRanges}
+				defer v.Release()
+				var order []byte
+				decoder := CacheDataConstructor{Format: rawCacheFormat,
+					Decode: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+						order = append(order, data[0])
+						return CacheOriginalData.Decode(ctx, r, data, a)
+					},
+				}
+				for _, r := range mergeReadTrace {
+					v.Entries = append(v.Entries, IOEntry{Offset: r.offset, Size: r.size, ToCacheData: decoder})
+				}
+				if tc.deadline {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+					defer cancel()
+				}
+				start := time.Now()
+				err = fs.Read(ctx, v)
+				switch {
+				case tc.deadline:
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, []byte{0, 1}, order)
+				case tc.failAt == -1:
+					require.NoError(t, err)
+					require.Equal(t, []byte{0, 1, 2, 3, 4}, order)
+					for i, e := range v.Entries {
+						require.Equal(t, bytes.Repeat([]byte{byte(i)}, int(e.Size)), e.CachedData.Bytes())
+					}
+				case tc.failAt == 0:
+					require.ErrorAs(t, err, new(rangeStatusError))
+					require.Empty(t, order)
+				default:
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+					require.Equal(t, []byte{0, 1}[:tc.failAt], order)
+				}
+				require.Equal(t, tc.wantMS*time.Millisecond, time.Since(start))
+				require.Equal(t, tc.wantMS*time.Millisecond, wait.Elapsed())
+				require.Equal(t, tc.wantPeak, backend.peak.Load())
+				require.Equal(t, tc.wantGets, backend.gets.Load())
+				require.Zero(t, backend.active.Load())
+				require.Equal(t, slots, len(mergeReadAhead))
+			})
+		})
+	}
+}
+
 var errTestHDFSSeek = errors.New("test HDFS seek beyond EOF")
 
 // hdfsSeekReader models the bounds check in colinmarc/hdfs FileReader.Seek.

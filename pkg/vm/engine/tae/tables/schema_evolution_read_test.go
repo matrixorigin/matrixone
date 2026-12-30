@@ -443,7 +443,7 @@ func TestReplayAppendAfterStringWidthIncrease(t *testing.T) {
 			}{
 				{name: "released width", width: 8},
 				{name: "same width", width: 32},
-				{name: "narrowed schema", width: 64, wantErr: true},
+				{name: "checkpoint before the increase", width: 64},
 				{name: "different charset", width: 8, changeType: func(typ *types.Type) { typ.Charset++ }, wantErr: true},
 				{name: "different collation", width: 8, changeType: func(typ *types.Type) { typ.CollationVersion++ }, wantErr: true},
 			} {

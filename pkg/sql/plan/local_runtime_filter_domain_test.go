@@ -308,6 +308,7 @@ func TestLocalRuntimeFilterDomainOptimizedQ19(t *testing.T) {
 			opt.qry = q
 			folded, err := opt.optimize()
 			require.NoError(t, err)
+			checkDomainBuildDisjunction(t, folded, tc.want)
 			if !tc.want {
 				require.Empty(t, folded.LocalRuntimeFilterDomains)
 				return

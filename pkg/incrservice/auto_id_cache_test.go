@@ -358,7 +358,8 @@ func TestAutoIDCacheSQLMetadata(t *testing.T) {
 			exec := mock_executor.NewMockSQLExecutor(gomock.NewController(t))
 			exec.EXPECT().Exec(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, sql string, opts executor.Options) (executor.Result, error) {
 				require.Contains(t, sql, "select extra_info from mo_tables where rel_id = 42")
-				require.Contains(t, sql, "from mo_increment_columns where table_id = 7")
+				require.Contains(t, sql, "from mo_increment_columns left join mo_columns")
+				require.Contains(t, sql, "where table_id = 7")
 				return mem.GetResult(), nil
 			})
 			store := &sqlStore{exec: exec}

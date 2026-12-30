@@ -184,7 +184,6 @@ func Test_Reader1(t *testing.T) {
 	iter := NewObjectIter(
 		ctx,
 		tableRanges,
-		mp,
 		fs,
 	)
 	cnt := 0
@@ -210,7 +209,6 @@ func Test_Reader1(t *testing.T) {
 	iter = NewObjectIter(
 		ctx,
 		tableRanges,
-		mp,
 		fs,
 	)
 	cnt = 0
