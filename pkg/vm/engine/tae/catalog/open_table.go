@@ -350,6 +350,9 @@ func (entry *TableEntry) CanUnload() bool {
 	return entry.GetLatestNodeLocked().IsCommitted() && !entry.HasDropCommittedLocked()
 }
 
+// MergeIdle tells if the merge scheduler checked the table after its last change.
+func (entry *TableEntry) MergeIdle() bool { return entry.mergeIdle.Load() }
+
 // UnloadTables removes entries of the candidates from the catalog, but not the
 // tables, until their estimated memory is at least size. Not all candidates can be
 // unloaded. It returns how many were, and their memory. The caller must have cleared the used mark
