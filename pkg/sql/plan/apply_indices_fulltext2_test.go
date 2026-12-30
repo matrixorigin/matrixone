@@ -833,8 +833,13 @@ func TestFulltext2ExplicitScoreLimit(t *testing.T) {
 					}
 					require.Len(t, scans, 1)
 					require.Equal(t, path.name == "covered", joins == 0)
-					require.NotNil(t, scans[0].Limit)
-					require.Equal(t, makePlan2Uint64ConstExprWithType(uint64(tc.want)).GetLit(), scans[0].Limit.GetLit())
+					if path.name == "covered" && !strings.Contains(tc.sql, " order by ") {
+						// The covered rewrite paginates implicit pages only on the score sort.
+						require.Nil(t, scans[0].Limit)
+					} else {
+						require.NotNil(t, scans[0].Limit)
+						require.Equal(t, makePlan2Uint64ConstExprWithType(uint64(tc.want)).GetLit(), scans[0].Limit.GetLit())
+					}
 					require.Nil(t, scans[0].Offset)
 					sorts := collectReachableSortNodes(q)
 					require.NotEmpty(t, sorts)
