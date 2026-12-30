@@ -721,10 +721,6 @@ func explainStep(ctx context.Context, step *plan.Node, nodes []*plan.Node, setti
 			}
 		}
 
-		if key := options.firstVisit; key != nil && key.minimum == step {
-			settings.buffer.PushNewLine("First Visit MIN: bypass", false, settings.level)
-		}
-
 		// Process verbose optioan information , "Output:"
 		if options.Verbose {
 			if nodedescImpl.Node.GetProjectList() != nil {

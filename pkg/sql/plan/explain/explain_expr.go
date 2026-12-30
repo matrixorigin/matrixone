@@ -76,7 +76,6 @@ func recursiveDedupKeyColumns(keys []int32) []string {
 type firstVisitKey struct {
 	node    *plan.Node
 	columns string
-	minimum *plan.Node
 }
 
 // SetFirstVisitKey matches the plan used for compilation. For prepared
@@ -98,12 +97,6 @@ func (o *ExplainOptions) SetFirstVisitKey(execution, display *plan.Query, getVar
 		value, err := getVar("cte_max_recursion_depth")
 		if limit, ok := value.(int64); err == nil && ok && limit >= bound {
 			o.firstVisit = &firstVisitKey{node: display.Nodes[i], columns: strings.Join(recursiveDedupKeyColumns(keys), ", ")}
-			for j, agg := range execution.Nodes {
-				if agg.GetNodeType() == plan.Node_AGG && plan2.RecursiveMinimumBound(execution, agg) != 0 {
-					o.firstVisit.minimum = display.Nodes[j]
-					break
-				}
-			}
 		}
 		return
 	}

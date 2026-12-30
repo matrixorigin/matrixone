@@ -69,12 +69,22 @@ create table paths(a bigint,b bigint);
 insert into paths values (1,2),(1,3),(1,null),(2,3),(2,3),(2,null),(null,4);
 set @saved_limit = @@cte_max_recursion_depth;
 set cte_max_recursion_depth = 4;
-prepare histogram from 'with recursive r(s,v,d) as (select cast(1 as bigint),cast(1 as bigint),0 union select s,b,d+1 from r join paths on a=v where d<4) select hops,count(*) as vertices from (select min(d) as hops from r group by s,v) f group by hops order by hops';
+-- Equal anchors contribute one zero-hop visit per source.
+create table seeds(src bigint, start_id bigint);
+insert into seeds values (1,1),(1,1);
+prepare histogram from 'with recursive r(s,v,d) as (select src,start_id,0 from seeds union select s,b,d+1 from r join paths on a=v where d<4) select hops,count(*) as vertices from (select min(d) as hops from r group by s,v) f group by hops order by hops';
 execute histogram;
 set cte_max_recursion_depth = 2;
 execute histogram;
 set cte_max_recursion_depth = 4;
 execute histogram;
+-- A NULL source reaching the same vertices contributes its own minima.
+-- Compare first visits with whole-row deduplication on the same statement.
+insert into seeds values (null,1),(null,1);
+execute histogram;
+set cte_max_recursion_depth = 2;
+execute histogram;
+set cte_max_recursion_depth = 4;
 deallocate prepare histogram;
 -- A computed STARCOUNT argument must see the original group batch.
 -- The invalid lock name in its second row prevents acquiring any lock.
