@@ -459,7 +459,14 @@ func genViewTableDef(
 	}
 	persistedCreateSQL := rootSQL
 	definitionStmt := cloneTreeSelect(stmt)
-	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists, parserSQLMode); stableSelect != nil {
+	target := &tree.CreateView{
+		Name: tree.NewTableName(tree.Identifier(viewName), tree.ObjectNamePrefix{
+			SchemaName: tree.Identifier(viewDatabase), ExplicitSchema: viewDatabase != "",
+		}, nil),
+		ColNames:    colNames,
+		CheckOption: checkOption,
+	}
+	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists, parserSQLMode, target); stableSelect != nil {
 		// Keep the bound SELECT for metadata even if the SQL cannot be rewritten.
 		definitionStmt = stableSelect
 		if rewritten {
@@ -543,7 +550,7 @@ func stableViewSQLWithExpandedStars(
 	viewSql string,
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs,
 ) (string, bool) {
-	stableSQL, _, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, expandedSelectLists, viewDefinitionSQLMode(ctx))
+	stableSQL, _, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, expandedSelectLists, viewDefinitionSQLMode(ctx), nil)
 	return stableSQL, rewritten
 }
 
@@ -553,6 +560,7 @@ func stableViewSQLWithExpandedStarsAndSelect(
 	viewSql string,
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs,
 	parserSQLMode string,
+	target *tree.CreateView,
 ) (string, *tree.Select, bool) {
 	// SAMPLE(*) expands to a sampling operator during binding. The rewriter
 	// leaves that query block intact while still stabilizing ordinary stars in
@@ -582,12 +590,17 @@ func stableViewSQLWithExpandedStarsAndSelect(
 	// aliases are applied, retaining subsequent statements byte for byte.
 	var suffix string
 	if len(stmts) > 1 {
-		// With multiple view definitions the root SQL does not identify
-		// which definition supplied the bound projection.
+		// The first statement may belong to another view. Persist just
+		// the current definition using its own aliases and bound SELECT.
 		for _, stmt := range stmts[1:] {
 			switch stmt.(type) {
 			case *tree.CreateView, *tree.AlterView:
-				return viewSql, stableSelect, false
+				if target == nil {
+					return viewSql, stableSelect, false
+				}
+				stable := *target
+				stable.AsSource = stableSelect
+				return formatStableViewSQL(&stable, parserSQLMode), stableSelect, true
 			}
 		}
 		fragments, err := mysql.SplitSqlByStatementFragmentsWithSQLMode(ctx.GetContext(), viewSql, ctx.GetLowerCaseTableNames(), parserSQLMode)

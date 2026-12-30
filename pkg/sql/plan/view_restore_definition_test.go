@@ -348,7 +348,7 @@ func TestStoredViewPowerBinding(t *testing.T) {
 
 func TestStoredUsingStarAliasOrder(t *testing.T) {
 	f := newViewSchemaTestFixture(t)
-	build := func(sql string) *Plan {
+	buildAt := func(sql string, pos int) *Plan {
 		t.Helper()
 		f.compiler.rootSQL = sql
 		stmts, err := mysql.Parse(t.Context(), sql, 1)
@@ -356,8 +356,9 @@ func TestStoredUsingStarAliasOrder(t *testing.T) {
 		for _, stmt := range stmts {
 			defer stmt.Free()
 		}
-		return mustBuildPlan(t, f.compiler, stmts[0])
+		return mustBuildPlan(t, f.compiler, stmts[pos])
 	}
+	build := func(sql string) *Plan { return buildAt(sql, 0) }
 	const source = "(first_key,second_key) as select * from (select 10 as k1, 'abc' as k2) a join (select 10 as k1, 'abc' as k2) b using(k2,k1)"
 	old := f.addDefinition(t, "old_v", "create view old_v"+source)
 	const replay = "create view replay_v" + source
@@ -373,6 +374,18 @@ func TestStoredUsingStarAliasOrder(t *testing.T) {
 	require.Contains(t, data.Stmt, "select `a`.`k1`")
 	require.Contains(t, data.Stmt, "; select 1")
 	f.addView(t, "multi_v", "select 1").ViewSql = multi.ViewSql
+	batch := "create view first_v" + source + "; create view other_v" + strings.ReplaceAll(source, "10 as k1", "42 as k1")
+	for i, name := range []string{"first_v", "other_v"} {
+		def := buildAt(batch, i).GetDdl().GetCreateView().TableDef
+		f.addView(t, name, "select 1").ViewSql = def.ViewSql
+		q := build("select first_key from " + name).GetQuery()
+		root := q.Nodes[q.Steps[0]]
+		require.Equal(t, types.T_int64, types.T(root.ProjectList[0].Typ.Id))
+		for root.ProjectList[0].GetCol() != nil && len(root.Children) > 0 {
+			root = q.Nodes[root.Children[0]]
+		}
+		require.Equal(t, []int64{10, 42}[i], root.ProjectList[0].GetLit().GetI64Val())
+	}
 	for _, tc := range []struct {
 		name string
 		want types.T
