@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -62,16 +63,28 @@ func TestMultiAssignmentSetOverMySQLProtocol(t *testing.T) {
 			require.ErrorAs(t, err, &serverErr, "expected a SQL error from the server")
 		}
 
-		t.Run("text_fresh_and_chained", func(t *testing.T) {
+		t.Run("text_fresh_and_initialized", func(t *testing.T) {
 			withConn(t, func(ctx context.Context, conn *sql.Conn) {
-				exec(t, ctx, conn, "set @a = 10, @b = @a + 5")
-				check(t, ctx, conn, "@a = 10 and @b = 15")
+				var a int64
+				var b sql.NullInt64
+				exec(t, ctx, conn, "set @a = 1, @b = @a + 1")
+				require.NoError(t, conn.QueryRowContext(ctx, "select @a, @b").Scan(&a, &b))
+				require.Equal(t, int64(1), a)
+				assert.False(t, b.Valid, "expected NULL, got %d", b.Int64)
+				exec(t, ctx, conn, "set @a = 3, @b = @a + 1")
+				require.NoError(t, conn.QueryRowContext(ctx, "select @a, @b").Scan(&a, &b))
+				require.Equal(t, int64(3), a)
+				require.Equal(t, sql.NullInt64{Int64: 2, Valid: true}, b)
 				exec(t, ctx, conn, "set @a = @b, @A = @a + 1, @b = @a + 2, @c = @b + 3")
-				check(t, ctx, conn, "@a = 16 and @b = 18 and @c = 21")
+				check(t, ctx, conn, "@a = 4 and @b = 5 and @c = 5")
+			})
+		})
+		t.Run("text_pagination", func(t *testing.T) {
+			withConn(t, func(ctx context.Context, conn *sql.Conn) {
 				exec(t, ctx, conn, "set @page = 2, @size = 2, @rn = (@page - 1) * @size")
-				check(t, ctx, conn, "@rn = 2")
+				check(t, ctx, conn, "@page = 2 and @size = 2 and @rn is null")
 				exec(t, ctx, conn, "set @page = 3, @rn = (@page - 1) * @size")
-				check(t, ctx, conn, "@page = 3 and @size = 2 and @rn = 4")
+				check(t, ctx, conn, "@page = 3 and @size = 2 and @rn = 2")
 			})
 		})
 		t.Run("text_null_and_order", func(t *testing.T) {
@@ -83,9 +96,9 @@ func TestMultiAssignmentSetOverMySQLProtocol(t *testing.T) {
 				check(t, ctx, conn, "@before = 9 and @future = 9")
 				exec(t, ctx, conn, "set @a = 4, @b = 2")
 				exec(t, ctx, conn, "set @a = NULL, @b = @a + 5, @c = @a")
-				check(t, ctx, conn, "@a is null and @b is null and @c is null")
+				check(t, ctx, conn, "@a is null and @b = 9 and @c = 4")
 				exec(t, ctx, conn, "set @a = 0, @b = @a + 5")
-				check(t, ctx, conn, "@a = 0 and @b = 5 and @c is null")
+				check(t, ctx, conn, "@a = 0 and @b is null and @c = 4")
 			})
 		})
 		t.Run("text_error_isolation", func(t *testing.T) {
@@ -95,8 +108,8 @@ func TestMultiAssignmentSetOverMySQLProtocol(t *testing.T) {
 				_, err := conn.ExecContext(ctx, "set @a = 99, @fresh = @a + 1, session lock_wait_timeout = 18, @b = cast('invalid_json' as json)")
 				checkError(t, err)
 				check(t, ctx, conn, "@a = 7 and @b = 8 and @fresh is null and @@lock_wait_timeout = 18")
-				exec(t, ctx, conn, "set @a = 10, @b = @a + 5")
-				check(t, ctx, conn, "@a = 10 and @b = 15 and @fresh is null")
+				exec(t, ctx, conn, "set @b = @a + 5, @a = 10")
+				check(t, ctx, conn, "@a = 10 and @b = 12 and @fresh is null")
 			})
 		})
 		t.Run("text_system_validation_error", func(t *testing.T) {
@@ -114,10 +127,11 @@ func TestMultiAssignmentSetOverMySQLProtocol(t *testing.T) {
 			withConn(t, func(ctx context.Context, conn *sql.Conn) {
 				// Successful user-variable assignments are session state and
 				// survive a normal SQL transaction rollback.
+				exec(t, ctx, conn, "set @a = 7")
 				exec(t, ctx, conn, "begin")
 				exec(t, ctx, conn, "set @a = 10, @b = @a + 5")
 				exec(t, ctx, conn, "rollback")
-				check(t, ctx, conn, "@a = 10 and @b = 15")
+				check(t, ctx, conn, "@a = 10 and @b = 12")
 			})
 		})
 		t.Run("sql_prepare_execute", func(t *testing.T) {
@@ -171,8 +185,8 @@ func TestMultiAssignmentSetOverMySQLProtocol(t *testing.T) {
 						exec(t, ctx, conn, "deallocate prepare failed_set")
 					}
 					check(t, ctx, conn, "@a = 7 and @b = 8 and @fresh is null")
-					exec(t, ctx, conn, "set @a = 10, @b = @a + 5")
-					check(t, ctx, conn, "@a = 10 and @b = 15")
+					exec(t, ctx, conn, "set @b = @a + 5, @a = 10")
+					check(t, ctx, conn, "@a = 10 and @b = 12")
 				})
 			})
 		}

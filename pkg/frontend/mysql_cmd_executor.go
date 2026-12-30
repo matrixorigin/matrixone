@@ -1532,7 +1532,9 @@ func doSetVar(
 			}
 		}
 	}
-	if staged != nil {
+	// Direct SET reads pre-statement user values and types (#34587).
+	// Only prepared SET exposes earlier assignments to later RHS expressions.
+	if preparedExpression && staged != nil {
 		previous := execCtx.stagedUserVariables
 		execCtx.stagedUserVariables = staged
 		defer func() { execCtx.stagedUserVariables = previous }()

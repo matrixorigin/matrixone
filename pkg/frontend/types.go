@@ -1224,8 +1224,8 @@ type ExecCtx struct {
 	// singleStatementQuery is true only for a raw COM_QUERY containing one
 	// statement, which is the only input the proxy records for raw replay.
 	singleStatementQuery bool
-	// User-variable assignments stay statement-local until SET succeeds. RHS
-	// expressions borrow the pending values (including their binding metadata).
+	// Only prepared SET lends pending user-variable values and binding
+	// metadata to RHS expressions. Direct SET keeps its writes private.
 	stagedUserVariables map[string]*UserDefinedVar
 	// diagnosticCountsSnapshot holds the two values exposed to diagnostic
 	// system-variable expressions while this statement is being evaluated.

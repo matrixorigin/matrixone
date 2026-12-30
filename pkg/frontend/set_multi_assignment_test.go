@@ -20,36 +20,69 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 )
 
 func TestMultiAssignmentSetIssue34587(t *testing.T) {
-	t.Run("text_reads_earlier_values_and_types", func(t *testing.T) {
+	t.Run("text_reads_pre_statement_values", func(t *testing.T) {
 		ses, wire := newScalarSQLTestSession(t, 34587)
-		scalarSQL(t, ses, wire, "set @a = 10, @b = @a + 5")
-		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @b)"), "10/15")
+		scalarSQL(t, ses, wire, "set @a = 1, @b = @a + 1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 1 and @b is null"), "1")
+		scalarSQL(t, ses, wire, "set @a = 3, @b = @a + 1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @b)"), "3/2")
+	})
 
-		// Case-insensitive names, duplicate targets and chained expressions all
-		// use the preceding assignment, even when the previous type was text.
+	t.Run("duplicate_targets_keep_assignment_history", func(t *testing.T) {
+		ses, wire := newScalarSQLTestSession(t, 34594)
+		scalarSQL(t, ses, wire, "set @a = 10")
+		scalarSQL(t, ses, wire, "set @A = 1, @a = 2, @b = @A + 1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @b)"), "2/11")
+
+		// A literal NULL inherits the preceding write's result category,
+		// even though RHS expressions still read the original string.
 		scalarSQL(t, ses, wire, "set @a = 'old'")
-		scalarSQL(t, ses, wire, "set @a = 20, @b = @A + 1, @a = @b + 2, @c = @a + @b")
-		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @b, '/', @c)"), "23/21/44")
-		scalarSQL(t, ses, wire, "set @a = 'new', @b = concat(@a, '-text')")
-		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @b)"), "new/new-text")
+		scalarSQL(t, ses, wire, "set @a = 1, @A = null, @b = @a")
+		a, err := ses.GetUserDefinedVar("a")
+		require.NoError(t, err)
+		require.Nil(t, a.Value)
+		require.Equal(t, int32(types.T_any), a.Type.Id)
+		require.False(t, a.RegexpStringResult)
+		require.False(t, a.Replayable)
+		requireScalarText(t, scalarSQL(t, ses, wire, "select @b"), "old")
+	})
+
+	t.Run("text_reads_pre_statement_types", func(t *testing.T) {
+		ses, wire := newScalarSQLTestSession(t, 34595)
+		scalarSQL(t, ses, wire, "set @a = '10'")
+		scalarSQL(t, ses, wire, "set @a = 99, @b = @A")
+		b, err := ses.GetUserDefinedVar("b")
+		require.NoError(t, err)
+		require.Equal(t, "10", b.Value)
+		require.True(t, types.T(b.Type.Id).IsMySQLString())
+
+		// A NULL projection must copy the source's logical type, too.
+		scalarSQL(t, ses, wire, "set @a = cast(null as decimal(38,2))")
+		scalarSQL(t, ses, wire, "set @a = 99, @b = @a")
+		b, err = ses.GetUserDefinedVar("b")
+		require.NoError(t, err)
+		require.Nil(t, b.Value)
+		require.Equal(t, int32(types.T_decimal128), b.Type.Id)
+		require.Equal(t, int32(2), b.Type.Scale)
 	})
 
 	t.Run("null_forward_reference_and_single_assignment", func(t *testing.T) {
 		ses, wire := newScalarSQLTestSession(t, 34588)
 		scalarSQL(t, ses, wire, "set @a = 10")
 		scalarSQL(t, ses, wire, "set @a = null, @b = @a + 5, @before = @later, @later = 7")
-		requireScalarText(t, scalarSQL(t, ses, wire, "select @a is null and @b is null and @before is null and @later = 7"), "1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select @a is null and @b = 15 and @before is null and @later = 7"), "1")
 		scalarSQL(t, ses, wire, "set @a = coalesce(@a, 3)")
-		requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 3 and @b is null and @before is null and @later = 7"), "1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 3 and @b = 15 and @before is null and @later = 7"), "1")
 	})
 
 	t.Run("late_rhs_error_isolates_all_targets", func(t *testing.T) {
 		ses, wire := newScalarSQLTestSession(t, 34589)
-		scalarSQL(t, ses, wire, "set @a = 'original', @b = 4, @guard = '{}'")
+		scalarSQL(t, ses, wire, "set @a = 7, @b = 4")
 		beforeA, err := ses.GetUserDefinedVar("a")
 		require.NoError(t, err)
 		beforeB, err := ses.GetUserDefinedVar("b")
@@ -58,7 +91,7 @@ func TestMultiAssignmentSetIssue34587(t *testing.T) {
 		wantA, wantB := *beforeA, *beforeB
 
 		_, err = scalarSQLRequest(t, ses, wire, COM_QUERY, []byte(
-			"set @a = 99, @new = @a + 1, @a = 100, @guard = 'invalid_json', @b = cast(@guard as json)"))
+			"set @a = 99, @new = @a + 1, @b = cast('invalid_json' as json)"))
 		require.Error(t, err)
 		gotA, err := ses.GetUserDefinedVar("a")
 		require.NoError(t, err)
@@ -68,11 +101,11 @@ func TestMultiAssignmentSetIssue34587(t *testing.T) {
 		require.Equal(t, wantB, *gotB)
 		_, err = ses.GetUserDefinedVar("new")
 		require.Error(t, err, "a failed SET must not create a new user variable")
-		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @b, '/', @guard)"), "original/4/{}")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @b)"), "7/4")
 
 		// The next statement starts with the real state and can still succeed.
-		scalarSQL(t, ses, wire, "set @a = 5, @new = @a + 1")
-		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @new, '/', @b)"), "5/6/4")
+		scalarSQL(t, ses, wire, "set @new = @a + 1, @a = 5")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select concat(@a, '/', @new, '/', @b)"), "5/8/4")
 	})
 
 	t.Run("mixed_session_assignment_error", func(t *testing.T) {
@@ -86,7 +119,7 @@ func TestMultiAssignmentSetIssue34587(t *testing.T) {
 		requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 8 and @@lock_wait_timeout = 18 and @b is null"), "1")
 
 		scalarSQL(t, ses, wire, "set session lock_wait_timeout = 19, @b = @@lock_wait_timeout, @a = @b + 1")
-		requireScalarText(t, scalarSQL(t, ses, wire, "select @a = 20 and @b = 19 and @@lock_wait_timeout = 19"), "1")
+		requireScalarText(t, scalarSQL(t, ses, wire, "select @a is null and @b = 19 and @@lock_wait_timeout = 19"), "1")
 	})
 }
 
