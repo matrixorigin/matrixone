@@ -43,6 +43,7 @@ HEADER_SIZE = 12
 CELL_VERSION = 1
 FORMAT_CODES = {"vecf8": 1, "vecf4": 2}
 BLOCK_SIZES = {"vecf8": 32, "vecf4": 16}
+MAX_ARRAY_DIMENSION = 65535  # pkg/container/types/array.go: MaxArrayDimension
 E4M3_MAX = 448.0
 E2M1_MAX = 6.0
 # 2^-126; a block scale below it is applied in float64 when decoding
@@ -212,6 +213,8 @@ def to_blocked(scales):
 def quantize(x, fmt: str) -> VecBlockBatch:
     """Quantize ``x`` ``[n, dim]`` to cells with MatrixOne's encoder rules.
 
+    An empty batch keeps its width. In both formats, ``dim`` must be in [1, 65535].
+
     vecf8: per 32 elements the smallest power-of-two scale ``s`` with ``448 * s >= amax``,
     elements rounded once to E4M3. vecf4: a per-vector global ``max|x| / 2688``, per 16
     elements the smallest UE4M3 scale ``s`` with ``6 * s * global >= amax``, elements rounded
@@ -224,9 +227,11 @@ def quantize(x, fmt: str) -> VecBlockBatch:
     x = torch.as_tensor(x).to(torch.float32)
     if x.dim() != 2:
         raise ValueError("x must be [n, dim]")
+    n, dim = x.shape
+    if not 1 <= dim <= MAX_ARRAY_DIMENSION:
+        raise ValueError(f"{fmt} dimension {dim} out of range [1, {MAX_ARRAY_DIMENSION}]")
     if not torch.isfinite(x).all():
         raise ValueError("x has a NaN or infinite value")
-    n, dim = x.shape
     block = BLOCK_SIZES[fmt]
     nb = scale_count(fmt, dim)
     xd = x.double()

@@ -63,11 +63,20 @@ def test_quantize_equals_matrixone():
 
 
 @pytest.mark.parametrize("fmt", ["vecf8", "vecf4"])
-def test_quantize_zero_rows(fmt):
-    batch = vecblock.quantize(torch.empty((0, 32)), fmt)
+@pytest.mark.parametrize("dim", [1, 32, 33, 65535])
+def test_quantize_zero_rows(fmt, dim):
+    batch = vecblock.quantize(torch.empty((0, dim)), fmt)
     assert len(batch) == 0
     assert batch.to_cells() == []
-    assert batch.to_float().shape == (0, 32)
+    assert batch.to_float().shape == (0, dim)
+
+
+@pytest.mark.parametrize("fmt", ["vecf8", "vecf4"])
+@pytest.mark.parametrize("rows", [0, 1])
+@pytest.mark.parametrize("dim", [0, 65536])
+def test_quantize_rejects_invalid_dimension(fmt, rows, dim):
+    with pytest.raises(ValueError, match="dimension"):
+        vecblock.quantize(torch.zeros((rows, dim)), fmt)
 
 
 def test_round_trip():
