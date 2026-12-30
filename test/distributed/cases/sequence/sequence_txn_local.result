@@ -22,8 +22,8 @@ begin;
 create database stl_dst clone stl_base;
 insert into stl_dst.t(v) values (99);
 data branch merge stl_br.t into stl_dst.t when conflict accept;
--- @regex("cannot find database", true)
-internal error: cannot find database 272714 (stl_dst) created_time at snapshot 1793250287795609000-1
+-- @regex("DATA BRANCH on a current table with uncommitted writes", true)
+not supported: DATA BRANCH on a current table with uncommitted writes; commit or roll back the transaction first
 select id, v from stl_dst.t order by id;
 ➤ id[-5,64,0]  ¦  v[4,32,0]  𝄀
 1  ¦  10  𝄀
@@ -55,8 +55,8 @@ begin;
 create database stl_dstr clone stl_base;
 insert into stl_dstr.t(v) values (97);
 data branch merge stl_br.t into stl_dstr.t when conflict accept;
--- @regex("cannot find database", true)
-internal error: cannot find database 272720 (stl_dstr) created_time at snapshot 1793250288171626000-1
+-- @regex("DATA BRANCH on a current table with uncommitted writes", true)
+not supported: DATA BRANCH on a current table with uncommitted writes; commit or roll back the transaction first
 rollback;
 show databases like 'stl_dstr';
 ➤ Database[12,5000,0]
