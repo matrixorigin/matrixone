@@ -1133,6 +1133,19 @@ func (tbl *txnTableDelegate) RenameAsReplacement(ctx context.Context, source eng
 	return tbl.origin.RenameAsReplacement(ctx, source)
 }
 
+// GetPhysicalWriteTableIDs returns the table IDs whose active workspace
+// entries belong to this relation. Combined current relations may route DML
+// to physical members rather than the logical root.
+func (tbl *txnTableDelegate) GetPhysicalWriteTableIDs(ctx context.Context) ([]uint64, error) {
+	if tbl == nil || tbl.origin == nil {
+		return nil, moerr.NewInternalError(ctx, "cannot establish physical write table membership: missing relation")
+	}
+	if tbl.combined.is {
+		return tbl.combined.tbl.physicalWriteTableIDs(ctx, tbl.origin.GetDBID(ctx), tbl.origin.GetTableID(ctx))
+	}
+	return tbl.origin.GetPhysicalWriteTableIDs(ctx)
+}
+
 func (tbl *txnTableDelegate) GetTableID(
 	ctx context.Context,
 ) uint64 {
