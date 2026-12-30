@@ -916,10 +916,10 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 				reportParallelScopeBuildCancellation(s, rawErr, err, normalized, queryCtx)
 			}
 			err = cleanupScopePipeline(pipeline.NewMerge(s.RootOp), s.Proc, c.isPrepare, err)
-			if edge := s.remoteWriteBackEdge; err == nil && edge != nil {
+			if edge := s.exclusiveParallelConnectorEdge; err == nil && edge != nil {
 				// The template Connector retired one sender. Reader construction
-				// was stopped before any copies could run, but the write-back
-				// Merge was already started with the full parallel sender count.
+				// stopped before any copies could run, but the receiver already
+				// expects the full parallel sender count.
 				for i := 1; i < edge.NilBatchCnt; i++ {
 					edge.SendEnd()
 				}

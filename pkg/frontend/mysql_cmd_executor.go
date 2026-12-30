@@ -184,6 +184,7 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	// set StatementID
 	var stmID uuid.UUID
 	var statement tree.Statement = nil
+	envStmt = redactUserSQLForLogging(ses, envStmt)
 	text := envStmt
 	if cw != nil {
 		copy(stmID[:], cw.GetUUID())
@@ -327,6 +328,13 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	ses.SetTStmt(stm)
 
 	return ctx, nil
+}
+
+func redactUserSQLForLogging(ses *Session, text string) string {
+	if !mysql.ContainsIdentified(text) {
+		return text
+	}
+	return mysql.RedactAccountPasswords(text, mysql.ParseSQLModeFlags(sessionSQLModeForParser(ses)))
 }
 
 func redactStatementTextForLogging(statement tree.Statement, text string) string {
@@ -2656,6 +2664,12 @@ func createPrepareStmtInSession(
 	stmt tree.Statement,
 	saveStmt tree.Statement,
 	sqlMode string) (*PrepareStmt, error) {
+	// MySQL rejects preparing user DDL with ER_UNSUPPORTED_PS. PDO uses
+	// this specific diagnostic to retry the statement via the text protocol.
+	switch saveStmt.(type) {
+	case *tree.CreateUser, *tree.AlterUser:
+		return nil, moerr.NewUnsupportedPS(execCtx.reqCtx)
+	}
 	if isTableMaintenanceStmt(saveStmt) {
 		return nil, moerr.NewUnsupportedPS(execCtx.reqCtx)
 	}
@@ -3078,6 +3092,35 @@ func handleAlterAccountConfig(ses FeSession, execCtx *ExecCtx, st *tree.AlterDat
 	return doAlterAccountConfig(execCtx.reqCtx, ses.(*Session), st)
 }
 
+// applyUserDDL validates the entire user list before changing any accounts.
+// These spellings select the existing password path. Report a translation
+// only if the DDL succeeded, and never claim support for a new wire plugin.
+func applyUserDDL(ctx context.Context, ses *Session, users []*tree.User, apply func() error) error {
+	var aliases []string
+	for _, u := range users {
+		auth := u.AuthOption
+		if auth == nil || auth.Plugin == nil {
+			continue
+		}
+		switch plugin := strings.ToLower(*auth.Plugin); plugin {
+		case AuthNativePassword:
+		case "caching_sha2_password", "sha256_password":
+			aliases = append(aliases, plugin)
+		default:
+			err := moerr.NewNotSupported(ctx, "authentication plugin in IDENTIFIED WITH")
+			return moerr.WithMySQLDiagnostic(err, moerr.ER_PLUGIN_IS_NOT_LOADED, moerr.MySQLDefaultSqlState)
+		}
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	for _, plugin := range aliases {
+		ses.AppendWarningDiagnostic(moerr.ER_WARN_LEGACY_SYNTAX_CONVERTED,
+			fmt.Sprintf("Authentication plugin '%s' was translated to '%s' for this statement", plugin, AuthNativePassword))
+	}
+	return nil
+}
+
 // handleCreateUser creates the user for the tenant
 func handleCreateUser(ses FeSession, execCtx *ExecCtx, st *tree.CreateUser) error {
 	tenant := ses.GetTenantInfo()
@@ -3111,8 +3154,10 @@ func handleCreateUser(ses FeSession, execCtx *ExecCtx, st *tree.CreateUser) erro
 		cu.Users = append(cu.Users, &v)
 	}
 
-	//step1 : create the user
-	return InitUser(execCtx.reqCtx, ses.(*Session), tenant, cu)
+	session := ses.(*Session)
+	return applyUserDDL(execCtx.reqCtx, session, st.Users, func() error {
+		return InitUser(execCtx.reqCtx, session, tenant, cu)
+	})
 }
 
 // handleDropUser drops the user for the tenant
@@ -3150,7 +3195,10 @@ func handleAlterUser(ses FeSession, execCtx *ExecCtx, st *tree.AlterUser) error 
 		}
 		au.Users = append(au.Users, u)
 	}
-	return doAlterUser(execCtx.reqCtx, ses.(*Session), au)
+	session := ses.(*Session)
+	return applyUserDDL(execCtx.reqCtx, session, st.Users, func() error {
+		return doAlterUser(execCtx.reqCtx, session, au)
+	})
 }
 
 // handleCreateRole creates the new role

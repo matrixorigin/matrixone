@@ -16,7 +16,9 @@ package compile
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 func broadcastJoinForcesOneCN(node *plan.Node, isEq bool) bool {
@@ -91,6 +93,69 @@ func (c *Compile) colocateBroadcastJoinInputs(probe, build []*Scope) ([]*Scope, 
 		return probe, build
 	}
 	return c.singleCoordinatorInput(probe), c.singleCoordinatorInput(build)
+}
+
+// A Merge attached to a remote probe runs inside the probe fragment. Its
+// ordinary input edges were built while the Merge still belonged to the
+// coordinator, so a scan that becomes local now has one End per scan copy.
+func (c *Compile) placeSingleProbeBroadcastBuild(probe, build *Scope) {
+	if probe.Magic != Remote || probe.ipAddrMatch(c.addr) {
+		return
+	}
+	worker := probe.NodeInfo
+	var producers map[*process.WaitRegister]int
+	var place func(*Scope)
+	place = func(scope *Scope) {
+		if scope.Magic != Merge {
+			return
+		}
+		if !scope.ipAddrMatch(worker.Addr) {
+			scope.NodeInfo.Id = worker.Id
+			scope.NodeInfo.Addr = worker.Addr
+			scope.NodeInfo.WorkState = worker.WorkState
+
+			for i, input := range scope.PreScopes {
+				if input.Magic != Remote {
+					continue
+				}
+				edge := directMergeConnectorEdge(scope, i)
+				if edge == nil {
+					continue
+				}
+				count := 1
+				if input.ipAddrMatch(worker.Addr) {
+					count = input.NodeInfo.Mcpu
+				}
+				if edge.NilBatchCnt == count {
+					continue
+				}
+				if producers == nil {
+					producers = countPipelineEdgeProducers(probe, build)
+				}
+				if producers[edge] == 1 {
+					edge.SetNilBatchCntForReuse(count)
+				}
+			}
+		}
+		for _, input := range scope.PreScopes {
+			place(input)
+		}
+	}
+	place(build)
+}
+
+// Merge inputs have positional registers. Dependencies such as a JoinMap
+// producer can be appended to PreScopes without adding another register.
+func directMergeConnectorEdge(merge *Scope, input int) *process.WaitRegister {
+	if merge.Proc == nil || input >= len(merge.Proc.Reg.MergeReceivers) {
+		return nil
+	}
+	conn, ok := merge.PreScopes[input].RootOp.(*connector.Connector)
+	edge := merge.Proc.Reg.MergeReceivers[input]
+	if !ok || conn.Reg != edge {
+		return nil
+	}
+	return edge
 }
 
 // Multi-probe broadcast dispatches build batches to a HashBuild on each probe

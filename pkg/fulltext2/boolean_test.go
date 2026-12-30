@@ -134,6 +134,8 @@ func TestBooleanGroupsLoaded(t *testing.T) {
 	t.Cleanup(func() { _ = loaded.dict.Close() })
 
 	require.ElementsMatch(t, []any{int64(1), int64(4)}, bquery(t, loaded, "+(lazy high) +fox"))
+	// A grouped phrase must preserve adjacency both when scored and when excluded.
+	require.ElementsMatch(t, []any{int64(2), int64(3)}, bquery(t, loaded, `+("brown fox" sleeps) -("fox jumps" "quick fox")`))
 	// {2,5} rank above {1,4}; order within each tied group is unspecified (see TestBooleanTilde).
 	got := bqueryOrdered(t, loaded, "fox ~jumps")
 	require.Len(t, got, 4)
@@ -143,7 +145,8 @@ func TestBooleanGroupsLoaded(t *testing.T) {
 
 // TestScanBoolean checks the top-level clause scanner directly.
 func TestScanBoolean(t *testing.T) {
-	got := scanBoolean(`+quick -"lazy dog" fox*`)
+	got, err := scanBoolean(`+quick -"lazy dog" fox*`)
+	require.NoError(t, err)
 	require.Len(t, got, 3)
 	require.Equal(t, rawClause{prefix: '+', text: "quick"}, got[0])
 	require.Equal(t, rawClause{prefix: '-', quoted: true, text: "lazy dog"}, got[1])
@@ -152,7 +155,8 @@ func TestScanBoolean(t *testing.T) {
 
 // TestScanBooleanGroups: nested groups and weight prefixes scan correctly.
 func TestScanBooleanGroups(t *testing.T) {
-	got := scanBoolean(`>quick +(lazy dog) ~jumps`)
+	got, err := scanBoolean(`>quick +(lazy dog) ~jumps`)
+	require.NoError(t, err)
 	require.Len(t, got, 3)
 	require.Equal(t, byte('>'), got[0].prefix)
 	require.Equal(t, "quick", got[0].text)

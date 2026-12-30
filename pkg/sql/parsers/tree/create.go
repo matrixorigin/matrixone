@@ -5575,8 +5575,10 @@ const (
 )
 
 type AccountIdentified struct {
-	Typ AccountIdentifiedOption
-	Str Expr
+	// Nil means IDENTIFIED BY. An explicitly empty plugin must not select the default.
+	Plugin *string
+	Typ    AccountIdentifiedOption
+	Str    Expr
 }
 
 func NewAccountIdentified(t AccountIdentifiedOption, s Expr) *AccountIdentified {
@@ -5592,10 +5594,16 @@ func (node *AccountIdentified) Format(ctx *FmtCtx) {
 
 	switch node.Typ {
 	case AccountIdentifiedByPassword:
+		ctx.WriteString(" identified")
+		if node.Plugin != nil {
+			ctx.WriteString(" with '")
+			ctx.WriteString(strings.ReplaceAll(*node.Plugin, "'", "''"))
+			ctx.WriteByte('\'')
+		}
 		if isParam {
-			ctx.WriteString(" identified by ?")
+			ctx.WriteString(" by ?")
 		} else {
-			ctx.WriteString(" identified by '******'")
+			ctx.WriteString(" by '******'")
 		}
 	case AccountIdentifiedByRandomPassword:
 		ctx.WriteString(" identified by random password")

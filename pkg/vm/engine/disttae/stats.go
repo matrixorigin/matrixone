@@ -1044,7 +1044,7 @@ func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey,
 	}
 
 	// Get table definition
-	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.readPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
 	if err != nil {
 		return err
 	}
@@ -1097,7 +1097,7 @@ func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay
 		return false, 0
 	}
 
-	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.readPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
 	if err != nil || tableDef == nil {
 		logutil.Errorf("cannot get table by ID %v, err: %v", key, err)
 		return false, 0
