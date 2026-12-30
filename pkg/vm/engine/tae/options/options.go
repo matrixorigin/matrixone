@@ -171,6 +171,9 @@ func (o *Options) FillDefaults(dirname string) *Options {
 	if o.CatalogCfg.GCInterval <= 0 {
 		o.CatalogCfg.GCInterval = DefaultCatalogGCInterval
 	}
+	if o.CatalogCfg.OpenTablesBudget <= 0 {
+		o.CatalogCfg.OpenTablesBudget = DefaultOpenTablesBudget
+	}
 
 	if o.GCCfg == nil {
 		o.GCCfg = new(GCCfg)

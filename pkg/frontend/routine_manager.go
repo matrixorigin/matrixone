@@ -67,6 +67,7 @@ type RoutineManager struct {
 }
 
 type AccountRoutineManager struct {
+	executionTxns     map[uint32]map[*executionAccountTxn]struct{}
 	ctx               context.Context
 	killQueueMu       sync.RWMutex
 	killIdQueue       map[int64]KillRecord
@@ -131,12 +132,14 @@ func (ar *AccountRoutineManager) EnKillQueue(tenantID int64, version uint64) {
 		return
 	}
 
-	KillRecord := NewKillRecord(time.Now(), version)
+	record := NewKillRecord(time.Now(), version)
 	ar.killQueueMu.Lock()
-	defer ar.killQueueMu.Unlock()
-	logutil.Infof("[set suspend] set account id %d, version %d to kill queue at time %v, ", tenantID, version, KillRecord.killTime)
-	ar.killIdQueue[tenantID] = KillRecord
-
+	if prev, ok := ar.killIdQueue[tenantID]; !ok || prev.version <= version {
+		ar.killIdQueue[tenantID] = record
+	}
+	ar.killQueueMu.Unlock()
+	logutil.Infof("[set suspend] set account id %d, version %d to kill queue at time %v, ", tenantID, version, record.killTime)
+	ar.retireExecutionAccount(uint32(tenantID), version)
 }
 
 func (ar *AccountRoutineManager) AlterRoutineStatue(tenantID int64, status string) {
@@ -517,6 +520,8 @@ func (rm *RoutineManager) KillRoutineConnections() {
 	accountId2RoutineMap := ar.deepCopyRoutineMap()
 
 	for account, killRecord := range tempKillQueue {
+		// Retry when the notification raced the end of a request or reset.
+		ar.retireExecutionAccount(uint32(account), killRecord.version)
 		if rtMap, ok := accountId2RoutineMap[account]; ok {
 			for rt, version := range rtMap {
 				if rt != nil && ((version+1)%math.MaxUint64)-1 <= killRecord.version {
