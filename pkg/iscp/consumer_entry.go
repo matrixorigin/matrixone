@@ -17,14 +17,8 @@ package iscp
 import (
 	"context"
 	"fmt"
-	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/cdc"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
-	"go.uber.org/zap"
 )
 
 const (
@@ -92,6 +86,9 @@ func (jobEntry *JobEntry) update(
 	if jobEntry.state == ISCPJobState_Error {
 		return
 	}
+	if jobStatus.LSN >= jobEntry.currentLSN {
+		jobEntry.idleWatermarkStale = false
+	}
 	// A job generation's stage only advances. Initialization can complete
 	// without changing the LSN or iteration state.
 	if jobEntry.stage < jobStatus.Stage {
@@ -114,50 +111,6 @@ func (jobEntry *JobEntry) update(
 
 func (jobEntry *JobEntry) isActiveAndCompleted() bool {
 	return jobEntry.dropAt == 0 && jobEntry.state == ISCPJobState_Completed
-}
-
-func (jobEntry *JobEntry) tryFlushWatermark(
-	ctx context.Context,
-	txn client.TxnOperator,
-	threshold time.Duration,
-) (bool, error) {
-	if !jobEntry.isActiveAndCompleted() ||
-		jobEntry.watermark.Physical()-jobEntry.persistedWatermark.Physical() < threshold.Nanoseconds() {
-		return false, nil
-	}
-	sql := cdc.CDCSQLBuilder.ISCPLogAdvanceWatermarkSQL(
-		jobEntry.tableInfo.accountID,
-		jobEntry.tableInfo.tableID,
-		jobEntry.jobName,
-		jobEntry.jobID,
-		jobEntry.watermark,
-		jobEntry.currentLSN,
-	)
-	result, err := ExecWithResult(
-		ctx,
-		sql,
-		jobEntry.tableInfo.exec.cnUUID,
-		txn,
-	)
-	if err != nil {
-		logutil.Error(
-			"ISCP-Task flush watermark failed",
-			zap.String("job", jobEntry.jobName),
-			zap.String("table", jobEntry.tableInfo.tableName),
-			zap.String("database", jobEntry.tableInfo.dbName),
-			zap.Uint64("tableID", jobEntry.tableInfo.tableID),
-			zap.Uint64("jobID", jobEntry.jobID),
-			zap.String("watermark", jobEntry.watermark.ToString()),
-			zap.String("persistedWatermark", jobEntry.persistedWatermark.ToString()),
-			zap.Error(err),
-		)
-		return false, err
-	}
-	defer result.Close()
-	if result.AffectedRows != 1 {
-		return false, moerr.NewInternalErrorNoCtxf("iscp flush watermark: update affected %d rows for job %s (id=%d), expected 1", result.AffectedRows, jobEntry.jobName, jobEntry.jobID)
-	}
-	return true, nil
 }
 
 func (jobEntry *JobEntry) StringLocked() string {

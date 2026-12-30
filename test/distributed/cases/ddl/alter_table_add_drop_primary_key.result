@@ -36,7 +36,7 @@ alter table pri02 add constraint primary key (col1);
 Duplicate entry '*' for key 'col1'
 show create table pri02;
 Table    Create Table
-pri02    CREATE TABLE `pri02` (\n  `col1` char(1) DEFAULT NULL,\n  `col2` bigint unsigned DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+pri02    CREATE TABLE `pri02` (\n  `col1` char(1) DEFAULT NULL,\n  `col2` bigint unsigned DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 show columns from pri02;
 Field    Type    Null    Key    Default    Extra
 col1    char(1)    YES        null
@@ -57,7 +57,7 @@ a    327349284903284032
 alter table pri03 add constraint primary key (col1);
 show create table pri03;
 Table    Create Table
-pri03    CREATE TABLE `pri03` (\n  `col1` char(1) NOT NULL,\n  `col2` bigint unsigned DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+pri03    CREATE TABLE `pri03` (\n  `col1` char(1) NOT NULL,\n  `col2` bigint unsigned DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 show columns from pri03;
 Field    Type    Null    Key    Default    Extra
 col1    char(1)    NO    PRI    null
@@ -81,7 +81,7 @@ alter table pri04 add constraint primary key (col1);
 Column 'col1' cannot be null
 show create table pri04;
 Table    Create Table
-pri04    CREATE TABLE `pri04` (\n  `col1` varchar(100) DEFAULT NULL,\n  `col2` float DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+pri04    CREATE TABLE `pri04` (\n  `col1` varchar(100) DEFAULT NULL,\n  `col2` float DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 show columns from pri04;
 Field    Type    Null    Key    Default    Extra
 col1    varchar(100)    YES        null
@@ -225,7 +225,7 @@ col1    col2
 alter table pri10 add constraint primary key (col1, col2);
 show create table pri10;
 Table    Create Table
-pri10    CREATE TABLE `pri10` (\n  `col1` int NOT NULL,\n  `col2` char(1) NOT NULL,\n  PRIMARY KEY (`col1`,`col2`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+pri10    CREATE TABLE `pri10` (\n  `col1` int NOT NULL,\n  `col2` char(1) NOT NULL,\n  PRIMARY KEY (`col1`,`col2`)\n) DEFAULT CHARACTER SET utf8mb4
 show columns from pri10;
 Field    Type    Null    Key    Default    Extra
 col1    int    NO    PRI    null
@@ -253,7 +253,7 @@ alter table pri11 add constraint primary key (col1, col2);
 Multiple primary key defined
 show create table pri11;
 Table    Create Table
-pri11    CREATE TABLE `pri11` (\n  `col1` int NOT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` char(1) DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+pri11    CREATE TABLE `pri11` (\n  `col1` int NOT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` char(1) DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 show columns from pri11;
 Field    Type    Null    Key    Default    Extra
 col1    int    NO    PRI    null
@@ -362,7 +362,7 @@ drop table if exists droppri02;
 create table droppri02 (col1 int auto_increment, col2 decimal, col3 char, col4 varchar not null, col5 float, primary key (col1, col2, col3));
 show create table droppri02;
 Table    Create Table
-droppri02    CREATE TABLE `droppri02` (\n  `col1` int NOT NULL AUTO_INCREMENT,\n  `col2` decimal(38,0) NOT NULL,\n  `col3` char(1) NOT NULL,\n  `col4` varchar(65535) NOT NULL,\n  `col5` float DEFAULT NULL,\n  PRIMARY KEY (`col1`,`col2`,`col3`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+droppri02    CREATE TABLE `droppri02` (\n  `col1` int NOT NULL AUTO_INCREMENT,\n  `col2` decimal(38,0) NOT NULL,\n  `col3` char(1) NOT NULL,\n  `col4` varchar(65535) NOT NULL,\n  `col5` float DEFAULT NULL,\n  PRIMARY KEY (`col1`,`col2`,`col3`)\n) DEFAULT CHARACTER SET utf8mb4
 show columns from droppri02;
 Field    Type    Null    Key    Default    Extra
 col1    int    NO    PRI    null    auto_increment
@@ -373,7 +373,7 @@ col5    float(0)    YES        null
 alter table droppri02 drop primary key;
 show create table droppri02;
 Table    Create Table
-droppri02    CREATE TABLE `droppri02` (\n  `col1` int NOT NULL AUTO_INCREMENT,\n  `col2` decimal(38,0) NOT NULL,\n  `col3` char(1) NOT NULL,\n  `col4` varchar(65535) NOT NULL,\n  `col5` float DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+droppri02    CREATE TABLE `droppri02` (\n  `col1` int NOT NULL AUTO_INCREMENT,\n  `col2` decimal(38,0) NOT NULL,\n  `col3` char(1) NOT NULL,\n  `col4` varchar(65535) NOT NULL,\n  `col5` float DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 show columns from droppri02;
 Field    Type    Null    Key    Default    Extra
 col1    int    NO        null    auto_increment
@@ -387,7 +387,7 @@ create table prepare01(col1 int primary key , col2 char);
 insert into prepare01 values (1,'a'),(2,'b'),(3,'c');
 show create table prepare01;
 Table    Create Table
-prepare01    CREATE TABLE `prepare01` (\n  `col1` int NOT NULL,\n  `col2` char(1) DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+prepare01    CREATE TABLE `prepare01` (\n  `col1` int NOT NULL,\n  `col2` char(1) DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 show columns from prepare01;
 Field    Type    Null    Key    Default    Extra
 col1    int    NO    PRI    null
@@ -396,7 +396,7 @@ prepare s1 from 'alter table prepare01 drop primary key';
 execute s1;
 show create table prepare01;
 Table    Create Table
-prepare01    CREATE TABLE `prepare01` (\n  `col1` int NOT NULL,\n  `col2` char(1) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+prepare01    CREATE TABLE `prepare01` (\n  `col1` int NOT NULL,\n  `col2` char(1) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 show columns from prepare01;
 Field    Type    Null    Key    Default    Extra
 col1    int    NO        null
@@ -405,7 +405,7 @@ prepare s2 from 'alter table prepare01 add constraint primary key(col2) ';
 execute s2;
 show create table prepare01;
 Table    Create Table
-prepare01    CREATE TABLE `prepare01` (\n  `col1` int NOT NULL,\n  `col2` char(1) NOT NULL,\n  PRIMARY KEY (`col2`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+prepare01    CREATE TABLE `prepare01` (\n  `col1` int NOT NULL,\n  `col2` char(1) NOT NULL,\n  PRIMARY KEY (`col2`)\n) DEFAULT CHARACTER SET utf8mb4
 show columns from prepare01;
 Field    Type    Null    Key    Default    Extra
 col1    int    NO        null
@@ -432,7 +432,7 @@ use alter_table_add_drop_primary_key;
 alter table test01 add constraint primary key(col1);
 show create table test01;
 Table    Create Table
-test01    CREATE TABLE `test01` (\n  `col1` int NOT NULL,\n  `col2` varchar(10) DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+test01    CREATE TABLE `test01` (\n  `col1` int NOT NULL,\n  `col2` varchar(10) DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 show columns from test01;
 Field    Type    Null    Key    Default    Extra
 col1    int    NO    PRI    null
@@ -440,14 +440,14 @@ col2    varchar(10)    YES        null
 alter table test01 drop primary key;
 show create table test01;
 Table    Create Table
-test01    CREATE TABLE `test01` (\n  `col1` int NOT NULL,\n  `col2` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+test01    CREATE TABLE `test01` (\n  `col1` int NOT NULL,\n  `col2` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 show columns from test01;
 Field    Type    Null    Key    Default    Extra
 col1    int    NO        null
 col2    varchar(10)    YES        null
 show create table test01;
 Table    Create Table
-test01    CREATE TABLE `test01` (\n  `col1` int NOT NULL,\n  `col2` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+test01    CREATE TABLE `test01` (\n  `col1` int NOT NULL,\n  `col2` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 show columns from test01;
 Field    Type    Null    Key    Default    Extra
 col1    int    NO        null
@@ -471,7 +471,7 @@ alter table mix01 rename column col2new to newnewCol2, drop primary key;
 Unknown column 'col2new' in 'mix01'
 show create table mix01;
 Table    Create Table
-mix01    CREATE TABLE `mix01` (\n  `newnewCol2` double DEFAULT NULL,\n  `newCol3` char(1) DEFAULT NULL,\n  `col1` float NOT NULL,\n  `col5` int DEFAULT NULL,\n  `col4` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mix01    CREATE TABLE `mix01` (\n  `newnewCol2` double DEFAULT NULL,\n  `newCol3` char(1) DEFAULT NULL,\n  `col1` float NOT NULL,\n  `col5` int DEFAULT NULL,\n  `col4` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 delete from mix01 where newnewcol2 = 2;
 update mix01 set newnewcol2 = 8290432.324 where newcol3 = 'd';
 select * from mix01;
@@ -479,7 +479,7 @@ newnewcol2    newcol3    col1    col5    col4
 8290432.324    d    2.0    null    3289u3ji2dff43
 show create table mix01;
 Table    Create Table
-mix01    CREATE TABLE `mix01` (\n  `newnewCol2` double DEFAULT NULL,\n  `newCol3` char(1) DEFAULT NULL,\n  `col1` float NOT NULL,\n  `col5` int DEFAULT NULL,\n  `col4` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mix01    CREATE TABLE `mix01` (\n  `newnewCol2` double DEFAULT NULL,\n  `newCol3` char(1) DEFAULT NULL,\n  `col1` float NOT NULL,\n  `col5` int DEFAULT NULL,\n  `col4` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 show columns from mix01;
 Field    Type    Null    Key    Default    Extra
 newnewCol2    double(0)    YES        null
