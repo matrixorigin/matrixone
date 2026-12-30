@@ -17,7 +17,6 @@ package proxy
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
 
 	"github.com/petermattis/goid"
@@ -229,8 +228,8 @@ const (
 
 // clusterRefresh limits the refreshes that connections without a CN ask for.
 type clusterRefresh struct {
-	sync.Mutex
-	done time.Time // end of the last one
+	running chan struct{} // holds an element during a refresh
+	done    time.Time     // end of the last one
 }
 
 // refreshCluster gets the CN servers from HAKeeper again, unless that has just
@@ -241,8 +240,12 @@ func (r *router) refreshCluster(ctx context.Context) {
 		return
 	}
 	started := time.Now()
-	r.refresh.Lock()
-	defer r.refresh.Unlock()
+	select {
+	case r.refresh.running <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-r.refresh.running }()
 	if started.Sub(r.refresh.done) < clusterRefreshInterval {
 		return
 	}
@@ -309,6 +312,7 @@ func newRouter(
 	rt := &router{
 		rebalancer: r,
 		moCluster:  mc,
+		refresh:    clusterRefresh{running: make(chan struct{}, 1)},
 		sqlRouter:  sqlRouter,
 		test:       test,
 	}
