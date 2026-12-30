@@ -454,7 +454,6 @@ func (db *DB) Close() error {
 		db.DiskCleaner.Stop()
 		err = errors.Join(err, db.Wal.Close())
 		db.Runtime.TransferTable.Close()
-		db.usageMemo.Clear()
 		db.Runtime.TmpFS.Close(context.Background())
 		db.Runtime.VectorPool.Small.Close()
 		db.Runtime.VectorPool.Transient.Close()

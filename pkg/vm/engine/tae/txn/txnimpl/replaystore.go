@@ -128,7 +128,7 @@ func (store *replayTxnStore) registerPreparedDMLTables(txn txnif.AsyncTxn) {
 			}
 			panic(err)
 		}
-		table, err := db.GetTableEntryByID(record.ID)
+		table, err := store.catalog.GetReplayTable(db, "", record.ID)
 		if err != nil {
 			// Keep replay idempotent for tables removed by the checkpoint.
 			if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
@@ -374,15 +374,15 @@ func (store *replayTxnStore) ensureReplayAObject(
 	if err != nil {
 		return
 	}
+	table, err := store.catalog.GetReplayTable(database, "", id.TableID)
+	if err != nil {
+		return
+	}
 	obj, err = database.GetObjectEntryByID(id, isTombstone)
 	if err == nil {
 		return
 	}
 	if !moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
-		return
-	}
-	table, err := database.GetTableEntryByID(id.TableID)
-	if err != nil {
 		return
 	}
 	stats := objectio.NewObjectStatsWithObjectID(id.ObjectID(), true, isTombstone, false)
