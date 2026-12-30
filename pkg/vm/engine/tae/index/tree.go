@@ -15,6 +15,7 @@
 package index
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -100,6 +101,15 @@ func (art *simpleARTMap) Search(key []byte) ([]uint32, error) {
 	}
 	positions := v.(Positions)
 	return positions, nil
+}
+
+func (m *simpleARTMap) SearchPrefix(prefix []byte, visit func(rows []uint32)) {
+	m.tree.ForEachPrefix(prefix, func(node art.Node) bool {
+		if node.Kind() == art.Leaf && bytes.HasPrefix(node.Key(), prefix) {
+			visit(node.Value().(Positions))
+		}
+		return true
+	})
 }
 
 func (art *simpleARTMap) String() string {
