@@ -16,11 +16,18 @@ package iscp
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -607,4 +614,143 @@ func TestGetJobSpecsPermanentErrorFailsWhenFlushReturnsError(t *testing.T) {
 	)
 	require.Error(t, err)
 	require.False(t, isPermanentError(err))
+}
+
+func TestSharedIterationClaimAfterRetirement(t *testing.T) {
+	for _, kind := range []ConsumerType{ConsumerType_IndexSync, ConsumerType_CNConsumer} {
+		for _, retired := range []int{0, 1} {
+			t.Run(fmt.Sprintf("consumer=%d/retired=%d", kind, retired), func(t *testing.T) {
+				testSharedIterationClaimAfterRetirement(t, kind, retired)
+			})
+		}
+	}
+}
+
+func testSharedIterationClaimAfterRetirement(t *testing.T, kind ConsumerType, retired int) {
+	ctx := t.Context()
+	def := makeEvolvedCompositePKTableDef()
+	def.Indexes = []*plan.IndexDef{{IndexName: "idx", IndexAlgo: testDeadlockAlgo, TableExist: true}}
+	spec := &JobSpec{
+		ConsumerInfo: ConsumerInfo{ConsumerType: int8(kind), IndexName: "idx",
+			SrcTable: TableInfo{DBName: "db", TableName: def.Name, TableID: def.TblId}},
+		TriggerSpec: TriggerSpec{JobType: TriggerType_Default},
+	}
+	exec := newRuntimeTestExecutor()
+	table := NewTableEntry(exec, 0, 1, def.TblId, "db", def.Name)
+	exec.setTable(table)
+	wm, to := types.BuildTS(100, 0), types.BuildTS(200, 0)
+	for i, name := range []string{"a", "b"} {
+		_, err := table.AddOrUpdateSinker(ctx, name, spec, &JobStatus{LSN: 5, Stage: JobStage_Running},
+			uint64(i+1), wm, ISCPJobState_Completed, 0)
+		require.NoError(t, err)
+	}
+	iters, _ := table.getCandidate()
+	require.Len(t, iters, 1)
+	iter := iters[0]
+	require.Len(t, iter.jobNames, 2)
+	iter.toTS = to
+	require.NoError(t, table.markIterationPending(iter))
+	// Pick by position after scheduling, independently of map iteration order.
+	live := 1 - retired
+	liveName, liveID := iter.jobNames[live], iter.jobIDs[live]
+
+	ctrl := gomock.NewController(t)
+	eng, txns := mock_frontend.NewMockEngine(ctrl), mock_frontend.NewMockTxnClient(ctrl)
+	db, rel := mock_frontend.NewMockDatabase(ctrl), mock_frontend.NewMockRelation(ctrl)
+	read, claim, settlement := &iscpTxnForTest{}, &iscpTxnForTest{}, &iscpTxnForTest{}
+	eng.EXPECT().LatestLogtailAppliedTime().Return(timestamp.Timestamp{}).AnyTimes()
+	eng.EXPECT().New(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	for _, txn := range []*iscpTxnForTest{read, claim, settlement} {
+		txns.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(txn, nil)
+	}
+	eng.EXPECT().Database(gomock.Any(), "db", read).Return(db, nil)
+	db.EXPECT().Relation(gomock.Any(), def.Name, nil).Return(rel, nil)
+	rel.EXPECT().CopyTableDef(gomock.Any()).Return(def).Times(3)
+	rel.EXPECT().GetTableID(gomock.Any()).Return(def.TblId)
+	rel.EXPECT().CollectChanges(gomock.Any(), wm.Next(), to, false, nil).Return(nil, nil)
+	sid := t.Name()
+	rt := moruntime.DefaultRuntime()
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, executor.SQLExecutor(targetDDLExecutor{}))
+	moruntime.SetupServiceBasedRuntime(sid, rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(sid, rt) })
+
+	oldSpecs, oldExec := GetJobSpecs, ExecWithResult
+	t.Cleanup(func() { GetJobSpecs, ExecWithResult = oldSpecs, oldExec })
+	GetJobSpecs = func(context.Context, string, client.TxnClient, engine.Engine, client.TxnOperator,
+		uint32, uint64, []string, []uint64, types.TS, []*JobStatus, []uint64,
+	) ([]*JobSpec, []*JobStatus, []types.TS, error) {
+		prev := []*JobStatus{
+			{LSN: 5, Stage: JobStage_Running, ErrorCode: 7},
+			{LSN: 5, Stage: JobStage_Running, ErrorCode: 7},
+		}
+		return []*JobSpec{spec, spec}, prev, []types.TS{wm, wm}, nil
+	}
+	var settled bool
+	ExecWithResult = func(_ context.Context, sql, _ string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+		require.Contains(t, sql, "drop_at IS NULL")
+		require.Contains(t, sql, "JSON_EXTRACT(job_status, '$.LSN') = '5'")
+		require.NotContains(t, sql, "watermark =")
+		if txn == claim {
+			require.Contains(t, sql, "SET job_state = 2,")
+		} else {
+			require.Same(t, settlement, txn)
+			require.True(t, claim.rolledBack)
+			require.Contains(t, sql, "SET job_state = 3,")
+			require.Contains(t, sql, `"LSN":6`)
+			require.Contains(t, sql, `"ErrorCode":7`)
+		}
+		if strings.Contains(sql, "job_name = '"+iter.jobNames[retired]+"'") {
+			return executor.Result{}, nil
+		}
+		require.Contains(t, sql, "job_name = '"+liveName+"'")
+		require.Contains(t, sql, fmt.Sprintf("job_id = %d ", liveID))
+		settled = txn == settlement
+		return executor.Result{AffectedRows: 1}, nil
+	}
+	w := worker{ctx: ctx, exec: exec, cnUUID: sid, cnEngine: eng, cnTxnClient: txns}
+	w.onItem(iter)
+	require.True(t, claim.rolledBack)
+	require.False(t, claim.committed)
+	require.True(t, settled && settlement.committed, "live peer must receive a replayable Completed status")
+
+	// Replay retirement and settlement. The next claim must cover the same
+	// changes, with a fresh LSN that fences any delayed status write.
+	_, err := table.AddOrUpdateSinker(ctx, iter.jobNames[retired], spec, &JobStatus{LSN: 5, Stage: JobStage_Running},
+		iter.jobIDs[retired], wm, ISCPJobState_Completed, 1)
+	require.NoError(t, err)
+	_, err = table.AddOrUpdateSinker(ctx, liveName, spec, &JobStatus{LSN: 6, Stage: JobStage_Running},
+		liveID, wm, ISCPJobState_Completed, 0)
+	require.NoError(t, err)
+	next, _ := table.getCandidate()
+	require.Len(t, next, 1)
+	require.Equal(t, []string{liveName}, next[0].jobNames)
+	require.Equal(t, []uint64{7}, next[0].lsn)
+	require.Equal(t, wm.Next(), next[0].fromTS)
+	require.NoError(t, table.markIterationPending(next[0]))
+
+	// The live peer can claim the retry and publish its tail at that LSN.
+	reclaim, output := &iscpTxnForTest{}, &iscpTxnForTest{}
+	txns.EXPECT().New(gomock.Any(), gomock.Any(), gomock.Any()).Return(reclaim, nil)
+	ExecWithResult = func(_ context.Context, sql, _ string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
+		require.Contains(t, sql, "job_name = '"+liveName+"'")
+		require.Contains(t, sql, fmt.Sprintf("job_id = %d ", liveID))
+		if txn == reclaim {
+			require.Contains(t, sql, "SET job_state = 2,")
+			require.Contains(t, sql, "JSON_EXTRACT(job_status, '$.LSN') = '6'")
+		} else {
+			require.Same(t, output, txn)
+			require.True(t, reclaim.committed)
+			require.Contains(t, sql, "JSON_EXTRACT(job_status, '$.LSN') = '7'")
+			require.Contains(t, sql, "drop_at IS NULL AND job_state = 2")
+			require.Contains(t, sql, "watermark = '"+to.ToString()+"'")
+		}
+		return executor.Result{AffectedRows: 1}, nil
+	}
+	status := &JobStatus{Stage: JobStage_Running, From: next[0].fromTS, To: to}
+	require.NoError(t, FlushJobStatusOnIterationState(ctx, sid, eng, txns, 0, def.TblId,
+		next[0].jobNames, next[0].jobIDs, next[0].lsn, []*JobStatus{status}, nil, ISCPJobState_Running, []uint64{6}))
+	r := NewDataRetriever(ctx, 0, def.TblId, liveName, liveID, status, next[0].lsn[0], ISCPDataType_Tail)
+	defer r.Close()
+	require.NoError(t, finishISCPTransaction(ctx, output, r.UpdateWatermark(ctx, sid, output)))
+	require.True(t, output.committed)
 }
