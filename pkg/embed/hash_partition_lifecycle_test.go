@@ -358,6 +358,24 @@ func TestHashKeyPartitionGrowthBranchLineageWire(t *testing.T) {
 }
 
 func TestHashKeyPartitionGrowthBranchLineageRollbackWire(t *testing.T) {
+	// An earlier test may own the active fault map. Preserve it in that case.
+	if !fault.Status() {
+		t.Run("fault_initially_disabled", func(t *testing.T) {
+			runHashKeyPartitionGrowthBranchLineageRollbackWire(t)
+			require.False(t, fault.Status())
+		})
+	}
+	t.Run("fault_already_enabled", func(t *testing.T) {
+		if fault.Enable() {
+			defer fault.Disable()
+		}
+		require.True(t, fault.Status())
+		runHashKeyPartitionGrowthBranchLineageRollbackWire(t)
+		require.True(t, fault.Status())
+	})
+}
+
+func runHashKeyPartitionGrowthBranchLineageRollbackWire(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		db, ctx := partitionLifecycleDB(t, cluster)
 		exec := func(stmt string) { partitionLifecycleExec(t, ctx, db, stmt) }
@@ -377,10 +395,21 @@ func TestHashKeyPartitionGrowthBranchLineageRollbackWire(t *testing.T) {
 		const injected = "partition lineage snapshot write rejected"
 		const resize = "alter table " + schema + ".forked add partition partitions 1"
 		func() {
-			require.True(t, fault.Enable())
-			defer fault.Disable()
+			if fault.Enable() {
+				defer fault.Disable()
+			}
 			require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNWorkspaceWriteTargetTable, ":::", "echo", int64(snapshotID), "", false))
+			defer func() {
+				removed, err := fault.RemoveFaultPoint(ctx, objectio.FJ_CNWorkspaceWriteTargetTable)
+				assert.NoError(t, err)
+				assert.True(t, removed)
+			}()
 			require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNWorkspaceWriteFailed, ":::", "echo", 0, injected, false))
+			defer func() {
+				removed, err := fault.RemoveFaultPoint(ctx, objectio.FJ_CNWorkspaceWriteFailed)
+				assert.NoError(t, err)
+				assert.True(t, removed)
+			}()
 			_, err := db.ExecContext(ctx, resize)
 			require.ErrorContains(t, err, injected)
 		}()
