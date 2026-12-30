@@ -160,3 +160,70 @@ select json_schema_validation_report('{"$ref":"#/$defs/value","$defs":{"value":{
 
 -- Reachable reference expansion counts evaluation edges, not definition storage edges.
 select json_schema_valid('{"$ref":"#/definitions/d14","definitions":{"d0":{"type":"integer"},"d1":{"allOf":[{"$ref":"#/definitions/d0"},{"$ref":"#/definitions/d0"}]},"d2":{"allOf":[{"$ref":"#/definitions/d1"},{"$ref":"#/definitions/d1"}]},"d3":{"allOf":[{"$ref":"#/definitions/d2"},{"$ref":"#/definitions/d2"}]},"d4":{"allOf":[{"$ref":"#/definitions/d3"},{"$ref":"#/definitions/d3"}]},"d5":{"allOf":[{"$ref":"#/definitions/d4"},{"$ref":"#/definitions/d4"}]},"d6":{"allOf":[{"$ref":"#/definitions/d5"},{"$ref":"#/definitions/d5"}]},"d7":{"allOf":[{"$ref":"#/definitions/d6"},{"$ref":"#/definitions/d6"}]},"d8":{"allOf":[{"$ref":"#/definitions/d7"},{"$ref":"#/definitions/d7"}]},"d9":{"allOf":[{"$ref":"#/definitions/d8"},{"$ref":"#/definitions/d8"}]},"d10":{"allOf":[{"$ref":"#/definitions/d9"},{"$ref":"#/definitions/d9"}]},"d11":{"allOf":[{"$ref":"#/definitions/d10"},{"$ref":"#/definitions/d10"}]},"d12":{"allOf":[{"$ref":"#/definitions/d11"},{"$ref":"#/definitions/d11"}]},"d13":{"allOf":[{"$ref":"#/definitions/d12"},{"$ref":"#/definitions/d12"}]},"d14":{"allOf":[{"$ref":"#/definitions/d13"},{"$ref":"#/definitions/d13"}]}}}', '1') as reachable_budget;
+
+-- Issue #36458: exact 64-bit integer vs DOUBLE equality in enum and uniqueItems
+select json_schema_valid('{"enum":[9223372036854775807]}', '9223372036854775806');
+select json_schema_valid('{"enum":[9223372036854775807]}', '9223372036854775807');
+select json_schema_valid('{"enum":[18446744073709551615]}', '18446744073709551614');
+select json_schema_valid('{"enum":[18446744073709551615]}', '18446744073709551615');
+select json_schema_valid('{"enum":[-9223372036854775808]}', '-9223372036854775807');
+select json_schema_valid('{"enum":[9007199254740993]}', '9007199254740994');
+select json_schema_valid('{"enum":[36028797018963968.0]}', '36028797018963968');
+select json_schema_valid('{"enum":[0]}', '-0.0');
+select json_schema_valid('{"enum":[0]}', '-0');
+select json_schema_valid('{"type":"array","uniqueItems":true}', '[9223372036854775807, 9223372036854775806]');
+select json_schema_valid('{"type":"array","uniqueItems":true}', '[9223372036854775807, 9223372036854775807]');
+select json_schema_valid('{"type":"array","uniqueItems":true}', '[18446744073709551615, 18446744073709551614]');
+select json_schema_valid('{"type":"array","uniqueItems":true}', '[36028797018963968, 36028797018963968.0]');
+select json_schema_valid('{"type":"array","uniqueItems":true}', '[0, -0.0]');
+select json_schema_validation_report('{"type":"array","uniqueItems":true}', '[9223372036854775807, 9223372036854775807]');
+
+-- Issue #30779: integer token check and multipleOf semantics (MySQL 8.0.45)
+select json_schema_valid('{"type":"integer"}', '1.0');
+select json_schema_valid('{"type":"integer"}', '1e20');
+select json_schema_valid('{"type":"integer"}', '1');
+select json_schema_valid('{"type":"number","multipleOf":0.1}', '0.3');
+select json_schema_valid('{"type":"number","multipleOf":0.01}', '1.23');
+
+-- Issue #30780: malformed Draft 4 keyword values ignored per MySQL 8.0.45
+select json_schema_valid('{"type":"string","minLength":"abc"}', '"x"');
+select json_schema_valid('{"type":"string","pattern":"["}', '"abc"');
+select json_schema_valid('{"allOf":[]}', '1');
+select json_schema_valid('{"not":123}', '1');
+select json_schema_validation_report('{"not":123}', '1');
+
+-- Issue #30787: ECMAScript lookahead and backreferences in pattern and patternProperties
+select json_schema_valid('{"type":"string","pattern":"^(?=.*[A-Z])(?=.*[0-9]).{6,}$"}', '"Abc123"');
+select json_schema_valid('{"type":"string","pattern":"^(?=.*[A-Z])(?=.*[0-9]).{6,}$"}', '"abcdef"');
+select json_schema_valid('{"type":"string","pattern":"^([a-z]+)-\\\\1$"}', '"ab-ab"');
+select json_schema_valid('{"type":"string","pattern":"^([a-z]+)-\\\\1$"}', '"ab-cd"');
+select json_schema_valid('{"type":"object","patternProperties":{"^(?=a).*":{"type":"integer"}}}', '{"abc":1,"def":"ok"}');
+select json_schema_valid('{"type":"object","patternProperties":{"^(?=a).*":{"type":"integer"}}}', '{"abc":"bad"}');
+
+-- Issue #30789: MySQL 8.0.45 structured validation report pointers and keywords
+select json_schema_validation_report('{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false}', '{"a":1,"b":2}');
+select json_schema_validation_report('{"type":"object","properties":{"a":{"type":"string"}},"patternProperties":{"^a":{"type":"integer"}}}', '{"a":"x"}');
+select json_schema_validation_report('{"type":"object","dependencies":{"a":["b"]}}', '{"a":1}');
+
+-- Persisted expressions: CTAS, CHECK constraint, generated columns (STORED/VIRTUAL), and view
+drop view if exists json_schema_v;
+drop table if exists json_schema_ctas;
+drop table if exists json_schema_persisted;
+create table json_schema_persisted (
+    id int primary key,
+    doc json,
+    is_valid bool generated always as (json_schema_valid('{"type":"object","properties":{"n":{"enum":[9223372036854775807]}},"required":["n"]}', doc)) stored,
+    is_valid_v bool generated always as (json_schema_valid('{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}', doc)) virtual,
+    key idx_is_valid (is_valid),
+    constraint chk_doc_obj check (json_schema_valid('{"type":"object"}', doc))
+);
+insert into json_schema_persisted (id, doc) values (1, '{"n":9223372036854775807}'), (2, '{"n":9223372036854775806}');
+select id, is_valid, is_valid_v from json_schema_persisted order by id;
+select id from json_schema_persisted where is_valid = true order by id;
+create table json_schema_ctas as select id, json_schema_valid('{"type":"object","properties":{"n":{"enum":[9223372036854775807]}}}', doc) as ok, json_schema_validation_report('{"type":"object","properties":{"n":{"enum":[9223372036854775807]}}}', doc) as rep from json_schema_persisted order by id;
+select id, ok, rep from json_schema_ctas order by id;
+create view json_schema_v as select id, json_schema_valid('{"type":"object","properties":{"n":{"enum":[9223372036854775807]}}}', doc) as ok from json_schema_persisted;
+select id, ok from json_schema_v order by id;
+drop view json_schema_v;
+drop table json_schema_ctas;
+drop table json_schema_persisted;

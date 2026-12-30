@@ -1,0 +1,750 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package function
+
+import (
+	"encoding/binary"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/internal/jsonschema"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/internal/regexp2"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+func TestJsonSchemaIssue36458LargeIntegerMatrix(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	type testCase struct {
+		name      string
+		schema    string
+		doc       string
+		valid     bool
+		reportErr string // non-empty when valid == false
+	}
+	cases := []testCase{
+		{
+			name:      "enum int64 max vs max-1",
+			schema:    `{"enum":[9223372036854775807]}`,
+			doc:       `9223372036854775806`,
+			valid:     false,
+			reportErr: `{"document-location":"#","reason":"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'","schema-failed-keyword":"enum","schema-location":"#","valid":false}`,
+		},
+		{
+			name:   "enum int64 exact match",
+			schema: `{"enum":[9223372036854775807]}`,
+			doc:    `9223372036854775807`,
+			valid:  true,
+		},
+		{
+			name:      "enum uint64 max vs max-1",
+			schema:    `{"enum":[18446744073709551615]}`,
+			doc:       `18446744073709551614`,
+			valid:     false,
+			reportErr: `{"document-location":"#","reason":"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'","schema-failed-keyword":"enum","schema-location":"#","valid":false}`,
+		},
+		{
+			name:   "enum uint64 exact match",
+			schema: `{"enum":[18446744073709551615]}`,
+			doc:    `18446744073709551615`,
+			valid:  true,
+		},
+		{
+			name:      "enum int64 min vs min+1",
+			schema:    `{"enum":[-9223372036854775808]}`,
+			doc:       `-9223372036854775807`,
+			valid:     false,
+			reportErr: `{"document-location":"#","reason":"The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'","schema-failed-keyword":"enum","schema-location":"#","valid":false}`,
+		},
+		{
+			name:   "enum 2^53+1 vs 2^53+2 distinct",
+			schema: `{"enum":[9007199254740993]}`,
+			doc:    `9007199254740994`,
+			valid:  false,
+		},
+		{
+			name:   "enum 2^55 int matches 2^55 double",
+			schema: `{"enum":[36028797018963968.0]}`,
+			doc:    `36028797018963968`,
+			valid:  true,
+		},
+		{
+			name:   "enum 2^60 int matches 2^60 double",
+			schema: `{"enum":[1152921504606846976.0]}`,
+			doc:    `1152921504606846976`,
+			valid:  true,
+		},
+		{
+			name:   "enum negative zero double does not equal int 0",
+			schema: `{"enum":[0]}`,
+			doc:    `-0.0`,
+			valid:  false,
+		},
+		{
+			name:   "enum negative zero int equals int 0",
+			schema: `{"enum":[0]}`,
+			doc:    `-0`,
+			valid:  true,
+		},
+		{
+			name:   "uniqueItems distinct int64 near max",
+			schema: `{"type":"array","uniqueItems":true}`,
+			doc:    `[9223372036854775807, 9223372036854775806]`,
+			valid:  true,
+		},
+		{
+			name:      "uniqueItems duplicate int64 max",
+			schema:    `{"type":"array","uniqueItems":true}`,
+			doc:       `[9223372036854775807, 9223372036854775807]`,
+			valid:     false,
+			reportErr: `{"document-location":"#/1","reason":"The JSON document location '#/1' failed requirement 'uniqueItems' at JSON Schema location '#'","schema-failed-keyword":"uniqueItems","schema-location":"#","valid":false}`,
+		},
+		{
+			name:   "uniqueItems distinct uint64 near max",
+			schema: `{"type":"array","uniqueItems":true}`,
+			doc:    `[18446744073709551615, 18446744073709551614]`,
+			valid:  true,
+		},
+		{
+			name:   "uniqueItems duplicate 2^55 int and double",
+			schema: `{"type":"array","uniqueItems":true}`,
+			doc:    `[36028797018963968, 36028797018963968.0]`,
+			valid:  false,
+		},
+		{
+			name:   "uniqueItems distinct int 0 and double -0.0",
+			schema: `{"type":"array","uniqueItems":true}`,
+			doc:    `[0, -0.0]`,
+			valid:  true,
+		},
+		{
+			name:   "not enum distinct large int",
+			schema: `{"not":{"enum":[9223372036854775807]}}`,
+			doc:    `9223372036854775806`,
+			valid:  true,
+		},
+		{
+			name:   "oneOf enum distinct large ints",
+			schema: `{"oneOf":[{"enum":[9223372036854775807]},{"enum":[9223372036854775806]}]}`,
+			doc:    `9223372036854775806`,
+			valid:  true,
+		},
+		{
+			name:   "local ref enum distinct large int",
+			schema: `{"properties":{"id":{"$ref":"#/definitions/id"}},"definitions":{"id":{"enum":[9223372036854775807]}}}`,
+			doc:    `{"id":9223372036854775806}`,
+			valid:  false,
+		},
+	}
+
+	overloads := [][2]types.Type{
+		{types.T_varchar.ToType(), types.T_varchar.ToType()},
+		{types.T_json.ToType(), types.T_json.ToType()},
+		{types.T_varchar.ToType(), types.T_json.ToType()},
+		{types.T_json.ToType(), types.T_varchar.ToType()},
+	}
+
+	for _, tc := range cases {
+		for _, ov := range overloads {
+			sVal, dVal := tc.schema, tc.doc
+			if ov[0].Oid == types.T_json {
+				sVal = mustJsonBinaryString(t, tc.schema)
+			}
+			if ov[1].Oid == types.T_json {
+				dVal = mustJsonBinaryString(t, tc.doc)
+			}
+			t.Run(fmt.Sprintf("%s/%s_%s", tc.name, ov[0].Oid, ov[1].Oid), func(t *testing.T) {
+				checkFunction(t, proc, JsonSchemaValid,
+					NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.valid}, nil),
+					NewFunctionTestInput(ov[0], []string{sVal}, nil),
+					NewFunctionTestInput(ov[1], []string{dVal}, nil),
+				)
+				if tc.valid || tc.reportErr != "" {
+					wantRep := `{"valid":true}`
+					if !tc.valid {
+						wantRep = tc.reportErr
+					}
+					checkFunction(t, proc, JsonSchemaValidationReport,
+						NewFunctionTestResult(types.T_json.ToType(), false, []string{mustJsonBinaryString(t, wantRep)}, nil),
+						NewFunctionTestInput(ov[0], []string{sVal}, nil),
+						NewFunctionTestInput(ov[1], []string{dVal}, nil),
+					)
+				}
+			})
+		}
+	}
+}
+
+func TestJsonSchemaConsolidatedIssues30779To30789(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer regexp2.StopTimeoutClock()
+
+	t.Run("issue30779 integer token and multipleOf", func(t *testing.T) {
+		cases := []struct {
+			schema string
+			doc    string
+			valid  bool
+		}{
+			{`{"type":"integer"}`, `1.0`, false},
+			{`{"type":"integer"}`, `1e20`, false},
+			{`{"type":"integer"}`, `1`, true},
+			{`{"type":"number","multipleOf":0.1}`, `0.3`, true},
+			{`{"type":"number","multipleOf":0.01}`, `1.23`, true},
+			{`{"type":"number","multipleOf":3}`, `9`, true},
+			{`{"type":"number","multipleOf":3}`, `10`, false},
+		}
+		for _, tc := range cases {
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.valid}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.schema}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.doc}, nil),
+			)
+		}
+	})
+
+	t.Run("issue30779 TpCodeDecimal classification", func(t *testing.T) {
+		decInt := newTypedByteJson(bytejson.TpCodeDecimal, "1")
+		decIntRaw, err := decInt.Marshal()
+		require.NoError(t, err)
+		decFrac := newTypedByteJson(bytejson.TpCodeDecimal, "1.0")
+		decFracRaw, err := decFrac.Marshal()
+		require.NoError(t, err)
+
+		checkFunction(t, proc, JsonSchemaValid,
+			NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, nil),
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{"type":"integer"}`, `{"type":"integer"}`}, nil),
+			NewFunctionTestInput(types.T_json.ToType(), []string{string(decIntRaw), string(decFracRaw)}, nil),
+		)
+	})
+
+	t.Run("issue30780 malformed keyword values ignored", func(t *testing.T) {
+		cases := []struct {
+			schema string
+			doc    string
+			valid  bool
+		}{
+			{`{"type":"string","minLength":"abc"}`, `"x"`, true},
+			{`{"type":"string","maxLength":-5}`, `"x"`, true},
+			{`{"type":"string","pattern":123}`, `"x"`, true},
+			{`{"type":"string","pattern":"["}`, `"x"`, true},
+			{`{"type":"object","required":"a"}`, `{}`, true},
+			{`{"type":"object","properties":123}`, `{}`, true},
+			{`{"type":"array","items":123}`, `[1,2]`, true},
+			{`{"type":"array","uniqueItems":"yes"}`, `[1,1]`, true},
+			{`{"not":123}`, `"anything"`, false},
+		}
+		for _, tc := range cases {
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.valid}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.schema}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.doc}, nil),
+			)
+		}
+	})
+
+	t.Run("issue30787 lookahead and backref Tier-2 regex", func(t *testing.T) {
+		beforeBytes := jsonSchemaRegexp2ActiveBytes.Load()
+		cases := []struct {
+			schema string
+			doc    string
+			valid  bool
+		}{
+			{`{"type":"string","pattern":"^(?=.*[A-Z])(?=.*[0-9]).{6,}$"}`, `"Abc123"`, true},
+			{`{"type":"string","pattern":"^(?=.*[A-Z])(?=.*[0-9]).{6,}$"}`, `"abcdef"`, false},
+			{`{"type":"string","pattern":"^(?!foo).*$"}`, `"bar"`, true},
+			{`{"type":"string","pattern":"^(?!foo).*$"}`, `"foobar"`, false},
+			{`{"type":"string","pattern":"^([a-z]+)-\\1$"}`, `"ab-ab"`, true},
+			{`{"type":"string","pattern":"^([a-z]+)-\\1$"}`, `"ab-cd"`, false},
+			{`{"type":"object","patternProperties":{"^(?=a).*":{"type":"integer"}}}`, `{"abc":1,"def":"str"}`, true},
+			{`{"type":"object","patternProperties":{"^(?=a).*":{"type":"integer"}}}`, `{"abc":"bad"}`, false},
+		}
+		for _, tc := range cases {
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{tc.valid}, nil),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.schema}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.doc}, nil),
+			)
+		}
+		// Batch cleanup must refund all Tier-2 memory charges back to baseline.
+		require.Equal(t, beforeBytes, jsonSchemaRegexp2ActiveBytes.Load())
+	})
+
+	t.Run("issue30787 Tier-2 per-row eval cap and error scrubbing", func(t *testing.T) {
+		beforeBytes := jsonSchemaRegexp2ActiveBytes.Load()
+		// 70 object keys against a Tier-2 patternProperties triggers the 64 eval/row cap.
+		var sb strings.Builder
+		sb.WriteByte('{')
+		for i := 0; i < jsonSchemaRegexp2MaxRowEvals+6; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `"k%03d":1`, i)
+		}
+		sb.WriteByte('}')
+
+		tc := NewFunctionTestCase(proc,
+			[]FunctionTestInput{
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{"type":"object","patternProperties":{"^(?=k).*":{"type":"integer"}}}`}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{sb.String()}, nil),
+			},
+			NewFunctionTestResult(types.T_bool.ToType(), false, nil, nil),
+			JsonSchemaValid,
+		)
+		defer tc.Free()
+		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
+		err := tc.fn(tc.parameters, tc.result, tc.proc, tc.fnLength)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), err)
+		require.NotContains(t, err.Error(), "k000")
+		require.NotContains(t, err.Error(), "(?=k)")
+		require.Equal(t, beforeBytes, jsonSchemaRegexp2ActiveBytes.Load())
+	})
+
+	t.Run("issue30787 Tier-2 batch cache eviction refunds global budget", func(t *testing.T) {
+		beforeBytes := jsonSchemaRegexp2ActiveBytes.Load()
+		evalCtx := newJsonSchemaRegexEvalCtx()
+		defer func() {
+			evalCtx.Close()
+			require.Equal(t, beforeBytes, jsonSchemaRegexp2ActiveBytes.Load())
+		}()
+		// Force eviction across distinct patterns under the 8 MiB batch cap.
+		for i := 0; i < 6; i++ {
+			pat := fmt.Sprintf(`^(?=a%d)[a-z0-9]+$`, i)
+			tr := jsonschema.TranslateMySQLRegex(pat)
+			require.Equal(t, jsonschema.RegexStatusValidTier2, tr.Status)
+			matcher, _, err := jsonSchemaRegexCompiler{}.CompileRegex(tr.Translated, jsonschema.RegexTier2)
+			require.NoError(t, err)
+			m := matcher.(*jsonSchemaTier2Matcher)
+			_, err = evalCtx.acquireMatcher(m, 100, 2<<20)
+			require.NoError(t, err)
+			require.LessOrEqual(t, evalCtx.liveBytes, jsonSchemaRegexp2BatchCacheCap)
+		}
+		require.Less(t, len(evalCtx.entries), 6)
+		evalCtx.Close()
+		require.Equal(t, beforeBytes, jsonSchemaRegexp2ActiveBytes.Load())
+	})
+}
+
+func TestJsonSchemaConstCacheLifecycleAndAntiUAF(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op := newOpBuiltInJsonSchema(true)
+	defer func() {
+		require.NoError(t, op.free())
+		require.Zero(t, op.retainedBytes())
+	}()
+
+	schemaBytes := []byte(mustJsonBinaryString(t, `{"type":"object","properties":{"v":{"enum":["alpha",9223372036854775807]}}}`))
+	schemaBuf := append([]byte(nil), schemaBytes...)
+
+	runBatch := func(schemaRaw []byte, docRaw string) bool {
+		tc := NewFunctionTestCase(proc,
+			[]FunctionTestInput{
+				NewFunctionTestConstInput(types.T_json.ToType(), []string{string(schemaRaw)}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{docRaw}, nil),
+			},
+			NewFunctionTestResult(types.T_bool.ToType(), false, nil, nil),
+			op.eval,
+		)
+		defer tc.Free()
+		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
+		require.NoError(t, op.eval(tc.parameters, tc.result, proc, tc.fnLength))
+		vec := tc.result.GetResultVector()
+		return vector.MustFixedColWithTypeCheck[bool](vec)[0]
+	}
+
+	require.True(t, runBatch(schemaBuf, `{"v":"alpha"}`))
+	require.Equal(t, uint64(1), op.compiles)
+	require.Equal(t, uint64(0), op.compileHits)
+	require.Greater(t, op.retainedBytes(), uint64(0))
+	require.LessOrEqual(t, op.retainedBytes(), uint64(jsonSchemaCacheMaxTotalBytes))
+
+	// Warm hit with identical constant schema bytes.
+	require.True(t, runBatch(schemaBuf, `{"v":9223372036854775807}`))
+	require.Equal(t, uint64(1), op.compiles)
+	require.Equal(t, uint64(1), op.compileHits)
+	require.False(t, runBatch(schemaBuf, `{"v":9223372036854775806}`))
+	require.Equal(t, uint64(1), op.compiles)
+	require.Equal(t, uint64(2), op.compileHits)
+
+	// Anti-UAF: corrupt caller buffer in place; cached compiled schema remains intact.
+	for i := range schemaBuf {
+		schemaBuf[i] = 0xff
+	}
+	require.True(t, runBatch(schemaBytes, `{"v":"alpha"}`))
+	require.Equal(t, uint64(3), op.compileHits)
+
+	// Different schema replaces the 1-entry cache cleanly.
+	otherSchema := []byte(mustJsonBinaryString(t, `{"type":"integer"}`))
+	require.True(t, runBatch(otherSchema, `42`))
+	require.Equal(t, uint64(2), op.compiles)
+
+	// Reset drops all retained memory and forces recompile next call.
+	require.NoError(t, op.reset())
+	require.Zero(t, op.retainedBytes())
+	require.True(t, runBatch(otherSchema, `42`))
+	require.Equal(t, uint64(3), op.compiles)
+}
+
+func TestJsonSchemaConstCacheOversizedNotRetained(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op := newOpBuiltInJsonSchema(true)
+	defer func() { _ = op.free() }()
+
+	// Build a valid schema slightly over the 1 MiB cache admission cap.
+	pad := strings.Repeat("a", jsonSchemaCacheMaxRawBytes+128)
+	bigSchema := fmt.Sprintf(`{"type":"integer","description":"%s"}`, pad)
+
+	tc := NewFunctionTestCase(proc,
+		[]FunctionTestInput{
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{bigSchema}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{`1`}, nil),
+		},
+		NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
+		op.eval,
+	)
+	defer tc.Free()
+	s, info := tc.Run()
+	require.True(t, s, info)
+	require.False(t, op.hasCached)
+	require.Zero(t, op.retainedBytes())
+}
+
+func TestJsonSchemaMalformedStoredBinaryRejected(t *testing.T) {
+	proc := testutil.NewProcess(t)
+
+	// Construct malformed binary JSON payloads directly:
+	// 1. Empty slice
+	// 2. Truncated object
+	// 3. Invalid UTF-8 string
+	// 4. Unsorted object keys ("b" before "a")
+	unsortedObj := buildRawBinaryObjectForTest([]string{"b", "a"})
+	badUTF8Str := []byte{byte(bytejson.TpCodeString), 2, 0xff, 0xfe}
+	malformed := []struct {
+		name string
+		raw  []byte
+	}{
+		{"empty", []byte{}},
+		{"truncated_object", []byte{byte(bytejson.TpCodeObject), 1, 0, 0}},
+		{"invalid_utf8_string", badUTF8Str},
+		{"unsorted_keys", unsortedObj},
+	}
+
+	for _, tc := range malformed {
+		t.Run("doc_"+tc.name, func(t *testing.T) {
+			fTC := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{"type":"object"}`}, nil),
+					NewFunctionTestInput(types.T_json.ToType(), []string{string(tc.raw)}, nil),
+				},
+				NewFunctionTestResult(types.T_bool.ToType(), false, nil, nil),
+				JsonSchemaValid,
+			)
+			defer fTC.Free()
+			require.NoError(t, fTC.result.PreExtendAndReset(fTC.fnLength))
+			err := fTC.fn(fTC.parameters, fTC.result, fTC.proc, fTC.fnLength)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), err)
+		})
+		t.Run("schema_"+tc.name, func(t *testing.T) {
+			fTC := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(types.T_json.ToType(), []string{string(tc.raw)}, nil),
+					NewFunctionTestInput(types.T_varchar.ToType(), []string{`{}`}, nil),
+				},
+				NewFunctionTestResult(types.T_bool.ToType(), false, nil, nil),
+				JsonSchemaValid,
+			)
+			defer fTC.Free()
+			require.NoError(t, fTC.result.PreExtendAndReset(fTC.fnLength))
+			err := fTC.fn(fTC.parameters, fTC.result, fTC.proc, fTC.fnLength)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), err)
+		})
+	}
+}
+
+func buildRawBinaryObjectForTest(keys []string) []byte {
+	// Binary object format: [TpCodeObject][cnt uint32][size uint32][key entries (off u32, len u16)*n][val entries (tp u8, val/off u32)*n][keys...]
+	n := len(keys)
+	headerSize := 8 + n*6 + n*5
+	buf := make([]byte, 1+headerSize)
+	buf[0] = byte(bytejson.TpCodeObject)
+	binary.LittleEndian.PutUint32(buf[1:5], uint32(n))
+	keyOff := headerSize
+	for i, k := range keys {
+		entry := 1 + 8 + i*6
+		binary.LittleEndian.PutUint32(buf[entry:entry+4], uint32(keyOff))
+		binary.LittleEndian.PutUint16(buf[entry+4:entry+6], uint16(len(k)))
+		buf = append(buf, k...)
+		keyOff += len(k)
+	}
+	for i := 0; i < n; i++ {
+		entry := 1 + 8 + n*6 + i*5
+		buf[entry] = byte(bytejson.TpCodeLiteral)
+		buf[entry+1] = bytejson.LiteralNull
+	}
+	binary.LittleEndian.PutUint32(buf[5:9], uint32(len(buf)-1))
+	return buf
+}
+
+func TestJsonSchemaProducerCompatibility(t *testing.T) {
+	proc := testutil.NewProcess(t)
+
+	// Feed outputs produced by JSON_OBJECT, JSON_ARRAY, JSON_SET, JSON_MERGE_PATCH,
+	// JSON_MERGE_PRESERVE, and typed scalars (Date/Time/Datetime/Decimal/Blob/Opaque/Bit)
+	// into JSON_SCHEMA_VALID to verify ValidateStoredJSONDocument accepts every MO producer.
+	objVec := runJsonFunctionForTest(t, proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"k"}, nil),
+		NewFunctionTestInput(types.T_int64.ToType(), []int64{42}, nil),
+	}, types.T_json.ToType(), newOpBuiltInJsonObject().jsonObject)
+
+	setVec := runJsonFunctionForTest(t, proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, nil),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$.b"}, nil),
+		NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
+	}, types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonSet)
+
+	patchVec := runJsonFunctionForTest(t, proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1,"b":2}`}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"b":null,"c":3}`}, nil),
+	}, types.T_json.ToType(), newOpBuiltInJsonMerge().buildJsonMergePatch)
+
+	preserveVec := runJsonFunctionForTest(t, proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":[1]}`}, nil),
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":[2]}`}, nil),
+	}, types.T_json.ToType(), newOpBuiltInJsonMerge().buildJsonMergePreserve)
+
+	for _, tc := range []struct {
+		name   string
+		vec    *vector.Vector
+		schema string
+	}{
+		{"json_object", objVec, `{"type":"object","properties":{"k":{"type":"integer"}},"required":["k"]}`},
+		{"json_set", setVec, `{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}`},
+		{"json_merge_patch", patchVec, `{"type":"object","properties":{"a":{"type":"integer"},"c":{"type":"integer"}},"additionalProperties":false}`},
+		{"json_merge_preserve", preserveVec, `{"type":"object","properties":{"a":{"type":"array","minItems":2,"uniqueItems":true}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := tc.vec.GetRawBytesAt(0)
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.schema}, nil),
+				NewFunctionTestInput(types.T_json.ToType(), []string{string(raw)}, nil),
+			)
+		})
+	}
+
+	// Verify typed scalars (date, time, datetime, blob, opaque, bit) validate as strings.
+	for _, sc := range []struct {
+		name string
+		tp   bytejson.TpCode
+		val  string
+	}{
+		{"date", bytejson.TpCodeDate, "2024-01-02"},
+		{"time", bytejson.TpCodeTime, "03:04:05"},
+		{"datetime", bytejson.TpCodeDatetime, "2024-01-02 03:04:05"},
+		{"blob", bytejson.TpCodeBlob, "AQ=="},
+		{"opaque", bytejson.TpCodeOpaque, "raw"},
+		{"bit", bytejson.TpCodeBit, "\x01"},
+	} {
+		t.Run("scalar_"+sc.name, func(t *testing.T) {
+			bj := newTypedByteJson(sc.tp, sc.val)
+			raw, err := bj.Marshal()
+			require.NoError(t, err)
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, nil),
+				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{"type":"string","minLength":1}`}, nil),
+				NewFunctionTestInput(types.T_json.ToType(), []string{string(raw)}, nil),
+			)
+		})
+	}
+}
+
+func mustJsonBinaryStringTB(tb testing.TB, s string) string {
+	tb.Helper()
+	bj, err := types.ParseStringToByteJson(s)
+	require.NoError(tb, err)
+	data, err := bj.Marshal()
+	require.NoError(tb, err)
+	return string(data)
+}
+
+func BenchmarkJsonSchemaConst10KRows(b *testing.B) {
+	proc := testutil.NewProcess(b)
+	const rows = 10000
+	docs := make([]string, rows)
+	for i := 0; i < rows; i++ {
+		docs[i] = mustJsonBinaryStringTB(b, fmt.Sprintf(`{"id":%d,"name":"user_%d","score":%d}`, 9223372036854770000+i, i, i%100))
+	}
+	schema := `{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string","pattern":"^user_[0-9]+$"},"score":{"type":"number","minimum":0,"maximum":100}},"required":["id","name"]}`
+
+	op := newOpBuiltInJsonSchema(true)
+	defer func() { _ = op.free() }()
+
+	tc := NewFunctionTestCase(proc,
+		[]FunctionTestInput{
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{schema}, nil),
+			NewFunctionTestInput(types.T_json.ToType(), docs, nil),
+		},
+		NewFunctionTestResult(types.T_bool.ToType(), false, nil, nil),
+		op.eval,
+	)
+	defer tc.Free()
+	tc.parameters[0].SetLength(rows)
+	tc.fnLength = rows
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := tc.result.PreExtendAndReset(tc.fnLength); err != nil {
+			b.Fatal(err)
+		}
+		if err := op.eval(tc.parameters, tc.result, proc, tc.fnLength); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	if tc.result.GetResultVector().Length() != rows {
+		b.Fatalf("expected %d output rows, got %d", rows, tc.result.GetResultVector().Length())
+	}
+	if op.compiles != 1 {
+		b.Fatalf("expected exactly 1 const schema compile, got %d", op.compiles)
+	}
+}
+
+func BenchmarkJsonSchemaLargeEnum(b *testing.B) {
+	proc := testutil.NewProcess(b)
+	var sb strings.Builder
+	sb.WriteString(`{"enum":[`)
+	for i := 0; i < 1000; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `%d`, int64(9223372036854770000)+int64(i))
+	}
+	sb.WriteString(`]}`)
+
+	docs := make([]string, 1000)
+	for i := range docs {
+		docs[i] = fmt.Sprintf(`%d`, int64(9223372036854770000)+int64(i))
+	}
+	op := newOpBuiltInJsonSchema(true)
+	defer func() { _ = op.free() }()
+	tc := NewFunctionTestCase(proc,
+		[]FunctionTestInput{
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{sb.String()}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), docs, nil),
+		},
+		NewFunctionTestResult(types.T_bool.ToType(), false, nil, nil),
+		op.eval,
+	)
+	defer tc.Free()
+	tc.parameters[0].SetLength(len(docs))
+	tc.fnLength = len(docs)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := tc.result.PreExtendAndReset(tc.fnLength); err != nil {
+			b.Fatal(err)
+		}
+		if err := op.eval(tc.parameters, tc.result, proc, tc.fnLength); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	if tc.result.GetResultVector().Length() != len(docs) {
+		b.Fatalf("expected %d output rows, got %d", len(docs), tc.result.GetResultVector().Length())
+	}
+}
+
+func BenchmarkJsonSchemaLargeUniqueItems(b *testing.B) {
+	proc := testutil.NewProcess(b)
+	var sb strings.Builder
+	sb.WriteByte('[')
+	for i := 0; i < 500; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `%d`, int64(9223372036854770000)+int64(i))
+	}
+	sb.WriteByte(']')
+	doc := mustJsonBinaryStringTB(b, sb.String())
+
+	op := newOpBuiltInJsonSchema(true)
+	defer func() { _ = op.free() }()
+	tc := NewFunctionTestCase(proc,
+		[]FunctionTestInput{
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{"type":"array","uniqueItems":true}`}, nil),
+			NewFunctionTestInput(types.T_json.ToType(), []string{doc}, nil),
+		},
+		NewFunctionTestResult(types.T_bool.ToType(), false, nil, nil),
+		op.eval,
+	)
+	defer tc.Free()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := tc.result.PreExtendAndReset(tc.fnLength); err != nil {
+			b.Fatal(err)
+		}
+		if err := op.eval(tc.parameters, tc.result, proc, tc.fnLength); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkJsonSchemaPatternPropertiesTier1AndTier2(b *testing.B) {
+	proc := testutil.NewProcess(b)
+	defer regexp2.StopTimeoutClock()
+	doc := mustJsonBinaryStringTB(b, `{"a_1":1,"a_2":2,"b_1":"ok","b_2":"ok"}`)
+	for _, tc := range []struct {
+		name   string
+		schema string
+	}{
+		{"tier1", `{"type":"object","patternProperties":{"^a_[0-9]+$":{"type":"integer"},"^b_[0-9]+$":{"type":"string"}}}`},
+		{"tier2_lookahead", `{"type":"object","patternProperties":{"^(?=a_)[a-z0-9_]+$":{"type":"integer"},"^(?=b_)[a-z0-9_]+$":{"type":"string"}}}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			op := newOpBuiltInJsonSchema(true)
+			defer func() { _ = op.free() }()
+			fTC := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{tc.schema}, nil),
+					NewFunctionTestInput(types.T_json.ToType(), []string{doc}, nil),
+				},
+				NewFunctionTestResult(types.T_bool.ToType(), false, nil, nil),
+				op.eval,
+			)
+			defer fTC.Free()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := fTC.result.PreExtendAndReset(fTC.fnLength); err != nil {
+					b.Fatal(err)
+				}
+				if err := op.eval(fTC.parameters, fTC.result, proc, fTC.fnLength); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

@@ -2066,21 +2066,35 @@ func regexp2EstimatedMatcherBytes(patternBytes, expressionBytes int) int {
 func regexp2PrepareExpression(
 	expression string,
 ) (*regexp2syntax.RegexTree, *regexp2syntax.Code, func(), error) {
+	return regexp2PrepareExpressionWithOptions(
+		expression,
+		regexp2syntax.RE2,
+		&regexp2ActiveSubjectBytes,
+		regexp2MaxActiveSubjectBytes,
+	)
+}
+
+func regexp2PrepareExpressionWithOptions(
+	expression string,
+	options regexp2syntax.RegexOptions,
+	counter *atomic.Int64,
+	limit int64,
+) (*regexp2syntax.RegexTree, *regexp2syntax.Code, func(), error) {
 	compileBudget := int64(64<<10) + int64(len(expression))*8
 	if compileBudget > int64(regexp2MaxEvaluationMemoryBytes) {
 		return nil, nil, nil, regexp2InvalidInputf("compiled regular expression exceeds the maximum supported evaluation size of %d bytes", regexp2MaxEvaluationMemoryBytes)
 	}
-	reserved, err := acquireRegexp2SubjectBudget(0, compileBudget)
+	reserved, err := acquireRegexp2BudgetFrom(counter, limit, compileBudget)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	release := func() {
 		if reserved != 0 {
-			regexp2ActiveSubjectBytes.Add(-reserved)
+			counter.Add(-reserved)
 			reserved = 0
 		}
 	}
-	tree, err := regexp2syntax.Parse(expression, regexp2syntax.RE2)
+	tree, err := regexp2syntax.Parse(expression, options)
 	if err != nil {
 		release()
 		return nil, nil, nil, err
@@ -2702,13 +2716,27 @@ func compileRegexp2Expression(
 	lineMode regexp2.LineMode,
 	lineMask bool,
 ) (*regexp2.Regexp, error) {
-	expression = remapRegexp2Backreferences(expression, userGroupToEngine)
-	re, err := regexp2.Compile(expression, regexp2.RE2)
+	return compileRegexp2ExpressionWithOptions(expression, regexp2.RE2, userGroupToEngine, lineMode, lineMask)
+}
+
+func compileRegexp2ExpressionWithOptions(
+	expression string,
+	options regexp2.RegexOptions,
+	userGroupToEngine []int,
+	lineMode regexp2.LineMode,
+	lineMask bool,
+) (*regexp2.Regexp, error) {
+	if len(userGroupToEngine) > 0 {
+		expression = remapRegexp2Backreferences(expression, userGroupToEngine)
+	}
+	re, err := regexp2.Compile(expression, options)
 	if err != nil {
 		return nil, err
 	}
 	re.MatchTimeout = regexp2MatchTimeout
-	re.SetLinePolicy(lineMode, lineMask)
+	if lineMode != 0 || lineMask {
+		re.SetLinePolicy(lineMode, lineMask)
+	}
 	return re, nil
 }
 
@@ -2807,6 +2835,21 @@ type regexp2Input struct {
 	budget      int64
 }
 
+func acquireRegexp2BudgetFrom(counter *atomic.Int64, limit int64, budget int64) (int64, error) {
+	if budget < 0 || budget > limit {
+		return 0, regexp2InvalidInputf("regular expression subject exceeds the maximum active memory budget")
+	}
+	for {
+		active := counter.Load()
+		if active+budget > limit {
+			return 0, regexp2InvalidInputf("regular expression evaluation exceeds the maximum active memory budget")
+		}
+		if counter.CompareAndSwap(active, active+budget) {
+			return budget, nil
+		}
+	}
+}
+
 func acquireRegexp2SubjectBudget(valueBytes int, evaluationBytes int64) (int64, error) {
 	// The runner needs a rune slice and the offset table needs one machine word
 	// per rune. Reserve a conservative fixed multiplier before constructing
@@ -2817,18 +2860,7 @@ func acquireRegexp2SubjectBudget(valueBytes int, evaluationBytes int64) (int64, 
 		return 0, regexp2InvalidInputf("invalid regular expression evaluation budget")
 	}
 	budget := int64(valueBytes)*16 + 64<<10 + evaluationBytes
-	if budget > regexp2MaxActiveSubjectBytes {
-		return 0, regexp2InvalidInputf("regular expression subject exceeds the maximum active memory budget")
-	}
-	for {
-		active := regexp2ActiveSubjectBytes.Load()
-		if active+budget > regexp2MaxActiveSubjectBytes {
-			return 0, regexp2InvalidInputf("regular expression evaluation exceeds the maximum active memory budget")
-		}
-		if regexp2ActiveSubjectBytes.CompareAndSwap(active, active+budget) {
-			return budget, nil
-		}
-	}
+	return acquireRegexp2BudgetFrom(&regexp2ActiveSubjectBytes, regexp2MaxActiveSubjectBytes, budget)
 }
 
 func newRegexp2Input(value string, binary bool, evaluationBytes int64) (*regexp2Input, error) {

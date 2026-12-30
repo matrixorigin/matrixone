@@ -128,6 +128,7 @@ before migrating those scripts.
 | [#29138](https://github.com/matrixorigin/matrixone/issues/29138) | `cte_max_recursion_depth` and empty convergence rounds | MatrixOne intentionally counts only productive recursive levels |
 | [#23464](https://github.com/matrixorigin/matrixone/issues/23464) | TIMEDIFF() and SUBTIME() results incompatible with MySQL | TIMEDIFF: MO behavior is more reasonable |
 | [#29207](https://github.com/matrixorigin/matrixone/issues/29207) | Zero DATETIME literals and application schema loading | This document defines the session-mode contract; unchanged applications still require a permissive connection/deployment configuration |
+| [#36458](https://github.com/matrixorigin/matrixone/issues/36458), [#30779](https://github.com/matrixorigin/matrixone/issues/30779) | `JSON_SCHEMA_VALID` / `JSON_SCHEMA_VALIDATION_REPORT` MySQL 8.0.45 Draft 4 engine | Native Draft 4 engine aligned with MySQL 8.0.45; intentional safety and clean-Draft-4 exceptions recorded below |
 
 ---
 
@@ -160,3 +161,22 @@ NULL UUID/binary input stays NULL; invalid non-NULL input remains an error.
 `UUID_SHORT()` is not implemented. A distributed uniqueness contract requires
 an explicit decision about cluster identity, restarts and clones. A local
 counter or a truncated UUID would not provide that guarantee.
+
+---
+
+## 🧩 JSON Schema Validation Differences (Issues #36458, #30779)
+
+**Category:** Function / JSON Schema Draft 4 (`JSON_SCHEMA_VALID`, `JSON_SCHEMA_VALIDATION_REPORT`)
+
+MatrixOne uses a native Draft 4 JSON Schema validator aligned with official Linux `x86_64` MySQL 8.0.45 (including exact 64-bit integer vs `DOUBLE` equality, `DOUBLE(-0.0)` distinction, integer token checks, lossy `DOUBLE` `multipleOf` / bounds, report JSON pointers/keywords, and ECMAScript regex support including lookahead and backreferences). The following intentional differences are kept for safety, canonical `bytejson` representation, or clean Draft 4 semantics:
+
+1. **Upfront `bytejson` canonicalization for string JSON inputs**: MatrixOne parses string JSON inputs into canonical `bytejson` before schema compilation and validation (sorted unique keys with last-key-wins, nesting depth <= 100). MySQL's RapidJSON evaluates raw text JSON in source key order and may observe duplicate keys (for example in `maxProperties`).
+2. **All-NULL document batch short-circuit for constant schemas**: When the first argument is a constant schema and every document row in the batch is SQL `NULL`, MatrixOne short-circuits and returns `NULL` without compiling the schema, preserving existing MatrixOne behavior.
+3. **Unicode code-point regex matching & bounded CN resource limits**: `pattern` and `patternProperties` are translated from the Linux MySQL 8.0.45 `libstdc++` `std::regex(ECMAScript)` grammar and execute on UTF-8 Unicode code points (`rune`) rather than raw UTF-8 bytes (affecting `.` and character ranges on multi-byte characters). Patterns that are genuine syntax errors in MySQL 8.0.45 are silently ignored (an invalid `patternProperties` key never matches); valid patterns that exceed CN compile, memory, per-row evaluation count (64), or timeout budgets fail fast with a scrubbed SQL error rather than silently skipping validation.
+4. **Strict local `$ref` safety contract**: MatrixOne rejects external `$ref` values, `#anchor` fragments, and empty string `""` with `ErrNotSupported`, and rejects malformed JSON Pointers, missing local targets, cyclic `$ref` graphs, expansion depth > 100, and reachable expansion work > 65,536 with `ErrInvalidArg`. MySQL 8.0.45 silently treats missing, empty, or cyclic local `$ref` values as permissive.
+5. **Four RapidJSON quirks not replicated (clean Draft 4 semantics)**:
+   - `required` is not waived when the corresponding property schema defines a non-empty string `default`.
+   - A `patternProperties` mismatch is not overridden by an `additionalProperties` subschema OR-fallback.
+   - `{"type":"array","items":[],"additionalItems":false}` rejects non-empty arrays such as `[1]`.
+   - `swagger: "2.0"` and `openapi: "3.0.0"` keys do not switch validation behavior away from Draft 4.
+6. **Upgrade note for persisted expressions**: After upgrading, existing `CHECK (JSON_SCHEMA_VALID(...))` constraints, `STORED`/`VIRTUAL` generated columns (and secondary indexes on them), and views evaluate with the MySQL 8.0.45 Draft 4 semantics and report format. Existing persisted rows or generated-column values written under the legacy `gojsonschema` validator (for example rows relying on `1.0` matching `integer`, float64-rounded large integers in `enum`/`uniqueItems`, or the legacy report JSON layout) are not rewritten automatically; audit existing data with a verification `SELECT` and rebuild affected generated columns or secondary indexes where required.
