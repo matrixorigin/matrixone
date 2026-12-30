@@ -393,25 +393,39 @@ func TestFinalPublicationReconcilesDurableOutcome(t *testing.T) {
 func TestIdleWatermarkDoesNotReplaceInitializationState(t *testing.T) {
 	old := ExecWithResult
 	t.Cleanup(func() { ExecWithResult = old })
-	table := NewTableEntry(&ISCPTaskExecutor{}, 0, 1, 2, "db", "t")
+	exec := newRuntimeTestExecutor()
+	exec.txnEngine = catalogWriteTestEngine{}
+	table := NewTableEntry(exec, 0, 1, 2, "db", "t")
+	exec.setTable(table)
 	job := NewJobEntry(table, "idx", &JobSpec{}, 3, types.BuildTS(10, 0), ISCPJobState_Completed, 0)
 	job.watermark = types.BuildTS(20, 0)
+	table.jobs[JobKey{JobName: "idx", JobID: 3}] = job
+
+	commitErr := errors.New("commit aborted")
+	exec.cnTxnClient = catalogWriteTestClient{newTxn: func() client.TxnOperator {
+		return &catalogWriteTestTxn{commit: func() error { return commitErr }}
+	}}
 	ExecWithResult = func(_ context.Context, sql, _ string, _ client.TxnOperator) (executor.Result, error) {
 		require.Contains(t, sql, "JSON_SET(job_status, '$.LSN'")
 		require.NotContains(t, sql, "$.Stage")
+		require.Contains(t, sql, "(JSON_EXTRACT(job_status, '$.LSN') = '0' OR JSON_EXTRACT(job_status, '$.LSN') IS NULL)")
 		return executor.Result{AffectedRows: 1}, nil
 	}
-	flush, err := job.tryFlushWatermark(t.Context(), nil, 0)
-	require.NoError(t, err)
-	require.True(t, flush)
+	err := exec.FlushWatermarkForAllTables(0)
+	require.ErrorIs(t, err, commitErr)
 	require.Equal(t, ISCPJobState_Completed, job.state)
 	require.Equal(t, types.BuildTS(10, 0), job.persistedWatermark, "in-memory progress must wait for commit")
+
+	exec.cnTxnClient = catalogWriteTestClient{newTxn: func() client.TxnOperator {
+		return &catalogWriteTestTxn{commit: func() error { return nil }}
+	}}
 	ExecWithResult = func(context.Context, string, string, client.TxnOperator) (executor.Result, error) {
 		return executor.Result{}, nil
 	}
-	_, err = job.tryFlushWatermark(t.Context(), nil, 0)
-	require.Error(t, err)
-	require.False(t, errors.Is(err, context.Canceled))
+	err = exec.FlushWatermarkForAllTables(0)
+	require.NoError(t, err)
+	require.True(t, job.idleWatermarkStale)
+	require.Equal(t, types.BuildTS(10, 0), job.persistedWatermark)
 }
 
 func TestDataRetrieverCancelAfterClose(t *testing.T) {
@@ -542,7 +556,8 @@ func TestIdleFlushDoesNotPublishStaleProgress(t *testing.T) {
 			err := exec.FlushWatermarkForAllTables(0)
 			switch mode {
 			case "stale live generation":
-				require.ErrorContains(t, err, "affected 0 rows")
+				require.NoError(t, err)
+				require.True(t, job.idleWatermarkStale)
 			case "retired before publication":
 				require.NoError(t, err)
 			default:
@@ -551,7 +566,7 @@ func TestIdleFlushDoesNotPublishStaleProgress(t *testing.T) {
 			require.Equal(t, uint64(1), job.currentLSN)
 			require.Equal(t, ISCPJobState_Completed, job.state)
 			require.Equal(t, persisted, job.persistedWatermark)
-			if mode == "write failure" || mode == "stale live generation" {
+			if mode == "write failure" {
 				require.Equal(t, 1, txn.rollbacks)
 			} else {
 				require.Equal(t, 1, txn.commits)
