@@ -317,6 +317,14 @@ func WithClientEnableAutoCreateBackend() ClientOption {
 	}
 }
 
+// WithClientParallelStreamExpansion allows a second concurrent connection to
+// a peer when multiple exclusive streams miss a fully locked pool.
+func WithClientParallelStreamExpansion() ClientOption {
+	return func(c *client) {
+		c.options.parallelStreamExpansion = true
+	}
+}
+
 // WithClientDisableAutoCreateBackend disable client from automatically creating backends.
 // By default, auto-create is enabled. Use this option to disable it.
 func WithClientDisableAutoCreateBackend() ClientOption {
@@ -394,6 +402,7 @@ type client struct {
 		initBackendCounts             []int
 		enableAutoCreate              bool
 		enableAutoCreateSet           bool // true if user explicitly set enableAutoCreate
+		parallelStreamExpansion       bool
 		retryPolicy                   RetryPolicy
 		circuitBreakerConfig          CircuitBreakerConfig
 		autoCreateWaitTimeout         time.Duration
@@ -1023,6 +1032,19 @@ func (c *client) getBackendForOperation(
 	lock bool,
 ) (Backend, *backendCreateState, error) {
 	c.mu.Lock()
+	if lock && c.options.enableAutoCreate && !c.mu.closing && !c.mu.closed {
+		state := c.mu.creating[backend]
+		if c.hasBackendCreateLocked(backend, state) && state.poolLocked() {
+			if c.options.parallelStreamExpansion {
+				c.tryParallelExpansionLocked(backend, state)
+			}
+			// This is a full unsuccessful rotation. Preserve the cursor for
+			// when the next backend is published without revisiting each lock.
+			atomic.AddUint64(&c.mu.ops[backend].seq, uint64(len(c.mu.backends[backend])))
+			c.mu.Unlock()
+			return nil, state, ErrBackendCreating
+		}
+	}
 	// Preserve the healthy-backend fast path. Only compact terminal capacity
 	// after selection misses; doing a full slice rewrite before every Send/Ping
 	// would add avoidable work to the per-operation hot path.
@@ -1123,6 +1145,21 @@ func (c *client) getBackendForOperation(
 	// Pool is empty and cannot create - return ErrNoAvailableBackend to trigger wait logic
 	unlock()
 	return nil, nil, moerr.NewNoAvailableBackendNoCtx()
+}
+
+// A single new transport cannot serve two exclusive streams. Let another
+// worker make progress if one dial stalls, without using the draining slot
+// or retrying a full queue on every miss.
+func (c *client) tryParallelExpansionLocked(backend string, head *backendCreateState) {
+	n := len(c.mu.backends[backend])
+	if head.companion != nil || n == 0 || n+2 > c.options.maxBackendsPerHost {
+		return
+	}
+	signal := head.reuse.Load() // poolLocked checked this observation under c.mu
+	if !signal.expansionAttempted {
+		signal.expansionAttempted = true
+		c.gcManager.enqueueCreateLocked(c, backend, head.generation, head)
+	}
 }
 
 func (c *client) getBackendLocked(backend string, lock bool) (Backend, error) {
@@ -1298,12 +1335,12 @@ func (c *client) createBackendForClaimedState(
 	// to factory I/O. Queue residence before this transition must not consume a
 	// peer-health timeout.
 	state.markStarted()
-	fullDial := state.generation.connectTimedOut
+	dial := state.generation.initialDialOption(c.options.parallelStreamExpansion && len(c.mu.backends[backend]) > 0)
 	c.mu.Unlock()
 	defer c.backendCreate.Done()
 
 	// Perform factory I/O outside the client lock.
-	b, err := c.doCreate(state.ctx, backend, fullDial)
+	b, err := c.doCreate(state.ctx, backend, dial)
 	state.markCompleted(time.Now())
 
 	// Re-acquire lock to add to pool, validating limits again.
@@ -1358,6 +1395,15 @@ func (c *client) createBackendForClaimedState(
 	// Add to pool with proper bookkeeping (same as existing creation path)
 	c.mu.backends[backend] = append(c.mu.backends[backend], b)
 	state.generation.connectTimedOut = false
+	rb, measured := b.(*remoteBackend)
+	state.generation.fastDial = measured && rb.fastInitialDial
+	// Waiters share the head. If its companion won, invalidate the busy
+	// pool snapshot and let them select the new backend through normal admission.
+	if head := c.mu.creating[backend]; head != state {
+		if signal := head.reuse.Load(); signal != nil {
+			signal.notify()
+		}
+	}
 
 	// Initialize ops if needed (same as existing creation path)
 	if c.mu.ops[backend] == nil {
@@ -1387,9 +1433,28 @@ type backendGeneration struct {
 	// Protected by c.mu. Suppress the optional first-dial split for this
 	// remote after budget exhaustion until a backend is published or reset.
 	connectTimedOut bool
+	fastDial        bool // last published connection's handshake took less than one tick
+}
+
+// Independent exclusive connections share the caller's overall wait budget.
+// After a fast publication, allow one early retry within the first dial
+// window. Regular retries keep their configured cap. Called with c.mu held.
+func (g *backendGeneration) initialDialOption(expanding bool) BackendOption {
+	if g.connectTimedOut {
+		// Preserve recovery for slow peers after exhausting the connect budget.
+		return WithBackendInitialDialTimeout(0)
+	}
+	if expanding && g.fastDial {
+		return func(rb *remoteBackend) {
+			rb.options.fastExpansionProbe = true
+		}
+	}
+	return nil
 }
 
 type backendCreateState struct {
+	// Only the head in c.mu.creating can have a companion. Protected by c.mu.
+	companion  *backendCreateState
 	generation *backendGeneration
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -1423,8 +1488,25 @@ type backendCreateState struct {
 // A hint to repeat normal pool admission, not ownership of a backend.
 // Multiple backends may return concurrently; none retains a client or waiter.
 type backendReuseSignal struct {
-	once sync.Once
-	done chan struct{}
+	once               sync.Once
+	done               chan struct{}
+	allLocked          bool
+	expansionAttempted bool // protected by c.mu, once per locked-pool observation
+}
+
+// Removal cannot make a locked pool selectable. Unlock or a companion's
+// publication invalidates the observation; head completion wakes all waiters.
+func (s *backendCreateState) poolLocked() bool {
+	signal := s.reuse.Load()
+	if signal == nil || !signal.allLocked {
+		return false
+	}
+	select {
+	case <-signal.done:
+		return false
+	default:
+		return true
+	}
 }
 
 func (s *backendReuseSignal) notify() {
@@ -1442,9 +1524,11 @@ func (s *backendCreateState) watchPoolUnlockLocked(backends []Backend) {
 		}
 	}
 	var signal *backendReuseSignal
+	allLocked := true
 	for _, b := range backends {
 		rb, ok := b.(*remoteBackend)
 		if !ok || rb.LastActiveTime().IsZero() || !rb.admissionAvailable() {
+			allLocked = false
 			continue
 		}
 		if signal == nil {
@@ -1453,6 +1537,9 @@ func (s *backendCreateState) watchPoolUnlockLocked(backends []Backend) {
 		if rb.watchUnlock(signal) {
 			break // already selectable
 		}
+	}
+	if signal != nil {
+		signal.allLocked = allLocked
 	}
 	// If the old pool drained in the meantime, stop advertising its already
 	// closed signal: the factory is now the only source of new capacity.
@@ -1519,12 +1606,15 @@ func (s *backendCreateState) completionTime() (time.Time, bool) {
 	return *completedAt, true
 }
 
+func (s *backendCreateState) contains(state *backendCreateState) bool {
+	return s != nil && state != nil && (s == state || s.companion == state)
+}
+
 func (c *client) hasBackendCreateLocked(
 	backend string,
 	state *backendCreateState,
 ) bool {
-	return state != nil &&
-		c.mu.creating[backend] == state &&
+	return c.mu.creating[backend].contains(state) &&
 		c.mu.backendGeneration[backend] == state.generation
 }
 
@@ -1532,10 +1622,18 @@ func (c *client) releaseBackendCreateLocked(
 	backend string,
 	state *backendCreateState,
 ) {
-	if state == nil || c.mu.creating[backend] != state {
+	head := c.mu.creating[backend]
+	if !head.contains(state) {
 		return
 	}
-	delete(c.mu.creating, backend)
+	if head == state {
+		if head.companion == nil {
+			delete(c.mu.creating, backend)
+		} else {
+			c.mu.creating[backend] = head.companion
+		}
+	}
+	head.companion = nil
 	state.stop()
 	close(state.done)
 }
@@ -1545,13 +1643,11 @@ func (c *client) failBackendCreateLocked(
 	state *backendCreateState,
 	err error,
 ) {
-	if state == nil || c.mu.creating[backend] != state {
+	if !c.mu.creating[backend].contains(state) {
 		return
 	}
 	state.factoryErr = err
-	delete(c.mu.creating, backend)
-	state.stop()
-	close(state.done)
+	c.releaseBackendCreateLocked(backend, state)
 }
 
 func (c *client) backendCreateQueueExpiredLocked(
@@ -1576,16 +1672,14 @@ func (c *client) invalidateQueuedBackendCreateLocked(
 	state *backendCreateState,
 	queueTimedOut bool,
 ) bool {
-	if state == nil || c.mu.creating[backend] != state {
+	if !c.mu.creating[backend].contains(state) {
 		return false
 	}
 	if _, started := state.startTime(); started {
 		return false
 	}
 	state.queueTimedOut = queueTimedOut
-	delete(c.mu.creating, backend)
-	state.stop()
-	close(state.done)
+	c.releaseBackendCreateLocked(backend, state)
 	return true
 }
 
@@ -1608,13 +1702,9 @@ func (c *client) invalidateQueuedBackendCreate(
 }
 
 func (c *client) invalidateBackendCreateLocked(backend string) {
-	state := c.mu.creating[backend]
-	if state == nil {
-		return
+	for c.mu.creating[backend] != nil {
+		c.releaseBackendCreateLocked(backend, c.mu.creating[backend])
 	}
-	delete(c.mu.creating, backend)
-	state.stop()
-	close(state.done)
 }
 
 func (c *client) backendGenerationLocked(remote string) *backendGeneration {
@@ -1846,7 +1936,7 @@ func (c *client) createBackendLocked(ctx context.Context, backend string) (Backe
 		return nil, moerr.NewBackendClosedNoCtx()
 	}
 
-	b, err := c.doCreate(ctx, backend, false)
+	b, err := c.doCreate(ctx, backend, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1861,14 +1951,12 @@ func (c *client) createBackendLocked(ctx context.Context, backend string) (Backe
 	return b, nil
 }
 
-func (c *client) doCreate(ctx context.Context, backend string, fullDial bool) (Backend, error) {
+func (c *client) doCreate(ctx context.Context, backend string, dial BackendOption) (Backend, error) {
 	var b Backend
 	var err error
 	opts := []BackendOption{WithBackendMetrics(c.metrics)}
-	if fullDial {
-		// Override only the first-dial cap. Explicit per-attempt and total
-		// timeouts still apply, including any shorter caller configuration.
-		opts = append(opts, WithBackendInitialDialTimeout(0))
+	if dial != nil {
+		opts = append(opts, dial)
 	}
 	if factory, ok := c.factory.(ContextBackendFactory); ok {
 		b, err = factory.CreateWithContext(ctx, backend, opts...)

@@ -255,7 +255,7 @@ func TestScanCutoffRemoteReaderPrunesThenWitnessFails(t *testing.T) {
 		{Magic: Normal, Proc: witnessProc, RootOp: witnessConnector},
 		{Magic: Normal, Proc: readerProc, RootOp: readerConnector},
 	}}
-	root.buildContextFromParentCtx(c.proc.Ctx)
+	c.buildScopeContext(root, c.proc.Ctx)
 	err = root.MergeRun(c)
 	require.ErrorContains(t, err, injected.Error())
 	require.Zero(t, returned, "a page cannot use witnesses from a failed producer")

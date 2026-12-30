@@ -228,6 +228,10 @@ func (d *BackupDeltaLocDataSource) SetTS(
 	ts types.TS,
 ) {
 	d.ts = ts
+	if len(d.tombstones) > 0 {
+		// Those that were loaded have only the deletes that the old timestamp sees.
+		clear(d.ds)
+	}
 }
 
 func (d *BackupDeltaLocDataSource) Next(
@@ -243,8 +247,23 @@ func (d *BackupDeltaLocDataSource) Next(
 	return nil, engine.Persisted, nil
 }
 
+// A snapshot scan owns the batches it loaded from object stats. Backup
+// rewrites supply their own batches and keep using them after the scan.
 func (d *BackupDeltaLocDataSource) Close() {
+	if len(d.tombstones) == 0 {
+		return
+	}
+	for key, obj := range d.ds {
+		obj.cleanTombstoneBatches()
+		delete(d.ds, key)
+	}
+}
 
+func (o *objData) cleanTombstoneBatches() {
+	for _, bat := range o.data {
+		bat.Clean(engine.DebugAllocator)
+	}
+	o.data = nil
 }
 
 func (d *BackupDeltaLocDataSource) ApplyTombstones(
@@ -362,7 +381,7 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 	defer visible.Free()
 	if len(d.tombstones) > 0 {
 		if err = buildDS(
-			func(tombstone objectio.ObjectStats) (bool, error) {
+			func(tombstone objectio.ObjectStats) (ok bool, err error) {
 				if !tombstone.ZMIsEmpty() {
 					objZM := tombstone.SortKeyZoneMap()
 					if skip := !objZM.PrefixEq(bid[:]); skip {
@@ -370,7 +389,17 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 					}
 				}
 				name := tombstone.ObjectName()
+				if d.ds[name.String()] != nil {
+					// It was loaded for another block.
+					return true, nil
+				}
 				logutil.Infof("[GetSnapshot] tombstone object: %v, block count: %d", name.String(), tombstone.BlkCnt())
+				data := make([]*batch.Batch, 0, tombstone.BlkCnt())
+				defer func() {
+					if err != nil {
+						(&objData{data: data}).cleanTombstoneBatches()
+					}
+				}()
 				for id := uint32(0); id < tombstone.BlkCnt(); id++ {
 					location := tombstone.ObjectLocation()
 					location.SetID(uint16(id))
@@ -400,16 +429,16 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 							}
 						}
 					}
-					if id == 0 {
-						d.ds[name.String()] = &objData{
-							stats:      &tombstone,
-							dataType:   objectio.SchemaData,
-							sortKey:    uint16(math.MaxUint16),
-							data:       make([]*batch.Batch, 0),
-							appendable: true,
-						}
+					data = append(data, bat)
+				}
+				if len(data) > 0 {
+					d.ds[name.String()] = &objData{
+						stats:      &tombstone,
+						dataType:   objectio.SchemaData,
+						sortKey:    uint16(math.MaxUint16),
+						data:       data,
+						appendable: true,
 					}
-					d.ds[name.String()].data = append(d.ds[name.String()].data, bat)
 				}
 				return true, nil
 			},
@@ -1104,7 +1133,9 @@ func ReWriteCheckpointAndBlockFromKey(
 	defer encoder.Close()
 	if len(insertObjBatch) > 0 {
 		objectInfoMeta := ckputil.NewObjectListBatch(ckpReader.mp)
+		defer objectInfoMeta.Clean(ckpReader.mp)
 		tombstoneInfoMeta := ckputil.NewObjectListBatch(ckpReader.mp)
+		defer tombstoneInfoMeta.Clean(ckpReader.mp)
 		infoInsert := make(map[int]*objData, 0)
 		infoInsertTombstone := make(map[int]*objData, 0)
 		for tid := range insertObjBatch {
@@ -1192,6 +1223,7 @@ func ReWriteCheckpointAndBlockFromKey(
 
 	} else {
 		dest := ckputil.NewObjectListBatch(ckpReader.mp)
+		defer dest.Clean(ckpReader.mp)
 		if err = ckpReader.ForEachRow(
 			ctx,
 			func(

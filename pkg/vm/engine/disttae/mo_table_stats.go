@@ -1703,7 +1703,12 @@ func buildTablePairs(
 			missing = append(missing, i)
 			continue
 		}
-		resolve(i, findStatsTable(cc, pin, accs[i], dbs[i], tbls[i], snapshot))
+		item := findStatsTable(cc, pin, accs[i], dbs[i], tbls[i], snapshot)
+		if item == nil && pin.Partial() {
+			missing = append(missing, i)
+		} else {
+			resolve(i, item)
+		}
 		pin.Release()
 	}
 	if len(missing) > 0 {

@@ -794,6 +794,31 @@ func (ss *Session) CompleteSubscription(
 	return true, nil
 }
 
+// Failure responses carry only a table ID. Admit the response and retire
+// the matching generation under the same lock as CompleteSubscription so
+// a delayed error cannot be delivered to a replacement subscription.
+func (ss *Session) failSubscription(
+	id TableID, generation uint64, table api.TableID, code uint16, message string,
+) error {
+	ss.mu.Lock()
+	entry, ok := ss.tables[id]
+	if !ok || entry.state != TableOnSubscription || entry.generation != generation {
+		ss.mu.Unlock()
+		return nil
+	}
+	delete(ss.tables, id)
+	resp := ss.responses.Acquire()
+	resp.Response = newErrorResponse(table, code, message)
+	// The pull deadline may already have expired. Queue admission is
+	// nonblocking and the transport session still governs shutdown.
+	err := ss.enqueueResponse(ss.sessionCtx, resp, false)
+	ss.mu.Unlock()
+	if err != nil {
+		ss.rejectResponse(resp, err)
+	}
+	return err
+}
+
 // SendErrorResponse sends an error response without waiting for queue capacity.
 // Phase-2 subscription errors are reported by the single global logtail sender,
 // so a congested session must not delay progress for every other session.

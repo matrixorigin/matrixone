@@ -810,13 +810,16 @@ func publicationViewScopeError(ctx context.Context, subscriptionName, viewName, 
 	return moerr.NewInternalErrorf(ctx, format, args...)
 }
 
-func parsePublicationViewRelationRefs(
+// collectViewRelationRefs walks ordinary relation dependencies, including
+// referenced CTEs. Restore uses this for scheduling local views. Publication
+// additionally observes expressions to enforce its restrictions.
+func collectViewRelationRefs(
 	ctx context.Context,
 	viewData *plan.ViewData,
 	dbName string,
 	viewName string,
 	sessionLowerCaseTableNames int64,
-	subscriptionName string,
+	visitExpr func(tree.Expr),
 ) ([]publicationRelationRef, error) {
 	// The parse mode is the resolution context of the whole walk chain: the
 	// creation-time mode recorded by the binder when it persisted the
@@ -870,7 +873,7 @@ func parsePublicationViewRelationRefs(
 		err:                 &collector.walkErr,
 		collectTableName:    collector.collect,
 		enterCTEs:           publicationCTEMember{collector: &collector}.enterCTEs,
-		visitExpr:           collector.observeExpr,
+		visitExpr:           visitExpr,
 	}
 	remapDbInSelect(source, remap)
 	// WITH members the statement referenced are walked after the whole
@@ -889,7 +892,23 @@ func parsePublicationViewRelationRefs(
 			"cannot validate the relations of view '%s': its statement contains a form the dependency walker does not support",
 			viewName)
 	}
-	if len(collector.sequenceFunctions) > 0 {
+	return collector.refs, nil
+}
+
+func parsePublicationViewRelationRefs(
+	ctx context.Context,
+	viewData *plan.ViewData,
+	dbName string,
+	viewName string,
+	sessionLowerCaseTableNames int64,
+	subscriptionName string,
+) ([]publicationRelationRef, error) {
+	var functions publicationViewFunctions
+	refs, err := collectViewRelationRefs(ctx, viewData, dbName, viewName, sessionLowerCaseTableNames, functions.observeExpr)
+	if err != nil {
+		return nil, err
+	}
+	if len(functions.sequenceFunctions) > 0 {
 		// Sequence functions resolve their argument at execution time in the
 		// executing account (baseBinder defers them past binding), and
 		// sequence objects are never routed through a subscription, so a
@@ -899,9 +918,9 @@ func parsePublicationViewRelationRefs(
 		// value.
 		return nil, publicationViewScopeError(ctx, subscriptionName, viewName,
 			"table-level publication for database '%s' cannot publish view '%s': it calls sequence function '%s', and sequence objects do not resolve through subscriptions",
-			dbName, viewName, collector.sequenceFunctions[0])
+			dbName, viewName, functions.sequenceFunctions[0])
 	}
-	if len(collector.tableFunctions) > 0 {
+	if len(functions.tableFunctions) > 0 {
 		// Table functions that resolve a source relation from their arguments
 		// bind that relation through the executing account - table_changes
 		// through the compiler context at bind time, metadata_scan and
@@ -918,9 +937,9 @@ func parsePublicationViewRelationRefs(
 		// before any catalog write.
 		return nil, publicationViewScopeError(ctx, subscriptionName, viewName,
 			"table-level publication for database '%s' cannot publish view '%s': it reads table function '%s', which resolves its source through the executing account and does not operate through subscriptions",
-			dbName, viewName, collector.tableFunctions[0])
+			dbName, viewName, functions.tableFunctions[0])
 	}
-	if len(collector.relationResolvingFunctions) > 0 {
+	if len(functions.relationResolvingFunctions) > 0 {
 		// The scalar relation-resolving builtins freeze their source as string
 		// literals of the stored definition and resolve it only at execution,
 		// through the executing account's engine context (func_mo.go's
@@ -935,9 +954,9 @@ func parsePublicationViewRelationRefs(
 		// any catalog write.
 		return nil, publicationViewScopeError(ctx, subscriptionName, viewName,
 			"table-level publication for database '%s' cannot publish view '%s': it calls function '%s', which resolves its source relation through the executing account and does not operate through subscriptions",
-			dbName, viewName, collector.relationResolvingFunctions[0])
+			dbName, viewName, functions.relationResolvingFunctions[0])
 	}
-	return collector.refs, nil
+	return refs, nil
 }
 
 // isPublicationSequenceFunction reports whether name is one of the public
@@ -1041,6 +1060,16 @@ func isPublicationRelationResolvingScalarFunction(name string) bool {
 type publicationViewRefCollector struct {
 	defaultDatabase string
 	refs            []publicationRelationRef
+	// pending holds WITH members the statement referenced whose bodies have
+	// not been walked yet.
+	pending     []*tree.CTE
+	visited     map[*tree.CTE]struct{}
+	declRemap   map[*tree.CTE]remapDbContext
+	walkErr     error
+	unsupported bool
+}
+
+type publicationViewFunctions struct {
 	// sequenceFunctions records the sequence functions the statement calls.
 	// The binder resolves their argument at execution time in the executing
 	// account, so they can never bind inside a subscription and are rejected
@@ -1062,17 +1091,10 @@ type publicationViewRefCollector struct {
 	// same-named catalog - the validator rejects the view before any catalog
 	// write.
 	relationResolvingFunctions []string
-	// pending holds WITH members the statement referenced whose bodies have
-	// not been walked yet.
-	pending     []*tree.CTE
-	visited     map[*tree.CTE]struct{}
-	declRemap   map[*tree.CTE]remapDbContext
-	walkErr     error
-	unsupported bool
 }
 
 // observeExpr receives every expression node the shared walker reaches.
-func (c *publicationViewRefCollector) observeExpr(expr tree.Expr) {
+func (c *publicationViewFunctions) observeExpr(expr tree.Expr) {
 	if function, ok := expr.(*tree.FuncExpr); ok && function.FuncName != nil {
 		name := strings.ToLower(function.FuncName.Origin())
 		if isPublicationSequenceFunction(name) &&

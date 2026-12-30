@@ -182,7 +182,6 @@ func TestConsumeCheckpointWithTableID(t *testing.T) {
 		dataRanges,
 		tombstoneRanges,
 		1,
-		proc.Mp(),
 		fs,
 	)
 	require.NoError(t, err)
@@ -282,7 +281,6 @@ func TestConsumeCheckpointWithTableIDPropagatesIteratorError(t *testing.T) {
 				test.dataRanges,
 				test.tombstoneRanges,
 				1,
-				proc.Mp(),
 				fs,
 			)
 			require.ErrorIs(t, err, context.DeadlineExceeded)

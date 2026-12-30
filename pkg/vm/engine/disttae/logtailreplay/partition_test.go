@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 )
 
@@ -121,4 +122,55 @@ func TestConsumeSnapCkpsStopsAtCancellation(t *testing.T) {
 	start, end := partition.Snapshot().GetDuration()
 	require.Equal(t, types.MaxTs(), start)
 	require.True(t, end.IsEmpty())
+}
+
+func TestPartitionTruncateWithPendingCheckpoint(t *testing.T) {
+	for _, tombstone := range []bool{false, true} {
+		t.Run(map[bool]string{false: "data", true: "tombstone"}[tombstone], func(t *testing.T) {
+			ctx := t.Context()
+			p := NewPartition("", nil, 0, 1, 42, nil)
+			ids := [2]uint64{1, 42}
+			id := objectio.NewObjectid()
+			stats := objectio.NewObjectStatsWithObjectID(&id, true, false, false)
+			require.NoError(t, objectio.SetObjectStatsSize(stats, 1000))
+			require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
+			require.NoError(t, objectio.SetObjectStatsRowCnt(stats, 3))
+			created := objectio.ObjectEntry{ObjectStats: *stats, CreateTime: types.BuildTS(1, 0)}
+			dropped := created
+			dropped.DeleteTime = types.BuildTS(3, 0)
+			cutoff := types.BuildTS(4, 0)
+
+			// A lazy subscription publishes the newer drop before replaying the creation.
+			state, publish := p.MutateState()
+			state.UpdateDuration(created.CreateTime, types.MaxTs())
+			require.NoError(t, state.HandleObjectEntry(ctx, nil, dropped, tombstone))
+			state.AppendCheckpoint("older", p)
+			publish()
+
+			// An unsuccessful replay leaves the checkpoint pending for the next attempt.
+			require.ErrorIs(t, p.ConsumeCheckpoints(ctx, func(string, *PartitionState) error {
+				return context.Canceled
+			}), context.Canceled)
+			require.NoError(t, p.Truncate(ctx, ids, cutoff, nil))
+			require.NoError(t, p.ConsumeCheckpoints(ctx, func(_ string, s *PartitionState) error {
+				return s.HandleObjectEntry(ctx, nil, created, tombstone)
+			}))
+
+			lookup := func() (objectio.ObjectEntry, bool) {
+				s := p.Snapshot()
+				if tombstone {
+					return s.tombstoneObjectsNameIndex.Get(created)
+				}
+				return s.dataObjectsNameIndex.Get(created)
+			}
+			got, ok := lookup()
+			require.True(t, ok)
+			require.False(t, got.Visible(cutoff), "checkpoint replay resurrected a dropped object")
+			require.True(t, got.Visible(created.CreateTime))
+
+			require.NoError(t, p.Truncate(ctx, ids, cutoff, nil))
+			_, ok = lookup()
+			require.False(t, ok, "GC must resume after checkpoint replay")
+		})
+	}
 }

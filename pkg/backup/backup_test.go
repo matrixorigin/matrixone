@@ -415,7 +415,7 @@ func TestExecBackupRejectsIncompleteCheckpointResponse(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			err := execBackup(
-				context.Background(),
+				context.Background(), noCatalogPITR(),
 				"",
 				nil,
 				nil,
@@ -657,7 +657,7 @@ func TestBackupData(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
+	err = execBackup(ctx, noCatalogPITR(), "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -673,9 +673,10 @@ func TestBackupData(t *testing.T) {
 
 }
 
-// A committed appendable carrier is not a durable file until its first
-// append is flushed. Checkpointing before that append must leave WAL replay
-// responsible for the later payload, including after a backup checkpoint.
+// A committed appendable carrier is not a durable file until its first append is
+// flushed. A checkpoint before that append drops the empty carrier, because the
+// next checkpoint does not include its creation. WAL replay is then responsible
+// for the later payload in a new carrier, including after a backup checkpoint.
 func TestBackupCheckpointBeforeFirstAppend(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
@@ -710,7 +711,7 @@ func TestBackupCheckpointBeforeFirstAppend(t *testing.T) {
 	txn, rel = engine.GetRelation()
 	metas := testutil.GetAllAppendableMetas(rel, false)
 	require.Len(t, metas, 1)
-	require.Equal(t, carrierID, *metas[0].ID(), "the append must reuse the pre-checkpoint carrier")
+	require.NotEqual(t, carrierID, *metas[0].ID(), "no checkpoint would have the creation of the old carrier")
 	require.NoError(t, txn.Commit(ctx))
 	engine.Restart(ctx)
 	txn, rel = engine.GetRelation()
@@ -810,7 +811,7 @@ func TestBackupData2(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
+	err = execBackup(ctx, noCatalogPITR(), "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	require.NoError(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -879,7 +880,7 @@ func TestBackupData3(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
+	err = execBackup(ctx, noCatalogPITR(), "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -995,7 +996,7 @@ func TestBackupExcludesGlobalPublishedAfterSelection(t *testing.T) {
 		})
 
 		var files []*taeFile
-		require.NoError(t, execBackup(ctx, "", opts.Fs, dst, locations, 1, types.TS{}, "full", &files, nil, backupFileCopier{}))
+		require.NoError(t, execBackup(ctx, noCatalogPITR(), "", opts.Fs, dst, locations, 1, types.TS{}, "full", &files, nil, backupFileCopier{}))
 		require.NotContains(t, taeFilePaths(files), late)
 		_, err = dst.StatFile(ctx, late)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "unexpected stat error: %v", err)
@@ -1104,7 +1105,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 			}
 		}
 		var files []*taeFile
-		require.NoError(t, execBackup(ctx, "", opts.Fs, dstFs, locations, 1, types.TS{}, "full", &files, nil, backupFileCopier{}))
+		require.NoError(t, execBackup(ctx, noCatalogPITR(), "", opts.Fs, dstFs, locations, 1, types.TS{}, "full", &files, nil, backupFileCopier{}))
 		var backup *checkpoint.CheckpointEntry
 		metadataFiles, err := fileservice.SortedList(dstFs.List(ctx, ioutil.GetCheckpointDir()))
 		require.NoError(t, err)
@@ -1303,7 +1304,7 @@ func TestBackupData4(t *testing.T) {
 		locations = append(locations, location)
 	}
 	fileList := make([]*taeFile, 0)
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
+	err = execBackup(ctx, noCatalogPITR(), "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {
@@ -1428,7 +1429,7 @@ func TestBackupData5(t *testing.T) {
 			},
 		},
 	})
-	err = execBackup(ctx, "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
+	err = execBackup(ctx, noCatalogPITR(), "", db.Opts.Fs, service, locations, 1, types.TS{}, "full", &fileList, nil, backupFileCopier{})
 	assert.Nil(t, err)
 	fileMap := make(map[string]struct{})
 	for _, file := range fileList {

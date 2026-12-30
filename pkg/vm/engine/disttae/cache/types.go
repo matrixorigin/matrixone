@@ -121,12 +121,13 @@ func newTableCache() *tableCache {
 }
 
 func (c *tableCache) set(item *TableItem) (old *TableItem, replaced bool) {
+	// A table that readers find by name can also be found by ID.
+	if !item.deleted {
+		c.idIndex.Set(item)
+	}
 	old, replaced = c.data.Set(item)
 	if replaced && !old.deleted && old.Id != item.Id {
 		c.idIndex.Delete(old)
-	}
-	if !item.deleted {
-		c.idIndex.Set(item)
 	}
 	return
 }
@@ -179,6 +180,7 @@ type TableItem struct {
 	Defs             []engine.TableDef
 	schema           *candidateSchema
 	ref              *schemaRef
+	unmanaged        int64 // see schemaResidency.publish
 	replayClusterKey *readutil.ClusterKeyDescriptor
 	Version          uint32
 	Owner            uint32

@@ -95,7 +95,24 @@ func refreshPreparedCorrelationExpr(
 		if err != nil {
 			return false, err
 		}
-		changed = changed || updated
+		if updated {
+			// Rebinding can propagate the winning COLLATE priority to a
+			// same-charset operand. Tuple slots keep their producer's
+			// provenance. Real charset conversions remain on the casts.
+			if err := plan.VisitExprTree(call.Comparison, func(e *plan.Expr) error {
+				if col := e.GetCol(); col != nil {
+					if typ, ok := resolve(col, e.Typ); ok {
+						e.Typ.CollationCoercibility = typ.CollationCoercibility
+						e.Typ.CollationCoercibilitySet = typ.CollationCoercibilitySet
+						e.Typ.CollationMergeConflict = typ.CollationMergeConflict
+					}
+				}
+				return nil
+			}); err != nil {
+				return false, err
+			}
+			changed = true
+		}
 	} else if call.Reducer == plan.SubqueryRef_SCALAR {
 		if len(program.OutputTypes) != 1 {
 			return false, moerr.NewInternalError(ctx, "invalid prepared scalar outputs")

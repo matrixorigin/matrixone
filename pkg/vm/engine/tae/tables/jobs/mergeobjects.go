@@ -16,6 +16,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -260,6 +261,20 @@ func (task *mergeObjectsTask) GetMPool() *mpool.MPool {
 	return task.rt.VectorPool.Transient.GetMPool()
 }
 
+// The merge snapshot may predate a DROP. Consult the original catalog
+// entries, not the current binding of a possibly reused name. Only call
+// before HandleMergeEntryInTxn takes ownership of the transfer table.
+func (task *mergeObjectsTask) checkMergeTarget() error {
+	if task.tableEntry.IsActive() {
+		return nil
+	}
+	if task.transferTable != nil {
+		task.transferTable.Release()
+		task.transferTable = nil
+	}
+	return mergesort.ErrMergeTargetDropped
+}
+
 func (task *mergeObjectsTask) LoadNextBatch(
 	ctx context.Context, objIdx uint32, reuseBatch *batch.Batch,
 ) (*batch.Batch, *nulls.Nulls, func(), error) {
@@ -268,6 +283,9 @@ func (task *mergeObjectsTask) LoadNextBatch(
 	}
 	if task.nMergedBlk[objIdx] >= task.blkCnt[objIdx] {
 		return nil, nil, nil, mergesort.ErrNoMoreBlocks
+	}
+	if err := task.checkMergeTarget(); err != nil {
+		return nil, nil, nil, err
 	}
 	var err error
 	var data *batch.BatchWithDeletes
@@ -298,7 +316,13 @@ func (task *mergeObjectsTask) LoadNextBatch(
 	}()
 
 	obj := task.mergedObjsHandle[objIdx]
-	ctx = fileservice.WithFileServicePolicy(ctx, fileservice.SkipAllCache)
+	// The merge holds one batch per input object and bypasses the caches.
+	// Avoid downloading and pinning other blocks between this block's columns.
+	policy := fileservice.Policy(fileservice.SkipAllCache)
+	if !task.isTombstone {
+		policy |= fileservice.SplitExpensiveRanges
+	}
+	ctx = fileservice.WithFileServicePolicy(ctx, policy)
 	ctx = tables.WithPreservePhysicalRows(ctx)
 	if task.isTombstone {
 		err = obj.Scan(
@@ -483,12 +507,17 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 				task.tnDataBats[i] = nil
 			}
 		}
-		if err != nil {
+		if errors.Is(err, mergesort.ErrMergeTargetDropped) {
+			logutil.Info("[MERGE-STOP]", zap.String("task", task.Name()),
+				zap.String("phase", phaseDesc), zap.Error(err))
+		} else if err != nil {
 			logutil.Error("[MERGE-ERR]",
 				zap.String("task", task.Name()),
 				zap.String("phase", phaseDesc),
 				zap.Error(err),
 			)
+		}
+		if err != nil {
 			if task.commitEntry == nil || len(task.commitEntry.CreatedObjs) == 0 {
 				return
 			}
@@ -535,6 +564,10 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 	}
 
 	phaseDesc = "2-HandleMergeEntryInTxn"
+	// DROP may have committed during the last scan or output write.
+	if err = task.checkMergeTarget(); err != nil {
+		return err
+	}
 	if task.createdBObjs, err = HandleMergeEntryInTxn(
 		ctx,
 		task.txn,
