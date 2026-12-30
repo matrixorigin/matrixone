@@ -129,9 +129,53 @@ func (c *Compile) compilePublishedViewConsumer(nodeID int32, nodes []*plan.Node)
 		return nil, err
 	}
 	c.setAnalyzeCurrent(nil, int(nodeID))
-	// Keep the Merge even for one input. PreScopes are cancelled and joined
-	// with their consumer; a separate top-level SINK would not be.
+	if c.singleLocalMerge(producers) && plainPublishedViewProjection(nodes[nodeID]) &&
+		publishedViewProjectionChain(nodes, sink.Children[0], wiring) {
+		scope := producers[0]
+		if !scope.IsEnd && len(scope.PreScopes) > 0 && len(scope.RemoteReceivRegInfos) == 0 {
+			// The nested consumer already owns a coordinator merge. Keep its
+			// PreScopes and let the caller add this consumer's projection.
+			return producers, nil
+		}
+	}
+	// The first real Merge owns cancellation and joins its PreScopes even
+	// when there is only one input.
 	return []*Scope{c.newMergeScope(c.groupShuffleBucketsByCNIfNeeded(producers))}, nil
+}
+
+func publishedViewProjectionChain(nodes []*plan.Node, id int32, streams plan2.PublishedViewStreams) bool {
+	for {
+		n := nodes[id]
+		if !plainPublishedViewProjection(n) {
+			return false
+		}
+		switch n.NodeType {
+		case plan.Node_PROJECT:
+			if len(n.Children) != 1 || len(n.SourceStep) != 0 || n.ExtraOptions != "" {
+				return false
+			}
+			id = n.Children[0]
+		case plan.Node_SINK_SCAN:
+			_, live := streams.LiveConsumers[id]
+			return live
+		default:
+			return false
+		}
+	}
+}
+
+func plainPublishedViewProjection(n *plan.Node) bool {
+	if n.Limit != nil || n.Offset != nil || n.RankOption != nil || len(n.OrderBy) != 0 ||
+		len(n.FilterList) != 0 || len(n.BlockFilterList) != 0 || len(n.SendMsgList) != 0 || len(n.RecvMsgList) != 0 ||
+		len(n.RuntimeFilterBuildList) != 0 || len(n.RuntimeFilterProbeList) != 0 {
+		return false
+	}
+	for _, e := range n.ProjectList {
+		if col := e.GetCol(); col == nil || col.RelPos != 0 || col.ColPos < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func checkedPublishedScan(n *plan.Node) bool {
