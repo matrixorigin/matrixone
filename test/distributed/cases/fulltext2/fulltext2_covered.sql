@@ -121,6 +121,9 @@ select id, tag from uc where match(body) against('fox') and tag in ('apple', 'pe
 select id, body, tag from uc where match(body) against('fox') and tag in ('apple', 'pear');
 select id, tag from uc where match(body) against('fox') and tag like 'app%';
 select id, body, tag from uc where match(body) against('fox') and tag like 'app%';
+-- Accent folding must preserve the phrase hit without admitting reversed terms.
+select id, tag from uc where match(body) against('"red fox"' in boolean mode) and tag = 'Ápple';
+select id, body, tag from uc where match(body) against('"fox red"' in boolean mode) and tag = 'Ápple';
 drop table uc;
 
 -- Native Unicode PK definitions are rejected. Exercise Unicode comparisons on

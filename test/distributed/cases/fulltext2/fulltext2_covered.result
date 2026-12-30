@@ -188,6 +188,11 @@ select id, tag from uc where match(body) against('fox') and tag like 'app%';
 select id, body, tag from uc where match(body) against('fox') and tag like 'app%';
 ➤ id[-5,64,0]  ¦  body[-1,16383,0]  ¦  tag[12,20,0]  𝄀
 1  ¦  red fox  ¦  Apple
+select id, tag from uc where match(body) against('"red fox"' in boolean mode) and tag = 'Ápple';
+➤ id[-5,64,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  Apple
+select id, body, tag from uc where match(body) against('"fox red"' in boolean mode) and tag = 'Ápple';
+➤ id[-5,64,0]  ¦  body[-1,16383,0]  ¦  tag[12,20,0]  𝄀
 drop table uc;
 create table uc_native_pk (id varchar(20) collate utf8mb4_unicode_ci primary key);
 not supported: native Unicode collation column 'id' cannot be in primary key until collation-aware primary-key deduplication is supported
