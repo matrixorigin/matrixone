@@ -1517,7 +1517,6 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 		time.Now().Add(-c.eng.unsubscribeIdleTime()).UnixNano(),
 		c.memoryCutoff(c.eng.config.openTablesBudget))
 
-	// Phase 1: read phase, collect candidates
 	var toClean []unsubJob
 
 	c.subscribed.rw.RLock()
@@ -1533,21 +1532,34 @@ func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 	}
 	c.subscribed.rw.RUnlock()
 
-	if len(toClean) == 0 {
-		return
+	// The TN handles all requests of this CN in their order, also subscriptions,
+	// and sends the responses between the changes of all tables. So many requests
+	// at once would stop every transaction of this CN.
+	toClean = toClean[:min(len(toClean), maxUnsubscribes)]
+	for chunk := range slices.Chunk(toClean, unsubscribeChunk) {
+		if len(chunk) < len(toClean) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(unsubscribeChunkInterval):
+			}
+		}
+		c.unsubscribeUnused(ctx, chunk, cutoff)
 	}
+}
 
-	// Phase 2: write phase, re-check and mark
-	jobs := toClean[:0]
+// unsubscribeUnused unsubscribes the candidates that were not used since the
+// cutoff. Only they are marked, so nobody waits for a request that is not sent.
+func (c *PushClient) unsubscribeUnused(ctx context.Context, candidates []unsubJob, cutoff int64) {
+	jobs := make([]unsubJob, 0, len(candidates))
 	c.subscribed.rw.Lock()
-	for _, job := range toClean {
+	for _, job := range candidates {
 		ent, ok := c.subscribed.m[job.tableID]
 		if !ok || ent != job.entry || ent.state != job.state {
 			continue // state changed
 		}
-		// Re-check timestamp: table may have been accessed between Phase 1 and Phase 2
 		if ent.lastTs.Load() > cutoff {
-			continue // recently accessed, skip
+			continue // used since it was found
 		}
 		jobs = append(jobs, c.beginUnsubscribeLocked(job.tableID, ent))
 	}
@@ -1624,6 +1636,14 @@ func (c *PushClient) TryGC(ctx context.Context) {
 	}
 	c.doGCUnusedTable(ctx)
 }
+
+// A sweep unsubscribes at most 2,000 tables per second, and ends before the next
+// one starts. That one takes the rest.
+const (
+	maxUnsubscribes          = 32000
+	unsubscribeChunk         = 32
+	unsubscribeChunkInterval = 16 * time.Millisecond
+)
 
 // subscribedTable used to record table subscribed status.
 // only if m[table T] = true, T has been subscribed.

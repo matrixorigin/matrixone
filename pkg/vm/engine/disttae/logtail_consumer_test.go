@@ -2697,6 +2697,47 @@ func TestHighConcurrency_StressTest(t *testing.T) {
 	// No panic or race condition should occur
 }
 
+// A table that waits for its turn in a sweep stays subscribed, and is not
+// unsubscribed if it is used in the meantime.
+func TestSweepUnsubscribesInChunks(t *testing.T) {
+	ctx := t.Context()
+	var c PushClient
+	c.subscribed.m = make(map[uint64]*subEntry)
+	c.eng = &Engine{
+		partitions:  make(map[[2]uint64]*logtailreplay.Partition),
+		globalStats: newTestGlobalStats(ctx, nil, nil),
+	}
+	c.subscriber = &logTailSubscriber{}
+	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
+	c.subscriber.setReady()
+	bindMockUnsubscribeToClient(c.subscriber)
+	const count = 3 * unsubscribeChunk
+	for i := range uint64(count) {
+		ent := &subEntry{dbID: 1000, state: Subscribed}
+		ent.lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+		c.subscribed.m[i] = ent
+	}
+	sent, used := 0, 0
+	c.subscriber.sendUnSubscribe = func(context.Context, api.TableID) error {
+		sent++
+		if sent > 1 {
+			return nil
+		}
+		c.subscribed.rw.Lock()
+		defer c.subscribed.rw.Unlock()
+		for _, ent := range c.subscribed.m {
+			if ent.state == Subscribed {
+				ent.lastTs.Store(time.Now().UnixNano())
+				used++
+			}
+		}
+		return nil
+	}
+	c.doGCUnusedTable(ctx)
+	require.Equal(t, count-unsubscribeChunk, used)
+	require.Equal(t, unsubscribeChunk, sent)
+}
+
 // TestGC_FailedUnsubscribe tests GC behavior when unsubscribe fails
 func TestGC_FailedUnsubscribe(t *testing.T) {
 	ctx := context.Background()
