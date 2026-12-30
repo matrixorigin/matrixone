@@ -21,7 +21,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -472,18 +471,16 @@ func TestHnswSearchIsStaleConcurrentWithLoadAndReuseReset(t *testing.T) {
 		runSqlAutoCommit = oldAuto
 	}()
 
+	const service = "test-cn"
+	const accountID = uint32(42)
+	sqlproc := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(t.Context(), service, nil, accountID, nil))
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
 	rpcTimeout := moerr.NewRPCTimeoutNoCtx()
-	runSqlAutoCommit = func(_ context.Context, _ string, _ uint32, _, _ string) (executor.Result, error) {
-		return executor.Result{}, rpcTimeout
-	}
-
-	proc := testutil.NewProc(t)
-	mp := proc.Mp()
-	sqlproc := sqlexec.NewSqlProcess(proc)
-	var failGen atomic.Bool
+	var failGen bool
 	runSql = func(_ *sqlexec.SqlProcess, sql string) (executor.Result, error) {
 		if strings.Contains(sql, "SELECT checksum") {
-			if failGen.Load() {
+			if failGen {
 				return executor.Result{}, rpcTimeout
 			}
 			return genChecksumResult(t, mp, "aaa"), nil
@@ -495,42 +492,57 @@ func TestHnswSearchIsStaleConcurrentWithLoadAndReuseReset(t *testing.T) {
 		vectorindex.IndexConfig{},
 		vectorindex.IndexTableConfig{DbName: "db", MetadataTable: "m", IndexTable: "s"},
 	)
+	query := hnswGenerationSql(s.Tblcfg)
+	calls := 0
+	runSqlAutoCommit = func(_ context.Context, cn string, account uint32, db, sql string) (executor.Result, error) {
+		calls++
+		if cn != service || account != accountID || db != s.Tblcfg.DbName || sql != query {
+			t.Errorf("unexpected generation query: service=%q account=%d db=%q sql=%q", cn, account, db, sql)
+		}
+		return executor.Result{}, rpcTimeout
+	}
+
 	require.NoError(t, s.Load(sqlproc))
 	require.True(t, s.genValid)
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 40; i++ {
-			stale, err := s.IsStale()
-			if err != nil {
-				require.False(t, stale)
-			} else {
-				require.True(t, stale)
-			}
+	// The first reload keeps both snapshots valid, so the concurrent reader
+	// must query. Later checks may see either side of a generation reset.
+	for i := 0; i < 40; i++ {
+		failGen = i%2 == 1
+		before := calls
+		var stale bool
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			stale, err = s.IsStale()
+		}()
+		loadErr := s.Load(sqlproc)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("IsStale did not complete during reload")
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 40; i++ {
-			failGen.Store(i%2 == 1)
-			require.NoError(t, s.Load(sqlproc))
+		require.NoError(t, loadErr)
+		require.Equal(t, !failGen, s.genValid)
+		if i == 0 || err != nil {
+			require.Equal(t, before+1, calls)
+			require.ErrorIs(t, err, rpcTimeout)
+			require.False(t, stale)
+		} else {
+			require.Equal(t, before, calls)
+			require.True(t, stale)
 		}
-	}()
-	wg.Wait()
+	}
 
-	// Verify reload reuse resets stale genValid when generation capture fails.
-	failGen.Store(false)
-	require.NoError(t, s.Load(sqlproc))
-	require.True(t, s.genValid)
-
-	failGen.Store(true)
-	require.NoError(t, s.Load(sqlproc))
+	// The last reload failed to capture a generation. It must not reuse
+	// the previous snapshot for a background query.
 	require.False(t, s.genValid)
+	before := calls
 	stale, err := s.IsStale()
 	require.NoError(t, err)
 	require.True(t, stale)
+	require.Equal(t, before, calls)
 }
 
 // TestHnswGenerationSql pins the freshness-generation query: the per-model checksum column over the

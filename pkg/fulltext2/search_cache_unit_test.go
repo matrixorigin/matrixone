@@ -863,23 +863,23 @@ func TestFulltext2IsStaleConcurrentWithLoad(t *testing.T) {
 	oldAuto := runSqlAutoCommit
 	defer func() { runSqlAutoCommit = oldAuto }()
 
-	rpcTimeout := moerr.NewRPCTimeoutNoCtx()
-	runSqlAutoCommit = func(_ context.Context, _ string, _ uint32, _, _ string) (executor.Result, error) {
-		return executor.Result{}, rpcTimeout
-	}
-
-	sp, mp := mockSqlProc(t)
+	const service = "test-cn"
+	const accountID = uint32(42)
+	sp := sqlexec.NewSqlProcessWithContext(sqlexec.NewSqlContext(t.Context(), service, nil, accountID, nil))
+	mp := mpool.MustNewZero()
 	cfg := testStorageCfg()
-	var failGen atomic.Bool
+	defer mpool.DeleteMPool(mp)
+	rpcTimeout := moerr.NewRPCTimeoutNoCtx()
+	var failGen bool
 	swapRunSql(t, func(_ *sqlexec.SqlProcess, sql string) (executor.Result, error) {
 		switch {
 		case strings.Contains(sql, "MIN(chunk_id)"):
-			if failGen.Load() {
+			if failGen {
 				return executor.Result{}, rpcTimeout
 			}
 			return executor.Result{Mp: mp, Batches: []*batch.Batch{tailBoundsBatch(mp, -1, -1)}}, nil
 		case strings.Contains(sql, "MAX(timestamp)"):
-			if failGen.Load() {
+			if failGen {
 				return executor.Result{}, rpcTimeout
 			}
 			return executor.Result{Mp: mp, Batches: []*batch.Batch{int64Batch(mp, 42)}}, nil
@@ -891,43 +891,57 @@ func TestFulltext2IsStaleConcurrentWithLoad(t *testing.T) {
 	})
 
 	s := NewFulltext2Search(cfg)
+	query, _ := StaleGenSqls(cfg)
+	calls := 0
+	runSqlAutoCommit = func(_ context.Context, cn string, account uint32, db, sql string) (executor.Result, error) {
+		calls++
+		if cn != service || account != accountID || db != cfg.DbName || sql != query {
+			t.Errorf("unexpected generation query: service=%q account=%d db=%q sql=%q", cn, account, db, sql)
+		}
+		return executor.Result{}, rpcTimeout
+	}
+
 	require.NoError(t, s.Load(sp))
 	require.True(t, s.genValid)
 
-	// Exercise real Load() reuse concurrently with lock-free checkStale -> IsStale().
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 40; i++ {
-			stale, err := s.IsStale()
-			if err != nil {
-				require.False(t, stale)
-			} else {
-				require.True(t, stale)
-			}
+	// The first reload keeps both snapshots valid, so the concurrent reader
+	// must query. Later checks may see either side of a generation reset.
+	for i := 0; i < 40; i++ {
+		failGen = i%2 == 1
+		before := calls
+		var stale bool
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			stale, err = s.IsStale()
+		}()
+		loadErr := s.Load(sp)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("IsStale did not complete during reload")
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 40; i++ {
-			failGen.Store(i%2 == 1)
-			require.NoError(t, s.Load(sp))
+		require.NoError(t, loadErr)
+		require.Equal(t, !failGen, s.genValid)
+		if i == 0 || err != nil {
+			require.Equal(t, before+1, calls)
+			require.ErrorIs(t, err, rpcTimeout)
+			require.False(t, stale)
+		} else {
+			require.Equal(t, before, calls)
+			require.True(t, stale)
 		}
-	}()
-	wg.Wait()
+	}
 
-	// Verify a reload whose generation capture fails clears stale genValid from a prior load.
-	failGen.Store(false)
-	require.NoError(t, s.Load(sp))
-	require.True(t, s.genValid)
-
-	failGen.Store(true)
-	require.NoError(t, s.Load(sp))
+	// The last reload failed to capture a generation. It must not reuse
+	// the previous snapshot for a background query.
 	require.False(t, s.genValid)
+	before := calls
 	stale, err := s.IsStale()
 	require.NoError(t, err)
 	require.True(t, stale)
+	require.Equal(t, before, calls)
 }
 
 // TestFulltext2SearchInto pins the box-free LIMIT path: SearchInto fills the caller-owned
