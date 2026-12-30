@@ -958,6 +958,7 @@ func addTailFrame(segs []*Segment, deletes map[any]int64, start int64, data []by
 			return segs, deletes, err
 		}
 		seg.Recency = start
+		seg.isTail = true
 		segs = append(segs, seg)
 	case nDeletes > 0:
 		recs, err := DecodeDeleteLog(records)

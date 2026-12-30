@@ -390,6 +390,7 @@ func TestLoadTailSegmentsWithoutFrameRows(t *testing.T) {
 			t.Cleanup(func() { freeSegs(segs) })
 			require.Len(t, segs, 1)
 			require.Equal(t, int64(3), segs[0].Recency)
+			require.True(t, segs[0].isTail)
 			require.Equal(t, 3+FrameChunkCount(len(insFrame)), deletes[int64(9)])
 			require.Zero(t, files.opens, "the chunk rows are read, not index files")
 		})
