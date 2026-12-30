@@ -219,6 +219,10 @@ type viewColumnInference struct {
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs
 }
 
+// Restore checks temporary sources like CREATE, but must retain the stored
+// projection order when expanding stars.
+type restoredUsingOrderKey struct{}
+
 func inferViewColumns(
 	ctx CompilerContext,
 	stmt *tree.Select,
@@ -255,6 +259,8 @@ func inferViewColumns(
 			// Description and regeneration resolve names in the stored view.
 			// Authoring, including restore-owned CREATE, checks temporary sources.
 			binding = defines.WithPersistentViewBinding(binding)
+		} else if hasStoredDefinition {
+			binding = context.WithValue(binding, restoredUsingOrderKey{}, true)
 		}
 		ctx.SetContext(binding)
 		defer ctx.SetContext(previous)
@@ -453,11 +459,15 @@ func genViewTableDef(
 	}
 	persistedCreateSQL := rootSQL
 	definitionStmt := cloneTreeSelect(stmt)
-	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists, parserSQLMode); stableSelect != nil {
-		// Keep the bound, expanded SELECT for the parser-derived definition even
-		// when rootSQL contains additional statements and cannot be rewritten as a
-		// single CREATE VIEW statement. The legacy Stmt field still retains the
-		// original request for compatibility and first-statement parsing.
+	target := &tree.CreateView{
+		Name: tree.NewTableName(tree.Identifier(viewName), tree.ObjectNamePrefix{
+			SchemaName: tree.Identifier(viewDatabase), ExplicitSchema: viewDatabase != "",
+		}, nil),
+		ColNames:    colNames,
+		CheckOption: checkOption,
+	}
+	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists, parserSQLMode, target); stableSelect != nil {
+		// Keep the bound SELECT for metadata even if the SQL cannot be rewritten.
 		definitionStmt = stableSelect
 		if rewritten {
 			viewSql = stableViewSQL
@@ -540,7 +550,7 @@ func stableViewSQLWithExpandedStars(
 	viewSql string,
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs,
 ) (string, bool) {
-	stableSQL, _, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, expandedSelectLists, viewDefinitionSQLMode(ctx))
+	stableSQL, _, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, expandedSelectLists, viewDefinitionSQLMode(ctx), nil)
 	return stableSQL, rewritten
 }
 
@@ -550,6 +560,7 @@ func stableViewSQLWithExpandedStarsAndSelect(
 	viewSql string,
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs,
 	parserSQLMode string,
+	target *tree.CreateView,
 ) (string, *tree.Select, bool) {
 	// SAMPLE(*) expands to a sampling operator during binding. The rewriter
 	// leaves that query block intact while still stabilizing ordinary stars in
@@ -572,22 +583,45 @@ func stableViewSQLWithExpandedStarsAndSelect(
 			statement.Free()
 		}
 	}()
-	if len(stmts) != 1 {
+	if len(stmts) == 0 {
 		return viewSql, stableSelect, false
+	}
+	// Rebinding parses the first statement. Freeze its star before positional
+	// aliases are applied, retaining subsequent statements byte for byte.
+	var suffix string
+	if len(stmts) > 1 {
+		// The first statement may belong to another view. Persist just
+		// the current definition using its own aliases and bound SELECT.
+		for _, stmt := range stmts[1:] {
+			switch stmt.(type) {
+			case *tree.CreateView, *tree.AlterView:
+				if target == nil {
+					return viewSql, stableSelect, false
+				}
+				stable := *target
+				stable.AsSource = stableSelect
+				return formatStableViewSQL(&stable, parserSQLMode), stableSelect, true
+			}
+		}
+		fragments, err := mysql.SplitSqlByStatementFragmentsWithSQLMode(ctx.GetContext(), viewSql, ctx.GetLowerCaseTableNames(), parserSQLMode)
+		if err != nil || len(fragments) == 0 || fragments[0].SQL != viewSql[fragments[0].Start:fragments[0].End] {
+			return viewSql, stableSelect, false
+		}
+		suffix = viewSql[fragments[0].End:]
 	}
 
 	switch viewStmt := stmts[0].(type) {
 	case *tree.CreateView:
 		stableStmt := *viewStmt
 		stableStmt.AsSource = stableSelect
-		return formatStableViewSQL(&stableStmt, parserSQLMode), stableSelect, true
+		return formatStableViewSQL(&stableStmt, parserSQLMode) + suffix, stableSelect, true
 	case *tree.AlterView:
 		stableStmt := &tree.CreateView{
 			Name:     viewStmt.Name,
 			ColNames: viewStmt.ColNames,
 			AsSource: stableSelect,
 		}
-		return formatStableViewSQL(stableStmt, parserSQLMode), stableSelect, true
+		return formatStableViewSQL(stableStmt, parserSQLMode) + suffix, stableSelect, true
 	default:
 		return viewSql, nil, false
 	}
@@ -9264,12 +9298,24 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	// SET NULL writes the child key directly. Check before resolving the
 	// parent, including when foreign_key_checks=0 defers binding.
 	// Physical reconstruction can carry an already existing layout.
-	validateGenerated := fkHasSetNullAction(fkData.Def) &&
-		ddlReplayForTable(gctx, tableDef.Name) == nil && !trustedForeignKeyLayoutRebuild(gctx)
+	authored := ddlReplayForTable(gctx, tableDef.Name) == nil && !trustedForeignKeyLayoutRebuild(gctx)
+	validateGenerated := fkHasSetNullAction(fkData.Def) && authored
+	localColumns := make(map[string]struct{}, len(def.KeyParts))
 	// get the column (id,name,type) from tableDef for the foreign key
 	for i, keyPart := range def.KeyParts {
 		colName := keyPart.ColName.ColName()
 		if colDef, has := name2ColDef[colName]; has {
+			// Multiple FK slots mapping to one child column cannot both be
+			// maintained by a cascading update of distinct parent columns.
+			// Reject newly authored duplicate identities before resolving the
+			// parent (including FOREIGN_KEY_CHECKS=0 / forward references).
+			// Trusted physical replay preserves existing historical layouts.
+			if authored {
+				if _, duplicate := localColumns[colDef.Name]; duplicate {
+					return nil, moerr.NewErrDupFieldName(gctx, keyPart.ColName.ColNameOrigin())
+				}
+				localColumns[colDef.Name] = struct{}{}
+			}
 			if validateGenerated && colDef.GeneratedCol != nil {
 				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(gctx, "SET NULL")
 			}
