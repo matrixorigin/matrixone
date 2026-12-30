@@ -571,6 +571,7 @@ func TestCompoundMySQLSpecialNumericOrder(t *testing.T) {
 		{"select e as x from enum_order_t union all select null order by x+0", moEnumDisplayToIndexFun, true},
 		{"select null as x union all select s from enum_order_t order by x+0", moSetCastValueToIndexFun, true},
 		{"select e from enum_order_t union all select null order by cast(e as signed)", moEnumDisplayToIndexFun, true},
+		{"select e from enum_order_t union all select null order by cast(e as bit(16)) desc limit 1", moEnumDisplayToIndexFun, true},
 		{"select e from enum_order_t union all select null order by cast(e as char)+0", moEnumDisplayToIndexFun, false},
 		{"select e from enum_order_t union all select null order by length(e)", moEnumDisplayToIndexFun, false},
 		{"select cast(e as char) as x from enum_order_t union all select null order by x+0", moEnumDisplayToIndexFun, false},
