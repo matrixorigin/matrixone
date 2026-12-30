@@ -41,7 +41,8 @@ import (
 
 func TestSchemaEvolutionDisttaeOracle(t *testing.T) {
 	ctx := t.Context()
-	txn := newTransactionWithActivePKTableForTest(t, "id")
+	snapshot := types.BuildTS(6, 0)
+	txn := newTransactionWithActivePKTableAt(t, "id", snapshot.ToTimestamp())
 	table := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	table.proc.Store(txn.proc)
 	mp := txn.proc.Mp()
@@ -59,8 +60,6 @@ func TestSchemaEvolutionDisttaeOracle(t *testing.T) {
 	}
 	table.tableDef.FeatureFlag = features.SchemaEvolved
 	table.tableDef.Name2ColIndex = map[string]int32{"id": 0, "flag": 1, objectio.PhysicalAddr_Attr: 2}
-	snapshot := types.BuildTS(6, 0)
-	txn.op.(*mock_frontend.MockTxnOperator).EXPECT().SnapshotTS().Return(snapshot.ToTimestamp()).AnyTimes()
 	commit := types.BuildTS(2, 0)
 
 	input := batch.NewWithSize(1)
@@ -317,7 +316,6 @@ func TestWorkspaceReadsWithGeneratedRowID(t *testing.T) {
 	mp := txn.proc.Mp()
 	op := txn.op.(*mock_frontend.MockTxnOperator)
 	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
-	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 	txn.tnStores = []DNStore{{}}
 	txn.writeWorkspaceThreshold = 64 << 20
 
@@ -377,7 +375,6 @@ func TestWorkspaceReadsSparseColumnSequences(t *testing.T) {
 	mp := txn.proc.Mp()
 	op := txn.op.(*mock_frontend.MockTxnOperator)
 	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
-	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 	txn.tnStores = []DNStore{{}}
 	txn.writeWorkspaceThreshold = 64 << 20
 	packer := types.NewPacker()

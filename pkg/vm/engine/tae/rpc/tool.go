@@ -970,10 +970,11 @@ func (c *tableStatArg) Run() (err error) {
 	if c.tid == 0 {
 		return moerr.NewInfoNoCtx("invalid table id")
 	}
-	db, err := c.ctx.db.Catalog.GetDatabaseByID(uint64(c.did))
+	db, err := c.ctx.db.Catalog.OpenDatabase(context.Background(), uint64(c.did))
 	if err != nil {
 		return moerr.NewInfoNoCtx(fmt.Sprintf("failed to get db %v", c.did))
 	}
+	defer db.Unpin()
 	table, err := c.ctx.db.Catalog.OpenTable(context.Background(), db, db.GetTenantID(), "", uint64(c.tid), types.TS{})
 	if err != nil {
 		return moerr.NewInfoNoCtx(fmt.Sprintf("failed to get table %v", c.tid))
