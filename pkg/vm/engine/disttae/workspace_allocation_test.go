@@ -141,7 +141,7 @@ func TestWorkspaceAllocationStatementRollbackRetainsEarlierWrites(t *testing.T) 
 			txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
 			txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
 			txn.writeWorkspaceThreshold, txn.commitWorkspaceThreshold = 1<<40, 1<<40
-			op := newTxnOperatorForTestWithWorkspace(t, txn)
+			op := newWriteTxnOperatorForTest(t, txn)
 			txn.op = op
 			op.EXPECT().EnterIncrStmt().Times(3)
 			op.EXPECT().ExitIncrStmt().Times(3)

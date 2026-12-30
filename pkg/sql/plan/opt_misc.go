@@ -795,77 +795,76 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		return colGroup
 	}
 
-	// MARK and ANTI preserve input equalities even when ON is false or
-	// unknown. Only the deductions made in this ON list must stay local.
-	var inputMap map[[2]int32]int
+	// MARK and ANTI can distinguish FALSE from UNKNOWN. For example,
+	// a = b AND b = c does not make a = c redundant when b is NULL.
+	// Deduplicate pairs using input equalities, without merging their
+	// groups or publishing new columns from this ON list.
+	var local map[[2]int32]int
+	var compared map[[2]int]struct{}
 	if node.NodeType == plan.Node_JOIN && (node.JoinType == plan.Node_MARK || node.JoinType == plan.Node_ANTI) {
-		inputMap, parentColGroup = colMap, colGroup
-		colMap, colGroup = make(map[[2]int32]int), nil
+		local = make(map[[2]int32]int)
+		compared = make(map[[2]int]struct{})
 	}
 
-	// Copy only referenced groups, so a chain of MARK joins doesn't copy
-	// every earlier input at each step. Path compression below is local.
-	localRoots := make(map[int]int)
 	groupFor := func(col *plan.ColRef) (int, bool) {
 		key := [2]int32{col.RelPos, col.ColPos}
 		if id, ok := colMap[key]; ok {
+			for id != colGroup[id] {
+				colGroup[id] = colGroup[colGroup[id]]
+				id = colGroup[id]
+			}
 			return id, true
 		}
-		id := len(colGroup)
-		root, inherited := inputMap[key]
-		if inherited {
-			for parentColGroup[root] != root {
-				root = parentColGroup[root]
+		if local != nil {
+			id, ok := local[key]
+			if !ok {
+				id = len(colGroup) + len(local)
+				local[key] = id
 			}
-			if local, ok := localRoots[root]; ok {
-				colMap[key] = local
-				return local, true
-			}
-			localRoots[root] = id
+			return id, false
 		}
+		id := len(colGroup)
 		colMap[key] = id
 		colGroup = append(colGroup, id)
-		return id, inherited
+		return id, false
 	}
 
-	newOnList := make([]*plan.Expr, 0)
+	newOnList := make([]*plan.Expr, 0, len(node.OnList))
 	for _, expr := range node.OnList {
-		if exprf := expr.GetF(); exprf != nil {
-			if IsEqualFunc(exprf.Func.GetObj()) && !isJSONNumericComparisonArgs(exprf.Args) {
-				leftcol := exprf.Args[0].GetCol()
-				rightcol := exprf.Args[1].GetCol()
-				if leftcol != nil && rightcol != nil {
-					left, leftKnown := groupFor(leftcol)
-					right, rightKnown := groupFor(rightcol)
-					for colGroup[left] != colGroup[colGroup[left]] {
-						colGroup[left] = colGroup[colGroup[left]]
-					}
-					for colGroup[right] != colGroup[colGroup[right]] {
-						colGroup[right] = colGroup[colGroup[right]]
-					}
-					// A new singleton group cannot prove x = x. That predicate
-					// rejects NULL (including null-extended rows) and NaN.
-					if leftKnown && rightKnown && colGroup[left] == colGroup[right] {
-						continue
-					}
-					newOnList = append(newOnList, expr)
-					colGroup[colGroup[left]] = colGroup[right]
-				} else {
-					newOnList = append(newOnList, expr)
-				}
-			} else {
-				newOnList = append(newOnList, expr)
-			}
-		} else {
+		fn := expr.GetF()
+		if fn == nil || !IsEqualFunc(fn.Func.GetObj()) || isJSONNumericComparisonArgs(fn.Args) {
 			newOnList = append(newOnList, expr)
+			continue
 		}
+		leftCol, rightCol := fn.Args[0].GetCol(), fn.Args[1].GetCol()
+		if leftCol == nil || rightCol == nil {
+			newOnList = append(newOnList, expr)
+			continue
+		}
+		left, leftKnown := groupFor(leftCol)
+		right, rightKnown := groupFor(rightCol)
+		// A new singleton group cannot prove x = x. That predicate
+		// rejects NULL (including null-extended rows) and NaN.
+		if leftKnown && rightKnown && left == right {
+			continue
+		}
+		if compared != nil {
+			pair := [2]int{min(left, right), max(left, right)}
+			if _, duplicate := compared[pair]; duplicate {
+				continue
+			}
+			compared[pair] = struct{}{}
+		} else {
+			colGroup[left] = right
+		}
+		newOnList = append(newOnList, expr)
 	}
 	node.OnList = newOnList
 	if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_INNER {
 		node.OnList = removeImpliedIntegerJoinConditions(node.OnList)
 	}
 
-	if outerJoin || inputMap != nil {
+	if outerJoin {
 		return parentColGroup
 	}
 	return colGroup
