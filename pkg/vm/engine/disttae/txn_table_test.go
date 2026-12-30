@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -51,6 +52,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -837,6 +839,53 @@ func TestPrimaryKeysMayBeModifiedForTableCreatedInTxn(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, changed,
 		"a table created in this transaction has no committed remote history even during reconnect")
+}
+
+// Disk GC can delete a checkpoint after the TN has listed it.
+func TestSnapshotReadAsksAgainForDeletedCheckpoint(t *testing.T) {
+	tbl, eng := newPrimaryKeyCheckTableForTest(t)
+	ioutil.Start("")
+	t.Cleanup(func() { ioutil.Stop("") })
+	fs, err := fileservice.NewMemoryFS("test", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	eng.fs, eng.mp = fs, tbl.proc.Load().Mp()
+	eng.snapshotMgr = NewSnapshotManager()
+	eng.snapshotMgr.Init()
+	snapshot, end := types.BuildTS(15, 0), types.BuildTS(20, 0)
+
+	old := RequestSnapshotRead
+	t.Cleanup(func() { RequestSnapshotRead = old })
+	calls, replacedAt := 0, 2
+	var want *logtailreplay.PartitionState
+	RequestSnapshotRead = func(context.Context, *txnTable, *types.TS) (any, error) {
+		calls++
+		if calls == replacedAt {
+			part := logtailreplay.NewPartition("", eng.GetLatestCatalogCache(), 1, tbl.db.databaseId, tbl.tableId, nil)
+			state, done := part.MutateState()
+			state.UpdateDuration(types.TS{}, end)
+			done()
+			want = eng.snapshotMgr.Add(tbl.db.databaseId, tbl.tableId, part, tbl.tableName, snapshot)
+		}
+		start, to := types.TS{}.ToTimestamp(), end.ToTimestamp()
+		name := objectio.BuildObjectName(objectio.NewSegmentid(), 0)
+		return &cmd_util.SnapshotReadResp{Succeed: true, Entries: []*cmd_util.CheckpointEntryResp{{
+			Start: &start, End: &to, Version: logtail.CheckpointCurrentVersion,
+			Location1: objectio.BuildLocation(name, objectio.NewExtent(0, 0, 100, 100), 1, 0),
+		}}}, nil
+	}
+
+	ps, err := eng.getOrCreateSnapPartBy(context.Background(), tbl, snapshot)
+	require.NoError(t, err)
+	require.Same(t, want, ps)
+	require.Equal(t, 2, calls)
+
+	// It does not ask forever.
+	calls, replacedAt = 0, -1
+	eng.snapshotMgr = NewSnapshotManager()
+	eng.snapshotMgr.Init()
+	_, err = eng.getOrCreateSnapPartBy(context.Background(), tbl, snapshot)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+	require.Equal(t, snapshotReadFileRetries, calls)
 }
 
 func TestPKCheckHistoricalSnapshotFallbackIsTerminal(t *testing.T) {
