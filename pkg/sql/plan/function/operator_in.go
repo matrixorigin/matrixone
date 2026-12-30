@@ -16,6 +16,7 @@ package function
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
@@ -40,10 +41,9 @@ type opOperatorFixedIn[T TGenericOfIn] struct {
 }
 
 type opOperatorStrIn struct {
-	ready    bool
-	hasNull  bool
-	keyBytes func([]byte) []byte
-	mp       map[string]bool
+	ready       bool
+	hasNull     bool
+	containsKey func([]byte) bool
 }
 
 func newOpOperatorFixedIn[T TGenericOfIn]() *opOperatorFixedIn[T] {
@@ -105,48 +105,19 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 		!types.IsUnicodeCollation(typ.Charset)) {
 		typ = *left.GetType()
 	}
-	var insert func([]byte)
-	if typ.Oid.IsArray() {
-		appendKey := keycodec.BindCanonicalValue(typ).Append
-		var scratch []byte
-		op.keyBytes = func(v []byte) []byte {
-			scratch = appendKey(scratch[:0], v)
-			return scratch
-		}
-		// No NaN key can match a non-NaN key, so only list values need
-		// the extra check. A skipped NaN is a miss, not a SQL NULL.
-		selfEqual := BindVectorSelfEqual(typ)
-		insert = func(v []byte) {
-			if selfEqual(v) {
-				op.mp[string(op.keyBytes(v))] = true
-			}
-		}
-	} else {
-		op.keyBytes = bindStringInKey(typ.Charset, typ.Oid == types.T_char || tuple.GetType().Oid == types.T_char)
-		insert = func(v []byte) { op.mp[string(op.keyBytes(v))] = true }
-	}
-
 	if tuple.IsConstNull() {
 		op.hasNull = true
-		op.mp = make(map[string]bool)
+		op.containsKey = func([]byte) bool { return false }
 		return
 	}
-	p := vector.GenerateFunctionStrParameter(tuple)
-
+	n := tuple.Length()
 	if tuple.IsConst() {
-		v, null := p.GetStrValue(0)
-		if null {
-			op.hasNull = true
-			op.mp = make(map[string]bool)
-			return
-		}
-		op.mp = make(map[string]bool, 1)
-		insert(v)
-		return
+		n = 1
 	}
-
-	op.mp = make(map[string]bool)
-	for i := uint64(0); i < uint64(tuple.Length()); i++ {
+	insert, contains := bindInKeys(typ, tuple.GetType().Oid, n)
+	op.containsKey = contains
+	p := vector.GenerateFunctionStrParameter(tuple)
+	for i := uint64(0); i < uint64(n); i++ {
 		v, null := p.GetStrValue(i)
 		if null {
 			op.hasNull = true
@@ -154,6 +125,63 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 		}
 		insert(v)
 	}
+}
+
+func bindInKeys(typ types.Type, listType types.T, n int) (insert func([]byte), contains func([]byte) bool) {
+	// A pair of alternatives is common after OR-to-IN. Compare short lists
+	// directly, avoiding a canonical copy and a map lookup for every row.
+	if n <= 2 {
+		// typeswitch:partial Other vector types use the bound codec below.
+		switch typ.Oid {
+		case types.T_array_float32:
+			return bindShortVectorIn[float32](4)
+		case types.T_array_float64:
+			return bindShortVectorIn[float64](8)
+		}
+	}
+	keys := make(map[string]bool)
+	if typ.Oid.IsArray() {
+		appendKey := keycodec.BindCanonicalValue(typ).Append
+		var scratch []byte
+		keyBytes := func(v []byte) []byte {
+			scratch = appendKey(scratch[:0], v)
+			return scratch
+		}
+		// Only list values need the extra check. A skipped NaN is a miss,
+		// not a SQL NULL. Insertions own their keys and probes borrow scratch.
+		selfEqual := BindVectorSelfEqual(typ)
+		insert = func(v []byte) {
+			if selfEqual(v) {
+				keys[string(keyBytes(v))] = true
+			}
+		}
+		return insert, func(v []byte) bool { return keys[string(keyBytes(v))] }
+	}
+	keyBytes := bindStringInKey(typ.Charset, typ.Oid == types.T_char || listType == types.T_char)
+	return func(v []byte) { keys[string(keyBytes(v))] = true },
+		func(v []byte) bool { return keys[string(keyBytes(v))] }
+}
+
+func bindShortVectorIn[T constraints.Float](size int) (insert func([]byte), contains func([]byte) bool) {
+	var list [][]T
+	insert = func(v []byte) {
+		if len(v)%size == 0 {
+			list = append(list, slices.Clone(types.BytesToArray[T](v)))
+		}
+	}
+	contains = func(v []byte) bool {
+		if len(v)%size != 0 {
+			return false
+		}
+		probe := types.BytesToArray[T](v)
+		for _, candidate := range list {
+			if floatArrayEqual(probe, candidate) {
+				return true
+			}
+		}
+		return false
+	}
+	return insert, contains
 }
 
 func bindStringInKey(charset uint8, padSpace bool) func([]byte) []byte {
@@ -198,13 +226,6 @@ func vectorSelfEqual[T types.ArrayElement](typ types.Type, equal func([]T, []T) 
 		values := types.BytesToArray[T](v)
 		return equal(values, values)
 	}
-}
-
-func (op *opOperatorStrIn) containsKey(value []byte) bool {
-	// A lookup borrows the normalized bytes only for this expression. Map
-	// insertion above retains an owned string; probes need no owned copy.
-	_, ok := op.mp[string(op.keyBytes(value))]
-	return ok
 }
 
 func (op *opOperatorFixedIn[T]) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
