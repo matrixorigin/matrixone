@@ -263,7 +263,7 @@ func TestWarningDiagnosticAssignmentAtomicEviction(t *testing.T) {
 		want []string
 	}{
 		{"fits_after_multiple_evictions", 105, []string{"note", strings.Repeat("x", 105)}},
-		{"cannot_fit", 300, []string{"note", "later", "latest"}},
+		{"cannot_fit", 300, []string{"note"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			budget := NewWarningDiagnosticBudget(WarningDiagnosticRecordBytes("note") + WarningDiagnosticRecordBytes("later") + WarningDiagnosticRecordBytes("latest"))
@@ -277,6 +277,7 @@ func TestWarningDiagnosticAssignmentAtomicEviction(t *testing.T) {
 			require.Equal(t, charge, owner.Used())
 			owner.Release(charge)
 			require.Zero(t, owner.Used())
+			require.Zero(t, budget.constraintUsed)
 			var messages []string
 			for _, record := range records {
 				messages = append(messages, record.Message)
@@ -455,6 +456,72 @@ func TestWarningDiagnosticCR2EarlierColumnCutoff(t *testing.T) {
 	require.Empty(t, records)
 	require.Zero(t, budget.used)
 	require.Zero(t, budget.constraintUsed)
+}
+
+func TestWarningDiagnosticCR3FullCountEarlierColumnCutoff(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(250)
+	batch := NewWarningDiagnosticBatch(1, true, budget)
+	defer batch.Discard()
+	group := batch.NewAssignmentColumnGroup()
+	batch.AddIntegerAssignmentWarning(1, group, 1, func() string { return "late" })
+	require.Len(t, batch.records, 1)
+	require.False(t, batch.sealed)
+	require.EqualValues(t, 100, budget.Used())
+	batch.AddIntegerAssignmentWarning(1, group, 0, func() string { return strings.Repeat("x", 200) })
+	batch.AddConstraintWarning(3819, func() (string, bool) { return "fail", true }, 1)
+	total, records, owner, charge, sealed := batch.Take()
+	defer owner.Release(charge)
+	require.EqualValues(t, 3, total)
+	require.Empty(t, records)
+	require.True(t, sealed)
+	require.Zero(t, charge)
+	require.Zero(t, budget.Used())
+	require.Zero(t, budget.constraintUsed)
+}
+
+func TestWarningDiagnosticCR3FullCountEarlierRowCutoff(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		constraint bool
+		discard    bool
+	}{
+		{name: "with-constraint", constraint: true},
+		{name: "without-constraint"},
+		{name: "discard", constraint: true, discard: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := NewWarningDiagnosticBudget(250)
+			batch := NewWarningDiagnosticBatch(2, true, budget)
+			defer batch.Discard()
+			batch.AddIntegerAssignmentWarning(1, 0, 0, func() string { return "row1" })
+			batch.AddIntegerAssignmentWarning(3, 0, 0, func() string { return "row3" })
+			require.Len(t, batch.records, 2)
+			require.False(t, batch.sealed)
+			require.EqualValues(t, 200, budget.Used())
+			batch.AddIntegerAssignmentWarning(2, 0, 0, func() string {
+				return strings.Repeat("x", 200-WarningDiagnosticRecordOverhead)
+			})
+			wantTotal := uint64(3)
+			if tc.constraint {
+				batch.AddConstraintWarning(1062, func() (string, bool) { return "dupe", true }, 2)
+				wantTotal++
+			}
+			if tc.discard {
+				batch.Discard()
+				require.Zero(t, budget.Used())
+				require.Zero(t, budget.constraintUsed)
+				return
+			}
+			total, records, owner, charge, sealed := batch.Take()
+			owner.Release(charge)
+			require.Equal(t, wantTotal, total)
+			require.Equal(t, []WarningDiagnostic{{Level: "Warning", Code: 1264, Message: "row1"}}, records)
+			require.True(t, sealed)
+			require.EqualValues(t, 100, charge)
+			require.Zero(t, budget.Used())
+			require.Zero(t, budget.constraintUsed)
+		})
+	}
 }
 
 func TestWarningDiagnosticCR2IndependentCutoffs(t *testing.T) {

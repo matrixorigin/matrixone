@@ -295,9 +295,8 @@ func (b *WarningDiagnosticBatch) retainIntegerAssignmentWarningLocked(row, group
 			}
 		}
 		if last < 0 || !assignmentWarningBefore(row, group, column, b.records[last]) {
-			if b.sealed || beforeCutoff {
-				b.noteConversionCutoffLocked(row, group, column)
-			}
+			b.sealed = true
+			b.noteConversionCutoffLocked(row, group, column)
 			return
 		}
 		if needed < reclaim {
