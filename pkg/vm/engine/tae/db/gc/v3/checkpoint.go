@@ -469,7 +469,8 @@ func (c *checkpointCleaner) finishCatalogReplayLocked(
 		start := time.Now()
 		reader, err := c.getCkpReader(ctx, compacted)
 		if err != nil {
-			return fmt.Errorf("open compacted checkpoint %s for snapshot usage: %w", compacted, err)
+			logutil.Error("GC-REPLAY-USAGE-ERROR", zap.String("operation", "open"), zap.String("checkpoint", compacted.String()), zap.Error(err))
+			return err
 		}
 		if _, sarg, _ := fault.TriggerFault("replay error UT"); sarg != "" {
 			return moerr.NewInternalErrorNoCtxf("GC-REPLAY-GET-CHECKPOINT-DATA-ERROR %s", sarg)
@@ -480,7 +481,8 @@ func (c *checkpointCleaner) finishCatalogReplayLocked(
 			return nil
 		})
 		if err != nil {
-			return fmt.Errorf("read compacted checkpoint %s for snapshot usage: %w", compacted, err)
+			logutil.Error("GC-REPLAY-USAGE-ERROR", zap.String("operation", "read"), zap.String("checkpoint", compacted.String()), zap.Error(err))
+			return err
 		}
 		if err := context.Cause(ctx); err != nil {
 			return err
