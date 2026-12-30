@@ -145,6 +145,9 @@ type DB struct {
 
 	DBLocker io.Closer
 
+	// subscribedTables is nil until there is a logtail server.
+	subscribedTables atomic.Pointer[func() map[uint64]struct{}]
+
 	Closed *atomic.Value
 }
 

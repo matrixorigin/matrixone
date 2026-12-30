@@ -17,10 +17,10 @@ CN/DN CPU usage:
 sum(rate(container_cpu_usage_seconds_total{namespace=~"$namespace", pod=~"$pod", container!="", pod=~".*(cn|dn).*"}[$interval])) by (pod)
 ```
 
-DN merge OOM governor:
+DN merges that did not start for lack of memory:
 
 ```promql
-sum(increase(mo_task_merge_oom_pause_total{namespace=~"$namespace", pod=~"$pod"}[$interval])) by (pod)
+sum(increase(mo_task_merge_denied_total{namespace=~"$namespace", pod=~"$pod"}[$interval])) by (pod)
 ```
 
 Proxy CN health and all-busy:

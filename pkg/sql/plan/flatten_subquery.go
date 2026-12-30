@@ -599,6 +599,28 @@ func (builder *QueryBuilder) inlineDeepTablelessScalar(sub *plan.SubqueryRef) *p
 	return value
 }
 
+func allowTablelessTrueFilter(sub *plan.SubqueryRef) bool {
+	return sub.RowSize == 1 &&
+		(sub.Typ == plan.SubqueryRef_SCALAR && sub.Child == nil ||
+			sub.Typ == plan.SubqueryRef_IN || sub.Typ == plan.SubqueryRef_ANY && sub.Op == "=")
+}
+
+// A MARK join can pull up a filter, but its right input cannot project a
+// value from the left row. A tableless projection can be substituted directly.
+func (builder *QueryBuilder) quantifiedProjectionNeedsDependent(sub *plan.SubqueryRef) bool {
+	if sub.Child == nil || sub.Typ == plan.SubqueryRef_SCALAR || sub.RowSize != 1 {
+		return false
+	}
+	inner := builder.ctxByNode[sub.NodeId]
+	// Keep the existing pagination, HAVING and nested-operand checks.
+	if inner == nil || !inner.isCorrelated || inner.hasLimitOrOffset || inner.hasHaving || len(inner.projects) == 0 {
+		return false
+	}
+	// ORDER BY may add hidden columns after the visible result.
+	return hasCorrCol(inner.projects[0]) && !hasSubquery(sub.Child) &&
+		builder.tablelessProjection(sub.NodeId, allowTablelessTrueFilter(sub)) == nil
+}
+
 // Check the ordinary lowering rules before a DML guard defers the call.
 // The same rules apply to a nested subquery in the comparison operand.
 func (builder *QueryBuilder) subqueryInvocationRequired(
@@ -612,6 +634,7 @@ func (builder *QueryBuilder) subqueryInvocationRequired(
 	} else {
 		dependent = builder.existentialAggregateNeedsDependent(subquery) ||
 			builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded) ||
+			builder.quantifiedProjectionNeedsDependent(subquery) ||
 			builder.prepareCorrelatedAggregate(nodeID, subquery, ctx, guarded)
 	}
 	if !dependent && (ctx == nil || !ctx.icebergMergeClauseActive) &&
@@ -757,10 +780,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 
 	// A tableless projection can be substituted without changing row count.
 	subNode := builder.qry.Nodes[subID]
-	allowTrueFilter := subquery.RowSize == 1 &&
-		(subquery.Typ == plan.SubqueryRef_SCALAR && subquery.Child == nil ||
-			subquery.Typ == plan.SubqueryRef_IN || subquery.Typ == plan.SubqueryRef_ANY && subquery.Op == "=")
-	if builder.tablelessProjection(subID, allowTrueFilter) != nil {
+	if builder.tablelessProjection(subID, allowTablelessTrueFilter(subquery)) != nil {
 		switch subquery.Typ {
 		case plan.SubqueryRef_SCALAR:
 			if subquery.Child != nil {

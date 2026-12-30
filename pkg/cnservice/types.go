@@ -161,6 +161,11 @@ type Config struct {
 		// statistics of the subscribed tables. Above it, the least recently used
 		// tables are unsubscribed. The default is 512 MB, and 0 is no limit.
 		OpenTablesBudget *toml.ByteSize `toml:"open-tables-budget"`
+
+		// UnsubscribeIdleTime is the time without use after which a table is
+		// unsubscribed, also below the budget. The next use subscribes to it
+		// again. The default is 1 hour, and the minimum is 30 seconds.
+		UnsubscribeIdleTime toml.Duration `toml:"unsubscribe-idle-time"`
 	}
 
 	// parameters for cn-server related buffer.
