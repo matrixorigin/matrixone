@@ -41,4 +41,16 @@ execute paired;
 1  ¦  7  𝄀
 4  ¦  9
 deallocate prepare paired;
+create table targets (b int, id bigint);
+set session optimizer_hints = 'execType=2';
+insert into targets select 1, a.k from f a where a.l=0 and exists (select 1 from d where d.k=a.k);
+insert into targets select 2, a.k from f a where a.l=0 and not exists (select 1 from d where d.k=a.k);
+set session optimizer_hints = default;
+select b, id from targets order by b, id;
+➤ b[4,32,0]  ¦  id[-5,64,0]  𝄀
+1  ¦  1  𝄀
+1  ¦  2  𝄀
+1  ¦  4  𝄀
+2  ¦  3  𝄀
+2  ¦  5
 drop database paired_exists;
