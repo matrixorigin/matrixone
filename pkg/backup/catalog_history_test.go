@@ -90,10 +90,54 @@ func TestBackupPITRGlobalRoots(t *testing.T) {
 	}
 	check(files, 15, 35, 10, 20, 30, 35)
 	check(files, 20, 35, 20, 30, 35)
+	check([]*taeFile{files[5], files[4], files[2], files[0], files[1]}, 20, 35, 20, 30, 35)
 	check(files, 25, 30, 20, 30)
 	check(files, 31, 35, 30, 35)
 	check(files, 5, 40, 10, 20, 30, 40)
 	check(files[1:2], 10, 19)
 	compacted := &taeFile{path: ioutil.EncodeCompactCKPMetadataFullName(ts(0), ts(20))}
 	check(append([]*taeFile{compacted}, files...), 5, 35, 30, 35)
+}
+
+func TestBackupAccountSnapshotCut(t *testing.T) {
+	ctx := t.Context()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	cut := types.BuildTS(100, 1)
+	errRead := errors.New("snapshot lookup failed")
+	test := func(ts int64, id uint64, readErr error) (types.TS, error) {
+		exec := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
+			if strings.Contains(sql, "mo_pitr") {
+				return executor.Result{}, nil
+			}
+			require.Contains(t, sql, "mo_catalog.mo_snapshots {MO_TS = '100-1'}")
+			require.Contains(t, sql, "level = 'account'")
+			if readErr != nil {
+				return executor.Result{}, readErr
+			}
+			res := executor.NewMemResult([]types.Type{types.T_int64.ToType(), types.T_uint64.ToType()}, mp)
+			res.NewBatchWithRowCount(2)
+			require.NoError(t, executor.AppendFixedRows(res, 0, []int64{90, ts}))
+			require.NoError(t, executor.AppendFixedRows(res, 1, []uint64{7, id}))
+			return res.GetResult(), nil
+		})
+		h, err := backupHistory(ctx, exec, cut)
+		require.Zero(t, mp.CurrNB())
+		if err != nil {
+			return types.TS{}, err
+		}
+		require.NotNil(t, h)
+		return h.HistoryStart(), nil
+	}
+	got, err := test(41, 7, nil)
+	require.NoError(t, err)
+	require.Equal(t, types.BuildTS(41, 0), got)
+	_, err = test(1, 1, errRead)
+	require.ErrorIs(t, err, errRead)
+	for _, v := range []int64{-1, 0, 101} {
+		_, err = test(v, 0, nil)
+		require.Error(t, err)
+	}
+	_, err = test(50, 1<<32, nil)
+	require.Error(t, err)
 }

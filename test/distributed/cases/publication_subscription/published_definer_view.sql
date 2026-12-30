@@ -54,6 +54,11 @@ insert into pv_local.outer_rows values (1);
 insert into pv_local.scalar_rows values (2);
 grant select on table pv_local.outer_rows to pv_reader;
 grant select on table pv_local.scalar_rows to pv_reader;
+-- A qualified dependency also has a same-named local table on the subscriber.
+create database pv_source;
+create table pv_source.inner_v(k int);
+insert into pv_source.inner_v values (99);
+grant select on table pv_source.inner_v to pv_reader;
 -- The subscriber's own schema has the same meaning alone and in SHOW.
 select exists (select 1 from mo_catalog.mo_database where datname = 'pv_local') as has_local_schema;
 show full tables from pv_alias where exists (select 1 from mo_catalog.mo_database where datname = 'pv_local');
@@ -63,6 +68,15 @@ show table status from pv_alias where exists (select 1 from mo_catalog.mo_databa
 -- @session
 
 -- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
+select * from pv_alias.v;
+select k from pv_source.inner_v;
+-- The subscriber can read the output but cannot inspect the private inputs.
+explain select n from pv_alias.v;
+explain analyze select n from pv_alias.v;
+explain phyplan select n from pv_alias.v;
+explain phyplan analyze select n from pv_alias.v;
+prepare pv_explain from 'explain select n from pv_alias.v';
+select * from pv_alias.inner_v;
 select * from pv_alias.v;
 -- A normal LIMIT ends this consumer; a new statement on the same session
 -- must still execute the definition and return its own result.
@@ -77,7 +91,6 @@ show create view pv_alias.v;
 show create table pv_alias.v;
 select note from pv_alias.v;
 select * from pv_alias.t;
-select * from pv_alias.inner_v;
 update pv_alias.t set ok = 1 where k = 2;
 select x.n from pv_alias.v as x join pv_alias.t as y on x.n = y.k;
 use pv_alias;
@@ -94,7 +107,38 @@ show full tables from pv_alias where exists (select 1 from pv_local.scalar_rows)
 show table status from pv_alias where exists (select 1 from pv_local.scalar_rows);
 -- @session
 
+-- A prepared EXPLAIN must recheck the current publication membership,
+-- even when its old plan could bind a same-named local table.
+-- @session:id=1&user=pv_publisher:root&password=111
+alter publication pv_pub database pv_source table v,inner_v,t;
+-- @session
+-- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
+prepare pv_explain_cached from 'explain select n from pv_alias.v';
+prepare pv_explain_physical from 'explain phyplan analyze select n from pv_alias.v';
+-- @session
+-- @session:id=1&user=pv_publisher:root&password=111
+alter publication pv_pub database pv_source table v;
+-- @session
+-- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
+execute pv_explain_cached;
+execute pv_explain_physical;
+select n from pv_alias.v;
+-- @session
+-- @session:id=1&user=pv_publisher:root&password=111
+alter publication pv_pub database pv_source table v,inner_v,t;
+-- @session
+-- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
+-- @regex("Table Scan",true)
+execute pv_explain_cached;
+deallocate prepare pv_explain_cached;
+deallocate prepare pv_explain_physical;
+-- @session
+-- @session:id=1&user=pv_publisher:root&password=111
+alter publication pv_pub database pv_source table v;
+-- @session
+
 -- @session:id=3&user=pv_subscriber:root&password=111
+drop database pv_source;
 revoke select on table pv_local.scalar_rows from pv_reader;
 -- @session
 
@@ -132,6 +176,7 @@ revoke select on view pv_alias.* from pv_reader;
 -- @session
 
 -- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
+explain select n from pv_alias.v;
 execute pv_read using @pv_min;
 select v.n, null + (select o.k from pv_local.scalar_rows s where s.k > o.k limit 0) as scalar_value from pv_local.outer_rows o cross join pv_alias.v v;
 deallocate prepare pv_read;
@@ -223,6 +268,8 @@ select n from numeric_v;
 alter publication pv_pub database pv_source table bag_v,bag_all_v,unicode_v,numeric_v;
 -- @session
 -- @session:id=4&user=pv_subscriber:pv_client:pv_reader&password=111
+select count(*), sum(k) from pv_alias.bag_v;
+explain phyplan analyze select count(*), sum(k) from pv_alias.bag_v;
 select k from pv_alias.bag_v;
 select k from pv_alias.bag_all_v;
 select * from pv_alias.unicode_v;
@@ -348,12 +395,37 @@ revoke select on table pv_query_alias.* from pv_reader;
 execute pv_mixed using @pv_key;
 select id from pv_alias.outer_public_v order by id;
 show full tables from pv_alias where exists (select 1 from pv_query_alias.pv_export);
+-- Check ordinary EXPLAIN authorization before the QUERY publication guard.
+explain select id from pv_query_alias.pv_export;
 deallocate prepare pv_mixed;
 -- @session
 -- @session:id=3&user=pv_subscriber:root&password=111
 drop database pv_query_alias;
 -- @session
 -- @session:id=1&user=pv_publisher:root&password=111
+drop database pv_query_alias;
+-- @session
+drop publication pv_export;
+
+-- The publisher admin can expand private DEFINER views without explicit VIEW grants.
+create table pv_query_source.fact_rows(id int primary key, bucket int not null, dim_id int not null, amount bigint not null);
+insert into pv_query_source.fact_rows values (1,1,1,11),(2,200,2,22),(3,1,3,33);
+set @pv_saved_view_security_type = @@session.view_security_type;
+set view_security_type = 'DEFINER';
+create view pv_query_source.v_layer_1 as
+select f.id, f.amount from pv_query_source.fact_rows f
+join pv_query_source.mixed_rows d on f.dim_id = d.id where f.bucket < 100;
+create view pv_query_source.v_layer_2 as select id, amount from pv_query_source.v_layer_1;
+create view pv_query_source.v_public as select id, amount from pv_query_source.v_layer_2;
+set view_security_type = @pv_saved_view_security_type;
+select count(*), sum(amount) from pv_query_source.v_public;
+create publication pv_export database pv_query_source table v_public account pv_subscriber;
+-- @session:id=3&user=pv_subscriber:root&password=111
+create database pv_query_alias from sys publication pv_export;
+select count(*), sum(amount) from pv_query_alias.v_public;
+select id from pv_query_alias.v_layer_2;
+select id from pv_query_alias.fact_rows;
+select id from pv_query_alias.mixed_rows;
 drop database pv_query_alias;
 -- @session
 drop publication pv_export;

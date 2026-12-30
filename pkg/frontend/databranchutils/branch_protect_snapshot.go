@@ -185,42 +185,64 @@ func PitrRetentionLowerBound(now time.Time, length int, unit string) (int64, err
 	return lower.UnixNano(), nil
 }
 
-func historicalSourceOwnsComponent(
-	source HistoricalSource,
-	nodeIDs map[uint64]struct{},
-	edges []HistoricalLineageEdge,
-) bool {
-	switch strings.ToLower(source.Level) {
-	case "cluster":
-		return true
-	case "account":
-		for _, edge := range edges {
-			if source.AccountName == edge.AccountName {
-				return true
-			}
-		}
-	case "database":
-		for _, edge := range edges {
-			if source.AccountName == edge.AccountName &&
-				source.DatabaseName == edge.DatabaseName {
-				return true
-			}
-		}
-	case "table":
-		if source.ObjectID != 0 {
-			if _, ok := nodeIDs[source.ObjectID]; ok {
-				return true
-			}
-		}
-		for _, edge := range edges {
-			if source.AccountName == edge.AccountName &&
-				source.DatabaseName == edge.DatabaseName &&
-				source.TableName == edge.TableName {
-				return true
-			}
+// A generation is protected if any matching source starts at or before its
+// clone timestamp. Index the earliest boundary per scope once, instead of
+// scanning and copying all owners for every disconnected lineage.
+type historicalScope struct {
+	level, account, database, table string
+	objectID                        uint64
+}
+
+type historicalBounds map[historicalScope]int64
+
+func indexHistoricalSources(sources []HistoricalSource) historicalBounds {
+	bounds := make(historicalBounds, len(sources))
+	record := func(key historicalScope, ts int64) {
+		if old, ok := bounds[key]; !ok || ts < old {
+			bounds[key] = ts
 		}
 	}
-	return false
+	for _, source := range sources {
+		key := historicalScope{level: strings.ToLower(source.Level)}
+		switch key.level {
+		case "table":
+			if source.ObjectID != 0 {
+				record(historicalScope{objectID: source.ObjectID}, source.OldestTS)
+			}
+			key.table = source.TableName
+			fallthrough
+		case "database":
+			key.database = source.DatabaseName
+			fallthrough
+		case "account":
+			key.account = source.AccountName
+		case "cluster":
+		default:
+			continue
+		}
+		record(key, source.OldestTS)
+	}
+	return bounds
+}
+
+func (bounds historicalBounds) oldest(component []uint64, edges map[uint64]HistoricalLineageEdge) (int64, bool) {
+	oldest, found := bounds[historicalScope{level: "cluster"}]
+	include := func(key historicalScope) {
+		if ts, ok := bounds[key]; ok && (!found || ts < oldest) {
+			oldest, found = ts, true
+		}
+	}
+	for _, id := range component {
+		// A table snapshot may name a root without a metadata row, or an
+		// earlier physical ID whose name has changed.
+		include(historicalScope{objectID: id})
+		if edge, ok := edges[id]; ok {
+			include(historicalScope{level: "account", account: edge.AccountName})
+			include(historicalScope{level: "database", account: edge.AccountName, database: edge.DatabaseName})
+			include(historicalScope{level: "table", account: edge.AccountName, database: edge.DatabaseName, table: edge.TableName})
+		}
+	}
+	return oldest, found
 }
 
 // ComputeAlterLineageCompactionPlan finds ALTER-only generations that no
@@ -240,6 +262,7 @@ func computeAlterLineageCompactionPlan(
 ) AlterLineageCompactionPlan {
 	visited := make(map[uint64]struct{}, len(dag.Info))
 	plan := AlterLineageCompactionPlan{}
+	bounds := indexHistoricalSources(sources)
 
 	for start := range dag.Info {
 		if _, ok := visited[start]; ok {
@@ -260,20 +283,7 @@ func computeAlterLineageCompactionPlan(
 			// generations must survive for comparisons with a restored branch.
 			liveAncestors = dag.liveGenerationAncestors(component)
 		}
-		componentNodeIDs := make(map[uint64]struct{}, len(component))
-		componentEdges := make([]HistoricalLineageEdge, 0, len(component))
-		for _, tableID := range component {
-			componentNodeIDs[tableID] = struct{}{}
-			if edge, ok := edges[tableID]; ok {
-				componentEdges = append(componentEdges, edge)
-			}
-		}
-		componentSources := make([]HistoricalSource, 0, len(sources))
-		for _, source := range sources {
-			if historicalSourceOwnsComponent(source, componentNodeIDs, componentEdges) {
-				componentSources = append(componentSources, source)
-			}
-		}
+		oldest, owned := bounds.oldest(component, edges)
 		for _, tableID := range component {
 			meta, ok := dag.Info[tableID]
 			if !ok || !IsAlterLineageLevel(meta.Level) {
@@ -296,14 +306,7 @@ func computeAlterLineageCompactionPlan(
 			if !ok && !meta.Deleted {
 				continue
 			}
-			covered := false
-			for _, source := range componentSources {
-				if source.OldestTS <= meta.CloneTS {
-					covered = true
-					break
-				}
-			}
-			if covered {
+			if owned && oldest <= meta.CloneTS {
 				continue
 			}
 			plan.TableIDs = append(plan.TableIDs, tableID)
@@ -316,30 +319,28 @@ func computeAlterLineageCompactionPlan(
 	return plan
 }
 
-// CompleteAlterLineageCompactionPlan checks the physical owners' snapshot
-// catalogs before deleting any edge. Only components still eligible for
-// reclamation after the system owners have been evaluated need tenant reads.
-func CompleteAlterLineageCompactionPlan(
-	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+// Filter only the components still eligible after checking system owners.
+// Each component is visited once, including any retired logical branches.
+func (d BranchReclaimDag) filterLineageOwners(
+	edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
 	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
-	loadSnapshotTables func([]HistoricalSource, []uint64) ([]HistoricalSnapshotTable, error),
-) (AlterLineageCompactionPlan, error) {
-	plan := ComputeAlterLineageCompactionPlan(dag, edges, sources)
+) (AlterLineageCompactionPlan, []HistoricalSource, []uint64, error) {
+	plan := ComputeAlterLineageCompactionPlan(d, edges, sources)
 	if len(plan.TableIDs) == 0 {
-		return plan, nil
+		return plan, sources, nil, nil
 	}
 	accounts := make(map[string]struct{})
 	branchOwners := make(map[uint32]struct{})
-	retiredBranches := make(map[uint64]struct{})
+	var retired []uint64
 	visited := make(map[uint64]struct{})
 	for _, start := range plan.TableIDs {
-		component, _ := dag.connectedComponent(start, visited)
+		component, _ := d.connectedComponent(start, visited)
 		for _, id := range component {
 			if edge, ok := edges[id]; ok && edge.AccountName != "" && edge.AccountName != "sys" {
 				accounts[edge.AccountName] = struct{}{}
 			}
-			if node, ok := dag.Info[id]; ok && node.Deleted && isLogicalBranchOwnerLevel(node.Level) {
-				retiredBranches[id] = struct{}{}
+			if node, ok := d.Info[id]; ok && node.Deleted && isLogicalBranchOwnerLevel(node.Level) {
+				retired = append(retired, id)
 				if node.Creator != 0 {
 					branchOwners[uint32(node.Creator)] = struct{}{}
 				}
@@ -349,19 +350,31 @@ func CompleteAlterLineageCompactionPlan(
 	if len(accounts) != 0 || len(branchOwners) != 0 {
 		local, err := loadTenantSnapshots(slices.Sorted(maps.Keys(accounts)), slices.Sorted(maps.Keys(branchOwners)))
 		if err != nil {
-			return AlterLineageCompactionPlan{}, err
+			return AlterLineageCompactionPlan{}, nil, nil, err
 		}
 		if len(local) != 0 {
 			sources = append(sources, local...)
-			plan = ComputeAlterLineageCompactionPlan(dag, edges, sources)
+			plan = ComputeAlterLineageCompactionPlan(d, edges, sources)
 		}
 	}
-	if len(plan.TableIDs) == 0 || len(retiredBranches) == 0 {
-		return plan, nil
+	return plan, sources, retired, nil
+}
+
+// CompleteAlterLineageCompactionPlan checks the physical owners' snapshot
+// catalogs before deleting any edge. Only components still eligible for
+// reclamation after the system owners have been evaluated need tenant reads.
+func CompleteAlterLineageCompactionPlan(
+	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
+	loadSnapshotTables func([]HistoricalSource, []uint64) ([]HistoricalSnapshotTable, error),
+) (AlterLineageCompactionPlan, error) {
+	plan, sources, retired, err := dag.filterLineageOwners(edges, sources, loadTenantSnapshots)
+	if err != nil || len(plan.TableIDs) == 0 || len(retired) == 0 {
+		return plan, err
 	}
 	// Find retired branch generations that a user snapshot can restore.
 	// Their links to current tables can predate the user snapshot.
-	retired := slices.Sorted(maps.Keys(retiredBranches))
+	slices.Sort(retired)
 	tables, err := loadSnapshotTables(dag.HistoricalSnapshotSourcesForRetiredBranches(sources, retired), retired)
 	if err != nil {
 		return AlterLineageCompactionPlan{}, err
@@ -466,6 +479,82 @@ func (d BranchReclaimDag) ComponentHasLiveLogicalBranch(start uint64) bool {
 // generations and roots, and reports whether a live logical branch owns them.
 func (d BranchReclaimDag) LineageComponent(start uint64) ([]uint64, bool) {
 	return d.connectedComponent(start, make(map[uint64]struct{}))
+}
+
+// OnlyAlterHistory excludes even retired logical branches: their snapshots
+// can still depend on the last live descendant. Roots need not have a row.
+func (d BranchReclaimDag) OnlyAlterHistory(component []uint64) bool {
+	for _, id := range component {
+		if node, ok := d.Info[id]; ok && node.Level != AlterLineageLevel {
+			return false
+		}
+	}
+	return true
+}
+
+// A LineageBatch keeps component boundaries so lock contention can be
+// isolated without separating siblings from their historical owners.
+type LineageBatch [][]uint64
+
+func (b LineageBatch) IDs() []uint64 {
+	ids := slices.Concat(b...)
+	slices.Sort(ids)
+	return ids
+}
+
+// DiscoverLineageBatches excludes protected histories using the snapshot
+// catalogs. Historical table lookups for retired branches stay bounded to
+// the locked recheck in CompleteAlterLineageCompactionPlan.
+func (d BranchReclaimDag) DiscoverLineageBatches(
+	edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error), target int,
+) ([]LineageBatch, error) {
+	plan, _, _, err := d.filterLineageOwners(edges, sources, loadTenantSnapshots)
+	if err != nil {
+		return nil, err
+	}
+	return d.lineageBatches(plan.TableIDs, edges, target), nil
+}
+
+// lineageBatches packs independent components in tenant order. The account
+// is only a locality hint: the locked check still examines every owner of a
+// cross-account component. One large component can exceed the batch target.
+func (d BranchReclaimDag) lineageBatches(
+	candidates []uint64, edges map[uint64]HistoricalLineageEdge, target int,
+) []LineageBatch {
+	visited := make(map[uint64]struct{})
+	byAccount := make(map[string]LineageBatch)
+	for _, id := range candidates {
+		component, _ := d.connectedComponent(id, visited)
+		if len(component) == 0 {
+			continue
+		}
+		var account string
+		for _, member := range component {
+			if name := edges[member].AccountName; name != "" && (account == "" || name < account) {
+				account = name
+			}
+		}
+		byAccount[account] = append(byAccount[account], component)
+	}
+
+	var batches []LineageBatch
+	var batch LineageBatch
+	size := 0
+	for _, account := range slices.Sorted(maps.Keys(byAccount)) {
+		for _, component := range byAccount[account] {
+			if size > 0 && size+len(component) > target {
+				batches = append(batches, batch)
+				batch, size = nil, 0
+			}
+			batch = append(batch, component)
+			size += len(component)
+		}
+	}
+	if len(batch) > 0 {
+		batches = append(batches, batch)
+	}
+	return batches
 }
 
 // BuildAlterLineageSnapshotDeleteSQL deletes only branch-managed snapshots.
