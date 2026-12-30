@@ -37,12 +37,16 @@ type config struct {
 	prefix      string
 
 	accounts, databases, tables, indexes, rows int
+	// Only the first filled tables of each database have rows.
+	filled int
 
 	sessions       int
 	hotSessions    int
 	tablesPerVisit int
 	rounds         int
 	duration       time.Duration
+	think          time.Duration
+	slow           time.Duration
 	timeout        time.Duration
 	seed           uint64
 
@@ -89,11 +93,14 @@ func run(args []string, env environment) error {
 	fs.IntVar(&cfg.tables, "tables", 100, "tables per database")
 	fs.IntVar(&cfg.indexes, "indexes", 2, "secondary indexes per table: 0, 1 or 2")
 	fs.IntVar(&cfg.rows, "rows", 10, "rows inserted into each table by create")
+	fs.IntVar(&cfg.filled, "filled-tables", 0, "tables per database that get rows; 0 means all. Every second table that a session uses is one of them")
 	fs.IntVar(&cfg.sessions, "sessions", 1000, "concurrent sessions (create: concurrent DDL sessions)")
 	fs.IntVar(&cfg.hotSessions, "hot-sessions", 0, "extra sessions that stay on one set of tables, to measure isolation")
 	fs.IntVar(&cfg.tablesPerVisit, "visit-tables", 5, "tables used before a session moves to another account")
 	fs.IntVar(&cfg.rounds, "rounds", 10, "insert/select/update/select/delete rounds per table")
 	fs.DurationVar(&cfg.duration, "duration", 10*time.Minute, "how long to run")
+	fs.DurationVar(&cfg.think, "think", 0, "average pause of a session before each statement; without one, many sessions measure the queue for the CPUs")
+	fs.DurationVar(&cfg.slow, "slow", 0, "print each statement that takes longer, with the time when it ended; 0 disables")
 	fs.DurationVar(&cfg.timeout, "timeout", time.Minute, "timeout of one statement")
 	fs.Uint64Var(&cfg.seed, "seed", 1, "random seed")
 	fs.StringVar(&processes, "process", "", "comma-separated name=debug-http-url[@pid] of the servers to sample memory from")
@@ -109,8 +116,11 @@ func run(args []string, env environment) error {
 		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
 	if cfg.accounts < 1 || cfg.databases < 1 || cfg.tables < 1 || cfg.sessions < 1 ||
-		cfg.tablesPerVisit < 1 || cfg.rounds < 1 || cfg.rows < 0 || cfg.indexes < 0 || cfg.indexes > 2 {
+		cfg.tablesPerVisit < 1 || cfg.rounds < 1 || cfg.rows < 0 || cfg.think < 0 || cfg.filled < 0 || cfg.filled > cfg.tables || cfg.indexes < 0 || cfg.indexes > 2 {
 		return fmt.Errorf("invalid size")
+	}
+	if cfg.filled == 0 {
+		cfg.filled = cfg.tables
 	}
 	cfg.addrs = strings.Split(addrs, ",")
 	var err error
