@@ -2117,6 +2117,17 @@ func (p *launchPad) Reset() {
 
 var ReleaseDate int64 = 1747559040461945825 //  2025-05-18 17:04:00.461945825 +0800 CST
 
+// levelForMerge returns the level of an object, and 1 for a large object of level
+// 0. A flush writes such objects. Merges of level 0 take only small objects, so
+// it would never be merged, and all reads of its key range would read it too.
+func levelForMerge(stat *objectio.ObjectStats) int8 {
+	level := stat.GetLevel()
+	if level == 0 && stat.OriginSize() > common.DefaultMinOsizeQualifiedBytes {
+		return 1
+	}
+	return level
+}
+
 func (p *launchPad) InitWithTrigger(trigger *MMsgTaskTrigger, lastMergeTime time.Time) {
 	p.table = trigger.table
 	p.lastMergeTime = p.clock.Since(lastMergeTime)
@@ -2138,7 +2149,7 @@ func (p *launchPad) InitWithTrigger(trigger *MMsgTaskTrigger, lastMergeTime time
 	if trigger.l0 != nil || trigger.ln != nil {
 		for item := range p.table.IterDataItem() {
 			stat := item.GetObjectStats()
-			lv := stat.GetLevel()
+			lv := levelForMerge(stat)
 			if checkCreateTime &&
 				item.GetCreatedAt().Physical() < ReleaseDate &&
 				stat.OriginSize() > common.DefaultMinOsizeQualifiedBytes {
