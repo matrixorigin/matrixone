@@ -2104,10 +2104,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			if col.GeneratedCol == nil {
 				continue
 			}
-			genExpr := builder.applyGeneratedColumnAssignmentCast(
-				DeepCopyExpr(col.GeneratedCol.Expr),
-				builder.isInsertIgnore, col.Name,
-			)
+			genExpr := builder.generatedColumnAssignmentExpr(col, builder.isInsertIgnore)
 			genExpr = substituteColRefsInExpr(genExpr, finalRowExprs, 0)
 			updateExprs[col.Name] = genExpr
 			orderedNames = append(orderedNames, col.Name)
@@ -3964,10 +3961,7 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 
 	for _, i := range generatedColIdxs {
 		col := tableDef.Cols[i]
-		genExpr := builder.applyGeneratedColumnAssignmentCast(
-			DeepCopyExpr(col.GeneratedCol.Expr),
-			builder.isInsertIgnore, col.Name,
-		)
+		genExpr := builder.generatedColumnAssignmentExpr(col, builder.isInsertIgnore)
 		inlineGeneratedColExpr(genExpr, colIdxToProjPos, projList1)
 		proj1Pos := genColIdxToProj1Pos[i]
 		projList1[proj1Pos] = genExpr

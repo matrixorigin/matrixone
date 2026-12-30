@@ -1430,6 +1430,30 @@ func inlineGeneratedColExpr(expr *plan.Expr, colIdxToProjPos map[int32]int32, pr
 	}
 }
 
+// generatedColumnAssignmentExpr copies a persisted generated expression for a
+// write. Ordinary width-specific CAST syntax (including ::) shares overload 0
+// with the released assignment cast, so its stored declaration is needed to
+// distinguish an explicit outer conversion from the column assignment.
+func (builder *QueryBuilder) generatedColumnAssignmentExpr(col *ColDef, isIgnore bool) *Expr {
+	expr := DeepCopyExpr(col.GeneratedCol.Expr)
+	if fn := expr.GetF(); fn != nil && fn.GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, 0) &&
+		!fn.GetSyntaxExplicitCast() && types.T(expr.Typ.Id).IsInteger() {
+		stmt, spec, err := parseGeneratedColumnOrigin(builder.GetContext(), col.GeneratedCol.OriginString, col.GeneratedCol.IsStored)
+		if err != nil {
+			// The ordinary overload alone cannot prove assignment provenance.
+			return expr
+		}
+		defer stmt.Free()
+		if cast, ok := unwrapParenExpr(extractGeneratedAttr(spec).Expr).(*tree.CastExpr); ok {
+			target, err := getTypeFromAst(builder.GetContext(), cast.Type)
+			if err != nil || isSameColumnType(target, expr.Typ) {
+				return expr
+			}
+		}
+	}
+	return builder.applyGeneratedColumnAssignmentCast(expr, isIgnore, col.Name)
+}
+
 // applyGeneratedColumnAssignmentCast upgrades persisted legacy cast_strict
 // wrappers to cast_assign and uses cast_ignore for INSERT/UPDATE IGNORE. This
 // keeps generated-column assignment semantics compatible across catalog
@@ -1444,7 +1468,8 @@ func (builder *QueryBuilder) applyGeneratedColumnAssignmentCast(expr *plan.Expr,
 		return expr
 	}
 	if f.Func.ObjName != "cast_assign" && f.Func.ObjName != "cast_strict" &&
-		!(f.Func.ObjName == "cast" && !f.GetSyntaxExplicitCast() && types.T(expr.Typ.Id).IsInteger()) {
+		!(f.Func.ObjName == "cast" && f.Func.Obj == function.EncodeOverloadID(function.CAST, 0) &&
+			!f.GetSyntaxExplicitCast() && types.T(expr.Typ.Id).IsInteger()) {
 		return expr
 	}
 	funcName := assignmentCastFunctionName(expr.Typ, isIgnore, builder.compCtx.GetProcess())

@@ -445,10 +445,7 @@ func appendGeneratedColumnsForUpdate(
 					// (or dropped for SET = DEFAULT); should not happen here.
 					continue
 				}
-				genExpr := builder.applyGeneratedColumnAssignmentCast(
-					DeepCopyExpr(col.GeneratedCol.Expr),
-					isIgnore, col.Name,
-				)
+				genExpr := builder.generatedColumnAssignmentExpr(col, isIgnore)
 				genExpr = substituteColRefsInExpr(genExpr, baseLookup, 0)
 				insertPos := int(tableBase) + len(tableDef.Cols) + upPlanCtx.updateColLength
 				project = slices.Insert(project, insertPos, genExpr)
@@ -533,7 +530,7 @@ func generatedUpdateExpr(builder *QueryBuilder, col *ColDef, input []*Expr, rowP
 	for i, pos := range rowPositions {
 		lookup[i] = input[pos]
 	}
-	value := builder.applyGeneratedColumnAssignmentCast(DeepCopyExpr(col.GeneratedCol.Expr), isIgnore, col.Name)
+	value := builder.generatedColumnAssignmentExpr(col, isIgnore)
 	return substituteColRefsInExpr(value, lookup, 0)
 }
 

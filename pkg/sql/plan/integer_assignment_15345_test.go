@@ -313,3 +313,59 @@ func TestIntegerAssignment15345CR2ExplicitSourceParam(t *testing.T) {
 		})
 	}
 }
+
+func TestIntegerAssignment15345GeneratedExplicitBinding(t *testing.T) {
+	for _, storage := range []string{"STORED", "VIRTUAL"} {
+		for _, tc := range []struct {
+			source, target, expression string
+			marker                     bool
+		}{
+			{"INT", "BIGINT UNSIGNED", "CAST(x AS UNSIGNED)", false},
+			{"BIGINT", "BIGINT UNSIGNED", "CONVERT(x, UNSIGNED)", false},
+			{"BIGINT UNSIGNED", "BIGINT", "CAST(x AS SIGNED)", false},
+			{"BIGINT UNSIGNED", "BIGINT", "CONVERT(x, SIGNED)", false},
+			{"DOUBLE", "BIGINT UNSIGNED", "CAST(x AS UNSIGNED)", false},
+			{"DECIMAL(20,2)", "BIGINT", "CAST(x AS SIGNED)", false},
+			{"VARCHAR(24)", "BIGINT UNSIGNED", "CAST(x AS UNSIGNED)", true},
+			{"CHAR(24)", "BIGINT", "CAST(x AS SIGNED)", true},
+		} {
+			t.Run(storage+"/"+tc.source+"/"+tc.expression, func(t *testing.T) {
+				mock := NewMockOptimizer(false)
+				ddl, err := buildSingleStmt(mock, t, "CREATE TABLE generated_cast (x "+tc.source+", g "+tc.target+" AS ("+tc.expression+") "+storage+")")
+				require.NoError(t, err)
+				col := FindColumn(ddl.GetDdl().GetCreateTable().TableDef.Cols, "g")
+				expr := col.GeneratedCol.Expr
+				require.Equal(t, function.EncodeOverloadID(function.CAST, 1), expr.GetF().GetFunc().GetObj())
+				require.Equal(t, tc.marker, expr.GetF().GetSyntaxExplicitCast())
+				builder := NewQueryBuilder(planpb.Query_INSERT, mock.CurrentContext(), false, true)
+				for _, ignore := range []bool{false, true} {
+					require.Same(t, expr, builder.applyGeneratedColumnAssignmentCast(expr, ignore, col.Name))
+				}
+			})
+		}
+	}
+}
+
+func TestIntegerAssignment15345GeneratedImplicitBinding(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	ddl, err := buildSingleStmt(mock, t, "CREATE TABLE generated_cast (x INT, g TINYINT UNSIGNED AS (x+1) STORED, s VARCHAR(3) AS (CAST(x AS CHAR(8))) STORED)")
+	require.NoError(t, err)
+	cols := ddl.GetDdl().GetCreateTable().TableDef.Cols
+	builder := NewQueryBuilder(planpb.Query_INSERT, mock.CurrentContext(), false, true)
+	for _, tc := range []struct {
+		column string
+		id     int32
+	}{
+		{"g", function.CAST},
+		{"s", function.CAST_STRICT},
+	} {
+		t.Run(tc.column, func(t *testing.T) {
+			col := FindColumn(cols, tc.column)
+			expr := col.GeneratedCol.Expr
+			require.Equal(t, function.EncodeOverloadID(tc.id, 0), expr.GetF().GetFunc().GetObj())
+			require.False(t, expr.GetF().GetSyntaxExplicitCast())
+			require.Equal(t, "cast_assign", builder.applyGeneratedColumnAssignmentCast(expr, false, col.Name).GetF().GetFunc().GetObjName())
+			require.Equal(t, "cast_ignore", builder.applyGeneratedColumnAssignmentCast(expr, true, col.Name).GetF().GetFunc().GetObjName())
+		})
+	}
+}

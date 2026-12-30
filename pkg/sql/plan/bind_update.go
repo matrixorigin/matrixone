@@ -556,10 +556,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			if generatedProject == nil {
 				generatedProject = getProjectionByLastNodeWithTag(builder, lastNodeID, selectNodeTag)
 			}
-			genExpr := builder.applyGeneratedColumnAssignmentCast(
-				DeepCopyExpr(col.GeneratedCol.Expr),
-				stmt.Ignore, col.Name,
-			)
+			genExpr := builder.generatedColumnAssignmentExpr(col, stmt.Ignore)
 			genExpr = substituteColRefsInExpr(genExpr, generatedProject, colOffsets[i])
 
 			oldPos := oldColName2Idx[alias+"."+col.Name]

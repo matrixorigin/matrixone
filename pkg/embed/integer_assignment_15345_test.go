@@ -1088,3 +1088,142 @@ func TestIntegerAssignment15345CR2FloatSourceWire(t *testing.T) {
 		}
 	})
 }
+
+func TestIntegerAssignment15345GeneratedExplicitWire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		for _, storage := range []string{"STORED", "VIRTUAL"} {
+			for _, tc := range []struct {
+				source, target, expression, input, want string
+			}{
+				{"INT", "BIGINT UNSIGNED", "CAST(x AS UNSIGNED)", "-1", "18446744073709551615"},
+				{"BIGINT", "BIGINT UNSIGNED", "CONVERT(x, UNSIGNED)", "-1", "18446744073709551615"},
+				{"BIGINT UNSIGNED", "BIGINT", "CAST(x AS SIGNED)", "18446744073709551615", "-1"},
+				{"BIGINT UNSIGNED", "BIGINT", "CONVERT(x, SIGNED)", "18446744073709551615", "-1"},
+				{"DOUBLE", "BIGINT UNSIGNED", "CAST(x AS UNSIGNED)", "-1", "18446744073709551615"},
+				{"DECIMAL(20,2)", "BIGINT", "CAST(x AS SIGNED)", "-1.75", "-2"},
+				{"VARCHAR(24)", "BIGINT UNSIGNED", "CAST(x AS UNSIGNED)", "'-1'", "18446744073709551615"},
+				{"CHAR(24)", "BIGINT", "CAST(x AS SIGNED)", "'-1'", "-1"},
+				{"VARCHAR(24)", "BIGINT UNSIGNED", "CONVERT(x, UNSIGNED)", "'-1'", "18446744073709551615"},
+				{"CHAR(24)", "BIGINT", "CONVERT(x, SIGNED)", "'-1'", "-1"},
+				{"BIGINT", "INT", "CAST(x AS INT)", "-1", "-1"},
+				{"BIGINT", "INT", "x::int", "-1", "-1"},
+				{"BIGINT", "TINYINT", "x::tinyint", "-1", "-1"},
+				{"VARCHAR(24)", "SMALLINT", "CAST(x AS SMALLINT)", "'-1'", "-1"},
+				{"DOUBLE", "BIGINT", "CAST(x AS BIGINT)", "-1", "-1"},
+			} {
+				t.Run(storage+"/"+tc.source+"/"+tc.expression, func(t *testing.T) {
+					exec(t, "CREATE TABLE generated_cast (id INT PRIMARY KEY, x "+tc.source+", g "+tc.target+" AS ("+tc.expression+") "+storage+")")
+					defer exec(t, "DROP TABLE generated_cast")
+					for _, query := range []string{
+						"INSERT INTO generated_cast(id,x) VALUES (1," + tc.input + ")",
+						"INSERT IGNORE INTO generated_cast(id,x) VALUES (1," + tc.input + ")",
+						"UPDATE generated_cast SET x=" + tc.input,
+						"UPDATE IGNORE generated_cast SET x=" + tc.input,
+						"REPLACE INTO generated_cast(id,x) VALUES (1," + tc.input + ")",
+					} {
+						t.Run(query, func(t *testing.T) {
+							exec(t, "DELETE FROM generated_cast")
+							if strings.HasPrefix(query, "UPDATE") || strings.HasPrefix(query, "REPLACE") {
+								exec(t, "INSERT INTO generated_cast(id,x) VALUES (1,0)")
+							}
+							exec(t, query)
+							require.Zero(t, wire.LastWarningCount(t))
+							require.Empty(t, readShowWarnings(t, ctx, conn))
+							var got string
+							require.NoError(t, conn.QueryRowContext(ctx, "SELECT g FROM generated_cast").Scan(&got))
+							require.Equal(t, tc.want, got)
+						})
+					}
+				})
+			}
+		}
+	})
+}
+
+func TestIntegerAssignment15345GeneratedImplicitWire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		for _, storage := range []string{"STORED", "VIRTUAL"} {
+			t.Run(storage, func(t *testing.T) {
+				exec := func(query string) {
+					t.Helper()
+					_, err := conn.ExecContext(ctx, query)
+					require.NoError(t, err, query)
+				}
+				exec("CREATE TABLE generated_clamp (id INT PRIMARY KEY, x INT, g TINYINT UNSIGNED AS (x+1) " + storage + ")")
+				defer exec("DROP TABLE generated_clamp")
+				_, err := conn.ExecContext(ctx, "INSERT INTO generated_clamp(id,x) VALUES (1,299)")
+				var me *mysql.MySQLError
+				require.ErrorAs(t, err, &me)
+				require.EqualValues(t, 1264, me.Number)
+				var count int
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM generated_clamp").Scan(&count))
+				require.Zero(t, count)
+				for _, query := range []string{"INSERT IGNORE INTO generated_clamp(id,x) VALUES (1,299)", "UPDATE IGNORE generated_clamp SET x=299"} {
+					exec(query)
+					require.EqualValues(t, 1, wire.LastWarningCount(t))
+					warnings := readShowWarnings(t, ctx, conn)
+					require.Len(t, warnings, 1)
+					require.EqualValues(t, 1264, warnings[0].Code)
+					require.Contains(t, warnings[0].Message, "'g'")
+					var got int
+					require.NoError(t, conn.QueryRowContext(ctx, "SELECT g FROM generated_clamp").Scan(&got))
+					require.Equal(t, 255, got)
+				}
+			})
+		}
+	})
+}
+
+func TestIntegerAssignment15345GeneratedWidthCastWire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, _ *castWarningWireConn) {
+		exec := func(t *testing.T, query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		exec(t, "CREATE TABLE width_source(x BIGINT)")
+		exec(t, "INSERT INTO width_source VALUES (300)")
+		for _, storage := range []string{"STORED", "VIRTUAL"} {
+			for _, expression := range []string{"CAST(x AS TINYINT)", "x::tinyint"} {
+				t.Run(storage+"/"+expression, func(t *testing.T) {
+					var got string
+					err := conn.QueryRowContext(ctx, "SELECT "+expression+" FROM width_source").Scan(&got)
+					var ordinary *mysql.MySQLError
+					require.ErrorAs(t, err, &ordinary)
+					exec(t, "CREATE TABLE width_cast(id INT PRIMARY KEY, x BIGINT, g TINYINT AS ("+expression+") "+storage+")")
+					defer exec(t, "DROP TABLE width_cast")
+					for _, query := range []string{
+						"INSERT INTO width_cast(id,x) VALUES (1,300)",
+						"INSERT IGNORE INTO width_cast(id,x) VALUES (1,300)",
+						"UPDATE width_cast SET x=300",
+						"UPDATE IGNORE width_cast SET x=300",
+						"REPLACE INTO width_cast(id,x) VALUES (1,300)",
+					} {
+						t.Run(query, func(t *testing.T) {
+							exec(t, "DELETE FROM width_cast")
+							want := 0
+							if strings.HasPrefix(query, "UPDATE") || strings.HasPrefix(query, "REPLACE") {
+								exec(t, "INSERT INTO width_cast(id,x) VALUES (1,1)")
+								want = 1
+							}
+							_, err := conn.ExecContext(ctx, query)
+							var actual *mysql.MySQLError
+							require.ErrorAs(t, err, &actual)
+							require.Equal(t, ordinary.Number, actual.Number)
+							var count int
+							require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM width_cast WHERE x=1 AND g=1").Scan(&count))
+							require.Equal(t, want, count)
+							require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM width_cast").Scan(&count))
+							require.Equal(t, want, count)
+						})
+					}
+				})
+			}
+		}
+	})
+}
