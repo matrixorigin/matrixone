@@ -176,6 +176,14 @@ func create(ctx context.Context, c *config) error {
 	return nil
 }
 
+// rowsOf returns the number of rows that create inserts into a table.
+func (c *config) rowsOf(t tableRef) int {
+	if t.table >= c.filled {
+		return 0
+	}
+	return c.rows
+}
+
 func (c *config) createDatabase(ctx context.Context, account, database, worker int) (created int64, err error) {
 	s, err := c.connectAccount(ctx, account, worker)
 	if err != nil {
@@ -194,7 +202,7 @@ func (c *config) createDatabase(ctx context.Context, account, database, worker i
 		if done[tableName(table)] {
 			// Rows follow the table in a separate statement, so the last table
 			// of an interrupted run may lack them.
-			if c.rows == 0 {
+			if c.rowsOf(t) == 0 {
 				continue
 			}
 			n, err := s.queryInt(ctx, fmt.Sprintf("select count(*) from %s", t))
@@ -210,8 +218,8 @@ func (c *config) createDatabase(ctx context.Context, account, database, worker i
 			}
 			created++
 		}
-		if c.rows > 0 {
-			if err = retryDDL(ctx, s, t.insertSQL(0, c.rows)); err != nil {
+		if rows := c.rowsOf(t); rows > 0 {
+			if err = retryDDL(ctx, s, t.insertSQL(0, rows)); err != nil {
 				return created, err
 			}
 		}

@@ -187,6 +187,10 @@ func check(l limits, stats *[stepCount]histogram, failed int) error {
 
 func (w *worker) loop(ctx context.Context, hot bool) {
 	account := w.rnd.IntN(w.accounts)
+	if w.think > 0 {
+		// Users do not all log in at the same moment.
+		w.sleep(ctx, time.Duration(w.rnd.Int64N(int64(w.think*time.Duration(1+w.rounds*5)))))
+	}
 	for ctx.Err() == nil {
 		if err := w.visit(ctx, account, hot); err != nil && !errors.Is(err, errRunOver) {
 			w.fail(fmt.Errorf("account %s: %w", w.accountName(account), err))
@@ -221,12 +225,18 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 		s.close()
 	}()
 	if !hot {
-		w.stats[stepConnect].add(time.Since(start))
+		w.record(stepConnect, time.Since(start))
 	}
 	for i := range w.tablesPerVisit {
 		t := tableRef{account, w.rnd.IntN(w.databases), w.rnd.IntN(w.tables)}
+		if i%2 == 1 {
+			t.table = w.rnd.IntN(w.filled)
+		}
 		if hot {
 			t.database, t.table = 0, i%w.tables
+		}
+		if i > 0 {
+			w.pause(ctx)
 		}
 		cold := w.seen.table(t)
 		begin := time.Now()
@@ -238,10 +248,10 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 		case i == 0:
 			// This query also pays for the new account and session.
 			if newAccount {
-				w.stats[stepFirstQuery].add(time.Since(start))
+				w.record(stepFirstQuery, time.Since(start))
 			}
 		case cold:
-			w.stats[stepColdSelect].add(time.Since(begin))
+			w.record(stepColdSelect, time.Since(begin))
 		}
 		for round := range w.rounds {
 			if err := w.round(ctx, s, t, cold && round == 0, hot); err != nil {
@@ -252,9 +262,31 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 	return nil
 }
 
+func (w *worker) record(kind step, d time.Duration) {
+	w.stats[kind].add(d)
+	if w.slow > 0 && d > w.slow {
+		printf("  slow: %s session %d %s %v\n", time.Now().UTC().Format("15:04:05.000"), w.id, stepNames[kind], round(d))
+	}
+}
+
+// pause waits between 0 and twice the think time.
+func (w *worker) pause(ctx context.Context) {
+	if w.think == 0 {
+		return
+	}
+	w.sleep(ctx, time.Duration(w.rnd.Int64N(int64(2*w.think))))
+}
+
+func (w *worker) sleep(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
 func (w *worker) selectSeed(ctx context.Context, s *session, t tableRef) error {
 	n, err := s.queryInt(ctx, fmt.Sprintf("select count(c_int) from %s where %s", t, t.where(0)))
-	if err == nil && n != int64(min(w.rows, 1)) {
+	if err == nil && n != int64(min(w.rowsOf(t), 1)) {
 		err = fmt.Errorf("found %d rows", n)
 	}
 	if err != nil {
@@ -268,6 +300,7 @@ func (w *worker) round(ctx context.Context, s *session, t tableRef, cold, hot bo
 	n := w.nextRow
 	w.nextRow++
 	do := func(kind step, want int64, op func(context.Context, string) (int64, error), query string) error {
+		w.pause(ctx)
 		start := time.Now()
 		got, err := op(ctx, query)
 		if err == nil && got != want {
@@ -283,7 +316,7 @@ func (w *worker) round(ctx context.Context, s *session, t tableRef, cold, hot bo
 				kind = stepHotDML
 			}
 		}
-		w.stats[kind].add(time.Since(start))
+		w.record(kind, time.Since(start))
 		return nil
 	}
 	insert := stepInsert
