@@ -874,6 +874,112 @@ func TestDirectedRoundDecimal128Exact(t *testing.T) {
 	}
 }
 
+func TestDirectedRoundDecimal128Batch(t *testing.T) {
+	proc := testutil.NewPlanProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+
+	parse := func(typ types.Type, values ...string) []types.Decimal128 {
+		t.Helper()
+		out := make([]types.Decimal128, len(values))
+		for i, value := range values {
+			var err error
+			out[i], err = types.ParseDecimal128(value, typ.Width, typ.Scale)
+			require.NoError(t, err)
+		}
+		return out
+	}
+	input := types.New(types.T_decimal128, 38, 2)
+	fractional := types.New(types.T_decimal128, 38, 38)
+	integer := types.New(types.T_decimal128, 38, 0)
+	values := parse(input, "1.23", "9.99", "-1.23", "1.20", "0")
+	nullRows := []bool{false, true, false, false, false}
+	k38 := parse(fractional, "0", "0.9", "0.1", "-0.1", "0")
+	k38[0] = types.Decimal128{B64_127: 1 << 63} // physical MinInt128, not a SQL DECIMAL(38) coefficient
+
+	for _, direction := range []struct {
+		name string
+		fn   executeLogicOfOverload
+	}{
+		{"ceil", CeilDecimal128},
+		{"floor", FloorDecimal128},
+	} {
+		t.Run(direction.name, func(t *testing.T) {
+			ceil := direction.name == "ceil"
+			want := func(ceilValues, floorValues []string) []string {
+				if ceil {
+					return ceilValues
+				}
+				return floorValues
+			}
+			awayFromZero := func(values []types.Decimal128) []types.Decimal128 {
+				if !ceil {
+					for i := range values {
+						values[i] = values[i].Minus()
+					}
+				}
+				return values
+			}
+			for _, tc := range []struct {
+				name          string
+				input, output types.Type
+				digits        int64
+				values        []types.Decimal128
+				want          []string // successful prefix, or all rows on success
+			}{
+				{"unit multiplier", input, types.New(types.T_decimal128, 38, 1), 1, values,
+					want([]string{"1.3", "0", "-1.2", "1.2", "0"}, []string{"1.2", "0", "-1.3", "1.2", "0"})},
+				{"scaled multiplier", input, input, 1, values,
+					want([]string{"1.3", "0", "-1.2", "1.2", "0"}, []string{"1.2", "0", "-1.3", "1.2", "0"})},
+				{"k equals 38", fractional, integer, 0, k38,
+					want([]string{"-1", "0", "1", "0", "0"}, []string{"-2", "0", "0", "-1", "0"})},
+				{"k exceeds 38", fractional, integer, -1, parse(fractional, "0.1", "0.9", "-0.1", "0", "0"),
+					want([]string{"10", "0", "0", "0", "0"}, []string{"0", "0", "-10", "0", "0"})},
+				{"max position keeps the input", input, input, math.MaxInt64, values,
+					[]string{"1.23", "0", "-1.23", "1.20", "0"}},
+				{"first rounded value out of range", input, types.New(types.T_decimal128, 1, 0), 0,
+					awayFromZero(parse(input, "8.01", "9.99", "-1.01", "9.99", "1.01")),
+					want([]string{"9", "0", "-1"}, []string{"-9", "0", "1"})},
+				{"min position defers unrepresentable quantum", input, input, math.MinInt64,
+					awayFromZero(parse(input, "0", "9.99", "-1.01", "9.99", "0")),
+					[]string{"0", "0", "0"}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					expected := parse(tc.output, tc.want...)
+					inputs := []FunctionTestInput{
+						NewFunctionTestInput(tc.input, tc.values, nullRows),
+						NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, nil),
+					}
+					if len(expected) == len(tc.values) {
+						checkFunction(t, proc, direction.fn, NewFunctionTestResult(tc.output, false, expected, nullRows), inputs...)
+						return
+					}
+
+					fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(tc.output, true, nil, nil), direction.fn)
+					defer fc.Free()
+					require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+					result := fc.result.GetResultVector()
+					got := vector.MustFixedColNoTypeCheck[types.Decimal128](result)
+					sentinel := types.Decimal128{B0_63: 123}
+					for i := range got {
+						got[i] = sentinel
+					}
+					err := direction.fn(fc.parameters, fc.result, proc, fc.fnLength)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "%v", err)
+					require.Contains(t, err.Error(), fmt.Sprintf(",%d)", tc.digits))
+					for i := range expected {
+						require.Equal(t, nullRows[i], result.GetNulls().Contains(uint64(i)))
+						if !nullRows[i] {
+							require.Equal(t, expected[i], got[i])
+						}
+					}
+					require.Equal(t, types.Decimal128{}, got[len(expected)], "row that raised the error")
+					require.Equal(t, sentinel, got[len(expected)+1], "rows after the first error must not be evaluated")
+				})
+			}
+		})
+	}
+}
+
 func TestCeilFloorDecimal128Int64Boundaries(t *testing.T) {
 	proc := testutil.NewPlanProcess(t)
 	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })

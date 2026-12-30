@@ -350,22 +350,8 @@ func directedRoundDecimal128(name string, up bool, ivecs []*vector.Vector, resul
 		}
 	}
 
-	return opUnaryFixedToFixedWithErrorCheck[types.Decimal128, types.Decimal128](ivecs, result, proc, length, func(x types.Decimal128) (types.Decimal128, error) {
-		negative := x.Sign()
-		away := up != negative
-		var quotient types.Decimal128
-		remainder := x
-		if divisor != zero {
-			if negative {
-				x = x.Minus() // unsigned magnitude, including the signed minimum
-			}
-			var err error
-			quotient, remainder, err = x.Div128TruncQuoRem(divisor)
-			if err != nil {
-				return zero, err
-			}
-		}
-		if away && remainder != zero {
+	roundQuotient := func(quotient, remainder types.Decimal128, negative bool) (types.Decimal128, error) {
+		if up != negative && remainder != zero {
 			var err error
 			if quotient, err = quotient.Add128(one); err != nil {
 				return zero, outOfRange()
@@ -377,17 +363,65 @@ func directedRoundDecimal128(name string, up bool, ivecs []*vector.Vector, resul
 		if !quotient.Less(limit) {
 			return zero, outOfRange()
 		}
-		if multiplier != one {
-			var err error
-			if quotient, err = quotient.Mul128(multiplier); err != nil {
-				return zero, outOfRange()
-			}
-		}
-		if negative {
-			quotient = quotient.Minus()
-		}
 		return quotient, nil
-	})
+	}
+	divideAndRound := func(x types.Decimal128, negative bool) (types.Decimal128, error) {
+		if negative {
+			x = x.Minus() // unsigned magnitude, including the signed minimum
+		}
+		quotient, remainder, err := x.Div128TruncQuoRem(divisor)
+		if err != nil {
+			return zero, err
+		}
+		return roundQuotient(quotient, remainder, negative)
+	}
+	restoreSign := func(quotient types.Decimal128, negative bool) types.Decimal128 {
+		if negative && quotient != zero {
+			return quotient.Minus()
+		}
+		return quotient
+	}
+	scaleAndRestoreSign := func(quotient types.Decimal128, negative bool, err error) (types.Decimal128, error) {
+		if err != nil || quotient == zero {
+			return quotient, err
+		}
+		quotient, err = quotient.Mul128(multiplier)
+		if err != nil {
+			return zero, outOfRange()
+		}
+		return restoreSign(quotient, negative), nil
+	}
+
+	// Both coefficients are constant for this batch. Select the row
+	// operation here so the template loop only checks row-dependent values.
+	var round func(types.Decimal128) (types.Decimal128, error)
+	switch {
+	case divisor == zero && multiplier == one:
+		round = func(x types.Decimal128) (types.Decimal128, error) {
+			negative := x.Sign()
+			quotient, err := roundQuotient(zero, x, negative)
+			return restoreSign(quotient, negative), err
+		}
+	case divisor == zero:
+		round = func(x types.Decimal128) (types.Decimal128, error) {
+			negative := x.Sign()
+			quotient, err := roundQuotient(zero, x, negative)
+			return scaleAndRestoreSign(quotient, negative, err)
+		}
+	case multiplier == one:
+		round = func(x types.Decimal128) (types.Decimal128, error) {
+			negative := x.Sign()
+			quotient, err := divideAndRound(x, negative)
+			return restoreSign(quotient, negative), err
+		}
+	default:
+		round = func(x types.Decimal128) (types.Decimal128, error) {
+			negative := x.Sign()
+			quotient, err := divideAndRound(x, negative)
+			return scaleAndRestoreSign(quotient, negative, err)
+		}
+	}
+	return opUnaryFixedToFixedWithErrorCheck(ivecs, result, proc, length, round)
 }
 
 func ceilDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {
