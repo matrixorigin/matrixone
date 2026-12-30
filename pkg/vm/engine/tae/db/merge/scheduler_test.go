@@ -1898,3 +1898,17 @@ func TestManualVacuumFinalRetryAfterBusySlot(t *testing.T) {
 		})
 	}
 }
+
+func TestLaunchPadCanMerge(t *testing.T) {
+	pad := newLaunchPad(newFakeClock())
+	stats := newTestObjectStats(t, 1, 2, 1, 1, 0, nil, 0)
+	require.False(t, pad.canMerge())
+	pad.leveledObjects[0] = append(pad.leveledObjects[0], stats)
+	require.False(t, pad.canMerge())
+	pad.tombstoneStats = append(pad.tombstoneStats, stats)
+	require.True(t, pad.canMerge())
+	pad.Reset()
+	require.False(t, pad.canMerge())
+	pad.leveledObjects[1] = append(pad.leveledObjects[1], stats, stats)
+	require.True(t, pad.canMerge())
+}

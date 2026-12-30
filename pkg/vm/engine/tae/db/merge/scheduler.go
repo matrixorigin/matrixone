@@ -2331,15 +2331,27 @@ func (p *launchPad) gatherL0Tasks(ctx context.Context,
 	rc rscthrottler.RSCThrottler,
 ) {
 	l0Tasks := GatherLayerZeroMergeTasks(ctx, p.leveledObjects[0], p.lastMergeTime, l0Opts)
-	logutil.Info("MergeExecutorEvent-L0Gather",
-		zap.String("table", p.table.GetNameDesc()),
-		zap.Int("l0count", len(p.leveledObjects[0])),
-		zap.Duration("ago", p.lastMergeTime),
-		zap.Int("tolerance", l0Opts.CalcTolerance(p.lastMergeTime)),
-		zap.Int("tasks", len(l0Tasks)),
-	)
+	if len(p.leveledObjects[0]) > 1 || len(l0Tasks) > 0 {
+		logutil.Info("MergeExecutorEvent-L0Gather",
+			zap.String("table", p.table.GetNameDesc()),
+			zap.Int("l0count", len(p.leveledObjects[0])),
+			zap.Duration("ago", p.lastMergeTime),
+			zap.Int("tolerance", l0Opts.CalcTolerance(p.lastMergeTime)),
+			zap.Int("tasks", len(l0Tasks)),
+		)
+	}
 	p.revisedResults = append(p.revisedResults,
 		controlTaskMemInPlace(l0Tasks, rc, 2, p.table.GetBlockMaxRows())...)
+}
+
+// canMerge returns if the table has more than one object. Most tables of a system
+// with very many tables do not, and they are checked again and again.
+func (p *launchPad) canMerge() bool {
+	objects := len(p.tombstoneStats)
+	for _, level := range p.leveledObjects {
+		objects += len(level)
+	}
+	return objects > 1
 }
 
 func (p *launchPad) gatherByTrigger(ctx context.Context,
@@ -2349,7 +2361,7 @@ func (p *launchPad) gatherByTrigger(ctx context.Context,
 ) []mergeTask {
 	p.Reset()
 	p.InitWithTrigger(trigger, lastMergeTime)
-	{
+	if p.canMerge() {
 		fields := []zap.Field{
 			zap.String("table", trigger.table.GetNameDesc()),
 			zap.Duration("lastMerge", p.lastMergeTime),
