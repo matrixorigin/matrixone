@@ -56,17 +56,27 @@ func TestMergedCheckpointsAreNotListedWhenDeleted(t *testing.T) {
 	defer tae.Close()
 	runner := tae.BGCheckpointRunner
 
-	var deleted, listed atomic.Int32
+	// The names of the checkpoint files of each deleted batch that has any, and
+	// those of them that were still listed. A batch is sent when it is checked.
+	type batch struct{ deleted, listed []string }
+	checked := make(chan batch, 1)
 	hook := func(files []string) {
 		current := runner.GetCheckpointMetaFiles()
+		var b batch
 		for _, file := range files {
 			_, meta := ioutil.TryDecodeTSRangeFile(file)
 			if !meta.IsMetadataFile() && !meta.IsCompactExt() {
 				continue
 			}
-			deleted.Add(1)
+			b.deleted = append(b.deleted, meta.GetName())
 			if _, ok := current[meta.GetName()]; ok {
-				listed.Add(1)
+				b.listed = append(b.listed, meta.GetName())
+			}
+		}
+		if len(b.deleted) > 0 {
+			select {
+			case checked <- b:
+			default: // one batch is enough
 			}
 		}
 	}
@@ -79,13 +89,18 @@ func TestMergedCheckpointsAreNotListedWhenDeleted(t *testing.T) {
 	defer bat.Close()
 	bats := bat.Split(200)
 	tae.CreateRelAndAppend(bats[0], true)
-	next := 1
-	require.Eventually(t, func() bool {
+	timeout := time.After(testutil.TestCheckpointTimeout)
+	for next := 1; ; next++ {
 		if next < len(bats) {
 			tae.DoAppend(bats[next])
-			next++
 		}
-		return deleted.Load() > 0
-	}, testutil.TestCheckpointTimeout, 20*time.Millisecond)
-	require.Zero(t, listed.Load())
+		select {
+		case b := <-checked:
+			require.Empty(t, b.listed)
+			return
+		case <-timeout:
+			t.Fatal("disk GC deleted no checkpoint")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
