@@ -21,6 +21,9 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -121,5 +124,58 @@ func TestHasUncommittedPhysicalMemberWrites(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestRawTxnTablePhysicalWriteMembership(t *testing.T) {
+	ctx := t.Context()
+	ordinary := &txnTable{tableId: 21}
+	ids, err := ordinary.GetPhysicalWriteTableIDs(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{21}, ids)
+	raw := &txnTable{tableId: 21, extraInfo: &api.SchemaExtra{FeatureFlag: features.Partitioned}}
+	ids, err = raw.GetPhysicalWriteTableIDs(ctx)
+	require.ErrorContains(t, err, "cannot verify current partitioned table membership")
+	require.Nil(t, ids)
+	legacy := &txnTable{tableId: 21, partitioned: 1}
+	_, err = legacy.GetPhysicalWriteTableIDs(ctx)
+	require.Error(t, err)
+	var absent *txnTable
+	_, err = absent.GetPhysicalWriteTableIDs(ctx)
+	require.Error(t, err)
+	_, err = (&txnTable{}).GetPhysicalWriteTableIDs(ctx)
+	require.Error(t, err)
+	delegate := &txnTableDelegate{origin: ordinary}
+	ids, err = delegate.GetPhysicalWriteTableIDs(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{21}, ids)
+	delegate.origin = raw
+	_, err = delegate.GetPhysicalWriteTableIDs(ctx)
+	require.Error(t, err)
+	for _, tc := range []struct {
+		name string
+		md   partition.PartitionMetadata
+		want []uint64
+	}{
+		{name: "complete", md: partition.PartitionMetadata{TableID: 21, Partitions: []partition.Partition{{PartitionID: 22, PrimaryTableID: 21, PartitionTableName: "p0"}, {PartitionID: 23, PrimaryTableID: 21, PartitionTableName: "p1"}}}, want: []uint64{21, 22, 23}},
+		{name: "missing metadata"},
+		{name: "empty members", md: partition.PartitionMetadata{TableID: 21}},
+		{name: "wrong root", md: partition.PartitionMetadata{TableID: 99, Partitions: []partition.Partition{{PartitionID: 22, PrimaryTableID: 99, PartitionTableName: "p0"}}}},
+		{name: "wrong owner", md: partition.PartitionMetadata{TableID: 21, Partitions: []partition.Partition{{PartitionID: 22, PrimaryTableID: 99, PartitionTableName: "p0"}}}},
+		{name: "zero member id", md: partition.PartitionMetadata{TableID: 21, Partitions: []partition.Partition{{PrimaryTableID: 21, PartitionTableName: "p0"}}}},
+		{name: "root used as member", md: partition.PartitionMetadata{TableID: 21, Partitions: []partition.Partition{{PartitionID: 21, PrimaryTableID: 21, PartitionTableName: "p0"}}}},
+		{name: "missing child name", md: partition.PartitionMetadata{TableID: 21, Partitions: []partition.Partition{{PartitionID: 22, PrimaryTableID: 21}}}},
+		{name: "duplicate member id", md: partition.PartitionMetadata{TableID: 21, Partitions: []partition.Partition{{PartitionID: 22, PrimaryTableID: 21, PartitionTableName: "p0"}, {PartitionID: 22, PrimaryTableID: 21, PartitionTableName: "p1"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := partitionPhysicalWriteTableIDs(ctx, 21, tc.md)
+			if tc.want != nil {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got)
+			} else {
+				require.ErrorContains(t, err, "cannot verify current partitioned table membership")
+				require.Nil(t, got)
+			}
+		})
 	}
 }

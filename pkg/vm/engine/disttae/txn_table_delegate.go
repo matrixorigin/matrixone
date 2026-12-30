@@ -1045,11 +1045,10 @@ func (tbl *txnTableDelegate) GetPhysicalWriteTableIDs(ctx context.Context) ([]ui
 	if tbl == nil || tbl.origin == nil {
 		return nil, moerr.NewInternalError(ctx, "cannot establish physical write table membership: missing relation")
 	}
-	id := tbl.origin.GetTableID(ctx)
 	if tbl.combined.is {
-		return tbl.combined.tbl.physicalWriteTableIDs(ctx, tbl.origin.GetDBID(ctx), id)
+		return tbl.combined.tbl.physicalWriteTableIDs(ctx, tbl.origin.GetDBID(ctx), tbl.origin.GetTableID(ctx))
 	}
-	return []uint64{id}, nil
+	return tbl.origin.GetPhysicalWriteTableIDs(ctx)
 }
 
 func (tbl *txnTableDelegate) GetTableID(

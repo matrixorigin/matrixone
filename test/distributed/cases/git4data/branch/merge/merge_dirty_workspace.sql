@@ -72,6 +72,24 @@ data branch merge part_b into part_p when conflict accept;
 commit;
 select * from part_p order by id;
 select * from part_unrelated order by id;
+-- Before publication, a partitioned operand is stored as a raw transaction-local relation.
+begin;
+create table part_local_src (id int primary key, v int) partition by range columns(id) (partition p0 values less than (10), partition p1 values less than (MAXVALUE));
+insert into part_local_src values (3,30),(13,130);
+data branch diff part_local_src against part_p output count;
+data branch merge part_local_src into part_p when conflict skip;
+rollback;
+show tables like 'part_local_src';
+select * from part_p order by id;
+begin;
+create table part_local_dst (id int primary key, v int) partition by range columns(id) (partition p0 values less than (10), partition p1 values less than (MAXVALUE));
+insert into part_local_dst values (4,40),(14,140);
+data branch diff part_p against part_local_dst output count;
+data branch merge part_p into part_local_dst when conflict skip;
+rollback;
+show tables like 'part_local_dst';
+select * from part_p order by id;
+
 drop snapshot db_dirty_part_b;
 
 drop snapshot db_dirty_b;

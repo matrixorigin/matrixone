@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
@@ -34,13 +35,21 @@ func dataBranchPhysicalWriteTableIDs(ctx context.Context, rel engine.Relation) (
 	if rel == nil {
 		return nil, moerr.NewInternalError(ctx, "cannot establish DATA BRANCH physical write table membership: missing relation")
 	}
-	ids := []uint64{rel.GetTableID(ctx)}
+	var ids []uint64
 	if physical, ok := rel.(dataBranchPhysicalWriteTables); ok {
 		var err error
 		ids, err = physical.GetPhysicalWriteTableIDs(ctx)
 		if err != nil {
 			return nil, err
 		}
+	} else {
+		// A wrapper may not expose the engine-owned member resolver. A
+		// singleton is safe only when its schema identifies a plain table.
+		def := rel.GetTableDef(ctx)
+		if def == nil || def.Partition != nil || features.IsPartitioned(def.FeatureFlag) {
+			return nil, moerr.NewNotSupported(ctx, "DATA BRANCH cannot verify current partitioned table membership")
+		}
+		ids = []uint64{rel.GetTableID(ctx)}
 	}
 	if len(ids) == 0 {
 		return nil, moerr.NewInternalError(ctx, "cannot establish DATA BRANCH physical write table membership: no tables")
