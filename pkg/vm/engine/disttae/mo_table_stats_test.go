@@ -645,3 +645,58 @@ func TestNewTableStatsLogging(t *testing.T) {
 		require.Equal(t, context.Canceled.Error(), fields["error"])
 	}
 }
+
+// A round with many tables handles each table once, in small batches, and does
+// not keep the list.
+func TestStatsCollectionRoundInParts(t *testing.T) {
+	const pairs = alphaTablesPerTask + 5
+	eng := &Engine{}
+	require.NoError(t, initMoTableStatsConfig(context.Background(), eng))
+	defer func() { require.NoError(t, eng.Close()) }()
+	d := &eng.dynamicCtx
+	d.launchTask = func(string) {}
+	d.Lock()
+	d.beta.running = true // this test takes the pairs
+	for i := range pairs {
+		d.tableStock.tbls = append(d.tableStock.tbls, tablePair{valid: true, onlyUpdateTS: true, tbl: int64(pairs - i)})
+	}
+	d.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	type result struct {
+		timeout bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		timeout, err := d.runStatsCollectionRound(ctx, "")
+		done <- result{timeout, err}
+	}()
+
+	seen := make(map[int64]int, pairs)
+	batch, largest := 0, 0
+	for {
+		select {
+		case tbl := <-d.tblQueue:
+			if !tbl.valid {
+				batch = 0
+				continue
+			}
+			batch++
+			largest = max(largest, batch)
+			seen[tbl.tbl]++
+			tbl.Done(nil)
+		case r := <-done:
+			require.NoError(t, r.err)
+			require.False(t, r.timeout)
+			require.Len(t, seen, pairs)
+			for id, n := range seen {
+				require.Equal(t, 1, n, "table %d", id)
+			}
+			require.Equal(t, alphaBackgroundBatch, largest)
+			require.Nil(t, d.tableStock.tbls)
+			return
+		}
+	}
+}
