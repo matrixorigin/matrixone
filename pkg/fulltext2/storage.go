@@ -1021,8 +1021,8 @@ func readTailFrameFile(sqlproc *sqlexec.SqlProcess, cfg TableConfig, f tailFrame
 // NextTailChunkIdSql returns a SELECT for the next free tag=1 CdcTail chunk_id —
 // the monotonic append position (= recency) the sinker frames at. It is
 // GREATEST(MAX tail chunk_id, MAX tag=0 base recency) + 1, so an appended tail is
-// always newer than every remaining base. If compaction leaves neither a base
-// nor a tail, numbering restarts at one.
+// always newer than every remaining base. A replacement without a base
+// retains its position in a zero-record tail frame.
 func NextTailChunkIdSql(cfg TableConfig) string {
 	tailMax := fmt.Sprintf("COALESCE((SELECT MAX(%s) FROM %s WHERE %s = %s AND %s = %d), 0)",
 		catalog.FullText2Index_TblCol_Storage_Chunk_Id, sqlquote.QualifiedIdent(cfg.DbName, cfg.IndexTable),
@@ -1036,18 +1036,45 @@ func NextTailChunkIdSql(cfg TableConfig) string {
 // NextTailChunkId runs NextTailChunkIdSql — the next append position for the CDC
 // sinker.
 func NextTailChunkId(sqlproc *sqlexec.SqlProcess, cfg TableConfig) (int64, error) {
-	res, err := runSql(sqlproc, NextTailChunkIdSql(cfg))
+	return ReadNextTailChunkId(cfg, func(sql string) (executor.Result, error) {
+		return runSql(sqlproc, sql)
+	})
+}
+
+// ReadNextTailChunkId captures the watermark before MERGE or REBUILD removes
+// the old rows. Never start over at zero on an empty or invalid query result.
+func ReadNextTailChunkId(cfg TableConfig, query func(string) (executor.Result, error)) (int64, error) {
+	res, err := query(NextTailChunkIdSql(cfg))
 	if err != nil {
 		return 0, err
 	}
 	defer res.Close()
-	for _, bat := range res.Batches {
-		if bat == nil || bat.RowCount() == 0 {
-			continue
-		}
-		return vector.GetFixedAtNoTypeCheck[int64](bat.Vecs[0], 0), nil
+	next := resultScalarInt64(res)
+	if next <= 0 {
+		return 0, moerr.NewInternalErrorNoCtx("fulltext2: invalid next tail chunk id")
 	}
-	return 0, nil
+	return next, nil
+}
+
+// SetBaseRecencySql gives all bases built from the same source snapshot the
+// replacement's recency. The affected row count tells REBUILD if it built any.
+func SetBaseRecencySql(cfg TableConfig, recency int64) string {
+	return fmt.Sprintf("UPDATE %s SET %s = %d WHERE %s",
+		sqlquote.QualifiedIdent(cfg.DbName, cfg.MetadataTable),
+		catalog.FullText2Index_TblCol_Metadata_Recency, recency, notTailFrame())
+}
+
+// EmptyTailSqls preserves a generation when no new base can carry recency.
+// addTailFrame ignores the zero-record frame. Give it a normal frame row too,
+// so it is checksummed and subsequent CDC appends stay on the indexed read path.
+func EmptyTailSqls(sqlproc *sqlexec.SqlProcess, cfg TableConfig, recency, buildTS int64) []string {
+	frame := cuvscdc.FrameCdcChunk(nil, nil, 0, 0, 0)
+	sum, _ := cuvscdc.CdcChunkChecksum(frame)
+	chunk := fmt.Sprintf("INSERT INTO %s VALUES (%s, %d, unhex('%x'), %d)",
+		sqlquote.QualifiedIdent(cfg.DbName, cfg.IndexTable), sqlquote.String(vectorindex.CdcTailId),
+		recency, frame, vectorindex.Tag_CdcEvents)
+	frames := []TailSegment{{FrameLen: len(frame), Checksum: sum}}
+	return append([]string{chunk}, tailFrameMetaSqls(sqlproc, cfg, recency, frames, buildTS)...)
 }
 
 // StaleGenSqls returns the two queries whose results form the cache-freshness generation

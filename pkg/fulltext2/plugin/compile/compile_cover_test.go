@@ -24,6 +24,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -38,6 +42,7 @@ type stubCtx struct {
 	experimental bool
 	expErr       error
 	runErr       error
+	rebuiltBases uint64
 
 	sqls        []string
 	dropped     int
@@ -90,8 +95,20 @@ func (s *stubCtx) DropIndexCdcTask(_ *plan.TableDef, _, _, _ string) error {
 	s.dropped++
 	return nil
 }
-func (s *stubCtx) RunSqlWithResult(_ string) (executor.Result, error) {
-	return executor.Result{}, nil
+func (s *stubCtx) RunSqlWithResult(sql string) (executor.Result, error) {
+	s.sqls = append(s.sqls, sql)
+	if strings.HasPrefix(sql, "UPDATE ") {
+		return executor.Result{AffectedRows: s.rebuiltBases}, nil
+	}
+	mp := mpool.MustNewZero()
+	b := batch.NewWithSize(1)
+	v, err := vector.NewConstFixed(types.T_int64.ToType(), int64(43), 1, mp)
+	if err != nil {
+		return executor.Result{}, err
+	}
+	b.Vecs[0] = v
+	b.SetRowCount(1)
+	return executor.Result{Mp: mp, Batches: []*batch.Batch{b}}, nil
 }
 func (s *stubCtx) RegisterIdxcronUpdate(_ uint64, _, _, _, _ string, _ []byte) error {
 	s.registered++
@@ -383,11 +400,23 @@ func TestHandleCreateIndex_MissingDefs(t *testing.T) {
 
 // REBUILD (merge=false) clears the tail and the prior bases, then rebuilds.
 func TestHandleReindex_Rebuild(t *testing.T) {
-	ctx := newStubCtx()
-	require.NoError(t, Hooks{}.HandleReindex(ctx, indexDefs(""), false, false))
-	require.Greater(t, len(ctx.sqls), 1, "clear statements precede the build")
-	require.Contains(t, ctx.sqls[len(ctx.sqls)-1], "fulltext2_create(")
-	require.Equal(t, 1, ctx.created)
+	for _, bases := range []uint64{0, 2} {
+		ctx := newStubCtx()
+		ctx.rebuiltBases = bases
+		require.NoError(t, Hooks{}.HandleReindex(ctx, indexDefs(""), false, false))
+		require.Contains(t, ctx.sqls[0], "GREATEST")
+		require.Contains(t, ctx.sqls[1], "DELETE FROM")
+		require.Contains(t, ctx.sqls[5], "fulltext2_create(")
+		require.Contains(t, ctx.sqls[6], "UPDATE `db`.`__mo_meta` SET recency = 43")
+		if bases == 0 {
+			require.Len(t, ctx.sqls, 9)
+			require.Contains(t, ctx.sqls[7], "'cdc_tail', 43")
+			require.Contains(t, ctx.sqls[8], "'cdc_tail:43'")
+		} else {
+			require.Len(t, ctx.sqls, 7, "the new bases carry recency without a tail")
+		}
+		require.Equal(t, 1, ctx.created)
+	}
 }
 
 // MERGE folds the tail into the base via fulltext2_compact and leaves the CDC task.

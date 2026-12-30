@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -63,8 +64,9 @@ type noRescanCtx struct {
 }
 
 func (ctx *noRescanCtx) RunSqlWithResult(sql string) (executor.Result, error) {
-	ctx.t.Fatalf("unexpected RunSqlWithResult during fulltext2 build: %s", sql)
-	return executor.Result{}, nil
+	cfg := fulltext2.TableConfig{DbName: "db", IndexTable: "__mo_store", MetadataTable: "__mo_meta"}
+	require.Contains(ctx.t, []string{fulltext2.NextTailChunkIdSql(cfg), fulltext2.SetBaseRecencySql(cfg, 43)}, sql)
+	return ctx.stubCtx.RunSqlWithResult(sql)
 }
 
 // CREATE and REBUILD validate ignored-row bounds inside the single-instance fulltext2_create

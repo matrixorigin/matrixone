@@ -1,0 +1,83 @@
+set experimental_fulltext2_index = 1;
+drop database if exists ft2_empty_generation;
+create database ft2_empty_generation;
+use ft2_empty_generation;
+create table docs (id bigint primary key, body text);
+create fulltext2 index ft on docs(body);
+set @store = (select index_table_name from mo_catalog.mo_indexes where name = 'ft' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'docs') limit 1);
+set @meta = (select index_table_name from mo_catalog.mo_indexes where name = 'ft' and algo_table_type = 'ftv2_meta' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'docs') limit 1);
+set @tail_sql = concat('select coalesce(max(chunk_id), -1) as tail_id from `', @store, '` where index_id = ''cdc_tail'' and tag = 1');
+prepare tail_id from @tail_sql;
+set @marker_sql = concat('select count(*) as markers from `', @meta, '` m join `', @store, '` s on m.index_id = concat(''cdc_tail:'', s.chunk_id) and m.recency = s.chunk_id and m.filesize = length(s.data) where s.index_id = ''cdc_tail'' and s.tag = 1 and m.nrow = 0');
+prepare marker from @marker_sql;
+set @sweep = mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '1s');
+select @sweep not like '%failed=[%' as all_cn_updated;
+➤ all_cn_updated[-7,1,0]  𝄀
+1
+insert into docs values (101, 'apple');
+execute tail_id;
+➤ tail_id[-5,64,0]  𝄀
+1
+select id from docs where match(body) against('apple' in boolean mode) order by id;
+➤ id[-5,64,0]  𝄀
+101
+delete from docs where id = 101;
+execute tail_id;
+➤ tail_id[-5,64,0]  𝄀
+2
+alter table docs alter reindex ft fulltext2 merge force_sync;
+execute tail_id;
+➤ tail_id[-5,64,0]  𝄀
+3
+execute marker;
+➤ markers[-5,64,0]  𝄀
+1
+select id from docs where match(body) against('apple' in boolean mode) order by id;
+➤ id[-5,64,0]  𝄀
+insert into docs values (202, 'apple');
+execute tail_id;
+➤ tail_id[-5,64,0]  𝄀
+4
+select id from docs where match(body) against('apple' in boolean mode) order by id;
+➤ id[-5,64,0]  𝄀
+202
+delete from docs where id = 202;
+execute tail_id;
+➤ tail_id[-5,64,0]  𝄀
+5
+alter table docs alter reindex ft fulltext2 force_sync;
+execute tail_id;
+➤ tail_id[-5,64,0]  𝄀
+6
+execute marker;
+➤ markers[-5,64,0]  𝄀
+1
+select id from docs where match(body) against('apple' in boolean mode) order by id;
+➤ id[-5,64,0]  𝄀
+insert into docs values (303, 'apple');
+execute tail_id;
+➤ tail_id[-5,64,0]  𝄀
+7
+select id from docs where match(body) against('apple' in boolean mode) order by id;
+➤ id[-5,64,0]  𝄀
+303
+alter table docs alter reindex ft fulltext2 force_sync;
+execute tail_id;
+➤ tail_id[-5,64,0]  𝄀
+-1
+set @base_sql = concat('select max(recency) as base_recency from `', @meta, '` where index_id not like ''cdc_tail:%''');
+prepare base_recency from @base_sql;
+execute base_recency;
+➤ base_recency[-5,64,0]  𝄀
+8
+select id from docs where match(body) against('apple' in boolean mode) order by id;
+➤ id[-5,64,0]  𝄀
+303
+deallocate prepare base_recency;
+deallocate prepare marker;
+deallocate prepare tail_id;
+set @sweep = mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '0');
+select @sweep not like '%failed=[%' as all_cn_restored;
+➤ all_cn_restored[-7,1,0]  𝄀
+1
+drop database if exists ft2_empty_generation;

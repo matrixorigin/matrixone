@@ -155,6 +155,15 @@ func CompactSegments(sqlproc *sqlexec.SqlProcess, cfg TableConfig, capacity, pos
 	if e := sealFresh(); e != nil {
 		return 0, e
 	}
+	// A shadow document may have no terms, so count persisted bases, not
+	// reconstructed documents. Keep the empty generation in this same txn.
+	if segIdx == 0 {
+		for _, sql := range EmptyTailSqls(sqlproc, cfg, recency, maxBuildTS) {
+			if err := runCompactSql(sqlproc, sql); err != nil {
+				return 0, err
+			}
+		}
+	}
 	return nlive, nil
 }
 
