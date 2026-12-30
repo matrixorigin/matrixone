@@ -21,6 +21,8 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,5 +51,42 @@ func TestBlockedFilterFourKeyMasks(t *testing.T) {
 		require.Equal(t, want[:n], out[1:n+1], "keys=%d", n)
 		require.Equal(t, byte(0xff), out[0])
 		require.Equal(t, byte(0xff), out[n+1])
+	}
+}
+
+// TestSelectedInto gathers up to 256 keys per call. Exercise the dispatch
+// boundary both in the first chunk and after a full chunk.
+func TestBlockedFilterSelectedProbeBoundaries(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	f := newTestBlockedFilter(t, 1024)
+
+	const n = 256 + 41
+	var values [2 * n]int64
+	var rows, keys [n]int64
+	for i := range rows {
+		rows[i] = int64(2*i + 1)
+		keys[i] = -int64(i + 1)
+		values[rows[i]] = keys[i]
+		if i%3 != 0 {
+			blockedFilterAddScalar(f.blocks, keys[i:i+1], nil)
+		}
+	}
+	isNull := func(row int) bool { return row%11 == 0 }
+	v := blockedFilterVector(t, mp, types.T_int64, values[:], isNull)
+	var want [n]byte
+	blockedFilterTestKeysScalar(f.blocks, keys[:], want[:])
+	for i, row := range rows {
+		if isNull(int(row)) {
+			want[i] = 0
+		}
+	}
+
+	for _, count := range []int{39, 40, 41, 255, 256, 257, 295, 296, 297} {
+		got := bytes.Repeat([]byte{0xff}, count+2)
+		require.True(t, f.TestSelectedInto(v, rows[:count], got[1:count+1]))
+		require.Equal(t, want[:count], got[1:count+1], "selected=%d", count)
+		require.Equal(t, byte(0xff), got[0])
+		require.Equal(t, byte(0xff), got[count+1])
 	}
 }
