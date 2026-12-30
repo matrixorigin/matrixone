@@ -37,6 +37,9 @@ const (
 	// PinnedObjectLifetime allows a late file read to use shared caches. The caller
 	// holds the object's lifetime through the read, and its name is write-once.
 	PinnedObjectLifetime
+	// ReportAmbiguousWrites lets publication owners distinguish remote upload
+	// errors from failures before the upload was attempted.
+	ReportAmbiguousWrites
 )
 
 const (
