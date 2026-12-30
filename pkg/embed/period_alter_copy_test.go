@@ -25,7 +25,6 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -126,75 +125,11 @@ func TestAlterCopyWidensLegacyPeriodCheckAndGeneratedColumn(t *testing.T) {
 			require.Equal(t, int64(1), count)
 		})
 
-		const ddlFmt = "CREATE TABLE %s (id INT PRIMARY KEY, p INT, g BIGINT GENERATED ALWAYS AS (PERIOD_DIFF(p, 200001)) STORED, CONSTRAINT %s CHECK (PERIOD_DIFF(p, 200001) IS NOT NULL))"
+		const columnsFmt = " (id INT PRIMARY KEY, p INT, g BIGINT GENERATED ALWAYS AS (PERIOD_DIFF(p, 200001)) STORED, CONSTRAINT %s CHECK (PERIOD_DIFF(p, 200001) IS NOT NULL))"
 
-		// Seed a table with persisted v4.2.9 PERIOD_DIFF legacy overload slot 0.
-		int32Typ := plan.Type{Id: int32(types.T_int32), Width: 32}
-		int64Typ := plan.Type{Id: int32(types.T_int64), Width: 64}
-		boolTyp := plan.Type{Id: int32(types.T_bool)}
-		castP := &plan.Expr{
-			Typ: int64Typ,
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{
-						ObjName: "cast",
-						Obj:     function.EncodeOverloadID(function.CAST, 0),
-					},
-					Args: []*plan.Expr{
-						{Typ: int32Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 1, Name: "p"}}},
-						{Typ: int64Typ, Expr: &plan.Expr_T{T: &plan.TargetType{}}},
-					},
-				},
-			},
-		}
-		periodDiffLegacy := &plan.Expr{
-			Typ: int64Typ,
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{
-						ObjName: "period_diff",
-						Obj:     function.EncodeOverloadID(function.PERIOD_DIFF, 0),
-					},
-					Args: []*plan.Expr{
-						castP,
-						{Typ: int64Typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 200001}}}},
-					},
-				},
-			},
-		}
-		checkLegacy := &plan.Expr{
-			Typ: boolTyp,
-			Expr: &plan.Expr_F{
-				F: &plan.Function{
-					Func: &plan.ObjectRef{
-						ObjName: "isnotnull",
-						Obj:     function.EncodeOverloadID(function.ISNOTNULL, 0),
-					},
-					Args: []*plan.Expr{periodDiffLegacy},
-				},
-			},
-		}
-		legacySource := &plan.TableDef{
-			Name: "legacy_t",
-			Cols: []*plan.ColDef{
-				{ColId: 1, Name: "id", Typ: int32Typ},
-				{ColId: 2, Name: "p", Typ: int32Typ},
-				{ColId: 3, Name: "g", Typ: int64Typ, GeneratedCol: &plan.GeneratedCol{
-					Expr:         periodDiffLegacy,
-					OriginString: "period_diff(p, 200001)",
-					IsStored:     true,
-				}},
-			},
-			Checks: []*plan.CheckDef{
-				{
-					Name:      "chk_period",
-					OriginSql: "period_diff(p, 200001) is not null",
-					Check:     checkLegacy,
-				},
-			},
-		}
-
-		w.seed(t, plan2.WithPersistedDDLReplay(ctx, legacySource, legacySource), fmt.Sprintf(ddlFmt, "legacy_t", "chk_period"))
+		// Install legacy PERIOD_DIFF slot 0 with the real binder's complete
+		// conversion and assignment metadata so the source has a DUMP witness.
+		w.legacyTable(t, "legacy_t", fmt.Sprintf(columnsFmt, "chk_period"))
 
 		queryG := func(table string, id int) int64 {
 			t.Helper()
@@ -232,7 +167,7 @@ func TestAlterCopyWidensLegacyPeriodCheckAndGeneratedColumn(t *testing.T) {
 		require.Equal(t, int64(3), queryG("legacy_t", 5))
 
 		// Fresh definition control: PERIOD_DIFF(1, 200001) = 0 (non-NULL) before and after widening.
-		exec(fmt.Sprintf(ddlFmt, "fresh_t", "chk_period_fresh"))
+		exec("CREATE TABLE fresh_t" + fmt.Sprintf(columnsFmt, "chk_period_fresh"))
 		exec("INSERT INTO fresh_t (id, p) VALUES (1, 1)")
 		require.Equal(t, int64(0), queryG("fresh_t", 1))
 		exec("ALTER TABLE fresh_t CHANGE COLUMN p p BIGINT, ALGORITHM=COPY")
@@ -254,6 +189,11 @@ func (w periodWire) seed(t *testing.T, ctx context.Context, sql string) {
 // All PERIOD calls in these fixtures have a nullable column argument.
 func (w periodWire) legacyTable(t *testing.T, name, columns string) {
 	t.Helper()
+	w.legacyTableWith(t, name, columns, nil)
+}
+
+func (w periodWire) legacyTableWith(t *testing.T, name, columns string, adapt func(*plan.Expr)) {
+	t.Helper()
 	ctx := defines.AttachAccountId(w.ctx, 0)
 	const seed = "period_template"
 	w.exec(t, "CREATE TABLE "+seed+columns)
@@ -274,6 +214,11 @@ func (w periodWire) legacyTable(t *testing.T, name, columns string) {
 	require.NotNil(t, def)
 	w.exec(t, "DROP TABLE "+seed)
 	def.Name = name
+	// Install the original CREATE scope. Catalog readback will add the
+	// declared NOT NULL bits without modifying the bound expression tree.
+	for _, col := range def.Cols {
+		col.Typ.NotNullable = false
+	}
 	changed := 0
 	legacy := func(expr *plan.Expr) {
 		t.Helper()
@@ -283,6 +228,9 @@ func (w periodWire) legacyTable(t *testing.T, name, columns string) {
 				id, slot := function.DecodeOverloadID(f.Func.Obj)
 				require.EqualValues(t, 7, slot)
 				f.Func.Obj = function.EncodeOverloadID(id, 0)
+				if adapt != nil {
+					adapt(node)
+				}
 				changed++
 			}
 			return nil
@@ -420,6 +368,131 @@ func TestPeriodR2Wire(t *testing.T) {
 			w.value(t, "SELECT period_next(999912)", null)
 			w.exec(t, "CREATE OR REPLACE FUNCTION period_next(x BIGINT) RETURNS BIGINT LANGUAGE SQL AS 'period_add($1,1)'")
 			w.value(t, "SELECT period_next(999912)", numeric)
+		})
+	})
+}
+
+func (w periodWire) roundTrip(t *testing.T, table string) string {
+	t.Helper()
+	w.exec(t, "SELECT mo_ctl('dn','flush','"+w.database+"."+table+"')")
+	barrier, ok := w.svc.GetEngine().(engine.LogtailReadBarrier)
+	require.True(t, ok)
+	frontier, err := barrier.AcquireLogtailReadBarrier(w.ctx)
+	require.NoError(t, err)
+	require.False(t, frontier.IsEmpty())
+	path := t.TempDir()
+	w.exec(t, "DUMP TABLE "+table+" TO '"+path+"'")
+	data, err := os.ReadFile(filepath.Join(path, "manifest.json"))
+	require.NoError(t, err)
+	var manifest struct {
+		Version int    `json:"version"`
+		Bound   []byte `json:"bound_expressions"`
+	}
+	require.NoError(t, json.Unmarshal(data, &manifest))
+	require.Equal(t, 3, manifest.Version)
+	require.NotEmpty(t, manifest.Bound)
+	// CHECK names must be unique within a database. Restore the independent
+	// archive after removing the source table and its constraint names.
+	w.exec(t, "DROP TABLE "+table)
+	target := "restored_" + table
+	w.exec(t, "LOAD TABLE "+target+" FROM '"+path+"'")
+	return target
+}
+
+func TestPeriodR3Wire(t *testing.T) {
+	runPeriodWire(t, "issue_34586_period_r3", func(w periodWire) {
+		for _, tc := range []struct {
+			name, qtype, check, next, value string
+		}{
+			{"unsigned_sibling", "INT UNSIGNED", "q>=0", "BIGINT UNSIGNED", "18446744073709551615"},
+			{"decimal_sibling", "INT", "q+1.5>0", "BIGINT", "10000000000"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w.legacyTable(t, tc.name, "(id INT PRIMARY KEY,p BIGINT,q "+tc.qtype+",CONSTRAINT ck_"+tc.name+" CHECK (PERIOD_DIFF(p,200001) IS NOT NULL AND "+tc.check+"))")
+				w.exec(t, "INSERT INTO "+tc.name+" VALUES (1,200001,1)")
+				w.exec(t, "ALTER TABLE "+tc.name+" MODIFY q "+tc.next+", ALGORITHM=COPY")
+				w.exec(t, "INSERT INTO "+tc.name+" VALUES (2,200001,"+tc.value+")")
+				dst := w.roundTrip(t, tc.name)
+				w.exec(t, "INSERT INTO "+dst+" VALUES (3,200001,"+tc.value+")")
+				w.value(t, "SELECT COUNT(*) FROM "+dst+" WHERE q="+tc.value, sql.NullInt64{Int64: 2, Valid: true})
+			})
+		}
+		for _, tc := range []struct {
+			name, columns, clause, before, after, g string
+		}{
+			{"nullable_to_required", "p INT,g BIGINT AS (PERIOD_DIFF(p,200001)) STORED", "MODIFY p BIGINT NOT NULL", "200002", "200002", "g"},
+			{"required_rename", "p BIGINT NOT NULL,q BIGINT NOT NULL DEFAULT 1,g BIGINT AS (PERIOD_ADD(p,q)) STORED", "RENAME COLUMN g TO g2", "999912", "999912", "g2"},
+			{"required_add", "p BIGINT NOT NULL,q BIGINT NOT NULL DEFAULT 1,g BIGINT AS (PERIOD_ADD(p,q)) STORED", "ADD COLUMN n INT", "999912", "999912", "g"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w.legacyTable(t, tc.name, "(id INT PRIMARY KEY,"+tc.columns+")")
+				w.exec(t, "INSERT INTO "+tc.name+"(id,p) VALUES (1,"+tc.before+")")
+				w.exec(t, "ALTER TABLE "+tc.name+" "+tc.clause+", ALGORITHM=COPY")
+				w.exec(t, "INSERT INTO "+tc.name+"(id,p) VALUES (2,"+tc.after+")")
+				dst := w.roundTrip(t, tc.name)
+				w.exec(t, "INSERT INTO "+dst+"(id,p) VALUES (3,"+tc.after+")")
+				want := sql.NullInt64{}
+				if tc.name == "nullable_to_required" {
+					want = sql.NullInt64{Int64: 1, Valid: true}
+				}
+				for id := 1; id <= 3; id++ {
+					w.value(t, fmt.Sprintf("SELECT %s FROM %s WHERE id=%d", tc.g, dst, id), want)
+				}
+			})
+		}
+		t.Run("unsigned_narrowing", func(t *testing.T) {
+			const name = "unsigned_narrowing"
+			w.legacyTableWith(t, name, "(id INT PRIMARY KEY,p BIGINT UNSIGNED,q BIGINT,g BIGINT AS (PERIOD_ADD(p,q)) STORED,d BIGINT DEFAULT (PERIOD_DIFF(p,q)),CONSTRAINT ck_narrow CHECK (PERIOD_DIFF(p,q) IS NOT NULL))", func(node *plan.Expr) {
+				f := node.GetF()
+				id, _ := function.DecodeOverloadID(f.Func.Obj)
+				f.Func.Obj = function.EncodeOverloadID(id, 1)
+				require.NotNil(t, f.Args[0].GetF())
+				f.Args[0] = f.Args[0].GetF().Args[0]
+			})
+			w.exec(t, "INSERT INTO "+name+"(id,p,q) VALUES (1,200001,200001)")
+			_, err := w.conn.ExecContext(w.ctx, "ALTER TABLE "+name+" MODIFY p INT UNSIGNED, ALGORITHM=COPY")
+			require.ErrorContains(t, err, "cannot verify bound generated", "the preserved slot no longer has a matching SQL witness")
+			w.exec(t, "ALTER TABLE "+name+" ADD COLUMN n INT, ALGORITHM=COPY")
+			dst := w.roundTrip(t, name)
+			w.exec(t, "INSERT INTO "+dst+"(id,p,q) VALUES (2,200002,200001)")
+			w.value(t, "SELECT d FROM "+dst+" WHERE id=2", sql.NullInt64{Int64: 1, Valid: true})
+			w.value(t, "SELECT COUNT(*) FROM "+dst, sql.NullInt64{Int64: 2, Valid: true})
+		})
+		for _, defect := range []string{"slot", "nullability"} {
+			t.Run("tampered_"+defect, func(t *testing.T) {
+				name := "tampered_" + defect
+				w.legacyTableWith(t, name, "(id INT PRIMARY KEY,p BIGINT,q BIGINT,g BIGINT AS (PERIOD_ADD(p,q)) STORED)", func(node *plan.Expr) {
+					if defect == "slot" {
+						node.GetF().Func.Obj = function.EncodeOverloadID(function.PERIOD_ADD, 1)
+					} else {
+						node.Typ.NotNullable = true
+					}
+				})
+				_, err := w.conn.ExecContext(w.ctx, "DUMP TABLE "+name+" TO '"+t.TempDir()+"'")
+				require.ErrorContains(t, err, "cannot verify bound generated")
+				_, err = w.conn.ExecContext(w.ctx, "ALTER TABLE "+name+" ADD COLUMN n INT, ALGORITHM=COPY")
+				require.ErrorContains(t, err, "cannot verify bound generated")
+			})
+		}
+		t.Run("new_assignment", func(t *testing.T) {
+			const name = "new_assignment"
+			w.legacyTable(t, name, "(id INT PRIMARY KEY,p BIGINT,q INT UNSIGNED,d BIGINT DEFAULT (PERIOD_ADD(p,1)+q),g BIGINT AS (PERIOD_ADD(p,1)+q) STORED)")
+			w.exec(t, "INSERT INTO "+name+"(id,p,q) VALUES (1,200001,1)")
+			w.exec(t, "ALTER TABLE "+name+" MODIFY q BIGINT UNSIGNED, ALGORITHM=COPY")
+			w.exec(t, "INSERT INTO "+name+"(id,p,q) VALUES (2,200001,10000000000)")
+			dst := w.roundTrip(t, name)
+			w.exec(t, "INSERT INTO "+dst+"(id,p,q) VALUES (3,200001,10000000000)")
+			w.value(t, "SELECT COUNT(*) FROM "+dst+" WHERE g=10000200002 AND d=g", sql.NullInt64{Int64: 2, Valid: true})
+		})
+		t.Run("assignment_sibling", func(t *testing.T) {
+			const name = "assignment_sibling"
+			w.legacyTable(t, name, "(id INT PRIMARY KEY,p BIGINT,q INT UNSIGNED,d DECIMAL(30,1) DEFAULT (PERIOD_ADD(p,1)+q+1.5),g DECIMAL(30,1) AS (PERIOD_ADD(p,1)+q+1.5) STORED)")
+			w.exec(t, "INSERT INTO "+name+"(id,p,q) VALUES (1,200001,1)")
+			w.exec(t, "ALTER TABLE "+name+" MODIFY q BIGINT UNSIGNED, ALGORITHM=COPY")
+			w.exec(t, "INSERT INTO "+name+"(id,p,q) VALUES (2,200001,10000000000)")
+			dst := w.roundTrip(t, name)
+			w.exec(t, "INSERT INTO "+dst+"(id,p,q) VALUES (3,200001,10000000000)")
+			w.value(t, "SELECT COUNT(*) FROM "+dst+" WHERE g=10000200003.5 AND d=g", sql.NullInt64{Int64: 2, Valid: true})
 		})
 	})
 }

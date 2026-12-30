@@ -1152,6 +1152,32 @@ func AnalyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 	return analyzeTableDumpBindingsWithCandidateVisitLimit(ctx, target, supplied, tableDumpMaxCandidateVisits)
 }
 
+// verifyCopyPeriodBindings is the publication guard for COPY's reconstructed
+// CREATE. Verify the actual output tree using the same complete witnesses as
+// DUMP, including the catalog nullability that Attribute.PlanType will add.
+// A physical slot may remain executable yet no longer be selected by any
+// historical binder over the new column declarations. In that case COPY must
+// reject it before the replacement table can be created.
+func verifyCopyPeriodBindings(ctx CompilerContext, def *planpb.TableDef) error {
+	for item := range persistedTableExpressions(def) {
+		if !requiresPeriodReplay(item.expr) {
+			continue
+		}
+		catalogScope := *def
+		catalogScope.Cols = append([]*planpb.ColDef(nil), def.Cols...)
+		for i, col := range catalogScope.Cols {
+			if col != nil {
+				copy := *col
+				copy.Typ.NotNullable = replayPeriodColumnNotNullable(col)
+				catalogScope.Cols[i] = &copy
+			}
+		}
+		_, err := AnalyzeTableDumpBindings(ctx, &catalogScope, &catalogScope)
+		return err
+	}
+	return nil
+}
+
 // ProveTableDumpReleasedPower verifies the complete supplied bindings and
 // reports whether at least one matches a released POW binding.
 func ProveTableDumpReleasedPower(ctx CompilerContext, target, supplied *planpb.TableDef) (bool, error) {
@@ -1906,11 +1932,19 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 	if parent == nil {
 		return false, moerr.NewInternalError(ctx.GetContext(), "table dump expression binding requires a process")
 	}
-	proc := newTableDumpProofProcess(ctx)
+	// A proof must independently bind the SQL even when called from an
+	// internal CREATE. In particular, bindCheckDef must not read COPY's
+	// already-replayed CHECK tree as its own verification witness.
+	proof := tableDumpBindContext{
+		CompilerContext: ctx,
+		ctx:             context.WithValue(ctx.GetContext(), persistedDDLReplayKey{}, (*persistedDDLReplay)(nil)),
+	}
+	proc := newTableDumpProofProcess(proof)
 	defer proc.Free()
 	locale := function.TemporalLocaleNameForProcess(proc)
 	zone := proc.GetSessionInfo().TimeZone
-	ctx = tableDumpBindContext{CompilerContext: ctx, ctx: ctx.GetContext(), proc: proc}
+	proof.proc = proc
+	ctx = proof
 	budget := &tableDumpBindingBudget{}
 	timeZones := newTableDumpTimeZones(time.LoadLocation)
 	var sensitive bool

@@ -80,6 +80,7 @@ func TestAlterCopyPreservesPeriodOverloadFamily(t *testing.T) {
 			require.Len(t, rebuilt.Checks, 1)
 			require.Equal(t, function.EncodeOverloadID(function.PERIOD_DIFF, tc.slot), periodCall(t, rebuilt.Checks[0].Check, function.PERIOD_DIFF).Func.Obj)
 			require.Equal(t, function.EncodeOverloadID(function.PERIOD_ADD, tc.slot), periodCall(t, FindColumn(rebuilt.Cols, "g").GeneratedCol.Expr, function.PERIOD_ADD).Func.Obj)
+			require.True(t, mustAnalyzeDumpBindings(t, &mock.ctxt, rebuilt, rebuilt))
 		})
 	}
 	t.Run("changed default cannot silently reauthor retained period", func(t *testing.T) {
@@ -130,7 +131,14 @@ func rebuildPeriodCopy(t *testing.T, mock *MockOptimizer, clause string) *planpb
 	previous := mock.ctxt.GetContext()
 	mock.ctxt.SetContext(ctx)
 	defer mock.ctxt.SetContext(previous)
-	return mustPlan(t, mock, alter.CreateTmpTableSql).GetDdl().GetCreateTable().TableDef
+	dst := mustPlan(t, mock, alter.CreateTmpTableSql).GetDdl().GetCreateTable().TableDef
+	mock.ctxt.SetContext(previous)
+	catalogScope := DeepCopyTableDef(dst, true)
+	for _, col := range catalogScope.Cols {
+		col.Typ.NotNullable = col.Default != nil && !col.Default.NullAbility
+	}
+	require.True(t, mustAnalyzeDumpBindings(t, &mock.ctxt, catalogScope, catalogScope))
+	return dst
 }
 
 func TestPeriodR2CopyDefaultIdentity(t *testing.T) {
@@ -322,6 +330,148 @@ func TestPeriodR2DirectPhysicalInput(t *testing.T) {
 			require.Equal(t, call.Args[0].Typ.Id, after.Args[0].Typ.Id)
 			require.Equal(t, function.EncodeOverloadID(function.CAST, 0), after.Args[0].GetF().Func.Obj)
 			require.Equal(t, int32(tc.next), after.Args[0].GetF().Args[0].Typ.Id)
+			FindColumn(dst.Cols, "g").GeneratedCol = gen
+			// Executability alone is insufficient. An unsigned narrowing may
+			// still fit slot 1 but the released binder chooses slot 0. The
+			// publication guard exercises this rejection in the R3 tests.
+			if tc.slot == 1 && tc.next == types.T_uint32 {
+				_, err := AnalyzeTableDumpBindings(&mock.ctxt, dst, dst)
+				require.ErrorContains(t, err, "cannot verify bound generated")
+			} else {
+				require.True(t, mustAnalyzeDumpBindings(t, &mock.ctxt, dst, dst))
+			}
+		})
+	}
+}
+
+// COPY must leave a complete DDL or catalog-scope binding witness, including
+// sibling casts and the physical PERIOD signature.
+func TestPeriodR3CopyVerifier(t *testing.T) {
+	for _, tc := range []struct {
+		name, columns, clause string
+	}{
+		{"unsigned sibling", "p bigint, q int unsigned, constraint ck check (period_diff(p,200001) is not null and q>=0)", "modify q bigint unsigned"},
+		{"decimal sibling", "p bigint, q int, constraint ck check (period_diff(p,200001) is not null and q+1.5>0)", "modify q bigint"},
+		{"nullable to required", "p int, g bigint as (period_diff(p,200001)) stored", "modify p bigint not null"},
+		{"required rename", "p bigint not null, q bigint not null, g bigint as (period_add(p,q)) stored", "rename column g to g2"},
+		{"required add column", "p bigint not null, q bigint not null, g bigint as (period_add(p,q)) stored", "add column n int"},
+		{"default sibling", "p bigint, q int unsigned, g decimal(30,1) default (period_add(p,1)+q+1.5)", "modify q bigint unsigned"},
+		{"generated sibling", "p bigint, q int unsigned, g decimal(30,1) as (period_add(p,1)+q+1.5) stored", "modify q bigint unsigned"},
+		{"new generated assignment", "p bigint, q int unsigned, g bigint as (period_add(p,1)+q) stored", "modify q bigint unsigned"},
+		{"new default assignment", "p bigint, q int unsigned, g bigint default (period_add(p,1)+q)", "modify q bigint unsigned"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := periodCopySource(t, "create table check_t(id int primary key, "+tc.columns+")", true)
+			src := mock.ctxt.tables["check_t"]
+			for _, col := range src.Cols {
+				// Catalog readback adds declaration nullability after binding.
+				col.Typ.NotNullable = col.Default != nil && !col.Default.NullAbility
+			}
+			require.True(t, mustAnalyzeDumpBindings(t, &mock.ctxt, src, src))
+			rebuildPeriodCopy(t, mock, tc.clause)
+		})
+	}
+}
+
+func TestPeriodR3CopyRejectUnverifiable(t *testing.T) {
+	for _, decl := range []string{
+		"g bigint as (period_add(p,q)) stored",
+		"g bigint default (period_add(p,q))",
+		"constraint ck check (period_diff(p,q) is not null)",
+	} {
+		for _, defect := range []string{"unsigned narrowing", "slot", "nullability"} {
+			t.Run(decl+"/"+defect, func(t *testing.T) {
+				mock := periodCopySource(t, "create table check_t(id int primary key,p bigint unsigned,q bigint,"+decl+")", false)
+				src := mock.ctxt.tables["check_t"]
+				// Independently reconstruct the actual v4.2 signature from its
+				// SQL, then prove that the source is a valid archive binding.
+				legacy, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(&mock.ctxt, src)
+				require.NoError(t, err)
+				mock.ctxt.tables["check_t"] = legacy
+				require.True(t, mustAnalyzeDumpBindings(t, &mock.ctxt, legacy, legacy))
+				items := tableDumpExpressions(legacy)
+				require.Len(t, items, 1)
+				fid := int32(function.PERIOD_ADD)
+				if items[0].kind == "check" {
+					fid = function.PERIOD_DIFF
+				}
+				call := periodCall(t, items[0].expr, fid)
+				require.Equal(t, function.EncodeOverloadID(fid, 1), call.Func.Obj)
+				clause := "add column n int"
+				switch defect {
+				case "unsigned narrowing":
+					clause = "modify p int unsigned"
+				case "slot":
+					call.Func.Obj = function.EncodeOverloadID(fid, 2)
+				case "nullability":
+					require.NoError(t, planpb.VisitExprTree(items[0].expr, func(e *planpb.Expr) error {
+						if e.GetF() == call {
+							e.Typ.NotNullable = true
+						}
+						return nil
+					}))
+				}
+				if defect != "unsigned narrowing" {
+					_, err := AnalyzeTableDumpBindings(&mock.ctxt, legacy, legacy)
+					require.ErrorContains(t, err, "cannot verify bound")
+				}
+				p, err := runOneStmt(mock, t, "alter table check_t algorithm=copy, "+clause)
+				if err == nil {
+					alter := p.GetDdl().GetAlterTable()
+					ctx, replayErr := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, alter.CopyTableDef)
+					require.NoError(t, replayErr)
+					mock.ctxt.SetContext(ctx)
+					_, err = runOneStmt(mock, t, alter.CreateTmpTableSql)
+				}
+				require.ErrorContains(t, err, "cannot verify bound", "COPY must reject a tree without a DUMP witness")
+			})
+		}
+	}
+}
+
+func TestPeriodR3CopyCatalogNullability(t *testing.T) {
+	for _, tc := range []struct {
+		clause string
+		p, q   bool
+	}{
+		{"modify p bigint not null", true, true},
+		{"modify p bigint null", false, true},
+		{"modify p bigint null, modify q bigint null", false, false},
+	} {
+		t.Run(tc.clause, func(t *testing.T) {
+			mock := periodCopySource(t, "create table check_t(id int primary key,p bigint not null,q bigint not null,g bigint as (period_add(p,q)) stored)", true)
+			src := mock.ctxt.tables["check_t"]
+			for _, col := range src.Cols {
+				col.Typ.NotNullable = col.Default != nil && !col.Default.NullAbility
+			}
+			g := FindColumn(src.Cols, "g")
+			call := periodCall(t, g.GeneratedCol.Expr, function.PERIOD_ADD)
+			var period *planpb.Expr
+			require.NoError(t, planpb.VisitExprTree(g.GeneratedCol.Expr, func(e *planpb.Expr) error {
+				if e.GetF() == call {
+					period = e
+					period.Typ.NotNullable = true
+					for _, arg := range call.Args {
+						arg.Typ.NotNullable = true
+					}
+				}
+				return nil
+			}))
+			var err error
+			g.GeneratedCol.Expr, err = makePlan2AssignmentCastExprForColumn(t.Context(), period, g.Typ, "g")
+			require.NoError(t, err)
+			require.True(t, mustAnalyzeDumpBindings(t, &mock.ctxt, src, src))
+			dst := rebuildPeriodCopy(t, mock, tc.clause)
+			g = FindColumn(dst.Cols, "g")
+			call = periodCall(t, g.GeneratedCol.Expr, function.PERIOD_ADD)
+			require.Equal(t, tc.p, call.Args[0].Typ.NotNullable)
+			require.Equal(t, tc.q, call.Args[1].Typ.NotNullable)
+			require.NoError(t, planpb.VisitExprTree(g.GeneratedCol.Expr, func(e *planpb.Expr) error {
+				if e.GetF() == call {
+					require.Equal(t, tc.p && tc.q, e.Typ.NotNullable)
+				}
+				return nil
+			}))
 		})
 	}
 }

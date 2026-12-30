@@ -3646,6 +3646,12 @@ func buildCreateTable(
 		}
 	}
 
+	if replay := ddlReplayForTable(ctx.GetContext(), tableName); replay != nil && replay.copyAlter {
+		if err = verifyCopyPeriodBindings(ctx, createTable.TableDef); err != nil {
+			return nil, err
+		}
+	}
+
 	return &Plan{
 		Plan: &plan.Plan_Ddl{
 			Ddl: &plan.DataDefinition{
