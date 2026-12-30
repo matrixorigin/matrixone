@@ -81,7 +81,7 @@ func BenchmarkSearchWANDAlloc(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_ = seg.searchWAND(cs, BM25, 10, nil, gs)
+		_, _ = seg.searchWAND(cs, BM25, 10, nil, gs)
 	}
 }
 
@@ -95,7 +95,7 @@ func BenchmarkSearchWANDParallel(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			_ = seg.searchWAND(cs, BM25, 10, nil, gs)
+			_, _ = seg.searchWAND(cs, BM25, 10, nil, gs)
 		}
 	})
 }
