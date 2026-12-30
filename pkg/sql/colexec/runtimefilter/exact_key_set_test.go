@@ -16,7 +16,6 @@ package runtimefilter
 
 import (
 	"context"
-	"math"
 	"sync"
 	"testing"
 
@@ -57,8 +56,9 @@ func TestExactKeySetPublication(t *testing.T) {
 			keys := []int64{-4, -1, 17}
 			nulls := []uint64{2}
 			if test == "sparse" {
-				keys[0] = math.MinInt64
-				keys[1] = math.MaxInt64
+				// Filter keys are zero-extended. -1 and 0 span the full uint64 range.
+				keys[0] = -1
+				keys[1] = 0
 			}
 			if test == "nulls" {
 				nulls = []uint64{0, 1, 2}
