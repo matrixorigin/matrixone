@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/intersect"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
@@ -274,12 +275,14 @@ func TestMultiProbeBroadcastJoinDispatchOwnership(t *testing.T) {
 	coordinator := engine.Node{Id: "a", Addr: "cn-a:6001", Mcpu: 1}
 	workerB := engine.Node{Id: "b", Addr: "cn-b:6001", Mcpu: 3}
 	workerC := engine.Node{Id: "c", Addr: "cn-c:6001", Mcpu: 5}
+	workerD := engine.Node{Id: "d", Addr: "cn-d:6001", Mcpu: 1}
 	for _, tc := range []struct {
-		name       string
-		probes     engine.Nodes
-		inputs     engine.Nodes
-		sender     engine.Node
-		senderEnds []int
+		name        string
+		probes      engine.Nodes
+		inputs      engine.Nodes
+		sender      engine.Node
+		senderEnds  []int
+		nestedInput bool
 	}{
 		{
 			name:   "parallel_build_on_first_probe",
@@ -311,6 +314,11 @@ func TestMultiProbeBroadcastJoinDispatchOwnership(t *testing.T) {
 			probes: engine.Nodes{workerB, workerC}, inputs: engine.Nodes{coordinator},
 			sender: workerB, senderEnds: []int{1},
 		},
+		{
+			name:   "assembled_build_on_another_worker",
+			probes: engine.Nodes{workerB, workerC}, inputs: engine.Nodes{workerD},
+			sender: workerB, senderEnds: []int{1}, nestedInput: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCompileForShuffleJoinTest(t, tc.probes)
@@ -326,7 +334,12 @@ func TestMultiProbeBroadcastJoinDispatchOwnership(t *testing.T) {
 			probes := []*Scope{newScan(tc.probes[0]), newScan(tc.probes[1])}
 			inputs := make([]*Scope, len(tc.inputs))
 			for i, input := range tc.inputs {
-				inputs[i] = newScan(input)
+				if tc.nestedInput {
+					scan := newScan(scopeNodeWithMcpu(input, 4))
+					inputs[i] = c.newMergeScopeByCN([]*Scope{scan}, input)
+				} else {
+					inputs[i] = newScan(input)
+				}
 			}
 			join := newShuffleJoinTestNode(1)
 			join.Stats.HashmapStats.Shuffle = false
@@ -384,6 +397,12 @@ func TestMultiProbeBroadcastJoinDispatchOwnership(t *testing.T) {
 					reg := sender.Proc.Reg.MergeReceivers[i]
 					require.Same(t, reg, input.RootOp.(*connector.Connector).Reg)
 					assert.Equal(t, tc.senderEnds[i], reg.NilBatchCnt, "input %d terminal senders", i)
+					if tc.nestedInput {
+						require.Len(t, input.PreScopes, 1)
+						require.Equal(t, tc.inputs[i].Addr, input.PreScopes[0].NodeInfo.Addr)
+						require.Equal(t, 4, input.Proc.Reg.MergeReceivers[0].NilBatchCnt)
+						require.Same(t, input.Proc.Reg.MergeReceivers[0], input.PreScopes[0].RootOp.(*connector.Connector).Reg)
+					}
 				}
 			}
 
@@ -419,12 +438,14 @@ func TestMultiProbeBroadcastKeepsCoordinatorBuildAndWorkerProbes(t *testing.T) {
 		runtimeFilter bool
 		shuffleGroup  bool
 		tableFunction bool
+		intersection  bool
 		writeStep     bool
 	}{
 		{name: "runtime_filter", runtimeFilter: true},
 		{name: "no_runtime_filter"},
 		{name: "under_shuffle_group", runtimeFilter: true, shuffleGroup: true},
 		{name: "local_parallel_table_function", runtimeFilter: true, tableFunction: true},
+		{name: "assembled_local_remote_scope", runtimeFilter: true, intersection: true},
 		{name: "write_step_keeps_worker_roots", runtimeFilter: true, writeStep: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -456,13 +477,24 @@ func TestMultiProbeBroadcastKeepsCoordinatorBuildAndWorkerProbes(t *testing.T) {
 			}
 
 			var buildInput *Scope
-			if tc.tableFunction {
+			var setOp *intersect.Intersect
+			switch {
+			case tc.intersection:
+				setScopes, err := c.compileMinusAndIntersect(right, []*Scope{newScan(local)}, []*Scope{newScan(local)}, plan.Node_INTERSECT)
+				require.NoError(t, err)
+				require.Len(t, setScopes, 1)
+				buildInput = setScopes[0]
+				require.Equal(t, Remote, buildInput.Magic)
+				require.Equal(t, local.Addr, buildInput.NodeInfo.Addr)
+				setOp = buildInput.RootOp.(*intersect.Intersect)
+				require.Equal(t, 2, setOp.NumChildren())
+			case tc.tableFunction:
 				buildInput = newScope(Remote)
 				buildInput.NodeInfo = local
 				buildInput.Proc = c.proc.NewNoContextChildProc(0)
 				buildInput.IsTbFunc = true
 				buildInput.setRootOperator(table_function.NewArgument())
-			} else {
+			default:
 				buildInput = c.newMergeScope([]*Scope{newScan(local)})
 			}
 
@@ -546,13 +578,28 @@ func TestMultiProbeBroadcastKeepsCoordinatorBuildAndWorkerProbes(t *testing.T) {
 			dispatchOp := sender.RootOp.(*dispatch.Dispatch)
 			require.Empty(t, dispatchOp.LocalRegs)
 			require.Len(t, dispatchOp.RemoteRegs, len(workers))
-			if tc.tableFunction {
+			switch {
+			case tc.intersection:
+				require.Same(t, buildInput, sender)
+				require.Same(t, setOp, dispatchOp.GetChildren(0))
+				require.Equal(t, 2, setOp.NumChildren())
+				require.Len(t, sender.PreScopes, 2)
+				for i, feeder := range sender.PreScopes {
+					require.Equal(t, local.Addr, feeder.NodeInfo.Addr)
+					feed := feeder.RootOp.(*dispatch.Dispatch)
+					require.Empty(t, feed.RemoteRegs)
+					require.Len(t, feed.LocalRegs, 1)
+					require.Same(t, sender.Proc.Reg.MergeReceivers[i], feed.LocalRegs[0])
+					require.Equal(t, 1, feed.LocalRegs[0].NilBatchCnt)
+					require.Equal(t, local.Mcpu, feeder.Proc.Reg.MergeReceivers[0].NilBatchCnt)
+				}
+			case tc.tableFunction:
 				require.Equal(t, Merge, sender.Magic)
 				require.Len(t, sender.PreScopes, 1)
 				require.Same(t, buildInput, sender.PreScopes[0])
 				require.True(t, buildInput.IsTbFunc)
 				require.Equal(t, local.Mcpu, sender.Proc.Reg.MergeReceivers[0].NilBatchCnt)
-			} else {
+			default:
 				require.Same(t, buildInput, sender)
 				require.Equal(t, local.Mcpu, sender.Proc.Reg.MergeReceivers[0].NilBatchCnt)
 				require.Same(t, sender.Proc.Reg.MergeReceivers[0], sender.PreScopes[0].RootOp.(*connector.Connector).Reg)
@@ -563,6 +610,8 @@ func TestMultiProbeBroadcastKeepsCoordinatorBuildAndWorkerProbes(t *testing.T) {
 					reachable = reachable || walkScopeTree(root, func(s *Scope) bool { return s == probe })
 				}
 				require.True(t, reachable)
+				require.False(t, walkScopeTree(probe, func(s *Scope) bool { return s == sender }),
+					"the coordinator pipeline must stay out of the worker execution tree")
 				require.Len(t, probe.PreScopes, 1)
 				workerBuild := probe.PreScopes[0]
 				require.Equal(t, workers[i].Addr, workerBuild.NodeInfo.Addr)

@@ -116,12 +116,11 @@ func (c *Compile) placeMultiProbeBroadcastBuild(probe, build []*Scope) ([]*Scope
 
 func (c *Compile) multiProbeBroadcastBuildNeedsCoordinator(build []*Scope) bool {
 	for _, scope := range build {
-		// Existing local scopes have edges and operator state tied to the
-		// coordinator. A Merge child runs wherever its parent runs.
-		// Parallel table functions also have locally configured worker state
-		// that RemoteRun does not encode.
+		// Merge scopes follow their parent. A Remote scope on the
+		// coordinator may also rely on an assembled child tree or local
+		// parallel table-function state that RemoteRun cannot preserve.
 		if scope.Magic != Remote || scope.NodeInfo.Addr == "" ||
-			scope.IsTbFunc && scope.NodeInfo.Mcpu > 1 && scope.ipAddrMatch(c.addr) {
+			(len(scope.PreScopes) > 0 || scope.IsTbFunc && scope.NodeInfo.Mcpu > 1) && scope.ipAddrMatch(c.addr) {
 			return true
 		}
 	}
