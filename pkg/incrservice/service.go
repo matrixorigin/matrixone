@@ -355,7 +355,7 @@ func (s *service) GetLastAllocateTS(
 		// commit after this transaction snapshot (private ones use that snapshot).
 		// Keep the existing pre-generation probe without scanning from TS zero.
 		if txnOp == nil || txnOp.SnapshotTS().IsEmpty() {
-			return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "AUTO_ID_CACHE=1 requires a transaction snapshot for the allocation probe")
+			return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "demand-only AUTO_INCREMENT requires a transaction snapshot for the allocation probe")
 		}
 		return txnOp.SnapshotTS(), nil
 	}
@@ -406,7 +406,7 @@ func (s *service) CurrentValue(
 func tableColumnDemandOnly(cache incrTableCache, colIndex int) bool {
 	for _, col := range cache.columns() {
 		if col.ColIndex == colIndex {
-			return col.CacheSize == 1
+			return col.demandOnly()
 		}
 	}
 	return false

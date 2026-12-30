@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
@@ -208,7 +209,7 @@ func filterExprToPreds(
 	}
 
 	if op, okCmp := filterCmpOpFromFnName(name); okCmp && len(fn.Args) == 2 {
-		ord, lit, flipped, ok := filterExtractColAndLit(fn.Args[0], fn.Args[1], scanTag, td, colOrd, pkColName)
+		ord, lit, flipped, ok := filterExtractColAndLit(fn.Args[0], fn.Args[1], scanTag, td, colOrd, pkColName, allowStrings)
 		if !ok {
 			return nil, false, nil
 		}
@@ -228,7 +229,7 @@ func filterExprToPreds(
 	// varchar compare. Only when allowStrings (the vector plugins hash strings, never emit
 	// "prefix"). A non-pure-prefix LIKE is NOT rewritten to prefix_eq, so it stays residual.
 	if allowStrings && name == "prefix_eq" && len(fn.Args) == 2 {
-		ord, ok := filterColOrdinal(fn.Args[0], scanTag, td, colOrd, pkColName)
+		ord, ok := filterColOrdinal(fn.Args[0], scanTag, td, colOrd, pkColName, allowStrings)
 		if !ok {
 			return nil, false, nil
 		}
@@ -244,7 +245,7 @@ func filterExprToPreds(
 	}
 
 	if name == "between" && len(fn.Args) == 3 {
-		ord, ok := filterColOrdinal(fn.Args[0], scanTag, td, colOrd, pkColName)
+		ord, ok := filterColOrdinal(fn.Args[0], scanTag, td, colOrd, pkColName, allowStrings)
 		if !ok {
 			return nil, false, nil
 		}
@@ -257,7 +258,7 @@ func filterExprToPreds(
 	}
 
 	if name == "in" && len(fn.Args) >= 2 {
-		ord, ok := filterColOrdinal(fn.Args[0], scanTag, td, colOrd, pkColName)
+		ord, ok := filterColOrdinal(fn.Args[0], scanTag, td, colOrd, pkColName, allowStrings)
 		if !ok {
 			return nil, false, nil
 		}
@@ -277,14 +278,14 @@ func filterExprToPreds(
 	}
 
 	if (name == "isnull" || name == "is_null") && len(fn.Args) == 1 {
-		ord, ok := filterColOrdinal(fn.Args[0], scanTag, td, colOrd, pkColName)
+		ord, ok := filterColOrdinal(fn.Args[0], scanTag, td, colOrd, pkColName, false)
 		if !ok {
 			return nil, false, nil
 		}
 		return []filterJSONPred{{Col: ord, Op: "is_null"}}, true, nil
 	}
 	if (name == "isnotnull" || name == "is_not_null") && len(fn.Args) == 1 {
-		ord, ok := filterColOrdinal(fn.Args[0], scanTag, td, colOrd, pkColName)
+		ord, ok := filterColOrdinal(fn.Args[0], scanTag, td, colOrd, pkColName, false)
 		if !ok {
 			return nil, false, nil
 		}
@@ -337,7 +338,7 @@ func filterFlipCmpOp(op string) string {
 //     PK cannot also appear in the INCLUDE list — build_ddl.go's
 //     validateIncludeColumns rejects that at CREATE INDEX time.
 //  2. Otherwise return the 0-based position in the INCLUDE list.
-func filterColOrdinal(e *plan.Expr, scanTag int32, td *plan.TableDef, colOrd map[string]int, pkColName string) (int, bool) {
+func filterColOrdinal(e *plan.Expr, scanTag int32, td *plan.TableDef, colOrd map[string]int, pkColName string, byteCompare bool) (int, bool) {
 	col := e.GetCol()
 	if col == nil || col.RelPos != scanTag {
 		return 0, false
@@ -345,7 +346,13 @@ func filterColOrdinal(e *plan.Expr, scanTag int32, td *plan.TableDef, colOrd map
 	if int(col.ColPos) >= len(td.Cols) {
 		return 0, false
 	}
-	name := td.Cols[col.ColPos].Name
+	def := td.Cols[col.ColPos]
+	// FULLTEXT2 compares stored bytes, so a native Unicode comparison can lose
+	// matches before SQL can recheck them. NULL tests only inspect validity.
+	if byteCompare && (types.IsUnicodeCollation(uint8(def.Typ.Charset)) || types.IsUnicodeCollation(uint8(e.Typ.Charset))) {
+		return 0, false
+	}
+	name := def.Name
 	if pkColName != "" && name == pkColName {
 		return pkHostIdSentinelCol, true
 	}
@@ -357,14 +364,14 @@ func filterColOrdinal(e *plan.Expr, scanTag int32, td *plan.TableDef, colOrd map
 // (col OP lit) and (lit OP col). The returned `flipped` flag tells the
 // caller to invert the operator for the latter.
 func filterExtractColAndLit(
-	a, b *plan.Expr, scanTag int32, td *plan.TableDef, colOrd map[string]int, pkColName string,
+	a, b *plan.Expr, scanTag int32, td *plan.TableDef, colOrd map[string]int, pkColName string, byteCompare bool,
 ) (int, *plan.Literal, bool, bool) {
-	if ord, ok := filterColOrdinal(a, scanTag, td, colOrd, pkColName); ok {
+	if ord, ok := filterColOrdinal(a, scanTag, td, colOrd, pkColName, byteCompare); ok {
 		if lit := b.GetLit(); lit != nil {
 			return ord, lit, false, true
 		}
 	}
-	if ord, ok := filterColOrdinal(b, scanTag, td, colOrd, pkColName); ok {
+	if ord, ok := filterColOrdinal(b, scanTag, td, colOrd, pkColName, byteCompare); ok {
 		if lit := a.GetLit(); lit != nil {
 			return ord, lit, true, true
 		}
@@ -387,11 +394,8 @@ func filterInListItems(args []*plan.Expr) []*plan.Expr {
 // json.Marshal emits as a bare JSON number (for numerics) or string.
 // Unsupported shapes (NULL, date/time types, decimals, binary, vectors)
 // return ok=false so the caller treats the predicate as residual.
-// filterLiteralToJSONValue converts a scalar literal to its JSON wire value. allowStrings
-// enables VARCHAR/CHAR string literals — safe ONLY for fulltext2, which stores the actual
-// value and byte-compares it (MO compares varchar byte-exact regardless of declared
-// collation, so byte-compare == SQL compare). The vector plugins hash strings to uint64,
-// so for them a string literal cannot match the stored column and stays residual.
+// Only FULLTEXT2 accepts string literals, subject to filterColOrdinal's
+// collation check. Vector plugins store string hashes.
 func filterLiteralToJSONValue(lit *plan.Literal, allowStrings bool) (any, bool) {
 	if lit == nil || lit.Isnull {
 		return nil, false

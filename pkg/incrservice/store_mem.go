@@ -155,6 +155,17 @@ func (s *memStore) Allocate(
 	key string,
 	count int,
 	txnOp client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
+	return s.AllocatePlanned(ctx, tableID, key, func(current, step uint64) (uint64, error) {
+		return getNext(current, count, step), nil
+	}, txnOp)
+}
+
+func (s *memStore) AllocatePlanned(
+	ctx context.Context,
+	tableID uint64,
+	key string,
+	plan offsetPlan,
+	txnOp client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
 	s.Lock()
 	defer s.Unlock()
 	m := s.caches
@@ -178,7 +189,13 @@ func (s *memStore) Allocate(
 	}
 
 	curr := c.Offset
-	next := getNext(curr, count, c.Step)
+	next, err := plan(curr, c.Step)
+	if err != nil {
+		return 0, 0, timestamp.Timestamp{}, err
+	}
+	if next < curr {
+		return 0, 0, timestamp.Timestamp{}, moerr.NewInternalError(ctx, "AUTO_INCREMENT allocation plan moved the offset backwards")
+	}
 	c.Offset = next
 	from, to := getNextRange(curr, next, c.Step)
 	time.Sleep(time.Millisecond * 10)
