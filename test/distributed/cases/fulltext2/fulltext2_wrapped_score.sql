@@ -209,6 +209,11 @@ select count(*) as n from (
 -- positive control: LIMIT still works at the top of the range, where the cap agreed anyway
 select id from two where match(body) against('hello') and match(body) against('hello') > 0.0132 limit 1;
 
+-- #36814 / #35527: repeated MATCH projections with and without matching WHERE must all bind to the score stream
+select id, match(body) against('hello') as s1, match(body) against('hello') as s2 from docs where match(body) against('hello') order by id;
+select id, match(body) against('hello') as s1, match(body) against('hello') as s2 from docs order by id;
+select body, tag, match(body) against('hello') as s1, match(body) against('hello') as s2 from covpk where match(body) against('hello') order by body;
+
 drop database ft2_wrapped;
 
 -- Restore the default so this case does not leak its setting to whatever runs next --

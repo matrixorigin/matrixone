@@ -1434,7 +1434,7 @@ func TestDataBranchOutputFloatPredicates(t *testing.T) {
 				wantPredicate := "serial(`k`) = serial(" + value.bitLiteral(group.sqlType) + ")"
 
 				var buf bytes.Buffer
-				statements, err := exactFloatKeyUpdateSQL(ctx, nil, tblStuff, row, &buf, false)
+				statements, err := dataBranchDirectUpdateSQL(ctx, nil, tblStuff, row, &buf, false)
 				require.NoError(t, err)
 				require.Equal(t, []string{
 					"update `db1`.`t1` set `note` = 'updated' where " + wantPredicate + " limit 1",
@@ -1466,7 +1466,7 @@ func TestDataBranchOutputExecSQLStatementsWithWriteFile(t *testing.T) {
 	require.Equal(t, "select 1;\ninsert into t values (1);\n", out.String())
 }
 
-func TestDataBranchOutputExactFloatKeyUpdateSQL(t *testing.T) {
+func TestDataBranchOutputDirectUpdateSQL(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -1494,7 +1494,7 @@ func TestDataBranchOutputExactFloatKeyUpdateSQL(t *testing.T) {
 		"updated",
 	}
 	var buf bytes.Buffer
-	statements, err := exactFloatKeyUpdateSQL(
+	statements, err := dataBranchDirectUpdateSQL(
 		context.Background(), nil, tblStuff, row, &buf, true,
 	)
 	require.NoError(t, err)
@@ -1507,7 +1507,7 @@ func TestDataBranchOutputExactFloatKeyUpdateSQL(t *testing.T) {
 		statements,
 	)
 
-	statements, err = exactFloatKeyUpdateSQL(
+	statements, err = dataBranchDirectUpdateSQL(
 		context.Background(), nil, tblStuff, row, &buf, false,
 	)
 	require.NoError(t, err)
@@ -1517,6 +1517,18 @@ func TestDataBranchOutputExactFloatKeyUpdateSQL(t *testing.T) {
 			"serial(`f64`) = serial(bit_cast(unhex('0000000000000080') as double)) and " +
 			"`tag` = 7 limit 1",
 	}, statements)
+
+	tblStuff.def.baseColNames = []string{"id", "note"}
+	tblStuff.def.colTypes = []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}
+	tblStuff.def.pkColIdxes = []int{0}
+	tblStuff.def.writableIdxes = []int{0, 1}
+	statements, err = dataBranchDirectUpdateSQL(
+		context.Background(), nil, tblStuff, []any{int64(2), "updated"}, &buf, false,
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"update `db1`.`t1` set `note` = 'updated' where `id` = 2 limit 1",
+	}, statements)
 }
 
 func TestDataBranchOutputInitAndDropApplyTablesWithWriteFile(t *testing.T) {
@@ -1525,6 +1537,7 @@ func TestDataBranchOutputInitAndDropApplyTablesWithWriteFile(t *testing.T) {
 		baseTable:        "base_t",
 		deleteTable:      "__mo_diff_del_x",
 		insertTable:      "__mo_diff_ins_x",
+		updateTable:      "__mo_diff_upd_x",
 		deleteKeyNames:   []string{"id"},
 		deleteStageNames: []string{"branch_apply_key_0"},
 		deleteKeyTypes:   []types.Type{types.T_int64.ToType()},
@@ -1543,8 +1556,10 @@ func TestDataBranchOutputInitAndDropApplyTablesWithWriteFile(t *testing.T) {
 	got := out.String()
 	require.Contains(t, got, "drop table if exists `db1`.`__mo_diff_del_x`;\n")
 	require.Contains(t, got, "drop table if exists `db1`.`__mo_diff_ins_x`;\n")
+	require.Contains(t, got, "drop table if exists `db1`.`__mo_diff_upd_x`;\n")
 	require.Contains(t, got, "create table `db1`.`__mo_diff_del_x` as select `id` as `branch_apply_key_0` from `db1`.`base_t` where 1=0;\n")
 	require.Contains(t, got, "create table `db1`.`__mo_diff_ins_x` as select `id`,`name` from `db1`.`base_t` where 1=0;\n")
+	require.Contains(t, got, "create table `db1`.`__mo_diff_upd_x` as select `id`,`name`,`id` as `branch_apply_key_0` from `db1`.`base_t` where 1=0;\n")
 }
 
 func TestDataBranchOutputFlushSqlValuesWithWriteFile(t *testing.T) {
@@ -1572,6 +1587,7 @@ func TestDataBranchOutputFlushSqlValuesWithWriteFile(t *testing.T) {
 		baseTable:        "t1",
 		deleteTable:      "__mo_diff_del_x",
 		insertTable:      "__mo_diff_ins_x",
+		updateTable:      "__mo_diff_upd_x",
 		deleteKeyNames:   []string{"id", "name"},
 		deleteStageNames: []string{"branch_apply_key_0", "branch_apply_key_1"},
 		deleteKeyTypes:   []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()},
@@ -1678,6 +1694,97 @@ func TestDataBranchOutputFlushSqlValuesUsesExactFloatKeyMatch(t *testing.T) {
 	require.Contains(t, got, "delete from `db1`.`__mo_diff_del_x`;\n")
 }
 
+func TestDataBranchOutputFlushStagedUpdateValues(t *testing.T) {
+	batchInfo := &applyBatchInfo{
+		dbName:            "db1",
+		baseTable:         "t1",
+		updateTable:       "__mo_diff_upd_x",
+		deleteKeyNames:    []string{"org_id", "event_id"},
+		deleteStageNames:  []string{"branch_apply_key_0", "branch_apply_key_1"},
+		deleteKeyTypes:    []types.Type{types.T_int64.ToType(), types.T_int64.ToType()},
+		writableNames:     []string{"org_id", "event_id", "qty", "note"},
+		stagedUpdateNames: []string{"qty", "note"},
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, flushStagedUpdateValues(
+		context.Background(), nil, nil, []byte("(1,2,30,'changed',1,2),(2,1,40,null,2,1)"), batchInfo,
+		func(b []byte) error {
+			_, err := out.Write(b)
+			return err
+		},
+	))
+
+	got := out.String()
+	require.Contains(t, got, "insert into `db1`.`__mo_diff_upd_x` values (1,2,30,'changed',1,2),(2,1,40,null,2,1);\n")
+	require.Contains(t, got,
+		"update `db1`.`t1` as branch_apply_base join `db1`.`__mo_diff_upd_x` as branch_apply_stage on "+
+			"branch_apply_base.`org_id` = branch_apply_stage.`branch_apply_key_0` AND "+
+			"branch_apply_base.`event_id` = branch_apply_stage.`branch_apply_key_1` set "+
+			"branch_apply_base.`qty` = branch_apply_stage.`qty`,branch_apply_base.`note` = branch_apply_stage.`note`;\n")
+	require.Contains(t, got, "delete from `db1`.`__mo_diff_upd_x`;\n")
+}
+
+func TestDataBranchOutputStagedUpdateGeneratedPrimaryKey(t *testing.T) {
+	batchInfo := &applyBatchInfo{
+		dbName:            "db1",
+		baseTable:         "t1",
+		updateTable:       "__mo_diff_upd_x",
+		deleteKeyNames:    []string{"generated_key"},
+		deleteStageNames:  []string{"branch_apply_key_0"},
+		deleteKeyTypes:    []types.Type{types.T_int64.ToType()},
+		writableNames:     []string{"input", "payload"},
+		stagedUpdateNames: []string{"input", "payload"},
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, flushStagedUpdateValues(
+		context.Background(), nil, nil, []byte("(1,'changed',2)"), batchInfo,
+		func(b []byte) error {
+			_, err := out.Write(b)
+			return err
+		},
+	))
+
+	require.Equal(t,
+		"insert into `db1`.`__mo_diff_upd_x` values (1,'changed',2);\n"+
+			"update `db1`.`t1` as branch_apply_base join `db1`.`__mo_diff_upd_x` as branch_apply_stage on branch_apply_base.`generated_key` = branch_apply_stage.`branch_apply_key_0` set branch_apply_base.`input` = branch_apply_stage.`input`,branch_apply_base.`payload` = branch_apply_stage.`payload`;\n"+
+			"delete from `db1`.`__mo_diff_upd_x`;\n",
+		out.String(),
+	)
+}
+
+func TestDataBranchOutputFlushStagedSpecialUpdateValues(t *testing.T) {
+	batchInfo := &applyBatchInfo{
+		dbName:             "db1",
+		baseTable:          "t1",
+		updateTable:        "__mo_diff_upd_x",
+		deleteKeyNames:     []string{"id"},
+		deleteStageNames:   []string{"branch_apply_key_0"},
+		deleteKeyTypes:     []types.Type{types.T_int64.ToType()},
+		writableNames:      []string{"id", "payload", "status"},
+		stagedUpdateNames:  []string{"payload"},
+		specialUpdateNames: []string{"status"},
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, flushStagedUpdateValues(
+		context.Background(), nil, nil, []byte("(1,'one','ready',1),(2,'two','new',2)"), batchInfo,
+		func(b []byte) error {
+			_, err := out.Write(b)
+			return err
+		},
+	))
+
+	got := out.String()
+	require.Contains(t, got,
+		"update `db1`.`t1` as branch_apply_base join `db1`.`__mo_diff_upd_x` as branch_apply_stage on "+
+			"branch_apply_base.`id` = branch_apply_stage.`branch_apply_key_0` set branch_apply_base.`payload` = branch_apply_stage.`payload`;\n")
+	require.Contains(t, got,
+		"insert into `db1`.`t1` (`id`,`payload`,`status`) select `id`,`payload`,`status` from `db1`.`__mo_diff_upd_x` on duplicate key update `status` = values(`status`);\n")
+	require.Equal(t, 1, strings.Count(got, "on duplicate key update `status` = values(`status`)"))
+}
+
 func TestDataBranchOutputStagedDeleteRejectsIncompleteKeyLayout(t *testing.T) {
 	_, err := (&applyBatchInfo{
 		deleteKeyNames:   []string{"id"},
@@ -1693,6 +1800,7 @@ func TestDataBranchOutputTryFlushDeletesOrInserts(t *testing.T) {
 		baseTable:        "t1",
 		deleteTable:      "__mo_diff_del_x",
 		insertTable:      "__mo_diff_ins_x",
+		updateTable:      "__mo_diff_upd_x",
 		deleteKeyNames:   []string{"id"},
 		deleteStageNames: []string{"branch_apply_key_0"},
 		deleteKeyTypes:   []types.Type{types.T_int64.ToType()},
@@ -1849,6 +1957,8 @@ func TestDataBranchOutputBuildDataBranchApplyLayout(t *testing.T) {
 	require.True(t, info.insertRowsIndividually)
 	require.True(t, strings.HasPrefix(info.deleteTable, "__mo_diff_del_"))
 	require.True(t, strings.HasPrefix(info.insertTable, "__mo_diff_ins_"))
+	require.True(t, strings.HasPrefix(info.updateTable, "__mo_diff_upd_"))
+	require.Equal(t, []int{0, 1, 2, 0, 2}, info.updateValueIdxes)
 
 	fakeTblStuff := newFakePKBranchTableStuff(ctrl)
 	deleteByFullRow, deleteKeyColIdxes, info = buildDataBranchApplyLayout(
@@ -1926,6 +2036,7 @@ func TestDataBranchOutputAppenderAppendRowAndFlushAll(t *testing.T) {
 		baseTable:        "t1",
 		deleteTable:      "__mo_diff_del_x",
 		insertTable:      "__mo_diff_ins_x",
+		updateTable:      "__mo_diff_upd_x",
 		deleteKeyNames:   []string{"id"},
 		deleteStageNames: []string{"branch_apply_key_0"},
 		deleteKeyTypes:   []types.Type{types.T_int64.ToType()},
@@ -2006,6 +2117,48 @@ func TestDataBranchOutputAppenderAppendRowAndFlushAll(t *testing.T) {
 		require.Contains(t, out.String(), "insert into `db1`.`__mo_diff_del_x` values (1);")
 		require.Contains(t, out.String(), "insert into `db1`.`__mo_diff_ins_x` values (1,'a');")
 	})
+}
+
+func TestDataBranchOutputBatchesMixedSchemaSpecialUpdates(t *testing.T) {
+	batchInfo := &applyBatchInfo{
+		dbName:             "db1",
+		baseTable:          "base",
+		updateTable:        "__mo_diff_upd_x",
+		deleteKeyNames:     []string{"id"},
+		deleteStageNames:   []string{"branch_apply_key_0"},
+		deleteKeyTypes:     []types.Type{types.T_int64.ToType()},
+		writableNames:      []string{"id", "payload", "status"},
+		stagedUpdateNames:  []string{"payload"},
+		specialUpdateNames: []string{"status"},
+	}
+	deleteCnt, insertCnt := 0, 0
+	deleteBuf, insertBuf := &bytes.Buffer{}, &bytes.Buffer{}
+	var out bytes.Buffer
+	appender := sqlValuesAppender{
+		ctx:         context.Background(),
+		batchInfo:   batchInfo,
+		deleteCnt:   &deleteCnt,
+		deleteBuf:   deleteBuf,
+		insertCnt:   &insertCnt,
+		insertBuf:   insertBuf,
+		updateState: &dataBranchUpdateBuffer{},
+		writeFile: func(b []byte) error {
+			_, err := out.Write(b)
+			return err
+		},
+	}
+
+	require.True(t, dataBranchStagesUpdate(appender, true, false, false))
+	for i := 0; i < maxSqlBatchCnt+1; i++ {
+		require.NoError(t, appender.appendRow(diffUpdate, []byte(fmt.Sprintf("(%d,'payload-%d','ready',%d)", i, i, i))))
+	}
+	require.NoError(t, appender.flushAll())
+
+	got := out.String()
+	// The count is bounded by stage batches, not the number of updated rows.
+	require.Equal(t, 2, strings.Count(got, "insert into `db1`.`__mo_diff_upd_x` values"))
+	require.Equal(t, 2, strings.Count(got, "on duplicate key update `status` = values(`status`)"))
+	require.Less(t, strings.Count(got, "on duplicate key update `status` = values(`status`)"), maxSqlBatchCnt+1)
 }
 
 func TestDataBranchOutputNewSingleWriteAppenderNilWorker(t *testing.T) {
@@ -2773,6 +2926,122 @@ func TestDataBranchOutputAppendBatchRowsAsSQLValues(t *testing.T) {
 		require.Equal(t, "3,4", deleteBuf.String())
 	})
 
+	t.Run("stages ordinary primary-key updates", func(t *testing.T) {
+		directUpdate, err := dataBranchDirectUpdateBatch(
+			tblStuff, batchWithKind{kind: diffInsert, fromUpdate: true}, &applyBatchInfo{},
+		)
+		require.NoError(t, err)
+		require.True(t, directUpdate)
+
+		fakePKTable := tblStuff
+		fakePKTable.def.pkKind = fakeKind
+		directUpdate, err = dataBranchDirectUpdateBatch(
+			fakePKTable, batchWithKind{kind: diffInsert, fromUpdate: true}, &applyBatchInfo{},
+		)
+		require.NoError(t, err)
+		require.False(t, directUpdate)
+
+		directUpdateTable := tblStuff
+		directUpdateTable.def.baseColNames = []string{"id", "name", "hidden"}
+		batchInfo := &applyBatchInfo{
+			dbName:            "db1",
+			baseTable:         "base",
+			updateTable:       "__mo_diff_upd_x",
+			deleteKeyNames:    []string{"id"},
+			deleteStageNames:  []string{"branch_apply_key_0"},
+			deleteKeyTypes:    []types.Type{types.T_int64.ToType()},
+			writableNames:     []string{"id", "name"},
+			stagedUpdateNames: []string{"name"},
+			updateValueIdxes:  []int{0, 1, 0},
+		}
+		deleteCnt, insertCnt := 0, 0
+		deleteBuf, insertBuf := &bytes.Buffer{}, &bytes.Buffer{}
+		var out bytes.Buffer
+		appender := sqlValuesAppender{
+			ctx:         context.Background(),
+			tblStuff:    directUpdateTable,
+			batchInfo:   batchInfo,
+			deleteCnt:   &deleteCnt,
+			deleteBuf:   deleteBuf,
+			insertCnt:   &insertCnt,
+			insertBuf:   insertBuf,
+			updateState: &dataBranchUpdateBuffer{},
+			writeFile: func(b []byte) error {
+				_, err := out.Write(b)
+				return err
+			},
+		}
+
+		deleteBat := buildVisibleComparisonBatch(t, ses.proc.Mp(), [][]any{{int64(2), "before"}})
+		defer deleteBat.Clean(ses.proc.Mp())
+		require.NoError(t, appendBatchRowsAsSQLValues(
+			context.Background(), ses, directUpdateTable,
+			batchWithKind{kind: diffDelete, fromUpdate: true, batch: deleteBat},
+			&bytes.Buffer{}, appender,
+		))
+		require.Empty(t, out.String())
+
+		insertBat := buildVisibleComparisonBatch(t, ses.proc.Mp(), [][]any{{int64(2), "after"}})
+		defer insertBat.Clean(ses.proc.Mp())
+		require.NoError(t, appendBatchRowsAsSQLValues(
+			context.Background(), ses, directUpdateTable,
+			batchWithKind{kind: diffInsert, fromUpdate: true, batch: insertBat},
+			&bytes.Buffer{}, appender,
+		))
+		require.Empty(t, out.String())
+		require.NoError(t, appender.flushAll())
+		require.Equal(t,
+			"insert into `db1`.`__mo_diff_upd_x` values (2,'after',2);\n"+
+				"update `db1`.`base` as branch_apply_base join `db1`.`__mo_diff_upd_x` as branch_apply_stage on branch_apply_base.`id` = branch_apply_stage.`branch_apply_key_0` set branch_apply_base.`name` = branch_apply_stage.`name`;\n"+
+				"delete from `db1`.`__mo_diff_upd_x`;\n",
+			out.String(),
+		)
+	})
+
+	t.Run("partitions planner-incompatible value types from staged assignments", func(t *testing.T) {
+		newSpecialTable := func(typ types.Type, enumValues string) (tableStuff, *plan.TableDef) {
+			var tbl tableStuff
+			tbl.def.colTypes = []types.Type{types.T_int64.ToType(), types.T_varchar.ToType(), typ}
+			tbl.def.writableIdxes = []int{0, 1, 2}
+			tbl.def.pkColIdxes = []int{0}
+			tbl.def.baseColNames = []string{"id", "payload", "value"}
+			return tbl, &plan.TableDef{Cols: []*plan.ColDef{
+				{Name: "id", Typ: plan.Type{Id: int32(types.T_int64)}},
+				{Name: "payload", Typ: plan.Type{Id: int32(types.T_varchar)}},
+				{Name: "value", Typ: plan.Type{Id: int32(typ.Oid), Enumvalues: enumValues}},
+			}}
+		}
+
+		setTable, setDef := newSpecialTable(types.T_uint64.ToType(), "a,b,c")
+		staged, special := dataBranchStagedUpdateColumnNames(setTable, setDef, setTable.def.writableIdxes)
+		require.Equal(t, []string{"payload"}, staged)
+		require.Equal(t, []string{"value"}, special)
+
+		geometryTable, geometryDef := newSpecialTable(types.T_geometry32.ToType(), "")
+		staged, special = dataBranchStagedUpdateColumnNames(geometryTable, geometryDef, geometryTable.def.writableIdxes)
+		require.Equal(t, []string{"payload"}, staged)
+		require.Equal(t, []string{"value"}, special)
+
+		ordinaryTable, ordinaryDef := newSpecialTable(types.T_varchar.ToType(), "")
+		staged, special = dataBranchStagedUpdateColumnNames(ordinaryTable, ordinaryDef, ordinaryTable.def.writableIdxes)
+		require.Equal(t, []string{"payload", "value"}, staged)
+		require.Empty(t, special)
+
+		indexedEnumTable, indexedEnumDef := newSpecialTable(types.T_uint64.ToType(), "a,b,c")
+		indexedEnumDef.Indexes = []*plan.IndexDef{{
+			IndexName: "uk_value",
+			Parts:     []string{"value"},
+			Unique:    true,
+		}}
+		indexedEnumTable.def.indexedSpecialUpdateIdxes = dataBranchIndexedSpecialUpdateColIdxes(
+			indexedEnumTable, indexedEnumDef, indexedEnumTable.def.writableIdxes,
+		)
+		require.Equal(t, []int{2}, indexedEnumTable.def.indexedSpecialUpdateIdxes)
+		staged, special = dataBranchStagedUpdateColumnNames(indexedEnumTable, indexedEnumDef, indexedEnumTable.def.writableIdxes)
+		require.Equal(t, []string{"payload"}, staged)
+		require.Empty(t, special)
+	})
+
 	t.Run("returns shape mismatch error", func(t *testing.T) {
 		tmpValsBuffer := &bytes.Buffer{}
 		deleteCnt := 0
@@ -3213,5 +3482,138 @@ func TestDataBranchOutputStreamingOwnershipBoundaries(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestDataBranchStageKeyNamesAvoidWritableCollisions(t *testing.T) {
+	for keyCount := 1; keyCount <= 4; keyCount++ {
+		for collisions := 0; collisions <= 5; collisions++ {
+			for _, upper := range []bool{false, true} {
+				t.Run(fmt.Sprintf("keys=%d/collisions=%d/upper=%t", keyCount, collisions, upper), func(t *testing.T) {
+					writable := make([]string, 0, keyCount*collisions)
+					for i := 0; i < keyCount; i++ {
+						for suffix := 0; suffix < collisions; suffix++ {
+							name := fmt.Sprintf("branch_apply_key_%d", i)
+							if suffix > 0 {
+								name = fmt.Sprintf("%s_%d", name, suffix)
+							}
+							if upper {
+								name = strings.ToUpper(name)
+							}
+							writable = append(writable, name)
+						}
+					}
+					got := dataBranchStageKeyNames(writable, keyCount)
+					require.Len(t, got, keyCount)
+					seen := make(map[string]bool, len(writable)+keyCount)
+					for _, name := range writable {
+						seen[strings.ToLower(name)] = true
+					}
+					for i, name := range got {
+						require.False(t, seen[strings.ToLower(name)], "stage alias %q collides", name)
+						seen[strings.ToLower(name)] = true
+						expected := fmt.Sprintf("branch_apply_key_%d", i)
+						if collisions != 0 {
+							expected = fmt.Sprintf("%s_%d", expected, collisions)
+						}
+						require.Equal(t, expected, name)
+					}
+					require.Equal(t, got, dataBranchStageKeyNames(writable, keyCount))
+				})
+			}
+		}
+	}
+	require.Empty(t, dataBranchStageKeyNames([]string{"branch_apply_key_0"}, 0))
+}
+
+func TestDataBranchMixedAssignmentsPreserveAtomicRowSemantics(t *testing.T) {
+	cases := []struct {
+		name   string
+		def    *plan.TableDef
+		atomic bool
+	}{
+		{"constraint free", &plan.TableDef{Cols: []*plan.ColDef{{Name: "qty"}, {Name: "status"}}}, false},
+		{"check", &plan.TableDef{Checks: []*plan.CheckDef{{}}}, true},
+		{"referencing FK", &plan.TableDef{Fkeys: []*plan.ForeignKeyDef{{}}}, true},
+		{"referenced FK", &plan.TableDef{RefChildTbls: []uint64{4}}, true},
+		{"generated", &plan.TableDef{Cols: []*plan.ColDef{{GeneratedCol: &plan.GeneratedCol{}}}}, true},
+		{"automatic update", &plan.TableDef{Cols: []*plan.ColDef{{OnUpdate: &plan.OnUpdate{}}}}, true},
+		{"unknown column", &plan.TableDef{Cols: []*plan.ColDef{nil}}, true},
+		{"unknown schema", nil, true},
+	}
+	for _, tc := range cases {
+		for _, ordinary := range []bool{false, true} {
+			for _, special := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/ordinary=%t/special=%t", tc.name, ordinary, special), func(t *testing.T) {
+					var ordinaryNames, specialNames []string
+					if ordinary {
+						ordinaryNames = []string{"qty"}
+					}
+					if special {
+						specialNames = []string{"status"}
+					}
+					atomic := dataBranchNeedsAtomicMixedUpdate(tc.def, ordinaryNames, specialNames)
+					require.Equal(t, tc.atomic && ordinary && special, atomic)
+					appender := sqlValuesAppender{batchInfo: &applyBatchInfo{atomicMixedUpdate: atomic}}
+					require.Equal(t, !atomic, dataBranchStagesUpdate(appender, true, false, false))
+					if atomic {
+						require.ErrorContains(t, flushStagedUpdateValues(t.Context(), nil, nil, []byte("(1,0,NULL,1)"), appender.batchInfo, func([]byte) error {
+							t.Fatal("must not execute partially staged assignments")
+							return nil
+						}), "update staging is unavailable")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDataBranchAtomicMixedUpdateFlushesEarlierOperations(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	baseRel := mock_frontend.NewMockRelation(ctrl)
+	baseRel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{DbName: "db1", Name: "t1"}).AnyTimes()
+	tblStuff := tableStuff{baseRel: baseRel}
+	tblStuff.def.baseColNames = []string{"id", "qty", "status"}
+	tblStuff.def.colTypes = []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_varchar.ToType()}
+	tblStuff.def.pkColIdxes = []int{0}
+	tblStuff.def.writableIdxes = []int{0, 1, 2}
+	for _, failFlush := range []bool{false, true} {
+		t.Run(fmt.Sprint(failFlush), func(t *testing.T) {
+			batchInfo := &applyBatchInfo{
+				dbName: "db1", baseTable: "t1", deleteTable: "__mo_diff_del_x",
+				deleteKeyNames: []string{"id"}, deleteStageNames: []string{"branch_apply_key_0"},
+				deleteKeyTypes: []types.Type{types.T_int64.ToType()},
+				writableNames:  []string{"id", "qty", "status"}, atomicMixedUpdate: true,
+			}
+			var out, deleteBuf, insertBuf, tmp bytes.Buffer
+			deleteCnt, insertCnt := 0, 0
+			flushErr := errors.New("failed to flush preceding delete")
+			appender := sqlValuesAppender{ctx: t.Context(), tblStuff: tblStuff, batchInfo: batchInfo,
+				deleteCnt: &deleteCnt, deleteBuf: &deleteBuf, insertCnt: &insertCnt, insertBuf: &insertBuf,
+				writeFile: func(b []byte) error {
+					if failFlush {
+						return flushErr
+					}
+					_, err := out.Write(b)
+					return err
+				},
+			}
+			require.NoError(t, appender.appendRow(diffDelete, []byte("(1)")))
+			require.Empty(t, out.String())
+			err := appendOrExecuteDataBranchApplyRow(t.Context(), nil, tblStuff, diffInsert, []any{int64(2), int64(0), nil}, &tmp, appender, true, false)
+			if failFlush {
+				require.ErrorIs(t, err, flushErr)
+				require.Empty(t, out.String())
+				return
+			}
+			require.NoError(t, err)
+			deletePos := strings.Index(out.String(), "delete from `db1`.`t1` where")
+			updatePos := strings.Index(out.String(), "update `db1`.`t1` set")
+			require.GreaterOrEqual(t, deletePos, 0)
+			require.Greater(t, updatePos, deletePos)
+			require.NotContains(t, out.String(), "on duplicate key update")
+			require.Zero(t, deleteCnt)
+		})
 	}
 }
