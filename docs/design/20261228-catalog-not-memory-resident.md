@@ -66,14 +66,14 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.12 | The table statistics job opens tables in the order of the catalog, so the TN reads each catalog block once | #37052 | in review |
 | 6.13 | TN: a database frees the maps of its tables when the tables are unloaded | #37052 | in review |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
-| 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
+| 7.1 | TN (was 6.4): the resident memory is about four times the live heap. Done: opening a table leaves out objects that were dropped before the last catalog GC, and objects on disk use less memory. Peak of the full run: 4.9 to 5.2 GiB instead of 5.9 to 6.7. Open: free memory in libc | | in progress |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
 | 7.3 | Small objects: fragmentation of the heap, and 23% of the CPU of a busy CN for garbage collection | | open |
 | 7.4 | TN: a load that fills many small tables is faster than the flush of their rows | | open |
 | 7.5 | CN: the counter of a visible `AUTO_INCREMENT` column stays, about 1 KB per table that the CN created or inserted into. To drop it, a CN must first give back the values that it reserved | | open |
 | 7.6 | A scan of the tables of all accounts uses all cores if the catalog is large. `SHOW ACCOUNTS` with 31M relations: 9 s instead of 38 s, so the storage usage job stays within its minute | | in review |
 | 7.7 | SQL ready within 1 s of a restart, with 31M relations | | open |
-| 7.8 | A cold open stays within its limit while the table statistics job opens changed tables. Done: the job works in small batches with pauses, and the TN allocates nothing for catalog blocks that it skips. Open: one of two runs is still over the limit | | in review |
+| 7.8 | A cold open stays within its limit while the table statistics job opens changed tables. Done: the job works in small batches with pauses, and the TN allocates nothing for catalog blocks that it skips. Open: about half of the runs are still over the limit, by 2 to 14 ms | | in review |
 
 Update this table in every PR that belongs to the plan. After each phase, run a short stress test. Bugs that it finds are fixed in `main` and in `4.2-dev`. A phase may be split further when it starts.
 
@@ -582,19 +582,20 @@ What passes, and what does not:
 - *Errors, connect and warm queries*: pass.
 - *Cold open*: not reliably met. The table above shows 40.7 ms, but the table statistics job opened tables only in the last minute of that run. See below (7.8).
 - *Memory*: nothing grows with the number of tables that exist, and the servers together fit on the machine. But the CNs do need more than with 100 accounts, so "memory matches the run with 1% of the accounts" is not met. In CN2, 320 MB of the difference is the catalog cache, which stays within its budget of 640 MB; with 100 accounts there is less to cache. 340 MB is the list of the statistics job, which still had the tables that the load had changed (7.2).
-- *Restart*: not met (7.7). With a finished checkpoint, the TN opens in 1.3 s after the start of its container, and SQL is ready 0.9 to 2.0 s after all containers are up. With 13,000 changed tables in the log it takes 5 to 6 s, and in one of three restarts one CN took 18 s.
+- *Restart*: not met (7.7). With a finished checkpoint, the TN opens in 1.3 s after the start of its container, and SQL is ready 0.9 to 2.0 s after all containers are up. With 13,000 changed tables in the log it took 5 to 6 s, and in one of three restarts one CN took 18 s. After the later runs with the statistics job, with 13,900 changed tables and 70,000 transactions in the log, it took 11 to 12 s, of which the TN needed about 10 s for the log. Almost all of it is to open the tables. The rows of each table are in other blocks of `mo_tables` and `mo_columns`, and to read one row, whole columns of 8,192 rows are decompressed. That is half of the CPU time of the TN, which used 18 cores. A longer read-ahead of the log did not help, and neither did reading the checkpoints in parallel.
 
 The load created up to 600 tables per second with their indexes, and 422 on average over the last 6.4M tables. The TN then has all tables open that changed since the last checkpoint, about 100,000, and its RSS was 12 to 16 GB (7.1).
 
 **The table statistics job** (7.8). After a restart the job makes a list of the tables that changed, 1M after this load, and then opens them on the TN. It opened about 1,000 per second, without regard for the queries. The list takes minutes, so the first runs measured mostly the time before. Later runs start the load when the job starts to open tables. All runs have 10,000 accounts and 1,000 sessions for 5 minutes, and no errors.
 
-| | Job as before | Job with pauses | And no allocation for skipped blocks |
-| --- | ---: | ---: | ---: |
-| Runs | 2 | 2 | 2 |
-| Job active | 3.4 to 4.5 min | whole run | whole run |
-| A cold first select adds, p50 | 9.0, 8.5 ms | 7.3, 7.7 ms | 7.5, 7.7 ms |
-| A cold first select adds, p99 (limit 50 ms) | 70, 66 ms | 51.5, 56.8 ms | 46.3, 64.4 ms |
-| Cold first select, p95 | 48, 52 ms | 34, 33 ms | 30, 26 ms |
+| | Job as before | Job with pauses | And no allocation for skipped blocks | And less memory for objects (7.1) |
+| --- | ---: | ---: | ---: | ---: |
+| Runs | 2 | 2 | 2 | 2 |
+| Job active | 3.4 to 4.5 min | whole run | whole run | whole run |
+| A cold first select adds, p50 | 9.0, 8.5 ms | 7.3, 7.7 ms | 7.5, 7.7 ms | 7.7, 7.5 ms |
+| A cold first select adds, p99 (limit 50 ms) | 70, 66 ms | 51.5, 56.8 ms | 46.3, 64.4 ms | 47.9, 51.6 ms |
+| Cold first select, p95 | 48, 52 ms | 34, 33 ms | 30, 26 ms | 28, 30 ms |
+| Peak RSS of the TN | not compared | 5.3 to 5.7 GiB | 5.9 to 6.7 GiB | 4.9 to 5.2 GiB |
 
 The job now handles about 270 tables per second under this load, so 1M tables take about an hour. A query that waits for the statistics is not slowed down. The run with 64.4 ms had one select of 852 ms. The TN wrote a global checkpoint for 16.5 s in that run, which is the likely cause, but this is not proven.
 
