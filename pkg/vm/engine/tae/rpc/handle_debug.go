@@ -112,12 +112,12 @@ func (h *Handle) HandleSnapshotRead(
 		resp.Succeed = false
 		return nil, nil
 	}
-	checkpoints, err := checkpoint.ListSnapshotCheckpoint(
+	checkpoints, err := checkpoint.ListLatestSnapshotCheckpoint(
 		ctx,
 		"",
 		h.db.Runtime.Fs,
 		snapshot,
-		h.db.BGCheckpointRunner.GetCheckpointMetaFiles())
+		h.db.BGCheckpointRunner.GetCheckpointMetaFiles)
 	if err != nil {
 		resp.Succeed = false
 		return nil, err
@@ -176,14 +176,35 @@ func (h *Handle) HandleStorageUsage(ctx context.Context, meta txn.TxnMeta,
 	return nil, nil
 }
 
+// changedTables is a list of tables, each of them once.
+type changedTables struct {
+	accIds, dbIds, tblIds []uint64
+	listed                map[uint64]struct{}
+}
+
+func (c *changedTables) has(tblId uint64) bool {
+	_, ok := c.listed[tblId]
+	return ok
+}
+
+func (c *changedTables) add(accId, dbId, tblId uint64) {
+	if c.listed == nil {
+		c.listed = make(map[uint64]struct{})
+	}
+	c.listed[tblId] = struct{}{}
+	c.accIds = append(c.accIds, accId)
+	c.dbIds = append(c.dbIds, dbId)
+	c.tblIds = append(c.tblIds, tblId)
+}
+
 func getChangedListFromCheckpoints(
 	ctx context.Context,
 	from types.TS,
 	to types.TS,
 	h *Handle,
-	isTheTblIWant func(exists []uint64, tblId uint64, ts types.TS) bool,
-	isTheTblIWantWithTimeRange func(exists []uint64, tblId uint64, start, end types.TS) bool,
-) (accIds, dbIds, tblIds []uint64, oldest types.TS, err error) {
+	isTheTblIWant func(tblId uint64, ts types.TS) bool,
+	isTheTblIWantWithTimeRange func(tblId uint64, start, end types.TS) bool,
+) (tables changedTables, oldest types.TS, err error) {
 
 	var (
 		databases = h.GetDB().Catalog.NewTableLookup()
@@ -196,7 +217,7 @@ func getChangedListFromCheckpoints(
 
 	tableIDLocation := ckp.GetTableIDLocation()
 	checkpointCoverageEnd := ckp.GetEnd().Prev()
-	accIds, dbIds, tblIds, oldest, ok := tryGetChangedListFromTableIDBatch(
+	tables, oldest, ok := tryGetChangedListFromTableIDBatch(
 		ctx, from, checkpointCoverageEnd, tableIDLocation, h, isTheTblIWantWithTimeRange,
 	)
 	// for ckp with old version,
@@ -208,7 +229,6 @@ func getChangedListFromCheckpoints(
 
 	ckps := h.GetDB().BGCheckpointRunner.GetAllCheckpoints()
 
-	tblIds = make([]uint64, 0)
 	readers := make([]*logtail.CKPReader, len(ckps))
 	for i := 0; i < len(ckps); i++ {
 
@@ -271,7 +291,7 @@ func getChangedListFromCheckpoints(
 				if !delete.IsEmpty() {
 					commit = delete
 				}
-				if !isTheTblIWant(tblIds, tid, commit) {
+				if tables.has(tid) || !isTheTblIWant(tid, commit) {
 					return nil
 				}
 				account, exists, err := databases.Account(ctx, dbid)
@@ -279,9 +299,7 @@ func getChangedListFromCheckpoints(
 					return err
 				}
 
-				tblIds = append(tblIds, tid)
-				dbIds = append(dbIds, dbid)
-				accIds = append(accIds, uint64(account))
+				tables.add(uint64(account), dbid, tid)
 				return nil
 			},
 		); err != nil {
@@ -297,8 +315,8 @@ func tryGetChangedListFromTableIDBatch(
 	requiredHistoryEnd types.TS,
 	tableIDLocations objectio.LocationSlice,
 	h *Handle,
-	isTheTblIWantWithTimeRange func(exists []uint64, tblId uint64, start, end types.TS) bool,
-) (accIds, dbIds, tblIds []uint64, oldest types.TS, ok bool) {
+	isTheTblIWantWithTimeRange func(tblId uint64, start, end types.TS) bool,
+) (tables changedTables, oldest types.TS, ok bool) {
 	oldest = types.MaxTs()
 	if tableIDLocations.Len() == 0 {
 		return
@@ -333,12 +351,10 @@ func tryGetChangedListFromTableIDBatch(
 				}
 				continue
 			}
-			if !isTheTblIWantWithTimeRange(tblIds, tids[i], starts[i], ends[i]) {
+			if tables.has(tids[i]) || !isTheTblIWantWithTimeRange(tids[i], starts[i], ends[i]) {
 				continue
 			}
-			tblIds = append(tblIds, tids[i])
-			accIds = append(accIds, uint64(accounts[i]))
-			dbIds = append(dbIds, dbids[i])
+			tables.add(uint64(accounts[i]), dbids[i], tids[i])
 		}
 
 	}
@@ -346,7 +362,7 @@ func tryGetChangedListFromTableIDBatch(
 	for {
 		release, bat, isEnd, err := reader.Read(ctx)
 		if err != nil {
-			return nil, nil, nil, types.MaxTs(), false
+			return changedTables{}, types.MaxTs(), false
 		}
 		if isEnd {
 			break
@@ -357,7 +373,7 @@ func tryGetChangedListFromTableIDBatch(
 		}()
 	}
 	if !ok || oldest.GT(&historyEnd) || oldest.GT(&from) || historyEnd.LT(&requiredHistoryEnd) {
-		return nil, nil, nil, types.MaxTs(), false
+		return changedTables{}, types.MaxTs(), false
 	}
 	return
 }
@@ -367,8 +383,9 @@ func getChangedListFromDirtyTree(
 	from types.TS,
 	to types.TS,
 	h *Handle,
-	isTheTblIWant func(exists []uint64, tblId uint64, ts types.TS) bool,
-) (accIds, dbIds, tblIds []uint64, err error) {
+	isTheTblIWant func(tblId uint64, ts types.TS) bool,
+	tables *changedTables,
+) error {
 
 	var (
 		databases = h.GetDB().Catalog.NewTableLookup()
@@ -384,29 +401,27 @@ func getChangedListFromDirtyTree(
 	tree, _ := reader.GetDirty()
 
 	for _, v := range tree.Tables {
-		if v == nil {
+		if v == nil || tables.has(v.ID) {
 			continue
 		}
 
 		// prev() for ut
-		if !isTheTblIWant(tblIds, v.ID, types.MaxTs().Prev()) {
+		if !isTheTblIWant(v.ID, types.MaxTs().Prev()) {
 			continue
 		}
 
 		account, exists, err := databases.Account(ctx, v.DbID)
 		if err != nil {
-			return nil, nil, nil, err
+			return err
 		}
 		if !exists {
 			continue
 		}
 
-		tblIds = append(tblIds, v.ID)
-		dbIds = append(dbIds, v.DbID)
-		accIds = append(accIds, uint64(account))
+		tables.add(uint64(account), v.DbID, v.ID)
 	}
 
-	return
+	return nil
 }
 
 func (h *Handle) HandleGetChangedTableList(
@@ -448,90 +463,51 @@ func (h *Handle) HandleGetChangedTableList(
 		from = types.TimestampToTS(*req.TS[0])
 	}
 
-	var (
-		err    error
-		accIds []uint64 //nolint:prealloc // assigned by getChangedListFromCheckpoints, then extended
-		dbIds  []uint64 //nolint:prealloc // assigned by getChangedListFromCheckpoints, then extended
-		tblIds []uint64 //nolint:prealloc // assigned by getChangedListFromCheckpoints, then extended
-	)
-
-	isTheTblIWant := func(innerExist []uint64, tblId uint64, commit types.TS) bool {
-		if slices.Index(tblIds, tblId) != -1 || slices.Index(innerExist, tblId) != -1 {
-			// already exist
-			return false
-		}
-
-		if req.Type == cmd_util.CheckChanged {
-			if idx := slices.Index(req.TableIds, tblId); idx == -1 {
-				// not the tbl I want to check
-				return false
-			} else {
-				ts := types.TimestampToTS(*req.TS[idx])
-				if commit.LT(&ts) {
-					return false
-				}
+	// since holds the tables to check, each with the time to check it from.
+	var since map[uint64]types.TS
+	if req.Type == cmd_util.CheckChanged {
+		since = make(map[uint64]types.TS, len(req.TableIds))
+		for i, id := range req.TableIds {
+			if _, ok := since[id]; !ok {
+				since[id] = types.TimestampToTS(*req.TS[i])
 			}
-
-			return true
-
-		} else if req.Type == cmd_util.CollectChanged {
-			// collecting changed list
-			skip := types.MaxTs().Prev()
-			if !commit.Equal(&skip) && (commit.LT(&from) || commit.GT(&to)) {
-				return false
-			}
-
-			return true
 		}
-
-		return false
 	}
 
-	isTheTblIWantWithTimeRange := func(innerExist []uint64, tblId uint64, start, end types.TS) bool {
-		if slices.Index(tblIds, tblId) != -1 || slices.Index(innerExist, tblId) != -1 {
-			// already exist
-			return false
-		}
-
-		if req.Type == cmd_util.CheckChanged {
-			if idx := slices.Index(req.TableIds, tblId); idx == -1 {
-				// not the tbl I want to check
-				return false
-			} else {
-				ts := types.TimestampToTS(*req.TS[idx])
-				if end.LT(&ts) {
-					return false
-				}
-			}
-
-			return true
-
-		} else if req.Type == cmd_util.CollectChanged {
+	isTheTblIWantWithTimeRange := func(tblId uint64, start, end types.TS) bool {
+		switch req.Type {
+		case cmd_util.CheckChanged:
+			ts, ok := since[tblId]
+			return ok && end.GE(&ts)
+		case cmd_util.CollectChanged:
 			return tableIDRangeIntersectsWindow(start, end, from, to)
 		}
-
 		return false
 	}
 
-	accIds, dbIds, tblIds, oldest, err := getChangedListFromCheckpoints(ctx, from, to, h, isTheTblIWant, isTheTblIWantWithTimeRange)
+	isTheTblIWant := func(tblId uint64, commit types.TS) bool {
+		// The dirty tree has no commit time.
+		skip := types.MaxTs().Prev()
+		if req.Type == cmd_util.CollectChanged && commit.Equal(&skip) {
+			return true
+		}
+		return isTheTblIWantWithTimeRange(tblId, commit, commit)
+	}
+
+	tables, oldest, err := getChangedListFromCheckpoints(ctx, from, to, h, isTheTblIWant, isTheTblIWantWithTimeRange)
 	if err != nil {
 		return nil, err
 	}
 	oldestTimestamp := oldest.ToTimestamp()
 	resp.Oldest = &oldestTimestamp
 
-	accIds2, dbIds2, tblIds2, err := getChangedListFromDirtyTree(ctx, from, to, h, isTheTblIWant)
-	if err != nil {
+	if err = getChangedListFromDirtyTree(ctx, from, to, h, isTheTblIWant, &tables); err != nil {
 		return nil, err
 	}
 
-	accIds = append(accIds, accIds2...) //nolint:prealloc // already holds getChangedListFromCheckpoints results; a fresh make would drop them
-	dbIds = append(dbIds, dbIds2...)    //nolint:prealloc // already holds getChangedListFromCheckpoints results
-	tblIds = append(tblIds, tblIds2...) //nolint:prealloc // already holds getChangedListFromCheckpoints results
-
-	resp.TableIds = append(resp.TableIds, tblIds...)
-	resp.AccIds = append(resp.AccIds, accIds...)
-	resp.DatabaseIds = append(resp.DatabaseIds, dbIds...)
+	resp.TableIds = append(resp.TableIds, tables.tblIds...)
+	resp.AccIds = append(resp.AccIds, tables.accIds...)
+	resp.DatabaseIds = append(resp.DatabaseIds, tables.dbIds...)
 
 	logutil.DoIfDebugEnabled(func() {
 		buf := bytes.Buffer{}

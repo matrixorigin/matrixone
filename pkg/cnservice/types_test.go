@@ -68,6 +68,26 @@ memory-budget = "512KB"`, 0, true},
 	}
 }
 
+func TestOpenTablesBudgetConfig(t *testing.T) {
+	const serviceID = "open-tables-budget-config"
+	rt := moruntime.DefaultRuntime()
+	moruntime.SetupServiceBasedRuntime(serviceID, rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(serviceID, rt) })
+	for config, want := range map[string]int{
+		"":                                    512 << 20,
+		"[cn.Engine]\nopen-tables-budget = 0": 0,
+		"[cn.Engine]\nopen-tables-budget = \"1GB\"": 1 << 30,
+	} {
+		var cfg struct{ CN Config }
+		meta, err := toml.Decode(config, &cfg)
+		require.NoError(t, err)
+		require.Empty(t, meta.Undecoded())
+		cfg.CN.UUID = serviceID
+		require.NoError(t, cfg.CN.Validate())
+		require.EqualValues(t, want, *cfg.CN.Engine.OpenTablesBudget)
+	}
+}
+
 func TestCatalogUpgradeObjectLimitConfig(t *testing.T) {
 	const serviceID = "catalog-upgrade-limit-config"
 	rt := moruntime.DefaultRuntime()

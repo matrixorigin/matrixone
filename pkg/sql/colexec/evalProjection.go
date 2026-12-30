@@ -23,6 +23,7 @@ import (
 )
 
 type Projection struct {
+	siblings         ProjectionSiblings
 	jsonFrame        *ProjectionJSONFrame
 	inputAllocation  *mpool.MPool
 	projectBat       *batch.Batch
@@ -70,6 +71,7 @@ func (projection *Projection) PrepareProjectionWithAllocation(
 		if err != nil {
 			return
 		}
+		projection.siblings = BindProjectionSiblings(projection.ProjectList, projection.ProjectExecutors)
 	}
 	if projection.projectBat == nil {
 		projection.projectBat = batch.NewWithSize(len(projection.ProjectList))
@@ -100,17 +102,8 @@ func (projection *Projection) EvalProjection(bat *batch.Batch, proc *process.Pro
 	}
 	projection.projectBat.ShuffleIDX = bat.ShuffleIDX
 
-	for i := range projection.ProjectExecutors {
-		vec, err := projection.ProjectExecutors[i].Eval(proc, []*batch.Batch{bat}, nil)
-		if err != nil {
-			return nil, err
-		}
-		// for projection operator, all Vectors of projectBat come from executor.Eval
-		// and will not be modified within projection operator. so we can used the result of executor.Eval directly.
-		// (if operator will modify vector/agg of batch, you should make a copy)
-		// however, it should be noted that since they directly come from executor.Eval
-		// these vectors cannot be free by batch.Clean directly and must be handed over executor.Free
-		projection.projectBat.Vecs[i] = vec
+	if err := projection.siblings.Eval(proc, projection.ProjectExecutors, []*batch.Batch{bat}, nil, projection.projectBat.Vecs); err != nil {
+		return nil, err
 	}
 	projection.ProjectAllocSize = max(projection.ProjectAllocSize, int64(projection.projectBat.Size()))
 	projection.projectBat.SetRowCount(bat.RowCount())
@@ -133,12 +126,8 @@ func (projection *Projection) EvalProjectionSelected(bat, physical *batch.Batch,
 		defer projection.jsonFrame.End()
 	}
 	projection.projectBat.ShuffleIDX = bat.ShuffleIDX
-	for i := range projection.ProjectExecutors {
-		vec, err := projection.ProjectExecutors[i].Eval(proc, []*batch.Batch{physical}, mask)
-		if err != nil {
-			return nil, err
-		}
-		projection.projectBat.Vecs[i] = vec
+	if err := projection.siblings.Eval(proc, projection.ProjectExecutors, []*batch.Batch{physical}, mask, projection.projectBat.Vecs); err != nil {
+		return nil, err
 	}
 	projection.ProjectAllocSize = max(projection.ProjectAllocSize, int64(projection.projectBat.Size()))
 	projection.projectBat.SetSelection(bat.Selection())
@@ -161,6 +150,7 @@ func (projection *Projection) FreeProjection(proc *process.Process) {
 		}
 	}
 	projection.ProjectExecutors = nil
+	projection.siblings = nil
 	projection.jsonFrame = nil
 
 	if projection.projectBat != nil {

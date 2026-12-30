@@ -95,10 +95,11 @@ func (window *Window) OpType() vm.OpType {
 
 func (window *Window) Prepare(proc *process.Process) (err error) {
 	window.ctr.cleanOutput(proc)
-	window.ctr.resetRowNumber()
+	window.ctr.resetStream()
+	mode := window.rankingStreamMode()
 	// Retire reusable materialized input before entering a streaming generation
 	// or admitting copies under an account, including unaccounted reuse.
-	if window.ctr.bat != nil && (window.ctr.allocation.Account != nil || window.canStreamRowNumber()) {
+	if window.ctr.bat != nil && (window.ctr.allocation.Account != nil || mode != streamDisabled) {
 		window.Free(proc, false, nil)
 	}
 
@@ -149,7 +150,7 @@ func (window *Window) Prepare(proc *process.Process) (err error) {
 	}
 
 	ctr.runtimeFrames = runtimeFrames
-	ctr.streamRowNumber = window.canStreamRowNumber()
+	ctr.streamMode = mode
 	return nil
 }
 
@@ -363,10 +364,10 @@ func (window *Window) Call(proc *process.Process) (callResult vm.CallResult, cal
 	// next Call begins, release its borrowed input windows and owned result
 	// vector before reusing any operator state.
 	ctr.cleanOutput(proc)
-	if ctr.streamRowNumber {
-		result, err := window.callRowNumber(proc)
+	if ctr.streamMode != streamDisabled {
+		result, err := window.callStreamingRank(proc)
 		if err != nil {
-			ctr.resetRowNumber()
+			ctr.resetStream()
 		}
 		return result, err
 	}

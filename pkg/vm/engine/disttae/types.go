@@ -246,6 +246,12 @@ func WithSchemaCache(c cache.SchemaCacheConfig) EngineOptions {
 	return func(e *Engine) { e.config.schemaCache = c }
 }
 
+// WithOpenTablesBudget limits the estimated memory for the partition states and
+// the statistics of the subscribed tables, in bytes. 0 is no limit.
+func WithOpenTablesBudget(budget int) EngineOptions {
+	return func(e *Engine) { e.config.openTablesBudget = budget }
+}
+
 func WithSQLExecFunc(f func() ie.InternalExecutor) EngineOptions {
 	return func(e *Engine) {
 		e.config.ieFactory = f
@@ -293,6 +299,7 @@ type Engine struct {
 		ieFactory            func() ie.InternalExecutor
 		statsConf            MoTableStatsConfig
 		schemaCache          cache.SchemaCacheConfig
+		openTablesBudget     int
 		moServerStateChecker func() bool
 	}
 
@@ -550,6 +557,12 @@ type Transaction struct {
 	// optimisticWriteSnapshot is the last snapshot through which existing
 	// writes were validated. It must not follow an unvalidated RC read advance.
 	optimisticWriteSnapshot timestamp.Timestamp
+	// pendingInsertMinSnapshotTS is the earliest SnapshotTS at which a pending
+	// non-catalog INSERT was published in this transaction. Combined with
+	// validatedInsertSnapshotTS, it lets autocommit, SI, and non-advancing RC
+	// transactions skip validatePendingInsertSchemasLocked in O(1).
+	pendingInsertMinSnapshotTS timestamp.Timestamp
+	validatedInsertSnapshotTS  timestamp.Timestamp
 	// txn workspace size, includes in memory entries and persisted entries.
 	workspaceSize uint64
 	// the approximation of total size for insert entries
@@ -2000,6 +2013,10 @@ func (txn *Transaction) advanceSnapshot(
 		return err
 	}
 
+	if err := txn.validatePendingInsertSchemasLocked(ctx); err != nil {
+		return err
+	}
+
 	return txn.validateOptimisticWritesLocked(ctx)
 }
 
@@ -2052,6 +2069,11 @@ type Entry struct {
 	// writes; the comparator must not consult that changing cache. This is only
 	// transaction-local ordering metadata, never a wire or persisted field.
 	cloneSourceObjects bool
+	// writtenNextColSeqnum records the table's NextColSeqnum when an INSERT
+	// entry (in-memory or S3-spilled) was written so RC snapshot advancement
+	// and pre-commit checks can detect concurrent Instant ADD COLUMN and return
+	// retryable ErrTxnNeedRetryWithDefChanged before TN rejects the stale layout.
+	writtenNextColSeqnum uint32
 	//tuples would be applied to the table which belongs to the tenant(accountId)
 	bat *batch.Batch
 	// attrs names bat's columns, one name per vector. It is the entry's own

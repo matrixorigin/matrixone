@@ -68,17 +68,23 @@ select binary null is null as unary_null,
 
 -- Reuse one prepared statement with changing bindings, including empty and NULL.
 prepare repeated_binary from 'select length(binary ?), length(binary(?)), length(cast(? as binary)), length(convert(? using binary)), hex(binary ?) = hex(cast(? as binary))';
-set @p1 = '', @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = '';
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
-set @p1 = repeat('x', 255), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = repeat('x', 255);
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
-set @p1 = repeat('x', 256), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = repeat('x', 256);
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
-set @p1 = repeat('中', 86), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = repeat('中', 86);
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
-set @p1 = unhex(concat(repeat('61', 255), '006263')), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = unhex(concat(repeat('61', 255), '006263'));
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
-set @p1 = null, @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = null;
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
 deallocate prepare repeated_binary;
 
