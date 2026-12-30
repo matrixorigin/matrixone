@@ -1270,7 +1270,7 @@ func (sm *SnapshotMeta) droppedSnapshotCatalogLocked(tid uint64, table *tableInf
 // account list. Mixed catalogs must remain readable by subsequent GC passes.
 func (src droppedSnapshotCatalog) selfOwnedOnly(
 	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool,
-	objects map[objectio.Segmentid]*objectInfo,
+	objects objectIndex,
 ) (bool, error) {
 	for _, object := range objects {
 		if object.stats.BlkCnt() == 0 {
