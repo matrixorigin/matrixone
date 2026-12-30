@@ -133,6 +133,25 @@ func (builder *QueryBuilder) removeSimpleProjections(nodeID int32, parentType pl
 	return builder.removeSimpleProjectionsUnder(nodeID, parentType, false, flag, colRefCnt)
 }
 
+func (builder *QueryBuilder) preserveJoinProjection(join *plan.Node, child int) bool {
+	if !nodeNullExtendsChild(join, child) {
+		return false
+	}
+	if join.JoinType != plan.Node_SINGLE {
+		return true
+	}
+
+	// LIMIT 0 can move from the scalar projection to its scan or sort.
+	// Inlining COALESCE (or even a constant) above SINGLE would then
+	// evaluate it on the null-extended row instead of returning NULL.
+	node := builder.qry.Nodes[join.Children[child]]
+	for isTransparentSubqueryRoot(node) {
+		node = builder.qry.Nodes[node.Children[0]]
+	}
+	limit, literal := getLiteralUint64(node.Limit)
+	return literal && limit == 0
+}
+
 // removeSimpleProjectionsUnder is removeSimpleProjections with matchAbove: the parent is a
 // PROJECT whose select list calls fulltext_match, a column pass-through PROJECT with
 // matchAbove, or a SORT with matchAbove under a PROJECT. The PROJECT that calls
@@ -147,9 +166,8 @@ func (builder *QueryBuilder) removeSimpleProjectionsUnder(nodeID int32, parentTy
 
 	switch node.NodeType {
 	case plan.Node_JOIN:
-		leftFlag := flag || node.JoinType == plan.Node_RIGHT || node.JoinType == plan.Node_OUTER
-		rightFlag := flag || node.JoinType == plan.Node_LEFT || node.JoinType == plan.Node_OUTER ||
-			node.JoinType == plan.Node_ASOF_LEFT
+		leftFlag := flag || builder.preserveJoinProjection(node, 0)
+		rightFlag := flag || builder.preserveJoinProjection(node, 1)
 
 		newChildID, childProjMap := builder.removeSimpleProjectionsUnder(node.Children[0], plan.Node_JOIN, false, leftFlag, colRefCnt)
 		node.Children[0] = newChildID

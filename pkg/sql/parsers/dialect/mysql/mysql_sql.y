@@ -968,7 +968,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <joinTableExpr>  join_table
 %type <expr> tolerance_opt
 %type <applyTableExpr> apply_table
-%type <tableExpr> into_table_name table_function table_factor table_reference escaped_table_reference table_references
+%type <tableExpr> into_table_name table_function table_factor outer_join_rhs table_reference escaped_table_reference table_references
 %type <direction> asc_desc_opt
 %type <nullsPosition> nulls_first_last_opt
 %type <order> order
@@ -982,7 +982,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <insertColumns> insert_column_list
 %type <insertPartition> insert_partition_clause_opt
 %type <partitionValues> insert_partition_value_list
-%type <joinCond> join_condition join_condition_opt
+%type <joinCond> join_condition join_condition_opt outer_join_condition
 %type <selectLockInfo> select_lock_opt
 %type <upgrade_target> target
 %type <analyzeTableEntries> analyze_table_list
@@ -1288,6 +1288,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 // Once an alias or table-factor suffix is complete, ASOF can only be reduced
 // as the native join modifier.
 %left ASOF
+%nonassoc FULL
 // Named window clause. Keep new tokens at the end of the token declarations
 // so regenerating the parser does not renumber every existing token.
 %token <str> WINDOW
@@ -8688,19 +8689,10 @@ join_table:
             Cond: $4,
         }
     }
-|   table_reference outer_join table_factor join_condition_opt
-	{
-		if $4 == nil {
-			yylex.Error("outer join requires ON/USING clause")
-			goto ret1
-		}
-		$$ = &tree.JoinTableExpr{
-			Left: $1,
-			JoinType: $2,
-			Right: $3,
-			Cond: $4,
-		}
-	}
+|   table_reference outer_join outer_join_rhs outer_join_condition
+    {
+        $$ = tree.NewJoinTableExpr($2, $1, $3, $4)
+    }
 |   table_reference natural_join table_factor
     {
         $$ = &tree.JoinTableExpr{
@@ -8898,6 +8890,24 @@ inner_join:
 |   CENTROIDX optype_opt JOIN
     {
         $$ = tree.JOIN_TYPE_CENTROIDX + ":" + $2
+    }
+
+// Before the first ON/USING, each additional outer join belongs to the right subtree.
+outer_join_rhs:
+    table_factor %prec EMPTY
+|   table_factor outer_join outer_join_rhs outer_join_condition
+    {
+        $$ = tree.NewJoinTableExpr($2, $1, $3, $4)
+    }
+
+outer_join_condition:
+    join_condition_opt
+    {
+        if $1 == nil {
+            yylex.Error("outer join requires ON/USING clause")
+            goto ret1
+        }
+        $$ = $1
     }
 
 join_condition_opt:
