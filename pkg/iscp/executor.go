@@ -37,11 +37,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
@@ -1289,56 +1291,81 @@ func (exec *ISCPTaskExecutor) getDirtyTables(
 	)
 	return
 }
-func (exec *ISCPTaskExecutor) FlushWatermarkForAllTables(ttl time.Duration) (err error) {
+
+func (exec *ISCPTaskExecutor) FlushWatermarkForAllTables(ttl time.Duration) error {
 	tables := exec.getAllTables()
 	if len(tables) == 0 {
 		return nil
 	}
-	txn, err := getTxn(exec.ctx, exec.txnEngine, exec.cnTxnClient, "flush watermark for all tables")
-	if err != nil {
-		return err
-	}
-	return exec.flushWatermarkForAllTablesWithTxn(ttl, txn)
-}
-
-func (exec *ISCPTaskExecutor) flushWatermarkForAllTablesWithTxn(
-	ttl time.Duration,
-	txn client.TxnOperator,
-) (err error) {
-	tables := exec.getAllTables()
 	ctx, cancel := context.WithTimeout(exec.ctx, time.Minute*5)
 	defer cancel()
-	var pending map[*TableEntry][]watermarkFlushReservation
+	var failures []error
 	jobCount := 0
-	defer func() {
-		err = finishISCPTransaction(ctx, txn, err)
-		if err != nil {
-			for table, reservations := range pending {
-				table.rollbackWatermarkFlushes(reservations)
-			}
-			return
-		}
-		logutil.Info(
-			"ISCP-Task flush watermark",
-			zap.Any("table count", len(tables)),
-			zap.Int("jobCount", jobCount),
-		)
-	}()
 	for _, table := range tables {
-		reservations, flushErr := table.tryFlushWatermark(ctx, txn, ttl)
-		if len(reservations) > 0 {
-			if pending == nil {
-				pending = make(map[*TableEntry][]watermarkFlushReservation)
+		for _, update := range table.idleWatermarkFlushes(ttl) {
+			if err := ctx.Err(); err != nil {
+				return errors.Join(append(failures, err)...)
 			}
-			pending[table] = reservations
-			jobCount += len(reservations)
-		}
-		if flushErr != nil {
-			err = flushErr
-			return err
+			flushed, err := exec.flushIdleWatermark(ctx, update)
+			if err != nil {
+				logutil.Error("ISCP-Task flush idle watermark failed",
+					zap.Uint32("accountID", table.accountID), zap.Uint64("tableID", table.tableID),
+					zap.String("jobName", update.job.jobName), zap.Uint64("jobID", update.job.jobID), zap.Error(err))
+				failures = append(failures, err)
+			} else if flushed {
+				jobCount++
+			}
 		}
 	}
-	return nil
+	logutil.Info("ISCP-Task flush watermark", zap.Int("table count", len(tables)), zap.Int("jobCount", jobCount))
+	return errors.Join(failures...)
+}
+
+func (exec *ISCPTaskExecutor) flushIdleWatermark(ctx context.Context, update idleWatermarkFlush) (bool, error) {
+	job := update.job
+	table := job.tableInfo
+	table.mu.RLock()
+	current := update.currentLocked()
+	table.mu.RUnlock()
+	if !current {
+		return false, nil
+	}
+
+	// Each job owns its transaction. A statement or commit conflict cannot
+	// undo another job's progress or hold its row lock across the next write.
+	txn, err := getTxn(ctx, exec.txnEngine, exec.cnTxnClient, "flush watermark for all tables")
+	if err != nil {
+		return false, err
+	}
+	sql := cdc.CDCSQLBuilder.ISCPLogAdvanceWatermarkSQL(
+		table.accountID, table.tableID, job.jobName, job.jobID, update.watermark, update.lsn)
+	result, err := ExecWithResult(ctx, sql, exec.cnUUID, txn,
+		executor.StatementOption{}.WithWaitPolicy(lock.WaitPolicy_FastFail))
+	if err != nil {
+		return false, finishISCPTransaction(ctx, txn, err)
+	}
+	rows := result.AffectedRows
+	result.Close()
+	if rows > 1 {
+		err = newISCPStatusCASLostError("iscp flush watermark", job.jobName, job.jobID, rows)
+	}
+	if err := finishISCPTransaction(ctx, txn, err); err != nil {
+		return false, err
+	}
+
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	if update.currentLocked() {
+		if rows == 0 {
+			// Wait for catalog replay before retrying this stale version.
+			job.idleWatermarkStale = true
+		} else {
+			job.state = ISCPJobState_Pending
+			job.currentLSN = update.lsn + 1
+			job.persistedWatermark = update.watermark
+		}
+	}
+	return rows == 1, nil
 }
 
 func (exec *ISCPTaskExecutor) GC(cleanupThreshold time.Duration) (err error) {

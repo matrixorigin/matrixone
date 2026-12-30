@@ -216,6 +216,7 @@ type JobEntry struct {
 	stage              int8
 	dropAt             types.Timestamp
 	currentLSN         uint64
+	idleWatermarkStale bool
 	// isIndexJob marks a ConsumerType_IndexSync job. It selects its own
 	// range, may share an in-step read, and uses IndexFlushWatermarkInterval.
 	isIndexJob bool

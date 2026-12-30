@@ -19,13 +19,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/pb/lock"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
-	"github.com/matrixorigin/matrixone/pkg/util/executor"
-	"go.uber.org/zap"
 )
 
 const (
@@ -159,6 +153,10 @@ func (jobEntry *JobEntry) update(
 		}
 		jobEntry.state = state
 	}
+	// Only a refresh at or beyond the failed compare-and-swap can unblock it.
+	if jobStatus.LSN >= jobEntry.currentLSN {
+		jobEntry.idleWatermarkStale = false
+	}
 	// Job metadata and Stage can change without a progress/state transition.
 	jobEntry.jobSpec = &jobSpec.TriggerSpec
 	jobEntry.dropAt = dropAt
@@ -219,65 +217,6 @@ func (jobEntry *JobEntry) flushThreshold(general time.Duration) time.Duration {
 		return idx
 	}
 	return general
-}
-
-func (jobEntry *JobEntry) tryFlushWatermark(
-	ctx context.Context,
-	txn client.TxnOperator,
-	threshold time.Duration,
-) (needFlush bool, err error) {
-	threshold = jobEntry.flushThreshold(threshold)
-	if jobEntry.state != ISCPJobState_Completed ||
-		jobEntry.watermark.Physical()-jobEntry.persistedWatermark.Physical() < threshold.Nanoseconds() {
-		return
-	}
-	needFlush = true
-	// Advancing a watermark is a progress update, not a lifecycle transition.
-	// Update LSN in place so Stage and any future status fields survive.
-	sql := cdc.CDCSQLBuilder.ISCPLogAdvanceWatermarkSQL(
-		jobEntry.tableInfo.accountID,
-		jobEntry.tableInfo.tableID,
-		jobEntry.jobName,
-		jobEntry.jobID,
-		jobEntry.watermark,
-		jobEntry.currentLSN+1,
-		jobEntry.stage,
-		ISCPJobState_Completed,
-		jobEntry.currentLSN,
-	)
-	result, err := ExecWithResult(
-		ctx,
-		sql,
-		jobEntry.tableInfo.exec.cnUUID,
-		txn,
-		// DDL can retire these jobs in a different order. A periodic progress
-		// writer must not wait while holding earlier rows: its owner rolls the
-		// whole batch back and the existing next flush tick tries again.
-		executor.StatementOption{}.WithWaitPolicy(lock.WaitPolicy_FastFail),
-	)
-	if err != nil {
-		logutil.Error(
-			"ISCP-Task flush watermark failed",
-			zap.String("job", jobEntry.jobName),
-			zap.String("table", jobEntry.tableInfo.tableName),
-			zap.String("database", jobEntry.tableInfo.dbName),
-			zap.Uint64("tableID", jobEntry.tableInfo.tableID),
-			zap.Uint64("jobID", jobEntry.jobID),
-			zap.String("watermark", jobEntry.watermark.ToString()),
-			zap.String("persistedWatermark", jobEntry.persistedWatermark.ToString()),
-			zap.Error(err),
-		)
-		return
-	}
-	defer result.Close()
-	if result.AffectedRows != 1 {
-		err = newISCPStatusCASLostError(
-			"iscp flush watermark", jobEntry.jobName, jobEntry.jobID, result.AffectedRows)
-		return
-	}
-	jobEntry.state = ISCPJobState_Pending
-	jobEntry.persistedWatermark = jobEntry.watermark
-	return
 }
 
 func (jobEntry *JobEntry) StringLocked() string {
