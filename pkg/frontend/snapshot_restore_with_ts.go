@@ -661,6 +661,19 @@ func restoreViewsFromTS(
 	toAccountId uint32,
 	viewMap map[string]*tableInfo,
 	restoreAccountName string) error {
+	return restoreViewsFromTSWithResolver(ctx, ses, bh, snapshotTs, restoreAccount, toAccountId, viewMap, restoreAccountName, nil)
+}
+
+func restoreViewsFromTSWithResolver(
+	ctx context.Context,
+	ses *Session,
+	bh BackgroundExec,
+	snapshotTs int64,
+	restoreAccount, toAccountId uint32,
+	viewMap map[string]*tableInfo,
+	restoreAccountName string,
+	resolver func(string) (*pbplan.SubscriptionMeta, error),
+) error {
 	getLogger(ses.GetService()).Info("start to restore views")
 	snapshot := &pbplan.Snapshot{
 		TS: &timestamp.Timestamp{PhysicalTime: snapshotTs},
@@ -669,17 +682,21 @@ func restoreViewsFromTS(
 			TenantID:   restoreAccount,
 		},
 	}
-	sortedViews, err := sortRestoreViewDependencies(defines.AttachAccountId(ctx, toAccountId), ses, snapshot, viewMap)
+	sortedViews, _, err := sortRestoreViewDependenciesWithPendingSubscriptions(defines.AttachAccountId(ctx, toAccountId), ses, snapshot, viewMap, nil, resolver)
 	if err != nil {
 		return err
 	}
 
+	return restoreViewsInOrderFromTS(ctx, ses, bh, snapshotTs, restoreAccount, toAccountId, viewMap, sortedViews)
+}
+
+func restoreViewsInOrderFromTS(ctx context.Context, ses *Session, bh BackgroundExec, snapshotTs int64, restoreAccount, toAccountId uint32, viewMap map[string]*tableInfo, sortedViews []string) (err error) {
 	// create views
 	toCtx := defines.AttachAccountId(ctx, toAccountId)
 	for _, key := range sortedViews {
 		// if not ok, means that view is not in this restoration task, ignore
 		if tblInfo, ok := viewMap[key]; ok {
-			getLogger(ses.GetService()).Info(fmt.Sprintf("[%d:%d] start to restore view: %v, restore timestamp: %d", restoreAccount, snapshotTs, tblInfo.tblName, snapshot.TS.PhysicalTime))
+			getLogger(ses.GetService()).Info(fmt.Sprintf("[%d:%d] start to restore view: %v, restore timestamp: %d", restoreAccount, snapshotTs, tblInfo.tblName, snapshotTs))
 
 			if err = bh.Exec(toCtx, useDatabaseSQL(tblInfo.dbName)); err != nil {
 				return err
