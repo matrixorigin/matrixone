@@ -231,6 +231,9 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 		if hot {
 			t.database, t.table = 0, i%w.tables
 		}
+		if i > 0 {
+			w.pause(ctx)
+		}
 		cold := w.seen.table(t)
 		begin := time.Now()
 		if err := w.selectSeed(ctx, s, t); err != nil {
@@ -255,6 +258,17 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 	return nil
 }
 
+// pause waits between 0 and twice the think time.
+func (w *worker) pause(ctx context.Context) {
+	if w.think == 0 {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Duration(w.rnd.Int64N(int64(2 * w.think)))):
+	}
+}
+
 func (w *worker) selectSeed(ctx context.Context, s *session, t tableRef) error {
 	n, err := s.queryInt(ctx, fmt.Sprintf("select count(c_int) from %s where %s", t, t.where(0)))
 	if err == nil && n != int64(min(w.rowsOf(t), 1)) {
@@ -271,6 +285,7 @@ func (w *worker) round(ctx context.Context, s *session, t tableRef, cold, hot bo
 	n := w.nextRow
 	w.nextRow++
 	do := func(kind step, want int64, op func(context.Context, string) (int64, error), query string) error {
+		w.pause(ctx)
 		start := time.Now()
 		got, err := op(ctx, query)
 		if err == nil && got != want {

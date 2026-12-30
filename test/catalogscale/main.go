@@ -45,6 +45,7 @@ type config struct {
 	tablesPerVisit int
 	rounds         int
 	duration       time.Duration
+	think          time.Duration
 	timeout        time.Duration
 	seed           uint64
 
@@ -97,6 +98,7 @@ func run(args []string, env environment) error {
 	fs.IntVar(&cfg.tablesPerVisit, "visit-tables", 5, "tables used before a session moves to another account")
 	fs.IntVar(&cfg.rounds, "rounds", 10, "insert/select/update/select/delete rounds per table")
 	fs.DurationVar(&cfg.duration, "duration", 10*time.Minute, "how long to run")
+	fs.DurationVar(&cfg.think, "think", 0, "average pause of a session before each statement; without one, many sessions measure the queue for the CPUs")
 	fs.DurationVar(&cfg.timeout, "timeout", time.Minute, "timeout of one statement")
 	fs.Uint64Var(&cfg.seed, "seed", 1, "random seed")
 	fs.StringVar(&processes, "process", "", "comma-separated name=debug-http-url[@pid] of the servers to sample memory from")
@@ -112,7 +114,7 @@ func run(args []string, env environment) error {
 		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
 	if cfg.accounts < 1 || cfg.databases < 1 || cfg.tables < 1 || cfg.sessions < 1 ||
-		cfg.tablesPerVisit < 1 || cfg.rounds < 1 || cfg.rows < 0 || cfg.filled < 0 || cfg.filled > cfg.tables || cfg.indexes < 0 || cfg.indexes > 2 {
+		cfg.tablesPerVisit < 1 || cfg.rounds < 1 || cfg.rows < 0 || cfg.think < 0 || cfg.filled < 0 || cfg.filled > cfg.tables || cfg.indexes < 0 || cfg.indexes > 2 {
 		return fmt.Errorf("invalid size")
 	}
 	if cfg.filled == 0 {

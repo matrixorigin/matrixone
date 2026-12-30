@@ -277,7 +277,7 @@ func TestCreateAndRun(t *testing.T) {
 	db.requireSeedsOnly(t)
 
 	db.before = nil
-	require.NoError(t, db.command("run"))
+	require.NoError(t, db.command("run", "-think", "1us"))
 }
 
 func TestSomeTablesHaveNoRows(t *testing.T) {
@@ -343,7 +343,7 @@ func TestArguments(t *testing.T) {
 	require.ErrorContains(t, run(nil, db.environment()), "usage")
 	require.ErrorContains(t, db.command("drop"), "usage")
 	require.NoError(t, db.command("run", "-h"))
-	for _, args := range [][]string{{"-indexes", "3"}, {"-accounts", "0"}, {"-filled-tables", "6"}, {"-no-such-flag"}, {"extra"}, {"-process", "cn"}} {
+	for _, args := range [][]string{{"-indexes", "3"}, {"-accounts", "0"}, {"-filled-tables", "6"}, {"-think", "-1s"}, {"-no-such-flag"}, {"extra"}, {"-process", "cn"}} {
 		require.Error(t, db.command("run", args...), args)
 	}
 	require.Zero(t, db.logins)
