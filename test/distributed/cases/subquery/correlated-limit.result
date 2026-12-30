@@ -332,4 +332,31 @@ select id, tag from batches order by id;
 3  ¦  0  𝄀
 4  ¦  1  𝄀
 5  ¦  1
+select p.id, (select coalesce(b, abs(-9223372036854775808)) from lookup_ref where id=p.id limit 0) as v
+from parent_t p order by p.id;
+➤ id[4,32,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null  𝄀
+5  ¦  null
+update batches p set tag=(select coalesce(b,9) from lookup_ref where id=p.id limit 0);
+select id, tag from batches order by id;
+➤ id[4,32,0]  ¦  tag[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null  𝄀
+5  ¦  null
+truncate table batches;
+insert into batches select p.id,
+(select distinct b is null from lookup_ref where id=p.id limit 0)
+from parent_t p;
+select id, tag from batches order by id;
+➤ id[4,32,0]  ¦  tag[4,32,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null  𝄀
+5  ¦  null
 drop database correlated_limit;

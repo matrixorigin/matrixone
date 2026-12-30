@@ -85,25 +85,21 @@ type ObjectIter struct {
 		blockIdx uint16
 		offset   uint32
 	}
-	data    batch.Batch
+	columns []*vector.Vector // views of the file cache until release
 	release func()
 
-	mp *mpool.MPool
 	fs fileservice.FileService
 }
 
 func NewObjectIter(
 	ctx context.Context,
 	ranges []TableRange,
-	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) (iter ObjectIter) {
 	iter.ctx = ctx
 	iter.ranges = ranges
 	iter.index.rangeIdx = -1
-	iter.mp = mp
 	iter.fs = fs
-	iter.data.InitVectors(len(DataScan_ObjectEntryAttrs))
 	return
 }
 
@@ -159,44 +155,31 @@ func (iter *ObjectIter) Next() (bool, error) {
 			iter.release()
 			iter.release = nil
 		}
-		iter.data.FreeColumns(iter.mp)
 		var err error
 		loc := iter.ranges[iter.index.rangeIdx].ObjectStats.ObjectLocation().Clone()
 		loc.SetID(iter.index.blockIdx)
-		if _, iter.release, _, err = ioutil.LoadColumnsData(
+		if iter.columns, iter.release, err = ioutil.BorrowColumns(
 			iter.ctx,
 			DataScan_ObjectEntrySeqnums,
 			DataScan_ObjectEntryTypes,
 			iter.fs,
 			loc,
-			&iter.data,
-			iter.mp,
 			0,
 		); err != nil {
 			return false, err
 		}
-		// {
-		// 	vec := iter.data[0]
-		// 	logutil.Infof("debugxx %s", common.MoVectorToString(&vec, 2))
-		// 	vec = iter.data[1]
-		// 	logutil.Infof("debugxx %s", common.MoVectorToString(&vec, 2))
-		// 	vec = iter.data[2]
-		// 	logutil.Infof("debugxx %s", common.MoVectorToString(&vec, 2))
-		// 	vec = iter.data[3]
-		// 	logutil.Infof("debugxx %s", common.MoVectorToString(&vec, 3))
-		// }
 	}
 	return true, nil
 }
 
 func (iter *ObjectIter) Entry() (ret objectio.ObjectEntry) {
 	ret.CreateTime = vector.GetFixedAtNoTypeCheck[types.TS](
-		iter.data.Vecs[2], int(iter.index.offset),
+		iter.columns[2], int(iter.index.offset),
 	)
 	ret.DeleteTime = vector.GetFixedAtNoTypeCheck[types.TS](
-		iter.data.Vecs[3], int(iter.index.offset),
+		iter.columns[3], int(iter.index.offset),
 	)
-	ret.ObjectStats.UnMarshal(iter.data.Vecs[1].GetBytesAt(int(iter.index.offset)))
+	ret.ObjectStats.UnMarshal(iter.columns[1].GetBytesAt(int(iter.index.offset)))
 	return
 }
 
@@ -206,12 +189,11 @@ func (iter *ObjectIter) Reset() {
 	iter.index.rangeIdx = -1
 	iter.index.blockIdx = 0
 	iter.index.offset = 0
-	iter.data.FreeColumns(iter.mp)
+	iter.columns = nil
 	if iter.release != nil {
 		iter.release()
 		iter.release = nil
 	}
-	iter.mp = nil
 	iter.fs = nil
 }
 

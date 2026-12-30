@@ -43,6 +43,7 @@ func (c *DashboardCreator) initMemDashboard() error {
 	rows := []dashboard.Option{
 		c.initMpoolAllocatorRow(),
 		c.initMallocRow(),
+		c.initCatalogCacheRow(),
 	}
 	if c.by == "pod" {
 		rows = append([]dashboard.Option{c.initPodWorkingSetRow()}, rows...)
@@ -297,5 +298,44 @@ func (c *DashboardCreator) initMallocRow() dashboard.Option {
 				"hashmap",
 				"total",
 			}),
+	)
+}
+
+// initCatalogCacheRow shows the catalog cache of the CNs.
+func (c *DashboardCreator) initCatalogCacheRow() dashboard.Option {
+	perSecond := func(metric, filter string) string {
+		return `sum(rate(` + c.getMetricWithFilter(metric, filter) + `[$interval]))`
+	}
+	return dashboard.Row(
+		"Catalog Cache",
+		c.withMultiGraph("Memory", 3,
+			[]string{
+				`sum(` + c.getMetricWithFilter("mo_catalog_cache_bytes", "") + `) by (` + c.by + `, type)`,
+				`sum(` + c.getMetricWithFilter("mo_catalog_cache_budget_bytes", "") + `) by (` + c.by + `)`,
+			},
+			[]string{"{{ " + c.by + " }} {{ type }}", "{{ " + c.by + " }} budget"},
+			axis.Unit("bytes"), axis.Min(0)),
+		c.withGraph("Accounts", 3,
+			`sum(`+c.getMetricWithFilter("mo_catalog_cache_accounts", "")+`) by (`+c.by+`)`,
+			"{{ "+c.by+" }}", axis.Min(0)),
+		c.withMultiGraph("Hits and misses per second", 3,
+			[]string{
+				perSecond("mo_catalog_cache_account_hit_total", ""),
+				perSecond("mo_catalog_cache_load_duration_seconds_count", `type="account"`),
+				perSecond("mo_catalog_cache_load_duration_seconds_count", `type="table"`),
+				perSecond("mo_catalog_cache_load_duration_seconds_count", `type="definition"`),
+				perSecond("mo_catalog_cache_read_storage_total", ""),
+			},
+			[]string{"account hit", "load account", "load table", "decode definition", "read storage"}),
+		c.withMultiGraph("Evictions per second", 3,
+			[]string{
+				perSecond("mo_catalog_cache_eviction_total", `type="account"`),
+				perSecond("mo_catalog_cache_eviction_total", `type="definition"`),
+			},
+			[]string{"account", "definition"}),
+		c.getHistogram("Load an account", c.getMetricWithFilter("mo_catalog_cache_load_duration_seconds_bucket", `type="account"`),
+			[]float64{0.50, 0.99}, 6, axis.Unit("s"), axis.Min(0)),
+		c.getHistogram("Load a table", c.getMetricWithFilter("mo_catalog_cache_load_duration_seconds_bucket", `type="table"`),
+			[]float64{0.50, 0.99}, 6, axis.Unit("s"), axis.Min(0)),
 	)
 }
