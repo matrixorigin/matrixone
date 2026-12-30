@@ -169,6 +169,7 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 		// stagedPressure: copying the member rows for the predicates already
 		// exceeds the budget, so the staged predicate call never happens.
 		stagedPressure bool
+		combined       bool
 		// noPredicate: the membership is the scan's only filter.
 		noPredicate bool
 	}{
@@ -180,6 +181,8 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 		{name: "late output pressure", limit: 96, selective: true, bypass: true},
 		{name: "no predicate", limit: 160, selective: true, noPredicate: true},
 		{name: "no predicate, output pressure", limit: 64, selective: true, bypass: true, noPredicate: true},
+		{name: "predicate first releases old scratch before retry", limit: 128, bypass: true, retained: true, combined: true, stagedPressure: true},
+		{name: "predicate first source error", limit: 128, combined: true, sourceError: true},
 		{name: "callback capacity error", limit: 128, predicateError: true},
 		{name: "real predicate result pressure", limit: 64, selective: true, bypass: true, realPredicate: true, stagedPressure: true},
 		{name: "generic ordinary fallback", limit: 128, ordinary: true},
@@ -259,6 +262,13 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 				}
 				request.Select = func(bat *batch.Batch, _ []int) (engine.ReaderFilterResult, error) {
 					predicateCalls++
+					if tc.combined {
+						if enabled {
+							require.True(t, request.Membership.Bypass)
+							require.False(t, request.HoldsMembershipScratch())
+						}
+						return engine.ReaderFilterResult{Sels: []int64{0, 1, 2}}, nil
+					}
 					if evaluate != nil {
 						return evaluate(bat, []int{0})
 					}
@@ -281,6 +291,16 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 					}
 					if tc.noPredicate {
 						request.Membership.PredicateColumns = []int{}
+					}
+					if tc.combined {
+						request.Membership.SelectBoth = func(bat *batch.Batch, early []int) ([]int64, int, bool) {
+							memberCalls++
+							require.Equal(t, 8, bat.RowCount())
+							require.Equal(t, []int{0}, early)
+							request.Membership.InputRows = 3
+							request.Membership.OutputRows = 2
+							return []int64{0, 2}, 3, true
+						}
 					}
 					if tc.retained {
 						scratch, err := request.MembershipScratch(len(typs), allocation)
@@ -318,6 +338,12 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 				}
 				require.NoError(t, err, "membership=%v", enabled)
 				wantRows, wantCalls := 8, 1
+				if tc.combined {
+					wantRows = 3
+					if enabled {
+						require.EqualValues(t, 3, request.Membership.OutputRows, "restore only the row rejected by membership")
+					}
+				}
 				if tc.realPredicate {
 					wantRows = 0
 				}

@@ -63,6 +63,116 @@ SELECT id, x, y FROM multi_update_target_b ORDER BY id;
 10  ¦  9  ¦  13  𝄀
 20  ¦  9  ¦  13  𝄀
 30  ¦  0  ¦  13
+CREATE TABLE multi_update_lookup (grp INT, v BIGINT);
+INSERT INTO multi_update_lookup VALUES (1, 41), (2, 51), (2, 52);
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp
+SET a.x = a.x + 10,
+b.y = (SELECT v FROM multi_update_lookup l WHERE l.grp = a.grp);
+SELECT id, x, y FROM multi_update_target_a ORDER BY id;
+➤ id[4,32,0]  ¦  x[4,32,0]  ¦  y[4,32,0]  𝄀
+1  ¦  17  ¦  11  𝄀
+2  ¦  17  ¦  11  𝄀
+3  ¦  17  ¦  0
+SELECT id, x, y FROM multi_update_target_b ORDER BY id;
+➤ id[4,32,0]  ¦  x[4,32,0]  ¦  y[4,32,0]  𝄀
+10  ¦  9  ¦  41  𝄀
+20  ¦  9  ¦  41  𝄀
+30  ¦  0  ¦  13
+UPDATE multi_update_target_b SET grp = 2 WHERE id = 30;
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp
+SET a.x = a.x + 10,
+b.y = (SELECT v FROM multi_update_lookup l WHERE l.grp = a.grp);
+Subquery returns more than 1 row
+SELECT id, x, y FROM multi_update_target_a ORDER BY id;
+➤ id[4,32,0]  ¦  x[4,32,0]  ¦  y[4,32,0]  𝄀
+1  ¦  17  ¦  11  𝄀
+2  ¦  17  ¦  11  𝄀
+3  ¦  17  ¦  0
+SELECT id, x, y FROM multi_update_target_b ORDER BY id;
+➤ id[4,32,0]  ¦  x[4,32,0]  ¦  y[4,32,0]  𝄀
+10  ¦  9  ¦  41  𝄀
+20  ¦  9  ¦  41  𝄀
+30  ¦  0  ¦  13
+UPDATE multi_update_target_a a
+JOIN multi_update_target_b b ON a.grp = b.grp
+SET b.y = CASE WHEN a.grp = 1 THEN (SELECT v FROM multi_update_lookup l WHERE l.grp = a.grp) ELSE 61 END;
+SELECT id, x, y FROM multi_update_target_b ORDER BY id;
+➤ id[4,32,0]  ¦  x[4,32,0]  ¦  y[4,32,0]  𝄀
+10  ¦  9  ¦  41  𝄀
+20  ¦  9  ¦  41  𝄀
+30  ¦  0  ¦  61
+UPDATE multi_update_lookup SET v = -9223372036854775808 WHERE grp = 2;
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp AND b.id <> 30
+SET a.y = a.y + 1,
+b.y = IF(EXISTS (SELECT 1 FROM multi_update_lookup l WHERE l.grp = a.grp AND ABS(l.v) > 0), 1, 0)
+WHERE a.grp = 2;
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp
+SET a.y = a.y + 1,
+b.y = IF(EXISTS (SELECT 1 FROM multi_update_lookup l WHERE l.grp = a.grp AND ABS(l.v) > 0), 1, 0)
+WHERE a.grp = 2;
+Data truncation: data out of range: data type int, '-9223372036854775808'
+SELECT a.y AS ay, b.y AS by_value FROM multi_update_target_a a JOIN multi_update_target_b b ON a.grp = b.grp WHERE a.grp = 2;
+➤ ay[4,32,0]  ¦  by_value[4,32,0]  𝄀
+1  ¦  61
+DROP TABLE multi_update_lookup;
+CREATE TABLE multi_update_comparison (
+v VARCHAR(16), j JSON,
+ci_label ENUM('Red','Green') COLLATE utf8mb4_general_ci,
+bin_label ENUM('Red','Green') COLLATE utf8mb4_bin
+);
+INSERT INTO multi_update_comparison VALUES ('abc', '2', 'Red', 'Red');
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp AND b.id <> 30
+SET a.y = a.y + 1,
+b.y = IF(a.grp IN (SELECT v FROM multi_update_comparison), 1, 0)
+WHERE a.grp = 2;
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp
+SET a.y = a.y + 2,
+b.y = IF(a.grp IN (SELECT v FROM multi_update_comparison), 1, 0)
+WHERE a.grp = 2;
+invalid argument cast to int, bad value abc
+SELECT a.y AS ay, b.y AS by_value FROM multi_update_target_a a JOIN multi_update_target_b b ON a.grp = b.grp WHERE a.grp = 2;
+➤ ay[4,32,0]  ¦  by_value[4,32,0]  𝄀
+2  ¦  61
+UPDATE multi_update_comparison SET v = '2';
+UPDATE multi_update_target_a a
+LEFT JOIN multi_update_target_b b ON a.grp = b.grp
+SET a.y = a.y + 3,
+b.y = IF(a.grp IN (SELECT v FROM multi_update_comparison), 1, 0)
+WHERE a.grp = 2;
+SELECT a.y AS ay, b.y AS by_value FROM multi_update_target_a a JOIN multi_update_target_b b ON a.grp = b.grp WHERE a.grp = 2;
+➤ ay[4,32,0]  ¦  by_value[4,32,0]  𝄀
+5  ¦  1
+CREATE TABLE multi_update_probe (flag BOOL, y INT, code CHAR(4));
+INSERT INTO multi_update_probe VALUES (TRUE, 0, 'keep');
+UPDATE multi_update_probe p
+JOIN multi_update_target_b b ON b.id = 30
+SET p.y = 9,
+b.y = IF(p.flag IN (SELECT j FROM multi_update_comparison), 2, 0);
+SELECT p.y AS py, b.y AS by_value FROM multi_update_probe p JOIN multi_update_target_b b ON b.id = 30;
+➤ py[4,32,0]  ¦  by_value[4,32,0]  𝄀
+9  ¦  2
+UPDATE multi_update_probe p
+JOIN multi_update_target_b b ON b.id = 30
+SET p.y = IF('RED' IN (SELECT ci_label FROM multi_update_comparison), 1, 0),
+b.y = IF('RED' IN (SELECT bin_label FROM multi_update_comparison), 1, 0);
+SELECT p.y AS py, b.y AS by_value FROM multi_update_probe p JOIN multi_update_target_b b ON b.id = 30;
+➤ py[4,32,0]  ¦  by_value[4,32,0]  𝄀
+1  ¦  0
+UPDATE multi_update_probe p
+JOIN multi_update_target_b b ON b.id = 30
+SET p.y = IF('Red' COLLATE utf8mb4_bin IN (SELECT bin_label FROM multi_update_comparison), 2, 0),
+b.y = b.y + 1;
+SELECT p.y AS py, b.y AS by_value FROM multi_update_probe p JOIN multi_update_target_b b ON b.id = 30 WHERE p.code = 'keep';
+➤ py[4,32,0]  ¦  by_value[4,32,0]  𝄀
+2  ¦  1
+DROP TABLE multi_update_probe;
+DROP TABLE multi_update_comparison;
 DROP TABLE multi_update_target_a;
 DROP TABLE multi_update_target_b;
 DROP TABLE IF EXISTS multi_update_alias_target;

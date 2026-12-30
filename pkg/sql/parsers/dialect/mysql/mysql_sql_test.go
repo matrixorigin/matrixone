@@ -2584,6 +2584,22 @@ func TestQuoteIdentifer(t *testing.T) {
 	).check(t, 1, tree.WithQuoteIdentifier())
 }
 
+func TestQuoteExpressionIdentifiers(t *testing.T) {
+	quote := tree.WithQuoteIdentifierIf(IdentifierNeedsQuoting)
+	for _, name := range []string{"value", "graph", "property"} {
+		col := tree.NewUnresolvedColName(name)
+		require.Equal(t, name, tree.StringWithOpts(col, dialect.MYSQL, quote))
+	}
+	for _, name := range []string{"x-y", "two words", "1e3", "NuLl", "current_timestamp", "$a$b", "a.b", "列"} {
+		col := tree.NewUnresolvedColName(name)
+		require.Equal(t, "`"+name+"`", tree.StringWithOpts(col, dialect.MYSQL, quote))
+	}
+	col := tree.NewUnresolvedName(tree.NewCStr("t_1", 1), tree.NewCStr("a`b", 1))
+	require.Equal(t, "t_1.a`b", tree.String(col, dialect.MYSQL))
+	require.Equal(t, "t_1.`a``b`", tree.StringWithOpts(col, dialect.MYSQL, quote))
+	require.Equal(t, "`t_1`.`a``b`", tree.StringWithOpts(col, dialect.MYSQL, tree.WithQuoteIdentifier(), quote))
+}
+
 func TestQuoteSelectAlias(t *testing.T) {
 	tests := []struct {
 		name string

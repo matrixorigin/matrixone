@@ -515,22 +515,30 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	)
 	c.updateScanWaterMark(ckp)
 	compacted := c.checkpointCli.GetCompacted()
+	var snapshots *logtail.SnapshotInfo
 	var pitrs *logtail.PitrInfo
 	if acctFile != "" || compacted != nil {
 		pitrs, err = c.GetPITRsLocked(ctx)
 		if err != nil {
 			return err
 		}
+		snapshots, err = c.mutation.snapshotMeta.GetSnapshot(
+			ctx, c.sid, c.fs, c.mp, c.mutation.backupProtectionSnapshot.points...,
+		)
+		if err != nil {
+			logutil.Error("GC-REPLAY-GET-SNAPSHOT_ERROR", zap.String("task", c.TaskNameLocked()), zap.Error(err))
+			return err
+		}
 	}
 	if acctFile != "" {
-		// Recover ownership once, before any PITR-based filtering. The
+		// Recover ownership once, before snapshot or PITR filtering. The
 		// incremental path obtains it while consuming the same catalog rows.
 		var readers []*logtail.CKPReader
 		for _, entry := range c.checkpointCli.GetAllCheckpointsForBackup(compacted) {
 			readers = append(readers, logtail.NewCKPReaderWithTableID_V2(
 				entry.GetVersion(), entry.GetLocation(), catalog.MO_TABLES_ID, c.mp, c.fs))
 		}
-		if err = c.mutation.snapshotMeta.ReplayPitrParents(ctx, c.fs, c.mp, pitrs.MinTS(), readers); err != nil {
+		if err = c.mutation.snapshotMeta.ReplayTableOwners(ctx, c.fs, c.mp, pitrs.MinTS(), snapshots, readers); err != nil {
 			return err
 		}
 	}
@@ -539,59 +547,17 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		end := compacted.GetEnd()
 		c.updateCheckpointGCWaterMark(&end)
 
-		var ckpReader *logtail.CKPReader
-		if ckpReader, err = c.getCkpReader(ctx, compacted); err != nil {
-			logutil.Error(
-				"GC-REPLAY-COLLECT-ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Error(err),
-				zap.String("checkpoint", compacted.String()),
-			)
-			return
-		}
-		var snapshots *logtail.SnapshotInfo
-		snapshots, err = c.GetSnapshotsLocked()
-		if err != nil {
-			logutil.Error(
-				"GC-REPLAY-GET-SNAPSHOT_ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Duration("duration", time.Since(start)),
-				zap.String("checkpoint", compacted.String()),
-				zap.Error(err),
-			)
-			return
-		}
 		_, sarg, _ := fault.TriggerFault("replay error UT")
 		if sarg != "" {
 			err = moerr.NewInternalErrorNoCtxf("GC-REPLAY-GET-CHECKPOINT-DATA-ERROR %s", sarg)
 			return err
 		}
-		var ckpBatch *batch.Batch
-		if ckpBatch, err = ckpReader.GetCheckpointData(ctx); err != nil {
-			logutil.Error(
-				"GC-REPLAY-GET-CHECKPOINT-DATA_ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Duration("duration", time.Since(start)),
-				zap.String("checkpoint", compacted.String()),
-				zap.Error(err),
-			)
-			return
-		}
-		defer ckpBatch.Clean(engine.CheckpointAllocator)
-		logtail.FillUsageBatOfCompacted(
-			ctx,
-			c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo),
-			ckpBatch,
-			c.mutation.snapshotMeta,
-			snapshots,
-			pitrs,
-			0)
+		c.updateSnapshotSizesLocked(ctx, compacted, c.tableSnapshots(snapshots, pitrs))
 		logutil.Info(
 			"GC-REPLAY-COLLECT-SNAPSHOT-SIZE",
 			zap.String("task", c.TaskNameLocked()),
 			zap.Duration("duration", time.Since(start)),
 			zap.String("checkpoint", compacted.String()),
-			zap.Int("count", ckpBatch.RowCount()),
 		)
 	}
 	return
@@ -928,9 +894,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	ctx context.Context,
 	checkpointLowWaterMark *types.TS,
 	memoryBuffer *batch.FreeList,
-	snapshots *logtail.SnapshotInfo,
-	pitrs *logtail.PitrInfo,
-	gcFileCount int,
+	tables *logtail.TableSnapshots,
 ) (err error) {
 	mergeStart := time.Now()
 	defer func() {
@@ -963,13 +927,10 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		ckpMaxEnd         types.TS
 		toMergeCheckpoint []*checkpoint.CheckpointEntry
 		extraErrMsg       string
-		newCkpData        *batch.Batch
+		rows              int
 	)
 
 	defer func() {
-		if newCkpData != nil {
-			newCkpData.Clean(engine.CheckpointAllocator)
-		}
 		logger := logutil.Info
 		if err != nil {
 			logger = logutil.Error
@@ -1041,7 +1002,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	}
 	defer bf.Free()
 
-	if deleteFiles, tmpNewFiles, newCkp, newCkpData, err = MergeCheckpoint(
+	if deleteFiles, tmpNewFiles, newCkp, rows, err = MergeCheckpoint(
 		ctx,
 		c.TaskNameLocked(),
 		c.sid,
@@ -1059,14 +1020,6 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	// Record checkpoint merge metrics
 	v2.GCCheckpointMergedCounter.Add(float64(len(toMergeCheckpoint)))
 
-	logtail.FillUsageBatOfCompacted(
-		ctx,
-		c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo),
-		newCkpData,
-		c.mutation.snapshotMeta,
-		snapshots,
-		pitrs,
-		gcFileCount)
 	if newCkp == nil {
 		logutil.Warn("GC-PANIC-NEW-CHECKPOINT-EMPTY",
 			zap.String("task", c.TaskNameLocked()))
@@ -1074,9 +1027,8 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	}
 
 	// Record checkpoint row count metrics
-	if newCkpData != nil {
-		v2.GCCheckpointRowsMergedCounter.Add(float64(newCkpData.RowCount()))
-	}
+	v2.GCCheckpointRowsMergedCounter.Add(float64(rows))
+	c.updateSnapshotSizesLocked(ctx, newCkp, tables)
 	newFiles := tmpNewFiles
 	for _, stats := range c.GetScannedWindowLocked().files {
 		newFiles = append(newFiles, stats.ObjectName().String())
@@ -1168,6 +1120,18 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		}
 	}
 	return nil
+}
+
+// updateSnapshotSizesLocked updates the sizes that SHOW ACCOUNTS reports. If this
+// fails, the old ones are reported until the next GC.
+func (c *checkpointCleaner) updateSnapshotSizesLocked(
+	ctx context.Context, compacted *checkpoint.CheckpointEntry, tables *logtail.TableSnapshots,
+) {
+	location := logtail.CheckpointLocation{Version: compacted.GetVersion(), Location: compacted.GetLocation()}
+	memo := c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo)
+	if err := memo.UpdateSnapshotSizes(ctx, location, tables, c.mp, c.fs); err != nil {
+		logutil.Warn("GC-Snapshot-Size-Failed", zap.String("task", c.TaskNameLocked()), zap.Error(err))
+	}
 }
 
 func (c *checkpointCleaner) getCkpReader(
@@ -1318,8 +1282,9 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 		extraErrMsg = "GetSnapshot failed"
 		return
 	}
+	tables := c.tableSnapshots(snapshots, pitrs)
 	filesToGC, err := c.doGCAgainstGlobalCheckpointLocked(
-		ctx, gckp, snapshots, pitrs, memoryBuffer,
+		ctx, gckp, tables, memoryBuffer,
 	)
 	if err != nil {
 		extraErrMsg = "doGCAgainstGlobalCheckpointLocked failed"
@@ -1373,7 +1338,7 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 		waterMark = scanMark
 	}
 	err = c.mergeCheckpointFilesLocked(
-		ctx, &waterMark, memoryBuffer, snapshots, pitrs, len(filesToGC),
+		ctx, &waterMark, memoryBuffer, tables,
 	)
 	if err != nil {
 		extraErrMsg = fmt.Sprintf("mergeCheckpointFilesLocked %v failed", waterMark.ToString())
@@ -1386,8 +1351,7 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 func (c *checkpointCleaner) doGCAgainstGlobalCheckpointLocked(
 	ctx context.Context,
 	gckp *checkpoint.CheckpointEntry,
-	snapshots *logtail.SnapshotInfo,
-	pitrs *logtail.PitrInfo,
+	tables *logtail.TableSnapshots,
 	memoryBuffer *batch.FreeList,
 ) ([]string, error) {
 	now := time.Now()
@@ -1430,9 +1394,7 @@ func (c *checkpointCleaner) doGCAgainstGlobalCheckpointLocked(
 	if filesToGC, metafile, err = scannedWindow.ExecuteGlobalCheckpointBasedGC(
 		ctx,
 		gckp,
-		snapshots,
-		pitrs,
-		c.mutation.snapshotMeta,
+		tables,
 		iscp,
 		c.checkpointCli,
 		c.syncProtection,
@@ -1486,9 +1448,12 @@ func (c *checkpointCleaner) doGCAgainstGlobalCheckpointLocked(
 	// After:
 	// gcWaterMark: GCKP[t200, t400)
 	now = time.Now()
-	// TODO:
 	c.updateGCWaterMark(gckp)
-	c.mutation.snapshotMeta.MergeTableInfo(snapshots, pitrs)
+	if pruneErr := tables.PruneDroppedTables(ctx, c.GetScanWaterMark().GetEnd()); pruneErr != nil {
+		// The next run does it. The files must be deleted now: a later scan does
+		// not find them again.
+		logutil.Warn("GC-Prune-Dropped-Tables-Failed", zap.String("task", c.TaskNameLocked()), zap.Error(pruneErr))
+	}
 	mergeDuration = time.Since(now)
 	// Record merge table duration (different from merge checkpoint duration)
 	v2.GCMergeTableDurationHistogram.Observe(mergeDuration.Seconds())
@@ -1606,6 +1571,7 @@ func (c *checkpointCleaner) DoCheck(ctx context.Context) error {
 		return err
 	}
 
+	tables := c.tableSnapshots(snapshots, pitr)
 	mergeWindow := c.GetScannedWindowLocked().Clone()
 	defer mergeWindow.Close()
 	logutil.Info(
@@ -1620,9 +1586,7 @@ func (c *checkpointCleaner) DoCheck(ctx context.Context) error {
 	if _, _, err = mergeWindow.ExecuteGlobalCheckpointBasedGC(
 		c.ctx,
 		gCkp,
-		snapshots,
-		pitr,
-		c.mutation.snapshotMeta,
+		tables,
 		iscp,
 		c.checkpointCli,
 		c.syncProtection,
@@ -1645,9 +1609,7 @@ func (c *checkpointCleaner) DoCheck(ctx context.Context) error {
 	if _, _, err = debugWindow.ExecuteGlobalCheckpointBasedGC(
 		c.ctx,
 		gCkp,
-		snapshots,
-		pitr,
-		c.mutation.snapshotMeta,
+		tables,
 		iscp,
 		c.checkpointCli,
 		c.syncProtection,
@@ -1732,13 +1694,15 @@ func (c *checkpointCleaner) DoCheck(ctx context.Context) error {
 		return err
 	}
 
-	tableSnapshots := c.mutation.snapshotMeta.TableSnapshots(snapshots, pitr)
-	for name, tables := range ickpObjects {
-		for _, entry := range tables {
+	for name, entries := range ickpObjects {
+		for _, entry := range entries {
 			if cptCkpObjects[name] != nil {
 				continue
 			}
-			sp, bound := tableSnapshots.Get(entry.table)
+			sp, bound, err := tables.Get(c.ctx, entry.db, entry.table)
+			if err != nil {
+				return err
+			}
 			if logtail.ObjectIsSnapshotRefers(
 				entry.stats, bound, &entry.createTS, &entry.dropTS, sp,
 			) {
@@ -2327,10 +2291,14 @@ func (c *checkpointCleaner) decideUnpublishedObjectCleanup(
 		return ioutil.RetryUnpublishedObjectCleanup, err
 	}
 	tables := c.checkpointCli.GetCatalog()
-	db, err := tables.GetDatabaseByID(object.DBID)
-	if err != nil {
+	db, err := tables.OpenDatabase(c.ctx, object.DBID)
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 		return ioutil.DeleteUnpublishedObject, nil
 	}
+	if err != nil {
+		return ioutil.RetryUnpublishedObjectCleanup, err
+	}
+	defer db.Unpin()
 	table, err := tables.OpenTable(c.ctx, db, db.GetTenantID(), "", object.TableID, types.TS{})
 	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 		return ioutil.DeleteUnpublishedObject, nil
@@ -2475,9 +2443,18 @@ func (c *checkpointCleaner) tryScanLocked(
 
 	var window *GCWindow
 	var tmpNewFiles []string
-	if window, tmpNewFiles, err = c.scanCheckpointsLocked(
-		ctx, candidates, memoryBuffer,
-	); err != nil {
+	window, tmpNewFiles, err = c.scanCheckpointsLocked(ctx, candidates, memoryBuffer)
+	if errors.Is(err, logtail.ErrNotFlushed) {
+		// Only the last checkpoint can have rows that are not flushed. It is left
+		// to the next run. If it is another one, the second scan fails too.
+		last := len(candidates) - 1
+		logutil.Info("GC-SCAN-LATER", zap.String("checkpoint", candidates[last].String()))
+		if candidates = candidates[:last]; last == 0 {
+			return nil, tryGC
+		}
+		window, tmpNewFiles, err = c.scanCheckpointsLocked(ctx, candidates, memoryBuffer)
+	}
+	if err != nil {
 		logutil.Error(
 			"GC-SCAN-WINDOW-ERROR",
 			zap.Error(err),
@@ -2982,10 +2959,28 @@ func (c *checkpointCleaner) GetSnapshotsLocked() (*logtail.SnapshotInfo, error) 
 	return c.mutation.snapshotMeta.GetSnapshot(c.ctx, c.sid, c.fs, c.mp, c.mutation.backupProtectionSnapshot.points...)
 }
 
-func (c *checkpointCleaner) GetTablePK(tid uint64) string {
-	c.mutation.Lock()
-	defer c.mutation.Unlock()
-	return c.mutation.snapshotMeta.GetTablePK(tid)
+// tableSnapshots returns the lookup for one GC run. It reads live tables as of
+// the scan watermark: that is what snapshotMeta has, and the last checkpoint can be
+// newer.
+func (c *checkpointCleaner) tableSnapshots(snapshots *logtail.SnapshotInfo, pitrs *logtail.PitrInfo) *logtail.TableSnapshots {
+	var scan logtail.ScanMoTables
+	return c.mutation.snapshotMeta.TableSnapshots(snapshots, pitrs, func(
+		ctx context.Context, columns []uint16, visit func(*batch.Batch, int) error,
+	) error {
+		if scan == nil {
+			watermark := c.GetScanWaterMark()
+			if watermark == nil {
+				return moerr.NewInternalError(ctx, "GC cannot read the tables before the first scan")
+			}
+			end := watermark.GetEnd()
+			checkpoints := c.checkpointCli.CheckpointsUpTo(end)
+			if len(checkpoints) == 0 {
+				return moerr.NewInternalErrorf(ctx, "GC cannot read the tables at %s: no checkpoints up to there", end.ToString())
+			}
+			scan = logtail.NewScanMoTables(checkpoints, end, c.fs, c.mp)
+		}
+		return scan(ctx, columns, visit)
+	})
 }
 
 func (c *checkpointCleaner) ISCPTables() (map[uint64]types.TS, error) {
@@ -3001,5 +2996,9 @@ func (c *checkpointCleaner) GetDetails(ctx context.Context) (map[uint32]*TableSt
 		return nil, nil
 	}
 	window := scan.Clone()
-	return window.Details(ctx, c.mutation.snapshotMeta, c.mp)
+	defer window.Close()
+	c.mutation.Lock()
+	tables := c.tableSnapshots(logtail.NewSnapshotInfo(), logtail.NewPitrInfo())
+	c.mutation.Unlock()
+	return window.Details(ctx, tables, c.mp)
 }

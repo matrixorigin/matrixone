@@ -115,7 +115,23 @@ func checkBlockedFilterMembership[T blockedFilterKey](t *testing.T, mp *mpool.MP
 		}
 	}
 	result := make([]uint8, len(values))
-	require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, oid, probe, null), result))
+	vec := blockedFilterVector(t, mp, oid, probe, null)
+	require.True(t, f.TestFixedVectorInto(vec, result))
+	// Cross chunk boundaries, with both NULLs and non-NULLs and high bits set.
+	rows := []int64{0, 1, 2, 3, 4, 5}
+	for i := 7; i < len(probe); i += 3 {
+		rows = append(rows, int64(i))
+	}
+	selected := make([]uint8, len(rows)+1)
+	selected[len(rows)] = 9
+	require.True(t, f.TestSelectedInto(vec, rows, selected))
+	for i, row := range rows {
+		require.Equal(t, result[row], selected[i])
+	}
+	require.EqualValues(t, 9, selected[len(rows)])
+	require.False(t, f.TestSelectedInto(vec, rows, selected[:len(rows)-1]))
+	require.False(t, f.TestSelectedInto(vec, []int64{-1}, selected))
+	require.False(t, f.TestSelectedInto(vec, []int64{int64(vec.Length())}, selected))
 	added := make(map[T]bool)
 	for i, v := range values {
 		if null(i) {
@@ -219,6 +235,7 @@ func TestBlockedFilterVectorForms(t *testing.T) {
 	t.Cleanup(func() { present.Free(mp) })
 	require.True(t, f.AddVector(present))
 	result := []uint8{9, 9, 9, 9}
+	require.False(t, f.TestSelectedInto(present, []int64{0}, result))
 	require.True(t, f.TestFixedVectorInto(present, result))
 	require.Equal(t, []uint8{1, 1, 1, 9}, result, "a constant covers its logical rows only")
 
