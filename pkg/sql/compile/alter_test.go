@@ -534,6 +534,19 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalOnlyGenerationInExplicitTx
 	require.False(t, lineagePlan.preserveHistoricalSource)
 	require.True(t, lineagePlan.scopedReplacement)
 	require.Equal(t, []string{lineageProbeSQL(oldTableID), lineageProbeSQL(parentTableID)}, spyExec.executedSQLs)
+
+	// A real change during the wait must stop publication before either
+	// the successor edge or its protection snapshot is written.
+	require.NotNil(t, lineagePlan.physicalSource)
+	lockedRead := fmt.Sprintf(lineageMetadataSQL+" where table_id = %d", oldTableID)
+	spyExec.results[lockedRead] = newAlterLineageMetadataResult(
+		t, c.proc.Mp(), []uint64{oldTableID}, []uint64{parentTableID}, []int64{cloneTS + 1},
+		[]uint64{uint64(catalog.System_Account)}, []string{databranchutils.AlterLineageLevel}, []bool{false},
+	)
+	spyExec.executedSQLs = nil
+	err = c.preserveAlterDataBranchLineage(lineagePlan, lineagePlan.physicalSource, oldTableID, 43, "db", "t")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+	require.Equal(t, []string{lockedRead}, spyExec.executedSQLs)
 }
 
 func TestShouldAdvanceAlterDataBranchLineageSnapshot(t *testing.T) {
