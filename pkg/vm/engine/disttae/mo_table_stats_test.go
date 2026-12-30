@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
@@ -626,5 +627,50 @@ func TestNewTableStatsLogging(t *testing.T) {
 		fields := entries[0].ContextMap()
 		require.EqualValues(t, count, fields["cnt"])
 		require.Equal(t, context.Canceled.Error(), fields["error"])
+	}
+}
+
+// A table that cannot be subscribed, such as a dropped one, has a result too. The
+// task must not wait for it until its time limit.
+func TestAlphaTaskSubscribeError(t *testing.T) {
+	fault.Enable()
+	defer fault.Disable()
+	removeFault, err := objectio.InjectLogging(objectio.FJ_CNSubscribeTableFail, "db", "dropped", 0, true)
+	require.NoError(t, err)
+	defer removeFault()
+
+	eng := &Engine{}
+	require.NoError(t, initMoTableStatsConfig(context.Background(), eng))
+	defer func() { require.NoError(t, eng.Close()) }()
+	d := &eng.dynamicCtx
+	d.launchTask = func(string) {}
+	d.Lock()
+	d.beta.running = true // this test takes the pairs
+	d.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	go func() {
+		for {
+			select {
+			case tbl := <-d.tblQueue:
+				tbl.Done(nil)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	tbls := []tablePair{
+		{valid: true, tbl: 1, dbName: "db", tblName: "dropped"},
+		{valid: true, tbl: 2, onlyUpdateTS: true},
+	}
+	timeout, err := d.alphaTask(ctx, "", tbls, t.Name())
+	require.NoError(t, err)
+	require.False(t, timeout)
+	for _, tbl := range tbls {
+		require.False(t, tbl.valid)
+		require.Nil(t, tbl.errChan, "the list must not keep the queue")
+		require.Nil(t, tbl.pState)
 	}
 }
