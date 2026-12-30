@@ -407,17 +407,10 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 	}
 	scanNode.FilterList = keptFilters
 
-	// fulltext2 INCLUDE/pk prefilter pushdown: when the driving index is a fulltext2 index
-	// WITH INCLUDE columns, peel the WHERE predicates on those INCLUDE columns (and the pk)
-	// out of scanNode.FilterList into the ivfpq-aligned predicate JSON, which fulltext2_search
-	// evaluates against the stored per-doc values inside the WAND walk (bounding the pushed
-	// LIMIT to the filtered set). Reusing buildFilterPredicateJSON keeps this correctness-safe:
-	// it peels only NUMERIC + pk predicates exactly and leaves varchar/others residual (so a
-	// collation-sensitive string filter stays on the existing scan path — no wrong results).
-	// The candidate-limit and pre-filter second-scan decisions below see only the residual
-	// filters, so the second scan is skipped when no residual filter remains; afterwards we
-	// restore allFilters on scanNode so the base-table scan always rechecks live values.
-	allFilters := append([]*plan.Expr(nil), scanNode.FilterList...)
+	// FULLTEXT2 evaluates pushed INCLUDE/PK predicates on index-time values.
+	// Keep all filters on the base scan to recheck live rows during CDC lag.
+	// Only residual filters require a second scan or block candidate limits.
+	residualFilters := scanNode.FilterList
 	var ft2PredsJSON string
 	if len(indexDefs) > 0 && catalog.IsFullText2IndexAlgo(indexDefs[0].IndexAlgo) {
 		if incCols := indexDefIncludedColumnsBestEffort(indexDefs[0]); len(incCols) > 0 {
@@ -425,7 +418,10 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 			preds, serialized, residual, perr := buildFilterPredicateJSON(scanNode.FilterList, scanNode, incCols, pkColName, true)
 			if perr == nil && len(serialized) > 0 {
 				ft2PredsJSON = preds
-				scanNode.FilterList = residual
+				residualFilters = residual
+				if guard := builder.projectSpecialGuards[nodeID]; guard != nil && guard.fulltextPage != nil {
+					guard.fulltextPushedFilters = serialized
+				}
 			}
 		}
 	}
@@ -435,28 +431,7 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 	// documents that belong to the final top page, so leave those inputs
 	// unbounded until a joint top-k implementation exists.
 	limitExpr := builder.buildFullTextCandidateLimit(
-		scanNode, wrappedMatchFilters, ft_filters, paginationLimit, paginationOffset)
-
-	// Determine join structure based on whether residual non-fulltext filters remain.
-	// When filters remain, use pre-filter pushdown (nested JOIN + runtime filter)
-	// to reduce the number of doc_ids that fulltext_index_scan must process.
-	pushdownEnabled := len(scanNode.FilterList) > 0
-	if pushdownEnabled && types.T(pkType.Id).IsInteger() &&
-		!localProtocolEnablesSortedMembershipFilter(
-			builder.compCtx.GetProcess().GetService()) {
-		pushdownEnabled = false
-	}
-	if pushdownEnabled {
-		if val, err := builder.compCtx.ResolveVariable("fulltext_bloom_filter_pushdown", true, false); err == nil {
-			if v, ok := val.(int8); ok && v == 0 {
-				pushdownEnabled = false
-			}
-		}
-	}
-
-	// The search evaluates peeled predicates on index-time values, so the base scan
-	// re-checks every filter on current values.
-	scanNode.FilterList = allFilters
+		residualFilters, wrappedMatchFilters, ft_filters, paginationLimit, paginationOffset)
 
 	// buildFullTextIndexScan
 	var last_node_id int32
@@ -628,6 +603,22 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 
 	for i, stream := range projStreams {
 		ret_proj_node_ids[i] = served[stream].nodeID
+	}
+
+	// When residual filters remain, use pre-filter pushdown (nested JOIN + runtime filter)
+	// to reduce the number of doc_ids that fulltext_index_scan must process.
+	pushdownEnabled := len(residualFilters) > 0
+	if pushdownEnabled && types.T(pkType.Id).IsInteger() &&
+		!localProtocolEnablesSortedMembershipFilter(
+			builder.compCtx.GetProcess().GetService()) {
+		pushdownEnabled = false
+	}
+	if pushdownEnabled {
+		if val, err := builder.compCtx.ResolveVariable("fulltext_bloom_filter_pushdown", true, false); err == nil {
+			if v, ok := val.(int8); ok && v == 0 {
+				pushdownEnabled = false
+			}
+		}
 	}
 
 	var joinnodeID int32
@@ -927,9 +918,9 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 // projection, a PK lookup. Only that lookup can stand between us and the TVF.
 // As with implicit LIMIT, a stale index entry removed by the lookup may leave
 // a short page until the fulltext cache refreshes.
-func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node) {
+func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node, pushedFilters []*plan.Expr) {
 	if builder.sqlCalcFoundRows || builder.isForUpdate || builder.qry.StmtType != plan.Query_SELECT ||
-		len(scan.FilterList) != 0 || len(sort.FilterList) != 0 || sort.RankOption != nil ||
+		len(sort.FilterList) != 0 || sort.RankOption != nil ||
 		len(sort.OrderBy) != 1 || sort.OrderBy[0].GetFlag() != plan.OrderBySpec_DESC {
 		return
 	}
@@ -941,7 +932,15 @@ func (builder *QueryBuilder) pushFulltext2ScoreLimit(sort, scan *plan.Node) {
 		return
 	}
 	clearPath := func(n *plan.Node) bool {
-		return n.Limit == nil && n.Offset == nil && n.RankOption == nil && len(n.FilterList) == 0
+		if n.Limit != nil || n.Offset != nil || n.RankOption != nil {
+			return false
+		}
+		// Only the original PK lookup may recheck the exact predicates
+		// already evaluated by the search. Any other filter needs all rows.
+		if n == scan {
+			return slices.Equal(n.FilterList, pushedFilters)
+		}
+		return len(n.FilterList) == 0
 	}
 	inner := builder.qry.Nodes[project.Children[0]]
 	if !clearPath(project) || !clearPath(inner) || inner.NodeType != plan.Node_SORT ||
@@ -1031,13 +1030,13 @@ func fulltext2StableTopKScore(args []*plan.Expr) bool {
 }
 
 func (builder *QueryBuilder) buildFullTextCandidateLimit(
-	scanNode *plan.Node,
+	residualFilters []*plan.Expr,
 	wrappedMatchFilters []*plan.Expr,
 	fullTextFilters []*plan.Expr,
 	paginationLimit *plan.Expr,
 	paginationOffset *plan.Expr,
 ) *plan.Expr {
-	if builder.sqlCalcFoundRows || scanNode == nil || len(scanNode.FilterList) != 0 ||
+	if builder.sqlCalcFoundRows || len(residualFilters) != 0 ||
 		len(wrappedMatchFilters) != 0 || len(fullTextFilters) != 1 {
 		return nil
 	}

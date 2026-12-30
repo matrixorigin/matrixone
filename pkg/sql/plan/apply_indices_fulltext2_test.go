@@ -773,6 +773,15 @@ func TestFulltext2ExplicitScoreLimit(t *testing.T) {
 				{"bound bm25", "prepare p from \"" + withPattern("? in bm25 mode") + page + " offset 1\"", -1},
 				{"match", query + " order by " + match + " desc limit 2", 2},
 				{"offset", query + page + " offset 1", 3},
+				{"include", query + " and base_id = '1'" + page, 2},
+				{"include offset", query + " and base_id = '1'" + page + " offset 1", 3},
+				{"pk", query + " and ft.id > '1'" + page, 2},
+				{"pk offset", query + " and ft.id > '1'" + page + " offset 1", 3},
+				{"include implicit", query + " and base_id = '1' limit 2 offset 1", 3},
+				{"pk implicit", query + " and ft.id > '1' limit 2 offset 1", 3},
+				{"include residual", query + " and base_id = '1' and title <> 'excluded'" + page, -1},
+				{"include secondary", query + " and base_id = '1' order by score desc, ft.id limit 2", -1},
+				{"include range", query + " and base_id = '1' and " + match + " > 0.1" + page, -1},
 				{"zero", query + " order by score desc limit 0", 0},
 				{"secondary", query + " order by score desc, ft.id limit 2", -1},
 				{"ascending", query + " order by score asc limit 2", -1},
@@ -830,7 +839,7 @@ func TestFulltext2ExplicitScoreLimit(t *testing.T) {
 					sorts := collectReachableSortNodes(q)
 					require.NotEmpty(t, sorts)
 					require.NotNil(t, sorts[0].Limit)
-					if tc.name == "offset" {
+					if strings.HasSuffix(tc.sql, " offset 1") {
 						require.Equal(t, uint64(2), sorts[0].Limit.GetLit().GetU64Val())
 						require.Equal(t, uint64(1), sorts[0].Offset.GetLit().GetU64Val())
 					}
@@ -975,6 +984,24 @@ func TestFulltext2NonCoveredRestoresIncludeFilter(t *testing.T) {
 		require.Equal(t, 1, joins, "must not add a second pre-filter join when no residual filter remains")
 		require.Len(t, tableScans, 1)
 		require.Len(t, tableScans[0].FilterList, 1, "base table scan must re-check peeled INCLUDE filter on current values")
+	})
+
+	t.Run("include_and_pk_score_page", func(t *testing.T) {
+		const match = "match(title, body) against('hello' in boolean mode)"
+		sql := "select ft.id, ft.title, " + match + " as score from ft where " + match +
+			" and base_id = '1' and ft.id > '1' order by score desc limit 2 offset 1"
+		p, err := runOneStmt(newFulltext2ScoreOptimizer(), t, sql)
+		require.NoError(t, err)
+		tableScans, ftScans, joins := collect(p.GetQuery())
+		require.Len(t, ftScans, 1)
+		require.Len(t, ftScans[0].TblFuncExprList, 4)
+		preds := ftScans[0].TblFuncExprList[3].GetLit().GetSval()
+		require.Contains(t, preds, `"col":0`)
+		require.Contains(t, preds, `"col":-1`)
+		require.Equal(t, uint64(3), ftScans[0].Limit.GetLit().GetU64Val())
+		require.Equal(t, 1, joins)
+		require.Len(t, tableScans, 1)
+		require.Len(t, tableScans[0].FilterList, 2, "the lookup must recheck both pushed filters")
 	})
 
 	t.Run("include_plus_residual_non_covered_rechecks_all_filters", func(t *testing.T) {
