@@ -277,16 +277,6 @@ func ceilDecimal64(x types.Decimal64, digits int64, scale int32, isConst bool) t
 	return x.Ceil(scale, int32(digits), isConst)
 }
 
-func ceilDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool) types.Decimal128 {
-	if digits > 39 {
-		digits = 39
-	}
-	if digits < -38 {
-		digits = -38
-	}
-	return x.Ceil(scale, int32(digits), isConst)
-}
-
 func CeilDecimal64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	scale := ivecs[0].GetType().Scale
 	if len(ivecs) > 1 {
@@ -302,17 +292,102 @@ func CeilDecimal64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, 
 }
 
 func CeilDecimal128(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
-	scale := ivecs[0].GetType().Scale
+	return directedRoundDecimal128("ceil", true, ivecs, result, proc, length)
+}
+
+// directedRoundDecimal128 rounds in units of the requested quantum, then
+// encodes the answer in the bound result type. It never builds the rounded
+// coefficient at input scale, where a carry can exceed the result's needs.
+func directedRoundDecimal128(name string, up bool, ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	digits := int64(0)
 	if len(ivecs) > 1 {
-		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && digit[0] <= int64(scale)-38 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal128", "ceil(decimal128(38,%v),%v)", scale, digit[0])
+		arg := ivecs[1]
+		if !arg.IsConst() || arg.IsConstNull() || arg.GetType().Oid != types.T_int64 {
+			return moerr.NewInvalidArg(proc.Ctx, fmt.Sprintf("the second argument of the %s", name), "not const")
+		}
+		if length == 0 {
+			return nil
+		}
+		digits = vector.MustFixedColWithTypeCheck[int64](arg)[0]
+	}
+	scale := int64(ivecs[0].GetType().Scale)
+	if digits >= scale {
+		return opUnaryFixedToFixed[types.Decimal128, types.Decimal128](ivecs, result, proc, length, func(x types.Decimal128) types.Decimal128 {
+			return x
+		})
+	}
+
+	out := result.GetResultVector().GetType()
+	width, outScale := int64(out.Width), int64(out.Scale)
+	one := types.Decimal128{B0_63: 1}
+	zero := types.Decimal128{}
+	outOfRange := func() error {
+		return moerr.NewOutOfRangef(proc.Ctx, "decimal128", "%s(decimal128(38,%v),%v)", name, scale, digits)
+	}
+
+	// For k = scale-digits > 38 even a physical int128 magnitude is
+	// smaller than the divisor. For k == 38, divide exactly: a physical
+	// int128 (unlike a valid SQL DECIMAL(38)) can have magnitude >= 10^38.
+	var divisor types.Decimal128
+	if digits >= scale-38 {
+		var err error
+		if divisor, err = one.Scale(int32(scale - digits)); err != nil {
+			return err
 		}
 	}
-	cb := func(x types.Decimal128, digits int64) types.Decimal128 {
-		return ceilDecimal128(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
+	// The binder guarantees outScale >= digits when rounding changes the
+	// scale. An exponent >= width cannot encode any nonzero quantum.
+	// Check the bound before subtracting, even for INT64_MIN.
+	var multiplier, limit types.Decimal128
+	if digits > outScale-width && digits <= outScale {
+		exponent := outScale - digits
+		var err error
+		if multiplier, err = one.Scale(int32(exponent)); err != nil {
+			return err
+		}
+		if limit, err = one.Scale(int32(width - exponent)); err != nil {
+			return err
+		}
 	}
-	return generalMathMulti("ceil", ivecs, result, proc, length, cb)
+
+	return opUnaryFixedToFixedWithErrorCheck[types.Decimal128, types.Decimal128](ivecs, result, proc, length, func(x types.Decimal128) (types.Decimal128, error) {
+		negative := x.Sign()
+		away := up != negative
+		var quotient types.Decimal128
+		remainder := x
+		if divisor != zero {
+			if negative {
+				x = x.Minus() // unsigned magnitude, including the signed minimum
+			}
+			var err error
+			quotient, remainder, err = x.Div128TruncQuoRem(divisor)
+			if err != nil {
+				return zero, err
+			}
+		}
+		if away && remainder != zero {
+			var err error
+			if quotient, err = quotient.Add128(one); err != nil {
+				return zero, outOfRange()
+			}
+		}
+		if quotient == zero {
+			return zero, nil
+		}
+		if !quotient.Less(limit) {
+			return zero, outOfRange()
+		}
+		if multiplier != one {
+			var err error
+			if quotient, err = quotient.Mul128(multiplier); err != nil {
+				return zero, outOfRange()
+			}
+		}
+		if negative {
+			quotient = quotient.Minus()
+		}
+		return quotient, nil
+	})
 }
 
 func ceilDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {
@@ -442,16 +517,6 @@ func floorDecimal64(x types.Decimal64, digits int64, scale int32, isConst bool) 
 	return x.Floor(scale, int32(digits), isConst)
 }
 
-func floorDecimal128(x types.Decimal128, digits int64, scale int32, isConst bool) types.Decimal128 {
-	if digits > 39 {
-		digits = 39
-	}
-	if digits < -38 {
-		digits = -38
-	}
-	return x.Floor(scale, int32(digits), isConst)
-}
-
 func FloorDecimal64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	scale := ivecs[0].GetType().Scale
 	if len(ivecs) > 1 {
@@ -468,18 +533,7 @@ func FloorDecimal64(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 }
 
 func FloorDecimal128(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
-	scale := ivecs[0].GetType().Scale
-	if len(ivecs) > 1 {
-		digit := vector.MustFixedColWithTypeCheck[int64](ivecs[1])
-		if len(digit) > 0 && digit[0] <= int64(scale)-38 {
-			return moerr.NewOutOfRangef(proc.Ctx, "decimal128", "floor(decimal128(38,%v),%v)", scale, digit[0])
-		}
-	}
-	cb := func(x types.Decimal128, digits int64) types.Decimal128 {
-		return floorDecimal128(x, digits, scale, result.GetResultVector().GetType().Scale != scale)
-	}
-
-	return generalMathMulti("floor", ivecs, result, proc, length, cb)
+	return directedRoundDecimal128("floor", false, ivecs, result, proc, length)
 }
 
 func floorDecimal256(x types.Decimal256, digits int64, scale int32, isConst bool) types.Decimal256 {

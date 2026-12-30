@@ -592,6 +592,8 @@ func TestCeil(t *testing.T) {
 }
 
 func TestCeilDecimal128RequestedScale(t *testing.T) {
+	proc := testutil.NewPlanProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	decimalType := types.New(types.T_decimal128, 38, 20)
 	for _, tc := range []struct {
 		name   string
@@ -616,11 +618,15 @@ func TestCeilDecimal128RequestedScale(t *testing.T) {
 			require.NoError(t, err)
 			want, err := types.ParseDecimal128(tc.want, decimalType.Width, decimalType.Scale)
 			require.NoError(t, err)
-			got := ceilDecimal128(input, tc.digits, decimalType.Scale, false)
+			fn := CeilDecimal128
 			if tc.floor {
-				got = floorDecimal128(input, tc.digits, decimalType.Scale, false)
+				fn = FloorDecimal128
 			}
-			require.Equal(t, want, got)
+			checkFunction(t, proc, fn,
+				NewFunctionTestResult(decimalType, false, []types.Decimal128{want}, nil),
+				NewFunctionTestInput(decimalType, []types.Decimal128{input}, nil),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{tc.digits}, nil),
+			)
 		})
 	}
 }
@@ -727,10 +733,20 @@ func TestFloorDecimal128Int64ScaleBoundary(t *testing.T) {
 	}
 
 	for _, digits := range []int64{-18, -2147483649} {
+		t.Run(fmt.Sprintf("zero/%d", digits), func(t *testing.T) {
+			checkFunction(t, proc, FloorDecimal128,
+				NewFunctionTestResult(decimalType, false, []types.Decimal128{{}}, nil),
+				NewFunctionTestInput(decimalType, []types.Decimal128{positive}, nil),
+				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{digits}, nil),
+			)
+		})
+	}
+
+	for _, digits := range []int64{-18, -2147483649} {
 		t.Run(fmt.Sprintf("overflow/%d", digits), func(t *testing.T) {
 			testCase := NewFunctionTestCase(proc,
 				[]FunctionTestInput{
-					NewFunctionTestInput(decimalType, []types.Decimal128{positive}, []bool{false}),
+					NewFunctionTestInput(decimalType, []types.Decimal128{negative}, []bool{false}),
 					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{digits}, []bool{false}),
 				},
 				NewFunctionTestResult(decimalType, true, nil, nil),
@@ -748,6 +764,113 @@ func TestFloorDecimal128Int64ScaleBoundary(t *testing.T) {
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
 			require.Contains(t, err.Error(), fmt.Sprintf("floor(decimal128(38,20),%d)", digits), err)
 		})
+	}
+}
+
+func TestDirectedRoundDecimal128Exact(t *testing.T) {
+	proc := testutil.NewPlanProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
+
+	pow10 := func(n int64) *big.Int {
+		return new(big.Int).Exp(big.NewInt(10), big.NewInt(n), nil)
+	}
+	// Compute the SQL answer as a rational, using Euclidean division for
+	// floor and -floor(-x) for ceiling. No MatrixOne decimal math is used.
+	oracle := func(x *big.Rat, digits int64, width, scale int32, up bool) (*big.Int, bool) {
+		y := new(big.Rat).Set(x)
+		if digits <= 80 {
+			if digits < -80 {
+				// The grid is wider than the entire fixture's domain;
+				// a nonzero answer would exceed every fixture result width.
+				return new(big.Int), x.Sign() == 0 || up == (x.Sign() < 0)
+			}
+			grid := new(big.Rat).SetInt(pow10(max(digits, -digits)))
+			if digits > 0 {
+				grid.Inv(grid)
+			}
+			y.Quo(y, grid)
+			if up {
+				y.Neg(y)
+			}
+			index := new(big.Int).Div(y.Num(), y.Denom())
+			if up {
+				index.Neg(index)
+			}
+			y.Mul(new(big.Rat).SetInt(index), grid)
+		}
+		y.Mul(y, new(big.Rat).SetInt(pow10(int64(scale))))
+		return y.Num(), y.IsInt() && new(big.Int).Abs(y.Num()).Cmp(pow10(int64(width))) < 0
+	}
+	cases := []struct {
+		scale int32
+		value string
+	}{
+		{0, "9007199254740993"},
+		{0, "99999999999999999999999999999999999999"},
+		{20, "1.00000000000000000001"},
+		{30, "1.25"},
+		{30, "99999999.999999999999999999999999999999"},
+		{30, "9999999.999999999999999999999999999999"},
+		{30, "10000000"},
+		{30, "10000000.000000000000000000000000000001"},
+		{38, "0.00000000000000000000000000000000000001"},
+		{38, "0"},
+	}
+	for _, tc := range cases {
+		input := types.New(types.T_decimal128, 38, tc.scale)
+		for _, sign := range []string{"", "-"} {
+			value := sign + tc.value
+			rational, ok := new(big.Rat).SetString(value)
+			require.True(t, ok, value)
+			coefficient, err := types.ParseDecimal128(value, input.Width, input.Scale)
+			require.NoError(t, err)
+			for _, d := range []int64{math.MinInt64, -2147483649, -38, -37, int64(tc.scale) - 39, int64(tc.scale) - 38, int64(tc.scale) - 37, -1, 0, 1, int64(tc.scale) - 1, int64(tc.scale), int64(tc.scale) + 1, 39, 40, math.MaxInt32 + 1, 1 << 32, math.MaxInt64} {
+				literalScale := int32(max(int64(0), min(d, int64(tc.scale))))
+				legacyWidth := int32(38)
+				if d < int64(tc.scale) {
+					legacyWidth = min(int32(38), 39-tc.scale+literalScale)
+				}
+				literalWidth := min(int32(38), max(legacyWidth, 1-int32(max(min(d, 0), -38))))
+				for _, out := range [...]types.Type{
+					input, // runtime constant with a retained result scale
+					types.New(types.T_decimal128, literalWidth, literalScale),
+					types.New(types.T_decimal128, legacyWidth, literalScale),
+				} {
+					for _, up := range [...]bool{false, true} {
+						fn := FloorDecimal128
+						if up {
+							fn = CeilDecimal128
+						}
+						want, fits := oracle(rational, d, out.Width, out.Scale, up)
+						func() {
+							testCase := NewFunctionTestCase(proc,
+								[]FunctionTestInput{
+									NewFunctionTestInput(input, []types.Decimal128{coefficient}, nil),
+									NewFunctionTestConstInput(types.T_int64.ToType(), []int64{d}, nil),
+								},
+								NewFunctionTestResult(out, false, []types.Decimal128{{}}, nil),
+								fn)
+							defer testCase.Free()
+							require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
+							err := fn(testCase.parameters, testCase.result, proc, testCase.fnLength)
+							tag := fmt.Sprintf("x=%s (38,%d), d=%d, out=(%d,%d), ceil=%t", value, tc.scale, d, out.Width, out.Scale, up)
+							if !fits {
+								require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "%s: %v", tag, err)
+								return
+							}
+							require.NoError(t, err, tag)
+							got := vector.MustFixedColNoTypeCheck[types.Decimal128](testCase.result.GetResultVector())[0]
+							actual := new(big.Int).SetUint64(got.B64_127)
+							actual.Lsh(actual, 64).Add(actual, new(big.Int).SetUint64(got.B0_63))
+							if got.B64_127>>63 != 0 {
+								actual.Sub(actual, new(big.Int).Lsh(big.NewInt(1), 128))
+							}
+							require.Equal(t, want.String(), actual.String(), tag)
+						}()
+					}
+				}
+			}
+		}
 	}
 }
 
