@@ -288,7 +288,7 @@ select id from vec_pred where v in (cast(cast(unhex('0200c07f00000000') as blob)
 select id from vec_pred where v = cast('[1,0]' as vecf32(2)) and v in (cast('[1,-0]' as vecf32(2)), cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2))) order by id;
 select id from vec_pred where v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) and v in (cast('[1,-0]' as vecf32(2)), cast('[2,1]' as vecf32(2))) order by id;
 select id from vec_pred where v = cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)) or v = cast('[1,0]' as vecf32(2)) order by id;
-select id from vec_pred where v not in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) order by id;
+select id from vec_pred where not (v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2)))) order by id;
 delete from vec_pred where v = cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)) or v = cast('[2,1]' as vecf32(2));
 select id from vec_pred order by id;
 delete from vec_pred where v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) and v = cast('[1,-0]' as vecf32(2));

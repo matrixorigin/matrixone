@@ -647,7 +647,7 @@ select id from vec_pred where v = cast(cast(unhex('0200c07f00000000') as blob) a
 id
 3
 4
-select id from vec_pred where v not in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) order by id;
+select id from vec_pred where not (v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2)))) order by id;
 id
 1
 2
