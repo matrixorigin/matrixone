@@ -16,10 +16,15 @@ package compile
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
@@ -55,10 +60,22 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 		distributed      bool
 		extraBuild       bool
 		shuffle          bool
+		existingMerges   int
+		nestedJoin       bool
+		wantBuildEnds    int
+		exerciseSenders  bool
 	}{
 		{name: "remote_probe_local_sink", probes: []engine.Node{remote}, sink: true, wantLocal: true, wantRemoteInputs: 1},
 		{name: "local_parallel_probe_local_sink", probes: []engine.Node{scopeNodeWithMcpu(local, 4)}, sink: true, wantLocal: true, preserveProbe: true},
 		{name: "remote_probe_and_build", probes: []engine.Node{remote}, build: remote, preserveProbe: true},
+		{name: "remote_parallel_build", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(remote, 2), preserveProbe: true, wantBuildEnds: 2, exerciseSenders: true},
+		{name: "remote_parallel_group_build", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(remote, 2), preserveProbe: true, existingMerges: 1, wantBuildEnds: 2},
+		{name: "remote_nested_join_build", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(remote, 2), preserveProbe: true, existingMerges: 1, nestedJoin: true, wantBuildEnds: 2},
+		{name: "remote_nested_join_build_from_coordinator", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(local, 2), preserveProbe: true, existingMerges: 1, nestedJoin: true, wantBuildEnds: 1},
+		{name: "remote_nested_group_build", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(remote, 2), preserveProbe: true, existingMerges: 2, wantBuildEnds: 2},
+		{name: "remote_probe_builds_from_coordinator", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(local, 2), preserveProbe: true, existingMerges: 1, wantBuildEnds: 1},
+		{name: "remote_probe_builds_from_third_cn", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(peer, 2), preserveProbe: true, existingMerges: 1, wantBuildEnds: 1},
+		{name: "local_parallel_build", probes: []engine.Node{scopeNodeWithMcpu(local, 3)}, build: scopeNodeWithMcpu(local, 2), wantLocal: true, preserveProbe: true, wantBuildEnds: 2},
 		{name: "local_probe_remote_build", probes: []engine.Node{local}, build: remote, wantLocal: true, preserveProbe: true, wantRemoteInputs: 1},
 		{name: "forced_single_cn_full_outer", probes: []engine.Node{local, remote}, build: remote, fullOuter: true, wantLocal: true, wantRemoteInputs: 2},
 		{name: "remote_probe_local_window", probes: []engine.Node{remote}, build: local, windowBuild: true, wantLocal: true, wantRemoteInputs: 1},
@@ -152,6 +169,25 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 				}
 			}
 			builds := []*Scope{build}
+			if tc.existingMerges > 0 {
+				group := &plan.Node{NodeType: plan.Node_AGG, GroupBy: []*plan.Expr{col(0)}, ProjectList: []*plan.Expr{col(0)}}
+				builds = c.compileMergeGroup(group, builds, []*plan.Node{right}, tc.existingMerges == 2)
+				build = builds[0]
+				if tc.nestedJoin {
+					inner := newShuffleJoinTestNode(1)
+					inner.Stats.HashmapStats.Shuffle = false
+					inner.ProjectList = []*plan.Expr{col(0)}
+					inner.SendMsgList[0].MsgTag = 2
+					builds = c.compileJoin(inner, group, right, builds, []*Scope{newScan(scopeNodeWithMcpu(remote, 2))})
+					require.Len(t, builds, 1)
+					require.Same(t, build, builds[0])
+					require.IsType(t, &hashjoin.HashJoin{}, build.RootOp)
+					require.Len(t, build.PreScopes, 2)
+					require.IsType(t, &hashbuild.HashBuild{}, build.PreScopes[1].RootOp)
+					require.Len(t, build.Proc.Reg.MergeReceivers, 1)
+					right = inner
+				}
+			}
 			if tc.extraBuild {
 				extra = newScan(remote)
 				builds = append(builds, extra)
@@ -187,6 +223,9 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 				}
 			}
 			require.Equal(t, 1, buildCount)
+			if tc.wantBuildEnds > 0 {
+				checkSingleProbeBroadcastEdges(t, c, stage, tc.build, tc.existingMerges, tc.wantBuildEnds, tc.exerciseSenders)
+			}
 			if tc.sink {
 				require.IsType(t, &merge.Merge{}, build.RootOp.GetOperatorBase().GetChildren(0))
 			}
@@ -211,6 +250,254 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 			require.Equal(t, tc.wantRemoteInputs, remoteInputs)
 		})
 	}
+}
+
+func checkSingleProbeBroadcastEdges(t *testing.T, c *Compile, probe *Scope, buildNode engine.Node, existingMerges, wantBuildEnds int, exerciseSenders bool) {
+	t.Helper()
+	if probe.ipAddrMatch(c.addr) {
+		build := probe.PreScopes[0]
+		scan := build.PreScopes[0]
+		edge := build.Proc.Reg.MergeReceivers[0]
+		require.Same(t, edge, scan.RootOp.(*connector.Connector).Reg)
+		require.Equal(t, wantBuildEnds, edge.NilBatchCnt)
+		return
+	}
+
+	coordinator := c.newMergeScope([]*Scope{probe})
+	t.Cleanup(func() {
+		coordinator.PreScopes = nil // The enclosing test owns probe.
+		coordinator.release()
+	})
+	require.Equal(t, 1, coordinator.Proc.Reg.MergeReceivers[0].NilBatchCnt, "coordinator receives one RPC stream")
+	require.Same(t, coordinator.Proc.Reg.MergeReceivers[0], probe.RootOp.(*connector.Connector).Reg)
+	counts := map[string]uint32{probe.NodeInfo.Addr: 1}
+	if buildNode.Addr != probe.NodeInfo.Addr {
+		counts[buildNode.Addr] = 1
+	}
+	require.Equal(t, counts, collectRemoteFragmentCounts([]*Scope{coordinator}, c.addr))
+
+	shipped, withoutOutput := getScopeForRemoteRunEncoding(probe)
+	require.False(t, withoutOutput)
+	wire, err := encodeScope(shipped)
+	require.NoError(t, err)
+
+	decode := func(t *testing.T, proc *process.Process) (*Scope, *Scope, *Scope, *process.WaitRegister) {
+		t.Helper()
+		decoded, err := decodeScope(wire, proc, true, nil)
+		require.NoError(t, err)
+		build := decoded.PreScopes[0]
+		input := build
+		for i := 1; i < existingMerges; i++ {
+			child := input.PreScopes[0]
+			require.Equal(t, Merge, child.Magic)
+			require.Equal(t, probe.NodeInfo.Addr, child.NodeInfo.Addr)
+			require.Same(t, input.Proc.Reg.MergeReceivers[0], child.RootOp.(*connector.Connector).Reg)
+			require.Equal(t, 1, child.RootOp.(*connector.Connector).Reg.NilBatchCnt)
+			input = child
+		}
+		scan := input.PreScopes[0]
+		require.Equal(t, Remote, scan.Magic)
+		edge := input.Proc.Reg.MergeReceivers[0]
+		require.Same(t, edge, scan.RootOp.(*connector.Connector).Reg)
+		return decoded, build, scan, edge
+	}
+
+	t.Run("wire_edges", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		t.Cleanup(proc.Free)
+		decoded, build, scan, edge := decode(t, proc)
+		remote := &Compile{addr: probe.NodeInfo.Addr, proc: proc, anal: newAnalyzeModule()}
+		restoreRemoteParallelConnectorEdges(decoded, remote.addr)
+		writeBack := appendWriteBackOperator(remote, decoded)
+		t.Cleanup(writeBack.release)
+		require.Equal(t, wantBuildEnds, edge.NilBatchCnt, "worker build edge tracks actual local senders")
+		require.Equal(t, buildNode, scan.NodeInfo, "build scan stays on its original node")
+		require.Equal(t, probe.NodeInfo.Addr, build.NodeInfo.Addr)
+		require.Equal(t, int32(probe.NodeInfo.Mcpu), build.RootOp.(*hashbuild.HashBuild).JoinMapRefCnt)
+		require.Equal(t, probe.NodeInfo.Mcpu, writeBack.Proc.Reg.MergeReceivers[0].NilBatchCnt)
+		if buildNode.Addr == remote.addr {
+			require.Same(t, edge, scan.exclusiveParallelConnectorEdge)
+		} else {
+			require.Nil(t, scan.exclusiveParallelConnectorEdge, "an RPC input sends only one End")
+		}
+	})
+
+	if !exerciseSenders {
+		return
+	}
+	for _, tc := range []struct {
+		name   string
+		queued bool
+	}{
+		{name: "second_producer_sends_after_first_end"},
+		{name: "second_producer_has_data_queued_at_first_end", queued: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			t.Cleanup(proc.Free)
+			decoded, _, scan, edge := decode(t, proc)
+			t.Cleanup(decoded.release)
+			checkParallelBuildSenderOrder(t, proc, scan.RootOp.(*connector.Connector), edge, tc.queued)
+		})
+	}
+
+	storageErr := errors.New("build reader failed")
+	for _, tc := range []struct {
+		name        string
+		cancelQuery bool
+		readErr     error
+		wantErr     error
+	}{
+		{name: "stop_sending_during_reader_build"},
+		{name: "cancel_query_during_reader_build", cancelQuery: true, wantErr: context.Canceled},
+		{name: "reader_build_error", readErr: storageErr, wantErr: storageErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := newIssue27261Process(t)
+			proc.BuildPipelineContext(proc.Base.GetContextBase().BuildQueryCtx(proc.GetTopContext()))
+			t.Cleanup(func() { proc.Cancel(nil) })
+			decoded, _, scan, edge := decode(t, proc)
+			remote := &Compile{addr: probe.NodeInfo.Addr, proc: proc, anal: newAnalyzeModule()}
+			restoreRemoteParallelConnectorEdges(decoded, remote.addr)
+			writeBack := appendWriteBackOperator(remote, decoded)
+			t.Cleanup(writeBack.release)
+			scan.Proc.BuildPipelineContext(proc.Ctx)
+			scan.NodeInfo.CNCNT = 1 // Use the full-relation reader seam on the worker.
+
+			started := make(chan struct{})
+			if tc.readErr == nil {
+				scan.DataSource = &Source{Rel: &issue27261BlockingRelation{started: started}, FilterList: []*plan.Expr{plan2.MakeFalseExpr()}}
+			} else {
+				scan.DataSource = &Source{Rel: &issue32389ReaderRelation{read: func(context.Context) error {
+					close(started)
+					return tc.readErr
+				}}, FilterList: []*plan.Expr{plan2.MakeFalseExpr()}}
+			}
+			result := runIssue27261Scope(t, proc, func() error { return scan.ParallelRun(remote) })
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("build reader construction did not start")
+			}
+			if tc.cancelQuery {
+				_, cancel := process.GetQueryCtxFromProc(proc)
+				cancel()
+			} else if tc.readErr == nil {
+				proc.Cancel(nil) // StopSending cancels the pipeline only.
+			}
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, tc.wantErr)
+			case <-time.After(time.Second):
+				t.Fatal("build reader construction did not stop")
+			}
+
+			receiver := process.InitPipelineSignalReceiver(context.Background(), []*process.WaitRegister{edge})
+			require.True(t, receiver.WaitingEndWithTimeout(time.Second), "all build senders must retire")
+			require.ErrorIs(t, edge.Err(), tc.wantErr)
+			if !tc.cancelQuery {
+				require.NoError(t, proc.GetQueryContextError())
+			}
+		})
+	}
+}
+
+func checkParallelBuildSenderOrder(t *testing.T, proc *process.Process, template *connector.Connector, edge *process.WaitRegister, queued bool) {
+	t.Helper()
+	first := dupOperator(template, 0, 2).(*connector.Connector)
+	t.Cleanup(first.Release)
+	second := dupOperator(template, 1, 2).(*connector.Connector)
+	t.Cleanup(second.Release)
+	ctx, cancel := context.WithTimeout(proc.Ctx, time.Second)
+	t.Cleanup(cancel)
+	proc.Ctx = ctx
+	t.Cleanup(proc.Base.ClosePipelineSpoolsAfterReadersStopped)
+	for i, sender := range []*connector.Connector{first, second} {
+		src := batch.NewWithSize(1)
+		t.Cleanup(func() { src.Clean(proc.Mp()) })
+		src.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+		require.NoError(t, vector.AppendFixed(src.Vecs[0], int64(i+1), false, proc.Mp()))
+		src.SetRowCount(1)
+		child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{src})
+		t.Cleanup(child.Release)
+		sender.AppendChild(child)
+		require.NoError(t, sender.Prepare(proc))
+	}
+
+	receiver := process.InitPipelineSignalReceiver(ctx, []*process.WaitRegister{edge})
+	t.Cleanup(func() { require.True(t, receiver.WaitingEndWithTimeout(time.Second)) })
+	send := func(sender *connector.Connector) {
+		t.Helper()
+		_, err := sender.Call(proc)
+		require.NoError(t, err)
+	}
+	read := func(key int64) {
+		t.Helper()
+		got, err := receiver.GetNextBatch(nil)
+		require.NoError(t, err)
+		require.NotNil(t, got, "Merge must receive both build keys before EOF")
+		require.Equal(t, []int64{key}, vector.MustFixedColNoTypeCheck[int64](got.Vecs[0]))
+	}
+
+	send(first)
+	if queued {
+		send(second)
+	}
+	first.Reset(proc, false, nil)
+	if !queued {
+		read(1)
+		send(second)
+	}
+	second.Reset(proc, false, nil)
+	if queued {
+		read(1)
+	}
+	read(2)
+	got, err := receiver.GetNextBatch(nil)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	require.Zero(t, receiver.State().Alive, "EOF must account for both Ends")
+}
+
+func TestRemoteParallelConnectorRestoreRejectsSharedEdge(t *testing.T) {
+	worker := engine.Node{Id: "worker", Addr: "cn-worker:6001", Mcpu: 2}
+	c := newCompileForShuffleJoinTest(t, engine.Nodes{worker})
+	t.Cleanup(c.proc.Free)
+	input := newScope(Remote)
+	input.NodeInfo = worker
+	input.Proc = c.proc.NewNoContextChildProc(0)
+	input.setRootOperator(table_scan.NewArgument())
+	build := c.newMergeScope([]*Scope{input})
+	edge := build.Proc.Reg.MergeReceivers[0]
+	require.Equal(t, worker.Mcpu, edge.NilBatchCnt)
+
+	// A sibling Dispatch can alias the same register. A positional match
+	// between the Merge and Connector alone does not prove exclusivity.
+	other := newScope(Normal)
+	other.Proc = c.proc.NewNoContextChildProc(0)
+	dispatcher := dispatch.NewArgument()
+	dispatcher.LocalRegs = []*process.WaitRegister{edge}
+	other.setRootOperator(dispatcher)
+	probe := newScope(Remote)
+	probe.NodeInfo = worker
+	probe.Proc = c.proc.NewNoContextChildProc(0)
+	probe.setRootOperator(table_scan.NewArgument())
+	probe.PreScopes = []*Scope{build, other}
+	t.Cleanup(probe.release)
+
+	wire, err := encodeScope(probe)
+	require.NoError(t, err)
+	decoded, err := decodeScope(wire, c.proc, true, nil)
+	require.NoError(t, err)
+	t.Cleanup(decoded.release)
+	restoredBuild, restoredOther := decoded.PreScopes[0], decoded.PreScopes[1]
+	restoredInput := restoredBuild.PreScopes[0]
+	restoredEdge := restoredBuild.Proc.Reg.MergeReceivers[0]
+	require.Same(t, restoredEdge, restoredInput.RootOp.(*connector.Connector).Reg)
+	require.Same(t, restoredEdge, restoredOther.RootOp.(*dispatch.Dispatch).LocalRegs[0])
+	restoreRemoteParallelConnectorEdges(decoded, worker.Addr)
+	require.Nil(t, restoredInput.exclusiveParallelConnectorEdge, "a shared edge cannot retire other producers")
+	require.Equal(t, worker.Mcpu, restoredEdge.NilBatchCnt)
 }
 
 func checkTwoCNBroadcast(t *testing.T, coordinator string, probes, builds, stages []*Scope) {
