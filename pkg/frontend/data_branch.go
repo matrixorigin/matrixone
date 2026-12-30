@@ -1050,6 +1050,10 @@ func diffMergeAgency(
 		}
 	}
 
+	if err = rejectDataBranchUncommittedOperandWrites(ctx, ses, tblStuff); err != nil {
+		return err
+	}
+
 	if err = prepareDataBranchWorker(diffStmt, pickStmt, &tblStuff); err != nil {
 		return
 	}
