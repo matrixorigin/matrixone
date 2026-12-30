@@ -103,6 +103,9 @@ null  𝄀
 10
 create table empty_set_values (id int primary key, s set('', 'a'), c char(2));
 insert into empty_set_values values (1,0,'k'),(2,1,'k'),(3,0,'k'),(4,2,'m');
+select 'a' in (select s from empty_set_values union all select null order by s+s desc limit 1) as matched;
+➤ matched[-7,1,0]  𝄀
+1
 select s from empty_set_values where id in (1,4) union distinct select s from empty_set_values where id = 2 order by length(s), find_in_set('',s);
 ➤ s[12,65535,0]  𝄀
   𝄀

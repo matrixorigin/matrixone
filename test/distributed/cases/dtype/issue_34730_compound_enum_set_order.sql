@@ -35,6 +35,7 @@ insert into other_values values ('3');
 select x from enum_values union all select x from other_values union all select null order by x+0;
 create table empty_set_values (id int primary key, s set('', 'a'), c char(2));
 insert into empty_set_values values (1,0,'k'),(2,1,'k'),(3,0,'k'),(4,2,'m');
+select 'a' in (select s from empty_set_values union all select null order by s+s desc limit 1) as matched;
 select s from empty_set_values where id in (1,4) union distinct select s from empty_set_values where id = 2 order by length(s), find_in_set('',s);
 select s,c from empty_set_values where id in (1,4) union distinct select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
 select s,c from empty_set_values where id in (1,4) union all select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);

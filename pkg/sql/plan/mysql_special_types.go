@@ -871,7 +871,11 @@ func (bc *BindContext) mysqlSpecialNumericTypeForProject(colPos int32) *plan.Typ
 func (bc *BindContext) mysqlSpecialNumericOperandType(expr *plan.Expr) *plan.Type {
 	if bc.compoundOrderInputTag != 0 && expr != nil && types.T(expr.Typ.Id).IsMySQLString() {
 		if col := expr.GetCol(); col != nil && col.RelPos == bc.compoundOrderInputTag {
-			return bc.mysqlSpecialOrderTypes[col.ColPos]
+			// Even the presence of provenance can change VARCHAR + VARCHAR
+			// from concatenation to arithmetic. Only expose decodable keys.
+			if typ := bc.mysqlSpecialOrderTypes[col.ColPos]; mysqlSpecialOrderTypeReversible(typ) {
+				return typ
+			}
 		}
 	}
 	return bc.mysqlSpecialNumericTypeForExpr(expr)

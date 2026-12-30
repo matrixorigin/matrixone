@@ -575,6 +575,10 @@ func TestCompoundMySQLSpecialNumericOrder(t *testing.T) {
 		{"select e from enum_order_t union all select null order by length(e)", moEnumDisplayToIndexFun, false},
 		{"select cast(e as char) as x from enum_order_t union all select null order by x+0", moEnumDisplayToIndexFun, false},
 		{"select e from enum_order_t union all select e from enum_order_t order by e+0", moEnumDisplayToIndexFun, false},
+		// In a quantified subquery the bare NULL leaves the display as VARCHAR.
+		{"select 'a' in (select s from set_empty_member_t union all select null order by s+s desc limit 1)", "concat", true},
+		{"select 'same' in (select e from enum_duplicate_t union all select null order by e+e desc limit 1)", "concat", true},
+		{"select 'red' in (select s from enum_order_t union all select null order by s+s desc limit 1)", moSetCastValueToIndexFun, true},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, tc.query)
