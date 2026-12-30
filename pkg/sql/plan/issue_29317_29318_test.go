@@ -267,14 +267,14 @@ func TestPreparedVariadicRuntimeSourceDomains(t *testing.T) {
 		sourceDomainCase{
 			name: "projected IN with constant string list",
 			sql:  "prepare p from 'select x in (''1'',''2'') from (select ? as x limit 1) d'",
-			fn:   "=", values: []ParamValue{decimal("1.0")},
-			want: []types.T{types.T_float64, types.T_float64},
+			fn:   "in", values: []ParamValue{decimal("1.0")},
+			want: []types.T{types.T_decimal128, types.T_decimal128, types.T_decimal128},
 		},
 		sourceDomainCase{
 			name: "retained BETWEEN with constant string bounds",
 			sql:  "prepare p from 'select x between ''1'' and ''2'' from (select ? as x limit 1) d'",
 			fn:   "between", values: []ParamValue{decimal("10")},
-			want: []types.T{types.T_float64, types.T_float64, types.T_float64},
+			want: []types.T{types.T_decimal128, types.T_decimal128, types.T_decimal128},
 		},
 		sourceDomainCase{
 			name: "grouped coalesce without operand casts",
@@ -314,8 +314,14 @@ func TestPreparedVariadicRuntimeSourceDomains(t *testing.T) {
 			require.Equal(t, snapshot, plan.String(), "cached PREPARE template changed")
 			fn := findPlanFunctionExpr(filled, tc.fn)
 			require.NotNil(t, fn)
+			operands := fn.GetF().Args
+			if tc.fn == "in" {
+				require.Len(t, operands, 2)
+				operands = append([]*Expr{operands[0]}, operands[1].GetList().GetList()...)
+				require.Len(t, operands, len(tc.want))
+			}
 			for i, want := range tc.want {
-				require.Equal(t, want, types.T(fn.GetF().Args[i].Typ.Id), fn.String())
+				require.Equal(t, want, types.T(operands[i].Typ.Id), fn.String())
 			}
 		})
 	}
