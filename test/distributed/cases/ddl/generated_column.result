@@ -201,7 +201,7 @@ t15  ¦  CREATE TABLE `t15` (
   `b` int DEFAULT NULL,
   `c` int GENERATED ALWAYS AS ((a + b)) STORED,
   `d` varchar(100) GENERATED ALWAYS AS (concat(cast(a as varchar), '-', cast(b as varchar))) VIRTUAL
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 insert into t15 (a, b) values (10, 20);
 select * from t15;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  ¦  d[12,-1,0]  𝄀
@@ -777,7 +777,7 @@ t_gen_lexer  ¦  CREATE TABLE `t_gen_lexer` (
   `h` varchar(4) GENERATED ALWAYS AS (concat(`$x$`, `$x$`)) STORED,
   `n` bigint GENERATED ALWAYS AS (($name + `_utf8mb4` + _id)) STORED,
   PRIMARY KEY (`id`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 select id,g,h,n from t_gen_lexer;
 ➤ id[4,32,0]  ¦  g[12,-1,0]  ¦  h[12,-1,0]  ¦  n[-5,64,0]  𝄀
 1  ¦  ab  ¦  aa  ¦  23
