@@ -424,12 +424,15 @@ func scanEffectiveSchemaRefs(ctx context.Context, index *schemaIndex, refs map[s
 			continue
 		}
 
-		children, err := effectiveSchemaChildren(item.pointer, item.value)
+		children, err := effectiveSchemaChildren(ctx, item.pointer, item.value)
 		if err != nil {
 			return err
 		}
 		node := index.nodes[item.pointer]
-		for _, childPtr := range children {
+		for i, childPtr := range children {
+			if err := checkLoopContext(ctx, i); err != nil {
+				return err
+			}
 			childNode, ok := index.nodes[childPtr]
 			if !ok {
 				continue
@@ -454,7 +457,7 @@ var (
 	kwItems                = []byte("items")
 )
 
-func effectiveSchemaChildren(ptr string, obj Value) ([]string, error) {
+func effectiveSchemaChildren(ctx context.Context, ptr string, obj Value) ([]string, error) {
 	var children []string
 	pushNamed := func(kw []byte) error {
 		v, found, err := obj.ObjectLookup(kw)
@@ -464,6 +467,9 @@ func effectiveSchemaChildren(ptr string, obj Value) ([]string, error) {
 		parent := internalPointerChild(ptr, kw)
 		n := v.ObjectLen()
 		for i := 0; i < n; i++ {
+			if err := checkLoopContext(ctx, i); err != nil {
+				return err
+			}
 			childVal, err := v.ObjectVal(i)
 			if err != nil {
 				return err
@@ -486,6 +492,9 @@ func effectiveSchemaChildren(ptr string, obj Value) ([]string, error) {
 		parent := internalPointerChild(ptr, kwDependencies)
 		n := deps.ObjectLen()
 		for i := 0; i < n; i++ {
+			if err := checkLoopContext(ctx, i); err != nil {
+				return nil, err
+			}
 			childVal, err := deps.ObjectVal(i)
 			if err != nil {
 				return nil, err
@@ -513,6 +522,9 @@ func effectiveSchemaChildren(ptr string, obj Value) ([]string, error) {
 			parent := internalPointerChild(ptr, kw)
 			n := v.ArrayLen()
 			for i := 0; i < n; i++ {
+				if err := checkLoopContext(ctx, i); err != nil {
+					return nil, err
+				}
 				elem, err := v.ArrayElem(i)
 				if err != nil {
 					return nil, err
@@ -533,6 +545,9 @@ func effectiveSchemaChildren(ptr string, obj Value) ([]string, error) {
 		case KindArray:
 			n := items.ArrayLen()
 			for i := 0; i < n; i++ {
+				if err := checkLoopContext(ctx, i); err != nil {
+					return nil, err
+				}
 				elem, err := items.ArrayElem(i)
 				if err != nil {
 					return nil, err

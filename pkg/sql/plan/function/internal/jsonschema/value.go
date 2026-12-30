@@ -128,7 +128,7 @@ func cloneToOwned(ctx context.Context, v Value, depth int, budget *compileBudget
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if depth > MaxNestingDepth {
+	if depth > MaxNestingDepth && isContainerKind(v.Kind()) {
 		return nil, errDepthExceeded
 	}
 	if err := budget.chargeBytes(ownedValueBaseBytes); err != nil {
@@ -493,7 +493,7 @@ func hashValue(ctx context.Context, v Value, depth int, wb *workBudget) (uint64,
 	if err := wb.chargeEquality(1); err != nil {
 		return 0, err
 	}
-	if depth > MaxNestingDepth {
+	if depth > MaxNestingDepth && isContainerKind(v.Kind()) {
 		return 0, errDepthExceeded
 	}
 	switch v.Kind() {
@@ -564,7 +564,7 @@ func valuesEqual(ctx context.Context, a, b Value, depth int, wb *workBudget) (bo
 	if err := wb.chargeEquality(1); err != nil {
 		return false, err
 	}
-	if depth > MaxNestingDepth {
+	if depth > MaxNestingDepth && (isContainerKind(a.Kind()) || isContainerKind(b.Kind())) {
 		return false, errDepthExceeded
 	}
 	ka, kb := a.Kind(), b.Kind()

@@ -26,6 +26,14 @@ const (
 	maxAuxMemoryBytes     int64 = 16 << 20 // 16 MiB per-document aux budget
 )
 
+// Check long loops even when iterations do not visit a child schema.
+func checkLoopContext(ctx context.Context, i int) error {
+	if i&63 == 0 {
+		return ctx.Err()
+	}
+	return nil
+}
+
 // Validate checks doc against the compiled schema. When needReport is false,
 // no report strings are allocated on failure.
 func (s *CompiledSchema) Validate(
@@ -62,6 +70,9 @@ func (s *CompiledSchema) Validate(
 	var docPathBuf [16][]byte
 	vErr, err := validateNode(ctx, s.root, doc, docPathBuf[:0], needReport, wb, regexEval)
 	if err != nil {
+		return ValidationResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return ValidationResult{}, err
 	}
 	if vErr != nil {
@@ -153,7 +164,10 @@ func validateNode(
 			return nil, err
 		}
 		matched := false
-		for _, idx := range node.enumIndex[h] {
+		for i, idx := range node.enumIndex[h] {
+			if err := checkLoopContext(ctx, i); err != nil {
+				return nil, err
+			}
 			eq, err := valuesEqual(ctx, doc, node.enumValues[idx], 1, wb)
 			if err != nil {
 				return nil, err
@@ -319,10 +333,8 @@ func validateArray(
 		var idxBuf [24]byte
 
 		for i := 0; i < n; i++ {
-			if i&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
+			if err := checkLoopContext(ctx, i); err != nil {
+				return nil, err
 			}
 			elem, err := doc.ArrayElem(i)
 			if err != nil {
@@ -414,10 +426,8 @@ func validateObject(
 
 	if needPropLoop && n > 0 {
 		for i := 0; i < n; i++ {
-			if i&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
+			if err := checkLoopContext(ctx, i); err != nil {
+				return nil, err
 			}
 			key := doc.ObjectKey(i)
 			val, err := doc.ObjectVal(i)
@@ -427,7 +437,10 @@ func validateObject(
 
 			matched := false
 			if len(node.patternProps) > 0 {
-				for _, pp := range node.patternProps {
+				for j, pp := range node.patternProps {
+					if err := checkLoopContext(ctx, j); err != nil {
+						return nil, err
+					}
 					ok, err := pp.matcher.Match(ctx, regexEval, key)
 					if err != nil {
 						return nil, err
@@ -450,11 +463,19 @@ func validateObject(
 			}
 
 			if sub, ok := node.properties[string(key)]; ok {
-				matched = true
-				vErr, err := validateNode(ctx, sub, val, append(docPath, key), needReport, wb, regexEval)
-				if err != nil || vErr != nil {
-					return vErr, err
+				// When both keywords apply, RapidJSON reports either failure
+				// against the parent's patternProperties constraint.
+				vErr, err := validateNode(ctx, sub, val, append(docPath, key), needReport && !matched, wb, regexEval)
+				if err != nil {
+					return nil, err
 				}
+				if vErr != nil {
+					if matched {
+						return makeViolationWithChild("patternProperties", node.pointer, docPath, key, needReport), nil
+					}
+					return vErr, nil
+				}
+				matched = true
 			}
 
 			if !matched && node.addPropsMode != additionalModeDefault {
@@ -475,7 +496,10 @@ func validateObject(
 
 	// Exact Phase 0 object-end order: required -> minProperties -> maxProperties -> dependencies
 	if len(node.required) > 0 {
-		for _, reqKey := range node.required {
+		for i, reqKey := range node.required {
+			if err := checkLoopContext(ctx, i); err != nil {
+				return nil, err
+			}
 			_, found, err := doc.ObjectLookup(reqKey)
 			if err != nil {
 				return nil, err
@@ -492,7 +516,10 @@ func validateObject(
 		return makeViolation("maxProperties", node.pointer, docPath, needReport), nil
 	}
 	if len(node.dependencies) > 0 {
-		for _, dep := range node.dependencies {
+		for i, dep := range node.dependencies {
+			if err := checkLoopContext(ctx, i); err != nil {
+				return nil, err
+			}
 			_, found, err := doc.ObjectLookup(dep.key)
 			if err != nil {
 				return nil, err
@@ -501,7 +528,10 @@ func validateObject(
 				continue
 			}
 			if len(dep.propDeps) > 0 {
-				for _, targetKey := range dep.propDeps {
+				for j, targetKey := range dep.propDeps {
+					if err := checkLoopContext(ctx, j); err != nil {
+						return nil, err
+					}
 					_, targetFound, err := doc.ObjectLookup(targetKey)
 					if err != nil {
 						return nil, err

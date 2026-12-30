@@ -15,10 +15,13 @@
 package function
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -790,5 +793,187 @@ func TestJsonSchemaSpecialScalarScratch(t *testing.T) {
 		} else {
 			require.ErrorContains(t, err, "auxiliary memory exceeds budget")
 		}
+	}
+}
+
+func TestJsonSchemaValidationBoundaries(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer regexp2.StopTimeoutClock()
+	check := func(t *testing.T, schema, doc, keyword, schemaLoc, docLoc string) {
+		t.Helper()
+		report := `{"valid":true}`
+		if keyword != "" {
+			report = fmt.Sprintf(`{"document-location":"%[1]s","reason":"The JSON document location '%[1]s' failed requirement '%[2]s' at JSON Schema location '%[3]s'","schema-failed-keyword":"%[2]s","schema-location":"%[3]s","valid":false}`, docLoc, keyword, schemaLoc)
+		}
+		for _, oid := range []types.T{types.T_varchar, types.T_json} {
+			d := doc
+			if oid == types.T_json {
+				d = mustJsonBinaryString(t, doc)
+			}
+			sIn := NewFunctionTestConstInput(types.T_varchar.ToType(), []string{schema}, nil)
+			dIn := NewFunctionTestInput(oid.ToType(), []string{d}, nil)
+			checkFunction(t, proc, JsonSchemaValid, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{keyword == ""}, nil), sIn, dIn)
+			checkFunction(t, proc, JsonSchemaValidationReport, NewFunctionTestResult(types.T_json.ToType(), false, []string{mustJsonBinaryString(t, report)}, nil), sIn, dIn)
+		}
+	}
+	t.Run("escape", func(t *testing.T) {
+		check(t, `{"pattern":"^\\p{2}$"}`, `"x"`, "pattern", "#", "#")
+		check(t, `{"pattern":"^\\p{2}$"}`, `"pp"`, "", "", "")
+		check(t, `{"pattern":"^\\p{L}$"}`, `"x"`, "", "", "")
+		for _, prefix := range []string{"", "(?=.)"} {
+			pat := "^" + prefix + `\\01$`
+			s := `{"pattern":"` + pat + `"}`
+			check(t, s, `"x"`, "pattern", "#", "#")
+			check(t, s, `"\u00001"`, "", "", "")
+			check(t, s, `"\u0001"`, "pattern", "#", "#")
+			check(t, `{"pattern":"^`+prefix+`[\\01]$"}`, `"1"`, "", "", "")
+			check(t, `{"pattern":"^`+prefix+`[\\01]$"}`, `"2"`, "pattern", "#", "#")
+			props := `{"patternProperties":{"` + pat + `":{"type":"number"}}}`
+			check(t, props, `{"\u00001":false}`, "patternProperties", "#", "#/%001")
+			check(t, props, `{"x":false}`, "", "", "")
+		}
+	})
+	t.Run("depth", func(t *testing.T) {
+		for _, wrap := range [][2]string{{"[", "]"}, {`{"a":`, "}"}} {
+			for _, depth := range []int{99, 100, 101} {
+				doc := strings.Repeat(wrap[0], depth) + "1" + strings.Repeat(wrap[1], depth)
+				if depth == 101 {
+					for _, isStr := range []bool{true, false} {
+						raw := doc
+						if !isStr {
+							raw = mustJsonBinaryString(t, doc)
+						}
+						_, err := parseJsonSchemaInput(proc.Ctx, []byte(raw), isStr, false, "json_schema_valid", "invalid document JSON")
+						require.ErrorContains(t, err, jsonschema.ErrReasonDepth)
+					}
+					continue
+				}
+				check(t, `{"enum":[0]}`, doc, "enum", "#", "#")
+				check(t, `{"not":{"enum":[0]}}`, doc, "", "", "")
+				if depth == 99 {
+					check(t, `{"uniqueItems":true}`, "["+doc+","+doc+"]", "uniqueItems", "#", "#/1")
+				}
+			}
+		}
+	})
+	t.Run("fragment", func(t *testing.T) {
+		check(t, `{"properties":{"a:b":{"type":"string"}}}`, `{"a:b":1}`, "type", "#/properties/a%3Ab", "#/a%3Ab")
+		check(t, `{"properties":{"!$&'()*+,;=:@?-._~/":{"type":"string"}}}`, `{"!$&'()*+,;=:@?-._~/":1}`, "type", "#/properties/%21%24%26%27%28%29%2A%2B%2C%3B%3D%3A%40%3F-._~0~1", "#/%21%24%26%27%28%29%2A%2B%2C%3B%3D%3A%40%3F-._~0~1")
+	})
+	t.Run("overlap", func(t *testing.T) {
+		check(t, `{"properties":{"a":{"type":"string"}},"patternProperties":{"^a":{"type":"number"}}}`, `{"a":1}`, "patternProperties", "#", "#/a")
+	})
+}
+
+func TestJsonSchemaTier2PrefixBudget(t *testing.T) {
+	defer regexp2.StopTimeoutClock()
+	before := jsonSchemaRegexp2ActiveBytes.Load()
+	var prefix strings.Builder
+	for i := 1; i <= 50; i++ {
+		prefix.WriteRune(rune(i << 8))
+	}
+	pat := prefix.String() + "(?=x)"
+	matcher, retained, err := jsonSchemaRegexCompiler{}.CompileRegex(pat, jsonschema.RegexTier2)
+	require.NoError(t, err)
+	// Each distinct high byte needs its own 256-int Boyer-Moore page.
+	const pages = 50 * 256 * 8
+	require.Greater(t, 42*pages, jsonSchemaCacheMaxTotalBytes)
+	require.Greater(t, 165*pages, jsonschema.MaxSchemaBytes)
+	ctx := context.Background()
+	op := newOpBuiltInJsonSchema(true)
+	defer func() { require.NoError(t, op.free()) }()
+	for _, n := range []int{42, 165} {
+		item := `{"pattern":"` + pat + `"}`
+		schema := `{"allOf":[` + strings.Repeat(item+",", n-1) + item + "]}"
+		_, err := op.compileOrReuseConst(ctx, []byte(schema), true)
+		require.NoError(t, err)
+		require.True(t, op.hasCached)
+		require.LessOrEqual(t, op.retainedBytes(), uint64(jsonSchemaCacheMaxTotalBytes))
+		require.Equal(t, before, jsonSchemaRegexp2ActiveBytes.Load())
+	}
+	// Count the actual struct, text and backing arrays independently of
+	// the estimator, rejecting any pointer to an executable program.
+	v := reflect.ValueOf(matcher).Elem()
+	actual := int(v.Type().Size())
+	var countDynamic func(reflect.Value)
+	countDynamic = func(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Struct:
+			for i := 0; i < v.NumField(); i++ {
+				countDynamic(v.Field(i))
+			}
+		case reflect.Slice:
+			actual += v.Cap() * int(v.Type().Elem().Size())
+			for i := 0; i < v.Len(); i++ {
+				countDynamic(v.Index(i))
+			}
+		case reflect.String:
+			actual += v.Len()
+		case reflect.Int, reflect.Int64, reflect.Bool:
+		default:
+			t.Fatalf("unexpected retained Tier-2 storage %s", v.Type())
+		}
+	}
+	countDynamic(v)
+	require.GreaterOrEqual(t, retained, actual)
+	batch := newJsonSchemaRegexEvalCtx()
+	defer batch.Close()
+	// Leave enough headroom for the old source-only allowance, but not
+	// enough for the prefix pages and the other match-time allocations.
+	reserved, err := acquireRegexp2BudgetFrom(&jsonSchemaRegexp2ActiveBytes, jsonSchemaRegexp2CNMaxBytes, jsonSchemaRegexp2CNMaxBytes-before-(150<<10))
+	require.NoError(t, err)
+	_, err = matcher.Match(ctx, batch, []byte(prefix.String()+"x"))
+	jsonSchemaRegexp2ActiveBytes.Add(-reserved)
+	require.Error(t, err)
+	require.Zero(t, batch.liveBytes)
+	require.Empty(t, batch.entries)
+	require.Equal(t, before, jsonSchemaRegexp2ActiveBytes.Load())
+	ok, err := matcher.Match(ctx, batch, []byte(prefix.String()+"x"))
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.GreaterOrEqual(t, batch.liveBytes, int64(pages+64<<10))
+	require.Equal(t, before+batch.liveBytes, jsonSchemaRegexp2ActiveBytes.Load())
+	batch.Close()
+	require.Equal(t, before, jsonSchemaRegexp2ActiveBytes.Load())
+}
+
+type cancelAtRegexDeadline struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c cancelAtRegexDeadline) Deadline() (time.Time, bool) {
+	c.cancel()
+	return time.Time{}, false
+}
+
+func TestJsonSchemaFinalRowCancellation(t *testing.T) {
+	defer regexp2.StopTimeoutClock()
+	for _, boolean := range []bool{true, false} {
+		proc := testutil.NewProcess(t)
+		op := newOpBuiltInJsonSchema(boolean)
+		resultType := types.T_bool
+		if !boolean {
+			resultType = types.T_json
+		}
+		tc := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`{"pattern":"^(?=x)x$"}`}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{`"x"`}, nil),
+		}, NewFunctionTestResult(resultType.ToType(), false, nil, nil), op.eval)
+		defer tc.Free()
+		before := jsonSchemaRegexp2ActiveBytes.Load()
+		original := proc.Ctx
+		ctx, cancel := context.WithCancel(original)
+		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
+		proc.Ctx = cancelAtRegexDeadline{ctx, cancel}
+		err := op.eval(tc.parameters, tc.result, proc, tc.fnLength)
+		proc.Ctx = original
+		cancel()
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, before, jsonSchemaRegexp2ActiveBytes.Load())
+		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
+		require.NoError(t, op.eval(tc.parameters, tc.result, proc, tc.fnLength))
+		require.Equal(t, before, jsonSchemaRegexp2ActiveBytes.Load())
+		require.NoError(t, op.free())
 	}
 }

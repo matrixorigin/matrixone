@@ -499,6 +499,10 @@ func TestRegexECMATranslation(t *testing.T) {
 		{`{foo}`, RegexStatusSyntaxInvalid},
 		{`a{,2}`, RegexStatusSyntaxInvalid},
 		{`\p{L}`, RegexStatusSyntaxInvalid},
+		{`\P{2}`, RegexStatusValidTier1},
+		{`[\1]`, RegexStatusSyntaxInvalid},
+		{`[\B]`, RegexStatusSyntaxInvalid},
+		{`\00\07\08\09`, RegexStatusValidTier1},
 		{`[`, RegexStatusSyntaxInvalid},
 		{`a{200000}`, RegexStatusBudgetExceeded},
 	} {
@@ -736,4 +740,123 @@ func TestStringScratchChargedBeforeEquality(t *testing.T) {
 	_, err := valuesEqual(context.Background(), v, v, 1, wb)
 	require.ErrorIs(t, err, errAuxMemoryBudgetExceeded)
 	require.Equal(t, 1, v.reads)
+}
+
+func TestContainerDepthWithScalarLeaf(t *testing.T) {
+	ctx := context.Background()
+	for _, wrap := range [][2]string{{"[", "]"}, {`{"a":`, "}"}} {
+		for _, depth := range []int{99, 100, 101} {
+			raw := strings.Repeat(wrap[0], depth) + "1" + strings.Repeat(wrap[1], depth)
+			doc := parseTestJSON(t, raw)
+			clone, cloneErr := cloneToOwned(ctx, doc, 1, newCompileBudget())
+			_, hashErr := hashValue(ctx, doc, 1, nil)
+			eq, eqErr := valuesEqual(ctx, doc, doc, 1, nil)
+			if depth > MaxNestingDepth {
+				for _, err := range []error{cloneErr, hashErr, eqErr} {
+					require.ErrorIs(t, err, errDepthExceeded)
+				}
+				continue
+			}
+			require.NoError(t, cloneErr)
+			require.NoError(t, hashErr)
+			require.NoError(t, eqErr)
+			require.True(t, eq)
+			eq, err := valuesEqual(ctx, doc, clone, 1, nil)
+			require.NoError(t, err)
+			require.True(t, eq)
+		}
+	}
+}
+
+type cancelOnLookup struct {
+	Value
+	cancel  context.CancelFunc
+	lookups int
+}
+
+func (v *cancelOnLookup) ObjectLookup(key []byte) (Value, bool, error) {
+	v.lookups++
+	v.cancel()
+	return v.Value.ObjectLookup(key)
+}
+
+func TestFinalLookupCancellation(t *testing.T) {
+	keys, fields := make([]string, 256), make([]string, 256)
+	for i := range keys {
+		keys[i] = `"k` + strconv.Itoa(i) + `"`
+		fields[i] = keys[i] + ":1"
+	}
+	doc := parseTestJSON(t, "{"+strings.Join(fields, ",")+"}")
+	list := "[" + strings.Join(keys, ",") + "]"
+	for _, raw := range []string{
+		`{"required":["k0"]}`, `{"required":["missing"]}`,
+		`{"required":` + list + "}", `{"dependencies":{"k0":` + list + "}}",
+	} {
+		s, err := Compile(context.Background(), "json_schema_valid", parseTestJSON(t, raw), nil)
+		require.NoError(t, err)
+		for _, report := range []bool{false, true} {
+			ctx, cancel := context.WithCancel(context.Background())
+			v := &cancelOnLookup{Value: doc, cancel: cancel}
+			_, err := s.Validate(ctx, v, report, nil)
+			cancel()
+			require.ErrorIs(t, err, context.Canceled)
+			require.LessOrEqual(t, v.lookups, 64)
+		}
+	}
+}
+
+func TestOverlappingPropertyReports(t *testing.T) {
+	const raw = `{"properties":{"a":{"maximum":3,"type":"number"},"b":{"type":"number"}},"patternProperties":{"^a":{"minimum":2,"type":"integer"}}}`
+	ctx := context.Background()
+	s, err := Compile(ctx, "json_schema_validation_report", parseTestJSON(t, raw), nil)
+	require.NoError(t, err)
+	for _, tc := range []struct{ doc, kw, schemaLoc, docLoc string }{
+		{`{"a":2}`, "", "", ""},
+		{`{"a":1}`, "patternProperties", "#", "#/a"},
+		{`{"a":4}`, "patternProperties", "#", "#/a"},
+		{`{"a":false}`, "patternProperties", "#", "#/a"},
+		{`{"b":false}`, "type", "#/properties/b", "#/b"},
+	} {
+		res, err := s.Validate(ctx, parseTestJSON(t, tc.doc), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, tc.kw == "", res.Valid)
+		if !res.Valid {
+			require.Equal(t, &ValidationError{Keyword: tc.kw, SchemaLocation: tc.schemaLoc, DocumentLocation: tc.docLoc}, res.Err)
+		}
+	}
+}
+
+// Intercept only the keyword read during compilation, after schema indexing.
+type cancelRequiredArray struct {
+	Value
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (v *cancelRequiredArray) ObjectLookup(key []byte) (Value, bool, error) {
+	if bytes.Equal(key, kwRequired) {
+		return &requiredArrayView{v}, true, nil
+	}
+	return v.Value.ObjectLookup(key)
+}
+
+type requiredArrayView struct{ *cancelRequiredArray }
+
+func (v *requiredArrayView) Kind() Kind    { return KindArray }
+func (v *requiredArrayView) ArrayLen() int { return 256 }
+
+func (v *cancelRequiredArray) ArrayElem(i int) (Value, error) {
+	v.reads++
+	v.cancel()
+	return &goValue{kind: KindString, str: []byte(strconv.Itoa(i))}, nil
+}
+
+func TestCancelDuringRequiredCompilation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := &cancelRequiredArray{Value: parseTestJSON(t, `{}`), cancel: cancel}
+	_, err := Compile(ctx, "json_schema_valid", root, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Positive(t, root.reads)
+	require.LessOrEqual(t, root.reads, 64)
 }

@@ -1347,12 +1347,12 @@ func TestJsonSchemaIDAliasesInUnknownValuesCannotRebindLocalReferences(t *testin
 		{
 			name:      "named defs container id",
 			schema:    `{"$ref":"#/$defs/safe","$defs":{"id":"#/$defs/safe","safe":{"type":"integer"},"type":"string"}}`,
-			schemaLoc: "#/$defs/safe",
+			schemaLoc: "#/%24defs/safe",
 		},
 		{
 			name:      "named defs container dollar id",
 			schema:    `{"$ref":"#/$defs/safe","$defs":{"$id":"#/$defs/safe","safe":{"type":"integer"},"type":"string"}}`,
-			schemaLoc: "#/$defs/safe",
+			schemaLoc: "#/%24defs/safe",
 		},
 		{
 			name:      "defs array id",

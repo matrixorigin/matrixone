@@ -437,10 +437,8 @@ func (p *ecmaParser) parseEscapeOutsideClass() (*regexNode, bool, RegexStatus) {
 		return &regexNode{kind: rnLiteral, lit: '\r'}, true, 0
 	case '0':
 		p.pos++
-		// If followed by another digit, libstdc++ parses octal or error; treat \0 alone as NUL.
-		if p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '7' {
-			return nil, false, RegexStatusSyntaxInvalid
-		}
+		// ECMAScript consumes exactly the zero. A following digit is
+		// a separate atom, just as it is inside a character class.
 		return &regexNode{kind: rnLiteral, lit: 0}, true, 0
 	case '1', '2', '3', '4', '5', '6', '7', '8', '9':
 		start := p.pos
@@ -466,16 +464,9 @@ func (p *ecmaParser) parseEscapeOutsideClass() (*regexNode, bool, RegexStatus) {
 			return nil, false, RegexStatusSyntaxInvalid
 		}
 		return &regexNode{kind: rnLiteral, lit: r}, true, 0
-	case 'p', 'P':
-		// \p{...} / \P{...}: confirmed syntax error in Linux MySQL 8.0.45 (re_unicode_prop=1).
-		if p.pos+1 < len(p.src) && p.src[p.pos+1] == '{' {
-			return nil, false, RegexStatusSyntaxInvalid
-		}
-		p.pos++
-		return &regexNode{kind: rnLiteral, lit: rune(ch)}, true, 0
 	default:
 		// Identity escape in Linux libstdc++ std::regex ECMAScript:
-		// verified Phase 0: \a->'a', \e->'e', \A->'A', \Z->'Z', \cA->'c'+'A'.
+		// Let the quantifier parser distinguish \p{2} from invalid \p{L}.
 		r, size := utf8.DecodeRuneInString(p.src[p.pos:])
 		p.pos += size
 		return &regexNode{kind: rnLiteral, lit: r}, true, 0
@@ -589,6 +580,9 @@ func (p *ecmaParser) parseClassAtom() (ccItem, RegexStatus) {
 	case 'd', 'D', 'w', 'W', 's', 'S':
 		p.pos++
 		return ccItem{kind: ccShorthand, shorthand: ch}, 0
+	case '1', '2', '3', '4', '5', '6', '7', '8', '9', 'B':
+		// Backreferences and non-word-boundary assertions are not class atoms.
+		return ccItem{}, RegexStatusSyntaxInvalid
 	case 'b':
 		p.pos++
 		return ccItem{kind: ccLit, r1: '\b'}, 0

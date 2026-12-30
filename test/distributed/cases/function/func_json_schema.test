@@ -151,6 +151,8 @@ drop table if exists json_schema_draft4_rows;
 create table json_schema_draft4_rows (id int primary key, s varchar(1024), d json);
 insert into json_schema_draft4_rows values (1, '{"format":"email"}', '"not-an-email"'), (2, '{"type":"integer","minimum":5}', '2');
 insert into json_schema_draft4_rows values (3, '{"enum":[9007199254740993]}', '9007199254740992'), (4, '{"enum":[9007199254740993]}', '9007199254740993'), (5, '{"uniqueItems":true}', '[9007199254740992,9007199254740993]'), (6, '{"uniqueItems":true}', '[9007199254740993,9007199254740993]'), (7, '{"type":"bogus"}', '1'), (8, '{"pattern":"(?=a)a"}', '"bb"'), (9, '{"pattern":"^(?!a)z$"}', '"z"'), (10, '{"patternProperties":{"^(?=a).*":{"type":"integer"}}}', '{"abc":1,"def":"ok"}');
+insert into json_schema_draft4_rows values (11, '{"pattern":"^\\\\01$"}', '"x"'), (12, '{"pattern":"^(?=.)\\\\01$"}', '"\\u00001"'), (13, '{"properties":{"a:b":{"type":"string"}}}', '{"a:b":1}'), (14, '{"properties":{"a":{"type":"string"}},"patternProperties":{"^a":{"type":"number"}}}', '{"a":1}');
+insert into json_schema_draft4_rows values (15, '{"enum":[0]}', concat(repeat('[',100),'1',repeat(']',100))), (16, '{"not":{"enum":[0]}}', concat(repeat('{"a":',100),'1',repeat('}',100)));
 select id, json_schema_valid(s, d), json_schema_validation_report(s, d) from json_schema_draft4_rows order by id;
 drop table json_schema_draft4_rows;
 

@@ -45,20 +45,11 @@ func appendPointerToken(dst []byte, token []byte) []byte {
 	return dst
 }
 
-// isURIFragmentSafe matches RFC 6901 section 6 / RapidJSON Pointer::Stringify
-// URI fragment unescaped character table: unreserved + sub-delims + ":" + "@"
-// (excluding "/" and "~" which are handled via JSON Pointer escaping above, and
-// excluding "%" which must always be percent-encoded as "%25").
+// RapidJSON leaves only URI-unreserved bytes literal. The pointer
+// escapes for ~ and / have already been handled by appendPointerToken.
 func isURIFragmentSafe(b byte) bool {
-	if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
-		return true
-	}
-	switch b {
-	case '-', '.', '_', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '@', '?':
-		return true
-	default:
-		return false
-	}
+	return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' ||
+		b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_'
 }
 
 func pointerChildString(parent string, token []byte) string {

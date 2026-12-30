@@ -61,7 +61,8 @@ func (m *stdlibTier1Matcher) Match(ctx context.Context, _ RegexEvalContext, subj
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	return m.re.Match(subject), nil
+	matched := m.re.Match(subject)
+	return matched, ctx.Err()
 }
 
 // DefaultRegexCompiler handles Tier 1 via Go stdlib regexp; Tier 2 requires
@@ -393,6 +394,9 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 		case KindArray:
 			n := v.ArrayLen()
 			for i := 0; i < n; i++ {
+				if err := checkLoopContext(c.ctx, i); err != nil {
+					return nil, err
+				}
 				elem, err := v.ArrayElem(i)
 				if err != nil {
 					return nil, err
@@ -521,6 +525,9 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 			node.hasItemTuple = true
 			node.itemTuple = make([]*schemaNode, n)
 			for i := 0; i < n; i++ {
+				if err := checkLoopContext(c.ctx, i); err != nil {
+					return nil, err
+				}
 				sub, err := c.compileAt(internalPointerChildIndex(itemsPtr, i))
 				if err != nil {
 					return nil, err
@@ -571,6 +578,9 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 		n := v.ArrayLen()
 		seen := make(map[string]struct{})
 		for i := 0; i < n; i++ {
+			if err := checkLoopContext(c.ctx, i); err != nil {
+				return nil, err
+			}
 			elem, err := v.ArrayElem(i)
 			if err != nil {
 				return nil, err
@@ -604,6 +614,9 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 		}
 		node.properties = make(map[string]*schemaNode, n)
 		for i := 0; i < n; i++ {
+			if err := checkLoopContext(c.ctx, i); err != nil {
+				return nil, err
+			}
 			kBytes := v.ObjectKey(i)
 			kOwned := string(kBytes)
 			if err := c.budget.chargeBytes(len(kOwned)); err != nil {
@@ -622,6 +635,9 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 		ppPtr := internalPointerChild(internalPtr, kwPatternProperties)
 		n := v.ObjectLen()
 		for i := 0; i < n; i++ {
+			if err := checkLoopContext(c.ctx, i); err != nil {
+				return nil, err
+			}
 			kBytes := v.ObjectKey(i)
 			m, err := c.compilePattern(string(kBytes))
 			if err != nil {
@@ -667,6 +683,9 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 		depPtr := internalPointerChild(internalPtr, kwDependencies)
 		n := v.ObjectLen()
 		for i := 0; i < n; i++ {
+			if err := checkLoopContext(c.ctx, i); err != nil {
+				return nil, err
+			}
 			kBytes := v.ObjectKey(i)
 			depVal, err := v.ObjectVal(i)
 			if err != nil {
@@ -686,6 +705,9 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 				seen := make(map[string]struct{})
 				var targets [][]byte
 				for j := 0; j < dn; j++ {
+					if err := checkLoopContext(c.ctx, j); err != nil {
+						return nil, err
+					}
 					elem, err := depVal.ArrayElem(j)
 					if err != nil {
 						return nil, err
@@ -743,10 +765,8 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 		node.enumValues = make([]*ownedValue, 0, n)
 		node.enumIndex = make(map[uint64][]int, n)
 		for i := 0; i < n; i++ {
-			if i&63 == 0 {
-				if err := c.ctx.Err(); err != nil {
-					return nil, err
-				}
+			if err := checkLoopContext(c.ctx, i); err != nil {
+				return nil, err
 			}
 			elem, err := v.ArrayElem(i)
 			if err != nil {
@@ -763,7 +783,10 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 			// Deduplicate identical entries inside compiled enum cleanly without erroring
 			// (Phase 0 verified: {"enum":[1,1.0]} is valid!).
 			dup := false
-			for _, idx := range node.enumIndex[h] {
+			for j, idx := range node.enumIndex[h] {
+				if err := checkLoopContext(c.ctx, j); err != nil {
+					return nil, err
+				}
 				eq, err := valuesEqual(c.ctx, owned, node.enumValues[idx], 1, nil)
 				if err != nil {
 					return nil, err
@@ -805,6 +828,9 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 		}
 		list := make([]*schemaNode, n)
 		for i := 0; i < n; i++ {
+			if err := checkLoopContext(c.ctx, i); err != nil {
+				return nil, err
+			}
 			sub, err := c.compileAt(internalPointerChildIndex(combPtr, i))
 			if err != nil {
 				return nil, err
@@ -837,6 +863,9 @@ func (c *schemaCompiler) addExemptProp(node *schemaNode, name string) {
 
 func (c *schemaCompiler) compilePattern(raw string) (RegexMatcher, error) {
 	tr := TranslateMySQLRegex(raw)
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
 	switch tr.Status {
 	case RegexStatusSyntaxInvalid:
 		// D3: syntax errors in Linux MySQL 8.0.45 std::regex are silently ignored.

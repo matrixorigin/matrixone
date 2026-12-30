@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -220,21 +221,31 @@ func (v byteJsonValue) ByteSize() int {
 type jsonSchemaRegexCompiler struct{}
 
 type jsonSchemaTier2Matcher struct {
-	translated     string
-	code           *regexp2syntax.Code
-	estimatedBytes int
+	translated   string
+	plan         regexp2EvaluationPlan
+	compileBytes int
 }
 
 func (jsonSchemaRegexCompiler) CompileRegex(translated string, tier jsonschema.RegexTier) (jsonschema.RegexMatcher, int, error) {
 	if tier == jsonschema.RegexTier1 {
 		return jsonschema.DefaultRegexCompiler{}.CompileRegex(translated, tier)
 	}
-	owned := strings.Clone(translated)
+	// Reserve for the parser, instructions, rune and character-set tables,
+	// plus the worst-case Boyer-Moore prefix: a 256-slice directory and one
+	// 256-int page per rune. Charge this again for the batch-local program.
+	compileBytes := 64<<10 + 32*len(translated) + (regexp2syntax.MaxPrefixSize+4)*256*8
+	for _, r := range translated {
+		switch r {
+		case '(', '[', '|', '*', '+', '?', '{', '\\':
+			compileBytes += 128
+		}
+	}
 	_, code, release, err := regexp2PrepareExpressionWithOptions(
-		owned,
+		translated,
 		regexp2syntax.ECMAScript,
 		&jsonSchemaRegexp2ActiveBytes,
 		jsonSchemaRegexp2CNMaxBytes,
+		int64(compileBytes),
 	)
 	if err != nil {
 		// Scrub raw pattern text from compile errors (parser.go:64-66).
@@ -242,12 +253,18 @@ func (jsonSchemaRegexCompiler) CompileRegex(translated string, tier jsonschema.R
 	}
 	defer release()
 
-	estBytes := 512 + len(owned)*8 + len(code.Codes)*4
+	plan, err := newRegexp2EvaluationPlan(code)
+	if err != nil {
+		return nil, 0, err
+	}
+	// Only the translated text and a pointer-free record per repeat
+	// survive the batch. The schema never owns regexp2's Code or runner.
+	retained := 128 + len(translated) + 64*cap(plan.repeats)
 	return &jsonSchemaTier2Matcher{
-		translated:     owned,
-		code:           code,
-		estimatedBytes: estBytes,
-	}, estBytes, nil
+		translated:   strings.Clone(translated),
+		plan:         plan,
+		compileBytes: compileBytes,
+	}, retained, nil
 }
 
 type tier2BatchEntry struct {
@@ -300,7 +317,7 @@ func (c *jsonSchemaRegexEvalCtx) evictOldestExcept(keepKey string) bool {
 			}
 			delete(c.entries, k)
 		}
-		c.order = append(c.order[:idx], c.order[idx+1:]...)
+		c.order = slices.Delete(c.order, idx, idx+1)
 		return true
 	}
 	return false
@@ -379,7 +396,7 @@ func (m *jsonSchemaTier2Matcher) Match(ctx context.Context, evalCtx jsonschema.R
 		return false, moerr.NewInvalidArg(ctx, "json_schema_regex", "regular expression cumulative evaluation time exceeds per-row limit")
 	}
 
-	evalBytes, err := regexp2EvaluationMemoryBudget(m.code, utf8.RuneCount(subject), m.estimatedBytes)
+	evalBytes, err := m.plan.memoryBudget(utf8.RuneCount(subject), m.compileBytes)
 	if err != nil {
 		return false, err
 	}
@@ -413,6 +430,9 @@ func (m *jsonSchemaTier2Matcher) Match(ctx context.Context, evalCtx jsonschema.R
 	start := time.Now()
 	matched, err := re.MatchRunes(runes)
 	batchCtx.rowElapsed += time.Since(start)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, ctxErr
+	}
 	if err != nil {
 		// Scrub user subject text from regexp2 timeout errors (runner.go:1572).
 		return false, regexp2MatchError(err)
@@ -583,7 +603,8 @@ func (op *opBuiltInJsonSchema) compileOrReuseConst(ctx context.Context, schemaBy
 	// Decision D5 cache admission cap: raw <= 1 MiB AND raw + compiled <= 4 MiB.
 	if len(schemaBytes) <= jsonSchemaCacheMaxRawBytes &&
 		len(schemaBytes)+compiled.EstimatedBytes() <= jsonSchemaCacheMaxTotalBytes {
-		op.cachedRaw = append([]byte(nil), schemaBytes...)
+		op.cachedRaw = make([]byte, len(schemaBytes))
+		copy(op.cachedRaw, schemaBytes)
 		op.cachedIsStr = schemaIsStr
 		op.compiled = compiled
 		op.hasCached = true
@@ -603,10 +624,16 @@ func (op *opBuiltInJsonSchema) eval(ivecs []*vector.Vector, result vector.Functi
 	docIsStr := ivecs[1].GetType().Oid.IsMySQLString()
 	schemaIsConst := ivecs[0].IsConst()
 
+	var err error
 	if op.boolResult {
-		return op.evalBool(ivecs, result, proc, length, schemaIsStr, docIsStr, schemaIsConst)
+		err = op.evalBool(ivecs, result, proc, length, schemaIsStr, docIsStr, schemaIsConst)
+	} else {
+		err = op.evalReport(ivecs, result, proc, length, schemaIsStr, docIsStr, schemaIsConst)
 	}
-	return op.evalReport(ivecs, result, proc, length, schemaIsStr, docIsStr, schemaIsConst)
+	if err != nil {
+		return err
+	}
+	return proc.Ctx.Err()
 }
 
 func (op *opBuiltInJsonSchema) evalBool(
@@ -763,10 +790,10 @@ func (op *opBuiltInJsonSchema) validateRow(
 	}
 
 	res, err := compiled.Validate(ctx, docVal, needReport, batchRegex)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return jsonschema.ValidationResult{}, ctxErr
+	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return jsonschema.ValidationResult{}, ctxErr
-		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return jsonschema.ValidationResult{}, err
 		}
