@@ -926,7 +926,7 @@ func GetFunctionByNameWithoutError(name string, args []types.Type) (r FuncGetRes
 		return FuncGetResult{}, false
 	}
 
-	check := f.checkArgumentTypesWidening(mixedBitIntegerOperands(nil, r.fid, args), nil)
+	check := f.checkArgumentTypesWidening(mixedBitIntegerOperands(context.Background(), r.fid, args), nil)
 	switch check.status {
 	case succeedMatched:
 		r.overloadId = int32(check.idx)

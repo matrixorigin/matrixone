@@ -86,3 +86,30 @@ func TestMixedBitAddPartitionPreservesPhysicalPrefix(t *testing.T) {
 	_, err = constructAddedPartitionDefs(ctx, old, clause)
 	require.ErrorContains(t, err, "cannot preserve existing partition predicates")
 }
+
+func TestMixedBitBetweenNullAddPartitionPreservesPhysicalPrefix(t *testing.T) {
+	ctx := newTestCompiler(t, false)
+	const one = "create table ps(j bigint,v bit(64)) partition by range(if(j between v and null,2,1)) (partition p0 values less than (2))"
+	const two = "create table ps(j bigint,v bit(64)) partition by range(if(j between v and null,2,1)) (partition p0 values less than (2), partition p1 values less than (3))"
+	fresh := tableDumpDDLCreate(t, ctx, one)
+	old := tableDumpDDLWithLegacyMixedBitInteger(t, ctx, one)
+	freshTwo := tableDumpDDLCreate(t, ctx, two)
+	oldTwo := tableDumpDDLWithLegacyMixedBitInteger(t, ctx, two)
+	require.False(t, sameTableDumpBoundExpression(fresh.Partition.PartitionDefs[0].Def, old.Partition.PartitionDefs[0].Def))
+
+	statement := mustParseStmt(t, ctx.GetContext(), "alter table ps add partition (partition p1 values less than (3))")
+	defer statement.Free()
+	clause := statement.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionAddPartitionClause)
+	service := &mixedBitPartitionMetadata{}
+	ctx.GetProcess().Base.PartitionService = service
+	for _, tc := range []struct {
+		existing, expected *pb.TableDef
+	}{{fresh, freshTwo}, {old, oldTwo}} {
+		tc.existing.Createsql = one
+		service.data.Partitions = []partition.Partition{{Name: "p0", Expr: tc.existing.Partition.PartitionDefs[0].Def}}
+		added, err := constructAddedPartitionDefs(ctx, tc.existing, clause)
+		require.NoError(t, err)
+		require.Len(t, added, 1)
+		require.True(t, sameTableDumpBoundExpression(tc.expected.Partition.PartitionDefs[1].Def, added[0].Def))
+	}
+}

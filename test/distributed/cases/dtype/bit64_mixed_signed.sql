@@ -17,6 +17,15 @@ select v=1,v<=>1,cast(v as unsigned)<=>1,if(id=1,v,1)+0,v>=-1 from bits where id
 select id,v<=>j,j<=>v,v>=i,i<=v,v<j,j>v,v<>i from bits order by id;
 select id,v>=cast(-1 as tinyint),cast(-1 as smallint)<=v from bits order by id;
 select id,v between i and j,i between v and j,v between -1 and 18446744073709551615,v not between i and j from bits order by id;
+-- An untyped NULL bound must not narrow the known BIT/signed pair.
+select id,j between v and null as upper_null,j between null and v as lower_null,
+  v between j and null as bit_upper_null,v between null and j as bit_lower_null
+  from bits order by id;
+select id,j between v and cast(null as signed) as typed_upper,
+  j between cast(null as signed) and v as typed_lower,
+  j not between v and null as neg_upper,j not between null and v as neg_lower
+  from bits order by id;
+select id from bits where (j between v and null) is false order by id;
 select id,v<=>null,null<=>v,v=cast(1 as bit(64)) from bits order by id;
 select id,if(id=1,v,-1),if(id=2,-1,v),if(id=2,v,j) from bits order by id;
 

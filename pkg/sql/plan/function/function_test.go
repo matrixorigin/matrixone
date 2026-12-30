@@ -2335,3 +2335,55 @@ func TestMixedBitSignedComparisonAndIfDomains(t *testing.T) {
 		require.Equal(t, mustResolveFunction(t, history, control.name, control.args), mustResolveFunction(t, ctx, control.name, control.args))
 	}
 }
+
+func TestMixedBitSignedBetweenDomainlessBound(t *testing.T) {
+	ctx := context.Background()
+	bit := types.New(types.T_bit, 64, 0)
+	signed := types.T_int64.ToType()
+	untyped := types.T_any.ToType()
+	exact := types.New(types.T_decimal128, 38, 0)
+
+	for _, tc := range []struct {
+		name string
+		args []types.Type
+	}{
+		{"upper", []types.Type{signed, bit, untyped}},
+		{"lower", []types.Type{signed, untyped, bit}},
+		{"bit_value", []types.Type{bit, signed, untyped}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := append([]types.Type(nil), tc.args...)
+			modern := mustResolveFunction(t, ctx, "between", tc.args)
+			target, casts := modern.ShouldDoImplicitTypeCast()
+			require.True(t, casts)
+			require.Equal(t, []types.Type{exact, exact, exact}, target)
+			speculative, ok := GetFunctionByNameWithoutError("between", tc.args)
+			require.True(t, ok)
+			require.Equal(t, modern, speculative)
+
+			probed := false
+			history := WithMixedBitIntegerBindingProbe(WithLegacyMixedBitIntegerBinding(ctx), &probed)
+			require.Equal(t, original, mixedBitIntegerOperands(history, BETWEEN, tc.args))
+			require.True(t, probed, "historical replay must discover domainless bounds before returning raw types")
+			if tc.name != "bit_value" {
+				legacy := mustResolveFunction(t, history, "between", tc.args)
+				target, casts := legacy.ShouldDoImplicitTypeCast()
+				require.True(t, casts)
+				require.Len(t, target, 3)
+				for _, typ := range target {
+					require.Equal(t, signed.Oid, typ.Oid)
+				}
+				require.Equal(t, modern.GetEncodedOverloadID(), legacy.GetEncodedOverloadID())
+			}
+			require.Equal(t, original, tc.args, "lookup must not change the executable source types")
+		})
+	}
+	for _, args := range [][]types.Type{
+		{untyped, signed, bit},    // No domain for the value itself.
+		{signed, signed, untyped}, // No BIT operand.
+		{bit, untyped, untyped},   // No signed operand.
+	} {
+		require.Equal(t, args, mixedBitIntegerOperands(ctx, BETWEEN, args))
+	}
+	require.Equal(t, []types.Type{bit, untyped}, mixedBitIntegerOperands(ctx, EQUAL, []types.Type{bit, untyped}))
+}

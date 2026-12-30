@@ -57,19 +57,26 @@ func mixedBitIntegerOperands(ctx context.Context, id int32, args []types.Type) [
 	if len(args) != count {
 		return args
 	}
-	hasBit, hasSigned := false, false
-	for _, arg := range args[start:] {
+	hasBit := false
+	signedOID := types.T_any
+	untypedBound := -1
+	for i, arg := range args[start:] {
 		switch arg.Oid {
 		case types.T_bit:
 			hasBit = true
 		case types.T_int8, types.T_int16, types.T_int32, types.T_int64:
-			hasSigned = true
+			signedOID = arg.Oid
 		case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
+		case types.T_any:
+			if id != BETWEEN || i == 0 {
+				return args
+			}
+			untypedBound = i
 		default:
 			return args
 		}
 	}
-	if !hasBit || !hasSigned {
+	if !hasBit || signedOID == types.T_any {
 		return args
 	}
 	if ctx != nil {
@@ -81,6 +88,12 @@ func mixedBitIntegerOperands(ctx context.Context, id int32, args []types.Type) [
 		return args
 	}
 	inputs := slices.Clone(args)
+	if untypedBound >= 0 {
+		// NULL and an unbound marker contribute no numeric domain. Use the
+		// known signed peer for overload lookup only; the executable cast
+		// still receives the original NULL or parameter.
+		inputs[untypedBound] = signedOID.ToType()
+	}
 	for i := start; i < len(inputs); i++ {
 		if inputs[i].Oid == types.T_bit {
 			inputs[i] = types.T_uint64.ToType()

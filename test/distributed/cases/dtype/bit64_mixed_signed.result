@@ -36,6 +36,31 @@ select id,v between i and j,i between v and j,v between -1 and 18446744073709551
 4  ¦  1  ¦  0  ¦  1  ¦  0  𝄀
 5  ¦  1  ¦  0  ¦  1  ¦  0  𝄀
 6  ¦  null  ¦  null  ¦  null  ¦  null
+select id,j between v and null as upper_null,j between null and v as lower_null,
+v between j and null as bit_upper_null,v between null and j as bit_lower_null
+from bits order by id;
+➤ id[4,32,0]  ¦  upper_null[-6,8,0]  ¦  lower_null[-6,8,0]  ¦  bit_upper_null[-6,8,0]  ¦  bit_lower_null[-6,8,0]  𝄀
+1  ¦  0  ¦  null  ¦  null  ¦  0  𝄀
+2  ¦  0  ¦  null  ¦  null  ¦  0  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+6  ¦  null  ¦  null  ¦  null  ¦  null
+select id,j between v and cast(null as signed) as typed_upper,
+j between cast(null as signed) and v as typed_lower,
+j not between v and null as neg_upper,j not between null and v as neg_lower
+from bits order by id;
+➤ id[4,32,0]  ¦  typed_upper[-6,8,0]  ¦  typed_lower[-6,8,0]  ¦  neg_upper[-6,8,0]  ¦  neg_lower[-6,8,0]  𝄀
+1  ¦  0  ¦  null  ¦  1  ¦  null  𝄀
+2  ¦  0  ¦  null  ¦  1  ¦  null  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+4  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+6  ¦  null  ¦  null  ¦  null  ¦  null
+select id from bits where (j between v and null) is false order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
 select id,v<=>null,null<=>v,v=cast(1 as bit(64)) from bits order by id;
 ➤ id[4,32,0]  ¦  v <=> null[-6,8,0]  ¦  null <=> v[-6,8,0]  ¦  v = cast(1 as bit(64))[-6,8,0]  𝄀
 1  ¦  0  ¦  0  ¦  0  𝄀
