@@ -144,10 +144,10 @@ func (c *Compile) placeSingleProbeBroadcastBuild(probe, build *Scope) {
 	place(build)
 }
 
-// Ordinary Merge has a dedicated, positionally matched register for each
-// input. Dispatch and per-CN grouping use other shapes or shared registers.
+// Merge inputs have positional registers. Dependencies such as a JoinMap
+// producer can be appended to PreScopes without adding another register.
 func directMergeConnectorEdge(merge *Scope, input int) *process.WaitRegister {
-	if merge.Proc == nil || len(merge.PreScopes) != len(merge.Proc.Reg.MergeReceivers) {
+	if merge.Proc == nil || input >= len(merge.Proc.Reg.MergeReceivers) {
 		return nil
 	}
 	conn, ok := merge.PreScopes[input].RootOp.(*connector.Connector)

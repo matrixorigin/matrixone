@@ -61,6 +61,7 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 		extraBuild       bool
 		shuffle          bool
 		existingMerges   int
+		nestedJoin       bool
 		wantBuildEnds    int
 		exerciseSenders  bool
 	}{
@@ -69,6 +70,8 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 		{name: "remote_probe_and_build", probes: []engine.Node{remote}, build: remote, preserveProbe: true},
 		{name: "remote_parallel_build", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(remote, 2), preserveProbe: true, wantBuildEnds: 2, exerciseSenders: true},
 		{name: "remote_parallel_group_build", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(remote, 2), preserveProbe: true, existingMerges: 1, wantBuildEnds: 2},
+		{name: "remote_nested_join_build", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(remote, 2), preserveProbe: true, existingMerges: 1, nestedJoin: true, wantBuildEnds: 2},
+		{name: "remote_nested_join_build_from_coordinator", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(local, 2), preserveProbe: true, existingMerges: 1, nestedJoin: true, wantBuildEnds: 1},
 		{name: "remote_nested_group_build", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(remote, 2), preserveProbe: true, existingMerges: 2, wantBuildEnds: 2},
 		{name: "remote_probe_builds_from_coordinator", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(local, 2), preserveProbe: true, existingMerges: 1, wantBuildEnds: 1},
 		{name: "remote_probe_builds_from_third_cn", probes: []engine.Node{scopeNodeWithMcpu(remote, 3)}, build: scopeNodeWithMcpu(peer, 2), preserveProbe: true, existingMerges: 1, wantBuildEnds: 1},
@@ -167,9 +170,23 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 			}
 			builds := []*Scope{build}
 			if tc.existingMerges > 0 {
-				group := &plan.Node{NodeType: plan.Node_AGG, GroupBy: []*plan.Expr{col(0)}}
+				group := &plan.Node{NodeType: plan.Node_AGG, GroupBy: []*plan.Expr{col(0)}, ProjectList: []*plan.Expr{col(0)}}
 				builds = c.compileMergeGroup(group, builds, []*plan.Node{right}, tc.existingMerges == 2)
 				build = builds[0]
+				if tc.nestedJoin {
+					inner := newShuffleJoinTestNode(1)
+					inner.Stats.HashmapStats.Shuffle = false
+					inner.ProjectList = []*plan.Expr{col(0)}
+					inner.SendMsgList[0].MsgTag = 2
+					builds = c.compileJoin(inner, group, right, builds, []*Scope{newScan(scopeNodeWithMcpu(remote, 2))})
+					require.Len(t, builds, 1)
+					require.Same(t, build, builds[0])
+					require.IsType(t, &hashjoin.HashJoin{}, build.RootOp)
+					require.Len(t, build.PreScopes, 2)
+					require.IsType(t, &hashbuild.HashBuild{}, build.PreScopes[1].RootOp)
+					require.Len(t, build.Proc.Reg.MergeReceivers, 1)
+					right = inner
+				}
 			}
 			if tc.extraBuild {
 				extra = newScan(remote)
