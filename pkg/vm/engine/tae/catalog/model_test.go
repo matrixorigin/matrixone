@@ -26,6 +26,66 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func BenchmarkNewCatalogTableWithPrimaryKey(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		s := NewEmptySchema("test")
+		if err := s.AppendPKCol("id", types.T_int64.ToType(), 0); err != nil {
+			b.Fatal(err)
+		}
+		if err := s.Finalize(false); err != nil {
+			b.Fatal(err)
+		}
+		NewTableEntryWithTableId(nil, s, nil, nil, 42)
+	}
+}
+
+func TestSortKeyIndexMembership(t *testing.T) {
+	key := NewSortKey()
+	require.False(t, key.HasColumn(0))
+	require.True(t, key.AddDef(&ColDef{Idx: 0, SortIdx: 1}))
+	require.True(t, key.HasColumn(0))
+	require.False(t, key.AddDef(&ColDef{Idx: 0}))
+	require.True(t, key.AddDef(&ColDef{Idx: 5, SortIdx: 0, Primary: true}))
+	require.True(t, key.IsPrimary())
+	require.Equal(t, 5, key.GetDef(0).Idx)
+	require.True(t, key.HasColumn(0))
+	require.True(t, key.HasColumn(5))
+	require.False(t, key.HasColumn(1))
+	require.False(t, key.AddDef(&ColDef{Idx: 5}))
+	require.Equal(t, 2, key.Size())
+}
+
+func TestTombstoneSchemaSharing(t *testing.T) {
+	makeSchema := func(name string, width int32) *Schema {
+		s := NewEmptySchema(name)
+		require.NoError(t, s.AppendPKCol("id", types.New(types.T_varchar, width, 0), 0))
+		require.NoError(t, s.Finalize(false))
+		return s
+	}
+	require.Nil(t, GetTombstoneSchema(NewEmptySchema("no-key")))
+	a, b := makeSchema("a", 101), makeSchema("b", 101)
+	results := make(chan *Schema, 16)
+	for range cap(results) {
+		go func() { results <- GetTombstoneSchema(a) }()
+	}
+	expected := GetTombstoneSchema(b)
+	for range cap(results) {
+		require.Same(t, expected, <-results)
+	}
+	other := GetTombstoneSchema(makeSchema("wider", 102))
+	require.NotSame(t, expected, other)
+	require.Equal(t, int32(102), other.ColDefs[1].Type.Width)
+	a.Extra.BlockMaxRows++
+	differentRows := GetTombstoneSchema(a)
+	require.NotSame(t, expected, differentRows)
+	require.Equal(t, a.Extra.BlockMaxRows, differentRows.Extra.BlockMaxRows)
+	b.Extra.ObjectMaxBlocks++
+	differentBlocks := GetTombstoneSchema(b)
+	require.NotSame(t, expected, differentBlocks)
+	require.Equal(t, b.Extra.ObjectMaxBlocks, differentBlocks.Extra.ObjectMaxBlocks)
+}
+
 func TestCoverage_DefsToSchema_FromPublicationProperty(t *testing.T) {
 	defs := []engine.TableDef{
 		&engine.AttributeDef{

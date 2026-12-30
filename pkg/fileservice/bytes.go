@@ -30,7 +30,7 @@ type Bytes struct {
 	bytes       []byte
 	deallocator malloc.Deallocator
 	owner       *fscache.DataOwner
-	reservation cacheDataReservation
+	reservation *memoryCacheReservation
 	// doNotReuse preserves malloc.DoNotReuse across the MemCache's internal
 	// pending-allocation pool. Such callers require Release to return the
 	// allocation to the underlying allocator immediately.
@@ -39,16 +39,6 @@ type Bytes struct {
 	// as a transient read buffer because it could not reserve cache capacity.
 	cacheAdmissionOwner *fscache.DataOwner
 	refs                atomic.Int32
-}
-
-// cacheDataReservation accounts for a buffer that has been allocated for a
-// cache and reserved in cache.Used() but is not yet retained by the cache.
-// The buffer owns the reservation until it is claimed by cache insertion or
-// released with the allocation.
-type cacheDataReservation interface {
-	claim() int64
-	release()
-	pendingBytes() int64
 }
 
 func NewBytes(data []byte) *Bytes {
@@ -115,8 +105,7 @@ func (b *Bytes) Release() {
 	if n == 0 {
 		// Last reference: no other goroutine may legally touch b anymore
 		// (Retain from zero panics), so plain writes are safe here.
-		if reservation, ok := b.reservation.(recyclableCacheDataReservation); ok &&
-			!b.doNotReuse && reservation.recycle(b) {
+		if b.reservation != nil && !b.doNotReuse && b.reservation.recycle(b) {
 			return
 		}
 		b.releaseAllocation()
@@ -137,6 +126,8 @@ func (b *Bytes) releaseAllocation() {
 	}
 	if b.reservation != nil {
 		b.reservation.release()
+		// A stale reference to the embedded Bytes must not pin the cache.
+		b.reservation.cache = nil
 		b.reservation = nil
 	}
 }
@@ -197,26 +188,26 @@ func (b *bytesAllocator) allocateCacheData(size int, hints malloc.Hints) fscache
 }
 
 func (b *bytesAllocator) allocateCacheBytes(size int, hints malloc.Hints) *Bytes {
-	bytes, err := b.tryAllocateCacheBytes(size, hints)
-	if err != nil {
+	data := new(Bytes)
+	if err := b.initCacheBytes(data, size, hints); err != nil {
 		panic(err)
 	}
-	return bytes
+	return data
 }
 
-func (b *bytesAllocator) tryAllocateCacheBytes(size int, hints malloc.Hints) (*Bytes, error) {
+// initCacheBytes initializes a fresh buffer, optionally allocated alongside
+// the reservation that owns it.
+func (b *bytesAllocator) initCacheBytes(data *Bytes, size int, hints malloc.Hints) error {
 	slice, dec, err := b.allocator.Allocate(uint64(size), hints)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	bytes := &Bytes{
-		bytes:       slice,
-		deallocator: dec,
-		owner:       b.owner,
-		doNotReuse:  hints&malloc.DoNotReuse != 0,
-	}
-	bytes.refs.Store(1)
-	return bytes, nil
+	data.bytes = slice
+	data.deallocator = dec
+	data.owner = b.owner
+	data.doNotReuse = hints&malloc.DoNotReuse != 0
+	data.refs.Store(1)
+	return nil
 }
 
 func (b *bytesAllocator) AllocateCacheData(ctx context.Context, size int) fscache.Data {

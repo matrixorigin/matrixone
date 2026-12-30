@@ -215,6 +215,8 @@ func (c *sqlUdfMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) (*fu
 	switch name {
 	case "f_identity":
 		return &function.Udf{Body: "$1", Language: string(tree.SQL)}, nil
+	case "f_constant_query":
+		return &function.Udf{Body: "select 3", Language: string(tree.SQL)}, nil
 	case "f_discard":
 		return &function.Udf{Body: "1", Language: string(tree.SQL)}, nil
 	case "f_lookup":
@@ -1412,4 +1414,78 @@ func TestJSONNumericJoinKeys(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestSQLUDFArgumentDemand(t *testing.T) {
+	const arg = "(select r_regionkey from region)"
+	for _, tc := range []struct {
+		name, sql string
+		execute   bool
+	}{
+		{"expression", "select f_keep_second(" + arg + ", 1)", true},
+		{"query", "select f_constant_query(" + arg + ")", true},
+		{"nested", "select f_discard(f_identity(" + arg + "))", true},
+		{"predicate", "select exists(select 1 from nation where f_discard(" + arg + ") = 1)", true},
+		{"exists", "select exists(select f_keep_second(" + arg + ", 1) from nation)", false},
+		{"exists query", "select exists(select f_constant_query(" + arg + ") from nation)", false},
+		{"exists referenced", "select exists(select f_identity(" + arg + ") from nation)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true)}
+			q, err := NewBaseOptimizer(ctx).Optimize(stmt, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.execute, queryHasReachableTable(q, "region"))
+			if !tc.execute {
+				require.True(t, slices.ContainsFunc(q.Nodes, func(n *plan.Node) bool {
+					return IsZeroScalarPrivilegeCarrier(n) && n.GetObjRef().GetObjName() == "region"
+				}), "discarded argument still requires SELECT on region")
+			}
+		})
+	}
+}
+
+func TestIfNullScalarSubqueryDatetimeScale(t *testing.T) {
+	const sql = "select ifnull((select cast(null as datetime(0))), cast('2024-01-02 03:04:05.123456' as datetime(6)))"
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	q, err := NewBaseOptimizer(NewMockCompilerContext(true)).Optimize(stmt, false)
+	require.NoError(t, err)
+	result := q.Nodes[q.Steps[0]].ProjectList[0]
+	require.Equal(t, int32(types.T_datetime), result.Typ.Id)
+	require.Equal(t, int32(6), result.Typ.Scale)
+}
+
+func TestIfNullScalarSubqueryTimeScale(t *testing.T) {
+	for _, scale := range []int32{0, 6} {
+		sql := fmt.Sprintf("select ifnull((select cast(null as time(0))), cast('03:04:05.123456' as time(%d)))", scale)
+		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		q, err := NewBaseOptimizer(NewMockCompilerContext(true)).Optimize(stmt, false)
+		require.NoError(t, err)
+		result := q.Nodes[q.Steps[0]].ProjectList[0]
+		require.Equal(t, int32(types.T_time), result.Typ.Id)
+		require.Equal(t, scale, result.Typ.Scale)
+	}
+}
+
+func TestSQLUDFGuardParameterReset(t *testing.T) {
+	b := &baseBinder{sysCtx: t.Context()}
+	param := &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_text)},
+		Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}},
+	}
+	arg, err := BindFuncExprImplByPlanExpr(t.Context(), "abs", []*plan.Expr{makePlan2Int64ConstExprWithType(-2)})
+	require.NoError(t, err)
+	guarded, err := b.evaluateUnusedSQLUDFArgs([]*plan.Expr{arg, param}, map[string]*plan.Expr{"p": param}, param)
+	require.NoError(t, err)
+	rule := NewResetParamRefRule(t.Context(), []*plan.Expr{makePlan2StringConstExprWithType("1", true)})
+	got, err := rule.ApplyExpr(guarded)
+	require.NoError(t, err)
+	require.Equal(t, function.SQLUDFGuardID, got.GetF().GetFunc().GetObj())
+	require.True(t, sqlUDFGuardBody(got).GetLit().GetIsBin())
 }

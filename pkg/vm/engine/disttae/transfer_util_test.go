@@ -148,18 +148,28 @@ func TestTransferFlowStagesOnlyObjectsDeletedInWindow(t *testing.T) {
 	start := types.BuildTS(10, 0)
 	end := types.BuildTS(20, 0)
 
-	// Reproduce the root ownership boundary: CN intentionally does not add a
-	// live appendable object's create event to the persisted-object index.
+	// A creation with no persisted bytes stays out of the checkpoint index.
 	liveAppendableID := objectio.NewObjectid()
 	liveAppendableStats := objectio.NewObjectStatsWithObjectID(
 		&liveAppendableID, true, false, false)
-	require.NoError(t, objectio.SetObjectStatsSize(liveAppendableStats, 1))
 	require.NoError(t, state.HandleObjectEntry(ctx, nil, objectio.ObjectEntry{
 		ObjectStats: *liveAppendableStats,
 		CreateTime:  types.BuildTS(5, 0),
 	}, false))
 	_, exists := state.GetObject(*liveAppendableStats.ObjectShortName())
 	require.False(t, exists)
+
+	// Checkpoint replay indexes a flushed appendable. Neither appendable
+	// was deleted in the transfer window, so both rows must stay put.
+	flushedID := objectio.NewObjectid()
+	flushedStats := objectio.NewObjectStatsWithObjectID(&flushedID, true, false, false)
+	require.NoError(t, objectio.SetObjectStatsSize(flushedStats, 1))
+	require.NoError(t, state.HandleObjectEntry(ctx, nil, objectio.ObjectEntry{
+		ObjectStats: *flushedStats,
+		CreateTime:  types.BuildTS(5, 0),
+	}, false))
+	_, exists = state.GetObject(*flushedStats.ObjectShortName())
+	require.True(t, exists)
 
 	// A persisted source object visible at start is deleted during the window,
 	// and a replacement object is created by the same merge.
@@ -206,7 +216,10 @@ func TestTransferFlowStagesOnlyObjectsDeletedInWindow(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(input.Vecs[1], int64(1), false, mp))
 	require.NoError(t, vector.AppendFixed(input.Vecs[0], deletedRowID, false, mp))
 	require.NoError(t, vector.AppendFixed(input.Vecs[1], int64(2), false, mp))
-	input.SetRowCount(2)
+	flushedRowID := types.NewRowIDWithObjectIDBlkNumAndRowID(flushedID, 0, 0)
+	require.NoError(t, vector.AppendFixed(input.Vecs[0], flushedRowID, false, mp))
+	require.NoError(t, vector.AppendFixed(input.Vecs[1], int64(3), false, mp))
+	input.SetRowCount(3)
 
 	staged := batch.NewWithSize(2)
 	staged.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())

@@ -133,6 +133,8 @@ func TestRecreateTableSequenceUsesHistoricalSourceAccount(t *testing.T) {
 				relKind:   catalog.SystemSequenceRel,
 				createSql: createSQL,
 			}
+			masterSQL := fmt.Sprintf(checkTableIsMasterFormat, quoteSQLStringLiteral(info.dbName), quoteSQLStringLiteral(info.tblName))
+			bh.sql2result[masterSQL] = newMrsForRestoreStringRows([]string{"db_name", "table_name"}, nil)
 			ctx := defines.AttachAccountId(context.Background(), tc.invoker)
 
 			require.NoError(t, recreateTable(ctx, "", bh, "snapshot1", info, tc.source, tc.target, snapshotTS))

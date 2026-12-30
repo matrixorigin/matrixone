@@ -636,7 +636,7 @@ func (l *store) openDataReplica(shardID, replicaID uint64,
 	cfg := getRaftConfig(shardID, replicaID)
 	cfg.IsNonVoting = nonVoting
 	if err := l.snapshotMgr.Init(shardID, replicaID); err != nil {
-		panic(err)
+		return err
 	}
 	if err := l.nh.StartReplica(initialReplicas, join, newStateMachine, cfg); err != nil {
 		return err

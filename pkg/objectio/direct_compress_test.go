@@ -63,6 +63,25 @@ func ownedCompressTestInput(data []byte) *ownedCompressionBuffer {
 	return buf
 }
 
+func BenchmarkObjectWriterSmallFlush(b *testing.B) {
+	id := NewObjectid()
+	name := BuildObjectNameWithObjectID(&id)
+	input := ownedCompressTestInput(bytes.Repeat([]byte("small batch "), 32))
+	arena := NewArena(4096)
+	b.Cleanup(arena.FreeBuffers)
+	b.ReportAllocs()
+	for b.Loop() {
+		arena.Reset()
+		w, err := newObjectWriterV1(name, nil, 0, []uint16{0}, arena)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, _, err := w.writeOwnedBufferWithCompress(0, input); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestWriteWithCompressDirectArena(t *testing.T) {
 	first := bytes.Repeat([]byte("first column "), 4000)
 	second := bytes.Repeat([]byte("second column "), 4000)

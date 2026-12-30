@@ -704,6 +704,12 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 
+	if stmt.Level == tree.RESTORELEVELTABLE {
+		if err = validateRestoreTableTarget(ctx, ses.GetService(), bh, snapshotName, dbName, tblName, toAccountId); err != nil {
+			return stats, err
+		}
+	}
+
 	restoreOriginalAccount := restoreAccount == toAccountId ||
 		(stmt.ToAccountName == "" || stmt.ToAccountName == stmt.AccountName)
 	if stmt.Level == tree.RESTORELEVELCLUSTER ||
@@ -991,6 +997,20 @@ func checkRestorePriv(ctx context.Context, ses *Session, snapshot *snapshotRecor
 	if snapshot.accountName != string(stmt.AccountName) && snapshot.level != tree.RESTORELEVELCLUSTER.String() {
 		return moerr.NewInternalErrorf(ctx, "accountName(%v) does not match snapshot.accountName(%v)", string(stmt.AccountName), snapshot.accountName)
 	}
+	// An explicit destination must never be silently replaced with the source.
+	// Cross-account DATABASE/TABLE restoration is not supported. Keep an
+	// explicit same-account destination equivalent to ordinary restore.
+	if stmt.ToAccountName != "" && stmt.ToAccountName != stmt.AccountName {
+		if restoreLevel != tree.RESTORELEVELACCOUNT {
+			return moerr.NewNotSupported(ctx, "cross-account restore requires account level")
+		}
+		// A system-account snapshot uses the in-place system restore path.
+		// Restoring the system account into another account is not supported
+		// through that path; a cluster snapshot has a separate target resolver.
+		if stmt.AccountName == sysAccountName && snapshot.level != tree.RESTORELEVELCLUSTER.String() {
+			return moerr.NewNotSupported(ctx, "system account snapshot cannot be restored to another account")
+		}
+	}
 	return nil
 }
 
@@ -1002,6 +1022,11 @@ func getFromAccountIdAndToAccountId(ctx context.Context, ses *Session, bh Backgr
 		if srcAccount == sysAccountName {
 			fromAccountId = 0
 			toAccountId = 0
+			if toAccount != "" && toAccount != srcAccount {
+				// Cluster-snapshot restore resolves its destination separately for
+				// object restoration. Keep the outer target ID consistent too.
+				toAccountId, err = getAccountId(ctx, bh, toAccount)
+			}
 			return
 		} else {
 			if len(toAccount) > 0 {
@@ -1631,6 +1656,7 @@ func sortedViewInfos(
 }
 
 var errRestoreViewSkippedAlias = moerr.NewInternalErrorNoCtx("view depends on a skipped query subscription")
+var errRestoreViewDeferredAlias = moerr.NewInternalErrorNoCtx("view depends on a pending cluster subscription")
 
 func sortRestoreViewDependencies(
 	ctx context.Context,
@@ -1638,8 +1664,23 @@ func sortRestoreViewDependencies(
 	snapshot *plan.Snapshot,
 	viewMap map[string]*tableInfo,
 ) ([]string, error) {
+	order, _, err := sortRestoreViewDependenciesWithPendingSubscriptions(ctx, ses, snapshot, viewMap, nil, nil)
+	return order, err
+}
+
+// Pending cluster subscription databases do not exist in the target yet.
+// The normal historical dependency binder can identify their actual relation
+// references without substituting metadata or suppressing unrelated errors.
+func sortRestoreViewDependenciesWithPendingSubscriptions(
+	ctx context.Context,
+	ses *Session,
+	snapshot *plan.Snapshot,
+	viewMap map[string]*tableInfo,
+	pendingSubscriptions map[string]bool,
+	replaySubscription func(string) (*plan.SubscriptionMeta, error),
+) ([]string, map[string]bool, error) {
 	if len(viewMap) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	compCtx := ses.GetTxnCompileCtx()
 	oldDatabase := compCtx.GetDatabase()
@@ -1654,7 +1695,7 @@ func sortRestoreViewDependencies(
 	if state := queryPublicationRestoreState(ctx); state != nil && len(state.subscriptionAliases) > 0 {
 		account, err := defines.GetAccountId(ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		resolveSubscription = func(database string) (*plan.SubscriptionMeta, error) {
 			alias, tracked := state.subscriptionAliases[queryPublicationRestoreSource{account: account, db: database}]
@@ -1664,38 +1705,106 @@ func sortRestoreViewDependencies(
 			return alias.meta, nil
 		}
 	}
+	if replaySubscription != nil {
+		prior := resolveSubscription
+		resolveSubscription = func(database string) (*plan.SubscriptionMeta, error) {
+			if prior != nil {
+				meta, err := prior(database)
+				if meta != nil || err != nil {
+					return meta, err
+				}
+			}
+			return replaySubscription(database)
+		}
+	}
+	if len(pendingSubscriptions) != 0 {
+		prior := resolveSubscription
+		resolveSubscription = func(database string) (*plan.SubscriptionMeta, error) {
+			if pendingSubscriptions[database] {
+				return nil, errRestoreViewDeferredAlias
+			}
+			if prior != nil {
+				return prior(database)
+			}
+			return nil, nil
+		}
+	}
+	deferred := make(map[string]bool)
 	g := toposort{next: make(map[string][]string)}
 	for key, viewEntry := range viewMap {
 		// Background CREATE VIEW tries exact names before its lowercase retry.
 		// A case-folded lookup must not be the first proof of an omitted alias.
 		deps, err := collectRestoreViewDependencies(ctx, compCtx, snapshot, viewEntry, 0, resolveSubscription)
-		if err != nil && !errors.Is(err, errRestoreViewSkippedAlias) {
+		if err != nil && !errors.Is(err, errRestoreViewSkippedAlias) && !errors.Is(err, errRestoreViewDeferredAlias) {
 			deps, err = collectRestoreViewDependencies(ctx, compCtx, snapshot, viewEntry, 1, resolveSubscription)
 		}
 		if errors.Is(err, errRestoreViewSkippedAlias) {
 			continue
 		}
+		if errors.Is(err, errRestoreViewDeferredAlias) {
+			deferred[key] = true
+			g.addVertex(key)
+			continue
+		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		g.addVertex(key)
 		for _, depView := range deps {
 			depKey, err := normalizeViewDependencyKey(depView)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			g.addEdge(depKey, key)
 		}
 	}
-	return g.sort()
+	order, err := g.sort()
+	if err != nil {
+		return nil, nil, err
+	}
+	propagateDeferredRestoreViews(order, g.next, deferred)
+	return order, deferred, nil
+}
+
+// A view that depends (possibly transitively) on a deferred view must
+// be deferred too. Edges run from prerequisite to dependent.
+func propagateDeferredRestoreViews(order []string, dependents map[string][]string, deferred map[string]bool) {
+	for _, key := range order {
+		if deferred[key] {
+			for _, dependent := range dependents[key] {
+				deferred[dependent] = true
+			}
+		}
+	}
 }
 
 type restoreViewCompilerContext struct {
 	*TxnCompilerContext
 	lowerCaseTableNames      int64
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
+	dependencySnapshot       *plan.Snapshot
+	resolveSubscription      func(string) (*plan.SubscriptionMeta, error)
+}
+
+func (c restoreViewCompilerContext) Resolve(db, table string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	// The dependency builder already resolved an admitted replay alias
+	// using the restore transaction. Resolve the historical TABLE definition
+	// through that same mapping, not a second read of the outer transaction
+	// which cannot see the newly restored alias. Explicit time travel and
+	// ordinary relations continue through the default compiler path.
+	if snapshot != nil && snapshot == c.dependencySnapshot && c.resolveSubscription != nil {
+		meta, err := c.resolveSubscription(db)
+		if err != nil {
+			return nil, nil, err
+		}
+		if meta != nil && meta.GetQueryDefinition() == "" {
+			return c.TxnCompilerContext.resolveTableWithSubscription(db, table, meta, snapshot, nil, true)
+		}
+	}
+	return c.TxnCompilerContext.Resolve(db, table, snapshot)
 }
 
 func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
@@ -1704,6 +1813,10 @@ func (c restoreViewCompilerContext) GetLowerCaseTableNames() int64 {
 
 func (c restoreViewCompilerContext) GetRestoreViewLegacyRightJoinUsingStar() bool {
 	return c.legacyRightJoinUsingStar
+}
+
+func (c restoreViewCompilerContext) GetRestoreViewLegacyNaturalJoinStar() bool {
+	return c.legacyNaturalJoinStar
 }
 
 func (c restoreViewCompilerContext) GetRestoreViewLegacyIntegerCast() bool {
@@ -1735,8 +1848,11 @@ func collectRestoreViewDependencies(
 				TxnCompilerContext:       compCtx,
 				lowerCaseTableNames:      lowerCaseTableNames,
 				legacyRightJoinUsingStar: settings.legacyRightJoinUsingStar,
+				legacyNaturalJoinStar:    settings.legacyNaturalJoinStar,
 				legacyIntegerCast:        settings.legacyIntegerCast,
 				legacyEpoch:              settings.legacyEpoch,
+				dependencySnapshot:       snapshot,
+				resolveSubscription:      resolveSubscription,
 			}
 			return plan.CollectRestoreViewDependencies(binding, stmt, snapshot, resolveSubscription)
 		}
@@ -1766,7 +1882,13 @@ func recreateTable(
 
 	var isMasterTable bool
 	isMasterTable, err = checkTableIsMaster(ctx, sid, bh, snapshotName, tblInfo.dbName, tblInfo.tblName)
+	if err != nil {
+		return err
+	}
 	if isMasterTable {
+		if level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType); level == tree.RestoreCloneLevelTable {
+			return newRestoreTableForeignKeyError(ctx, tblInfo.dbName, tblInfo.tblName)
+		}
 		// skip restore the table which is master table
 		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore master table: %v.%v", snapshotName, tblInfo.dbName, tblInfo.tblName))
 		return
@@ -2360,6 +2482,7 @@ type restoreViewCreationSettings struct {
 	parserSQLMode            string
 	securityType             string
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
 }
@@ -2373,6 +2496,7 @@ func (tblInfo *tableInfo) viewCreationSettings() restoreViewCreationSettings {
 		parserSQLMode:            legacyViewParserSQLModeForRestore,
 		securityType:             viewSecurityDefiner,
 		legacyRightJoinUsingStar: true,
+		legacyNaturalJoinStar:    true,
 		legacyIntegerCast:        true,
 		legacyEpoch:              true,
 	}
@@ -2405,6 +2529,7 @@ func (tblInfo *tableInfo) loadViewCreation(ctx context.Context) error {
 		}
 	}
 	settings.legacyRightJoinUsingStar = !data.RightJoinUsingStarOrder
+	settings.legacyNaturalJoinStar = !data.NaturalJoinStarOrder
 	settings.legacyIntegerCast = !data.IntegerCastDiagnostics
 	settings.legacyEpoch = !data.FreshEpochSemantics
 	// Use the saved text directly. SHOW CREATE TABLE renders a view's text as
@@ -2862,6 +2987,7 @@ func restoreToCluster(ctx context.Context,
 
 	subDbToRestore := make(map[string]*subDbRestoreRecord)
 	catalogRestores := make([]catalogRestoreAccountPair, 0)
+	var deferredViews []clusterDeferredRestoreViews
 	var isRestoreToCluster bool
 	var isNeedToCleanToDatabase bool
 	// drop account which not in snapshot
@@ -2943,7 +3069,7 @@ func restoreToCluster(ctx context.Context,
 			return err
 		}
 
-		if err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, account, uint64(newAccountId), subDbToRestore, isRestoreToCluster, isNeedToCleanToDatabase); err != nil {
+		if err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, account, uint64(newAccountId), subDbToRestore, isRestoreToCluster, isNeedToCleanToDatabase, &deferredViews); err != nil {
 			return err
 		}
 		catalogRestores = append(catalogRestores, catalogRestoreAccountPair{
@@ -2979,7 +3105,7 @@ func restoreToCluster(ctx context.Context,
 		isNeedToCleanToDatabase = false
 
 		// 2.0 restore droped account to new account
-		err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, account, uint64(newAccountId), subDbToRestore, isRestoreToCluster, isNeedToCleanToDatabase)
+		err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, account, uint64(newAccountId), subDbToRestore, isRestoreToCluster, isNeedToCleanToDatabase, &deferredViews)
 		if err != nil {
 			return err
 		}
@@ -2998,6 +3124,17 @@ func restoreToCluster(ctx context.Context,
 	}
 	for _, subDb := range subDbToRestore {
 		if err = restoreToSubDb(ctx, ses.GetService(), bh, snapshotName, subDb); err != nil {
+			return err
+		}
+	}
+	for _, entry := range deferredViews {
+		resolve := func(database string) (*plan.SubscriptionMeta, error) {
+			if !entry.pendingSubscriptions[database] {
+				return nil, nil
+			}
+			return resolveRestoredClusterViewSubscription(entry.ctx, ses, bh, entry.targetAccount, entry.accountName, database)
+		}
+		if err = restoreViewsFromTSWithResolver(entry.ctx, ses, bh, snapshotTs, entry.sourceAccount, entry.targetAccount, entry.views, entry.accountName, resolve); err != nil {
 			return err
 		}
 	}
@@ -3063,7 +3200,7 @@ func restoreToAccountUsingCluster(
 		}
 	}
 
-	return restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, *ar, uint64(toAccountId), nil, isRestoreToCluster, isNeedToCleanToDatabase)
+	return restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, *ar, uint64(toAccountId), nil, isRestoreToCluster, isNeedToCleanToDatabase, nil)
 }
 
 func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, snapshotName string, account accountRecord) (err error) {
@@ -3148,6 +3285,66 @@ func dropExistsAccount(
 	return
 }
 
+type clusterDeferredRestoreViews struct {
+	ctx                  context.Context
+	sourceAccount        uint32
+	targetAccount        uint32
+	accountName          string
+	views                map[string]*tableInfo
+	pendingSubscriptions map[string]bool
+}
+
+// The dependency planner belongs to the outer session, so it cannot see the
+// alias rebuilt in the still-open restore transaction. Resolve only an actual
+// alias encountered by a deferred view, using the restore executor and the
+// recipient's identity, then reuse the existing restore-view ACL recheck.
+func resolveRestoredClusterViewSubscription(
+	ctx context.Context, ses FeSession, bh BackgroundExec, account uint32, recipientName, database string,
+) (*plan.SubscriptionMeta, error) {
+	state := queryPublicationRestoreState(ctx)
+	if state == nil {
+		return nil, moerr.NewInternalError(ctx, "missing cluster subscription restore state")
+	}
+	key := queryPublicationRestoreSource{account: account, db: database}
+	if alias, found := state.subscriptionAliases[key]; found {
+		if alias.meta == nil {
+			return nil, errRestoreViewSkippedAlias
+		}
+		return alias.meta, nil
+	}
+	targetCtx := defines.AttachAccountId(ctx, account)
+	subs, err := getSubInfosFromSub(targetCtx, bh, database)
+	if err != nil {
+		return nil, err
+	}
+	if len(subs) != 1 {
+		return nil, moerr.NewInternalErrorf(ctx, "cannot resolve restored subscription %s", database)
+	}
+	sub := subs[0]
+	if sub.SubAccountId != int32(account) || sub.SubName != database || sub.Status != pubsub.SubStatusNormal {
+		return nil, moerr.NewInternalErrorf(ctx, "invalid restored subscription identity for %s", database)
+	}
+	recipient := queryPublicationRestoreViewSession{
+		FeSession: ses,
+		recipient: &TenantInfo{Tenant: recipientName, TenantID: account},
+	}
+	meta, err := queryPublicationSubscriptionAtStatement(targetCtx, recipient, sub, bh, bh, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	// QUERY aliases have their own confirmed grant mapping. Never
+	// manufacture one from a TABLE subscription or mismatched identity.
+	if meta == nil || meta.GetQueryDefinition() != "" || meta.SubName != database ||
+		meta.AccountId != sub.PubAccountId || meta.AccountName != sub.PubAccountName ||
+		meta.Name != sub.PubName || meta.DbName != sub.PubDbName || meta.Tables != sub.PubTables {
+		return nil, moerr.NewInternalErrorf(ctx, "invalid restored TABLE subscription mapping for %s", database)
+	}
+	state.rememberSubscriptionAlias(account, database, queryPublicationRestoreAlias{
+		meta: meta, recipient: recipientName,
+	})
+	return meta, nil
+}
+
 func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	ses *Session,
 	bh BackgroundExec,
@@ -3158,6 +3355,7 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	subDbToRestore map[string]*subDbRestoreRecord,
 	isRestoreCluster bool,
 	isNeedToCleanToDatabase bool,
+	deferredViews *[]clusterDeferredRestoreViews,
 ) (err error) {
 
 	getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to restore dropped account: %v, account id: %d to new account id: %d, restore timestamp: %d", snapshotName, account.accountName, account.accountId, toAccountId, snapshotTs))
@@ -3261,6 +3459,38 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 		}
 	}
 
+	if len(viewMap) > 0 && isRestoreCluster && deferredViews != nil && fromAccount == toAccountId {
+		pending := make(map[string]bool)
+		for _, sub := range subDbToRestore {
+			if sub.targetAccount == uint32(toAccountId) {
+				pending[sub.dbName] = true
+			}
+		}
+		if len(pending) != 0 {
+			snapshot := &plan.Snapshot{
+				TS:     &timestamp.Timestamp{PhysicalTime: snapshotTs},
+				Tenant: &plan.SnapshotTenant{TenantName: account.accountName, TenantID: uint32(fromAccount)},
+			}
+			order, deferred, sortErr := sortRestoreViewDependenciesWithPendingSubscriptions(defines.AttachAccountId(ctx, uint32(toAccountId)), ses, snapshot, viewMap, pending, nil)
+			if sortErr != nil {
+				return sortErr
+			}
+			deferredMap := make(map[string]*tableInfo)
+			for key := range deferred {
+				if view, ok := viewMap[key]; ok {
+					deferredMap[key] = view
+					delete(viewMap, key)
+				}
+			}
+			if err = restoreViewsInOrderFromTS(ctx, ses, bh, snapshotTs, uint32(fromAccount), uint32(toAccountId), viewMap, order); err != nil {
+				return err
+			}
+			if len(deferredMap) != 0 {
+				*deferredViews = append(*deferredViews, clusterDeferredRestoreViews{ctx: ctx, sourceAccount: uint32(fromAccount), targetAccount: uint32(toAccountId), accountName: account.accountName, views: deferredMap, pendingSubscriptions: pending})
+			}
+			viewMap = nil // ordinary views already replayed
+		}
+	}
 	if len(viewMap) > 0 {
 		if err = restoreViewsFromTS(
 			ctx,
@@ -3487,6 +3717,18 @@ func validateRestoreDatabaseTarget(ctx context.Context, sid string, bh Backgroun
 	}
 	if referenced {
 		return newRestoreDatabaseForeignKeyError(ctx, dbName)
+	}
+	return nil
+}
+
+func validateRestoreTableTarget(ctx context.Context, sid string, bh BackgroundExec, restoreName, dbName, tblName string, accountID uint32) error {
+	toCtx := defines.AttachAccountId(ctx, accountID)
+	referenced, err := checkTableIsMaster(toCtx, sid, bh, restoreName, dbName, tblName)
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return newRestoreTableForeignKeyError(ctx, dbName, tblName)
 	}
 	return nil
 }

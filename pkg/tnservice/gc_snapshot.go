@@ -24,6 +24,22 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 )
 
+// observeGCReaders only selects a target for a manual checkpoint request.
+// Never advance the remote cutoff here. Only minActiveSnapshot can fence
+// readers, using the actual global checkpoint selected for deletion.
+func (s *store) observeGCReaders(ctx context.Context) (types.TS, error) {
+	if s.hakeeperClient == nil || s.queryClient == nil {
+		return types.TS{}, moerr.NewInternalError(ctx, "missing GC reader client")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	details, err := s.hakeeperClient.GetClusterDetails(ctx)
+	if err != nil {
+		return types.TS{}, err
+	}
+	return s.probeGCReaders(ctx, details, types.TS{})
+}
+
 // minActiveSnapshot uses one deadline for the authoritative read and every
 // process probe. A route can expire while its CN still reads shared storage.
 func (s *store) minActiveSnapshot(ctx context.Context, end types.TS) (types.TS, error) {

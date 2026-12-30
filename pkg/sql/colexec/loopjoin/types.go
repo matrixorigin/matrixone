@@ -82,6 +82,7 @@ type container struct {
 	// batch/row cursor: a condition may have consumed an arbitrary number of
 	// false rows before a result batch fills.
 	probeMatched bool
+	rangeBuild   rangeBuildState
 	// condVec is the read-only result for exactly one
 	// (probeIdx, batIdx, [condStart,condEnd)) window. Expression results stay
 	// valid until the next Eval call, so retaining this pointer prevents a split
@@ -339,6 +340,7 @@ func (ctr *container) cleanNonEqCondExecutor() {
 }
 
 func (ctr *container) cleanHashMap() {
+	ctr.rangeBuild = rangeUnchecked
 	if ctr.mp != nil {
 		ctr.mp.Free()
 		ctr.mp = nil

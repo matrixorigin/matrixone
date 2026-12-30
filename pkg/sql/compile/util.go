@@ -548,8 +548,8 @@ func indexPartExpressions(tableDef *plan.TableDef, indexDef *plan.IndexDef) ([]s
 	if spatialIndex && len(parts) > 0 {
 		parts = parts[:1]
 	}
-	if plan2.IsUnicodeCIIndex(indexDef) {
-		return []string{"_unicode_ci_key(" + quoteMySQLIdent(parts[0]) + ")"}, nil
+	if fn := plan2.IndexWeightFunction(indexDef); fn != "" {
+		return []string{fn + "(" + quoteMySQLIdent(parts[0]) + ")"}, nil
 	}
 	expressions := make([]string, len(parts))
 	for i, part := range parts {

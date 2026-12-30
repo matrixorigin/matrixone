@@ -3048,6 +3048,9 @@ func (m *lockTableHolders) getVersion() uint64 {
 type lockTableHolder struct {
 	sync.RWMutex
 	tables map[uint64]lockTable
+	// A complete keeper scan observed only local binds. Readers can publish
+	// this under RLock. Removal preserves it; insertion or replacement cannot.
+	onlyLocal atomic.Bool
 }
 
 type lockTableHolderSetResult struct {
@@ -3074,6 +3077,7 @@ func (m *lockTableHolder) set(
 
 	if !ok {
 		m.tables[id] = new
+		m.onlyLocal.Store(false)
 		m.Unlock()
 		return lockTableHolderSetResult{
 			current: new,
@@ -3085,6 +3089,7 @@ func (m *lockTableHolder) set(
 	newBind := new.getBind()
 	if oldBind.Changed(newBind) {
 		m.tables[id] = new
+		m.onlyLocal.Store(false)
 		m.Unlock()
 		return lockTableHolderSetResult{
 			current:  new,

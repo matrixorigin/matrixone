@@ -15,6 +15,8 @@
 package catalog
 
 import (
+	"sync"
+
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -45,17 +47,60 @@ func (es EntryState) Repr() string {
 	panic("not supported")
 }
 
+type tombstoneSchemaKey struct {
+	pkType          types.Type
+	blockMaxRows    uint32
+	objectMaxBlocks uint32
+}
+
+// Bound process-wide retention even for workloads that vary key widths or
+// storage layout on every DDL. Uncached shapes keep the original behavior.
+const maxTombstoneSchemas = 256
+
+var tombstoneSchemas = struct {
+	sync.RWMutex
+	byKey map[tombstoneSchemaKey]*Schema
+}{byKey: make(map[tombstoneSchemaKey]*Schema)}
+
+// GetTombstoneSchema returns an immutable schema shared by equivalent tables.
 func GetTombstoneSchema(objectSchema *Schema) *Schema {
 	if !objectSchema.HasPKOrFakePK() {
 		return nil
 	}
-	pkType := objectSchema.GetPrimaryKey().GetType()
+	key := tombstoneSchemaKey{
+		pkType:          objectSchema.GetPrimaryKey().GetType(),
+		blockMaxRows:    objectSchema.Extra.BlockMaxRows,
+		objectMaxBlocks: objectSchema.Extra.ObjectMaxBlocks,
+	}
+	tombstoneSchemas.RLock()
+	cached := tombstoneSchemas.byKey[key]
+	full := len(tombstoneSchemas.byKey) >= maxTombstoneSchemas
+	tombstoneSchemas.RUnlock()
+	if cached != nil {
+		return cached
+	}
+	schema := newTombstoneSchema(key)
+	if full {
+		return schema
+	}
+	tombstoneSchemas.Lock()
+	defer tombstoneSchemas.Unlock()
+	if cached := tombstoneSchemas.byKey[key]; cached != nil {
+		return cached
+	}
+	if len(tombstoneSchemas.byKey) < maxTombstoneSchemas {
+		tombstoneSchemas.byKey[key] = schema
+	}
+	return schema
+}
+
+func newTombstoneSchema(key tombstoneSchemaKey) *Schema {
 	schema := NewEmptySchema("tombstone")
-	schema.Extra.BlockMaxRows = objectSchema.Extra.BlockMaxRows
-	schema.Extra.ObjectMaxBlocks = objectSchema.Extra.ObjectMaxBlocks
+	schema.Extra.BlockMaxRows = key.blockMaxRows
+	schema.Extra.ObjectMaxBlocks = key.objectMaxBlocks
 	colTypes := []types.Type{
 		types.T_Rowid.ToType(),
-		pkType,
+		key.pkType,
 	}
 	for i, colname := range objectio.TombstoneAttrs_CN_Created {
 		if i == 0 {

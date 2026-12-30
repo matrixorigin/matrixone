@@ -117,9 +117,10 @@ type LocalDisttaeDataSource struct {
 
 	// runtime config
 	rc struct {
-		prefetchDisabled    bool
-		batchPrefetchCursor int
-		WorkspaceLocked     bool
+		prefetchDisabled       bool
+		batchPrefetchCursor    int
+		orderedPrefetchObjects map[types.Objectid]struct{}
+		WorkspaceLocked        bool
 		//SkipPStateDeletes   bool
 	}
 
@@ -133,7 +134,6 @@ type LocalDisttaeDataSource struct {
 
 	//TODO:: It's so ugly, need to refactor
 	//for order by
-	desc     bool
 	blockZMS []index.ZM
 	sorted   bool // blks need to be sorted by zonemap
 	OrderBy  []*plan.OrderBySpec
@@ -194,21 +194,19 @@ func (ls *LocalDisttaeDataSource) GetOrderBy() []*plan.OrderBySpec {
 	return ls.OrderBy
 }
 
+func (ls *LocalDisttaeDataSource) descending() bool {
+	return ls.OrderBy[0].Flag&plan.OrderBySpec_DESC != 0
+}
+
 func (ls *LocalDisttaeDataSource) SetFilterZM(zm objectio.ZoneMap) {
 	if len(ls.OrderBy) == 0 || !readutil.OrderByZoneMapMatches(zm, ls.OrderBy[0]) {
 		return
 	}
-	if !ls.filterZM.IsInited() {
+	// Memory batches can update the bound before persisted blocks are sorted.
+	if !ls.filterZM.IsInited() ||
+		(ls.descending() && ls.filterZM.CompareMax(zm) < 0) ||
+		(!ls.descending() && ls.filterZM.CompareMin(zm) > 0) {
 		ls.filterZM = zm.Clone()
-		return
-	}
-	if ls.desc && ls.filterZM.CompareMax(zm) < 0 {
-		ls.filterZM = zm.Clone()
-		return
-	}
-	if !ls.desc && ls.filterZM.CompareMin(zm) > 0 {
-		ls.filterZM = zm.Clone()
-		return
 	}
 }
 
@@ -217,7 +215,7 @@ func (ls *LocalDisttaeDataSource) needReadBlkByZM(i int) bool {
 	if !ls.filterZM.IsInited() || !zm.IsInited() {
 		return true
 	}
-	if ls.desc {
+	if ls.descending() {
 		return ls.filterZM.CompareMax(zm) <= 0
 	} else {
 		return ls.filterZM.CompareMin(zm) >= 0
@@ -361,7 +359,7 @@ func (ls *LocalDisttaeDataSource) sortBlockList() {
 		}
 		return 1, true
 	}
-	if ls.desc {
+	if ls.descending() {
 		slices.SortFunc(helper, func(a, b *blockSortHelper) int {
 			if r, done := compareInit(a, b); done {
 				return r
@@ -460,7 +458,6 @@ func (ls *LocalDisttaeDataSource) Next(
 		}()
 	}
 
-	// bathed prefetch block data and deletes
 	ls.batchPrefetch(ctx)
 
 	for {
@@ -520,7 +517,6 @@ func (ls *LocalDisttaeDataSource) handleOrderBy() {
 	// for ordered scan, sort blocklist by zonemap info, and then filter by zonemap
 	if len(ls.OrderBy) > 0 && ls.Limit == 0 {
 		if !ls.sorted {
-			ls.desc = ls.OrderBy[0].Flag&plan.OrderBySpec_DESC != 0
 			ls.getBlockZMs()
 			ls.sortBlockList()
 			ls.sorted = true
@@ -1528,29 +1524,67 @@ func (i *reusableObjectStatsIter) next() (*objectio.ObjectStats, error) {
 	return &i.current, nil
 }
 
-func (ls *LocalDisttaeDataSource) batchPrefetch(ctx context.Context) {
-	if ls.rc.prefetchDisabled {
-		return
+// Sorting by zone map can interleave blocks of the same object. Remember
+// objects across refills, bounded by the existing prefetch window.
+func (ls *LocalDisttaeDataSource) markOrderedPrefetch(obj types.Objectid) bool {
+	seen := ls.rc.orderedPrefetchObjects
+	if seen == nil {
+		// The foreground already read the first object.
+		seen = map[types.Objectid]struct{}{*ls.rangeSlice.Get(0).BlockID.Object(): {}}
+		ls.rc.orderedPrefetchObjects = seen
 	}
-	if ls.rc.batchPrefetchCursor >= ls.rangeSlice.Len() ||
-		ls.rangesCursor < ls.rc.batchPrefetchCursor {
-		return
+	if _, ok := seen[obj]; ok {
+		return false
 	}
+	if len(seen) >= readutil.BatchPrefetchSize {
+		clear(seen)
+	}
+	seen[obj] = struct{}{}
+	return true
+}
 
-	batchSize := min(readutil.BatchPrefetchSize, ls.rangeSlice.Len()-ls.rangesCursor)
+func (ls *LocalDisttaeDataSource) batchPrefetch(ctx context.Context) {
+	if ls.rc.prefetchDisabled || ls.rc.batchPrefetchCursor >= ls.rangeSlice.Len() {
+		return
+	}
 
 	begin := ls.rangesCursor
-	end := ls.rangesCursor + batchSize
+	window := readutil.BatchPrefetchSize
+	// Index readers can carry a static limit outside the data source.
+	ordered := len(ls.OrderBy) > 0 && ls.Limit == 0 && ls.table.tableDef.GetTableType() == catalog.SystemOrdinaryRel
+	if ordered {
+		// Let Top see the first batch before speculating. The original range
+		// order is unrelated to the order in which blocks will be consumed.
+		if !ls.sorted || begin == 0 || ctx.Err() != nil {
+			return
+		}
+		// Grow the lookahead with the number of blocks consumed. Refill
+		// only the new tail so long runs of ties can overlap I/O.
+		window = min(window, begin+1)
+		begin = max(begin, ls.rc.batchPrefetchCursor)
+	} else if begin < ls.rc.batchPrefetchCursor {
+		return
+	}
 
-	projection := readutil.DataPrefetchProjection(ctx)
+	end := min(ls.rangesCursor+window, ls.rangeSlice.Len())
 	var preObj types.Objectid
+	projection := readutil.DataPrefetchProjection(ctx)
 	for idx := begin; idx < end; idx++ {
+		// Unknown bounds sort first. After the first strictly worse block,
+		// no later block in this order can beat or tie the current bound.
+		if ordered && !ls.needReadBlkByZM(idx) {
+			end = idx
+			break
+		}
 		blk := ls.rangeSlice.Get(idx)
 		if blk.BlockID.Object().EQ(&preObj) {
 			continue
 		}
 
 		preObj = *blk.BlockID.Object()
+		if ordered && !ls.markOrderedPrefetch(preObj) {
+			continue
+		}
 
 		// prefetch blk data
 		err := readutil.PrefetchDataBlock(
