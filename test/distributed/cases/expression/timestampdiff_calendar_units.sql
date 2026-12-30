@@ -44,3 +44,27 @@ select timestampdiff(MONTH, cast('0000-00-00' as date), date '2024-01-01') as ze
                      cast('2024-01-01 00:00:00' as datetime(6))) as zero_datetime_first,
        timestampdiff(MONTH, cast('2024-01-01 00:00:00' as datetime(6)),
                      cast('0000-00-00 00:00:00' as datetime(6))) as zero_datetime_second;
+
+-- #31907: calendar days cross midnight before a complete day elapses.
+select datediff(tm, curdate()) as date_delta,
+       datediff(date(tm), curdate()) as date_fn,
+       datediff(cast(tm as date), curdate()) as date_cast,
+       timestampdiff(DAY, curdate(), tm) as days_fwd,
+       timestampdiff(DAY, tm, curdate()) as days_rev,
+       timestampdiff(MICROSECOND, curdate(), tm) as elapsed_us,
+       timestampdiff(MICROSECOND, timestamp(curdate(), tm), timestamp(tm)) as timestamp_delta,
+       datediff(last_day(tm), last_day(timestamp(curdate(), tm))) as month_end_delta,
+       extract(YEAR from tm) as duration_year
+from (select cast('-12:30:00' as time(6)) as tm
+      union all select cast('-00:00:00.000001' as time(6))
+      union all select cast('01:02:03' as time(6))
+      union all select cast('50:00:00' as time(6))) durations
+order by tm;
+
+-- Extract the civil clock even when the calendar date is tomorrow in UTC.
+select timestampdiff(MICROSECOND, curdate(), time(cast(tm as datetime(6)))) as clock_fn,
+       timestampdiff(MICROSECOND, curdate(), cast(cast(tm as datetime(6)) as time(6))) as clock_cast
+from (select cast('01:02:03' as time(6)) as tm
+      union all select cast('25:02:03' as time(6))
+      union all select cast('49:02:03' as time(6))) durations
+order by tm;

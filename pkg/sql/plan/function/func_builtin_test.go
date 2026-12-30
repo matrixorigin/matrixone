@@ -2799,6 +2799,32 @@ func TestBuiltInCurrentTimeNoArgDefaultsToZeroFSP(t *testing.T) {
 	}
 }
 
+func TestCurrentTimeUsesSessionClockAcrossMidnight(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	year, month, day := time.Now().UTC().Date()
+	proc.Base.UnixTime = time.Date(year, month, day, 15, 2, 3, 654321000, time.UTC).UnixNano()
+	proc.GetSessionInfo().TimeZone = time.FixedZone("UTC+13", 13*3600)
+	input, err := vector.NewConstFixed(types.T_int64.ToType(), int64(6), 1, proc.Mp())
+	require.NoError(t, err)
+	defer input.Free(proc.Mp())
+	for _, tc := range []struct {
+		name string
+		hour uint64
+	}{
+		{"curtime", 4},
+		{"current_time", 4},
+		{"utc_time", 15},
+	} {
+		fn := mustResolveFunction(t, proc.Ctx, tc.name, []types.Type{types.T_int64.ToType()})
+		out, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{input}, 1)
+		require.NoError(t, err)
+		got := vector.MustFixedColWithTypeCheck[types.Time](out)[0]
+		out.Free(proc.Mp())
+		require.Equal(t, types.TimeFromClock(false, tc.hour, 2, 3, 654321), got, tc.name)
+	}
+}
+
 func TestBuiltInCurrentTimePrecisionValidation(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()

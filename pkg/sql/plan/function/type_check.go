@@ -421,9 +421,8 @@ func fixedTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 	return fixedTypeMatchExcept(overloads, inputs, -1)
 }
 
-// The DATETIME overload is for native DATETIME values. In particular, an
-// implicit TIME -> DATETIME cast uses the host date and cannot supply a valid
-// UNIX epoch for the statement's date.
+// The DATETIME overload is for native DATETIME values. UNIX_TIMESTAMP
+// does not accept a bare duration as a calendar instant.
 func unixTimestampTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 	if len(inputs) == 0 {
 		return fixedTypeMatchOnly(overloads, inputs, 0)
@@ -449,7 +448,8 @@ func legacyUnixTimestampTypeMatch(overloads []overload, inputs []types.Type) che
 // the historical character coercion (including numeric and NULL arguments).
 func lastDayTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 	if len(inputs) == 1 {
-		if inputs[0].Oid == types.T_date {
+		// typeswitch:partial only TIME needs conversion to DATE here. DATETIME keeps its native overload.
+		if inputs[0].Oid == types.T_date || inputs[0].Oid == types.T_time {
 			return fixedTypeMatchOnly(overloads, inputs, 2)
 		}
 		if inputs[0].Oid == types.T_datetime {
@@ -457,6 +457,19 @@ func lastDayTypeMatch(overloads []overload, inputs []types.Type) checkResult {
 		}
 	}
 	return fixedTypeMatch(overloads[:2], inputs)
+}
+
+// TIMESTAMPDIFF measures complete elapsed units. A DATE cast of a TIME
+// operand would lose the sub-day remainder before computing the difference.
+func timestampDiffTypeMatch(overloads []overload, inputs []types.Type) checkResult {
+	if len(inputs) == 3 && (inputs[1].Oid == types.T_time || inputs[2].Oid == types.T_time) &&
+		isTemporalContextSource(inputs[1].Oid) && isTemporalContextSource(inputs[2].Oid) {
+		if inputs[0].Oid == types.T_char {
+			return fixedTypeMatchOnly(overloads, inputs, 4)
+		}
+		return fixedTypeMatchOnly(overloads, inputs, 0)
+	}
+	return fixedTypeMatch(overloads, inputs)
 }
 
 // Persisted 4.2 expressions keep overloads 0..4 and their original physical

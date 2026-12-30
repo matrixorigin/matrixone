@@ -24,6 +24,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTimeCalendarResolution(t *testing.T) {
+	tm := types.T_time.ToTypeWithScale(6)
+	date := types.T_date.ToType()
+	unit := types.T_varchar.ToType()
+	for _, tc := range []struct {
+		name   string
+		args   []types.Type
+		slot   int
+		target types.T
+	}{
+		{"timestamp", []types.Type{tm}, 0, types.T_datetime},
+		{"timestampdiff", []types.Type{unit, date, tm}, 2, types.T_datetime},
+		{"timestampdiff", []types.Type{unit, tm, date}, 1, types.T_datetime},
+		{"timestampdiff", []types.Type{types.T_char.ToType(), tm, tm}, 1, types.T_datetime},
+		{"last_day", []types.Type{tm}, 0, types.T_date},
+		{"datediff", []types.Type{tm, date}, 0, types.T_date},
+	} {
+		fn := mustResolveFunction(t, t.Context(), tc.name, tc.args)
+		require.True(t, fn.needCast, tc.name)
+		require.Equal(t, tc.target, fn.targetTypes[tc.slot].Oid, tc.name)
+		if tc.target == types.T_datetime {
+			require.Equal(t, tm.Scale, fn.targetTypes[tc.slot].Scale, tc.name)
+		}
+		if tc.name == "timestamp" {
+			require.Equal(t, types.T_datetime, fn.GetReturnType().Oid)
+			require.Equal(t, tm.Scale, fn.GetReturnType().Scale)
+		}
+	}
+}
+
 func TestTemporalContextResolution(t *testing.T) {
 	for _, oid := range []types.T{types.T_date, types.T_datetime, types.T_time, types.T_timestamp} {
 		source := oid.ToTypeWithScale(6)

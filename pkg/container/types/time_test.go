@@ -17,10 +17,20 @@ package types
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTimeToDateSignedOffset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The synthetic clock starts at midnight UTC on 2000-01-01.
+		require.Equal(t, DateFromCalendar(1999, 12, 31), Time(-1).ToDate())
+		require.Equal(t, DateFromCalendar(2000, 1, 1), TimeFromClock(false, 23, 59, 59, 999999).ToDate())
+		require.Equal(t, DateFromCalendar(2000, 1, 3), TimeFromClock(false, 50, 0, 0, 0).ToDate())
+	})
+}
 
 func TestTimeToDecimalPreservesRangeError(t *testing.T) {
 	for _, negative := range []bool{false, true} {

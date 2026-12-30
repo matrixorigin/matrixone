@@ -1441,6 +1441,12 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 		s := vector.GenerateFunctionFixedTypeParameter[types.Datetime](from)
 		err = datetimeToOthers(execProc, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_time:
+		if toType.Oid == types.T_date {
+			return TimeToDate(parameters, result, execProc, length)
+		}
+		if toType.Oid == types.T_datetime {
+			return timeToDatetime(parameters, result, execProc, length, toType.Scale)
+		}
 		s := vector.GenerateFunctionFixedTypeParameter[types.Time](from)
 		err = timeToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_timestamp:
@@ -2660,6 +2666,7 @@ func timeToOthers(proc *process.Process,
 	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
+	// typeswitch:partial DATE and DATETIME use the input vector directly in newCast. TIME has no TIMESTAMP or YEAR target.
 	switch toType.Oid {
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
@@ -2688,12 +2695,6 @@ func timeToOthers(proc *process.Process,
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
 		return timeToInteger(ctx, source, rs, length)
-	case types.T_date:
-		rs := vector.MustFunctionResult[types.Date](result)
-		return timeToDate(source, rs, length)
-	case types.T_datetime:
-		rs := vector.MustFunctionResult[types.Datetime](result)
-		return timeToDatetime(source, rs, length)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
 		return timeToTime(proc, source, rs, length, toType.Scale, mode)
@@ -5413,10 +5414,7 @@ func datetimeToTime(
 				return err
 			}
 		} else {
-			value := v.ToTime(totype.Scale)
-			if truncate {
-				value = v.ToTime(6).TruncateToScaleWithoutRounding(totype.Scale)
-			}
+			value := datetimeClockTime(v, totype.Scale, truncate)
 			if err := to.Append(value, false); err != nil {
 				return err
 			}
@@ -5441,27 +5439,24 @@ func timestampToTime(
 		if null {
 			to.AppendMustNull()
 		} else {
-			value := timestampToSessionClockTime(v, zone, totype.Scale)
-			if truncate {
-				dtValue := v.ToDatetime(zone)
-				if dtValue != types.ZeroDatetime {
-					timeOfDay := int64(dtValue) - int64(dtValue.ToDate().ToDatetime())
-					value = types.Time(timeOfDay).TruncateToScaleWithoutRounding(totype.Scale)
-				}
-			}
+			value := datetimeClockTime(v.ToDatetime(zone), totype.Scale, truncate)
 			to.AppendMustValue(value)
 		}
 	}
 	return nil
 }
 
-func timestampToSessionClockTime(v types.Timestamp, zone *time.Location, scale int32) types.Time {
-	dt := v.ToDatetime(zone)
+// A calendar value stores a civil clock. Its date relative to UTC today
+// cannot tell us whether it originated from a duration longer than a day.
+func datetimeClockTime(dt types.Datetime, scale int32, truncate bool) types.Time {
 	if dt == types.ZeroDatetime {
 		return 0
 	}
-	timeOfDay := int64(dt) - int64(dt.ToDate().ToDatetime())
-	return types.Time(timeOfDay).TruncateToScale(scale)
+	clock := types.Time(dt - dt.ToDate().ToDatetime())
+	if truncate {
+		return clock.TruncateToScaleWithoutRounding(scale)
+	}
+	return clock.TruncateToScale(scale)
 }
 
 func dateToTimestamp(
@@ -5867,25 +5862,22 @@ func timestampToDatetime(
 	return nil
 }
 
-func timeToDatetime(
-	from vector.FunctionParameterWrapper[types.Time],
-	to *vector.FunctionResult[types.Datetime], length int) error {
-	var i uint64
-	l := uint64(length)
-	totype := to.GetType()
-	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
-		if null {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			if err := to.Append(v.ToDatetime(totype.Scale), false); err != nil {
-				return err
-			}
+func timeToDatetime(parameters []*vector.Vector, result vector.FunctionResultWrapper,
+	proc *process.Process, length int, scale int32) error {
+	midnight := statementDate(proc).ToDatetime()
+	adjust := types.Datetime.TruncateToScale
+	if scale < 6 {
+		truncate, err := process.ResolveTimeTruncateFractional(proc)
+		if err != nil {
+			return err
+		}
+		if truncate {
+			adjust = types.Datetime.TruncateToScaleWithoutRounding
 		}
 	}
-	return nil
+	return opUnaryFixedToFixed[types.Time, types.Datetime](parameters, result, proc, length, func(v types.Time) types.Datetime {
+		return adjust(midnight+types.Datetime(v), scale)
+	})
 }
 
 func datetimeToDate(
@@ -6072,26 +6064,6 @@ func timeToInteger[T constraints.Integer](
 				return err
 			}
 			if err := to.Append(T(r), false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func timeToDate(
-	from vector.FunctionParameterWrapper[types.Time],
-	to *vector.FunctionResult[types.Date], length int) error {
-	var i uint64
-	l := uint64(length)
-	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
-		if null {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			if err := to.Append(v.ToDate(), false); err != nil {
 				return err
 			}
 		}

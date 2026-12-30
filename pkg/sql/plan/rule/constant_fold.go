@@ -1199,6 +1199,11 @@ func isSqlModeDependentTemporalCast(fn *plan.Function) bool {
 		default:
 			return false
 		}
+	case types.T_time:
+		// A prepared TIME conversion needs EXECUTE's session date.
+		target := types.T(fn.Args[1].Typ.Id)
+		// typeswitch:partial only DATE and DATETIME anchor a TIME to the statement clock.
+		return target == types.T_date || target == types.T_datetime
 	case types.T_date, types.T_datetime:
 		if types.T(fn.Args[1].Typ.Id) != types.T_date ||
 			(!fn.SyntaxExplicitCast && overloadID != 1) {
@@ -1235,7 +1240,7 @@ func isSqlModeDependentTemporalFunction(fn *plan.Function) bool {
 	argType := types.T(fn.Args[0].Typ.Id)
 	switch functionID {
 	case function.DATE:
-		return argType == types.T_date || argType == types.T_datetime || argType.IsMySQLString()
+		return argType == types.T_date || argType == types.T_datetime || argType == types.T_time || argType.IsMySQLString()
 	case function.DAY:
 		// DAY is resolved through a DATE argument. Retain its literal-to-DATE
 		// conversion until EXECUTE so NO_ZERO_DATE can still null it.

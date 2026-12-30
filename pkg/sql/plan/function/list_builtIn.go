@@ -7648,7 +7648,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 		functionId: TIMESTAMPDIFF,
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn:    timestampDiffTypeMatch,
 
 		Overloads: []overload{
 			scalarOverload(0, []types.T{types.T_varchar, types.T_datetime, types.T_datetime}, returnsInt64, TimestampDiff),

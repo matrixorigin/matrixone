@@ -1233,22 +1233,19 @@ func BitLengthFunc(ivecs []*vector.Vector, result vector.FunctionResultWrapper, 
 	})
 }
 
-func CurrentDate(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	var err error
-
+// TIME is a signed duration. Its calendar anchor is CURDATE() at the
+// statement's start, even when the session date differs from UTC.
+func statementDate(proc *process.Process) types.Date {
 	loc := proc.GetSessionInfo().TimeZone
 	if loc == nil {
 		logutil.Warn("missing timezone in session info")
 		loc = time.Local
 	}
-	ts := types.UnixNanoToTimestamp(proc.GetUnixTime())
-	dateTimes := make([]types.Datetime, 1)
-	dateTimes, err = types.TimestampToDatetime(loc, []types.Timestamp{ts}, dateTimes)
-	if err != nil {
-		return err
-	}
-	r := dateTimes[0].ToDate()
+	return types.UnixNanoToTimestamp(proc.GetUnixTime()).ToDatetime(loc).ToDate()
+}
 
+func CurrentDate(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	r := statementDate(proc)
 	return opNoneParamToFixed[types.Date](result, proc, length, func() types.Date {
 		return r
 	})
@@ -1311,8 +1308,9 @@ func DatetimeToDate(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 }
 
 func TimeToDate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	midnight := statementDate(proc).ToDatetime()
 	return opUnaryFixedToFixed[types.Time, types.Date](ivecs, result, proc, length, func(v types.Time) types.Date {
-		return v.ToDate()
+		return (midnight + types.Datetime(v)).ToDate()
 	})
 }
 
@@ -6500,7 +6498,7 @@ func DateToTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 func DatetimeToTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	scale := result.GetResultVector().GetType().Scale
 	return opUnaryFixedToFixed[types.Datetime, types.Time](ivecs, result, proc, length, func(v types.Datetime) types.Time {
-		return v.ToTime(scale)
+		return datetimeClockTime(v, scale, false)
 	})
 }
 
@@ -6511,7 +6509,7 @@ func TimestampToTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 		loc = proc.GetSessionInfo().TimeZone
 	}
 	return opUnaryFixedToFixed[types.Timestamp, types.Time](ivecs, result, proc, length, func(v types.Timestamp) types.Time {
-		return v.ToDatetime(loc).ToTime(scale)
+		return datetimeClockTime(v.ToDatetime(loc), scale, false)
 	})
 }
 

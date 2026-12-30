@@ -350,6 +350,22 @@ func TestPreparedConstantFoldKeepsSqlModeDependentTemporalCast(t *testing.T) {
 	}
 }
 
+func TestPreparedTimeCalendarKeepsStatementDate(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	tm := types.T_time.ToTypeWithScale(6)
+	for _, target := range []types.Type{types.T_date.ToType(), types.T_datetime.ToTypeWithScale(6)} {
+		expr := makeConstantCastExpr(t, "cast", tm, target, "")
+		expr.GetF().Args[0].GetLit().Value = &plan.Literal_Timeval{Timeval: -1}
+		require.NotNil(t, NewConstantFold(true).constantFold(expr, proc).GetF())
+	}
+	fn, err := function.GetFunctionByName(t.Context(), "date", []types.Type{tm})
+	require.NoError(t, err)
+	expr := plan.NewFunctionExpr(fn.GetReturnType().PlanType(),
+		&plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "date"},
+		[]*plan.Expr{plan.NewLiteralExpr(tm.PlanType(), &plan.Literal{Value: &plan.Literal_Timeval{Timeval: -1}})})
+	require.NotNil(t, NewConstantFold(true).constantFold(expr, proc).GetF())
+}
+
 func TestConstantFoldStillFoldsUnaffectedCasts(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	stringType := types.New(types.T_varchar, 32, 0)

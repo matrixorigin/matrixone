@@ -2715,26 +2715,15 @@ func TestBitLengthFunc(t *testing.T) {
 	checkFunctionCases(t, BitLengthFunc, initBitLengthFuncTestCase())
 }
 
-func initCurrentDateTestCase() []scalarCase {
-	return []scalarCase{
-		namedCase("test current date",
-			NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{types.Date(111)}, nil),
-			NewFunctionTestInput(types.T_date.ToType(), []types.Date{types.Date(111)}, nil),
-		),
-	}
-}
-
 func TestCurrentDate(t *testing.T) {
-	testCases := initCurrentDateTestCase()
-
-	// do the test work.
 	proc := testutil.NewProcess(t)
-	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc,
-			tc.inputs, tc.expect, CurrentDate)
-		s, _ := fcTC.RunAndFree()
-		require.Equal(t, s, false)
-	}
+	proc.Base.UnixTime = time.Date(2024, 3, 1, 1, 0, 0, 0, time.UTC).UnixNano()
+	proc.GetSessionInfo().TimeZone = time.FixedZone("UTC-08", -8*3600)
+	checkFunction(t, proc, CurrentDate, NewFunctionTestResult(types.T_date.ToType(), false,
+		[]types.Date{types.DateFromCalendar(2024, 2, 29)}, nil))
+	proc.Base.UnixTime += int64(24 * time.Hour)
+	checkFunction(t, proc, CurrentDate, NewFunctionTestResult(types.T_date.ToType(), false,
+		[]types.Date{types.DateFromCalendar(2024, 3, 1)}, nil))
 }
 
 func initDateToDateTestCase() []scalarCase {
@@ -2766,18 +2755,79 @@ func TestDatetimeToDate(t *testing.T) {
 	checkFunctionCases(t, DatetimeToDate, initDatetimeToDateTestCase())
 }
 
-func initTimeToDateTestCase() []scalarCase {
-	t, _ := types.ParseTime("2020-10-10 11:11:11", 6)
-	return []scalarCase{
-		namedCase("test datetime to date",
-			NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{t.ToDate()}, nil),
-			NewFunctionTestInput(types.T_time.ToType(), []types.Time{t}, nil),
-		),
+func TestTimeToDate(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.Base.UnixTime = time.Date(2024, 3, 1, 1, 0, 0, 0, time.UTC).UnixNano()
+	proc.GetSessionInfo().TimeZone = time.FixedZone("UTC-08", -8*3600)
+	nulls := []bool{false, false, true, false, false}
+	input := NewFunctionTestInput(types.T_time.ToTypeWithScale(6), []types.Time{
+		-1, types.TimeFromClock(false, 1, 2, 3, 0), 0,
+		types.TimeFromClock(false, 50, 0, 0, 0), types.TimeFromClock(true, 12, 30, 0, 0),
+	}, nulls)
+	wantDate := NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{
+		types.DateFromCalendar(2024, 2, 28), types.DateFromCalendar(2024, 2, 29), 0,
+		types.DateFromCalendar(2024, 3, 2), types.DateFromCalendar(2024, 2, 28),
+	}, nulls)
+	checkFunction(t, proc, TimeToDate, wantDate, input)
+	checkFunction(t, proc, NewExplicitCast, wantDate, input, NewFunctionTestInput(types.T_date.ToType(), []types.Date{}, nil))
+	dt := types.T_datetime.ToTypeWithScale(6)
+	checkFunction(t, proc, NewCast, NewFunctionTestResult(dt, false, []types.Datetime{
+		types.DatetimeFromClock(2024, 2, 28, 23, 59, 59, 999999),
+		types.DatetimeFromClock(2024, 2, 29, 1, 2, 3, 0), 0,
+		types.DatetimeFromClock(2024, 3, 2, 2, 0, 0, 0),
+		types.DatetimeFromClock(2024, 2, 28, 11, 30, 0, 0),
+	}, nulls), input, NewFunctionTestInput(dt, []types.Datetime{}, nil))
+
+	proc.GetSessionInfo().TimeZone = time.UTC
+	checkFunction(t, proc, TimeToDate,
+		NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{types.DateFromCalendar(2024, 3, 1)}, nil),
+		NewFunctionTestConstInput(types.T_time.ToType(), []types.Time{0}, nil))
+
+	// DATE drops the clock directly. Lowering DATETIME precision can
+	// carry into tomorrow unless TIME_TRUNCATE_FRACTIONAL is active.
+	endOfDay := NewFunctionTestInput(types.T_time.ToTypeWithScale(6),
+		[]types.Time{types.TimeFromClock(false, 23, 59, 59, 999999)}, nil)
+	checkFunction(t, proc, TimeToDate,
+		NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{types.DateFromCalendar(2024, 3, 1)}, nil), endOfDay)
+	for _, tc := range []struct {
+		mode string
+		want types.Datetime
+	}{
+		{"", types.DatetimeFromClock(2024, 3, 2, 0, 0, 0, 0)},
+		{"TIME_TRUNCATE_FRACTIONAL", types.DatetimeFromClock(2024, 3, 1, 23, 59, 59, 0)},
+	} {
+		proc.GetSessionInfo().SqlMode = tc.mode
+		checkFunction(t, proc, NewExplicitCast,
+			NewFunctionTestResult(types.T_datetime.ToType(), false, []types.Datetime{tc.want}, nil),
+			endOfDay, NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{}, nil))
 	}
 }
 
-func TestTimeToDate(t *testing.T) {
-	checkFunctionCases(t, TimeToDate, initTimeToDateTestCase())
+func TestCalendarToTimeUsesCivilClock(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.GetSessionInfo().TimeZone = time.FixedZone("UTC+13", 13*3600)
+	tomorrow := (types.Today(time.UTC) + 1).ToDatetime()
+	clock := types.TimeFromClock(false, 1, 2, 3, 656321)
+	dt := tomorrow + types.Datetime(clock)
+	nulls := []bool{false, true, false}
+	input := NewFunctionTestInput(types.T_datetime.ToTypeWithScale(6), []types.Datetime{dt, 0, types.ZeroDatetime}, nulls)
+	want := NewFunctionTestResult(types.T_time.ToTypeWithScale(6), false, []types.Time{clock, 0, 0}, nulls)
+	checkFunction(t, proc, DatetimeToTime, want, input)
+	checkFunction(t, proc, TimestampToTime, want, NewFunctionTestInput(types.T_timestamp.ToTypeWithScale(6),
+		[]types.Timestamp{dt.ToTimestamp(proc.GetSessionInfo().TimeZone), 0, types.ZeroTimestamp}, nulls))
+	for _, tc := range []struct {
+		mode   string
+		micros uint32
+	}{
+		{"", 660000},
+		{"TIME_TRUNCATE_FRACTIONAL", 650000},
+	} {
+		proc.GetSessionInfo().SqlMode = tc.mode
+		target := types.T_time.ToTypeWithScale(2)
+		checkFunction(t, proc, NewExplicitCast,
+			NewFunctionTestResult(target, false, []types.Time{types.TimeFromClock(false, 1, 2, 3, tc.micros), 0, 0}, nulls),
+			input, NewFunctionTestInput(target, []types.Time{}, nil))
+	}
 }
 
 func initDateStringToDateTestCase() []scalarCase {

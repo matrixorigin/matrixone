@@ -495,9 +495,10 @@ func (t Time) Hour() int64 {
 	return h
 }
 
-// TODO: Get Today date from local time zone setting?
+// ToDate uses the same UTC day as ToDatetime for callers without a session.
+// SQL conversions use the statement's session-local midnight instead.
 func (t Time) ToDate() Date {
-	return Today(time.UTC)
+	return t.ToDatetime(6).ToDate()
 }
 
 // We need to truncate the part after scale position when cast

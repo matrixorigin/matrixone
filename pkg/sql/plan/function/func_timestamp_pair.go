@@ -27,6 +27,10 @@ import (
 
 func timestampPairTypeCheck(overloads []overload, inputs []types.Type) checkResult {
 	if len(inputs) == 1 {
+		if inputs[0].Oid == types.T_time {
+			// DATE would discard the duration's clock and fractional seconds.
+			return fixedTypeMatchOnly(overloads, inputs, 1)
+		}
 		if inputs[0].Oid == types.T_any || isTimestampPairString(inputs[0].Oid) {
 			// String/unknown input must not pass through a provisional DATE cast.
 			matched := fixedTypeMatch(overloads[3:5], inputs)
@@ -95,8 +99,7 @@ func timestampPairDatetimeToTime(value types.Datetime) (types.Time, bool) {
 	if value == types.ZeroDatetime {
 		return 0, true
 	}
-	timeOfDay := int64(value) - int64(value.ToDate().ToDatetime())
-	return types.Time(timeOfDay).TruncateToScale(6), false
+	return datetimeClockTime(value, 6, false), false
 }
 
 func isTimestampPairCompactDatetime(text string) bool {
@@ -182,7 +185,7 @@ func newTimestampPairTimeReader(vec *vector.Vector, proc *process.Process) (time
 		location := proc.GetSessionInfo().TimeZone
 		return func(row uint64) (types.Time, bool) {
 			value, isNull := parameter.GetValue(row)
-			return timestampToSessionClockTime(value, location, 6), isNull
+			return datetimeClockTime(value.ToDatetime(location), 6, false), isNull
 		}, nil
 	case types.T_char, types.T_varchar, types.T_text:
 		parameter := vector.GenerateFunctionStrParameter(vec)

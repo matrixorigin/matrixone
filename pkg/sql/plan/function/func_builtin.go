@@ -334,7 +334,7 @@ func builtInCurrentTime(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	}
 	ts := types.UnixNanoToTimestamp(proc.GetUnixTime()).TruncateToScale(scale)
 	dt := ts.ToDatetime(loc)
-	resultValue := dt.ToTime(scale)
+	resultValue := datetimeClockTime(dt, scale, false)
 
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := rs.Append(resultValue, false); err != nil {
@@ -359,7 +359,7 @@ func builtInUtcTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 	loc := time.UTC
 	ts := types.UnixNanoToTimestamp(proc.GetUnixTime()).TruncateToScale(scale)
 	dt := ts.ToDatetime(loc)
-	resultValue := dt.ToTime(scale)
+	resultValue := datetimeClockTime(dt, scale, false)
 
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := rs.Append(resultValue, false); err != nil {
