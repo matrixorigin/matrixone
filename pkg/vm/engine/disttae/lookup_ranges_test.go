@@ -19,7 +19,10 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,6 +83,48 @@ func TestLimitLookupBlocks(t *testing.T) {
 		} else {
 			require.NoError(t, err)
 			require.Equal(t, i%2 == 0, match)
+		}
+	}
+}
+
+func TestTryLookupRangesCumulativeBudget(t *testing.T) {
+	tbl, eng, fs, keys := newPersistedPKCheckTableBlocks(t, types.T_int64, false, 2, false)
+	ctx := tbl.proc.Load().Ctx
+	tbl.tableDef.Cols[0].Primary = true
+	tbl.db.op.SetSnapshotTS(types.BuildTS(50, 0).ToTimestamp())
+	tbl.getTxn().readOnly.Store(true)
+	rel := &txnTableDelegate{origin: tbl}
+
+	// Two real blocks contain key 7. A disjoint object funds a two-block
+	// budget but must never be opened, so it needs no backing file.
+	id := objectio.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&id, false, true, false)
+	require.NoError(t, objectio.SetObjectStatsRowCnt(stats, 64*objectio.BlockMaxRows))
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 64))
+	require.NoError(t, objectio.SetObjectStatsSize(stats, 1))
+	zm := index.NewZM(types.T_int64, 0)
+	require.NoError(t, zm.Update(int64(1000)))
+	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(stats, zm))
+	part := eng.GetOrCreateLatestPart(ctx, uint64(tbl.accountId), tbl.db.databaseId, tbl.tableId)
+	state, done := part.MutateState()
+	err := state.HandleObjectEntry(ctx, fs, objectio.ObjectEntry{ObjectStats: *stats, CreateTime: types.BuildTS(40, 0)}, false)
+	done()
+	require.NoError(t, err)
+
+	col := plan.NewColExpr(tbl.tableDef.Cols[0].Typ, 0, 0, "pk")
+	data, err := keys.Vecs[0].MarshalBinary()
+	require.NoError(t, err)
+	filter := util.MakeInExpr(ctx, col, 1, data, false)
+	widths := LookupWidths{Full: 8, Filtered: 32}
+	require.Equal(t, 2, lookupBudget(part.Snapshot(), types.BuildTS(50, 0), widths))
+	for _, scanned := range []int{0, 1, 2} {
+		data, err := TryLookupRanges(ctx, rel, []*plan.Expr{filter}, widths, scanned)
+		require.NoError(t, err)
+		if scanned == 0 {
+			require.NotNil(t, data)
+			require.Equal(t, 3, data.DataCnt(), "two matching blocks plus the in-memory marker")
+		} else {
+			require.Nil(t, data, "a partial range list would lose matches")
 		}
 	}
 }
