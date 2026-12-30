@@ -400,6 +400,8 @@ const (
 	closeReasonKeeperFailed
 	// closeReasonKeepBindFailed lock table closed due to keep bind failed
 	closeReasonKeepBindFailed
+	// closeReasonIdle nobody has used the lock table for some time
+	closeReasonIdle
 )
 
 func (r closeReason) String() string {
@@ -412,6 +414,8 @@ func (r closeReason) String() string {
 		return "keeper-failed"
 	case closeReasonKeepBindFailed:
 		return "keep-bind-failed"
+	case closeReasonIdle:
+		return "idle"
 	default:
 		return "unknown"
 	}
@@ -427,9 +431,9 @@ func logLockTableClosed(
 		return
 	}
 
-	// Service close is a normal expected behavior, use Debug level to avoid log flood
+	// Service close and idle tables are a normal expected behavior, use Debug level to avoid log flood
 	logLevel := zap.InfoLevel
-	if reason == closeReasonServiceClose {
+	if reason == closeReasonServiceClose || reason == closeReasonIdle {
 		logLevel = zap.DebugLevel
 		if !logger.Enabled(logLevel) {
 			return
