@@ -314,8 +314,8 @@ type QueryBuilder struct {
 
 	// A write admitted by its row-local shape cannot fall back to a UDF.
 	roleRuleRowLocalWrite bool
-	// Legacy UPDATE and DELETE bind their input as a SELECT until the
-	// write operators are attached. It is still a write for scan reuse.
+	// Legacy DML can optimize its input as a SELECT before attaching
+	// the write operators. Its conversions still run under write rules.
 	legacyDMLSource bool
 	// A statement's string literals use the connection collation at bind time.
 	connectionCollation           uint8

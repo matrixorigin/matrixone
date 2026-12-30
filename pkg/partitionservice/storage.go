@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -1241,14 +1242,19 @@ func (s *storage) createPartitionMetadata(
 ) error {
 	txn.Use(catalog.MO_CATALOG)
 
-	sql := getInsertMetadataSQL(
-		metadata,
-	)
-
-	res, err := txn.Exec(
-		sql,
-		executor.StatementOption{},
-	)
+	// A partition expression can contain SQL literals, including JSON paths.
+	// Bind its formatted text as data just like the per-partition predicates.
+	sql := fmt.Sprintf(`insert into %s.%s
+        (table_id, table_name, database_name, partition_method, partition_description, partition_count)
+        values (?, ?, ?, ?, ?, ?)`, catalog.MO_CATALOG, catalog.MOPartitionMetadata)
+	res, err := txn.Exec(sql, executor.StatementOption{}.WithParams([]string{
+		strconv.FormatUint(metadata.TableID, 10),
+		metadata.TableName,
+		metadata.DatabaseName,
+		metadata.Method.String(),
+		metadata.Description,
+		strconv.Itoa(len(metadata.Partitions)),
+	}))
 	if err != nil {
 		return err
 	}
@@ -1714,39 +1720,6 @@ func getPartitionTableCreateSQL(
 		table.AtTsExpr,
 	)
 	return stmt.ReplaySQL()
-}
-
-func getInsertMetadataSQL(
-	metadata partition.PartitionMetadata,
-) string {
-	return fmt.Sprintf(`
-		insert into %s.%s 
-			(
-				table_id,
-				table_name,
-				database_name,
-				partition_method,
-				partition_description,
-				partition_count
-			)
-		values
-			(
-				%d, 
-				'%s', 
-				'%s',
-				'%s', 
-				'%s',
-				 %d
-			)`,
-		catalog.MO_CATALOG,
-		catalog.MOPartitionMetadata,
-		metadata.TableID,
-		metadata.TableName,
-		metadata.DatabaseName,
-		metadata.Method.String(),
-		metadata.Description,
-		len(metadata.Partitions),
-	)
 }
 
 func (s *storage) decodePredicate(ctx context.Context, meta *partition.PartitionMetadata, data []byte) (*plan.Expr, *plan.Expr, error) {

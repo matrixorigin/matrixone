@@ -54,6 +54,12 @@ func evalLegacyRow(t *testing.T, def *pb.TableDef, expr *pb.Expr, row map[string
 		}
 		var err error
 		switch typ.Oid {
+		case types.T_json:
+			doc, perr := types.ParseStringToByteJson(text)
+			require.NoError(t, perr)
+			data, perr := types.EncodeJson(doc)
+			require.NoError(t, perr)
+			err = vector.AppendBytes(vec, data, false, proc.Mp())
 		case types.T_varchar:
 			err = vector.AppendBytes(vec, []byte(text), false, proc.Mp())
 		case types.T_bool:
