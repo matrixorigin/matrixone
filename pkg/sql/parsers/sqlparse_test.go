@@ -802,3 +802,68 @@ func TestParsePartitionCreateRequiresBoundGeneratedColumn(t *testing.T) {
 	_, err = ParsePartitionCreate(t.Context(), def, 1, "")
 	require.Error(t, err)
 }
+
+func TestUserIdentifiedWithPlugin(t *testing.T) {
+	for _, tc := range []struct {
+		sql, plugin string
+	}{
+		{"create user 'qa'@'%' identified with caching_sha2_password by 'test-value'", "caching_sha2_password"},
+		{"alter user qa identified with 'mysql_native_password' by 'test-value'", "mysql_native_password"},
+		{"create user qa identified with '' by 'test-value'", ""},
+		{"alter user qa identified with 'a''b' by 'test-value'", "a'b"},
+	} {
+		stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		var user *tree.User
+		switch s := stmt.(type) {
+		case *tree.CreateUser:
+			user = s.Users[0]
+		case *tree.AlterUser:
+			user = s.Users[0]
+		}
+		require.NotNil(t, user)
+		require.NotNil(t, user.AuthOption)
+		require.Equal(t, tree.AccountIdentifiedByPassword, user.AuthOption.Typ)
+		require.NotNil(t, user.AuthOption.Plugin)
+		require.Equal(t, tc.plugin, *user.AuthOption.Plugin)
+		require.Equal(t, "test-value", user.AuthOption.Str.(*tree.NumVal).String())
+		record := tree.String(stmt, dialect.MYSQL)
+		require.Contains(t, record, " by '******'")
+		require.NotContains(t, record, "test-value")
+	}
+	legacy, err := mysql.ParseOne(t.Context(), "create user qa identified with 'test-value'", 1)
+	require.NoError(t, err)
+	defer legacy.Free()
+	opt := legacy.(*tree.CreateUser).Users[0].AuthOption
+	require.Nil(t, opt.Plugin)
+	require.Equal(t, tree.AccountIdentifiedWithSSL, opt.Typ)
+}
+
+func TestUserPluginRecording(t *testing.T) {
+	const prefix = "create user u identified with caching_sha2_password by "
+	require.Equal(t, []string{prefix + "'******'", "select 1"},
+		HandleSqlForRecord(prefix+"'v''a;lu\\'e';select 1"))
+	require.Equal(t, []string{"select 'identified', 'with', 'by'"}, HandleSqlForRecord("select 'identified', 'with', 'by'"))
+	for _, sql := range []string{
+		"alter user u IDENTIFIED /* a */ WITH 'caching_sha2_password' BY /* b */ 'test-value'",
+		prefix + "'test-value', v identified with mysql_native_password by 'other-test-value'",
+		"prepare p from 'create user u identified with caching_sha2_password by ''test-value'''",
+		"alter user u identified with caching_sha2_password as 'test-value'",
+		prefix + "'test-value",
+	} {
+		record := HandleSqlForRecord(sql)
+		require.Len(t, record, 1)
+		require.NotContains(t, record[0], "test-value")
+		require.Contains(t, record[0], "******")
+	}
+	records, err := HandleSqlForRecordByStatementWithSQLMode(t.Context(),
+		"alter user u identified with \"caching_sha2_password\" by 'a\\'; "+prefix+"'test-value'",
+		"ANSI_QUOTES,NO_BACKSLASH_ESCAPES")
+	require.NoError(t, err)
+	require.Equal(t, []string{"alter user u identified with \"caching_sha2_password\" by '******'", prefix + "'******'"}, records)
+	require.Equal(t, []string{"'******'"}, HandleSQLForRecordWithSQLMode(prefix+"\"test-value\"", "ANSI_QUOTES"))
+	_, err = mysql.ParseOne(t.Context(), "create user u identified with caching_sha2_password as 'test-value'", 1)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "test-value")
+}
