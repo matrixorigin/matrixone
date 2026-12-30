@@ -128,7 +128,7 @@ select count(*) from docs where match(body) against('learning') and prio between
 4
 explain select id, body, prio from docs where match(body) against('learning') and prio = 20;
 -- @regex("Table Function on fulltext2_search", true)
--- @regex("Filter Cond: \\(docs\\.prio = 20\\)", true)
+-- @regex("(?m)^ *Filter Cond: [(]docs[.]prio = 20[)]", true)
 ➤ TP QUERY PLAN[12,0,0]  𝄀
 Project  𝄀
   ->  Sort  𝄀
@@ -139,8 +139,14 @@ Project  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on fulltext2_include.docs  𝄀
                     Filter Cond: (docs.prio = 20)  𝄀
+                    Block Filter Cond: (docs.prio = 20)  𝄀
                     Runtime Filter Probe: docs.id  𝄀
               ->  Table Function on fulltext2_search
+begin;
+update docs set prio = 0 where id = 2;
+select id, body, prio from docs where match(body) against('learning') and prio = 20 order by id;
+➤ id[-5,64,0]  ¦  body[12,-1,0]  ¦  prio[4,32,0]
+rollback;
 select id, body, prio from docs where match(body) against('learning') and prio = 20 order by id;
 ➤ id[-5,64,0]  ¦  body[12,-1,0]  ¦  prio[4,32,0]  𝄀
 2  ¦  deep learning networks  ¦  20

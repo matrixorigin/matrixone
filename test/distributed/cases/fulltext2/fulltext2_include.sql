@@ -86,8 +86,14 @@ select count(*) from docs where match(body) against('learning') and prio between
 -- base Table Scan so live base-table values are rechecked without adding a second scan.
 -- @separator:table
 -- @regex("Table Function on fulltext2_search", true)
--- @regex("Filter Cond: \\(docs\\.prio = 20\\)", true)
+-- @regex("(?m)^ *Filter Cond: [(]docs[.]prio = 20[)]", true)
 explain select id, body, prio from docs where match(body) against('learning') and prio = 20;
+
+-- The uncommitted update is visible to the base scan while the index still has prio = 20.
+begin;
+update docs set prio = 0 where id = 2;
+select id, body, prio from docs where match(body) against('learning') and prio = 20 order by id;
+rollback;
 select id, body, prio from docs where match(body) against('learning') and prio = 20 order by id;
 
 -- ================= multi-column SQL NULL content + INCLUDE =================
