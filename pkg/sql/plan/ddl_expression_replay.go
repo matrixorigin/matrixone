@@ -118,6 +118,9 @@ type persistedDDLReplay struct {
 	// short CHAR / VARCHAR columns are stored as the current session's
 	// map_short_char_type says, whatever stores the source's.
 	declaresAnew bool
+	// Private reconstruction of a resolved, already authored FK layout. The
+	// ordinary LIKE expression replay is deliberately not such an operation.
+	retainForeignKeyLayout bool
 	// Only an internal CREATE that replaces an existing table can retain a
 	// tail-only AUTO_INCREMENT column from its already validated definition.
 	allowedAutoIncrementTails map[string]struct{}
@@ -511,7 +514,9 @@ func WithTruncateDDLReplay(ctx context.Context, tableName string, table *planpb.
 func withReplacementDDLReplay(ctx context.Context, original, target *planpb.TableDef) context.Context {
 	ctx = WithPersistedDDLReplay(ctx, original, target)
 	if original != nil && target != nil {
-		ddlReplayForTable(ctx, target.Name).allowedAutoIncrementTails = autoIncrementTailColumns(target)
+		replay := ddlReplayForTable(ctx, target.Name)
+		replay.allowedAutoIncrementTails = autoIncrementTailColumns(target)
+		replay.retainForeignKeyLayout = true
 	}
 	return ctx
 }
