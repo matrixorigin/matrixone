@@ -284,3 +284,28 @@ func TestJSONBooleanJoinKeepsTypedPredicates(t *testing.T) {
 	builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
 	require.Equal(t, on, node.OnList)
 }
+
+func TestOnlyFullGroupByJSONBooleanSingleValue(t *testing.T) {
+	const source = " from (select deptno > 0 as f, cast(empno as json) as j from constraint_test.emp) d where "
+	for _, tc := range []struct {
+		column, predicate string
+		wantErr           bool
+	}{
+		{"f", "f = cast('2' as json)", false},
+		{"f", "cast('2' as json) = f", false},
+		{"j", "j = true", true},
+		{"j", "true = j", true},
+		{"f", "f = j", true},
+	} {
+		t.Run(tc.predicate, func(t *testing.T) {
+			optimizer := newTestOptimizer(t)
+			optimizer.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
+			_, err := runOneStmt(optimizer, t, "select "+tc.column+", count(*)"+source+tc.predicate)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "must appear in the GROUP BY clause")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
