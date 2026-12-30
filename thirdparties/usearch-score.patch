@@ -36,6 +36,16 @@
              }
 --- a/include/usearch/index_dense.hpp
 +++ b/include/usearch/index_dense.hpp
+@@ -898,3 +898,3 @@
+
+-    template <typename predicate_at> search_result_t filtered_search(f64_t const* vector, std::size_t wanted, predicate_at&& predicate, std::size_t thread = any_thread(), bool exact = false) const { return search_(vector, wanted, std::forward<predicate_at>(predicate), thread, exact, casts_.from.f64); }
++    template <typename predicate_at> search_result_t filtered_search(f64_t const* vector, std::size_t wanted, predicate_at&& predicate, std::size_t thread = any_thread(), bool exact = false, bool simd_l2 = false) const { return search_(vector, wanted, std::forward<predicate_at>(predicate), thread, exact, casts_.from.f64, simd_l2); }
+     template <typename predicate_at> search_result_t filtered_search(f32_t const* vector, std::size_t wanted, predicate_at&& predicate, std::size_t thread = any_thread(), bool exact = false) const { return search_(vector, wanted, std::forward<predicate_at>(predicate), thread, exact, casts_.from.f32); }
+@@ -2247,3 +2247,3 @@
+     search_result_t search_(scalar_at const* vector, std::size_t wanted, predicate_at&& predicate, std::size_t thread,
+-                            bool exact, cast_punned_t const& cast) const {
++                            bool exact, cast_punned_t const& cast, bool simd_l2 = false) const {
+
 @@ -2275,2 +2275,18 @@
          metric_proxy_t metric{*this};
 +        if (auto dot = metric_.float_dot()) {
@@ -46,7 +56,7 @@
 +            result.distance_offset = 1;
 +            return search_result_t{std::move(result), std::move(lock)};
 +        }
-+        if (auto score = metric_.wide_score()) {
++        if (auto score = metric_.wide_score(simd_l2)) {
 +            auto rank = [score, metric, dim = dimensions()](byte_t const* a, member_citerator_t b) noexcept {
 +                return score(a, metric.v(b), dim);
 +            };
@@ -67,12 +77,14 @@
 +    float_dot_t float_dot_ = nullptr;
 +    wide_score_t wide_score_ = nullptr;
      byte_distance_t byte_distance_ = nullptr;
-@@ -2980,2 +2984,4 @@
+@@ -2980,2 +2984,6 @@
 
 +    inline float_dot_t float_dot() const noexcept { return float_dot_; }
-+    inline wide_score_t wide_score() const noexcept { return wide_score_; }
++    inline wide_score_t wide_score(bool simd_l2) const noexcept {
++        return simd_l2 && wide_score_ == &square_distance ? &square_distance_simd : wide_score_;
++    }
      inline byte_distance_t byte_distance() const noexcept { return byte_distance_; }
-@@ -3014,2 +3020,18 @@
+@@ -3014,2 +3022,14 @@
 
 +        // Keep search scores independent of the float graph construction metric.
 +        if (metric_kind == metric_kind_t::ip_k) {
@@ -85,45 +97,69 @@
 +            }
 +        } else if (metric_kind == metric_kind_t::l2sq_k && scalar_kind == scalar_kind_t::f64_k) {
 +            metric.wide_score_ = &square_distance;
-+#if defined(__x86_64__) && defined(__GNUC__)
-+            if (dimensions >= 16 && __builtin_cpu_supports("avx"))
-+                metric.wide_score_ = &square_distance_avx;
-+#endif
 +        }
          // Only built-in metrics have native byte semantics. The accumulator
-@@ -3327,4 +3349,15 @@
-         }
-+    }
-+
+@@ -3336,2 +3356,11 @@
+
 +    template <typename element_at>
 +    static float float_dot_kernel(byte_t const* a, byte_t const* b, std::size_t n) noexcept {
 +        return metric_ip_gt<element_at, f32_t>::dot((element_at const*)a, (element_at const*)b, n);
-     }
-
++    }
++
 +    static double negative_dot(byte_t const*, byte_t const*, std::size_t) noexcept;
 +    static double square_distance(byte_t const*, byte_t const*, std::size_t) noexcept;
-+#if defined(__x86_64__) && defined(__GNUC__)
-+    __attribute__((target("avx"))) static double square_distance_avx(byte_t const*, byte_t const*, std::size_t) noexcept;
-+#endif
++    static double square_distance_simd(byte_t const*, byte_t const*, std::size_t) noexcept;
 +
-     template <typename element_at, typename sum_at>
+     template <typename metric_at>
 --- a/c/lib.cpp
 +++ b/c/lib.cpp
+@@ -118,3 +118,3 @@
+ search_result_t search_(index_dense_t* index, void const* vector, scalar_kind_t kind, size_t n,
+-                        predicate_at&& predicate = predicate_at{}, bool exact = false) {
++                        predicate_at&& predicate = predicate_at{}, bool exact = false, bool simd_l2 = false) {
+     switch (kind) {
+@@ -122,3 +122,3 @@
+         return index->filtered_search((f64_t const*)vector, n, std::forward<predicate_at>(predicate),
+-                                      index_dense_t::any_thread(), exact);
++                                      index_dense_t::any_thread(), exact, simd_l2);
+     case scalar_kind_t::f32_k:
+@@ -150,3 +150,3 @@
+     usearch_filtered_search_callback_t filter, void* filter_state, bool exact, //
+-    usearch_key_t* found_keys, output_at* found_distances, usearch_error_t* error) {
++    usearch_key_t* found_keys, output_at* found_distances, usearch_error_t* error, bool simd_l2 = false) {
+
+@@ -155,3 +155,3 @@
+         reinterpret_cast<index_dense_t*>(index), query, scalar_kind_to_cpp(query_kind), results_limit,
+-        [=](usearch_key_t key) noexcept { return filter(key, filter_state); }, exact);
++        [=](usearch_key_t key) noexcept { return filter(key, filter_state); }, exact, simd_l2);
+     if (!result) {
 @@ -480,3 +480,3 @@
 
 -USEARCH_EXPORT size_t usearch_filtered_search_f64(                                 //
-+USEARCH_EXPORT size_t usearch_ranked_search_f64(                                 //
++USEARCH_EXPORT size_t usearch_kernel_search_f64(                                 //
      usearch_index_t index,                                                     //
-@@ -516,3 +516,3 @@
+@@ -484,5 +484,5 @@
+     usearch_filtered_search_callback_t filter, void* filter_state, bool exact, //
+-    usearch_key_t* found_keys, double* found_distances, usearch_error_t* error) {
++    usearch_key_t* found_keys, double* found_distances, bool simd_l2, usearch_error_t* error) {
+     return filtered_search_to(index, query, query_kind, results_limit, filter, filter_state, exact,
+-                              found_keys, found_distances, error);
++                              found_keys, found_distances, error, simd_l2);
+ }
+@@ -516,6 +516,6 @@
 
 -USEARCH_EXPORT double usearch_distance_f64(       //
-+USEARCH_EXPORT double usearch_rank_score_f64(       //
++USEARCH_EXPORT double usearch_kernel_score_f64(       //
      void const* vector_first, void const* vector_second,  //
+     usearch_scalar_kind_t scalar_kind, size_t dimensions, //
+-    usearch_metric_kind_t metric_kind, usearch_error_t* error) {
++    usearch_metric_kind_t metric_kind, bool simd_l2, usearch_error_t* error) {
+
 @@ -523,2 +523,6 @@
      metric_punned_t metric(dimensions, metric_kind_to_cpp(metric_kind), scalar_kind_to_cpp(scalar_kind));
 +    if (auto dot = metric.float_dot())
 +        return -dot((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions);
-+    if (auto score = metric.wide_score())
++    if (auto score = metric.wide_score(simd_l2))
 +        return score((byte_t const*)vector_first, (byte_t const*)vector_second, dimensions);
      if (auto distance = metric.byte_distance())
 @@ -532,3 +536,7 @@
@@ -150,19 +186,32 @@
 -// Preserve integer scores through shard merging.
 -USEARCH_EXPORT size_t usearch_filtered_search_f64(                                 //
 +// Floating IP returns -dot, integer IP returns 1-dot. F64 L2 returns the full square.
-+USEARCH_EXPORT size_t usearch_ranked_search_f64(                                 //
++USEARCH_EXPORT size_t usearch_kernel_search_f64(                                 //
      usearch_index_t index,                                                     //
-@@ -473,4 +473,4 @@
+@@ -422,3 +422,3 @@
+     usearch_filtered_search_callback_t filter, void* filter_state, bool exact, //
+-    usearch_key_t* keys, double* distances, usearch_error_t* error);
++    usearch_key_t* keys, double* distances, bool simd_l2, usearch_error_t* error);
+
+@@ -473,7 +473,7 @@
 
 -// Preserve integer scores through shard merging.
 -USEARCH_EXPORT double usearch_distance_f64(       //
 +// Floating IP returns -dot, integer IP returns 1-dot. F64 L2 returns the full square.
-+USEARCH_EXPORT double usearch_rank_score_f64(       //
++USEARCH_EXPORT double usearch_kernel_score_f64(       //
      void const* vector_first, void const* vector_second,  //
+     usearch_scalar_kind_t scalar_kind, size_t dimensions, //
+-    usearch_metric_kind_t metric_kind, usearch_error_t* error);
++    usearch_metric_kind_t metric_kind, bool simd_l2, usearch_error_t* error);
+
 --- /dev/null
 +++ b/c/score_f64.cpp
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,86 @@
 +#include <usearch/index_dense.hpp>
++#include <cmath>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
 +
 +namespace unum {
 +namespace usearch {
@@ -176,53 +225,71 @@
 +    return -sum;
 +}
 +
-+// Reduce lanes and the scalar tail in the same order on all CPUs.
-+static inline double finish_l2(double const (&lanes)[16], double const* x, double const* y,
-+                               std::size_t i, std::size_t n) noexcept {
-+    double sum = 0;
-+    if (i)
-+        for (double lane : lanes)
-+            sum += lane;
++// Match metric.L2DistanceSqUnrolled and the scalar tails of L2DistanceSqFloat64.
++// Go on arm64 fuses the first product in a pair and the scalar remainder.
++static inline double finish_l2(double sum, double const* x, double const* y, std::size_t n) noexcept {
++    std::size_t i = 0;
++    for (; n - i >= 8; i += 8) {
++        double pairs[4];
++        for (std::size_t j = 0; j != 4; ++j) {
++            double u = x[i + 2 * j] - y[i + 2 * j];
++            double v = x[i + 2 * j + 1] - y[i + 2 * j + 1];
++#if defined(__aarch64__)
++            pairs[j] = std::fma(u, u, v * v);
++#else
++            pairs[j] = u * u + v * v;
++#endif
++        }
++        sum += pairs[0] + pairs[1] + pairs[2] + pairs[3];
++    }
 +    for (; i != n; ++i) {
-+        double delta = x[i] - y[i];
-+        sum += delta * delta;
++        double d = x[i] - y[i];
++#if defined(__aarch64__)
++        sum = std::fma(d, d, sum);
++#else
++        sum += d * d;
++#endif
 +    }
 +    return sum;
 +}
 +
 +double metric_punned_t::square_distance(byte_t const* a, byte_t const* b, std::size_t n) noexcept {
-+    auto x = reinterpret_cast<double const*>(a);
-+    auto y = reinterpret_cast<double const*>(b);
-+    double lanes[16] = {};
-+    std::size_t i = 0;
-+    for (; n - i >= 16; i += 16) {
-+        for (std::size_t j = 0; j != 16; ++j) {
-+            double delta = x[i + j] - y[i + j];
-+            lanes[j] += delta * delta;
-+        }
-+    }
-+    return finish_l2(lanes, x, y, i, n);
++    return finish_l2(0, reinterpret_cast<double const*>(a), reinterpret_cast<double const*>(b), n);
 +}
 +
++// Only the active Go SIMD tier selects this kernel. Preserve the four fused
++// accumulators and the exact reduction tree before applying the shard cutoff.
 +#if defined(__x86_64__) && defined(__GNUC__)
-+__attribute__((target("avx"))) double metric_punned_t::square_distance_avx(
-+    byte_t const* a, byte_t const* b, std::size_t n) noexcept {
++__attribute__((target("avx512f")))
++#endif
++double metric_punned_t::square_distance_simd(byte_t const* a, byte_t const* b, std::size_t n) noexcept {
 +    auto x = reinterpret_cast<double const*>(a);
 +    auto y = reinterpret_cast<double const*>(b);
-+    __m256d sums[4] = {};
++    double sum = 0;
 +    std::size_t i = 0;
-+    for (; n - i >= 16; i += 16) {
++#if defined(__x86_64__) && defined(__GNUC__)
++    __m512d acc[4] = {};
++    for (; n - i >= 32; i += 32) {
 +        for (std::size_t j = 0; j != 4; ++j) {
-+            __m256d delta = _mm256_sub_pd(_mm256_loadu_pd(x + i + 4 * j), _mm256_loadu_pd(y + i + 4 * j));
-+            sums[j] = _mm256_add_pd(sums[j], _mm256_mul_pd(delta, delta));
++            __m512d d = _mm512_sub_pd(_mm512_loadu_pd(x + i + 8 * j), _mm512_loadu_pd(y + i + 8 * j));
++            acc[j] = _mm512_fmadd_pd(d, d, acc[j]);
 +        }
 +    }
-+    double lanes[16];
-+    for (std::size_t j = 0; j != 4; ++j)
-+        _mm256_storeu_pd(lanes + 4 * j, sums[j]);
-+    return finish_l2(lanes, x, y, i, n);
-+}
++    double v[8];
++    _mm512_storeu_pd(v, _mm512_add_pd(_mm512_add_pd(acc[0], acc[1]), _mm512_add_pd(acc[2], acc[3])));
++    sum = (v[0] + v[1] + v[2] + v[3]) + (v[4] + v[5] + v[6] + v[7]);
++#elif defined(__aarch64__)
++    float64x2_t acc[4] = {};
++    for (; n - i >= 8; i += 8) {
++        for (std::size_t j = 0; j != 4; ++j) {
++            float64x2_t d = vsubq_f64(vld1q_f64(x + i + 2 * j), vld1q_f64(y + i + 2 * j));
++            acc[j] = vfmaq_f64(acc[j], d, d);
++        }
++    }
++    sum = vaddvq_f64(vaddq_f64(vaddq_f64(acc[0], acc[1]), vaddq_f64(acc[2], acc[3])));
 +#endif
++    return finish_l2(sum, x + i, y + i, n - i);
++}
 +
 +} // namespace usearch
 +} // namespace unum

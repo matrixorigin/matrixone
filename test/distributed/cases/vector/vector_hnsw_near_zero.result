@@ -175,6 +175,12 @@ select id from (select id, inner_product(v,'[1,0]') as d from ip where id <= 2 o
 select id from (select id, l2_distance(v,'[0,0]') as d from eu where id > 1 order by d limit 3 by rank with option 'mode=iterative') a where d = 0 order by id;
 ➤ id[-5,64,0]  𝄀
 3
+create table eu_boundary(id bigint primary key, v vecf64(2));
+insert into eu_boundary values (1,'[18446743798831640576,0]'),(2,'[18446743798831642624,0]');
+create index i_boundary using hnsw on eu_boundary(v) op_type 'vector_l2_ops' quantization 'float64';
+select id from eu_boundary where id > 0 order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=iterative', 'max_itopk=1';
+➤ id[-5,64,0]  𝄀
+1
 set vector_membership_ratio = default;
 set experimental_hnsw_index = 0;
 drop database hnsw_near_zero;

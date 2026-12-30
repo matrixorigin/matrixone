@@ -1080,8 +1080,8 @@ func TestHnswSearchF64L2Cutoff(t *testing.T) {
 	f := scoreMembership(t, 1, 2)
 	for _, scale := range []float64{1, 0x1p-60} {
 		q, a, b := make([]float64, 32), make([]float64, 32), make([]float64, 32)
-		// Native lanes absorb the small squares into the last two terms.
-		// SQL ranks a first, even though its native score is larger.
+		// A different native reduction can absorb the small squares into the last two terms.
+		// SQL ranks a first, including when the search budget is one.
 		a[0], a[1] = scale, scale*0x1p-12
 		for i := 0; i < 16; i++ {
 			b[i] = scale * 0x1p-27
@@ -1100,7 +1100,7 @@ func TestHnswSearchF64L2Cutoff(t *testing.T) {
 			{Membership: f, MembershipCount: 2, Iterative: true, ExactFallbackOnShortPage: true},
 		} {
 			for _, k := range []uint{1, 2} {
-				rt.Limit, rt.ResultLimit = k, k
+				rt.Limit, rt.ResultLimit, rt.MaxLimit = k, k, k
 				for _, fn := range []string{metric.DistFn_L2sqDistance, metric.DistFn_L2Distance} {
 					rt.OrigFuncName = fn
 					keys, scores, err := s.Search(proc, q, rt)
@@ -1117,7 +1117,7 @@ func TestHnswSearchF64L2Cutoff(t *testing.T) {
 			}
 		}
 
-		// One extra candidate cannot cover a whole cluster at the cutoff.
+		// The winner must survive a whole cluster at the cutoff.
 		// Include a second shard and an ineligible closer key.
 		members := scoreMembership(t, 1, 2, 3, 4, 5, 7)
 		multi := scoreTestSearch(t, usearch.F64, usearch.L2sq, [][]float64{b, b, b, b, a, q}, [][]float64{b})
@@ -1275,4 +1275,31 @@ func TestHnswSearchIPMinusOneFloat32(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{-1}, keys)
 	require.Equal(t, math.Float64bits(float64(want)), math.Float64bits(scores[0]))
+}
+
+func TestHnswSearchF64L2OverflowAtCutoff(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	// Only the second square overflows float32. It must be checked only
+	// when the shard actually returns the second candidate.
+	s := scoreTestSearch(t, usearch.F64, usearch.L2sq, [][]float64{
+		{0x1.ffffff7fffffep63, 0}, {0x1.ffffff7ffffffp63, 0},
+	})
+	f := scoreMembership(t, 1, 2)
+	for _, rt := range []vectorindex.RuntimeConfig{
+		{},
+		{Membership: f, MembershipCount: 2, ExactThreshold: 2},
+		{Membership: f, MembershipCount: 2, Iterative: true},
+		{Membership: f, MembershipCount: 2, Iterative: true, ExactFallbackOnShortPage: true},
+	} {
+		for _, fn := range []string{metric.DistFn_L2Distance, metric.DistFn_L2sqDistance} {
+			rt.OrigFuncName = fn
+			rt.Limit, rt.ResultLimit, rt.MaxLimit = 1, 1, 1
+			keys, _, err := s.Search(proc, []float64{0, 0}, rt)
+			require.NoError(t, err)
+			require.Equal(t, []int64{1}, keys)
+			rt.Limit, rt.ResultLimit, rt.MaxLimit = 2, 2, 2
+			_, _, err = s.Search(proc, []float64{0, 0}, rt)
+			require.ErrorContains(t, err, "overflows the element domain")
+		}
+	}
 }

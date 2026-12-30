@@ -15,8 +15,6 @@
 package usearchex
 
 import (
-	"context"
-	"math"
 	"runtime"
 	"unsafe"
 
@@ -55,62 +53,24 @@ func filteredSearch(
 	exact bool,
 	allowByKeys bool,
 ) (keys []usearch.Key, distances []float32, err error) {
-	keys, distances, err = searchInto(index, query, limit, f, exact, allowByKeys, xcall.UsearchFilteredSearch)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := metric.CheckFiniteDists(distances, "vector index search"); err != nil {
-		return nil, nil, err
-	}
-	return keys, distances, nil
+	return searchInto(index, query, limit, f, exact, allowByKeys, xcall.UsearchFilteredSearch, metric.CheckFiniteDists)
 }
 
-// FilteredCandidates64 returns native candidates for SQL rescoring. Floating
-// IP returns -dot, byte IP returns 1-dot. F64 L2 may return more than limit
-// when the native reduction cannot reliably separate the kth and next score.
-func FilteredCandidates64(ctx context.Context, index *usearch.Index, query unsafe.Pointer, limit, count uint, f docfilter.MembershipFilter, exact bool) ([]usearch.Key, []float64, error) {
-	cfg := index.GetConfig()
-	probe := limit
-	if cfg.Metric == usearch.L2sq && cfg.Quantization == usearch.F64 && limit > 0 && limit < count {
-		probe++
+// FilteredSearch64 uses the same membership and exact-search selection as
+// FilteredSearchUnsafeWithMembership, with double scores. Floating IP returns -dot, byte IP returns 1-dot.
+func FilteredSearch64(index *usearch.Index, query unsafe.Pointer, limit uint, f docfilter.MembershipFilter, exact bool) ([]usearch.Key, []float64, error) {
+	// Match the active SQL reduction before native top-k discards any keys.
+	// Never widen the per-round budget to repair a rounded cutoff.
+	search := func(s *xcall.UsearchSearch, q unsafe.Pointer, keys []uint64, scores []float64) (int, error) {
+		return xcall.UsearchFilteredSearch64(s, q, keys, scores, metric.L2Float64SIMD())
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		keys, scores, err := searchInto(index, query, probe, f, exact, true, xcall.UsearchFilteredSearch64)
-		if err != nil {
-			return nil, nil, err
-		}
-		if uint(len(scores)) > limit {
-			end := limit
-			cut := scores[limit-1]
-			// Both kernels sum nonnegative squares of the same differences.
-			// Allow n rounding steps per reduction, with slack for products,
-			// comparison in both directions and gradual underflow. A zero
-			// native sum means every square individually rounded to zero.
-			tolerance := 8 * float64(cfg.Dimensions) * (cut*0x1p-52 + math.SmallestNonzeroFloat64)
-			for cut > 0 && end < uint(len(scores)) && scores[end]-cut <= tolerance {
-				end++
-			}
-			// A full page can end inside the ambiguous group. Grow only
-			// until a separating score, exhaustion, or the shard size.
-			if end == probe && probe < count {
-				probe += min(probe, count-probe)
-				continue
-			}
-			keys, scores = keys[:end], scores[:end]
-		}
-		if err := metric.CheckFiniteDists64(scores, "vector index search"); err != nil {
-			return nil, nil, err
-		}
-		return keys, scores, nil
-	}
+	return searchInto(index, query, limit, f, exact, true, search, metric.CheckFiniteDists64)
 }
 
 func searchInto[D float32 | float64](
 	index *usearch.Index, query unsafe.Pointer, limit uint, f docfilter.MembershipFilter, exact, allowByKeys bool,
 	searchFn func(*xcall.UsearchSearch, unsafe.Pointer, []uint64, []D) (int, error),
+	check func([]D, string) error,
 ) (keys []usearch.Key, distances []D, err error) {
 	search := newSearch(index)
 	if search.Index == nil {
@@ -149,7 +109,12 @@ func searchInto[D float32 | float64](
 	if err != nil {
 		return nil, nil, err
 	}
-	return keys[:found], distances[:found], nil
+	keys = keys[:found]
+	distances = distances[:found]
+	if err := check(distances, "vector index search"); err != nil {
+		return nil, nil, err
+	}
+	return keys, distances, nil
 }
 
 // byKeys reports whether an exact search iterates the keys of membership instead of

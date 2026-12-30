@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/require"
 	usearch "github.com/unum-cloud/usearch/golang"
 )
@@ -547,7 +548,7 @@ func TestGetVector(t *testing.T) {
 	require.Error(t, GetVector(nil, 7, out))
 }
 
-func TestFilteredCandidates64L2Scan(t *testing.T) {
+func TestFilteredSearch64L2Scan(t *testing.T) {
 	cfg := usearch.DefaultConfig(2)
 	cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
 	idx, err := usearch.NewIndex(cfg)
@@ -562,15 +563,73 @@ func TestFilteredCandidates64L2Scan(t *testing.T) {
 	// A nil membership with exact=true forces a scan instead of by-keys.
 	q := []float64{0, 0}
 	ptr := unsafe.Pointer(&q[0])
-	keys, _, err := FilteredCandidates64(t.Context(), idx, ptr, 1, 4, nil, true)
+	keys, _, err := FilteredSearch64(idx, ptr, 1, nil, true)
 	require.NoError(t, err)
-	require.Equal(t, []usearch.Key{1, 2}, keys)
-	// Overflow of a discarded lookahead must not fail a valid top-k.
-	keys, _, err = FilteredCandidates64(t.Context(), idx, ptr, 3, 4, nil, true)
+	require.Equal(t, []usearch.Key{1}, keys)
+	// A non-finite score is an error only if the row survives the cutoff.
+	keys, _, err = FilteredSearch64(idx, ptr, 3, nil, true)
 	require.NoError(t, err)
 	require.Equal(t, []usearch.Key{1, 2, 3}, keys)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, _, err = FilteredCandidates64(ctx, idx, ptr, 1, 4, nil, true)
-	require.ErrorIs(t, err, context.Canceled)
+	_, _, err = FilteredSearch64(idx, ptr, 4, nil, true)
+	require.Error(t, err)
+}
+
+func TestFilteredSearch64L2Budget(t *testing.T) {
+	cfg := usearch.DefaultConfig(2)
+	cfg.Quantization, cfg.Metric, cfg.ExpansionSearch = usearch.F64, usearch.L2sq, 8
+	idx, err := usearch.NewIndex(cfg)
+	require.NoError(t, err)
+	defer idx.Destroy()
+	const n = 64
+	require.NoError(t, idx.Reserve(n))
+	members := make([]int64, n)
+	for i := range members {
+		members[i] = int64(i + 1)
+		v := []float64{1, 0}
+		require.NoError(t, idx.AddUnsafe(usearch.Key(i+1), unsafe.Pointer(&v[0])))
+	}
+	f := buildMembership(t, mpool.MustNewZero(), members)
+	defer f.Free()
+	q := []float64{0, 0}
+	for _, filter := range []docfilter.MembershipFilter{nil, f} {
+		for _, exact := range []bool{false, true} {
+			keys, scores, err := FilteredSearch64(idx, unsafe.Pointer(&q[0]), 1, filter, exact)
+			require.NoError(t, err)
+			require.Len(t, keys, 1)
+			require.Equal(t, []float64{1}, scores)
+		}
+	}
+}
+
+// Check the native score before Go readback can mask a different reduction.
+// Exercise block boundaries, multiple accumulations and scalar tails.
+func TestFilteredSearch64L2MatchesSQL(t *testing.T) {
+	rng := rand.New(rand.NewSource(17))
+	f := buildMembership(t, mpool.MustNewZero(), []int64{1})
+	defer f.Free()
+	for _, n := range []int{1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 79, 768, 769} {
+		cfg := usearch.DefaultConfig(uint(n))
+		cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
+		idx, err := usearch.NewIndex(cfg)
+		require.NoError(t, err)
+		require.NoError(t, idx.Reserve(1))
+		v, q := make([]float64, n), make([]float64, n)
+		for i := range v {
+			v[i] = rng.NormFloat64()
+		}
+		require.NoError(t, idx.AddUnsafe(1, unsafe.Pointer(&v[0])))
+		for range 16 {
+			for i := range q {
+				q[i] = rng.NormFloat64()
+			}
+			want, err := metric.L2DistanceSq(q, v)
+			require.NoError(t, err)
+			for _, filter := range []docfilter.MembershipFilter{nil, f} {
+				_, got, err := FilteredSearch64(idx, unsafe.Pointer(&q[0]), 1, filter, true)
+				require.NoError(t, err)
+				require.Equal(t, []float64{want}, got, "dimension %d", n)
+			}
+		}
+		require.NoError(t, idx.Destroy())
+	}
 }

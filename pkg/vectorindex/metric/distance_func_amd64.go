@@ -204,6 +204,10 @@ func InnerProductFloat64(a, b []float64) (float64, error) {
 	return -total, nil
 }
 
+// L2Float64SIMD reports whether float64 L2 uses the architecture's SIMD
+// reduction for full blocks. Native candidate selection must use the same order.
+func L2Float64SIMD() bool { return hasAVX512 }
+
 func L2DistanceSq[T types.RealNumbers](p, q []T) (T, error) {
 	if pf32, ok := any(p).([]float32); ok {
 		res, err := L2DistanceSqFloat32(pf32, any(q).([]float32))

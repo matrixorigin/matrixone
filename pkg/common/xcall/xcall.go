@@ -500,7 +500,7 @@ func Load(path string) (err error) {
 	if p, err := purego.Dlsym(h, "XCUsearch_Get"); err == nil {
 		f.usearchGet = p
 	}
-	if p, err := purego.Dlsym(h, "XCUsearch_RankedSearch64"); err == nil {
+	if p, err := purego.Dlsym(h, "XCUsearch_RankWithKernel64"); err == nil {
 		f.usearchSearch64 = p
 	}
 	if p, err := purego.Dlsym(h, "XCPBitmap_V1"); err == nil {
@@ -936,16 +936,16 @@ func UsearchGet[T float32 | float64 | ~uint16](s *UsearchSearch, key uint64, dst
 // A process that has not loaded the SDK (an embedded service, a test) loads
 // it from the default places on first use.
 func UsearchFilteredSearch(s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []float32) (int, error) {
-	return usearchFilteredSearch(s, query, keys, distances)
+	return usearchFilteredSearch(s, query, keys, distances, false)
 }
 
 // UsearchFilteredSearch64 preserves distances that cannot be represented by
 // the legacy float slots. An older SDK must fail before writing any slot.
-func UsearchFilteredSearch64(s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []float64) (int, error) {
-	return usearchFilteredSearch(s, query, keys, distances)
+func UsearchFilteredSearch64(s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []float64, simdL2 bool) (int, error) {
+	return usearchFilteredSearch(s, query, keys, distances, simdL2)
 }
 
-func usearchFilteredSearch[D float32 | float64](s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []D) (int, error) {
+func usearchFilteredSearch[D float32 | float64](s *UsearchSearch, query unsafe.Pointer, keys []uint64, distances []D, simdL2 bool) (int, error) {
 	if len(keys) == 0 || len(keys) != len(distances) {
 		return 0, moerr.NewInternalErrorNoCtx("xcall: usearch search needs result slots")
 	}
@@ -954,10 +954,11 @@ func usearchFilteredSearch[D float32 | float64](s *UsearchSearch, query unsafe.P
 		return 0, err
 	}
 	entry := f.usearchSearch
-	if _, wide := any(distances).([]float64); wide {
+	_, wide := any(distances).([]float64)
+	if wide {
 		entry = f.usearchSearch64
 		if entry == 0 {
-			return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_RankedSearch64")
+			return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK has no XCUsearch_RankWithKernel64")
 		}
 	} else if entry == 0 {
 		return 0, errNoUsearchSearch()
@@ -965,7 +966,16 @@ func usearchFilteredSearch[D float32 | float64](s *UsearchSearch, query unsafe.P
 	s.Count = uint64(len(keys))
 	s.found, s.err = 0, 0
 	// The SDK refuses a struct of another size rather than write into it.
-	rc := callC(entry, Ptr(s), Int(unsafe.Sizeof(*s)), Arg{p: query}, Ptr(&keys[0]), Ptr(&distances[0]))
+	var rc uintptr
+	if wide {
+		var simd int
+		if simdL2 {
+			simd = 1
+		}
+		rc = callC(entry, Ptr(s), Int(unsafe.Sizeof(*s)), Arg{p: query}, Ptr(&keys[0]), Ptr(&distances[0]), Int(simd))
+	} else {
+		rc = callC(entry, Ptr(s), Int(unsafe.Sizeof(*s)), Arg{p: query}, Ptr(&keys[0]), Ptr(&distances[0]))
+	}
 	if int32(rc) != 0 {
 		return 0, moerr.NewInternalErrorNoCtx("xcall: the loaded SDK's XCUsearchSearch layout differs from this binary's")
 	}
