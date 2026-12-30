@@ -48,7 +48,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | in review |
 | 6.4 | TN memory overall: the resident memory is about four times the live heap | | open |
 | 6.5 | The lock service forgets tables that nobody locks | | planned |
-| 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | | in review |
+| 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | in review |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
 
