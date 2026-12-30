@@ -68,6 +68,8 @@ type Catalog struct {
 	mergeNotifier atomic.Pointer[MergeNotifierOnCatalog]
 
 	opener tableOpener
+
+	newObjects newAppendableObjects
 }
 
 func MockCatalog(dataFactory DataFactory) *Catalog {
