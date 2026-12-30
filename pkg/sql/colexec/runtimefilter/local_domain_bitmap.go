@@ -314,6 +314,13 @@ func (p *LocalDomainProbe) Stats() LocalDomainBitmapStats {
 // WantsRowsRead reports whether Test uses its argument read.
 func (p *LocalDomainProbe) WantsRowsRead() bool { return !p.bloomForGood }
 
+// TestSelected tests rows by rank only once the bloom filter can no longer
+// be overwritten. During a bitmap trial, fill or use, fall back to Test so
+// that its coordination, cancellation and usage counts are unchanged.
+func (p *LocalDomainProbe) TestSelected(vec *vector.Vector, rows []int64, mask []uint8) bool {
+	return p.bloomForGood && p.bloom.TestSelectedInto(vec, rows, mask)
+}
+
 // Test writes to mask, for each row of vec, 1 if its key may be a build key
 // and 0 if it is not. read is the number of rows this worker's scan has read so
 // far, whether or not they reached a test. ctx ends the wait for a fill, and a
