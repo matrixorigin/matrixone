@@ -66,6 +66,15 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 		}
 		c.appendMetaTables(right.ObjRef)
 	}
+	var widths disttae.LookupWidths
+	if lookup.NonLeading {
+		widths = disttae.LookupWidths{Full: lookupRowWidth(right), Filtered: lookupRowWidth(filtered)}
+		// Keep the eager parallel build when even four blocks are unlikely
+		// to fit. The storage engine enforces the limit from the snapshot.
+		if widths.BlockBudget(uint64(right.Stats.TableCnt)) < 4 {
+			return false, nil
+		}
+	}
 	scanScope, scan, err := c.compileLookupScan(filtered, node.Children[1])
 	if err != nil || scan == nil {
 		return false, err
@@ -118,7 +127,7 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 		op.RowsPerKey = node.Stats.Outcnt / left.Stats.Outcnt
 	}
 	op.Open = func(proc *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
-		return scanScope.openLookupScan(c, proc, scan, key, lookup.NotOnPk, op)
+		return scanScope.openLookupScan(c, proc, scan, key, lookup.NotOnPk, op, widths)
 	}
 	op.ReleaseScan = func() {
 		// The operator tree releases the scan itself.
@@ -128,6 +137,16 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 	probe[0].RootOp = op
 	c.anal.isFirst = false
 	return true, nil
+}
+
+// compileTableScanDataSource reads every remaining column before projection.
+// The planner admits only integers and inline packed keys on this path.
+func lookupRowWidth(scan *plan.Node) uint64 {
+	var width uint64
+	for _, col := range scan.TableDef.Cols {
+		width += uint64(types.T(col.Typ.Id).TypeLen())
+	}
+	return width
 }
 
 // lastLookupRound recognizes a single recursive member that increments
@@ -225,7 +244,7 @@ func (c *Compile) compileLookupScan(node *plan.Node, nodeIdx int32) (*Scope, *ta
 // whole table, and returns the number of blocks it can read. The data source is
 // built anew every time: it binds the statement's transaction and parameters,
 // and the previous round has added its key to the reader filter.
-func (s *Scope) openLookupScan(c *Compile, proc *process.Process, scan *table_scan.TableScan, key *plan.Expr, notOnPk bool, op *lookupjoin.LookupJoin) (int, error) {
+func (s *Scope) openLookupScan(c *Compile, proc *process.Process, scan *table_scan.TableScan, key *plan.Expr, notOnPk bool, op *lookupjoin.LookupJoin, widths disttae.LookupWidths) (int, error) {
 	s.Proc, s.TxnOffset = proc, c.TxnOffset
 	if err := c.compileTableScanDataSource(s); err != nil {
 		return 0, err
@@ -252,7 +271,7 @@ func (s *Scope) openLookupScan(c *Compile, proc *process.Process, scan *table_sc
 		// even for a covering index or a two-column base table.
 		scan.ReadPolicy = scanReadPolicy(s.DataSource.node) | fileservice.ColumnPrefetch | fileservice.SkipFullFilePreloads
 		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|scan.ReadPolicy)
-		data, err := disttae.TryLookupRanges(ctx, s.DataSource.Rel, blockFilters, op.ScannedBlocks())
+		data, err := disttae.TryLookupRanges(ctx, s.DataSource.Rel, blockFilters, widths, op.ScannedBlocks())
 		if err != nil || data == nil {
 			return 0, err
 		}

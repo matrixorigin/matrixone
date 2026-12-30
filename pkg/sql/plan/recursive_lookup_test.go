@@ -218,12 +218,14 @@ func TestRecursiveCoveringIndexWidth(t *testing.T) {
 		indexed, pk planpb.Type
 		want        bool
 	}{
-		{"below", bigint, binary(7), true},
-		{"at", bigint, binary(8), true},
-		{"above", bigint, binary(9), false},
+		{"binary 7", bigint, binary(7), false},
+		{"binary 8", bigint, binary(8), false},
+		{"binary 9", bigint, binary(9), false},
 		{"wide primary key", bigint, binary(512), false},
 		{"unknown width", bigint, binary(0), false},
 		{"integer", bigint, bigint, true},
+		{"smallint", planpb.Type{Id: int32(types.T_int16)}, bigint, true},
+		{"unsigned", planpb.Type{Id: int32(types.T_uint32)}, planpb.Type{Id: int32(types.T_uint64)}, true},
 		{"wide index", binary(512), bigint, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
