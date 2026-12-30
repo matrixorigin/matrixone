@@ -142,6 +142,27 @@ type publishedViewScope struct {
 // BuildPublishedViewSelect is the explicit binding-only entry for an already
 // identified foreground SELECT. Do not use for internal rewrite/DDL/DML SQL.
 func BuildPublishedViewSelect(ctx CompilerContext, stmt *tree.Select, prepare bool, entry PublishedViewBindingEntry) (*PublishedViewBindingPlan, error) {
+	bound, err := bindPublishedViewSelect(ctx, stmt, prepare, entry)
+	if err != nil {
+		return nil, err
+	}
+	if len(bound.Requirements) == 0 {
+		// Finish with the ordinary optimizer without binding a second time.
+		opt := NewBaseOptimizer(ctx)
+		if prepare {
+			opt = NewPrepareOptimizer(ctx)
+		}
+		opt.qry = bound.Plan.GetQuery()
+		q, err := opt.optimize()
+		if err != nil {
+			return nil, err
+		}
+		bound.Plan = &Plan{Plan: &pb.Plan_Query{Query: q}}
+	}
+	return bound, nil
+}
+
+func bindPublishedViewSelect(ctx CompilerContext, stmt *tree.Select, prepare bool, entry PublishedViewBindingEntry) (*PublishedViewBindingPlan, error) {
 	if stmt == nil || entry == nil || IsSnapshotValid(ctx.GetSnapshot()) || stmt.IsPerform || stmt.Ep != nil || stmt.HasLockingRead || stmt.SelectLockInfo != nil || stmt.HasExecutionEffectCall {
 		return nil, publishedViewBindingUnsupported(ctx.GetContext())
 	}
@@ -155,20 +176,6 @@ func BuildPublishedViewSelect(ctx CompilerContext, stmt *tree.Select, prepare bo
 	}
 	if err = state.checkSiblings(); err != nil {
 		return nil, err
-	}
-	if len(state.requirements) == 0 {
-		// Nothing protected was committed. Finish with the same optimizer as
-		// ordinary SELECT, without binding this statement a second time.
-		opt := NewBaseOptimizer(ctx)
-		if prepare {
-			opt = NewPrepareOptimizer(ctx)
-		}
-		opt.qry = p.GetQuery()
-		q, err := opt.optimize()
-		if err != nil {
-			return nil, err
-		}
-		p = &Plan{Plan: &pb.Plan_Query{Query: q}}
 	}
 	return &PublishedViewBindingPlan{Plan: p, Requirements: state.requirements}, nil
 }

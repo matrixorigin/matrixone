@@ -398,7 +398,7 @@ INSERT INTO t_trailing_space VALUES (2, 'test ');
 INSERT INTO t_trailing_space VALUES (3, 'test  ');
 
 -- Behavior may differ based on PAD SPACE vs NO PAD
-SELECT * FROM t_trailing_space WHERE data = 'test' ORDER BY id;
+SELECT id, HEX(data) AS data_hex FROM t_trailing_space WHERE data = 'test' ORDER BY id;
 SELECT COUNT(*) FROM t_trailing_space WHERE data = 'test';
 
 -- @case

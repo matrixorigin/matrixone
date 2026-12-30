@@ -78,6 +78,9 @@ type memoryCacheReservation struct {
 	cache *MemCache
 	bytes int64
 	state atomic.Uint32
+	// The reservation and its buffer have the same lifetime, including
+	// time spent in the idle pool. Keep them in one allocation.
+	data Bytes
 }
 
 const (
@@ -86,11 +89,13 @@ const (
 	memoryCacheReservationReleased
 )
 
-var _ cacheDataReservation = (*memoryCacheReservation)(nil)
-
-type recyclableCacheDataReservation interface {
-	cacheDataReservation
-	recycle(*Bytes) bool
+func (r *memoryCacheReservation) allocate(size int, hints malloc.Hints) *Bytes {
+	if err := r.cache.allocator.initCacheBytes(&r.data, size, hints); err != nil {
+		r.release()
+		panic(err)
+	}
+	r.data.reservation = r
+	return &r.data
 }
 
 func (r *memoryCacheReservation) claim() int64 {
@@ -364,13 +369,7 @@ func (m *MemCache) allocateCacheData(ctx context.Context, size int, hints malloc
 		return data
 	}
 	if reservation := m.reserveCacheData(ctx, backingSize); reservation != nil {
-		ret, err := m.allocator.tryAllocateCacheBytes(size, hints)
-		if err != nil {
-			reservation.release()
-			panic(err)
-		}
-		ret.reservation = reservation
-		return ret
+		return reservation.allocate(size, hints)
 	}
 
 	// A cache cannot wait for capacity here: a read may need this data to
@@ -690,16 +689,19 @@ func (m *MemCache) cacheAdmissionAllowed(data fscache.Data) bool {
 func (m *MemCache) admitCacheData(ctx context.Context, data fscache.Data) fscache.Data {
 	// CopyToCacheData reserves capacity before allocation. The reservation remains
 	// attached until postSet transfers it to FIFO accounting or the data releases.
-	copyData := func(bytes []byte) fscache.Data {
-		return m.CopyToCacheData(ctx, bytes)
-	}
 	if owned, ok := data.(fscache.DataOwnership); ok {
 		if owned.CacheDataOwner() == m.allocator.owner {
 			return data
 		}
-		return owned.RehomeCacheData(copyData)
+		// Ordinary Bytes need only the copy below. Build an escaping callback
+		// only for representations that must rehome their own metadata.
+		if _, plain := owned.(*Bytes); !plain {
+			return owned.RehomeCacheData(func(bytes []byte) fscache.Data {
+				return m.CopyToCacheData(ctx, bytes)
+			})
+		}
 	}
-	return copyData(data.Bytes())
+	return m.CopyToCacheData(ctx, data.Bytes())
 }
 
 func (m *MemCache) Flush(ctx context.Context) {

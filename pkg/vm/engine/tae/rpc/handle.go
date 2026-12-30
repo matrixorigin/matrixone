@@ -75,8 +75,6 @@ type Handle struct {
 	db *db.DB
 
 	interceptMatchRegexp atomic.Pointer[regexp.Regexp]
-
-	client client.QueryClient
 }
 
 var _ rpchandle.Handler = (*Handle)(nil)
@@ -108,8 +106,8 @@ func openTAE(ctx context.Context, targetDir string, opt *options.Options) (tae *
 	return
 }
 
-func NewTAEHandle(ctx context.Context, path string, client client.QueryClient, opt *options.Options) (*Handle, error) {
-	return newTAEHandle(ctx, path, client, opt)
+func NewTAEHandle(ctx context.Context, path string, _ client.QueryClient, opt *options.Options) (*Handle, error) {
+	return newTAEHandle(ctx, path, opt)
 }
 
 func MustNewTAEHandle(ctx context.Context, path string, client client.QueryClient, opt *options.Options) *Handle {
@@ -135,7 +133,6 @@ func NewTAEHandleWithError(
 func newTAEHandle(
 	ctx context.Context,
 	path string,
-	client client.QueryClient,
 	opt *options.Options,
 ) (*Handle, error) {
 	if path == "" {
@@ -146,12 +143,7 @@ func newTAEHandle(
 		return nil, err
 	}
 
-	h := &Handle{
-		db:     tae,
-		client: client,
-	}
-
-	return h, nil
+	return &Handle{db: tae}, nil
 }
 
 //#endregion Open

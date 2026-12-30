@@ -262,6 +262,11 @@ func (p *Partition) Truncate(
 	}
 	defer p.Unlock()
 	curState := p.state.Load()
+	// Lazy replay applies older creations after the live logtail. Keep the
+	// newer drops until replay succeeds, or a creation can revive an object.
+	if len(curState.checkpoints) != 0 {
+		return nil
+	}
 
 	state := curState.Copy()
 

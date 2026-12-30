@@ -24,6 +24,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func arithmeticCase[T types.Ints | types.UInts | types.Floats](name string, oid types.T, left, right, want []T) tcTemp {
+	typ := oid.ToType()
+	return tcTemp{
+		info: name,
+		inputs: []FunctionTestInput{
+			NewFunctionTestInput(typ, left, nil),
+			NewFunctionTestInput(typ, right, nil),
+		},
+		expect: NewFunctionTestResult(typ, false, want, nil),
+	}
+}
+
 // Test_PlusFn_DecimalZero tests decimal addition with zero values
 // This test catches the bug where decimal + 0.00 incorrectly returns NULL
 func Test_PlusFn_DecimalZero(t *testing.T) {

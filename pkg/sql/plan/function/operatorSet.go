@@ -184,9 +184,11 @@ func textStringCommonType(source []types.Type) (types.Type, bool, bool) {
 		switch input.Oid {
 		case types.T_text:
 			hasText = true
-		case types.T_any:
+		case types.T_any, types.T_char, types.T_varchar:
 			aligned = false
-		case types.T_char, types.T_varchar:
+		case types.T_date, types.T_datetime, types.T_timestamp, types.T_time, types.T_year:
+			// With a TEXT arm, preserve the selected string. Parsing it as a
+			// temporal value can turn a non-NULL fallback into NULL.
 			aligned = false
 		default:
 			return types.Type{}, false, false
@@ -343,6 +345,16 @@ func caseCheck(_ []overload, inputs []types.Type) checkResult {
 		return newCheckResultWithCast(0, finalTypes)
 	}
 	return newCheckResultWithFailure(failedFunctionParametersWrong)
+}
+
+func sqlUDFGuard(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	// The CASE executor has evaluated the total guard and the body on
+	// the caller's selected rows. Preserve the exact physical type and
+	// literal flag, including when successive executions change the flag.
+	out := result.GetResultVector()
+	out.SetLength(0)
+	out.SetIsBin(parameters[1].GetIsBin())
+	return out.UnionBatch(parameters[1], 0, length, nil, proc.Mp())
 }
 
 func caseFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {

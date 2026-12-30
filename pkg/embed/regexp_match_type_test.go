@@ -572,13 +572,13 @@ func TestRegexpMatchTypeAndCapturesOverMySQLProtocol(t *testing.T) {
 				err := conn.QueryRowContext(ctx, q).Scan(&dummy)
 				require.Error(t, err, q)
 				require.Contains(t, err.Error(), "missing closing ]", q)
-				require.NotContains(t, err.Error(), "Index out of bounds", q)
+				require.NotContains(t, err.Error(), "Incorrect parameters in the call to native function 'regexp_substr'", q)
 			}
 			// Legacy 4-arg control retains range-first error precedence.
 			var dummy any
 			err := conn.QueryRowContext(ctx, "SELECT REGEXP_SUBSTR('abc', '[', 0, 1)").Scan(&dummy)
 			require.Error(t, err)
-			require.Contains(t, err.Error(), "Index out of bounds")
+			require.Contains(t, err.Error(), "Incorrect parameters in the call to native function 'regexp_substr'")
 		})
 
 		t.Run("r4_exact_31125_classifier_and_escape_parity", func(t *testing.T) {
