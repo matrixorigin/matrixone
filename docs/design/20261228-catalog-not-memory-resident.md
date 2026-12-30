@@ -60,11 +60,13 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | merged |
 | 6.7 | A restart reads only what it needs: 2.5 s with 1M tables | #37003 | in review |
 | 6.8 | The lock service keeps nothing for an account without locks | | in review |
+| 6.9 | A CN forgets the counters of idle tables without a primary key | | in review |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
 | 7.3 | Small objects: fragmentation of the heap, and 23% of the CPU of a busy CN for garbage collection | | open |
 | 7.4 | TN: a load that fills many small tables is faster than the flush of their rows | | open |
+| 7.5 | CN: the counter of a visible `AUTO_INCREMENT` column stays, about 1 KB per table that the CN created or inserted into. To drop it, a CN must first give back the values that it reserved | | open |
 
 Update this table in every PR that belongs to the plan. After each phase, run a short stress test. Bugs that it finds are fixed in `main` and in `4.2-dev`. A phase may be split further when it starts.
 

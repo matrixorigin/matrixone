@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1007,6 +1009,55 @@ func TestInsertValuesExcludesInternalFakePKFromLastInsertID(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, uint64(0), last, "when only the hidden fake PK generates, nothing surfaces")
 			require.NotEqual(t, uint64(0), vector.MustFixedColWithTypeCheck[uint64](fakeVec)[0], "fake PK still populated")
+		})
+}
+
+func TestIdleCachesAreDropped(t *testing.T) {
+	runServiceTests(
+		t,
+		2,
+		func(ctx context.Context, ss []*service, ops []client.TxnOperator) {
+			s := ss[0]
+			hidden := []AutoColumn{{ColName: catalog.FakePrimaryKeyColName, Step: 1, isInternal: true}}
+			const keyless, visible, uncommitted = 1, 2, 3
+			require.NoError(t, s.Create(ctx, keyless, hidden, ops[0]))
+			require.NoError(t, s.Create(ctx, visible, []AutoColumn{{ColName: "id", Step: 1}}, ops[0]))
+			require.NoError(t, ops[0].Commit(ctx))
+			require.NoError(t, s.Create(ctx, uncommitted, hidden, ops[1]))
+			insert := func(table uint64) uint64 {
+				v := newTestVector[uint64](1, types.New(types.T_uint64, 0, 0), nil, nil)
+				_, err := s.InsertValues(ctx, table, 0, nil, []*vector.Vector{v}, 1, 0)
+				require.NoError(t, err)
+				return vector.MustFixedColWithTypeCheck[uint64](v)[0]
+			}
+			sweep := func(n int) {
+				for range n {
+					s.sweepIdleCaches()
+				}
+			}
+			cached := func() []uint64 {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return slices.Sorted(maps.Keys(s.mu.tables))
+			}
+
+			first := insert(keyless)
+			sweep(idleCacheSweeps - 1)
+			insert(keyless)
+			sweep(idleCacheSweeps - 1)
+			require.Equal(t, []uint64{keyless, visible, uncommitted}, cached(), "a use starts the count again")
+
+			inUse, err := s.acquireCommittedTableCache(ctx, keyless)
+			require.NoError(t, err)
+			sweep(2 * idleCacheSweeps)
+			require.Contains(t, cached(), uint64(keyless))
+			inUse.release()
+
+			sweep(idleCacheSweeps)
+			require.Equal(t, []uint64{visible, uncommitted}, cached())
+			require.Greater(t, insert(keyless), first)
+			require.Equal(t, []uint64{keyless, visible, uncommitted}, cached())
+			require.NoError(t, ops[1].Rollback(ctx))
 		})
 }
 
