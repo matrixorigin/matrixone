@@ -1359,6 +1359,7 @@ func systemVariableDefinitions() map[string]SystemVariable {
 		"mo_pk_check_by_cn": dynamicVariable(ScopeSession, SystemVariableBoolType{}, int8(0)),
 		//whether TN does primary key uniqueness check against transaction's workspace or not.
 		"mo_pk_check_by_dn":                            dynamicVariable(ScopeSession, SystemVariableBoolType{}, int8(0)),
+		"enable_instant_add_column":                    dynamicVariable(ScopeGlobal, SystemVariableBoolType{}, int8(0)),
 		"net_buffer_length":                            dynamicVariable(ScopeBoth, intRange(1024, 1048576), int64(16384)),
 		"enable_privilege_cache":                       dynamicVariable(ScopeBoth, SystemVariableBoolType{}, int64(1)),
 		"clear_privilege_cache":                        dynamicVariable(ScopeSession, SystemVariableBoolType{}, int64(0)),
