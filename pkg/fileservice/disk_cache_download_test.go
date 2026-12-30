@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1014,7 +1015,7 @@ func TestReadReturnsErrorOfEveryJoinedFill(t *testing.T) {
 			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: 4096, Ranges: ranges}))
 			fills := &d.prefetchObjects
 			fills.mu.Lock()
-			waiting := append([]*cacheFill(nil), fills.waitingFills...)
+			waiting := slices.Collect(fills.waitingFills.all)
 			fills.mu.Unlock()
 			require.Len(t, waiting, len(tc.offsets))
 			var failed *cacheFill

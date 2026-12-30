@@ -229,8 +229,9 @@ func (executor *checkpointExecutor) onICKPEntries(items ...any) {
 func (executor *checkpointExecutor) doIncrementalCheckpoint(
 	entry *CheckpointEntry,
 ) (fields []zap.Field, files []string, err error) {
+	tables := executor.runner.source.ChangedTables(entry.start, entry.end)
 	factory := logtail.IncrementalCheckpointDataFactory(
-		entry.start, entry.end, 0, executor.runner.rt.Fs,
+		entry.start, entry.end, 0, executor.runner.rt.Fs, tables,
 	)
 	data, err := factory(executor.runner.catalog)
 	if err != nil {
@@ -243,6 +244,9 @@ func (executor *checkpointExecutor) doIncrementalCheckpoint(
 		executor.runner.rt.Fs,
 	)
 	fields = data.ExportStats("")
+	if tables != nil {
+		fields = append(fields, zap.Int("changed-tables", tables.TableCount()))
+	}
 	if err != nil {
 		return
 	}

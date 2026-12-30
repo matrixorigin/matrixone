@@ -44,6 +44,26 @@ to SQL, protocol, storage, grants, or configuration are required.
    borrowed syntax trees, eviction, session reset and shutdown stays with the
    existing cache. No background work or cross-session state is added.
 
+## Start keys in shortest-path aggregates
+
+An `ANY SHORTEST` plan can omit a second scan of the start table and
+still depend on that table. Both the zero-hop and first-hop anchors read
+the start vertex. Recursion copies its complete primary key unchanged.
+When every key column is non-null and SQL equality identifies exactly one
+row, joining the key back to the same table can only recover that vertex.
+
+For example, a nonlocking aggregate over a single unfiltered search can
+count distinct start keys directly from the search result. The planner
+requires one branch, a single occurrence of the start variable and no
+start properties outside the key. A locking read still needs the scan as
+a lock target. Returning the key directly can expose column metadata that
+the recursive result lacks. The destination join still rejects dangling
+edges.
+
+The anchor retains the dependency and access check on the start table.
+A cached plan must still pass the catalog and privilege checks above
+before it can reuse the key.
+
 ## Cost, alternatives and verification
 
 Reusing just the parsed declaration would still resolve and optimize the join

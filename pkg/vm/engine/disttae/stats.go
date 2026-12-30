@@ -1709,7 +1709,7 @@ func (gs *GlobalStats) refreshStatsWithMode(
 	}
 
 	// Get table definition
-	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(refreshCtx, key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.readPlanTableDefByID(refreshCtx, key.AccId, key.DatabaseID, key.TableID)
 	if err != nil {
 		return nil, err
 	}
@@ -1837,7 +1837,7 @@ func (gs *GlobalStats) publishAnalyzedStats(
 			"manual statistics publication crossed subscription boundary for table %d", key.TableID)
 	}
 
-	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(refreshCtx, key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.readPlanTableDefByID(refreshCtx, key.AccId, key.DatabaseID, key.TableID)
 	if err != nil {
 		return nil, err
 	}
@@ -2129,9 +2129,16 @@ func (gs *GlobalStats) publishStatsForGenerationAtTableVersion(
 	if gs.engine == nil {
 		return false, moerr.NewInternalErrorNoCtx("cannot validate table schema without an engine")
 	}
-	cc := gs.engine.GetLatestCatalogCache()
-	if cc == nil {
+	if gs.engine.GetLatestCatalogCache() == nil {
 		return false, moerr.NewInternalErrorNoCtx("cannot validate table schema without a catalog cache")
+	}
+	cc, pin, err := gs.engine.acquireCatalog(ctx, key.AccId)
+	if err != nil {
+		return false, err
+	}
+	defer pin.Release()
+	if _, err = cc.EnsureTableID(ctx, pin, key.TableID, types.MaxTs().ToTimestamp()); err != nil {
+		return false, err
 	}
 
 	published := false
@@ -2187,7 +2194,7 @@ func (gs *GlobalStats) publishStatsForGenerationAtTableVersion(
 }
 
 func (gs *GlobalStats) executeStatsUpdate(ctx context.Context, ps *logtailreplay.PartitionState, key pb.StatsInfoKey, stats *pb.StatsInfo) (bool, float64) {
-	tableDef, err := gs.engine.GetLatestCatalogCache().ReadPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
+	tableDef, err := gs.engine.readPlanTableDefByID(ctx, key.AccId, key.DatabaseID, key.TableID)
 	if err != nil {
 		logutil.Errorf("cannot read catalog schema for table %d: %v", key.TableID, err)
 		return false, 0

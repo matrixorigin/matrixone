@@ -190,6 +190,9 @@ const (
 
 type Session struct {
 	feSessionImpl
+	// The authenticated tenant remains the owner of the connection.
+	executionAccount       atomic.Pointer[executionAccount]
+	accountRollbackPending atomic.Bool
 
 	logger     *log.MOLogger
 	logLevel   zapcore.Level
@@ -2147,6 +2150,9 @@ func (ses *Session) takeTempTables() ([]sessionTempTable, *TenantInfo) {
 	ses.mu.Unlock()
 	if tenant != nil {
 		tenant = tenant.Copy()
+		if a := ses.executionAccount.Load(); a != nil {
+			tenant.TenantID, tenant.Tenant = a.id, a.name
+		}
 	}
 	return tempTables, tenant
 }
@@ -3183,6 +3189,9 @@ func (ses *Session) GetCmd() CommandType {
 //
 // With stmt = nil, should be only called in TxnHandler.NewTxn, TxnHandler.CommitTxn, TxnHandler.RollbackTxn
 func (ses *Session) GetTenantNameWithStmt(stmt tree.Statement) string {
+	if a := ses.executionAccount.Load(); a != nil {
+		return a.name
+	}
 	tenant := sysAccountName
 	if ses.GetTenantInfo() != nil && (stmt == nil || !IsPrepareStatement(stmt)) {
 		tenant = ses.GetTenantInfo().GetTenant()
@@ -3819,6 +3828,10 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	}
 
 	tenant.SetTenantID(uint32(tenantID))
+	if eng := sessionCatalogEngine(ses); eng != nil {
+		// The tables that the rest of this function reads.
+		eng.PrefetchCatalogTables(ctx, uint32(tenantID), "mo_user", "mo_role", "mo_user_grant", "mo_mysql_compatibility_mode")
+	}
 	ses.timestampMap[TSCheckTenantEnd] = time.Now()
 	v2.CheckTenantDurationHistogram.Observe(ses.timestampMap[TSCheckTenantEnd].Sub(ses.timestampMap[TSCheckTenantStart]).Seconds())
 
@@ -4482,6 +4495,9 @@ func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose fu
 	// update information in the new session.
 	ses.tenant = prev.tenant.Copy()
 	ses.accountId = prev.accountId
+	if prev.executionAccount.Load() != nil {
+		ses.accountId = sysAccountID
+	}
 	ses.label = make(map[string]string, len(prev.label))
 	for k, v := range prev.label {
 		ses.label[k] = v

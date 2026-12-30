@@ -1129,6 +1129,10 @@ type BindContext struct {
 	physicalMySQLSpecialRefs map[*tree.UnresolvedName]struct{}
 	// Only the generated write projection can address policy-pruned columns.
 	dmlPhysicalRefs map[*tree.UnresolvedName]struct{}
+
+	// Owned by the synthetic SELECT of a joined UPDATE, never a subquery.
+	joinedUpdate *joinedUpdateProjection
+
 	// Tags whose rows can be NULL-extended by a join in this query block.
 	nullExtendedTags map[int32]bool
 	// The grouping/window rewrite owns this exact generated source. Neither

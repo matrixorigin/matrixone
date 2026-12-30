@@ -1,0 +1,34 @@
+{
+  "insertlast": {
+    "sql": "create table `jtest` (`a` bigint default (json_length(json_insert('[null,2]', '$[last-2]', json_array(7, 8)), '$[0]')))",
+    "table_def": "EgVqdGVzdCKJARIBYSABKg8IFyBAKP///////////wE6bQoaChEIFxABIEAo////////////ARIFKAHoAQESTShqc29uX2xlbmd0aChqc29uX2luc2VydCgnW251bGwsMl0nLCAnJFtsYXN0LTJdJywganNvbl9hcnJheSg3LCA4KSksICckWzBdJykpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAZwBCpkBCgwKB3JlbGtpbmQSAXIKiAEKDXJlbF9jcmVhdGVzcWwSd2NyZWF0ZSB0YWJsZSBganRlc3RgIChgYWAgYmlnaW50IGRlZmF1bHQgKGpzb25fbGVuZ3RoKGpzb25faW5zZXJ0KCdbbnVsbCwyXScsICckW2xhc3QtMl0nLCBqc29uX2FycmF5KDcsIDgpKSwgJyRbMF0nKSkpuAID"
+  },
+  "insertnull": {
+    "sql": "create table `jtest` (`a` bigint default (json_length(json_insert('null', '$[1]', 7))))",
+    "table_def": "EgVqdGVzdCJpEgFhIAEqDwgXIEAo////////////ATpNChoKEQgXEAEgQCj///////////8BEgUoAegBARItKGpzb25fbGVuZ3RoKGpzb25faW5zZXJ0KCdudWxsJywgJyRbMV0nLCA3KSkpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAXoKeAoMCgdyZWxraW5kEgFyCmgKDXJlbF9jcmVhdGVzcWwSV2NyZWF0ZSB0YWJsZSBganRlc3RgIChgYWAgYmlnaW50IGRlZmF1bHQgKGpzb25fbGVuZ3RoKGpzb25faW5zZXJ0KCdudWxsJywgJyRbMV0nLCA3KSkpKbgCAw=="
+  },
+  "mixed": {
+    "sql": "create table `jtest` (`a` bigint default (ifnull(json_length(json_set('null', '$[1]', 7)), 0) + ifnull(json_length(json_insert('null', '$[1]', 7)), 0)))",
+    "table_def": "EgVqdGVzdCL2AhIBYSABKg8IFyBAKP///////////wE62QIK5AEKEQgXEAEgQCj///////////8BOs4BCg0ggICAgNACQgRjYXN0EqUBCgQIFxABOpwBCgoggICAgKABQgErEkYKBAgXEAGaAQJgATo5Cg0ggICAgPAIQgRjYXNlEg0KBAgKEAESBWAA6AEBEgoKBAgXEAESAigAEg0KBAgXEAESBSgB6AEBEkYKBAgXEAGaAQJgATo5Cg0ggICAgPAIQgRjYXNlEg0KBAgKEAESBWAA6AEBEgoKBAgXEAESAigAEg0KBAgXEAESBSgB6AEBEhUKEQgXEAEgQCj///////////8BWgASbihpZm51bGwoanNvbl9sZW5ndGgoanNvbl9zZXQoJ251bGwnLCAnJFsxXScsIDcpKSwgMCkgKyBpZm51bGwoanNvbl9sZW5ndGgoanNvbl9pbnNlcnQoJ251bGwnLCAnJFsxXScsIDcpKSwgMCkpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAb4BCrsBCgwKB3JlbGtpbmQSAXIKqgEKDXJlbF9jcmVhdGVzcWwSmAFjcmVhdGUgdGFibGUgYGp0ZXN0YCAoYGFgIGJpZ2ludCBkZWZhdWx0IChpZm51bGwoanNvbl9sZW5ndGgoanNvbl9zZXQoJ251bGwnLCAnJFsxXScsIDcpKSwgMCkgKyBpZm51bGwoanNvbl9sZW5ndGgoanNvbl9pbnNlcnQoJ251bGwnLCAnJFsxXScsIDcpKSwgMCkpKbgCAw=="
+  },
+  "setlast": {
+    "sql": "create table `jtest` (`a` bigint default (json_length(json_set('[null,2]', '$[last-2]', json_array(7, 8)), '$[0]')))",
+    "table_def": "EgVqdGVzdCKGARIBYSABKg8IFyBAKP///////////wE6agoaChEIFxABIEAo////////////ARIFKAHoAQESSihqc29uX2xlbmd0aChqc29uX3NldCgnW251bGwsMl0nLCAnJFtsYXN0LTJdJywganNvbl9hcnJheSg3LCA4KSksICckWzBdJykpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAZkBCpYBCgwKB3JlbGtpbmQSAXIKhQEKDXJlbF9jcmVhdGVzcWwSdGNyZWF0ZSB0YWJsZSBganRlc3RgIChgYWAgYmlnaW50IGRlZmF1bHQgKGpzb25fbGVuZ3RoKGpzb25fc2V0KCdbbnVsbCwyXScsICckW2xhc3QtMl0nLCBqc29uX2FycmF5KDcsIDgpKSwgJyRbMF0nKSkpuAID"
+  },
+  "setnull": {
+    "sql": "create table `jtest` (`a` bigint default (json_length(json_set('null', '$[1]', 7))))",
+    "table_def": "EgVqdGVzdCJmEgFhIAEqDwgXIEAo////////////ATpKChoKEQgXEAEgQCj///////////8BEgUoAegBARIqKGpzb25fbGVuZ3RoKGpzb25fc2V0KCdudWxsJywgJyRbMV0nLCA3KSkpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAXcKdQoMCgdyZWxraW5kEgFyCmUKDXJlbF9jcmVhdGVzcWwSVGNyZWF0ZSB0YWJsZSBganRlc3RgIChgYWAgYmlnaW50IGRlZmF1bHQgKGpzb25fbGVuZ3RoKGpzb25fc2V0KCdudWxsJywgJyRbMV0nLCA3KSkpKbgCAw=="
+  },
+  "v1insert": {
+    "sql": "create table `jtest` (`a` bigint default (json_length(json_insert('[4,2]', '$[last-2]', json_array(7, 8)), '$[0]')))",
+    "table_def": "EgVqdGVzdCKGARIBYSABKg8IFyBAKP///////////wE6agoaChEIFxABIEAo////////////ARIFKAHoAQESSihqc29uX2xlbmd0aChqc29uX2luc2VydCgnWzQsMl0nLCAnJFtsYXN0LTJdJywganNvbl9hcnJheSg3LCA4KSksICckWzBdJykpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAZkBCpYBCgwKB3JlbGtpbmQSAXIKhQEKDXJlbF9jcmVhdGVzcWwSdGNyZWF0ZSB0YWJsZSBganRlc3RgIChgYWAgYmlnaW50IGRlZmF1bHQgKGpzb25fbGVuZ3RoKGpzb25faW5zZXJ0KCdbNCwyXScsICckW2xhc3QtMl0nLCBqc29uX2FycmF5KDcsIDgpKSwgJyRbMF0nKSkpuAID"
+  },
+  "v1set": {
+    "sql": "create table `jtest` (`a` bigint default (json_length(json_set('[4,2]', '$[last-2]', json_array(7, 8)), '$[0]')))",
+    "table_def": "EgVqdGVzdCKDARIBYSABKg8IFyBAKP///////////wE6ZwoaChEIFxABIEAo////////////ARIFKAHoAQESRyhqc29uX2xlbmd0aChqc29uX3NldCgnWzQsMl0nLCAnJFtsYXN0LTJdJywganNvbl9hcnJheSg3LCA4KSksICckWzBdJykpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAZYBCpMBCgwKB3JlbGtpbmQSAXIKggEKDXJlbF9jcmVhdGVzcWwScWNyZWF0ZSB0YWJsZSBganRlc3RgIChgYWAgYmlnaW50IGRlZmF1bHQgKGpzb25fbGVuZ3RoKGpzb25fc2V0KCdbNCwyXScsICckW2xhc3QtMl0nLCBqc29uX2FycmF5KDcsIDgpKSwgJyRbMF0nKSkpuAID"
+  },
+  "v1wrapped": {
+    "sql": "create table `jtest` (`a` bigint default (json_length(json_insert('4', '$[0][1]', 7))))",
+    "table_def": "EgVqdGVzdCJpEgFhIAEqDwgXIEAo////////////ATpNChoKEQgXEAEgQCj///////////8BEgUoAegBARItKGpzb25fbGVuZ3RoKGpzb25faW5zZXJ0KCc0JywgJyRbMF1bMV0nLCA3KSkpGAGaAQFhIiIIARIQX19tb19mYWtlX3BrX2NvbBgBKgQIHBgBMAE6AGgBWiQiEF9fbW9fZmFrZV9wa19jb2wqEF9fbW9fZmFrZV9wa19jb2zKAXoKeAoMCgdyZWxraW5kEgFyCmgKDXJlbF9jcmVhdGVzcWwSV2NyZWF0ZSB0YWJsZSBganRlc3RgIChgYWAgYmlnaW50IGRlZmF1bHQgKGpzb25fbGVuZ3RoKGpzb25faW5zZXJ0KCc0JywgJyRbMF1bMV0nLCA3KSkpKbgCAw=="
+  }
+}

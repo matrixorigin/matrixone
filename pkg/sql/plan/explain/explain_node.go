@@ -818,20 +818,19 @@ func (ndesc *NodeDescribeImpl) GetProjectListInfo(ctx context.Context, options *
 	return buf.String(), nil
 }
 
-func (ndesc *NodeDescribeImpl) GetJoinTypeInfo(ctx context.Context, options *ExplainOptions) (string, error) {
-	result := "Join Type: "
-	switch ndesc.Node.JoinType {
-	case plan.Node_OUTER:
-		// FULL OUTER JOIN — IsRightJoin here is just an internal build-side flag
-		// (we always use the right side as hash build for FOJ), not a semantic swap.
-		result += "FULL OUTER"
-	default:
-		if ndesc.Node.IsRightJoin && ndesc.Node.JoinType != plan.Node_RIGHT {
-			result += "RIGHT " + ndesc.Node.JoinType.String()
-		} else {
-			result += ndesc.Node.JoinType.String()
-		}
+func joinTypeName(n *plan.Node) string {
+	// IsRightJoin only controls the build side for a full outer join.
+	if n.JoinType == plan.Node_OUTER {
+		return "FULL OUTER"
 	}
+	if n.IsRightJoin && n.JoinType != plan.Node_RIGHT {
+		return "RIGHT " + n.JoinType.String()
+	}
+	return n.JoinType.String()
+}
+
+func (ndesc *NodeDescribeImpl) GetJoinTypeInfo(ctx context.Context, options *ExplainOptions) (string, error) {
+	result := "Join Type: " + joinTypeName(ndesc.Node)
 	if ndesc.Node.JoinType == plan.Node_DEDUP {
 		result += " (" + ndesc.Node.OnDuplicateAction.String() + ")"
 	}
@@ -1519,6 +1518,12 @@ func (a AnalyzeInfoDescribeImpl) GetDescription(ctx context.Context, options *Ex
 
 	majordop := len(a.AnalyzeInfo.TimeConsumedArrayMajor)
 	if majordop > 1 {
+		// Sort and combine local samples without changing the plan that
+		// other diagnostics or a subsequent rendering may still read.
+		local := *a.AnalyzeInfo
+		local.TimeConsumedArrayMajor = slices.Clone(local.TimeConsumedArrayMajor)
+		local.TimeConsumedArrayMinor = slices.Clone(local.TimeConsumedArrayMinor)
+		a.AnalyzeInfo = &local
 		fmt.Fprintf(buf, " %v_time=[", majorStr)
 		slices.Sort(a.AnalyzeInfo.TimeConsumedArrayMajor)
 		if majordop > 4 {

@@ -107,9 +107,12 @@ func WithBackendConnectAttemptTimeout(timeout time.Duration) BackendOption {
 	}
 }
 
+const connectRetryTick = 200 * time.Millisecond
+
 // WithBackendInitialDialTimeout reserves a retry after one backoff tick when
-// creating a backend. It only caps the first dial, and only if the budget can
-// fit two such attempts. Reconnecting an existing backend is unaffected.
+// creating a backend if the budget fits two such attempts. An initial cap
+// equal to the per-attempt cap still requests the short first backoff.
+// Reconnecting an existing backend is unaffected.
 func WithBackendInitialDialTimeout(timeout time.Duration) BackendOption {
 	return func(rb *remoteBackend) {
 		rb.options.initialDialTimeout = timeout
@@ -218,6 +221,7 @@ type remoteBackend struct {
 	cancelOnce      sync.Once
 	pingTimer       *time.Timer
 	livenessEpoch   time.Time
+	fastInitialDial bool // successful attempt only, immutable after creation
 
 	options struct {
 		hasPayloadResponse    bool
@@ -225,6 +229,7 @@ type remoteBackend struct {
 		connectTimeout        time.Duration
 		connectAttemptTimeout time.Duration
 		initialDialTimeout    time.Duration
+		fastExpansionProbe    bool
 		connectNow            func() time.Time
 		connectWait           func(context.Context, time.Duration) error
 		bufferSize            int
@@ -1283,7 +1288,7 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 	}()
 
 	wait := time.Second
-	sleep := time.Millisecond * 200
+	var earlyRetry time.Duration
 	for attempt := 1; ; attempt++ {
 		if !rb.running() {
 			return backendClosed
@@ -1307,9 +1312,19 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 		attemptTimeout := min(rb.options.connectAttemptTimeout, remaining)
 		retryWait := wait
 		if limit := rb.options.initialDialTimeout; phase == initialConnect && attempt == 1 &&
-			limit > 0 && limit < attemptTimeout && limit <= (remaining-sleep)/2 {
+			limit > 0 && limit <= attemptTimeout && limit <= (remaining-connectRetryTick)/2 {
 			attemptTimeout = limit
-			retryWait = sleep
+			// Fit two probes and their intervening backoff in the original
+			// first attempt. Keep the regular retry on its original schedule
+			// even if the peer stays unreachable through both probes.
+			if rb.options.fastExpansionProbe && limit >= 3*connectRetryTick {
+				attemptTimeout = connectRetryTick
+				earlyRetry = limit - attemptTimeout - connectRetryTick
+			}
+			retryWait = connectRetryTick
+		} else if attempt == 2 && earlyRetry > 0 {
+			attemptTimeout = min(attemptTimeout, earlyRetry)
+			retryWait = connectRetryTick
 		}
 		err := rb.conn.Connect(rb.remote, attemptTimeout)
 		finished := rb.options.connectNow()
@@ -1323,6 +1338,11 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 				zap.Duration("remaining-budget", max(0, deadline.Sub(finished))))
 		}
 		if err == nil {
+			if phase == initialConnect {
+				// A lost attempt and its backoff say nothing about the latency
+				// of the successful handshake used for subsequent expansion.
+				rb.fastInitialDial = finished.Sub(dialStart) < connectRetryTick
+			}
 			if ce := rb.logger.Check(zap.DebugLevel, "connect to remote succeed"); ce != nil {
 				ce.Write(attemptFields()...)
 			}
@@ -1360,7 +1380,7 @@ func (rb *remoteBackend) resetConn(phase connectPhase) error {
 				rb.metrics.observeBackendError(rb.remote, "connect", err)
 				return err
 			}
-			delay := sleep
+			delay := connectRetryTick
 			if delay > remaining {
 				delay = remaining
 			}

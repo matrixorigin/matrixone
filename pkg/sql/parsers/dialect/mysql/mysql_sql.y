@@ -3742,6 +3742,12 @@ use_stmt:
             role,
         )
     }
+|   USE ACCOUNT account_name
+    {
+        use := tree.NewUse(yylex.(*Lexer).GetDbOrTblNameCStr(""), false, 0, nil)
+        use.Account = $3
+        $$ = use
+    }
 |   USE ROLE role_spec
     {
         name := yylex.(*Lexer).GetDbOrTblNameCStr("")
@@ -15048,7 +15054,29 @@ function_call_window:
     }
 
 sample_function_expr:
-    SAMPLE '(' '*' ',' INTEGRAL ROWS ')'
+    generic_function_name '(' expression_list ',' INTEGRAL ROWS ')'
+    {
+        value, ok := signedIntegral(yylex, $5)
+        if !ok { goto ret1 }
+        val, err := tree.NewOrderedRowsExpr($1, value, false, $3)
+        if err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = val
+    }
+|   generic_function_name '(' '*' ',' INTEGRAL ROWS ')'
+    {
+        value, ok := signedIntegral(yylex, $5)
+        if !ok { goto ret1 }
+        val, err := tree.NewOrderedRowsExpr($1, value, true, nil)
+        if err != nil {
+            yylex.Error(err.Error())
+            goto ret1
+        }
+        $$ = val
+    }
+|   SAMPLE '(' '*' ',' INTEGRAL ROWS ')'
     {
 	value, ok := signedIntegral(yylex, $5)
 	if !ok { goto ret1 }

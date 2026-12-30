@@ -80,7 +80,9 @@ func TestReplayAutomaticallyConfirmsNamedDelta(t *testing.T) {
 			cli.Resume()
 			t.Cleanup(func() { require.NoError(t, cli.Close()) })
 			e := &Engine{service: sid, cli: cli, mp: mp, ls: blocker, partitions: make(map[[2]uint64]*logtailreplay.Partition), globalStats: &GlobalStats{tailC: make(chan statsLogtail, 16)}, packerPool: fileservice.NewPool(1, func() *types.Packer { return packer }, func(p *types.Packer) { p.Reset() }, nil)}
-			e.catalog.Store(cache.NewCatalog())
+			cc := cache.NewCatalog()
+			cc.LoadAccountsOnDemand(catalogLoader{e, cc}.LoadAccount, catalogLoader{e, cc})
+			e.catalog.Store(cc)
 			tw := client.NewTimestampWaiter(runtime.GetLogger(sid))
 			t.Cleanup(tw.Close)
 			e.pClient.receivedLogTailTime.initLogTailTimestamp(tw)
@@ -120,7 +122,7 @@ func TestReplayAutomaticallyConfirmsNamedDelta(t *testing.T) {
 					workspace = cli.op.GetWorkspace().(*Transaction)
 					t.Cleanup(workspace.proc.Free)
 				}
-				if query == catalog.MoColumnsBatchQuery {
+				if query == catalog.MoUserCreatedTimeQuery {
 					if replayErr != nil {
 						if tc.canceled {
 							cancel()
@@ -130,8 +132,7 @@ func TestReplayAutomaticallyConfirmsNamedDelta(t *testing.T) {
 					if err := dispatchUpdateResponse(ctx, e, response, routines, time.Now()); err != nil {
 						return executor.Result{}, err
 					}
-					q := &cache.TableItem{AccountId: 7, DatabaseId: 80, Name: "delayed_table", Ts: to}
-					if e.GetLatestCatalogCache().GetTable(q) {
+					if e.pClient.dcaPending() == 0 {
 						return executor.Result{}, errors.New("delta published before replay confirmation")
 					}
 				}
@@ -157,7 +158,7 @@ func TestReplayAutomaticallyConfirmsNamedDelta(t *testing.T) {
 				t.Fatal("catalog replay did not finish")
 			}
 			require.ErrorIs(t, replayResult, replayErr)
-			require.Equal(t, 3, calls)
+			require.Equal(t, 1, calls)
 			require.Equal(t, txn.TxnMode_Optimistic, cli.op.Txn().Mode)
 			require.Equal(t, timestamp.Timestamp{PhysicalTime: 50}, cli.op.SnapshotTS())
 			require.NotNil(t, workspace)
@@ -171,15 +172,22 @@ func TestReplayAutomaticallyConfirmsNamedDelta(t *testing.T) {
 				return
 			}
 			require.Equal(t, txn.TxnStatus_Committed, cli.op.Status())
-			q := &cache.TableItem{AccountId: 7, DatabaseId: 80, Name: "delayed_table", Ts: to}
-			require.True(t, e.GetLatestCatalogCache().GetTable(q))
-			require.Equal(t, uint32(100), q.Version)
-			require.Equal(t, "delta_column", q.ReadPlanTableDef().Cols[0].Name)
-			require.Equal(t, "delta-100", q.ReadPlanTableDef().Cols[0].Comment)
-			q.Ts = timestamp.Timestamp{PhysicalTime: 99}
-			require.False(t, e.GetLatestCatalogCache().GetTable(q))
+			// The account is not loaded, but the cache must know that it changed.
+			require.Zero(t, e.pClient.dcaPending())
+			changed := func(at int64) bool {
+				return e.GetLatestCatalogCache().HasNewerVersion(&cache.TableChangeQuery{
+					AccountId: 7, DatabaseId: 80, Name: "delayed_table", TableId: 90, Ts: timestamp.Timestamp{PhysicalTime: at}})
+			}
+			require.True(t, changed(99))
+			require.False(t, changed(100))
 		})
 	}
+}
+
+func (c *PushClient) dcaPending() int {
+	c.dca.Lock()
+	defer c.dca.Unlock()
+	return len(c.dca.flist)
 }
 
 // replayBootstrapLockService models the CN readiness wait seen by ordinary

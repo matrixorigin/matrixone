@@ -352,6 +352,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		pendingAddIndexes        = make([]tree.TableDef, 0)
 		generatedDependencySeeds = make(map[string]struct{})
 		pendingForeignKeys       = make([]*tree.ForeignKey, 0)
+		pendingPrimaryKey        *pendingCopyPrimaryKey
 		unsupportedErrorFmt      = "unsupported alter option in copy mode: %s"
 		copyFakePKCol            = catalog.IsFakePkName(tableDef.Pkey.PkeyColName)
 	)
@@ -381,7 +382,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				// Names and drops were applied before column mutations. Bind
 				// surviving new expressions against the final schema below.
 			case *tree.PrimaryKeyIndex:
-				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				if pendingPrimaryKey != nil {
+					return nil, moerr.NewErrMultiplePriKey(ctx)
+				}
+				pendingPrimaryKey, err = preparePendingCopyPrimaryKey(cctx, copyTableDef, optionAdd)
+				if err == nil && pendingPrimaryKey == nil {
+					err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				}
 				affectedAllIdxCols()
 			case *tree.ForeignKey:
 				// Bind foreign keys after column mutations so the combined
@@ -434,6 +441,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				clausePkAffected, err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx, bindings.clauses[ordinal].preserveIndexes)
 				affectedCols = append(affectedCols, string(option.Name))
 			case tree.AlterTableDropPrimaryKey:
+				// An explicit key transition ends the pending key's lifetime.
+				if pendingPrimaryKey != nil {
+					if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+						return nil, err
+					}
+					pendingPrimaryKey = nil
+				}
 				err = DropPrimaryKey(cctx, alterTablePlan, alterTableCtx)
 				affectedAllIdxCols()
 			default:
@@ -508,7 +522,25 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		if err != nil {
 			return nil, err
 		}
+		if pendingPrimaryKey != nil {
+			if err = pendingPrimaryKey.validateColumnMutation(cctx, copyTableDef, spec); err != nil {
+				return nil, err
+			}
+			pendingPrimaryKey.observe(spec)
+			if len(pendingPrimaryKey.parts) == 0 {
+				pendingPrimaryKey = nil
+			} else if copyTableDef.Pkey != nil && copyTableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName {
+				// An inline PRIMARY KEY must not coexist with a pending key.
+				return nil, moerr.NewErrMultiplePriKey(ctx)
+			}
+		}
 		pkAffected = pkAffected || clausePkAffected
+	}
+	if pendingPrimaryKey != nil {
+		if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+			return nil, err
+		}
+		affectedAllIdxCols()
 	}
 	conversion, conversionErr := alterTableCharsetConversion(cctx, stmt.Options)
 	if conversionErr != nil {
@@ -2225,68 +2257,17 @@ func storageAgnosticAttrs(
 }
 
 func buildNotNullColumnVal(col *ColDef) string {
-	var defaultValue string
-	// SET uses T_uint64 as its underlying OID, so this check must come before
-	// the integer branch below to avoid treating SET columns as plain uint64.
+	// SET uses uint64 physically, and geometry's SQL literal depends on subtype/SRID.
 	if isSetPlanType(&col.Typ) {
-		defaultValue = "''"
-	} else if isGeometryPlanType(&col.Typ) {
-		defaultValue = buildGeometryNotNullColumnVal(col)
-	} else if col.Typ.Id == int32(types.T_int8) ||
-		col.Typ.Id == int32(types.T_int16) ||
-		col.Typ.Id == int32(types.T_int32) ||
-		col.Typ.Id == int32(types.T_int64) ||
-		col.Typ.Id == int32(types.T_uint8) ||
-		col.Typ.Id == int32(types.T_uint16) ||
-		col.Typ.Id == int32(types.T_uint32) ||
-		col.Typ.Id == int32(types.T_uint64) ||
-		col.Typ.Id == int32(types.T_float32) ||
-		col.Typ.Id == int32(types.T_float64) ||
-		types.T(col.Typ.Id).IsLowPrecisionFloat() ||
-		col.Typ.Id == int32(types.T_decimal64) ||
-		col.Typ.Id == int32(types.T_decimal128) ||
-		col.Typ.Id == int32(types.T_decimal256) ||
-		col.Typ.Id == int32(types.T_bool) ||
-		col.Typ.Id == int32(types.T_bit) {
-		defaultValue = "0"
-	} else if col.Typ.Id == int32(types.T_varchar) ||
-		col.Typ.Id == int32(types.T_char) ||
-		types.T(col.Typ.Id).IsRune() ||
-		col.Typ.Id == int32(types.T_text) ||
-		col.Typ.Id == int32(types.T_datalink) ||
-		col.Typ.Id == int32(types.T_binary) ||
-		col.Typ.Id == int32(types.T_blob) {
-		defaultValue = "''"
-	} else if col.Typ.Id == int32(types.T_date) {
-		defaultValue = "'0001-01-01'"
-	} else if col.Typ.Id == int32(types.T_datetime) {
-		defaultValue = "'0001-01-01 00:00:00'"
-	} else if col.Typ.Id == int32(types.T_time) {
-		defaultValue = "'00:00:00'"
-	} else if col.Typ.Id == int32(types.T_timestamp) {
-		defaultValue = "'0001-01-01 00:00:00'"
-	} else if col.Typ.Id == int32(types.T_json) {
-		//defaultValue = "null"
-		defaultValue = "'{}'"
-	} else if isEnumPlanType(&col.Typ) {
-		// The implicit ENUM value is the first member, regardless of its bytes.
-		defaultValue = "1"
-	} else if types.T(col.Typ.Id).IsArray() {
-		// IsArray covers every vector type, including vecf8/vecf4. Enumerating only f32/f64
-		// here made ALTER TABLE ... ADD v VECF16(n) NOT NULL fall through to
-		// "null" below — an invalid backfill for a NOT NULL column, where the
-		// same statement on vecf32 synthesized a zero vector.
-		if col.Typ.Width > 0 {
-			zerosWithCommas := strings.Repeat("0,", int(col.Typ.Width)-1)
-			arrayAsString := zerosWithCommas + "0" // final zero
-			defaultValue = fmt.Sprintf("'[%s]'", arrayAsString)
-		} else {
-			defaultValue = "'[]'"
-		}
-	} else {
-		defaultValue = "null"
+		return "''"
 	}
-	return defaultValue
+	if isGeometryPlanType(&col.Typ) {
+		return buildGeometryNotNullColumnVal(col)
+	}
+	if isEnumPlanType(&col.Typ) {
+		return "1"
+	}
+	return types.AlterCopyBackfillLiteral(types.T(col.Typ.Id), col.Typ.Width)
 }
 
 func buildGeometryNotNullColumnVal(col *ColDef) string {

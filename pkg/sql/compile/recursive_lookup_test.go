@@ -15,6 +15,8 @@
 package compile
 
 import (
+	"context"
+	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
@@ -22,7 +24,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lookupjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergerecursive"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/stretchr/testify/require"
@@ -69,4 +73,44 @@ func TestRecursiveLookupReleasesItsScan(t *testing.T) {
 		op.Release()
 		require.Equal(t, 1, released)
 	})
+}
+
+func TestLastLookupRound(t *testing.T) {
+	for _, tc := range []struct {
+		name, start, union, next, predicate string
+		want                                int64
+	}{
+		{"bounded", "0", "union all", "d + 1", "d < 5", 5},
+		{"nonzero start", "3", "union all", "d + 1", "d < 7", 4},
+		{"distinct", "0", "union", "d + 1", "d < 5", 0},
+		{"other column", "0", "union all", "v + 1", "d < 5", 0},
+		{"no progress", "0", "union all", "d", "d < 5", 0},
+		{"other stride", "0", "union all", "d + 2", "d < 5", 0},
+		{"different bound", "0", "union all", "d + 1", "d <= 5", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql := fmt.Sprintf(`with recursive r(v,d) as (
+				select cast(1 as bigint), %s %s
+				select l_partkey, %s from r join lineitem on l_orderkey = r.v where %s
+			) select * from r`, tc.start, tc.union, tc.next, tc.predicate)
+			stmts, err := mysql.Parse(context.Background(), sql, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			opt := plan2.NewMockOptimizer(testutil.NewPlanProcess(t))
+			q, err := opt.Optimize(stmts[0])
+			require.NoError(t, err)
+			// The optimizer can leave a superseded join in q.Nodes. Follow
+			// the recursive member's sink to the join that will execute.
+			require.GreaterOrEqual(t, len(q.Steps), 2)
+			sink := q.Nodes[q.Steps[1]]
+			require.Equal(t, plan.Node_SINK, sink.NodeType)
+			require.Len(t, sink.Children, 1)
+			project := q.Nodes[sink.Children[0]]
+			require.Equal(t, plan.Node_PROJECT, project.NodeType)
+			require.Len(t, project.Children, 1)
+			join := q.Nodes[project.Children[0]]
+			require.Equal(t, plan.Node_JOIN, join.NodeType)
+			require.Equal(t, tc.want, lastLookupRound(q, join))
+		})
+	}
 }

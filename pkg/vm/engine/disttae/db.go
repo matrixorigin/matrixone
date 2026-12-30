@@ -26,14 +26,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
-	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
@@ -44,28 +45,32 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// tryAdjustSysTablesCreatedTimeWithBatch analyzes the mo_tables batch and tries to adjust the created time of the system tables.
-func (e *Engine) tryAdjustSysTablesCreatedTimeWithBatch(b *batch.Batch) {
+// adjustSysTablesCreatedTime gives the tables that hold the catalog, which are
+// built in, the creation time of the first table created with them.
+func (e *Engine) adjustSysTablesCreatedTime(ctx context.Context, ts timestamp.Timestamp) (err error) {
 	if e.timeFixed {
-		return
+		return nil
 	}
-
-	aidIdx := catalog.MO_TABLES_ACCOUNT_ID_IDX + cache.MO_OFF
-	tnameIdx := catalog.MO_TABLES_REL_NAME_IDX + cache.MO_OFF
-	createdTsIdx := catalog.MO_TABLES_CREATED_TIME_IDX + cache.MO_OFF
-	for i := 0; i < b.RowCount(); i++ {
-		aid := vector.GetFixedAtWithTypeCheck[uint32](b.Vecs[aidIdx], i)
-		tname := b.Vecs[tnameIdx].GetStringAt(i)
-		if aid == 0 && tname == "mo_user" {
-			ts := vector.GetFixedAtWithTypeCheck[types.Timestamp](b.Vecs[createdTsIdx], i)
-			// Update all system tables' created time
+	op, err := e.newCatalogReadTxn(ctx, ts, client.WithSkipPushClientReady())
+	if err != nil {
+		return err
+	}
+	defer func() { finishReplayTransaction(ctx, e.Hints().CommitOrRollbackTimeout, op, err) }()
+	result, err := execReadSql(ctx, op, catalog.MoUserCreatedTimeQuery, true)
+	if err != nil {
+		return err
+	}
+	defer result.Close()
+	for _, bat := range result.Batches {
+		if bat.RowCount() > 0 {
+			created := vector.GetFixedAtWithTypeCheck[types.Timestamp](bat.Vecs[0], 0)
 			for _, vec := range e.sysTablesCreatedTime {
-				vector.SetFixedAtWithTypeCheck(vec, 0, ts)
+				vector.SetFixedAtWithTypeCheck(vec, 0, created)
 			}
 			e.timeFixed = true
-			return
 		}
 	}
+	return nil
 }
 
 // sysTableCreatedTimeIdx defines the index mapping for sysTablesCreatedTime slice
@@ -415,6 +420,10 @@ func (e *Engine) init(ctx context.Context) error {
 		return err
 	}
 
+	// Without a client nothing can be loaded, and the cache holds what it is given.
+	if e.cli != nil {
+		newcache.LoadAccountsOnDemand(catalogLoader{e, newcache}.LoadAccount, catalogLoader{e, newcache})
+	}
 	e.catalog.Swap(newcache).CloseSchemaCache()
 	return nil
 }

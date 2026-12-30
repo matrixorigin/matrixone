@@ -197,8 +197,7 @@ func (o *ExactScanOutput) borrows(i int) bool {
 type ExactScanState struct {
 	filter *ExactScanFilter
 	views  []vector.Vector
-	// sel holds the kept rows as a bitmap encoding (bitmap.MarshalHeaderSize
-	// bytes of header, then one word per 64 rows); kept views it read-only.
+	// sel holds one bit per row. kept views the words read-only.
 	sel  []uint64
 	kept bitmap.Bitmap
 }
@@ -417,17 +416,21 @@ func (s *ExactScanState) selectRows(selection *bitmap.Bitmap, n int) (*bitmap.Bi
 }
 
 func (s *ExactScanState) selectRowsOf(column func(int) *vector.Vector, selection *bitmap.Bitmap, n int) (*bitmap.Bitmap, int) {
-	const header = bitmap.MarshalHeaderSize / 8
 	nw := (n + 63) / 64
-	if cap(s.sel) < header+nw {
-		s.sel = make([]uint64, header+nw)
+	if cap(s.sel) < nw {
+		s.sel = make([]uint64, nw)
 	}
-	buf := s.sel[:header+nw]
-	words := buf[header:]
+	words := s.sel[:nw]
 	if selection != nil {
-		for i := range words {
-			words[i] = selection.Word(i)
+		if src := selection.OwnedWords(); len(src) >= nw {
+			copy(words, src)
+		} else {
+			for i := range words {
+				words[i] = selection.Word(i)
+			}
 		}
+	} else if nw == 1 {
+		words[0] = ^uint64(0) >> uint(64-n)
 	} else {
 		for i := range words {
 			words[i] = ^uint64(0)
@@ -475,13 +478,8 @@ func (s *ExactScanState) selectRowsOf(column func(int) *vector.Vector, selection
 			panic(moerr.NewInternalErrorNoCtx("unadmitted exact scan type"))
 		}
 	}
-	count := 0
-	for _, w := range words {
-		count += bits.OnesCount64(w)
-	}
-	buf[0], buf[1], buf[2] = uint64(count), uint64(n), uint64(nw*8)
-	s.kept.UnmarshalNoCopy(types.EncodeSlice(buf))
-	return &s.kept, count
+	s.kept.InitReadOnlyWords(words, int64(n))
+	return &s.kept, s.kept.Count()
 }
 
 // exactConstRun returns the first of ps and, if it is a comparison with a constant,
@@ -562,6 +560,12 @@ func andExactOrdered[T, C exactOrdered, U exactUnsigned](v *vector.Vector, step 
 func andNotNull(v *vector.Vector, words []uint64) {
 	if nulls := v.GetNulls(); !nulls.IsEmpty() {
 		nb := nulls.GetBitmap()
+		if src := nb.DirectWords(); len(src) >= len(words) {
+			for i := range words {
+				words[i] &^= src[i]
+			}
+			return
+		}
 		for i := range words {
 			words[i] &^= nb.Word(i)
 		}
@@ -649,6 +653,14 @@ func andExactCompare[T, C exactOrdered](values []T, bound C, op ExactScanOp, wor
 	case ExactScanLT:
 		andExactLT(values, bound, words)
 	case ExactScanLE:
+		// A block with at most exactSparseBits rows always takes the sparse loop.
+		if exactSIMD32[T]() && ^C(0) < 0 && len(values) > exactSparseBits {
+			// [MinInt32, bound] in signed order starts at the sign bit in
+			// uint32. Subtraction wraps when the range crosses zero.
+			const first = uint32(1 << 31)
+			andExactRange(values, first, uint32(bound)-first, words)
+			return
+		}
 		andExactLE(values, bound, words)
 	case ExactScanGT:
 		andExactGT(values, bound, words)
@@ -932,6 +944,10 @@ func andExactRange[T exactOrdered, U exactUnsigned](values []T, lo, span U, word
 				word &^= b2u(U(rows[i])-lo > span) << (uint(i) & 63)
 			}
 			words[w] = word
+			continue
+		}
+		if exactSIMD32[T]() && len(rows) == 64 {
+			words[w] = word & exactRange32((*[64]T)(rows), uint32(lo), uint32(span))
 			continue
 		}
 		var m uint64

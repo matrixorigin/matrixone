@@ -325,3 +325,36 @@ func BenchmarkGetTableByID(b *testing.B) {
 		}
 	}
 }
+
+func readTableByID(t *testing.T, cc *CatalogCache, account uint32, id uint64, ts timestamp.Timestamp) *TableItem {
+	found := cc.FindTableByID(account, id, ts)
+	if found == nil {
+		return nil
+	}
+	item, err := cc.ReadTable(t.Context(), found, ts)
+	require.NoError(t, err)
+	return item
+}
+
+func TestReadTableByID(t *testing.T) {
+	cc, _, _ := newSchemaTestCatalog(t)
+	for _, evicted := range []bool{false, true} {
+		if evicted {
+			forceCold(t, cc)
+		}
+		decodes := cc.SchemaCacheStats().Decodes
+		require.NotNil(t, cc.FindTableByID(7, 9, schemaLookup(105).Ts))
+		require.Equal(t, decodes, cc.SchemaCacheStats().Decodes, "finding a table must not decode it")
+		item := readTableByID(t, cc, 7, 9, schemaLookup(105).Ts)
+		query := schemaLookup(105)
+		found, err := cc.GetTableWithSchema(t.Context(), &query)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, query, *item)
+	}
+
+	cc.setTableItem(&TableItem{AccountId: 7, DatabaseId: 8, Id: 9, Name: "t", Ts: timestamp.Timestamp{PhysicalTime: 110}, deleted: true}, false)
+	for ts, exists := range map[int64]bool{1: false, 109: true, 110: false} {
+		require.Equal(t, exists, readTableByID(t, cc, 7, 9, schemaLookup(ts).Ts) != nil)
+	}
+}

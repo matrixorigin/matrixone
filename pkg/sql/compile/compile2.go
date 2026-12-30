@@ -31,6 +31,7 @@ import (
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
@@ -155,6 +156,7 @@ func (c *Compile) Compile(
 	queryPlan *plan.Plan,
 	resultWriteBack func(batch *batch.Batch, crs *perfcounter.CounterSet) error) (err error) {
 	// A pooled Compile may be reused after any previous terminal path.
+	c.releaseWitness()
 	c.releaseAdaptiveDOPSlot()
 	c.queryNCPU = 0
 	// statistical information record and trace.
@@ -171,6 +173,7 @@ func (c *Compile) Compile(
 		}
 		if err != nil {
 			c.discardLoadPromotionRanges()
+			c.releaseWitness()
 			c.releaseAdaptiveDOPSlot()
 		}
 		c.loadPromotionRangeRetry = nil
@@ -474,6 +477,7 @@ func expressionsContainUnresolvedFullText(expressions []*plan.Expr) bool {
 
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
+	defer c.releaseWitness()
 	defer c.releaseAdaptiveDOPSlot()
 	defer func() { err = process.UnwrapPipelineFailure(err) }()
 	defer c.discardLoadPromotionRanges()
@@ -705,9 +709,6 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		// Before compile.runOnce, Reset the 'StatsInfo' execution related resources in context
 
 		// running.
-		if runC.remoteFragmentCounts == nil {
-			runC.remoteFragmentCounts = collectRemoteFragmentCounts(runC.scopes, runC.addr)
-		}
 		// A retry is a new physical execution generation. Reusing the previous
 		// ID could attach late RPCs from the failed generation to the new
 		// generation's shared board and terminal-account group.
@@ -1346,13 +1347,27 @@ func (c *Compile) lockReadQueryContext(ctx context.Context, ownerEligible bool) 
 // 1. the query context can control the context of all pipelines.
 // 2. if there's a data transfer between two pipelines, the lifecycle of the sender's context ends with the receiver's termination.
 func (c *Compile) InitPipelineContextToExecuteQuery() {
+	c.initPipelineContextToExecuteQuery(c.localReadStartup())
+}
+
+func (c *Compile) localReadStartup() *fileservice.ReadStartup {
+	if c.remoteFragmentCounts == nil {
+		c.remoteFragmentCounts = collectRemoteFragmentCounts(c.scopes, c.addr)
+	}
+	if len(c.remoteFragmentCounts) == 0 {
+		return nil
+	}
+	return new(fileservice.ReadStartup)
+}
+
+func (c *Compile) initPipelineContextToExecuteQuery(startup *fileservice.ReadStartup) {
 	contextBase := c.proc.Base.GetContextBase()
 	contextBase.BuildQueryCtx(c.lockReadQueryContext(c.proc.GetTopContext(), c.resourceAttemptOwnerEligible))
 	contextBase.SaveToQueryContext(defines.EngineKey{}, c.e)
 	queryContext := contextBase.WithCounterSetToQueryContext(c.counterSet)
 
 	// build pipeline context.
-	currentContext := c.proc.BuildPipelineContext(queryContext)
+	currentContext := c.proc.BuildPipelineContext(fileservice.WithReadStartup(queryContext, startup))
 	if c.recursiveRetirement != nil {
 		c.recursiveRetirement.resetForRun()
 	}
@@ -1360,7 +1375,7 @@ func (c *Compile) InitPipelineContextToExecuteQuery() {
 		if pipeline.Proc == nil {
 			continue
 		}
-		pipeline.buildContextFromParentCtx(currentContext)
+		c.buildScopeContext(pipeline, currentContext)
 	}
 }
 
@@ -1374,7 +1389,7 @@ func (c *Compile) initPipelineContextToRetryQuery(ownerEligible bool) {
 	queryContext := contextBase.WithCounterSetToQueryContext(c.counterSet)
 
 	// build pipeline context.
-	currentContext := c.proc.BuildPipelineContext(queryContext)
+	currentContext := c.proc.BuildPipelineContext(fileservice.WithReadStartup(queryContext, c.localReadStartup()))
 	if c.recursiveRetirement != nil {
 		c.recursiveRetirement.resetForRun()
 	}
@@ -1382,7 +1397,7 @@ func (c *Compile) initPipelineContextToRetryQuery(ownerEligible bool) {
 		if pipeline.Proc == nil {
 			continue
 		}
-		pipeline.buildContextFromParentCtx(currentContext)
+		c.buildScopeContext(pipeline, currentContext)
 	}
 }
 
@@ -1392,27 +1407,29 @@ func (c *Compile) initPipelineContextToRetryQuery(ownerEligible bool) {
 //	// do nothing now.
 //}
 
-// buildContextFromParentCtx build the context for the pipeline tree.
-// the input parameter is the whole tree's parent context.
-func (s *Scope) buildContextFromParentCtx(parentCtx context.Context) {
+func (c *Compile) buildScopeContext(s *Scope, parentCtx context.Context) {
 	receiverCtx := s.Proc.BuildPipelineContext(parentCtx)
+
+	// RemoteRun retains the root output on this CN. Its children may
+	// also be pre-registered here, but are claimed on the executing CN,
+	// which supplies its own budget. Lazy branches start independently.
+	if s.LazyPreScopes || (s.Magic == Remote && !s.ipAddrMatch(c.addr)) {
+		receiverCtx = fileservice.WithReadStartup(receiverCtx, nil)
+	}
 
 	// build context for receiver.
 	for _, prePipeline := range s.PreScopes {
-		prePipeline.buildContextFromParentCtx(receiverCtx)
+		c.buildScopeContext(prePipeline, receiverCtx)
 	}
 }
 
-// setContextForParallelScope set the context for the parallel scope.
-// the difference between this function and the buildContextFromParentCtx is we won't rebuild the context for top scope.
-//
-// parallel scope is a special scope generated by the scope.ParallelRun.
-func setContextForParallelScope(parallelScope *Scope, originalContext context.Context, originalCancel context.CancelCauseFunc) {
+// ParallelRun keeps the original root context and builds its children anew.
+func (c *Compile) setContextForParallelScope(parallelScope *Scope, originalContext context.Context, originalCancel context.CancelCauseFunc) {
 	process.ReplacePipelineCtx(parallelScope.Proc, originalContext, originalCancel)
 
 	// build context for data entry.
 	for _, prePipeline := range parallelScope.PreScopes {
-		prePipeline.buildContextFromParentCtx(parallelScope.Proc.Ctx)
+		c.buildScopeContext(prePipeline, parallelScope.Proc.Ctx)
 	}
 }
 

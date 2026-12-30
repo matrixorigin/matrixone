@@ -1098,6 +1098,14 @@ type RangesShuffleParam struct {
 	Init               bool
 }
 
+// KeyRunProof holds the complete object set certified for one read-only
+// statement. It is local to the executing CN and never sent over the wire.
+type KeyRunProof struct {
+	TableID  uint64
+	Snapshot timestamp.Timestamp
+	Objects  map[types.Objectid]struct{}
+}
+
 type RangesParam struct {
 	BlockFilters       []*plan.Expr //Slice of expressions used to filter zonemap
 	PreAllocBlocks     int          //estimated count of blocks
@@ -1108,6 +1116,7 @@ type RangesParam struct {
 	// MarkKeyRuns asks for the marks that KeyRunReader reports. The table's
 	// primary key must have several columns, the first one an integer.
 	MarkKeyRuns bool
+	KeyRunProof *KeyRunProof
 }
 
 var DefaultRangesParam RangesParam = RangesParam{
@@ -1481,6 +1490,11 @@ type ReaderMembershipFilter struct {
 	// Nil retains early-column behavior for callers without staged metadata;
 	// empty means the scan has no predicate besides the membership.
 	PredicateColumns []int
+	// SelectBoth may evaluate the whole predicate chain and membership on
+	// pinned, unfiltered early columns. On success rows is a borrowed sorted
+	// list of physical survivors and tested counts keys reaching membership.
+	// On decline the reader runs Select followed by the ordinary predicates.
+	SelectBoth func(*batch.Batch, []int) (rows []int64, tested int, ok bool)
 	// PredicatesTotal permits early rejection only for a proven total chain.
 	// Custom callbacks and unknown/fallible predicates preserve their order.
 	PredicatesTotal       bool

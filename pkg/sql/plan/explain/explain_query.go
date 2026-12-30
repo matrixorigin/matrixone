@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/models"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -151,7 +152,7 @@ func (e *ExplainQueryImpl) ExplainPlan(ctx context.Context, buffer *ExplainDataB
 		if len(options.CheckExpr) > 0 {
 			return moerr.NewNotSupported(ctx, "EXPLAIN FORMAT=JSON does not support CHECK")
 		}
-		data, err := BuildSQLJSONPlan(ctx, e.QueryPlan)
+		data, err := buildSQLJSONPlan(ctx, e.QueryPlan, options.firstVisit)
 		if err != nil {
 			return err
 		}
@@ -181,6 +182,12 @@ func (e *ExplainQueryImpl) ExplainPlan(ctx context.Context, buffer *ExplainDataB
 		return err
 	}
 
+	if options.Analyze && options.Verbose && options.Format == EXPLAIN_FORMAT_TEXT && len(options.Cardinality) > 0 {
+		buffer.PushNewLine("Observed output by node, inputs first (firstLargeGap requires at least 10x and 1000 rows)", false, 0)
+		for _, line := range options.Cardinality {
+			buffer.PushNewLine(line, false, 0)
+		}
+	}
 	return checkPlan(ctx, buffer.Lines, options.CheckExpr)
 }
 
@@ -212,6 +219,9 @@ func explainPlanTree(qry *plan.Query, ctx context.Context, buffer *ExplainDataBu
 		return err
 	}
 
+	if w := sqlplan.ChooseWitness(qry); w != nil && options.Verbose {
+		buffer.PushNewLine(fmt.Sprintf("Shared witness scan [%d] eligible on one CN for semi [%d] and anti [%d]", w.Scan, w.Semi, w.Anti), false, 0)
+	}
 	rounds, executions, backgroundQueries := splitIvfSearchDiagnostics(qry.BackgroundQueries)
 	if options.Analyze && len(rounds) > 0 {
 		explainIvfSearchDiagnostics(rounds, buffer, options.Verbose)
@@ -710,8 +720,10 @@ func explainStep(ctx context.Context, step *plan.Node, nodes []*plan.Node, setti
 				msg += fmt.Sprintf("Plan %v", s)
 			}
 			settings.buffer.PushNewLine(msg, false, settings.level)
-			if keys := recursiveDedupKeyColumns(nodedescImpl.Node); len(keys) > 0 {
+			if keys := recursiveDedupKeyColumns(step.RecursiveDedupKey); len(keys) > 0 {
 				settings.buffer.PushNewLine("Dedup Key: "+strings.Join(keys, ", "), false, settings.level)
+			} else if key := options.firstVisit; key != nil && key.node == step {
+				settings.buffer.PushNewLine("First Visit Key: "+key.columns, false, settings.level)
 			}
 		}
 

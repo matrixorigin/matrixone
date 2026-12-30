@@ -245,6 +245,7 @@ func (c *Compile) Release() {
 	if c == nil {
 		return
 	}
+	c.releaseWitness()
 	c.releaseAdaptiveDOPSlot()
 	c.discardLoadPromotionRanges()
 	if c.preflightPending {
@@ -342,6 +343,7 @@ func (c *Compile) FreezeResultMetadata() {
 }
 
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string, diagnosticProof ...bool) error {
+	c.releaseWitness()
 	c.releaseAdaptiveDOPSlot()
 	c.queryNCPU = 0
 	c.discardLoadPromotionRanges()
@@ -538,6 +540,7 @@ func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
 }
 
 func (c *Compile) clear() {
+	c.releaseWitness()
 	if c.anal != nil {
 		c.anal.release()
 	}
@@ -1015,6 +1018,7 @@ func closeMaterializedSourceGenerations(sources []*materialized.Source) {
 // after it returns, all submitted scope goroutines have quiesced and the
 // attempt closes both executed and statically planned-but-unstarted owners.
 func (c *Compile) runPipelineAttempt(run func() error) (err error) {
+	defer c.releaseWitness()
 	// Logical window arguments remain execution-time errors when LIMIT 0
 	// removes their physical operator. Check each retry before sources start.
 	if err = window.ValidateIntervalFrameBounds(c.proc, c.pn); err != nil {
@@ -1526,19 +1530,13 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	c.compiledLocalRuntimeFilterNodes = nil
 	deepTags, deepLogicalSafe := plan2.DeepOrdinaryRuntimeFilterTags(qry)
 	hiveTags := plan2.HivePartitionRuntimeFilterTags(qry)
-	trackedTags := append(append([]int32(nil), deepTags...), hiveTags...)
-	c.deepRuntimeFilterTags = nil
-	c.completeDeepRuntimeFilterBuilds = nil
-	if len(trackedTags) > 0 {
-		c.deepRuntimeFilterTags = make(map[int32]bool, len(trackedTags))
-		for _, tag := range trackedTags {
-			c.deepRuntimeFilterTags[tag] = true
-		}
+	c.completeBroadcastBuilds = nil
+	if len(deepTags) > 0 || len(hiveTags) > 0 || len(qry.LocalRuntimeFilterDomains) > 0 {
+		c.completeBroadcastBuilds = make(map[vm.Operator]bool)
 	}
 	defer func() {
 		c.compiledLocalRuntimeFilterNodes = nil
-		c.deepRuntimeFilterTags = nil
-		c.completeDeepRuntimeFilterBuilds = nil
+		c.completeBroadcastBuilds = nil
 	}()
 
 	start := time.Now()
@@ -1583,6 +1581,17 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		dopPlan = &plan.Plan{Plan: &plan.Plan_Query{Query: qry}, IsPrepare: c.pn.IsPrepare}
 	}
 	plan2.CalcQueryDOP(dopPlan, ncpu, len(c.cnList), c.execType)
+	if c.execType == plan2.ExecTypeAP_MULTICN && len(c.cnList) > 1 && qry.StmtType == plan.Query_SELECT {
+		c.joinRequirements = collectJoinRequirements(qry)
+		defer func() { c.joinRequirements = nil }()
+	}
+
+	// Keep the logical plan intact for prepared execution, retries, and
+	// runtime domain validation. The entire scan must share one generation.
+	if !hasSequence {
+		c.witness = c.localWitness(qry)
+		defer func() { c.witness = nil }()
+	}
 
 	c.initAnalyzeModule(qry)
 	firstStep := c.firstStepToCompile(qry)
@@ -1620,7 +1629,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	if err = validateSequenceScopePlacement(hasSequence, toEngineNode(c.currentCNWorker()), steps); err != nil {
 		return nil, err
 	}
-	if err = validateLocalRuntimeFilterTopology(qry, c.compiledLocalRuntimeFilterNodes, steps); err != nil {
+	if err = c.validateLocalRuntimeFilterTopology(qry, steps); err != nil {
 		return nil, err
 	}
 	c.validateDeepRuntimeFilterTopology(deepTags, deepLogicalSafe, steps)
@@ -2048,15 +2057,32 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 	nodes []*plan.Node,
 	outerUnionAllDemand bool,
 ) ([]*Scope, error) {
+	return c.compilePlanScopeWithDemand(step, curNodeIdx, nodes, scopeDemand{streamingLimit: outerUnionAllDemand})
+}
+
+// Demand is per edge, not per node: the same logical subplan can have
+// consumers with different ordering and distribution requirements.
+type scopeDemand struct {
+	streamingLimit bool
+	localBuckets   int
+}
+
+func (c *Compile) compilePlanScopeWithDemand(
+	step, curNodeIdx int32, nodes []*plan.Node, demand scopeDemand,
+) ([]*Scope, error) {
 	publish := c.sequencePublications[curNodeIdx]
-	ss, err := c.compilePlanNode(step, curNodeIdx, nodes, outerUnionAllDemand && !publish)
+	if publish {
+		demand = scopeDemand{}
+	}
+	ss, err := c.compilePlanNode(step, curNodeIdx, nodes, demand)
 	if err == nil && publish {
 		ss = c.compileSequencePublication(ss)
 	}
 	return ss, err
 }
 
-func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, outerUnionAllDemand bool) ([]*Scope, error) {
+func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, demand scopeDemand) ([]*Scope, error) {
+	outerUnionAllDemand := demand.streamingLimit
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementCompilePlanScopeHistogram.Observe(time.Since(start).Seconds())
@@ -2268,16 +2294,12 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 		if err = validateAggregateConfigs(node, c.proc); err != nil {
 			return nil, err
 		}
-		if part := c.windowGroupPartition(node, nodes); part != nil {
-			ss, err = c.compilePlanScope(step, part.Children[0], nodes)
+		if input := c.windowGroupPartition(node, nodes); input != nil {
+			ss, err = c.compilePlanScope(step, input.partition.Children[0], nodes)
 			if err != nil {
 				return nil, err
 			}
-			joinDop := 0
-			if project := nodes[part.Children[0]]; project.NodeType == plan.Node_PROJECT {
-				joinDop = int(nodes[project.Children[0]].Stats.Dop)
-			}
-			return c.compileGroupPartitionWindow(node, part, ss, joinDop), nil
+			return c.compileGroupPartitionWindow(node, input, ss), nil
 		}
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {
@@ -2286,7 +2308,8 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
-		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, c.compileWin(node, ss))))
+		ss = c.compileWinForConsumer(node, ss, demand.localBuckets)
+		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
 		return ss, nil
 	case plan.Node_TIME_WINDOW:
 		if err = validateAggregateConfigs(node, c.proc); err != nil {
@@ -2312,13 +2335,30 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 		ss = c.compileProjection(node, c.compileRestrict(node, c.compileFill(node, ss)))
 		return ss, nil
 	case plan.Node_JOIN:
+		if c.witness.Removes(curNodeIdx) {
+			side := 0
+			if node.IsRightJoin {
+				side = 1
+			}
+			ss, err = c.compilePlanScope(step, node.Children[side], nodes)
+			if err != nil {
+				return nil, err
+			}
+			c.setAnalyzeCurrent(ss, int(curNodeIdx))
+			project := &plan.Node{NodeType: plan.Node_PROJECT, ProjectList: plan2.DeepCopyExprList(node.ProjectList)}
+			for _, expr := range project.ProjectList {
+				expr.GetCol().RelPos = 0
+			}
+			return c.compileProjection(project, ss), nil
+		}
+		inputDemand := scopeDemand{localBuckets: c.localRepartitionBuckets(node)}
 		leftNode := nodes[node.Children[0]]
 		unionProbe := canPreserveParallelUnionAllBranches(leftNode)
 		membership := unionProbe && c.canPartitionMembershipBranches(node)
 		if membership || (unionProbe && node.JoinType == plan.Node_INNER) {
 			left, err = c.compileParallelUnionAllInput(step, node.Children[0], nodes)
 		} else {
-			left, err = c.compilePlanScope(step, node.Children[0], nodes)
+			left, err = c.compilePlanScopeWithDemand(step, node.Children[0], nodes, inputDemand)
 		}
 		if err != nil {
 			return nil, err
@@ -2334,7 +2374,7 @@ func (c *Compile) compilePlanNode(step, curNodeIdx int32, nodes []*plan.Node, ou
 		if c.canPreserveParallelUnionAllBuild(node, nodes[node.Children[1]]) {
 			right, err = c.compileParallelUnionAllInput(step, node.Children[1], nodes)
 		} else {
-			right, err = c.compilePlanScope(step, node.Children[1], nodes)
+			right, err = c.compilePlanScopeWithDemand(step, node.Children[1], nodes, inputDemand)
 		}
 		if err != nil {
 			return nil, err
@@ -5942,6 +5982,10 @@ func (c *Compile) compileTableScanWithNode(node *plan.Node, engNode engine.Node,
 		node: node,
 	}
 
+	if w := c.witness; w != nil && w.Scan == node.NodeId {
+		s.DataSource.witness = w
+		s.DataSource.markKeyRuns = true
+	}
 	op := constructTableScan(node)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 	s.setRootOperator(op)
@@ -6025,6 +6069,80 @@ func requiredVectorMembership(node *plan.Node) bool {
 		}
 	}
 	return false
+}
+
+// The Compile owns the buffer reservation across all readers, including
+// failures before any reader starts. A retry compiles a fresh attempt.
+func (c *Compile) reserveWitnessMemory() bool {
+	if c.witnessMemory != nil {
+		return false
+	}
+	budget, err := c.proc.GetExecutionResourceBudget()
+	if err != nil {
+		return false
+	}
+	c.witnessMemory, err = budget.ReserveTransientMemory(table_scan.WitnessSortBytes)
+	if err != nil {
+		return false
+	}
+	// Leave room for scan output and the remaining joins, at both the
+	// statement and CN limits. No pipeline has been issued yet.
+	if !budget.HalfMemoryFree() {
+		c.releaseWitness()
+		return false
+	}
+	return true
+}
+
+func (c *Compile) releaseWitness() {
+	// The single local scan owns one set. After workers quiesce, close
+	// even lanes that never reached Pipeline.RunWithReader. Closing a
+	// witness reader again does nothing.
+	if c.closeWitnessReaders != nil {
+		c.closeWitnessReaders()
+		c.closeWitnessReaders = nil
+	}
+	c.witnessProof = nil
+	if c.witnessMemory != nil {
+		c.witnessMemory.Release()
+		c.witnessMemory = nil
+	}
+}
+
+func (c *Compile) witnessPlacement() bool {
+	// Cached physical pipelines must never retain a statement's admission.
+	// Remote workers do not carry the local reader set.
+	return !c.isPrepare && !c.pn.GetIsPrepare() && c.addr != "" && len(c.cnList) == 1 && c.cnList[0].Addr == c.addr
+}
+
+func (c *Compile) localWitness(q *plan.Query) *plan2.WitnessPlan {
+	if !c.witnessPlacement() {
+		return nil
+	}
+	w := plan2.ChooseWitness(q)
+	if w == nil {
+		return nil
+	}
+	if resolve := c.proc.GetResolveVariableFunc(); resolve != nil {
+		v, err := resolve("optimizer_hints", true, false)
+		hints, _ := v.(string)
+		if err != nil || !plan2.SharedWitnessEnabled(hints) {
+			return nil
+		}
+	}
+	rel, _, ctx, err := c.handleDbRelContext(q.Nodes[w.Scan], false)
+	layout, ok := rel.(interface {
+		OrderedKeyRuns(context.Context) *engine.KeyRunProof
+	})
+	if err != nil || !ok {
+		return nil
+	}
+	proof := layout.OrderedKeyRuns(ctx)
+	if proof == nil || !c.reserveWitnessMemory() {
+		return nil
+	}
+	c.witnessProof = proof
+	return w
 }
 
 func (c *Compile) indexSearchScanParallelism(node *plan.Node, capacity int) (int, error) {
@@ -6218,6 +6336,9 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	storageFilters := filterScanStorageExprs(c.proc, node.FilterList, c.preparedJoinDiagnosticFree)
 	blockFilters := filterScanStorageExprs(c.proc, node.BlockFilterList, c.preparedJoinDiagnosticFree)
 	storageFilters = appendCandidateStorageHints(storageFilters, blockFilters)
+	if s.DataSource.witness != nil {
+		storageFilters, blockFilters = nil, nil
+	}
 	s.DataSource.allowReplayFilter = allowReplayFilter(node, storageFilters)
 	filters, executors, rebuilt, err := prepareFoldedFilterExprs(
 		c.proc, storageFilters, s.DataSource.FilterList, c.filterExprExes, true)
@@ -6381,6 +6502,11 @@ func (c *Compile) compileIndexSearchScanDataSource(s *Scope) error {
 func (c *Compile) compileTableScanFiltersAndProjection(node *plan.Node, ss []*Scope) []*Scope {
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 
+	// The shared reader evaluates the candidate predicate as it observes
+	// both domains. Its output contains only the two escaping columns.
+	if c.witness != nil && c.witness.Scan == node.NodeId {
+		return c.compileProjection(node, ss)
+	}
 	hasUserLevelLockFilter := hasUserLevelLockFunction(node.FilterList)
 	hasConstantWarning := c.needsCoordinatorConstantFilterDiagnostic(node)
 
@@ -6748,8 +6874,8 @@ func (c *Compile) setProjection(node *plan.Node, s *Scope) {
 func (c *Compile) compileUnion(node *plan.Node, left, right []*Scope, preserveOwners bool) []*Scope {
 	left = c.mergeShuffleScopesIfNeeded(left, false)
 	right = c.mergeShuffleScopesIfNeeded(right, false)
-	if keys, dop := c.parallelUnionDistinct(node, left, right); dop > 1 {
-		owners := c.compileParallelUnionDistinctOwners(node, left, right, keys, dop)
+	if placement := c.parallelUnionDistinct(node, preserveOwners, left, right); placement.owners > 1 {
+		owners := c.compileParallelUnionDistinctOwners(node, left, right, placement)
 		if preserveOwners {
 			return owners
 		}
@@ -6764,7 +6890,7 @@ func (c *Compile) compileUnionInput(step, nodeID int32, nodes []*plan.Node, pres
 	if node.SpillMem == 0 && node.Limit == nil && node.Offset == nil && len(node.OrderBy) == 0 && len(node.FilterList) == 0 && !node.FilterIsBarrier &&
 		(canPreserveParallelUnionAllBranches(nodes[node.Children[0]]) || canPreserveParallelUnionAllBranches(nodes[node.Children[1]])) &&
 		c.workersAreOnlyCoordinator() {
-		if _, dop := c.parallelUnionDistinct(node); dop > 2 {
+		if c.parallelUnionDistinct(node, preserveOwners).owners > 2 {
 			compileSide = c.compileParallelUnionAllBranch
 		}
 	}
@@ -7170,37 +7296,6 @@ func shouldBuildLeftForAsof(node, left, right *plan.Node) bool {
 		buildLeftBytes < buildRightBytes
 }
 
-func scopesContainOperator(scopes []*Scope, target vm.OpType) bool {
-	visited := make(map[*Scope]struct{}, len(scopes))
-	stack := append([]*Scope(nil), scopes...)
-	for len(stack) > 0 {
-		last := len(stack) - 1
-		scope := stack[last]
-		stack = stack[:last]
-		if scope == nil {
-			continue
-		}
-		if _, ok := visited[scope]; ok {
-			continue
-		}
-		visited[scope] = struct{}{}
-		found := false
-		if scope.RootOp != nil {
-			_ = vm.HandleAllOp(scope.RootOp, func(_ vm.Operator, op vm.Operator) error {
-				if op.OpType() == target {
-					found = true
-				}
-				return nil
-			})
-		}
-		if found {
-			return true
-		}
-		stack = append(stack, scope.PreScopes...)
-	}
-	return false
-}
-
 func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildScopes []*Scope) []*Scope {
 	if isMixedJSONNumericAsof(node) {
 		// Gather complete inputs on one coordinator worker before selecting
@@ -7221,48 +7316,42 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
 		return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
 	}
-	if hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
-		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) {
-		// Keep WINDOW local: it has no remote encoding. The same local
-		// stage also gives statement-invariant ON diagnostics a single owner.
-		// Neither shuffle nor parallel copies may independently evaluate
-		// those diagnostic operands.
-		if !c.scopesRunOnCoordinator(probeScopes) {
+	choice := c.selectPhysicalJoin(node, left, right, probeScopes, buildScopes)
+	node = choice.node
+	if choice.gather {
+		// A partitioned gather moves the inputs before the shuffle:
+		// the probe reads its PASS on the same CN as the hash builds.
+		// Keep existing parallel coordinator inputs for that local shuffle.
+		local := c.scopesRunOnCoordinator
+		if choice.shuffle != nil {
+			local = func(ss []*Scope) bool { return c.joinInputsOnCoordinator(ss, nil) }
+		}
+		if !local(probeScopes) {
 			probeScopes = []*Scope{c.newMergeScope(probeScopes)}
 		}
-		if !c.scopesRunOnCoordinator(buildScopes) {
+		if !local(buildScopes) {
 			buildScopes = []*Scope{c.newMergeScope(buildScopes)}
 		}
-		if node.Stats != nil && node.Stats.HashmapStats != nil {
-			node.Stats.HashmapStats.Shuffle = false
-			node.Stats.HashmapStats.ShuffleColIdx = -1
-		}
 	}
-	if shouldBuildLeftForAsof(node, left, right) &&
-		!scopesContainOperator(probeScopes, vm.MergeRecursive) &&
-		!scopesContainOperator(buildScopes, vm.MergeRecursive) {
-		if node.Stats.HashmapStats.Shuffle {
-			return c.compileShuffleJoinWithBuildLeft(
-				node, left, right, probeScopes, buildScopes, true)
-		}
-		return c.compileBroadcastAsofBuildLeft(node, left, right, probeScopes, buildScopes)
+	if choice.shuffle != nil {
+		return c.lowerShuffleJoin(node, left, right, probeScopes, buildScopes, *choice.shuffle, choice.buildLeft)
 	}
 	if node.Stats.HashmapStats.Shuffle {
-		if node.JoinType == plan.Node_MARK && !canUseShuffleHashMarkJoinWithInputs(node, left, right) {
-			node.Stats.HashmapStats.Shuffle = false
-			node.Stats.HashmapStats.ShuffleColIdx = -1
-		} else {
-			return c.compileShuffleJoin(node, left, right, probeScopes, buildScopes)
-		}
+		// A forced gather or MARK can fall back to broadcast.
+		node.Stats.HashmapStats.Shuffle = false
+		node.Stats.HashmapStats.ShuffleColIdx = -1
+	}
+	if choice.buildLeft {
+		return c.compileBroadcastAsofBuildLeft(node, left, right, probeScopes, buildScopes, choice.pinned)
 	}
 
 	// Resolve local SINK_SCAN/foreign dependencies before any force-one-CN
 	// reshaping. FULL, DEDUP and right-sided equi joins can then change the
 	// probe owner; colocate their build again before installing HashJoin.
-	probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes)
+	probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes, choice.pinned)
 	if broadcastJoinForcesOneCN(node, c.broadcastJoinUsesHash(node)) {
 		probeScopes = c.newProbeScopeListForBroadcastJoin(probeScopes, true)
-		probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes)
+		probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes, choice.pinned)
 	}
 	rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
 	rs = c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
@@ -7272,7 +7361,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 
 func (c *Compile) compileBroadcastAsofBuildLeft(
 	node, left, right *plan.Node,
-	leftScopes, rightScopes []*Scope,
+	leftScopes, rightScopes []*Scope, pinned bool,
 ) []*Scope {
 	// Independent right scan scopes would each produce one local predecessor
 	// for every broadcast left row. Merge them into one stream so finalization
@@ -7282,7 +7371,7 @@ func (c *Compile) compileBroadcastAsofBuildLeft(
 		rightScopes = []*Scope{c.newMergeScope(rightScopes)}
 	}
 	rightScopes = c.wrapLazyBroadcastProbeOwner(rightScopes)
-	rightScopes, leftScopes = c.colocateBroadcastJoinInputs(rightScopes, leftScopes)
+	rightScopes, leftScopes = c.colocateBroadcastJoinInputs(rightScopes, leftScopes, pinned)
 
 	leftTypes := make([]types.Type, len(left.ProjectList))
 	for i, expr := range left.ProjectList {
@@ -7301,67 +7390,14 @@ func (c *Compile) compileBroadcastAsofBuildLeft(
 	return c.compileBuildSideForBroadcastJoin(node, rightScopes, leftScopes)
 }
 
-func (c *Compile) compileShuffleJoin(
-	node, left, right *plan.Node,
-	leftscopes, rightscopes []*Scope,
+func (c *Compile) lowerShuffleJoin(
+	node, left, right *plan.Node, leftscopes, rightscopes []*Scope,
+	placement shuffleJoinPlacement, asofBuildLeft bool,
 ) []*Scope {
-	return c.compileShuffleJoinWithBuildLeft(
-		node, left, right, leftscopes, rightscopes, false)
-}
-
-func (c *Compile) compileShuffleJoinWithBuildLeft(
-	node, left, right *plan.Node,
-	leftscopes, rightscopes []*Scope,
-	asofBuildLeft bool,
-) []*Scope {
-	stageNodes, hasLocalDependency := c.shuffleJoinStageNodes(leftscopes, rightscopes)
-	attachRemoteSources := hasLocalDependency
-	if c.requiresCoordinator(node) {
-		// ensureCoordinatorOnlyFunctions moved both inputs to the coordinator.
-		// Receivers on other CNs would evaluate FOUND_ROWS() or user-level
-		// locks in a rebuilt session that lacks their state. Keep every bucket
-		// on the coordinator. A SINK_SCAN input still rules out local shuffle.
-		stageNodes = c.coordinatorStageNodes()
-		_, hasLocalDependency = sinkScanDependencyNode(leftscopes, rightscopes)
-		attachRemoteSources = true
+	if placement.inputs == packedLocalShuffle {
+		return c.compileLocalShuffleJoinWithBuildLeft(node, left, right, leftscopes, rightscopes, asofBuildLeft)
 	}
-	// Local shuffle appends the build to the physical probe's PreScopes.
-	// A lazy UNION ALL starts only its own branches, so the build needs
-	// a separate shuffle receiver to start it.
-	probeScopes := leftscopes
-	if asofBuildLeft {
-		probeScopes = rightscopes
-	}
-	if !hasLocalDependency &&
-		len(stageNodes) == 1 && len(leftscopes) == 1 && len(rightscopes) == 1 &&
-		!probeScopes[0].LazyPreScopes &&
-		sameExecutionNode(leftscopes[0].NodeInfo, rightscopes[0].NodeInfo) &&
-		leftscopes[0].NodeInfo.Mcpu == int(left.Stats.Dop) &&
-		rightscopes[0].NodeInfo.Mcpu == int(right.Stats.Dop) {
-		return c.compileLocalShuffleJoinWithBuildLeft(
-			node, left, right, leftscopes, rightscopes, asofBuildLeft)
-	}
-	return c.compileDistributedShuffleJoin(
-		node, left, right, leftscopes, rightscopes, stageNodes, attachRemoteSources, asofBuildLeft)
-}
-
-// canReuseDistributedShuffleJoin reports whether probeScopes already use the
-// physical layout required by distributed shuffle: one Mcpu=1 scope per
-// global bucket, ordered by stage node and then by that node's bucket index.
-// A packed scope (one scope with Mcpu=dop) is reusable only by the local
-// shared-pool implementation and must be reshuffled before distributed use.
-func canReuseDistributedShuffleJoin(probeScopes []*Scope, stageNodes engine.Nodes, dop int) bool {
-	if dop <= 0 || len(stageNodes) == 0 || len(probeScopes) != len(stageNodes)*dop {
-		return false
-	}
-	for i, scope := range probeScopes {
-		// Reuse also puts the build in the probe's PreScopes.
-		if scope == nil || scope.LazyPreScopes || scope.NodeInfo.Mcpu != 1 ||
-			!sameExecutionNode(scope.NodeInfo, stageNodes[i/dop]) {
-			return false
-		}
-	}
-	return true
+	return c.compileDistributedShuffleJoin(node, left, right, leftscopes, rightscopes, placement, asofBuildLeft)
 }
 
 // shuffleStageNodes returns the CNs that receive in a shuffle of scopes: the
@@ -7541,18 +7577,15 @@ func constructShuffleJoinOPWithBuildLeft(
 func (c *Compile) compileDistributedShuffleJoin(
 	node, left, right *plan.Node,
 	lefts, rights []*Scope,
-	stageNodes engine.Nodes,
-	attachRemoteSources bool,
+	placement shuffleJoinPlacement,
 	asofBuildLeft bool,
 ) []*Scope {
 	probeScopes, buildScopes := lefts, rights
-	probeIsLogicalLeft := true
 	if asofBuildLeft {
 		probeScopes, buildScopes = rights, lefts
-		probeIsLogicalLeft = false
 	}
 	shuffleJoins := c.newShuffleJoinScopeListAtSides(
-		probeScopes, buildScopes, node, stageNodes, attachRemoteSources, probeIsLogicalLeft)
+		probeScopes, buildScopes, node, placement)
 	constructShuffleJoinOPWithBuildLeft(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
@@ -7880,7 +7913,7 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 			hb.LocalDedupSpill = true
 			hb.SpillThreshold = node.SpillMem
 		}
-		buildScopes[0].setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(build))
+		buildScopes[0].setRootOperator(c.noteCompleteBroadcastBuild(build))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs
 	}
@@ -7898,17 +7931,11 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		return c.compileSharedBroadcastJoin(node, rs, buildScopes[0], probeScopeGroups)
 	}
 
-	buildScopeAttached := false
-	for i := range rs {
-		if sameExecutionNode(rs[i].NodeInfo, buildScopes[0].NodeInfo) {
-			rs[i].PreScopes = append(rs[i].PreScopes, buildScopes[0])
-			buildScopeAttached = true
-			break
-		}
+	anchor := colocatedProbe(rs, buildScopes[0])
+	if anchor == nil {
+		anchor = rs[0]
 	}
-	if !buildScopeAttached {
-		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
-	}
+	anchor.PreScopes = append(anchor.PreScopes, buildScopes[0])
 
 	buildOpScopes := make([]*Scope, 0, len(stageNodes))
 
@@ -7930,7 +7957,7 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 			c.hasMergeOp = true
 			mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 			bs.setRootOperator(mergeOp)
-			bs.setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(constructJoinBuildOperator(
+			bs.setRootOperator(c.noteCompleteBroadcastBuild(constructJoinBuildOperator(
 				c, tmp[0].RootOp, probeWorkers, node.RuntimeFilterBuildList)))
 			tmp[0].PreScopes = append(tmp[0].PreScopes, bs)
 			buildOpScopes = append(buildOpScopes, bs)
@@ -7954,7 +7981,7 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		c.hasMergeOp = true
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		bs.setRootOperator(mergeOp)
-		bs.setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(constructJoinBuildOperator(
+		bs.setRootOperator(c.noteCompleteBroadcastBuild(constructJoinBuildOperator(
 			c, rs[i].RootOp, int32(rs[i].NodeInfo.Mcpu), node.RuntimeFilterBuildList)))
 		rs[i].PreScopes = append(rs[i].PreScopes, bs)
 		buildOpScopes = append(buildOpScopes, bs)
@@ -8023,7 +8050,7 @@ func (c *Compile) compileSharedBroadcastJoin(node *plan.Node, probes []*Scope, s
 		mergeOp := merge.NewArgument()
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		build.setRootOperator(mergeOp)
-		build.setRootOperator(c.noteCompleteBroadcastRuntimeFilterBuild(constructJoinBuildOperator(c, group[0].RootOp, 0, node.RuntimeFilterBuildList)))
+		build.setRootOperator(c.noteCompleteBroadcastBuild(constructJoinBuildOperator(c, group[0].RootOp, 0, node.RuntimeFilterBuildList)))
 		pending.builds = append(pending.builds, build)
 	}
 	// Dispatch is wired now, while the probe still owns the join-node analysis.
@@ -8654,8 +8681,16 @@ func (c *Compile) compileOrderWithCutoff(node *plan.Node, ss []*Scope, scan *pla
 }
 
 func (c *Compile) compileWin(node *plan.Node, ss []*Scope) []*Scope {
+	return c.compileWinForConsumer(node, ss, 0)
+}
+
+func (c *Compile) compileWinForConsumer(node *plan.Node, ss []*Scope, buckets int) []*Scope {
 	if dop := c.parallelPartitionWindow(node, ss); dop > 1 {
-		return c.compileParallelPartitionWindow(node, ss[0], dop)
+		owners := c.compileParallelPartitionWindow(node, ss[0], dop)
+		if c.preferLocalWindowStreams(node, len(owners), buckets) {
+			return owners
+		}
+		return []*Scope{c.newMergeScope(owners)}
 	}
 	if arg := c.sharedTotalWindow(node, ss); arg != nil {
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
@@ -9185,10 +9220,19 @@ func (c *Compile) compileMergeGroup(
 		groupingAware := false
 		var hashMode int32
 		keyNullable := false
+		// A split UNION feeds N partials and a final merge. Share one
+		// automatic trigger across all N+1 operators of this second stage.
+		shares := 0
+		if len(ss) > 1 && node.SpillMem == 0 && ns[node.Children[0]].GetNodeType() == plan.Node_UNION {
+			if owner, ok := ss[0].RootOp.(*group.Group); ok && owner.LocalAutoSpillShares == len(ss) {
+				shares = len(ss) + 1
+			}
+		}
 
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
 			op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], false, 0, c.proc)
+			op.LocalAutoSpillShares = shares
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
 
@@ -9213,6 +9257,7 @@ func (c *Compile) compileMergeGroup(
 		currentFirstFlag = c.anal.isFirst
 		arg := constructMergeGroup(node, ns[node.Children[0]], aggs, groupingAware)
 		arg.PartialHashMode, arg.PartialKeyNullable = hashMode, keyNullable
+		arg.LocalAutoSpillShares = shares
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false
@@ -10039,6 +10084,7 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 		WithDistinct(node.RecursiveUnionDistinct).
 		WithDedupKeys(node.RecursiveDedupKey).
 		WithWorkers(c.capFanoutByMaxDop(int(c.effectiveNCPU())))
+	mergecteArg.FirstVisitKeys, mergecteArg.FirstVisitBound = plan2.FindRecursiveFirstVisit(c.anal.qry, node)
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false
@@ -10361,29 +10407,6 @@ func (c *Compile) coordinatorStageNodes() engine.Nodes {
 	return engine.Nodes{c.materializeScheduledWorker(c.currentCNWorker())}
 }
 
-// shuffleJoinStageNodes keeps the SINK_SCAN producer on its owning CN while
-// allowing the shuffle receivers to use every query worker. SINK_SCAN consumes
-// an in-process PipelineEdge created for another query step, so its scope cannot
-// be serialized to a remote CN. Including its owning CN in the receiver set lets
-// attachShuffleDispatchSource keep that scope local; the following dispatch can
-// still send buckets to hashbuild receivers on the other query workers.
-func (c *Compile) shuffleJoinStageNodes(probeScopes, buildScopes []*Scope) (engine.Nodes, bool) {
-	stageNodes := c.queryWorkerStageNodes()
-	stageNode, hasLocalSource := sinkScanDependencyNode(probeScopes, buildScopes)
-	if hasLocalSource {
-		if stageNode.Addr == "" {
-			stageNode = c.materializeScheduledWorker(c.currentCNWorker())
-		}
-		stageNodes = appendStageNode(stageNodes, stageNode)
-	}
-	if len(stageNodes) == 0 {
-		return stageNodes, hasLocalSource
-	}
-	workers := len(stageNodes)
-	stageNodes = appendInputNodes(stageNodes, probeScopes, buildScopes)
-	return stageNodes, hasLocalSource || len(stageNodes) > workers
-}
-
 // appendInputNodes adds the CNs that the inputs of a shuffle run on. An input
 // can be bound to a CN that is not a worker, as a literal is to the coordinator.
 // A shuffle source only starts below a receiver on its own CN, so that CN has to
@@ -10409,58 +10432,15 @@ func appendStageNode(stageNodes engine.Nodes, node engine.Node) engine.Nodes {
 	return append(stageNodes, scopeNodeWithMcpu(node, 1))
 }
 
-func sinkScanDependencyNode(scopeLists ...[]*Scope) (engine.Node, bool) {
-	visitedScopes := make(map[*Scope]bool)
-	visitedOps := make(map[vm.Operator]bool)
-	for _, scopes := range scopeLists {
-		for _, s := range scopes {
-			if node, ok := scopeTreeSinkScanNode(s, visitedScopes, visitedOps); ok {
-				return node, true
-			}
-		}
-	}
-	return engine.Node{}, false
-}
-
-func scopeTreeSinkScanNode(s *Scope, visitedScopes map[*Scope]bool, visitedOps map[vm.Operator]bool) (engine.Node, bool) {
-	if s == nil || visitedScopes[s] {
-		return engine.Node{}, false
-	}
-	visitedScopes[s] = true
-	if operatorTreeContainsSinkScan(s.RootOp, visitedOps) {
-		return s.NodeInfo, true
-	}
-	for _, pre := range s.PreScopes {
-		if node, ok := scopeTreeSinkScanNode(pre, visitedScopes, visitedOps); ok {
-			return node, true
-		}
-	}
-	return engine.Node{}, false
-}
-
-// operatorTreeContainsSinkScan reports whether the operator tree contains a
-// CN-pinned local source: a SINK_SCAN merge (consumes an in-process
-// PipelineEdge) or an ESQL/SQL foreign external scan (its connection cache
-// lives only on the interactive session's CN). Either one must keep its
-// owning CN inside the shuffle receiver stage set, or no receiver tree would
-// ever start the scope and every shuffle receiver would wait forever.
-func operatorTreeContainsSinkScan(op vm.Operator, visited map[vm.Operator]bool) bool {
-	if op == nil || visited[op] {
-		return false
-	}
-	visited[op] = true
+// A SINK_SCAN consumes in-process state, and a foreign scan depends on
+// its session. Planning and receiver placement must agree on both.
+func isPinnedSource(op vm.Operator) bool {
 	if mergeOp, ok := op.(*merge.Merge); ok && mergeOp.SinkScan {
 		return true
 	}
 	if ext, ok := op.(*external.External); ok && ext.Es != nil &&
 		(ext.Es.ForeignScan != nil || ext.Es.KafkaScan != nil) {
 		return true
-	}
-	base := op.GetOperatorBase()
-	for i := 0; i < base.NumChildren(); i++ {
-		if operatorTreeContainsSinkScan(base.GetChildren(i), visited) {
-			return true
-		}
 	}
 	return false
 }
@@ -10650,7 +10630,7 @@ func (c *Compile) groupOrderedTopRemoteRunDependenciesByCNIfNeeded(
 func shuffleBucketsNeedPerCNGrouping(ss []*Scope) bool {
 	receiverOwners := make(map[*process.WaitRegister]map[int]struct{})
 	for ownerIdx, root := range ss {
-		walkScopeTree(root, func(scope *Scope) bool {
+		walkScopes([]*Scope{root}, func(scope *Scope) bool {
 			if scope.Proc == nil {
 				return false
 			}
@@ -10670,7 +10650,7 @@ func shuffleBucketsNeedPerCNGrouping(ss []*Scope) bool {
 	}
 
 	for sourceIdx, root := range ss {
-		if walkScopeTree(root, func(scope *Scope) bool {
+		if walkScopes([]*Scope{root}, func(scope *Scope) bool {
 			d, ok := scope.RootOp.(*dispatch.Dispatch)
 			if !ok {
 				return false
@@ -10693,28 +10673,6 @@ func shuffleBucketsNeedPerCNGrouping(ss []*Scope) bool {
 		}) {
 			return true
 		}
-	}
-	return false
-}
-
-func walkScopeTree(root *Scope, visit func(*Scope) bool) bool {
-	toVisit := []*Scope{root}
-	visited := make(map[*Scope]struct{})
-	for len(toVisit) > 0 {
-		last := len(toVisit) - 1
-		scope := toVisit[last]
-		toVisit = toVisit[:last]
-		if scope == nil {
-			continue
-		}
-		if _, ok := visited[scope]; ok {
-			continue
-		}
-		visited[scope] = struct{}{}
-		if visit(scope) {
-			return true
-		}
-		toVisit = append(toVisit, scope.PreScopes...)
 	}
 	return false
 }
@@ -10794,41 +10752,21 @@ func (c *Compile) mergeScopesByStageNodes(ss []*Scope, stageNodes engine.Nodes) 
 	return rs
 }
 
-func (c *Compile) newShuffleJoinScopeList(
-	probeScopes, buildScopes []*Scope,
-	node *plan.Node,
-) []*Scope {
-	return c.newShuffleJoinScopeListAt(
-		probeScopes, buildScopes, node, c.shuffleStageNodes(probeScopes), false)
-}
-
-func (c *Compile) newShuffleJoinScopeListAt(
-	probeScopes, buildScopes []*Scope,
-	node *plan.Node,
-	cnlist engine.Nodes,
-	attachRemoteSources bool,
-) []*Scope {
-	return c.newShuffleJoinScopeListAtSides(
-		probeScopes, buildScopes, node, cnlist, attachRemoteSources, true)
-}
-
 func (c *Compile) newShuffleJoinScopeListAtSides(
 	probeScopes, buildScopes []*Scope,
 	node *plan.Node,
-	cnlist engine.Nodes,
-	attachRemoteSources bool,
-	probeIsLogicalLeft bool,
+	placement shuffleJoinPlacement,
 ) []*Scope {
-	if len(cnlist) == 0 {
-		cnlist = c.shuffleStageNodes(probeScopes)
-	}
-	layout := c.planJoinShuffle(node, probeIsLogicalLeft, probeScopes, cnlist)
+	cnlist, attachRemoteSources := placement.nodes, placement.attachRemoteSources
+	layout := placement.layout
 	dop := int(node.Stats.Dop)
 	bucketNum := int(layout.buckets)
-	if !layout.reuseProbe {
-		probeScopes = c.mergeShuffleJoinInput(node, probeScopes)
+	if placement.inputs != keepLocalStreams {
+		if !layout.reuseProbe {
+			probeScopes = c.mergeShuffleJoinInput(node, probeScopes)
+		}
+		buildScopes = c.mergeShuffleJoinInput(node, buildScopes)
 	}
-	buildScopes = c.mergeShuffleJoinInput(node, buildScopes)
 	if node.JoinType == plan.Node_DEDUP && len(cnlist) > 1 {
 		//merge build side to avoid bugs
 		if !c.IsSingleScope(probeScopes) {
@@ -11053,6 +10991,9 @@ func (c *Compile) expandRanges(
 		Rsp:                rsp,
 		DontSupportRelData: false,
 		MarkKeyRuns:        markKeyRuns,
+	}
+	if markKeyRuns && c.witnessProof != nil && c.witnessProof.TableID == node.TableDef.GetTblId() {
+		rangesParam.KeyRunProof = c.witnessProof
 	}
 	relData, err := rel.Ranges(newCtx, rangesParam)
 	if err != nil {

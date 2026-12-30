@@ -78,9 +78,12 @@ type CatalogCache struct {
 		ts timestamp.Timestamp
 	}
 	//tables and database is safe to be read concurrently.
-	tables                 *tableCache
-	databases              *databaseCache
-	residency              *schemaResidency
+	tables    *tableCache
+	databases *databaseCache
+	residency *schemaResidency
+	// accounts is nil if the cache holds the whole catalog.
+	accounts               *accountSet
+	accountBudget          int64
 	tableQueryProbePool    sync.Pool
 	databaseQueryProbePool sync.Pool
 }
@@ -118,12 +121,13 @@ func newTableCache() *tableCache {
 }
 
 func (c *tableCache) set(item *TableItem) (old *TableItem, replaced bool) {
+	// A table that readers find by name can also be found by ID.
+	if !item.deleted {
+		c.idIndex.Set(item)
+	}
 	old, replaced = c.data.Set(item)
 	if replaced && !old.deleted && old.Id != item.Id {
 		c.idIndex.Delete(old)
-	}
-	if !item.deleted {
-		c.idIndex.Set(item)
 	}
 	return
 }

@@ -89,6 +89,13 @@ func (db *txnDatabase) Relations(ctx context.Context) ([]string, error) {
 }
 
 func (db *txnDatabase) relation(ctx context.Context, name string, proc any) (engine.Relation, error) {
+	return db.openRelation(ctx, name, proc, nil)
+}
+
+// openRelation opens a table. A caller that has already found the table in the
+// catalog, at the snapshot of the transaction, passes read, which returns it with
+// its definition. It is called only if the transaction has not opened the table.
+func (db *txnDatabase) openRelation(ctx context.Context, name string, proc any, read func() (*cache.TableItem, error)) (engine.Relation, error) {
 	txn := db.getTxn()
 	if _, err := txnIsValid(txn.op); err != nil {
 		return nil, err
@@ -130,12 +137,10 @@ func (db *txnDatabase) relation(ctx context.Context, name string, proc any) (eng
 		return rel, nil
 	}
 
-	item, err := db.getTableItem(
-		ctx,
-		accountId,
-		name,
-		txn.engine,
-	)
+	if read == nil {
+		read = func() (*cache.TableItem, error) { return db.getTableItem(ctx, accountId, name, txn.engine) }
+	}
+	item, err := read()
 	if err != nil {
 		return nil, err
 	}
@@ -754,7 +759,21 @@ func (db *txnDatabase) getTableItem(
 		AccountId:  accountID,
 		Ts:         db.op.SnapshotTS(),
 	}
-	c := engine.GetLatestCatalogCache()
+	var c *cache.CatalogCache
+	var pin cache.AccountPin
+	var err error
+	if db.databaseId == catalog.MO_CATALOG_ID && catalog.IsSystemTableByName(name) {
+		// These are always in the cache, and loading an account reads them.
+		c = engine.GetLatestCatalogCache()
+	} else if c, pin, err = engine.acquireCatalog(ctx, accountID); err != nil {
+		return nil, err
+	}
+	defer pin.Release()
+	complete, err := c.EnsureTable(ctx, pin,
+		cache.TableName{DatabaseID: db.databaseId, Database: db.databaseName, Table: name}, item.Ts)
+	if err != nil {
+		return nil, err
+	}
 	ok, err := c.GetTableWithSchema(ctx, &item)
 	if err != nil {
 		return nil, err
@@ -778,7 +797,7 @@ func (db *txnDatabase) getTableItem(
 			}
 		}
 		var tableitem *cache.TableItem
-		if !c.CanServe(types.TimestampToTS(db.op.SnapshotTS())) {
+		if !complete {
 			logutil.Info("FIND_TABLE loadTableFromStorage", zap.String("table", name), zap.Uint32("accountID", accountID), zap.String("txn", db.op.Txn().DebugString()), zap.String("cacheTS", c.GetStartTS().ToString()))
 			if tableitem, err = db.loadTableFromStorage(ctx, accountID, name); err != nil {
 				return nil, err

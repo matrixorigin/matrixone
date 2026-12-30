@@ -56,7 +56,7 @@ func ConvertTableScalarWithContext(ctx context.Context, value bytejson.ByteJson,
 		return Result{Status: StatusStatementError, Err: moerr.NewNotSupported(ctx, "JSON_TABLE lossy character conversion requires the scalar compatibility gate")}
 	}
 	if result.Status == StatusSuccess && target.IsIntOrUint() {
-		text, err := safeScalarText(value)
+		text, err := safeScalarText(value, target.Oid)
 		if err != nil {
 			return Result{Status: StatusStatementError, Err: err}
 		}

@@ -977,10 +977,11 @@ var (
 		MoDatabaseAllColsString, MO_CATALOG, MO_DATABASE,
 		SystemDBAttr_AccID, SystemDBAttr_Name)
 
-	// exclude mo_catlaog
-	MoDatabaseBatchQuery = fmt.Sprintf(
-		"select %s from `%s`.`%s` where %s > 1",
-		MoDatabaseAllColsString, MO_CATALOG, MO_DATABASE, SystemDBAttr_ID)
+	// The account queries return the rows of one account, without those of the
+	// tables that hold the catalog.
+	MoDatabaseAccountQueryFormat = fmt.Sprintf(
+		"select %s from `%s`.`%s` where %s = %%d and %s > 1",
+		MoDatabaseAllColsString, MO_CATALOG, MO_DATABASE, SystemDBAttr_AccID, SystemDBAttr_ID)
 
 	MoDatabasesInEngineQueryFormat = fmt.Sprintf(
 		"select %s from `%s`.`%s` where %s = %%d",
@@ -1025,10 +1026,20 @@ var (
 		MoTablesAllColsString, MO_CATALOG, MO_TABLES,
 		SystemRelAttr_AccID, SystemRelAttr_DBName, SystemRelAttr_Name)
 
-	// exclude mo_database mo_tables mo_columns
-	MoTablesBatchQuery = fmt.Sprintf(
-		"select %s from `%s`.`%s` where %s > %v",
-		MoTablesAllColsString, MO_CATALOG, MO_TABLES, SystemRelAttr_ID, MO_RESERVED_MAX)
+	MoUserCreatedTimeQuery = fmt.Sprintf(
+		"select %s from `%s`.`%s` where %s = %d and %s = '%s' and %s = 'mo_user'",
+		SystemRelAttr_CreateAt, MO_CATALOG, MO_TABLES, SystemRelAttr_AccID, System_Account, SystemRelAttr_DBName, MO_CATALOG, SystemRelAttr_Name)
+
+	// MoTablesInCatalogQueryFormat reads an account's tables in mo_catalog.
+	MoTablesInCatalogQueryFormat = MoTablesAccountQueryFormat + fmt.Sprintf(" and %s = '%s'", SystemRelAttr_DBName, MO_CATALOG)
+
+	MoTablesNameByIdQueryFormat = fmt.Sprintf(
+		"select %s, %s, %s from `%s`.`%s` where %s = %%d and %s = %%d",
+		SystemRelAttr_DBID, SystemRelAttr_DBName, SystemRelAttr_Name, MO_CATALOG, MO_TABLES, SystemRelAttr_AccID, SystemRelAttr_ID)
+
+	MoTablesAccountQueryFormat = fmt.Sprintf(
+		"select %s from `%s`.`%s` where %s = %%d and %s > %d",
+		MoTablesAllColsString, MO_CATALOG, MO_TABLES, SystemRelAttr_AccID, SystemRelAttr_ID, MO_RESERVED_MAX)
 
 	MoTablesInDBQueryFormat = fmt.Sprintf(
 		"select %s from `%s`.`%s` where %s = %%d and %s = %%s",
@@ -1080,11 +1091,17 @@ var (
 		MoColumnsAllColsString, MO_CATALOG, MO_COLUMNS,
 		SystemColAttr_AccID, SystemColAttr_DBName, SystemColAttr_RelName, SystemColAttr_RelID)
 
-	// exclude mo_database mo_tables mo_columns
-	MoColumnsBatchQuery = fmt.Sprintf(
-		"select %s from `%s`.`%s` where %s > %d order by %s, %s, %s",
-		MoColumnsAllColsString, MO_CATALOG, MO_COLUMNS, SystemColAttr_RelID, MO_RESERVED_MAX,
-		SystemColAttr_AccID, SystemColAttr_DBID, SystemColAttr_RelID)
+	// MoColumnsInCatalogQueryFormat reads the columns of an account's tables in mo_catalog.
+	MoColumnsInCatalogQueryFormat = MoColumnsAccountQueryFormat + fmt.Sprintf(" and %s = '%s'", SystemColAttr_DBName, MO_CATALOG)
+
+	MoColumnsTableQueryFormat = fmt.Sprintf(
+		"select %s from `%s`.`%s` where %s = %%d and %s = %%s and %s = %%s",
+		MoColumnsAllColsString, MO_CATALOG, MO_COLUMNS,
+		SystemColAttr_AccID, SystemColAttr_DBName, SystemColAttr_RelName)
+
+	MoColumnsAccountQueryFormat = fmt.Sprintf(
+		"select %s from `%s`.`%s` where %s = %%d and %s > %d",
+		MoColumnsAllColsString, MO_CATALOG, MO_COLUMNS, SystemColAttr_AccID, SystemColAttr_RelID, MO_RESERVED_MAX)
 
 	MoColumnsRowidsQueryFormat = fmt.Sprintf(
 		"select %s from `%s`.`%s` where %s = %%d and %s = %%s and %s = %%s and %s = %%d order by %s",
