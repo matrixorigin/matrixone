@@ -1180,10 +1180,20 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		v2.TxnStatementCompileQueryHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	if err := c.sizePublishedViewScans(qry); err != nil {
+	fullPublishedViewScanSizes, err := c.sizePublishedViewScans(qry)
+	if err == nil {
+		c.execType = vectorQueryExecType(plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry)
+	}
+	if err != nil || c.execType == plan2.ExecTypeAP_MULTICN {
+		// A multi-CN statement can exclude the coordinator. Leave all scan
+		// placement inputs at their original sizes for that execution.
+		for _, size := range fullPublishedViewScanSizes {
+			size.stats.BlockNum = size.blockNum
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
-	c.execType = vectorQueryExecType(plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry)
 
 	c.cnList, err = c.scheduleQueryWorkers()
 	if err != nil {
