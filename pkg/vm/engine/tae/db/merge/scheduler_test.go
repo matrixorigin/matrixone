@@ -1999,3 +1999,31 @@ func TestRegisterTablesDuringCheck(t *testing.T) {
 	sched.drainCatalogRequests()
 	require.Len(t, sched.supps, count)
 }
+
+type tableWithObjects struct {
+	catalog.TNMergeTable
+	objects []catalog.MergeDataItem
+}
+
+func (t tableWithObjects) IterDataItem() iter.Seq[catalog.MergeDataItem] {
+	return slices.Values(t.objects)
+}
+
+// A flush writes large objects with level 0. Merges must take them too.
+func TestLargeFlushedObjectsAreMerged(t *testing.T) {
+	const large = options.DefaultMinOsizeQualifiedBytes + 1
+	table := tableWithObjects{TNMergeTable: promotionTable(9998).(catalog.TNMergeTable)}
+	for i := range int32(4) {
+		table.objects = append(table.objects, newSortedTestObjectEntry(t, i, 100+i, large))
+	}
+	table.objects = append(table.objects, newSortedTestObjectEntry(t, 1, 100, 1))
+
+	pad := newLaunchPad(NewStdClock())
+	pad.InitWithTrigger(NewMMsgTaskTrigger(table).WithL0(NewLayerZeroOpts()).WithLn(1, MAX_LV, NewOverlapOptions()), time.Time{})
+	require.Len(t, pad.leveledObjects[0], 1)
+	require.Len(t, pad.leveledObjects[1], 4)
+	tasks, err := GatherOverlapMergeTasks(t.Context(), pad.leveledObjects[1], NewOverlapOptions(), 1)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Len(t, tasks[0].objs, 4)
+}
