@@ -33,10 +33,10 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.4 | Unload by cache replacement | | |
 | 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | merged |
 | 4.4.2 | Unload tables with a budget; the merge scheduler follows | #36660 | merged |
-| 4.4.3 | Unload databases | #36929 | in review |
-| 4.5 | Restart without loading tables | #36692 | in review |
-| 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | in review |
-| 4.7 | The storage usage cache keeps no entry for each live table | #36929 | in review |
+| 4.4.3 | Unload databases | #36929 | merged |
+| 4.5 | Restart without loading tables | #36929 | merged |
+| 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | merged |
+| 4.7 | The storage usage cache keeps no entry for each live table | #36929 | merged |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
@@ -46,9 +46,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
 | 6.2 | Replay of a log with many changed tables; a CN notices at once that logtail is ready | #36936 | in review |
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
-| 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
-| 6.4 | TN memory overall: the resident memory is about four times the live heap | | open |
-| 6.5 | The lock service forgets tables that nobody locks | | planned |
+| 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
 | 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | in review |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
