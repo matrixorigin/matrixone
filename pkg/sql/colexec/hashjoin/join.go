@@ -883,10 +883,14 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	}
 
 	membership := ctr.mp.Membership()
-	if membership != nil && !hashJoin.ProbesBuildKeyOnly() {
-		return moerr.NewInternalErrorNoCtx("hash join: a membership build map needs a key-only probe")
-	}
-	if ctr.itr == nil && membership == nil {
+	if membership != nil {
+		if set, ok := membership.(*docfilter.CbitmapFilter); ok && hashJoin.CanProbeExactKeySet() {
+			return ctr.probeExactKeySet(hashJoin, resMP, set, result)
+		}
+		if !hashJoin.ProbesBuildKeyOnly() {
+			return moerr.NewInternalErrorNoCtx("hash join: a membership build map needs a key-only probe")
+		}
+	} else if ctr.itr == nil {
 		ctr.itr = ctr.newProbeIterator(hashJoin)
 	}
 	if hashJoin.extremum != nil {

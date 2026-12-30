@@ -101,7 +101,9 @@ type LocalDomain struct {
 	buildTime atomic.Int64 // nanoseconds
 	done      chan struct{}
 	// bitmap replaces bloom while probes run, if the planner asked for it.
-	bitmap localDomainBitmap
+	bitmap           localDomainBitmap
+	exactJoin        bool
+	fallbackReplaced bool
 }
 
 // LocalDomainBinding is immutable compile-owned routing metadata. It contains no
@@ -337,6 +339,11 @@ func (r *localDomainReplacement) admit(proc *process.Process, g *process.Executi
 	}
 	if covered {
 		r.shared.replace()
+		// Compile declined bitmap trials on behalf of the fallback.
+		// Only now do we know that it cannot take over from this build.
+		for _, d := range r.by {
+			d.fallbackReplaced = true
+		}
 		return
 	}
 	for _, d := range r.by {
@@ -540,6 +547,12 @@ func (p *LocalDomainSource) Complete(pass bool) time.Duration {
 		d.disableLocked(LocalDomainPartial)
 	}
 	if d.finished == d.expected && !d.sealed {
+		if d.bitmap.state.Load() == localDomainBitmapReady {
+			// The build has already replaced the unpublished Bloom storage.
+			d.sealed = true
+			close(d.done)
+			return flushTime
+		}
 		// The filter was sized from the planner's estimate before any key
 		// arrived; fit it to the keys added, so probes touch less memory.
 		start := time.Now()
@@ -615,6 +628,10 @@ func (d *LocalDomain) Close() {
 	}
 	d.closed = true
 	d.disableLocked(LocalDomainClosed)
+	if d.bitmap.filter != nil {
+		d.bitmap.filter.Free()
+		d.bitmap.filter = nil
+	}
 	if d.bloom != nil {
 		d.bloom.Free()
 		d.bloom = nil

@@ -1,0 +1,106 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package hashjoin
+
+import (
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm"
+)
+
+// CanProbeExactKeySet reports whether a hit produces one probe row.
+// INNER needs the uniqueness proof. Keep SEMI under the same contract
+// without changing its separate, potentially approximate runtime filter.
+func (j *HashJoin) CanProbeExactKeySet() bool {
+	if !j.HashOnPK || !(j.IsInner() || j.IsLeftSemi()) || j.IsRightJoin || j.IsShuffle ||
+		j.NonEqCond != nil || j.JoinDiagnostic != nil || j.OwnsConstantFilterDiagnostics ||
+		j.EmitCompressedRowCount || j.ExistenceOnly || j.CanSkipProbe || len(j.RuntimeFilterSpecs) != 0 ||
+		len(j.EqConds) != 2 || len(j.EqConds[0]) != 1 || len(j.EqConds[1]) != 1 {
+		return false
+	}
+	for _, col := range j.ResultCols {
+		if col.Rel != 0 {
+			return false
+		}
+	}
+	l, r := j.EqConds[0][0], j.EqConds[1][0]
+	return l.GetCol() != nil && r.GetCol() != nil && l.Typ.Id == r.Typ.Id && types.T(l.Typ.Id).IsInteger()
+}
+
+// The scan can stop testing a domain at any batch. Recheck every probe
+// key here, using a fixed mask instead of widening keys or making row IDs.
+func (ctr *container) probeExactKeySet(j *HashJoin, mp *mpool.MPool, set *docfilter.CbitmapFilter, result *vm.CallResult) error {
+	var scratch [8]outputArea
+	areas := ctr.outputAreas(scratch[:0], ctr.checkProbeArea)
+	var hits [hashmap.UnitLimit]byte
+	var window vector.Vector
+	keys := ctr.eqCondVecs[0]
+	total, limit := ctr.leftBat.RowCount(), ctr.maxOutputRows()
+	out := 0
+	for ctr.lastIdx < total && out < limit {
+		start := ctr.lastIdx
+		n := min(len(hits), total-start, limit-out)
+		if keys.IsConst() {
+			// A scalar key (including its NULL bit) can cover the whole batch.
+			if err := keys.WindowInto(&window, 0, 1); err != nil {
+				return err
+			}
+			window.SetLength(n)
+		} else if err := keys.WindowInto(&window, start, start+n); err != nil {
+			return err
+		}
+		if !set.TestFixedVectorInto(&window, hits[:n]) {
+			return moerr.NewInternalErrorNoCtx("hash join: invalid exact probe key")
+		}
+		rows := j.uniqueLeftRows[:0]
+		var prev outputRow
+		for i, hit := range hits[:n] {
+			if hit == 0 {
+				continue
+			}
+			pos := int64(start + i)
+			if len(areas) != 0 {
+				row := outputRow{left: ctr.leftBat, leftRow: pos}
+				if !areas.reserve(j.ResultCols, row, prev, out+len(rows) > 0) {
+					n = i
+					limit = out + len(rows)
+					break
+				}
+				prev = row
+			}
+			rows = append(rows, pos)
+		}
+		if len(rows) > 0 {
+			for i, c := range j.ResultCols {
+				if err := ctr.resBat.Vecs[i].Union(ctr.leftBat.Vecs[c.Pos], rows, mp); err != nil {
+					return err
+				}
+			}
+		}
+		ctr.lastIdx += n
+		out += len(rows)
+	}
+	if ctr.lastIdx == total {
+		ctr.leftBat = nil
+		ctr.lastIdx = 0
+	}
+	ctr.resBat.SetRowCount(out)
+	result.Batch = ctr.resBat
+	return nil
+}

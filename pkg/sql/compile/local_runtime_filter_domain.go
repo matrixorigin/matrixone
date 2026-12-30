@@ -352,6 +352,14 @@ func prepareLocalDomain(q *plan.Query, descriptor *plan.LocalRuntimeFilterDomain
 			domain.SetMaxPass(plan2.JoinBuildDomainMaxPass)
 			if descriptor.KeyBitmap {
 				domain.PlanBitmap()
+				// A union of several builds can filter a scan, but cannot
+				// answer a lookup for an individual partition.
+				consumers := joins[descriptor.SourceScanNodeId]
+				if maxSources == 1 && len(consumers) > 0 && !slices.ContainsFunc(consumers, func(j *hashjoin.HashJoin) bool {
+					return j.JoinMapTag != sources[0].build.JoinMapTag || !j.CanProbeExactKeySet()
+				}) {
+					domain.PlanExactKeySet()
+				}
 			}
 			return localDomainAdmission{domain: domain, peak: peak, bind: func() {
 				for i, source := range sources {
