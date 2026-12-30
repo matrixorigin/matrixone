@@ -575,8 +575,9 @@ func (s *VectorIndexSearch) destroyLocked(reason string) {
 		s.markReady()
 		s.broadcastCond()
 	}()
+	// A failing invalidation hook must not skip releasing the native handle.
+	defer s.Algo.Destroy()
 	s.notifyCacheInvalidated(reason)
-	s.Algo.Destroy()
 }
 
 // destroyClaimed destroys an entry whose search lock the caller ALREADY holds via
@@ -1319,13 +1320,7 @@ func (c *VectorIndexCache) Once() {
 }
 
 func (c *VectorIndexCache) evictEntry(key string, expected *VectorIndexSearch, reason string) bool {
-	algo, done, ok := c.claimForEviction(key, expected, reason)
-	if !ok {
-		return false
-	}
-	defer c.finishEviction(done)
-	algo.Destroy()
-	return true
+	return c.evict(key, expected, reason, false)
 }
 
 // afterIdleClaim runs, when set, in the instant between deciding a victim is idle and
@@ -1343,44 +1338,32 @@ var serveStartBarrier func()
 // removal and destroy so the entry cannot become busy in between. Returns false if a search
 // holds it, or if it lost the same races evictEntry can lose.
 func (c *VectorIndexCache) evictIdleEntry(key string, expected *VectorIndexSearch, reason string) bool {
-	if expected == nil {
-		return false
-	}
-	if !expected.tryClaimIdle() {
-		return false
-	}
-	claimed := true
-	defer func() {
-		if claimed {
-			expected.releaseClaim()
-		}
-	}()
-	if afterIdleClaim != nil {
-		afterIdleClaim(key)
-	}
-	algo, done, ok := c.claimForEviction(key, expected, reason)
-	if !ok {
-		return false
-	}
-	defer c.finishEviction(done)
-	claimed = false
-	algo.destroyClaimed(reason)
-	return true
+	return c.evict(key, expected, reason, true)
 }
 
-// claimForEviction wins the right to destroy key's entry: it must still be the expected entry,
-// must not already be evicting, and must survive removal from the map. It publishes the
-// invalidation while the old entry still occupies the key -- a replacement can only be inserted
-// after CompareAndDelete, so it cannot observe a later generation bump from the old entry's
-// blocked destroy.
-func (c *VectorIndexCache) claimForEviction(key string, expected *VectorIndexSearch, reason string) (*VectorIndexSearch, chan struct{}, bool) {
+// evict publishes invalidation while the old generation still occupies the key.
+// Only the winner of CompareAndDelete owns its teardown, including on panic.
+func (c *VectorIndexCache) evict(key string, expected *VectorIndexSearch, reason string, idle bool) (removed bool) {
+	if idle {
+		if expected == nil || !expected.tryClaimIdle() {
+			return false
+		}
+		defer func() {
+			if !removed {
+				expected.releaseClaim()
+			}
+		}()
+		if afterIdleClaim != nil {
+			afterIdleClaim(key)
+		}
+	}
 	value, loaded := c.IndexMap.Load(key)
 	if !loaded {
-		return nil, nil, false
+		return false
 	}
 	algo, ok := value.(*VectorIndexSearch)
 	if !ok || (expected != nil && algo != expected) || !algo.beginEviction(reason == "ttl_expired") {
-		return nil, nil, false
+		return false
 	}
 	// Publish this eviction as in-flight BEFORE removing the entry from the map, so a concurrent
 	// evictor that later finds the entry already gone can wait on `done` rather than reporting a
@@ -1389,35 +1372,27 @@ func (c *VectorIndexCache) claimForEviction(key string, expected *VectorIndexSea
 	// signal. The winning caller closes+clears it via finishEviction after Destroy.
 	done := make(chan struct{})
 	c.evictInFlight.Store(done, key)
-	handedOff := false
-	invalidated := false
-	defer func() {
-		if !handedOff {
-			if !invalidated {
-				// notifyCacheInvalidated panicked after beginEviction set evicting=true.
-				// Remove the evicting entry and publish terminal signals without taking
-				// s.Mutex (which evictIdleEntry may already hold).
-				c.IndexMap.CompareAndDelete(key, algo)
-				algo.Status.Store(STATUS_DESTROYED)
-				algo.markDestroyed()
-				algo.markReady()
-				algo.broadcastCond()
-			}
-			c.finishEviction(done)
-		}
-	}()
+	defer c.finishEviction(done)
 	value, loaded = c.IndexMap.Load(key)
 	if !loaded || value != algo {
-		invalidated = true
-		return nil, nil, false
+		return false
 	}
+	// The hook runs before removal so a replacement cannot see a late
+	// invalidation. If it panics, still drain readers and destroy the entry
+	// before either completion signal can let a loader reuse the algorithm.
+	defer func() {
+		removed = c.IndexMap.CompareAndDelete(key, algo)
+		if !removed {
+			return
+		}
+		if idle {
+			algo.destroyClaimed(reason)
+		} else {
+			algo.Destroy()
+		}
+	}()
 	algo.notifyCacheInvalidated(reason)
-	invalidated = true
-	if !c.IndexMap.CompareAndDelete(key, algo) {
-		return nil, nil, false
-	}
-	handedOff = true
-	return algo, done, true
+	return
 }
 
 // finishEviction publishes that this in-flight eviction is complete: it drops its own registry entry

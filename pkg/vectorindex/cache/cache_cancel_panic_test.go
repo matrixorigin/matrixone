@@ -726,24 +726,31 @@ func TestCachePanicRecoveryPublishesTerminalStateAndRecovers(t *testing.T) {
 		require.True(t, entry.Mutex.TryLock())
 		entry.Mutex.Unlock()
 
-		// 2. OnCacheInvalidated panic during RemoveIdle still deletes the evicting entry,
-		//    releases the idle claim lock, clears evictInFlight, and publishes terminal signals.
-		algoInv := &gatedLoadAlgo{panicInvalidate: true}
-		_, _, err = c.Search(ctxSqlProc(context.Background()), "k_inv", algoInv, nil, vectorindex.RuntimeConfig{})
-		require.NoError(t, err)
-		rawInv, ok := c.IndexMap.Load("k_inv")
-		require.True(t, ok)
-		entryInv := rawInv.(*VectorIndexSearch)
+		// 2. Even if invalidation panics, both eviction paths must destroy the
+		// algorithm exactly once before publishing completion.
+		for _, idle := range []bool{true, false} {
+			algoInv := &gatedLoadAlgo{panicInvalidate: true}
+			_, _, err = c.Search(ctxSqlProc(context.Background()), "k_inv", algoInv, nil, vectorindex.RuntimeConfig{})
+			require.NoError(t, err)
+			rawInv, ok := c.IndexMap.Load("k_inv")
+			require.True(t, ok)
+			entryInv := rawInv.(*VectorIndexSearch)
 
-		require.PanicsWithValue(t, "synthetic invalidation panic", func() {
-			c.RemoveIdle("k_inv", ReasonGenerationChanged)
-		})
-		require.Equal(t, int32(STATUS_DESTROYED), entryInv.Status.Load())
-		require.NoError(t, entryInv.awaitDestroyed(context.Background()))
-		require.Zero(t, c.CountKey("k_inv"))
-		require.False(t, c.hasInFlightEviction("k_inv"))
-		require.True(t, entryInv.Mutex.TryLock())
-		entryInv.Mutex.Unlock()
+			require.PanicsWithValue(t, "synthetic invalidation panic", func() {
+				if idle {
+					c.RemoveIdle("k_inv", ReasonGenerationChanged)
+				} else {
+					c.RemoveWithReason("k_inv", ReasonGenerationChanged)
+				}
+			})
+			require.Equal(t, int32(1), algoInv.destroys.Load(), "idle=%t", idle)
+			require.Equal(t, int32(STATUS_DESTROYED), entryInv.Status.Load())
+			require.NoError(t, entryInv.awaitDestroyed(context.Background()))
+			require.Zero(t, c.CountKey("k_inv"))
+			require.False(t, c.hasInFlightEviction("k_inv"))
+			require.True(t, entryInv.Mutex.TryLock())
+			entryInv.Mutex.Unlock()
+		}
 
 		// 3. EvictKey on a panicking Destroy still completes teardown signals and clears evictInFlight.
 		algo2 := &gatedLoadAlgo{panicDestroy: true}
