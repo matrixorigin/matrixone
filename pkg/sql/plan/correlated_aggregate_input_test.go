@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -186,6 +188,28 @@ func TestCorrelatedAggregateDimensionCost(t *testing.T) {
 	require.Equal(t, 2, sinkScans(plan))
 	require.Zero(t, sinkScans(disabled))
 	require.Equal(t, resultColumnOrigins(disabled), resultColumnOrigins(plan))
+
+	t.Run("bound execution", func(t *testing.T) {
+		// A projection-only parameter keeps the cost inputs unchanged. The
+		// bound plan can outlive the current single-CN placement.
+		ctx := newTPCHCompilerWithStats(t, "", tpchSF100Rows(), nil)
+		query := strings.Replace(sql, "select", "select ? as marker,", 1)
+		stmt := mustParseStmt(t, ctx.GetContext(), query)
+		defer stmt.Free()
+
+		proc := ctx.GetProcess()
+		params := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+		defer params.Free(proc.Mp())
+		require.NoError(t, vector.AppendBytes(params, []byte("7"), false, proc.Mp()))
+		proc.SetPrepareParams(params)
+		defer proc.SetPrepareParams(nil)
+		source := types.T_int64.ToType()
+		bound, err := BuildPreparedExecutionPlan(ctx, stmt,
+			[]PreparedSourceBinding{{Position: 0, Type: source}},
+			[]any{ParamValue{Value: int64(7), SourceType: source, HasSourceType: true}})
+		require.NoError(t, err)
+		require.Zero(t, sinkScans(bound.Plan.GetQuery()))
+	})
 
 	// Keep the aggregate and outer restrictions identical in both cases.
 	// Joining suppliers by nation instead of their primary key can multiply
