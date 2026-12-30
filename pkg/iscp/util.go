@@ -228,6 +228,14 @@ func copyBytes(src []byte) []byte {
 	}
 }
 
+// Comparing a decimal key to a quoted string can coerce both sides to DOUBLE.
+func appendDeleteKeyLiteral(ctx context.Context, buf []byte, value any, typ *types.Type) ([]byte, error) {
+	if typ.IsDecimal() && value != nil {
+		return fmt.Appendf(buf, "CAST('%s' AS DECIMAL(%d,%d))", value.(string), typ.Width, typ.Scale), nil
+	}
+	return convertColIntoSql(ctx, value, typ, buf)
+}
+
 func convertColIntoSql(
 	ctx context.Context,
 	data any,

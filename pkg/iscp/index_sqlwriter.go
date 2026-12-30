@@ -197,7 +197,7 @@ func (w *BaseIndexSqlWriter) writeDeleteRow(ctx context.Context, row []any) erro
 			return err
 		}
 	} else {
-		w.vbuf, err = convertColIntoSql(ctx, row[0], w.pkType, w.vbuf)
+		w.vbuf, err = appendDeleteKeyLiteral(ctx, w.vbuf, row[0], w.pkType)
 		if err != nil {
 			return err
 		}

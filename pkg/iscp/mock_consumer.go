@@ -592,14 +592,6 @@ func tupleKeySQLValue(value any, scale int32) any {
 	}
 }
 
-// Comparing a decimal key to a quoted string can coerce both sides to DOUBLE.
-func appendDeleteKeyLiteral(ctx context.Context, buf []byte, value any, typ *types.Type) ([]byte, error) {
-	if typ.IsDecimal() && value != nil {
-		return fmt.Appendf(buf, "CAST('%s' AS DECIMAL(%d,%d))", value.(string), typ.Width, typ.Scale), nil
-	}
-	return convertColIntoSql(ctx, value, typ, buf)
-}
-
 // getDeleteRowBuf convert delete row to string
 func (s *interalSqlConsumer) getDeleteRowBuf(ctx context.Context) (err error) {
 	s.rowBuf = appendBytes(s.rowBuf[:0], s.deleteRowPrefix)

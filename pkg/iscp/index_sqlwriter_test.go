@@ -228,6 +228,20 @@ func TestNewFulltextSqlWriterDelete(t *testing.T) {
 	require.Equal(t, "DELETE FROM `test_db`.`fulltext_tbl` WHERE `doc_id` IN (1000,2000)", string(bytes))
 }
 
+func TestNewFulltextSqlWriterDecimalDelete(t *testing.T) {
+	table := newTestFulltextTableDef("id", types.T_decimal128, "body", types.T_varchar, 256)
+	table.Cols[0].Typ.Width, table.Cols[0].Typ.Scale = 20, 3
+	writer, err := NewFulltextSqlWriter("fulltext", newTestJobID(), newTestConsumerInfo(), table, table.Indexes)
+	require.NoError(t, err)
+	for _, id := range []string{"9007199254740992.001", "9007199254740992.003"} {
+		require.NoError(t, writer.Delete(context.Background(), []any{id}))
+	}
+	query, err := writer.ToSql()
+	require.NoError(t, err)
+	require.Equal(t, "DELETE FROM `test_db`.`fulltext_tbl` WHERE `doc_id` IN ("+
+		"CAST('9007199254740992.001' AS DECIMAL(20,3)),CAST('9007199254740992.003' AS DECIMAL(20,3)))", string(query))
+}
+
 func TestNewFulltextSqlWriterCPkey(t *testing.T) {
 	var ctx context.Context
 
