@@ -100,7 +100,7 @@ func (c *Compile) placeMultiProbeBroadcastBuild(probe, build []*Scope) ([]*Scope
 	if c.joinInputsOnCoordinator(probe, build) {
 		return probe, build
 	}
-	if !multiProbeBroadcastBuildNeedsCoordinator(build) {
+	if !broadcastInputNeedsCoordinator(build) {
 		return probe, build
 	}
 	build = c.singleCoordinatorInput(build)
@@ -114,25 +114,41 @@ func (c *Compile) placeMultiProbeBroadcastBuild(probe, build []*Scope) ([]*Scope
 	return c.singleCoordinatorInput(probe), build
 }
 
-func multiProbeBroadcastBuildNeedsCoordinator(build []*Scope) bool {
+func (c *Compile) multiProbeBroadcastBuildNeedsCoordinator(build []*Scope) bool {
 	for _, scope := range build {
 		// Existing local scopes have edges and operator state tied to the
 		// coordinator. A Merge child runs wherever its parent runs.
-		if scope.Magic != Remote || scope.NodeInfo.Addr == "" {
+		// Parallel table functions also have locally configured worker state
+		// that RemoteRun does not encode.
+		if scope.Magic != Remote || scope.NodeInfo.Addr == "" ||
+			scope.IsTbFunc && scope.NodeInfo.Mcpu > 1 && scope.ipAddrMatch(c.addr) {
 			return true
 		}
 	}
-	return broadcastInputNeedsCoordinator(build)
+	return false
 }
 
 // Choose the host before wiring the Merge and Dispatch. Local inputs contribute
 // one terminal per parallel pipeline; a RemoteRun bridge contributes one.
 func (c *Compile) multiProbeBroadcastBuild(probe, build []*Scope) (host, source *Scope) {
+	keepOnCoordinator := c.multiProbeBroadcastBuildNeedsCoordinator(build)
+	if keepOnCoordinator {
+		for _, scope := range build {
+			if scope.NodeInfo.Addr == "" {
+				scope.NodeInfo.Addr = c.addr
+			}
+		}
+		build = c.singleCoordinatorInput(build)
+	}
+
 	if len(build) == 1 && build[0].NodeInfo.Mcpu == 1 {
 		for _, p := range probe {
 			if sameExecutionNode(p.NodeInfo, build[0].NodeInfo) {
 				return p, build[0]
 			}
+		}
+		if keepOnCoordinator {
+			return nil, build[0]
 		}
 	}
 
@@ -146,4 +162,25 @@ func (c *Compile) multiProbeBroadcastBuild(probe, build []*Scope) (host, source 
 	}
 	build = c.mergeShuffleScopesIfNeeded(build, false)
 	return host, c.newMergeScopeOnNode(build, host.NodeInfo)
+}
+
+// These sources feed the probes through Dispatch, so they must stay out of the
+// result scopes while upper operators are being compiled. Once the step is
+// complete, attach to its coordinator root when it has one. A step with
+// multiple output roots runs the source alongside them.
+func (c *Compile) attachCoordinatorBroadcastBuilds(scopes []*Scope) []*Scope {
+	builds := c.coordinatorBroadcastBuilds
+	c.coordinatorBroadcastBuilds = nil
+	if len(builds) == 0 {
+		return scopes
+	}
+	if len(scopes) == 1 && scopes[0].ipAddrMatch(c.addr) {
+		root := scopes[0]
+		switch root.Magic {
+		case Merge, MergeInsert, MergeDelete, Remote:
+			root.PreScopes = append(root.PreScopes, builds...)
+			return scopes
+		}
+	}
+	return append(scopes, builds...)
 }

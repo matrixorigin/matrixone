@@ -1167,6 +1167,10 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	defer func() { c.foundRowsOwnerNode, c.plainOffsetNode = nil, nil }()
 	var err error
 	c.compiledRightSingleNodes = nil
+	defer func() {
+		ReleaseScopes(c.coordinatorBroadcastBuilds)
+		c.coordinatorBroadcastBuilds = nil
+	}()
 	var streams plan2.PublishedViewStreams
 	if c.publishedView != nil {
 		streams = c.publishedView.streams
@@ -1320,14 +1324,14 @@ func (c *Compile) isAdaptiveVectorSearch(qry *plan.Query) bool {
 
 func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Scope, error) {
 	if qry.Nodes[step].NodeType == plan.Node_SINK {
-		return ss, nil
+		return c.attachCoordinatorBroadcastBuilds(ss), nil
 	}
 
 	switch qry.StmtType {
 	case plan.Query_DELETE, plan.Query_INSERT, plan.Query_UPDATE, plan.Query_MERGE:
 		if !qry.HasReturning || qry.ReturningStep < 0 || int(qry.ReturningStep) >= len(qry.Steps) || qry.Steps[qry.ReturningStep] != step {
 			updateScopesLastFlag(ss)
-			return ss, nil
+			return c.attachCoordinatorBroadcastBuilds(ss), nil
 		}
 		fallthrough
 	default:
@@ -1351,7 +1355,7 @@ func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Sco
 				WithBlock(c.needBlock).
 				WithAdaptive(isAdaptive),
 		)
-		return []*Scope{rs}, nil
+		return c.attachCoordinatorBroadcastBuilds([]*Scope{rs}), nil
 	}
 }
 
@@ -5271,7 +5275,9 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 	}
 
 	host, build := c.multiProbeBroadcastBuild(rs, buildScopes)
-	host.PreScopes = append(host.PreScopes, build)
+	if host != nil {
+		host.PreScopes = append(host.PreScopes, build)
+	}
 
 	groups := c.groupBroadcastProbeScopesByCN(rs, c.queryWorkerStageNodes())
 	buildOpScopes := make([]*Scope, 0, len(groups))
@@ -5301,6 +5307,10 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 	dispatchArg := constructDispatch(0, buildOpScopes, build, node, false)
 	dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	build.setRootOperator(dispatchArg)
+	if host == nil {
+		build.IsEnd = true
+		c.coordinatorBroadcastBuilds = append(c.coordinatorBroadcastBuilds, build)
+	}
 	return rs
 }
 

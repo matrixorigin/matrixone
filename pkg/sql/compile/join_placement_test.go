@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/window"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -50,7 +51,6 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 		preserveProbe    bool
 		wantRemoteInputs int
 		windowBuild      bool
-		assembledBuild   bool
 		distributed      bool
 		extraBuild       bool
 		shuffle          bool
@@ -65,7 +65,6 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 		{name: "window_owner_last", probes: []engine.Node{remote, local}, build: local, windowBuild: true, distributed: true},
 		{name: "window_and_peer_build_input", probes: []engine.Node{local, remote}, build: local, windowBuild: true, distributed: true, extraBuild: true},
 		{name: "no_probe_owns_window", probes: []engine.Node{remote, peer}, build: local, windowBuild: true, wantLocal: true, wantRemoteInputs: 2},
-		{name: "no_probe_owns_assembled_merge", probes: []engine.Node{remote, peer}, build: scopeNodeWithMcpu(local, 4), assembledBuild: true, wantLocal: true, wantRemoteInputs: 2},
 		{name: "shuffle_with_window", probes: []engine.Node{remote, local}, build: local, windowBuild: true, shuffle: true, wantLocal: true, wantRemoteInputs: 1},
 		{name: "forced_single_with_window", probes: []engine.Node{remote, local}, build: local, windowBuild: true, fullOuter: true, wantLocal: true, wantRemoteInputs: 1},
 		{name: "sink_owner_first", probes: []engine.Node{local, remote}, sink: true, distributed: true},
@@ -146,9 +145,6 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 				require.Same(t, edge, producer.RootOp.(*dispatch.Dispatch).LocalRegs[0])
 			} else {
 				build = newScan(tc.build)
-				if tc.assembledBuild {
-					build = c.newMergeScope([]*Scope{build})
-				}
 				if tc.windowBuild {
 					build.Magic = Merge
 					build.setRootOperator(window.NewArgument())
@@ -190,12 +186,6 @@ func TestBroadcastJoinStageRetainsInputOwnership(t *testing.T) {
 				}
 			}
 			require.Equal(t, 1, buildCount)
-			if tc.assembledBuild {
-				require.Same(t, build, stage.PreScopes[len(stage.PreScopes)-1])
-				require.Equal(t, local.Addr, build.NodeInfo.Addr)
-				require.Equal(t, tc.build.Mcpu, build.Proc.Reg.MergeReceivers[0].NilBatchCnt)
-				require.Same(t, build.Proc.Reg.MergeReceivers[0], build.PreScopes[0].RootOp.(*connector.Connector).Reg)
-			}
 			if tc.sink {
 				require.IsType(t, &merge.Merge{}, build.RootOp.GetOperatorBase().GetChildren(0))
 			}
@@ -412,6 +402,177 @@ func TestMultiProbeBroadcastJoinDispatchOwnership(t *testing.T) {
 				edge := peerBuild.Proc.Reg.MergeReceivers[reg.Idx]
 				require.True(t, edge.TrySendEnd())
 				require.False(t, edge.TrySendEnd(), "one remote terminal must complete the edge")
+			}
+		})
+	}
+}
+
+func TestMultiProbeBroadcastKeepsCoordinatorBuildAndWorkerProbes(t *testing.T) {
+	const filterTag int32 = 27
+	local := engine.Node{Id: "a", Addr: "cn-a:6001", Mcpu: 2}
+	workers := engine.Nodes{
+		{Id: "b", Addr: "cn-b:6001", Mcpu: 3},
+		{Id: "c", Addr: "cn-c:6001", Mcpu: 5},
+	}
+	for _, tc := range []struct {
+		name          string
+		runtimeFilter bool
+		shuffleGroup  bool
+		tableFunction bool
+		writeStep     bool
+	}{
+		{name: "runtime_filter", runtimeFilter: true},
+		{name: "no_runtime_filter"},
+		{name: "under_shuffle_group", runtimeFilter: true, shuffleGroup: true},
+		{name: "local_parallel_table_function", runtimeFilter: true, tableFunction: true},
+		{name: "write_step_keeps_worker_roots", runtimeFilter: true, writeStep: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleJoinTest(t, workers)
+			c.addr = local.Addr
+			c.execType = plan2.ExecTypeAP_MULTICN
+
+			join := newShuffleJoinTestNode(2)
+			join.Stats.HashmapStats.Shuffle = false
+			probeKey, buildKey := join.OnList[0].GetF().Args[0], join.OnList[0].GetF().Args[1]
+			left := &plan.Node{NodeType: plan.Node_TABLE_SCAN, ProjectList: []*plan.Expr{probeKey}}
+			right := &plan.Node{ProjectList: []*plan.Expr{buildKey}}
+			if tc.runtimeFilter {
+				left.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{{Tag: filterTag, Expr: probeKey}}
+				join.RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{{Tag: filterTag, BuildExpr: buildKey}}
+			}
+
+			newScan := func(node engine.Node) *Scope {
+				s := newScope(Remote)
+				s.NodeInfo = node
+				s.Proc = c.proc.NewNoContextChildProc(0)
+				s.setRootOperator(table_scan.NewArgument().WithTypes([]plan.Type{{Id: int32(types.T_int64)}}))
+				return s
+			}
+			probes := make([]*Scope, len(workers))
+			for i, worker := range workers {
+				probes[i] = newScan(worker)
+				probes[i].DataSource = &Source{node: left, RuntimeFilterSpecs: left.RuntimeFilterProbeList}
+			}
+
+			var buildInput *Scope
+			if tc.tableFunction {
+				buildInput = newScope(Remote)
+				buildInput.NodeInfo = local
+				buildInput.Proc = c.proc.NewNoContextChildProc(0)
+				buildInput.IsTbFunc = true
+				buildInput.setRootOperator(table_function.NewArgument())
+			} else {
+				buildInput = c.newMergeScope([]*Scope{newScan(local)})
+			}
+
+			joined := c.compileJoin(join, left, right, probes, []*Scope{buildInput})
+			roots := append([]*Scope(nil), joined...)
+			var shuffleGroup *plan.Node
+			if tc.shuffleGroup {
+				shuffleGroup = &plan.Node{
+					NodeType: plan.Node_AGG,
+					GroupBy:  []*plan.Expr{probeKey},
+					Children: []int32{0},
+					Stats: &plan.Stats{Dop: 1, HashmapStats: &plan.HashMapStats{
+						Shuffle: true, ShuffleType: plan.ShuffleType_Hash, ShuffleMethod: plan.ShuffleMethod_Normal,
+					}},
+				}
+				roots = c.compileShuffleGroup(shuffleGroup, roots, []*plan.Node{join})
+			}
+			top := join
+			if shuffleGroup != nil {
+				top = shuffleGroup
+			}
+			query := &plan.Query{StmtType: plan.Query_SELECT, Nodes: []*plan.Node{top}}
+			if tc.writeStep {
+				query.StmtType = plan.Query_INSERT
+			}
+			stages, err := c.compileSteps(query, roots, 0)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				releaseRoots := append([]*Scope(nil), stages...)
+				for _, candidate := range append(joined, buildInput) {
+					owned := false
+					for _, s := range releaseRoots {
+						owned = owned || walkScopeTree(s, func(visited *Scope) bool { return visited == candidate })
+					}
+					if !owned {
+						releaseRoots = append(releaseRoots, candidate)
+					}
+				}
+				ReleaseScopes(releaseRoots)
+			})
+			require.Empty(t, c.coordinatorBroadcastBuilds, "build ownership transfers to this step")
+			if tc.runtimeFilter {
+				topology := collectRuntimeFilterTopology(stages, []int32{filterTag})
+				var consumerAddrs, producerAddrs []string
+				for _, consumer := range topology.consumers[filterTag] {
+					consumerAddrs = append(consumerAddrs, consumer.NodeInfo.Addr)
+				}
+				assert.ElementsMatch(t, []string{workers[0].Addr, workers[1].Addr}, consumerAddrs)
+				for _, producer := range topology.producers[filterTag] {
+					producerAddrs = append(producerAddrs, producer.NodeInfo.Addr)
+				}
+				assert.ElementsMatch(t, []string{workers[0].Addr, workers[1].Addr}, producerAddrs)
+			}
+			require.Len(t, joined, len(probes), "probes must remain separate until the caller merges their output")
+			for i, probe := range probes {
+				require.Same(t, probe, joined[i])
+			}
+			var sender *Scope
+			if tc.writeStep {
+				require.Len(t, stages, len(workers)+1)
+				for i, probe := range probes {
+					require.Same(t, probe, stages[i])
+				}
+				sender = stages[len(workers)]
+			} else {
+				require.Len(t, stages, 1)
+				result := stages[0]
+				require.Equal(t, local.Addr, result.NodeInfo.Addr)
+				require.Len(t, result.Proc.Reg.MergeReceivers, len(workers))
+				for _, edge := range result.Proc.Reg.MergeReceivers {
+					require.Equal(t, 1, edge.NilBatchCnt)
+				}
+				require.Len(t, result.PreScopes, len(workers)+1, "the build is a dependency without a result receiver")
+				sender = result.PreScopes[len(workers)]
+				result.buildContextFromParentCtx(context.Background())
+				result.Proc.Cancel(nil)
+				require.ErrorIs(t, sender.Proc.Ctx.Err(), context.Canceled)
+			}
+			require.Equal(t, local.Addr, sender.NodeInfo.Addr)
+			require.IsType(t, &dispatch.Dispatch{}, sender.RootOp)
+			dispatchOp := sender.RootOp.(*dispatch.Dispatch)
+			require.Empty(t, dispatchOp.LocalRegs)
+			require.Len(t, dispatchOp.RemoteRegs, len(workers))
+			if tc.tableFunction {
+				require.Equal(t, Merge, sender.Magic)
+				require.Len(t, sender.PreScopes, 1)
+				require.Same(t, buildInput, sender.PreScopes[0])
+				require.True(t, buildInput.IsTbFunc)
+				require.Equal(t, local.Mcpu, sender.Proc.Reg.MergeReceivers[0].NilBatchCnt)
+			} else {
+				require.Same(t, buildInput, sender)
+				require.Equal(t, local.Mcpu, sender.Proc.Reg.MergeReceivers[0].NilBatchCnt)
+				require.Same(t, sender.Proc.Reg.MergeReceivers[0], sender.PreScopes[0].RootOp.(*connector.Connector).Reg)
+			}
+			for i, probe := range probes {
+				reachable := false
+				for _, root := range stages {
+					reachable = reachable || walkScopeTree(root, func(s *Scope) bool { return s == probe })
+				}
+				require.True(t, reachable)
+				require.Len(t, probe.PreScopes, 1)
+				workerBuild := probe.PreScopes[0]
+				require.Equal(t, workers[i].Addr, workerBuild.NodeInfo.Addr)
+				hashBuild := workerBuild.RootOp.(*hashbuild.HashBuild)
+				require.EqualValues(t, workers[i].Mcpu, hashBuild.JoinMapRefCnt)
+				require.Len(t, workerBuild.RemoteReceivRegInfos, 1)
+				reg := workerBuild.RemoteReceivRegInfos[0]
+				require.Equal(t, sender.NodeInfo.Addr, reg.FromAddr)
+				require.Equal(t, dispatchOp.RemoteRegs[i].NodeAddr, workerBuild.NodeInfo.Addr)
+				require.Equal(t, dispatchOp.RemoteRegs[i].Uuid, reg.Uuid)
 			}
 		})
 	}
