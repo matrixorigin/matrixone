@@ -1302,6 +1302,17 @@ func hashDiffIfHasLCA(
 			baseLCAProbe = tblStuff.lcaStart
 		}
 	}
+	if canCompareFakePKDeltas(ctx, tblStuff, dagInfo, copt, tarLCAProbe, baseLCAProbe) {
+		equal, err := equalFakePKDeltas(ctx, ses, bh, tblStuff, tarLCAProbe,
+			tarDataHashmap, tarTombstoneHashmap, baseDataHashmap, baseTombstoneHashmap)
+		if err != nil {
+			return err
+		}
+		if equal {
+			return nil
+		}
+	}
+
 	var (
 		wg        sync.WaitGroup
 		atomicErr atomic.Value

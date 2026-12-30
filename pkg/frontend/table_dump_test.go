@@ -121,7 +121,7 @@ func TestLockTableDumpLoadTargetsUsesRequestContext(t *testing.T) {
 	})
 	defer stub.Reset()
 
-	err := lockTableDumpLoadTargets(requestCtx, ses, []tableDumpRelationRef{{relation: rel}}, true)
+	err := lockTableDumpLoadTargets(requestCtx, ses, []tableDumpRelationRef{{relation: rel}})
 	require.NoError(t, err)
 	require.Equal(t, []uint64{42, tableDumpObjectInstallLockTableID}, locked)
 }
@@ -520,7 +520,8 @@ func TestHandleLoadTable(t *testing.T) {
 			Default: &plan.Default{},
 		}},
 	}
-	testHandleLoadTable(t, def, def, false, "")
+	t.Run("full", func(t *testing.T) { testHandleLoadTable(t, def, def, false, false, "") })
+	t.Run("metadata only", func(t *testing.T) { testHandleLoadTable(t, def, def, false, true, "") })
 }
 
 func TestHandleLoadTableExpressionSemantics(t *testing.T) {
@@ -615,12 +616,12 @@ func TestHandleLoadTableExpressionSemantics(t *testing.T) {
 		{"numeric identifier differs from literal", releasedIdentifier, literal, false, "expression bindings do not match"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testHandleLoadTable(t, tc.source, tc.target, tc.released, tc.wantError)
+			testHandleLoadTable(t, tc.source, tc.target, tc.released, false, tc.wantError)
 		})
 	}
 }
 
-func testHandleLoadTable(t *testing.T, source, target *plan.TableDef, released bool, wantError string) {
+func testHandleLoadTable(t *testing.T, source, target *plan.TableDef, released, metadataOnly bool, wantError string) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
@@ -637,10 +638,13 @@ func testHandleLoadTable(t *testing.T, source, target *plan.TableDef, released b
 	var targetsLocked atomic.Bool
 	ses.txnHandler.storage = eng
 	ses.txnHandler.txnOp = txnOp
+	ses.proc.Base.TxnOperator = txnOp
 	dbCalls := 1
 	if wantError == "" {
 		dbCalls++
 		rel.EXPECT().GetTableName().Return("orders")
+		rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(42)).AnyTimes()
+		rel.EXPECT().GetPrimaryKeys(gomock.Any()).Return([]*engine.Attribute{{Type: types.T_int64.ToType()}}, nil)
 		rel.EXPECT().Rows(gomock.Any()).DoAndReturn(func(context.Context) (uint64, error) {
 			require.True(t, targetsLocked.Load())
 			return 0, nil
@@ -650,7 +654,7 @@ func testHandleLoadTable(t *testing.T, source, target *plan.TableDef, released b
 	eng.EXPECT().Database(gomock.Any(), "tpch", txnOp).Return(db, nil).Times(dbCalls)
 	db.EXPECT().Relation(gomock.Any(), "orders", nil).Return(rel, nil)
 	rel.EXPECT().GetTableDef(gomock.Any()).Return(target).AnyTimes()
-	txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Pessimistic}).AnyTimes()
 	txnOp.EXPECT().GetWorkspace().Return(workspace).AnyTimes()
 
 	object := newTableDumpTestObject(t, false)
@@ -661,14 +665,26 @@ func testHandleLoadTable(t *testing.T, source, target *plan.TableDef, released b
 	dumpRoot := t.TempDir()
 	dumpFS, err := fileservice.NewLocalETLFS("dump", dumpRoot)
 	require.NoError(t, err)
-	require.NoError(t, dumpFS.Write(context.Background(), fileservice.IOVector{
-		FilePath: object.FixturePath,
-		Entries:  []fileservice.IOEntry{{Offset: 0, Size: object.Size, Data: content}},
-	}))
-	require.NoError(t, dumpFS.Write(context.Background(), fileservice.IOVector{
-		FilePath: tableDumpReadyName,
-		Entries:  []fileservice.IOEntry{{Offset: 0, Size: 1, Data: []byte("1")}},
-	}))
+	defer dumpFS.Close(t.Context())
+	targetFS, err := fileservice.NewLocalETLFS("target", t.TempDir())
+	require.NoError(t, err)
+	defer targetFS.Close(t.Context())
+	if metadataOnly {
+		object.FixturePath = ""
+		require.NoError(t, targetFS.Write(t.Context(), fileservice.IOVector{
+			FilePath: object.Name,
+			Entries:  []fileservice.IOEntry{{Offset: 0, Size: object.Size, Data: content}},
+		}))
+	} else {
+		require.NoError(t, dumpFS.Write(context.Background(), fileservice.IOVector{
+			FilePath: object.FixturePath,
+			Entries:  []fileservice.IOEntry{{Offset: 0, Size: object.Size, Data: content}},
+		}))
+		require.NoError(t, dumpFS.Write(context.Background(), fileservice.IOVector{
+			FilePath: tableDumpReadyName,
+			Entries:  []fileservice.IOEntry{{Offset: 0, Size: 1, Data: []byte("1")}},
+		}))
+	}
 	var schemaHash, profile string
 	if released {
 		schemaHash, err = tableSchemaHash(source)
@@ -681,20 +697,22 @@ func testHandleLoadTable(t *testing.T, source, target *plan.TableDef, released b
 	}
 	require.NoError(t, writeTableDumpJSON(context.Background(), dumpFS, tableDumpManifestName, &tableDumpManifest{
 		Version: tableDumpFormatVersion, SourceDatabase: "tpch", SourceTable: "orders",
-		SchemaHash: schemaHash, ExpressionSemantics: profile,
+		SchemaHash: schemaHash, ExpressionSemantics: profile, MetadataOnly: metadataOnly,
 		Relations: []tableDumpRelation{{Role: "main", SourceTable: "orders", SchemaHash: schemaHash, Objects: []tableDumpObject{object}}},
 	}))
 
-	targetFS, err := fileservice.NewLocalETLFS("target", t.TempDir())
-	require.NoError(t, err)
 	stub := gostub.Stub(&GetObjectFSProvider, func(*Session) (fileservice.FileService, error) {
 		return targetFS, nil
 	})
 	defer stub.Reset()
-	lockStub := gostub.Stub(&lockTableDumpLoadTargets, func(_ context.Context, _ *Session, refs []tableDumpRelationRef, install bool) error {
-		require.Len(t, refs, 1)
-		require.True(t, install)
-		targetsLocked.Store(true)
+	var locked []uint64
+	lockStub := gostub.Stub(&lockTableForTableDump, func(
+		_ context.Context, _ engine.Engine, _ *process.Process, id uint64, _ types.Type, _ bool,
+	) error {
+		locked = append(locked, id)
+		if id == tableDumpObjectInstallLockTableID {
+			targetsLocked.Store(true)
+		}
 		return nil
 	})
 	defer lockStub.Reset()
@@ -711,7 +729,12 @@ func testHandleLoadTable(t *testing.T, source, target *plan.TableDef, released b
 	}
 	require.NoError(t, err)
 	require.Equal(t, []string{object.Name}, workspace.protectedCloneFiles)
-	require.Equal(t, []string{object.Name}, workspace.trackedLoadFiles)
+	require.Equal(t, []uint64{42, tableDumpObjectInstallLockTableID}, locked)
+	if metadataOnly {
+		require.Empty(t, workspace.trackedLoadFiles)
+	} else {
+		require.Equal(t, []string{object.Name}, workspace.trackedLoadFiles)
+	}
 	require.NoError(t, verifyTableDumpObject(context.Background(), targetFS, object.Name, object.Size, object.SHA256))
 }
 

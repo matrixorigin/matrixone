@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/cnservice/cnclient"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -698,6 +699,7 @@ type service struct {
 	shardService           shardservice.ShardService
 	partitionService       partitionservice.PartitionService
 	sqlExecutor            executor.SQLExecutor
+	tableDetector          *cdc.TableDetector
 	sessionMgr             *queryservice.SessionManager
 	// queryService is used to handle query request from other CN service.
 	queryService queryservice.QueryService
