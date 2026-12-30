@@ -246,6 +246,12 @@ func WithSchemaCache(c cache.SchemaCacheConfig) EngineOptions {
 	return func(e *Engine) { e.config.schemaCache = c }
 }
 
+// WithOpenTablesBudget limits the estimated memory for the partition states and
+// the statistics of the subscribed tables, in bytes. 0 is no limit.
+func WithOpenTablesBudget(budget int) EngineOptions {
+	return func(e *Engine) { e.config.openTablesBudget = budget }
+}
+
 func WithSQLExecFunc(f func() ie.InternalExecutor) EngineOptions {
 	return func(e *Engine) {
 		e.config.ieFactory = f
@@ -293,6 +299,7 @@ type Engine struct {
 		ieFactory            func() ie.InternalExecutor
 		statsConf            MoTableStatsConfig
 		schemaCache          cache.SchemaCacheConfig
+		openTablesBudget     int
 		moServerStateChecker func() bool
 	}
 
