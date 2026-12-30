@@ -189,6 +189,31 @@ func TestCorrelatedAggregateDimensionCost(t *testing.T) {
 	require.Zero(t, sinkScans(disabled))
 	require.Equal(t, resultColumnOrigins(disabled), resultColumnOrigins(plan))
 
+	t.Run("skewed part keys", func(t *testing.T) {
+		// Only two million of the twenty million part keys occur in partsupp.
+		// NDV cannot tell whether the selected 1% of parts carry most rows.
+		// The estimate admits two readers for 80M rows, but the same
+		// selectivity on a much larger input must still respect the spill cap.
+		query := strings.Replace(sql, "and p_type like '%TIN'", "", 1)
+		require.NotEqual(t, sql, query)
+		rows := tpchSF100Rows()
+		ndv := map[string]float64{"ps_partkey": 2_000_000, "p_size": 100}
+		readers := func(count float64) int {
+			t.Helper()
+			rows["partsupp"] = count
+			ctx := newTPCHCompilerWithStats(t, "", rows, ndv)
+			// The mock's 1 MiB memory limit would mask spill admission.
+			ctx.GetProcess().Base.Lim.Size = 1 << 30
+			stmt := mustParseStmt(t, ctx.GetContext(), query)
+			defer stmt.Free()
+			q, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
+			require.NoError(t, err)
+			return sinkScans(q)
+		}
+		require.Equal(t, 2, readers(80_000_000))
+		require.Zero(t, readers(2_000_000_000))
+	})
+
 	t.Run("bound execution", func(t *testing.T) {
 		// A projection-only parameter keeps the cost inputs unchanged. The
 		// bound plan can outlive the current single-CN placement.
