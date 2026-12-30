@@ -437,6 +437,7 @@ func TestCompactSegmentsFoldsTail(t *testing.T) {
 	tracedSegs, tracedDeletes, maxChunk, err := loadTailSegmentsAfter(sp, cfg, -1, trace)
 	require.NoError(t, err)
 	require.Len(t, tracedSegs, 1)
+	require.True(t, tracedSegs[0].isTail)
 	require.Empty(t, tracedDeletes)
 	require.Equal(t, chunks[len(chunks)-1].ChunkId, maxChunk)
 	require.Positive(t, trace.event.TailBytes)
