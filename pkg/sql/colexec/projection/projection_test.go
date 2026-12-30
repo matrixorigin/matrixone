@@ -266,6 +266,7 @@ func TestProjectionSiblingStandalone(t *testing.T) {
 	baseline := proc.Mp().CurrNB()
 	t.Cleanup(func() { require.Equal(t, baseline, proc.Mp().CurrNB()) })
 	arg := NewArgument()
+	defer arg.Release()
 	defer arg.Free(proc, false, nil)
 	input := batch.NewWithSize(1)
 	input.Vecs[0] = testutil.MakeVarcharVector([]string{"a", "abcd"}, nil, proc.Mp())
