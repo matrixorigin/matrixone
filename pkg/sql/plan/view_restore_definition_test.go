@@ -353,7 +353,9 @@ func TestStoredUsingStarAliasOrder(t *testing.T) {
 		f.compiler.rootSQL = sql
 		stmts, err := mysql.Parse(t.Context(), sql, 1)
 		require.NoError(t, err)
-		defer stmts[0].Free()
+		for _, stmt := range stmts {
+			defer stmt.Free()
+		}
 		return mustBuildPlan(t, f.compiler, stmts[0])
 	}
 	const source = "(first_key,second_key) as select * from (select 10 as k1, 'abc' as k2) a join (select 10 as k1, 'abc' as k2) b using(k2,k1)"
@@ -365,12 +367,19 @@ func TestStoredUsingStarAliasOrder(t *testing.T) {
 	f.compiler.SetContext(t.Context())
 	fresh := build("create view new_v" + source).GetDdl().GetCreateView().TableDef
 	f.addView(t, "new_v", "select 1").ViewSql = fresh.ViewSql
+	multi := build("create view multi_v" + source + "; select 1").GetDdl().GetCreateView().TableDef
+	var data ViewData
+	require.NoError(t, json.Unmarshal([]byte(multi.ViewSql.View), &data))
+	require.Contains(t, data.Stmt, "select `a`.`k1`")
+	require.Contains(t, data.Stmt, "; select 1")
+	f.addView(t, "multi_v", "select 1").ViewSql = multi.ViewSql
 	for _, tc := range []struct {
 		name string
 		want types.T
 	}{
 		{"old_v", types.T_varchar},
 		{"new_v", types.T_int64},
+		{"multi_v", types.T_int64},
 	} {
 		q := build("select first_key from " + tc.name).GetQuery()
 		require.Equal(t, tc.want, types.T(q.Nodes[q.Steps[0]].ProjectList[0].Typ.Id), tc.name)

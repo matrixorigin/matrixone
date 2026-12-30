@@ -460,10 +460,7 @@ func genViewTableDef(
 	persistedCreateSQL := rootSQL
 	definitionStmt := cloneTreeSelect(stmt)
 	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists, parserSQLMode); stableSelect != nil {
-		// Keep the bound, expanded SELECT for the parser-derived definition even
-		// when rootSQL contains additional statements and cannot be rewritten as a
-		// single CREATE VIEW statement. The legacy Stmt field still retains the
-		// original request for compatibility and first-statement parsing.
+		// Keep the bound SELECT for metadata even if the SQL cannot be rewritten.
 		definitionStmt = stableSelect
 		if rewritten {
 			viewSql = stableViewSQL
@@ -578,22 +575,32 @@ func stableViewSQLWithExpandedStarsAndSelect(
 			statement.Free()
 		}
 	}()
-	if len(stmts) != 1 {
+	if len(stmts) == 0 {
 		return viewSql, stableSelect, false
+	}
+	// Rebinding parses the first statement. Freeze its star before positional
+	// aliases are applied, retaining subsequent statements byte for byte.
+	var suffix string
+	if len(stmts) > 1 {
+		fragments, err := mysql.SplitSqlByStatementFragmentsWithSQLMode(ctx.GetContext(), viewSql, ctx.GetLowerCaseTableNames(), parserSQLMode)
+		if err != nil || len(fragments) == 0 || fragments[0].SQL != viewSql[fragments[0].Start:fragments[0].End] {
+			return viewSql, stableSelect, false
+		}
+		suffix = viewSql[fragments[0].End:]
 	}
 
 	switch viewStmt := stmts[0].(type) {
 	case *tree.CreateView:
 		stableStmt := *viewStmt
 		stableStmt.AsSource = stableSelect
-		return formatStableViewSQL(&stableStmt, parserSQLMode), stableSelect, true
+		return formatStableViewSQL(&stableStmt, parserSQLMode) + suffix, stableSelect, true
 	case *tree.AlterView:
 		stableStmt := &tree.CreateView{
 			Name:     viewStmt.Name,
 			ColNames: viewStmt.ColNames,
 			AsSource: stableSelect,
 		}
-		return formatStableViewSQL(stableStmt, parserSQLMode), stableSelect, true
+		return formatStableViewSQL(stableStmt, parserSQLMode) + suffix, stableSelect, true
 	default:
 		return viewSql, nil, false
 	}
