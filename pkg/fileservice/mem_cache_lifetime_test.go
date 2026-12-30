@@ -147,3 +147,72 @@ func TestMemCacheReservationAccountsInUsedAndClaimsOnSet(t *testing.T) {
 	require.Equal(t, backing, cache.cache.Used())
 	require.Zero(t, cache.reservedBytes.Load())
 }
+
+// The caller retains its own mutable buffer. Only the cache-owned copy is
+// charged to this cache, including while a reader pins it after deletion.
+func TestMemCacheUpdateForeignBytesLifetime(t *testing.T) {
+	ctx := t.Context()
+	const size = 4096
+	c := NewMemCache(fscache.ConstCapacity(1<<20), nil, nil, "")
+	defer c.Close(ctx)
+	source := DefaultCacheDataAllocator().AllocateCacheData(ctx, size)
+	defer source.Release()
+	copy(source.Bytes(), "original")
+	input := &IOVector{FilePath: "foreign", Entries: []IOEntry{{Size: size, CachedData: source}}}
+	require.NoError(t, c.Update(ctx, input, false))
+	copy(source.Bytes(), "modified")
+
+	func() {
+		read := &IOVector{FilePath: input.FilePath, Entries: []IOEntry{{Size: size}}}
+		require.NoError(t, c.Read(ctx, read))
+		defer read.Release()
+		data := read.Entries[0].CachedData
+		require.NotNil(t, data)
+		require.Same(t, c.allocator.owner, data.(fscache.DataOwnership).CacheDataOwner())
+		require.Equal(t, "original", string(data.Bytes()[:8]))
+		charge := int64(c.BackingSize(size))
+		require.Equal(t, charge, c.cache.Used())
+		require.Zero(t, c.reservedBytes.Load())
+
+		require.NoError(t, c.DeletePaths(ctx, []string{input.FilePath}))
+		require.Zero(t, c.cache.Used())
+		require.Equal(t, charge, c.backingBytes.Load())
+		require.Equal(t, "original", string(data.Bytes()[:8]))
+	}()
+	require.Zero(t, c.backingBytes.Load())
+}
+
+// Run with -benchtime=30000x to exercise eviction and a fitting working set.
+func BenchmarkMemCacheUpdateForeignBytes(b *testing.B) {
+	const size = 4096
+	ctx := b.Context()
+	for _, mib := range []int64{32, 256} {
+		b.Run(fmt.Sprintf("%dMiB", mib), func(b *testing.B) {
+			c := NewMemCache(fscache.ConstCapacity(mib<<20), nil, nil, "")
+			defer c.Close(ctx)
+			paths := make([]string, 1024)
+			for i := range paths {
+				paths[i] = fmt.Sprintf("dir/item-%04d", i)
+			}
+			var seq atomic.Uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					n := seq.Add(1)
+					data := DefaultCacheDataAllocator().AllocateCacheData(ctx, size)
+					v := IOVector{FilePath: paths[n%1024], Entries: []IOEntry{{
+						Offset: int64(n) * size, Size: size, CachedData: data,
+					}}}
+					err := c.Update(ctx, &v, false)
+					data.Release()
+					if err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+			b.StopTimer()
+		})
+	}
+}

@@ -189,6 +189,7 @@ func (s *store) newTAEStorage(
 	opt := &options.Options{
 		Clock:             s.rt.Clock(),
 		MinActiveSnapshot: s.minActiveSnapshot,
+		ObserveGCReaders:  s.observeGCReaders,
 		Fs:                fs,
 		LocalFs:           localFs,
 		TmpFs:             tmpFs.(*fileservice.TmpFileService),

@@ -275,6 +275,7 @@ type ViewData struct {
 	DefaultDatabase         string
 	SQLMode                 *string `json:"sql_mode,omitempty"`
 	SecurityType            string  `json:"security_type,omitempty"`
+	NaturalJoinStarOrder    bool    `json:"natural_join_star_order,omitempty"`
 	RightJoinUsingStarOrder bool    `json:"right_join_using_star_order,omitempty"`
 	// Absent on released views. Only newly authored views opt in.
 	IntegerCastDiagnostics bool `json:"integer_cast_diagnostics,omitempty"`
@@ -284,6 +285,7 @@ type ViewData struct {
 // These switches belong to a single view body. A nested view supplies its own.
 type viewBindingMode struct {
 	legacyRightJoinUsingStar bool
+	legacyNaturalJoinStar    bool
 	legacyIntegerCast        bool
 	legacyEpoch              bool
 }

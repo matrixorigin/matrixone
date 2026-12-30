@@ -1821,3 +1821,42 @@ func TestStandaloneTableValuesAndRowSubquery(t *testing.T) {
 		}
 	})
 }
+
+func TestLiteralConnectionCollation(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		for name, args := range map[string]string{
+			"regexp_substr":  "'abc','b',1,1,'4'",
+			"regexp_replace": "'abc','b','X',1,1,'4'",
+			"regexp_like":    "'abc','b','4'",
+			"regexp_instr":   "'abc','b',1,1,0,'4'",
+		} {
+			_, err := conn.ExecContext(ctx, "select "+name+"("+args+")")
+			require.ErrorContains(t, err, "Incorrect arguments to "+name)
+		}
+		for _, tc := range []struct {
+			name string
+			want [6]int
+		}{
+			{"utf8mb4_general_ci", [6]int{1, 1, 0, 1, 0, 0}},
+			{"utf8mb4_bin", [6]int{1, 0, 0, 1, 0, 0}},
+			{"utf8mb4_0900_ai_ci", [6]int{0, 0, 1, 0, 0, 0}},
+		} {
+			_, err = conn.ExecContext(ctx, "set names utf8mb4 collate "+tc.name)
+			require.NoError(t, err)
+			var got [6]int
+			err = conn.QueryRowContext(ctx, "select 'a '='a','A '='a','a '>'a','a ' in ('a','b'),'a ' like 'a',binary 'a '='a'").Scan(&got[0], &got[1], &got[2], &got[3], &got[4], &got[5])
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got, tc.name)
+		}
+	})
+}

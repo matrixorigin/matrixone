@@ -67,11 +67,13 @@ func testPrepareSnapshot(
 	metadataFile := "/snapshot.metadata"
 	err := mgr.cfg.FS.MkdirAll(mgr.snapshotPath(nid, index), defaultExportedDirMode)
 	assert.NoError(t, err)
-	_, err = mgr.cfg.FS.Create(mgr.snapshotPath(nid, index) + metadataFile)
-	assert.NoError(t, err)
-	_, err = mgr.cfg.FS.Create(
+	f, err := mgr.cfg.FS.Create(mgr.snapshotPath(nid, index) + metadataFile)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	f, err = mgr.cfg.FS.Create(
 		fmt.Sprintf("%s/snapshot-%016X.gbsnap", mgr.snapshotPath(nid, index), index))
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
 }
 
 func TestInitSnapshotMgr(t *testing.T) {

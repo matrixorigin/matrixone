@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -32,8 +33,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	logservicepb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
+	txnclient "github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/txn/service"
@@ -61,13 +65,9 @@ type storeQueryService struct {
 
 type storeTxnServer struct {
 	rpc.TxnServer
-	beforeClose func()
 }
 
-func (s *storeTxnServer) Close() error {
-	s.beforeClose()
-	return s.TxnServer.Close()
-}
+func (s *storeTxnServer) Close() error { return nil }
 
 func (s *storeQueryService) Close() error {
 	s.closeCalls++
@@ -271,31 +271,168 @@ func TestStoreCloseClosesSharedQueryClient(t *testing.T) {
 }
 
 func TestStoreCloseClosesQueryService(t *testing.T) {
-	var tracked *storeQueryService
+	s := newTNStoreWithFileServiceFactory(t, nil)
+	defer func() { assert.NoError(t, s.Close()) }()
+	// Heartbeats read queryService as soon as Start returns.
+	tracked := &storeQueryService{QueryService: s.queryService}
+	s.queryService = tracked
+	require.NoError(t, s.Start())
+	require.NoError(t, s.Close())
+	require.Equal(t, 1, tracked.closeCalls)
+}
+
+type blockedCommitService struct {
+	service.TxnService
+	entered   chan context.Context
+	release   chan struct{}
+	calls     atomic.Int32
+	committed atomic.Bool
+}
+
+func (s *blockedCommitService) Commit(ctx context.Context, req *txn.TxnRequest, resp *txn.TxnResponse) error {
+	if s.calls.Add(1) == 1 {
+		s.entered <- ctx
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+	err := s.TxnService.Commit(ctx, req, resp)
+	s.committed.Store(err == nil && resp.TxnError == nil && resp.Txn != nil && resp.Txn.Status == txn.TxnStatus_Committed)
+	return err
+}
+
+type commitObserver struct {
+	rpc.TxnSender
+	stale    bool
+	response txn.TxnResponse
+}
+
+func (s *commitObserver) Send(ctx context.Context, req []txn.TxnRequest) (*rpc.SendResult, error) {
+	if s.stale && len(req) == 1 && req[0].Method == txn.TxnMethod_Commit {
+		req[0].Txn.TNShards = append([]metadata.TNShard(nil), req[0].Txn.TNShards...)
+		req[0].Txn.TNShards[0].ReplicaID++
+	}
+	result, err := s.TxnSender.Send(ctx, req)
+	if err == nil && len(req) == 1 && req[0].Method == txn.TxnMethod_Commit {
+		s.response = result.Responses[0]
+	}
+	return result, err
+}
+
+func TestStoreCloseDrainsCommit(t *testing.T) {
+	oldAddr, oldLogtail := testTNStoreAddr, testTNLogtailAddress
+	defer func() { testTNStoreAddr, testTNLogtailAddress = oldAddr, oldLogtail }()
+	testTNStoreAddr = "unix://" + t.TempDir() + "/tn"
+	testTNLogtailAddress = "127.0.0.1:0"
 	runTNStoreTest(t, func(s *store) {
-		tracked = &storeQueryService{QueryService: s.queryService}
-		s.queryService = tracked
-		t.Cleanup(func() {
-			require.Equal(t, 1, tracked.closeCalls)
-		})
+		ctx, cancel := context.WithTimeout(context.Background(), storeTestTimeout)
+		defer cancel()
+		shard := newTestTNShard(2, 3, 4)
+		require.NoError(t, s.StartTNReplica(shard))
+		r := s.getReplica(2)
+		require.NoError(t, r.waitStarted(ctx))
+		cached := s.dispatchLocalRequest(shard)
+		require.NotNil(t, cached)
+
+		previous := runtime.ServiceRuntime("u1")
+		runtime.SetupServiceBasedRuntime("u1", s.rt)
+		defer runtime.SetupServiceBasedRuntime("u1", previous)
+		sender, err := rpc.NewSender(s.cfg.RPC, s.rt)
+		require.NoError(t, err)
+		observer := &commitObserver{TxnSender: sender}
+		c := txnclient.NewTxnClient("u1", observer)
+		defer func() { assert.NoError(t, c.Close()) }()
+		c.Resume()
+		write := func(key byte) txnclient.TxnOperator {
+			op, err := c.New(ctx, timestamp.Timestamp{})
+			require.NoError(t, err)
+			req := service.NewTestWriteRequest(key, service.NewTestTxn(key, 1, 2), 2)
+			req.CNRequest.Target = shard
+			result, err := op.Write(ctx, []txn.TxnRequest{req})
+			require.NoError(t, err)
+			if result != nil {
+				result.Release()
+			}
+			return op
+		}
+		require.NoError(t, write(1).Commit(ctx))
+
+		// A stale replica ID fails before the service is called.
+		bad := write(2)
+		observer.stale = true
+		err = bad.Commit(ctx)
+		observer.stale = false
+		require.EqualError(t, err, moerr.NewTNShardNotFound(ctx, s.cfg.UUID, 2).Error())
+		require.Equal(t, txn.TxnMethod_Commit, observer.response.Method)
+		require.NotNil(t, observer.response.TxnError)
+		require.EqualError(t, observer.response.TxnError.UnwrapError(), err.Error())
+
+		op := write(3)
+		localReq := service.NewTestCommitRequest(service.NewTestTxn(3, 1, 2))
+		localReq.Txn.TNShards[0] = shard
+		require.True(t, moerr.IsMoErrCode(cached(ctx, &localReq, &txn.TxnResponse{}), moerr.ErrNotSupported))
+
+		r.mu.Lock()
+		blocker := &blockedCommitService{TxnService: r.service, entered: make(chan context.Context, 1), release: make(chan struct{})}
+		r.service = blocker
+		r.mu.Unlock()
+		unblock := sync.OnceFunc(func() { close(blocker.release) })
+		defer unblock()
+		committed := make(chan error, 1)
+		go func() { committed <- op.Commit(ctx) }()
+		var leaseCtx context.Context
+		select {
+		case leaseCtx = <-blocker.entered:
+		case err := <-committed:
+			t.Fatalf("Commit returned before reaching the service: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+
+		closed := make(chan error, 1)
+		go func() { closed <- s.Close() }()
+		defer func() { unblock(); assert.NoError(t, <-closed) }()
+		select {
+		case <-s.stoppingC:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		require.NoError(t, r.createCtx.Err())
+		require.NoError(t, leaseCtx.Err())
+		require.True(t, moerr.IsMoErrCode(cached(ctx, &localReq, &txn.TxnResponse{}), moerr.ErrStreamClosed))
+		unblock()
+		// Closing the connection after the handler writes can still lose
+		// the reply. The service must have committed in either case.
+		err = <-committed
+		require.True(t, err == nil || moerr.IsMoErrCode(err, moerr.ErrTxnUnknown), err)
+		require.NoError(t, s.Close())
+		require.Equal(t, int32(1), blocker.calls.Load())
+		require.True(t, blocker.committed.Load())
+		require.ErrorIs(t, r.createCtx.Err(), context.Canceled)
 	})
 }
 
-func TestStoreCloseCancelsReplicasBeforeDrainingRPCServer(t *testing.T) {
-	var canceledBeforeServerClose atomic.Bool
-	runTNStoreTest(t, func(s *store) {
-		r := newReplica(newTestTNShard(1, 2, 3), s.rt)
-		s.replicas.Store(r.shard.ShardID, r)
-		s.server = &storeTxnServer{
-			TxnServer: s.server,
-			beforeClose: func() {
-				r.mu.RLock()
-				defer r.mu.RUnlock()
-				canceledBeforeServerClose.Store(r.mu.cancelled)
-			},
-		}
+func TestStoreCloseDrainsCachedLocalRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &store{replicas: &sync.Map{}, stoppingC: make(chan struct{}), server: &storeTxnServer{}}
+		shard := newTestTNShard(1, 2, 3)
+		r := newReplica(shard, runtime.DefaultRuntime())
+		r.storeStopping = s.stoppingC
+		defer r.cancelStart(false)
+		s.replicas.Store(shard.ShardID, r)
+		cached := s.dispatchLocalRequest(shard)
+		req := service.NewTestCommitRequest(service.NewTestTxn(1, 1, 1))
+		result := make(chan error, 1)
+		go func() { result <- cached(context.Background(), &req, &txn.TxnResponse{}) }()
+		synctest.Wait()
+		require.Empty(t, result)
+		require.NoError(t, s.drainTxnRequests())
+		require.ErrorIs(t, <-result, context.Canceled)
+		require.NoError(t, r.createCtx.Err())
+		require.True(t, moerr.IsMoErrCode(cached(context.Background(), &req, &txn.TxnResponse{}), moerr.ErrStreamClosed))
 	})
-	require.True(t, canceledBeforeServerClose.Load())
 }
 
 type neverReadyHAKeeperClient struct {
@@ -506,6 +643,18 @@ func runTNStoreTestWithFileServiceFactory(
 	testFn func(*store),
 	fsFactory fileservice.NewFileServicesFunc,
 	opts ...Option) {
+	s := newTNStoreWithFileServiceFactory(t, fsFactory, opts...)
+	defer func() {
+		assert.NoError(t, s.Close())
+	}()
+	assert.NoError(t, s.Start())
+	testFn(s)
+}
+
+func newTNStoreWithFileServiceFactory(
+	t *testing.T,
+	fsFactory fileservice.NewFileServicesFunc,
+	opts ...Option) *store {
 	runtime.SetupServiceBasedRuntime("", runtime.DefaultRuntime())
 	thc := newTestHAKeeperClient()
 	opts = append(opts,
@@ -530,12 +679,7 @@ func runTNStoreTestWithFileServiceFactory(
 		}
 	}
 	runtime.SetupServiceBasedRuntime("u1", runtime.ServiceRuntime(""))
-	s := newTestStore(t, "u1", fsFactory, opts...)
-	defer func() {
-		assert.NoError(t, s.Close())
-	}()
-	assert.NoError(t, s.Start())
-	testFn(s)
+	return newTestStore(t, "u1", fsFactory, opts...)
 }
 
 func addTestReplica(t *testing.T, s *store, shardID, replicaID, logShardID uint64) {

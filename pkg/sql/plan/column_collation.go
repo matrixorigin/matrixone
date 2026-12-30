@@ -23,20 +23,130 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
+
+// Resolve declared defaults once at CREATE time. Session collation controls
+// literals, not stored columns. An explicit charset starts a new default.
+func createTextDefault(ctx CompilerContext, db string, stmt *tree.CreateTable, table *TableDef) string {
+	d := enumCreateTableDefault(stmt.Options)
+	if inherited := stmt.InheritedTableDefault; inherited != nil {
+		table.FeatureFlag |= inherited.DatabaseTextDefaults
+	} else if getter, ok := ctx.(databaseCreateSQLGetter); ok && d.collation == "" && d.charset == "" &&
+		db != "" && stmt.Param == nil && stmt.IcebergParam == nil && stmt.MongoDBParam == nil {
+		if sql, err := getter.GetDatabaseCreateSql(db, nil); err == nil && strings.Contains(strings.ToLower(sql), "collate") {
+			_, name, valid := sysview.ExtractDeclaredDatabaseCharsetCollation(ctx.GetContext(), sql)
+			if valid {
+				switch name {
+				case "utf8mb4_bin":
+					table.FeatureFlag |= features.DatabaseBinDefault
+				case "utf8mb4_general_ci":
+					table.FeatureFlag |= features.DatabaseGeneralCIDefault
+				}
+			}
+		}
+	}
+	return effectiveTextDefault(table, d)
+}
+
+// ALTER uses the original table declaration, not the current database.
+// The legacy catalog also reports utf8mb4_bin for undeclared defaults.
+func applyAlterTextDefault(ctx context.Context, table *TableDef, typ *Type, attrs []tree.ColumnAttribute) {
+	if !supportsColumnCharset(typ) {
+		return
+	}
+	_, d := declaredColumnCollations(ctx, table)
+	applyTextDefault(typ, attrs, effectiveTextDefault(table, d))
+}
+
+func effectiveTextDefault(table *TableDef, d enumDDLDefault) string {
+	if d.collation != "" || d.charset != "" {
+		return strings.ToLower(d.collation)
+	}
+	switch table.FeatureFlag & features.DatabaseTextDefaults {
+	case features.DatabaseBinDefault:
+		return "utf8mb4_bin"
+	case features.DatabaseGeneralCIDefault:
+		return "utf8mb4_general_ci"
+	}
+	return ""
+}
+
+func applyTextDefault(typ *Type, attrs []tree.ColumnAttribute, fallback string) {
+	if !supportsColumnCharset(typ) {
+		return
+	}
+	name := columnCollationAttribute(attrs)
+	for _, attr := range attrs {
+		if cs, ok := attr.(*tree.AttributeCharset); ok {
+			if !strings.EqualFold(cs.Charset, "utf8mb4") || name == "" {
+				return
+			}
+		}
+	}
+	if name == "" {
+		name = fallback
+	}
+	switch name {
+	case "utf8mb4_general_ci":
+		typ.EnumEncoding = types.EnumCollationGeneralCI
+	case "utf8mb4_bin":
+		// Keep stored expressions and ALTER compatibility on the released type.
+		typ.Scale = types.UTF8MB4BinColumnScale
+	}
+}
+
+type schemaUnicodeCIKey struct{}
+
+// Use the same key and comparison domains as a scan. Unicode and general
+// share a storage type, so pass their distinction only to the local binder.
+func freshSchemaColumns(ctx context.Context, table *TableDef, cols []*ColDef, declared map[string]string) ([]*ColDef, context.Context) {
+	inputs := &TableDef{Cols: cols, Pkey: table.Pkey, Indexes: table.Indexes, Createsql: table.Createsql}
+	bound, unicodeCI := bindTextColumns(ctx, inputs, true, declared)
+	if unicodeCI != nil {
+		ctx = context.WithValue(ctx, schemaUnicodeCIKey{}, unicodeCI)
+	}
+	return bound.Cols, ctx
+}
 
 // Bind from the catalog once, keeping the logical Unicode comparison
 // separate from the vector encoding shared with general_ci. A raw primary
 // or full unique key must still address one stored value on upgraded tables.
 func bindTableTextColumns(ctx context.Context, table *TableDef) (*TableDef, []bool) {
+	return bindTextColumns(ctx, table, false, nil)
+}
+
+func bindTextColumns(ctx context.Context, table *TableDef, schemaExpr bool, declared map[string]string) (*TableDef, []bool) {
 	bound := table
 	var unicodeCI []bool
-	var declared map[string]string
-	checked := false
+	checked := declared != nil
 	for i, col := range table.Cols {
-		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI || !supportsColumnCharset(&col.Typ) {
+		if !supportsColumnCharset(&col.Typ) {
+			continue
+		}
+		if col.Typ.Scale == types.UTF8MB4BinColumnScale && col.Typ.EnumEncoding == types.EnumCollationLegacy {
+			raw := hasRawTextKey(table, col.Name, false)
+			if raw && !schemaExpr {
+				continue
+			}
+			if bound == table {
+				bound = CloneTableDefForPlan(table, true)
+			}
+			text := *col
+			if raw {
+				// Don't let the schema binder promote a raw key based on
+				// its storage marker. Scans must keep the physical scale.
+				text.Typ = storedExprType(text.Typ)
+			} else {
+				text.Typ.EnumEncoding = types.EnumCollationUTF8Bin
+			}
+			bound.Cols[i] = &text
+			continue
+		}
+		if col.Typ.EnumEncoding != types.EnumCollationGeneralCI {
 			continue
 		}
 		// A marked weight index is authoritative even without the source DDL.
@@ -75,16 +185,7 @@ func bindTableTextColumns(ctx context.Context, table *TableDef) (*TableDef, []bo
 // can carry that declaration without a CI selector. The final COPY schema
 // already accounts for renamed, added and explicitly redefined columns.
 func AlterCopyTableDefault(table *TableDef) *tree.InheritedTableDefault {
-	inherited := tree.NewInheritedTableDefault(table)
-	for _, col := range table.Cols {
-		if supportsColumnCharset(&col.Typ) && col.Typ.EnumEncoding == types.EnumCollationLegacy {
-			if inherited.LegacyTextColumns == nil {
-				inherited.LegacyTextColumns = make(map[string]bool)
-			}
-			inherited.LegacyTextColumns[col.Name] = true
-		}
-	}
-	return inherited
+	return tree.NewInheritedTableDefault(table)
 }
 
 func (b *Binding) markUnicodeCIColumn(pos int) {
@@ -260,7 +361,7 @@ func hasRawTextKey(table *TableDef, name string, unicode bool) bool {
 		return true
 	}
 	for _, idx := range table.Indexes {
-		if !idx.Unique || !slices.Contains(idx.Parts, name) || IsUnicodeCIIndex(idx) {
+		if !idx.Unique || !slices.Contains(idx.Parts, name) || textWeightTransform(idx) != 0 {
 			continue
 		}
 		// Composite and prefix indexes store raw parts. Their backfill
@@ -356,7 +457,12 @@ func createColumnCollations(create *tree.CreateTable) (map[string]string, enumDD
 	var declared map[string]string
 	for _, def := range create.Defs {
 		if col, ok := def.(*tree.ColumnTableDef); ok {
-			if name := columnCollationAttribute(col.Attributes); name != "" {
+			// Keep a charset-only declaration distinct from an absent one.
+			// The empty value does not synthesize a COLLATE clause on replay.
+			if name := columnCollationAttribute(col.Attributes); name != "" || slices.ContainsFunc(col.Attributes, func(attr tree.ColumnAttribute) bool {
+				cs, ok := attr.(*tree.AttributeCharset)
+				return ok && strings.EqualFold(cs.Charset, "utf8mb4")
+			}) {
 				if declared == nil {
 					declared = make(map[string]string)
 				}
