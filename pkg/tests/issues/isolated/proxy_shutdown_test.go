@@ -70,7 +70,15 @@ func TestProxyShutdownCancelsInFlightSQL(t *testing.T) {
 		db, openErr := sql.Open("mysql", cfg.FormatDSN())
 		require.NoError(t, openErr)
 		t.Cleanup(func() { _ = db.Close() }) // Proxy shutdown deliberately closes the client socket.
-		require.NoError(t, db.PingContext(ctx))
+		// The proxy closes a new connection if HAKeeper does not allocate its ID
+		// within 3 seconds, which happens on a busy machine.
+		var pingErr error
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+			if pingErr = db.PingContext(ctx); pingErr == nil {
+				break
+			}
+		}
+		require.NoError(t, pingErr)
 		return db
 	}
 	observer := open("tcp", fmt.Sprintf("127.0.0.1:%d", cnConfig.CN.Frontend.Port))

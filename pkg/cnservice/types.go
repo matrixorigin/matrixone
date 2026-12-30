@@ -156,6 +156,11 @@ type Config struct {
 			// nil means omitted; explicit zero disables decoded schema eviction.
 			MemoryBudget *toml.ByteSize `toml:"memory-budget"`
 		} `toml:"catalog-schema-cache"`
+
+		// OpenTablesBudget is the memory for the partition states and the
+		// statistics of the subscribed tables. Above it, the least recently used
+		// tables are unsubscribed. The default is 512 MB, and 0 is no limit.
+		OpenTablesBudget *toml.ByteSize `toml:"open-tables-budget"`
 	}
 
 	// parameters for cn-server related buffer.
@@ -492,6 +497,9 @@ func (c *Config) schemaCacheConfig() cache.SchemaCacheConfig {
 func (c *Config) setServiceDefaults() string {
 	if c.Engine.SchemaCache.MemoryBudget == nil {
 		c.Engine.SchemaCache.MemoryBudget = new(toml.ByteSize(640 << 20))
+	}
+	if c.Engine.OpenTablesBudget == nil {
+		c.Engine.OpenTablesBudget = new(toml.ByteSize(512 << 20))
 	}
 	foundMachineHost := ""
 	if c.ListenAddress == "" {
