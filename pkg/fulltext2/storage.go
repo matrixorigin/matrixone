@@ -750,6 +750,7 @@ func loadTailSegmentsAfter(sqlproc *sqlexec.SqlProcess, cfg TableConfig, after i
 				return nil, nil, 0, derr
 			}
 			seg.Recency = f.ChunkId
+			seg.isTail = true
 			segs = append(segs, seg)
 		case nDeletes > 0:
 			recs, derr := DecodeDeleteLog(records)
