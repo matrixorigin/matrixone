@@ -775,7 +775,15 @@ func TestTryFlushWatermarkPreservesRunningStage(t *testing.T) {
 		return executor.Result{AffectedRows: 1}, nil
 	}
 
+	// A known retirement must not abort the batch for unrelated live jobs.
+	job.dropAt = 1
 	flushed, err := job.tryFlushWatermark(context.Background(), nil, 0)
+	require.NoError(t, err)
+	require.False(t, flushed)
+	require.Empty(t, updateSQL)
+	job.dropAt = 0
+
+	flushed, err = job.tryFlushWatermark(context.Background(), nil, 0)
 	require.NoError(t, err)
 	require.True(t, flushed)
 	require.Contains(t, updateSQL, "job_status = JSON_SET(job_status, '$.LSN', 6, '$.Stage'")

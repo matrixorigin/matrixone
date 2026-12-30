@@ -227,7 +227,7 @@ func (jobEntry *JobEntry) tryFlushWatermark(
 	threshold time.Duration,
 ) (needFlush bool, err error) {
 	threshold = jobEntry.flushThreshold(threshold)
-	if jobEntry.state != ISCPJobState_Completed ||
+	if jobEntry.dropAt != 0 || jobEntry.state != ISCPJobState_Completed ||
 		jobEntry.watermark.Physical()-jobEntry.persistedWatermark.Physical() < threshold.Nanoseconds() {
 		return
 	}

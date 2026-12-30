@@ -871,7 +871,7 @@ func FlushStatus(
 	prevLSN uint64,
 ) (err error) {
 	return flushStatus(ctx, cnUUID, txn, tenantId, tableID, jobName, jobID, jobStatus,
-		watermark, state, prevLSN, state != ISCPJobState_Running)
+		watermark, state, prevLSN, true)
 }
 
 func flushStatus(
