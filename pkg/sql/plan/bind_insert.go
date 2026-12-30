@@ -4073,14 +4073,25 @@ func valuesUseLegacyIntegerCast(ctx context.Context, expr tree.Expr, target Type
 		return false
 	}
 	cast, ok := unwrapParenExpr(expr).(*tree.CastExpr)
-	if !ok || useExplicitCastOverload(ctx, cast.Type) {
+	if !ok {
 		return false
 	}
-	if _, ok := unwrapParenExpr(cast.Expr).(*tree.NumVal); !ok {
-		return false
+	for ok {
+		if useExplicitCastOverload(ctx, cast.Type) {
+			return false
+		}
+		castType, err := getTypeFromAst(ctx, cast.Type)
+		if err != nil || castType.Id != target.Id {
+			return false
+		}
+		expr = unwrapParenExpr(cast.Expr)
+		cast, ok = expr.(*tree.CastExpr)
 	}
-	castType, err := getTypeFromAst(ctx, cast.Type)
-	return err == nil && castType.Id == target.Id
+	if unary, ok := expr.(*tree.UnaryExpr); ok && (unary.Op == tree.UNARY_PLUS || unary.Op == tree.UNARY_MINUS) {
+		expr = unwrapParenExpr(unary.Expr)
+	}
+	_, ok = expr.(*tree.NumVal)
+	return ok
 }
 
 func (builder *QueryBuilder) buildValueScan(

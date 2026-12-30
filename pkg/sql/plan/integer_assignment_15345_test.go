@@ -176,7 +176,11 @@ func TestIntegerAssignment15345TinyIntOnePlan(t *testing.T) {
 }
 
 func TestIntegerAssignment15345ValuesExplicitCastContext(t *testing.T) {
-	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "SELECT (123.45::int), CAST(123.45 AS DECIMAL(10,2)), (123.45)", 1)
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+		"SELECT (123.45::int), CAST(123.45 AS DECIMAL(10,2)), (123.45), "+
+			"(123.45::int)::int, (-123.45)::int, (+123.45)::int, ((-123.45)::int)::int, "+
+			"CAST(300 AS BIGINT), CAST(300 AS SIGNED), CAST(300 AS UNSIGNED), 300, "+
+			"(123.45::bigint)::int, CAST(CAST(123.45 AS DECIMAL(10,2)) AS INT), (123.45+0)::int, (~123)::int", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
 	exprs := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
@@ -187,9 +191,14 @@ func TestIntegerAssignment15345ValuesExplicitCastContext(t *testing.T) {
 		typ := types.T_int32.ToType()
 		table := &TableDef{Name: "integer_target", Cols: []*ColDef{{Name: "v", Typ: makePlan2Type(&typ)}}, Name2ColIndex: map[string]int32{"v": 0}}
 		values := &tree.ValuesClause{}
-		for _, expr := range exprs {
+		for _, expr := range exprs[:7] {
 			values.Rows = append(values.Rows, tree.Exprs{expr.Expr})
 		}
+		for _, expr := range exprs[7:] {
+			require.False(t, valuesUseLegacyIntegerCast(t.Context(), expr.Expr, table.Cols[0].Typ), tree.String(expr.Expr, dialect.MYSQL))
+		}
+		require.False(t, valuesUseLegacyIntegerCast(t.Context(), exprs[8].Expr, Type{Id: int32(types.T_int64)}))
+		require.False(t, valuesUseLegacyIntegerCast(t.Context(), exprs[9].Expr, Type{Id: int32(types.T_uint64)}))
 		ctx := NewBindContext(builder, nil)
 		var root int32
 		if legacy {
@@ -201,16 +210,28 @@ func TestIntegerAssignment15345ValuesExplicitCastContext(t *testing.T) {
 			require.NoError(t, err)
 		}
 		data := builder.qry.Nodes[builder.qry.Nodes[root].Children[0]].RowsetData.Cols[0].Data
-		require.Len(t, data, 3)
+		require.Len(t, data, 7)
 		cast := data[0].Expr.GetF()
 		require.Equal(t, "cast", cast.GetFunc().GetObjName())
 		inner := cast.Args[0].GetF()
 		require.Equal(t, "cast", inner.GetFunc().GetObjName())
 		require.Equal(t, "123.45", inner.Args[0].GetLit().GetSval())
-		for _, cell := range data[1:] {
+		for _, cell := range data[1:3] {
 			assignment := cell.Expr.GetF()
 			require.Equal(t, "cast_ignore", assignment.GetFunc().GetObjName())
 			require.True(t, types.T(assignment.Args[0].Typ.Id).IsDecimal())
+		}
+		for i, cell := range data[3:] {
+			ast := exprs[i+3].Expr
+			t.Run(tree.String(ast, dialect.MYSQL), func(t *testing.T) {
+				// The target-typed binder preserves legacy lexical conversion.
+				binder := NewDefaultBinder(builder.GetContext(), builder, nil, table.Cols[0].Typ, nil)
+				want, err := binder.BindExpr(ast, 0, true)
+				require.NoError(t, err)
+				want, err = builder.forceAssignmentCastExpr(want, table.Cols[0].Typ, true)
+				require.NoError(t, err)
+				require.Equal(t, want, cell.Expr)
+			})
 		}
 	}
 }
