@@ -91,7 +91,7 @@ func run(args []string, env environment) error {
 	fs.IntVar(&cfg.tables, "tables", 100, "tables per database")
 	fs.IntVar(&cfg.indexes, "indexes", 2, "secondary indexes per table: 0, 1 or 2")
 	fs.IntVar(&cfg.rows, "rows", 10, "rows inserted into each table by create")
-	fs.IntVar(&cfg.filled, "filled-tables", 0, "tables per database that get rows; 0 means all")
+	fs.IntVar(&cfg.filled, "filled-tables", 0, "tables per database that get rows; 0 means all. Every second table that a session uses is one of them")
 	fs.IntVar(&cfg.sessions, "sessions", 1000, "concurrent sessions (create: concurrent DDL sessions)")
 	fs.IntVar(&cfg.hotSessions, "hot-sessions", 0, "extra sessions that stay on one set of tables, to measure isolation")
 	fs.IntVar(&cfg.tablesPerVisit, "visit-tables", 5, "tables used before a session moves to another account")

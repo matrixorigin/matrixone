@@ -52,6 +52,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
 | 7.3 | Small objects: fragmentation of the heap, and 23% of the CPU of a busy CN for garbage collection | | open |
+| 7.4 | TN: a load that fills many small tables is faster than the flush of their rows | | open |
 
 Update this table in every PR that belongs to the plan. After each phase, run a short stress test. Bugs that it finds are fixed in `main` and in `4.2-dev`. A phase may be split further when it starts.
 
@@ -405,6 +406,8 @@ At the end of a load of 90 s with 530 accounts, a CN had 2.9 GB of resident memo
 - There are 6 million live objects with 175 bytes on average, mostly definitions of tables and rows of the tables in use.
 - A busy CN allocates 354 MiB in 3.6 million objects per second, mostly to plan and run statements. Garbage collection takes 23% of its CPU. A lower limit for the heap would cost more CPU, so fewer allocations may be better.
 
+A table with unflushed rows stays in the memory of the TN, with about 25 KiB per relation. 16 workers flush such tables, and each flush waits about 20 ms for the disk, so 750 relations are flushed per second. A load that creates and fills 450 tables with two indexes per second writes to 1,350, so the TN grew to 10 GB after 120,000 tables. `main` does the same. Flushing many small tables together, or a limit that slows down the writers, would help.
+
 ### Not part of this work
 
 The two preallocated buffers (187 MiB and 92 MiB) do not scale with tables and deserve a separate small fix. Go heap settings are unchanged.
@@ -440,7 +443,7 @@ What must stay true:
 
 **Data.** 10,000 accounts, each with 10 databases of 100 tables: 10M tables. Every table has 10 columns, a primary key (int, string, (int, string) or (string, string)), two secondary indexes, and 10 rows. Each index is a table, so the catalog holds 30M relations, plus the system tables of each account.
 
-Rows are only in the first 10 tables of each database (`-filled-tables 10`). Each table with rows has 3 small files, one per relation, so with rows in all tables the local disk would hold 30M files of 4 KiB in one directory, more than ext4 can index. The run at 1M tables has rows in all of them.
+Rows are only in the first 10 tables of each database (`-filled-tables 10`). Each table with rows has 3 small files, one per relation, so with rows in all tables the local disk would hold 30M files of 4 KiB in one directory, more than ext4 can index. Every second table that a session uses is one of them.
 
 **Load.** 1,000 concurrent sessions, half on each CN. Each session repeats:
 

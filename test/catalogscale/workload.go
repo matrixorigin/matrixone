@@ -225,6 +225,9 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 	}
 	for i := range w.tablesPerVisit {
 		t := tableRef{account, w.rnd.IntN(w.databases), w.rnd.IntN(w.tables)}
+		if i%2 == 1 {
+			t.table = w.rnd.IntN(w.filled)
+		}
 		if hot {
 			t.database, t.table = 0, i%w.tables
 		}
