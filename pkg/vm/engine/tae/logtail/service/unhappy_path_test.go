@@ -599,6 +599,32 @@ func TestCancelledSubscriptionRequestDoesNotRemainRegistered(t *testing.T) {
 	require.Equal(t, TableNotFound, session.Unregister(MarshalTableID(&table)))
 }
 
+// All requests of a CN come from one connection, so it must go on as soon as the
+// full queue has room.
+func TestSubscriptionWaitsOnlyWhileQueueIsFull(t *testing.T) {
+	server := newUnitLogtailServerWithStart(t, &controlledLogtailer{}, false)
+	stream := newCaptureStream(newCaptureSession())
+	subscribe := func(id uint64) error {
+		table := mockTable(1, id, 1)
+		return server.onSubscription(t.Context(), stream, &logtail.SubscribeRequest{Table: &table})
+	}
+	next := uint64(1)
+	for ; len(server.subReqChan) < cap(server.subReqChan); next++ {
+		require.NoError(t, subscribe(next))
+	}
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- subscribe(next) }()
+	time.Sleep(50 * time.Millisecond) // it finds the queue full
+	ctx, cancel := context.WithCancel(t.Context())
+	var worker sync.WaitGroup
+	worker.Go(func() { server.logtailPullWorker(ctx) })
+	t.Cleanup(func() { cancel(); worker.Wait() })
+	require.NoError(t, <-done)
+	require.Less(t, time.Since(start), 900*time.Millisecond, "it waited for the ticker")
+}
+
 func TestConcurrentSubscriptionGenerationLifecycle(t *testing.T) {
 	transport := newCaptureSession()
 	session := NewSession(
