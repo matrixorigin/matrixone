@@ -52,7 +52,8 @@ func (hb *HashmapBuilder) buildLookupRuns(proc *process.Process, itr hashmap.Ite
 			return false, err
 		}
 		v := b.Vecs[col]
-		if v.GetType().Oid != types.T_int64 || v.IsConst() || v.HasNull() || v.Length() != b.RowCount() || b.RowCount() == 0 {
+		if v.GetType().Oid != types.T_int64 || v.IsConst() || v.IsDict() || v.HasNull() ||
+			v.Length() != b.RowCount() || b.RowCount() == 0 {
 			return false, nil
 		}
 		if i == 0 || i == len(bats)/2 || i == len(bats)-1 {

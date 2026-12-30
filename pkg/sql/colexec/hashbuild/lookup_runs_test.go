@@ -24,12 +24,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
-func lookupRunInput(t testing.TB, keys []int64, nullRow int, limit uint64) (*HashBuild, *process.Process) {
+func newLookupBuild(t testing.TB, limit uint64) (*HashBuild, *process.Process) {
 	t.Helper()
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	reg, err := mpool.NewAllocationAccountRegistry(1, 512)
@@ -50,9 +52,16 @@ func lookupRunInput(t testing.TB, keys []int64, nullRow int, limit uint64) (*Has
 	typ := types.T_int64.ToType()
 	require.NoError(t, hb.Prepare([]*plan.Expr{newExpr(0, typ)}, -1, -1, nil, proc))
 	op.SetFullLookup(true)
+	return op, proc
+}
+
+func lookupRunInput(t testing.TB, keys []int64, nullRow int, limit uint64) (*HashBuild, *process.Process) {
+	t.Helper()
+	op, proc := newLookupBuild(t, limit)
+	hb := &op.ctr.hashmapBuilder
 	input := batch.NewWithSize(1)
 	defer input.Clean(proc.Mp())
-	v := vector.NewVec(typ, proc.Mp())
+	v := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	input.SetVector(0, v)
 	require.NoError(t, vector.AppendFixedList(v, keys, nil, proc.Mp()))
 	if nullRow >= 0 {
@@ -62,6 +71,90 @@ func lookupRunInput(t testing.TB, keys []int64, nullRow int, limit uint64) (*Has
 	require.NoError(t, hb.CopyBuildBatch(input, proc))
 	hb.InputBatchRowCount = len(keys)
 	return op, proc
+}
+
+func publishLookupMap(t *testing.T, keys []int64, encoded, full bool) *message.JoinMap {
+	t.Helper()
+	op, proc := newLookupBuild(t, 16<<20)
+	op.SetFullLookup(full)
+	op.JoinMapTag, op.JoinMapRefCnt = 1, 1
+	proc.SetMessageBoard(message.NewMessageBoard())
+	hb := &op.ctr.hashmapBuilder
+	mp := proc.Mp()
+	typ := types.T_int64.ToType()
+	for start := 0; start < len(keys); start += colexec.DefaultBatchSize {
+		rows := keys[start:min(start+colexec.DefaultBatchSize, len(keys))]
+		input := batch.NewWithSize(1)
+		v := vector.NewVec(typ, mp)
+		input.SetVector(0, v)
+		require.NoError(t, vector.AppendFixedList(v, rows, nil, mp))
+		if encoded {
+			dict := vector.NewVec(typ, mp)
+			ok, err := vector.EncodeDict(dict, v, mp)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.True(t, dict.IsDict())
+			v.Free(mp)
+			input.SetVector(0, dict)
+		}
+		input.SetRowCount(len(rows))
+		err := hb.CopyBuildBatch(input, proc)
+		input.Clean(mp)
+		require.NoError(t, err)
+	}
+	// Both CloneTo (whole batches) and appendBatchRange (tail)
+	// copy the logical rows into flat destinations via UnionBatch.
+	for _, b := range hb.Batches.Buf {
+		require.False(t, b.Vecs[0].IsDict())
+		require.False(t, b.Vecs[0].IsConst())
+	}
+	hb.InputBatchRowCount = hb.Batches.RowCount()
+	require.NoError(t, hb.BuildHashmap(false, true, false, proc))
+	require.NoError(t, op.sendJoinMap(proc))
+	result, err := message.ReceiveJoinMapResult(op.JoinMapTag, false, 0, proc.GetMessageBoard(), proc.Ctx)
+	require.NoError(t, err)
+	require.True(t, result.IsSuccess())
+	jm := result.JoinMap()
+	require.NotNil(t, jm)
+	t.Cleanup(jm.Free)
+	return jm
+}
+
+func TestLookupRunPublishedMap(t *testing.T) {
+	const size = colexec.DefaultBatchSize
+	// Key 7 returns twice. Both 7 and -1 span a retained batch boundary.
+	keys := make([]int64, hashmap.HashMapSizeThreshHold+512)
+	for i := range keys {
+		switch {
+		case i >= size-128 && i < size+128:
+			keys[i] = -1
+		case i >= 2*size+128 && i < 3*size:
+			keys[i] = 42
+		default:
+			keys[i] = 7
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		keys []int64
+		dict bool
+	}{
+		{"recurring", keys, false},
+		{"dictionary", keys, true},
+		{"one group", make([]int64, len(keys)), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := publishLookupMap(t, tc.keys, tc.dict, false)
+			got := publishLookupMap(t, tc.keys, tc.dict, true)
+			require.Equal(t, int64(len(tc.keys)), want.GetRowCount())
+			require.Equal(t, want.GetRowCount(), got.GetRowCount())
+			require.Equal(t, want.HasNullKey(), got.HasNullKey())
+			require.Equal(t, want.GetGroupCount(), got.GetGroupCount())
+			for k := range want.GetGroupCount() {
+				require.Equal(t, want.GetSels(k), got.GetSels(k))
+			}
+		})
+	}
 }
 
 func TestLookupRuns(t *testing.T) {
