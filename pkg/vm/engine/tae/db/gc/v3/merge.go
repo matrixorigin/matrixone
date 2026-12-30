@@ -17,6 +17,7 @@ package gc
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -109,11 +110,34 @@ func MergeCheckpoint(
 		return
 	}
 
-	newFiles = append(newFiles, files...)
+	// Sync transfers the data files and their range index to this merge.
+	files = append(files, location.Name().String())
+	start := ckpEntries[0].GetStart()
+	name := ioutil.EncodeCompactCKPMetadataFullName(start, *end)
+	if err = writeCompactedMeta(ctx, fs, name, start, *end, location); err != nil {
+		if cleanupErr := cleanupFailedMerge(ctx, fs, name, files, err); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+		return nil, nil, nil, err
+	}
+	_, tsFile := ioutil.TryDecodeTSRangeFile(name)
+	client.AddCheckpointMetaFile(tsFile.GetName())
+	checkpointEntry = checkpoint.NewCheckpointEntry("", start, *end, checkpoint.ET_Compacted)
+	checkpointEntry.SetLocation(location, location)
+	checkpointEntry.SetLSN(ckpEntries[len(ckpEntries)-1].LSN(), ckpEntries[len(ckpEntries)-1].GetTruncateLsn())
+	checkpointEntry.SetState(checkpoint.ST_Finished)
+	checkpointEntry.SetVersion(logtail.CheckpointCurrentVersion)
+	newFiles = append(files, name)
+	return
+}
+
+func writeCompactedMeta(
+	ctx context.Context, fs fileservice.FileService, name string, start, end types.TS, location objectio.Location,
+) error {
 	bat := makeBatchFromSchema(checkpoint.CheckpointSchema)
 	var cptLocation objectio.LocationSlice
-	bat.GetVectorByName(checkpoint.CheckpointAttr_StartTS).Append(ckpEntries[0].GetStart(), false)
-	bat.GetVectorByName(checkpoint.CheckpointAttr_EndTS).Append(*end, false)
+	bat.GetVectorByName(checkpoint.CheckpointAttr_StartTS).Append(start, false)
+	bat.GetVectorByName(checkpoint.CheckpointAttr_EndTS).Append(end, false)
 	bat.GetVectorByName(checkpoint.CheckpointAttr_MetaLocation).Append([]byte(location), false)
 	bat.GetVectorByName(checkpoint.CheckpointAttr_EntryType).Append(false, false)
 	bat.GetVectorByName(checkpoint.CheckpointAttr_Version).Append(logtail.CheckpointCurrentVersion, false)
@@ -123,29 +147,34 @@ func MergeCheckpoint(
 	bat.GetVectorByName(checkpoint.CheckpointAttr_Type).Append(int8(checkpoint.ET_Compacted), false)
 	bat.GetVectorByName(checkpoint.CheckpointAttr_TableIDLocation).Append([]byte(cptLocation), false)
 	defer bat.Close()
-	name := ioutil.EncodeCompactCKPMetadataFullName(ckpEntries[0].GetStart(), *end)
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, name, fs)
 	if err != nil {
-		return
+		return err
 	}
 	if _, err = writer.Write(containers.ToCNBatch(bat)); err != nil {
-		return
+		return err
 	}
+	policy := fileservice.GetFileServicePolicy(ctx) | fileservice.ReportAmbiguousWrites
+	_, err = writer.WriteEnd(fileservice.WithFileServicePolicy(ctx, policy))
+	return err
+}
 
-	// TODO: checkpoint entry should maintain the location
-	_, err = writer.WriteEnd(ctx)
-	if err != nil {
-		return
+// A late PUT can publish the manifest after a negative Stat. Keep its files,
+// as well as those of a visible manifest or one we cannot inspect.
+func cleanupFailedMerge(ctx context.Context, fs fileservice.FileService, name string, files []string, cause error) error {
+	if errors.Is(cause, fileservice.ErrWriteOutcomeUnknown) {
+		return nil
 	}
-	_, tsFile := ioutil.TryDecodeTSRangeFile(name)
-	client.AddCheckpointMetaFile(tsFile.GetName())
-	checkpointEntry = checkpoint.NewCheckpointEntry("", ckpEntries[0].GetStart(), *end, checkpoint.ET_Compacted)
-	checkpointEntry.SetLocation(location, location)
-	checkpointEntry.SetLSN(ckpEntries[len(ckpEntries)-1].LSN(), ckpEntries[len(ckpEntries)-1].GetTruncateLsn())
-	checkpointEntry.SetState(checkpoint.ST_Finished)
-	checkpointEntry.SetVersion(logtail.CheckpointCurrentVersion)
-	newFiles = append(newFiles, name)
-	return
+	ctx = context.WithoutCancel(ctx)
+	statCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	_, err := fs.StatFile(statCtx, name)
+	cancel()
+	if !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+		return err
+	}
+	policy := fileservice.GetFileServicePolicy(ctx) | fileservice.ReportDeleteErrors
+	_, err = ioutil.DeleteUnpublishedObjects(fileservice.WithFileServicePolicy(ctx, policy), fs, files...)
+	return err
 }
 
 func makeBatchFromSchema(schema *catalog.Schema) *containers.Batch {

@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -105,11 +106,12 @@ func TestMergeCheckpointStreamsRetainedRows(t *testing.T) {
 	require.Zero(t, runner.published)
 
 	var batches []int
-	_, _, out, err = MergeCheckpoint(ctx, "retry", "", []*checkpoint.CheckpointEntry{entry},
+	_, files, out, err := MergeCheckpoint(ctx, "retry", "", []*checkpoint.CheckpointEntry{entry},
 		&filter, &end, runner, mp, fs, func(b *batch.Batch) { batches = append(batches, b.RowCount()) })
 	require.NoError(t, err)
 	require.Equal(t, []int{1, 1}, batches)
 	require.Equal(t, 1, runner.published)
+	require.Contains(t, files, out.GetLocation().Name().String())
 	reader, err := logtail.GetCheckpointReader(ctx, "", fs, out.GetLocation(), out.GetVersion())
 	require.NoError(t, err)
 	var tables []uint64
@@ -120,4 +122,86 @@ func TestMergeCheckpointStreamsRetainedRows(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.ElementsMatch(t, []uint64{42, 43}, tables)
+
+	failure := errors.New("metadata write failed")
+	statErr := errors.New("stat failed")
+	deleteErr := errors.New("delete failed")
+	for i, tc := range []struct {
+		name                         string
+		writeErr, statErr, deleteErr error
+		publish, keep                bool
+	}{
+		{name: "unpublished", writeErr: failure},
+		{name: "lost reply", writeErr: failure, publish: true, keep: true},
+		{name: "pending remote write", writeErr: fileservice.ErrWriteOutcomeUnknown, keep: true},
+		{name: "unknown visibility", writeErr: failure, statErr: statErr, keep: true},
+		{name: "cleanup failed", writeErr: failure, deleteErr: deleteErr, keep: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			until := types.BuildTS(int64(3+i), 0)
+			fault := &mergeFailureFS{
+				FileService: fs, manifest: ioutil.EncodeCompactCKPMetadataFullName(start, until),
+				writeErr: tc.writeErr, statErr: tc.statErr, deleteErr: tc.deleteErr, publish: tc.publish,
+			}
+			r := new(mergeMetaRecorder)
+			_, _, result, err := MergeCheckpoint(ctx, "fault", "", []*checkpoint.CheckpointEntry{entry},
+				&filter, &until, r, mp, fault, func(*batch.Batch) {})
+			require.ErrorIs(t, err, tc.writeErr)
+			if tc.statErr != nil {
+				require.ErrorIs(t, err, tc.statErr)
+			}
+			if tc.deleteErr != nil {
+				require.ErrorIs(t, err, tc.deleteErr)
+			}
+			require.Nil(t, result)
+			require.Zero(t, r.published)
+			require.Len(t, fault.payload, 2) // Data object and table-range index.
+			for _, path := range fault.payload {
+				_, err = fs.StatFile(ctx, path)
+				if tc.keep {
+					require.NoError(t, err)
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+				}
+			}
+		})
+	}
+}
+
+type mergeFailureFS struct {
+	fileservice.FileService
+	manifest                     string
+	payload                      []string
+	writeErr, statErr, deleteErr error
+	publish                      bool
+}
+
+func (fs *mergeFailureFS) Write(ctx context.Context, v fileservice.IOVector) error {
+	if v.FilePath != fs.manifest {
+		fs.payload = append(fs.payload, v.FilePath)
+		return fs.FileService.Write(ctx, v)
+	}
+	if !fileservice.GetFileServicePolicy(ctx).Any(fileservice.ReportAmbiguousWrites) {
+		return errors.New("manifest write did not request remote outcome reporting")
+	}
+	if fs.publish {
+		if err := fs.FileService.Write(ctx, v); err != nil {
+			return err
+		}
+	}
+	return fs.writeErr
+}
+
+func (fs *mergeFailureFS) StatFile(ctx context.Context, path string) (*fileservice.DirEntry, error) {
+	if path == fs.manifest && fs.statErr != nil {
+		return nil, fs.statErr
+	}
+	return fs.FileService.StatFile(ctx, path)
+}
+
+func (fs *mergeFailureFS) Delete(ctx context.Context, files ...string) error {
+	if fs.deleteErr != nil {
+		return fs.deleteErr
+	}
+	return fs.FileService.Delete(ctx, files...)
 }
