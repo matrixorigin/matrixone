@@ -44,20 +44,14 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | planned |
 | **6** | **SQL ready within 1 s of a restart, and memory that grew with use** (before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
-<<<<<<< HEAD
 | 6.2 | Replay of a log with many changed tables; a CN notices at once that logtail is ready | #36936 | in review |
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
-| 6.5 | The lock service forgets tables that nobody locks | | planned |
+| 6.5 | The lock service forgets tables that nobody locks | #36937 | in review |
 | 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | in review |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
 | 7.3 | Small objects: fragmentation of the heap, and 23% of the CPU of a busy CN for garbage collection | | open |
-=======
-| 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
-| 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
-| 6.5 | The lock service forgets tables that nobody locks | #36937 | in review |
->>>>>>> 6bd5909bc6
 
 Update this table in every PR that belongs to the plan. After each phase, run a short stress test. Bugs that it finds are fixed in `main` and in `4.2-dev`. A phase may be split further when it starts.
 
