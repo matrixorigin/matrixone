@@ -50,7 +50,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
-| 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
+| 5.3 | Full run: 10,000 accounts, 10M tables, 31M relations | | done |
 | 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | done |
 | **6** | **SQL ready within 1 s of a restart, and memory that grew with use** (before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
@@ -71,6 +71,8 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 7.3 | Small objects: fragmentation of the heap, and 23% of the CPU of a busy CN for garbage collection | | open |
 | 7.4 | TN: a load that fills many small tables is faster than the flush of their rows | | open |
 | 7.5 | CN: the counter of a visible `AUTO_INCREMENT` column stays, about 1 KB per table that the CN created or inserted into. To drop it, a CN must first give back the values that it reserved | | open |
+| 7.6 | `SHOW ACCOUNTS` takes 38 s with 31M relations. The storage usage job runs it with a limit of one minute, and fails when the CN is busy | | open |
+| 7.7 | SQL ready within 1 s of a restart, with 31M relations | | open |
 
 Update this table in every PR that belongs to the plan. After each phase, run a short stress test. Bugs that it finds are fixed in `main` and in `4.2-dev`. A phase may be split further when it starts.
 
@@ -556,6 +558,33 @@ Result: 25 rounds with the same seed on `main` and on the branch of 3.8. In each
 | Data files 2 minutes after everything was dropped | 529 | 604 |
 
 Both log a few reads of missing files. They are deleted checkpoints that GC visits again, and no query sees them.
+
+**Full scale: 10M tables**
+
+10,000 accounts of 10 databases with 100 tables, each with two secondary indexes: 31.1M relations, 100 GB in 6.3M files. 1,000 sessions on two CNs, with a pause of 1 s between the rounds. TN, CNs, log service, proxy and clients share one machine with 24 cores and 64 GB. The run with 100 accounts has the same image, sessions and flags. One run each, after a cold restart.
+
+| | 10,000 accounts, 60 s | 100 accounts, 60 s | 10,000 accounts, 5 min | 100 accounts, 5 min | Limit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Errors and wrong results | 0 | 0 | 0 | 0 | 0 |
+| Connect, p50 / p99 | 24 / 48 ms | 8 / 35 ms | 29 / 137 ms | 10 / 33 ms | |
+| Connect + first query on a new account, p50 / p99 | 41 / 70 ms | 33 / 61 ms | 45 / 216 ms | 30 / 48 ms | p99 500 ms |
+| A cold first select adds, p50 / p99 | 7.7 / 23.5 ms | 3.3 / 17.8 ms | 6.6 / 40.7 ms | 3.2 / 11.7 ms | 10 / 50 ms |
+| Warm select by key, p50 / p99 | 1.3 / 5.3 ms | 1.1 / 4.4 ms | 1.3 / 8.7 ms | 1.1 / 5.4 ms | |
+| Warm insert, p50 / p99 | 3.4 / 14 ms | 6.7 / 18 ms | 8.4 / 31 ms | 7.7 / 23 ms | |
+| Statements per second (limited by the pause) | 576 | 576 | 912 | 914 | |
+| Live heap before, TN / CN1 / CN2 | 298 / 170 / 223 MiB | 337 / 82 / 160 MiB | 496 / 178 / 225 MiB | 302 / 87 / 121 MiB | |
+| Live heap after, TN / CN1 / CN2 | 443 / 557 / 728 MiB | 177 / 221 / 226 MiB | 1,142 / 943 / 1,419 MiB | 554 / 432 / 522 MiB | |
+| Peak RSS, TN / CN1 / CN2 | 1.8 / 3.9 / 3.6 GiB | 1.5 / 1.6 / 1.6 GiB | 3.8 / 5.3 / 6.2 GiB | 2.4 / 3.5 / 3.6 GiB | |
+
+What passes, and what does not:
+
+- *Latency and errors*: pass.
+- *Memory*: nothing grows with the number of tables that exist, and the servers together fit on the machine. But the CNs do need more than with 100 accounts, so "memory matches the run with 1% of the accounts" is not met. In CN2, 320 MB of the difference is the catalog cache, which stays within its budget of 640 MB; with 100 accounts there is less to cache. 340 MB is the list of the statistics job, which still had the tables that the load had changed (7.2).
+- *Restart*: not met (7.7). With a finished checkpoint, the TN opens in 1.3 s after the start of its container, and SQL is ready 0.9 to 2.0 s after all containers are up. With 13,000 changed tables in the log it takes 5 to 6 s, and in one of three restarts one CN took 18 s.
+
+The load created up to 600 tables per second with their indexes, and 422 on average over the last 6.4M tables. The TN then has all tables open that changed since the last checkpoint, about 100,000, and its RSS was 12 to 16 GB (7.1).
+
+GC does not run after a CN was killed or crashed, until an operator confirms that its old process is gone (#36125). In a load this shows as files that stay.
 
 **1M tables**
 
