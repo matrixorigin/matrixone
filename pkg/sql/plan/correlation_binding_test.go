@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -75,6 +76,64 @@ func TestDependentPreparedTypeEdges(t *testing.T) {
 				require.NoError(t, executed.GetQuery().ValidateCorrelation())
 				require.True(t, proto.Equal(original, prepared), "execution mutated the prepared template")
 			}
+		})
+	}
+}
+
+func TestQuantifiedOuterProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name, subquery string
+		dependent      bool
+	}{
+		{"outer column", "select o.n_regionkey from (select 7 as id) d", true},
+		{"mixed expression", "select o.n_regionkey + d.id from (select 7 as id) d", true},
+		{"inner column", "select d.id from (select 7 as id) d", false},
+		{"tableless", "select o.n_regionkey", false},
+		{"literal true", "select o.n_regionkey where true", false},
+		{"filter only", "select i.n_nationkey from nation i where i.n_regionkey = o.n_regionkey", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := mustPlanSQL(t, "select o.n_nationkey in ("+tc.subquery+") from nation o").GetQuery()
+			assertReachablePlanHasNoCorrelatedExpr(t, q)
+			if tc.dependent {
+				require.Len(t, q.GetCorrelation().GetPrograms(), 1)
+				require.Len(t, q.Correlation.Programs[0].InputTypes, 1)
+			} else {
+				require.Nil(t, q.Correlation)
+			}
+			require.NoError(t, q.ValidateCorrelation())
+		})
+	}
+}
+
+func TestQuantifiedOuterProjectionCollation(t *testing.T) {
+	for _, probe := range []string{"'BLUE'", "o.txt", "o.txt collate utf8mb4_bin"} {
+		t.Run(probe, func(t *testing.T) {
+			opt := newTestOptimizer(t)
+			registerMockV1IndexDDL(t, opt, 99007,
+				"create table labels (id int primary key, txt varchar(18) collate utf8mb4_unicode_ci)")
+			q := mustPlan(t, opt, "select "+probe+" in (select o.txt from (select 7) d) from labels o").GetQuery()
+			require.NotNil(t, q.Correlation)
+			require.NoError(t, q.ValidateCorrelation())
+		})
+	}
+}
+
+func TestQuantifiedOuterProjectionPreservesRestrictions(t *testing.T) {
+	for _, tc := range []struct {
+		name, expr string
+		code       uint16
+		message    string
+	}{
+		{"nested left operand", "(select 1) in (select o.n_regionkey from (select 7) d)",
+			moerr.ErrNotSupported, "a quantified subquery's left operand can't contain subquery"},
+		{"non-equality limit", "1 in (select o.n_regionkey from nation i where i.n_nationkey < o.n_nationkey limit 1)",
+			moerr.ErrNYI, "correlated LIMIT with non-equality predicates"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runOneStmt(newTestOptimizer(t), t, "select "+tc.expr+" from nation o")
+			require.ErrorContains(t, err, tc.message)
+			require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
 		})
 	}
 }
