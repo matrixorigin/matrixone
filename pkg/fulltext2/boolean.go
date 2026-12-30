@@ -882,11 +882,7 @@ func putMaxScratch(m *maxScratch, seen docBitset) {
 	}
 }
 
-// emitMax emits each seen document's MAX (0 when not scored) times the clause weight.
-func emitMax(m *maxScratch, seen docBitset, scored bool, w float32, emit func(int64, float32)) {
-	emitMaxUntil(m, seen, scored, w, nil, emit)
-}
-
+// emitMaxUntil emits each seen document's MAX (0 when not scored) times the clause weight.
 func emitMaxUntil(m *maxScratch, seen docBitset, scored bool, w float32, stop func() bool, emit func(int64, float32)) bool {
 	return seen.forEachUntil(stop, func(ord int) {
 		var sc float32

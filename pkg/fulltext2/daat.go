@@ -612,11 +612,6 @@ func (c *daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAl
 	return c.weight * s.scoreTerm(algo, float64(tf), state.idf[kind], d, avg), true
 }
 
-func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
-	res, _ := s.searchBooleanDAATUntil(q, algo, k, allow, gs, nil)
-	return res
-}
-
 func (s *Segment) searchBooleanDAATUntil(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats, stop func() bool) ([]Result, error) {
 	var streamDone <-chan struct{}
 	if stop == nil && gs != nil && gs.idx != nil && gs.idx.streamDone != nil {
@@ -654,10 +649,6 @@ func (s *Segment) scanBooleanDAATInto(q BoolQuery, algo ScoreAlgo, allow Members
 	s.scanBooleanDAATCore(q, algo, allow, gs, stop, dfStop, nil, func(ord int64, score float32) {
 		h.Push(segKey(si, ord), -score)
 	})
-}
-
-func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, offer func(int64, float32)) {
-	s.scanBooleanDAATUntil(q, algo, allow, gs, nil, offer)
 }
 
 func (s *Segment) scanBooleanDAATUntil(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, stop func() bool, offer func(int64, float32)) {

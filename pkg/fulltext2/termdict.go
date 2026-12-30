@@ -158,15 +158,10 @@ func (s *Segment) forEachPrefixPosting(prefix string, fn func(string, *termPosti
 	}
 }
 
-// forEachPrefixSource calls fn for every term starting with prefix whose postings
+// forEachPrefixSourceUntil calls fn for every term starting with prefix whose postings
 // pass validation, as forEachPrefixPosting does, without decoding block metadata.
-// The term bytes are valid only during fn.
-func (s *Segment) forEachPrefixSource(prefix string, fn func([]byte, termSource)) error {
-	return s.forEachPrefixSourceUntil(prefix, nil, fn)
-}
-
-// forEachPrefixSourceUntil is forEachPrefixSource that stops early with
-// errStreamStopped once stop (when non-nil) returns true.
+// The term bytes are valid only during fn. If stop returns true, the walk
+// returns errStreamStopped.
 func (s *Segment) forEachPrefixSourceUntil(prefix string, stop func() bool, fn func([]byte, termSource)) error {
 	if stop != nil && stop() {
 		return errStreamStopped
