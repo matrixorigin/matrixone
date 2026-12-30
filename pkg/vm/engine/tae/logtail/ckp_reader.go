@@ -835,7 +835,7 @@ func (reader *CKPReader) ConsumeCheckpointWithTableID(
 		}
 	} else {
 		return consumeCheckpointWithTableID(
-			ctx, forEachObject, reader.dataRanges, reader.tombstoneRanges, reader.tid, reader.mp, reader.fs,
+			ctx, forEachObject, reader.dataRanges, reader.tombstoneRanges, reader.tid, reader.fs,
 		)
 	}
 }
@@ -876,11 +876,10 @@ func consumeCheckpointWithTableID(
 	forEachObject func(ctx context.Context, fs fileservice.FileService, obj objectio.ObjectEntry, isTombstone bool) (err error),
 	dataRanges, tombstoneRanges []ckputil.TableRange,
 	tableID uint64,
-	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) (err error) {
 	if len(dataRanges) != 0 {
-		iter := ckputil.NewObjectIter(ctx, dataRanges, mp, fs)
+		iter := ckputil.NewObjectIter(ctx, dataRanges, fs)
 		defer iter.Close()
 		for {
 			ok, err := iter.Next()
@@ -897,7 +896,7 @@ func consumeCheckpointWithTableID(
 		}
 	}
 	if tombstoneRanges != nil {
-		iter := ckputil.NewObjectIter(ctx, tombstoneRanges, mp, fs)
+		iter := ckputil.NewObjectIter(ctx, tombstoneRanges, fs)
 		defer iter.Close()
 		for {
 			ok, err := iter.Next()
