@@ -386,6 +386,8 @@ type ViewData struct {
 	// Views without this marker retain the released POW error behavior.
 	PowerNullOnNonFinite bool `json:"power_null_on_non_finite,omitempty"`
 	RadixMagnitude       bool `json:"radix_magnitude,omitempty"`
+	// Marker-free definitions retain date-based PERIOD_ADD and PERIOD_DIFF.
+	NumericPeriod bool `json:"numeric_period,omitempty"`
 	// RequiredProtocolVersion records the minimum protocol needed to bind the
 	// persisted view expression on a local CN. It is a defense-in-depth marker;
 	// cluster admission remains the authoritative old-CN re-entry fence.

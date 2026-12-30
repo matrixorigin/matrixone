@@ -357,8 +357,7 @@ func (builder *QueryBuilder) buildSQLTableUdf(name string, udf *function.Udf, ct
 	builder.isForUpdate = false
 	defer func() { builder.isForUpdate = savedIsForUpdate }()
 	previous := builder.compCtx.GetContext()
-	builder.compCtx.SetContext(function.WithPersistedRadixBinding(
-		function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude))
+	builder.compCtx.SetContext(udf.SQLBodyContext(previous))
 	defer builder.compCtx.SetContext(previous)
 
 	nodeID, err := builder.bindSelect(sel, bodyCtx, false)

@@ -782,6 +782,24 @@ func getFunctionByName(
 	if r.fid == BINARY && LegacyBinaryForTableDump(ctx) {
 		check = fixedTypeMatch(f.Overloads[:1], args)
 	}
+	if r.fid == PERIOD_ADD || r.fid == PERIOD_DIFF {
+		switch binding := PeriodBindingFromContext(ctx); binding {
+		case periodBindingLegacyDefinition, PeriodBindingPreMain:
+			// Main already converted both operands to INT64 before the
+			// kernel changed. Only the execution slot differs.
+			if check.status == succeedMatched || check.status == succeedWithCast {
+				check.idx = 0
+			}
+		case PeriodBindingV42, PeriodBindingV42Dev:
+			// Both 4.2 registries used ordinary casts and the same seven
+			// physical signatures. #35113 moved new calls to the second set.
+			check = fixedTypeMatch(f.Overloads[:PeriodCurrentOverload], args)
+			if binding == PeriodBindingV42Dev &&
+				(check.status == succeedMatched || check.status == succeedWithCast) {
+				check.idx += int(PeriodCurrentOverload)
+			}
+		}
+	}
 	if legacyIntegerDecimalCoercions(ctx) {
 		check = legacyIntegerDecimalCheck(r.fid, args, check)
 	} else if LegacyDecimalIntermediatePrecision(ctx) {
@@ -1112,9 +1130,11 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 			return false
 		}
 	case PERIOD_ADD, PERIOD_DIFF:
-		// Both persisted and current PERIOD kernels can reject a numeric
-		// period even when both operands are non-NULL.
-		return false
+		// Only historical DUMP witnesses used the generic STRICT inference.
+		// Both kernels can reject a period even with non-NULL arguments.
+		if binding := PeriodBindingFromContext(ctx); binding != PeriodBindingV42 && binding != PeriodBindingPreMain {
+			return false
+		}
 	case LAST_DAY, WEEK, WEEKOFYEAR, WEEKDAY, YEARWEEK, DAYOFWEEK, DAYOFYEAR, DAYNAME, MONTHNAME, FROM_DAYS:
 		// Calendar calculations reject zero dates; FROM_DAYS rejects values
 		// above the representable calendar even when the input is NOT NULL.

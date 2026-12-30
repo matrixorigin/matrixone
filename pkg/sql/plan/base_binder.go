@@ -6691,12 +6691,12 @@ func bindFuncExprImplUdf(
 		// The call arguments already belong to the caller. Only the SQL body
 		// receives the UDF's persisted policy, including its child query binder.
 		caller := b.sysCtx
-		b.sysCtx = function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(caller, udf.LegacyPower), !udf.RadixMagnitude)
+		b.sysCtx = udf.SQLBodyContext(caller)
 		defer func() { b.sysCtx = caller }()
 		if b.builder != nil && b.builder.compCtx != nil {
 			cc := b.builder.compCtx
 			previous := cc.GetContext()
-			cc.SetContext(function.WithPersistedRadixBinding(function.WithPersistedPowerBinding(previous, udf.LegacyPower), !udf.RadixMagnitude))
+			cc.SetContext(udf.SQLBodyContext(previous))
 			defer cc.SetContext(previous)
 		}
 		if !queryBody {
@@ -6963,18 +6963,26 @@ func RewriteSQLUdfBodyPreservingArguments(body, sqlMode, targetDatabase string, 
 	return result.String(), nil
 }
 
-// SQLUdfBodyReferencesPower finds a possible POW call in the executable SQL.
+func SQLUdfBodyReferencesPower(body, sqlMode string) bool {
+	return sqlUdfBodyReferencesCall(body, sqlMode, "pow", "power")
+}
+
+func SQLUdfBodyReferencesPeriod(body, sqlMode string) bool {
+	return sqlUdfBodyReferencesCall(body, sqlMode, "period_add", "period_diff")
+}
+
 // The invocation scanner distinguishes quoted identifiers, literal strings,
 // and executable comments. Ambiguous identifier-plus-parenthesis syntax can
 // retain a marker; failing to mark a real call would change its semantics.
-func SQLUdfBodyReferencesPower(body, sqlMode string) bool {
-	if !strings.Contains(strings.ToLower(body), "pow") {
+func sqlUdfBodyReferencesCall(body, sqlMode, first, second string) bool {
+	lower := strings.ToLower(body)
+	if !strings.Contains(lower, first) && !strings.Contains(lower, second) {
 		return false
 	}
 	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
 	defer mysqlparser.PutScanner(scanner)
 	previousToken := 0
-	powerName := false
+	callName := false
 	started := false
 	for {
 		lastToken := previousToken
@@ -6989,15 +6997,15 @@ func SQLUdfBodyReferencesPower(body, sqlMode string) bool {
 			}
 			return false
 		case '(':
-			if powerName {
+			if callName {
 				return true
 			}
 		}
 		started = true
 		// WITH [RECURSIVE] introduces a CTE declaration, whose leading
 		// identifier can be followed by a parenthesized column list.
-		powerName = token == mysqlparser.ID && lastToken != '.' && lastToken != mysqlparser.WITH && lastToken != mysqlparser.RECURSIVE &&
-			(strings.EqualFold(name, "pow") || strings.EqualFold(name, "power"))
+		callName = token == mysqlparser.ID && lastToken != '.' && lastToken != mysqlparser.WITH && lastToken != mysqlparser.RECURSIVE &&
+			(strings.EqualFold(name, first) || strings.EqualFold(name, second))
 	}
 }
 
@@ -9547,6 +9555,7 @@ func rebindFuncExprImplByPlanExpr(
 	allowInternalFunctionArgs bool,
 ) (*Expr, error) {
 	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
+	ctx = function.WithBoundPeriodBinding(ctx, original.GetFunc().GetObj())
 	ctx = function.WithBoundTrimBinding(ctx, original.GetFunc().GetObj())
 	bound, err := bindFuncExprImplByPlanExpr(
 		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs, nil)

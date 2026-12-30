@@ -155,3 +155,21 @@ func TestReleasedPeriodOverloads(t *testing.T) {
 		})
 	}
 }
+
+func TestPeriodR2BoundaryKernels(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	i64 := types.T_int64.ToType()
+	left := NewFunctionTestInput(i64, []int64{101, 9912, 202312, 999912, 200013}, nil)
+	right := NewFunctionTestInput(i64, []int64{1, 1, 1, 1, 1}, nil)
+	checkFunction(t, proc, legacyPeriodAdd, NewFunctionTestResult(i64, false, []int64{200102, 200001, 202401, 0, 0}, []bool{false, false, false, true, true}), left, right)
+	checkFunction(t, proc, PeriodAdd, NewFunctionTestResult(i64, false, []int64{0}, nil), NewFunctionTestInput(i64, []int64{1}, nil), NewFunctionTestInput(i64, []int64{-24000}, nil))
+
+	// A malformed persisted physical input must fail before evaluating rows.
+	bad := testutil.MakeInt32Vector([]int32{1}, nil, proc.Mp())
+	defer bad.Free(proc.Mp())
+	valid := testutil.MakeInt64Vector([]int64{1}, nil, proc.Mp())
+	defer valid.Free(proc.Mp())
+	for _, args := range [][]*vector.Vector{{bad, valid}, {valid, bad}} {
+		require.ErrorContains(t, PeriodAdd(args, nil, proc, 0), "period operand")
+	}
+}

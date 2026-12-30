@@ -237,6 +237,7 @@ func inferViewColumns(
 			previous = stored.CompilerContext.GetContext()
 		}
 		binding := function.WithPersistedRadixBinding(previous, hasStoredDefinition && !stored.radixMagnitude)
+		binding = function.WithPersistedPeriodBinding(binding, hasStoredDefinition && !stored.numericPeriod)
 		if hasStoredDefinition {
 			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
 			// The definition's own generation preserves its binding ambient:
@@ -430,8 +431,10 @@ func genViewTableDef(
 	forAuthoring bool,
 ) (*plan.TableDef, error) {
 	radixMagnitude := true
+	numericPeriod := true
 	if stored, ok := ctx.(*viewRegenerationContext); ok {
 		radixMagnitude = stored.radixMagnitude
+		numericPeriod = stored.numericPeriod
 	}
 	inferred, err := inferViewColumns(ctx, stmt, colNames, viewDatabase, viewName, forAuthoring)
 	if err != nil {
@@ -493,6 +496,7 @@ func genViewTableDef(
 		Dependencies:            inferred.dependencies,
 		PowerNullOnNonFinite:    true,
 		RadixMagnitude:          radixMagnitude,
+		NumericPeriod:           numericPeriod,
 		RequiredProtocolVersion: persistedRequiredProtocol,
 		// Fresh authoring (CREATE/ALTER/CREATE-OR-REPLACE and restore) always
 		// stamps the current CTE lexical generation; only definitions written

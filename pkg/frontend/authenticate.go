@@ -13189,7 +13189,11 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 // Calls to other SQL functions bind with the callee's own persisted policy.
 func encodeSQLUdfDefinitionBody(body, sqlMode string) string {
 	radix := plan2.SQLBodyReferencesRadix(body, sqlMode)
-	if plan2.SQLUdfBodyReferencesPower(body, sqlMode) {
+	power := plan2.SQLUdfBodyReferencesPower(body, sqlMode)
+	if plan2.SQLUdfBodyReferencesPeriod(body, sqlMode) {
+		body = function.EncodeSQLPeriodBody(body)
+	}
+	if power {
 		body = function.EncodeSQLUdfBody(body)
 	}
 	return function.EncodeSQLRadixBody(body, radix)

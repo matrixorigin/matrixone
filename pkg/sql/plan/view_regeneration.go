@@ -74,6 +74,7 @@ type viewRegenerationContext struct {
 	lowerCaseTableNames             int64
 	powerNullOnNonFinite            bool
 	radixMagnitude                  bool
+	numericPeriod                   bool
 	publishedViewSource             PublishedViewSource
 	publishedViewSubscription       *SubscriptionMeta
 	publishedViewInPublisherCatalog bool
@@ -336,6 +337,7 @@ func parsePersistedViewDefinition(
 		lowerCaseTableNames:  lowerCaseTableNames,
 		powerNullOnNonFinite: viewData.PowerNullOnNonFinite,
 		radixMagnitude:       viewData.RadixMagnitude,
+		numericPeriod:        viewData.NumericPeriod,
 		legacyCTEScope:       viewData.CTEScopeProtocol == nil,
 	}
 	regenerationCtx.restoredLegacy = restoredViewDefinition{

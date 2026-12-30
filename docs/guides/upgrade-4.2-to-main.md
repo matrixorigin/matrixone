@@ -195,6 +195,19 @@ checksums. Differences in historical schema rendering can prevent a match,
 for example when a MEDIUMINT column rendered as INT in the release hash.
 Ambiguous expression bindings or column scope cause the restore to fail.
 
+For a v1 table with `PERIOD_ADD` or `PERIOD_DIFF` in a generated column,
+CHECK constraint or expression default, use the verified release and
+manifest checksum above. The SQL alone cannot establish which arithmetic
+produced the archived rows. An unqualified restore rejects this ambiguity
+with error 20301. A new dump records the bound expressions in a v3 archive.
+
+After a shutdown upgrade, retained expressions, views and SQL functions
+keep the earlier PERIOD behavior. For example, `PERIOD_ADD(999912, 1)`
+returns NULL in an old definition and 1000001 in a new definition.
+Replacing a view or function explicitly selects the current behavior.
+If COPY cannot preserve the stored operand types without loss, redefine
+the affected expression explicitly after checking the expected row values.
+
 For an archive with uncertain provenance, recover an authoritative source
 copy. Upgrade that copy to a version that writes bound dumps, then export a
 new archive.

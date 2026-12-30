@@ -18,6 +18,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -29,11 +31,34 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestAlterCopyWidensLegacyPeriodCheckAndGeneratedColumn(t *testing.T) {
+type periodWire struct {
+	ctx      context.Context
+	conn     *sql.Conn
+	svc      cnservice.Service
+	database string
+}
+
+func (w periodWire) exec(t *testing.T, q string) {
+	t.Helper()
+	_, err := w.conn.ExecContext(w.ctx, q)
+	require.NoError(t, err, q)
+}
+
+func (w periodWire) value(t *testing.T, q string, want sql.NullInt64) {
+	t.Helper()
+	var got sql.NullInt64
+	require.NoError(t, w.conn.QueryRowContext(w.ctx, q).Scan(&got), q)
+	require.Equal(t, want, got, q)
+}
+
+func runPeriodWire(t *testing.T, database string, run func(periodWire)) {
+	t.Helper()
 	defer func() { require.NoError(t, CloseBaseClusterTests()) }()
 	RunBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
@@ -48,12 +73,8 @@ func TestAlterCopyWidensLegacyPeriodCheckAndGeneratedColumn(t *testing.T) {
 		require.NoError(t, err)
 		defer conn.Close()
 
-		const database = "issue_34586_period_alter_copy"
-		exec := func(q string) {
-			t.Helper()
-			_, err := conn.ExecContext(ctx, q)
-			require.NoError(t, err, q)
-		}
+		w := periodWire{ctx: ctx, conn: conn, svc: cn.RawService().(cnservice.Service), database: database}
+		exec := func(q string) { t.Helper(); w.exec(t, q) }
 		exec("DROP DATABASE IF EXISTS " + database)
 		exec("CREATE DATABASE " + database)
 		defer func() {
@@ -65,6 +86,14 @@ func TestAlterCopyWidensLegacyPeriodCheckAndGeneratedColumn(t *testing.T) {
 			}
 		}()
 		exec("USE " + database)
+		run(w)
+	})
+}
+
+func TestAlterCopyWidensLegacyPeriodCheckAndGeneratedColumn(t *testing.T) {
+	runPeriodWire(t, "issue_34586_period_alter_copy", func(w periodWire) {
+		ctx, conn := w.ctx, w.conn
+		exec := func(q string) { t.Helper(); w.exec(t, q) }
 
 		// Exercise fresh SQL independently from the fixture that preserves the historical IDs.
 		for _, tc := range []struct {
@@ -90,8 +119,8 @@ func TestAlterCopyWidensLegacyPeriodCheckAndGeneratedColumn(t *testing.T) {
 		}
 
 		t.Run("invalid non-null column", func(t *testing.T) {
-			exec("CREATE TABLE period_nn(p BIGINT NOT NULL)")
-			exec("INSERT INTO period_nn VALUES (202400), (9912)")
+			w.exec(t, "CREATE TABLE period_nn(p BIGINT NOT NULL)")
+			w.exec(t, "INSERT INTO period_nn VALUES (202400), (9912)")
 			var count int64
 			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM period_nn WHERE PERIOD_DIFF(p,1) IS NULL").Scan(&count))
 			require.Equal(t, int64(1), count)
@@ -165,16 +194,7 @@ func TestAlterCopyWidensLegacyPeriodCheckAndGeneratedColumn(t *testing.T) {
 			},
 		}
 
-		internal := cn.RawService().(cnservice.Service).GetSQLExecutor()
-		res, err := internal.Exec(
-			plan2.WithPersistedDDLReplay(defines.AttachAccountId(ctx, 0), legacySource, legacySource),
-			fmt.Sprintf(ddlFmt, "legacy_t", "chk_period"),
-			executor.Options{}.
-				WithDatabase(database).
-				WithWaitCommittedLogApplied(),
-		)
-		require.NoError(t, err)
-		res.Close()
+		w.seed(t, plan2.WithPersistedDDLReplay(ctx, legacySource, legacySource), fmt.Sprintf(ddlFmt, "legacy_t", "chk_period"))
 
 		queryG := func(table string, id int) int64 {
 			t.Helper()
@@ -202,10 +222,11 @@ func TestAlterCopyWidensLegacyPeriodCheckAndGeneratedColumn(t *testing.T) {
 		expectCheckRejection("INSERT INTO legacy_t (id, p) VALUES (2, 1)")
 		exec("INSERT INTO legacy_t (id, p) VALUES (3, 200003)")
 		require.Equal(t, int64(2), queryG("legacy_t", 3))
+		require.Equal(t, int64(1), queryG("legacy_t", 1))
 
-		// Signed-to-unsigned COPY change INT/BIGINT -> BIGINT UNSIGNED (legacy family)
-		// must also preserve legacy PERIOD_DIFF semantics.
-		exec("ALTER TABLE legacy_t CHANGE COLUMN p p BIGINT UNSIGNED, ALGORITHM=COPY")
+		// Refuse a domain that no longer fits the retained signed argument.
+		_, err := conn.ExecContext(ctx, "ALTER TABLE legacy_t CHANGE COLUMN p p BIGINT UNSIGNED, ALGORITHM=COPY")
+		require.ErrorContains(t, err, "stored PERIOD overload")
 		expectCheckRejection("INSERT INTO legacy_t (id, p) VALUES (4, 1)")
 		exec("INSERT INTO legacy_t (id, p) VALUES (5, 200004)")
 		require.Equal(t, int64(3), queryG("legacy_t", 5))
@@ -217,5 +238,188 @@ func TestAlterCopyWidensLegacyPeriodCheckAndGeneratedColumn(t *testing.T) {
 		exec("ALTER TABLE fresh_t CHANGE COLUMN p p BIGINT, ALGORITHM=COPY")
 		exec("INSERT INTO fresh_t (id, p) VALUES (2, 1)")
 		require.Equal(t, int64(0), queryG("fresh_t", 2))
+	})
+}
+
+func (w periodWire) seed(t *testing.T, ctx context.Context, sql string) {
+	t.Helper()
+	res, err := w.svc.GetSQLExecutor().Exec(defines.AttachAccountId(ctx, 0), sql,
+		executor.Options{}.WithDatabase(w.database).WithWaitCommittedLogApplied())
+	require.NoError(t, err, sql)
+	res.Close()
+}
+
+// Install the pre-change main shape. Keep the real binder's integer conversion,
+// DEFAULT expansion and sibling operators; change only the PERIOD dispatch IDs.
+// All PERIOD calls in these fixtures have a nullable column argument.
+func (w periodWire) legacyTable(t *testing.T, name, columns string) {
+	t.Helper()
+	ctx := defines.AttachAccountId(w.ctx, 0)
+	const seed = "period_template"
+	w.exec(t, "CREATE TABLE "+seed+columns)
+	var def *plan.TableDef
+	err := w.svc.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
+		db, err := w.svc.GetEngine().Database(ctx, w.database, tx.Txn())
+		if err != nil {
+			return err
+		}
+		rel, err := db.Relation(ctx, seed, nil)
+		if err != nil {
+			return err
+		}
+		def = rel.CopyTableDef(ctx)
+		return nil
+	}, executor.Options{}.WithDatabase(w.database))
+	require.NoError(t, err)
+	require.NotNil(t, def)
+	w.exec(t, "DROP TABLE "+seed)
+	def.Name = name
+	changed := 0
+	legacy := func(expr *plan.Expr) {
+		t.Helper()
+		require.NoError(t, plan.VisitExprTree(expr, func(node *plan.Expr) error {
+			f := node.GetF()
+			if f != nil && function.IsPeriodOverload(f.GetFunc().GetObj()) {
+				id, slot := function.DecodeOverloadID(f.Func.Obj)
+				require.EqualValues(t, 7, slot)
+				f.Func.Obj = function.EncodeOverloadID(id, 0)
+				changed++
+			}
+			return nil
+		}))
+	}
+	for _, col := range def.Cols {
+		legacy(col.GetDefault().GetExpr())
+		legacy(col.GetGeneratedCol().GetExpr())
+	}
+	for _, check := range def.Checks {
+		legacy(check.Check)
+	}
+	require.Positive(t, changed)
+	w.seed(t, plan2.WithPersistedDDLReplay(ctx, def, def), "CREATE TABLE "+name+columns)
+}
+
+func TestPeriodR2Wire(t *testing.T) {
+	runPeriodWire(t, "issue_34586_period_replay", func(w periodWire) {
+		null := sql.NullInt64{}
+		numeric := sql.NullInt64{Int64: 1000001, Valid: true}
+		const columns = "(id INT PRIMARY KEY, p INT, g BIGINT AS (PERIOD_ADD(p, 1)) STORED)"
+		for _, table := range []string{"fresh_t", "legacy_t"} {
+			t.Run("dump_after_widening_"+table, func(t *testing.T) {
+				want := numeric
+				if table == "legacy_t" {
+					w.legacyTable(t, table, columns)
+					want = null
+				} else {
+					w.exec(t, "CREATE TABLE "+table+columns)
+				}
+				w.exec(t, "INSERT INTO "+table+"(id,p) VALUES (1,999912)")
+				w.value(t, "SELECT g FROM "+table+" WHERE id=1", want)
+				w.exec(t, "ALTER TABLE "+table+" MODIFY p BIGINT, ALGORITHM=COPY")
+				w.exec(t, "INSERT INTO "+table+"(id,p) VALUES (2,999912)")
+				for _, id := range []string{"1", "2"} {
+					w.value(t, "SELECT g FROM "+table+" WHERE id="+id, want)
+				}
+
+				// DUMP verifies the actual post-COPY tree against the SQL origin.
+				// Wait for the flushed objects to be visible to the dumping CN.
+				w.exec(t, "SELECT mo_ctl('dn','flush','"+w.database+"."+table+"')")
+				barrier, ok := w.svc.GetEngine().(engine.LogtailReadBarrier)
+				require.True(t, ok)
+				frontier, err := barrier.AcquireLogtailReadBarrier(w.ctx)
+				require.NoError(t, err)
+				require.False(t, frontier.IsEmpty())
+				path := t.TempDir()
+				w.exec(t, "DUMP TABLE "+table+" TO '"+path+"'")
+				data, err := os.ReadFile(filepath.Join(path, "manifest.json"))
+				require.NoError(t, err)
+				var manifest struct {
+					Version int    `json:"version"`
+					Bound   []byte `json:"bound_expressions"`
+				}
+				require.NoError(t, json.Unmarshal(data, &manifest))
+				require.Equal(t, 3, manifest.Version)
+				require.NotEmpty(t, manifest.Bound)
+				target := "restored_" + table
+				w.exec(t, "LOAD TABLE "+target+" FROM '"+path+"'")
+				w.exec(t, "INSERT INTO "+target+"(id,p) VALUES (3,999912)")
+				for _, id := range []string{"1", "2", "3"} {
+					w.value(t, "SELECT g FROM "+target+" WHERE id="+id, want)
+				}
+			})
+		}
+
+		t.Run("generated_rename", func(t *testing.T) {
+			w.legacyTable(t, "renamed", "(id INT PRIMARY KEY, p BIGINT, d BIGINT DEFAULT 1, g BIGINT AS (PERIOD_ADD(p,DEFAULT(d))) STORED)")
+			w.exec(t, "INSERT INTO renamed(id,p) VALUES (1,999912)")
+			w.value(t, "SELECT g FROM renamed WHERE id=1", null)
+			w.exec(t, "ALTER TABLE renamed ALGORITHM=COPY, RENAME COLUMN g TO g2")
+			w.exec(t, "INSERT INTO renamed(id,p) VALUES (2,999912)")
+			w.value(t, "SELECT g2 FROM renamed WHERE id=1", null)
+			w.value(t, "SELECT g2 FROM renamed WHERE id=2", null)
+			_, err := w.conn.ExecContext(w.ctx, "ALTER TABLE renamed ALGORITHM=COPY, RENAME COLUMN g2 TO g3, ALTER d SET DEFAULT 2")
+			require.ErrorContains(t, err, "stored PERIOD overload")
+			w.exec(t, "INSERT INTO renamed(id,p) VALUES (3,200001)")
+			w.value(t, "SELECT g2 FROM renamed WHERE id=3", sql.NullInt64{Int64: 200002, Valid: true})
+		})
+
+		t.Run("unrelated_sibling", func(t *testing.T) {
+			w.legacyTable(t, "siblings", `(id INT PRIMARY KEY, p BIGINT, q INT,
+				d BIGINT DEFAULT (PERIOD_ADD(p, 1)+q),
+				g BIGINT AS (PERIOD_ADD(p, 1)+q) STORED,
+				CONSTRAINT chk_siblings CHECK (PERIOD_DIFF(p, 200001) IS NOT NULL AND q>=0))`)
+			for i := 0; i < 2; i++ {
+				if i == 1 {
+					w.exec(t, "ALTER TABLE siblings MODIFY COLUMN q BIGINT, ALGORITHM=COPY")
+				}
+				w.exec(t, fmt.Sprintf("INSERT INTO siblings(id,p,q) VALUES (%d,999912,2),(%d,200001,2)", i*2+1, i*2+2))
+				for _, col := range []string{"d", "g"} {
+					for k := 0; k <= i; k++ {
+						w.value(t, fmt.Sprintf("SELECT %s FROM siblings WHERE id=%d", col, k*2+1), null)
+						w.value(t, fmt.Sprintf("SELECT %s FROM siblings WHERE id=%d", col, k*2+2), sql.NullInt64{Int64: 200004, Valid: true})
+					}
+				}
+				_, err := w.conn.ExecContext(w.ctx, "INSERT INTO siblings(id,p,q) VALUES (9,1,2)")
+				var check *mysql.MySQLError
+				require.ErrorAs(t, err, &check)
+				require.EqualValues(t, 3819, check.Number)
+			}
+		})
+
+		t.Run("lossy_input", func(t *testing.T) {
+			w.legacyTable(t, "guarded", columns)
+			w.exec(t, "INSERT INTO guarded(id,p) VALUES (1,999912)")
+			for _, typ := range []string{"BIGINT UNSIGNED", "DOUBLE"} {
+				_, err := w.conn.ExecContext(w.ctx, "ALTER TABLE guarded MODIFY p "+typ+", ALGORITHM=COPY")
+				require.ErrorContains(t, err, "stored PERIOD overload")
+			}
+			w.exec(t, "INSERT INTO guarded(id,p) VALUES (2,999912)")
+			w.value(t, "SELECT g FROM guarded WHERE id=1", null)
+			w.value(t, "SELECT g FROM guarded WHERE id=2", null)
+		})
+
+		t.Run("view", func(t *testing.T) {
+			w.exec(t, "CREATE TABLE inputs(p BIGINT, q BIGINT)")
+			w.exec(t, "INSERT INTO inputs VALUES (999912, 1)")
+			const body = "period_v AS SELECT PERIOD_ADD(p, 1) AS a, PERIOD_DIFF(q, 200001) AS d FROM inputs"
+			const ddl = "CREATE VIEW " + body
+			w.seed(t, plan2.WithRestoredViewDefinition(w.ctx, w.database, "period_v", `{"DefaultDatabase":"`+w.database+`"}`, ddl), ddl)
+			w.value(t, "SELECT a FROM period_v", null)
+			w.value(t, "SELECT d FROM period_v", null)
+			w.exec(t, "CREATE OR REPLACE VIEW "+body)
+			w.value(t, "SELECT a FROM period_v", numeric)
+			w.value(t, "SELECT d FROM period_v", sql.NullInt64{Valid: true})
+		})
+
+		t.Run("sql_udf", func(t *testing.T) {
+			// A released SQL row has no active revision and no policy header.
+			w.seed(t, w.ctx, `INSERT INTO mo_catalog.mo_user_defined_function
+				(name,owner,args,rettype,body,language,db,definer,type,security_type,modified_time,created_time)
+				VALUES ('period_next',2,'[{"name":"x","type":"bigint"}]','bigint','period_add($1,1)',
+				'sql','`+w.database+`','root','SQL','INVOKER',now(),now())`)
+			w.value(t, "SELECT period_next(999912)", null)
+			w.exec(t, "CREATE OR REPLACE FUNCTION period_next(x BIGINT) RETURNS BIGINT LANGUAGE SQL AS 'period_add($1,1)'")
+			w.value(t, "SELECT period_next(999912)", numeric)
+		})
 	})
 }

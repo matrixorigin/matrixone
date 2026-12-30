@@ -278,7 +278,7 @@ func buildColumnAndConstraint(
 				// preserve its bound session settings. COPY checks the final
 				// DEFAULT dependencies after all ALTER clauses have been applied.
 				if old := oldCol.GeneratedCol; err == nil && old != nil && old.Expr != nil &&
-					oldCol.Name == newColName && old.IsStored == generatedCol.IsStored &&
+					old.IsStored == generatedCol.IsStored &&
 					old.OriginString == generatedCol.OriginString && sameGeneratedBindingType(oldCol.Typ, colType) &&
 					astContainsDefaultFunc(attribute.Expr) {
 					generatedCol.Expr = DeepCopyExpr(old.Expr)

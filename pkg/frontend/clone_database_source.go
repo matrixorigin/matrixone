@@ -1143,17 +1143,16 @@ func rewriteCloneSQLFunctionBody(
 	dstDBName string,
 	lowerCaseTableNames int64,
 ) (string, error) {
-	sql, nullOnNonFinite, magnitude := function.DecodeSQLUdfBodyWithRadix(body)
+	sql, _ := function.DecodeSQLUdfBody(body)
 	rewritten, err := plan2.RewriteSQLUdfBodyPreservingArguments(sql, sqlMode, dstDBName, func(protected string) (string, error) {
 		return rewriteCloneSQLRoutineBody(ctx, protected, sqlMode, srcDBName, dstDBName, lowerCaseTableNames, true)
 	})
 	if err != nil {
 		return "", err
 	}
-	if nullOnNonFinite {
-		rewritten = function.EncodeSQLUdfBody(rewritten)
-	}
-	return function.WithSQLReturnsOf(body, function.EncodeSQLRadixBody(rewritten, magnitude)), nil
+	// Only the SQL suffix is rewritten. Keep the original return descriptor
+	// and policy markers byte for byte, including absent legacy markers.
+	return strings.TrimSuffix(body, sql) + rewritten, nil
 }
 
 func rewriteCloneSQLRoutineBody(

@@ -62,6 +62,7 @@ type tableDumpExpressionVisitor struct {
 	hasIntegerDivision          bool
 	hasSpecial                  bool
 	hasPower                    bool
+	hasPeriod                   bool
 	hasBinary                   bool
 	hasBitCount                 bool
 	hasRandomBytes              bool
@@ -130,6 +131,8 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 			v.hasSpecial = true
 		case "pow", "power":
 			v.hasPower = true
+		case "period_add", "period_diff":
+			v.hasPeriod = true
 		case "binary":
 			v.hasBinary = true
 		case "random_bytes":
@@ -376,6 +379,13 @@ func tableDumpEnumSetOrdinalBinding(ctx context.Context) bool {
 func tableDumpPreDatetimeFractionalComparison(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(tableDumpPreDatetimeFractionalComparisonKey{}) != nil
 }
+
+// One whole-tree candidate per historical PERIOD argument contract.
+const (
+	tableDumpBindingPreMainPeriod tableDumpBindingMode = 1 << 35
+	tableDumpBindingV42Period     tableDumpBindingMode = 1 << 36
+	tableDumpBindingV42DevPeriod  tableDumpBindingMode = 1 << 37
+)
 
 const tableDumpBindingLegacyFloat tableDumpBindingMode = 1 << 11
 const tableDumpBindingLegacyFloatFormatting tableDumpBindingMode = 1 << 12
@@ -643,6 +653,14 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		}
 		mode &^= tableDumpBindingLegacyBinary | tableDumpBindingV42Binary
 	}
+	switch {
+	case mode&tableDumpBindingPreMainPeriod != 0:
+		bindCtx = function.WithPeriodBinding(bindCtx, function.PeriodBindingPreMain)
+	case mode&tableDumpBindingV42Period != 0:
+		bindCtx = function.WithPeriodBinding(bindCtx, function.PeriodBindingV42)
+	case mode&tableDumpBindingV42DevPeriod != 0:
+		bindCtx = function.WithPeriodBinding(bindCtx, function.PeriodBindingV42Dev)
+	}
 	if mode&tableDumpBindingLegacyClock != 0 {
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
@@ -712,6 +730,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	if mode&tableDumpBindingPreIncompleteTemporal != 0 {
 		bindCtx = function.WithLegacyIncompleteTemporalStrings(bindCtx)
 	}
+	baseMode &^= tableDumpBindingPreMainPeriod | tableDumpBindingV42Period | tableDumpBindingV42DevPeriod
 	switch baseMode {
 	case tableDumpBindingLegacyTimestampAdd:
 		bindCtx = function.WithLegacyTimestampAddSecond(bindCtx)
@@ -1995,6 +2014,20 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				sensitive = true
 			}
 			var releasedModes tableDumpBindingMode
+			if visit.hasPeriod {
+				// The SQL and schema fingerprint do not distinguish the two
+				// 4.2 kernels or the two main kernels. Pin a verified tree for
+				// new dumps and require producer evidence for SQL-only LOAD.
+				switch {
+				case verifiedRelease:
+					releasedModes |= tableDumpBindingV42Period
+				case recovery != nil:
+					stmt.Free()
+					return false, moerr.NewInvalidInput(ctx.GetContext(), "unqualified LOAD TABLE cannot verify the historical PERIOD binding; create a new dump or use WITH RELEASE with the verified producer release and manifest SHA-256")
+				default:
+					sensitive = true
+				}
+			}
 			if proveReleasedClock {
 				releasedModes |= tableDumpBindingLegacyClock
 			}
@@ -2168,6 +2201,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			} else if visit.hasPower {
 				for _, mode := range modes {
 					modes = append(modes, mode|tableDumpBindingPrePowerNullResults)
+				}
+			}
+			if visit.hasPeriod && !verifiedRelease {
+				// Compare complete trees, including the conversion and NULL
+				// metadata, without projecting away the supplied overload.
+				for _, mode := range slices.Clone(modes) {
+					modes = append(modes, mode|tableDumpBindingPreMainPeriod,
+						mode|tableDumpBindingV42Period, mode|tableDumpBindingV42DevPeriod)
 				}
 			}
 			if containsLegacyBinary(want) || recovery != nil && visit.hasBinary && recovery.randomBytesEra != TableDumpV1RandomBytesReleased {
