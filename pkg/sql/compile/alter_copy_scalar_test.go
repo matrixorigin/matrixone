@@ -16,6 +16,7 @@ package compile
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
@@ -34,8 +35,8 @@ func scalarAlterCopyTestPlan() *plan.AlterTable {
 	id := &plan.ColDef{Name: "id", ColId: 1, Typ: plan.Type{Id: int32(types.T_int32)}}
 	added := &plan.ColDef{Name: "d", Typ: plan.Type{Id: int32(types.T_int32)}}
 	return &plan.AlterTable{AlgorithmType: plan.AlterTable_COPY, Database: "db",
-		TableDef:     &plan.TableDef{Name: "t", TableType: catalog.SystemOrdinaryRel, Cols: []*plan.ColDef{id}},
-		CopyTableDef: &plan.TableDef{Name: "replica", TableType: catalog.SystemOrdinaryRel, Cols: []*plan.ColDef{plan2.DeepCopyColDef(id), added}},
+		TableDef:     &plan.TableDef{Name: "t", TableType: catalog.SystemOrdinaryRel, DefaultCharset: uint32(types.CharsetUTF8), Cols: []*plan.ColDef{id}},
+		CopyTableDef: &plan.TableDef{Name: "replica", TableType: catalog.SystemOrdinaryRel, DefaultCharset: uint32(types.CharsetUTF8), Cols: []*plan.ColDef{plan2.DeepCopyColDef(id), added}},
 		Actions:      []*plan.AlterTable_Action{{Action: &plan.AlterTable_Action_AddColumn{AddColumn: &plan.AlterAddColumn{Name: "d", Type: added.Typ, Pos: 1, PreName: "id"}}}}}
 }
 
@@ -64,6 +65,7 @@ func TestScalarAlterCopyCertificateRequiresCompleteMatchingPlan(t *testing.T) {
 		"generated":              func(q *plan.AlterTable) { q.CopyTableDef.Cols[1].GeneratedCol = &plan.GeneratedCol{} },
 		"fk_repair":              func(q *plan.AlterTable) { q.UpdateFkSqls = []string{"repair"} },
 		"charset":                func(q *plan.AlterTable) { q.CopyTableDef.DefaultCharset = 99 },
+		"legacy_charset":         func(q *plan.AlterTable) { q.TableDef.DefaultCharset, q.CopyTableDef.DefaultCharset = 0, 0 },
 		"nil_definition":         func(q *plan.AlterTable) { q.TableDef.Defs = []*plan.TableDef_DefType{nil} },
 		"shared": func(q *plan.AlterTable) {
 			q.TableDef.Defs = []*plan.TableDef_DefType{{Def: &plan.TableDef_DefType_Properties{Properties: &plan.PropertiesDef{Properties: []*plan.Property{{Key: catalog.PropFromPublication, Value: "true"}}}}}}
@@ -82,6 +84,70 @@ func TestScalarAlterCopyCertificateRequiresCompleteMatchingPlan(t *testing.T) {
 		q.TableDef.Cols[0].Primary, q.CopyTableDef.Cols[0].Primary = true, true
 		q.TableDef.Cols[0].Typ.AutoIncr, q.CopyTableDef.Cols[0].Typ.AutoIncr = allocator, allocator
 		require.True(t, scalarAlterCopyPlan(q, q.TableDef))
+	}
+}
+
+// Legacy CREATE SQL cannot represent charset zero. Only the scalar optimization
+// declines these plans; the general add-only COPY certificate and strict nested
+// CREATE receipt remain unchanged.
+func TestScalarAlterCopyLegacyCharsetAdmission(t *testing.T) {
+	charsets := []uint32{
+		uint32(types.CharsetLegacy), uint32(types.CharsetBinary),
+		uint32(types.CharsetUTF8MB4Bin), uint32(types.CharsetUTF8),
+		uint32(types.CharsetUTF8MB4UnicodeCI), uint32(types.CharsetUTF8MB3UnicodeCI),
+	}
+	ids := []types.T{
+		types.T_int8, types.T_int32, types.T_int64, types.T_uint64,
+		types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128,
+		types.T_char, types.T_varchar, types.T_varbinary, types.T_date, types.T_datetime,
+	}
+	for _, srcCharset := range charsets {
+		for _, dstCharset := range charsets {
+			for _, id := range ids {
+				for _, placement := range []int{0, 1, 2} {
+					for _, pkShape := range []string{"none", "single", "composite"} {
+						for _, nullable := range []bool{false, true} {
+							name := fmt.Sprintf("%d_%d_%d_%d_%s_%t", srcCharset, dstCharset, id, placement, pkShape, nullable)
+							t.Run(name, func(t *testing.T) {
+								q := scalarAlterCopyTestPlan()
+								src, dst := q.TableDef, q.CopyTableDef
+								src.DefaultCharset, dst.DefaultCharset = srcCharset, dstCharset
+								if types.IsUnicodeCollation(uint8(srcCharset)) {
+									src.CollationVersion = uint32(types.CollationVersionV1)
+								}
+								if types.IsUnicodeCollation(uint8(dstCharset)) {
+									dst.CollationVersion = uint32(types.CollationVersionV1)
+								}
+								src.Cols = append(src.Cols, &plan.ColDef{Name: "p", ColId: 2, Typ: plan.Type{Id: int32(types.T_int32)}})
+								switch pkShape {
+								case "single":
+									src.Pkey = &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}}
+									src.Cols[0].Primary = true
+								case "composite":
+									src.Pkey = &plan.PrimaryKeyDef{PkeyColName: catalog.CPrimaryKeyColName, Names: []string{"id", "p"}}
+									src.Cols[0].Primary, src.Cols[1].Primary = true, true
+								}
+								dst.Pkey = plan2.DeepCopyPrimaryKeyDef(src.Pkey)
+								dst.Cols = []*plan.ColDef{plan2.DeepCopyColDef(src.Cols[0]), plan2.DeepCopyColDef(src.Cols[1])}
+								added := &plan.ColDef{Name: "d", Typ: plan.Type{Id: int32(id), NotNullable: !nullable}, Default: &plan.Default{NullAbility: nullable}}
+								dst.Cols = append(dst.Cols, nil)
+								copy(dst.Cols[placement+1:], dst.Cols[placement:])
+								dst.Cols[placement] = added
+								pre := ""
+								if placement > 0 {
+									pre = dst.Cols[placement-1].Name
+								}
+								q.Actions[0].GetAddColumn().Pos = int32(placement)
+								q.Actions[0].GetAddColumn().PreName = pre
+								q.Actions[0].GetAddColumn().Type = added.Typ
+								require.Equal(t, srcCharset == dstCharset, addColumnsOnlyCopyPlan(q, src))
+								require.Equal(t, srcCharset == dstCharset && srcCharset != uint32(types.CharsetLegacy), scalarAlterCopyPlan(q, src))
+							})
+						}
+					}
+				}
+			}
+		}
 	}
 }
 

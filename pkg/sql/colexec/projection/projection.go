@@ -62,7 +62,10 @@ func (projection *Projection) Prepare(proc *process.Process) (err error) {
 
 	if len(projection.ctr.projExecutors) == 0 {
 		projection.ctr.projExecutors, projection.ctr.jsonFrame, err = colexec.NewProjectionExecutors(proc, projection.ProjectList, nil)
-
+		if err != nil {
+			return err
+		}
+		projection.ctr.siblings = colexec.BindProjectionSiblings(projection.ProjectList, projection.ctr.projExecutors)
 		projection.ctr.buf = batch.NewWithSize(len(projection.ProjectList))
 		if projection.GroupingSetCount > 0 {
 			projection.ctr.expandBuf = batch.NewWithSize(len(projection.ProjectList))
@@ -130,17 +133,8 @@ func (projection *Projection) Call(proc *process.Process) (vm.CallResult, error)
 		defer projection.ctr.jsonFrame.End()
 	}
 
-	for i := range projection.ctr.projExecutors {
-		vec, err := projection.ctr.projExecutors[i].Eval(proc, batches, mask)
-		if err != nil {
-			return vm.CancelResult, err
-		}
-		// for projection operator, all Vectors of projectBat come from executor.Eval
-		// and will not be modified within projection operator. so we can used the result of executor.Eval directly.
-		// (if operator will modify vector/agg of batch, you should make a copy)
-		// however, it should be noted that since they directly come from executor.Eval
-		// these vectors cannot be free by batch.Clean directly and must be handed over executor.Free
-		projection.ctr.buf.Vecs[i] = vec
+	if err := projection.ctr.siblings.Eval(proc, projection.ctr.projExecutors, batches, mask, projection.ctr.buf.Vecs); err != nil {
+		return vm.CancelResult, err
 	}
 	projection.maxAllocSize = max(projection.maxAllocSize, projection.ctr.buf.Size())
 	if bat.HasSelection() {
