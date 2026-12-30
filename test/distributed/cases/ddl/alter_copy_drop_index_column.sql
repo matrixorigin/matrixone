@@ -1,0 +1,57 @@
+-- An explicitly removed index must not obstruct dropping its source column.
+drop database if exists alter_copy_drop_index_column;
+create database alter_copy_drop_index_column;
+use alter_copy_drop_index_column;
+create table t(id int primary key,v int,z int,key ix(v),key keep_idx(z));
+insert into t values(1,10,11),(2,20,22);
+alter table t drop index ix,drop column v;
+select id,z from t order by id;
+select count(*) from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name='ix';
+select id,z from t force index(keep_idx) where z=22;
+drop table t;
+create table t(id int primary key,v int,z int,unique key ix(v,z),key keep_idx(z));
+insert into t values(1,10,11),(2,20,22);
+alter table t drop column v,drop key ix;
+select id,z from t order by id;
+select count(*) from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name='ix';
+select id,z from t force index(keep_idx) where z=22;
+drop table t;
+create table t(id int primary key,v varchar(20),z int,key ix((lower(v))),key keep_idx(z));
+insert into t values(1,'ABC',11),(2,'DEF',22);
+alter table t drop column v,drop index ix;
+select column_name from information_schema.columns where table_schema='alter_copy_drop_index_column' and table_name='t' order by ordinal_position;
+select id,z from t force index(keep_idx) where z>=0 order by id;
+drop table t;
+create table t(id int primary key,v varchar(20),z int,key ix((lower(v))),key keep_idx(z));
+insert into t values(1,'ABC',11),(2,'DEF',22);
+alter table t drop index ix,drop column v;
+select column_name from information_schema.columns where table_schema='alter_copy_drop_index_column' and table_name='t' order by ordinal_position;
+select id,z from t order by id;
+drop table t;
+-- Reusing the dropped index name must rebuild the new key, not clone its old data.
+create table t(id int primary key,v int,z int,key ix(v));
+insert into t values(1,10,11),(2,20,22);
+alter table t drop column v,drop index ix,add index ix(z);
+select index_name,column_name from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name='ix' order by seq_in_index;
+select id,z from t force index(ix) where z=22;
+drop table t;
+-- Ordered column identity survives an earlier rename.
+create table t(id int primary key,v int,z int,key ix(v),key keep_idx(z));
+insert into t values(1,10,11),(2,20,22);
+alter table t rename column v to x,drop column x,drop index ix;
+select id,z from t force index(keep_idx) where z>=0 order by id;
+drop table t;
+-- A surviving functional dependency and an unknown/duplicate DROP remain invalid.
+create table t(id int primary key,v int,z int,key ix((v+1)),key peer((v+2)));
+insert into t values(1,10,11),(2,20,22);
+alter table t drop column v,drop index ix;
+select id,v,z from t order by id;
+select index_name,count(*) from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name in ('ix','peer') group by index_name order by index_name;
+drop table t;
+create table t(id int primary key,v int,z int,key ix(v));
+insert into t values(1,10,11),(2,20,22);
+alter table t drop column v,drop index missing;
+alter table t drop column v,drop index ix,drop index ix;
+select id,v,z from t order by id;
+select count(*) from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name='ix';
+drop database alter_copy_drop_index_column;

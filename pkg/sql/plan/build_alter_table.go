@@ -349,6 +349,8 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		affectedCols             = make([]string, 0, len(tableDef.Cols))
 		affectedIndexes          = make([]string, 0, len(tableDef.Indexes))
 		rebuildIndexNames        = make(map[string]struct{})
+		pairedIndexDrops         = copyIndexDropsPairedWithColumns(ctx, tableDef, validAlterSpecs, bindings)
+		consumedIndexDrops       = make(map[int]struct{})
 		pendingAddIndexes        = make([]tree.TableDef, 0)
 		generatedDependencySeeds = make(map[string]struct{})
 		pendingForeignKeys       = make([]*tree.ForeignKey, 0)
@@ -409,35 +411,17 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 			case tree.AlterTableDropCheck:
 				// Already applied by prepareAlterCopyChecks.
 			case tree.AlterTableDropIndex, tree.AlterTableDropKey:
-				found := false
-				for i, index := range copyTableDef.Indexes {
-					if !IndexNamesEqual(index.IndexName, string(option.Name)) {
-						continue
-					}
-					cols := functionalIndexColumns(copyTableDef, index)
-					if len(cols) == 0 {
-						return nil, moerr.NewNotSupported(ctx, "combined COPY DROP INDEX requires a functional index")
-					}
-					// A same-statement DROP/ADD can reuse the index name while
-					// changing its key expression. The replacement must be rebuilt
-					// from base rows; cloning the old hidden index table by name
-					// would retain stale keys from the dropped definition.
-					rebuildIndexNames[indexNameKey(index.IndexName)] = struct{}{}
-					copyTableDef.Indexes = append(copyTableDef.Indexes[:i], copyTableDef.Indexes[i+1:]...)
-					for _, col := range cols {
-						if err = handleDropColumnPosition(ctx, copyTableDef, col); err != nil {
-							return nil, err
-						}
-						delete(alterTableCtx.alterColMap, col.Name)
-						delete(alterTableCtx.changColDefMap, col.ColId)
-					}
-					found = true
-					break
-				}
-				if !found {
-					return nil, moerr.NewErrCantDropFieldOrKey(ctx, string(option.Name))
+				if _, consumed := consumedIndexDrops[ordinal]; !consumed {
+					_, allowOrdinary := pairedIndexDrops[indexNameKey(string(option.Name))]
+					err = dropAlterCopyIndex(cctx, copyTableDef, alterTableCtx, string(option.Name), allowOrdinary, rebuildIndexNames)
 				}
 			case tree.AlterTableDropColumn:
+				// Explicitly dropping a dependent index and its source column
+				// has the same final schema in either clause order. Retire
+				// only that dependency before the column handler sees it.
+				if err = dropCopyIndexDependencies(cctx, copyTableDef, alterTableCtx, validAlterSpecs, ordinal, string(option.Name), pairedIndexDrops, consumedIndexDrops, rebuildIndexNames); err != nil {
+					return nil, err
+				}
 				clausePkAffected, err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx, bindings.clauses[ordinal].preserveIndexes)
 				affectedCols = append(affectedCols, string(option.Name))
 			case tree.AlterTableDropPrimaryKey:

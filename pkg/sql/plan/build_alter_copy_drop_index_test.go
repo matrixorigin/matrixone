@@ -1,0 +1,150 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/gogo/protobuf/proto"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/stretchr/testify/require"
+)
+
+// Exercise the real COPY planner, not only the dependency helper. A paired
+// drop is independent of clause order and retains unrelated index/data mapping.
+func TestAlterCopyPairedIndexColumnDrop(t *testing.T) {
+	for _, typ := range []string{"int", "bigint", "decimal(12,3)", "varchar(40)", "char(20)", "date", "varbinary(20)"} {
+		for _, index := range []string{"key ix(v)", "unique key ix(v)", "key ix(v,z)", "unique key ix(v,z)", "key ix((lower(v)))", "key ix((lower(v)),z)"} {
+			if strings.Contains(index, "lower(") && !strings.HasPrefix(typ, "varchar") && !strings.HasPrefix(typ, "char") {
+				continue
+			}
+			for _, pk := range []string{"", ",primary key(id)", ",primary key(id,z)"} {
+				for _, first := range []bool{true, false} {
+					for _, keyword := range []string{"index", "key"} {
+						for _, algorithm := range []string{"", "algorithm=copy,"} {
+							for _, spelling := range []string{"ix", "`IX`"} {
+								name := fmt.Sprintf("%s/%s/%s/%t/%s/%s/%s", typ, index, pk, first, keyword, algorithm, spelling)
+								t.Run(name, func(t *testing.T) {
+									mock := newCheckAlterOptimizer(t, "create table check_t(id int not null,v "+typ+",z int not null"+pk+","+index+",key keep_idx(z))")
+									source := mock.ctxt.tables["check_t"]
+									before := proto.Clone(source).(*planpb.TableDef)
+									drop := "drop " + keyword + " " + spelling
+									clause := "drop column v," + drop
+									if first {
+										clause = drop + ",drop column v"
+									}
+									p, err := buildSingleStmt(mock, t, "alter table check_t "+algorithm+clause)
+									require.NoError(t, err)
+									alter := p.GetDdl().GetAlterTable()
+									require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)
+									def := alter.CopyTableDef
+									require.Nil(t, FindColumn(def.Cols, "v"))
+									require.NotNil(t, FindColumn(def.Cols, "id"))
+									require.NotNil(t, FindColumn(def.Cols, "z"))
+									require.Len(t, def.Indexes, 1)
+									require.Equal(t, "keep_idx", def.Indexes[0].IndexName)
+									for _, col := range def.Cols {
+										require.False(t, isFunctionalColumn(col))
+									}
+									require.False(t, alter.Options.SkipIndexesCopy["ix"])
+									require.Equal(t, before, source)
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestAlterCopyPairedIndexDropBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, definition, clause string
+		valid                    bool
+		wantIndex                string
+	}{
+		{"renamed source", "id int primary key,v int,z int,key ix(v),key keep_idx(z)", "rename column v to x,drop index ix,drop column x", true, "keep_idx"},
+		{"renamed source reverse", "id int primary key,v int,z int,key ix(v),key keep_idx(z)", "rename column v to x,drop column x,drop index ix", true, "keep_idx"},
+		{"replacement index name", "id int primary key,v int,z int,key ix(v)", "drop column v,drop index ix,add index ix(z)", true, "ix"},
+		{"replacement index name reverse", "id int primary key,v int,z int,key ix(v)", "drop index ix,drop column v,add index ix(z)", true, "ix"},
+		{"functional peer remains", "id int primary key,v int,z int,key ix((v+1)),key peer((v+2))", "drop index ix,drop column v", false, ""},
+		{"functional peer remains reverse", "id int primary key,v int,z int,key ix((v+1)),key peer((v+2))", "drop column v,drop index ix", false, ""},
+		{"standalone functional dependency", "id int primary key,v int,z int,key ix((v+1))", "drop column v", false, ""},
+		{"unknown explicit index", "id int primary key,v int,z int,key ix(v)", "drop column v,drop index absent", false, ""},
+		{"duplicate explicit drop", "id int primary key,v int,z int,key ix(v)", "drop column v,drop index ix,drop index ix", false, ""},
+		{"unrelated ordinary index remains unsupported", "id int primary key,v int,z int,key ix(z)", "drop column v,drop index ix", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t("+tc.definition+")")
+			source := mock.ctxt.tables["check_t"]
+			before := proto.Clone(source).(*planpb.TableDef)
+			p, err := buildSingleStmt(mock, t, "alter table check_t algorithm=copy,"+tc.clause)
+			if !tc.valid {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				alter := p.GetDdl().GetAlterTable()
+				require.Len(t, alter.CopyTableDef.Indexes, 1)
+				require.Equal(t, tc.wantIndex, alter.CopyTableDef.Indexes[0].IndexName)
+				require.False(t, alter.Options.SkipIndexesCopy["ix"])
+			}
+			require.Equal(t, before, source)
+		})
+	}
+}
+
+// Renaming the source before removing it must not confuse its original
+// index binding, whichever legal DROP order the caller chose.
+func TestAlterCopyPairedIndexRenameDropMatrix(t *testing.T) {
+	for _, typ := range []string{"int", "bigint", "decimal(12,3)", "varchar(40)", "char(20)", "date", "varbinary(20)"} {
+		for _, index := range []string{"key ix(v)", "unique key ix(v)", "key ix(v,z)", "unique key ix(v,z)"} {
+			for _, pk := range []string{"", ",primary key(id)", ",primary key(id,z)"} {
+				for _, keyword := range []string{"index", "key"} {
+					for _, algorithm := range []string{"", "algorithm=copy,"} {
+						drop := "drop " + keyword + " ix"
+						for _, clause := range []string{
+							"rename column v to x," + drop + ",drop column x",
+							"rename column v to x,drop column x," + drop,
+							drop + ",rename column v to x,drop column x",
+						} {
+							name := fmt.Sprintf("%s/%s/%s/%s/%s", typ, index, pk, algorithm, clause)
+							t.Run(name, func(t *testing.T) {
+								mock := newCheckAlterOptimizer(t, "create table check_t(id int not null,v "+typ+",z int not null"+pk+","+index+",key keep_idx(z))")
+								source := mock.ctxt.tables["check_t"]
+								before := proto.Clone(source).(*planpb.TableDef)
+								p, err := buildSingleStmt(mock, t, "alter table check_t "+algorithm+clause)
+								require.NoError(t, err)
+								alter := p.GetDdl().GetAlterTable()
+								require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)
+								def := alter.CopyTableDef
+								require.Nil(t, FindColumn(def.Cols, "v"))
+								require.Nil(t, FindColumn(def.Cols, "x"))
+								require.NotNil(t, FindColumn(def.Cols, "id"))
+								require.NotNil(t, FindColumn(def.Cols, "z"))
+								require.Len(t, def.Indexes, 1)
+								require.Equal(t, "keep_idx", def.Indexes[0].IndexName)
+								require.False(t, alter.Options.SkipIndexesCopy["ix"])
+								require.Equal(t, before, source)
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+}
