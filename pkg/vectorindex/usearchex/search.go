@@ -56,13 +56,30 @@ func filteredSearch(
 	return searchInto(index, query, limit, f, exact, allowByKeys, xcall.UsearchFilteredSearch, metric.CheckFiniteDists)
 }
 
+var l2Mode = func() xcall.UsearchL2Mode {
+	var mode xcall.UsearchL2Mode
+	if metric.L2Float64SIMD() {
+		mode |= xcall.UsearchL2SIMD
+	}
+	if runtime.GOARCH == "amd64" {
+		// GOAMD64=v3/v4 normally fuse the second square, independently of
+		// AVX-512. Probe the compiled SQL kernel once, including non-SIMD
+		// builds. Separate rounding gives 1.1600000000000001 instead.
+		sq, err := metric.L2DistanceSq([]float64{1, 0.4}, []float64{0, 0})
+		if err == nil && sq == 1.16 {
+			mode |= xcall.UsearchL2FMA
+		}
+	}
+	return mode
+}()
+
 // FilteredSearch64 uses the same membership and exact-search selection as
 // FilteredSearchUnsafeWithMembership, with double scores. Floating IP returns -dot, byte IP returns 1-dot.
 func FilteredSearch64(index *usearch.Index, query unsafe.Pointer, limit uint, f docfilter.MembershipFilter, exact bool) ([]usearch.Key, []float64, error) {
 	// Match the active SQL reduction before native top-k discards any keys.
 	// Never widen the per-round budget to repair a rounded cutoff.
 	search := func(s *xcall.UsearchSearch, q unsafe.Pointer, keys []uint64, scores []float64) (int, error) {
-		return xcall.UsearchFilteredSearch64(s, q, keys, scores, metric.L2Float64SIMD())
+		return xcall.UsearchFilteredSearch64(s, q, keys, scores, l2Mode)
 	}
 	return searchInto(index, query, limit, f, exact, true, search, metric.CheckFiniteDists64)
 }
