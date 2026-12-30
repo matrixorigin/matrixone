@@ -283,6 +283,8 @@ Acceptance of the merge:
 - *Settings.* `mo_merge_settings` is the authority. Settings are applied when a table registers, from a map that has only tables with their own settings. A table that was paused by a user stays open, as pausing is not persistent today.
 - *Budget.* The weight of an open table includes its scheduler state. There is no second cache and no second eviction policy.
 
+- *Low memory.* The scheduler never stops its checks, because the unloader waits for them. It used to pause when little memory was left. Then nothing was unloaded, the memory stayed low, and a load of 1M tables ended with the TN killed. Now each merge acquires its memory, and only a merge that does not get it has to wait. A table whose merge waits for memory can be unloaded. Its next use registers it again.
+
 A table that nobody opens is not checked for merges. That is right: its objects do not change, and it was checked before it was unloaded. A table that is not open after a restart may have a merge pending from before it. Its first use opens it on the TN, also a read, because the CN subscribes to its logtail. Then it is registered and checked. Until then, no one waits for the merge.
 
 **State of disk GC (item 4.6), decided.** Disk GC does not keep, copy or write live tables. That list is too big for a big system.
@@ -303,7 +305,12 @@ A table that nobody opens is not checked for merges. That is right: its objects 
 - An object can have several rows, in different files. The visitor of the global checkpoint merge (4.2.1) brings them together, so no list of object names is needed.
 - If `mo_table_stats` has no size, the TN adds up the open tables of the account, as since 4.4. This is too small if tables are not open.
 
-**5. Unloading.** Every 5 s, a background job adds up the estimated memory of all open tables: 5 KB for each, and 1 KB for each object. If it exceeds the budget, the job selects clean tables that were not used since its last run, and unloads them down to 90% of the budget. A removed entry cannot be pinned again; who still has it opens the table again. Regular checkpoints make changed tables clean, so the job does not request one.
+**5. Unloading.** Every 5 s, a background job adds up the estimated memory of all open tables: 5 KB for each, and 1 KB for each object. It selects clean tables that were not used since its last run, and
+
+1. unloads all of them that no CN subscribes to, also below the budget. The logtail server has the list of subscriptions. A CN that needs the table again subscribes to it, which opens it.
+2. if the rest exceeds the budget, unloads tables with a subscription as well, down to 90% of the budget.
+
+A removed entry cannot be pinned again; who still has it opens the table again. Regular checkpoints make changed tables clean, so the job does not request one.
 
 `latestKnownDMLPrepare` is the only value that is in no checkpoint. On unload it is merged into a fixed array of timestamps, indexed by a hash of the table ID. A load starts from that value. A collision can only make an `AUTO_INCREMENT` reset retry with a newer snapshot.
 
@@ -392,7 +399,8 @@ The catalog cache of a CN has a budget, but a table in use needs more than its d
 Most of these tables were not even used by a query. One CN runs the job that fills `mo_table_stats`. The job subscribes to each new or changed table of the whole cluster to read its size, and all of them stayed subscribed.
 
 - **Budget.** `open-tables-budget` in `[cn.Engine]`, by default 512 MB, for partition states and statistics together. The sizes are estimates: 8 KiB for a table, and 1 KiB for each row in memory and each object. 0 is no limit.
-- **Replacement.** Every 20 s the CN adds up the sizes. Above the budget, it unsubscribes the least recently used tables until 7/8 of the budget are left. A table that was used in the last 30 s stays, so the memory can exceed the budget if so many tables are in use at the same time. The limit of one hour remains.
+- **Replacement.** Every 20 s the CN adds up the sizes. Above the budget, it unsubscribes the least recently used tables until 7/8 of the budget are left. A table that was used in the last 30 s stays, so the memory can exceed the budget if so many tables are in use at the same time. 
+- **Idle time.** Below the budget, a table is unsubscribed after `unsubscribe-idle-time` in `[cn.Engine]` without a use, by default 1 hour, and at least 30 s. A closed connection does not unsubscribe its tables, so that the next one finds them. When the last CN has unsubscribed, the TN closes the table (4.4.2).
 - **The statistics job** does not count as a use. If only the job needed a table, the next sweep unsubscribes it. The job reads new tables in batches of 100,000, and does not hold the states of all tables of a round.
 - **The next use** of an unsubscribed table subscribes to it again. The state then starts at a checkpoint. A transaction with an older snapshot reads the state of its snapshot, as it already did after an hour.
 
