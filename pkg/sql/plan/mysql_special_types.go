@@ -865,18 +865,20 @@ func (bc *BindContext) mysqlSpecialNumericTypeForProject(colPos int32) *plan.Typ
 	return bc.mysqlSpecialNumericTypeForExpr(bc.projects[colPos])
 }
 
-// A compound ORDER BY can decode a scalar numeric key from a reversible
-// display value. Keep this lookup local to numeric operands: materializing
-// a hidden storage column inside the set would change its equality tuple.
-func (bc *BindContext) mysqlSpecialNumericOperandType(expr *plan.Expr) *plan.Type {
+// Compound keys are display columns. Decode them only for an established
+// numeric contract, without adding storage columns to the set equality tuple.
+func (bc *BindContext) compoundNumericOrderTypeForExpr(expr *plan.Expr) *plan.Type {
 	if bc.compoundOrderInputTag != 0 && expr != nil && types.T(expr.Typ.Id).IsMySQLString() {
 		if col := expr.GetCol(); col != nil && col.RelPos == bc.compoundOrderInputTag {
-			// Even the presence of provenance can change VARCHAR + VARCHAR
-			// from concatenation to arithmetic. Only expose decodable keys.
-			if typ := bc.mysqlSpecialOrderTypes[col.ColPos]; mysqlSpecialOrderTypeReversible(typ) {
-				return typ
-			}
+			return bc.mysqlSpecialOrderTypes[col.ColPos]
 		}
+	}
+	return nil
+}
+
+func (bc *BindContext) mysqlSpecialNumericOperandType(expr *plan.Expr) *plan.Type {
+	if typ := bc.compoundNumericOrderTypeForExpr(expr); typ != nil {
+		return typ
 	}
 	return bc.mysqlSpecialNumericTypeForExpr(expr)
 }
@@ -899,11 +901,27 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		return nil, err
 	}
 
+	// A compound display must not turn VARCHAR + VARCHAR into arithmetic.
+	// For numeric consumers, recover the compound inputs together or leave
+	// the original binding intact. Decoding only one side can coerce the
+	// other side's display label to a number instead of its storage value.
+	concatenates := name == "+" && stringPlusConcatenates(args)
+	operandType := b.ctx.mysqlSpecialNumericTypeForExpr
+	if b.ctx.compoundOrderInputTag != 0 && !concatenates {
+		operandType = b.ctx.mysqlSpecialNumericOperandType
+		for _, arg := range args {
+			if typ := b.ctx.compoundNumericOrderTypeForExpr(arg); typ != nil && !mysqlSpecialOrderTypeReversible(typ) {
+				operandType = b.ctx.mysqlSpecialNumericTypeForExpr
+				break
+			}
+		}
+	}
+
 	hasSpecial, hasProvenanceCandidate := false, false
 	for _, arg := range args {
 		if _, direct := storedMySQLSpecialTypeExpr(arg); direct {
 			hasSpecial = true
-		} else if b.ctx.mysqlSpecialNumericOperandType(arg) != nil {
+		} else if operandType(arg) != nil {
 			hasSpecial, hasProvenanceCandidate = true, true
 		}
 	}
@@ -913,11 +931,11 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 
 	// An operator such as '+' may resolve two display strings as concatenation.
 	// A proven special column still uses the numeric operator contract.
-	if name == "+" && stringPlusConcatenates(args) {
+	if concatenates {
 		var numeric []*plan.Expr
 		for i, arg := range args {
 			raw, direct := storedMySQLSpecialTypeExpr(arg)
-			typ := b.ctx.mysqlSpecialNumericOperandType(arg)
+			typ := operandType(arg)
 			if !direct && typ == nil {
 				continue
 			}
@@ -946,7 +964,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 	}
 	if mysqlSpecialNumericInList(name, args) {
 		if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct {
-			storageType := b.ctx.mysqlSpecialNumericOperandType(args[0])
+			storageType := operandType(args[0])
 			if storageType != nil && mysqlSpecialOrderTypeReversible(storageType) {
 				recovered, err := makeMySQLSpecialNumericValue(ctx, args[0], storageType)
 				if err != nil {
@@ -975,7 +993,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		if err := rejectNonReversibleCorrelatedNumeric(ctx, b.ctx, arg); err != nil {
 			return nil, err
 		}
-		storageType := b.ctx.mysqlSpecialNumericOperandType(arg)
+		storageType := operandType(arg)
 		if storageType == nil || !mysqlSpecialOrderTypeReversible(storageType) {
 			continue
 		}

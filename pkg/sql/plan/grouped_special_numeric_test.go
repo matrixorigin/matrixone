@@ -578,7 +578,10 @@ func TestCompoundMySQLSpecialNumericOrder(t *testing.T) {
 		// In a quantified subquery the bare NULL leaves the display as VARCHAR.
 		{"select 'a' in (select s from set_empty_member_t union all select null order by s+s desc limit 1)", "concat", true},
 		{"select 'same' in (select e from enum_duplicate_t union all select null order by e+e desc limit 1)", "concat", true},
-		{"select 'red' in (select s from enum_order_t union all select null order by s+s desc limit 1)", moSetCastValueToIndexFun, true},
+		{"select 'red' in (select s from enum_order_t union all select null order by s+s desc limit 1)", "concat", true},
+		{"select 'red' = any (select e from enum_order_t union all select null order by e+e desc limit 1)", "concat", true},
+		{"select ('a','red') in (select a.s x,b.s y from set_empty_member_t a cross join enum_order_t b union all select null,null order by x+y desc limit 1)", "concat", true},
+		{"select 'red' in (select s from enum_order_t union all select null order by s+0 desc limit 1)", moSetCastValueToIndexFun, true},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			p, err := runOneStmt(newMySQLSpecialOrderMock(), t, tc.query)

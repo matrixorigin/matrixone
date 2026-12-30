@@ -43,4 +43,8 @@ select s,c from empty_set_values where id in (1,4) except select s,c from empty_
 select s,c from empty_set_values where id in (1,3,4) except all select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
 select s,c from empty_set_values where id in (1,4) intersect select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
 select s,c from empty_set_values where id in (1,3,4) intersect all select s,c from empty_set_values where id = 2 order by c, find_in_set('',s);
+create table mixed_keys (k int primary key, s set('','20','9'), g set('1','2'), e enum('1','2'));
+insert into mixed_keys values (1,2,1,'1'),(2,4,2,'2');
+select k from mixed_keys where (s,g) in (select s,g from mixed_keys union all select null,null order by s+g desc limit 1);
+select '2' = any (select e from mixed_keys union all select null order by e+e desc limit 1) as matched;
 drop database compound_enum_set_order;
