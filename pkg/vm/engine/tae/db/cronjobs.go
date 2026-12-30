@@ -36,6 +36,7 @@ const (
 	CronJobs_Name_GCCatalogCache  = "GC-Catalog-Cache"
 	CronJobs_Name_GCLogtail       = "GC-Logtail"
 	CronJobs_Name_GCLockMerge     = "GC-Lock-Merge"
+	CronJobs_Name_UnloadTables    = "Unload-Tables"
 
 	CronJobs_Name_ReportStats = "Report-Stats"
 
@@ -50,6 +51,7 @@ var CronJobs_Open_WriteMode = []string{
 	CronJobs_Name_GCCatalogCache,
 	CronJobs_Name_GCLogtail,
 	CronJobs_Name_GCLockMerge,
+	CronJobs_Name_UnloadTables,
 	CronJobs_Name_ReportStats,
 	// CronJobs_Name_Scanner,
 }
@@ -72,6 +74,7 @@ var CronJobs_Spec = map[string][]bool{
 	CronJobs_Name_GCCatalogCache:  {true, true, true, true},
 	CronJobs_Name_GCLogtail:       {true, true, true, true},
 	CronJobs_Name_GCLockMerge:     {true, true, true, false},
+	CronJobs_Name_UnloadTables:    {true, true, false, false},
 	CronJobs_Name_ReportStats:     {true, true, true, true},
 	CronJobs_Name_Checker:         {true, false, true, false},
 	// CronJobs_Name_Scanner:         {true, true, false, false},
@@ -169,6 +172,14 @@ func AddCronJob(db *DB, name string, skipMode bool) (err error) {
 					)
 				}
 			},
+			1,
+		)
+		return
+	case CronJobs_Name_UnloadTables:
+		err = db.CronJobs.AddJob(
+			CronJobs_Name_UnloadTables,
+			unloadTablesInterval,
+			func(context.Context) { db.UnloadTables(db.Opts.CatalogCfg.OpenTablesBudget) },
 			1,
 		)
 		return
