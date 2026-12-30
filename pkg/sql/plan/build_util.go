@@ -224,6 +224,15 @@ func getDeclaredColumnTypeFromAst(
 	replay *persistedDDLReplay,
 ) (plan.Type, error) {
 	astType, isVarchar := column.Type.(*tree.T)
+	if astType != nil && astType.InternalType.Zerofill && !isTableDumpV1IntegerZerofillReplay(ctx) {
+		switch defines.MysqlType(astType.InternalType.Oid) {
+		// MEDIUMINT/INT3 already supports ZEROFILL's unsigned 24-bit
+		// domain. Keep that existing DDL contract.
+		case defines.MYSQL_TYPE_TINY, defines.MYSQL_TYPE_SHORT,
+			defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_LONGLONG:
+			return plan.Type{}, moerr.NewNotSupportedf(ctx, "ZEROFILL for integer column '%s'; use UNSIGNED if zero padding is not needed", column.Name.ColNameOrigin())
+		}
+	}
 	isVarchar = isVarchar && strings.EqualFold(astType.InternalType.FamilyString, "varchar")
 	internal := defines.IsInternalExecutor(ctx)
 	parseType := column.Type
