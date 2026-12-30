@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -92,6 +93,8 @@ type fakeLockService struct {
 	lockFn func(ctx context.Context, tableID uint64, rows [][]byte, txnID []byte, options lock.LockOptions) (lock.Result, error)
 }
 
+func (f *fakeLockService) GetServiceID() string { return "1234567890123456789ft2-cn" }
+
 func (f *fakeLockService) Lock(
 	ctx context.Context,
 	tableID uint64,
@@ -109,8 +112,8 @@ type fakeLockTxnOp struct {
 	addedLocks []lock.LockTable
 }
 
-func (t *fakeLockTxnOp) Txn() pbtxn.TxnMeta              { return t.meta }
-func (t *fakeLockTxnOp) CreateTS() timestamp.Timestamp   { return t.createTS }
+func (t *fakeLockTxnOp) Txn() pbtxn.TxnMeta                     { return t.meta }
+func (t *fakeLockTxnOp) CreateTS() timestamp.Timestamp          { return t.createTS }
 func (t *fakeLockTxnOp) LockSkipped(uint64, lock.LockMode) bool { return false }
 func (t *fakeLockTxnOp) AddLockTable(l lock.LockTable) error {
 	t.addedLocks = append(t.addedLocks, l)
@@ -123,7 +126,7 @@ func TestLockOutputTablesForWrite(t *testing.T) {
 	}
 	mkConsumer := func() *IndexConsumer {
 		return &IndexConsumer{
-			cnUUID: "cn-1",
+			cnUUID: "ft2-cn",
 			outputTables: []indexOutputTable{
 				{name: "__mo_index_secondary_store", id: 101},
 				{name: "__mo_index_secondary_meta", id: 102},
@@ -137,86 +140,83 @@ func TestLockOutputTablesForWrite(t *testing.T) {
 				Mode:        mode,
 				Isolation:   pbtxn.TxnIsolation_SI,
 				SnapshotTS:  snapTS,
-				LockService: "cn-1",
+				LockService: "1234567890123456789ft2-cn",
 			},
 			createTS: snapTS,
 		}
-		sqlCtx := sqlexec.NewSqlContext(context.Background(), "cn-1", txnOp, 0, nil)
+		sqlCtx := sqlexec.NewSqlContext(t.Context(), "ft2-cn", txnOp, 0, nil)
 		return sqlexec.NewSqlProcessWithContext(sqlCtx), txnOp
 	}
 
-	orig := getLockServiceByServiceID
-	t.Cleanup(func() { getLockServiceByServiceID = orig })
+	// Runtime registration uses the CN UUID. TxnMeta carries the versioned
+	// service ID, which is deliberately different.
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("ft2-cn", rt)
+	t.Cleanup(func() { runtime.RemoveServiceBasedRuntime("ft2-cn", rt) })
+	ls := &fakeLockService{}
+	t.Run("missing_lock_service", func(t *testing.T) {
+		proc, _ := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 1))
+		require.Error(t, mkConsumer().lockOutputTablesForWrite(proc))
+	})
+	lockservice.SetLockServiceByServiceID("ft2-cn", ls)
+	t.Run("service_changed", func(t *testing.T) {
+		proc, txnOp := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 1))
+		txnOp.meta.LockService = "old-service"
+		require.Error(t, mkConsumer().lockOutputTablesForWrite(proc))
+		require.Empty(t, txnOp.addedLocks)
+	})
 
-	t.Run("locks_in_output_order_and_succeeds_when_no_newer_commit", func(t *testing.T) {
-		var lockedIDs []uint64
-		getLockServiceByServiceID = func(serviceID string) lockservice.LockService {
-			require.Equal(t, "cn-1", serviceID)
-			return &fakeLockService{
-				lockFn: func(_ context.Context, tableID uint64, rows [][]byte, txnID []byte, opts lock.LockOptions) (lock.Result, error) {
-					lockedIDs = append(lockedIDs, tableID)
-					require.Equal(t, lock.Granularity_Range, opts.Granularity)
-					require.Equal(t, lock.LockMode_Exclusive, opts.Mode)
-					require.Len(t, rows, 2)
-					require.Equal(t, []byte("txn-1"), txnID)
-					return lock.Result{
-						LockedOn:  lock.LockTable{Table: tableID},
-						Timestamp: mkTS(100, 0), // <= snapshotTS (100, 1)
-					}, nil
-				},
+	for _, tc := range []struct {
+		name         string
+		result       lock.Result
+		wantConflict bool
+	}{
+		{"older_commit", lock.Result{Timestamp: mkTS(100, 0)}, false},
+		{"waited_for_rollback", lock.Result{HasConflict: true}, false},
+		{"merge_committed_before_lock", lock.Result{Timestamp: mkTS(100, 5)}, true},
+		{"waited_for_merge_commit", lock.Result{HasConflict: true, HasPrevCommit: true, Timestamp: mkTS(100, 1)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lockedIDs []uint64
+			ls.lockFn = func(_ context.Context, tableID uint64, rows [][]byte, txnID []byte, opts lock.LockOptions) (lock.Result, error) {
+				lockedIDs = append(lockedIDs, tableID)
+				require.Equal(t, lock.Granularity_Range, opts.Granularity)
+				require.Equal(t, lock.LockMode_Exclusive, opts.Mode)
+				require.Len(t, rows, 2)
+				require.Equal(t, []byte("txn-1"), txnID)
+				res := tc.result
+				res.LockedOn = lock.LockTable{Table: tableID}
+				return res, nil
 			}
+			proc, txnOp := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 1))
+			err := mkConsumer().lockOutputTablesForWrite(proc)
+			if tc.wantConflict {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict), "got %v", err)
+				require.Equal(t, []uint64{101}, lockedIDs)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, []uint64{101, 102}, lockedIDs)
+			}
+			require.Len(t, txnOp.addedLocks, len(lockedIDs))
+		})
+	}
+
+	t.Run("second_lock_canceled", func(t *testing.T) {
+		ls.lockFn = func(_ context.Context, tableID uint64, _ [][]byte, _ []byte, _ lock.LockOptions) (lock.Result, error) {
+			if tableID == 102 {
+				return lock.Result{}, context.Canceled
+			}
+			return lock.Result{LockedOn: lock.LockTable{Table: tableID}}, nil
 		}
 		proc, txnOp := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 1))
-		require.NoError(t, mkConsumer().lockOutputTablesForWrite(proc))
-		require.Equal(t, []uint64{101, 102}, lockedIDs)
-		require.Len(t, txnOp.addedLocks, 2)
-	})
-
-	t.Run("aborts_when_concurrent_merge_committed_and_unlocked_after_snapshot", func(t *testing.T) {
-		getLockServiceByServiceID = func(string) lockservice.LockService {
-			return &fakeLockService{
-				lockFn: func(_ context.Context, tableID uint64, _ [][]byte, _ []byte, _ lock.LockOptions) (lock.Result, error) {
-					return lock.Result{
-						LockedOn:    lock.LockTable{Table: tableID},
-						HasConflict: false,
-						Timestamp:   mkTS(100, 5), // > snapshotTS (100, 1)
-					}, nil
-				},
-			}
-		}
-		proc, _ := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 1))
-		err := mkConsumer().lockOutputTablesForWrite(proc)
-		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict), "expected ErrTxnWWConflict, got %v", err)
-	})
-
-	t.Run("aborts_when_waited_on_concurrent_merge_commit", func(t *testing.T) {
-		getLockServiceByServiceID = func(string) lockservice.LockService {
-			return &fakeLockService{
-				lockFn: func(_ context.Context, tableID uint64, _ [][]byte, _ []byte, _ lock.LockOptions) (lock.Result, error) {
-					return lock.Result{
-						LockedOn:      lock.LockTable{Table: tableID},
-						HasConflict:   true,
-						HasPrevCommit: true,
-						Timestamp:     mkTS(100, 1), // == snapshotTS with waited commit
-					}, nil
-				},
-			}
-		}
-		proc, _ := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 1))
-		err := mkConsumer().lockOutputTablesForWrite(proc)
-		require.Error(t, err)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict), "expected ErrTxnWWConflict, got %v", err)
+		require.ErrorIs(t, mkConsumer().lockOutputTablesForWrite(proc), context.Canceled)
+		require.Equal(t, []lock.LockTable{{Table: 101}}, txnOp.addedLocks)
 	})
 
 	t.Run("optimistic_txn_is_noop", func(t *testing.T) {
-		called := false
-		getLockServiceByServiceID = func(string) lockservice.LockService {
-			called = true
-			return nil
-		}
-		proc, _ := mkProc(pbtxn.TxnMode_Optimistic, mkTS(100, 1))
+		ls.lockFn = nil
+		proc, txnOp := mkProc(pbtxn.TxnMode_Optimistic, mkTS(100, 1))
 		require.NoError(t, mkConsumer().lockOutputTablesForWrite(proc))
-		require.False(t, called)
+		require.Empty(t, txnOp.addedLocks)
 	})
 }

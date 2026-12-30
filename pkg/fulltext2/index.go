@@ -33,7 +33,8 @@ import (
 //     length norm must be global, not per-segment), computed once at construction.
 //   - Liveness: the same pk may land in several segments (UPDATE / reinsert / a
 //     stale base copy); only the highest-Recency copy is live, and a delete at
-//     recency d kills copies with recency < d. Dead copies never appear in
+//     recency d kills older copies. On a MERGE collision the tail update or
+//     delete wins over the base at the same recency. Dead copies never appear in
 //     results and never contribute to a phrase's document frequency.
 type Index struct {
 	segments []*Segment

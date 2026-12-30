@@ -23,6 +23,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -148,32 +149,30 @@ func (c *IndexConsumer) validateOutputTables(ctx context.Context, accountID uint
 	return nil
 }
 
-var getLockServiceByServiceID = lockservice.GetLockServiceByServiceID
-
-// lockOutputTablesForWrite serializes a FULLTEXT2 ISCP flush against concurrent
-// MERGE / REBUILD / DDL operations before reading NextTailChunkId. ALTER TABLE
-// acquires exclusive table locks on hidden index tables in TableDef.Indexes order
-// (the same order captured in c.outputTables). Acquiring exclusive table locks in
-// that order blocks behind any in-flight MERGE and checks the table's latest commit
-// timestamp under SI: if a concurrent MERGE committed after our snapshot (whether
-// we waited on its lock or it already unlocked), abort with ErrTxnWWConflict so
-// ISCP retries on a fresh snapshot where NextTailChunkId strictly exceeds base.recency.
+// lockOutputTablesForWrite takes the same hidden table locks as ALTER in
+// TableDef.Indexes order before FULLTEXT2 allocates a tail chunk ID. A newer
+// commit cannot be read on the pinned SI snapshot, even if MERGE released its
+// locks before we arrived. Abort the whole flush so ISCP can retry it.
 func (c *IndexConsumer) lockOutputTablesForWrite(sqlproc *sqlexec.SqlProcess) error {
-	if len(c.outputTables) == 0 || sqlproc == nil {
-		return nil
-	}
+	ctx := sqlproc.GetContext()
 	txnOp := sqlproc.Txn()
-	if txnOp == nil || !txnOp.Txn().IsPessimistic() {
-		return nil
+	if txnOp == nil || len(c.outputTables) == 0 {
+		return moerr.NewInternalError(ctx, "iscp fulltext2 output transaction or tables missing")
 	}
 	txn := txnOp.Txn()
-	serviceID := txn.LockService
-	if serviceID == "" {
-		serviceID = c.cnUUID
-	}
-	ls := getLockServiceByServiceID(serviceID)
-	if ls == nil {
+	if !txn.IsPessimistic() {
 		return nil
+	}
+	// The runtime is registered by CN UUID. TxnMeta.LockService also
+	// contains the service start time and identifies the specific instance.
+	rt := runtime.ServiceRuntime(c.cnUUID)
+	if rt == nil {
+		return moerr.NewInternalError(ctx, "iscp fulltext2 CN runtime unavailable")
+	}
+	v, _ := rt.GetGlobalVariables(runtime.LockService)
+	ls, ok := v.(lockservice.LockService)
+	if !ok || ls == nil || ls.GetServiceID() != txn.LockService {
+		return moerr.NewInternalError(ctx, "iscp fulltext2 lock service unavailable or changed")
 	}
 
 	// Both FULLTEXT2 hidden tables (storage: __mo_cpkey_col, metadata: index_id)
@@ -187,7 +186,6 @@ func (c *IndexConsumer) lockOutputTablesForWrite(sqlproc *sqlexec.SqlProcess) er
 	maxKey := packer.Bytes()
 	rows := [][]byte{minKey, maxKey}
 
-	ctx := sqlproc.GetContext()
 	snapshotTS := txn.SnapshotTS
 	opts := lock.LockOptions{
 		Granularity: lock.Granularity_Range,
