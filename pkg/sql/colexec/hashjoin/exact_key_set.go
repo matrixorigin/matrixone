@@ -27,19 +27,19 @@ import (
 // CanProbeExactKeySet reports whether a hit produces one probe row.
 // INNER needs the uniqueness proof. Keep SEMI under the same contract
 // without changing its separate, potentially approximate runtime filter.
-func (j *HashJoin) CanProbeExactKeySet() bool {
-	if !j.HashOnPK || !(j.IsInner() || j.IsLeftSemi()) || j.IsRightJoin || j.IsShuffle ||
-		j.NonEqCond != nil || j.JoinDiagnostic != nil || j.OwnsConstantFilterDiagnostics ||
-		j.EmitCompressedRowCount || j.ExistenceOnly || j.CanSkipProbe || len(j.RuntimeFilterSpecs) != 0 ||
-		len(j.EqConds) != 2 || len(j.EqConds[0]) != 1 || len(j.EqConds[1]) != 1 {
+func (hashJoin *HashJoin) CanProbeExactKeySet() bool {
+	if !hashJoin.HashOnPK || !(hashJoin.IsInner() || hashJoin.IsLeftSemi()) || hashJoin.IsRightJoin || hashJoin.IsShuffle ||
+		hashJoin.NonEqCond != nil || hashJoin.JoinDiagnostic != nil || hashJoin.OwnsConstantFilterDiagnostics ||
+		hashJoin.EmitCompressedRowCount || hashJoin.ExistenceOnly || hashJoin.CanSkipProbe || len(hashJoin.RuntimeFilterSpecs) != 0 ||
+		len(hashJoin.EqConds) != 2 || len(hashJoin.EqConds[0]) != 1 || len(hashJoin.EqConds[1]) != 1 {
 		return false
 	}
-	for _, col := range j.ResultCols {
+	for _, col := range hashJoin.ResultCols {
 		if col.Rel != 0 {
 			return false
 		}
 	}
-	l, r := j.EqConds[0][0], j.EqConds[1][0]
+	l, r := hashJoin.EqConds[0][0], hashJoin.EqConds[1][0]
 	return l.GetCol() != nil && r.GetCol() != nil && l.Typ.Id == r.Typ.Id && types.T(l.Typ.Id).IsInteger()
 }
 
