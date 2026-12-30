@@ -42,7 +42,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.8 | Close tables that no CN subscribes to; a subscription does not open a table without new changes | #37000 | in review |
 | 4.9 | Found with 1M tables | | |
 | 4.9.1 | The merge scheduler does not wait for itself, and does not pause with low memory | #36983 | in review |
-| 4.9.2 | Merge large objects that a flush wrote, also those of the catalog tables | #36990 | in review |
+| 4.9.2 | Merge large objects that a flush wrote, also those of the catalog tables | #36990 | merged |
 | 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | in review |
 | 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #37000 | in review |
 | 4.9.5 | A CN asks once for a table that was dropped | #37000 | in review |
@@ -50,13 +50,13 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
-| 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | planned |
+| 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | done |
 | **6** | **SQL ready within 1 s of a restart, and memory that grew with use** (before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
 | 6.2 | Replay of a log with many changed tables; a CN notices at once that logtail is ready | #36936 | merged |
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
 | 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
-| 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | in review |
+| 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | merged |
 | 6.7 | A restart reads only what it needs: 2.5 s with 1M tables | #37003 | in review |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
@@ -534,6 +534,18 @@ It passes only if:
 - The memory of GC, and the size of its table file, do not grow with the number of live tables.
 
 The same test runs on `main` first, to separate its bugs from new ones. A short version runs for the PR of 4.6, before the full one.
+
+Result: 25 rounds with the same seed on `main` and on the branch of 3.8. In each of 20 rounds one server, the TN or a CN, was killed and started again. The TN and each CN of the branch had a budget of 4 MB for open tables, so that they closed and unsubscribed tables all the time.
+
+| | `main` | Branch |
+| --- | ---: | ---: |
+| Wrong or failed checks | 0 of 334,856 | 0 of 294,004 |
+| Panics | 0 | 0 |
+| Tables unsubscribed | 0 | 155,985 |
+| Data files in the last round | 41,462 | 39,204 |
+| Data files 2 minutes after everything was dropped | 529 | 604 |
+
+Both log a few reads of missing files. They are deleted checkpoints that GC visits again, and no query sees them.
 
 **1M tables**
 
