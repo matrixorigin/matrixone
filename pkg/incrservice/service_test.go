@@ -240,6 +240,10 @@ func (c *blockingCommitIncrTableCache) commit() {
 	})
 }
 
+func (a *countingAllocator) allocatePlanned(context.Context, uint64, string, offsetPlan, client.TxnOperator) error {
+	return nil
+}
+
 func (a *countingAllocator) allocate(context.Context, uint64, string, int, client.TxnOperator) (uint64, uint64, timestamp.Timestamp, error) {
 	return 0, 0, timestamp.Timestamp{}, nil
 }
