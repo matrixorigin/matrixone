@@ -47,6 +47,7 @@ const (
 	maxVacuumBatchCandidates  = 10
 	vacuumDenialBackoff       = time.Minute
 	mergePauseHeadroom        = 500 * mpool.MB
+	minChecksPerLoop          = 100
 	maxIdleMergeInterval      = 24 * time.Hour
 	// The deadline timer can fire a little late. Allow one final attempt, then
 	// expire retained candidates at the end of this bounded grace period.
@@ -126,7 +127,9 @@ type MergeScheduler struct {
 	// objectOpsMu.
 	pendingChecks  map[uint64]catalog.MergeTable
 	pendingUnloads map[uint64]catalog.MergeTable
-	objectWake     chan struct{}
+	// pendingTables were opened or changed and are not registered yet.
+	pendingTables map[uint64]catalog.MergeTable
+	objectWake    chan struct{}
 
 	pad            *launchPad
 	defaultTrigger *MMsgTaskTrigger
@@ -234,13 +237,35 @@ func (a *MergeScheduler) Start() {
 // region: on events
 
 func (a *MergeScheduler) OnCreateTableCommit(table catalog.MergeTable) {
-	a.sendMsgForGeneration(a.generation.Load(), &MMsg{
-		Kind: MMsgKindTableChange,
-		Value: MMsgTableChange{
-			Table:  table,
-			Create: true,
-		},
-	})
+	generation := a.generation.Load()
+	if generation == nil {
+		return
+	}
+	select {
+	case <-generation.stopCh:
+		return
+	default:
+	}
+	// This must not wait for the main loop. Commits and loads of tables call it,
+	// and the main loop itself waits for a load when it checks an index table.
+	a.objectOpsMu.Lock()
+	if a.pendingTables == nil {
+		a.pendingTables = make(map[uint64]catalog.MergeTable)
+	}
+	a.pendingTables[table.ID()] = table
+	a.objectOpsMu.Unlock()
+	a.wake()
+}
+
+// drainNewTables registers the tables of OnCreateTableCommit.
+func (a *MergeScheduler) drainNewTables() {
+	a.objectOpsMu.Lock()
+	tables := a.pendingTables
+	a.pendingTables = nil
+	a.objectOpsMu.Unlock()
+	for _, table := range tables {
+		a.handleAddTable(table)
+	}
 }
 
 func (a *MergeScheduler) OnCreateNonAppendObject(table catalog.MergeTable) {
@@ -290,6 +315,9 @@ func (a *MergeScheduler) OnUnloadTable(table catalog.MergeTable) {
 		a.pendingUnloads = make(map[uint64]catalog.MergeTable)
 	}
 	a.pendingUnloads[table.ID()] = table
+	if a.pendingTables[table.ID()] == table {
+		delete(a.pendingTables, table.ID())
+	}
 	delete(a.pendingChecks, table.ID())
 	a.objectOpsMu.Unlock()
 	a.wake()
@@ -297,10 +325,13 @@ func (a *MergeScheduler) OnUnloadTable(table catalog.MergeTable) {
 
 // drainCatalogRequests handles unloaded tables, and tables to check now.
 func (a *MergeScheduler) drainCatalogRequests() {
+	// The map of unloaded tables is taken first. So an unloaded table is not
+	// registered after its removal.
 	a.objectOpsMu.Lock()
 	checks, unloads := a.pendingChecks, a.pendingUnloads
 	a.pendingChecks, a.pendingUnloads = nil, nil
 	a.objectOpsMu.Unlock()
+	a.drainNewTables()
 	for id, table := range unloads {
 		// The table can be open again, as another entry.
 		if supp := a.supps[id]; supp != nil && supp.todo.table == table {
@@ -479,7 +510,6 @@ type MMsgQuery struct {
 
 type MMsgTableChange struct {
 	Table     catalog.MergeTable
-	Create    bool
 	ObjChange bool
 	DoneTask  bool
 	EstSize   int
@@ -1382,30 +1412,22 @@ func (a *MergeScheduler) handleMainLoop(
 
 		now := a.clock.Now()
 		nextReadyAt := never
-		memoryBlocked := false
+
+		// Low memory does not stop the checks: they find out which tables have
+		// nothing to merge, and only those can be unloaded to free memory. Each
+		// merge has to acquire its own memory.
+		available := a.rc.Available()
+		v2.TaskMergeAvailableMemoryGauge.Set(float64(available))
+		if available < mergePauseHeadroom {
+			a.cancelVacuum(generation)
+		}
 
 		if !a.allPaused {
 			// handle tasks in the priority queue
-			for a.pq.Len() > 0 {
-				if len(a.msgChan) > 50 {
-					logutil.Info(
-						"MergeExecutorEvent-HandleMsgFirst",
-						zap.Int("msg-len", len(a.msgChan)),
-					)
-					// handle msg first, because it can change the priority queue
-					break
-				}
-				available := a.rc.Available()
-				v2.TaskMergeAvailableMemoryGauge.Set(float64(available))
-				if available < mergePauseHeadroom {
-					memoryBlocked = true
-					a.cancelVacuum(generation)
-					v2.TaskMergeOOMPauseCounter.Inc()
-					logutil.Info(
-						"MergeExecutorEvent-PauseDueToOOMAlert",
-						zap.Int64("available-mem", available),
-					)
-					// let's pause for a while to avoid OOM
+			for checked := 0; a.pq.Len() > 0; checked++ {
+				// Messages and new tables change the queue, so they come first. But
+				// a steady flow of them must not stop the checks.
+				if checked >= minChecksPerLoop && (len(a.msgChan) > 50 || len(a.objectWake) > 0) {
 					break
 				}
 				todo := a.pq.Peek()
@@ -1421,7 +1443,7 @@ func (a *MergeScheduler) handleMainLoop(
 			a.cancelVacuum(generation)
 		}
 		// A retry owns object metadata until it is admitted or expires. Release it
-		// even when the global memory guard (or PauseAll) prevents scheduling.
+		// even when PauseAll prevents scheduling.
 		now = a.clock.Now()
 		nextRetryExpiry := a.pruneExpiredManualRetries(now)
 		next := nextRetryExpiry
@@ -1432,11 +1454,7 @@ func (a *MergeScheduler) handleMainLoop(
 					next = ordinary
 				}
 			}
-			if memoryBlocked {
-				if retryDue, ok := a.nextPendingManualRetryDue(now); ok && (next.IsZero() || retryDue.Before(next)) {
-					next = retryDue
-				}
-			} else if len(a.msgChan) <= 50 {
+			if len(a.msgChan) <= 50 {
 				if due := a.schedulePendingVacuum(generation, now); !due.IsZero() && (next.IsZero() || due.Before(next)) {
 					next = due
 				}
@@ -1493,6 +1511,8 @@ func (a *MergeScheduler) dispatchMsg(
 	if msg.generation != nil && msg.generation != generation {
 		return
 	}
+	// The message can be about a table that was opened before it was sent.
+	a.drainNewTables()
 	switch msg.Kind {
 	case MMsgKindSwitch:
 		a.handleSwitch(msg.Value.(MMsgSwitch))
@@ -1504,9 +1524,7 @@ func (a *MergeScheduler) dispatchMsg(
 		a.handleConfig(msg.Value.(MMsgConfig))
 	case MMsgKindTableChange:
 		tableChange := msg.Value.(MMsgTableChange)
-		if tableChange.Create {
-			a.handleAddTable(tableChange.Table)
-		} else if tableChange.ObjChange {
+		if tableChange.ObjChange {
 			a.handleObjectOps(tableChange.Table)
 		} else if tableChange.DoneTask {
 			a.handleMergeDone(tableChange.Table, tableChange.EstSize)
@@ -1524,14 +1542,10 @@ func (a *MergeScheduler) handleReservationReleased() {
 }
 
 func (a *MergeScheduler) nextManualRetryDue(supp *todoSupporter, now time.Time) (time.Time, bool) {
-	return a.nextRetryDue(supp, now, false)
-}
-
-func (a *MergeScheduler) nextRetryDue(supp *todoSupporter, now time.Time, includeVacuum bool) (time.Time, bool) {
 	delay := min(max(a.baseInterval, time.Second), manualMergeRetryWindow/4)
 	var due time.Time
 	for _, trigger := range supp.triggers {
-		if !includeVacuum && trigger.isVacuumRequest() {
+		if trigger.isVacuumRequest() {
 			continue
 		}
 		expiry := a.oneShotExpiry(trigger)
@@ -1615,17 +1629,6 @@ func (a *MergeScheduler) pruneExpiredManualRetries(now time.Time) time.Time {
 		}
 	}
 	return nextExpiry
-}
-
-func (a *MergeScheduler) nextPendingManualRetryDue(now time.Time) (time.Time, bool) {
-	var due time.Time
-	for supp := range a.pendingOneShots {
-		candidate, ok := a.nextRetryDue(supp, now, true)
-		if ok && (due.IsZero() || candidate.Before(due)) {
-			due = candidate
-		}
-	}
-	return due, !due.IsZero()
 }
 
 func (m *todoSupporter) requeueManualRetry(retry *MMsgTaskTrigger) {
@@ -2084,6 +2087,7 @@ func (a *MergeScheduler) doSchedTrigger(
 			logutil.Warn("MergeExecutorEvent-DeferredRetryExpired",
 				zap.String("table", todo.table.GetNameDesc()),
 				zap.Int("tasks", len(last.assigns)))
+			last.assigns = nil
 			continue
 		}
 		trigger = last
@@ -2163,7 +2167,9 @@ func (a *MergeScheduler) doSchedTrigger(
 		}
 	}
 
-	supp.foundTasks = len(tasks) > 0
+	// Without memory for merges, the table can be unloaded: that frees some, and
+	// its next use registers it here again.
+	supp.foundTasks = len(tasks) > 0 && rc.Available() >= mergePauseHeadroom
 	if len(tasks) == 0 {
 		// This table has no task to do, lower the priority of it
 		if !trigger.byUser && !*backoffApplied && supp.nextDue < maxIdleMergeInterval {
@@ -2189,6 +2195,7 @@ func (a *MergeScheduler) admitTasks(supp *todoSupporter, tasks []mergeTask, now 
 	rc := a.rc
 	for _, task := range tasks {
 		if _, granted := rc.Acquire(int64(task.eSize)); !granted {
+			v2.TaskMergeDeniedCounter.Inc()
 			denied = true
 			if onDenied != nil {
 				onDenied(task)
@@ -2268,14 +2275,6 @@ func (p *launchPad) InitWithTrigger(trigger *MMsgTaskTrigger, lastMergeTime time
 		p.lastMergeTime = 30 * time.Minute * time.Duration(rand.Intn(9)+1) / 10
 	}
 
-	// Skip merge for tables created by publication
-	if p.table.IsFromPublication() {
-		logutil.Info("MergeScheduler: skipping merge for publication table",
-			zap.String("table", p.table.GetNameDesc()),
-			zap.Uint64("table_id", p.table.ID()))
-		return
-	}
-
 	checkCreateTime := trigger.table.IsSpecialBigTable() && !trigger.handleBigOld
 
 	if trigger.l0 != nil || trigger.ln != nil {
@@ -2295,6 +2294,16 @@ func (p *launchPad) InitWithTrigger(trigger *MMsgTaskTrigger, lastMergeTime time
 			stat := item.GetObjectStats()
 			p.tombstoneStats = append(p.tombstoneStats, stat)
 		}
+	}
+
+	// Skip merge for tables created by publication. For an index table this can
+	// open its parent, so it comes last: most tables have nothing to merge.
+	if (p.canMerge() || len(p.tombstoneStats) > 0) && p.table.IsFromPublication() {
+		logutil.Info("MergeScheduler: skipping merge for publication table",
+			zap.String("table", p.table.GetNameDesc()),
+			zap.Uint64("table_id", p.table.ID()))
+		p.Reset()
+		p.table = trigger.table
 	}
 }
 
@@ -2342,15 +2351,27 @@ func (p *launchPad) gatherL0Tasks(ctx context.Context,
 	rc rscthrottler.RSCThrottler,
 ) {
 	l0Tasks := GatherLayerZeroMergeTasks(ctx, p.leveledObjects[0], p.lastMergeTime, l0Opts)
-	logutil.Info("MergeExecutorEvent-L0Gather",
-		zap.String("table", p.table.GetNameDesc()),
-		zap.Int("l0count", len(p.leveledObjects[0])),
-		zap.Duration("ago", p.lastMergeTime),
-		zap.Int("tolerance", l0Opts.CalcTolerance(p.lastMergeTime)),
-		zap.Int("tasks", len(l0Tasks)),
-	)
+	if len(p.leveledObjects[0]) > 1 || len(l0Tasks) > 0 {
+		logutil.Info("MergeExecutorEvent-L0Gather",
+			zap.String("table", p.table.GetNameDesc()),
+			zap.Int("l0count", len(p.leveledObjects[0])),
+			zap.Duration("ago", p.lastMergeTime),
+			zap.Int("tolerance", l0Opts.CalcTolerance(p.lastMergeTime)),
+			zap.Int("tasks", len(l0Tasks)),
+		)
+	}
 	p.revisedResults = append(p.revisedResults,
 		controlTaskMemInPlace(l0Tasks, rc, 2, p.table.GetBlockMaxRows())...)
+}
+
+// canMerge returns if the table has more than one object. Most tables of a system
+// with very many tables do not, and they are checked again and again.
+func (p *launchPad) canMerge() bool {
+	objects := len(p.tombstoneStats)
+	for _, level := range p.leveledObjects {
+		objects += len(level)
+	}
+	return objects > 1
 }
 
 func (p *launchPad) gatherByTrigger(ctx context.Context,
@@ -2360,7 +2381,7 @@ func (p *launchPad) gatherByTrigger(ctx context.Context,
 ) []mergeTask {
 	p.Reset()
 	p.InitWithTrigger(trigger, lastMergeTime)
-	{
+	if p.canMerge() {
 		fields := []zap.Field{
 			zap.String("table", trigger.table.GetNameDesc()),
 			zap.Duration("lastMerge", p.lastMergeTime),

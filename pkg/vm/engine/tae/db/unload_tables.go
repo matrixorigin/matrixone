@@ -16,6 +16,9 @@ package db
 
 import (
 	"bytes"
+	"math"
+	"slices"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -30,10 +33,17 @@ import (
 
 const unloadTablesInterval = 5 * time.Second
 
-// UnloadTables unloads tables that were not used since the last call, if the
-// open tables and databases need more memory than budget. If that is not enough, it
-// also unloads databases that were not used and have no open table. It returns the
-// estimated memory before that, and how many tables were unloaded.
+// SetSubscribedTables sets the function that returns the IDs of all tables that a
+// CN subscribes to.
+func (db *DB) SetSubscribedTables(subscribed func() map[uint64]struct{}) {
+	db.subscribedTables.Store(&subscribed)
+}
+
+// UnloadTables unloads tables that were not used since the last call and that no
+// CN subscribes to. If the open tables and databases need more memory than budget
+// after that, it also unloads subscribed tables that were not used, and then
+// databases that were not used and have no open table. It returns the estimated
+// memory before that, and how many tables were unloaded.
 //
 // Only tables that did not change after the last finished checkpoint can be
 // unloaded. If there are too few, the next checkpoint makes more of them clean.
@@ -52,16 +62,50 @@ func (db *DB) UnloadTables(budget int) (size, unloaded int) {
 		tables = append(tables, table)
 		return moerr.GetOkStopCurrRecur()
 	}
-	if err := db.Catalog.RecurLoop(visitor); err != nil || size <= budget {
+	if err := db.Catalog.RecurLoop(visitor); err != nil {
+		return size, 0
+	}
+	subscribed := db.subscribedTables.Load()
+	if size <= budget && subscribed == nil {
 		return size, 0
 	}
 
+	opened := len(tables)
 	candidates := tables[:0]
 	for _, table := range tables {
 		if table.CanUnload() && !table.ClearUsed() {
 			candidates = append(candidates, table)
 		}
 	}
+	// A subscription registers its table before it opens it. So a table that is
+	// missing here and was subscribed since has a pin or the used mark.
+	var unsubscribed []*catalog.TableEntry
+	if subscribed != nil && len(candidates) > 0 {
+		ids := (*subscribed)()
+		candidates = slices.DeleteFunc(candidates, func(table *catalog.TableEntry) bool {
+			if _, ok := ids[table.ID]; ok {
+				return false
+			}
+			unsubscribed = append(unsubscribed, table)
+			return true
+		})
+	}
+	changed := sync.OnceValue(db.changedSinceCheckpoint)
+	var stats, more catalog.UnloadStats
+	if len(unsubscribed) > 0 {
+		stats = db.Catalog.UnloadTables(unsubscribed, math.MaxInt, changed)
+	}
+	if size-stats.Freed <= budget {
+		if stats.Unloaded > 0 {
+			logutil.Info("Catalog-Unload-Unsubscribed-Tables",
+				zap.Int("open", opened),
+				zap.Int("size", size),
+				zap.Any("unsubscribed", stats),
+				zap.Duration("duration", time.Since(start)))
+		}
+		return size, stats.Unloaded
+	}
+
 	unusedDatabases := databases[:0]
 	open := len(databases)
 	for _, database := range databases {
@@ -70,20 +114,21 @@ func (db *DB) UnloadTables(budget int) (size, unloaded int) {
 		}
 	}
 	// Leave some room, so that not each call has to unload tables.
-	excess := size - budget/10*9
-	unloaded, freed := db.Catalog.UnloadTables(candidates, excess, db.changedSinceCheckpoint)
-	unloadedDatabases := db.Catalog.UnloadDatabases(unusedDatabases, excess-freed)
+	excess := size - stats.Freed - budget/10*9
+	more = db.Catalog.UnloadTables(candidates, excess, changed)
+	unloadedDatabases := db.Catalog.UnloadDatabases(unusedDatabases, excess-more.Freed)
 	logutil.Info("Catalog-Unload-Tables",
-		zap.Int("open", len(tables)),
+		zap.Int("open", opened),
 		zap.Int("size", size),
 		zap.Int("budget", budget),
-		zap.Int("candidates", len(candidates)),
-		zap.Int("unloaded", unloaded),
-		zap.Int("freed", freed),
+		zap.Int("unsubscribed-candidates", len(unsubscribed)),
+		zap.Any("unsubscribed", stats),
+		zap.Int("subscribed-candidates", len(candidates)),
+		zap.Any("subscribed", more),
 		zap.Int("open-databases", open),
 		zap.Int("unloaded-databases", unloadedDatabases),
 		zap.Duration("duration", time.Since(start)))
-	return size, unloaded
+	return size, stats.Unloaded + more.Unloaded
 }
 
 // changedSinceCheckpoint returns all tables with changes that are not in the
