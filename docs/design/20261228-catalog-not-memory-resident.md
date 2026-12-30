@@ -13,14 +13,16 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | **2** | **CN: look up tables by ID** | | |
 | 2.1 | In-memory ID index instead of a scan of the account | #36606 | merged |
 | 2.2 | `GetRelationById` opens the table without resolving its name again | #36611 | merged |
-| 2.3 | Resolve a name once, when binding; use the ID afterwards | | planned |
+| 2.3 | Resolve a name once, when binding; use the ID afterwards. Not needed: both lookups take the same time | #36946 | closed |
 | **3** | **CN: nothing resident per table** | | |
 | 3.1 | Load an account when it is first used, and evict it; compare with a cache of the whole catalog in tests | #36612 | merged |
 | 3.2 | Accounts with many tables load each table when it is first used | #36632 | merged |
 | 3.3 | Startup without replaying `mo_tables` or `mo_columns` | #36612 | merged |
-| 3.4 | One 640 MiB budget with metrics | | planned |
+| 3.4 | One 640 MiB budget with metrics | #36933 | merged |
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
+| 3.7 | Count the tables of an account before reading them | #37000 | merged |
+| 3.8 | `SHOW TABLES`, `SHOW COLUMNS` and similar queries read only the rows of their account | #37003 | in review |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | #36633 | merged |
 | 4.2 | Work that walks all tables stops doing so | | |
@@ -32,22 +34,37 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.3.3 | Find a table by ID alone through the logical ID index, also in `mo_catalog` | #36645 | merged |
 | 4.4 | Unload by cache replacement | | |
 | 4.4.1 | Checkpoints, disk GC and backup handle tables that are not open | #36647 | merged |
-| 4.4.2 | Unload tables with a budget; the merge scheduler follows | #36660 | in review |
-| 4.4.3 | Unload databases | #36929 | in review |
-| 4.5 | Restart without loading tables | #36692 | in review |
-| 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | in review |
-| 4.7 | The storage usage cache keeps no entry for each live table | #36929 | in review |
+| 4.4.2 | Unload tables with a budget; the merge scheduler follows | #36660 | merged |
+| 4.4.3 | Unload databases | #36929 | merged |
+| 4.5 | Restart without loading tables | #36929 | merged |
+| 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | merged |
+| 4.7 | The storage usage cache keeps no entry for each live table | #36929 | merged |
+| 4.8 | Close tables that no CN subscribes to; a subscription does not open a table without new changes | #37000 | merged |
+| 4.9 | Found with 1M tables | | |
+| 4.9.1 | The merge scheduler does not wait for itself, and does not pause with low memory | #37000 | merged |
+| 4.9.2 | Merge large objects that a flush wrote, also those of the catalog tables | #36990 | merged |
+| 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | merged |
+| 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #37000 | merged |
+| 4.9.5 | A CN asks once for a table that was dropped | #37000 | merged |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
-| 5.2 | Reduced-scale run after each phase | | planned |
+| 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
-| 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | planned |
-| **6** | **SQL ready within 1 s of a restart** (must fix, lower priority: after 1 to 4, before 5.3) | | |
+| 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | done |
+| **6** | **SQL ready within 1 s of a restart, and memory that grew with use** (before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
-| 6.2 | Whatever remains above 1 s after 4.5: log replay, storage usage, CN bootstrap | | planned |
-| 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | in review |
+| 6.2 | Replay of a log with many changed tables; a CN notices at once that logtail is ready | #36936 | merged |
+| 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
+| 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
+| 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | merged |
+| 6.7 | A restart reads only what it needs: 2.5 s with 1M tables | #37003 | in review |
+| **7** | **Open questions on memory** (after the acceptance test) | | |
+| 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
+| 7.2 | CN: the resident memory is about three times the live heap | | open |
+| 7.3 | Small objects: fragmentation of the heap, and 23% of the CPU of a busy CN for garbage collection | | open |
+| 7.4 | TN: a load that fills many small tables is faster than the flush of their rows | | open |
 
-Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
+Update this table in every PR that belongs to the plan. After each phase, run a short stress test. Bugs that it finds are fixed in `main` and in `4.2-dev`. A phase may be split further when it starts.
 
 ## Goal
 
@@ -149,6 +166,8 @@ Startup reads no catalog rows. It subscribes to the catalog tables, which brings
 
 Lookup by ID currently walks every table of the account while holding the catalog tree's read lock. With 1M tables this takes 34 ms (p50). Phase 2 fixes this first, on the current structure. Then binding resolves a name to an ID and version once, and later steps (compile, locks, operators, statistics, foreign keys, index tables) open by ID. DDL that must address a name, such as `CREATE` and `RENAME`, keeps doing so.
 
+The last step, 2.3, turned out not to be needed. Within a transaction, a table that was opened once is found in the cache of the transaction, so a statement searches the catalog by name at most once per table. That search takes as long as one by ID: 0.21 and 0.22 µs with 1,000 tables, 0.62 and 0.66 µs with 100,000 (`BenchmarkGetTableByID`). An ID kept for longer could also be stale after a DDL.
+
 ### TN: a cache of open tables
 
 The TN catalog holds, for every table, its entry, schemas, object lists, table data handle and merge statistics. Phase 1 makes these smaller. Phase 4 removes them for tables that are not in use.
@@ -195,6 +214,8 @@ The catalog tables themselves are always open, so a load never needs itself.
 | Snapshot reads, PITR, `table_changes`, CDC | the version at an old snapshot | Not the TN: a CN reads the catalog tables at the snapshot. Nothing changes |
 
 `GetVersionSchema` for a number that is not in the chain keeps returning nothing, which callers report as an error. It must not fall back to the newest version. The tests of 4.3 compare all these calls on a loaded and on a resident entry, for snapshots before, at and after the floor.
+
+**Subscriptions of tables that are not open** (4.8). A subscription needs three things from the TN: the checkpoints, the changes since the last checkpoint, and the name, account and primary key column of the table. A table with changes that are not in a finished checkpoint is always open. So a table that is not open needs only the checkpoints. The CN knows the rest from its catalog cache. It sends it with the request and sets `described` in `TableID`, and the TN answers without loading the table. A CN of an older version does not set it, and the TN opens the table as before. So does the TN for a CN whose cache does not have the table.
 
 **2. Where tables are opened.** `Handle.handleRequests` runs before the transaction enters the ordered commit queue. Each request opens its table there. The transaction takes its own pin when it first uses a table, and keeps it until the transaction manager forgets it. Read-only transactions do the same. Later code (`txnDB`, conflict checks, `PrepareCommit`, `ApplyCommit`) finds the entry in memory. A lookup that misses there is a bug and returns an error. A logtail subscription opens the table and keeps the pin until its response is sent.
 
@@ -274,6 +295,8 @@ Acceptance of the merge:
 - *Settings.* `mo_merge_settings` is the authority. Settings are applied when a table registers, from a map that has only tables with their own settings. A table that was paused by a user stays open, as pausing is not persistent today.
 - *Budget.* The weight of an open table includes its scheduler state. There is no second cache and no second eviction policy.
 
+- *Low memory.* The scheduler never stops its checks, because the unloader waits for them. It used to pause when little memory was left. Then nothing was unloaded, the memory stayed low, and a load of 1M tables ended with the TN killed. Now each merge acquires its memory, and only a merge that does not get it has to wait. A table whose merge waits for memory can be unloaded. Its next use registers it again.
+
 A table that nobody opens is not checked for merges. That is right: its objects do not change, and it was checked before it was unloaded. A table that is not open after a restart may have a merge pending from before it. Its first use opens it on the TN, also a read, because the CN subscribes to its logtail. Then it is registered and checked. Until then, no one waits for the merge.
 
 **State of disk GC (item 4.6), decided.** Disk GC does not keep, copy or write live tables. That list is too big for a big system.
@@ -294,7 +317,12 @@ A table that nobody opens is not checked for merges. That is right: its objects 
 - An object can have several rows, in different files. The visitor of the global checkpoint merge (4.2.1) brings them together, so no list of object names is needed.
 - If `mo_table_stats` has no size, the TN adds up the open tables of the account, as since 4.4. This is too small if tables are not open.
 
-**5. Unloading.** Every 5 s, a background job adds up the estimated memory of all open tables: 5 KB for each, and 1 KB for each object. If it exceeds the budget, the job selects clean tables that were not used since its last run, and unloads them down to 90% of the budget. A removed entry cannot be pinned again; who still has it opens the table again. Regular checkpoints make changed tables clean, so the job does not request one.
+**5. Unloading.** Every 5 s, a background job adds up the estimated memory of all open tables: 5 KB for each, and 1 KB for each object. It selects clean tables that were not used since its last run, and
+
+1. unloads all of them that no CN subscribes to, also below the budget. The logtail server has the list of subscriptions. A CN that needs the table again subscribes to it, which opens it.
+2. if the rest exceeds the budget, unloads tables with a subscription as well, down to 90% of the budget.
+
+A removed entry cannot be pinned again; who still has it opens the table again. Regular checkpoints make changed tables clean, so the job does not request one.
 
 `latestKnownDMLPrepare` is the only value that is in no checkpoint. On unload it is merged into a fixed array of timestamps, indexed by a hash of the table ID. A load starts from that value. A collision can only make an `AUTO_INCREMENT` reset retry with a newer snapshot.
 
@@ -315,8 +343,10 @@ All tables are replayed as before if the checkpoints do not have the whole histo
 ### Memory contract
 
 - **CN: 640 MiB in total**, for accounts, definitions and the change filter. Only the filter and the built-in definitions are permanent.
-- **What counts.** Accounts, decoded and encoded definitions, pinned ones, and loads in progress. Shared objects count once. This is wider than the current setting, which counts only eligible decoded definitions. The option keeps its name, and phase 3.4 documents the change. As today, it is an accounting target, not an RSS limit.
-- **Accounts (item 3.1)** have half of the budget, and decoded definitions the other half. The cache unloads idle accounts whenever it is over its half: after a load, when an account grows, and when one is released. Accounts being loaded are not counted yet, so at most 64 load at the same time. The last account stays loaded even if it is larger than the budget, because unloading it would only make each use load it again. This matters only for a budget that is too small for 1,024 tables: a partial account is unloaded like any other, and forgets the tables that were loaded.
+- **What counts.** Accounts with their databases and tables, and the definitions of the tables: decoded, encoded, and the few that stay decoded because they are too large or cannot be encoded. Definitions that an eviction dropped, but a query still uses, do not count. The option `memory-budget` in `[cn.Engine.catalog-schema-cache]` keeps its name. Before 3.4 it counted only accounts and decoded definitions, each with a fixed half. It is an accounting target, not an RSS limit.
+- **Who gets it.** Decoded definitions have a target of 2/5 of the budget. Above it, the coldest ones are encoded and dropped. Accounts can use everything that is left. The cache unloads idle accounts whenever the sum is above the budget: after a load, when an account or its definitions grow, and when an account is released. An account that is being loaded counts from the moment its rows were read. At most 64 load at the same time.
+- **The last account** stays loaded even if it is larger than the budget, because unloading it would only make each use load it again. This matters only for a budget that is too small for 1,024 tables: a partial account is unloaded like any other, and forgets the tables that were loaded.
+- **Metrics** (`mo_catalog_cache_*`, row "Catalog Cache" of the memory dashboard): memory by type and the budget, number of accounts, account hits, load times of accounts and tables and decode times (their counts are the misses), evictions, and lookups that had to read storage because the cache cannot serve their snapshot.
 - **When the budget is full of pinned definitions,** a load still succeeds for its caller but is not cached. The number of concurrent loads stays bounded. A definition above the size limit (1/32 of the budget, at most 16 MiB) is handled the same way.
 - **TN: a fixed budget for open tables**, `open-tables-budget` with a default of 1 GiB, or about 150,000 tables with one data object each. Tables that cannot be unloaded yet may exceed it, until the next checkpoint. Until phase 4 the TN still grows with the number of tables, at about 5 KB each.
 
@@ -333,9 +363,88 @@ SQL must be ready within 1 s of a restart, whatever the number of tables. This h
 | CN: notice that the TN is ready | up to 1 s, here 0.86 s | 6.1 |
 | CN: start, bootstrap check, first login | about 0.6 s | 6.2 |
 
-With 4.5, the first two steps are gone. The TN of the mini acceptance test is open after 2.7 s instead of 4.1 s, and a CN accepts SQL 2.3 s after the containers are up instead of 4.8 s. 2.2 s of this is the log: it has the creation of 13,557 of the 169,000 relations, and each of them is opened, with 32 loads at a time. A log with changes of fewer tables needs less. Item 6.2 looks at the rest.
+With 4.5, the first two steps are gone. The TN of the mini acceptance test is open after 2.7 s instead of 4.1 s, and a CN accepts SQL 2.3 s after the containers are up instead of 4.8 s. 2.1 s of this is the log: it has changes of 13,557 of the 169,000 relations, and each of them is opened.
+
+Item 6.2 looked at the rest:
+
+- *Order of the loads.* Tables were loaded in the order of the log, at most 100 transactions ahead. Most of the 32 workers waited for a block that another one was reading, and blocks were decoded again after they left the cache. Now the log is read ahead by up to 16,384 transactions or 64 MiB. A worker takes a range of tables that are next to each other in the system tables. A table that the log needs now is loaded at once.
+- *Copies.* Reading the objects of one table from a checkpoint copied the whole block. It now uses the block in the cache. The CN does the same when it subscribes to a table.
+- *CN.* It looked once per second if the logtail service is ready. Now every 20 ms.
+
+| Restart of the mini acceptance test | Before | After |
+| --- | ---: | ---: |
+| TN open, log with changes of 13,557 tables (median of 3) | 2.6 s | 1.5 s |
+| SQL ready after the containers are up, same log (median of 3) | 2.3 s | 1.1 s |
+| TN open, log with changes of 11 tables (one run) | not measured | 0.41 s |
+| SQL ready, same log (one run) | not measured | 0.52 s |
+
+So a restart is within the target, unless very many tables changed since the last checkpoint. The time then depends on the changed tables, not on the tables that exist. With a cache of 2 GiB instead of 512 MiB, the TN opens in 1.3 s, so a larger cache is not the solution.
+
+These times are for connections to a CN. Clients use the proxy, and it took 5 to 30 s longer (6.3). It waited until HAKeeper gave up on its own previous process, because a proxy did not say when it closed. Then it did not know the CNs until its next refresh, up to 5 s later. Now a proxy withdraws when it closes, and looks for CNs when a connection has none: the first query through the proxy succeeds within 0.3 s after the containers are up, in 6 restarts. After a crash a new proxy still waits up to 30 s, because the old one could still be routing.
+
+With 1M tables the same clean restart took 1.8 s, and more in some runs. Four steps grew with the number of tables or files, and none of them has to (6.7):
+
+| Step, 1M tables, log with changes of 11 tables | Before | After |
+| --- | ---: | ---: |
+| Open the shared storage: it listed all 638,000 files, to check the format of one | 0.44 s | 0.01 s |
+| Read the object lists of the system tables: it read those of all tables | 0.75 s | 0.14 s |
+| Add 14,000 databases to a list that is sorted by ID, in another order | 0.24 s | 0.02 s |
+| TN container started until TAE is open | 2.1 s | 0.95 s |
+| Containers up until SQL is ready | 1.7, 1.8 s | 0.7, 1.0, 1.0, 1.1 s |
+
+The first step is also needed on each CN. The time of the third grew with the square of the number of databases. Also, both CNs take the lock of the upgrade check when they start, and the one that came second waited a full second before it tried again. Now it tries again at once.
+
+What remains is 0.4 s to read the log since the last checkpoint, 0.3 s to start the process, and 0.4 s for a CN to become ready.
+
+After a crash under load it takes longer. All servers were killed at the end of the 1M run, when the log had 30,000 transactions with changes of 16,000 tables. The TN was open after 7 s. The CNs were ready 21 s later: a CN waits until the lease of its killed predecessor ends. `main` has the same wait, and it does not depend on the number of tables.
 
 Item 6.1 was measured alone against `main`, with 6 restarts each. The time from the end of `open-tae` on the TN until a CN noticed it went from 432 ms (21 to 951) to 19 ms (3 to 37), median and range. 50 ms is the pause between two checks, not a limit: a check that itself is slow adds its own time.
+
+### TN memory overall (6.4, 6.5)
+
+After phase 4, the mini acceptance test (1,000 accounts, 20,000 tables, 10 sessions) ends with a peak RSS of 2.7 GiB on the TN, for a live heap of 637 MiB:
+
+| Part | Size | |
+| --- | ---: | --- |
+| Live Go heap | 637 MiB | open tables, log queues, network buffers, locks |
+| Rest of the Go heap | about 640 MiB | partly filled spans, and garbage until the next collection |
+| File cache | 520 MiB | its configured size |
+| mpool | 163 MiB | mostly rows that are not flushed |
+| Free memory in glibc malloc | about 600 MiB | see below |
+| Binary | 110 MiB | |
+
+- **glibc malloc.** 148,000 small objects that live long are spread over 27 arenas, and each keeps a page of 4 KiB. `malloc_trim` runs, but returns only pages that are completely free. With two arenas the peak was 2.0 GiB, with the jemalloc build 2.1 GiB (one run each). The CNs gain 300 to 700 MiB too. The effect on speed must be measured before a default changes.
+- **Go heap.** The settings (`GOGC`) are unchanged so far.
+- **Lock service.** The allocator on the TN keeps an entry for each table that was ever locked. This grows with the tables that were used, not with those in use (6.5).
+- **Global checkpoint.** Its index needs about 80 bytes for each table while it is written: 2.4 GB for 30M tables.
+
+The estimate for the full run is 4 to 6 GiB, and the index in addition while a global checkpoint is written. Phase 5.2 runs the same load with two numbers of accounts, to show that the memory does not follow the number of tables.
+
+### Tables in use on a CN (6.6)
+
+The catalog cache of a CN has a budget, but a table in use needs more than its definition: the partition state, which follows the logtail of the table, and its statistics. Together they are about 8 KB for a small table. A CN kept them until the table was unused for one hour. In one hour, the full run can use every account.
+
+Most of these tables were not even used by a query. One CN runs the job that fills `mo_table_stats`. The job subscribes to each new or changed table of the whole cluster to read its size, and all of them stayed subscribed.
+
+- **Budget.** `open-tables-budget` in `[cn.Engine]`, by default 512 MB, for partition states and statistics together. The sizes are estimates: 8 KiB for a table, and 1 KiB for each row in memory and each object. 0 is no limit.
+- **Replacement.** Every 20 s the CN adds up the sizes. Above the budget, it unsubscribes the least recently used tables until 7/8 of the budget are left. A table that was used in the last 30 s stays, so the memory can exceed the budget if so many tables are in use at the same time. 
+- **Idle time.** Below the budget, a table is unsubscribed after `unsubscribe-idle-time` in `[cn.Engine]` without a use, by default 1 hour, and at least 30 s. A closed connection does not unsubscribe its tables, so that the next one finds them. When the last CN has unsubscribed, the TN closes the table (4.4.2).
+- **Rate.** A sweep unsubscribes up to 2,000 tables per second (4.9.4). The TN handles the requests of a CN in their order, so 14,000 at once stopped all commits and subscriptions of the CN for 1.4 s.
+- **Dropped tables.** A query of an old snapshot may need a table that was dropped since. It asked the TN for the table about 7 times, 6 of them while planning, and used the state of the snapshot when the TN did not find it. Now the CN remembers the answer until it reconnects, and uses it as long as its catalog cache does not have the table either (4.9.5).
+- **The statistics job** does not count as a use. If only the job needed a table, the next sweep unsubscribes it. The job reads new tables in batches of 100,000, and does not hold the states of all tables of a round.
+- **The next use** of an unsubscribed table subscribes to it again. The state then starts at a checkpoint. A transaction with an older snapshot reads the state of its snapshot, as it already did after an hour.
+
+A load of 5 minutes used 7,400 tables of 870 accounts. The heap of the CN with the job went from 1,578 to 1,421 MiB, and that of the other CN did not change (1,412 and 1,405 MiB). So the job was the smaller part. The rest is the catalog cache, within its own budget, and tables that queries did use. With a budget of 32 MB, a load of one minute had no errors, and 25 s later the first CN had 2,503 instead of 6,371 tables.
+
+### Open questions on memory (7)
+
+At the end of a load of 90 s with 530 accounts, a CN had 2.9 GB of resident memory: 1.84 GB Go heap, 0.52 GB file cache (its configured size), 0.29 GB in the arenas of libc of which 16 MB were in use, 0.15 GB program files, and 0.13 GB of other native memory.
+
+- About 1.0 GB of the heap is live. Garbage collection keeps up: one per second, with pauses of 0.3 ms. The rest is what Go allows by default, twice the live heap, and fragmentation. Directly after a collection, 987 MiB of objects use 1,467 MiB.
+- There are 6 million live objects with 175 bytes on average, mostly definitions of tables and rows of the tables in use.
+- A busy CN allocates 354 MiB in 3.6 million objects per second, mostly to plan and run statements. Garbage collection takes 23% of its CPU. A lower limit for the heap would cost more CPU, so fewer allocations may be better.
+
+A table with unflushed rows stays in the memory of the TN, with about 25 KiB per relation. 16 workers flush such tables, and each flush waits about 20 ms for the disk, so 750 relations are flushed per second. A load that creates and fills 450 tables with two indexes per second writes to 1,350, so the TN grew to 10 GB after 120,000 tables. `main` does the same. Flushing many small tables together, or a limit that slows down the writers, would help.
 
 ### Not part of this work
 
@@ -354,9 +463,25 @@ Component numbers are at 1M tables of the target shape. Every PR reports before/
 | 5 | The acceptance test passes at full scale. |
 | 6 | SQL ready within 1 s of a restart, independent of the number of tables. |
 
+### Lock service (6.5)
+
+A table that was ever locked used 960 bytes on the CN that owns its lock table, and 180 bytes in the allocator on the TN, until the process ended. Now a lock service looks every 20 s for tables that nobody uses:
+
+- It forgets the route to a table of another CN after 20 to 40 s.
+- It gives back its own table after 80 to 100 s, if no transaction has a reference to it. The TN then forgets it too. The next lock asks the TN for the table again, which is one request.
+
+What must stay true:
+
+- *A bind has a new version each time.* The TN does not know the last version of a forgotten table, so it keeps one number for all of them: the next version is higher than that of any forgotten bind. A delayed commit with an old bind is rejected.
+- *Order.* A transaction fails if it uses a route to a bind that its owner has replaced. So routes go long before the owner's table. Each use of a route is also a use at the owner.
+- *Changed definitions.* A lock table knows when the definition of its table was last changed, and statements that were compiled before are compiled again. The TN keeps the latest such time of all forgotten tables, and a new lock table starts with it.
+- *Rolling upgrade.* The TN says that it can forget tables. A CN keeps its own tables if the TN does not.
+
 ## Acceptance test
 
 **Data.** 10,000 accounts, each with 10 databases of 100 tables: 10M tables. Every table has 10 columns, a primary key (int, string, (int, string) or (string, string)), two secondary indexes, and 10 rows. Each index is a table, so the catalog holds 30M relations, plus the system tables of each account.
+
+Rows are only in the first 10 tables of each database (`-filled-tables 10`). Each table with rows has 3 small files, one per relation, so with rows in all tables the local disk would hold 30M files of 4 KiB in one directory, more than ext4 can index. Every second table that a session uses is one of them.
 
 **Load.** 1,000 concurrent sessions, half on each CN. Each session repeats:
 
@@ -409,6 +534,45 @@ It passes only if:
 - The memory of GC, and the size of its table file, do not grow with the number of live tables.
 
 The same test runs on `main` first, to separate its bugs from new ones. A short version runs for the PR of 4.6, before the full one.
+
+Result: 25 rounds with the same seed on `main` and on the branch of 3.8. In each of 20 rounds one server, the TN or a CN, was killed and started again. The TN and each CN of the branch had a budget of 4 MB for open tables, so that they closed and unsubscribed tables all the time.
+
+| | `main` | Branch |
+| --- | ---: | ---: |
+| Wrong or failed checks | 0 of 334,856 | 0 of 294,004 |
+| Panics | 0 | 0 |
+| Tables unsubscribed | 0 | 155,985 |
+| Data files in the last round | 41,462 | 39,204 |
+| Data files 2 minutes after everything was dropped | 529 | 604 |
+
+Both log a few reads of missing files. They are deleted checkpoints that GC visits again, and no query sees them.
+
+**1M tables**
+
+1,000 accounts of 10 databases with 100 tables, each with two secondary indexes. 1,000 sessions for 60 s on two CNs, with a pause of 1 s between the rounds, because without it the sessions alone use all 24 cores of the machine. TN, CNs, log service, proxy and clients share it. One run before, two after.
+
+| | Before 3.7, 4.8 | After, two runs | Limit |
+| --- | ---: | ---: | ---: |
+| Connect, p50 / p99 | 115 / 962 ms | 26 / 110, 27 / 123 ms | |
+| Connect + first query on a new account, p50 / p99 | 230 / 2,140 ms | 46 / 149, 47 / 230 ms | p99 500 ms |
+| A cold first select adds, p50 / p99 | 11.7 / 196 ms | 5.9 / 30.5, 5.9 / 35 ms | 10 / 50 ms |
+| Warm select by key, p50 / p99 | 1.5 / 39 ms | 1.4 / 10, 1.4 / 12 ms | |
+| Live heap after a restart, TN / CN1 / CN2 | 160 / 75 / 76 MiB | 160 / 72 / 78, 164 / 78 / 73 MiB | |
+| Peak RSS, TN / CN1 / CN2 | 2,831 / 3,765 / 3,916 MiB | 1,990 / 3,594 / 3,665, 1,913 / 3,519 / 3,538 MiB | |
+| SQL ready after a restart | 2.5 s | 2.7, 2.4 s | 1 s (6.7) |
+
+**`SHOW` with 1M tables** (3.8). The filter for the rows that an account can see was `account_id = X or (account_id = 0 and ...)`. A scan cannot use an `or` to skip blocks, so these queries read the rows of all accounts, each time. Now the filter starts with `account_id in (0, X)`. Second run of each query, less the time of a new connection:
+
+| | Before | After |
+| --- | ---: | ---: |
+| `SHOW COLUMNS` | 249 ms, 2,671 blocks | 8 ms |
+| `SHOW INDEX` | 245 ms, 2,289 blocks | 7 ms |
+| `SELECT ... FROM mo_catalog.mo_columns` for one table | 230 ms, 2,289 blocks | under 1 ms |
+| `SHOW TABLES` | 36 ms, 382 blocks | 32 ms |
+
+Before, the logins of the first 10 s used all cores. A login subscribes to about 9 tables, and the TN opened each of them. To find a table, it decodes whole blocks of `mo_tables` and `mo_columns`. A CN read all rows of an account, and dropped them if it had more than 1,024 tables.
+
+With 100 accounts, 100,000 tables, one run: connect + first query 40 / 87 ms, a cold first select adds 2.9 / 10.7 ms, warm select by key 1.05 / 5.7 ms, SQL ready after 1.4 s. Two of three runs before 4.9.4 had 299 ms or more at p99, because of the stall of a sweep.
 
 **Baseline at reduced scale**
 

@@ -927,6 +927,7 @@ func retryRun(
 	fn func(ctx context.Context) error) error {
 	wait := time.Second
 	maxWait := time.Second * 10
+	conflicted := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -941,6 +942,13 @@ func retryRun(
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Another CN that starts at the same time had the lock. That is no
+		// failure: all CNs must take it, one after the other.
+		if !conflicted && (moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) ||
+			moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged)) {
+			conflicted = true
+			continue
 		}
 		logger.Error("execute task failed, retry later",
 			zap.String("task", name),
