@@ -2388,14 +2388,14 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				eval: withReleasedJSONDecimal(NewCast),
+				eval: withHistoricalJSONDecimal(NewCast),
 			},
 			{
 				overloadId: 1,
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				eval: withReleasedJSONDecimal(NewExplicitCast),
+				eval: withHistoricalJSONDecimal(NewExplicitCast),
 			},
 			{
 				overloadId: 2,
@@ -2467,6 +2467,11 @@ var supportedOperators = []FuncNew{
 				overloadId: exactJSONDecimalCastOverload,
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				eval:       NewCast,
+			},
+			ReleasedJSONDecimalCastOverload: {
+				overloadId: ReleasedJSONDecimalCastOverload,
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				eval:       verifiedReleaseJSONDecimal,
 			},
 		},
 	},

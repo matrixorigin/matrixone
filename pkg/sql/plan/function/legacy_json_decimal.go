@@ -30,6 +30,10 @@ import (
 // v4.2.9 persisted CAST 0 for assignments and CAST 1 for explicit decimals.
 const exactJSONDecimalCastOverload = 14
 
+// ReleasedJSONDecimalCastOverload records a verified v4.2 archive producer.
+// CAST 0/1 alone cannot distinguish v4.2 from pre-exact main.
+const ReleasedJSONDecimalCastOverload = 15
+
 type legacyJSONDecimalBindingKey struct{}
 type preExactJSONDecimalFoldKey struct{}
 
@@ -53,33 +57,51 @@ func isJSONDecimalCast(from, to types.T) bool {
 	return from == types.T_json && (to == types.T_decimal64 || to == types.T_decimal128)
 }
 
-// Keep the release's float conversion attached to its original wire IDs.
-// Direct NewCast calls and newly bound SQL use the exact conversion.
-func withReleasedJSONDecimal(other executeLogicOfOverload) executeLogicOfOverload {
+type jsonDecimalEra uint8
+
+const (
+	unknownJSONDecimal jsonDecimalEra = iota
+	releasedJSONDecimal
+	preExactJSONDecimal
+)
+
+// Stored CAST 0/1 can come from either producer. Only the archive proof
+// process may evaluate a specific historical candidate on those wire IDs.
+func withHistoricalJSONDecimal(other executeLogicOfOverload) executeLogicOfOverload {
 	return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-		target := *parameters[1].GetType()
-		if !isJSONDecimalCast(parameters[0].GetType().Oid, target.Oid) {
+		if !isJSONDecimalCast(parameters[0].GetType().Oid, parameters[1].GetType().Oid) {
 			return other(parameters, result, proc, length)
 		}
-		source := vector.GenerateFunctionStrParameter(parameters[0])
-		preExact := proc.Ctx != nil && proc.Ctx.Value(preExactJSONDecimalFoldKey{}) != nil
-		if target.Oid == types.T_decimal64 {
-			out := vector.MustFunctionResult[types.Decimal64](result)
-			if preExact {
-				return legacyJSONDecimal(proc.Ctx, source, out, length, target, types.Decimal64FromFloat64, types.ParseDecimal64)
-			}
-			return legacyJSONDecimal(proc.Ctx, source, out, length, target, releasedDecimal64, nil)
+		era := unknownJSONDecimal
+		if proc.Ctx != nil && proc.Ctx.Value(preExactJSONDecimalFoldKey{}) != nil {
+			era = preExactJSONDecimal
+		} else if legacyJSONDecimalBinding(proc.Ctx) {
+			era = releasedJSONDecimal
 		}
-		out := vector.MustFunctionResult[types.Decimal128](result)
-		if preExact {
-			return legacyJSONDecimal(proc.Ctx, source, out, length, target, types.Decimal128FromFloat64, types.ParseDecimal128)
-		}
-		return legacyJSONDecimal(proc.Ctx, source, out, length, target, releasedDecimal128, nil)
+		return evalHistoricalJSONDecimal(parameters, result, proc, length, era)
 	}
 }
 
+func verifiedReleaseJSONDecimal(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if !isJSONDecimalCast(parameters[0].GetType().Oid, parameters[1].GetType().Oid) {
+		return moerr.NewInvalidInput(proc.Ctx, "invalid released JSON to DECIMAL cast")
+	}
+	return evalHistoricalJSONDecimal(parameters, result, proc, length, releasedJSONDecimal)
+}
+
+func evalHistoricalJSONDecimal(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, era jsonDecimalEra) error {
+	target := *parameters[1].GetType()
+	source := vector.GenerateFunctionStrParameter(parameters[0])
+	if target.Oid == types.T_decimal64 {
+		return legacyJSONDecimal(proc.Ctx, source, vector.MustFunctionResult[types.Decimal64](result),
+			length, target, era, releasedDecimal64, types.Decimal64FromFloat64, types.ParseDecimal64)
+	}
+	return legacyJSONDecimal(proc.Ctx, source, vector.MustFunctionResult[types.Decimal128](result),
+		length, target, era, releasedDecimal128, types.Decimal128FromFloat64, types.ParseDecimal128)
+}
+
 func legacyJSONDecimal[T types.Decimal](ctx context.Context, source vector.FunctionParameterWrapper[types.Varlena], result *vector.FunctionResult[T],
-	length int, target types.Type, convert func(float64, int32, int32) (T, error), parseInteger func(string, int32, int32) (T, error)) error {
+	length int, target types.Type, era jsonDecimalEra, release, main func(float64, int32, int32) (T, error), parseInteger func(string, int32, int32) (T, error)) error {
 	for i := uint64(0); i < uint64(length); i++ {
 		raw, null := source.GetStrValue(i)
 		if null {
@@ -87,39 +109,49 @@ func legacyJSONDecimal[T types.Decimal](ctx context.Context, source vector.Funct
 			continue
 		}
 		bj := types.DecodeJson(raw)
-		var f float64
-		var ok bool
-		if parseInteger != nil && (bj.Type == bytejson.TpCodeInt64 || bj.Type == bytejson.TpCodeUint64) {
-			// Main retained integer digits when they fit, falling back to
-			// the float conversion (including its errors) otherwise.
-			text, _ := jsonDecimalText(bj)
-			if value, err := parseInteger(text, target.Width, target.Scale); err == nil {
-				if err = result.Append(value, false); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-		if parseInteger == nil && bj.Type == bytejson.TpCodeString {
-			// v4.2.9 stripped a second pair of quotes before ParseFloat.
-			s := bj.GetString()
-			if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-				s = s[1 : len(s)-1]
-			}
-			var err error
-			f, err = strconv.ParseFloat(string(s), 64)
-			ok = err == nil
-		} else {
-			f, null, ok = jsonToScalar(bj)
-		}
-		if !ok {
-			return jsonCastErr(ctx, target.Oid)
-		}
+		f, null, ok := jsonToScalar(bj)
 		if null {
 			result.AppendMustNull()
 			continue
 		}
-		value, err := convert(f, target.Width, target.Scale)
+		var value, intermediate T
+		var err, mainErr error
+		if era != releasedJSONDecimal {
+			if !ok {
+				mainErr = jsonCastErr(ctx, target.Oid)
+			} else {
+				// Main tried the integer digits first and fell back to
+				// the float conversion when the target could not hold them.
+				integer := bj.Type == bytejson.TpCodeInt64 || bj.Type == bytejson.TpCodeUint64
+				if integer {
+					text, _ := jsonDecimalText(bj)
+					intermediate, mainErr = parseInteger(text, target.Width, target.Scale)
+				}
+				if !integer || mainErr != nil {
+					intermediate, mainErr = main(f, target.Width, target.Scale)
+				}
+			}
+		}
+		if era == preExactJSONDecimal {
+			value, err = intermediate, mainErr
+		} else {
+			// v4.2.9 stripped a second pair of quotes before ParseFloat.
+			if bj.Type == bytejson.TpCodeString {
+				s := bj.GetString()
+				if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+					f, err = strconv.ParseFloat(string(s[1:len(s)-1]), 64)
+					ok = err == nil
+				}
+			}
+			if !ok {
+				err = jsonCastErr(ctx, target.Oid)
+			} else {
+				value, err = release(f, target.Width, target.Scale)
+			}
+			if era == unknownJSONDecimal && ((err == nil) != (mainErr == nil) || err == nil && value != intermediate) {
+				return moerr.NewNotSupported(ctx, "ambiguous historical JSON to DECIMAL conversion; verify the original table version before recomputing this value")
+			}
+		}
 		if err != nil {
 			return err
 		}

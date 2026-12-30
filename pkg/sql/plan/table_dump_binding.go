@@ -776,7 +776,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	if mode&tableDumpBindingPreExactJSONDecimalDefault != 0 {
 		bindCtx = function.WithPreExactJSONDecimalFold(bindCtx)
 	}
-	if mode&(tableDumpBindingHistoricalJSON|tableDumpBindingPreExactJSONDecimalDefault) != 0 {
+	if mode&(tableDumpBindingHistoricalJSON|tableDumpBindingPreExactJSONDecimalDefault|tableDumpBindingLegacyJSONDecimal) != 0 {
 		// Constant folding executes with proc.Ctx. This process is private to
 		// origin verification; restore its context before the next candidate.
 		if mode&tableDumpBindingPreJSON != 0 {
@@ -1250,6 +1250,9 @@ func recoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef, ra
 	var owners []tableDumpExpression
 	for i, item := range tableDumpExpressions(target) {
 		expr := recovery.expressions[i]
+		if verifiedRelease && expr != nil {
+			pinReleasedJSONDecimal(expr)
+		}
 		if expr == nil || proto.Equal(item.expr, expr) {
 			continue
 		}
@@ -1271,6 +1274,17 @@ func recoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef, ra
 		}
 	}
 	return replacement, recovery.releasedPower, nil
+}
+
+// Only stamp an independently reconstructed tree. A raw CAST 0/1 from an
+// unqualified archive must keep its ambiguity across LOAD and ALTER COPY.
+func pinReleasedJSONDecimal(expr *planpb.Expr) {
+	_ = planpb.VisitExprTree(expr, func(node *planpb.Expr) error {
+		if isJSONDecimalConversion(node) && (isCastOverload(node, 0) || isCastOverload(node, 1)) {
+			node.GetF().Func.Obj = function.EncodeOverloadID(function.CAST, function.ReleasedJSONDecimalCastOverload)
+		}
+		return nil
+	})
 }
 
 func tableDumpHasPower(expr *planpb.Expr, releasedOnly bool) bool {
@@ -1977,9 +1991,12 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			want = sourceItems[i].expr
 		}
 		var previousRegistry, hasBoundLegacyClock, hasWholeSecondsUnix, hasBoundLegacyTemporalSelector bool
-		var hasJSONDecimal, hasBoundBit bool
+		var hasJSONDecimal, hasPinnedJSONDecimal, hasBoundBit bool
 		_ = planpb.VisitExprTree(want, func(node *planpb.Expr) error {
-			hasJSONDecimal = hasJSONDecimal || isJSONDecimalConversion(node)
+			if isJSONDecimalConversion(node) {
+				hasJSONDecimal = true
+				hasPinnedJSONDecimal = hasPinnedJSONDecimal || isCastOverload(node, function.ReleasedJSONDecimalCastOverload)
+			}
 			hasBoundBit = hasBoundBit || node.Typ.Id == int32(types.T_bit)
 			hasBoundLegacyClock = hasBoundLegacyClock || legacyNoArgCurrentTimestamp(node) != nil
 			hasBoundLegacyTemporalSelector = hasBoundLegacyTemporalSelector || hasLegacyTemporalSelectorIntegerArm(node)
@@ -2389,6 +2406,11 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				releasedJSONDefault := bindingMode&tableDumpBindingReleasedJSONDecimalDefault != 0
 				dependency.captureUnfolded = dependency.captureUnfolded || releasedJSONDefault
 				result, err := bindTableDumpExpression(ctx, scope, declaration, ast, increment, bindingMode, &dependency)
+				if err == nil && hasPinnedJSONDecimal && (bindingMode&tableDumpBindingLegacyJSONDecimal != 0 || releasedJSONDefault) {
+					// A subsequent DUMP of a verified LOAD must reproduce the
+					// entire pinned expression, never a per-node mixture.
+					pinReleasedJSONDecimal(result)
+				}
 				if err == nil && releasedJSONDefault && result.GetLit() != nil && isJSONDecimalConversion(dependency.unfolded) {
 					// v4.2 copied nullability from the JSON operand before folding.
 					// JSON_EXTRACT then inferred it from all its arguments. Restore

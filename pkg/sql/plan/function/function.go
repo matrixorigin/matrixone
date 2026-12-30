@@ -980,7 +980,7 @@ func GetFunctionByNameWithOverload(
 	if r.fid == CAST && r.overloadId == exactJSONDecimalCastOverload && (overloadID == 0 || overloadID == 1) {
 		return r, nil
 	}
-	if !validFunctionOverloadID(r.fid, overloadID) {
+	if !validFunctionOverloadID(r.fid, overloadID) || r.fid == CAST && overloadID == ReleasedJSONDecimalCastOverload {
 		return FuncGetResult{}, moerr.NewInvalidInputf(ctx, "function overload %s.%d not found", name, overloadID)
 	}
 	if !f.bindsOverload(int(overloadID)) {

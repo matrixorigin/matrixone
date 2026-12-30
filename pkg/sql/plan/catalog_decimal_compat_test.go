@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -500,6 +501,11 @@ func TestStoredJSONDecimalV429(t *testing.T) {
 	fresh := mustBuildPlan(t, NewMockCompilerContext(false, proc), stmt).GetDdl().GetCreateTable().GetTableDef()
 	wire, err := fresh.Marshal()
 	require.NoError(t, err)
+	recovered, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(NewMockCompilerContext(false, proc), fresh)
+	require.NoError(t, err)
+	require.NotNil(t, recovered)
+	verified, err := recovered.Marshal()
+	require.NoError(t, err)
 
 	input := batch.NewWithSize(1)
 	defer input.Clean(proc.Mp())
@@ -518,7 +524,7 @@ func TestStoredJSONDecimalV429(t *testing.T) {
 		table []byte
 		want  []string
 	}{
-		{"released", fixture.Table, nil},
+		{"verified release", verified, nil},
 		{"fresh", wire, []string{"1000000000000000.01", "1000000000000000.02", "2.50", "-1.01"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -575,7 +581,8 @@ func TestJSONDecimalDumpV429(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, recovered)
 	for i := 1; i <= 3; i++ {
-		require.Equal(t, old.Cols[i].GeneratedCol.Expr.GetF().Func.Obj, recovered.Cols[i].GeneratedCol.Expr.GetF().Func.Obj)
+		require.True(t, isCastOverload(recovered.Cols[i].GeneratedCol.Expr, function.ReleasedJSONDecimalCastOverload))
+		require.False(t, isCastOverload(old.Cols[i].GeneratedCol.Expr, function.ReleasedJSONDecimalCastOverload))
 	}
 	require.True(t, mustAnalyzeDumpBindings(t, compiler, fresh, recovered))
 	old.Cols[2].GeneratedCol.Expr.Typ.Scale++
@@ -651,9 +658,23 @@ func TestJSONDecimalDumpNested(t *testing.T) {
 	require.NotNil(t, recovered)
 	for _, item := range tableDumpExpressions(recovered) {
 		require.True(t, hasLegacyJSONDecimalCast(item.expr), item.name)
+		_ = pb.VisitExprTree(item.expr, func(node *pb.Expr) error {
+			if isJSONDecimalConversion(node) {
+				require.True(t, isCastOverload(node, function.ReleasedJSONDecimalCastOverload))
+			}
+			return nil
+		})
 	}
 	require.True(t, mustAnalyzeDumpBindings(t, compiler, fresh, recovered))
 	require.True(t, mustAnalyzeDumpBindings(t, compiler, recovered, recovered))
+	for _, item := range tableDumpExpressions(fresh) {
+		stmt, ast, _, err := parseTableDumpExpression(t.Context(), item.origin, "")
+		require.NoError(t, err)
+		defer stmt.Free()
+		raw, err := bindTableDumpExpression(compiler, fresh, item, ast, 0, tableDumpBindingLegacyJSONDecimal, &tableDumpDefaultSession{})
+		require.NoError(t, err)
+		checkHistoricalJSONDecimal(t, raw, `"1.005"`)
+	}
 }
 
 func TestJSONDecimal64FoldedDefault(t *testing.T) {
@@ -677,5 +698,109 @@ func TestJSONDecimal64FoldedDefault(t *testing.T) {
 		old.Cols[0].Default.Expr.GetLit().GetDecimal64Val().A += 10
 		_, err = AnalyzeTableDumpBindings(compiler, fresh, old)
 		require.ErrorContains(t, err, "cannot verify bound default")
+	}
+}
+
+// The original CREATE plans at 9f5b647537 and v4.2.9 have indistinguishable
+// CAST IDs. Re-evaluate their actual saved trees at the DML boundary.
+func TestStoredJSONDecimalUnknownProducer(t *testing.T) {
+	data, err := os.ReadFile("testdata/json_decimal_generated_main.json")
+	require.NoError(t, err)
+	var fixtures []struct {
+		SQL, Input string
+		Table      []byte
+	}
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	require.Len(t, fixtures, 4)
+	release := readJSONPrices(t)
+	for _, fixture := range fixtures {
+		t.Run(fixture.SQL, func(t *testing.T) {
+			compiler := newTestCompiler(t, false)
+			fresh := mustPlanWithContext(t, t.Context(), compiler, fixture.SQL).GetDdl().GetCreateTable().TableDef
+			stored := new(pb.TableDef)
+			require.NoError(t, stored.Unmarshal(fixture.Table))
+			require.True(t, mustAnalyzeDumpBindings(t, compiler, fresh, stored))
+			require.NoError(t, MigrateLegacyCatalogTableDef(t.Context(), compiler.GetProcess(), stored))
+			for _, col := range stored.Cols[1:3] {
+				checkHistoricalJSONDecimal(t, col.GeneratedCol.Expr, fixture.Input)
+			}
+		})
+	}
+	old := new(pb.TableDef)
+	require.NoError(t, old.Unmarshal(release.Table))
+	for _, col := range old.Cols[1:4] {
+		checkHistoricalJSONDecimal(t, col.GeneratedCol.Expr, `"-1.005"`)
+	}
+}
+
+func checkHistoricalJSONDecimal(t *testing.T, expr *pb.Expr, divergent string) {
+	t.Helper()
+	proc := testutil.NewPlanProcess(t)
+	expr, err := newSelectBuilder(t).applyGeneratedColumnAssignmentCast(DeepCopyExpr(expr), false)
+	require.NoError(t, err)
+	exec := mustNewExecutor(t, proc, expr)
+	defer exec.Free()
+	for _, doc := range []string{`"2.00"`, "null", divergent} {
+		input := batch.NewWithSize(1)
+		defer input.Clean(proc.Mp())
+		input.Vecs[0] = vector.NewVec(types.T_json.ToType(), proc.Mp())
+		j, err := types.ParseStringToByteJson(doc)
+		require.NoError(t, err)
+		raw, err := j.Marshal()
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendBytes(input.Vecs[0], raw, false, proc.Mp()))
+		input.SetRowCount(1)
+		out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+		if doc == divergent {
+			require.ErrorContains(t, err, "ambiguous historical JSON to DECIMAL")
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, doc == "null", out.IsNull(0))
+		if doc != "null" {
+			if out.GetType().Oid == types.T_bool {
+				require.True(t, vector.GetFixedAtWithTypeCheck[bool](out, 0))
+			} else {
+				require.Equal(t, map[int32]string{0: "2", 2: "2.00"}[out.GetType().Scale], formatDecimalResult(out))
+			}
+		}
+	}
+}
+
+func TestStoredJSONDecimalWritePlans(t *testing.T) {
+	mock := newCheckAlterOptimizer(t, "create table json_prices("+jsonPricesColumns+", k json, id int primary key)")
+	old := new(pb.TableDef)
+	require.NoError(t, old.Unmarshal(readJSONPrices(t).Table))
+	source := mock.ctxt.tables["json_prices"]
+	source.Name2ColIndex = make(map[string]int32)
+	for i, col := range source.Cols {
+		col.ColId = uint64(i + 1)
+		source.Name2ColIndex[col.Name] = int32(i)
+		if col.GeneratedCol != nil {
+			col.GeneratedCol = FindColumn(old.Cols, col.Name).GeneratedCol
+		}
+	}
+	for _, sql := range []string{
+		"insert into json_prices(j,id) select k,id+1 from json_prices",
+		"update json_prices set j=k",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			query := mustPlan(t, mock, sql).GetQuery()
+			var implicit, explicit bool
+			for _, node := range query.Nodes {
+				for _, expr := range node.ProjectList {
+					require.NoError(t, pb.VisitExprTree(expr, func(e *pb.Expr) error {
+						if isJSONDecimalConversion(e) {
+							implicit = implicit || isCastOverload(e, 0)
+							explicit = explicit || isCastOverload(e, 1)
+							require.True(t, isCastOverload(e, 0) || isCastOverload(e, 1))
+						}
+						return nil
+					}))
+				}
+			}
+			require.True(t, implicit)
+			require.True(t, explicit)
+		})
 	}
 }

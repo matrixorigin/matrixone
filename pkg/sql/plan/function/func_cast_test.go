@@ -4887,7 +4887,7 @@ func TestJSONDecimalCastBindings(t *testing.T) {
 			for _, tc := range []struct {
 				bound FuncGetResult
 				want  string
-			}{{old, "-1.00"}, {fresh, "-1.01"}} {
+			}{{FuncGetResult{fid: CAST, overloadId: ReleasedJSONDecimalCastOverload}, "-1.00"}, {fresh, "-1.01"}} {
 				ov, err := GetFunctionById(proc.Ctx, tc.bound.GetEncodedOverloadID())
 				require.NoError(t, err)
 				nulls := []bool{false, false, true}
