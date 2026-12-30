@@ -9264,12 +9264,24 @@ func getForeignKeyData(ctx CompilerContext, dbName string, tableDef *TableDef, d
 	// SET NULL writes the child key directly. Check before resolving the
 	// parent, including when foreign_key_checks=0 defers binding.
 	// Physical reconstruction can carry an already existing layout.
-	validateGenerated := fkHasSetNullAction(fkData.Def) &&
-		ddlReplayForTable(gctx, tableDef.Name) == nil && !trustedForeignKeyLayoutRebuild(gctx)
+	authored := ddlReplayForTable(gctx, tableDef.Name) == nil && !trustedForeignKeyLayoutRebuild(gctx)
+	validateGenerated := fkHasSetNullAction(fkData.Def) && authored
+	localColumns := make(map[string]struct{}, len(def.KeyParts))
 	// get the column (id,name,type) from tableDef for the foreign key
 	for i, keyPart := range def.KeyParts {
 		colName := keyPart.ColName.ColName()
 		if colDef, has := name2ColDef[colName]; has {
+			// Multiple FK slots mapping to one child column cannot both be
+			// maintained by a cascading update of distinct parent columns.
+			// Reject newly authored duplicate identities before resolving the
+			// parent (including FOREIGN_KEY_CHECKS=0 / forward references).
+			// Trusted physical replay preserves existing historical layouts.
+			if authored {
+				if _, duplicate := localColumns[colDef.Name]; duplicate {
+					return nil, moerr.NewErrDupFieldName(gctx, keyPart.ColName.ColNameOrigin())
+				}
+				localColumns[colDef.Name] = struct{}{}
+			}
 			if validateGenerated && colDef.GeneratedCol != nil {
 				return nil, moerr.NewErrWrongFkOptionForGeneratedColumn(gctx, "SET NULL")
 			}
