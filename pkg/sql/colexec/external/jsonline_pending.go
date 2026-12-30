@@ -19,6 +19,7 @@ import "github.com/matrixorigin/matrixone/pkg/common/moerr"
 // jsonLinePending owns the bytes between CSV reads. Its scanner only decides
 // when another full JSON parse is useful; bytejson decides validity.
 type jsonLinePending struct {
+	startLine                         int64
 	data                              []byte
 	depth                             int
 	inString, escaped, closed, sealed bool

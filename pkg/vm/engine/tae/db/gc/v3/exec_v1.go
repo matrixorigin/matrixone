@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"go.uber.org/zap"
 
@@ -66,10 +67,8 @@ type CheckpointBasedGCJob struct {
 		canGCCacheSize     int
 	}
 	sourcer        engine.BaseReader
-	snapshotMeta   *logtail.SnapshotMeta
-	snapshots      *logtail.SnapshotInfo
+	tables         *logtail.TableSnapshots
 	iscpTables     map[uint64]types.TS
-	pitr           *logtail.PitrInfo
 	ts             *types.TS
 	globalCkpLoc   objectio.Location
 	globalCkpVer   uint32
@@ -87,10 +86,8 @@ func NewCheckpointBasedGCJob(
 	globalCkpLoc objectio.Location,
 	gckpVersion uint32,
 	sourcer engine.BaseReader,
-	pitr *logtail.PitrInfo,
-	snapshots *logtail.SnapshotInfo,
+	tables *logtail.TableSnapshots,
 	iscpTables map[uint64]types.TS,
-	snapshotMeta *logtail.SnapshotMeta,
 	checkpointCli checkpoint.Runner,
 	syncProtection *SyncProtectionManager,
 	buffer *batch.FreeList,
@@ -102,9 +99,7 @@ func NewCheckpointBasedGCJob(
 ) *CheckpointBasedGCJob {
 	e := &CheckpointBasedGCJob{
 		sourcer:        sourcer,
-		snapshotMeta:   snapshotMeta,
-		snapshots:      snapshots,
-		pitr:           pitr,
+		tables:         tables,
 		ts:             ts,
 		globalCkpLoc:   globalCkpLoc,
 		globalCkpVer:   gckpVersion,
@@ -127,9 +122,7 @@ func (e *CheckpointBasedGCJob) Close() error {
 		e.sourcer.Close()
 		e.sourcer = nil
 	}
-	e.snapshotMeta = nil
-	e.snapshots = nil
-	e.pitr = nil
+	e.tables = nil
 	e.ts = nil
 	e.globalCkpLoc = nil
 	e.globalCkpVer = 0
@@ -162,9 +155,7 @@ func (e *CheckpointBasedGCJob) Execute(ctx context.Context) error {
 
 	fineFilter, err := MakeSnapshotAndPitrFineFilter(
 		e.ts,
-		e.snapshots,
-		e.pitr,
-		e.snapshotMeta,
+		e.tables,
 		transObjects,
 		e.iscpTables,
 		e.checkpointCli,
@@ -329,39 +320,39 @@ func MakeBloomfilterCoarseFilter(
 }
 
 // makeTableExists returns a function that tells whether a table existed when
-// makeTableExists was called.
-func makeTableExists(snapshotMeta *logtail.SnapshotMeta, checkpointCli checkpoint.Runner) func(dbID, tableID uint64) bool {
+// makeTableExists was called, or at the end of the last checkpoint that GC scanned.
+func makeTableExists(
+	tables *logtail.TableSnapshots, checkpointCli checkpoint.Runner,
+) func(ctx context.Context, dbID, tableID uint64) (bool, error) {
 	cat := checkpointCli.GetCatalog()
+	var lookup *catalog.TableLookup
+	if cat != nil {
+		lookup = cat.NewTableLookup()
+	}
 	now := types.BuildTS(time.Now().UTC().UnixNano(), 0)
-	return func(dbID, tableID uint64) bool {
-		if _, ok := snapshotMeta.GetAccountId(tableID); ok {
-			return true
+	return func(ctx context.Context, dbID, tableID uint64) (bool, error) {
+		if _, ok, err := tables.Account(ctx, dbID, tableID); err != nil || ok {
+			return ok, err
 		}
 		if cat == nil {
-			return false
+			return false, nil
 		}
-		db, err := cat.GetDatabaseByID(dbID)
-		if err != nil {
-			return false
-		}
-		table, err := db.GetTableEntryByID(tableID)
-		if err != nil {
-			return false
+		table, exists, err := lookup.Get(ctx, dbID, tableID)
+		if err != nil || table == nil {
+			return exists, err
 		}
 		// The MVCC chain behind GetDeleteAtLocked is mutated by concurrent
 		// catalog drops, under the lock of the entry.
 		table.RLock()
 		defer table.RUnlock()
 		drop := table.GetDeleteAtLocked()
-		return drop.IsEmpty() || drop.GT(&now)
+		return drop.IsEmpty() || drop.GT(&now), nil
 	}
 }
 
 func MakeSnapshotAndPitrFineFilter(
 	ts *types.TS,
-	snapshots *logtail.SnapshotInfo,
-	pitrs *logtail.PitrInfo,
-	snapshotMeta *logtail.SnapshotMeta,
+	tables *logtail.TableSnapshots,
 	transObjects map[string]map[uint64]*ObjectEntry,
 	iscpTables map[uint64]types.TS,
 	checkpointCli checkpoint.Runner,
@@ -376,8 +367,7 @@ func MakeSnapshotAndPitrFineFilter(
 		v2.GCCheckpointFilterDurationHistogram.Observe(duration)
 		v2.GCSnapshotCollectDurationHistogram.Observe(duration)
 	}()
-	tableExists := makeTableExists(snapshotMeta, checkpointCli)
-	tableSnapshots := snapshotMeta.TableSnapshots(snapshots, pitrs)
+	tableExists := makeTableExists(tables, checkpointCli)
 	return func(
 		ctx context.Context,
 		bm *bitmap.Bitmap,
@@ -386,6 +376,7 @@ func MakeSnapshotAndPitrFineFilter(
 	) error {
 		createTSs := vector.MustFixedColNoTypeCheck[types.TS](bat.Vecs[1])
 		deleteTSs := vector.MustFixedColNoTypeCheck[types.TS](bat.Vecs[2])
+		dbIDs := vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[3])
 		tableIDs := vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[4])
 		for i := 0; i < bat.Vecs[0].Length(); i++ {
 			buf := bat.Vecs[0].GetRawBytesAt(i)
@@ -395,14 +386,21 @@ func MakeSnapshotAndPitrFineFilter(
 			createTS := createTSs[i]
 			deleteTS := deleteTSs[i]
 
-			sp, pitr := tableSnapshots.Get(tableID)
+			sp, pitr, err := tables.Get(ctx, dbIDs[i], tableID)
+			if err != nil {
+				return err
+			}
 
 			if transObjects[name] != nil {
 				tables := transObjects[name]
 				if objectEntry := tables[tableID]; objectEntry != nil {
 					// The table has not been dropped, and the dropTS is empty, so it cannot be deleted.
-					if objectEntry.dropTS.IsEmpty() && tableExists(objectEntry.db, tableID) {
-						continue
+					if objectEntry.dropTS.IsEmpty() {
+						if exists, err := tableExists(ctx, objectEntry.db, tableID); err != nil {
+							return err
+						} else if exists {
+							continue
+						}
 					}
 
 					if !logtail.ObjectIsSnapshotRefers(

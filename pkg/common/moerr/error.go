@@ -1911,6 +1911,14 @@ func NewWrongValueCountOnRow(ctx context.Context, row int) *Error {
 	return newError(ctx, ErrWrongValueCountOnRow, row)
 }
 
+// NewWrongValueCountOnRowf keeps a source-specific diagnostic in the wire
+// message while preserving the MySQL column-count error and SQLSTATE.
+func NewWrongValueCountOnRowf(ctx context.Context, format string, args ...any) *Error {
+	err := NewWrongValueCountOnRow(ctx, 0)
+	err.message = fmt.Sprintf(format, args...)
+	return err
+}
+
 func NewViewWrongList(ctx context.Context) *Error {
 	return newError(ctx, ErrViewWrongList)
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -2656,6 +2657,90 @@ func TestFillValuesOfParamsInstallsValueOnlyNumericSourceRewrite(t *testing.T) {
 			require.NotNil(t, precisionLiteral, result.String())
 			require.True(t, precisionLiteral.GetBval(), result.String())
 		})
+	}
+}
+
+func TestPreparedConditionDoesNotReplaceConstantResults(t *testing.T) {
+	for _, query := range []string{
+		"select case when ? = cast(7 as decimal(20,0)) then 11 else 13 end",
+		"select if(? = cast(7 as decimal(20,0)), 11, 13)",
+	} {
+		t.Run(query, func(t *testing.T) {
+			tmpl := mustPlanSQL(t, "prepare p from '"+query+"'").GetDcl().GetPrepare().Plan
+			bound, _, err := FillValuesOfParamsInPlanWithSpecialization(
+				context.Background(), tmpl, []any{ParamValue{
+					Value: "7.1", SourceType: types.T_varchar.ToType(), HasSourceType: true, EnableNumericPrefix: true,
+				}})
+			require.NoError(t, err)
+			result := findPlanFunctionExpr(bound, "case")
+			if result == nil {
+				result = findPlanFunctionExpr(bound, "if")
+			}
+			require.NotNil(t, result)
+			args := result.GetF().Args
+			require.Len(t, args, 3)
+			require.Equal(t, int64(11), args[1].GetLit().GetI64Val(), args[1].String())
+			require.Equal(t, int64(13), args[2].GetLit().GetI64Val(), args[2].String())
+		})
+	}
+}
+
+func TestPreparedNullIfKeepsStringSpelling(t *testing.T) {
+	tmpl := mustPlanSQL(t, "prepare p from 'select nullif(?, 7)'").GetDcl().GetPrepare().Plan
+	for _, tc := range []struct {
+		name  string
+		param ParamValue
+	}{
+		{"SQL", ParamValue{Value: "008", SourceType: types.T_varchar.ToType(), HasSourceType: true}},
+		{"binary", ParamValue{Value: "008", IsBinaryProtocol: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			bound, _, err := FillValuesOfParamsInPlanWithSpecialization(proc.Ctx, tmpl, []any{tc.param})
+			require.NoError(t, err)
+			result := findPlanFunctionExpr(bound, "case")
+			require.NotNil(t, result)
+			vec, free, err := colexec.GetReadonlyResultFromNoColumnExpression(proc, result)
+			require.NoError(t, err)
+			defer free()
+			require.Equal(t, "008", vec.GetStringAt(0))
+		})
+	}
+}
+
+func TestPreparedNullIfCTASPreservesResultType(t *testing.T) {
+	ctx := context.Background()
+	const sql = "create table dst as select ? as label, nullif(?, cast(7 as decimal(20,0))) as v"
+	stmt := mustParseStmt(t, ctx, sql)
+	defer stmt.Free()
+	tmpl := mustPlanSQL(t, "prepare p from '"+sql+"'").GetDcl().GetPrepare().Plan
+
+	// Only the second parameter has a numeric comparison. The inferred
+	// column follows its return type on every execution of the same plan.
+	for _, source := range []types.Type{
+		types.T_varchar.ToType(),
+		types.New(types.T_varbinary, 9, 0),
+		types.T_blob.ToType(),
+		types.New(types.T_varchar, 3, 0),
+	} {
+		label := ParamValue{Value: "tag", SourceType: types.T_varchar.ToType(), HasSourceType: true}
+		param := ParamValue{SourceType: source, HasSourceType: true, EnableNumericPrefix: true}
+		if source.Oid == types.T_blob {
+			label = ParamValue{Value: "tag", IsBinaryProtocol: true}
+			param = ParamValue{RuntimeType: source, HasRuntimeType: true, IsBinaryProtocol: true,
+				IsBinaryString: true, EnableNumericPrefix: true}
+		}
+		for _, value := range []any{"7.1", nil} {
+			param.Value = value
+			bound, _, err := FillValuesOfParamsInPlanWithSpecialization(ctx, tmpl, []any{label, param})
+			require.NoError(t, err)
+			require.NoError(t, RefreshPreparedCTASInferredColumns(ctx, bound, tmpl, stmt))
+			got := bound.GetDdl().GetCreateTable().TableDef.Cols[1].Typ
+			require.Equal(t, source.Oid, types.T(got.Id), "value %v", value)
+			require.Equal(t, source.Width, got.Width)
+			require.False(t, got.NotNullable)
+		}
 	}
 }
 

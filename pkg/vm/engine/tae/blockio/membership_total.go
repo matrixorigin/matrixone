@@ -75,6 +75,52 @@ func withScopedTotalMembership(ctx context.Context, info *objectio.BlockInfo,
 			output.Vecs[column] = inputs[i]
 		}
 		output.SetRowCount(rows)
+		finish := func(physical []int64, selected int, all bool) error {
+			for i, column := range early {
+				output.Vecs[column] = inputs[i]
+			}
+			if selected == 0 {
+				borrowed.restore(output)
+				output.CleanOnlyData()
+				return nil
+			}
+			output.SetRowCount(selected)
+			if err := borrowed.gather(output, physical, all, request, mp); err != nil {
+				if mpool.IsRetryableAllocationCapacity(err) {
+					fallback = true
+					return nil
+				}
+				return err
+			}
+			late := columnPositionsComplement(early, len(columns))
+			var readRows []int64
+			if !all {
+				readRows = physical
+			}
+			if err := loadMembershipColumns(ctx, info, columns, typs, late, readRows, policy, output, mp, fs, request, s); err != nil {
+				if mpool.IsRetryableAllocationCapacity(err) {
+					fallback = true
+					return nil
+				}
+				return err
+			}
+			output.SetRowCount(selected)
+			return nil
+		}
+		if selectBoth := request.Membership.SelectBoth; selectBoth != nil {
+			if kept, tested, ok := selectBoth(output, early); ok {
+				if tested < len(kept) || tested > rows {
+					return moerr.NewInvalidInputNoCtx("invalid membership probe count")
+				}
+				if err := validateReaderFilterResult(engine.ReaderFilterResult{Sels: kept}, rows, len(kept)); err != nil {
+					return err
+				}
+				// A capacity fallback repeats the ordinary predicates, so
+				// reverse only the rejections attributable to membership.
+				rejected = tested - len(kept)
+				return finish(kept, len(kept), len(kept) == rows)
+			}
+		}
 		member, err := request.Membership.Select(output, request.Membership.Columns)
 		if err != nil {
 			return err
@@ -88,9 +134,7 @@ func withScopedTotalMembership(ctx context.Context, info *objectio.BlockInfo,
 		}
 		rejected = rows - count
 		if count == 0 {
-			borrowed.restore(output)
-			output.CleanOnlyData()
-			return nil
+			return finish(nil, 0, false)
 		}
 		var physical []int64
 		if !member.All {
@@ -154,36 +198,7 @@ func withScopedTotalMembership(ctx context.Context, info *objectio.BlockInfo,
 		if physical != nil {
 			physical = physical[:selected]
 		}
-		for i, column := range early {
-			output.Vecs[column] = inputs[i]
-		}
-		if selected == 0 {
-			borrowed.restore(output)
-			output.CleanOnlyData()
-			return nil
-		}
-		output.SetRowCount(selected)
-		if err := borrowed.gather(output, physical, member.All && residual.All, request, mp); err != nil {
-			if mpool.IsRetryableAllocationCapacity(err) {
-				fallback = true
-				return nil
-			}
-			return err
-		}
-		late := columnPositionsComplement(early, len(columns))
-		var readRows []int64
-		if !member.All || !residual.All {
-			readRows = physical
-		}
-		if err := loadMembershipColumns(ctx, info, columns, typs, late, readRows, policy, output, mp, fs, request, s); err != nil {
-			if mpool.IsRetryableAllocationCapacity(err) {
-				fallback = true
-				return nil
-			}
-			return err
-		}
-		output.SetRowCount(selected)
-		return nil
+		return finish(physical, selected, member.All && residual.All)
 	})
 	if err == nil && fallback && request.MembershipOnly() {
 		// The caller frees everything this stage holds and reads plainly.
