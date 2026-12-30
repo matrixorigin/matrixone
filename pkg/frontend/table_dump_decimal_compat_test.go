@@ -190,7 +190,7 @@ func TestTableDumpJSONDecimalFoldedDefaults(t *testing.T) {
 			require.NoError(t, err)
 			target := built.GetDdl().GetCreateTable().TableDef
 			before := proto.Clone(target)
-			hash, err := tableDumpReleasedV1Fingerprint(target)
+			hash, err := tableSchemaHashWithOptions(t.Context(), target, nil, tableDumpSchemaReleasedV1)
 			require.NoError(t, err)
 			require.Equal(t, fixture.Hash, hash)
 			fresh := target.Cols[0].Default.Expr.GetLit()

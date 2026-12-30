@@ -658,14 +658,12 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	if item.kind == "generated" || item.kind == "check" {
 		bindCtx = WithLegacyTableExpressionReplay(bindCtx)
 	}
-	releasedJSONDefault := mode&tableDumpBindingReleasedJSONDecimalDefault != 0
-	if releasedJSONDefault {
+	if mode&tableDumpBindingReleasedJSONDecimalDefault != 0 {
 		mode &^= tableDumpBindingReleasedJSONDecimalDefault
 		mode |= tableDumpBindingLegacyJSONDecimal | tableDumpBindingPrePowerNullResults
 	}
 	if mode&tableDumpBindingLegacyJSONDecimal != 0 {
 		bindCtx = function.WithLegacyJSONDecimalBinding(bindCtx)
-		mode &^= tableDumpBindingLegacyJSONDecimal
 	}
 	if mode&(tableDumpBindingReleasedRandomBytes|tableDumpBindingReleasedJSONType) != 0 ||
 		item.kind == "check" && mode&tableDumpBindingReleasedBitCount == tableDumpBindingReleasedBitCount {
@@ -703,7 +701,9 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, releasedRadixMetadataKey{}, true)
 		mode |= tableDumpBindingPrePowerNullResults
 	}
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingHistoricalJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude | tableDumpBindingReleasedRadixMetadata | tableDumpBindingReleasedJSONType | tableDumpBindingPreDatetimeFractionalComparison)
+	// Frozen DEFAULT witnesses bind both sides recursively. Keep the JSON
+	// conversion mode on both sides until their constant values are proved.
+	baseMode := mode &^ (tableDumpBindingLegacyJSONDecimal | tableDumpBindingPreTemporalNullability | tableDumpBindingHistoricalJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude | tableDumpBindingReleasedRadixMetadata | tableDumpBindingReleasedJSONType | tableDumpBindingPreDatetimeFractionalComparison)
 	bindCtx = function.WithPersistedRadixBinding(bindCtx, mode&tableDumpBindingPreRadixMagnitude != 0)
 	// A proof candidate owns one complete era. Do not inherit the
 	// provisional CREATE scaffold's retry policy.
@@ -869,16 +869,18 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 			columns = nil
 		}
 		bound, err := buildDefaultExprWithColumnsObserved(bindCtx, col, item.col.Typ, floatStringProofProcess(bindCtx, proc), columns, purpose, func(source, assigned *planpb.Expr) {
-			if !session.captureUnfolded && !releasedJSONDefault {
+			if !session.captureUnfolded {
 				return
 			}
 			// A folded DEFAULT can be a bare literal. Inspect the resolved SQL
 			// before folding, including a cast inserted by column assignment.
-			if !session.jsonDecimal {
-				_ = planpb.VisitExprTree(assigned, func(node *planpb.Expr) error {
+			if assigned == nil {
+				_ = planpb.VisitExprTree(source, func(node *planpb.Expr) error {
 					session.jsonDecimal = session.jsonDecimal || isJSONDecimalConversion(node)
 					return nil
 				})
+			} else {
+				session.jsonDecimal = session.jsonDecimal || isJSONDecimalConversion(assigned)
 			}
 			// Observe before assignment/folding can fail in the reading zone.
 			// Inspect the resolved source, not the assignment cast's target type:
@@ -901,19 +903,6 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		})
 		if err != nil {
 			return nil, err
-		}
-		if releasedJSONDefault && bound.Expr.GetLit() != nil && isJSONDecimalConversion(unfolded) {
-			// v4.2 copied nullability from the JSON operand before folding.
-			// JSON_EXTRACT then inferred it from all its arguments. Restore
-			// only the independently rebound literal, never the supplied tree.
-			input := unfolded.GetF().Args[0]
-			bound.Expr.Typ.NotNullable = input.Typ.NotNullable
-			if fn := input.GetF(); fn != nil && fn.Func.ObjName == "json_extract" {
-				bound.Expr.Typ.NotNullable = true
-				for _, arg := range fn.Args {
-					bound.Expr.Typ.NotNullable = bound.Expr.Typ.NotNullable && arg.Typ.NotNullable
-				}
-			}
 		}
 		if session.captureUnfolded {
 			session.unfolded = unfolded
@@ -2393,7 +2382,22 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				if bindingMode&tableDumpBindingReleasedMixedBitInteger != 0 {
 					dependency.mixedBitInteger = &releasedMixedBitInteger
 				}
+				releasedJSONDefault := bindingMode&tableDumpBindingReleasedJSONDecimalDefault != 0
+				dependency.captureUnfolded = dependency.captureUnfolded || releasedJSONDefault
 				result, err := bindTableDumpExpression(ctx, scope, declaration, ast, increment, bindingMode, &dependency)
+				if err == nil && releasedJSONDefault && result.GetLit() != nil && isJSONDecimalConversion(dependency.unfolded) {
+					// v4.2 copied nullability from the JSON operand before folding.
+					// JSON_EXTRACT then inferred it from all its arguments. Restore
+					// only the independently rebound literal, never the supplied tree.
+					input := dependency.unfolded.GetF().Args[0]
+					result.Typ.NotNullable = input.Typ.NotNullable
+					if fn := input.GetF(); fn != nil && fn.GetFunc().GetObjName() == "json_extract" {
+						result.Typ.NotNullable = true
+						for _, arg := range fn.Args {
+							result.Typ.NotNullable = result.Typ.NotNullable && arg.Typ.NotNullable
+						}
+					}
+				}
 				if err == nil && releasedMixedBitInteger {
 					// The release predated explicit cast provenance. Rebind
 					// independently and restore only that producer's marker
@@ -2591,18 +2595,17 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					if dependency.jsonDecimal && !jsonDecimalCandidatesAdded {
 						// Pre-change main and v4.2 used the same conversion, but
 						// only v4.2 predates folded literal provenance.
-						for _, era := range eras {
-							eras = append(eras, era|tableDumpBindingLegacyJSONDecimal)
-							if recovery == nil {
-								eras = append(eras, era|tableDumpBindingReleasedJSONDecimalDefault)
+						addJSONDecimalModes := func(list []tableDumpBindingMode) []tableDumpBindingMode {
+							for _, era := range list {
+								list = append(list, era|tableDumpBindingLegacyJSONDecimal)
+								if recovery == nil {
+									list = append(list, era|tableDumpBindingReleasedJSONDecimalDefault)
+								}
 							}
+							return list
 						}
-						for _, era := range modes {
-							modes = append(modes, era|tableDumpBindingLegacyJSONDecimal)
-							if recovery == nil {
-								modes = append(modes, era|tableDumpBindingReleasedJSONDecimalDefault)
-							}
-						}
+						eras = addJSONDecimalModes(eras)
+						modes = addJSONDecimalModes(modes)
 						jsonDecimalCandidatesAdded = true
 					}
 					if dependency.floatBitCount && !bitCountCandidatesAdded {
