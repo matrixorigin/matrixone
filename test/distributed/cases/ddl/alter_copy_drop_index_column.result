@@ -97,4 +97,36 @@ select id,v,z from t order by id;
 select count(*) from information_schema.statistics where table_schema='alter_copy_drop_index_column' and table_name='t' and index_name='ix';
 ➤ count(*)[-5,64,0]  𝄀
 1
+drop table if exists paired_namespace;
+create table paired_namespace(id int primary key,v int,z int,unique key ix(v,z),constraint ix check(z>0));
+insert into paired_namespace values(1,10,20);
+alter table paired_namespace drop column v,add column ix int unique,drop index ix,drop constraint ix;
+invalid input: ambiguous constraint name 'ix'; use constraint-specific DROP syntax
+select * from paired_namespace;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  z[4,32,0]  𝄀
+1  ¦  10  ¦  20
+select constraint_name from information_schema.table_constraints where table_schema=database() and table_name='paired_namespace' and constraint_name='ix' order by constraint_type;
+➤ constraint_name[12,5000,0]  𝄀
+ix  𝄀
+ix
+alter table paired_namespace drop column v,add column ix int unique,drop index ix,drop check ix;
+select * from paired_namespace;
+➤ id[4,32,0]  ¦  z[4,32,0]  ¦  ix[4,32,0]  𝄀
+1  ¦  20  ¦  null
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='paired_namespace' order by index_name,seq_in_index;
+➤ index_name[12,64,0]  ¦  column_name[12,256,0]  𝄀
+ix  ¦  ix  𝄀
+PRIMARY  ¦  id
+drop table paired_namespace;
+create table paired_namespace(id int primary key,v int,z int,unique key ix(v,z),constraint ix_2 check(z>0));
+insert into paired_namespace values(1,10,20);
+alter table paired_namespace drop column v,add column ix int unique,drop index ix,drop constraint ix_2;
+select * from paired_namespace;
+➤ id[4,32,0]  ¦  z[4,32,0]  ¦  ix[4,32,0]  𝄀
+1  ¦  20  ¦  null
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='paired_namespace' order by index_name,seq_in_index;
+➤ index_name[12,64,0]  ¦  column_name[12,256,0]  𝄀
+ix  ¦  ix  𝄀
+PRIMARY  ¦  id
+drop table paired_namespace;
 drop database alter_copy_drop_index_column;

@@ -419,7 +419,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				// Explicitly dropping a dependent index and its source column
 				// has the same final schema in either clause order. Retire
 				// only that dependency before the column handler sees it.
-				if err = dropCopyIndexDependencies(cctx, copyTableDef, alterTableCtx, validAlterSpecs, ordinal, string(option.Name), pairedIndexDrops, consumedIndexDrops, rebuildIndexNames); err != nil {
+				if err = dropCopyIndexDependencies(cctx, copyTableDef, alterTableCtx, validAlterSpecs, ordinal, string(option.Name), pairedIndexDrops, bindings.explicitIndexDrops, consumedIndexDrops, rebuildIndexNames); err != nil {
 					return nil, err
 				}
 				clausePkAffected, err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx, bindings.clauses[ordinal].preserveIndexes)

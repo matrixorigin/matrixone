@@ -98,14 +98,18 @@ func dropAlterCopyIndex(cctx CompilerContext, table *TableDef, alterCtx *AlterTa
 		}
 		// DROP/ADD may reuse the index name with a different expression or
 		// key. Never reuse the retired index table's contents by name.
-		rebuild[indexNameKey(index.IndexName)] = struct{}{}
+		if rebuild != nil {
+			rebuild[indexNameKey(index.IndexName)] = struct{}{}
+		}
 		table.Indexes = append(table.Indexes[:i], table.Indexes[i+1:]...)
 		for _, col := range cols {
 			if err := handleDropColumnPosition(ctx, table, col); err != nil {
 				return err
 			}
-			delete(alterCtx.alterColMap, col.Name)
-			delete(alterCtx.changColDefMap, col.ColId)
+			if alterCtx != nil {
+				delete(alterCtx.alterColMap, col.Name)
+				delete(alterCtx.changColDefMap, col.ColId)
+			}
 		}
 		return nil
 	}
@@ -115,9 +119,12 @@ func dropAlterCopyIndex(cctx CompilerContext, table *TableDef, alterCtx *AlterTa
 // Consume a later explicit DROP of a currently live index only when the
 // current DROP COLUMN would remove a key part or functional source. Unrelated
 // index clauses retain their order; a second explicit DROP is still invalid.
-func dropCopyIndexDependencies(cctx CompilerContext, table *TableDef, alterCtx *AlterTableContext, options tree.AlterTableOptions, ordinal int, colName string, paired map[string]struct{}, consumed map[int]struct{}, rebuild map[string]struct{}) error {
+func dropCopyIndexDependencies(cctx CompilerContext, table *TableDef, alterCtx *AlterTableContext, options tree.AlterTableOptions, ordinal int, colName string, paired map[string]struct{}, explicitDrops map[int]struct{}, consumed map[int]struct{}, rebuild map[string]struct{}) error {
 	ctx := cctx.GetContext()
 	for i := ordinal + 1; i < len(options); i++ {
+		if _, explicit := explicitDrops[i]; !explicit {
+			continue
+		}
 		if _, ok := consumed[i]; ok {
 			continue
 		}

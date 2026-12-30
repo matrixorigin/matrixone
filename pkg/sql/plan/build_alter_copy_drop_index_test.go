@@ -148,3 +148,103 @@ func TestAlterCopyPairedIndexRenameDropMatrix(t *testing.T) {
 		}
 	}
 }
+
+// The old index and a later inline UNIQUE may both use the spelling ix.
+// A look-ahead DROP consumed by the old column must not retire the replacement
+// in the generic constraint namespace, even for a partially surviving key.
+func TestAlterCopyPairedDropReplacementConstraintNamespace(t *testing.T) {
+	for _, key := range []string{"unique key ix(v)", "unique key ix(v,z)"} {
+		for _, middle := range []string{"add column ix int unique", "add column IX int unique", "add column ix int unique first"} {
+			t.Run(key+"/"+middle+"/ambiguous", func(t *testing.T) {
+				mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key,v int,z int,"+key+",constraint ix check(z>0))")
+				_, err := runOneStmt(mock, t, "alter table check_t drop column v,"+middle+",drop index ix,drop constraint ix")
+				require.ErrorContains(t, err, "ambiguous")
+			})
+			t.Run(key+"/"+middle+"/unrelated_check", func(t *testing.T) {
+				mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key,v int,z int,"+key+",constraint ix_2 check(z>0))")
+				p := mustPlan(t, mock, "alter table check_t drop column v,"+middle+",drop index ix,drop constraint ix_2")
+				def := p.GetDdl().GetAlterTable().CopyTableDef
+				require.Len(t, def.Indexes, 1)
+				require.Equal(t, "ix", indexNameKey(def.Indexes[0].IndexName))
+				require.Empty(t, def.Checks)
+			})
+		}
+	}
+}
+
+func TestAlterCopyPairedDropGenericUsesLiveIdentity(t *testing.T) {
+	for _, key := range []string{"unique key ix(v)", "unique key ix(v,z)"} {
+		t.Run(key+"/explicit_then_generic_replacement", func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key,v int,z int,"+key+")")
+			p := mustPlan(t, mock, "alter table check_t drop column v,add column ix int unique,drop index ix,drop constraint ix")
+			require.Empty(t, p.GetDdl().GetAlterTable().CopyTableDef.Indexes)
+		})
+		t.Run(key+"/rename_before_pair", func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key,v int,z int,"+key+",constraint ix check(z>0))")
+			_, err := runOneStmt(mock, t, "alter table check_t rename column v to x,drop column x,add column ix int unique,drop index ix,drop constraint ix")
+			require.ErrorContains(t, err, "ambiguous")
+		})
+	}
+	t.Run("generic_drop_not_consumed_as_source_drop", func(t *testing.T) {
+		mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key,v int,z int,unique key ix(v,z))")
+		p := mustPlan(t, mock, "alter table check_t drop column v,add column ix int unique,drop constraint ix")
+		def := p.GetDdl().GetAlterTable().CopyTableDef
+		require.Len(t, def.Indexes, 1)
+		require.Equal(t, "ix_2", def.Indexes[0].IndexName)
+	})
+	t.Run("same_spelling_replacement_preserves_index_binding_until_explicit_drop", func(t *testing.T) {
+		mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key,v int,z int,unique key v(v,z),constraint v check(z>0))")
+		_, err := runOneStmt(mock, t, "alter table check_t drop column v,add column v int unique,drop index v,drop constraint v")
+		require.ErrorContains(t, err, "ambiguous")
+	})
+}
+
+func TestAlterCopyPairedDropConstraintNamespaceMatrix(t *testing.T) {
+	for _, key := range []string{"key ix(v)", "key ix(v,z)", "unique key ix(v)", "unique key ix(v,z)", "key ix((v+1))"} {
+		for _, rename := range []bool{false, true} {
+			for _, algorithm := range []string{"", "algorithm=copy,"} {
+				for _, explicit := range []string{"drop index ix", "drop key `IX`"} {
+					for _, inline := range []string{"add column ix int unique", "add column `IX` int unique first"} {
+						for _, ambiguous := range []bool{false, true} {
+							t.Run(fmt.Sprintf("%s/%t/%s/%s/%s/%t", key, rename, algorithm, explicit, inline, ambiguous), func(t *testing.T) {
+								check := "ix_2"
+								if ambiguous {
+									check = "ix"
+								}
+								mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key,v int,z int,"+key+",constraint "+check+" check(z>0))")
+								source := mock.ctxt.tables["check_t"]
+								before := proto.Clone(source).(*planpb.TableDef)
+								remove := "drop column v"
+								if rename {
+									remove = "rename column v to vx,drop column vx"
+								}
+								query := "alter table check_t " + algorithm + remove + "," + inline + "," + explicit + ",drop constraint " + check
+								p, err := buildSingleStmt(mock, t, query)
+								if ambiguous {
+									require.ErrorContains(t, err, "ambiguous constraint name")
+								} else {
+									require.NoError(t, err)
+									def := p.GetDdl().GetAlterTable().CopyTableDef
+									require.Len(t, def.Indexes, 1)
+									require.Equal(t, "ix", indexNameKey(def.Indexes[0].IndexName))
+									require.True(t, def.Indexes[0].Unique)
+									require.Empty(t, def.Checks)
+									for _, col := range def.Cols {
+										require.False(t, isFunctionalColumn(col))
+									}
+								}
+								require.Equal(t, before, source)
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestAlterCopyPairedDropDoesNotEnableUniqueFunctionalKey(t *testing.T) {
+	mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key,v int,z int)")
+	_, err := runOneStmt(mock, t, "create table unsupported_t(id int primary key,v int,unique key ix((v+1)))")
+	require.ErrorContains(t, err, "unsupported index which using expression as keypart")
+}

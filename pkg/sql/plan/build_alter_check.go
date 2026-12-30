@@ -97,7 +97,9 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 	inlineIndexes := make(map[tree.AlterTableOption][]*IndexDef)
 	inlinePrimary := make(map[tree.AlterTableOption]string)
 	droppedUnique := make(map[tree.AlterTableOption][]string)
+	consumedIndexDrops := make(map[int]struct{})
 	if copyNames {
+		pairedIndexDrops := copyIndexDropsPairedWithColumns(ctx.GetContext(), source, options, bindings)
 		// Plugin dependencies share the same index-reference identity as Parts.
 		// Reuse their rename owner, including legacy INCLUDE parameter recovery;
 		// catalog SQL returned by these planning hooks is not executed here.
@@ -120,6 +122,9 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 		// indexes after column changes. Retain inline producers separately so
 		// ordered DROP resolution sees them only after their column clause.
 		for ordinal, option := range options {
+			if _, consumed := consumedIndexDrops[ordinal]; consumed {
+				continue
+			}
 			var column *tree.ColumnTableDef
 			switch opt := option.(type) {
 			case *tree.AlterAddCol:
@@ -145,10 +150,18 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 					}
 				}
 				if opt.Typ == tree.AlterTableDropColumn {
-					if original := bindings.clauses[ordinal].origin; original != "" && !bindings.clauses[ordinal].preserveIndexes {
+					if original := bindings.clauses[ordinal].origin; original != "" {
 						before := slices.Clone(current.Indexes)
-						if err := handleDropColumnWithIndex(ctx.GetContext(), original, current); err != nil {
+						// Retire exactly the same live paired index before
+						// naming replacements, and consume the explicit clause
+						// by ordinal, not by a possibly reused name.
+						if err := dropCopyIndexDependencies(ctx, current, nil, options, ordinal, original, pairedIndexDrops, bindings.explicitIndexDrops, consumedIndexDrops, nil); err != nil {
 							return nil, err
+						}
+						if !bindings.clauses[ordinal].preserveIndexes {
+							if err := handleDropColumnWithIndex(ctx.GetContext(), original, current); err != nil {
+								return nil, err
+							}
 						}
 						// Reuse COPY's removal decision, but expose it to
 						// generic DROP only when this column clause is reached.
@@ -200,7 +213,10 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 		indexNames[indexNameKey(index.IndexName)] = true
 	}
 	if copyNames {
-		for _, option := range options {
+		for ordinal, option := range options {
+			if _, consumed := consumedIndexDrops[ordinal]; consumed {
+				continue
+			}
 			if drop, ok := option.(*tree.AlterOptionDrop); ok {
 				name := string(drop.Name)
 				key := indexNameKey(name)
@@ -243,6 +259,9 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 	}
 	resolved := slices.Clone(options)
 	for i, option := range options {
+		if _, consumed := consumedIndexDrops[i]; consumed {
+			continue
+		}
 		switch opt := option.(type) {
 		case *tree.AlterAddCol, *tree.AlterTableModifyColumnClause:
 			applyInlineConstraints(option)
