@@ -1045,6 +1045,36 @@ func TestHnswSearchWideRanking(t *testing.T) {
 	}
 }
 
+func TestHnswSearchF64L2FilteredRanking(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	f := scoreMembership(t, 1, 2)
+	const tiny = 0x1p-80
+	for _, n := range []int{768, 769} {
+		q, a, b := make([]float64, n), make([]float64, n), make([]float64, n)
+		// Each small square is less than half an ulp of the leading square.
+		// A single running sum loses them all and discards b before rescoring.
+		a[0], b[0] = tiny, tiny*(1+0x1p-47)
+		for i := 1; i < 768; i++ {
+			a[i] = tiny * 0x1p-27
+		}
+		want := int64(2)
+		if n == 769 {
+			b[768] = tiny // The scalar tail reverses the order.
+			want = 1
+		}
+		s := scoreTestSearch(t, usearch.F64, usearch.L2sq, [][]float64{a, b})
+		for _, rt := range []vectorindex.RuntimeConfig{
+			{Membership: f, MembershipCount: 2, ExactThreshold: 2},
+			{Membership: f, MembershipCount: 2, Iterative: true},
+		} {
+			rt.Limit, rt.ResultLimit, rt.OrigFuncName = 1, 1, metric.DistFn_L2sqDistance
+			keys, _, err := s.Search(proc, q, rt)
+			require.NoError(t, err)
+			require.Equal(t, []int64{want}, keys, "dimension %d", n)
+		}
+	}
+}
+
 func TestHnswSearchWideSingleton(t *testing.T) {
 	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
 	f := scoreMembership(t, -1, 0)

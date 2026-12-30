@@ -132,7 +132,7 @@
 @@ -1,2 +1,4 @@
 -set(USEARCH_LIB_SOURCES lib.cpp)
 +set(USEARCH_LIB_SOURCES lib.cpp score_f64.cpp)
-+# Only the F64 search kernels need ordered accumulation and gradual underflow.
++# Keep gradual underflow and the explicit reduction order of the F64 search kernels.
 +set_source_files_properties(score_f64.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 
 --- a/c/usearch.h
@@ -153,7 +153,7 @@
      void const* vector_first, void const* vector_second,  //
 --- /dev/null
 +++ b/c/score_f64.cpp
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,42 @@
 +#include <usearch/index_dense.hpp>
 +
 +namespace unum {
@@ -172,7 +172,22 @@
 +    auto x = reinterpret_cast<double const*>(a);
 +    auto y = reinterpret_cast<double const*>(b);
 +    double sum = 0;
-+    for (std::size_t i = 0; i != n; ++i) {
++    // Independent sums let the compiler vectorize without fast-math. Squared
++    // differences are nonnegative, unlike the products in negative_dot.
++    constexpr std::size_t width = 16;
++    std::size_t i = 0;
++    if (n >= width) {
++        double lanes[width] = {};
++        for (; n - i >= width; i += width) {
++            for (std::size_t j = 0; j != width; ++j) {
++                double delta = x[i + j] - y[i + j];
++                lanes[j] += delta * delta;
++            }
++        }
++        for (double lane : lanes)
++            sum += lane;
++    }
++    for (; i != n; ++i) {
 +        double delta = x[i] - y[i];
 +        sum += delta * delta;
 +    }
