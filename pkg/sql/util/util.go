@@ -118,6 +118,29 @@ func DbIsSystemDb(dbName string) bool {
 	return false
 }
 
+// withAccounts adds to filter, which accepts only rows of curAccountId and of the
+// sys account, that condition itself. A scan finds the blocks with these accounts
+// by it, but not by the "or" in filter, and would read the rows of all accounts.
+func withAccounts(curAccountId uint64, filter tree.Expr) tree.Expr {
+	accounts := tree.Exprs{tree.NewNumVal(uint64(catalog.System_Account), "0", false, tree.P_uint64)}
+	if curAccountId != uint64(catalog.System_Account) {
+		accounts = append(accounts, tree.NewNumVal(curAccountId, strconv.FormatUint(curAccountId, 10), false, tree.P_uint64))
+	}
+	in := tree.NewComparisonExpr(tree.IN, tree.NewUnresolvedColName(catalog.SystemRelAttr_AccID), tree.NewTuple(accounts))
+	return tree.NewAndExpr(in, tree.NewParentExpr(filter))
+}
+
+// AccountClause is the SQL condition for the rows of an account, and for the rows
+// of the sys account that match visible, in one of the catalog tables. It names
+// the accounts first, see withAccounts. qualifier is empty or like "tbl.".
+func AccountClause(qualifier string, accountId uint32, visible string) string {
+	if accountId == catalog.System_Account {
+		return qualifier + "account_id = 0"
+	}
+	return fmt.Sprintf("%[1]saccount_id in (0, %[2]d) and (%[1]saccount_id = %[2]d or (%[1]saccount_id = 0 and (%[3]s)))",
+		qualifier, accountId, visible)
+}
+
 // Build the filter condition AST expression for mo_database, as follows:
 // account_id = cur_accountId or (account_id = 0 and datname in ('mo_catalog'))
 func BuildMoDataBaseFilter(curAccountId uint64) tree.Expr {
@@ -139,7 +162,7 @@ func BuildMoDataBaseFilter(curAccountId uint64) tree.Expr {
 	// right is:(account_id = 0 and datname in ('mo_catalog'))
 	right := tree.NewParentExpr(andExpr)
 	// return is: account_id = cur_accountId or (account_id = 0 and datname in ('mo_catalog'))
-	return tree.NewOrExpr(left, right)
+	return withAccounts(curAccountId, tree.NewOrExpr(left, right))
 }
 
 func BuildSysStatementInfoFilter(curAccountId uint64) tree.Expr {
@@ -307,7 +330,7 @@ func BuildMoTablesFilter(curAccountId uint64) tree.Expr {
 	right := tree.NewParentExpr(andExpr)
 
 	// return is: account_id = cur_account_id or (account_id = 0 and (relname in ('mo_tables','mo_database','mo_columns') or relkind = 'cluster'));
-	return tree.NewOrExpr(left, right)
+	return withAccounts(curAccountId, tree.NewOrExpr(left, right))
 }
 
 // Build the filter condition AST expression for mo_columns, as follows:
@@ -346,7 +369,7 @@ func BuildMoColumnsFilter(curAccountId uint64) tree.Expr {
 	// right is:(account_id = 0 and datname in ('mo_catalog'))
 	right := tree.NewParentExpr(andExpr)
 	// return is: account_id = cur_accountId or (account_id = 0 and datname in ('mo_catalog'))
-	return tree.NewOrExpr(left, right)
+	return withAccounts(curAccountId, tree.NewOrExpr(left, right))
 }
 
 // build equal ast expr: colName = 'xxx'

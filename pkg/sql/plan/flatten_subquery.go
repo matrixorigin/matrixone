@@ -599,6 +599,51 @@ func (builder *QueryBuilder) inlineDeepTablelessScalar(sub *plan.SubqueryRef) *p
 	return value
 }
 
+func allowTablelessTrueFilter(sub *plan.SubqueryRef) bool {
+	return sub.RowSize == 1 &&
+		(sub.Typ == plan.SubqueryRef_SCALAR && sub.Child == nil ||
+			sub.Typ == plan.SubqueryRef_IN || sub.Typ == plan.SubqueryRef_ANY && sub.Op == "=")
+}
+
+// A MARK join can pull up a filter, but its right input cannot project a
+// value from the left row. A tableless projection can be substituted directly.
+func (builder *QueryBuilder) quantifiedProjectionNeedsDependent(sub *plan.SubqueryRef) bool {
+	if sub.Child == nil || sub.Typ == plan.SubqueryRef_SCALAR || sub.RowSize != 1 {
+		return false
+	}
+	inner := builder.ctxByNode[sub.NodeId]
+	// Keep the existing pagination, HAVING and nested-operand checks.
+	if inner == nil || !inner.isCorrelated || inner.hasLimitOrOffset || inner.hasHaving || len(inner.projects) == 0 {
+		return false
+	}
+	// ORDER BY may add hidden columns after the visible result.
+	return hasCorrCol(inner.projects[0]) && !hasSubquery(sub.Child) &&
+		builder.tablelessProjection(sub.NodeId, allowTablelessTrueFilter(sub)) == nil
+}
+
+// Check the ordinary lowering rules before a DML guard defers the call.
+// The same rules apply to a nested subquery in the comparison operand.
+func (builder *QueryBuilder) subqueryInvocationRequired(
+	nodeID int32, subquery *plan.SubqueryRef, ctx *BindContext, nullResultRejected, guarded bool,
+) (bool, error) {
+	// Preserve the deep-correlation proof. Check other aggregate crossings
+	// on the original relation before pull-up can change its groups.
+	dependent := builder.subqueryNeedsDependent(subquery)
+	if dependent {
+		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected)
+	} else {
+		dependent = builder.existentialAggregateNeedsDependent(subquery) ||
+			builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded) ||
+			builder.quantifiedProjectionNeedsDependent(subquery) ||
+			builder.prepareCorrelatedAggregate(nodeID, subquery, ctx, guarded)
+	}
+	if !dependent && (ctx == nil || !ctx.icebergMergeClauseActive) &&
+		subquery.Typ != plan.SubqueryRef_SCALAR && subquery.Child != nil && hasSubquery(subquery.Child) {
+		return false, moerr.NewNotSupported(builder.GetContext(), "a quantified subquery's left operand can't contain subquery")
+	}
+	return dependent, nil
+}
+
 func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	nodeID int32, subquery *plan.SubqueryRef, ctx *BindContext,
 	nullResultRejected bool, consumer existentialConsumer, guarded bool,
@@ -618,18 +663,24 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 	if id, expr, handled, err := builder.tryDeepExistential(nodeID, subquery, ctx, consumer); handled {
 		return id, expr, err
 	}
-	// Preserve the deep-correlation proof. Check other aggregate crossings
-	// on the original relation before pull-up can change its groups.
-	dependent := builder.subqueryNeedsDependent(subquery)
-	if dependent {
-		dependent = !builder.legacyDeepScalarAggregateSafe(subquery, nullResultRejected)
-	} else {
-		dependent = builder.existentialAggregateNeedsDependent(subquery) ||
-			builder.rangeScalarNeedsDependent(nodeID, subquery, ctx, guarded) ||
-			builder.prepareCorrelatedAggregate(nodeID, subquery, ctx, guarded)
+	dependent, bindErr := builder.subqueryInvocationRequired(nodeID, subquery, ctx, nullResultRejected, guarded)
+	if bindErr != nil {
+		return 0, nil, bindErr
+	}
+	var updateSelector *plan.Expr
+	var statementOwner *BindContext
+	if !dependent && ctx != nil && ctx.joinedUpdate != nil && ctx.joinedUpdate.current != nil {
+		dependent, updateSelector = builder.joinedUpdateSubquery(ctx.joinedUpdate.current, subquery, guarded)
+		if dependent {
+			// Deferring a SET reader must not move its statement's CTE
+			// producer into the invocation. validateCTEInvocation proves
+			// ownership of the entire publication before sharing it.
+			statementOwner = ctx.queryBlockOwner
+		}
 	}
 	if mergeClause {
 		dependent = true
+		statementOwner = ctx.queryBlockOwner
 	}
 	rootZeroDependent := builder.scalarRootZeroNeedsDependent(subquery)
 	if rootZeroDependent {
@@ -655,15 +706,17 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		if subquery.Child != nil && hasSubquery(subquery.Child) {
 			// The left operand has the same demand as the comparison. Hoisting
 			// it into a JOIN would evaluate even an unselected CASE branch.
+			// IFNULL tests and returns copies of the same source. Bind it
+			// once across the operand, including nested tuples and functions.
+			scope := guardedSubqueryScope{memo: make(map[int32]*plan.Expr)}
+			if statementOwner != nil && !mergeClause {
+				scope.updateCtx, scope.outerID = ctx, nodeID
+			}
 			var err error
-			subquery.Child, err = builder.bindDependentJoinCondition(subquery.Child)
+			subquery.Child, err = builder.bindGuardedSubqueries(subquery.Child, true, scope)
 			if err != nil {
 				return 0, nil, err
 			}
-		}
-		var statementOwner *BindContext
-		if mergeClause {
-			statementOwner = ctx.queryBlockOwner
 		}
 		var domain *localCTEDomain
 		if !mergeClause && !rootZeroDependent {
@@ -685,9 +738,6 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 		return nodeID, bound, err
 	}
 	if subquery.Child != nil && hasSubquery(subquery.Child) {
-		if subquery.Typ != plan.SubqueryRef_SCALAR {
-			return 0, nil, moerr.NewNotSupported(builder.GetContext(), "a quantified subquery's left operand can't contain subquery")
-		}
 		var err error
 		nodeID, subquery.Child, err = builder.flattenSubqueriesWithContext(nodeID, subquery.Child, ctx, false)
 		if err != nil {
@@ -730,10 +780,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 
 	// A tableless projection can be substituted without changing row count.
 	subNode := builder.qry.Nodes[subID]
-	allowTrueFilter := subquery.RowSize == 1 &&
-		(subquery.Typ == plan.SubqueryRef_SCALAR && subquery.Child == nil ||
-			subquery.Typ == plan.SubqueryRef_IN || subquery.Typ == plan.SubqueryRef_ANY && subquery.Op == "=")
-	if builder.tablelessProjection(subID, allowTrueFilter) != nil {
+	if builder.tablelessProjection(subID, allowTablelessTrueFilter(subquery)) != nil {
 		switch subquery.Typ {
 		case plan.SubqueryRef_SCALAR:
 			if subquery.Child != nil {
@@ -1067,6 +1114,9 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 				"correlated aggregate row result cannot be safely decorrelated")
 		}
 
+		if updateSelector != nil && joinType == plan.Node_SINGLE {
+			joinPreds = append(joinPreds, DeepCopyExpr(updateSelector))
+		}
 		nodeID = builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,
 			Children: []int32{nodeID, subID},

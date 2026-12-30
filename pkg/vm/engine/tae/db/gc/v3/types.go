@@ -163,9 +163,6 @@ type Cleaner interface {
 
 	// Sync protection methods (for cross-cluster sync)
 	GetSyncProtectionManager() *SyncProtectionManager
-
-	// For testing
-	GetTablePK(tableId uint64) string
 }
 
 var ObjectTableAttrs []string

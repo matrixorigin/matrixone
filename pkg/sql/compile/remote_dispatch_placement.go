@@ -16,7 +16,9 @@ package compile
 
 import (
 	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type remoteDispatchPlacementVisit struct {
@@ -36,7 +38,7 @@ func normalizeRemoteDispatchReceiverAddresses(root *Scope, localAddr string) {
 
 	retainedUUIDs := make(map[uuid.UUID]struct{})
 	visited := make(map[remoteDispatchPlacementVisit]struct{})
-	collectRetainedRemoteDispatchOwners(root, localAddr, true, retainedUUIDs, visited)
+	normalizeRemoteScopePlacement(root, localAddr, true, retainedUUIDs, visited)
 
 	visitedScopes := make(map[*Scope]struct{})
 	var updateReceivers func(*Scope)
@@ -61,12 +63,12 @@ func normalizeRemoteDispatchReceiverAddresses(root *Scope, localAddr string) {
 	updateReceivers(root)
 }
 
-// collectRetainedRemoteDispatchOwners follows only operators that RemoteRun
+// normalizeRemoteScopePlacement follows only operators that RemoteRun
 // will execute on callerAddr. A standalone remote scope retains its root
 // Dispatch while sending the child tree away, which can make the compile-time
 // FromAddr stale. Non-standalone scopes are rejected before execution, and
 // ordinary remotely executed operator trees are skipped.
-func collectRetainedRemoteDispatchOwners(
+func normalizeRemoteScopePlacement(
 	s *Scope,
 	callerAddr string,
 	forceMerge bool,
@@ -83,20 +85,20 @@ func collectRetainedRemoteDispatchOwners(
 	visited[visit] = struct{}{}
 
 	if forceMerge {
-		collectRetainedRemoteDispatchOwnersInPreScopes(s.PreScopes, callerAddr, retainedUUIDs, visited)
+		normalizeLocalMergeInputs(s, callerAddr, retainedUUIDs, visited)
 		return
 	}
 
 	switch s.Magic {
 	case Merge, MergeInsert:
-		collectRetainedRemoteDispatchOwnersInPreScopes(s.PreScopes, callerAddr, retainedUUIDs, visited)
+		normalizeLocalMergeInputs(s, callerAddr, retainedUUIDs, visited)
 
 	case Remote:
 		if validateRemoteRunAddress(s.NodeInfo.Addr, callerAddr) != nil {
 			return
 		}
 		if s.ipAddrMatch(callerAddr) {
-			collectRetainedRemoteDispatchOwnersInPreScopes(s.PreScopes, callerAddr, retainedUUIDs, visited)
+			normalizeLocalMergeInputs(s, callerAddr, retainedUUIDs, visited)
 			return
 		}
 		if s.holdAnyCannotRemoteOperator() != nil {
@@ -116,13 +118,37 @@ func collectRetainedRemoteDispatchOwners(
 	}
 }
 
-func collectRetainedRemoteDispatchOwnersInPreScopes(
-	preScopes []*Scope,
+func normalizeLocalMergeInputs(
+	s *Scope,
 	callerAddr string,
 	retainedUUIDs map[uuid.UUID]struct{},
 	visited map[remoteDispatchPlacementVisit]struct{},
 ) {
-	for _, pre := range preScopes {
-		collectRetainedRemoteDispatchOwners(pre, callerAddr, false, retainedUUIDs, visited)
+	for i, pre := range s.PreScopes {
+		// newMergeScope gives each input its own edge. A Remote merge built
+		// by newMergeScopeByCN instead shares one edge across all its inputs.
+		if (s.Magic == Merge || s.Magic == MergeInsert) && s.Proc != nil &&
+			i < len(s.Proc.Reg.MergeReceivers) && pre != nil && pre.Magic == Remote {
+			normalizeMergeConnector(pre, s.Proc.Reg.MergeReceivers[i], callerAddr)
+		}
+		normalizeRemoteScopePlacement(pre, callerAddr, false, retainedUUIDs, visited)
+	}
+}
+
+// Moving a merge to another CN can turn a single RPC stream into local
+// ParallelRun workers, or vice versa. Fix the count before the receiver
+// snapshots it and before any worker can publish an End.
+func normalizeMergeConnector(input *Scope, reg *process.WaitRegister, localAddr string) {
+	conn, ok := input.RootOp.(*connector.Connector)
+	if !ok || reg == nil || conn.Reg != reg || reg.OrderedStream {
+		return
+	}
+	senders := 1
+	if input.NodeInfo.Mcpu > 1 && input.ipAddrMatch(localAddr) &&
+		(input.IsLoad || input.IsTbFunc || input.isTableScan() || input.materializedSinkScan() != nil) {
+		senders = input.NodeInfo.Mcpu
+	}
+	if reg.NilBatchCnt != senders {
+		reg.SetNilBatchCntForReuse(senders)
 	}
 }

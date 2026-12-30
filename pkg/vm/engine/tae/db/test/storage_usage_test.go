@@ -15,6 +15,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sort"
@@ -23,11 +24,13 @@ import (
 	"time"
 	"unsafe"
 
-	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
-
-	// "github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -135,63 +138,6 @@ func Test_StorageUsageCache(t *testing.T) {
 
 }
 
-func mockDeletesAndInserts(
-	usages []logtail.UsageData,
-	delDbIds, delTblIds map[uint64]int,
-	delSegIdxes, insSegIdxes map[int]struct{}) (
-	[]interface{}, []*catalog.ObjectEntry, []*catalog.ObjectEntry) {
-	var deletes []interface{}
-	var segInserts []*catalog.ObjectEntry
-	var segDeletes []*catalog.ObjectEntry
-
-	// mock deletes, inserts
-	{
-		// db deletes
-		for idx := range usages {
-			if _, ok := delDbIds[usages[idx].DbId]; !ok {
-				continue
-			}
-			deletes = append(deletes,
-				catalog.MockDBEntryWithAccInfo(usages[idx].AccId, usages[idx].DbId))
-		}
-
-		// tbl deletes
-		for idx := range usages {
-			if _, ok := delTblIds[usages[idx].TblId]; !ok {
-				continue
-			}
-			deletes = append(deletes,
-				catalog.MockTableEntryWithDB(
-					catalog.MockDBEntryWithAccInfo(
-						usages[idx].AccId, usages[idx].DbId), usages[idx].TblId))
-		}
-
-		// segment deletes
-		for idx := range usages {
-			if _, ok := delSegIdxes[idx]; !ok {
-				continue
-			}
-			segDeletes = append(segDeletes,
-				catalog.MockObjEntryWithTbl(catalog.MockTableEntryWithDB(
-					catalog.MockDBEntryWithAccInfo(usages[idx].AccId, usages[idx].DbId),
-					usages[idx].TblId), usages[idx].Size, false))
-		}
-
-		// segment inserts
-		for idx := range usages {
-			if _, ok := insSegIdxes[idx]; !ok {
-				continue
-			}
-			segInserts = append(segInserts,
-				catalog.MockObjEntryWithTbl(catalog.MockTableEntryWithDB(
-					catalog.MockDBEntryWithAccInfo(usages[idx].AccId, usages[idx].DbId),
-					usages[idx].TblId), usages[idx].Size, false))
-		}
-	}
-
-	return deletes, segDeletes, segInserts
-}
-
 func Test_UsageDataMerge(t *testing.T) {
 	a := logtail.UsageData{
 		Size: 90,
@@ -229,34 +175,76 @@ func Test_UsageDataMerge(t *testing.T) {
 	require.Equal(t, 0, a.TotalRowCnt)
 }
 
-func Test_Objects2Usages(t *testing.T) {
-	allocator := atomic.Uint64{}
-	allocator.Store(pkgcatalog.MO_RESERVED_MAX + 1)
+// The TN reports the size of the files that only snapshots need, by account.
+func TestSnapshotSizes(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
 
-	accCnt, dbCnt, tblCnt := 10, 10, 10
-	usages := logtail.MockUsageData(accCnt, dbCnt, tblCnt, &allocator)
-
-	insertIndexes := make(map[int]struct{})
-	for i := 0; i < len(usages); i++ {
-		insertIndexes[i] = struct{}{}
+	schema := catalog.MockSchemaAll(3, 1)
+	schema.Extra.BlockMaxRows = 10
+	data := testutils.MockSchemaBatch(schema, 100)
+	defer data.Close()
+	accounts := []uint32{1, 2, 3}
+	for _, account := range accounts {
+		txn, err := tae.StartTxn(nil)
+		require.NoError(t, err)
+		txn.BindAccessInfo(account, 0, 0)
+		database, err := testutil.CreateDatabase2(ctx, txn, testutil.DefaultTestDB)
+		require.NoError(t, err)
+		rel, err := testutil.CreateRelation2(ctx, txn, database, schema)
+		require.NoError(t, err)
+		require.NoError(t, rel.Append(ctx, data))
+		require.NoError(t, txn.Commit(ctx))
+		testutil.CompactBlocks(t, account, tae.DB, testutil.DefaultTestDB, schema, false)
 	}
-
-	_, _, inserts := mockDeletesAndInserts(usages, nil, nil, nil, insertIndexes)
-
-	turnA := logtail.Objects2Usages(inserts[:len(inserts)/2], false)
-	for i := range turnA {
-		require.Equal(t, uint64(inserts[i].Size()), turnA[i].Size)
-		require.Equal(t, 0, turnA[i].TotalObjCnt)
-		require.Equal(t, 0, turnA[i].TotalBlkCnt)
-		require.Equal(t, 0, turnA[i].TotalRowCnt)
+	snapshot := tae.TxnMgr.Now()
+	dropped := make(map[uint64]uint64)
+	for _, account := range accounts[:2] { // nothing is dropped in the last one
+		txn, rel := testutil.GetRelation(t, account, tae.DB, testutil.DefaultTestDB, schema.Name)
+		for _, object := range testutil.GetAllBlockMetas(rel, false) {
+			dropped[uint64(account)] += uint64(object.Size())
+		}
+		database, err := txn.GetDatabase(testutil.DefaultTestDB)
+		require.NoError(t, err)
+		require.NoError(t, testutil.DropRelation2(ctx, txn, database, schema.Name))
+		require.NoError(t, txn.Commit(ctx))
 	}
+	require.NoError(t, tae.DB.ForceCheckpoint(ctx, tae.TxnMgr.Now()))
 
-	turnB := logtail.Objects2Usages(inserts[len(inserts)/2:], true)
-	offset := len(inserts) / 2
-	for i := range turnB {
-		require.Equal(t, uint64(inserts[i+offset].Size()), turnB[i].Size)
-		require.Equal(t, 1, turnB[i].TotalObjCnt)
-		require.Equal(t, int(inserts[i+offset].BlkCnt()), turnB[i].TotalBlkCnt)
-		require.Equal(t, int(inserts[i+offset].Rows()), turnB[i].TotalRowCnt)
+	entries := tae.BGCheckpointRunner.GetAllIncrementalCheckpoints()
+	require.Len(t, entries, 1)
+	entry := entries[0]
+	reader, err := logtail.GetCheckpointReader(ctx, "", tae.Opts.Fs, entry.GetLocation(), entry.GetVersion())
+	require.NoError(t, err)
+	meta := logtail.NewSnapshotMeta()
+	require.NoError(t, meta.Update(ctx, tae.Opts.Fs, reader, entry.GetStart(), entry.GetEnd(), t.Name()))
+	location := logtail.CheckpointLocation{Version: entry.GetVersion(), Location: entry.GetLocation()}
+	update := func(snapshots ...types.TS) map[uint64]uint64 {
+		info, err := meta.GetSnapshot(ctx, "", tae.Opts.Fs, engine.DebugAllocator, snapshots...)
+		require.NoError(t, err)
+		memo := tae.GetUsageMemo()
+		// Twice, because GC replaces the sizes each time.
+		for range 2 {
+			require.NoError(t, memo.UpdateSnapshotSizes(ctx, location, meta.TableSnapshots(info, logtail.NewPitrInfo(),
+				logtail.NewScanMoTables(tae.BGCheckpointRunner.CheckpointsUpTo(entry.GetEnd()), entry.GetEnd(),
+					tae.Opts.Fs, engine.DebugAllocator)), engine.DebugAllocator, tae.Opts.Fs))
+		}
+		return memo.SnapshotSizes()
 	}
+	require.NotZero(t, dropped[1])
+	require.Equal(t, dropped, update(snapshot))
+	require.Empty(t, update())
+}
+
+func TestUsageTraceIsBounded(t *testing.T) {
+	memo := logtail.NewTNUsageMemo()
+	const n = 100_000
+	for i := range n {
+		memo.AddReqTrace(uint64(i), 0, time.Now(), "req")
+	}
+	accounts, _, _, _ := memo.GetAllReqTrace()
+	require.GreaterOrEqual(t, len(accounts), 10_000)
+	require.LessOrEqual(t, len(accounts), 20_000)
+	require.Equal(t, uint64(n-1), accounts[len(accounts)-1])
 }
