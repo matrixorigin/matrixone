@@ -1227,3 +1227,119 @@ func TestIntegerAssignment15345GeneratedWidthCastWire(t *testing.T) {
 		}
 	})
 }
+
+func TestIntegerAssignment15345GeneratedArchiveWire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, query string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		exec(t, "SET sql_mode='STRICT_ALL_TABLES'")
+		for _, storage := range []string{"STORED", "VIRTUAL"} {
+			for _, tc := range []struct {
+				name, source, target, castType, input, clamp string
+			}{
+				{"c4a-unsigned", "BIGINT", "INT UNSIGNED", "UNSIGNED INTEGER", "4294967296", "4294967295"},
+				{"c4a-signed", "BIGINT", "INT", "SIGNED INTEGER", "2147483648", "2147483647"},
+				{"c4b-unsigned", "BIGINT", "BIGINT UNSIGNED", "UNSIGNED INT", "-1", ""},
+				{"c4b-signed", "BIGINT UNSIGNED", "BIGINT", "SIGNED INT", "18446744073709551615", ""},
+				{"c4b-int-narrow", "BIGINT", "INT UNSIGNED", "UNSIGNED INT", "4294967296", "4294967295"},
+				{"c4b-int-narrow-signed", "BIGINT", "INT", "SIGNED INT", "2147483648", "2147483647"},
+				{"c4b-narrow", "BIGINT", "TINYINT UNSIGNED", "UNSIGNED INT", "300", "255"},
+				{"c4b-narrow-signed", "BIGINT", "TINYINT", "SIGNED INT", "128", "127"},
+				{"unsigned-control", "BIGINT", "TINYINT UNSIGNED", "UNSIGNED", "300", "255"},
+			} {
+				for _, expression := range []string{"CAST(x AS " + tc.castType + ")", "CONVERT(x, " + tc.castType + ")"} {
+					t.Run(storage+"/"+tc.name+"/"+expression, func(t *testing.T) {
+						checkGeneratedArchiveWire(t, ctx, conn, wire, storage, tc.source, tc.target, expression, tc.input, tc.clamp)
+					})
+				}
+			}
+			for _, tc := range []struct {
+				name, target, expression, input, clamp string
+			}{
+				{"c4c", "TINYINT UNSIGNED", "IF(s REGEXP '^x', x, 0)", "300", "255"},
+				{"decimal-control", "TINYINT UNSIGNED", "CAST(x AS DECIMAL(20,0))", "300", "255"},
+				{"c4b-inner-error", "TINYINT UNSIGNED", "CAST(x AS UNSIGNED INT)", "-1", ""},
+				{"c4c-explicit", "BIGINT UNSIGNED", "CAST(IF(s REGEXP '^x', x, 0) AS UNSIGNED INT)", "-1", ""},
+				{"nested-matching", "BIGINT UNSIGNED", "CAST(CAST(x AS SIGNED) AS UNSIGNED INT)", "-1", ""},
+				{"nested-narrow", "INT UNSIGNED", "CAST(CAST(x AS SIGNED) AS UNSIGNED INT)", "4294967296", "4294967295"},
+				{"nested-inner-error", "INT UNSIGNED", "CAST(CAST(x AS SIGNED) AS UNSIGNED INT)", "-1", ""},
+				{"width-control", "INT UNSIGNED", "CAST(x AS INT UNSIGNED)", "4294967296", ""},
+				{"nested-width-control", "INT UNSIGNED", "CAST(CAST(x AS UNSIGNED INT) AS INT UNSIGNED)", "4294967296", ""},
+			} {
+				t.Run(storage+"/"+tc.name, func(t *testing.T) {
+					checkGeneratedArchiveWire(t, ctx, conn, wire, storage, "BIGINT", tc.target, tc.expression, tc.input, tc.clamp)
+				})
+			}
+		}
+	})
+}
+
+func checkGeneratedArchiveWire(t *testing.T, ctx context.Context, conn *sql.Conn, wire *castWarningWireConn, storage, source, target, expression, input, clamp string) {
+	t.Helper()
+	exec := func(t *testing.T, query string) {
+		t.Helper()
+		_, err := conn.ExecContext(ctx, query)
+		require.NoError(t, err, query)
+	}
+	exec(t, "CREATE TABLE archive_source (x "+source+", s VARCHAR(8))")
+	defer exec(t, "DROP TABLE archive_source")
+	exec(t, "INSERT INTO archive_source VALUES ("+input+",'xyz')")
+	var ordinary *mysql.MySQLError
+	var got string
+	err := conn.QueryRowContext(ctx, "SELECT "+expression+" FROM archive_source").Scan(&got)
+	if clamp == "" {
+		require.ErrorAs(t, err, &ordinary)
+	} else {
+		require.NoError(t, err)
+	}
+	exec(t, "CREATE TABLE archive_cast (id INT PRIMARY KEY, x "+source+", s VARCHAR(8), g "+target+" AS ("+expression+") "+storage+")")
+	defer exec(t, "DROP TABLE archive_cast")
+	for _, operation := range []string{"INSERT", "INSERT IGNORE", "UPDATE", "UPDATE IGNORE"} {
+		t.Run(operation, func(t *testing.T) {
+			exec(t, "DELETE FROM archive_cast")
+			update := strings.HasPrefix(operation, "UPDATE")
+			query := operation + " INTO archive_cast(id,x,s) VALUES (1," + input + ",'xyz')"
+			if update {
+				exec(t, "INSERT INTO archive_cast(id,x,s) VALUES (1,1,'xyz')")
+				require.Zero(t, wire.LastWarningCount(t))
+				query = operation + " archive_cast SET x=" + input
+			}
+			_, err := conn.ExecContext(ctx, query)
+			if clamp != "" && strings.HasSuffix(operation, "IGNORE") {
+				require.NoError(t, err, query)
+				require.EqualValues(t, 1, wire.LastWarningCount(t))
+				warnings := readShowWarnings(t, ctx, conn)
+				require.Len(t, warnings, 1)
+				require.EqualValues(t, 1264, warnings[0].Code)
+				require.Contains(t, warnings[0].Message, "'g'")
+				var x, g string
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT x,g FROM archive_cast").Scan(&x, &g))
+				require.Equal(t, input, x)
+				require.Equal(t, clamp, g)
+				return
+			}
+			var actual *mysql.MySQLError
+			require.ErrorAs(t, err, &actual, query)
+			if ordinary != nil {
+				require.Equal(t, ordinary.Number, actual.Number)
+				require.Equal(t, ordinary.Message, actual.Message)
+			} else {
+				require.EqualValues(t, 1264, actual.Number)
+			}
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM archive_cast").Scan(&count))
+			if update {
+				require.Equal(t, 1, count)
+				var x, g string
+				require.NoError(t, conn.QueryRowContext(ctx, "SELECT x,g FROM archive_cast").Scan(&x, &g))
+				require.Equal(t, "1", x)
+				require.Equal(t, "1", g)
+			} else {
+				require.Zero(t, count)
+			}
+		})
+	}
+}

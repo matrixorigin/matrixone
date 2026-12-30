@@ -369,3 +369,71 @@ func TestIntegerAssignment15345GeneratedImplicitBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestIntegerAssignment15345GeneratedArchiveBinding(t *testing.T) {
+	for _, storage := range []string{"STORED", "VIRTUAL"} {
+		for _, tc := range []struct {
+			name, target, castType string
+			assignment             bool
+		}{
+			{"c4a-unsigned", "INT UNSIGNED", "UNSIGNED INTEGER", true},
+			{"c4a-signed", "INT", "SIGNED INTEGER", true},
+			{"c4b-unsigned", "BIGINT UNSIGNED", "UNSIGNED INT", false},
+			{"c4b-signed", "BIGINT", "SIGNED INT", false},
+			{"c4b-int-narrow", "INT UNSIGNED", "UNSIGNED INT", true},
+			{"c4b-int-narrow-signed", "INT", "SIGNED INT", true},
+			{"c4b-narrow", "TINYINT UNSIGNED", "UNSIGNED INT", true},
+			{"c4b-narrow-signed", "TINYINT", "SIGNED INT", true},
+			{"unsigned-control", "TINYINT UNSIGNED", "UNSIGNED", true},
+		} {
+			for _, expression := range []string{"CAST(x AS " + tc.castType + ")", "CONVERT(x, " + tc.castType + ")"} {
+				t.Run(storage+"/"+tc.name+"/"+expression, func(t *testing.T) {
+					checkGeneratedArchiveAssignment(t, storage, tc.target, expression, tc.assignment)
+				})
+			}
+		}
+		for _, tc := range []struct {
+			name, target, expression string
+			assignment               bool
+		}{
+			{"c4c", "TINYINT UNSIGNED", "IF(s REGEXP '^x', x, 0)", true},
+			{"decimal-control", "TINYINT UNSIGNED", "CAST(x AS DECIMAL(20,0))", true},
+			{"c4c-explicit", "BIGINT UNSIGNED", "CAST(IF(s REGEXP '^x', x, 0) AS UNSIGNED INT)", false},
+			{"nested-matching", "BIGINT UNSIGNED", "CAST(CAST(x AS SIGNED) AS UNSIGNED INT)", false},
+			{"nested-narrow", "INT UNSIGNED", "CAST(CAST(x AS SIGNED) AS UNSIGNED INT)", true},
+			{"width-control", "INT UNSIGNED", "CAST(x AS INT UNSIGNED)", false},
+			{"nested-width-control", "INT UNSIGNED", "CAST(CAST(x AS UNSIGNED INT) AS INT UNSIGNED)", false},
+		} {
+			t.Run(storage+"/"+tc.name, func(t *testing.T) {
+				checkGeneratedArchiveAssignment(t, storage, tc.target, tc.expression, tc.assignment)
+			})
+		}
+	}
+}
+
+func checkGeneratedArchiveAssignment(t *testing.T, storage, target, expression string, assignment bool) {
+	t.Helper()
+	mock := NewMockOptimizer(false)
+	ddl, err := buildSingleStmt(mock, t, "CREATE TABLE generated_archive (id INT PRIMARY KEY, x BIGINT, s VARCHAR(8), g "+target+" AS ("+expression+") "+storage+")")
+	require.NoError(t, err)
+	col := FindColumn(ddl.GetDdl().GetCreateTable().TableDef.Cols, "g")
+	archived := DeepCopyGeneratedCol(col.GeneratedCol)
+	require.Equal(t, function.EncodeOverloadID(function.CAST, 0), archived.Expr.GetF().GetFunc().GetObj())
+	require.False(t, archived.Expr.GetF().GetSyntaxExplicitCast())
+	builder := NewQueryBuilder(planpb.Query_INSERT, mock.CurrentContext(), false, true)
+	for _, ignore := range []bool{false, true} {
+		got := builder.generatedColumnAssignmentExpr(col, ignore)
+		if assignment {
+			name := "cast_assign"
+			if ignore {
+				name = "cast_ignore"
+			}
+			require.Equal(t, name, got.GetF().GetFunc().GetObjName())
+			require.Equal(t, archived.Expr.GetF().Args[0], got.GetF().Args[0])
+			require.Equal(t, "g", got.GetF().Args[2].GetLit().GetSval())
+		} else {
+			require.Equal(t, archived.Expr, got)
+		}
+		require.Equal(t, archived, col.GeneratedCol)
+	}
+}
