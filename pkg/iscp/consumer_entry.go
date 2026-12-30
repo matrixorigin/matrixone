@@ -150,6 +150,9 @@ func (jobEntry *JobEntry) update(
 			jobEntry.state = ISCPJobState_Error
 			return nil
 		}
+		// Replay owns this version now. Even a subsequent maintenance flush
+		// can be Pending at the same LSN as the old worker's reservation.
+		jobEntry.reservation = nil
 		jobEntry.currentLSN = jobStatus.LSN
 		jobEntry.persistedWatermark = watermark
 		// Catalog status writes can carry an older durable boundary than

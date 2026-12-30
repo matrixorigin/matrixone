@@ -265,9 +265,26 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 	return iterations, minFromTS
 }
 
-// markIterationPending records ownership only after a worker accepts the
-// iteration. Validate the complete shared iteration before changing any job so
-// the in-memory transition is all-or-nothing.
+// A filtered iteration shares its original reservation. The LSN alone cannot
+// identify an owner: a retry can reserve the same LSN after a failed claim.
+type iterationReservation struct {
+	table *TableEntry
+}
+
+func (t *TableEntry) submitIteration(worker Worker, iter *IterationContext) error {
+	// A worker can finish before Submit returns. Publish the reservation first,
+	// without holding the table lock across a potentially blocking send.
+	if err := t.markIterationPending(iter); err != nil {
+		return err
+	}
+	if err := worker.Submit(iter); err != nil {
+		iter.rollbackPending()
+		return err
+	}
+	return nil
+}
+
+// Validate the entire group before reserving any member.
 func (t *TableEntry) markIterationPending(iter *IterationContext) error {
 	if iter == nil ||
 		len(iter.jobNames) != len(iter.jobIDs) ||
@@ -296,11 +313,34 @@ func (t *TableEntry) markIterationPending(iter *IterationContext) error {
 		}
 		jobs[i] = job
 	}
+	iter.reservation = &iterationReservation{table: t}
 	for i, job := range jobs {
+		job.reservation = iter.reservation
 		job.currentLSN = iter.lsn[i]
 		job.state = ISCPJobState_Pending
 	}
 	return nil
+}
+
+// rollbackPending undoes only the optimistic admission. No consumer has run
+// and the claim transaction never committed, so progress is unchanged.
+func (iter *IterationContext) rollbackPending() {
+	if iter.reservation == nil {
+		return
+	}
+	t := iter.reservation.table
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, name := range iter.jobNames {
+		job := t.jobs[JobKey{JobName: name, JobID: iter.jobIDs[i]}]
+		if job == nil || job.reservation != iter.reservation ||
+			job.state != ISCPJobState_Pending || job.currentLSN != iter.lsn[i] {
+			continue
+		}
+		job.reservation = nil
+		job.currentLSN--
+		job.state = ISCPJobState_Completed
+	}
 }
 
 func (t *TableEntry) UpdateWatermark(iter *IterationContext) error {

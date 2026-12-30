@@ -363,17 +363,11 @@ func ExecuteIterationWithRuntime(
 		preLSN,
 	)
 	if err != nil {
-		if len(iterCtx.jobNames) > 1 && isSupersededIteration(err) {
-			// The entire claim rolled back, but admission reserved the next LSN
-			// for every member. Replay of an unchanged row cannot clear Pending.
-			// Settle only still-active peers at the old LSN, preserving their
-			// previous range and retry evidence. No consumer has run.
-			settleErr := retry(ctx, func() error {
-				return FlushJobStatusOnIterationState(ctx, cnUUID, cnEngine, cnTxnClient,
-					iterCtx.accountID, iterCtx.tableID, iterCtx.jobNames, iterCtx.jobIDs,
-					iterCtx.lsn, prevStatus, nil, ISCPJobState_Completed, preLSN)
-			}, SubmitRetryTimes, DefaultRetryInterval, SubmitRetryDuration)
-			return errors.Join(err, settleErr)
+		// A lost CAS aborts the whole claim, including live siblings. No
+		// commit was attempted, even if rollback itself also returned an
+		// error. Preserve both causes and do not depend on another write.
+		if errors.Is(err, errISCPStatusCASLost) {
+			iterCtx.rollbackPending()
 		}
 		return
 	}

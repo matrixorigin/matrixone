@@ -372,6 +372,88 @@ func TestMarkIterationPendingIsAtomic(t *testing.T) {
 	require.Equal(t, ISCPJobState_Pending, table.jobs[JobKey{JobName: "job-2", JobID: 2}].state)
 }
 
+type synchronousSubmit func(*IterationContext) error
+
+func (submit synchronousSubmit) Submit(iter *IterationContext) error { return submit(iter) }
+func (synchronousSubmit) Stop()                                      {}
+
+func TestIterationReservationOwnership(t *testing.T) {
+	ctx := t.Context()
+	table := NewTableEntry(newRuntimeTestExecutor(), 1, 2, 3, "db", "table")
+	spec := &JobSpec{
+		ConsumerInfo: ConsumerInfo{ConsumerType: int8(ConsumerType_CNConsumer)},
+		TriggerSpec:  TriggerSpec{JobType: TriggerType_Default},
+	}
+	wm := types.BuildTS(10, 0)
+	replay := func(lsn uint64, state int8) {
+		t.Helper()
+		_, err := table.AddOrUpdateSinker(ctx, "job", spec, &JobStatus{LSN: lsn, Stage: JobStage_Running},
+			1, wm, state, 0)
+		require.NoError(t, err)
+	}
+	replay(5, ISCPJobState_Completed)
+	candidate := func() *IterationContext {
+		t.Helper()
+		iters, _ := table.getCandidate()
+		require.Len(t, iters, 1)
+		require.Equal(t, []uint64{6}, iters[0].lsn)
+		require.Equal(t, wm.Next(), iters[0].fromTS)
+		return iters[0]
+	}
+	check := func(lsn uint64, state int8) {
+		t.Helper()
+		gotLSN, gotState, ok := table.getJobState("job")
+		require.True(t, ok)
+		require.Equal(t, lsn, gotLSN)
+		require.Equal(t, state, gotState)
+	}
+
+	// A canceled worker cannot take the submission. The very same range
+	// must still be available without waiting for a logtail update.
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	require.Error(t, table.submitIteration(&worker{ctx: stopped}, candidate()))
+	check(5, ISCPJobState_Completed)
+
+	// A worker may lose the claim before the scheduler returns from Submit.
+	first := candidate()
+	require.NoError(t, table.submitIteration(synchronousSubmit(func(iter *IterationContext) error {
+		check(6, ISCPJobState_Pending)
+		iter.rollbackPending()
+		return nil
+	}), first))
+	check(5, ISCPJobState_Completed)
+
+	// A delayed cleanup cannot undo another reservation at the same LSN.
+	second := candidate()
+	require.NoError(t, table.markIterationPending(second))
+	first.rollbackPending()
+	check(6, ISCPJobState_Pending)
+
+	// A durable owner supersedes the reservation. Even a later maintenance
+	// flush at LSN 6 belongs to that owner.
+	replay(6, ISCPJobState_Running)
+	second.rollbackPending()
+	check(6, ISCPJobState_Running)
+	replay(6, ISCPJobState_Completed)
+	job := table.jobs[JobKey{JobName: "job", JobID: 1}]
+	require.NoError(t, job.UpdateWatermark(wm.Next(), types.BuildTS(20, 0), 0))
+	oldExec := ExecWithResult
+	t.Cleanup(func() { ExecWithResult = oldExec })
+	ExecWithResult = func(context.Context, string, string, client.TxnOperator, ...executor.StatementOption) (executor.Result, error) {
+		return executor.Result{AffectedRows: 1}, nil
+	}
+	flushed, err := job.tryFlushWatermark(ctx, nil, 0)
+	require.NoError(t, err)
+	require.True(t, flushed)
+	second.rollbackPending()
+	check(6, ISCPJobState_Pending)
+	wm = types.BuildTS(20, 0)
+	replay(7, ISCPJobState_Completed)
+	second.rollbackPending()
+	check(7, ISCPJobState_Completed)
+}
+
 func TestTryFlushWatermarkSerializesWithReaders(t *testing.T) {
 	table := NewTableEntry(nil, 1, 2, 3, "db", "table")
 	jobKey := JobKey{JobName: "job", JobID: 1}
