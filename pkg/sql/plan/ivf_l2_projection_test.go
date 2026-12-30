@@ -182,6 +182,8 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 				require.Equal(t, pb.Node_SORT, sort.NodeType)
 				require.Equal(t, uint64(2), sort.Limit.GetLit().GetU64Val())
 				require.Equal(t, uint64(1), sort.Offset.GetLit().GetU64Val())
+			}
+			if tc.guarded && !gpumode.GpuMode {
 				filter := builder.qry.Nodes[sort.Children[0]]
 				require.Equal(t, pb.Node_FILTER, filter.NodeType)
 				require.Equal(t, ctx.sortNode.Children, filter.Children)
@@ -465,7 +467,13 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 			require.NoError(t, err)
 			sort := builder.qry.Nodes[ctx.projNode.Children[0]]
 			search := findIvfTableFunctionNode(builder, sort.NodeId)
-			if !tc.wantSearch || (gpumode.GpuMode && mode != "ordinary") {
+			wantSearch := tc.wantSearch
+			if gpumode.GpuMode {
+				// GPU builds retain the implicit reader range (including PRE)
+				// but fall back to a source sort for explicit encodings.
+				wantSearch = tc.quantization == "implicit"
+			}
+			if !wantSearch {
 				require.Nil(t, search)
 				require.Equal(t, originalFilters, scan.FilterList)
 				return
@@ -473,29 +481,36 @@ func TestIvfL2UpperBoundPlan(t *testing.T) {
 			require.NotNil(t, search)
 			require.EqualValues(t, 3, sort.Limit.GetLit().GetU64Val())
 			require.EqualValues(t, offset, sort.Offset.GetLit().GetU64Val())
+			if gpumode.GpuMode || tc.readerBound {
+				r := search.IndexReaderParam.DistRange
+				require.NotNil(t, r)
+				if tc.lower {
+					require.Equal(t, bound, r.LowerBound)
+					require.Equal(t, pb.BoundType_INCLUSIVE, r.LowerBoundType)
+				} else {
+					require.Equal(t, bound, r.UpperBound)
+					kind := pb.BoundType_INCLUSIVE
+					if tc.strict {
+						kind = pb.BoundType_EXCLUSIVE
+					}
+					require.Equal(t, kind, r.UpperBoundType)
+				}
+			} else {
+				require.Nil(t, search.IndexReaderParam.DistRange)
+			}
 			if gpumode.GpuMode || (tc.readerBound && mode != "pre") {
-				// Non-lifted bounded queries keep the range inside the entries reader
-				// and still round the projected F32 score to match SQL WHERE precision.
-				require.NotNil(t, search.IndexReaderParam.DistRange)
 				require.Empty(t, search.FilterList)
-				if !gpumode.GpuMode && !tc.idOnly && !tc.float64 && !tc.async {
+				if gpumode.GpuMode {
+					if !tc.idOnly {
+						require.Equal(t, sort.OrderBy[0].Expr, ctx.projNode.ProjectList[1])
+					}
+				} else if !tc.idOnly && !tc.float64 && !tc.async {
+					// Non-lifted CPU searches still project the SQL F32 score.
 					projected := ctx.projNode.ProjectList[1].GetF()
 					require.NotNil(t, projected)
 					require.Equal(t, function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0), projected.GetFunc().GetObj())
 				}
 				return
-			}
-			if tc.readerBound {
-				r := search.IndexReaderParam.DistRange
-				require.NotNil(t, r)
-				require.Equal(t, bound, r.UpperBound)
-				kind := pb.BoundType_INCLUSIVE
-				if tc.strict {
-					kind = pb.BoundType_EXCLUSIVE
-				}
-				require.Equal(t, kind, r.UpperBoundType)
-			} else {
-				require.Nil(t, search.IndexReaderParam.DistRange)
 			}
 			wantBudget := tc.wantBudget
 			if wantBudget == 0 {

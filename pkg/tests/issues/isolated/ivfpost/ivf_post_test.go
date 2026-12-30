@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
+	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/stretchr/testify/require"
 )
 
@@ -269,8 +270,27 @@ func TestIvfPostCutoffsAcrossCNs(t *testing.T) {
 				execIvfSQL(t, ctx, conn, "select mo_ctl('dn','flush',?)", schema+"."+entries)
 				fence(t)
 
-				// Case 1: explicit mode=post with upper L2 bound lifts score filter and keeps storage Top-N.
 				postQuery := "select id, l2_distance(v,'[0,0]') as d from bounded_l2 where shop_id=1 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 4 by rank with option 'mode=post'"
+				nprobeQuery := "select id, l2_distance(v,'[0,0]') as d from bounded_l2 where shop_id=1 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 4 by rank with option 'nprobe=1'"
+				strictPost := "select id from bounded_l2 where shop_id=1 and l2_distance(v,'[0,0]')<cast('1.41421353816986083984375' as double) order by l2_distance(v,'[0,0]') limit 4 by rank with option 'mode=post'"
+				require.Equal(t, []int{1}, queryIDs(strictPost))
+
+				// Only CPU builds lift the bound and round projected F32 scores.
+				if gpumode.GpuMode {
+					checkReaderBound := func(query string) {
+						t.Helper()
+						explain := ivfPostExplain(t, ctx, conn, "explain "+query)
+						require.Contains(t, explain, "ivf_search")
+						require.Contains(t, explain, "DistRange:")
+						require.NotContains(t, explain, "_ivf_f32_l2_score")
+					}
+					checkReaderBound(postQuery)
+					if idx.checkNprobe {
+						checkReaderBound(nprobeQuery)
+					}
+					return
+				}
+
 				explain := ivfPostExplain(t, ctx, conn, "explain analyze "+postQuery)
 				require.Contains(t, explain, "ivf_search")
 				require.NotContains(t, explain, "DistRange")
@@ -286,9 +306,6 @@ func TestIvfPostCutoffsAcrossCNs(t *testing.T) {
 				require.Equal(t, wantSqrt2, got[1].d)
 				require.LessOrEqual(t, got[1].d, 1.41421355)
 
-				strictPost := "select id from bounded_l2 where shop_id=1 and l2_distance(v,'[0,0]')<cast('1.41421353816986083984375' as double) order by l2_distance(v,'[0,0]') limit 4 by rank with option 'mode=post'"
-				require.Equal(t, []int{1}, queryIDs(strictPost))
-
 				// Bug 1D: non-lifted bounded mode=post (large budget) must still project SQL F32-rounded distance.
 				deepPost := "select id, l2_distance(v,'[0,0]') as d from bounded_l2 where shop_id=1 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 151 by rank with option 'mode=post'"
 				deepGot := queryIDDist(deepPost)
@@ -298,7 +315,6 @@ func TestIvfPostCutoffsAcrossCNs(t *testing.T) {
 				require.LessOrEqual(t, deepGot[1].d, 1.41421355)
 
 				if idx.checkNprobe {
-					nprobeQuery := "select id, l2_distance(v,'[0,0]') as d from bounded_l2 where shop_id=1 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 4 by rank with option 'nprobe=1'"
 					nprobeExplain := ivfPostExplain(t, ctx, conn, "explain analyze "+nprobeQuery)
 					require.Contains(t, nprobeExplain, "ivf_search")
 					require.NotContains(t, nprobeExplain, "DistRange")

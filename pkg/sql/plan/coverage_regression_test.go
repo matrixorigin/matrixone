@@ -23,6 +23,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,7 +60,7 @@ func TestApplyIndicesForSortUsingIvfflat_PostModeOffsetCompensationUsesCompensat
 }
 
 func TestApplyIndicesForSortUsingIvfflat_DistRangeOnlyFilterCompensatesOffset(t *testing.T) {
-	t.Run("upper bound lifted without over-fetch", func(t *testing.T) {
+	t.Run("upper bound without over-fetch", func(t *testing.T) {
 		builder, _, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
 
 		vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, "post", 0, 2, 4)
@@ -90,6 +91,13 @@ func TestApplyIndicesForSortUsingIvfflat_DistRangeOnlyFilterCompensatesOffset(t 
 		require.NotNil(t, tableFuncNode)
 		require.Equal(t, uint64(3), tableFuncNode.Limit.GetLit().GetU64Val())
 		require.Equal(t, uint64(3), tableFuncNode.IndexReaderParam.GetLimit().GetLit().GetU64Val())
+		if gpumode.GpuMode {
+			r := tableFuncNode.IndexReaderParam.GetDistRange()
+			require.Equal(t, planpb.BoundType_INCLUSIVE, r.GetUpperBoundType())
+			require.Equal(t, MakePlan2Float64ConstExprWithType(0.5), r.GetUpperBound())
+			require.Empty(t, tableFuncNode.FilterList)
+			return
+		}
 		require.Nil(t, tableFuncNode.IndexReaderParam.GetDistRange())
 		require.Len(t, tableFuncNode.FilterList, 1)
 		require.Equal(t, "<=", tableFuncNode.FilterList[0].GetF().GetFunc().GetObjName())
