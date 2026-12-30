@@ -777,10 +777,13 @@ func checkHistoricalJSONDecimal(t *testing.T, expr *pb.Expr, divergent string) {
 }
 
 func TestStoredJSONDecimalWritePlans(t *testing.T) {
-	mock := newCheckAlterOptimizer(t, "create table json_prices("+jsonPricesColumns+", k json, id int primary key)")
+	// Use distinct result widths so projection deduplication cannot merge
+	// the explicit and implicit conversions. DML also needs the engine row ID.
+	mock := newCheckAlterOptimizer(t, "create table json_prices(j json, b decimal(30,2) as (cast(j as decimal(30,2))) stored, c decimal(18,2) as (j) stored, k json, id int primary key)")
 	old := new(pb.TableDef)
 	require.NoError(t, old.Unmarshal(readJSONPrices(t).Table))
 	source := mock.ctxt.tables["json_prices"]
+	source.Cols = append(source.Cols, MakeRowIdColDef())
 	source.Name2ColIndex = make(map[string]int32)
 	for i, col := range source.Cols {
 		col.ColId = uint64(i + 1)
