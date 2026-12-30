@@ -1163,6 +1163,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if err != nil {
 			return stats, err
 		}
+		if stmt.Level == tree.RESTORELEVELTABLE {
+			ctx = partialPrivileges.markPublicationReplacement(ctx, source)
+		}
 	}
 
 	var accountPubs []*pubsub.PubInfo
