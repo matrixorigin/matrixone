@@ -111,11 +111,6 @@ func testBackpressuredPublishedView(t *testing.T, depth int, wantErr error, canc
 	t.Helper()
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	request, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	query := proc.Base.GetContextBase().BuildQueryCtx(request)
-	proc.BuildPipelineContext(query)
-	defer proc.Cancel(nil)
 	source := batch.NewWithSize(2)
 	defer source.Clean(proc.Mp())
 	source.Vecs[0] = vector.NewVec(types.T_int64.ToType())
@@ -139,36 +134,41 @@ func testBackpressuredPublishedView(t *testing.T, depth int, wantErr error, canc
 	require.Len(t, scopes, 1)
 	parent := scopes[0]
 	require.Len(t, parent.PreScopes, 1)
-	require.Empty(t, parent.PreScopes[0].PreScopes)
-	send := parent.PreScopes[0].RootOp.(*connector.Connector)
+	producerScope := parent.PreScopes[0]
+	require.Empty(t, producerScope.PreScopes)
+	send := producerScope.RootOp.(*connector.Connector)
 	send.GetChildren(0).Release()
 	send.SetChild(producer, 0)
 	edge := parent.Proc.Reg.MergeReceivers[0]
 	one := limit.NewArgument().WithLimit(plan2.MakePlan2Uint64ConstExprWithType(1))
 	one.AppendChild(parent.RootOp)
 	sink := &limitPipelineSink{MockOperator: colexec.NewMockOperator(), edge: edge}
-	if wantErr != nil {
-		sink.onFull = func() error {
-			if cancelQuery {
-				cancel()
-			}
-			return wantErr
-		}
-	}
 	sink.AppendChild(one)
 	parent.RootOp = sink
 	c.scopes = scopes
 	c.InitPipelineContextToExecuteQuery()
+	query, cancel := process.GetQueryCtxFromProc(proc)
+	defer cancel()
+	defer proc.Cancel(nil)
 	defer c.closePipelineSpoolsAfterReadersStopped()
+	var queryErr, consumerErr, producerErr error
+	if cancelQuery {
+		sink.onFull = func() error {
+			cancel()
+			// Capture propagation before MergeRun tears down the pipelines.
+			queryErr = query.Err()
+			consumerErr = parent.Proc.Ctx.Err()
+			producerErr = producerScope.Proc.Ctx.Err()
+			return consumerErr
+		}
+	} else if wantErr != nil {
+		sink.onFull = func() error { return wantErr }
+	}
 	done := make(chan error, 1)
 	go func() { done <- parent.MergeRun(c) }()
+	var runErr error
 	select {
-	case err := <-done:
-		if wantErr == nil {
-			require.NoError(t, err)
-		} else {
-			require.ErrorIs(t, err, wantErr)
-		}
+	case runErr = <-done:
 	case <-time.After(2 * time.Second):
 		parent.Proc.Cancel(context.Canceled)
 		select {
@@ -181,6 +181,7 @@ func testBackpressuredPublishedView(t *testing.T, depth int, wantErr error, canc
 	require.True(t, sink.reachedFull)
 	require.GreaterOrEqual(t, producer.calls, 1)
 	if wantErr == nil {
+		require.NoError(t, runErr)
 		want := int64(11)
 		if depth%2 == 0 {
 			want = 21
@@ -191,8 +192,11 @@ func testBackpressuredPublishedView(t *testing.T, depth int, wantErr error, canc
 	} else {
 		require.Empty(t, sink.values)
 		if cancelQuery {
-			require.ErrorIs(t, query.Err(), context.Canceled)
+			require.ErrorIs(t, queryErr, context.Canceled, "the executing query was cancelled")
+			require.ErrorIs(t, consumerErr, context.Canceled, "query cancellation reached the consumer")
+			require.ErrorIs(t, producerErr, context.Canceled, "query cancellation reached the backpressured producer")
 		}
+		require.ErrorIs(t, runErr, wantErr)
 	}
 	c.closePipelineSpoolsAfterReadersStopped()
 	require.Empty(t, edge.Ch2)
