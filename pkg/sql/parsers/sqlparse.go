@@ -138,9 +138,9 @@ func handleSQLForRecord(sql, sqlMode string) []string {
 		indexes := []int{-1}
 		eq := int('=')
 		for scanner.Pos < len(split[i]) {
-			typ, s := scanner.Scan()
+			_, s := scanner.Scan()
 			if strings.ToLower(s) == "access_key_id" || strings.ToLower(s) == "secret_access_key" {
-				typ, _ = scanner.Scan()
+				typ, _ := scanner.Scan()
 				if typ == eq {
 					_, s = scanner.Scan()
 					indexes = append(indexes, scanner.Pos-len(s)-1, scanner.Pos-2)
