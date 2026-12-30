@@ -4886,10 +4886,7 @@ func TestSubscribeForJobIsNoUse(t *testing.T) {
 	// Only the job needs the table: the next sweep drops it.
 	subscribe := func(id uint64) {
 		c.subscriber.sendSubscribe = func(context.Context, api.TableID) error {
-			c.subscribed.rw.Lock()
-			defer c.subscribed.rw.Unlock()
-			c.subscribed.m[id].state = Subscribed
-			c.subscribed.m[id].lastTs.Store(time.Now().UnixNano())
+			c.subscribed.setTableSubRspReceived(1000, id)
 			return nil
 		}
 		ps, err = c.subscribeForJob(t.Context(), 0, id, "t", 1000, "db")
@@ -4906,4 +4903,68 @@ func TestSubscribeForJobIsNoUse(t *testing.T) {
 	require.NoError(t, err)
 	c.doGCUnusedTable(t.Context())
 	require.Equal(t, []uint64{101}, *dropped)
+}
+
+// A job and queries can share a subscription in each of its states. Only the
+// queries may change the access time.
+func TestSubscribeForJobKeepsAccessTimeOfQueries(t *testing.T) {
+	const dbID, tableID = uint64(1000), uint64(100)
+	job := func(c *PushClient) {
+		ps, err := c.subscribeForJob(t.Context(), 0, tableID, "t", dbID, "db")
+		require.NoError(t, err)
+		require.NotNil(t, ps)
+	}
+	query := func(c *PushClient) {
+		ps, err := c.toSubscribeTable(t.Context(), 0, tableID, "t", dbID, "db")
+		require.NoError(t, err)
+		require.NotNil(t, ps)
+	}
+	respond := func(c *PushClient) { c.subscribed.setTableSubRspReceived(dbID, tableID) }
+
+	t.Run("query uses the table while the job subscribes it", func(t *testing.T) {
+		c, dropped := newMemoryTestClient(t, 0, nil)
+		var used int64
+		c.subscriber.sendSubscribe = func(context.Context, api.TableID) error {
+			respond(c)
+			query(c)
+			used = c.subscribed.m[tableID].lastTs.Load()
+			return nil
+		}
+		job(c)
+		require.Positive(t, used)
+		require.Equal(t, used, c.subscribed.m[tableID].lastTs.Load())
+		c.doGCUnusedTable(t.Context())
+		require.Empty(t, *dropped)
+	})
+
+	t.Run("job completes the subscription of a query", func(t *testing.T) {
+		used := time.Now().Add(-10 * time.Minute)
+		c, _ := newMemoryTestClient(t, 0, map[uint64]time.Time{tableID: used})
+		ent := c.subscribed.m[tableID]
+		ent.state = Subscribing
+		respond(c)
+		job(c)
+		require.Equal(t, Subscribed, ent.state)
+		require.Equal(t, used.UnixNano(), ent.lastTs.Load())
+
+		// A repeated response replaces the entry.
+		respond(c)
+		job(c)
+		require.NotSame(t, ent, c.subscribed.m[tableID])
+		require.Equal(t, used.UnixNano(), c.subscribed.m[tableID].lastTs.Load())
+	})
+
+	t.Run("query that waits for the subscription of a job is a use", func(t *testing.T) {
+		c, _ := newMemoryTestClient(t, 0, nil)
+		ent := &subEntry{dbID: dbID, state: Subscribing}
+		c.subscribed.m[tableID] = ent
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.toSubscribeTable(t.Context(), 0, tableID, "t", dbID, "db")
+			done <- err
+		}()
+		require.Eventually(t, func() bool { return ent.lastTs.Load() > 0 }, 10*time.Second, time.Millisecond)
+		respond(c)
+		require.NoError(t, <-done)
+	})
 }

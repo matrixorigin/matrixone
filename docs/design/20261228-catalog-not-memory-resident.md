@@ -520,19 +520,21 @@ The same test runs on `main` first, to separate its bugs from new ones. A short 
 
 **1M tables**
 
-1,000 accounts of 10 databases with 100 tables, each with two secondary indexes. 1,000 sessions for 60 s on two CNs, with a pause of 1 s between the rounds, because without it the sessions alone use all 24 cores of the machine. TN, CNs, log service, proxy and clients share it. One run each.
+1,000 accounts of 10 databases with 100 tables, each with two secondary indexes. 1,000 sessions for 60 s on two CNs, with a pause of 1 s between the rounds, because without it the sessions alone use all 24 cores of the machine. TN, CNs, log service, proxy and clients share it. One run before, two after.
 
-| | Before 3.7, 4.8 | After | Limit |
+| | Before 3.7, 4.8 | After, two runs | Limit |
 | --- | ---: | ---: | ---: |
-| Connect, p50 / p99 | 115 / 962 ms | 26 / 110 ms | |
-| Connect + first query on a new account, p50 / p99 | 230 / 2,140 ms | 46 / 149 ms | p99 500 ms |
-| A cold first select adds, p50 / p99 | 11.7 / 196 ms | 5.9 / 30.5 ms | 10 / 50 ms |
-| Warm select by key, p50 / p99 | 1.5 / 39 ms | 1.4 / 10 ms | |
-| Live heap after a restart, TN / CN1 / CN2 | 160 / 75 / 76 MiB | 160 / 72 / 78 MiB | |
-| Peak RSS, TN / CN1 / CN2 | 2,831 / 3,765 / 3,916 MiB | 1,990 / 3,594 / 3,665 MiB | |
-| SQL ready after a restart | 2.5 s | 2.7 s | 1 s (6.7) |
+| Connect, p50 / p99 | 115 / 962 ms | 26 / 110, 27 / 123 ms | |
+| Connect + first query on a new account, p50 / p99 | 230 / 2,140 ms | 46 / 149, 47 / 230 ms | p99 500 ms |
+| A cold first select adds, p50 / p99 | 11.7 / 196 ms | 5.9 / 30.5, 5.9 / 35 ms | 10 / 50 ms |
+| Warm select by key, p50 / p99 | 1.5 / 39 ms | 1.4 / 10, 1.4 / 12 ms | |
+| Live heap after a restart, TN / CN1 / CN2 | 160 / 75 / 76 MiB | 160 / 72 / 78, 164 / 78 / 73 MiB | |
+| Peak RSS, TN / CN1 / CN2 | 2,831 / 3,765 / 3,916 MiB | 1,990 / 3,594 / 3,665, 1,913 / 3,519 / 3,538 MiB | |
+| SQL ready after a restart | 2.5 s | 2.7, 2.4 s | 1 s (6.7) |
 
 Before, the logins of the first 10 s used all cores. A login subscribes to about 9 tables, and the TN opened each of them. To find a table, it decodes whole blocks of `mo_tables` and `mo_columns`. A CN read all rows of an account, and dropped them if it had more than 1,024 tables.
+
+With 100 accounts, 100,000 tables, one run: connect + first query 40 / 87 ms, a cold first select adds 2.9 / 10.7 ms, warm select by key 1.05 / 5.7 ms, SQL ready after 1.4 s. Two of three runs before 4.9.4 had 299 ms or more at p99, because of the stall of a sweep.
 
 **Baseline at reduced scale**
 
