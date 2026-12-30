@@ -923,6 +923,13 @@ func (c *Controller) replayFromCheckpoints(ctx context.Context) (
 		return
 	}
 
+	// 2. replay the databases. The replay of the log and requests open tables. A
+	// replay that does not end cannot do that: the writer deletes the checkpoint.
+	if db.IsWriteMode() && db.lastOfCompleteCheckpoints() != nil {
+		err = db.replayTablesOnDemand(ctx, ckpReplayer, checkpointed)
+		return
+	}
+
 	// 2. replay all table Entries
 	if err = ckpReplayer.ReplayCatalog(
 		ctx,
