@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -34,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
+	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/stretchr/testify/require"
 )
 
@@ -197,6 +199,129 @@ func TestIvfPostCutoffsAcrossCNs(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, stmt).Scan(&payload, &score))
 			require.Equal(t, expected, payload)
 			require.EqualValues(t, 1, score)
+		}
+	})
+	t.Run("bounded_f32_post", func(t *testing.T) {
+		conn := conns[0]
+		execIvfSQL(t, ctx, conn, "create table bounded_l2 (id int primary key, shop_id int, v vecf32(2), key by_shop(shop_id))")
+		execIvfSQL(t, ctx, conn, "insert into bounded_l2 values (1,1,'[1,0]'),(2,1,'[1,1]'),(3,1,'[1,2]'),(4,2,'[0,0]')")
+		execIvfSQL(t, ctx, conn, "select mo_ctl('dn','flush',?)", schema+".bounded_l2")
+		fence(t)
+
+		wantSqrt2 := float64(float32(math.Sqrt(2)))
+		queryIDDist := func(q string) []struct {
+			id int
+			d  float64
+		} {
+			rows, err := conn.QueryContext(ctx, q)
+			require.NoError(t, err, q)
+			defer rows.Close()
+			var out []struct {
+				id int
+				d  float64
+			}
+			for rows.Next() {
+				var item struct {
+					id int
+					d  float64
+				}
+				require.NoError(t, rows.Scan(&item.id, &item.d))
+				out = append(out, item)
+			}
+			require.NoError(t, rows.Err())
+			return out
+		}
+		queryIDs := func(q string) []int {
+			rows, err := conn.QueryContext(ctx, q)
+			require.NoError(t, err, q)
+			defer rows.Close()
+			var out []int
+			for rows.Next() {
+				var id int
+				require.NoError(t, rows.Scan(&id))
+				out = append(out, id)
+			}
+			require.NoError(t, rows.Err())
+			return out
+		}
+
+		for _, idx := range []struct {
+			name        string
+			ddl         string
+			checkNprobe bool
+		}{
+			{
+				name:        "plain_implicit_f32",
+				ddl:         "create index vi using ivfflat on bounded_l2(v) lists=1 op_type 'vector_l2_ops'",
+				checkNprobe: true,
+			},
+			{
+				name: "include_implicit_f32",
+				ddl:  "create index vi using ivfflat on bounded_l2(v) lists=1 op_type 'vector_l2_ops' include(shop_id)",
+			},
+		} {
+			t.Run(idx.name, func(t *testing.T) {
+				execIvfSQL(t, ctx, conn, "drop index if exists vi on bounded_l2")
+				execIvfSQL(t, ctx, conn, idx.ddl)
+				var entries string
+				require.NoError(t, conn.QueryRowContext(ctx,
+					"select index_table_name from mo_catalog.mo_indexes where table_id=(select rel_id from mo_catalog.mo_tables where reldatabase=? and relname='bounded_l2') and name='vi' and algo_table_type='entries'",
+					schema).Scan(&entries))
+				execIvfSQL(t, ctx, conn, "select mo_ctl('dn','flush',?)", schema+"."+entries)
+				fence(t)
+
+				postQuery := "select id, l2_distance(v,'[0,0]') as d from bounded_l2 where shop_id=1 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 4 by rank with option 'mode=post'"
+				nprobeQuery := "select id, l2_distance(v,'[0,0]') as d from bounded_l2 where shop_id=1 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 4 by rank with option 'nprobe=1'"
+				strictPost := "select id from bounded_l2 where shop_id=1 and l2_distance(v,'[0,0]')<cast('1.41421353816986083984375' as double) order by l2_distance(v,'[0,0]') limit 4 by rank with option 'mode=post'"
+				require.Equal(t, []int{1}, queryIDs(strictPost))
+
+				// Only CPU builds lift the bound and round projected F32 scores.
+				if gpumode.GpuMode {
+					checkReaderBound := func(query string) {
+						t.Helper()
+						explain := ivfPostExplain(t, ctx, conn, "explain "+query)
+						require.Contains(t, explain, "ivf_search")
+						require.Contains(t, explain, "DistRange:")
+						require.NotContains(t, explain, "_ivf_f32_l2_score")
+					}
+					checkReaderBound(postQuery)
+					if idx.checkNprobe {
+						checkReaderBound(nprobeQuery)
+					}
+					return
+				}
+
+				explain := ivfPostExplain(t, ctx, conn, "explain analyze "+postQuery)
+				require.Contains(t, explain, "ivf_search")
+				require.NotContains(t, explain, "DistRange")
+				require.Contains(t, explain, "_ivf_f32_l2_score")
+				require.Regexp(t, `(?m)^ +Index Reader Param:  Sort Key: l2_distance_sq\([^\n]*__mo_index_pri_col[^\n]*  Limit: 20$`, explain)
+				require.Contains(t, explain, "Sort Key: __dist_func__")
+
+				got := queryIDDist(postQuery)
+				require.Len(t, got, 2)
+				require.Equal(t, 1, got[0].id)
+				require.EqualValues(t, 1, got[0].d)
+				require.Equal(t, 2, got[1].id)
+				require.Equal(t, wantSqrt2, got[1].d)
+				require.LessOrEqual(t, got[1].d, 1.41421355)
+
+				// Bug 1D: non-lifted bounded mode=post (large budget) must still project SQL F32-rounded distance.
+				deepPost := "select id, l2_distance(v,'[0,0]') as d from bounded_l2 where shop_id=1 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 151 by rank with option 'mode=post'"
+				deepGot := queryIDDist(deepPost)
+				require.Len(t, deepGot, 2)
+				require.Equal(t, 2, deepGot[1].id)
+				require.Equal(t, wantSqrt2, deepGot[1].d)
+				require.LessOrEqual(t, deepGot[1].d, 1.41421355)
+
+				if idx.checkNprobe {
+					nprobeExplain := ivfPostExplain(t, ctx, conn, "explain analyze "+nprobeQuery)
+					require.Contains(t, nprobeExplain, "ivf_search")
+					require.NotContains(t, nprobeExplain, "DistRange")
+					require.Regexp(t, `(?m)^ +Index Reader Param:  Sort Key: l2_distance_sq\([^\n]*__mo_index_pri_col[^\n]*  Limit: 20$`, nprobeExplain)
+					require.Equal(t, got, queryIDDist(nprobeQuery))
+				}
+			})
 		}
 	})
 }

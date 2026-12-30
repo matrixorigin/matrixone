@@ -15,6 +15,7 @@
 package cache
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"sync"
@@ -72,7 +73,24 @@ func TestTableIDSnapshotVisibility(t *testing.T) {
 }
 
 func TestDeleteTableMarkerIsolation(t *testing.T) {
-	cc := NewCatalog()
+	t.Run("whole", func(t *testing.T) { checkDeleteTableMarkers(t, NewCatalog()) })
+	t.Run("on-demand", func(t *testing.T) {
+		cc := NewCatalog()
+		cc.UpdateDuration(types.TS{}, types.MaxTs())
+		cc.LoadAccountsOnDemand(func(context.Context, uint32, timestamp.Timestamp) (AccountRows, error) {
+			return AccountRows{}, nil
+		}, nil)
+		for _, account := range []uint32{1, 2, 1 + tableChangeBucketCount} {
+			pin, err := cc.AcquireAccount(t.Context(), account)
+			require.NoError(t, err)
+			defer pin.Release()
+		}
+		checkDeleteTableMarkers(t, cc)
+	})
+}
+
+func checkDeleteTableMarkers(t *testing.T, cc *CatalogCache) {
+	t.Helper()
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	bat := batch.NewWithSize(3)
@@ -84,9 +102,10 @@ func TestDeleteTableMarkerIsolation(t *testing.T) {
 	accounts := []uint32{1, 2, 1, 1 + tableChangeBucketCount}
 	for i, account := range accounts {
 		name := fmt.Sprintf("t%d", i)
-		cc.setTableItem(&TableItem{AccountId: account, DatabaseId: 10, Id: uint64(40 + i), Name: name, CPKey: []byte(name), Ts: before}, true)
+		key := tablePrimaryKey(account, TableName{Database: "db", Table: name})
+		cc.setTableItem(&TableItem{AccountId: account, DatabaseId: 10, Id: uint64(40 + i), Name: name, CPKey: key, Ts: before}, true)
 		require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(10, uint32(i)), false, mp))
-		require.NoError(t, vector.AppendBytes(bat.Vecs[2], []byte(name), false, mp))
+		require.NoError(t, vector.AppendBytes(bat.Vecs[2], key, false, mp))
 	}
 	bat.SetRowCount(len(accounts))
 	// Hold the first mutation. Once both buckets are reserved, an unrelated

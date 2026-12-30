@@ -1125,6 +1125,13 @@ func doSetVar(
 		defer func() { execCtx.setVariables = previous }()
 	}
 	evaluate := func(assign *tree.VarAssignmentExpr, pending *setValue) error {
+		// System SET accepts bare values such as character_set_results=utf8.
+		// A user variable RHS instead resolves a bare name as a column.
+		if !assign.System && !assign.SetNames {
+			if col, ok := assign.Value.(*tree.UnresolvedName); ok && col.NumParts == 1 {
+				return moerr.NewBadFieldError(execCtx.reqCtx, col.ColNameOrigin(), "field list")
+			}
+		}
 		_, useDefault := assign.Value.(*tree.DefaultVal)
 		pending.useDefault = useDefault
 		if assign.SetNames {

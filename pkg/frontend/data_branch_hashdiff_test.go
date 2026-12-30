@@ -142,6 +142,77 @@ func TestCompareTupleWithBatchRow(t *testing.T) {
 	require.Contains(t, err.Error(), "out of range")
 }
 
+func TestDataBranchUpdateRequiresNativeUpdate(t *testing.T) {
+	ses := newValidateSession(t)
+	mp := ses.proc.Mp()
+	tblStuff := tableStuff{}
+	tblStuff.def.colTypes = []types.Type{types.T_int64.ToType(), types.T_uint64.ToType()}
+	tblStuff.def.indexedSpecialUpdateIdxes = []int{1}
+
+	bat := batch.NewWithSize(2)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	bat.Vecs[1] = vector.NewVec(types.T_uint64.ToType())
+	defer bat.Clean(mp)
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], uint64(1), false, mp))
+	bat.SetRowCount(1)
+
+	requiresNativeUpdate, err := dataBranchUpdateRequiresNativeUpdateFromBatch(
+		tblStuff, types.Tuple{int64(1), uint64(2)}, bat, 0,
+	)
+	require.NoError(t, err)
+	require.True(t, requiresNativeUpdate)
+
+	requiresNativeUpdate, err = dataBranchUpdateRequiresNativeUpdateFromBatch(
+		tblStuff, types.Tuple{int64(1), uint64(1)}, bat, 0,
+	)
+	require.NoError(t, err)
+	require.False(t, requiresNativeUpdate)
+
+	requiresNativeUpdate, err = dataBranchUpdateRequiresNativeUpdateFromTuples(
+		tblStuff, types.Tuple{int64(1), uint64(2)}, types.Tuple{int64(1), uint64(1)},
+	)
+	require.NoError(t, err)
+	require.True(t, requiresNativeUpdate)
+
+	requiresNativeUpdate, err = dataBranchUpdateRequiresNativeUpdateFromTuples(
+		tblStuff, types.Tuple{int64(1), uint64(1)}, types.Tuple{int64(1), uint64(1)},
+	)
+	require.NoError(t, err)
+	require.False(t, requiresNativeUpdate)
+}
+
+func TestSplitDataBranchBatchForNativeUpdate(t *testing.T) {
+	ses := newValidateSession(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	tblStuff := newTestBranchTableStuff(ctrl)
+	bat := tblStuff.retPool.acquireRetBatch(tblStuff, false)
+	defer tblStuff.retPool.releaseRetBatch(bat, false)
+	require.NoError(t, appendTupleToBat(
+		ses, bat, types.Tuple{int64(1), []byte("source-one"), []byte("h1")}, tblStuff,
+	))
+	require.NoError(t, appendTupleToBat(
+		ses, bat, types.Tuple{int64(2), []byte("source-two"), []byte("h2")}, tblStuff,
+	))
+
+	nativeKeys := map[string]struct{}{"1": {}}
+	nativeBat, err := splitDataBranchBatchForNativeUpdate(ses, tblStuff, bat, nativeKeys)
+	require.NoError(t, err)
+	require.NotNil(t, nativeBat)
+	defer tblStuff.retPool.releaseRetBatch(nativeBat, false)
+	require.Empty(t, nativeKeys)
+	require.Equal(t,
+		[][]any{{int64(1), "source-one", "h1"}},
+		decodeCapturedRows(t, nativeBat, tblStuff.def.colTypes),
+	)
+	require.Equal(t,
+		[][]any{{int64(2), "source-two", "h2"}},
+		decodeCapturedRows(t, bat, tblStuff.def.colTypes),
+	)
+}
+
 func TestCompareTupleValueWithVectorNormalizesValues(t *testing.T) {
 	ses := newValidateSession(t)
 	mp := ses.proc.Mp()
@@ -1401,6 +1472,65 @@ func TestRunLCAProbeWithReaderFallback_PrepareAndPropagateReaderError(t *testing
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "snapshot scan requires disttae relation")
 	ret.Close()
+}
+
+func TestRunLCAProbeWithReaderFallback_AllHitsPreserveInputOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		keys  []int64
+		names []string
+	}{
+		{"reversed", []int64{2, 1}, []string{"two", "one"}},
+		{"duplicate", []int64{2, 1, 2}, []string{"two", "one", "two"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ses := newValidateSession(t)
+			mp := ses.proc.Mp()
+			ctrl := gomock.NewController(t)
+			lca := mock_frontend.NewMockRelation(ctrl)
+			lca.EXPECT().GetTableDef(gomock.Any()).Return(newTestBranchTableDef("lca", "name")).AnyTimes()
+			lca.EXPECT().GetTableID(gomock.Any()).Return(uint64(77)).AnyTimes()
+			tblStuff := newTestBranchTableStuff(ctrl)
+			tblStuff.lcaRel = lca
+			tblStuff.def.tarOnlyIdxes = []int{2}
+
+			request := batch.NewWithSize(1)
+			defer request.Clean(mp)
+			request.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+			require.NoError(t, vector.AppendFixedList(request.Vecs[0], tc.keys, nil, mp))
+			request.SetRowCount(len(tc.keys))
+
+			scan := func(
+				_ context.Context, _ string, _ *Session, _ uint64, _ types.TS,
+				_ engine.Relation, attrs []string, colTypes []types.Type, _ *plan.Expr,
+				_ int, onBatch func(*batch.Batch) error,
+			) error {
+				require.Equal(t, []string{"id", "name"}, attrs)
+				rows := batch.NewWithSize(len(attrs))
+				defer rows.Clean(mp)
+				for i, typ := range colTypes {
+					rows.Vecs[i] = vector.NewVec(typ)
+				}
+				require.NoError(t, vector.AppendFixedList(rows.Vecs[0], []int64{1, 2}, nil, mp))
+				require.NoError(t, vector.AppendBytes(rows.Vecs[1], []byte("one"), false, mp))
+				require.NoError(t, vector.AppendBytes(rows.Vecs[1], []byte("two"), false, mp))
+				rows.SetRowCount(2)
+				return onBatch(rows)
+			}
+			ret, err := runLCAProbeWithSnapshotScan(context.Background(), ses, request, tblStuff, types.BuildTS(10, 0), nil, nil, scan)
+			require.NoError(t, err)
+			defer ret.Close()
+			require.Len(t, ret.Batches, 1)
+			rows := ret.Batches[0]
+			require.Equal(t, len(tc.keys), rows.RowCount())
+			require.Equal(t, tc.keys, vector.MustFixedColWithTypeCheck[int64](rows.Vecs[1]))
+			for i, name := range tc.names {
+				require.Equal(t, int64(i), vector.GetFixedAtWithTypeCheck[int64](rows.Vecs[0], i))
+				require.Equal(t, name, rows.Vecs[2].GetStringAt(i))
+				require.True(t, rows.Vecs[3].GetNulls().Contains(uint64(i)))
+			}
+		})
+	}
 }
 
 func TestHandleDelsOnLCA_EarlyPaths(t *testing.T) {

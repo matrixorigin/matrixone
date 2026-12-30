@@ -277,7 +277,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			if err = rejectNonReversibleCorrelatedNumeric(b.GetContext(), b.ctx, expr); err != nil {
 				return nil, err
 			}
-			expr, _, err = storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, expr)
+			expr, _, err = b.builder.storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, expr)
 			if err != nil {
 				return nil, err
 			}
@@ -7825,17 +7825,16 @@ func appendCastBeforeExprWithOverload(
 }
 
 func rewriteMySQLSpecialTypeDisplayCast(ctx context.Context, expr *Expr, toType Type) (*Expr, bool, error) {
-	if isEnumOrSetDisplayValueExpr(expr) && isNumericAssignmentTarget(toType) {
-		// Column binding wraps ENUM/SET storage for display. Numeric casts
-		// consume the stored ordinal or bitmap rather than the member label.
-		if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
-			if raw.Typ.Id == int32(types.T_enum) && toType.Id == int32(types.T_bit) {
-				// BIT has no direct ENUM cast overload.
-				converted, err := appendCastBeforeExpr(ctx, raw, Type{Id: int32(types.T_uint64)})
-				return converted, false, err
-			}
-			return raw, false, nil
+	if isNumericAssignmentTarget(toType) {
+		// Numeric casts consume the stored ordinal or bitmap. A query
+		// boundary may already have recovered it from the display value.
+		expr, _ = storedMySQLSpecialTypeExpr(expr)
+		if expr.Typ.Id == int32(types.T_enum) && toType.Id == int32(types.T_bit) {
+			// BIT has no direct ENUM cast overload.
+			converted, err := appendCastBeforeExpr(ctx, expr, Type{Id: int32(types.T_uint64)})
+			return converted, false, err
 		}
+		return expr, false, nil
 	}
 	if toType.Id != int32(types.T_json) {
 		return expr, false, nil
@@ -8084,7 +8083,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 			if err := rejectNonReversibleCorrelatedNumeric(b.GetContext(), b.ctx, item); err != nil {
 				return nil, err
 			}
-			recovered, changed, err := storedMySQLSpecialNumericExpr(
+			recovered, changed, err := b.builder.storedMySQLSpecialNumericExpr(
 				b.GetContext(), b.ctx, item,
 			)
 			if err != nil {
@@ -8105,7 +8104,7 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 		if err := rejectNonReversibleCorrelatedNumeric(b.GetContext(), b.ctx, left); err != nil {
 			return nil, err
 		}
-		recovered, changed, err := storedMySQLSpecialNumericExpr(
+		recovered, changed, err := b.builder.storedMySQLSpecialNumericExpr(
 			b.GetContext(), b.ctx, left,
 		)
 		if err != nil {
@@ -8206,7 +8205,7 @@ func (b *baseBinder) subqueryNodeAndContext(expr *Expr) (*plan.Node, *BindContex
 	return node, bindCtx
 }
 
-func storedMySQLSpecialNumericExpr(
+func (builder *QueryBuilder) storedMySQLSpecialNumericExpr(
 	ctx context.Context, bindCtx *BindContext, expr *Expr,
 ) (*Expr, bool, error) {
 	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok {
@@ -8215,11 +8214,11 @@ func storedMySQLSpecialNumericExpr(
 	if bindCtx == nil {
 		return expr, false, nil
 	}
-	storageType := bindCtx.mysqlSpecialNumericTypeForExpr(expr)
+	storageType := bindCtx.mysqlSpecialNumericOperandType(expr)
 	if storageType == nil || !mysqlSpecialOrderTypeReversible(storageType) {
 		return expr, false, nil
 	}
-	recovered, err := makeMySQLSpecialNumericValue(ctx, expr, storageType)
+	recovered, err := builder.numericOrderOperand(ctx, bindCtx, expr, storageType)
 	if err != nil {
 		return nil, false, err
 	}

@@ -1683,8 +1683,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// Keep the original plan choice for ordinary queries on explicit encodings.
 		ordinaryPost := ordinaryOrder && !ivfCtx.pushdownEnabled && !ivfCtx.isAutoMode &&
 			!requireCoveredL2 && len(remainingFilters) > 0
-		explicitPost := vecCtx.rankOption.GetMode() == "post" && requireCoveredL2
-		if len(includeColumns) == 0 && (ordinaryPost || explicitPost) && smallIvfL2Budget(ivfCtx, remainingFilters) {
+		explicitPost := vecCtx.rankOption.GetMode() == "post" ||
+			(vecCtx.rankOption != nil && vecCtx.rankOption.GetMode() == "" &&
+				!ivfCtx.pushdownEnabled && !ivfCtx.isAutoMode)
+		if len(includeAwareColumns) == 0 && (ordinaryPost || explicitPost) && smallIvfL2Budget(ivfCtx, remainingFilters) {
 			scorePredicate = ivfL2UpperPredicate(ivfCtx, filtersWithoutRange, distRange, asyncIndex)
 			if scorePredicate != nil {
 				distRange = nil
@@ -2307,7 +2309,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// Keep the raw rank key, but expose the same F32 distance as the
 		// source WHERE regardless of where the bound was evaluated.
 		needsSQLScore = f64 || preScoreMatch != nil ||
-			((ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex))
+			((ordinaryOrder || tblCfg.CoveredScalar != nil || distRange != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex))
 	}
 	if needsSQLScore {
 		// The F64 conversion stays in the final projection: POST filters

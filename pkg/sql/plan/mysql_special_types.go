@@ -169,7 +169,7 @@ func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bi
 	default:
 		return expr, nil
 	}
-	raw, ok, err := storedMySQLSpecialNumericExpr(ctx, bindCtx, operand)
+	raw, ok, err := builder.storedMySQLSpecialNumericExpr(ctx, bindCtx, operand)
 	if err != nil {
 		return nil, err
 	}
@@ -867,6 +867,67 @@ func (bc *BindContext) mysqlSpecialNumericTypeForProject(colPos int32) *plan.Typ
 	return bc.mysqlSpecialNumericTypeForExpr(bc.projects[colPos])
 }
 
+// Compound keys are display columns. Decode them only for an established
+// numeric contract, without adding storage columns to the set equality tuple.
+func (bc *BindContext) compoundNumericOrderTypeForExpr(expr *plan.Expr) *plan.Type {
+	if bc.compoundOrderInputTag != 0 && expr != nil && types.T(expr.Typ.Id).IsMySQLString() {
+		if col := expr.GetCol(); col != nil && col.RelPos == bc.compoundOrderInputTag {
+			return bc.mysqlSpecialOrderTypes[col.ColPos]
+		}
+	}
+	return nil
+}
+
+func (bc *BindContext) mysqlSpecialNumericOperandType(expr *plan.Expr) *plan.Type {
+	if typ := bc.compoundNumericOrderTypeForExpr(expr); typ != nil {
+		return typ
+	}
+	return bc.mysqlSpecialNumericTypeForExpr(expr)
+}
+
+// For a direct UNION ALL, carry the stored number alongside the label
+// instead of decoding the label for every row.
+func (builder *QueryBuilder) numericOrderOperand(ctx context.Context, bc *BindContext, expr *Expr, domain *Type) (*Expr, error) {
+	if builder != nil && bc.compoundNumericOrderTypeForExpr(expr) != nil && builder.canProjectOrderStorage(expr.GetCol(), domain) {
+		nullType := domain
+		if isSetPlanType(domain) {
+			nullType = &Type{Id: int32(types.T_uint64)}
+		}
+		if raw, found, err := builder.materializeProjectedMySQLSpecialStorage(expr, nil, nil, nullType); found || err != nil {
+			return raw, err
+		}
+	}
+	return makeMySQLSpecialNumericValue(ctx, expr, domain)
+}
+
+// Check both arms before adding a hidden slot. Do not change a set equality
+// key or duplicate the evaluation of a computed expression.
+func (builder *QueryBuilder) canProjectOrderStorage(col *plan.ColRef, domain *Type) bool {
+	id, ok := builder.tag2NodeID[col.RelPos]
+	if !ok {
+		return false
+	}
+	union := builder.qry.Nodes[id]
+	if union.NodeType != plan.Node_UNION_ALL || col.ColPos < 0 || int(col.ColPos) >= len(union.ProjectList) {
+		return false
+	}
+	for _, child := range union.Children {
+		arm := builder.qry.Nodes[child]
+		if arm.NodeType != plan.Node_PROJECT || len(arm.ProjectList) != len(union.ProjectList) {
+			return false
+		}
+		value := unwrapSpecialDisplayWidening(arm.ProjectList[col.ColPos])
+		if isNullLiteralExpr(value) {
+			continue
+		}
+		raw := mysqlSpecialDisplayColumn(value)
+		if raw.GetCol() == nil || !mysqlSpecialOrderTypesCompatible(&raw.Typ, domain) {
+			return false
+		}
+	}
+	return true
+}
+
 // useStoredMySQLSpecialTypesForNumericContractWithProvenance extends the
 // structural row-level rewrite with a narrow recovery for display values that
 // crossed a GROUP BY or transparent query boundary. It only rewrites operands
@@ -885,11 +946,27 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		return nil, err
 	}
 
+	// A compound display must not turn VARCHAR + VARCHAR into arithmetic.
+	// For numeric consumers, recover the compound inputs together or leave
+	// the original binding intact. Decoding only one side can coerce the
+	// other side's display label to a number instead of its storage value.
+	concatenates := name == "+" && stringPlusConcatenates(args)
+	operandType := b.ctx.mysqlSpecialNumericTypeForExpr
+	if b.ctx.compoundOrderInputTag != 0 && !concatenates {
+		operandType = b.ctx.mysqlSpecialNumericOperandType
+		for _, arg := range args {
+			if typ := b.ctx.compoundNumericOrderTypeForExpr(arg); typ != nil && !mysqlSpecialOrderTypeReversible(typ) {
+				operandType = b.ctx.mysqlSpecialNumericTypeForExpr
+				break
+			}
+		}
+	}
+
 	hasSpecial, hasProvenanceCandidate := false, false
 	for _, arg := range args {
 		if _, direct := storedMySQLSpecialTypeExpr(arg); direct {
 			hasSpecial = true
-		} else if b.ctx.mysqlSpecialNumericTypeForExpr(arg) != nil {
+		} else if operandType(arg) != nil {
 			hasSpecial, hasProvenanceCandidate = true, true
 		}
 	}
@@ -899,11 +976,11 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 
 	// An operator such as '+' may resolve two display strings as concatenation.
 	// A proven special column still uses the numeric operator contract.
-	if name == "+" && stringPlusConcatenates(args) {
+	if concatenates {
 		var numeric []*plan.Expr
 		for i, arg := range args {
 			raw, direct := storedMySQLSpecialTypeExpr(arg)
-			typ := b.ctx.mysqlSpecialNumericTypeForExpr(arg)
+			typ := operandType(arg)
 			if !direct && typ == nil {
 				continue
 			}
@@ -932,9 +1009,9 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 	}
 	if mysqlSpecialNumericInList(name, args) {
 		if _, direct := storedMySQLSpecialTypeExpr(args[0]); !direct {
-			storageType := b.ctx.mysqlSpecialNumericTypeForExpr(args[0])
+			storageType := operandType(args[0])
 			if storageType != nil && mysqlSpecialOrderTypeReversible(storageType) {
-				recovered, err := makeMySQLSpecialNumericValue(ctx, args[0], storageType)
+				recovered, err := b.builder.numericOrderOperand(ctx, b.ctx, args[0], storageType)
 				if err != nil {
 					return nil, err
 				}
@@ -961,12 +1038,12 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 		if err := rejectNonReversibleCorrelatedNumeric(ctx, b.ctx, arg); err != nil {
 			return nil, err
 		}
-		storageType := b.ctx.mysqlSpecialNumericTypeForExpr(arg)
+		storageType := operandType(arg)
 		if storageType == nil || !mysqlSpecialOrderTypeReversible(storageType) {
 			continue
 		}
 
-		recovered, err := makeMySQLSpecialNumericValue(ctx, arg, storageType)
+		recovered, err := b.builder.numericOrderOperand(ctx, b.ctx, arg, storageType)
 		if err != nil {
 			return nil, err
 		}
