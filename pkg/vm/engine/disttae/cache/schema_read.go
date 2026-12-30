@@ -73,6 +73,7 @@ func (m *schemaResidency) decode(ctx context.Context, r *schemaRef) (*candidateS
 	m.mu.Unlock()
 
 	l.schema, l.err = r.image.decode(r.item)
+	schemaDecodes.Inc()
 	m.mu.Lock()
 	m.stats.Decodes++
 	if l.err != nil {

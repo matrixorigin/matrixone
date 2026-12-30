@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -656,6 +657,7 @@ func TestAccountLoadsAreBounded(t *testing.T) {
 }
 
 func TestAccountLoadFailureDoesNotAffectOthers(t *testing.T) {
+	before := testutil.ToFloat64(accountLoadError)
 	m := newAccountModel(t, 0)
 	m.createDatabase(1, 1, modelDatabaseID(1), "db")
 	m.applied.Store(1)
@@ -685,5 +687,6 @@ func TestAccountLoadFailureDoesNotAffectOthers(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, <-failed, context.Canceled)
 	require.NoError(t, <-done)
+	require.Equal(t, before+1, testutil.ToFloat64(accountLoadError))
 	require.True(t, m.lazy.GetDatabase(&DatabaseItem{AccountId: 1, Name: "db", Ts: physical(1)}))
 }

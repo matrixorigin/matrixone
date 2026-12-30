@@ -20,6 +20,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -144,6 +145,7 @@ func TestTableChangesWhileItLoads(t *testing.T) {
 }
 
 func TestTableLoadIsShared(t *testing.T) {
+	before := testutil.ToFloat64(tableLoadOK)
 	m, pin, name := newPartialAccount(t)
 	defer pin.Release()
 	entered, proceed := make(chan struct{}, 2), make(chan struct{})
@@ -174,6 +176,7 @@ func TestTableLoadIsShared(t *testing.T) {
 	require.NoError(t, <-results)
 	require.NoError(t, <-results)
 	require.EqualValues(t, 1, m.tableLoads.Load())
+	require.Equal(t, before+1, testutil.ToFloat64(tableLoadOK))
 	require.Empty(t, pin.state.tableLoads)
 }
 
@@ -216,12 +219,14 @@ func TestTableMissIsSharedOnlyWithCurrentWaiters(t *testing.T) {
 }
 
 func TestTableLoadFailure(t *testing.T) {
+	before := testutil.ToFloat64(tableLoadError)
 	m, pin, name := newPartialAccount(t)
 	defer pin.Release()
 	broken := errors.New("broken")
 	m.lazy.accounts.tables = hookedTables{accountModel: m, before: func() error { return broken }}
 	_, err := m.lazy.EnsureTable(t.Context(), pin, name, physical(1))
 	require.ErrorIs(t, err, broken)
+	require.Equal(t, before+1, testutil.ToFloat64(tableLoadError))
 	require.Empty(t, pin.state.tableLoads)
 	m.lazy.accounts.tables = m
 	complete, err := m.lazy.EnsureTable(t.Context(), pin, name, physical(1))
@@ -307,6 +312,7 @@ func TestAccountDependencySeesUnknownTables(t *testing.T) {
 
 // A partial account can be unloaded even if it is the only one.
 func TestLastPartialAccountUnloads(t *testing.T) {
+	before := testutil.ToFloat64(accountEvictions)
 	m, pin, name := newPartialAccount(t)
 	_, err := m.lazy.EnsureTable(t.Context(), pin, name, physical(1))
 	require.NoError(t, err)
@@ -316,6 +322,7 @@ func TestLastPartialAccountUnloads(t *testing.T) {
 	m.lazy.accounts.over.Store(true)
 	m.lazy.tableChange.Unlock()
 	m.lazy.evictAccounts()
+	require.Equal(t, before+1, testutil.ToFloat64(accountEvictions))
 	require.Equal(t, AccountCacheStats{}, m.lazy.AccountCacheStats())
 	require.Zero(t, m.lazy.tables.data.Len())
 }

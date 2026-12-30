@@ -1377,6 +1377,9 @@ func (e *Engine) AcquirePeerTableReadSnapshot(ctx context.Context, table api.Tab
 
 // RunGCScheduler runs all GC tasks in a single goroutine with different intervals
 func (e *Engine) RunGCScheduler(ctx context.Context) {
+	stopTracking := cache.TrackCatalogCache(&e.catalog)
+	defer stopTracking()
+
 	unusedTableTicker := time.NewTicker(unsubscribeProcessTicker)
 	partitionStateTicker := time.NewTicker(gcPartitionStateTicker)
 	snapshotTicker := time.NewTicker(gcSnapshotTicker)

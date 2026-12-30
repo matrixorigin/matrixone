@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -286,6 +287,7 @@ func TestCatalogSchemaColdReadSurvivesGC(t *testing.T) {
 }
 
 func TestCatalogSchemaConcurrentDecode(t *testing.T) {
+	before := testutil.ToFloat64(schemaDecodes)
 	cc, item, _ := newSchemaTestCatalog(t)
 	expected := item.ref.hot.Load()
 	forceCold(t, cc)
@@ -300,6 +302,7 @@ func TestCatalogSchemaConcurrentDecode(t *testing.T) {
 	}
 	wg.Wait()
 	require.EqualValues(t, 1, cc.SchemaCacheStats().Decodes)
+	require.Equal(t, before+1, testutil.ToFloat64(schemaDecodes))
 	require.Equal(t, expected, item.ref.hot.Load())
 	forceCold(t, cc)
 	cc.CloseSchemaCache()

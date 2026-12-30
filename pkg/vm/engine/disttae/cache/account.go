@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -196,9 +197,13 @@ func (cc *CatalogCache) AcquireAccount(ctx context.Context, account uint32) (Acc
 			set.states.Store(account, s)
 			after := set.changed[tableChangeBucket(account)]
 			cc.tableChange.Unlock()
+			start := time.Now()
 			if err := cc.loadAccount(ctx, s, after); err != nil {
+				accountLoadError.Inc()
 				return AccountPin{}, err
 			}
+			accountLoadDuration.Observe(time.Since(start).Seconds())
+			accountLoadOK.Inc()
 			return AccountPin{cc, s}, nil
 		}
 		cc.tableChange.Unlock()
@@ -449,6 +454,7 @@ func (cc *CatalogCache) evictAccounts() {
 		}
 		if victim.users.CompareAndSwap(0, accountEvicting) {
 			cc.unloadAccount(victim)
+			accountEvictions.Inc()
 		}
 	}
 }

@@ -119,6 +119,14 @@ func (cc *CatalogCache) EnsureTable(ctx context.Context, pin AccountPin, name Ta
 		cc.tableChange.Unlock()
 
 		item, cols, at, err := cc.accounts.tables.LoadTable(ctx, s.id, name, after)
+		switch {
+		case err != nil:
+			tableLoadError.Inc()
+		case item == nil:
+			tableLoadMissing.Inc()
+		default:
+			tableLoadOK.Inc()
+		}
 
 		cc.tableChange.Lock()
 		delete(s.tableLoads, name)
