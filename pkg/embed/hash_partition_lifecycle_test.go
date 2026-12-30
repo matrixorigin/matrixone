@@ -27,11 +27,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
+	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -288,5 +291,114 @@ func TestHashKeyPartitionGrowthSnapshotLifecycleWire(t *testing.T) {
 				})
 			}
 		})
+	})
+}
+
+func TestHashKeyPartitionGrowthBranchLineageWire(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		for _, method := range []string{"hash", "key"} {
+			for _, target := range []string{"src", "forked"} {
+				t.Run(method+"/"+target, func(t *testing.T) {
+					db, ctx := partitionLifecycleDB(t, cluster)
+					schema := "partition_lineage_" + method + "_" + target
+					exec := func(stmt string) { partitionLifecycleExec(t, ctx, db, stmt) }
+					exec("create database " + schema)
+					partitionLifecycleCleanup(t, ctx, db, "drop database "+schema)
+					src, fork := schema+".src", schema+".forked"
+					exec("create table " + src + " (id int primary key, v int) partition by " + method + "(id) partitions 2")
+					exec("insert into " + src + " values (1,10),(2,20),(3,30)")
+					exec("data branch create table " + fork + " from " + src)
+					exec("update " + fork + " set v=11 where id=1")
+					count := func(query string, args ...any) int {
+						t.Helper()
+						var n int
+						require.NoError(t, db.QueryRowContext(ctx, query, args...).Scan(&n), query)
+						return n
+					}
+					id := func(table string) uint64 {
+						t.Helper()
+						var id uint64
+						require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase=? and relname=?", schema, table).Scan(&id))
+						return id
+					}
+					diff := "data branch diff " + fork + " against " + src + " output count"
+					require.Equal(t, 1, count(diff))
+					forkIDs := []uint64{id("forked")}
+					oldID := id(target)
+					for i, clause := range []string{"add partition partitions 1", "coalesce partition 1", "add partition partitions 1"} {
+						exec("alter table " + schema + "." + target + " " + clause)
+						newID := id(target)
+						require.NotEqual(t, oldID, newID)
+						level := "alter"
+						if target == "forked" {
+							level = "alter:table"
+							forkIDs = append(forkIDs, newID)
+						}
+						assert.Equal(t, 1, count("select count(*) from mo_catalog.mo_branch_metadata where table_id=? and p_table_id=? and level=? and not table_deleted", newID, oldID, level), clause)
+						assert.Zero(t, count("select count(*) from mo_catalog.mo_branch_metadata where table_id=? and not table_deleted", oldID), clause)
+						if i > 0 || target == "forked" {
+							assert.Equal(t, 1, count("select count(*) from mo_catalog.mo_branch_metadata where table_id=? and table_deleted", oldID), clause)
+						}
+						assert.Equal(t, 1, count("select count(*) from mo_catalog.mo_snapshots s join mo_catalog.mo_branch_metadata m on s.ts=m.clone_ts where s.sname=? and s.obj_id=? and m.table_id=?", databranchutils.BranchSnapshotName(newID), oldID, newID), clause)
+						var changes int
+						if assert.NoError(t, db.QueryRowContext(ctx, diff).Scan(&changes), clause) {
+							assert.Equal(t, 1, changes, clause)
+						}
+						oldID = newID
+					}
+					exec("drop table " + fork)
+					for _, childID := range forkIDs {
+						assert.Zero(t, count("select count(*) from mo_catalog.mo_branch_metadata where table_id=? and not table_deleted", childID))
+						assert.Zero(t, count("select count(*) from mo_catalog.mo_snapshots where sname=?", databranchutils.BranchSnapshotName(childID)))
+					}
+				})
+			}
+		}
+	})
+}
+
+func TestHashKeyPartitionGrowthBranchLineageRollbackWire(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		db, ctx := partitionLifecycleDB(t, cluster)
+		exec := func(stmt string) { partitionLifecycleExec(t, ctx, db, stmt) }
+		const schema = "partition_lineage_rollback"
+		exec("create database " + schema)
+		partitionLifecycleCleanup(t, ctx, db, "drop database "+schema)
+		exec("create table " + schema + ".src (id int primary key, v int) partition by hash(id) partitions 2")
+		exec("insert into " + schema + ".src values (1,10),(2,20)")
+		exec("data branch create table " + schema + ".forked from " + schema + ".src")
+		exec("update " + schema + ".forked set v=11 where id=1")
+		var oldID, snapshotID uint64
+		const forkIDSQL = "select rel_id from mo_catalog.mo_tables where reldatabase='partition_lineage_rollback' and relname='forked'"
+		require.NoError(t, db.QueryRowContext(ctx, forkIDSQL).Scan(&oldID))
+		require.NoError(t, db.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables where reldatabase='mo_catalog' and relname='mo_snapshots' and account_id=0").Scan(&snapshotID))
+		// Fail the protective snapshot insert after its successor metadata edge
+		// has been staged. The physical swap and both catalog writes must roll back.
+		const injected = "partition lineage snapshot write rejected"
+		const resize = "alter table " + schema + ".forked add partition partitions 1"
+		func() {
+			require.True(t, fault.Enable())
+			defer fault.Disable()
+			require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNWorkspaceWriteTargetTable, ":::", "echo", int64(snapshotID), "", false))
+			require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNWorkspaceWriteFailed, ":::", "echo", 0, injected, false))
+			_, err := db.ExecContext(ctx, resize)
+			require.ErrorContains(t, err, injected)
+		}()
+		var currentID uint64
+		require.NoError(t, db.QueryRowContext(ctx, forkIDSQL).Scan(&currentID))
+		require.Equal(t, oldID, currentID)
+		var count int
+		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_branch_metadata where table_id=? and not table_deleted", oldID).Scan(&count))
+		require.Equal(t, 1, count)
+		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_branch_metadata where p_table_id=?", oldID).Scan(&count))
+		require.Zero(t, count)
+		require.NoError(t, db.QueryRowContext(ctx, "select count(*) from information_schema.partitions where table_schema=? and table_name='forked'", schema).Scan(&count))
+		require.Equal(t, 2, count)
+		diff := "data branch diff " + schema + ".forked against " + schema + ".src output count"
+		require.NoError(t, db.QueryRowContext(ctx, diff).Scan(&count))
+		require.Equal(t, 1, count)
+		exec(resize)
+		require.NoError(t, db.QueryRowContext(ctx, diff).Scan(&count))
+		require.Equal(t, 1, count)
 	})
 }

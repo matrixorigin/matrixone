@@ -54,6 +54,15 @@ var (
 	}
 )
 
+// RedefinitionOptions carries the compiler's physical-generation transition.
+// A nonzero CopySnapshot selects the same historical frontier that the owner
+// records in its lineage edge. BeforeDrop runs after the private copy has
+// been populated and before the old generation is removed, in the same txn.
+type RedefinitionOptions struct {
+	CopySnapshot int64
+	BeforeDrop   func(oldID, newID uint64) error
+}
+
 // PartitionService is used to maintaining the metadata of the partition table.
 type PartitionService interface {
 	Create(
@@ -68,6 +77,7 @@ type PartitionService interface {
 		tableID uint64,
 		stmt *tree.PartitionOption,
 		txnOp client.TxnOperator,
+		options RedefinitionOptions,
 	) error
 
 	Rename(
@@ -136,6 +146,7 @@ type PartitionStorage interface {
 		tableID uint64,
 		options *tree.PartitionOption,
 		txnOp client.TxnOperator,
+		transition RedefinitionOptions,
 	) error
 
 	Rename(

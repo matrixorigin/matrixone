@@ -398,7 +398,11 @@ func (s *storage) Redefine(
 	tableID uint64,
 	options *tree.PartitionOption,
 	txnOp client.TxnOperator,
+	transition RedefinitionOptions,
 ) error {
+	if transition.BeforeDrop == nil {
+		return moerr.NewInternalError(ctx, "missing partition replacement lineage owner")
+	}
 	accountID, err := defines.GetAccountId(ctx)
 	if err != nil {
 		return err
@@ -468,6 +472,9 @@ func (s *storage) Redefine(
 			}
 			columnList := strings.Join(columns, ", ")
 			sql := fmt.Sprintf("insert into %s (%s) select %s from %s", tmpIdent, columnList, columnList, sourceIdent)
+			if transition.CopySnapshot != 0 {
+				sql += fmt.Sprintf(" {MO_TS = %d}", transition.CopySnapshot)
+			}
 			rs, err = txn.Exec(sql, executor.StatementOption{})
 			if err != nil {
 				return err
@@ -516,8 +523,12 @@ func (s *storage) Redefine(
 				return moerr.NewInternalError(ctx, "missing partition replacement metadata")
 			}
 
-			// The logical table survives the physical replacement. Keep its
-			// publication membership and branch origin, like ALTER COPY.
+			if err := transition.BeforeDrop(tableID, newID); err != nil {
+				return err
+			}
+
+			// The compiler owns the lineage transition for the replaced physical
+			// generation. Keep the publication and logical branch restore origin.
 			rs, err = txn.Exec("drop table "+sourceIdent, replacement.WithIgnorePublish().WithSkipDataBranchReclaim())
 			if err != nil {
 				return err

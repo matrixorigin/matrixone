@@ -24,14 +24,18 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -44,7 +48,7 @@ type partitionRedefinitionService struct {
 func (s partitionRedefinitionService) Enabled() bool { return true }
 
 func (s partitionRedefinitionService) Redefine(
-	ctx context.Context, tableID uint64, option *tree.PartitionOption, txn client.TxnOperator,
+	ctx context.Context, tableID uint64, option *tree.PartitionOption, txn client.TxnOperator, _ partitionservice.RedefinitionOptions,
 ) error {
 	return s.redefine(ctx, tableID, option, txn)
 }
@@ -66,11 +70,37 @@ func TestAlterPartitionRedefinitionLocks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			proc := testutil.NewProcess(t)
+			proc.Ctx = defines.AttachAccountId(proc.Ctx, 0)
+			proc.ReplaceTopCtx(proc.Ctx)
 			_, txnOp := newTestTxnClientAndOpWithPessimistic(ctrl)
 			proc.Base.TxnOperator = txnOp
 			eng := mock_frontend.NewMockEngine(ctrl)
 			source := mock_frontend.NewMockRelation(ctrl)
 			const dbName, tableName, tableID = "db", "h", uint64(42)
+			// The existing lock-order test stops at redefine. Supply the empty
+			// lineage catalog and its lifecycle barrier to reach that boundary.
+			rt := moruntime.ServiceRuntime(proc.GetService())
+			sqlExec := executor.NewMemExecutor(func(string) (executor.Result, error) {
+				return executor.Result{}, nil
+			})
+			previous, hadPrevious := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, sqlExec)
+			t.Cleanup(func() {
+				if hadPrevious {
+					rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
+				} else {
+					rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, sqlExec)
+				}
+			})
+			if tc.failAt == "" {
+				txnOp.(*mock_frontend.MockTxnOperator).EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
+				mockDB := mock_frontend.NewMockDatabase(ctrl)
+				eng.EXPECT().Database(gomock.Any(), dbName, txnOp).Return(mockDB, nil)
+				mockDB.EXPECT().Relation(gomock.Any(), tableName, nil).Return(source, nil)
+				source.EXPECT().GetTableID(gomock.Any()).Return(tableID)
+				source.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: tableID})
+				source.EXPECT().GetDBID(gomock.Any()).Return(uint64(1))
+			}
 			var steps []string
 			takeLock := func(step string) error {
 				steps = append(steps, step)

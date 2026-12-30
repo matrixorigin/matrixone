@@ -252,6 +252,7 @@ func (s *memStorage) Redefine(
 	tableID uint64,
 	options *tree.PartitionOption,
 	txnOp client.TxnOperator,
+	transition RedefinitionOptions,
 ) error {
 	return nil
 }
