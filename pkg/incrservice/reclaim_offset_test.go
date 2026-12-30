@@ -73,7 +73,7 @@ func TestReclaimUnusedOffset(t *testing.T) {
 		require.EqualValues(t, 0, got)
 
 		// Issue IDs 1, 2, 3 on a TINYINT column: unused suffix is [4, 10001), stopping at 3.
-		vec := newTestVector[int8](3, types.T_int8.ToType(), nil, nil)
+		vec := newTestVector[int8](t, types.T_int8, 3, nil)
 		last, err := svc.InsertValues(ctx, 10, 0, nil, []*vector.Vector{vec}, 3, 3)
 		require.NoError(t, err)
 		require.Equal(t, GeneratedIDs{First: 1, Last: 3}, last)

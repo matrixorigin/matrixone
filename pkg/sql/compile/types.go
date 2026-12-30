@@ -301,6 +301,9 @@ type Compile struct {
 	warningGeneration  uint64
 	warningClosed      bool
 
+	// Builds retained on the coordinator while compiling the current query step.
+	coordinatorBroadcastBuilds []*Scope
+
 	pn *plan.Plan
 
 	execType plan2.ExecType

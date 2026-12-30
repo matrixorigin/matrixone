@@ -1193,9 +1193,53 @@ func sumAvgDecimalArgScale(typ types.Type) int32 {
 	}
 }
 
+var decimal256PrecisionLimits = buildDecimal256PrecisionLimits()
+
+func buildDecimal256PrecisionLimits() (limits [77]types.Decimal256) {
+	limits[0] = types.Decimal256FromInt64(1)
+	ten := types.Decimal256FromInt64(10)
+	for i := 1; i < len(limits); i++ {
+		var err error
+		limits[i], err = limits[i-1].Mul256(ten)
+		if err != nil {
+			panic(err)
+		}
+	}
+	return limits
+}
+
+type decimal256SumRange struct {
+	lower, upper types.Decimal256
+}
+
+func (r decimal256SumRange) contains(v types.Decimal256) bool {
+	return r.lower.Less(v) && v.Less(r.upper)
+}
+
+func decimal256SumOverflow(v types.Decimal256, typ types.Type) error {
+	return moerr.NewInvalidInputNoCtxf(
+		"%s beyond the range, can't be converted to Decimal256(%d,%d).",
+		v.Format(typ.Scale), typ.Width, typ.Scale)
+}
+
 func (exec *sumAvgDecExec[A, S]) Flush() (_ []*vector.Vector, retErr error) {
 	var err error
 	resultType := exec.aggInfo.retType
+	// Keep partial sums wide until all inputs have had a chance to cancel.
+	checkPrecision := exec.isSum && resultType.Oid == types.T_decimal256
+	var bounds decimal256SumRange
+	if checkPrecision {
+		if resultType.Width <= 0 || resultType.Width >= int32(len(decimal256PrecisionLimits)) ||
+			resultType.Scale < 0 || resultType.Scale > resultType.Width {
+			return nil, moerr.NewInternalErrorNoCtxf("invalid decimal sum result type %s", resultType.String())
+		}
+		var state S
+		if _, ok := any(state).(types.Decimal256); !ok {
+			return nil, moerr.NewInternalErrorNoCtxf("invalid decimal sum state type %T", state)
+		}
+		bounds.upper = decimal256PrecisionLimits[resultType.Width]
+		bounds.lower = bounds.upper.Minus()
+	}
 	vecs := make([]*vector.Vector, len(exec.state))
 	defer func() {
 		if retErr != nil {
@@ -1245,6 +1289,12 @@ func (exec *sumAvgDecExec[A, S]) Flush() (_ []*vector.Vector, retErr error) {
 					}
 
 					if exec.isSum {
+						if checkPrecision {
+							v := any(sum).(types.Decimal256)
+							if !bounds.contains(v) {
+								return nil, decimal256SumOverflow(v, resultType)
+							}
+						}
 						if err := vector.AppendFixed(vecs[i], sum, false, exec.mp); err != nil {
 							return nil, err
 						}
@@ -1262,6 +1312,20 @@ func (exec *sumAvgDecExec[A, S]) Flush() (_ []*vector.Vector, retErr error) {
 			sumVec := exec.state[i].vecs[0]
 			sums := vector.MustFixedColNoTypeCheck[S](sumVec)
 
+			if checkPrecision {
+				values := any(sums).([]types.Decimal256)
+				lo, hi := int64(bounds.lower.B192_255), int64(bounds.upper.B192_255)
+				for j := range values {
+					// A signed high word strictly between the bounds proves the
+					// entire value fits. Equal words need the full comparison.
+					if top := int64(values[j].B192_255); lo < top && top < hi {
+						continue
+					}
+					if !sumVec.IsNull(uint64(j)) && !bounds.contains(values[j]) {
+						return nil, decimal256SumOverflow(values[j], resultType)
+					}
+				}
+			}
 			if !exec.isSum {
 				cntVec := exec.state[i].vecs[1]
 				cnts := vector.MustFixedColNoTypeCheck[int64](cntVec)

@@ -419,14 +419,17 @@ func (u *fulltext2SearchState) start(tf *TableFunction, proc *process.Process, n
 		u.errCh = make(chan error, 1)
 		ctx, cancel := context.WithCancel(proc.Ctx)
 		u.cancel = cancel
-		rt := vectorindex.RuntimeConfig{Emit: func(out *vectorindex.SearchOutput) error {
-			select {
-			case u.streamCh <- out:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}}
+		rt := vectorindex.RuntimeConfig{
+			Emit: func(out *vectorindex.SearchOutput) error {
+				select {
+				case u.streamCh <- out:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+			EmitDone: ctx.Done(),
+		}
 		// Covered fast path: signal the stream to carry each doc's INCLUDE values. The gate in
 		// Fulltext2Search.Search is len(RequestedIncludeColumns) > 0; the streaming path carries
 		// the includes through Emit's 3rd arg, not through a result buffer.
@@ -445,7 +448,11 @@ func (u *fulltext2SearchState) start(tf *TableFunction, proc *process.Process, n
 	// SearchInto (pk/scores/includes as reusable ColumnBuffers) — no []any keys. u.out is
 	// pooled on the state and Reset per query by SearchInto, so a warm query allocates nothing
 	// for its results; call() pages u.out via u.offset.
-	rt := vectorindex.RuntimeConfig{Limit: uint(u.limit)}
+	var topKDone <-chan struct{}
+	if proc.Ctx != nil {
+		topKDone = proc.Ctx.Done()
+	}
+	rt := vectorindex.RuntimeConfig{Limit: uint(u.limit), EmitDone: topKDone}
 	if len(u.includeNames) > 0 {
 		// Request the covered INCLUDE columns; SearchInto fills u.out.Include (box-free,
 		// column-major, whole result set), which call() pages by segPos.

@@ -254,7 +254,7 @@ t1  ¦  CREATE TABLE `t1` (
   `c19` blob DEFAULT NULL,
   `c20` uuid DEFAULT NULL,
   PRIMARY KEY (`c1`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 SHOW TRIGGERS;
 ➤ Trigger[12,-1,0]  ¦  Event[12,-1,0]  ¦  Table[12,-1,0]  ¦  Statement[12,0,0]  ¦  Timing[12,-1,0]  ¦  Created[93,64,0]  ¦  sql_mode[12,-1,0]  ¦  Definer[12,-1,0]  ¦  character_set_client[12,-1,0]  ¦  collation_connection[12,-1,0]  ¦  Database Collation[12,-1,0]
 SHOW TRIGGERS like '*%';

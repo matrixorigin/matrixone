@@ -272,12 +272,21 @@ func (v *Vector) RollbackAppend(checkpoint AppendCheckpoint, attemptedRows int) 
 		return errors.Join(mpool.ErrAllocationAccountInvariant, moerr.NewInternalErrorNoCtx("invalid vector append checkpoint"))
 	}
 	end := max(v.length, checkpoint.length+attemptedRows)
-	nulls.RemoveRange(&v.nsp, uint64(checkpoint.length), uint64(end))
-	nulls.RemoveRange(&v.gsp, uint64(checkpoint.length), uint64(end))
+	v.clearRowFlags(checkpoint.length, end)
 	v.length = checkpoint.length
 	v.area = v.area[:checkpoint.areaLength]
 	v.sorted = checkpoint.sorted
 	return nil
+}
+
+// SetLength can leave NULL or grouping bits beyond the live rows.
+func (v *Vector) bitmapsExtendPastLength() bool {
+	return v.nsp.GetBitmap().Len() > int64(v.length) || v.gsp.GetBitmap().Len() > int64(v.length)
+}
+
+func (v *Vector) clearRowFlags(start, end int) {
+	nulls.RemoveRange(&v.nsp, uint64(start), uint64(end))
+	nulls.RemoveRange(&v.gsp, uint64(start), uint64(end))
 }
 
 // JoinAppendRollbackError preserves the original error after successful rollback.
@@ -2411,1095 +2420,75 @@ func (v *Vector) Copy(w *Vector, vi, wi int64, mp *mpool.MPool) error {
 	return nil
 }
 
-// GetUnionAllFunction: A more sensible function for copying vector,
-// which avoids having to do type conversions and type judgements every time you append.
+// GetUnionAllFunction appends whole vectors. Fixed-width flat inputs can be
+// copied in one operation, including the payload under NULL rows.
 func GetUnionAllFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector) error {
-	union := getUnionAllFunction(typ, mp)
+	width := typ.Oid.FixedLength()
+	if width == 0 {
+		panic(fmt.Sprintf("unexpected type %s for vector.GetUnionAllFunction", typ))
+	}
+	if width < 0 {
+		return func(v, w *Vector) error { return v.UnionBatch(w, 0, w.length, nil, mp) }
+	}
 	return func(v, w *Vector) error {
-		oldLength := v.length
-		if w.gsp.Any() {
-			if err := v.ensureGroupingCapacity(oldLength+w.length, mp); err != nil {
-				return err
+		if w.IsConst() {
+			// The all-NULL shortcut overwrites NULLs but leaves grouping bits untouched.
+			if w.IsConstNull() && w.gsp.IsEmpty() && v.gsp.IsEmpty() {
+				return appendMultiFixed(v, 0, true, w.length, mp)
 			}
+			return v.UnionBatch(w, 0, w.length, nil, mp)
 		}
-		if err := union(v, w); err != nil {
+		n := w.length
+		hasNulls, grouped := !w.nsp.IsEmpty(), !w.gsp.IsEmpty()
+		if err := extendWithBitmaps(v, n, mp, hasNulls, grouped); err != nil {
 			return err
 		}
-		if w.gsp.Any() {
-			unionVectorBitmap(&v.gsp, &w.gsp, oldLength, w.length)
+		if v.bitmapsExtendPastLength() {
+			v.clearRowFlags(v.length, v.length+n)
 		}
+		if hasNulls {
+			appendVectorBitmap(&v.nsp, &w.nsp, v.length, n)
+		}
+		if grouped {
+			appendVectorBitmap(&v.gsp, &w.gsp, v.length, n)
+		}
+		size := v.typ.TypeSize()
+		copy(v.data[v.length*size:], w.data[:n*size])
+		v.length += n
 		return nil
 	}
 }
 
-func unionVectorBitmap(
-	destination *nulls.Nulls,
-	source *nulls.Nulls,
-	offset int,
-	length int,
-) {
-	for row := 0; row < length; row++ {
-		if source.Contains(uint64(row)) {
-			destination.Set(uint64(offset + row))
+func appendVectorBitmap(dst, src *nulls.Nulls, offset, length int) {
+	bm := src.GetBitmap()
+	// A shortened source can still have bits past its last live row.
+	if offset == 0 && bm.Len() <= int64(length) {
+		dst.Or(src)
+		return
+	}
+	// Start with the highest live bit so the destination grows at most once.
+	for i := (length+63)/64 - 1; i >= 0; i-- {
+		word := bm.Word(uint64(i))
+		if n := length - i*64; n < 64 {
+			word &= (1 << n) - 1
+		}
+		if word == 0 {
+			continue
+		}
+		base := offset + i*64
+		nulls.TryExpand(dst, base+bits.Len64(word))
+		for ; word != 0; word &= word - 1 {
+			dst.GetBitmap().Add(uint64(base + bits.TrailingZeros64(word)))
 		}
 	}
 }
 
-func getUnionAllFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector) error {
-	// a more simple and quickly union nsp but not good.
-	unionNsp := func(dst *nulls.Nulls, more *nulls.Nulls, oldLength int, moreLength int) {
-		u64offset := uint64(oldLength)
-		u64Length := uint64(moreLength)
-
-		moreNp := more.GetBitmap()
-		if moreNp == nil || moreNp.EmptyByFlag() || moreLength == 0 {
-			return
-		}
-
-		for i := u64Length - 1; i != 0; i-- {
-			if moreNp.Contains(i) {
-				dst.Set(i + u64offset)
-			}
-		}
-		if moreNp.Contains(0) {
-			dst.Set(u64offset)
-		}
-	}
-
-	switch typ.Oid {
-	case types.T_bool:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[bool](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_bit:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[uint64](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_int8:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[int8](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_int16:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[int16](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_int32:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[int32](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_int64:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[int64](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_uint8:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[uint8](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_uint16:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[uint16](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_uint32:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[uint32](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_uint64:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[uint64](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_float32:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[float32](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_float64:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[float64](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_date:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Date](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_year:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.MoYear](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_datetime:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Datetime](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_time:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Time](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_timestamp:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Timestamp](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_enum:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Enum](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_decimal64:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Decimal64](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_decimal128:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Decimal128](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_decimal256:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, types.Decimal256{}, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Decimal256](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_uuid:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Uuid](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_TS:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.TS](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_Rowid:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Rowid](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
-		types.T_json, types.T_blob, types.T_text,
-		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_datalink, types.T_geometry, types.T_geometry32:
-		return func(v, w *Vector) error { return v.UnionBatch(w, 0, w.length, nil, mp) }
-	case types.T_Blockid:
-		return func(v, w *Vector) error {
-			if w.IsConstNull() {
-				if err := appendMultiFixed(v, 0, true, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if w.IsConst() {
-				ws := MustFixedColNoTypeCheck[types.Blockid](w)
-				if err := appendMultiFixed(v, ws[0], false, w.length, mp); err != nil {
-					return err
-				}
-				return nil
-			}
-			if err := extendWithBitmaps(v, w.length, mp, w.nsp.Any(), w.gsp.Any()); err != nil {
-				return err
-			}
-			if w.nsp.Any() {
-				unionNsp(&v.nsp, &w.nsp, v.length, w.length)
-			}
-			if w.gsp.Any() {
-				unionNsp(&v.gsp, &w.gsp, v.length, w.length)
-			}
-			sz := v.typ.TypeSize()
-			copy(v.data[v.length*sz:], w.data[:w.length*sz])
-			v.length += w.length
-			return nil
-		}
-	default:
-		panic(fmt.Sprintf("unexpect type %s for function vector.GetUnionFunction", typ))
-	}
-}
-
-// GetConstSetFunction: A more sensible function for const vector set,
-// which avoids having to do type conversions and type judgements every time you append.
-func getConstSetFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector, sel int64, length int) error {
-	switch typ.Oid {
-	case types.T_bool:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[bool](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_bit:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[uint64](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_int8:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[int8](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_int16:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[int16](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_int32:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[int32](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_int64:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[int64](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_uint8:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[uint8](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_uint16:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[uint16](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_uint32:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[uint32](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_uint64:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[uint64](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_float32:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[float32](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_float64:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[float64](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_date:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Date](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_year:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.MoYear](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_datetime:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Datetime](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_time:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Time](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_timestamp:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Timestamp](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_enum:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Enum](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_decimal64:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Decimal64](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_decimal128:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Decimal128](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_decimal256:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Decimal256](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_uuid:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Uuid](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_TS:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.TS](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_Rowid:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Rowid](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
-		types.T_json, types.T_blob, types.T_text, types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_datalink, types.T_geometry, types.T_geometry32:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Varlena](w)
-			v.area = v.area[:0]
-			if w.IsConst() {
-				return SetConstBytes(v, ws[0].GetByteSlice(w.area), length, mp)
-			}
-			return SetConstBytes(v, ws[sel].GetByteSlice(w.area), length, mp)
-		}
-	case types.T_Blockid:
-		return func(v, w *Vector, sel int64, length int) error {
-			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
-				return SetConstNull(v, length, mp)
-			}
-			ws := MustFixedColNoTypeCheck[types.Blockid](w)
-			if w.IsConst() {
-				return SetConstFixed(v, ws[0], length, mp)
-			}
-			return SetConstFixed(v, ws[sel], length, mp)
-		}
-	default:
-		panic(fmt.Sprintf("unexpect type %s for function vector.GetConstSetFunction", typ))
-	}
-}
-
+// GetConstSetFunction broadcasts one selected row, including its grouping bit.
 func GetConstSetFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector, sel int64, length int) error {
-	set := getConstSetFunction(typ, mp)
+	width := typ.Oid.FixedLength()
+	if width == 0 {
+		panic(fmt.Sprintf("unexpected type %s for vector.GetConstSetFunction", typ))
+	}
 	return func(v, w *Vector, sel int64, length int) error {
 		if v == nil || w == nil || sel < 0 || sel >= int64(w.Length()) || length < 0 {
 			return moerr.NewInvalidInputNoCtx("invalid const vector selection")
@@ -3510,8 +2499,39 @@ func GetConstSetFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector, sel
 				return err
 			}
 		}
-		if err := set(v, w, sel, length); err != nil {
-			return err
+		switch {
+		case w.IsConstNull() || w.nsp.Contains(uint64(sel)):
+			if err := SetConstNull(v, length, mp); err != nil {
+				return err
+			}
+		case width < 0:
+			value := w.GetBytesAt(int(sel))
+			// An inline value can live in a header that SetConstBytes replaces.
+			if byteSlicesOverlap(v.data, value) {
+				value = bytes.Clone(value)
+			}
+			v.area = v.area[:0]
+			if err := SetConstBytes(v, value, length, mp); err != nil {
+				return err
+			}
+		default:
+			if w.IsConst() {
+				sel = 0
+			}
+			start := int(sel) * width
+			value := w.data[start : start+width]
+			// A constant needs one physical value, regardless of its previous length.
+			data, err := v.growData(mp, width)
+			if err != nil {
+				return err
+			}
+			copy(data, value)
+			v.data = data
+			v.class = CONSTANT
+			v.length = length
+		}
+		if v.nsp.Any() {
+			v.nsp.Reset()
 		}
 		v.gsp.Reset()
 		if grouping && length > 0 {
@@ -3956,6 +2976,9 @@ func (v *Vector) unionBatch(w *Vector, offset int64, cnt int, flags []uint8, pay
 		return err
 	}
 
+	if v.bitmapsExtendPastLength() {
+		v.clearRowFlags(v.length, v.length+addCnt)
+	}
 	appendBatchGrouping(v, w, v.length, offset, cnt, flags)
 	if w.IsConst() {
 		oldLen := v.length

@@ -81,7 +81,7 @@ func (s *Segment) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int) []Resu
 	if k <= 0 || s.N == 0 {
 		return nil
 	}
-	hits := s.matchPhrase(slots)
+	hits := s.matchPhrase(slots, nil)
 	if len(hits) == 0 {
 		return nil
 	}
@@ -138,23 +138,25 @@ type phraseSlot struct {
 // regardless of corpus size. A single-slot phrase or one containing a star (prefix) slot
 // — only 1-2 char CJK runs — takes the materialize fallback (which handles the presence-
 // only prefix union).
-func (s *Segment) matchPhrase(slots []phraseSlot) []docTf {
+// A canceled walk drops its partial hits. The calling query checks done
+// before using the result, including the zero-hit case.
+func (s *Segment) matchPhrase(slots []phraseSlot, done <-chan struct{}) []docTf {
 	if len(slots) < 2 {
-		return s.matchPhraseFallback(slots)
+		return s.matchPhraseFallback(slots, done)
 	}
 	for _, sl := range slots {
 		if sl.star {
-			return s.matchPhraseFallback(slots)
+			return s.matchPhraseFallback(slots, done)
 		}
 	}
-	return s.matchPhraseCursor(slots)
+	return s.matchPhraseCursor(slots, done)
 }
 
 // matchPhraseFallback is the materialize-then-probe evaluator: it resolves each slot to
 // doc-sorted postings, anchors on the rarest, and probes the others by binary search. It
 // backs the single-slot and star-slot cases (a lone star slot is presence-only via a
 // doc-ord bitset). No per-slot map, no re-sort (positions are stored ascending).
-func (s *Segment) matchPhraseFallback(slots []phraseSlot) []docTf {
+func (s *Segment) matchPhraseFallback(slots []phraseSlot, done <-chan struct{}) []docTf {
 	if len(slots) == 0 {
 		return nil
 	}
@@ -165,7 +167,10 @@ func (s *Segment) matchPhraseFallback(slots []phraseSlot) []docTf {
 	posOf := make([][][]int32, len(slots))
 	rare := 0
 	for i, sl := range slots {
-		d, p, ok := s.slotPostings(sl, single)
+		if searchCanceled(done) {
+			return nil
+		}
+		d, p, ok := s.slotPostings(sl, single, done)
 		if !ok {
 			return nil
 		}
@@ -180,6 +185,9 @@ func (s *Segment) matchPhraseFallback(slots []phraseSlot) []docTf {
 	if single {
 		hits := make([]docTf, 0, len(docsOf[0]))
 		for di, ord := range docsOf[0] {
+			if di&0xff == 0 && searchCanceled(done) {
+				return nil
+			}
 			tf := 1
 			if posOf[0] != nil {
 				tf = len(posOf[0][di])
@@ -195,6 +203,9 @@ func (s *Segment) matchPhraseFallback(slots []phraseSlot) []docTf {
 	var hits []docTf
 	posForDoc := make([][]int32, len(slots)) // scratch, reused across docs
 	for ri, ord := range docsOf[rare] {
+		if ri&0xff == 0 && searchCanceled(done) {
+			return nil
+		}
 		present := true
 		for j := range slots {
 			if j == rare {
@@ -240,7 +251,7 @@ func (s *Segment) matchPhraseFallback(slots []phraseSlot) []docTf {
 // no re-sort). A star slot expands its prefix: a LONE star slot (single-slot phrase) is
 // presence-only — it unions just the doc IDs (pos==nil) so a hot 2-char prefix cannot
 // materialize millions of positions; an embedded star slot (rare) merges positions.
-func (s *Segment) slotPostings(sl phraseSlot, single bool) ([]int64, [][]int32, bool) {
+func (s *Segment) slotPostings(sl phraseSlot, single bool, done <-chan struct{}) ([]int64, [][]int32, bool) {
 	if !sl.star {
 		pl, ok := s.lookup(sl.term)
 		if !ok {
@@ -253,13 +264,13 @@ func (s *Segment) slotPostings(sl phraseSlot, single bool) ([]int64, [][]int32, 
 		return nil, nil, false
 	}
 	if single {
-		docs := s.unionDocIDs(terms)
+		docs := s.unionDocIDs(terms, done)
 		if len(docs) == 0 {
 			return nil, nil, false
 		}
 		return docs, nil, true
 	}
-	return s.mergeStarPostings(terms)
+	return s.mergeStarPostings(terms, done)
 }
 
 // unionDocIDs returns the ascending union of the doc IDs of the given terms — no
@@ -268,18 +279,24 @@ func (s *Segment) slotPostings(sl phraseSlot, single bool) ([]int64, [][]int32, 
 // covering most of the corpus, and a growing map[int64]struct{} rehashed itself to death
 // (the dominant cost once matchPhrase's own map was removed). A bitset is O(N/8) with no
 // per-doc allocation or rehash, and the bit walk yields docs already ascending.
-func (s *Segment) unionDocIDs(terms []string) []int64 {
+func (s *Segment) unionDocIDs(terms []string, done <-chan struct{}) []int64 {
 	if s.N == 0 {
 		return nil
 	}
 	bset := make([]uint64, (s.N+63)/64)
 	any := false
 	for _, t := range terms {
+		if searchCanceled(done) {
+			return nil
+		}
 		pl, ok := s.lookup(t)
 		if !ok {
 			continue
 		}
-		for _, ord := range pl.materializeDocIDs() {
+		for i, ord := range pl.materializeDocIDs() {
+			if i&0xff == 0 && searchCanceled(done) {
+				return nil
+			}
 			bset[ord>>6] |= uint64(1) << (uint64(ord) & 63)
 			any = true
 		}
@@ -289,6 +306,9 @@ func (s *Segment) unionDocIDs(terms []string) []int64 {
 	}
 	docs := make([]int64, 0, 256)
 	for w, word := range bset {
+		if w&0xff == 0 && searchCanceled(done) {
+			return nil
+		}
 		base := int64(w) << 6
 		for word != 0 {
 			docs = append(docs, base+int64(bits.TrailingZeros64(word)))
@@ -302,9 +322,12 @@ func (s *Segment) unionDocIDs(terms []string) []int64 {
 // (docs, positions) with per-doc positions sorted (they come from different terms). This
 // is the rare embedded-prefix path (a 1-2 char CJK run inside a longer phrase), so the
 // map here is bounded and off the hot path.
-func (s *Segment) mergeStarPostings(terms []string) ([]int64, [][]int32, bool) {
+func (s *Segment) mergeStarPostings(terms []string, done <-chan struct{}) ([]int64, [][]int32, bool) {
 	m := make(map[int64][]int32)
 	for _, t := range terms {
+		if searchCanceled(done) {
+			return nil, nil, false
+		}
 		pl, ok := s.lookup(t)
 		if !ok {
 			continue
@@ -312,6 +335,9 @@ func (s *Segment) mergeStarPostings(terms []string) ([]int64, [][]int32, bool) {
 		docs := pl.materializeDocIDs()
 		pos := pl.materializePositions()
 		for di, ord := range docs {
+			if di&0xff == 0 && searchCanceled(done) {
+				return nil, nil, false
+			}
 			m[ord] = append(m[ord], pos[di]...)
 		}
 	}
@@ -325,6 +351,9 @@ func (s *Segment) mergeStarPostings(terms []string) ([]int64, [][]int32, bool) {
 	slices.Sort(docs)
 	pos := make([][]int32, len(docs))
 	for i, ord := range docs {
+		if i&0xff == 0 && searchCanceled(done) {
+			return nil, nil, false
+		}
 		p := m[ord]
 		slices.Sort(p)
 		pos[i] = p
@@ -433,11 +462,14 @@ func (c *phraseCursor) skipTo(target int64) {
 // other cursors to that doc (block-skipping non-overlapping regions) and verifies byte-
 // position adjacency. Peak memory is O(nslots × BlockSize) — one decoded block per
 // cursor — independent of corpus size, vs the fallback's whole-posting-list materialize.
-func (s *Segment) matchPhraseCursor(slots []phraseSlot) []docTf {
+func (s *Segment) matchPhraseCursor(slots []phraseSlot, done <-chan struct{}) []docTf {
 	cursors := make([]*phraseCursor, len(slots))
 	defer releasePhraseCursors(cursors) // recycle block buffers, incl. the early-return path
 	rare := 0
 	for i, sl := range slots {
+		if searchCanceled(done) {
+			return nil
+		}
 		pl, ok := s.lookup(sl.term)
 		if !ok {
 			return nil // a slot no doc satisfies ⇒ the phrase can't occur
@@ -449,7 +481,10 @@ func (s *Segment) matchPhraseCursor(slots []phraseSlot) []docTf {
 	}
 	rc := cursors[rare]
 	var hits []docTf
-	for !rc.atEnd() {
+	for step := 0; !rc.atEnd(); step++ {
+		if step&0xff == 0 && searchCanceled(done) {
+			return nil
+		}
 		d := rc.doc()
 		present := true
 		for j, c := range cursors {

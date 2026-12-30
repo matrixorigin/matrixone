@@ -15,6 +15,7 @@
 package fulltext2
 
 import (
+	"context"
 	"math"
 
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -245,6 +246,9 @@ func newTopKHeap(k int, maxDocs int64) *topKHeap {
 func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalStats, avgDocLen float64) []*wandIter {
 	iters := make([]*wandIter, 0, len(clauses))
 	for _, c := range clauses {
+		if gs.canceled() {
+			break // the caller owns and releases all cursors built so far
+		}
 		pl, ok := s.lookup(c.terms[0])
 		if !ok || pl.df() == 0 {
 			continue
@@ -259,19 +263,28 @@ func (s *Segment) buildWandIters(clauses []clause, algo ScoreAlgo, gs *globalSta
 	return iters
 }
 
-func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) ([]Result, error) {
+	if gs.canceled() {
+		return nil, context.Canceled
+	}
 	avgDocLen := gs.avgdl(s)
 
 	iters := s.buildWandIters(clauses, algo, gs, avgDocLen)
 	defer releaseWandIters(iters) // recycle the per-cursor block buffers
+	if gs.canceled() {
+		return nil, context.Canceled
+	}
 	if len(iters) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	h := newTopKHeap(k, s.N)
 	theta := float32(math.Inf(-1)) // until the heap holds k, accept everything
 
-	for {
+	for step := 0; ; step++ {
+		if step&0xff == 0 && gs.canceled() {
+			return nil, context.Canceled
+		}
 		// Order cursors by current doc ascending (exhausted ones, doc()==sentinel,
 		// sort last). Insertion sort, NOT sort.Slice: the iters are nearly sorted
 		// between iterations (only the skipped cursor moved), so this is O(len)
@@ -382,7 +395,10 @@ func (s *Segment) searchWAND(clauses []clause, algo ScoreAlgo, k int, allow Memb
 		}
 	}
 
-	return heapToResults(s, h)
+	if gs.canceled() {
+		return nil, context.Canceled
+	}
+	return heapToResults(s, h), nil
 }
 
 // termMaxImpact is the largest weighted-free score a term can contribute to any
