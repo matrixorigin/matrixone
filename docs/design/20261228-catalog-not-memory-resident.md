@@ -21,7 +21,8 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.4 | One 640 MiB budget with metrics | #36933 | merged |
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
-| 3.7 | Count the tables of an account before reading them | #37000 | in review |
+| 3.7 | Count the tables of an account before reading them | #37000 | merged |
+| 3.8 | `SHOW TABLES`, `SHOW COLUMNS` and similar queries read only the rows of their account | #37003 | in review |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | #36633 | merged |
 | 4.2 | Work that walks all tables stops doing so | | |
@@ -38,25 +39,25 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.5 | Restart without loading tables | #36929 | merged |
 | 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | merged |
 | 4.7 | The storage usage cache keeps no entry for each live table | #36929 | merged |
-| 4.8 | Close tables that no CN subscribes to; a subscription does not open a table without new changes | #37000 | in review |
+| 4.8 | Close tables that no CN subscribes to; a subscription does not open a table without new changes | #37000 | merged |
 | 4.9 | Found with 1M tables | | |
-| 4.9.1 | The merge scheduler does not wait for itself, and does not pause with low memory | #36983 | in review |
-| 4.9.2 | Merge large objects that a flush wrote, also those of the catalog tables | #36990 | in review |
-| 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | in review |
-| 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #37000 | in review |
-| 4.9.5 | A CN asks once for a table that was dropped | #37000 | in review |
+| 4.9.1 | The merge scheduler does not wait for itself, and does not pause with low memory | #37000 | merged |
+| 4.9.2 | Merge large objects that a flush wrote, also those of the catalog tables | #36990 | merged |
+| 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | merged |
+| 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #37000 | merged |
+| 4.9.5 | A CN asks once for a table that was dropped | #37000 | merged |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
 | 5.3 | Full run: 10,000 accounts, 10M tables, 30M relations | | planned |
-| 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | planned |
+| 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | done |
 | **6** | **SQL ready within 1 s of a restart, and memory that grew with use** (before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
 | 6.2 | Replay of a log with many changed tables; a CN notices at once that logtail is ready | #36936 | merged |
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
 | 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
-| 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | in review |
-| 6.7 | A restart does not open every table that the log names: 2.5 s with 1M tables | | planned |
+| 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | merged |
+| 6.7 | A restart reads only what it needs: 2.5 s with 1M tables | #37003 | in review |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
@@ -381,6 +382,22 @@ So a restart is within the target, unless very many tables changed since the las
 
 These times are for connections to a CN. Clients use the proxy, and it took 5 to 30 s longer (6.3). It waited until HAKeeper gave up on its own previous process, because a proxy did not say when it closed. Then it did not know the CNs until its next refresh, up to 5 s later. Now a proxy withdraws when it closes, and looks for CNs when a connection has none: the first query through the proxy succeeds within 0.3 s after the containers are up, in 6 restarts. After a crash a new proxy still waits up to 30 s, because the old one could still be routing.
 
+With 1M tables the same clean restart took 1.8 s, and more in some runs. Four steps grew with the number of tables or files, and none of them has to (6.7):
+
+| Step, 1M tables, log with changes of 11 tables | Before | After |
+| --- | ---: | ---: |
+| Open the shared storage: it listed all 638,000 files, to check the format of one | 0.44 s | 0.01 s |
+| Read the object lists of the system tables: it read those of all tables | 0.75 s | 0.14 s |
+| Add 14,000 databases to a list that is sorted by ID, in another order | 0.24 s | 0.02 s |
+| TN container started until TAE is open | 2.1 s | 0.95 s |
+| Containers up until SQL is ready | 1.7, 1.8 s | 0.7, 1.0, 1.0, 1.1 s |
+
+The first step is also needed on each CN. The time of the third grew with the square of the number of databases. Also, both CNs take the lock of the upgrade check when they start, and the one that came second waited a full second before it tried again. Now it tries again at once.
+
+What remains is 0.4 s to read the log since the last checkpoint, 0.3 s to start the process, and 0.4 s for a CN to become ready.
+
+After a crash under load it takes longer. All servers were killed at the end of the 1M run, when the log had 30,000 transactions with changes of 16,000 tables. The TN was open after 7 s. The CNs were ready 21 s later: a CN waits until the lease of its killed predecessor ends. `main` has the same wait, and it does not depend on the number of tables.
+
 Item 6.1 was measured alone against `main`, with 6 restarts each. The time from the end of `open-tae` on the TN until a CN noticed it went from 432 ms (21 to 951) to 19 ms (3 to 37), median and range. 50 ms is the pause between two checks, not a limit: a check that itself is slow adds its own time.
 
 ### TN memory overall (6.4, 6.5)
@@ -518,6 +535,18 @@ It passes only if:
 
 The same test runs on `main` first, to separate its bugs from new ones. A short version runs for the PR of 4.6, before the full one.
 
+Result: 25 rounds with the same seed on `main` and on the branch of 3.8. In each of 20 rounds one server, the TN or a CN, was killed and started again. The TN and each CN of the branch had a budget of 4 MB for open tables, so that they closed and unsubscribed tables all the time.
+
+| | `main` | Branch |
+| --- | ---: | ---: |
+| Wrong or failed checks | 0 of 334,856 | 0 of 294,004 |
+| Panics | 0 | 0 |
+| Tables unsubscribed | 0 | 155,985 |
+| Data files in the last round | 41,462 | 39,204 |
+| Data files 2 minutes after everything was dropped | 529 | 604 |
+
+Both log a few reads of missing files. They are deleted checkpoints that GC visits again, and no query sees them.
+
 **1M tables**
 
 1,000 accounts of 10 databases with 100 tables, each with two secondary indexes. 1,000 sessions for 60 s on two CNs, with a pause of 1 s between the rounds, because without it the sessions alone use all 24 cores of the machine. TN, CNs, log service, proxy and clients share it. One run before, two after.
@@ -531,6 +560,15 @@ The same test runs on `main` first, to separate its bugs from new ones. A short 
 | Live heap after a restart, TN / CN1 / CN2 | 160 / 75 / 76 MiB | 160 / 72 / 78, 164 / 78 / 73 MiB | |
 | Peak RSS, TN / CN1 / CN2 | 2,831 / 3,765 / 3,916 MiB | 1,990 / 3,594 / 3,665, 1,913 / 3,519 / 3,538 MiB | |
 | SQL ready after a restart | 2.5 s | 2.7, 2.4 s | 1 s (6.7) |
+
+**`SHOW` with 1M tables** (3.8). The filter for the rows that an account can see was `account_id = X or (account_id = 0 and ...)`. A scan cannot use an `or` to skip blocks, so these queries read the rows of all accounts, each time. Now the filter starts with `account_id in (0, X)`. Second run of each query, less the time of a new connection:
+
+| | Before | After |
+| --- | ---: | ---: |
+| `SHOW COLUMNS` | 249 ms, 2,671 blocks | 8 ms |
+| `SHOW INDEX` | 245 ms, 2,289 blocks | 7 ms |
+| `SELECT ... FROM mo_catalog.mo_columns` for one table | 230 ms, 2,289 blocks | under 1 ms |
+| `SHOW TABLES` | 36 ms, 382 blocks | 32 ms |
 
 Before, the logins of the first 10 s used all cores. A login subscribes to about 9 tables, and the TN opened each of them. To find a table, it decodes whole blocks of `mo_tables` and `mo_columns`. A CN read all rows of an account, and dropped them if it had more than 1,024 tables.
 
