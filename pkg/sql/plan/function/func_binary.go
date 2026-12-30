@@ -10020,6 +10020,7 @@ func legacyPeriodDiff(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 // The existing PERIOD overloads bind each operand to one of these three
 // physical types. Resolve the conversion once for the entire input vector.
 func periodOperand(v *vector.Vector) (func(uint64) (int64, bool), error) {
+	// typeswitch:partial bound PERIOD overloads pass only BIGINT, UNSIGNED BIGINT and DOUBLE vectors.
 	switch v.GetType().Oid {
 	case types.T_int64:
 		return vector.GenerateFunctionFixedTypeParameter[int64](v).GetValue, nil

@@ -664,12 +664,14 @@ func replayPeriodColumnNotNullable(col *planpb.ColDef) bool {
 // exactPeriodInput compares the complete new input domain with the stored
 // physical signature, independently of whether an implicit CAST was present.
 func exactPeriodInput(input, target types.T) bool {
+	// typeswitch:partial stored PERIOD replay recognizes only BIGINT, UNSIGNED BIGINT and DOUBLE targets.
 	switch target {
 	case types.T_int64:
 		return input.IsSignedInt() || (input.IsUnsignedInt() && input != types.T_uint64)
 	case types.T_uint64:
 		return input.IsUnsignedInt()
 	case types.T_float64:
+		// typeswitch:partial the stored DOUBLE signature admits only FLOAT and DOUBLE input domains.
 		return input == types.T_float32 || input == types.T_float64
 	}
 	return false
