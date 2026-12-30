@@ -4427,6 +4427,9 @@ func (builder *QueryBuilder) optimizeQuery(standaloneSelect bool) (*Query, error
 		// The build side depends on the columns that are read above a join.
 		builder.qry.Steps[i] = rootID
 		builder.determineBuildAndProbeSide(rootID, true)
+		if builder.graphArrival != nil && i == len(builder.qry.Steps)-1 {
+			builder.buildGraphArrival(rootID)
+		}
 		builder.disableMemoryUnsafeRightDedup(rootID)
 
 		// XXX: This will be removed soon, after merging implementation of all hash-join operators
