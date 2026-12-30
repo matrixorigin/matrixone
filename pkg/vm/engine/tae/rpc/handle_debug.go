@@ -112,12 +112,12 @@ func (h *Handle) HandleSnapshotRead(
 		resp.Succeed = false
 		return nil, nil
 	}
-	checkpoints, err := checkpoint.ListSnapshotCheckpoint(
+	checkpoints, err := checkpoint.ListLatestSnapshotCheckpoint(
 		ctx,
 		"",
 		h.db.Runtime.Fs,
 		snapshot,
-		h.db.BGCheckpointRunner.GetCheckpointMetaFiles())
+		h.db.BGCheckpointRunner.GetCheckpointMetaFiles)
 	if err != nil {
 		resp.Succeed = false
 		return nil, err

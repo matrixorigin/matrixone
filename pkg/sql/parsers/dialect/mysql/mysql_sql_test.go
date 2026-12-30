@@ -1967,6 +1967,28 @@ func TestOuterJoinRequiresCondition(t *testing.T) {
 	}
 }
 
+func TestNaturalInnerJoin(t *testing.T) {
+	stmt := mustParseStatement(t, t.Context(), "select * from a natural inner join b")
+	defer stmt.Free()
+	join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.Equal(t, tree.JOIN_TYPE_NATURAL, join.JoinType)
+	require.Nil(t, join.Cond)
+	require.Equal(t, "select * from a natural join b", tree.String(stmt, dialect.MYSQL))
+
+	for _, sql := range []string{
+		"select * from a natural inner join b on a.id = b.id",
+		"select * from a natural inner join b using (id)",
+		"select * from a natural cross join b",
+		"select * from a natural inner b",
+		"select * from a natural inner left join b",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := ParseOne(t.Context(), sql, 1)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestMySQLJoinSyntaxVariants(t *testing.T) {
 	tests := []struct {
 		name string
