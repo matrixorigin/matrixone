@@ -641,7 +641,7 @@ func TestAdaptiveLocalOperators(t *testing.T) {
 			key.Ndv = 1000
 			cols := []*planpb.Expr{key}
 			union := &planpb.Node{NodeType: planpb.Node_UNION, Stats: &planpb.Stats{Dop: 8}, ProjectList: cols, SpillMem: 512 << 20}
-			_, dop := c.parallelUnionDistinct(union)
+			dop := max(1, c.parallelUnionDistinct(union, false).owners)
 			require.Equal(t, want, dop)
 
 			nodes := parallelUnionProjectionTestNodes(t, c)

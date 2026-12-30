@@ -49,6 +49,7 @@ type RunnerReader interface {
 	GetCompacted() *CheckpointEntry
 
 	FinishedCheckpoints() []logtail.CheckpointLocation
+	CheckpointsUpTo(end types.TS) []logtail.CheckpointLocation
 
 	// for test, delete in next phase
 	GetAllCheckpoints() []*CheckpointEntry

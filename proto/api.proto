@@ -83,6 +83,9 @@ message TableID {
     string db_name        = 5;
     string tb_name        = 6;
     uint32 primary_seqnum = 7;
+    // The CN set all fields above except partition_id in its request. Then the TN
+    // does not have to open a table that has no changes since the last checkpoint.
+    bool described        = 8;
 }
 
 // CN pull the log tail of table from TN.

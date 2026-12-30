@@ -19,7 +19,9 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lni/goutils/leaktest"
@@ -1030,4 +1032,110 @@ func TestRouteConnectHardFailureDoesNotTripBreaker(t *testing.T) {
 
 	// Hard failures must not trip the global breaker.
 	require.Equal(t, 0, ru.health.unhealthyCount())
+}
+
+// blockingCluster has no CN until a refresh finds one. A refresh waits for finish.
+type blockingCluster struct {
+	clusterservice.MOCluster
+	finish    chan struct{}
+	refreshes atomic.Int32
+	found     atomic.Pointer[metadata.CNService]
+	started   atomic.Pointer[metadata.CNService]
+}
+
+func (c *blockingCluster) Refresh(ctx context.Context) error {
+	c.refreshes.Add(1)
+	select {
+	case <-c.finish:
+		c.found.Store(c.started.Load())
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *blockingCluster) GetCNService(_ clusterservice.Selector, apply func(metadata.CNService) bool) {
+	if cn := c.found.Load(); cn != nil {
+		apply(*cn)
+	}
+}
+
+// Connections that find no CN share a refresh, and do not ask for another one
+// before clusterRefreshInterval has passed.
+func TestRefreshIsShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mc := &blockingCluster{finish: make(chan struct{})}
+		r := newRouter(mc, nil, nil, true, withCNHealthChecker(nil)).(*router)
+		var wg sync.WaitGroup
+		ask := func(ctx context.Context, n int) {
+			for range n {
+				wg.Go(func() { r.refreshCluster(ctx) })
+			}
+			synctest.Wait()
+		}
+
+		// All of them wait for the same refresh.
+		ask(t.Context(), 20)
+		require.Equal(t, int32(1), mc.refreshes.Load())
+
+		// One that gives up does not wait for it.
+		ctx, cancel := context.WithCancel(t.Context())
+		gone := make(chan struct{})
+		go func() {
+			r.refreshCluster(ctx)
+			close(gone)
+		}()
+		synctest.Wait()
+		cancel()
+		<-gone
+
+		time.Sleep(clusterRefreshTimeout / 2)
+		mc.finish <- struct{}{}
+		wg.Wait()
+		require.Equal(t, int32(1), mc.refreshes.Load())
+
+		time.Sleep(clusterRefreshInterval - time.Nanosecond)
+		ask(t.Context(), 20)
+		wg.Wait()
+		require.Equal(t, int32(1), mc.refreshes.Load(), "too early for another one")
+
+		time.Sleep(time.Nanosecond)
+		ask(t.Context(), 20)
+		require.Equal(t, int32(2), mc.refreshes.Load())
+
+		// HAKeeper does not answer.
+		start := time.Now()
+		wg.Wait()
+		require.Equal(t, clusterRefreshTimeout, time.Since(start))
+		require.Equal(t, int32(2), mc.refreshes.Load())
+	})
+}
+
+// A connection does not have to wait for the next periodic refresh to see the
+// first CN. If there is a CN, connections do not refresh.
+func TestRouterFindsNewCN(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	mc := &blockingCluster{finish: make(chan struct{})}
+	close(mc.finish)
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	ru := newRouter(mc, nil, nil, true, withCNHealthChecker(nil)).(*router)
+	route := func() error {
+		_, err := ru.Route(context.Background(), "", clientInfo{labelInfo: labelInfo{Tenant: "t1"}}, nil)
+		return err
+	}
+
+	require.ErrorIs(t, route(), noCNServerErr)
+	require.Equal(t, int32(1), mc.refreshes.Load())
+
+	mc.started.Store(&metadata.CNService{ServiceID: "cn1", WorkState: metadata.WorkState_Working})
+	ru.refresh.done = time.Time{}
+	require.NoError(t, route())
+	require.Equal(t, int32(2), mc.refreshes.Load())
+
+	ru.refresh.done = time.Time{}
+	require.NoError(t, route())
+	require.Equal(t, int32(2), mc.refreshes.Load())
 }

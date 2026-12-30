@@ -22,6 +22,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -120,7 +121,12 @@ func sameAlterCopyColumn(a, b *plan.ColDef) bool {
 // The planner certifies the complete original statement. COPY markers describe
 // the final Cols layout (including hidden columns), not engine ADD instructions.
 func scalarAlterCopyPlan(q *plan.AlterTable, source *plan.TableDef) bool {
-	return len(source.GetIndexes()) == 0 && len(q.GetCopyTableDef().GetIndexes()) == 0 && addColumnsOnlyCopyPlan(q, source)
+	// Old catalog tables can have an unspecified charset. Regenerating their
+	// CREATE SQL resolves that sentinel to a concrete default (or utf8mb4_bin
+	// for legacy text). The scalar receipt intentionally requires exact metadata
+	// equality, so such tables need the ordinary, fully admitted COPY path.
+	return source.GetDefaultCharset() != uint32(types.CharsetLegacy) &&
+		len(source.GetIndexes()) == 0 && len(q.GetCopyTableDef().GetIndexes()) == 0 && addColumnsOnlyCopyPlan(q, source)
 }
 
 func addColumnsOnlyCopyPlan(q *plan.AlterTable, source *plan.TableDef) bool {
@@ -194,15 +200,14 @@ func (c *Compile) scalarAlterCopyEligible(q *plan.AlterTable, rel engine.Relatio
 	return !protected && err == nil, err
 }
 
-// An explicit user transaction can rebuild an independent ordinary table while
-// retaining shared admission. FK endpoints and special storage owners keep the
-// broad protocol. Include unresolved catalog FKs even when the relation has
-// no materialized ForeignKeyDef.
-func (c *Compile) explicitAlterCopyEligible(
-	q *plan.AlterTable, rel engine.Relation, source *plan.TableDef, database string,
+// The scoped COPY protocol preserves snapshot owners for explicit transactions
+// and for independent autocommit tables with physical ALTER history. Check
+// unresolved catalog FKs as well as materialized relation dependencies.
+func (c *Compile) lineageAlterCopyEligible(
+	q *plan.AlterTable, rel engine.Relation, source *plan.TableDef, database string, onlyAlterHistory bool,
 ) (bool, error) {
 	opts := c.proc.GetTxnOperator().TxnOptions()
-	if !opts.UserTxn() || !isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit()) ||
+	if !opts.UserTxn() || (!onlyAlterHistory && !isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit())) ||
 		plan2.IsFkBannedDatabase(database) || q.IsClusterTable || q.AlterPartition != nil ||
 		len(q.UpdateFkSqls) != 0 || len(q.DetectSqls) != 0 ||
 		!scopedAlterCopyDefinition(source) || !scopedAlterCopyDefinition(q.CopyTableDef) {

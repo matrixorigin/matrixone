@@ -1935,6 +1935,30 @@ func TestTableOptionAutoIncrementUint64Boundaries(t *testing.T) {
 	}
 }
 
+func TestNestedOuterJoin(t *testing.T) {
+	const nested = "select * from t1 left join t2 left join t3 on t2.a = t3.a on t1.a = t3.a"
+	const grouped = "select * from t1 left join (t2 left join t3 on t2.a = t3.a) on t1.a = t3.a"
+	stmt := mustParseStatement(t, t.Context(), nested)
+	defer stmt.Free()
+	want := mustParseStatement(t, t.Context(), grouped)
+	defer want.Free()
+
+	root := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.Equal(t, tree.JOIN_TYPE_LEFT, root.JoinType)
+	require.IsType(t, &tree.JoinTableExpr{}, root.Right)
+	require.Equal(t, tree.JOIN_TYPE_LEFT, root.Right.(*tree.JoinTableExpr).JoinType)
+	require.Equal(t, want.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0], root)
+	require.Equal(t, grouped, tree.String(stmt, dialect.MYSQL))
+
+	// A condition before the next JOIN closes the first join on the left.
+	const chain = "select * from t1 left join t2 on t1.a = t2.a left join t3 on t2.a = t3.a"
+	chained := mustParseStatement(t, t.Context(), chain)
+	defer chained.Free()
+	join := chained.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.IsType(t, &tree.JoinTableExpr{}, join.Left)
+	require.Equal(t, chain, tree.String(chained, dialect.MYSQL))
+}
+
 func TestOuterJoinRequiresCondition(t *testing.T) {
 	for _, sql := range []string{
 		"select * from t1 left join t2",
@@ -1944,6 +1968,7 @@ func TestOuterJoinRequiresCondition(t *testing.T) {
 		"select * from t1 full join t2",
 		"select * from t1 full outer join t2 limit 1",
 		"select * from t1 left join t2 join t3",
+		"select * from t1 left join t2 left join t3 on t2.a = t3.a",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			_, err := ParseOne(context.Background(), sql, 1)
@@ -1963,6 +1988,28 @@ func TestOuterJoinRequiresCondition(t *testing.T) {
 	} {
 		t.Run(sql, func(t *testing.T) {
 			mustParseStatement(t, context.Background(), sql)
+		})
+	}
+}
+
+func TestNaturalInnerJoin(t *testing.T) {
+	stmt := mustParseStatement(t, t.Context(), "select * from a natural inner join b")
+	defer stmt.Free()
+	join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.Equal(t, tree.JOIN_TYPE_NATURAL, join.JoinType)
+	require.Nil(t, join.Cond)
+	require.Equal(t, "select * from a natural join b", tree.String(stmt, dialect.MYSQL))
+
+	for _, sql := range []string{
+		"select * from a natural inner join b on a.id = b.id",
+		"select * from a natural inner join b using (id)",
+		"select * from a natural cross join b",
+		"select * from a natural inner b",
+		"select * from a natural inner left join b",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := ParseOne(t.Context(), sql, 1)
+			require.Error(t, err)
 		})
 	}
 }
@@ -2584,6 +2631,22 @@ func TestQuoteIdentifer(t *testing.T) {
 	).check(t, 1, tree.WithQuoteIdentifier())
 }
 
+func TestQuoteExpressionIdentifiers(t *testing.T) {
+	quote := tree.WithQuoteIdentifierIf(IdentifierNeedsQuoting)
+	for _, name := range []string{"value", "graph", "property"} {
+		col := tree.NewUnresolvedColName(name)
+		require.Equal(t, name, tree.StringWithOpts(col, dialect.MYSQL, quote))
+	}
+	for _, name := range []string{"x-y", "two words", "1e3", "NuLl", "current_timestamp", "$a$b", "a.b", "列"} {
+		col := tree.NewUnresolvedColName(name)
+		require.Equal(t, "`"+name+"`", tree.StringWithOpts(col, dialect.MYSQL, quote))
+	}
+	col := tree.NewUnresolvedName(tree.NewCStr("t_1", 1), tree.NewCStr("a`b", 1))
+	require.Equal(t, "t_1.a`b", tree.String(col, dialect.MYSQL))
+	require.Equal(t, "t_1.`a``b`", tree.StringWithOpts(col, dialect.MYSQL, quote))
+	require.Equal(t, "`t_1`.`a``b`", tree.StringWithOpts(col, dialect.MYSQL, tree.WithQuoteIdentifier(), quote))
+}
+
 func TestQuoteSelectAlias(t *testing.T) {
 	tests := []struct {
 		name string
@@ -2673,6 +2736,30 @@ func TestRestoreSnapshotFromSyntaxHint(t *testing.T) {
 	_, err = ParseOne(context.Background(), "restore database ki from nonsense kis", 1)
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), hint)
+}
+
+func TestJoinGroupingRoundTrip(t *testing.T) {
+	for _, from := range []string{
+		"a natural join (b natural right join c)",
+		"a natural join b natural right join c",
+		"a left join (b join c on b.k = c.k) on a.k = b.k",
+		"a join (b join c using (k)) using (id)",
+		"a natural join (b natural left join (c natural join d))",
+		"a cross join (select k from b) as d",
+		"a join (b) on a.k = b.k",
+	} {
+		t.Run(from, func(t *testing.T) {
+			stmt := mustParseStatement(t, t.Context(), "select * from "+from)
+			defer stmt.Free()
+			formatted := tree.String(stmt, dialect.MYSQL)
+			parsed := mustParseStatement(t, t.Context(), formatted)
+			defer parsed.Free()
+
+			want := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables
+			got := parsed.(*tree.Select).Select.(*tree.SelectClause).From.Tables
+			require.Equal(t, want, got, formatted)
+		})
+	}
 }
 
 func TestValid(t *testing.T) {
