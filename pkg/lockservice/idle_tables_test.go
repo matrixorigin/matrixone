@@ -172,7 +172,10 @@ func TestReleasedTableKeepsDefinitionChange(t *testing.T) {
 // Tables are released all the time while transactions lock them. Two
 // transactions that could both commit never have the same lock.
 func TestReleaseWhileLocking(t *testing.T) {
-	runLockServiceTests(t, []string{"s1", "s2", "s3"}, func(a *lockTableAllocator, s []*service) {
+	// As on a CN, the services know which transactions are alive. Otherwise, they
+	// are taken for orphans when another one waits long for their lock.
+	var active sync.Map
+	runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2", "s3"}, 10*time.Second, func(a *lockTableAllocator, s []*service) {
 		waitCanRelease(t, s...)
 		const tables = 8
 		var holders [tables]atomic.Int32
@@ -197,6 +200,7 @@ func TestReleaseWhileLocking(t *testing.T) {
 					for n := 0; time.Now().Before(stop); n++ {
 						table := rand.IntN(tables)
 						txn := fmt.Appendf(nil, "%d-%d-%d", i, j, n)
+						active.Store(string(txn), nil)
 						r, err := service.Lock(ctx, uint64(table+1), [][]byte{{1}}, txn, newTestRowExclusiveOptions())
 						if err != nil {
 							if !moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged) &&
@@ -220,6 +224,7 @@ func TestReleaseWhileLocking(t *testing.T) {
 						if err := service.Unlock(ctx, txn, timestamp.Timestamp{}); err != nil {
 							t.Errorf("unlock: %v", err)
 						}
+						active.Delete(string(txn))
 						time.Sleep(time.Duration(rand.IntN(3000)) * time.Microsecond)
 					}
 				})
@@ -229,5 +234,9 @@ func TestReleaseWhileLocking(t *testing.T) {
 		t.Logf("locked %d, retried %d, released %d times", locked.Load(), retried.Load(), released.Load())
 		require.Positive(t, locked.Load())
 		require.Positive(t, released.Load())
+	}, func(c *Config) {
+		c.TxnIterFunc = func(fn func([]byte) bool) {
+			active.Range(func(txn, _ any) bool { return fn([]byte(txn.(string))) })
+		}
 	})
 }
