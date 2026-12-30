@@ -432,8 +432,7 @@ func usesReleasedIntegerArguments(ctx context.Context, name string) bool {
 	case "random_bytes":
 		return function.V42TableDumpBinding(ctx)
 	case "period_add", "period_diff":
-		binding := function.PeriodBindingFromContext(ctx)
-		return binding == function.PeriodBindingV42 || binding == function.PeriodBindingV42Dev
+		return function.PeriodBindingFromContext(ctx).UsesReleasedArguments()
 	}
 	return false
 }

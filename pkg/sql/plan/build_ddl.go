@@ -10241,8 +10241,9 @@ func constructAddedPartitionDefs(
 		}
 		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
 		partitionBinder.stored = true
-		var mixed bool
+		var mixed, period bool
 		partitionBinder.sysCtx = function.WithMixedBitIntegerBindingProbe(partitionBinder.sysCtx, &mixed)
+		partitionBinder.sysCtx = function.WithPeriodBindingProbe(partitionBinder.sysCtx, &period)
 		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
 		if err != nil {
 			return nil, err
@@ -10251,15 +10252,25 @@ func constructAddedPartitionDefs(
 		if originCnt > len(allDefs.PartitionDefs) {
 			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definition state")
 		}
-		if mixed {
+		if mixed || period {
 			// ADD keeps the existing physical predicates and materializes only
-			// the suffix. Rebinding the key in a different numeric domain can
-			// leave gaps or overlaps even when every individual predicate binds.
-			proc := ctx.GetProcess()
-			if proc == nil || !proc.GetPartitionService().Enabled() {
-				return nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot verify existing partition predicates for mixed BIT and signed integer ADD PARTITION")
+			// the suffix. Rebinding the key in a different numeric domain or
+			// PERIOD epoch can leave gaps or overlaps even when each binds.
+			contract := "mixed BIT and signed integer"
+			if period {
+				contract = "PERIOD"
 			}
-			meta, err := proc.GetPartitionService().GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
+			proc := ctx.GetProcess()
+			// Require the actual metadata owner. The process fallback sentinel
+			// has no storage even if its configuration reports enabled.
+			var service partitionservice.PartitionService
+			if proc != nil && proc.Base != nil {
+				service = proc.Base.PartitionService
+			}
+			if service == nil || service == partitionservice.DisabledService || !service.Enabled() {
+				return nil, moerr.NewInvalidInputf(ctx.GetContext(), "cannot verify existing partition predicates for %s ADD PARTITION", contract)
+			}
+			meta, err := service.GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
 			if err != nil {
 				return nil, err
 			}
@@ -10277,6 +10288,9 @@ func constructAddedPartitionDefs(
 				return true
 			}
 			if !matchesPrefix(allDefs) {
+				if !mixed {
+					return nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot preserve existing partition predicates for PERIOD ADD PARTITION")
+				}
 				// The immediately preceding BIT coercion rule is a valid
 				// alternative only if it independently reproduces *every*
 				// stored prefix predicate. Do not change a newly authored
@@ -10286,7 +10300,7 @@ func constructAddedPartitionDefs(
 				legacyBinder.sysCtx = function.WithLegacyMixedBitIntegerBinding(legacyBinder.sysCtx)
 				legacy, legacyErr := legacyBinder.buildPartitionDefs(ctx.GetContext(), combined)
 				if !boundsProved || mixedNewBound || legacyErr != nil || !matchesPrefix(legacy) {
-					return nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot preserve existing partition predicates for mixed BIT and signed integer ADD PARTITION")
+					return nil, moerr.NewInvalidInputf(ctx.GetContext(), "cannot preserve existing partition predicates for %s ADD PARTITION", contract)
 				}
 				allDefs = legacy
 			}

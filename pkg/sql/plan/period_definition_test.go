@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -23,7 +24,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -213,6 +216,114 @@ func TestPeriodR2PreparedRoutineValues(t *testing.T) {
 			if !isNull {
 				require.Equal(t, tc.want, got)
 			}
+		})
+	}
+}
+
+// The v4.2.9 registry (6c05e42) bound BIGINT/DOUBLE to slot 5 and
+// truncated the floating operand in the kernel. Markerless ViewData has
+// neither a numeric_period field nor any private integer cast in its SQL.
+func TestPeriodCR1FractionalViewBinding(t *testing.T) {
+	cc := &periodViewCompiler{tableUdfMockCompilerContext: newTableUdfContext(t)}
+	cc.GetAccountIdFunc = func() (uint32, error) { return 42, nil }
+	caller := t.Context()
+	cc.SetContext(caller)
+	inputs := tableDumpDDLCreate(t, cc, "create table inputs(p bigint, d double, q double)")
+	inputs.TblId = 8900
+	cc.tables["inputs"] = inputs
+	cc.objects["inputs"] = &ObjectRef{SchemaName: "tpch", ObjName: "inputs", Obj: 8900}
+	for _, tc := range []struct {
+		name string
+		slot int32
+		arg  types.T
+	}{{"released_v", 5, types.T_float64}, {"fresh_v", 7, types.T_int64}} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer cc.SetContext(caller)
+			ddl := "create view " + tc.name + " as select period_add(p,d) as a, period_diff(p,q) as b from inputs"
+			cc.root = ddl
+			if tc.slot == 5 {
+				// Captured from mo_catalog.mo_tables on v4.2.9 (6c05e42).
+				const released = `{"Stmt":"create view released_v as select period_add(p,d) as a, period_diff(p,q) as b from inputs","DefaultDatabase":"tpch","sql_mode":"","security_type":"DEFINER"}`
+				cc.SetContext(WithRestoredViewDefinition(caller, "tpch", tc.name, released, ddl))
+			}
+			def := mustPlanWithContext(t, cc.GetContext(), cc, ddl).GetDdl().GetCreateView().TableDef
+			cc.SetContext(caller)
+			def.Name, def.TableType, def.TblId = tc.name, catalog.SystemViewRel, uint64(9000+len(cc.tables))
+			cc.tables[tc.name] = def
+			cc.objects[tc.name] = &ObjectRef{SchemaName: "tpch", ObjName: tc.name, Obj: int64(def.TblId)}
+			built := mustPlanWithContext(t, t.Context(), cc, "select a,b from "+tc.name)
+			seen := map[int32]bool{}
+			require.NoError(t, planpb.VisitExpressionsInOwner(built.GetQuery(), func(expr *Expr) error {
+				return planpb.VisitExprTree(expr, func(e *Expr) error {
+					id := e.GetF().GetFunc().GetObj()
+					if function.IsPeriodOverload(id) {
+						fid, slot := function.DecodeOverloadID(id)
+						require.Equal(t, tc.slot, slot)
+						require.Equal(t, int32(tc.arg), e.GetF().Args[1].Typ.Id)
+						if tc.slot == 5 {
+							require.NotNil(t, e.GetF().Args[1].GetCol())
+						} else {
+							require.True(t, isCastOverload(e.GetF().Args[1], function.IntegerArgumentCastOverload))
+						}
+						seen[fid] = true
+					}
+					return nil
+				})
+			}))
+			require.Equal(t, map[int32]bool{function.PERIOD_ADD: true, function.PERIOD_DIFF: true}, seen)
+		})
+	}
+}
+
+func TestPeriodCR1AddPartitionPhysicalPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, key, first, second string
+		fid                              int32
+	}{
+		{"list", "list", "coalesce(period_add(p,0),-1)", "values in (-1)", "values in (200001)", function.PERIOD_ADD},
+		{"range", "range", "coalesce(period_add(p,0),-1)", "values less than (0)", "values less than (200002)", function.PERIOD_ADD},
+		{"diff", "list", "coalesce(period_diff(p,200001),-1)", "values in (-1)", "values in (0)", function.PERIOD_DIFF},
+		{"folded_bound", "list", "p", "values in (period_add(202401,cast(1.5 as double)))", "values in (202404)", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := newTestCompiler(t, false)
+			ddl := "create table ps(p bigint) partition by " + tc.method + "(" + tc.key + ") (partition p0 " + tc.first
+			fresh := tableDumpDDLCreate(t, cc, ddl+")")
+			freshTwo := tableDumpDDLCreate(t, cc, ddl+", partition p1 "+tc.second+")")
+			cc.SetContext(function.WithPeriodBinding(cc.GetContext(), function.PeriodBindingV42))
+			old := tableDumpDDLCreate(t, cc, ddl+")")
+			cc.SetContext(t.Context())
+			if tc.name == "list" {
+				// Physical predicate captured from v4.2.9 (6c05e42).
+				data, err := hex.DecodeString("0a04080a10013ab2010a0342013d12730a04081710013a6b0a112085808080a0094208636f616c6573636512410a0208173a3b0a132080808080f02e420a706572696f645f61646412180a0f0817204028ffffffffffffffffff012a0508011a0170120a0a04081710011202280012130a0408171001120b28ffffffffffffffffff0112360a04081710013a2e0a0d2080808080d00242046361737412130a0408171001120b28ffffffffffffffffff0112080a04081710015a00")
+				require.NoError(t, err)
+				var released Expr
+				require.NoError(t, released.Unmarshal(data))
+				old.Partition.PartitionDefs[0].Def = &released
+			}
+			require.False(t, sameTableDumpBoundExpression(fresh.Partition.PartitionDefs[0].Def, old.Partition.PartitionDefs[0].Def))
+			if tc.fid != 0 {
+				require.Equal(t, function.EncodeOverloadID(tc.fid, 0), periodCall(t, old.Partition.PartitionDefs[0].Def, tc.fid).Func.Obj)
+			}
+			statement := mustParseStmt(t, t.Context(), "alter table ps add partition (partition p1 "+tc.second+")")
+			defer statement.Free()
+			clause := statement.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionAddPartitionClause)
+			service := &mixedBitPartitionMetadata{}
+			cc.GetProcess().Base.PartitionService = service
+			fresh.Createsql, old.Createsql = ddl+")", ddl+")"
+			service.data.Partitions = []partition.Partition{{Name: "p0", Expr: fresh.Partition.PartitionDefs[0].Def}}
+			added, err := constructAddedPartitionDefs(cc, fresh, clause)
+			require.NoError(t, err)
+			require.Len(t, added, 1)
+			require.True(t, sameTableDumpBoundExpression(freshTwo.Partition.PartitionDefs[1].Def, added[0].Def))
+			service.data.Partitions[0].Expr = old.Partition.PartitionDefs[0].Def
+			added, err = constructAddedPartitionDefs(cc, old, clause)
+			require.ErrorContains(t, err, "cannot preserve existing partition predicates")
+			require.Empty(t, added)
+			cc.GetProcess().Base.PartitionService = nil
+			added, err = constructAddedPartitionDefs(cc, fresh, clause)
+			require.ErrorContains(t, err, "cannot verify existing partition predicates")
+			require.Empty(t, added)
 		})
 	}
 }

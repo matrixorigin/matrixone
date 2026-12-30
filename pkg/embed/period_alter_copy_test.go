@@ -17,6 +17,7 @@ package embed
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -494,5 +495,96 @@ func TestPeriodR3Wire(t *testing.T) {
 			w.exec(t, "INSERT INTO "+dst+"(id,p,q) VALUES (3,200001,10000000000)")
 			w.value(t, "SELECT COUNT(*) FROM "+dst+" WHERE g=10000200003.5 AND d=g", sql.NullInt64{Int64: 2, Valid: true})
 		})
+	})
+}
+
+func TestPeriodCR1FractionalViewWire(t *testing.T) {
+	runPeriodWire(t, "issue_34586_cr1_view", func(w periodWire) {
+		w.exec(t, "CREATE TABLE inputs(id INT PRIMARY KEY,p BIGINT,d DOUBLE,q DOUBLE)")
+		w.exec(t, "INSERT INTO inputs VALUES (1,202401,1.5,202401.6),(2,202401,-1.5,202401.6),(3,202401,0.6,202401.6)")
+		const body = " AS SELECT id, PERIOD_ADD(p,d) AS a, PERIOD_DIFF(p,q) AS b FROM inputs"
+		const oldDDL = "CREATE VIEW released_v" + body
+		// Captured markerless viewdef bytes from v4.2.9 (6c05e42).
+		const definition = `{"Stmt":"CREATE VIEW released_v AS SELECT id, PERIOD_ADD(p,d) AS a, PERIOD_DIFF(p,q) AS b FROM inputs","DefaultDatabase":"issue_34586_cr1_view","sql_mode":"","security_type":"DEFINER"}`
+		w.seed(t, plan2.WithRestoredViewDefinition(w.ctx, w.database, "released_v", definition, oldDDL), oldDDL)
+		w.exec(t, "CREATE VIEW fresh_v"+body)
+		for _, tc := range []struct{ id, old, fresh int64 }{
+			{1, 202402, 202403}, {2, 202312, 202311}, {3, 202401, 202402},
+		} {
+			t.Run(fmt.Sprintf("row_%d", tc.id), func(t *testing.T) {
+				w.value(t, fmt.Sprintf("SELECT a FROM fresh_v WHERE id=%d", tc.id), sql.NullInt64{Int64: tc.fresh, Valid: true})
+				w.value(t, fmt.Sprintf("SELECT b FROM fresh_v WHERE id=%d", tc.id), sql.NullInt64{Int64: -1, Valid: true})
+				t.Run("released_add", func(t *testing.T) {
+					w.value(t, fmt.Sprintf("SELECT a FROM released_v WHERE id=%d", tc.id), sql.NullInt64{Int64: tc.old, Valid: true})
+				})
+				t.Run("released_diff", func(t *testing.T) {
+					w.value(t, fmt.Sprintf("SELECT b FROM released_v WHERE id=%d", tc.id), sql.NullInt64{Valid: true})
+				})
+			})
+		}
+	})
+}
+
+func TestPeriodCR1AddPartitionWire(t *testing.T) {
+	runPeriodWire(t, "issue_34586_cr1_partition", func(w periodWire) {
+		const tail = " (p BIGINT) PARTITION BY LIST(coalesce(period_add(p,0),-1)) (PARTITION p0 VALUES IN (-1))"
+		w.seed(t, function.WithPeriodBinding(w.ctx, function.PeriodBindingV42), "CREATE TABLE released_p"+tail)
+		w.exec(t, "CREATE TABLE fresh_p"+tail)
+		partitionWhere := func(table string) string {
+			return " WHERE primary_table_id=(SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase='" + w.database + "' AND relname='" + table + "')"
+		}
+		partitionSQL := func(table string) string {
+			return " FROM mo_catalog.mo_partition_tables" + partitionWhere(table)
+		}
+		// Install the actual released physical predicate on the empty test
+		// table. The target is this run's unique database and its p0 member.
+		const releasedPredicate = "0a04080a10013ab2010a0342013d12730a04081710013a6b0a112085808080a0094208636f616c6573636512410a0208173a3b0a132080808080f02e420a706572696f645f61646412180a0f0817204028ffffffffffffffffff012a0508011a0170120a0a04081710011202280012130a0408171001120b28ffffffffffffffffff0112360a04081710013a2e0a0d2080808080d00242046361737412130a0408171001120b28ffffffffffffffffff0112080a04081710015a00"
+		wantReleased, err := hex.DecodeString(releasedPredicate)
+		require.NoError(t, err)
+		var releasedID uint64
+		require.NoError(t, w.conn.QueryRowContext(w.ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE reldatabase=? AND relname='released_p'", w.database).Scan(&releasedID))
+		require.Positive(t, releasedID)
+		res, err := w.svc.GetSQLExecutor().Exec(defines.AttachAccountId(w.ctx, 0), "UPDATE mo_catalog.mo_partition_tables SET partition_expression=? WHERE primary_table_id=? AND partition_name='p0'", executor.Options{}.WithDatabase(w.database).WithWaitCommittedLogApplied().WithStatementOption(executor.StatementOption{}.WithParams([]string{string(wantReleased), fmt.Sprint(releasedID)})))
+		require.NoError(t, err)
+		res.Close()
+		require.LessOrEqual(t, res.AffectedRows, uint64(1))
+		for _, tc := range []struct {
+			table string
+			slot  int32
+		}{{"released_p", 0}, {"fresh_p", 7}} {
+			var data []byte
+			require.NoError(t, w.conn.QueryRowContext(w.ctx, "SELECT partition_expression"+partitionSQL(tc.table)).Scan(&data))
+			if tc.slot == 0 {
+				require.Equal(t, wantReleased, data)
+			}
+			var expr plan.Expr
+			require.NoError(t, expr.Unmarshal(data))
+			calls := 0
+			require.NoError(t, plan.VisitExprTree(&expr, func(e *plan.Expr) error {
+				if id := e.GetF().GetFunc().GetObj(); function.IsPeriodOverload(id) {
+					require.Equal(t, function.EncodeOverloadID(function.PERIOD_ADD, tc.slot), id)
+					calls++
+				}
+				return nil
+			}))
+			require.Positive(t, calls)
+		}
+		w.exec(t, "INSERT INTO released_p VALUES (1)")
+		w.exec(t, "INSERT INTO fresh_p VALUES (202413)")
+		const extension = " ADD PARTITION (PARTITION p1 VALUES IN (200001))"
+		w.exec(t, "ALTER TABLE fresh_p"+extension)
+		w.exec(t, "INSERT INTO fresh_p VALUES (1)")
+		w.value(t, "SELECT COUNT(*)"+partitionSQL("fresh_p"), sql.NullInt64{Int64: 2, Valid: true})
+		w.value(t, "SELECT COUNT(*) FROM fresh_p", sql.NullInt64{Int64: 2, Valid: true})
+		var before, after []byte
+		require.NoError(t, w.conn.QueryRowContext(w.ctx, "SELECT partition_expression"+partitionSQL("released_p")).Scan(&before))
+		_, err = w.conn.ExecContext(w.ctx, "ALTER TABLE released_p"+extension)
+		require.ErrorContains(t, err, "cannot preserve existing partition predicates")
+		w.value(t, "SELECT COUNT(*)"+partitionSQL("released_p"), sql.NullInt64{Int64: 1, Valid: true})
+		require.NoError(t, w.conn.QueryRowContext(w.ctx, "SELECT partition_expression"+partitionSQL("released_p")).Scan(&after))
+		require.Equal(t, before, after)
+		w.exec(t, "INSERT INTO released_p VALUES (1)")
+		// Both inserted rows belong to the sole retained p0 member.
+		w.value(t, "SELECT COUNT(*) FROM released_p", sql.NullInt64{Int64: 2, Valid: true})
 	})
 }

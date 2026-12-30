@@ -784,21 +784,24 @@ func getFunctionByName(
 		check = fixedTypeMatch(f.Overloads[:1], args)
 	}
 	if r.fid == PERIOD_ADD || r.fid == PERIOD_DIFF {
-		switch binding := PeriodBindingFromContext(ctx); binding {
-		case periodBindingLegacyDefinition, PeriodBindingPreMain:
-			// Main already converted both operands to INT64 before the
-			// kernel changed. Only the execution slot differs.
-			if check.status == succeedMatched || check.status == succeedWithCast {
-				check.idx = 0
+		if ctx != nil {
+			if resolved, ok := ctx.Value(periodBindingProbeKey{}).(*bool); ok {
+				*resolved = true
 			}
-		case PeriodBindingV42, PeriodBindingV42Dev:
-			// Both 4.2 registries used ordinary casts and the same seven
-			// physical signatures. #35113 moved new calls to the second set.
+		}
+		binding := PeriodBindingFromContext(ctx)
+		if binding.UsesReleasedArguments() {
+			// Released definitions used ordinary casts and all seven physical
+			// signatures. #35113 moved new 4.2-dev calls to the second set.
 			check = fixedTypeMatch(f.Overloads[:PeriodCurrentOverload], args)
 			if binding == PeriodBindingV42Dev &&
 				(check.status == succeedMatched || check.status == succeedWithCast) {
 				check.idx += int(PeriodCurrentOverload)
 			}
+		} else if binding == PeriodBindingPreMain &&
+			(check.status == succeedMatched || check.status == succeedWithCast) {
+			// Pre-PR main already used INT64 arguments with the old kernel.
+			check.idx = 0
 		}
 	}
 	if legacyIntegerDecimalCoercions(ctx) {

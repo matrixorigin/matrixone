@@ -115,6 +115,23 @@ const (
 )
 
 type periodBindingKey struct{}
+type periodBindingProbeKey struct{}
+
+// WithPeriodBindingProbe records PERIOD resolution even when an expression
+// later folds into a constant (for example a LIST partition bound).
+func WithPeriodBindingProbe(ctx context.Context, resolved *bool) context.Context {
+	return context.WithValue(ctx, periodBindingProbeKey{}, resolved)
+}
+
+// UsesReleasedArguments reports whether the binding uses the original seven
+// physical signatures with ordinary casts instead of integer parameters.
+func (binding PeriodBinding) UsesReleasedArguments() bool {
+	switch binding {
+	case periodBindingLegacyDefinition, PeriodBindingV42, PeriodBindingV42Dev:
+		return true
+	}
+	return false
+}
 
 func WithPeriodBinding(ctx context.Context, binding PeriodBinding) context.Context {
 	if ctx == nil {
@@ -131,8 +148,9 @@ func PeriodBindingFromContext(ctx context.Context) PeriodBinding {
 	return binding
 }
 
-// WithPersistedPeriodBinding scopes main's integer argument policy and
-// execution slot to one stored SQL body, overriding any enclosing definition.
+// WithPersistedPeriodBinding scopes both argument and execution policy to one
+// stored SQL body. Markerless definitions keep the released signatures and
+// conversions; the current marker selects the integer parameter contract.
 func WithPersistedPeriodBinding(ctx context.Context, legacy bool) context.Context {
 	if legacy {
 		return WithPeriodBinding(ctx, periodBindingLegacyDefinition)
