@@ -345,3 +345,34 @@ func TestStoredViewPowerBinding(t *testing.T) {
 	require.False(t, altered.Cols[0].Typ.NotNullable)
 	require.Contains(t, altered.ViewSql.View, `"power_null_on_non_finite":true`)
 }
+
+func TestStoredUsingStarAliasOrder(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
+	build := func(sql string) *Plan {
+		t.Helper()
+		f.compiler.rootSQL = sql
+		stmts, err := mysql.Parse(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmts[0].Free()
+		return mustBuildPlan(t, f.compiler, stmts[0])
+	}
+	const source = "(first_key,second_key) as select * from (select 10 as k1, 'abc' as k2) a join (select 10 as k1, 'abc' as k2) b using(k2,k1)"
+	old := f.addDefinition(t, "old_v", "create view old_v"+source)
+	const replay = "create view replay_v" + source
+	f.compiler.SetContext(WithRestoredViewDefinition(t.Context(), "tpch", "replay_v", old.ViewSql.View, replay))
+	restored := build(replay).GetDdl().GetCreateView().TableDef
+	require.Equal(t, types.T_varchar, types.T(restored.Cols[0].Typ.Id))
+	f.compiler.SetContext(t.Context())
+	fresh := build("create view new_v" + source).GetDdl().GetCreateView().TableDef
+	f.addView(t, "new_v", "select 1").ViewSql = fresh.ViewSql
+	for _, tc := range []struct {
+		name string
+		want types.T
+	}{
+		{"old_v", types.T_varchar},
+		{"new_v", types.T_int64},
+	} {
+		q := build("select first_key from " + tc.name).GetQuery()
+		require.Equal(t, tc.want, types.T(q.Nodes[q.Steps[0]].ProjectList[0].Typ.Id), tc.name)
+	}
+}

@@ -219,6 +219,10 @@ type viewColumnInference struct {
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs
 }
 
+// Restore checks temporary sources like CREATE, but must retain the stored
+// projection order when expanding stars.
+type restoredUsingOrderKey struct{}
+
 func inferViewColumns(
 	ctx CompilerContext,
 	stmt *tree.Select,
@@ -255,6 +259,8 @@ func inferViewColumns(
 			// Description and regeneration resolve names in the stored view.
 			// Authoring, including restore-owned CREATE, checks temporary sources.
 			binding = defines.WithPersistentViewBinding(binding)
+		} else if hasStoredDefinition {
+			binding = context.WithValue(binding, restoredUsingOrderKey{}, true)
 		}
 		ctx.SetContext(binding)
 		defer ctx.SetContext(previous)

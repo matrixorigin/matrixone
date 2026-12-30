@@ -19024,6 +19024,12 @@ func (builder *QueryBuilder) bindUsing(
 	if len(using) < 2 || (joinType != plan.Node_INNER && joinType != plan.Node_LEFT && joinType != plan.Node_RIGHT) {
 		return predicates, nil
 	}
+	// Stored views with unexpanded stars assigned column aliases in USING
+	// list order. Fresh CREATE expands stars before persisting the SQL.
+	binding := builder.compCtx.GetContext()
+	if defines.IsPersistentViewBinding(binding) || binding.Value(restoredUsingOrderKey{}) == true {
+		return predicates, nil
+	}
 	first := left
 	if joinType == plan.Node_RIGHT {
 		first = right
