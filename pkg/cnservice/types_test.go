@@ -88,6 +88,14 @@ func TestOpenTablesBudgetConfig(t *testing.T) {
 	}
 }
 
+func TestUnsubscribeIdleTimeConfig(t *testing.T) {
+	var cfg struct{ CN Config }
+	meta, err := toml.Decode("[cn.Engine]\nunsubscribe-idle-time = \"10m\"", &cfg)
+	require.NoError(t, err)
+	require.Empty(t, meta.Undecoded())
+	require.Equal(t, 10*time.Minute, cfg.CN.Engine.UnsubscribeIdleTime.Duration)
+}
+
 func TestCatalogUpgradeObjectLimitConfig(t *testing.T) {
 	const serviceID = "catalog-upgrade-limit-config"
 	rt := moruntime.DefaultRuntime()

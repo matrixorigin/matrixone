@@ -827,7 +827,7 @@ func TestPushClient_LoadAndConsumeLatestCkp(t *testing.T) {
 	c.subscriber.sendSubscribe = func(ctx context.Context, id api.TableID) error {
 		return nil
 	}
-	state, _, err = c.toSubIfUnsubscribedAttempt(ctx, dbID22, tableID22)
+	state, _, err = c.toSubIfUnsubscribedAttempt(ctx, 0, dbID22, tableID22)
 	assert.NoError(t, err)
 	assert.Equal(t, Subscribing, state)
 
@@ -836,7 +836,7 @@ func TestPushClient_LoadAndConsumeLatestCkp(t *testing.T) {
 	c.subscriber.sendSubscribe = func(ctx context.Context, id api.TableID) error {
 		return moerr.NewInternalErrorNoCtx("mock subscribe error")
 	}
-	state, _, err = c.toSubIfUnsubscribedAttempt(ctx, dbID23, tableID23)
+	state, _, err = c.toSubIfUnsubscribedAttempt(ctx, 0, dbID23, tableID23)
 	assert.Error(t, err)
 	assert.Equal(t, Unsubscribed, state)
 
@@ -2697,6 +2697,47 @@ func TestHighConcurrency_StressTest(t *testing.T) {
 	// No panic or race condition should occur
 }
 
+// A table that waits for its turn in a sweep stays subscribed, and is not
+// unsubscribed if it is used in the meantime.
+func TestSweepUnsubscribesInChunks(t *testing.T) {
+	ctx := t.Context()
+	var c PushClient
+	c.subscribed.m = make(map[uint64]*subEntry)
+	c.eng = &Engine{
+		partitions:  make(map[[2]uint64]*logtailreplay.Partition),
+		globalStats: newTestGlobalStats(ctx, nil, nil),
+	}
+	c.subscriber = &logTailSubscriber{}
+	c.subscriber.mu.cond = sync.NewCond(&c.subscriber.mu)
+	c.subscriber.setReady()
+	bindMockUnsubscribeToClient(c.subscriber)
+	const count = 3 * unsubscribeChunk
+	for i := range uint64(count) {
+		ent := &subEntry{dbID: 1000, state: Subscribed}
+		ent.lastTs.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+		c.subscribed.m[i] = ent
+	}
+	sent, used := 0, 0
+	c.subscriber.sendUnSubscribe = func(context.Context, api.TableID) error {
+		sent++
+		if sent > 1 {
+			return nil
+		}
+		c.subscribed.rw.Lock()
+		defer c.subscribed.rw.Unlock()
+		for _, ent := range c.subscribed.m {
+			if ent.state == Subscribed {
+				ent.lastTs.Store(time.Now().UnixNano())
+				used++
+			}
+		}
+		return nil
+	}
+	c.doGCUnusedTable(ctx)
+	require.Equal(t, count-unsubscribeChunk, used)
+	require.Equal(t, unsubscribeChunk, sent)
+}
+
 // TestGC_FailedUnsubscribe tests GC behavior when unsubscribe fails
 func TestGC_FailedUnsubscribe(t *testing.T) {
 	ctx := context.Background()
@@ -3123,7 +3164,7 @@ func TestSubscriptionSendFailurePreservesReplacement(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := c.toSubIfUnsubscribedAttempt(ctx, 10, 100)
+		_, _, err := c.toSubIfUnsubscribedAttempt(ctx, 0, 10, 100)
 		done <- err
 	}()
 	select {
@@ -3133,7 +3174,7 @@ func TestSubscriptionSendFailurePreservesReplacement(t *testing.T) {
 	}
 
 	// Waiters join the existing attempt even before the send returns.
-	state, old, created, err := c.trySubscribe(ctx, 10, 100, nil)
+	state, old, created, err := c.trySubscribe(ctx, 0, 10, 100, nil)
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Equal(t, Subscribing, state)
@@ -3231,7 +3272,7 @@ func TestFailedCheckpointReplayRetiresSubscriptionBeforeRetry(t *testing.T) {
 		sends++
 		return nil
 	}
-	state, _, created, err := c.trySubscribe(context.Background(), dbID, tableID, nil)
+	state, _, created, err := c.trySubscribe(context.Background(), 0, dbID, tableID, nil)
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Equal(t, Unsubscribing, state)
@@ -3243,7 +3284,7 @@ func TestFailedCheckpointReplayRetiresSubscriptionBeforeRetry(t *testing.T) {
 	c.subscribed.setTableUnsubscribeFromClient(dbID, tableID, nil)
 	require.NotContains(t, c.subscribed.m, tableID)
 	require.NotContains(t, c.eng.partitions, [2]uint64{dbID, tableID})
-	state, _, created, err = c.trySubscribe(context.Background(), dbID, tableID, nil)
+	state, _, created, err = c.trySubscribe(context.Background(), 0, dbID, tableID, nil)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.Equal(t, Subscribing, state)
@@ -3385,7 +3426,7 @@ func TestCanceledSubscribeWaitDoesNotMarkReplacement(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
-		_, _, err := c.waitForSubscriptionChange(ctx, dbID, tableID, Subscribing, attempt)
+		_, _, err := c.waitForSubscriptionChange(ctx, 0, dbID, tableID, Subscribing, attempt)
 		result <- err
 	}()
 	replacement := &subEntry{dbID: dbID, state: Subscribing}
@@ -3408,7 +3449,7 @@ func TestCanceledSubscribeWaitAfterResponseMarksOriginalAttempt(t *testing.T) {
 	require.Same(t, attempt, c.subscribed.m[tableID])
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, err := c.waitForSubscriptionChange(ctx, dbID, tableID, Subscribing, attempt)
+	_, _, err := c.waitForSubscriptionChange(ctx, 0, dbID, tableID, Subscribing, attempt)
 	require.ErrorIs(t, err, context.Canceled)
 	require.True(t, attempt.retrySubscribe)
 }
@@ -3938,7 +3979,7 @@ func TestGC_FailureRetry(t *testing.T) {
 	c.subscribed.rw.RLock()
 	assert.Equal(t, Subscribed, c.subscribed.m[100].state)
 	age := time.Since(time.Unix(0, c.subscribed.m[100].lastTs.Load()))
-	assert.InDelta(t, unsubscribeTimer-unsubscribeProcessTicker, age, float64(10*time.Second))
+	assert.InDelta(t, defaultUnsubscribeIdleTime-unsubscribeProcessTicker, age, float64(10*time.Second))
 	c.subscribed.rw.RUnlock()
 
 	// Second GC round - should skip due to backoff (not old enough)
@@ -4476,7 +4517,7 @@ func catalogTupleAttrsForTest(id uint64) []string {
 }
 
 func (c *PushClient) toSubIfUnsubscribed(ctx context.Context, dbId, tblId uint64) (SubscribeState, error) {
-	state, _, err := c.toSubIfUnsubscribedAttempt(ctx, dbId, tblId)
+	state, _, err := c.toSubIfUnsubscribedAttempt(ctx, 0, dbId, tblId)
 	return state, err
 }
 
@@ -4563,12 +4604,12 @@ func TestSubscriptionPollSharesReadLock(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ok, state, current, err := c.pollSubscriptionChange(t.Context(), 1, 2, Subscribing, ent)
+		ok, state, current, err := c.pollSubscriptionChange(t.Context(), 0, 1, 2, Subscribing, ent)
 		assert.NoError(t, err)
 		assert.False(t, ok)
 		assert.Equal(t, Subscribing, state)
 		assert.Same(t, ent, current)
-		ok, state, current, err = c.pollSubscriptionChange(t.Context(), 1, 2, Unsubscribing, ent)
+		ok, state, current, err = c.pollSubscriptionChange(t.Context(), 0, 1, 2, Unsubscribing, ent)
 		assert.Same(t, ent, current)
 		assert.NoError(t, err)
 		assert.True(t, ok)
@@ -4603,7 +4644,7 @@ func TestCanceledSubscriptionPollDoesNotAdoptAnotherRequest(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			c.SetSubscribeState(dbID, tableID, tc.next)
-			changed, _, current, err := c.pollSubscriptionChange(ctx, dbID, tableID, tc.waiting, nil)
+			changed, _, current, err := c.pollSubscriptionChange(ctx, 0, dbID, tableID, tc.waiting, nil)
 			require.ErrorIs(t, err, context.Canceled)
 			require.True(t, changed)
 			require.Nil(t, current)
@@ -4620,16 +4661,16 @@ func TestSubscriptionWaitHandsOffOnlyTheObservedResponse(t *testing.T) {
 		c.SetSubscribeState(dbID, tableID, waiting)
 		old := c.subscribed.m[tableID]
 		c.subscribed.setTableSubNotExist(dbID, tableID)
-		state, response, err := c.waitForSubscriptionChange(t.Context(), dbID, tableID, waiting, old)
+		state, response, err := c.waitForSubscriptionChange(t.Context(), 0, dbID, tableID, waiting, old)
 		require.NoError(t, err)
 		require.Equal(t, SubRspTableNotExist, state)
 		require.Same(t, c.subscribed.m[tableID], response)
 
 		// Another waiter can consume the same error and start over first.
-		c.subscribed.clearObservedTable(tableID, response)
+		c.subscribed.clearMissingTable(tableID, response)
 		c.SetSubscribeState(dbID, tableID, Subscribing)
 		replacement := c.subscribed.m[tableID]
-		c.subscribed.clearObservedTable(tableID, response)
+		c.subscribed.clearMissingTable(tableID, response)
 		require.Same(t, replacement, c.subscribed.m[tableID])
 	}
 }
@@ -4733,7 +4774,7 @@ func TestCancellationBeforeJoiningExistingAttempt(t *testing.T) {
 	c.subscribed.m = map[uint64]*subEntry{2: {dbID: 1, state: SubRspReceived}}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, _, err := c.toSubIfUnsubscribedAttempt(ctx, 1, 2)
+	_, _, err := c.toSubIfUnsubscribedAttempt(ctx, 0, 1, 2)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -4746,7 +4787,7 @@ func TestConcurrentSubscriptionPollKeepsAttempt(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 20 {
 			wg.Go(func() {
-				changed, state, current, err := c.pollSubscriptionChange(t.Context(), 1000, 100, waiting, entry)
+				changed, state, current, err := c.pollSubscriptionChange(t.Context(), 0, 1000, 100, waiting, entry)
 				assert.NoError(t, err)
 				assert.False(t, changed)
 				assert.Equal(t, waiting, state)
@@ -4781,6 +4822,28 @@ func newMemoryTestClient(t *testing.T, budget int, lastUsed map[uint64]time.Time
 		return nil
 	}
 	return c, &dropped
+}
+
+func TestUnsubscribeIdleTime(t *testing.T) {
+	now := time.Now()
+	used := map[uint64]time.Time{
+		100: now.Add(-10 * time.Second), 101: now.Add(-time.Minute),
+		102: now.Add(-30 * time.Minute), 103: now.Add(-2 * time.Hour),
+	}
+	for _, tc := range []struct {
+		idle time.Duration
+		want []uint64
+	}{
+		{0, []uint64{103}},
+		{10 * time.Minute, []uint64{102, 103}},
+		{4 * time.Hour, nil},
+		{time.Second, []uint64{101, 102, 103}}, // the minimum is 30 seconds
+	} {
+		c, dropped := newMemoryTestClient(t, 0, used)
+		WithUnsubscribeIdleTime(tc.idle)(c.eng)
+		c.doGCUnusedTable(t.Context())
+		require.ElementsMatch(t, tc.want, *dropped, tc.idle)
+	}
 }
 
 func TestUnsubscribeByMemoryBudget(t *testing.T) {
