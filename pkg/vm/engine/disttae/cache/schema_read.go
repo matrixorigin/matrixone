@@ -17,10 +17,12 @@ package cache
 import (
 	"context"
 	"sync/atomic"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
 var errUnresolvedSchema = moerr.NewInternalErrorNoCtx("catalog schema requires GetTableWithSchema")
@@ -73,7 +75,9 @@ func (m *schemaResidency) decode(ctx context.Context, r *schemaRef) (*candidateS
 	r.loading = l
 	m.mu.Unlock()
 
+	start := time.Now()
 	l.schema, l.err = r.image.decode(r.item)
+	v2.CatalogCacheDecodeDefinitionDuration.Observe(time.Since(start).Seconds())
 	m.mu.Lock()
 	m.stats.Decodes++
 	if l.err != nil {
