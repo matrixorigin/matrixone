@@ -1035,7 +1035,32 @@ func buildDefaultExprWithColumns(
 		return &value, nil
 	}
 	return retryTableDumpRadixBinding(bindCtx, func(binding context.Context) (*plan.Default, error) {
-		return buildDefaultExprWithColumnsObserved(binding, col, typ, proc, columns, defaultExprForDDL, nil)
+		value, err := buildDefaultExprWithColumnsObserved(binding, col, typ, proc, columns, defaultExprForDDL, nil)
+		if err == nil || binding.Value(tableDumpRadixReplayKey{}) != true || binding.Err() != nil ||
+			!moerr.IsMoErrCode(err, moerr.ErrInvalidArg) {
+			return value, err
+		}
+		// A bound archive can contain a folded value in range even when the
+		// exact JSON number overflows. Only reconstruct a literal for CREATE.
+		// LOAD still proves the complete supplied expression independently.
+		for _, historical := range []context.Context{
+			function.WithPreExactJSONDecimalFold(binding), function.WithLegacyJSONDecimalBinding(binding),
+		} {
+			child := proc.NewNoContextChildProc(0)
+			child.Ctx = historical
+			child.WarningSink = &process.WarningProbe{}
+			var converted bool
+			candidate, retryErr := buildDefaultExprWithColumnsObserved(historical, col, typ, child, columns, defaultExprForDDL, func(_, assigned *plan.Expr) {
+				converted = hasLegacyJSONDecimalCast(assigned)
+			})
+			if retryErr == nil && converted && candidate.GetExpr().GetLit() != nil {
+				return candidate, nil
+			}
+			if !converted || binding.Err() != nil {
+				break
+			}
+		}
+		return value, err
 	})
 }
 
@@ -1642,6 +1667,13 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 		return nil, err
 	}
 
+	if source := crc32SourceColumn(sources); source != nil {
+		// COPY may have folded a different DEFAULT, so the old expression
+		// cannot be replayed verbatim in the temporary CREATE.
+		if err := preserveGeneratedJSONDecimalCasts(bindCtx, source.GetGeneratedCol().GetExpr(), genExpr); err != nil {
+			return nil, err
+		}
+	}
 	fmtOpts := []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifierIf(mysql.IdentifierNeedsQuoting)}
 	if astContainsDefaultFunc(genAttr.Expr) {
 		fmtOpts = append(fmtOpts, tree.WithQuoteIdentifier())

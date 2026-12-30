@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -494,6 +495,22 @@ func readJSONPrices(t *testing.T) jsonPricesFixture {
 	return fixture
 }
 
+func jsonDecimalInput(t *testing.T, proc *process.Process, docs ...string) *batch.Batch {
+	t.Helper()
+	input := batch.NewWithSize(1)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	input.Vecs[0] = vector.NewVec(types.T_json.ToType(), proc.Mp())
+	for _, doc := range docs {
+		j, err := types.ParseStringToByteJson(doc)
+		require.NoError(t, err)
+		raw, err := j.Marshal()
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendBytes(input.Vecs[0], raw, false, proc.Mp()))
+	}
+	input.SetRowCount(len(docs))
+	return input
+}
+
 func TestStoredJSONDecimalV429(t *testing.T) {
 	fixture := readJSONPrices(t)
 	proc := testutil.NewPlanProcess(t)
@@ -508,17 +525,7 @@ func TestStoredJSONDecimalV429(t *testing.T) {
 	verified, err := recovered.Marshal()
 	require.NoError(t, err)
 
-	input := batch.NewWithSize(1)
-	defer input.Clean(proc.Mp())
-	input.Vecs[0] = vector.NewVec(types.T_json.ToType(), proc.Mp())
-	for _, doc := range fixture.Inputs {
-		j, err := types.ParseStringToByteJson(doc)
-		require.NoError(t, err)
-		raw, err := j.Marshal()
-		require.NoError(t, err)
-		require.NoError(t, vector.AppendBytes(input.Vecs[0], raw, false, proc.Mp()))
-	}
-	input.SetRowCount(len(fixture.Inputs))
+	input := jsonDecimalInput(t, proc, fixture.Inputs...)
 	builder := newSelectBuilder(t)
 	for _, tc := range []struct {
 		name  string
@@ -751,15 +758,7 @@ func checkHistoricalJSONDecimal(t *testing.T, expr *pb.Expr, divergent string) {
 	exec := mustNewExecutor(t, proc, expr)
 	defer exec.Free()
 	for _, doc := range []string{`"2.00"`, "null", divergent} {
-		input := batch.NewWithSize(1)
-		defer input.Clean(proc.Mp())
-		input.Vecs[0] = vector.NewVec(types.T_json.ToType(), proc.Mp())
-		j, err := types.ParseStringToByteJson(doc)
-		require.NoError(t, err)
-		raw, err := j.Marshal()
-		require.NoError(t, err)
-		require.NoError(t, vector.AppendBytes(input.Vecs[0], raw, false, proc.Mp()))
-		input.SetRowCount(1)
+		input := jsonDecimalInput(t, proc, doc)
 		out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
 		if doc == divergent {
 			require.ErrorContains(t, err, "ambiguous historical JSON to DECIMAL")
@@ -815,6 +814,64 @@ func TestStoredJSONDecimalWritePlans(t *testing.T) {
 			}
 			require.True(t, implicit)
 			require.True(t, explicit)
+		})
+	}
+}
+
+// The serialized main (c7205d7eea) column has a CAST 1 inside a sum with
+// DEFAULT(k). COPY must refresh the constant without changing the conversion.
+func TestJSONDecimalAlterDefault(t *testing.T) {
+	data, err := os.ReadFile("testdata/json_decimal_replay.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	for _, tc := range []struct {
+		clause, name, want string
+		released           bool
+	}{
+		{"rename column a to price", "price", "2.24", false},
+		{"rename column a to price, add column id int primary key auto_increment", "price", "2.24", false},
+		{"change a price decimal(16,2) as (cast(j as decimal(16,2)) + default(k)) stored, alter column k set default 2", "price", "3.24", false},
+		{"alter column k set default 2", "a", "3.24", false},
+		{"modify k int default 2", "a", "3.24", true},
+	} {
+		t.Run(tc.clause, func(t *testing.T) {
+			source := new(pb.TableDef)
+			require.NoError(t, source.Unmarshal(fixtures["generated"]))
+			mock := newCheckAlterOptimizer(t, source.Createsql)
+			mock.ctxt.tables[source.Name] = source
+			if tc.released {
+				pinReleasedJSONDecimal(source.Cols[2].GeneratedCol.Expr)
+			}
+			alter := mustPlan(t, mock, "alter table prc algorithm=copy, "+tc.clause).GetDdl().GetAlterTable()
+			ctx, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, alter.CopyTableDef)
+			require.NoError(t, err)
+			mock.ctxt.SetContext(ctx)
+			rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql).GetDdl().GetCreateTable().TableDef
+			if tc.want == "3.24" {
+				require.Len(t, alter.CopyTableDef.Indexes, 1)
+				require.False(t, alter.Options.SkipIndexesCopy[alter.CopyTableDef.Indexes[0].IndexName])
+			}
+			proc := testutil.NewPlanProcess(t)
+			for _, table := range []*pb.TableDef{alter.CopyTableDef, rebuilt} {
+				expr := FindColumn(table.Cols, tc.name).GeneratedCol.Expr
+				exec := mustNewExecutor(t, proc, DeepCopyExpr(expr))
+				defer exec.Free()
+				for _, doc := range []string{`"1.234999999999999999"`, `"-1.005"`} {
+					input := jsonDecimalInput(t, proc, doc)
+					out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+					if doc == `"-1.005"` && !tc.released {
+						require.ErrorContains(t, err, "ambiguous historical JSON to DECIMAL")
+						continue
+					}
+					require.NoError(t, err)
+					want := tc.want
+					if doc == `"-1.005"` {
+						want = "1.00"
+					}
+					require.Equal(t, want, formatDecimalResult(out))
+				}
+			}
 		})
 	}
 }

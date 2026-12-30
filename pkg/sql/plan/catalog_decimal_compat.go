@@ -18,6 +18,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -293,4 +294,41 @@ func hasLegacyJSONDecimalCast(expr *plan.Expr) bool {
 		return nil
 	})
 	return found
+}
+
+// Both trees bind the same retained expression. Keep newly bound inputs
+// (including DEFAULT values and remapped column positions), but carry each
+// historical conversion at its original location. A different tree shape
+// cannot safely identify which conversions have verified release provenance.
+func preserveGeneratedJSONDecimalCasts(ctx context.Context, source, bound *plan.Expr) error {
+	if !hasLegacyJSONDecimalCast(source) {
+		return nil
+	}
+	var restore func(*plan.Expr, *plan.Expr) bool
+	restore = func(old, next *plan.Expr) bool {
+		before, after := old.GetF(), next.GetF()
+		if isJSONDecimalConversion(old) {
+			if !isJSONDecimalConversion(next) || !sameGeneratedBindingType(old.Typ, next.Typ) {
+				return false
+			}
+			after.Func.Obj = before.Func.Obj
+		}
+		args, rebound := before.GetArgs(), after.GetArgs()
+		if old.GetList() != nil {
+			args, rebound = old.GetList().List, next.GetList().GetList()
+		}
+		if before.GetFunc().GetObjName() != after.GetFunc().GetObjName() || len(args) != len(rebound) {
+			return !hasLegacyJSONDecimalCast(old)
+		}
+		for i, arg := range args {
+			if !restore(arg, rebound[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if !restore(source, bound) {
+		return moerr.NewNotSupported(ctx, "cannot preserve historical JSON to DECIMAL conversion in generated column")
+	}
+	return nil
 }

@@ -28,4 +28,8 @@ create table stored_prices(id int primary key, doc json, price decimal(18,2) as 
 insert into stored_prices(id,doc) values (1,'"1000000000000000.01"'),(2,'"1000000000000000.02"');
 update stored_prices set doc='"1000000000000000.03"' where id=2;
 select id,price from stored_prices where price in (1000000000000000.01,1000000000000000.03) order by id;
+create table exact_defaults(j json, k int default 1, a decimal(16,2) as (cast(j as decimal(16,2)) + default(k)) stored, key(a));
+insert into exact_defaults(j) values ('"1.234999999999999999"');
+alter table exact_defaults algorithm=copy, rename column a to price, alter column k set default 2;
+select price from exact_defaults where price=3.23;
 drop database json_int_dec;

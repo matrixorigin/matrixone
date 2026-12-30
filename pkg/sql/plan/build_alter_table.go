@@ -563,7 +563,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	if err := validateDefaultColumnDependencies(ctx, copyTableDef.Cols); err != nil {
 		return nil, err
 	}
-	reboundGenCols, err := rebindGeneratedColumnsWithDefaultFunc(cctx, tableDef, copyTableDef, schemaName)
+	reboundGenCols, err := rebindGeneratedColumnsWithDefaultFunc(cctx, tableDef, copyTableDef, schemaName, alterTableCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -2358,7 +2358,7 @@ func sameGeneratedDefaultInput(old, next *ColDef) bool {
 	return sameGeneratedBindingType(left.Typ, right.Typ) && proto.Equal(left.GetLit(), right.GetLit())
 }
 
-func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, original, tableDef *TableDef, schemaName string) ([]string, error) {
+func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, original, tableDef *TableDef, schemaName string, alterCtx *AlterTableContext) ([]string, error) {
 	if tableDef == nil {
 		return nil, nil
 	}
@@ -2395,8 +2395,16 @@ func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, original, table
 				}
 			}
 		}
-		old := oldByName[col.Name]
-		if old != nil && old.ColId == col.ColId && old.GeneratedCol != nil &&
+		// The dependency graph and index names still refer to the source.
+		// Follow the COPY mapping through CHANGE/RENAME, including when a
+		// later clause reuses the old name for a different column.
+		source, retained, err := originalAlterSourceColumn(ctx, original, tableDef, alterCtx, col.Name)
+		if err != nil {
+			stmt.Free()
+			return nil, err
+		}
+		old := oldByName[source]
+		if retained && old != nil && old.ColId == col.ColId && old.GeneratedCol != nil &&
 			old.GeneratedCol.OriginString == col.GeneratedCol.OriginString &&
 			!slices.ContainsFunc(changedDefaults, func(name string) bool { return astFindDefaultFunc(expr, name) }) {
 			stmt.Free()
@@ -2407,9 +2415,14 @@ func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, original, table
 		if err != nil {
 			return nil, err
 		}
+		if err := preserveGeneratedJSONDecimalCasts(ctx, col.GeneratedCol.Expr, genExpr); err != nil {
+			return nil, err
+		}
 		if !proto.Equal(col.GeneratedCol.Expr, genExpr) {
 			col.GeneratedCol.Expr = genExpr
-			rebound = append(rebound, col.Name)
+			if retained {
+				rebound = append(rebound, source)
+			}
 		}
 	}
 	return rebound, nil

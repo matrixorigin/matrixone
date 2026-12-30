@@ -24,6 +24,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
@@ -279,6 +280,63 @@ func TestTableDumpJSONDecimalPreExactDefaults(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, proto.Equal(base.Cols[0].Default.Expr, restored.Cols[0].Default.Expr))
 			require.True(t, proto.Equal(before, target))
+		})
+	}
+}
+
+// Main at c7205d7eea converted JSON "1e24" through float64. The stored
+// value fits DECIMAL(24,0), although the exact source is out of range.
+func TestTableDumpJSONDecimalOverflow(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "sql", "plan", "testdata", "json_decimal_replay.json"))
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	for _, name := range []string{"explicit", "implicit", "nested"} {
+		t.Run(name, func(t *testing.T) {
+			base := new(pb.TableDef)
+			require.NoError(t, base.Unmarshal(fixtures[name]))
+			compiler := sqlplan.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
+			sensitive, _, err := sqlplan.AnalyzeTableDumpWriteBindings(compiler, base)
+			require.NoError(t, err)
+			require.True(t, sensitive)
+			sql, err := sqlplan.ConstructCreateTableSQLForDump(base)
+			require.NoError(t, err)
+			manifest := &tableDumpManifest{Version: tableDumpBoundFormatVersion}
+			manifest.BoundExpressions, manifest.ExpressionHash, err = tableDumpBoundExpressions(base)
+			require.NoError(t, err)
+			for _, mode := range sqlplan.TableDumpParserModesForOrigin(sql) {
+				ddl := tableDumpTargetSQL(sql, mode, "tpch", "restored")
+				for _, runes := range []bool{true, false} {
+					for _, kind := range []string{"fresh", "v1", "bound"} {
+						ctx := sqlplan.WithShortCharStorage(t.Context(), runes)
+						if kind != "fresh" {
+							ctx = sqlplan.WithTableDumpRadixReplay(sqlplan.WithTableDumpSchemaReplay(ctx, nil), kind == "bound")
+						}
+						compiler.SetContext(ctx)
+						compiler.SetSqlModeOverride(mode)
+						stmt, err := mysql.ParseOneWithSQLMode(ctx, ddl, 1, mode)
+						require.NoError(t, err)
+						built, err := sqlplan.BuildPlan(compiler, stmt, false, nil)
+						stmt.Free()
+						if kind != "bound" {
+							require.ErrorContains(t, err, "JSON -> DECIMAL128")
+							continue
+						}
+						require.NoError(t, err)
+						target := built.GetDdl().GetCreateTable().TableDef
+						restored, _, err := proveTableDumpBoundTarget(ctx, compiler, target, manifest, tableDumpSchemaMatch{}, mode)
+						require.NoError(t, err)
+						require.True(t, proto.Equal(base.Cols[0].Default.Expr, restored.definition.Cols[0].Default.Expr))
+						forged := proto.Clone(base).(*pb.TableDef)
+						forged.Cols[0].Default.Expr.GetLit().GetDecimal128Val().A++
+						invalid := *manifest
+						invalid.BoundExpressions, invalid.ExpressionHash, err = tableDumpBoundExpressions(forged)
+						require.NoError(t, err)
+						_, _, err = proveTableDumpBoundTarget(ctx, compiler, target, &invalid, tableDumpSchemaMatch{}, mode)
+						require.Error(t, err)
+					}
+				}
+			}
 		})
 	}
 }
