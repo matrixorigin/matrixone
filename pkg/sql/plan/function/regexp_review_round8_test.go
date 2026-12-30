@@ -22,18 +22,9 @@ import (
 )
 
 // TestRegexpReviewFoldedPropertyCoverage covers review round 8 finding
-// 1: folded Unicode properties resolve against each production engine's
-// membership (Go RE2 merges the property with its FoldCategory /
-// FoldScript companion and resolves canonical names plus aliases; the
-// fork evaluates categories in lowercase space with its Ll/Lu/Lt triple
-// and the runner's ToLower preimage), so an empty folded class grants
-// the alternation the string exemption instead of masking the sole
-// \nx-arm match. The fold scope closes around the class itself
-// ((?i:...)): a leaked (?i) reaching the \nx arm folds that run too,
-// and the engines keep the mask for a folded run. Expected values
-// match the independent ICU 77.1 rev17 probes and the fork/Go engine
-// membership probes (fork-probe-round8.log). Plain rows exercise the
-// RE2 route; the trailing (?=) rows force the regexp2 route.
+// 1. Both engines fold each Unicode property before complementing.
+// Empty classes leave the newline arm eligible. A trailing lookahead
+// forces the compatibility engine and exercises the same membership.
 func TestRegexpReviewFoldedPropertyCoverage(t *testing.T) {
 	op := newOpBuiltInRegexp()
 	const (
@@ -135,9 +126,7 @@ func TestRegexpReviewFoldedPropertyCoverage(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), pos)
 
-	// Bare-class membership pins: the folded empty class matches
-	// nothing on either route, and the dialect split pins the RE2
-	// ligature residual against the fork-empty truth.
+	// Both routes preserve the lowercase ligature outside folded Lu.
 	for _, tc := range []struct {
 		pattern string
 		subject string
@@ -154,13 +143,8 @@ func TestRegexpReviewFoldedPropertyCoverage(t *testing.T) {
 		{`^(?i)[^\p{L}\P{Lu}](?=)`, "中", false},
 		{`^(?i)[^\p{L}\P{Lu}](?=)`, "ﬀ", false},
 		{`^(?i)[^\p{Lu}\P{Ll}]`, "ﬀ", true}, // RE2: FB00 orbit survives
-		// These rows pin the fork ENGINE's own consuming verdict
-		// (its ToLower fiber), not the classifier contract: round 9
-		// keeps the engine as-is while the mask derivation follows
-		// the ICU closure; TestRegexpReviewRound9DemorganMask pins
-		// the masked start-position behavior the contract drives.
-		{`^(?i)[^\p{Lu}\P{Ll}](?=)`, "ﬀ", false}, // fork engine: fiber-miss
-		{`^(?i)[^\p{Lu}\P{Ll}](?=)`, "ŉ", false}, // fork engine: fiber-miss
+		{`^(?i)[^\p{Lu}\P{Ll}](?=)`, "ﬀ", true},
+		{`^(?i)[^\p{Lu}\P{Ll}](?=)`, "ŉ", true},
 		{`^(?i)[^\p{Lu}\P{Ll}]`, "a", false},
 		{`^(?i)[^\p{Lu}\P{Ll}](?=)`, "a", false},
 	} {

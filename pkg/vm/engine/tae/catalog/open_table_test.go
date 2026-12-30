@@ -31,6 +31,7 @@ import (
 // blockedSource loads a table when finish is closed, or fails when the load is
 // canceled.
 type blockedSource struct {
+	TableSource
 	finish  chan struct{}
 	started atomic.Int32
 	ended   atomic.Int32
@@ -49,6 +50,10 @@ func (s *blockedSource) LoadTable(ctx context.Context, db *DBEntry, _ uint32, _ 
 
 func (s *blockedSource) TableVersion(context.Context, *DBEntry, uint32, string, uint64, types.TS) (uint32, error) {
 	return 0, nil
+}
+
+func (s *blockedSource) TableID(context.Context, *DBEntry, uint32, string) (uint64, error) {
+	return 1000, nil
 }
 
 func (s *blockedSource) TableIDs(context.Context) (*roaring64.Bitmap, error) {

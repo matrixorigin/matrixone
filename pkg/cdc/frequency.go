@@ -15,57 +15,54 @@
 package cdc
 
 import (
-	"math"
-	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// IsValidFrequency reports whether a CDC frequency is a positive integer followed by m or h.
-func IsValidFrequency(freq string) bool {
-	if !strings.HasSuffix(freq, "m") && !strings.HasSuffix(freq, "h") {
-		return false
+// splitFrequency parses the integer and unit separately so that PITR retention
+// can be computed in whole hours without converting large intervals to nanoseconds.
+func splitFrequency(freq string) (int64, time.Duration) {
+	var unit time.Duration
+	var digits string
+	switch {
+	case strings.HasSuffix(freq, "ms"):
+		digits, unit = strings.TrimSuffix(freq, "ms"), time.Millisecond
+	case strings.HasSuffix(freq, "m"):
+		digits, unit = strings.TrimSuffix(freq, "m"), time.Minute
+	case strings.HasSuffix(freq, "h"):
+		digits, unit = strings.TrimSuffix(freq, "h"), time.Hour
+	default:
+		return 0, 0
 	}
-
-	numPart := strings.TrimSuffix(strings.TrimSuffix(freq, "m"), "h")
-
-	matched, _ := regexp.MatchString(`^[1-9]\d*$`, numPart)
-	if !matched {
-		return false
+	if digits == "" || digits[0] < '1' || digits[0] > '9' {
+		return 0, 0
 	}
-
-	num, err := strconv.Atoi(numPart)
-	if err != nil {
-		return false
+	n, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || n > 10000000 || (unit == time.Millisecond && (n < 10 || n > 60000)) {
+		return 0, 0
 	}
-
-	if num < 0 {
-		return false
-	}
-
-	if num > 10000000 {
-		return false
-	}
-
-	return true
+	return n, unit
 }
 
-// FrequencyHours converts a validated CDC frequency to hours, rounding minutes up.
+// IsValidFrequency reports whether freq is a supported CDC polling interval.
+func IsValidFrequency(freq string) bool {
+	_, unit := splitFrequency(freq)
+	return unit != 0
+}
+
+// FrequencyHours rounds a CDC frequency up to whole hours for PITR retention.
 func FrequencyHours(freq string) int64 {
-	if strings.HasSuffix(freq, "h") {
-		hoursStr := strings.TrimSuffix(freq, "h")
-		hours, _ := strconv.Atoi(hoursStr)
-		return int64(hours)
+	n, unit := splitFrequency(freq)
+	if unit == 0 {
+		return 0
 	}
+	perHour := int64(time.Hour / unit)
+	return (n + perHour - 1) / perHour
+}
 
-	if strings.HasSuffix(freq, "m") {
-		minStr := strings.TrimSuffix(freq, "m")
-		minutes, _ := strconv.Atoi(minStr)
-
-		hours := int(math.Ceil(float64(minutes) / 60.0))
-
-		return int64(hours)
-	}
-
-	return 0
+// ParseFrequencyToDuration converts the configured frequency to a polling interval.
+func ParseFrequencyToDuration(freq string) time.Duration {
+	n, unit := splitFrequency(freq)
+	return time.Duration(n) * unit
 }

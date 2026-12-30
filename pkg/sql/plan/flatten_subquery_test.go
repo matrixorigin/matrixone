@@ -428,6 +428,26 @@ func TestCorrelatedLimitIsPartitionedByCorrelationKey(t *testing.T) {
 	assertReachablePlanHasNoCorrelatedExpr(t, query)
 }
 
+func TestCorrelatedZeroLimitKeepsComputedScalarBelowJoin(t *testing.T) {
+	q := mustPlanSQL(t, `select (select coalesce(r.r_regionkey, 9)
+		from tpch.region r where r.r_regionkey = n.n_regionkey limit 0)
+		from tpch.nation n`).GetQuery()
+	root := q.Nodes[q.Steps[0]]
+	require.Len(t, root.ProjectList, 1)
+	require.False(t, root.ProjectList[0].Typ.NotNullable)
+	require.NotNil(t, root.ProjectList[0].GetCol(), "an unmatched scalar has no value on which to evaluate COALESCE")
+	var scan *plan.Node
+	for _, n := range reachableFlattenSubqueryNodes(q) {
+		if n.NodeType == plan.Node_TABLE_SCAN && n.TableDef.GetName() == "region" {
+			scan = n
+		}
+	}
+	require.NotNil(t, scan, "keep the inner source for authorization and metadata")
+	limit, ok := getLiteralUint64(scan.Limit)
+	require.True(t, ok, "retain the pushed-down limit")
+	require.Zero(t, limit)
+}
+
 func TestCorrelatedPaginationGuardsComputedScalar(t *testing.T) {
 	for _, tt := range []struct {
 		name       string

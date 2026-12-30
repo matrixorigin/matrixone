@@ -82,6 +82,9 @@ type lockTableAllocator struct {
 		sync.RWMutex
 		services   map[string]*serviceBinds
 		lockTables map[uint32]map[uint64]pb.LockTable
+		// See releaseLockTables.
+		nextVersion        uint64
+		forgottenDefChange timestamp.Timestamp
 	}
 	// retiredServices is a fail-closed tombstone for service identities whose
 	// bind object was removed. A missing bind alone is not evidence that a CN
@@ -986,7 +989,7 @@ func (l *lockTableAllocator) createBindLocked(
 		Table:       tableID,
 		OriginTable: originTableID,
 		ServiceID:   binds.serviceID,
-		Version:     l.version,
+		Version:     max(l.version, l.mu.nextVersion),
 		Valid:       true,
 		Sharding:    sharding,
 		Group:       group,
@@ -1696,6 +1699,7 @@ func (l *lockTableAllocator) writeBindResponse(cancel context.CancelFunc, resp *
 		return
 	}
 	resp.GetBind.LockTable = bind
+	resp.GetBind.TableDefChangedAt = l.getForgottenDefChange()
 	writeResponse(l.logger, cancel, resp, nil, cs)
 }
 
@@ -1723,6 +1727,7 @@ func (l *lockTableAllocator) handleKeepLockTableBind(
 	cs morpc.ClientSession) {
 	resp.KeepLockTableBind.AllocatorID = l.allocatorID
 	resp.KeepLockTableBind.AllocatorVersion = l.version
+	resp.KeepLockTableBind.CanRelease = true
 	b, active := l.keepLockTableBind(req.KeepLockTableBind.ServiceID)
 	resp.KeepLockTableBind.OK = active
 	if !resp.KeepLockTableBind.OK {
@@ -1742,6 +1747,13 @@ func (l *lockTableAllocator) handleKeepLockTableBind(
 		l.allocatorID, l.version) {
 		// The CN has not yet echoed this allocator's identity and epoch.
 		resp.KeepLockTableBind.OK = false
+		writeResponse(l.logger, cancel, resp, nil, cs)
+		return
+	}
+	if req.KeepLockTableBind.Status == pb.Status_ServiceLockEnable &&
+		len(req.KeepLockTableBind.LockTables) > 0 {
+		resp.KeepLockTableBind.Status = b.getStatus()
+		l.releaseLockTables(b, req.KeepLockTableBind.LockTables, req.KeepLockTableBind.TableDefChangedAt)
 		writeResponse(l.logger, cancel, resp, nil, cs)
 		return
 	}

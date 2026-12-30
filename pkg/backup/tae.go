@@ -384,7 +384,7 @@ func execBackup(
 	}
 
 	startTime := time.Now()
-	pitr, err := backupPITR(ctx, exec, start)
+	pitr, err := backupHistory(ctx, exec, start)
 	if err != nil {
 		return err
 	}

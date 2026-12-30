@@ -16,6 +16,12 @@ from l order by x, y;
 select x, y, x = 1 and y = 1 as hit, not (x = 1 and y = 1) as miss
 from l order by x, y;
 
+-- The only candidate is (NULL,NULL,2,2). The last pair can decide the result
+-- even when all three preceding comparisons are unknown.
+select x, y, (x,y,y,x) in (select x,x,y,y from l where x is null) as hit,
+       (x,y,y,x) not in (select x,x,y,y from l where x is null) as miss
+from l order by x, y;
+
 -- An anti join also keeps nonmatching rows.
 select x, y, (x,y) in (select k,k from r) as hit
 from l where not exists (select k from r where x = k and y = k)
