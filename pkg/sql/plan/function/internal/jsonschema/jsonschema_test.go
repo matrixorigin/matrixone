@@ -472,6 +472,34 @@ func TestCancellationDuringCompileAndValidate(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+func TestRegexPOSIXClasses(t *testing.T) {
+	defer regexp2.StopTimeoutClock()
+	for _, tc := range []struct{ class, match, miss string }{
+		{"d", "3", "a"}, {"W", "_", "!"}, {"s", "\v", "_"},
+		{"AlNuM", "3", "_"}, {"ALPHA", "z", "1"}, {"blank", "\t", "\n"},
+		{"cntrl", "\x7f", " "}, {"DiGiT", "5", "x"}, {"graph", "!", " "},
+		{"lower", "a", "A"}, {"print", " ", "\n"}, {"punct", "]", "a"},
+		{"SPACE", "\r", "x"}, {"upper", "A", "a"}, {"Xdigit", "F", "g"},
+	} {
+		for _, prefix := range []string{"", "(?=[\\s\\S])"} {
+			pat := "^" + prefix + "[[:" + tc.class + ":]]$"
+			tr := TranslateMySQLRegex(pat)
+			status, tier := RegexStatusValidTier1, RegexTier1
+			if prefix != "" {
+				status, tier = RegexStatusValidTier2, RegexTier2
+			}
+			require.Equal(t, status, tr.Status, pat)
+			m, _, err := testTier2Compiler{}.CompileRegex(tr.Translated, tier)
+			require.NoError(t, err, pat)
+			for _, subject := range []string{tc.match, tc.miss} {
+				ok, err := m.Match(context.Background(), nil, []byte(subject))
+				require.NoError(t, err, pat)
+				require.Equal(t, subject == tc.match, ok, "%s on %q", pat, subject)
+			}
+		}
+	}
+}
+
 func TestRegexECMATranslation(t *testing.T) {
 	defer regexp2.StopTimeoutClock()
 
@@ -481,6 +509,14 @@ func TestRegexECMATranslation(t *testing.T) {
 	}{
 		{`^[a-z]+$`, RegexStatusValidTier1},
 		{`[[:alpha:]]`, RegexStatusValidTier1},
+		{`[^[:d:][:Alpha:]_]`, RegexStatusValidTier1},
+		{`[[:w:]-]`, RegexStatusValidTier1},
+		{`[[:word:]]`, RegexStatusSyntaxInvalid},
+		{`[[:ascii:]]`, RegexStatusSyntaxInvalid},
+		{`[[:^digit:]]`, RegexStatusSyntaxInvalid},
+		{`[[:blanK:]]`, RegexStatusSyntaxInvalid},
+		{`[[:alpha:]-z]`, RegexStatusSyntaxInvalid},
+		{`[0-[:digit:]]`, RegexStatusSyntaxInvalid},
 		{`\u0041`, RegexStatusValidTier1},
 		{`\cA`, RegexStatusValidTier1},
 		{`[^]`, RegexStatusValidTier1},

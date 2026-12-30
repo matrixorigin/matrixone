@@ -259,6 +259,7 @@ insert into json_schema_draft4_rows values (1, '{"format":"email"}', '"not-an-em
 insert into json_schema_draft4_rows values (3, '{"enum":[9007199254740993]}', '9007199254740992'), (4, '{"enum":[9007199254740993]}', '9007199254740993'), (5, '{"uniqueItems":true}', '[9007199254740992,9007199254740993]'), (6, '{"uniqueItems":true}', '[9007199254740993,9007199254740993]'), (7, '{"type":"bogus"}', '1'), (8, '{"pattern":"(?=a)a"}', '"bb"'), (9, '{"pattern":"^(?!a)z$"}', '"z"'), (10, '{"patternProperties":{"^(?=a).*":{"type":"integer"}}}', '{"abc":1,"def":"ok"}');
 insert into json_schema_draft4_rows values (11, '{"pattern":"^\\\\01$"}', '"x"'), (12, '{"pattern":"^(?=.)\\\\01$"}', '"\\u00001"'), (13, '{"properties":{"a:b":{"type":"string"}}}', '{"a:b":1}'), (14, '{"properties":{"a":{"type":"string"}},"patternProperties":{"^a":{"type":"number"}}}', '{"a":1}');
 insert into json_schema_draft4_rows values (15, '{"enum":[0]}', concat(repeat('[',100),'1',repeat(']',100))), (16, '{"not":{"enum":[0]}}', concat(repeat('{"a":',100),'1',repeat('}',100)));
+insert into json_schema_draft4_rows values (17, '{"pattern":"^[[:d:]]$"}', '"x"'), (18, '{"patternProperties":{"^(?=.)[[:DIGIT:]]$":{"type":"number"}}}', '{"1":false}'), (19, '{"pattern":"^(?=.)[[:W:]]$"}', '"_"'), (20, '{"pattern":"^[[:bogus:]]$"}', '"x"');
 select id, json_schema_valid(s, d), json_schema_validation_report(s, d) from json_schema_draft4_rows order by id;
 id	json_schema_valid(s, d)	json_schema_validation_report(s, d)
 1	1	{"valid": true}
@@ -277,6 +278,10 @@ id	json_schema_valid(s, d)	json_schema_validation_report(s, d)
 14	0	{"document-location": "#/a", "reason": "The JSON document location '#/a' failed requirement 'patternProperties' at JSON Schema location '#'", "schema-failed-keyword": "patternProperties", "schema-location": "#", "valid": false}
 15	0	{"document-location": "#", "reason": "The JSON document location '#' failed requirement 'enum' at JSON Schema location '#'", "schema-failed-keyword": "enum", "schema-location": "#", "valid": false}
 16	1	{"valid": true}
+17	0	{"document-location": "#", "reason": "The JSON document location '#' failed requirement 'pattern' at JSON Schema location '#'", "schema-failed-keyword": "pattern", "schema-location": "#", "valid": false}
+18	0	{"document-location": "#/1", "reason": "The JSON document location '#/1' failed requirement 'patternProperties' at JSON Schema location '#'", "schema-failed-keyword": "patternProperties", "schema-location": "#", "valid": false}
+19	1	{"valid": true}
+20	1	{"valid": true}
 drop table json_schema_draft4_rows;
 select json_schema_valid('{"$ref":1,"properties":{"value":{"$ref":"#/$defs/value"}},"$defs":{"value":{"$ref":null,"type":"integer"}}}', '{"value":1}') as valid_local;
 valid_local

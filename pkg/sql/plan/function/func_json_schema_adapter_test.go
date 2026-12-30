@@ -833,6 +833,24 @@ func TestJsonSchemaValidationBoundaries(t *testing.T) {
 			check(t, props, `{"x":false}`, "", "", "")
 		}
 	})
+	t.Run("POSIX classes", func(t *testing.T) {
+		for _, prefix := range []string{"", "(?=.)"} {
+			for _, tc := range []struct{ name, match, miss string }{
+				{"d", "1", "x"}, {"DIGIT", "1", "x"}, {"w", "_", "!"}, {"S", " ", "x"}, {"AlPhA", "a", "1"},
+			} {
+				pat := "^" + prefix + "[[:" + tc.name + ":]]$"
+				schema := `{"pattern":"` + pat + `"}`
+				check(t, schema, `"`+tc.miss+`"`, "pattern", "#", "#")
+				check(t, schema, `"`+tc.match+`"`, "", "", "")
+				props := `{"patternProperties":{"` + pat + `":{"type":"number"}}}`
+				loc := strings.ReplaceAll(tc.match, " ", "%20")
+				check(t, props, `{"`+tc.match+`":false}`, "patternProperties", "#", "#/"+loc)
+				check(t, props, `{"`+tc.miss+`":false}`, "", "", "")
+			}
+			check(t, `{"pattern":"^`+prefix+`[[:unknown:]]$"}`, `"x"`, "", "", "")
+			check(t, `{"patternProperties":{"^`+prefix+`[[:unknown:]]$":{"type":"number"}}}`, `{"x":false}`, "", "", "")
+		}
+	})
 	t.Run("depth", func(t *testing.T) {
 		for _, wrap := range [][2]string{{"[", "]"}, {`{"a":`, "}"}} {
 			for _, depth := range []int{99, 100, 101} {
@@ -863,6 +881,47 @@ func TestJsonSchemaValidationBoundaries(t *testing.T) {
 	t.Run("overlap", func(t *testing.T) {
 		check(t, `{"properties":{"a":{"type":"string"}},"patternProperties":{"^a":{"type":"number"}}}`, `{"a":1}`, "patternProperties", "#", "#/a")
 	})
+}
+
+func TestJsonSchemaRegexp2CompileIsolation(t *testing.T) {
+	defer regexp2.StopTimeoutClock()
+	var prefix strings.Builder
+	for i := 1; i <= 50; i++ {
+		prefix.WriteRune(rune(i << 8))
+	}
+	pattern := prefix.String() + "(?=x)"
+	icu, schema := regexp2ActiveSubjectBytes.Load(), jsonSchemaRegexp2ActiveBytes.Load()
+	root, err := newOpBuiltInRegexp().regMap.getRegexp2MatcherWithMatchType(pattern, "", false)
+	require.NoError(t, err)
+	require.Equal(t, icu, regexp2ActiveSubjectBytes.Load())
+
+	// Leave 96 KiB available. The 50 prefix pages alone need 100 KiB.
+	t.Run("pressure", func(t *testing.T) {
+		held, err := acquireRegexp2BudgetFrom(&regexp2ActiveSubjectBytes, regexp2MaxActiveSubjectBytes, regexp2MaxActiveSubjectBytes-icu-(96<<10))
+		require.NoError(t, err)
+		defer regexp2ActiveSubjectBytes.Add(-held)
+
+		_, err = newOpBuiltInRegexp().regMap.getRegexp2MatcherWithMatchType(pattern, "", false)
+		require.ErrorContains(t, err, "active memory budget")
+		prepared, err := root.forSubject("x")
+		defer prepared.release()
+		require.ErrorContains(t, err, "active memory budget")
+		_, _, err = jsonSchemaRegexCompiler{}.CompileRegex(pattern, jsonschema.RegexTier2)
+		require.NoError(t, err)
+		require.Equal(t, icu+held, regexp2ActiveSubjectBytes.Load())
+		require.Equal(t, schema, jsonSchemaRegexp2ActiveBytes.Load())
+	})
+
+	_, _, _, err = regexp2PrepareExpression("(")
+	require.Error(t, err)
+	require.Equal(t, icu, regexp2ActiveSubjectBytes.Load())
+	prepared, err := root.forSubject(prefix.String() + "x")
+	require.NoError(t, err)
+	defer prepared.release()
+	require.Equal(t, icu+128<<10+8*int64(len(root.expression)), regexp2ActiveSubjectBytes.Load())
+	require.Equal(t, schema, jsonSchemaRegexp2ActiveBytes.Load())
+	prepared.release()
+	require.Equal(t, icu, regexp2ActiveSubjectBytes.Load())
 }
 
 func TestJsonSchemaTier2PrefixBudget(t *testing.T) {

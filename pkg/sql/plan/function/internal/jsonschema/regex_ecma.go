@@ -502,23 +502,15 @@ func (p *ecmaParser) parseCharClass() (*regexNode, RegexStatus) {
 			p.pos++
 			return &regexNode{kind: rnCharClass, negated: negated, ccItems: items}, 0
 		}
-		// Check POSIX class [:name:] (verified supported in Linux libstdc++ std::regex).
-		if p.src[p.pos] == '[' && p.pos+1 < len(p.src) && p.src[p.pos+1] == ':' {
-			name, end, ok := p.tryParsePOSIXClass()
-			if ok {
-				p.pos = end
-				items = append(items, ccItem{kind: ccPOSIX, posix: name})
-				continue
-			}
-			// Invalid [:...:] inside class is a syntax error in std::regex.
-			return nil, RegexStatusSyntaxInvalid
-		}
 		first, st := p.parseClassAtom()
 		if st != 0 {
 			return nil, st
 		}
 		// Check range a-b
-		if first.kind == ccLit && p.pos+1 < len(p.src) && p.src[p.pos] == '-' && p.src[p.pos+1] != ']' {
+		if p.pos+1 < len(p.src) && p.src[p.pos] == '-' && p.src[p.pos+1] != ']' {
+			if first.kind != ccLit {
+				return nil, RegexStatusSyntaxInvalid
+			}
 			p.pos++ // skip '-'
 			second, st := p.parseClassAtom()
 			if st != 0 {
@@ -535,37 +527,20 @@ func (p *ecmaParser) parseCharClass() (*regexNode, RegexStatus) {
 	return nil, RegexStatusSyntaxInvalid
 }
 
-var validPOSIXClasses = map[string]struct{}{
-	"alnum":  {},
-	"alpha":  {},
-	"ascii":  {},
-	"blank":  {},
-	"cntrl":  {},
-	"digit":  {},
-	"graph":  {},
-	"lower":  {},
-	"print":  {},
-	"punct":  {},
-	"space":  {},
-	"upper":  {},
-	"word":   {},
-	"xdigit": {},
-}
-
-func (p *ecmaParser) tryParsePOSIXClass() (string, int, bool) {
-	// p.src[p.pos:p.pos+2] == "[:"
-	end := strings.Index(p.src[p.pos+2:], ":]")
-	if end < 0 {
-		return "", 0, false
-	}
-	name := p.src[p.pos+2 : p.pos+2+end]
-	if _, ok := validPOSIXClasses[name]; !ok {
-		return "", 0, false
-	}
-	return name, p.pos + 2 + end + 2, true
-}
-
 func (p *ecmaParser) parseClassAtom() (ccItem, RegexStatus) {
+	if strings.HasPrefix(p.src[p.pos:], "[:") {
+		name := p.src[p.pos+2:]
+		end := strings.Index(name, ":]")
+		if end < 0 {
+			return ccItem{}, RegexStatusSyntaxInvalid
+		}
+		ranges := posixClassRanges(name[:end])
+		if ranges == "" {
+			return ccItem{}, RegexStatusSyntaxInvalid
+		}
+		p.pos += end + 4
+		return ccItem{kind: ccPOSIX, posix: ranges}, 0
+	}
 	if p.src[p.pos] != '\\' {
 		r, size := utf8.DecodeRuneInString(p.src[p.pos:])
 		p.pos += size
@@ -764,9 +739,7 @@ func emitRE2CharClass(b *strings.Builder, n *regexNode) {
 		case ccShorthand:
 			emitShorthand(b, it.shorthand, true, false)
 		case ccPOSIX:
-			b.WriteString("[:")
 			b.WriteString(it.posix)
-			b.WriteString(":]")
 		}
 	}
 	b.WriteByte(']')
@@ -868,7 +841,7 @@ func emitRegexp2CharClass(b *strings.Builder, n *regexNode) {
 		case ccShorthand:
 			emitShorthand(b, it.shorthand, true, true)
 		case ccPOSIX:
-			b.WriteString(posixExpansionForRegexp2(it.posix))
+			b.WriteString(it.posix)
 		}
 	}
 	b.WriteByte(']')
@@ -975,19 +948,25 @@ func emitQuantifier(b *strings.Builder, n *regexNode) {
 	}
 }
 
-func posixExpansionForRegexp2(name string) string {
-	switch name {
+// libstdc++ regex_traits::lookup_classname folds ASCII case and supports
+// d, w and s. Resolve membership here so both engines see the same ranges,
+// including for aliases or names that Go's POSIX syntax does not recognize.
+func posixClassRanges(name string) string {
+	for i := 0; i < len(name); i++ {
+		if name[i] >= utf8.RuneSelf {
+			return ""
+		}
+	}
+	switch strings.ToLower(name) {
 	case "alnum":
 		return `0-9A-Za-z`
 	case "alpha":
 		return `A-Za-z`
-	case "ascii":
-		return `\x00-\x7F`
 	case "blank":
 		return `\t `
 	case "cntrl":
 		return `\x00-\x1F\x7F`
-	case "digit":
+	case "digit", "d":
 		return `0-9`
 	case "graph":
 		return `\x21-\x7E`
@@ -997,11 +976,11 @@ func posixExpansionForRegexp2(name string) string {
 		return `\x20-\x7E`
 	case "punct":
 		return `\x21-\x2F\x3A-\x40\x5B-\x60\x7B-\x7E`
-	case "space":
-		return `\t\n\v\f\r `
+	case "space", "s":
+		return `\x09-\x0D `
 	case "upper":
 		return `A-Z`
-	case "word":
+	case "w":
 		return `0-9A-Za-z_`
 	case "xdigit":
 		return `0-9A-Fa-f`

@@ -240,19 +240,22 @@ func (jsonSchemaRegexCompiler) CompileRegex(translated string, tier jsonschema.R
 			compileBytes += 128
 		}
 	}
-	_, code, release, err := regexp2PrepareExpressionWithOptions(
-		translated,
-		regexp2syntax.ECMAScript,
-		&jsonSchemaRegexp2ActiveBytes,
-		jsonSchemaRegexp2CNMaxBytes,
-		int64(compileBytes),
-	)
-	if err != nil {
-		// Scrub raw pattern text from compile errors (parser.go:64-66).
-		return nil, 0, moerr.NewInvalidArgNoCtx("json_schema_regex", "regular expression exceeds supported limits or cannot be compiled")
+	// Scrub raw pattern text from compile errors (parser.go:64-66).
+	compileError := func() error {
+		return moerr.NewInvalidArgNoCtx("json_schema_regex", "regular expression exceeds supported limits or cannot be compiled")
 	}
-	defer release()
-
+	if compileBytes > regexp2MaxEvaluationMemoryBytes {
+		return nil, 0, compileError()
+	}
+	reserved, err := acquireRegexp2BudgetFrom(&jsonSchemaRegexp2ActiveBytes, jsonSchemaRegexp2CNMaxBytes, int64(compileBytes))
+	if err != nil {
+		return nil, 0, compileError()
+	}
+	defer jsonSchemaRegexp2ActiveBytes.Add(-reserved)
+	_, code, err := parseRegexp2Expression(translated, regexp2syntax.ECMAScript)
+	if err != nil {
+		return nil, 0, compileError()
+	}
 	plan, err := newRegexp2EvaluationPlan(code)
 	if err != nil {
 		return nil, 0, err

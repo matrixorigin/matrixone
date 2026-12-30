@@ -2066,49 +2066,45 @@ func regexp2EstimatedMatcherBytes(patternBytes, expressionBytes int) int {
 func regexp2PrepareExpression(
 	expression string,
 ) (*regexp2syntax.RegexTree, *regexp2syntax.Code, func(), error) {
-	return regexp2PrepareExpressionWithOptions(
-		expression,
-		regexp2syntax.RE2,
-		&regexp2ActiveSubjectBytes,
-		regexp2MaxActiveSubjectBytes,
-		int64(64<<10)+int64(len(expression))*8,
-	)
-}
-
-func regexp2PrepareExpressionWithOptions(
-	expression string,
-	options regexp2syntax.RegexOptions,
-	counter *atomic.Int64,
-	limit, compileBudget int64,
-) (*regexp2syntax.RegexTree, *regexp2syntax.Code, func(), error) {
+	compileBudget := int64(64<<10) + int64(len(expression))*8
 	if compileBudget > int64(regexp2MaxEvaluationMemoryBytes) {
 		return nil, nil, nil, regexp2InvalidInputf("compiled regular expression exceeds the maximum supported evaluation size of %d bytes", regexp2MaxEvaluationMemoryBytes)
 	}
-	reserved, err := acquireRegexp2BudgetFrom(counter, limit, compileBudget)
+	reserved, err := acquireRegexp2SubjectBudget(0, compileBudget)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	release := func() {
 		if reserved != 0 {
-			counter.Add(-reserved)
+			regexp2ActiveSubjectBytes.Add(-reserved)
 			reserved = 0
 		}
 	}
-	tree, err := regexp2syntax.Parse(expression, options)
+	tree, code, err := parseRegexp2Expression(expression, regexp2syntax.RE2)
 	if err != nil {
-		release()
-		return nil, nil, nil, err
-	}
-	code, err := regexp2syntax.Write(tree)
-	if err != nil {
-		release()
-		return nil, nil, nil, err
-	}
-	if err := validateRegexp2CodeBudget(code); err != nil {
 		release()
 		return nil, nil, nil, err
 	}
 	return tree, code, release, nil
+}
+
+// Callers reserve their own compile budget before parsing. ICU keeps its
+// subject allowance through compilation, JSON Schema uses a separate pool.
+func parseRegexp2Expression(
+	expression string, options regexp2syntax.RegexOptions,
+) (*regexp2syntax.RegexTree, *regexp2syntax.Code, error) {
+	tree, err := regexp2syntax.Parse(expression, options)
+	if err != nil {
+		return nil, nil, err
+	}
+	code, err := regexp2syntax.Write(tree)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := validateRegexp2CodeBudget(code); err != nil {
+		return nil, nil, err
+	}
+	return tree, code, nil
 }
 
 func validateRegexp2CodeBudget(code *regexp2syntax.Code) error {
