@@ -1670,7 +1670,7 @@ func bindGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ pl
 	if source := crc32SourceColumn(sources); source != nil {
 		// COPY may have folded a different DEFAULT, so the old expression
 		// cannot be replayed verbatim in the temporary CREATE.
-		if err := preserveGeneratedJSONDecimalCasts(bindCtx, source.GetGeneratedCol().GetExpr(), genExpr); err != nil {
+		if err := preserveRetainedJSONDecimalCasts(bindCtx, source.GetGeneratedCol().GetExpr(), genExpr); err != nil {
 			return nil, err
 		}
 	}

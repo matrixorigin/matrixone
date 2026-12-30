@@ -173,6 +173,18 @@ func buildColumnAndConstraint(
 		if err != nil {
 			return nil, err
 		}
+		// CHANGE and MODIFY repeat the DEFAULT even for a rename or comment.
+		// Retarget the assignment without re-authoring the stored computation.
+		if unchanged.GetDefault() == nil && hasLegacyJSONDecimalCast(oldCol.Default.GetExpr()) {
+			for _, attr := range specNewColumn.Attributes {
+				if a, ok := attr.(*tree.AttributeDefault); ok && defaultAstExprEquals(ctx.GetContext(), oldCol.Default.OriginString, a.Expr) {
+					value := *oldCol.Default
+					value.NullAbility = getColumnNullAbility(specNewColumn)
+					value.Expr, err = convertedPersistedAssignment(ctx.GetContext(), value.Expr, colType)
+					return &value, err
+				}
+			}
+		}
 		return buildDefaultExprWithColumns(
 			ddlExpressionContext(ctx, ctx.GetContext()),
 			specNewColumn,

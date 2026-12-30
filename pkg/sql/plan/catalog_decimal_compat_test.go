@@ -875,3 +875,62 @@ func TestJSONDecimalAlterDefault(t *testing.T) {
 		})
 	}
 }
+
+// TableDefs serialized by main f2985ad0f6 before exact JSON decimal binding.
+func TestJSONDecimalRetainedClauses(t *testing.T) {
+	data, err := os.ReadFile("testdata/json_decimal_replay.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	for _, tc := range []struct{ fixture, clause, want string }{
+		{"dependent", "modify k bigint", "2.24"},
+		{"dependent", "change k n bigint", "default expression of column 'a' depends on it"},
+		{"check", "modify k bigint", "true"},
+		{"check", "change k n bigint", "true"},
+		{"default", "modify a decimal(16,2) default (cast(j as decimal(16,2))) comment 'price'", "1.24"},
+		{"default", "change a price decimal(22,2) default (cast(j as decimal(16,2)))", "1.24"},
+		{"default", "modify a decimal(16,2) default (cast(j as decimal(16,2)) + 1)", "2.23"},
+		{"check", "modify k bigint, drop check ck, add constraint ck check (cast(j as decimal(16,2)) = 1.23 and k > 0)", "true"},
+	} {
+		t.Run(tc.fixture+"/"+tc.clause, func(t *testing.T) {
+			source := new(pb.TableDef)
+			require.NoError(t, source.Unmarshal(fixtures[tc.fixture]))
+			mock := newCheckAlterOptimizer(t, source.Createsql)
+			mock.ctxt.tables[source.Name] = source
+			sql := "alter table prc algorithm=copy, " + tc.clause
+			if tc.fixture == "dependent" && tc.clause == "change k n bigint" {
+				_, err := runOneStmt(mock, t, sql)
+				require.ErrorContains(t, err, tc.want)
+				return
+			}
+			alter := mustPlan(t, mock, sql).GetDdl().GetAlterTable()
+			ctx, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, alter.CopyTableDef)
+			require.NoError(t, err)
+			mock.ctxt.SetContext(ctx)
+			rebuilt := mustPlan(t, mock, alter.CreateTmpTableSql).GetDdl().GetCreateTable().TableDef
+			proc := testutil.NewPlanProcess(t)
+			input := jsonDecimalInput(t, proc, `"1.234999999999999999"`)
+			if tc.fixture != "default" {
+				require.Equal(t, int32(types.T_int64), rebuilt.Cols[1].Typ.Id)
+				k := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				input.Vecs = append(input.Vecs, k)
+				require.NoError(t, vector.AppendFixed(k, int64(1), false, proc.Mp()))
+			}
+			var expr *pb.Expr
+			if tc.fixture == "check" {
+				expr = rebuilt.Checks[0].Check
+			} else {
+				expr = rebuilt.Cols[2].Default.Expr
+			}
+			exec := mustNewExecutor(t, proc, DeepCopyExpr(expr))
+			defer exec.Free()
+			out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+			require.NoError(t, err)
+			if tc.fixture == "check" {
+				require.Equal(t, tc.want, fmt.Sprint(vector.GetFixedAtWithTypeCheck[bool](out, 0)))
+			} else {
+				require.Equal(t, tc.want, formatDecimalResult(out))
+			}
+		})
+	}
+}

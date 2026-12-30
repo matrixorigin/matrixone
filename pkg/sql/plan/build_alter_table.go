@@ -2415,7 +2415,7 @@ func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, original, table
 		if err != nil {
 			return nil, err
 		}
-		if err := preserveGeneratedJSONDecimalCasts(ctx, col.GeneratedCol.Expr, genExpr); err != nil {
+		if err := preserveRetainedJSONDecimalCasts(ctx, col.GeneratedCol.Expr, genExpr); err != nil {
 			return nil, err
 		}
 		if !proto.Equal(col.GeneratedCol.Expr, genExpr) {

@@ -4272,7 +4272,11 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 							}
 							defaultDef = &copy
 						}
-						defaultValue, err = buildDefaultExprWithColumns(ddlExpressionContext(ctx, ctx.GetContext()), defaultDef, colType, ctx.GetProcess(), allColDefs, crc32CopyColumn(replay, colName))
+						source := crc32CopyColumn(replay, colName)
+						defaultValue, err = buildDefaultExprWithColumns(ddlExpressionContext(ctx, ctx.GetContext()), defaultDef, colType, ctx.GetProcess(), allColDefs, source)
+						if err == nil && source != nil {
+							err = preserveRetainedJSONDecimalCasts(ctx.GetContext(), source.GetDefault().GetExpr(), defaultValue.GetExpr())
+						}
 					}
 				}
 				if err != nil && isEnumPlanType(&colType) && moerr.IsMoErrCode(err, moerr.ErrInvalidDefault) {
@@ -5311,9 +5315,11 @@ func bindCheckDef(
 			return nil
 		}
 	}
+	var retainedCheck *plan.Expr
 	if replay := ddlReplayForTable(binding, tableDef.Name); replay != nil && replay.target != nil {
 		for _, check := range replay.target.Checks {
 			if strings.EqualFold(check.Name, checkName) {
+				retainedCheck = check.Check
 				generatedOrdinal = check.GeneratedNameOrdinal
 				// Raw catalog coordinates belong to the old schema. Only replay
 				// can preserve them after a reorder and verify input compatibility.
@@ -5406,6 +5412,9 @@ func bindCheckDef(
 		if err != nil {
 			return err
 		}
+	}
+	if err := preserveRetainedJSONDecimalCasts(binding, retainedCheck, checkExpr); err != nil {
+		return err
 	}
 	if name == "" {
 		name = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))

@@ -300,7 +300,7 @@ func hasLegacyJSONDecimalCast(expr *plan.Expr) bool {
 // (including DEFAULT values and remapped column positions), but carry each
 // historical conversion at its original location. A different tree shape
 // cannot safely identify which conversions have verified release provenance.
-func preserveGeneratedJSONDecimalCasts(ctx context.Context, source, bound *plan.Expr) error {
+func preserveRetainedJSONDecimalCasts(ctx context.Context, source, bound *plan.Expr) error {
 	if !hasLegacyJSONDecimalCast(source) {
 		return nil
 	}
@@ -328,7 +328,7 @@ func preserveGeneratedJSONDecimalCasts(ctx context.Context, source, bound *plan.
 		return true
 	}
 	if !restore(source, bound) {
-		return moerr.NewNotSupported(ctx, "cannot preserve historical JSON to DECIMAL conversion in generated column")
+		return moerr.NewNotSupported(ctx, "cannot preserve historical JSON to DECIMAL conversion in retained expression")
 	}
 	return nil
 }

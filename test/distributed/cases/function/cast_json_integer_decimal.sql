@@ -32,4 +32,8 @@ create table exact_defaults(j json, k int default 1, a decimal(16,2) as (cast(j 
 insert into exact_defaults(j) values ('"1.234999999999999999"');
 alter table exact_defaults algorithm=copy, rename column a to price, alter column k set default 2;
 select price from exact_defaults where price=3.23;
+create table copy_prices(j json, k int, price decimal(16,2) default (cast(j as decimal(16,2)) + k), constraint ck check (cast(j as decimal(16,2)) = 1.23 and k > 0));
+alter table copy_prices algorithm=copy, modify k bigint;
+insert into copy_prices(j,k) values ('"1.234999999999999999"',1);
+select price from copy_prices;
 drop database json_int_dec;
