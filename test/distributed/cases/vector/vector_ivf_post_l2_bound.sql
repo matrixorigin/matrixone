@@ -45,4 +45,20 @@ select id from (
 select id from (
     select id, g, l2_distance(v,'[0,0]') as d from docs where v is not null
 ) p where g=7 and d<cast('1.41421353816986083984375' as double) order by d limit 4;
+-- #36775: implicit F32 POST keeps IVF search. CPU lifts the bound, GPU retains DistRange.
+-- The embedded test checks the exact plan for each build. Score precision below targets the CPU BVT suite.
+-- @regex("Table Function on ivf_search",true)
+-- @regex("_ivf_f32_l2_score|DistRange:",true)
+explain select id, l2_distance(v,'[0,0]') as d from docs where g=7 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 4 by rank with option 'mode=post', 'nprobe=1';
+select id, d=l2_distance(cast(if(id=2,'[0.5,0]','[1,1]') as vecf32(2)),'[0,0]') as exact from (select id, l2_distance(v,'[0,0]') as d from docs where g=7 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 4 by rank with option 'mode=post', 'nprobe=1') p order by id;
+select id from docs where g=7 and l2_distance(v,'[0,0]')<cast('1.41421353816986083984375' as double) order by l2_distance(v,'[0,0]') limit 4 by rank with option 'mode=post', 'nprobe=1';
+-- Non-lifted bounded mode=post (large budget) must also project SQL F32-rounded distance.
+select id, d=l2_distance(cast(if(id=2,'[0.5,0]','[1,1]') as vecf32(2)),'[0,0]') as exact from (select id, l2_distance(v,'[0,0]') as d from docs where g=7 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 151 by rank with option 'mode=post', 'nprobe=1') p order by id;
+-- Explicit mode=post ignores INCLUDE columns and keeps the same build-specific bound handling.
+drop index iv on docs;
+create index iv using ivfflat on docs(v) lists=2 op_type 'vector_l2_ops' include(g) kmeans_train_percent=100;
+-- @regex("Table Function on ivf_search",true)
+-- @regex("_ivf_f32_l2_score|DistRange:",true)
+explain select id, l2_distance(v,'[0,0]') as d from docs where g=7 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 4 by rank with option 'mode=post', 'nprobe=1';
+select id, d=l2_distance(cast(if(id=2,'[0.5,0]','[1,1]') as vecf32(2)),'[0,0]') as exact from (select id, l2_distance(v,'[0,0]') as d from docs where g=7 and l2_distance(v,'[0,0]')<=cast('1.41421355' as double) order by d limit 4 by rank with option 'mode=post', 'nprobe=1') p order by id;
 drop database ivf_post_l2_bound;
