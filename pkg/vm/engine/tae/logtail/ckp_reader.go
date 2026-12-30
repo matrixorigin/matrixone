@@ -319,9 +319,7 @@ func (reader *CKPReader) ReadMeta(
 			)
 			// TODO new reader
 		} else {
-			reader.ckpDataObjectStats, err = readMeta(
-				ctx, reader.location, reader.mp, reader.fs,
-			)
+			reader.ckpDataObjectStats, err = readMeta(ctx, reader.location, reader.fs)
 			reader.ckpDataReader = newObjectReader(
 				ctx,
 				reader.ckpDataObjectStats,
@@ -437,39 +435,30 @@ func readMetaForV12WithTableID(
 	return
 }
 
+// readMetaBatch borrows the range index until release. Keep dictionary-coded
+// stats encoded: flattening a file's stats once per range can exceed 2 GiB.
 func readMetaBatch(
 	ctx context.Context,
 	location objectio.Location,
-	mp *mpool.MPool,
 	fs fileservice.FileService,
-) (metaBatch *batch.Batch, release func(), err error) {
-	bat := batch.NewWithVectors(len(ckputil.MetaAttrs))
-	if _, release, _, err = ioutil.LoadColumnsData(
-		ctx,
-		ckputil.MetaSeqnums,
-		ckputil.MetaTypes,
-		fs,
-		location,
-		bat,
-		mp,
-		0,
-	); err != nil {
-		return
+) (*batch.Batch, func(), error) {
+	vecs, release, err := ioutil.BorrowColumns(ctx, ckputil.MetaSeqnums, ckputil.MetaTypes, fs, location, 0)
+	if err != nil {
+		return nil, nil, err
 	}
-	metaBatch = bat
-	return
+	bat := &batch.Batch{Vecs: vecs}
+	bat.SetRowCount(vecs[0].Length())
+	return bat, release, nil
 }
 
 func readMeta(
 	ctx context.Context,
 	location objectio.Location,
-	mp *mpool.MPool,
 	fs fileservice.FileService,
-) (objects []objectio.ObjectStats, err error) {
-	var metaBatch *batch.Batch
-	var release func()
-	if metaBatch, release, err = readMetaBatch(ctx, location, mp, fs); err != nil {
-		return
+) ([]objectio.ObjectStats, error) {
+	metaBatch, release, err := readMetaBatch(ctx, location, fs)
+	if err != nil {
+		return nil, err
 	}
 	defer release()
 	return ckputil.ScanObjectStats(metaBatch), nil
