@@ -121,6 +121,28 @@ func TestCatalogSchemaResidency(t *testing.T) {
 	require.EqualValues(t, 2, cc.SchemaCacheStats().Decodes)
 }
 
+func TestReadColdTableByIDAfterReplacement(t *testing.T) {
+	cc, item, _ := newSchemaTestCatalog(t)
+	want := item.ref.hot.Load().planner
+	forceCold(t, cc)
+	at := schemaLookup(105).Ts
+	found := cc.GetTableByIdAndTime(7, 0, 9, at)
+	require.Same(t, item, found)
+
+	next := schemaLookup(110)
+	next.Id = 10
+	cc.setTableItem(&next, true)
+	require.Nil(t, cc.GetTableById(7, 8, 9))
+	require.Same(t, &next, cc.GetTableByName(7, 8, next.Name))
+	require.Zero(t, cc.SchemaCacheStats().Decodes)
+	read, err := cc.ReadTable(t.Context(), found, at)
+	require.NoError(t, err)
+	require.Equal(t, item.Id, read.Id)
+	require.Equal(t, at, read.Ts)
+	require.Equal(t, want, read.ReadPlanTableDef())
+	require.EqualValues(t, 1, cc.SchemaCacheStats().Decodes)
+}
+
 func TestCatalogSchemaColdHeader(t *testing.T) {
 	cc, _, cols := newSchemaTestCatalog(t)
 	header := schemaLookup(200)
@@ -310,8 +332,23 @@ func TestCatalogSchemaReplayAndRejection(t *testing.T) {
 	require.Nil(t, item.ref.image)
 }
 
+func TestCatalogBudgetSplit(t *testing.T) {
+	cc := NewCatalogWithSchemaCache(SchemaCacheConfig{MemoryBudget: 640 << 20})
+	t.Cleanup(cc.CloseSchemaCache)
+	cc.LoadAccountsOnDemand(nil, nil)
+	require.EqualValues(t, 320<<20, cc.accounts.limit)
+	require.EqualValues(t, 256<<20, cc.residency.high)
+	require.EqualValues(t, 192<<20, cc.residency.low)
+
+	uncapped := NewCatalogWithSchemaCache(SchemaCacheConfig{})
+	uncapped.LoadAccountsOnDemand(nil, nil)
+	require.Zero(t, uncapped.accounts.limit)
+	require.Nil(t, uncapped.residency)
+}
+
 func TestCatalogSchemaConstraintWeight(t *testing.T) {
-	cc := NewCatalogWithSchemaCache(SchemaCacheConfig{MemoryBudget: 1 << 20})
+	// Keep 1 MiB for decoded schemas so the constraint fits the single-item limit.
+	cc := NewCatalogWithSchemaCache(SchemaCacheConfig{MemoryBudget: 2 << 20})
 	t.Cleanup(cc.CloseSchemaCache)
 	_, item, cols := columnUpdateFixture(t, 1)
 	base := schemaWeight(item, cols)

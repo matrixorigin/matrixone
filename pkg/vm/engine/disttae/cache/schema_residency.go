@@ -24,8 +24,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 )
 
-// MemoryBudget is a soft target for eligible decoded definitions. Zero
-// preserves the ordinary catalog without allocating per-version references.
+// MemoryBudget is split between account metadata and decoded definitions.
+// Zero disables both eviction policies, not loading on demand.
 type SchemaCacheConfig struct {
 	MemoryBudget toml.ByteSize `toml:"memory-budget"`
 }
@@ -40,7 +40,9 @@ func (c SchemaCacheConfig) Validate() error {
 func NewCatalogWithSchemaCache(cfg SchemaCacheConfig) *CatalogCache {
 	cc := NewCatalog()
 	if cfg.MemoryBudget != 0 && cfg.Validate() == nil {
-		budget := int64(cfg.MemoryBudget)
+		// Half of the budget is for the accounts, and half for decoded definitions.
+		budget := int64(cfg.MemoryBudget) / 2
+		cc.accountBudget = budget
 		const concurrency = 4
 		cc.residency = &schemaResidency{
 			high: budget / 5 * 4, low: budget / 5 * 3,
