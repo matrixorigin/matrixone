@@ -2600,60 +2600,56 @@ class Client(BaseMatrixOneClient):
             idx_embedding_ivf (ivfflat) - centroids: __mo_index_secondary_...
             idx_embedding_ivf (ivfflat) - entries: __mo_index_secondary_...
         """
-        # Query to get all index information
+        # Keep each column in its own row: a quoted name can contain ", ".
         sql = """
             SELECT
+                mo_indexes.id,
                 mo_indexes.name AS index_name,
                 mo_indexes.type AS index_type,
                 mo_indexes.algo AS algo,
                 mo_indexes.algo_table_type AS algo_table_type,
                 mo_indexes.index_table_name AS physical_table_name,
-                GROUP_CONCAT(mo_indexes.column_name ORDER BY mo_indexes.ordinal_position SEPARATOR ', ') AS columns,
-                mo_indexes.algo_params AS algo_params,
+                mo_indexes.column_name,
+                mo_indexes.algo_params AS algo_params
+            FROM mo_catalog.mo_indexes
+            JOIN mo_catalog.mo_tables ON mo_indexes.table_id = mo_tables.rel_id
+            WHERE (mo_tables.relname = ? OR
+                   (@@lower_case_table_names <> 0 AND LOWER(mo_tables.relname) = LOWER(?)))
+              AND (mo_tables.reldatabase = COALESCE(?, DATABASE()) OR
+                   (@@lower_case_table_names <> 0 AND
+                    LOWER(mo_tables.reldatabase) = LOWER(COALESCE(?, DATABASE()))))
+              AND mo_tables.account_id = CURRENT_ACCOUNT_ID()
+              AND mo_indexes.type != 'PRIMARY'
+              AND mo_indexes.index_table_name IS NOT NULL
+            ORDER BY
+                mo_indexes.name,
                 CASE mo_indexes.algo_table_type
                     WHEN 'metadata' THEN 1
                     WHEN 'centroids' THEN 2
                     WHEN 'entries' THEN 3
                     ELSE 4
-                END AS sort_order
-            FROM mo_catalog.mo_indexes
-            JOIN mo_catalog.mo_tables ON mo_indexes.table_id = mo_tables.rel_id
-            WHERE mo_tables.relname = ?
-              AND mo_tables.reldatabase = COALESCE(?, DATABASE())
-              AND mo_tables.account_id = CURRENT_ACCOUNT_ID()
-              AND mo_indexes.type != 'PRIMARY'
-              AND mo_indexes.index_table_name IS NOT NULL
-            GROUP BY
-                mo_indexes.name,
-                mo_indexes.type,
-                mo_indexes.algo,
-                mo_indexes.algo_table_type,
-                mo_indexes.index_table_name,
-                mo_indexes.algo_params
-            ORDER BY
-                mo_indexes.name,
-                sort_order
+                END,
+                mo_indexes.id,
+                mo_indexes.ordinal_position
         """
 
-        result = self.execute(sql, (table_name, database_name))
-        rows = result.fetchall()
-
-        # Convert to list of dictionaries
-        indexes = []
-        for row in rows:
-            indexes.append(
-                {
-                    'index_name': row[0],
-                    'index_type': row[1],
-                    'algo': row[2] if row[2] else None,
-                    'algo_table_type': row[3] if row[3] else None,
-                    'physical_table_name': row[4],
-                    'columns': row[5].split(', ') if row[5] else [],
-                    'algo_params': row[6] if row[6] else None,
+        result = self.execute(sql, (table_name, table_name, database_name, database_name))
+        indexes = {}
+        for index_id, name, kind, algo, table_type, physical, column, params in result.fetchall():
+            key = (index_id, physical)
+            if key not in indexes:
+                indexes[key] = {
+                    'index_name': name,
+                    'index_type': kind,
+                    'algo': algo or None,
+                    'algo_table_type': table_type or None,
+                    'physical_table_name': physical,
+                    'columns': [],
+                    'algo_params': params or None,
                 }
-            )
+            indexes[key]['columns'].append(column)
 
-        return indexes
+        return list(indexes.values())
 
     def verify_table_index_counts(self, table_name: str) -> int:
         """
