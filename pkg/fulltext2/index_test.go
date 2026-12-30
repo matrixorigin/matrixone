@@ -128,7 +128,7 @@ func TestIndexResolveEqualRecencyTailBeatsBase(t *testing.T) {
 	tail := buildSeg(t, "tail-101", 101, []Doc{
 		{int64(1), []byte("alpha fresh")},
 	})
-	tail.isTail = true
+	base.isStoredBase = true
 
 	// pk 2 deleted at equal recency 101; pk 1 updated at equal recency 101.
 	idx := NewIndex([]*Segment{base, tail}, map[any]int64{normalizeKey(int64(2)): 101})
@@ -154,10 +154,15 @@ func TestIndexResolveEqualRecencyTailBeatsBase(t *testing.T) {
 	reinsert := buildSeg(t, "tail-102", 102, []Doc{
 		{int64(2), []byte("beta reborn")},
 	})
-	reinsert.isTail = true
 	idx2 := NewIndex([]*Segment{base, tail, reinsert}, map[any]int64{normalizeKey(int64(2)): 101})
 	require.Equal(t, int64(3), idx2.NumDocs())
 	require.Equal(t, []any{int64(2)}, iquery(t, idx2, "reborn"))
+
+	// An equal-recency delete must not erase a tail reinsertion, even if
+	// segment order changes.
+	reversed := NewIndex([]*Segment{tail, base}, map[any]int64{int64(1): 101})
+	require.Equal(t, []any{int64(1)}, iquery(t, reversed, "fresh"))
+	require.Empty(t, iquery(t, reversed, "stale"))
 
 	// Later tail delete (102) still shadows an earlier tail upsert (101).
 	idx3 := NewIndex([]*Segment{base, tail}, map[any]int64{normalizeKey(int64(1)): 102})

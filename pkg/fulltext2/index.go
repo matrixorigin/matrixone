@@ -119,7 +119,7 @@ func (idx *Index) resolve(deleteSet map[any]int64) {
 				continue
 			}
 			if cur, ok := top[key]; !ok || cand.rec > cur.rec ||
-				(cand.rec == cur.rec && seg.isTail && !idx.segments[cur.loc.si].isTail) {
+				(cand.rec == cur.rec && cand.rec > 0 && !seg.isStoredBase && idx.segments[cur.loc.si].isStoredBase) {
 				top[key] = cand
 			}
 		}
@@ -157,7 +157,7 @@ func (idx *Index) resolve(deleteSet map[any]int64) {
 	}
 	for key, b := range top {
 		if d, ok := deletes[key]; ok &&
-			(b.rec < d || (b.rec == d && d > 0 && !idx.segments[b.loc.si].isTail)) {
+			(b.rec < d || (b.rec == d && d > 0 && idx.segments[b.loc.si].isStoredBase)) {
 			continue // shadowed by a later or concurrent tail delete
 		}
 		markLive(b)
