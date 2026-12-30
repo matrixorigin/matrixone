@@ -662,7 +662,7 @@ func visitGCCheckpoint(
 		if err := reader.ReadMeta(ctx); err != nil {
 			return err
 		}
-		reader.visitFiles(visit)
+		reader.ForEachFile(visit)
 		if !replayCatalog {
 			return nil
 		}

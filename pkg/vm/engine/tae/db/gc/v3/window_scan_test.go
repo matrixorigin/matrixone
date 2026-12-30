@@ -837,6 +837,7 @@ func TestCheckpointReplayCatalogFallback(t *testing.T) {
 }
 
 type compactedScanRunner struct {
+	cat *catalog.Catalog
 	*scanCheckpointRunner
 	compacted, global *checkpoint.CheckpointEntry
 }
@@ -844,10 +845,12 @@ type compactedScanRunner struct {
 func (r *compactedScanRunner) GetCompacted() *checkpoint.CheckpointEntry        { return r.compacted }
 func (r *compactedScanRunner) MaxGlobalCheckpoint() *checkpoint.CheckpointEntry { return r.global }
 
-func (*compactedScanRunner) GetCatalog() *catalog.Catalog {
-	cat := catalog.MockCatalog(nil)
-	cat.SetUsageMemo(logtail.NewTNUsageMemo(cat))
-	return cat
+func (r *compactedScanRunner) GetCatalog() *catalog.Catalog {
+	if r.cat == nil {
+		r.cat = catalog.MockCatalog(nil)
+		r.cat.SetUsageMemo(logtail.NewTNUsageMemo(r.cat))
+	}
+	return r.cat
 }
 
 func TestCheckpointReplayRejectsMixedUpgrade(t *testing.T) {
@@ -1802,4 +1805,112 @@ func TestPITRReclaimsProtectedObjectAfterExpiry(t *testing.T) {
 	collect(50, 26)
 	_, err = fs.StatFile(ctx, path)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%s still present after expiry: %v", path, err)
+}
+
+func TestReplaySnapshotUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		seed    uint64
+		through int64
+		orphan  bool
+	}{
+		{name: "no window"},
+		{name: "orphaned catalog", seed: 2 << 20, orphan: true},
+		{name: "cold", through: 10},
+		{name: "warm", seed: 2 << 20, through: 10},
+		{name: "partial then retry", seed: 2 << 20, through: 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := fileservice.NewMemoryFS("gc-usage", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			id := objectio.NewObjectid()
+			stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+			require.NoError(t, objectio.SetObjectStatsSize(stats, 1<<20))
+			entry := writeCatalogEntries(t, fs, mp, 0, 10,
+				scanCatalogEntry{stats: writeCatalogObject(t, fs, mp, 1030, "t", 1, nil, 0), kind: ckputil.ObjectType_Data},
+				scanCatalogEntry{table: 1030, stats: *stats, kind: ckputil.ObjectType_Data, drop: types.BuildTS(8, 0)})
+			compact := checkpoint.NewCheckpointEntry("", entry.GetStart(), entry.GetEnd(), checkpoint.ET_Compacted)
+			compact.SetLocation(entry.GetLocation(), entry.GetLocation())
+			runner := &compactedScanRunner{scanCheckpointRunner: &scanCheckpointRunner{}, compacted: compact}
+			memo := runner.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo)
+			if tc.seed != 0 {
+				memo.GetCache().SetOrReplace(logtail.UsageData{TblId: 1030, DbId: 2, SnapshotSize: tc.seed})
+			}
+			size := func() uint64 {
+				_, n, _ := memo.GatherAccountSize(0)
+				return n
+			}
+			if tc.through != 0 {
+				window := NewGCWindow(mp, fs)
+				window.tsRange.end = types.BuildTS(tc.through, 0)
+				window.scanRange = gcScanRange{entry.GetStart(), window.tsRange.end}
+				_, err = window.writeMetaForRemainings(ctx, nil)
+				require.NoError(t, err)
+				window.Close()
+			} else if tc.orphan {
+				meta := logtail.NewSnapshotMeta()
+				start, end := entry.GetStart(), entry.GetEnd()
+				_, err = meta.SaveMeta(ioutil.MakeGCFullName(ioutil.EncodeSnapshotMetadataName(start, end)), fs)
+				require.NoError(t, err)
+				_, err = meta.SaveTableInfo(ioutil.MakeGCFullName(ioutil.EncodeAcctMetadataName(start, end)), fs)
+				require.NoError(t, err)
+			}
+			restart := func() *checkpointCleaner {
+				t.Helper()
+				c := NewCheckpointCleaner(ctx, "gc-usage", fs, nil, runner, WithMaxScanCheckpointCount(1)).(*checkpointCleaner)
+				c.mp = mp
+				require.NoError(t, c.SetBackupProtection(types.BuildTS(5, 0)))
+				require.NoError(t, c.Replay(ctx))
+				return c
+			}
+			c := restart()
+			defer c.Stop()
+			require.False(t, c.catalogCaughtUpLocked())
+			require.Equal(t, tc.seed, size())
+			buffer := MakeGCWindowBuffer(mpool.MB)
+			defer buffer.Close(mp)
+			require.False(t, scanBatch(t, c, buffer, nil))
+			partial := tc.through > compact.GetEnd().Physical()
+			if partial {
+				require.False(t, c.catalogCaughtUpLocked())
+				require.Equal(t, tc.seed, size())
+			} else {
+				require.Equal(t, uint64(1<<20), size())
+				if tc.through == 0 {
+					return
+				}
+			}
+
+			// A compacted checkpoint cannot prove absence. Only a subsequent
+			// incremental supplies the scan proof for the next restart.
+			runner.entries = []*checkpoint.CheckpointEntry{writeCatalogCheckpoint(t, fs, mp, 10, 20, 1040)}
+			allow := func(*checkpoint.CheckpointEntry) bool { return true }
+			injected := errors.New("compacted usage read failed")
+			c.fs = &scanFailureFS{FileService: fs, readPath: compact.GetLocation().Name().String(), failure: injected}
+			c.mutation.Lock()
+			err, gc := c.tryScanLocked(ctx, buffer, allow)
+			c.mutation.Unlock()
+			require.Equal(t, types.BuildTS(20, 0), c.GetScanWaterMark().GetEnd())
+			if partial {
+				require.ErrorIs(t, err, injected)
+				require.False(t, gc)
+				require.Equal(t, tc.seed, size())
+				c.fs = fs
+				scanBatch(t, c, buffer, allow) // No new checkpoint or merge.
+			} else {
+				require.NoError(t, err, "ordinary scans must not reread the compacted checkpoint")
+			}
+			require.Equal(t, uint64(1<<20), size())
+
+			memo.GetCache().ClearForUpdate()
+			restored := restart()
+			defer restored.Stop()
+			require.True(t, restored.catalogCaughtUpLocked())
+			require.Equal(t, uint64(1<<20), size())
+		})
+	}
 }

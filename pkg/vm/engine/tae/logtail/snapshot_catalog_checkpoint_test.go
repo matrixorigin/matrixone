@@ -52,21 +52,16 @@ func (r *catalogCheckpointReader) Read(_ context.Context, b *batch.Batch, mp *mp
 		return true, nil
 	}
 	r.done = true
+	packer := types.NewPacker()
+	defer packer.Close()
 	for i, stats := range []objectio.ObjectStats{r.data, r.tombstone} {
 		kind := ckputil.ObjectType_Data
 		if i == 1 {
 			kind = ckputil.ObjectType_Tombstone
 		}
-		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_Accout_Idx], uint32(0), false, mp))
-		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_DB_Idx], uint64(catalog.MO_CATALOG_ID), false, mp))
-		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_Table_Idx], uint64(catalog.MO_TABLES_ID), false, mp))
-		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_ObjectType_Idx], kind, false, mp))
-		require.NoError(r.t, vector.AppendBytes(b.Vecs[ckputil.TableObjectsAttr_ID_Idx], stats[:], false, mp))
-		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_CreateTS_Idx], types.BuildTS(1, 0), false, mp))
-		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_DeleteTS_Idx], r.drop, false, mp))
+		require.NoError(r.t, appendValToBatch(0, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID, kind, stats, types.BuildTS(1, 0), r.drop, packer, b, mp))
 		require.NoError(r.t, vector.AppendFixed(b.Vecs[ckputil.TableObjectsAttr_PhysicalAddr_Idx], types.Rowid{}, false, mp))
 	}
-	b.SetRowCount(2)
 	return false, nil
 }
 
