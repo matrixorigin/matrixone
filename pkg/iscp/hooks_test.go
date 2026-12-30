@@ -89,7 +89,7 @@ func snapshotHooks() func() {
 	}
 }
 
-// stubHooks is a no-op Hooks implementation used by registry tests.
+// stubHooks is a no-op Hooks implementation for tests that do not execute SQL.
 type stubHooks struct{}
 
 func (stubHooks) NewSqlWriter(JobID, *ConsumerInfo, *plan.TableDef, []*plan.IndexDef) (IndexSqlWriter, error) {
