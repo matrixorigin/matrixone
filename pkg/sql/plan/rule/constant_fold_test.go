@@ -63,6 +63,39 @@ func TestGetConstantValue2AppendsEnumLiteralWithEnumWidth(t *testing.T) {
 	require.Equal(t, []types.Enum{0, 1, 3}, vector.MustFixedColNoTypeCheck[types.Enum](vec))
 }
 
+func TestConstantFoldVectorListWithNaN(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for oid, nan := range map[types.T][]byte{
+		types.T_array_float32: types.ArrayToBytes([]float32{float32(math.NaN()), 0}),
+		types.T_array_float64: types.ArrayToBytes([]float64{math.NaN(), 0}),
+		types.T_array_float16: types.ArrayToBytes([]types.Float16{0x7e01, 0}),
+		types.T_array_bf16:    types.ArrayToBytes([]types.BF16{0x7fc1, 0}),
+	} {
+		t.Run(oid.String(), func(t *testing.T) {
+			typ := plan.Type{Id: int32(oid), Width: 2}
+			zero := make([]byte, len(nan))
+			fold := func(a, b []byte) *plan.LiteralVec {
+				items := []*plan.Expr{
+					plan.NewLiteralExpr(typ, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: string(a)}}),
+					plan.NewLiteralExpr(typ, &plan.Literal{Value: &plan.Literal_VecVal{VecVal: string(b)}}),
+				}
+				list := &plan.Expr{Typ: typ, Expr: &plan.Expr_List{List: &plan.ExprList{List: items}}}
+				packed := NewConstantFold(false).constantFold(list, proc).GetVec()
+				require.NotNil(t, packed)
+				return packed
+			}
+			require.Equal(t, int32(1), fold(zero, zero).Len)
+			for _, packed := range []*plan.LiteralVec{fold(nan, zero), fold(zero, nan)} {
+				vec := vector.NewVec(types.New(oid, 2, 0), proc.Mp())
+				defer vec.Free(proc.Mp())
+				require.NoError(t, vec.UnmarshalBinary(packed.Data))
+				require.Equal(t, 2, vec.Length())
+				require.Contains(t, [][]byte{vec.GetBytesAt(0), vec.GetBytesAt(1)}, zero)
+			}
+		})
+	}
+}
+
 func TestConstantFoldRuleRetainsStandaloneInterval(t *testing.T) {
 	expr := &plan.Expr{
 		Typ: plan.Type{Id: int32(types.T_interval)},

@@ -631,12 +631,37 @@ id
 3
 4
 5
+select id from vec_pred where v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) and v = cast('[1,-0]' as vecf32(2)) order by id;
+id
+3
+4
+select id from vec_pred where v = cast('[1,0]' as vecf32(2)) and v in (cast('[1,-0]' as vecf32(2)), cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2))) order by id;
+id
+3
+4
+select id from vec_pred where v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) and v in (cast('[1,-0]' as vecf32(2)), cast('[2,1]' as vecf32(2))) order by id;
+id
+3
+4
+select id from vec_pred where v = cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)) or v = cast('[1,0]' as vecf32(2)) order by id;
+id
+3
+4
+select id from vec_pred where v not in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) order by id;
+id
+1
+2
 delete from vec_pred where v = cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)) or v = cast('[2,1]' as vecf32(2));
 select id from vec_pred order by id;
 id
 1
 3
 4
+5
+delete from vec_pred where v in (cast(cast(unhex('0200c07f00000000') as blob) as vecf32(2)), cast('[1,0]' as vecf32(2))) and v = cast('[1,-0]' as vecf32(2));
+select id from vec_pred order by id;
+id
+1
 5
 drop table vec_pred;
 drop database vecdb;
