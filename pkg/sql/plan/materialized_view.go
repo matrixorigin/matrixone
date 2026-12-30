@@ -349,6 +349,11 @@ func materializedViewIncrementalUnsupportedSourceReason(
 				if types.T(col.Typ.Id) == types.T_enum {
 					return "MV_FAST_UNSUPPORTED_ENUM_SOURCE_TYPE"
 				}
+				// SET bitmaps in delta VALUES have no member list. Comparing
+				// them as unsigned integers can change which rows match.
+				if isSetPlanType(&col.Typ) {
+					return "MV_FAST_UNSUPPORTED_SET_SOURCE_TYPE"
+				}
 				if !materializedViewIncrementalGroupTypeSupported(col.Typ) && !types.T(col.Typ.Id).IsFloat() {
 					return "MV_FAST_UNSUPPORTED_SOURCE_COLLATION"
 				}

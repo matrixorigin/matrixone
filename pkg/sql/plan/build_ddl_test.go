@@ -3346,6 +3346,37 @@ func TestMaterializedViewIncrementalRejectsEnumSource(t *testing.T) {
 	require.NotEmpty(t, controlMV.Incremental)
 }
 
+func TestMaterializedViewIncrementalSetComparison(t *testing.T) {
+	mock := newTestOptimizer(t)
+	for _, def := range mock.ctxt.tables {
+		def.DbName = "tpch"
+		def.DbId = 1
+	}
+	nation := mock.ctxt.tables["nation"]
+	lhs := FindColumn(nation.Cols, "n_name")
+	rhs := FindColumn(nation.Cols, "n_comment")
+	lhs.Typ = Type{Id: int32(types.T_uint64), Enumvalues: "a,b"}
+	rhs.Typ = Type{Id: int32(types.T_uint64), Enumvalues: "b,a"}
+	query := " as select n_regionkey k, count(*) n from nation where n_name = n_comment group by n_regionkey"
+	_, err := runOneStmt(mock, t, "create materialized view mv refresh fast on change"+query)
+	require.ErrorContains(t, err, "MV_FAST_UNSUPPORTED_SET_SOURCE_TYPE")
+	p, err := runOneStmt(mock, t, "create materialized view mv refresh force on change"+query)
+	require.NoError(t, err)
+	def := p.GetDdl().GetCreateView().GetTableDef()
+	mv, err := mvdefinition.Decode(mvdefinition.PropertyValue(def, mvdefinition.Property), false)
+	require.NoError(t, err)
+	require.Empty(t, mv.Incremental)
+
+	lhs.Typ.Enumvalues = ""
+	rhs.Typ.Enumvalues = ""
+	p, err = runOneStmt(mock, t, "create materialized view mv refresh fast on change"+query)
+	require.NoError(t, err)
+	def = p.GetDdl().GetCreateView().GetTableDef()
+	mv, err = mvdefinition.Decode(mvdefinition.PropertyValue(def, mvdefinition.Property), false)
+	require.NoError(t, err)
+	require.NotEmpty(t, mv.Incremental)
+}
+
 func TestMaterializedViewIncrementalRejectsPartitionedSource(t *testing.T) {
 	mock := newTestOptimizer(t)
 	for _, def := range mock.ctxt.tables {
