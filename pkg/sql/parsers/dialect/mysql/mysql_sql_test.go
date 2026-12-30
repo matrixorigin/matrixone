@@ -1935,6 +1935,30 @@ func TestTableOptionAutoIncrementUint64Boundaries(t *testing.T) {
 	}
 }
 
+func TestNestedOuterJoin(t *testing.T) {
+	const nested = "select * from t1 left join t2 left join t3 on t2.a = t3.a on t1.a = t3.a"
+	const grouped = "select * from t1 left join (t2 left join t3 on t2.a = t3.a) on t1.a = t3.a"
+	stmt := mustParseStatement(t, t.Context(), nested)
+	defer stmt.Free()
+	want := mustParseStatement(t, t.Context(), grouped)
+	defer want.Free()
+
+	root := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.Equal(t, tree.JOIN_TYPE_LEFT, root.JoinType)
+	require.IsType(t, &tree.JoinTableExpr{}, root.Right)
+	require.Equal(t, tree.JOIN_TYPE_LEFT, root.Right.(*tree.JoinTableExpr).JoinType)
+	require.Equal(t, want.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0], root)
+	require.Equal(t, grouped, tree.String(stmt, dialect.MYSQL))
+
+	// A condition before the next JOIN closes the first join on the left.
+	const chain = "select * from t1 left join t2 on t1.a = t2.a left join t3 on t2.a = t3.a"
+	chained := mustParseStatement(t, t.Context(), chain)
+	defer chained.Free()
+	join := chained.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.IsType(t, &tree.JoinTableExpr{}, join.Left)
+	require.Equal(t, chain, tree.String(chained, dialect.MYSQL))
+}
+
 func TestOuterJoinRequiresCondition(t *testing.T) {
 	for _, sql := range []string{
 		"select * from t1 left join t2",
@@ -1944,6 +1968,7 @@ func TestOuterJoinRequiresCondition(t *testing.T) {
 		"select * from t1 full join t2",
 		"select * from t1 full outer join t2 limit 1",
 		"select * from t1 left join t2 join t3",
+		"select * from t1 left join t2 left join t3 on t2.a = t3.a",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			_, err := ParseOne(context.Background(), sql, 1)
