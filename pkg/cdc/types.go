@@ -86,9 +86,10 @@ type WatermarkUpdater interface {
 // writer validate that claim once per task generation instead of once per
 // table.
 type OwnerFence struct {
-	check      func(context.Context) error
-	generation time.Time
-	sequence   uint64
+	check           func(context.Context) error
+	checkCheckpoint func(context.Context) error
+	generation      time.Time
+	sequence        uint64
 }
 
 var ownerFenceSequence atomic.Uint64
@@ -176,11 +177,25 @@ func NewOwnerFenceForGeneration(
 	}
 }
 
+// NewDrainingOwnerFence separates authority for new target effects from
+// authority to checkpoint work completed by this same generation.
+func NewDrainingOwnerFence(generation time.Time, check func(context.Context, bool) error) *OwnerFence {
+	if check == nil {
+		return nil
+	}
+	f := NewOwnerFenceForGeneration(generation, func(ctx context.Context) error { return check(ctx, false) })
+	f.checkCheckpoint = func(ctx context.Context) error { return check(ctx, true) }
+	return f
+}
+
 func (f *OwnerFence) Check(ctx context.Context) error {
 	if f == nil || f.check == nil {
 		return nil
 	}
-	err := f.check(ctx)
+	return classifyOwnerFenceError(f.check(ctx))
+}
+
+func classifyOwnerFenceError(err error) error {
 	if err == nil || IsOwnerFenceLostError(err) || IsRetryableOwnerFenceError(err) {
 		return err
 	}

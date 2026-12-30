@@ -1052,6 +1052,44 @@ func TestWatermarkUpdater_ForceFlushRetryIntegration(t *testing.T) {
 	require.False(t, opened)
 }
 
+func TestReaderCleanupPreservesCheckpointForPauseRetry(t *testing.T) {
+	ctx := context.Background()
+	updater := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{failRemaining: 1}, WithCronJobInterval(time.Hour))
+	require.NoError(t, updater.Start(ctx))
+	defer updater.Stop()
+	key := WatermarkKey{AccountId: 1, TaskId: "task", DBName: "db", TableName: "ev"}
+	ts := types.BuildTS(200, 1)
+	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &key, &ts))
+	require.Error(t, updater.RemoveCachedWM(ctx, &key, WatermarkCleanupAll))
+	require.NoError(t, updater.ForceFlush(ctx))
+	actual, err := updater.GetFromCache(ctx, &key)
+	require.NoError(t, err)
+	require.Equal(t, ts, actual)
+}
+
+func TestFlushPausedTaskChecksSkippedTable(t *testing.T) {
+	ctx := t.Context()
+	updater := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{}, WithCronJobInterval(time.Hour))
+	require.NoError(t, updater.Start(ctx))
+	defer updater.Stop()
+	paused := WatermarkKey{AccountId: 1, TaskId: "paused", DBName: "db", TableName: "ev"}
+	other := WatermarkKey{AccountId: 1, TaskId: "running", DBName: "db", TableName: "ev"}
+	ts := types.BuildTS(200, 1)
+	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &paused, &ts))
+	updater.Lock()
+	updater.commitCircuitOpen[paused] = time.Now()
+	updater.Unlock()
+	// The shared SQL batch succeeds for the running table on both calls.
+	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &other, &ts))
+	require.NoError(t, updater.FlushPausedTask(ctx, other.TaskId))
+	require.NoError(t, updater.UpdateWatermarkOnly(ctx, &other, &ts))
+	require.Error(t, updater.FlushPausedTask(ctx, paused.TaskId))
+	updater.Lock()
+	delete(updater.commitCircuitOpen, paused)
+	updater.Unlock()
+	require.NoError(t, updater.FlushPausedTask(ctx, paused.TaskId))
+}
+
 func TestWatermarkUpdater_ForceFlushCircuitBreakerIntegration(t *testing.T) {
 	exec := &retryableMockExecutor{failRemaining: watermarkCommitMaxRetries}
 	var syncOption UpdateOption = func(u *CDCWatermarkUpdater) {

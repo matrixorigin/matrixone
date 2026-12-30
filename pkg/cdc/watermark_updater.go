@@ -557,6 +557,15 @@ func (u *CDCWatermarkUpdater) onJobs(jobs ...any) {
 			u.committingErrMsgBuffer = append(u.committingErrMsgBuffer, job)
 		case JT_CDC_RemoveCachedWM:
 			u.Lock()
+			// A failed or circuit-skipped flush can leave this stream's
+			// checkpoint pending. Keep it available to the final pause barrier.
+			_, buffered := u.cacheUncommitted[*job.Key]
+			_, committing := u.cacheCommitting[*job.Key]
+			if buffered || committing {
+				u.Unlock()
+				job.DoneWithErr(moerr.NewInternalErrorf(job.ctx, "CDC checkpoint pending for %s", job.Key))
+				continue
+			}
 			keepDiagnostic := job.CleanupMode == WatermarkCleanupKeepDiagnostic
 			var inCommitted bool
 			if keepDiagnostic {
@@ -779,7 +788,7 @@ func (u *CDCWatermarkUpdater) persistBatchUpdateWM() (errMsg string, err error) 
 	retryKeys := make(map[WatermarkKey]struct{})
 	var fenceCheckErr error
 	for fence, keys := range fencedKeys {
-		if fenceErr := u.checkOwnerFence(u.lifecycle.ctx, fence); fenceErr != nil {
+		if fenceErr := u.checkCheckpointFence(u.lifecycle.ctx, fence); fenceErr != nil {
 			if IsOwnerFenceLostError(fenceErr) {
 				staleKeys = append(staleKeys, keys...)
 				logutil.Warn(
@@ -2162,8 +2171,6 @@ func (u *CDCWatermarkUpdater) UpdateWatermarkOnly(
 	if _, deleted := u.deletedTasks.Load(key.TaskId); deleted {
 		return nil
 	}
-	// FIX: Check if this task is paused
-	// If paused, reject watermark updates to prevent data loss on resume
 	if pauseTime, paused := u.pausedTasks.Load(key.TaskId); paused {
 		logutil.Debug(
 			"cdc.watermark.update_blocked_by_pause",
@@ -2177,6 +2184,12 @@ func (u *CDCWatermarkUpdater) UpdateWatermarkOnly(
 		return nil
 	}
 
+	return u.updateConfirmedWatermark(ctx, key, watermark)
+}
+
+// updateConfirmedWatermark also admits an acknowledged target commit during
+// pause. Deletion and superseding owner generations fence every caller.
+func (u *CDCWatermarkUpdater) updateConfirmedWatermark(ctx context.Context, key *WatermarkKey, watermark *types.TS) error {
 	u.Lock()
 	defer u.Unlock()
 	if _, deleted := u.deletedTasks.Load(key.TaskId); deleted {
@@ -2536,6 +2549,24 @@ func (u *CDCWatermarkUpdater) ForceFlush(ctx context.Context) (err error) {
 	}
 	err = job.WaitDoneContext(ctx).Err
 	return
+}
+
+// FlushPausedTask is called after the task's readers have joined. A shared
+// flush can complete another table while this task's circuit is still open.
+func (u *CDCWatermarkUpdater) FlushPausedTask(ctx context.Context, taskID string) error {
+	if err := u.ForceFlush(ctx); err != nil {
+		return err
+	}
+	u.RLock()
+	defer u.RUnlock()
+	for _, pending := range []map[WatermarkKey]types.TS{u.cacheUncommitted, u.cacheCommitting} {
+		for key := range pending {
+			if key.TaskId == taskID {
+				return moerr.NewInternalErrorf(ctx, "CDC checkpoint pending for %s", key.String())
+			}
+		}
+	}
+	return nil
 }
 
 // DeleteTaskWatermarks drains watermark writes queued before task cancellation,

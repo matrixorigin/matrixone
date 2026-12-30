@@ -1030,7 +1030,7 @@ func (exec *CDCTaskExecutor) UpdateDaemonTaskClaim(claim task.DaemonTask) {
 	service := exec.taskService
 	var fence *cdc.OwnerFence
 	if service != nil {
-		fence = cdc.NewOwnerFenceForGeneration(claimCopy.LastRun, func(ctx context.Context) error {
+		fence = cdc.NewDrainingOwnerFence(claimCopy.LastRun, func(ctx context.Context, checkpoint bool) error {
 			// Resume/Restart on this CN publishes a new immutable fence before
 			// starting replacement work. Reject a delayed old pipeline locally.
 			// taskservice canonicalizes and monotonically advances the persisted
@@ -1049,7 +1049,24 @@ func (exec *CDCTaskExecutor) UpdateDaemonTaskClaim(claim task.DaemonTask) {
 			}
 			fenceCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			return service.ValidateDaemonTask(fenceCtx, validationClaim)
+			err := service.ValidateDaemonTask(fenceCtx, validationClaim)
+			if !checkpoint || !moerr.IsMoErrCode(err, moerr.ErrInvalidTask) {
+				return err
+			}
+			// PAUSE revokes new target effects before the runner drains readers.
+			// Only the identical daemon claim may finish writing its progress.
+			rows, queryErr := service.QueryDaemonTask(fenceCtx,
+				taskservice.WithTaskIDCond(taskservice.EQ, validationClaim.ID),
+				taskservice.WithTaskRunnerCond(taskservice.EQ, validationClaim.TaskRunner),
+				taskservice.WithLastRun(validationClaim.LastRun),
+				taskservice.WithTaskStatusCond(task.TaskStatus_PauseRequested))
+			if queryErr != nil {
+				return queryErr
+			}
+			if len(rows) == 1 {
+				return nil
+			}
+			return err
 		})
 	}
 	exec.claimTask = &claimCopy
@@ -1820,11 +1837,8 @@ func (exec *CDCTaskExecutor) Pause() error {
 	}
 	exec.callbackMu.Unlock()
 
-	// FIX: Mark task as paused ASAP to maximize blocking window
-	// This prevents watermark updates from commits that start after pause signal
-	// Trade-off: May block legitimate commits during stopAllReaders (causing data duplication)
-	// but prevents data loss which is more severe
-	// CDC design: duplication is acceptable (handled by downstream), loss is not
+	// Fence ordinary progress before stopping readers. Only a confirmed sink
+	// COMMIT may still publish its completed range while readers drain.
 	if exec.watermarkUpdater != nil {
 		exec.watermarkUpdater.MarkTaskPaused(exec.spec.TaskId)
 	}
@@ -1856,10 +1870,6 @@ func (exec *CDCTaskExecutor) Pause() error {
 			}
 			return moerr.NewInternalErrorNoCtx("pause timed out waiting for readers to stop")
 		}
-
-		// Note: task was marked as paused earlier (before ClosePause) to maximize blocking window
-		// This may cause some watermark updates during stopAllReaders to be blocked,
-		// leading to minor data duplication on resume, but prevents data loss
 	}
 
 	// FIX: Force flush watermarks with timeout
@@ -1873,7 +1883,7 @@ func (exec *CDCTaskExecutor) Pause() error {
 		)
 		defer cancel()
 
-		if err := exec.watermarkUpdater.ForceFlush(flushCtx); err != nil {
+		if err := exec.watermarkUpdater.FlushPausedTask(flushCtx, exec.spec.TaskId); err != nil {
 			logutil.Error(
 				"cdc.frontend.task.pause_force_flush_failed",
 				zap.String("task-id", exec.spec.TaskId),

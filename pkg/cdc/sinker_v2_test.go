@@ -690,6 +690,51 @@ func testMysqlSinker2CloseWhileSend(t *testing.T) {
 	wg.Wait()
 }
 
+func TestMysqlSinker2_PauseCheckpointsOnlySuccessfulCommit(t *testing.T) {
+	from, to := types.BuildTS(100, 0), types.BuildTS(200, 0)
+	for _, tc := range []struct {
+		name      string
+		commitErr error
+		want      types.TS
+	}{
+		{"acknowledged", nil, to},
+		{"lost commit response", errors.New("commit response lost"), from},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			updater := NewCDCWatermarkUpdater(t.Name(), &retryableMockExecutor{}, WithCronJobInterval(time.Hour))
+			require.NoError(t, updater.Start(ctx))
+			defer updater.Stop()
+			ar := NewCdcActiveRoutine()
+			sink := NewMysqlSinker2(&Executor{conn: db}, 1, "task", &DbTableInfo{}, updater, nil, ar)
+			go sink.Run(ctx, ar)
+			defer func() {
+				mock.ExpectClose()
+				sink.Close()
+				assert.NoError(t, mock.ExpectationsWereMet())
+			}()
+			tm := NewTransactionManager(sink, updater, 1, "task", "src", "ev")
+			require.NoError(t, updater.UpdateWatermarkOnly(ctx, tm.watermarkKey, &from))
+			mock.ExpectBegin()
+			require.NoError(t, tm.BeginTransaction(ctx, from, to))
+			updater.MarkTaskPaused("task")
+			mock.ExpectCommit().WillReturnError(tc.commitErr)
+			err = tm.CommitTransaction(ctx)
+			if tc.commitErr != nil {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NoError(t, updater.ForceFlush(ctx))
+			watermark, err := updater.GetFromCache(ctx, tm.watermarkKey)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, watermark)
+		})
+	}
+}
+
 func TestMysqlSinker2_ConsumerExitUnblocksAndRejectsCommands(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -748,6 +793,7 @@ func TestMysqlSinker2_ConsumerExitUnblocksAndRejectsCommands(t *testing.T) {
 				t.Fatal("sinker consumer did not stop after lifecycle signal")
 			}
 			require.Error(t, sinker.Error(), "consumer exit must reject later commands")
+			require.Error(t, sinker.commitAndWait(), "unaccepted COMMIT cannot acknowledge a checkpoint")
 			sinker.ClearError() // Rollback clears the triggering error before sending.
 			require.NoError(t, sinker.Error())
 
