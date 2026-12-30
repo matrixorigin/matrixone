@@ -245,6 +245,11 @@ func queryPublicationMetadataEquality(expr *Expr) (*planpb.ColRef, *Expr) {
 	if column == nil {
 		return nil, nil
 	}
+	// DATABASE() is stable within a statement, but USE can change it between
+	// executions of a prepared plan. Push the call itself, not its value.
+	if db := right.GetF(); db != nil && db.GetFunc().GetObj() == function.EncodeOverloadID(function.DATABASE, 0) && len(db.Args) == 0 {
+		return column, right
+	}
 	if queryPublicationMetadataStringSource(right).GetP() != nil {
 		return column, right
 	}

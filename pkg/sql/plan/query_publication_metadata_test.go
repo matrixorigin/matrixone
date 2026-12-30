@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
@@ -226,6 +227,10 @@ func TestQueryPublicationColumnTypeMetadata(t *testing.T) {
 }
 
 func TestQueryPublicationMetadataPushesCatalogKeys(t *testing.T) {
+	const currentDatabase = "database()"
+	isDatabaseCall := func(expr *Expr) bool {
+		return expr.GetF().GetFunc().GetObj() == function.EncodeOverloadID(function.DATABASE, 0)
+	}
 	ctx := &queryPublicationMetadataPlanContext{NewMockCompilerContext(true)}
 	catalogDefs := catalog.NewDefines()
 	for _, table := range []struct {
@@ -282,6 +287,9 @@ func TestQueryPublicationMetadataPushesCatalogKeys(t *testing.T) {
 		}{
 			{"two keys and residual", "where m.table_schema='qp_db' and 'qp_export'=m.table_name and m.table_catalog='def'", "qp_db", "qp_export", false, []string{view.databaseKey, view.tableKey}},
 			{"database only", "where m.table_schema='qp_db'", "qp_db", "", false, []string{view.databaseKey}},
+			{"current database", "where m.table_schema=database()", currentDatabase, "", false, []string{view.databaseKey}},
+			{"reversed current database", "where database()=m.table_schema and m.table_name='qp_export'", currentDatabase, "qp_export", false, []string{view.databaseKey, view.tableKey}},
+			{"computed database", "where m.table_schema=upper(database())", "", "", false, nil},
 			{"name only", "where m.table_name='qp_export'", "", "qp_export", false, []string{view.tableKey}},
 			{"disjunction", "where m.table_schema='qp_db' or m.table_name='qp_export'", "", "", false, nil},
 			{"computed key", "where upper(m.table_schema)='QP_DB'", "", "", false, nil},
@@ -301,6 +309,7 @@ func TestQueryPublicationMetadataPushesCatalogKeys(t *testing.T) {
 				var scan *Node
 				catalogKeys := make(map[string]string)
 				var foundUnion bool
+				var residualDatabase bool
 				var residualLiterals []string
 				var residualParams []int32
 				var walk func(int32, bool)
@@ -317,6 +326,9 @@ func TestQueryPublicationMetadataPushesCatalogKeys(t *testing.T) {
 					if aboveUnion && node.NodeType == planpb.Node_FILTER && !node.QueryPublicationBarrier {
 						for _, filter := range node.FilterList {
 							walkQueryPublicationExpr(filter, func(expr *Expr) {
+								if isDatabaseCall(expr) {
+									residualDatabase = true
+								}
 								if value, ok := expr.GetLit().GetValue().(*planpb.Literal_Sval); ok {
 									residualLiterals = append(residualLiterals, value.Sval)
 								}
@@ -349,6 +361,9 @@ func TestQueryPublicationMetadataPushesCatalogKeys(t *testing.T) {
 									continue
 								}
 								walkQueryPublicationExpr(value, func(expr *Expr) {
+									if isDatabaseCall(expr) {
+										catalogKeys[name] = currentDatabase
+									}
 									if value, ok := expr.GetLit().GetValue().(*planpb.Literal_Sval); ok {
 										catalogKeys[name] = value.Sval
 									}
@@ -399,6 +414,10 @@ func TestQueryPublicationMetadataPushesCatalogKeys(t *testing.T) {
 				} else {
 					require.Len(t, args, 2)
 					for i, want := range []string{tc.schema, tc.table} {
+						if want == currentDatabase {
+							require.True(t, isDatabaseCall(args[i]))
+							continue
+						}
 						require.NotNil(t, args[i].GetLit())
 						require.Equal(t, want, args[i].GetLit().GetSval())
 						require.Equal(t, want == "", args[i].GetLit().GetIsnull())
@@ -408,7 +427,9 @@ func TestQueryPublicationMetadataPushesCatalogKeys(t *testing.T) {
 					require.ElementsMatch(t, []int32{1, 2}, residualParams)
 				}
 				for _, value := range []string{tc.schema, tc.table} {
-					if value != "" {
+					if value == currentDatabase {
+						require.True(t, residualDatabase)
+					} else if value != "" {
 						require.Contains(t, residualLiterals, value)
 					}
 				}

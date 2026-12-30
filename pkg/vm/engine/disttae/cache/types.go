@@ -78,8 +78,10 @@ type CatalogCache struct {
 		ts timestamp.Timestamp
 	}
 	//tables and database is safe to be read concurrently.
-	tables    *tableCache
-	databases *databaseCache
+	tables        *tableCache
+	databases     *databaseCache
+	accounts      *accountSet
+	accountBudget int64
 }
 
 // Collisions can cause conservative replanning, never a missed change.
@@ -112,6 +114,16 @@ type tableCache struct {
 	byID       *btree.BTreeG[*TableItem]
 	data       *btree.BTreeG[*TableItem]
 	cpkeyIndex *btree.BTreeG[*TableItem]
+}
+
+func (c *tableCache) delete(item *TableItem) (removed *TableItem, ok bool) {
+	c.idMu.Lock()
+	defer c.idMu.Unlock()
+	removed, ok = c.data.Delete(item)
+	if ok && !removed.deleted {
+		c.byID.Delete(removed)
+	}
+	return
 }
 
 type DatabaseItem struct {

@@ -96,7 +96,8 @@ func TestWANDParity(t *testing.T) {
 			require.True(t, ok, "%s must be WAND-eligible", c.name)
 
 			for k := 1; k <= int(c.seg.N)+1; k++ {
-				wand := c.seg.searchWAND(terms, algo, k, nil, nil)
+				wand, err := c.seg.searchWAND(terms, algo, k, nil, nil)
+				require.NoError(t, err)
 				full, err := c.seg.searchBooleanFull(q, algo, k, nil, nil)
 				require.NoError(t, err)
 				requireSameRanking(t, fmt.Sprintf("%s algo=%d k=%d", c.name, algo, k), wand, full)
@@ -133,7 +134,8 @@ func TestWANDParityLoaded(t *testing.T) {
 	terms, _ := disjunctiveTerms(q)
 	for _, algo := range []ScoreAlgo{TfIdf, BM25} {
 		for k := 1; k <= int(loaded.N)+1; k++ {
-			wand := loaded.searchWAND(terms, algo, k, nil, nil)
+			wand, err := loaded.searchWAND(terms, algo, k, nil, nil)
+			require.NoError(t, err)
 			full, err := loaded.searchBooleanFull(q, algo, k, nil, nil)
 			require.NoError(t, err)
 			requireSameRanking(t, fmt.Sprintf("loaded algo=%d k=%d", algo, k), wand, full)
