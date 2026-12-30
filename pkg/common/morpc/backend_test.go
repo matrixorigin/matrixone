@@ -2767,6 +2767,7 @@ func TestBackendConnectAttemptTimeoutHonorsTotalBudget(t *testing.T) {
 func TestBackendInitialDialBudget(t *testing.T) {
 	const ms = time.Millisecond
 	retry := WithBackendInitialDialTimeout(2 * time.Second)
+	bounded := []BackendOption{WithBackendConnectAttemptTimeout(time.Second), WithBackendInitialDialTimeout(time.Second)}
 	for _, tc := range []struct {
 		name     string
 		options  []BackendOption
@@ -2785,6 +2786,10 @@ func TestBackendInitialDialBudget(t *testing.T) {
 			[]time.Duration{3 * time.Second}, 3 * time.Second, true},
 		{"shorter cap", []BackendOption{retry, WithBackendConnectAttemptTimeout(time.Second)}, 1, 0,
 			[]time.Duration{time.Second, time.Second}, 2 * time.Second, false},
+		{"equal cap transient", bounded, 2, 10 * ms,
+			[]time.Duration{time.Second, time.Second, time.Second}, 3210 * ms, false},
+		{"equal cap persistent", bounded, 3, 0,
+			[]time.Duration{time.Second, time.Second, time.Second}, 5 * time.Second, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rb, conn, clock := newConnectTimeoutTestBackend(t, 0, tc.failures, tc.options...)
@@ -2796,6 +2801,7 @@ func TestBackendInitialDialBudget(t *testing.T) {
 				require.ErrorIs(t, definitiveBackendCreateError(err), err)
 			} else {
 				require.NoError(t, err)
+				require.Equal(t, tc.dialTime < connectRetryTick, rb.fastInitialDial)
 			}
 			require.Equal(t, tc.want, conn.connectTimeouts())
 			require.Equal(t, tc.elapsed, clock.Now().Sub(start))
@@ -2858,6 +2864,37 @@ func TestBackendInitialDialRecoveryAfterTimeout(t *testing.T) {
 	create("owner", full, false)
 	require.NoError(t, c.CloseBackendFor("other"))
 	create("other", split, true)
+}
+
+func TestExpansionProbeBudget(t *testing.T) {
+	// Fast-path evidence never enables a split the original budget could
+	// not afford. Losing both probes must not postpone the regular retry.
+	const ms = time.Millisecond
+	fast := &backendGeneration{fastDial: true}
+	require.Nil(t, fast.initialDialOption(false))
+	require.Nil(t, (&backendGeneration{}).initialDialOption(true))
+	probe := fast.initialDialOption(true)
+	limit := WithBackendConnectAttemptTimeout(time.Second)
+	for _, tc := range []struct {
+		total, first time.Duration
+		failures     int
+		want         []time.Duration
+		elapsed      time.Duration
+	}{
+		{5 * time.Second, time.Second, 1, []time.Duration{200 * ms, 600 * ms}, 400 * ms},
+		{5 * time.Second, time.Second, 3, []time.Duration{200 * ms, 600 * ms, time.Second, time.Second}, 3200 * ms},
+		{5 * time.Second, 100 * ms, 1, []time.Duration{100 * ms, time.Second}, 300 * ms},
+		{5 * time.Second, 0, 1, []time.Duration{time.Second, time.Second}, 2 * time.Second},
+		{2 * time.Second, time.Second, 0, []time.Duration{time.Second}, 0},
+	} {
+		rb, conn, clock := newConnectTimeoutTestBackend(t, 0, tc.failures, limit,
+			WithBackendConnectTimeout(tc.total), WithBackendInitialDialTimeout(tc.first), probe)
+		start := clock.Now()
+		require.NoError(t, rb.resetConn(initialConnect))
+		require.Equal(t, tc.want, conn.connectTimeouts())
+		require.Equal(t, tc.elapsed, clock.Now().Sub(start))
+		require.True(t, rb.fastInitialDial, "prior attempts must not count towards handshake latency")
+	}
 }
 
 func TestBackendInitialDialFailureLogs(t *testing.T) {
@@ -2989,7 +3026,7 @@ func TestLockedStream(t *testing.T) {
 	)
 }
 
-// Start with one ordinary pooled transport. Hold only expansion at its
+// Start with one ordinary pooled transport. Hold the first expansion at its
 // context-aware factory boundary, so closing the client also releases the test.
 type gatedExpansionFactory struct {
 	ContextBackendFactory
@@ -3000,12 +3037,10 @@ type gatedExpansionFactory struct {
 
 func (f *gatedExpansionFactory) CreateWithContext(ctx context.Context, addr string, opts ...BackendOption) (Backend, error) {
 	attempt := f.calls.Add(1)
-	if attempt == 1 {
+	if attempt != 2 {
 		return f.ContextBackendFactory.CreateWithContext(ctx, addr, opts...)
 	}
-	if attempt == 2 {
-		close(f.expanding)
-	}
+	close(f.expanding)
 	select {
 	case <-f.proceed:
 		return f.ContextBackendFactory.CreateWithContext(ctx, addr, opts...)
@@ -3014,15 +3049,7 @@ func (f *gatedExpansionFactory) CreateWithContext(ctx context.Context, addr stri
 	}
 }
 
-func TestNewStreamReusesBackendDuringExpansion(t *testing.T) {
-	testPoolReturnDuringExpansion(t, 1)
-}
-
-func TestCompetingStreamsShareExpansionRetry(t *testing.T) {
-	testPoolReturnDuringExpansion(t, 2)
-}
-
-func testPoolReturnDuringExpansion(t *testing.T, waiters int) {
+func newExpansionEndpoint(t *testing.T) (string, *gatedExpansionFactory) {
 	t.Helper()
 	// Keep the Unix socket path short even with a long test name.
 	dir, err := os.MkdirTemp("", "mo-morpc-")
@@ -3035,11 +3062,69 @@ func testPoolReturnDuringExpansion(t *testing.T, waiters int) {
 	})
 	require.NoError(t, app.Start())
 	t.Cleanup(func() { require.NoError(t, app.Stop()) })
-	factory := &gatedExpansionFactory{
+	return addr, &gatedExpansionFactory{
 		ContextBackendFactory: NewGoettyBasedBackendFactory(newTestCodec()).(ContextBackendFactory),
 		expanding:             make(chan struct{}),
 		proceed:               make(chan struct{}),
 	}
+}
+
+func TestParallelStreamExpansion(t *testing.T) {
+	addr, factory := newExpansionEndpoint(t)
+	rc, err := NewClient(t.Name(), factory, WithClientMaxBackendPerHost(3),
+		WithClientParallelStreamExpansion(), WithClientAutoCreateWaitTimeout(5*time.Second))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rc.Close()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	holder, err := rc.NewStream(ctx, addr, true)
+	require.NoError(t, err)
+	defer holder.Close(false)
+
+	type result struct {
+		s   Stream
+		err error
+	}
+	results := make(chan result, 2)
+	open := func() {
+		s, err := rc.NewStream(ctx, addr, true)
+		results <- result{s, err}
+	}
+	go open()
+	select {
+	case <-factory.expanding:
+	case <-ctx.Done():
+		t.Fatal("first expansion never started")
+	}
+	go open()
+	// Neither existing stream is released until both have opened. Only a
+	// different connection can make progress while the first dial is held.
+	for i := range 2 {
+		select {
+		case r := <-results:
+			require.NoError(t, r.err)
+			defer r.s.Close(false)
+		case <-ctx.Done():
+			t.Fatal("stream blocked behind the stalled dial")
+		}
+		if i == 0 {
+			close(factory.proceed)
+		}
+	}
+	require.EqualValues(t, 3, factory.calls.Load())
+}
+
+func TestNewStreamReusesBackendDuringExpansion(t *testing.T) {
+	testPoolReturnDuringExpansion(t, 1)
+}
+
+func TestCompetingStreamsShareExpansionRetry(t *testing.T) {
+	testPoolReturnDuringExpansion(t, 2)
+}
+
+func testPoolReturnDuringExpansion(t *testing.T, waiters int) {
+	t.Helper()
+	addr, factory := newExpansionEndpoint(t)
 	opts := []ClientOption{WithClientInitBackends([]string{addr}, []int{1}),
 		WithClientMaxBackendPerHost(2), WithClientEnableAutoCreateBackend(), WithClientAutoCreateWaitTimeout(5 * time.Second)}
 	if waiters == 2 {

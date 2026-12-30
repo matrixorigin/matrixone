@@ -352,6 +352,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		pendingAddIndexes        = make([]tree.TableDef, 0)
 		generatedDependencySeeds = make(map[string]struct{})
 		pendingForeignKeys       = make([]*tree.ForeignKey, 0)
+		pendingPrimaryKey        *pendingCopyPrimaryKey
 		unsupportedErrorFmt      = "unsupported alter option in copy mode: %s"
 		copyFakePKCol            = catalog.IsFakePkName(tableDef.Pkey.PkeyColName)
 	)
@@ -381,7 +382,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				// Names and drops were applied before column mutations. Bind
 				// surviving new expressions against the final schema below.
 			case *tree.PrimaryKeyIndex:
-				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				if pendingPrimaryKey != nil {
+					return nil, moerr.NewErrMultiplePriKey(ctx)
+				}
+				pendingPrimaryKey, err = preparePendingCopyPrimaryKey(cctx, copyTableDef, optionAdd)
+				if err == nil && pendingPrimaryKey == nil {
+					err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				}
 				affectedAllIdxCols()
 			case *tree.ForeignKey:
 				// Bind foreign keys after column mutations so the combined
@@ -434,6 +441,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				clausePkAffected, err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx, bindings.clauses[ordinal].preserveIndexes)
 				affectedCols = append(affectedCols, string(option.Name))
 			case tree.AlterTableDropPrimaryKey:
+				// An explicit key transition ends the pending key's lifetime.
+				if pendingPrimaryKey != nil {
+					if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+						return nil, err
+					}
+					pendingPrimaryKey = nil
+				}
 				err = DropPrimaryKey(cctx, alterTablePlan, alterTableCtx)
 				affectedAllIdxCols()
 			default:
@@ -508,7 +522,25 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		if err != nil {
 			return nil, err
 		}
+		if pendingPrimaryKey != nil {
+			if err = pendingPrimaryKey.validateColumnMutation(cctx, copyTableDef, spec); err != nil {
+				return nil, err
+			}
+			pendingPrimaryKey.observe(spec)
+			if len(pendingPrimaryKey.parts) == 0 {
+				pendingPrimaryKey = nil
+			} else if copyTableDef.Pkey != nil && copyTableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName {
+				// An inline PRIMARY KEY must not coexist with a pending key.
+				return nil, moerr.NewErrMultiplePriKey(ctx)
+			}
+		}
 		pkAffected = pkAffected || clausePkAffected
+	}
+	if pendingPrimaryKey != nil {
+		if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+			return nil, err
+		}
+		affectedAllIdxCols()
 	}
 	conversion, conversionErr := alterTableCharsetConversion(cctx, stmt.Options)
 	if conversionErr != nil {
@@ -1651,20 +1683,26 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if err := applyAlterTableCharsetDefault(ctx, &effectiveTableDef, stmt.Options); err != nil {
 		return nil, err
 	}
-	algorithm, err := ResolveAlterTableAlgorithm(tableRuneRemap(ctx, &effectiveTableDef), stmt.Options, &effectiveTableDef)
+	instant, rejection, err := canPlanInstantAdd(ctx, objRef, &effectiveTableDef, schemaName, accountId, stmt.Options)
+	if err != nil {
+		return nil, err
+	}
+	algorithm, err := resolveAlterTableAlgorithm(tableRuneRemap(ctx, &effectiveTableDef), stmt.Options, &effectiveTableDef, instant, rejection)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := resolveAndValidateLock(ctx.GetContext(), stmt.Options, algorithm); err != nil {
+	if err := resolveAndValidateLock(ctx.GetContext(), stmt.Options, algorithm, instant); err != nil {
 		return nil, err
 	}
 
 	if algorithm == plan.AlterTable_COPY {
 		return buildAlterTableCopy(stmt, ctx, tableDef, bindings, pureAddColumns)
-	} else {
-		return buildAlterTableInplace(stmt, ctx, tableDef)
 	}
+	if algorithm == plan.AlterTable_INSTANT && instant {
+		return buildInstantAddColumn(stmt, ctx, schemaName, tableDef)
+	}
+	return buildAlterTableInplace(stmt, ctx, tableDef)
 }
 
 // Only the validated algorithm/lock hints may accompany a pure ADD certificate.
@@ -1868,6 +1906,16 @@ func ResolveAlterTableAlgorithm(
 	ctx context.Context,
 	validAlterSpecs []tree.AlterTableOption,
 	tableDef *TableDef,
+) (plan.AlterTable_AlgorithmType, error) {
+	return resolveAlterTableAlgorithm(ctx, validAlterSpecs, tableDef, false, "")
+}
+
+func resolveAlterTableAlgorithm(
+	ctx context.Context,
+	validAlterSpecs []tree.AlterTableOption,
+	tableDef *TableDef,
+	instant bool,
+	instantRejection string,
 ) (algorithm plan.AlterTable_AlgorithmType, err error) {
 	algorithm = plan.AlterTable_COPY
 	functionalCopy := false
@@ -2003,6 +2051,9 @@ Loop:
 	if functionalCopy {
 		algorithm = plan.AlterTable_COPY
 	}
+	if instant {
+		algorithm = plan.AlterTable_INSTANT
+	}
 	requiredAlgorithm := algorithm // stable baseline for hint validation; algorithm is mutated below
 
 	// Second pass: apply ALGORITHM hint (takes precedence over operation-based resolution).
@@ -2014,6 +2065,9 @@ Loop:
 		userAlg := resolveAlgorithmHint(alg.Type)
 		if userAlg == plan.AlterTable_DEFAULT {
 			continue
+		}
+		if userAlg == plan.AlterTable_INSTANT && requiredAlgorithm == plan.AlterTable_COPY && instantRejection != "" {
+			return algorithm, InstantAddUnsupported(ctx, instantRejection)
 		}
 		if requiredAlgorithm == plan.AlterTable_COPY && userAlg != plan.AlterTable_COPY {
 			return algorithm, moerr.NewInvalidInputf(ctx,
@@ -2043,6 +2097,7 @@ func resolveAndValidateLock(
 	ctx context.Context,
 	options []tree.AlterTableOption,
 	algorithm plan.AlterTable_AlgorithmType,
+	instantAdd ...bool,
 ) error {
 	// MySQL uses the last LOCK clause if multiple are specified.
 	lockType := ""
@@ -2054,6 +2109,11 @@ func resolveAndValidateLock(
 	if lockType == "NONE" && algorithm == plan.AlterTable_COPY {
 		return moerr.NewInvalidInputf(ctx,
 			"LOCK=NONE is not supported. Reason: COPY algorithm requires an exclusive lock. Try LOCK=SHARED.")
+	}
+	isInstantAdd := len(instantAdd) > 0 && instantAdd[0]
+	if lockType == "NONE" && algorithm == plan.AlterTable_INSTANT && isInstantAdd {
+		return moerr.NewInvalidInput(ctx,
+			"LOCK=NONE is not supported. Reason: INSTANT algorithm requires an exclusive table lock. Try LOCK=DEFAULT.")
 	}
 	return nil
 }
@@ -2171,7 +2231,7 @@ func storageAgnosticType(
 	}
 
 	if nTy.Id == int32(types.T_varchar) || nTy.Id == int32(types.T_char) {
-		ok = oTy.Width <= nTy.Width
+		ok = oTy.Width == nTy.Width || types.T(oTy.Id).IsVarlenaWidthIncrease(oTy.Width, nTy.Width)
 		return
 	}
 

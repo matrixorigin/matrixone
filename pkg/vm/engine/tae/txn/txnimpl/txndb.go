@@ -283,6 +283,9 @@ func (db *txnDB) DropRelationByID(id uint64) (relation handle.Relation, err erro
 
 func (db *txnDB) UnsafeGetRelation(id uint64) (relation handle.Relation, err error) {
 	meta, err := db.entry.GetTableEntryByID(id)
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		meta, err = db.store.openTable(db.entry, id, "")
+	}
 	if err != nil {
 		return
 	}
@@ -296,6 +299,11 @@ func (db *txnDB) UnsafeGetRelation(id uint64) (relation handle.Relation, err err
 
 func (db *txnDB) GetRelationByName(name string) (relation handle.Relation, err error) {
 	meta, err := db.entry.TxnGetTableEntryByName(name, db.store.txn)
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		if _, err = db.store.openTable(db.entry, 0, name); err == nil {
+			meta, err = db.entry.TxnGetTableEntryByName(name, db.store.txn)
+		}
+	}
 	if err != nil {
 		return
 	}
@@ -309,6 +317,11 @@ func (db *txnDB) GetRelationByName(name string) (relation handle.Relation, err e
 
 func (db *txnDB) GetRelationByID(id uint64) (relation handle.Relation, err error) {
 	meta, err := db.entry.TxnGetTableEntryByID(id, db.store.txn)
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		if _, err = db.store.openTable(db.entry, id, ""); err == nil {
+			meta, err = db.entry.TxnGetTableEntryByID(id, db.store.txn)
+		}
+	}
 	if err != nil {
 		return
 	}
@@ -392,7 +405,7 @@ func (db *txnDB) getOrSetTable(id uint64) (table *txnTable, err error) {
 		return
 	}
 	var entry *catalog.TableEntry
-	if entry, err = db.entry.GetTableEntryByID(id); err != nil {
+	if entry, err = db.store.pinTable(db.entry, id); err != nil {
 		return
 	}
 	db.mu.Lock()

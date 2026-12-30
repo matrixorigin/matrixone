@@ -5531,11 +5531,9 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 			castBothDatetimeBounds = false
 			expandDatetimeRange = false
 		}
-		if expandDateRange || expandDatetimeRange || castBothDatetimeBounds {
-			// Temporal/string range expansion rebinds its left operand in each
-			// comparison. Fractional DATETIME bounds that stay fused here can still
-			// be expanded by the later order check. Memoize every such volatile
-			// source so all expansion paths evaluate it once.
+		if expandDateRange || expandDatetimeRange || castBothDatetimeBounds || decimalTextRange(args) {
+			// Even a fused range can expand when the bound order is checked.
+			// The two resulting comparisons must share one left value.
 			if err := b.markVolatileInLeft(args[0]); err != nil {
 				return nil, err
 			}
@@ -6772,7 +6770,7 @@ func (b *baseBinder) evaluateUnusedSQLUDFArgs(args []*plan.Expr, body *plan.Expr
 		// or a conditional branch inside the argument itself.
 		if hasSubquery(arg) {
 			var err error
-			arg, err = b.builder.bindGuardedSubqueries(arg, b.conditionalSQLUDFCall, make(map[int32]*plan.Expr))
+			arg, err = b.builder.bindGuardedSubqueries(arg, b.conditionalSQLUDFCall, guardedSubqueryScope{memo: make(map[int32]*plan.Expr)})
 			if err != nil {
 				return nil, err
 			}
@@ -7847,26 +7845,11 @@ func bindFuncExprAndConstFoldWithNumericInOperand(
 	return retExpr, nil
 
 between_fallback:
-	fnArgs := retExpr.GetF().Args
-	leftFn, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*plan.Expr{DeepCopyExpr(fnArgs[0]), fnArgs[1]})
+	expanded, err := bindBetweenAsComparisons(ctx, retExpr.GetF().Args)
 	if err != nil {
 		return nil, err
 	}
-	rightFn, err := BindFuncExprImplByPlanExpr(ctx, "<=", []*plan.Expr{fnArgs[0], fnArgs[2]})
-	if err != nil {
-		return nil, err
-	}
-
-	retExpr, err = BindFuncExprImplByPlanExpr(ctx, "and", []*plan.Expr{leftFn, rightFn})
-	if err != nil {
-		return nil, err
-	}
-	retExpr, err = foldBoundConstant(ctx, retExpr, proc)
-	if err != nil {
-		return nil, err
-	}
-
-	return retExpr, nil
+	return foldBoundConstant(ctx, expanded, proc)
 }
 
 // validateNthValueArgs enforces MySQL's bind-time contract for NTH_VALUE:
@@ -8178,10 +8161,8 @@ func percentileParamTypeSupported(name string, typ types.Type) bool {
 	return typ.IsNumeric() && typ.Oid != types.T_decimal256
 }
 
-// bindMixedInListComparison preserves the scalar comparison domain for a
-// single IN candidate. Multi-candidate string lists keep their common REAL
-// fallback; applying exact normalization independently to each candidate would
-// change the multi-operand coercion contract.
+// Lists without a common exact type retain the existing REAL coercion for
+// numeric/text pairs. A singleton follows the scalar comparison rules.
 func bindMixedInListComparison(
 	ctx context.Context,
 	operator string,
@@ -9508,11 +9489,17 @@ func anyLowPrecisionFloat(argsType []types.Type) bool {
 }
 
 func bindBetweenAsComparisons(ctx context.Context, args []*Expr) (*Expr, error) {
-	left, err := BindFuncExprImplByPlanExpr(ctx, ">=", []*Expr{DeepCopyExpr(args[0]), args[1]})
+	return bindRangeComparisons(ctx, nil, args)
+}
+
+// During initial binding, pass the same folding context as two scalar
+// comparisons. Optimizer rewrites receive operands that are already bound.
+func bindRangeComparisons(ctx context.Context, proc *process.Process, args []*Expr) (*Expr, error) {
+	left, err := bindFuncExprAndConstFold(ctx, proc, ">=", []*Expr{DeepCopyExpr(args[0]), args[1]})
 	if err != nil {
 		return nil, err
 	}
-	right, err := BindFuncExprImplByPlanExpr(ctx, "<=", []*Expr{args[0], args[2]})
+	right, err := bindFuncExprAndConstFold(ctx, proc, "<=", []*Expr{args[0], args[2]})
 	if err != nil {
 		return nil, err
 	}
@@ -9730,6 +9717,12 @@ func bindFuncExprImplByPlanExpr(
 	// deal with some special function
 	if listExpr, ok, err := bindSerialFuncOverExprList(ctx, name, args); ok || err != nil {
 		return listExpr, err
+	}
+	if name == "between" && decimalTextRange(args) {
+		expanded, err := normalizeDecimalRange(ctx, proc, args)
+		if err != nil || expanded != nil {
+			return expanded, err
+		}
 	}
 	if err := normalizeDecimalStringLiteralComparisonArgs(ctx, name, args); err != nil {
 		return nil, err
@@ -10320,8 +10313,13 @@ func bindFuncExprImplByPlanExpr(
 			return nil, moerr.NewInternalError(ctx, "The right side of IN must be a list")
 		}
 
-		//if all the expr in the in list can safely cast to left type, we call it safe
 		if rightList := args[1].GetList(); rightList != nil {
+			if !partitionIn && len(rightList.List) > 1 && types.T(args[0].Typ.Id).IsDecimal() {
+				expanded, err := normalizeDecimalIn(ctx, proc, name, args)
+				if err != nil || expanded != nil {
+					return expanded, err
+				}
+			}
 			exactSingleComparison := len(rightList.List) == 1
 			args[0], err = appendPadSpaceComparisonCastIfNeeded(ctx, args[0])
 			if err != nil {
@@ -13504,16 +13502,10 @@ func foldDecimalStringComparisonConstants(
 			candidate, peer := pair[stringPos], pair[decimalPos]
 			if candidate == nil || peer == nil ||
 				!types.T(candidate.Typ.Id).IsMySQLString() ||
-				!types.T(peer.Typ.Id).IsDecimal() ||
-				candidate.GetLit() != nil || !function.IsConstant(candidate, false) {
+				!types.T(peer.Typ.Id).IsDecimal() || candidate.GetLit() != nil {
 				continue
 			}
-			folded, err := ConstantFold(
-				batch.EmptyForConstFoldBatch, DeepCopyExpr(candidate), proc, false, true)
-			if err != nil || folded == nil || folded.GetLit() == nil ||
-				!types.T(folded.Typ.Id).IsMySQLString() {
-				continue
-			}
+			folded := foldDecimalText(proc, candidate)
 			value, ok := decimalStringLiteralValue(folded)
 			if !ok {
 				continue
@@ -13594,20 +13586,13 @@ func normalizeExactDecimalStringComparisonPair(
 	decimalPos int,
 	value string,
 ) (bool, error) {
-	// Only a complete decimal lexeme with mode-independent outer whitespace
-	// can enter the exact path. Prefixes, extension tokens, and Unicode-only
-	// whitespace must retain their final spelling for runtime SQL compatibility
-	// parsing, invalid-token errors, and warning 1292.
-	trimmedValue := strings.Trim(value, " \t\n\v\f\r")
-	if strings.TrimSpace(value) != trimmedValue {
+	decimalExpr, domain := exactDecimalText(args[stringPos], value)
+	if decimalExpr == nil {
 		return false, nil
 	}
-	decimalExpr, exact, err := makePlan2ExactDecimalStringExprWithType(ctx, trimmedValue)
-	if err != nil || !exact {
-		return false, err
-	}
-	target, ok := mergeExactDecimalComparisonType(args[decimalPos].Typ, decimalExpr.Typ)
+	target, ok := mergeExactDecimalComparisonType(args[decimalPos].Typ, domain)
 	if !ok {
+		var err error
 		floatType := makePlan2Type(&types.Type{Oid: types.T_float64})
 		for pos := range args {
 			argTarget := floatType
@@ -13620,24 +13605,13 @@ func normalizeExactDecimalStringComparisonPair(
 		return true, nil
 	}
 
-	normalizedString := decimalExpr
-	if args[stringPos].GetLit() == nil {
-		normalizedString, err = appendCastBeforeExpr(ctx, args[stringPos], decimalExpr.Typ)
-		if err != nil {
-			return false, err
-		}
+	converted, err := castDecimalText(ctx, decimalExpr, domain)
+	if err != nil {
+		return false, err
 	}
-	args[stringPos] = normalizedString
-	for _, pos := range []int{decimalPos, stringPos} {
-		if sameDecimalComparisonType(args[pos].Typ, target) {
-			continue
-		}
-		argTarget := target
-		argTarget.NotNullable = args[pos].Typ.NotNullable
-		args[pos], err = appendCastBeforeExpr(ctx, args[pos], argTarget)
-		if err != nil {
-			return false, err
-		}
+	args[stringPos] = converted
+	if err := castDecimalOperands(ctx, args, target); err != nil {
+		return false, err
 	}
 	return true, nil
 }

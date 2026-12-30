@@ -379,8 +379,8 @@ func (m *clientGCManager) triggerCreateAtGenerationState(
 	return m.triggerCreateAtGenerationLocked(c, backend, generation)
 }
 
-// triggerCreateAtGenerationLocked admits at most one queued or in-flight
-// factory call for a remote generation. The caller must hold c.mu.
+// triggerCreateAtGenerationLocked coalesces demand on the head of the
+// remote generation. The caller must hold c.mu.
 func (m *clientGCManager) triggerCreateAtGenerationLocked(
 	c *client,
 	backend string,
@@ -396,13 +396,25 @@ func (m *clientGCManager) triggerCreateAtGenerationLocked(
 		// caller's demand. A different generation must never be coalesced.
 		return pending, pending.generation == generation
 	}
+	return m.enqueueCreateLocked(c, backend, generation, nil)
+}
+
+// The caller holds c.mu and has checked capacity for this slot. A companion
+// shares the same worker and queue limits as an ordinary create.
+func (m *clientGCManager) enqueueCreateLocked(
+	c *client, backend string, generation *backendGeneration, head *backendCreateState,
+) (*backendCreateState, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.stopping {
 		return nil, false
 	}
 	pending := newBackendCreateState(generation, m.createCtx)
-	c.mu.creating[backend] = pending
+	if head == nil {
+		c.mu.creating[backend] = pending
+	} else {
+		head.companion = pending
+	}
 	select {
 	case m.createC <- createRequest{
 		c:       c,

@@ -528,6 +528,9 @@ func (s *triggerJobCheckpointScheduler) FinishedCheckpoints() []logtail.Checkpoi
 func (s *triggerJobCheckpointScheduler) GetAllCheckpoints() []*CheckpointEntry {
 	return nil
 }
+func (s *triggerJobCheckpointScheduler) CheckpointsUpTo(types.TS) []logtail.CheckpointLocation {
+	return nil
+}
 func (s *triggerJobCheckpointScheduler) GetAllCheckpointsForBackup(*CheckpointEntry) []*CheckpointEntry {
 	return nil
 }

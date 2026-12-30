@@ -106,7 +106,7 @@ var (
 	defaultGetLogTailAddrTimeoutDuration = time.Minute * 10
 	defaultServerTimeout                 = time.Minute * 10
 	defaultDialServerTimeout             = time.Second * 3
-	defaultDialServerInterval            = time.Second
+	defaultDialServerInterval            = 20 * time.Millisecond
 
 	eventLogtailReadBarrierReconnectRetry = logutil.Event{
 		Name:    "disttae.logtail.read_barrier.reconnect_retry",
@@ -2611,6 +2611,7 @@ func waitServerReady(ctx context.Context, addr string) error {
 	ticker := time.NewTicker(defaultDialServerInterval)
 	defer ticker.Stop()
 	dialer := net.Dialer{Timeout: defaultDialServerTimeout}
+	logged := time.Now()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2632,7 +2633,10 @@ func waitServerReady(ctx context.Context, addr string) error {
 			}
 			panic(fmt.Sprintf("could not connect to logtail server for %s", defaultServerTimeout))
 		case <-ticker.C:
-			logutil.Warn("logtail.consumer.wait.server.ready", zap.String("addr", addr))
+			if time.Since(logged) >= time.Second {
+				logged = time.Now()
+				logutil.Warn("logtail.consumer.wait.server.ready", zap.String("addr", addr))
+			}
 		}
 	}
 }

@@ -1629,6 +1629,29 @@ func TestCommitJoinedTxnUnknownDoesNotRollback(t *testing.T) {
 	require.Nil(t, ses.GetTxnHandler().GetTxn())
 }
 
+// The unknown commit can be of an inner transaction, such as the one of DROP
+// SNAPSHOT. The session must not keep its own one: the next statement would be in it.
+func TestInnerTxnUnknownRollsBackTxnOfSession(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newTestSession(t)
+	defer ses.Close()
+	eng := mock_frontend.NewMockEngine(ctrl)
+	eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+	ses.txnHandler.storage = eng
+	txnOp := newTestTxnOp()
+	txnOp.meta = txn.TxnMeta{ID: []byte{1, 2, 3, 4}, Status: txn.TxnStatus_Active}
+	ses.txnHandler.txnOp, ses.txnHandler.txnCtx = txnOp, ctx
+	ec := &ExecCtx{reqCtx: ctx}
+	ec.ses, ec.stmt, ec.txnOpt = ses, &tree.DropSnapShot{}, FeTxnOption{autoCommit: true}
+	unknown := moerr.NewTxnUnknown(ctx, "inner")
+	err := finishTxnFunc(ses, unknown, ec)
+	require.Same(t, unknown, moerr.FindTxnUnknown(err))
+	require.Zero(t, txnOp.commitCalls)
+	require.Equal(t, 1, txnOp.rollbackCalls)
+	require.Nil(t, ses.GetTxnHandler().GetTxn())
+}
+
 func TestFinishTxnPreservesEOFOnRollback(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ctx := defines.AttachAccountId(context.Background(), sysAccountID)

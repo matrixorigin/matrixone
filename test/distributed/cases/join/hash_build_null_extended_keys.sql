@@ -36,6 +36,12 @@ LEFT JOIN (t b LEFT JOIN t c ON b.k=c.k AND b.k>1)
   ON a.k=b.k AND a.k=c.k
 ORDER BY a.k;
 
+-- #36767: a NOT NULL key can be NULL after the first LEFT JOIN.
+SELECT a.k,b.k,c.k FROM t a
+LEFT JOIN t b ON a.k=b.k AND b.k>1
+LEFT JOIN t c ON a.k=c.k AND b.k=b.k
+ORDER BY a.k;
+
 -- Compare with a non-column key and with the optimizer rule disabled.
 SELECT a.k FROM t a
 WHERE a.k IN (
@@ -76,6 +82,10 @@ INSERT INTO cc VALUES
   (1,1,10),(2,1,11),(4,2,20),(5,3,NULL),(6,4,31),(7,NULL,30),
   (9,6,60),(12,1,10),(14,7,70),(19,8,81),(20,9,90);
 
+-- A NULL on the preserved side must prevent a match on the primary key.
+SELECT a.id,c.id FROM aa a LEFT JOIN aa c ON a.id=c.id AND a.v=a.v
+WHERE a.id IN (1,3) ORDER BY a.id;
+
 SELECT a.id,c.id
 FROM aa a LEFT JOIN cc c ON a.k=c.k
 WHERE c.v IN (
@@ -98,6 +108,10 @@ CREATE TABLE nan_keys(k INT PRIMARY KEY, x DOUBLE NOT NULL, v INT NOT NULL);
 INSERT INTO nan_keys VALUES
   (1,bit_cast(unhex('000000000000f87f') AS DOUBLE),11),(2,7,22);
 
+-- Self-equality can also be false for a non-null NaN.
+SELECT a.k,b.v FROM nan_keys a LEFT JOIN nan_keys b
+  ON a.k=b.k AND a.x=a.x
+ORDER BY a.k;
 SELECT a.k,b.v FROM nan_keys a LEFT JOIN nan_keys b
   ON a.k=b.k AND a.x=b.x
 ORDER BY a.k;

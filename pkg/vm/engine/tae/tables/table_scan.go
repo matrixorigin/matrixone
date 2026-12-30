@@ -18,7 +18,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
+	"sort"
 
+	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -30,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"go.uber.org/zap"
 )
 
@@ -289,22 +293,32 @@ func RangeScanInMemoryByObject(
 	return
 }
 
+// withoutCopy makes scans return the columns as they are in the file cache. The
+// batch must not be changed, so it keeps the rows that the transaction
+// cannot see, as deleted ones.
+func withoutCopy(ctx context.Context) context.Context {
+	return WithPreservePhysicalRows(withScanBorrow(ctx))
+}
+
 // ScanSysTable visits snapshot-visible rows one block at a time. The callback
 // must copy anything it retains; the batch is released before the next block.
 func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
-	return ScanSysTableByPrefix(ctx, entry, readTxn, nil, visit)
+	return ScanSysTableByKey(ctx, entry, readTxn, "", nil, visit)
 }
 
-// ScanSysTableByPrefix is ScanSysTable for the rows whose primary key begins
-// with prefix. It reads the blocks that can have such rows only.
-func ScanSysTableByPrefix(
+// ScanSysTableByKey is ScanSysTable for the rows with the given key in a column.
+// For a column of strings the key is a prefix. It reads that column only, in the
+// blocks that can have the key by their zone maps, and the other columns of the
+// blocks that have it.
+func ScanSysTableByKey(
 	ctx context.Context,
 	entry *catalog.TableEntry,
 	readTxn txnif.AsyncTxn,
-	prefix []byte,
+	column string,
+	key []byte,
 	visit func(*batch.BatchWithDeletes, int) error,
 ) error {
-	if entry.ID > 3 {
+	if entry.ID > pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID {
 		panic(fmt.Sprintf("unsupported sys table id %v", entry))
 	}
 	schema := entry.GetLastestSchema(false)
@@ -318,15 +332,18 @@ func ScanSysTableByPrefix(
 		colIdxes = append(colIdxes, col.Idx)
 	}
 	keyIdx := -1
-	if len(prefix) > 0 {
-		keyIdx = schema.GetSingleSortKeyIdx()
+	if len(key) > 0 {
+		if keyIdx = schema.GetColIdx(column); keyIdx < 0 {
+			return moerr.NewInternalErrorf(ctx, "system table %d has no column %s", entry.ID, column)
+		}
 	}
+	scanCtx := withoutCopy(ctx)
 	for it.Next() {
 		obj := it.Item()
 		var mayMatch func(block int) bool
 		if keyIdx >= 0 {
 			var err error
-			if mayMatch, err = blocksByPrefix(ctx, obj, schema.ColDefs[keyIdx].SeqNum, prefix); err != nil {
+			if mayMatch, err = blocksByKey(ctx, obj, schema.ColDefs[keyIdx], key); err != nil {
 				return err
 			}
 		}
@@ -335,21 +352,23 @@ func ScanSysTableByPrefix(
 				return context.Cause(ctx)
 			}
 			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
+			from, to := 0, math.MaxInt
 			if keyIdx >= 0 {
 				if !mayMatch(blkOffset) {
 					continue
 				}
 				// Read the other columns only if the key is there.
-				found, err := blockHasPrefix(ctx, entry, readTxn, schema, keyIdx, &blkid, prefix)
-				if err != nil {
+				sorted := schema.ColDefs[keyIdx].IsSortKey() && obj.IsSorted()
+				var err error
+				if from, to, err = rowsWithKey(scanCtx, entry, readTxn, schema, keyIdx, &blkid, key, sorted); err != nil {
 					return err
 				}
-				if !found {
+				if from == to {
 					continue
 				}
 			}
 			var bat *batch.BatchWithDeletes
-			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.CheckpointAllocator)
+			err := HybridScanByBlock(scanCtx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.CheckpointAllocator)
 			if err != nil {
 				if bat != nil {
 					bat.Close()
@@ -361,13 +380,13 @@ func ScanSysTableByPrefix(
 			}
 			err = func() error {
 				defer bat.Close()
-				for row := 0; row < bat.Length(); row++ {
+				for row := from; row < min(to, bat.Length()); row++ {
 					if row%1024 == 0 {
 						if err := ctx.Err(); err != nil {
 							return context.Cause(ctx)
 						}
 					}
-					if bat.IsDeleted(row) || keyIdx >= 0 && !bytes.HasPrefix(bat.Vecs[keyIdx].GetBytesAt(row), prefix) {
+					if bat.IsDeleted(row) || keyIdx >= 0 && !bytes.HasPrefix(bat.Vecs[keyIdx].GetRawBytesAt(row), key) {
 						continue
 					}
 					if err := visit(bat, row); err != nil {
@@ -384,12 +403,72 @@ func ScanSysTableByPrefix(
 	return context.Cause(ctx)
 }
 
-// blocksByPrefix tells which blocks of an object can have a key with the prefix.
-func blocksByPrefix(ctx context.Context, obj *catalog.ObjectEntry, key uint16, prefix []byte) (func(block int) bool, error) {
+// ScanSysTableColumn visits the values of one column in all visible rows, one
+// block at a time. The callback must copy anything it retains.
+func ScanSysTableColumn(
+	ctx context.Context,
+	entry *catalog.TableEntry,
+	readTxn txnif.AsyncTxn,
+	column string,
+	visit func(values *vector.Vector, row int) error,
+) error {
+	schema := entry.GetLastestSchema(false)
+	idx := schema.GetColIdx(column)
+	if idx < 0 {
+		return moerr.NewInternalErrorf(ctx, "system table %d has no column %s", entry.ID, column)
+	}
+	scanBlock := func(id *objectio.Blockid) error {
+		var bat *batch.BatchWithDeletes
+		defer func() {
+			if bat != nil {
+				bat.Close()
+			}
+		}()
+		if err := HybridScanByBlock(withoutCopy(ctx), entry, readTxn, &bat, schema, []int{idx}, id, engine.CheckpointAllocator); err != nil || bat == nil {
+			return err
+		}
+		for row := range bat.Length() {
+			if bat.IsDeleted(row) {
+				continue
+			}
+			if err := visit(bat.Vecs[0], row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	it := entry.MakeDataVisibleObjectIt(readTxn)
+	defer it.Release()
+	for it.Next() {
+		obj := it.Item()
+		for block := range obj.BlockCnt() {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			id := objectio.NewBlockidWithObjectID(obj.ID(), uint16(block))
+			if err := scanBlock(&id); err != nil {
+				return err
+			}
+		}
+	}
+	return context.Cause(ctx)
+}
+
+// blocksByKey tells which blocks of an object can have the key in a column.
+func blocksByKey(ctx context.Context, obj *catalog.ObjectEntry, col *catalog.ColDef, key []byte) (func(block int) bool, error) {
+	mayHave := func(zm index.ZM) bool {
+		if !zm.IsInited() {
+			return true
+		}
+		if col.Type.IsVarlen() {
+			return zm.PrefixEq(key)
+		}
+		return zm.ContainsKey(key)
+	}
 	if !obj.HasCommittedPersistedData() {
 		return func(int) bool { return true }, nil
 	}
-	if zm := obj.SortKeyZoneMap(); zm.IsInited() && !zm.PrefixEq(prefix) {
+	if col.IsSortKey() && !mayHave(obj.SortKeyZoneMap()) {
 		return func(int) bool { return false }, nil
 	}
 	location := obj.ObjectLocation()
@@ -399,34 +478,51 @@ func blocksByPrefix(ctx context.Context, obj *catalog.ObjectEntry, key uint16, p
 	}
 	data := meta.MustDataMeta()
 	return func(block int) bool {
-		zm := data.GetBlockMeta(uint32(block)).MustGetColumn(key).ZoneMap()
-		return !zm.IsInited() || zm.PrefixEq(prefix)
+		return mayHave(data.GetBlockMeta(uint32(block)).MustGetColumn(col.SeqNum).ZoneMap())
 	}, nil
 }
 
-func blockHasPrefix(
+// rowsWithKey returns a range that has all rows of the block with the key. It is
+// empty if no row that is visible has the key. In a block that is sorted by the
+// column, all rows of the range have the key.
+func rowsWithKey(
 	ctx context.Context,
 	entry *catalog.TableEntry,
 	readTxn txnif.AsyncTxn,
 	schema *catalog.Schema,
 	keyIdx int,
 	blkID *objectio.Blockid,
-	prefix []byte,
-) (bool, error) {
+	key []byte,
+	sorted bool,
+) (from, to int, err error) {
 	var bat *batch.BatchWithDeletes
-	if err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, []int{keyIdx}, blkID, engine.CheckpointAllocator); err != nil {
-		return false, err
-	}
-	if bat == nil {
-		return false, nil
+	if err = HybridScanByBlock(ctx, entry, readTxn, &bat, schema, []int{keyIdx}, blkID, engine.CheckpointAllocator); err != nil || bat == nil {
+		return 0, 0, err
 	}
 	defer bat.Close()
-	for row := range bat.Length() {
-		if !bat.IsDeleted(row) && bytes.HasPrefix(bat.Vecs[0].GetBytesAt(row), prefix) {
-			return true, nil
-		}
+	keys := bat.Vecs[0]
+	to = bat.Length()
+	var notLess func(row int) bool
+	if sorted && keys.GetType().IsVarlen() {
+		notLess = func(row int) bool { return bytes.Compare(keys.GetRawBytesAt(row), key) >= 0 }
+	} else if sorted && keys.GetType().Oid == types.T_uint64 {
+		id := types.DecodeUint64(key)
+		notLess = func(row int) bool { return types.DecodeUint64(keys.GetRawBytesAt(row)) >= id }
 	}
-	return false, nil
+	if notLess != nil {
+		from = sort.Search(to, notLess)
+		to = from + sort.Search(to-from, func(i int) bool { return !bytes.HasPrefix(keys.GetRawBytesAt(from+i), key) })
+	}
+	hasKey := func(row int) bool {
+		return !bat.IsDeleted(row) && bytes.HasPrefix(keys.GetRawBytesAt(row), key)
+	}
+	for from < to && !hasKey(from) {
+		from++
+	}
+	for from < to && !hasKey(to-1) {
+		to--
+	}
+	return from, to, nil
 }
 
 func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn) *batch.BatchWithDeletes {
@@ -461,4 +557,31 @@ func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, read
 		bat.Compact()
 	}
 	return bat
+}
+
+// SysTableColumnMax returns the maximum of an unsigned column in the objects of a
+// system table, also of deleted rows. It reads no rows, so all of them must be in
+// persisted objects.
+func SysTableColumnMax(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, column string) (value uint64, err error) {
+	schema := entry.GetLastestSchema(false)
+	idx := schema.GetColIdx(column)
+	if idx < 0 {
+		return 0, moerr.NewInternalErrorf(ctx, "system table %d has no column %s", entry.ID, column)
+	}
+	it := entry.MakeDataVisibleObjectIt(readTxn)
+	defer it.Release()
+	for it.Next() {
+		obj := it.Item()
+		location := obj.ObjectLocation()
+		meta, err := objectio.FastLoadObjectMeta(ctx, &location, false, obj.GetObjectData().GetFs())
+		if err != nil {
+			return 0, err
+		}
+		zm := meta.MustDataMeta().MustGetColumn(schema.ColDefs[idx].SeqNum).ZoneMap()
+		if !zm.IsInited() || zm.GetType() != types.T_uint64 {
+			return 0, moerr.NewInternalErrorf(ctx, "object %s has no range of column %s", obj.ID().String(), column)
+		}
+		value = max(value, types.DecodeUint64(zm.GetMaxBuf()))
+	}
+	return value, nil
 }

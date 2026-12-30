@@ -188,15 +188,20 @@ func updateRenameColumnInTableDef(
 	primaryKeyDef := tableDef.Pkey
 	primaryKeyPartAffected := false
 	singleColumnPrimaryKeyAffected := false
-	for j, partCol := range primaryKeyDef.Names {
-		if partCol == oldColName {
-			primaryKeyDef.Names[j] = newColName
-			primaryKeyPartAffected = true
-			if len(primaryKeyDef.Names) == 1 {
-				singleColumnPrimaryKeyAffected = true
-				primaryKeyDef.PkeyColName = newColName
+	// Dropping the last materialized key column can leave Pkey nil in an
+	// intermediate COPY definition. A pending ADD PRIMARY KEY tracks its
+	// own identities; this handler only renames an already materialized key.
+	if primaryKeyDef != nil {
+		for j, partCol := range primaryKeyDef.Names {
+			if partCol == oldColName {
+				primaryKeyDef.Names[j] = newColName
+				primaryKeyPartAffected = true
+				if len(primaryKeyDef.Names) == 1 {
+					singleColumnPrimaryKeyAffected = true
+					primaryKeyDef.PkeyColName = newColName
+				}
+				break
 			}
-			break
 		}
 	}
 

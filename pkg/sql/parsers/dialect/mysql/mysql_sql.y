@@ -3742,6 +3742,12 @@ use_stmt:
             role,
         )
     }
+|   USE ACCOUNT account_name
+    {
+        use := tree.NewUse(yylex.(*Lexer).GetDbOrTblNameCStr(""), false, 0, nil)
+        use.Account = $3
+        $$ = use
+    }
 |   USE ROLE role_spec
     {
         name := yylex.(*Lexer).GetDbOrTblNameCStr("")
@@ -8749,6 +8755,10 @@ apply_type:
 
 natural_join:
     NATURAL JOIN
+    {
+        $$ = tree.JOIN_TYPE_NATURAL
+    }
+|   NATURAL INNER JOIN
     {
         $$ = tree.JOIN_TYPE_NATURAL
     }

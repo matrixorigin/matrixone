@@ -99,6 +99,22 @@ func TestRemoveRedundantJoinCondWithinOuterJoinOnList(t *testing.T) {
 	require.Len(t, root.OnList, 2, "deduplication within the same ON clause should be preserved")
 }
 
+func TestRemoveRedundantJoinCondSelfEquality(t *testing.T) {
+	self := makeRedundantJoinCondEquality(t, 0, 0)
+	key := makeRedundantJoinCondEquality(t, 1, 2)
+	root := &planpb.Node{
+		NodeType: planpb.Node_JOIN, JoinType: planpb.Node_LEFT,
+		OnList: []*planpb.Expr{
+			key, self,
+			makeRedundantJoinCondEquality(t, 0, 0), // duplicate
+			makeRedundantJoinCondEquality(t, 1, 1), // implied by the join key
+		},
+	}
+	builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{root}}}
+	builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
+	require.Equal(t, []*planpb.Expr{key, self}, root.OnList)
+}
+
 func TestRemoveRedundantJoinCondDoesNotCrossOuterJoinWithoutOnList(t *testing.T) {
 	builder, root := makeRedundantJoinCondPlan(t, planpb.Node_LEFT, planpb.Node_LEFT, false)
 	builder.qry.Nodes[1].OnList = nil
@@ -132,6 +148,31 @@ func TestRemoveRedundantJoinCondTupleIn(t *testing.T) {
 			builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
 			require.Len(t, child.OnList, 2)
 			require.Len(t, root.OnList, tc.want)
+		})
+	}
+}
+
+func TestRemoveRedundantJoinCondNullableCycle(t *testing.T) {
+	// (a,b,b,a) = (c,c,d,d). With a=1, b=c=NULL, d=2 only a=d is false.
+	// Each comparison can be the last edge of the cycle.
+	edges := []*planpb.Expr{
+		makeRedundantJoinCondEquality(t, 0, 2),
+		makeRedundantJoinCondEquality(t, 1, 2),
+		makeRedundantJoinCondEquality(t, 1, 3),
+		makeRedundantJoinCondEquality(t, 0, 3),
+	}
+	for _, join := range []planpb.Node_JoinType{planpb.Node_MARK, planpb.Node_ANTI} {
+		t.Run(join.String(), func(t *testing.T) {
+			for i := range edges {
+				want := append(append([]*planpb.Expr{}, edges[i:]...), edges[:i]...)
+				root := &planpb.Node{
+					NodeType: planpb.Node_JOIN, JoinType: join,
+					OnList: append(want, makeRedundantJoinCondEquality(t, 2, 0)),
+				}
+				builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*planpb.Node{root}}}
+				builder.removeRedundantJoinCond(0, make(map[[2]int32]int), nil)
+				require.Equal(t, want, root.OnList)
+			}
 		})
 	}
 }
