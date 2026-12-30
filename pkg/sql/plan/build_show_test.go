@@ -946,6 +946,70 @@ func TestShowCreateTextEqualityReplay(t *testing.T) {
 	}
 }
 
+func TestShowCreateGeneralCIServerReplay(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	server := "utf8mb4_general_ci"
+	mock.ctxt.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
+		if name == "collation_server" {
+			return server, nil
+		}
+		return (&MockCompilerContext{}).ResolveVariable(name, true, false)
+	}
+
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	input := batch.NewWithSize(1)
+	defer input.Clean(proc.Mp())
+	input.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+	for _, s := range [][]byte{[]byte("a"), []byte("a "), nil, []byte("a\t"), []byte("A")} {
+		require.NoError(t, vector.AppendBytes(input.Vecs[0], s, s == nil, proc.Mp()))
+	}
+	input.SetRowCount(input.Vecs[0].Length())
+
+	ddl := "CREATE TABLE t (v VARCHAR(16), b VARCHAR(16) COLLATE utf8mb4_bin, " +
+		"g VARCHAR(16) COLLATE utf8mb4_general_ci, e ENUM('x','y'), s SET('x','y'))"
+	for i := 0; i < 2; i++ {
+		table, err := buildTestCreateTableStmt(mock, ddl)
+		require.NoError(t, err)
+		table.Createsql = ddl
+		require.EqualValues(t, types.EnumCollationGeneralCI, table.DefaultCharset)
+		for _, name := range []string{"e", "s"} {
+			require.EqualValues(t, types.EnumCollationGeneralCI, FindColumn(table.Cols, name).Typ.EnumCollation)
+		}
+		assert.Contains(t, showColumnCollationSQL(t.Context(), table), "when 'v' then 'utf8_bin'")
+		bound, _ := bindTableTextColumns(t.Context(), table)
+		for name, want := range map[string][]int{"v": {1}, "b": {1, 2}, "g": {1, 2, 5}} {
+			col := GetColExpr(FindColumn(bound.Cols, name).Typ, 0, 0)
+			args, err := rewriteEnumTextComparison(t.Context(), "=", []*Expr{col, makePlan2StringConstExprWithType("a")}, nil, nil)
+			require.NoError(t, err)
+			pred, err := BindFuncExprImplByPlanExpr(t.Context(), "=", args)
+			require.NoError(t, err)
+			eval, err := colexec.NewExpressionExecutor(proc, pred)
+			require.NoError(t, err)
+			defer eval.Free()
+			out, err := eval.Eval(proc, []*batch.Batch{input}, nil)
+			require.NoError(t, err)
+			require.True(t, out.IsNull(2))
+			var ids []int
+			for row := 0; row < input.RowCount(); row++ {
+				if !out.IsNull(uint64(row)) && vector.GetFixedAtWithTypeCheck[bool](out, row) {
+					ids = append(ids, row+1)
+				}
+			}
+			require.Equal(t, want, ids, name)
+		}
+		rendered, stmt, err := constructShowCreateTableSQL(&mock.ctxt, table, nil)
+		require.NoError(t, err)
+		stmt.Free()
+		if i == 1 {
+			require.Equal(t, ddl, rendered)
+		}
+		// The replay must not depend on the destination's server default.
+		server = "utf8mb4_bin"
+		ddl = rendered
+	}
+}
+
 func TestShowCreateDeclaredTableCollationReplay(t *testing.T) {
 	mock := NewMockOptimizer(false)
 	const ddl = "CREATE TABLE replay_default (c VARCHAR(10), bin VARCHAR(10) COLLATE utf8mb4_bin) COLLATE=utf8mb4_unicode_ci"
