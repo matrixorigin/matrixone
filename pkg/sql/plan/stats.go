@@ -3428,22 +3428,27 @@ func scansCatalogOfAllAccounts(node *plan.Node) bool {
 		return false
 	}
 	for _, filter := range node.FilterList {
+		// Only these select a few values. A range can have all accounts.
 		fn := filter.GetF()
-		if fn == nil || len(fn.Args) < 2 {
+		if fn == nil || len(fn.Args) != 2 {
 			continue
 		}
-		col := fn.Args[0].GetCol()
-		if col == nil {
-			col = fn.Args[1].GetCol()
+		name := fn.GetFunc().GetObjName()
+		if name != "=" && name != "in" && name != "prefix_eq" && name != "prefix_in" {
+			continue
 		}
-		if col == nil || int(col.ColPos) >= len(node.TableDef.Cols) {
+		col, value := fn.Args[0].GetCol(), fn.Args[1]
+		if col == nil && name == "=" {
+			col, value = fn.Args[1].GetCol(), fn.Args[0]
+		}
+		if col == nil || int(col.ColPos) >= len(node.TableDef.Cols) || exprHasColRef(value) {
 			continue
 		}
 		switch node.TableDef.Cols[col.ColPos].Name {
 		case catalog.SystemRelAttr_AccID, catalog.CPrimaryKeyColName,
 			catalog.SystemRelAttr_ID, catalog.SystemColAttr_RelID, catalog.SystemColAttr_UniqName:
 			// Constant lists are folded to vectors.
-			if max(len(fn.Args[1].GetList().GetList()), int(fn.Args[1].GetVec().GetLen())) <= 100 {
+			if max(len(value.GetList().GetList()), int(value.GetVec().GetLen())) <= 100 {
 				return false
 			}
 		}

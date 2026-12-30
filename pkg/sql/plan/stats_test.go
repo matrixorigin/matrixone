@@ -4681,10 +4681,23 @@ func catalogScan(id uint64, filters ...*planpb.Expr) *planpb.Node {
 }
 
 func TestScansCatalogOfAllAccounts(t *testing.T) {
-	filter := func(column int32, value *planpb.Expr) *planpb.Expr {
-		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{Args: []*planpb.Expr{
-			{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: column}}}, value,
-		}}}}
+	column := func(pos int32) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: pos}}}
+	}
+	call := func(name string, args ...*planpb.Expr) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: name}, Args: args,
+		}}}
+	}
+	filter := func(pos int32, value *planpb.Expr) *planpb.Expr {
+		name := "in"
+		if value.GetLit() != nil {
+			name = "="
+		}
+		return call(name, column(pos), value)
+	}
+	all := func(filters ...*planpb.Expr) bool {
+		return scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID, filters...))
 	}
 	list := func(n int) *planpb.Expr {
 		return &planpb.Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: make([]*planpb.Expr, n)}}}
@@ -4701,9 +4714,26 @@ func TestScansCatalogOfAllAccounts(t *testing.T) {
 		require.False(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID, filter(0, values))))
 		require.True(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID, filter(1, values))))
 	}
-	for _, values := range []*planpb.Expr{list(5000), folded(5000)} {
-		require.True(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID, filter(0, values))))
+	for _, n := range []int{100, 101} {
+		for _, values := range []*planpb.Expr{list(n), folded(n)} {
+			require.Equal(t, n > 100, all(filter(0, values)))
+			require.Equal(t, n > 100, all(call("prefix_in", column(0), values)))
+		}
 	}
+
+	// Only a comparison with a few values limits the scan.
+	require.False(t, all(call("=", constant, column(0))))
+	require.False(t, all(call("prefix_eq", column(0), constant)))
+	for _, name := range []string{"<", "<=", ">", ">=", "<>", "not_in", "like"} {
+		require.True(t, all(call(name, column(0), constant)), name)
+		require.True(t, all(call(name, constant, column(0))), name)
+		require.False(t, all(call(name, column(0), constant), filter(0, constant)), name)
+	}
+	require.True(t, all(call("not_in", column(0), list(2))))
+	require.True(t, all(call("between", column(0), constant, constant)))
+	require.True(t, all(call("=", column(0), column(1))))
+	require.True(t, all(call("=", column(0), call("abs", column(1)))))
+	require.True(t, all(call("or", filter(0, constant), filter(1, constant))))
 }
 
 // Only a scan of the tables of all accounts, in a large catalog, uses statistics.

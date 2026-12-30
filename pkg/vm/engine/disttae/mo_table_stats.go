@@ -2260,35 +2260,37 @@ func (d *dynamicCtx) alphaTask(
 				submitted++
 				wg.Add(1)
 
+				// Only this copy has the queue and the state, so the list of all tables
+				// does not keep them. It has the queue from the start: this task waits
+				// for a result of each table, also of one that cannot be subscribed.
+				tbl := tbls[i]
+				tbl.errChan = errQueue
+
 				err = d.alphaTaskPool.Submit(func() {
 					defer wg.Done()
 
-					var err2 error
-					var pState *logtailreplay.PartitionState
-					if !tbls[i].onlyUpdateTS {
-						if pState, err2 = subscribeTable(ctx, service, d.de, tbls[i]); err2 != nil {
+					if !tbl.onlyUpdateTS {
+						pState, err2 := subscribeTable(ctx, service, d.de, tbl)
+						if err2 != nil {
 							if ctx.Err() == nil {
 								logutil.Info(logHeader,
 									zap.String("source", "alpha task"),
 									zap.String("subscribe failed", err2.Error()),
-									zap.String("tbl", tbls[i].String()))
+									zap.String("tbl", tbl.String()))
 							}
 
-							tbls[i].Done(err2)
+							tbl.Done(err2)
 							return
 						}
+						tbl.pState = pState
 					}
 
-					tbls[i].errChan = errQueue
-					// Only the queue holds the state, not the list of all tables.
-					tbl := tbls[i]
-					tbl.pState = pState
 					d.sendTablePair(ctx, tbl)
 				})
 
 				if err != nil {
 					wg.Done()
-					tbls[i].Done(err)
+					tbl.Done(err)
 				}
 			}
 
