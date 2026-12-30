@@ -359,7 +359,6 @@ select id, tag from batches order by id;
 3  ¦  null  𝄀
 4  ¦  null  𝄀
 5  ¦  null
-
 create table scalar_outer (id int primary key);
 insert into scalar_outer values (1),(2);
 create table scalar_inner (id int primary key, b double);
