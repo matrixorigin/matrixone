@@ -1145,7 +1145,7 @@ class Client(BaseMatrixOneClient):
         Usage Examples::
 
             from matrixone import Client
-            from sqlalchemy import select, insert, update, delete, and_, or_, func
+            from sqlalchemy import Column, Float, Integer, String, select, insert, update, delete, and_, or_, func
             from sqlalchemy.orm import declarative_base
 
             Base = declarative_base()

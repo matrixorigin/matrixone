@@ -323,8 +323,9 @@ Full async/await support with async sessions for non-blocking operations:
 
    import asyncio
    from matrixone import AsyncClient
-   from matrixone.orm import declarative_base, Column, Integer, String, DECIMAL
-   from sqlalchemy import select, insert, update, func
+   from matrixone.orm import declarative_base
+   from sqlalchemy import Column, DECIMAL, Integer, String, select, insert, update, func
+
 
    async def async_quickstart():
        client = AsyncClient()

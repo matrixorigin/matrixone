@@ -943,7 +943,7 @@ class AsyncClient(BaseMatrixOneClient):
         Usage Examples::
 
             from matrixone import AsyncClient
-            from sqlalchemy import select, insert, update, delete, and_, or_, func
+            from sqlalchemy import Column, Float, Integer, String, select, insert, update, delete, and_, or_, func
             from sqlalchemy.orm import declarative_base
             import asyncio
 
