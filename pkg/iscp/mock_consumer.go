@@ -569,6 +569,29 @@ func (s *interalSqlConsumer) getInsertRowBuf(ctx context.Context) (err error) {
 
 var unpackWithSchema = types.UnpackWithSchema
 
+// Unpacked keys are native values. Match the representation produced by
+// extractRowFromVector for SQL consumers before appending the predicate.
+func tupleKeySQLValue(value any, scale int32) any {
+	switch v := value.(type) {
+	case types.Decimal64:
+		return v.Format(scale)
+	case types.Decimal128:
+		return v.Format(scale)
+	case types.Decimal256:
+		return v.Format(scale)
+	case types.Time:
+		return v.String2(scale)
+	case types.Datetime:
+		return v.String2(scale)
+	case types.Timestamp:
+		return v.String2(time.UTC, scale)
+	case types.Uuid:
+		return v.String()
+	default:
+		return value
+	}
+}
+
 // getDeleteRowBuf convert delete row to string
 func (s *interalSqlConsumer) getDeleteRowBuf(ctx context.Context) (err error) {
 	s.rowBuf = appendBytes(s.rowBuf[:0], s.deleteRowPrefix)
@@ -577,7 +600,7 @@ func (s *interalSqlConsumer) getDeleteRowBuf(ctx context.Context) (err error) {
 		// single column pk
 		s.rowBuf = appendBytes(s.rowBuf, []byte(s.pkColNames[0]+"="))
 		// transform column into text values
-		if s.rowBuf, err = convertColIntoSql(ctx, s.deleteRow[0], s.deleteTypes[0], s.rowBuf); err != nil {
+		if s.rowBuf, err = appendDeleteKeyLiteral(ctx, s.rowBuf, s.deleteRow[0], s.deleteTypes[0]); err != nil {
 			return
 		}
 	} else {
@@ -592,7 +615,8 @@ func (s *interalSqlConsumer) getDeleteRowBuf(ctx context.Context) (err error) {
 			}
 			//transform column into text values
 			s.rowBuf = appendBytes(s.rowBuf, []byte(s.pkColNames[i]+"="))
-			if s.rowBuf, err = convertColIntoSql(ctx, pkEle, s.deleteTypes[i], s.rowBuf); err != nil {
+			pkEle = tupleKeySQLValue(pkEle, s.deleteTypes[i].Scale)
+			if s.rowBuf, err = appendDeleteKeyLiteral(ctx, s.rowBuf, pkEle, s.deleteTypes[i]); err != nil {
 				return
 			}
 		}
