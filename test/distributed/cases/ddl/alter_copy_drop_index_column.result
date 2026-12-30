@@ -129,4 +129,46 @@ select index_name,column_name from information_schema.statistics where table_sch
 ix  ¦  ix  𝄀
 PRIMARY  ¦  id
 drop table paired_namespace;
+create table generic_namespace(id int primary key,v int,z int,unique key ix(v,z),constraint ix_2 check(z>0));
+insert into generic_namespace values(1,10,20),(2,11,21);
+alter table generic_namespace drop constraint ix,add column ix int unique,drop column v,drop constraint ix_2;
+select * from generic_namespace order by id;
+➤ id[4,32,0]  ¦  z[4,32,0]  ¦  ix[4,32,0]  𝄀
+1  ¦  20  ¦  null  𝄀
+2  ¦  21  ¦  null
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='generic_namespace' order by index_name,seq_in_index;
+➤ index_name[12,64,0]  ¦  column_name[12,256,0]  𝄀
+ix  ¦  ix  𝄀
+PRIMARY  ¦  id
+drop table generic_namespace;
+create table generic_namespace(id int primary key,v int,z int,unique key ix(v));
+insert into generic_namespace values(1,10,20);
+alter table generic_namespace drop constraint ix,add column ix int unique,rename column v to vx,drop column vx,add constraint ix check(z>0),drop constraint ix;
+invalid input: ambiguous constraint name 'ix'; use constraint-specific DROP syntax
+select * from generic_namespace;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  z[4,32,0]  𝄀
+1  ¦  10  ¦  20
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='generic_namespace' order by index_name,seq_in_index;
+➤ index_name[12,64,0]  ¦  column_name[12,256,0]  𝄀
+ix  ¦  v  𝄀
+PRIMARY  ¦  id
+drop table generic_namespace;
+create table generic_namespace(id int primary key,v int,z int,unique key ix(v,z),constraint ix_2 check(z>0));
+insert into generic_namespace values(1,10,20);
+alter table generic_namespace drop constraint ix,add unique(ix),add column ix int unique,drop column v,drop constraint ix_2;
+invalid input: ambiguous constraint name 'ix_2'; use constraint-specific DROP syntax
+select * from generic_namespace;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  z[4,32,0]  𝄀
+1  ¦  10  ¦  20
+alter table generic_namespace drop index ix,add column ix int unique,add unique(ix),drop column v,drop constraint ix_2;
+invalid input: ambiguous constraint name 'ix_2'; use constraint-specific DROP syntax
+select * from generic_namespace;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  z[4,32,0]  𝄀
+1  ¦  10  ¦  20
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='generic_namespace' order by index_name,seq_in_index;
+➤ index_name[12,64,0]  ¦  column_name[12,256,0]  𝄀
+ix  ¦  v  𝄀
+ix  ¦  z  𝄀
+PRIMARY  ¦  id
+drop table generic_namespace;
 drop database alter_copy_drop_index_column;

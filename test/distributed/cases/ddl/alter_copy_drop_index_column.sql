@@ -71,4 +71,27 @@ alter table paired_namespace drop column v,add column ix int unique,drop index i
 select * from paired_namespace;
 select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='paired_namespace' order by index_name,seq_in_index;
 drop table paired_namespace;
+-- Generic UNIQUE retirement frees its name at its own ordinal, not earlier.
+create table generic_namespace(id int primary key,v int,z int,unique key ix(v,z),constraint ix_2 check(z>0));
+insert into generic_namespace values(1,10,20),(2,11,21);
+alter table generic_namespace drop constraint ix,add column ix int unique,drop column v,drop constraint ix_2;
+select * from generic_namespace order by id;
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='generic_namespace' order by index_name,seq_in_index;
+drop table generic_namespace;
+-- A newly named inline UNIQUE makes a later same-name CHECK drop ambiguous.
+create table generic_namespace(id int primary key,v int,z int,unique key ix(v));
+insert into generic_namespace values(1,10,20);
+alter table generic_namespace drop constraint ix,add column ix int unique,rename column v to vx,drop column vx,add constraint ix check(z>0),drop constraint ix;
+select * from generic_namespace;
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='generic_namespace' order by index_name,seq_in_index;
+drop table generic_namespace;
+-- A deferred UNIQUE is named after the surviving inline replacement: ix_2.
+create table generic_namespace(id int primary key,v int,z int,unique key ix(v,z),constraint ix_2 check(z>0));
+insert into generic_namespace values(1,10,20);
+alter table generic_namespace drop constraint ix,add unique(ix),add column ix int unique,drop column v,drop constraint ix_2;
+select * from generic_namespace;
+alter table generic_namespace drop index ix,add column ix int unique,add unique(ix),drop column v,drop constraint ix_2;
+select * from generic_namespace;
+select index_name,column_name from information_schema.statistics where table_schema=database() and table_name='generic_namespace' order by index_name,seq_in_index;
+drop table generic_namespace;
 drop database alter_copy_drop_index_column;

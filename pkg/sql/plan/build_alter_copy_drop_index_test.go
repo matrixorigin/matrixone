@@ -248,3 +248,111 @@ func TestAlterCopyPairedDropDoesNotEnableUniqueFunctionalKey(t *testing.T) {
 	_, err := runOneStmt(mock, t, "create table unsupported_t(id int primary key,v int,unique key ix((v+1)))")
 	require.ErrorContains(t, err, "unsupported index which using expression as keypart")
 }
+
+func TestAlterCopyGenericIndexRetirementNamespace(t *testing.T) {
+	for _, key := range []string{"unique key ix(v)", "unique key ix(v,z)"} {
+		for _, rename := range []bool{false, true} {
+			for _, syntax := range []string{"drop index ix", "drop constraint ix"} {
+				for _, algorithm := range []string{"", "algorithm=copy,"} {
+					for _, spelling := range []string{"ix", "`IX`"} {
+						for _, scenario := range []string{"suffix_check", "replacement_ambiguous", "check_first", "replacement_drop"} {
+							t.Run(fmt.Sprintf("%s/%t/%s/%s/%s/%s", key, rename, syntax, algorithm, spelling, scenario), func(t *testing.T) {
+								checks := ""
+								prefix := ""
+								suffix := ""
+								switch scenario {
+								case "suffix_check":
+									checks = ",constraint ix_2 check(z>0)"
+									suffix = ",drop constraint ix_2"
+								case "replacement_ambiguous":
+									suffix = ",add constraint ix check(z>0),drop constraint ix"
+								case "check_first":
+									checks = ",constraint ix check(z>0)"
+									prefix = "drop check ix,"
+								case "replacement_drop":
+									suffix = ",drop constraint ix"
+								}
+								mock := newCheckAlterOptimizer(t, "create table check_t(i int primary key,v int,z int,"+key+checks+")")
+								source := mock.ctxt.tables["check_t"]
+								before := proto.Clone(source).(*planpb.TableDef)
+								remove := "drop column v"
+								if rename {
+									remove = "rename column v to vx,drop column vx"
+								}
+								query := "alter table check_t " + algorithm + prefix + syntax + ",add column " + spelling + " int unique," + remove + suffix
+								p, err := buildSingleStmt(mock, t, query)
+								if scenario == "replacement_ambiguous" {
+									require.ErrorContains(t, err, "ambiguous constraint name")
+								} else {
+									require.NoError(t, err)
+									def := p.GetDdl().GetAlterTable().CopyTableDef
+									require.Empty(t, def.Checks)
+									if scenario == "replacement_drop" {
+										require.Empty(t, def.Indexes)
+									} else {
+										require.Len(t, def.Indexes, 1)
+										require.Equal(t, "ix", indexNameKey(def.Indexes[0].IndexName))
+										require.True(t, def.Indexes[0].Unique)
+									}
+								}
+								require.Equal(t, before, source)
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+	t.Run("generic CHECK is not the ordinary index with its name", func(t *testing.T) {
+		mock := newCheckAlterOptimizer(t, "create table check_t(i int primary key,v int,z int,key ix(v),constraint ix check(z>0))")
+		p, err := buildSingleStmt(mock, t, "alter table check_t drop constraint ix,add column ix int unique,drop column v")
+		require.NoError(t, err)
+		def := p.GetDdl().GetAlterTable().CopyTableDef
+		require.Empty(t, def.Checks)
+		require.Len(t, def.Indexes, 1)
+		require.Equal(t, "ix_2", def.Indexes[0].IndexName)
+	})
+}
+
+func TestAlterCopyGenericIndexRetirementDeferredNames(t *testing.T) {
+	for _, key := range []string{"unique key ix(v)", "unique key ix(v,z)"} {
+		for _, syntax := range []string{"drop index ix", "drop constraint ix"} {
+			for _, pendingFirst := range []bool{false, true} {
+				for _, rename := range []bool{false, true} {
+					for _, ambiguous := range []bool{false, true} {
+						t.Run(fmt.Sprintf("%s/%s/pendingFirst=%t/rename=%t/ambiguous=%t", key, syntax, pendingFirst, rename, ambiguous), func(t *testing.T) {
+							name := "ix_3"
+							if ambiguous {
+								name = "ix_2"
+							}
+							mock := newCheckAlterOptimizer(t, "create table check_t(i int primary key,v int,z int,"+key+",constraint "+name+" check(z>0))")
+							add := "add column ix int unique,add unique(ix)"
+							if pendingFirst {
+								add = "add unique(ix),add column ix int unique"
+							}
+							remove := "drop column v"
+							if rename {
+								remove = "rename column v to vx,drop column vx"
+							}
+							p, err := buildSingleStmt(mock, t, "alter table check_t "+syntax+","+add+","+remove+",drop constraint "+name)
+							if ambiguous {
+								require.ErrorContains(t, err, "ambiguous constraint name")
+							} else {
+								require.NoError(t, err)
+								def := p.GetDdl().GetAlterTable().CopyTableDef
+								require.Empty(t, def.Checks)
+								require.Len(t, def.Indexes, 2)
+								names := make(map[string]bool)
+								for _, idx := range def.Indexes {
+									names[indexNameKey(idx.IndexName)] = true
+									require.True(t, idx.Unique)
+								}
+								require.Equal(t, map[string]bool{"ix": true, "ix_2": true}, names)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+}
