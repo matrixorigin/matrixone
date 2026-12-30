@@ -2195,7 +2195,7 @@ func (a *MergeScheduler) admitTasks(supp *todoSupporter, tasks []mergeTask, now 
 	rc := a.rc
 	for _, task := range tasks {
 		if _, granted := rc.Acquire(int64(task.eSize)); !granted {
-			v2.TaskMergeOOMPauseCounter.Inc()
+			v2.TaskMergeDeniedCounter.Inc()
 			denied = true
 			if onDenied != nil {
 				onDenied(task)
