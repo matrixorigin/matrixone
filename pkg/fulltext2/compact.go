@@ -135,10 +135,16 @@ func CompactSegments(sqlproc *sqlexec.SqlProcess, cfg TableConfig, capacity, pos
 				return 0, e
 			}
 		}
-		// Attach the doc's INCLUDE values (only for docs the Add loop created; a 0-term
+		// Attach the doc's original docLen (for POSITION_FREE where per-term TF is capped at
+		// MaxCappedTf=255) and INCLUDE values (only for docs the Add loop created; a 0-term
 		// shadow doc is intentionally dropped by MERGE — nothing left to shadow, never matches).
-		if len(incTypes) > 0 && len(d.Terms) > 0 {
-			cur.SetInclude(d.Pk, d.Include)
+		if len(d.Terms) > 0 {
+			if cfg.PositionFree && d.DocLen > 0 {
+				cur.SetDocLen(d.Pk, d.DocLen)
+			}
+			if len(incTypes) > 0 {
+				cur.SetInclude(d.Pk, d.Include)
+			}
 		}
 		nlive++
 		if ReachedSegmentCap(cur, capacity, postingCap) {

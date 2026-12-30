@@ -47,7 +47,7 @@ drop table if exists t5;
 create table t5 (id varchar(191) not null default (uuid()), n varchar(50), primary key(id));
 show create table t5;
 Table    Create Table
-t5    CREATE TABLE `t5` (\n  `id` varchar(191) NOT NULL DEFAULT (uuid()),\n  `n` varchar(50) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+t5    CREATE TABLE `t5` (\n  `id` varchar(191) NOT NULL DEFAULT (uuid()),\n  `n` varchar(50) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4
 insert into t5(n) values('a'),('b');
 select length(id), n from t5 order by n;
 length(id)    n

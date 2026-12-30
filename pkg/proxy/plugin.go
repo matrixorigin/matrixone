@@ -94,7 +94,7 @@ func (r *pluginRouter) RouteForTransfer(
 	switch re.Action {
 	case plugin.Select:
 		if plannedMove(ctx) != nil {
-			return nil, moerr.GetOkExpectedNotSafeToStartTransfer()
+			return nil, errMoveCanceled
 		}
 		if re.CN == nil {
 			return nil, moerr.NewInternalErrorNoCtx("no CN server selected")

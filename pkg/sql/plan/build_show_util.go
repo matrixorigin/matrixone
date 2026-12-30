@@ -214,15 +214,31 @@ func constructCreateTableSQLWithAutoIncrement(
 	var err error
 	var createStr string
 	var unrecoveredGenerated bool
+	bytewiseText := func(col *ColDef) bool {
+		return !col.Hidden && supportsColumnCharset(&col.Typ) && columnCollations[col.Name] == "" &&
+			!hasExplicitUTF8MB4Bin(&col.Typ) && col.Typ.EnumEncoding == types.EnumCollationLegacy
+	}
+	var preserveBytewiseText bool
 	var tableDefaultClause, redundantCollation string
 	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
 		catalogCollation := types.EnumCollationName(tableDef.DefaultCharset)
 		databaseTextDefault := effectiveTextDefault(tableDef, enumDDLDefault{})
+		implicitTextDefault := showCreate && savedTableDefault != nil &&
+			savedTableDefault.collation == "" && databaseTextDefault == ""
+		// A charset-only table clause would reset the ENUM/SET default to binary.
+		// Keep general_ci on the table and pin bytewise text columns separately.
+		preserveBytewiseText = implicitTextDefault && tableDef.DefaultCharset == types.EnumCollationGeneralCI
 		switch {
 		case savedTableDefault != nil && !showCreate:
 			// Preserve an absent declaration when the caller reconstructs a
 			// table using its original table options.
 			tableDefaultClause = formatDeclaredTableDefault(*savedTableDefault)
+		case implicitTextDefault && tableDef.DefaultCharset == types.EnumCollationUTF8Bin &&
+			slices.ContainsFunc(tableDef.Cols, bytewiseText):
+			// The catalog fallback is not an explicit text collation. Replaying
+			// COLLATE utf8mb4_bin would enable PAD SPACE for bytewise columns.
+			// Charset alone pins the ENUM/SET default without changing equality.
+			tableDefaultClause = " DEFAULT CHARACTER SET utf8mb4"
 		case savedTableDefault != nil && (savedTableDefault.charset != "" || savedTableDefault.collation != ""):
 			declared := *savedTableDefault
 			if declared.collation == "" && enumUTF8Charset(declared.charset) && catalogCollation != "" {
@@ -363,6 +379,9 @@ func constructCreateTableSQLWithAutoIncrement(
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
 			name := columnCollations[col.Name]
+			if preserveBytewiseText && bytewiseText(col) {
+				name = "utf8_bin"
+			}
 			// Older catalogs may carry only the case-insensitive matcher.
 			// Respect the declared spelling whenever it is available.
 			if name == "" && inheritGenerated && !showCreate && supportsColumnCharset(&col.Typ) &&

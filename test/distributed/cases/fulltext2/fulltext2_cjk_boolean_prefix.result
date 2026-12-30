@@ -36,6 +36,24 @@ select id from ft where match(body) against('苹果*' in boolean mode) order by 
 2  𝄀
 3  𝄀
 4
+select id from ft where match(body) against('苹果' in bm25 mode) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3  𝄀
+4
+select id from ft where match(body) against('苹果' in bm25 mode) order by id limit 10;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3  𝄀
+4
+select id from ft where match(body) against('苹' in bm25 mode) order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+3  𝄀
+4
 create table ftm(id int primary key, body varchar(200));
 insert into ftm values
 (1,'苹果香蕉hello'),(2,'苹果香瓜hello'),(3,'苹果香蕉world'),(4,'苹果香蕉help'),(5,'苹果香蕉helloworld');

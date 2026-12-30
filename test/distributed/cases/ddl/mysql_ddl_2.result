@@ -3,7 +3,7 @@ use mysql_ddl_test_db;
 create table if not exists mmysql_ddl_test_t21(id int, name varchar(255)) engine = 'InnoDB';
 show create table mmysql_ddl_test_t21;
 Table    Create Table
-mmysql_ddl_test_t21    CREATE TABLE `mmysql_ddl_test_t21` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mmysql_ddl_test_t21    CREATE TABLE `mmysql_ddl_test_t21` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 create table if not exists mmysql_ddl_test_t22(id int, name varchar(255)) DEFAULT CHARSET=utf8 COLLATE = utf8mb4_general_ci ;
 show create table mmysql_ddl_test_t22;
 Table    Create Table
@@ -11,15 +11,15 @@ mmysql_ddl_test_t22    CREATE TABLE `mmysql_ddl_test_t22` (\n  `id` int DEFAULT 
 create table if not exists mmysql_ddl_test_t23(id int, name varchar(255)) DEFAULT CHARSET = utf8;
 show create table mmysql_ddl_test_t23;
 Table    Create Table
-mmysql_ddl_test_t23    CREATE TABLE `mmysql_ddl_test_t23` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mmysql_ddl_test_t23    CREATE TABLE `mmysql_ddl_test_t23` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 create table if not exists mmysql_ddl_test_t24(id int, name varchar(255)) DEFAULT CHARSET= utf8;
 show create table mmysql_ddl_test_t24;
 Table    Create Table
-mmysql_ddl_test_t24    CREATE TABLE `mmysql_ddl_test_t24` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mmysql_ddl_test_t24    CREATE TABLE `mmysql_ddl_test_t24` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 create table if not exists mmysql_ddl_test_t25(id int, name varchar(255)) DEFAULT CHARSET =utf8;
 show create table mmysql_ddl_test_t25;
 Table    Create Table
-mmysql_ddl_test_t25    CREATE TABLE `mmysql_ddl_test_t25` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mmysql_ddl_test_t25    CREATE TABLE `mmysql_ddl_test_t25` (\n  `id` int DEFAULT NULL,\n  `name` varchar(255) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 create table if not exists mmysql_ddl_test_t26(id int, name varchar(255)) DEFAULT CHARSET     =       utf8 COLLATE=utf8mb4_general_ci ;
 show create table mmysql_ddl_test_t26;
 Table    Create Table
@@ -35,7 +35,7 @@ mmysql_ddl_test_t28    CREATE TABLE `mmysql_ddl_test_t28` (\n  `id` int DEFAULT 
 create table if not exists mmysql_ddl_test_t29(id int, name varchar(255),primary key (id)  USING BTREE);
 show create table mmysql_ddl_test_t29;
 Table    Create Table
-mmysql_ddl_test_t29    CREATE TABLE `mmysql_ddl_test_t29` (\n  `id` int NOT NULL,\n  `name` varchar(255) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mmysql_ddl_test_t29    CREATE TABLE `mmysql_ddl_test_t29` (\n  `id` int NOT NULL,\n  `name` varchar(255) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4
 create table mmysql_ddl_test_t210 (id int);
 LOCK TABLES missing_lock_target WRITE;
 no such table mysql_ddl_test_db.missing_lock_target
@@ -45,7 +45,7 @@ alter table mmysql_ddl_test_t210 add column class varchar(50);
 UNLOCK TABLES;
 show create table mmysql_ddl_test_t210;
 Table    Create Table
-mmysql_ddl_test_t210    CREATE TABLE `mmysql_ddl_test_t210` (\n  `id` int DEFAULT NULL,\n  `class` varchar(50) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mmysql_ddl_test_t210    CREATE TABLE `mmysql_ddl_test_t210` (\n  `id` int DEFAULT NULL,\n  `class` varchar(50) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 create table mmysql_ddl_test_t211 (id int AUTO_INCREMENT);
 show create table mmysql_ddl_test_t211;
 Table    Create Table

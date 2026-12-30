@@ -80,18 +80,26 @@ func (g *publishedViewExecution) checkTxnMeta(ctx context.Context, meta txn.TxnM
 	return nil
 }
 
+type publishedViewFullScanSize struct {
+	stats    *plan.Stats
+	blockNum int32
+}
+
 // Size live, authorized scans for placement without re-entering the planner's
 // name resolver or moving any predicates across the output stream. Estimates
-// are advisory; physical identity and snapshot are still checked at scan open.
-func (c *Compile) sizePublishedViewScans(q *plan.Query) error {
+// are advisory; keep the full sizes of refined scans until query placement
+// can decide whether to use the refinements.
+func (c *Compile) sizePublishedViewScans(q *plan.Query) ([]publishedViewFullScanSize, error) {
 	g := c.publishedView
 	if g == nil || len(g.streams.LiveScans) == 0 {
-		return nil
+		return nil, nil
 	}
 	ctx := c.proc.Ctx
-	if err := g.checkTxn(ctx, c.proc.GetTxnOperator()); err != nil {
-		return err
+	tx := c.proc.GetTxnOperator()
+	if err := g.checkTxn(ctx, tx); err != nil {
+		return nil, err
 	}
+	var fullSizes []publishedViewFullScanSize
 	for _, id := range g.streams.LiveScans {
 		n := q.Nodes[id]
 		def := n.TableDef
@@ -99,19 +107,22 @@ func (c *Compile) sizePublishedViewScans(q *plan.Query) error {
 			AccId: uint32(n.ObjRef.PubInfo.TenantId), DatabaseID: def.DbId, TableID: def.TblId,
 			DbName: def.DbName, TableName: def.Name,
 		}
-		info := c.e.Stats(defines.AttachAccountId(ctx, key.AccId), key, false)
+		publisherCtx := defines.AttachAccountId(ctx, key.AccId)
+		info := c.e.Stats(publisherCtx, key, false)
 		if info == nil || info.BlockNumber <= 0 || !(info.TableCnt > 0) {
 			continue
 		}
 		if n.Stats == nil {
 			n.Stats = plan2.DefaultStats()
 		}
-		// No block selectivity estimate was used in this definition, so
-		// size against the full input, not the small visible output or LIMIT.
 		n.Stats.BlockNum = int32(min(info.BlockNumber, math.MaxInt32))
 		n.Stats.Cost = info.TableCnt
+		if blocks, ok := c.publishedViewObjectBlockEstimate(publisherCtx, tx, n, info); ok {
+			fullSizes = append(fullSizes, publishedViewFullScanSize{stats: n.Stats, blockNum: n.Stats.BlockNum})
+			n.Stats.BlockNum = blocks
+		}
 	}
-	return ctx.Err()
+	return fullSizes, ctx.Err()
 }
 
 func (c *Compile) compilePublishedViewConsumer(nodeID int32, nodes []*plan.Node) ([]*Scope, error) {
