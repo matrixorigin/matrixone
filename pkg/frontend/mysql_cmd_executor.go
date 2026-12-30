@@ -1520,6 +1520,26 @@ func doSetVar(
 		}
 	}
 
+	// Stage user-variable targets for both text and prepared multi-SET. Keep
+	// system-variable setters in their established order, including their
+	// transaction boundaries and runtime side effects.
+	var staged map[string]*UserDefinedVar
+	if len(sv.Assignments) > 1 {
+		for _, assign := range sv.Assignments {
+			if !assign.System && !assign.SetNames {
+				staged = make(map[string]*UserDefinedVar)
+				break
+			}
+		}
+	}
+	// Direct SET reads pre-statement user values and types (#34587).
+	// Only prepared SET exposes earlier assignments to later RHS expressions.
+	if preparedExpression && staged != nil {
+		previous := execCtx.stagedUserVariables
+		execCtx.stagedUserVariables = staged
+		defer func() { execCtx.stagedUserVariables = previous }()
+	}
+
 	var err error = nil
 	var ok bool
 	var userVarIsBin bool
@@ -1738,10 +1758,24 @@ func doSetVar(
 				}
 			}
 		} else {
+			replayable := !preparedExpression && sql != "" && execCtx.singleStatementQuery
+			if staged != nil {
+				key := strings.ToLower(name)
+				previous := staged[key]
+				if previous == nil {
+					// An unassigned user variable has no assignment history.
+					previous, _ = ses.GetUserDefinedVar(key)
+				}
+				variable, prepareErr := newUserDefinedVar(
+					value, sql, userVarIsBin, userVarType, replayable, previous, userVarRuntimeDomain)
+				if prepareErr != nil {
+					return prepareErr
+				}
+				staged[key] = variable
+				return nil
+			}
 			err = ses.setUserDefinedVarWithTypeAndReplayability(
-				name, value, sql, userVarIsBin, userVarType,
-				!preparedExpression && sql != "" && execCtx.singleStatementQuery,
-				userVarRuntimeDomain)
+				name, value, sql, userVarIsBin, userVarType, replayable, userVarRuntimeDomain)
 			if err != nil {
 				return err
 			}
@@ -1936,57 +1970,6 @@ func doSetVar(
 		return err
 	}
 
-	if preparedExpression && len(sv.Assignments) > 1 {
-		type userDefinedVarSnapshot struct {
-			value  *UserDefinedVar
-			exists bool
-		}
-		original := make(map[string]userDefinedVarSnapshot, len(sv.Assignments))
-		ses.mu.Lock()
-		for _, assign := range sv.Assignments {
-			name := strings.ToLower(assign.Name)
-			if _, captured := original[name]; captured {
-				continue
-			}
-			value, exists := ses.userDefinedVars[name]
-			if value != nil {
-				copied := *value
-				value = &copied
-			}
-			original[name] = userDefinedVarSnapshot{value: value, exists: exists}
-		}
-		ses.mu.Unlock()
-
-		completed := false
-		defer func() {
-			if completed {
-				return
-			}
-			ses.mu.Lock()
-			defer ses.mu.Unlock()
-			for name, snapshot := range original {
-				if snapshot.exists {
-					ses.userDefinedVars[name] = snapshot.value
-				} else {
-					delete(ses.userDefinedVars, name)
-				}
-			}
-		}()
-
-		for index, assign := range sv.Assignments {
-			item, evalErr := evaluateAssignment(index, assign)
-			if evalErr != nil {
-				return evalErr
-			}
-			if err = applyAssignment(item); err != nil {
-				return err
-			}
-			markSystemReplayability(assign)
-		}
-		completed = true
-		return nil
-	}
-
 	for index, assign := range sv.Assignments {
 		item, evalErr := evaluateAssignment(index, assign)
 		if evalErr != nil {
@@ -1996,6 +1979,14 @@ func doSetVar(
 			return err
 		}
 		markSystemReplayability(assign)
+	}
+	if len(staged) > 0 {
+		ses.mu.Lock()
+		for name, variable := range staged {
+			ses.userDefinedVars[name] = variable
+		}
+		ses.mu.Unlock()
+		ses.cleanCache()
 	}
 	return nil
 }
@@ -6302,7 +6293,6 @@ func executeStmtWithWorkspace(ses FeSession,
 			return executionAccountRollback(execCtx.reqCtx)
 		}
 	}
-	var autocommit bool
 	//derived stmt shares the same txn with ancestor.
 	//it only executes select statements.
 
@@ -6363,7 +6353,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	)
 	execCtx.txnOpt.activeTxnAtStart = ses.GetTxnHandler().InActiveTxn()
 	execCtx.txnOpt.activeTxnAtStartKnown = true
-	switch execCtx.stmt.(type) {
+	switch stmt := execCtx.stmt.(type) {
 	case *tree.SetConnectionID:
 		// Proxy assigns the client ID after reauthentication. This changes
 		// only protocol state and must preserve the session's transaction status.
@@ -6373,10 +6363,16 @@ func executeStmtWithWorkspace(ses FeSession,
 		beginStmt = true
 	case *tree.CommitTransaction:
 		execCtx.txnOpt.byCommit = true
+		if stmt.Type == tree.COMPLETION_TYPE_CHAIN {
+			return finishAndChainTxn(ses, execCtx)
+		}
 		finishTxnOnReturn = true
 		return nil
 	case *tree.RollbackTransaction:
 		execCtx.txnOpt.byRollback = true
+		if stmt.Type == tree.COMPLETION_TYPE_CHAIN {
+			return finishAndChainTxn(ses, execCtx)
+		}
 		finishTxnOnReturn = true
 		return nil
 	case *tree.SavePoint, *tree.ReleaseSavePoint:
@@ -6394,17 +6390,10 @@ func executeStmtWithWorkspace(ses FeSession,
 		return err
 	}
 
-	//in session migration, the txn forced to be autocommit.
-	//then the txn can be committed.
-	if execCtx.inMigration {
-		autocommit = true
-	} else {
-		autocommit, err = autocommitValue(ses)
-		if err != nil {
-			return err
-		}
+	autocommit, err := statementAutocommit(ses, execCtx.inMigration)
+	if err != nil {
+		return err
 	}
-
 	execCtx.txnOpt.autoCommit = autocommit
 	err = ses.GetTxnHandler().Create(execCtx)
 	if err != nil {
