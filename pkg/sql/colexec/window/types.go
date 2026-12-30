@@ -88,12 +88,12 @@ type container struct {
 	// windows of the input; the vectors after them are owned results.
 	rBatWindowCols int
 
-	// Unordered, unpartitioned ROW_NUMBER borrows one child batch until all chunks
-	// have been consumed. It never owns or materializes that input.
-	streamRowNumber    bool
-	rowNumberInput     *batch.Batch
-	rowNumberCounter   uint64
-	rowNumberChildDone bool
+	// Unordered, unpartitioned ROW_NUMBER and RANK borrow one child batch until all chunks
+	// have been consumed. The window never owns or materializes that input.
+	streamMode       rankingStreamMode
+	streamInput      *batch.Batch
+	rowNumberCounter uint64
+	streamChildDone  bool
 
 	runtimeFrames []*plan.FrameClause
 
@@ -255,7 +255,7 @@ func (window *Window) Free(proc *process.Process, pipelineFailed bool, err error
 	ctr.freeLocalRankIndex()
 	ctr.cleanOutput(proc)
 	ctr.freeTotal(proc)
-	ctr.resetRowNumber()
+	ctr.resetStream()
 	ctr.runtimeFrames = nil
 	ctr.clearCivilOrder()
 	// Free aggregators before the batch so an error exit from Call (which skips
@@ -280,7 +280,7 @@ func (window *Window) Free(proc *process.Process, pipelineFailed bool, err error
 func (ctr *container) resetParam() {
 	ctr.status = receive
 	ctr.emitOffset = 0
-	ctr.resetRowNumber()
+	ctr.resetStream()
 	ctr.desc = nil
 	ctr.nullsLast = nil
 	ctr.clearSortState()
