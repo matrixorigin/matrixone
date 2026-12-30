@@ -128,12 +128,9 @@ func routableShardInfo(si pb.ShardInfoQueryResult) (ShardInfo, bool) {
 // queryShardInfoRawFn is overridable in tests. Production uses the real RPC.
 var queryShardInfoRawFn = queryShardInfoRaw
 
-// getShardMembership returns replica IDs and their service addresses from the
-// queried peer's gossip view. Unlike GetShardInfo it does NOT require an elected
-// leader: as long as the peer's gossip registry knows the shard, ok=true is
-// returned with whatever members the peer has on file. This is the form the
-// zombie self-check needs, because the scenario that produces zombies is
-// exactly the one where HAKeeper has no leader.
+// getShardMembership discovers peers without requiring an elected leader.
+// A shard record with no members is not yet usable, even if the peer reports
+// an epoch. Individual members may still lack a service address.
 func getShardMembership(
 	ctx context.Context,
 	sid string,
@@ -141,7 +138,7 @@ func getShardMembership(
 	shardID uint64,
 ) (map[uint64]string, uint64, bool, error) {
 	si, ok, err := queryShardInfoRawFn(ctx, sid, address, shardID, true, false)
-	if err != nil || !ok {
+	if err != nil || !ok || len(si.Replicas) == 0 {
 		return nil, 0, false, err
 	}
 	members := make(map[uint64]string, len(si.Replicas))
@@ -168,7 +165,7 @@ func getCommittedShardMembership(
 	if err != nil {
 		return nil, 0, err
 	}
-	if !ok || si.Epoch == 0 {
+	if !ok || si.Epoch == 0 || len(si.Replicas) == 0 {
 		return nil, 0, dragonboat.ErrShardNotFound
 	}
 	members := make(map[uint64]string, len(si.Replicas))
@@ -179,8 +176,8 @@ func getCommittedShardMembership(
 }
 
 // queryShardInfoRaw issues the GET_SHARD_INFO RPC and returns the raw response
-// without applying the leader-known filter. ok=false means the queried peer
-// has no record of the shard in its gossip registry.
+// without applying the leader-known filter. A pending shard returns false, nil.
+// A missing shard returns ErrShardNotFound.
 func queryShardInfoRaw(
 	ctx context.Context,
 	sid string,
@@ -294,8 +291,11 @@ func (s *Service) getShardInfo(
 		panic(moerr.NewInvalidStateNoCtx("gossip registry not enabled"))
 	}
 	shard, ok := r.GetShardInfo(shardID)
-	if !ok {
-		return pb.ShardInfoQueryResult{}, false
+	// During replay Dragonboat can publish the shard ID before its voters.
+	// Preserve registry presence and leave Replicas nil for a pending shard.
+	// A published voter set gets a map even if every address is filtered out.
+	if !ok || len(shard.Nodes) == 0 {
+		return pb.ShardInfoQueryResult{}, ok
 	}
 	result := pb.ShardInfoQueryResult{
 		ShardID:  shard.ShardID,

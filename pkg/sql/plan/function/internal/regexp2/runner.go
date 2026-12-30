@@ -613,7 +613,7 @@ func (r *runner) execute() error {
 
 		case syntax.Set:
 
-			if r.forwardchars() < 1 || !r.code.Sets[r.operand(0)].CharIn(r.forwardcharnext()) {
+			if r.forwardchars() < 1 || !r.code.Sets[r.operand(0)].CharInWithCase(r.forwardRawChar(), r.caseInsensitive) {
 				break
 			}
 
@@ -695,7 +695,7 @@ func (r *runner) execute() error {
 			set := r.code.Sets[r.operand(0)]
 
 			for c > 0 {
-				if !set.CharIn(r.forwardcharnext()) {
+				if !set.CharInWithCase(r.forwardRawChar(), r.caseInsensitive) {
 					goto BreakBackward
 				}
 				c--
@@ -766,7 +766,7 @@ func (r *runner) execute() error {
 			i := c
 
 			for ; i > 0; i-- {
-				if !set.CharIn(r.forwardcharnext()) {
+				if !set.CharInWithCase(r.forwardRawChar(), r.caseInsensitive) {
 					r.backwardnext()
 					break
 				}
@@ -883,7 +883,7 @@ func (r *runner) execute() error {
 			pos := r.trackPeekN(1)
 			r.textto(pos)
 
-			if !r.code.Sets[r.operand(0)].CharIn(r.forwardcharnext()) {
+			if !r.code.Sets[r.operand(0)].CharInWithCase(r.forwardRawChar(), r.caseInsensitive) {
 				break
 			}
 
@@ -1148,7 +1148,7 @@ func (r *runner) forwardchars() int {
 	return r.runtextend - r.runtextpos
 }
 
-func (r *runner) forwardcharnext() rune {
+func (r *runner) forwardRawChar() rune {
 	var ch rune
 	if r.rightToLeft {
 		r.runtextpos--
@@ -1158,6 +1158,11 @@ func (r *runner) forwardcharnext() rune {
 		r.runtextpos++
 	}
 
+	return ch
+}
+
+func (r *runner) forwardcharnext() rune {
+	ch := r.forwardRawChar()
 	if r.caseInsensitive {
 		return unicode.ToLower(ch)
 	}
@@ -1335,9 +1340,7 @@ func (r *runner) findFirstChar() bool {
 		}
 	} else {
 		for i := r.forwardchars(); i > 0; i-- {
-			n := r.forwardcharnext()
-			//fmt.Printf("%v in %v: %v\n", string(n), set.String(), set.CharIn(n))
-			if set.CharIn(n) {
+			if set.CharInWithCase(r.forwardRawChar(), r.caseInsensitive) {
 				r.backwardnext()
 				return true
 			}

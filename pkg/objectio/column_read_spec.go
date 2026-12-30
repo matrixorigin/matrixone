@@ -102,14 +102,24 @@ func (s *ColumnReadSpec) missingEntry(seqnum uint16) (columnReadEntry, error) {
 }
 
 // HistoricalColumnTypeCompatible accepts stored CHAR and VARCHAR columns
-// written before a width increase. Widening preserves the representation.
-// All other comparisons follow Type.Eq, including charset and collation.
+// written before a width increase, including legacy zero-width columns.
+// Widening preserves the representation. All other comparisons follow Type.Eq,
+// including charset and collation.
 func HistoricalColumnTypeCompatible(stored, expected types.Type) bool {
 	if (expected.Oid == types.T_char || expected.Oid == types.T_varchar) &&
-		stored.Width > 0 && stored.Width < expected.Width {
+		expected.Oid.IsVarlenaWidthIncrease(stored.Width, expected.Width) {
 		stored.Width = expected.Width
 	}
 	return expected.Eq(stored)
+}
+
+// AppendColumnTypeCompatible is HistoricalColumnTypeCompatible, but accepts
+// also CHAR and VARCHAR columns that are wider than expected. An increase of the
+// width changes only the system tables. A log can hold rows of a table that was
+// opened after the increase, and a restart replays them into the table as of a
+// checkpoint before the increase.
+func AppendColumnTypeCompatible(stored, expected types.Type) bool {
+	return HistoricalColumnTypeCompatible(stored, expected) || HistoricalColumnTypeCompatible(expected, stored)
 }
 
 // ColumnType returns the read schema's type for a projected sequence.

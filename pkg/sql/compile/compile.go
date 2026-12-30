@@ -389,6 +389,7 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.executionGeneration = 0
 	c.runSqlToken = 0
 	c.createNamePinsAdmitted = false
+	c.disableRetry = false
 	c.retryTimes = 0
 	c.resultMetadataFrozen.Store(false)
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
@@ -591,6 +592,7 @@ func (c *Compile) clear() {
 	c.executionGeneration = 0
 	c.runSqlToken = 0
 	c.createNamePinsAdmitted = false
+	c.disableRetry = false
 	c.retryTimes = 0
 	c.affectRows.Store(0)
 	c.addr = ""

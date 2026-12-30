@@ -18,4 +18,12 @@ select a.k,a.v from f a where a.x>a.y and exists (select 1 from f b where b.k=a.
 rollback;
 execute paired;
 deallocate prepare paired;
+
+-- Each input key must be stored exactly once, even with duplicate matches in d.
+create table targets (b int, id bigint);
+set session optimizer_hints = 'execType=2';
+insert into targets select 1, a.k from f a where a.l=0 and exists (select 1 from d where d.k=a.k);
+insert into targets select 2, a.k from f a where a.l=0 and not exists (select 1 from d where d.k=a.k);
+set session optimizer_hints = default;
+select b, id from targets order by b, id;
 drop database paired_exists;
