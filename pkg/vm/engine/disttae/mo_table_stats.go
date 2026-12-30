@@ -168,7 +168,11 @@ const (
 				on
 					A.account_id = B.account_id and A.reldatabase_id = B.database_id and A.rel_id = B.table_id
 				where
-				    B.table_id is NULL;`
+				    B.table_id is NULL and A.rel_id > %d
+				order by
+				    A.rel_id
+				limit
+				    %d;`
 
 	findDeletedAccountSQL = `
 				select
@@ -1135,6 +1139,10 @@ func (d *dynamicCtx) forceUpdateQuery(
 			return nil, sqlRet.Error()
 		}
 
+		index := make(map[uint64]int, len(tbls))
+		for i, id := range tbls {
+			index[id] = i
+		}
 		for i := range sqlRet.RowCount() {
 			if val, err = sqlRet.Value(ctx, i, 0); err != nil {
 				return
@@ -1150,8 +1158,7 @@ func (d *dynamicCtx) forceUpdateQuery(
 				return
 			}
 
-			idx := slices.Index(tbls, uint64(tblId))
-			oldTS[idx] = timestamp.Timestamp{PhysicalTime: stdTime.UnixNano()}
+			oldTS[index[uint64(tblId)]] = timestamp.Timestamp{PhysicalTime: stdTime.UnixNano()}
 		}
 
 		minTS := types.TS{}
@@ -2195,8 +2202,6 @@ func (d *dynamicCtx) alphaTask(
 					timeoutCnt := 0
 					// waiting reached the limit
 					for i := range tblBackup {
-						// cannot pin this pState
-						tblBackup[i].pState = nil
 						if !tblBackup[i].valid {
 							continue
 						}
@@ -2252,9 +2257,11 @@ func (d *dynamicCtx) alphaTask(
 						}
 					}
 
-					tbls[i].pState = pState
 					tbls[i].errChan = errQueue
-					d.sendTablePair(ctx, tbls[i])
+					// Only the queue holds the state, not the list of all tables.
+					tbl := tbls[i]
+					tbl.pState = pState
+					d.sendTablePair(ctx, tbl)
 				})
 
 				if err != nil {
@@ -2389,33 +2396,64 @@ func (d *dynamicCtx) notify(ch chan struct{}) {
 	}
 }
 
+// newTablesBatch is the number of new tables that are listed at once.
+const newTablesBatch = 100_000
+
 func (d *dynamicCtx) gamaInsertNewTables(
 	ctx context.Context,
 	service string,
 	eng engine.Engine,
 ) {
-	var pairs []tablePair
+	var count int
 	var err error
 	defer func() {
-		logNewTableStats(logutil.GetGlobalLogger(), len(pairs), err)
+		logNewTableStats(logutil.GetGlobalLogger(), count, err)
 	}()
 
+	for last, more := uint64(0), true; more && err == nil; {
+		var pairs []tablePair
+		if pairs, last, more, err = d.nextNewTables(ctx, eng, last, newTablesBatch); err != nil {
+			return
+		}
+		count += len(pairs)
+		if len(pairs) > 0 {
+			err = d.callAlphaWithRetry(ctx, service, pairs, "gama insert new tables", 2)
+		}
+	}
+}
+
+// nextNewTables returns tables without statistics, in the order of their IDs
+// and after the ID last. It also returns the last ID it read, and if there may
+// be more tables.
+func (d *dynamicCtx) nextNewTables(
+	ctx context.Context,
+	eng engine.Engine,
+	last uint64,
+	limit int,
+) (pairs []tablePair, newLast uint64, more bool, err error) {
 	sql := fmt.Sprintf(findNewTableSQL,
 		catalog.MO_CATALOG, catalog.MO_TABLES,
 		catalog.MO_CATALOG, catalog.MO_TABLE_STATS,
+		last, limit,
 	)
 	sqlRet := d.executeSQL(ctx, sql, "insert new table-0: get new tables")
-	if err = sqlRet.Error(); err != nil || sqlRet.RowCount() == 0 {
+	if err = sqlRet.Error(); err != nil {
 		return
 	}
 
+	newLast = last
+	more = sqlRet.RowCount() == uint64(limit)
 	var val any
 	var accIds, dbIds, tblIds []uint64
 	for i := range sqlRet.RowCount() {
+		if val, err = sqlRet.Value(ctx, i, 4); err != nil {
+			return
+		}
+		newLast = val.(uint64)
+
 		if val, err = sqlRet.Value(ctx, i, 5); err != nil {
 			return
 		}
-
 		if catalog.IsCatalogOnlyRelation(string(val.([]byte))) {
 			continue
 		}
@@ -2428,22 +2466,11 @@ func (d *dynamicCtx) gamaInsertNewTables(
 		if val, err = sqlRet.Value(ctx, i, 2); err != nil {
 			return
 		}
-		dbId := val.(uint64)
-
-		if val, err = sqlRet.Value(ctx, i, 4); err != nil {
-			return
-		}
-		accIds, dbIds, tblIds = append(accIds, accId), append(dbIds, dbId), append(tblIds, val.(uint64))
+		accIds, dbIds, tblIds = append(accIds, accId), append(dbIds, val.(uint64)), append(tblIds, newLast)
 	}
-	if pairs, err = buildTablePairs(ctx, eng, accIds, dbIds, tblIds,
-		types.TimestampToTS(eng.LatestLogtailAppliedTime()), false); err != nil {
-		return
-	}
-
-	if len(pairs) == 0 {
-		return
-	}
-	err = d.callAlphaWithRetry(ctx, service, pairs, "gama insert new tables", 2)
+	pairs, err = buildTablePairs(ctx, eng, accIds, dbIds, tblIds,
+		types.TimestampToTS(eng.LatestLogtailAppliedTime()), false)
+	return
 }
 
 // Count selected tables, not successful inserts: a batch can fail partway through.
@@ -3364,7 +3391,7 @@ func subscribeTable(
 
 	e := eng.(*Engine)
 
-	if pState, err = e.PushClient().toSubscribeTable(
+	if pState, err = e.PushClient().subscribeForJob(
 		ctx,
 		uint64(txnTbl.accountId),
 		txnTbl.tableId,

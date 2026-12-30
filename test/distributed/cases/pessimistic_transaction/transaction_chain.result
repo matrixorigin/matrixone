@@ -1,0 +1,39 @@
+drop database if exists txn_chain;
+create database txn_chain;
+use txn_chain;
+create table t (id int primary key);
+start transaction;
+insert into t values (1);
+commit and chain;
+insert into t values (2);
+use txn_chain;
+select id from t order by id;
+➤ id[4,32,0]  𝄀
+1
+rollback;
+select id from t order by id;
+➤ id[4,32,0]  𝄀
+1
+start transaction;
+insert into t values (3);
+rollback and chain;
+insert into t values (4);
+rollback;
+select id from t order by id;
+➤ id[4,32,0]  𝄀
+1
+start transaction read only;
+commit and chain no release;
+insert into t values (5);
+Cannot execute statement in a READ ONLY transaction.
+rollback and chain;
+insert into t values (6);
+Cannot execute statement in a READ ONLY transaction.
+commit and no chain;
+insert into t values (7);
+rollback;
+select id from t order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+7
+drop database txn_chain;
