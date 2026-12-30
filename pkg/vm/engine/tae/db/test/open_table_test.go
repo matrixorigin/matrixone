@@ -363,6 +363,67 @@ func TestScanSysTableWithCache(t *testing.T) {
 }
 
 // Checkpoints and disk GC do not take a table that is not open for a dropped one.
+// A restart reads only the part of the system tables from the checkpoints, and
+// must find all their objects.
+func TestRestartReplaysSystemTables(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer func() { _ = tae.Close() }()
+	newCleanTables(t, tae, 6)
+	drop := func(name string) {
+		txn, database := tae.GetTestDB()
+		_, err := database.GetRelationByName(name) // opens it, as a request does
+		require.NoError(t, err)
+		require.NoError(t, testutil.DropRelation2(ctx, txn, database, name))
+		require.NoError(t, txn.Commit(ctx))
+	}
+	objects := func() map[uint64][]string {
+		all := make(map[uint64][]string)
+		database, err := tae.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+		require.NoError(t, err)
+		txn, err := tae.StartTxn(nil)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, txn.Rollback(ctx)) }()
+		for _, id := range []uint64{pkgcatalog.MO_DATABASE_ID, pkgcatalog.MO_TABLES_ID,
+			pkgcatalog.MO_COLUMNS_ID, pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID} {
+			table, err := database.GetTableEntryByID(id)
+			require.NoError(t, err)
+			data, tombstones := table.MakeDataVisibleObjectIt(txn), table.MakeTombstoneVisibleObjectIt(txn)
+			for data.Next() {
+				all[id] = append(all[id], "data "+data.Item().ID().String())
+			}
+			for tombstones.Next() {
+				all[id] = append(all[id], "tombstone "+tombstones.Item().ID().String())
+			}
+			data.Release()
+			tombstones.Release()
+			slices.Sort(all[id])
+			if id != pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID { // only CNs write to it
+				require.NotEmpty(t, all[id], id)
+			}
+		}
+		return all
+	}
+
+	drop("t0")
+	tae.ForceCheckpoint()
+	want := objects()
+	tae.Restart(ctx)
+	require.Equal(t, want, objects())
+
+	// Also with a global checkpoint and one after it.
+	require.NoError(t, tae.ForceGlobalCheckpoint(ctx, tae.TxnMgr.Now(), 0))
+	drop("t1")
+	tae.ForceCheckpoint()
+	want = objects()
+	tae.Restart(ctx)
+	require.Equal(t, want, objects())
+	for i := 2; i < 6; i++ {
+		tae.BindSchema(&catalog.Schema{Name: fmt.Sprintf("t%d", i)})
+		tae.CheckRowsByScan(25, true)
+	}
+}
+
 func TestCheckpointAndGCWithUnloadedTables(t *testing.T) {
 	ctx := context.Background()
 	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
