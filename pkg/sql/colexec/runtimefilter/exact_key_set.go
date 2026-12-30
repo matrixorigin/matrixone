@@ -46,7 +46,7 @@ func (p *LocalDomainSource) TryExactKeySet(ctx context.Context, batches []*batch
 		state != localDomainTrial && !(state == localDomainBloomOnly && d.fallbackReplaced) {
 		return nil, nil
 	}
-	d.bloom.Shrink(d.buildRows.Load())
+	d.fitBloom()
 	// Test the last batch second to catch a final outlier early.
 	// The complete pass proves every offset before any write.
 	probe := LocalDomainProbe{bloom: d.bloom}

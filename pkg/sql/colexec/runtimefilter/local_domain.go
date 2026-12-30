@@ -556,12 +556,11 @@ func (p *LocalDomainSource) Complete(pass bool) time.Duration {
 		// The filter was sized from the planner's estimate before any key
 		// arrived; fit it to the keys added, so probes touch less memory.
 		start := time.Now()
-		d.bloom.Shrink(d.buildRows.Load())
+		keys := d.fitBloom()
 		// More keys than the filter was sized for leave it passing absent
 		// keys too: the domain passes its keys plus that share of the rest.
 		// It must still pass under maxPass, as AddVector requires of the
 		// keys alone.
-		keys := min(1, float64(d.buildRows.Load())/d.maxProbeNDV)
 		fpr := d.bloom.FalsePositiveRate()
 		d.buildTime.Add(int64(time.Since(start)))
 		if keys+fpr*(1-keys) >= d.maxPass {
@@ -572,6 +571,14 @@ func (p *LocalDomainSource) Complete(pass bool) time.Duration {
 		close(d.done)
 	}
 	return flushTime
+}
+
+// fitBloom sizes the filter from the final build cardinality before
+// either publishing it or reusing its storage for an exact set.
+func (d *LocalDomain) fitBloom() float64 {
+	rows := d.buildRows.Load()
+	d.bloom.Shrink(rows)
+	return min(1, float64(rows)/d.maxProbeNDV)
 }
 
 func (d *LocalDomain) Wait(ctx context.Context) (*bloomfilter.BlockedFilter, bool, error) {

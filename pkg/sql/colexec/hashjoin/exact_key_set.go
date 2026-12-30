@@ -27,7 +27,23 @@ import (
 // CanProbeExactKeySet reports whether a hit produces one probe row.
 // INNER needs the uniqueness proof. Keep SEMI under the same contract
 // without changing its separate, potentially approximate runtime filter.
-func (hashJoin *HashJoin) CanProbeExactKeySet() bool {
+func (hashJoin *HashJoin) CanProbeExactKeySet(parent *HashJoin) bool {
+	// Adjacent lookups can exchange iterators to test the more
+	// selective key first or avoid gathering the child's payload.
+	// An exact set has no iterator to lend or use for that exchange.
+	if strictIntLookup(hashJoin) && strictIntLookup(parent) {
+		return false
+	}
+	if hashJoin.NumChildren() == 1 {
+		child, _ := hashJoin.GetChildren(0).(*HashJoin)
+		if plainLookup(hashJoin) && plainLookup(child) && child.HashOnPK {
+			return false
+		}
+	}
+	return hashJoin.probesExactKeyOnly()
+}
+
+func (hashJoin *HashJoin) probesExactKeyOnly() bool {
 	if !hashJoin.HashOnPK || !(hashJoin.IsInner() || hashJoin.IsLeftSemi()) || hashJoin.IsRightJoin || hashJoin.IsShuffle ||
 		hashJoin.NonEqCond != nil || hashJoin.JoinDiagnostic != nil || hashJoin.OwnsConstantFilterDiagnostics ||
 		hashJoin.EmitCompressedRowCount || hashJoin.ExistenceOnly || hashJoin.CanSkipProbe || len(hashJoin.RuntimeFilterSpecs) != 0 ||

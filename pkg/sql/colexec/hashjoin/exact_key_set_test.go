@@ -51,9 +51,9 @@ func TestExactKeySetEligibility(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			j := &HashJoin{JoinType: plan.Node_INNER, HashOnPK: true, ResultCols: []colexec.ResultPos{{Rel: 0, Pos: 0}}, EqConds: [][]*plan.Expr{{newExpr(0, typ)}, {newExpr(0, typ)}}}
-			require.True(t, j.CanProbeExactKeySet())
+			require.True(t, j.CanProbeExactKeySet(nil))
 			test.change(j)
-			require.False(t, j.CanProbeExactKeySet())
+			require.False(t, j.CanProbeExactKeySet(nil))
 		})
 	}
 }
@@ -67,7 +67,7 @@ func TestExactKeySetJoin(t *testing.T) {
 			j.LeftTypes = append(j.LeftTypes, typ)
 			j.JoinType, j.NonEqCond, j.HashOnPK = kind, nil, true
 			h.NeedBatches, h.NeedAllocateSels, h.HashOnPK = false, false, true
-			require.True(t, j.CanProbeExactKeySet())
+			require.True(t, j.CanProbeExactKeySet(nil))
 			t.Cleanup(func() {
 				j.Free(tc.proc, false, nil)
 				h.Free(tc.proc, false, nil)
