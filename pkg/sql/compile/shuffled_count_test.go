@@ -116,28 +116,55 @@ func TestShuffledCountFallback(t *testing.T) {
 }
 
 func TestShuffledCountMerge(t *testing.T) {
+	// Both plans must merge the same counts, including zero for the
+	// group whose only supplier is NULL.
+	want := map[string]int64{"ax": 4, "ax ": 2, "z": 0}
 	for _, tc := range []struct {
 		name  string
+		fused bool
 		spill int64
-	}{{"resident", 0}, {"spill", 1}} {
+	}{
+		{name: "unfused"},
+		{name: "resident", fused: true},
+		{name: "spill", fused: true, spill: 1},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, n, child, s := shuffledCountPlan(t)
 			proc := c.proc
 			local := s.RootOp.(*group.Group)
+			if !tc.fused {
+				// Keep the shuffle but make the DISTINCT too small to fuse.
+				child.Stats.Outcnt = 100
+			}
 			root := c.compileMergeGroup(n, []*Scope{s}, c.pn.GetQuery().Nodes, false)[0]
 			defer root.release()
 			defer root.FreeOperator(c)
-			require.Same(t, local, s.RootOp.GetOperatorBase().GetChildren(0))
+			output := s.RootOp.GetOperatorBase().GetChildren(0).(*group.Group)
 			require.True(t, local.NeedEval)
-			require.Len(t, local.GroupBy, 3)
-			require.Nil(t, local.ProjectList)
-			require.True(t, local.Aggs[0].IsDistinct())
-			require.Same(t, child.GroupBy[3], local.Aggs[0].GetArgExpressions()[0])
+			if tc.fused {
+				require.Same(t, local, output)
+				require.Len(t, local.GroupBy, 3)
+				require.Nil(t, local.ProjectList)
+				require.True(t, local.Aggs[0].IsDistinct())
+				require.Same(t, child.GroupBy[3], local.Aggs[0].GetArgExpressions()[0])
+			} else {
+				require.Same(t, local, output.GetChildren(0))
+				require.False(t, output.NeedEval)
+				require.Empty(t, local.Aggs)
+			}
 			require.Len(t, child.GroupBy, 4)
 			merge := root.RootOp.(*group.MergeGroup)
 			require.False(t, merge.Aggs[0].IsDistinct())
 			require.True(t, merge.PartialKeyNullable)
 			require.EqualValues(t, group.HStr, merge.PartialHashMode)
+
+			// MergeGroup consumes a fused final count as an ordinary COUNT
+			// partial. Check the declared layout here and actual NULLs below.
+			state, ok, err := group.PartialStateTypes(proc.Mp(), merge.Aggs)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Len(t, state, 1)
+			require.Equal(t, types.T_int64, state[0].Oid)
 
 			// Exercise the compiled operators on two streams with distinct
 			// supplier domains, reversed dimension order and NULLs.
@@ -164,6 +191,14 @@ func TestShuffledCountMerge(t *testing.T) {
 				op.SpillMem = tc.spill
 				op.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{b, b}))
 				require.NoError(t, op.Prepare(proc))
+				if !tc.fused {
+					partial := dupOperator(output, lane, 2).(*group.Group)
+					defer partial.Release()
+					defer partial.Free(proc, false, nil)
+					partial.AppendChild(op)
+					require.NoError(t, partial.Prepare(proc))
+					op = partial
+				}
 				var out []*batch.Batch
 				for {
 					result, err := vm.Exec(op, proc)
@@ -172,7 +207,7 @@ func TestShuffledCountMerge(t *testing.T) {
 						break
 					}
 					require.Len(t, result.Batch.Vecs, 4)
-					require.Equal(t, types.T_int64, result.Batch.Vecs[3].GetType().Oid)
+					require.Equal(t, state[0].Oid, result.Batch.Vecs[3].GetType().Oid)
 					require.False(t, result.Batch.Vecs[3].HasNull())
 					copyBatch, err := result.Batch.Clone(proc.Mp())
 					require.NoError(t, err)
@@ -206,7 +241,7 @@ func TestShuffledCountMerge(t *testing.T) {
 					got[key] = count
 				}
 			}
-			require.Equal(t, map[string]int64{"ax": 4, "ax ": 2, "z": 0}, got)
+			require.Equal(t, want, got)
 		})
 	}
 }
