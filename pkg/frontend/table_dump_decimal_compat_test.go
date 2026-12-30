@@ -225,3 +225,57 @@ func TestTableDumpJSONDecimalFoldedDefaults(t *testing.T) {
 		})
 	}
 }
+
+// These CREATE plans were serialized on main at 9f5b647537. It preserved
+// integer digits, but rounded strings through the shortest float spelling.
+func TestTableDumpJSONDecimalPreExactDefaults(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "sql", "plan", "testdata", "json_decimal_pre_exact.json"))
+	require.NoError(t, err)
+	var fixtures []struct {
+		SQL                                 string
+		Base                                []byte
+		BaseValue, FreshValue, ReleaseValue int64
+	}
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	require.Len(t, fixtures, 5)
+	coefficient := func(def *pb.TableDef) int64 {
+		lit := def.Cols[0].Default.Expr.GetLit()
+		if v := lit.GetDecimal128Val(); v != nil {
+			return v.GetA()
+		}
+		return lit.GetDecimal64Val().GetA()
+	}
+	for _, fixture := range fixtures {
+		t.Run(fixture.SQL, func(t *testing.T) {
+			var base pb.TableDef
+			require.NoError(t, base.Unmarshal(fixture.Base))
+			compiler := sqlplan.NewMockCompilerContext(false, testutil.NewPlanProcess(t))
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, fixture.SQL, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := sqlplan.BuildPlan(compiler, stmt, false, nil)
+			require.NoError(t, err)
+			target := built.GetDdl().GetCreateTable().TableDef
+			before := proto.Clone(target)
+			_, _, err = sqlplan.RecoverTableDumpV1Bindings(compiler, target)
+			require.ErrorContains(t, err, "cannot verify persisted expression bindings")
+			released, _, err := sqlplan.RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
+			require.NoError(t, err)
+			require.NotNil(t, released)
+			require.Equal(t, fixture.BaseValue, coefficient(&base))
+			require.Equal(t, fixture.FreshValue, coefficient(target))
+			require.Equal(t, fixture.ReleaseValue, coefficient(released))
+			sensitive, _, err := sqlplan.AnalyzeTableDumpWriteBindings(compiler, &base)
+			require.NoError(t, err)
+			require.True(t, sensitive)
+			payload, digest, err := tableDumpBoundExpressions(&base)
+			require.NoError(t, err)
+			restored, _, err := tableDumpRestoredExpressions(target, payload, digest)
+			require.NoError(t, err)
+			_, err = sqlplan.AnalyzeTableDumpBindings(compiler, target, restored)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(base.Cols[0].Default.Expr, restored.Cols[0].Default.Expr))
+			require.True(t, proto.Equal(before, target))
+		})
+	}
+}

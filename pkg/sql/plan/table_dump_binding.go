@@ -396,6 +396,7 @@ const tableDumpBindingFrozenFloatDefaults tableDumpBindingMode = 1 << 13
 const tableDumpBindingPreJSONFolding tableDumpBindingMode = 1 << 14
 const tableDumpBindingLegacyJSONDecimal tableDumpBindingMode = 1 << 35
 const tableDumpBindingReleasedJSONDecimalDefault tableDumpBindingMode = 1 << 36
+const tableDumpBindingPreExactJSONDecimalDefault tableDumpBindingMode = 1 << 39
 
 const tableDumpBindingReleasedBitCount = tableDumpBindingLegacyBitCount | tableDumpBindingReleasedFloatCasts
 
@@ -703,7 +704,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	}
 	// Frozen DEFAULT witnesses bind both sides recursively. Keep the JSON
 	// conversion mode on both sides until their constant values are proved.
-	baseMode := mode &^ (tableDumpBindingLegacyJSONDecimal | tableDumpBindingPreTemporalNullability | tableDumpBindingHistoricalJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude | tableDumpBindingReleasedRadixMetadata | tableDumpBindingReleasedJSONType | tableDumpBindingPreDatetimeFractionalComparison)
+	baseMode := mode &^ (tableDumpBindingPreExactJSONDecimalDefault | tableDumpBindingLegacyJSONDecimal | tableDumpBindingPreTemporalNullability | tableDumpBindingHistoricalJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingReleasedUnixTimestamp | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount | tableDumpBindingPreRadixMagnitude | tableDumpBindingReleasedRadixMetadata | tableDumpBindingReleasedJSONType | tableDumpBindingPreDatetimeFractionalComparison)
 	bindCtx = function.WithPersistedRadixBinding(bindCtx, mode&tableDumpBindingPreRadixMagnitude != 0)
 	// A proof candidate owns one complete era. Do not inherit the
 	// provisional CREATE scaffold's retry policy.
@@ -772,12 +773,15 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		proc.ReplaceTopCtx(function.WithLegacyJapaneseMonthAbbrev(previous))
 		defer proc.ReplaceTopCtx(previous)
 	}
-	if mode&tableDumpBindingHistoricalJSON != 0 {
+	if mode&tableDumpBindingPreExactJSONDecimalDefault != 0 {
+		bindCtx = function.WithPreExactJSONDecimalFold(bindCtx)
+	}
+	if mode&(tableDumpBindingHistoricalJSON|tableDumpBindingPreExactJSONDecimalDefault) != 0 {
 		// Constant folding executes with proc.Ctx. This process is private to
 		// origin verification; restore its context before the next candidate.
 		if mode&tableDumpBindingPreJSON != 0 {
 			bindCtx = function.WithLegacyJSONBinding(bindCtx)
-		} else {
+		} else if mode&tableDumpBindingPreJSONInsertion != 0 {
 			bindCtx = function.WithLegacyJSONInsertion(bindCtx)
 		}
 		previous := proc.Ctx
@@ -2593,11 +2597,11 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					dependency = tableDumpDefaultSession{captureUnfolded: item.kind == "default", observeBitCount: visit.hasBitCount}
 					candidate, err := bind(increment, mode, zone, locale)
 					if dependency.jsonDecimal && !jsonDecimalCandidatesAdded {
-						// Pre-change main and v4.2 used the same conversion, but
-						// only v4.2 predates folded literal provenance.
+						// The same CAST IDs folded differently on main and v4.2.
+						// Probe both before trusting a SQL-only archive.
 						addJSONDecimalModes := func(list []tableDumpBindingMode) []tableDumpBindingMode {
 							for _, era := range list {
-								list = append(list, era|tableDumpBindingLegacyJSONDecimal)
+								list = append(list, era|tableDumpBindingPreExactJSONDecimalDefault, era|tableDumpBindingLegacyJSONDecimal)
 								if recovery == nil {
 									list = append(list, era|tableDumpBindingReleasedJSONDecimalDefault)
 								}
