@@ -243,8 +243,23 @@ func (d *BackupDeltaLocDataSource) Next(
 	return nil, engine.Persisted, nil
 }
 
+// A snapshot scan owns the batches it loaded from object stats. Backup
+// rewrites supply their own batches and keep using them after the scan.
 func (d *BackupDeltaLocDataSource) Close() {
+	if len(d.tombstones) == 0 {
+		return
+	}
+	for key, obj := range d.ds {
+		obj.cleanTombstoneBatches()
+		delete(d.ds, key)
+	}
+}
 
+func (o *objData) cleanTombstoneBatches() {
+	for _, bat := range o.data {
+		bat.Clean(engine.DebugAllocator)
+	}
+	o.data = nil
 }
 
 func (d *BackupDeltaLocDataSource) ApplyTombstones(
@@ -401,6 +416,10 @@ func (d *BackupDeltaLocDataSource) GetTombstones(
 						}
 					}
 					if id == 0 {
+						// A later block can read the same tombstone object again.
+						if prev := d.ds[name.String()]; prev != nil {
+							prev.cleanTombstoneBatches()
+						}
 						d.ds[name.String()] = &objData{
 							stats:      &tombstone,
 							dataType:   objectio.SchemaData,
@@ -1104,7 +1123,9 @@ func ReWriteCheckpointAndBlockFromKey(
 	defer encoder.Close()
 	if len(insertObjBatch) > 0 {
 		objectInfoMeta := ckputil.NewObjectListBatch(ckpReader.mp)
+		defer objectInfoMeta.Clean(ckpReader.mp)
 		tombstoneInfoMeta := ckputil.NewObjectListBatch(ckpReader.mp)
+		defer tombstoneInfoMeta.Clean(ckpReader.mp)
 		infoInsert := make(map[int]*objData, 0)
 		infoInsertTombstone := make(map[int]*objData, 0)
 		for tid := range insertObjBatch {
@@ -1192,6 +1213,7 @@ func ReWriteCheckpointAndBlockFromKey(
 
 	} else {
 		dest := ckputil.NewObjectListBatch(ckpReader.mp)
+		defer dest.Clean(ckpReader.mp)
 		if err = ckpReader.ForEachRow(
 			ctx,
 			func(

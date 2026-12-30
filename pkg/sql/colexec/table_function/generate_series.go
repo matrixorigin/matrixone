@@ -30,6 +30,12 @@ import (
 
 type genNumState[T int32 | int64] struct {
 	start, end, step, next T
+	exhausted              bool
+}
+
+func (g *genNumState[T]) rewind() {
+	g.next = g.start
+	g.exhausted = false
 }
 
 type genDatetimeState struct {
@@ -98,7 +104,7 @@ func initStartAndEndNumNoTypeCheck(gs *genNumState[int64], proc *process.Process
 	if gs.step == 0 {
 		return moerr.NewInvalidInput(proc.Ctx, "generate_series step cannot be zero")
 	}
-	gs.next = gs.start
+	gs.rewind()
 	return nil
 }
 
@@ -163,6 +169,7 @@ func (g *generateSeriesArg) end(tf *TableFunction, proc *process.Process) error 
 }
 
 func (g *generateSeriesArg) reset(tf *TableFunction, proc *process.Process) {
+	g.i64State.rewind()
 	if g.batch != nil {
 		g.batch.CleanOnlyData()
 	}
@@ -247,17 +254,49 @@ func (g *genNumState[T]) capUnitStepSeries(limit uint64) {
 	}
 }
 
-func buildNextNumBatch[T int32 | int64](g *genNumState[int64], rbat *batch.Batch, maxSz int, proc *process.Process) {
-	cnt := 0
-	for cnt = 0; cnt < maxSz; cnt++ {
-		if (g.step > 0 && (g.next < g.start || g.next > g.end)) || (g.step < 0 && (g.next > g.start || g.next < g.end)) {
-			break
-		} else {
-			vector.AppendFixed(rbat.Vecs[0], g.next, false, proc.Mp())
-			g.next += g.step
-		}
+func buildNextNumBatch[T int32 | int64](g *genNumState[int64], rbat *batch.Batch, maxSz int, proc *process.Process) error {
+	if g.exhausted || maxSz <= 0 {
+		return nil
 	}
-	rbat.SetRowCount(cnt)
+
+	// Unsigned distances cover the entire BIGINT domain, including a
+	// descending step of MinInt64. Count steps before adding the first row
+	// because a unit-step series can contain 2^64 rows.
+	var distance, stride uint64
+	switch {
+	case g.step > 0 && g.start <= g.next && g.next <= g.end:
+		distance, stride = uint64(g.end)-uint64(g.next), uint64(g.step)
+	case g.step < 0 && g.start >= g.next && g.next >= g.end:
+		distance, stride = uint64(g.next)-uint64(g.end), -uint64(g.step)
+	default:
+		return nil
+	}
+	steps := distance / stride
+	lastBatch := steps < uint64(maxSz)
+	n := maxSz
+	if lastBatch {
+		n = int(steps) + 1
+	}
+
+	vec := rbat.Vecs[0]
+	if err := vec.PreExtend(n, proc.Mp()); err != nil {
+		return err
+	}
+	vec.SetLength(n)
+	values := vector.MustFixedColWithTypeCheck[T](vec)
+	value := g.next
+	values[0] = T(value)
+	for i := 1; i < n; i++ {
+		value += g.step
+		values[i] = T(value)
+	}
+	// No out-of-range sentinel exists when the last step would wrap.
+	g.exhausted = lastBatch
+	if !lastBatch {
+		g.next = value + g.step
+	}
+	rbat.SetRowCount(n)
+	return nil
 }
 
 func buildNextDatetimeBatch(g *genDatetimeState, rbat *batch.Batch, maxSz int, proc *process.Process) error {
@@ -299,19 +338,19 @@ func buildNextDatetimeStringBatch(g *genDatetimeState, rbat *batch.Batch, maxSz 
 func (g *generateSeriesArg) call(tf *TableFunction, proc *process.Process) (vm.CallResult, error) {
 	// clean up previous batch
 	g.batch.CleanOnlyData()
+	var err error
 	switch g.batch.Vecs[0].GetType().Oid {
 	case types.T_int32:
-		buildNextNumBatch[int32](&g.i64State, g.batch, 8192, proc)
+		err = buildNextNumBatch[int32](&g.i64State, g.batch, 8192, proc)
 	case types.T_int64:
-		buildNextNumBatch[int64](&g.i64State, g.batch, 8192, proc)
+		err = buildNextNumBatch[int64](&g.i64State, g.batch, 8192, proc)
 	case types.T_datetime:
-		if err := buildNextDatetimeBatch(&g.dtState, g.batch, 8192, proc); err != nil {
-			return vm.CancelResult, err
-		}
+		err = buildNextDatetimeBatch(&g.dtState, g.batch, 8192, proc)
 	case types.T_varchar:
-		if err := buildNextDatetimeStringBatch(&g.dtState, g.batch, 8192, proc); err != nil {
-			return vm.CancelResult, err
-		}
+		err = buildNextDatetimeStringBatch(&g.dtState, g.batch, 8192, proc)
+	}
+	if err != nil {
+		return vm.CancelResult, err
 	}
 	if g.batch.RowCount() == 0 {
 		// we are done

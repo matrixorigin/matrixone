@@ -284,6 +284,57 @@ func TestOperatorEnumInUsesOrdinalEquality(t *testing.T) {
 	)
 }
 
+func TestDecimalMembershipBatches(t *testing.T) {
+	checkDecimalMembership(t, types.T_decimal64, types.Decimal64(1), types.Decimal64(1<<63|1))
+	checkDecimalMembership(t, types.T_decimal128, types.Decimal128{B0_63: 1}, types.Decimal128{B0_63: 1, B64_127: 1})
+	checkDecimalMembership(t, types.T_decimal256, types.Decimal256{B0_63: 1}, types.Decimal256{B0_63: 1, B192_255: 1})
+}
+
+func checkDecimalMembership[T types.Decimal](t *testing.T, oid types.T, hit, miss T) {
+	t.Helper()
+	proc := testutil.NewProcess(t)
+	typ := oid.ToType()
+	var zero T
+	members := []T{hit, hit, zero}
+	probes := []T{hit, miss, zero, miss}
+	for _, name := range []string{"in", "not_in"} {
+		t.Run(oid.String()+"/"+name, func(t *testing.T) {
+			resolved := mustResolveFunction(t, proc.Ctx, name, []types.Type{typ, typ})
+			ov, err := GetFunctionById(proc.Ctx, resolved.GetEncodedOverloadID())
+			require.NoError(t, err)
+			eval := ov.testEval(t)
+			present := name == "in"
+			checkFunction(t, proc, eval,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{present, !present, present, !present}, nil),
+				NewFunctionTestInput(typ, probes, nil), NewFunctionTestInput(typ, members, nil))
+
+			// A subsequent batch reuses the set after the first list vector was
+			// released. A shortened probe can have NULL bits beyond its last row.
+			input := vector.NewVec(typ, proc.Mp())
+			defer input.Free(proc.Mp())
+			for i, v := range probes {
+				require.NoError(t, vector.AppendFixed(input, v, i >= 2, proc.Mp()))
+			}
+			out := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+			defer out.Free()
+			for _, rows := range []int{3, 2, 1, 0} {
+				input.SetLength(rows)
+				require.NoError(t, out.PreExtendAndReset(rows))
+				require.NoError(t, eval([]*vector.Vector{input, nil}, out, proc, rows))
+				result := out.GetResultVector()
+				require.Equal(t, max(0, rows-2), result.GetNulls().Count())
+				for j := 0; j < rows; j++ {
+					if j == 2 {
+						require.True(t, result.IsNull(2))
+						continue
+					}
+					require.Equal(t, (j == 0) == present, vector.GetFixedAtWithTypeCheck[bool](result, j))
+				}
+			}
+		})
+	}
+}
+
 func TestOperatorFixedNotInNullableListUsesThreeValuedLogic(t *testing.T) {
 	proc := testutil.NewProcess(t)
 

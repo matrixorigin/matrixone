@@ -2137,6 +2137,9 @@ func (gs *GlobalStats) publishStatsForGenerationAtTableVersion(
 		return false, err
 	}
 	defer pin.Release()
+	if _, err = cc.EnsureTableID(ctx, pin, key.TableID, types.MaxTs().ToTimestamp()); err != nil {
+		return false, err
+	}
 
 	published := false
 	var publicationErr error

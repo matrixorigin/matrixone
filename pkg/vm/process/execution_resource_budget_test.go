@@ -833,6 +833,12 @@ func TestExecutionResourceBudgetUsesCurrentMemoryInputs(t *testing.T) {
 	if err != nil || ceiling.CNMemoryCap == 0 {
 		t.Fatalf("current memory inputs did not produce a finite cap: %+v %v", ceiling, err)
 	}
+	proc := &Process{Base: &BaseProcess{Lim: Limitation{Size: 2 << 20}}}
+	before := proc.ExecutionResourceSnapshot()
+	cap, err := proc.ExecutionQueryCapHint()
+	require.NoError(t, err)
+	require.EqualValues(t, 2<<20, cap)
+	require.Equal(t, before, proc.ExecutionResourceSnapshot(), "planning must not open a generation")
 }
 
 func BenchmarkExecutionResourceBudgetAllocationAccount(b *testing.B) {

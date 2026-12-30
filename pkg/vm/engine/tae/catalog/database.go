@@ -565,46 +565,42 @@ func (e *DBEntry) RemoveEntry(table *TableEntry) (err error) {
 		zap.Any("operand", table.String()))
 	e.Lock()
 	defer e.Unlock()
-	if n, ok := e.entries[table.ID]; !ok {
+	node := e.entries[table.ID]
+	if node == nil {
 		return moerr.GetOkExpectedEOB()
-	} else {
-		delete(e.renameUndo, table.ID)
-		table.RLock()
-		defer table.RUnlock()
-		prevname := ""
-		// clean all name because RemoveEntry can be called by GC、
-		table.LoopChainLocked(func(m *MVCCNode[*TableMVCCNode]) bool {
-			if prevname == m.BaseNode.Schema.Name {
-				return true
-			}
-			prevname = m.BaseNode.Schema.Name
-			tenantID := m.BaseNode.Schema.AcInfo.TenantID
-			fullname := genTblFullName(tenantID, prevname)
-			nn := e.nameNodes[fullname]
-			if nn == nil {
-				return true
-			}
-			nn.DeleteNode(table.ID)
-			if nn.Length() == 0 {
-				delete(e.nameNodes, fullname)
-			}
-			return true
-		})
-
-		// When Rollback, the last mvcc has already removed
-		fullname := table.GetFullName()
-		nn := e.nameNodes[fullname]
-		if nn != nil {
-			nn.DeleteNode(table.ID)
-			if nn.Length() == 0 {
-				delete(e.nameNodes, fullname)
-			}
-		}
-		e.link.Delete(n)
-		delete(e.entries, table.ID)
-		table.retireAObjectMetrics()
 	}
-	return
+	e.removeEntryLocked(table, node)
+	return nil
+}
+
+func (e *DBEntry) removeEntryLocked(table *TableEntry, node *linkedlist.GenericDLNode[*TableEntry]) {
+	delete(e.renameUndo, table.ID)
+	table.RLock()
+	defer table.RUnlock()
+	removeName := func(fullname string) {
+		nn := e.nameNodes[fullname]
+		if nn == nil {
+			return
+		}
+		nn.DeleteNode(table.ID)
+		if nn.Length() == 0 {
+			delete(e.nameNodes, fullname)
+		}
+	}
+	prevname := ""
+	// clean all name because RemoveEntry can be called by GC、
+	table.LoopChainLocked(func(m *MVCCNode[*TableMVCCNode]) bool {
+		if prevname != m.BaseNode.Schema.Name {
+			prevname = m.BaseNode.Schema.Name
+			removeName(genTblFullName(m.BaseNode.Schema.AcInfo.TenantID, prevname))
+		}
+		return true
+	})
+	// When Rollback, the last mvcc has already removed
+	removeName(table.GetFullName())
+	e.link.Delete(node)
+	delete(e.entries, table.ID)
+	table.retireAObjectMetrics()
 }
 
 // Catalog entry is created in following steps:

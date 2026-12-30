@@ -48,6 +48,8 @@ type RunnerReader interface {
 	ICKPRange(start, end *types.TS, cnt int) []*CheckpointEntry
 	GetCompacted() *CheckpointEntry
 
+	FinishedCheckpoints() []logtail.CheckpointLocation
+
 	// for test, delete in next phase
 	GetAllCheckpoints() []*CheckpointEntry
 	GetAllCheckpointsForBackup(compact *CheckpointEntry) []*CheckpointEntry

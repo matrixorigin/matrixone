@@ -106,6 +106,19 @@ func TestQuantifiedOuterProjection(t *testing.T) {
 	}
 }
 
+func TestQuantifiedOuterProjectionCollation(t *testing.T) {
+	for _, probe := range []string{"'BLUE'", "o.txt", "o.txt collate utf8mb4_bin"} {
+		t.Run(probe, func(t *testing.T) {
+			opt := newTestOptimizer(t)
+			registerMockV1IndexDDL(t, opt, 99007,
+				"create table labels (id int primary key, txt varchar(18) collate utf8mb4_unicode_ci)")
+			q := mustPlan(t, opt, "select "+probe+" in (select o.txt from (select 7) d) from labels o").GetQuery()
+			require.NotNil(t, q.Correlation)
+			require.NoError(t, q.ValidateCorrelation())
+		})
+	}
+}
+
 func TestQuantifiedOuterProjectionPreservesRestrictions(t *testing.T) {
 	for _, tc := range []struct {
 		name, expr string

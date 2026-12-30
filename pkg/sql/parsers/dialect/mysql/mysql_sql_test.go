@@ -2584,6 +2584,22 @@ func TestQuoteIdentifer(t *testing.T) {
 	).check(t, 1, tree.WithQuoteIdentifier())
 }
 
+func TestQuoteExpressionIdentifiers(t *testing.T) {
+	quote := tree.WithQuoteIdentifierIf(IdentifierNeedsQuoting)
+	for _, name := range []string{"value", "graph", "property"} {
+		col := tree.NewUnresolvedColName(name)
+		require.Equal(t, name, tree.StringWithOpts(col, dialect.MYSQL, quote))
+	}
+	for _, name := range []string{"x-y", "two words", "1e3", "NuLl", "current_timestamp", "$a$b", "a.b", "列"} {
+		col := tree.NewUnresolvedColName(name)
+		require.Equal(t, "`"+name+"`", tree.StringWithOpts(col, dialect.MYSQL, quote))
+	}
+	col := tree.NewUnresolvedName(tree.NewCStr("t_1", 1), tree.NewCStr("a`b", 1))
+	require.Equal(t, "t_1.a`b", tree.String(col, dialect.MYSQL))
+	require.Equal(t, "t_1.`a``b`", tree.StringWithOpts(col, dialect.MYSQL, quote))
+	require.Equal(t, "`t_1`.`a``b`", tree.StringWithOpts(col, dialect.MYSQL, tree.WithQuoteIdentifier(), quote))
+}
+
 func TestQuoteSelectAlias(t *testing.T) {
 	tests := []struct {
 		name string
@@ -2673,6 +2689,30 @@ func TestRestoreSnapshotFromSyntaxHint(t *testing.T) {
 	_, err = ParseOne(context.Background(), "restore database ki from nonsense kis", 1)
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), hint)
+}
+
+func TestJoinGroupingRoundTrip(t *testing.T) {
+	for _, from := range []string{
+		"a natural join (b natural right join c)",
+		"a natural join b natural right join c",
+		"a left join (b join c on b.k = c.k) on a.k = b.k",
+		"a join (b join c using (k)) using (id)",
+		"a natural join (b natural left join (c natural join d))",
+		"a cross join (select k from b) as d",
+		"a join (b) on a.k = b.k",
+	} {
+		t.Run(from, func(t *testing.T) {
+			stmt := mustParseStatement(t, t.Context(), "select * from "+from)
+			defer stmt.Free()
+			formatted := tree.String(stmt, dialect.MYSQL)
+			parsed := mustParseStatement(t, t.Context(), formatted)
+			defer parsed.Free()
+
+			want := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables
+			got := parsed.(*tree.Select).Select.(*tree.SelectClause).From.Tables
+			require.Equal(t, want, got, formatted)
+		})
+	}
 }
 
 func TestValid(t *testing.T) {

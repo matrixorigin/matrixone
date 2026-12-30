@@ -88,6 +88,10 @@ type decimalChainExecutor struct {
 	// query.
 	narrowOut  *vector.Vector
 	narrowRows int
+
+	// Set by evalDictNodes for this batch only. If true, every node
+	// requiring row evaluation multiplies a dictionary by a row slice.
+	dictProducts bool
 }
 
 func (e *decimalChainExecutor) domain(ref int) (int32, int32) {
@@ -332,6 +336,15 @@ func (e *decimalChainExecutor) narrowOperand(ref, start, count int) ([]int64, in
 	return nil, 0, false
 }
 
+// evalChunk dispatches once per chunk, keeping the row loops and the
+// ordinary chunk evaluator independent of the dictionary product path.
+func (e *decimalChainExecutor) evalChunk(start, count int, last []int64) bool {
+	if e.dictProducts {
+		return e.narrowProductChunk(start, count, last)
+	}
+	return e.narrowChunk(start, count, last)
+}
+
 // narrowChunk evaluates rows start..start+count of the chain in int64 and
 // stores the result in last. It reports false when a leaf's value or a node's
 // exact result for some row does not fit int64; last is then unspecified.
@@ -360,6 +373,46 @@ func (e *decimalChainExecutor) narrowChunk(start, count int, last []int64) bool 
 			dst = last
 		}
 		bad |= function.DecimalInt64Chunk(node.op, x, y, dst, xm, ym)
+	}
+	return bad == 0
+}
+
+// dictSource returns the fixed coefficient table and codes of a dictionary
+// operand. Non-dictionary operands have nil codes.
+func (e *decimalChainExecutor) dictSource(ref int) (*[256]int64, []uint8) {
+	if ref >= 0 {
+		node := &e.nodes[ref]
+		return node.dict, node.dictCodes
+	}
+	v := &e.inputs[-ref-1]
+	return v.dict, v.dictCodes
+}
+
+// narrowProductChunk follows narrowChunk's postorder and overflow rule.
+// evalDictNodes already evaluated the dictionary-only nodes. Each remaining
+// node has one dictionary input and one nonconstant, row-aligned input.
+func (e *decimalChainExecutor) narrowProductChunk(start, count int, last []int64) bool {
+	var bad uint64
+	for i := range e.nodes {
+		node := &e.nodes[i]
+		if node.dictCodes != nil {
+			continue
+		}
+		flat := node.left
+		table, codes := e.dictSource(node.right)
+		if codes == nil {
+			flat = node.right
+			table, codes = e.dictSource(node.left)
+		}
+		x, _, ok := e.narrowOperand(flat, start, count)
+		if !ok {
+			return false
+		}
+		dst := e.narrow[i][:count]
+		if i == len(e.nodes)-1 {
+			dst = last
+		}
+		bad |= function.DecimalInt64MulDictChunk(x, table, codes[start:start+count], dst)
 	}
 	return bad == 0
 }
@@ -430,12 +483,21 @@ func (e *decimalChainExecutor) dictOperand(ref int) (codes []uint8, vals []int64
 // with at least one such read. A node whose result for some entry does not
 // fit int64 is left to the rows, which may not hold that entry.
 func (e *decimalChainExecutor) evalDictNodes() {
+	products, results := 0, 0
 	for i := range e.nodes {
 		node := &e.nodes[i]
 		node.dictCodes = nil
 		xc, x, xok := e.dictOperand(node.left)
 		yc, y, yok := e.dictOperand(node.right)
-		if !xok || !yok || xc == nil && yc == nil {
+		if xc == nil && yc == nil {
+			continue
+		}
+		if !xok || !yok {
+			// Only a nonconstant row operand fails dictOperand. The
+			// other operand has codes, so it is the sole dictionary.
+			if node.op == function.MULTI {
+				products++
+			}
 			continue
 		}
 		codes, ndv, xm, ym := xc, len(x), -1, -1
@@ -451,7 +513,11 @@ func (e *decimalChainExecutor) evalDictNodes() {
 			continue
 		}
 		node.dictCodes, node.dictLen = codes, ndv
+		results++
 	}
+	// Keep the existing evaluator for flat or mixed arithmetic, different
+	// dictionaries at one node and failed per-entry operations.
+	e.dictProducts = products > 0 && products+results == len(e.nodes)
 }
 
 // loadDict sets dictCodes and dict from v.value, a NULL-free DICT result,
@@ -666,7 +732,7 @@ func (e *decimalChainExecutor) Eval(p *process.Process, b []*batch.Batch, select
 		count := min(decimalChainRows, n-start)
 		if e.narrow != nil && !declared {
 			last := e.narrow[len(e.nodes)-1][:count]
-			if e.narrowChunk(start, count, last) && function.WidenInt64Chunk(last, out, start) {
+			if e.evalChunk(start, count, last) && function.WidenInt64Chunk(last, out, start) {
 				continue
 			}
 		}
@@ -723,7 +789,7 @@ func (e *decimalChainExecutor) EvalNarrow(p *process.Process, b []*batch.Batch) 
 	}
 	for start := 0; start < n; start += decimalChainRows {
 		end := min(start+decimalChainRows, n)
-		if !e.narrowChunk(start, end-start, out[start:end]) {
+		if !e.evalChunk(start, end-start, out[start:end]) {
 			// The caller evaluates the declared types instead: do not hold
 			// this buffer beside their result.
 			e.releaseNarrowOut()

@@ -1029,6 +1029,8 @@ func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
 		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
 }
 
+const maxFallbackRangeWait = time.Second
+
 // Read reads the entries of vector, and fails before it reads any, with their
 // ReadCloserForRead outputs emptied, when more of them stream than the limit of
 // openStreams. A read that fails, or ends without returning, closes the streams it gave
@@ -1428,7 +1430,7 @@ read_disk_cache:
 			LogEvent(ctx, str_ioMerger_Merge_end)
 		} else {
 			LogEvent(ctx, str_ioMerger_Merge_wait)
-			// A full-object read does not wait for the one that holds its merge.
+			// Recheck the disk cache before deciding whether to wait for a whole-object fill.
 			var completed bool
 			var waitErr error
 			if !mergeKey.FullObject {
@@ -1447,7 +1449,9 @@ read_disk_cache:
 			}
 			if !completed && mergeKey.FullObject {
 				logicalBytes, spanBytes, expensive := vector.expensiveMinimalRangeRead()
-				if mergeKey.CacheFill && expensive {
+				if expensive {
+					// Give the whole-object fill a short chance to publish before
+					// reading the missing entries separately.
 					LogEvent(ctx, str_ioMerger_Merge_wait_expensive_range,
 						logicalBytes, spanBytes)
 					waitStart := time.Now()
@@ -1455,7 +1459,7 @@ read_disk_cache:
 						ctx,
 						mergeKey,
 						generation,
-						maxIOWaitDuration,
+						min(shortIOWaitDuration, maxIOWaitDuration),
 					)
 					waitTime := time.Since(waitStart)
 					stats.AddS3FSReadIOMergerTimeConsumption(waitTime)
@@ -1465,19 +1469,11 @@ read_disk_cache:
 					}
 					if !completed {
 						forcePerEntryRangeRead = true
-						if mayReadMemoryCache {
-							goto read_memory_cache
-						}
-						goto read_disk_cache
 					}
 					if mayReadMemoryCache {
 						goto read_memory_cache
 					}
 					goto read_disk_cache
-				}
-				if expensive {
-					forcePerEntryRangeRead = true
-					goto read_s3
 				}
 				forceMinimalRangeRead = true
 				if rangeKey, ok := s.singleEntryRangeMergeKey(vector); ok {
@@ -1497,7 +1493,7 @@ read_disk_cache:
 					} else {
 						LogEvent(ctx, str_ioMerger_Merge_wait)
 						completed, waitErr = waitForIOGeneration(
-							ctx, rangeKey, rangeGeneration, maxIOWaitDuration,
+							ctx, rangeKey, rangeGeneration, min(maxFallbackRangeWait, maxIOWaitDuration),
 						)
 						rangeMergeTime := time.Since(rangeMergeStart)
 						stats.AddS3FSReadIOMergerTimeConsumption(rangeMergeTime)
@@ -1512,6 +1508,16 @@ read_disk_cache:
 							}
 							goto read_disk_cache
 						}
+						// The range leader may still own a fill. Read the missing
+						// range directly so readFills cannot rejoin that same GET.
+						// Share the entries but keep the original policy for publication.
+						direct := *vector
+						direct.Policy = (direct.Policy | SkipDiskCache) &^ IndexFileObject
+						direct.indexTier = false
+						if err = s.readStorageWithStats(ctx, &direct, true, false, false); err != nil {
+							return err
+						}
+						return finishCacheUpdates()
 					}
 				}
 				goto read_s3

@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -109,6 +110,7 @@ func (srv *Server) AttachProcByUuidOrWait(
 	}
 	switch item.state {
 	case remoteReceiverReady:
+		item.leaveReady()
 		proc := item.proc
 		ch := item.ch
 		item.proc = nil
@@ -195,7 +197,9 @@ func (srv *Server) PutProcIntoUuidMapWithTerminal(u uuid.UUID, p *process.Proces
 		)
 	}
 
-	srv.uuidCsChanMap.mp[u] = uuidProcMapItem{proc: p, ch: ch, ownerCh: ch, terminal: terminal}
+	startup := fileservice.ReadStartupFromContext(p.Ctx)
+	startup.Add()
+	srv.uuidCsChanMap.mp[u] = uuidProcMapItem{proc: p, ch: ch, ownerCh: ch, terminal: terminal, startup: startup}
 	waiter := srv.uuidCsChanMap.waiters[u]
 	if waiter != nil {
 		waiter.ownerCh = ch
@@ -217,6 +221,7 @@ func (srv *Server) CloseRemoteReceivers(uuids []uuid.UUID, ownerCh process.Remot
 		if !ok || p.ownerCh != ownerCh {
 			continue
 		}
+		p.leaveReady()
 
 		if p.state != remoteReceiverReady && p.state != remoteReceiverFinished &&
 			!srv.retainClosedReceiverForWaitersLocked(uuids[i], p) {
@@ -246,6 +251,7 @@ func (srv *Server) RemoveUuidsOwned(
 	for i := range uuids {
 		item, ok := srv.uuidCsChanMap.mp[uuids[i]]
 		if ok && item.ownerCh == ownerCh {
+			item.leaveReady()
 			if srv.retainClosedReceiverForWaitersLocked(uuids[i], item) {
 				item.proc = nil
 				item.ch = nil

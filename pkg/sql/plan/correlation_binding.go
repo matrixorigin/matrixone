@@ -604,47 +604,6 @@ func compactCorrelationPlan(q *plan.Query) error {
 // CorrelatedScalarResultLimit marks a result LIMIT below its output projection.
 const CorrelatedScalarResultLimit = "correlated-scalar-result-limit"
 
-// The reducer compares virtual columns from the caller (0) and the program (1).
-func (builder *QueryBuilder) bindDependentComparison(
-	sub *plan.SubqueryRef, lhs []*plan.Expr, outputs []plan.Type,
-) (*plan.Expr, error) {
-	op := sub.Op
-	if sub.Typ == plan.SubqueryRef_IN || sub.Typ == plan.SubqueryRef_NOT_IN {
-		op = "="
-	}
-	rhs := make([]*plan.Expr, len(outputs))
-	for i, typ := range outputs {
-		rhs[i] = GetColExpr(typ, 1, int32(i))
-	}
-	if len(lhs) != 1 {
-		cols := make([]*plan.Expr, len(lhs))
-		for i, e := range lhs {
-			cols[i] = GetColExpr(e.Typ, 0, int32(i))
-		}
-		row := &plan.Expr{Typ: plan.Type{Id: int32(types.T_tuple)}, Expr: &plan.Expr_List{List: &plan.ExprList{List: cols}}}
-		return builder.generateRowComparisonWithProjects(op, row, rhs, false)
-	}
-
-	left := GetColExpr(lhs[0].Typ, 0, 0)
-	ctx := builder.ctxByNode[sub.NodeId]
-	// Only the original expressions identify the ENUM behind a display value.
-	if sub.Typ == plan.SubqueryRef_SCALAR || len(rhs) != 1 || len(ctx.projects) == 0 ||
-		!hasCorrCol(ctx.projects[0]) || !needsEnumTextPredicate(op, []*plan.Expr{sub.Child, ctx.projects[0]}, ctx) {
-		return builder.generateRowComparisonWithProjects(op, left, rhs, false)
-	}
-	// Preserve a literal's coercibility without retagging a shared column capture.
-	virtual, _ := collationForExpression(left)
-	if source, ok := collationForExpression(sub.Child); ok && source != virtual {
-		source.apply(&lhs[0].Typ)
-		left.Typ = lhs[0].Typ
-	}
-	args, err := applyEnumTextPredicate(builder.GetContext(), op, []*plan.Expr{left, rhs[0]})
-	if err != nil {
-		return nil, err
-	}
-	return BindFuncExprImplByPlanExpr(builder.GetContext(), op, args)
-}
-
 // bindDependentSubquery closes one lexical boundary. A reference to the direct
 // parent becomes a caller column; a reference beyond it remains correlated in
 // the caller and is forwarded when that caller's boundary is closed. Binding
@@ -695,8 +654,43 @@ func (builder *QueryBuilder) bindDependentSubquery(sub *plan.SubqueryRef, statem
 		} else {
 			call.Lhs = []*plan.Expr{DeepCopyExpr(sub.Child)}
 		}
+		op := sub.Op
+		if sub.Typ == plan.SubqueryRef_IN || sub.Typ == plan.SubqueryRef_NOT_IN {
+			op = "="
+		}
+		lhs := make([]*plan.Expr, len(call.Lhs))
+		rhs := make([]*plan.Expr, len(program.OutputTypes))
+		for i, e := range call.Lhs {
+			lhs[i] = GetColExpr(e.Typ, 0, int32(i))
+			// Materializing a literal as a column must not give it the
+			// coercibility of a column, or it can conflict with the projection.
+			virtual, _ := collationForExpression(lhs[i])
+			if source, ok := collationForExpression(e); ok && source != virtual {
+				source.apply(&e.Typ)
+				lhs[i].Typ = e.Typ
+			}
+		}
+		for i, typ := range program.OutputTypes {
+			rhs[i] = GetColExpr(typ, 1, int32(i))
+			// Local slots carry the display type but not its ENUM origin.
+			// Resolve the rule on the same operands as MARK, then apply it
+			// to the slots so the comparison never replays the probe.
+			if i < len(lhs) && needsEnumTextPredicate(op, []*plan.Expr{call.Lhs[i], getProjectExpr(i, ctx, false)}, ctx) {
+				args, err := applyEnumTextPredicate(builder.GetContext(), op, []*plan.Expr{lhs[i], rhs[i]})
+				if err != nil {
+					return nil, err
+				}
+				lhs[i], rhs[i] = args[0], args[1]
+			}
+		}
+		var left *plan.Expr
+		if len(lhs) == 1 {
+			left = lhs[0]
+		} else {
+			left = &plan.Expr{Typ: plan.Type{Id: int32(types.T_tuple)}, Expr: &plan.Expr_List{List: &plan.ExprList{List: lhs}}}
+		}
 		var err error
-		call.Comparison, err = builder.bindDependentComparison(sub, call.Lhs, program.OutputTypes)
+		call.Comparison, err = builder.generateRowComparisonWithProjects(op, left, rhs, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1107,19 +1101,27 @@ func ancestorOwnsCorrelation(ctx *BindContext, corr *plan.CorrColRef) bool {
 }
 
 func (builder *QueryBuilder) bindDependentJoinCondition(e *plan.Expr) (*plan.Expr, error) {
-	return builder.bindGuardedSubqueries(e, true, nil)
+	return builder.bindGuardedSubqueries(e, true, guardedSubqueryScope{})
+}
+
+type guardedSubqueryScope struct {
+	memo map[int32]*plan.Expr
+	// Only a SET guard that introduced dependent execution may carry the
+	// update's statement owner through a comparison operand.
+	updateCtx *BindContext
+	outerID   int32
 }
 
 // Bind subqueries in conditionally demanded expressions as dependent calls.
 // With guarded=false, the expression itself is demanded, but a later argument
 // of a short-circuit function may still be skipped.
-// A memo preserves the shared first operand of a lowered IFNULL when binding
-// an omitted UDF argument; its condition and result arm use the same value.
-func (builder *QueryBuilder) bindGuardedSubqueries(e *plan.Expr, guarded bool, memo map[int32]*plan.Expr) (bound *plan.Expr, err error) {
+// A comparison operand or omitted UDF argument shares one memo across
+// the condition and result arm of each lowered IFNULL.
+func (builder *QueryBuilder) bindGuardedSubqueries(e *plan.Expr, guarded bool, scope guardedSubqueryScope) (bound *plan.Expr, err error) {
 	if e == nil {
 		return nil, nil
 	}
-	if memo != nil && e.AuxId < 0 {
+	if memo := scope.memo; memo != nil && e.AuxId < 0 {
 		id := e.AuxId
 		if previous, ok := memo[id]; ok {
 			return DeepCopyExpr(previous), nil
@@ -1132,15 +1134,29 @@ func (builder *QueryBuilder) bindGuardedSubqueries(e *plan.Expr, guarded bool, m
 		}()
 	}
 	if sub := e.GetSub(); sub != nil {
+		var statementOwner *BindContext
+		if ctx := scope.updateCtx; ctx != nil {
+			required, err := builder.subqueryInvocationRequired(scope.outerID, sub, ctx, false, guarded)
+			if err != nil {
+				return nil, err
+			}
+			if required {
+				// A pre-existing invocation cannot capture an outer CTE.
+				// Scope is passed by value so sibling readers keep their owner.
+				scope.updateCtx = nil
+			} else {
+				statementOwner = ctx.queryBlockOwner
+			}
+		}
 		if sub.Child != nil {
-			sub.Child, err = builder.bindGuardedSubqueries(sub.Child, guarded, memo)
+			sub.Child, err = builder.bindGuardedSubqueries(sub.Child, guarded, scope)
 			if err != nil {
 				return nil, err
 			}
 		}
 		if guarded {
-			bound, err = builder.bindDependentSubquery(sub)
-			if err == nil && memo != nil {
+			bound, err = builder.bindDependentSubquery(sub, statementOwner)
+			if err == nil && scope.memo != nil {
 				bound.PreparedNumeric = copyPreparedNumericMetadata(e.PreparedNumeric)
 			}
 			return bound, err
@@ -1150,7 +1166,7 @@ func (builder *QueryBuilder) bindGuardedSubqueries(e *plan.Expr, guarded bool, m
 	if f := e.GetF(); f != nil {
 		for i, arg := range f.Args {
 			childGuarded := guarded || i > 0 && conditionallyEvaluatesScalarArgument(f.Func)
-			next, err := builder.bindGuardedSubqueries(arg, childGuarded, memo)
+			next, err := builder.bindGuardedSubqueries(arg, childGuarded, scope)
 			if err != nil {
 				return nil, err
 			}
@@ -1159,7 +1175,7 @@ func (builder *QueryBuilder) bindGuardedSubqueries(e *plan.Expr, guarded bool, m
 	}
 	if list := e.GetList(); list != nil {
 		for i, arg := range list.List {
-			next, err := builder.bindGuardedSubqueries(arg, guarded, memo)
+			next, err := builder.bindGuardedSubqueries(arg, guarded, scope)
 			if err != nil {
 				return nil, err
 			}

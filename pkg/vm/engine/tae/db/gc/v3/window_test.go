@@ -700,28 +700,6 @@ func TestMultiTableObjectReferenceGC(t *testing.T) {
 	t.Logf("Objects to GC: %v", objectsToGC)
 }
 
-// MockSnapshotMeta simulates logtail.SnapshotMeta for testing
-type MockSnapshotMeta struct {
-	tableData map[uint64]bool
-}
-
-// NewMockSnapshotMeta creates a new mock snapshot metadata instance
-func NewMockSnapshotMeta() *MockSnapshotMeta {
-	return &MockSnapshotMeta{
-		tableData: make(map[uint64]bool),
-	}
-}
-
-// AccountToTableSnapshots mocks the same method in logtail.SnapshotMeta
-func (m *MockSnapshotMeta) AccountToTableSnapshots(
-	snapshots *logtail.SnapshotInfo,
-	pitrs *logtail.PitrInfo,
-) (map[uint64][]types.TS, map[uint64]*types.TS) {
-	tableSnapshots := make(map[uint64][]types.TS)
-	tablePitrs := make(map[uint64]*types.TS)
-	return tableSnapshots, tablePitrs
-}
-
 // MockCheckpoint simulates a checkpoint for testing purposes
 type MockCheckpoint struct {
 	tableData map[uint64]map[string][]ObjectEntry

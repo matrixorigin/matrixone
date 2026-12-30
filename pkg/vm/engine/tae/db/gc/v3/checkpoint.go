@@ -515,22 +515,30 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	)
 	c.updateScanWaterMark(ckp)
 	compacted := c.checkpointCli.GetCompacted()
+	var snapshots *logtail.SnapshotInfo
 	var pitrs *logtail.PitrInfo
 	if acctFile != "" || compacted != nil {
 		pitrs, err = c.GetPITRsLocked(ctx)
 		if err != nil {
 			return err
 		}
+		snapshots, err = c.mutation.snapshotMeta.GetSnapshot(
+			ctx, c.sid, c.fs, c.mp, c.mutation.backupProtectionSnapshot.points...,
+		)
+		if err != nil {
+			logutil.Error("GC-REPLAY-GET-SNAPSHOT_ERROR", zap.String("task", c.TaskNameLocked()), zap.Error(err))
+			return err
+		}
 	}
 	if acctFile != "" {
-		// Recover ownership once, before any PITR-based filtering. The
+		// Recover ownership once, before snapshot or PITR filtering. The
 		// incremental path obtains it while consuming the same catalog rows.
 		var readers []*logtail.CKPReader
 		for _, entry := range c.checkpointCli.GetAllCheckpointsForBackup(compacted) {
 			readers = append(readers, logtail.NewCKPReaderWithTableID_V2(
 				entry.GetVersion(), entry.GetLocation(), catalog.MO_TABLES_ID, c.mp, c.fs))
 		}
-		if err = c.mutation.snapshotMeta.ReplayPitrParents(ctx, c.fs, c.mp, pitrs.MinTS(), readers); err != nil {
+		if err = c.mutation.snapshotMeta.ReplayTableOwners(ctx, c.fs, c.mp, pitrs.MinTS(), snapshots, readers); err != nil {
 			return err
 		}
 	}
@@ -546,18 +554,6 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 				zap.String("task", c.TaskNameLocked()),
 				zap.Error(err),
 				zap.String("checkpoint", compacted.String()),
-			)
-			return
-		}
-		var snapshots *logtail.SnapshotInfo
-		snapshots, err = c.GetSnapshotsLocked()
-		if err != nil {
-			logutil.Error(
-				"GC-REPLAY-GET-SNAPSHOT_ERROR",
-				zap.String("task", c.TaskNameLocked()),
-				zap.Duration("duration", time.Since(start)),
-				zap.String("checkpoint", compacted.String()),
-				zap.Error(err),
 			)
 			return
 		}
@@ -1732,23 +1728,24 @@ func (c *checkpointCleaner) DoCheck(ctx context.Context) error {
 		return err
 	}
 
-	tList, pList := c.mutation.snapshotMeta.AccountToTableSnapshots(snapshots, pitr)
+	tableSnapshots := c.mutation.snapshotMeta.TableSnapshots(snapshots, pitr)
 	for name, tables := range ickpObjects {
 		for _, entry := range tables {
 			if cptCkpObjects[name] != nil {
 				continue
 			}
+			sp, bound := tableSnapshots.Get(entry.table)
 			if logtail.ObjectIsSnapshotRefers(
-				entry.stats, pList[entry.table], &entry.createTS, &entry.dropTS, tList[entry.table],
+				entry.stats, bound, &entry.createTS, &entry.dropTS, sp,
 			) {
-				if entry.dropTS.IsEmpty() || entry.dropTS.LT(&cptEnd) || (pList[entry.table] != nil && entry.dropTS.GT(pList[entry.table])) {
+				if entry.dropTS.IsEmpty() || entry.dropTS.LT(&cptEnd) || (bound != nil && entry.dropTS.GT(bound)) {
 					continue
 				}
 				logutil.Error(
 					"GC-SNAPSHOT-REFERS-ERROR",
 					zap.String("task", c.TaskNameLocked()),
 					zap.String("name", entry.stats.ObjectName().String()),
-					zap.String("pitr", pList[entry.table].ToString()),
+					zap.String("pitr", bound.ToString()),
 					zap.String("create-ts", entry.createTS.ToString()),
 					zap.String("drop-ts", entry.dropTS.ToString()),
 				)
@@ -2325,14 +2322,19 @@ func (c *checkpointCleaner) decideUnpublishedObjectCleanup(
 	if err != nil {
 		return ioutil.RetryUnpublishedObjectCleanup, err
 	}
-	db, err := c.checkpointCli.GetCatalog().GetDatabaseByID(object.DBID)
+	tables := c.checkpointCli.GetCatalog()
+	db, err := tables.GetDatabaseByID(object.DBID)
 	if err != nil {
 		return ioutil.DeleteUnpublishedObject, nil
 	}
-	table, err := db.GetTableEntryByID(object.TableID)
-	if err != nil {
+	table, err := tables.OpenTable(c.ctx, db, db.GetTenantID(), "", object.TableID, types.TS{})
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 		return ioutil.DeleteUnpublishedObject, nil
 	}
+	if err != nil {
+		return ioutil.RetryUnpublishedObjectCleanup, err
+	}
+	defer table.Unpin()
 	if _, err = table.GetObjectByID(&objectID, object.IsTombstone); err == nil {
 		return ioutil.ReleaseUnpublishedObjectCleanup, nil
 	}

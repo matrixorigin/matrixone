@@ -1098,6 +1098,14 @@ type RangesShuffleParam struct {
 	Init               bool
 }
 
+// KeyRunProof holds the complete object set certified for one read-only
+// statement. It is local to the executing CN and never sent over the wire.
+type KeyRunProof struct {
+	TableID  uint64
+	Snapshot timestamp.Timestamp
+	Objects  map[types.Objectid]struct{}
+}
+
 type RangesParam struct {
 	BlockFilters       []*plan.Expr //Slice of expressions used to filter zonemap
 	PreAllocBlocks     int          //estimated count of blocks
@@ -1108,6 +1116,7 @@ type RangesParam struct {
 	// MarkKeyRuns asks for the marks that KeyRunReader reports. The table's
 	// primary key must have several columns, the first one an integer.
 	MarkKeyRuns bool
+	KeyRunProof *KeyRunProof
 }
 
 var DefaultRangesParam RangesParam = RangesParam{

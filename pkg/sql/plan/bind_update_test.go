@@ -534,15 +534,17 @@ func TestUpdateNextvalGeneratedColumnUsesMaterializedAssignment(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		generated string
+		selection string
 	}{
-		{name: "dependent", generated: "g bigint generated always as (n + 1) stored"},
-		{name: "independent", generated: "g bigint generated always as (42) stored"},
+		{name: "dependent", generated: "g bigint generated always as (n + 1) stored", selection: "order by id limit 1"},
+		{name: "independent", generated: "g bigint generated always as (42) stored", selection: "order by id limit 1"},
+		{name: "without limit", generated: "g bigint generated always as (n) stored", selection: "where id = 1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := admissionPrefixFixtureContext(t,
 				"create table constraint_test.t_on_update_gen (id int primary key,n bigint,"+test.generated+")")
 			logicPlan := admissionPrefixBuildPlan(t, ctx,
-				"update constraint_test.t_on_update_gen set n=nextval('s') order by id limit 1")
+				"update constraint_test.t_on_update_gen set n=nextval('s') "+test.selection)
 			calls := admissionPrefixFuncCounts(t, logicPlan)["nextval"]
 			require.Equal(t, 1, calls,
 				"generated recomputation must consume the materialized assignment, not a second volatile RHS")

@@ -422,7 +422,7 @@ func (e *Engine) init(ctx context.Context) error {
 
 	// Without a client nothing can be loaded, and the cache holds what it is given.
 	if e.cli != nil {
-		newcache.LoadAccountsOnDemand(e.loadCatalogAccount(newcache))
+		newcache.LoadAccountsOnDemand(catalogLoader{e, newcache}.LoadAccount, catalogLoader{e, newcache})
 	}
 	e.catalog.Swap(newcache).CloseSchemaCache()
 	return nil
