@@ -152,12 +152,12 @@ var (
 			Help:      "Size of the storage usage cache used",
 		})
 
-	TaskMergeOOMPauseCounter = prometheus.NewCounter(
+	TaskMergeDeniedCounter = prometheus.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: "mo",
 			Subsystem: "task",
-			Name:      "merge_oom_pause_total",
-			Help:      "Total number of DN merge scheduler pauses caused by low available memory.",
+			Name:      "merge_denied_total",
+			Help:      "Total number of DN merges that did not start because their memory could not be reserved. One is counted again at each attempt.",
 		})
 
 	TaskMergeAvailableMemoryGauge = prometheus.NewGauge(

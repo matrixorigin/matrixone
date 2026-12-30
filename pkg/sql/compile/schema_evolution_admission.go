@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -1020,6 +1021,155 @@ func SchemaEvolutionSourceCovered(ctx context.Context, c *Compile, target Schema
 // instant ADD COLUMN admission (#33761).
 func InstantAddSourceCovered(ctx context.Context, c *Compile, target SchemaEvolutionTarget) (bool, string, error) {
 	return SchemaEvolutionSourceCovered(ctx, c, target)
+}
+
+type executorSchemaEvolutionCatalogReader struct {
+	eng  engine.Engine
+	proc *process.Process
+	exec executor.SQLExecutor
+}
+
+func (r executorSchemaEvolutionCatalogReader) execOptions() executor.Options {
+	return executor.Options{}.
+		WithDisableIncrStatement().
+		WithTxn(r.proc.GetTxnOperator()).
+		WithAccountID(catalog.System_Account)
+}
+
+func (r executorSchemaEvolutionCatalogReader) QueryMoPubsColumns(ctx context.Context) (PublicationCatalogLayout, error) {
+	return ReadPublicationCatalogLayout(ctx, r.eng, r.proc.GetTxnOperator())
+}
+
+func (r executorSchemaEvolutionCatalogReader) QueryMoPubs(ctx context.Context, sql string) ([]SchemaEvolutionPubRow, error) {
+	res, err := r.exec.Exec(ctx, sql, r.execOptions())
+	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
+	var rows []SchemaEvolutionPubRow
+	var readErr error
+	res.ReadRows(func(count int, cols []*vector.Vector) bool {
+		for i := 0; i < count; i++ {
+			scopeKind, err := readUint8VectorValue(ctx, cols[3], i)
+			if err != nil {
+				readErr = err
+				return false
+			}
+			var queryDef string
+			if !cols[4].IsNull(uint64(i)) {
+				queryDef = cols[4].GetStringAt(i)
+			}
+			rows = append(rows, SchemaEvolutionPubRow{
+				PubName:         cols[0].GetStringAt(i),
+				DatabaseName:    cols[1].GetStringAt(i),
+				TableList:       cols[2].GetStringAt(i),
+				ScopeKind:       scopeKind,
+				QueryDefinition: queryDef,
+			})
+		}
+		return true
+	})
+	return rows, readErr
+}
+
+func (r executorSchemaEvolutionCatalogReader) QueryMoTablesViews(ctx context.Context, sql string) ([]string, error) {
+	res, err := r.exec.Exec(ctx, sql, r.execOptions())
+	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
+	var views []string
+	res.ReadRows(func(count int, cols []*vector.Vector) bool {
+		for i := 0; i < count; i++ {
+			views = append(views, cols[0].GetStringAt(i))
+		}
+		return true
+	})
+	return views, nil
+}
+
+func (r executorSchemaEvolutionCatalogReader) QueryMoTablesOrdinary(ctx context.Context, sql string) ([]SchemaEvolutionTableRow, error) {
+	res, err := r.exec.Exec(ctx, sql, r.execOptions())
+	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
+	var rows []SchemaEvolutionTableRow
+	res.ReadRows(func(count int, cols []*vector.Vector) bool {
+		for i := 0; i < count; i++ {
+			var extra []byte
+			if !cols[1].IsNull(uint64(i)) {
+				extra = slices.Clone(cols[1].GetBytesAt(i))
+			}
+			rows = append(rows, SchemaEvolutionTableRow{
+				TableName: cols[0].GetStringAt(i),
+				ExtraInfo: extra,
+			})
+		}
+		return true
+	})
+	return rows, nil
+}
+
+func (r executorSchemaEvolutionCatalogReader) QueryMoCDCTasks(ctx context.Context, sql string) ([]SchemaEvolutionCDCRow, error) {
+	res, err := r.exec.Exec(ctx, sql, r.execOptions())
+	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
+	var rows []SchemaEvolutionCDCRow
+	res.ReadRows(func(count int, cols []*vector.Vector) bool {
+		for i := 0; i < count; i++ {
+			var filters string
+			if !cols[2].IsNull(uint64(i)) {
+				filters = cols[2].GetStringAt(i)
+			}
+			rows = append(rows, SchemaEvolutionCDCRow{
+				TaskName: cols[0].GetStringAt(i),
+				Tables:   cols[1].GetStringAt(i),
+				Filters:  filters,
+			})
+		}
+		return true
+	})
+	return rows, nil
+}
+
+// InstantAddPlanSourceCovered runs the fast-path planner consumer coverage
+// check using the shared CheckSchemaEvolutionSourceCovered logic (DATABASE *,
+// ALL TABLES, QUERY PUBLICATION, explicit table_list + symmetric view guard,
+// and mo_cdc_task exclude patterns). Execution re-verifies authoritatively
+// under A-X + TN logtail read barrier.
+func InstantAddPlanSourceCovered(
+	ctx context.Context,
+	eng engine.Engine,
+	proc *process.Process,
+	account uint32,
+	def *plan.TableDef,
+	lowerCaseTableNames int64,
+) (bool, error) {
+	if proc == nil || eng == nil || def == nil {
+		return false, moerr.NewInternalError(ctx, "missing engine process for instant ADD COLUMN coverage check")
+	}
+	value, ok := moruntime.ServiceRuntime(proc.GetService()).GetGlobalVariables(moruntime.InternalSQLExecutor)
+	if !ok {
+		return false, moerr.NewInternalError(ctx, "missing internal SQL executor for instant ADD COLUMN")
+	}
+	reader := executorSchemaEvolutionCatalogReader{
+		eng:  eng,
+		proc: proc,
+		exec: value.(executor.SQLExecutor),
+	}
+	target := SchemaEvolutionTarget{
+		AccountID:  account,
+		DatabaseID: def.DbId,
+		Database:   def.DbName,
+		Table:      def.Name,
+		LogicalID:  plan2.SnapshotTableID(def),
+		PhysicalID: def.TblId,
+	}
+	covered, _, err := CheckSchemaEvolutionSourceCovered(ctx, reader, target, lowerCaseTableNames)
+	return covered, err
 }
 
 func isRelationSchemaEvolved(ctx context.Context, rel engine.Relation, planDef *plan.TableDef) bool {

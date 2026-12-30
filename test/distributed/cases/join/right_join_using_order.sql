@@ -52,6 +52,9 @@ insert into issue_32599_t3 values (1,3),(1,10);
 
 -- @metacmp(true)
 select * from issue_32599_t1 natural join (issue_32599_t2 natural join issue_32599_t3) order by c,b,a;
+-- Explicit INNER preserves common columns and their order (#36807).
+-- @metacmp(true)
+select * from issue_32599_t1 natural inner join (issue_32599_t2 natural inner join issue_32599_t3) order by c,b,a;
 -- The left-associated control intentionally has a different star order.
 -- @metacmp(true)
 select * from issue_32599_t1 natural join issue_32599_t2 natural join issue_32599_t3 order by c,b,a;

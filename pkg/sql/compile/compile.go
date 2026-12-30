@@ -389,6 +389,7 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.executionGeneration = 0
 	c.runSqlToken = 0
 	c.createNamePinsAdmitted = false
+	c.disableRetry = false
 	c.retryTimes = 0
 	c.resultMetadataFrozen.Store(false)
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
@@ -591,6 +592,7 @@ func (c *Compile) clear() {
 	c.executionGeneration = 0
 	c.runSqlToken = 0
 	c.createNamePinsAdmitted = false
+	c.disableRetry = false
 	c.retryTimes = 0
 	c.affectRows.Store(0)
 	c.addr = ""
@@ -10084,6 +10086,7 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 		WithDistinct(node.RecursiveUnionDistinct).
 		WithDedupKeys(node.RecursiveDedupKey).
 		WithWorkers(c.capFanoutByMaxDop(int(c.effectiveNCPU())))
+	mergecteArg.FirstVisitKeys, mergecteArg.FirstVisitBound = plan2.FindRecursiveFirstVisit(c.anal.qry, node)
 	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(mergecteArg)
 	c.anal.isFirst = false

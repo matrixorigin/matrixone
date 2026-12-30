@@ -78,6 +78,7 @@ type container struct {
 	jsonFrame     *colexec.ProjectionJSONFrame
 	buf           *batch.Batch
 	expandBuf     *batch.Batch
+	siblings      colexec.ProjectionSiblings
 	projExecutors []colexec.ExpressionExecutor
 	expandOwned   []*vector.Vector
 	nextSet       int
@@ -113,6 +114,7 @@ func (projection *Projection) Free(proc *process.Process, pipelineFailed bool, e
 		}
 	}
 	projection.ctr.projExecutors = nil
+	projection.ctr.siblings = nil
 	projection.ctr.selection.free(proc.Mp())
 	projection.ctr.jsonFrame = nil
 	projection.ctr.buf = nil

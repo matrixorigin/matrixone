@@ -32,6 +32,19 @@ type persistedDDLReplayKey struct{}
 type legacyTableExpressionReplayKey struct{}
 type tableDumpRadixReplayKey struct{}
 type releasedRadixMetadataKey struct{}
+type tableDumpV1IntegerZerofillReplayKey struct{}
+
+// WithTableDumpV1IntegerZerofillReplay permits the v1 archive reader to bind
+// its old CREATE text exactly as before. Integer ZEROFILL was not persisted
+// in the column type; reinterpreting it now can change the stored domain.
+// The reader still has to verify the planned schema before executing CREATE.
+func WithTableDumpV1IntegerZerofillReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tableDumpV1IntegerZerofillReplayKey{}, true)
+}
+
+func isTableDumpV1IntegerZerofillReplay(ctx context.Context) bool {
+	return ctx.Value(tableDumpV1IntegerZerofillReplayKey{}) == true
+}
 
 // WithTableDumpRadixReplay starts archive DDL under the historical radix
 // policy. Bound archives may recreate an expression under the other policy

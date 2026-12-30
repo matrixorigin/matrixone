@@ -136,7 +136,7 @@ func TestPreparePromotionReconcilesStoppedScheduler(t *testing.T) {
 	require.EqualValues(t, 0, removedSupporter.mergingTaskCnt.Load())
 	require.NotNil(t, sched.supps[late.ID()])
 	require.Nil(t, sched.supps[keep.ID()].baseTrigger)
-	require.Same(t, trigger, sched.supps[late.ID()].baseTrigger)
+	require.Equal(t, trigger.settings(), sched.supps[late.ID()].baseTrigger)
 	require.Len(t, sched.pq, 2)
 	require.Nil(t, sched.bootstrapMsg)
 	require.True(t, sched.allPaused)

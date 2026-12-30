@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
+	"sort"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -291,6 +293,13 @@ func RangeScanInMemoryByObject(
 	return
 }
 
+// withoutCopy makes scans return the columns as they are in the file cache. The
+// batch must not be changed, so it keeps the rows that the transaction
+// cannot see, as deleted ones.
+func withoutCopy(ctx context.Context) context.Context {
+	return WithPreservePhysicalRows(withScanBorrow(ctx))
+}
+
 // ScanSysTable visits snapshot-visible rows one block at a time. The callback
 // must copy anything it retains; the batch is released before the next block.
 func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
@@ -328,6 +337,7 @@ func ScanSysTableByKey(
 			return moerr.NewInternalErrorf(ctx, "system table %d has no column %s", entry.ID, column)
 		}
 	}
+	scanCtx := withoutCopy(ctx)
 	for it.Next() {
 		obj := it.Item()
 		var mayMatch func(block int) bool
@@ -342,21 +352,23 @@ func ScanSysTableByKey(
 				return context.Cause(ctx)
 			}
 			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
+			from, to := 0, math.MaxInt
 			if keyIdx >= 0 {
 				if !mayMatch(blkOffset) {
 					continue
 				}
 				// Read the other columns only if the key is there.
-				found, err := blockHasKey(ctx, entry, readTxn, schema, keyIdx, &blkid, key)
-				if err != nil {
+				sorted := schema.ColDefs[keyIdx].IsSortKey() && obj.IsSorted()
+				var err error
+				if from, to, err = rowsWithKey(scanCtx, entry, readTxn, schema, keyIdx, &blkid, key, sorted); err != nil {
 					return err
 				}
-				if !found {
+				if from == to {
 					continue
 				}
 			}
 			var bat *batch.BatchWithDeletes
-			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.CheckpointAllocator)
+			err := HybridScanByBlock(scanCtx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.CheckpointAllocator)
 			if err != nil {
 				if bat != nil {
 					bat.Close()
@@ -368,7 +380,7 @@ func ScanSysTableByKey(
 			}
 			err = func() error {
 				defer bat.Close()
-				for row := 0; row < bat.Length(); row++ {
+				for row := from; row < min(to, bat.Length()); row++ {
 					if row%1024 == 0 {
 						if err := ctx.Err(); err != nil {
 							return context.Cause(ctx)
@@ -412,7 +424,7 @@ func ScanSysTableColumn(
 				bat.Close()
 			}
 		}()
-		if err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, []int{idx}, id, engine.CheckpointAllocator); err != nil || bat == nil {
+		if err := HybridScanByBlock(withoutCopy(ctx), entry, readTxn, &bat, schema, []int{idx}, id, engine.CheckpointAllocator); err != nil || bat == nil {
 			return err
 		}
 		for row := range bat.Length() {
@@ -470,7 +482,10 @@ func blocksByKey(ctx context.Context, obj *catalog.ObjectEntry, col *catalog.Col
 	}, nil
 }
 
-func blockHasKey(
+// rowsWithKey returns a range that has all rows of the block with the key. It is
+// empty if no row that is visible has the key. In a block that is sorted by the
+// column, all rows of the range have the key.
+func rowsWithKey(
 	ctx context.Context,
 	entry *catalog.TableEntry,
 	readTxn txnif.AsyncTxn,
@@ -478,21 +493,36 @@ func blockHasKey(
 	keyIdx int,
 	blkID *objectio.Blockid,
 	key []byte,
-) (bool, error) {
+	sorted bool,
+) (from, to int, err error) {
 	var bat *batch.BatchWithDeletes
-	if err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, []int{keyIdx}, blkID, engine.CheckpointAllocator); err != nil {
-		return false, err
-	}
-	if bat == nil {
-		return false, nil
+	if err = HybridScanByBlock(ctx, entry, readTxn, &bat, schema, []int{keyIdx}, blkID, engine.CheckpointAllocator); err != nil || bat == nil {
+		return 0, 0, err
 	}
 	defer bat.Close()
-	for row := range bat.Length() {
-		if !bat.IsDeleted(row) && bytes.HasPrefix(bat.Vecs[0].GetRawBytesAt(row), key) {
-			return true, nil
-		}
+	keys := bat.Vecs[0]
+	to = bat.Length()
+	var notLess func(row int) bool
+	if sorted && keys.GetType().IsVarlen() {
+		notLess = func(row int) bool { return bytes.Compare(keys.GetRawBytesAt(row), key) >= 0 }
+	} else if sorted && keys.GetType().Oid == types.T_uint64 {
+		id := types.DecodeUint64(key)
+		notLess = func(row int) bool { return types.DecodeUint64(keys.GetRawBytesAt(row)) >= id }
 	}
-	return false, nil
+	if notLess != nil {
+		from = sort.Search(to, notLess)
+		to = from + sort.Search(to-from, func(i int) bool { return !bytes.HasPrefix(keys.GetRawBytesAt(from+i), key) })
+	}
+	hasKey := func(row int) bool {
+		return !bat.IsDeleted(row) && bytes.HasPrefix(keys.GetRawBytesAt(row), key)
+	}
+	for from < to && !hasKey(from) {
+		from++
+	}
+	for from < to && !hasKey(to-1) {
+		to--
+	}
+	return from, to, nil
 }
 
 func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn) *batch.BatchWithDeletes {
@@ -527,4 +557,31 @@ func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, read
 		bat.Compact()
 	}
 	return bat
+}
+
+// SysTableColumnMax returns the maximum of an unsigned column in the objects of a
+// system table, also of deleted rows. It reads no rows, so all of them must be in
+// persisted objects.
+func SysTableColumnMax(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, column string) (value uint64, err error) {
+	schema := entry.GetLastestSchema(false)
+	idx := schema.GetColIdx(column)
+	if idx < 0 {
+		return 0, moerr.NewInternalErrorf(ctx, "system table %d has no column %s", entry.ID, column)
+	}
+	it := entry.MakeDataVisibleObjectIt(readTxn)
+	defer it.Release()
+	for it.Next() {
+		obj := it.Item()
+		location := obj.ObjectLocation()
+		meta, err := objectio.FastLoadObjectMeta(ctx, &location, false, obj.GetObjectData().GetFs())
+		if err != nil {
+			return 0, err
+		}
+		zm := meta.MustDataMeta().MustGetColumn(schema.ColDefs[idx].SeqNum).ZoneMap()
+		if !zm.IsInited() || zm.GetType() != types.T_uint64 {
+			return 0, moerr.NewInternalErrorf(ctx, "object %s has no range of column %s", obj.ID().String(), column)
+		}
+		value = max(value, types.DecodeUint64(zm.GetMaxBuf()))
+	}
+	return value, nil
 }

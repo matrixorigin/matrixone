@@ -139,15 +139,18 @@ const (
 )
 
 type ExplainOptions struct {
-	Verbose   bool
-	Analyze   bool
-	Format    ExplainFormat
-	NodeType  plan.Node_NodeType
-	CheckExpr []string
+	Verbose    bool
+	Analyze    bool
+	Format     ExplainFormat
+	NodeType   plan.Node_NodeType
+	CheckExpr  []string
+	firstVisit *firstVisitKey
 	// ResultRowsOnly limits SQL EXPLAIN ANALYZE to the plan outline and final
 	// SELECT cardinality when role rules protect the input.
 	ResultRowsOnly bool
 	ResultRowsLine string
+	// Cardinality contains detached observations of the top-level SELECT.
+	Cardinality []string
 	// CompleteLiteralVectors keeps SQL JSON literals and their function arguments
 	// complete, including serialized scalars/vectors. Text EXPLAIN retains its
 	// existing redaction and bounded vector rendering.

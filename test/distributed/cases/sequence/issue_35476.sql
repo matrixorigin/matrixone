@@ -145,6 +145,53 @@ update multi_dst as d join multi_src as s on d.v=s.v set d.n=s.n where d.v=1;
 select cast(row_count() as signed) as affected_rows;
 select * from multi_dst order by v;
 
+-- #36768: two matches for v=1 and one missing target still require only three values.
+insert into multi_src values(4,101),(5,105);
+create sequence s_join as bigint start with 1 maxvalue 3 no cycle;
+update multi_src s left join multi_dst d on s.n=d.v+100 set d.n=nextval('s_join');
+select cast(row_count() as signed) as affected_rows;
+select n from multi_dst order by n;
+select last_seq_num from s_join;
+
+-- UPDATE FROM must evaluate the source-dependent expression only for the winner.
+create sequence s_from as bigint start with 1 no cycle;
+update multi_dst d set n=s.n+nextval('s_from') from multi_src s where d.v=1 and s.n=d.v+100;
+select n from multi_dst where v=1;
+select last_seq_num from s_from;
+
+-- The IN probe runs once for the selected row, even with multiple RHS values.
+create table mark_values(v bigint);
+insert into mark_values values(2),(3);
+create sequence s_mark as bigint start with 1 no cycle;
+update multi_dst d join multi_src s on s.n=d.v+100 set d.n=if(cast(nextval('s_mark') as signed) in (select v from mark_values),11,10) where d.v=1;
+select n from multi_dst where v=1;
+select last_seq_num from s_mark;
+-- Restrict the same join to a single match before choosing the source row.
+update multi_dst d set n=if(cast(nextval('s_mark') as signed) in (select v from mark_values),21,0) from multi_src s where s.n=d.v+100 and s.v=4;
+select n from multi_dst where v=1;
+select last_seq_num from s_mark;
+
+-- Only v=2 evaluates the correlated subquery in this CASE branch.
+update multi_dst d join multi_src s on s.n=d.v+100 set d.n=case when d.v=2 then if(cast(nextval('s_mark') as signed) in (select v from mark_values where v>d.v),31,0) else 32 end where d.v<=2;
+select n from multi_dst where v<=2 order by v;
+select last_seq_num from s_mark;
+
+-- A scalar build side must not call NEXTVAL when the joined target is absent.
+create sequence s_scalar as bigint start with 1 maxvalue 2 no cycle;
+update multi_src s left join multi_dst d on s.n=d.v+100 set d.n=(select cast(nextval('s_scalar') as signed) from mark_values where v=2) where s.v=5;
+select last_seq_num,is_called from s_scalar;
+-- Two selected targets use two values, including the target with two matches.
+update multi_dst d join multi_src s on s.n=d.v+100 set d.n=(select cast(nextval('s_scalar') as signed) from mark_values where v=d.v+1) where d.v<=2;
+select n from multi_dst where v<=2 order by n;
+select last_seq_num,is_called from s_scalar;
+
+-- Both targets keep their own winners. Update two destination and three source rows.
+create sequence s_multi_probe as bigint start with 2 maxvalue 3 no cycle;
+update multi_dst d join multi_src s on s.n=d.v+100 set d.n=if(cast(nextval('s_multi_probe') as signed) in (select v from mark_values),41,0),s.n=s.n+10 where d.v<=2;
+select n from multi_dst where v<=2 order by v;
+select n from multi_src where v in (1,2,4) order by n;
+select last_seq_num from s_multi_probe;
+
 -- A real sequence exhaustion error remains an error; do not assert rollback of
 -- sequence state. The successful row stays durable and the service stays usable.
 create table error_t(v int primary key, n bigint);
@@ -235,6 +282,42 @@ insert into generated_join_dst(v,n) values(1,null),(2,null),(3,null);
 update generated_join_dst as d join generated_join_src as s on d.v=s.v set d.n=s.n where d.v=1;
 select cast(row_count() as signed) as affected_rows;
 select v,n,g from generated_join_dst order by v;
+
+-- Both guarded SET readers share the statement's single CTE value.
+create sequence s_join_cte as bigint start with 1 no cycle;
+with once_per_stmt as (select cast(nextval('s_join_cte') as signed) x)
+update generated_join_dst d join generated_join_src s on d.v=s.v
+set d.n=(select x from once_per_stmt),s.n=(select x from once_per_stmt);
+select v,n,g from generated_join_dst order by v;
+select n from generated_join_src order by v;
+select last_seq_num from s_join_cte;
+
+-- A CTE declared inside a correlated scalar query belongs to each invocation.
+update generated_join_dst d join generated_join_src s on d.v=s.v
+set d.n=(with per_row as (select cast(nextval('s_join_cte') as signed) x)
+select max(x) from per_row group by d.v);
+select n,g from generated_join_dst order by n;
+select last_seq_num from s_join_cte;
+
+-- A nested row operand and the right side read the same statement CTE.
+with once_per_stmt as (select cast(nextval('s_join_cte') as signed) x)
+update generated_join_dst d join generated_join_src s on d.v=s.v
+set d.n=if(((select x from once_per_stmt),1)=(select x,1 from once_per_stmt),17,23),s.n=3;
+select n,g from generated_join_dst order by v;
+select last_seq_num from s_join_cte;
+
+-- Nested IFNULL reads a value once for v=1, uses its fallback for v=2, and skips the missing target for v=3.
+create table ifnull_ref(k int);
+insert into ifnull_ref values(1);
+create sequence s_ifnull_value as bigint start with 10 no cycle;
+create sequence s_ifnull_else as bigint start with 30 no cycle;
+update generated_join_src s left join generated_join_dst d on d.v=s.v and s.v<3
+set s.n=s.n+1,d.n=if((ifnull((select cast(nextval('s_ifnull_value') as signed) from ifnull_ref where k=s.v),
+cast(nextval('s_ifnull_else') as signed)),1)=(select 10,1 from ifnull_ref),41,42);
+select v,n,g from generated_join_dst order by v;
+select last_seq_num,is_called from s_ifnull_value;
+select last_seq_num,is_called from s_ifnull_else;
+
 create table generated_from_src(v int primary key, n bigint);
 create table generated_from_dst(v int primary key, n bigint, g bigint generated always as (n+1) stored);
 insert into generated_from_src values(1,201),(2,202),(3,203);
