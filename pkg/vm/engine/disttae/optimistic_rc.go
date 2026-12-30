@@ -13,15 +13,280 @@ package disttae
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 )
+
+type pendingInsertSchemaState struct {
+	evolved  bool
+	nextSeq  uint32
+	userCols int
+}
+
+type pendingInsertTarget struct {
+	tableName     string
+	needsUserCols bool
+}
+
+func countUserInsertAttrs(attrs []string) int {
+	n := 0
+	for _, attr := range attrs {
+		if objectio.IsPhysicalAddr(attr) || attr == catalog.Row_ID {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// validatePendingInsertSchemasLocked detects buffered user-table INSERT entries
+// (in-memory or S3-spilled) whose schema predates a concurrent Instant ADD
+// COLUMN (or external drop/COPY replacement) visible at the transaction's
+// current SnapshotTS. Both Fake-PK tables and optimistic RC transactions can
+// advance SnapshotTS across an Instant ADD before committing; returning
+// retryable ErrTxnNeedRetryWithDefChanged here prevents TN from rejecting the
+// stale batch/object with non-retryable ErrInvalidInput.
+//
+// Fast paths:
+//  1. O(1) timestamp check skips autocommit, SI, and non-advancing RC txns
+//     with zero writes scans, allocations, unlocks, or catalog queries.
+//  2. In-memory CatalogCache lookup by physical tableID resolves renamed tables
+//     and skips ordinary non-evolved tables without unlocking or decoding TableDef.
+func (txn *Transaction) validatePendingInsertSchemasLocked(ctx context.Context) error {
+	if txn.op == nil || txn.engine == nil || len(txn.writes) == 0 || txn.pendingInsertMinSnapshotTS.IsEmpty() {
+		return nil
+	}
+	curSnap := txn.op.SnapshotTS()
+	lastChecked := txn.validatedInsertSnapshotTS
+	if lastChecked.IsEmpty() {
+		lastChecked = txn.pendingInsertMinSnapshotTS
+	}
+	if !lastChecked.Less(curSnap) {
+		return nil
+	}
+
+	var altered map[tombstoneTransferKey]struct{}
+	var targets map[tombstoneTransferKey]pendingInsertTarget
+	for _, e := range txn.writes {
+		if catalog.IsSystemTable(e.tableId) {
+			continue
+		}
+		key := tombstoneTransferKey{e.accountId, e.databaseId, e.tableId}
+		if e.typ == ALTER {
+			if altered == nil {
+				altered = make(map[tombstoneTransferKey]struct{})
+			}
+			altered[key] = struct{}{}
+			continue
+		}
+		if e.typ != INSERT || e.bat == nil || e.bat.RowCount() == 0 {
+			continue
+		}
+		if targets == nil {
+			targets = make(map[tombstoneTransferKey]pendingInsertTarget)
+		}
+		cur := targets[key]
+		if cur.tableName == "" {
+			cur.tableName = e.tableName
+		}
+		if e.fileName == "" && e.writtenNextColSeqnum == 0 {
+			cur.needsUserCols = true
+		}
+		targets[key] = cur
+	}
+	if len(targets) == 0 {
+		txn.validatedInsertSnapshotTS = curSnap
+		return nil
+	}
+
+	catalogCache := txn.engine.GetLatestCatalogCache()
+	if catalogCache == nil {
+		// Bare engine mock without an initialized catalog cache (e.g. unit
+		// tests exercising other workspace hooks). Real engines always initialize
+		// catalogCache in Engine.New.
+		return nil
+	}
+
+	curSnapTS := types.TimestampToTS(curSnap)
+	canServeCache := catalogCache.CanServe(curSnapTS)
+	var resolved map[tombstoneTransferKey]pendingInsertSchemaState
+	var needSlowLookup []tombstoneTransferKey
+
+	applyCacheItem := func(key tombstoneTransferKey, target pendingInsertTarget, item *cache.TableItem) bool {
+		evolved := item.ExtraInfo != nil && features.IsSchemaEvolved(item.ExtraInfo.FeatureFlag)
+		if !evolved {
+			return true
+		}
+		if !target.needsUserCols && item.ExtraInfo.NextColSeqnum > 0 {
+			if resolved == nil {
+				resolved = make(map[tombstoneTransferKey]pendingInsertSchemaState)
+			}
+			resolved[key] = pendingInsertSchemaState{
+				evolved: true,
+				nextSeq: item.ExtraInfo.NextColSeqnum,
+			}
+			return true
+		}
+		return false
+	}
+
+	for key, target := range targets {
+		if _, selfAltered := altered[key]; selfAltered {
+			continue
+		}
+		if txn.tableOps != nil {
+			dname, tname, deleted := txn.tableOps.queryNameByTid(key.tableId)
+			if dname != "" || tname != "" || deleted {
+				// Table was created or deleted within this transaction.
+				continue
+			}
+		}
+		if !canServeCache {
+			needSlowLookup = append(needSlowLookup, key)
+			continue
+		}
+		resolvedByCache := func() bool {
+			pin, pinned := catalogCache.TryAcquireAccount(key.accountId)
+			if !pinned {
+				return false
+			}
+			defer pin.Release()
+			if !catalogCache.CanServeAccount(pin, curSnapTS) {
+				return false
+			}
+			// Stage 1: O(log N) exact snapshot point lookup by cached name, verified
+			// against physical tableId so ordinary non-renamed tables hit directly.
+			if target.tableName != "" {
+				probe := cache.TableItem{
+					AccountId:  key.accountId,
+					DatabaseId: key.databaseId,
+					Name:       target.tableName,
+					Ts:         curSnap,
+				}
+				if catalogCache.GetTable(&probe) && probe.Id == key.tableId {
+					return applyCacheItem(key, target, &probe)
+				}
+			}
+			// Stage 2: O(log N) idIndex lookup across databases in the account for
+			// same-DB or cross-DB renames.
+			if item := catalogCache.GetTableByIdAndTime(key.accountId, 0, key.tableId, curSnap); item != nil {
+				return applyCacheItem(key, target, item)
+			}
+			return false
+		}()
+		if !resolvedByCache {
+			needSlowLookup = append(needSlowLookup, key)
+		}
+	}
+
+	var reader client.TxnOperator
+	for _, key := range needSlowLookup {
+		relCtx := defines.AttachAccountId(ctx, key.accountId)
+		_, _, rel, err := func() (string, string, engine.Relation, error) {
+			txn.Unlock()
+			defer txn.Lock()
+			// Commit has sealed SQL admission on txn.op. A catalog miss can
+			// execute internal SQL, so read committed metadata at exactly the
+			// snapshot being validated, independent of the writer's table cache.
+			// Local DDL was excluded above. CloneSnapshotWS takes txn.Lock.
+			if reader == nil {
+				reader = txn.op.CloneSnapshotOp(curSnap)
+			}
+			return txn.engine.GetRelationById(relCtx, reader, key.tableId)
+		}()
+		if err != nil {
+			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+				// Table was not deleted by this txn; an external DROP or COPY
+				// replacement retired this physical tableID. Fail closed with
+				// retryable def-changed rather than forwarding stale writes to TN.
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+			return err
+		}
+		if rel == nil {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		var tbl *txnTable
+		if delegate, ok := rel.(*txnTableDelegate); ok {
+			tbl = delegate.origin
+		} else {
+			tbl = rel.(*txnTable)
+		}
+		if tbl == nil || tbl.tableId != key.tableId {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		latestDef := tbl.GetTableDef(relCtx)
+		latestExtra := tbl.GetExtraInfo()
+		evolved := (latestDef != nil && features.IsSchemaEvolved(latestDef.FeatureFlag)) ||
+			(latestExtra != nil && features.IsSchemaEvolved(latestExtra.FeatureFlag))
+		if !evolved {
+			continue
+		}
+		if latestDef == nil {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		var latestNextSeq uint32
+		if latestExtra != nil {
+			latestNextSeq = latestExtra.NextColSeqnum
+		}
+		latestUserCols := 0
+		for _, col := range latestDef.Cols {
+			if objectio.IsPhysicalAddr(col.Name) || col.Seqnum == uint32(objectio.SEQNUM_ROWID) {
+				continue
+			}
+			latestUserCols++
+			if col.Seqnum+1 > latestNextSeq {
+				latestNextSeq = col.Seqnum + 1
+			}
+		}
+		if resolved == nil {
+			resolved = make(map[tombstoneTransferKey]pendingInsertSchemaState)
+		}
+		resolved[key] = pendingInsertSchemaState{
+			evolved:  true,
+			nextSeq:  latestNextSeq,
+			userCols: latestUserCols,
+		}
+	}
+
+	if len(resolved) > 0 {
+		for _, e := range txn.writes {
+			if catalog.IsSystemTable(e.tableId) || e.typ != INSERT || e.bat == nil || e.bat.RowCount() == 0 {
+				continue
+			}
+			key := tombstoneTransferKey{e.accountId, e.databaseId, e.tableId}
+			state, ok := resolved[key]
+			if !ok || !state.evolved {
+				continue
+			}
+			if e.writtenNextColSeqnum != 0 {
+				if e.writtenNextColSeqnum < state.nextSeq {
+					return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+				}
+				continue
+			}
+			// Entry lacks a sequence stamp: fail closed for S3 objects and compare
+			// non-rowid user column count for in-memory batches.
+			if e.fileName != "" || state.userCols == 0 || countUserInsertAttrs(e.attrs) < state.userCols {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+		}
+	}
+
+	txn.validatedInsertSnapshotTS = curSnap
+	return nil
+}
 
 // validateOptimisticWritesLocked bridges the conflict interval removed when RC
 // advances SnapshotTS. Pessimistic RC protects this interval with row locks;

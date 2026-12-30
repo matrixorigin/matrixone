@@ -242,6 +242,7 @@ func buildLCAProbeColumnLayout(
 		)
 		if lcaCol.Name == catalog.Row_ID ||
 			(!isDataBranchLogicalTypeEquivalent(lcaCol.Typ, targetCol.Typ) &&
+				!isDataBranchHistoricalVarlenaWidening(lcaCol.Typ, targetCol.Typ) &&
 				!(derivedCompositePK && lcaCol.Typ.Id == targetCol.Typ.Id)) {
 			return lcaProbeLayout{}, moerr.NewNotSupportedNoCtxf(
 				"LCA data branch column %s has a different type from the endpoint schema",
@@ -3511,6 +3512,11 @@ func buildHashmapForTable(
 			if err = validateLeadingRowID(side, tableName, true, tombstoneBat); err != nil {
 				return
 			}
+			// Normalize pre-widening varlena column and PK tombstone metadata
+			// across both historical and current segments before keySet
+			// filtering or branch hashmap insertion (Rev 6 §4 & §5.1).
+			normalizeWidenedDataBranchData(dataBat, tblStuff)
+			normalizeWidenedDataBranchTombstone(tombstoneBat, tblStuff)
 
 			if dataBat != nil && dataBat.RowCount() > 0 {
 				totalRows += int64(dataBat.RowCount())
@@ -3943,7 +3949,9 @@ func dataBranchHistoricalColToTargetIdx(
 		derivedCompositePK :=
 			isDataBranchDerivedCompositePKColumn(sourceDef, targetDef, col, targetCol)
 		sameType := col.Typ.Id == targetCol.Typ.Id &&
-			(dataBranchColumnTypeAttributesEqual(col.Typ, targetCol.Typ) || derivedCompositePK)
+			(dataBranchColumnTypeAttributesEqual(col.Typ, targetCol.Typ) ||
+				isDataBranchHistoricalVarlenaWidening(col.Typ, targetCol.Typ) ||
+				derivedCompositePK)
 		if !sameType {
 			if isTargetOnly {
 				// This column does not exist on the base endpoint and is excluded
@@ -3960,6 +3968,60 @@ func dataBranchHistoricalColToTargetIdx(
 		}
 	}
 	return mapping, nil
+}
+
+// isDataBranchHistoricalVarlenaWidening reports whether target is a lossless
+// in-place varlena width widening of a historical ancestor column source
+// (Rev 6 §4 & §5.1). Only strictly positive Width increases on VARCHAR, CHAR,
+// VARBINARY, or BINARY with identical collation and every other type attribute
+// equal are permitted; narrowing and collation changes are rejected.
+func isDataBranchHistoricalVarlenaWidening(source, target plan2.Type) bool {
+	if source.Id != target.Id || !source.SameCollation(target) || source.PadSpace != target.PadSpace {
+		return false
+	}
+	if !types.T(source.Id).IsVarlenaWidthIncrease(source.Width, target.Width) {
+		return false
+	}
+	normalized := target
+	normalized.Width = source.Width
+	return dataBranchColumnTypeAttributesEqual(source, normalized)
+}
+
+func normalizeWidenedVarlenaVectorType(vec *vector.Vector, dstTyp types.Type) {
+	if vec == nil {
+		return
+	}
+	curTyp := *vec.GetType()
+	if curTyp == dstTyp || curTyp.Oid != dstTyp.Oid ||
+		!curTyp.Oid.IsVarlenaWidthIncrease(curTyp.Width, dstTyp.Width) ||
+		curTyp.Size != dstTyp.Size || curTyp.Scale != dstTyp.Scale ||
+		curTyp.Charset != dstTyp.Charset || curTyp.CollationVersion != dstTyp.CollationVersion {
+		return
+	}
+	vec.SetType(dstTyp)
+}
+
+func normalizeWidenedDataBranchData(data *batch.Batch, tblStuff *tableStuff) {
+	if data == nil || data.RowCount() == 0 {
+		return
+	}
+	for i, dstTyp := range tblStuff.def.colTypes {
+		if i+1 >= data.VectorCount() {
+			break
+		}
+		normalizeWidenedVarlenaVectorType(data.Vecs[i+1], dstTyp)
+	}
+}
+
+func normalizeWidenedDataBranchTombstone(tombstone *batch.Batch, tblStuff *tableStuff) {
+	if tombstone == nil || tombstone.RowCount() == 0 || tombstone.VectorCount() <= 1 {
+		return
+	}
+	pkIdx := tblStuff.def.pkColIdx
+	if pkIdx < 0 || pkIdx >= len(tblStuff.def.colTypes) {
+		return
+	}
+	normalizeWidenedVarlenaVectorType(tombstone.Vecs[1], tblStuff.def.colTypes[pkIdx])
 }
 
 // isDataBranchDerivedCompositePKColumn reports whether the two columns are the
@@ -4303,7 +4365,11 @@ func projectDataBranchBatchToTarget(
 	for sourceColIdx := 0; sourceColIdx < sourceColCount; sourceColIdx++ {
 		tarColIdx := sourceColToTargetIdx[sourceColIdx]
 		if tarColIdx >= 0 && tarColIdx < len(tblStuff.def.colNames) {
-			out.Vecs[tarColIdx+1] = sourceBat.Vecs[sourceColIdx+1]
+			vec := sourceBat.Vecs[sourceColIdx+1]
+			if tarColIdx < len(tblStuff.def.colTypes) {
+				normalizeWidenedVarlenaVectorType(vec, tblStuff.def.colTypes[tarColIdx])
+			}
+			out.Vecs[tarColIdx+1] = vec
 			sourceBat.Vecs[sourceColIdx+1] = nil
 		}
 	}
