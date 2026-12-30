@@ -56,6 +56,7 @@ func (v *goValue) Bool() bool                     { return v.b }
 func (v *goValue) Int64() int64                   { return v.i }
 func (v *goValue) Uint64() uint64                 { return v.u }
 func (v *goValue) Float64() float64               { return v.f }
+func (v *goValue) StringScratchBytes() int        { return 0 }
 func (v *goValue) StringBytes() ([]byte, error)   { return v.str, nil }
 func (v *goValue) ArrayLen() int                  { return len(v.elems) }
 func (v *goValue) ArrayElem(i int) (Value, error) { return v.elems[i], nil }
@@ -715,4 +716,24 @@ func TestUniqueItemsAuxBudget(t *testing.T) {
 			require.Equal(t, "#/3", violation.DocumentLocation)
 		}
 	}
+}
+
+type scratchString struct {
+	*goValue
+	reads int
+}
+
+func (v *scratchString) StringScratchBytes() int { return 8 }
+
+func (v *scratchString) StringBytes() ([]byte, error) {
+	v.reads++
+	return v.str, nil
+}
+
+func TestStringScratchChargedBeforeEquality(t *testing.T) {
+	v := &scratchString{goValue: parseTestJSON(t, `"x"`)}
+	wb := &workBudget{auxBytesCap: 15, equalityLeft: 100}
+	_, err := valuesEqual(context.Background(), v, v, 1, wb)
+	require.ErrorIs(t, err, errAuxMemoryBudgetExceeded)
+	require.Equal(t, 1, v.reads)
 }

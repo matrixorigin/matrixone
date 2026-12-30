@@ -757,3 +757,38 @@ func BenchmarkJsonSchemaPatternPropertiesTier1AndTier2(b *testing.B) {
 		})
 	}
 }
+
+func TestJsonSchemaWideCacheBudget(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	op := newOpBuiltInJsonSchema(true)
+	defer func() { _ = op.free() }()
+	wide := func(n int) []byte {
+		return []byte(`{"allOf":[` + strings.Repeat("{},", n-1) + "{}]}")
+	}
+	compiled, err := op.compileOrReuseConst(proc.Ctx, wide(14000), true)
+	require.NoError(t, err)
+	require.Greater(t, compiled.EstimatedBytes(), jsonSchemaCacheMaxTotalBytes)
+	require.Zero(t, op.retainedBytes())
+	_, err = op.compileOrReuseConst(proc.Ctx, wide(32000), true)
+	require.ErrorContains(t, err, "compiled size exceeds budget")
+	require.Zero(t, op.retainedBytes())
+}
+
+func TestJsonSchemaSpecialScalarScratch(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	v, err := makeByteJsonValue(newTypedByteJson(bytejson.TpCodeOpaque, strings.Repeat("a", 13<<20)))
+	require.NoError(t, err)
+	for _, schema := range []string{`{"minLength":1}`, `{"enum":["ok"]}`, `{"type":"string"}`} {
+		bj, err := types.ParseStringToByteJson(schema)
+		require.NoError(t, err)
+		c, err := compileByteJsonDraft4Schema(proc.Ctx, "json_schema_valid", bj)
+		require.NoError(t, err)
+		result, err := c.Validate(proc.Ctx, v, true, nil)
+		if schema == `{"type":"string"}` {
+			require.NoError(t, err)
+			require.True(t, result.Valid)
+		} else {
+			require.ErrorContains(t, err, "auxiliary memory exceeds budget")
+		}
+	}
+}

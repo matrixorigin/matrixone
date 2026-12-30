@@ -17,6 +17,7 @@ package function
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"math"
 	"sort"
@@ -146,11 +147,28 @@ func (v byteJsonValue) Float64() float64 {
 	return v.bj.GetFloat64()
 }
 
+func (v byteJsonValue) StringScratchBytes() int {
+	switch v.bj.Type {
+	case bytejson.TpCodeOpaque, bytejson.TpCodeBit:
+		return base64.StdEncoding.EncodedLen(len(v.bj.GetString()))
+	case bytejson.TpCodeBlob:
+		// Unquote may unwrap a persisted bit value or wrap MySQL opaque
+		// text at 76 columns. Include intermediate buffers and the byte copy.
+		return 64 + 5*len(v.bj.GetString())
+	default:
+		return 0
+	}
+}
+
 func (v byteJsonValue) StringBytes() ([]byte, error) {
 	switch v.bj.Type {
 	case bytejson.TpCodeString, bytejson.TpCodeDate, bytejson.TpCodeTime, bytejson.TpCodeDatetime:
 		return v.bj.GetString(), nil
-	case bytejson.TpCodeBlob, bytejson.TpCodeOpaque, bytejson.TpCodeBit:
+	case bytejson.TpCodeOpaque, bytejson.TpCodeBit:
+		out := make([]byte, v.StringScratchBytes())
+		base64.StdEncoding.Encode(out, v.bj.GetString())
+		return out, nil
+	case bytejson.TpCodeBlob:
 		s, err := v.bj.Unquote()
 		if err != nil {
 			return nil, err

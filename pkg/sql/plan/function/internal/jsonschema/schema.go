@@ -16,6 +16,7 @@ package jsonschema
 
 import (
 	"context"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -238,12 +239,22 @@ func (b *compileBudget) chargeBytes(n int) error {
 	return nil
 }
 
+func (b *compileBudget) stringBytes(v Value) ([]byte, error) {
+	if err := b.chargeBytes(v.StringScratchBytes()); err != nil {
+		return nil, err
+	}
+	return v.StringBytes()
+}
+
+// Round up to include size-class slack on the target architecture.
+var schemaNodeBytes = (int(reflect.TypeFor[schemaNode]().Size()) + 63) &^ 63
+
 func (b *compileBudget) chargeNode() error {
 	b.nodes++
 	if b.nodes > b.maxNodes {
 		return errCompileBudgetExceeded
 	}
-	return b.chargeBytes(256)
+	return b.chargeBytes(schemaNodeBytes)
 }
 
 func (b *compileBudget) chargeRegex(estBytes int) error {
@@ -374,7 +385,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 		node.typeMask = 0
 		switch v.Kind() {
 		case KindString:
-			sb, err := v.StringBytes()
+			sb, err := c.budget.stringBytes(v)
 			if err != nil {
 				return nil, err
 			}
@@ -387,7 +398,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 					return nil, err
 				}
 				if elem.Kind() == KindString {
-					sb, err := elem.StringBytes()
+					sb, err := c.budget.stringBytes(elem)
 					if err != nil {
 						return nil, err
 					}
@@ -457,7 +468,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 	if v, ok, err := val.ObjectLookup(kwPattern); err != nil {
 		return nil, err
 	} else if ok && v.Kind() == KindString {
-		sb, err := v.StringBytes()
+		sb, err := c.budget.stringBytes(v)
 		if err != nil {
 			return nil, err
 		}
@@ -558,7 +569,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 		return nil, err
 	} else if ok && v.Kind() == KindArray {
 		n := v.ArrayLen()
-		seen := make(map[string]struct{}, n)
+		seen := make(map[string]struct{})
 		for i := 0; i < n; i++ {
 			elem, err := v.ArrayElem(i)
 			if err != nil {
@@ -567,7 +578,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 			if elem.Kind() != KindString {
 				continue
 			}
-			sb, err := elem.StringBytes()
+			sb, err := c.budget.stringBytes(elem)
 			if err != nil {
 				return nil, err
 			}
@@ -576,7 +587,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 				continue
 			}
 			seen[s] = struct{}{}
-			if err := c.budget.chargeBytes(24 + len(sb)); err != nil {
+			if err := c.budget.chargeBytes(112 + 2*len(sb)); err != nil {
 				return nil, err
 			}
 			node.required = append(node.required, append([]byte(nil), sb...))
@@ -588,7 +599,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 	} else if ok && v.Kind() == KindObject {
 		propsPtr := internalPointerChild(internalPtr, kwProperties)
 		n := v.ObjectLen()
-		if err := c.budget.chargeBytes(n * 32); err != nil {
+		if err := c.budget.chargeBytes(64 + n*64); err != nil {
 			return nil, err
 		}
 		node.properties = make(map[string]*schemaNode, n)
@@ -624,7 +635,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 			if err != nil {
 				return nil, err
 			}
-			if err := c.budget.chargeBytes(24); err != nil {
+			if err := c.budget.chargeBytes(48); err != nil {
 				return nil, err
 			}
 			node.patternProps = append(node.patternProps, compiledPatternProp{
@@ -661,11 +672,18 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 			if err != nil {
 				return nil, err
 			}
+			if depVal.Kind() != KindObject && depVal.Kind() != KindArray {
+				continue
+			}
+			// The exempt-key map and dependency slice both own the key.
+			if err := c.budget.chargeBytes(176 + 2*len(kBytes)); err != nil {
+				return nil, err
+			}
 			kOwned := string(kBytes)
 			switch depVal.Kind() {
 			case KindArray:
 				dn := depVal.ArrayLen()
-				seen := make(map[string]struct{}, dn)
+				seen := make(map[string]struct{})
 				var targets [][]byte
 				for j := 0; j < dn; j++ {
 					elem, err := depVal.ArrayElem(j)
@@ -675,7 +693,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 					if elem.Kind() != KindString {
 						continue
 					}
-					sb, err := elem.StringBytes()
+					sb, err := c.budget.stringBytes(elem)
 					if err != nil {
 						return nil, err
 					}
@@ -684,7 +702,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 						continue
 					}
 					seen[ts] = struct{}{}
-					if err := c.budget.chargeBytes(24 + len(sb)); err != nil {
+					if err := c.budget.chargeBytes(112 + 2*len(sb)); err != nil {
 						return nil, err
 					}
 					targets = append(targets, append([]byte(nil), sb...))
@@ -693,9 +711,6 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 				}
 				c.addExemptProp(node, kOwned)
 				if len(targets) > 0 {
-					if err := c.budget.chargeBytes(48 + len(kBytes)); err != nil {
-						return nil, err
-					}
 					node.dependencies = append(node.dependencies, compiledDep{
 						key:      append([]byte(nil), kBytes...),
 						propDeps: targets,
@@ -707,9 +722,6 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 				c.addExemptProp(node, kOwned)
 				sub, err := c.compileAt(internalPointerChild(depPtr, kBytes))
 				if err != nil {
-					return nil, err
-				}
-				if err := c.budget.chargeBytes(48 + len(kBytes)); err != nil {
 					return nil, err
 				}
 				node.dependencies = append(node.dependencies, compiledDep{
@@ -725,7 +737,7 @@ func (c *schemaCompiler) compileAt(internalPtr string) (*schemaNode, error) {
 		return nil, err
 	} else if ok && v.Kind() == KindArray && v.ArrayLen() > 0 {
 		n := v.ArrayLen()
-		if err := c.budget.chargeBytes(n * 48); err != nil {
+		if err := c.budget.chargeBytes(64 + n*112); err != nil {
 			return nil, err
 		}
 		node.enumValues = make([]*ownedValue, 0, n)

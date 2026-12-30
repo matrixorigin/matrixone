@@ -72,9 +72,10 @@ type schemaIndexNode struct {
 }
 
 type schemaIndex struct {
-	nodes map[string]*schemaIndexNode
-	refs  map[string]string // source internal pointer -> target internal pointer
-	stats PreflightStats
+	scratch *compileBudget
+	nodes   map[string]*schemaIndexNode
+	refs    map[string]string // source internal pointer -> target internal pointer
+	stats   PreflightStats
 }
 
 func wrapSchemaError(ctx context.Context, fnName string, err error) error {
@@ -118,7 +119,8 @@ func isContainerKind(k Kind) bool {
 
 func indexSchemaValue(ctx context.Context, root Value) (*schemaIndex, error) {
 	index := &schemaIndex{
-		nodes: make(map[string]*schemaIndexNode),
+		nodes:   make(map[string]*schemaIndexNode),
+		scratch: newCompileBudget(),
 	}
 	type pending struct {
 		pointer      string
@@ -129,7 +131,6 @@ func indexSchemaValue(ctx context.Context, root Value) (*schemaIndex, error) {
 	}
 	// Only containers can be schema nodes. Bound both internal and report
 	// paths before pushing children, including siblings still on the stack.
-	pathBudget := newCompileBudget()
 	stack := []pending{{pointer: "#", uriPointer: "#", value: root, depth: 1}}
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -144,7 +145,7 @@ func indexSchemaValue(ctx context.Context, root Value) (*schemaIndex, error) {
 		baseExternal := item.baseExternal
 		if item.value.Kind() == KindObject {
 			var err error
-			baseExternal, err = schemaObjectHasExternalBase(item.value, baseExternal)
+			baseExternal, err = schemaObjectHasExternalBase(item.value, baseExternal, index.scratch)
 			if err != nil {
 				return nil, err
 			}
@@ -200,7 +201,7 @@ func indexSchemaValue(ctx context.Context, root Value) (*schemaIndex, error) {
 			if index.stats.EdgeVisits >= MaxSchemaNodes-1 {
 				return nil, errCompileBudgetExceeded
 			}
-			if err := pathBudget.chargeBytes(len(item.pointer) + len(item.uriPointer) + 2 + 5*len(token)); err != nil {
+			if err := index.scratch.chargeBytes(len(item.pointer) + len(item.uriPointer) + 2 + 5*len(token)); err != nil {
 				return nil, err
 			}
 			ptr := internalPointerChild(item.pointer, token)
@@ -222,7 +223,7 @@ var (
 	keyRef   = []byte("$ref")
 )
 
-func schemaObjectHasExternalBase(obj Value, inherited bool) (bool, error) {
+func schemaObjectHasExternalBase(obj Value, inherited bool, budget *compileBudget) (bool, error) {
 	baseExternal := inherited
 	for _, k := range [][]byte{keyID, keyDolID} {
 		val, found, err := obj.ObjectLookup(k)
@@ -232,7 +233,7 @@ func schemaObjectHasExternalBase(obj Value, inherited bool) (bool, error) {
 		if !found || val.Kind() != KindString {
 			continue
 		}
-		raw, err := val.StringBytes()
+		raw, err := budget.stringBytes(val)
 		if err != nil {
 			return false, err
 		}
@@ -278,7 +279,7 @@ func scanSchemaStringRefs(ctx context.Context, index *schemaIndex) (map[string]s
 		if node.baseExternal {
 			return nil, errExternalRef
 		}
-		rawBytes, err := val.StringBytes()
+		rawBytes, err := index.scratch.stringBytes(val)
 		if err != nil {
 			return nil, err
 		}

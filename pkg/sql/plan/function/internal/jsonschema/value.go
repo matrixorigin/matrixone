@@ -19,6 +19,7 @@ import (
 	"context"
 	"math"
 	"math/bits"
+	"reflect"
 	"sort"
 )
 
@@ -50,6 +51,9 @@ type Value interface {
 	Int64() int64
 	Uint64() uint64
 	Float64() float64
+	// StringScratchBytes bounds the transient allocation made by StringBytes.
+	// Borrowed UTF-8 needs no reservation.
+	StringScratchBytes() int
 	StringBytes() ([]byte, error)
 	ArrayLen() int
 	ArrayElem(i int) (Value, error)
@@ -97,6 +101,7 @@ func (v *ownedValue) Bool() bool                     { return v.b }
 func (v *ownedValue) Int64() int64                   { return v.i }
 func (v *ownedValue) Uint64() uint64                 { return v.u }
 func (v *ownedValue) Float64() float64               { return v.f }
+func (v *ownedValue) StringScratchBytes() int        { return 0 }
 func (v *ownedValue) StringBytes() ([]byte, error)   { return v.str, nil }
 func (v *ownedValue) ArrayLen() int                  { return len(v.elems) }
 func (v *ownedValue) ArrayElem(i int) (Value, error) { return v.elems[i], nil }
@@ -115,10 +120,9 @@ func (v *ownedValue) ObjectLookup(key []byte) (Value, bool, error) {
 	return nil, false, nil
 }
 
-const (
-	ownedValueBaseBytes  = 96
-	ownedMemberBaseBytes = 40
-)
+var ownedValueBaseBytes = (int(reflect.TypeFor[ownedValue]().Size()) + 31) &^ 31
+
+const ownedMemberBaseBytes = 40
 
 func cloneToOwned(ctx context.Context, v Value, depth int, budget *compileBudget) (*ownedValue, error) {
 	if err := ctx.Err(); err != nil {
@@ -147,7 +151,7 @@ func cloneToOwned(ctx context.Context, v Value, depth int, budget *compileBudget
 		out.f = v.Float64()
 		return out, nil
 	case KindString:
-		src, err := v.StringBytes()
+		src, err := budget.stringBytes(v)
 		if err != nil {
 			return nil, err
 		}
@@ -478,6 +482,13 @@ func (b *workBudget) chargeAuxBytes(n int64) error {
 	return nil
 }
 
+func (b *workBudget) stringBytes(v Value) ([]byte, error) {
+	if err := b.chargeAuxBytes(int64(v.StringScratchBytes())); err != nil {
+		return nil, err
+	}
+	return v.StringBytes()
+}
+
 func hashValue(ctx context.Context, v Value, depth int, wb *workBudget) (uint64, error) {
 	if err := wb.chargeEquality(1); err != nil {
 		return 0, err
@@ -497,7 +508,7 @@ func hashValue(ctx context.Context, v Value, depth int, wb *workBudget) (uint64,
 		tag, payload := canonicalNumberKey(v)
 		return mix64((uint64(tag) << 56) ^ mix64(payload)), nil
 	case KindString:
-		s, err := v.StringBytes()
+		s, err := wb.stringBytes(v)
 		if err != nil {
 			return 0, err
 		}
@@ -571,11 +582,11 @@ func valuesEqual(ctx context.Context, a, b Value, depth int, wb *workBudget) (bo
 	case KindBool:
 		return a.Bool() == b.Bool(), nil
 	case KindString:
-		sa, err := a.StringBytes()
+		sa, err := wb.stringBytes(a)
 		if err != nil {
 			return false, err
 		}
-		sb, err := b.StringBytes()
+		sb, err := wb.stringBytes(b)
 		if err != nil {
 			return false, err
 		}

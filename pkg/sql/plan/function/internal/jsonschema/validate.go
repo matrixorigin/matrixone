@@ -130,7 +130,7 @@ func validateNode(
 			return vErr, nil
 		}
 	case KindString:
-		vErr, err := validateString(ctx, node, doc, docPath, needReport, regexEval)
+		vErr, err := validateString(ctx, node, doc, docPath, needReport, wb, regexEval)
 		if err != nil || vErr != nil {
 			return vErr, err
 		}
@@ -258,12 +258,13 @@ func validateString(
 	doc Value,
 	docPath [][]byte,
 	needReport bool,
+	wb *workBudget,
 	regexEval RegexEvalContext,
 ) (*ValidationError, error) {
 	if !node.hasMinLength && !node.hasMaxLength && node.pattern == nil {
 		return nil, nil
 	}
-	s, err := doc.StringBytes()
+	s, err := wb.stringBytes(doc)
 	if err != nil {
 		return nil, err
 	}
