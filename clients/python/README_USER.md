@@ -645,6 +645,7 @@ class User(Base):
     name = Column(String(100))
     email = Column(String(255))
     age = Column(Integer)
+    status = Column(String(20))
 
 client = Client()
 client.connect(database='test')
@@ -694,7 +695,7 @@ async def main():
         
         # Operations in one session are sequential and share this transaction.
         user_result = await session.execute(select(User))
-        order_result = await session.execute(select(Order))
+        minor_users = await session.execute(select(User).where(User.status == 'minor'))
         # Commits automatically
     
     await client.disconnect()

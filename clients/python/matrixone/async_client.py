@@ -18,7 +18,6 @@ MatrixOne Async Client - Asynchronous implementation
 
 from __future__ import annotations
 
-
 try:
     import aiomysql
 except ImportError:
@@ -975,7 +974,7 @@ class AsyncClient(BaseMatrixOneClient):
                 # Basic SELECT with WHERE clause
                 stmt = select(User).where(User.age > 25)
                 result = await client.execute(stmt)
-                for user in result.fetchall():
+                for (user,) in result.fetchall():
                     print(f"User: {user.name}, Age: {user.age}")
 
                 # SELECT specific columns
@@ -1040,7 +1039,7 @@ class AsyncClient(BaseMatrixOneClient):
                 result = await client.execute(stmt)
 
                 # UPDATE with expressions
-                stmt = update(Order).values(total=Order.quantity * Order.price)
+                stmt = update(Order).values(amount=Order.amount * 1.1)
                 result = await client.execute(stmt)
 
                 # ========================================

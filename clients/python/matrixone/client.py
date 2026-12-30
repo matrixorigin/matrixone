@@ -1173,7 +1173,7 @@ class Client(BaseMatrixOneClient):
             # Basic SELECT with WHERE clause
             stmt = select(User).where(User.age > 25)
             result = client.execute(stmt)
-            for user in result.fetchall():
+            for (user,) in result.fetchall():
                 print(f"User: {user.name}, Age: {user.age}")
 
             # SELECT specific columns
@@ -1242,7 +1242,7 @@ class Client(BaseMatrixOneClient):
             result = client.execute(stmt)
 
             # UPDATE with expressions
-            stmt = update(Order).values(total=Order.quantity * Order.price)
+            stmt = update(Order).values(amount=Order.amount * 1.1)
             result = client.execute(stmt)
 
             # UPDATE multiple columns

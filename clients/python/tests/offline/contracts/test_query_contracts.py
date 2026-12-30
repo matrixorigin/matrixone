@@ -665,6 +665,26 @@ async def test_inferred_wildcard_decodes_json_rows_and_scalar(query_client, star
     assert await resolve(query.limit(0).scalar()) is None
 
 
+@pytest.mark.parametrize('star', ['*', 'r.*'])
+def test_inferred_wildcard_decodes_through_sdk_session(star):
+    from matrixone.client import Session
+
+    engine = sa.create_engine('sqlite://')
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql('CREATE TABLE records (payload TEXT, id INTEGER)')
+            connection.exec_driver_sql("INSERT INTO records VALUES ('{\"n\": 7}', 1), (NULL, 2)")
+        client = Client()
+        client._engine = engine
+        with Session(bind=engine, client=client) as session:
+            records = sa.table('records', sa.column('payload', sa.JSON), sa.column('id', sa.Integer))
+            query = session.query(sa.literal_column(star)).alias('r').filter(records.c.id > 0).order_by('r.id')
+            assert [tuple(row) for row in query.all()] == [({'n': 7}, 1), (None, 2)]
+            assert query.scalar() == {'n': 7}
+    finally:
+        engine.dispose()
+
+
 def test_async_export_manager_is_stable_public_entry():
     from matrixone.export import AsyncExportManager
 

@@ -67,7 +67,7 @@ def test_index_details_preserve_column_boundaries_and_order():
 
 
 def test_index_details_follow_table_name_case_mode():
-    for mode in (0, 1):
+    for mode in (0, 1, 2):
         client = _catalog_client(mode)
         try:
             with client._engine.begin() as conn:

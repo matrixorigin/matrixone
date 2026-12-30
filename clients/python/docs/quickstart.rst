@@ -323,8 +323,8 @@ Full async/await support with async sessions for non-blocking operations:
 
    import asyncio
    from matrixone import AsyncClient
-   from matrixone.orm import Base, Column, Integer, String, DECIMAL
-   from sqlalchemy import select, insert, update
+   from matrixone.orm import declarative_base, Column, Integer, String, DECIMAL
+   from sqlalchemy import select, insert, update, func
 
    async def async_quickstart():
        client = AsyncClient()
@@ -352,7 +352,7 @@ Full async/await support with async sessions for non-blocking operations:
        # ORM-style async SELECT
        stmt = select(Product).where(Product.category == 'Electronics')
        result = await client.execute(stmt)
-       for product in result.scalars():
+       for (product,) in result.fetchall():
            print(f"Product: {product.name}, Price: ${product.price}")
        
        # Async transaction with session
