@@ -83,6 +83,7 @@ func (s *service) initDistributedTAE(
 		),
 		disttae.WithMoTableStatsConf(s.cfg.Engine.Stats),
 		disttae.WithSchemaCache(s.cfg.schemaCacheConfig()),
+		disttae.WithOpenTablesBudget(int(*s.cfg.Engine.OpenTablesBudget)),
 		disttae.WithSQLExecFunc(internalExecutorFactory),
 		disttae.WithMoServerStateChecker(func() bool {
 			return frontend.MoServerIsStarted(s.cfg.UUID)

@@ -50,7 +50,12 @@ var (
 	// bound for those lower-level attempts so rapid invalidation cannot turn
 	// prompt worker cancellation into unbounded dial goroutines.
 	goettyContextCreateSlots = make(chan struct{}, backendCreateWorkerCount)
+	// Never consume the last regular dial slot for a burst. A canceled
+	// legacy dial retains its own slot until Connect actually returns.
+	goettyBurstCreateSlots = make(chan struct{}, 1)
 )
+
+type burstCreateKey struct{}
 
 // WithBackendLogger set the backend logger
 func WithBackendLogger(logger *zap.Logger) BackendOption {
@@ -1824,7 +1829,11 @@ func (bf *goettyBasedBackendFactory) CreateWithContext(
 	remote string,
 	extraOptions ...BackendOption,
 ) (Backend, error) {
-	return boundedBackendCreate(ctx, goettyContextCreateSlots, func() (Backend, error) {
+	slots := goettyContextCreateSlots
+	if ctx.Value(burstCreateKey{}) == true {
+		slots = goettyBurstCreateSlots
+	}
+	return boundedBackendCreate(ctx, slots, func() (Backend, error) {
 		return bf.Create(remote, extraOptions...)
 	})
 }
