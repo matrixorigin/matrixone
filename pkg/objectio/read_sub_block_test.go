@@ -21,7 +21,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 )
@@ -66,9 +65,8 @@ func (f *failingReadFS) Read(ctx context.Context, v *fileservice.IOVector) error
 func TestReadSubBlockReleasesEarlierBlocksOnError(t *testing.T) {
 	const blocks = 3
 	ctx := t.Context()
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-	bat := newBatch(mp)
+	mp := writerTestPool(t)
+	bat := newWriterBatch(t, mp, 3)
 	defer bat.Clean(mp)
 	service, err := fileservice.NewMemoryFS("sub-block", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
