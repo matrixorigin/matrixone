@@ -363,6 +363,9 @@ func bindAndOptimizeDeleteQuery(ctx CompilerContext, stmt *tree.Delete, isPrepar
 	defer func() {
 		v2.TxnStatementBuildDeleteHistogram.Observe(time.Since(start).Seconds())
 	}()
+	if err := validateSingleTableDMLLimitOffset(ctx, "DELETE", stmt.Limit); err != nil {
+		return nil, err
+	}
 
 	builder := NewQueryBuilder(plan.Query_DELETE, ctx, isPrepareStmt, true)
 	builder.roleRuleRowLocalWrite = stmt.RewriteOption != nil && len(stmt.RewriteOption.RoleRules) != 0
@@ -420,6 +423,9 @@ func bindAndOptimizeUpdateQuery(ctx CompilerContext, stmt *tree.Update, isPrepar
 		v2.TxnStatementBuildDeleteHistogram.Observe(time.Since(start).Seconds())
 	}()
 	if err := validateMultiTableUpdateClauses(ctx, stmt); err != nil {
+		return nil, err
+	}
+	if err := validateSingleTableDMLLimitOffset(ctx, "UPDATE", stmt.Limit); err != nil {
 		return nil, err
 	}
 
@@ -534,8 +540,13 @@ func buildExplainPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bo
 		v2.TxnStatementBuildExplainHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	//get query optimizer and execute Optimize
-	plan, err := BuildPlan(ctx, stmt, isPrepareStmt)
+	var plan *Plan
+	var err error
+	if sel, ok := stmt.(*tree.Select); ok {
+		plan, err = buildExplainSelect(ctx, sel, isPrepareStmt)
+	} else {
+		plan, err = BuildPlan(ctx, stmt, isPrepareStmt)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -560,6 +571,26 @@ func buildExplainPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bo
 	}
 
 	return plan, nil
+}
+
+// buildExplainSelect binds the inner query without applying EXPLAIN's
+// wrapper checks. Ordinary frontend EXPLAIN authorizes the plan before those checks.
+func buildExplainSelect(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool) (*Plan, error) {
+	if binder, ok := ctx.(interface {
+		PublishedViewExplainBinding(*tree.Select) PublishedViewBindingEntry
+	}); ok {
+		if entry := binder.PublishedViewExplainBinding(stmt); entry != nil {
+			bound, err := bindPublishedViewSelect(ctx, stmt, isPrepareStmt, entry)
+			if err != nil {
+				return nil, err
+			}
+			if len(bound.Requirements) != 0 {
+				return nil, moerr.NewNotSupported(ctx.GetContext(), "EXPLAIN for a published view with private dependencies")
+			}
+			return bound.Plan, nil
+		}
+	}
+	return BuildPlan(ctx, stmt, isPrepareStmt)
 }
 
 func buildExplainAnalyze(ctx CompilerContext, stmt *tree.ExplainAnalyze, isPrepareStmt bool) (*Plan, error) {

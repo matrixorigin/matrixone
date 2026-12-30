@@ -498,8 +498,25 @@ var RequestSnapshotRead = func(ctx context.Context, tbl *txnTable, snapshot *typ
 	return result.Data.([]any)[0], nil
 }
 
+const snapshotReadFileRetries = 3
+
 // getOrCreateSnapPartBy is used to get or create a snapshot partition state by the given timestamp.
+//
+// Disk GC on the TN replaces checkpoints, also while they are read here. The TN then
+// already knows the new ones.
 func (e *Engine) getOrCreateSnapPartBy(
+	ctx context.Context,
+	tbl *txnTable,
+	ts types.TS) (ps *logtailreplay.PartitionState, err error) {
+	for range snapshotReadFileRetries {
+		if ps, err = e.tryGetOrCreateSnapPartBy(ctx, tbl, ts); !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+			return ps, err
+		}
+	}
+	return nil, err
+}
+
+func (e *Engine) tryGetOrCreateSnapPartBy(
 	ctx context.Context,
 	tbl *txnTable,
 	ts types.TS) (*logtailreplay.PartitionState, error) {

@@ -222,9 +222,11 @@ func (s *server) Close() error {
 		close(s.stoppingC)
 		s.lifecycle.Unlock()
 
-		s.closeErr = s.rpc.Close()
 		s.producers.Wait()
+		// Workers execute admitted handlers with the request context. Keep
+		// the transport available through their final response writes.
 		s.stopper.Stop()
+		s.closeErr = s.rpc.Close()
 
 		for {
 			select {
@@ -377,23 +379,32 @@ func (s *server) handleTxnRequest(ctx context.Context) {
 			state, waitReady, newHandler := s.getTxnHandleState()
 			switch state {
 			case TxnForwardWait:
-				wait := true
-				for wait {
-					select {
-					case <-ctx.Done():
-						wait = false
-					case <-waitReady:
-						wait = false
-						req.handler = newHandler
-					}
+				select {
+				case <-ctx.Done():
+					s.cleanupExecutor(req)
+					return
+				case <-s.stoppingC:
+					s.cleanupExecutor(req)
+					return
+				case <-req.ctx.Done():
+					s.cleanupExecutor(req)
+					continue
+				case <-waitReady:
+					req.handler = newHandler
 				}
-
-			case TxnLocalHandle:
-
 			case TxnForwarding:
 				req.handler = newHandler
 			}
 
+			// Admission is decided here, including when forwarding became
+			// ready concurrently with shutdown. The worker owns the call
+			// until exec returns.
+			select {
+			case <-s.stoppingC:
+				s.cleanupExecutor(req)
+				return
+			default:
+			}
 			if txnID, err := req.exec(); err != nil {
 				if s.rt.Logger().Enabled(zap.DebugLevel) {
 					s.rt.Logger().Error("handle txn request failed",

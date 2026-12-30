@@ -5,7 +5,7 @@ invalid argument function json_contains_path, bad value [VARCHAR]
 select json_contains_path('{"a":true}', 'all');
 invalid argument function json_contains_path, bad value [VARCHAR VARCHAR]
 select json_contains_path('{"a":tru}', 'all', '$');
-Data truncation: Invalid JSON text in argument 1 to function json_contains_path: invalid JSON document.
+Data truncation: Invalid JSON text in argument 1 to function json_contains_path: "Invalid value." at position 8.
 select json_contains_path('{"a":true}', 'all', '$[');
 Invalid JSON path expression.
 select json_contains_path('{"a":true}', 'all', '$a.***[3]');

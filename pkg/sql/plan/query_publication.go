@@ -1047,7 +1047,9 @@ func (builder *QueryBuilder) bindQueryPublicationSource(ctx *BindContext, schema
 		NodeType: pb.Node_TABLE_SCAN, ObjRef: obj, TableDef: def, BindingTags: []int32{tag},
 		ScanSnapshot: binding.snapshot, QueryPublicationRef: binding.ref,
 	}
-	binding.scans[tag] = scan
+	// Binding may replace scan.TableDef with a comparison-only schema.
+	// Capture physical source types for catalog revalidation.
+	binding.scans[tag] = &pb.Node{ObjRef: obj, TableDef: def}
 	return builder.appendNode(scan, ctx), nil
 }
 

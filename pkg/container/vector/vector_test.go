@@ -2267,218 +2267,249 @@ func TestWindowWith(t *testing.T) {
 	}
 }
 
-func TestSetFunction(t *testing.T) {
+func TestFixedVectorCopy(t *testing.T) {
+	testFixedVectorCopy(t, types.T_bool, true, false)
+	testFixedVectorCopy(t, types.T_bit, uint64(1), uint64(2))
+	testFixedVectorCopy(t, types.T_int8, int8(1), int8(2))
+	testFixedVectorCopy(t, types.T_int16, int16(1), int16(2))
+	testFixedVectorCopy(t, types.T_int32, int32(1), int32(2))
+	testFixedVectorCopy(t, types.T_int64, int64(1), int64(2))
+	testFixedVectorCopy(t, types.T_uint8, uint8(1), uint8(2))
+	testFixedVectorCopy(t, types.T_uint16, uint16(1), uint16(2))
+	testFixedVectorCopy(t, types.T_uint32, uint32(1), uint32(2))
+	testFixedVectorCopy(t, types.T_uint64, uint64(1), uint64(2))
+	testFixedVectorCopy(t, types.T_float32, float32(1), float32(2))
+	testFixedVectorCopy(t, types.T_float64, float64(1), float64(2))
+	testFixedVectorCopy(t, types.T_date, types.Date(1), types.Date(2))
+	testFixedVectorCopy(t, types.T_year, types.MoYear(1), types.MoYear(2))
+	testFixedVectorCopy(t, types.T_time, types.Time(1), types.Time(2))
+	testFixedVectorCopy(t, types.T_datetime, types.Datetime(1), types.Datetime(2))
+	testFixedVectorCopy(t, types.T_timestamp, types.Timestamp(1), types.Timestamp(2))
+	testFixedVectorCopy(t, types.T_enum, types.Enum(1), types.Enum(2))
+	testFixedVectorCopy(t, types.T_decimal64, types.Decimal64(1), types.Decimal64(2))
+	testFixedVectorCopy(t, types.T_decimal128, types.Decimal128{B0_63: 1}, types.Decimal128{B64_127: 2})
+	testFixedVectorCopy(t, types.T_decimal256, types.Decimal256{B0_63: 1}, types.Decimal256{B192_255: 2})
+	testFixedVectorCopy(t, types.T_uuid, types.Uuid{1}, types.Uuid{15: 2})
+	testFixedVectorCopy(t, types.T_TS, types.TS{1}, types.TS{11: 2})
+	testFixedVectorCopy(t, types.T_Rowid, types.Rowid{1}, types.Rowid{23: 2})
+	testFixedVectorCopy(t, types.T_Blockid, types.Blockid{1}, types.Blockid{19: 2})
+}
+
+func testFixedVectorCopy[T any](t *testing.T, oid types.T, a, b T) {
+	t.Helper()
+	t.Run(oid.String(), func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		defer func() { require.Zero(t, mp.CurrNB()) }()
+		typ := oid.ToType()
+		src := NewVec(typ)
+		defer src.Free(mp)
+		dst := NewVec(typ)
+		defer dst.Free(mp)
+		scalar := NewConstNull(typ, 0, mp)
+		defer scalar.Free(mp)
+		set := GetConstSetFunction(typ, mp)
+		union := GetUnionAllFunction(typ, mp)
+
+		require.NoError(t, union(dst, src))
+		require.Zero(t, dst.Length())
+		require.NoError(t, AppendFixedList(src, []T{a, b, a}, []bool{false, false, true}, mp))
+		src.GetGrouping().Add(2)
+		require.NoError(t, set(scalar, src, 1, 3))
+		require.Equal(t, []T{b}, MustFixedColWithTypeCheck[T](scalar))
+		require.NoError(t, union(dst, scalar))
+		require.NoError(t, union(dst, src))
+		require.Equal(t, []T{b, b, b, a, b}, MustFixedColWithTypeCheck[T](dst)[:5])
+		require.True(t, dst.IsNull(5))
+		require.True(t, dst.GetGrouping().Contains(5))
+
+		require.NoError(t, set(scalar, src, 2, 2))
+		require.True(t, scalar.IsConstNull())
+		require.NoError(t, union(dst, scalar))
+		require.Equal(t, 8, dst.Length())
+		require.Equal(t, 3, dst.GetNulls().Count())
+		require.Equal(t, 3, dst.GetGrouping().Count())
+		for i := uint64(5); i < 8; i++ {
+			require.True(t, dst.IsNull(i))
+			require.True(t, dst.GetGrouping().Contains(i))
+		}
+
+		// Concatenating all-NULL flat vectors must also preserve the grouping offset.
+		dst.CleanOnlyData()
+		src.SetAllNulls(3)
+		src.GetGrouping().Add(0, 1)
+		require.NoError(t, AppendFixedList(dst, []T{a, b}, []bool{true, true}, mp))
+		require.NoError(t, union(dst, src))
+		require.Equal(t, 5, dst.Length())
+		require.Equal(t, 5, dst.GetNulls().Count())
+		require.Equal(t, 3, dst.GetGrouping().Count())
+	})
+}
+
+func TestUnionAllCopiesOnlyLiveRows(t *testing.T) {
 	mp := mpool.MustNewZero()
-	{ // bool
-		v := NewVec(types.T_bool.ToType())
-		w := NewConstNull(types.T_bool.ToType(), 0, mp)
-		err := AppendFixedList(v, []bool{true, false, true, false}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_bool.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[bool](w)
-		require.Equal(t, []bool{false}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
+	defer mpool.DeleteMPool(mp)
+	typ := types.T_int32.ToType()
+	v := NewVec(typ)
+	defer v.Free(mp)
+	w := NewVec(typ)
+	defer w.Free(mp)
+	values := make([]int32, 66)
+	values[0] = 7
+	require.NoError(t, AppendFixedList(w, values, nil, mp))
+	w.GetNulls().Add(1, 64, 65)
+	w.GetGrouping().Add(1, 63, 65)
+	w.SetLength(65)
+	union := GetUnionAllFunction(typ, mp)
+	require.NoError(t, union(v, w))
+	require.Equal(t, []uint64{1, 64}, v.GetNulls().ToArray())
+	require.Equal(t, []uint64{1, 63}, v.GetGrouping().ToArray())
+
+	// Only w still has the discarded row's flags when it appends itself.
+	for _, dst := range []*Vector{v, w} {
+		require.NoError(t, union(dst, dst))
+		require.Equal(t, 130, dst.Length())
+		require.Equal(t, int32(7), GetFixedAtWithTypeCheck[int32](dst, 65))
+		require.Equal(t, []uint64{1, 64, 66, 129}, dst.GetNulls().ToArray())
+		require.Equal(t, []uint64{1, 63, 66, 128}, dst.GetGrouping().ToArray())
 	}
-	{ // bit
-		v := NewVec(types.T_bit.ToType())
-		w := NewConstNull(types.T_uint64.ToType(), 0, mp)
-		err := AppendFixedList(v, []uint64{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_uint64.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[uint64](w)
-		require.Equal(t, []uint64{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
+}
+
+func TestUnionAllReplacesDiscardedFlags(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() {
+		require.Zero(t, mp.CurrNB())
+		require.Zero(t, mp.OnHeapCurrNB())
+	}()
+	typ := types.T_int32.ToType()
+	flat := NewVec(typ)
+	defer flat.Free(mp)
+	require.NoError(t, AppendFixedList(flat, []int32{7, 8}, nil, mp))
+	constant, err := NewConstFixed(typ, int32(7), 2, mp)
+	require.NoError(t, err)
+	defer constant.Free(mp)
+	allNull := NewConstNull(typ, 2, mp)
+	defer allNull.Free(mp)
+	for _, tc := range []struct {
+		name      string
+		src       *Vector
+		wantNulls []uint64
+	}{
+		{"flat", flat, []uint64{0}},
+		{"constant", constant, []uint64{0}},
+		{"constant NULL", allNull, []uint64{0, 63, 64}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := NewVec(typ)
+			defer dst.Free(mp)
+			// The two overwritten rows straddle a bitmap word boundary.
+			require.NoError(t, AppendFixedList(dst, make([]int32, 65), nil, mp))
+			dst.GetNulls().Add(0, 63)
+			dst.GetGrouping().Add(1, 64)
+			dst.SetLength(63)
+			require.NoError(t, GetUnionAllFunction(typ, mp)(dst, tc.src))
+			require.Equal(t, 65, dst.Length())
+			require.Equal(t, tc.wantNulls, dst.GetNulls().ToArray())
+			require.Equal(t, []uint64{1}, dst.GetGrouping().ToArray())
+		})
 	}
-	{ // int8
-		v := NewVec(types.T_int8.ToType())
-		w := NewConstNull(types.T_int8.ToType(), 0, mp)
-		err := AppendFixedList(v, []int8{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_int8.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[int8](w)
-		require.Equal(t, []int8{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
+
+	t.Run("variable width after truncation to zero", func(t *testing.T) {
+		typ := types.T_varchar.ToType()
+		dst := NewVec(typ)
+		defer dst.Free(mp)
+		src := NewVec(typ)
+		defer src.Free(mp)
+		require.NoError(t, AppendBytes(dst, nil, true, mp))
+		dst.GetGrouping().Add(0)
+		dst.SetLength(0)
+		require.NoError(t, AppendBytes(src, []byte("ready"), false, mp))
+		require.NoError(t, GetUnionAllFunction(typ, mp)(dst, src))
+		require.Equal(t, "ready", dst.GetStringAt(0))
+		require.False(t, dst.GetNulls().Any())
+		require.False(t, dst.GetGrouping().Any())
+	})
+}
+
+func TestConstSetReusesDestination(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+
+	typ := types.T_int64.ToType()
+	v := NewVec(typ)
+	defer v.Free(mp)
+	require.NoError(t, AppendFixedList(v, []int64{0, 42}, []bool{true, false}, mp))
+	src, err := v.Window(1, 2)
+	require.NoError(t, err)
+	defer src.Free(mp)
+	set := GetConstSetFunction(typ, mp)
+	used := mp.CurrNB()
+	for _, n := range []int{8192, 1} {
+		require.NoError(t, set(v, src, 0, n))
+		require.Equal(t, n, v.Length())
+		require.False(t, v.IsConstNull())
+		require.Equal(t, []int64{42}, MustFixedColWithTypeCheck[int64](v))
+		require.Equal(t, used, mp.CurrNB())
 	}
-	{ // int16
-		v := NewVec(types.T_int16.ToType())
-		w := NewConstNull(types.T_int16.ToType(), 0, mp)
-		err := AppendFixedList(v, []int16{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_int16.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[int16](w)
-		require.Equal(t, []int16{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
+
+	text := NewVec(types.T_text.ToType())
+	defer text.Free(mp)
+	set = GetConstSetFunction(types.T_text.ToType(), mp)
+	for _, value := range []string{"inline", "a value that lives outside the varlena header"} {
+		text.Reset(types.T_text.ToType())
+		require.NoError(t, AppendBytes(text, []byte(value), false, mp))
+		require.NoError(t, set(text, text, 0, 2))
+		require.Equal(t, value, text.GetStringAt(1))
 	}
-	{ // int32
-		v := NewVec(types.T_int32.ToType())
-		w := NewConstNull(types.T_int32.ToType(), 0, mp)
-		err := AppendFixedList(v, []int32{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_int32.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[int32](w)
-		require.Equal(t, []int32{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // int64
-		v := NewVec(types.T_int64.ToType())
-		w := NewConstNull(types.T_int64.ToType(), 0, mp)
-		err := AppendFixedList(v, []int64{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_int64.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[int64](w)
-		require.Equal(t, []int64{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // uint8
-		v := NewVec(types.T_uint8.ToType())
-		w := NewConstNull(types.T_uint8.ToType(), 0, mp)
-		err := AppendFixedList(v, []uint8{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_uint8.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[uint8](w)
-		require.Equal(t, []uint8{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // uint16
-		v := NewVec(types.T_uint16.ToType())
-		w := NewConstNull(types.T_uint16.ToType(), 0, mp)
-		err := AppendFixedList(v, []uint16{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_uint16.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[uint16](w)
-		require.Equal(t, []uint16{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // uint32
-		v := NewVec(types.T_uint32.ToType())
-		w := NewConstNull(types.T_uint32.ToType(), 0, mp)
-		err := AppendFixedList(v, []uint32{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_uint32.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[uint32](w)
-		require.Equal(t, []uint32{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // uint64
-		v := NewVec(types.T_uint64.ToType())
-		w := NewConstNull(types.T_uint64.ToType(), 0, mp)
-		err := AppendFixedList(v, []uint64{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_uint64.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[uint64](w)
-		require.Equal(t, []uint64{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // float32
-		v := NewVec(types.T_float32.ToType())
-		w := NewConstNull(types.T_float32.ToType(), 0, mp)
-		err := AppendFixedList(v, []float32{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_float32.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[float32](w)
-		require.Equal(t, []float32{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // float64
-		v := NewVec(types.T_float64.ToType())
-		w := NewConstNull(types.T_float64.ToType(), 0, mp)
-		err := AppendFixedList(v, []float64{1, 2, 3, 4}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_float64.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustFixedColWithTypeCheck[float64](w)
-		require.Equal(t, []float64{2}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // text
-		v := NewVec(types.T_text.ToType())
-		w := NewConstNull(types.T_text.ToType(), 0, mp)
-		err := AppendBytesList(v, [][]byte{[]byte("1"), []byte("2"), []byte("3"), []byte("4")}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_text.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := InefficientMustStrCol(w)
-		require.Equal(t, []string{"2"}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // Array Float32
-		v := NewVec(types.T_array_float32.ToType())
-		w := NewConstNull(types.T_array_float32.ToType(), 0, mp)
-		err := AppendArrayList(v, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {4, 4, 4}}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_array_float32.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustArrayCol[float32](w)
-		require.Equal(t, [][]float32{{2, 2, 2}}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-	{ // Array Float64
-		v := NewVec(types.T_array_float64.ToType())
-		w := NewConstNull(types.T_array_float64.ToType(), 0, mp)
-		err := AppendArrayList(v, [][]float64{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {4, 4, 4}}, nil, mp)
-		require.NoError(t, err)
-		sf := GetConstSetFunction(types.T_array_float64.ToType(), mp)
-		err = sf(w, v, 1, 1)
-		require.NoError(t, err)
-		ws := MustArrayCol[float64](w)
-		require.Equal(t, [][]float64{{2, 2, 2}}, ws)
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
+}
+
+func TestConstSetTransitions(t *testing.T) {
+	testConstSetTransitions(t, types.T_bool, []bool{true, false, true, false},
+		AppendFixedList[bool], MustFixedColWithTypeCheck[bool])
+	testConstSetTransitions(t, types.T_text, []string{"1", "2", "3", "4"},
+		AppendStringList, InefficientMustStrCol)
+	testConstSetTransitions(t, types.T_varchar, [][]byte{
+		[]byte("a"), []byte("abcdefabcdefabcdefabcdef12345"), []byte("c"), []byte("d"),
+	}, AppendBytesList, InefficientMustBytesCol)
+	testConstSetTransitions(t, types.T_array_float32, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {4, 4, 4}},
+		AppendArrayList[float32], MustArrayCol[float32])
+	testConstSetTransitions(t, types.T_array_float64, [][]float64{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {4, 4, 4}},
+		AppendArrayList[float64], MustArrayCol[float64])
+}
+
+func testConstSetTransitions[T any](t *testing.T, oid types.T, values []T,
+	appendList func(*Vector, []T, []bool, *mpool.MPool) error, read func(*Vector) []T,
+) {
+	t.Helper()
+	t.Run(oid.String(), func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		defer mpool.DeleteMPool(mp)
+		defer func() { require.Zero(t, mp.CurrNB()) }()
+		typ := oid.ToType()
+		src := NewVec(typ)
+		defer src.Free(mp)
+		dst := NewConstNull(typ, 0, mp)
+		defer dst.Free(mp)
+		set := GetConstSetFunction(typ, mp)
+
+		require.NoError(t, appendList(src, values, nil, mp))
+		require.NoError(t, set(dst, src, 1, 1))
+		require.Equal(t, values[1:2], read(dst))
+
+		src.CleanOnlyData()
+		require.NoError(t, appendList(src, values, []bool{false, false, true, true}, mp))
+		for _, i := range []int64{0, 2, 1, 3} {
+			require.NoError(t, set(dst, src, i, 1))
+			require.True(t, dst.IsConst())
+			require.Equal(t, 1, dst.Length())
+			require.Equal(t, i >= 2, dst.IsConstNull())
+			if i < 2 {
+				require.Equal(t, values[i:i+1], read(dst))
+			}
+		}
+	})
 }
 
 func TestInplaceVarlenByteOrdering(t *testing.T) {
@@ -2675,134 +2706,6 @@ func TestBoolMinMax(t *testing.T) {
 	}
 }
 
-func TestSetFunction2(t *testing.T) {
-	// set vec to const value -> const null -> const value -> const null.
-	// bool type
-	{
-		mp := mpool.MustNewZero()
-
-		w := NewConstNull(types.T_bool.ToType(), 0, mp)
-		v := NewVec(types.T_bool.ToType())
-		err := AppendFixedList(v, []bool{true, false, true, false}, []bool{false, false, true, true}, mp)
-		require.NoError(t, err)
-
-		sf := GetConstSetFunction(types.T_bool.ToType(), mp)
-		// set to const value true
-		{
-			err = sf(w, v, 0, 1)
-			require.NoError(t, err)
-			ws := MustFixedColWithTypeCheck[bool](w)
-			require.Equal(t, []bool{true}, ws)
-		}
-		// set to const null
-		{
-			err = sf(w, v, 2, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		// set to const value false
-		{
-			err = sf(w, v, 1, 1)
-			require.NoError(t, err)
-			ws := MustFixedColWithTypeCheck[bool](w)
-			require.Equal(t, []bool{false}, ws)
-		}
-		// set to const null
-		{
-			err = sf(w, v, 3, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-
-	// byte type
-	{
-		mp := mpool.MustNewZero()
-
-		w := NewConstNull(types.T_varchar.ToType(), 0, mp)
-		v := NewVec(types.T_varchar.ToType())
-		err := AppendBytesList(v, [][]byte{
-			[]byte("a"), []byte("abcdefabcdefabcdefabcdef12345"), []byte("c"), []byte("d")},
-			[]bool{false, false, true, true}, mp)
-		require.NoError(t, err)
-
-		sf := GetConstSetFunction(types.T_varchar.ToType(), mp)
-		// set to const value a
-		{
-			err = sf(w, v, 0, 1)
-			require.NoError(t, err)
-			ws := InefficientMustBytesCol(w)
-			require.Equal(t, "a", string(ws[0]))
-		}
-		// set to const null
-		{
-			err = sf(w, v, 2, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		// set to const value b
-		{
-			err = sf(w, v, 1, 1)
-			require.NoError(t, err)
-			ws := InefficientMustBytesCol(w)
-			require.Equal(t, "abcdefabcdefabcdefabcdef12345", string(ws[0]))
-		}
-		// set to const null
-		{
-			err = sf(w, v, 3, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-
-	// Array Float32 type
-	{
-		mp := mpool.MustNewZero()
-
-		w := NewConstNull(types.T_array_float32.ToType(), 0, mp)
-		v := NewVec(types.T_array_float32.ToType())
-		err := AppendArrayList[float32](v, [][]float32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {4, 4, 4}}, []bool{false, false, true, true}, mp)
-		require.NoError(t, err)
-
-		sf := GetConstSetFunction(types.T_array_float32.ToType(), mp)
-		// set to const value a
-		{
-			err = sf(w, v, 0, 1)
-			require.NoError(t, err)
-			ws := MustArrayCol[float32](w)
-			require.Equal(t, []float32{1, 1, 1}, ws[0])
-		}
-		// set to const null
-		{
-			err = sf(w, v, 2, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		// set to const value b
-		{
-			err = sf(w, v, 1, 1)
-			require.NoError(t, err)
-			ws := MustArrayCol[float32](w)
-			require.Equal(t, []float32{2, 2, 2}, ws[0])
-		}
-		// set to const null
-		{
-			err = sf(w, v, 3, 1)
-			require.NoError(t, err)
-			require.True(t, w.IsConstNull())
-		}
-		v.Free(mp)
-		w.Free(mp)
-		require.Equal(t, int64(0), mp.CurrNB())
-	}
-}
-
 func TestMisc(t *testing.T) {
 	vec := NewVec(types.T_int8.ToType())
 	var gsp nulls.Nulls
@@ -2857,177 +2760,6 @@ func TestMisc(t *testing.T) {
 	require.False(t, vec7.GetNulls().Contains(2))
 	require.Equal(t, 2, vec7.Length())
 
-	fixSizedTypes := []types.Type{
-		types.T_int8.ToType(),
-		types.T_int16.ToType(),
-		types.T_int32.ToType(),
-		types.T_int64.ToType(),
-		types.T_uint8.ToType(),
-		types.T_uint16.ToType(),
-		types.T_uint32.ToType(),
-		types.T_uint64.ToType(),
-		types.T_float32.ToType(),
-		types.T_float64.ToType(),
-		types.T_bool.ToType(),
-		types.T_bit.ToType(),
-		types.T_Rowid.ToType(),
-		types.T_TS.ToType(),
-		types.T_uuid.ToType(),
-		types.T_datetime.ToType(),
-		types.T_timestamp.ToType(),
-	}
-	gsp.Clear()
-	gsp.Add(0, 1, 2)
-	for _, fType := range fixSizedTypes {
-		v1 := NewVec(fType)
-		v2 := NewVec(fType)
-		defer v1.Free(mp)
-		defer v2.Free(mp)
-		switch fType.Oid {
-		case types.T_int8:
-			vals := make([]int8, 2)
-			err = AppendFixedList[int8](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]int8, 3)
-			err = AppendFixedList[int8](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_int16:
-			vals := make([]int16, 2)
-			err = AppendFixedList[int16](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]int16, 3)
-			err = AppendFixedList[int16](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_int32:
-			vals := make([]int32, 2)
-			err = AppendFixedList[int32](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]int32, 3)
-			err = AppendFixedList[int32](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_int64:
-			vals := make([]int64, 2)
-			err = AppendFixedList[int64](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]int64, 3)
-			err = AppendFixedList[int64](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_uint8:
-			vals := make([]uint8, 2)
-			err = AppendFixedList[uint8](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]uint8, 3)
-			err = AppendFixedList[uint8](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_uint16:
-			vals := make([]uint16, 2)
-			err = AppendFixedList[uint16](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]uint16, 3)
-			err = AppendFixedList[uint16](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_uint32:
-			vals := make([]uint32, 2)
-			err = AppendFixedList[uint32](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]uint32, 3)
-			err = AppendFixedList[uint32](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_uint64:
-			vals := make([]uint64, 2)
-			err = AppendFixedList[uint64](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]uint64, 3)
-			err = AppendFixedList[uint64](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_float32:
-			vals := make([]float32, 2)
-			err = AppendFixedList[float32](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]float32, 3)
-			err = AppendFixedList[float32](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_float64:
-			vals := make([]float64, 2)
-			err = AppendFixedList[float64](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]float64, 3)
-			err = AppendFixedList[float64](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_bool:
-			vals := make([]bool, 2)
-			err = AppendFixedList[bool](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]bool, 3)
-			err = AppendFixedList[bool](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_bit:
-			vals := make([]uint64, 2)
-			err = AppendFixedList[uint64](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]uint64, 3)
-			err = AppendFixedList[uint64](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_Rowid:
-			vals := make([]types.Rowid, 2)
-			err = AppendFixedList[types.Rowid](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]types.Rowid, 3)
-			err = AppendFixedList[types.Rowid](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_TS:
-			vals := make([]types.TS, 2)
-			err = AppendFixedList[types.TS](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]types.TS, 3)
-			err = AppendFixedList[types.TS](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_uuid:
-			vals := make([]types.Uuid, 2)
-			err = AppendFixedList[types.Uuid](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]types.Uuid, 3)
-			err = AppendFixedList[types.Uuid](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_datetime:
-			vals := make([]types.Datetime, 2)
-			err = AppendFixedList[types.Datetime](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]types.Datetime, 3)
-			err = AppendFixedList[types.Datetime](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		case types.T_timestamp:
-			vals := make([]types.Timestamp, 2)
-			err = AppendFixedList[types.Timestamp](v1, vals, []bool{true, true}, mp)
-			require.NoError(t, err)
-			vals = make([]types.Timestamp, 3)
-			err = AppendFixedList[types.Timestamp](v2, vals, []bool{true, true, true}, mp)
-			require.NoError(t, err)
-			v2.SetGrouping(&gsp)
-		}
-		union := GetUnionAllFunction(fType, mp)
-		err = union(v1, v2)
-		require.NoError(t, err)
-		require.Equal(t, 5, v1.Length())
-		require.Equal(t, 5, v1.GetNulls().Count())
-		require.Equal(t, 3, v1.GetGrouping().Count())
-	}
 }
 
 func TestGetAny(t *testing.T) {

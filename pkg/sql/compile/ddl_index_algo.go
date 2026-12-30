@@ -82,7 +82,7 @@ func buildCreateUniqueIndexDuplicateCheckSQL(dbName string, tableDef *plan.Table
 	}
 	groupExpr := strings.Join(partExprs, ",")
 	displayExpr := groupExpr
-	if plan2.IsUnicodeCIIndex(indexDef) {
+	if plan2.IndexWeightFunction(indexDef) != "" {
 		// Report a conflicting source value, never the binary weight string.
 		displayExpr = "min(" + quoteMySQLIdent(indexDef.Parts[0]) + ")"
 	}

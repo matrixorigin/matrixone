@@ -63,6 +63,13 @@ func TestJSONArgumentDiagnosticsSQL(t *testing.T) {
 			{"cast_literal", `select cast('{bad}' as json)`, 3141, "22032", "argument 1 to function cast_as_json"},
 			{"cast_column", `select cast(raw as json) from documents`, 3141, "22032", "argument 1 to function cast_as_json"},
 			{"cast_plugin_argument", `select * from moplugin_table(cast('stage://llmstage/cat.wasm' as json), 'cat', null, '[1,2,3]') as f`, 3141, "22032", "argument 1 to function cast_as_json"},
+			{"document_offset", "select json_type('not json')", 3141, "22032", `"Invalid value." at position 1.`},
+			{"object_offset", "select json_extract(raw, '$') from documents", 3141, "22032", `"Missing a name for object member." at position 1.`},
+			{"path_offset", "select json_extract('[0]', '$[-1]')", 3143, "42000", "around character position 2."},
+			{"path_root", "select json_extract(doc, 'no-dollar') from documents", 3143, "42000", "around character position 1."},
+			{"regexp_option", "select regexp_instr('abc','b',1,1,2)", 1210, "HY000", "Incorrect arguments to regexp_instr: return_option must be 1 or 0."},
+			{"regexp_position", "select regexp_instr('abc','b',0)", 3686, "HY000", "Index out of bounds in regular expression search."},
+			{"regexp_replace_position", "select regexp_replace('abc','b','x',0)", 1583, "42000", "Incorrect parameters in the call to native function 'regexp_replace'"},
 			{"extract_document", `select json_extract('{bad}', '$.a')`, 3141, "22032", "argument 1 to function json_extract"},
 			{"depth_document", `select json_depth('{bad}')`, 3141, "22032", "argument 1 to function json_depth"},
 			{"type_document", `select json_type('{bad}')`, 3141, "22032", "argument 1 to function json_type"},
@@ -109,6 +116,12 @@ func TestJSONArgumentDiagnosticsSQL(t *testing.T) {
 			})
 		}
 
+		t.Run("regexp_row_option", func(t *testing.T) {
+			var start, end int
+			require.NoError(t, conn.QueryRowContext(ctx, "select regexp_instr('abc','b',1,1,id-1),regexp_instr('abc','b',1,1,id+1) from documents").Scan(&start, &end))
+			require.Equal(t, 2, start)
+			require.Equal(t, 3, end)
+		})
 		t.Run("prepared_cast", func(t *testing.T) {
 			stmt, err := conn.PrepareContext(ctx, "select cast(? as json)")
 			require.NoError(t, err)

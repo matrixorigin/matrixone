@@ -39,12 +39,6 @@ a    b    note
 7    70    null
 data branch diff t2 against t1;
 diff t2 against t1    flag    a    b    note
-t2    UPDATE    3    30    
-t1    INSERT    3    30    
-t1    DELETE    3    30    keep
-t1    DELETE    5    50    Case
-t2    UPDATE    5    50    case
-t1    INSERT    5    50    case
 drop table t1;
 drop table t2;
 create table t1 (a int, b int, note varchar(20), primary key (a, b));

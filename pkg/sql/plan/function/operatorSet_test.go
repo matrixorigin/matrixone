@@ -1343,6 +1343,35 @@ func Test_CoalesceCheck_MixedStringNumeric(t *testing.T) {
 	}
 }
 
+func TestConditionalTextWithTemporalBranches(t *testing.T) {
+	text := types.T_text.ToType()
+	boolean := types.T_bool.ToType()
+	for _, oid := range []types.T{types.T_date, types.T_datetime, types.T_timestamp, types.T_time, types.T_year} {
+		t.Run(oid.String(), func(t *testing.T) {
+			temporal := oid.ToType()
+			for _, pair := range [][]types.Type{{temporal, text}, {text, temporal}} {
+				for _, name := range []string{"coalesce", "if", "case"} {
+					args, want := pair, []types.Type{text, text}
+					if name != "coalesce" {
+						args = []types.Type{boolean, pair[0], pair[1]}
+						want = []types.Type{boolean, text, text}
+					}
+					fn, err := GetFunctionByName(t.Context(), name, args)
+					require.NoError(t, err, name)
+					require.Equal(t, types.T_text, fn.GetReturnType().Oid, name)
+					casts, ok := fn.ShouldDoImplicitTypeCast()
+					require.True(t, ok, name)
+					require.Equal(t, want, casts, name)
+				}
+			}
+		})
+	}
+	date := types.T_date.ToType()
+	fn, err := GetFunctionByName(t.Context(), "coalesce", []types.Type{date, types.T_any.ToType(), date})
+	require.NoError(t, err)
+	require.Equal(t, types.T_date, fn.GetReturnType().Oid)
+}
+
 func Test_CoalesceCheck_TextStringBranchesStayText(t *testing.T) {
 	overloads := []overload{
 		{args: []types.T{types.T_varchar}},

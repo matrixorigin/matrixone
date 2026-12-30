@@ -53,9 +53,9 @@ select json_extract('{"a": [1, "2", {"a": "bb"}]}','$**.a');
 json_extract({"a": [1, "2", {"a": "bb"}]}, $**.a)
 [[1, "2", {"a": "bb"}], "bb"]
 select  json_extract('{"a":"a1","b":"b1"}','$.**');
-Invalid JSON path expression.
+Invalid JSON path expression. The error is around character position 4.
 select  json_extract('{"a":"a1","b":"b1"}','$**.1');
-Invalid JSON path expression.
+Invalid JSON path expression. The error is around character position 5.
 drop table if exists t1;
 create table t1 (a json,b int);
 insert into t1(a,b) values ('{"a":1,"b":2,"c":3}',1);
@@ -192,12 +192,12 @@ select json_extract('[1,2,3]','$[last-2 to last]');
 json_extract([1,2,3], $[last-2 to last])
 [1, 2, 3]
 select json_extract('[1,2,3]','$[last-1 to last-2]');
-Invalid JSON path expression.
+Invalid JSON path expression. The error is around character position 18.
 select json_extract('[1,2,3]','$[last-8 to last-2]');
 json_extract([1,2,3], $[last-8 to last-2])
 [1]
 select json_extract('[1,2,3]','$[last-2 to last-8]');
-Invalid JSON path expression.
+Invalid JSON path expression. The error is around character position 18.
 select json_extract('[1,2,3]','$[0 to last-8]');
 json_extract([1,2,3], $[0 to last-8])
 null
