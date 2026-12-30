@@ -40,6 +40,9 @@ const (
 	// ReportDeleteErrors asks best-effort HDFS deletes to return removal
 	// failures to the cleanup owner. An already absent file is success.
 	ReportDeleteErrors
+	// ReportAmbiguousWrites lets publication owners distinguish remote upload
+	// errors from failures before the upload was attempted.
+	ReportAmbiguousWrites
 )
 
 const (

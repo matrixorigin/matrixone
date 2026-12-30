@@ -503,6 +503,10 @@ func (s *S3FS) newReadCloser(ctx context.Context, filePath string) (io.ReadClose
 	return r, nil
 }
 
+// ErrWriteOutcomeUnknown means a failed upload could still become visible.
+// A negative Stat at this point cannot establish that it was never published.
+var ErrWriteOutcomeUnknown = moerr.NewInternalErrorNoCtx("remote write outcome unknown")
+
 func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 	var path Path
 	stage := "exists"
@@ -561,6 +565,9 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 
 	stage = "write"
 	bytesWritten, err = s.write(ctx, vector, freshAliyunPut)
+	if err != nil && GetFileServicePolicy(ctx).Any(ReportAmbiguousWrites) {
+		return errors.Join(err, ErrWriteOutcomeUnknown)
+	}
 	return err
 }
 

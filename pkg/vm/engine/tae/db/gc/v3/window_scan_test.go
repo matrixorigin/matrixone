@@ -118,7 +118,7 @@ func TestMergeCheckpointStopsOnBloomFilterReadError(t *testing.T) {
 	buffer := MakeGCWindowBuffer(mpool.MB)
 	defer buffer.Close(cleaner.mp)
 
-	err = cleaner.mergeCheckpointFilesLocked(ctx, &end, buffer, nil, nil, 0)
+	err = cleaner.mergeCheckpointFilesLocked(ctx, &end, buffer, nil, nil)
 	require.Positive(t, wrapped.windowReads.Load())
 	require.Zero(t, wrapped.unexpectedReads.Load(), "checkpoint merge must not read after a window read failure")
 	require.ErrorIs(t, err, failure)

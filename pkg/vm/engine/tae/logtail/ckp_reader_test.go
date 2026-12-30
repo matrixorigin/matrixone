@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -83,12 +84,32 @@ func TestCheckpointPrefetchVisitsPhysicalFiles(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var files []string
-			tc.reader.visitFiles(func(loc objectio.Location) {
+			tc.reader.ForEachFile(func(loc objectio.Location) {
 				files = append(files, loc.Name().String())
 			})
 			require.ElementsMatch(t, []string{data.ObjectName().String(), tombstone.ObjectName().String()}, files)
 		})
 	}
+}
+
+type shortCheckpointReader struct{ ckpDataReader }
+
+func (shortCheckpointReader) Read(_ context.Context, data *batch.Batch, mp *mpool.MPool) (bool, error) {
+	// A partially filled row must never reach a filter or sink.
+	data.SetRowCount(1)
+	return false, vector.AppendFixed(data.Vecs[ckputil.TableObjectsAttr_Table_Idx], uint64(42), false, mp)
+}
+
+func TestCheckpointReaderRejectsPartialBatch(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	reader := CKPReader{mp: mp, ckpDataReader: shortCheckpointReader{}}
+	err := reader.ForEachBatch(t.Context(), func(*batch.Batch) error {
+		t.Fatal("visited an incomplete row")
+		return nil
+	})
+	require.Error(t, err)
+	require.Zero(t, mp.CurrNB())
 }
 
 type trackingDeleteFileService struct {
