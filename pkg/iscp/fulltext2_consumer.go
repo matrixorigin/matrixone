@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
@@ -87,11 +88,8 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 					reportIndexConsumerErr(errch, ferr)
 					return
 				}
-				err = c.RunTxn(ctx, r, time.Hour,
+				err = c.runFulltext2Txn(ctx, r,
 					func(sqlproc *sqlexec.SqlProcess) (err error) {
-						if err := c.lockOutputTablesForWrite(sqlproc); err != nil {
-							return err
-						}
 						startChunk, err := fulltext2.NextTailChunkId(sqlproc, w.cfg)
 						if err != nil {
 							return err
@@ -154,4 +152,34 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 			}
 		}
 	}
+}
+
+// A cold lock table starts at the service clock, which can be ahead of the
+// applied logtail even without concurrent DDL. After rollback, catch up once
+// and open a new SI transaction without rebuilding the spooled CDC frames.
+// Never replay the write callback or a commit with an uncertain outcome.
+func (c *IndexConsumer) runFulltext2Txn(ctx context.Context, r DataRetriever, write func(*sqlexec.SqlProcess) error) error {
+	var retryAt timestamp.Timestamp
+	flush := func() error {
+		return c.RunTxn(ctx, r, time.Hour, func(proc *sqlexec.SqlProcess) error {
+			ts, err := c.lockOutputTablesForWrite(proc)
+			if err != nil {
+				retryAt = ts
+				return err
+			}
+			return write(proc)
+		})
+	}
+	err := flush()
+	if err == nil || retryAt.IsEmpty() {
+		return err
+	}
+	// RunTxn joins the callback error with any rollback failure.
+	if joined, ok := err.(interface{ Unwrap() []error }); ok && len(joined.Unwrap()) > 1 {
+		return err
+	}
+	if _, err := c.cnTxnClient.WaitLogTailAppliedAt(ctx, retryAt); err != nil {
+		return err
+	}
+	return flush()
 }

@@ -106,7 +106,7 @@ func (f *fakeLockService) Lock(
 }
 
 type fakeLockTxnOp struct {
-	client.TxnOperator
+	statusTestTxn
 	meta       pbtxn.TxnMeta
 	createTS   timestamp.Timestamp
 	addedLocks []lock.LockTable
@@ -118,6 +118,17 @@ func (t *fakeLockTxnOp) LockSkipped(uint64, lock.LockMode) bool { return false }
 func (t *fakeLockTxnOp) AddLockTable(l lock.LockTable) error {
 	t.addedLocks = append(t.addedLocks, l)
 	return nil
+}
+
+type fulltext2TxnClient struct {
+	recoveryTestClient
+	ops []*fakeLockTxnOp
+}
+
+func (c *fulltext2TxnClient) New(context.Context, timestamp.Timestamp, ...client.TxnOption) (client.TxnOperator, error) {
+	op := c.ops[0]
+	c.ops = c.ops[1:]
+	return op, nil
 }
 
 func TestLockOutputTablesForWrite(t *testing.T) {
@@ -156,13 +167,15 @@ func TestLockOutputTablesForWrite(t *testing.T) {
 	ls := &fakeLockService{}
 	t.Run("missing_lock_service", func(t *testing.T) {
 		proc, _ := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 1))
-		require.Error(t, mkConsumer().lockOutputTablesForWrite(proc))
+		_, err := mkConsumer().lockOutputTablesForWrite(proc)
+		require.Error(t, err)
 	})
 	lockservice.SetLockServiceByServiceID("ft2-cn", ls)
 	t.Run("service_changed", func(t *testing.T) {
 		proc, txnOp := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 1))
 		txnOp.meta.LockService = "old-service"
-		require.Error(t, mkConsumer().lockOutputTablesForWrite(proc))
+		_, err := mkConsumer().lockOutputTablesForWrite(proc)
+		require.Error(t, err)
 		require.Empty(t, txnOp.addedLocks)
 	})
 
@@ -174,6 +187,7 @@ func TestLockOutputTablesForWrite(t *testing.T) {
 		{"older_commit", lock.Result{Timestamp: mkTS(100, 0)}, false},
 		{"waited_for_rollback", lock.Result{HasConflict: true}, false},
 		{"merge_committed_before_lock", lock.Result{Timestamp: mkTS(100, 5)}, true},
+		{"merge_at_exclusive_snapshot", lock.Result{Timestamp: mkTS(100, 1)}, true},
 		{"waited_for_merge_commit", lock.Result{HasConflict: true, HasPrevCommit: true, Timestamp: mkTS(100, 1)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -189,14 +203,15 @@ func TestLockOutputTablesForWrite(t *testing.T) {
 				return res, nil
 			}
 			proc, txnOp := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 1))
-			err := mkConsumer().lockOutputTablesForWrite(proc)
+			retryAt, err := mkConsumer().lockOutputTablesForWrite(proc)
 			if tc.wantConflict {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict), "got %v", err)
-				require.Equal(t, []uint64{101}, lockedIDs)
+				require.Equal(t, tc.result.Timestamp, retryAt)
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, []uint64{101, 102}, lockedIDs)
+				require.True(t, retryAt.IsEmpty())
 			}
+			require.Equal(t, []uint64{101, 102}, lockedIDs)
 			require.Len(t, txnOp.addedLocks, len(lockedIDs))
 		})
 	}
@@ -209,14 +224,76 @@ func TestLockOutputTablesForWrite(t *testing.T) {
 			return lock.Result{LockedOn: lock.LockTable{Table: tableID}}, nil
 		}
 		proc, txnOp := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 1))
-		require.ErrorIs(t, mkConsumer().lockOutputTablesForWrite(proc), context.Canceled)
+		retryAt, err := mkConsumer().lockOutputTablesForWrite(proc)
+		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, retryAt.IsEmpty())
 		require.Equal(t, []lock.LockTable{{Table: 101}}, txnOp.addedLocks)
+	})
+
+	t.Run("retry_only_before_write", func(t *testing.T) {
+		ls.lockFn = func(_ context.Context, id uint64, _ [][]byte, _ []byte, _ lock.LockOptions) (lock.Result, error) {
+			return lock.Result{LockedOn: lock.LockTable{Table: id}, Timestamp: mkTS(int64(id), 0)}, nil
+		}
+		for _, failure := range []string{"success", "rollback", "wait", "write", "commit", "still_stale"} {
+			t.Run(failure, func(t *testing.T) {
+				_, first := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 0))
+				_, second := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(102, 1))
+				tc := &fulltext2TxnClient{ops: []*fakeLockTxnOp{first, second}}
+				c := mkConsumer()
+				c.cnTxnClient, c.cnEngine = tc, statusTestEngine{}
+				injected := errors.New("injected failure")
+				switch failure {
+				case "rollback":
+					first.rollbackErr = injected
+				case "wait":
+					tc.waitErr = injected
+				case "commit":
+					second.commitErr = injected
+				case "still_stale":
+					second.meta.SnapshotTS = mkTS(102, 0)
+				}
+				writes := 0
+				err := c.runFulltext2Txn(t.Context(), &MockRetriever{}, func(proc *sqlexec.SqlProcess) error {
+					require.Same(t, second, proc.Txn())
+					writes++
+					if failure == "write" {
+						return injected
+					}
+					return nil
+				})
+				require.Equal(t, 1, first.rollbacks)
+				require.Zero(t, first.commits)
+				if failure == "rollback" {
+					require.True(t, tc.waited.IsEmpty())
+				} else {
+					require.Equal(t, mkTS(102, 0), tc.waited)
+				}
+				switch failure {
+				case "success":
+					require.NoError(t, err)
+					require.Equal(t, 1, second.commits)
+				case "still_stale":
+					var conflict *moerr.Error
+					require.ErrorAs(t, err, &conflict)
+					require.True(t, moerr.IsMoErrCode(conflict, moerr.ErrTxnWWConflict))
+					require.Equal(t, 1, second.rollbacks)
+				default:
+					require.ErrorIs(t, err, injected)
+				}
+				if failure == "rollback" || failure == "wait" || failure == "still_stale" {
+					require.Zero(t, writes)
+				} else {
+					require.Equal(t, 1, writes)
+				}
+			})
+		}
 	})
 
 	t.Run("optimistic_txn_is_noop", func(t *testing.T) {
 		ls.lockFn = nil
 		proc, txnOp := mkProc(pbtxn.TxnMode_Optimistic, mkTS(100, 1))
-		require.NoError(t, mkConsumer().lockOutputTablesForWrite(proc))
+		_, err := mkConsumer().lockOutputTablesForWrite(proc)
+		require.NoError(t, err)
 		require.Empty(t, txnOp.addedLocks)
 	})
 }
