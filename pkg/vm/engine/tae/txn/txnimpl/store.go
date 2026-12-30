@@ -153,8 +153,8 @@ type txnStore struct {
 
 	isOffline bool
 
-	// pinned has the tables that stay in the catalog until ReleaseTables.
-	pinned []*catalog.TableEntry
+	// pinned has the tables and databases that stay in the catalog until ReleaseTables.
+	pinned []interface{ Unpin() }
 
 	wait struct {
 		tailCollect sync.WaitGroup
@@ -276,13 +276,55 @@ func (store *txnStore) pinTable(db *catalog.DBEntry, id uint64) (*catalog.TableE
 	if err != nil {
 		return nil, err
 	}
-	store.mu.Lock()
-	store.pinned = append(store.pinned, table)
-	store.mu.Unlock()
+	store.unpinLater(table)
 	return table, nil
 }
 
-// ReleaseTables ends the pins of the transaction.
+func (store *txnStore) unpinLater(entry interface{ Unpin() }) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	store.pinned = append(store.pinned, entry)
+}
+
+// openDatabase returns the entry of a database, which stays in the catalog until
+// the end of the transaction.
+func (store *txnStore) openDatabase(id uint64) (*catalog.DBEntry, error) {
+	store.mu.RLock()
+	db := store.dbs[id]
+	store.mu.RUnlock()
+	if db != nil {
+		return db.entry, nil
+	}
+	if store.isOffline {
+		return store.catalog.GetDatabaseByID(id)
+	}
+	entry, err := store.catalog.OpenDatabase(store.ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	store.unpinLater(entry)
+	return entry, nil
+}
+
+// openDatabaseByName makes the catalog have a database if it exists.
+func (store *txnStore) openDatabaseByName(name string) error {
+	entry, err := store.catalog.TxnGetDBEntryByName(name, store.txn)
+	if err == nil {
+		_, err = store.openDatabase(entry.ID)
+		return err
+	}
+	if store.isOffline {
+		return nil
+	}
+	if entry, err = store.catalog.OpenDatabaseByName(store.ctx, store.txn.GetTenantID(), name); err == nil {
+		store.unpinLater(entry)
+	}
+	if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+		return nil
+	}
+	return err
+}
+
 // openTable loads a table that is not in the catalog, and pins it for this
 // transaction. Requests open their tables before, so this is for other work.
 func (store *txnStore) openTable(db *catalog.DBEntry, id uint64, name string) (table *catalog.TableEntry, err error) {
@@ -298,19 +340,18 @@ func (store *txnStore) openTable(db *catalog.DBEntry, id uint64, name string) (t
 	if err != nil {
 		return nil, err
 	}
-	store.mu.Lock()
-	store.pinned = append(store.pinned, table)
-	store.mu.Unlock()
+	store.unpinLater(table)
 	return table, nil
 }
 
+// ReleaseTables ends the pins of the transaction.
 func (store *txnStore) ReleaseTables() {
 	store.mu.Lock()
 	pinned := store.pinned
 	store.pinned = nil
 	store.mu.Unlock()
-	for _, table := range pinned {
-		table.Unpin()
+	for _, entry := range pinned {
+		entry.Unpin()
 	}
 }
 
@@ -459,7 +500,7 @@ func (store *txnStore) UseDatabase(name string) (err error) {
 }
 
 func (store *txnStore) UnsafeGetDatabase(id uint64) (h handle.Database, err error) {
-	meta, err := store.catalog.GetDatabaseByID(id)
+	meta, err := store.openDatabase(id)
 	if err != nil {
 		return
 	}
@@ -477,6 +518,9 @@ func (store *txnStore) GetDatabase(name string) (h handle.Database, err error) {
 			err = moerr.NewBadDBNoCtx(name)
 		}
 	}()
+	if err = store.openDatabaseByName(name); err != nil {
+		return
+	}
 	meta, err := store.catalog.TxnGetDBEntryByName(name, store.txn)
 	if err != nil {
 		return
@@ -490,6 +534,9 @@ func (store *txnStore) GetDatabase(name string) (h handle.Database, err error) {
 }
 
 func (store *txnStore) GetDatabaseByID(id uint64) (h handle.Database, err error) {
+	if _, err = store.openDatabase(id); err != nil {
+		return
+	}
 	meta, err := store.catalog.TxnGetDBEntryByID(id, store.txn)
 	if err != nil {
 		return
@@ -532,6 +579,9 @@ func (store *txnStore) CreateDatabaseWithID(ctx context.Context, name, createSql
 
 func (store *txnStore) DropDatabase(name string) (h handle.Database, err error) {
 	if err = store.WantWrite("DropDatabase"); err != nil {
+		return
+	}
+	if err = store.openDatabaseByName(name); err != nil {
 		return
 	}
 	hasNewEntry, meta, err := store.catalog.DropDBEntryByName(name, store.txn)
@@ -627,6 +677,9 @@ func (store *txnStore) DoneEvent(typ int) {
 
 func (store *txnStore) DropDatabaseByID(id uint64) (h handle.Database, err error) {
 	if err = store.WantWrite("DropDatabaseByID"); err != nil {
+		return
+	}
+	if _, err = store.openDatabase(id); err != nil {
 		return
 	}
 	hasNewEntry, meta, err := store.catalog.DropDBEntryByID(id, store.txn)
@@ -763,7 +816,7 @@ func (store *txnStore) getOrSetDB(id uint64) (db *txnDB, err error) {
 		return
 	}
 	var entry *catalog.DBEntry
-	if entry, err = store.catalog.GetDatabaseByID(id); err != nil {
+	if entry, err = store.openDatabase(id); err != nil {
 		return
 	}
 	store.mu.Lock()

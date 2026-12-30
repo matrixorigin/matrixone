@@ -238,7 +238,6 @@ func TestLastPartialAccountUnloads(t *testing.T) {
 	pin.Release()
 	m.lazy.tableChange.Lock()
 	m.lazy.accounts.limit = 1
-	m.lazy.accounts.over.Store(true)
 	m.lazy.tableChange.Unlock()
 	m.lazy.evictAccounts()
 	require.Equal(t, AccountCacheStats{}, m.lazy.AccountCacheStats())

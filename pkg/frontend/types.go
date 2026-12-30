@@ -1226,6 +1226,9 @@ type ExecCtx struct {
 	// singleStatementQuery is true only for a raw COM_QUERY containing one
 	// statement, which is the only input the proxy records for raw replay.
 	singleStatementQuery bool
+	// Only prepared SET lends pending user-variable values and binding
+	// metadata to RHS expressions. Direct SET keeps its writes private.
+	stagedUserVariables map[string]*UserDefinedVar
 	// diagnosticCountsSnapshot holds the two values exposed to diagnostic
 	// system-variable expressions while this statement is being evaluated.
 	// The live diagnostic records are still reset normally at the statement
@@ -1260,7 +1263,7 @@ type ExecCtx struct {
 	isIssue3482       bool
 
 	// Captured after the successful EXPLAIN execution and consumed by its response.
-	explainResultRowsLine string
+	explainProfile *explainProfile
 	// remapDb is the effective database remap (role/session/inline merged) for
 	// this statement. It is applied at the AST level to qualified references by
 	// applyRemapDb, and to the current database (for unqualified references) by
@@ -1276,7 +1279,7 @@ type ExecCtx struct {
 
 func (execCtx *ExecCtx) beginStatementGeneration(input *UserInput) {
 	execCtx.resultMetadata = nil
-	execCtx.explainResultRowsLine = ""
+	execCtx.explainProfile = nil
 	execCtx.effectiveTxnDefaultDatabase = ""
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
@@ -1373,6 +1376,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.txnUnlockWait = 0
 	execCtx.suppressFallbackRollbackAccounting = false
 	execCtx.singleStatementQuery = false
+	execCtx.stagedUserVariables = nil
 	execCtx.clearDiagnosticCountsSnapshot()
 	execCtx.tenant = ""
 	execCtx.userName = ""
@@ -1390,7 +1394,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.prepareColDef = nil
 	execCtx.resultMetadata = nil
 	execCtx.selectInto = nil
-	execCtx.explainResultRowsLine = ""
+	execCtx.explainProfile = nil
 	execCtx.rewriteEnabled = false
 }
 

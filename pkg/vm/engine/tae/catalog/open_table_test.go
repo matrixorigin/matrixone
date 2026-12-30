@@ -31,6 +31,7 @@ import (
 // blockedSource loads a table when finish is closed, or fails when the load is
 // canceled.
 type blockedSource struct {
+	TableSource
 	finish  chan struct{}
 	started atomic.Int32
 	ended   atomic.Int32

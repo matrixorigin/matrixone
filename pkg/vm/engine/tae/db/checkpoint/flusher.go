@@ -628,11 +628,11 @@ func (flusher *flushImpl) collectTableMemUsage(entry *logtail.DirtyTreeEntry, la
 	var totalSize int
 	_, end := entry.GetTimeRange()
 	sizevisitor.TableFn = func(did, tid uint64) error {
+		var table *catalog.TableEntry
 		db, err := flusher.catalogCache.GetDatabaseByID(did)
-		if err != nil {
-			panic(err)
+		if err == nil {
+			table, err = db.GetTableEntryByID(tid)
 		}
-		table, err := db.GetTableEntryByID(tid)
 		if moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
 			// It was flushed after the tree was made, and then unloaded.
 			return moerr.GetOkStopCurrRecur()
