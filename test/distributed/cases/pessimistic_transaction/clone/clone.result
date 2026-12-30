@@ -118,7 +118,7 @@ fk_02  ¦  CREATE TABLE `fk_02` (
   `col2` varchar(25) DEFAULT NULL,
   `col3` tinyint DEFAULT NULL,
   CONSTRAINT `ck` FOREIGN KEY (`col2`) REFERENCES `fk_01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 insert into fk_01 values ('90',5983),('100',734),('190',50);
 insert into fk_02(col2,col3) values ('90',5),('90',4),('100',0),(NULL,80);
 drop table if exists enum01;
@@ -299,7 +299,7 @@ src  ¦  CREATE TABLE `src` (
   `title` text DEFAULT NULL,
   PRIMARY KEY (`id`),
  FULLTEXT `ftidx`(`body`,`title`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 use test02_new;
 select count(*) from vector_test;
 ➤ count(*)[-5,64,0]  𝄀
@@ -370,7 +370,7 @@ src  ¦  CREATE TABLE `src` (
   `title` text DEFAULT NULL,
   PRIMARY KEY (`id`),
  FULLTEXT `ftidx`(`body`,`title`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 use test02_new;
 select count(*) from vector_test;
 ➤ count(*)[-5,64,0]  𝄀
@@ -437,7 +437,7 @@ columns_priv  ¦  CREATE TABLE `columns_priv` (
   `Timestamp` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP() ON UPDATE CURRENT_TIMESTAMP(),
   `Column_priv` varchar(10) NOT NULL DEFAULT '',
   PRIMARY KEY (`Host`,`Db`,`User`,`Table_name`,`Column_name`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop snapshot sp01;
 drop snapshot sp02;
 drop snapshot sp03;
@@ -554,7 +554,7 @@ t1  ¦  CREATE TABLE `t1` (
   `qty` int DEFAULT NULL,
   `phone` char(1) NOT NULL DEFAULT '',
   `times` datetime NOT NULL DEFAULT '2000-01-01 00:00:00'
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 show create table t2;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t2  ¦  CREATE TABLE `t2` (
@@ -715,7 +715,7 @@ t1  ¦  CREATE TABLE `t1` (
   `qty` int DEFAULT NULL,
   `phone` char(1) NOT NULL DEFAULT '',
   `times` datetime NOT NULL DEFAULT '2000-01-01 00:00:00'
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 show create table t2;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t2  ¦  CREATE TABLE `t2` (
@@ -1247,7 +1247,7 @@ departments  ¦  CREATE TABLE `departments` (
   `department_id` int NOT NULL AUTO_INCREMENT,
   `department_name` varchar(100) DEFAULT NULL,
   PRIMARY KEY (`department_id`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 insert into departments (department_id, department_name)
 values (1, 'HR'),(2, 'Engineering');
 drop table if exists employees;
@@ -1359,7 +1359,7 @@ index03  ¦  CREATE TABLE `index03` (
   `gender` varchar(5) NOT NULL,
   `hire_date` date NOT NULL,
   PRIMARY KEY (`emp_no`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by range columns (`emp_no`) (partition p01 values less than (100001), partition p02 values less than (200001), partition p03 values less than (300001), partition p04 values less than (400001))
+) DEFAULT CHARACTER SET utf8mb4 partition by range columns (`emp_no`) (partition p01 values less than (100001), partition p02 values less than (200001), partition p03 values less than (300001), partition p04 values less than (400001))
 use test15_new_new;
 Unknown database test15_new_new
 select * from departments;
