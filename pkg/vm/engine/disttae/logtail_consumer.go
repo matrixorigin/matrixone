@@ -68,11 +68,11 @@ const (
 	maxCheckRangeTableSubscribeSucceed  = int(maxTimeToCheckTableSubscribeSucceed / periodToCheckTableSubscribeSucceed)
 
 	// unsubscribe process related constants.
-	// A table that was unused for 1 hour is unsubscribed. If the tables need
-	// more memory than the budget, the least recently used ones are
+	// A table that was unused for the configured time is unsubscribed. If the
+	// tables need more memory than the budget, the least recently used ones are
 	// unsubscribed after subscriptionMinIdle.
-	unsubscribeTimer    = 1 * time.Hour
-	subscriptionMinIdle = 30 * time.Second
+	defaultUnsubscribeIdleTime = 1 * time.Hour
+	subscriptionMinIdle        = 30 * time.Second
 	// accessTimePrecision limits how often a query writes the access time.
 	accessTimePrecision = 10 * time.Second
 
@@ -1453,7 +1453,7 @@ func (c *PushClient) sendUnsubscribe(ctx context.Context, job unsubJob, backoff 
 		ent.unsubscribe = nil
 		if backoff {
 			// Make the entry eligible on the next GC tick.
-			ent.lastTs.Store(time.Now().Add(-unsubscribeTimer + unsubscribeProcessTicker).UnixNano())
+			ent.lastTs.Store(time.Now().Add(-c.eng.unsubscribeIdleTime() + unsubscribeProcessTicker).UnixNano())
 		}
 	}
 	c.subscribed.rw.Unlock()
@@ -1514,7 +1514,7 @@ func (c *PushClient) memoryCutoff(budget int) int64 {
 
 func (c *PushClient) doGCUnusedTable(ctx context.Context) {
 	cutoff := max(
-		time.Now().Add(-unsubscribeTimer).UnixNano(),
+		time.Now().Add(-c.eng.unsubscribeIdleTime()).UnixNano(),
 		c.memoryCutoff(c.eng.config.openTablesBudget))
 
 	// Phase 1: read phase, collect candidates

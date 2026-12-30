@@ -383,6 +383,9 @@ func TestSession(t *testing.T) {
 	/* ---- 3. register more table ---- */
 	require.False(t, ss.Register(idA, tableA))
 	require.False(t, ss.Register(idB, tableB))
+	ids := make(map[uint64]struct{})
+	ss.addTableIDs(ids)
+	require.Equal(t, map[uint64]struct{}{tableA.TbId: {}, tableB.TbId: {}}, ids)
 	require.Equal(t, 0, len(ss.ListSubscribedTable()))
 
 	/* ---- 4. filter logtail ---- */

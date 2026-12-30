@@ -17,6 +17,7 @@ package test
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
@@ -512,6 +513,51 @@ func unloadAll(t *testing.T, tae *testutil.TestEngine, db *catalog.DBEntry, tabl
 	}, 30*time.Second, 10*time.Millisecond)
 }
 
+// A table that no CN subscribes to is unloaded also below the budget.
+func TestUnloadUnsubscribedTables(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, tables := newCleanTables(t, tae, 4)
+	const budget = 1 << 40
+	var mu sync.Mutex
+	subscribed := map[uint64]struct{}{tables[0].ID: {}, tables[1].ID: {}}
+	tae.SetSubscribedTables(func() map[uint64]struct{} {
+		mu.Lock()
+		defer mu.Unlock()
+		return maps.Clone(subscribed)
+	})
+	open := func() (ids []uint64) {
+		for _, table := range tables {
+			if _, err := db.GetTableEntryByID(table.ID); err == nil {
+				ids = append(ids, table.ID)
+			}
+		}
+		return ids
+	}
+	waitOpen := func(ids ...uint64) {
+		require.Eventually(t, func() bool {
+			tae.ForceCheckpoint()
+			tae.UnloadTables(budget)
+			require.Subset(t, open(), ids)
+			return len(open()) == len(ids)
+		}, 30*time.Second, 10*time.Millisecond)
+	}
+	waitOpen(tables[0].ID, tables[1].ID)
+
+	// The last subscription of a table ends.
+	mu.Lock()
+	delete(subscribed, tables[1].ID)
+	mu.Unlock()
+	waitOpen(tables[0].ID)
+
+	// The rows are still there, and it is unloaded again after its use.
+	tae.BindSchema(tables[1].GetLastestSchema(false))
+	tae.CheckRowsByScan(25, true)
+	require.Contains(t, open(), tables[1].ID)
+	waitOpen(tables[0].ID)
+}
+
 func TestUnloadTables(t *testing.T) {
 	ctx := context.Background()
 	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
@@ -560,12 +606,12 @@ func TestUnloadTables(t *testing.T) {
 		changed := model.NewTree()
 		changed.AddTable(db.ID, dirty.ID)
 		size := candidates[1].MemorySize()
-		unloaded, freed := tae.Catalog.UnloadTables(candidates, 1, func() *model.Tree { return changed })
-		if unloaded == 0 {
+		stats := tae.Catalog.UnloadTables(candidates, 1, func() *model.Tree { return changed })
+		if stats.Unloaded == 0 {
 			return false // merges come first
 		}
-		require.Equal(t, 1, unloaded)
-		require.Equal(t, size, freed)
+		require.Equal(t, 1, stats.Unloaded)
+		require.Equal(t, size, stats.Freed)
 		require.True(t, isOpen(dirty))
 		require.False(t, isOpen(tables[2]) && isOpen(tables[3]))
 		return true

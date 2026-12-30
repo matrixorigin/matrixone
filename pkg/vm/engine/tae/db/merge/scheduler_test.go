@@ -18,6 +18,7 @@ import (
 	"container/heap"
 	"context"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1911,4 +1912,26 @@ func TestLaunchPadCanMerge(t *testing.T) {
 	require.False(t, pad.canMerge())
 	pad.leveledObjects[1] = append(pad.leveledObjects[1], stats, stats)
 	require.True(t, pad.canMerge())
+}
+
+// Tables can be unloaded only after the scheduler checked them, so it must check
+// them also when there is no memory for merges.
+func TestLowMemoryDoesNotStopChecks(t *testing.T) {
+	clock := newFakeClock()
+	tables := make([]catalog.MergeTable, 300)
+	entries := make([]*catalog.TableEntry, len(tables))
+	for i := range tables {
+		table := promotionTable(uint64(9100 + i))
+		tables[i], entries[i] = table, table.(catalog.TNMergeTable).TableEntry
+	}
+	sched := NewMergeScheduler(time.Minute, &dummyCatalogSource{initTables: tables}, &dummyExecutor{}, clock)
+	sched.PatchTestRscController(newTestRscController(0))
+	sched.Start()
+	t.Cleanup(sched.Stop)
+	for _, table := range tables {
+		sched.OnTableNeedsCheck(table)
+	}
+	require.Eventually(t, func() bool {
+		return !slices.ContainsFunc(entries, func(entry *catalog.TableEntry) bool { return !entry.MergeIdle() })
+	}, 5*time.Second, time.Millisecond)
 }

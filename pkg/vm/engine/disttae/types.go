@@ -252,6 +252,21 @@ func WithOpenTablesBudget(budget int) EngineOptions {
 	return func(e *Engine) { e.config.openTablesBudget = budget }
 }
 
+// WithUnsubscribeIdleTime sets the time without use after which a table is
+// unsubscribed. 0 is the default of 1 hour.
+func WithUnsubscribeIdleTime(idle time.Duration) EngineOptions {
+	return func(e *Engine) { e.config.unsubscribeIdleTime = idle }
+}
+
+// unsubscribeIdleTime is at least subscriptionMinIdle, because access times are
+// not exact.
+func (e *Engine) unsubscribeIdleTime() time.Duration {
+	if idle := e.config.unsubscribeIdleTime; idle > 0 {
+		return max(idle, subscriptionMinIdle)
+	}
+	return defaultUnsubscribeIdleTime
+}
+
 func WithSQLExecFunc(f func() ie.InternalExecutor) EngineOptions {
 	return func(e *Engine) {
 		e.config.ieFactory = f
@@ -300,6 +315,7 @@ type Engine struct {
 		statsConf            MoTableStatsConfig
 		schemaCache          cache.SchemaCacheConfig
 		openTablesBudget     int
+		unsubscribeIdleTime  time.Duration
 		moServerStateChecker func() bool
 	}
 

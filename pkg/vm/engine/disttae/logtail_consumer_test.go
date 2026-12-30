@@ -3938,7 +3938,7 @@ func TestGC_FailureRetry(t *testing.T) {
 	c.subscribed.rw.RLock()
 	assert.Equal(t, Subscribed, c.subscribed.m[100].state)
 	age := time.Since(time.Unix(0, c.subscribed.m[100].lastTs.Load()))
-	assert.InDelta(t, unsubscribeTimer-unsubscribeProcessTicker, age, float64(10*time.Second))
+	assert.InDelta(t, defaultUnsubscribeIdleTime-unsubscribeProcessTicker, age, float64(10*time.Second))
 	c.subscribed.rw.RUnlock()
 
 	// Second GC round - should skip due to backoff (not old enough)
@@ -4781,6 +4781,28 @@ func newMemoryTestClient(t *testing.T, budget int, lastUsed map[uint64]time.Time
 		return nil
 	}
 	return c, &dropped
+}
+
+func TestUnsubscribeIdleTime(t *testing.T) {
+	now := time.Now()
+	used := map[uint64]time.Time{
+		100: now.Add(-10 * time.Second), 101: now.Add(-time.Minute),
+		102: now.Add(-30 * time.Minute), 103: now.Add(-2 * time.Hour),
+	}
+	for _, tc := range []struct {
+		idle time.Duration
+		want []uint64
+	}{
+		{0, []uint64{103}},
+		{10 * time.Minute, []uint64{102, 103}},
+		{4 * time.Hour, nil},
+		{time.Second, []uint64{101, 102, 103}}, // the minimum is 30 seconds
+	} {
+		c, dropped := newMemoryTestClient(t, 0, used)
+		WithUnsubscribeIdleTime(tc.idle)(c.eng)
+		c.doGCUnusedTable(t.Context())
+		require.ElementsMatch(t, tc.want, *dropped, tc.idle)
+	}
 }
 
 func TestUnsubscribeByMemoryBudget(t *testing.T) {

@@ -47,6 +47,7 @@ const (
 	maxVacuumBatchCandidates  = 10
 	vacuumDenialBackoff       = time.Minute
 	mergePauseHeadroom        = 500 * mpool.MB
+	minChecksPerLoop          = 100
 	maxIdleMergeInterval      = 24 * time.Hour
 	// The deadline timer can fire a little late. Allow one final attempt, then
 	// expire retained candidates at the end of this bounded grace period.
@@ -1382,30 +1383,22 @@ func (a *MergeScheduler) handleMainLoop(
 
 		now := a.clock.Now()
 		nextReadyAt := never
-		memoryBlocked := false
+
+		// Low memory does not stop the checks: they find out which tables have
+		// nothing to merge, and only those can be unloaded to free memory. Each
+		// merge has to acquire its own memory.
+		available := a.rc.Available()
+		v2.TaskMergeAvailableMemoryGauge.Set(float64(available))
+		if available < mergePauseHeadroom {
+			a.cancelVacuum(generation)
+		}
 
 		if !a.allPaused {
 			// handle tasks in the priority queue
-			for a.pq.Len() > 0 {
-				if len(a.msgChan) > 50 {
-					logutil.Info(
-						"MergeExecutorEvent-HandleMsgFirst",
-						zap.Int("msg-len", len(a.msgChan)),
-					)
-					// handle msg first, because it can change the priority queue
-					break
-				}
-				available := a.rc.Available()
-				v2.TaskMergeAvailableMemoryGauge.Set(float64(available))
-				if available < mergePauseHeadroom {
-					memoryBlocked = true
-					a.cancelVacuum(generation)
-					v2.TaskMergeOOMPauseCounter.Inc()
-					logutil.Info(
-						"MergeExecutorEvent-PauseDueToOOMAlert",
-						zap.Int64("available-mem", available),
-					)
-					// let's pause for a while to avoid OOM
+			for checked := 0; a.pq.Len() > 0; checked++ {
+				// Messages can change the queue, so they come first if there are
+				// many. But a steady flow of them must not stop the checks.
+				if checked >= minChecksPerLoop && len(a.msgChan) > 50 {
 					break
 				}
 				todo := a.pq.Peek()
@@ -1421,7 +1414,7 @@ func (a *MergeScheduler) handleMainLoop(
 			a.cancelVacuum(generation)
 		}
 		// A retry owns object metadata until it is admitted or expires. Release it
-		// even when the global memory guard (or PauseAll) prevents scheduling.
+		// even when PauseAll prevents scheduling.
 		now = a.clock.Now()
 		nextRetryExpiry := a.pruneExpiredManualRetries(now)
 		next := nextRetryExpiry
@@ -1432,11 +1425,7 @@ func (a *MergeScheduler) handleMainLoop(
 					next = ordinary
 				}
 			}
-			if memoryBlocked {
-				if retryDue, ok := a.nextPendingManualRetryDue(now); ok && (next.IsZero() || retryDue.Before(next)) {
-					next = retryDue
-				}
-			} else if len(a.msgChan) <= 50 {
+			if len(a.msgChan) <= 50 {
 				if due := a.schedulePendingVacuum(generation, now); !due.IsZero() && (next.IsZero() || due.Before(next)) {
 					next = due
 				}
@@ -1524,14 +1513,10 @@ func (a *MergeScheduler) handleReservationReleased() {
 }
 
 func (a *MergeScheduler) nextManualRetryDue(supp *todoSupporter, now time.Time) (time.Time, bool) {
-	return a.nextRetryDue(supp, now, false)
-}
-
-func (a *MergeScheduler) nextRetryDue(supp *todoSupporter, now time.Time, includeVacuum bool) (time.Time, bool) {
 	delay := min(max(a.baseInterval, time.Second), manualMergeRetryWindow/4)
 	var due time.Time
 	for _, trigger := range supp.triggers {
-		if !includeVacuum && trigger.isVacuumRequest() {
+		if trigger.isVacuumRequest() {
 			continue
 		}
 		expiry := a.oneShotExpiry(trigger)
@@ -1615,17 +1600,6 @@ func (a *MergeScheduler) pruneExpiredManualRetries(now time.Time) time.Time {
 		}
 	}
 	return nextExpiry
-}
-
-func (a *MergeScheduler) nextPendingManualRetryDue(now time.Time) (time.Time, bool) {
-	var due time.Time
-	for supp := range a.pendingOneShots {
-		candidate, ok := a.nextRetryDue(supp, now, true)
-		if ok && (due.IsZero() || candidate.Before(due)) {
-			due = candidate
-		}
-	}
-	return due, !due.IsZero()
 }
 
 func (m *todoSupporter) requeueManualRetry(retry *MMsgTaskTrigger) {
@@ -2084,6 +2058,7 @@ func (a *MergeScheduler) doSchedTrigger(
 			logutil.Warn("MergeExecutorEvent-DeferredRetryExpired",
 				zap.String("table", todo.table.GetNameDesc()),
 				zap.Int("tasks", len(last.assigns)))
+			last.assigns = nil
 			continue
 		}
 		trigger = last
@@ -2163,7 +2138,9 @@ func (a *MergeScheduler) doSchedTrigger(
 		}
 	}
 
-	supp.foundTasks = len(tasks) > 0
+	// Without memory for merges, the table can be unloaded: that frees some, and
+	// its next use registers it here again.
+	supp.foundTasks = len(tasks) > 0 && rc.Available() >= mergePauseHeadroom
 	if len(tasks) == 0 {
 		// This table has no task to do, lower the priority of it
 		if !trigger.byUser && !*backoffApplied && supp.nextDue < maxIdleMergeInterval {
@@ -2189,6 +2166,7 @@ func (a *MergeScheduler) admitTasks(supp *todoSupporter, tasks []mergeTask, now 
 	rc := a.rc
 	for _, task := range tasks {
 		if _, granted := rc.Acquire(int64(task.eSize)); !granted {
+			v2.TaskMergeOOMPauseCounter.Inc()
 			denied = true
 			if onDenied != nil {
 				onDenied(task)

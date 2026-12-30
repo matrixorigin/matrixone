@@ -449,6 +449,16 @@ func (s *LogtailServer) onSubscription(
 	}
 }
 
+// SubscribedTables returns the IDs of all tables that a CN subscribes to, also of
+// those whose subscription is not finished.
+func (s *LogtailServer) SubscribedTables() map[uint64]struct{} {
+	ids := make(map[uint64]struct{})
+	for _, session := range s.ssmgr.ListSession() {
+		session.addTableIDs(ids)
+	}
+	return ids
+}
+
 // onUnsubscription sends response for unsubscription.
 func (s *LogtailServer) onUnsubscription(
 	sendCtx context.Context, stream morpcStream, req *logtail.UnsubscribeRequest,

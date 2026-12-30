@@ -359,8 +359,8 @@ func TestSubscriptionDiagnosticsReleaseStateLock(t *testing.T) {
 				require.Equal(t, Subscribed, c.subscribed.m[diagnosticCold+2].state)
 				require.Contains(t, events[0].entry.Message, "tbl: 100]")
 				retryAt := c.subscribed.m[diagnosticCold].lastTs.Load()
-				require.GreaterOrEqual(t, retryAt, started.Add(-unsubscribeTimer+unsubscribeProcessTicker).UnixNano())
-				require.LessOrEqual(t, retryAt, time.Now().Add(-unsubscribeTimer+unsubscribeProcessTicker).UnixNano())
+				require.GreaterOrEqual(t, retryAt, started.Add(-defaultUnsubscribeIdleTime+unsubscribeProcessTicker).UnixNano())
+				require.LessOrEqual(t, retryAt, time.Now().Add(-defaultUnsubscribeIdleTime+unsubscribeProcessTicker).UnixNano())
 			}
 		})
 	}

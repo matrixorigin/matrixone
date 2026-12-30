@@ -350,46 +350,58 @@ func (entry *TableEntry) CanUnload() bool {
 	return entry.GetLatestNodeLocked().IsCommitted() && !entry.HasDropCommittedLocked()
 }
 
+// MergeIdle tells if the merge scheduler checked the table after its last change.
+func (entry *TableEntry) MergeIdle() bool { return entry.mergeIdle.Load() }
+
+// UnloadStats is the result of UnloadTables.
+type UnloadStats struct {
+	Unloaded, Freed int
+	Changed         int // not unloaded: changes that are not in a checkpoint
+	Unchecked       int // not unloaded: the merge scheduler must check them first
+}
+
 // UnloadTables removes entries of the candidates from the catalog, but not the
 // tables, until their estimated memory is at least size. Not all candidates can be
-// unloaded. It returns how many were, and their memory. The caller must have cleared the used mark
-// of the candidates before this call.
+// unloaded. The caller must have cleared the used mark of the candidates before
+// this call.
 //
 // changed is called once and returns all tables with a change that is not in a
 // finished checkpoint, or nil if that is not known. A transaction has a pin until
 // its change is in the logtail. So a change that this tree misses belongs to a
 // transaction that still has its pin, or that has set the used mark since.
-func (catalog *Catalog) UnloadTables(candidates []*TableEntry, size int, changed func() *model.Tree) (unloaded, freed int) {
+func (catalog *Catalog) UnloadTables(candidates []*TableEntry, size int, changed func() *model.Tree) (stats UnloadStats) {
 	opener, notifier := &catalog.opener, catalog.getMergeNotifier()
 	if !opener.unloading.TryLock() {
-		return 0, 0
+		return
 	}
 	defer opener.unloading.Unlock()
 	tree := changed()
 	if tree == nil {
-		return 0, 0
+		return
 	}
 	for _, table := range candidates {
-		if freed >= size {
+		if stats.Freed >= size {
 			break
 		}
 		if tree.HasTable(table.ID) || !table.CanUnload() || table.hasUnresolvedDML() {
+			stats.Changed++
 			continue
 		}
 		if notifier != nil && !table.mergeIdle.Load() {
 			// It has changes that were not checked for merges.
 			notifier.OnTableNeedsCheck(ToMergeTable(table))
+			stats.Unchecked++
 			continue
 		}
 		tableSize := table.MemorySize()
 		if table.db.unloadTable(table, func() bool {
 			return !table.used.Load() && (notifier == nil || table.mergeIdle.Load())
 		}) {
-			unloaded++
-			freed += tableSize
+			stats.Unloaded++
+			stats.Freed += tableSize
 		}
 	}
-	return unloaded, freed
+	return
 }
 
 // UnloadTable removes the entry of a table from the catalog, but not the table.
