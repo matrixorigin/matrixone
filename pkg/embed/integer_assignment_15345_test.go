@@ -29,6 +29,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIntegerAssignment15345PGCastWire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, _ *castWarningWireConn) {
+		_, err := conn.ExecContext(ctx, "CREATE TABLE t1 (a INT, b VARCHAR(20), c DECIMAL(10,2))")
+		require.NoError(t, err)
+		_, err = conn.ExecContext(ctx, "INSERT INTO t1 VALUES (123.45::int, 456::varchar, '789.12'::decimal(10,2))")
+		require.ErrorContains(t, err, "invalid argument cast to int, bad value 123.45")
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM t1").Scan(&count))
+		require.Zero(t, count)
+		_, err = conn.ExecContext(ctx, "INSERT INTO t1 VALUES (123::int, 456::varchar, '789.12'::decimal(10,2))")
+		require.NoError(t, err)
+		var a int
+		var b, c string
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT * FROM t1").Scan(&a, &b, &c))
+		require.Equal(t, 123, a)
+		require.Equal(t, "456", b)
+		require.Equal(t, "789.12", c)
+	})
+}
+
 func TestIntegerAssignment15345Wire(t *testing.T) {
 	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
 		exec := func(t *testing.T, query string) sql.Result {

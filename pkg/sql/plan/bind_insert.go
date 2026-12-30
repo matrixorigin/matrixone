@@ -4065,6 +4065,24 @@ func valuesExprIsFuncCall(e tree.Expr) bool {
 	}
 }
 
+// A literal explicitly cast to its integer VALUES column type retains the
+// legacy literal binding for ordinary CAST. Other assignment sources must keep
+// their own domains until the assignment cast (including SIGNED and UNSIGNED).
+func valuesUseLegacyIntegerCast(ctx context.Context, expr tree.Expr, target Type) bool {
+	if !types.T(target.Id).IsInteger() {
+		return false
+	}
+	cast, ok := unwrapParenExpr(expr).(*tree.CastExpr)
+	if !ok || useExplicitCastOverload(ctx, cast.Type) {
+		return false
+	}
+	if _, ok := unwrapParenExpr(cast.Expr).(*tree.NumVal); !ok {
+		return false
+	}
+	castType, err := getTypeFromAst(ctx, cast.Type)
+	return err == nil && castType.Id == target.Id
+}
+
 func (builder *QueryBuilder) buildValueScan(
 	isAllDefault bool,
 	colRefAsDefault bool,
@@ -4166,7 +4184,8 @@ func (builder *QueryBuilder) buildValueScan(
 				} else {
 					valueBinder := binder
 					specialParam := builder.isPreparedSpecialAssignmentParam(col.Typ, r[i])
-					if colTyp.Oid.IsInteger() || specialParam || isSetPlanType(&col.Typ) || valuesExprIsFuncCall(r[i]) {
+					integerSource := colTyp.Oid.IsInteger() && !valuesUseLegacyIntegerCast(builder.GetContext(), r[i], col.Typ)
+					if integerSource || specialParam || isSetPlanType(&col.Typ) || valuesExprIsFuncCall(r[i]) {
 						valueBinder = funcBinder
 					}
 					// Only dynamic parameters need the target column for inference.

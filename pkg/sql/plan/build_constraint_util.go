@@ -2109,12 +2109,11 @@ func buildValueScan(
 				}
 			}
 		} else {
-			bindType := col.Typ
+			legacyBinder := NewDefaultBinder(builder.GetContext(), builder, nil, col.Typ, nil)
+			binder := legacyBinder
 			if colTyp.Oid.IsInteger() {
-				bindType = Type{}
+				binder = NewDefaultBinder(builder.GetContext(), builder, nil, Type{}, nil)
 			}
-			binder := NewDefaultBinder(builder.GetContext(), nil, nil, bindType, nil)
-			binder.builder = builder
 			for _, r := range slt.Rows {
 				if nv, ok := r[i].(*tree.NumVal); ok && builder.isInsertIgnore {
 					expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(nv, col.Typ)
@@ -2145,7 +2144,11 @@ func buildValueScan(
 						return err
 					}
 				} else {
-					defExpr, err = binder.BindExpr(r[i], 0, true)
+					valueBinder := binder
+					if valuesUseLegacyIntegerCast(builder.GetContext(), r[i], col.Typ) {
+						valueBinder = legacyBinder
+					}
+					defExpr, err = valueBinder.BindExpr(r[i], 0, true)
 					if err != nil {
 						return err
 					}

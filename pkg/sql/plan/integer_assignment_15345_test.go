@@ -19,6 +19,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -171,4 +173,44 @@ func TestIntegerAssignment15345TinyIntOnePlan(t *testing.T) {
 	ignore, err := forceAssignmentCastExprWithProcess(t.Context(), source, target, true, proc)
 	require.NoError(t, err)
 	require.Equal(t, "cast_ignore", ignore.GetF().GetFunc().GetObjName())
+}
+
+func TestIntegerAssignment15345ValuesExplicitCastContext(t *testing.T) {
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "SELECT (123.45::int), CAST(123.45 AS DECIMAL(10,2)), (123.45)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	exprs := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
+	for _, legacy := range []bool{false, true} {
+		mock := NewMockOptimizer(false)
+		builder := NewQueryBuilder(planpb.Query_INSERT, mock.CurrentContext(), false, true)
+		builder.isInsertIgnore = true
+		typ := types.T_int32.ToType()
+		table := &TableDef{Name: "integer_target", Cols: []*ColDef{{Name: "v", Typ: makePlan2Type(&typ)}}, Name2ColIndex: map[string]int32{"v": 0}}
+		values := &tree.ValuesClause{}
+		for _, expr := range exprs {
+			values.Rows = append(values.Rows, tree.Exprs{expr.Expr})
+		}
+		ctx := NewBindContext(builder, nil)
+		var root int32
+		if legacy {
+			info := &dmlSelectInfo{}
+			require.NoError(t, buildValueScan(false, info, builder, ctx, table, values, []string{"v"}, map[string]int{"v": 0}))
+			root = info.rootId
+		} else {
+			root, err = builder.buildValueScan(false, false, ctx, table, values, []string{"v"})
+			require.NoError(t, err)
+		}
+		data := builder.qry.Nodes[builder.qry.Nodes[root].Children[0]].RowsetData.Cols[0].Data
+		require.Len(t, data, 3)
+		cast := data[0].Expr.GetF()
+		require.Equal(t, "cast", cast.GetFunc().GetObjName())
+		inner := cast.Args[0].GetF()
+		require.Equal(t, "cast", inner.GetFunc().GetObjName())
+		require.Equal(t, "123.45", inner.Args[0].GetLit().GetSval())
+		for _, cell := range data[1:] {
+			assignment := cell.Expr.GetF()
+			require.Equal(t, "cast_ignore", assignment.GetFunc().GetObjName())
+			require.True(t, types.T(assignment.Args[0].Typ.Id).IsDecimal())
+		}
+	}
 }
