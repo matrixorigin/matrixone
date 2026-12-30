@@ -141,4 +141,13 @@ select id from t_ivf where category = 1 order by l2_distance(v, '[0,0]') limit 3
 51  𝄀
 52  𝄀
 53
+create table t_signed(id bigint primary key, tag vecf32(2), v vecf32(2));
+insert into t_signed values (1,'[1,0]','[3,0]'),(2,'[0,1]','[0,0]'),(3,null,'[0,0]'),(4,'[1,-0]','[1,0]'),(5,'[2,1]','[2,0]');
+create index i_signed using hnsw on t_signed(v) op_type 'vector_l2_ops';
+select id from t_signed where tag = cast('[1,0]' as vecf32(2)) or tag = cast('[2,1]' as vecf32(2)) order by l2_distance(v, '[0,0]') limit 1 by rank with option 'mode=force';
+➤ id[-5,64,0]  𝄀
+4
+select id from t_signed where tag = cast('[1,0]' as vecf32(2)) or tag = cast('[2,1]' as vecf32(2)) order by l2_distance(v, '[0,0]') limit 1 by rank with option 'mode=pre';
+➤ id[-5,64,0]  𝄀
+4
 drop database vector_filtered_search_modes;
