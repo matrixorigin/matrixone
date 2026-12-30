@@ -42,10 +42,8 @@ type opOperatorFixedIn[T TGenericOfIn] struct {
 type opOperatorStrIn struct {
 	ready    bool
 	hasNull  bool
-	padSpace bool
-	typ      types.Type
+	keyBytes func([]byte) []byte
 	mp       map[string]bool
-	scratch  []byte
 }
 
 func newOpOperatorFixedIn[T TGenericOfIn]() *opOperatorFixedIn[T] {
@@ -97,17 +95,36 @@ func (op *opOperatorFixedIn[T]) init(tuple *vector.Vector) {
 func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 	op.ready = true
 	op.hasNull = false
-	op.typ = *tuple.GetType()
+	typ := *tuple.GetType()
 	// The left operand is the resolved comparison domain for an IN
 	// expression. A prepared/literal list can arrive with the transport
 	// charset, so deriving the key type from the list alone silently drops a
 	// native Unicode collation. Keep a Unicode type from either side and prefer
 	// the left operand when both sides already agree on the domain.
 	if left != nil && (types.IsUnicodeCollation(left.GetType().Charset) ||
-		!types.IsUnicodeCollation(op.typ.Charset)) {
-		op.typ = *left.GetType()
+		!types.IsUnicodeCollation(typ.Charset)) {
+		typ = *left.GetType()
 	}
-	op.padSpace = op.typ.Oid == types.T_char || tuple.GetType().Oid == types.T_char
+	var insert func([]byte)
+	if typ.Oid.IsArray() {
+		appendKey := keycodec.BindCanonicalValue(typ).Append
+		var scratch []byte
+		op.keyBytes = func(v []byte) []byte {
+			scratch = appendKey(scratch[:0], v)
+			return scratch
+		}
+		// No NaN key can match a non-NaN key, so only list values need
+		// the extra check. A skipped NaN is a miss, not a SQL NULL.
+		selfEqual := BindVectorSelfEqual(typ)
+		insert = func(v []byte) {
+			if selfEqual(v) {
+				op.mp[string(op.keyBytes(v))] = true
+			}
+		}
+	} else {
+		op.keyBytes = bindStringInKey(typ.Charset, typ.Oid == types.T_char || tuple.GetType().Oid == types.T_char)
+		insert = func(v []byte) { op.mp[string(op.keyBytes(v))] = true }
+	}
 
 	if tuple.IsConstNull() {
 		op.hasNull = true
@@ -124,7 +141,7 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 			return
 		}
 		op.mp = make(map[string]bool, 1)
-		op.mp[string(op.keyBytes(v))] = true
+		insert(v)
 		return
 	}
 
@@ -135,28 +152,52 @@ func (op *opOperatorStrIn) init(left, tuple *vector.Vector) {
 			op.hasNull = true
 			continue
 		}
-		op.mp[string(op.keyBytes(v))] = true
+		insert(v)
 	}
 }
 
-func (op *opOperatorStrIn) keyBytes(value []byte) []byte {
-	// Vector equality compares elements, so +0 and -0 must share a key on
-	// both sides of IN (including IN produced by an OR rewrite).
-	if op.typ.Oid.IsArray() {
-		op.scratch = keycodec.AppendCanonicalValue(op.scratch[:0], op.typ, value)
-		return op.scratch
+func bindStringInKey(charset uint8, padSpace bool) func([]byte) []byte {
+	if types.IsUnicodeCollation(charset) {
+		// Keep the same tagged domain as equality, including invalid inputs.
+		return func(v []byte) []byte {
+			if padSpace {
+				v = bytes.TrimRight(v, " ")
+			}
+			return types.CollationKeyOrOriginal(charset, v)
+		}
 	}
-	if op.padSpace {
-		value = bytes.TrimRight(value, " ")
+	if padSpace {
+		return func(v []byte) []byte { return bytes.TrimRight(v, " ") }
 	}
-	if types.IsUnicodeCollation(op.typ.Charset) {
-		// IN/NOT IN must use the same tagged comparison domain as equality and
-		// grouping. In particular, an invalid/repertoire-invalid value gets a
-		// distinct marker instead of being inserted as an untagged raw key that
-		// can collide with a valid UCA weight string.
-		value = types.CollationKeyOrOriginal(op.typ.Charset, value)
+	return func(v []byte) []byte { return v }
+}
+
+// BindVectorSelfEqual checks whether a vector can participate in a SQL
+// equality key. Unlike grouping, element-wise equality never matches NaN.
+func BindVectorSelfEqual(typ types.Type) func([]byte) bool {
+	// typeswitch:partial Only floating arrays that admit NaN need a guard.
+	switch typ.Oid {
+	case types.T_array_float32:
+		return vectorSelfEqual(typ, floatArrayEqual[float32])
+	case types.T_array_float64:
+		return vectorSelfEqual(typ, floatArrayEqual[float64])
+	case types.T_array_bf16:
+		return vectorSelfEqual(typ, narrowFloatArrayEqual[types.BF16])
+	case types.T_array_float16:
+		return vectorSelfEqual(typ, narrowFloatArrayEqual[types.Float16])
 	}
-	return value
+	return func([]byte) bool { return true }
+}
+
+func vectorSelfEqual[T types.ArrayElement](typ types.Type, equal func([]T, []T) bool) func([]byte) bool {
+	size := typ.GetArrayElementSize()
+	return func(v []byte) bool {
+		if len(v)%size != 0 {
+			return false
+		}
+		values := types.BytesToArray[T](v)
+		return equal(values, values)
+	}
 }
 
 func (op *opOperatorStrIn) containsKey(value []byte) bool {

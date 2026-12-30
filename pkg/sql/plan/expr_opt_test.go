@@ -1217,6 +1217,18 @@ func TestConstLiteralKeyVectorSignedZero(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestConstLiteralKeyVectorNaN(t *testing.T) {
+	for oid, data := range map[types.T][]byte{
+		types.T_array_float32: types.ArrayToBytes([]float32{1, float32(math.NaN())}),
+		types.T_array_float64: types.ArrayToBytes([]float64{math.NaN(), 1}),
+		types.T_array_float16: types.ArrayToBytes([]types.Float16{0, 0x7e01}),
+		types.T_array_bf16:    types.ArrayToBytes([]types.BF16{0, 0x7fc1}),
+	} {
+		_, ok := constLiteralKey(foldedVecExpr(oid, data))
+		require.False(t, ok, "NaN must not prove predicate equivalence for %s", oid)
+	}
+}
+
 func TestConstLiteralKeyIgnoresSerializedProvenance(t *testing.T) {
 	typ := planpb.Type{Id: int32(types.T_varchar), Width: 16}
 	makeLiteral := func(isSerialized, isBin bool) *planpb.Expr {

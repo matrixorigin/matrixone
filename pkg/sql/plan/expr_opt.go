@@ -2580,7 +2580,11 @@ func constLiteralKey(expr *plan.Expr) (string, bool) {
 		if !ok || expr.GetLit() == nil {
 			return "", false
 		}
-		key := keycodec.AppendCanonicalValue(nil, makeTypeByPlan2Type(typ), []byte(value.VecVal))
+		vecType, data := makeTypeByPlan2Type(typ), []byte(value.VecVal)
+		if !function.BindVectorSelfEqual(vecType)(data) {
+			return "", false
+		}
+		key := keycodec.AppendCanonicalValue(nil, vecType, data)
 		literalCopy := *lit
 		literalCopy.Value = &plan.Literal_VecVal{VecVal: string(key)}
 		lit = &literalCopy

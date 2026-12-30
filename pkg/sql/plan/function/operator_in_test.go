@@ -60,6 +60,56 @@ func TestOperatorVectorInSignedZero(t *testing.T) {
 	}
 }
 
+func TestOperatorVectorInNaN(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		oid        types.T
+		nan, other []byte
+	}{
+		{
+			types.T_array_float32,
+			types.ArrayToBytes([]float32{1, math.Float32frombits(0x7fc00001)}),
+			types.ArrayToBytes([]float32{1, math.Float32frombits(0x7fc00002)}),
+		},
+		{
+			types.T_array_float64,
+			types.ArrayToBytes([]float64{1, math.NaN()}),
+			types.ArrayToBytes([]float64{1, math.Float64frombits(0x7ff8000000000002)}),
+		},
+		{
+			types.T_array_float16,
+			types.ArrayToBytes([]types.Float16{0, 0x7e01}),
+			types.ArrayToBytes([]types.Float16{0, 0x7e02}),
+		},
+		{
+			types.T_array_bf16,
+			types.ArrayToBytes([]types.BF16{0, 0x7fc1}),
+			types.ArrayToBytes([]types.BF16{0, 0x7fc2}),
+		},
+	} {
+		t.Run(tc.oid.String(), func(t *testing.T) {
+			typ := types.New(tc.oid, 2, 0)
+			tuple, err := vector.NewConstBytes(typ, tc.nan, 1, proc.Mp())
+			require.NoError(t, err)
+			defer tuple.Free(proc.Mp())
+			op := newOpOperatorStrIn()
+			op.init(nil, tuple)
+			require.False(t, op.hasNull)
+			require.False(t, op.containsKey(tc.nan))
+			require.False(t, op.containsKey(tc.other))
+
+			list := vector.NewVec(typ, proc.Mp())
+			defer list.Free(proc.Mp())
+			require.NoError(t, vector.AppendBytes(list, tc.nan, false, proc.Mp()))
+			require.NoError(t, vector.AppendBytes(list, nil, true, proc.Mp()))
+			op.init(nil, list)
+			require.True(t, op.hasNull)
+			require.False(t, op.containsKey(tc.nan))
+			require.False(t, op.containsKey(tc.other))
+		})
+	}
+}
+
 func TestOperatorStrInRetainsOwnedKeys(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, typ := range []types.Type{types.T_varchar.ToType(), types.New(types.T_char, 64, 0)} {
@@ -81,7 +131,10 @@ func TestOperatorStrInRetainsOwnedKeys(t *testing.T) {
 
 func TestOperatorStrInBinaryProbeAllocations(t *testing.T) {
 	key := "membership key longer than the compiler's short-string buffer"
-	op := &opOperatorStrIn{typ: types.T_varchar.ToType(), mp: map[string]bool{key: true}}
+	op := &opOperatorStrIn{
+		keyBytes: bindStringInKey(types.T_varchar.ToType().Charset, false),
+		mp:       map[string]bool{key: true},
+	}
 	probe := []byte(key)
 	require.Zero(t, testing.AllocsPerRun(1000, func() {
 		if !op.containsKey(probe) {
@@ -92,7 +145,10 @@ func TestOperatorStrInBinaryProbeAllocations(t *testing.T) {
 
 func BenchmarkOperatorStrInBinaryProbe(b *testing.B) {
 	key := "membership key longer than the compiler's short-string buffer"
-	op := &opOperatorStrIn{typ: types.T_varchar.ToType(), mp: map[string]bool{key: true}}
+	op := &opOperatorStrIn{
+		keyBytes: bindStringInKey(types.T_varchar.ToType().Charset, false),
+		mp:       map[string]bool{key: true},
+	}
 	probe := []byte(key)
 	b.ReportAllocs()
 	b.ResetTimer()
