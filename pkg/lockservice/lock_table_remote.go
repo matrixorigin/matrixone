@@ -74,6 +74,8 @@ func newLockRPCContext(ctx context.Context, opts pb.LockOptions) (context.Contex
 // remoteLockTable the lock corresponding to the Table is managed by a remote LockTable.
 // And the remoteLockTable acts as a proxy for this LockTable locally.
 type remoteLockTable struct {
+	idleSweeps
+
 	logger                      *log.MOLogger
 	serviceID                   string
 	bind                        pb.LockTable

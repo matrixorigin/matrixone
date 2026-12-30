@@ -105,10 +105,11 @@ func HandleSyncLogTailReq(
 	req api.SyncLogTailReq,
 	canRetry bool,
 ) (resp api.SyncLogTailResp, closeCB func(), err error) {
-	db, err := c.GetDatabaseByID(req.Table.DbId)
+	db, err := c.OpenDatabase(ctx, req.Table.DbId)
 	if err != nil {
 		return
 	}
+	defer db.Unpin()
 	// The response is read from the newest state, so there is no older snapshot.
 	table, err := c.OpenTable(ctx, db, db.GetTenantID(), req.Table.TbName, req.Table.TbId, types.TS{})
 	if err != nil {
