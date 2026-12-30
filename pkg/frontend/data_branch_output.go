@@ -2076,15 +2076,23 @@ func appendDataBranchApplyRowAsSQLValues(
 		return nil
 	}
 
-	// Track sequence-generated values of every row this merge actually
-	// applies: insert values, staged-update values, and direct applies.
-	// Deletes never advance a sequence.
+	if err := appender.appendRow(kind, tmpValsBuffer.Bytes()); err != nil {
+		return err
+	}
+	captureDataBranchApplyWatermark(tblStuff, kind, row, appender.batchInfo)
+	return nil
+}
+
+// Capture typed values for every successfully accepted MERGE apply row,
+// regardless of whether it was buffered for staging or executed natively.
+// An apply error aborts MERGE before reconciliation; deletes never contribute.
+func captureDataBranchApplyWatermark(tblStuff tableStuff, kind string, row []any, batchInfo *applyBatchInfo) {
 	if tracker := tblStuff.seqWatermarks; tracker != nil {
 		switch kind {
 		case diffDelete:
 		case diffUpdate:
-			if appender.batchInfo != nil {
-				tracker.capture(tblStuff, row, appender.batchInfo.updateValueIdxes)
+			if batchInfo != nil {
+				tracker.capture(tblStuff, row, batchInfo.updateValueIdxes)
 			}
 		default:
 			insertIdxes := tblStuff.def.writableIdxes
@@ -2094,8 +2102,6 @@ func appendDataBranchApplyRowAsSQLValues(
 			tracker.capture(tblStuff, row, insertIdxes)
 		}
 	}
-
-	return appender.appendRow(kind, tmpValsBuffer.Bytes())
 }
 
 func appendBatchRowsAsSQLValues(
@@ -2335,7 +2341,15 @@ func appendOrExecuteDataBranchApplyRow(
 	if err != nil {
 		return err
 	}
-	return execSQLStatements(ctx, ses, appender.bh, appender.writeFile, statements)
+	if err = execSQLStatements(ctx, ses, appender.bh, appender.writeFile, statements); err != nil {
+		return err
+	}
+	kind = diffUpdate
+	if restoreMissing {
+		kind = diffInsert
+	}
+	captureDataBranchApplyWatermark(tblStuff, kind, row, appender.batchInfo)
+	return nil
 }
 
 // dataBranchDirectUpdateSQL applies a source-side non-key update without

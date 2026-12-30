@@ -143,3 +143,107 @@ func TestAutomaticSpillDiskCapUnavailableSample(t *testing.T) {
 		return 0
 	}), ErrExecutionResourceClosed)
 }
+
+func isolateSpillLedger(t *testing.T) string {
+	t.Helper()
+	const service = "__process_local_cn__"
+	previous, present := executionResourceCNBudgets.LoadAndDelete(service)
+	t.Cleanup(func() {
+		executionResourceCNBudgets.Delete(service)
+		if present {
+			executionResourceCNBudgets.Store(service, previous)
+		}
+	})
+	return service
+}
+
+func requireSpillByteAdmission(t *testing.T, g *ExecutionResourceGeneration) {
+	t.Helper()
+	if g.SpillDiskCap() == 0 {
+		empty, err := g.ReserveSpillDisk(0)
+		require.NoError(t, err)
+		defer empty.Release()
+		require.ErrorIs(t, empty.Grow(1), ErrExecutionResourceAdmission)
+		require.Zero(t, empty.Size())
+		require.Zero(t, g.SpillDiskUsed())
+		require.Zero(t, g.budget.SpillDiskUsed())
+		one, err := g.ReserveSpillDisk(1)
+		require.ErrorIs(t, err, ErrExecutionResourceAdmission)
+		require.Nil(t, one)
+	} else {
+		one, err := g.ReserveSpillDisk(1)
+		require.NoError(t, err)
+		defer func() {
+			require.True(t, one.Release())
+			require.Zero(t, g.SpillDiskUsed())
+			require.Zero(t, g.budget.SpillDiskUsed())
+		}()
+		require.Equal(t, uint64(1), g.SpillDiskUsed())
+		require.Equal(t, uint64(1), g.budget.SpillDiskUsed())
+		return
+	}
+	require.Zero(t, g.SpillDiskUsed())
+	require.Zero(t, g.budget.SpillDiskUsed())
+}
+
+func TestAutomaticSpillDiskCapOpenAndPromotion(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		free, want uint64
+	}{
+		{"unavailable", 0, 16 << 20},
+		{"200MiB", 200 << 20, 0},
+		{"512MiB", 512 << 20, 0},
+		{"512MiB+1B", 512<<20 + 1, 0},
+		{"513MiB", 513 << 20, 0},
+		{"576MiB-1B", 576<<20 - 1, 0},
+		{"576MiB", 576 << 20, 64 << 20},
+		{"14GiB", 14 << 30, 7 << 30},
+	} {
+		for _, mode := range []string{"open", "promote"} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				service := isolateSpillLedger(t)
+				proc := &Process{Base: &BaseProcess{Lim: Limitation{Size: 2 << 20}}}
+				var owner ExecutionAllocationBudget
+				if mode == "promote" {
+					var err error
+					owner, err = proc.GetExecutionAllocationBudget()
+					require.NoError(t, err)
+					require.NoError(t, owner.AcquireAllocationCapacity(256))
+					defer owner.ReleaseAllocationCapacity(256)
+				}
+				samples := 0
+				sample := func() uint64 {
+					samples++
+					return tc.free
+				}
+				g, err := proc.getExecutionResourceBudget(sample)
+				require.NoError(t, err)
+				t.Cleanup(g.budget.Close)
+				t.Cleanup(g.Close)
+				shared, ok := executionResourceCNBudgets.Load(service)
+				require.True(t, ok)
+				require.Same(t, shared, g.budget)
+				if tc.free == 0 {
+					// No sample keeps each memory-based default. A positive
+					// sample can instead publish a real zero-byte cap.
+					require.False(t, g.budget.spillDiskAutomatic)
+					require.Equal(t, defaultSpillCap(g.budget.AggregateCap()), g.budget.SpillDiskCap())
+				} else {
+					require.True(t, g.budget.spillDiskAutomatic)
+					require.Equal(t, tc.want, g.budget.SpillDiskCap())
+				}
+				require.Equal(t, tc.want, g.SpillDiskCap())
+				requireSpillByteAdmission(t, g)
+				if owner != nil {
+					require.Same(t, owner, g)
+					require.Equal(t, uint64(256), g.Used())
+				}
+				again, err := proc.getExecutionResourceBudget(sample)
+				require.NoError(t, err)
+				require.Same(t, g, again)
+				require.Equal(t, 1, samples)
+			})
+		}
+	}
+}
