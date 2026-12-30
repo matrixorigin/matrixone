@@ -21,6 +21,7 @@ import (
 	"math/rand"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -64,6 +65,8 @@ type lockTableKeeper struct {
 	idleRouteScanPending  bool
 	idleRemoteRoutes      []pb.LockTable
 	idleRemoteRouteOffset int
+	// releaseTo is the ID of the allocator, if it can forget lock tables.
+	releaseTo atomic.Pointer[string]
 }
 
 // NewLockTableKeeper create a locktable keeper, an internal timer is started
@@ -91,6 +94,9 @@ func NewLockTableKeeper(
 		panic(err)
 	}
 	if err := s.stopper.RunTask(s.keepRemoteLock); err != nil {
+		panic(err)
+	}
+	if err := s.stopper.RunTask(s.releaseIdleTables); err != nil {
 		panic(err)
 	}
 	return s
@@ -599,6 +605,11 @@ func (k *lockTableKeeper) doKeepLockTableBind(ctx context.Context) {
 			true,
 			k.groupTables); !accepted {
 			return
+		}
+		if id := resp.KeepLockTableBind.AllocatorID; !resp.KeepLockTableBind.CanRelease {
+			k.releaseTo.Store(nil)
+		} else if old := k.releaseTo.Load(); old == nil || *old != id {
+			k.releaseTo.Store(&id)
 		}
 		switch resp.KeepLockTableBind.Status {
 		case pb.Status_ServiceLockEnable:
