@@ -17,6 +17,7 @@ package logtail
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -149,17 +150,23 @@ func TestLegacySnapshotDoesNotCertifyCatalog(t *testing.T) {
 	recovered, err := LoadScanMeta(ctx, "legacy.snap", "legacy.acct", fs)
 	require.NoError(t, err)
 	require.Nil(t, recovered)
-	// One auxiliary block cannot prove that the tombstone index was saved.
-	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, "incomplete.snap", fs)
-	require.NoError(t, err)
-	_, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(data))
-	require.NoError(t, err)
-	_, _, err = writer.WriteSubBlock(containers.ToCNBatch(delta), objectio.CkpMetaStart)
-	require.NoError(t, err)
-	_, err = writer.WriteEnd(ctx)
-	require.NoError(t, err)
-	_, err = LoadScanMeta(ctx, "incomplete.snap", "legacy.acct", fs)
-	require.ErrorContains(t, err, "incomplete pending catalog")
+	// A partial catalog cannot be treated as a released, unindexed snapshot.
+	for n, want := range []string{"incomplete pending catalog", "incomplete GC table ownership"} {
+		name := fmt.Sprintf("incomplete-%d.snap", n)
+		writer, err := objectio.NewObjectWriterSpecial(objectio.WriterGC, name, fs)
+		require.NoError(t, err)
+		_, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(data))
+		require.NoError(t, err)
+		for range n + 1 {
+			_, _, err = writer.WriteSubBlock(containers.ToCNBatch(delta), objectio.CkpMetaStart)
+			require.NoError(t, err)
+		}
+		_, err = writer.WriteEnd(ctx)
+		require.NoError(t, err)
+		recovered, err := LoadScanMeta(ctx, name, "legacy.acct", fs)
+		require.ErrorContains(t, err, want)
+		require.Nil(t, recovered)
+	}
 
 	_, err = writeSnapshotBatches("future.snap", fs, 1, data)
 	require.NoError(t, err)

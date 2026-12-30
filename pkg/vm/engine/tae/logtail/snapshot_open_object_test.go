@@ -335,23 +335,32 @@ func TestTableRetentionAfterReplacement(t *testing.T) {
 	drops := m.object(ckputil.ObjectType_Tombstone, 20, 30,
 		moTablesRow{tid: 1001, ts: 20, name: "t1001"}, moTablesRow{tid: 1002, ts: 20, name: "t1002"}, moTablesRow{tid: 1003, ts: 20, name: "t1003"}, moTablesRow{tid: 1004, ts: 20, name: "t1004"},
 	)
-	// Save one cut before the policy, and one after the catalog file
-	// was replaced. Only the first checkpoint has its creation record.
-	before := m.scan(1, 10, rows, drops)
-	const early = "gc/before.acct"
-	_, err := m.sm.SaveTableInfo(early, m.fs)
-	require.NoError(t, err)
-	after := m.scan(11, 35, rows, drops)
-	const file = "gc/retention.acct"
-	_, err = m.sm.SaveTableInfo(file, m.fs)
-	require.NoError(t, err)
-	replay := func(sm *SnapshotMeta, end int64, snapshots, pitr *SnapshotInfo) error {
-		readers := []*CKPReader{
-			NewCKPReaderWithTableID_V2(CheckpointCurrentVersion, after, catalog.MO_TABLES_ID, m.mp, m.fs),
-			NewCKPReaderWithTableID_V2(CheckpointCurrentVersion, before, catalog.MO_TABLES_ID, m.mp, m.fs),
-		}
-		return sm.ReplayTableOwners(ctx, m.fs, m.mp, readers, types.BuildTS(end, 0), snapshots, pitr)
+	// Save two cuts. The first predates the policy, and the second
+	// follows the retirement of the original catalog carrier.
+	save := func(name string) {
+		t.Helper()
+		_, err := m.sm.SaveMeta(name+".snap", m.fs)
+		require.NoError(t, err)
+		_, err = m.sm.SaveTableInfo(name+".acct", m.fs)
+		require.NoError(t, err)
 	}
+	load := func(t *testing.T, name string) *SnapshotMeta {
+		t.Helper()
+		sm, err := LoadScanMeta(ctx, name+".snap", name+".acct", m.fs)
+		require.NoError(t, err)
+		require.NotNil(t, sm)
+		return sm
+	}
+	m.scan(1, 10, rows, drops)
+	save("early")
+	m.scan(11, 35, rows, drops)
+	save("late")
+	_, err := NewSnapshotMeta().SaveTableInfo("unrelated.acct", m.fs)
+	require.NoError(t, err)
+	unmatched, err := LoadScanMeta(ctx, "late.snap", "unrelated.acct", m.fs)
+	require.ErrorContains(t, err, "invalid GC ownership for table")
+	require.Nil(t, unmatched)
+	require.NoError(t, m.fs.Delete(ctx, rows.stats.ObjectName().String()))
 	point := types.BuildTS(12, 0)
 	pitr := NewPitrInfo()
 	pitr.tables[1000] = []types.TS{point}
@@ -377,9 +386,7 @@ func TestTableRetentionAfterReplacement(t *testing.T) {
 		{"table snapshot", snapshots, NewPitrInfo(), true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			sm := NewSnapshotMeta()
-			require.NoError(t, sm.ReadTableInfo(ctx, file, m.fs))
-			require.NoError(t, replay(sm, 35, test.snapshots, test.pitr))
+			sm := load(t, "late")
 			check(t, sm)
 			require.NoError(t, sm.MergeTableInfo(test.snapshots, test.pitr))
 			for _, id := range []uint64{1001, 1002, 1003} {
@@ -392,25 +399,12 @@ func TestTableRetentionAfterReplacement(t *testing.T) {
 			require.Empty(t, sm.owners)
 		})
 	}
-	// The last GC scan predates the policy. The file at its watermark
-	// has since been replaced by a catalog merge.
-	sm := NewSnapshotMeta()
-	require.NoError(t, sm.ReadTableInfo(ctx, early, m.fs))
-	require.NoError(t, replay(sm, 10, NewSnapshotInfo(), NewPitrInfo()))
-	check(t, sm)
-
-	// A catalog file strictly between snapshots is allowed to be missing.
-	// A missing file visible at an active point must fail the replay.
-	require.NoError(t, m.fs.Delete(ctx, rows.stats.ObjectName().String()))
-	require.Error(t, replay(m.sm, 35, snapshots, NewPitrInfo()))
-	check(t, m.sm)
-	snapshots.tables[1000] = []types.TS{types.BuildTS(4, 0), types.BuildTS(30, 0)}
-	require.NoError(t, replay(m.sm, 35, snapshots, NewPitrInfo()))
+	check(t, load(t, "early"))
 }
 
 // Two physical versions of a catalog row may be read in either order.
 // A conflicting link must leave the previously published ownership intact.
-func TestReplayTableOwnersAcrossObjects(t *testing.T) {
+func TestTableOwnersAcrossObjects(t *testing.T) {
 	m := newMoTablesTest(t)
 	ctx := t.Context()
 	row := moTablesRow{tid: 1001, ts: 5, name: "t", logical: 1000}
@@ -419,21 +413,24 @@ func TestReplayTableOwnersAcrossObjects(t *testing.T) {
 		FeatureFlag: features.IndexTable, ParentTableID: 1001,
 	}}
 	second := m.object(ckputil.ObjectType_Data, 6, 0, child)
-	loc := m.scan(1, 10, first, second)
-	replay := func() error {
-		reader := NewCKPReaderWithTableID_V2(CheckpointCurrentVersion, loc, catalog.MO_TABLES_ID, m.mp, m.fs)
-		return m.sm.ReplayTableOwners(ctx, m.fs, m.mp, []*CKPReader{reader}, types.BuildTS(10, 0), NewSnapshotInfo(), NewPitrInfo())
-	}
-	m.sm.owners = nil
-	require.NoError(t, replay())
+	m.scan(1, 10, first, second)
+	m.restart()
 	pitr := NewPitrInfo()
 	point := types.BuildTS(7, 0)
 	pitr.tables[1000] = []types.TS{point}
 	require.Equal(t, point, *m.sm.GetPitrByTable(pitr, 100, 1002))
 
-	row.logical = 999
-	conflict := m.object(ckputil.ObjectType_Data, 7, 0, row)
-	loc = m.checkpoint(1, 10, first, conflict)
-	require.ErrorContains(t, replay(), "conflicting mo_tables ownership")
+	row.logical, row.ts = 999, 11
+	conflict := m.object(ckputil.ObjectType_Data, 11, 0, row)
+	_, err := m.tryScan(11, 20, conflict)
+	require.ErrorContains(t, err, "conflicting mo_tables ownership")
 	require.Equal(t, point, *m.sm.GetPitrByTable(pitr, 100, 1002))
+
+	// Backup still resolves the historical files, independent of the
+	// saved GC cut. It must reject the conflict in either read order.
+	objects := historyObjects{}
+	for _, obj := range []moTablesObject{first, second, conflict} {
+		objects[*obj.stats.ObjectName().ObjectId()] = &objectInfo{stats: obj.stats}
+	}
+	require.ErrorContains(t, make(tableOwners).load(ctx, m.fs, m.mp, objects), "conflicting mo_tables ownership")
 }

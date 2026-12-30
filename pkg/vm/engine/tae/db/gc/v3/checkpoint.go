@@ -23,7 +23,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -413,18 +412,14 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 		}
 		c.mutAddScannedLocked(window)
 	}
-	restored, err := c.restoreScanLocked(ctx, catalogs)
-	if err != nil {
+	if err := c.restoreScanLocked(ctx, catalogs); err != nil {
 		return err
 	}
 	if !c.catalogCaughtUpLocked() {
 		logutil.Warn("GC-REPLAY-SCAN-STATE-REBUILD",
 			zap.String("required", c.mutation.replayThrough.ToString()))
-	}
-	if restored {
-		if err := c.finishCatalogReplayLocked(ctx, compacted, true); err != nil {
-			return err
-		}
+	} else if err := c.finishCatalogReplayLocked(ctx, compacted); err != nil {
+		return err
 	}
 	if compacted != nil {
 		end := compacted.GetEnd()
@@ -433,11 +428,13 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 	return nil
 }
 
-// A restored index omits ownership links. A rescan already built them from
-// mo_tables. Neither may replace account totals before covering the full cut.
-func (c *checkpointCleaner) finishCatalogReplayLocked(
-	ctx context.Context, compacted *checkpoint.CheckpointEntry, restoreOwners bool,
-) error {
+// A completed scan already has all ownership links. Only a compacted
+// checkpoint needs an additional read to recover snapshot usage.
+func (c *checkpointCleaner) finishCatalogReplayLocked(ctx context.Context, compacted *checkpoint.CheckpointEntry) error {
+	if compacted == nil {
+		c.mutation.replayThrough = types.TS{}
+		return nil
+	}
 	pitrs, err := c.GetPITRsLocked(ctx)
 	if err != nil {
 		return err
@@ -448,61 +445,42 @@ func (c *checkpointCleaner) finishCatalogReplayLocked(
 	if err != nil {
 		return err
 	}
-	if restoreOwners {
-		entries := c.checkpointCli.GetAllCheckpointsForBackup(compacted)
-		readers := make([]*logtail.CKPReader, 0, len(entries))
-		for _, entry := range entries {
-			readers = append(readers, logtail.NewCKPReaderWithTableID_V2(
-				entry.GetVersion(), entry.GetLocation(), catalog.MO_TABLES_ID, c.mp, c.fs,
-			))
-		}
-		if err = c.mutation.snapshotMeta.ReplayTableOwners(
-			ctx, c.fs, c.mp, readers, c.mutation.scanned.catalogRange.end, snapshots, pitrs,
-		); err != nil {
-			return err
-		}
+	start := time.Now()
+	reader, err := c.getCkpReader(ctx, compacted)
+	if err != nil {
+		logutil.Error("GC-REPLAY-USAGE-ERROR", zap.String("operation", "open"), zap.String("checkpoint", compacted.String()), zap.Error(err))
+		return err
 	}
-	if !c.catalogCaughtUpLocked() {
+	if _, sarg, _ := fault.TriggerFault("replay error UT"); sarg != "" {
+		return moerr.NewInternalErrorNoCtxf("GC-REPLAY-GET-CHECKPOINT-DATA-ERROR %s", sarg)
+	}
+	usage := logtail.NewCompactedUsage(c.mutation.snapshotMeta, snapshots, pitrs)
+	err = reader.ForEachBatch(ctx, func(b *batch.Batch) error {
+		usage.Collect(b)
 		return nil
+	})
+	if err != nil {
+		logutil.Error("GC-REPLAY-USAGE-ERROR", zap.String("operation", "read"), zap.String("checkpoint", compacted.String()), zap.Error(err))
+		return err
 	}
-	if compacted != nil {
-		start := time.Now()
-		reader, err := c.getCkpReader(ctx, compacted)
-		if err != nil {
-			logutil.Error("GC-REPLAY-USAGE-ERROR", zap.String("operation", "open"), zap.String("checkpoint", compacted.String()), zap.Error(err))
-			return err
-		}
-		if _, sarg, _ := fault.TriggerFault("replay error UT"); sarg != "" {
-			return moerr.NewInternalErrorNoCtxf("GC-REPLAY-GET-CHECKPOINT-DATA-ERROR %s", sarg)
-		}
-		usage := logtail.NewCompactedUsage(c.mutation.snapshotMeta, snapshots, pitrs)
-		err = reader.ForEachBatch(ctx, func(b *batch.Batch) error {
-			usage.Collect(b)
-			return nil
-		})
-		if err != nil {
-			logutil.Error("GC-REPLAY-USAGE-ERROR", zap.String("operation", "read"), zap.String("checkpoint", compacted.String()), zap.Error(err))
-			return err
-		}
-		if err := context.Cause(ctx); err != nil {
-			return err
-		}
-		usage.Apply(c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo))
-		logutil.Info("GC-REPLAY-COLLECT-SNAPSHOT-SIZE",
-			zap.String("task", c.TaskNameLocked()),
-			zap.Duration("duration", time.Since(start)),
-			zap.String("checkpoint", compacted.String()),
-			zap.Int("count", usage.Rows()))
+	if err := context.Cause(ctx); err != nil {
+		return err
 	}
+	usage.Apply(c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo))
+	logutil.Info("GC-REPLAY-COLLECT-SNAPSHOT-SIZE",
+		zap.String("task", c.TaskNameLocked()),
+		zap.Duration("duration", time.Since(start)),
+		zap.String("checkpoint", compacted.String()),
+		zap.Int("count", usage.Rows()))
 	c.mutation.replayThrough = types.TS{}
 	return nil
 }
 
 // A catalog is cumulative. Resume at the newest complete, committed pair,
 // without lowering the horizon that must be rebuilt before GC can run.
-func (c *checkpointCleaner) restoreScanLocked(ctx context.Context, catalogs []gcScanRange) (bool, error) {
+func (c *checkpointCleaner) restoreScanLocked(ctx context.Context, catalogs []gcScanRange) error {
 	if c.mutation.scanned == nil {
-		return false, nil
+		return nil
 	}
 	slices.SortFunc(catalogs, func(a, b gcScanRange) int {
 		if cmp := b.end.Compare(&a.end); cmp != 0 {
@@ -520,7 +498,7 @@ func (c *checkpointCleaner) restoreScanLocked(ctx context.Context, catalogs []gc
 		}
 		meta, err := logtail.LoadScanMeta(ctx, snap.GetGCFullName(), acct.GetGCFullName(), c.fs)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if meta == nil {
 			continue // Legacy snapshot without recoverable catalog state.
@@ -528,10 +506,10 @@ func (c *checkpointCleaner) restoreScanLocked(ctx context.Context, catalogs []gc
 		c.mutation.snapshotMeta = meta
 		c.mutation.scanned.catalogRange = r
 		c.updateScanWaterMark(checkpoint.NewCheckpointEntry(c.sid, r.start, r.end, checkpoint.ET_Incremental))
-		return true, nil
+		return nil
 	}
 	c.mutation.scanned.catalogRange = gcScanRange{}
-	return false, nil
+	return nil
 }
 
 // A partial catalog cannot bridge history removed by compaction. Leave
@@ -1716,12 +1694,7 @@ func (c *checkpointCleaner) tryScanLocked(
 	}
 	// Leave the bound pending on error. Even an idle scan must retry the
 	// accounting read without requiring another checkpoint or merge.
-	compacted := c.checkpointCli.GetCompacted()
-	if compacted == nil {
-		c.mutation.replayThrough = types.TS{}
-		return nil, tryGC
-	}
-	if err := c.finishCatalogReplayLocked(ctx, compacted, false); err != nil {
+	if err := c.finishCatalogReplayLocked(ctx, c.checkpointCli.GetCompacted()); err != nil {
 		return err, false
 	}
 	return nil, tryGC

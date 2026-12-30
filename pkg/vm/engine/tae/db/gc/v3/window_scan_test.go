@@ -21,6 +21,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 
 	catalog2 "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -111,9 +115,6 @@ func (*replayCheckpointRunner) GetCompacted() *checkpoint.CheckpointEntry       
 func (*replayCheckpointRunner) MaxGlobalCheckpoint() *checkpoint.CheckpointEntry       { return nil }
 func (*replayCheckpointRunner) MinIncrementalCheckpoint() *checkpoint.CheckpointEntry  { return nil }
 func (*replayCheckpointRunner) ICKPSeekLT(types.TS, int) []*checkpoint.CheckpointEntry { return nil }
-func (*replayCheckpointRunner) GetAllCheckpointsForBackup(*checkpoint.CheckpointEntry) []*checkpoint.CheckpointEntry {
-	return nil
-}
 
 type scanCheckpointRunner struct {
 	replayCheckpointRunner
@@ -376,11 +377,16 @@ func writeCatalogCheckpoint(t *testing.T, fs fileservice.FileService, mp *mpool.
 
 func writeCatalogObject(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, tid uint64, name string, ts int64, segment *objectio.Segmentid, num uint16) objectio.ObjectStats {
 	t.Helper()
+	return writeCatalogTable(t, fs, mp, catalog2.Table{
+		TableId: tid, DatabaseId: 50, DatabaseName: "db", TableName: name,
+	}, ts, segment, num)
+}
+
+func writeCatalogTable(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, table catalog2.Table, ts int64, segment *objectio.Segmentid, num uint16) objectio.ObjectStats {
+	t.Helper()
 	packer := types.NewPacker()
 	defer packer.Close()
-	row, err := catalog2.GenCreateTableTuple(catalog2.Table{
-		TableId: tid, DatabaseId: 50, DatabaseName: "db", TableName: name,
-	}, mp, packer)
+	row, err := catalog2.GenCreateTableTuple(table, mp, packer)
 	require.NoError(t, err)
 	defer row.Clean(mp)
 	seq := make([]uint16, len(row.Vecs))
@@ -1759,24 +1765,80 @@ func checkCatalogReplacement(t *testing.T, fs fileservice.FileService, mp *mpool
 // Exercise both GC passes on the same physical file. The global checkpoint
 // excludes it in both passes. Only the PITR lower bound moves past its drop.
 func TestPITRReclaimsProtectedObjectAfterExpiry(t *testing.T) {
+	for _, level := range []string{logtail.PitrLevelCluster, logtail.PitrLevelTable} {
+		t.Run(level, func(t *testing.T) { checkPITRLifetime(t, level) })
+	}
+}
+
+func writePITRPolicy(t *testing.T, fs fileservice.FileService, mp *mpool.MPool, level string, tid uint64) objectio.ObjectStats {
+	t.Helper()
+	b := batch.NewWithSize(4)
+	defer b.Clean(mp)
+	for i, typ := range []types.T{types.T_varchar, types.T_uint64, types.T_uint8, types.T_varchar} {
+		b.Vecs[i] = vector.NewVec(typ.ToType())
+	}
+	for i, value := range []any{[]byte(level), tid, uint8(1), []byte(logtail.PitrUnitHour)} {
+		require.NoError(t, vector.AppendAny(b.Vecs[i], value, false, mp))
+	}
+	b.SetRowCount(1)
+	columns := []uint16{logtail.ColPitrLevel, logtail.ColPitrObjId, logtail.ColPitrLength, logtail.ColPitrUnit}
+	w := ioutil.ConstructWriter(0, columns, -1, false, false, fs)
+	_, err := w.WriteBatch(b)
+	require.NoError(t, err)
+	_, _, err = w.Sync(t.Context())
+	require.NoError(t, err)
+	return w.GetObjectStats()
+}
+
+func checkPITRLifetime(t *testing.T, level string) {
 	ctx := t.Context()
-	fs, err := fileservice.NewFileService(ctx, fileservice.Config{Name: "pitr-lifetime", Backend: "DISK", DataDir: t.TempDir(), Cache: fileservice.DisabledCacheConfig}, nil)
+	fs, err := fileservice.NewFileService(ctx, fileservice.Config{
+		Name: "pitr-lifetime", Backend: "DISK", DataDir: t.TempDir(), Cache: fileservice.DisabledCacheConfig,
+	}, nil)
 	require.NoError(t, err)
 	defer fs.Close(ctx)
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	buffer := MakeGCWindowBuffer(mpool.MB)
 	defer buffer.Close(mp)
-	old := writeCatalogObject(t, fs, mp, 1030, "t", 5, nil, 0)
-	replacement := writeCatalogObject(t, fs, mp, 1040, "t", 25, nil, 0)
-	data := writeCatalogObject(t, fs, mp, 1030, "payload", 0, objectio.NewSegmentid(), 0)
+	// The global checkpoint omits the old table, its hidden index and
+	// their catalog rows. The saved scan must still protect the index.
+	table := catalog2.Table{TableId: 1030, LogicalId: 1020, DatabaseId: 50, DatabaseName: "db", TableName: "t"}
+	old := writeCatalogTable(t, fs, mp, table, 5, nil, 0)
+	extra, err := (&api.SchemaExtra{FeatureFlag: features.IndexTable, ParentTableID: 1030}).Marshal()
+	require.NoError(t, err)
+	index := writeCatalogTable(t, fs, mp, catalog2.Table{
+		TableId: 1031, DatabaseId: 50, DatabaseName: "db", TableName: "idx", ExtraInfo: extra,
+	}, 6, nil, 0)
+	table.TableId = 1040
+	replacement := writeCatalogTable(t, fs, mp, table, 25, nil, 0)
+	data := writeCatalogObject(t, fs, mp, 1031, "payload", 0, nil, 0)
 	path := data.ObjectName().String()
-	first := writeCatalogEntries(t, fs, mp, 0, 10, scanCatalogEntry{stats: old, kind: ckputil.ObjectType_Data})
+	policyTable := writeCatalogTable(t, fs, mp, catalog2.Table{
+		TableId: 1060, DatabaseId: catalog2.MO_CATALOG_ID, DatabaseName: catalog2.MO_CATALOG, TableName: catalog2.MO_PITR,
+	}, 3, nil, 0)
+	policy := writePITRPolicy(t, fs, mp, level, 1020)
+	first := writeCatalogEntries(t, fs, mp, 0, 10,
+		scanCatalogEntry{kind: ckputil.ObjectType_Data, stats: old},
+		scanCatalogEntry{kind: ckputil.ObjectType_Data, stats: index},
+		scanCatalogEntry{kind: ckputil.ObjectType_Data, stats: policyTable},
+		scanCatalogEntry{kind: ckputil.ObjectType_Data, table: 1060, stats: policy})
+	drop := types.BuildTS(25, 0)
 	second := writeCatalogEntries(t, fs, mp, 10, 30,
-		scanCatalogEntry{table: 1030, stats: data, kind: ckputil.ObjectType_Data, drop: types.BuildTS(25, 0)},
-		scanCatalogEntry{stats: replacement, kind: ckputil.ObjectType_Data})
-	last := writeCatalogEntries(t, fs, mp, 30, 50, scanCatalogEntry{stats: writeCatalogObject(t, fs, mp, 1050, "other", 45, nil, 0), kind: ckputil.ObjectType_Data})
-	runner := &scanCheckpointRunner{entries: []*checkpoint.CheckpointEntry{first, second, last}}
+		scanCatalogEntry{kind: ckputil.ObjectType_Data, table: 1031, stats: data, drop: drop},
+		scanCatalogEntry{stats: writeCatalogDelete(t, fs, mp, index, "idx", 25), kind: ckputil.ObjectType_Tombstone},
+		scanCatalogEntry{kind: ckputil.ObjectType_Data, stats: replacement})
+	last := writeCatalogEntries(t, fs, mp, 30, 50,
+		scanCatalogEntry{kind: ckputil.ObjectType_Data, stats: writeCatalogObject(t, fs, mp, 1050, "other", 45, nil, 0)})
+	global := writeCatalogEntries(t, fs, mp, 0, 30,
+		scanCatalogEntry{kind: ckputil.ObjectType_Data, stats: replacement},
+		scanCatalogEntry{kind: ckputil.ObjectType_Data, stats: policyTable},
+		scanCatalogEntry{kind: ckputil.ObjectType_Data, table: 1060, stats: policy})
+	runner := &compactedScanRunner{
+		scanCheckpointRunner: &scanCheckpointRunner{entries: []*checkpoint.CheckpointEntry{first, second, last}},
+		global:               checkpoint.NewCheckpointEntry("", types.TS{}, global.GetEnd(), checkpoint.ET_Global),
+	}
+	runner.global.SetLocation(global.GetLocation(), global.GetLocation())
 	c := replayScanCleaner(t, fs, mp, runner, 1)
 	scanBatch(t, c, buffer, nil)
 	scanBatch(t, c, buffer, nil)
@@ -1786,13 +1848,13 @@ func TestPITRReclaimsProtectedObjectAfterExpiry(t *testing.T) {
 	require.Equal(t, second.GetEnd(), c.GetScanWaterMark().GetEnd())
 	c.config.estimateRows = 1024
 	c.config.probility = 1e-9
-	global := writeCatalogEntries(t, fs, mp, 0, 30, scanCatalogEntry{stats: old, kind: ckputil.ObjectType_Data}, scanCatalogEntry{stats: replacement, kind: ckputil.ObjectType_Data})
 	collect := func(end, bound int64) {
 		t.Helper()
 		gckp := checkpoint.NewCheckpointEntry("", types.TS{}, types.BuildTS(end, 0), checkpoint.ET_Global)
 		gckp.SetLocation(global.GetLocation(), global.GetLocation())
-		policies := logtail.NewPitrInfo()
-		policies.GetSnapshotsByLevel(logtail.PitrLevelCluster, 0)[0] = types.BuildTS(bound, 0)
+		policies, err := c.mutation.snapshotMeta.GetPITR(ctx, "", time.Unix(0, bound).Add(time.Hour), fs, mp)
+		require.NoError(t, err)
+		require.Equal(t, []types.TS{types.BuildTS(bound, 0)}, policies.GetSnapshotsByLevel(level, 1020))
 		c.mutation.Lock()
 		defer c.mutation.Unlock()
 		_, err = c.doGCAgainstGlobalCheckpointLocked(ctx, gckp, logtail.NewSnapshotInfo(), policies, buffer)

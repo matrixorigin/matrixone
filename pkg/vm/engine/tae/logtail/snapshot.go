@@ -1834,9 +1834,12 @@ func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mp
 		}
 	}
 	for _, bat := range []*containers.Batch{pending, pendingDelta} {
-		if _, _, err = writer.WriteSubBlock(containers.ToCNBatch(bat), objectio.CkpMetaStart); err != nil {
+		if _, _, err = writer.WriteSubBlock(containers.ToCNBatch(bat), objectio.ConvertToSchemaType(pendingCatalogSchema)); err != nil {
 			return 0, err
 		}
+	}
+	if err := sm.writeTableOwners(writer, mp); err != nil {
+		return 0, err
 	}
 	if _, err = writer.WriteEnd(context.Background()); err != nil {
 		return 0, err
@@ -2167,6 +2170,11 @@ func (sm *SnapshotMeta) Rebuild(
 	}
 }
 
+const (
+	pendingCatalogSchema = iota
+	tableOwnerSchema
+)
+
 type snapshotFile struct {
 	reader     *ioutil.BlockReader
 	blocks     []objectio.BlockObject
@@ -2218,6 +2226,9 @@ func openSnapshot(ctx context.Context, name string, fs fileservice.FileService) 
 	blocks, subCount, err := reader.LoadAllBlocksWithSubCount(ctx, common.DebugAllocator)
 	if err != nil {
 		return nil, err
+	}
+	if subCount != 0 && subCount <= tableOwnerSchema {
+		return nil, moerr.NewInternalError(ctx, "incomplete GC table ownership")
 	}
 	if len(blocks) != 1 && len(blocks) != 2 {
 		return nil, moerr.NewInternalErrorf(ctx, "unexpected snapshot metadata block count %d", len(blocks))
@@ -2295,7 +2306,12 @@ func (sm *SnapshotMeta) readSnapshotBlocks(ctx context.Context, file *snapshotFi
 	if err := file.readPendingCatalog(ctx, idxes, &pending); err != nil {
 		return err
 	}
+	owners, err := file.readTableOwners(ctx, sm.tableIDIndex)
+	if err != nil {
+		return err
+	}
 	sm.Lock()
+	sm.owners = owners
 	sm.pendingCatalog = pending
 	sm.catalogProjections = nil
 	sm.Unlock()
@@ -2306,7 +2322,7 @@ func (file *snapshotFile) readPendingCatalog(ctx context.Context, idxes []uint16
 	pending.init()
 	indexes := []objectIndex{pending.objects, pending.tombstones}
 
-	batches, release, err := file.reader.LoadSubColumns(ctx, idxes, nil, 0, common.DebugAllocator)
+	batches, release, err := file.reader.LoadSubColumns(ctx, idxes, objectInfoSchemaTypes, pendingCatalogSchema, common.DebugAllocator)
 	if release != nil {
 		defer release()
 	}

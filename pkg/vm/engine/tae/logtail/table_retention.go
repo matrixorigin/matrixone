@@ -23,12 +23,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 )
 
@@ -193,53 +195,72 @@ func (objects historyObjects) collect(ctx context.Context, reader *CKPReader, cu
 	})
 }
 
-// ReplayTableOwners restores links omitted by the physical-ID-only GC
-// account file. A catalog file between two snapshots can already be gone.
-func (sm *SnapshotMeta) ReplayTableOwners(
-	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool,
-	readers []*CKPReader, accountEnd types.TS, snapshots *SnapshotInfo, pitr *PitrInfo,
-) error {
-	objects := make(historyObjects)
-	for _, reader := range readers {
-		if err := objects.collect(ctx, reader, types.TS{}); err != nil {
-			return err
-		}
+var tableOwnerTypes = []types.Type{types.T_uint64.ToType(), types.T_uint64.ToType(), types.T_uint64.ToType()}
+
+// A filtered global checkpoint can omit the only mo_tables row linking
+// a retired index to its parent. Commit the links with the catalog cut.
+func (sm *SnapshotMeta) writeTableOwners(writer *objectio.ObjectWriter, mp *mpool.MPool) error {
+	var base tableOwners
+	if sm.base != nil {
+		base = sm.base.owners
 	}
-	// The saved catalog can predate a new snapshot or policy. Rebuild
-	// ownership at that cut before applying later checkpoints, even if
-	// the table was dropped and mo_tables was compacted in the meantime.
-	points := []types.TS{accountEnd}
-	for _, ts := range snapshots.tables {
-		points = append(points, ts...)
-	}
-	points = compute.SortAndDedup(points, (*types.TS).LT, (*types.TS).EQ)
-	var start types.TS
-	for _, bounds := range pitr.tables {
-		if len(bounds) > 0 && (start.IsEmpty() || bounds[0].LT(&start)) {
-			start = bounds[0]
-		}
-	}
-	for id, obj := range objects {
-		if !obj.deleteAt.IsEmpty() && !ObjectIsSnapshotRefers(&obj.stats, &start, &obj.createAt, &obj.deleteAt, points) {
-			delete(objects, id)
-		}
-	}
-	owners := make(tableOwners)
-	if err := owners.load(ctx, fs, mp, objects); err != nil {
+	links := batch.NewWithSchema(false, nil, tableOwnerTypes)
+	defer links.Clean(mp)
+	capacity := len(base) + len(sm.owners)
+	if err := links.PreExtend(mp, capacity); err != nil {
 		return err
 	}
-	sm.Lock()
-	defer sm.Unlock()
-	if err := context.Cause(ctx); err != nil {
-		return err
+	batch.SetLength(links, capacity)
+	ids := vector.MustFixedColWithTypeCheck[uint64](links.Vecs[0])
+	parents := vector.MustFixedColWithTypeCheck[uint64](links.Vecs[1])
+	logical := vector.MustFixedColWithTypeCheck[uint64](links.Vecs[2])
+	n := 0
+	appendLink := func(id uint64, owner pitrOwnership) {
+		ids[n], parents[n], logical[n] = id, owner.parentID, owner.logicalID
+		n++
 	}
-	for tid := range owners {
-		if sm.tableIDIndex[tid] == nil {
-			delete(owners, tid)
+	for id, owner := range base {
+		if _, updated := sm.owners[id]; !updated {
+			appendLink(id, owner)
 		}
 	}
-	sm.owners = owners
-	return nil
+	for id, owner := range sm.owners {
+		appendLink(id, owner)
+	}
+	batch.SetLength(links, n)
+	_, _, err := writer.WriteSubBlock(links, objectio.ConvertToSchemaType(tableOwnerSchema))
+	return err
+}
+
+func (file *snapshotFile) readTableOwners(ctx context.Context, tables map[uint64]*tableInfo) (tableOwners, error) {
+	blocks, release, err := file.reader.LoadSubColumns(ctx, []uint16{0, 1, 2}, tableOwnerTypes, tableOwnerSchema, common.DebugAllocator)
+	if release != nil {
+		defer release()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(blocks) != 1 {
+		return nil, moerr.NewInternalError(ctx, "incomplete GC table ownership")
+	}
+	b := blocks[0]
+	for _, v := range b.Vecs {
+		if v.GetType().Oid != types.T_uint64 || v.Length() != b.RowCount() || v.HasNull() {
+			return nil, moerr.NewInternalError(ctx, "invalid GC table ownership column")
+		}
+	}
+	ids := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[0])
+	parents := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[1])
+	logical := vector.MustFixedColWithTypeCheck[uint64](b.Vecs[2])
+	owners := make(tableOwners, len(ids))
+	for i, id := range ids {
+		owner := pitrOwnership{parentID: parents[i], logicalID: logical[i]}
+		if _, duplicate := owners[id]; duplicate || tables[id] == nil || owner == (pitrOwnership{}) {
+			return nil, moerr.NewInternalErrorf(ctx, "invalid GC ownership for table %d", id)
+		}
+		owners[id] = owner
+	}
+	return owners, context.Cause(ctx)
 }
 
 func (owners tableOwners) load(ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, objects historyObjects) error {
