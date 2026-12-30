@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lookupjoin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -57,6 +58,15 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 	op.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	op.ProbeKey, op.TableKey = lookup.ProbeKey, lookup.TableKey
 	op.TableBlocks, op.TableRows = int(right.Stats.BlockNum), int(right.Stats.TableCnt)
+	// For a single equality on an unfiltered leading key, estimated
+	// join rows per probe reflect the table's average rows per key.
+	if lookup.NotOnPk && types.T(lookup.TableKey.Typ.Id).IsInteger() &&
+		!right.IndexScanInfo.IsIndexScan && util.GetSortOrderByName(right.TableDef, lookup.TableKey.GetCol().GetName()) == 0 &&
+		len(node.OnList) == 1 && len(right.FilterList) == 0 &&
+		left.GetStats().GetOutcnt() > 0 && node.GetStats().GetOutcnt() >= left.Stats.Outcnt {
+		op.LastRound = lastLookupRound(c.pn.GetQuery(), node)
+		op.RowsPerKey = node.Stats.Outcnt / left.Stats.Outcnt
+	}
 	op.Open = func(proc *process.Process, scan *table_scan.TableScan, key *plan.Expr) (int, error) {
 		return scanScope.openLookupScan(c, proc, scan, key, lookup.NotOnPk)
 	}
@@ -68,6 +78,77 @@ func (c *Compile) compileRecursiveLookupJoin(node *plan.Node, nodes []*plan.Node
 	probe[0].RootOp = op
 	c.anal.isFirst = false
 	return true, nil
+}
+
+// lastLookupRound recognizes a single recursive member that increments
+// a counter from a constant start while it is below a constant bound.
+// This is a cost hint only. The ordinary filter still controls recursion.
+func lastLookupRound(q *plan.Query, join *plan.Node) int64 {
+	if q == nil || len(join.Children) != 2 || join.NodeId < 0 ||
+		int(join.NodeId) >= len(q.Nodes) || q.Nodes[join.NodeId] != join {
+		return 0
+	}
+	filter := q.Nodes[join.Children[0]]
+	if filter.NodeType != plan.Node_FILTER || len(filter.FilterList) != 1 || len(filter.Children) != 1 {
+		return 0
+	}
+	scan := q.Nodes[filter.Children[0]]
+	if scan.NodeType != plan.Node_RECURSIVE_SCAN || len(scan.SourceStep) != 1 {
+		return 0
+	}
+	cond := filter.FilterList[0].GetF()
+	if cond.GetFunc().GetObjName() != "<" || len(cond.Args) != 2 || cond.Args[0].GetCol() == nil {
+		return 0
+	}
+	pos := cond.Args[0].GetCol().ColPos
+	step := func(id int32) *plan.Node {
+		if id < 0 || int(id) >= len(q.Steps) {
+			return nil
+		}
+		sink := q.Nodes[q.Steps[id]]
+		if sink.NodeType != plan.Node_SINK || len(sink.Children) != 1 {
+			return nil
+		}
+		child := q.Nodes[sink.Children[0]]
+		if !isIdentityProjectionOfChild(sink.ProjectList, child.ProjectList) {
+			return nil
+		}
+		return child
+	}
+	cte := step(scan.SourceStep[0])
+	if cte.GetNodeType() != plan.Node_RECURSIVE_CTE || len(cte.SourceStep) != 2 || cte.RecursiveUnionDistinct ||
+		!isIdentityProjectionOfChild(scan.ProjectList, cte.ProjectList) {
+		return 0
+	}
+	anchor, member := step(cte.SourceStep[0]), step(cte.SourceStep[1])
+	if anchor.GetNodeType() != plan.Node_PROJECT || member.GetNodeType() != plan.Node_PROJECT ||
+		len(member.Children) != 1 || q.Nodes[member.Children[0]] != join ||
+		pos < 0 || int(pos) >= len(member.ProjectList) ||
+		!isIdentityProjectionOfChild(cte.ProjectList, anchor.ProjectList) {
+		return 0
+	}
+	start, ok := anchor.ProjectList[pos].GetLit().GetValue().(*plan.Literal_I64Val)
+	end := cond.Args[1].GetLit().GetI64Val()
+	if !ok || start.I64Val < 0 || end <= start.I64Val {
+		return 0
+	}
+	add := member.ProjectList[pos].GetF()
+	if add.GetFunc().GetObjName() != "+" || len(add.Args) != 2 ||
+		add.Args[0].GetCol() == nil || add.Args[1].GetLit().GetI64Val() != 1 {
+		return 0
+	}
+	// Follow the counter back through the join and filter projections.
+	col := add.Args[0].GetCol()
+	for _, n := range []*plan.Node{join, filter} {
+		if col == nil || col.RelPos != 0 || col.ColPos < 0 || int(col.ColPos) >= len(n.ProjectList) {
+			return 0
+		}
+		col = n.ProjectList[col.ColPos].GetCol()
+	}
+	if col == nil || col.RelPos != 0 || col.ColPos != pos {
+		return 0
+	}
+	return end - start.I64Val
 }
 
 // compileLookupScan compiles the table scan for one reader on this CN. The

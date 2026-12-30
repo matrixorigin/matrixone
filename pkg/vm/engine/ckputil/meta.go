@@ -109,6 +109,13 @@ func (r *TableRange) Rows() int {
 // 3: end rowid
 // 4: location
 func (r *TableRange) AppendTo(bat *batch.Batch, mp *mpool.MPool) (err error) {
+	if err = vector.AppendBytes(bat.Vecs[MetaAttr_ObjectStats_Idx], r.ObjectStats[:], false, mp); err != nil {
+		return
+	}
+	return r.appendWithoutStats(bat, mp)
+}
+
+func (r *TableRange) appendWithoutStats(bat *batch.Batch, mp *mpool.MPool) (err error) {
 	if err = vector.AppendFixed[uint64](
 		bat.Vecs[0], r.TableID, false, mp,
 	); err != nil {
@@ -127,9 +134,6 @@ func (r *TableRange) AppendTo(bat *batch.Batch, mp *mpool.MPool) (err error) {
 	if err = vector.AppendFixed[types.Rowid](
 		bat.Vecs[3], r.End, false, mp,
 	); err != nil {
-		return
-	}
-	if err = vector.AppendBytes(bat.Vecs[4], r.ObjectStats[:], false, mp); err != nil {
 		return
 	}
 	bat.AddRowCount(1)
@@ -329,7 +333,12 @@ func CollectTableRangesFromFile(
 ) (err error) {
 	var (
 		activeRange TableRange
+		ranges      int
 	)
+	appendRange := func() error {
+		ranges++
+		return activeRange.appendWithoutStats(data, mp)
+	}
 	if err = ForEachFile(
 		ctx,
 		obj,
@@ -351,7 +360,7 @@ func CollectTableRangesFromFile(
 				} else {
 					// different table id, object type
 					// 1. save the active range to data
-					if err = activeRange.AppendTo(data, mp); err != nil {
+					if err = appendRange(); err != nil {
 						return err
 					}
 
@@ -367,7 +376,7 @@ func CollectTableRangesFromFile(
 		},
 		func() error {
 			if !activeRange.IsEmpty() {
-				if err = activeRange.AppendTo(data, mp); err != nil {
+				if err = appendRange(); err != nil {
 					return err
 				}
 			}
@@ -378,5 +387,7 @@ func CollectTableRangesFromFile(
 	); err != nil {
 		return
 	}
-	return
+	// All ranges share one copy of the statistics of their file. With a copy for
+	// each, a few ten million tables would exceed the 4 GiB of a varlena area.
+	return vector.AppendMultiBytes(data.Vecs[MetaAttr_ObjectStats_Idx], obj[:], false, ranges, mp)
 }

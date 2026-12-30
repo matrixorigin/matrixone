@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"go.uber.org/zap"
 )
@@ -86,9 +87,24 @@ func (collector *BaseCollector_V2) OrphanData() *CheckpointData_V2 {
 	collector.data = nil
 	return data
 }
+
+// Collect deletes the files that it wrote if it fails.
 func (collector *BaseCollector_V2) Collect(c *catalog.Catalog) (err error) {
-	err = c.RecurLoop(collector)
-	return
+	return collector.cleanupIfFailed(c.RecurLoop(collector))
+}
+
+// CollectTables is Collect for a range in which only these tables changed.
+func (collector *BaseCollector_V2) CollectTables(c *catalog.Catalog, tables *model.Tree) error {
+	return collector.cleanupIfFailed(c.VisitTables(tables, collector))
+}
+
+func (collector *BaseCollector_V2) cleanupIfFailed(err error) error {
+	if err != nil {
+		if cleanupErr := deletePersistedCheckpointObjects(context.Background(), collector.data.sinker); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+	}
+	return err
 }
 
 func (collector *BaseCollector_V2) visitObject(entry *catalog.ObjectEntry) error {
@@ -111,7 +127,9 @@ func (collector *BaseCollector_V2) visitObject(entry *catalog.ObjectEntry) error
 			return err
 		}
 		if collector.data.batch.Size() >= collector.objectSize || collector.data.batch.RowCount() >= DefaultCheckpointBlockRows {
-			collector.data.sinker.Write(context.Background(), collector.data.batch)
+			if err := collector.data.sinker.Write(context.Background(), collector.data.batch); err != nil {
+				return err
+			}
 			collector.data.batch.CleanOnlyData()
 		}
 		return nil

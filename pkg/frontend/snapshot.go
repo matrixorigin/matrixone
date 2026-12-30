@@ -1817,6 +1817,14 @@ func restoreToDatabaseOrTable(
 		return
 	}
 	restoreToTbl := tblName != ""
+	// Only a database-level branch must regain live lineage. Ordinary
+	// databases may contain table branches with separate PICK history.
+	if !restoreToTbl && restoreAccount == toAccountId && definition.databaseType == catalog.SystemDBTypeDataBranch &&
+		ctx.Value(tree.CloneLevelCtxKey{}) == tree.RestoreCloneLevelDatabase {
+		if history, ok := ctx.Value(restoreBranchHistoryKey{}).(*restoreBranchHistory); ok {
+			history.branchDatabase = dbName
+		}
+	}
 
 	// if restore to table, check if the db is sub db
 	isSubDb, err = checkDbWhetherSub(toCtx, createDbSql)
@@ -2518,6 +2526,11 @@ func recreateTable(
 	getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
 	if err = recordRestoredBranchOrigin(ctx, bh, toAccountId, tblInfo.dbName, tblInfo.tblName, receipt); err != nil {
 		return err
+	}
+	if receipt != nil && curAccountId == toAccountId && ctx.Value(tree.CloneLevelCtxKey{}) == tree.RestoreCloneLevelDatabase {
+		if err := restoreDatabaseBranchLineage(ctx, bh, receipt.SourcePhysicalID, snapshotTs, toAccountId, tblInfo); err != nil {
+			return err
+		}
 	}
 	if err := repairRestoredIcebergCatalogSchema(ctx, bh, tblInfo); err != nil {
 		return err
@@ -3770,6 +3783,107 @@ func mergeFkDeps(dst, src map[string][]string) {
 	}
 }
 
+// takeSubscriptionViews partitions one account's views. Follow reverse edges
+// once, including cross-database chains. The usual restore sort and DDL checks
+// still run on each partition with the original source snapshot.
+func takeSubscriptionViews(
+	ctx context.Context,
+	views map[string]*tableInfo,
+	subDBs map[string]*subDbRestoreRecord,
+	lower int64,
+) map[string]*tableInfo {
+	subscriptions := make(map[string]bool, len(subDBs))
+	for _, db := range subDBs {
+		subscriptions[tree.NewCStr(db.dbName, lower).Compare()] = true
+	}
+	dependents := make(map[string][]string)
+	deferred := make(map[string]*tableInfo)
+	var queue []string
+	move := func(key string) {
+		if v := views[key]; v != nil {
+			delete(views, key)
+			deferred[key] = v
+			queue = append(queue, cloneDatabaseObjectKey(v.dbName, v.tblName, lower))
+		}
+	}
+	for key, v := range views {
+		add := func(db, name string) {
+			if subscriptions[tree.NewCStr(db, lower).Compare()] {
+				move(key)
+				return
+			}
+			dep := cloneDatabaseObjectKey(db, name, lower)
+			dependents[dep] = append(dependents[dep], key)
+		}
+		var data plan.ViewData
+		if v.viewDef != "" && json.Unmarshal([]byte(v.viewDef), &data) != nil {
+			// Leave malformed definitions to the existing restore checks.
+			continue
+		}
+		if len(data.Dependencies) > 0 {
+			for _, dep := range data.Dependencies {
+				if dep.SubscriptionName != "" {
+					add(dep.SubscriptionName, dep.RelationName)
+				} else {
+					add(dep.DatabaseName, dep.RelationName)
+				}
+			}
+			continue
+		}
+		// Older definitions lack bound dependencies. Use the SQL walker
+		// with the original default database and SQL mode. This is only
+		// scheduling, so do not impose publication restrictions on views.
+		data.Stmt = v.createSql
+		if refs, err := collectViewRelationRefs(ctx, &data, v.dbName, v.tblName, lower, nil); err == nil {
+			for _, ref := range refs {
+				add(ref.database, ref.relation)
+			}
+		}
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, key := range dependents[queue[i]] {
+			move(key)
+		}
+	}
+	return deferred
+}
+
+// Recreating a missing account commits separately from object replay.
+// A subscriber view bound to the lost account cannot be admitted against
+// its replacement. Reject this combination before any account is changed.
+// Do not restrict ordinary views or accounts that only subscribe.
+func preflightRecreatedSubscriber(ctx context.Context, bh BackgroundExec, ts int64, source uint32) error {
+	sourceCtx := defines.AttachAccountId(ctx, source)
+	sql := fmt.Sprintf(
+		"select reldatabase, relname, viewdef from mo_catalog.mo_tables {MO_TS = %d} where account_id = %d and relkind = %s and viewdef like %s",
+		ts, source, quoteSQLStringLiteral(catalog.SystemViewRel), quoteSQLStringLiteral(`%"subscription_name"%`))
+	rows, err := getStringColsList(sourceCtx, bh, sql, 0, 1, 2)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var def plan.ViewData
+		if err := json.Unmarshal([]byte(row[2]), &def); err != nil {
+			return err
+		}
+		for _, dep := range def.Dependencies {
+			if dep.SubscriptionName != "" {
+				return moerr.NewNotSupportedf(ctx,
+					"cluster restore cannot rebind view %s.%s over subscription %s after subscriber account %d was removed",
+					row[0], row[1], dep.SubscriptionName, source)
+			}
+		}
+	}
+	return nil
+}
+
+// clusterSubscriptionRestore collects work whose prerequisites can span
+// accounts. Each replay uses the original account's restore ownership context.
+type clusterSubscriptionRestore struct {
+	databases   []*subDbRestoreRecord
+	replayViews []func() error
+}
+
 func restoreToCluster(ctx context.Context,
 	ses *Session,
 	bh BackgroundExec,
@@ -3779,9 +3893,8 @@ func restoreToCluster(ctx context.Context,
 ) (err error) {
 	getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to restore cluster, restore timestamp: %d", snapshotName, snapshotTs))
 
-	subDbToRestore := make(map[string]*subDbRestoreRecord)
+	var subscriptions clusterSubscriptionRestore
 	catalogRestores := make([]catalogRestoreAccountPair, 0)
-	var isRestoreToCluster bool
 	var isNeedToCleanToDatabase bool
 	// drop account which not in snapshot
 	var currentExistsAccount []accountRecord
@@ -3805,6 +3918,11 @@ func restoreToCluster(ctx context.Context,
 	for _, account := range pastExistsAccount {
 		accountID := uint32(account.accountId)
 		targetID, exists := currentIDs[account.accountName]
+		if !exists || targetID != accountID {
+			if err = preflightRecreatedSubscriber(ctx, bh, snapshotTs, accountID); err != nil {
+				return err
+			}
+		}
 		if err = preflightRestoreAccountMetadata(ctx, bh, snapshotTs, accountID, targetID, exists); err != nil {
 			return err
 		}
@@ -3879,7 +3997,6 @@ func restoreToCluster(ctx context.Context,
 	// get restore accounts exists in snapshot
 	// restore to each account
 	for _, account := range toRestoreAccount {
-		isRestoreToCluster = true
 		isNeedToCleanToDatabase = true
 		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] cluster restore start to restore account: %v, account id: %d", snapshotName, account.accountName, account.accountId))
 		// the account id may change
@@ -3889,7 +4006,7 @@ func restoreToCluster(ctx context.Context,
 			return err
 		}
 
-		if err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, account, uint64(newAccountId), subDbToRestore, isRestoreToCluster, isNeedToCleanToDatabase); err != nil {
+		if err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, account, uint64(newAccountId), &subscriptions, isNeedToCleanToDatabase); err != nil {
 			return err
 		}
 		catalogRestores = append(catalogRestores, catalogRestoreAccountPair{
@@ -3911,11 +4028,10 @@ func restoreToCluster(ctx context.Context,
 			return err
 		}
 
-		isRestoreToCluster = true
 		isNeedToCleanToDatabase = false
 
 		// 2.0 restore droped account to new account
-		err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, account, uint64(newAccountId), subDbToRestore, isRestoreToCluster, isNeedToCleanToDatabase)
+		err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, account, uint64(newAccountId), &subscriptions, isNeedToCleanToDatabase)
 		if err != nil {
 			return err
 		}
@@ -3931,10 +4047,7 @@ func restoreToCluster(ctx context.Context,
 	// IDs can be rebound to every restored target object, including subscriptions.
 	// The restored subscription databases depend on publication catalog rows,
 	// but their database-name locks must be acquired before publication admission.
-	subDBs := make([]*subDbRestoreRecord, 0, len(subDbToRestore))
-	for _, subDB := range subDbToRestore {
-		subDBs = append(subDBs, subDB)
-	}
+	subDBs := subscriptions.databases
 	slices.SortFunc(subDBs, func(a, b *subDbRestoreRecord) int {
 		if a.targetAccount < b.targetAccount {
 			return -1
@@ -3954,6 +4067,11 @@ func restoreToCluster(ctx context.Context,
 	}
 	for _, subDb := range subDBs {
 		if err = restoreToSubDb(ctx, ses.GetService(), bh, snapshotName, subDb); err != nil {
+			return err
+		}
+	}
+	for _, replay := range subscriptions.replayViews {
+		if err = replay(); err != nil {
 			return err
 		}
 	}
@@ -3992,7 +4110,6 @@ func restoreToAccountUsingCluster(
 	getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to restore account using cluster snapshot: %v, restore timestamp: %d", snapshotName, srcAccount, snapshotTs))
 
 	var toAccountId uint32
-	isRestoreToCluster := false
 
 	// get account id
 	var ar *accountRecord
@@ -4025,7 +4142,7 @@ func restoreToAccountUsingCluster(
 		}
 	}
 
-	err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, *ar, uint64(toAccountId), nil, isRestoreToCluster, isNeedToCleanToDatabase)
+	err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, *ar, uint64(toAccountId), nil, isNeedToCleanToDatabase)
 	if err != nil {
 		return err
 	}
@@ -4273,8 +4390,7 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	snapshotTs int64,
 	account accountRecord,
 	toAccountId uint64,
-	subDbToRestore map[string]*subDbRestoreRecord,
-	isRestoreCluster bool,
+	subscriptions *clusterSubscriptionRestore,
 	isNeedToCleanToDatabase bool,
 ) (err error) {
 
@@ -4292,6 +4408,11 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 	}
 	ctx = ownershipCtx
 
+	isRestoreCluster := subscriptions != nil
+	var subDbToRestore map[string]*subDbRestoreRecord
+	if isRestoreCluster {
+		subDbToRestore = make(map[string]*subDbRestoreRecord)
+	}
 	var accountPubs []*pubsub.PubInfo
 	if !isRestoreCluster {
 		accountPubs, err = prepareAccountPublicationRestore(ctx, bh, uint32(fromAccount), uint32(toAccountId), snapshotTs)
@@ -4386,6 +4507,22 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 		return err
 	}
 
+	// Keep ordinary views available for publication validation. A local
+	// view over a subscription (and views above it) must wait for CREATE
+	// DATABASE ... FROM ... PUBLICATION, even if its publisher is restored first.
+	if len(subDbToRestore) > 0 {
+		for _, db := range subDbToRestore {
+			subscriptions.databases = append(subscriptions.databases, db)
+		}
+		if len(viewMap) > 0 {
+			deferred := takeSubscriptionViews(ctx, viewMap, subDbToRestore, ses.GetTxnCompileCtx().GetLowerCaseTableNames())
+			if len(deferred) > 0 {
+				subscriptions.replayViews = append(subscriptions.replayViews, func() error {
+					return restoreViewsFromTS(ctx, ses, bh, snapshotTs, uint32(fromAccount), uint32(toAccountId), deferred, account.accountName)
+				})
+			}
+		}
+	}
 	if len(viewMap) > 0 {
 		if err = restoreViewsFromTS(
 			ctx,

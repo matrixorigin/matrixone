@@ -126,3 +126,32 @@ SELECT * FROM employees;
 
 drop table employees;
 drop table projects;
+
+-- SET and INSERT share array insertion for missing indexes (#36450, #36449).
+SELECT JSON_SET('null', '$[1]', 7) AS s, JSON_INSERT('null', '$[1]', 7) AS i;
+SELECT JSON_SET('null', '$[3]', 7, '$[1]', 8) AS s, JSON_INSERT('null', '$[0]', 7, '$[1]', 8) AS i;
+SELECT JSON_SET('[1,2]', '$[last-2]', 7, '$[1]', 8) AS s, JSON_INSERT('[1,2]', '$[last-2]', 7, '$[1]', 8) AS i;
+SELECT JSON_SET('{}', '$.a[1]', 7) AS s, JSON_INSERT('{}', '$.a[1]', 7) AS i, JSON_SET(NULL, '$[1]', 7) IS NULL AS sql_null;
+SELECT JSON_INSERT('null', '$[*]', 7);
+DROP TABLE IF EXISTS json_modify_index;
+CREATE TABLE json_modify_index (id INT PRIMARY KEY, j JSON NOT NULL, original_doc JSON);
+INSERT INTO json_modify_index (id, j) VALUES (1, '{"a":null}'), (2, '{"a":[1,2]}'), (3, '{"a":4}'), (4, '{"a":[]}');
+-- mo-tester negotiates CLIENT_FOUND_ROWS. Compare stored values to count changed rows.
+UPDATE json_modify_index SET original_doc = j;
+UPDATE json_modify_index SET j = JSON_SET(j, '$.a[1]', 7);
+SELECT COUNT(*) AS set_rows FROM json_modify_index WHERE j <> original_doc;
+SELECT id, j FROM json_modify_index ORDER BY id;
+UPDATE json_modify_index SET j = original_doc;
+UPDATE json_modify_index SET j = JSON_INSERT(j, '$.a[1]', 7);
+SELECT COUNT(*) AS insert_rows FROM json_modify_index WHERE j <> original_doc;
+SELECT id, j FROM json_modify_index ORDER BY id;
+UPDATE json_modify_index SET j = JSON_SET(original_doc, '$.a[last-2]', 7);
+SELECT id, j, JSON_INSERT(original_doc, '$.a[last-2]', 7) AS i FROM json_modify_index ORDER BY id;
+-- On a scalar, intermediate [0] resolves to the scalar and [1] has no match (#36451).
+SELECT JSON_SET('3', '$[0][1]', 7) AS s, JSON_INSERT('3', '$[0][1]', 7) AS i;
+SELECT JSON_SET('3', '$[1][1]', 7) AS s, JSON_INSERT('3', '$[1][1]', 7) AS i;
+INSERT INTO json_modify_index (id, j) VALUES (5, '3'), (6, '3');
+UPDATE json_modify_index SET j = JSON_SET(j, '$[0][1]', 7) WHERE id = 5;
+UPDATE json_modify_index SET j = JSON_INSERT(j, '$[0][1]', 7) WHERE id = 6;
+SELECT id, j FROM json_modify_index WHERE id IN (5, 6) ORDER BY id;
+DROP TABLE json_modify_index;

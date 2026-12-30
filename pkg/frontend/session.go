@@ -190,6 +190,9 @@ const (
 
 type Session struct {
 	feSessionImpl
+	// The authenticated tenant remains the owner of the connection.
+	executionAccount       atomic.Pointer[executionAccount]
+	accountRollbackPending atomic.Bool
 
 	logger     *log.MOLogger
 	logLevel   zapcore.Level
@@ -640,6 +643,33 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 	replayable bool,
 	runtimeDomains ...types.RuntimeStringDomain,
 ) error {
+	key := strings.ToLower(name)
+	ses.mu.Lock()
+	variable, err := newUserDefinedVar(value, sql, isBin, typ, replayable, ses.userDefinedVars[key], runtimeDomains...)
+	if err == nil {
+		ses.userDefinedVars[key] = variable
+	}
+	ses.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	// User-variable references are typed at bind time. A later assignment can
+	// change that type, so cached plans containing @vars must be rebound.
+	ses.cleanCache()
+	return nil
+}
+
+// newUserDefinedVar computes the value and its complete assignment history
+// without changing the session. Single and multi-assignment SET share it.
+func newUserDefinedVar(
+	value interface{},
+	sql string,
+	isBin bool,
+	typ plan.Type,
+	replayable bool,
+	previous *UserDefinedVar,
+	runtimeDomains ...types.RuntimeStringDomain,
+) (*UserDefinedVar, error) {
 	if typ.Id == 0 {
 		typ = inferUserDefinedVarType(value)
 	}
@@ -653,12 +683,9 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 	if len(runtimeDomains) > 0 {
 		runtimeDomain = runtimeDomains[0]
 		if !runtimeDomain.Valid() {
-			return moerr.NewInvalidInputNoCtxf("invalid user-variable runtime string domain %d", runtimeDomain)
+			return nil, moerr.NewInvalidInputNoCtxf("invalid user-variable runtime string domain %d", runtimeDomain)
 		}
 	}
-	ses.mu.Lock()
-	key := strings.ToLower(name)
-	previous := ses.userDefinedVars[key]
 	if previous != nil && !previous.Replayable {
 		replayable = false
 	}
@@ -679,7 +706,7 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 			replayable = false
 		}
 	}
-	ses.userDefinedVars[key] = &UserDefinedVar{
+	return &UserDefinedVar{
 		Value:               value,
 		Sql:                 sql,
 		IsBin:               isBin,
@@ -687,12 +714,7 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 		RegexpStringResult:  regexpStringResult,
 		RuntimeStringDomain: runtimeDomain,
 		Replayable:          replayable,
-	}
-	ses.mu.Unlock()
-	// User-variable references are typed at bind time. A later assignment can
-	// change that type, so cached plans containing @vars must be rebound.
-	ses.cleanCache()
-	return nil
+	}, nil
 }
 
 func (ses *Session) markMigrationSystemVarReplayable(name string, replayable bool) {
@@ -2147,6 +2169,9 @@ func (ses *Session) takeTempTables() ([]sessionTempTable, *TenantInfo) {
 	ses.mu.Unlock()
 	if tenant != nil {
 		tenant = tenant.Copy()
+		if a := ses.executionAccount.Load(); a != nil {
+			tenant.TenantID, tenant.Tenant = a.id, a.name
+		}
 	}
 	return tempTables, tenant
 }
@@ -3183,6 +3208,9 @@ func (ses *Session) GetCmd() CommandType {
 //
 // With stmt = nil, should be only called in TxnHandler.NewTxn, TxnHandler.CommitTxn, TxnHandler.RollbackTxn
 func (ses *Session) GetTenantNameWithStmt(stmt tree.Statement) string {
+	if a := ses.executionAccount.Load(); a != nil {
+		return a.name
+	}
 	tenant := sysAccountName
 	if ses.GetTenantInfo() != nil && (stmt == nil || !IsPrepareStatement(stmt)) {
 		tenant = ses.GetTenantInfo().GetTenant()
@@ -3819,6 +3847,10 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 	}
 
 	tenant.SetTenantID(uint32(tenantID))
+	if eng := sessionCatalogEngine(ses); eng != nil {
+		// The tables that the rest of this function reads.
+		eng.PrefetchCatalogTables(ctx, uint32(tenantID), "mo_user", "mo_role", "mo_user_grant", "mo_mysql_compatibility_mode")
+	}
 	ses.timestampMap[TSCheckTenantEnd] = time.Now()
 	v2.CheckTenantDurationHistogram.Observe(ses.timestampMap[TSCheckTenantEnd].Sub(ses.timestampMap[TSCheckTenantStart]).Seconds())
 
@@ -4482,6 +4514,9 @@ func (ses *Session) resetWith(ctx context.Context, prev *Session, beforeClose fu
 	// update information in the new session.
 	ses.tenant = prev.tenant.Copy()
 	ses.accountId = prev.accountId
+	if prev.executionAccount.Load() != nil {
+		ses.accountId = sysAccountID
+	}
 	ses.label = make(map[string]string, len(prev.label))
 	for k, v := range prev.label {
 		ses.label[k] = v

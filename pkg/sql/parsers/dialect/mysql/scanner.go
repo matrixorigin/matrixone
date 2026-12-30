@@ -1389,6 +1389,32 @@ func toLowerASCII(value string) string {
 	return value
 }
 
+// IdentifierNeedsQuoting preserves the historical spelling of ordinary
+// column references, including nonreserved keywords such as value.
+func IdentifierNeedsQuoting(name string) bool {
+	if name == "" || name[0] == '$' || !isLetter(uint16(name[0])) {
+		return true
+	}
+	for i := 1; i < len(name); i++ {
+		ch := uint16(name[i])
+		if !isLetter(ch) && !isDigit(ch) {
+			return true
+		}
+	}
+	token, found := keywords[toLowerASCII(name)]
+	if isSQLModeSensitiveFunctionName(name) {
+		return true
+	}
+	if !found || token == ID {
+		return false
+	}
+	// A contextual keyword can scan as an identifier only at end of input.
+	scanner := NewScanner(dialect.MYSQL, name)
+	defer PutScanner(scanner)
+	kind, _ := scanner.Scan()
+	return kind == ID || !keywordIsColumnName(name)
+}
+
 func isLetter(ch uint16) bool {
 	return 'a' <= ch && ch <= 'z' || 'A' <= ch && ch <= 'Z' || ch == '_' || ch == '$'
 }

@@ -39,13 +39,19 @@ func (item *TableItem) BuildEngineDefs() ([]engine.TableDef, error) {
 
 // ConstraintBytes returns a private copy of the original constraint stream.
 func (item *TableItem) ConstraintBytes() []byte {
+	return append([]byte(nil), item.constraintBytes()...)
+}
+
+// constraintBytes returns the original constraint stream. The schema owns it once
+// there is one.
+func (item *TableItem) constraintBytes() []byte {
 	if item.ref != nil {
-		return append([]byte(nil), item.ref.constraint.raw...)
+		return item.ref.constraint.raw
 	}
 	if item.schema != nil {
-		return append([]byte(nil), item.schema.constraint.raw...)
+		return item.schema.constraint.raw
 	}
-	return append([]byte(nil), item.Constraint...)
+	return item.Constraint
 }
 
 // SchemaSource holds only the immutable schema of one catalog version.

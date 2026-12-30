@@ -690,7 +690,7 @@ func TestExecBackupWithBaseTS(t *testing.T) {
 				t.Logf("Expected panic in execBackup: %v", r)
 			}
 		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, ts, "full", nil, nil, backupFileCopier{})
+		err = execBackup(ctx, noCatalogPITR(), "", srcFs, dstFs, names, 1, ts, "full", nil, nil, backupFileCopier{})
 		_ = err
 	}()
 }
@@ -735,7 +735,7 @@ func TestExecBackupWithEmptyBaseTS(t *testing.T) {
 				t.Logf("Expected panic in execBackup: %v", r)
 			}
 		}()
-		err = execBackup(ctx, "", srcFs, dstFs, names, 1, emptyTS, "full", nil, nil, backupFileCopier{})
+		err = execBackup(ctx, noCatalogPITR(), "", srcFs, dstFs, names, 1, emptyTS, "full", nil, nil, backupFileCopier{})
 		_ = err
 	}()
 }

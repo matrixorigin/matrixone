@@ -31,9 +31,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -151,26 +153,26 @@ func TestTryGetChangedListFromTableIDBatchReadsCompleteIndex(t *testing.T) {
 	require.Equal(t, start, historyStart)
 	require.Equal(t, end, historyEnd)
 
-	acceptAll := func([]uint64, uint64, types.TS, types.TS) bool { return true }
-	_, _, _, _, ok := tryGetChangedListFromTableIDBatch(
+	acceptAll := func(uint64, types.TS, types.TS) bool { return true }
+	_, _, ok := tryGetChangedListFromTableIDBatch(
 		context.Background(), start.Prev(), end, locations, h.Handle, acceptAll,
 	)
 	require.False(t, ok, "an index must not be trusted before its declared history range")
-	_, _, _, _, ok = tryGetChangedListFromTableIDBatch(
+	_, _, ok = tryGetChangedListFromTableIDBatch(
 		context.Background(), start, end.Next(), locations, h.Handle, acceptAll,
 	)
 	require.False(t, ok, "an index must not be trusted past its declared history range")
 
-	accIDs, dbIDs, tableIDs, oldest, ok := tryGetChangedListFromTableIDBatch(
+	tables, oldest, ok := tryGetChangedListFromTableIDBatch(
 		context.Background(), start, end, locations, h.Handle, acceptAll,
 	)
 	require.True(t, ok)
 	require.Equal(t, start, oldest)
-	require.Len(t, accIDs, rowCount)
-	require.Len(t, dbIDs, rowCount)
-	require.Len(t, tableIDs, rowCount)
-	require.Equal(t, uint64(1000), tableIDs[0])
-	require.Equal(t, uint64(1000+rowCount-1), tableIDs[rowCount-1])
+	require.Len(t, tables.accIds, rowCount)
+	require.Len(t, tables.dbIds, rowCount)
+	require.Len(t, tables.tblIds, rowCount)
+	require.Equal(t, uint64(1000), tables.tblIds[0])
+	require.Equal(t, uint64(1000+rowCount-1), tables.tblIds[rowCount-1])
 }
 
 func TestTableIDRangeIntersectsWindow(t *testing.T) {
@@ -274,13 +276,13 @@ func TestGetChangedListFromCheckpointsPropagatesDataReadError(t *testing.T) {
 		failPath:    reader.GetLocations()[0].Name().UnsafeString(),
 	}
 
-	_, _, _, _, err = getChangedListFromCheckpoints(
+	_, _, err = getChangedListFromCheckpoints(
 		ctx,
 		types.BuildTS(1, 0),
 		types.BuildTS(3, 0),
 		h.Handle,
-		func([]uint64, uint64, types.TS) bool { return true },
-		func([]uint64, uint64, types.TS, types.TS) bool { return false },
+		func(uint64, types.TS) bool { return true },
+		func(uint64, types.TS, types.TS) bool { return false },
 	)
 	require.ErrorContains(t, err, "checkpoint data read failure")
 }
@@ -462,4 +464,93 @@ func TestHandleBackupProtectionOwnership(t *testing.T) {
 	require.Error(t, send(cmd_util.RenewBackupProtection, "", owner))
 	_, _, active = cleaner.GetBackupProtection()
 	require.False(t, active)
+}
+
+type manualGCFlusher struct {
+	checkpoint.Flusher
+	calls []types.TS
+	err   error
+}
+
+func (f *manualGCFlusher) ForceFlush(_ context.Context, ts types.TS) error {
+	f.calls = append(f.calls, ts)
+	return f.err
+}
+
+func TestManualGCUsesMinActiveSnapshot(t *testing.T) {
+	ctx := t.Context()
+	oldest := types.BuildTS(time.Now().Add(-time.Second).UnixNano(), 17)
+	incomplete := errors.New("incomplete reader set")
+	flushErr := errors.New("checkpoint flush failed")
+	for _, tc := range []struct {
+		name string
+		ts   types.TS
+		err  error
+	}{
+		{"all idle", types.TS{}, nil},
+		{"partial result", oldest, incomplete},
+		{"oldest reader", oldest, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &manualGCFlusher{err: flushErr}
+			calls := 0
+			opts := &options.Options{MinActiveSnapshot: func(got context.Context) (types.TS, error) {
+				calls++
+				require.Equal(t, ctx, got)
+				return tc.ts, tc.err
+			}}
+			h := &Handle{db: &db.DB{Opts: opts, BGFlusher: f}}
+			resp := &api.TNStringResponse{}
+			_, err := h.HandleDiskCleaner(ctx, txn.TxnMeta{}, &cmd_util.DiskCleaner{Op: cmd_util.ForceGC}, resp)
+			require.Equal(t, 1, calls)
+			switch {
+			case tc.err != nil:
+				require.ErrorIs(t, err, tc.err)
+				require.Empty(t, f.calls)
+				require.Contains(t, resp.ReturnStr, incomplete.Error())
+			case tc.ts.IsEmpty():
+				require.NoError(t, err)
+				require.Empty(t, f.calls)
+				require.Equal(t, "OK", resp.ReturnStr)
+			default:
+				require.ErrorIs(t, err, flushErr)
+				require.Equal(t, []types.TS{oldest}, f.calls)
+			}
+		})
+	}
+	h := &Handle{db: &db.DB{Opts: &options.Options{}}}
+	_, err := h.HandleDiskCleaner(ctx, txn.TxnMeta{}, &cmd_util.DiskCleaner{Op: cmd_util.ForceGC}, &api.TNStringResponse{})
+	require.ErrorContains(t, err, "snapshot collector")
+}
+
+// Every account in the request gets an answer, so that the CN can cache it.
+func TestHandleStorageUsageAnswersEveryAccount(t *testing.T) {
+	ctx := context.Background()
+	h := mockTAEHandle(ctx, t, &options.Options{})
+	defer h.HandleClose(ctx)
+
+	const account = 7
+	schema := catalog.MockSchemaAll(3, 1)
+	data := testutils.MockSchemaBatch(schema, 10)
+	defer data.Close()
+	tx, err := h.db.StartTxn(nil)
+	require.NoError(t, err)
+	tx.BindAccessInfo(account, 0, 0)
+	database, err := testutil.CreateDatabase2(ctx, tx, "db")
+	require.NoError(t, err)
+	rel, err := testutil.CreateRelation2(ctx, tx, database, schema)
+	require.NoError(t, err)
+	require.NoError(t, rel.Append(ctx, data))
+	require.NoError(t, tx.Commit(ctx))
+	testutil.CompactBlocks(t, account, h.db, "db", schema, false)
+
+	var resp cmd_util.StorageUsageResp_V3
+	_, err = h.HandleStorageUsage(ctx, txn.TxnMeta{}, &cmd_util.StorageUsageReq{AccIds: []int64{account, 8}}, &resp)
+	require.NoError(t, err)
+	require.True(t, resp.Succeed)
+	require.Equal(t, []int64{account, 8}, resp.AccIds)
+	require.NotZero(t, resp.Sizes[0])
+	require.Zero(t, resp.Sizes[1])
+	require.Equal(t, []uint64{0, 0}, resp.SnapshotSizes)
+	require.Len(t, resp.ObjCnts, 2)
 }

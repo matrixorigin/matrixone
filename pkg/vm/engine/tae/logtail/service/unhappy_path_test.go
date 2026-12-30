@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -775,6 +776,40 @@ func TestStaleSubscriptionGenerationCannotCompleteNewAttempt(t *testing.T) {
 	require.Equal(t, 1, session.Active())
 }
 
+// The pull deadline belongs to the collector. Its expiry must still leave
+// the live transport able to tell the CN that its subscription failed.
+func TestSubscriptionPullTimeoutNotifiesLiveSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		released := 0
+		server := newUnitLogtailServerWithStart(t, &controlledLogtailer{
+			tableFn: func(ctx context.Context, _ api.TableID, _, _ timestamp.Timestamp) (logtail.TableLogtail, func(), error) {
+				<-ctx.Done()
+				return logtail.TableLogtail{}, func() { released++ }, ctx.Err()
+			},
+		}, false)
+		transport := newCaptureSession()
+		session := server.ssmgr.GetSession(
+			server.rootCtx, server.logger, server.pool.responses, server,
+			newCaptureStream(transport), time.Second, time.Second, time.Hour, time.Hour,
+		)
+		table := mockTable(1, 2, 3)
+		id := MarshalTableID(&table)
+		_, generation := session.RegisterWithGeneration(id, table)
+		_, err := server.getSubLogtailPhase(server.rootCtx, subscription{
+			timeout: time.Second, tableID: id, generation: generation,
+			req: &logtail.SubscribeRequest{Table: &table}, session: session,
+		}, timestamp.Timestamp{}, timestamp.Timestamp{PhysicalTime: 1})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 1, released)
+		require.NoError(t, session.sessionCtx.Err())
+		require.Equal(t, TableNotFound, session.Unregister(id))
+		response := receiveCapturedLogtailResponse(t, transport).GetError()
+		require.NotNil(t, response)
+		require.Equal(t, &table, response.Table)
+		require.Contains(t, response.Status.Message, context.DeadlineExceeded.Error())
+	})
+}
+
 func TestStaleSubscriptionFailureCannotCancelNewAttempt(t *testing.T) {
 	server := newUnitLogtailServer(t, &controlledLogtailer{
 		tableFn: func(context.Context, api.TableID, timestamp.Timestamp, timestamp.Timestamp) (logtail.TableLogtail, func(), error) {
@@ -805,6 +840,11 @@ func TestStaleSubscriptionFailureCannotCancelNewAttempt(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, TableOnSubscription, session.Tables()[id],
 		"a late failure from the old attempt must preserve the new attempt")
+	// A later response on the same FIFO must arrive first. An old error
+	// carries only the table ID, so the CN would assign it to the new pull.
+	require.NoError(t, session.TrySendReadBarrierResponse(t.Context(), 7, timestamp.Timestamp{}))
+	require.NotNil(t, receiveCapturedLogtailResponse(t, transport).GetReadBarrierResponse(),
+		"stale subscription failure reached the new attempt")
 	require.Equal(t, TableOnSubscription, session.unregisterGeneration(id, second))
 	require.Equal(t, TableNotFound, session.Unregister(id))
 }
@@ -830,6 +870,56 @@ func TestCancelledSubscriptionRequestDoesNotRemainRegistered(t *testing.T) {
 	)
 	t.Cleanup(session.PostClean)
 	require.Equal(t, TableNotFound, session.Unregister(MarshalTableID(&table)))
+}
+
+// All requests of a CN come from one connection, so it must go on as soon as the
+// full queue has room.
+func TestSubscriptionWaitsOnlyWhileQueueIsFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := newUnitLogtailServerWithStart(t, &controlledLogtailer{}, false)
+		stream := newCaptureStream(newCaptureSession())
+		// The deadline ends the test if the request hangs. It is in the clock of the
+		// bubble, so it costs no time.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		var running sync.WaitGroup
+		defer func() {
+			cancel()
+			joined := make(chan struct{})
+			go func() {
+				running.Wait()
+				close(joined)
+			}()
+			select {
+			case <-joined:
+			case <-time.After(time.Minute):
+				t.Error("the request or the worker ignores its canceled context")
+			}
+		}()
+		subscribe := func(id uint64) error {
+			table := mockTable(1, id, 1)
+			return server.onSubscription(ctx, stream, &logtail.SubscribeRequest{Table: &table})
+		}
+		next := uint64(1)
+		for ; len(server.subReqChan) < cap(server.subReqChan); next++ {
+			require.NoError(t, subscribe(next))
+		}
+
+		// The clock stands still while a goroutine can run. So the time below is
+		// exactly 0 if the signal wakes the request, and 1 s if the ticker does.
+		start := time.Now()
+		done := make(chan error, 1)
+		running.Go(func() { done <- subscribe(next) })
+		synctest.Wait()
+		require.Empty(t, done, "it must wait for room in the queue")
+		running.Go(func() { server.logtailPullWorker(ctx) })
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			require.Fail(t, "the request did not end")
+		}
+		require.Zero(t, time.Since(start), "it waited for the ticker")
+	})
 }
 
 func TestConcurrentSubscriptionGenerationLifecycle(t *testing.T) {

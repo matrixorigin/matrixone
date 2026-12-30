@@ -1029,6 +1029,8 @@ func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
 		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
 }
 
+const maxFallbackRangeWait = time.Second
+
 // Read reads the entries of vector, and fails before it reads any, with their
 // ReadCloserForRead outputs emptied, when more of them stream than the limit of
 // openStreams. A read that fails, or ends without returning, closes the streams it gave
@@ -1428,7 +1430,7 @@ read_disk_cache:
 			LogEvent(ctx, str_ioMerger_Merge_end)
 		} else {
 			LogEvent(ctx, str_ioMerger_Merge_wait)
-			// A full-object read does not wait for the one that holds its merge.
+			// Recheck the disk cache before deciding whether to wait for a whole-object fill.
 			var completed bool
 			var waitErr error
 			if !mergeKey.FullObject {
@@ -1447,7 +1449,9 @@ read_disk_cache:
 			}
 			if !completed && mergeKey.FullObject {
 				logicalBytes, spanBytes, expensive := vector.expensiveMinimalRangeRead()
-				if mergeKey.CacheFill && expensive {
+				if expensive {
+					// Give the whole-object fill a short chance to publish before
+					// reading the missing entries separately.
 					LogEvent(ctx, str_ioMerger_Merge_wait_expensive_range,
 						logicalBytes, spanBytes)
 					waitStart := time.Now()
@@ -1455,7 +1459,7 @@ read_disk_cache:
 						ctx,
 						mergeKey,
 						generation,
-						maxIOWaitDuration,
+						min(shortIOWaitDuration, maxIOWaitDuration),
 					)
 					waitTime := time.Since(waitStart)
 					stats.AddS3FSReadIOMergerTimeConsumption(waitTime)
@@ -1465,19 +1469,11 @@ read_disk_cache:
 					}
 					if !completed {
 						forcePerEntryRangeRead = true
-						if mayReadMemoryCache {
-							goto read_memory_cache
-						}
-						goto read_disk_cache
 					}
 					if mayReadMemoryCache {
 						goto read_memory_cache
 					}
 					goto read_disk_cache
-				}
-				if expensive {
-					forcePerEntryRangeRead = true
-					goto read_s3
 				}
 				forceMinimalRangeRead = true
 				if rangeKey, ok := s.singleEntryRangeMergeKey(vector); ok {
@@ -1497,7 +1493,7 @@ read_disk_cache:
 					} else {
 						LogEvent(ctx, str_ioMerger_Merge_wait)
 						completed, waitErr = waitForIOGeneration(
-							ctx, rangeKey, rangeGeneration, maxIOWaitDuration,
+							ctx, rangeKey, rangeGeneration, min(maxFallbackRangeWait, maxIOWaitDuration),
 						)
 						rangeMergeTime := time.Since(rangeMergeStart)
 						stats.AddS3FSReadIOMergerTimeConsumption(rangeMergeTime)
@@ -1512,6 +1508,16 @@ read_disk_cache:
 							}
 							goto read_disk_cache
 						}
+						// The range leader may still own a fill. Read the missing
+						// range directly so readFills cannot rejoin that same GET.
+						// Share the entries but keep the original policy for publication.
+						direct := *vector
+						direct.Policy = (direct.Policy | SkipDiskCache) &^ IndexFileObject
+						direct.indexTier = false
+						if err = s.readStorageWithStats(ctx, &direct, true, false, false); err != nil {
+							return err
+						}
+						return finishCacheUpdates()
 					}
 				}
 				goto read_s3
@@ -1711,10 +1717,27 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 		}
 		return err
 	}
+	// Only uncached TN data merges opt in. Read the first range normally:
+	// it establishes the offset past which a 416 means a short object.
+	pair := apart && vector.Policy == SkipAllCache|SplitExpensiveRanges &&
+		len(groups) >= 3 && s.SupportsReadCancellation()
 	validated := int64(math.MaxInt64)
-	for gi, g := range groups {
+	for gi := 0; gi < len(groups); gi++ {
+		g := groups[gi]
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if pair && gi+1 < len(groups) {
+			i, j := g.entries[0], groups[gi+1].entries[0]
+			if vector.Entries[i].Offset > validated {
+				if ok, err := s.tryMergeReadPair(ctx, vector, i, j); ok {
+					if err != nil {
+						return err
+					}
+					gi++
+					continue
+				}
+			}
 		}
 		if streams(g) && !grant.taken {
 			if err := grant.acquire(ctx, int64(len(groups)-gi)); err != nil {
@@ -1751,6 +1774,58 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 		}
 	}
 	return nil
+}
+
+// Limit speculation across all TN merges in this process, in addition to the
+// object server's normal request admission. Never wait for a lookahead slot.
+var mergeReadAhead = make(chan struct{}, 4)
+
+// tryMergeReadPair overlaps two already planned GETs. Only raw bytes for the
+// second range are fetched off-thread: decoders, destinations and errors must
+// still be processed in offset order. Neither range can lower validated.
+func (s *S3FS) tryMergeReadPair(ctx context.Context, v *IOVector, i, j int) (bool, error) {
+	a, b := &v.Entries[i], &v.Entries[j]
+	if a.streams() || b.streams() || a.Size <= 0 || b.Size <= 0 ||
+		b.Size > 1<<20 || b.Data != nil || b.readAtMost || b.Offset > math.MaxInt64-b.Size {
+		return false, nil
+	}
+	select {
+	case mergeReadAhead <- struct{}{}:
+	default:
+		return false, nil
+	}
+	defer func() { <-mergeReadAhead }()
+
+	next := IOVector{FilePath: v.FilePath, Policy: v.Policy,
+		Entries: []IOEntry{{Offset: b.Offset, Size: b.Size}}}
+	child, cancel := context.WithCancel(WithoutReadWaitTracking(ctx))
+	done := make(chan struct{})
+	var nextErr error
+	go func() {
+		defer close(done)
+		nextErr = s.read(child, &next, true, true)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	first := IOVector{FilePath: v.FilePath, Policy: v.Policy, Entries: v.Entries[i : i+1]}
+	if err := s.read(ctx, &first, true, true); err != nil {
+		return true, err
+	}
+	wait := ReadWaitTrackerFromContext(ctx)
+	start := wait.Start()
+	<-done
+	wait.Stop(start)
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	if nextErr != nil {
+		return true, nextErr
+	}
+	b.borrowData(next.Entries[0].Data)
+	return true, b.setCachedData(ctx, s)
 }
 
 // readStream reads the streamed entry of vector not done by streams of its bytes: one

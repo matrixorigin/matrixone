@@ -2185,25 +2185,22 @@ func (node *IndexOption) Format(ctx *FmtCtx) {
 		ctx.WriteString(node.ParserName)
 		ctx.WriteByte(' ')
 	}
-	if node.Comment != "" {
-		ctx.WriteString("comment ")
-		if ctx.singleQuoteString {
-			// Mirror the OP_TYPE serializer's owner semantics (issue #32211):
-			// escape the backslash-escape mode first so the consumer's
-			// backslash-aware ParseOne restores the exact comment bytes,
-			// then single-quote escaping.
-			value := node.Comment
-			if !ctx.NoBackslashEscape() {
-				value = FormatString(value)
-			}
-			ctx.WriteByte('\'')
-			ctx.WriteString(strings.ReplaceAll(value, "'", "''"))
-			ctx.WriteByte('\'')
+	// Procedure execution uses quoteString, while routine cloning uses
+	// singleQuoteString. Both reparse the SQL and require STRING tokens.
+	quoteStrings := ctx.quoteString || ctx.singleQuoteString
+	writeStringOption := func(keyword, value string) {
+		if value == "" {
+			return
+		}
+		ctx.WriteString(keyword)
+		if quoteStrings {
+			writeDecodedSQLString(ctx, value)
 		} else {
-			ctx.WriteString(node.Comment)
+			ctx.WriteString(value)
 		}
 		ctx.WriteByte(' ')
 	}
+	writeStringOption("comment ", node.Comment)
 	if node.AlgoParamList != 0 {
 		ctx.WriteString("LISTS ")
 		ctx.WriteString(strconv.FormatInt(node.AlgoParamList, 10))
@@ -2226,19 +2223,15 @@ func (node *IndexOption) Format(ctx *FmtCtx) {
 	}
 	if node.AlgoParamVectorOpType != "" {
 		ctx.WriteString("OP_TYPE ")
-		// OP_TYPE requires a STRING token regardless of the context's quoting
-		// options, including SQL reserialized for procedure execution.
-		value := node.AlgoParamVectorOpType
-		if !ctx.NoBackslashEscape() {
-			value = FormatString(value)
-		}
-		ctx.WriteByte('\'')
-		ctx.WriteString(strings.ReplaceAll(value, "'", "''"))
-		ctx.WriteByte('\'')
+		// OP_TYPE is quoted even in the default display format.
+		writeDecodedSQLString(ctx, node.AlgoParamVectorOpType)
 		ctx.WriteByte(' ')
 	}
 	if node.Visible != VISIBLE_TYPE_INVALID {
 		ctx.WriteString(node.Visible.ToString())
+		if quoteStrings {
+			ctx.WriteByte(' ')
+		}
 	}
 	if node.Async {
 		ctx.WriteString("ASYNC ")
@@ -2277,16 +2270,8 @@ func (node *IndexOption) Format(ctx *FmtCtx) {
 		ctx.WriteString(strconv.FormatInt(node.GraphDegree, 10))
 		ctx.WriteByte(' ')
 	}
-	if node.Quantization != "" {
-		ctx.WriteString("QUANTIZATION ")
-		ctx.WriteString(node.Quantization)
-		ctx.WriteByte(' ')
-	}
-	if node.DistributionMode != "" {
-		ctx.WriteString("DISTRIBUTION_MODE ")
-		ctx.WriteString(node.DistributionMode)
-		ctx.WriteByte(' ')
-	}
+	writeStringOption("QUANTIZATION ", node.Quantization)
+	writeStringOption("DISTRIBUTION_MODE ", node.DistributionMode)
 	if node.BitsPerCode != 0 {
 		ctx.WriteString("BITS_PER_CODE ")
 		ctx.WriteString(strconv.FormatInt(node.BitsPerCode, 10))
@@ -3241,7 +3226,7 @@ func writeCharacterSetName(ctx *FmtCtx, value string, origin CharsetNameOriginKi
 // SQL literal: backslashes are escaped in the standard mode and embedded
 // quotes are doubled, so the canonical catalog rel_createsql reparse restores
 // the exact decoded bytes. Options whose grammar stores an ALREADY-ESCAPED
-// representation (COMMENT escapes backslashes only and keeps doubled quotes)
+// representation (table COMMENT escapes backslashes only and keeps doubled quotes)
 // must not route through this helper.
 func writeDecodedSQLString(ctx *FmtCtx, value string) {
 	if !ctx.NoBackslashEscape() {

@@ -596,6 +596,15 @@ func (r *CheckpointReader) ComposeAt(ts types.TS) (*ComposedView, error) {
 			}
 			continue
 		}
+		// Without a global baseline, only a chain starting at zero can
+		// reconstruct tables unchanged throughout the retained suffix.
+		if !hasChain && !start.IsEmpty() {
+			return nil, moerr.NewInternalErrorf(
+				r.ctx,
+				"checkpoint chain cannot cover snapshot %s: no usable global checkpoint and first incremental starts at %s instead of zero",
+				ts.ToString(), start.ToString(),
+			)
+		}
 		tables, err := r.GetTables(e)
 		if err != nil {
 			if isDataFileNotFound(err) {

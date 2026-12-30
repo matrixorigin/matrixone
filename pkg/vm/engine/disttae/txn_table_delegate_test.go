@@ -33,7 +33,6 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/shard"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
-	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	txnpb "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
@@ -59,7 +58,6 @@ func TestRemotePKCheckReportsUnavailableSubstages(t *testing.T) {
 			origin := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 			op := txn.op.(*mock_frontend.MockTxnOperator)
 			op.EXPECT().Snapshot().Return(txnpb.CNTxnSnapshot{}, nil).AnyTimes()
-			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 			origin.remoteWorkspace = true
 			txn.proc.Base.TxnOperator = op
 			origin.proc.Store(txn.proc)
@@ -246,7 +244,6 @@ func TestRemoteStatsPreserveByteWidth(t *testing.T) {
 			origin := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 			op := txn.op.(*mock_frontend.MockTxnOperator)
 			op.EXPECT().Snapshot().Return(txnpb.CNTxnSnapshot{}, nil).AnyTimes()
-			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 			origin.remoteWorkspace = true
 			txn.proc.Base.TxnOperator = op
 			origin.proc.Store(txn.proc)
@@ -280,7 +277,6 @@ func TestRemoteStatsSampleVisibility(t *testing.T) {
 	origin := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	op := txn.op.(*mock_frontend.MockTxnOperator)
 	op.EXPECT().Snapshot().Return(txnpb.CNTxnSnapshot{}, nil).AnyTimes()
-	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
 	txn.proc.Base.TxnOperator = op
 	origin.proc.Store(txn.proc)
@@ -310,7 +306,6 @@ func newForwardReadTableForTest(t *testing.T) *txnTableDelegate {
 	origin := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	op := txn.op.(*mock_frontend.MockTxnOperator)
 	op.EXPECT().Snapshot().Return(txnpb.CNTxnSnapshot{}, nil).AnyTimes()
-	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 	origin.remoteWorkspace = true
 	txn.proc.Base.TxnOperator = op
 	origin.proc.Store(txn.proc)
