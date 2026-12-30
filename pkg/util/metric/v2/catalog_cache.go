@@ -83,6 +83,21 @@ var (
 			Name:      "read_storage_total",
 			Help:      "Number of lookups that read storage, because the cache cannot serve their snapshot.",
 		})
+
+	SubscribedTablesGauge = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "mo",
+			Subsystem: "subscribed_tables",
+			Name:      "count",
+			Help:      "Number of tables that a CN has subscribed.",
+		})
+	SubscribedTablesBytesGauge = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "mo",
+			Subsystem: "subscribed_tables",
+			Name:      "bytes",
+			Help:      "Estimated memory of the partition states and the statistics of the subscribed tables.",
+		})
 )
 
 func initCatalogCacheMetrics() {
@@ -93,4 +108,6 @@ func initCatalogCacheMetrics() {
 	registry.MustRegister(catalogCacheLoadDuration)
 	registry.MustRegister(catalogCacheEvictionCounter)
 	registry.MustRegister(CatalogCacheReadStorageCounter)
+	registry.MustRegister(SubscribedTablesGauge)
+	registry.MustRegister(SubscribedTablesBytesGauge)
 }
