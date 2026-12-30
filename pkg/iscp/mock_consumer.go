@@ -592,6 +592,14 @@ func tupleKeySQLValue(value any, scale int32) any {
 	}
 }
 
+// Comparing a decimal key to a quoted string can coerce both sides to DOUBLE.
+func appendDeleteKeyLiteral(ctx context.Context, buf []byte, value any, typ *types.Type) ([]byte, error) {
+	if typ.IsDecimal() && value != nil {
+		return fmt.Appendf(buf, "CAST('%s' AS DECIMAL(%d,%d))", value.(string), typ.Width, typ.Scale), nil
+	}
+	return convertColIntoSql(ctx, value, typ, buf)
+}
+
 // getDeleteRowBuf convert delete row to string
 func (s *interalSqlConsumer) getDeleteRowBuf(ctx context.Context) (err error) {
 	s.rowBuf = appendBytes(s.rowBuf[:0], s.deleteRowPrefix)
@@ -600,7 +608,7 @@ func (s *interalSqlConsumer) getDeleteRowBuf(ctx context.Context) (err error) {
 		// single column pk
 		s.rowBuf = appendBytes(s.rowBuf, []byte(s.pkColNames[0]+"="))
 		// transform column into text values
-		if s.rowBuf, err = convertColIntoSql(ctx, s.deleteRow[0], s.deleteTypes[0], s.rowBuf); err != nil {
+		if s.rowBuf, err = appendDeleteKeyLiteral(ctx, s.rowBuf, s.deleteRow[0], s.deleteTypes[0]); err != nil {
 			return
 		}
 	} else {
@@ -616,7 +624,7 @@ func (s *interalSqlConsumer) getDeleteRowBuf(ctx context.Context) (err error) {
 			//transform column into text values
 			s.rowBuf = appendBytes(s.rowBuf, []byte(s.pkColNames[i]+"="))
 			pkEle = tupleKeySQLValue(pkEle, s.deleteTypes[i].Scale)
-			if s.rowBuf, err = convertColIntoSql(ctx, pkEle, s.deleteTypes[i], s.rowBuf); err != nil {
+			if s.rowBuf, err = appendDeleteKeyLiteral(ctx, s.rowBuf, pkEle, s.deleteTypes[i]); err != nil {
 				return
 			}
 		}
