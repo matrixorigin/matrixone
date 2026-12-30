@@ -214,12 +214,28 @@ func TestDecimalChainReadsDict(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, ok)
 		require.Len(t, vals, rows)
+		require.True(t, chain.dictProducts)
+		for i, v := range vals {
+			require.Equal(t, uint64(v), wantVals[i].B0_63)
+		}
 		got, err := ex.Eval(proc, []*batch.Batch{coded}, nil)
 		require.NoError(t, err)
 		require.Equal(t, wantVals, vector.MustFixedColNoTypeCheck[types.Decimal256](got))
 		require.True(t, coded.Vecs[1].IsDict() && coded.Vecs[2].IsDict(), "the leaves stay coded")
 		for i := range chain.nodes {
 			require.Nil(t, chain.nodes[i].dictCodes, "per-entry results do not outlive the evaluation")
+		}
+		// A later batch can change the representation of just one
+		// operand. The first product still has a dictionary, but the
+		// second transform now needs the ordinary row evaluator.
+		mixed := batch.NewWithSize(3)
+		mixed.Vecs[0], mixed.Vecs[1], mixed.Vecs[2] = flat.Vecs[0], coded.Vecs[1], flat.Vecs[2]
+		mixed.SetRowCount(rows)
+		for _, input := range []*batch.Batch{mixed, flat} {
+			got, err = ex.Eval(proc, []*batch.Batch{input}, nil)
+			require.NoError(t, err)
+			require.False(t, chain.dictProducts)
+			require.Equal(t, wantVals, vector.MustFixedColNoTypeCheck[types.Decimal256](got))
 		}
 		ex.ResetForNextQuery()
 	}
@@ -243,7 +259,7 @@ func TestDecimalChainFallbackLeavesDictOnce(t *testing.T) {
 	require.True(t, ok)
 	require.NotNil(t, chain.narrow)
 
-	for _, overflowRow := range []int{0, 2*decimalChainRows + 7, 5 * decimalChainRows} {
+	for _, overflowRow := range []int{0, 2*decimalChainRows + 7, 5 * decimalChainRows, 5*decimalChainRows + 8} {
 		t.Run(fmt.Sprint("overflow at row ", overflowRow), func(t *testing.T) {
 			r := rand.New(rand.NewSource(71))
 			const rows = 5*decimalChainRows + 9
@@ -261,6 +277,11 @@ func TestDecimalChainFallbackLeavesDictOnce(t *testing.T) {
 						// 9999999999999.99 * (1 - 0.00) * (1 + 0.10) has a
 						// coefficient past int64 at the result's scale.
 						v = []int64{999_999_999_999_999, 0, 10}[col]
+						if row == rows-1 {
+							// Only the first product overflows. The second
+							// multiplies it by zero, but replay is still required.
+							v = []int64{999_999_999_999_999, -999_999_999_999_999, -100}[col]
+						}
 					}
 					require.NoError(t, vector.AppendFixed(flat.Vecs[col], types.Decimal64(v), false, mp))
 				}
@@ -295,4 +316,60 @@ func TestDecimalChainFallbackLeavesDictOnce(t *testing.T) {
 			ex.ResetForNextQuery()
 		})
 	}
+}
+
+// A bare dictionary leaf can be on either side. Different dictionaries
+// still require gathering, and a NULL must take the generic evaluator.
+func TestDecimalChainDictProduct(t *testing.T) {
+	p := testutil.NewProcess(t)
+	mp := p.Mp()
+	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
+	typ := types.New(types.T_decimal64, 15, 2)
+	expr := bindTestFunction(t, p, "*", dictEvalCol(0, typ), dictEvalCol(1, typ))
+	ex, err := newTestDecimalAggregateExecutor(p, expr)
+	require.NoError(t, err)
+	t.Cleanup(ex.Free)
+	chain := ex.(*decimalChainExecutor)
+	const n = decimalChainRows + 3
+	flat, coded := batch.NewWithSize(2), batch.NewWithSize(2)
+	t.Cleanup(func() { flat.Clean(mp); coded.Clean(mp) })
+	for col := range 2 {
+		flat.Vecs[col] = vector.NewVec(typ, mp)
+		coded.Vecs[col] = vector.NewVec(typ, mp)
+		for i := range n {
+			v := int64(i%(col+3)) - 2
+			require.NoError(t, vector.AppendFixed(flat.Vecs[col], types.Decimal64(v), false, mp))
+		}
+		ok, err := vector.EncodeDict(coded.Vecs[col], flat.Vecs[col], mp)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	flat.SetRowCount(n)
+	coded.SetRowCount(n)
+	for _, side := range []int{0, 1, -1} {
+		input := batch.NewWithSize(2)
+		copy(input.Vecs, coded.Vecs)
+		if side >= 0 {
+			input.Vecs[side] = flat.Vecs[side]
+		}
+		input.SetRowCount(n)
+		vals, ok, err := chain.EvalNarrow(p, []*batch.Batch{input})
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, side >= 0, chain.dictProducts)
+		require.Len(t, vals, n)
+		for i, v := range vals {
+			require.Equal(t, int64((i%3-2)*(i%4-2)), v)
+		}
+	}
+	flat.Vecs[1].GetNulls().Add(n - 1)
+	input := batch.NewWithSize(2)
+	input.Vecs[0], input.Vecs[1] = coded.Vecs[0], flat.Vecs[1]
+	input.SetRowCount(n)
+	_, ok, err := chain.EvalNarrow(p, []*batch.Batch{input})
+	require.NoError(t, err)
+	require.False(t, ok)
+	out, err := chain.Eval(p, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.True(t, out.IsNull(n-1))
 }

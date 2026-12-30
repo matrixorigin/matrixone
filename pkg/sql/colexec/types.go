@@ -101,11 +101,19 @@ func (info *runningPipelineInfo) cancelPipeline(cause error) {
 }
 
 type uuidProcMapItem struct {
+	startup  *fileservice.ReadStartup
 	proc     *process.Process
 	ch       process.RemotePipelineInformationChannel
 	ownerCh  process.RemotePipelineInformationChannel
 	state    remoteReceiverRegistryState
 	terminal *RemoteReceiverTerminal
+}
+
+// leaveReady retires the claim once, under the UUID registry lock. Never
+// look up a process context after the registration has been published.
+func (item *uuidProcMapItem) leaveReady() {
+	item.startup.Done()
+	item.startup = nil
 }
 
 type remoteReceiverRegistryState uint8

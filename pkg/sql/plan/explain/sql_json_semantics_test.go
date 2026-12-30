@@ -20,10 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	planpkg "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -440,5 +442,58 @@ func TestExplainRecursiveDedupKey(t *testing.T) {
 		require.Contains(t, text, "Dedup Key: #[0,2], #[0,0]")
 		require.Contains(t, string(document), "recursive_dedup_key=#[0,2], #[0,0]")
 		require.Equal(t, []string{"#[0,2]", "#[0,0]"}, marshalled)
+	}
+}
+
+func TestExplainRecursiveFirstVisit(t *testing.T) {
+	const sql = `with recursive r(v,d) as (
+        select cast(1 as bigint),0
+        union select b,d+1 from r join bvt_test1.t1 on a=v where d<8
+    ) select min(d) from r where v=17`
+	stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+	require.NoError(t, err)
+	query, err := planpkg.NewBaseOptimizer(planpkg.NewMockCompilerContext(true, testutil.NewPlanProcess(t))).Optimize(stmt, false, nil)
+	require.NoError(t, err)
+	// The same rendered target literal can come from a direct predicate or
+	// from substituting a binary parameter after compilation.
+	parameterized := planpkg.DeepCopyQuery(query)
+	var target *plan.Expr
+	for _, n := range parameterized.Nodes {
+		if n.NodeType == plan.Node_FILTER && len(n.FilterList) == 1 {
+			if f := n.FilterList[0].GetF(); planpkg.IsBuiltinFunction(f, function.EQUAL) {
+				target = f.Args[1]
+			}
+		}
+	}
+	require.NotNil(t, target)
+	require.NotNil(t, target.GetLit())
+	target.Expr = &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}
+
+	for format, key := range map[ExplainFormat]string{
+		EXPLAIN_FORMAT_TEXT: "First Visit Key: #[0,0]",
+		EXPLAIN_FORMAT_JSON: "recursive_first_visit_key=#[0,0]",
+	} {
+		opts := NewExplainDefaultOptions()
+		opts.Format = format
+		for _, tc := range []struct {
+			execution *plan.Query
+			limit     int64
+			enabled   bool
+		}{
+			{query, 8, true},
+			{query, 7, false},
+			{query, 9, true},
+			{parameterized, 9, false},
+		} {
+			display := planpkg.DeepCopyQuery(query)
+			opts.SetFirstVisitKey(tc.execution, display, func(name string) (any, error) {
+				require.Equal(t, "cte_max_recursion_depth", name)
+				return tc.limit, nil
+			})
+			buffer := NewExplainDataBuffer()
+			require.NoError(t, NewExplainQueryImpl(display).ExplainPlan(t.Context(), buffer, opts))
+			text := strings.Join(buffer.Lines, "\n")
+			require.Equal(t, tc.enabled && hashtable.Int64BatchHashExact, strings.Contains(text, key), text)
+		}
 	}
 }

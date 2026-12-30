@@ -2452,7 +2452,7 @@ func waitFillsIdle(t testing.TB, d *DiskCache) {
 	require.Eventually(t, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return len(f.waitingFills) == 0 && fillsRunning(d.server) == 0 && len(f.m) == 0
+		return f.waitingFills.count() == 0 && fillsRunning(d.server) == 0 && len(f.m) == 0
 	}, 10*time.Second, time.Millisecond)
 }
 
@@ -4409,7 +4409,7 @@ func TestPrefetchFileAliasLeader(t *testing.T) {
 					release = busyFills(t, fs)
 					require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size}))
 					synctest.Wait()
-					require.Len(t, d.prefetchObjects.waitingFills, 1)
+					require.Equal(t, 1, d.prefetchObjects.waitingFills.count())
 				}
 				done := make(chan error, 1)
 				go func() { done <- fs.PrefetchFile(ctx, tc.path) }()
