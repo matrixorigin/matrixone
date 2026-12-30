@@ -72,7 +72,7 @@
 +    inline float_dot_t float_dot() const noexcept { return float_dot_; }
 +    inline wide_score_t wide_score() const noexcept { return wide_score_; }
      inline byte_distance_t byte_distance() const noexcept { return byte_distance_; }
-@@ -3014,2 +3020,13 @@
+@@ -3014,2 +3020,18 @@
 
 +        // Keep search scores independent of the float graph construction metric.
 +        if (metric_kind == metric_kind_t::ip_k) {
@@ -83,10 +83,15 @@
 +            case scalar_kind_t::bf16_k: metric.float_dot_ = &float_dot_kernel<bf16_t>; break;
 +            default: break;
 +            }
-+        } else if (metric_kind == metric_kind_t::l2sq_k && scalar_kind == scalar_kind_t::f64_k)
++        } else if (metric_kind == metric_kind_t::l2sq_k && scalar_kind == scalar_kind_t::f64_k) {
 +            metric.wide_score_ = &square_distance;
++#if defined(__x86_64__) && defined(__GNUC__)
++            if (dimensions >= 16 && __builtin_cpu_supports("avx"))
++                metric.wide_score_ = &square_distance_avx;
++#endif
++        }
          // Only built-in metrics have native byte semantics. The accumulator
-@@ -3327,4 +3344,12 @@
+@@ -3327,4 +3349,15 @@
          }
 +    }
 +
@@ -97,6 +102,9 @@
 
 +    static double negative_dot(byte_t const*, byte_t const*, std::size_t) noexcept;
 +    static double square_distance(byte_t const*, byte_t const*, std::size_t) noexcept;
++#if defined(__x86_64__) && defined(__GNUC__)
++    __attribute__((target("avx"))) static double square_distance_avx(byte_t const*, byte_t const*, std::size_t) noexcept;
++#endif
 +
      template <typename element_at, typename sum_at>
 --- a/c/lib.cpp
@@ -153,7 +161,7 @@
      void const* vector_first, void const* vector_second,  //
 --- /dev/null
 +++ b/c/score_f64.cpp
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,64 @@
 +#include <usearch/index_dense.hpp>
 +
 +namespace unum {
@@ -168,31 +176,53 @@
 +    return -sum;
 +}
 +
-+double metric_punned_t::square_distance(byte_t const* a, byte_t const* b, std::size_t n) noexcept {
-+    auto x = reinterpret_cast<double const*>(a);
-+    auto y = reinterpret_cast<double const*>(b);
++// Reduce lanes and the scalar tail in the same order on all CPUs.
++static inline double finish_l2(double const (&lanes)[16], double const* x, double const* y,
++                               std::size_t i, std::size_t n) noexcept {
 +    double sum = 0;
-+    // Independent sums let the compiler vectorize without fast-math. Squared
-+    // differences are nonnegative, unlike the products in negative_dot.
-+    constexpr std::size_t width = 16;
-+    std::size_t i = 0;
-+    if (n >= width) {
-+        double lanes[width] = {};
-+        for (; n - i >= width; i += width) {
-+            for (std::size_t j = 0; j != width; ++j) {
-+                double delta = x[i + j] - y[i + j];
-+                lanes[j] += delta * delta;
-+            }
-+        }
++    if (i)
 +        for (double lane : lanes)
 +            sum += lane;
-+    }
 +    for (; i != n; ++i) {
 +        double delta = x[i] - y[i];
 +        sum += delta * delta;
 +    }
 +    return sum;
 +}
++
++double metric_punned_t::square_distance(byte_t const* a, byte_t const* b, std::size_t n) noexcept {
++    auto x = reinterpret_cast<double const*>(a);
++    auto y = reinterpret_cast<double const*>(b);
++    double lanes[16] = {};
++    std::size_t i = 0;
++    for (; n - i >= 16; i += 16) {
++        for (std::size_t j = 0; j != 16; ++j) {
++            double delta = x[i + j] - y[i + j];
++            lanes[j] += delta * delta;
++        }
++    }
++    return finish_l2(lanes, x, y, i, n);
++}
++
++#if defined(__x86_64__) && defined(__GNUC__)
++__attribute__((target("avx"))) double metric_punned_t::square_distance_avx(
++    byte_t const* a, byte_t const* b, std::size_t n) noexcept {
++    auto x = reinterpret_cast<double const*>(a);
++    auto y = reinterpret_cast<double const*>(b);
++    __m256d sums[4] = {};
++    std::size_t i = 0;
++    for (; n - i >= 16; i += 16) {
++        for (std::size_t j = 0; j != 4; ++j) {
++            __m256d delta = _mm256_sub_pd(_mm256_loadu_pd(x + i + 4 * j), _mm256_loadu_pd(y + i + 4 * j));
++            sums[j] = _mm256_add_pd(sums[j], _mm256_mul_pd(delta, delta));
++        }
++    }
++    double lanes[16];
++    for (std::size_t j = 0; j != 4; ++j)
++        _mm256_storeu_pd(lanes + 4 * j, sums[j]);
++    return finish_l2(lanes, x, y, i, n);
++}
++#endif
 +
 +} // namespace usearch
 +} // namespace unum
