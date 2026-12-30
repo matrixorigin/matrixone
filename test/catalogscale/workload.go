@@ -254,7 +254,7 @@ func (w *worker) visit(ctx context.Context, account int, hot bool) error {
 
 func (w *worker) selectSeed(ctx context.Context, s *session, t tableRef) error {
 	n, err := s.queryInt(ctx, fmt.Sprintf("select count(c_int) from %s where %s", t, t.where(0)))
-	if err == nil && n != int64(min(w.rows, 1)) {
+	if err == nil && n != int64(min(w.rowsOf(t), 1)) {
 		err = fmt.Errorf("found %d rows", n)
 	}
 	if err != nil {

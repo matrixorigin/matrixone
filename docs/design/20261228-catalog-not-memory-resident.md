@@ -440,6 +440,8 @@ What must stay true:
 
 **Data.** 10,000 accounts, each with 10 databases of 100 tables: 10M tables. Every table has 10 columns, a primary key (int, string, (int, string) or (string, string)), two secondary indexes, and 10 rows. Each index is a table, so the catalog holds 30M relations, plus the system tables of each account.
 
+Rows are only in the first 10 tables of each database (`-filled-tables 10`). Each table with rows has 3 small files, one per relation, so with rows in all tables the local disk would hold 30M files of 4 KiB in one directory, more than ext4 can index. The run at 1M tables has rows in all of them.
+
 **Load.** 1,000 concurrent sessions, half on each CN. Each session repeats:
 
 1. Pick a random account, open a new connection, and log in.
