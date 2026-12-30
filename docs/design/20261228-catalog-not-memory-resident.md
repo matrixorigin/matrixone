@@ -21,6 +21,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.4 | One 640 MiB budget with metrics | #36933 | merged |
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
+| 3.7 | Count the tables of an account before reading them | #PRNUM | in review |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | #36633 | merged |
 | 4.2 | Work that walks all tables stops doing so | | |
@@ -37,6 +38,11 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.5 | Restart without loading tables | #36929 | merged |
 | 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | merged |
 | 4.7 | The storage usage cache keeps no entry for each live table | #36929 | merged |
+| 4.8 | Close tables that no CN subscribes to; a subscription does not open a table without new changes | #PRNUM | in review |
+| 4.9 | Found with 1M tables | | |
+| 4.9.1 | The merge scheduler does not wait for itself, and does not pause with low memory | #36983 | in review |
+| 4.9.2 | Merge large objects that a flush wrote, also those of the catalog tables | #36990 | in review |
+| 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | in review |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
@@ -44,10 +50,11 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 5.4 | GC stress test: several CNs, DDL, clones, snapshots, PITRs, restores and restarts, for many rounds | | planned |
 | **6** | **SQL ready within 1 s of a restart, and memory that grew with use** (before 5.3) | | |
 | 6.1 | Services that wait at startup retry 50 ms after a failed check, instead of 1 s | #36610 | merged |
-| 6.2 | Replay of a log with many changed tables; a CN notices at once that logtail is ready | #36936 | in review |
+| 6.2 | Replay of a log with many changed tables; a CN notices at once that logtail is ready | #36936 | merged |
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | merged |
 | 6.5 | The lock service forgets tables that nobody locks | #36937 | merged |
 | 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | #36946 | in review |
+| 6.7 | A restart does not open every table that the log names: 2.5 s with 1M tables | | planned |
 | **7** | **Open questions on memory** (after the acceptance test) | | |
 | 7.1 | TN (was 6.4): the resident memory is about four times the live heap | | open |
 | 7.2 | CN: the resident memory is about three times the live heap | | open |
@@ -204,6 +211,8 @@ The catalog tables themselves are always open, so a load never needs itself.
 | Snapshot reads, PITR, `table_changes`, CDC | the version at an old snapshot | Not the TN: a CN reads the catalog tables at the snapshot. Nothing changes |
 
 `GetVersionSchema` for a number that is not in the chain keeps returning nothing, which callers report as an error. It must not fall back to the newest version. The tests of 4.3 compare all these calls on a loaded and on a resident entry, for snapshots before, at and after the floor.
+
+**Subscriptions of tables that are not open** (4.8). A subscription needs three things from the TN: the checkpoints, the changes since the last checkpoint, and the name, account and primary key column of the table. A table with changes that are not in a finished checkpoint is always open. So a table that is not open needs only the checkpoints. The CN knows the rest from its catalog cache. It sends it with the request and sets `described` in `TableID`, and the TN answers without loading the table. A CN of an older version does not set it, and the TN opens the table as before. So does the TN for a CN whose cache does not have the table.
 
 **2. Where tables are opened.** `Handle.handleRequests` runs before the transaction enters the ordered commit queue. Each request opens its table there. The transaction takes its own pin when it first uses a table, and keeps it until the transaction manager forgets it. Read-only transactions do the same. Later code (`txnDB`, conflict checks, `PrepareCommit`, `ApplyCommit`) finds the entry in memory. A lookup that misses there is a bug and returns an error. A logtail subscription opens the table and keeps the pin until its response is sent.
 
@@ -504,6 +513,22 @@ It passes only if:
 - The memory of GC, and the size of its table file, do not grow with the number of live tables.
 
 The same test runs on `main` first, to separate its bugs from new ones. A short version runs for the PR of 4.6, before the full one.
+
+**1M tables**
+
+1,000 accounts of 10 databases with 100 tables, each with two secondary indexes. 1,000 sessions for 60 s on two CNs, with a pause of 1 s between the rounds, because without it the sessions alone use all 24 cores of the machine. TN, CNs, log service, proxy and clients share it. One run each.
+
+| | Before 3.7, 4.8 | After | Limit |
+| --- | ---: | ---: | ---: |
+| Connect, p50 / p99 | 115 / 962 ms | 26 / 110 ms | |
+| Connect + first query on a new account, p50 / p99 | 230 / 2,140 ms | 46 / 149 ms | p99 500 ms |
+| A cold first select adds, p50 / p99 | 11.7 / 196 ms | 5.9 / 30.5 ms | 10 / 50 ms |
+| Warm select by key, p50 / p99 | 1.5 / 39 ms | 1.4 / 10 ms | |
+| Live heap after a restart, TN / CN1 / CN2 | 160 / 75 / 76 MiB | 160 / 72 / 78 MiB | |
+| Peak RSS, TN / CN1 / CN2 | 2,831 / 3,765 / 3,916 MiB | 1,990 / 3,594 / 3,665 MiB | |
+| SQL ready after a restart | 2.5 s | 2.7 s | 1 s (6.7) |
+
+Before, the logins of the first 10 s used all cores. A login subscribes to about 9 tables, and the TN opened each of them. To find a table, it decodes whole blocks of `mo_tables` and `mo_columns`. A CN read all rows of an account, and dropped them if it had more than 1,024 tables.
 
 **Baseline at reduced scale**
 
