@@ -36,12 +36,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pbstats "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
@@ -50,6 +52,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -838,6 +841,53 @@ func TestPrimaryKeysMayBeModifiedForTableCreatedInTxn(t *testing.T) {
 		"a table created in this transaction has no committed remote history even during reconnect")
 }
 
+// Disk GC can delete a checkpoint after the TN has listed it.
+func TestSnapshotReadAsksAgainForDeletedCheckpoint(t *testing.T) {
+	tbl, eng := newPrimaryKeyCheckTableForTest(t)
+	ioutil.Start("")
+	t.Cleanup(func() { ioutil.Stop("") })
+	fs, err := fileservice.NewMemoryFS("test", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	eng.fs, eng.mp = fs, tbl.proc.Load().Mp()
+	eng.snapshotMgr = NewSnapshotManager()
+	eng.snapshotMgr.Init()
+	snapshot, end := types.BuildTS(15, 0), types.BuildTS(20, 0)
+
+	old := RequestSnapshotRead
+	t.Cleanup(func() { RequestSnapshotRead = old })
+	calls, replacedAt := 0, 2
+	var want *logtailreplay.PartitionState
+	RequestSnapshotRead = func(context.Context, *txnTable, *types.TS) (any, error) {
+		calls++
+		if calls == replacedAt {
+			part := logtailreplay.NewPartition("", eng.GetLatestCatalogCache(), 1, tbl.db.databaseId, tbl.tableId, nil)
+			state, done := part.MutateState()
+			state.UpdateDuration(types.TS{}, end)
+			done()
+			want = eng.snapshotMgr.Add(tbl.db.databaseId, tbl.tableId, part, tbl.tableName, snapshot)
+		}
+		start, to := types.TS{}.ToTimestamp(), end.ToTimestamp()
+		name := objectio.BuildObjectName(objectio.NewSegmentid(), 0)
+		return &cmd_util.SnapshotReadResp{Succeed: true, Entries: []*cmd_util.CheckpointEntryResp{{
+			Start: &start, End: &to, Version: logtail.CheckpointCurrentVersion,
+			Location1: objectio.BuildLocation(name, objectio.NewExtent(0, 0, 100, 100), 1, 0),
+		}}}, nil
+	}
+
+	ps, err := eng.getOrCreateSnapPartBy(context.Background(), tbl, snapshot)
+	require.NoError(t, err)
+	require.Same(t, want, ps)
+	require.Equal(t, 2, calls)
+
+	// It does not ask forever.
+	calls, replacedAt = 0, -1
+	eng.snapshotMgr = NewSnapshotManager()
+	eng.snapshotMgr.Init()
+	_, err = eng.getOrCreateSnapPartBy(context.Background(), tbl, snapshot)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+	require.Equal(t, snapshotReadFileRetries, calls)
+}
+
 func TestPKCheckHistoricalSnapshotFallbackIsTerminal(t *testing.T) {
 	tbl, eng := newPrimaryKeyCheckTableForTest(t)
 	tbl.db.op.AddWorkspace(&Transaction{engine: eng})
@@ -1276,7 +1326,6 @@ func TestReplaceDefPublishesAndRollsBackChecks(t *testing.T) {
 			workspace := newTransactionWithActivePKTableForTest(t, "pk")
 			op := workspace.op.(*mock_frontend.MockTxnOperator)
 			op.EXPECT().IsSnapOp().Return(false).AnyTimes()
-			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 			workspace.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
 			table := workspace.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 			workspace.tableOps.addCreatedInTxn(table.tableId, 0)
@@ -1446,7 +1495,6 @@ func TestBorrowedSchemaReaderAcrossAlterRollback(t *testing.T) {
 	workspace := newTransactionWithActivePKTableForTest(t, "pk")
 	op := workspace.op.(*mock_frontend.MockTxnOperator)
 	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
-	op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{}).AnyTimes()
 	workspace.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
 	base := workspace.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	workspace.tableOps.addCreatedInTxn(base.tableId, 0)
@@ -1476,4 +1524,108 @@ func TestBorrowedSchemaReaderAcrossAlterRollback(t *testing.T) {
 	require.NoError(t, workspace.RollbackLastStatement(ctx))
 	require.Same(t, old, writer.GetTableDef(ctx))
 	require.Equal(t, "pk", writer.GetTableDef(ctx).Cols[0].Name)
+}
+
+func TestInstantAddRollbackRestoresWorkspaceSchema(t *testing.T) {
+	workspace := newTransactionWithActivePKTableForTest(t, "pk")
+	op := workspace.op.(*mock_frontend.MockTxnOperator)
+	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
+	workspace.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+	table := workspace.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
+	workspace.tableOps.addCreatedInTxn(table.tableId, 0)
+	table.extraInfo = &api.SchemaExtra{NextColSeqnum: 4}
+	old := &planpb.ColDef{Name: "pk", Typ: types.T_int64.ToType().PlanType()}
+	table.defs = engine.PlanColsToExeCols([]*planpb.ColDef{old})
+	table.seqnums, table.typs, table.version = []uint16{0}, []types.Type{types.T_int64.ToType()}, 7
+	table.createSql = "create table tbl(pk bigint)"
+	startingSQL := table.createSql
+	added := &planpb.ColDef{
+		Name: "tail", Seqnum: 4, Typ: types.T_int32.ToType().PlanType(),
+		Default: &planpb.Default{NullAbility: true},
+	}
+	def := &planpb.TableDef{Name: "tbl", Cols: []*planpb.ColDef{old, added}, Createsql: "create table tbl(pk bigint, tail int)"}
+	replace := api.NewGuardedReplaceDefReq(7, 42, table.version, 1, 1, 1, def)
+	add := api.NewAddColumnDefReq(7, 42, added, 1)
+	require.ErrorContains(t, table.AlterTable(t.Context(), nil, []*api.AlterTableReq{add}), "matching guarded replacement")
+	require.Empty(t, workspace.restoreTxnTableFunc)
+	// No account is attached, making catalog rewrite fail after metadata staging.
+	_, want := defines.GetAccountId(t.Context())
+	require.EqualError(t, table.AlterTable(t.Context(), nil, []*api.AlterTableReq{replace, add}), want.Error())
+	require.True(t, features.IsSchemaEvolved(table.extraInfo.FeatureFlag))
+	require.Equal(t, uint32(5), table.extraInfo.NextColSeqnum)
+	require.Equal(t, def.Createsql, table.createSql)
+	require.Nil(t, table.seqnums)
+	require.Nil(t, table.typs)
+	op.EXPECT().EnterRollbackStmt()
+	op.EXPECT().ExitRollbackStmt()
+	require.NoError(t, workspace.RollbackLastStatement(t.Context()))
+	require.Zero(t, table.extraInfo.FeatureFlag)
+	require.Equal(t, uint32(4), table.extraInfo.NextColSeqnum)
+	require.Equal(t, []uint16{0}, table.seqnums)
+	require.Equal(t, []types.Type{types.T_int64.ToType()}, table.typs)
+	require.Equal(t, uint32(7), table.version)
+	require.Equal(t, startingSQL, table.createSql)
+	for _, col := range table.GetTableDef(t.Context()).Cols {
+		require.NotEqual(t, "tail", col.Name)
+	}
+}
+
+func TestPropSchemaExtraDoesNotDuplicateInStreamConfigs(t *testing.T) {
+	extraBytes := string(api.MustMarshalTblExtra(&api.SchemaExtra{NextColSeqnum: 5}))
+	def := &planpb.TableDef{
+		Name:        "evolved",
+		FeatureFlag: features.SchemaEvolved,
+		Cols: []*planpb.ColDef{
+			{Name: "id", Seqnum: 0, Typ: types.T_int32.ToType().PlanType()},
+			{Name: "a", Seqnum: 4, Typ: types.T_int32.ToType().PlanType()},
+		},
+		Defs: []*planpb.TableDef_DefType{
+			{
+				Def: &planpb.TableDef_DefType_Properties{
+					Properties: &planpb.PropertiesDef{
+						Properties: []*planpb.Property{
+							{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemOrdinaryRel},
+							{Key: catalog.PropSchemaExtra, Value: extraBytes},
+							{Key: "custom_key", Value: "custom_val"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// PlanDefToCstrDef must strip PropSchemaExtra from StreamConfigsDef (M4).
+	cstr := engine.PlanDefToCstrDef(def)
+	for _, ct := range cstr.Cts {
+		if sc, ok := ct.(*engine.StreamConfigsDef); ok {
+			for _, p := range sc.Configs {
+				require.NotEqual(t, catalog.PropSchemaExtra, p.GetKey())
+			}
+		}
+	}
+
+	// AppendStreamConfigProperties must also ignore historical PropSchemaExtra
+	// entries if read back from legacy persisted configs.
+	filtered := catalog.AppendStreamConfigProperties(nil, []*planpb.Property{
+		{Key: catalog.PropSchemaExtra, Value: extraBytes},
+		{Key: "custom_key", Value: "custom_val"},
+	})
+	require.Len(t, filtered, 1)
+	require.Equal(t, "custom_key", filtered[0].Key)
+
+	// PlanDefsToExeDefs extracts NextColSeqnum and emits exactly one schema_extra.
+	exeDefs, extra, err := engine.PlanDefsToExeDefs(def)
+	require.NoError(t, err)
+	require.Equal(t, uint32(5), extra.NextColSeqnum)
+	schemaExtraCount := 0
+	for _, d := range exeDefs {
+		if pd, ok := d.(*engine.PropertiesDef); ok {
+			for _, p := range pd.Properties {
+				if p.Key == catalog.PropSchemaExtra {
+					schemaExtraCount++
+				}
+			}
+		}
+	}
+	require.Equal(t, 1, schemaExtraCount)
 }
