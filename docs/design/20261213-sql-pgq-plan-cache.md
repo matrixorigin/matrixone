@@ -64,6 +64,36 @@ The anchor retains the dependency and access check on the start table.
 A cached plan must still pass the catalog and privilege checks above
 before it can reuse the key.
 
+## Destination keys in shortest-path aggregates
+
+Consider a message table with a 64-bit integer primary key and a single
+`reply_to` column that refers to another message. For `ANY SHORTEST`
+over these references, two replies to the same message produce distinct
+first-hop pairs because their start keys differ. A reply can still point
+to a missing message. The final inner join checks that the destination
+exists regardless of which side builds the hash table.
+
+When the aggregate reads the start key and needs no vertex properties
+beyond the keys, building on pairs retains at least two keys per pair on
+one worker. Building on the unique destination keys can spread the work
+across workers and retain one key per vertex.
+
+The planner considers this swap only for a single unfiltered search
+whose minimum path length is exactly one. The estimated first-hop count
+must be within 20% of a lower bound from cached object metadata. Both
+counts must cover at least two thirds of the vertices. The planner also
+compares the estimated cost on a busy worker with the serial build cost
+and checks the memory budget for the entire vertex build. An aggregate
+that forces the join to run on one worker keeps the pair build.
+
+Setting many `reply_to` values to NULL can make the pair build cheaper
+without changing the schema or row count. The planner checks at most 256
+object entries and abandons the swap if required metadata is missing
+from the cache. When it chooses the vertex build, it records the table
+identity and snapshot timestamp. Before reusing the plan, the session
+checks that the observation is still current. A failed check triggers
+replanning.
+
 ## Cost, alternatives and verification
 
 Reusing just the parsed declaration would still resolve and optimize the join
