@@ -159,7 +159,7 @@ func TestObjectOpsPreserveEarlierDeadline(t *testing.T) {
 	supp.nextDue = 2 * sched.baseInterval
 	sched.OnCreateNonAppendObject(other)
 	sched.OnCreateNonAppendObject(table)
-	sched.handleTaskTrigger(nil, NewMMsgTaskTrigger(table))
+	sched.handleTaskTrigger(NewMMsgTaskTrigger(table))
 	require.Equal(t, 1, supp.objectOperations)
 	require.Contains(t, sched.pendingObjectOps, other.ID())
 
@@ -192,7 +192,7 @@ func TestObjectOpsCoalescingMultipleAndUnknownTables(t *testing.T) {
 		coalesced.OnCreateNonAppendObject(second)
 	}
 	coalesced.OnCreateNonAppendObject(unknown)
-	coalesced.handleTaskTrigger(nil, NewMMsgTaskTrigger(unknown))
+	coalesced.handleTaskTrigger(NewMMsgTaskTrigger(unknown))
 	coalesced.drainPendingObjectOps()
 
 	for _, table := range []catalog.MergeTable{first, second} {
@@ -288,6 +288,11 @@ func TestObjectOpsAfterReplay(t *testing.T) {
 	orphan := newObjectOpsTestTable(1, 1004)
 	sched := newObjectOpsTestScheduler(kept, dropped)
 	original := sched.supps[kept.ID()]
+	retired := sched.supps[dropped.ID()]
+	for _, table := range []catalog.MergeTable{kept, dropped} {
+		sched.handleTaskTrigger(NewMMsgTaskTrigger(table).WithVacuumCheck(DefaultVacuumOpts))
+	}
+	require.Len(t, sched.pendingOneShots, 2)
 	original.paused = true
 	original.AddTask()
 	for _, table := range []catalog.MergeTable{kept, created, orphan} {
@@ -301,6 +306,8 @@ func TestObjectOpsAfterReplay(t *testing.T) {
 	require.Len(t, sched.supps, 2)
 	require.Len(t, sched.pq, 2)
 	require.NotContains(t, sched.supps, dropped.ID())
+	require.NotContains(t, sched.pendingOneShots, retired)
+	require.Contains(t, sched.pendingOneShots, original)
 	require.Same(t, original, sched.supps[kept.ID()])
 	require.True(t, original.paused)
 	require.EqualValues(t, 1, original.mergingTaskCnt.Load())
