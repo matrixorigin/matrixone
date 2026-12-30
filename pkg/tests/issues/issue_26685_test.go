@@ -59,11 +59,19 @@ func TestIssue26685PreparedMultiSet(t *testing.T) {
 
 		t.Run("text protocol", func(t *testing.T) {
 			testutils.RequireExec(t, ctx, conn, "set @plain_a = 1, @plain_b = @plain_a + 1")
-			var plainA, plainB string
+			var plainA string
+			var plainB sql.NullString
 			require.NoError(t, conn.QueryRowContext(ctx,
 				"select cast(@plain_a as char), cast(@plain_b as char)").Scan(&plainA, &plainB))
 			require.Equal(t, "1", plainA)
-			require.Equal(t, "2", plainB)
+			require.False(t, plainB.Valid)
+
+			testutils.RequireExec(t, ctx, conn, "set @plain_a = 3, @plain_b = @plain_a + 1")
+			require.NoError(t, conn.QueryRowContext(ctx,
+				"select cast(@plain_a as char), cast(@plain_b as char)").Scan(&plainA, &plainB))
+			require.Equal(t, "3", plainA)
+			require.True(t, plainB.Valid)
+			require.Equal(t, "2", plainB.String)
 
 			testutils.RequireExec(t, ctx, conn, "set @target_a = 99, @target_b = 'before'")
 			testutils.RequireExec(t, ctx, conn, "prepare issue26685_text from 'set @target_a = ? + 1, @target_b = concat(?, \"-text\")'")

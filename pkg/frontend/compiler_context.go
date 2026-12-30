@@ -42,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -2108,13 +2109,22 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 		return session.GetSessionSysVar(varName)
 	}
 
-	udVar, err := session.GetUserDefinedVar(varName)
+	udVar, err := tcc.lookupUserDefinedVar(varName)
 	if err != nil {
 		// MySQL creates user variables lazily. Reading an unassigned variable
 		// evaluates to NULL.
 		return nil, nil
 	}
 	return udVar.Value, nil
+}
+
+func (tcc *TxnCompilerContext) lookupUserDefinedVar(name string) (*UserDefinedVar, error) {
+	if tcc.execCtx != nil {
+		if pending := tcc.execCtx.stagedUserVariables[strings.ToLower(name)]; pending != nil {
+			return pending, nil
+		}
+	}
+	return tcc.GetSession().GetUserDefinedVar(name)
 }
 
 // ResolveVariableType returns the type fixed when a user variable was
@@ -2174,7 +2184,7 @@ func (tcc *TxnCompilerContext) ResolveVariableType(varName string, isSystemVar, 
 			return inferUserDefinedVarType(value), nil
 		}
 	}
-	udVar, err := tcc.GetSession().GetUserDefinedVar(varName)
+	udVar, err := tcc.lookupUserDefinedVar(varName)
 	if err != nil {
 		// An unassigned user variable is untyped NULL. Its consumer supplies
 		// the conversion domain; the transport must not invent a TEXT source.
@@ -2197,7 +2207,7 @@ func (tcc *TxnCompilerContext) ResolveVariableRegexpStringResult(varName string)
 			return userVariableRegexpStringResult(typ), nil
 		}
 	}
-	variable, err := tcc.GetSession().GetUserDefinedVar(varName)
+	variable, err := tcc.lookupUserDefinedVar(varName)
 	if err != nil {
 		return false, nil // An absent variable has no assignment history.
 	}
@@ -2213,7 +2223,7 @@ func (tcc *TxnCompilerContext) ResolveVariableIsBin(varName string, isSystemVar,
 	if isSystemVar {
 		return false, nil
 	}
-	udVar, err := tcc.GetSession().GetUserDefinedVar(varName)
+	udVar, err := tcc.lookupUserDefinedVar(varName)
 	if err != nil {
 		// See ResolveVariable: an unassigned user variable is NULL and has
 		// no binary-literal attribute.
@@ -2239,7 +2249,7 @@ func (tcc *TxnCompilerContext) ResolveVariableStringDomain(
 	if isSystemVar {
 		return types.RuntimeStringInherit, nil
 	}
-	udVar, err := tcc.GetSession().GetUserDefinedVar(varName)
+	udVar, err := tcc.lookupUserDefinedVar(varName)
 	if err != nil {
 		// An unassigned user variable is NULL and has no runtime string domain.
 		return types.RuntimeStringInherit, nil
@@ -2278,7 +2288,7 @@ func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 		}
 		return prepareParamKindFromValue(value), nil
 	}
-	udVar, err := tcc.GetSession().GetUserDefinedVar(varName)
+	udVar, err := tcc.lookupUserDefinedVar(varName)
 	if err != nil {
 		// See ResolveVariable: an unassigned user variable is NULL and has no
 		// prepared-parameter conversion category.
@@ -2526,6 +2536,18 @@ func (tcc *TxnCompilerContext) GetProcess() *process.Process {
 	tcc.mu.Lock()
 	defer tcc.mu.Unlock()
 	return tcc.execCtx.proc
+}
+
+func (tcc *TxnCompilerContext) InstantAddSourceCovered(account uint32, def *plan.TableDef) (bool, error) {
+	lower := int64(1)
+	if ses := tcc.GetSession(); ses != nil {
+		lower = parserLowerCaseTableNames(ses)
+	}
+	var eng engine.Engine
+	if th := tcc.GetTxnHandler(); th != nil {
+		eng = th.GetStorage()
+	}
+	return compile.InstantAddPlanSourceCovered(tcc.GetContext(), eng, tcc.GetProcess(), account, def, lower)
 }
 
 func (tcc *TxnCompilerContext) GetQueryResultMeta(uuid string) ([]*plan.ColDef, string, error) {
