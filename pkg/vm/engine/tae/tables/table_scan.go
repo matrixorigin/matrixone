@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -35,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 type preservePhysicalRowsKey struct{}
@@ -570,18 +572,27 @@ func SysTableColumnMax(ctx context.Context, entry *catalog.TableEntry, readTxn t
 	}
 	it := entry.MakeDataVisibleObjectIt(readTxn)
 	defer it.Release()
+	var lock sync.Mutex
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(16)
 	for it.Next() {
 		obj := it.Item()
-		location := obj.ObjectLocation()
-		meta, err := objectio.FastLoadObjectMeta(ctx, &location, false, obj.GetObjectData().GetFs())
-		if err != nil {
-			return 0, err
-		}
-		zm := meta.MustDataMeta().MustGetColumn(schema.ColDefs[idx].SeqNum).ZoneMap()
-		if !zm.IsInited() || zm.GetType() != types.T_uint64 {
-			return 0, moerr.NewInternalErrorf(ctx, "object %s has no range of column %s", obj.ID().String(), column)
-		}
-		value = max(value, types.DecodeUint64(zm.GetMaxBuf()))
+		group.Go(func() error {
+			location := obj.ObjectLocation()
+			meta, err := objectio.FastLoadObjectMeta(groupCtx, &location, false, obj.GetObjectData().GetFs())
+			if err != nil {
+				return err
+			}
+			zm := meta.MustDataMeta().MustGetColumn(schema.ColDefs[idx].SeqNum).ZoneMap()
+			if !zm.IsInited() || zm.GetType() != types.T_uint64 {
+				return moerr.NewInternalErrorf(ctx, "object %s has no range of column %s", obj.ID().String(), column)
+			}
+			lock.Lock()
+			defer lock.Unlock()
+			value = max(value, types.DecodeUint64(zm.GetMaxBuf()))
+			return nil
+		})
 	}
-	return value, nil
+	err = group.Wait()
+	return value, err
 }

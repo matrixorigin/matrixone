@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_7"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -751,6 +752,23 @@ func TestUpgradeRetryBackoff(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, []time.Duration{0, time.Second, 3 * time.Second, 7 * time.Second, 15 * time.Second, 25 * time.Second, 35 * time.Second}, attempts)
+	})
+}
+
+// A CN that waited for the lock of another one retries at once, but only once.
+func TestUpgradeRetryAfterLockConflict(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var attempts []time.Duration
+		err := retryRun(t.Context(), runtime.DefaultRuntime().Logger(), "conflict", func(context.Context) error {
+			attempts = append(attempts, time.Since(start))
+			if len(attempts) < 4 {
+				return moerr.NewTxnNeedRetryNoCtx()
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, []time.Duration{0, 0, time.Second, 3 * time.Second}, attempts)
 	})
 }
 
