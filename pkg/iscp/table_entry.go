@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"go.uber.org/zap"
 )
 
@@ -239,6 +238,7 @@ func (t *TableEntry) markIterationPending(iter *IterationContext) error {
 	for i, job := range jobs {
 		job.currentLSN = iter.lsn[i]
 		job.state = ISCPJobState_Pending
+		job.idleWatermarkStale = false
 	}
 	return nil
 }
@@ -278,23 +278,21 @@ type watermarkFlush struct {
 	watermark types.TS
 }
 
-func (t *TableEntry) tryFlushWatermark(
-	ctx context.Context,
-	txn client.TxnOperator,
-	threshold time.Duration,
-) (updates []watermarkFlush, err error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for _, jobEntry := range t.jobs {
-		needFlush, err := jobEntry.tryFlushWatermark(ctx, txn, threshold)
-		if err != nil {
-			return nil, err
+func (t *TableEntry) idleWatermarkFlushes(threshold time.Duration) []watermarkFlush {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var updates []watermarkFlush
+	for _, job := range t.jobs {
+		if !job.isActiveAndCompleted() || job.idleWatermarkStale ||
+			job.watermark.Physical()-job.persistedWatermark.Physical() < threshold.Nanoseconds() {
+			continue
 		}
-		if needFlush {
-			updates = append(updates, watermarkFlush{table: t, job: jobEntry, lsn: jobEntry.currentLSN, watermark: jobEntry.watermark})
+		if t.exec != nil && t.exec.IsJobFenced(NewJobRuntimeKey(t.accountID, t.tableID, job.jobName, job.jobID)) {
+			continue
 		}
+		updates = append(updates, watermarkFlush{table: t, job: job, lsn: job.currentLSN, watermark: job.watermark})
 	}
-	return updates, nil
+	return updates
 }
 
 func (t *TableEntry) String() string {
