@@ -1592,6 +1592,13 @@ func doSetVar(
 		}
 	}
 	evaluateAssignment := func(index int, assign *tree.VarAssignmentExpr) (evaluatedAssignment, error) {
+		// System SET accepts bare values such as character_set_results=utf8.
+		// A user variable RHS instead resolves a bare name as a column.
+		if !assign.System && !assign.SetNames {
+			if col, ok := assign.Value.(*tree.UnresolvedName); ok && col.NumParts == 1 {
+				return evaluatedAssignment{}, moerr.NewBadFieldError(execCtx.reqCtx, col.ColNameOrigin(), "field list")
+			}
+		}
 		isBin := false
 		var value interface{}
 		var valueType plan.Type

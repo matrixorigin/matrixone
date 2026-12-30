@@ -122,6 +122,13 @@ select id,
 from t_bit_numeric
 order by id;
 
+-- Retain the full unsigned BIT value and the decimal dividend scale.
+select id,
+       b64 / cast(3 as decimal(10,2)) as bit_over_decimal,
+       cast(id as decimal(10,2)) / b8 as decimal_over_bit
+from t_bit_numeric
+order by id;
+
 select id, b64 div b64 as bit64_self_div
 from t_bit_numeric
 where id in (2, 3)

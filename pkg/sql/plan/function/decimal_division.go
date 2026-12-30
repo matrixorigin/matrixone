@@ -73,6 +73,10 @@ func exactDivisionOperandType(source, effective types.Type) (precision, scale in
 	case source.Oid.IsInteger():
 		return integerDecimalDigits(source.Oid), 0, true
 	case source.Oid == types.T_bit:
+		// MySQL uses M as the precision of BIT(M) in exact division.
+		if source.Width > 0 {
+			return source.Width, 0, true
+		}
 		return integerDecimalDigits(source.Oid), 0, true
 	case source.Oid == types.T_bool:
 		// TRUE/FALSE divide as 1/0: exactly one integral digit, scale zero.
