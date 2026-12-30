@@ -1966,6 +1966,50 @@ func stubCommittedMembershipFromGossip(t *testing.T) {
 	}
 }
 
+func TestCheckZombieReplicas_EmptyMembership(t *testing.T) {
+	originalGossip, originalCommitted := getShardMembershipFn, getCommittedShardMembershipFn
+	t.Cleanup(func() {
+		getShardMembershipFn, getCommittedShardMembershipFn = originalGossip, originalCommitted
+	})
+	// A peer can serve a committed configuration even while its gossip view is empty.
+	getShardMembershipFn = func(context.Context, string, string, uint64) (map[uint64]string, uint64, bool, error) {
+		return map[uint64]string{}, 0, true, nil
+	}
+	peers := []string{"peer-1", "peer-2"}
+	l := &store{runtime: runtime.DefaultRuntime()}
+	l.cfg.HAKeeperClientConfig.ServiceAddresses = peers
+	shards := []metadata.LogShard{{LogShardRecord: metadata.LogShardRecord{ShardID: 1}, ReplicaID: 11}}
+	for _, tc := range []struct {
+		name    string
+		members map[uint64]string
+		err     error
+		removed bool
+	}{
+		{name: "no other reply", err: context.DeadlineExceeded},
+		{name: "still a member", members: map[uint64]string{11: "local"}},
+		{name: "removed", members: map[uint64]string{12: "other"}, removed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var queried []string
+			getCommittedShardMembershipFn = func(_ context.Context, _, address string, _ uint64) (map[uint64]string, uint64, error) {
+				queried = append(queried, address)
+				if address == peers[0] {
+					// Even a nonzero epoch cannot turn an empty reply into proof of removal.
+					return map[uint64]string{}, 3, nil
+				}
+				return tc.members, 4, tc.err
+			}
+			zombies := l.checkZombieReplicas(t.Context(), shards, nil, nil)
+			require.Equal(t, peers, queried)
+			if tc.removed {
+				require.Equal(t, startupAbsence{epoch: 4}, zombies[zombieKey{1, 11}])
+			} else {
+				require.Empty(t, zombies)
+			}
+		})
+	}
+}
+
 func TestCheckZombieReplicas_ReplicaPresent(t *testing.T) {
 	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()

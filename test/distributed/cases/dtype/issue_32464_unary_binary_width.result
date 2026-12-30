@@ -90,27 +90,33 @@ cast(null as binary) is null as cast_null;
 ➤ unary_null[-6,8,0]  ¦  function_null[-6,8,0]  ¦  cast_null[-6,8,0]  𝄀
 1  ¦  1  ¦  1
 prepare repeated_binary from 'select length(binary ?), length(binary(?)), length(cast(? as binary)), length(convert(? using binary)), hex(binary ?) = hex(cast(? as binary))';
-set @p1 = '', @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = '';
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
 ➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
 0  ¦  0  ¦  0  ¦  0  ¦  1
-set @p1 = repeat('x', 255), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = repeat('x', 255);
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
 ➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
 255  ¦  255  ¦  255  ¦  255  ¦  1
-set @p1 = repeat('x', 256), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = repeat('x', 256);
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
 ➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
 256  ¦  256  ¦  256  ¦  256  ¦  1
-set @p1 = repeat('中', 86), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = repeat('中', 86);
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
 ➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
 258  ¦  258  ¦  258  ¦  258  ¦  1
-set @p1 = unhex(concat(repeat('61', 255), '006263')), @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = unhex(concat(repeat('61', 255), '006263'));
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
 ➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
 258  ¦  258  ¦  258  ¦  258  ¦  1
-set @p1 = null, @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
+set @p1 = null;
+set @p2 = @p1, @p3 = @p1, @p4 = @p1, @p5 = @p1, @p6 = @p1;
 execute repeated_binary using @p1, @p2, @p3, @p4, @p5, @p6;
 ➤ length(binary(?))[-5,64,0]  ¦  length(binary(?))[-5,64,0]  ¦  length(cast(? as binary))[-5,64,0]  ¦  length(convert(? using binary))[-5,64,0]  ¦  hex(binary(?)) = hex(cast(? as binary))[-6,8,0]  𝄀
 null  ¦  null  ¦  null  ¦  null  ¦  null

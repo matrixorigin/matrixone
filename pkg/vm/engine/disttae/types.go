@@ -246,6 +246,12 @@ func WithSchemaCache(c cache.SchemaCacheConfig) EngineOptions {
 	return func(e *Engine) { e.config.schemaCache = c }
 }
 
+// WithOpenTablesBudget limits the estimated memory for the partition states and
+// the statistics of the subscribed tables, in bytes. 0 is no limit.
+func WithOpenTablesBudget(budget int) EngineOptions {
+	return func(e *Engine) { e.config.openTablesBudget = budget }
+}
+
 func WithSQLExecFunc(f func() ie.InternalExecutor) EngineOptions {
 	return func(e *Engine) {
 		e.config.ieFactory = f
@@ -293,6 +299,7 @@ type Engine struct {
 		ieFactory            func() ie.InternalExecutor
 		statsConf            MoTableStatsConfig
 		schemaCache          cache.SchemaCacheConfig
+		openTablesBudget     int
 		moServerStateChecker func() bool
 	}
 
@@ -550,6 +557,12 @@ type Transaction struct {
 	// optimisticWriteSnapshot is the last snapshot through which existing
 	// writes were validated. It must not follow an unvalidated RC read advance.
 	optimisticWriteSnapshot timestamp.Timestamp
+	// pendingInsertMinSnapshotTS is the earliest SnapshotTS at which a pending
+	// non-catalog INSERT was published in this transaction. Combined with
+	// validatedInsertSnapshotTS, it lets autocommit, SI, and non-advancing RC
+	// transactions skip validatePendingInsertSchemasLocked in O(1).
+	pendingInsertMinSnapshotTS timestamp.Timestamp
+	validatedInsertSnapshotTS  timestamp.Timestamp
 	// txn workspace size, includes in memory entries and persisted entries.
 	workspaceSize uint64
 	// the approximation of total size for insert entries
@@ -1417,6 +1430,121 @@ func (txn *Transaction) adjustUpdateOrderLocked(writeOffset uint64) error {
 
 }
 
+type cloneCommitRelationKey struct {
+	account uint32
+	db      uint64
+	table   uint64
+}
+
+func cloneCommitKey(e Entry) cloneCommitRelationKey {
+	return cloneCommitRelationKey{e.accountId, e.databaseId, e.tableId}
+}
+
+// moveCloneCommitEntriesLocked moves selected entries to the beginning of a
+// dependency position, while retaining the original order of every remaining
+// entry and of entries moved to the same position.
+func (txn *Transaction) moveCloneCommitEntriesLocked(moves map[int]int) {
+	if len(moves) == 0 {
+		return
+	}
+	before := make(map[int][]Entry)
+	for i, e := range txn.writes {
+		if j, ok := moves[i]; ok {
+			before[j] = append(before[j], e)
+		}
+	}
+	ordered := make([]Entry, 0, len(txn.writes))
+	for i, e := range txn.writes {
+		ordered = append(ordered, before[i]...)
+		if _, ok := moves[i]; !ok {
+			ordered = append(ordered, e)
+		}
+	}
+	txn.beginCatalogMutation()
+	defer txn.endCatalogMutation()
+	copy(txn.writes, ordered)
+}
+
+// orderCloneCommitSpilledDeletesLocked restores delete-before-new-insert
+// ordering after a terminal delete spill, without sorting the transaction's
+// catalog history or moving raw old-schema writes across an ALTER. The
+// spill publishes new file deletes at the suffix; previous file deletes
+// and all unspilled entries already have their statement order.
+func (txn *Transaction) orderCloneCommitSpilledDeletesLocked(oldDeletes map[*batch.Batch]struct{}) {
+	start := len(txn.writes)
+	for start > 0 {
+		e := txn.writes[start-1]
+		if e.typ != DELETE || e.fileName == "" {
+			break
+		}
+		if _, ok := oldDeletes[e.bat]; ok {
+			break
+		}
+		start--
+	}
+	if start == len(txn.writes) {
+		return
+	}
+
+	// Spilled tombstones are materialized with the final relation definition.
+	// They must not jump before an earlier ALTER of that relation. An INSERT
+	// in that earlier schema is not the new row of the final-schema UPDATE.
+	firstInsert := make(map[cloneCommitRelationKey]int)
+	for i, e := range txn.writes[:start] {
+		if e.isCatalog() {
+			continue
+		}
+		k := cloneCommitKey(e)
+		if e.typ == ALTER {
+			delete(firstInsert, k)
+		} else if e.typ == INSERT && !e.cloneSourceObjects {
+			if _, ok := firstInsert[k]; !ok {
+				firstInsert[k] = i
+			}
+		}
+	}
+	moves := make(map[int]int)
+	for i := start; i < len(txn.writes); i++ {
+		if j, ok := firstInsert[cloneCommitKey(txn.writes[i])]; ok {
+			moves[i] = j
+		}
+	}
+	txn.moveCloneCommitEntriesLocked(moves)
+}
+
+// orderCloneCommitAttachmentsLocked satisfies the imported-object dependency
+// after compaction without applying the per-statement UPDATE ordering to
+// every statement in the transaction. In particular, catalog name reuse and
+// pre-ALTER row writes must stay in their original statement order.
+//
+// Only late imported attachments are moved, before the first DELETE of their
+// own physical relation. All other entries keep their original relative order.
+// The caller holds the transaction lock and has compacted retired slots.
+func (txn *Transaction) orderCloneCommitAttachmentsLocked() {
+	firstDelete := make(map[cloneCommitRelationKey]int)
+	for i, e := range txn.writes {
+		if e.typ == DELETE && !e.isCatalog() {
+			k := cloneCommitKey(e)
+			if _, ok := firstDelete[k]; !ok {
+				firstDelete[k] = i
+			}
+		}
+	}
+	if len(firstDelete) == 0 {
+		return
+	}
+	moves := make(map[int]int)
+	for i, e := range txn.writes {
+		if e.typ != INSERT || !e.cloneSourceObjects || e.isCatalog() {
+			continue
+		}
+		if j, ok := firstDelete[cloneCommitKey(e)]; ok && i > j {
+			moves[i] = j
+		}
+	}
+	txn.moveCloneCommitEntriesLocked(moves)
+}
+
 type cloneGCScope int
 
 const (
@@ -2000,6 +2128,10 @@ func (txn *Transaction) advanceSnapshot(
 		return err
 	}
 
+	if err := txn.validatePendingInsertSchemasLocked(ctx); err != nil {
+		return err
+	}
+
 	return txn.validateOptimisticWritesLocked(ctx)
 }
 
@@ -2052,6 +2184,11 @@ type Entry struct {
 	// writes; the comparator must not consult that changing cache. This is only
 	// transaction-local ordering metadata, never a wire or persisted field.
 	cloneSourceObjects bool
+	// writtenNextColSeqnum records the table's NextColSeqnum when an INSERT
+	// entry (in-memory or S3-spilled) was written so RC snapshot advancement
+	// and pre-commit checks can detect concurrent Instant ADD COLUMN and return
+	// retryable ErrTxnNeedRetryWithDefChanged before TN rejects the stale layout.
+	writtenNextColSeqnum uint32
 	//tuples would be applied to the table which belongs to the tenant(accountId)
 	bat *batch.Batch
 	// attrs names bat's columns, one name per vector. It is the entry's own

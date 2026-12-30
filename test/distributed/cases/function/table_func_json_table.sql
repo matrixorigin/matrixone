@@ -12,6 +12,9 @@ select jt.n from json_table('[1,2]', '$[*]' columns(n int path '$')) jt order by
 select jt.o,jt.n,jt.present from json_table(cast('[{"n":7},{}]' as json), '$[*]' columns(o for ordinality,n int path '$.n' default '9' on empty,present int exists path '$.n')) jt order by jt.o;
 select jt.n from json_table('[]', '$[*]' columns(n int path '$')) jt;
 select jt.n from json_table(null, '$[*]' columns(n int path '$')) jt;
+-- JSON booleans convert to numbers in both paths and defaults. Quoted booleans still trigger ON ERROR.
+select jt.n,jt.i,jt.d,jt.x,jt.d_default,jt.x_null from json_table('[true,false,1,0,"true",null]', '$[*]' columns(n for ordinality,i int path '$' null on error,d double path '$' null on error,x decimal(12,2) path '$' default '99' on error,d_default double path '$' default '99' on error,x_null decimal(12,2) path '$' null on error)) jt order by jt.n;
+select jt.d,jt.x from json_table('["false"]', '$[*]' columns(d double path '$' default 'true' on error,x decimal(12,2) path '$' default 'false' on error)) jt;
 -- 字符集声明必须保留到输出类型；未声明的 VARCHAR 保持原有行为。
 select jt.channel from json_table('["alpha","beta"]', '$[*]' columns(channel varchar(150) path '$')) jt order by jt.channel;
 select jt.channel,charset(jt.channel),collation(jt.channel) from json_table('["alpha","beta"]', '$[*]' columns(channel varchar(150) character set utf8mb4 path '$')) jt order by jt.channel;

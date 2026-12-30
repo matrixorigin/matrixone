@@ -258,7 +258,7 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 		return publish(text)
 	}))
 	c.scopes = []*Scope{root}
-	setContextForParallelScope(root, proc.Ctx, proc.Cancel)
+	c.setContextForParallelScope(root, proc.Ctx, proc.Cancel)
 	// Filtering scans own allocation accounts, and parallel scan workers attach
 	// to the attempt when they are cloned. Open it as Compile.Run does, and seal
 	// it after the pipeline quiesces but before FreeOperator recycles owners.

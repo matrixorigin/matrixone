@@ -386,6 +386,9 @@ func (s *Server) Close() error {
 		if s.stopper != nil {
 			s.stopper.Stop()
 		}
+		if s.closeErr == nil {
+			s.withdrawViewMetadataAdmission()
+		}
 		if s.handler != nil {
 			s.handler.closeDependencies()
 		}

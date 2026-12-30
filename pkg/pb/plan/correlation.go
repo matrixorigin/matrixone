@@ -228,10 +228,10 @@ func (q *Query) proveSharedCTEClosure(root int32, invocation bool, admit func(in
 }
 
 // IsStatementSharedCTEStep identifies a once-run CTE source explicitly
-// admitted by MERGE binding. The step owner remains region zero even if
+// admitted by MERGE or UPDATE binding. The step owner remains region zero even if
 // every reader is in a dependent invocation.
 func (q *Query) IsStatementSharedCTEStep(step int32) bool {
-	if q == nil || q.StmtType != Query_MERGE || q.Correlation == nil ||
+	if q == nil || (q.StmtType != Query_MERGE && q.StmtType != Query_UPDATE) || q.Correlation == nil ||
 		step < 0 || int(step) >= len(q.Steps) || int(step) >= len(q.Correlation.StepOwners) ||
 		q.Correlation.StepOwners[step] != 0 {
 		return false

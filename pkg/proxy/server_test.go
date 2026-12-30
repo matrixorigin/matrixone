@@ -153,3 +153,72 @@ func TestNewServer(t *testing.T) {
 		}
 	}()
 }
+
+type withdrawalClient struct {
+	mockHAKeeperClient
+	admission logservicepb.ViewMetadataAdmission
+	mu        sync.Mutex
+	sent      []logservicepb.ProxyHeartbeat
+	closed    bool
+}
+
+func (c *withdrawalClient) AllocateIDByKey(context.Context, string) (uint64, error) {
+	return 9, nil
+}
+
+func (c *withdrawalClient) SendProxyHeartbeat(
+	_ context.Context, hb logservicepb.ProxyHeartbeat,
+) (logservicepb.CommandBatch, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return logservicepb.CommandBatch{}, errors.New("heartbeat after close")
+	}
+	c.sent = append(c.sent, hb)
+	admission := c.admission
+	return logservicepb.CommandBatch{ViewMetadataAdmission: &admission}, nil
+}
+
+func (c *withdrawalClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	return nil
+}
+
+func TestCloseWithdrawsAdmission(t *testing.T) {
+	for name, test := range map[string]struct {
+		admission logservicepb.ViewMetadataAdmission
+		withdraws bool
+	}{
+		"enabled":    {logservicepb.ViewMetadataAdmission{Enabled: true, Ready: true, Generation: 9}, true},
+		"preparing":  {logservicepb.ViewMetadataAdmission{Preparing: true, Generation: 9}, false},
+		"superseded": {logservicepb.ViewMetadataAdmission{Enabled: true, Generation: 10}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer leaktest.AfterTest(t)()
+			runtime.SetupServiceBasedRuntime(t.Name(), runtime.DefaultRuntime())
+			client := &withdrawalClient{admission: test.admission}
+			s, err := NewServer(context.Background(), Config{UUID: t.Name(), ListenAddress: "127.0.0.1:0"},
+				WithRuntime(runtime.ServiceRuntime(t.Name())), WithHAKeeperClient(client))
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return s.viewMetadataAdmission.Load() != nil }, 10*time.Second, time.Millisecond)
+			require.NoError(t, s.Close())
+			require.NoError(t, s.Close())
+			var withdrawals int
+			for _, hb := range client.sent {
+				require.Equal(t, uint64(9), hb.ViewMetadataAdmissionGeneration)
+				require.NotNil(t, hb.CatalogMetadataCapabilities)
+				if !hb.ViewMetadataAdmissionSupported {
+					withdrawals++
+				}
+			}
+			if !test.withdraws {
+				require.Zero(t, withdrawals)
+				return
+			}
+			require.Equal(t, 1, withdrawals)
+			require.False(t, client.sent[len(client.sent)-1].ViewMetadataAdmissionSupported, "no heartbeat may follow")
+		})
+	}
+}

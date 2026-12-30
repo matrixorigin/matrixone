@@ -29,9 +29,48 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/pSpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+func TestConnectorPublishesEnqueueAndCapacityWait(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	defer proc.Free()
+	src := newConnectorSpoolTestBatch(t, mp, 4)
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{src})
+	defer child.Free(proc, false, nil)
+	reg := process.NewPipelineEdge(2, 0)
+	conn := &Connector{Reg: reg}
+	conn.AppendChild(child)
+	defer func() {
+		if conn.ctr.sp != nil {
+			conn.Reset(proc, true, context.Canceled)
+		}
+		conn.CleanupDeferredSpool()
+		conn.Free(proc, false, nil)
+	}()
+	require.NoError(t, conn.Prepare(proc))
+	_, err := vm.Exec(conn, proc)
+	require.NoError(t, err)
+	select {
+	case signal := <-reg.Ch2:
+		got, err := signal.Action()
+		require.NoError(t, err)
+		require.Equal(t, 4, got.RowCount())
+		conn.ctr.sp.ReleaseCurrent(0)
+	default:
+		t.Fatal("connector did not enqueue the batch")
+	}
+	conn.Reset(proc, false, nil)
+	stats := conn.OpAnalyzer.GetOpStats().ExtraStats
+	require.Positive(t, stats["ExchangeOutputCapacityWaitNanos"])
+	require.Positive(t, stats["ExchangeLocalEnqueueNanos"])
+	require.Zero(t, conn.ctr.capacityWaitTime)
+	require.Zero(t, conn.ctr.enqueueTime)
+}
 
 func TestConnectorResetAbortsSpoolWhenTerminalSignalCannotBeDelivered(t *testing.T) {
 	warnings := metricv2.PipelineCleanupEventCounter.WithLabelValues("connector_cleanup_send_terminal_signal")
