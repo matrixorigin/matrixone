@@ -98,7 +98,7 @@ func TestLogtailSubscriptionErrorIsAttemptLocal(t *testing.T) {
 
 	replacement := &subEntry{dbID: db, state: Subscribing}
 	c.subscribed.m[table] = replacement
-	_, _, err := c.waitForSubscriptionChange(t.Context(), db, table, Subscribing, pending)
+	_, _, err := c.waitForSubscriptionChange(t.Context(), 0, db, table, Subscribing, pending)
 	require.ErrorContains(t, err, "TN failed to collect logtail")
 	require.False(t, replacement.retrySubscribe)
 	for _, state := range []SubscribeState{SubRspReceived, Subscribed, Unsubscribing} {

@@ -827,7 +827,7 @@ func TestPushClient_LoadAndConsumeLatestCkp(t *testing.T) {
 	c.subscriber.sendSubscribe = func(ctx context.Context, id api.TableID) error {
 		return nil
 	}
-	state, _, err = c.toSubIfUnsubscribedAttempt(ctx, dbID22, tableID22)
+	state, _, err = c.toSubIfUnsubscribedAttempt(ctx, 0, dbID22, tableID22)
 	assert.NoError(t, err)
 	assert.Equal(t, Subscribing, state)
 
@@ -836,7 +836,7 @@ func TestPushClient_LoadAndConsumeLatestCkp(t *testing.T) {
 	c.subscriber.sendSubscribe = func(ctx context.Context, id api.TableID) error {
 		return moerr.NewInternalErrorNoCtx("mock subscribe error")
 	}
-	state, _, err = c.toSubIfUnsubscribedAttempt(ctx, dbID23, tableID23)
+	state, _, err = c.toSubIfUnsubscribedAttempt(ctx, 0, dbID23, tableID23)
 	assert.Error(t, err)
 	assert.Equal(t, Unsubscribed, state)
 
@@ -3123,7 +3123,7 @@ func TestSubscriptionSendFailurePreservesReplacement(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := c.toSubIfUnsubscribedAttempt(ctx, 10, 100)
+		_, _, err := c.toSubIfUnsubscribedAttempt(ctx, 0, 10, 100)
 		done <- err
 	}()
 	select {
@@ -3133,7 +3133,7 @@ func TestSubscriptionSendFailurePreservesReplacement(t *testing.T) {
 	}
 
 	// Waiters join the existing attempt even before the send returns.
-	state, old, created, err := c.trySubscribe(ctx, 10, 100, nil)
+	state, old, created, err := c.trySubscribe(ctx, 0, 10, 100, nil)
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Equal(t, Subscribing, state)
@@ -3231,7 +3231,7 @@ func TestFailedCheckpointReplayRetiresSubscriptionBeforeRetry(t *testing.T) {
 		sends++
 		return nil
 	}
-	state, _, created, err := c.trySubscribe(context.Background(), dbID, tableID, nil)
+	state, _, created, err := c.trySubscribe(context.Background(), 0, dbID, tableID, nil)
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Equal(t, Unsubscribing, state)
@@ -3243,7 +3243,7 @@ func TestFailedCheckpointReplayRetiresSubscriptionBeforeRetry(t *testing.T) {
 	c.subscribed.setTableUnsubscribeFromClient(dbID, tableID, nil)
 	require.NotContains(t, c.subscribed.m, tableID)
 	require.NotContains(t, c.eng.partitions, [2]uint64{dbID, tableID})
-	state, _, created, err = c.trySubscribe(context.Background(), dbID, tableID, nil)
+	state, _, created, err = c.trySubscribe(context.Background(), 0, dbID, tableID, nil)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.Equal(t, Subscribing, state)
@@ -3385,7 +3385,7 @@ func TestCanceledSubscribeWaitDoesNotMarkReplacement(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
-		_, _, err := c.waitForSubscriptionChange(ctx, dbID, tableID, Subscribing, attempt)
+		_, _, err := c.waitForSubscriptionChange(ctx, 0, dbID, tableID, Subscribing, attempt)
 		result <- err
 	}()
 	replacement := &subEntry{dbID: dbID, state: Subscribing}
@@ -3408,7 +3408,7 @@ func TestCanceledSubscribeWaitAfterResponseMarksOriginalAttempt(t *testing.T) {
 	require.Same(t, attempt, c.subscribed.m[tableID])
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, err := c.waitForSubscriptionChange(ctx, dbID, tableID, Subscribing, attempt)
+	_, _, err := c.waitForSubscriptionChange(ctx, 0, dbID, tableID, Subscribing, attempt)
 	require.ErrorIs(t, err, context.Canceled)
 	require.True(t, attempt.retrySubscribe)
 }
@@ -4476,7 +4476,7 @@ func catalogTupleAttrsForTest(id uint64) []string {
 }
 
 func (c *PushClient) toSubIfUnsubscribed(ctx context.Context, dbId, tblId uint64) (SubscribeState, error) {
-	state, _, err := c.toSubIfUnsubscribedAttempt(ctx, dbId, tblId)
+	state, _, err := c.toSubIfUnsubscribedAttempt(ctx, 0, dbId, tblId)
 	return state, err
 }
 
@@ -4563,12 +4563,12 @@ func TestSubscriptionPollSharesReadLock(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ok, state, current, err := c.pollSubscriptionChange(t.Context(), 1, 2, Subscribing, ent)
+		ok, state, current, err := c.pollSubscriptionChange(t.Context(), 0, 1, 2, Subscribing, ent)
 		assert.NoError(t, err)
 		assert.False(t, ok)
 		assert.Equal(t, Subscribing, state)
 		assert.Same(t, ent, current)
-		ok, state, current, err = c.pollSubscriptionChange(t.Context(), 1, 2, Unsubscribing, ent)
+		ok, state, current, err = c.pollSubscriptionChange(t.Context(), 0, 1, 2, Unsubscribing, ent)
 		assert.Same(t, ent, current)
 		assert.NoError(t, err)
 		assert.True(t, ok)
@@ -4603,7 +4603,7 @@ func TestCanceledSubscriptionPollDoesNotAdoptAnotherRequest(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			c.SetSubscribeState(dbID, tableID, tc.next)
-			changed, _, current, err := c.pollSubscriptionChange(ctx, dbID, tableID, tc.waiting, nil)
+			changed, _, current, err := c.pollSubscriptionChange(ctx, 0, dbID, tableID, tc.waiting, nil)
 			require.ErrorIs(t, err, context.Canceled)
 			require.True(t, changed)
 			require.Nil(t, current)
@@ -4620,7 +4620,7 @@ func TestSubscriptionWaitHandsOffOnlyTheObservedResponse(t *testing.T) {
 		c.SetSubscribeState(dbID, tableID, waiting)
 		old := c.subscribed.m[tableID]
 		c.subscribed.setTableSubNotExist(dbID, tableID)
-		state, response, err := c.waitForSubscriptionChange(t.Context(), dbID, tableID, waiting, old)
+		state, response, err := c.waitForSubscriptionChange(t.Context(), 0, dbID, tableID, waiting, old)
 		require.NoError(t, err)
 		require.Equal(t, SubRspTableNotExist, state)
 		require.Same(t, c.subscribed.m[tableID], response)
@@ -4733,7 +4733,7 @@ func TestCancellationBeforeJoiningExistingAttempt(t *testing.T) {
 	c.subscribed.m = map[uint64]*subEntry{2: {dbID: 1, state: SubRspReceived}}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, _, err := c.toSubIfUnsubscribedAttempt(ctx, 1, 2)
+	_, _, err := c.toSubIfUnsubscribedAttempt(ctx, 0, 1, 2)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -4746,7 +4746,7 @@ func TestConcurrentSubscriptionPollKeepsAttempt(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 20 {
 			wg.Go(func() {
-				changed, state, current, err := c.pollSubscriptionChange(t.Context(), 1000, 100, waiting, entry)
+				changed, state, current, err := c.pollSubscriptionChange(t.Context(), 0, 1000, 100, waiting, entry)
 				assert.NoError(t, err)
 				assert.False(t, changed)
 				assert.Equal(t, waiting, state)

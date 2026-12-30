@@ -325,6 +325,16 @@ func (l *TableLookup) Account(ctx context.Context, dbID uint64) (account uint32,
 	return account, exists, nil
 }
 
+// IsTableOpen tells if the catalog has the entry of the table. It does not load it.
+func (catalog *Catalog) IsTableOpen(databaseID, id uint64) bool {
+	db, err := catalog.GetDatabaseByID(databaseID)
+	if err != nil {
+		return false
+	}
+	_, err = db.GetTableEntryByID(id)
+	return err == nil
+}
+
 // OpenTableByName is OpenTable for a table that is known by its name.
 func (catalog *Catalog) OpenTableByName(
 	ctx context.Context, db *DBEntry, account uint32, name string, snapshot types.TS,
