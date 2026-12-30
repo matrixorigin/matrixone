@@ -1,6 +1,15 @@
 SELECT TIME_TO_SEC('22:23:00') AS result1;
 result1
 80580
+SELECT CAST(TIME('20240229123456.789000') AS CHAR) AS direct_time,
+CAST(TIME(CAST('20240229123456.789000' AS DATETIME(6))) AS CHAR) AS datetime_time,
+TIME_TO_SEC('20240229123456.789000') AS seconds_in_day;
+➤ direct_time[12,65535,0]  ¦  datetime_time[12,65535,0]  ¦  seconds_in_day[-5,64,0]  𝄀
+12:34:56.789000  ¦  12:34:56.789000  ¦  45296
+SELECT CAST(TIME('20240229123456') AS CHAR) AS direct_time,
+TIME_TO_SEC('20240229123456') AS seconds_in_day;
+➤ direct_time[12,65535,0]  ¦  seconds_in_day[-5,64,0]  𝄀
+12:34:56  ¦  45296
 SELECT TIME_TO_SEC('22:23:00') AS test1;  # 80280 (22*3600 + 23*60 + 0)
 test1
 80580
