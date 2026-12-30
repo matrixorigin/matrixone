@@ -24,8 +24,8 @@ import (
 
 // SetFullLookup selects the unfiltered broadcast build that a recursive
 // lookup join reuses across rounds. The caller sets it after Prepare.
-func (b *HashBuild) SetFullLookup(full bool) {
-	b.ctr.hashmapBuilder.fullLookup = full && !b.canSpill() && b.RuntimeFilterSpec == nil
+func (hashBuild *HashBuild) SetFullLookup(full bool) {
+	hashBuild.ctr.hashmapBuilder.fullLookup = full && !hashBuild.canSpill() && hashBuild.RuntimeFilterSpec == nil
 }
 
 type lookupRun struct {
