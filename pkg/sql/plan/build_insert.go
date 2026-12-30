@@ -122,6 +122,7 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isPrepareStmt bool) (p 
 
 	lastNodeId := rewriteInfo.rootId
 	sourceStep := builder.appendStep(lastNodeId)
+	builder.legacyDMLSource = true
 	query, err := builder.createQuery()
 	if err != nil {
 		return nil, err

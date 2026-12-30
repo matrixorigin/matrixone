@@ -48,6 +48,7 @@ func extractToDateReturnType(format string, legacy bool) (tp types.T, fsp int) {
 	return tp, fsp
 }
 
+type legacyJSONTextComparisonKey struct{}
 type legacyStrToDateBindingKey struct{}
 type legacyPeriodBindingKey struct{}
 type legacyEpochBindingKey struct{}
@@ -59,6 +60,7 @@ type legacyBinBindingKey struct{}
 // Restore the saved function semantics when rebinding schema SQL.
 // The released binder used the same mode for every call in an expression.
 func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
+	var legacyJSONText, realJSONText bool
 	var legacyStrToDate, legacyPeriod, legacyEpoch, legacyFormat, legacyIntegerCast bool
 	var legacyJSONCast, explicitJSONCast bool
 	var binComparison bool
@@ -87,6 +89,18 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 			case 6, 7:
 				// Fresh fractional formatters wrap the one-argument call.
 				legacyEpoch = true
+			}
+		}
+		switch id {
+		case function.JSON_NUMERIC_COMPARE, function.JSON_NUMERIC_KEY:
+			realJSONText = realJSONText || slot == 2
+		case function.EQUAL, function.NOT_EQUAL, function.NULL_SAFE_EQUAL, function.LESS_THAN,
+			function.LESS_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL, function.BETWEEN:
+			for _, arg := range call.GetArgs() {
+				if cast := catalogImplicitCast(arg); cast != nil && makeTypeByPlan2Expr(arg).IsNumeric() &&
+					isUnquotedJSONExtract(cast.Args[0]) {
+					legacyJSONText = true
+				}
 			}
 		}
 		if id == function.CAST && slot == 1 && !call.SyntaxExplicitCast &&
@@ -127,6 +141,12 @@ func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
 	}
 	if legacyPeriod {
 		ctx = context.WithValue(ctx, legacyPeriodBindingKey{}, true)
+	}
+	// Released comparisons coerced ->> through the ordinary overload's
+	// implicit numeric cast. Never replace a saved REAL key or range.
+	// Rebind the original SQL and retain the full binding identity check.
+	if legacyJSONText && !realJSONText {
+		ctx = context.WithValue(ctx, legacyJSONTextComparisonKey{}, true)
 	}
 	return ctx
 }

@@ -202,13 +202,68 @@ func encodeProcessInfo(
 func appendWriteBackOperator(c *Compile, s *Scope) *Scope {
 	rs := c.newMergeScope([]*Scope{s})
 	if conn, ok := s.RootOp.(*connector.Connector); ok && conn.Reg == rs.Proc.Reg.MergeReceivers[0] && conn.Reg.NilBatchCnt > 1 {
-		s.remoteWriteBackEdge = conn.Reg
+		s.exclusiveParallelConnectorEdge = conn.Reg
 	}
 	op := output.NewArgument().
 		WithFunc(c.fill)
 	op.SetIdx(-1)
 	rs.setRootOperator(op)
 	return rs
+}
+
+// restoreRemoteParallelConnectorEdges runs after decoding has resolved
+// Connector register references. Only the local template that exclusively
+// owns an entire edge may retire sender copies that were never started.
+func restoreRemoteParallelConnectorEdges(root *Scope, addr string) {
+	var producers map[*process.WaitRegister]int
+	var visit func(*Scope)
+	visit = func(scope *Scope) {
+		if scope.Magic == Remote && !scope.ipAddrMatch(addr) {
+			return // A nested RemoteRun will decode its own fragment.
+		}
+		for i, input := range scope.PreScopes {
+			if scope.Magic == Merge && input.Magic == Remote && input.ipAddrMatch(addr) && input.NodeInfo.Mcpu > 1 {
+				edge := directMergeConnectorEdge(scope, i)
+				if edge != nil && edge.NilBatchCnt == input.NodeInfo.Mcpu {
+					if producers == nil {
+						producers = countPipelineEdgeProducers(root)
+					}
+					if producers[edge] == 1 {
+						input.exclusiveParallelConnectorEdge = edge
+					}
+				}
+			}
+			visit(input)
+		}
+	}
+	visit(root)
+}
+
+// Count logical producers, before any parallel templates are expanded. A
+// Dispatch or remote receiver can share a register with a direct Connector.
+func countPipelineEdgeProducers(roots ...*Scope) map[*process.WaitRegister]int {
+	counts := make(map[*process.WaitRegister]int)
+	for _, root := range roots {
+		walkScopeTree(root, func(scope *Scope) bool {
+			switch op := scope.RootOp.(type) {
+			case *connector.Connector:
+				counts[op.Reg]++
+			case *dispatch.Dispatch:
+				for _, reg := range op.LocalRegs {
+					counts[reg]++
+				}
+			}
+			if scope.Proc != nil {
+				for _, info := range scope.RemoteReceivRegInfos {
+					if info.Idx >= 0 && info.Idx < len(scope.Proc.Reg.MergeReceivers) {
+						counts[scope.Proc.Reg.MergeReceivers[info.Idx]]++
+					}
+				}
+			}
+			return false
+		})
+	}
+	return counts
 }
 
 // fillPipeline convert the scope to pipeline.Pipeline structure through 2 iterations.

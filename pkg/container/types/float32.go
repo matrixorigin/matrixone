@@ -37,5 +37,14 @@ func (n Float32ScaleNormalizer) Normalize(value float32) float32 {
 	if n.factor == 0 {
 		return value
 	}
-	return float32(math.Round(float64(value)*n.factor) / n.factor)
+	return float32(n.NormalizeToFloat64(value))
+}
+
+// NormalizeToFloat64 keeps the SQL scale when comparing in DOUBLE.
+// Narrowing the rounded value to FLOAT first would lose decimal precision.
+func (n Float32ScaleNormalizer) NormalizeToFloat64(value float32) float64 {
+	if n.factor == 0 {
+		return float64(value)
+	}
+	return math.Round(float64(value)*n.factor) / n.factor
 }

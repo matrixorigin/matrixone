@@ -476,3 +476,22 @@ func TestWarningDiagnosticCR2IndependentCutoffs(t *testing.T) {
 	require.Zero(t, budget.used)
 	require.Zero(t, budget.constraintUsed)
 }
+
+func TestRepeatedWarningRetainsOnlyBudgetedPrefix(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(2 * WarningDiagnosticRecordBytes("a"))
+	batch := NewWarningDiagnosticBatch(10, true, budget)
+	calls := 0
+	batch.AddRepeatedWarning(1292, ^uint64(0), func() string {
+		calls++
+		return "a"
+	})
+	batch.AddRepeatedWarning(1292, 4, func() string { t.Fatal("sealed"); return "" })
+	total, records, _, charge, _ := batch.Take()
+	require.Equal(t, ^uint64(0), total)
+	require.Equal(t, 1, calls)
+	require.Len(t, records, 2)
+	require.Equal(t, "a", records[0].Message)
+	require.Equal(t, "a", records[1].Message)
+	budget.Release(charge)
+	require.Zero(t, budget.Used())
+}

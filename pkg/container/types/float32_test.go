@@ -54,3 +54,12 @@ func TestFloat32ScaleNormalizer(t *testing.T) {
 	require.True(t, math.Signbit(float64(negativeTiny)))
 	require.True(t, math.IsNaN(float64(maxScale.Normalize(float32(math.NaN())))))
 }
+
+func TestFloat32ScaleNormalizerToFloat64(t *testing.T) {
+	n := NewFloat32ScaleNormalizer(2)
+	require.Equal(t, 1.20, n.NormalizeToFloat64(1.2))
+	require.Equal(t, -0.10, n.NormalizeToFloat64(-0.1))
+	require.Equal(t, -1.13, n.NormalizeToFloat64(-1.125))
+	require.Equal(t, 1000000.0, n.NormalizeToFloat64(999999.99))
+	require.Equal(t, float64(float32(1.2)), NewFloat32ScaleNormalizer(0).NormalizeToFloat64(1.2))
+}

@@ -303,6 +303,10 @@ type RuntimeConfig struct {
 	// segment order) or empty when the caller requested no include columns — so a
 	// million-row stream boxes nothing.
 	Emit func(out *SearchOutput) error
+	// EmitDone is closed when the caller cancels or finishes consuming the query
+	// (both streaming and bounded Top-K). Inner fulltext2 search loops observe it
+	// to exit promptly and release cache read locks on KILL QUERY / timeout.
+	EmitDone <-chan struct{}
 
 	// Borrowed complete build-side keys; the caller retains a reference through
 	// Search. IVF builds one exact-pk predicate or entries membership filter.
