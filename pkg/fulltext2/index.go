@@ -653,7 +653,11 @@ func (idx *Index) ReconstructLiveDocs(positionFree bool) iter.Seq2[TokenizedDoc,
 						}
 					}
 				}
-				if !yield(TokenizedDoc{Pk: seg.pk(kd.ord), Terms: terms, Positions: positions, Include: include}, nil) {
+				var docLen int32
+				if int(kd.ord) < len(seg.docLen) {
+					docLen = seg.docLen[kd.ord]
+				}
+				if !yield(TokenizedDoc{Pk: seg.pk(kd.ord), Terms: terms, Positions: positions, DocLen: docLen, Include: include}, nil) {
 					return
 				}
 			}

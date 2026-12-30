@@ -180,6 +180,10 @@ type TokenizedDoc struct {
 	Pk        any
 	Terms     []string
 	Positions []int32 // byte position of Terms[i] (parallel to Terms)
+	// DocLen, when > 0, overrides len(Terms) as the stored document length. Used by
+	// POSITION_FREE MERGE so a doc whose per-term TF was capped at MaxCappedTf (255)
+	// keeps its true original token count instead of shrinking to sum(cappedTF).
+	DocLen int32
 	// Include holds this doc's INCLUDE column values in column order (nil element = SQL
 	// NULL; a nil slice = all NULL). Only meaningful when the segment is built with
 	// WithIncludeTypes; ignored otherwise.
@@ -206,7 +210,11 @@ func BuildSegmentFromTokenized(id string, pkType int32, docs []TokenizedDoc, opt
 			}
 			addPosting(global, w, int64(ord), pos)
 		}
-		s.docLen[ord] = int32(len(d.Terms))
+		dl := int32(len(d.Terms))
+		if d.DocLen > 0 {
+			dl = d.DocLen
+		}
+		s.docLen[ord] = dl
 	}
 
 	terms := assembleTerms(global, s.docLen, bo.positionFree)
@@ -374,6 +382,7 @@ func (b *Builder) SetDoc(pk any, words []WordPos, include []any) {
 	b.postings -= int64(len(d.Terms)) // drop the prior version's postings before rewriting
 	d.Terms = d.Terms[:0]
 	d.Positions = d.Positions[:0]
+	d.DocLen = 0
 	for _, w := range words {
 		if w.Word == "" {
 			continue // never index an empty token (mirrors Add's guard)
@@ -386,6 +395,17 @@ func (b *Builder) SetDoc(pk any, words []WordPos, include []any) {
 	// track the payload-byte delta so dataBytes reflects only the live version.
 	b.dataBytes += includeDataBytes(include) - includeDataBytes(d.Include)
 	d.Include = include
+}
+
+// SetDocLen overrides the stored document length for pk when Finish builds the segment.
+// Used by POSITION_FREE MERGE reconstruction where per-term TFs are capped at MaxCappedTf
+// (255), so len(Terms) undercounts docs containing high-frequency terms.
+func (b *Builder) SetDocLen(pk any, docLen int32) {
+	if docLen <= 0 {
+		return
+	}
+	ord := b.docOrd(pk)
+	b.docs[ord].DocLen = docLen
 }
 
 // SetInclude sets a doc's INCLUDE column values (assigning a fresh ord on first sight,
