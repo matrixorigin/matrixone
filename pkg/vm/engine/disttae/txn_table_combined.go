@@ -49,10 +49,12 @@ type prunePKFunc func(
 type tablesFunc func() ([]engine.Relation, error)
 
 type combinedTxnTable struct {
-	primary     *txnTable
-	pruneFunc   pruneFunc
-	tablesFunc  tablesFunc
-	prunePKFunc prunePKFunc
+	primary    *txnTable
+	pruneFunc  pruneFunc
+	tablesFunc tablesFunc
+	// Keep the unfiltered resolver for correctness checks on current membership.
+	physicalTablesFunc tablesFunc
+	prunePKFunc        prunePKFunc
 }
 
 func newCombinedTxnTable(
@@ -62,10 +64,11 @@ func newCombinedTxnTable(
 	prunePKFunc prunePKFunc,
 ) *combinedTxnTable {
 	return &combinedTxnTable{
-		primary:     primary,
-		pruneFunc:   filterNilPrunedRelations(pruneFunc),
-		tablesFunc:  filterNilTableRelations(tablesFunc),
-		prunePKFunc: filterNilPKPrunedRelations(prunePKFunc),
+		primary:            primary,
+		pruneFunc:          filterNilPrunedRelations(pruneFunc),
+		tablesFunc:         filterNilTableRelations(tablesFunc),
+		physicalTablesFunc: tablesFunc,
+		prunePKFunc:        filterNilPKPrunedRelations(prunePKFunc),
 	}
 }
 
@@ -1140,6 +1143,35 @@ func (t *combinedTxnTable) AddTableDef(context.Context, engine.TableDef) error {
 
 func (t *combinedTxnTable) DelTableDef(context.Context, engine.TableDef) error {
 	return nil
+}
+
+// physicalWriteTableIDs resolves exactly the physical relations used by the
+// combined collector, including the logical root. Unlike read-side pruning,
+// the dirty-workspace check must fail closed for an unresolved member.
+func (t *combinedTxnTable) physicalWriteTableIDs(ctx context.Context, dbID, rootID uint64) ([]uint64, error) {
+	if t == nil || t.physicalTablesFunc == nil || rootID == 0 {
+		return nil, moerr.NewInternalError(ctx, "cannot establish physical write table membership")
+	}
+	members, err := t.physicalTablesFunc()
+	if err != nil {
+		return nil, err
+	}
+	if len(members) == 0 {
+		return nil, moerr.NewInternalError(ctx, "cannot establish physical write table membership: no members")
+	}
+	ids := make([]uint64, 1, len(members)+1)
+	ids[0] = rootID
+	for _, member := range members {
+		if member == nil || member.GetDBID(ctx) != dbID {
+			return nil, moerr.NewInternalError(ctx, "cannot establish physical write table membership: invalid member")
+		}
+		id := member.GetTableID(ctx)
+		if id == 0 {
+			return nil, moerr.NewInternalError(ctx, "cannot establish physical write table membership: missing member identity")
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
 }
 
 func (t *combinedTxnTable) GetTableID(ctx context.Context) uint64 {

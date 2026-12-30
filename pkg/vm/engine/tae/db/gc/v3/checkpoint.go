@@ -1087,6 +1087,19 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 
 		}
 	}
+	// A snapshot read must not find a file in the list that is already deleted. The
+	// new checkpoint is in the list since it was written.
+	for _, deleteFile := range deleteFiles {
+		_, decodedFile := ioutil.TryDecodeTSRangeFile(deleteFile)
+		if decodedFile.IsMetadataFile() || decodedFile.IsCompactExt() {
+			logutil.Info(
+				"GC-TRACE-DELETE-CHECKPOINT-FILE",
+				zap.String("task", c.TaskNameLocked()),
+				zap.String("delete file", deleteFile),
+			)
+			c.checkpointCli.RemoveCheckpointMetaFile(decodedFile.GetName())
+		}
+	}
 	if c.GCCheckpointEnabled() {
 		if err = c.deleteFilesWithPolicy(
 			ctx,
@@ -1105,18 +1118,6 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		// Record deleted checkpoint count (each merged checkpoint is deleted)
 		if len(toMergeCheckpoint) > 0 {
 			v2.GCCheckpointDeletedCounter.Add(float64(len(toMergeCheckpoint)))
-		}
-	}
-
-	for _, deleteFile := range deleteFiles {
-		_, decodedFile := ioutil.TryDecodeTSRangeFile(deleteFile)
-		if decodedFile.IsMetadataFile() || decodedFile.IsCompactExt() {
-			logutil.Info(
-				"GC-TRACE-DELETE-CHECKPOINT-FILE",
-				zap.String("task", c.TaskNameLocked()),
-				zap.String("delete file", deleteFile),
-			)
-			c.checkpointCli.RemoveCheckpointMetaFile(decodedFile.GetName())
 		}
 	}
 	return nil

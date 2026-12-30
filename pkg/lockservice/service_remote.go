@@ -1413,6 +1413,8 @@ func (s *service) canUnlockLocalTxn(t []byte) (bool, timestamp.Timestamp) {
 type allocatorState struct {
 	id      string
 	version uint64
+	// Only in the reply to a request for a bind.
+	forgottenDefChange timestamp.Timestamp
 }
 
 func getLockTableBindWithContext(
@@ -1458,8 +1460,9 @@ func requestLockTableBind(
 		return pb.LockTable{}, allocatorState{}, ErrLockTableBindChanged
 	}
 	return v, allocatorState{
-		id:      resp.GetBind.AllocatorID,
-		version: resp.GetBind.AllocatorVersion,
+		id:                 resp.GetBind.AllocatorID,
+		version:            resp.GetBind.AllocatorVersion,
+		forgottenDefChange: resp.GetBind.TableDefChangedAt,
 	}, nil
 }
 

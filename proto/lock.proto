@@ -350,6 +350,9 @@ message GetBindResponse {
   // Acknowledges observation semantics. Legacy responses must still satisfy
   // the valid-binding checks and cannot prove retirement through absence.
   bool LookupOnly = 5;
+  // The last change of a table definition among all tables that the allocator
+  // has forgotten. The requested table can be one of them.
+  timestamp.Timestamp TableDefChangedAt = 6 [(gogoproto.nullable) = false];
 }
 
 // KeepLockTableBindRequest keep lock table bind request. CN -> TN
@@ -362,6 +365,9 @@ message KeepLockTableBindRequest {
   // accepts an in-progress drain only after the CN has observed its epoch.
   string ObservedAllocatorID = 5;
   uint64 ObservedAllocatorVersion = 6;
+  // The last change of a table definition among LockTables, if the allocator
+  // has to forget them.
+  timestamp.Timestamp TableDefChangedAt = 7 [(gogoproto.nullable) = false];
 }
 
 // KeepLockTableBindResponse keep lock table bind response. TN -> CN
@@ -370,6 +376,9 @@ message KeepLockTableBindResponse {
   Status Status = 2;
   uint64 AllocatorVersion = 3;
   string AllocatorID = 4;
+  // The allocator forgets LockTables of a request with ServiceLockEnable. Older
+  // allocators ignore them.
+  bool CanRelease = 5;
 }
 
 // SetRestartServiceRequest set restart lock service request from allocator request. operator -> TN

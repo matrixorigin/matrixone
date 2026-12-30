@@ -157,6 +157,22 @@ func TestFoldableDecimalStringComparisonUsesExactCoercion(t *testing.T) {
 		})
 	}
 
+	t.Run("text between decimal columns", func(t *testing.T) {
+		expr, err := bindFuncExprAndConstFold(ctx.GetContext(), ctx.GetProcess(), "between", []*Expr{
+			makeConcat("9007199254740992.", "0001"),
+			GetColExpr(makePlan2Type(&decimalType), 0, 0),
+			GetColExpr(makePlan2Type(&decimalType), 0, 1),
+		})
+		require.NoError(t, err)
+		for _, op := range []string{">=", "<="} {
+			comparison := findPreparedDecimalComparisonFunction(expr, op)
+			require.NotNil(t, comparison)
+			for _, arg := range comparison.GetF().Args {
+				require.Equal(t, decimalType.Oid, types.T(arg.Typ.Id))
+			}
+		}
+	})
+
 	for _, name := range []string{"in", "not_in"} {
 		for _, stringLeft := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/string_left=%t", name, stringLeft), func(t *testing.T) {
@@ -257,6 +273,92 @@ func TestDecimalStringLiteralPromotesPeerToDecimal256(t *testing.T) {
 	}
 }
 
+func TestDecimalStringBetweenUsesExactBounds(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name  string
+		upper string
+		want  types.Type
+	}{
+		{"preserve column", "9007199254740993", types.New(types.T_decimal128, 20, 0)},
+		{"fractional upper bound", "9007199254740993.0000000000000000001", types.New(types.T_decimal128, 20, 0)},
+		{"wider integer part", "100000000000000000000.1", types.New(types.T_decimal128, 22, 1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			col := makePreparedDecimalComparisonColumn(types.New(types.T_decimal128, 20, 0))
+			expr := mustBindFunction(t, ctx, "between", []*planpb.Expr{
+				col, makePlan2StringConstExprWithType("9007199254740992"), makePlan2StringConstExprWithType(test.upper),
+			})
+			fn := expr.GetF()
+			require.Equal(t, "between", fn.GetFunc().GetObjName())
+			for _, arg := range fn.Args {
+				require.Equal(t, test.want.Oid, types.T(arg.Typ.Id))
+				require.Equal(t, test.want.Scale, arg.Typ.Scale)
+			}
+			if test.want.Scale == 0 {
+				require.NotNil(t, fn.Args[0].GetCol())
+			}
+		})
+	}
+}
+
+func TestDecimalStringPredicatesKeepColumnScale(t *testing.T) {
+	for _, name := range []string{"in", "not_in", "between"} {
+		t.Run(name, func(t *testing.T) {
+			col := makePreparedDecimalComparisonColumn(types.New(types.T_decimal128, 23, 4))
+			lo := makePlan2StringConstExprWithType("-13.1250000000000001")
+			hi := makePlan2StringConstExprWithType("15.12500000000000000000000000001")
+			args := []*Expr{col, lo, hi}
+			if name != "between" {
+				items := []*Expr{lo, makePlan2StringConstExprWithType("444"), hi}
+				args = []*Expr{col, {Expr: &planpb.Expr_List{List: &planpb.ExprList{List: items}}}}
+			}
+			fn := mustBindFunction(t, context.Background(), name, args).GetF()
+			require.NotNil(t, fn)
+			require.NotNil(t, fn.Args[0].GetCol())
+			for _, arg := range fn.Args {
+				require.Equal(t, col.Typ.Id, arg.Typ.Id)
+				require.Equal(t, col.Typ.Scale, arg.Typ.Scale)
+			}
+		})
+	}
+}
+
+func TestDecimalStringBetweenPreservesPreparedBounds(t *testing.T) {
+	for _, pos := range []int{1, 2} {
+		args := []*Expr{
+			makePreparedDecimalComparisonColumn(types.New(types.T_decimal128, 20, 0)),
+			makePlan2StringConstExprWithType("41"),
+			makePlan2StringConstExprWithType("42"),
+		}
+		args[pos] = makePreparedDecimalComparisonParam(0)
+		expr := mustBindFunction(t, context.Background(), "between", args)
+		require.Equal(t, "between", expr.GetF().GetFunc().GetObjName(), "parameter at %d", pos)
+	}
+}
+
+func TestDecimalStringBetweenWithTypedParameter(t *testing.T) {
+	ctx := context.Background()
+	decimalType := types.New(types.T_decimal128, 20, 0)
+	left, err := appendSyntaxExplicitCastBeforeExpr(ctx, makePreparedDecimalComparisonParam(0), makePlan2Type(&decimalType))
+	require.NoError(t, err)
+	expr := mustBindFunction(t, ctx, "between", []*Expr{
+		left, makePlan2StringConstExprWithType("9007199254740993"), makePlan2StringConstExprWithType("9007199254740994"),
+	})
+	require.Equal(t, "between", expr.GetF().GetFunc().GetObjName())
+	for _, arg := range expr.GetF().Args {
+		require.Equal(t, int32(types.T_decimal128), arg.Typ.Id)
+	}
+}
+
+func TestDecimalStringBetweenSharesVolatileOperand(t *testing.T) {
+	p := mustPlanSQL(t, "select cast(nextval('decimal_range_seq') as decimal(20,0)) between '3' and '1'")
+	expanded := findPlanFunctionExpr(p, "and")
+	require.NotNil(t, expanded)
+	lower, upper := requireBetweenExpansion(t, expanded)
+	require.Equal(t, requireSingleNegativeAuxID(t, lower.GetF().Args[0]), requireSingleNegativeAuxID(t, upper.GetF().Args[0]))
+}
+
 func TestDecimalStringSingleInUsesExactCoercion(t *testing.T) {
 	ctx := context.Background()
 	decimalType := types.New(types.T_decimal128, 20, 4)
@@ -287,28 +389,125 @@ func TestDecimalStringSingleInUsesExactCoercion(t *testing.T) {
 	}
 }
 
-func TestDecimalStringMultiInKeepsRealCoercion(t *testing.T) {
-	ctx := context.Background()
-	decimalType := types.New(types.T_decimal128, 20, 4)
-	for _, name := range []string{"in", "not_in"} {
-		t.Run(name, func(t *testing.T) {
-			expr := mustBindFunction(t, ctx, name, []*planpb.Expr{
-				makePreparedDecimalComparisonColumn(decimalType),
-				{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{
-					makePlan2StringConstExprWithType("9007199254740992.0001"),
-					makePlan2StringConstExprWithType("9007199254740992.9999"),
-				}}}},
-			})
-			operator := "="
-			if name == "not_in" {
-				operator = "!="
+func TestDecimalStringInNullabilityInViewAndCTAS(t *testing.T) {
+	const projection = ` as select
+		n_nationkey in ('1','2') as hit,
+		n_nationkey not in ('1','2') as miss,
+		n_nationkey in ('1','2',null) as unknown_hit,
+		n_nationkey not in ('1',null,'2') as unknown_miss,
+		n_regionkey in ('1','2') as nullable_hit,
+		n_regionkey not in ('1','2') as nullable_miss
+		from nation`
+	for _, kind := range []string{"view", "table"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := newTestCompiler(t, false)
+			for _, col := range ctx.tables["nation"].Cols {
+				if col.Name != "n_nationkey" && col.Name != "n_regionkey" {
+					continue
+				}
+				nullable := col.Name == "n_regionkey"
+				col.Typ = planpb.Type{Id: int32(types.T_decimal128), Width: 20, NotNullable: !nullable}
+				col.Default = &planpb.Default{NullAbility: nullable}
 			}
-			comparison := findPreparedDecimalComparisonFunction(expr, operator)
-			require.NotNil(t, comparison)
-			for _, arg := range comparison.GetF().Args {
-				require.Equal(t, int32(types.T_float64), arg.Typ.Id)
+			sql := "create " + kind + " decimal_flags" + projection
+			stmt := mustParseStmt(t, t.Context(), sql)
+			defer stmt.Free()
+			ddl := mustBuildPlan(t, &rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: sql}, stmt).GetDdl()
+			def := ddl.GetCreateView().GetTableDef()
+			if kind == "table" {
+				def = ddl.GetCreateTable().GetTableDef()
+			}
+			wantNullable := []bool{false, false, true, true, true, true}
+			require.GreaterOrEqual(t, len(def.GetCols()), len(wantNullable))
+			for i, want := range wantNullable {
+				col := def.Cols[i]
+				require.NotNil(t, col.Default, col.Name)
+				require.Equal(t, want, col.Default.NullAbility, col.Name)
 			}
 		})
+	}
+}
+
+func TestDecimalStringMultiInUsesOneExactType(t *testing.T) {
+	ctx := context.Background()
+	for _, name := range []string{"in", "not_in"} {
+		t.Run(name, func(t *testing.T) {
+			list := []*Expr{
+				makePlan2StringConstExprWithType("9007199254740992.0001"),
+				makePlan2StringConstExprWithType("9007199254740992.9999"),
+				makePlan2NullConstExprWithType(),
+			}
+			expr := mustBindFunction(t, ctx, name, []*Expr{
+				makePreparedDecimalComparisonColumn(types.New(types.T_decimal128, 20, 4)),
+				{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: list}}},
+			})
+			fn := expr.GetF()
+			require.Equal(t, name, fn.GetFunc().GetObjName())
+			require.NotNil(t, fn.Args[0].GetCol())
+			items := fn.Args[1].GetList().GetList()
+			require.Len(t, items, len(list))
+			for _, item := range items {
+				require.Equal(t, int32(types.T_decimal128), item.Typ.Id)
+				require.Equal(t, int32(4), item.Typ.Scale)
+			}
+		})
+	}
+}
+
+func TestDecimalStringMultiInAtMaximumScale(t *testing.T) {
+	ctx := context.Background()
+	scale := types.T_decimal256.ToType().Width
+	fraction := makePlan2StringConstExprWithType(fmt.Sprintf("1e-%d", scale))
+	zero := makePlan2StringConstExprWithType("0")
+	for _, test := range []struct {
+		name  string
+		a, b  *Expr
+		exact bool
+	}{
+		{"zero first", zero, fraction, true},
+		{"zero last", fraction, zero, true},
+		{"zero at scale limit", fraction, makePlan2StringConstExprWithType("0e-76"), true},
+		{"zero beyond scale limit", fraction, makePlan2StringConstExprWithType("0.0e-76"), true},
+		{"nonzero beyond scale limit", fraction, makePlan2StringConstExprWithType("0.1e-76"), false},
+		{"incomplete exponent", fraction, makePlan2StringConstExprWithType("0e-"), false},
+		{"integer zero", fraction, makePlan2Int64ConstExprWithType(0), true},
+		{"nonzero integral digit", fraction, makePlan2StringConstExprWithType("1"), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			left := makePreparedDecimalComparisonColumn(types.New(types.T_decimal256, scale, scale))
+			set, err := exactDecimalSet(ctx, nil, "in", left, []*Expr{test.a, test.b})
+			require.NoError(t, err)
+			if !test.exact {
+				require.Nil(t, set)
+				return
+			}
+			require.Len(t, set, 3)
+			for _, arg := range set {
+				require.Equal(t, types.T_decimal256, types.T(arg.Typ.Id))
+				require.Equal(t, scale, arg.Typ.Width)
+				require.Equal(t, scale, arg.Typ.Scale)
+			}
+		})
+	}
+}
+
+func TestDecimalStringMultiInRequiresExactList(t *testing.T) {
+	ctx := context.Background()
+	for _, peer := range []*Expr{
+		makePlan2StringConstExprWithType("42suffix"),
+		makePlan2VarBinaryConstExprWithType("42"),
+		GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, 0, 1),
+		makePlan2Float64ConstExprWithType(0.1),
+		makePlan2StringConstExprWithType("1e-70"),
+	} {
+		list := []*Expr{makePlan2StringConstExprWithType("9007199254740993"), peer}
+		expr := mustBindFunction(t, ctx, "in", []*Expr{
+			makePreparedDecimalComparisonColumn(types.New(types.T_decimal128, 20, 0)),
+			{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: list}}},
+		})
+		comparison := findPreparedDecimalComparisonFunction(expr, "=")
+		require.NotNil(t, comparison)
+		require.Equal(t, int32(types.T_float64), comparison.GetF().Args[0].Typ.Id)
 	}
 }
 
@@ -549,7 +748,7 @@ func decimalComparisonStringLiteral(expr *planpb.Expr) (string, bool) {
 	return "", false
 }
 
-func TestExactDecimalStringNaturalType(t *testing.T) {
+func TestExactDecimalStringDomain(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		value string
@@ -557,6 +756,7 @@ func TestExactDecimalStringNaturalType(t *testing.T) {
 		width int32
 		scale int32
 	}{
+		{name: "zero", value: "-0.00e+4", oid: types.T_decimal64, width: 0, scale: 0},
 		{name: "scientific", value: "1e2", oid: types.T_decimal64, width: 3, scale: 0},
 		{name: "leading and trailing zeros", value: "0001.20", oid: types.T_decimal64, width: 2, scale: 1},
 		{name: "decimal128", value: strings.Repeat("9", 38), oid: types.T_decimal128, width: 38, scale: 0},
@@ -569,12 +769,11 @@ func TestExactDecimalStringNaturalType(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			expr, exact, err := makePlan2ExactDecimalStringExprWithType(context.Background(), tc.value)
-			require.NoError(t, err)
+			domain, _, exact := decimalTextDomain(tc.value)
 			require.True(t, exact)
-			require.Equal(t, int32(tc.oid), expr.Typ.Id)
-			require.Equal(t, tc.width, expr.Typ.Width)
-			require.Equal(t, tc.scale, expr.Typ.Scale)
+			require.Equal(t, int32(tc.oid), domain.Id)
+			require.Equal(t, tc.width, domain.Width)
+			require.Equal(t, tc.scale, domain.Scale)
 		})
 	}
 }
