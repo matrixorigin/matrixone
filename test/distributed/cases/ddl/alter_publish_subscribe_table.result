@@ -91,19 +91,19 @@ use sys_db_1;
 alter table sys_tbl_1 drop primary key;
 show create table sys_tbl_1;
 Table    Create Table
-sys_tbl_1    CREATE TABLE `sys_tbl_1` (\n  `a` int NOT NULL,\n  `b` decimal(38,0) DEFAULT NULL,\n  `c` char(1) DEFAULT NULL,\n  `d` varchar(20) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+sys_tbl_1    CREATE TABLE `sys_tbl_1` (\n  `a` int NOT NULL,\n  `b` decimal(38,0) DEFAULT NULL,\n  `c` char(1) DEFAULT NULL,\n  `d` varchar(20) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 alter table sys_tbl_1 add primary key(a,b);
 show create table sys_tbl_1;
 Table    Create Table
-sys_tbl_1    CREATE TABLE `sys_tbl_1` (\n  `a` int NOT NULL,\n  `b` decimal(38,0) NOT NULL,\n  `c` char(1) DEFAULT NULL,\n  `d` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`a`,`b`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+sys_tbl_1    CREATE TABLE `sys_tbl_1` (\n  `a` int NOT NULL,\n  `b` decimal(38,0) NOT NULL,\n  `c` char(1) DEFAULT NULL,\n  `d` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`a`,`b`)\n) DEFAULT CHARACTER SET utf8mb4
 alter table sys_tbl_1 add unique index `b`(b,c);
 show create table sys_tbl_1;
 Table    Create Table
-sys_tbl_1    CREATE TABLE `sys_tbl_1` (\n  `a` int NOT NULL,\n  `b` decimal(38,0) NOT NULL,\n  `c` char(1) DEFAULT NULL,\n  `d` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`a`,`b`),\n  UNIQUE KEY `b` (`b`,`c`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+sys_tbl_1    CREATE TABLE `sys_tbl_1` (\n  `a` int NOT NULL,\n  `b` decimal(38,0) NOT NULL,\n  `c` char(1) DEFAULT NULL,\n  `d` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`a`,`b`),\n  UNIQUE KEY `b` (`b`,`c`)\n) DEFAULT CHARACTER SET utf8mb4
 alter table sys_tbl_1 modify column a char after c;
 show create table sys_tbl_1;
 Table    Create Table
-sys_tbl_1    CREATE TABLE `sys_tbl_1` (\n  `b` decimal(38,0) NOT NULL,\n  `c` char(1) DEFAULT NULL,\n  `a` char(1) NOT NULL,\n  `d` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`a`,`b`),\n  UNIQUE KEY `b` (`b`,`c`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+sys_tbl_1    CREATE TABLE `sys_tbl_1` (\n  `b` decimal(38,0) NOT NULL,\n  `c` char(1) DEFAULT NULL,\n  `a` char(1) NOT NULL,\n  `d` varchar(20) DEFAULT NULL,\n  PRIMARY KEY (`a`,`b`),\n  UNIQUE KEY `b` (`b`,`c`)\n) DEFAULT CHARACTER SET utf8mb4
 drop database sub1;
 drop account acc0;
 drop publication sys_pub_1;
