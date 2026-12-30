@@ -16,6 +16,9 @@ package logtail
 
 import (
 	"context"
+	"sync"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -152,10 +155,17 @@ func (sm *SnapshotMeta) tableSnapshotDBs(snapshots *SnapshotInfo) map[uint64][]t
 }
 
 func (p *SnapshotInfo) forTable(t *tableInfo, byDB map[uint64][]types.TS) []types.TS {
-	var points []types.TS
-	points = append(points, byDB[t.dbID]...)
-	points = append(points, p.database[t.dbID]...)
-	points = append(points, p.account[t.accountID]...)
+	tables, db, account := byDB[t.dbID], p.database[t.dbID], p.account[t.accountID]
+	// tableSnapshotDBs already sorted and deduplicated these points.
+	// Share the read-only slice unless another scope contributes.
+	other := len(db) + len(account) + len(p.cluster)
+	if other == 0 {
+		return tables
+	}
+	points := make([]types.TS, 0, len(tables)+other)
+	points = append(points, tables...)
+	points = append(points, db...)
+	points = append(points, account...)
 	points = append(points, p.cluster...)
 	return compute.SortAndDedup(points, (*types.TS).LT, (*types.TS).EQ)
 }
@@ -233,7 +243,13 @@ func (sm *SnapshotMeta) ReplayTableOwners(
 }
 
 func (owners tableOwners) load(ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, objects historyObjects) error {
-	for _, obj := range objects {
+	// Bound both remote reads and resident batches. Only merging a decoded
+	// block needs serialization: two catalog files may describe the same ID.
+	var mu sync.Mutex
+	read := func(ctx context.Context, obj *objectInfo) error {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 		loc := obj.stats.ObjectLocation()
 		meta, err := objectio.FastLoadObjectMeta(ctx, &loc, false, fs)
 		if err != nil {
@@ -244,16 +260,34 @@ func (owners tableOwners) load(ctx context.Context, fs fileservice.FileService, 
 			return moerr.NewInternalErrorf(ctx, "missing mo_tables data in %s", loc.Name().String())
 		}
 		for block := uint32(0); block < data.BlockCount(); block++ {
-			if err := owners.readBlock(ctx, fs, mp, &data, loc.Name().String(), block); err != nil {
+			if err := owners.readBlock(ctx, fs, mp, &mu, &data, loc.Name().String(), block); err != nil {
 				return err
 			}
 		}
+		return context.Cause(ctx)
+	}
+	if len(objects) <= 1 {
+		for _, obj := range objects {
+			return read(ctx, obj)
+		}
+		return context.Cause(ctx)
+	}
+	group, readCtx := errgroup.WithContext(ctx)
+	group.SetLimit(4)
+	for _, obj := range objects {
+		if readCtx.Err() != nil {
+			break
+		}
+		group.Go(func() error { return read(readCtx, obj) })
+	}
+	if err := group.Wait(); err != nil {
+		return err
 	}
 	return context.Cause(ctx)
 }
 
 func (owners tableOwners) readBlock(
-	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool,
+	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, mu *sync.Mutex,
 	data *objectio.ObjectDataMeta, name string, block uint32,
 ) error {
 	bm := data.GetBlockMeta(block)
@@ -274,6 +308,8 @@ func (owners tableOwners) readBlock(
 		return err
 	}
 	defer b.Clean(mp)
+	mu.Lock()
+	defer mu.Unlock()
 	var logical *vector.Vector
 	if len(b.Vecs) > 2 {
 		logical = b.Vecs[2]

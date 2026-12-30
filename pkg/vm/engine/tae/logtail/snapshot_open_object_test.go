@@ -136,6 +136,17 @@ func (m *moTablesTest) scan(start, end int64, objects ...moTablesObject) objecti
 func (m *moTablesTest) tryScan(start, end int64, objects ...moTablesObject) (objectio.Location, error) {
 	m.t.Helper()
 	ctx := m.t.Context()
+	location := m.checkpoint(start, end, objects...)
+	reader := NewCKPReader(CheckpointCurrentVersion, location, m.mp, m.fs)
+	require.NoError(m.t, reader.ReadMeta(ctx))
+	return location, m.sm.ApplyScan(false, func(next *SnapshotMeta) error {
+		return next.Update(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0), "open-object")
+	})
+}
+
+func (m *moTablesTest) checkpoint(start, end int64, objects ...moTablesObject) objectio.Location {
+	m.t.Helper()
+	ctx := m.t.Context()
 	bat := ckputil.NewObjectListBatch()
 	defer bat.Clean(m.mp)
 	packer := types.NewPacker()
@@ -162,11 +173,7 @@ func (m *moTablesTest) tryScan(start, end int64, objects ...moTablesObject) (obj
 	require.NoError(m.t, sinker.Write(ctx, bat))
 	location, _, err := NewCheckpointDataWithSinker(sinker, m.mp).Sync(ctx, m.fs)
 	require.NoError(m.t, err)
-	reader := NewCKPReader(CheckpointCurrentVersion, location, m.mp, m.fs)
-	require.NoError(m.t, reader.ReadMeta(ctx))
-	return location, m.sm.ApplyScan(false, func(next *SnapshotMeta) error {
-		return next.Update(ctx, m.fs, reader, types.BuildTS(start, 0), types.BuildTS(end, 0), "open-object")
-	})
+	return location
 }
 
 // protected tells if GC keeps the files of the table for a snapshot of its account.
@@ -399,4 +406,34 @@ func TestTableRetentionAfterReplacement(t *testing.T) {
 	check(t, m.sm)
 	snapshots.tables[1000] = []types.TS{types.BuildTS(4, 0), types.BuildTS(30, 0)}
 	require.NoError(t, replay(m.sm, 35, snapshots, NewPitrInfo()))
+}
+
+// Two physical versions of a catalog row may be read in either order.
+// A conflicting link must leave the previously published ownership intact.
+func TestReplayTableOwnersAcrossObjects(t *testing.T) {
+	m := newMoTablesTest(t)
+	ctx := t.Context()
+	row := moTablesRow{tid: 1001, ts: 5, name: "t", logical: 1000}
+	first := m.object(ckputil.ObjectType_Data, 5, 0, row)
+	child := moTablesRow{tid: 1002, ts: 6, name: "idx", extra: &api.SchemaExtra{
+		FeatureFlag: features.IndexTable, ParentTableID: 1001,
+	}}
+	second := m.object(ckputil.ObjectType_Data, 6, 0, child)
+	loc := m.scan(1, 10, first, second)
+	replay := func() error {
+		reader := NewCKPReaderWithTableID_V2(CheckpointCurrentVersion, loc, catalog.MO_TABLES_ID, m.mp, m.fs)
+		return m.sm.ReplayTableOwners(ctx, m.fs, m.mp, []*CKPReader{reader}, types.BuildTS(10, 0), NewSnapshotInfo(), NewPitrInfo())
+	}
+	m.sm.owners = nil
+	require.NoError(t, replay())
+	pitr := NewPitrInfo()
+	point := types.BuildTS(7, 0)
+	pitr.tables[1000] = []types.TS{point}
+	require.Equal(t, point, *m.sm.GetPitrByTable(pitr, 100, 1002))
+
+	row.logical = 999
+	conflict := m.object(ckputil.ObjectType_Data, 7, 0, row)
+	loc = m.checkpoint(1, 10, first, conflict)
+	require.ErrorContains(t, replay(), "conflicting mo_tables ownership")
+	require.Equal(t, point, *m.sm.GetPitrByTable(pitr, 100, 1002))
 }
