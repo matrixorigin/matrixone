@@ -1095,11 +1095,7 @@ func (a *MinioSDK) deleteObjects(ctx context.Context, keys ...string) (any, erro
 			// observe cancellation, so drain them before returning or retrying.
 			defer func() {
 				close(objsCh)
-				for failure := range errCh {
-					if err == nil {
-						err = failure.Err
-					}
-				}
+				err = drainMinioDeleteErrors(ctx, errCh, err)
 			}()
 			for _, key := range keys {
 				select {
@@ -1117,6 +1113,16 @@ func (a *MinioSDK) deleteObjects(ctx context.Context, keys ...string) (any, erro
 		maxRetryAttemps,
 		minioRetryable(),
 	)
+}
+
+func drainMinioDeleteErrors(ctx context.Context, failures <-chan minio.RemoveObjectError, first error) error {
+	for failure := range failures {
+		if first == nil {
+			first = failure.Err
+		}
+	}
+	// Cancellation can close the SDK channel without a final result.
+	return cmp.Or(first, ctx.Err())
 }
 
 // minioRetryableStatus and minioRetryableCodes are the response statuses and error codes

@@ -109,6 +109,38 @@ func TestMinioSDK(t *testing.T) {
 
 }
 
+func TestDrainMinioDeleteErrors(t *testing.T) {
+	first := errors.New("first delete failed")
+	second := errors.New("second delete failed")
+	for _, tc := range []struct {
+		name     string
+		cancel   bool
+		early    error
+		failures []error
+		want     error
+	}{
+		{"success", false, nil, nil, nil},
+		{"canceled without SDK error", true, nil, nil, context.Canceled},
+		{"first SDK error before cancellation", true, nil, []error{first, second}, first},
+		{"error during send", false, first, []error{second}, first},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			failures := make(chan minio.RemoveObjectError, len(tc.failures))
+			for _, err := range tc.failures {
+				failures <- minio.RemoveObjectError{Err: err}
+			}
+			if tc.cancel {
+				cancel()
+			}
+			close(failures)
+			require.ErrorIs(t, drainMinioDeleteErrors(ctx, failures, tc.early), tc.want)
+			require.Empty(t, failures)
+		})
+	}
+}
+
 func TestMinioSDKDeleteBatches(t *testing.T) {
 	const denied = "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>"
 	const partial = "<DeleteResult><Deleted><Key>0</Key></Deleted>"
