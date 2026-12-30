@@ -149,36 +149,22 @@ func (l catalogLoader) LoadAccount(ctx context.Context, account uint32, after ti
 	group.Go(func() error {
 		return l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoDatabaseAccountQueryFormat, account), rows.AddDatabases)
 	})
-	// Do not wait for the columns of an account that turns out to be large.
-	wholeCtx, stopWhole := context.WithCancel(groupCtx)
-	defer stopWhole()
-	var columnsErr error
-	columnsDone := make(chan struct{})
-	go func() {
-		defer close(columnsDone)
-		columnsErr = l.readRows(wholeCtx, at, fmt.Sprintf(catalog.MoColumnsAccountQueryFormat, account), rows.AddColumns)
-	}()
+	// Probe the account size before reading any columns. Cancelling an
+	// unbounded mo_columns query after the probe can still materialize it.
 	group.Go(func() error {
-		err := l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoTablesAccountQueryFormat+" limit %d", account, mostTables+1), rows.AddTables)
-		if err != nil {
-			stopWhole()
-		}
-		large := len(rows.Tables) > mostTables
-		if large {
-			stopWhole()
-		}
-		<-columnsDone
-		if err != nil {
+		query := fmt.Sprintf(catalog.MoTablesAccountQueryFormat+" limit %d", account, mostTables+1)
+		if err := l.readRows(groupCtx, at, query, rows.AddTables); err != nil {
 			return err
 		}
-		if !large {
-			return columnsErr
+		columns := catalog.MoColumnsAccountQueryFormat
+		if len(rows.Tables) > mostTables {
+			rows.Partial, rows.Tables = true, nil
+			columns = catalog.MoColumnsInCatalogQueryFormat
+			group.Go(func() error {
+				return l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoTablesInCatalogQueryFormat, account), rows.AddTables)
+			})
 		}
-		rows.Partial, rows.Tables, rows.Columns = true, nil, nil
-		if err = l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoTablesInCatalogQueryFormat, account), rows.AddTables); err != nil {
-			return err
-		}
-		return l.readRows(groupCtx, at, fmt.Sprintf(catalog.MoColumnsInCatalogQueryFormat, account), rows.AddColumns)
+		return l.readRows(groupCtx, at, fmt.Sprintf(columns, account), rows.AddColumns)
 	})
 	if err = group.Wait(); err != nil {
 		return rows, err
@@ -246,12 +232,18 @@ func (l catalogLoader) FindTable(ctx context.Context, account uint32, id uint64,
 	return name, found, err
 }
 
-// newCatalogReadTxn starts a transaction for catalog reads at ts. It is
-// optimistic because the reads take no locks, and the end of a pessimistic
-// transaction could wait for the CN to become ready.
-func (e *Engine) newCatalogReadTxn(ctx context.Context, ts timestamp.Timestamp, options ...client.TxnOption) (client.TxnOperator, error) {
+// Logtail's applied frontier is inclusive; transaction snapshots are exclusive.
+// A plain WithSnapshotTS can advance independently for each catalog query.
+func (e *Engine) newCatalogReadTxn(ctx context.Context, applied timestamp.Timestamp) (client.TxnOperator, error) {
+	if applied.IsEmpty() {
+		return nil, moerr.NewInternalError(ctx, "catalog read requires an applied logtail timestamp")
+	}
+	return e.openCatalogReadTxn(ctx, client.WithReadOnlySnapshot(applied.Next()))
+}
+
+// Optimistic reads take no locks and can finish before the CN is ready.
+func (e *Engine) openCatalogReadTxn(ctx context.Context, options ...client.TxnOption) (client.TxnOperator, error) {
 	options = append(options,
-		client.WithSnapshotTS(ts),
 		client.WithTxnMode(txn.TxnMode_Optimistic),
 		client.WithTxnCreateBy(catalog.System_Account, "", "catalogRead", 0))
 	op, err := e.cli.New(ctx, timestamp.Timestamp{}, options...)

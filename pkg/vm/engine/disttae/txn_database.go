@@ -787,7 +787,7 @@ func (db *txnDatabase) getTableItem(
 	}
 	if !ok {
 		var tableitem *cache.TableItem
-		if !complete {
+		if !c.CanConfirmTableMiss(pin, item.Ts, complete) {
 			logutil.Info("FIND_TABLE loadTableFromStorage", zap.String("table", name), zap.Uint32("accountID", accountID), zap.String("txn", db.op.Txn().DebugString()), zap.String("cacheTS", c.GetStartTS().ToString()))
 			if tableitem, err = db.loadTableFromStorage(ctx, accountID, name); err != nil {
 				return nil, err

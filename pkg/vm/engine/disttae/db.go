@@ -49,7 +49,9 @@ func (e *Engine) adjustSysTablesCreatedTime(ctx context.Context, ts timestamp.Ti
 	if e.timeFixed {
 		return nil
 	}
-	op, err := e.newCatalogReadTxn(ctx, ts, client.WithSkipPushClientReady())
+	// Replay runs before visibility admission opens. Skipping the waiter also
+	// prevents it from replacing the explicit bootstrap snapshot.
+	op, err := e.openCatalogReadTxn(ctx, client.WithSnapshotTS(ts), client.WithSkipPushClientReady())
 	if err != nil {
 		return err
 	}

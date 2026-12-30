@@ -56,6 +56,42 @@ func newPartialAccount(t *testing.T) (*accountModel, AccountPin, TableName) {
 	return m, pin, TableName{DatabaseID: modelDatabaseID(1), Database: "db", Table: "t"}
 }
 
+func TestCatalogMissAfterConcurrentGC(t *testing.T) {
+	m := newAccountModel(t, 0)
+	db := modelDatabaseID(1)
+	m.createDatabase(1, 1, db, "db")
+	m.createTable(2, 1, db, "db", 100, "t", 0)
+	m.applied.Store(2)
+	cc := m.lazy
+	pin, err := cc.AcquireAccount(t.Context(), 1)
+	require.NoError(t, err)
+	defer pin.Release()
+	m.dropTable(4, 1, "db", "t")
+	m.applied.Store(4)
+
+	at := physical(3)
+	name := TableName{DatabaseID: db, Database: "db", Table: "t"}
+	complete, err := cc.EnsureTable(t.Context(), pin, name, at)
+	require.NoError(t, err)
+	require.True(t, complete)
+	byID, err := cc.EnsureTableID(t.Context(), pin, 100, at)
+	require.NoError(t, err)
+	require.True(t, byID)
+	require.NotNil(t, cc.GetTableByIdAndTime(1, db, 100, at))
+
+	// Force GC between the completeness check and the actual lookup.
+	cc.GC(physical(5))
+	item := TableItem{AccountId: 1, DatabaseId: db, Name: "t", Ts: at}
+	found, err := cc.GetTableWithSchema(t.Context(), &item)
+	require.NoError(t, err)
+	require.False(t, found)
+	require.Nil(t, cc.GetTableByIdAndTime(1, db, 100, at))
+	require.False(t, cc.CanConfirmTableMiss(pin, at, complete))
+	require.False(t, cc.CanConfirmTableMiss(pin, at, byID))
+	require.True(t, cc.CanConfirmTableMiss(pin, physical(6), true))
+	require.False(t, cc.CanConfirmTableMiss(pin, physical(6), false))
+}
+
 func TestTableChangesWhileItLoads(t *testing.T) {
 	for _, test := range []struct {
 		name   string

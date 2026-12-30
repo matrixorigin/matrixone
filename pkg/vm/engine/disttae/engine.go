@@ -655,7 +655,7 @@ func (e *Engine) GetRelationById(ctx context.Context, op client.TxnOperator, tab
 				zap.String("snapshot-ts", types.TimestampToTS(op.SnapshotTS()).ToString()),
 				zap.String("txn", op.Txn().DebugString()),
 			)
-		} else if !complete {
+		} else if !catalogCache.CanConfirmTableMiss(pin, snapshot, complete) {
 			// not found in cache, try storage
 			logutil.Info(
 				"engine.relation.load.from.storage",

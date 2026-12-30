@@ -17,15 +17,26 @@ package disttae
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	mocklock "github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 )
 
@@ -137,4 +148,81 @@ func TestPrefetchCatalogTablesWarm(t *testing.T) {
 	// The slice of names, the pin and nothing else.
 	require.LessOrEqual(t, testing.AllocsPerRun(100, func() { e.PrefetchCatalogTables(t.Context(), 7, names...) }), 1.0)
 	require.EqualValues(t, 1, loads.Load())
+}
+
+func TestLoadAccountFixedSnapshotAndColumnScope(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime(t.Name(), rt)
+	defer runtime.RemoveServiceBasedRuntime(t.Name(), rt)
+	rt.SetGlobalVariables(runtime.ClusterService, mockCluster{})
+	locks := mocklock.NewMockLockService(gomock.NewController(t))
+	locks.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: t.Name()}).AnyTimes()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	tw := client.NewTimestampWaiter(rt.Logger())
+	defer tw.Close()
+	applied := timestamp.Timestamp{PhysicalTime: 100}
+	// Admission has advanced since the loader captured its frontier.
+	newer := timestamp.Timestamp{PhysicalTime: 200}
+	tw.NotifyLatestCommitTS(newer)
+	_, err := tw.GetTimestamp(ctx, newer)
+	require.NoError(t, err)
+
+	client.RunTxnTests(func(cli client.TxnClient, _ rpc.TxnSender) {
+		e := &Engine{cli: cli, service: t.Name(), ls: locks, mp: mp}
+		e.pClient.receivedLogTailTime.tList = make([]atomic.Value, 1)
+		e.pClient.receivedLogTailTime.tList[0].Store(applied)
+		e.pClient.receivedLogTailTime.ready.Store(true)
+		cc := cache.NewCatalog()
+		e.catalog.Store(cc)
+		loader := catalogLoader{e, cc}
+		cc.LoadAccountsOnDemand(loader.LoadAccount, loader)
+		for _, limit := range []int{1, 0} {
+			cc.SetMaxWholeAccountTables(limit)
+			probe := fmt.Sprintf(catalog.MoTablesAccountQueryFormat+" limit %d", 7, limit+1)
+			var mu sync.Mutex
+			var queries []string
+			rt.SetGlobalVariables(runtime.InternalSQLExecutor, queryPublicationFenceExecutor{
+				read: func(_ context.Context, sql string, opts executor.Options) (executor.Result, error) {
+					if ts := opts.Txn().SnapshotTS(); !ts.Equal(applied.Next()) {
+						return executor.Result{}, fmt.Errorf("catalog snapshot advanced to %v", ts)
+					}
+					mu.Lock()
+					queries = append(queries, sql)
+					mu.Unlock()
+					res := executor.NewResult(mp)
+					if sql == probe {
+						packer := types.NewPacker()
+						defer packer.Close()
+						bat, err := catalog.GenCreateTableTuple(catalog.Table{AccountId: 7, DatabaseId: 10, TableId: 101, DatabaseName: "db", TableName: "t"}, mp, packer)
+						if err != nil {
+							return res, err
+						}
+						row, err := vector.NewConstFixed(types.T_Rowid.ToType(), types.Rowid{}, 1, mp)
+						if err != nil {
+							bat.Clean(mp)
+							return res, err
+						}
+						bat.Vecs = append([]*vector.Vector{row}, bat.Vecs...)
+						res.Batches = append(res.Batches, bat)
+					}
+					return res, nil
+				},
+			})
+			rows, err := loader.LoadAccount(ctx, 7, timestamp.Timestamp{})
+			require.NoError(t, err)
+			require.Equal(t, applied, rows.At)
+			require.Equal(t, limit == 0, rows.Partial)
+			require.Len(t, rows.Tables, limit)
+			want := []string{fmt.Sprintf(catalog.MoDatabaseAccountQueryFormat, 7), probe}
+			if rows.Partial {
+				want = append(want, fmt.Sprintf(catalog.MoTablesInCatalogQueryFormat, 7), fmt.Sprintf(catalog.MoColumnsInCatalogQueryFormat, 7))
+			} else {
+				want = append(want, fmt.Sprintf(catalog.MoColumnsAccountQueryFormat, 7))
+			}
+			require.ElementsMatch(t, want, queries)
+		}
+	}, client.WithTimestampWaiter(tw), client.WithEnableSacrificingFreshness())
 }

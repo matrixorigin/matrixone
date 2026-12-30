@@ -70,6 +70,12 @@ type tableLoad struct {
 // Partial reports whether tables may be missing from the acquired account.
 func (p AccountPin) Partial() bool { return p.state != nil && p.state.partial }
 
+// CanConfirmTableMiss must be called after a lookup misses. The pin prevents
+// eviction, but GC can retire versions after EnsureTable or EnsureTableID.
+func (cc *CatalogCache) CanConfirmTableMiss(pin AccountPin, ts timestamp.Timestamp, complete bool) bool {
+	return complete && cc.CanServeAccount(pin, types.TimestampToTS(ts))
+}
+
 // EnsureTable makes lookups of a table by name complete at ts. It loads the
 // table if necessary. It returns false if the cache cannot serve ts.
 func (cc *CatalogCache) EnsureTable(ctx context.Context, pin AccountPin, name TableName, ts timestamp.Timestamp) (bool, error) {
