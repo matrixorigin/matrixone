@@ -39,8 +39,6 @@ func makeNulls(n int) *nulls.Nulls {
 	return nul
 }
 
-// d256SubRef is a test-only reference implementation for Decimal256 subtraction
-// with scale alignment (mirrors the deleted Decimal256.Sub method).
 func TestDivByZero_NullBehavior(t *testing.T) {
 	v1 := []types.Decimal128{{B0_63: 100, B64_127: 0}}
 	v2 := []types.Decimal128{{B0_63: 0, B64_127: 0}}
@@ -72,7 +70,6 @@ func TestModByZero_NullBehavior(t *testing.T) {
 	require.True(t, nul2.Contains(0), "d128Mod: mod by zero should set null")
 }
 
-// TestD256Mul_HighScale exercises the batch-level d256ScaleDown/d256DivPow10 path.
 func TestNullHandling(t *testing.T) {
 	t.Run("D64Add_WithNulls", func(t *testing.T) {
 		v1 := make([]types.Decimal64, 8)
@@ -4752,148 +4749,74 @@ func TestD128ModDiffScaleXPow10_Coverage(t *testing.T) {
 	})
 }
 
+func TestD64Add_NullPaths(t *testing.T) {
+	testDecimalNulls(t, 9106, randD64, d64Add, types.Decimal64.Add)
+}
+
+func TestD64Sub_NullPaths(t *testing.T) {
+	testDecimalNulls(t, 9107, randD64, d64Sub, types.Decimal64.Sub)
+}
+
 func TestD128Add_NullPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(9100))
-
-	t.Run("ConstLeft_VecRight_SameScale_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal128{randD128Small(rng)}
-		vec := make([]types.Decimal128, testBatchSize)
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range vec {
-			vec[i] = randD128Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Add(scalar, vec, rs, 2, 2, nul))
-	})
-
-	t.Run("VecLeft_ConstRight_SameScale_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal128, testBatchSize)
-		scalar := []types.Decimal128{randD128Small(rng)}
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range vec {
-			vec[i] = randD128Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Add(vec, scalar, rs, 2, 2, nul))
-	})
-
-	t.Run("VecVec_SameScale_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal128, testBatchSize)
-		v2 := make([]types.Decimal128, testBatchSize)
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range v1 {
-			v1[i] = randD128Small(rng)
-			v2[i] = randD128Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Add(v1, v2, rs, 2, 2, nul))
-	})
-
-	t.Run("ConstLeft_VecRight_DiffScale_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal128{{B0_63: uint64(rng.Int63n(999) + 1)}}
-		vec := make([]types.Decimal128, testBatchSize)
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal128{B0_63: uint64(rng.Int63n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Add(scalar, vec, rs, 2, 6, nul))
-	})
-
-	t.Run("VecLeft_ConstRight_DiffScale_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal128, testBatchSize)
-		scalar := []types.Decimal128{{B0_63: uint64(rng.Int63n(999) + 1)}}
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal128{B0_63: uint64(rng.Int63n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Add(vec, scalar, rs, 6, 2, nul))
-	})
-
-	t.Run("VecVec_DiffScale_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal128, testBatchSize)
-		v2 := make([]types.Decimal128, testBatchSize)
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range v1 {
-			v1[i] = types.Decimal128{B0_63: uint64(rng.Int63n(999) + 1)}
-			v2[i] = types.Decimal128{B0_63: uint64(rng.Int63n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Add(v1, v2, rs, 2, 6, nul))
-	})
+	testDecimalNulls(t, 9100, randD128Small, d128Add, types.Decimal128.Add)
 }
 
 func TestD128Sub_NullPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(9101))
+	testDecimalNulls(t, 9101, randD128Small, d128Sub, types.Decimal128.Sub)
+}
 
-	t.Run("ConstLeft_VecRight_SameScale_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal128{randD128Small(rng)}
-		vec := make([]types.Decimal128, testBatchSize)
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range vec {
-			vec[i] = randD128Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Sub(scalar, vec, rs, 2, 2, nul))
-	})
+func TestD256Add_NullPaths(t *testing.T) {
+	testDecimalNulls(t, 9112, randD256Small, d256Add, types.Decimal256.Add)
+}
 
-	t.Run("VecLeft_ConstRight_SameScale_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal128, testBatchSize)
-		scalar := []types.Decimal128{randD128Small(rng)}
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range vec {
-			vec[i] = randD128Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Sub(vec, scalar, rs, 2, 2, nul))
-	})
+func TestD256Sub_NullPaths(t *testing.T) {
+	testDecimalNulls(t, 9113, randD256Small, d256Sub, d256SubRef)
+}
 
-	t.Run("VecVec_SameScale_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal128, testBatchSize)
-		v2 := make([]types.Decimal128, testBatchSize)
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range v1 {
-			v1[i] = randD128Small(rng)
-			v2[i] = randD128Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Sub(v1, v2, rs, 2, 2, nul))
-	})
-
-	t.Run("ConstLeft_VecRight_DiffScale_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal128{{B0_63: uint64(rng.Int63n(999) + 1)}}
-		vec := make([]types.Decimal128, testBatchSize)
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal128{B0_63: uint64(rng.Int63n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Sub(scalar, vec, rs, 2, 6, nul))
-	})
-
-	t.Run("VecLeft_ConstRight_DiffScale_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal128, testBatchSize)
-		scalar := []types.Decimal128{{B0_63: uint64(rng.Int63n(999) + 1)}}
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal128{B0_63: uint64(rng.Int63n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Sub(vec, scalar, rs, 6, 2, nul))
-	})
-
-	t.Run("VecVec_DiffScale_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal128, testBatchSize)
-		v2 := make([]types.Decimal128, testBatchSize)
-		rs := make([]types.Decimal128, testBatchSize)
-		for i := range v1 {
-			v1[i] = types.Decimal128{B0_63: uint64(rng.Int63n(999) + 1)}
-			v2[i] = types.Decimal128{B0_63: uint64(rng.Int63n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d128Sub(v1, v2, rs, 2, 6, nul))
-	})
+func testDecimalNulls[T types.Decimal](t *testing.T, seed int64, next func(*rand.Rand) T,
+	batch func([]T, []T, []T, int32, int32, *nulls.Nulls) error,
+	scalar func(T, T, int32, int32) (T, int32, error),
+) {
+	t.Helper()
+	for _, tc := range []struct {
+		name           string
+		left, right    int
+		scale1, scale2 int32
+	}{
+		{"constant left", 1, testBatchSize, 2, 2},
+		{"constant right", testBatchSize, 1, 2, 2},
+		{"columns", testBatchSize, testBatchSize, 2, 2},
+		{"rescale constant left", 1, testBatchSize, 2, 6},
+		{"rescale constant right", testBatchSize, 1, 6, 2},
+		{"rescale column", testBatchSize, testBatchSize, 2, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(seed))
+			left, right := make([]T, tc.left), make([]T, tc.right)
+			for i := range left {
+				left[i] = next(rng)
+			}
+			for i := range right {
+				right[i] = next(rng)
+			}
+			result := make([]T, testBatchSize)
+			mask := makeNulls(testBatchSize)
+			require.NoError(t, batch(left, right, result, tc.scale1, tc.scale2, mask))
+			for i, got := range result {
+				if mask.Contains(uint64(i)) != (i%4 == 0) {
+					t.Fatalf("row %d changed NULL status", i)
+				}
+				if mask.Contains(uint64(i)) {
+					continue
+				}
+				want, _, err := scalar(left[i%len(left)], right[i%len(right)], tc.scale1, tc.scale2)
+				require.NoError(t, err)
+				if got != want {
+					t.Fatalf("row %d got %v, want %v", i, got, want)
+				}
+			}
+		})
+	}
 }
 
 func TestD128Mul_NullPaths(t *testing.T) {
@@ -5033,150 +4956,6 @@ func TestD128Mod_NullPaths(t *testing.T) {
 	})
 }
 
-func TestD64Add_NullPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(9106))
-
-	t.Run("ConstLeft_VecRight_SameScale_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal64{randD64(rng)}
-		vec := make([]types.Decimal64, testBatchSize)
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal64(rng.Int63n(9999))
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Add(scalar, vec, rs, 2, 2, nul))
-	})
-
-	t.Run("VecLeft_ConstRight_SameScale_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal64, testBatchSize)
-		scalar := []types.Decimal64{types.Decimal64(rng.Int63n(9999))}
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range vec {
-			vec[i] = randD64(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Add(vec, scalar, rs, 2, 2, nul))
-	})
-
-	t.Run("VecVec_SameScale_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal64, testBatchSize)
-		v2 := make([]types.Decimal64, testBatchSize)
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-			v2[i] = types.Decimal64(rng.Int63n(9999))
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Add(v1, v2, rs, 2, 2, nul))
-	})
-
-	t.Run("DiffScale_VecVec_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal64, testBatchSize)
-		v2 := make([]types.Decimal64, testBatchSize)
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range v1 {
-			v1[i] = types.Decimal64(rng.Int63n(999) + 1)
-			v2[i] = types.Decimal64(rng.Int63n(999) + 1)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Add(v1, v2, rs, 2, 6, nul))
-	})
-
-	t.Run("DiffScale_ConstLeft_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal64{types.Decimal64(rng.Int63n(999) + 1)}
-		vec := make([]types.Decimal64, testBatchSize)
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal64(rng.Int63n(999) + 1)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Add(scalar, vec, rs, 2, 6, nul))
-	})
-
-	t.Run("DiffScale_ConstRight_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal64, testBatchSize)
-		scalar := []types.Decimal64{types.Decimal64(rng.Int63n(999) + 1)}
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal64(rng.Int63n(999) + 1)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Add(vec, scalar, rs, 6, 2, nul))
-	})
-}
-
-func TestD64Sub_NullPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(9107))
-
-	t.Run("ConstLeft_VecRight_SameScale_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal64{randD64(rng)}
-		vec := make([]types.Decimal64, testBatchSize)
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal64(rng.Int63n(9999))
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Sub(scalar, vec, rs, 2, 2, nul))
-	})
-
-	t.Run("VecLeft_ConstRight_SameScale_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal64, testBatchSize)
-		scalar := []types.Decimal64{types.Decimal64(rng.Int63n(9999))}
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range vec {
-			vec[i] = randD64(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Sub(vec, scalar, rs, 2, 2, nul))
-	})
-
-	t.Run("VecVec_SameScale_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal64, testBatchSize)
-		v2 := make([]types.Decimal64, testBatchSize)
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-			v2[i] = types.Decimal64(rng.Int63n(9999))
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Sub(v1, v2, rs, 2, 2, nul))
-	})
-
-	t.Run("DiffScale_VecVec_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal64, testBatchSize)
-		v2 := make([]types.Decimal64, testBatchSize)
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range v1 {
-			v1[i] = types.Decimal64(rng.Int63n(999) + 1)
-			v2[i] = types.Decimal64(rng.Int63n(999) + 1)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Sub(v1, v2, rs, 2, 6, nul))
-	})
-
-	t.Run("DiffScale_ConstLeft_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal64{types.Decimal64(rng.Int63n(999) + 1)}
-		vec := make([]types.Decimal64, testBatchSize)
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal64(rng.Int63n(999) + 1)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Sub(scalar, vec, rs, 2, 6, nul))
-	})
-
-	t.Run("DiffScale_ConstRight_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal64, testBatchSize)
-		scalar := []types.Decimal64{types.Decimal64(rng.Int63n(999) + 1)}
-		rs := make([]types.Decimal64, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal64(rng.Int63n(999) + 1)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d64Sub(vec, scalar, rs, 6, 2, nul))
-	})
-}
-
 func TestD64Mul_NullPaths(t *testing.T) {
 	rng := rand.New(rand.NewSource(9108))
 
@@ -5260,150 +5039,6 @@ func TestD64Div_NullPaths(t *testing.T) {
 		}
 		nul := makeNulls(testBatchSize)
 		require.NoError(t, d64Div(scalar, vec, rs, 6, 2, nul, false))
-	})
-}
-
-func TestD256Add_NullPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(9112))
-
-	t.Run("SameScale_ConstLeft_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal256{randD256Small(rng)}
-		vec := make([]types.Decimal256, testBatchSize)
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range vec {
-			vec[i] = randD256Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Add(scalar, vec, rs, 2, 2, nul))
-	})
-
-	t.Run("SameScale_ConstRight_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal256, testBatchSize)
-		scalar := []types.Decimal256{randD256Small(rng)}
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range vec {
-			vec[i] = randD256Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Add(vec, scalar, rs, 2, 2, nul))
-	})
-
-	t.Run("SameScale_VecVec_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal256, testBatchSize)
-		v2 := make([]types.Decimal256, testBatchSize)
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range v1 {
-			v1[i] = randD256Small(rng)
-			v2[i] = randD256Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Add(v1, v2, rs, 2, 2, nul))
-	})
-
-	t.Run("DiffScale_VecVec_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal256, testBatchSize)
-		v2 := make([]types.Decimal256, testBatchSize)
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range v1 {
-			v1[i] = types.Decimal256{B0_63: uint64(rng.Int31n(999) + 1)}
-			v2[i] = types.Decimal256{B0_63: uint64(rng.Int31n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Add(v1, v2, rs, 2, 6, nul))
-	})
-
-	t.Run("DiffScale_ConstLeft_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal256{{B0_63: uint64(rng.Int31n(999) + 1)}}
-		vec := make([]types.Decimal256, testBatchSize)
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal256{B0_63: uint64(rng.Int31n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Add(scalar, vec, rs, 2, 6, nul))
-	})
-
-	t.Run("DiffScale_ConstRight_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal256, testBatchSize)
-		scalar := []types.Decimal256{{B0_63: uint64(rng.Int31n(999) + 1)}}
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal256{B0_63: uint64(rng.Int31n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Add(vec, scalar, rs, 6, 2, nul))
-	})
-}
-
-func TestD256Sub_NullPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(9113))
-
-	t.Run("SameScale_ConstLeft_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal256{randD256Small(rng)}
-		vec := make([]types.Decimal256, testBatchSize)
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range vec {
-			vec[i] = randD256Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Sub(scalar, vec, rs, 2, 2, nul))
-	})
-
-	t.Run("SameScale_ConstRight_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal256, testBatchSize)
-		scalar := []types.Decimal256{randD256Small(rng)}
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range vec {
-			vec[i] = randD256Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Sub(vec, scalar, rs, 2, 2, nul))
-	})
-
-	t.Run("SameScale_VecVec_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal256, testBatchSize)
-		v2 := make([]types.Decimal256, testBatchSize)
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range v1 {
-			v1[i] = randD256Small(rng)
-			v2[i] = randD256Small(rng)
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Sub(v1, v2, rs, 2, 2, nul))
-	})
-
-	t.Run("DiffScale_VecVec_Nulls", func(t *testing.T) {
-		v1 := make([]types.Decimal256, testBatchSize)
-		v2 := make([]types.Decimal256, testBatchSize)
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range v1 {
-			v1[i] = types.Decimal256{B0_63: uint64(rng.Int31n(999) + 1)}
-			v2[i] = types.Decimal256{B0_63: uint64(rng.Int31n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Sub(v1, v2, rs, 2, 6, nul))
-	})
-
-	t.Run("DiffScale_ConstLeft_Nulls", func(t *testing.T) {
-		scalar := []types.Decimal256{{B0_63: uint64(rng.Int31n(999) + 1)}}
-		vec := make([]types.Decimal256, testBatchSize)
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal256{B0_63: uint64(rng.Int31n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Sub(scalar, vec, rs, 2, 6, nul))
-	})
-
-	t.Run("DiffScale_ConstRight_Nulls", func(t *testing.T) {
-		vec := make([]types.Decimal256, testBatchSize)
-		scalar := []types.Decimal256{{B0_63: uint64(rng.Int31n(999) + 1)}}
-		rs := make([]types.Decimal256, testBatchSize)
-		for i := range vec {
-			vec[i] = types.Decimal256{B0_63: uint64(rng.Int31n(999) + 1)}
-		}
-		nul := makeNulls(testBatchSize)
-		require.NoError(t, d256Sub(vec, scalar, rs, 6, 2, nul))
 	})
 }
 
@@ -7371,94 +7006,80 @@ func TestMiscEdgePaths(t *testing.T) {
 	})
 }
 
-// =============================================================================
-// Block-coverage tests: target uncovered dispatch branches
-// =============================================================================
+func TestD64Div_DivByZeroPaths(t *testing.T) {
+	testDecimalDivisors(t, randD64, d64Div)
+}
 
-// TestD128Div_DivByZeroPaths covers div-by-zero handling across dispatch variants.
 func TestD128Div_DivByZeroPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(42))
+	testDecimalDivisors(t, randD128, d128Div)
+}
 
-	// Build values with embedded zeros for div-by-zero paths
-	makeVecWithZeros := func(n int) []types.Decimal128 {
-		v := make([]types.Decimal128, n)
-		for i := range v {
-			if i%3 == 1 {
-				v[i] = types.Decimal128{} // zero
-			} else {
-				v[i] = randD128(rng)
-				if d128IsZero(v[i]) {
-					v[i].B0_63 = 1
+func TestD64IntDiv_DivByZeroPaths(t *testing.T) {
+	testDecimalDivisors(t, randD64, d64IntDiv)
+}
+
+func TestD128IntDiv_DivByZeroPaths(t *testing.T) {
+	testDecimalDivisors(t, randD128, d128IntDiv)
+}
+
+func TestD64Mod_DivByZeroPaths(t *testing.T) {
+	testDecimalDivisors(t, randD64, d64Mod)
+}
+
+func TestD128Mod_DivByZeroPaths(t *testing.T) {
+	testDecimalDivisors(t, randD128, d128Mod)
+}
+
+func testDecimalDivisors[T types.Decimal, R any](t *testing.T, next func(*rand.Rand) T,
+	op func([]T, []T, []R, int32, int32, *nulls.Nulls, bool) error,
+) {
+	t.Helper()
+	for _, tc := range []struct {
+		name           string
+		left, right    int
+		scale1, scale2 int32
+		withNulls      bool
+	}{
+		{"columns", 16, 16, 4, 4, false},
+		{"columns with nulls", 16, 16, 4, 4, true},
+		{"constant dividend", 1, 16, 4, 4, false},
+		{"constant dividend with nulls", 1, 16, 4, 4, true},
+		{"constant zero", 16, 1, 4, 4, false},
+		{"rescale columns", 16, 16, 4, 6, false},
+		{"rescale columns with nulls", 16, 16, 4, 6, true},
+		{"rescale constant dividend", 1, 16, 4, 6, false},
+		{"rescale constant zero", 16, 1, 4, 6, false},
+		{"scale up dividend", 16, 16, 2, 6, false},
+		{"scale up dividend with nulls", 16, 16, 2, 6, true},
+		{"high scale with nonzero divisors", 8, 8, 18, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(42))
+			left, right := make([]T, tc.left), make([]T, tc.right)
+			for i := range left {
+				left[i] = next(rng)
+			}
+			var zero T
+			// Keep the high-scale rescaling case free of zero divisors.
+			for i := range right {
+				if tc.right == 1 || (tc.scale1 <= tc.scale2 && i%3 == 1) {
+					continue
 				}
+				right[i] = next(rng)
+				require.NotEqual(t, zero, right[i])
 			}
-		}
-		return v
+			result := make([]R, max(tc.left, tc.right))
+			mask := &nulls.Nulls{}
+			if tc.withNulls {
+				mask = makeNulls(len(result))
+			}
+			require.NoError(t, op(left, right, result, tc.scale1, tc.scale2, mask, false))
+			for i := range result {
+				wantNull := (tc.withNulls && i%4 == 0) || right[i%len(right)] == zero
+				require.Equalf(t, wantNull, mask.Contains(uint64(i)), "row %d", i)
+			}
+		})
 	}
-
-	t.Run("VecVec_NoNull_DivByZero", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 16)
-		v2 := makeVecWithZeros(16)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-		}
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128Div(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("VecVec_WithNull_DivByZero", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 16)
-		v2 := makeVecWithZeros(16)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-		}
-		rs := make([]types.Decimal128, 16)
-		nul := makeNulls(16)
-		require.NoError(t, d128Div(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("ConstVec_NoNull_DivByZero", func(t *testing.T) {
-		v1 := []types.Decimal128{randD128(rng)}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128Div(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("ConstVec_WithNull_DivByZero", func(t *testing.T) {
-		v1 := []types.Decimal128{randD128(rng)}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal128, 16)
-		nul := makeNulls(16)
-		require.NoError(t, d128Div(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("VecConst_ZeroDivisor", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 16)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-		}
-		v2 := []types.Decimal128{{}} // zero divisor
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128Div(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("HighScale_ScaleLtScale1", func(t *testing.T) {
-		// scale1=18 → scale=max(12,18)=12, but scale < scale1 → scale=18
-		v1 := make([]types.Decimal128, 8)
-		v2 := make([]types.Decimal128, 8)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-			v2[i] = randD128(rng)
-			if d128IsZero(v2[i]) {
-				v2[i].B0_63 = 1
-			}
-		}
-		rs := make([]types.Decimal128, 8)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128Div(v1, v2, rs, 18, 2, nul, false))
-	})
 }
 
 func TestD128Div_MaxUint64DivisorRounding(t *testing.T) {
@@ -7579,425 +7200,6 @@ func TestD128Div_InlineFallback(t *testing.T) {
 		rs := make([]types.Decimal128, 16)
 		nul := makeNulls(16)
 		require.NoError(t, d128Div(v1, v2, rs, 4, 4, nul, false))
-	})
-}
-
-// TestD128IntDiv_DivByZeroPaths covers div-by-zero across dispatch variants.
-func TestD128IntDiv_DivByZeroPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(42))
-
-	makeVecWithZeros := func(n int) []types.Decimal128 {
-		v := make([]types.Decimal128, n)
-		for i := range v {
-			if i%3 == 1 {
-				v[i] = types.Decimal128{} // zero
-			} else {
-				v[i] = randD128(rng)
-				if d128IsZero(v[i]) {
-					v[i].B0_63 = 1
-				}
-			}
-		}
-		return v
-	}
-
-	t.Run("VecVec_DivByZero", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 16)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]int64, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128IntDiv(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("ConstVec_DivByZero", func(t *testing.T) {
-		v1 := []types.Decimal128{randD128(rng)}
-		v2 := makeVecWithZeros(16)
-		rs := make([]int64, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128IntDiv(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("ConstVec_DivByZero_WithNull", func(t *testing.T) {
-		v1 := []types.Decimal128{randD128(rng)}
-		v2 := makeVecWithZeros(16)
-		rs := make([]int64, 16)
-		nul := makeNulls(16)
-		require.NoError(t, d128IntDiv(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("VecConst_ZeroDivisor", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 16)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-		}
-		v2 := []types.Decimal128{{}}
-		rs := make([]int64, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128IntDiv(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("HighScale_ScaleLtScale1", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 8)
-		v2 := make([]types.Decimal128, 8)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-			v2[i] = randD128(rng)
-			if d128IsZero(v2[i]) {
-				v2[i].B0_63 = 1
-			}
-		}
-		rs := make([]int64, 8)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128IntDiv(v1, v2, rs, 18, 2, nul, false))
-	})
-}
-
-// TestD128Mod_DivByZeroPaths covers modulo div-by-zero in various dispatch paths.
-func TestD128Mod_DivByZeroPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(42))
-
-	makeVecWithZeros := func(n int) []types.Decimal128 {
-		v := make([]types.Decimal128, n)
-		for i := range v {
-			if i%3 == 1 {
-				v[i] = types.Decimal128{} // zero
-			} else {
-				v[i] = randD128(rng)
-				if d128IsZero(v[i]) {
-					v[i].B0_63 = 1
-				}
-			}
-		}
-		return v
-	}
-
-	t.Run("VecVec_DiffScale_DivByZero", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 16)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128Mod(v1, v2, rs, 4, 6, nul, false))
-	})
-
-	t.Run("VecVec_DiffScale_DivByZero_WithNull", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 16)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal128, 16)
-		nul := makeNulls(16)
-		require.NoError(t, d128Mod(v1, v2, rs, 4, 6, nul, false))
-	})
-
-	t.Run("ConstVec_DiffScale_DivByZero", func(t *testing.T) {
-		v1 := []types.Decimal128{randD128(rng)}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128Mod(v1, v2, rs, 4, 6, nul, false))
-	})
-
-	t.Run("VecConst_ZeroDivisor", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 16)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-		}
-		v2 := []types.Decimal128{{}}
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128Mod(v1, v2, rs, 4, 6, nul, false))
-	})
-
-	t.Run("VecConst_SameScale_ZeroDivisor", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 16)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-		}
-		v2 := []types.Decimal128{{}}
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128Mod(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("VecVec_SameScale_DivByZero", func(t *testing.T) {
-		v1 := make([]types.Decimal128, 16)
-		for i := range v1 {
-			v1[i] = randD128(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d128Mod(v1, v2, rs, 4, 4, nul, false))
-	})
-}
-
-// TestD64Div_DivByZeroPaths covers d64 div-by-zero and scale edge cases.
-func TestD64Div_DivByZeroPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(42))
-
-	makeVecWithZeros := func(n int) []types.Decimal64 {
-		v := make([]types.Decimal64, n)
-		for i := range v {
-			if i%3 == 1 {
-				v[i] = 0
-			} else {
-				v[i] = randD64(rng)
-				if v[i] == 0 {
-					v[i] = 1
-				}
-			}
-		}
-		return v
-	}
-
-	t.Run("VecVec_DivByZero", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64Div(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("VecVec_DivByZero_WithNull", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal128, 16)
-		nul := makeNulls(16)
-		require.NoError(t, d64Div(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("ConstVec_DivByZero", func(t *testing.T) {
-		v1 := []types.Decimal64{randD64(rng)}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64Div(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("ConstVec_DivByZero_WithNull", func(t *testing.T) {
-		v1 := []types.Decimal64{randD64(rng)}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal128, 16)
-		nul := makeNulls(16)
-		require.NoError(t, d64Div(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("VecConst_ZeroDivisor", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := []types.Decimal64{0}
-		rs := make([]types.Decimal128, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64Div(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("HighScale_ScaleLtScale1", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 8)
-		v2 := make([]types.Decimal64, 8)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-			v2[i] = randD64(rng)
-			if v2[i] == 0 {
-				v2[i] = 1
-			}
-		}
-		rs := make([]types.Decimal128, 8)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64Div(v1, v2, rs, 18, 2, nul, false))
-	})
-}
-
-// TestD64Mod_DivByZeroPaths covers d64 modulo div-by-zero paths.
-func TestD64Mod_DivByZeroPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(42))
-
-	makeVecWithZeros := func(n int) []types.Decimal64 {
-		v := make([]types.Decimal64, n)
-		for i := range v {
-			if i%3 == 1 {
-				v[i] = 0
-			} else {
-				v[i] = randD64(rng)
-				if v[i] == 0 {
-					v[i] = 1
-				}
-			}
-		}
-		return v
-	}
-
-	t.Run("VecVec_SameScale_DivByZero", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal64, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64Mod(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("VecVec_DiffScale_DivByZero", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal64, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64Mod(v1, v2, rs, 4, 6, nul, false))
-	})
-
-	t.Run("VecVec_DiffScale_DivByZero_WithNull", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal64, 16)
-		nul := makeNulls(16)
-		require.NoError(t, d64Mod(v1, v2, rs, 4, 6, nul, false))
-	})
-
-	t.Run("ConstVec_DivByZero", func(t *testing.T) {
-		v1 := []types.Decimal64{randD64(rng)}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal64, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64Mod(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("VecConst_ZeroDivisor", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := []types.Decimal64{0}
-		rs := make([]types.Decimal64, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64Mod(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("ScaleX_DivByZero", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal64, 16)
-		nul := &nulls.Nulls{}
-		// scale1 < scale2 → scaleX path
-		require.NoError(t, d64Mod(v1, v2, rs, 2, 6, nul, false))
-	})
-
-	t.Run("ScaleX_DivByZero_WithNull", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]types.Decimal64, 16)
-		nul := makeNulls(16)
-		require.NoError(t, d64Mod(v1, v2, rs, 2, 6, nul, false))
-	})
-}
-
-// TestD64IntDiv_DivByZeroPaths covers d64 integer division div-by-zero paths.
-func TestD64IntDiv_DivByZeroPaths(t *testing.T) {
-	rng := rand.New(rand.NewSource(42))
-
-	makeVecWithZeros := func(n int) []types.Decimal64 {
-		v := make([]types.Decimal64, n)
-		for i := range v {
-			if i%3 == 1 {
-				v[i] = 0
-			} else {
-				v[i] = randD64(rng)
-				if v[i] == 0 {
-					v[i] = 1
-				}
-			}
-		}
-		return v
-	}
-
-	t.Run("VecVec_DivByZero", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]int64, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64IntDiv(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("VecVec_DivByZero_WithNull", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := makeVecWithZeros(16)
-		rs := make([]int64, 16)
-		nul := makeNulls(16)
-		require.NoError(t, d64IntDiv(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("ConstVec_DivByZero", func(t *testing.T) {
-		v1 := []types.Decimal64{randD64(rng)}
-		v2 := makeVecWithZeros(16)
-		rs := make([]int64, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64IntDiv(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("ConstVec_DivByZero_WithNull", func(t *testing.T) {
-		v1 := []types.Decimal64{randD64(rng)}
-		v2 := makeVecWithZeros(16)
-		rs := make([]int64, 16)
-		nul := makeNulls(16)
-		require.NoError(t, d64IntDiv(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("VecConst_ZeroDivisor", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 16)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-		}
-		v2 := []types.Decimal64{0}
-		rs := make([]int64, 16)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64IntDiv(v1, v2, rs, 4, 4, nul, false))
-	})
-
-	t.Run("HighScale_ScaleLtScale1", func(t *testing.T) {
-		v1 := make([]types.Decimal64, 8)
-		v2 := make([]types.Decimal64, 8)
-		for i := range v1 {
-			v1[i] = randD64(rng)
-			v2[i] = randD64(rng)
-			if v2[i] == 0 {
-				v2[i] = 1
-			}
-		}
-		rs := make([]int64, 8)
-		nul := &nulls.Nulls{}
-		require.NoError(t, d64IntDiv(v1, v2, rs, 18, 2, nul, false))
 	})
 }
 
