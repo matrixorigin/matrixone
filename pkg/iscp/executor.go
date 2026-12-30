@@ -1444,6 +1444,11 @@ func (exec *ISCPTaskExecutor) FlushWatermarkForAllTables(ttl time.Duration) erro
 }
 
 func (exec *ISCPTaskExecutor) flushIdleWatermark(ctx context.Context, update watermarkFlush) (bool, error) {
+	table, job := update.table, update.job
+	// A fence may have been installed while another job on this table committed.
+	if exec.IsJobFenced(NewJobRuntimeKey(table.accountID, table.tableID, job.jobName, job.jobID)) {
+		return false, nil
+	}
 	// A competing update can fail at commit under SI. One transaction per job
 	// keeps the failure local even when the UPDATE initially matched a row.
 	writer, err := getTxn(ctx, exec.txnEngine, exec.cnTxnClient, "flush idle watermark",
@@ -1451,11 +1456,6 @@ func (exec *ISCPTaskExecutor) flushIdleWatermark(ctx context.Context, update wat
 	)
 	if err != nil {
 		return false, err
-	}
-	job := update.job
-	table := update.table
-	if table == nil {
-		table = job.tableInfo
 	}
 	sql := cdc.CDCSQLBuilder.ISCPLogAdvanceWatermarkSQL(table.accountID, table.tableID, job.jobName, job.jobID, update.watermark, update.lsn)
 	result, err := ExecWithResult(ctx, sql, exec.cnUUID, writer)

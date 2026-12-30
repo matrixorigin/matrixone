@@ -598,6 +598,50 @@ func TestIdleWatermarkFlushSkipsFencedJob(t *testing.T) {
 	require.Equal(t, uint64(2), healthy.currentLSN)
 }
 
+func TestIdleWatermarkFlushRechecksAdmissionBetweenJobs(t *testing.T) {
+	oldExec := ExecWithResult
+	t.Cleanup(func() { ExecWithResult = oldExec })
+	for _, mode := range []string{"fenced", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			exec := newRuntimeTestExecutor()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			exec.ctx = ctx
+			exec.txnEngine = statusTestEngine{}
+			table := NewTableEntry(exec, 1, 2, 3, "db", "table")
+			exec.setTable(table)
+			for _, name := range []string{"a", "b"} {
+				table.AddOrUpdateSinker(ctx, name, &JobSpec{}, &JobStatus{LSN: 1}, 1, types.BuildTS(10, 0), ISCPJobState_Completed, 0)
+				table.jobs[JobKey{JobName: name, JobID: 1}].watermark = types.BuildTS(20, 0)
+			}
+			// Both jobs were eligible at collection. Block the remaining job
+			// regardless of which map entry is visited first.
+			first := &statusTestTxn{afterCommit: func() {
+				if mode == "canceled" {
+					cancel()
+					return
+				}
+				for key := range table.jobs {
+					exec.InstallJobFence(NewJobRuntimeKey(1, 3, key.JobName, key.JobID), time.Minute)
+				}
+			}}
+			txns := &statusTestClient{ops: []*statusTestTxn{first, {}}}
+			exec.cnTxnClient = txns
+			ExecWithResult = func(context.Context, string, string, client.TxnOperator) (executor.Result, error) {
+				return executor.Result{AffectedRows: 1}, nil
+			}
+			err := exec.FlushWatermarkForAllTables(time.Nanosecond)
+			if mode == "canceled" {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, 1, txns.next)
+			require.Equal(t, 1, first.commits)
+		})
+	}
+}
+
 func TestISCPRecoveryNormalizesPreRepairSnapshot(t *testing.T) {
 	exec := &ISCPTaskExecutor{
 		ctx:    context.Background(),

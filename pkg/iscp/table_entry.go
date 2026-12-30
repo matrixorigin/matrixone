@@ -287,9 +287,6 @@ func (t *TableEntry) idleWatermarkFlushes(threshold time.Duration) []watermarkFl
 			job.watermark.Physical()-job.persistedWatermark.Physical() < threshold.Nanoseconds() {
 			continue
 		}
-		if t.exec != nil && t.exec.IsJobFenced(NewJobRuntimeKey(t.accountID, t.tableID, job.jobName, job.jobID)) {
-			continue
-		}
 		updates = append(updates, watermarkFlush{table: t, job: job, lsn: job.currentLSN, watermark: job.watermark})
 	}
 	return updates
