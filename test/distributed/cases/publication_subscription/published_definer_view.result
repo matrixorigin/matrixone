@@ -36,6 +36,10 @@ insert into pv_local.outer_rows values (1);
 insert into pv_local.scalar_rows values (2);
 grant select on table pv_local.outer_rows to pv_reader;
 grant select on table pv_local.scalar_rows to pv_reader;
+create database pv_source;
+create table pv_source.inner_v(k int);
+insert into pv_source.inner_v values (99);
+grant select on table pv_source.inner_v to pv_reader;
 select exists (select 1 from mo_catalog.mo_database where datname = 'pv_local') as has_local_schema;
 ➤ has_local_schema[-7,1,0]  𝄀
 1
@@ -45,6 +49,24 @@ v  ¦  VIEW
 show table status from pv_alias where exists (select 1 from mo_catalog.mo_database where datname = 'pv_local');
 ➤ Name[12,-1,0]  ¦  Engine[12,-1,0]  ¦  Row_format[12,-1,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,-1,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,64,0]  ¦  Update_time[12,-1,0]  ¦  Check_time[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Checksum[12,-1,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,-1,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,-1,0]  𝄀
 v  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  2026-12-02 22:55:29  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  VIEW  ¦  3  ¦  pv_owner
+select * from pv_alias.v;
+➤ n[4,32,0]  𝄀
+1
+select k from pv_source.inner_v;
+➤ k[4,32,0]  𝄀
+99
+explain select n from pv_alias.v;
+not supported: EXPLAIN for a published view with private dependencies
+explain analyze select n from pv_alias.v;
+not supported: EXPLAIN for a published view with private dependencies
+explain phyplan select n from pv_alias.v;
+not supported: EXPLAIN for a published view with private dependencies
+explain phyplan analyze select n from pv_alias.v;
+not supported: EXPLAIN for a published view with private dependencies
+prepare pv_explain from 'explain select n from pv_alias.v';
+not supported: EXPLAIN for a published view with private dependencies
+select * from pv_alias.inner_v;
+SQL parser error: table "inner_v" does not exist
 select * from pv_alias.v;
 ➤ n[4,32,0]  𝄀
 1
@@ -77,8 +99,6 @@ select note from pv_alias.v;
 invalid input: column note does not exist
 select * from pv_alias.t;
 SQL parser error: table "t" does not exist
-select * from pv_alias.inner_v;
-SQL parser error: table "inner_v" does not exist
 update pv_alias.t set ok = 1 where k = 2;
 no such table pv_alias.t
 select x.n from pv_alias.v as x join pv_alias.t as y on x.n = y.k;
@@ -106,6 +126,27 @@ v  ¦  VIEW
 show table status from pv_alias where exists (select 1 from pv_local.scalar_rows);
 ➤ Name[12,-1,0]  ¦  Engine[12,-1,0]  ¦  Row_format[12,-1,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,-1,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,64,0]  ¦  Update_time[12,-1,0]  ¦  Check_time[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Checksum[12,-1,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,-1,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,-1,0]  𝄀
 v  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  2026-12-02 22:55:29  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  VIEW  ¦  3  ¦  pv_owner
+alter publication pv_pub database pv_source table v,inner_v,t;
+prepare pv_explain_cached from 'explain select n from pv_alias.v';
+prepare pv_explain_physical from 'explain phyplan analyze select n from pv_alias.v';
+alter publication pv_pub database pv_source table v;
+execute pv_explain_cached;
+not supported: EXPLAIN for a published view with private dependencies
+execute pv_explain_physical;
+not supported: EXPLAIN for a published view with private dependencies
+select n from pv_alias.v;
+➤ n[4,32,0]  𝄀
+1
+alter publication pv_pub database pv_source table v,inner_v,t;
+execute pv_explain_cached;
+-- @regex("Table Scan", true)
+➤ TP QUERY PLAN[12,0,0]  𝄀
+Project  𝄀
+  ->  Table Scan on pv_source.inner_v
+deallocate prepare pv_explain_cached;
+deallocate prepare pv_explain_physical;
+alter publication pv_pub database pv_source table v;
+drop database pv_source;
 revoke select on table pv_local.scalar_rows from pv_reader;
 select v.n, null + (select o.k from pv_local.scalar_rows s where s.k > o.k limit 0) as scalar_value from pv_local.outer_rows o cross join pv_alias.v v;
 internal error: do not have privilege: published view source authorization failed
@@ -124,6 +165,8 @@ execute pv_read using @pv_min;
 ➤ n[4,32,0]  𝄀
 2
 revoke select on view pv_alias.* from pv_reader;
+explain select n from pv_alias.v;
+internal error: do not have privilege: published view source authorization failed
 execute pv_read using @pv_min;
 internal error: do not have privilege: published view source authorization failed
 select v.n, null + (select o.k from pv_local.scalar_rows s where s.k > o.k limit 0) as scalar_value from pv_local.outer_rows o cross join pv_alias.v v;
@@ -230,6 +273,11 @@ select n from numeric_v;
 ➤ n[-5,64,0]  𝄀
 5
 alter publication pv_pub database pv_source table bag_v,bag_all_v,unicode_v,numeric_v;
+select count(*), sum(k) from pv_alias.bag_v;
+➤ count(*)[-5,64,0]  ¦  sum(k)[-5,64,0]  𝄀
+2  ¦  6
+explain phyplan analyze select count(*), sum(k) from pv_alias.bag_v;
+not supported: EXPLAIN for a published view with private dependencies
 select k from pv_alias.bag_v;
 ➤ k[4,32,0]  𝄀
 3  𝄀
@@ -384,6 +432,8 @@ internal error: do not have privilege: published view source authorization faile
 select id from pv_alias.outer_public_v order by id;
 internal error: do not have privilege to execute the statement
 show full tables from pv_alias where exists (select 1 from pv_query_alias.pv_export);
+internal error: do not have privilege to execute the statement
+explain select id from pv_query_alias.pv_export;
 internal error: do not have privilege to execute the statement
 deallocate prepare pv_mixed;
 drop database pv_query_alias;
