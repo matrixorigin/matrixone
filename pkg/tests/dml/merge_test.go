@@ -195,6 +195,20 @@ func runDataBranchMergePickExplicitTxn(t *testing.T, parentCtx context.Context, 
 	require.Equal(t, moerr.ErrNotSupported, unpublished.Number)
 	require.Contains(t, unpublished.Message, "DATA BRANCH on a current table with uncommitted writes")
 	require.Equal(t, [][]string{{"1", "9"}, {"2", "2"}}, queryStringRows(t, ctx, db, "select id, v from base order by id"))
+
+	// Before catalog publication, the partitioned operand is a raw txnTable,
+	// not the combined delegate used by previously committed relations.
+	execSQLDB(t, ctx, db, "create table base_part (id int primary key, v int) partition by range columns(id) (partition p0 values less than (10), partition p1 values less than (MAXVALUE))")
+	execSQLDB(t, ctx, db, "insert into base_part values (1,1),(11,11)")
+	execSQLDB(t, ctx, db, "begin")
+	execSQLDB(t, ctx, db, "create table uncommitted_partitioned_source (id int primary key, v int) partition by range columns(id) (partition p0 values less than (10), partition p1 values less than (MAXVALUE))")
+	execSQLDB(t, ctx, db, "insert into uncommitted_partitioned_source values (3,3),(13,13)")
+	_, err = db.ExecContext(ctx, "data branch merge uncommitted_partitioned_source into base_part when conflict skip")
+	require.ErrorAs(t, err, &unpublished)
+	require.Equal(t, moerr.ErrNotSupported, unpublished.Number)
+	require.Contains(t, unpublished.Message, "DATA BRANCH on a current table with uncommitted writes")
+	execSQLDB(t, ctx, db, "rollback")
+	require.Equal(t, [][]string{{"1", "1"}, {"11", "11"}}, queryStringRows(t, ctx, db, "select id, v from base_part order by id"))
 }
 
 func runDataBranchMergePickAutocommitOff(t *testing.T, parentCtx context.Context, db *sql.DB) {

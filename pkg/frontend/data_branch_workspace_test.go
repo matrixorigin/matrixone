@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
@@ -146,6 +147,41 @@ func TestRejectDataBranchUncommittedOperandWrites(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func (r *branchGuardTestRel) GetTableDef(context.Context) *plan.TableDef { return &plan.TableDef{} }
+
+type branchGuardNoResolverTestRel struct {
+	branchGuardTestRel
+	def *plan.TableDef
+}
+
+func (r *branchGuardNoResolverTestRel) GetTableDef(context.Context) *plan.TableDef { return r.def }
+
+func TestDataBranchNoMembershipProvider(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 7)
+	for _, tc := range []struct {
+		name string
+		def  *plan.TableDef
+		want bool
+	}{
+		{name: "known ordinary", def: &plan.TableDef{}, want: true},
+		{name: "unknown schema"},
+		{name: "partition feature flag", def: &plan.TableDef{FeatureFlag: features.Partitioned}},
+		{name: "legacy partition metadata", def: &plan.TableDef{Partition: &plan.Partition{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &branchGuardNoResolverTestRel{branchGuardTestRel: branchGuardTestRel{db: 11, table: 21}, def: tc.def}
+			ids, err := dataBranchPhysicalWriteTableIDs(ctx, r)
+			if tc.want {
+				require.NoError(t, err)
+				require.Equal(t, []uint64{21}, ids)
+			} else {
+				require.ErrorContains(t, err, "cannot verify current partitioned table membership")
+				require.Nil(t, ids)
+			}
+		})
 	}
 }
 
