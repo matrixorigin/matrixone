@@ -47,7 +47,7 @@ func (builder *QueryBuilder) addPublishedViewBlockRanges(streams PublishedViewSt
 		}
 		if n.NodeType == pb.Node_FILTER && len(n.Children) == 1 && len(n.FilterList) == 1 && n.Limit == nil && n.Offset == nil {
 			if _, live := streams.LiveConsumers[n.Children[0]]; live {
-				if colIndex, ok := publishedViewRangeColumn(n.FilterList[0]); ok {
+				if colIndex, ok := PublishedViewRangeColumn(n.FilterList[0]); ok {
 					predicate := n.FilterList[0]
 					scan, key, proven := tracer.trace(n.Children[0], predicate.GetF().Args[colIndex])
 					if proven {
@@ -71,7 +71,9 @@ func (builder *QueryBuilder) addPublishedViewBlockRanges(streams PublishedViewSt
 	}
 }
 
-func publishedViewRangeColumn(expr *Expr) (int, bool) {
+// PublishedViewRangeColumn identifies the bare integer column in a checked
+// published-view range with a same-type, source-free literal.
+func PublishedViewRangeColumn(expr *Expr) (int, bool) {
 	fn := expr.GetF()
 	if !hasNonNilFunctionArgs(fn, 2) {
 		return 0, false
