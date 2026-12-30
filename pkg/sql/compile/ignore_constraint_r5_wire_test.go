@@ -62,3 +62,29 @@ func TestIgnoreConstraintR5RemotePrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestWarningDiagnosticCR2RemoteConversionCutoff(t *testing.T) {
+	budget := process.NewWarningDiagnosticBudget(250)
+	parent := process.NewWarningDiagnosticBatch(10, true, budget)
+	defer parent.Discard()
+	child := process.NewWarningDiagnosticBatch(10, true, process.NewWarningDiagnosticBudget(250))
+	child.AddIntegerAssignmentWarning(1, 0, 0, func() string { return "conv" })
+	child.AddIntegerAssignmentWarning(2, 0, 0, func() string { return strings.Repeat("x", 55) })
+	total, records, expressions, owner, charge, _, cuts, count, cutoff := child.TakeRemoteWithConstraints()
+	owner.Release(charge)
+	require.Zero(t, owner.Used())
+	data, err := marshalRemoteTerminalWithWarnings(remoteTerminalEnvelope{
+		WarningTotal: total, WarningRecords: records, WarningExpressions: expressions,
+		WarningGroupConcatCuts: cuts, WarningConstraintCount: count, WarningConstraintCutoff: cutoff,
+	}, 1<<20)
+	require.NoError(t, err)
+	sender := &messageSenderOnClient{warningBatch: parent}
+	require.NoError(t, sender.dealRemoteTerminal(data, true))
+	parent.AddConstraintWarning(1062, func() (string, bool) { return "dupe", true }, 3)
+	total, records, owner, charge, _ = parent.Take()
+	owner.Release(charge)
+	require.EqualValues(t, 3, total)
+	require.EqualValues(t, 100, charge)
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Warning", Code: 1264, Message: "conv"}}, records)
+	require.Zero(t, budget.Used())
+}

@@ -1053,3 +1053,38 @@ func TestIntegerAssignment15345CR1ColumnIdentityWire(t *testing.T) {
 		}
 	})
 }
+
+func TestIntegerAssignment15345CR2FloatSourceWire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, q string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		exec(t, "SET sql_mode='STRICT_ALL_TABLES'")
+		exec(t, "CREATE TABLE explicit_cr2(v BIGINT)")
+		for _, insert := range []string{"INSERT IGNORE INTO", "INSERT INTO"} {
+			for _, form := range []string{"SELECT %s UNION ALL SELECT ''1''", "VALUES ROW(%s), ROW(''1'')"} {
+				for _, tc := range []struct {
+					expr, value, want string
+				}{
+					{"CAST(? AS FLOAT)", "16777217", "1,16777216"},
+					{"?", "16777217", "1,16777217"},
+					{"?", "'16777217'", "1,16777217"},
+				} {
+					t.Run(insert+"/"+form+"/"+tc.expr+"/"+tc.value, func(t *testing.T) {
+						exec(t, "DELETE FROM explicit_cr2")
+						exec(t, "PREPARE cr2_stmt FROM '"+insert+" explicit_cr2 "+fmt.Sprintf(form, tc.expr)+"'")
+						defer exec(t, "DEALLOCATE PREPARE cr2_stmt")
+						exec(t, "SET @cr2_a="+tc.value)
+						exec(t, "EXECUTE cr2_stmt USING @cr2_a")
+						require.Zero(t, wire.LastWarningCount(t))
+						var got string
+						require.NoError(t, conn.QueryRowContext(ctx, "SELECT GROUP_CONCAT(v ORDER BY v) FROM explicit_cr2").Scan(&got))
+						require.Equal(t, tc.want, got)
+					})
+				}
+			}
+		}
+	})
+}

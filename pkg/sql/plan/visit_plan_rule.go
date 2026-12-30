@@ -20,7 +20,6 @@ import (
 	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -459,7 +458,7 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 			}
 			// Generic rebinding would turn an explicit CAST into overload 0.
 			if exprImpl.F.SyntaxExplicitCast {
-				if types.T(e.Typ.Id).IsMySQLString() {
+				if _, overload := function.DecodeOverloadID(exprImpl.F.Func.Obj); overload == 0 {
 					return appendSyntaxExplicitCastBeforeExpr(rule.ctx, exprImpl.F.Args[0], e.Typ)
 				}
 				return appendExplicitCastBeforeExpr(rule.ctx, exprImpl.F.Args[0], e.Typ)

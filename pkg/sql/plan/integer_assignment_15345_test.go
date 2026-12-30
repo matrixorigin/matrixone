@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -282,5 +283,33 @@ func TestIntegerAssignment15345CR1DestinationColumnPlan(t *testing.T) {
 		require.Equal(t, "cast_ignore", cast.GetFunc().GetObjName())
 		require.Len(t, cast.Args, 3)
 		require.Equal(t, column.Name, cast.Args[2].GetLit().GetSval())
+	}
+}
+
+func TestIntegerAssignment15345CR2ExplicitSourceParam(t *testing.T) {
+	for _, cast := range []string{"FLOAT", "DOUBLE", "INT", "BOOL", "DATE"} {
+		t.Run(cast, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "SELECT CAST(? AS "+cast+")", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true), true, false)
+			binder := NewProjectionBinder(builder, NewBindContext(builder, nil), nil)
+			expr := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
+			bound, err := binder.BindExpr(expr, 0, true)
+			require.NoError(t, err)
+			outer, err := appendCastBeforeExpr(builder.GetContext(), bound, Type{Id: int32(types.T_varchar), Width: 32})
+			require.NoError(t, err)
+			require.Nil(t, sourceAssignmentParam(outer))
+			_, overload := function.DecodeOverloadID(bound.GetF().Func.Obj)
+			require.Zero(t, overload)
+			require.True(t, bound.GetF().SyntaxExplicitCast)
+			// The AST uses a one-based parameter offset prior to prepare normalization.
+			rule := NewResetParamRefRule(builder.GetContext(), []*Expr{nil, makePlan2StringConstExprWithType("1")})
+			rebound, err := rule.ApplyExpr(bound)
+			require.NoError(t, err)
+			_, overload = function.DecodeOverloadID(rebound.GetF().Func.Obj)
+			require.Zero(t, overload)
+			require.True(t, rebound.GetF().SyntaxExplicitCast)
+		})
 	}
 }

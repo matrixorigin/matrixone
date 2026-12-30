@@ -307,9 +307,9 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			if err == nil && b.builder != nil && b.builder.collectSelectWarnings && function.MayWarnOnIntegerCast(expr.GetF()) {
 				b.builder.qry.WarningExpressionCount++
 			}
-		} else if text && b.builder != nil && b.builder.isPrepareStatement {
-			// Preserve explicit character conversion in prepared source
-			// expressions while retaining the legacy runtime overload.
+		} else if b.builder != nil && b.builder.isPrepareStatement {
+			// Preserve explicit conversion in prepared source expressions
+			// while retaining the legacy runtime overload.
 			expr, err = appendSyntaxExplicitCastBeforeExpr(b.GetContext(), expr, typ)
 		} else {
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, typ)

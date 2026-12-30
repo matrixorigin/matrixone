@@ -53,6 +53,16 @@ func (receiver *messageReceiverOnServer) releaseWarningBudget() {
 // Keep the total even when the retained messages do not all fit in the RPC.
 // Marshal the existing envelope first so JSON escaping cannot exceed maxBytes.
 func marshalRemoteTerminalWithWarnings(envelope remoteTerminalEnvelope, maxBytes int) ([]byte, error) {
+	if cutoff := envelope.WarningConstraintCutoff; cutoff != nil && cutoff.ConversionCutoff != 0 {
+		envelope.WarningConversionCutoff = cutoff.ConversionCutoff
+		if cutoff.Constraint {
+			key := *cutoff
+			key.ConversionCutoff = 0
+			envelope.WarningConstraintCutoff = &key
+		} else {
+			envelope.WarningConstraintCutoff = nil
+		}
+	}
 	records := envelope.WarningRecords
 	envelope.WarningRecords = nil
 	base, err := json.Marshal(envelope)

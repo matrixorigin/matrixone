@@ -388,3 +388,91 @@ func TestWarningDiagnosticCR1ChildConversionOrdinal(t *testing.T) {
 	require.EqualValues(t, 2, total)
 	require.Equal(t, []WarningDiagnostic{{Level: "Warning", Code: 1264, Message: "aaa"}}, records)
 }
+
+func TestWarningDiagnosticCR2ConversionCutoff(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		constraintRow uint64
+		want          []WarningDiagnostic
+	}{
+		{"later", 3, []WarningDiagnostic{{Level: "Warning", Code: 1264, Message: "conv"}}},
+		{"same", 2, []WarningDiagnostic{{Level: "Warning", Code: 1264, Message: "conv"}}},
+		{"earlier", 1, []WarningDiagnostic{{Level: "Warning", Code: 1264, Message: "conv"}, {Level: "Warning", Code: 1062, Message: "dupe"}}},
+	} {
+		for _, transfer := range []string{"local", "child", "other-budget", "remote", "discard"} {
+			t.Run(tc.name+"/"+transfer, func(t *testing.T) {
+				budget := NewWarningDiagnosticBudget(250)
+				parent := NewWarningDiagnosticBatch(10, true, budget)
+				child := parent
+				switch transfer {
+				case "child":
+					child = parent.NewWarningDiagnosticBatch()
+				case "remote", "other-budget":
+					child = NewWarningDiagnosticBatch(10, true, NewWarningDiagnosticBudget(250))
+				}
+				child.AddIntegerAssignmentWarning(1, 0, 0, func() string { return "conv" })
+				child.AddIntegerAssignmentWarning(2, 0, 0, func() string { return strings.Repeat("x", 55) })
+				if transfer == "remote" {
+					total, records, expressions, owner, charge, _, cuts, count, cutoff := child.TakeRemoteWithConstraints()
+					owner.Release(charge)
+					require.Zero(t, owner.Used())
+					data, err := json.Marshal(WarningConstraintSummary{Count: count, Cutoff: cutoff})
+					require.NoError(t, err)
+					var summary WarningConstraintSummary
+					require.NoError(t, json.Unmarshal(data, &summary))
+					require.True(t, parent.AppendRemoteWarnings(total, records, expressions, cuts, summary))
+				} else if child != parent {
+					parent.PublishWarningDiagnosticBatch(child)
+					require.Zero(t, child.charge)
+				}
+				parent.AddConstraintWarning(1062, func() (string, bool) { return "dupe", true }, tc.constraintRow)
+				if transfer == "discard" {
+					parent.Discard()
+				} else {
+					total, records, owner, charge, _ := parent.Take()
+					owner.Release(charge)
+					require.EqualValues(t, 3, total)
+					require.EqualValues(t, len(tc.want)*100, charge)
+					require.Equal(t, tc.want, records)
+				}
+				require.Zero(t, budget.used)
+				require.Zero(t, budget.constraintUsed)
+			})
+		}
+	}
+}
+
+func TestWarningDiagnosticCR2EarlierColumnCutoff(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(250)
+	batch := NewWarningDiagnosticBatch(10, true, budget)
+	group := batch.NewAssignmentColumnGroup()
+	batch.AddIntegerAssignmentWarning(1, group, 1, func() string { return "late" })
+	batch.AddIntegerAssignmentWarning(1, group, 0, func() string { return strings.Repeat("x", 200) })
+	batch.AddConstraintWarning(3819, func() (string, bool) { return "fail", true }, 1)
+	total, records, owner, charge, _ := batch.Take()
+	owner.Release(charge)
+	require.EqualValues(t, 3, total)
+	require.Empty(t, records)
+	require.Zero(t, budget.used)
+	require.Zero(t, budget.constraintUsed)
+}
+
+func TestWarningDiagnosticCR2IndependentCutoffs(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(250)
+	parent := NewWarningDiagnosticBatch(10, true, budget)
+	child := NewWarningDiagnosticBatch(10, true, NewWarningDiagnosticBudget(250))
+	child.AddConstraintWarning(1062, func() (string, bool) { return strings.Repeat("x", 200), true }, 1)
+	child.AddIntegerAssignmentWarning(2, 0, 0, func() string { return "conv" })
+	child.AddIntegerAssignmentWarning(3, 0, 0, func() string { return strings.Repeat("x", 55) })
+	parent.PublishWarningDiagnosticBatch(child)
+	parent.AddIntegerAssignmentWarning(4, 0, 0, func() string { return "late" })
+	require.True(t, parent.SealFailure())
+	total, records, owner, charge, _ := parent.Take()
+	owner.Release(charge)
+	require.EqualValues(t, 3, total)
+	require.EqualValues(t, 100, charge)
+	require.Equal(t, []WarningDiagnostic{{Level: "Warning", Code: 1264, Message: "conv"}}, records)
+	require.Zero(t, child.budget.Used())
+	require.Zero(t, budget.used)
+	require.Zero(t, budget.constraintUsed)
+}
