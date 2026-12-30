@@ -754,6 +754,23 @@ func TestUpgradeRetryBackoff(t *testing.T) {
 	})
 }
 
+// A CN that waited for the lock of another one retries at once, but only once.
+func TestUpgradeRetryAfterLockConflict(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var attempts []time.Duration
+		err := retryRun(t.Context(), runtime.DefaultRuntime().Logger(), "conflict", func(context.Context) error {
+			attempts = append(attempts, time.Since(start))
+			if len(attempts) < 4 {
+				return moerr.NewTxnNeedRetryNoCtx()
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, []time.Duration{0, 0, time.Second, 3 * time.Second}, attempts)
+	})
+}
+
 func TestV407RejectsDifferentOffsetBeforeCreatingRoute(t *testing.T) {
 	type recoveryCase struct {
 		name, wantError string
