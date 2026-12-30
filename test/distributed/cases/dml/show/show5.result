@@ -171,7 +171,7 @@ pct%s    varchar(10)    utf8mb4_unicode_ci    YES        null        select,inse
 plain    varchar(10)    utf8_bin    YES        null        select,insert,update,references
 SHOW CREATE TABLE ansi_collation;
 Table    Create Table
-ansi_collation    CREATE TABLE `ansi_collation` (\n  `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `plain` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+ansi_collation    CREATE TABLE `ansi_collation` (\n  `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `plain` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 CREATE TABLE ansi_collation_replay (
 `pct%s` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
 `plain` varchar(10) DEFAULT NULL

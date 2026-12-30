@@ -3601,9 +3601,11 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.ctxByNode = append(builder.ctxByNode, nil)
 	}
 	if builder.publishedViews != nil {
-		if _, err := ValidatePublishedViewStreams(builder.GetContext(), builder.qry, builder.publishedViews.requirements); err != nil {
+		streams, err := ValidatePublishedViewStreams(builder.GetContext(), builder.qry, builder.publishedViews.requirements)
+		if err != nil {
 			return nil, err
 		}
+		builder.addPublishedViewBlockRanges(streams)
 	}
 	if builder.hasUntrackedSessionDependency && len(builder.qry.Steps) != 0 {
 		// Contexts without a dependency owner cannot reuse session-bound plans.

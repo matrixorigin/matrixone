@@ -279,23 +279,37 @@ func TestBooleanPostingBlockParity(t *testing.T) {
 func TestSearchCancellationAfterFirstBatch(t *testing.T) {
 	b := NewBuilder("batch", int32(types.T_int64))
 	for i := int64(0); i < streamBatch+10; i++ {
-		feed(t, b, i, "alpha", "beta")
+		feed(t, b, i, "alpha", "beta", "苹果香")
 	}
 	idx := NewIndex([]*Segment{loadedSeg(t, b)}, nil)
 	for _, tc := range []struct {
 		query   string
 		boolean bool
-	}{{"alpha beta", true}, {"+alpha -gamma", true}, {"alpha beta", false}} {
+		bm25    bool
+	}{
+		{query: "alpha beta", boolean: true},
+		{query: "+alpha -gamma", boolean: true},
+		{query: "alpha beta"},
+		{query: "alpha", bm25: true},
+		{query: "苹果", bm25: true}, // short CJK prefix uses streamBoolean
+	} {
 		ctx, cancel := context.WithCancel(context.Background())
 		batches := 0
-		err := idx.withDone(ctx.Done()).StreamQuery([]byte(tc.query), tc.boolean, ParserDefault, BM25, nil, false, func(out *vectorindex.SearchOutput) error {
+		emit := func(out *vectorindex.SearchOutput) error {
 			batches++
 			PutColumnBuffer(out.Keys)
 			cancel()
 			return nil
-		})
+		}
+		view := idx.withDone(ctx.Done())
+		var err error
+		if tc.bm25 {
+			err = view.StreamBagOfWords([]byte(tc.query), ParserNgram, BM25, nil, false, emit)
+		} else {
+			err = view.StreamQuery([]byte(tc.query), tc.boolean, ParserDefault, BM25, nil, false, emit)
+		}
 		cancel()
-		require.ErrorIs(t, err, context.Canceled)
-		require.Equal(t, 1, batches)
+		require.ErrorIs(t, err, context.Canceled, tc.query)
+		require.Equal(t, 1, batches, tc.query)
 	}
 }

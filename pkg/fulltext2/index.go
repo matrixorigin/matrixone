@@ -34,7 +34,8 @@ import (
 //     length norm must be global, not per-segment), computed once at construction.
 //   - Liveness: the same pk may land in several segments (UPDATE / reinsert / a
 //     stale base copy); only the highest-Recency copy is live, and a delete at
-//     recency d kills copies with recency < d. Dead copies never appear in
+//     recency d kills older copies. On a MERGE collision the tail update or
+//     delete wins over the base at the same recency. Dead copies never appear in
 //     results and never contribute to a phrase's document frequency.
 type Index struct {
 	segments []*Segment
@@ -109,7 +110,8 @@ func (idx *Index) resolve() {
 		for ord := 0; ord < nd; ord++ {
 			key := normalizeKey(seg.pk(int64(ord)))
 			cand := best{seg.Recency, docLoc{si, int64(ord)}}
-			if cur, ok := top[key]; !ok || cand.rec > cur.rec {
+			if cur, ok := top[key]; !ok || cand.rec > cur.rec ||
+				(cand.rec == cur.rec && seg.isTail && !idx.segments[cur.loc.si].isTail) {
 				top[key] = cand
 			}
 		}
@@ -121,8 +123,9 @@ func (idx *Index) resolve() {
 	liveLoc := make(map[any]docLoc, len(top))
 	var sumDocLen int64
 	for key, b := range top {
-		if d, ok := idx.deletes[key]; ok && b.rec < d {
-			continue // shadowed by a later delete
+		if d, ok := idx.deletes[key]; ok &&
+			(b.rec < d || (b.rec == d && d > 0 && !idx.segments[b.loc.si].isTail)) {
+			continue // shadowed by a later (or concurrent tail) delete
 		}
 		liveLoc[key] = b.loc
 		sumDocLen += int64(idx.segments[b.loc.si].docLen[b.loc.ord])
@@ -739,7 +742,11 @@ func (idx *Index) ReconstructLiveDocs(positionFree bool) iter.Seq2[TokenizedDoc,
 						}
 					}
 				}
-				if !yield(TokenizedDoc{Pk: seg.pk(kd.ord), Terms: terms, Positions: positions, Include: include}, nil) {
+				var docLen int32
+				if int(kd.ord) < len(seg.docLen) {
+					docLen = seg.docLen[kd.ord]
+				}
+				if !yield(TokenizedDoc{Pk: seg.pk(kd.ord), Terms: terms, Positions: positions, DocLen: docLen, Include: include}, nil) {
 					return
 				}
 			}
