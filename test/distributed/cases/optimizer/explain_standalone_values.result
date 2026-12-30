@@ -6,10 +6,20 @@ explain values row(1,'a'),row(2,'b');
 ➤ TP QUERY PLAN[12,-1,0]  𝄀
 Project  𝄀
   ->  Values Scan "*VALUES*" 
+explain analyze values row(1,'a'),row(2,'b');
+-- @regex("inputRows=2 outputRows=2\b", true)
+-- @regex("Cardinality\[", false)
+➤ tp query plan[12,-1,0]  𝄀
+Project  𝄀
+  Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=2 (min=2, max=2) InputSize=64 bytes OutputSize=64 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=64 bytes (min=64 bytes, max=64 bytes)  𝄀
+  ->  Values Scan "*VALUES*"   𝄀
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=2 (min=2, max=2) InputSize=64 bytes OutputSize=64 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)
 explain analyze verbose values row(1,'a'),row(2,'b');
 -- @regex("Project", true)
 -- @regex("Values Scan", true)
 -- @regex("inputRows=2 outputRows=2", true)
+-- @regex("Cardinality\[0\] estimatedRows=2 actualRows=2\b", true)
+-- @regex("Cardinality\[1\] estimatedRows=2 actualRows=2\b", true)
 ➤ tp query plan[12,-1,0]  𝄀
 Project[1] (cost=2.00 outcnt=2.00 selectivity=1.0000 dop=1 blockNum=1 rowsize=100.00)  𝄀
   Output: _valuescan.column_0, _valuescan.column_1  𝄀
@@ -17,7 +27,10 @@ Project[1] (cost=2.00 outcnt=2.00 selectivity=1.0000 dop=1 blockNum=1 rowsize=10
   ->  Values Scan[0] "*VALUES*"  (cost=2.00 outcnt=2.00 selectivity=1.0000 dop=1 blockNum=1 rowsize=100.00)  𝄀
         Output: column_0, column_1  𝄀
         Value:"*VALUES*".column_0, "*VALUES*".column_1  𝄀
-        Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=2 (min=2, max=2) InputSize=64 bytes OutputSize=64 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)
+        Analyze: timeConsumed=0ms waitTime=0ms inputRows=2 outputRows=2 (min=2, max=2) InputSize=64 bytes OutputSize=64 bytes ReadSize=0 bytes|0 bytes|0 bytes MemorySize=0 bytes (min=0 bytes, max=0 bytes)  𝄀
+  Observed output by node, inputs first (firstLargeGap requires at least 10x and 1000 rows)  𝄀
+  Cardinality[0] estimatedRows=2 actualRows=2 parent=[1]  𝄀
+  Cardinality[1] estimatedRows=2 actualRows=2
 explain format=json values row(1,'a'),row(2,'b');
 ➤ EXPLAIN[12,-1,0]  𝄀
 {"query_block":{"select_id":1},"matrixone":{"schema_version":1,"statement_type":"SELECT","steps":[{"step":0,"root":"1"}],"nodes":[{"id":"1","operator":"Project","inputs":["0"],"projection":["_valuescan.column_0","_valuescan.column_1"],"expressions":["_valuescan.column_0","_valuescan.column_1"],"statistics":{"cost":2,"estimated_rows":2,"row_size":100}},{"id":"0","operator":"Values Scan","inputs":[],"projection":["column_0","column_1"],"expressions":["column_0","column_1"],"statistics":{"cost":2,"estimated_rows":2,"row_size":100}}],"edges":[{"from":"0","to":"1"}]}}
