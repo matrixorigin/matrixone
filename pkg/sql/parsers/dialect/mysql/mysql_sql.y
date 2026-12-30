@@ -8758,6 +8758,10 @@ natural_join:
     {
         $$ = tree.JOIN_TYPE_NATURAL
     }
+|   NATURAL INNER JOIN
+    {
+        $$ = tree.JOIN_TYPE_NATURAL
+    }
 |   NATURAL outer_join
     {
         switch $2 {
