@@ -281,7 +281,7 @@ type watermarkFlush struct {
 func (t *TableEntry) idleWatermarkFlushes(threshold time.Duration) []watermarkFlush {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	var updates []watermarkFlush
+	updates := make([]watermarkFlush, 0, len(t.jobs))
 	for _, job := range t.jobs {
 		if !job.isActiveAndCompleted() || job.idleWatermarkStale ||
 			job.watermark.Physical()-job.persistedWatermark.Physical() < threshold.Nanoseconds() {
