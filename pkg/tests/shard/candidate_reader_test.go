@@ -16,6 +16,7 @@ package shard
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -89,12 +90,16 @@ func TestCandidateReaderThroughRemoteEngineHandlers(t *testing.T) {
 			"insert into candidate_data values (1.23,7)")
 		testutils.ExecSQL(t, db, cn, "select mo_ctl('dn','flush','"+db+".candidate_data')")
 		testutils.ExecSQL(t, db, cn, "insert into candidate_data values (9.87,9)")
-		committed := testutils.ExecSQL(t, db, cn, "select mo_ctl('dn','flush','"+db+".candidate_data')")
-		testutils.WaitClusterAppliedTo(t, c, committed)
+		testutils.ExecSQL(t, db, cn, "select mo_ctl('dn','flush','"+db+".candidate_data')")
+
+		// The read-only mo_ctl statement has no commit timestamp for the TN flush.
+		// Wait for all CNs to apply logtail through a timestamp after both flushes.
+		svc := cn.RawService().(cnservice.Service)
+		afterFlush, _ := svc.GetClock().Now()
+		testutils.WaitClusterAppliedTo(t, c, afterFlush)
 
 		ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 0), time.Minute)
 		defer cancel()
-		svc := cn.RawService().(cnservice.Service)
 		err = svc.GetSQLExecutor().ExecTxn(ctx, func(tx executor.TxnExecutor) error {
 			// Establish the transaction/process through the normal execution owner.
 			res, err := tx.Exec("select pk from candidate_data", executor.StatementOption{})
@@ -109,6 +114,18 @@ func TestCandidateReaderThroughRemoteEngineHandlers(t *testing.T) {
 			require.NoError(t, err)
 			full, err := relation.Ranges(ctx, engine.RangesParam{Policy: engine.Policy_CollectCommittedData})
 			require.NoError(t, err)
+			// DataCnt also counts the in-memory range, which cannot prove block pruning.
+			objects := make(map[types.Objectid]struct{})
+			for i := range full.DataCnt() {
+				blk := full.GetBlockInfo(i)
+				if !blk.IsMemBlk() {
+					objects[*blk.BlockID.Object()] = struct{}{}
+				}
+			}
+			if len(objects) != 2 {
+				return fmt.Errorf("candidate reader snapshot %s sees %d flushed objects, want 2", tx.Txn().SnapshotTS().DebugString(), len(objects))
+			}
+
 			typ := plan.Type{Id: int32(types.T_float32), Width: 8, Scale: 2}
 			lower, upper := float32(1.2), float32(1.3)
 			bound := func(value float32) *plan.Expr {
@@ -122,7 +139,7 @@ func TestCandidateReaderThroughRemoteEngineHandlers(t *testing.T) {
 			require.NoError(t, err)
 			columns := []string{"pk", "payload", catalog.Row_ID}
 			makeBatch := func() *batch.Batch {
-				b := batch.NewWithSize(3)
+				b := batch.New(columns)
 				b.Vecs[0] = vector.NewVec(types.New(types.T_float32, 8, 2))
 				b.Vecs[1] = vector.NewVec(types.T_int32.ToType())
 				b.Vecs[2] = vector.NewVec(types.T_Rowid.ToType())
@@ -213,7 +230,7 @@ func TestCandidateReaderThroughRemoteEngineHandlers(t *testing.T) {
 			}
 			require.Equal(t, []uint32{math.Float32bits(1.23)}, keys)
 			return nil
-		}, executor.Options{}.WithDatabase(db).WithMinCommittedTS(committed))
+		}, executor.Options{}.WithDatabase(db).WithMinCommittedTS(afterFlush))
 		require.NoError(t, err)
 	}, false))
 }
