@@ -48,6 +48,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 6.3 | A proxy accepts connections at once after a clean restart, instead of up to 30 s later | #36935 | in review |
 | 6.4 | TN memory overall: the resident memory is about four times the live heap | | open |
 | 6.5 | The lock service forgets tables that nobody locks | | planned |
+| 6.6 | The tables that a CN uses have a memory budget; the statistics job keeps no table | | in review |
 
 Update this table in every PR that belongs to the plan. A phase may be split further when it starts.
 
@@ -377,6 +378,19 @@ After phase 4, the mini acceptance test (1,000 accounts, 20,000 tables, 10 sessi
 - **Global checkpoint.** Its index needs about 80 bytes for each table while it is written: 2.4 GB for 30M tables.
 
 The estimate for the full run is 4 to 6 GiB, and the index in addition while a global checkpoint is written. Phase 5.2 runs the same load with two numbers of accounts, to show that the memory does not follow the number of tables.
+
+### Tables in use on a CN (6.6)
+
+The catalog cache of a CN has a budget, but a table in use needs more than its definition: the partition state, which follows the logtail of the table, and its statistics. Together they are about 8 KB for a small table. A CN kept them until the table was unused for one hour. In one hour, the full run can use every account.
+
+Most of these tables were not even used by a query. One CN runs the job that fills `mo_table_stats`. The job subscribes to each new or changed table of the whole cluster to read its size, and all of them stayed subscribed.
+
+- **Budget.** `open-tables-budget` in `[cn.Engine]`, by default 512 MB, for partition states and statistics together. The sizes are estimates: 8 KiB for a table, and 1 KiB for each row in memory and each object. 0 is no limit.
+- **Replacement.** Every 20 s the CN adds up the sizes. Above the budget, it unsubscribes the least recently used tables until 7/8 of the budget are left. A table that was used in the last 30 s stays, so the memory can exceed the budget if so many tables are in use at the same time. The limit of one hour remains.
+- **The statistics job** does not count as a use. If only the job needed a table, the next sweep unsubscribes it. The job reads new tables in batches of 100,000, and does not hold the states of all tables of a round.
+- **The next use** of an unsubscribed table subscribes to it again. The state then starts at a checkpoint. A transaction with an older snapshot reads the state of its snapshot, as it already did after an hour.
+
+A load of 5 minutes used 7,400 tables of 870 accounts. The heap of the CN with the job went from 1,578 to 1,421 MiB, and that of the other CN did not change (1,412 and 1,405 MiB). So the job was the smaller part. The rest is the catalog cache, within its own budget, and tables that queries did use. With a budget of 32 MB, a load of one minute had no errors, and 25 s later the first CN had 2,503 instead of 6,371 tables.
 
 ### Not part of this work
 
