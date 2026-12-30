@@ -763,7 +763,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 			return false, nil, nil, err
 		}
 		projExpr, err = builder.forceProjectedAssignmentCastExpr(
-			projExpr, oldProject[i], target, builder.isInsertIgnore)
+			projExpr, oldProject[i], target, builder.isInsertIgnore, column)
 		if err != nil {
 			return false, nil, nil, err
 		}
@@ -1038,6 +1038,7 @@ func forceAssignmentCastExprWithProcess(
 	targetType Type,
 	isIgnore bool,
 	proc *process.Process,
+	column ...string,
 ) (*Expr, error) {
 	// An ENUM ordinal only has meaning in its ordered member domain. A
 	// physical type equality check can skip the remap between two columns.
@@ -1058,7 +1059,25 @@ func forceAssignmentCastExprWithProcess(
 	if (name == "cast_assign" || name == "cast_ignore") && integerLiteralFitsAssignmentTarget(expr, targetType) {
 		name = "cast"
 	}
-	return forceCastExprWithName(ctx, expr, targetType, name)
+	converted, err := forceCastExprWithName(ctx, expr, targetType, name)
+	if err != nil {
+		return nil, err
+	}
+	return integerAssignmentColumn(converted, column...), nil
+}
+
+// integerAssignmentColumn attaches diagnostic metadata only to the integer
+// assignment at the write boundary. Existing stored/two-argument expressions
+// continue to use their type as the diagnostic fallback.
+func integerAssignmentColumn(expr *Expr, column ...string) *Expr {
+	if len(column) == 0 || column[0] == "" || !types.T(expr.Typ.Id).IsInteger() {
+		return expr
+	}
+	if f := expr.GetF(); f != nil && len(f.Args) == 2 &&
+		(f.Func.GetObjName() == "cast_assign" || f.Func.GetObjName() == "cast_ignore") {
+		f.Args = append(f.Args, MakePlan2StringConstExprWithType(column[0]))
+	}
+	return expr
 }
 
 func integerLiteralFitsAssignmentTarget(expr *Expr, targetType Type) bool {
@@ -1102,13 +1121,14 @@ func integerLiteralFitsAssignmentTarget(expr *Expr, targetType Type) bool {
 	return magnitude <= math.MaxUint64>>(64-bits)
 }
 
-func (builder *QueryBuilder) forceAssignmentCastExpr(expr *Expr, targetType Type, isIgnore bool) (*Expr, error) {
+func (builder *QueryBuilder) forceAssignmentCastExpr(expr *Expr, targetType Type, isIgnore bool, column ...string) (*Expr, error) {
 	return forceAssignmentCastExprWithProcess(
 		builder.GetContext(),
 		expr,
 		targetType,
 		isIgnore,
 		builder.compCtx.GetProcess(),
+		column...,
 	)
 }
 
@@ -1193,9 +1213,10 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	expr, sourceExpr *Expr,
 	targetType Type,
 	isIgnore bool,
+	column ...string,
 ) (*Expr, error) {
 	if builder.isPrepareStatement && types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) {
-		if value, matched, err := builder.projectedIntegerParamAssignment(expr, targetType, isIgnore); matched || err != nil {
+		if value, matched, err := builder.projectedIntegerParamAssignment(expr, targetType, isIgnore, column...); matched || err != nil {
 			return value, err
 		}
 	}
@@ -1226,7 +1247,7 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 				if err != nil {
 					return nil, err
 				}
-				converted, err := builder.forceAssignmentCastExpr(DeepCopyExpr(param), targetType, isIgnore)
+				converted, err := builder.forceAssignmentCastExpr(DeepCopyExpr(param), targetType, isIgnore, column...)
 				if err != nil {
 					return nil, err
 				}
@@ -1263,7 +1284,7 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	if err != nil || rewritten {
 		return expr, err
 	}
-	return builder.forceAssignmentCastExpr(expr, targetType, isIgnore)
+	return builder.forceAssignmentCastExpr(expr, targetType, isIgnore, column...)
 }
 
 // forceProjectedParamAssignment reads values and nulls from the projection,
@@ -1839,7 +1860,7 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 	return makeInsertValueConstExprWithMode(proc, numVal, colType, isIgnore, function.StrictSqlModeForAssignment(proc))
 }
 
-func makeInsertValueConstExprWithMode(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore, strict bool) (*plan.Expr, error) {
+func makeInsertValueConstExprWithMode(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore, strict bool, column ...string) (*plan.Expr, error) {
 	// Preserve the exact TINYINT(1) rounding fast path for fitting
 	// fractional literals. Overflow still belongs to the assignment cast.
 	if colType.Oid == types.T_int8 && colType.Width == 1 &&
@@ -1866,7 +1887,7 @@ func makeInsertValueConstExprWithMode(proc *process.Process, numVal *tree.NumVal
 		if err != nil {
 			return nil, err
 		}
-		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
+		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc, column...)
 	}
 	return makeInsertValueConstExprLegacy(proc, numVal, colType, isIgnore)
 }
@@ -2098,7 +2119,7 @@ func buildValueScan(
 			if err != nil {
 				return err
 			}
-			defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
+			defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore, col.Name)
 			if err != nil {
 				return err
 			}
@@ -2126,7 +2147,7 @@ func buildValueScan(
 					}
 				}
 				if nv := insertNumericLiteral(r[i], &colTyp); nv != nil && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
-					expr, err := makeInsertValueConstExprWithMode(proc, nv, &colTyp, builder.isInsertIgnore, strictMode)
+					expr, err := makeInsertValueConstExprWithMode(proc, nv, &colTyp, builder.isInsertIgnore, strictMode, col.Name)
 					if err != nil {
 						return err
 					}
@@ -2164,7 +2185,7 @@ func buildValueScan(
 						}
 					}
 				}
-				defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
+				defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore, col.Name)
 				if err != nil {
 					return err
 				}

@@ -364,7 +364,7 @@ func rewriteUpdateQueryLastNode(builder *QueryBuilder, planCtxs []*dmlPlanCtx, l
 					return err
 				}
 				lastNode.ProjectList[pos], err = builder.forceProjectedAssignmentCastExpr(
-					posExpr, posExpr, col.Typ, isIgnore)
+					posExpr, posExpr, col.Typ, isIgnore, col.Name)
 				if err != nil {
 					return err
 				}
@@ -387,7 +387,7 @@ func rewriteUpdateQueryLastNode(builder *QueryBuilder, planCtxs []*dmlPlanCtx, l
 				}
 
 				lastNode.ProjectList[pos], err = builder.forceProjectedAssignmentCastExpr(
-					lastNode.ProjectList[pos], lastNode.ProjectList[pos], col.Typ, isIgnore)
+					lastNode.ProjectList[pos], lastNode.ProjectList[pos], col.Typ, isIgnore, col.Name)
 				if err != nil {
 					return err
 				}
@@ -447,7 +447,7 @@ func appendGeneratedColumnsForUpdate(
 				}
 				genExpr := builder.applyGeneratedColumnAssignmentCast(
 					DeepCopyExpr(col.GeneratedCol.Expr),
-					isIgnore,
+					isIgnore, col.Name,
 				)
 				genExpr = substituteColRefsInExpr(genExpr, baseLookup, 0)
 				insertPos := int(tableBase) + len(tableDef.Cols) + upPlanCtx.updateColLength
@@ -533,7 +533,7 @@ func generatedUpdateExpr(builder *QueryBuilder, col *ColDef, input []*Expr, rowP
 	for i, pos := range rowPositions {
 		lookup[i] = input[pos]
 	}
-	value := builder.applyGeneratedColumnAssignmentCast(DeepCopyExpr(col.GeneratedCol.Expr), isIgnore)
+	value := builder.applyGeneratedColumnAssignmentCast(DeepCopyExpr(col.GeneratedCol.Expr), isIgnore, col.Name)
 	return substituteColRefsInExpr(value, lookup, 0)
 }
 

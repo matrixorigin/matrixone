@@ -1434,7 +1434,7 @@ func inlineGeneratedColExpr(expr *plan.Expr, colIdxToProjPos map[int32]int32, pr
 // wrappers to cast_assign and uses cast_ignore for INSERT/UPDATE IGNORE. This
 // keeps generated-column assignment semantics compatible across catalog
 // versions without rewriting catalog rows.
-func (builder *QueryBuilder) applyGeneratedColumnAssignmentCast(expr *plan.Expr, isIgnore bool) *plan.Expr {
+func (builder *QueryBuilder) applyGeneratedColumnAssignmentCast(expr *plan.Expr, isIgnore bool, column ...string) *plan.Expr {
 	if expr == nil {
 		return expr
 	}
@@ -1452,7 +1452,7 @@ func (builder *QueryBuilder) applyGeneratedColumnAssignmentCast(expr *plan.Expr,
 	if err != nil {
 		return expr
 	}
-	return assignmentCast
+	return integerAssignmentColumn(assignmentCast, column...)
 }
 
 // substituteColRefsInExpr replaces ColRef(0, colIdx) in a generated column expression

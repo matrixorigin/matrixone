@@ -1904,7 +1904,7 @@ func (builder *QueryBuilder) bindOnDuplicateAssignments(
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		expr, err = builder.forceAssignmentCastExpr(expr, col.Typ, false)
+		expr, err = builder.forceAssignmentCastExpr(expr, col.Typ, false, col.Name)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -2106,7 +2106,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			}
 			genExpr := builder.applyGeneratedColumnAssignmentCast(
 				DeepCopyExpr(col.GeneratedCol.Expr),
-				builder.isInsertIgnore,
+				builder.isInsertIgnore, col.Name,
 			)
 			genExpr = substituteColRefsInExpr(genExpr, finalRowExprs, 0)
 			updateExprs[col.Name] = genExpr
@@ -3758,7 +3758,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 			return 0, nil, nil, err
 		}
 		projExpr, err = builder.forceProjectedAssignmentCastExpr(
-			projExpr, lastNode.ProjectList[i], target, builder.isInsertIgnore)
+			projExpr, lastNode.ProjectList[i], target, builder.isInsertIgnore, column)
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -3966,7 +3966,7 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 		col := tableDef.Cols[i]
 		genExpr := builder.applyGeneratedColumnAssignmentCast(
 			DeepCopyExpr(col.GeneratedCol.Expr),
-			builder.isInsertIgnore,
+			builder.isInsertIgnore, col.Name,
 		)
 		inlineGeneratedColExpr(genExpr, colIdxToProjPos, projList1)
 		proj1Pos := genColIdxToProj1Pos[i]
@@ -4130,7 +4130,7 @@ func (builder *QueryBuilder) buildValueScan(
 			if err != nil {
 				return 0, err
 			}
-			defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
+			defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore, col.Name)
 			if err != nil {
 				return 0, err
 			}
@@ -4165,7 +4165,7 @@ func (builder *QueryBuilder) buildValueScan(
 					}
 				}
 				if nv := insertNumericLiteral(r[i], &colTyp); nv != nil && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
-					expr, err := makeInsertValueConstExprWithMode(proc, nv, &colTyp, builder.isInsertIgnore, strictMode)
+					expr, err := makeInsertValueConstExprWithMode(proc, nv, &colTyp, builder.isInsertIgnore, strictMode, col.Name)
 					if err != nil {
 						if !builder.isInsertIgnore {
 							switch {
@@ -4224,7 +4224,7 @@ func (builder *QueryBuilder) buildValueScan(
 						}
 					}
 				}
-				defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
+				defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore, col.Name)
 				if err != nil {
 					return 0, err
 				}

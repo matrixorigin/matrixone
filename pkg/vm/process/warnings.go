@@ -38,8 +38,8 @@ type WarningDiagnostic struct {
 	ExpressionID uint32 `json:"expression_id,omitempty"`
 	Constraint   bool   `json:"constraint,omitempty"`
 	Ordinal      uint64 `json:"ordinal,omitempty"`
-	// assignmentRow is local to the attempt; zero denotes an unordered condition.
-	assignmentRow    uint64
+	// Assignment grouping is local to the attempt. Ordinal is the common
+	// source-row key; zero denotes an unordered conversion.
 	assignmentGroup  uint64
 	assignmentColumn uint32
 }
@@ -184,7 +184,7 @@ func (b *WarningDiagnosticBatch) NewAssignmentColumnGroup() uint64 {
 }
 
 func assignmentWarningBefore(row, group uint64, column uint32, record WarningDiagnostic) bool {
-	return row < record.assignmentRow || (row == record.assignmentRow && group != 0 && group == record.assignmentGroup && column < record.assignmentColumn)
+	return row < record.Ordinal || (row == record.Ordinal && group != 0 && group == record.assignmentGroup && column < record.assignmentColumn)
 }
 
 // AddIntegerAssignmentWarning retains the earliest offered rows even when a
@@ -201,11 +201,22 @@ func (b *WarningDiagnosticBatch) AddIntegerAssignmentWarning(row, group uint64, 
 	if b.total != ^uint64(0) {
 		b.total++
 	}
+	b.retainIntegerAssignmentWarningLocked(row, group, column, 0, message)
+}
+
+func (b *WarningDiagnosticBatch) retainIntegerAssignmentWarningLocked(row, group uint64, column uint32, reserved uint64, message func() string) {
+	if reserved != 0 {
+		defer func() {
+			if reserved != 0 {
+				b.budget.Release(reserved)
+			}
+		}()
+	}
 	if b.maxCount <= 0 {
 		return
 	}
 	last := len(b.records) - 1
-	for last >= 0 && b.records[last].assignmentRow == 0 {
+	for last >= 0 && b.records[last].Ordinal == 0 {
 		last--
 	}
 	full := b.sealed || len(b.records) >= b.maxCount
@@ -214,7 +225,8 @@ func (b *WarningDiagnosticBatch) AddIntegerAssignmentWarning(row, group uint64, 
 	}
 	msg := BoundWarningMessage(message())
 	charge := WarningDiagnosticRecordBytes(msg)
-	if !full && b.budget.Reserve(charge) {
+	needed := charge - reserved
+	if !full && (needed == 0 || b.budget.Reserve(needed)) {
 		b.records = append(b.records, WarningDiagnostic{})
 		b.charge += charge
 		last = len(b.records) - 1
@@ -233,19 +245,19 @@ func (b *WarningDiagnosticBatch) AddIntegerAssignmentWarning(row, group uint64, 
 			// Reserve the net increase while all existing records are still
 			// charged. If no eligible suffix can fund the new warning, leave
 			// both the retained records and their reservations intact.
-			if charge <= reclaim || b.budget.Reserve(charge-reclaim) {
+			if needed <= reclaim || b.budget.Reserve(needed-reclaim) {
 				break
 			}
 			last--
-			for last >= 0 && b.records[last].assignmentRow == 0 {
+			for last >= 0 && b.records[last].Ordinal == 0 {
 				last--
 			}
 		}
 		if last < 0 || !assignmentWarningBefore(row, group, column, b.records[last]) {
 			return
 		}
-		if charge < reclaim {
-			b.budget.Release(reclaim - charge)
+		if needed < reclaim {
+			b.budget.Release(reclaim - needed)
 		}
 		b.charge = b.charge - reclaim + charge
 		if last != tail {
@@ -254,7 +266,7 @@ func (b *WarningDiagnosticBatch) AddIntegerAssignmentWarning(row, group uint64, 
 			// whose reservations funded the replacement.
 			keep := last + 1
 			for _, existing := range b.records[keep:] {
-				if existing.assignmentRow == 0 {
+				if existing.Ordinal == 0 {
 					b.records[keep] = existing
 					keep++
 				}
@@ -263,11 +275,12 @@ func (b *WarningDiagnosticBatch) AddIntegerAssignmentWarning(row, group uint64, 
 			b.records = b.records[:keep]
 		}
 	}
+	reserved = 0 // the batch now owns the transferred charge.
 	// Shift only assignment records: unrelated diagnostics keep their slots.
-	record := WarningDiagnostic{Level: "Warning", Code: moerr.ER_WARN_DATA_OUT_OF_RANGE, Message: msg, assignmentRow: row, assignmentGroup: group, assignmentColumn: column}
+	record := WarningDiagnostic{Level: "Warning", Code: moerr.ER_WARN_DATA_OUT_OF_RANGE, Message: msg, Ordinal: row, assignmentGroup: group, assignmentColumn: column}
 	b.records[last] = record
 	for previous := last - 1; previous >= 0; previous-- {
-		if b.records[previous].assignmentRow == 0 {
+		if b.records[previous].Ordinal == 0 {
 			continue
 		}
 		if !assignmentWarningBefore(row, group, column, b.records[previous]) {
@@ -561,6 +574,10 @@ func (b *WarningDiagnosticBatch) AppendRemoteWarnings(total uint64, records []Wa
 			b.retainConstraintLocked(record)
 			continue
 		}
+		if record.Code == moerr.ER_WARN_DATA_OUT_OF_RANGE && record.Ordinal != 0 && record.ExpressionID == 0 {
+			b.retainIntegerAssignmentWarningLocked(record.Ordinal, 0, 0, 0, func() string { return record.Message })
+			continue
+		}
 		if b.sealed || len(b.records) >= b.maxCount {
 			continue
 		}
@@ -641,6 +658,15 @@ func (b *WarningDiagnosticBatch) PublishWarningDiagnosticBatch(child *WarningDia
 				b.retainConstraintLocked(record)
 				continue
 			}
+			if record.Code == moerr.ER_WARN_DATA_OUT_OF_RANGE && record.Ordinal != 0 {
+				used := WarningDiagnosticRecordBytes(record.Message)
+				if used > charge {
+					break
+				}
+				charge -= used
+				b.retainIntegerAssignmentWarningLocked(record.Ordinal, 0, 0, used, func() string { return record.Message })
+				continue
+			}
 			if b.sealed || len(b.records) >= b.maxCount {
 				continue
 			}
@@ -665,27 +691,39 @@ func (b *WarningDiagnosticBatch) PublishWarningDiagnosticBatch(child *WarningDia
 
 // Take transfers retained records and their budget charge to the caller.
 func (b *WarningDiagnosticBatch) Take() (uint64, []WarningDiagnostic, *WarningDiagnosticBudget, uint64, bool) {
-	total, records, _, budget, charge, sealed, _, _, _ := b.TakeRemoteWithConstraints()
-	// Conversion records are always retained first, exactly as on 4.2-dev.
-	retained := records[:0]
-	for _, record := range records {
-		if record.Constraint {
-			if sealed || len(retained) >= b.maxCount {
+	total, records, _, budget, charge, sealed, _, _, cutoff := b.TakeRemoteWithConstraints()
+	// The conversion and constraint categories each retain a bounded
+	// prefix. Reconcile their reservations atomically after ordering the
+	// combined prefix, so an earlier constraint can displace a conversion.
+	if len(records) != 0 {
+		budget.mu.Lock()
+		available := budget.limit - (budget.used - charge)
+		var retainedCharge uint64
+		retained := records[:0]
+		for _, record := range records {
+			if len(retained) >= b.maxCount {
+				break
+			}
+			// An omitted constraint's key also bounds later comparable
+			// conversion rows when a fragment hits the constraint byte cap.
+			if cutoff != nil && record.Ordinal > cutoff.Ordinal {
+				sealed = true
 				break
 			}
 			size := WarningDiagnosticRecordBytes(record.Message)
-			if !budget.Reserve(size) {
+			if size > available-retainedCharge {
+				sealed = true
 				break
 			}
-			charge += size
-			record.Constraint, record.Ordinal = false, 0
+			retainedCharge += size
+			record.Constraint, record.Ordinal, record.ExpressionID = false, 0, 0
+			retained = append(retained, record)
 		}
-		retained = append(retained, record)
-	}
-	clear(records[len(retained):])
-	records = retained
-	for i := range records {
-		records[i].ExpressionID = 0
+		budget.used = budget.used - charge + retainedCharge
+		budget.mu.Unlock()
+		charge = retainedCharge
+		clear(records[len(retained):])
+		records = retained
 	}
 	return total, records, budget, charge, sealed
 }
@@ -709,12 +747,29 @@ func (b *WarningDiagnosticBatch) TakeRemoteWithConstraints() (uint64, []WarningD
 	b.groupConcatCuts = 0
 	total, records, budget, charge, sealed := b.total, b.records, b.budget, b.charge, b.sealed
 	expressions := b.expressions
+	// Assignment rows use the same one-based statement ordinal as rejected
+	// CHECK and duplicate-key rows. Keep it in the already serialized
+	// Ordinal field until the final consumer. Unordered conversion warnings
+	// retain their existing position; within a row conversion precedes
+	// constraint checks, whose own ordering is already deterministic.
 	for i := range records {
-		records[i].assignmentRow = 0
 		records[i].assignmentGroup = 0
 		records[i].assignmentColumn = 0
 	}
-	records = append(records, b.constraints...)
+	if len(b.constraints) != 0 {
+		merged := make([]WarningDiagnostic, 0, len(records)+len(b.constraints))
+		next := 0
+		for _, record := range records {
+			if record.Ordinal != 0 {
+				for next < len(b.constraints) && b.constraints[next].Ordinal < record.Ordinal {
+					merged = append(merged, b.constraints[next])
+					next++
+				}
+			}
+			merged = append(merged, record)
+		}
+		records = append(merged, b.constraints[next:]...)
+	}
 	constraintCount, cutoff := b.constraintTotal, b.constraintCutoff
 	if usage := b.constraintUsageLocked(); usage != 0 {
 		b.budget.changeConstraintUsage(usage, 0)

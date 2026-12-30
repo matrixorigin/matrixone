@@ -16,6 +16,7 @@ package process
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -314,4 +315,76 @@ func TestWarningDiagnosticAssignmentAndConstraints(t *testing.T) {
 		require.EqualValues(t, len(want), total)
 		require.Equal(t, want, records)
 	}
+}
+
+func TestWarningDiagnosticCR1MixedRetention(t *testing.T) {
+	for _, limit := range []int{0, 1, 2, 3, 4, 5} {
+		for _, remote := range []bool{false, true} {
+			budget := NewWarningDiagnosticBudget(WarningDiagnosticMaxBytes)
+			batch := NewWarningDiagnosticBatch(limit, true, budget)
+			batch.AddIntegerAssignmentWarning(4, 0, 0, func() string { return "fourth" })
+			batch.AddIntegerAssignmentWarning(2, 0, 0, func() string { return "second" })
+			constraints := batch
+			if remote {
+				constraints = NewWarningDiagnosticBatch(limit, true, NewWarningDiagnosticBudget(WarningDiagnosticMaxBytes))
+			}
+			constraints.AddConstraintWarning(1062, func() (string, bool) { return "first", true }, 1)
+			constraints.AddConstraintWarning(3819, func() (string, bool) { return "third", true }, 3)
+			constraints.AddConstraintWarning(1062, func() (string, bool) { return "second duplicate", true }, 2)
+			if remote {
+				batch.PublishWarningDiagnosticBatch(constraints)
+			}
+			total, records, owner, charge, _ := batch.Take()
+			owner.Release(charge)
+			require.Zero(t, budget.Used())
+			require.EqualValues(t, 5, total)
+			want := []WarningDiagnostic{
+				{Level: "Warning", Code: 1062, Message: "first"},
+				{Level: "Warning", Code: 1264, Message: "second"},
+				{Level: "Warning", Code: 1062, Message: "second duplicate"},
+				{Level: "Warning", Code: 3819, Message: "third"},
+				{Level: "Warning", Code: 1264, Message: "fourth"},
+			}
+			require.Equal(t, want[:limit], append([]WarningDiagnostic{}, records...), "limit=%d remote=%v", limit, remote)
+		}
+	}
+}
+
+func TestWarningDiagnosticCR1RemoteConversionOrdinal(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(2 * WarningDiagnosticRecordBytes("aaa"))
+	coordinator := NewWarningDiagnosticBatch(10, true, budget)
+	coordinator.AddConstraintWarning(1062, func() (string, bool) { return "aaa", true }, 1)
+	remote := NewWarningDiagnosticBatch(10, true, NewWarningDiagnosticBudget(WarningDiagnosticMaxBytes))
+	remote.AddIntegerAssignmentWarning(3, 0, 0, func() string { return "ccc" })
+	remote.AddIntegerAssignmentWarning(2, 0, 0, func() string { return "bbb" })
+	total, records, expressions, owner, charge, _, cuts, constraints, cutoff := remote.TakeRemoteWithConstraints()
+	owner.Release(charge)
+	require.Zero(t, owner.Used())
+	encoded, err := json.Marshal(records)
+	require.NoError(t, err)
+	var decoded []WarningDiagnostic
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.True(t, coordinator.AppendRemoteWarnings(total, decoded, expressions, cuts, WarningConstraintSummary{Count: constraints, Cutoff: cutoff}))
+	total, records, owner, charge, _ = coordinator.Take()
+	owner.Release(charge)
+	require.Zero(t, budget.Used())
+	require.EqualValues(t, 3, total)
+	require.Equal(t, []WarningDiagnostic{
+		{Level: "Warning", Code: 1062, Message: "aaa"},
+		{Level: "Warning", Code: 1264, Message: "bbb"},
+	}, records)
+}
+
+func TestWarningDiagnosticCR1ChildConversionOrdinal(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(2 * WarningDiagnosticRecordBytes("aaa"))
+	parent := NewWarningDiagnosticBatch(1, true, budget)
+	child := parent.NewWarningDiagnosticBatch()
+	parent.AddIntegerAssignmentWarning(3, 0, 0, func() string { return "ccc" })
+	child.AddIntegerAssignmentWarning(1, 0, 0, func() string { return "aaa" })
+	parent.PublishWarningDiagnosticBatch(child)
+	total, records, owner, charge, _ := parent.Take()
+	owner.Release(charge)
+	require.Zero(t, budget.Used())
+	require.EqualValues(t, 2, total)
+	require.Equal(t, []WarningDiagnostic{{Level: "Warning", Code: 1264, Message: "aaa"}}, records)
 }

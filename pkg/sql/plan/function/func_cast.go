@@ -1110,7 +1110,11 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	// conversion and error contracts, even in an adjusting session mode.
 	internalInsert := allowTrailingSpaceTrim && proc != nil && executor.InternalInsertFromContext(proc.Ctx) != nil
 	if (mode == castModeAssignment || mode == castModeAssignmentIgnore) && !internalInsert && toType.Oid.IsInteger() {
-		if handled, err := castIntegerAssignment(proc, from, toType.Oid, result, length, selectList); handled {
+		column := ""
+		if len(parameters) == 3 && length != 0 && !parameters[2].IsNull(0) {
+			column = parameters[2].GetStringAt(0)
+		}
+		if handled, err := castIntegerAssignment(proc, from, toType.Oid, result, length, selectList, column); handled {
 			return err
 		}
 	}

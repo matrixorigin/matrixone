@@ -137,7 +137,7 @@ func bindRepeatedAssignment(
 		value.Typ = col.Typ
 		value.Typ.NotNullable = sourceValue.Typ.NotNullable
 	} else {
-		value, err = builder.forceProjectedAssignmentCastExpr(value, sourceValue, col.Typ, isIgnore)
+		value, err = builder.forceProjectedAssignmentCastExpr(value, sourceValue, col.Typ, isIgnore, col.Name)
 	}
 	if err != nil {
 		return -1, nil, err

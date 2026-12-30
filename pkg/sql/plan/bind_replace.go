@@ -1436,7 +1436,7 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 		col := tableDef.Cols[i]
 		genExpr := builder.applyGeneratedColumnAssignmentCast(
 			DeepCopyExpr(col.GeneratedCol.Expr),
-			false,
+			false, col.Name,
 		)
 		inlineGeneratedColExpr(genExpr, colIdxToProjPos, projList1)
 		proj1Pos := genColIdxToProj1Pos[i]

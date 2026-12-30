@@ -158,7 +158,7 @@ func sourceAssignmentParam(expr *Expr) *Expr {
 			return expr
 		}
 		f := expr.GetF()
-		if f == nil || f.Func.GetObjName() != "cast" || len(f.Args) != 2 {
+		if f == nil || f.GetSyntaxExplicitCast() || f.Func.GetObjName() != "cast" || len(f.Args) != 2 {
 			break
 		}
 		_, overload := function.DecodeOverloadID(f.Func.Obj)
@@ -174,7 +174,7 @@ func sourceAssignmentParam(expr *Expr) *Expr {
 // actual source row when the relational result uses a common text domain.
 // The hidden ordinal remains data through filters and ordering, and is a
 // representative payload (never a comparison key) at equality boundaries.
-func (builder *QueryBuilder) projectedIntegerParamAssignment(expr *Expr, target Type, ignore bool) (*Expr, bool, error) {
+func (builder *QueryBuilder) projectedIntegerParamAssignment(expr *Expr, target Type, ignore bool, column ...string) (*Expr, bool, error) {
 	ctx := builder.GetContext()
 	params, bound := ctx.Value(integerAssignmentSourceParamsKey{}).(integerAssignmentSourceParams)
 	if !bound || !types.T(expr.Typ.Id).IsMySQLString() {
@@ -202,7 +202,7 @@ func (builder *QueryBuilder) projectedIntegerParamAssignment(expr *Expr, target 
 	if !found {
 		return nil, true, moerr.NewInternalError(ctx, "integer assignment source marker changed during binding")
 	}
-	result, err := builder.forceAssignmentCastExpr(expr, target, ignore)
+	result, err := builder.forceAssignmentCastExpr(expr, target, ignore, column...)
 	if err != nil {
 		return nil, true, err
 	}
@@ -219,7 +219,7 @@ func (builder *QueryBuilder) projectedIntegerParamAssignment(expr *Expr, target 
 		if err != nil {
 			return nil, true, err
 		}
-		converted, err := builder.forceAssignmentCastExpr(DeepCopyExpr(markers[pos]), target, ignore)
+		converted, err := builder.forceAssignmentCastExpr(DeepCopyExpr(markers[pos]), target, ignore, column...)
 		if err != nil {
 			return nil, true, err
 		}
@@ -245,7 +245,7 @@ func (builder *QueryBuilder) materializeIntegerSourceMarker(expr *Expr, params i
 	if expr.GetLit() != nil {
 		return makePlan2Int64ConstExprWithType(0), true, nil
 	}
-	if f := expr.GetF(); f != nil && f.Func.GetObjName() == "cast" && len(f.Args) == 2 && types.T(expr.Typ.Id).IsMySQLString() {
+	if f := expr.GetF(); f != nil && !f.GetSyntaxExplicitCast() && f.Func.GetObjName() == "cast" && len(f.Args) == 2 && types.T(expr.Typ.Id).IsMySQLString() {
 		_, overload := function.DecodeOverloadID(f.Func.Obj)
 		if overload == 0 {
 			return builder.materializeIntegerSourceMarker(f.Args[0], params, probe, distinctInputs, slots, markers)

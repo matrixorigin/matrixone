@@ -220,7 +220,7 @@ func integerAssignmentDecimalReader[D types.Decimal64 | types.Decimal128 | types
 	}
 }
 
-func castIntegerAssignment(proc *process.Process, source *vector.Vector, target types.T, result vector.FunctionResultWrapper, length int, selection *FunctionSelectList) (bool, error) {
+func castIntegerAssignment(proc *process.Process, source *vector.Vector, target types.T, result vector.FunctionResultWrapper, length int, selection *FunctionSelectList, column string) (bool, error) {
 	var read integerAssignmentReader
 	switch source.GetType().Oid {
 	case types.T_int8:
@@ -260,26 +260,26 @@ func castIntegerAssignment(proc *process.Process, source *vector.Vector, target 
 	}
 	switch target {
 	case types.T_int8:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int8](result), length, selection)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int8](result), length, selection, column)
 	case types.T_int16:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int16](result), length, selection)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int16](result), length, selection, column)
 	case types.T_int32:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int32](result), length, selection)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int32](result), length, selection, column)
 	case types.T_int64:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int64](result), length, selection)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[int64](result), length, selection, column)
 	case types.T_uint8:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint8](result), length, selection)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint8](result), length, selection, column)
 	case types.T_uint16:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint16](result), length, selection)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint16](result), length, selection, column)
 	case types.T_uint32:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint32](result), length, selection)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint32](result), length, selection, column)
 	case types.T_uint64:
-		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint64](result), length, selection)
+		return true, appendIntegerAssignment(proc, read, vector.MustFunctionResult[uint64](result), length, selection, column)
 	}
 	return false, nil
 }
 
-func appendIntegerAssignment[D constraints.Integer](proc *process.Process, read integerAssignmentReader, result *vector.FunctionResult[D], length int, selection *FunctionSelectList) error {
+func appendIntegerAssignment[D constraints.Integer](proc *process.Process, read integerAssignmentReader, result *vector.FunctionResult[D], length int, selection *FunctionSelectList, column string) error {
 	var zero D
 	bits := int(unsafe.Sizeof(zero) * 8)
 	signed := ^zero < zero
@@ -319,6 +319,9 @@ func appendIntegerAssignment[D constraints.Integer](proc *process.Process, read 
 			if warnings != nil {
 				ordinal := proc.WarningRowNumber(row)
 				warnings.AddIntegerAssignmentWarning(ordinal, proc.WarningColumnGroup, proc.WarningColumnOrdinal, func() string {
+					if column != "" {
+						return fmt.Sprintf("Out of range value for column '%s': %s assignment at row %d", column, result.GetType().Oid.String(), ordinal)
+					}
 					return fmt.Sprintf("Out of range value for %s assignment at row %d", result.GetType().Oid.String(), ordinal)
 				})
 			}

@@ -307,6 +307,10 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			if err == nil && b.builder != nil && b.builder.collectSelectWarnings && function.MayWarnOnIntegerCast(expr.GetF()) {
 				b.builder.qry.WarningExpressionCount++
 			}
+		} else if text && b.builder != nil && b.builder.isPrepareStatement {
+			// Preserve explicit character conversion in prepared source
+			// expressions while retaining the legacy runtime overload.
+			expr, err = appendSyntaxExplicitCastBeforeExpr(b.GetContext(), expr, typ)
 		} else {
 			expr, err = appendCastBeforeExpr(b.GetContext(), expr, typ)
 		}
@@ -7734,6 +7738,18 @@ func exactFloat32DecimalBound(column types.Type, bound *Expr) bool {
 
 func appendCastBeforeExpr(ctx context.Context, expr *Expr, toType Type, isBin ...bool) (*Expr, error) {
 	return appendCastBeforeExprWithOverload(ctx, expr, toType, 0, isBin...)
+}
+
+// appendSyntaxExplicitCastBeforeExpr records user syntax without changing
+// the ordinary CAST overload or the conversion's width semantics.
+func appendSyntaxExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType Type) (*Expr, error) {
+	cast, err := appendCastBeforeExpr(ctx, expr, toType)
+	if err == nil {
+		if fn := cast.GetF(); fn != nil && fn.Func.GetObjName() == "cast" {
+			fn.SyntaxExplicitCast = true
+		}
+	}
+	return cast, err
 }
 
 func appendExplicitCastBeforeExpr(ctx context.Context, expr *Expr, toType Type) (*Expr, error) {

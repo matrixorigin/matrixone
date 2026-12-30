@@ -235,3 +235,52 @@ func TestIntegerAssignment15345ValuesExplicitCastContext(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegerAssignment15345CR1ExplicitSourceParam(t *testing.T) {
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+		"SELECT ?, CAST(? AS CHAR(1)), CAST(? AS CHAR(2)), CAST(? AS VARCHAR(2)), CAST(? AS BINARY(2))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	builder := NewQueryBuilder(planpb.Query_INSERT, NewMockCompilerContext(true), true, false)
+	ctx := NewBindContext(builder, nil)
+	binder := NewProjectionBinder(builder, ctx, nil)
+	exprs := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs
+	param, err := binder.BindExpr(exprs[0].Expr, 0, true)
+	require.NoError(t, err)
+	require.NotNil(t, sourceAssignmentParam(param))
+	implicit, err := appendCastBeforeExpr(builder.GetContext(), param, Type{Id: int32(types.T_varchar), Width: 32})
+	require.NoError(t, err)
+	require.NotNil(t, sourceAssignmentParam(implicit))
+	for _, expr := range exprs[1:] {
+		t.Run(tree.String(expr.Expr, dialect.MYSQL), func(t *testing.T) {
+			bound, err := binder.BindExpr(expr.Expr, 0, true)
+			require.NoError(t, err)
+			require.Nil(t, sourceAssignmentParam(bound))
+		})
+	}
+}
+
+func TestIntegerAssignment15345CR1DestinationColumnPlan(t *testing.T) {
+	mock := NewMockOptimizer(false)
+	builder := NewQueryBuilder(planpb.Query_INSERT, mock.CurrentContext(), false, true)
+	builder.isInsertIgnore = true
+	typ := makeSimplePlan2Type(types.T_int8)
+	table := &TableDef{
+		Name:          "integer_target",
+		Cols:          []*ColDef{{Name: "col_a", Typ: typ}, {Name: "col_b", Typ: typ}},
+		Name2ColIndex: map[string]int32{"col_a": 0, "col_b": 1},
+	}
+	values := &tree.ValuesClause{Rows: []tree.Exprs{{
+		tree.NewNumVal(int64(300), "300", false, tree.P_int64),
+		tree.NewNumVal(int64(300), "300", false, tree.P_int64),
+	}}}
+	root, err := builder.buildValueScan(false, false, NewBindContext(builder, nil), table, values, []string{"col_a", "col_b"})
+	require.NoError(t, err)
+	rowset := builder.qry.Nodes[builder.qry.Nodes[root].Children[0]].RowsetData
+	for i, column := range table.Cols {
+		cast := rowset.Cols[i].Data[0].Expr.GetF()
+		require.Equal(t, "cast_ignore", cast.GetFunc().GetObjName())
+		require.Len(t, cast.Args, 3)
+		require.Equal(t, column.Name, cast.Args[2].GetLit().GetSval())
+	}
+}

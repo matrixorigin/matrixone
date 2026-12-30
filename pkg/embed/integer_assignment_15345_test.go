@@ -884,3 +884,172 @@ func TestIntegerAssignment15345TinyIntOneWire(t *testing.T) {
 		}
 	})
 }
+
+func TestIntegerAssignment15345CR1MixedWarningsWire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, q string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+		exec(t, "CREATE TABLE mixed_cr1(id INT PRIMARY KEY, v TINYINT, n INT, CONSTRAINT ck_cr1 CHECK(n>0))")
+		for _, tc := range []struct {
+			name, values string
+			codes        []uint16
+		}{
+			{"duplicate_middle", "(1,300,1),(2,1,1),(3,-300,1)", []uint16{1264, 1062, 1264}},
+			{"check_middle", "(1,300,1),(4,1,-1),(3,-300,1)", []uint16{1264, 3819, 1264}},
+			{"duplicate_first", "(2,1,1),(1,300,1),(3,-300,1)", []uint16{1062, 1264, 1264}},
+			{"check_first", "(4,1,-1),(1,300,1),(3,-300,1)", []uint16{3819, 1264, 1264}},
+		} {
+			for _, limit := range []int{1, 2, 64} {
+				t.Run(fmt.Sprintf("%s/%d", tc.name, limit), func(t *testing.T) {
+					exec(t, "DELETE FROM mixed_cr1")
+					exec(t, "INSERT INTO mixed_cr1 VALUES (2,1,1)")
+					exec(t, fmt.Sprintf("SET max_error_count=%d", limit))
+					exec(t, "INSERT IGNORE INTO mixed_cr1 VALUES "+tc.values)
+					require.EqualValues(t, len(tc.codes), wire.LastWarningCount(t))
+					warnings := readShowWarnings(t, ctx, conn)
+					var codes []uint16
+					for i, w := range warnings {
+						require.Equal(t, "Warning", w.Level)
+						codes = append(codes, w.Code)
+						switch tc.codes[i] {
+						case 1264:
+							require.Contains(t, w.Message, fmt.Sprintf("at row %d", i+1))
+						case 1062:
+							require.Contains(t, w.Message, "Duplicate entry '2'")
+						case 3819:
+							require.Contains(t, w.Message, "Check constraint 'ck_cr1'")
+						}
+					}
+					require.Equal(t, tc.codes[:min(limit, len(tc.codes))], codes)
+					var count int
+					require.NoError(t, conn.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&count))
+					require.Equal(t, len(tc.codes), count)
+					if tc.name == "duplicate_middle" && limit == 64 {
+						var w castWarningRow
+						require.NoError(t, conn.QueryRowContext(ctx, "SHOW WARNINGS LIMIT 1,1").Scan(&w.Level, &w.Code, &w.Message))
+						require.EqualValues(t, 1062, w.Code)
+						require.Contains(t, w.Message, "Duplicate entry '2'")
+					}
+				})
+			}
+		}
+		t.Run("update source order", func(t *testing.T) {
+			exec(t, "CREATE TABLE mixed_update_cr1(id INT PRIMARY KEY, u INT UNIQUE, v TINYINT)")
+			exec(t, "INSERT INTO mixed_update_cr1 VALUES (1,1,1),(2,2,1),(3,3,1),(4,4,1)")
+			exec(t, "SET max_error_count=64")
+			exec(t, "UPDATE IGNORE mixed_update_cr1 SET u=CASE WHEN id=2 THEN 4 ELSE u END, v=CASE WHEN id=2 THEN 1 ELSE 300 END WHERE id<=3 ORDER BY id")
+			require.EqualValues(t, 3, wire.LastWarningCount(t))
+			warnings := readShowWarnings(t, ctx, conn)
+			require.Len(t, warnings, 3)
+			require.Equal(t, []uint16{1264, 1062, 1264}, []uint16{warnings[0].Code, warnings[1].Code, warnings[2].Code})
+			require.Contains(t, warnings[0].Message, "at row 1")
+			require.Contains(t, warnings[1].Message, "Duplicate entry '4'")
+			require.Contains(t, warnings[2].Message, "at row 3")
+		})
+	})
+}
+
+func TestIntegerAssignment15345CR1ExplicitSourceWire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, q string, args ...any) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q, args...)
+			require.NoError(t, err, q)
+		}
+		exec(t, "CREATE TABLE explicit_cr1(v TINYINT(1))")
+		for _, tc := range []struct {
+			cast           string
+			value          any
+			want, warnings int
+		}{
+			{"CAST(? AS CHAR(1))", int64(300), 3, 0},
+			{"CAST(? AS CHAR(2))", int64(300), 30, 0},
+			{"CAST(? AS VARCHAR(2))", int64(300), 30, 0},
+			{"CAST(? AS BINARY(2))", int64(300), 30, 0},
+			{"?", int64(300), 127, 1},
+			{"?", "300", 127, 1},
+			{"?", float64(300.5), 127, 1},
+		} {
+			for _, form := range []string{"INSERT IGNORE INTO explicit_cr1 SELECT %s", "INSERT IGNORE INTO explicit_cr1 VALUES (%s)", "UPDATE IGNORE explicit_cr1 SET v=%s", "INSERT INTO explicit_cr1 SELECT %s", "INSERT INTO explicit_cr1 VALUES (%s)"} {
+				t.Run(fmt.Sprintf("%s/%s/%T", form, tc.cast, tc.value), func(t *testing.T) {
+					exec(t, "DELETE FROM explicit_cr1")
+					if strings.HasPrefix(form, "UPDATE") {
+						exec(t, "INSERT INTO explicit_cr1 VALUES (1)")
+					}
+					stmt, err := conn.PrepareContext(ctx, fmt.Sprintf(form, tc.cast))
+					require.NoError(t, err)
+					defer stmt.Close()
+					_, err = stmt.ExecContext(ctx, tc.value)
+					if tc.warnings != 0 && strings.HasPrefix(form, "INSERT INTO") {
+						var me *mysql.MySQLError
+						require.ErrorAs(t, err, &me)
+						require.EqualValues(t, 1264, me.Number)
+						return
+					}
+					require.NoError(t, err)
+					require.EqualValues(t, tc.warnings, wire.LastWarningCount(t))
+					var got int
+					require.NoError(t, conn.QueryRowContext(ctx, "SELECT v FROM explicit_cr1").Scan(&got))
+					require.Equal(t, tc.want, got)
+				})
+			}
+		}
+		t.Run("decimal parameter and explicit conversion in one source", func(t *testing.T) {
+			exec(t, "DELETE FROM explicit_cr1")
+			exec(t, "PREPARE cr1_decimal FROM 'INSERT IGNORE INTO explicit_cr1 SELECT CAST(? AS CHAR(2)) UNION ALL SELECT ?'")
+			defer exec(t, "DEALLOCATE PREPARE cr1_decimal")
+			exec(t, "SET @cr1_d=CAST(300.50 AS DECIMAL(5,2))")
+			exec(t, "EXECUTE cr1_decimal USING @cr1_d,@cr1_d")
+			require.EqualValues(t, 1, wire.LastWarningCount(t))
+			warnings := readShowWarnings(t, ctx, conn)
+			require.Len(t, warnings, 1)
+			require.EqualValues(t, 1264, warnings[0].Code)
+			var values string
+			require.NoError(t, conn.QueryRowContext(ctx, "SELECT GROUP_CONCAT(v ORDER BY v) FROM explicit_cr1").Scan(&values))
+			require.Equal(t, "30,127", values)
+		})
+	})
+}
+
+func TestIntegerAssignment15345CR1ColumnIdentityWire(t *testing.T) {
+	withCastWarningConn(t, func(ctx context.Context, _ ServiceOperator, _ string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, q string, args ...any) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, q, args...)
+			require.NoError(t, err, q)
+		}
+		exec(t, "CREATE TABLE identity_cr1 (id INT PRIMARY KEY, col_a TINYINT, col_b TINYINT)")
+		for _, tc := range []struct {
+			q    string
+			args []any
+		}{
+			{"INSERT IGNORE INTO identity_cr1 VALUES (1,300,-300)", nil},
+			{"INSERT IGNORE INTO identity_cr1 SELECT 1,300,-300", nil},
+			{"UPDATE IGNORE identity_cr1 SET col_a=300,col_b=-300", nil},
+			{"INSERT IGNORE INTO identity_cr1 VALUES (1,?,?)", []any{int64(300), "-300"}},
+			{"UPDATE IGNORE identity_cr1 SET col_a=?,col_b=?", []any{int64(300), "-300"}},
+			{"INSERT INTO identity_cr1 VALUES (1,1,1) ON DUPLICATE KEY UPDATE col_a=300,col_b=-300", nil},
+			{"INSERT INTO identity_cr1 VALUES (1,300,-300)", nil},
+			{"UPDATE identity_cr1 SET col_a=300,col_b=-300", nil},
+		} {
+			t.Run(tc.q, func(t *testing.T) {
+				exec(t, "SET sql_mode=''")
+				exec(t, "DELETE FROM identity_cr1")
+				if strings.HasPrefix(tc.q, "UPDATE") || strings.Contains(tc.q, "ON DUPLICATE") {
+					exec(t, "INSERT INTO identity_cr1 VALUES (1,1,1)")
+				}
+				exec(t, tc.q, tc.args...)
+				require.EqualValues(t, 2, wire.LastWarningCount(t))
+				warnings := readShowWarnings(t, ctx, conn)
+				require.Len(t, warnings, 2)
+				for i, name := range []string{"col_a", "col_b"} {
+					require.EqualValues(t, 1264, warnings[i].Code)
+					require.Contains(t, warnings[i].Message, name)
+				}
+			})
+		}
+	})
+}
