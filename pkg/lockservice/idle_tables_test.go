@@ -171,6 +171,21 @@ func TestReleasedTableKeepsDefinitionChange(t *testing.T) {
 
 // Tables are released all the time while transactions lock them. Two
 // transactions that could both commit never have the same lock.
+// A table can be released after a lock request found it and before it uses it. The
+// request gets an error that callers retry.
+func TestLockOnReleasedTable(t *testing.T) {
+	runLockServiceTests(t, []string{"s1"}, func(_ *lockTableAllocator, s []*service) {
+		ctx := context.Background()
+		_, err := s[0].Lock(ctx, 1, [][]byte{{1}}, []byte("t1"), newTestRowExclusiveOptions())
+		require.NoError(t, err)
+		require.NoError(t, s[0].Unlock(ctx, []byte("t1"), timestamp.Timestamp{}))
+		s[0].tableGroups.get(0, 1).close(closeReasonIdle)
+		_, err = s[0].Lock(ctx, 1, [][]byte{{1}}, []byte("t2"), newTestRowExclusiveOptions())
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableNotFound), err)
+		require.NoError(t, s[0].Unlock(ctx, []byte("t2"), timestamp.Timestamp{}))
+	})
+}
+
 func TestReleaseWhileLocking(t *testing.T) {
 	// As on a CN, the services know which transactions are alive. Otherwise, they
 	// are taken for orphans when another one waits long for their lock.
