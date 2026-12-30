@@ -153,7 +153,7 @@ func visitObjects(
 		if ckp.Version <= CheckpointVersion12 {
 			return 0, 0, moerr.NewNotSupportedf(ctx, "merge a checkpoint of version %d", ckp.Version)
 		}
-		objects, err := readMeta(ctx, ckp.Location, mp, fs)
+		objects, err := readMeta(ctx, ckp.Location, fs)
 		if err != nil {
 			return 0, 0, err
 		}
