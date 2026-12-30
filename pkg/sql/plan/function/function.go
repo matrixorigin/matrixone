@@ -468,7 +468,8 @@ func GetFunctionIsWinOrderFunById(overloadID int64) bool {
 func validFunctionOverloadID(fid, oIndex int32) bool {
 	return fid >= 0 && int(fid) < len(allSupportedFunctions) &&
 		int(fid) == allSupportedFunctions[fid].functionId &&
-		oIndex >= 0 && int(oIndex) < len(allSupportedFunctions[fid].Overloads)
+		oIndex >= 0 && int(oIndex) < len(allSupportedFunctions[fid].Overloads) &&
+		(fid != CAST || allSupportedFunctions[fid].Overloads[oIndex].retType != nil)
 }
 
 // IsConstant applies the existing folding policy, including prepare-time
@@ -768,6 +769,9 @@ func getFunctionByName(
 	}
 
 	check := f.checkArgumentTypesWidening(args, stringDomainModes)
+	if r.fid == CAST && check.idx == exactJSONDecimalCastOverload && V42TableDumpBinding(ctx) {
+		check.idx = 0
+	}
 	releasedRandomBytes := r.fid == RANDOM_BYTES && V42TableDumpBinding(ctx)
 	if releasedRandomBytes {
 		// v4.2 bound the signed and unsigned overloads with ordinary casts.
@@ -970,7 +974,12 @@ func GetFunctionByNameWithOverload(
 		return r, err
 	}
 	f := allSupportedFunctions[r.fid]
-	if overloadID < 0 || int(overloadID) >= len(f.Overloads) {
+	// The binder requests either the ordinary or explicit cast. Both
+	// forms need the new wire ID for fresh JSON decimal conversions.
+	if r.fid == CAST && r.overloadId == exactJSONDecimalCastOverload && (overloadID == 0 || overloadID == 1) {
+		return r, nil
+	}
+	if !validFunctionOverloadID(r.fid, overloadID) {
 		return FuncGetResult{}, moerr.NewInvalidInputf(ctx, "function overload %s.%d not found", name, overloadID)
 	}
 	if !f.bindsOverload(int(overloadID)) {

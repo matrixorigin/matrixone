@@ -2367,6 +2367,9 @@ var supportedOperators = []FuncNew{
 			// cast-operator should check param types strictly
 			if len(inputs) == 2 {
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {
+					if isJSONDecimalCast(inputs[0].Oid, inputs[1].Oid) {
+						return newCheckResultWithSuccess(exactJSONDecimalCastOverload)
+					}
 					return newCheckResultWithSuccess(0)
 				}
 			}
@@ -2379,14 +2382,14 @@ var supportedOperators = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				eval: NewCast,
+				eval: withReleasedJSONDecimal(NewCast),
 			},
 			{
 				overloadId: 1,
 				retType: func(parameters []types.Type) types.Type {
 					return parameters[1]
 				},
-				eval: NewExplicitCast,
+				eval: withReleasedJSONDecimal(NewExplicitCast),
 			},
 			{
 				overloadId: 2,
@@ -2452,6 +2455,12 @@ var supportedOperators = []FuncNew{
 				overloadId: int(ExactDecimalCastOverload),
 				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
 				eval:       exactDecimalAggregateCast,
+			},
+			// Leave CAST 12 and 13 to their 4.2-dev owners.
+			exactJSONDecimalCastOverload: {
+				overloadId: exactJSONDecimalCastOverload,
+				retType:    func(parameters []types.Type) types.Type { return parameters[1] },
+				eval:       NewCast,
 			},
 		},
 	},

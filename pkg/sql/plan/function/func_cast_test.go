@@ -4872,3 +4872,41 @@ func strToFloat[T constraints.Float](
 	length int) error {
 	return strToFloatWithProc(ctx, nil, mode, from, to, bitSize, length)
 }
+
+func TestJSONDecimalCastBindings(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, target := range []types.Type{types.New(types.T_decimal64, 18, 2), types.New(types.T_decimal128, 30, 2)} {
+		args := []types.Type{types.T_json.ToType(), target}
+		for _, id := range []int32{0, 1} {
+			old, err := GetFunctionByNameWithOverload(WithV42TableDumpBinding(proc.Ctx), "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, id), old.GetEncodedOverloadID())
+			fresh, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", args, id)
+			require.NoError(t, err)
+			require.Equal(t, EncodeOverloadID(CAST, exactJSONDecimalCastOverload), fresh.GetEncodedOverloadID())
+			for _, tc := range []struct {
+				bound FuncGetResult
+				want  string
+			}{{old, "-1.00"}, {fresh, "-1.01"}} {
+				ov, err := GetFunctionById(proc.Ctx, tc.bound.GetEncodedOverloadID())
+				require.NoError(t, err)
+				nulls := []bool{false, false, true}
+				encoded := makeJSONEncodedFromText(t, []string{`"-1.005"`, "null", ""}, nulls)
+				fc := NewFunctionTestCase(proc, []FunctionTestInput{
+					NewFunctionTestInput(args[0], encoded, nulls),
+					NewFunctionTestInput(target, emptySliceForCastTarget(target.Oid), nil),
+				}, NewFunctionTestResult(target, false, nil, nil), ov.testEval(t))
+				t.Cleanup(fc.Free)
+				out, err := fc.DebugRun()
+				require.NoError(t, err)
+				require.Equal(t, tc.want, explicitCastDecimalTestValue(out, 0))
+				require.True(t, out.IsNull(1))
+				require.True(t, out.IsNull(2))
+			}
+		}
+		for _, reserved := range []int32{12, 13} {
+			_, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", args, reserved)
+			require.Error(t, err)
+		}
+	}
+}

@@ -469,3 +469,76 @@ func TestPersistedDecimalNormalizationPreservesExplicitCasts(t *testing.T) {
 		})
 	}
 }
+
+// v4.2.9 (6c05e42f9f) produced the TableDef and materialized rows below.
+// Build the DDL with that release's BuildPlan, marshal the TableDef, and
+// evaluate each stored expression with colexec.NewExpressionExecutor.
+func TestStoredJSONDecimalV429(t *testing.T) {
+	const ddl = "create table json_prices(j json, a decimal(18,2) generated always as (cast(j as decimal(18,2))) stored, b decimal(30,2) generated always as (cast(j as decimal(30,2))) stored, c decimal(18,2) generated always as (j) stored)"
+	data, err := os.ReadFile("testdata/json_decimal_v429.json")
+	require.NoError(t, err)
+	var fixture struct {
+		Table  []byte
+		Inputs []string
+		Rows   map[string][]string
+	}
+	require.NoError(t, json.Unmarshal(data, &fixture))
+	proc := testutil.NewPlanProcess(t)
+	stmt := mustParseStmt(t, proc.Ctx, ddl)
+	defer stmt.Free()
+	fresh := mustBuildPlan(t, NewMockCompilerContext(false, proc), stmt).GetDdl().GetCreateTable().GetTableDef()
+	wire, err := fresh.Marshal()
+	require.NoError(t, err)
+
+	input := batch.NewWithSize(1)
+	defer input.Clean(proc.Mp())
+	input.Vecs[0] = vector.NewVec(types.T_json.ToType(), proc.Mp())
+	for _, doc := range fixture.Inputs {
+		j, err := types.ParseStringToByteJson(doc)
+		require.NoError(t, err)
+		raw, err := j.Marshal()
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendBytes(input.Vecs[0], raw, false, proc.Mp()))
+	}
+	input.SetRowCount(len(fixture.Inputs))
+	builder := newSelectBuilder(t)
+	for _, tc := range []struct {
+		name  string
+		table []byte
+		want  []string
+	}{
+		{"released", fixture.Table, nil},
+		{"fresh", wire, []string{"1000000000000000.01", "1000000000000000.02", "2.50", "-1.01"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := new(pb.TableDef)
+			require.NoError(t, stored.Unmarshal(tc.table))
+			owned := CloneTableDefForPlan(stored, true)
+			require.NoError(t, MigrateLegacyCatalogTableDef(proc.GetTopContext(), proc, owned))
+			for _, col := range owned.Cols[1:4] {
+				t.Run(col.Name, func(t *testing.T) {
+					require.True(t, col.GeneratedCol.IsStored)
+					expr, err := builder.applyGeneratedColumnAssignmentCast(DeepCopyExpr(col.GeneratedCol.Expr), false)
+					require.NoError(t, err)
+					exec := mustNewExecutor(t, proc, expr)
+					defer exec.Free()
+					out, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+					require.NoError(t, err)
+					want := tc.want
+					if want == nil {
+						want = fixture.Rows[col.Name]
+					}
+					require.Len(t, want, input.RowCount())
+					for row, expected := range want {
+						require.False(t, out.IsNull(uint64(row)))
+						if out.GetType().Oid == types.T_decimal128 {
+							require.Equal(t, expected, vector.GetFixedAtWithTypeCheck[types.Decimal128](out, row).Format(2))
+						} else {
+							require.Equal(t, expected, vector.GetFixedAtWithTypeCheck[types.Decimal64](out, row).Format(2))
+						}
+					}
+				})
+			}
+		})
+	}
+}
