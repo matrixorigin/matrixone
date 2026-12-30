@@ -317,11 +317,14 @@ func TestScanSysTableByKeyInMemory(t *testing.T) {
 	sysDB, err := tae.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	require.NoError(t, err)
 	check := func(rnd *rand.Rand) error {
-		txn, err := tae.StartTxn(nil)
+		start := func() (txnif.AsyncTxn, error) { return tae.StartTxn(nil) }
 		if rnd.IntN(2) == 0 {
 			// This snapshot has transactions that are just about to commit.
-			txn, err = tae.StartTxnWithStartTSAndSnapshotTS(nil, tae.TxnMgr.Now())
+			start = func() (txnif.AsyncTxn, error) {
+				return tae.StartTxnWithStartTSAndSnapshotTS(nil, tae.TxnMgr.Now())
+			}
 		}
+		txn, err := start()
 		if err != nil {
 			return err
 		}
@@ -420,12 +423,17 @@ func TestScanSysTableByKeyInMemory(t *testing.T) {
 	}
 	err = group.Wait()
 	done.Store(true)
+	readErr := readers.Wait()
 	require.NoError(t, err)
-	require.NoError(t, readers.Wait())
+	require.NoError(t, readErr)
 	rnd := rand.New(rand.NewPCG(9, 9))
 	for range 50 {
 		require.NoError(t, check(rnd))
 	}
+	// The scans leave no transaction open.
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	require.NoError(t, tae.TxnMgr.WaitEmpty(waitCtx))
 }
 
 // The scans read the file cache without a copy, and do not change it.
