@@ -524,10 +524,17 @@ func TestStoredJSONDecimalV429(t *testing.T) {
 		table []byte
 		want  []string
 	}{
+		{"unqualified agreement", fixture.Table, nil},
 		{"verified release", verified, nil},
 		{"fresh", wire, []string{"1000000000000000.01", "1000000000000000.02", "2.50", "-1.01"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			rows := len(fixture.Inputs)
+			if tc.name == "unqualified agreement" {
+				// The last input (-1.005) is the divergent case tested below.
+				rows--
+			}
+			input.SetRowCount(rows)
 			stored := new(pb.TableDef)
 			require.NoError(t, stored.Unmarshal(tc.table))
 			owned := CloneTableDefForPlan(stored, true)
@@ -543,7 +550,7 @@ func TestStoredJSONDecimalV429(t *testing.T) {
 					require.NoError(t, err)
 					want := tc.want
 					if want == nil {
-						want = fixture.Rows[col.Name]
+						want = fixture.Rows[col.Name][:rows]
 					}
 					require.Len(t, want, input.RowCount())
 					for row, expected := range want {
@@ -730,6 +737,8 @@ func TestStoredJSONDecimalUnknownProducer(t *testing.T) {
 	require.NoError(t, old.Unmarshal(release.Table))
 	for _, col := range old.Cols[1:4] {
 		checkHistoricalJSONDecimal(t, col.GeneratedCol.Expr, `"-1.005"`)
+		// Only v4.2 accepts a second pair of quotes.
+		checkHistoricalJSONDecimal(t, col.GeneratedCol.Expr, `"\"2.50\""`)
 	}
 }
 

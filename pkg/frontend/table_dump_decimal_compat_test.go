@@ -147,7 +147,10 @@ func TestTableDumpJSONDecimalV429Payload(t *testing.T) {
 	require.NoError(t, err)
 	target := built.GetDdl().GetCreateTable().TableDef
 	before := proto.Clone(target)
-	for _, source := range []*pb.TableDef{&old, target} {
+	verified, _, err := sqlplan.RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
+	require.NoError(t, err)
+	require.NotNil(t, verified)
+	for _, source := range []*pb.TableDef{&old, verified, target} {
 		sensitive, err := sqlplan.AnalyzeTableDumpBindings(compiler, source, source)
 		require.NoError(t, err)
 		require.True(t, sensitive)
@@ -155,7 +158,7 @@ func TestTableDumpJSONDecimalV429Payload(t *testing.T) {
 		require.NoError(t, err)
 		restored, changed, err := tableDumpRestoredExpressions(target, payload, digest)
 		require.NoError(t, err)
-		require.Equal(t, source == &old, changed)
+		require.Equal(t, source != target, changed)
 		_, err = sqlplan.AnalyzeTableDumpBindings(compiler, target, restored)
 		require.NoError(t, err)
 		for i := 1; i <= 3; i++ {

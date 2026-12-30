@@ -56,4 +56,11 @@ select id,touched from json_price order by id;
 select cast(json_extract('{"p":"9007199254740993.01"}','$.p') as decimal(18,2)) as exact_price;
 ➤ exact_price[3,18,2]  𝄀
 9007199254740993.01
+create table stored_prices(id int primary key, doc json, price decimal(18,2) as (cast(doc as decimal(18,2))) stored, unique key price_key(price), check (cast(doc as decimal(18,2)) > 0));
+insert into stored_prices(id,doc) values (1,'"1000000000000000.01"'),(2,'"1000000000000000.02"');
+update stored_prices set doc='"1000000000000000.03"' where id=2;
+select id,price from stored_prices where price in (1000000000000000.01,1000000000000000.03) order by id;
+➤ id[4,32,0]  ¦  price[3,18,2]  𝄀
+1  ¦  1000000000000000.01  𝄀
+2  ¦  1000000000000000.03
 drop database json_int_dec;
