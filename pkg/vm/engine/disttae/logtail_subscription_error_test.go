@@ -20,9 +20,15 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail/service"
 	"github.com/stretchr/testify/require"
 )
@@ -79,6 +85,45 @@ func TestLogtailSubscriptionErrorReleasesWaiters(t *testing.T) {
 			t.Fatalf("retry returned before sending a request: %v", err)
 		}
 	})
+}
+
+// The TN is asked once for a dropped table, unless the catalog cache has it.
+func TestSubscribeDroppedTableOnce(t *testing.T) {
+	const account, db, table = 7, 10, 22
+	mp := mpool.MustNewZero()
+	packer := types.NewPacker()
+	defer packer.Close()
+	eng := &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition)}
+	eng.catalog.Store(cache.NewCatalog())
+	c := &PushClient{eng: eng, subscriber: newLogTailSubscriber()}
+	c.subscribed.m = make(map[uint64]*subEntry)
+	c.subscriber.setReady()
+	requests := 0
+	c.subscriber.sendSubscribe = func(context.Context, api.TableID) error {
+		requests++
+		c.subscribed.setTableSubNotExist(db, table)
+		return nil
+	}
+	subscribe := func() {
+		_, err := c.toSubscribeTable(t.Context(), account, table, "t", db, "db")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), "%v", err)
+	}
+	for range 3 {
+		subscribe()
+	}
+	require.Equal(t, 1, requests)
+	require.Empty(t, c.subscribed.m)
+
+	meta, err := catalog.GenCreateTableTuple(catalog.Table{
+		AccountId: account, DatabaseId: db, DatabaseName: "db", TableId: table, TableName: "t"}, mp, packer)
+	require.NoError(t, err)
+	defer meta.Clean(mp)
+	_, _, err = fillRandomRowidAndZeroTs(meta, catalog.MoTablesSchema, mp)
+	require.NoError(t, err)
+	vector.MustFixedColWithTypeCheck[types.TS](meta.GetVector(cache.MO_TIMESTAMP_IDX))[0] = types.BuildTS(1, 0)
+	eng.GetLatestCatalogCache().InsertTable(meta)
+	subscribe()
+	require.Equal(t, 2, requests)
 }
 
 // A replacement may already exist by the time the first waiter polls.

@@ -4667,10 +4667,10 @@ func TestSubscriptionWaitHandsOffOnlyTheObservedResponse(t *testing.T) {
 		require.Same(t, c.subscribed.m[tableID], response)
 
 		// Another waiter can consume the same error and start over first.
-		c.subscribed.clearObservedTable(tableID, response)
+		c.subscribed.clearMissingTable(tableID, response)
 		c.SetSubscribeState(dbID, tableID, Subscribing)
 		replacement := c.subscribed.m[tableID]
-		c.subscribed.clearObservedTable(tableID, response)
+		c.subscribed.clearMissingTable(tableID, response)
 		require.Same(t, replacement, c.subscribed.m[tableID])
 	}
 }

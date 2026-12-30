@@ -494,6 +494,7 @@ func (c *PushClient) init(
 
 	c.receivedLogTailTime.initLogTailTimestamp(timestampWaiter)
 	c.subscribed.m = make(map[uint64]*subEntry)
+	c.subscribed.missing = nil
 
 	if !c.initialized {
 		c.connector = newConnector(c, e)
@@ -742,6 +743,9 @@ func (c *PushClient) toSubscribeTableWithAccessTime(
 		}
 		return ps, nil
 	}
+	if c.isDropped(accId, dbID, tableID) {
+		return nil, moerr.NewNoSuchTable(ctx, fmt.Sprintf("%s(%d)", dbName, dbID), fmt.Sprintf("%s(%d)", tableName, tableID))
+	}
 	if accessTime != nil {
 		// Cold/waiting paths sample their own current time below. The next warm
 		// access must not inherit a value from before that potentially long wait.
@@ -763,7 +767,7 @@ func (c *PushClient) toSubscribeTableWithAccessTime(
 				state = Unsubscribed
 			}
 		case SubRspTableNotExist:
-			c.subscribed.clearObservedTable(tableID, attempt)
+			c.subscribed.clearMissingTable(tableID, attempt)
 			return nil, moerr.NewNoSuchTable(ctx, fmt.Sprintf("%s(%d)", dbName, dbID), fmt.Sprintf("%s(%d)", tableName, tableID))
 		case Subscribed:
 			ps, _, _, initialPending = c.isSubscribedWithPending(ctx, accId, dbID, tableID)
@@ -1653,7 +1657,13 @@ type subscribedTable struct {
 
 	// value is table's subscription entry with atomic timestamp.
 	m map[uint64]*subEntry
+
+	// missing has tables that the TN did not find since the last connect. Queries
+	// of old snapshots ask for dropped tables several times each.
+	missing map[uint64]struct{}
 }
+
+const maxMissingTables = 16384
 
 // subEntry holds subscription state with atomic timestamp for lock-free updates.
 type subEntry struct {
@@ -2161,12 +2171,29 @@ func (s *subscribedTable) setTableSubNotExist(dbId, tblId uint64) {
 	)
 }
 
-func (s *subscribedTable) clearObservedTable(tableID uint64, expected *subEntry) {
+func (s *subscribedTable) clearMissingTable(tableID uint64, expected *subEntry) {
 	s.rw.Lock()
 	defer s.rw.Unlock()
 	if s.m[tableID] == expected {
 		delete(s.m, tableID)
+		if s.missing == nil || len(s.missing) >= maxMissingTables {
+			s.missing = make(map[uint64]struct{})
+		}
+		s.missing[tableID] = struct{}{}
 	}
+}
+
+// isDropped tells if the TN did not find the table, and the catalog cache does
+// not have it either. The ID of a dropped table is not used again.
+func (c *PushClient) isDropped(accID, dbID, tableID uint64) bool {
+	c.subscribed.rw.RLock()
+	_, missing := c.subscribed.missing[tableID]
+	c.subscribed.rw.RUnlock()
+	if !missing || c.eng == nil {
+		return false
+	}
+	cc := c.eng.GetLatestCatalogCache()
+	return cc != nil && cc.GetTableById(uint32(accID), dbID, tableID) == nil
 }
 
 func (s *subscribedTable) setTableSubscribed(dbId, tblId uint64) {

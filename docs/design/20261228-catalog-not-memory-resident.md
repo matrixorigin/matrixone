@@ -43,6 +43,8 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.9.1 | The merge scheduler does not wait for itself, and does not pause with low memory | #36983 | in review |
 | 4.9.2 | Merge large objects that a flush wrote, also those of the catalog tables | #36990 | in review |
 | 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | in review |
+| 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #PRNUM | in review |
+| 4.9.5 | A CN asks once for a table that was dropped | #PRNUM | in review |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
@@ -410,6 +412,8 @@ Most of these tables were not even used by a query. One CN runs the job that fil
 - **Budget.** `open-tables-budget` in `[cn.Engine]`, by default 512 MB, for partition states and statistics together. The sizes are estimates: 8 KiB for a table, and 1 KiB for each row in memory and each object. 0 is no limit.
 - **Replacement.** Every 20 s the CN adds up the sizes. Above the budget, it unsubscribes the least recently used tables until 7/8 of the budget are left. A table that was used in the last 30 s stays, so the memory can exceed the budget if so many tables are in use at the same time. 
 - **Idle time.** Below the budget, a table is unsubscribed after `unsubscribe-idle-time` in `[cn.Engine]` without a use, by default 1 hour, and at least 30 s. A closed connection does not unsubscribe its tables, so that the next one finds them. When the last CN has unsubscribed, the TN closes the table (4.4.2).
+- **Rate.** A sweep unsubscribes up to 2,000 tables per second (4.9.4). The TN handles the requests of a CN in their order, so 14,000 at once stopped all commits and subscriptions of the CN for 1.4 s.
+- **Dropped tables.** A query of an old snapshot may need a table that was dropped since. It asked the TN for the table about 7 times, 6 of them while planning, and used the state of the snapshot when the TN did not find it. Now the CN remembers the answer until it reconnects, and uses it as long as its catalog cache does not have the table either (4.9.5).
 - **The statistics job** does not count as a use. If only the job needed a table, the next sweep unsubscribes it. The job reads new tables in batches of 100,000, and does not hold the states of all tables of a round.
 - **The next use** of an unsubscribed table subscribes to it again. The state then starts at a checkpoint. A transaction with an older snapshot reads the state of its snapshot, as it already did after an hour.
 
