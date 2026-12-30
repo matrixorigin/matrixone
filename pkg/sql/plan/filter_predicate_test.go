@@ -236,6 +236,54 @@ func TestBuildFilterPredicateJSON_StringPeel(t *testing.T) {
 	}
 }
 
+func TestBuildFilterPredicateJSON_UnicodeCollation(t *testing.T) {
+	// Exercise the PK sentinel directly even though DDL currently rejects native Unicode PKs.
+	scan := newFilterTestScanNode()
+	scan.TableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_char), Charset: uint32(types.CharsetUTF8MB3UnicodeCI), CollationVersion: 1}
+	scan.TableDef.Cols[1].Typ = plan.Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetUTF8MB4UnicodeCI), CollationVersion: 1}
+	inc := []string{"price", "cat"}
+	numeric := fnExpr("=", colExpr("cat", 2, types.T_int64), i64Lit(7))
+
+	for pos, def := range scan.TableDef.Cols[:2] {
+		t.Run(def.Name, func(t *testing.T) {
+			col := plan.NewColExpr(def.Typ, testScanTag, int32(pos), def.Name)
+			eq := fnExpr("=", col, sLit("apple"))
+			filters := []*plan.Expr{
+				eq,
+				fnExpr("!=", col, sLit("apple")),
+				fnExpr("<", col, sLit("b")),
+				fnExpr("<=", sLit("a"), col),
+				fnExpr("between", col, sLit("a"), sLit("b")),
+				fnExpr("in", col, sLit("apple"), sLit("pear")),
+				fnExpr("prefix_eq", col, sLit("app")),
+				fnExpr("and", numeric, eq),
+			}
+			js, serialized, residual, err := buildFilterPredicateJSON(filters, scan, inc, "id", true)
+			require.NoError(t, err)
+			require.Empty(t, js)
+			require.Empty(t, serialized)
+			require.Equal(t, filters, residual)
+		})
+	}
+
+	// Check both sources of collation metadata independently. An ordinary
+	// string PK and a NULL test on the Unicode INCLUDE column can still peel.
+	scan.TableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_varchar)}
+	id := colExpr("id", 0, types.T_varchar)
+	price := colExpr("price", 1, types.T_varchar)
+	unicodeID := plan.NewColExpr(scan.TableDef.Cols[1].Typ, testScanTag, 0, "id")
+	byDef := fnExpr("=", price, sLit("apple"))
+	byExpr := fnExpr("=", unicodeID, sLit("apple"))
+	pk := fnExpr("=", id, sLit("A"))
+	null := fnExpr("isnull", price)
+	filters := []*plan.Expr{byDef, pk, byExpr, null, numeric}
+	js, serialized, residual, err := buildFilterPredicateJSON(filters, scan, inc, "id", true)
+	require.NoError(t, err)
+	require.JSONEq(t, `[{"col":-1,"op":"=","val":"A"},{"col":0,"op":"is_null"},{"col":1,"op":"=","val":7}]`, js)
+	require.Equal(t, []*plan.Expr{pk, null, numeric}, serialized)
+	require.Equal(t, []*plan.Expr{byDef, byExpr}, residual)
+}
+
 func TestBuildFilterPredicateJSON_InWithExprList(t *testing.T) {
 	// IN with the (col, Expr_List{...}) shape some planner phases produce.
 	scan := newFilterTestScanNode()
