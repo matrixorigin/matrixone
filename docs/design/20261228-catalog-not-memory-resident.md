@@ -46,6 +46,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | in review |
 | 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #37000 | in review |
 | 4.9.5 | A CN asks once for a table that was dropped | #37000 | in review |
+| 4.9.6 | Create tables faster: the duplicate check copies no key columns, and background tasks look only at tasks of their table | | in review |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
