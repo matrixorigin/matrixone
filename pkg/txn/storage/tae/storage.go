@@ -162,7 +162,12 @@ func newTAELogtailServer(
 	rt runtime.Runtime,
 ) (logtailServer, error) {
 	logtailer := logtail.NewLogtailer(ctx, tae, tae.LogtailMgr, tae.Catalog)
-	return service.NewLogtailServer(address, cfg, logtailer, rt, nil)
+	server, err := service.NewLogtailServer(address, cfg, logtailer, rt, nil)
+	if err != nil {
+		return nil, err
+	}
+	tae.SetSubscribedTables(server.SubscribedTables)
+	return server, nil
 }
 
 // Start starts logtail push service.
