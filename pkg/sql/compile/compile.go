@@ -5269,6 +5269,7 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 			buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
 			buildScopes = []*Scope{c.newMergeScope(buildScopes)}
 		}
+		c.placeSingleProbeBroadcastBuild(rs[0], buildScopes[0])
 		buildScopes[0].setRootOperator(constructJoinBuildOperator(c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu)))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs
