@@ -44,6 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
@@ -770,6 +771,18 @@ func (tbl *txnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, er
 	return tableVal, tableTypes, nil
 }
 
+type metadataScanNullCounts struct{}
+
+// WithMetadataScanNullCounts requests column summaries for wildcard scans.
+// Inventory-only queries can use object statistics without loading metadata.
+func WithMetadataScanNullCounts(ctx context.Context, need bool) context.Context {
+	return context.WithValue(ctx, metadataScanNullCounts{}, need)
+}
+
+func needsMetadataScanNullCounts(ctx context.Context, name string, visitTombstone bool) bool {
+	return name == AllColumns && !visitTombstone && ctx.Value(metadataScanNullCounts{}) == true
+}
+
 func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, visitTombstone bool) ([]*plan.MetadataScanInfo, error) {
 	state, err := tbl.getPartitionState(ctx)
 	if err != nil {
@@ -809,6 +822,7 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 	if err != nil {
 		return nil, err
 	}
+	readNullCounts := needsMetadataScanNullCounts(ctx, name, visitTombstone)
 	infoList := make([]*plan.MetadataScanInfo, 0, state.ApproxDataObjectsNum())
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
 		createTs, err := obj.CreateTime.Marshal()
@@ -823,8 +837,21 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		location := obj.Location()
 		objName := location.Name().String()
 		if name == AllColumns && readSpec == nil && obj.StatsValid() {
-			// no need to load object meta
+			// Wildcard sizes and rows describe the whole object. Only NULL
+			// counts need the per-column summary, loaded once per object.
+			var meta objectio.ObjectDataMeta
+			if readNullCounts {
+				objMeta, err := objectio.FastLoadObjectMeta(objCtx, &location, false, fs)
+				if err != nil {
+					return err
+				}
+				meta = objMeta.MustDataMeta()
+			}
 			for _, col := range needCols {
+				var nullCnt int64
+				if meta != nil {
+					nullCnt = int64(meta.MustGetColumn(uint16(col.Seqnum)).NullCnt())
+				}
 				infoList = append(infoList, &plan.MetadataScanInfo{
 					ColName:      col.Name,
 					IsHidden:     col.Hidden,
@@ -833,6 +860,7 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 					CreateTs:     createTs,
 					DeleteTs:     deleteTs,
 					RowCnt:       int64(obj.Rows()),
+					NullCnt:      nullCnt,
 					ZoneMap:      objectio.EmptyZm[:],
 					CompressSize: int64(obj.ObjectStats.Size()),
 					OriginSize:   int64(obj.ObjectStats.OriginSize()),
@@ -3033,6 +3061,47 @@ func (tbl *txnTable) AddTableDef(ctx context.Context, def engine.TableDef) error
 
 func (tbl *txnTable) DelTableDef(ctx context.Context, def engine.TableDef) error {
 	return nil
+}
+
+// GetPhysicalWriteTableIDs also covers transaction-created relations returned
+// directly from tableOps, before a combined delegate exists. Use the same
+// transaction's partition metadata as the DML router, never a root-only
+// fallback for a known partitioned table.
+func (tbl *txnTable) GetPhysicalWriteTableIDs(ctx context.Context) ([]uint64, error) {
+	if tbl == nil || tbl.tableId == 0 {
+		return nil, moerr.NewInternalError(ctx, "cannot establish physical write table membership: missing relation")
+	}
+	id := tbl.tableId
+	if !features.IsPartitioned(tbl.extraInfo.GetFeatureFlag()) && tbl.partitioned == 0 {
+		return []uint64{id}, nil
+	}
+	proc := tbl.proc.Load()
+	if proc == nil || tbl.db == nil || tbl.db.op == nil {
+		return nil, moerr.NewNotSupported(ctx, "DATA BRANCH cannot verify current partitioned table membership")
+	}
+	metadata, err := proc.GetPartitionService().GetPartitionMetadata(ctx, id, tbl.db.op)
+	if err != nil {
+		return nil, err
+	}
+	return partitionPhysicalWriteTableIDs(ctx, id, metadata)
+}
+
+func partitionPhysicalWriteTableIDs(ctx context.Context, rootID uint64, metadata partition.PartitionMetadata) ([]uint64, error) {
+	if rootID == 0 || metadata.TableID != rootID || len(metadata.Partitions) == 0 {
+		return nil, moerr.NewNotSupported(ctx, "DATA BRANCH cannot verify current partitioned table membership")
+	}
+	ids := make([]uint64, 1, len(metadata.Partitions)+1)
+	ids[0] = rootID
+	seen := make(map[uint64]struct{}, len(metadata.Partitions))
+	for _, member := range metadata.Partitions {
+		if _, duplicate := seen[member.PartitionID]; duplicate || member.PartitionID == 0 || member.PartitionID == rootID ||
+			member.PrimaryTableID != rootID || member.PartitionTableName == "" {
+			return nil, moerr.NewNotSupported(ctx, "DATA BRANCH cannot verify current partitioned table membership: invalid member")
+		}
+		seen[member.PartitionID] = struct{}{}
+		ids = append(ids, member.PartitionID)
+	}
+	return ids, nil
 }
 
 func (tbl *txnTable) GetTableID(ctx context.Context) uint64 {

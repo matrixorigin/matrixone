@@ -352,6 +352,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		pendingAddIndexes        = make([]tree.TableDef, 0)
 		generatedDependencySeeds = make(map[string]struct{})
 		pendingForeignKeys       = make([]*tree.ForeignKey, 0)
+		pendingPrimaryKey        *pendingCopyPrimaryKey
 		unsupportedErrorFmt      = "unsupported alter option in copy mode: %s"
 		copyFakePKCol            = catalog.IsFakePkName(tableDef.Pkey.PkeyColName)
 	)
@@ -381,7 +382,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				// Names and drops were applied before column mutations. Bind
 				// surviving new expressions against the final schema below.
 			case *tree.PrimaryKeyIndex:
-				err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				if pendingPrimaryKey != nil {
+					return nil, moerr.NewErrMultiplePriKey(ctx)
+				}
+				pendingPrimaryKey, err = preparePendingCopyPrimaryKey(cctx, copyTableDef, optionAdd)
+				if err == nil && pendingPrimaryKey == nil {
+					err = AddPrimaryKey(cctx, alterTablePlan, optionAdd, alterTableCtx)
+				}
 				affectedAllIdxCols()
 			case *tree.ForeignKey:
 				// Bind foreign keys after column mutations so the combined
@@ -434,6 +441,13 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 				clausePkAffected, err = DropColumn(cctx, alterTablePlan, string(option.Name), alterTableCtx, bindings.clauses[ordinal].preserveIndexes)
 				affectedCols = append(affectedCols, string(option.Name))
 			case tree.AlterTableDropPrimaryKey:
+				// An explicit key transition ends the pending key's lifetime.
+				if pendingPrimaryKey != nil {
+					if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+						return nil, err
+					}
+					pendingPrimaryKey = nil
+				}
 				err = DropPrimaryKey(cctx, alterTablePlan, alterTableCtx)
 				affectedAllIdxCols()
 			default:
@@ -508,7 +522,25 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 		if err != nil {
 			return nil, err
 		}
+		if pendingPrimaryKey != nil {
+			if err = pendingPrimaryKey.validateColumnMutation(cctx, copyTableDef, spec); err != nil {
+				return nil, err
+			}
+			pendingPrimaryKey.observe(spec)
+			if len(pendingPrimaryKey.parts) == 0 {
+				pendingPrimaryKey = nil
+			} else if copyTableDef.Pkey != nil && copyTableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName {
+				// An inline PRIMARY KEY must not coexist with a pending key.
+				return nil, moerr.NewErrMultiplePriKey(ctx)
+			}
+		}
 		pkAffected = pkAffected || clausePkAffected
+	}
+	if pendingPrimaryKey != nil {
+		if err = pendingPrimaryKey.bind(cctx, alterTablePlan); err != nil {
+			return nil, err
+		}
+		affectedAllIdxCols()
 	}
 	conversion, conversionErr := alterTableCharsetConversion(cctx, stmt.Options)
 	if conversionErr != nil {

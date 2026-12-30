@@ -3251,3 +3251,17 @@ func TestRoutineRefreshSessionAuthPreAuthTransientNotAuthFailed(t *testing.T) {
 		})
 	}
 }
+func TestUseAccountPreventsMigration(t *testing.T) {
+	ses := newTestSession(t)
+	t.Cleanup(ses.Close)
+	rt := &Routine{mc: newMigrateController()}
+	rt.setSession(ses)
+	ses.executionAccount.Store(&executionAccount{id: 42, name: "ua"})
+	resp := &query.MigrateConnFromResponse{}
+	require.ErrorIs(t, rt.migrateConnectionFrom(resp), moerr.GetOkExpectedNotSafeToStartTransfer())
+	ses.executionAccount.Store(nil)
+	ses.accountRollbackPending.Store(true)
+	require.ErrorIs(t, rt.migrateConnectionFrom(resp), moerr.GetOkExpectedNotSafeToStartTransfer())
+	ses.accountRollbackPending.Store(false)
+	require.NoError(t, rt.migrateConnectionFrom(resp))
+}

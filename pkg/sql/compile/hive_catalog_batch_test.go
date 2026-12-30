@@ -224,7 +224,7 @@ func TestHiveCatalogWavesKeepBroadcastBuildRunnable(t *testing.T) {
 			c.anal = &AnalyzeModule{qry: &plan.Query{}}
 			const tag int32 = 7
 			c.proc.SetMessageBoard(message.NewMessageBoard())
-			c.deepRuntimeFilterTags = map[int32]bool{tag: true}
+			c.completeBroadcastBuilds = make(map[vm.Operator]bool)
 			param, shards := catalogBatchFixture(fileCount)
 			param.HivePartitioning = true
 			param.ScanType, param.Format, param.HiveTable = tree.S3, tree.PARQUET, &tree.HiveTableRef{}
