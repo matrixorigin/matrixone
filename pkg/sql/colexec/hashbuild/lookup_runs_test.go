@@ -152,33 +152,67 @@ func TestLookupRunBudget(t *testing.T) {
 type cancelLookupInsert struct {
 	hashmap.Iterator
 	cancel context.CancelFunc
+	after  int
+	calls  int
 }
 
-func (it cancelLookupInsert) Insert(start, count int, vecs []*vector.Vector) ([]uint64, []int64, error) {
-	defer it.cancel()
-	return it.Iterator.Insert(start, count, vecs)
+func (it *cancelLookupInsert) Insert(start, count int, vecs []*vector.Vector) ([]uint64, []int64, error) {
+	vals, z, err := it.Iterator.Insert(start, count, vecs)
+	it.calls++
+	if it.calls == it.after {
+		it.cancel()
+	}
+	return vals, z, err
 }
 
 func TestLookupRunCancel(t *testing.T) {
-	// Cancellation in the last chunk must win even when there is no
-	// room left for the dense row array. One more run starts a new chunk.
-	for _, runCount := range []int{hashmap.UnitLimit, hashmap.UnitLimit + 1} {
-		keys := make([]int64, hashmap.HashMapSizeThreshHold)
-		for i := range keys {
-			keys[i] = int64(i / (len(keys) / hashmap.UnitLimit))
-		}
-		keys[len(keys)-1] = int64(runCount - 1)
-		op, proc := lookupRunInput(t, keys, -1, uint64(len(keys)*8+96<<10))
-		hb := &op.ctr.hashmapBuilder
-		var err error
-		hb.IntHashMap, err = hashmap.NewIntHashMapWithAllocation(false, proc.Mp(), hb.mapAllocation)
-		require.NoError(t, err)
-		ctx, cancel := context.WithCancel(proc.Ctx)
-		proc.Ctx = ctx
-		_, err = hb.buildLookupRuns(proc, cancelLookupInsert{hb.IntHashMap.NewIterator(), cancel})
-		cancel()
-		require.ErrorIs(t, err, context.Canceled)
-		require.Positive(t, hb.GetGroupCount())
-		require.Zero(t, hb.Sels.Size())
+	const n = hashmap.HashMapSizeThreshHold
+	for _, tc := range []struct {
+		name  string
+		runs  int
+		after int
+	}{
+		{"before dense allocation", 256, 256},
+		{"one run left", 257, 256},
+		{"before resize", 513, 512},
+		{"before resize with recurring key", 514, 513},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := make([]int64, n)
+			// 512 distinct keys fill the initial table. An extra run of
+			// key zero moves the next resize off the 256-run boundary.
+			if tc.after >= 512 {
+				for i := 8192; i < 16384; i++ {
+					keys[i] = int64(max(1, (i-8192)/16))
+				}
+				if tc.runs == 514 {
+					keys[8192] = 0
+				}
+				for i := 16384; i < n; i++ {
+					keys[i] = 512
+				}
+			} else {
+				for i := range keys {
+					keys[i] = int64(i / (n / 256))
+				}
+				keys[n-1] = int64(tc.runs - 1)
+			}
+			// Enough room for the initial directory and runs but not
+			// for the final 128 KiB row array.
+			op, proc := lookupRunInput(t, keys, -1, n*8+(96<<10))
+			hb := &op.ctr.hashmapBuilder
+			var err error
+			hb.IntHashMap, err = hashmap.NewIntHashMapWithAllocation(false, proc.Mp(), hb.mapAllocation)
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(proc.Ctx)
+			defer cancel()
+			proc.Ctx = ctx
+			itr := &cancelLookupInsert{Iterator: hb.IntHashMap.NewIterator(), cancel: cancel, after: tc.after}
+			_, err = hb.buildLookupRuns(proc, itr)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, tc.after, itr.calls)
+			require.Equal(t, uint64(min(tc.after, 512)), hb.GetGroupCount())
+			require.Zero(t, hb.Sels.Size())
+		})
 	}
 }

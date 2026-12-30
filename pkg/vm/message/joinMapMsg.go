@@ -58,7 +58,10 @@ func freeSlice[T any](mp *mpool.MPool, s []T) {
 
 // InitDense reserves the final row index without temporary (group, row)
 // pairs. The caller must fill both borrowed slices before publishing the map.
-func (sels *GroupSels) InitDense(groups, rows int, mp *mpool.MPool, account *mpool.AllocationAccount, site mpool.AllocationSite) ([]int32, []int32, error) {
+func (sels *GroupSels) InitDense(
+	ctx context.Context, groups, rows int, mp *mpool.MPool,
+	account *mpool.AllocationAccount, site mpool.AllocationSite,
+) ([]int32, []int32, error) {
 	if groups <= 0 || groups >= rows || rows > math.MaxInt32 {
 		return nil, nil, mpool.ErrAllocationAccountInvalid
 	}
@@ -67,6 +70,9 @@ func (sels *GroupSels) InitDense(groups, rows int, mp *mpool.MPool, account *mpo
 	}
 	var err error
 	sels.offsets, err = sels.makeSlice(groups+1, mp)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err == nil {
 		sels.vals, err = sels.makeSlice(rows, mp)
 	}

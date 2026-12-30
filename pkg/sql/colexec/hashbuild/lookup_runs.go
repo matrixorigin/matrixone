@@ -72,6 +72,9 @@ func (hb *HashmapBuilder) buildLookupRuns(proc *process.Process, itr hashmap.Ite
 
 	// At most half a byte per input row, replacing eight bytes of temporary
 	// pairs. Finish checking eligibility before modifying the hash table.
+	if err := checkHashBuildCanceled(proc); err != nil {
+		return false, err
+	}
 	buf, err := mpool.MakeSliceAccounted[lookupRun](n/minRun, proc.Mp(), hb.mapAllocationAccount,
 		mpool.AllocationOwnerHashBuild, HashBuildAllocationSiteGroupSels)
 	if err != nil {
@@ -108,10 +111,9 @@ func (hb *HashmapBuilder) buildLookupRuns(proc *process.Process, itr hashmap.Ite
 	start, batchIdx := 0, 0
 	base = 0
 	for i, r := range runs {
-		if i%hashmap.UnitLimit == 0 {
-			if err := checkHashBuildCanceled(proc); err != nil {
-				return false, err
-			}
+		// Any single insertion can resize and rehash the entire table.
+		if err := checkHashBuildCanceled(proc); err != nil {
+			return false, err
 		}
 		if start-base == bats[batchIdx].RowCount() {
 			base = start
@@ -133,7 +135,7 @@ func (hb *HashmapBuilder) buildLookupRuns(proc *process.Process, itr hashmap.Ite
 }
 
 func (hb *HashmapBuilder) fillLookupRows(proc *process.Process, runs []lookupRun) error {
-	offsets, rows, err := hb.Sels.InitDense(int(hb.GetGroupCount()), hb.InputBatchRowCount, proc.Mp(),
+	offsets, rows, err := hb.Sels.InitDense(proc.Ctx, int(hb.GetGroupCount()), hb.InputBatchRowCount, proc.Mp(),
 		hb.mapAllocationAccount, HashBuildAllocationSiteGroupSels)
 	if err != nil {
 		return err
