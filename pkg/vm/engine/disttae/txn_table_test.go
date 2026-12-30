@@ -446,6 +446,58 @@ func newPrimaryKeyCheckTableForTest(t testing.TB) (*txnTable, *Engine) {
 	return tbl, eng
 }
 
+func TestVisitLocalDataObjectStats(t *testing.T) {
+	ctx := context.Background()
+	tbl, eng := newPrimaryKeyCheckTableForTest(t)
+	snapshot := timestamp.Timestamp{PhysicalTime: 20}
+	ctrl := gomock.NewController(t)
+	op := mock_frontend.NewMockTxnOperator(ctrl)
+	op.EXPECT().SnapshotTS().Return(snapshot).AnyTimes()
+	tbl.db.op = op
+	rel := &txnTableDelegate{origin: tbl}
+	count := 0
+	visit := func(objectio.ObjectStats) bool {
+		count++
+		return true
+	}
+	require.False(t, rel.VisitLocalDataObjectStats(ctx, snapshot, 2, visit), "no new subscription")
+	eng.pClient.SetSubscribeState(10, 42, Subscribed)
+	part := eng.GetOrCreateLatestPart(ctx, 1, 10, 42)
+	segment := objectio.NewSegmentid()
+	addObjects := func(start, end int) {
+		t.Helper()
+		p, commit := part.MutateState()
+		defer commit()
+		for i := start; i < end; i++ {
+			id := objectio.NewObjectidWithSegmentIDAndNum(segment, uint16(i))
+			stats := objectio.NewObjectStatsWithObjectID(id, false, true, false)
+			require.NoError(t, objectio.SetObjectStatsSize(stats, 1))
+			obj := objectio.ObjectEntry{ObjectStats: *stats, CreateTime: types.BuildTS(25, 0)}
+			if i < 2 {
+				obj.CreateTime = types.BuildTS(10, 0)
+			} else if i%2 == 0 {
+				obj.CreateTime = types.BuildTS(5, 0)
+				obj.DeleteTime = types.BuildTS(15, 0)
+			}
+			require.NoError(t, p.HandleObjectEntry(ctx, nil, obj, false))
+		}
+	}
+	addObjects(0, 1029)
+	require.False(t, rel.VisitLocalDataObjectStats(ctx, snapshot.Prev(), 2, visit), "the estimate requires the bound snapshot")
+	require.Zero(t, count)
+	require.False(t, rel.VisitLocalDataObjectStats(ctx, snapshot, 1, visit), "the visible object budget is independent")
+	require.Equal(t, 1, count)
+	require.True(t, rel.VisitLocalDataObjectStats(ctx, snapshot, 2, visit), "the index retains but skips invisible entries")
+	require.Equal(t, 3, count)
+	require.False(t, rel.VisitLocalDataObjectStats(ctx, snapshot, 2, func(objectio.ObjectStats) bool { return false }))
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.False(t, rel.VisitLocalDataObjectStats(cancelled, snapshot, 2, visit))
+	addObjects(1029, maxLocalDataObjectIndexEntries+1)
+	require.False(t, rel.VisitLocalDataObjectStats(ctx, snapshot, 2, visit), "the index budget still limits work")
+	require.Equal(t, 3, count)
+}
+
 func TestPrimaryKeysMayBeModifiedRequiresReadySubscription(t *testing.T) {
 	tbl, eng := newPrimaryKeyCheckTableForTest(t)
 	mp := tbl.proc.Load().Mp()
