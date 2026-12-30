@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strconv"
@@ -403,4 +404,56 @@ func TestNewTableStatsLogging(t *testing.T) {
 		require.EqualValues(t, count, fields["cnt"])
 		require.Equal(t, context.Canceled.Error(), fields["error"])
 	}
+}
+
+func TestResolveStatsTablesByChunk(t *testing.T) {
+	const count = 2*statsTablesPerRead + 3
+	// Tables 0 to 9 are missing, and the last index repeats an earlier table.
+	id := func(i int) statsTableID {
+		if i == count-1 {
+			i = 20
+		}
+		return statsTableID{uint64(1 + i%3), uint64(i)}
+	}
+	indexes := make([]int, count)
+	for i := range indexes {
+		indexes[i] = i
+	}
+	var chunks []int
+	var resolved []int
+	read := func(accounts, tables []uint64) (map[statsTableID]*cache.TableItem, error) {
+		want := []uint64{1, 2, 3}
+		if len(tables) == 3 { // the tables 2048, 2049 and 20
+			want = []uint64{1, 3}
+		}
+		require.Equal(t, want, accounts, "each account once")
+		require.Len(t, resolved, statsTablesPerRead*len(chunks), "the last chunk is resolved before the next one is read")
+		chunks = append(chunks, len(tables))
+		found := make(map[statsTableID]*cache.TableItem)
+		for _, table := range tables {
+			if table >= 10 {
+				found[statsTableID{1 + table%3, table}] = &cache.TableItem{Id: table}
+			}
+		}
+		return found, nil
+	}
+	resolve := func(i int, item *cache.TableItem) {
+		resolved = append(resolved, i)
+		if i < 10 {
+			require.Nil(t, item)
+		} else {
+			require.Equal(t, id(i).table, item.Id)
+		}
+	}
+	require.NoError(t, resolveStatsTables(indexes, id, read, resolve))
+	require.Equal(t, []int{statsTablesPerRead, statsTablesPerRead, 3}, chunks)
+	require.Equal(t, indexes, resolved)
+
+	broken := errors.New("broken")
+	reads := 0
+	require.ErrorIs(t, resolveStatsTables(indexes, id, func([]uint64, []uint64) (map[statsTableID]*cache.TableItem, error) {
+		reads++
+		return nil, broken
+	}, func(int, *cache.TableItem) { t.Fatal("resolved a failed chunk") }), broken)
+	require.Equal(t, 1, reads)
 }
