@@ -236,6 +236,7 @@ func TestRecursiveCoveringIndexWidth(t *testing.T) {
 				}
 				scan := &planpb.Node{
 					IndexScanInfo: info,
+					ObjRef:        &planpb.ObjectRef{SchemaName: "db"},
 					TableDef: &planpb.TableDef{
 						Pkey: &planpb.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
 						Cols: []*planpb.ColDef{{Name: "dst", Typ: tc.indexed}},
