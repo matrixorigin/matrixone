@@ -2326,13 +2326,19 @@ func buildRE2MatcherForKey(key regexpCacheKey, expand bool) (*regexp.Regexp, *sy
 		expanded = rewritten != pattern
 		pattern = rewritten
 	}
-	expression := regexpPatternWithPureMatchTypeRE2(pattern, key.matchType)
+	// Keep the original, flag-bearing expression for multiline classification.
+	// Only the consuming classes in the compiled expression are expanded.
+	source := regexpPatternWithPureMatchTypeRE2(pattern, key.matchType)
+	var expression string
+	var unicodePOSIX bool
+	var err error
 	if key.binary {
-		var err error
-		expression, err = encodeBinaryRegexpPattern(expression, key.binaryCaseFold)
-		if err != nil {
-			return nil, nil, expanded, err
-		}
+		expression, err = encodeBinaryRegexpPattern(source, key.binaryCaseFold)
+	} else {
+		expression, unicodePOSIX, err = translateUnicodePOSIX(source)
+	}
+	if err != nil {
+		return nil, nil, expanded, err
 	}
 	lineMode := regexp.UnixLines
 	if regexpMatchTypeWideMultiline(key.matchType) {
@@ -2344,7 +2350,12 @@ func buildRE2MatcherForKey(key regexpCacheKey, expand bool) (*regexp.Regexp, *sy
 			}
 		}
 	}
-	reg, err := regexp.CompileWithLineMode(expression, lineMode)
+	var reg *regexp.Regexp
+	if unicodePOSIX {
+		reg, err = regexp.CompileUnicodePOSIX(expression, source, lineMode)
+	} else {
+		reg, err = regexp.CompileWithLineMode(expression, lineMode)
+	}
 	if err != nil {
 		return nil, nil, expanded, err
 	}

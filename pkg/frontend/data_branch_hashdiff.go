@@ -1311,6 +1311,16 @@ func hashDiffIfHasLCA(
 			baseLCAProbe = tblStuff.lcaStart
 		}
 	}
+	if pickKeyHashmap == nil && canCompareFakePKDeltas(ctx, ses, tblStuff, dagInfo, copt, tarLCAProbe, baseLCAProbe) {
+		equal, err := equalFakePKDeltas(ctx, ses, bh, tblStuff, tarLCAProbe,
+			tarDataHashmap, tarTombstoneHashmap, baseDataHashmap, baseTombstoneHashmap)
+		if err != nil {
+			return err
+		}
+		if equal {
+			return nil
+		}
+	}
 	boundedClearPick := tblStuff.tarClearBaseline != nil && copt.preservePickConflicts && tblStuff.def.pkKind != fakeKind
 	// A clone-transaction edit can leave the destination missing an
 	// inherited row or holding a row absent from the LCA. For explicit

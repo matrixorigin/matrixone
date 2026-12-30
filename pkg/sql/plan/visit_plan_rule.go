@@ -564,6 +564,10 @@ func PreparedPlanNeedsNumericPrefixSpecialization(preparePlan *Plan, paramVals [
 		}
 		positions[i] = ParamValueKind(param)
 	}
+	return preparedPlanNeedsNumericPrefix(preparePlan, positions)
+}
+
+func preparedPlanNeedsNumericPrefix(preparePlan *Plan, positions map[int]types.StringConversionKind) bool {
 	if len(positions) == 0 {
 		return false
 	}
@@ -2616,6 +2620,12 @@ func (rule *ResetParamRefRule) applyExprPreservingRoot(e *plan.Expr) (*plan.Expr
 		if exprImpl.F == nil {
 			return e, nil
 		}
+		// A comparison always writes a Boolean. Its operands still need the
+		// same execute-time conversion as they would in a filter.
+		if e.Typ.Id == int32(types.T_bool) && len(rule.numericPrefixParamKinds) > 0 &&
+			preparedNumericPrefixPositionContext(exprImpl.F.Func.GetObjName(), exprImpl.F.Args, rule.numericPrefixParamKinds) {
+			return rule.applyExpr(e)
+		}
 		if _, _, generated := preparedCalendarResultCast(e); generated {
 			rewritten, err := rule.applyExpr(e)
 			if err != nil {
@@ -3194,27 +3204,21 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 					rule.sqlExecuteNumericParams[paramPos] != nil)) &&
 				preparedSQLExecuteNumericSourceOwnsResultDomain(
 					functionName, paramPos, rule.sqlExecuteStringBackedParams)
-			sharedControlParam := false
-			if paramPos >= 0 && preparedSQLExecuteNumericResultValueArg(functionName, i, len(exprImpl.F.Args)) {
-				for j, sibling := range originalArgs {
-					if !preparedSQLExecuteNumericResultValueArg(functionName, j, len(exprImpl.F.Args)) &&
-						exprContainsPreparedPosition(sibling, paramPos) {
-						sharedControlParam = true
-						break
-					}
-				}
+			hasNumericPrefix := hasParamPos && rule.numericPrefixParamPositions[paramPos]
+			var sharedResult types.Type
+			if hasParamPos && (hasNumericPrefix || rule.numericComparisonTextParamPositions[paramPos]) {
+				sharedResult = rule.sharedStringResultType(functionName, originalArgs, i, paramPos)
 			}
-			prefixEligibleOccurrence := !(sharedControlParam &&
-				paramPos < len(rule.sqlExecuteStringBackedParams) && rule.sqlExecuteStringBackedParams[paramPos])
+			prefixEligibleOccurrence := hasNumericPrefix && sharedResult.Oid == types.T_any && !variadicSource
 			// Common results preserve concrete SQL strings, including typed NULL.
 			// Prefix eligibility belongs to transport-only text and numeric consumers.
-			if hasParamPos && isPreparedCommonValueFunction(functionName) && !fixedDecimalCommonValue && paramPos < len(rule.paramValues) {
+			if prefixEligibleOccurrence && isPreparedCommonValueFunction(functionName) && !fixedDecimalCommonValue && paramPos < len(rule.paramValues) {
 				if param, ok := AsParamValue(rule.paramValues[paramPos]); ok && !param.IsBinaryProtocol &&
 					param.HasSourceType && param.SourceType.Oid.IsMySQLString() {
 					prefixEligibleOccurrence = false
 				}
 			}
-			if hasParamPos && rule.numericPrefixParamPositions[paramPos] && prefixEligibleOccurrence && !variadicSource {
+			if prefixEligibleOccurrence {
 				numericPrefixArgs[i] = true
 				numericPrefixKinds[i] = rule.numericPrefixParamKinds[paramPos]
 			}
@@ -3456,26 +3460,12 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 						Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: int32(paramPos)}},
 					}
 				}
+			} else if sharedResult.Oid != types.T_any {
+				rewrittenArg = DeepCopyExpr(rule.params[paramPos])
+				rewrittenArg.Typ = makePlan2Type(&sharedResult)
+				sharedControlReturnType = &rewrittenArg.Typ
 			} else {
-				var applyErr error
-				disablePrefix := sharedControlParam && paramPos >= 0 &&
-					paramPos < len(rule.numericPrefixParamPositions) && rule.numericPrefixParamPositions[paramPos] &&
-					paramPos < len(rule.sqlExecuteStringBackedParams) && rule.sqlExecuteStringBackedParams[paramPos]
-				if disablePrefix && paramPos < len(rule.params) && paramPos < len(rule.paramValues) &&
-					rule.params[paramPos] != nil {
-					// NULLIF-style rewrites share one marker between comparison and
-					// return roles. The comparison consumes the numeric prefix, while
-					// the return occurrence must materialize the original SQL value.
-					rewrittenArg = DeepCopyExpr(rule.params[paramPos])
-					rewrittenArg.Typ = arg.Typ
-					returnPlanType := preparedRuntimeResultOccurrenceType(
-						rule.paramValues[paramPos], arg.Typ)
-					rewrittenArg.Typ = returnPlanType
-					sharedControlReturnType = &returnPlanType
-				} else {
-					rewrittenArg, applyErr = rule.ApplyExpr(arg)
-				}
-				err = applyErr
+				rewrittenArg, err = rule.ApplyExpr(arg)
 				if err != nil {
 					return nil, err
 				}
@@ -3942,10 +3932,16 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 		}
 
 		if sharedControlReturnType != nil {
-			for i, resultArg := range boundArgs {
-				if preparedSQLExecuteNumericResultValueArg(functionName, i, len(boundArgs)) &&
-					resultArg != nil && resultArg.GetLit().GetIsnull() {
-					resultArg.Typ = *sharedControlReturnType
+			for i, arg := range boundArgs {
+				if !preparedSQLExecuteNumericResultValueArg(functionName, i, len(boundArgs)) {
+					continue
+				}
+				// PREPARE may fold a bare NULL or leave it under an implicit
+				// cast to the marker's temporary TEXT type. Both inherit the
+				// return type. An explicit cast keeps its own type.
+				if source := preparedCommonValueSource(arg); isPreparedBareNullLiteral(source) {
+					source.Typ = *sharedControlReturnType
+					boundArgs[i] = source
 				}
 			}
 		}
@@ -5070,27 +5066,33 @@ func preparedSQLExecuteNumericResultValueArg(name string, argIndex, argCount int
 	}
 }
 
-func preparedRuntimeResultOccurrenceType(value any, fallback plan.Type) plan.Type {
-	param, ok := AsParamValue(value)
-	if !ok {
-		return fallback
+// A marker reused by a comparison and a result (as in NULLIF) has two
+// roles. Apply numeric coercion only to the comparison. The result keeps the
+// original string, including its spelling, width and binary domain.
+func (rule *ResetParamRefRule) sharedStringResultType(name string, args []*Expr, index, pos int) types.Type {
+	if pos >= len(rule.params) || rule.params[pos] == nil || pos >= len(rule.paramValues) ||
+		!preparedSQLExecuteNumericResultValueArg(name, index, len(args)) {
+		return types.Type{}
 	}
-	var source types.Type
-	switch {
-	case param.HasSourceType:
-		source = param.SourceType
-	case param.HasRuntimeType:
-		source = param.RuntimeType
-	default:
-		return fallback
+	param, ok := AsParamValue(rule.paramValues[pos])
+	if !ok || param.Value == nil {
+		return types.Type{}
 	}
-	switch source.Oid {
-	case types.T_char, types.T_varchar, types.T_text, types.T_binary, types.T_varbinary, types.T_blob,
-		types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_json:
-		return makePlan2Type(&source)
-	default:
-		return fallback
+	source, typed := ParamValueType(param)
+	if !typed && param.IsBinaryProtocol {
+		// COM_STMT text has no declared width. Keep the VARCHAR result
+		// of a mixed numeric/string conditional without converting via DOUBLE.
+		source = types.T_varchar.ToType()
 	}
+	if !isStringBackedType(source) {
+		return types.Type{}
+	}
+	for i, arg := range args {
+		if !preparedSQLExecuteNumericResultValueArg(name, i, len(args)) && exprContainsPreparedPosition(arg, pos) {
+			return source
+		}
+	}
+	return types.Type{}
 }
 
 func preparedSQLExecuteNumericSourceOwnsResultDomain(

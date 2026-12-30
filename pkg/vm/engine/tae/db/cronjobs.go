@@ -229,6 +229,7 @@ func AddCronJob(db *DB, name string, skipMode bool) (err error) {
 				endTS := ckp.GetEnd()
 				if ts := types.TSSubDuration(&endTS, time.Second*55); ts.Valid() {
 					if updated := db.LogtailMgr.GCByTS(ctx, ts); updated {
+						db.Catalog.ForgetNewAppendableObjects(ts)
 						logutil.Info(db.Runtime.ExportLogtailStats())
 					}
 				}
