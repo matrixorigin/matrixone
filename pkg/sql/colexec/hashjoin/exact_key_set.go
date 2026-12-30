@@ -18,10 +18,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 // CanProbeExactKeySet reports whether a hit produces one probe row.
@@ -45,7 +45,14 @@ func (hashJoin *HashJoin) CanProbeExactKeySet() bool {
 
 // The scan can stop testing a domain at any batch. Recheck every probe
 // key here, using a fixed mask instead of widening keys or making row IDs.
-func (ctr *container) probeExactKeySet(j *HashJoin, mp *mpool.MPool, set *docfilter.CbitmapFilter, result *vm.CallResult) error {
+func (ctr *container) probeExactKeySet(j *HashJoin, proc *process.Process, set *docfilter.CbitmapFilter, result *vm.CallResult) error {
+	mp, err := j.resultMP(proc)
+	if err != nil {
+		return err
+	}
+	if err := ctr.evalJoinCondition(ctr.leftBat, proc); err != nil {
+		return err
+	}
 	var scratch [8]outputArea
 	areas := ctr.outputAreas(scratch[:0], ctr.checkProbeArea)
 	var hits [hashmap.UnitLimit]byte
