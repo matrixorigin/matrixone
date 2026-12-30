@@ -47,3 +47,52 @@ account index and referenced objects together when backing up or restoring.
 
 Older binaries can read the original snapshot blocks but do not resume the
 new pending state. This feature does not provide in-place downgrade support.
+
+## Restart and backup decision for 4.2.10
+
+A GC scan must answer two different questions. The incremental range proves
+which changes were examined. The catalog identifies the account and table
+generation that owns each object. A compacted checkpoint can rebuild the
+catalog but filters history, so it cannot prove the absence of an object.
+Do not promote a compacted-only scan to an incremental proof.
+
+### Restoring ownership
+
+Use the newest committed window with a matching, readable snapshot and
+account index that can be continued without a gap. The account index omits
+parent and logical table links. Rebuild them from the retained `mo_tables`
+objects before using that catalog. Restart and backup use the same roots:
+
+- the compacted checkpoint, when available
+- the latest finished global checkpoint, when available
+- finished incrementals after the compacted end, or after the global end
+  when there is no compacted checkpoint, or from the beginning otherwise
+
+Select history at the saved catalog cut as well as for table snapshots and
+PITR. The cut is a point, not the start of another PITR interval. A snapshot
+created after that cut can still need a physical generation dropped in the
+suffix. Backup must include the objects needed to recover these links.
+A failed required read is an error. Guessing the owner can cause the GC of
+a protected child or a generation replaced by TRUNCATE.
+
+### Publishing after fallback
+
+On shutdown upgrade from 4.2.9 a scan-only window may coexist with a new
+snapshot and an old account index after an interrupted rewrite. Never infer
+a committed pair from file names alone. If no pair can be resumed, rebuild
+from the compacted prefix and contiguous incrementals. A global checkpoint
+alone can omit retained history. Stop at gaps and resume on a later scan.
+
+The required end is the maximum of the recovered scan ends and compacted
+end. Use the window file end conservatively when a scan proof is absent.
+Until the catalog covers that end, defer GC and leave snapshot usage alone.
+A warm memo retains its last value and a cold memo has no recovered total.
+Once the catalog covers the end, compute usage from the compacted checkpoint
+with the recovered owners and current protection points. A proven catalog
+can do this during replay. Fallback does it on the completing scan, before
+allowing GC, even if no merge follows. On a read failure keep the previous
+total and retry on the next scan, including an idle one. After success,
+ordinary scans do not reread the compacted checkpoint for recovery.
+
+This reuses the replay bound and the existing merge accounting calculation.
+There is no additional persisted readiness flag or background refresh task.
