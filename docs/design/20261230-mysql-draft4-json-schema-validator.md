@@ -255,12 +255,12 @@ Released MatrixOne `v4.2.9` already ships `JSON_SCHEMA_VALID` and `JSON_SCHEMA_V
 1. **Wire/Catalog compatibility**: Function IDs (`460`/`461`), overload IDs (`0..3`), argument/return types, and `MORPCVersion129` opaque-text fences are **100% unchanged**; all persisted plans/catalog definitions remain decodable.
 2. **Semantic change on existing data**:
    - Rows containing `1.0` previously admitted under `CHECK(JSON_SCHEMA_VALID('{"type":"integer"}', col))` will fail future `UPDATE`s that re-evaluate `CHECK`;
-   - `STORED` generated columns (and secondary indexes on them) storing `JSON_SCHEMA_VALID(...)` or `JSON_SCHEMA_VALIDATION_REPORT(...)` evaluated under legacy `gojsonschema` semantics may differ from newly inserted rows.
+   - The DML planner materializes both `STORED` and stable `VIRTUAL` generated columns on write. Old flags, reports and their indexes retain legacy results. Direct calls and views evaluate the new semantics immediately.
 3. **Migration & Recovery Contract**:
-   - Release notes / upgrade guide document the exact compatibility change and provide an audit query (`SELECT pk FROM t WHERE NOT JSON_SCHEMA_VALID(...)`) plus recovery commands (`UPDATE` invalid rows or rebuild affected `STORED` generated columns / indexes via `ALTER TABLE`).
+   - Audit existing rows with `SELECT pk FROM t WHERE NOT JSON_SCHEMA_VALID(...)`. Repair constraint violations and reassign source columns to recompute generated values before rebuilding any affected indexes. See `docs/cn/mysql-compatibility-exceptions.md`.
    - Pre-upgrade stopped backup remains the rollback path if legacy `gojsonschema` semantics are required (restoring it discards post-upgrade writes).
    - No per-feature `MORPCVersion` gate is added (per `upgrade-compatibility.md`: CN/TN/LogService upgrade together after shutdown).
-4. **Verification**. Run `test/manual/issue36458/json_schema_upgrade.py seed --port PORT` with Python 3 against an isolated legacy service. Restart on the same storage with the new binary and run the `verify` phase. The fixture compares stored flags and reports with virtual columns and a view, exercises old and new writes against the persisted `CHECK`, and checks index scans before recomputation, after `UPDATE` and after rebuilding the index.
+4. **Verification**. Run `python3 test/manual/issue36458/json_schema_upgrade.py seed --port PORT` against an isolated legacy service. Restart on the same storage with the new binary and run the `verify` phase. The fixture compares stored flags and reports with virtual columns and a view, exercises old and new writes against the persisted `CHECK`, and checks index scans before recomputation, after `UPDATE` and after rebuilding the index.
 
 ---
 
