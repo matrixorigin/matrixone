@@ -1156,8 +1156,17 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 		}
 	case CAST:
 		if oid == CompactDateCastOverload {
-			// Invalid text and SQL mode can produce NULL from a non-NULL input.
-			return false
+			// Even a NOT NULL column can contain invalid dates. Only a fixed
+			// text literal can prove a valid result independent of NO_ZERO_DATE.
+			if len(args) != 2 {
+				return false
+			}
+			lit := args[0].GetLit()
+			if lit == nil || lit.Src != nil || !TextRowSource(args[0]) {
+				return false
+			}
+			date, err := types.ParseExplicitDateCast(lit.GetSval())
+			return err == nil && date != types.ZeroDate
 		}
 		// JSON null becomes SQL NULL in every temporal cast mode, even
 		// for a NOT NULL JSON column. GROUP BY must retain that NULL key.

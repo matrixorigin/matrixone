@@ -78,3 +78,23 @@ func TestTableDumpReleasedCompactDateCatalogWire(t *testing.T) {
 	_, err = AnalyzeTableDumpBindings(compiler, target, forged)
 	require.ErrorContains(t, err, "cannot verify bound generated expression d")
 }
+
+func TestTableDumpCompactDateAndMixedBitBindings(t *testing.T) {
+	compiler := newTestCompiler(t, false)
+	const ddl = "create table t(i int primary key, b bit(64), v varchar(12), d date as (if(b >= i, cast(v as date), null)) stored)"
+	current := tableDumpDDLCreate(t, compiler, ddl)
+	legacyBit := tableDumpDDLWithLegacyMixedBitInteger(t, compiler, ddl)
+	// A table created before both changes needs both historical bindings
+	// in the same expression, even after its bound archive is reloaded.
+	_, _, err := RecoverTableDumpV1Bindings(compiler, current)
+	require.ErrorContains(t, err, "cannot verify persisted expression bindings")
+	legacy, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, current)
+	require.NoError(t, err)
+	require.NotNil(t, legacy)
+	require.False(t, sameTableDumpBoundExpression(legacyBit.Cols[3].GeneratedCol.Expr, legacy.Cols[3].GeneratedCol.Expr))
+	require.True(t, mustAnalyzeDumpBindings(t, compiler, current, legacy))
+	sensitive, replay, err := AnalyzeTableDumpWriteBindings(compiler, legacy)
+	require.NoError(t, err)
+	require.True(t, sensitive)
+	require.True(t, replay)
+}
