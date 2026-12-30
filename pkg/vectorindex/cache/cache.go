@@ -741,10 +741,10 @@ func (s *VectorIndexSearch) deviceResidency() map[int]int64 {
 }
 
 func (s *VectorIndexSearch) Load(sqlproc *sqlexec.SqlProcess) error {
-	return s.load(sqlproc, nil)
+	return s.load(sqlproc, nil, nil)
 }
 
-func (s *VectorIndexSearch) load(sqlproc *sqlexec.SqlProcess, done <-chan struct{}) error {
+func (s *VectorIndexSearch) load(sqlproc *sqlexec.SqlProcess, done <-chan struct{}, emptyGen *bool) error {
 	if err := s.acquireLoadLock(searchCtx(sqlproc), done); err != nil {
 		return err
 	}
@@ -783,6 +783,11 @@ func (s *VectorIndexSearch) load(sqlproc *sqlexec.SqlProcess, done <-chan struct
 	}
 	// Replace Preload's estimate with what the load actually claimed, still under this lock.
 	s.captureSize()
+	// Cancellation can prevent the loader from ever acquiring the read lock.
+	// Snapshot emptiness under the load lock so it can still retire this generation.
+	if emptyGen != nil {
+		*emptyGen = algoEmptyGeneration(s)
+	}
 	// Publish ExpireAt/LastUpdate before STATUS_LOADED so lock-free Status readers
 	// (e.g. governor snapshotResidentsByDevice) never observe a zero ExpireAt.
 	s.extend(true)
@@ -1424,7 +1429,7 @@ func (c *VectorIndexCache) discardFailedLoad(key string, algo *VectorIndexSearch
 // the REINDEX builds the base, or an empty table); ivfflat: the NULL-vector centroid
 // placeholder only; hnsw: no populated model; ivfpq/cagra: no sub-index and no CDC overflow.
 // An algorithm that does not implement the optional interface is cached as before. Callers
-// must hold the entry's read lock: it reads algo.Algo state that DestroyWithReason mutates
+// must hold the entry's read or write lock: it reads algo.Algo state that DestroyWithReason mutates
 // under the write lock.
 func algoEmptyGeneration(algo *VectorIndexSearch) bool {
 	e, ok := algo.Algo.(interface{ EmptyGeneration() bool })
@@ -1615,7 +1620,7 @@ func (c *VectorIndexCache) ReadIfLoaded(key string, read func(VectorIndexSearchI
 // entry this caller just published into IndexMap. Because it is a standalone function rather
 // than inline inside the caller's retry loop, its defer executes on this attempt's exit and
 // guarantees the entry is never left stranded at STATUS_NOT_INIT if any step panics.
-func (c *VectorIndexCache) loadNewEntry(sqlproc *sqlexec.SqlProcess, key string, algo *VectorIndexSearch, done <-chan struct{}) (retry bool, err error) {
+func (c *VectorIndexCache) loadNewEntry(sqlproc *sqlexec.SqlProcess, key string, algo *VectorIndexSearch, done <-chan struct{}, emptyGen *bool) (retry bool, err error) {
 	settled := false
 	defer func() {
 		if !settled {
@@ -1668,7 +1673,7 @@ func (c *VectorIndexCache) loadNewEntry(sqlproc *sqlexec.SqlProcess, key string,
 	// behind holds budget for a load that is not coming.
 	lerr := func() error {
 		defer release()
-		return algo.load(sqlproc, done)
+		return algo.load(sqlproc, done, emptyGen)
 	}()
 	if lerr != nil {
 		if algo.evicting.Load() {
@@ -1705,10 +1710,7 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 		if cerr := cancelErr(searchCtx(sqlproc), rt.EmitDone); cerr != nil {
 			return nil, nil, cerr
 		}
-		// Per ITERATION, not per call: the flag describes the generation THIS attempt searched,
-		// and a retry searches a different one. VectorIndexSearch.Search writes it only after
-		// the algo ran, so an attempt that returns before that (a torn-down entry, a failed
-		// load) must not be judged on the previous attempt's generation.
+		// A retry must not inherit the previous generation's load or search snapshot.
 		emptyGen = false
 		value, loaded := c.IndexMap.Load(key)
 		var floor *timestamp.Timestamp
@@ -1743,7 +1745,7 @@ func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo 
 		}
 		algo := value.(*VectorIndexSearch)
 		if !loaded {
-			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone)
+			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone, &emptyGen)
 			if retry {
 				continue
 			}
@@ -1832,16 +1834,13 @@ func (c *VectorIndexCache) SearchInto(sqlproc *sqlexec.SqlProcess, key string, n
 		if cerr := cancelErr(searchCtx(sqlproc), rt.EmitDone); cerr != nil {
 			return cerr
 		}
-		// Per ITERATION, not per call: the flag describes the generation THIS attempt searched,
-		// and a retry searches a different one. VectorIndexSearch.Search writes it only after
-		// the algo ran, so an attempt that returns before that (a torn-down entry, a failed
-		// load) must not be judged on the previous attempt's generation.
+		// A retry must not inherit the previous generation's load or search snapshot.
 		emptyGen = false
 		s := newVectorIndexSearch(newalgo)
 		value, loaded := c.IndexMap.LoadOrStore(key, s)
 		algo := value.(*VectorIndexSearch)
 		if !loaded {
-			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone)
+			retry, lerr := c.loadNewEntry(sqlproc, key, algo, rt.EmitDone, &emptyGen)
 			if retry {
 				continue
 			}

@@ -159,6 +159,58 @@ func ctxSqlProc(ctx context.Context) *sqlexec.SqlProcess {
 	return &sqlexec.SqlProcess{SqlCtx: &sqlexec.SqlContext{Ctx: ctx}}
 }
 
+type cancelOnLoadAlgo struct {
+	gatedLoadAlgo
+	cancel context.CancelFunc
+	empty  bool
+}
+
+func (a *cancelOnLoadAlgo) Load(*sqlexec.SqlProcess) error {
+	// Load succeeds, but the caller is cancelled before it can take the read lock.
+	a.cancel()
+	return nil
+}
+
+func (a *cancelOnLoadAlgo) EmptyGeneration() bool { return a.empty }
+
+func TestCacheCancelAfterLoadRetiresOnlyEmptyGeneration(t *testing.T) {
+	for _, path := range []string{"Search", "SearchInto", "Read"} {
+		for _, empty := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/empty=%t", path, empty), func(t *testing.T) {
+				c := NewVectorIndexCache()
+				t.Cleanup(c.Destroy)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				sp := ctxSqlProc(ctx)
+				algo := &cancelOnLoadAlgo{cancel: cancel, empty: empty}
+				var err error
+				switch path {
+				case "Search":
+					_, _, err = c.Search(sp, "k", algo, nil, vectorindex.RuntimeConfig{})
+				case "SearchInto":
+					err = c.SearchInto(sp, "k", algo, nil, vectorindex.RuntimeConfig{}, &vectorindex.SearchOutput{})
+				case "Read":
+					err = c.Read(sp, "k", algo, func(VectorIndexSearchIf) error {
+						t.Fatal("cancelled read reached its callback")
+						return nil
+					})
+				}
+				require.ErrorIs(t, err, context.Canceled)
+				require.Zero(t, algo.searches.Load())
+				_, retained := c.IndexMap.Load("k")
+				require.Equal(t, !empty, retained)
+
+				// With the same key, only a previously empty generation needs to reload.
+				next := &gatedLoadAlgo{}
+				keys, _, err := c.Search(ctxSqlProc(context.Background()), "k", next, nil, vectorindex.RuntimeConfig{})
+				require.NoError(t, err)
+				require.Equal(t, []int64{42}, keys)
+				require.Equal(t, empty, next.loads.Load() == 1)
+			})
+		}
+	}
+}
+
 func TestAwaitReadyCancelCtxDuringPreloadAndLoad(t *testing.T) {
 	phases := []string{"preload", "load"}
 	paths := []struct {
