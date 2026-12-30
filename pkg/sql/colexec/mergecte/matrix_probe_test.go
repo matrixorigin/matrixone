@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -54,6 +55,26 @@ func TestMatrixProbeWinners(t *testing.T) {
 	require.Len(t, after, len(want)+1)
 	require.Equal(t, want, after[:len(want)])
 	require.Equal(t, pathRow{1, null, 1}, after[len(want)])
+}
+
+// Positions in both halves are relative to the batch passed to insert.
+func TestMatrixProbeOffset(t *testing.T) {
+	for _, workers := range []int{1, 2} {
+		arg, proc, bat := probeFixture(t, workers)
+		k := arg.ctr.keys.(*bitMatrix)
+		vecs := bat.Vecs[1:]
+		n := bat.RowCount() - 1
+		require.Equal(t, workers > 1, k.canProbe(vecs, n))
+		dst := vector.MustFixedColNoTypeCheck[int64](vecs[0])
+		dst[1], dst[2049], dst[n] = 0, 0, 1
+		var inserted bitmap.Bitmap
+		require.NoError(t, inserted.InitWithSize(int64(bat.RowCount()), proc.Mp()))
+		defer inserted.Free()
+		require.NoError(t, k.insert(vecs, 1, n, &inserted))
+		require.Equal(t, 2, inserted.Count())
+		require.True(t, inserted.Contains(1))
+		require.True(t, inserted.Contains(uint64(n)))
+	}
 }
 
 func TestMatrixProbeFallback(t *testing.T) {

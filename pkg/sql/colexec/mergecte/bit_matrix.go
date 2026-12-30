@@ -162,11 +162,9 @@ func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) 
 	return k, nil
 }
 
-// insert adds the rows a unit at a time. Once the pairs have moved, packed
-// keys take the rest of the rows at once, so that they can split the work.
 func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	if k.packed != nil || k.ctr.dedupWorkers < 2 {
-		return k.insertUnits(vecs, start, n, inserted, 0, [2][]uint64{})
+		return k.insertSerial(vecs, start, n, inserted)
 	}
 	before := k.pairs
 	numbers := k.columns[0].table.GroupCount() + k.columns[1].table.GroupCount()
@@ -184,7 +182,12 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 			k.denseRows = 0
 		}
 	}
-	err := k.insertUnits(vecs, start, n, inserted, split, hints)
+	var err error
+	if hints[0] == nil {
+		err = k.insertSerial(vecs, start, n, inserted)
+	} else {
+		err = k.insertProbed(vecs, start, n, inserted, split, hints)
+	}
 	if err != nil || k.packed != nil || k.pairs-before > int64(n/16) ||
 		numbers != k.columns[0].table.GroupCount()+k.columns[1].table.GroupCount() {
 		k.denseRows = 0
@@ -194,26 +197,14 @@ func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap
 	return err
 }
 
-// Keep the original unit boundaries even for a unit of known duplicates.
-// A move can occur before or after any unit. Packed keys take the entire
-// remaining suffix, ignoring any unused hints.
-func (k *bitMatrix) insertUnits(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap, split int, hints [2][]uint64) error {
+// insertSerial adds the rows a unit at a time. Once the pairs have moved, packed
+// keys take the rest of the rows at once, so that they can split the work.
+func (k *bitMatrix) insertSerial(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		if k.packed != nil {
 			return k.packed.insert(vecs, start+i, n-i, inserted)
 		}
-		rows := min(n-i, hashmap.UnitLimit)
-		part := 0
-		if i >= split {
-			part = 1
-		}
-		misses := hints[part]
-		end := 0
-		for end < len(misses) && int(misses[end]>>48) < i+rows {
-			end++
-		}
-		hints[part] = misses[end:]
-		if err := k.insertUnit(vecs, start+i, rows, inserted, misses[:end]); err != nil {
+		if err := k.insertUnit(vecs, start+i, min(n-i, hashmap.UnitLimit), inserted); err != nil {
 			return err
 		}
 	}
@@ -221,7 +212,7 @@ func (k *bitMatrix) insertUnits(vecs []*vector.Vector, start, n int, inserted *b
 }
 
 // insertUnit adds the n rows of vecs from start, at most hashmap.UnitLimit.
-func (k *bitMatrix) insertUnit(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap, misses []uint64) error {
+func (k *bitMatrix) insertUnit(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	if k.packed == nil && (k.columns[0].full(n, k.maxNumbers) || k.columns[1].full(n, k.maxNumbers)) {
 		if err := k.convert(); err != nil {
 			return err
@@ -238,25 +229,6 @@ func (k *bitMatrix) insertUnit(vecs []*vector.Vector, start, n int, inserted *bi
 		}
 		return k.packed.insert(vecs, start, n, inserted)
 	}
-	if misses != nil {
-		// Known numbers and existing words. Repeat the bit check because
-		// multiple input rows may name the same previously unseen pair.
-		for _, m := range misses {
-			source, target := uint64(uint16(m>>32)), uint64(uint32(m))
-			if k.setPair(k.rows[source], source, target) {
-				inserted.Add(uint64(start + int(m>>48)%hashmap.UnitLimit))
-			}
-		}
-	} else if err := k.insertRows(vecs, start, n, inserted); err != nil {
-		return err
-	}
-	if k.packed == nil && (k.sparse(0, 0, 0) || k.large()) && k.moveFits() {
-		return k.convert()
-	}
-	return nil
-}
-
-func (k *bitMatrix) insertRows(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	sources, err := k.columns[0].number(vecs[0], start, n)
 	if err != nil {
 		return err
@@ -309,24 +281,19 @@ func (k *bitMatrix) insertRows(vecs []*vector.Vector, start, n int, inserted *bi
 				return k.packed.insert(vecs, start+i, n-i, inserted)
 			}
 		}
-		if k.setPair(row, source, target) {
+		if bit := uint64(1) << (target % 64); row[word]&bit == 0 {
+			row[word] |= bit
+			k.pairs++
+			if source == 0 || target == 0 {
+				k.nullPairs++
+			}
 			inserted.Add(uint64(start + i))
 		}
 	}
-	return nil
-}
-
-func (k *bitMatrix) setPair(row []uint64, source, target uint64) bool {
-	word, bit := target/64, uint64(1)<<(target%64)
-	if row[word]&bit == 0 {
-		row[word] |= bit
-		k.pairs++
-		if source == 0 || target == 0 {
-			k.nullPairs++
-		}
-		return true
+	if (k.sparse(0, 0, 0) || k.large()) && k.moveFits() {
+		return k.convert()
 	}
-	return false
+	return nil
 }
 
 // grow makes row source long enough for word, and returns it. Unless the

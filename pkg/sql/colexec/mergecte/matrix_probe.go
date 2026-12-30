@@ -18,6 +18,7 @@ import (
 	"math"
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -105,4 +106,47 @@ func (k *bitMatrix) findPairs(w int, vecs []*vector.Vector, start, lo, hi int) [
 		}
 	}
 	return misses
+}
+
+// insertProbed consumes two complete lists in input order. Keep insertUnit's
+// boundaries even for known duplicates. A move before a unit gives packed
+// keys that unit first, then the remaining suffix, just as insertUnit does.
+func (k *bitMatrix) insertProbed(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap, split int, hints [2][]uint64) error {
+	misses := hints[0]
+	for i := 0; i < n; i += hashmap.UnitLimit {
+		rows := min(n-i, hashmap.UnitLimit)
+		if k.columns[0].full(rows, k.maxNumbers) || k.columns[1].full(rows, k.maxNumbers) || k.large() && k.moveFits() {
+			if err := k.convert(); err != nil {
+				return err
+			}
+			if err := k.packed.insert(vecs, start+i, rows, inserted); err != nil {
+				return err
+			}
+			return k.insertSerial(vecs, start+i+rows, n-i-rows, inserted)
+		}
+		if i == split {
+			misses = hints[1]
+		}
+		for len(misses) > 0 && int(misses[0]>>48) < i+rows {
+			m := misses[0]
+			misses = misses[1:]
+			// Both readers saw the original bits. Recheck for an earlier winner.
+			source, target := uint16(m>>32), uint32(m)
+			row := k.rows[source]
+			word, bit := target/64, uint64(1)<<(target%64)
+			if row[word]&bit == 0 {
+				row[word] |= bit
+				k.pairs++
+				inserted.Add(uint64(start) + (m >> 48))
+			}
+		}
+		// Even a single new bit can change the packed size at this boundary.
+		if (k.sparse(0, 0, 0) || k.large()) && k.moveFits() {
+			if err := k.convert(); err != nil {
+				return err
+			}
+			return k.insertSerial(vecs, start+i+rows, n-i-rows, inserted)
+		}
+	}
+	return nil
 }
