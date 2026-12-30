@@ -21,7 +21,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 3.4 | One 640 MiB budget with metrics | #36933 | merged |
 | 3.5 | The table statistics job does not load accounts that nobody uses | #36624 | merged |
 | 3.6 | A login subscribes the tables that it reads in parallel | #36624 | merged |
-| 3.7 | Count the tables of an account before reading them | #PRNUM | in review |
+| 3.7 | Count the tables of an account before reading them | #37000 | in review |
 | **4** | **TN: tables on demand** | | |
 | 4.1 | Detailed design | #36633 | merged |
 | 4.2 | Work that walks all tables stops doing so | | |
@@ -38,13 +38,13 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 4.5 | Restart without loading tables | #36929 | merged |
 | 4.6 | Disk GC keeps no entry for each live table, and does not write them | #36929 | merged |
 | 4.7 | The storage usage cache keeps no entry for each live table | #36929 | merged |
-| 4.8 | Close tables that no CN subscribes to; a subscription does not open a table without new changes | #PRNUM | in review |
+| 4.8 | Close tables that no CN subscribes to; a subscription does not open a table without new changes | #37000 | in review |
 | 4.9 | Found with 1M tables | | |
 | 4.9.1 | The merge scheduler does not wait for itself, and does not pause with low memory | #36983 | in review |
 | 4.9.2 | Merge large objects that a flush wrote, also those of the catalog tables | #36990 | in review |
 | 4.9.3 | A full subscription queue does not stop a CN for a second | #36992 | in review |
-| 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #PRNUM | in review |
-| 4.9.5 | A CN asks once for a table that was dropped | #PRNUM | in review |
+| 4.9.4 | A CN spreads the unsubscriptions of a sweep over time | #37000 | in review |
+| 4.9.5 | A CN asks once for a table that was dropped | #37000 | in review |
 | **5** | **Acceptance** | | |
 | 5.1 | Test tool, and a baseline of `main` at reduced scale | #36614 | merged |
 | 5.2 | Short stress run after each phase, and the reduced-scale load at two numbers of accounts | | in progress |
