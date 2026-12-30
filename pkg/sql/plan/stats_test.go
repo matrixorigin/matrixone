@@ -4658,3 +4658,68 @@ func TestEstimateRangeSelectivityDecimal128AdjacentHighWord(t *testing.T) {
 	// control: a minimum recorded with the literal's own float64 stays undecided
 	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal128, types.Decimal128ToFloat64(l, 0), maxStat, lit(l, false), rangeEndpoint{}))
 }
+
+type catalogStatsContext struct {
+	*MockCompilerContext
+	rows   float64
+	called bool
+}
+
+func (c *catalogStatsContext) Stats(*ObjectRef, *Snapshot) (*pb.StatsInfo, error) {
+	c.called = true
+	return &pb.StatsInfo{TableCnt: c.rows, BlockNumber: int64(c.rows / 8192)}, nil
+}
+
+func catalogScan(id uint64, filters ...*planpb.Expr) *planpb.Node {
+	return &planpb.Node{
+		NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{}, FilterList: filters,
+		TableDef: &planpb.TableDef{TblId: id, Name: "mo_test", Cols: []*planpb.ColDef{
+			{Name: catalog.SystemRelAttr_AccID, Typ: planpb.Type{Id: int32(types.T_uint32)}},
+			{Name: catalog.SystemRelAttr_Kind, Typ: planpb.Type{Id: int32(types.T_varchar)}},
+		}},
+	}
+}
+
+func TestScansCatalogOfAllAccounts(t *testing.T) {
+	filter := func(column int32, value *planpb.Expr) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{Args: []*planpb.Expr{
+			{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: column}}}, value,
+		}}}}
+	}
+	list := func(n int) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: make([]*planpb.Expr, n)}}}
+	}
+	folded := func(n int) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: int32(n)}}}
+	}
+	constant := &planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{}}}
+
+	require.True(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID)))
+	require.True(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_COLUMNS_ID)))
+	require.False(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_DATABASE_ID)))
+	for _, values := range []*planpb.Expr{constant, list(2), folded(2)} {
+		require.False(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID, filter(0, values))))
+		require.True(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID, filter(1, values))))
+	}
+	for _, values := range []*planpb.Expr{list(5000), folded(5000)} {
+		require.True(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID, filter(0, values))))
+	}
+}
+
+// Only a scan of the tables of all accounts, in a large catalog, uses statistics.
+func TestCalcScanStatsOfCatalog(t *testing.T) {
+	stats := func(rows float64, id uint64) (*planpb.Stats, bool) {
+		ctx := &catalogStatsContext{MockCompilerContext: NewMockCompilerContext(true, nil), rows: rows}
+		result := calcScanStats(catalogScan(id), NewQueryBuilder(planpb.Query_SELECT, ctx, false, false))
+		return result, ctx.called
+	}
+	large, called := stats(30e6, catalog.MO_TABLES_ID)
+	require.True(t, called)
+	require.Equal(t, 30e6, large.TableCnt)
+	require.Greater(t, large.Cost, float64(costThresholdForOneCN))
+	small, _ := stats(1e5, catalog.MO_TABLES_ID)
+	require.True(t, IsDefaultStats(small))
+	other, called := stats(30e6, catalog.MO_DATABASE_ID)
+	require.False(t, called)
+	require.True(t, IsDefaultStats(other))
+}

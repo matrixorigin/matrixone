@@ -71,7 +71,7 @@ Issue: [#36589](https://github.com/matrixorigin/matrixone/issues/36589). Related
 | 7.3 | Small objects: fragmentation of the heap, and 23% of the CPU of a busy CN for garbage collection | | open |
 | 7.4 | TN: a load that fills many small tables is faster than the flush of their rows | | open |
 | 7.5 | CN: the counter of a visible `AUTO_INCREMENT` column stays, about 1 KB per table that the CN created or inserted into. To drop it, a CN must first give back the values that it reserved | | open |
-| 7.6 | `SHOW ACCOUNTS` takes 38 s with 31M relations. The storage usage job runs it with a limit of one minute, and fails when the CN is busy | | open |
+| 7.6 | A scan of the tables of all accounts uses all cores if the catalog is large. `SHOW ACCOUNTS` with 31M relations: 9 s instead of 38 s, so the storage usage job stays within its minute | | in review |
 | 7.7 | SQL ready within 1 s of a restart, with 31M relations | | open |
 
 Update this table in every PR that belongs to the plan. After each phase, run a short stress test. Bugs that it finds are fixed in `main` and in `4.2-dev`. A phase may be split further when it starts.
@@ -583,6 +583,13 @@ What passes, and what does not:
 - *Restart*: not met (7.7). With a finished checkpoint, the TN opens in 1.3 s after the start of its container, and SQL is ready 0.9 to 2.0 s after all containers are up. With 13,000 changed tables in the log it takes 5 to 6 s, and in one of three restarts one CN took 18 s.
 
 The load created up to 600 tables per second with their indexes, and 422 on average over the last 6.4M tables. The TN then has all tables open that changed since the last checkpoint, about 100,000, and its RSS was 12 to 16 GB (7.1).
+
+**Scans of the whole catalog** (7.6). The planner assumed 1,000 rows for each catalog table, so a scan of all 31M rows of `mo_tables` ran on one core. The storage usage job runs `SHOW ACCOUNTS`, which has two such scans, with a limit of one minute, and failed when the CN was busy. Now the planner uses the statistics of `mo_tables` and `mo_columns` if no filter limits the scan to at most 100 accounts or tables, and the table has at least 1M rows. All other queries on the catalog have the same plans as before.
+
+| 31.1M relations, idle cluster | Before | After |
+| --- | ---: | ---: |
+| `SHOW ACCOUNTS` | 38 to 40 s | 9 to 12 s |
+| Count of the tables of each account | 12 s | 1.6 s |
 
 GC does not run after a CN was killed or crashed, until an operator confirms that its old process is gone (#36125). In a load this shows as files that stay.
 

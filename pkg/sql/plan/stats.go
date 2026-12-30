@@ -3325,7 +3325,8 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 	if builder.skipStats {
 		return DefaultStats()
 	}
-	if InternalTable(node.TableDef) {
+	internal := InternalTable(node.TableDef)
+	if internal && !scansCatalogOfAllAccounts(node) {
 		return DefaultStats()
 	}
 
@@ -3338,6 +3339,9 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 		builder.compCtx, node.ObjRef, node.TableDef, scanSnapshot)
 	if err != nil {
 		s = nil
+	}
+	if internal && (s == nil || s.TableCnt < largeCatalogRows) {
+		return DefaultStats()
 	}
 
 	hint := 0
@@ -3411,6 +3415,40 @@ func forceScanNodeStatsTP(nodeID int32, builder *QueryBuilder) {
 		stats.BlockNum = 16
 	}
 	stats.Selectivity = safeSelectivityRatio(stats.Outcnt, stats.TableCnt)
+}
+
+// A scan of a catalog table with fewer rows is planned with default statistics.
+const largeCatalogRows = 1_000_000
+
+// scansCatalogOfAllAccounts returns whether a scan reads the tables or columns of
+// all accounts, or of many. With many tables one core is too slow for that. Other
+// queries on the catalog need no statistics: they read the few blocks of an account.
+func scansCatalogOfAllAccounts(node *plan.Node) bool {
+	if id := node.TableDef.TblId; id != catalog.MO_TABLES_ID && id != catalog.MO_COLUMNS_ID {
+		return false
+	}
+	for _, filter := range node.FilterList {
+		fn := filter.GetF()
+		if fn == nil || len(fn.Args) < 2 {
+			continue
+		}
+		col := fn.Args[0].GetCol()
+		if col == nil {
+			col = fn.Args[1].GetCol()
+		}
+		if col == nil || int(col.ColPos) >= len(node.TableDef.Cols) {
+			continue
+		}
+		switch node.TableDef.Cols[col.ColPos].Name {
+		case catalog.SystemRelAttr_AccID, catalog.CPrimaryKeyColName,
+			catalog.SystemRelAttr_ID, catalog.SystemColAttr_RelID, catalog.SystemColAttr_UniqName:
+			// Constant lists are folded to vectors.
+			if max(len(fn.Args[1].GetList().GetList()), int(fn.Args[1].GetVec().GetLen())) <= 100 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func InternalTable(tableDef *TableDef) bool {
