@@ -39,8 +39,12 @@ const JSONStringScalarName = "__mo_json_string_scalar"
 // Encode the bytes directly. CAST parses a document and JSON_QUOTE applies
 // SQL escape rules that can reject valid string contents such as NUL.
 func jsonStringScalar(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryStrToBytesWithErrorCheck(parameters, result, proc, length, func(s string) ([]byte, error) {
-		return newTypedByteJson(bytejson.TpCodeString, s).Marshal()
+	// The result vector copies each value, so one buffer suffices for the batch.
+	key := []byte{byte(bytejson.TpCodeString)}
+	return opUnaryBytesToBytes(parameters, result, proc, length, func(value []byte) []byte {
+		key = binary.AppendUvarint(key[:1], uint64(len(value)))
+		key = append(key, value...)
+		return key
 	}, selectList)
 }
 

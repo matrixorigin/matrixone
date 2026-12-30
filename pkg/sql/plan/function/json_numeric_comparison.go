@@ -423,11 +423,10 @@ func jsonNumericCompare(parameters []*vector.Vector, result vector.FunctionResul
 			}
 			cmp = bytejson.CompareByteJson(doc, orderedText)
 		case text && kind == vector.PrepareParamNone:
-			// The same JSON string scalar as a bound character expression.
-			if !peer.IsConst() || orderedText.Data == nil {
-				orderedText = newTypedByteJson(bytejson.TpCodeString, string(peer.GetBytesAt(i)))
+			// Equality only needs a zero/nonzero result. The parameter is already raw text.
+			if !equalJSONString(doc, peer.GetBytesAt(i)) {
+				cmp = 1
 			}
-			cmp = bytejson.CompareByteJson(doc, orderedText)
 		case text:
 			cmp, err = compareJSONTextParam(doc, peer.GetBytesAt(i))
 		default:

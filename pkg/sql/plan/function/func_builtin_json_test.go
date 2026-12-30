@@ -17,6 +17,7 @@ package function
 import (
 	"context"
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -395,8 +396,10 @@ func TestJSONStringScalar(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	// JSON-looking bytes, embedded NUL, quotes and backslashes are data.
-	values := []string{"1", "null", "[1]", "", "a\x00b", `"a\b"`, ""}
-	nulls := []bool{false, false, false, false, false, false, true}
+	values := []string{"1", "null", "[1]", "", "a\x00b", `"a\b"`,
+		strings.Repeat("x", 127), strings.Repeat("y", 128), "short", ""}
+	nulls := make([]bool, len(values))
+	nulls[len(values)-1] = true
 	encoded := make([]string, len(values))
 	for i, s := range values {
 		doc, err := bytejson.CreateByteJSON(s)
