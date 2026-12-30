@@ -22,6 +22,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -120,7 +121,12 @@ func sameAlterCopyColumn(a, b *plan.ColDef) bool {
 // The planner certifies the complete original statement. COPY markers describe
 // the final Cols layout (including hidden columns), not engine ADD instructions.
 func scalarAlterCopyPlan(q *plan.AlterTable, source *plan.TableDef) bool {
-	return len(source.GetIndexes()) == 0 && len(q.GetCopyTableDef().GetIndexes()) == 0 && addColumnsOnlyCopyPlan(q, source)
+	// Old catalog tables can have an unspecified charset. Regenerating their
+	// CREATE SQL resolves that sentinel to a concrete default (or utf8mb4_bin
+	// for legacy text). The scalar receipt intentionally requires exact metadata
+	// equality, so such tables need the ordinary, fully admitted COPY path.
+	return source.GetDefaultCharset() != uint32(types.CharsetLegacy) &&
+		len(source.GetIndexes()) == 0 && len(q.GetCopyTableDef().GetIndexes()) == 0 && addColumnsOnlyCopyPlan(q, source)
 }
 
 func addColumnsOnlyCopyPlan(q *plan.AlterTable, source *plan.TableDef) bool {
