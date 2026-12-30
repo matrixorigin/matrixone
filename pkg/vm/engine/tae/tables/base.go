@@ -345,6 +345,9 @@ func (obj *baseObject) Prefetch(blkID uint16) error {
 	}
 }
 
+// ResolvePersistedColumnData reads one column of a block for a dedup probe. The
+// column can be the one in the file cache, so the caller must not change it, and
+// must close the batch.
 func (obj *baseObject) ResolvePersistedColumnData(
 	ctx context.Context,
 	txn txnif.TxnReader,
@@ -355,6 +358,7 @@ func (obj *baseObject) ResolvePersistedColumnData(
 ) (bat *batch.BatchWithDeletes, err error) {
 	// A dedup probe reads one column of the object, never the whole object.
 	ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|fileservice.ExactColumnsRead)
+	ctx = withScanBorrow(ctx)
 	err = obj.Scan(
 		ctx, &bat, txn, readSchema, blkOffset, []int{col}, mp)
 	return
