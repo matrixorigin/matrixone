@@ -4386,7 +4386,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					}
 				}
 				var err error
+				if groupingOrderResolve == nil {
+					ctx.compoundOrderInputTag = lastTag
+				}
 				expr, err = orderBinder.BindExpr(order.Expr)
+				ctx.compoundOrderInputTag = 0
 				if err != nil {
 					return 0, err
 				}
