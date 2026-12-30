@@ -127,7 +127,9 @@ type MergeScheduler struct {
 	// objectOpsMu.
 	pendingChecks  map[uint64]catalog.MergeTable
 	pendingUnloads map[uint64]catalog.MergeTable
-	objectWake     chan struct{}
+	// pendingTables were opened or changed and are not registered yet.
+	pendingTables map[uint64]catalog.MergeTable
+	objectWake    chan struct{}
 
 	pad            *launchPad
 	defaultTrigger *MMsgTaskTrigger
@@ -235,13 +237,35 @@ func (a *MergeScheduler) Start() {
 // region: on events
 
 func (a *MergeScheduler) OnCreateTableCommit(table catalog.MergeTable) {
-	a.sendMsgForGeneration(a.generation.Load(), &MMsg{
-		Kind: MMsgKindTableChange,
-		Value: MMsgTableChange{
-			Table:  table,
-			Create: true,
-		},
-	})
+	generation := a.generation.Load()
+	if generation == nil {
+		return
+	}
+	select {
+	case <-generation.stopCh:
+		return
+	default:
+	}
+	// This must not wait for the main loop. Commits and loads of tables call it,
+	// and the main loop itself waits for a load when it checks an index table.
+	a.objectOpsMu.Lock()
+	if a.pendingTables == nil {
+		a.pendingTables = make(map[uint64]catalog.MergeTable)
+	}
+	a.pendingTables[table.ID()] = table
+	a.objectOpsMu.Unlock()
+	a.wake()
+}
+
+// drainNewTables registers the tables of OnCreateTableCommit.
+func (a *MergeScheduler) drainNewTables() {
+	a.objectOpsMu.Lock()
+	tables := a.pendingTables
+	a.pendingTables = nil
+	a.objectOpsMu.Unlock()
+	for _, table := range tables {
+		a.handleAddTable(table)
+	}
 }
 
 func (a *MergeScheduler) OnCreateNonAppendObject(table catalog.MergeTable) {
@@ -291,6 +315,9 @@ func (a *MergeScheduler) OnUnloadTable(table catalog.MergeTable) {
 		a.pendingUnloads = make(map[uint64]catalog.MergeTable)
 	}
 	a.pendingUnloads[table.ID()] = table
+	if a.pendingTables[table.ID()] == table {
+		delete(a.pendingTables, table.ID())
+	}
 	delete(a.pendingChecks, table.ID())
 	a.objectOpsMu.Unlock()
 	a.wake()
@@ -298,10 +325,13 @@ func (a *MergeScheduler) OnUnloadTable(table catalog.MergeTable) {
 
 // drainCatalogRequests handles unloaded tables, and tables to check now.
 func (a *MergeScheduler) drainCatalogRequests() {
+	// The map of unloaded tables is taken first. So an unloaded table is not
+	// registered after its removal.
 	a.objectOpsMu.Lock()
 	checks, unloads := a.pendingChecks, a.pendingUnloads
 	a.pendingChecks, a.pendingUnloads = nil, nil
 	a.objectOpsMu.Unlock()
+	a.drainNewTables()
 	for id, table := range unloads {
 		// The table can be open again, as another entry.
 		if supp := a.supps[id]; supp != nil && supp.todo.table == table {
@@ -480,7 +510,6 @@ type MMsgQuery struct {
 
 type MMsgTableChange struct {
 	Table     catalog.MergeTable
-	Create    bool
 	ObjChange bool
 	DoneTask  bool
 	EstSize   int
@@ -1396,9 +1425,9 @@ func (a *MergeScheduler) handleMainLoop(
 		if !a.allPaused {
 			// handle tasks in the priority queue
 			for checked := 0; a.pq.Len() > 0; checked++ {
-				// Messages can change the queue, so they come first if there are
-				// many. But a steady flow of them must not stop the checks.
-				if checked >= minChecksPerLoop && len(a.msgChan) > 50 {
+				// Messages and new tables change the queue, so they come first. But
+				// a steady flow of them must not stop the checks.
+				if checked >= minChecksPerLoop && (len(a.msgChan) > 50 || len(a.objectWake) > 0) {
 					break
 				}
 				todo := a.pq.Peek()
@@ -1482,6 +1511,8 @@ func (a *MergeScheduler) dispatchMsg(
 	if msg.generation != nil && msg.generation != generation {
 		return
 	}
+	// The message can be about a table that was opened before it was sent.
+	a.drainNewTables()
 	switch msg.Kind {
 	case MMsgKindSwitch:
 		a.handleSwitch(msg.Value.(MMsgSwitch))
@@ -1493,9 +1524,7 @@ func (a *MergeScheduler) dispatchMsg(
 		a.handleConfig(msg.Value.(MMsgConfig))
 	case MMsgKindTableChange:
 		tableChange := msg.Value.(MMsgTableChange)
-		if tableChange.Create {
-			a.handleAddTable(tableChange.Table)
-		} else if tableChange.ObjChange {
+		if tableChange.ObjChange {
 			a.handleObjectOps(tableChange.Table)
 		} else if tableChange.DoneTask {
 			a.handleMergeDone(tableChange.Table, tableChange.EstSize)
@@ -2235,14 +2264,6 @@ func (p *launchPad) InitWithTrigger(trigger *MMsgTaskTrigger, lastMergeTime time
 		p.lastMergeTime = 30 * time.Minute * time.Duration(rand.Intn(9)+1) / 10
 	}
 
-	// Skip merge for tables created by publication
-	if p.table.IsFromPublication() {
-		logutil.Info("MergeScheduler: skipping merge for publication table",
-			zap.String("table", p.table.GetNameDesc()),
-			zap.Uint64("table_id", p.table.ID()))
-		return
-	}
-
 	checkCreateTime := trigger.table.IsSpecialBigTable() && !trigger.handleBigOld
 
 	if trigger.l0 != nil || trigger.ln != nil {
@@ -2262,6 +2283,16 @@ func (p *launchPad) InitWithTrigger(trigger *MMsgTaskTrigger, lastMergeTime time
 			stat := item.GetObjectStats()
 			p.tombstoneStats = append(p.tombstoneStats, stat)
 		}
+	}
+
+	// Skip merge for tables created by publication. For an index table this can
+	// open its parent, so it comes last: most tables have nothing to merge.
+	if (p.canMerge() || len(p.tombstoneStats) > 0) && p.table.IsFromPublication() {
+		logutil.Info("MergeScheduler: skipping merge for publication table",
+			zap.String("table", p.table.GetNameDesc()),
+			zap.Uint64("table_id", p.table.ID()))
+		p.Reset()
+		p.table = trigger.table
 	}
 }
 

@@ -1935,3 +1935,67 @@ func TestLowMemoryDoesNotStopChecks(t *testing.T) {
 		return !slices.ContainsFunc(entries, func(entry *catalog.TableEntry) bool { return !entry.MergeIdle() })
 	}, 5*time.Second, time.Millisecond)
 }
+
+type tombstoneItem struct{ *catalog.ObjectEntry }
+
+func (tombstoneItem) ForeachRowid(context.Context, any, func(types.Rowid, bool, int) error) error {
+	return nil
+}
+
+func (tombstoneItem) MakeBufferBatch() (any, func()) { return nil, func() {} }
+
+// openingTable opens other tables when the scheduler checks where it comes from,
+// as an index table does with its parent.
+type openingTable struct {
+	catalog.TNMergeTable
+	open func()
+}
+
+func (t *openingTable) IsFromPublication() bool {
+	t.open()
+	return true
+}
+
+func (t *openingTable) IterTombstoneItem() iter.Seq[catalog.MergeTombstoneItem] {
+	return func(yield func(catalog.MergeTombstoneItem) bool) {
+		yield(tombstoneItem{catalog.MockObjEntryWithTbl(t.TableEntry, 1, true)})
+	}
+}
+
+// The main loop must not wait for itself when it opens a table, and commits must
+// not wait for the main loop.
+func TestRegisterTablesDuringCheck(t *testing.T) {
+	sched := NewMergeScheduler(time.Hour, &dummyCatalogSource{}, &dummyExecutor{}, NewStdClock())
+	const count = 10000 // more than messages fit into the queue
+	tables := make([]catalog.MergeTable, count)
+	for i := range tables {
+		tables[i] = promotionTable(uint64(20000 + i))
+	}
+	opened := make(chan struct{})
+	table := &openingTable{
+		TNMergeTable: promotionTable(9999).(catalog.TNMergeTable),
+		open: sync.OnceFunc(func() {
+			for _, table := range tables {
+				sched.OnCreateTableCommit(table)
+			}
+			close(opened)
+		}),
+	}
+	sched.OnCreateTableCommit(table)
+	sched.OnTableNeedsCheck(table)
+	sched.Start()
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the scheduler waits for itself")
+	}
+	t.Cleanup(sched.Stop)
+	require.False(t, requireQuery(t, sched, tables[count-1]).NotExists)
+
+	// A table that is unloaded before it was registered stays forgotten.
+	sched.Stop()
+	require.Len(t, sched.supps, count+1)
+	sched.pendingUnloads = map[uint64]catalog.MergeTable{table.ID(): table}
+	sched.drainCatalogRequests()
+	require.Len(t, sched.supps, count)
+}
