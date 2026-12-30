@@ -77,8 +77,9 @@ type TableConfig struct {
 // compaction). Production points them at the real executor; tests swap them for fakes
 // that return synthetic result batches, optionally dispatching by SQL text.
 var (
-	runSql          = sqlexec.RunSql
-	runStreamingSql = sqlexec.RunStreamingSql
+	runSql           = sqlexec.RunSql
+	runStreamingSql  = sqlexec.RunStreamingSql
+	runSqlAutoCommit = sqlexec.RunSqlAutoCommit
 )
 
 // SubIndexId is the index_id for the i-th tag=0 base sub-index of a build
@@ -1020,12 +1021,12 @@ func QueryGeneration(ctx context.Context, cnUUID string, accountID uint32, cfg T
 		}
 	}()
 	tsSQL, tailSQL := StaleGenSqls(cfg)
-	res, err := sqlexec.RunSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tsSQL)
+	res, err := runSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tsSQL)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	ts = consumeScalarInt64(res)
-	res, err = sqlexec.RunSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tailSQL)
+	res, err = runSqlAutoCommit(ctx, cnUUID, accountID, cfg.DbName, tailSQL)
 	if err != nil {
 		return 0, 0, 0, err
 	}

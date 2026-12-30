@@ -16,10 +16,12 @@ package hnsw
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -409,8 +411,8 @@ func TestHnswSyncNextTimestampMonotonic(t *testing.T) {
 }
 
 // TestHnswSearchIsStaleQueryError covers the IsStale query path: with a captured generation but
-// an unresolvable CN service, queryHnswGeneration errors, and IsStale treats a query error as
-// stale (so a dropped/rebuilt index's dead cache entry is reclaimed) while surfacing the error.
+// an unresolvable CN service, queryHnswGeneration errors, and IsStale treats that transient error
+// as non-stale so a brief CN/TN blip does not trigger a reload storm — while surfacing the error.
 func TestHnswSearchIsStaleQueryError(t *testing.T) {
 	s := &HnswSearch[float32]{
 		genValid: true,
@@ -419,6 +421,115 @@ func TestHnswSearchIsStaleQueryError(t *testing.T) {
 	}
 	stale, err := s.IsStale()
 	require.Error(t, err)
+	require.False(t, stale)
+}
+
+func TestHnswSearchIsStaleErrorClassification(t *testing.T) {
+	old := runSqlAutoCommit
+	defer func() { runSqlAutoCommit = old }()
+
+	noSuchTbl := moerr.NewNoSuchTableNoCtx("db", "m")
+	badDB := moerr.NewBadDBNoCtx("db")
+	rpcTimeout := moerr.NewRPCTimeoutNoCtx()
+
+	cases := []struct {
+		name      string
+		queryErr  error
+		wantStale bool
+	}{
+		{name: "no_such_table", queryErr: noSuchTbl, wantStale: true},
+		{name: "joined_no_such_table", queryErr: errors.Join(noSuchTbl, nil), wantStale: true},
+		{name: "wrapped_no_such_table", queryErr: fmt.Errorf("lookup: %w", noSuchTbl), wantStale: true},
+		{name: "bad_db_excluded", queryErr: badDB, wantStale: false},
+		{name: "rpc_timeout", queryErr: rpcTimeout, wantStale: false},
+		{name: "joined_rpc_timeout", queryErr: errors.Join(rpcTimeout, nil), wantStale: false},
+		{name: "deadline_exceeded", queryErr: context.DeadlineExceeded, wantStale: false},
+		{name: "internal_error", queryErr: moerr.NewInternalErrorNoCtx("transient"), wantStale: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runSqlAutoCommit = func(_ context.Context, _ string, _ uint32, _, _ string) (executor.Result, error) {
+				return executor.Result{}, tc.queryErr
+			}
+			s := &HnswSearch[float32]{
+				genValid: true,
+				cnUUID:   "cn-1",
+				Tblcfg:   vectorindex.IndexTableConfig{DbName: "db", MetadataTable: "m", IndexTable: "s"},
+			}
+			stale, err := s.IsStale()
+			require.Error(t, err)
+			require.Equal(t, tc.wantStale, stale)
+		})
+	}
+}
+
+func TestHnswSearchIsStaleConcurrentWithLoadAndReuseReset(t *testing.T) {
+	oldRun := runSql
+	oldAuto := runSqlAutoCommit
+	defer func() {
+		runSql = oldRun
+		runSqlAutoCommit = oldAuto
+	}()
+
+	rpcTimeout := moerr.NewRPCTimeoutNoCtx()
+	runSqlAutoCommit = func(_ context.Context, _ string, _ uint32, _, _ string) (executor.Result, error) {
+		return executor.Result{}, rpcTimeout
+	}
+
+	proc := testutil.NewProc(t)
+	mp := proc.Mp()
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	var failGen atomic.Bool
+	runSql = func(_ *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+		if strings.Contains(sql, "SELECT checksum") {
+			if failGen.Load() {
+				return executor.Result{}, rpcTimeout
+			}
+			return genChecksumResult(t, mp, "aaa"), nil
+		}
+		return executor.Result{}, nil // empty metadata -> zero models
+	}
+
+	s := NewHnswSearch[float32](
+		vectorindex.IndexConfig{},
+		vectorindex.IndexTableConfig{DbName: "db", MetadataTable: "m", IndexTable: "s"},
+	)
+	require.NoError(t, s.Load(sqlproc))
+	require.True(t, s.genValid)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			stale, err := s.IsStale()
+			if err != nil {
+				require.False(t, stale)
+			} else {
+				require.True(t, stale)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			failGen.Store(i%2 == 1)
+			require.NoError(t, s.Load(sqlproc))
+		}
+	}()
+	wg.Wait()
+
+	// Verify reload reuse resets stale genValid when generation capture fails.
+	failGen.Store(false)
+	require.NoError(t, s.Load(sqlproc))
+	require.True(t, s.genValid)
+
+	failGen.Store(true)
+	require.NoError(t, s.Load(sqlproc))
+	require.False(t, s.genValid)
+	stale, err := s.IsStale()
+	require.NoError(t, err)
 	require.True(t, stale)
 }
 
