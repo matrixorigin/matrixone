@@ -150,6 +150,7 @@ select json_schema_validation_report('{"minimum":5,"exclusiveMinimum":"5"}', '5'
 drop table if exists json_schema_draft4_rows;
 create table json_schema_draft4_rows (id int primary key, s varchar(1024), d json);
 insert into json_schema_draft4_rows values (1, '{"format":"email"}', '"not-an-email"'), (2, '{"type":"integer","minimum":5}', '2');
+insert into json_schema_draft4_rows values (3, '{"enum":[9007199254740993]}', '9007199254740992'), (4, '{"enum":[9007199254740993]}', '9007199254740993'), (5, '{"uniqueItems":true}', '[9007199254740992,9007199254740993]'), (6, '{"uniqueItems":true}', '[9007199254740993,9007199254740993]'), (7, '{"type":"bogus"}', '1'), (8, '{"pattern":"(?=a)a"}', '"bb"'), (9, '{"pattern":"^(?!a)z$"}', '"z"'), (10, '{"patternProperties":{"^(?=a).*":{"type":"integer"}}}', '{"abc":1,"def":"ok"}');
 select id, json_schema_valid(s, d), json_schema_validation_report(s, d) from json_schema_draft4_rows order by id;
 drop table json_schema_draft4_rows;
 
