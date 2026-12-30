@@ -1075,6 +1075,60 @@ func TestHnswSearchF64L2FilteredRanking(t *testing.T) {
 	}
 }
 
+func TestHnswSearchF64L2Cutoff(t *testing.T) {
+	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
+	f := scoreMembership(t, 1, 2)
+	for _, scale := range []float64{1, 0x1p-60} {
+		q, a, b := make([]float64, 32), make([]float64, 32), make([]float64, 32)
+		// Native lanes absorb the small squares into the last two terms.
+		// SQL ranks a first, even though its native score is larger.
+		a[0], a[1] = scale, scale*0x1p-12
+		for i := 0; i < 16; i++ {
+			b[i] = scale * 0x1p-27
+		}
+		b[16], b[17] = scale, scale*(0x1p-12-0x1p-41)
+		da, err := metric.L2DistanceSq(a, q)
+		require.NoError(t, err)
+		db, err := metric.L2DistanceSq(b, q)
+		require.NoError(t, err)
+		require.Less(t, da, db)
+		s := scoreTestSearch(t, usearch.F64, usearch.L2sq, [][]float64{a, b})
+		for _, rt := range []vectorindex.RuntimeConfig{
+			{},
+			{Membership: f, MembershipCount: 2, ExactThreshold: 2},
+			{Membership: f, MembershipCount: 2, Iterative: true},
+			{Membership: f, MembershipCount: 2, Iterative: true, ExactFallbackOnShortPage: true},
+		} {
+			for _, k := range []uint{1, 2} {
+				rt.Limit, rt.ResultLimit = k, k
+				for _, fn := range []string{metric.DistFn_L2sqDistance, metric.DistFn_L2Distance} {
+					rt.OrigFuncName = fn
+					keys, scores, err := s.Search(proc, q, rt)
+					require.NoError(t, err)
+					require.Equal(t, []int64{1, 2}[:k], keys)
+					want := []float64{da, db}
+					if fn == metric.DistFn_L2Distance {
+						for j := range want {
+							want[j] = metric.RoundDistanceToElemDomain(math.Sqrt(want[j]))
+						}
+					}
+					require.Equal(t, want[:k], scores)
+				}
+			}
+		}
+
+		// One extra candidate cannot cover a whole cluster at the cutoff.
+		// Include a second shard and an ineligible closer key.
+		members := scoreMembership(t, 1, 2, 3, 4, 5, 7)
+		multi := scoreTestSearch(t, usearch.F64, usearch.L2sq, [][]float64{b, b, b, b, a, q}, [][]float64{b})
+		rt := vectorindex.RuntimeConfig{Limit: 1, Membership: members, MembershipCount: 6, ExactThreshold: 6, OrigFuncName: metric.DistFn_L2sqDistance}
+		keys, scores, err := multi.Search(proc, q, rt)
+		require.NoError(t, err)
+		require.Equal(t, []int64{5}, keys)
+		require.Equal(t, []float64{da}, scores)
+	}
+}
+
 func TestHnswSearchWideSingleton(t *testing.T) {
 	proc := sqlexec.NewSqlProcess(testutil.NewProcess(t))
 	f := scoreMembership(t, -1, 0)

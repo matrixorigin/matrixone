@@ -1143,7 +1143,7 @@ func (idx *HnswModel[T]) Search(query []T, limit uint) (keys []usearch.Key, dist
 // membership and the index hold instead of traversing the graph: it reads the keys of a
 // cbitmap, sorted64 or paged bitmap membership, and tests every indexed key against a bloom.
 func (idx *HnswModel[T]) SearchWithMembership(query []T, limit uint, membership docfilter.MembershipFilter, exact bool) (keys []usearch.Key, distances []float32, err error) {
-	keys, scores, err := idx.searchShard(context.Background(), query, limit, membership, exact, false)
+	keys, scores, err := idx.searchShard(context.Background(), query, limit, limit, membership, exact, false)
 	return keys, scores.native, err
 }
 
@@ -1161,7 +1161,7 @@ func (s shardScores) at(i int) float64 {
 	return float64(s.native[i])
 }
 
-func (idx *HnswModel[T]) searchShard(ctx context.Context, query []T, limit uint, membership docfilter.MembershipFilter, exact, wide bool) (keys []usearch.Key, scores shardScores, err error) {
+func (idx *HnswModel[T]) searchShard(ctx context.Context, query []T, limit, count uint, membership docfilter.MembershipFilter, exact, wide bool) (keys []usearch.Key, scores shardScores, err error) {
 	if idx.Index == nil {
 		return nil, shardScores{}, moerr.NewInternalErrorNoCtx("usearch index is nil")
 	}
@@ -1204,7 +1204,7 @@ func (idx *HnswModel[T]) searchShard(ctx context.Context, query []T, limit uint,
 		if (kind == usearch.I8 || kind == usearch.U8) && !storedAsIs(query, kind, idx.Bounds) {
 			return nil, shardScores{}, moerr.NewInternalErrorNoCtx("wide hnsw scores require native byte storage")
 		}
-		keys, scores.wide, err = usearchex.FilteredSearch64(idx.Index, ptr, limit, membership, exact)
+		keys, scores.wide, err = usearchex.FilteredCandidates64(ctx, idx.Index, ptr, limit, count, membership, exact)
 	case membership == nil:
 		keys, scores.native, err = idx.Index.SearchUnsafe(ptr, limit)
 	default:
@@ -1220,9 +1220,8 @@ func (idx *HnswModel[T]) searchShard(ctx context.Context, query []T, limit uint,
 		keys[0] = ^usearch.Key(0)
 	}
 	if wide {
-		// Native ranking protects candidates before the shard limit. Recompute
-		// just the survivors with the scalar SQL kernel on this CPU, using
-		// the same stored operands that were used for the search.
+		// Rescore the entire cutoff group with this CPU's SQL kernel
+		// before the global heap enforces the requested limit.
 		if len(keys) != 0 && kind != usearch.I8 && kind != usearch.U8 {
 			op := metric.Metric_InnerProduct
 			if idx.Index.GetConfig().Metric == usearch.L2sq {

@@ -546,3 +546,31 @@ func TestGetVector(t *testing.T) {
 	require.ErrorContains(t, GetVector(idx, 8, out), "not found")
 	require.Error(t, GetVector(nil, 7, out))
 }
+
+func TestFilteredCandidates64L2Scan(t *testing.T) {
+	cfg := usearch.DefaultConfig(2)
+	cfg.Quantization, cfg.Metric = usearch.F64, usearch.L2sq
+	idx, err := usearch.NewIndex(cfg)
+	require.NoError(t, err)
+	defer idx.Destroy()
+	require.NoError(t, idx.Reserve(4))
+	for i, x := range []float64{1, math.Nextafter(1, 2), 3, 1e200} {
+		v := []float64{x, 0}
+		require.NoError(t, idx.AddUnsafe(usearch.Key(i+1), unsafe.Pointer(&v[0])))
+	}
+
+	// A nil membership with exact=true forces a scan instead of by-keys.
+	q := []float64{0, 0}
+	ptr := unsafe.Pointer(&q[0])
+	keys, _, err := FilteredCandidates64(t.Context(), idx, ptr, 1, 4, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, []usearch.Key{1, 2}, keys)
+	// Overflow of a discarded lookahead must not fail a valid top-k.
+	keys, _, err = FilteredCandidates64(t.Context(), idx, ptr, 3, 4, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, []usearch.Key{1, 2, 3}, keys)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = FilteredCandidates64(ctx, idx, ptr, 1, 4, nil, true)
+	require.ErrorIs(t, err, context.Canceled)
+}
