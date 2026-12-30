@@ -158,7 +158,8 @@ func (s *service) GetLockTableBind(
 	tableID uint64) (pb.LockTable, error) {
 	// Observation must not allocate a lock table or wait for its owner. A
 	// missing route is an unknown binding, not proof of a stable watermark.
-	l := s.tableGroups.get(group, tableID)
+	// It does not count as a use of the table either: the owner does not see it.
+	l := s.tableGroups.peek(group, tableID)
 	if l == nil {
 		return pb.LockTable{}, nil
 	}
