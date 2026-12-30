@@ -39,6 +39,7 @@ import (
 type objectDownload struct {
 	mu                sync.Mutex
 	parts             []downloadPart // the ranges of the object written at once, in order
+	lastWrite         time.Time      // last progress in any part of a file-backed download
 	began             chan struct{}  // closed once a part began
 	ended             bool           // no more bytes will be written
 	complete          bool           // every byte of the object was written
@@ -369,6 +370,9 @@ func (o *objectDownload) advance(part int, n int64) {
 
 func (o *objectDownload) advanceLocked(part int, n int64) {
 	o.parts[part].written += n
+	if !o.memory && n > 0 {
+		o.lastWrite = time.Now()
+	}
 	if len(o.waiters) > 0 {
 		o.wakeLocked()
 	}

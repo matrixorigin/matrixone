@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
@@ -347,6 +348,63 @@ func TestWholeDownloadLeaderNoRoom(t *testing.T) {
 				return running[foregroundRequest] == 0 && !fs.diskCache.fillsUnderWay("object")
 			}, 5*time.Second, time.Millisecond)
 			require.Equal(t, fs.server.backgroundMax, fillsRunning(fs.server))
+		})
+	}
+}
+
+// Without a background slot the initiating read owns the download until
+// it finishes or stalls. Keep writing past the original byte deadline.
+func TestWholeDownloadLeaderNoRoomProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset int64
+		stall  bool
+	}{
+		{"already captured", 4096, false},
+		{"missing", 6 << 20, false},
+		{"progress then stall", 6 << 20, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fs, storage, data := newDownloadContractFS(t)
+				for fs.server.takeFill(0) {
+					defer fs.server.endFill()
+				}
+				latency := time.Duration(rangeReadCosts.get().latency * float64(time.Second))
+				budget := max(time.Second, latency+200*time.Millisecond)
+				done := storage.readAsync(fs, tc.offset, 17)
+				// Advance by less than one idle budget per buffer, but more
+				// than two in total. Drain each write before the next tick.
+				tick := time.NewTicker(budget * 3 / 5)
+				defer tick.Stop()
+				for range 4 {
+					<-tick.C
+					synctest.Wait()
+					select {
+					case result := <-done:
+						t.Fatalf("read returned while the download was progressing: %v", result.err)
+					case storage.release <- struct{}{}:
+					}
+				}
+				want := data[tc.offset : tc.offset+17]
+				if tc.stall {
+					synctest.Wait()
+					last := time.Now()
+					require.Equal(t, want, requireReturns(t, done))
+					require.Equal(t, budget, time.Since(last))
+					require.EqualValues(t, 17, storage.rangeBytes.Load())
+					synctest.Wait()
+					require.False(t, fs.diskCache.fillsUnderWay("object"))
+					return
+				}
+				close(storage.release)
+				require.Equal(t, want, requireReturns(t, done))
+				fs.FlushCache(t.Context())
+				require.FileExists(t, fs.diskCache.wholePath("object", int64(len(data))))
+				require.Equal(t, want, requireReturns(t, storage.readAsync(fs, tc.offset, 17)))
+				require.EqualValues(t, 1, storage.opens.Load())
+				require.Equal(t, fs.server.backgroundMax, fillsRunning(fs.server))
+			})
 		})
 	}
 }

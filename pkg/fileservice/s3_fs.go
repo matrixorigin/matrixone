@@ -2301,19 +2301,44 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	}()
 	var setErr error
 	setFinished := false
-	waitSet := func(ctx context.Context, wait *ReadWaitTracker) error {
-		if !setFinished {
-			start := wait.Start()
+	waitSet := func(ctx context.Context, wait *ReadWaitTracker, owned *objectDownload) error {
+		if setFinished {
+			return setErr
+		}
+		start := wait.Start()
+		defer wait.Stop(start)
+		// With no background slot, the initiating read must keep ownership
+		// of a progressing fill. Check progress only at expiry, so a stalled
+		// worker gets no extra budget and writes never have to reset a timer.
+		var timer *time.Timer
+		var expiry <-chan time.Time
+		var budget time.Duration
+		if owned != nil {
+			deadline := vector.downloadDeadline(owned, 0)
+			budget = deadline.Sub(vector.downloadWait.started)
+			timer = time.NewTimer(time.Until(deadline))
+			defer timer.Stop()
+			expiry = timer.C
+		}
+		for {
 			select {
-			case setErr = <-setDone:
-				setFinished = true
+			case err := <-setDone:
+				return err
 			case <-ctx.Done():
 				cancelFill()
-				setErr = ctx.Err()
+				return ctx.Err()
+			case <-expiry:
+				owned.mu.Lock()
+				left := budget - time.Since(owned.lastWrite)
+				owned.mu.Unlock()
+				if left > 0 {
+					timer.Reset(left)
+					continue
+				}
+				cancelFill()
+				return errSourceIdle
 			}
-			wait.Stop(start)
 		}
-		return setErr
 	}
 
 	var admitted admittedDownload
@@ -2335,7 +2360,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 		return sourceStopped(err) && ctx.Err() == nil
 	}
 	if admitted.download == nil {
-		if err := waitSet(ctx, wait); err != nil {
+		if err := waitSet(ctx, wait, nil); err != nil {
 			if stopped(err) {
 				return false, nil
 			}
@@ -2365,7 +2390,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	if (captured || vector.downloadTimedOut) && s.server.takeFill(0) {
 		stopCancelFill()
 		go func() {
-			_ = waitSet(context.Background(), nil)
+			_ = waitSet(context.Background(), nil, nil)
 			s.diskCache.endFill()
 		}()
 		if vector.downloadTimedOut {
@@ -2373,22 +2398,11 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 		}
 		return true, read.fillVector(ctx, s, file)
 	}
-	if vector.downloadTimedOut {
-		// Without a background slot the read cannot leave its own worker
-		// running. The worker owns cleanup and has a buffered result channel.
-		cancelFill()
-		return false, nil
+	var owned *objectDownload
+	if (captured || vector.downloadTimedOut || captureErr != nil) && admitted.fill.boundsReadWait(ctx, download) {
+		owned = download
 	}
-	// With no room for the tail, or an unreadable local file, waiting for
-	// the worker must not restart the byte budget. waitSet cancels our
-	// worker on expiry. Already captured bytes remain valid.
-	finishCtx := ctx
-	if (captured || captureErr != nil) && admitted.fill.boundsReadWait(ctx, download) {
-		var cancel context.CancelFunc
-		finishCtx, cancel = context.WithDeadline(ctx, vector.downloadDeadline(download, 0))
-		defer cancel()
-	}
-	setResult := waitSet(finishCtx, wait)
+	setResult := waitSet(ctx, wait, owned)
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
@@ -2402,6 +2416,11 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 		return true, setResult
 	}
 	if !captured {
+		// A fill that finished while we owned it can serve the missing
+		// bytes directly from our held file, even before publication.
+		if vector.downloadTimedOut && download.isComplete() {
+			vector.downloadTimedOut = false
+		}
 		captured, captureErr = read.capture(ctx, download, admitted.file, file)
 		if err := ctx.Err(); err != nil {
 			return true, err
