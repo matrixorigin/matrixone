@@ -977,7 +977,7 @@ func TestBackendLookupDetachesInactiveWithoutWaitingForCleanup(t *testing.T) {
 	}
 	resultC := make(chan lookupResult, 1)
 	go func() {
-		backend, _, err := c.getBackendForOperation("remote", false)
+		backend, _, err := c.getBackendForOperation("remote", false, nil)
 		resultC <- lookupResult{backend: backend, err: err}
 	}()
 
@@ -1039,7 +1039,7 @@ func TestBackendLookupDoesNotRescanHealthyPool(t *testing.T) {
 	c.mu.ops["remote"] = &op{}
 	c.mu.Unlock()
 
-	selected, _, err := c.getBackendForOperation("remote", false)
+	selected, _, err := c.getBackendForOperation("remote", false, nil)
 	require.NoError(t, err)
 	require.Same(t, backend, selected)
 	require.EqualValues(t, 1, backend.loads.Load(), "healthy lookup must keep the single-scan fast path")
