@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
@@ -985,15 +986,26 @@ type InheritedTableDefault struct {
 	// CREATE folds identifiers. COPY, LIKE, CLONE and partition creation
 	// must use the same spelling for every member of a renamed index.
 	IndexNames             map[string]string
-	LegacyTextColumns      map[string]bool // ALTER COPY only
+	TextColumns            map[string]planpb.Type
+	DatabaseTextDefaults   uint64
 	DefaultCharset         uint32
 	EnumUnsupportedDefault *planpb.EnumUnsupportedDefault
 }
 
 func NewInheritedTableDefault(table *planpb.TableDef) *InheritedTableDefault {
 	inherited := &InheritedTableDefault{
+		DatabaseTextDefaults:   table.FeatureFlag & features.DatabaseTextDefaults,
 		DefaultCharset:         table.DefaultCharset,
 		EnumUnsupportedDefault: table.EnumUnsupportedDefault,
+	}
+	// Replayed SQL alone cannot distinguish legacy selectors from defaults.
+	for _, col := range table.Cols {
+		if col != nil && types.T(col.Typ.Id).IsMySQLString() {
+			if inherited.TextColumns == nil {
+				inherited.TextColumns = make(map[string]planpb.Type)
+			}
+			inherited.TextColumns[col.Name] = col.Typ
+		}
 	}
 	for _, idx := range table.Indexes {
 		key := sqlcompat.ToLower(idx.IndexName)
@@ -4366,6 +4378,23 @@ type PartitionOption struct {
 	PartBy     *PartitionBy
 	SubPartBy  *PartitionBy
 	Partitions []*Partition
+}
+
+// HashKeyPartitionCount includes the implicit single partition when
+// both the count and the individual definitions are omitted.
+func (node *PartitionOption) HashKeyPartitionCount() uint64 {
+	if node.PartBy.Num != 0 {
+		return node.PartBy.Num
+	}
+	return max(1, uint64(len(node.Partitions)))
+}
+
+// HashKeyPartitionName returns the declared name or the implicit pN.
+func (node *PartitionOption) HashKeyPartitionName(i uint64) string {
+	if i < uint64(len(node.Partitions)) {
+		return string(node.Partitions[i].Name)
+	}
+	return fmt.Sprintf("p%d", i)
 }
 
 func (node *PartitionOption) Format(ctx *FmtCtx) {

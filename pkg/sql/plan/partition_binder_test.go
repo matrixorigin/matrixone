@@ -18,12 +18,44 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHashKeyPartitionDefinitions(t *testing.T) {
+	binder := newTestPartitionBinder()
+	defer binder.builder.compCtx.GetProcess().Free()
+	for _, tc := range []struct {
+		method string
+		count  int
+		errno  uint16
+	}{
+		{"hash(a)", 1, 0},
+		{"key(a) (partition aa,partition bb)", 2, 0},
+		{"hash(a) partitions 3 (partition aa,partition bb)", 0, moerr.ER_PARSE_ERROR},
+		{"key(a) (partition aa,partition Aa)", 0, moerr.ER_SAME_NAME_PARTITION},
+		{"hash(a) partitions 8193", 0, moerr.ER_TOO_MANY_PARTITIONS_ERROR},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), "create table t1(a int) partition by "+tc.method, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			defs, err := binder.buildPartitionDefs(t.Context(), stmt.(*tree.CreateTable).PartitionOption)
+			if tc.errno != 0 {
+				var sqlErr *moerr.Error
+				require.ErrorAs(t, err, &sqlErr)
+				require.Equal(t, tc.errno, sqlErr.MySQLCode())
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, defs.PartitionDefs, tc.count)
+		})
+	}
+}
 
 func TestBuildPartitionDefs(t *testing.T) {
 	ctx := context.Background()

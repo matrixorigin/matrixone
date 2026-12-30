@@ -907,12 +907,12 @@ func Test_BuiltIn_RegexpMatchTypeParser(t *testing.T) {
 		{"iiiiiiic", true, ""},
 		{"ccici", false, "i"},
 	} {
-		got, err := getPureMatchType(tc.input, tc.defaultCI)
+		got, err := getPureMatchType("regexp_like", tc.input, tc.defaultCI)
 		require.NoError(t, err, "%q defaultCI=%v", tc.input, tc.defaultCI)
 		require.Equal(t, tc.want, got, "%q defaultCI=%v", tc.input, tc.defaultCI)
 	}
 	for _, bad := range []string{"z", "x", "ix", "invalid"} {
-		_, err := getPureMatchType(bad, false)
+		_, err := getPureMatchType("regexp_like", bad, false)
 		require.Error(t, err, bad)
 	}
 }
@@ -963,7 +963,7 @@ func Test_BuiltIn_RegexpInstrMatchType(t *testing.T) {
 		{name: "invalid_pattern", subject: "abc", pattern: "[", pos: 1, occ: 1, retOpt: 0, mt: "i", wantErr: true},
 		{name: "bad_pos_zero", subject: "abc", pattern: "a", pos: 0, occ: 1, retOpt: 0, mt: "i", wantErr: true},
 		{name: "bad_occurrence", subject: "abc", pattern: "a", pos: 1, occ: 0, retOpt: 0, mt: "i", wantErr: true},
-		{name: "bad_ret_option", subject: "abc", pattern: "a", pos: 1, occ: 1, retOpt: 2, mt: "i", wantErr: true},
+		{name: "nonzero_row_ret_option", subject: "abc", pattern: "a", pos: 1, occ: 1, retOpt: 2, mt: "i", want: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			subjNulls := []bool{tc.nullSubj}
@@ -2076,18 +2076,18 @@ func Test_BuiltIn_RegexpR3CRLFExtendedAndPrecedence(t *testing.T) {
 		err := runSubstr([]*vector.Vector{mkStr("abc", false), mkStr("[", false), mkI64(0), mkI64(1), mkStr("i", false)})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "missing closing ]")
-		require.NotContains(t, err.Error(), "Index out of bounds")
+		require.NotContains(t, err.Error(), "Incorrect parameters")
 
 		// 5-arg malformed pattern + bad occurrence -> unmatched bracket error (NOT Index out of bounds).
 		err = runSubstr([]*vector.Vector{mkStr("abc", false), mkStr("[", false), mkI64(1), mkI64(0), mkStr("i", false)})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "missing closing ]")
-		require.NotContains(t, err.Error(), "Index out of bounds")
+		require.NotContains(t, err.Error(), "Incorrect parameters")
 
 		// A bad position errors, while occurrence zero selects the first match.
 		err = runSubstr([]*vector.Vector{mkStr("abc", false), mkStr("abc", false), mkI64(0), mkI64(1), mkStr("i", false)})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "Index out of bounds")
+		require.EqualError(t, err, "Incorrect parameters in the call to native function 'regexp_substr'")
 
 		err = runSubstr([]*vector.Vector{mkStr("abc", false), mkStr("abc", false), mkI64(1), mkI64(0), mkStr("i", false)})
 		require.NoError(t, err)
@@ -2095,7 +2095,7 @@ func Test_BuiltIn_RegexpR3CRLFExtendedAndPrecedence(t *testing.T) {
 		// Legacy 4-arg control: invalid pos still precedes pattern compile.
 		err = runSubstr([]*vector.Vector{mkStr("abc", false), mkStr("[", false), mkI64(0), mkI64(1)})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "Index out of bounds")
+		require.EqualError(t, err, "Incorrect parameters in the call to native function 'regexp_substr'")
 
 		// 5-arg NULL match_type masks malformed pattern and invalid pos -> NULL, no error.
 		err = runSubstr([]*vector.Vector{mkStr("abc", false), mkStr("[", false), mkI64(0), mkI64(1), mkStr("", true)})
@@ -2730,8 +2730,11 @@ func TestRegexpArgumentWireDiagnostics(t *testing.T) {
 	check(err, 3685, "HY000")
 	_, err = op.regMap.regularReplace("abc", "abc", "x", 0, 1)
 	check(err, 1583, "42000")
-	_, err = getPureMatchType("4", false)
-	check(err, 1210, "HY000")
+	for _, name := range []string{"regexp_like", "regexp_instr", "regexp_substr", "regexp_replace"} {
+		_, err = getPureMatchType(name, "4", false)
+		check(err, 1210, "HY000")
+		require.EqualError(t, err, "Incorrect arguments to "+name)
+	}
 	found, value, err := op.regMap.regularSubstr("abc", "abc abc", 1, 0)
 	require.NoError(t, err)
 	require.True(t, found)

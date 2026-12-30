@@ -16,6 +16,8 @@ package taskservice
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"runtime"
 	"slices"
 	"sync"
@@ -306,10 +308,30 @@ func (r *taskRunner) Stop() error {
 	}
 
 	r.stopper.Stop()
+	// A paused CDC invocation returns but retains its attached routine for
+	// Resume. Its replacement Start can exit before the readers finish rollback.
+	r.daemonTasks.Lock()
+	retained := slices.Collect(maps.Values(r.daemonTasks.m))
+	r.daemonTasks.Unlock()
+	var drainErr error
+	for _, dt := range retained {
+		if dt.task.TaskType != task.TaskType_CreateCdc {
+			continue
+		}
+		waiter := taskDrainingRoutine(dt)
+		if waiter == nil {
+			continue
+		}
+		if err := waiter.CancelAndWait(context.Background()); err != nil {
+			drainErr = errors.Join(drainErr, err)
+			continue
+		}
+		r.removeDaemonTask(dt)
+	}
 	close(r.waitTasksC)
 	close(r.parallelismC)
 	close(r.doneC)
-	return nil
+	return drainErr
 }
 
 func (r *taskRunner) Parallelism() int {
@@ -508,11 +530,11 @@ func (r *taskRunner) run(rt runningTask) {
 		}()
 
 		if executor, err := r.getExecutor(rt.task.Metadata.Executor); err != nil {
-			r.taskExecResult(rt, err, false)
+			r.taskExecResult(ctx, rt, err, false)
 		} else if err := executor(rt.ctx, &rt.task); err != nil {
-			r.taskExecResult(rt, err, true)
+			r.taskExecResult(ctx, rt, err, true)
 		} else {
-			r.taskExecResult(rt, nil, false)
+			r.taskExecResult(ctx, rt, nil, false)
 		}
 	})
 	if err != nil {
@@ -520,7 +542,7 @@ func (r *taskRunner) run(rt runningTask) {
 	}
 }
 
-func (r *taskRunner) taskExecResult(rt runningTask, err error, mayRetry bool) {
+func (r *taskRunner) taskExecResult(ctx context.Context, rt runningTask, err error, mayRetry bool) {
 	if err == nil {
 		rt.task.ExecuteResult = &task.ExecuteResult{
 			Code: task.ResultCode_Success,
@@ -545,12 +567,12 @@ func (r *taskRunner) taskExecResult(rt runningTask, err error, mayRetry bool) {
 		}
 		return
 	}
-	r.addDoneTask(rt)
-}
-
-func (r *taskRunner) addDoneTask(rt runningTask) {
 	r.releaseParallel()
-	r.doneC <- rt
+	// The completion worker can exit before an executor returns during Stop.
+	select {
+	case r.doneC <- rt:
+	case <-ctx.Done():
+	}
 }
 
 func (r *taskRunner) addRetryTask(task runningTask) bool {

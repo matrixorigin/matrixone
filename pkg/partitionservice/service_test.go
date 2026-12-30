@@ -140,6 +140,27 @@ func TestDropPartitions(t *testing.T) {
 	)
 }
 
+func TestHashKeyPartitionMetadataUsesDeclaredNames(t *testing.T) {
+	for _, method := range []string{"hash", "key", "linear hash", "linear key"} {
+		t.Run(method, func(t *testing.T) {
+			svc := &Service{}
+			def := newTestTablePartitionDefine(1, []string{"a"}, []types.T{types.T_int32}, 2, partition.PartitionMethod_Hash)
+			def.Name = "src"
+			stmt := getCreateTableStatement(t, "create table src(a int) partition by "+method+"(a) (partition east,partition west)")
+			defer stmt.Free()
+			meta, err := svc.getMetadata(def, stmt.PartitionOption)
+			require.NoError(t, err)
+			require.Len(t, meta.Partitions, 2)
+			for i, name := range []string{"east", "west"} {
+				require.Equal(t, name, meta.Partitions[i].Name)
+				require.Equal(t, GetPartitionTableName("src", name), meta.Partitions[i].PartitionTableName)
+				require.Equal(t, uint32(i), meta.Partitions[i].Position)
+				require.Same(t, def.Partition.PartitionDefs[i].Def, meta.Partitions[i].Expr)
+			}
+		})
+	}
+}
+
 func TestTruncatePartitions(t *testing.T) {
 	runTestPartitionServiceTest(
 		func(
@@ -148,7 +169,11 @@ func TestTruncatePartitions(t *testing.T) {
 			s *Service,
 			store PartitionStorage,
 		) {
-			require.Error(t, s.TruncatePartitions(ctx, 1, nil, txnOp))
+			err := s.TruncatePartitions(ctx, 1, nil, txnOp)
+			var sqlErr *moerr.Error
+			require.ErrorAs(t, err, &sqlErr)
+			require.Equal(t, moerr.ER_PARTITION_MGMT_ON_NONPARTITIONED, sqlErr.MySQLCode())
+			require.Equal(t, "HY000", sqlErr.SqlState())
 		},
 	)
 }

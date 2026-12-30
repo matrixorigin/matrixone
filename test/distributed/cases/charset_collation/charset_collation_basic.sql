@@ -362,7 +362,7 @@ JOIN t_join2_bin t2 ON t1.name = t2.name
 ORDER BY t1.id;
 
 -- @case
--- @desc: Test UNION with different collations
+-- @desc: Test case-insensitive UNION deduplication and UNION ALL preservation
 -- @label:bvt
 CREATE TABLE t_union1_ci (
     name VARCHAR(100)
@@ -372,18 +372,27 @@ CREATE TABLE t_union2_ci (
     name VARCHAR(100)
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
 
-INSERT INTO t_union1_ci VALUES ('Apple'), ('Banana');
-INSERT INTO t_union2_ci VALUES ('apple'), ('Cherry');
+INSERT INTO t_union1_ci VALUES ('ApPle'), ('Banana');
+INSERT INTO t_union2_ci VALUES ('aPple'), ('Cherry');
 
-SELECT name FROM t_union1_ci
-UNION
-SELECT name FROM t_union2_ci
-ORDER BY name;
+-- Deduplicate the original values. Either spelling may arrive first, but
+-- the representative must be an input value, not a normalized hash key.
+SELECT LOWER(name) AS folded,
+       IF(HEX(name) IN (HEX('ApPle'), HEX('aPple'), HEX('Banana'), HEX('Cherry')), 1, 0) AS is_original
+FROM (
+    SELECT name FROM t_union1_ci
+    UNION
+    SELECT name FROM t_union2_ci
+) AS u
+ORDER BY folded;
 
-SELECT name FROM t_union1_ci
-UNION ALL
-SELECT name FROM t_union2_ci
-ORDER BY name;
+-- Use byte order to distinguish case-equivalent rows in the control.
+SELECT name FROM (
+    SELECT name FROM t_union1_ci
+    UNION ALL
+    SELECT name FROM t_union2_ci
+) AS u
+ORDER BY HEX(name);
 
 -- @case
 -- @desc: Test string functions with different charsets
@@ -652,9 +661,15 @@ SELECT HEX(added) AS payload_hex FROM t_inplace_charset;
 -- @case
 -- @desc: COPY must preserve raw unique key identity in UPDATE and DELETE
 -- @label:bvt
+CREATE TABLE t_ci_weighted (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL, UNIQUE KEY uk(k));
+INSERT INTO t_ci_weighted VALUES (1, 'AbC'), (2, 'abc');
+INSERT INTO t_ci_weighted VALUES (1, 'AbC');
+ALTER TABLE t_ci_weighted ADD COLUMN extra INT;
+SELECT id FROM t_ci_weighted WHERE k = 'abc ' ORDER BY id;
+-- Undeclared text retains the legacy bytewise unique-key control.
 CREATE TABLE t_ci_raw (
     id INT PRIMARY KEY,
-    k VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL,
+    k VARCHAR(32) NOT NULL,
     v INT,
     UNIQUE KEY uk(k)
 );

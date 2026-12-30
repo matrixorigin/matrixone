@@ -1046,7 +1046,7 @@ func (b *baseBinder) bindScalarNotBetween(r *tree.RangeCond, depth int32) (*Expr
 		}
 		args[i] = arg
 	}
-	if hasRangeCollation(args) {
+	if useCollatedRange(args, b.ctx) {
 		rng, err := b.bindFuncWithArgs("between", operands, depth, false, false, args)
 		if err != nil {
 			return nil, err
@@ -1985,12 +1985,7 @@ func (b *baseBinder) numericScalarStatementOutputs(
 					continue
 				}
 			}
-			col := ""
-			if selectExpr.As != nil && !selectExpr.As.Empty() {
-				col = sqlcompat.ToLower(selectExpr.As.Origin())
-			} else if name, ok := selectExpr.Expr.(*tree.UnresolvedName); ok {
-				col = sqlcompat.ToLower(name.ColName())
-			}
+			_, heading := scalarSelectExpr(selectExpr)
 			scan, err := b.numericAstTypesInternal(
 				selectExpr.Expr,
 				depth,
@@ -2001,7 +1996,7 @@ func (b *baseBinder) numericScalarStatementOutputs(
 			if err != nil {
 				return nil, nil, false, err
 			}
-			cols = append(cols, col)
+			cols = append(cols, sqlcompat.ToLower(heading))
 			scans = append(scans, scan)
 		}
 		return cols, scans, true, nil
@@ -2238,6 +2233,55 @@ func isNumericContextFunction(name string) bool {
 	default:
 		return false
 	}
+}
+
+// dateFallbackType keeps a selected non-NULL fallback from being parsed as a
+// DATE. Only conditional value arms participate, never predicates or UNION.
+func dateFallbackType(name string, args []*Expr, typs []types.Type) (types.Type, bool) {
+	switch name {
+	case "coalesce", "case", "if", "iff":
+	default:
+		return types.Type{}, false
+	}
+	var hasDate bool
+	var domain types.T
+	width := int32(len("2006-01-02"))
+	for _, i := range controlFlowValueIndexes(name, len(args)) {
+		t := typs[i]
+		switch t.Oid {
+		case types.T_date:
+			hasDate = true
+			continue
+		case types.T_any:
+			if !args[i].GetLit().GetIsnull() {
+				return types.Type{}, false
+			}
+			continue
+		case types.T_varbinary:
+		case types.T_char, types.T_varchar:
+			// Text COALESCE already has its own conversion rules.
+			if name == "coalesce" || t.Charset == types.CharsetBinary || args[i].GetLit().GetIsBin() {
+				return types.Type{}, false
+			}
+			t.Oid = types.T_varchar
+		default:
+			return types.Type{}, false
+		}
+		// A zero-width expression may have an unknown bound. Only an
+		// actual empty literal can safely contribute zero bytes.
+		if t.Width < 0 || t.Width > types.MaxVarBinaryLen || (t.Width == 0 && args[i].GetLit() == nil) {
+			return types.Type{}, false
+		}
+		if domain != types.T_any && domain != t.Oid {
+			return types.Type{}, false
+		}
+		domain = t.Oid
+		width = max(width, t.Width)
+	}
+	if !hasDate || domain == types.T_any {
+		return types.Type{}, false
+	}
+	return types.New(domain, width, 0), true
 }
 
 // controlFlowValueIndexes identifies the arguments that can become the
@@ -4069,7 +4113,7 @@ func (b *baseBinder) bindFuncWithArgs(
 		// the unsigned magnitude until validation so a large literal cannot wrap.
 		if len(astArgs) == 5 || len(astArgs) == 6 {
 			if n, negative, ok := integerLiteralMagnitude(astArgs[4]); ok && (n.B0_63 > 1 || (negative && n.B0_63 != 0)) {
-				return nil, moerr.NewWrongArguments(b.GetContext(), name)
+				return nil, moerr.NewRegexpReturnOptionError(b.GetContext())
 			}
 		}
 	case "nullif":
@@ -4084,7 +4128,7 @@ func (b *baseBinder) bindFuncWithArgs(
 		name = "case"
 
 	case "ifnull":
-		// rewrite 'ifnull(expr1, expr2)' to 'case when isnull(expr1) then expr2 else null'
+		// rewrite 'ifnull(expr1, expr2)' to 'case when isnull(expr1) then expr2 else expr1'
 		if len(astArgs) != 2 {
 			return nil, moerr.NewInvalidArg(b.GetContext(), "ifnull function need two args", len(astArgs))
 		}
@@ -4195,6 +4239,18 @@ func (b *baseBinder) bindFuncWithArgs(
 			)
 		}
 		for idx, arg := range astArgs {
+			// The CASE lowering of IFNULL binds its source twice. Reuse the
+			// first binding via COALESCE when repeating it could execute a
+			// subquery or a volatile call twice, including inside a UDF argument.
+			if isIfNull && idx == 2 {
+				cond := args[0].GetF()
+				if cond.GetFunc().GetObjName() == "isnull" && exprMayChangeWhenRepeated(cond.Args[0]) {
+					name, isIfNull = "coalesce", false
+					args = []*Expr{cond.Args[0], args[1]}
+					astArgs = []tree.Expr{astArgs[2], astArgs[1]}
+					break
+				}
+			}
 			paramType := b.numericParamType
 			subqueryTarget := b.numericSubqueryTarget
 			if paramType != nil && numericFunctionHasSelectiveContext(name) &&
@@ -4274,7 +4330,7 @@ func (b *baseBinder) bindFuncWithArgs(
 	// Reuse the integer conversion for signed, decimal and quoted constants.
 	if name == "regexp_instr" && (len(args) == 5 || len(args) == 6) {
 		if option, null, ok := resolveDecimalRoundingDigits(b.GetContext(), args[4], b.builder); ok && !null && option != 0 && option != 1 {
-			return nil, moerr.NewWrongArguments(b.GetContext(), name)
+			return nil, moerr.NewRegexpReturnOptionError(b.GetContext())
 		}
 	}
 	b.bindEnumVariableTypes(args)
@@ -4757,6 +4813,20 @@ func bindFuncExprImplUdf(
 
 	switch udf.Language {
 	case string(tree.SQL):
+		// Expansion or a later rewrite can remove an argument entirely.
+		// Authorize its sources independently of runtime demand.
+		if b.builder != nil {
+			for _, arg := range boundArgs {
+				if err := visitPlanExprTree(arg, func(e *plan.Expr) error {
+					if sub := e.GetSub(); sub != nil {
+						return b.builder.retainZeroScalarAuthorizationSources(sub.NodeId, false)
+					}
+					return nil
+				}); err != nil {
+					return nil, err
+				}
+			}
+		}
 		parserSQLMode := "PIPES_AS_CONCAT"
 		if udf.SQLMode != nil {
 			parserSQLMode = *udf.SQLMode
@@ -4817,7 +4887,7 @@ func bindFuncExprImplUdf(
 				return nil, err
 			}
 		}
-		return expr, nil
+		return b.evaluateUnusedSQLUDFArgs(boundArgs, udfArgs, expr)
 	case string(tree.PYTHON):
 		expr, err := b.bindPythonUdf(udf, astArgs, depth)
 		if err != nil {
@@ -4827,6 +4897,70 @@ func bindFuncExprImplUdf(
 	default:
 		return nil, moerr.NewInvalidArg(b.GetContext(), "function language", udf.Language)
 	}
+}
+
+// Use a single searched CASE so neither the body nor an omitted argument
+// is duplicated. IS NULL is total, so its IS NOT NULL test demands the
+// expression without suppressing the body for NULL or an empty scalar.
+func (b *baseBinder) evaluateUnusedSQLUDFArgs(args []*plan.Expr, markers map[string]*plan.Expr, body *plan.Expr) (*plan.Expr, error) {
+	if len(markers) == len(args) {
+		return body, nil
+	}
+	used := make(map[*plan.Expr]struct{}, len(markers))
+	for _, arg := range markers {
+		used[arg] = struct{}{}
+	}
+	var guard *plan.Expr
+	for _, arg := range args {
+		if _, ok := used[arg]; ok || arg.GetLit() != nil || arg.GetCol() != nil || arg.GetCorr() != nil || arg.GetP() != nil {
+			continue
+		}
+		test, err := BindFuncExprImplByPlanExpr(b.GetContext(), "isnull", []*plan.Expr{arg})
+		if err != nil {
+			return nil, err
+		}
+		test, err = BindFuncExprImplByPlanExpr(b.GetContext(), "isnotnull", []*plan.Expr{test})
+		if err != nil {
+			return nil, err
+		}
+		if guard == nil {
+			guard = test
+		} else {
+			guard, err = BindFuncExprImplByPlanExpr(b.GetContext(), "and", []*plan.Expr{guard, test})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if guard == nil {
+		return body, nil
+	}
+	// There is only one possible value. General CASE reconciliation
+	// can change its type or reject it (for example a vector result).
+	switch types.T(body.Typ.Id) {
+	case types.T_any:
+		// A bare NULL has no physical type. Use the same type as an
+		// all-NULL conditional, without changing the caller's expression.
+		body = DeepCopyExpr(body)
+		body.Typ.Id = int32(types.T_text)
+	case types.T_tuple, types.T_interval:
+		return nil, moerr.NewInvalidInput(b.GetContext(), "SQL UDF body must return a scalar value")
+	}
+	return &plan.Expr{
+		Typ: body.Typ,
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func: getFunctionObjRef(function.SQLUDFGuardID, "case"),
+			Args: []*plan.Expr{guard, body},
+		}},
+	}, nil
+}
+
+// Only inspect the unwrapped body for metadata. Execution still needs the guard.
+func sqlUDFGuardBody(expr *plan.Expr) *plan.Expr {
+	for expr.GetF().GetFunc().GetObj() == function.SQLUDFGuardID && len(expr.GetF().Args) == 2 {
+		expr = expr.GetF().Args[1]
+	}
+	return expr
 }
 
 // expandSQLUdfArguments replaces each $n parameter with an identifier that is
@@ -5986,6 +6120,24 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
+	collationArgs := args
+	dateTarget, dateFallback := dateFallbackType(name, args, argsType)
+	if dateFallback && ctx.Value(legacyDateFallbackBindingKey{}) == true {
+		dateFallback = false
+	}
+	if dateFallback {
+		// The implicit DATE cast must not outrank the original text column.
+		args = slices.Clone(args)
+		for _, i := range controlFlowValueIndexes(name, len(args)) {
+			if argsType[i].Oid == types.T_date {
+				cast, err := appendCastBeforeExpr(ctx, args[i], makePlan2Type(&dateTarget))
+				if err != nil {
+					return nil, err
+				}
+				args[i], argsType[i] = cast, dateTarget
+			}
+		}
+	}
 	var normalizedTemporal bool
 	legacyTemporal, _ := ctx.Value(legacyTemporalComparisonBindingKey{}).(bool)
 	if legacyTemporal {
@@ -6108,7 +6260,7 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 	adjustControlFlowStringMetadata(name, args, argsType, &returnType)
 	// Resolve the logical result before overload casts can promote a
 	// literal or NULL to the precedence of a user-written CAST.
-	resultCollation, hasCollation := bindCtx.stringResultCollation(name, args, returnType.Oid)
+	resultCollation, hasCollation := bindCtx.stringResultCollation(name, collationArgs, returnType.Oid)
 
 	// Optimization: avoid casting columns in comparisons to preserve index usage
 	switch name {
@@ -6314,7 +6466,7 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 		// IsBin. They are integral seconds, so they retain TIME(0) metadata even
 		// though the VARCHAR seconds overload normally advertises TIME(6).
 		if len(args) == 3 {
-			if literal := args[2].GetLit(); literal != nil && literal.IsBin {
+			if literal := sqlUDFGuardBody(args[2]).GetLit(); literal != nil && literal.IsBin {
 				returnType.Scale = 0
 			}
 		}
@@ -6479,6 +6631,11 @@ func bindFuncExprImplByPlanExprWithProc(ctx context.Context, proc *process.Proce
 			},
 		},
 		Typ: Typ,
+	}
+	// On 4.2 binary COALESCE uses the BLOB overload. Keep the bounded
+	// VARBINARY result for materialized columns without adding an overload.
+	if dateFallback && name == "coalesce" && returnType.Oid == types.T_blob {
+		return appendCastBeforeExpr(ctx, expr, makePlan2Type(&dateTarget))
 	}
 	if impossibleCol != nil {
 		return bindImpossibleKey(ctx, bindCtx, expr, impossibleCol)

@@ -240,6 +240,33 @@ func TestTruncatePartitionPreservesMetadataAndDropDatabase(t *testing.T) {
 			e.assertDatabaseDropped()
 		})
 
+		runCase("named_partition_replay", "named_part_replay", func(e *truncatePartitionSubtestEnv) {
+			e.exec("CREATE DATABASE " + e.dbName)
+			e.exec("USE " + e.dbName)
+			e.exec("CREATE TABLE src (id INT PRIMARY KEY) PARTITION BY KEY(id) (PARTITION `east's`, PARTITION `west``side`)")
+			e.exec("INSERT INTO src VALUES (1), (2)")
+			e.exec("CREATE TABLE copy_src LIKE src")
+			e.exec("RENAME TABLE copy_src TO dst")
+			e.exec("ALTER TABLE src ADD COLUMN v INT, ALGORITHM=COPY")
+			for _, table := range []string{"src", "dst"} {
+				got := e.queryStrings("SELECT partition_name FROM information_schema.partitions WHERE table_schema=? AND table_name=? ORDER BY partition_ordinal_position", e.dbName, table)
+				require.Equal(e.t, []string{"east's", "west`side"}, got, table)
+				var name, ddl string
+				require.NoError(e.t, e.requireConn().QueryRowContext(e.ctx, "SHOW CREATE TABLE "+table).Scan(&name, &ddl))
+				require.Contains(e.t, ddl, "partition `east's`, partition `west``side`")
+			}
+			require.Equal(e.t, []string{"1", "2"}, e.queryStrings("SELECT cast(id as char) FROM src ORDER BY id"))
+			e.exec("ALTER TABLE src TRUNCATE PARTITION `east's`, `west``side`")
+			require.Empty(e.t, e.queryStrings("SELECT cast(id as char) FROM src"))
+			e.exec("DROP TABLE dst, src")
+
+			e.exec("CREATE TABLE implicit_src (id INT) PARTITION BY HASH(id) PARTITIONS 2")
+			e.exec("CREATE TABLE implicit_dst LIKE implicit_src")
+			got := e.queryStrings("SELECT partition_name FROM information_schema.partitions WHERE table_schema=? AND table_name='implicit_dst' ORDER BY partition_ordinal_position", e.dbName)
+			require.Equal(e.t, []string{"p0", "p1"}, got)
+			e.exec("DROP TABLE implicit_dst, implicit_src")
+		})
+
 		runCase("hash_partition_indexes_repeated_and_all", "trunc_part_hash_db", func(e *truncatePartitionSubtestEnv) {
 			e.exec("CREATE DATABASE " + e.dbName)
 			e.exec("USE " + e.dbName)

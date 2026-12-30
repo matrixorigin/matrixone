@@ -803,174 +803,97 @@ func TestLockNeedUpgrade(t *testing.T) {
 }
 
 func TestIssue19551(t *testing.T) {
-	embed.RunBaseClusterTests(t,
-		func(c embed.Cluster) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*1000)
-			defer cancel()
+	// This test exercises commit-driven recovery. A periodic keep-bind can
+	// independently resume the CN and fence both transactions by source epoch.
+	// Keep renewal and expiry outside this test without changing the shared CN.
+	c, err := embed.StartTestCluster(embed.WithCNCount(1), embed.WithPreStart(func(s embed.ServiceOperator) {
+		s.Adjust(func(cfg *embed.ServiceConfig) {
+			switch s.ServiceType() {
+			case metadata.ServiceType_CN:
+				cfg.CN.LockService.KeepBindDuration.Duration = time.Hour
+				cfg.CN.LockService.KeepBindTimeout.Duration = time.Hour
+			case metadata.ServiceType_TN:
+				cfg.TN_please_use_getTNServiceConfig.LockService.KeepBindTimeout.Duration = time.Hour
+			}
+		})
+	}))
+	if c != nil {
+		t.Cleanup(func() { require.NoError(t, c.Close()) })
+	}
+	require.NoError(t, err)
 
-			var allocator lockservice.LockTableAllocator
-			c.ForeachServices(
-				func(s embed.ServiceOperator) bool {
-					if s.ServiceType() != metadata.ServiceType_TN {
-						return true
-					}
+	var allocator lockservice.LockTableAllocator
+	c.ForeachServices(func(s embed.ServiceOperator) bool {
+		if s.ServiceType() != metadata.ServiceType_TN {
+			return true
+		}
+		allocator = s.RawService().(tnservice.Service).GetLockTableAllocator()
+		return false
+	})
+	require.NotNil(t, allocator)
+	cn, err := c.GetCNService(0)
+	require.NoError(t, err)
+	locks := lockservice.GetLockServiceByServiceID(cn.ServiceID())
+	sid := locks.GetServiceID()
+	stamps := locks.(lockservice.RecoveryStampProvider)
+	db := testutils.GetDatabaseName(t)
+	testutils.CreateTableAndWaitCNApplied(t, db, "t", "create table t (id int primary key, v int)", cn)
 
-					tn := s.RawService().(tnservice.Service)
-					allocator = tn.GetLockTableAllocator()
-					return false
-				},
-			)
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 0), time.Minute)
+	defer cancel()
+	svc := cn.RawService().(cnservice.Service)
+	exec := svc.GetSQLExecutor()
+	opts := executor.Options{}.WithDatabase(db)
+	beginInsert := func(id int) func() error {
+		t.Helper()
+		op, err := svc.GetTxnClient().New(ctx, timestamp.Timestamp{})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			if op != nil {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				require.NoError(t, op.Rollback(cleanup))
+			}
+		})
+		require.NoError(t, svc.GetEngine().New(ctx, op))
+		res, err := exec.Exec(ctx, fmt.Sprintf("insert into t values (%d, %d)", id, id), opts.WithTxn(op))
+		require.NoError(t, err)
+		res.Close()
+		return func() error {
+			err := op.Commit(ctx)
+			op = nil
+			return err
+		}
+	}
 
-			cn1, err := c.GetCNService(0)
-			require.NoError(t, err)
-			lockSID := lockservice.GetLockServiceByServiceID(cn1.ServiceID()).GetServiceID()
+	commitFirst := beginInsert(1)
+	commitSecond := beginInsert(2)
+	before := stamps.TxnRecoveryStamp(ctx, nil)
+	allocator.AddInvalidService(sid)
 
-			db := testutils.GetDatabaseName(t)
-			table := "t"
+	// A background commit can trigger the abort before the first commit.
+	err = commitFirst()
+	require.Truef(t, moerr.IsMoErrCode(err, moerr.ErrCannotCommitOnInvalidCN) ||
+		moerr.IsMoErrCode(err, moerr.ErrTxnClosed), "first commit: %v", err)
+	// TN clears the inactive marker before the Resume reply reaches CN.
+	// Wait for the new registration that a fresh transaction will use.
+	require.Eventually(t, func() bool {
+		return !allocator.HasInvalidService(sid) && stamps.TxnRecoveryStamp(ctx, nil).Epoch > before.Epoch
+	}, 30*time.Second, 10*time.Millisecond, "CN did not resume after aborting active transactions")
+	err = commitSecond()
+	require.Truef(t, moerr.IsMoErrCode(err, moerr.ErrTxnClosed), "second commit: %v", err)
 
-			testutils.CreateTableAndWaitCNApplied(
-				t,
-				db,
-				table,
-				"create table "+table+" (id int primary key, v int)",
-				cn1,
-			)
-
-			// workflow:
-			// start txn1, txn2 on cn1
-			// txn1, txn2 both do insert before CN is marked invalid
-			// mark cn1 invalid
-			// txn1 commits first, gets ErrCannotCommitOnInvalidCN, triggers markAllActiveTxnAborted
-			// wait abort active txn completed (service resume)
-			// txn2 commits, gets ErrTxnClosed (already marked aborted)
-			// start txn3 and commit will success
-			//
-			// Note: txn1 may also get ErrTxnClosed if a background task (e.g. mo_table_stats)
-			// commits while CN is invalid and triggers markAllActiveTxnAborted before txn1.
-
-			var wg sync.WaitGroup
-			wg.Add(2)
-
-			txn1StartedC := make(chan struct{})
-			txn2StartedC := make(chan struct{})
-			txn1InsertedC := make(chan struct{})
-			txn2InsertedC := make(chan struct{})
-			invalidMarkedC := make(chan struct{})
-			txn1CommittedC := make(chan struct{})
-
-			// txn1
-			exec := testutils.GetSQLExecutor(cn1)
-			go func() {
-				defer wg.Done()
-				defer close(txn1CommittedC)
-
-				err := exec.ExecTxn(
-					ctx,
-					func(txn executor.TxnExecutor) error {
-						close(txn1StartedC)
-
-						res, err := txn.Exec(
-							"insert into "+table+" values (1, 1)",
-							executor.StatementOption{},
-						)
-						if err != nil {
-							return err
-						}
-						res.Close()
-
-						close(txn1InsertedC)
-						// wait until CN is marked invalid, then return to trigger commit
-						<-invalidMarkedC
-						return nil
-					},
-					executor.Options{}.WithDatabase(db),
-				)
-				require.Error(t, err)
-				// txn1 gets ErrCannotCommitOnInvalidCN when its commit reaches TN validation.
-				// However, if a background task (e.g. mo_table_stats) commits while CN is invalid
-				// before txn1, it triggers markAllActiveTxnAborted first, marking txn1 as aborted,
-				// in which case txn1 gets ErrTxnClosed instead.
-				require.Truef(
-					t,
-					moerr.IsMoErrCode(err, moerr.ErrCannotCommitOnInvalidCN) ||
-						moerr.IsMoErrCode(err, moerr.ErrTxnClosed),
-					fmt.Sprintf("got: %v", err))
-			}()
-
-			go func() {
-				defer wg.Done()
-
-				err := exec.ExecTxn(
-					ctx,
-					func(txn executor.TxnExecutor) error {
-						close(txn2StartedC)
-
-						res, err := txn.Exec(
-							"insert into "+table+" values (2, 2)",
-							executor.StatementOption{},
-						)
-						if err != nil {
-							return err
-						}
-						res.Close()
-
-						close(txn2InsertedC)
-						// wait txn1 committed first, which triggers markAllActiveTxnAborted
-						<-txn1CommittedC
-
-						// wait service resume, which means markAllActiveTxnAborted + Resume completed
-						for {
-							if !allocator.HasInvalidService(lockSID) {
-								break
-							}
-							time.Sleep(time.Millisecond * 100)
-						}
-						return nil
-					},
-					executor.Options{}.WithDatabase(db),
-				)
-				require.Error(t, err)
-				require.Truef(
-					t,
-					moerr.IsMoErrCode(err, moerr.ErrTxnClosed),
-					fmt.Sprintf("got: %v", err))
-
-			}()
-
-			<-txn1StartedC
-			<-txn2StartedC
-			// wait both txns to finish insert before marking CN invalid,
-			// so that commit happens immediately after invalidMarkedC is closed,
-			// minimizing the window for background tasks to interfere.
-			<-txn1InsertedC
-			<-txn2InsertedC
-
-			// mark cn1 invalid
-			allocator.AddInvalidService(lockSID)
-			require.True(t, allocator.HasInvalidService(lockSID))
-			close(invalidMarkedC)
-			wg.Wait()
-
-			// service is resume, txn3 can commit ok
-			err = exec.ExecTxn(
-				ctx,
-				func(txn executor.TxnExecutor) error {
-					res, err := txn.Exec(
-						"insert into "+table+" values (3, 3)",
-						executor.StatementOption{},
-					)
-					if err != nil {
-						return err
-					}
-					res.Close()
-
-					return nil
-				},
-				executor.Options{}.WithDatabase(db),
-			)
-			require.NoError(t, err)
-		},
-	)
+	// Only the transaction started after recovery may publish its insert.
+	testutils.ExecSQL(t, db, cn, "insert into t values (3, 3)")
+	res, err := exec.Exec(ctx, "select id from t", opts)
+	require.NoError(t, err)
+	defer res.Close()
+	var ids []int32
+	res.ReadRows(func(_ int, cols []*vector.Vector) bool {
+		ids = append(ids, executor.GetFixedRows[int32](cols[0])...)
+		return true
+	})
+	require.Equal(t, []int32{3}, ids)
 }
 
 func TestSpeedupAbortAllTxn(t *testing.T) {

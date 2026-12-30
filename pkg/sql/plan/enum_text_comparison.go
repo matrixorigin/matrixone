@@ -320,8 +320,27 @@ func needsConnectionCollation(expr *Expr, rank uint32) bool {
 }
 
 func enumComparisonCollation(args []*Expr, bindCtx *BindContext) (stringCollation, bool) {
+	return resolveComparisonCollation(args, bindCtx, false)
+}
+
+func resolveComparisonCollation(args []*Expr, bindCtx *BindContext, allowImplicit bool) (stringCollation, bool) {
 	selected, found := stringComparisonCollation(args, bindCtx)
-	if !found || selected.identity != types.EnumCollationLegacy || bindCtx == nil || bindCtx.binder == nil {
+	// An unmarked CAST, column or variable is not a connection literal.
+	// Preserve its released comparison and plan-cache dependencies.
+	if !found && allowImplicit {
+		for _, arg := range args {
+			if list := arg.GetList(); list != nil {
+				for _, item := range list.List {
+					if !enumPlainTextLiteral(item) && !item.GetLit().GetIsnull() {
+						return selected, false
+					}
+				}
+			} else if !enumPlainTextLiteral(arg) && !arg.GetLit().GetIsnull() {
+				return selected, false
+			}
+		}
+	}
+	if (!found && !allowImplicit) || selected.identity != types.EnumCollationLegacy || bindCtx == nil || bindCtx.binder == nil {
 		return selected, found
 	}
 	resolver, ok := bindCtx.binder.(interface{ connectionStringCollation() uint8 })
@@ -632,15 +651,28 @@ func hasRangeCollation(args []*Expr) bool {
 	return collated
 }
 
+func useCollatedRange(args []*Expr, bindCtx *BindContext) bool {
+	if hasRangeCollation(args) {
+		return true
+	}
+	for _, arg := range args {
+		if !enumTextOperand(arg) || arg.GetList() != nil {
+			return false
+		}
+	}
+	_, found := resolveComparisonCollation(args, bindCtx, true)
+	return found
+}
+
 func rewriteCollatedRange(ctx context.Context, args []*Expr, bindCtx *BindContext) (string, []*Expr, error) {
 	const name = "between"
-	if len(args) != 3 || !hasRangeCollation(args) {
+	if len(args) != 3 || !useCollatedRange(args, bindCtx) {
 		return "between", args, nil
 	}
 	if err := checkExplicitCollations(ctx, name, args, bindCtx); err != nil {
 		return "", nil, err
 	}
-	selected, found := enumComparisonCollation(args, bindCtx)
+	selected, found := resolveComparisonCollation(args, bindCtx, true)
 	if found {
 		// Equality keys discard trailing spaces, so they cannot order a
 		// longer value whose next character sorts below a space.
@@ -846,7 +878,9 @@ func rewriteRegexpMatchTypeOperands(ctx context.Context, args []*Expr, bindCtx *
 }
 
 func rewriteCollatedOperands(ctx context.Context, name string, args []*Expr, bindCtx *BindContext) ([]*Expr, error) {
-	selected, found := enumComparisonCollation(args, bindCtx)
+	// Plain text literals inherit the connection collation even if neither
+	// side has stored metadata. Keep pattern matching on its own path.
+	selected, found := resolveComparisonCollation(args, bindCtx, true)
 	if !found || selected.identity == types.EnumCollationLegacy {
 		return args, nil
 	}
