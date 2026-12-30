@@ -222,7 +222,7 @@ col3 int primary key,
 constraint `c1` foreign key(col1) references snapshot03(col1));
 show create table snapshot03;
 Table    Create Table
-snapshot03    CREATE TABLE `snapshot03` (\n  `col1` int DEFAULT NULL,\n  `col2` varchar(20) DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `col4` bigint DEFAULT NULL,\n  UNIQUE KEY `col1` (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+snapshot03    CREATE TABLE `snapshot03` (\n  `col1` int DEFAULT NULL,\n  `col2` varchar(20) DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `col4` bigint DEFAULT NULL,\n  UNIQUE KEY `col1` (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 show create table snapshot04;
 Table    Create Table
 snapshot04    CREATE TABLE `snapshot04` (\n  `col1` int DEFAULT NULL,\n  `col2` int DEFAULT NULL,\n  `col3` int NOT NULL,\n  PRIMARY KEY (`col3`),\n  CONSTRAINT `c1` FOREIGN KEY (`col1`) REFERENCES `snapshot03` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -421,7 +421,7 @@ col1    col2    col3    col4
 alter table acc02_test01 add column new int first;
 show create table acc02_test01;
 Table    Create Table
-acc02_test01    CREATE TABLE `acc02_test01` (\n  `new` int DEFAULT NULL,\n  `col1` decimal(38,0) DEFAULT NULL,\n  `col2` char(1) DEFAULT NULL,\n  `col3` varchar(30) DEFAULT NULL,\n  `col4` float DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+acc02_test01    CREATE TABLE `acc02_test01` (\n  `new` int DEFAULT NULL,\n  `col1` decimal(38,0) DEFAULT NULL,\n  `col2` char(1) DEFAULT NULL,\n  `col3` varchar(30) DEFAULT NULL,\n  `col4` float DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 select count(*) from acc02_test01 {snapshot = 'snap02'};
 count(*)
 3
@@ -689,7 +689,7 @@ count(*)
 11
 show create table pt_table{snapshot = 'sp07'};
 Table    Create Table
-pt_table    CREATE TABLE `pt_table` (\n  `col1` tinyint DEFAULT NULL,\n  `col2` smallint DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `clo4` bigint DEFAULT NULL,\n  `col5` tinyint unsigned DEFAULT NULL,\n  `col6` smallint unsigned DEFAULT NULL,\n  `col7` int unsigned DEFAULT NULL,\n  `col8` bigint unsigned DEFAULT NULL,\n  `col9` float DEFAULT NULL,\n  `col10` double DEFAULT NULL,\n  `col11` varchar(255) DEFAULT NULL,\n  `col12` date DEFAULT NULL,\n  `col13` datetime DEFAULT NULL,\n  `col14` timestamp NULL DEFAULT NULL,\n  `col15` bool DEFAULT NULL,\n  `col16` decimal(5,2) DEFAULT NULL,\n  `col17` text DEFAULT NULL,\n  `col18` varchar(255) DEFAULT NULL,\n  `col19` varchar(255) DEFAULT NULL,\n  `col20` text DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by key algorithm = 2 (`col13`) partitions 10
+pt_table    CREATE TABLE `pt_table` (\n  `col1` tinyint DEFAULT NULL,\n  `col2` smallint DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `clo4` bigint DEFAULT NULL,\n  `col5` tinyint unsigned DEFAULT NULL,\n  `col6` smallint unsigned DEFAULT NULL,\n  `col7` int unsigned DEFAULT NULL,\n  `col8` bigint unsigned DEFAULT NULL,\n  `col9` float DEFAULT NULL,\n  `col10` double DEFAULT NULL,\n  `col11` varchar(255) DEFAULT NULL,\n  `col12` date DEFAULT NULL,\n  `col13` datetime DEFAULT NULL,\n  `col14` timestamp NULL DEFAULT NULL,\n  `col15` bool DEFAULT NULL,\n  `col16` decimal(5,2) DEFAULT NULL,\n  `col17` text DEFAULT NULL,\n  `col18` varchar(255) DEFAULT NULL,\n  `col19` varchar(255) DEFAULT NULL,\n  `col20` text DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 partition by key algorithm = 2 (`col13`) partitions 10
 select count(*) from mo_catalog.mo_tables{snapshot = 'sp07'} where reldatabase = 'test03';
 count(*)
 11

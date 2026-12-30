@@ -257,7 +257,7 @@ enum_idx01  ¦  CREATE TABLE `enum_idx01` (
   `role` enum('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_role` (`role`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table enum_idx01;
 drop table if exists enum_idx02;
 create table enum_idx02 (id varchar(191) primary key, role enum('a','b','c'), unique index uq_role(role));
@@ -268,7 +268,7 @@ enum_idx02  ¦  CREATE TABLE `enum_idx02` (
   `role` enum('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_role` (`role`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table enum_idx02;
 drop table if exists enum_idx03;
 create table enum_idx03 (id varchar(191) primary key, name varchar(191), role enum('a','b','c'), index idx_name_role(name, role));
@@ -280,7 +280,7 @@ enum_idx03  ¦  CREATE TABLE `enum_idx03` (
   `role` enum('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_name_role` (`name`,`role`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table enum_idx03;
 drop table if exists enum_idx04;
 create table enum_idx04 (id varchar(191) primary key, name varchar(191), role enum('a','b','c'), unique index uq_role_name(role, name));
@@ -292,7 +292,7 @@ enum_idx04  ¦  CREATE TABLE `enum_idx04` (
   `role` enum('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_role_name` (`role`,`name`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 insert into enum_idx04 values ('1','alice','a'),('2','bob','b'),('3','carol','c');
 select * from enum_idx04 where role = 'b';
 ➤ id[12,-1,0]  ¦  name[12,-1,0]  ¦  role[12,-1,0]  𝄀
@@ -323,7 +323,7 @@ insert01  ¦  CREATE TABLE `insert01` (
   `order_number` varchar(20) DEFAULT NULL,
   `status` enum('Pending','Processing','Completed','Cancelled') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`)
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 show columns from insert01;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  𝄀
 id  ¦  int  ¦  NO  ¦  PRI  ¦  null  ¦    𝄀

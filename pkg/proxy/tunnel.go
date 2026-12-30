@@ -139,6 +139,7 @@ type tunnel struct {
 	// next safe response boundary. Passive rebalance reserves this for drains.
 	transferIntent atomic.Uint32
 	completed      atomic.Uint64
+	loadSample     atomic.Uint64
 	activeMove     atomic.Pointer[loadMove]
 	nextMove       time.Time // protected by mu
 	// A zero deadline waits for client activity. A nonzero deadline rate
@@ -816,7 +817,16 @@ func (t *tunnel) finishTransfer(start time.Time) {
 }
 
 func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool) error {
+	// A stale plan cancels this reservation. Only backend refusals should
+	// defer future attempts until the session sees more activity.
+	if move := plannedMove(ctx); move != nil && !t.validMove(move) {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	newSC, newConn, err := t.getNewServerConn(ctx)
+	if err == errMoveCanceled {
+		// Match the early cancellation path without deferring the session.
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
 	if err != nil {
 		if isMigrationRefusal(err) {
 			t.deferMigration(err, time.Now())
@@ -837,7 +847,7 @@ func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool) error {
 
 // transfer transfers the serverConn of tunnel to a new one.
 func (t *tunnel) transfer(ctx context.Context, typ transferType) error {
-	if move := plannedMove(ctx); move != nil && (time.Now().After(move.until) || t.completed.Load() != 0) {
+	if move := plannedMove(ctx); move != nil && (time.Now().After(move.until) || !t.freshCountMove(move)) {
 		t.finishTransferAttempt(noTransferIntent, false)
 		return nil
 	}
@@ -944,9 +954,6 @@ func (t *tunnel) cancelObsoleteTransfer(ctx context.Context, typ transferType) b
 // getNewServerConn selects a new CN server and connects to it then
 // returns the new connection.
 func (t *tunnel) getNewServerConn(ctx context.Context) (ServerConn, *MySQLConn, error) {
-	if move := plannedMove(ctx); move != nil && !t.validMove(move) {
-		return nil, nil, moerr.GetOkExpectedNotSafeToStartTransfer()
-	}
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
