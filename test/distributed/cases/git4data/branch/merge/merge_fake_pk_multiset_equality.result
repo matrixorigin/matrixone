@@ -1,0 +1,92 @@
+drop database if exists branch_bag_equality;
+create database branch_bag_equality;
+use branch_bag_equality;
+create table p(i int,v int);
+insert into p values(1,10),(1,10);
+data branch create table b from p;
+update b set v=11 where i=1 limit 1;
+update p set v=12 where i=1 limit 1;
+data branch merge b into p when conflict accept;
+select i,v,count(*) from b group by i,v order by i,v;
+➤ i[4,32,0]  ¦  v[4,32,0]  ¦  count(*)[-5,64,0]  𝄀
+1  ¦  10  ¦  1  𝄀
+1  ¦  11  ¦  1
+select i,v,count(*) from p group by i,v order by i,v;
+➤ i[4,32,0]  ¦  v[4,32,0]  ¦  count(*)[-5,64,0]  𝄀
+1  ¦  10  ¦  1  𝄀
+1  ¦  11  ¦  1
+data branch diff b against p output summary;
+➤ metric[12,0,0]  ¦  b[-5,0,0]  ¦  p[-5,0,0]  𝄀
+INSERTED  ¦  0  ¦  0  𝄀
+DELETED  ¦  0  ¦  0  𝄀
+UPDATED  ¦  0  ¦  0
+data branch diff p against b output summary;
+➤ metric[12,0,0]  ¦  p[-5,0,0]  ¦  b[-5,0,0]  𝄀
+INSERTED  ¦  0  ¦  0  𝄀
+DELETED  ¦  0  ¦  0  𝄀
+UPDATED  ¦  0  ¦  0
+data branch merge b into p when conflict accept;
+select i,v,count(*) from p group by i,v order by i,v;
+➤ i[4,32,0]  ¦  v[4,32,0]  ¦  count(*)[-5,64,0]  𝄀
+1  ¦  10  ¦  1  𝄀
+1  ¦  11  ¦  1
+data branch diff b against p output summary;
+➤ metric[12,0,0]  ¦  b[-5,0,0]  ¦  p[-5,0,0]  𝄀
+INSERTED  ¦  0  ¦  0  𝄀
+DELETED  ¦  0  ¦  0  𝄀
+UPDATED  ¦  0  ¦  0
+drop table b;
+drop table p;
+create table p(i int,v int,key ix(i));
+insert into p values(1,10),(1,10),(2,20);
+data branch create table b from p;
+update b set v=null where i=1 limit 1;
+delete from p where i=1 and v=10 limit 1;
+insert into p values(1,null);
+data branch diff b against p output summary;
+➤ metric[12,0,0]  ¦  b[-5,0,0]  ¦  p[-5,0,0]  𝄀
+INSERTED  ¦  0  ¦  0  𝄀
+DELETED  ¦  0  ¦  0  𝄀
+UPDATED  ¦  0  ¦  0
+data branch merge b into p when conflict accept;
+select i,v,count(*) from p group by i,v order by i,v;
+➤ i[4,32,0]  ¦  v[4,32,0]  ¦  count(*)[-5,64,0]  𝄀
+1  ¦  null  ¦  1  𝄀
+1  ¦  10  ¦  1  𝄀
+2  ¦  20  ¦  1
+data branch merge p into b when conflict accept;
+select i,v,count(*) from b group by i,v order by i,v;
+➤ i[4,32,0]  ¦  v[4,32,0]  ¦  count(*)[-5,64,0]  𝄀
+1  ¦  null  ¦  1  𝄀
+1  ¦  10  ¦  1  𝄀
+2  ¦  20  ¦  1
+insert into p values(1,10);
+data branch diff b against p output as unequal_bag;
+➤ TABLE CREATED[12,0,0]  𝄀
+`branch_bag_equality`.`unequal_bag`
+select count(*) > 0 as has_diff from unequal_bag;
+➤ has_diff[-6,8,0]  𝄀
+1
+drop table unequal_bag;
+drop table b;
+drop table p;
+create table p(i int,v int);
+insert into p values(1,10),(1,10),(2,20),(2,20);
+data branch create table b from p;
+update b set v=case when i=1 then 20 else 10 end,i=3-i;
+data branch diff b against p output summary;
+➤ metric[12,0,0]  ¦  b[-5,0,0]  ¦  p[-5,0,0]  𝄀
+INSERTED  ¦  0  ¦  0  𝄀
+DELETED  ¦  0  ¦  0  𝄀
+UPDATED  ¦  0  ¦  0
+data branch merge b into p when conflict accept;
+select i,v,count(*) from p group by i,v order by i,v;
+➤ i[4,32,0]  ¦  v[4,32,0]  ¦  count(*)[-5,64,0]  𝄀
+1  ¦  10  ¦  2  𝄀
+2  ¦  20  ¦  2
+data branch diff b against p output summary;
+➤ metric[12,0,0]  ¦  b[-5,0,0]  ¦  p[-5,0,0]  𝄀
+INSERTED  ¦  0  ¦  0  𝄀
+DELETED  ¦  0  ¦  0  𝄀
+UPDATED  ¦  0  ¦  0
+drop database branch_bag_equality;
