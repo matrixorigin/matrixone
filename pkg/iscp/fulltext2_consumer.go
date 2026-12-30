@@ -195,9 +195,18 @@ func RunFulltext2(c *IndexConsumer, ctx context.Context, errch chan error, r Dat
 // and open a new transaction without rebuilding the spooled CDC frames.
 // Never replay the write callback or a commit with an uncertain outcome.
 func (c *IndexConsumer) runFulltext2Txn(ctx context.Context, r DataRetriever, w *Fulltext2SqlWriter, hasFrames bool, write func(*sqlexec.SqlProcess) error, opts ...client.TxnOption) error {
+	// The worker context may have no deadline. Share one flush budget across
+	// both attempts and the logtail wait between them.
+	const flushTimeout = time.Hour
+	ctx, cancel := context.WithTimeout(ctx, flushTimeout)
+	defer cancel()
+
 	var retryAt timestamp.Timestamp
 	flush := func() error {
-		return runTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), time.Hour, nil, nil, func(proc *sqlexec.SqlProcess, _ any) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return runTxnWithSqlContext(ctx, c.cnEngine, c.cnTxnClient, c.cnUUID, r.GetAccountID(), flushTimeout, nil, nil, func(proc *sqlexec.SqlProcess, _ any) error {
 			// Ignored-only batches do not allocate or persist any tail frames.
 			if hasFrames {
 				ts, err := c.lockFulltext2Tables(proc, w)

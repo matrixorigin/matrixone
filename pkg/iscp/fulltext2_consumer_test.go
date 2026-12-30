@@ -17,7 +17,11 @@ package iscp
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -59,9 +63,12 @@ type ftLockRelation struct {
 func (r ftLockRelation) GetTableID(context.Context) uint64 { return r.id }
 func (t *fakeLockTxnOp) Commit(context.Context) error      { t.commits++; return t.commitErr }
 func (t *fakeLockTxnOp) Rollback(context.Context) error    { t.rollbacks++; return t.rollbackErr }
-func (c *fulltext2TxnClient) WaitLogTailAppliedAt(_ context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
+func (c *fulltext2TxnClient) WaitLogTailAppliedAt(ctx context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error) {
 	c.waited = ts
-	return ts, c.waitErr
+	if c.waitFn != nil {
+		return ts, c.waitFn(ctx)
+	}
+	return ts, nil
 }
 
 type fakeLockService struct {
@@ -100,9 +107,9 @@ func (t *fakeLockTxnOp) AddLockTable(l lock.LockTable) error {
 
 type fulltext2TxnClient struct {
 	client.TxnClient
-	waited  timestamp.Timestamp
-	waitErr error
-	ops     []*fakeLockTxnOp
+	waited timestamp.Timestamp
+	waitFn func(context.Context) error
+	ops    []*fakeLockTxnOp
 }
 
 func (c *fulltext2TxnClient) New(context.Context, timestamp.Timestamp, ...client.TxnOption) (client.TxnOperator, error) {
@@ -220,31 +227,97 @@ func TestLockFulltext2Tables(t *testing.T) {
 		require.Equal(t, []lock.LockTable{{Table: 101}}, txnOp.addedLocks)
 	})
 
+	t.Run("stalled_logtail", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("TMPDIR", dir)
+		synctest.Test(t, func(t *testing.T) {
+			writer := newFT2Writer("ngram")
+			writer.capacity, writer.postingCap = 64, 1024
+			require.NoError(t, writer.Insert(t.Context(), []any{int64(101), "pending flush"}))
+			blob, err := writer.ToSql()
+			require.NoError(t, err)
+			_, first := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 0))
+			_, second := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(102, 1))
+			tc := &fulltext2TxnClient{ops: []*fakeLockTxnOp{first, second}}
+			c := mkConsumer()
+			c.cnTxnClient, c.sqlWriter = tc, writer
+			c.sqlBufSendCh = make(chan []byte, 1)
+			c.sqlBufSendCh <- blob
+			close(c.sqlBufSendCh)
+			r := &MockRetriever{dtype: ISCPDataType_Tail, updateWatermark: func(context.Context, string, client.TxnOperator) error {
+				t.Fatal("watermark advanced without a fresh snapshot")
+				return nil
+			}}
+			ls.lockFn = func(_ context.Context, id uint64, _ [][]byte, _ []byte, _ lock.LockOptions) (lock.Result, error) {
+				time.Sleep(time.Minute) // spend part of the flush budget acquiring each lock
+				return lock.Result{LockedOn: lock.LockTable{Table: id}, Timestamp: mkTS(102, 0)}, nil
+			}
+			tc.waitFn = func(ctx context.Context) error {
+				require.Equal(t, 1, first.rollbacks)
+				spools, err := filepath.Glob(filepath.Join(dir, "ftv2tail*", "*.frames"))
+				require.NoError(t, err)
+				require.NotEmpty(t, spools)
+				_, ok := ctx.Deadline()
+				require.True(t, ok, "logtail catch-up must be bounded even without a parent deadline")
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			errch := make(chan error, 1)
+			start := time.Now()
+			RunFulltext2(c, t.Context(), errch, r)
+			require.Equal(t, mkTS(102, 0), tc.waited)
+			require.Equal(t, time.Hour, time.Since(start))
+			require.Len(t, errch, 1)
+			require.ErrorIs(t, <-errch, context.DeadlineExceeded)
+			require.Zero(t, first.commits)
+			require.Len(t, tc.ops, 1, "timeout must not start a second transaction")
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Empty(t, entries)
+		})
+	})
+
 	t.Run("retry_only_before_write", func(t *testing.T) {
 		ls.lockFn = func(_ context.Context, id uint64, _ [][]byte, _ []byte, _ lock.LockOptions) (lock.Result, error) {
 			return lock.Result{LockedOn: lock.LockTable{Table: id}, Timestamp: mkTS(int64(id), 0)}, nil
 		}
-		for _, failure := range []string{"success", "rollback", "wait", "write", "commit", "still_stale"} {
+		for _, failure := range []string{"success", "rollback", "wait", "canceled", "write", "commit", "still_stale"} {
 			t.Run(failure, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
 				_, first := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(100, 0))
 				_, second := mkProc(pbtxn.TxnMode_Pessimistic, mkTS(102, 1))
 				tc := &fulltext2TxnClient{ops: []*fakeLockTxnOp{first, second}}
 				c := mkConsumer()
 				c.cnTxnClient = tc
 				injected := errors.New("injected failure")
+				var waitDeadline time.Time
 				switch failure {
+				case "success":
+					tc.waitFn = func(ctx context.Context) error {
+						waitDeadline, _ = ctx.Deadline()
+						return nil
+					}
 				case "rollback":
 					first.rollbackErr = injected
 				case "wait":
-					tc.waitErr = injected
+					tc.waitFn = func(context.Context) error { return injected }
+				case "canceled":
+					// A notification may win the race with parent cancellation.
+					tc.waitFn = func(context.Context) error { cancel(); return nil }
 				case "commit":
 					second.commitErr = injected
 				case "still_stale":
 					second.meta.SnapshotTS = mkTS(102, 0)
 				}
 				writes := 0
-				err := c.runFulltext2Txn(t.Context(), &MockRetriever{}, w, true, func(proc *sqlexec.SqlProcess) error {
+				err := c.runFulltext2Txn(ctx, &MockRetriever{}, w, true, func(proc *sqlexec.SqlProcess) error {
 					require.Same(t, second, proc.SqlCtx.Txn())
+					if failure == "success" {
+						deadline, ok := proc.GetContext().Deadline()
+						require.True(t, ok)
+						require.Equal(t, waitDeadline, deadline)
+					}
 					writes++
 					if failure == "write" {
 						return injected
@@ -262,6 +335,9 @@ func TestLockFulltext2Tables(t *testing.T) {
 				case "success":
 					require.NoError(t, err)
 					require.Equal(t, 1, second.commits)
+				case "canceled":
+					require.ErrorIs(t, err, context.Canceled)
+					require.Len(t, tc.ops, 1)
 				case "still_stale":
 					var conflict *moerr.Error
 					require.ErrorAs(t, err, &conflict)
@@ -270,7 +346,7 @@ func TestLockFulltext2Tables(t *testing.T) {
 				default:
 					require.ErrorIs(t, err, injected)
 				}
-				if failure == "rollback" || failure == "wait" || failure == "still_stale" {
+				if failure == "rollback" || failure == "wait" || failure == "canceled" || failure == "still_stale" {
 					require.Zero(t, writes)
 				} else {
 					require.Equal(t, 1, writes)
