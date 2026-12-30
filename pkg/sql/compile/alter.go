@@ -96,6 +96,9 @@ type alterDataBranchLineagePlan struct {
 	cloneTS                  int64
 	fixedCopyTS              bool
 	scopedReplacement        bool
+	// A live physical edge from the publication probe. Roots and logical
+	// branches still require the regular locking read.
+	physicalSource *databranchutils.BranchReclaimNode
 }
 
 func alterCopySQLAtLineageSnapshot(sql string, plan alterDataBranchLineagePlan) string {
@@ -583,13 +586,17 @@ func (c *Compile) prepareSharedAlterCopyPublication(
 	lineage.enabled = covered
 	lineage.preserveHistoricalSource = covered
 	if len(dag.Info) != 0 {
-		if dag.ComponentHasLiveLogicalBranch(oldID) {
+		component, liveLogical := dag.LineageComponent(oldID)
+		if liveLogical {
 			opts := c.proc.GetTxnOperator().TxnOptions()
 			return lineage, validateAlterDataBranchLineageTxn(opts.GetByBegin(), opts.GetAutocommit(), true)
 		}
 		// An older owner can refer to a preceding generation under its
 		// former name. Keep the chain until the normal owner-aware reclaim.
 		lineage.enabled = covered || dag.SubtreeHasLiveNode(oldID)
+		if dag.OnlyAlterHistory(component) {
+			lineage.physicalSource = alterCopyPhysicalSource(dag, oldID)
+		}
 	}
 	return lineage, validateAlterCopyLineageColumns(qry, lineage)
 }
@@ -703,11 +710,15 @@ func (c *Compile) inspectAlterDataBranchLineage(
 		}
 	}
 
-	return alterDataBranchLineagePlan{
+	lineage := alterDataBranchLineagePlan{
 		enabled:                  true,
 		scopedReplacement:        scopedReplacement,
 		preserveHistoricalSource: preserveHistoricalSource,
-	}, nil
+	}
+	if scopedReplacement {
+		lineage.physicalSource = alterCopyPhysicalSource(ownershipDAG, oldTableID)
+	}
+	return lineage, nil
 }
 
 func (c *Compile) prepareAlterCopyPublication(
@@ -1111,12 +1122,66 @@ func alterDataBranchLineageMetadata(
 	return uint32(meta.Creator), databranchutils.NextAlterLineageLevel(meta.Level)
 }
 
+func alterCopyPhysicalSource(dag databranchutils.BranchReclaimDag, id uint64) *databranchutils.BranchReclaimNode {
+	node, ok := dag.Info[id]
+	if !ok || node.Deleted || node.Level != databranchutils.AlterLineageLevel {
+		return nil
+	}
+	return &node
+}
+
+// A locking SELECT would turn even an unrelated commit by the previous
+// holder into a statement retry after COPY. Take the same primary-key lock
+// directly. The caller must recheck the source definition after a refresh
+// and compare the locked edge with the publication probe before using it.
+func (c *Compile) lockAlterCopyHistory(id uint64, shared bool) (bool, error) {
+	ctx := defines.AttachAccountId(c.proc.Ctx, catalog.System_Account)
+	op := c.proc.GetTxnOperator()
+	db, err := c.e.Database(ctx, catalog.MO_CATALOG, op)
+	if err != nil {
+		return false, err
+	}
+	metadata, err := db.Relation(ctx, catalog.MO_BRANCH_METADATA, nil)
+	if err != nil {
+		return false, err
+	}
+	keys := batch.NewWithSize(1)
+	keys.Vecs[0] = vector.NewVec(types.T_uint64.ToType())
+	defer keys.Vecs[0].Free(c.proc.Mp())
+	if err = vector.AppendFixed(keys.Vecs[0], id, false, c.proc.Mp()); err != nil {
+		return false, err
+	}
+	before := op.SnapshotTS()
+	if err = lockop.LockCatalogRowsWithContext(ctx, c.e, c.proc,
+		metadata, keys, *keys.Vecs[0].GetType(), lock.LockMode_Exclusive); err != nil {
+		return false, err
+	}
+	after := op.SnapshotTS()
+	if !shared && !before.Less(after) {
+		return false, nil
+	}
+	// Refresh the workspace as well as the operator before reading under
+	// the lock. Shared publication already needs this barrier after COPY.
+	if _, err = c.advanceAlterDataBranchLineageSnapshot(); err != nil {
+		return false, err
+	}
+	current, err := db.Relation(ctx, catalog.MO_BRANCH_METADATA, nil)
+	if err != nil {
+		return false, err
+	}
+	if current.GetTableID(ctx) != metadata.GetTableID(ctx) {
+		return false, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	return true, nil
+}
+
 // preserveAlterDataBranchLineage models ALTER's copy-and-swap as a lineage
 // edge whenever the old physical table has a live branch descendant. The
 // matching snapshot pins the old generation until every later generation and
 // descendant has been dropped.
 func (c *Compile) preserveAlterDataBranchLineage(
 	plan alterDataBranchLineagePlan,
+	lockedSource *databranchutils.BranchReclaimNode,
 	oldTableID, newTableID uint64,
 	databaseName, tableName string,
 ) error {
@@ -1134,14 +1199,23 @@ func (c *Compile) preserveAlterDataBranchLineage(
 	if plan.scopedReplacement {
 		// Only the source row supplies the successor's creator and level.
 		// Lock it against reclaim without blocking disjoint components.
+		filter := fmt.Sprintf(" where table_id = %d", oldTableID)
+		if lockedSource == nil {
+			filter += " for update"
+		}
 		dag, err = loadAlterDataBranchDAGRows(func(sql string) (executor.Result, error) {
 			return c.runSqlWithResult(sql, int32(catalog.System_Account))
-		}, fmt.Sprintf(" where table_id = %d for update", oldTableID))
+		}, filter)
 	} else {
 		dag, err = c.loadAlterDataBranchDAG(true)
 	}
 	if err != nil {
 		return err
+	}
+	if lockedSource != nil {
+		if current, ok := dag.Info[oldTableID]; !ok || current != *lockedSource {
+			return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+		}
 	}
 	if !plan.scopedReplacement && !plan.preserveHistoricalSource && !dag.SubtreeHasLiveNode(oldTableID) {
 		return nil
@@ -2284,11 +2358,24 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 
 	if sharePublication {
 		publicationStarted = true
-		// The shared owner gate does not exclude a concurrent incoming FK
-		// catalog update. Validate the prepared source again before swapping.
+	}
+	var lockedSource *databranchutils.BranchReclaimNode
+	var refreshed bool
+	if publicationStarted && lineagePlan.enabled && lineagePlan.physicalSource != nil {
+		refreshed, err = c.lockAlterCopyHistory(oldId, sharePublication)
+		if err != nil {
+			return err
+		}
+		lockedSource = lineagePlan.physicalSource
+	} else if sharePublication {
 		if _, err = c.advanceAlterDataBranchLineageSnapshot(); err != nil {
 			return err
 		}
+		refreshed = true
+	}
+	if refreshed {
+		// An incoming FK may have changed the source definition while
+		// COPY held the data lock. Validate it at the publication snapshot.
 		if _, err = alterCopyCurrentSource(c.proc.Ctx, dbSource, qry.TableDef, oldId); err != nil {
 			return err
 		}
@@ -2297,7 +2384,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	newId := newRel.GetTableID(c.proc.Ctx)
 	if !isTemp {
 		if err = c.preserveAlterDataBranchLineage(
-			lineagePlan, oldId, newId, dbName, tblName,
+			lineagePlan, lockedSource, oldId, newId, dbName, tblName,
 		); err != nil {
 			return err
 		}
