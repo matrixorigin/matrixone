@@ -773,6 +773,15 @@ func TestFulltext2ExplicitScoreLimit(t *testing.T) {
 				{"bound bm25", "prepare p from \"" + withPattern("? in bm25 mode") + page + " offset 1\"", -1},
 				{"match", query + " order by " + match + " desc limit 2", 2},
 				{"offset", query + page + " offset 1", 3},
+				{"include", query + " and base_id = '1'" + page, 2},
+				{"include offset", query + " and base_id = '1'" + page + " offset 1", 3},
+				{"pk", query + " and ft.id > '1'" + page, 2},
+				{"pk offset", query + " and ft.id > '1'" + page + " offset 1", 3},
+				{"include implicit", query + " and base_id = '1' limit 2 offset 1", 3},
+				{"pk implicit", query + " and ft.id > '1' limit 2 offset 1", 3},
+				{"include residual", query + " and base_id = '1' and title <> 'excluded'" + page, -1},
+				{"include secondary", query + " and base_id = '1' order by score desc, ft.id limit 2", -1},
+				{"include range", query + " and base_id = '1' and " + match + " > 0.1" + page, -1},
 				{"zero", query + " order by score desc limit 0", 0},
 				{"secondary", query + " order by score desc, ft.id limit 2", -1},
 				{"ascending", query + " order by score asc limit 2", -1},
@@ -824,13 +833,18 @@ func TestFulltext2ExplicitScoreLimit(t *testing.T) {
 					}
 					require.Len(t, scans, 1)
 					require.Equal(t, path.name == "covered", joins == 0)
-					require.NotNil(t, scans[0].Limit)
-					require.Equal(t, makePlan2Uint64ConstExprWithType(uint64(tc.want)).GetLit(), scans[0].Limit.GetLit())
+					if path.name == "covered" && !strings.Contains(tc.sql, " order by ") {
+						// The covered rewrite paginates implicit pages only on the score sort.
+						require.Nil(t, scans[0].Limit)
+					} else {
+						require.NotNil(t, scans[0].Limit)
+						require.Equal(t, makePlan2Uint64ConstExprWithType(uint64(tc.want)).GetLit(), scans[0].Limit.GetLit())
+					}
 					require.Nil(t, scans[0].Offset)
 					sorts := collectReachableSortNodes(q)
 					require.NotEmpty(t, sorts)
 					require.NotNil(t, sorts[0].Limit)
-					if tc.name == "offset" {
+					if strings.HasSuffix(tc.sql, " offset 1") {
 						require.Equal(t, uint64(2), sorts[0].Limit.GetLit().GetU64Val())
 						require.Equal(t, uint64(1), sorts[0].Offset.GetLit().GetU64Val())
 					}
@@ -934,5 +948,88 @@ func TestFulltext2RepeatedMatchProjection(t *testing.T) {
 		require.NotNil(t, s1)
 		require.NotNil(t, s2)
 		require.False(t, s1.RelPos == s2.RelPos && s1.ColPos == s2.ColPos)
+	})
+}
+
+func TestFulltext2NonCoveredRestoresIncludeFilter(t *testing.T) {
+	collect := func(q *plan.Query) (tableScans []*plan.Node, ftScans []*plan.Node, joins int) {
+		var visit func(int32)
+		visit = func(id int32) {
+			n := q.Nodes[id]
+			switch n.NodeType {
+			case plan.Node_TABLE_SCAN:
+				tableScans = append(tableScans, n)
+			case plan.Node_JOIN:
+				joins++
+			case plan.Node_FUNCTION_SCAN:
+				if n.TableDef.GetTblFunc().GetName() == fulltext2_search_func_name {
+					ftScans = append(ftScans, n)
+				}
+			}
+			for _, child := range n.Children {
+				visit(child)
+			}
+		}
+		visit(q.Steps[0])
+		return tableScans, ftScans, joins
+	}
+
+	t.Run("include_only_non_covered_rechecks_without_second_scan", func(t *testing.T) {
+		// ft.title is not in INCLUDE(base_id), so this takes the non-covered JOIN path.
+		// base_id = 1 is peeled into fulltext2_search predicate JSON (arg 3), skipping
+		// the pre-filter second scan, while the base Table Scan MUST retain base_id = 1
+		// so live base-table values are re-checked if CDC lags an UPDATE.
+		sql := "select ft.id, ft.title, ft.base_id from ft where match(title, body) against('hello') and base_id = '1'"
+		p, err := runOneStmt(newFulltext2ScoreOptimizer(), t, sql)
+		require.NoError(t, err)
+		tableScans, ftScans, joins := collect(p.GetQuery())
+		require.Len(t, ftScans, 1)
+		require.GreaterOrEqual(t, len(ftScans[0].TblFuncExprList), 4)
+		require.Contains(t, ftScans[0].TblFuncExprList[3].GetLit().GetSval(), `"op":"="`)
+		require.Equal(t, 1, joins, "must not add a second pre-filter join when no residual filter remains")
+		require.Len(t, tableScans, 1)
+		require.Len(t, tableScans[0].FilterList, 1, "base table scan must re-check peeled INCLUDE filter on current values")
+	})
+
+	t.Run("include_and_pk_score_page", func(t *testing.T) {
+		const match = "match(title, body) against('hello' in boolean mode)"
+		sql := "select ft.id, ft.title, " + match + " as score from ft where " + match +
+			" and base_id = '1' and ft.id > '1' order by score desc limit 2 offset 1"
+		p, err := runOneStmt(newFulltext2ScoreOptimizer(), t, sql)
+		require.NoError(t, err)
+		tableScans, ftScans, joins := collect(p.GetQuery())
+		require.Len(t, ftScans, 1)
+		require.Len(t, ftScans[0].TblFuncExprList, 4)
+		preds := ftScans[0].TblFuncExprList[3].GetLit().GetSval()
+		require.Contains(t, preds, `"col":0`)
+		require.Contains(t, preds, `"col":-1`)
+		require.Equal(t, uint64(3), ftScans[0].Limit.GetLit().GetU64Val())
+		require.Equal(t, 1, joins)
+		require.Len(t, tableScans, 1)
+		require.Len(t, tableScans[0].FilterList, 2, "the lookup must recheck both pushed filters")
+	})
+
+	t.Run("include_plus_residual_non_covered_rechecks_all_filters", func(t *testing.T) {
+		sql := "select ft.id, ft.title, ft.base_id from ft where match(title, body) against('hello') and base_id = '1' and title = 'hello'"
+		p, err := runOneStmt(newFulltext2ScoreOptimizer(), t, sql)
+		require.NoError(t, err)
+		tableScans, ftScans, _ := collect(p.GetQuery())
+		require.Len(t, ftScans, 1)
+		require.GreaterOrEqual(t, len(ftScans[0].TblFuncExprList), 4)
+		require.Contains(t, ftScans[0].TblFuncExprList[3].GetLit().GetSval(), `"op":"="`)
+		require.NotEmpty(t, tableScans)
+		for _, ts := range tableScans {
+			require.Len(t, ts.FilterList, 2, "base scan must keep both INCLUDE and residual filters")
+		}
+	})
+
+	t.Run("covered_query_stays_join_free", func(t *testing.T) {
+		sql := "select ft.id, ft.base_id from ft where match(title, body) against('hello') and base_id = '1'"
+		p, err := runOneStmt(newFulltext2ScoreOptimizer(), t, sql)
+		require.NoError(t, err)
+		tableScans, ftScans, joins := collect(p.GetQuery())
+		require.Len(t, ftScans, 1)
+		require.Empty(t, tableScans)
+		require.Zero(t, joins)
 	})
 }
