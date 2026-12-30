@@ -79,26 +79,31 @@ func Prune(
 	actual := 0
 
 	// Initialize an array of batches, one for each partition
-	bats := make([]*batch.Batch, len(metadata.Partitions))
+	bats := make([]*batch.Batch, 0, len(metadata.Partitions))
 
 	// Process each partition
-	for i, p := range metadata.Partitions {
+	for _, p := range metadata.Partitions {
 		// Evaluate the partition expression and get matching rows
 		res, err := PrunePartitionByExpr(proc, bat, p, partitionIndex)
 		if err != nil {
+			for _, completed := range bats {
+				completed.Clean(proc.Mp())
+			}
 			return partitionservice.PruneResult{}, err
 		}
-		bats[i] = res
+		bats = append(bats, res)
 		actual += res.RowCount()
 	}
 
+	result := partitionservice.NewPruneResult(bats, metadata.Partitions, proc.Mp())
 	if expect != actual {
+		result.Close()
 		return partitionservice.PruneResult{},
 			moerr.NewInvalidInput(proc.Ctx, "Table has no partition for value from column_list")
 	}
 
 	// Return the result containing all partitioned batches and their metadata
-	return partitionservice.NewPruneResult(bats, metadata.Partitions), nil
+	return result, nil
 }
 
 // PrunePartitionByExpr evaluates a partition expression against the input batch and returns
@@ -123,26 +128,33 @@ func PrunePartitionByExpr(
 	partition partition.Partition,
 	partitionIndex int32,
 ) (*batch.Batch, error) {
-	// Create a new batch with the same structure as the input batch
-	res := batch.NewWithSize(bat.VectorCount())
-	for i := range bat.Vecs {
-		res.Vecs[i] = vector.NewVec(*bat.Vecs[i].GetType(), proc.Mp())
-	}
-
-	// Handle partition expression
+	// The metadata contains a shifted predicate for table-order batches
+	// prefixed with RowID. Explicitly remapped metadata already contains
+	// absolute slots for both layouts.
 	expr := partition.Expr
-	if bat.Vecs[0].GetType().Oid == types.T_Rowid {
+	if bat.VectorCount() > 0 && bat.Vecs[0] != nil && bat.Vecs[0].GetType().Oid == types.T_Rowid {
 		expr = partition.ExprWithRowID
 		if partitionIndex != -1 {
 			partitionIndex++
 		}
 	}
-
+	if expr == nil || bat.VectorCount() == 0 {
+		return nil, moerr.NewInternalError(proc.Ctx, "missing partition expression or input")
+	}
 	if partitionIndex != -1 {
-		// If partitionIndex is specified, create a deep copy of the expression
-		// and adjust column positions accordingly
 		expr = p.DeepCopyExpr(expr)
 		mustReplaceColPos(expr, partitionIndex)
+	}
+	if err := plan.VisitExprTree(expr, func(e *plan.Expr) error {
+		if col := e.GetCol(); col != nil {
+			pos := int(col.ColPos)
+			if pos < 0 || pos >= bat.VectorCount() || bat.Vecs[pos] == nil {
+				return moerr.NewInternalErrorf(proc.Ctx, "invalid partition slot %d", pos)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	// Create an expression executor to evaluate the partition expression
@@ -158,22 +170,36 @@ func PrunePartitionByExpr(
 		return nil, err
 	}
 
-	// Get the boolean results indicating which rows match the partition criteria
-	chosen := vector.MustFixedColNoTypeCheck[bool](vec)
-
-	// Copy matching rows to the result batch
-	for i, c := range chosen {
-		if c {
-			for j := range res.Vecs {
-				err = res.Vecs[j].UnionOne(bat.Vecs[j], int64(i), proc.Mp())
-				if err != nil {
-					return nil, err
-				}
-			}
+	res := batch.NewWithSize(bat.VectorCount())
+	for i, v := range bat.Vecs {
+		if v != nil {
+			res.Vecs[i] = vector.NewVec(*v.GetType(), proc.Mp())
 		}
 	}
-
-	// Set the row count of the result batch
-	res.SetRowCount(res.Vecs[0].Length())
+	if vec.IsConstNull() {
+		return res, nil
+	}
+	chosen := vector.MustFixedColNoTypeCheck[bool](vec)
+	rows := 0
+	for i := 0; i < bat.RowCount(); i++ {
+		pos := i
+		if vec.IsConst() {
+			pos = 0
+		}
+		if vec.IsNull(uint64(pos)) || !chosen[pos] {
+			continue
+		}
+		for j, v := range res.Vecs {
+			if v == nil {
+				continue
+			}
+			if err := v.UnionOne(bat.Vecs[j], int64(i), proc.Mp()); err != nil {
+				res.Clean(proc.Mp())
+				return nil, err
+			}
+		}
+		rows++
+	}
+	res.SetRowCount(rows)
 	return res, nil
 }

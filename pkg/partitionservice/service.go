@@ -87,6 +87,7 @@ func (s *Service) Redefine(
 	tableID uint64,
 	stmt *tree.PartitionOption,
 	txnOp client.TxnOperator,
+	options RedefinitionOptions,
 ) error {
 	_, ok, err := s.store.GetMetadata(
 		ctx,
@@ -100,7 +101,7 @@ func (s *Service) Redefine(
 		return moerr.NewInternalError(ctx, fmt.Sprintf("table %d is not partitioned", tableID))
 	}
 
-	return s.store.Redefine(ctx, tableID, stmt, txnOp)
+	return s.store.Redefine(ctx, tableID, stmt, txnOp, options)
 }
 
 func (s *Service) Rename(
@@ -223,7 +224,7 @@ func (s *Service) DropPartitions(
 		partition.PartitionMethod_Key,
 		partition.PartitionMethod_LinearHash,
 		partition.PartitionMethod_LinearKey:
-		return moerr.NewNotSupportedNoCtx("drop partition is not supported for hash/key partitioned table")
+		return moerr.NewErrOnlyOnRangeListPartition(ctx, "DROP")
 	case partition.PartitionMethod_Range:
 	case partition.PartitionMethod_List:
 	}

@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -53,6 +54,15 @@ var (
 	}
 )
 
+// RedefinitionOptions carries the compiler's physical-generation transition.
+// A nonzero CopySnapshot selects the same historical frontier that the owner
+// records in its lineage edge. BeforeDrop runs after the private copy has
+// been populated and before the old generation is removed, in the same txn.
+type RedefinitionOptions struct {
+	CopySnapshot int64
+	BeforeDrop   func(oldID, newID uint64) error
+}
+
 // PartitionService is used to maintaining the metadata of the partition table.
 type PartitionService interface {
 	Create(
@@ -67,6 +77,7 @@ type PartitionService interface {
 		tableID uint64,
 		stmt *tree.PartitionOption,
 		txnOp client.TxnOperator,
+		options RedefinitionOptions,
 	) error
 
 	Rename(
@@ -135,6 +146,7 @@ type PartitionStorage interface {
 		tableID uint64,
 		options *tree.PartitionOption,
 		txnOp client.TxnOperator,
+		transition RedefinitionOptions,
 	) error
 
 	Rename(
@@ -193,16 +205,19 @@ func GetService(
 }
 
 type PruneResult struct {
+	mp         *mpool.MPool
 	batches    []*batch.Batch
 	partitions []partition.Partition
 }
 
-func NewPruneResult(bats []*batch.Batch, partitions []partition.Partition) PruneResult {
-	var pr PruneResult
+func NewPruneResult(bats []*batch.Batch, partitions []partition.Partition, mp *mpool.MPool) PruneResult {
+	pr := PruneResult{mp: mp}
 	for i := range bats {
 		if bats[i].RowCount() != 0 {
 			pr.batches = append(pr.batches, bats[i])
 			pr.partitions = append(pr.partitions, partitions[i])
+		} else {
+			bats[i].Clean(mp)
 		}
 	}
 	return pr
@@ -217,7 +232,9 @@ func (res PruneResult) Iter(fn func(partition partition.Partition, bat *batch.Ba
 }
 
 func (res PruneResult) Close() {
-
+	for _, bat := range res.batches {
+		bat.Clean(res.mp)
+	}
 }
 
 func (res PruneResult) Empty() bool {

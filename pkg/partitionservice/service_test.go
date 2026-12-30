@@ -65,7 +65,7 @@ func TestRedefine(t *testing.T) {
 			s *Service,
 			store PartitionStorage,
 		) {
-			require.Error(t, s.Redefine(ctx, 1, nil, txnOp))
+			require.Error(t, s.Redefine(ctx, 1, nil, txnOp, RedefinitionOptions{}))
 		},
 	)
 }

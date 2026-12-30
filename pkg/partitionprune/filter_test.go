@@ -1383,3 +1383,24 @@ func TestFoldConversionAllocationFailureModes(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, before, data)
 }
+
+func TestHashGrowthLinearPartitionPruning(t *testing.T) {
+	mp := mpool.MustNewZeroNoFixed()
+	proc := process.NewTopProcess(context.Background(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	defer proc.Free()
+	for _, method := range []partition.PartitionMethod{partition.PartitionMethod_LinearHash, partition.PartitionMethod_LinearKey} {
+		t.Run(method.String(), func(t *testing.T) {
+			metadata := partition.PartitionMetadata{Method: method, Partitions: []partition.Partition{
+				{Position: 0, Expr: newTestHashExpr("a", 0)},
+				{Position: 1, Expr: newTestHashExpr("a", 1)},
+				{Position: 2, Expr: newTestHashExpr("a", 2)},
+			}}
+			targets, err := Filter(proc, []*plan.Expr{makeNamedEqualExpr(7, "table.a", 1)}, metadata)
+			require.NoError(t, err)
+			require.Equal(t, []int{1}, targets)
+			targets, err = Filter(proc, []*plan.Expr{makeNamedEqualExpr(0, "table.b", 1)}, metadata)
+			require.NoError(t, err)
+			require.Equal(t, []int{0, 1, 2}, targets)
+		})
+	}
+}

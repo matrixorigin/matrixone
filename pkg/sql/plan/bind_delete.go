@@ -510,14 +510,17 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 	for i, tableDef := range dmlCtx.tableDefs {
 		pkPos := colName2Idx[i][tableDef.Pkey.PkeyColName]
 		rowIDPos := colName2Idx[i][catalog.Row_ID]
-		partitionPos := int32(-1)
-		if tableDef.Partition != nil {
-			colName := getPartitionColName(tableDef.Partition.PartitionDefs[0].Def)
-			partitionPos = colName2Idx[i][colName]
-		}
 		updateCtx := &plan.UpdateCtx{
 			TableDef: CloneTableDefForPlan(tableDef, true),
 			ObjRef:   DeepCopyObjectRef(dmlCtx.objRefs[i]),
+		}
+		for _, ordinal := range PartitionRoutingColumns(tableDef) {
+			name := tableDef.Cols[ordinal].Name
+			pos, ok := colName2Idx[i][name]
+			if !ok {
+				return 0, moerr.NewInternalErrorf(builder.GetContext(), "DELETE cannot locate partition column %s", name)
+			}
+			updateCtx.PartitionCols = append(updateCtx.PartitionCols, plan.ColRef{RelPos: selectNodeTag, ColPos: pos})
 		}
 
 		for _, col := range tableDef.Cols {
@@ -529,9 +532,9 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 					PrimaryColRelPos:   selectNodeTag,
 					PrimaryColTyp:      col.Typ,
 				}
-				if tableDef.Partition != nil {
+				if len(updateCtx.PartitionCols) == 1 {
 					lockTarget.HasPartitionCol = true
-					lockTarget.PartitionColIdxInBat = partitionPos
+					lockTarget.PartitionColIdxInBat = updateCtx.PartitionCols[0].ColPos
 				}
 				lockTargets = append(lockTargets, lockTarget)
 				break
@@ -547,15 +550,6 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 				RelPos: selectNodeTag,
 				ColPos: pkPos,
 			},
-		}
-
-		if tableDef.Partition != nil {
-			updateCtx.PartitionCols = []plan.ColRef{
-				{
-					RelPos: selectNodeTag,
-					ColPos: partitionPos,
-				},
-			}
 		}
 
 		dmlNode.UpdateCtxList = append(dmlNode.UpdateCtxList, updateCtx)
@@ -616,21 +610,4 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 	lastNodeID = builder.appendNode(dmlNode, bindCtx)
 
 	return lastNodeID, err
-}
-
-func getPartitionColName(expr *plan.Expr) string {
-	switch e := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for i := range e.F.Args {
-			switch col := e.F.Args[i].Expr.(type) {
-			case *plan.Expr_Col:
-				return col.Col.Name
-			case *plan.Expr_F:
-				if name := getPartitionColName(e.F.Args[i]); name != "" {
-					return name
-				}
-			}
-		}
-	}
-	return ""
 }

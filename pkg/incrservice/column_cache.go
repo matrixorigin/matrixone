@@ -77,6 +77,9 @@ type columnCache struct {
 	// mutex and saturates at maxAutoIDPrefetch. Failed apply calls do
 	// not increase it; later SQL/transaction failures need not undo demand.
 	consumedAutoRows int
+	// lastIssued records only successful automatic assignments. A reservation
+	// or a manual high-water update does not prove issuance of its endpoint.
+	lastIssued uint64
 }
 
 func newColumnCache(
@@ -399,6 +402,7 @@ func (col *columnCache) applyAutoValues(
 				if err := apply(i, value); err != nil {
 					return err
 				}
+				col.lastIssued = max(col.lastIssued, value)
 				remaining--
 				continue
 			}
@@ -414,6 +418,7 @@ func (col *columnCache) applyAutoValues(
 				if err := apply(i, value); err != nil {
 					return err
 				}
+				col.lastIssued = max(col.lastIssued, value)
 				break
 			}
 
@@ -427,6 +432,7 @@ func (col *columnCache) applyAutoValues(
 					if err := apply(i, value); err != nil {
 						return err
 					}
+					col.lastIssued = max(col.lastIssued, value)
 				} else {
 					return apply(i, 0)
 				}

@@ -39,11 +39,13 @@ import (
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_clone"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -3278,25 +3280,159 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 			c.proc.GetTxnOperator(),
 		)
 	case plan.AlterPartitionType_RedefinePartitionTables:
-		stmt, _ := parsers.ParseOne(
+		txnOp := c.proc.GetTxnOperator()
+		lifecycleAdmitted := !c.disableLock && c.isLifecycleRC()
+		if lifecycleAdmitted {
+			// Enter C/G/D before taking the source definition lock. Admission
+			// resolves the source again at the applied frontier and checks its ID.
+			if _, _, err := c.admitBroadTableLifecycleRC(qry.Database, qry.TableDef.Name, qry.TableDef.TblId); err != nil {
+				if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
+					return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+				}
+				return err
+			}
+		}
+		if !c.disableLock && txnOp.Txn().IsPessimistic() {
+			if !lifecycleAdmitted {
+				// SI must acquire the lineage owner before the source lock too.
+				if err := c.lockDataBranchLineageOwnerLifecyclePessimistic(); err != nil {
+					return err
+				}
+			}
+			if err := c.lockPartitionRedefinition(qry); err != nil {
+				if moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) {
+					// Replan against the partition count and identity after a concurrent DDL.
+					return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+				}
+				return err
+			}
+		}
+		stmt, err := parsers.ParseOne(
 			c.proc.Ctx,
 			dialect.MYSQL,
 			qry.RawSQL,
 			c.getLower(),
 		)
-		newOptions := stmt.(*tree.AlterTable).PartitionOption.(*tree.AlterPartitionRedefinePartitionClause).PartitionOption
-
-		if err := ps.Redefine(
-			c.proc.Ctx,
-			qry.TableDef.TblId,
-			newOptions,
-			c.proc.GetTxnOperator(),
-		); err != nil {
+		if err != nil {
 			return err
 		}
-		return c.rebindReplacedPitr(qry.Database, qry.TableDef.Name, qry.TableDef.TblId, plan2.SnapshotTableID(qry.TableDef))
+		defer stmt.Free()
+		alter, ok := stmt.(*tree.AlterTable)
+		if !ok {
+			return moerr.NewInternalError(c.proc.Ctx, "invalid partition redefinition statement")
+		}
+		clause, ok := alter.PartitionOption.(*tree.AlterPartitionRedefinePartitionClause)
+		if !ok || clause.PartitionOption == nil {
+			return moerr.NewInternalError(c.proc.Ctx, "missing partition redefinition option")
+		}
+
+		oldID := qry.TableDef.TblId
+		// The source is locked before the copy, unlike ALTER COPY's private
+		// preparation. Bind the lineage edge to this locked copy frontier.
+		cloneTS := txnOp.SnapshotTS().PhysicalTime
+		advanced := shouldAdvanceAlterDataBranchLineageSnapshot(txnOp.Txn().IsPessimistic(), txnOp.Txn().IsRCIsolation())
+		if advanced {
+			if cloneTS, err = c.advanceAlterDataBranchLineageSnapshot(); err != nil {
+				return err
+			}
+		}
+		source, err := colexec.GetNewRelation(c.e, qry.Database, qry.TableDef.Name, txnOp, c.proc.Ctx)
+		if err != nil {
+			return err
+		}
+		if source.GetTableID(c.proc.Ctx) != oldID {
+			return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+		}
+		logicalID := source.GetTableIdentity().LogicalID
+		databaseID := source.GetDBID(c.proc.Ctx)
+		hasWorkspaceHistory := alterCopyHasWorkspaceHistory(txnOp, c.getHaveDDL())
+		if txnOp.Txn().IsPessimistic() {
+			if err = c.lockDataBranchLineageOwnerLifecycle(); err != nil {
+				return err
+			}
+		} else {
+			// Optimistic partition resize already supports SI. Use the same
+			// transactional write barrier as optimistic branch/snapshot creation.
+			if err = databranchutils.LockLineageOwnerLifecycle(func(sql string) error {
+				return c.runSqlWithAccountId(sql, int32(catalog.System_Account))
+			}); err != nil {
+				return err
+			}
+		}
+		lineage, err := c.prepareAlterDataBranchLineage(oldID, logicalID, databaseID, "ALTER")
+		if err != nil {
+			return err
+		}
+		lineage, err = c.completeAlterDataBranchLineagePlan(lineage, oldID, logicalID, databaseID)
+		if err != nil {
+			return err
+		}
+		lineage.cloneTS = cloneTS
+		lineage.fixedCopyTS = lineage.enabled && shouldUseFixedAlterCopySnapshot(advanced, hasWorkspaceHistory)
+		transition := partitionservice.RedefinitionOptions{}
+		if lineage.fixedCopyTS {
+			transition.CopySnapshot = lineage.cloneTS
+		}
+		var replacementID uint64
+		transition.BeforeDrop = func(sourceID, newID uint64) error {
+			if sourceID != oldID || newID == 0 || newID == oldID {
+				return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+			}
+			if lineage.enabled {
+				changed, err := c.alterCopySourceChangedSinceCopy(source, types.BuildTS(lineage.cloneTS, 0))
+				if err != nil {
+					return err
+				}
+				if changed {
+					return c.alterCopyPostPublicationConflict("partition source data changed during rebuild")
+				}
+			}
+			if err := c.preserveAlterDataBranchLineage(lineage, oldID, newID, qry.Database, qry.TableDef.Name); err != nil {
+				return err
+			}
+			if err := c.reclaimAndCompactBranchProtectSnapshots([]uint64{oldID}); err != nil {
+				return err
+			}
+			replacementID = newID
+			return nil
+		}
+		redefine := func() error {
+			return ps.Redefine(c.proc.Ctx, oldID, clause.PartitionOption, txnOp, transition)
+		}
+		if lifecycleAdmitted {
+			// All internal CREATE/DROP statements borrow the broad gate from
+			// this transaction, including DROP of its old partition children.
+			err = c.withDropLifecycle(dropLifecycleAdmission{}, redefine)
+		} else {
+			err = redefine()
+		}
+		if err != nil {
+			return err
+		}
+		if replacementID == 0 {
+			return moerr.NewInternalError(c.proc.Ctx, "missing partition replacement identity")
+		}
+		if len(incrservice.GetUserAutoColumnFromDef(qry.TableDef)) != 0 {
+			cleanup.track(replacementID)
+		}
+		return c.rebindTablePitr(pitrDrop{oldID, logicalID, qry.Database, qry.TableDef.Name}, replacementID)
 	}
 	return moerr.NewInternalError(c.proc.Ctx, "unsupported alter partition type")
+}
+
+// lockPartitionRedefinition uses the ALTER COPY lock order before rebuilding the table.
+func (c *Compile) lockPartitionRedefinition(qry *plan.AlterTable) error {
+	if err := lockMoDatabase(c, qry.Database, lock.LockMode_Shared); err != nil {
+		return err
+	}
+	if err := lockMoTable(c, qry.Database, qry.TableDef.Name, lock.LockMode_Exclusive); err != nil {
+		return err
+	}
+	_, _, source, err := c.e.GetRelationById(c.proc.Ctx, c.proc.GetTxnOperator(), qry.TableDef.TblId)
+	if err != nil {
+		return err
+	}
+	return lockTable(c.proc.Ctx, c.e, c.proc, source, qry.Database, true)
 }
 
 func (c *Compile) alterPartitionTables(
