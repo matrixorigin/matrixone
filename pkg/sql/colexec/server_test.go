@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/require"
 
@@ -196,7 +197,8 @@ func TestAttachProcByUuidOrWaitPreservesTerminalOwner(t *testing.T) {
 
 	t.Run("ready to attached", func(t *testing.T) {
 		uid := uuid.Must(uuid.NewV7())
-		ownerProc := &process.Process{}
+		startup := new(fileservice.ReadStartup)
+		ownerProc := &process.Process{Ctx: fileservice.WithReadStartup(t.Context(), startup)}
 		ownerCh := make(process.RemotePipelineInformationChannel)
 		require.NoError(t, srv.PutProcIntoUuidMapWithTerminal(uid, ownerProc, ownerCh, NewRemoteReceiverTerminal(nil)))
 		t.Cleanup(func() {
@@ -204,6 +206,10 @@ func TestAttachProcByUuidOrWaitPreservesTerminalOwner(t *testing.T) {
 		})
 
 		srv.CloseRemoteReceivers([]uuid.UUID{uid}, nil) // No owner cannot close this generation.
+		srv.uuidCsChanMap.Lock()
+		budget := srv.uuidCsChanMap.mp[uid].startup
+		srv.uuidCsChanMap.Unlock()
+		require.Same(t, startup, budget)
 
 		gotProc, gotCh, state, waiter, _ := srv.AttachProcByUuidOrWait(uid)
 		require.Equal(t, RemoteReceiverAttachedNow, state)
@@ -222,6 +228,7 @@ func TestAttachProcByUuidOrWaitPreservesTerminalOwner(t *testing.T) {
 		srv.uuidCsChanMap.Unlock()
 		require.True(t, exists)
 		require.Equal(t, remoteReceiverAttached, item.state)
+		require.Nil(t, item.startup, "attachment, not stream completion, retires the claim")
 		require.Equal(t, ownerCh, item.ownerCh)
 	})
 

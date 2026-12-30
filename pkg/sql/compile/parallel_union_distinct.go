@@ -25,7 +25,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
+	"github.com/matrixorigin/matrixone/pkg/sql/physical"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 // autoLocalSpillTarget applies the ordinary automatic spill policy once to
@@ -51,63 +53,54 @@ func (c *Compile) autoLocalSpillTarget() int64 {
 	return target
 }
 
-// Keep a complete equality tuple at one owner. Automatic groups retain a
-// zero threshold so they still participate in live memory growth admission.
-func (c *Compile) parallelUnionDistinct(node *plan.Node, inputs ...[]*Scope) ([]int32, int) {
+type distinctPlacement struct {
+	worker engine.Node
+	keys   []int32
+	owners int
+}
+
+// Keep the input gathers intact. A complete tuple is routed to one local
+// owner only after the input streams reach the coordinator.
+func (c *Compile) parallelUnionDistinct(node *plan.Node, preserveOwners bool, inputs ...[]*Scope) distinctPlacement {
 	if node == nil || node.NodeType != plan.Node_UNION || node.Stats == nil ||
-		c.IsTpQuery() || c.isPrepare || c.effectiveNCPU() <= 1 || len(c.cnList) != 1 ||
-		c.addr == "" || c.cnList[0].Addr != c.addr || len(node.ProjectList) == 0 {
-		return nil, 1
+		c.IsTpQuery() || c.isPrepare || c.effectiveNCPU() <= 1 || len(node.ProjectList) == 0 {
+		return distinctPlacement{}
 	}
-	floor := colexec.AutoSpillTarget(0)
+	worker, ok := c.coordinatorQueryWorker()
+	if !ok {
+		return distinctPlacement{}
+	}
 	dop := min(c.capFanoutByMaxDop(int(c.effectiveNCPU())), int(node.Stats.Dop))
-	if node.SpillMem != 0 {
-		dop = min(dop, int(node.SpillMem/floor))
-	}
 	if dop <= 1 {
-		return nil, 1
+		return distinctPlacement{}
 	}
+	local := len(c.cnList) == 1
 	for _, scopes := range inputs {
 		if len(scopes) == 0 {
-			return nil, 1
+			return distinctPlacement{}
 		}
-		for _, scope := range scopes {
-			if scope == nil || scope.Proc == nil || !sameExecutionNode(scope.NodeInfo, c.cnList[0]) {
-				return nil, 1
+		for _, s := range scopes {
+			if s == nil || s.Proc == nil || (local && !sameExecutionNode(s.NodeInfo, worker)) {
+				return distinctPlacement{}
 			}
 		}
 	}
-	if len(node.PhysicalEqualityKeyList) > 0 && len(node.PhysicalEqualityKeyList) != len(node.ProjectList) {
-		return nil, 1
+	keys := completeUnionKeys(node)
+	if len(keys) == 0 {
+		return distinctPlacement{}
 	}
-	keys := make([]int32, len(node.ProjectList))
-	for i, expr := range node.ProjectList {
-		if expr == nil || expr.GetCol() == nil || expr.GetCol().RelPos != 0 || expr.GetCol().ColPos != int32(i) {
-			return nil, 1
+	floor := colexec.AutoSpillTarget(0)
+	switch {
+	case !local:
+		if node.SpillMem != 0 || !preserveOwners || c.execType != plan2.ExecTypeAP_MULTICN {
+			return distinctPlacement{}
 		}
-		switch types.T(expr.Typ.Id) {
-		case types.T_bool, types.T_int8, types.T_int16, types.T_int32, types.T_int64,
-			types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
-			types.T_decimal64, types.T_decimal128, types.T_date, types.T_datetime,
-			types.T_timestamp, types.T_time:
-		default:
-			return nil, 1
-		}
-		if len(node.PhysicalEqualityKeyList) > 0 {
-			physical := node.PhysicalEqualityKeyList[i]
-			if physical == nil || physical.GetCol() == nil ||
-				physical.GetCol().RelPos != 0 || physical.GetCol().ColPos != int32(i) {
-				return nil, 1
-			}
-			visibleType, physicalType := expr.Typ, physical.Typ
-			visibleType.NotNullable, physicalType.NotNullable = false, false
-			if !proto.Equal(&visibleType, &physicalType) {
-				return nil, 1
-			}
-		}
-		keys[i] = int32(i)
-	}
-	if node.SpillMem == 0 {
+		dop = c.distributedDistinctOwners(node, worker, dop, inputs)
+	case worker.Addr != c.addr:
+		return distinctPlacement{}
+	case node.SpillMem != 0:
+		dop = min(dop, int(node.SpillMem/floor))
+	default:
 		// Repartition only when even the estimated fixed-width payload
 		// warrants another hash owner. Each of the two feeders also needs
 		// a routing batch and a handoff batch per destination.
@@ -117,15 +110,75 @@ func (c *Compile) parallelUnionDistinct(node *plan.Node, inputs ...[]*Scope) ([]
 		}
 		payload := node.Stats.Outcnt * float64(width)
 		if payload < float64(floor) || math.IsNaN(payload) || math.IsInf(payload, 0) {
-			return nil, 1
+			return distinctPlacement{}
 		}
 		unit := floor + 4*objectio.BlockMaxRows*width
 		dop = min(dop, int(c.autoLocalSpillTarget()/unit))
-		if dop < 2 {
-			return nil, 1
-		}
 	}
-	return keys, dop
+	if dop <= 1 {
+		return distinctPlacement{}
+	}
+	return distinctPlacement{worker: worker, keys: keys, owners: dop}
+}
+
+func (c *Compile) distributedDistinctOwners(node *plan.Node, worker engine.Node, dop int, inputs [][]*Scope) int {
+	q := c.pn.GetQuery()
+	if q == nil || q.StmtType != plan.Query_SELECT || queryMayProduceGroupingSentinels(q) ||
+		worker.Id == "" || c.proc == nil {
+		return 1
+	}
+	remote := false
+	for _, scopes := range inputs {
+		owners, ok := stageOwners(scopes, c.cnList)
+		if !ok {
+			return 1
+		}
+		remote = remote || len(owners) > 1 || !owners[worker.Id]
+	}
+	if !remote {
+		return 1
+	}
+	limit := c.localQueryRemaining()
+	input := projectInput(node)
+	payload := input.payload().Dense
+	batch := input.batchBytes()
+	return physical.DistinctOwners(min(dop, worker.Mcpu, shuffle.MaxOwnedBuckets), payload, batch,
+		uint64(colexec.ResolveSpillThreshold(0)), uint64(colexec.AutoSpillTarget(0)), limit)
+}
+
+func completeUnionKeys(node *plan.Node) []int32 {
+	if len(node.PhysicalEqualityKeyList) > 0 && len(node.PhysicalEqualityKeyList) != len(node.ProjectList) {
+		return nil
+	}
+	keys := make([]int32, len(node.ProjectList))
+	for i, expr := range node.ProjectList {
+		if expr == nil || expr.GetCol() == nil || expr.GetCol().RelPos != 0 || expr.GetCol().ColPos != int32(i) {
+			return nil
+		}
+		// typeswitch:partial Use one owner for decimal256 and year until their shuffle hashes are verified against DISTINCT equality.
+		switch types.T(expr.Typ.Id) {
+		case types.T_bool, types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+			types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+			types.T_decimal64, types.T_decimal128, types.T_date, types.T_datetime,
+			types.T_timestamp, types.T_time:
+		default:
+			return nil
+		}
+		if len(node.PhysicalEqualityKeyList) > 0 {
+			physical := node.PhysicalEqualityKeyList[i]
+			if physical == nil || physical.GetCol() == nil ||
+				physical.GetCol().RelPos != 0 || physical.GetCol().ColPos != int32(i) {
+				return nil
+			}
+			visibleType, physicalType := expr.Typ, physical.Typ
+			visibleType.NotNullable, physicalType.NotNullable = false, false
+			if !proto.Equal(&visibleType, &physicalType) {
+				return nil
+			}
+		}
+		keys[i] = int32(i)
+	}
+	return keys
 }
 
 // Only a mergeable aggregate may consume the disjoint complete owners without
@@ -140,8 +193,9 @@ func canPreserveParallelUnionDistinctOwners(aggregate, union *plan.Node) bool {
 		!nodeHasUserLevelLockFunction(union) && !nodeHasUserLevelLockFunction(aggregate)
 }
 
-func (c *Compile) compileParallelUnionDistinctOwners(node *plan.Node, left, right []*Scope, keys []int32, dop int) []*Scope {
-
+func (c *Compile) compileParallelUnionDistinctOwners(node *plan.Node, left, right []*Scope, p distinctPlacement) []*Scope {
+	keys, dop := p.keys, p.owners
+	distributedAuto := node.SpillMem == 0 && len(c.cnList) > 1
 	inputs := [][]*Scope{left, right}
 	// Every extra independent source carries both a routing and a handoff
 	// batch per destination. Accept a fanout only inside the stage budget.
@@ -162,7 +216,7 @@ func (c *Compile) compileParallelUnionDistinctOwners(node *plan.Node, left, righ
 			}
 		}
 	}
-	owners := c.newScopeListWithNode(dop, len(inputs), c.cnList[0])
+	owners := c.newScopeListWithNode(dop, len(inputs), p.worker)
 	feeders := make([]*Scope, len(inputs))
 	for i, ss := range inputs {
 		feeders[i] = c.newMergeScope(ss)
@@ -173,6 +227,12 @@ func (c *Compile) compileParallelUnionDistinctOwners(node *plan.Node, left, righ
 		router.ShuffleKeyColumns = append([]int32(nil), keys...)
 		router.BucketNum = int32(dop)
 		router.DrainAllBuckets = true
+		if distributedAuto {
+			// The distributed placement caps its owners to the local exchange
+			// limit. Account the two routers' output with the query as well.
+			router.OwnedOutput = true
+			router.OwnedColumnCount = len(node.ProjectList)
+		}
 		router.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		source.setRootOperator(router)
 		send, err := constructLocalDispatchFromScopes(i, owners, source)
@@ -188,7 +248,11 @@ func (c *Compile) compileParallelUnionDistinctOwners(node *plan.Node, left, righ
 	owners[0].PreScopes = append(owners[0].PreScopes, feeders...)
 	for _, owner := range owners {
 		op := c.constructDistinctSetGroup(node)
-		op.SpillMem = node.SpillMem / int64(dop)
+		if distributedAuto {
+			op.LocalAutoSpillShares = dop
+		} else {
+			op.SpillMem = node.SpillMem / int64(dop)
+		}
 		op.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 		owner.setRootOperator(op)
 	}

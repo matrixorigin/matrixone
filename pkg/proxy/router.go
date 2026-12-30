@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/petermattis/goid"
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -198,6 +199,7 @@ type RefreshableRouter interface {
 type router struct {
 	rebalancer *rebalancer
 	moCluster  clusterservice.MOCluster
+	refresh    clusterRefresh
 	sqlRouter  SQLRouter
 	test       bool
 
@@ -217,6 +219,42 @@ type router struct {
 	// sessionAllocator is shared by all client and backend protocol sessions
 	// owned by this Proxy instance.
 	sessionAllocator frontend.Allocator
+}
+
+const (
+	clusterRefreshInterval = 200 * time.Millisecond
+	clusterRefreshTimeout  = time.Second
+)
+
+// clusterRefresh limits the refreshes that connections without a CN ask for.
+type clusterRefresh struct {
+	running chan struct{} // holds an element during a refresh
+	done    time.Time     // end of the last one
+}
+
+// refreshCluster gets the CN servers from HAKeeper again, unless that has just
+// been done. Connections that arrive during a refresh wait for it and share it.
+func (r *router) refreshCluster(ctx context.Context) {
+	cluster, ok := r.moCluster.(clusterservice.AuthoritativeRefresher)
+	if !ok {
+		return
+	}
+	started := time.Now()
+	select {
+	case r.refresh.running <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-r.refresh.running }()
+	if started.Sub(r.refresh.done) < clusterRefreshInterval {
+		return
+	}
+	ctx, cancel := context.WithTimeoutCause(ctx, clusterRefreshTimeout, moerr.CauseRefresh)
+	defer cancel()
+	if err := cluster.Refresh(ctx); err != nil {
+		logutil.Warn("proxy failed to refresh the CN servers", zap.Error(err))
+	}
+	r.refresh.done = time.Now()
 }
 
 type routeOption func(*router)
@@ -274,6 +312,7 @@ func newRouter(
 	rt := &router{
 		rebalancer: r,
 		moCluster:  mc,
+		refresh:    clusterRefresh{running: make(chan struct{}, 1)},
 		sqlRouter:  sqlRouter,
 		test:       test,
 	}
@@ -367,6 +406,11 @@ func (r *router) routeCandidates(sid string, c clientInfo, filter func(string) b
 // Route implements the Router interface.
 func (r *router) Route(ctx context.Context, sid string, c clientInfo, filter func(string) bool) (*CNServer, error) {
 	cns := r.routeCandidates(sid, c, filter)
+	if len(cns) == 0 {
+		// A CN that has just started is not known before the next refresh.
+		r.refreshCluster(ctx)
+		cns = r.routeCandidates(sid, c, filter)
+	}
 	cnCount := len(cns)
 	v2.ProxyAvailableBackendServerNumGauge.
 		WithLabelValues(string(c.Tenant)).Set(float64(cnCount))

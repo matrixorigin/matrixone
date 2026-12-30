@@ -20,6 +20,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -200,14 +202,18 @@ func TestTableExistsConcurrentCatalogDrop(t *testing.T) {
 
 	runner := &gcTableExistenceRunner{cat: cat}
 	build := func(t *testing.T) (map[uint64]bool, error) {
-		exists := makeTableExists(logtail.NewSnapshotMeta(), runner)
+		exists := makeTableExists(newTableSnapshots(nil), runner)
 		m := make(map[uint64]bool)
 		for _, id := range append(append([]uint64{1 << 40}, liveIDs...), victims...) {
-			if exists(dbEntry.ID, id) {
+			ok, err := exists(t.Context(), dbEntry.ID, id)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
 				m[id] = true
 			}
 		}
-		if exists(1<<40, liveIDs[0]) || m[1<<40] {
+		if ok, err := exists(t.Context(), 1<<40, liveIDs[0]); err != nil || ok || m[1<<40] {
 			return nil, errors.New("unknown table exists")
 		}
 		return m, nil
@@ -370,7 +376,7 @@ func TestCheckpointGCDiscardsCandidatesOnFinalSyncError(t *testing.T) {
 	faultFS := &scanFaultFS{FileService: fs}
 	job := NewCheckpointBasedGCJob(
 		&ts, ckp.GetLocation(), ckp.GetVersion(), source,
-		logtail.NewPitrInfo(), logtail.NewSnapshotInfo(), nil, logtail.NewSnapshotMeta(),
+		newTableSnapshots(nil), nil,
 		&gcTableExistenceRunner{}, nil, MakeGCWindowBuffer(mpool.MB), true, mp, faultFS,
 		WithGCJobCoarseConfig(64, 0.000001, mpool.MB),
 	)
@@ -386,4 +392,66 @@ func TestCheckpointGCDiscardsCandidatesOnFinalSyncError(t *testing.T) {
 	candidates, retained := job.Result()
 	require.Nil(t, candidates)
 	require.Empty(t, retained)
+}
+
+// newTableSnapshots returns a lookup without live tables, or with an error.
+func newTableSnapshots(err error) *logtail.TableSnapshots {
+	return logtail.NewSnapshotMeta().TableSnapshots(logtail.NewSnapshotInfo(), logtail.NewPitrInfo(),
+		func(context.Context, []uint16, func(*batch.Batch, int) error) error { return err })
+}
+
+type tableIDSource struct {
+	catalog.TableSource
+	ids   *roaring64.Bitmap
+	err   error
+	calls int
+}
+
+func (s *tableIDSource) TableIDs(context.Context) (*roaring64.Bitmap, error) {
+	s.calls++
+	return s.ids, s.err
+}
+
+// Files of a table that is not open must not be deleted, also if it is not
+// known whether the table exists.
+func TestTableExistsIfNotOpen(t *testing.T) {
+	cat := catalog.MockCatalog(nil)
+	defer cat.Close()
+	source := &tableIDSource{ids: roaring64.New()}
+	cat.SetTableSource(source)
+	db, err := cat.CreateDBEntry("db", "", "", nil)
+	require.NoError(t, err)
+	ids := make([]uint64, 0, 3)
+	for i := range 3 {
+		schema := catalog.MockSchema(2, 0)
+		schema.Name = string(rune('a' + i))
+		table, err := db.CreateTableEntry(schema, nil, nil)
+		require.NoError(t, err)
+		ids = append(ids, table.ID)
+	}
+	runner := &gcTableExistenceRunner{cat: cat}
+	unload := func(id uint64) {
+		table, err := db.GetTableEntryByID(id)
+		require.NoError(t, err)
+		require.True(t, db.UnloadTable(table))
+	}
+	unload(ids[1])
+	unload(ids[2])
+	source.ids.Add(ids[1]) // the last one was dropped
+
+	exists := makeTableExists(newTableSnapshots(nil), runner)
+	for i, want := range []bool{true, true, false} {
+		got, err := exists(t.Context(), db.ID, ids[i])
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	require.Equal(t, 1, source.calls)
+
+	source.err = errors.New("cannot read mo_tables")
+	_, err = makeTableExists(newTableSnapshots(nil), runner)(t.Context(), db.ID, ids[1])
+	require.ErrorIs(t, err, source.err)
+
+	failure := errors.New("cannot read the checkpoints")
+	_, err = makeTableExists(newTableSnapshots(failure), runner)(t.Context(), db.ID, ids[0])
+	require.ErrorIs(t, err, failure)
 }

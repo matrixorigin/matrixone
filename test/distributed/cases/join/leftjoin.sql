@@ -132,4 +132,22 @@ drop table t_order;
 drop table t_summary;
 drop table t_mapping;
 
+-- Nested LEFT JOIN with consecutive ON clauses binds the inner condition first.
+drop table t1;
+drop table t2;
+drop table t3;
+create table t1(a int);
+create table t2(a int);
+create table t3(a int);
+insert into t1 values (1), (2);
+insert into t2 values (1), (2);
+insert into t3 values (1), (2);
+select t1.a, t2.a, t3.a from t1 left join t2 left join t3 on t2.a = t3.a on t1.a = t3.a order by t1.a;
+select t1.a, t2.a, t3.a from t1 left join (t2 left join t3 on t2.a = t3.a) on t1.a = t3.a order by t1.a;
+
+-- The missing t3 match null-extends both columns of the right subtree.
+delete from t3 where a = 1;
+select t1.a, t2.a, t3.a from t1 left join t2 left join t3 on t2.a = t3.a on t1.a = t3.a order by t1.a;
+select t1.a, t2.a, t3.a from t1 left join (t2 left join t3 on t2.a = t3.a) on t1.a = t3.a order by t1.a;
+
 drop database if exists d1;

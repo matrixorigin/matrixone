@@ -4597,8 +4597,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			bindCtx := ddlExpressionContext(ctx, ctx.GetProcess().Ctx)
 			source := crc32CopyColumn(replay, pg.colName)
 			boundGenCol, err = buildGeneratedExpr(bindCtx, pg.def, pg.colType, allColDefs, ctx.GetProcess(), source)
-			if err == nil {
-				err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), boundGenCol)
+			if err == nil && source != nil {
+				err = preserveLegacyTemporalGeneratedAssignment(bindCtx, source.GetGeneratedCol(), boundGenCol, replay.target.Cols, allColDefs)
 			}
 		}
 		if err != nil {
@@ -10126,7 +10126,8 @@ func buildDropCDC(stmt *tree.DropCDC, ctx CompilerContext) (*Plan, error) {
 // refuseUdfInBounds binds each bound of parts on its own with binder, which
 // refuses user-defined functions, and returns that refusal. Any other error
 // is left to the binding of the whole definition, which reports it.
-func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
+func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) (complete bool, err error) {
+	complete = true
 	var check func(exprs tree.Exprs) error
 	check = func(exprs tree.Exprs) error {
 		for _, expr := range exprs {
@@ -10137,9 +10138,11 @@ func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
 					return err
 				}
 			default:
-				if _, err := binder.BindExpr(e, 0, true); err != nil &&
-					moerr.IsMoErrCode(err, moerr.ErrPartitionFunctionIsNotAllowed) {
-					return err
+				if _, err := binder.BindExpr(e, 0, true); err != nil {
+					complete = false
+					if moerr.IsMoErrCode(err, moerr.ErrPartitionFunctionIsNotAllowed) {
+						return err
+					}
 				}
 			}
 		}
@@ -10147,10 +10150,10 @@ func refuseUdfInBounds(binder *PartitionBinder, parts []*tree.Partition) error {
 	}
 	for _, part := range parts {
 		if err := check(partitionBoundValues(part)); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return complete, nil
 }
 
 func constructAddedPartitionDefs(
@@ -10211,11 +10214,17 @@ func constructAddedPartitionDefs(
 		// The bounds this statement adds are new definitions: they call
 		// built-in functions only. The stored definition they join may call
 		// a user-defined function.
-		if err := refuseUdfInBounds(NewPartitionBinder(partBuilder, partBindCtx), newParts); err != nil {
+		boundsBinder := NewPartitionBinder(partBuilder, partBindCtx)
+		var mixedNewBound bool
+		boundsBinder.sysCtx = function.WithMixedBitIntegerBindingProbe(boundsBinder.sysCtx, &mixedNewBound)
+		boundsProved, err := refuseUdfInBounds(boundsBinder, newParts)
+		if err != nil {
 			return nil, err
 		}
 		partitionBinder := NewPartitionBinder(partBuilder, partBindCtx)
 		partitionBinder.stored = true
+		var mixed bool
+		partitionBinder.sysCtx = function.WithMixedBitIntegerBindingProbe(partitionBinder.sysCtx, &mixed)
 		allDefs, err := partitionBinder.buildPartitionDefs(ctx.GetContext(), combined)
 		if err != nil {
 			return nil, err
@@ -10223,6 +10232,46 @@ func constructAddedPartitionDefs(
 		originCnt := len(originParts)
 		if originCnt > len(allDefs.PartitionDefs) {
 			return nil, moerr.NewInternalError(ctx.GetContext(), "invalid partition definition state")
+		}
+		if mixed {
+			// ADD keeps the existing physical predicates and materializes only
+			// the suffix. Rebinding the key in a different numeric domain can
+			// leave gaps or overlaps even when every individual predicate binds.
+			proc := ctx.GetProcess()
+			if proc == nil || !proc.GetPartitionService().Enabled() {
+				return nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot verify existing partition predicates for mixed BIT and signed integer ADD PARTITION")
+			}
+			meta, err := proc.GetPartitionService().GetPartitionMetadata(ctx.GetContext(), tableDef.TblId, proc.GetTxnOperator())
+			if err != nil {
+				return nil, err
+			}
+			matchesPrefix := func(rebound *plan.Partition) bool {
+				if len(meta.Partitions) != originCnt || len(rebound.GetPartitionDefs()) != len(merged) {
+					return false
+				}
+				for i, physical := range meta.Partitions {
+					expr := rebound.PartitionDefs[i].GetDef()
+					if !strings.EqualFold(physical.Name, originParts[i].Name.String()) ||
+						physical.Expr == nil || expr == nil || !sameTableDumpBoundExpression(physical.Expr, expr) {
+						return false
+					}
+				}
+				return true
+			}
+			if !matchesPrefix(allDefs) {
+				// The immediately preceding BIT coercion rule is a valid
+				// alternative only if it independently reproduces *every*
+				// stored prefix predicate. Do not change a newly authored
+				// mixed bound to make that historical proof succeed.
+				legacyBinder := NewPartitionBinder(partBuilder, partBindCtx)
+				legacyBinder.stored = true
+				legacyBinder.sysCtx = function.WithLegacyMixedBitIntegerBinding(legacyBinder.sysCtx)
+				legacy, legacyErr := legacyBinder.buildPartitionDefs(ctx.GetContext(), combined)
+				if !boundsProved || mixedNewBound || legacyErr != nil || !matchesPrefix(legacy) {
+					return nil, moerr.NewInvalidInput(ctx.GetContext(), "cannot preserve existing partition predicates for mixed BIT and signed integer ADD PARTITION")
+				}
+				allDefs = legacy
+			}
 		}
 		return allDefs.PartitionDefs[originCnt:], nil
 	default:

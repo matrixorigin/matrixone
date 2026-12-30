@@ -70,6 +70,10 @@ func TestCompileParallelUnionDistinct(t *testing.T) {
 		{"prepared", func(c *Compile, _ *plan.Node, _ []*Scope) { c.isPrepare = true }, 1},
 		{"remote input", func(_ *Compile, _ *plan.Node, s []*Scope) { s[0].NodeInfo.Addr = "other:18000" }, 1},
 		{"variable key", func(_ *Compile, n *plan.Node, _ []*Scope) { n.ProjectList[0].Typ.Id = int32(types.T_varchar) }, 1},
+		{"decimal256 key", func(_ *Compile, n *plan.Node, _ []*Scope) {
+			n.ProjectList[0].Typ = types.T_decimal256.ToType().PlanType()
+		}, 1},
+		{"year key", func(_ *Compile, n *plan.Node, _ []*Scope) { n.ProjectList[0].Typ = types.T_year.ToType().PlanType() }, 1},
 		{"different physical type", func(_ *Compile, n *plan.Node, _ []*Scope) {
 			n.PhysicalEqualityKeyList = plan2.DeepCopyExprList(n.ProjectList)
 			n.PhysicalEqualityKeyList[0].Typ.Id = int32(types.T_float64)
@@ -224,6 +228,53 @@ func TestAggregateConsumesCompleteParallelDistinctOwners(t *testing.T) {
 	for _, owner := range result[0].PreScopes {
 		partial := owner.RootOp.GetOperatorBase().GetChildren(0).(*group.Group)
 		require.IsType(t, &group.Group{}, partial.GetOperatorBase().GetChildren(0))
+	}
+}
+
+func TestLocalDistinctOwnersShareAutomaticTriggers(t *testing.T) {
+	c := newDistinctSetTestCompile(t)
+	t.Cleanup(c.proc.Free)
+	c.execType, c.isPrepare = plan2.ExecTypeAP_MULTICN, false
+	c.addr, c.ncpu = "local:18000", 4
+	c.cnList = engine.Nodes{{Id: "peer", Addr: "peer:18000", Mcpu: 4}, {Id: "local", Addr: c.addr, Mcpu: 4}}
+	c.pn = &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{StmtType: plan.Query_SELECT}}}
+	input := newDistinctSetTestScopes(c, 2)
+	input[0].NodeInfo, input[1].NodeInfo = c.cnList[0], c.cnList[1]
+	key := plan2.GetColExpr(types.T_int64.ToType().PlanType(), 0, 0)
+	union := &plan.Node{NodeType: plan.Node_UNION, Stats: &plan.Stats{Dop: 4}, ProjectList: []*plan.Expr{key}}
+	// No row estimate: even a legal distributed plan must keep the serial path.
+	placement := c.parallelUnionDistinct(union, true, input[:1], input[1:])
+	require.Zero(t, placement.owners)
+
+	// Exercise lowering independently of the test host's memory and CPU limits.
+	worker, ok := c.coordinatorQueryWorker()
+	require.True(t, ok)
+	owners := c.compileParallelUnionDistinctOwners(union, input[:1], input[1:],
+		distinctPlacement{worker: worker, keys: completeUnionKeys(union), owners: 2})
+	aggregate := &plan.Node{NodeType: plan.Node_AGG, Children: []int32{0}, GroupBy: []*plan.Expr{key}}
+	result := c.compileGroupWithoutShuffle(aggregate, owners, []*plan.Node{union}, false)
+	t.Cleanup(func() {
+		result[0].FreeOperator(c)
+		result[0].release()
+	})
+	merge := result[0].RootOp.(*group.MergeGroup)
+	require.Len(t, owners[0].PreScopes, 2)
+	for _, feeder := range owners[0].PreScopes {
+		router := feeder.RootOp.GetOperatorBase().GetChildren(0).(*shuffle.Shuffle)
+		require.True(t, router.OwnedOutput)
+		require.Equal(t, len(union.ProjectList), router.OwnedColumnCount)
+		require.LessOrEqual(t, int(router.BucketNum), shuffle.MaxOwnedBuckets)
+	}
+	require.Equal(t, 3, merge.LocalAutoSpillShares)
+	require.Zero(t, merge.SpillMem)
+	for _, owner := range owners {
+		require.Equal(t, c.addr, owner.NodeInfo.Addr)
+		partial := owner.RootOp.GetOperatorBase().GetChildren(0).(*group.Group)
+		dedup := partial.GetOperatorBase().GetChildren(0).(*group.Group)
+		require.Equal(t, 2, dedup.LocalAutoSpillShares)
+		require.Equal(t, 3, partial.LocalAutoSpillShares)
+		require.Zero(t, dedup.SpillMem)
+		require.Zero(t, partial.SpillMem)
 	}
 }
 
