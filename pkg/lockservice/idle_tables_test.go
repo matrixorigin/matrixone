@@ -1,0 +1,242 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package lockservice
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+)
+
+func sweepUntilIdle(s *service) {
+	k := s.remote.keeper.(*lockTableKeeper)
+	for range idleSweepsLocal {
+		k.sweepIdleTables(context.Background())
+	}
+}
+
+func waitCanRelease(t *testing.T, services ...*service) {
+	for _, s := range services {
+		// A service is known to the allocator after its first bind.
+		_, err := s.getLockTableWithCreate(context.Background(), 0, 1<<40, nil, pb.Sharding_None)
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			return s.remote.keeper.(*lockTableKeeper).releaseTo.Load() != nil
+		}, 10*time.Second, 5*time.Millisecond)
+	}
+}
+
+func allocatorTables(a *lockTableAllocator) (n int) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, tables := range a.mu.lockTables {
+		n += len(tables)
+	}
+	for _, b := range a.mu.services {
+		for _, tables := range b.groupTables {
+			n += len(tables)
+		}
+	}
+	return n
+}
+
+func serviceTables(s *service) (n int) {
+	s.tableGroups.iter(func(uint64, lockTable) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+func TestIdleTablesAreReleased(t *testing.T) {
+	runLockServiceTests(t, []string{"s1", "s2"}, func(a *lockTableAllocator, s []*service) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		opts := newTestRowExclusiveOptions()
+		lock := func(s *service, table uint64, txn string) pb.LockTable {
+			r, err := s.Lock(ctx, table, [][]byte{{1}}, []byte(txn), opts)
+			require.NoError(t, err)
+			return r.LockedOn
+		}
+		unlock := func(s *service, txn string) {
+			require.NoError(t, s.Unlock(ctx, []byte(txn), timestamp.Timestamp{}))
+		}
+
+		var first pb.LockTable
+		for table := uint64(1); table <= 1000; table++ {
+			first = lock(s[0], table, "a")
+			unlock(s[0], "a")
+		}
+		lock(s[0], 1, "local")
+		lock(s[1], 2, "remote")
+		waitCanRelease(t, s...)
+		sweepUntilIdle(s[1])
+		sweepUntilIdle(s[0])
+		require.Equal(t, 2, serviceTables(s[0]), "tables with locks stay")
+		require.Equal(t, 1, serviceTables(s[1]))
+		require.Equal(t, 4, allocatorTables(a))
+
+		unlock(s[1], "remote")
+		require.Equal(t, s[0].serviceID, lock(s[1], 2, "b").ServiceID)
+		unlock(s[1], "b")
+
+		// The owner forgets the table and binds it again. If the other service
+		// still has the old route, one transaction fails.
+		unlock(s[0], "local")
+		sweepUntilIdle(s[0])
+		require.Zero(t, serviceTables(s[0]))
+		require.Zero(t, allocatorTables(a))
+		again := lock(s[0], 2, "c")
+		unlock(s[0], "c")
+		require.Greater(t, again.Version, first.Version)
+		_, err := s[1].Lock(ctx, 2, [][]byte{{1}}, []byte("d"), opts)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged), "%v", err)
+		unlock(s[1], "d")
+		require.Equal(t, again, lock(s[1], 2, "d"))
+		unlock(s[1], "d")
+
+		invalid, err := a.Valid(s[0].serviceID, []byte("late"), []pb.LockTable{first})
+		require.NoError(t, err)
+		require.Equal(t, []uint64{first.Table}, invalid)
+
+		// That does not happen as long as both sweep at about the same time.
+		owner := s[0].remote.keeper.(*lockTableKeeper)
+		other := s[1].remote.keeper.(*lockTableKeeper)
+		for range idleSweepsLocal - 1 {
+			owner.sweepIdleTables(ctx)
+			other.sweepIdleTables(ctx)
+			_, err = s[1].GetLockTableBind(0, 2)
+			require.NoError(t, err)
+		}
+		require.Zero(t, serviceTables(s[1]))
+		require.Equal(t, 1, serviceTables(s[0]))
+		owner.sweepIdleTables(ctx)
+		require.Zero(t, serviceTables(s[0]))
+
+		// The next service that asks gets the table.
+		require.Equal(t, s[1].serviceID, lock(s[1], 2, "e").ServiceID)
+		unlock(s[1], "e")
+	})
+}
+
+func TestReleasedTableKeepsDefinitionChange(t *testing.T) {
+	runLockServiceTests(t, []string{"s1", "s2"}, func(a *lockTableAllocator, s []*service) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		waitCanRelease(t, s...)
+		opts := newTestRowExclusiveOptions()
+		opts.TableDefChanged = true
+		_, err := s[0].Lock(ctx, 1, [][]byte{{1}}, []byte("ddl"), opts)
+		require.NoError(t, err)
+		changedAt := timestamp.Timestamp{PhysicalTime: 100}
+		require.NoError(t, s[0].Unlock(ctx, []byte("ddl"), changedAt))
+		sweepUntilIdle(s[0])
+		require.Zero(t, allocatorTables(a))
+
+		opts.TableDefChanged = false
+		for i, service := range []*service{s[1], s[0]} {
+			for plan, stale := range map[int64]bool{99: true, 100: false} {
+				opts.PlanSnapshotTs = &timestamp.Timestamp{PhysicalTime: plan}
+				txn := fmt.Appendf(nil, "%d-%d", i, plan)
+				r, err := service.Lock(ctx, uint64(1+i), [][]byte{{1}}, txn, opts)
+				require.NoError(t, err)
+				require.Equal(t, stale, r.TableDefChangedAt != nil)
+				require.NoError(t, service.Unlock(ctx, txn, timestamp.Timestamp{}))
+			}
+		}
+	})
+}
+
+// Tables are released all the time while transactions lock them. Two
+// transactions that could both commit never have the same lock.
+func TestReleaseWhileLocking(t *testing.T) {
+	// As on a CN, the services know which transactions are alive. Otherwise, they
+	// are taken for orphans when another one waits long for their lock.
+	var active sync.Map
+	runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2", "s3"}, 10*time.Second, func(a *lockTableAllocator, s []*service) {
+		waitCanRelease(t, s...)
+		const tables = 8
+		var holders [tables]atomic.Int32
+		var locked, retried, released atomic.Int64
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		stop := time.Now().Add(3 * time.Second)
+
+		var wg sync.WaitGroup
+		for i, service := range s {
+			wg.Go(func() {
+				for time.Now().Before(stop) {
+					before := serviceTables(service)
+					sweepUntilIdle(service)
+					if serviceTables(service) < before {
+						released.Add(1)
+					}
+				}
+			})
+			for j := range 4 {
+				wg.Go(func() {
+					for n := 0; time.Now().Before(stop); n++ {
+						table := rand.IntN(tables)
+						txn := fmt.Appendf(nil, "%d-%d-%d", i, j, n)
+						active.Store(string(txn), nil)
+						r, err := service.Lock(ctx, uint64(table+1), [][]byte{{1}}, txn, newTestRowExclusiveOptions())
+						if err != nil {
+							if !moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged) &&
+								!moerr.IsMoErrCode(err, moerr.ErrLockTableNotFound) {
+								t.Errorf("lock: %v", err)
+							}
+							retried.Add(1)
+						} else {
+							invalid, err := a.Valid(service.serviceID, txn, []pb.LockTable{r.LockedOn})
+							if err != nil {
+								t.Errorf("valid: %v", err)
+							} else if len(invalid) == 0 {
+								locked.Add(1)
+								if holders[table].Add(1) != 1 {
+									t.Error("two transactions have the lock")
+								}
+								time.Sleep(time.Duration(rand.IntN(200)) * time.Microsecond)
+								holders[table].Add(-1)
+							}
+						}
+						if err := service.Unlock(ctx, txn, timestamp.Timestamp{}); err != nil {
+							t.Errorf("unlock: %v", err)
+						}
+						active.Delete(string(txn))
+						time.Sleep(time.Duration(rand.IntN(3000)) * time.Microsecond)
+					}
+				})
+			}
+		}
+		wg.Wait()
+		t.Logf("locked %d, retried %d, released %d times", locked.Load(), retried.Load(), released.Load())
+		require.Positive(t, locked.Load())
+		require.Positive(t, released.Load())
+	}, func(c *Config) {
+		c.TxnIterFunc = func(fn func([]byte) bool) {
+			active.Range(func(txn, _ any) bool { return fn([]byte(txn.(string))) })
+		}
+	})
+}
