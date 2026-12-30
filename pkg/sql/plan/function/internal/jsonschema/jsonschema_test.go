@@ -500,6 +500,55 @@ func TestRegexPOSIXClasses(t *testing.T) {
 	}
 }
 
+func TestRegexDialectBoundaries(t *testing.T) {
+	defer regexp2.StopTimeoutClock()
+	ctx := context.Background()
+	for _, tc := range []struct {
+		pattern, subject string
+		valid            bool
+	}{
+		{`[[:d:]]++`, "x", false},
+		{`[[:d:]]++`, "12", true},
+		{`a{2}{3}`, "aa", false},
+		{`a{2}{3}`, "aaaaaa", true},
+		{`[[.a.]]`, "a", true},
+		{`[[.a.]]`, "A", false},
+		{`[[.space.]]`, " ", true},
+		{`[[.a.]-c]`, "b", true},
+		{`[[.a.]-c]`, "d", false},
+		{`[[=zero=]]`, "0", true},
+		{`[[=zero=]]`, "a", false},
+		{`[[:d:][.space.]]`, "x", false},
+		{`\cA`, "A", true},
+		{`\cA`, "cA", false},
+		{`[\cA]`, "c", false},
+		{`[[=a=]]`, "A", true},
+		{`[[=a=]]`, "x", false},
+		{`[[.ab.]]`, "x", true}, // Invalid patterns are ignored.
+		{`\1(a)`, "x", true},
+		{`(a\1)`, "x", true},
+		{`((a)\2)`, "aa", true},
+		{`((a)\2)`, "ab", false},
+	} {
+		for _, prefix := range []string{"", "(?=.)"} {
+			pat := "^" + prefix + tc.pattern + "$"
+			raw, err := json.Marshal(map[string]string{"pattern": pat})
+			require.NoError(t, err)
+			compiled, err := Compile(ctx, "json_schema_valid", parseTestJSON(t, string(raw)), testTier2Compiler{})
+			require.NoError(t, err, pat)
+			for _, report := range []bool{false, true} {
+				res, err := compiled.Validate(ctx, parseTestJSON(t, strconv.Quote(tc.subject)), report, nil)
+				require.NoError(t, err, pat)
+				require.Equal(t, tc.valid, res.Valid, "%s on %q", pat, tc.subject)
+				require.Equal(t, !tc.valid, res.Err != nil, pat)
+				if report && !tc.valid {
+					require.Equal(t, ValidationError{Keyword: "pattern", SchemaLocation: "#", DocumentLocation: "#"}, *res.Err, pat)
+				}
+			}
+		}
+	}
+}
+
 func TestRegexECMATranslation(t *testing.T) {
 	defer regexp2.StopTimeoutClock()
 
@@ -517,6 +566,13 @@ func TestRegexECMATranslation(t *testing.T) {
 		{`[[:blanK:]]`, RegexStatusSyntaxInvalid},
 		{`[[:alpha:]-z]`, RegexStatusSyntaxInvalid},
 		{`[0-[:digit:]]`, RegexStatusSyntaxInvalid},
+		{`[a-[.c.]]`, RegexStatusSyntaxInvalid},
+		{`[[=a=]-z]`, RegexStatusSyntaxInvalid},
+		{`[[.0.]]`, RegexStatusSyntaxInvalid},
+		{`\1(a)`, RegexStatusSyntaxInvalid},
+		{`(a\1)`, RegexStatusSyntaxInvalid},
+		{`\c`, RegexStatusSyntaxInvalid},
+		{"a" + strings.Repeat("+", maxRegexASTDepth+1), RegexStatusBudgetExceeded},
 		{`\u0041`, RegexStatusValidTier1},
 		{`\cA`, RegexStatusValidTier1},
 		{`[^]`, RegexStatusValidTier1},

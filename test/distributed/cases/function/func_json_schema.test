@@ -154,6 +154,7 @@ insert into json_schema_draft4_rows values (3, '{"enum":[9007199254740993]}', '9
 insert into json_schema_draft4_rows values (11, '{"pattern":"^\\\\01$"}', '"x"'), (12, '{"pattern":"^(?=.)\\\\01$"}', '"\\u00001"'), (13, '{"properties":{"a:b":{"type":"string"}}}', '{"a:b":1}'), (14, '{"properties":{"a":{"type":"string"}},"patternProperties":{"^a":{"type":"number"}}}', '{"a":1}');
 insert into json_schema_draft4_rows values (15, '{"enum":[0]}', concat(repeat('[',100),'1',repeat(']',100))), (16, '{"not":{"enum":[0]}}', concat(repeat('{"a":',100),'1',repeat('}',100)));
 insert into json_schema_draft4_rows values (17, '{"pattern":"^[[:d:]]$"}', '"x"'), (18, '{"patternProperties":{"^(?=.)[[:DIGIT:]]$":{"type":"number"}}}', '{"1":false}'), (19, '{"pattern":"^(?=.)[[:W:]]$"}', '"_"'), (20, '{"pattern":"^[[:bogus:]]$"}', '"x"');
+insert into json_schema_draft4_rows values (21, '{"pattern":"^[[:d:]]++$"}', '"x"'), (22, '{"patternProperties":{"^(?=.)[[=a=]]$":{"type":"number"}}}', '{"A":false}'), (23, '{"pattern":"^[[.space.]]$"}', '" "');
 select id, json_schema_valid(s, d), json_schema_validation_report(s, d) from json_schema_draft4_rows order by id;
 drop table json_schema_draft4_rows;
 

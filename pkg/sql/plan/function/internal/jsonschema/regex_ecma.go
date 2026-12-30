@@ -73,6 +73,7 @@ const (
 	ccRange
 	ccShorthand
 	ccPOSIX
+	ccEquivalent
 )
 
 type ccItem struct {
@@ -118,13 +119,6 @@ func TranslateMySQLRegex(pat string) RegexTranslation {
 	if p.pos != len(p.src) {
 		return RegexTranslation{Status: RegexStatusSyntaxInvalid}
 	}
-	if p.captureCount > maxRegexCaptureGroups {
-		return RegexTranslation{Status: RegexStatusBudgetExceeded}
-	}
-	if status := p.resolveBackrefs(ast); status != 0 {
-		return RegexTranslation{Status: status}
-	}
-
 	if p.needsTier2 {
 		var b strings.Builder
 		b.Grow(len(pat) + 32)
@@ -152,6 +146,7 @@ type ecmaParser struct {
 	src          string
 	pos          int
 	captureCount int
+	closed       [maxRegexCaptureGroups + 1]bool
 	needsTier2   bool
 }
 
@@ -296,6 +291,7 @@ func (p *ecmaParser) parseGroup(depth int) (*regexNode, bool, RegexStatus) {
 	}
 
 	p.captureCount++
+	group := p.captureCount
 	if p.captureCount > maxRegexCaptureGroups {
 		return nil, false, RegexStatusBudgetExceeded
 	}
@@ -307,13 +303,30 @@ func (p *ecmaParser) parseGroup(depth int) (*regexNode, bool, RegexStatus) {
 		return nil, false, RegexStatusSyntaxInvalid
 	}
 	p.pos++
+	p.closed[group] = true
 	return &regexNode{kind: rnGroup, capturing: true, child: inner}, true, 0
 }
 
 func (p *ecmaParser) maybeParseQuantifier(atom *regexNode) (*regexNode, RegexStatus) {
-	if p.pos >= len(p.src) {
-		return atom, 0
+	// libstdc++ applies successive quantifiers to the previous result.
+	// Group explicitly so neither backend interprets them as modifiers.
+	for depth := 0; p.pos < len(p.src) && strings.IndexByte("*+?{", p.src[p.pos]) >= 0; depth++ {
+		if depth >= maxRegexASTDepth {
+			return nil, RegexStatusBudgetExceeded
+		}
+		if depth > 0 {
+			atom = &regexNode{kind: rnGroup, child: atom}
+		}
+		var st RegexStatus
+		atom, st = p.parseQuantifier(atom)
+		if st != 0 {
+			return nil, st
+		}
 	}
+	return atom, 0
+}
+
+func (p *ecmaParser) parseQuantifier(atom *regexNode) (*regexNode, RegexStatus) {
 	var minQ, maxQ int
 	switch p.src[p.pos] {
 	case '*':
@@ -331,8 +344,6 @@ func (p *ecmaParser) maybeParseQuantifier(atom *regexNode) (*regexNode, RegexSta
 		if st != 0 {
 			return nil, st
 		}
-	default:
-		return atom, 0
 	}
 	lazy := false
 	if p.pos < len(p.src) && p.src[p.pos] == '?' {
@@ -446,9 +457,12 @@ func (p *ecmaParser) parseEscapeOutsideClass() (*regexNode, bool, RegexStatus) {
 			p.pos++
 		}
 		num, err := strconv.Atoi(p.src[start:p.pos])
-		if err != nil {
+		// A reference must point to an already closed capture, even
+		// when the total capture count would permit a forward reference.
+		if err != nil || num > p.captureCount || !p.closed[num] {
 			return nil, false, RegexStatusSyntaxInvalid
 		}
+		p.needsTier2 = true
 		return &regexNode{kind: rnBackref, backref: num}, true, 0
 	case 'x':
 		p.pos++
@@ -464,6 +478,13 @@ func (p *ecmaParser) parseEscapeOutsideClass() (*regexNode, bool, RegexStatus) {
 			return nil, false, RegexStatusSyntaxInvalid
 		}
 		return &regexNode{kind: rnLiteral, lit: r}, true, 0
+	case 'c':
+		// libstdc++ consumes the character after \c as a literal.
+		p.pos++
+		if p.pos == len(p.src) {
+			return nil, false, RegexStatusSyntaxInvalid
+		}
+		fallthrough
 	default:
 		// Identity escape in Linux libstdc++ std::regex ECMAScript:
 		// Let the quantifier parser distinguish \p{2} from invalid \p{L}.
@@ -512,6 +533,10 @@ func (p *ecmaParser) parseCharClass() (*regexNode, RegexStatus) {
 				return nil, RegexStatusSyntaxInvalid
 			}
 			p.pos++ // skip '-'
+			// libstdc++ accepts a collating symbol only on the left.
+			if strings.HasPrefix(p.src[p.pos:], "[.") {
+				return nil, RegexStatusSyntaxInvalid
+			}
 			second, st := p.parseClassAtom()
 			if st != 0 {
 				return nil, st
@@ -528,18 +553,29 @@ func (p *ecmaParser) parseCharClass() (*regexNode, RegexStatus) {
 }
 
 func (p *ecmaParser) parseClassAtom() (ccItem, RegexStatus) {
-	if strings.HasPrefix(p.src[p.pos:], "[:") {
+	if p.src[p.pos] == '[' && p.pos+1 < len(p.src) && strings.IndexByte(":.=", p.src[p.pos+1]) >= 0 {
+		marker := p.src[p.pos+1]
 		name := p.src[p.pos+2:]
-		end := strings.Index(name, ":]")
+		end := strings.Index(name, string(marker)+"]")
 		if end < 0 {
 			return ccItem{}, RegexStatusSyntaxInvalid
 		}
-		ranges := posixClassRanges(name[:end])
-		if ranges == "" {
+		p.pos += end + 4
+		if marker == ':' {
+			ranges := posixClassRanges(name[:end])
+			if ranges == "" {
+				return ccItem{}, RegexStatusSyntaxInvalid
+			}
+			return ccItem{kind: ccPOSIX, posix: ranges}, 0
+		}
+		r, ok := collatingChar(name[:end])
+		if !ok {
 			return ccItem{}, RegexStatusSyntaxInvalid
 		}
-		p.pos += end + 4
-		return ccItem{kind: ccPOSIX, posix: ranges}, 0
+		if marker == '=' {
+			return ccItem{kind: ccEquivalent, r1: r}, 0
+		}
+		return ccItem{kind: ccLit, r1: r}, 0
 	}
 	if p.src[p.pos] != '\\' {
 		r, size := utf8.DecodeRuneInString(p.src[p.pos:])
@@ -593,34 +629,17 @@ func (p *ecmaParser) parseClassAtom() (ccItem, RegexStatus) {
 			return ccItem{}, RegexStatusSyntaxInvalid
 		}
 		return ccItem{kind: ccLit, r1: r}, 0
+	case 'c':
+		p.pos++
+		if p.pos == len(p.src) {
+			return ccItem{}, RegexStatusSyntaxInvalid
+		}
+		fallthrough
 	default:
 		r, size := utf8.DecodeRuneInString(p.src[p.pos:])
 		p.pos += size
 		return ccItem{kind: ccLit, r1: r}, 0
 	}
-}
-
-func (p *ecmaParser) resolveBackrefs(n *regexNode) RegexStatus {
-	if n == nil {
-		return 0
-	}
-	switch n.kind {
-	case rnBackref:
-		if n.backref > p.captureCount {
-			return RegexStatusSyntaxInvalid
-		}
-		p.needsTier2 = true
-		return 0
-	case rnGroup, rnLookahead, rnRepeat:
-		return p.resolveBackrefs(n.child)
-	case rnConcat, rnAlt:
-		for _, c := range n.children {
-			if st := p.resolveBackrefs(c); st != 0 {
-				return st
-			}
-		}
-	}
-	return 0
 }
 
 // --- RE2 Emitter (Tier 1) ---
@@ -675,7 +694,7 @@ func emitRE2(b *strings.Builder, n *regexNode) {
 	case rnShorthand:
 		emitShorthand(b, n.shorthand, false, false)
 	case rnCharClass:
-		emitRE2CharClass(b, n)
+		emitCharClass(b, n, false)
 	case rnGroup:
 		if n.capturing {
 			b.WriteByte('(')
@@ -715,36 +734,6 @@ func emitRE2Rune(b *strings.Builder, r rune) {
 	b.WriteRune(r)
 }
 
-func emitRE2CharClass(b *strings.Builder, n *regexNode) {
-	if len(n.ccItems) == 0 {
-		if n.negated {
-			b.WriteString(`(?s:.)`)
-		} else {
-			b.WriteString(`[^\s\S]`)
-		}
-		return
-	}
-	b.WriteByte('[')
-	if n.negated {
-		b.WriteByte('^')
-	}
-	for _, it := range n.ccItems {
-		switch it.kind {
-		case ccLit:
-			emitClassRune(b, it.r1, false)
-		case ccRange:
-			emitClassRune(b, it.r1, false)
-			b.WriteByte('-')
-			emitClassRune(b, it.r2, false)
-		case ccShorthand:
-			emitShorthand(b, it.shorthand, true, false)
-		case ccPOSIX:
-			b.WriteString(it.posix)
-		}
-	}
-	b.WriteByte(']')
-}
-
 // --- internal/regexp2 Emitter (Tier 2) ---
 
 func emitRegexp2(b *strings.Builder, n *regexNode) {
@@ -766,7 +755,7 @@ func emitRegexp2(b *strings.Builder, n *regexNode) {
 	case rnShorthand:
 		emitShorthand(b, n.shorthand, false, true)
 	case rnCharClass:
-		emitRegexp2CharClass(b, n)
+		emitCharClass(b, n, true)
 	case rnBackref:
 		b.WriteByte('\\')
 		b.WriteString(strconv.Itoa(n.backref))
@@ -817,9 +806,11 @@ func emitRegexp2Rune(b *strings.Builder, r rune) {
 	b.WriteRune(r)
 }
 
-func emitRegexp2CharClass(b *strings.Builder, n *regexNode) {
+func emitCharClass(b *strings.Builder, n *regexNode, isRegexp2 bool) {
 	if len(n.ccItems) == 0 {
-		if n.negated {
+		if n.negated && !isRegexp2 {
+			b.WriteString(`(?s:.)`)
+		} else if n.negated {
 			b.WriteString(`[\s\S]`)
 		} else {
 			b.WriteString(`[^\s\S]`)
@@ -833,13 +824,21 @@ func emitRegexp2CharClass(b *strings.Builder, n *regexNode) {
 	for _, it := range n.ccItems {
 		switch it.kind {
 		case ccLit:
-			emitClassRune(b, it.r1, true)
+			emitClassRune(b, it.r1, isRegexp2)
+		case ccEquivalent:
+			emitClassRune(b, it.r1, isRegexp2)
+			// The classic locale folds only ASCII letters for equivalence.
+			if 'a' <= it.r1 && it.r1 <= 'z' {
+				b.WriteRune(it.r1 - 'a' + 'A')
+			} else if 'A' <= it.r1 && it.r1 <= 'Z' {
+				b.WriteRune(it.r1 - 'A' + 'a')
+			}
 		case ccRange:
-			emitClassRune(b, it.r1, true)
+			emitClassRune(b, it.r1, isRegexp2)
 			b.WriteByte('-')
-			emitClassRune(b, it.r2, true)
+			emitClassRune(b, it.r2, isRegexp2)
 		case ccShorthand:
-			emitShorthand(b, it.shorthand, true, true)
+			emitShorthand(b, it.shorthand, true, isRegexp2)
 		case ccPOSIX:
 			b.WriteString(it.posix)
 		}
@@ -946,6 +945,30 @@ func emitQuantifier(b *strings.Builder, n *regexNode) {
 	if n.lazy {
 		b.WriteByte('?')
 	}
+}
+
+// The classic locale names ASCII letters directly and all other
+// collating symbols by their portable character names.
+func collatingChar(name string) (rune, bool) {
+	if len(name) == 1 && (('a' <= name[0] && name[0] <= 'z') || ('A' <= name[0] && name[0] <= 'Z')) {
+		return rune(name[0]), true
+	}
+	r, ok := collatingSymbols[name]
+	return r, ok
+}
+
+var collatingSymbols = map[string]rune{
+	"NUL": 0, "SOH": 1, "STX": 2, "ETX": 3, "EOT": 4, "ENQ": 5, "ACK": 6,
+	"alert": '\a', "backspace": '\b', "tab": '\t', "newline": '\n', "vertical-tab": '\v', "form-feed": '\f', "carriage-return": '\r',
+	"SO": 14, "SI": 15, "DLE": 16, "DC1": 17, "DC2": 18, "DC3": 19, "DC4": 20, "NAK": 21, "SYN": 22, "ETB": 23,
+	"CAN": 24, "EM": 25, "SUB": 26, "ESC": 27, "IS4": 28, "IS3": 29, "IS2": 30, "IS1": 31, "DEL": 127,
+	"space": ' ', "exclamation-mark": '!', "quotation-mark": '"', "number-sign": '#', "dollar-sign": '$', "percent-sign": '%',
+	"ampersand": '&', "apostrophe": '\'', "left-parenthesis": '(', "right-parenthesis": ')', "asterisk": '*', "plus-sign": '+',
+	"comma": ',', "hyphen": '-', "period": '.', "slash": '/', "zero": '0', "one": '1', "two": '2', "three": '3', "four": '4',
+	"five": '5', "six": '6', "seven": '7', "eight": '8', "nine": '9', "colon": ':', "semicolon": ';', "less-than-sign": '<',
+	"equals-sign": '=', "greater-than-sign": '>', "question-mark": '?', "commercial-at": '@', "left-square-bracket": '[',
+	"backslash": '\\', "right-square-bracket": ']', "circumflex": '^', "underscore": '_', "grave-accent": '\x60',
+	"left-curly-bracket": '{', "vertical-line": '|', "right-curly-bracket": '}', "tilde": '~',
 }
 
 // libstdc++ regex_traits::lookup_classname folds ASCII case and supports

@@ -82,7 +82,7 @@ Before finalizing any semantic rule, **247 SQL probes** (236 scalar/text cases +
 5. **Linux `libstdc++` `std::regex(ECMAScript)` measured table**:
    - Supported & matching: lookaheads `(?=a)a`, `(?!z)z`, `^(?!a)z$`, backreferences `(a)\1`, large quantifiers `a{1001}`, POSIX `[[:alpha:]]`, `\u0041`, `[\b]`, `[^]` (matches `\n`), `[]` (matches nothing).
    - `\s` matches `\v` (`\u000b`) and rejects NBSP (`\u00a0`); `.` rejects `\r`, `\n`, `\u2028`.
-   - Identity escapes in `libstdc++`: `\a`→`'a'`, `\e`→`'e'`, `\A`→`'A'`, `\Z`→`'Z'`, **`\cA`→`"cA"`** (verified: `re_ctrl_esc_ctrl1` = `0`, `re_ctrl_esc_lit_cA` = `1`); `[a-z-[aeiou]]` parses as class `[a-z-[aeiou]` + literal `]` (NOT `.NET` subtraction).
+   - Identity escapes in `libstdc++`: `\a`→`'a'`, `\e`→`'e'`, `\A`→`'A'`, `\Z`→`'Z'`, `\cA`→`A` (the unanchored Phase 0 probe matches the final `A` of `cA`, confirmed with anchored Linux `std::regex` probes); `[a-z-[aeiou]]` parses as class `[a-z-[aeiou]` + literal `]` (NOT `.NET` subtraction).
    - Syntax errors (silently ignored → `1`; in `patternProperties`, key never matches): `(?<=a)b`, `(?<!a)b`, `(?<n>a)`, `(?i)a`, `(?>a)`, `(?P<n>a)`, `{foo}`, `a{,2}`, `\p{L}`, `[`.
 6. **Additional intentional deviation recorded**: When a constant schema is syntactically invalid JSON or non-object and every document row is `NULL`, MySQL 8.0.45 errors during `fix_fields` (`ERROR 3141`/`3853`), whereas MatrixOne preserves its existing `hasEvaluableJsonSchemaDoc` NULL short-circuit contract (returning `NULL`).
 
@@ -211,7 +211,7 @@ No raw pattern string is ever passed directly to Go RE2 or `internal/regexp2`.
        - `\s` → `[\t\n\v\f\r ]` (matches `\v`, excludes NBSP, matching Phase 0!)
        - `\S` → `[^\t\n\v\f\r ]`
        - `\uXXXX` → `\x{XXXX}`, `[\b]` → `[\x08]`, `[^]` → `(?s:.)`, `[]` → `[^\s\S]`
-       - Identity escapes (`\a`, `\e`, `\A`, `\Z`, `\cA` → literal `a`, `e`, `A`, `Z`, `cA`) emitted as escaped/literal characters
+       - Identity escapes (`\a`, `\e`, `\A`, `\Z`, `\cA` → literal `a`, `e`, `A`, `Z`, `A`) emitted as escaped/literal characters
        - Resolve POSIX classes in the parser using the Linux `libstdc++` ASCII class names and case folding, including `d`, `w` and `s`. Emit the same ranges for both tiers. Unknown names such as `word` and `ascii` are syntax errors under D3.
        - `[a-z-[aeiou]]` emitted with escaped `-` / `]` preserving `libstdc++` semantics (never `.NET` subtraction!)
        - Pattern string cloned (`strings.Clone`) before `regexp.Compile`; immutable `*regexp.Regexp` cached in `*CompiledSchema`.
