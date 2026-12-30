@@ -1015,9 +1015,15 @@ func (b cdcSQLBuilder) ISCPLogUpdateResultSQL(
 // ISCPLogAdvanceWatermarkSQL preserves initialization and diagnostics when an
 // idle job advances its watermark.
 func (b cdcSQLBuilder) ISCPLogAdvanceWatermarkSQL(accountID uint32, tableID uint64, jobName string, jobID uint64, watermark types.TS, prevLSN uint64) string {
+	const lsn = "JSON_EXTRACT(job_status, '$.LSN')"
+	lsnMatches := fmt.Sprintf("%s = '%d'", lsn, prevLSN)
+	// Older JSON objects can omit LSN. Decoding them into JobStatus yields zero.
+	if prevLSN == 0 {
+		lsnMatches = "(" + lsnMatches + " OR " + lsn + " IS NULL)"
+	}
 	return fmt.Sprintf("UPDATE mo_catalog.mo_iscp_log SET watermark = '%s', job_status = JSON_SET(job_status, '$.LSN', %d) "+
-		"WHERE account_id = %d AND table_id = %d AND job_name = %s AND job_id = %d AND job_state = 3 AND drop_at IS NULL AND JSON_EXTRACT(job_status, '$.LSN') = '%d'",
-		watermark.ToString(), prevLSN+1, accountID, tableID, sqlquote.String(jobName), jobID, prevLSN)
+		"WHERE account_id = %d AND table_id = %d AND job_name = %s AND job_id = %d AND job_state = 3 AND drop_at IS NULL AND %s",
+		watermark.ToString(), prevLSN+1, accountID, tableID, sqlquote.String(jobName), jobID, lsnMatches)
 }
 
 // ISCPLogGuardIterationSQL makes a snapshot output transaction conflict with

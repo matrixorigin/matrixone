@@ -1238,13 +1238,6 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 			return builder.forceProjectedParamAssignment(expr, param, targetType, isIgnore)
 		}
 	}
-	if expr.Typ.Id == int32(types.T_enum) && targetType.Id == int32(types.T_bit) {
-		var err error
-		expr, err = appendCastBeforeExpr(builder.GetContext(), expr, Type{Id: int32(types.T_uint64)})
-		if err != nil {
-			return nil, err
-		}
-	}
 	if isEnumPlanType(&targetType) && expr.Typ.Id == int32(types.T_enum) && !isEnumPlanType(&expr.Typ) {
 		if sourceType, ok := builder.projectedEnumConversionType(sourceExpr); ok {
 			projected := *expr

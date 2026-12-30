@@ -213,6 +213,7 @@ type JobEntry struct {
 	stage              int8
 	dropAt             types.Timestamp
 	currentLSN         uint64
+	idleWatermarkStale bool
 }
 
 type JobKey struct {

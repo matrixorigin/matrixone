@@ -15,10 +15,15 @@
 package checkpoint
 
 import (
+	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestFilterEntriesByTimestamp tests the filterEntriesByTimestamp function
@@ -199,4 +204,33 @@ func createMockCheckpointEntry(start, end int64) *CheckpointEntry {
 		state: ST_Finished,
 		doneC: make(chan struct{}),
 	}
+}
+
+func TestListLatestSnapshotCheckpoint(t *testing.T) {
+	fs, err := fileservice.NewMemoryFS("test", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	deleted := func(end int64) map[string]struct{} {
+		start, to := types.TS{}, types.BuildTS(end, 0)
+		return map[string]struct{}{ioutil.EncodeCKPMetadataName(start, to): {}}
+	}
+	calls := 0
+	list := func(lists ...map[string]struct{}) func() map[string]struct{} {
+		calls = 0
+		return func() map[string]struct{} {
+			calls++
+			return lists[min(calls, len(lists))-1]
+		}
+	}
+
+	// The file is gone, and so are the next ones. The last list can be read.
+	_, err = ListLatestSnapshotCheckpoint(
+		context.Background(), "", fs, types.BuildTS(5, 0), list(deleted(10), deleted(20), nil))
+	require.NoError(t, err)
+	require.Equal(t, 3, calls)
+
+	// A file that is missing but still in the list is an error.
+	_, err = ListLatestSnapshotCheckpoint(
+		context.Background(), "", fs, types.BuildTS(5, 0), list(deleted(10)))
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+	require.Equal(t, 2, calls)
 }

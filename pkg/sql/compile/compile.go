@@ -1167,6 +1167,10 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	defer func() { c.foundRowsOwnerNode, c.plainOffsetNode = nil, nil }()
 	var err error
 	c.compiledRightSingleNodes = nil
+	defer func() {
+		ReleaseScopes(c.coordinatorBroadcastBuilds)
+		c.coordinatorBroadcastBuilds = nil
+	}()
 	var streams plan2.PublishedViewStreams
 	if c.publishedView != nil {
 		streams = c.publishedView.streams
@@ -1180,10 +1184,20 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		v2.TxnStatementCompileQueryHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	if err := c.sizePublishedViewScans(qry); err != nil {
+	fullPublishedViewScanSizes, err := c.sizePublishedViewScans(qry)
+	if err == nil {
+		c.execType = vectorQueryExecType(plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry)
+	}
+	if err != nil || c.execType == plan2.ExecTypeAP_MULTICN {
+		// A multi-CN statement can exclude the coordinator. Leave all scan
+		// placement inputs at their original sizes for that execution.
+		for _, size := range fullPublishedViewScanSizes {
+			size.stats.BlockNum = size.blockNum
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
-	c.execType = vectorQueryExecType(plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry)
 
 	c.cnList, err = c.scheduleQueryWorkers()
 	if err != nil {
@@ -1310,14 +1324,14 @@ func (c *Compile) isAdaptiveVectorSearch(qry *plan.Query) bool {
 
 func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Scope, error) {
 	if qry.Nodes[step].NodeType == plan.Node_SINK {
-		return ss, nil
+		return c.attachCoordinatorBroadcastBuilds(ss), nil
 	}
 
 	switch qry.StmtType {
 	case plan.Query_DELETE, plan.Query_INSERT, plan.Query_UPDATE, plan.Query_MERGE:
 		if !qry.HasReturning || qry.ReturningStep < 0 || int(qry.ReturningStep) >= len(qry.Steps) || qry.Steps[qry.ReturningStep] != step {
 			updateScopesLastFlag(ss)
-			return ss, nil
+			return c.attachCoordinatorBroadcastBuilds(ss), nil
 		}
 		fallthrough
 	default:
@@ -1341,7 +1355,7 @@ func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Sco
 				WithBlock(c.needBlock).
 				WithAdaptive(isAdaptive),
 		)
-		return []*Scope{rs}, nil
+		return c.attachCoordinatorBroadcastBuilds([]*Scope{rs}), nil
 	}
 }
 
@@ -5302,27 +5316,19 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 }
 
 func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildScopes []*Scope) []*Scope {
-	if !c.IsSingleScope(buildScopes) { // first merge scopes of build side, will optimize this in the future
-		buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
-		buildScopes = []*Scope{c.newMergeScope(buildScopes)}
-	}
-
 	if len(rs) == 1 { // broadcast join on single cn
+		if !c.IsSingleScope(buildScopes) {
+			buildScopes = c.mergeShuffleScopesIfNeeded(buildScopes, false)
+			buildScopes = []*Scope{c.newMergeScope(buildScopes)}
+		}
 		buildScopes[0].setRootOperator(constructJoinBuildOperator(c, rs[0].RootOp, int32(rs[0].NodeInfo.Mcpu)))
 		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
 		return rs
 	}
 
-	buildScopeAttached := false
-	for i := range rs {
-		if sameExecutionNode(rs[i].NodeInfo, buildScopes[0].NodeInfo) {
-			rs[i].PreScopes = append(rs[i].PreScopes, buildScopes[0])
-			buildScopeAttached = true
-			break
-		}
-	}
-	if !buildScopeAttached {
-		rs[0].PreScopes = append(rs[0].PreScopes, buildScopes[0])
+	host, build := c.multiProbeBroadcastBuild(rs, buildScopes)
+	if host != nil {
+		host.PreScopes = append(host.PreScopes, build)
 	}
 
 	groups := c.groupBroadcastProbeScopesByCN(rs, c.queryWorkerStageNodes())
@@ -5350,9 +5356,13 @@ func (c *Compile) compileBuildSideForBroadcastJoin(node *plan.Node, rs, buildSco
 		buildOpScopes = append(buildOpScopes, bs)
 	}
 
-	dispatchArg := constructDispatch(0, buildOpScopes, buildScopes[0], node, false)
+	dispatchArg := constructDispatch(0, buildOpScopes, build, node, false)
 	dispatchArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
-	buildScopes[0].setRootOperator(dispatchArg)
+	build.setRootOperator(dispatchArg)
+	if host == nil {
+		build.IsEnd = true
+		c.coordinatorBroadcastBuilds = append(c.coordinatorBroadcastBuilds, build)
+	}
 	return rs
 }
 
@@ -6817,13 +6827,21 @@ func (c *Compile) newDeleteMergeScope(arg *deletion.Deletion, ss []*Scope, node 
 }
 
 func (c *Compile) newEmptyMergeScope() *Scope {
+	return newEmptyMergeScopeOnNode(toEngineNode(c.currentCNWorker()))
+}
+
+func newEmptyMergeScopeOnNode(node engine.Node) *Scope {
 	rs := newScope(Merge)
-	rs.NodeInfo = scopeNodeWithMcpu(toEngineNode(c.currentCNWorker()), 1) //merge scope is single parallel by default
+	rs.NodeInfo = scopeNodeWithMcpu(node, 1)
 	return rs
 }
 
 func (c *Compile) newMergeScope(ss []*Scope) *Scope {
-	rs := c.newEmptyMergeScope()
+	return c.newMergeScopeOnNode(ss, toEngineNode(c.currentCNWorker()))
+}
+
+func (c *Compile) newMergeScopeOnNode(ss []*Scope, node engine.Node) *Scope {
+	rs := newEmptyMergeScopeOnNode(node)
 	ss = c.groupRemoteRunDependenciesByCNIfNeeded(ss, rs.NodeInfo)
 	rs.PreScopes = ss
 

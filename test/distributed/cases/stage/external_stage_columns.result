@@ -154,7 +154,7 @@ show create table t3;
 t3  ¦  CREATE TABLE `t3` (
   `col1` char(225) DEFAULT 'a',
   `col3` text DEFAULT NULL
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table t3;
 drop stage stage03;
 drop table if exists t4;
@@ -284,7 +284,7 @@ show create table t6;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t6  ¦  CREATE TABLE `t6` (
   `col2` varchar(20) DEFAULT NULL
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table t6;
 drop stage stage06;
 drop table if exists t7;
@@ -314,7 +314,7 @@ show create table t7;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t7  ¦  CREATE TABLE `t7` (
   `col1` text DEFAULT NULL
-) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+) DEFAULT CHARACTER SET utf8mb4
 drop table t7;
 drop stage stage07;
 drop database if exists db01;

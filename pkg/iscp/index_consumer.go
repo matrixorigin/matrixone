@@ -23,13 +23,17 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -144,6 +148,77 @@ func (c *IndexConsumer) validateOutputTables(ctx context.Context, accountID uint
 		}
 	}
 	return nil
+}
+
+// lockOutputTablesForWrite takes the same hidden table locks as ALTER in
+// TableDef.Indexes order before FULLTEXT2 allocates a tail chunk ID. A newer
+// commit cannot be read on the pinned SI snapshot, even if MERGE released its
+// locks before we arrived. Abort the whole flush so ISCP can retry it.
+func (c *IndexConsumer) lockOutputTablesForWrite(sqlproc *sqlexec.SqlProcess) (timestamp.Timestamp, error) {
+	ctx := sqlproc.GetContext()
+	txnOp := sqlproc.Txn()
+	if txnOp == nil || len(c.outputTables) == 0 {
+		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "iscp fulltext2 output transaction or tables missing")
+	}
+	txn := txnOp.Txn()
+	if !txn.IsPessimistic() {
+		return timestamp.Timestamp{}, nil
+	}
+	// The runtime is registered by CN UUID. TxnMeta.LockService also
+	// contains the service start time and identifies the specific instance.
+	rt := runtime.ServiceRuntime(c.cnUUID)
+	if rt == nil {
+		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "iscp fulltext2 CN runtime unavailable")
+	}
+	v, _ := rt.GetGlobalVariables(runtime.LockService)
+	ls, ok := v.(lockservice.LockService)
+	if !ok || ls == nil || ls.GetServiceID() != txn.LockService {
+		return timestamp.Timestamp{}, moerr.NewInternalError(ctx, "iscp fulltext2 lock service unavailable or changed")
+	}
+
+	// Both FULLTEXT2 hidden tables (storage: __mo_cpkey_col, metadata: index_id)
+	// have T_varchar primary keys; match lockop's table-lock range key encoding.
+	packer := types.NewPacker()
+	defer packer.Close()
+	packer.EncodeStringType([]byte{})
+	minKey := packer.Bytes()
+	packer.Reset()
+	packer.EncodeStringTypeMax()
+	maxKey := packer.Bytes()
+	rows := [][]byte{minKey, maxKey}
+
+	opts := lock.LockOptions{
+		Granularity: lock.Granularity_Range,
+		Mode:        lock.LockMode_Exclusive,
+		Policy:      lock.WaitPolicy_Wait,
+		SnapShotTs:  txnOp.CreateTS(),
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		opts.LockWaitDeadline = dl.UnixNano()
+	}
+	var latest timestamp.Timestamp
+	var changed uint64
+	for _, output := range c.outputTables {
+		if txnOp.LockSkipped(output.id, opts.Mode) {
+			continue
+		}
+		result, err := ls.Lock(ctx, output.id, rows, txn.ID, opts)
+		if err != nil {
+			return timestamp.Timestamp{}, err
+		}
+		if err := txnOp.AddLockTable(result.LockedOn); err != nil {
+			return timestamp.Timestamp{}, err
+		}
+		if latest.Less(result.Timestamp) {
+			latest, changed = result.Timestamp, output.id
+		}
+	}
+	// SnapshotTS is exclusive, even when MERGE released its lock just
+	// before our request and the lock service reports no wait.
+	if !latest.IsEmpty() && txn.SnapshotTS.LessEq(latest) {
+		return latest, moerr.NewTxnWWConflict(ctx, changed, "iscp fulltext2 output table changed concurrently")
+	}
+	return timestamp.Timestamp{}, nil
 }
 
 // Invalidate after the consumer's output transaction finishes. Evicting only

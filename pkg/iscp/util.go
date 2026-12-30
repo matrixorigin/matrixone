@@ -188,6 +188,13 @@ func extractRowFromVector(ctx context.Context, vec *vector.Vector, i int, row []
 			scale := vec.GetType().Scale
 			row[i] = vector.GetFixedAtWithTypeCheck[types.Decimal128](vec, rowIndex).Format(scale)
 		}
+	case types.T_decimal256:
+		value := vector.GetFixedAtWithTypeCheck[types.Decimal256](vec, rowIndex)
+		if repr == ReprNative {
+			row[i] = value
+		} else {
+			row[i] = value.Format(vec.GetType().Scale)
+		}
 	case types.T_uuid:
 		if repr == ReprNative {
 			row[i] = vector.GetFixedAtWithTypeCheck[types.Uuid](vec, rowIndex)
@@ -219,6 +226,14 @@ func copyBytes(src []byte) []byte {
 	} else {
 		return []byte{}
 	}
+}
+
+// Comparing a decimal key to a quoted string can coerce both sides to DOUBLE.
+func appendDeleteKeyLiteral(ctx context.Context, buf []byte, value any, typ *types.Type) ([]byte, error) {
+	if typ.IsDecimal() && value != nil {
+		return fmt.Appendf(buf, "CAST('%s' AS DECIMAL(%d,%d))", value.(string), typ.Width, typ.Scale), nil
+	}
+	return convertColIntoSql(ctx, value, typ, buf)
 }
 
 func convertColIntoSql(
@@ -348,12 +363,7 @@ func convertColIntoSql(
 		sqlBuff = appendByte(sqlBuff, '\'')
 		sqlBuff = appendString(sqlBuff, value)
 		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_decimal64:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_decimal128:
+	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
 		value := data.(string)
 		sqlBuff = appendByte(sqlBuff, '\'')
 		sqlBuff = appendString(sqlBuff, value)

@@ -860,11 +860,11 @@ create table name04 (col1 int, col2 varchar(10));
 alter table name04 change column col1 col1New varchar(10);
 show create table name04;
 Table    Create Table
-name04    CREATE TABLE `name04` (\n  `col1New` varchar(10) DEFAULT NULL,\n  `col2` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+name04    CREATE TABLE `name04` (\n  `col1New` varchar(10) DEFAULT NULL,\n  `col2` varchar(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 alter table name04 change column col2 col2New char(20);
 show create table name04;
 Table    Create Table
-name04    CREATE TABLE `name04` (\n  `col1New` varchar(10) DEFAULT NULL,\n  `col2New` char(20) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+name04    CREATE TABLE `name04` (\n  `col1New` varchar(10) DEFAULT NULL,\n  `col2New` char(20) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 drop table name04;
 drop table if exists name05;
 create table name05 (col1 int, col2 decimal);
@@ -901,7 +901,7 @@ alter table bool01 change col2 col2New bool after col1;
 invalid input: 'q' is not a valid bool expression
 show create table bool01;
 Table    Create Table
-bool01    CREATE TABLE `bool01` (\n  `col1` int DEFAULT NULL,\n  `col2` char(1) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+bool01    CREATE TABLE `bool01` (\n  `col1` int DEFAULT NULL,\n  `col2` char(1) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 show columns from bool01;
 Field    Type    Null    Key    Default    Extra
 col1    int    YES        null
@@ -926,7 +926,7 @@ col1    col2
 alter table char01 change col2 col2New varchar(20) after col1;
 show create table char01;
 Table    Create Table
-char01    CREATE TABLE `char01` (\n  `col1` int DEFAULT NULL,\n  `col2New` varchar(20) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+char01    CREATE TABLE `char01` (\n  `col1` int DEFAULT NULL,\n  `col2New` varchar(20) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 insert into char01 values (100, '**(*(&(*UJHI');
 truncate table char01;
 select * from char01;
@@ -953,7 +953,7 @@ col1    col2
 alter table char02 change col2 col2New char(20) first;
 show create table char02;
 Table    Create Table
-char02    CREATE TABLE `char02` (\n  `col2New` char(20) DEFAULT NULL,\n  `col1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+char02    CREATE TABLE `char02` (\n  `col2New` char(20) DEFAULT NULL,\n  `col1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 insert into char02 values ('738fewhu&^YUH', 100);
 select * from char02;
 col2new    col1
@@ -997,7 +997,7 @@ alter table char03 change col2 col2New varchar(5);
 internal error: Can't cast column from CHAR type to VARCHAR type because of one or more values in that column. Src length 10 is larger than Dest length 5
 show create table char03;
 Table    Create Table
-char03    CREATE TABLE `char03` (\n  `col1` int DEFAULT NULL,\n  `col2` char(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+char03    CREATE TABLE `char03` (\n  `col1` int DEFAULT NULL,\n  `col2` char(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 show columns from char03;
 Field    Type    Null    Key    Default    Extra
 col1    int    YES        null
@@ -1023,7 +1023,7 @@ alter table char04 change col2 col2New char(10) not null;
 Column 'col2New' cannot be null
 show create table char04;
 Table    Create Table
-char04    CREATE TABLE `char04` (\n  `col1` varchar(200) DEFAULT NULL,\n  `col2` char(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+char04    CREATE TABLE `char04` (\n  `col1` varchar(200) DEFAULT NULL,\n  `col2` char(10) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 insert into char04 values (4, 'eyuiwqewq3');
 select * from char04;
 col1    col2
@@ -1138,7 +1138,7 @@ insert into primary01 values (2, '243ewfvefreverewfcwr');
 alter table primary01 change col1 col1New float primary key;
 show create table primary01;
 Table    Create Table
-primary01    CREATE TABLE `primary01` (\n  `col1New` float NOT NULL,\n  `col2` text DEFAULT NULL,\n  PRIMARY KEY (`col1New`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+primary01    CREATE TABLE `primary01` (\n  `col1New` float NOT NULL,\n  `col2` text DEFAULT NULL,\n  PRIMARY KEY (`col1New`)\n) DEFAULT CHARACTER SET utf8mb4
 insert into primary01 values (1, '432r2f234day89ujfw42342');
 Duplicate entry '1' for key 'col1[Nn]ew'
 insert into primary01 values (2378.32423, '234242))())_');
@@ -1339,7 +1339,7 @@ drop table if exists index01;";
 CREATE TABLE index01(a INTEGER not null , b CHAR(10), c date, d decimal(7,2), UNIQUE KEY(a, b));
 show create table index01;
 Table    Create Table
-index01    CREATE TABLE `index01` (\n  `a` int NOT NULL,\n  `b` char(10) DEFAULT NULL,\n  `c` date DEFAULT NULL,\n  `d` decimal(7,2) DEFAULT NULL,\n  UNIQUE KEY `a` (`a`,`b`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+index01    CREATE TABLE `index01` (\n  `a` int NOT NULL,\n  `b` char(10) DEFAULT NULL,\n  `c` date DEFAULT NULL,\n  `d` decimal(7,2) DEFAULT NULL,\n  UNIQUE KEY `a` (`a`,`b`)\n) DEFAULT CHARACTER SET utf8mb4
 insert into index01 values(1, 'ab', '1980-12-17', 800);
 insert into index01 values(2, 'ac', '1981-02-20', 1600);
 insert into index01 values(3, 'ad', '1981-02-22', 500);
@@ -1351,7 +1351,7 @@ a    b    c    d
 alter table index01 change b bNew VARCHAR(20);
 show create table index01;
 Table    Create Table
-index01    CREATE TABLE `index01` (\n  `a` int NOT NULL,\n  `bNew` varchar(20) DEFAULT NULL,\n  `c` date DEFAULT NULL,\n  `d` decimal(7,2) DEFAULT NULL,\n  UNIQUE KEY `a` (`a`,`bNew`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+index01    CREATE TABLE `index01` (\n  `a` int NOT NULL,\n  `bNew` varchar(20) DEFAULT NULL,\n  `c` date DEFAULT NULL,\n  `d` decimal(7,2) DEFAULT NULL,\n  UNIQUE KEY `a` (`a`,`bNew`)\n) DEFAULT CHARACTER SET utf8mb4
 show index from index01;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
 index01    0    a    1    a    A    0    NULL    NULL                        YES    null
@@ -1364,7 +1364,7 @@ index01    0    a    2    bNewNew    A    0    NULL    NULL    YES              
 index01    0    bnewnew    1    bNewNew    A    0    NULL    NULL    YES                    YES    null
 show create table index01;
 Table    Create Table
-index01    CREATE TABLE `index01` (\n  `a` int NOT NULL,\n  `bNewNew` varchar(20) DEFAULT NULL,\n  `c` date DEFAULT NULL,\n  `d` decimal(7,2) DEFAULT NULL,\n  UNIQUE KEY `a` (`a`,`bNewNew`),\n  UNIQUE KEY `bnewnew` (`bNewNew`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+index01    CREATE TABLE `index01` (\n  `a` int NOT NULL,\n  `bNewNew` varchar(20) DEFAULT NULL,\n  `c` date DEFAULT NULL,\n  `d` decimal(7,2) DEFAULT NULL,\n  UNIQUE KEY `a` (`a`,`bNewNew`),\n  UNIQUE KEY `bnewnew` (`bNewNew`)\n) DEFAULT CHARACTER SET utf8mb4
 insert into index01 (a, b, c, d) values (5, 'bh', '1999-01-01', 3000);
 Unknown column 'b' in 'index01'
 insert into index01 (a, bnewNEW, c, d) values (5, 'bh', '1999-01-01', 3000);
@@ -1409,7 +1409,7 @@ alter table index02 change b bNewNew VARCHAR(20) KEY;
 Multiple primary key defined
 show create table index02;
 Table    Create Table
-index02    CREATE TABLE `index02` (\n  `a` int NOT NULL,\n  `b` char(10) DEFAULT NULL,\n  `c` date DEFAULT NULL,\n  `d` decimal(7,2) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `a` (`a`,`b`),\n  KEY `c` (`c`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+index02    CREATE TABLE `index02` (\n  `a` int NOT NULL,\n  `b` char(10) DEFAULT NULL,\n  `c` date DEFAULT NULL,\n  `d` decimal(7,2) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `a` (`a`,`b`),\n  KEY `c` (`c`)\n) DEFAULT CHARACTER SET utf8mb4
 alter table index02 change b bnewNew VARCHAR(20) UNIQUE KEY;
 show index from index02;
 Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    Cardinality    Sub_part    Packed    Null    Index_type    Comment    Index_comment    Index_params    Visible    Expression
@@ -1420,7 +1420,7 @@ index02    1    c    1    c    A    0    NULL    NULL    YES                    
 index02    0    PRIMARY    1    a    A    0    NULL    NULL                        YES    null
 show create table index02;
 Table    Create Table
-index02    CREATE TABLE `index02` (\n  `a` int NOT NULL,\n  `bnewNew` varchar(20) DEFAULT NULL,\n  `c` date DEFAULT NULL,\n  `d` decimal(7,2) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  UNIQUE KEY `bnewnew` (`bnewNew`),\n  KEY `a` (`a`,`bnewNew`),\n  KEY `c` (`c`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+index02    CREATE TABLE `index02` (\n  `a` int NOT NULL,\n  `bnewNew` varchar(20) DEFAULT NULL,\n  `c` date DEFAULT NULL,\n  `d` decimal(7,2) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  UNIQUE KEY `bnewnew` (`bnewNew`),\n  KEY `a` (`a`,`bnewNew`),\n  KEY `c` (`c`)\n) DEFAULT CHARACTER SET utf8mb4
 insert into index02 values (4, 'ab', '2000-10-10', 10000);
 Duplicate entry 'ab' for key '(.*)'
 insert into index02 values (5, 'gh', '1999-12-31', 20000);
@@ -1455,7 +1455,7 @@ col3 int primary key,
 constraint `c1` foreign key(col1) references foreign01(col1));
 show create table foreign01;
 Table    Create Table
-foreign01    CREATE TABLE `foreign01` (\n  `col1` int NOT NULL,\n  `col2` varchar(20) DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `col4` bigint DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+foreign01    CREATE TABLE `foreign01` (\n  `col1` int NOT NULL,\n  `col2` varchar(20) DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `col4` bigint DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 show create table foreign02;
 Table    Create Table
 foreign02    CREATE TABLE `foreign02` (\n  `col1` int DEFAULT NULL,\n  `col2` int DEFAULT NULL,\n  `col3` int NOT NULL,\n  PRIMARY KEY (`col3`),\n  CONSTRAINT `c1` FOREIGN KEY (`col1`) REFERENCES `foreign01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -1477,7 +1477,7 @@ alter table foreign02 change col1 col1New float after col3;
 Cannot change column 'col1': used in a foreign key constraint 'c1'
 show create table foreign01;
 Table    Create Table
-foreign01    CREATE TABLE `foreign01` (\n  `col1` int NOT NULL,\n  `col2` varchar(20) DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `col4` bigint DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+foreign01    CREATE TABLE `foreign01` (\n  `col1` int NOT NULL,\n  `col2` varchar(20) DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `col4` bigint DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 show create table foreign02;
 Table    Create Table
 foreign02    CREATE TABLE `foreign02` (\n  `col1` int DEFAULT NULL,\n  `col2` int DEFAULT NULL,\n  `col3` int NOT NULL,\n  PRIMARY KEY (`col3`),\n  CONSTRAINT `c1` FOREIGN KEY (`col1`) REFERENCES `foreign01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -1502,7 +1502,7 @@ col1    col3    col2new
 1    1    1.0
 show create table foreign01;
 Table    Create Table
-foreign01    CREATE TABLE `foreign01` (\n  `col1` int NOT NULL,\n  `col2New` varchar(100) DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `col4` bigint DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+foreign01    CREATE TABLE `foreign01` (\n  `col1` int NOT NULL,\n  `col2New` varchar(100) DEFAULT NULL,\n  `col3` int DEFAULT NULL,\n  `col4` bigint DEFAULT NULL,\n  PRIMARY KEY (`col1`)\n) DEFAULT CHARACTER SET utf8mb4
 show create table foreign02;
 Table    Create Table
 foreign02    CREATE TABLE `foreign02` (\n  `col1` int DEFAULT NULL,\n  `col3` int NOT NULL,\n  `col2new` double DEFAULT NULL,\n  PRIMARY KEY (`col3`),\n  CONSTRAINT `c1` FOREIGN KEY (`col1`) REFERENCES `foreign01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
@@ -1729,7 +1729,7 @@ insert into cast03 (col1, col2, col3, col4) values (null, null, null, null);
 alter table cast03 change col1 colNew  char(50), change col2 col2New char(100), change col3 col3New varchar(50), change col4 Newdwhjvb32v varchar(15) first;
 show create table cast03;
 Table    Create Table
-cast03    CREATE TABLE `cast03` (\n  `Newdwhjvb32v` varchar(15) DEFAULT NULL,\n  `colNew` char(50) DEFAULT NULL,\n  `col2New` char(100) DEFAULT NULL,\n  `col3New` varchar(50) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+cast03    CREATE TABLE `cast03` (\n  `Newdwhjvb32v` varchar(15) DEFAULT NULL,\n  `colNew` char(50) DEFAULT NULL,\n  `col2New` char(100) DEFAULT NULL,\n  `col3New` varchar(50) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 insert into cast03 values ('3243342', '3242f()', '4728947234342,', '457328990r3if943i4u9owiuo4ewfr3w4r3fre');
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'cast03' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
@@ -1753,12 +1753,12 @@ alter table cast04 change col1 col1hwejnejfwdewfr int unsigned;
 alter table cast04 change col2 col237289738yiuhckehvjnkehifewjdhwenbvrferf decimal(34,4) after col4;
 show create table cast04;
 Table    Create Table
-cast04    CREATE TABLE `cast04` (\n  `col1hwejnejfwdewfr` int unsigned DEFAULT NULL,\n  `col3` text DEFAULT NULL,\n  `col4` blob DEFAULT NULL,\n  `col237289738yiuhckehvjnkehifewjdhwenbvrferf` decimal(34,4) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+cast04    CREATE TABLE `cast04` (\n  `col1hwejnejfwdewfr` int unsigned DEFAULT NULL,\n  `col3` text DEFAULT NULL,\n  `col4` blob DEFAULT NULL,\n  `col237289738yiuhckehvjnkehifewjdhwenbvrferf` decimal(34,4) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 alter table cast04 change col3 col3njwkeyhuijre double, change col4 ewh3ui2ou3i2f4 float not null;
 Column 'ewh3ui2ou3i2f4' cannot be null
 show create table cast04;
 Table    Create Table
-cast04    CREATE TABLE `cast04` (\n  `col1hwejnejfwdewfr` int unsigned DEFAULT NULL,\n  `col3` text DEFAULT NULL,\n  `col4` blob DEFAULT NULL,\n  `col237289738yiuhckehvjnkehifewjdhwenbvrferf` decimal(34,4) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+cast04    CREATE TABLE `cast04` (\n  `col1hwejnejfwdewfr` int unsigned DEFAULT NULL,\n  `col3` text DEFAULT NULL,\n  `col4` blob DEFAULT NULL,\n  `col237289738yiuhckehvjnkehifewjdhwenbvrferf` decimal(34,4) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 insert into cast04 values ();
 select * from cast04;
 col1hwejnejfwdewfr    col3    col4    col237289738yiuhckehvjnkehifewjdhwenbvrferf
@@ -1891,7 +1891,7 @@ col1time    col2
 2012-01-13 23:23:59    63298ufh3jcweuiv4h32jhf432ouy4hu3enjwfnwje4n3bj24f34573
 show create table abnormal03;
 Table    Create Table
-abnormal03    CREATE TABLE `abnormal03` (\n  `col1time` varchar(100) DEFAULT NULL,\n  `col2` blob DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+abnormal03    CREATE TABLE `abnormal03` (\n  `col1time` varchar(100) DEFAULT NULL,\n  `col2` blob DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'abnormal03' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 abnormal03    col1time    varchar    YES
@@ -2042,12 +2042,12 @@ prepare s1 from 'alter table prepare01 change col1 col1dheuwhvcer decimal primar
 execute s1;
 show create table prepare01;
 Table    Create Table
-prepare01    CREATE TABLE `prepare01` (\n  `col1dheuwhvcer` decimal(38,0) NOT NULL,\n  `col2` char(1) DEFAULT NULL,\n  PRIMARY KEY (`col1dheuwhvcer`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+prepare01    CREATE TABLE `prepare01` (\n  `col1dheuwhvcer` decimal(38,0) NOT NULL,\n  `col2` char(1) DEFAULT NULL,\n  PRIMARY KEY (`col1dheuwhvcer`)\n) DEFAULT CHARACTER SET utf8mb4
 prepare s2 from 'alter table prepare01 change col2 col2chuwhe varchar(100) not null';
 execute s2;
 show create table prepare01;
 Table    Create Table
-prepare01    CREATE TABLE `prepare01` (\n  `col1dheuwhvcer` decimal(38,0) NOT NULL,\n  `col2chuwhe` varchar(100) NOT NULL,\n  PRIMARY KEY (`col1dheuwhvcer`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+prepare01    CREATE TABLE `prepare01` (\n  `col1dheuwhvcer` decimal(38,0) NOT NULL,\n  `col2chuwhe` varchar(100) NOT NULL,\n  PRIMARY KEY (`col1dheuwhvcer`)\n) DEFAULT CHARACTER SET utf8mb4
 drop table prepare01;
 drop role if exists role_r1;
 drop user if exists role_u1;
@@ -2090,7 +2090,7 @@ col1    col2    col3    col4
 alter table mix01 add column col1_2 binary after col1;
 show create table mix01;
 Table    Create Table
-mix01    CREATE TABLE `mix01` (\n  `col1` int NOT NULL,\n  `col1_2` binary(1) DEFAULT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` date DEFAULT NULL,\n  `col4` varchar(100) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mix01    CREATE TABLE `mix01` (\n  `col1` int NOT NULL,\n  `col1_2` binary(1) DEFAULT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` date DEFAULT NULL,\n  `col4` varchar(100) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'mix01' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 mix01    col1    int    NO
@@ -2101,7 +2101,7 @@ mix01    col4    varchar    YES
 alter table mix01 change column col1_2 col1_2New varbinary(10) first;
 show create table mix01;
 Table    Create Table
-mix01    CREATE TABLE `mix01` (\n  `col1_2New` varbinary(10) DEFAULT NULL,\n  `col1` int NOT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` date DEFAULT NULL,\n  `col4` varchar(100) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mix01    CREATE TABLE `mix01` (\n  `col1_2New` varbinary(10) DEFAULT NULL,\n  `col1` int NOT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` date DEFAULT NULL,\n  `col4` varchar(100) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'mix01' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 mix01    col1    int    NO
@@ -2113,7 +2113,7 @@ truncate table mix01;
 alter table mix01 add column col5 int;
 show create table mix01;
 Table    Create Table
-mix01    CREATE TABLE `mix01` (\n  `col1_2New` varbinary(10) DEFAULT NULL,\n  `col1` int NOT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` date DEFAULT NULL,\n  `col4` varchar(100) DEFAULT NULL,\n  `col5` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+mix01    CREATE TABLE `mix01` (\n  `col1_2New` varbinary(10) DEFAULT NULL,\n  `col1` int NOT NULL,\n  `col2` decimal(38,0) DEFAULT NULL,\n  `col3` date DEFAULT NULL,\n  `col4` varchar(100) DEFAULT NULL,\n  `col5` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'mix01' and COLUMN_NAME not like '__mo%';
 table_name    COLUMN_NAME    data_type    is_nullable
 mix01    col1    int    NO
