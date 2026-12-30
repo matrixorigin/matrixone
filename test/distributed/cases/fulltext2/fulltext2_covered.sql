@@ -96,14 +96,52 @@ explain select id from docs where match(body) against('fox') order by status;
 explain select id, status from docs where match(body) against('fox') order by category;
 select id, status, category from docs where match(body) against('fox') order by category, id;
 
--- byte-exact: MO compares varchar byte-exact regardless of declared collation, so a covered
--- '=' / LIKE matches only the exact bytes (case-sensitive), NOT case-folded.
+-- Default VARCHAR equality is byte-exact. LIKE folds case for this collation.
 create table cs (id bigint primary key, body text not null, tag varchar(10));
 insert into cs values (1, 'red fox', 'Active'), (2, 'blue fox', 'active'), (3, 'grey fox', 'ACTIVE');
 create fulltext2 index csidx on cs (body) include (tag);
 select id, tag from cs where match(body) against('fox') and tag = 'active' order by match(body) against('fox') desc, id;  -- only id 2
 select id, tag from cs where match(body) against('fox') and tag like 'Act%' order by match(body) against('fox') desc, id; -- ci fold: ids 1,2,3
 drop table cs;
+
+-- #36843: a byte prefilter can lose matches before a base-table recheck. Pair
+-- index-only projections with projections that also need the source document.
+create table uc (id bigint primary key, body text not null, tag varchar(20) collate utf8mb4_unicode_ci);
+insert into uc values (1, 'red fox', 'Apple'), (2, 'blue fox', 'Berry'), (3, 'grey cat', 'Apple');
+create fulltext2 index ucidx on uc (body) include (tag);
+select id, tag from uc where match(body) against('fox') and tag = 'apple';
+select id, body, tag from uc where match(body) against('fox') and tag = 'apple';
+select id, tag from uc where match(body) against('fox') and tag != 'apple';
+select id, body, tag from uc where match(body) against('fox') and tag != 'apple';
+select id, tag from uc where match(body) against('fox') and tag < 'b';
+select id, body, tag from uc where match(body) against('fox') and tag < 'b';
+select id, tag from uc where match(body) against('fox') and tag between 'a' and 'b';
+select id, body, tag from uc where match(body) against('fox') and tag between 'a' and 'b';
+select id, tag from uc where match(body) against('fox') and tag in ('apple', 'pear');
+select id, body, tag from uc where match(body) against('fox') and tag in ('apple', 'pear');
+select id, tag from uc where match(body) against('fox') and tag like 'app%';
+select id, body, tag from uc where match(body) against('fox') and tag like 'app%';
+drop table uc;
+
+-- Native Unicode PK definitions are rejected. Exercise Unicode comparisons on
+-- a legal string PK with an explicit COLLATE and a separate INCLUDE column.
+create table uc_native_pk (id varchar(20) collate utf8mb4_unicode_ci primary key);
+create table uc_pk (id varchar(20) primary key, body text not null, prio int);
+insert into uc_pk values ('Apple', 'red fox', 1), ('Berry', 'blue fox', 2), ('Pear', 'grey cat', 3);
+create fulltext2 index ucpkidx on uc_pk (body) include (prio);
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci = 'apple';
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci = 'apple';
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci != 'apple';
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci != 'apple';
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci < 'b';
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci < 'b';
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci between 'a' and 'b';
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci between 'a' and 'b';
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci in ('apple', 'pear');
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci in ('apple', 'pear');
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci like 'app%';
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci like 'app%';
+drop table uc_pk;
 
 -- Apply exact INCLUDE qualification before score TopK: doc 1 is the highest
 -- scorer but ineligible, so doc 2 must survive LIMIT 1.

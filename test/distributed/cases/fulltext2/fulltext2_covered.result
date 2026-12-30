@@ -149,6 +149,88 @@ select id, tag from cs where match(body) against('fox') and tag like 'Act%' orde
 2  ¦  active  𝄀
 3  ¦  ACTIVE
 drop table cs;
+create table uc (id bigint primary key, body text not null, tag varchar(20) collate utf8mb4_unicode_ci);
+insert into uc values (1, 'red fox', 'Apple'), (2, 'blue fox', 'Berry'), (3, 'grey cat', 'Apple');
+create fulltext2 index ucidx on uc (body) include (tag);
+select id, tag from uc where match(body) against('fox') and tag = 'apple';
+➤ id[-5,64,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  Apple
+select id, body, tag from uc where match(body) against('fox') and tag = 'apple';
+➤ id[-5,64,0]  ¦  body[-1,16383,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  red fox  ¦  Apple
+select id, tag from uc where match(body) against('fox') and tag != 'apple';
+➤ id[-5,64,0]  ¦  tag[12,20,0]  𝄀
+2  ¦  Berry
+select id, body, tag from uc where match(body) against('fox') and tag != 'apple';
+➤ id[-5,64,0]  ¦  body[-1,16383,0]  ¦  tag[12,20,0]  𝄀
+2  ¦  blue fox  ¦  Berry
+select id, tag from uc where match(body) against('fox') and tag < 'b';
+➤ id[-5,64,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  Apple
+select id, body, tag from uc where match(body) against('fox') and tag < 'b';
+➤ id[-5,64,0]  ¦  body[-1,16383,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  red fox  ¦  Apple
+select id, tag from uc where match(body) against('fox') and tag between 'a' and 'b';
+➤ id[-5,64,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  Apple
+select id, body, tag from uc where match(body) against('fox') and tag between 'a' and 'b';
+➤ id[-5,64,0]  ¦  body[-1,16383,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  red fox  ¦  Apple
+select id, tag from uc where match(body) against('fox') and tag in ('apple', 'pear');
+➤ id[-5,64,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  Apple
+select id, body, tag from uc where match(body) against('fox') and tag in ('apple', 'pear');
+➤ id[-5,64,0]  ¦  body[-1,16383,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  red fox  ¦  Apple
+select id, tag from uc where match(body) against('fox') and tag like 'app%';
+➤ id[-5,64,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  Apple
+select id, body, tag from uc where match(body) against('fox') and tag like 'app%';
+➤ id[-5,64,0]  ¦  body[-1,16383,0]  ¦  tag[12,20,0]  𝄀
+1  ¦  red fox  ¦  Apple
+drop table uc;
+create table uc_native_pk (id varchar(20) collate utf8mb4_unicode_ci primary key);
+not supported: native Unicode collation column 'id' cannot be in primary key until collation-aware primary-key deduplication is supported
+create table uc_pk (id varchar(20) primary key, body text not null, prio int);
+insert into uc_pk values ('Apple', 'red fox', 1), ('Berry', 'blue fox', 2), ('Pear', 'grey cat', 3);
+create fulltext2 index ucpkidx on uc_pk (body) include (prio);
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci = 'apple';
+➤ id[12,20,0]  𝄀
+Apple
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci = 'apple';
+➤ id[12,20,0]  ¦  body[-1,16383,0]  𝄀
+Apple  ¦  red fox
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci != 'apple';
+➤ id[12,20,0]  𝄀
+Berry
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci != 'apple';
+➤ id[12,20,0]  ¦  body[-1,16383,0]  𝄀
+Berry  ¦  blue fox
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci < 'b';
+➤ id[12,20,0]  𝄀
+Apple
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci < 'b';
+➤ id[12,20,0]  ¦  body[-1,16383,0]  𝄀
+Apple  ¦  red fox
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci between 'a' and 'b';
+➤ id[12,20,0]  𝄀
+Apple
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci between 'a' and 'b';
+➤ id[12,20,0]  ¦  body[-1,16383,0]  𝄀
+Apple  ¦  red fox
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci in ('apple', 'pear');
+➤ id[12,20,0]  𝄀
+Apple
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci in ('apple', 'pear');
+➤ id[12,20,0]  ¦  body[-1,16383,0]  𝄀
+Apple  ¦  red fox
+select id from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci like 'app%';
+➤ id[12,20,0]  𝄀
+Apple
+select id, body from uc_pk where match(body) against('fox') and id collate utf8mb4_unicode_ci like 'app%';
+➤ id[12,20,0]  ¦  body[-1,16383,0]  𝄀
+Apple  ¦  red fox
+drop table uc_pk;
 create table topk_docs (id bigint primary key, body text not null, prio int);
 insert into topk_docs values (1, 'fox rare rare', 1), (2, 'fox', null), (3, 'cat', null);
 create fulltext2 index topk_idx on topk_docs (body) include (prio);
