@@ -28,10 +28,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -335,7 +337,9 @@ func TestMergeReservationContinuesAfterDenial(t *testing.T) {
 	})
 	sched.handleTaskTrigger(trigger)
 	supp := sched.supps[table.ID()]
+	denied := testutil.ToFloat64(v2.TaskMergeDeniedCounter)
 	sched.doSched(nil, supp.todo)
+	require.Equal(t, denied+1, testutil.ToFloat64(v2.TaskMergeDeniedCounter), "one of three merges was denied")
 	require.Len(t, executor.tasks, 2)
 	first, second := <-executor.tasks, <-executor.tasks
 	t.Cleanup(func() {
@@ -359,6 +363,7 @@ func TestMergeReservationContinuesAfterDenial(t *testing.T) {
 	clock.Advance(5 * time.Second)
 	sched.doSched(nil, supp.todo)
 	require.Len(t, executor.tasks, 1, "already submitted candidates must not run again")
+	require.Equal(t, denied+1, testutil.ToFloat64(v2.TaskMergeDeniedCounter), "the retry had memory")
 	retried := <-executor.tasks
 	t.Cleanup(func() { retried.doneCB.OnExecDone(nil) })
 	require.Equal(t, table.stats[3:6], retried.objs)
