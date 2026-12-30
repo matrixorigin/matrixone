@@ -785,7 +785,7 @@ type CompactedUsage struct {
 	meta      *SnapshotMeta
 	snapshots map[uint64][]types.TS
 	pitrs     map[uint64]*types.TS
-	seen      map[string]struct{}
+	seen      map[objectio.ObjectNameShort]struct{}
 	sizes     map[[3]uint64]uint64
 	elapsed   time.Duration
 }
@@ -797,7 +797,7 @@ func NewCompactedUsage(meta *SnapshotMeta, snapshots *SnapshotInfo, pitrs *PitrI
 		meta:      meta,
 		snapshots: tableSnapshots,
 		pitrs:     tablePitrs,
-		seen:      make(map[string]struct{}),
+		seen:      make(map[objectio.ObjectNameShort]struct{}),
 		sizes:     make(map[[3]uint64]uint64),
 		elapsed:   time.Since(start),
 	}
@@ -832,7 +832,7 @@ func (c *CompactedUsage) Collect(bat *batch.Batch) {
 		if !ObjectIsSnapshotRefers(&stats, pitr, &creates[i], &deletes[i], snapshots) {
 			continue
 		}
-		name := stats.ObjectName().String()
+		name := *stats.ObjectShortName()
 		if _, ok := c.seen[name]; ok {
 			continue
 		}

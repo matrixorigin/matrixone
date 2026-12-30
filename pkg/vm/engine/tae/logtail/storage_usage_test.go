@@ -51,7 +51,7 @@ func TestCompactedUsageAcrossBatches(t *testing.T) {
 	usage.Collect(data)
 	data.CleanOnlyData()
 	add(id, 11, 10)
-	add(objectio.NewObjectid(), 23, 8)
+	add(id.Copy(1), 23, 8) // Same segment, different file number.
 	add(objectio.NewObjectid(), 100, 5)
 	usage.Collect(data)
 	before, ok := memo.Get(key)
