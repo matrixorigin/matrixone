@@ -94,8 +94,9 @@ type DataRetriever interface {
 */
 
 type IterationContext struct {
-	accountID uint32
-	tableID   uint64
+	reservation *iterationReservation
+	accountID   uint32
+	tableID     uint64
 	// indexJob keeps index reads separate from ordinary consumer reads.
 	indexJob bool
 	budget   iterationRowBudget
@@ -216,6 +217,7 @@ type JobEntry struct {
 	stage              int8
 	dropAt             types.Timestamp
 	currentLSN         uint64
+	reservation        *iterationReservation
 	// isIndexJob marks a ConsumerType_IndexSync job. It selects its own
 	// range, may share an in-step read, and uses IndexFlushWatermarkInterval.
 	isIndexJob bool
