@@ -2834,8 +2834,17 @@ func TestBroadcastJoinMapReferencesCountProbeWorkers(t *testing.T) {
 						require.Len(t, job.PreScopes, len(tc.want)+1)
 					} else if _, localProbe := tc.want[c.addr]; localProbe {
 						require.Len(t, job.PreScopes, len(tc.want))
-						require.True(t, walkScopes([]*Scope{job}, func(s *Scope) bool { return s == buildScope }),
-							"the shared producer job must own the build input")
+						var localBuild *Scope
+						for _, producer := range job.PreScopes {
+							if sameExecutionNode(producer.NodeInfo, buildScope.NodeInfo) {
+								require.Nil(t, localBuild, "one build on the source CN")
+								localBuild = producer
+							}
+						}
+						require.NotNil(t, localBuild)
+						require.Len(t, localBuild.PreScopes, 1)
+						require.Same(t, buildScope, localBuild.PreScopes[0],
+							"the colocated build owns the serial source directly")
 					} else {
 						require.Contains(t, job.PreScopes, buildScope, "a coordinator source stays beside the remote builds")
 						require.Len(t, job.PreScopes, len(tc.want)+1)
