@@ -255,7 +255,9 @@ func canReplayDefaultDateCasts(ctx CompilerContext, def *plan.TableDef, col *pla
 	}
 	if isTextDateCast(source, function.CompactDateCastOverload) && d.Expr != nil && d.Expr.GetLit() != nil {
 		if text, ok := publicDefaultDateText(source.GetF().Args[0]); ok {
-			return matchesPublicDateDefault(text, d.Expr)
+			if matches, known := matchesPublicDateDefault(text, d.Expr); known {
+				return matches
+			}
 		}
 	}
 
@@ -347,21 +349,25 @@ func publicDefaultCompactZero(input *plan.Expr, text string) bool {
 	return length == 6
 }
 
-func matchesPublicDateDefault(text string, saved *plan.Expr) bool {
+// A saved literal can belong to the destination column rather than to the
+// inner DATE cast. Defer other destination conversions to the assignment proof.
+func matchesPublicDateDefault(text string, saved *plan.Expr) (matches, known bool) {
 	candidate, err := types.ParseExplicitDateCast(text)
 	lit := saved.GetLit()
 	if err != nil {
-		return lit.Isnull
+		return lit.Isnull, true
 	}
 	if lit.Isnull || candidate == types.ZeroDate {
-		return false
+		return false, true
 	}
-	switch value := lit.Value.(type) {
-	case *plan.Literal_Dateval:
-		return saved.Typ.Id == int32(types.T_date) && value.Dateval == int32(candidate)
-	case *plan.Literal_Sval:
-		return saved.Typ.Id == int32(types.T_varchar) && value.Sval == candidate.String()
+	switch types.T(saved.Typ.Id) {
+	case types.T_date:
+		value, ok := lit.Value.(*plan.Literal_Dateval)
+		return ok && value.Dateval == int32(candidate), true
+	case types.T_varchar:
+		value, ok := lit.Value.(*plan.Literal_Sval)
+		return ok && value.Sval == candidate.String(), true
 	default:
-		return false
+		return false, false
 	}
 }
