@@ -241,6 +241,28 @@ so a 16-byte read from that position fits in the full answer array.
 Subtracting the first run number modulo 256 gives offsets from 0 to 15
 even across a byte boundary. The scalar loop handles any remaining rows.
 
+### Probing four integer keys at a time on ARM64
+
+With Go 1.27 SIMD on ARM64, the blocked Bloom probe checks four keys
+at a time when a call contains at least 40 keys
+([#37104](https://github.com/matrixorigin/matrixone/pull/37104)).
+The count is taken after run compaction or after gathering selected
+rows. For example, a selection of 257 rows sends 256 keys to the first
+call and one to the second. Short calls and the last one to three keys
+of a longer call use the single-key loop.
+
+Each key still selects its own block. Three pairwise unsigned maximum
+instructions reduce the missing bits to one 32-bit word per key in input
+order. A zero word means all required bits were present. Testing for
+zero before narrowing the answers to bytes ensures that a missing bit
+at position 31 still rejects the key.
+
+The gain depends on the workload. With ten workers continuously probing
+one 32 MiB filter, captured Q9 keys took 16.68 ns per row, up from
+11.80 ns. In a separate SF100 comparison with four concurrent Q9
+sessions on ten cores, mean query latency fell from 6,293 to 6,139 ms
+across six paired server starts.
+
 ### Sharing an exact bitmap between a scan and its join
 
 In TPC-H Q3, the customer join only asks whether an order belongs to a
