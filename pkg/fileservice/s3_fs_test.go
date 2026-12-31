@@ -1142,6 +1142,25 @@ func TestS3PrefetchFileDoesNotWaitForAsyncDiskFinalize(t *testing.T) {
 	require.Equal(t, []byte("hello world"), data)
 }
 
+func TestS3FSReportsAmbiguousUploadOnlyOnRequest(t *testing.T) {
+	failure := errors.New("lost upload response")
+	vec := IOVector{FilePath: "manifest", Entries: []IOEntry{{Data: []byte("x"), Size: 1}}}
+	ctx := WithFileServicePolicy(t.Context(), ReportAmbiguousWrites)
+	put := &blockingObjectStorage{start: make(chan struct{}, 2), wait: make(chan struct{}), err: failure}
+	close(put.wait)
+	for _, fs := range []*S3FS{
+		{storage: put},
+		{storage: &mockParallelObjectStorage{err: failure, supports: true}, parallelMode: ParallelForce},
+	} {
+		require.Equal(t, failure, fs.Write(t.Context(), vec))
+		err := fs.Write(ctx, vec)
+		require.ErrorIs(t, err, failure)
+		require.ErrorIs(t, err, ErrWriteOutcomeUnknown)
+	}
+	fs := &S3FS{storage: &mockParallelStorage{exists: true}}
+	require.True(t, moerr.IsMoErrCode(fs.Write(ctx, vec), moerr.ErrFileAlreadyExists))
+}
+
 func TestS3FSWriteDiskCacheFinalizeMode(t *testing.T) {
 	for _, test := range []struct {
 		name  string

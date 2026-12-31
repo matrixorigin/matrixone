@@ -117,6 +117,13 @@ func (r *TableRange) Rows() int {
 // 3: end rowid
 // 4: location
 func (r *TableRange) AppendTo(bat *batch.Batch, mp *mpool.MPool) (err error) {
+	if err = vector.AppendBytes(bat.Vecs[MetaAttr_ObjectStats_Idx], r.ObjectStats[:], false, mp); err != nil {
+		return
+	}
+	return r.appendWithoutStats(bat, mp)
+}
+
+func (r *TableRange) appendWithoutStats(bat *batch.Batch, mp *mpool.MPool) (err error) {
 	if err = vector.AppendFixed[uint64](
 		bat.Vecs[0], r.TableID, false, mp,
 	); err != nil {
@@ -135,9 +142,6 @@ func (r *TableRange) AppendTo(bat *batch.Batch, mp *mpool.MPool) (err error) {
 	if err = vector.AppendFixed[types.Rowid](
 		bat.Vecs[3], r.End, false, mp,
 	); err != nil {
-		return
-	}
-	if err = vector.AppendBytes(bat.Vecs[4], r.ObjectStats[:], false, mp); err != nil {
 		return
 	}
 	bat.AddRowCount(1)
@@ -340,9 +344,8 @@ func CollectTableRangesFromFile(
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) (err error) {
-	var (
-		activeRange TableRange
-	)
+	var activeRange TableRange
+	first := data.RowCount()
 	if err = ForEachFile(
 		ctx,
 		obj,
@@ -360,11 +363,10 @@ func CollectTableRangesFromFile(
 					activeRange.TableID = tid
 					activeRange.ObjectType = objectType
 					activeRange.Start = rowID
-					activeRange.ObjectStats = obj
 				} else {
 					// different table id, object type
 					// 1. save the active range to data
-					if err = activeRange.AppendTo(data, mp); err != nil {
+					if err = activeRange.appendWithoutStats(data, mp); err != nil {
 						return err
 					}
 
@@ -372,7 +374,6 @@ func CollectTableRangesFromFile(
 					activeRange.TableID = tid
 					activeRange.ObjectType = objectType
 					activeRange.Start = rowID
-					activeRange.ObjectStats = obj
 				}
 			}
 			activeRange.End = rowID
@@ -380,7 +381,7 @@ func CollectTableRangesFromFile(
 		},
 		func() error {
 			if !activeRange.IsEmpty() {
-				if err = activeRange.AppendTo(data, mp); err != nil {
+				if err = activeRange.appendWithoutStats(data, mp); err != nil {
 					return err
 				}
 			}
@@ -391,5 +392,10 @@ func CollectTableRangesFromFile(
 	); err != nil {
 		return
 	}
-	return
+	// All ranges in this file refer to the same stats. Share their payload
+	// so the varlena area grows with the file count, not the range count.
+	if count := data.RowCount() - first; count > 0 {
+		return vector.AppendMultiBytes(data.Vecs[MetaAttr_ObjectStats_Idx], obj[:], false, count, mp)
+	}
+	return nil
 }
