@@ -457,8 +457,9 @@ func TestGCKeepsUp(t *testing.T) {
 		}
 		// GC may be behind for a moment, but must not need a pause of the writes.
 		if round%10 == 9 {
-			require.Eventually(t, func() bool { return len(files()) <= limit }, 20*time.Second, 10*time.Millisecond,
-				"%d files after %d rounds", len(files()), round+1)
+			for deadline := time.Now().Add(20 * time.Second); len(files()) > limit; time.Sleep(10 * time.Millisecond) {
+				require.True(t, time.Now().Before(deadline), "%d files after %d rounds", len(files()), round+1)
+			}
 		}
 	}
 	require.Greater(t, len(written), 2*limit)
