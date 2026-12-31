@@ -3325,7 +3325,8 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 	if builder.skipStats {
 		return DefaultStats()
 	}
-	if InternalTable(node.TableDef) {
+	internal := InternalTable(node.TableDef)
+	if internal && !scansCatalogOfAllAccounts(node) {
 		return DefaultStats()
 	}
 
@@ -3338,6 +3339,9 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 		builder.compCtx, node.ObjRef, node.TableDef, scanSnapshot)
 	if err != nil {
 		s = nil
+	}
+	if internal && (s == nil || s.TableCnt < largeCatalogRows) {
+		return DefaultStats()
 	}
 
 	hint := 0
@@ -3411,6 +3415,51 @@ func forceScanNodeStatsTP(nodeID int32, builder *QueryBuilder) {
 		stats.BlockNum = 16
 	}
 	stats.Selectivity = safeSelectivityRatio(stats.Outcnt, stats.TableCnt)
+}
+
+// A scan of a catalog table with fewer rows is planned with default statistics.
+const largeCatalogRows = 1_000_000
+
+// scansCatalogOfAllAccounts returns whether a scan reads the tables or columns of
+// all accounts, or of many. With many tables one core is too slow for that. Other
+// queries on the catalog need no statistics: they read the few blocks of an account.
+func scansCatalogOfAllAccounts(node *plan.Node) bool {
+	if id := node.TableDef.TblId; id != catalog.MO_TABLES_ID && id != catalog.MO_COLUMNS_ID {
+		return false
+	}
+	for _, filter := range node.FilterList {
+		// Only these select a few values. A range can have all accounts.
+		fn := filter.GetF()
+		if fn == nil || len(fn.Args) != 2 {
+			continue
+		}
+		name := fn.GetFunc().GetObjName()
+		if name != "=" && name != "in" && name != "prefix_eq" && name != "prefix_in" {
+			continue
+		}
+		col, value := fn.Args[0].GetCol(), fn.Args[1]
+		if col == nil && name == "=" {
+			col, value = fn.Args[1].GetCol(), fn.Args[0]
+		}
+		if col == nil || int(col.ColPos) >= len(node.TableDef.Cols) || exprHasColRef(value) {
+			continue
+		}
+		column := node.TableDef.Cols[col.ColPos].Name
+		// The planner makes a prefix of the composite key from complete values, the
+		// account first. A prefix of any other column can match many tables.
+		if strings.HasPrefix(name, "prefix_") && column != catalog.CPrimaryKeyColName {
+			continue
+		}
+		switch column {
+		case catalog.SystemRelAttr_AccID, catalog.CPrimaryKeyColName,
+			catalog.SystemRelAttr_ID, catalog.SystemColAttr_RelID, catalog.SystemColAttr_UniqName:
+			// Constant lists are folded to vectors.
+			if max(len(value.GetList().GetList()), int(value.GetVec().GetLen())) <= 100 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func InternalTable(tableDef *TableDef) bool {
