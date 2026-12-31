@@ -1676,17 +1676,37 @@ func writeExceptResult(clientConn net.Conn, packets []*Packet) {
 	}
 }
 
-func newProtocolForTest(t *testing.T, conn net.Conn) *MysqlProtocolImpl {
+func newProtocolForTest(t testing.TB, conn net.Conn) *MysqlProtocolImpl {
 	t.Helper()
 	sv, err := getSystemVariables("test/system_vars_config.toml")
 	require.NoError(t, err)
+	sv.SkipCheckUser = true
+	sv.KillRountinesInterval = 0
 	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	pu.SV.SkipCheckUser = true
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	ioses, err := NewIOSession(conn, pu, "")
+
+	// Several protocols can be live in one test. Keep their settings off the default service.
+	service := fmt.Sprintf("protocol-%p", pu)
+	InitServerLevelVars(service)
+	t.Cleanup(func() { serverVarsMap.Delete(service) })
+	setPu(service, pu)
+
+	allocator := NewLeakCheckAllocator()
+	t.Cleanup(func() { require.True(t, allocator.CheckBalance(), "unreleased protocol buffers") })
+	ioSession, err := NewIOSessionWithOptions(conn, pu, service, WithIOSessionAllocator(allocator))
 	require.NoError(t, err)
-	return NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+	t.Cleanup(func() { require.NoError(t, ioSession.Close()) })
+
+	proto := NewMysqlClientProtocol(service, 0, ioSession, 1024, sv)
+	t.Cleanup(proto.Close)
+	return proto
+}
+
+func newProtocolWithSessionForTest(t *testing.T, conn net.Conn) *MysqlProtocolImpl {
+	t.Helper()
+	proto := newProtocolForTest(t, conn)
+	proto.ses = NewSession(t.Context(), proto.sid, proto, nil)
+	t.Cleanup(proto.ses.Close)
+	return proto
 }
 
 func Test_writePackets(t *testing.T) {
@@ -1695,42 +1715,6 @@ func Test_writePackets(t *testing.T) {
 		err := proto.writePackets(make([]byte, MaxPayloadSize))
 		convey.So(err, convey.ShouldBeNil)
 	})
-	//convey.Convey("writepackets 16MB failed", t, func() {
-	//
-	//	sv, err := getSystemVariables("test/system_vars_config.toml")
-	//	if err != nil {
-	//		t.Error(err)
-	//	}
-	//
-	//	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	//	pu.SV.SkipCheckUser = true
-	//	setPu("",pu)
-	//	ioses, err := NewIOSession(serverConn, pu)
-	//	if err != nil {
-	//		panic(err)
-	//	}
-	//	proto := NewMysqlClientProtocol(0, ioses, 1024, sv)
-	//	err = proto.writePackets(make([]byte, MaxPayloadSize))
-	//	convey.So(err, convey.ShouldBeError)
-	//})
-	//
-	//convey.Convey("writepackets 16MB failed 2", t, func() {
-	//	sv, err := getSystemVariables("test/system_vars_config.toml")
-	//	if err != nil {
-	//		t.Error(err)
-	//	}
-	//
-	//	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	//	pu.SV.SkipCheckUser = true
-	//	setPu("",pu)
-	//	ioses, err := NewIOSession(serverConn, pu)
-	//	if err != nil {
-	//		panic(err)
-	//	}
-	//	proto := NewMysqlClientProtocol(0, ioses, 1024, sv)
-	//	err = proto.writePackets(make([]byte, MaxPayloadSize))
-	//	convey.So(err, convey.ShouldBeError)
-	//})
 }
 
 func Test_beginPacket(t *testing.T) {
@@ -1743,52 +1727,17 @@ func Test_beginPacket(t *testing.T) {
 	})
 
 	convey.Convey("fillpacket succ", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, pu.SV)
-		// fill proto.ses
-		ses := NewSession(context.TODO(), "", proto, nil)
-		proto.ses = ses
-
-		err = proto.append(make([]byte, MaxPayloadSize)...)
-		convey.So(err, convey.ShouldBeNil)
-
-		err = proto.finishedPacket()
-		convey.So(err, convey.ShouldBeNil)
-
-		proto.append(make([]byte, 1024)...)
+		proto := newProtocolWithSessionForTest(t, &testConn{})
+		require.NoError(t, proto.append(make([]byte, MaxPayloadSize)...))
+		require.NoError(t, proto.finishedPacket())
+		require.NoError(t, proto.append(make([]byte, 1024)...))
 	})
 
 	convey.Convey("closepacket falied.", t, func() {
-		sv, err := getSystemVariables("test/system_vars_config.toml")
-		if err != nil {
-			t.Error(err)
-		}
-		pu := config.NewParameterUnit(sv, nil, nil, nil)
-		pu.SV.SkipCheckUser = true
-		pu.SV.KillRountinesInterval = 0
-		setPu("", pu)
-		ioses, err := NewIOSession(&testConn{}, pu, "")
-		convey.ShouldBeNil(err)
-		proto := NewMysqlClientProtocol("", 0, ioses, 1024, pu.SV)
-		// fill proto.ses
-		ses := NewSession(context.TODO(), "", proto, nil)
-		proto.ses = ses
-
-		proto.beginPacket()
-		convey.So(err, convey.ShouldBeNil)
-
+		proto := newProtocolWithSessionForTest(t, &testConn{})
+		require.NoError(t, proto.beginPacket())
 		proto.tcpConn.bufferLength = -1
-		err = proto.finishedPacket()
-		convey.So(err, convey.ShouldBeError)
+		require.Error(t, proto.finishedPacket())
 	})
 
 	convey.Convey("append -- data checks", t, func() {
@@ -2061,7 +2010,6 @@ func parsePrepareColumnDefinition(t *testing.T, payload []byte) prepareColumnDef
 
 func TestSendPrepareResponse(t *testing.T) {
 	ctx := context.TODO()
-	setSessionAlloc("", NewLeakCheckAllocator())
 	t.Run("send Prepare response succ", func(t *testing.T) {
 		conn := &prepareResponseCaptureConn{}
 		proto := newProtocolForTest(t, conn)
@@ -2302,20 +2250,8 @@ func TestPreparedExecutePreservesFloatValues(t *testing.T) {
 func FuzzParseExecuteData(f *testing.F) {
 	ctx := context.TODO()
 	proc := testutil.NewProcess(f)
-	sv, err := getSystemVariables("test/system_vars_config.toml")
-	if err != nil {
-		f.Error(err)
-	}
-	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	pu.SV.SkipCheckUser = true
-	pu.SV.KillRountinesInterval = 0
-	setSessionAlloc("", NewLeakCheckAllocator())
-	setPu("", pu)
-	ioses, err := NewIOSession(&testConn{}, pu, "")
-	if err != nil {
-		f.Error(err)
-	}
-	proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
+	f.Cleanup(proc.Free)
+	proto := newProtocolForTest(f, &testConn{})
 
 	st := tree.NewPrepareString(tree.Identifier(getPrepareStmtName(1)), "select ?, 1")
 	stmts, err := mysql.Parse(ctx, st.Sql, 1)
@@ -2375,7 +2311,6 @@ func newBinaryPrepareProtocolTestCase(t *testing.T, sql string) (*MysqlProtocolI
 func newBinaryPrepareProtocolTestCaseWithConn(t *testing.T, sql string, conn net.Conn) (*MysqlProtocolImpl, *process.Process, *PrepareStmt) {
 	t.Helper()
 	ctx := context.TODO()
-	setSessionAlloc("", NewLeakCheckAllocator())
 	proto := newProtocolForTest(t, conn)
 	proto.SetSession(&Session{feSessionImpl: feSessionImpl{txnHandler: &TxnHandler{}}})
 	proc := testutil.NewProcess(t)
@@ -2688,11 +2623,7 @@ func TestParseExecuteData(t *testing.T) {
 func Test_resultset(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("send result set batch row succ", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		res := make9ColumnsResultSet()
 
@@ -2701,10 +2632,7 @@ func Test_resultset(t *testing.T) {
 	})
 
 	convey.Convey("send result set batch row speedup succ", t, func() {
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		res := make9ColumnsResultSet()
 
@@ -2713,10 +2641,7 @@ func Test_resultset(t *testing.T) {
 	})
 
 	convey.Convey("send result set succ", t, func() {
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		res := make9ColumnsResultSet()
 
@@ -2728,11 +2653,8 @@ func Test_resultset(t *testing.T) {
 	})
 
 	convey.Convey("send binary result set succ", t, func() {
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		ses.cmd = COM_STMT_EXECUTE
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
+		proto.ses.cmd = COM_STMT_EXECUTE
 
 		res := make9ColumnsResultSet()
 
@@ -3043,28 +2965,9 @@ func TestMysqlProtocolImpl_Close(t *testing.T) {
 }
 
 func TestMysqlProtocolImpl_Disconnect(t *testing.T) {
-	sv, err := getSystemVariables("test/system_vars_config.toml")
-	if err != nil {
-		t.Error(err)
-	}
-	pu := config.NewParameterUnit(sv, nil, nil, nil)
-	pu.SV.SkipCheckUser = true
-	pu.SV.KillRountinesInterval = 0
-	setPu("", pu)
-	setSessionAlloc("", NewLeakCheckAllocator())
-
-	// Test with valid connection
-	tConn := &testConn{}
-	ioses, err := NewIOSession(tConn, pu, "")
-	assert.Nil(t, err)
-	proto := NewMysqlClientProtocol("", 0, ioses, 1024, sv)
-	err = proto.Disconnect()
-	assert.Nil(t, err)
-
-	// Test with nil tcpConn
-	proto2 := &MysqlProtocolImpl{tcpConn: nil}
-	err = proto2.Disconnect()
-	assert.Nil(t, err)
+	proto := newProtocolForTest(t, &testConn{})
+	require.NoError(t, proto.Disconnect())
+	require.NoError(t, (&MysqlProtocolImpl{}).Disconnect())
 }
 
 var _ MysqlRrWr = &testMysqlWriter{}
@@ -3328,13 +3231,8 @@ func newMrsForDate() *MysqlResultSet {
 }
 
 func Test_appendResultSetDate(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set date", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		err := proto.appendResultSetTextRow(newMrsForDate(), 0)
 		convey.So(err, convey.ShouldBeNil)
@@ -3396,24 +3294,15 @@ func newMrsForBinary2() *MysqlResultSet {
 }
 
 func Test_appendResultSet(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set binary row", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		err := proto.appendResultSetBinaryRow(newMrsForBinary(), 0)
 		convey.So(err, convey.ShouldBeNil)
 	})
 
 	convey.Convey("append result set text row", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		err := proto.appendResultSetTextRow(newMrsForBinary(), 0)
 		convey.So(err, convey.ShouldBeNil)
@@ -3423,11 +3312,7 @@ func Test_appendResultSet(t *testing.T) {
 func Test_appendResultSetBinaryRow_error(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("append result set binary row", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		mrs := newMrsForBinary()
 
@@ -3474,11 +3359,7 @@ func Test_appendResultSetBinaryRow_error(t *testing.T) {
 		}
 	})
 	convey.Convey("append result set binary row", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		mrs := newMrsForBinary()
 
@@ -3869,13 +3750,8 @@ func makeKases() []kase {
 }
 
 func Test_appendResultSet2(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		kases := makeKases()
 		for _, kse := range kases {
@@ -3889,7 +3765,7 @@ func Test_appendResultSet2(t *testing.T) {
 					dataSet:         bat,
 				}
 				defer colSlices.Close()
-				err := convertBatchToSlices(context.TODO(), ses, bat, colSlices)
+				err := convertBatchToSlices(context.TODO(), proto.ses, bat, colSlices)
 				convey.So(err, convey.ShouldBeNil)
 
 				err = proto.appendResultSetBinaryRow2(mrs, colSlices, 0)
@@ -3901,13 +3777,8 @@ func Test_appendResultSet2(t *testing.T) {
 }
 
 func Test_appendResultSet3(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		kases := makeKases()
 		for _, kse := range kases {
@@ -3921,7 +3792,7 @@ func Test_appendResultSet3(t *testing.T) {
 					dataSet:         bat,
 				}
 				defer colSlices.Close()
-				err := convertBatchToSlices(context.TODO(), ses, bat, colSlices)
+				err := convertBatchToSlices(context.TODO(), proto.ses, bat, colSlices)
 				convey.So(err, convey.ShouldBeNil)
 
 				err = proto.appendResultSetTextRow2(mrs, colSlices, 0)
@@ -3933,13 +3804,8 @@ func Test_appendResultSet3(t *testing.T) {
 }
 
 func Test_appendResultSet4(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		kases := makeKases()
 		for _, kse := range kases {
@@ -3957,7 +3823,7 @@ func Test_appendResultSet4(t *testing.T) {
 					dataSet:         bat,
 				}
 				defer colSlices.Close()
-				err := convertBatchToSlices(context.TODO(), ses, bat, colSlices)
+				err := convertBatchToSlices(context.TODO(), proto.ses, bat, colSlices)
 				convey.So(err, convey.ShouldBeNil)
 
 				col, _ := mrs.GetColumn(context.TODO(), 0)
@@ -4069,13 +3935,8 @@ func Test_appendResultSet4(t *testing.T) {
 }
 
 func Test_appendResultSetUUIDVarString(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set uuid as var string", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		mrs := &MysqlResultSet{}
 		mysqlCol := new(MysqlColumn)
@@ -4100,7 +3961,7 @@ func Test_appendResultSetUUIDVarString(t *testing.T) {
 		}
 		defer colSlices.Close()
 
-		err := convertBatchToSlices(context.TODO(), ses, bat, colSlices)
+		err := convertBatchToSlices(context.TODO(), proto.ses, bat, colSlices)
 		convey.So(err, convey.ShouldBeNil)
 
 		err = proto.appendResultSetBinaryRow2(mrs, colSlices, 0)
@@ -4112,13 +3973,8 @@ func Test_appendResultSetUUIDVarString(t *testing.T) {
 }
 
 func Test_appendResultSet5(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("append result set", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		kases := makeKases()
 		for _, kse := range kases {
@@ -4136,7 +3992,7 @@ func Test_appendResultSet5(t *testing.T) {
 					dataSet:         bat,
 				}
 				defer colSlices.Close()
-				err := convertBatchToSlices(context.TODO(), ses, bat, colSlices)
+				err := convertBatchToSlices(context.TODO(), proto.ses, bat, colSlices)
 				convey.So(err, convey.ShouldBeNil)
 
 				col, _ := mrs.GetColumn(context.TODO(), 0)
@@ -4268,13 +4124,8 @@ func temporalResultSet(name string, typ defines.MysqlType, scale int32) *MysqlRe
 }
 
 func Test_appendResultSetTextRow_ScaleHandling(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("appendResultSetTextRow scale handling", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		// Test DATETIME with different scales
 		convey.Convey("DATETIME scale handling", func() {
@@ -4339,13 +4190,8 @@ func Test_appendResultSetTextRow_ScaleHandling(t *testing.T) {
 // Test_appendResultSetTextRow_DateTimeCoverage tests additional branches in appendResultSetTextRow
 // for MYSQL_TYPE_DATE and MYSQL_TYPE_DATETIME types.
 func Test_appendResultSetTextRow_DateTimeCoverage(t *testing.T) {
-	ctx := context.TODO()
 	convey.Convey("appendResultSetTextRow DATE/DATETIME coverage", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		// Test MYSQL_TYPE_DATE with types.Date value (normal case)
 		convey.Convey("MYSQL_TYPE_DATE normal case", func() {
@@ -4519,11 +4365,7 @@ func Test_appendResultSetTextRow_DateTimeCoverage(t *testing.T) {
 func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("appendResultSetBinaryRow2 DATE/DATETIME/TIMESTAMP handling", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
-		proto := newProtocolForTest(t, &testConn{})
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, &testConn{})
 
 		proc := testutil.NewProcess(t)
 
@@ -4544,7 +4386,7 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err := convertBatchToSlices(ctx, ses, bat, colSlices)
+			err := convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
 			err = proto.appendResultSetBinaryRow2(rs, colSlices, 0)
@@ -4568,7 +4410,7 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err := convertBatchToSlices(ctx, ses, bat, colSlices)
+			err := convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
 			err = proto.appendResultSetBinaryRow2(rs, colSlices, 0)
@@ -4592,7 +4434,7 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err := convertBatchToSlices(ctx, ses, bat, colSlices)
+			err := convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
 			err = proto.appendResultSetBinaryRow2(rs, colSlices, 0)
@@ -4616,7 +4458,7 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err := convertBatchToSlices(ctx, ses, bat, colSlices)
+			err := convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
 			err = proto.appendResultSetBinaryRow2(rs, colSlices, 0)
@@ -4640,7 +4482,7 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err := convertBatchToSlices(ctx, ses, bat, colSlices)
+			err := convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
 			err = proto.appendResultSetBinaryRow2(rs, colSlices, 0)
@@ -4650,7 +4492,6 @@ func Test_appendResultSetBinaryRow2_DateTimeHandling(t *testing.T) {
 }
 
 func TestBinaryProtocolZeroTemporalEncoding(t *testing.T) {
-	setSessionAlloc("", NewLeakCheckAllocator())
 	tc := &testConn{}
 	proto := newProtocolForTest(t, tc)
 
@@ -4700,12 +4541,8 @@ func TestBinaryProtocolZeroTemporalEncoding(t *testing.T) {
 func Test_appendResultSetBinaryRow2_TimeMicroseconds(t *testing.T) {
 	ctx := context.TODO()
 	convey.Convey("binary TIME keeps following columns aligned", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
 		tc := &testConn{}
-		proto := newProtocolForTest(t, tc)
-
-		ses := NewSession(ctx, "", proto, nil)
-		proto.ses = ses
+		proto := newProtocolWithSessionForTest(t, tc)
 
 		proc := testutil.NewProcess(t)
 
@@ -4741,7 +4578,7 @@ func Test_appendResultSetBinaryRow2_TimeMicroseconds(t *testing.T) {
 				dataSet:         bat,
 			}
 			defer colSlices.Close()
-			err = convertBatchToSlices(ctx, ses, bat, colSlices)
+			err = convertBatchToSlices(ctx, proto.ses, bat, colSlices)
 			convey.So(err, convey.ShouldBeNil)
 
 			tc.data = tc.data[:0]
@@ -4824,7 +4661,6 @@ func Test_appendResultSetBinaryRow2_TimeMicroseconds(t *testing.T) {
 // parsed from the right offset.
 func Test_readTime_advancesPastMicroseconds(t *testing.T) {
 	convey.Convey("readTime consumes the microsecond bytes", t, func() {
-		setSessionAlloc("", NewLeakCheckAllocator())
 		proto := newProtocolForTest(t, &testConn{})
 
 		// sign(1) + days(4) + hms(3) + micros(4), followed by one extra byte that
