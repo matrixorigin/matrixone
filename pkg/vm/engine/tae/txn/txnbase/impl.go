@@ -49,7 +49,8 @@ func (txn *Txn) rollback1PC(ctx context.Context) (err error) {
 	return txn.Err
 }
 
-func (txn *Txn) commit1PC(ctx context.Context, onCommit func()) (err error) {
+// commit1PC commits with run, which returns an error only if it did nothing.
+func (txn *Txn) commit1PC(ctx context.Context, onCommit func(), run func(*OpTxn) error) (err error) {
 	state := txn.GetTxnState(false)
 	if state != txnif.TxnStateActive {
 		logutil.Warnf("unexpected txn state : %s", txnif.TxnStrState(state))
@@ -58,7 +59,7 @@ func (txn *Txn) commit1PC(ctx context.Context, onCommit func()) (err error) {
 	txn.Add(1)
 	if err = txn.Freeze(ctx); err == nil {
 		txn.GetStore().StartTrace()
-		err = txn.Mgr.OnOpTxn(&OpTxn{
+		err = run(&OpTxn{
 			ctx: ctx,
 			Txn: txn,
 			Op:  OpCommit,

@@ -138,7 +138,7 @@ const (
 					on m.account_id = s.account_id
 					and m.reldatabase_id = s.database_id
 					and m.rel_id = s.table_id
-				where m.account_id in (%s)
+				where m.account_id in (%s) and m.relkind <> 'temporary_table'
 				group by m.account_id;`
 
 	getDeleteFromStatsSQL = `
@@ -445,7 +445,8 @@ func initMoTableStatsConfig(
 			},
 		}
 
-		eng.dynamicCtx.sqlOpts = ie.NewOptsBuilder().Database(catalog.MO_CATALOG).Internal(true).Finish()
+		eng.dynamicCtx.sqlOpts = ie.NewOptsBuilder().Database(catalog.MO_CATALOG).Internal(true).
+			MaxDop(ie.BackgroundMaxDop).Finish()
 
 		if eng.dynamicCtx.conf.GetTableListLimit <= 0 {
 			eng.dynamicCtx.conf.GetTableListLimit = defaultGetTableListLimit
@@ -471,7 +472,7 @@ func initMoTableStatsConfig(
 		function.GetMoTableSizeFunc.Store(moTableSizeFunc())
 		function.GetMoTableRowsFunc.Store(moTableRowsFunc())
 
-		eng.dynamicCtx.tableStock.tbls = make([]tablePair, 0, 1)
+		eng.dynamicCtx.tableStock.tbls = make([]changedTable, 0, 1)
 
 		{
 			eng.dynamicCtx.beta.executor = eng.dynamicCtx.betaTask
@@ -696,7 +697,9 @@ type dynamicCtx struct {
 	de *Engine
 
 	tableStock struct {
-		tbls []tablePair
+		// Only the IDs: after a large load these are millions of tables.
+		// runStatsCollectionRound reads the definitions of a part at a time.
+		tbls []changedTable
 
 		specialFrom types.TS
 		specialTo   types.TS
@@ -1337,6 +1340,10 @@ func (d *dynamicCtx) QueryTableStatsByAccounts(
 	return statsVals, retAcc, ok, err
 }
 
+// accountsWithoutTemporaryFilter is the number of accounts from which it is worth to
+// find out if a query needs the filter for temporary tables.
+const accountsWithoutTemporaryFilter = 100
+
 // QueryAccountTableSizes returns one size per account with live catalog tables.
 // Accounts without tables are absent, so callers can retain their TN fallback.
 // The normal path never materializes table IDs or per-table statistics in Go.
@@ -1405,7 +1412,22 @@ func (d *dynamicCtx) QueryAccountTableSizes(
 	}()
 	sql := fmt.Sprintf(getAccountTableSizesSQL,
 		catalog.MO_CATALOG, catalog.MO_TABLES, catalog.MO_CATALOG, catalog.MO_TABLE_STATS, accStr)
-	ret := d.executeSQL(ctx, sql, "query account table sizes")
+	queryCtx := ctx
+	if len(accs) >= accountsWithoutTemporaryFilter {
+		allTables := defines.AttachTemporaryTableAccess(ctx)
+		ret := d.executeSQL(allTables, catalog.OldTemporaryNameCountSQL, "count old temporary names")
+		if err = ret.Error(); err != nil {
+			return nil, false, err
+		}
+		var old uint64
+		if old, err = ret.GetUint64(ctx, 0, 0); err != nil {
+			return nil, false, err
+		}
+		if old == 0 {
+			queryCtx = allTables
+		}
+	}
+	ret := d.executeSQL(queryCtx, sql, "query account table sizes")
 	if err = ret.Error(); err != nil {
 		return nil, false, err
 	}
@@ -1744,6 +1766,8 @@ func buildTablePairs(
 
 type statsTableID struct{ account, table uint64 }
 
+type changedTable struct{ acc, db, tbl uint64 }
+
 const (
 	statsTablesPerRead = 1024
 
@@ -1902,10 +1926,9 @@ func (d *dynamicCtx) cleanTableStock() {
 	d.tableStock.tbls = nil
 }
 
-// takeTableStock moves the pending table pairs out of d.tableStock. The workers
-// of alphaTask write the pairs without d.Lock, so the pairs must not share
-// memory with d.tableStock, which a second tableStatsExecutor can already use.
-func (d *dynamicCtx) takeTableStock() []tablePair {
+// takeTableStock moves the pending tables out of d.tableStock, which a second
+// tableStatsExecutor can already use.
+func (d *dynamicCtx) takeTableStock() []changedTable {
 	d.Lock()
 	defer d.Unlock()
 
@@ -1961,10 +1984,13 @@ func (d *dynamicCtx) tableStatsExecutor(
 
 			d.Lock()
 			changed := len(d.tableStock.tbls) > 0
+			from, to := d.tableStock.specialFrom, d.tableStock.specialTo
 			d.Unlock()
 
 			if timeout, err = d.runStatsCollectionRound(
-				newCtx, service,
+				newCtx, service, func(part []changedTable) ([]tablePair, error) {
+					return buildChangedTablePairs(newCtx, eng, part, to)
+				},
 			); err != nil {
 				logutil.Info(logHeader,
 					zap.String("source", "table stats top executor"),
@@ -1973,19 +1999,17 @@ func (d *dynamicCtx) tableStatsExecutor(
 			}
 
 			d.Lock()
-
 			executeTicker.Reset(d.conf.UpdateDuration)
+			d.Unlock()
+
 			if changed && !timeout && err == nil {
 				// if alpha timeout, this round should mark as failed,
 				// skip the update of the special stats start.
 				if _, err = d.updateSpecialStatsStart(
-					ctx, service, eng, d.tableStock.specialTo, d.tableStock.specialFrom); err != nil {
-					d.Unlock()
+					ctx, service, eng, to, from); err != nil {
 					return err
 				}
 			}
-
-			d.Unlock()
 
 			d.cleanTableStock()
 		}
@@ -1993,20 +2017,39 @@ func (d *dynamicCtx) tableStatsExecutor(
 }
 
 // runStatsCollectionRound updates the statistics of the tables that prepare
-// collected. After a restart or a large load these can be millions, so alphaTask
-// gets a part at a time, which bounds its queue.
+// collected. After a restart or a large load these can be millions, so it builds
+// the pairs of one part at a time, which also bounds the queue of alphaTask.
 func (d *dynamicCtx) runStatsCollectionRound(
 	ctx context.Context,
 	service string,
+	build func([]changedTable) ([]tablePair, error),
 ) (timeout bool, err error) {
 	tbls := d.takeTableStock()
-	sortTablePairs(tbls)
+	// Parts in this order read each block of the catalog tables once.
+	slices.SortFunc(tbls, func(a, b changedTable) int {
+		return cmp.Or(cmp.Compare(a.acc, b.acc), cmp.Compare(a.db, b.db), cmp.Compare(a.tbl, b.tbl))
+	})
 	for part := range slices.Chunk(tbls, alphaTablesPerTask) {
-		if timeout, err = d.alphaTask(ctx, service, part, "main routine"); err != nil || timeout {
+		var pairs []tablePair
+		if pairs, err = build(part); err != nil {
+			return
+		}
+		if len(pairs) == 0 { // all dropped
+			continue
+		}
+		if timeout, err = d.alphaTask(ctx, service, pairs, "main routine"); err != nil || timeout {
 			return
 		}
 	}
 	return
+}
+
+func buildChangedTablePairs(ctx context.Context, eng engine.Engine, tables []changedTable, snapshot types.TS) ([]tablePair, error) {
+	accs, dbs, tbls := make([]uint64, len(tables)), make([]uint64, len(tables)), make([]uint64, len(tables))
+	for i, t := range tables {
+		accs[i], dbs[i], tbls[i] = t.acc, t.db, t.tbl
+	}
+	return buildTablePairs(ctx, eng, accs, dbs, tbls, snapshot, false)
 }
 
 // The TN opens these tables. Their catalog rows are sorted by account and
@@ -2026,29 +2069,31 @@ func (d *dynamicCtx) prepare(
 	// gama task running only on a specified cn
 	d.launchTask(gamaTaskName)
 
-	d.Lock()
-	defer d.Unlock()
-
-	var (
-		from types.TS
-		to   types.TS
-	)
-
-	if from, to, err = d.getBetweenForChangedList(ctx, service, eng); err != nil {
+	// This can take long, and queries of the statistics need d.Lock.
+	from, to, err := d.getBetweenForChangedList(ctx, service, eng)
+	if err != nil {
 		return
 	}
 
+	minTS := types.TS{}
+	resp, _, err := requestChangedTables(
+		ctx, eng, nil, nil, nil,
+		[]timestamp.Timestamp{from.ToTimestamp(), to.ToTimestamp()},
+		&to, &minTS, cmd_util.CollectChanged, nil)
+	if err != nil {
+		return
+	}
+	changed := make([]changedTable, len(resp.TableIds))
+	for i := range changed {
+		changed[i] = changedTable{resp.AccIds[i], resp.DatabaseIds[i], resp.TableIds[i]}
+	}
+
+	d.Lock()
+	defer d.Unlock()
+	d.tableStock.tbls = changed
 	d.tableStock.specialTo = to
 	d.tableStock.specialFrom = from
-
-	minTS := types.TS{}
-	err = getChangedTableList(
-		ctx, service, eng, nil, nil, nil,
-		[]timestamp.Timestamp{from.ToTimestamp(), to.ToTimestamp()},
-		&d.tableStock.tbls,
-		&d.tableStock.specialTo, &minTS, cmd_util.CollectChanged, nil)
-
-	return err
+	return nil
 }
 
 func (d *dynamicCtx) callAlphaWithRetry(
@@ -3252,16 +3297,49 @@ func getChangedTableList(
 		resp *cmd_util.GetChangedTableListResp,
 	) (func(), error),
 ) (err error) {
+	resp, nullTS, err := requestChangedTables(ctx, eng, accs, dbs, tbls, ts, to, minTS, typ, handleFn)
+	if err != nil {
+		return
+	}
+
+	found, err := buildChangedTablePairs(ctx, eng, nullTS, *to)
+	if err != nil {
+		return err
+	}
+	*pairs = append(*pairs, found...)
+
+	// a table in the response means there exists updates,
+	// need calculate the size/rows...
+	if found, err = buildTablePairs(ctx, eng, resp.AccIds, resp.DatabaseIds, resp.TableIds, *to, false); err != nil {
+		return err
+	}
+	*pairs = append(*pairs, found...)
+	return
+}
+
+// requestChangedTables asks the TN which tables changed. nullTS are the tables of
+// the request without a timestamp, which it does not send to the TN.
+func requestChangedTables(
+	ctx context.Context,
+	eng engine.Engine,
+	accs []uint64,
+	dbs []uint64,
+	tbls []uint64,
+	ts []timestamp.Timestamp,
+	to *types.TS,
+	minTS *types.TS,
+	typ cmd_util.ChangedListType,
+	handleFn func(
+		ctx context.Context,
+		meta txn.TxnMeta,
+		req *cmd_util.GetChangedTableListReq,
+		resp *cmd_util.GetChangedTableListResp,
+	) (func(), error),
+) (resp *cmd_util.GetChangedTableListResp, nullTS []changedTable, err error) {
 
 	req := &cmd_util.GetChangedTableListReq{
 		Type: typ,
 	}
-
-	var (
-		nullTSAcc []uint64
-		nullTSDB  []uint64
-		nullTSTbl []uint64
-	)
 
 	whichTN := func(string) ([]uint64, error) { return nil, nil }
 	payload := func(tnShardID uint64, parameter string, proc *process.Process) ([]byte, error) {
@@ -3272,9 +3350,7 @@ func getChangedTableList(
 			for i := range tbls {
 				if ts[i].IsEmpty() {
 					// no need to query tn
-					nullTSAcc = append(nullTSAcc, accs[i])
-					nullTSDB = append(nullTSDB, dbs[i])
-					nullTSTbl = append(nullTSTbl, tbls[i])
+					nullTS = append(nullTS, changedTable{accs[i], dbs[i], tbls[i]})
 				} else {
 					req.AccIds = append(req.AccIds, accs[i])
 					req.DatabaseIds = append(req.DatabaseIds, dbs[i])
@@ -3327,8 +3403,6 @@ func getChangedTableList(
 		de.us, nil, nil,
 	)
 
-	var resp *cmd_util.GetChangedTableListResp
-
 	if handleFn != nil {
 		resp = &cmd_util.GetChangedTableListResp{}
 		payload(0, "", proc)
@@ -3338,11 +3412,11 @@ func getChangedTableList(
 		handler := ctl.GetTNHandlerFunc(api.OpCode_OpGetChangedTableList, whichTN, payload, responseUnmarshaler)
 		ret, err := handler(proc, "DN", "", ctl.MoCtlTNCmdSender)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		response, err := ctl.GetFirstTNResponse(ctx, ret)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		resp = response.(*cmd_util.GetChangedTableListResp)
 	}
@@ -3360,34 +3434,6 @@ func getChangedTableList(
 	if err = correctAccountForCatalogTables(ctx, eng.(*Engine), resp); err != nil {
 		return
 	}
-
-	found, err := buildTablePairs(ctx, de, nullTSAcc, nullTSDB, nullTSTbl, *to, false)
-	if err != nil {
-		return err
-	}
-	*pairs = append(*pairs, found...)
-
-	// a table in the response means there exists updates,
-	// need calculate the size/rows...
-	if found, err = buildTablePairs(ctx, de, resp.AccIds, resp.DatabaseIds, resp.TableIds, *to, false); err != nil {
-		return err
-	}
-	*pairs = append(*pairs, found...)
-
-	// for the CheckChanged type, a table not in the response
-	// means no update yet, update it's ts only.
-	//for i := range tbls {
-	//	if idx := slices.Index(resp.TableIds, tbls[i]); idx != -1 {
-	//		// need calculate, already in it
-	//		continue
-	//	}
-	//
-	//	if tp, ok = buildTablePairFromCache(
-	//		de, accs[i], dbs[i], tbls[i], *to, true); !ok {
-	//		continue
-	//	}
-	//	*pairs = append(*pairs, tp)
-	//}
 
 	return
 }

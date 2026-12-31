@@ -32,13 +32,34 @@ import (
 // objects in the checkpoints, like a restart does for all tables.
 type TableLoader struct {
 	// Scan visits the rows of a system table that have the key in a column. For
-	// a column of strings the key is a prefix.
-	Scan func(ctx context.Context, table *TableEntry, txn txnif.AsyncTxn, column string, key []byte,
+	// a column of strings the key is a prefix. It reads only columns, or all if
+	// there are none. The other vectors are nil.
+	Scan func(ctx context.Context, table *TableEntry, txn txnif.AsyncTxn, columns []string, column string, key []byte,
 		visit func(*batch.BatchWithDeletes, int) error) error
 	// Objects visits the objects of a table in the checkpoints, oldest first.
 	Objects func(ctx context.Context, tableID uint64,
 		visit func(objectType int8, stats objectio.ObjectStats, create, drop types.TS)) error
 }
+
+// The columns of mo_tables and mo_columns that a loaded table needs. The TN does
+// not use the others: the CREATE statement, view, partitions, constraints, and the
+// comments and expressions of columns. To read one row, a whole block of each
+// column is decompressed.
+var (
+	loadedTableColumns = []string{
+		pkgcatalog.SystemRelAttr_ID, pkgcatalog.SystemRelAttr_Name, pkgcatalog.SystemRelAttr_Kind,
+		pkgcatalog.SystemRelAttr_Version, pkgcatalog.SystemRelAttr_CatalogVersion,
+		pkgcatalog.SystemRelAttr_AccID, pkgcatalog.SystemRelAttr_Owner, pkgcatalog.SystemRelAttr_Creator,
+		pkgcatalog.SystemRelAttr_CreateAt, pkgcatalog.SystemRelAttr_ExtraInfo,
+		pkgcatalog.SystemRelAttr_Comment, pkgcatalog.SystemRelAttr_Partitioned,
+	}
+	loadedColumnColumns = []string{
+		pkgcatalog.SystemColAttr_RelID, pkgcatalog.SystemColAttr_Name, pkgcatalog.SystemColAttr_Num,
+		pkgcatalog.SystemColAttr_Type, pkgcatalog.SystemColAttr_Seqnum, pkgcatalog.SystemColAttr_NullAbility,
+		pkgcatalog.SystemColAttr_ConstraintType, pkgcatalog.SystemColAttr_IsHidden,
+		pkgcatalog.SystemColAttr_IsClusterBy, pkgcatalog.SystemColAttr_IsAutoIncrement,
+	}
+)
 
 // find calls visit with the row of the table in mo_tables, or returns ExpectedEOB.
 // It looks for the row where it is cheap to find first: by the name, which can be
@@ -48,7 +69,7 @@ type TableLoader struct {
 // the database, which are next to each other. The system database has tables of
 // all accounts, so there it reads the ID column of mo_tables.
 func (l *TableLoader) find(
-	ctx context.Context, txn txnif.AsyncTxn, db *DBEntry, account uint32, name string, id uint64,
+	ctx context.Context, txn txnif.AsyncTxn, db *DBEntry, account uint32, name string, id uint64, columns []string,
 	visit func(replayBatch, int) error,
 ) error {
 	tables, err := l.systemTable(db.catalog, pkgcatalog.MO_TABLES_ID)
@@ -57,7 +78,7 @@ func (l *TableLoader) find(
 	}
 	found := false
 	scan := func(column string, key []byte) error {
-		return l.Scan(ctx, tables, txn, column, key, func(rows *batch.BatchWithDeletes, row int) error {
+		return l.Scan(ctx, tables, txn, columns, column, key, func(rows *batch.BatchWithDeletes, row int) error {
 			bat := replayBatch{rows, tables.GetLastestSchema(false)}
 			if err := requireReplayFields(bat, row, pkgcatalog.SystemRelAttr_ID, pkgcatalog.SystemRelAttr_Name); err != nil {
 				return err
@@ -104,7 +125,7 @@ func (l *TableLoader) keyByLogicalID(ctx context.Context, txn txnif.AsyncTxn, c 
 	if err != nil {
 		return nil, err
 	}
-	err = l.Scan(ctx, index, txn, pkgcatalog.IndexTableIndexColName, types.EncodeUint64(&id), func(rows *batch.BatchWithDeletes, row int) error {
+	err = l.Scan(ctx, index, txn, nil, pkgcatalog.IndexTableIndexColName, types.EncodeUint64(&id), func(rows *batch.BatchWithDeletes, row int) error {
 		key = bytes.Clone(replayBytes(replayBatch{rows, index.GetLastestSchema(false)}, pkgcatalog.IndexTablePrimaryColName, row))
 		return nil
 	})
@@ -136,7 +157,7 @@ func (l *TableLoader) ID(ctx context.Context, txn txnif.AsyncTxn, db *DBEntry, a
 	if err != nil {
 		return 0, err
 	}
-	if err = l.Scan(ctx, tables, txn, pkgcatalog.SystemRelAttr_CPKey, tableKeyPrefix(account, db.GetName(), name),
+	if err = l.Scan(ctx, tables, txn, []string{pkgcatalog.SystemRelAttr_ID}, pkgcatalog.SystemRelAttr_CPKey, tableKeyPrefix(account, db.GetName(), name),
 		func(rows *batch.BatchWithDeletes, row int) error {
 			id = replayFixed[uint64](replayBatch{rows, tables.GetLastestSchema(false)}, pkgcatalog.SystemRelAttr_ID, row)
 			return nil
@@ -154,7 +175,8 @@ func (l *TableLoader) ID(ctx context.Context, txn txnif.AsyncTxn, db *DBEntry, a
 func (l *TableLoader) Version(
 	ctx context.Context, txn txnif.AsyncTxn, db *DBEntry, account uint32, name string, id uint64,
 ) (version uint32, err error) {
-	err = l.find(ctx, txn, db, account, name, id, func(bat replayBatch, row int) error {
+	columns := []string{pkgcatalog.SystemRelAttr_ID, pkgcatalog.SystemRelAttr_Name, pkgcatalog.SystemRelAttr_Version}
+	err = l.find(ctx, txn, db, account, name, id, columns, func(bat replayBatch, row int) error {
 		version = replayFixed[uint32](bat, pkgcatalog.SystemRelAttr_Version, row)
 		return nil
 	})
@@ -172,14 +194,14 @@ func (l *TableLoader) Load(
 		return nil, err
 	}
 	var table *replayTable
-	if err = l.find(ctx, txn, db, account, name, id, func(bat replayBatch, row int) (err error) {
+	if err = l.find(ctx, txn, db, account, name, id, loadedTableColumns, func(bat replayBatch, row int) (err error) {
 		table, err = newReplayTable(db, bat, row)
 		return err
 	}); err != nil {
 		return nil, err
 	}
 	key := tableKeyPrefix(table.schema.AcInfo.TenantID, db.GetName(), table.schema.Name)
-	if err = l.Scan(ctx, columns, txn, pkgcatalog.SystemColAttr_CPKey, key, func(rows *batch.BatchWithDeletes, row int) error {
+	if err = l.Scan(ctx, columns, txn, loadedColumnColumns, pkgcatalog.SystemColAttr_CPKey, key, func(rows *batch.BatchWithDeletes, row int) error {
 		bat := replayBatch{rows, columns.GetLastestSchema(false)}
 		if err := requireReplayFields(bat, row, pkgcatalog.SystemColAttr_RelID); err != nil {
 			return err

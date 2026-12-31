@@ -19,12 +19,14 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -344,9 +346,9 @@ func TestLoadTableByID(t *testing.T) {
 			require.NoError(t, err)
 			var scans []string
 			loader := catalog.TableLoader{Scan: func(ctx context.Context, table *catalog.TableEntry, txn txnif.AsyncTxn,
-				column string, key []byte, visit func(*batch.BatchWithDeletes, int) error) error {
+				columns []string, column string, key []byte, visit func(*batch.BatchWithDeletes, int) error) error {
 				scans = append(scans, fmt.Sprint(table.ID, " ", column))
-				return tables.ScanSysTableByKey(ctx, table, txn, column, key, visit)
+				return tables.ScanSysTableByKey(ctx, table, txn, columns, column, key, visit)
 			}}
 			_, err = loader.Version(ctx, txn, c.db, 0, c.name, tableEntries[c.table].ID)
 			require.NoError(t, err)
@@ -366,7 +368,7 @@ func TestLoadTableByID(t *testing.T) {
 	defer txn.Rollback(ctx)
 	moTables, err := sysDB.GetTableEntryByID(pkgcatalog.MO_TABLES_ID)
 	require.NoError(t, err)
-	require.ErrorContains(t, tables.ScanSysTableByKey(ctx, moTables, txn, "missing", []byte("key"), nil), "no column missing")
+	require.ErrorContains(t, tables.ScanSysTableByKey(ctx, moTables, txn, nil, "missing", []byte("key"), nil), "no column missing")
 }
 
 // Rows in memory are found through the index of the primary key. The rows must be
@@ -415,7 +417,7 @@ func TestScanSysTableByKeyInMemory(t *testing.T) {
 			}
 			idx := entry.GetLastestSchema(false).GetColIdx(c.column)
 			var found, want []string
-			if err = tables.ScanSysTableByKey(ctx, entry, txn, c.column, key, func(bat *batch.BatchWithDeletes, row int) error {
+			if err = tables.ScanSysTableByKey(ctx, entry, txn, nil, c.column, key, func(bat *batch.BatchWithDeletes, row int) error {
 				found = append(found, bat.Vecs[idx].GetStringAt(row))
 				return nil
 			}); err != nil {
@@ -547,7 +549,7 @@ func TestScanSysTableWithCache(t *testing.T) {
 			want []string
 		}{{before, []string{"a", "c"}}, {after, []string{"a", "b", "c"}}} {
 			var byKey, byColumn []string
-			require.NoError(t, tables.ScanSysTableByKey(ctx, moTables, c.txn, pkgcatalog.SystemRelAttr_CPKey, packer.Bytes(),
+			require.NoError(t, tables.ScanSysTableByKey(ctx, moTables, c.txn, nil, pkgcatalog.SystemRelAttr_CPKey, packer.Bytes(),
 				func(bat *batch.BatchWithDeletes, row int) error {
 					byKey = append(byKey, bat.Vecs[nameIdx].GetStringAt(row))
 					return nil
@@ -955,6 +957,33 @@ func TestUnloadTables(t *testing.T) {
 	_, err = database.GetRelationByName("missing")
 	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "%v", err)
 	require.NoError(t, txn.Commit(ctx))
+}
+
+// Nothing may refer to an unloaded table, or its memory is not freed.
+func TestUnloadedTablesAreFreed(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	const count = 20
+	alive := make(map[string]weak.Pointer[catalog.TableEntry], count)
+	func() {
+		db, tables := newCleanTables(t, tae, count)
+		defer db.Unpin()
+		for _, table := range tables {
+			alive[table.GetLastestSchema(false).Name] = weak.Make(table)
+			require.True(t, db.UnloadTable(table))
+		}
+	}()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		runtime.GC()
+		maps.DeleteFunc(alive, func(_ string, table weak.Pointer[catalog.TableEntry]) bool { return table.Value() == nil })
+		if len(alive) == 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	require.Empty(t, slices.Sorted(maps.Keys(alive)))
 }
 
 // No row is lost if tables are unloaded and opened all the time.

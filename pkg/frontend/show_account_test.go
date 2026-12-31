@@ -24,12 +24,15 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -564,5 +567,59 @@ func Test_GetObjectCount(t *testing.T) {
 	abstract := cnUsageCache.GatherObjectAbstractForAccounts()
 	for i := 0; i < len(rep.AccIds); i++ {
 		require.Equal(t, int(rep.ObjCnts[i]), abstract[uint64(rep.AccIds[i])].TotalObjCnt)
+	}
+}
+
+type temporaryNameCountExec struct {
+	BackgroundExec
+	t     *testing.T
+	count int64
+	sql   string
+	mp    *mpool.MPool
+	bat   *batch.Batch
+}
+
+func (e *temporaryNameCountExec) ClearExecResultBatches() {
+	if e.bat != nil {
+		e.bat.Clean(e.mp)
+		e.bat = nil
+	}
+}
+
+func (e *temporaryNameCountExec) close() {
+	defer mpool.DeleteMPool(e.mp)
+	e.ClearExecResultBatches()
+	require.Zero(e.t, e.mp.CurrNB())
+}
+
+func (e *temporaryNameCountExec) Exec(ctx context.Context, sql string) error {
+	require.True(e.t, defines.HasTemporaryTableAccess(ctx))
+	e.sql = sql
+	return nil
+}
+
+func (e *temporaryNameCountExec) GetExecResultBatches() []*batch.Batch {
+	e.ClearExecResultBatches()
+	e.bat = batch.NewWithSize(1)
+	e.bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), e.mp)
+	require.NoError(e.t, vector.AppendFixed(e.bat.Vecs[0], e.count, false, e.mp))
+	e.bat.SetRowCount(1)
+	return []*batch.Batch{e.bat}
+}
+
+// The filter is only left out if no table has a name like a temporary table.
+func TestWithoutTemporaryTableFilter(t *testing.T) {
+	for _, test := range []struct {
+		count      int64
+		withFilter bool
+	}{{0, false}, {1, true}} {
+		func() {
+			bh := &temporaryNameCountExec{t: t, count: test.count, mp: mpool.MustNew(t.Name())}
+			defer bh.close()
+			ctx, err := withoutTemporaryTableFilter(t.Context(), bh)
+			require.NoError(t, err)
+			require.Equal(t, test.withFilter, !defines.HasTemporaryTableAccess(ctx))
+			require.Equal(t, catalog.OldTemporaryNameCountSQL, bh.sql)
+		}()
 	}
 }
