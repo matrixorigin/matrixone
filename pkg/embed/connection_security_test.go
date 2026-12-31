@@ -38,6 +38,7 @@ import (
 // It needs a private cluster, because the setting is startup config of all nodes.
 // Two CNs are needed for a lock conflict that the TN resolves.
 func TestClusterWithMutualTLS(t *testing.T) {
+	require.NoError(t, embed.CloseBaseClusterTests())
 	ca := testcert.NewCA(t)
 	security := func(name string) morpc.SecurityConfig {
 		cert, key := ca.Issue(t, name)
