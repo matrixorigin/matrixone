@@ -521,6 +521,114 @@ func TestUnlockLiveBindRemoteTxnWithFenceWhenCannotCommit(t *testing.T) {
 	)
 }
 
+type delayedValidationClient struct {
+	Client
+	beforeFailure func(string)
+}
+
+func (c delayedValidationClient) Send(ctx context.Context, req *pb.Request) (*pb.Response, error) {
+	if req.Method == pb.Method_ValidateService {
+		c.beforeFailure(req.ValidateService.ServiceID)
+		return nil, moerr.NewBackendCannotConnectNoCtx()
+	}
+	return c.Client.Send(ctx, req)
+}
+
+func TestRemoteLockDuringTimeoutValidation(t *testing.T) {
+	runLockServiceTestsWithAdjustConfig(t, []string{"s1", "s2"}, 10*time.Second,
+		func(alloc *lockTableAllocator, services []*service) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			owner, peer := services[0], services[1]
+			anchor, old, fresh := []byte("anchor"), []byte("old"), []byte("fresh")
+			mustAddTestLock(t, ctx, owner, 1, anchor, [][]byte{{1}}, pb.Granularity_Row)
+			mustAddTestLock(t, ctx, peer, 1, old, [][]byte{{2}}, pb.Granularity_Row)
+			h := owner.activeTxnHolder.(*mapBasedTxnHolder)
+			h.mu.Lock()
+			h.mu.remoteServices[peer.serviceID].Value.(*remote).time = time.Now().Add(-time.Minute)
+			h.mu.Unlock()
+
+			// Deliver a real remote Lock before a delayed validation failure.
+			probed := false
+			client := owner.remote.client
+			defer func() { owner.remote.client = client }()
+			owner.remote.client = delayedValidationClient{client, func(sid string) {
+				require.Equal(t, peer.serviceID, sid)
+				probed = true
+				mustAddTestLock(t, ctx, peer, 1, fresh, [][]byte{{3}}, pb.Granularity_Row)
+			}}
+			fences := make(map[string]timestamp.Timestamp)
+			removed := h.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fences, time.Second)
+			require.True(t, probed)
+			binds := []pb.LockTable{owner.tableGroups.get(0, 1).getBind()}
+			invalid, err := alloc.Valid(peer.serviceID, fresh, binds)
+			require.NoError(t, err)
+			require.Empty(t, invalid)
+			alloc.FinishCommit(peer.serviceID, fresh, binds)
+			require.Empty(t, removed)
+			require.Empty(t, fences)
+			require.NoError(t, peer.Unlock(ctx, fresh, timestamp.Timestamp{}))
+			require.NoError(t, peer.Unlock(ctx, old, timestamp.Timestamp{}))
+			require.NoError(t, owner.Unlock(ctx, anchor, timestamp.Timestamp{}))
+		}, func(c *Config) {
+			c.RemoteLockTimeout.Duration = time.Hour
+			c.KeepRemoteLockDuration.Duration = time.Minute
+		})
+}
+
+func TestGetTimeoutRemoveTxnMixedActivity(t *testing.T) {
+	var h *mapBasedTxnHolder
+	fence := timestamp.Timestamp{PhysicalTime: 10}
+	committing, abandoned := []byte("committing"), []byte("abandoned")
+	h = newMapBasedTxnHandler("owner", getLogger(""), newFixedSlicePool(16),
+		func(sid string) (bool, error) {
+			if sid == "renewed" {
+				h.keepRemoteActiveTxn(sid)
+			}
+			return false, nil
+		},
+		func(orphans []pb.OrphanTxn) (pb.CannotCommitResponse, error) {
+			require.Len(t, orphans, 1)
+			require.Equal(t, "stale", orphans[0].Service)
+			require.ElementsMatch(t, [][]byte{committing, abandoned}, orphans[0].Txn)
+			return pb.CannotCommitResponse{CommittingTxn: [][]byte{committing}, FenceTS: fence}, nil
+		}, nil).(*mapBasedTxnHolder)
+	defer h.close()
+	h.getActiveTxn([]byte("live"), true, "renewed")
+	h.getActiveTxn(committing, true, "stale")
+	h.getActiveTxn(abandoned, true, "stale")
+	for _, e := range h.mu.remoteServices {
+		e.Value.(*remote).time = time.Now().Add(-time.Minute)
+	}
+	fences := make(map[string]timestamp.Timestamp)
+	removed := h.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fences, time.Second)
+	require.Equal(t, [][]byte{abandoned}, removed)
+	require.Equal(t, map[string]timestamp.Timestamp{string(abandoned): fence}, fences)
+	require.Contains(t, h.mu.remoteServices, "renewed")
+}
+
+func TestHeartbeatDuringOrphanNotification(t *testing.T) {
+	var h *mapBasedTxnHolder
+	fence := timestamp.Timestamp{PhysicalTime: 10}
+	h = newMapBasedTxnHandler("owner", getLogger(""), newFixedSlicePool(16),
+		func(string) (bool, error) { return false, moerr.NewBackendCannotConnectNoCtx() },
+		func(orphans []pb.OrphanTxn) (pb.CannotCommitResponse, error) {
+			h.keepRemoteActiveTxn("peer")
+			return pb.CannotCommitResponse{FenceTS: fence}, nil
+		}, nil).(*mapBasedTxnHolder)
+	defer h.close()
+	txn := []byte("old")
+	h.getActiveTxn(txn, true, "peer")
+	h.mu.remoteServices["peer"].Value.(*remote).time = time.Now().Add(-time.Minute)
+	fences := make(map[string]timestamp.Timestamp)
+	removed := h.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fences, time.Second)
+	// An issued TN fence still applies, but the renewed peer must stay tracked.
+	require.Equal(t, [][]byte{txn}, removed)
+	require.Equal(t, fence, fences[string(txn)])
+	require.Contains(t, h.mu.remoteServices, "peer")
+	require.Equal(t, 1, h.mu.dequeue.Len())
+}
+
 func TestGetTimeoutRemoveTxn(t *testing.T) {
 	hold := newMapBasedTxnHandler(
 		"s1",

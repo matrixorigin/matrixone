@@ -7456,7 +7456,15 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 		functionId: TIME,
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
+			check := fixedTypeMatch(overloads[:11], inputs)
+			// Preserve the original coercion order but bind new text calls
+			// to distinct IDs from persisted duration expressions.
+			if check.idx >= 5 && check.idx <= 8 {
+				check.idx += 6
+			}
+			return check
+		},
 
 		Overloads: []overload{
 			{
@@ -7491,7 +7499,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(6)
 				},
-				eval: DateStringToTime,
+				eval: legacyTextTime,
 			},
 			{
 				overloadId: 6,
@@ -7499,7 +7507,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(6)
 				},
-				eval: DateStringToTime,
+				eval: legacyTextTime,
 			},
 			{
 				overloadId: 7,
@@ -7507,7 +7515,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(6)
 				},
-				eval: DateStringToTime,
+				eval: legacyTextTime,
 			},
 			{
 				overloadId: 8,
@@ -7515,7 +7523,7 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_time.ToTypeWithScale(6)
 				},
-				eval: DateStringToTime,
+				eval: legacyTextTime,
 			},
 			{
 				overloadId: 9,
@@ -7533,6 +7541,10 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 				},
 				eval: Decimal256ToTime,
 			},
+			scalarOverload(11, []types.T{types.T_varchar}, timeTextReturnType, DateStringToTime),
+			scalarOverload(12, []types.T{types.T_char}, timeTextReturnType, DateStringToTime),
+			scalarOverload(13, []types.T{types.T_text}, timeTextReturnType, DateStringToTime),
+			scalarOverload(14, []types.T{types.T_blob}, timeTextReturnType, DateStringToTime),
 		},
 	},
 
@@ -8012,6 +8024,10 @@ var supportedDateAndTimeBuiltIns = []FuncNew{
 			scalarOverload(2, []types.T{types.T_varchar, types.T_timestamp}, returnsTimestamp, DateTruncTimestamp),
 		},
 	},
+}
+
+func timeTextReturnType([]types.Type) types.Type {
+	return types.T_time.ToTypeWithScale(6)
 }
 
 func makeTimeReturnType(parameters []types.Type) types.Type {

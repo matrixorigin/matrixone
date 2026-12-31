@@ -22,16 +22,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/unionall"
@@ -990,6 +993,117 @@ func testShuffleJoinWithLazyUnionAllProbe(t *testing.T, method planpb.ShuffleMet
 	defer func() { require.NoError(t, c.finishAllocationAccountAttempt()) }()
 	require.NoError(t, root.MergeRun(c))
 	require.Equal(t, []int64{1}, got)
+}
+
+func TestMultiProbeBroadcastJoinWithLazyUnionAllProbe(t *testing.T) {
+	c := newLazyUnionAllTestCompile(t)
+	c.execType = plan2.ExecTypeAP_MULTICN
+	c.addr = "local:6001"
+	c.cnList = engine.Nodes{
+		{Id: "b", Addr: "cn-b:6001", Mcpu: 2},
+		{Id: "c", Addr: "cn-c:6001", Mcpu: 3},
+	}
+	ctrl := gomock.NewController(t)
+	db := mock_frontend.NewMockDatabase(ctrl)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	eng.EXPECT().Database(gomock.Any(), "testdb", gomock.Any()).Return(db, nil).Times(2)
+	for _, name := range []string{"fact", "dimension"} {
+		db.EXPECT().Relation(gomock.Any(), name, gomock.Any()).Return(newStubRelation(name), nil)
+	}
+	c.e = eng
+
+	// SELECT p.k FROM ((SELECT 1 AS k UNION ALL SELECT 2 LIMIT 1)
+	// UNION ALL SELECT k FROM fact) p JOIN dimension d ON p.k = d.k.
+	value := func(k int64) *planpb.Node {
+		return &planpb.Node{
+			NodeType:    planpb.Node_VALUE_SCAN,
+			ProjectList: []*planpb.Expr{plan2.MakePlan2Int64ConstExprWithType(k)},
+		}
+	}
+	scan := func(name string) *planpb.Node {
+		col := makeMarkJoinTestColumn(0, 0, false)
+		return &planpb.Node{
+			NodeType:    planpb.Node_TABLE_SCAN,
+			ObjRef:      &planpb.ObjectRef{SchemaName: "testdb", ObjName: name},
+			TableDef:    &planpb.TableDef{Name: name, Cols: []*planpb.ColDef{{Name: "k", Typ: col.Typ}}},
+			ProjectList: []*planpb.Expr{col},
+			Stats:       &planpb.Stats{BlockNum: int32(plan2.BlockThresholdForOneCN + 1), Dop: 2, HashmapStats: &planpb.HashMapStats{}},
+		}
+	}
+	union := func(left, right int32) *planpb.Node {
+		return &planpb.Node{
+			NodeType:    planpb.Node_UNION_ALL,
+			Children:    []int32{left, right},
+			ProjectList: []*planpb.Expr{makeMarkJoinTestColumn(0, 0, false)},
+		}
+	}
+	inner := union(0, 1)
+	inner.Limit = plan2.MakePlan2Uint64ConstExprWithType(1)
+	outer := union(2, 3)
+	join := newShuffleJoinTestNode(1)
+	join.Stats.HashmapStats.Shuffle = false
+	join.Children = []int32{4, 5}
+	join.ProjectList = outer.ProjectList
+	nodes := []*planpb.Node{value(1), value(2), inner, scan("fact"), outer, scan("dimension"), join}
+	for i, node := range nodes {
+		node.NodeId = int32(i)
+		if node.Stats == nil {
+			node.Stats = &planpb.Stats{Dop: 1, HashmapStats: &planpb.HashMapStats{}}
+		}
+	}
+	c.pn = &planpb.Plan{Plan: &planpb.Plan_Query{Query: &planpb.Query{Nodes: nodes, Steps: []int32{join.NodeId}}}}
+
+	joined, err := c.compilePlanScope(0, join.NodeId, nodes)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		for _, probe := range joined {
+			probe.FreeOperator(c)
+		}
+		ReleaseScopes(joined)
+	})
+	require.Len(t, joined, 3)
+	for i, remote := range joined[1:] {
+		require.Equal(t, Remote, remote.Magic)
+		require.Equal(t, c.cnList[i].Addr, remote.NodeInfo.Addr)
+		require.Equal(t, vm.HashJoin, remote.RootOp.OpType())
+		require.Len(t, remote.PreScopes, 1, "only the local build is added to a remote scan")
+	}
+
+	owner := joined[0]
+	require.Equal(t, c.addr, owner.NodeInfo.Addr)
+	require.False(t, owner.LazyPreScopes, "the coordinator probe must start Dispatch and HashBuild outside lazy branch admission")
+	require.Equal(t, vm.HashJoin, owner.RootOp.OpType())
+	require.Len(t, owner.PreScopes, 3)
+	lazy := owner.PreScopes[0]
+	require.True(t, lazy.LazyPreScopes)
+	require.Len(t, lazy.PreScopes, 2)
+	require.Len(t, lazy.Proc.Reg.MergeReceivers, 2)
+	for i, branch := range lazy.PreScopes {
+		conn := branch.RootOp.(*connector.Connector)
+		require.Same(t, lazy.Proc.Reg.MergeReceivers[i], conn.Reg)
+		require.Len(t, branch.PreScopes, 1)
+		require.Same(t, nodes[i], branch.PreScopes[0].DataSource.node, "the lazy branch order follows the logical UNION")
+	}
+	sequentialUnions := 0
+	require.NoError(t, vm.HandleAllOp(lazy.RootOp, func(_ vm.Operator, op vm.Operator) error {
+		if union, ok := op.(*unionall.UnionAll); ok && union.SequentialBranches != 0 {
+			require.Equal(t, 2, union.SequentialBranches)
+			sequentialUnions++
+		}
+		require.NotEqual(t, vm.HashJoin, op.OpType())
+		return nil
+	}))
+	require.Equal(t, 1, sequentialUnions)
+	require.Len(t, owner.Proc.Reg.MergeReceivers, 1)
+	require.Same(t, owner.Proc.Reg.MergeReceivers[0], lazy.RootOp.(*connector.Connector).Reg)
+	sender := owner.PreScopes[1].RootOp.(*dispatch.Dispatch)
+	localBuild := owner.PreScopes[2]
+	hash := localBuild.RootOp.(*hashbuild.HashBuild)
+	require.EqualValues(t, 1, hash.JoinMapRefCnt)
+	require.Len(t, sender.LocalRegs, 1)
+	require.Same(t, localBuild.Proc.Reg.MergeReceivers[0], sender.LocalRegs[0])
+	require.Len(t, sender.RemoteRegs, 2)
+	requireConnectedScopes(t, joined)
 }
 
 // Every pipeline is in exactly one group, also when its node is not a worker.

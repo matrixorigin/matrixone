@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -144,6 +145,63 @@ func (txn *Transaction) appendWorkspaceEntryLocked(entry Entry) {
 	}
 }
 
+// renameWorkspaceWritesLocked keeps DML and object summaries bound to the
+// same physical table when that table's lookup name changes.
+func (txn *Transaction) renameWorkspaceWritesLocked(
+	accountID uint32, databaseID, tableID uint64, oldName, newName string,
+) {
+	for i := range txn.writes {
+		entry := &txn.writes[i]
+		if (entry.typ == INSERT || entry.typ == DELETE) &&
+			entry.accountId == accountID && entry.databaseId == databaseID &&
+			entry.tableId == tableID && entry.tableName == oldName {
+			entry.tableName = newName
+		}
+	}
+	objects := txn.cnObjsSummary[tableID]
+	for id, summary := range objects {
+		if summary.accountId == accountID && summary.databaseId == databaseID &&
+			summary.tableId == tableID && summary.tbName == oldName {
+			summary.tbName = newName
+			objects[id] = summary
+		}
+	}
+}
+
+// composeAlterColumnRenames maps pre-ALTER names to final names for existing
+// workspace rows. Follow each physical column's seqnum, not its names: an
+// intermediate name may be reused by another column in the same ALTER.
+func composeAlterColumnRenames(reqs []*api.AlterTableReq) map[string]string {
+	type rename struct{ oldName, newName string }
+	var bySeqnum map[uint32]rename
+	for _, req := range reqs {
+		re := req.GetRenameCol()
+		if re == nil {
+			continue
+		}
+		if bySeqnum == nil {
+			bySeqnum = make(map[uint32]rename)
+		}
+		names, exists := bySeqnum[re.SequenceNum]
+		if !exists {
+			names.oldName = re.OldName
+		}
+		names.newName = re.NewName
+		bySeqnum[re.SequenceNum] = names
+	}
+	var result map[string]string
+	for _, names := range bySeqnum {
+		if names.oldName == names.newName {
+			continue
+		}
+		if result == nil {
+			result = make(map[string]string, len(bySeqnum))
+		}
+		result[names.oldName] = names.newName
+	}
+	return result
+}
+
 // transferWorkspaceWritesForAlterLocked duplicates every live in-memory
 // write entry of the given table onto the table's post-ALTER identity (the
 // ALTER recreation drops the metadata rows of the in-txn creation, so the
@@ -179,10 +237,11 @@ func (txn *Transaction) transferWorkspaceWritesForAlterLocked(
 				return err
 			}
 			txn.takeWorkspaceCopy(transferred.bat)
-			if len(renameColMap) > 0 {
+			if len(renameColMap) > 0 && cur.typ == INSERT && cur.fileName == "" {
 				transferred.attrs = slices.Clone(cur.attrs)
-				for i, attr := range transferred.attrs {
-					if newName, ok := renameColMap[attr]; ok {
+				// The first attr is the workspace rowid, not a schema column.
+				for i := 1; i < len(cur.attrs); i++ {
+					if newName, ok := renameColMap[cur.attrs[i]]; ok {
 						transferred.attrs[i] = newName
 					}
 				}
