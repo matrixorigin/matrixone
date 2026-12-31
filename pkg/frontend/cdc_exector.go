@@ -799,6 +799,10 @@ func (exec *CDCTaskExecutor) prepareGenerationAdmission(
 		return state, moerr.NewInternalError(ctx, "generation-aware CDC has no owner fence")
 	}
 	watermark, generation, err := exec.watermarkUpdater.ClaimWatermarkOwner(ctx, key, fence)
+	if errors.Is(err, cdc.ErrWatermarkRetiring) {
+		state.deferred = true
+		return state, nil
+	}
 	if err != nil {
 		return state, err
 	}

@@ -86,6 +86,9 @@ import (
 
 var ErrSetAlreadyPersisted = moerr.NewInternalErrorNoCtx("set already persisted")
 var errWatermarkCircuitSkip = moerr.NewInternalErrorNoCtx("watermark commit skipped due to circuit breaker")
+// ErrWatermarkRetiring defers reader admission until the previous reader's
+// final checkpoint has drained. The detector can retry on its next scan.
+var ErrWatermarkRetiring = errors.New("CDC watermark retirement is pending")
 var ErrNoWatermarkFound = moerr.NewInternalErrorNoCtx("no watermark found")
 
 const (
@@ -1583,6 +1586,13 @@ func (u *CDCWatermarkUpdater) ClaimWatermarkOwner(
 		return types.TS{}, 0, err
 	}
 
+	u.RLock()
+	_, retiring := u.pendingCleanup[*key]
+	u.RUnlock()
+	if retiring {
+		return types.TS{}, 0, ErrWatermarkRetiring
+	}
+
 	claimCtx, cancel := context.WithTimeoutCause(
 		ctx, snapshotEpochPersistenceTimeout, moerr.CauseWatermarkUpdate)
 	defer cancel()
@@ -1702,6 +1712,10 @@ func (u *CDCWatermarkUpdater) loadWatermarkProgress(
 			revision = observation.revision
 			u.Unlock()
 			continue
+		}
+		if _, retiring := u.pendingCleanup[*key]; retiring && fence != nil {
+			u.Unlock()
+			return types.TS{}, 0, false, ErrWatermarkRetiring
 		}
 		if fence != nil && !u.activateWatermarkFenceLocked(*key, fence) {
 			u.Unlock()
@@ -2286,7 +2300,6 @@ func (u *CDCWatermarkUpdater) activateWatermarkFenceLocked(key WatermarkKey, fen
 		active.GenerationToken() >= fence.GenerationToken() {
 		return false
 	}
-	delete(u.pendingCleanup, key)
 	if cached := u.cacheUncommittedFence[key]; cached != nil && cached != fence {
 		delete(u.cacheUncommitted, key)
 		delete(u.cacheUncommittedGeneration, key)

@@ -1089,6 +1089,9 @@ func TestReaderCleanupPreservesCheckpointForPauseRetry(t *testing.T) {
 			// Discovery can inspect the old checkpoint without admitting a reader.
 			_, err := updater.GetOrAddCommitted(ctx, &key, &from)
 			require.NoError(t, err)
+			owner := NewOwnerFenceForGeneration(time.UnixMicro(42), func(context.Context) error { return nil })
+			_, _, err = updater.ClaimWatermarkOwner(ctx, &key, owner)
+			require.ErrorIs(t, err, ErrWatermarkRetiring)
 			require.NoError(t, updater.ForceFlush(ctx))
 			_, err = updater.GetFromCache(ctx, &key)
 			require.ErrorIs(t, err, ErrNoWatermarkFound)
