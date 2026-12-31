@@ -59,6 +59,7 @@ type remoteTerminalEnvelope struct {
 	PendingAllocationGroups   []remoteAllocationGroupPending   `json:"pending_allocation_groups,omitempty"`
 	CompletedAllocationGroups []string                         `json:"completed_allocation_groups,omitempty"`
 	WarningConstraintCutoff   *process.WarningDiagnostic       `json:"warning_constraint_cutoff,omitempty"`
+	WarningConversionCutoff   uint64                           `json:"warning_conversion_cutoff,omitempty"`
 	WarningConstraintCount    uint64                           `json:"warning_constraint_count,omitempty"`
 	WarningGroupConcatCuts    uint64                           `json:"warning_group_concat_cuts,omitempty"`
 	GroupConcatCut            uint64                           `json:"group_concat_cut,omitempty"`

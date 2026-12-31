@@ -458,6 +458,9 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 			}
 			// Generic rebinding would turn an explicit CAST into overload 0.
 			if exprImpl.F.SyntaxExplicitCast {
+				if _, overload := function.DecodeOverloadID(exprImpl.F.Func.Obj); overload == 0 {
+					return appendSyntaxExplicitCastBeforeExpr(rule.ctx, exprImpl.F.Args[0], e.Typ)
+				}
 				return appendExplicitCastBeforeExpr(rule.ctx, exprImpl.F.Args[0], e.Typ)
 			}
 			rewritten, err := BindFuncExprImplByPlanExpr(

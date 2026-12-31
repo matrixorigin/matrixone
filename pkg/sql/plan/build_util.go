@@ -1430,26 +1430,161 @@ func inlineGeneratedColExpr(expr *plan.Expr, colIdxToProjPos map[int32]int32, pr
 	}
 }
 
+// generatedColumnAssignmentExpr copies a persisted generated expression for a
+// write. The released catalog uses ordinary CAST 0 for both explicit
+// width-specific conversions and the outer column assignment.
+func (builder *QueryBuilder) generatedColumnAssignmentExpr(col *ColDef, isIgnore bool, cols []*ColDef) *Expr {
+	expr := DeepCopyExpr(col.GeneratedCol.Expr)
+	if fn := expr.GetF(); fn != nil && fn.GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, 0) &&
+		!fn.GetSyntaxExplicitCast() && types.T(expr.Typ.Id).IsInteger() &&
+		!isGeneratedIntegerAssignmentCast(builder.GetContext(), col, cols) {
+		return expr
+	}
+	return builder.applyGeneratedColumnAssignmentCast(expr, isIgnore, col.Name)
+}
+
+// isGeneratedIntegerAssignmentCast proves that the ordinary root cast is the
+// additional conversion inserted by bindGeneratedExpr. A mismatching declared
+// root type establishes the assignment boundary. Only ambiguous roots need
+// their leading integer CAST chain aligned with the persisted expression.
+func isGeneratedIntegerAssignmentCast(ctx context.Context, col *ColDef, cols []*ColDef) bool {
+	gen := col.GeneratedCol
+	origin := gen.OriginString
+	names, err := generatedColumnOriginNames(ctx, gen.Expr, cols)
+	if err != nil {
+		return false
+	}
+	resolved, verified := origin, false
+	if len(names) != 0 {
+		// A parseable origin is ambiguous until it is bound against the
+		// actual referenced columns. Fresh quoted SQL verifies immediately.
+		resolved, verified = generatedColumnOriginCandidateWithNames(ctx, col, cols, names, false, false)
+	}
+	stmt, spec, err := parseGeneratedColumnOrigin(ctx, resolved, gen.IsStored)
+	if err != nil && !verified {
+		if len(names) == 0 {
+			// Ordinary column names need no rebind on the parse fast path.
+			// Legacy reg_match spelling can still require token recovery.
+			resolved, _ = generatedColumnOriginCandidateWithNames(ctx, col, cols, names, false, false)
+			if resolved != origin {
+				stmt, spec, err = parseGeneratedColumnOrigin(ctx, resolved, gen.IsStored)
+			}
+		} else if resolved != origin {
+			// Width loss in legacy aliases can prevent exact rebind. Use
+			// the original syntax if the recovered spelling cannot parse.
+			stmt, spec, err = parseGeneratedColumnOrigin(ctx, origin, gen.IsStored)
+		}
+	}
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	ast := unwrapParenExpr(extractGeneratedAttr(spec).Expr)
+	cast, explicit := ast.(*tree.CastExpr)
+	if !explicit {
+		return true
+	}
+	expr := gen.Expr
+	if !matchesGeneratedCastType(ctx, cast.Type, expr.Typ, 0) {
+		return true
+	}
+	fn := expr.GetF()
+	if len(fn.GetArgs()) != 2 || fn.Args[0] == nil || isSameColumnType(expr.Typ, fn.Args[0].Typ) {
+		return false
+	}
+	return matchesGeneratedCastChain(ctx, cast, fn.Args[0])
+}
+
+// matchesGeneratedCastChain aligns only leading explicit integer conversions.
+// Non-integer CAST syntax may lower to other functions (e.g. JSON_QUOTE), so
+// its physical shape cannot determine whether an integer root is implicit.
+func matchesGeneratedCastChain(ctx context.Context, ast tree.Expr, bound *Expr) bool {
+	for {
+		cast, explicit := unwrapParenExpr(ast).(*tree.CastExpr)
+		if !explicit {
+			return true
+		}
+		target, err := getTypeFromAst(ctx, cast.Type)
+		if err != nil {
+			return false
+		}
+		if !types.T(target.Id).IsInteger() {
+			return true
+		}
+		fn := bound.GetF()
+		id, overload := function.DecodeOverloadID(fn.GetFunc().GetObj())
+		if id != function.CAST || (overload != 0 && overload != 1) || len(fn.GetArgs()) != 2 ||
+			fn.Args[1].GetT() == nil || !isSameColumnType(fn.Args[1].Typ, bound.Typ) ||
+			!matchesGeneratedCastType(ctx, cast.Type, bound.Typ, overload) {
+			return false
+		}
+		ast, bound = cast.Expr, fn.Args[0]
+	}
+}
+
+// Integer CAST provenance depends on the storage type and overload. Display
+// widths are release-dependent (notably signed TINYINT(1)). The archive also
+// renders SIGNED/UNSIGNED INT and INTEGER as the corresponding column type,
+// losing the original LONGLONG width.
+func matchesGeneratedCastType(ctx context.Context, ast tree.ResolvableTypeReference, bound Type, overload int32) bool {
+	target, err := getTypeFromAst(ctx, ast)
+	if err != nil {
+		return false
+	}
+	if !types.T(target.Id).IsInteger() {
+		return isSameColumnType(target, bound)
+	}
+	if target.Id == bound.Id {
+		return (overload == 1) == useExplicitCastOverload(ctx, ast)
+	}
+	typ, ok := ast.(*tree.T)
+	if !ok || typ.InternalType.Oid != uint32(defines.MYSQL_TYPE_LONG) ||
+		typ.InternalType.DisplayWith != 0 || typ.InternalType.Zerofill {
+		return false
+	}
+	switch strings.ToLower(typ.InternalType.FamilyString) {
+	case "int", "integer":
+		wide := *typ
+		wide.InternalType.Oid = uint32(defines.MYSQL_TYPE_LONGLONG)
+		wide.InternalType.Width = 64
+		target, err = getTypeFromAst(ctx, &wide)
+		return err == nil && target.Id == bound.Id &&
+			(overload == 1) == useExplicitCastOverload(ctx, &wide)
+	default:
+		return false
+	}
+}
+
 // applyGeneratedColumnAssignmentCast upgrades persisted legacy cast_strict
 // wrappers to cast_assign and uses cast_ignore for INSERT/UPDATE IGNORE. This
 // keeps generated-column assignment semantics compatible across catalog
 // versions without rewriting catalog rows.
-func (builder *QueryBuilder) applyGeneratedColumnAssignmentCast(expr *plan.Expr, isIgnore bool) *plan.Expr {
+func (builder *QueryBuilder) applyGeneratedColumnAssignmentCast(expr *plan.Expr, isIgnore bool, column ...string) *plan.Expr {
 	if expr == nil {
 		return expr
 	}
 	f := expr.GetF()
 	if f == nil || f.Func == nil ||
-		(f.Func.ObjName != "cast_assign" && f.Func.ObjName != "cast_strict") ||
 		len(f.Args) == 0 {
 		return expr
 	}
+	if f.Func.ObjName != "cast_assign" && f.Func.ObjName != "cast_strict" &&
+		!(f.Func.ObjName == "cast" && f.Func.Obj == function.EncodeOverloadID(function.CAST, 0) &&
+			!f.GetSyntaxExplicitCast() && types.T(expr.Typ.Id).IsInteger()) {
+		return expr
+	}
 	funcName := assignmentCastFunctionName(expr.Typ, isIgnore, builder.compCtx.GetProcess())
-	assignmentCast, err := forceCastExprWithName(builder.GetContext(), f.Args[0], expr.Typ, funcName)
+	// Preserve a proven width-only integer assignment. Runtime type equality
+	// ignores integer display widths and would otherwise elide this wrapper.
+	cast := forceCastExprWithName
+	if types.T(expr.Typ.Id).IsInteger() && f.Args[0].Typ.Id == expr.Typ.Id {
+		cast = makePlan2CastExprWithName
+	}
+	assignmentCast, err := cast(builder.GetContext(), f.Args[0], expr.Typ, funcName)
 	if err != nil {
 		return expr
 	}
-	return assignmentCast
+	return integerAssignmentColumn(assignmentCast, column...)
 }
 
 // substituteColRefsInExpr replaces ColRef(0, colIdx) in a generated column expression

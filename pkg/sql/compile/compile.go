@@ -4398,6 +4398,21 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 
+	// Assign row ordinals at the write projection's consumption boundary.
+	// A merged stream has a single ordinal even when its upstream producers
+	// run concurrently on different CNs. Keep this projection standalone to
+	// avoid losing the counter in a fused upstream operator. Prepared
+	// statements may later execute in an adjusting session mode.
+	if projection.HasIntegerAssignments(node.ProjectList, true) &&
+		(c.isPrepare || !function.StrictSqlModeForAssignment(c.proc) || projection.HasIntegerAssignments(node.ProjectList, false)) {
+		if !c.scopesRunOnCoordinator(ss) {
+			ss = []*Scope{c.newMergeScope(ss)}
+		}
+		c.setProjection(node, ss[0])
+		c.anal.isFirst = false
+		return ss
+	}
+
 	for i := range ss {
 		rootOp := ss[i].RootOp
 		if rootOp == nil {
@@ -4679,13 +4694,24 @@ func (c *Compile) setProjection(node *plan.Node, s *Scope) {
 
 func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) ([]*Scope, error) {
 	gn := new(plan.Node)
-	gn.GroupBy = make([]*plan.Expr, len(node.ProjectList))
+	// An integer-assignment marker is a representative payload, not a
+	// DISTINCT key. The planner appends its aggregate after the visible
+	// columns; keep the normal set equality domain exactly as before.
+	visibleWidth := len(node.ProjectList) - len(node.AggList)
+	gn.GroupBy = make([]*plan.Expr, visibleWidth)
+	gn.AggList = node.AggList
 	for i := range gn.GroupBy {
 		gn.GroupBy[i] = plan2.DeepCopyExpr(node.ProjectList[i])
 		gn.GroupBy[i].Typ.NotNullable = false
 	}
 	var err error
-	gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, node)
+	keyNode := node
+	if len(node.AggList) != 0 && len(node.GroupBy) != 0 {
+		keys := *node
+		keys.GroupBy = node.GroupBy[:visibleWidth]
+		keyNode = &keys
+	}
+	gn.GroupBy, gn.GroupByHashKey, err = c.setEqualityKeys(gn.GroupBy, keyNode)
 	if err != nil {
 		return nil, err
 	}
@@ -4697,12 +4723,16 @@ func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) (
 	op := constructGroup(gn, true, c.proc, c.preparedGroupConcatMaxLen)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	rs.setRootOperator(op)
-	if len(gn.GroupBy) != len(node.ProjectList) {
+	if len(gn.GroupBy) != visibleWidth {
 		// The canonical key participates in hashing, not in the UNION output.
 		trim := projection.NewArgument()
 		trim.ProjectList = make([]*plan.Expr, len(node.ProjectList))
 		for i, expr := range node.ProjectList {
-			trim.ProjectList[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
+			position := i
+			if i >= visibleWidth {
+				position += len(gn.GroupBy) - visibleWidth
+			}
+			trim.ProjectList[i] = plan2.GetColExpr(expr.Typ, 0, int32(position))
 		}
 		trim.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		rs.setRootOperator(trim)
@@ -4807,9 +4837,31 @@ func (c *Compile) attachSetMembership(scope *Scope, nodeType plan.Node_NodeType,
 }
 
 func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right []*Scope, nodeType plan.Node_NodeType) ([]*Scope, error) {
+	visibleWidth := len(node.ProjectList) - len(node.AggList)
+	keyNode := node
+	if len(node.AggList) != 0 {
+		if nodeType == plan.Node_MINUS || nodeType == plan.Node_INTERSECT {
+			// First choose one representative payload per left equality key.
+			// The same coordinator-local grouping used by UNION prefers
+			// ordinal zero across all batches and workers.
+			var err error
+			left, err = c.compileUnion(node, left, nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(node.GroupByHashKey) == 0 {
+			keys := *node
+			keys.GroupByHashKey = make([]int32, visibleWidth)
+			for i := range keys.GroupByHashKey {
+				keys.GroupByHashKey[i] = int32(i)
+			}
+			keyNode = &keys
+		}
+	}
 	var hashKey []int32
 	var inputProjection []*plan.Expr
-	needsKeys := len(node.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
+	needsKeys := len(keyNode.GroupByHashKey) != 0 || slices.ContainsFunc(node.ProjectList, func(expr *plan.Expr) bool {
 		return expr != nil && (types.T(expr.Typ.Id) == types.T_enum ||
 			(types.T(expr.Typ.Id).IsMySQLString() && expr.Typ.EnumEncoding == uint32(types.CharsetUTF8)))
 	})
@@ -4819,7 +4871,7 @@ func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right
 			inputProjection[i] = plan2.GetColExpr(expr.Typ, 0, int32(i))
 		}
 		var err error
-		inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, node)
+		inputProjection, hashKey, err = c.setEqualityKeys(inputProjection, keyNode)
 		if err != nil {
 			return nil, err
 		}

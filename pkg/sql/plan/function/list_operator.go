@@ -3002,7 +3002,7 @@ var supportedOperators = []FuncNew{
 		class:      plan.Function_STRICT,
 		layout:     CAST_EXPRESSION,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 2 {
+			if len(inputs) == 2 || len(inputs) == 3 && inputs[1].Oid.IsInteger() && inputs[2].Oid.IsMySQLString() {
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {
 					return newCheckResultWithSuccess(0)
 				}
@@ -3031,7 +3031,7 @@ var supportedOperators = []FuncNew{
 		class:      plan.Function_STRICT,
 		layout:     CAST_EXPRESSION,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 2 {
+			if len(inputs) == 2 || len(inputs) == 3 && inputs[1].Oid.IsInteger() && inputs[2].Oid.IsMySQLString() {
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {
 					return newCheckResultWithSuccess(0)
 				}
