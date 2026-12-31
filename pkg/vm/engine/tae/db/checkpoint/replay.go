@@ -15,6 +15,7 @@
 package checkpoint
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -227,7 +228,10 @@ func sortAndDedupEntries(entries []*CheckpointEntry) []*CheckpointEntry {
 			return order
 		}
 		aStart, bStart := a.GetStart(), b.GetStart()
-		return aStart.Compare(&bStart)
+		if order := aStart.Compare(&bStart); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.entryType, b.entryType)
 	}
 	slices.SortFunc(entries, compare)
 	return slices.CompactFunc(entries, func(a, b *CheckpointEntry) bool {

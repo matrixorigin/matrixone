@@ -240,4 +240,22 @@ func TestBackupRetainsCompactedCatalogForRebuild(t *testing.T) {
 	require.Contains(t, files, appendable)
 	require.NotContains(t, files, retired)
 	require.NotContains(t, files, liveMask)
+
+	// A pre-populated entry with NeedCopy=false must still be required when
+	// GC replay needs the checkpoint even at or before the catalog watermark.
+	snapName := ioutil.EncodeSnapshotMetadataName(types.TS{}, end)
+	acctName := ioutil.EncodeAcctMetadataName(types.TS{}, end)
+	_, err = logtail.NewSnapshotMeta().SaveMeta(ioutil.MakeGCFullName(snapName), fs)
+	require.NoError(t, err)
+	_, err = logtail.NewSnapshotMeta().SaveTableInfo(ioutil.MakeGCFullName(acctName), fs)
+	require.NoError(t, err)
+	gcFiles := []*taeFile{
+		{path: ioutil.MakeGCFullName(snapName)},
+		{path: ioutil.MakeGCFullName(acctName)},
+	}
+	files = map[string]*objectio.BackupObject{
+		index.Name().String(): {Location: index, NeedCopy: false},
+	}
+	require.NoError(t, (backupCatalog{start: types.TS{}, end: end}).addReplayFiles(ctx, "", fs, fs, checkpoints, gcFiles, files))
+	require.True(t, files[index.Name().String()].NeedCopy)
 }

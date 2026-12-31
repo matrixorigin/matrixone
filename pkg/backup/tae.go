@@ -1038,7 +1038,7 @@ func (c backupCatalog) addReplayFiles(
 			return moerr.NewInternalError(ctx, "missing checkpoint location for GC replay")
 		}
 		replayCatalog := end.GT(&through)
-		if !replayCatalog && files[loc.Name().String()] != nil {
+		if file := files[loc.Name().String()]; !replayCatalog && file != nil && file.NeedCopy {
 			continue
 		}
 		mode := logtail.GCCheckpointOnly

@@ -514,6 +514,9 @@ type SnapshotMeta struct {
 	tableIDIndex map[uint64]*tableInfo
 	liveNames    map[string]uint64
 	owners       tableOwners
+	// Highest catalog replay horizon already applied. Prevents replaying
+	// committed rows twice when consecutive checkpoints share a boundary.
+	catalogEnd types.TS
 	// During an incremental scan the local indexes contain only changes.
 	// A zero ID shadows a removed name in the published catalog.
 	base *SnapshotMeta
@@ -561,6 +564,7 @@ func (sm *SnapshotMeta) ApplyScan(rebuild bool, scan func(*SnapshotMeta) error) 
 	sm.aobjDelTsMap, sm.snapshotTableIDs = next.aobjDelTsMap, next.snapshotTableIDs
 	sm.pendingCatalog, sm.pitr, sm.iscp = next.pendingCatalog, next.pitr, next.iscp
 	sm.catalogProjections = next.catalogProjections
+	sm.catalogEnd = next.catalogEnd
 	if rebuild {
 		sm.tables, sm.tableIDIndex, sm.liveNames = next.tables, next.tableIDIndex, next.liveNames
 		sm.owners = next.owners
@@ -588,9 +592,18 @@ func (sm *SnapshotMeta) stageScanLocked() *SnapshotMeta {
 	next.snapshotTableIDs = maps.Clone(sm.snapshotTableIDs)
 	next.pendingCatalog = *sm.pendingCatalog.clone()
 	next.catalogProjections = sm.catalogProjections
+	next.catalogEnd = sm.catalogEnd
 	next.pitr = *sm.pitr.clone()
 	next.iscp = *sm.iscp.clone()
 	return next
+}
+
+// SetCatalogEnd records the horizon already covered by a restored scan so
+// subsequent shared-boundary checkpoints do not replay boundary rows twice.
+func (sm *SnapshotMeta) SetCatalogEnd(end types.TS) {
+	sm.Lock()
+	sm.catalogEnd = end
+	sm.Unlock()
 }
 
 func copyObjectsLocked(
@@ -653,23 +666,53 @@ func (sm *SnapshotMeta) updateTableInfo(
 	if err != nil {
 		return err
 	}
-	creates, drops, err := sm.readCatalogChanges(ctx, fs, startts, endts)
+	if !compacted && !sm.catalogEnd.IsEmpty() && !startts.GT(&sm.catalogEnd) {
+		startts = sm.catalogEnd.Next()
+	}
+	creates, drops, unflushed, err := sm.readCatalogChanges(ctx, fs, startts, endts, compacted)
 	if err != nil {
 		return err
 	}
+	var history map[uint64]*tableInfo
 	var live []*tableInfo
 	if compacted {
 		var packer types.Packer
 		defer packer.Close()
-		if err := sm.restoreFlushedTables(ctx, fs, data.mp, &packer, endts, &baseline, drops, &live); err != nil {
+		history, err = sm.restoreFlushedTables(ctx, fs, data.mp, &packer, endts, &baseline, drops, &live)
+		if err != nil {
 			return err
 		}
 	}
 	sm.replayCatalog(creates, drops)
-	// A visible immutable row is authoritative at the checkpoint horizon,
-	// even if compaction removed the corresponding appendable CREATE.
-	for _, table := range live {
-		sm.bindTable(table, endts)
+	if compacted {
+		liveIDs := make(map[uint64]struct{}, len(live))
+		for _, table := range live {
+			liveIDs[table.tid] = struct{}{}
+		}
+		// Flushed blocks are authoritative at the compacted horizon for tables
+		// with no live unflushed row: a table retired or masked there must not
+		// stay live if its retired appendable CREATE survived after its delete
+		// was already flushed or compacted.
+		for tid, hist := range history {
+			if _, ok := liveIDs[tid]; ok {
+				continue
+			}
+			if cur := sm.tableIDIndex[tid]; cur == nil {
+				sm.indexTable(hist)
+			} else if cur.deleteAt.IsEmpty() {
+				if _, ok := unflushed[tid]; !ok {
+					sm.retireTable(tid, hist.deleteAt)
+				}
+			}
+		}
+		// A visible immutable row is authoritative at the checkpoint horizon,
+		// even if compaction removed the corresponding appendable CREATE.
+		for _, table := range live {
+			sm.bindTable(table, endts)
+		}
+	}
+	if endts.GT(&sm.catalogEnd) {
+		sm.catalogEnd = endts
 	}
 	return nil
 }
@@ -719,7 +762,7 @@ func (st *specialTableInfo) catalogSizeHint() int {
 func (sm *SnapshotMeta) restoreFlushedTables(
 	ctx context.Context, fs fileservice.FileService, mp *mpool.MPool, packer *types.Packer, end types.TS, baseline *specialTableInfo,
 	deletes []tombstone, live *[]*tableInfo,
-) error {
+) (map[uint64]*tableInfo, error) {
 	targets := make(map[types.Blockid][]*tombstone)
 	for i := range deletes {
 		row := &deletes[i]
@@ -739,14 +782,9 @@ func (sm *SnapshotMeta) restoreFlushedTables(
 		return sm.restoreCatalogBlock(ctx, fs, mp, packer, block, end, history, targets[block.id], live)
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for tid, table := range history {
-		if sm.tableIDIndex[tid] == nil {
-			sm.indexTable(table)
-		}
-	}
-	return nil
+	return history, nil
 }
 
 func (sm *SnapshotMeta) restoreCatalogBlock(
@@ -937,7 +975,9 @@ func (sm *SnapshotMeta) retireTable(id uint64, at types.TS) {
 	old := *sm.lookupTable(id)
 	old.deleteAt = at
 	sm.indexTable(&old)
-	sm.setOwner(old.pk, 0)
+	if sm.owner(old.pk) == id {
+		sm.setOwner(old.pk, 0)
+	}
 }
 
 // Names can move between IDs and an ID can change names. When a DROP
@@ -1778,9 +1818,6 @@ func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint3
 }
 
 func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mpool.MPool) (uint32, error) {
-	newObjectBatch := func() *containers.Batch {
-		return containers.BuildBatch(objectInfoSchemaAttr, objectInfoSchemaTypes, containers.Options{Allocator: mp})
-	}
 	fill := func(
 		bat *containers.Batch,
 		tables map[uint64]objectIndex,
@@ -1797,27 +1834,6 @@ func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mp
 		return appendSnapshotObjects(bat, sm.iscp.tid, iscp, mp)
 	}
 
-	data := newObjectBatch()
-	defer data.Close()
-	if err := fill(data, sm.objects, sm.pitr.objects, sm.iscp.objects); err != nil {
-		return 0, err
-	}
-	delta := newObjectBatch()
-	defer delta.Close()
-	if err := fill(delta, sm.tombstones, sm.pitr.tombstones, sm.iscp.tombstones); err != nil {
-		return 0, err
-	}
-
-	pending := newObjectBatch()
-	defer pending.Close()
-	if err := appendSnapshotObjects(pending, catalog2.MO_TABLES_ID, sm.pendingCatalog.objects, mp); err != nil {
-		return 0, err
-	}
-	pendingDelta := newObjectBatch()
-	defer pendingDelta.Close()
-	if err := appendSnapshotObjects(pendingDelta, catalog2.MO_TABLES_ID, sm.pendingCatalog.tombstones, mp); err != nil {
-		return 0, err
-	}
 	// Keep the original data and optional delta blocks visible to older readers.
 	// Write both auxiliary blocks, even when empty, so an explicitly drained
 	// catalog cannot be mistaken for missing recovery information.
@@ -1825,15 +1841,42 @@ func (sm *SnapshotMeta) saveMeta(name string, fs fileservice.FileService, mp *mp
 	if err != nil {
 		return 0, err
 	}
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(data)); err != nil {
+	bat := containers.BuildBatch(objectInfoSchemaAttr, objectInfoSchemaTypes, containers.Options{Allocator: mp})
+	defer bat.Close()
+
+	if err := fill(bat, sm.objects, sm.pitr.objects, sm.iscp.objects); err != nil {
 		return 0, err
 	}
-	if delta.Length() > 0 {
-		if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(delta)); err != nil {
-			return 0, err
+	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
+		return 0, err
+	}
+
+	hasDelta := len(sm.pitr.tombstones) > 0 || len(sm.iscp.tombstones) > 0
+	if !hasDelta {
+		for _, objs := range sm.tombstones {
+			if len(objs) > 0 {
+				hasDelta = true
+				break
+			}
 		}
 	}
-	for _, bat := range []*containers.Batch{pending, pendingDelta} {
+	if hasDelta {
+		bat.CleanOnlyData()
+		if err := fill(bat, sm.tombstones, sm.pitr.tombstones, sm.iscp.tombstones); err != nil {
+			return 0, err
+		}
+		if bat.Length() > 0 {
+			if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
+				return 0, err
+			}
+		}
+	}
+
+	for _, pending := range []objectIndex{sm.pendingCatalog.objects, sm.pendingCatalog.tombstones} {
+		bat.CleanOnlyData()
+		if err := appendSnapshotObjects(bat, catalog2.MO_TABLES_ID, pending, mp); err != nil {
+			return 0, err
+		}
 		if _, _, err = writer.WriteSubBlock(containers.ToCNBatch(bat), objectio.ConvertToSchemaType(pendingCatalogSchema)); err != nil {
 			return 0, err
 		}
@@ -2529,13 +2572,23 @@ func (sm *SnapshotMeta) MergeTableInfo(
 	var catalogSnapshots []types.TS
 	var catalogPITR types.TS
 	catalogHistoryLoaded := false
-	for accID, tables := range sm.tables {
+	hasOwners := len(sm.owners) > 0
+	var expired map[uint64]*tableInfo
+	prune := func(table *tableInfo) {
+		delete(sm.tables[table.accountID], table.tid)
+		delete(sm.tableIDIndex, table.tid)
+		delete(sm.owners, table.tid)
+		if sm.objects[table.tid] != nil {
+			delete(sm.objects, table.tid)
+		}
+	}
+	for _, tables := range sm.tables {
 		for _, table := range tables {
 			if table.deleteAt.IsEmpty() {
 				continue
 			}
 			applicableSnapshots := snapshots.forTable(table, dbTableSnapshots)
-			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
+			ts := sm.owners.lowerBound(pitr, table.accountID, table.dbID, table.tid)
 			if table.needsAllTenantSnapshots() {
 				// A replaced generation remains readable at tenant snapshot timestamps.
 				if !catalogHistoryLoaded {
@@ -2543,17 +2596,38 @@ func (sm *SnapshotMeta) MergeTableInfo(
 					catalogPITR = pitr.MinTS()
 					catalogHistoryLoaded = true
 				}
-				applicableSnapshots, ts = catalogSnapshots, &catalogPITR
+				applicableSnapshots, ts = catalogSnapshots, catalogPITR
 			}
 
-			if !isSnapshotRefers(table, applicableSnapshots, ts) {
-				delete(sm.tables[accID], table.tid)
-				delete(sm.tableIDIndex, table.tid)
-				delete(sm.owners, table.tid)
-				if sm.objects[table.tid] != nil {
-					delete(sm.objects, table.tid)
+			if !isSnapshotRefers(table, applicableSnapshots, &ts) {
+				if !hasOwners {
+					prune(table)
+					continue
 				}
+				if expired == nil {
+					expired = make(map[uint64]*tableInfo)
+				}
+				expired[table.tid] = table
 			}
+		}
+	}
+	if len(expired) > 0 {
+		// Retain any parent table and its ownership edge while a surviving
+		// child (hidden index or partition) still resolves through it.
+		for tid, owner := range sm.owners {
+			if _, drop := expired[tid]; drop {
+				continue
+			}
+			for parent := owner.parentID; parent != 0; {
+				if _, drop := expired[parent]; !drop {
+					break
+				}
+				delete(expired, parent)
+				parent = sm.owners[parent].parentID
+			}
+		}
+		for _, table := range expired {
+			prune(table)
 		}
 	}
 	hoursAgo := types.BuildTS(time.Now().UnixNano()-int64(3*time.Hour), 0)

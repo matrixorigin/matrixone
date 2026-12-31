@@ -111,8 +111,8 @@ func (p *catalogProjection) visit(
 // A scan shares only immutable projections with its predecessor. The durable
 // pending index is sufficient after restart, on eviction or on a stats change.
 func (sm *SnapshotMeta) readCatalogChanges(
-	ctx context.Context, fs fileservice.FileService, start, end types.TS,
-) ([]*tableInfo, []tombstone, error) {
+	ctx context.Context, fs fileservice.FileService, start, end types.TS, trackUnflushed bool,
+) ([]*tableInfo, []tombstone, map[uint64]struct{}, error) {
 	var next map[objectio.ObjectStats]*catalogProjection
 	var remaining int64 = catalogReadBudget
 	visit := func(
@@ -150,14 +150,22 @@ func (sm *SnapshotMeta) readCatalogChanges(
 	}
 
 	var creates []*tableInfo
+	var unflushed map[uint64]struct{}
 	var packer types.Packer
 	defer packer.Close()
+	var currentObjLive bool
 	addTable := func(cols []*vector.Vector, i int, at types.TS) error {
 		table, err := sm.readCatalogRow(&packer, cols, i, at)
 		if err != nil {
 			return err
 		}
 		creates = append(creates, table)
+		if trackUnflushed && currentObjLive {
+			if unflushed == nil {
+				unflushed = make(map[uint64]struct{})
+			}
+			unflushed[table.tid] = struct{}{}
+		}
 		return nil
 	}
 	data := sm.pendingCatalog.objects
@@ -169,11 +177,12 @@ func (sm *SnapshotMeta) readCatalogChanges(
 		return a.createAt.Compare(&b.createAt)
 	})
 	for _, obj := range ordered {
-		if !obj.deleteAt.IsEmpty() {
+		currentObjLive = obj.deleteAt.IsEmpty()
+		if !currentObjLive {
 			sm.aobjDelTsMap[obj.deleteAt] = struct{}{}
 		}
 		if err := visit(data, obj, catalogRowColumns[:], addTable); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
@@ -198,9 +207,9 @@ func (sm *SnapshotMeta) readCatalogChanges(
 	tombstones := sm.pendingCatalog.tombstones
 	for _, obj := range tombstones {
 		if err := visit(tombstones, obj, objectio.TombstoneSeqnums_CN_Created, addDelete); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	sm.catalogProjections = next
-	return creates, drops, nil
+	return creates, drops, unflushed, nil
 }

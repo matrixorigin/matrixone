@@ -503,6 +503,7 @@ func (c *checkpointCleaner) restoreScanLocked(ctx context.Context, catalogs []gc
 		if meta == nil {
 			continue // Legacy snapshot without recoverable catalog state.
 		}
+		meta.SetCatalogEnd(r.end)
 		c.mutation.snapshotMeta = meta
 		c.mutation.scanned.catalogRange = r
 		c.updateScanWaterMark(checkpoint.NewCheckpointEntry(c.sid, r.start, r.end, checkpoint.ET_Incremental))
