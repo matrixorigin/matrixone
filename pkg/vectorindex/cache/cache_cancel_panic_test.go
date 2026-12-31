@@ -165,7 +165,10 @@ type cancelOnLoadAlgo struct {
 	empty  bool
 }
 
+var _ VectorIndexSearchIf = (*cancelOnLoadAlgo)(nil)
+
 func (a *cancelOnLoadAlgo) Load(*sqlexec.SqlProcess) error {
+	a.loads.Add(1)
 	// Load succeeds, but the caller is cancelled before it can take the read lock.
 	a.cancel()
 	return nil
@@ -174,21 +177,32 @@ func (a *cancelOnLoadAlgo) Load(*sqlexec.SqlProcess) error {
 func (a *cancelOnLoadAlgo) EmptyGeneration() bool { return a.empty }
 
 func TestCacheCancelAfterLoadRetiresOnlyEmptyGeneration(t *testing.T) {
-	for _, path := range []string{"Search", "SearchInto", "Read"} {
+	for _, path := range []string{"Search", "SearchInto", "Read", "Search/EmitDone", "SearchInto/EmitDone"} {
 		for _, empty := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/empty=%t", path, empty), func(t *testing.T) {
 				c := NewVectorIndexCache()
-				t.Cleanup(c.Destroy)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				sp := ctxSqlProc(ctx)
+				rt := vectorindex.RuntimeConfig{}
+				if path == "Search/EmitDone" || path == "SearchInto/EmitDone" {
+					sp = ctxSqlProc(context.Background())
+					rt.EmitDone = ctx.Done()
+				}
 				algo := &cancelOnLoadAlgo{cancel: cancel, empty: empty}
+				next := &gatedLoadAlgo{}
+				t.Cleanup(func() {
+					c.Destroy()
+					require.Equal(t, int32(1), algo.destroys.Load())
+					// A cache hit never transfers ownership of the unused candidate.
+					require.Equal(t, next.loads.Load(), next.destroys.Load())
+				})
 				var err error
 				switch path {
-				case "Search":
-					_, _, err = c.Search(sp, "k", algo, nil, vectorindex.RuntimeConfig{})
-				case "SearchInto":
-					err = c.SearchInto(sp, "k", algo, nil, vectorindex.RuntimeConfig{}, &vectorindex.SearchOutput{})
+				case "Search", "Search/EmitDone":
+					_, _, err = c.Search(sp, "k", algo, nil, rt)
+				case "SearchInto", "SearchInto/EmitDone":
+					err = c.SearchInto(sp, "k", algo, nil, rt, &vectorindex.SearchOutput{})
 				case "Read":
 					err = c.Read(sp, "k", algo, func(VectorIndexSearchIf) error {
 						t.Fatal("cancelled read reached its callback")
@@ -196,16 +210,28 @@ func TestCacheCancelAfterLoadRetiresOnlyEmptyGeneration(t *testing.T) {
 					})
 				}
 				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, int32(1), algo.loads.Load())
 				require.Zero(t, algo.searches.Load())
 				_, retained := c.IndexMap.Load("k")
 				require.Equal(t, !empty, retained)
+				if empty {
+					require.Equal(t, int32(1), algo.destroys.Load())
+				} else {
+					require.Zero(t, algo.destroys.Load())
+				}
 
 				// With the same key, only a previously empty generation needs to reload.
-				next := &gatedLoadAlgo{}
 				keys, _, err := c.Search(ctxSqlProc(context.Background()), "k", next, nil, vectorindex.RuntimeConfig{})
 				require.NoError(t, err)
 				require.Equal(t, []int64{42}, keys)
-				require.Equal(t, empty, next.loads.Load() == 1)
+				require.Zero(t, next.destroys.Load())
+				if empty {
+					require.Equal(t, int32(1), next.loads.Load())
+					require.Equal(t, int32(1), next.searches.Load())
+				} else {
+					require.Zero(t, next.loads.Load())
+					require.Equal(t, int32(1), algo.searches.Load())
+				}
 			})
 		}
 	}
@@ -305,6 +331,9 @@ func TestAwaitReadyCancelCtxDuringPreloadAndLoad(t *testing.T) {
 
 				// Entry is warm and serves subsequent callers.
 				require.NoError(t, path.call(c, ctxSqlProc(context.Background()), "k", &gatedLoadAlgo{}, vectorindex.RuntimeConfig{}))
+				require.Zero(t, loaderAlgo.destroys.Load())
+				c.Remove("k")
+				require.Equal(t, int32(1), loaderAlgo.destroys.Load())
 			})
 		}
 	}
@@ -627,6 +656,7 @@ func TestCachePanicRecoveryPublishesTerminalStateAndRecovers(t *testing.T) {
 		select {
 		case p := <-loaderPanic:
 			require.Equal(t, "synthetic preload panic", p)
+			require.Equal(t, int32(1), panicAlgo.destroys.Load())
 		case <-time.After(2 * time.Second):
 			t.Fatal("loader did not return after preload panic")
 		}
@@ -679,6 +709,7 @@ func TestCachePanicRecoveryPublishesTerminalStateAndRecovers(t *testing.T) {
 		select {
 		case p := <-loaderPanic:
 			require.Equal(t, "synthetic load panic", p)
+			require.Equal(t, int32(1), panicAlgo.destroys.Load())
 		case <-time.After(2 * time.Second):
 			t.Fatal("loader did not return after load panic")
 		}
@@ -734,6 +765,7 @@ func TestCachePanicRecoveryPublishesTerminalStateAndRecovers(t *testing.T) {
 		select {
 		case p := <-loaderPanic:
 			require.Equal(t, "synthetic set reserved ahead panic", p)
+			require.Equal(t, int32(1), panicAlgo.destroys.Load())
 		case <-time.After(2 * time.Second):
 			t.Fatal("loader did not return after makeRoom panic")
 		}
