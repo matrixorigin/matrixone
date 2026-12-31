@@ -31,252 +31,125 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func initJsonValidTestCase() []tcTemp {
-	return []tcTemp{
-		{
-			info: "json_valid with varchar input",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1}`, `[1,2,3]`, `"hello"`, `hello`, `true`, `null`, `42`, ``},
-					[]bool{false, false, false, false, false, false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, true, false, true, true, true, false},
-				[]bool{false, false, false, false, false, false, false, true}),
-		},
+func initJsonValidTestCase() []functionCase {
+	return []functionCase{
+		newFunctionCase("json_valid with varchar input",
+			wantColumn(types.T_bool, []bool{true, true, true, false, true, true, true, false}, 7),
+			inputColumn(types.T_varchar, []string{`{"a":1}`, `[1,2,3]`, `"hello"`, `hello`, `true`, `null`, `42`, ``}, 7)),
 	}
 }
 
 func TestJsonLength(t *testing.T) {
-	runFunctionCases(t, JsonLength, []tcTemp{
-		{
-			info: "root level",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`[1,2,3]`, `{"a":1,"b":2}`, `"hello"`, `{}`, `[]`}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{3, 2, 1, 0, 0}, nil),
-		},
+	runFunctionCases(t, JsonLength, []functionCase{
+		newFunctionCase("root level", wantColumn(types.T_int64, []int64{3, 2, 1, 0, 0}),
+			varcharCol(`[1,2,3]`, `{"a":1,"b":2}`, `"hello"`, `{}`, `[]`)),
 		{
 			info: "with path",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":[1,2,3]}`, `{"a":[1,2,3]}`, `{"a":1}`, `[1,2,3]`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.a`, `$.b`, `$.b`, `$[0]`}, nil),
+				varcharCol(`{"a":[1,2,3]}`, `{"a":[1,2,3]}`, `{"a":1}`, `[1,2,3]`),
+				varcharCol(`$.a`, `$.b`, `$.b`, `$[0]`),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{3, 0, 0, 1},
-				[]bool{false, true, true, false}), // missing path → NULL
+			expect: wantColumn(types.T_int64, []int64{3, 0, 0, 1}, 1, 2), // missing path → NULL
 		},
-		{
-			info: "null input",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`[1]`, `[1]`, ``},
-					[]bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 1, 0},
-				[]bool{false, false, true}),
-		},
+		newFunctionCase("null input", wantColumn(types.T_int64, []int64{1, 1, 0}, 2),
+			inputColumn(types.T_varchar, []string{`[1]`, `[1]`, ``}, 2)),
 	})
 }
 
 func TestJsonKeys(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("object root", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_keys with object",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1,"b":2}`, `{}`},
-					[]bool{false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), false,
-				[]string{mustJsonBinaryString(t, `["a","b"]`), mustJsonBinaryString(t, `[]`)},
-				[]bool{false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonKeys)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, JsonKeys,
+			wantColumn(types.T_json, []string{mustJsonBinaryString(t, `["a","b"]`), mustJsonBinaryString(t, `[]`)}),
+			varcharCol(`{"a":1,"b":2}`, `{}`))
 	})
 
 	t.Run("not an object", func(t *testing.T) {
-		tc := tcTemp{
+		tc := functionCase{
 			info: "json_keys with array/scalar",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`[1,2]`, `"hello"`, `42`},
-					[]bool{false, false, false}),
+				varcharCol(`[1,2]`, `"hello"`, `42`),
 			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), false,
-				[]string{``, ``, ``},
-				[]bool{true, true, true}), // all NULL
+			expect: wantColumn(types.T_json, []string{``, ``, ``}, 0, 1, 2), // all NULL
 		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonKeys)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		tc.check(t, proc, JsonKeys)
 	})
 
 	t.Run("nested composition returns json", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1,"b":2}`},
-					[]bool{false}),
-			},
-			types.T_json.ToType(), JsonKeys, nil)
+		vec := runJSONFunction(t, proc, JsonKeys, types.T_json, nil, varcharCol(`{"a":1,"b":2}`))
 		require.Equal(t, `["a", "b"]`, jsonVectorRowString(t, vec, 0))
 
-		composed := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1,"b":2}`},
-					[]bool{false}),
-			},
-			types.T_json.ToType(), func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-				keysVec := runJsonFunctionWithSelectList(t, proc,
-					[]FunctionTestInput{
-						NewFunctionTestInput(types.T_varchar.ToType(),
-							[]string{`{"a":1,"b":2}`},
-							[]bool{false}),
-					},
-					types.T_json.ToType(), JsonKeys, nil)
-				return newOpBuiltInJsonArray().jsonArray([]*vector.Vector{keysVec}, result, proc, length, selectList)
-			}, nil)
-		require.Equal(t, `[["a", "b"]]`, jsonVectorRowString(t, composed, 0))
+		result := vector.NewFunctionResultWrapper(types.T_json.ToType(), proc.Mp())
+		defer result.Free()
+		require.NoError(t, result.PreExtendAndReset(vec.Length()))
+		err := newOpBuiltInJsonArray().jsonArray([]*vector.Vector{vec}, result, proc, vec.Length(), nil)
+		require.NoError(t, err)
+		require.Equal(t, `[["a", "b"]]`, jsonVectorRowString(t, result.GetResultVector(), 0))
 	})
 }
 
 func TestJsonPretty(t *testing.T) {
-	runFunctionCases(t, JsonPretty, []tcTemp{
-		{
-			info: "scalar",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"123", `"hello"`, "true", "null"}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"123", `"hello"`, "true", "null"}, nil),
-		},
-		{
-			info: "empty_array",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"[]"}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"[]"}, nil),
-		},
-		{
-			info: "empty_object",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"{}"}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"{}"}, nil),
-		},
+	runFunctionCases(t, JsonPretty, []functionCase{
+		newFunctionCase("scalar",
+			wantColumn(types.T_varchar, []string{"123", `"hello"`, "true", "null"}),
+			varcharCol("123", `"hello"`, "true", "null")),
+		newFunctionCase("empty_array", wantColumn(types.T_varchar, []string{"[]"}), varcharCol("[]")),
+		newFunctionCase("empty_object", wantColumn(types.T_varchar, []string{"{}"}), varcharCol("{}")),
 		{
 			info: "null_input",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1}`, ""},
-					[]bool{false, true}),
+				inputColumn(types.T_varchar, []string{`{"a":1}`, ""}, 1),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"{\n  \"a\": 1\n}", ""},
-				[]bool{false, true}), // null → NULL
+			expect: wantColumn(types.T_varchar, []string{"{\n  \"a\": 1\n}", ""}, 1), // null → NULL
 		},
 	})
 }
 
 func TestJsonSchemaValid(t *testing.T) {
-	runFunctionCases(t, JsonSchemaValid, []tcTemp{
-		{
-			info: "valid document",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`, `{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"lat":60}`, `{"lat":60}`}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true}, nil),
-		},
-		{
-			info: "invalid document",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`, `{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{}`, `{"lat":100}`}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
+	runFunctionCases(t, JsonSchemaValid, []functionCase{
+		newFunctionCase("valid document", wantColumn(types.T_bool, []bool{true, true}),
+			varcharCol(
+				`{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`,
+				`{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`,
+			),
+			varcharCol(`{"lat":60}`, `{"lat":60}`)),
+		newFunctionCase("invalid document",
+			NewFunctionTestResult(types.T_bool.ToType(), false,
 				[]bool{false, false}, // missing required lat; lat > max
 				nil),
-		},
+			varcharCol(
+				`{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`,
+				`{"type":"object","properties":{"lat":{"type":"number","minimum":-90,"maximum":90}},"required":["lat"]}`,
+			),
+			varcharCol(`{}`, `{"lat":100}`)),
 		{
 			info: "null inputs",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"type":"object"}`, ``, `{"type":"object"}`},
-					[]bool{false, true, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{}`, `{}`, ``},
-					[]bool{false, false, true}),
+				inputColumn(types.T_varchar, []string{`{"type":"object"}`, ``, `{"type":"object"}`}, 1),
+				inputColumn(types.T_varchar, []string{`{}`, `{}`, ``}, 2),
 			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false},
-				[]bool{false, true, true}), // null → null
+			expect: wantColumn(types.T_bool, []bool{true, false, false}, 1, 2), // null → null
 		},
-		{
-			info: "constant schema must be object",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(),
-					[]string{`true`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`42`}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
-		},
-		{
-			info: "invalid schema compile error",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(),
-					[]string{`{"type":"string","pattern":"["}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`"abc"`}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
-		},
-		{
-			info: "constant invalid schema with null document",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(),
-					[]string{`{"type":"string","pattern":"["}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{``},
-					[]bool{true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{true}),
-		},
+		newFunctionCase("constant schema must be object",
+			NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
+			constColumn(types.T_varchar, []string{`true`}),
+			varcharCol(`42`)),
+		newFunctionCase("invalid schema compile error",
+			NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
+			constColumn(types.T_varchar, []string{`{"type":"string","pattern":"["}`}),
+			varcharCol(`"abc"`)),
+		newFunctionCase("constant invalid schema with null document",
+			wantColumn(types.T_bool, []bool{false}, 0),
+			constColumn(types.T_varchar, []string{`{"type":"string","pattern":"["}`}),
+			inputColumn(types.T_varchar, []string{``}, 0)),
 	})
-	runFunctionCases(t, JsonSchemaValidationReport, []tcTemp{
-		{
-			info: "constant invalid schema report with null document",
-			inputs: []FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(),
-					[]string{`{"type":"string","pattern":"["}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{``},
-					[]bool{true}),
-			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), false, []string{``}, []bool{true}),
-		},
+	runFunctionCases(t, JsonSchemaValidationReport, []functionCase{
+		newFunctionCase("constant invalid schema report with null document",
+			wantColumn(types.T_json, []string{``}, 0),
+			constColumn(types.T_varchar, []string{`{"type":"string","pattern":"["}`}),
+			inputColumn(types.T_varchar, []string{``}, 0)),
 	})
 }
 
@@ -295,76 +168,31 @@ func TestJsonSchemaMixedOverloads(t *testing.T) {
 	}
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	t.Run("valid varchar schema json document", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid varchar json",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"type":"number"}`},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_json.ToType(),
-					[]string{mustJsonBinaryString(t, `42`)},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, []bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, JsonSchemaValid, wantColumn(types.T_bool, []bool{true}),
+			varcharCol(`{"type":"number"}`),
+			inputColumn(types.T_json, []string{mustJsonBinaryString(t, `42`)}))
 	})
 
 	t.Run("valid json schema varchar document", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid json varchar",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_json.ToType(),
-					[]string{mustJsonBinaryString(t, `{"type":"object","required":["a"]}`)},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{}`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false}, []bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, JsonSchemaValid, wantColumn(types.T_bool, []bool{false}),
+			inputColumn(types.T_json, []string{mustJsonBinaryString(t, `{"type":"object","required":["a"]}`)}),
+			varcharCol(`{}`))
 	})
 
 	t.Run("report varchar schema json document", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_validation_report varchar json",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"type":"number"}`},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_json.ToType(),
-					[]string{mustJsonBinaryString(t, `42`)},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), false, []string{mustJsonBinaryString(t, `{"valid": true}`)}, []bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValidationReport)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, JsonSchemaValidationReport,
+			wantColumn(types.T_json, []string{mustJsonBinaryString(t, `{"valid": true}`)}),
+			varcharCol(`{"type":"number"}`),
+			inputColumn(types.T_json, []string{mustJsonBinaryString(t, `42`)}))
 	})
 
 	t.Run("report json schema varchar document", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_validation_report json varchar",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_json.ToType(),
-					[]string{mustJsonBinaryString(t, `{"type":"object","required":["a"]}`)},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1}`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), false, []string{mustJsonBinaryString(t, `{"valid": true}`)}, []bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValidationReport)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, JsonSchemaValidationReport,
+			wantColumn(types.T_json, []string{mustJsonBinaryString(t, `{"valid": true}`)}),
+			inputColumn(types.T_json, []string{mustJsonBinaryString(t, `{"type":"object","required":["a"]}`)}),
+			varcharCol(`{"a":1}`))
 	})
 }
 
@@ -382,16 +210,9 @@ func TestJsonSchemaValidationReportReturnTypeAndContract(t *testing.T) {
 	}
 
 	proc := testutil.NewProcess(t)
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`{"type":"object","required":["name"]}`},
-				[]bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`{}`},
-				[]bool{false}),
-		},
-		types.T_json.ToType(), JsonSchemaValidationReport, nil)
+	t.Cleanup(proc.Free)
+	vec := runJSONFunction(t, proc, JsonSchemaValidationReport, types.T_json, nil,
+		varcharCol(`{"type":"object","required":["name"]}`), varcharCol(`{}`))
 	require.Equal(t, `{"document-location": "$", "reason": "name is required", "schema-failed-keyword": "required", "schema-location": "#/required", "valid": false}`, jsonVectorRowString(t, vec, 0))
 }
 
@@ -411,59 +232,25 @@ func TestJsonKeysReturnType(t *testing.T) {
 
 func TestJsonSchemaRefKeywordDetection(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	t.Run("property named ref is allowed", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid property named ref",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"type":"object","properties":{"$ref":{"type":"string"}},"required":["$ref"]}`},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"$ref":"ok"}`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, []bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, JsonSchemaValid, wantColumn(types.T_bool, []bool{true}),
+			varcharCol(`{"type":"object","properties":{"$ref":{"type":"string"}},"required":["$ref"]}`),
+			varcharCol(`{"$ref":"ok"}`))
 	})
 
 	t.Run("enum value with ref key is allowed", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid enum ref value",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"enum":[{"$ref":"literal"}]}`},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"$ref":"literal"}`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true}, []bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, JsonSchemaValid, wantColumn(types.T_bool, []bool{true}),
+			varcharCol(`{"enum":[{"$ref":"literal"}]}`),
+			varcharCol(`{"$ref":"literal"}`))
 	})
 
 	t.Run("schema ref keyword is rejected", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_schema_valid ref keyword",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"properties":{"a":{"$ref":"#/$defs/a"}},"$defs":{"a":{"type":"string"}}}`},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":"ok"}`},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, []bool{false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, JsonSchemaValid)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, JsonSchemaValid,
+			NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
+			varcharCol(`{"properties":{"a":{"$ref":"#/$defs/a"}},"$defs":{"a":{"type":"string"}}}`),
+			varcharCol(`{"a":"ok"}`))
 	})
 }
 
@@ -484,6 +271,7 @@ func TestJsonConstructorTypeChecking(t *testing.T) {
 
 func TestJsonConstructorsTimestampUseSessionTimeZone(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	loc := time.FixedZone("UTC+8", 8*60*60)
 	proc.GetSessionInfo().TimeZone = loc
 
@@ -493,118 +281,67 @@ func TestJsonConstructorsTimestampUseSessionTimeZone(t *testing.T) {
 	tsType.Scale = 6
 
 	t.Run("json_array", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(tsType, []types.Timestamp{ts}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonArray().jsonArray, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonArray().jsonArray, types.T_json, nil,
+			NewFunctionTestInput(tsType, []types.Timestamp{ts}, nil))
 		require.Equal(t, `["2022-01-01 01:02:03.123456"]`, jsonVectorRowString(t, vec, 0))
 	})
 
 	t.Run("json_object", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"ts"}, []bool{false}),
-				NewFunctionTestInput(tsType, []types.Timestamp{ts}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonObject().jsonObject, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonObject().jsonObject, types.T_json, nil,
+			varcharCol("ts"), NewFunctionTestInput(tsType, []types.Timestamp{ts}, nil))
 		require.Equal(t, `{"ts": "2022-01-01 01:02:03.123456"}`, jsonVectorRowString(t, vec, 0))
 	})
 }
 
 func TestJsonValue(t *testing.T) {
-	runFunctionCases(t, JsonValue, []tcTemp{
-		{
-			info: "string value",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"fname":"Joe","lname":"Palmer"}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.fname`}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"Joe"}, nil),
-		},
-		{
-			info: "number value",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"item":"shoes","price":"49.95"}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.price`}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"49.95"}, nil),
-		},
+	runFunctionCases(t, JsonValue, []functionCase{
+		newFunctionCase("string value", wantColumn(types.T_varchar, []string{"Joe"}),
+			varcharCol(`{"fname":"Joe","lname":"Palmer"}`),
+			varcharCol(`$.fname`)),
+		newFunctionCase("number value", wantColumn(types.T_varchar, []string{"49.95"}),
+			varcharCol(`{"item":"shoes","price":"49.95"}`),
+			varcharCol(`$.price`)),
 		{
 			info: "missing path",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.missing`}, nil),
+				varcharCol(`{"a":1}`),
+				varcharCol(`$.missing`),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{""},
-				[]bool{true}), // NULL
+			expect: wantColumn(types.T_varchar, []string{""}, 0), // NULL
 		},
-		{
-			info: "object and array matches return null",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":[1]}`, `{"a":{"b":1}}`, `{"a":true}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.a`, `$.a`, `$.a`}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"", "", "true"},
-				[]bool{true, true, false}),
-		},
-		{
-			info: "reject non simple path",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":[1,2],"b":[3,4]}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.*`}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), true, nil, nil),
-		},
+		newFunctionCase("object and array matches return null",
+			wantColumn(types.T_varchar, []string{"", "", "true"}, 0, 1),
+			varcharCol(`{"a":[1]}`, `{"a":{"b":1}}`, `{"a":true}`),
+			varcharCol(`$.a`, `$.a`, `$.a`)),
+		newFunctionCase("reject non simple path",
+			NewFunctionTestResult(types.T_varchar.ToType(), true, nil, nil),
+			varcharCol(`{"a":[1,2],"b":[3,4]}`),
+			varcharCol(`$.*`)),
 		{
 			info: "null input",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1}`, ``},
-					[]bool{false, true}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.a`, `$.a`}, nil),
+				inputColumn(types.T_varchar, []string{`{"a":1}`, ``}, 1),
+				varcharCol(`$.a`, `$.a`),
 			},
-			expect: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"1", ""},
-				[]bool{false, true}), // null → NULL
+			expect: wantColumn(types.T_varchar, []string{"1", ""}, 1), // null → NULL
 		},
 	})
 }
 
 func TestJsonExtractFloat64UnsignedInteger(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	decimalArray, err := bytejson.CreateByteJSON([]any{newTypedByteJson(bytejson.TpCodeDecimal, "123.45")})
 	require.NoError(t, err)
 	decimalArrayData, err := decimalArray.Marshal()
 	require.NoError(t, err)
 
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(),
-				[]string{
-					mustJsonBinaryString(t, `[18446744073709551615]`),
-					mustJsonBinaryString(t, `[9223372036854775808]`),
-					string(decimalArrayData),
-				},
-				[]bool{false, false, false}),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`$[0]`}, []bool{false}),
-		},
-		types.T_float64.ToType(), newOpBuiltInJsonExtract().jsonExtractFloat64, nil)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtractFloat64, types.T_float64, nil,
+		inputColumn(types.T_json, []string{
+			mustJsonBinaryString(t, `[18446744073709551615]`),
+			mustJsonBinaryString(t, `[9223372036854775808]`),
+			string(decimalArrayData),
+		}), constColumn(types.T_varchar, []string{`$[0]`}))
 
 	p := vector.GenerateFunctionFixedTypeParameter[float64](vec)
 	v, null := p.GetValue(0)
@@ -620,17 +357,10 @@ func TestJsonExtractFloat64UnsignedInteger(t *testing.T) {
 
 func TestJsonExtractFloat64IgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{AllNull: true}
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`not json`, `still not json`},
-				[]bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`bad path`, `also bad path`},
-				[]bool{false, false}),
-		},
-		types.T_float64.ToType(), newOpBuiltInJsonExtract().jsonExtractFloat64, selectList)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtractFloat64, types.T_float64, selectList,
+		varcharCol(`not json`, `still not json`), varcharCol(`bad path`, `also bad path`))
 
 	require.True(t, vec.IsNull(0))
 	require.True(t, vec.IsNull(1))
@@ -638,40 +368,30 @@ func TestJsonExtractFloat64IgnoreAllRows(t *testing.T) {
 
 func TestJsonExtractConstNullPath(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("json_extract", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, []bool{false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonExtract().jsonExtract, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtract, types.T_json, nil,
+			varcharCol(`{"a":1}`), constColumn(types.T_varchar, []string{""}, 0))
 		require.True(t, vec.IsNull(0))
 	})
 
 	t.Run("json_extract_string", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":"x"}`}, []bool{false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-			},
-			types.T_varchar.ToType(), newOpBuiltInJsonExtract().jsonExtractString, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtractString, types.T_varchar, nil,
+			varcharCol(`{"a":"x"}`), constColumn(types.T_varchar, []string{""}, 0))
 		require.True(t, vec.IsNull(0))
 	})
 
 	t.Run("json_extract_float64", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, []bool{false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-			},
-			types.T_float64.ToType(), newOpBuiltInJsonExtract().jsonExtractFloat64, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtractFloat64, types.T_float64, nil,
+			varcharCol(`{"a":1}`), constColumn(types.T_varchar, []string{""}, 0))
 		require.True(t, vec.IsNull(0))
 	})
 }
 
 func TestJsonExtractPreservesJSONNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	tests := []struct {
 		name string
@@ -696,13 +416,8 @@ func TestJsonExtractPreservesJSONNull(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			vec := runJsonFunctionWithSelectList(t, proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(test.typ, test.docs, []bool{false, false, true}),
-					NewFunctionTestInput(types.T_varchar.ToType(),
-						[]string{"$.a", "$.a", "$.a"}, []bool{false, false, false}),
-				},
-				types.T_json.ToType(), newOpBuiltInJsonExtract().jsonExtract, nil)
+			vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtract, types.T_json, nil,
+				NewFunctionTestInput(test.typ, test.docs, []bool{false, false, true}), varcharCol("$.a", "$.a", "$.a"))
 
 			require.False(t, vec.IsNull(0))
 			require.Equal(t, "null", jsonVectorRowString(t, vec, 0))
@@ -714,15 +429,10 @@ func TestJsonExtractPreservesJSONNull(t *testing.T) {
 
 func TestJsonExtractIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`not json`, `still not json`}, []bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`bad path`, `also bad path`}, []bool{false, false}),
-		},
-		types.T_json.ToType(), newOpBuiltInJsonExtract().jsonExtract,
-		&FunctionSelectList{AllNull: true})
+	t.Cleanup(proc.Free)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtract, types.T_json,
+		&FunctionSelectList{AllNull: true},
+		varcharCol(`not json`, `still not json`), varcharCol(`bad path`, `also bad path`))
 
 	require.True(t, vec.IsNull(0))
 	require.True(t, vec.IsNull(1))
@@ -730,16 +440,9 @@ func TestJsonExtractIgnoreAllRows(t *testing.T) {
 
 func TestJsonExtractMultiplePathsPreserveJSONNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`{"a":null,"b":1}`, `{"a":null}`}, []bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"$.a", "$.a"}, []bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"$.b", "$.missing"}, []bool{false, false}),
-		},
-		types.T_json.ToType(), newOpBuiltInJsonExtract().jsonExtract, nil)
+	t.Cleanup(proc.Free)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtract, types.T_json, nil,
+		varcharCol(`{"a":null,"b":1}`, `{"a":null}`), varcharCol("$.a", "$.a"), varcharCol("$.b", "$.missing"))
 
 	require.False(t, vec.IsNull(0))
 	require.Equal(t, "[null, 1]", jsonVectorRowString(t, vec, 0))
@@ -749,6 +452,7 @@ func TestJsonExtractMultiplePathsPreserveJSONNull(t *testing.T) {
 
 func TestJsonExtractWildcardPreservesJSONNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	tests := []struct {
 		name string
 		typ  types.Type
@@ -760,12 +464,8 @@ func TestJsonExtractWildcardPreservesJSONNull(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			vec := runJsonFunctionWithSelectList(t, proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(test.typ, []string{test.doc}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.items[*]"}, []bool{false}),
-				},
-				types.T_json.ToType(), newOpBuiltInJsonExtract().jsonExtract, nil)
+			vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtract, types.T_json, nil,
+				NewFunctionTestInput(test.typ, []string{test.doc}, nil), varcharCol("$.items[*]"))
 
 			require.False(t, vec.IsNull(0))
 			require.Equal(t, "[null, 1]", jsonVectorRowString(t, vec, 0))
@@ -775,6 +475,7 @@ func TestJsonExtractWildcardPreservesJSONNull(t *testing.T) {
 
 func TestJsonExtractAutowrapsJSONNullIndexZero(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	tests := []struct {
 		name string
 		doc  string
@@ -786,12 +487,8 @@ func TestJsonExtractAutowrapsJSONNullIndexZero(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			vec := runJsonFunctionWithSelectList(t, proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{test.doc}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{test.path}, []bool{false}),
-				},
-				types.T_json.ToType(), newOpBuiltInJsonExtract().jsonExtract, nil)
+			vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtract, types.T_json, nil,
+				varcharCol(test.doc), varcharCol(test.path))
 
 			require.False(t, vec.IsNull(0))
 			require.Equal(t, "null", jsonVectorRowString(t, vec, 0))
@@ -801,6 +498,7 @@ func TestJsonExtractAutowrapsJSONNullIndexZero(t *testing.T) {
 
 func TestJsonExtractPreservesSingleMatchMultiValuePathArray(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	tests := []struct {
 		name     string
 		doc      string
@@ -819,12 +517,8 @@ func TestJsonExtractPreservesSingleMatchMultiValuePathArray(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			vec := runJsonFunctionWithSelectList(t, proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{test.doc}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{test.path}, []bool{false}),
-				},
-				types.T_json.ToType(), newOpBuiltInJsonExtract().jsonExtract, nil)
+			vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtract, types.T_json, nil,
+				varcharCol(test.doc), varcharCol(test.path))
 
 			require.False(t, vec.IsNull(0))
 			require.JSONEq(t, test.expected, jsonVectorRowString(t, vec, 0))
@@ -834,6 +528,7 @@ func TestJsonExtractPreservesSingleMatchMultiValuePathArray(t *testing.T) {
 
 func TestJsonExtractEmptyArrayRangeReturnsSQLNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	tests := []struct {
 		name string
 		doc  string
@@ -847,12 +542,8 @@ func TestJsonExtractEmptyArrayRangeReturnsSQLNull(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			vec := runJsonFunctionWithSelectList(t, proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{test.doc}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{test.path}, []bool{false}),
-				},
-				types.T_json.ToType(), newOpBuiltInJsonExtract().jsonExtract, nil)
+			vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtract, types.T_json, nil,
+				varcharCol(test.doc), varcharCol(test.path))
 
 			require.True(t, vec.IsNull(0))
 		})
@@ -861,6 +552,7 @@ func TestJsonExtractEmptyArrayRangeReturnsSQLNull(t *testing.T) {
 
 func TestJsonExtractArrayRangeOverlap(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	tests := []struct {
 		name     string
 		doc      string
@@ -877,12 +569,8 @@ func TestJsonExtractArrayRangeOverlap(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			vec := runJsonFunctionWithSelectList(t, proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{test.doc}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{test.path}, []bool{false}),
-				},
-				types.T_json.ToType(), newOpBuiltInJsonExtract().jsonExtract, nil)
+			vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtract, types.T_json, nil,
+				varcharCol(test.doc), varcharCol(test.path))
 
 			require.Equal(t, test.sqlNull, vec.IsNull(0))
 			if !test.sqlNull {
@@ -894,28 +582,22 @@ func TestJsonExtractArrayRangeOverlap(t *testing.T) {
 
 func TestJsonExtractConstNullPathAfterNonSimplePath(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	op := newOpBuiltInJsonExtract()
 
-	errTC := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`[1,2]`}, []bool{false}),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`$[*]`}, []bool{false}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), true, nil, nil), op.jsonExtractString)
-	s, info := errTC.Run()
-	require.True(t, s, info)
+	requireFunction(t, proc, op.jsonExtractString,
+		NewFunctionTestResult(types.T_varchar.ToType(), true, nil, nil),
+		varcharCol(`[1,2]`),
+		constColumn(types.T_varchar, []string{`$[*]`}))
 
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":"x"}`}, []bool{false}),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-		},
-		types.T_varchar.ToType(), op.jsonExtractString, nil)
+	vec := runJSONFunction(t, proc, op.jsonExtractString, types.T_varchar, nil,
+		varcharCol(`{"a":"x"}`), constColumn(types.T_varchar, []string{""}, 0))
 	require.True(t, vec.IsNull(0))
 }
 
 func TestJsonExtractStringTypedScalars(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	tests := []struct {
 		name string
@@ -942,46 +624,30 @@ func TestJsonExtractStringTypedScalars(t *testing.T) {
 		want[i] = tt.val
 	}
 
-	tc := tcTemp{
-		info: "json_extract_string typed JSON scalars",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(), jsonInputs, nulls),
-			NewFunctionTestInput(types.T_varchar.ToType(), paths, nulls),
-		},
-		expect: NewFunctionTestResult(types.T_varchar.ToType(), false, want, nulls),
-	}
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonExtract().jsonExtractString)
-	s, info := fcTC.Run()
-	require.True(t, s, info)
+	requireFunction(t, proc, newOpBuiltInJsonExtract().jsonExtractString,
+		NewFunctionTestResult(types.T_varchar.ToType(), false, want, nulls),
+		NewFunctionTestInput(types.T_json.ToType(), jsonInputs, nulls),
+		NewFunctionTestInput(types.T_varchar.ToType(), paths, nulls))
 }
 
 func TestJsonModifyContinuesAfterNullRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("null document", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"", `{"a":1}`},
-					[]bool{true, false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$.a"}, []bool{false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonSet, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonSet, types.T_json, nil,
+			inputColumn(types.T_varchar, []string{"", `{"a":1}`}, 0),
+			constColumn(types.T_varchar, []string{"$.a"}),
+			constColumn(types.T_int64, []int64{2}))
 		require.True(t, vec.IsNull(0))
 		require.Equal(t, `{"a": 2}`, jsonVectorRowString(t, vec, 1))
 	})
 
 	t.Run("null path", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1}`, `{"a":1}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "$.a"}, []bool{true, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonSet, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonSet, types.T_json, nil,
+			varcharCol(`{"a":1}`, `{"a":1}`),
+			inputColumn(types.T_varchar, []string{"", "$.a"}, 0),
+			constColumn(types.T_int64, []int64{2}))
 		require.True(t, vec.IsNull(0))
 		require.Equal(t, `{"a": 2}`, jsonVectorRowString(t, vec, 1))
 	})
@@ -989,18 +655,11 @@ func TestJsonModifyContinuesAfterNullRows(t *testing.T) {
 
 func TestJsonRemove(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("removes object array and nested values", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1,"b":2}`, `["a",["b","c"],"d"]`, `{"a":{"b":1,"c":2},"d":3}`},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$.a", "$[1]", "$.a.b"},
-					[]bool{false, false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			varcharCol(`{"a":1,"b":2}`, `["a",["b","c"],"d"]`, `{"a":{"b":1,"c":2},"d":3}`), varcharCol("$.a", "$[1]", "$.a.b"))
 
 		require.Equal(t, `{"b": 2}`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `["a", "d"]`, jsonVectorRowString(t, vec, 1))
@@ -1008,35 +667,16 @@ func TestJsonRemove(t *testing.T) {
 	})
 
 	t.Run("missing path is noop and paths are applied left to right", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1}`, `["a","b","c","d"]`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$.b", "$[1]"},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$.a.b", "$[1]"},
-					[]bool{false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			varcharCol(`{"a":1}`, `["a","b","c","d"]`), varcharCol("$.b", "$[1]"), varcharCol("$.a.b", "$[1]"))
 
 		require.Equal(t, `{"a": 1}`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `["a", "d"]`, jsonVectorRowString(t, vec, 1))
 	})
 
 	t.Run("mysql array index boundaries", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`[1,2,3]`, `[1,2,3]`, `[1,2,3]`, `[1,2,3]`},
-					[]bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$[0]", "$[1]", "$[2]", "$[3]"},
-					[]bool{false, false, false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			varcharCol(`[1,2,3]`, `[1,2,3]`, `[1,2,3]`, `[1,2,3]`), varcharCol("$[0]", "$[1]", "$[2]", "$[3]"))
 
 		require.Equal(t, `[2, 3]`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `[1, 3]`, jsonVectorRowString(t, vec, 1))
@@ -1045,29 +685,15 @@ func TestJsonRemove(t *testing.T) {
 	})
 
 	t.Run("json typed input", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_json.ToType(),
-					[]string{mustJsonBinaryString(t, `{"a":1,"b":[2,3]}`)},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.b[0]"}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			inputColumn(types.T_json, []string{mustJsonBinaryString(t, `{"a":1,"b":[2,3]}`)}), varcharCol("$.b[0]"))
 
 		require.Equal(t, `{"a": 1, "b": [3]}`, jsonVectorRowString(t, vec, 0))
 	})
 
 	t.Run("array index zero autowrap", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1,"b":2}`, `{"a":1,"b":2}`, `1`},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$.a[0]", "$[0].a", "$[0]"},
-					[]bool{false, false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			varcharCol(`{"a":1,"b":2}`, `{"a":1,"b":2}`, `1`), varcharCol("$.a[0]", "$[0].a", "$[0]"))
 
 		require.Equal(t, `{"b": 2}`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `{"b": 2}`, jsonVectorRowString(t, vec, 1))
@@ -1075,25 +701,16 @@ func TestJsonRemove(t *testing.T) {
 	})
 
 	t.Run("mysql nested and multi path examples", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{
-						`[ { "a": true }, { "b": false }, { "c": null }, { "a": null } ]`,
-						`{"a":"foo","b":[true,{"c":123}]}`,
-						`{"a":"foo","b":[true,{"c":123,"d":456}]}`,
-						`{"a":"foo","b":[true,{"c":123,"d":456}]}`,
-						`123`,
-					},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$[0].a", "$.b[1]", "$.b[1].c", "$.b[1].e", "$.a"},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$[2].c", "$.missing", "$.missing", "$.missing", "$.missing"},
-					[]bool{false, false, false, false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			varcharCol(
+				`[ { "a": true }, { "b": false }, { "c": null }, { "a": null } ]`,
+				`{"a":"foo","b":[true,{"c":123}]}`,
+				`{"a":"foo","b":[true,{"c":123,"d":456}]}`,
+				`{"a":"foo","b":[true,{"c":123,"d":456}]}`,
+				`123`,
+			),
+			varcharCol("$[0].a", "$.b[1]", "$.b[1].c", "$.b[1].e", "$.a"),
+			varcharCol("$[2].c", "$.missing", "$.missing", "$.missing", "$.missing"))
 
 		require.Equal(t, `[{}, {"b": false}, {}, {"a": null}]`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `{"a": "foo", "b": [true]}`, jsonVectorRowString(t, vec, 1))
@@ -1103,19 +720,9 @@ func TestJsonRemove(t *testing.T) {
 	})
 
 	t.Run("mysql deep autowrap", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{
-						`{}`,
-						`[]`,
-						`{"a":{"b":1,"c":2}}`,
-						`[{"a":[{"b":1,"c":2},123]},456]`,
-					},
-					[]bool{false, false, false, false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$[0][0].a[0][0].b"}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			varcharCol(`{}`, `[]`, `{"a":{"b":1,"c":2}}`, `[{"a":[{"b":1,"c":2},123]},456]`),
+			constColumn(types.T_varchar, []string{"$[0][0].a[0][0].b"}))
 
 		require.Equal(t, `{}`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `[]`, jsonVectorRowString(t, vec, 1))
@@ -1124,14 +731,8 @@ func TestJsonRemove(t *testing.T) {
 	})
 
 	t.Run("quoted star is object key", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"*":1,"a":2}`},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`$."*"`}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			varcharCol(`{"*":1,"a":2}`), varcharCol(`$."*"`))
 
 		require.Equal(t, `{"a": 2}`, jsonVectorRowString(t, vec, 0))
 	})
@@ -1139,18 +740,12 @@ func TestJsonRemove(t *testing.T) {
 
 func TestJsonRemoveNullAndInvalidPaths(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("null document and null path return null", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"", `{"a":1}`, `{"a":1}`},
-					[]bool{true, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$.a", "", "$.a"},
-					[]bool{false, true, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			inputColumn(types.T_varchar, []string{"", `{"a":1}`, `{"a":1}`}, 0),
+			inputColumn(types.T_varchar, []string{"$.a", "", "$.a"}, 1))
 
 		require.True(t, vec.IsNull(0))
 		require.True(t, vec.IsNull(1))
@@ -1158,33 +753,18 @@ func TestJsonRemoveNullAndInvalidPaths(t *testing.T) {
 	})
 
 	t.Run("null path after prior path returns null", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`[1,{"a":true,"b":false,"c":null},5]`, `[1,{"a":true,"b":false,"c":null},5]`},
-					[]bool{false, false}),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$[1]"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$[2]", ""},
-					[]bool{false, true}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			varcharCol(`[1,{"a":true,"b":false,"c":null},5]`, `[1,{"a":true,"b":false,"c":null},5]`),
+			constColumn(types.T_varchar, []string{"$[1]"}),
+			inputColumn(types.T_varchar, []string{"$[2]", ""}, 1))
 
 		require.Equal(t, `[1, 5]`, jsonVectorRowString(t, vec, 0))
 		require.True(t, vec.IsNull(1))
 	})
 
 	t.Run("json null document remains json null", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`null`, `null`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$[0]", "$.missing"},
-					[]bool{false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, nil,
+			varcharCol(`null`, `null`), varcharCol("$[0]", "$.missing"))
 
 		require.False(t, vec.IsNull(0))
 		require.Equal(t, `null`, jsonVectorRowString(t, vec, 0))
@@ -1194,17 +774,10 @@ func TestJsonRemoveNullAndInvalidPaths(t *testing.T) {
 
 	for _, pathStr := range []string{"$", "$.*", "$**.a"} {
 		t.Run(fmt.Sprintf("rejects path %s", pathStr), func(t *testing.T) {
-			tc := tcTemp{
-				info: "json_remove rejects invalid modify path",
-				inputs: []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, []bool{false}),
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{pathStr}, []bool{false}),
-				},
-				expect: NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
-			}
-			fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonRemove().buildJsonRemove)
-			s, info := fcTC.Run()
-			require.True(t, s, info)
+			requireFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove,
+				NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
+				varcharCol(`{"a":1}`),
+				varcharCol(pathStr))
 		})
 	}
 }
@@ -1255,17 +828,10 @@ func TestJsonRemoveCheckFn(t *testing.T) {
 
 func TestJsonRemoveIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{AllNull: true}
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`not json`, `still not json`},
-				[]bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`bad path`, `also bad path`},
-				[]bool{false, false}),
-		},
-		types.T_json.ToType(), newOpBuiltInJsonRemove().buildJsonRemove, selectList)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonRemove().buildJsonRemove, types.T_json, selectList,
+		varcharCol(`not json`, `still not json`), varcharCol(`bad path`, `also bad path`))
 
 	require.True(t, vec.IsNull(0))
 	require.True(t, vec.IsNull(1))
@@ -1311,21 +877,13 @@ func TestJsonMergeCheckFn(t *testing.T) {
 
 func TestJsonMerge(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("patch follows RFC 7396 and preserves MySQL null state", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1,"nested":{"keep":1,"remove":2}}`, ``, `{"a":1}`, `{"a":1}`},
-					[]bool{false, true, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"b":2,"nested":{"remove":null,"add":3}}`, `[1,2]`, ``, ``},
-					[]bool{false, false, true, true}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{}`, `[1,2]`, `{"b":2}`, `2`},
-					[]bool{false, false, false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonMerge().buildJsonMergePatch, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonMerge().buildJsonMergePatch, types.T_json, nil,
+			inputColumn(types.T_varchar, []string{`{"a":1,"nested":{"keep":1,"remove":2}}`, ``, `{"a":1}`, `{"a":1}`}, 1),
+			inputColumn(types.T_varchar, []string{`{"b":2,"nested":{"remove":null,"add":3}}`, `[1,2]`, ``, ``}, 2, 3),
+			varcharCol(`{}`, `[1,2]`, `{"b":2}`, `2`))
 
 		require.Equal(t, `{"a": 1, "b": 2, "nested": {"add": 3, "keep": 1}}`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `[1, 2]`, jsonVectorRowString(t, vec, 1))
@@ -1334,28 +892,17 @@ func TestJsonMerge(t *testing.T) {
 	})
 
 	t.Run("preserve merges recursively and SQL null remains null", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_json.ToType(),
-					[]string{mustJsonBinaryString(t, `{"a":{"x":1},"array":[1]}`), mustJsonBinaryString(t, `{"a":1}`)},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":{"y":2},"array":[2],"value":null}`, ``},
-					[]bool{false, true}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonMerge().buildJsonMergePreserve, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonMerge().buildJsonMergePreserve, types.T_json, nil,
+			inputColumn(types.T_json, []string{mustJsonBinaryString(t, `{"a":{"x":1},"array":[1]}`), mustJsonBinaryString(t, `{"a":1}`)}),
+			inputColumn(types.T_varchar, []string{`{"a":{"y":2},"array":[2],"value":null}`, ``}, 1))
 
 		require.Equal(t, `{"a": {"x": 1, "y": 2}, "array": [1, 2], "value": null}`, jsonVectorRowString(t, vec, 0))
 		require.True(t, vec.IsNull(1))
 	})
 
 	t.Run("json literal null is a non-null JSON result", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":"foo"}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`null`}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonMerge().buildJsonMergePatch, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonMerge().buildJsonMergePatch, types.T_json, nil,
+			varcharCol(`{"a":"foo"}`), varcharCol(`null`))
 
 		require.False(t, vec.IsNull(0))
 		require.Equal(t, `null`, jsonVectorRowString(t, vec, 0))
@@ -1364,29 +911,9 @@ func TestJsonMerge(t *testing.T) {
 
 func TestJsonMergeDepthValidation(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	overDepthArray := `[` + nestedJSONMergeObject(100, `1`) + `]`
 	overDepthObject := nestedJSONMergeObject(101, `1`)
-
-	t.Run("final non-object replacement is rejected", func(t *testing.T) {
-		testCase := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{overDepthArray}, nil),
-			},
-			NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
-			newOpBuiltInJsonMerge().buildJsonMergePatch,
-		)
-		require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
-		err := testCase.fn(
-			testCase.parameters,
-			testCase.result,
-			testCase.proc,
-			testCase.fnLength,
-			nil,
-		)
-		require.ErrorContains(t, err, "json document nesting depth exceeds 100")
-	})
 
 	tests := []struct {
 		name   string
@@ -1394,47 +921,39 @@ func TestJsonMergeDepthValidation(t *testing.T) {
 		inputs []FunctionTestInput
 	}{
 		{
+			name:   "final non-object replacement is rejected",
+			fn:     newOpBuiltInJsonMerge().buildJsonMergePatch,
+			inputs: []FunctionTestInput{varcharCol("{}"), varcharCol(overDepthArray)},
+		},
+		{
 			name: "patch rejects over-depth target before scalar replacement",
 			fn:   newOpBuiltInJsonMerge().buildJsonMergePatch,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{overDepthObject}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`1`}, nil),
+				varcharCol(overDepthObject),
+				varcharCol(`1`),
 			},
 		},
 		{
 			name: "patch validates object while target is unknown",
 			fn:   newOpBuiltInJsonMerge().buildJsonMergePatch,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{``}, []bool{true}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{overDepthObject}, nil),
+				inputColumn(types.T_varchar, []string{``}, 0),
+				varcharCol(overDepthObject),
 			},
 		},
 		{
 			name: "preserve validates argument before following SQL null",
 			fn:   newOpBuiltInJsonMerge().buildJsonMergePreserve,
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{overDepthObject}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{``}, []bool{true}),
+				varcharCol(overDepthObject),
+				inputColumn(types.T_varchar, []string{``}, 0),
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(
-				proc,
-				tt.inputs,
-				NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
-				tt.fn,
-			)
-			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
-			err := testCase.fn(
-				testCase.parameters,
-				testCase.result,
-				testCase.proc,
-				testCase.fnLength,
-				nil,
-			)
+			err := requireFunctionError(t, proc, tt.fn, types.T_json, tt.inputs...)
 			require.ErrorContains(t, err, "json document nesting depth exceeds 100")
 		})
 	}
@@ -1442,12 +961,11 @@ func TestJsonMergeDepthValidation(t *testing.T) {
 
 func TestJsonMergeIgnoreAllRowsMaterializesLength(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`not json`, `still not json`}, []bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`not json`, `still not json`}, []bool{false, false}),
-		},
-		types.T_json.ToType(), newOpBuiltInJsonMerge().buildJsonMergePatch, &FunctionSelectList{AllNull: true})
+	t.Cleanup(proc.Free)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonMerge().buildJsonMergePatch, types.T_json,
+		&FunctionSelectList{AllNull: true},
+		varcharCol(`not json`, `still not json`),
+		varcharCol(`not json`, `still not json`))
 
 	require.Equal(t, 2, vec.Length())
 	require.True(t, vec.IsNull(0))
@@ -1481,6 +999,7 @@ func TestJsonSetCheckFn(t *testing.T) {
 
 func TestJsonPreparedValuePositions(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	text := types.T_text.ToType()
 	column := func(s string) FunctionTestInput {
 		return NewFunctionTestInput(text, []string{s, s, s}, nil)
@@ -1534,22 +1053,13 @@ func TestJsonPreparedValuePositions(t *testing.T) {
 
 func TestJsonArrayAppend(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("string document", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{
-					`{"arr":[1,2]}`,
-					`{"value":1}`,
-					`{"arr":[1]}`,
-					`{"a":1}`,
-				}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{
-					"$.arr", "$.value", "$.missing", "$",
-				}, nil),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{3}, nil),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayAppend, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonArrayAppend, types.T_json, nil,
+			varcharCol(`{"arr":[1,2]}`, `{"value":1}`, `{"arr":[1]}`, `{"a":1}`),
+			varcharCol("$.arr", "$.value", "$.missing", "$"),
+			constColumn(types.T_int64, []int64{3}))
 
 		require.Equal(t, `{"arr": [1, 2, 3]}`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `{"value": [1, 3]}`, jsonVectorRowString(t, vec, 1))
@@ -1558,29 +1068,25 @@ func TestJsonArrayAppend(t *testing.T) {
 	})
 
 	t.Run("json document and left to right pairs", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_json.ToType(),
-					[]string{mustJsonBinaryString(t, `{"arr":[]}`)}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$.arr"}, nil),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{1}, nil),
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$.arr"}, nil),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayAppend, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonArrayAppend, types.T_json, nil,
+			inputColumn(types.T_json, []string{mustJsonBinaryString(t, `{"arr":[]}`)}),
+			constColumn(types.T_varchar, []string{"$.arr"}),
+			constColumn(types.T_int64, []int64{1}),
+			constColumn(types.T_varchar, []string{"$.arr"}),
+			constColumn(types.T_int64, []int64{2}))
 
 		require.Equal(t, `{"arr": [1, 2]}`, jsonVectorRowString(t, vec, 0))
 	})
 
 	t.Run("prepared scalar types", func(t *testing.T) {
-		path := NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"$"}, nil)
-		amount := NewFunctionTestConstInput(types.T_text.ToType(), []string{"009007199254740993.00"}, nil)
+		path := constColumn(types.T_varchar, []string{"$"})
+		amount := constColumn(types.T_text, []string{"009007199254740993.00"})
 		tc := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"[]"}, nil),
+			varcharCol("[]"),
 			path, amount,
-			path, NewFunctionTestConstInput(types.T_text.ToType(), []string{"-7"}, nil),
+			path, constColumn(types.T_text, []string{"-7"}),
 			path, amount,
-			path, NewFunctionTestConstInput(types.T_text.ToType(), []string{"12"}, nil),
+			path, constColumn(types.T_text, []string{"12"}),
 		}, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), newOpBuiltInJsonSet().buildJsonArrayAppend)
 		defer tc.Free()
 		tc.parameters[2].SetPrepareParamKind(vector.PrepareParamDecimal)
@@ -1664,19 +1170,8 @@ func TestJsonArrayAppend(t *testing.T) {
 	})
 
 	t.Run("sql null value and json null document", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{
-					`{"arr":[]}`,
-					`null`,
-				}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{
-					"$.arr",
-					"$.missing",
-				}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 2}, []bool{true, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayAppend, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonArrayAppend, types.T_json, nil,
+			varcharCol(`{"arr":[]}`, `null`), varcharCol("$.arr", "$.missing"), inputColumn(types.T_int64, []int64{0, 2}, 0))
 
 		require.False(t, vec.IsNull(0))
 		require.Equal(t, `{"arr": [null]}`, jsonVectorRowString(t, vec, 0))
@@ -1685,19 +1180,16 @@ func TestJsonArrayAppend(t *testing.T) {
 	})
 
 	t.Run("JSON escaped slash in quoted member", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc, []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a/b":[1]}`}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`$."a\/b"`}, nil),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
-		}, types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayAppend, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonArrayAppend, types.T_json, nil,
+			varcharCol(`{"a/b":[1]}`), constColumn(types.T_varchar, []string{`$."a\/b"`}), constColumn(types.T_int64, []int64{2}))
 		require.Equal(t, `{"a/b": [1, 2]}`, jsonVectorRowString(t, vec, 0))
 	})
 
 	t.Run("incomplete quoted path escape", func(t *testing.T) {
 		tc := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"abc":[]}`}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`$."abc\`}, nil),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{1}, nil),
+			varcharCol(`{"abc":[]}`),
+			constColumn(types.T_varchar, []string{`$."abc\`}),
+			constColumn(types.T_int64, []int64{1}),
 		}, NewFunctionTestResult(types.T_json.ToType(), true, nil, nil), newOpBuiltInJsonSet().buildJsonArrayAppend)
 		defer tc.Free()
 		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
@@ -1712,9 +1204,9 @@ func TestJsonArrayAppend(t *testing.T) {
 		for _, badPath := range []string{`$."\uD800"`, `$."\uDC00"`, `$."\uD83D\u0061"`} {
 			t.Run(badPath, func(t *testing.T) {
 				tc := NewFunctionTestCase(proc, []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"{\"\ufffd\":[1]}"}, nil),
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{badPath}, nil),
-					NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
+					varcharCol("{\"\ufffd\":[1]}"),
+					constColumn(types.T_varchar, []string{badPath}),
+					constColumn(types.T_int64, []int64{2}),
 				}, NewFunctionTestResult(types.T_json.ToType(), true, nil, nil), newOpBuiltInJsonSet().buildJsonArrayAppend)
 				defer tc.Free()
 				require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
@@ -1727,37 +1219,21 @@ func TestJsonArrayAppend(t *testing.T) {
 		}
 
 		// Valid surrogate pair and intentional U+FFFD member keys still work.
-		vec := runJsonFunctionWithSelectList(t, proc, []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{
-				`{"😀":[1]}`,
-				"{\"\ufffd\":[1]}",
-				"{\"\ufffd\":[1]}",
-			}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{
-				`$."\uD83D\uDE00"`,
-				`$."\uFFFD"`,
-				"$.\"\ufffd\"",
-			}, nil),
-			NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, nil),
-		}, types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayAppend, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonArrayAppend, types.T_json, nil,
+			varcharCol(`{"😀":[1]}`, "{\"\ufffd\":[1]}", "{\"\ufffd\":[1]}"),
+			varcharCol(`$."\uD83D\uDE00"`, `$."\uFFFD"`, "$.\"\ufffd\""),
+			constColumn(types.T_int64, []int64{2}))
 		require.Equal(t, `{"😀": [1, 2]}`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, "{\"\ufffd\": [1, 2]}", jsonVectorRowString(t, vec, 1))
 		require.Equal(t, "{\"\ufffd\": [1, 2]}", jsonVectorRowString(t, vec, 2))
 	})
 
 	t.Run("rejects wildcard paths", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_array_append rejects wildcard path",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"arr":[1]}`}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.*"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{2}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonSet().buildJsonArrayAppend)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, newOpBuiltInJsonSet().buildJsonArrayAppend,
+			NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
+			varcharCol(`{"arr":[1]}`),
+			varcharCol("$.*"),
+			int64Col(2))
 	})
 }
 
@@ -1795,6 +1271,7 @@ func TestJsonArrayAppendCheckFn(t *testing.T) {
 
 func TestJsonArrayInsert(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	for _, docType := range []types.Type{types.T_varchar.ToType(), types.T_json.ToType()} {
 		t.Run(docType.String(), func(t *testing.T) {
 			docs := []string{`[0]`, `[0]`, `[0]`, `{"a":[]}`, `null`, `[0]`}
@@ -1803,14 +1280,10 @@ func TestJsonArrayInsert(t *testing.T) {
 					docs[i] = mustJsonBinaryString(t, docs[i])
 				}
 			}
-			result := runJsonFunctionWithSelectList(t, proc, []FunctionTestInput{
-				NewFunctionTestInput(docType, docs, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{
+			result := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonArrayInsert, types.T_json, nil,
+				NewFunctionTestInput(docType, docs, nil), inputColumn(types.T_varchar, []string{
 					"$[0]", "$[0]", "$[0]", "$[0].a[0]", "$[0]", "$[0]",
-				}, []bool{false, false, false, false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 0, 2, 0, 0, 0},
-					[]bool{false, true, false, true, true, false}),
-			}, types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayInsert, nil)
+				}, 5), inputColumn(types.T_int64, []int64{1, 0, 2, 0, 0, 0}, 1, 3, 4))
 			for row, want := range []string{`[1, 0]`, `[null, 0]`, `[2, 0]`, `{"a": []}`, `null`} {
 				require.False(t, result.IsNull(uint64(row)))
 				require.Equal(t, want, jsonVectorRowString(t, result, uint64(row)))
@@ -1863,9 +1336,10 @@ func TestJsonArrayInsertValidationOrder(t *testing.T) {
 				for i, path := range tc.paths {
 					inputs = append(inputs,
 						NewFunctionTestInput(types.T_varchar.ToType(), []string{path}, []bool{path == ""}),
-						NewFunctionTestInput(types.T_int64.ToType(), []int64{int64(i)}, nil))
+						int64Col(int64(i)))
 				}
 				proc := testutil.NewProcess(t)
+				defer proc.Free()
 				fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_json.ToType(), tc.code != 0, nil, nil), newOpBuiltInJsonSet().buildJsonArrayInsert)
 				defer fc.Free()
 				require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
@@ -1895,10 +1369,11 @@ func TestJsonArrayInsertValidationOrder(t *testing.T) {
 func TestJsonArrayInsertDepthBeforeNullPath(t *testing.T) {
 	depth := bytejson.JSONDocumentMaxNestingDepth + 1
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	fc := NewFunctionTestCase(proc, []FunctionTestInput{
-		NewFunctionTestInput(types.T_varchar.ToType(), []string{strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth)}, nil),
-		NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
-		NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
+		varcharCol(strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth)),
+		inputColumn(types.T_varchar, []string{""}, 0),
+		int64Col(1),
 	}, NewFunctionTestResult(types.T_json.ToType(), true, nil, nil), newOpBuiltInJsonSet().buildJsonArrayInsert)
 	defer fc.Free()
 	require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
@@ -1908,10 +1383,11 @@ func TestJsonArrayInsertDepthBeforeNullPath(t *testing.T) {
 
 func TestJsonArrayInsertSelection(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	inputs := []FunctionTestInput{
-		NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-json", "[1]"}, nil),
-		NewFunctionTestInput(types.T_varchar.ToType(), []string{"$[", "$[0]"}, nil),
-		NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 2}, nil),
+		varcharCol("not-json", "[1]"),
+		varcharCol("$[", "$[0]"),
+		int64Col(0, 2),
 	}
 	fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), newOpBuiltInJsonSet().buildJsonArrayInsert)
 	defer fc.Free()
@@ -2009,364 +1485,199 @@ func TestJsonContainsPathCheckFn(t *testing.T) {
 
 func TestJsonContains(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	t.Run("with path", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_contains with path",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{
-						`{"tags":["x","y"]}`,
-						`{"a":1,"b":2,"c":{"d":4}}`,
-						`{"a":1,"b":2,"c":{"d":4}}`,
-						`{"a":1,"b":2,"c":{"d":4}}`,
-						`{"a":1,"b":2,"c":{"d":4}}`,
-						`{"a":1}`,
-						`{"a":null}`,
-						`{"a":1}`,
-						`{"a":1}`,
-					},
-					[]bool{false, false, false, false, false, false, false, true, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`"x"`, `1`, `1`, `{"d":4}`, `{"d":4}`, `1`, `null`, `1`, `1`},
-					[]bool{false, false, false, false, false, false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.tags`, `$.a`, `$.b`, `$.c`, `$.a`, `$.missing`, `$.a`, `$.a`, `$.a[0]`},
-					[]bool{false, false, false, false, false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 1, 0, 1, 0, 0, 1, 0, 1},
-				[]bool{false, false, false, false, false, true, false, true, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContains().jsonContains)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, newOpBuiltInJsonContains().jsonContains,
+			wantColumn(types.T_int64, []int64{1, 1, 0, 1, 0, 0, 1, 0, 1}, 5, 7),
+			inputColumn(types.T_varchar, []string{
+				`{"tags":["x","y"]}`,
+				`{"a":1,"b":2,"c":{"d":4}}`,
+				`{"a":1,"b":2,"c":{"d":4}}`,
+				`{"a":1,"b":2,"c":{"d":4}}`,
+				`{"a":1,"b":2,"c":{"d":4}}`,
+				`{"a":1}`,
+				`{"a":null}`,
+				`{"a":1}`,
+				`{"a":1}`,
+			}, 7),
+			varcharCol(`"x"`, `1`, `1`, `{"d":4}`, `{"d":4}`, `1`, `null`, `1`, `1`),
+			varcharCol(`$.tags`, `$.a`, `$.b`, `$.c`, `$.a`, `$.missing`, `$.a`, `$.a`, `$.a[0]`))
 	})
 
 	t.Run("without path", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_contains without path",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`[1,2,3]`, `{"a":1,"b":{"c":2}}`, `["a","b"]`, `[{"a":1},{"b":2}]`, `true`},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`[1,3]`, `{"b":{"c":2}}`, `"c"`, `{"b":2}`, `true`},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 1, 0, 1, 1},
-				[]bool{false, false, false, false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContains().jsonContains)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, newOpBuiltInJsonContains().jsonContains,
+			wantColumn(types.T_int64, []int64{1, 1, 0, 1, 1}),
+			varcharCol(`[1,2,3]`, `{"a":1,"b":{"c":2}}`, `["a","b"]`, `[{"a":1},{"b":2}]`, `true`),
+			varcharCol(`[1,3]`, `{"b":{"c":2}}`, `"c"`, `{"b":2}`, `true`))
 	})
 
 	t.Run("mysql json_no_table containment regressions", func(t *testing.T) {
 		notNulls := make([]bool, 21)
-		tc := tcTemp{
-			info: "json_contains mysql json_no_table containment regressions",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{
-						`[1,[2.0,3.0]]`,
-						`[1,2,[3,[4,5]],6,7]`,
-						`[1,3,5]`,
-						`[{"b":4,"a":7}]`,
-						`[{"b":4,"a":7},5]`,
-						`[{"b":4,"a":7},5.0]`,
-						`[null,1,[2,3],true,false]`,
-						`[null,1,[2,3],true,false]`,
-						`[true,false]`,
-						`[1,2]`,
-						`[1,2,[4]]`,
-						`[1,2,[4,5]]`,
-						`[1,2,[4,5]]`,
-						`[]`,
-						`[]`,
-						`[]`,
-						`[]`,
-						`[]`,
-						`{}`,
-						`{}`,
-						`{"a":1}`,
-					},
-					notNulls),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{
-						`[2.0]`,
-						`5`,
-						`[5,3,1,5]`,
-						`[{"a":7},{"b":4}]`,
-						`[5,{"a":7,"b":4}]`,
-						`[5,{"a":7.0E0,"b":4}]`,
-						`[null,1,[3],false]`,
-						`[null,1,[4],false]`,
-						`[[true]]`,
-						`[[1]]`,
-						`{"b":2}`,
-						`[1,2,3,4,5,6,7,8,9]`,
-						`[111111111111111111]`,
-						`{"a":1}`,
-						`[1,2,3,4,5]`,
-						`[1,2,3,4,{"a":1}]`,
-						`{"a":[1,2,3,4,5]}`,
-						`[]`,
-						`{}`,
-						`{"a":1}`,
-						`{"a":1,"b":2}`,
-					},
-					notNulls),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
+		requireFunction(t, proc, newOpBuiltInJsonContains().jsonContains,
+			NewFunctionTestResult(types.T_int64.ToType(), false,
 				[]int64{1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0},
 				notNulls),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContains().jsonContains)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+			NewFunctionTestInput(types.T_varchar.ToType(),
+				[]string{
+					`[1,[2.0,3.0]]`,
+					`[1,2,[3,[4,5]],6,7]`,
+					`[1,3,5]`,
+					`[{"b":4,"a":7}]`,
+					`[{"b":4,"a":7},5]`,
+					`[{"b":4,"a":7},5.0]`,
+					`[null,1,[2,3],true,false]`,
+					`[null,1,[2,3],true,false]`,
+					`[true,false]`,
+					`[1,2]`,
+					`[1,2,[4]]`,
+					`[1,2,[4,5]]`,
+					`[1,2,[4,5]]`,
+					`[]`,
+					`[]`,
+					`[]`,
+					`[]`,
+					`[]`,
+					`{}`,
+					`{}`,
+					`{"a":1}`,
+				},
+				notNulls),
+			NewFunctionTestInput(types.T_varchar.ToType(),
+				[]string{
+					`[2.0]`,
+					`5`,
+					`[5,3,1,5]`,
+					`[{"a":7},{"b":4}]`,
+					`[5,{"a":7,"b":4}]`,
+					`[5,{"a":7.0E0,"b":4}]`,
+					`[null,1,[3],false]`,
+					`[null,1,[4],false]`,
+					`[[true]]`,
+					`[[1]]`,
+					`{"b":2}`,
+					`[1,2,3,4,5,6,7,8,9]`,
+					`[111111111111111111]`,
+					`{"a":1}`,
+					`[1,2,3,4,5]`,
+					`[1,2,3,4,{"a":1}]`,
+					`{"a":[1,2,3,4,5]}`,
+					`[]`,
+					`{}`,
+					`{"a":1}`,
+					`{"a":1,"b":2}`,
+				},
+				notNulls))
 	})
 
 	t.Run("numeric cross type", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_contains numeric cross type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`1`, `{"a":1}`, `[1,2,3]`, `-1`, `[1,2.0,3]`},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`1.0`, `{"a":1.0}`, `[1.0,3.0]`, `-1.0`, `[1.0,2,3.0]`},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 1, 1, 1, 1},
-				[]bool{false, false, false, false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContains().jsonContains)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, newOpBuiltInJsonContains().jsonContains,
+			wantColumn(types.T_int64, []int64{1, 1, 1, 1, 1}),
+			varcharCol(`1`, `{"a":1}`, `[1,2,3]`, `-1`, `[1,2.0,3]`),
+			varcharCol(`1.0`, `{"a":1.0}`, `[1.0,3.0]`, `-1.0`, `[1.0,2,3.0]`))
 	})
 
 	t.Run("numeric exact equality", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_contains numeric exact equality",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{
-						`1`,
-						`9007199254740993`,
-						`[1]`,
-						`{"a":1}`,
-						`0`,
-						`18446744073709551615`,
-						`18446744073709551615`,
-					},
-					[]bool{false, false, false, false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{
-						`1.000000009`,
-						`9007199254740992.0`,
-						`[1.000000009]`,
-						`{"a":1.000000009}`,
-						`-0.0`,
-						`18446744073709551615.0`,
-						`18446744073709551614.0`,
-					},
-					[]bool{false, false, false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0, 0, 0, 0, 1, 0, 0},
-				[]bool{false, false, false, false, false, false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContains().jsonContains)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, newOpBuiltInJsonContains().jsonContains,
+			wantColumn(types.T_int64, []int64{0, 0, 0, 0, 1, 0, 0}),
+			varcharCol(`1`, `9007199254740993`, `[1]`, `{"a":1}`, `0`, `18446744073709551615`, `18446744073709551615`),
+			varcharCol(
+				`1.000000009`,
+				`9007199254740992.0`,
+				`[1.000000009]`,
+				`{"a":1.000000009}`,
+				`-0.0`,
+				`18446744073709551615.0`,
+				`18446744073709551614.0`,
+			))
 	})
 
 	t.Run("typed json input", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_contains typed json input",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_json.ToType(),
-					[]string{
-						mustJsonBinaryString(t, `{"a":1,"b":[1,2,3]}`),
-						mustJsonBinaryString(t, `[1,2,3]`),
-						mustJsonBinaryString(t, `{"a":false}`),
-					},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`1`, `[1.0,3.0]`, `false`},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$.a[0]`, `$`, `$.a[0]`},
-					[]bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 1, 1},
-				[]bool{false, false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContains().jsonContains)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, newOpBuiltInJsonContains().jsonContains,
+			wantColumn(types.T_int64, []int64{1, 1, 1}),
+			inputColumn(types.T_json, []string{
+				mustJsonBinaryString(t, `{"a":1,"b":[1,2,3]}`),
+				mustJsonBinaryString(t, `[1,2,3]`),
+				mustJsonBinaryString(t, `{"a":false}`),
+			}),
+			varcharCol(`1`, `[1.0,3.0]`, `false`),
+			varcharCol(`$.a[0]`, `$`, `$.a[0]`))
 	})
 
 	t.Run("strict scalar type matching", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_contains strict scalar type matching",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`"1"`, `1`, `true`, `{"a":"1"}`, `{"a":1}`, `{"a":false}`, `{"a":false}`},
-					[]bool{false, false, false, false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`1`, `"1"`, `1`, `1`, `"1"`, `false`, `true`},
-					[]bool{false, false, false, false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$`, `$`, `$`, `$.a`, `$.a`, `$.a`, `$.a`},
-					[]bool{false, false, false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0, 0, 0, 0, 0, 1, 0},
-				[]bool{false, false, false, false, false, false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContains().jsonContains)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, newOpBuiltInJsonContains().jsonContains,
+			wantColumn(types.T_int64, []int64{0, 0, 0, 0, 0, 1, 0}),
+			varcharCol(`"1"`, `1`, `true`, `{"a":"1"}`, `{"a":1}`, `{"a":false}`, `{"a":false}`),
+			varcharCol(`1`, `"1"`, `1`, `1`, `"1"`, `false`, `true`),
+			varcharCol(`$`, `$`, `$`, `$.a`, `$.a`, `$.a`, `$.a`))
 	})
 
 	t.Run("scalar autowrap path variants", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_contains scalar autowrap path variants",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`1`, `1`, `{"a":true}`, `{"a":"x"}`, `{"a":[{"b":1}]}`},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`1`, `1`, `true`, `"x"`, `1`},
-					[]bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`$[0]`, `$[1]`, `$.a[0]`, `$.a[0]`, `$.a[0].b[0]`},
-					[]bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 0, 1, 1, 1},
-				[]bool{false, true, false, false, false}),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContains().jsonContains)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, newOpBuiltInJsonContains().jsonContains,
+			wantColumn(types.T_int64, []int64{1, 0, 1, 1, 1}, 1),
+			varcharCol(`1`, `1`, `{"a":true}`, `{"a":"x"}`, `{"a":[{"b":1}]}`),
+			varcharCol(`1`, `1`, `true`, `"x"`, `1`),
+			varcharCol(`$[0]`, `$[1]`, `$.a[0]`, `$.a[0]`, `$.a[0].b[0]`))
 	})
 }
 
 func TestJsonContainsErrors(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	t.Run("invalid candidate json", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_contains invalid candidate",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":"x"}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`x`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.a`}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContains().jsonContains)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, newOpBuiltInJsonContains().jsonContains,
+			NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
+			varcharCol(`{"a":"x"}`),
+			varcharCol(`x`),
+			varcharCol(`$.a`))
 	})
 
 	t.Run("wildcard path", func(t *testing.T) {
-		tc := tcTemp{
-			info: "json_contains wildcard path",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`[1,2]`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`1`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`$[*]`}, []bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
-		}
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContains().jsonContains)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc, newOpBuiltInJsonContains().jsonContains,
+			NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
+			varcharCol(`[1,2]`),
+			varcharCol(`1`),
+			varcharCol(`$[*]`))
 	})
 }
 
 func TestJsonContainsPath(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := tcTemp{
-		info: "json_contains_path matches json null and short circuits later null paths",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`{"a":null}`, `{}`, `{"a":1}`, `{"a":1}`, `{"a":1}`, `{"a":1}`},
-				[]bool{false, false, false, false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`all`, `all`, `one`, `all`, `one`, `all`},
-				[]bool{false, false, false, false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`$.a`, `$.a`, `$.a`, `$.missing`, `$.missing`, `$.a`},
-				[]bool{false, false, false, false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`$`, `$.missing`, ``, ``, ``, ``},
-				[]bool{false, false, true, true, true, true}),
-		},
-		expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-			[]int64{1, 0, 1, 0, 0, 0},
-			[]bool{false, false, false, false, true, true}),
-	}
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContainsPath().jsonContainsPath)
-	s, info := fcTC.Run()
-	require.True(t, s, info)
+	defer proc.Free()
+	requireFunction(t, proc, newOpBuiltInJsonContainsPath().jsonContainsPath,
+		wantColumn(types.T_int64, []int64{1, 0, 1, 0, 0, 0}, 4, 5),
+		varcharCol(`{"a":null}`, `{}`, `{"a":1}`, `{"a":1}`, `{"a":1}`, `{"a":1}`),
+		varcharCol(`all`, `all`, `one`, `all`, `one`, `all`),
+		varcharCol(`$.a`, `$.a`, `$.a`, `$.missing`, `$.missing`, `$.a`),
+		inputColumn(types.T_varchar, []string{`$`, `$.missing`, ``, ``, ``, ``}, 2, 3, 4, 5))
 }
 
 func TestJsonContainsPathMySQLRegressionSemantics(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	complexDoc := `{"a":true,"b":[1,2,{"c":[4,5,{"d":[6,7,8,9,10]}]}]}`
-	tc := tcTemp{
-		info: "json_contains_path supports MySQL all one wildcard and recursive path cases",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{complexDoc, complexDoc, `{"a":true,"b":[1,2]}`, `{"a":1,"b":2}`},
-				[]bool{false, false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`all`, `one`, `ALL`, `oNe`},
-				[]bool{false, false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`$**[1]`, `$.c`, `$.b[0]`, `$.*`},
-				[]bool{false, false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`$.b[0]`, `$**[1]`, `$.b[1]`, `$.missing`},
-				[]bool{false, false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`$.c`, `$.b[0]`, `$`, `$.b`},
-				[]bool{false, false, false, false}),
-		},
-		expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-			[]int64{0, 1, 1, 1},
-			[]bool{false, false, false, false}),
-	}
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContainsPath().jsonContainsPath)
-	s, info := fcTC.Run()
-	require.True(t, s, info)
+	tc := newFunctionCase("json_contains_path supports MySQL all one wildcard and recursive path cases",
+		wantColumn(types.T_int64, []int64{0, 1, 1, 1}),
+		varcharCol(complexDoc, complexDoc, `{"a":true,"b":[1,2]}`, `{"a":1,"b":2}`),
+		varcharCol(`all`, `one`, `ALL`, `oNe`),
+		varcharCol(`$**[1]`, `$.c`, `$.b[0]`, `$.*`),
+		varcharCol(`$.b[0]`, `$**[1]`, `$.b[1]`, `$.missing`),
+		varcharCol(`$.c`, `$.b[0]`, `$`, `$.b`))
+	tc.check(t, proc, newOpBuiltInJsonContainsPath().jsonContainsPath)
 
-	typedJSON := tcTemp{
-		info: "json_contains_path accepts typed json documents",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(),
-				[]string{mustJsonBinaryString(t, `{"a":null,"b":[1,2]}`)}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`all`}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.a`}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.b[1]`}, []bool{false}),
-		},
-		expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, []bool{false}),
-	}
-	fcTC = NewFunctionTestCase(proc, typedJSON.inputs, typedJSON.expect, newOpBuiltInJsonContainsPath().jsonContainsPath)
-	s, info = fcTC.Run()
-	require.True(t, s, info)
+	typedJSON := newFunctionCase("json_contains_path accepts typed json documents",
+		wantColumn(types.T_int64, []int64{1}),
+		inputColumn(types.T_json, []string{mustJsonBinaryString(t, `{"a":null,"b":[1,2]}`)}),
+		varcharCol(`all`),
+		varcharCol(`$.a`),
+		varcharCol(`$.b[1]`))
+	typedJSON.check(t, proc, newOpBuiltInJsonContainsPath().jsonContainsPath)
 }
 
 func TestJsonContainsPathEvaluationOrder(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	tests := []struct {
 		name   string
 		inputs []FunctionTestInput
@@ -2375,38 +1686,38 @@ func TestJsonContainsPathEvaluationOrder(t *testing.T) {
 		{
 			name: "one skips a later invalid path after a hit",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`one`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.a`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`$[`}, []bool{false}),
+				varcharCol(`{"a":1}`),
+				varcharCol(`one`),
+				varcharCol(`$.a`),
+				varcharCol(`$[`),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, []bool{false}),
+			expect: wantColumn(types.T_int64, []int64{1}),
 		},
 		{
 			name: "all skips a later invalid path after a miss",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`all`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`$.missing`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`$[`}, []bool{false}),
+				varcharCol(`{"a":1}`),
+				varcharCol(`all`),
+				varcharCol(`$.missing`),
+				varcharCol(`$[`),
 			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{false}),
+			expect: wantColumn(types.T_int64, []int64{0}),
 		},
 		{
 			name: "invalid document is evaluated before a later null path",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`one`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{``}, []bool{true}),
+				varcharCol(`{"a":`),
+				varcharCol(`one`),
+				inputColumn(types.T_varchar, []string{``}, 0),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
 		},
 		{
 			name: "invalid mode is evaluated before a later null path",
 			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`invalid`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{``}, []bool{true}),
+				varcharCol(`{"a":1}`),
+				varcharCol(`invalid`),
+				inputColumn(types.T_varchar, []string{``}, 0),
 			},
 			expect: NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
 		},
@@ -2414,9 +1725,7 @@ func TestJsonContainsPathEvaluationOrder(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fcTC := NewFunctionTestCase(proc, tt.inputs, tt.expect, newOpBuiltInJsonContainsPath().jsonContainsPath)
-			s, info := fcTC.Run()
-			require.True(t, s, info)
+			requireFunction(t, proc, newOpBuiltInJsonContainsPath().jsonContainsPath, tt.expect, tt.inputs...)
 		})
 	}
 }
@@ -2457,22 +1766,12 @@ func TestJsonContainsPathConstantCacheInvalidation(t *testing.T) {
 
 func TestJsonContainsSelectList(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("ignore all rows", func(t *testing.T) {
 		selectList := &FunctionSelectList{AllNull: true}
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `still not json`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `still not json`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`bad path`, `$[*]`},
-					[]bool{false, false}),
-			},
-			types.T_int64.ToType(), newOpBuiltInJsonContains().jsonContains, selectList)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonContains().jsonContains, types.T_int64, selectList,
+			varcharCol(`not json`, `still not json`), varcharCol(`not json`, `still not json`), varcharCol(`bad path`, `$[*]`))
 
 		require.Equal(t, 2, vec.Length())
 		require.True(t, vec.IsNull(0))
@@ -2481,19 +1780,8 @@ func TestJsonContainsSelectList(t *testing.T) {
 
 	t.Run("skip selected rows", func(t *testing.T) {
 		selectList := &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}}
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"tags":["x","y"]}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `"x"`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`bad path`, `$.tags`},
-					[]bool{false, false}),
-			},
-			types.T_int64.ToType(), newOpBuiltInJsonContains().jsonContains, selectList)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonContains().jsonContains, types.T_int64, selectList,
+			varcharCol(`not json`, `{"tags":["x","y"]}`), varcharCol(`not json`, `"x"`), varcharCol(`bad path`, `$.tags`))
 
 		require.True(t, vec.IsNull(0))
 		v, null := vector.GenerateFunctionFixedTypeParameter[int64](vec).GetValue(1)
@@ -2502,19 +1790,8 @@ func TestJsonContainsSelectList(t *testing.T) {
 	})
 
 	t.Run("null path row continues", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":1}`, `{"a":1}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`1`, `1`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"", `$.a`},
-					[]bool{true, false}),
-			},
-			types.T_int64.ToType(), newOpBuiltInJsonContains().jsonContains, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonContains().jsonContains, types.T_int64, nil,
+			varcharCol(`{"a":1}`, `{"a":1}`), varcharCol(`1`, `1`), inputColumn(types.T_varchar, []string{"", `$.a`}, 0))
 
 		require.True(t, vec.IsNull(0))
 		v, null := vector.GenerateFunctionFixedTypeParameter[int64](vec).GetValue(1)
@@ -2525,92 +1802,52 @@ func TestJsonContainsSelectList(t *testing.T) {
 
 func TestJsonSetValueTypes(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("json value is embedded", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":0}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.a"}, []bool{false}),
-				NewFunctionTestInput(types.T_json.ToType(), []string{mustJsonBinaryString(t, `{"b":[true,2]}`)}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonSet, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonSet, types.T_json, nil,
+			varcharCol(`{"a":0}`),
+			varcharCol("$.a"),
+			inputColumn(types.T_json, []string{mustJsonBinaryString(t, `{"b":[true,2]}`)}))
 		require.Equal(t, `{"a": {"b": [true, 2]}}`, jsonVectorRowString(t, vec, 0))
 	})
 
 	t.Run("json-looking varchar remains string", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":0}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.a"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"b":1}`}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonSet, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonSet, types.T_json, nil,
+			varcharCol(`{"a":0}`), varcharCol("$.a"), varcharCol(`{"b":1}`))
 		require.Equal(t, `{"a": "{\"b\":1}"}`, jsonVectorRowString(t, vec, 0))
 	})
 
 	t.Run("typed scalar values", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":0}`, `{"a":0}`, `{"a":0}`},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$.a", "$.a", "$.a"},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_bool.ToType(),
-					[]bool{true, false, true},
-					[]bool{false, false, true}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonSet, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonSet, types.T_json, nil,
+			varcharCol(`{"a":0}`, `{"a":0}`, `{"a":0}`),
+			varcharCol("$.a", "$.a", "$.a"),
+			inputColumn(types.T_bool, []bool{true, false, true}, 2))
 		require.Equal(t, `{"a": true}`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `{"a": false}`, jsonVectorRowString(t, vec, 1))
 		require.Equal(t, `{"a": null}`, jsonVectorRowString(t, vec, 2))
 	})
 
 	t.Run("typed numeric values", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":0}`, `{"a":0}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$.a", "$.a"},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_uint64.ToType(),
-					[]uint64{^uint64(0), 1},
-					[]bool{false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonSet, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonSet, types.T_json, nil,
+			varcharCol(`{"a":0}`, `{"a":0}`), varcharCol("$.a", "$.a"), inputColumn(types.T_uint64, []uint64{^uint64(0), 1}))
 		require.Equal(t, `{"a": 18446744073709551615}`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `{"a": 1}`, jsonVectorRowString(t, vec, 1))
 
-		vec = runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":0}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.a"}, []bool{false}),
-				NewFunctionTestInput(types.T_float64.ToType(), []float64{1.5}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonSet, nil)
+		vec = runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonSet, types.T_json, nil,
+			varcharCol(`{"a":0}`), varcharCol("$.a"), inputColumn(types.T_float64, []float64{1.5}))
 		require.Equal(t, `{"a": 1.5}`, jsonVectorRowString(t, vec, 0))
 	})
 }
 
 func TestJsonSetIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{AllNull: true}
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`not json`, `still not json`},
-				[]bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`bad path`, `also bad path`},
-				[]bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`bad value`, `also bad value`},
-				[]bool{false, false}),
-		},
-		types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonSet, selectList)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonSet, types.T_json, selectList,
+		varcharCol(`not json`, `still not json`),
+		varcharCol(`bad path`, `also bad path`),
+		varcharCol(`bad value`, `also bad value`))
 
 	require.True(t, vec.IsNull(0))
 	require.True(t, vec.IsNull(1))
@@ -2643,43 +1880,27 @@ func TestJsonInsertCheckFn(t *testing.T) {
 
 func TestJsonInsertValueTypes(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("json value is embedded", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":0}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.b"}, []bool{false}),
-				NewFunctionTestInput(types.T_json.ToType(), []string{mustJsonBinaryString(t, `{"c":[true,2]}`)}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonInsert, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonInsert, types.T_json, nil,
+			varcharCol(`{"a":0}`),
+			varcharCol("$.b"),
+			inputColumn(types.T_json, []string{mustJsonBinaryString(t, `{"c":[true,2]}`)}))
 		require.Equal(t, `{"a": 0, "b": {"c": [true, 2]}}`, jsonVectorRowString(t, vec, 0))
 	})
 
 	t.Run("json-looking varchar remains string", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":0}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.b"}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"c":1}`}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonInsert, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonInsert, types.T_json, nil,
+			varcharCol(`{"a":0}`), varcharCol("$.b"), varcharCol(`{"c":1}`))
 		require.Equal(t, `{"a": 0, "b": "{\"c\":1}"}`, jsonVectorRowString(t, vec, 0))
 	})
 
 	t.Run("typed scalar values", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`{"a":0}`, `{"a":0}`, `{"a":0}`},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"$.b", "$.b", "$.b"},
-					[]bool{false, false, false}),
-				NewFunctionTestInput(types.T_bool.ToType(),
-					[]bool{true, false, true},
-					[]bool{false, false, true}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonInsert, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonInsert, types.T_json, nil,
+			varcharCol(`{"a":0}`, `{"a":0}`, `{"a":0}`),
+			varcharCol("$.b", "$.b", "$.b"),
+			inputColumn(types.T_bool, []bool{true, false, true}, 2))
 		require.Equal(t, `{"a": 0, "b": true}`, jsonVectorRowString(t, vec, 0))
 		require.Equal(t, `{"a": 0, "b": false}`, jsonVectorRowString(t, vec, 1))
 		require.Equal(t, `{"a": 0, "b": null}`, jsonVectorRowString(t, vec, 2))
@@ -2688,62 +1909,39 @@ func TestJsonInsertValueTypes(t *testing.T) {
 
 func TestJsonInsertExistingJsonNullNoop(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	t.Run("object field", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":null}`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.a"}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonInsert, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonInsert, types.T_json, nil,
+			varcharCol(`{"a":null}`), varcharCol("$.a"), int64Col(1))
 		require.Equal(t, `{"a": null}`, jsonVectorRowString(t, vec, 0))
 	})
 
 	t.Run("array element", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`[null]`}, []bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"$[0]"}, []bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonInsert, nil)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonInsert, types.T_json, nil,
+			varcharCol(`[null]`), varcharCol("$[0]"), int64Col(1))
 		require.Equal(t, `[null]`, jsonVectorRowString(t, vec, 0))
 	})
 }
 
 func TestJsonInsertRejectsNonSimplePath(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	tc := tcTemp{
-		info: "json_insert rejects wildcard path",
-		inputs: []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, []bool{false}),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"$.*"}, []bool{false}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
-		},
-		expect: NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
-	}
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonSet().buildJsonInsert)
-	s, info := fcTC.Run()
-	require.True(t, s, info)
+	defer proc.Free()
+	requireFunction(t, proc, newOpBuiltInJsonSet().buildJsonInsert,
+		NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
+		varcharCol(`{"a":1}`),
+		varcharCol("$.*"),
+		int64Col(2))
 }
 
 func TestJsonInsertIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{AllNull: true}
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`not json`, `still not json`},
-				[]bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`bad path`, `also bad path`},
-				[]bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`bad value`, `also bad value`},
-				[]bool{false, false}),
-		},
-		types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonInsert, selectList)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonInsert, types.T_json, selectList,
+		varcharCol(`not json`, `still not json`),
+		varcharCol(`bad path`, `also bad path`),
+		varcharCol(`bad value`, `also bad value`))
 
 	require.True(t, vec.IsNull(0))
 	require.True(t, vec.IsNull(1))
@@ -2751,14 +1949,10 @@ func TestJsonInsertIgnoreAllRows(t *testing.T) {
 
 func TestJsonTypeIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{AllNull: true}
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`not json`, `still not json`},
-				[]bool{false, false}),
-		},
-		types.T_varchar.ToType(), newOpBuiltInJsonType().jsonType, selectList)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonType().jsonType, types.T_varchar, selectList,
+		varcharCol(`not json`, `still not json`))
 
 	require.True(t, vec.IsNull(0))
 	require.True(t, vec.IsNull(1))
@@ -2766,14 +1960,10 @@ func TestJsonTypeIgnoreAllRows(t *testing.T) {
 
 func TestJsonArrayIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{AllNull: true}
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(),
-				[]string{``, ``},
-				[]bool{false, false}),
-		},
-		types.T_json.ToType(), newOpBuiltInJsonArray().jsonArray, selectList)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonArray().jsonArray, types.T_json, selectList,
+		inputColumn(types.T_json, []string{``, ``}))
 
 	require.True(t, vec.IsNull(0))
 	require.True(t, vec.IsNull(1))
@@ -2781,17 +1971,10 @@ func TestJsonArrayIgnoreAllRows(t *testing.T) {
 
 func TestJsonObjectIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{AllNull: true}
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(),
-				[]string{``, ``},
-				[]bool{false, false}),
-			NewFunctionTestInput(types.T_int64.ToType(),
-				[]int64{1, 2},
-				[]bool{false, false}),
-		},
-		types.T_json.ToType(), newOpBuiltInJsonObject().jsonObject, selectList)
+	vec := runJSONFunction(t, proc, newOpBuiltInJsonObject().jsonObject, types.T_json, selectList,
+		inputColumn(types.T_json, []string{``, ``}), int64Col(1, 2))
 
 	require.True(t, vec.IsNull(0))
 	require.True(t, vec.IsNull(1))
@@ -2799,32 +1982,19 @@ func TestJsonObjectIgnoreAllRows(t *testing.T) {
 
 func TestJsonKeysIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{AllNull: true}
 
 	t.Run("root", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `still not json`},
-					[]bool{false, false}),
-			},
-			types.T_varchar.ToType(), JsonKeys, selectList)
+		vec := runJSONFunction(t, proc, JsonKeys, types.T_varchar, selectList, varcharCol(`not json`, `still not json`))
 
 		require.True(t, vec.IsNull(0))
 		require.True(t, vec.IsNull(1))
 	})
 
 	t.Run("with path", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `still not json`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`bad path`, `still bad path`},
-					[]bool{false, false}),
-			},
-			types.T_json.ToType(), JsonKeys, selectList)
+		vec := runJSONFunction(t, proc, JsonKeys, types.T_json, selectList,
+			varcharCol(`not json`, `still not json`), varcharCol(`bad path`, `still bad path`))
 
 		require.True(t, vec.IsNull(0))
 		require.True(t, vec.IsNull(1))
@@ -2833,14 +2003,10 @@ func TestJsonKeysIgnoreAllRows(t *testing.T) {
 
 func TestJsonPrettyIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{AllNull: true}
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`not json`, `still not json`},
-				[]bool{false, false}),
-		},
-		types.T_varchar.ToType(), JsonPretty, selectList)
+	vec := runJSONFunction(t, proc, JsonPretty, types.T_varchar, selectList,
+		varcharCol(`not json`, `still not json`))
 
 	require.True(t, vec.IsNull(0))
 	require.True(t, vec.IsNull(1))
@@ -2848,17 +2014,10 @@ func TestJsonPrettyIgnoreAllRows(t *testing.T) {
 
 func TestJsonValueIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{AllNull: true}
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`not json`, `still not json`},
-				[]bool{false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{`bad path`, `still bad path`},
-				[]bool{false, false}),
-		},
-		types.T_varchar.ToType(), JsonValue, selectList)
+	vec := runJSONFunction(t, proc, JsonValue, types.T_varchar, selectList,
+		varcharCol(`not json`, `still not json`), varcharCol(`bad path`, `still bad path`))
 
 	require.True(t, vec.IsNull(0))
 	require.True(t, vec.IsNull(1))
@@ -2870,48 +2029,29 @@ func TestJsonValid(t *testing.T) {
 
 func TestJsonFunctionsRespectSelectList(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	selectList := &FunctionSelectList{
 		AnyNull:    true,
 		SelectList: []bool{false, true},
 	}
 
 	t.Run("json_keys", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"a":1}`},
-					[]bool{false, false}),
-			},
-			types.T_json.ToType(), JsonKeys, selectList)
+		vec := runJSONFunction(t, proc, JsonKeys, types.T_json, selectList, varcharCol(`not json`, `{"a":1}`))
 
 		require.True(t, vec.IsNull(0))
 		require.Equal(t, `["a"]`, jsonVectorRowString(t, vec, 1))
 	})
 
 	t.Run("json_keys_with_path", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"a":{"b":1}}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`bad path`, `$.a`},
-					[]bool{false, false}),
-			},
-			types.T_json.ToType(), JsonKeys, selectList)
+		vec := runJSONFunction(t, proc, JsonKeys, types.T_json, selectList,
+			varcharCol(`not json`, `{"a":{"b":1}}`), varcharCol(`bad path`, `$.a`))
 
 		require.True(t, vec.IsNull(0))
 		require.Equal(t, `["b"]`, jsonVectorRowString(t, vec, 1))
 	})
 
 	t.Run("json_pretty", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"a":1}`},
-					[]bool{false, false}),
-			},
-			types.T_varchar.ToType(), JsonPretty, selectList)
+		vec := runJSONFunction(t, proc, JsonPretty, types.T_varchar, selectList, varcharCol(`not json`, `{"a":1}`))
 
 		require.True(t, vec.IsNull(0))
 		v, null := vector.GenerateFunctionStrParameter(vec).GetStrValue(1)
@@ -2920,16 +2060,8 @@ func TestJsonFunctionsRespectSelectList(t *testing.T) {
 	})
 
 	t.Run("json_value", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"a":1}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`bad path`, `$.a`},
-					[]bool{false, false}),
-			},
-			types.T_varchar.ToType(), JsonValue, selectList)
+		vec := runJSONFunction(t, proc, JsonValue, types.T_varchar, selectList,
+			varcharCol(`not json`, `{"a":1}`), varcharCol(`bad path`, `$.a`))
 
 		require.True(t, vec.IsNull(0))
 		v, null := vector.GenerateFunctionStrParameter(vec).GetStrValue(1)
@@ -2938,13 +2070,8 @@ func TestJsonFunctionsRespectSelectList(t *testing.T) {
 	})
 
 	t.Run("json_type", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"a":1}`},
-					[]bool{false, false}),
-			},
-			types.T_varchar.ToType(), newOpBuiltInJsonType().jsonType, selectList)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonType().jsonType, types.T_varchar, selectList,
+			varcharCol(`not json`, `{"a":1}`))
 
 		require.True(t, vec.IsNull(0))
 		v, null := vector.GenerateFunctionStrParameter(vec).GetStrValue(1)
@@ -2953,32 +2080,16 @@ func TestJsonFunctionsRespectSelectList(t *testing.T) {
 	})
 
 	t.Run("json_extract", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"a":1}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`bad path`, `$.a`},
-					[]bool{false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonExtract().jsonExtract, selectList)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtract, types.T_json, selectList,
+			varcharCol(`not json`, `{"a":1}`), varcharCol(`bad path`, `$.a`))
 
 		require.True(t, vec.IsNull(0))
 		require.Equal(t, `1`, jsonVectorRowString(t, vec, 1))
 	})
 
 	t.Run("json_extract_string", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"a":"x"}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`bad path`, `$.a`},
-					[]bool{false, false}),
-			},
-			types.T_varchar.ToType(), newOpBuiltInJsonExtract().jsonExtractString, selectList)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtractString, types.T_varchar, selectList,
+			varcharCol(`not json`, `{"a":"x"}`), varcharCol(`bad path`, `$.a`))
 
 		require.True(t, vec.IsNull(0))
 		v, null := vector.GenerateFunctionStrParameter(vec).GetStrValue(1)
@@ -2987,16 +2098,8 @@ func TestJsonFunctionsRespectSelectList(t *testing.T) {
 	})
 
 	t.Run("json_extract_float64", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"a":1.5}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`bad path`, `$.a`},
-					[]bool{false, false}),
-			},
-			types.T_float64.ToType(), newOpBuiltInJsonExtract().jsonExtractFloat64, selectList)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonExtract().jsonExtractFloat64, types.T_float64, selectList,
+			varcharCol(`not json`, `{"a":1.5}`), varcharCol(`bad path`, `$.a`))
 
 		require.True(t, vec.IsNull(0))
 		v, null := vector.GenerateFunctionFixedTypeParameter[float64](vec).GetValue(1)
@@ -3005,50 +2108,24 @@ func TestJsonFunctionsRespectSelectList(t *testing.T) {
 	})
 
 	t.Run("json_set", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"a":1}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`bad path`, `$.a`},
-					[]bool{false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonSet, selectList)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonSet, types.T_json, selectList,
+			varcharCol(`not json`, `{"a":1}`), varcharCol(`bad path`, `$.a`), constColumn(types.T_int64, []int64{2}))
 
 		require.True(t, vec.IsNull(0))
 		require.Equal(t, `{"a": 2}`, jsonVectorRowString(t, vec, 1))
 	})
 
 	t.Run("json_array_append", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"a":[1]}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`bad path`, `$.a`},
-					[]bool{false, false}),
-				NewFunctionTestConstInput(types.T_int64.ToType(), []int64{2}, []bool{false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonSet().buildJsonArrayAppend, selectList)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonSet().buildJsonArrayAppend, types.T_json, selectList,
+			varcharCol(`not json`, `{"a":[1]}`), varcharCol(`bad path`, `$.a`), constColumn(types.T_int64, []int64{2}))
 
 		require.True(t, vec.IsNull(0))
 		require.Equal(t, `{"a": [1, 2]}`, jsonVectorRowString(t, vec, 1))
 	})
 
 	t.Run("json_schema_valid", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"type":"number"}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `42`},
-					[]bool{false, false}),
-			},
-			types.T_bool.ToType(), JsonSchemaValid, selectList)
+		vec := runJSONFunction(t, proc, JsonSchemaValid, types.T_bool, selectList,
+			varcharCol(`not json`, `{"type":"number"}`), varcharCol(`not json`, `42`))
 
 		require.True(t, vec.IsNull(0))
 		v, null := vector.GenerateFunctionFixedTypeParameter[bool](vec).GetValue(1)
@@ -3057,57 +2134,39 @@ func TestJsonFunctionsRespectSelectList(t *testing.T) {
 	})
 
 	t.Run("json_schema_validation_report", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `{"type":"number"}`},
-					[]bool{false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{`not json`, `42`},
-					[]bool{false, false}),
-			},
-			types.T_json.ToType(), JsonSchemaValidationReport, selectList)
+		vec := runJSONFunction(t, proc, JsonSchemaValidationReport, types.T_json, selectList,
+			varcharCol(`not json`, `{"type":"number"}`), varcharCol(`not json`, `42`))
 
 		require.True(t, vec.IsNull(0))
 		require.Equal(t, `{"valid": true}`, jsonVectorRowString(t, vec, 1))
 	})
 
 	t.Run("json_array", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1, 2},
-					[]bool{false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonArray().jsonArray, selectList)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonArray().jsonArray, types.T_json, selectList, int64Col(1, 2))
 
 		require.True(t, vec.IsNull(0))
 		require.False(t, vec.IsNull(1))
 	})
 
 	t.Run("json_object", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{``, `a`},
-					[]bool{true, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1, 2},
-					[]bool{false, false}),
-			},
-			types.T_json.ToType(), newOpBuiltInJsonObject().jsonObject, selectList)
+		vec := runJSONFunction(t, proc, newOpBuiltInJsonObject().jsonObject, types.T_json, selectList,
+			inputColumn(types.T_varchar, []string{``, `a`}, 0), int64Col(1, 2))
 
 		require.True(t, vec.IsNull(0))
 		require.False(t, vec.IsNull(1))
 	})
 }
 
-func runJsonFunctionWithSelectList(t *testing.T, proc *process.Process, inputs []FunctionTestInput, retType types.Type, fn fEvalFn, selectList *FunctionSelectList) *vector.Vector {
+func runJSONFunction(t *testing.T, proc *process.Process, fn fEvalFn, oid types.T, selected *FunctionSelectList, inputs ...FunctionTestInput) *vector.Vector {
 	t.Helper()
-	fcTC := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(retType, false, nil, nil), fn)
-	require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
-	require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, selectList))
-	return fcTC.result.GetResultVector()
+	fc := NewFunctionTestCase(proc, inputs, FunctionTestResult{typ: oid.ToType()}, fn)
+	t.Cleanup(fc.Free)
+	require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+	require.NoError(t, fn(fc.parameters, fc.result, proc, fc.fnLength, selected))
+	out := fc.GetResultVectorDirectly()
+	require.Equal(t, fc.fnLength, out.Length())
+	require.Equal(t, oid, out.GetType().Oid)
+	return out
 }
 
 func mustJsonBinaryString(t *testing.T, raw string) string {

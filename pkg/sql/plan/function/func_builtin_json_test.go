@@ -66,28 +66,30 @@ func TestJsonLengthCheckFn(t *testing.T) {
 
 func TestJsonLengthOperator(t *testing.T) {
 	text := func(value string) FunctionTestInput {
-		return NewFunctionTestInput(types.T_varchar.ToType(), []string{value}, nil)
+		return varcharCol(value)
 	}
 	length := func(n int64) FunctionTestResult {
-		return NewFunctionTestResult(types.T_int64.ToType(), false, []int64{n}, nil)
+		return wantColumn(types.T_int64, []int64{n})
 	}
-	null := NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true})
-	sqlNull := NewFunctionTestInput(types.T_varchar.ToType(), []string{""}, []bool{true})
-	runFunctionCases(t, jsonLength, []tcTemp{
-		{info: "object", inputs: []FunctionTestInput{text(`{"a":1,"b":2}`)}, expect: length(2)},
-		{info: "empty object", inputs: []FunctionTestInput{text(`{}`)}, expect: length(0)},
-		{info: "array", inputs: []FunctionTestInput{text(`[1,2,3]`)}, expect: length(3)},
-		{info: "empty array", inputs: []FunctionTestInput{text(`[]`)}, expect: length(0)},
-		{info: "string", inputs: []FunctionTestInput{text(`"hello"`)}, expect: length(1)},
-		{info: "number", inputs: []FunctionTestInput{text("42")}, expect: length(1)},
-		{info: "true", inputs: []FunctionTestInput{text("true")}, expect: length(1)},
-		{info: "false", inputs: []FunctionTestInput{text("false")}, expect: length(1)},
-		{info: "JSON null", inputs: []FunctionTestInput{text("null")}, expect: null},
-		{info: "SQL NULL", inputs: []FunctionTestInput{sqlNull}, expect: null},
-		{info: "path", inputs: []FunctionTestInput{text(`{"a":{"b":[1,2,3]}}`), text("$.a.b")}, expect: length(3)},
-		{info: "missing path", inputs: []FunctionTestInput{text(`{"a":1}`), text("$.x")}, expect: null},
-		{info: "invalid document", inputs: []FunctionTestInput{text("not-json")}, expect: NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil)},
-		{info: "wildcard", inputs: []FunctionTestInput{text(`{"a":{"x":1,"y":2}}`), text("$.a.*")}, expect: length(2)},
+	null := wantColumn(types.T_int64, []int64{0}, 0)
+	sqlNull := inputColumn(types.T_varchar, []string{""}, 0)
+	runFunctionCases(t, jsonLength, []functionCase{
+		newFunctionCase("object", length(2), text(`{"a":1,"b":2}`)),
+		newFunctionCase("empty object", length(0), text(`{}`)),
+		newFunctionCase("array", length(3), text(`[1,2,3]`)),
+		newFunctionCase("empty array", length(0), text(`[]`)),
+		newFunctionCase("string", length(1), text(`"hello"`)),
+		newFunctionCase("number", length(1), text("42")),
+		newFunctionCase("true", length(1), text("true")),
+		newFunctionCase("false", length(1), text("false")),
+		newFunctionCase("JSON null", null, text("null")),
+		newFunctionCase("SQL NULL", null, sqlNull),
+		newFunctionCase("path", length(3), text(`{"a":{"b":[1,2,3]}}`), text("$.a.b")),
+		newFunctionCase("missing path", null, text(`{"a":1}`), text("$.x")),
+		newFunctionCase("invalid document",
+			NewFunctionTestResult(types.T_int64.ToType(), true, nil, nil),
+			text("not-json")),
+		newFunctionCase("wildcard", length(2), text(`{"a":{"x":1,"y":2}}`), text("$.a.*")),
 	})
 }
 
@@ -410,9 +412,7 @@ func TestJSONStringScalar(t *testing.T) {
 	}
 	input := NewFunctionTestInput(types.T_varchar.ToType(), values, nulls)
 	want := NewFunctionTestResult(types.T_json.ToType(), false, encoded, nulls)
-	tc := NewFunctionTestCase(proc, []FunctionTestInput{input}, want, jsonStringScalar)
-	ok, info := tc.RunAndFree()
-	require.True(t, ok, info)
+	requireFunction(t, proc, jsonStringScalar, want, input)
 }
 
 func TestJSONStringScalarOverloads(t *testing.T) {

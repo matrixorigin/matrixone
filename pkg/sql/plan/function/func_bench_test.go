@@ -22,7 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func dateFormatCases(t testing.TB) []tcTemp {
+func dateFormatCases(t testing.TB) []functionCase {
 	t.Helper()
 	parse := func(value string) types.Datetime {
 		dt, err := types.ParseDatetime(value, 6)
@@ -56,7 +56,7 @@ func dateFormatCases(t testing.TB) []tcTemp {
 		}},
 	}
 	tp := types.T_varchar.ToType()
-	cases := make([]tcTemp, len(formats))
+	cases := make([]functionCase, len(formats))
 	for i, tc := range formats {
 		dates := [...]types.Datetime{
 			parse("2010-01-07 23:12:34.12345"), parse("2012-12-21 23:12:34.123456"),
@@ -68,14 +68,9 @@ func dateFormatCases(t testing.TB) []tcTemp {
 			values[j] = dates[j%len(dates)]
 			want[j] = tc.want[j%len(tc.want)]
 		}
-		cases[i] = tcTemp{
-			info: tc.name,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_datetime.ToType(), values, nil),
-				NewFunctionTestConstInput(tp, []string{tc.format}, nil),
-			},
-			expect: NewFunctionTestResult(tp, false, want, nil),
-		}
+		cases[i] = newFunctionCase(tc.name, NewFunctionTestResult(tp, false, want, nil),
+			NewFunctionTestInput(types.T_datetime.ToType(), values, nil),
+			NewFunctionTestConstInput(tp, []string{tc.format}, nil))
 	}
 	return cases
 }

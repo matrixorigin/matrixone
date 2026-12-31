@@ -15,13 +15,11 @@
 package function
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func Test_getSubstring(t *testing.T) {
@@ -63,183 +61,54 @@ func Test_getSubstring(t *testing.T) {
 	}
 }
 
-func initLocateTestCase() []tcTemp {
-	return []tcTemp{
-		{
-			info: "2",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"ghi"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefghijklmn"},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{7},
-				[]bool{false}),
-		},
-		{
-			info: "2",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"gxhi"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefghijklmn"},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0},
-				[]bool{false}),
-		},
-		{
-			info: "3",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"ghi"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefghijklmn"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0},
-				[]bool{false}),
-		},
-		{
-			info: "3",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"ghi"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefghijklmn"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{1},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{7},
-				[]bool{false}),
-		},
-		{
-			info: "3",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"ghi"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefghijklmn"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{6},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{7},
-				[]bool{false}),
-		},
-		{
-			info: "3",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"ghi"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefghijklmn"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-6},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0},
-				[]bool{false}),
-		},
-		{
-			info: "3",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"ghi"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefghijklmn"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{8},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0},
-				[]bool{false}),
-		},
-		{
-			info: "3",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"xxx"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefghijklmn"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{8},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0},
-				[]bool{false}),
-		},
-		{
-			info: "3",
-			typ:  types.T_varchar,
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefghijklmn"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"abcdefghijklmn"},
-					[]bool{false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0},
-					[]bool{false}),
-			},
-			expect: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{0},
-				[]bool{false}),
-		},
+func initLocateTestCase() []functionCase {
+	return []functionCase{
+		newFunctionCase("2", wantColumn(types.T_int64, []int64{7}), varcharCol("ghi"), varcharCol("abcdefghijklmn")),
+		newFunctionCase("2", wantColumn(types.T_int64, []int64{0}), varcharCol("gxhi"), varcharCol("abcdefghijklmn")),
+		newFunctionCase("3", wantColumn(types.T_int64, []int64{0}),
+			varcharCol("ghi"),
+			varcharCol("abcdefghijklmn"),
+			int64Col(0)),
+		newFunctionCase("3", wantColumn(types.T_int64, []int64{7}),
+			varcharCol("ghi"),
+			varcharCol("abcdefghijklmn"),
+			int64Col(1)),
+		newFunctionCase("3", wantColumn(types.T_int64, []int64{7}),
+			varcharCol("ghi"),
+			varcharCol("abcdefghijklmn"),
+			int64Col(6)),
+		newFunctionCase("3", wantColumn(types.T_int64, []int64{0}),
+			varcharCol("ghi"),
+			varcharCol("abcdefghijklmn"),
+			int64Col(-6)),
+		newFunctionCase("3", wantColumn(types.T_int64, []int64{0}),
+			varcharCol("ghi"),
+			varcharCol("abcdefghijklmn"),
+			int64Col(8)),
+		newFunctionCase("3", wantColumn(types.T_int64, []int64{0}),
+			varcharCol("xxx"),
+			varcharCol("abcdefghijklmn"),
+			int64Col(8)),
+		newFunctionCase("3", wantColumn(types.T_int64, []int64{0}),
+			varcharCol("abcdefghijklmn"),
+			varcharCol("abcdefghijklmn"),
+			int64Col(0)),
 	}
 }
 
 func TestLocate(t *testing.T) {
 	testCases := initLocateTestCase()
 
-	// do the test work.
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
-		var fcTC FunctionTestCase
-		switch tc.info {
-		case "2":
-			fcTC = NewFunctionTestCase(proc,
-				tc.inputs, tc.expect, buildInLocate2Args)
-		case "3":
-			fcTC = NewFunctionTestCase(proc,
-				tc.inputs, tc.expect, buildInLocate3Args)
+		switch len(tc.inputs) {
+		case 2:
+			tc.check(t, proc, buildInLocate2Args)
+		case 3:
+			tc.check(t, proc, buildInLocate3Args)
+		default:
+			t.Fatalf("%s: unexpected argument count %d", tc.info, len(tc.inputs))
 		}
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
 	}
 }

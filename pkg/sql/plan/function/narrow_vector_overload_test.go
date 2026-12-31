@@ -29,7 +29,7 @@ import (
 // The vector builtins gained vecbf16/vecf16/vecint8/vecuint8 overloads. Each
 // overload contributes two closures to the registration table in
 // list_builtIn.go — retType(...) and newOp(...) — and NEITHER is reached by the
-// usual tcTemp harness, which hands the execute function to NewFunctionTestCase
+// usual functionCase harness, which hands the execute function to NewFunctionTestCase
 // directly and so never consults the table at all.
 //
 // Going through GetFunctionByName -> RunFunctionDirectly is what exercises the

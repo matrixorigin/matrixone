@@ -180,6 +180,7 @@ func TestJsonDepthRejectsEmptyTypedPayloadWithoutPanic(t *testing.T) {
 
 func TestJsonDepthPreparedProvenanceAndSelectList(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 
 	input := vector.NewVec(types.T_varchar.ToType())
 	defer input.Free(proc.Mp())
@@ -225,11 +226,9 @@ func TestJsonDepthPreparedProvenanceAndSelectList(t *testing.T) {
 	_, isNull = vector.GenerateFunctionFixedTypeParameter[int64](result.GetResultVector()).GetValue(0)
 	require.True(t, isNull)
 
-	vec := runJsonFunctionWithSelectList(t, proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`not-json`, `{"a":[1]}`}, nil),
-		}, types.T_int64.ToType(), JsonDepth,
-		&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+	vec := runJSONFunction(t, proc, JsonDepth, types.T_int64,
+		&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}},
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`not-json`, `{"a":[1]}`}, nil))
 	require.True(t, vec.IsNull(0))
 	value, isNull = vector.GenerateFunctionFixedTypeParameter[int64](vec).GetValue(1)
 	require.False(t, isNull)

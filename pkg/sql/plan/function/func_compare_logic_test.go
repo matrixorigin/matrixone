@@ -19,416 +19,141 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/stretchr/testify/require"
 )
 
 // Test_NotFn tests logical NOT operation
 func Test_NotFn(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select NOT bool_col",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bool.ToType(),
-					[]bool{true, false, true, false}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, true, false, true}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, notFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test with NULL values
-	{
-		tc := tcTemp{
-			info: "select NOT bool_col with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_bool.ToType(),
-					[]bool{true, false, false}, []bool{false, false, true}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, true, false}, []bool{false, false, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, notFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, notFn, []functionCase{
+		newFunctionCase("select NOT bool_col",
+			wantColumn(types.T_bool, []bool{false, true, false, true}),
+			inputColumn(types.T_bool, []bool{true, false, true, false})),
+		newFunctionCase("select NOT bool_col with NULL",
+			wantColumn(types.T_bool, []bool{false, true, false}, 2),
+			inputColumn(types.T_bool, []bool{true, false, false}, 2)),
+	})
 }
 
 // Test_EqualFn tests equality comparison
 func Test_EqualFn(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	// Test int64 equality
-	{
-		tc := tcTemp{
-			info: "select int64_col1 = int64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 30, 40, 50}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 25, 30, 35, 50}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true, false, true}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, equalFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float64 equality
-	{
-		tc := tcTemp{
-			info: "select float64_col1 = float64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.0, 2.5, 3.0, 0.0}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.0, 2.0, 3.0, 0.0}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true, true}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, equalFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test string equality
-	{
-		tc := tcTemp{
-			info: "select varchar_col1 = varchar_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello", "world", "test", "abc"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello", "WORLD", "test", "xyz"}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true, false}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, equalFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test with NULL values
-	{
-		tc := tcTemp{
-			info: "select int64_col1 = int64_col2 with NULL",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 0}, []bool{false, false, true}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 0, 30}, []bool{false, true, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false}, []bool{false, true, true}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, equalFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, equalFn, []functionCase{
+		newFunctionCase("select int64_col1 = int64_col2",
+			wantColumn(types.T_bool, []bool{true, false, true, false, true}),
+			int64Col(10, 20, 30, 40, 50),
+			int64Col(10, 25, 30, 35, 50)),
+		newFunctionCase("select float64_col1 = float64_col2",
+			wantColumn(types.T_bool, []bool{true, false, true, true}),
+			inputColumn(types.T_float64, []float64{1.0, 2.5, 3.0, 0.0}),
+			inputColumn(types.T_float64, []float64{1.0, 2.0, 3.0, 0.0})),
+		newFunctionCase("select varchar_col1 = varchar_col2",
+			wantColumn(types.T_bool, []bool{true, false, true, false}),
+			varcharCol("hello", "world", "test", "abc"),
+			varcharCol("hello", "WORLD", "test", "xyz")),
+		newFunctionCase("select int64_col1 = int64_col2 with NULL",
+			wantColumn(types.T_bool, []bool{true, false, false}, 1, 2),
+			inputColumn(types.T_int64, []int64{10, 20, 0}, 2),
+			inputColumn(types.T_int64, []int64{10, 0, 30}, 1)),
+	})
 }
 
 // Test_NotEqualFn tests inequality comparison
 func Test_NotEqualFn(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int64_col1 != int64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 30, 40}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 25, 30, 35}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, true, false, true}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, notEqualFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test string inequality
-	{
-		tc := tcTemp{
-			info: "select varchar_col1 != varchar_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello", "world", "test"}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"hello", "WORLD", "test"}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, true, false}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, notEqualFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, notEqualFn, []functionCase{
+		newFunctionCase("select int64_col1 != int64_col2",
+			wantColumn(types.T_bool, []bool{false, true, false, true}),
+			int64Col(10, 20, 30, 40),
+			int64Col(10, 25, 30, 35)),
+		newFunctionCase("select varchar_col1 != varchar_col2",
+			wantColumn(types.T_bool, []bool{false, true, false}),
+			varcharCol("hello", "world", "test"),
+			varcharCol("hello", "WORLD", "test")),
+	})
 }
 
 // Test_GreatThanFn tests greater than comparison
 func Test_GreatThanFn(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int64_col1 > int64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 30, 40, 50}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, 20, 35, 30, 60}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, true, false}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, greatThanFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float64 greater than
-	{
-		tc := tcTemp{
-			info: "select float64_col1 > float64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.5, 2.5, 3.0, 4.5}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.0, 2.5, 3.5, 4.0}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, true}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, greatThanFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test string greater than (lexicographic)
-	{
-		tc := tcTemp{
-			info: "select varchar_col1 > varchar_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"b", "a", "z", "abc"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"a", "b", "y", "abd"}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true, false}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, greatThanFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, greatThanFn, []functionCase{
+		newFunctionCase("select int64_col1 > int64_col2",
+			wantColumn(types.T_bool, []bool{true, false, false, true, false}),
+			int64Col(10, 20, 30, 40, 50),
+			int64Col(5, 20, 35, 30, 60)),
+		newFunctionCase("select float64_col1 > float64_col2",
+			wantColumn(types.T_bool, []bool{true, false, false, true}),
+			inputColumn(types.T_float64, []float64{1.5, 2.5, 3.0, 4.5}),
+			inputColumn(types.T_float64, []float64{1.0, 2.5, 3.5, 4.0})),
+		newFunctionCase("select varchar_col1 > varchar_col2",
+			wantColumn(types.T_bool, []bool{true, false, true, false}),
+			varcharCol("b", "a", "z", "abc"),
+			varcharCol("a", "b", "y", "abd")),
+	})
 }
 
 // Test_GreatEqualFn tests greater than or equal comparison
 func Test_GreatEqualFn(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int64_col1 >= int64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 30, 40, 50}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{5, 20, 35, 30, 60}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, false, true, false}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, greatEqualFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float64 greater equal
-	{
-		tc := tcTemp{
-			info: "select float64_col1 >= float64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.5, 2.5, 3.0, 4.5}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.0, 2.5, 3.5, 4.0}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, false, true}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, greatEqualFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, greatEqualFn, []functionCase{
+		newFunctionCase("select int64_col1 >= int64_col2",
+			wantColumn(types.T_bool, []bool{true, true, false, true, false}),
+			int64Col(10, 20, 30, 40, 50),
+			int64Col(5, 20, 35, 30, 60)),
+		newFunctionCase("select float64_col1 >= float64_col2",
+			wantColumn(types.T_bool, []bool{true, true, false, true}),
+			inputColumn(types.T_float64, []float64{1.5, 2.5, 3.0, 4.5}),
+			inputColumn(types.T_float64, []float64{1.0, 2.5, 3.5, 4.0})),
+	})
 }
 
 // Test_LessThanFn tests less than comparison
 func Test_LessThanFn(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int64_col1 < int64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 30, 40, 50}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{15, 20, 25, 50, 40}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, true, false}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, lessThanFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float64 less than
-	{
-		tc := tcTemp{
-			info: "select float64_col1 < float64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.0, 2.5, 3.5, 4.0}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.5, 2.5, 3.0, 4.5}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false, true}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, lessThanFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test string less than
-	{
-		tc := tcTemp{
-			info: "select varchar_col1 < varchar_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"a", "b", "y", "abd"}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"b", "a", "z", "abc"}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true, false}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, lessThanFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, lessThanFn, []functionCase{
+		newFunctionCase("select int64_col1 < int64_col2",
+			wantColumn(types.T_bool, []bool{true, false, false, true, false}),
+			int64Col(10, 20, 30, 40, 50),
+			int64Col(15, 20, 25, 50, 40)),
+		newFunctionCase("select float64_col1 < float64_col2",
+			wantColumn(types.T_bool, []bool{true, false, false, true}),
+			inputColumn(types.T_float64, []float64{1.0, 2.5, 3.5, 4.0}),
+			inputColumn(types.T_float64, []float64{1.5, 2.5, 3.0, 4.5})),
+		newFunctionCase("select varchar_col1 < varchar_col2",
+			wantColumn(types.T_bool, []bool{true, false, true, false}),
+			varcharCol("a", "b", "y", "abd"),
+			varcharCol("b", "a", "z", "abc")),
+	})
 }
 
 // Test_LessEqualFn tests less than or equal comparison
 func Test_LessEqualFn(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		tc := tcTemp{
-			info: "select int64_col1 <= int64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{10, 20, 30, 40, 50}, []bool{false, false, false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{15, 20, 25, 50, 40}, []bool{false, false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, false, true, false}, []bool{false, false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, lessEqualFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
-
-	// Test float64 less equal
-	{
-		tc := tcTemp{
-			info: "select float64_col1 <= float64_col2",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.0, 2.5, 3.5, 4.0}, []bool{false, false, false, false}),
-				NewFunctionTestInput(types.T_float64.ToType(),
-					[]float64{1.5, 2.5, 3.0, 4.5}, []bool{false, false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, true, false, true}, []bool{false, false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, lessEqualFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	runFunctionCases(t, lessEqualFn, []functionCase{
+		newFunctionCase("select int64_col1 <= int64_col2",
+			wantColumn(types.T_bool, []bool{true, true, false, true, false}),
+			int64Col(10, 20, 30, 40, 50),
+			int64Col(15, 20, 25, 50, 40)),
+		newFunctionCase("select float64_col1 <= float64_col2",
+			wantColumn(types.T_bool, []bool{true, true, false, true}),
+			inputColumn(types.T_float64, []float64{1.0, 2.5, 3.5, 4.0}),
+			inputColumn(types.T_float64, []float64{1.5, 2.5, 3.0, 4.5})),
+	})
 }
 
 // Test_CompareEdgeCases tests edge cases for comparison operations
 func Test_CompareEdgeCases(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Test comparing zeros
-	{
-		tc := tcTemp{
-			info: "compare zeros",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0, 0, 0}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{0, 1, -1}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, equalFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, equalFn, wantColumn(types.T_bool, []bool{true, false, false}),
+		int64Col(0, 0, 0),
+		int64Col(0, 1, -1))
 
 	// Test comparing negative numbers
-	{
-		tc := tcTemp{
-			info: "compare negative numbers",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_int64.ToType(),
-					// -10 < -5 is true, -20 < -20 is false, -30 < -40 is false
-					[]int64{-10, -20, -30}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_int64.ToType(),
-					[]int64{-5, -20, -40}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, lessThanFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, lessThanFn, wantColumn(types.T_bool, []bool{true, false, false}),
+		NewFunctionTestInput(types.T_int64.ToType(),
+			// -10 < -5 is true, -20 < -20 is false, -30 < -40 is false
+			[]int64{-10, -20, -30}, []bool{false, false, false}),
+		int64Col(-5, -20, -40))
 
 	// Test empty strings
-	{
-		tc := tcTemp{
-			info: "compare empty strings",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"", "a", ""}, []bool{false, false, false}),
-				NewFunctionTestInput(types.T_varchar.ToType(),
-					[]string{"", "", "b"}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, equalFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, equalFn, wantColumn(types.T_bool, []bool{true, false, false}),
+		varcharCol("", "a", ""),
+		varcharCol("", "", "b"))
 }
 
 // Test_Float32WithScaleComparison tests float(M,D) comparison with scale handling.
@@ -437,6 +162,7 @@ func Test_CompareEdgeCases(t *testing.T) {
 // comparison results.
 func Test_Float32WithScaleComparison(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// Create float(5,2) type - 5 total digits, 2 decimal places
 	float32WithScale := types.T_float32.ToType()
@@ -447,136 +173,56 @@ func Test_Float32WithScaleComparison(t *testing.T) {
 	// In float32, 90.01 is stored as ~90.01000213, but with scale=2,
 	// comparison should round both operands to 2 decimal places.
 	{
-		tc := tcTemp{
+		tc := functionCase{
 			info: "float(5,2) greater than comparison: 90.01 > 90.01 should be false",
 			inputs: []FunctionTestInput{
 				// These values, when stored as float32, become slightly > 90.01
 				// but should be treated as 90.01 when scale=2
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.01, 90.02}, []bool{false, false, false}),
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.02, 90.01}, []bool{false, false, false}),
+				NewFunctionTestInput(float32WithScale, []float32{90.01, 90.01, 90.02}, nil),
+				NewFunctionTestInput(float32WithScale, []float32{90.01, 90.02, 90.01}, nil),
 			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, true}, []bool{false, false, false}),
+			expect: wantColumn(types.T_bool, []bool{false, false, true}),
 		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, greatThanFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
+		tc.check(t, proc, greatThanFn)
 	}
 
 	// Test equality with scale
-	{
-		tc := tcTemp{
-			info: "float(5,2) equality: 90.01 == 90.01 should be true",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.01, 90.02}, []bool{false, false, false}),
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.02, 90.02}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, equalFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, equalFn, wantColumn(types.T_bool, []bool{true, false, true}),
+		NewFunctionTestInput(float32WithScale, []float32{90.01, 90.01, 90.02}, nil),
+		NewFunctionTestInput(float32WithScale, []float32{90.01, 90.02, 90.02}, nil))
 
 	// Test less than with scale
-	{
-		tc := tcTemp{
-			info: "float(5,2) less than: 90.01 < 90.01 should be false",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.01, 90.02}, []bool{false, false, false}),
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.02, 90.01}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, true, false}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, lessThanFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, lessThanFn, wantColumn(types.T_bool, []bool{false, true, false}),
+		NewFunctionTestInput(float32WithScale, []float32{90.01, 90.01, 90.02}, nil),
+		NewFunctionTestInput(float32WithScale, []float32{90.01, 90.02, 90.01}, nil))
 
 	// Test not equal with scale
-	{
-		tc := tcTemp{
-			info: "float(5,2) not equal: 90.01 != 90.01 should be false",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.01, 90.02}, []bool{false, false, false}),
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.02, 90.02}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, true, false}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, notEqualFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, notEqualFn, wantColumn(types.T_bool, []bool{false, true, false}),
+		NewFunctionTestInput(float32WithScale, []float32{90.01, 90.01, 90.02}, nil),
+		NewFunctionTestInput(float32WithScale, []float32{90.01, 90.02, 90.02}, nil))
 
 	// Test greater equal with scale
-	{
-		tc := tcTemp{
-			info: "float(5,2) greater equal: 90.01 >= 90.01 should be true",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.01, 90.00}, []bool{false, false, false}),
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.02, 90.01}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, greatEqualFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, greatEqualFn,
+		wantColumn(types.T_bool, []bool{true, false, false}),
+		NewFunctionTestInput(float32WithScale, []float32{90.01, 90.01, 90.00}, nil),
+		NewFunctionTestInput(float32WithScale, []float32{90.01, 90.02, 90.01}, nil))
 
 	// Test less equal with scale
-	{
-		tc := tcTemp{
-			info: "float(5,2) less equal: 90.01 <= 90.01 should be true",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.02, 90.00}, []bool{false, false, false}),
-				NewFunctionTestInput(float32WithScale,
-					[]float32{90.01, 90.01, 90.01}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, true}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, lessEqualFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, lessEqualFn, wantColumn(types.T_bool, []bool{true, false, true}),
+		NewFunctionTestInput(float32WithScale, []float32{90.01, 90.02, 90.00}, nil),
+		NewFunctionTestInput(float32WithScale, []float32{90.01, 90.01, 90.01}, nil))
 
 	// Test without scale (scale=0) - should use direct comparison
 	float32NoScale := types.T_float32.ToType()
-	{
-		tc := tcTemp{
-			info: "float32 without scale: direct comparison",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(float32NoScale,
-					[]float32{1.0, 2.0, 3.0}, []bool{false, false, false}),
-				NewFunctionTestInput(float32NoScale,
-					[]float32{1.0, 3.0, 2.0}, []bool{false, false, false}),
-			},
-			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{false, false, true}, []bool{false, false, false}),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, greatThanFn)
-		succeed, info := tcc.Run()
-		require.True(t, succeed, tc.info, info)
-	}
+	requireFunction(t, proc, greatThanFn,
+		wantColumn(types.T_bool, []bool{false, false, true}),
+		NewFunctionTestInput(float32NoScale, []float32{1.0, 2.0, 3.0}, nil),
+		NewFunctionTestInput(float32NoScale, []float32{1.0, 3.0, 2.0}, nil))
 }
 
 func TestFloat32MixedScaleComparisonContract(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	leftType := types.T_float32.ToType()
 	leftType.Scale = 2
 	rightType := types.T_float32.ToType()
@@ -600,14 +246,9 @@ func TestFloat32MixedScaleComparisonContract(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			tc := NewFunctionTestCase(
-				proc,
-				inputs,
+			requireFunction(t, proc, test.fn,
 				NewFunctionTestResult(types.T_bool.ToType(), false, test.want, nil),
-				test.fn,
-			)
-			ok, errInfo := tc.Run()
-			require.True(t, ok, errInfo)
+				inputs...)
 		})
 	}
 }
