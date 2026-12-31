@@ -16,6 +16,7 @@ package fulltext2
 
 import (
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/stretchr/testify/require"
@@ -73,8 +74,27 @@ func TestQueryTracePaths(t *testing.T) {
 }
 
 func TestQueryTraceIsolation(t *testing.T) {
+	const waitTimeout = 5 * time.Second
+
 	s := loadedSearch(t)
-	defer s.Destroy()
+	workerDone := make(chan struct{})
+	workerErr := make(chan error, 1)
+	var workerStarted, workerJoined bool
+	// Cleanup owns bounded worker join before destroying shared segment storage.
+	t.Cleanup(func() {
+		if workerStarted && !workerJoined {
+			select {
+			case <-workerDone:
+				workerJoined = true
+			case <-time.After(waitTimeout):
+				t.Errorf("background query worker did not exit during cleanup")
+			}
+		}
+		if !workerStarted || workerJoined {
+			s.Destroy()
+		}
+	})
+
 	tail := NewBuilder("tail", s.idx.segments[0].PkType)
 	feed(t, tail, int64(4), "quick", "fox")
 	s.idx = NewIndex([]*Segment{s.idx.segments[0], loadedSeg(t, tail)}, nil)
@@ -82,19 +102,30 @@ func TestQueryTraceIsolation(t *testing.T) {
 	a, b := s.queryIndex(rt), s.queryIndex(rt)
 	a.startTrace(rt, 0)
 	b.startTrace(rt, 0)
-	done := make(chan error, 1)
+
+	workerStarted = true
 	go func() {
+		defer close(workerDone)
 		_, err := a.SearchQuery([]byte("fox"), true, ParserDefault, BM25, 2, nil)
-		done <- err
+		workerErr <- err
 	}()
-	_, err := b.SearchQuery([]byte("qui*"), true, ParserDefault, TfIdf, 2, nil)
-	require.NoError(t, err)
-	require.NoError(t, <-done)
+	_, errB := b.SearchQuery([]byte("qui*"), true, ParserDefault, TfIdf, 2, nil)
+	var errA error
+	select {
+	case <-workerDone:
+		workerJoined = true
+		errA = <-workerErr
+	case <-time.After(waitTimeout):
+		t.Fatal("background query did not finish before timeout")
+	}
+	require.NoError(t, errB)
+	require.NoError(t, errA)
 	require.Zero(t, a.trace.prefix.Load())
 	require.Equal(t, int64(2), b.trace.prefix.Load())
 	require.Equal(t, 2, a.trace.segments)
 	require.Equal(t, int64(3), a.trace.docs.Load())
 	require.Nil(t, s.idx.segments[0].trace)
+	require.Nil(t, s.idx.segments[1].trace)
 }
 
 func TestQueryTraceSkip(t *testing.T) {

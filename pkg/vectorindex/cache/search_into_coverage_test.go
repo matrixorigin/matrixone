@@ -90,6 +90,8 @@ type countedGeneration struct {
 	MockSearch
 	loads, frees     atomic.Int32
 	entered, release chan struct{}
+	enteredOnce      sync.Once
+	releaseOnce      sync.Once
 }
 
 func (g *countedGeneration) Load(*sqlexec.SqlProcess) error {
@@ -101,43 +103,104 @@ func (g *countedGeneration) Destroy() {
 	g.frees.Add(1)
 }
 
+func (g *countedGeneration) releaseSearch() {
+	if g.release != nil {
+		g.releaseOnce.Do(func() { close(g.release) })
+	}
+}
+
 func (g *countedGeneration) SearchInto(_ *sqlexec.SqlProcess, query any, _ vectorindex.RuntimeConfig, _ *vectorindex.SearchOutput) error {
 	if query != nil && g.entered != nil {
-		close(g.entered)
+		g.enteredOnce.Do(func() { close(g.entered) })
 		<-g.release
 	}
 	return nil
 }
 
 func TestHotSearchIntoEvictReload(t *testing.T) {
+	const waitTimeout = 5 * time.Second
+
 	c := NewVectorIndexCache()
-	defer c.Destroy()
 	old := &countedGeneration{entered: make(chan struct{}), release: make(chan struct{})}
 	next := &countedGeneration{}
+
+	searchDone := make(chan struct{})
+	searchErr := make(chan error, 1)
+	removeDone := make(chan struct{})
+	var searchStarted, searchJoined bool
+	var removeStarted, removeJoined bool
+
+	// Release the search barrier and join started workers under a bounded deadline
+	// before destroying the cache, including on early fatal test exits.
+	t.Cleanup(func() {
+		old.releaseSearch()
+		if searchStarted && !searchJoined {
+			select {
+			case <-searchDone:
+				searchJoined = true
+			case <-time.After(waitTimeout):
+				t.Errorf("in-flight hot SearchInto worker did not exit during cleanup")
+			}
+		}
+		if removeStarted && !removeJoined {
+			select {
+			case <-removeDone:
+				removeJoined = true
+			case <-time.After(waitTimeout):
+				t.Errorf("concurrent cache Remove worker did not exit during cleanup")
+			}
+		}
+		if (!searchStarted || searchJoined) && (!removeStarted || removeJoined) {
+			c.Destroy()
+		}
+	})
+
 	search := func(g *countedGeneration, query any) error {
 		return c.SearchInto(nil, "hot", g, query, vectorindex.RuntimeConfig{}, &vectorindex.SearchOutput{})
 	}
 	require.NoError(t, search(old, nil))
-	done := make(chan error, 1)
-	go func() { done <- search(next, true) }()
+
+	searchStarted = true
+	go func() {
+		defer close(searchDone)
+		searchErr <- search(next, true)
+	}()
 	select {
 	case <-old.entered:
-	case <-time.After(5 * time.Second):
+	case <-searchDone:
+		searchJoined = true
+		t.Fatalf("hot search exited before entering cached generation: %v", <-searchErr)
+	case <-time.After(waitTimeout):
 		t.Fatal("hot search did not use cached generation")
 	}
-	removed := make(chan struct{})
+
+	removeStarted = true
 	go func() {
+		defer close(removeDone)
 		c.Remove("hot")
-		close(removed)
 	}()
 	detached := assert.Eventually(t, func() bool {
 		_, ok := c.IndexMap.Load("hot")
 		return !ok
-	}, 5*time.Second, time.Millisecond)
+	}, waitTimeout, time.Millisecond)
 	assert.Zero(t, old.frees.Load())
-	close(old.release)
-	require.NoError(t, <-done)
-	<-removed
+
+	old.releaseSearch()
+	var err error
+	select {
+	case <-searchDone:
+		searchJoined = true
+		err = <-searchErr
+	case <-time.After(waitTimeout):
+		t.Fatal("in-flight hot SearchInto did not finish after release")
+	}
+	select {
+	case <-removeDone:
+		removeJoined = true
+	case <-time.After(waitTimeout):
+		t.Fatal("concurrent cache Remove did not finish after search release")
+	}
+	require.NoError(t, err)
 	require.True(t, detached)
 	require.NoError(t, search(next, nil))
 	c.Remove("hot")
