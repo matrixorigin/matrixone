@@ -2729,9 +2729,9 @@ func TestPreparedSetTextTimeCastRuntimeSource(t *testing.T) {
 		param ParamValue
 		want  types.Time
 	}{
-		{"integer", sqlIntParam(101112), types.TimeFromClock(false, 10, 11, 12, 0)},
-		{"long text", ParamValue{Value: "20240229123456", SourceType: types.T_varchar.ToType(), HasSourceType: true}, types.TimeFromClock(false, 12, 34, 56, 0)},
-		{"integer again", sqlIntParam(101112), types.TimeFromClock(false, 10, 11, 12, 0)},
+		{"integer", ParamValue{Value: "101112", RuntimeType: types.T_int64.ToType(), HasRuntimeType: true, IsBinaryProtocol: true}, types.TimeFromClock(false, 10, 11, 12, 0)},
+		{"long text", ParamValue{Value: "20240229123456", IsBinaryProtocol: true}, types.TimeFromClock(false, 12, 34, 56, 0)},
+		{"integer again", ParamValue{Value: "101112", RuntimeType: types.T_int64.ToType(), HasRuntimeType: true, IsBinaryProtocol: true}, types.TimeFromClock(false, 10, 11, 12, 0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(t.Context(), template, []any{tc.param})
