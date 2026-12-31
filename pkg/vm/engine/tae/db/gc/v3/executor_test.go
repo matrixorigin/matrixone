@@ -30,6 +30,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -323,6 +325,127 @@ func (r *gcObjectReader) Read(_ context.Context, _ []string, _ *plan.Expr, mp *m
 	bat.SetRowCount(len(r.objects))
 	r.objects = nil
 	return false, nil
+}
+
+// Read one row per batch so the coarse scan cannot reorder records from
+// successive checkpoints or assume that aliases occupy the same batch.
+type gcHistoryReader []ObjectEntry
+
+func (r *gcHistoryReader) Close() error { return nil }
+
+func (r *gcHistoryReader) Read(_ context.Context, _ []string, _ *plan.Expr, mp *mpool.MPool, bat *batch.Batch) (bool, error) {
+	if len(*r) == 0 {
+		return true, nil
+	}
+	entry := &(*r)[0]
+	*r = (*r)[1:]
+	if err := addObjectToBatch(bat, entry.stats, entry, mp); err != nil {
+		return false, err
+	}
+	bat.SetRowCount(1)
+	return false, nil
+}
+
+func TestActiveSnapshotsAcrossGCWindows(t *testing.T) {
+	ctx := t.Context()
+	fs, err := fileservice.NewMemoryFS("gc-readers", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	mp := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(mp)
+	defer func() { require.Zero(t, mp.CurrNB()) }()
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	stats := func(id byte) *objectio.ObjectStats {
+		key := types.Objectid{id}
+		return objectio.NewObjectStatsWithObjectID(&key, id == 2, false, false)
+	}
+	row := func(id byte, tid uint64, start, end int64) ObjectEntry {
+		return ObjectEntry{stats: stats(id), db: 7, table: tid, createTS: ts(start), dropTS: ts(end)}
+	}
+	// Include an appendable tombstone as collected from an incremental checkpoint.
+	tombstone := writeScanCheckpointOf(t, fs, mp, 0, 15, scanObject{
+		stats: *stats(2), kind: ckputil.ObjectType_Tombstone, create: 10, drop: 12, dropped: true,
+	})
+	reader := logtail.NewCKPReader(tombstone.GetVersion(), tombstone.GetLocation(), mp, fs)
+	require.NoError(t, reader.ReadMeta(ctx))
+	objects := make(map[string]map[uint64]*ObjectEntry)
+	require.NoError(t, collectObjectsFromCheckpointData(ctx, reader, objects))
+	input := gcHistoryReader{
+		row(1, 101, 1, 2), row(1, 102, 19, 20), // only the second alias needs protection
+		row(3, 101, 11, 19),                  // unreferenced between two points
+		row(4, 101, 19, 0),                   // unknown drop in a dropped table
+		row(5, 101, 21, 0),                   // born after both readers
+		row(6, 101, 1, 0), row(6, 101, 1, 2), // known drop, create first
+		row(7, 101, 1, 2), row(7, 101, 1, 0), // known drop, create last
+		row(8, 101, 1, 2), row(8, 101, 1, 3), // conflicting drops
+		row(9, 101, 1, 30), row(9, 102, 35, 40), // both outside the first pass
+	}
+	for _, aliases := range objects {
+		for _, entry := range aliases {
+			input = append(input, *entry)
+		}
+	}
+	run := func(source engine.BaseReader, end int64, points ...types.TS) ([]string, []objectio.ObjectStats) {
+		t.Helper()
+		ckp := writeScanCheckpoint(t, fs, mp, 0, end, *stats(99))
+		until := ckp.GetEnd()
+		tables := newTableSnapshots(nil)
+		tables.SetActiveSnapshots(points)
+		job := NewCheckpointBasedGCJob(
+			&until, ckp.GetLocation(), ckp.GetVersion(), source, tables, nil,
+			&gcTableExistenceRunner{}, nil, MakeGCWindowBuffer(mpool.MB), true, mp, fs,
+			WithGCJobCoarseConfig(64, 0.000001, mpool.MB),
+		)
+		defer job.Close()
+		require.NoError(t, job.Execute(ctx))
+		candidates, retained := job.Result()
+		defer candidates.Free(mp)
+		names := make([]string, candidates.Length())
+		for i := range names {
+			names[i] = string(candidates.GetBytesAt(i))
+		}
+		return names, retained
+	}
+	names := func(ids ...byte) []string {
+		result := make([]string, len(ids))
+		for i, id := range ids {
+			result[i] = stats(id).ObjectName().String()
+		}
+		return result
+	}
+	deleted, retained := run(&input, 30, ts(10), ts(20))
+	require.ElementsMatch(t, names(3, 5, 6, 6, 7, 7), deleted)
+	require.NotEmpty(t, retained)
+	// Reopen the surviving window after both readers exit. In particular,
+	// both rows for each shared file must have survived the first pass.
+	window := NewGCWindow(mp, fs)
+	defer window.Close()
+	window.files = retained
+	window.tsRange.start, window.tsRange.end = ts(1), ts(40)
+	deleted, retained = run(window.MakeFilesReader(ctx, fs), 50)
+	require.ElementsMatch(t, names(1, 1, 2, 4, 8, 8, 9, 9), deleted)
+	require.Empty(t, retained)
+
+	// Alternatively, against checkpoint 40, the second alias of file 9 is
+	// visible at 36 and excluded by the coarse filter (drop == end). Its
+	// surviving row must veto physical deletion by the first alias.
+	ckp := writeScanCheckpoint(t, fs, mp, 0, 40, *stats(99))
+	tables := newTableSnapshots(nil)
+	tables.SetActiveSnapshots([]types.TS{ts(36)})
+	buffer := MakeGCWindowBuffer(mpool.MB)
+	defer buffer.Close(mp)
+	var submitted []string
+	files, _, err := window.ExecuteGlobalCheckpointBasedGC(ctx, ckp, tables, nil,
+		&gcTableExistenceRunner{}, nil, buffer, mpool.MB, 64, 0.000001, mp, fs,
+		func(batch []string) error {
+			submitted = append(submitted, batch...)
+			return nil
+		})
+	require.NoError(t, err)
+	require.ElementsMatch(t, files, submitted)
+	// The open lifetime of 4 and the conflicting drops of 8 are still
+	// protected while there is any reader at or after their creation.
+	require.ElementsMatch(t, names(1, 2), files)
 }
 
 func TestGCSpillCleanupPreservesFilterError(t *testing.T) {

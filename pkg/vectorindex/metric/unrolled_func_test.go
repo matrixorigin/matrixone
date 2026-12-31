@@ -198,3 +198,32 @@ func TestUnrolledDimensionMismatch(t *testing.T) {
 	_, err = CosineSimilarityUnrolled(a, b)
 	require.Error(t, err)
 }
+
+// 1 + 0.4² rounds one ulp lower if the second square is fused.
+func TestL2ScalarRounding(t *testing.T) {
+	const want = 1.1600000000000001
+	for _, n := range []int{2, 8, 10, 34} {
+		for i := 0; i < n; i += 2 {
+			p, q := make([]float64, n), make([]float64, n)
+			p[i], p[i+1] = 1, 0.4
+			got, err := L2DistanceSqUnrolled(p, q)
+			require.NoError(t, err)
+			require.Equal(t, want, got, "n=%d pair=%d", n, i/2)
+			// The last two elements after a 32-wide block are scalar on both architectures.
+			if i == 32 || n == 2 {
+				got, err = L2DistanceSq(p, q)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+		}
+	}
+	// A non-zero prefix followed by a single scalar remainder element must not fuse either.
+	p, q := make([]float64, 33), make([]float64, 33)
+	p[0], p[32] = 1, 0.4
+	got, err := L2DistanceSqUnrolled(p, q)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	got, err = L2DistanceSq(p, q)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}

@@ -501,4 +501,63 @@ SELECT `a`.`id` FROM `Author` AS `a` WHERE EXISTS (SELECT 1 FROM `Post` AS `p` W
 1  𝄀
 2  𝄀
 3
+select p.id, (select 1 from child_agg c where c.corr_key = p.corr_key group by c.corr_key) as present from parent_agg p order by p.id;
+➤ id[4,32,0]  ¦  present[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select p.id from parent_agg p where (select 1 from child_agg c where c.corr_key = p.corr_key group by c.corr_key) = 1 order by p.id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select p.id, (select cast(coalesce(sum(c.v), 0) as signed) from child_agg c where c.corr_key = p.corr_key group by c.corr_key) as grouped_value from parent_agg p order by p.id;
+➤ id[4,32,0]  ¦  grouped_value[-5,64,0]  𝄀
+1  ¦  12  𝄀
+2  ¦  0  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select p.id from parent_agg p where (select coalesce(sum(c.v), 0) from child_agg c where c.corr_key = p.corr_key group by c.corr_key) is null order by p.id;
+➤ id[4,32,0]  𝄀
+3  𝄀
+4
+select p.id from parent_agg p where (select ifnull(max(c.v), -1) from child_agg c where c.corr_key = p.corr_key group by c.corr_key) = -1 order by p.id;
+➤ id[4,32,0]  𝄀
+2
+select p.id, (select cast(coalesce(sum(c.v), 0) as signed) from child_agg c where c.corr_key = p.corr_key group by c.corr_key having count(*) > 1) as kept from parent_agg p order by p.id;
+➤ id[4,32,0]  ¦  kept[-5,64,0]  𝄀
+1  ¦  12  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select p.id, (select cast(coalesce(sum(c.v), 0) as signed) from child_agg c where c.corr_key = p.corr_key group by c.corr_key having count(*) > (select min(id) from parent_agg)) as kept from parent_agg p order by p.id;
+➤ id[4,32,0]  ¦  kept[-5,64,0]  𝄀
+1  ¦  12  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select p.id, cast((1,5) = (select 1, sample(c.v, 1 rows) from child_agg c where c.v = 5 and p.id = 1 group by c.corr_key) as signed) as sampled from parent_agg p order by p.id;
+➤ id[4,32,0]  ¦  sampled[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  null  𝄀
+3  ¦  null  𝄀
+4  ¦  null
+select p.id from parent_agg p where (select coalesce(sum(c.v), 0) from child_agg c where c.corr_key = p.corr_key group by c.corr_key having count(*) > 1) is not null order by p.id;
+➤ id[4,32,0]  𝄀
+1
+select o.id, (select coalesce(abs(min(a.id)), 0) from null_ext_a a where a.id = o.id group by a.id) as v from null_ext_o o order by o.id;
+➤ id[-5,64,0]  ¦  v[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  3  𝄀
+4  ¦  null
+insert into parent_agg values (5, null);
+insert into child_agg values (10, 5), (null, 8);
+select p.id, (select distinct 1 from child_agg c where c.corr_key <=> p.corr_key group by c.v) as present from parent_agg p order by p.id;
+➤ id[4,32,0]  ¦  present[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  null  𝄀
+4  ¦  null  𝄀
+5  ¦  1
 drop database test_subq_corr_project;

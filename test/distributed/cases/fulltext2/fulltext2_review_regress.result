@@ -56,4 +56,22 @@ execute pb1 using @q;
 ➤ id[-5,64,0]  𝄀
 2
 deallocate prepare pb1;
+select id from b1 where match(body) against('((((fox))))' in boolean mode) order by id;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select id from b1 where match(body) against('(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((fox)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))' in boolean mode);
+invalid input: fulltext2 boolean query exceeds maximum nesting depth of 64
+prepare pb_depth from 'select id from b1 where match(body) against(? in boolean mode) order by id limit 5';
+set @q_deep = '(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((fox)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))';
+execute pb_depth using @q_deep;
+invalid input: fulltext2 boolean query exceeds maximum nesting depth of 64
+deallocate prepare pb_depth;
+create table b1_empty (id bigint primary key, body text not null);
+create fulltext2 index b1_empty_idx on b1_empty (body);
+prepare pb_empty from 'select id from b1_empty where match(body) against(? in boolean mode)';
+execute pb_empty using @q_deep;
+invalid input: fulltext2 boolean query exceeds maximum nesting depth of 64
+deallocate prepare pb_empty;
 drop database ft2_review;

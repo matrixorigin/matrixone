@@ -2820,10 +2820,7 @@ func (rs *regexpSet) regularInstrWithMatchType(
 		return 0, err
 	}
 	// check position
-	startByte, ok := 0, pos >= 1 && len(str) == 0
-	if len(str) != 0 {
-		startByte, ok = regexpSearchStartByte(str, pos, subjectIsBinary)
-	}
+	startByte, ok := regexpInstrSearchStartByte(str, pos, subjectIsBinary)
 	if !ok {
 		return 0, moerr.NewInvalidInputNoCtxf("regexp_instr: Index out of bounds in regular expression search. Search start position: %d, Search string length: %d", pos, regexpSubjectLength(str, subjectIsBinary))
 	}
@@ -2855,31 +2852,45 @@ func (rs *regexpSet) regularInstrWithMatchType(
 		searchSubject, pos, matchOffset, subjectIsBinary), nil
 }
 
-// regexpSearchStartByte converts a one-based SQL position to the byte offset
-// used by Go's regexp implementation. Binary positions are already byte based;
-// text positions count UTF-8 code points. The common position-1 path is
-// constant time. Invalid UTF-8 bytes in text are one-character units, matching
-// utf8.RuneCountInString.
+// regexpSearchStartByte 将 SQL 的一基起点转换为字节偏移，包含原串末尾。
+// binary 按字节计数，文本按 UTF-8 码点计数。与 utf8.RuneCountInString
+// 一致，每个无效 UTF-8 字节算一个单位。位置 1 可直接返回。
 func regexpSearchStartByte(str string, pos int64, subjectIsBinary bool) (int, bool) {
 	if pos < 1 {
 		return 0, false
 	}
-	if pos <= 1 {
+	if pos == 1 {
 		return 0, true
 	}
+	target := pos - 1
 	if subjectIsBinary {
-		if pos > int64(len(str)) {
+		if target > int64(len(str)) {
 			return 0, false
 		}
-		return int(pos - 1), true
+		return int(target), true
 	}
-	target := pos - 1
 	seen := int64(0)
 	for offset := range str {
 		if seen == target {
 			return offset, true
 		}
 		seen++
+	}
+	if seen == target {
+		return len(str), true
+	}
+	return 0, false
+}
+
+// regexpInstrSearchStartByte 对非空串要求起点指向一个实际字符或字节。
+// 空串匹配沿用任意正起点，命中时以该起点作为返回位置。
+func regexpInstrSearchStartByte(str string, pos int64, subjectIsBinary bool) (int, bool) {
+	if len(str) == 0 {
+		return 0, pos >= 1
+	}
+	startByte, ok := regexpSearchStartByte(str, pos, subjectIsBinary)
+	if ok && startByte < len(str) {
+		return startByte, true
 	}
 	return 0, false
 }

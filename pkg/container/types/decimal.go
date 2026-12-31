@@ -3157,11 +3157,13 @@ func (x Decimal128) Round(scale1, scale2 int32, isConst bool) Decimal128 {
 	if scale2 >= scale1 {
 		return x
 	}
-	negative := x.Sign()
-	k := scale1 - scale2
-	if k > 38 {
-		k = 38
+	shift := int64(scale1) - int64(scale2)
+	if shift > 38 {
+		// Every signed 128-bit coefficient has magnitude below 5*10^38.
+		return Decimal128{}
 	}
+	k := int32(shift)
+	negative := x.Sign()
 	var err error
 	x, err = x.Scale(-k)
 	if err != nil || ((x.B0_63 != 0 || x.B64_127 != 0) && x.Sign() != negative) {

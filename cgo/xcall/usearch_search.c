@@ -81,10 +81,10 @@ static size_t exact_search_by_keys(
     void const* query_vector, usearch_scalar_kind_t scalar_kind,
     usearch_metric_kind_t metric_kind, size_t count,
     void *filter, int filter_kind,
-    usearch_key_t* keys, usearch_distance_t* distances, double *wide, usearch_error_t* error);
+    usearch_key_t* keys, usearch_distance_t* distances, double *wide, bool simd_l2, usearch_error_t* error);
 
 static int32_t filtered_search(XCUsearchSearch *s, uint64_t size, const void *query,
-                               usearch_key_t *keys, usearch_distance_t *distances, double *wide) {
+                               usearch_key_t *keys, usearch_distance_t *distances, double *wide, bool simd_l2) {
     if (size != sizeof(XCUsearchSearch)) {
         return XC_ERR_BAD_VEC;
     }
@@ -93,10 +93,10 @@ static int32_t filtered_search(XCUsearchSearch *s, uint64_t size, const void *qu
     usearch_error_t error = NULL;
     if (s->exact == XC_USEARCH_EXACT_BY_KEYS) {
         s->found = exact_search_by_keys(s->index, query, kind, (usearch_metric_kind_t)s->metric_kind,
-                (size_t)s->count, (void *)s->filter, m.kind, keys, distances, wide, &error);
+                (size_t)s->count, (void *)s->filter, m.kind, keys, distances, wide, simd_l2, &error);
     } else if (wide) {
-        s->found = usearch_filtered_search_f64(s->index, query, kind, (size_t)s->count,
-                filtered_search_membership_cb, &m, s->exact != 0, keys, wide, &error);
+        s->found = usearch_kernel_search_f64(s->index, query, kind, (size_t)s->count,
+                filtered_search_membership_cb, &m, s->exact != 0, keys, wide, simd_l2, &error);
     } else {
         s->found = usearch_filtered_search(s->index, query, kind, (size_t)s->count,
                 filtered_search_membership_cb, &m, s->exact != 0, keys, distances, &error);
@@ -107,12 +107,12 @@ static int32_t filtered_search(XCUsearchSearch *s, uint64_t size, const void *qu
 
 XC_EXPORT int32_t XCUsearch_FilteredSearch(XCUsearchSearch *s, uint64_t size, const void *query,
                                          usearch_key_t *keys, usearch_distance_t *distances) {
-    return filtered_search(s, size, query, keys, distances, NULL);
+    return filtered_search(s, size, query, keys, distances, NULL, false);
 }
 
-XC_EXPORT int32_t XCUsearch_FilteredSearch64(XCUsearchSearch *s, uint64_t size, const void *query,
-                                           usearch_key_t *keys, double *distances) {
-    return filtered_search(s, size, query, keys, NULL, distances);
+XC_EXPORT int32_t XCUsearch_RankWithKernel64(XCUsearchSearch *s, uint64_t size, const void *query,
+                                           usearch_key_t *keys, double *distances, uint64_t simd_l2) {
+    return filtered_search(s, size, query, keys, NULL, distances, simd_l2 != 0);
 }
 
 // Bytes of one vector of `dims` scalars of `kind`; 0 for an unsupported kind.
@@ -171,6 +171,7 @@ typedef struct exact_keys_state_t {
     usearch_key_t *keys;
     usearch_distance_t *distances;
     double *wide;
+    bool simd_l2;
     usearch_error_t *error;
 } exact_keys_state_t;
 
@@ -257,7 +258,7 @@ static bool exact_keys_visit(uint64_t key, void *data) {
         return true;
     }
     double d = s->wide
-        ? usearch_distance_f64(s->query, s->vector, s->kind, s->dims, s->metric, s->error)
+        ? usearch_kernel_score_f64(s->query, s->vector, s->kind, s->dims, s->metric, s->simd_l2, s->error)
         : usearch_distance(s->query, s->vector, s->kind, s->dims, s->metric, s->error);
     if (*s->error) {
         return false;
@@ -271,7 +272,7 @@ static size_t exact_search_by_keys(
     void const* query_vector, usearch_scalar_kind_t scalar_kind,
     usearch_metric_kind_t metric_kind, size_t count,
     void *filter, int filter_kind,
-    usearch_key_t* keys, usearch_distance_t* distances, double *wide, usearch_error_t* error) {
+    usearch_key_t* keys, usearch_distance_t* distances, double *wide, bool simd_l2, usearch_error_t* error) {
 
     if (!filter || !mo_membership_is_exact_kind(filter_kind)) {
         *error = "exact search by keys needs an exact membership";
@@ -307,6 +308,7 @@ static size_t exact_search_by_keys(
     s.keys = keys;
     s.distances = distances;
     s.wide = wide;
+    s.simd_l2 = simd_l2;
     s.error = error;
 
     mo_membership_t m;
@@ -325,4 +327,15 @@ static size_t exact_search_by_keys(
         exact_keys_sift_down(&s, 0, n - 1);
     }
     return s.size;
+}
+
+XC_EXPORT const char *XCUsearch_Get(usearch_index_t index, usearch_key_t key, void *dst,
+                                    uint64_t bytes, usearch_scalar_kind_t kind) {
+    usearch_error_t error = NULL;
+    size_t dims = usearch_dimensions(index, &error);
+    if (error) return error;
+    if (!bytes || bytes != exact_keys_vector_bytes(kind, dims)) return "usearch dimension not match";
+    size_t found = usearch_get(index, key, 1, dst, kind, &error);
+    if (error) return error;
+    return found == 1 ? NULL : "usearch candidate vector not found";
 }

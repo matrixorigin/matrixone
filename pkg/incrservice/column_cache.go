@@ -116,6 +116,14 @@ func newColumnCache(
 		ranges:    &ranges{step: col.Step, values: make([]uint64, 0, 1)},
 		committed: committed,
 	}
+	if col.reserved != nil {
+		// The cache may not be published, and then the next one gets the ranges.
+		item.ranges, item.col.reserved = col.reserved.clone(), nil
+		// Another CN may have taken the last values meanwhile. That ends new
+		// ranges, not the use of these.
+		item.overflow, item.storeExhausted = false, item.overflow
+		return item, nil
+	}
 	item.preAllocate(ctx, tableID, cfg.CountPerAllocate, txnOp, false)
 	item.Lock()
 	defer item.Unlock()

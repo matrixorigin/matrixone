@@ -22,9 +22,11 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/stretchr/testify/require"
 )
@@ -452,6 +454,89 @@ func TestServiceSupervisorFatalCleanupReapsDynamicCN(t *testing.T) {
 	require.Equal(t, 1, cleanupCalls)
 	require.Error(t, s.shutdownAfterFatal(context.Background()))
 	require.Equal(t, 1, cleanupCalls)
+}
+
+type shutdownProfileFS struct {
+	fileservice.FileService
+	paths   []string
+	started chan struct{}
+	err     error
+}
+
+func (fs *shutdownProfileFS) Write(ctx context.Context, v fileservice.IOVector) error {
+	fs.paths = append(fs.paths, v.FilePath)
+	if fs.started != nil && len(fs.paths) == 1 {
+		close(fs.started)
+		<-ctx.Done()
+		fs.err = ctx.Err()
+	}
+	return fs.err
+}
+
+func TestShutdownSignalProfiles(t *testing.T) {
+	setLaunchTestHooks(t)
+	oldFS, oldInterval := globalEtlFS, *profileInterval
+	oldBlock, oldMutex := *blockProfileRate, *mutexProfileFraction
+	t.Cleanup(func() {
+		globalEtlFS, *profileInterval = oldFS, oldInterval
+		*blockProfileRate, *mutexProfileFraction = oldBlock, oldMutex
+	})
+	*profileInterval = 0
+	*blockProfileRate, *mutexProfileFraction = 1, 1
+	cnProxy = nil
+
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			serviceLifecycle = newServiceSupervisor()
+			fs := &shutdownProfileFS{}
+			globalEtlFS = fs
+			launchSignalNotify = func(ch chan<- os.Signal, _ ...os.Signal) { ch <- sig }
+			launchSignalStop = func(chan<- os.Signal) {}
+			tasks := stopper.NewStopper("test-main")
+			t.Cleanup(tasks.Stop)
+			require.NoError(t, waitSignalToStop(tasks, nil))
+			select {
+			case <-serviceLifecycle.roles[serviceRoleCN].stopC:
+			default:
+				t.Fatal("signal did not reach CN shutdown")
+			}
+			if sig == syscall.SIGTERM {
+				require.Empty(t, fs.paths)
+			} else {
+				require.Len(t, fs.paths, 4)
+				for i, name := range []string{"heap", "goroutine", "block", "mutex"} {
+					require.Contains(t, fs.paths[i], "_"+name+"_")
+				}
+			}
+		})
+	}
+}
+
+func TestShutdownCancelsPeriodicProfile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		setLaunchTestHooks(t)
+		oldFS, oldInterval := globalEtlFS, *profileInterval
+		t.Cleanup(func() { globalEtlFS, *profileInterval = oldFS, oldInterval })
+		fs := &shutdownProfileFS{started: make(chan struct{})}
+		globalEtlFS, *profileInterval = fs, 10*time.Second
+		cnProxy = nil
+		serviceLifecycle = newServiceSupervisor()
+		var signals chan<- os.Signal
+		launchSignalNotify = func(ch chan<- os.Signal, _ ...os.Signal) { signals = ch }
+		launchSignalStop = func(chan<- os.Signal) {}
+		tasks := stopper.NewStopper("test-main")
+		t.Cleanup(tasks.Stop)
+		done := make(chan error, 1)
+		go func() { done <- waitSignalToStop(tasks, nil) }()
+
+		// The first periodic write is waiting on ETL. One signal must both
+		// start shutdown and interrupt that write before its own timeout.
+		<-fs.started
+		signals <- syscall.SIGTERM
+		require.NoError(t, <-done)
+		require.ErrorIs(t, fs.err, context.Canceled)
+		require.Len(t, fs.paths, 1)
+	})
 }
 
 func TestNormalShutdownReapsDynamicCNAfterProxyFailure(t *testing.T) {

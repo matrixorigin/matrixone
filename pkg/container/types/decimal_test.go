@@ -354,6 +354,106 @@ func TestDecimal128ScaleMultiStepRoundsOnlyFinalChunk(t *testing.T) {
 	}
 }
 
+func TestDecimal128RoundShiftBoundary(t *testing.T) {
+	coefficient := func(s string, negative bool) Decimal128 {
+		t.Helper()
+		value, ok := new(big.Int).SetString(s, 10)
+		require.True(t, ok, "invalid test coefficient %s", s)
+		if negative && value.Sign() != 0 {
+			value.Sub(new(big.Int).Lsh(big.NewInt(1), 128), value)
+		}
+		return Decimal128{
+			B0_63:   new(big.Int).And(value, new(big.Int).SetUint64(math.MaxUint64)).Uint64(),
+			B64_127: new(big.Int).Rsh(value, 64).Uint64(),
+		}
+	}
+
+	const (
+		halfBelow = "49999999999999999999999999999999999999"
+		half      = "50000000000000000000000000000000000000"
+		halfAbove = "50000000000000000000000000000000000001"
+		full      = "100000000000000000000000000000000000000"
+	)
+	check := func(t *testing.T, x Decimal128, scale, digits int32, reducedScale bool, want Decimal128) {
+		t.Helper()
+		var got Decimal128
+		require.NotPanics(t, func() { got = x.Round(scale, digits, reducedScale) })
+		require.Equal(t, want, got)
+	}
+
+	t.Run("shift38", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, input, reduced, original string
+		}{
+			{"below_half", halfBelow, "0", "0"},
+			{"half", half, "100000000", full},
+			{"above_half", halfAbove, "100000000", full},
+			{"exact", full, "100000000", full},
+			{"below_second_half", "149999999999999999999999999999999999999", "100000000", full},
+			// A reduced scale can represent the second carry. Overflow at the
+			// original scale is asserted separately.
+			{"second_half", "150000000000000000000000000000000000000", "200000000", ""},
+		} {
+			for _, negative := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/negative=%t", tc.name, negative), func(t *testing.T) {
+					x := coefficient(tc.input, negative)
+					check(t, x, 30, -8, true, coefficient(tc.reduced, negative))
+					if tc.original != "" {
+						check(t, x, 30, -8, false, coefficient(tc.original, negative))
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("shift39", func(t *testing.T) {
+		for _, s := range []string{"0", half, halfAbove} {
+			for _, negative := range []bool{false, true} {
+				for _, reduced := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/negative=%t/reduced=%t", s, negative, reduced), func(t *testing.T) {
+						check(t, coefficient(s, negative), 30, -9, reduced, Decimal128{})
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("larger", func(t *testing.T) {
+		for _, tc := range []struct {
+			scale, digits int32
+		}{
+			{30, -9},
+			{30, -10},
+			{30, math.MinInt32},
+			{0, math.MinInt32},
+		} {
+			for _, x := range []Decimal128{Decimal128Min, Decimal128Max} {
+				for _, reduced := range []bool{false, true} {
+					t.Run(fmt.Sprintf("scale=%d/digits=%d/negative=%t/reduced=%t", tc.scale, tc.digits, x.Sign(), reduced), func(t *testing.T) {
+						check(t, x, tc.scale, tc.digits, reduced, Decimal128{})
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("overflow", func(t *testing.T) {
+		for _, x := range []Decimal128{Decimal128Min, Decimal128Max} {
+			t.Run(fmt.Sprintf("negative=%t", x.Sign()), func(t *testing.T) {
+				check(t, x, 30, -8, true, coefficient("200000000", x.Sign()))
+				var recovered any
+				func() {
+					defer func() { recovered = recover() }()
+					x.Round(30, -8, false)
+				}()
+				err, ok := recovered.(error)
+				require.True(t, ok, "expected an overflow error, got %v", recovered)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), "%v", err)
+			})
+		}
+	})
+}
+
 func TestDecimal128ScaleMinimumAndExtremeNegativeScale(t *testing.T) {
 	got, err := Decimal128Min.Scale(-38)
 	require.NoError(t, err)

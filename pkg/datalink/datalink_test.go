@@ -15,10 +15,13 @@
 package datalink
 
 import (
+	"io"
 	"net/url"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/stage"
@@ -214,4 +217,36 @@ func TestStageDatalinkRequiresProcess(t *testing.T) {
 			}
 		})
 	}
+}
+
+type countedReadCloser struct {
+	io.Reader
+	closed bool
+}
+
+func (r *countedReadCloser) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestBoundedDatalinkRead(t *testing.T) {
+	for _, size := range []int{0, 7, 8, 9, 1000} {
+		data := strings.Repeat("x", size)
+		src := strings.NewReader(data)
+		r := &countedReadCloser{Reader: src}
+		got, err := readBytes(r, 8)
+		require.True(t, r.closed)
+		require.Equal(t, min(size, 9), size-src.Len())
+		if size > 8 {
+			require.ErrorContains(t, err, "Data too long for blob")
+			require.Empty(t, got)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, data, string(got))
+		}
+	}
+	r := &countedReadCloser{Reader: iotest.ErrReader(io.ErrUnexpectedEOF)}
+	_, err := readBytes(r, 8)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.True(t, r.closed)
 }

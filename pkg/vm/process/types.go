@@ -509,10 +509,9 @@ type BaseProcess struct {
 	// value when an INSERT supplies all auto-increment values explicitly.
 	StatementLastInsertID *uint64
 	statementInsertIDMu   sync.Mutex
-	// ODKUResult keeps the transient facts needed to publish an
-	// INSERT ... ON DUPLICATE KEY UPDATE result.  It is statement-scoped and
-	// shared by child processes; unlike LastInsertID it is not visible to SQL
-	// expressions or the session until the statement succeeds.
+	// ODKUResult holds the statement-local facts for upserts and REPLACE.
+	// Child processes share it. SQL expressions and the session only see
+	// the result once the statement succeeds.
 	ODKUResult       *ODKUResultState
 	ODKUInputOrdinal *uint64
 	// Immutable per-attempt range, initialized before child pipelines run.
@@ -626,9 +625,8 @@ type BaseProcess struct {
 	IsFrontend bool
 }
 
-// ODKUResultSummary is the reduced, statement-local result of the main-table
-// ODKU actions.  Valid bits are separate from the values because zero is a
-// valid explicit primary-key value in the protocol fallback path.
+// ODKUResultSummary combines main-table upsert and REPLACE results.
+// Valid bits are separate because zero is a valid explicit primary key.
 type ODKUResultSummary struct {
 	HasGenerated          bool
 	FirstGeneratedOrdinal uint64
@@ -645,6 +643,9 @@ type ODKUResultSummary struct {
 	// pipeline is reported instead.
 	UnknownSetNumber  uint64
 	UnknownEnumNumber uint64
+	// Each displaced REPLACE input was logically inserted and deleted, but
+	// neither operation reaches the main-table writer.
+	ReplaceDisplacements uint64
 }
 
 func (summary *ODKUResultSummary) RecordGenerated(ordinal, id uint64) {
@@ -695,6 +696,7 @@ func (summary *ODKUResultSummary) Merge(other ODKUResultSummary) {
 			summary.LastSuccessfulID = other.LastSuccessfulID
 		}
 	}
+	summary.ReplaceDisplacements += other.ReplaceDisplacements
 	if summary.UnknownSetNumber == 0 {
 		summary.UnknownSetNumber = other.UnknownSetNumber
 	}
@@ -1075,6 +1077,14 @@ func (proc *Process) GetODKUResultSummary() ODKUResultSummary {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	return state.Summary
+}
+
+// RecordReplaceDisplacements accounts for inputs at the one point where
+// they leave the statement, independent of the number of conflicting keys.
+func (proc *Process) RecordReplaceDisplacements(count int) {
+	if count > 0 {
+		proc.MergeODKUResultSummary(ODKUResultSummary{ReplaceDisplacements: uint64(count)})
+	}
 }
 
 // MergeODKUResultSummary merges a remote terminal summary using the same

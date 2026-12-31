@@ -29,11 +29,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"go.uber.org/zap"
 )
 
 const DefaultTenantMoAdmin = "sys:internal:moadmin"
 
-func applyOverride(sess *Session, opts ie.SessionOverrideOptions) {
+func applyOverride(ctx context.Context, sess *Session, opts ie.SessionOverrideOptions) {
 	if opts.Database != nil {
 		sess.SetDatabaseName(*opts.Database)
 	}
@@ -44,6 +45,12 @@ func applyOverride(sess *Session, opts ie.SessionOverrideOptions) {
 
 	if opts.IsInternal != nil {
 		sess.isInternal = *opts.IsInternal
+	}
+
+	if opts.MaxDop != nil {
+		if err := sess.SetSessionSysVar(ctx, "max_dop", *opts.MaxDop); err != nil {
+			sess.Error(ctx, "internal executor cannot set max_dop", zap.Error(err))
+		}
 	}
 
 	acc := sess.GetTenantInfo()
@@ -228,8 +235,8 @@ func (ie *internalExecutor) newCmdSession(ctx context.Context, opts ie.SessionOv
 		t, _ = GetTenantInfo(ctx, DefaultTenantMoAdmin)
 	}
 	sess.SetTenantInfo(t)
-	applyOverride(sess, ie.baseSessOpts)
-	applyOverride(sess, opts)
+	applyOverride(ctx, sess, ie.baseSessOpts)
+	applyOverride(ctx, sess, opts)
 
 	//make sure init tasks can see the prev task's data
 	now, _ := runtime.ServiceRuntime(ie.service).Clock().Now()

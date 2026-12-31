@@ -39,7 +39,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -389,67 +388,51 @@ func _formatBytes(n int64, unitIndex int) string {
 	return _formatBytes(next, unitIndex+1) + str
 }
 
-// saveProfilesLoop save profiles again and again until the
-// mo is terminated.
-func saveProfilesLoop(sigs chan os.Signal) {
-	if *profileInterval == 0 {
-		return
-	}
-
-	if *profileInterval < time.Second*10 {
-		*profileInterval = time.Second * 10
-	}
-
-	cpuProfileInterval := *profileInterval / 2
-
-	quit := false
-	tk := time.NewTicker(*profileInterval)
+func saveProfilesLoop(ctx context.Context, interval time.Duration) {
+	interval = max(interval, 10*time.Second)
+	cpuProfileInterval := interval / 2
+	tk := time.NewTicker(interval)
+	defer tk.Stop()
 	logutil.Info(
 		"save.profiles.loop.started",
-		zap.Duration("interval", *profileInterval),
+		zap.Duration("interval", interval),
 		zap.Duration("duration", cpuProfileInterval),
 	)
 	for {
 		select {
 		case <-tk.C:
-			saveProfiles()
-			saveCpuProfile(cpuProfileInterval)
-		case <-sigs:
-			quit = true
-		}
-		if quit {
-			break
+			saveProfiles(ctx)
+			saveCpuProfile(ctx, cpuProfileInterval)
+		case <-ctx.Done():
+			return
 		}
 	}
 }
 
-func saveProfiles() {
-	//dump heap profile before stopping services
-	saveProfile(profile.HEAP)
-	//dump goroutine before stopping services
-	saveProfile(profile.GOROUTINE)
-	//dump block profile if enabled
+func saveProfiles(ctx context.Context) {
+	saveRuntimeProfiles(ctx)
+	saveProfileWithType(ctx, "malloc", malloc.WriteProfileData)
+	saveProfileWithType(ctx, "http-conns", fileservice.WriteHTTPConnsProfile)
+}
+
+func saveRuntimeProfiles(ctx context.Context) string {
+	save := func(typ string, debug int) string {
+		return saveProfileWithType(ctx, typ, func(w io.Writer) error {
+			return profile.ProfileRuntime(typ, w, debug)
+		})
+	}
+	detail := ". heap profile: " + save(profile.HEAP, 0)
+	detail += " routine profile: " + save(profile.GOROUTINE, 2)
 	if *blockProfileRate > 0 {
-		saveProfile(profile.BLOCK)
+		detail += " block profile: " + save(profile.BLOCK, 0)
 	}
-	//dump mutex profile if enabled
 	if *mutexProfileFraction > 0 {
-		saveProfile(profile.MUTEX)
+		detail += " mutex profile: " + save(profile.MUTEX, 0)
 	}
-	// dump malloc profile
-	saveMallocProfile()
-	// dump http connections profile
-	saveHTTPConnectionsProfile()
+	return detail
 }
 
-func saveProfile(typ string) string {
-	name, _ := uuid.NewV7()
-	profilePath := catalog.BuildProfilePath(globalServiceType, globalNodeId, typ, name.String()) + ".gz"
-	cnservice.SaveProfile(profilePath, typ, globalEtlFS)
-	return profilePath
-}
-
-func saveCpuProfile(cpuProfileInterval time.Duration) {
+func saveCpuProfile(ctx context.Context, cpuProfileInterval time.Duration) {
 	// Skip CPU profile if already in use (e.g., started via -cpu-profile flag)
 	if *cpuProfilePathFlag != "" {
 		logutil.GetGlobalLogger().Debug("skip cpu profile generation, cpu profiling already enabled via -cpu-profile flag")
@@ -465,31 +448,29 @@ func saveCpuProfile(cpuProfileInterval time.Duration) {
 			}
 			return err
 		}
-		time.Sleep(cpuProfileInterval)
+		select {
+		case <-time.After(cpuProfileInterval):
+		case <-ctx.Done():
+		}
 		pprof.StopCPUProfile()
 		return nil
 	}
-	saveProfileWithType("cpu", genCpuProfile)
+	saveProfileWithType(ctx, "cpu", genCpuProfile)
 }
 
-func saveMallocProfile() {
-	saveProfileWithType("malloc", malloc.WriteProfileData)
-}
-
-func saveHTTPConnectionsProfile() {
-	saveProfileWithType("http-conns", fileservice.WriteHTTPConnsProfile)
-}
-
-func saveProfileWithType(typ string, genData func(writer io.Writer) error) {
+func saveProfileWithType(ctx context.Context, typ string, genData func(writer io.Writer) error) string {
+	if ctx.Err() != nil || globalEtlFS == nil {
+		return ""
+	}
 	buf := bytes.Buffer{}
 	w := gzip.NewWriter(&buf)
 
 	if err := genData(w); err != nil {
 		logutil.GetGlobalLogger().Error(fmt.Sprintf("failed to generate %s profile", typ), zap.Error(err))
-		return
+		return ""
 	}
-	if err := w.Close(); err != nil {
-		return
+	if err := w.Close(); err != nil || ctx.Err() != nil {
+		return ""
 	}
 
 	name, _ := uuid.NewV7()
@@ -504,10 +485,11 @@ func saveProfileWithType(typ string, genData func(writer io.Writer) error) {
 			},
 		},
 	}
-	ctx, cancel := context.WithTimeoutCause(context.TODO(), time.Minute*3, moerr.CauseSaveMallocProfileTimeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, time.Minute*3, moerr.CauseSaveProfile)
 	defer cancel()
-	if err := globalEtlFS.Write(ctx, writeVec); err != nil {
+	if err := globalEtlFS.Write(ctx, writeVec); err != nil && ctx.Err() != context.Canceled {
 		err = moerr.AttachCause(ctx, err)
 		logutil.GetGlobalLogger().Error(fmt.Sprintf("failed to write %s profile", typ), zap.Error(err))
 	}
+	return profilePath
 }
