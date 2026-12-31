@@ -17,6 +17,7 @@ package compile
 import (
 	"context"
 	"math"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -86,6 +87,18 @@ func TestDupOperator(t *testing.T) {
 	duplicatedFilter := dupOperator(assertFilter, 0, 1).(*filter.Filter)
 	defer duplicatedFilter.Release()
 	require.True(t, duplicatedFilter.IsAssert)
+}
+
+func TestReplaceWinnerAccounting(t *testing.T) {
+	node := &plan.Node{NodeType: plan.Node_FILTER, FilterIsBarrier: true, ExtraOptions: plan2.ReplaceWinnersOption}
+	op := constructRestrict(node, nil)
+	defer op.Release()
+	clone := dupOperator(op, 0, 1).(*filter.Filter)
+	defer clone.Release()
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	clone.OnRowsRemoved(proc, 3)
+	require.EqualValues(t, 3, proc.GetODKUResultSummary().ReplaceDisplacements)
 }
 
 func TestDupOperatorUnionAllMarker(t *testing.T) {
@@ -2162,14 +2175,25 @@ func TestLabelAssignments(t *testing.T) {
 	}
 }
 
-func TestUnknownLabelError(t *testing.T) {
+func TestStatementAffectedRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	c := &Compile{proc: proc}
-	proc.MergeODKUResultSummary(process.ODKUResultSummary{HasAction: true})
-	require.NoError(t, c.unknownLabelError(t.Context()))
+	c := &Compile{proc: proc, affectRows: new(atomic.Uint64)}
+	c.setAffectedRows(2)
+	proc.RecordReplaceDisplacements(1)
+	proc.RecordReplaceDisplacements(2)
+	rows, err := c.statementAffectedRows(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 8, rows)
+	proc.ResetODKUResult()
+	rows, err = c.statementAffectedRows(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 2, rows)
+
 	proc.MergeODKUResultSummary(process.ODKUResultSummary{UnknownSetNumber: 9})
-	require.ErrorContains(t, c.unknownLabelError(t.Context()), "SET value: '9'")
+	_, err = c.statementAffectedRows(t.Context())
+	require.ErrorContains(t, err, "SET value: '9'")
 	proc.MergeODKUResultSummary(process.ODKUResultSummary{UnknownEnumNumber: 4})
-	require.ErrorContains(t, c.unknownLabelError(t.Context()), "ENUM value: '4'")
+	_, err = c.statementAffectedRows(t.Context())
+	require.ErrorContains(t, err, "ENUM value: '4'")
 }

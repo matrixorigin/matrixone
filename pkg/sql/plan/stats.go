@@ -3016,16 +3016,21 @@ func antiJoinLeftKeysArePrimaryKey(
 			leftKeyCols = append(leftKeyCols, second.ColPos)
 		}
 	}
-	for _, name := range left.TableDef.Pkey.Names {
-		pkCol := left.TableDef.Name2ColIndex[name]
-		matched := false
-		for _, keyCol := range leftKeyCols {
-			if keyCol == pkCol {
-				matched = true
-				break
+	// DML joins can compare the complete encoded PK directly. A single
+	// candidate then matches at most one stored row, just as when all
+	// key components are compared separately.
+	pk := left.TableDef.Pkey
+	if len(pk.Names) > 1 && pk.PkeyColName == catalog.CPrimaryKeyColName {
+		if pos, ok := left.TableDef.Name2ColIndex[pk.PkeyColName]; ok &&
+			pos >= 0 && int(pos) < len(left.TableDef.Cols) && slices.Contains(leftKeyCols, pos) {
+			col := left.TableDef.Cols[pos]
+			if col != nil && col.Hidden && col.Name == pk.PkeyColName && rawVarcharEqualityDomain(col.Typ) {
+				return true
 			}
 		}
-		if !matched {
+	}
+	for _, name := range pk.Names {
+		if !slices.Contains(leftKeyCols, left.TableDef.Name2ColIndex[name]) {
 			return false
 		}
 	}
@@ -3910,6 +3915,12 @@ func (builder *QueryBuilder) determineBuildAndProbeSide(nodeID int32, recursive 
 				return
 			}
 		}
+	}
+	// The payload and the winner scan consume the same streaming sink.
+	// The payload must build first, regardless of join costs or hints.
+	if node.JoinType == plan.Node_SEMI && builder.qry.Nodes[node.Children[1]].ExtraOptions == ReplaceWinnerScan {
+		node.IsRightJoin = true
+		return
 	}
 	// A predeclared runtime-filter pair is a physical dependency: child 1 must
 	// build and publish before child 0 may probe. Reversing the children turns

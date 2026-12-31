@@ -127,6 +127,8 @@ func TestFilterSelectedInput(t *testing.T) {
 			}
 		}
 		source.SetSelection(&selection)
+		removed := 0
+		tc.arg.OnRowsRemoved = func(_ *process.Process, n int) { removed += n }
 		tc.arg.Children = nil
 		tc.arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{source}))
 		require.NoError(t, tc.arg.Prepare(proc))
@@ -135,6 +137,7 @@ func TestFilterSelectedInput(t *testing.T) {
 		got, sawSelection := runFilter(t, tc.arg, proc, output)
 		require.Len(t, got, 1)
 		require.Equal(t, wantRows, got[0])
+		require.Equal(t, len(selectedRows)-len(wantRows), removed)
 		// At most a third of the rows survive: compacted even when the
 		// parent accepts a selection.
 		require.False(t, sawSelection)

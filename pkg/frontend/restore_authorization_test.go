@@ -438,3 +438,123 @@ func TestRestorePrincipalMapReservedSlotsAcrossGenerations(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkPublicationReplacementScope(t *testing.T) {
+	const database, table = "app", "orders"
+	ordinary := &tableInfo{dbName: database, tblName: table, relKind: catalog.SystemOrdinaryRel}
+	history := func(db, name, kind string, unservable bool) []*tableInfo {
+		return []*tableInfo{{dbName: db, tblName: name, relKind: kind, unservable: unservable}}
+	}
+	live := func(db, name, kind string) [][]string {
+		return [][]string{{"100", db, name, kind}}
+	}
+	ordinaryRows := live(database, table, catalog.SystemOrdinaryRel)
+	viewRows := live(database, table, catalog.SystemViewRel)
+	for _, tc := range []struct {
+		name    string
+		table   string
+		history []*tableInfo
+		current [][]string
+		want    string
+	}{
+		{"ordinary table", table, []*tableInfo{ordinary}, ordinaryRows, catalog.SystemOrdinaryRel},
+		{"view", table, history(database, table, catalog.SystemViewRel, false), viewRows, catalog.SystemViewRel},
+		{"preflight skipped view", table, history(database, table, catalog.SystemViewRel, true), viewRows, ""},
+		{"whole database", "", []*tableInfo{ordinary}, ordinaryRows, ""},
+		{"missing history", table, nil, ordinaryRows, ""},
+		{"ambiguous history", table, []*tableInfo{ordinary, ordinary}, ordinaryRows, ""},
+		{"different historical name", table, history(database, "other", catalog.SystemOrdinaryRel, false), ordinaryRows, ""},
+		{"different historical database", table, history("other", table, catalog.SystemOrdinaryRel, false), ordinaryRows, ""},
+		{"different live kind", table, []*tableInfo{ordinary}, viewRows, ""},
+		{"missing live object", table, []*tableInfo{ordinary}, nil, ""},
+		{"ambiguous live object", table, []*tableInfo{ordinary}, append(ordinaryRows[:1:1], ordinaryRows[0]), ""},
+		{"different live name", table, []*tableInfo{ordinary}, live(database, "other", catalog.SystemOrdinaryRel), ""},
+		{"different live database", table, []*tableInfo{ordinary}, live("other", table, catalog.SystemOrdinaryRel), ""},
+		{"external table", table, history(database, table, catalog.SystemExternalRel, false), live(database, table, catalog.SystemExternalRel), ""},
+		{"sequence", table, history(database, table, catalog.SystemSequenceRel, false), live(database, table, catalog.SystemSequenceRel), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &partialRestorePrivileges{account: 20, database: database, table: tc.table, objects: tc.current}
+			ctx := t.Context()
+			next := p.markPublicationReplacement(ctx, newPartialRestoreSource(tc.history))
+			require.Equal(t, tc.want, p.replacementKind)
+			require.Equal(t, tc.want == "", ctx == next)
+		})
+	}
+}
+
+func TestPublishedObjectRebindVerifiesFinalIdentityWithoutGrants(t *testing.T) {
+	const tables = "select cast(coalesce(rel_logical_id, rel_id) as char), reldatabase, relname, relkind from mo_catalog.mo_tables where account_id = 20 and reldatabase = 'app' and relname = 't'"
+	const grants = rolePrivilegeRestoreSelectSQL + " where (obj_id in (100) and (obj_type in ('table','view') and privilege_level in ('t','d.t'))) for update"
+	const publications = `select p.table_list from mo_catalog.mo_pubs p
+left join mo_catalog.mo_database d on d.dat_id = p.database_id and d.datname = p.database_name
+where p.database_name = 'app' and ((p.database_id <> 0 and d.account_id = 20) or (p.database_id = 0 and p.account_id = 20))
+and p.scope_kind = 0 and p.query_definition is null and p.table_list <> '' and p.table_list <> '*'`
+	const missing = "restore did not preserve the published object app.t"
+	row := func(id, kind string) []interface{} { return []interface{}{id, "app", "t", kind} }
+	for _, tc := range []struct {
+		name        string
+		current     string
+		skipMark    bool
+		final       [][]interface{}
+		publication [][]interface{}
+		wantLookup  bool
+		wantMissing bool
+		readFailure string
+	}{
+		{name: "same logical ID", current: catalog.SystemOrdinaryRel, final: [][]interface{}{row("100", catalog.SystemOrdinaryRel)}},
+		{name: "new logical ID", current: catalog.SystemViewRel, final: [][]interface{}{row("101", catalog.SystemViewRel)}},
+		{name: "failed CREATE after DROP of explicit member", current: catalog.SystemViewRel,
+			publication: [][]interface{}{{"other"}, {"peer,t"}}, wantLookup: true, wantMissing: true},
+		{name: "changed kind of explicit member", current: catalog.SystemOrdinaryRel, final: [][]interface{}{row("101", catalog.SystemViewRel)},
+			publication: [][]interface{}{{"t"}}, wantLookup: true, wantMissing: true},
+		{name: "ambiguous replacement of explicit member", current: catalog.SystemOrdinaryRel,
+			final:       [][]interface{}{row("100", catalog.SystemOrdinaryRel), row("101", catalog.SystemOrdinaryRel)},
+			publication: [][]interface{}{{"t"}}, wantLookup: true, wantMissing: true},
+		{name: "object catalog read failure", current: catalog.SystemOrdinaryRel, readFailure: tables},
+		{name: "publication catalog read failure", current: catalog.SystemViewRel, wantLookup: true, readFailure: publications},
+		{name: "unpublished after DROP", current: catalog.SystemViewRel, wantLookup: true},
+		{name: "only a similarly named member", current: catalog.SystemViewRel,
+			publication: [][]interface{}{{"tt,tenant,other_t"}}, wantLookup: true},
+		{name: "no replacement mark", current: catalog.SystemViewRel, skipMark: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bh := newBackgroundExecTest()
+			bh.sql2result[tables] = newMrsForRestoreStringRows([]string{"id", "db", "name", "kind"}, [][]interface{}{row("100", tc.current)})
+			bh.sql2result[grants] = newMrsForRestoreStringRows(make([]string, 10), nil)
+			p, err := capturePartialRestorePrivileges(t.Context(), bh, 20, "app", "t")
+			require.NoError(t, err)
+			require.Empty(t, p.rows)
+			ctx := t.Context()
+			if !tc.skipMark {
+				source := newPartialRestoreSource([]*tableInfo{{dbName: "app", tblName: "t", relKind: tc.current}})
+				ctx = p.markPublicationReplacement(ctx, source)
+				require.Equal(t, tc.current, p.replacementKind)
+			}
+			bh.executedSQLs = nil
+			bh.executionAccountIDs = nil
+			bh.sql2result[tables] = newMrsForRestoreStringRows([]string{"id", "db", "name", "kind"}, tc.final)
+			bh.sql2result[publications] = newMrsForRestoreStringRows([]string{"table_list"}, tc.publication)
+			readErr := errors.New("catalog read failed")
+			if tc.readFailure != "" {
+				bh.sql2err[tc.readFailure] = readErr
+			}
+			err = p.rebind(ctx, bh)
+			switch {
+			case tc.readFailure != "":
+				require.ErrorIs(t, err, readErr)
+			case tc.wantMissing:
+				require.ErrorContains(t, err, missing)
+			default:
+				require.NoError(t, err)
+			}
+			if tc.wantLookup {
+				require.Equal(t, []string{tables, publications}, bh.executedSQLs)
+				require.Equal(t, []uint32{20, catalog.System_Account}, bh.executionAccountIDs)
+			} else {
+				require.Equal(t, []string{tables}, bh.executedSQLs)
+				require.Equal(t, []uint32{20}, bh.executionAccountIDs)
+			}
+		})
+	}
+}

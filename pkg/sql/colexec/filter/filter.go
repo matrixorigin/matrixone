@@ -43,7 +43,7 @@ func (filter *Filter) OpType() vm.OpType {
 // rejectsAllWithoutInput reports whether the first static predicate rejects
 // every row without evaluating the input. Runtime filters and ASSERT must run.
 func (filter *Filter) rejectsAllWithoutInput() bool {
-	if filter.IsAssert || len(filter.RuntimeFilterExprs) > 0 || len(filter.FilterExprs) == 0 || len(filter.Children) != 1 {
+	if filter.IsAssert || filter.OnRowsRemoved != nil || len(filter.RuntimeFilterExprs) > 0 || len(filter.FilterExprs) == 0 || len(filter.Children) != 1 {
 		return false
 	}
 	expr := filter.FilterExprs[0]
@@ -126,16 +126,13 @@ func (filter *Filter) Call(proc *process.Process) (_ vm.CallResult, err error) {
 		return inputResult, nil
 	}
 
+	inputRows := inputResult.Batch.RowCount()
 	if filter.ctr.selection.output || inputResult.Batch.HasSelection() {
 		output, err := filter.selectionCall(proc, inputResult.Batch)
 		if err != nil {
 			return vm.CancelResult, err
 		}
-		result := vm.NewCallResult()
-		if !filter.IsEnd {
-			result.Batch = output
-		}
-		return result, nil
+		return filter.result(proc, inputRows, output), nil
 	}
 
 	filterBat := inputResult.Batch
@@ -210,15 +207,18 @@ func (filter *Filter) Call(proc *process.Process) (_ vm.CallResult, err error) {
 		}
 	}
 
-	// bad design here. should compile a pipeline like `-> restrict -> output (just do clean work or memory reuse) -> `
-	// but not use the IsEnd flag to do the clean work.
-	result := vm.NewCallResult()
-	if filter.IsEnd {
-		result.Batch = nil
-	} else {
-		result.Batch = filterBat
+	return filter.result(proc, inputRows, filterBat), nil
+}
+
+func (filter *Filter) result(proc *process.Process, inputRows int, output *batch.Batch) vm.CallResult {
+	if filter.OnRowsRemoved != nil && inputRows > output.RowCount() {
+		filter.OnRowsRemoved(proc, inputRows-output.RowCount())
 	}
-	return result, nil
+	result := vm.NewCallResult()
+	if !filter.IsEnd {
+		result.Batch = output
+	}
+	return result
 }
 
 // postpone moves filter i, which failed at position pos, behind the others if
