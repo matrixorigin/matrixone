@@ -395,7 +395,7 @@ func (l *LocalETLFS) Delete(ctx context.Context, filePaths ...string) error {
 		if err != nil {
 			return err
 		}
-		if err := removeLocalFile(l.toNativeFilePath(path.File)); err != nil {
+		if err := removeLocalFiles(l.toNativeFilePath(path.File)); err != nil {
 			return err
 		}
 	}

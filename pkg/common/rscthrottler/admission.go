@@ -582,11 +582,24 @@ func (m *memThrottler) reserveWorkingSetCandidates(ctx context.Context, specs []
 		if c.queue[0] == n {
 			minimum := int64(math.MaxInt64)
 			selected := -1
+			preferred := -1
 			for i, candidate := range candidates {
 				delta := candidate.input + max(0, candidate.spec.IOBytes-c.workspacePromise.Load())
 				minimum = min(minimum, delta)
-				if m.physicalFits(delta) {
+				if !m.physicalFits(delta) {
+					continue
+				}
+				if selected < 0 {
 					selected = i
+				}
+				// A warm pipeline can have both a draining upload and a
+				// staged batch resident. Prefer room for both (estimated by
+				// two IO envelopes), or cold writers may emit one object per
+				// input window. This is not credit: D still needs a grant.
+				ioBytes := candidate.spec.IOBytes
+				if !candidate.spec.PreferWriterHeadroom ||
+					(ioBytes <= (math.MaxInt64-delta)/2 && m.physicalFits(delta+2*ioBytes)) {
+					preferred = i
 					break
 				}
 			}
@@ -598,6 +611,10 @@ func (m *memThrottler) reserveWorkingSetCandidates(ctx context.Context, specs []
 			// other-pool owners, physical usage and the shared workspace promise.
 			recoverFirst := !hasOwners && !reclaimed && selected > firstFeasible
 			if selected >= 0 && !recoverFirst {
+				// Never trigger a reclaim or wait just for the preference.
+				if preferred >= 0 {
+					selected = preferred
+				}
 				candidate := candidates[selected]
 				w := newWorkingSet(m, candidate.spec, candidate.input)
 				c.inputPromise.Add(candidate.input)
