@@ -409,6 +409,9 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	// guardedPaginationTags identifies row numbers used to guard computed
+	// scalar results until their correlation keys have matched.
+	guardedPaginationTags map[int32]bool
 	// quantifiedSubqueries counts the IN, ANY and ALL subqueries bound for
 	// this statement, each reference of a view or CTE again. NOT IN gets its
 	// NULL-correct join only when it is the only one (markNullAwareAnti).
