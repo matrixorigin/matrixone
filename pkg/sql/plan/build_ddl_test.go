@@ -6517,6 +6517,8 @@ func TestCreateTableAsSelectWithTimeFunctionPrecision(t *testing.T) {
 		expression string
 		wantFSP    int32
 	}{
+		{name: "compact datetime", expression: "time('30000101235959')", wantFSP: 0},
+		{name: "fractional compact datetime", expression: "time('30000101235959.12')", wantFSP: 2},
 		{name: "typed time", expression: "time(cast('00:00:00.123456' as time(6)))", wantFSP: 6},
 		{name: "decimal256", expression: "time(cast(123.1234567 as decimal(65,7)))", wantFSP: 6},
 		{name: "validated literal", expression: "time('00:00:00.1234')", wantFSP: 4},

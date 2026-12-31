@@ -81,7 +81,11 @@ func TestTableDumpTimeLiteralNullabilityEra(t *testing.T) {
 	// NOT NULL metadata. The dump consumer must re-bind it through the
 	// historical era instead of rejecting a legitimate generated expression.
 	persisted := proto.Clone(literal).(*plan.TableDef)
-	persisted.Cols[0].GetGeneratedCol().GetExpr().Typ.NotNullable = true
+	saved := persisted.Cols[0].GetGeneratedCol().GetExpr()
+	saved.GetF().Func.Obj = function.EncodeOverloadID(function.TIME, 5)
+	// The nullable era also saved overload 5 before compact text changed.
+	mustAnalyzeDumpBindings(t, compiler, persisted, persisted)
+	saved.Typ.NotNullable = true
 	mustAnalyzeDumpBindings(t, compiler, persisted, persisted)
 
 	// Exact-tree comparison still rejects forged mixed metadata: a stored
@@ -141,11 +145,13 @@ func TestTableDumpTimeIntermediateEraCombined(t *testing.T) {
 	// The post-8dd published tree kept the TIME node NOT NULL while the
 	// DATE conversion was already nullable.
 	stored := proto.Clone(def).(*plan.TableDef)
+	find(stored.Checks[0].Check, function.TIME).GetF().Func.Obj = function.EncodeOverloadID(function.TIME, 5)
 	find(stored.Checks[0].Check, function.TIME).Typ.NotNullable = true
 	mustAnalyzeDumpBindings(t, compiler, stored, stored)
 
 	// The pre-8dd published tree kept both nodes NOT NULL.
 	oldest := proto.Clone(def).(*plan.TableDef)
+	find(oldest.Checks[0].Check, function.TIME).GetF().Func.Obj = function.EncodeOverloadID(function.TIME, 5)
 	find(oldest.Checks[0].Check, function.TIME).Typ.NotNullable = true
 	find(oldest.Checks[0].Check, function.DATE).Typ.NotNullable = true
 	mustAnalyzeDumpBindings(t, compiler, oldest, oldest)
