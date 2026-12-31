@@ -227,7 +227,8 @@ type JobEntry struct {
 	reservation        *iterationReservation
 	// consumerType selects both batch-layout compatibility and watermark flush
 	// policy; the trigger-only jobSpec does not retain the consumer projection.
-	consumerType ConsumerType
+	consumerType       ConsumerType
+	idleWatermarkStale bool
 	// isIndexJob marks a ConsumerType_IndexSync job. It selects its own
 	// range, may share an in-step read, and uses IndexFlushWatermarkInterval.
 	isIndexJob bool

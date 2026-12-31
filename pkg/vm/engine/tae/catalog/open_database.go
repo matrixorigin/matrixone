@@ -122,7 +122,11 @@ func (catalog *Catalog) OpenDatabaseByName(ctx context.Context, account uint32, 
 }
 
 // MemorySize estimates the memory of the entry without its tables.
-func (e *DBEntry) MemorySize() int { return 1<<10 + len(e.createSql) }
+func (e *DBEntry) MemorySize() int {
+	e.RLock()
+	defer e.RUnlock()
+	return 1<<10 + len(e.createSql) + 72*e.mapSize
+}
 
 // UnloadDatabases removes entries of the candidates from the catalog, but not the
 // databases, until their estimated memory is at least size. It skips databases that

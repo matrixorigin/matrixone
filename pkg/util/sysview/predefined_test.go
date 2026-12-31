@@ -854,7 +854,7 @@ func TestInformationSchemaCurrentTablesOnlyAddsListingFilter(t *testing.T) {
 		name, current, historical string
 		branches                  int
 	}{
-		{"local", InformationSchemaTablesLocalCurrentDDL, InformationSchemaTablesV41DDL, 1},
+		{"local", strings.ReplaceAll(InformationSchemaTablesLocalCurrentDDL, commentTableValueProjection, commentTableStoredProjection), InformationSchemaTablesV41DDL, 1},
 		{"subscription", InformationSchemaTablesPreQueryPublicationDDL, InformationSchemaTablesV118DDL, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -880,7 +880,7 @@ func TestInformationSchemaCurrentTablesOnlyAddsListingFilter(t *testing.T) {
 
 func TestInformationSchemaQueryPublicationListingBoundaries(t *testing.T) {
 	oldTableBranches := strings.Split(InformationSchemaTablesPreQueryPublicationDDL, " UNION ALL ")
-	tableBranches := strings.Split(InformationSchemaTablesCurrentDDL, " UNION ALL ")
+	tableBranches := strings.Split(InformationSchemaTablesPreCommentValueDDL, " UNION ALL ")
 	require.Len(t, oldTableBranches, 2)
 	require.Len(t, tableBranches, 2)
 	require.Equal(t, oldTableBranches[0], tableBranches[0])
@@ -900,7 +900,7 @@ func TestInformationSchemaQueryPublicationListingBoundaries(t *testing.T) {
 	original = strings.NewReplacer(virtualColumnFilter, columnFilter,
 		queryPublicationLabelPredicate, "length(mc.attr_enum) > 0",
 		queryPublicationColumnPrivileges, "'select,insert,update,references'")
-	require.Equal(t, InformationSchemaColumnsPreQueryPublicationDDL, original.Replace(InformationSchemaColumnsDDL),
+	require.Equal(t, InformationSchemaColumnsPreQueryPublicationDDL, original.Replace(InformationSchemaColumnsPreCommentValueDDL),
 		"only the subscription COLUMNS source accepts virtual rows, renders empty ENUM members, and reports read-only privileges")
 	require.Contains(t, InformationSchemaColumnsDDL, "FROM mo_subscription_tables() mt WHERE mt.relkind = 'v' AND (")
 	require.NotContains(t, InformationSchemaColumnsPreQueryPublicationDDL, "mc.relkind = 'q'")
@@ -931,7 +931,7 @@ func TestInformationSchemaCurrentColumnsFiltersPhysicalIndexes(t *testing.T) {
 	// while applying the same physical-index filter as the current view.
 	localClone := InformationSchemaColumnsLocalCurrentDDL
 	require.Equal(t, 1, strings.Count(localClone, local))
-	require.Equal(t, InformationSchemaColumnsV41DDL, strings.Replace(localClone, " AND "+local, "", 1))
+	require.Equal(t, InformationSchemaColumnsV41DDL, strings.NewReplacer(" AND "+local, "", commentColumnValueProjection, commentColumnStoredProjection).Replace(localClone))
 	require.NotContains(t, localClone, "mo_subscription_columns()")
 	statements, err := mysql.Parse(context.Background(), current, 1)
 	require.NoError(t, err)
@@ -942,4 +942,51 @@ func TestInformationSchemaCurrentColumnsFiltersPhysicalIndexes(t *testing.T) {
 func TestSysViewProcesslistConnectionID(t *testing.T) {
 	assert.NotContains(t, InformationSchemaProcesslistDDL, "conn_id AS ID")
 	assert.Equal(t, strings.Replace(InformationSchemaProcesslistDDL, "proxy_host from", "proxy_host, conn_id AS ID from", 1), InformationSchemaProcesslistWithIDDDL)
+}
+
+const (
+	commentColumnStoredProjection = "mc.att_comment as COLUMN_COMMENT"
+	commentColumnValueProjection  = "replace(mc.att_comment, '''''', '''') as COLUMN_COMMENT"
+	commentTableStoredProjection  = "cast(rel_comment as text) AS TABLE_COMMENT"
+	commentTableValueProjection   = "cast(replace(rel_comment, '''''', '''') as text) AS TABLE_COMMENT"
+)
+
+func TestInformationSchemaCommentValueProjections(t *testing.T) {
+	for _, tc := range []struct {
+		name, ddl, oldDDL, valueProjection, storedProjection string
+		branches                                             int
+	}{
+		{"columns", InformationSchemaColumnsDDL, InformationSchemaColumnsPreCommentValueDDL, commentColumnValueProjection, commentColumnStoredProjection, 4},
+		{"tables", InformationSchemaTablesCurrentDDL, InformationSchemaTablesPreCommentValueDDL, commentTableValueProjection, commentTableStoredProjection, 2},
+		{"local columns", InformationSchemaColumnsLocalCurrentDDL, informationSchemaColumnsWithLocalPhysicalIndexFilter(InformationSchemaColumnsV41DDL), commentColumnValueProjection, commentColumnStoredProjection, 1},
+		{"local tables", InformationSchemaTablesLocalCurrentDDL, strings.Replace(InformationSchemaTablesV41DDL, catalog.NonTemporaryTableSQLPredicate("tbl"), catalog.NonTemporaryTableSQLPredicate("tbl")+" and "+catalog.NonIndexRelationSQLPredicate("tbl"), 1), commentTableValueProjection, commentTableStoredProjection, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.branches, strings.Count(tc.ddl, tc.valueProjection))
+			require.NotContains(t, tc.ddl, tc.storedProjection)
+			require.Equal(t, tc.oldDDL, strings.ReplaceAll(tc.ddl, tc.valueProjection, tc.storedProjection), "only comment value projections change")
+			require.NotContains(t, tc.oldDDL, tc.valueProjection)
+			assertInformationSchemaInitSQLParses(t, tc.ddl)
+			assertInformationSchemaInitSQLParses(t, tc.oldDDL)
+		})
+	}
+}
+
+func TestPreCommentColumnViewIdentityRemainsHistorical(t *testing.T) {
+	original := InformationSchemaColumnsPreCommentValueDDL
+	for _, ddl := range []string{original, strings.Replace(original, "CREATE VIEW ", "CREATE OR REPLACE VIEW ", 1), strings.Replace(original, "information_schema.COLUMNS", "information_schema.columns", 1)} {
+		adapted, ok := AdaptLegacyInformationSchemaColumnsDDL(ddl)
+		require.True(t, ok)
+		require.Equal(t, original, adapted)
+		view, ok := ViewMetadataColumnsDDL(ddl)
+		require.True(t, ok)
+		require.Contains(t, view, commentColumnStoredProjection)
+		require.NotContains(t, view, commentColumnValueProjection)
+		require.True(t, IsInformationSchemaColumnsMigrationDDL(ddl))
+		require.False(t, IsCurrentInformationSchemaColumnsDDL(ddl))
+	}
+	require.True(t, IsCurrentInformationSchemaColumnsDDL(InformationSchemaColumnsDDL))
+	require.True(t, IsInformationSchemaColumnsMigrationDDL(InformationSchemaColumnsDDL))
+	_, ok := AdaptLegacyInformationSchemaColumnsDDL(original + " ")
+	require.False(t, ok)
 }
