@@ -269,6 +269,15 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 			require.Equal(t, hits0[0].Score, hits[0].Score)
 		}
 	})
+
+	t.Run("canceled_prefix_does_not_pollute_cache", func(t *testing.T) {
+		cancelGS := idx.newGlobalStats()
+		cancelGS.stop = func() bool { return true }
+		require.Zero(t, cancelGS.dfBytes([]byte(strings.Repeat("x", 4096)+"1")))
+		require.Empty(t, cancelGS.dfCache)
+		require.Empty(t, cancelGS.prefixDfCache)
+		require.Zero(t, cancelGS.prefixDfBytes)
+	})
 }
 
 func TestGlobalStatsMemoizesLongExplicitTerms(t *testing.T) {
@@ -385,14 +394,14 @@ func TestGlobalStatsMemoizesLongExplicitTerms(t *testing.T) {
 		gs.idx = saved
 		require.Equal(t, numSegs, evalHits)
 
-		// 5. scanBooleanDAAT
+		// 5. scanBooleanDAATUntil
 		gs = idx.newGlobalStats()
 		var daatHits int
-		segs[0].scanBooleanDAAT(boolQ, BM25, nil, gs, func(int64, float32) { daatHits++ })
+		segs[0].scanBooleanDAATUntil(boolQ, BM25, nil, gs, nil, func(int64, float32) { daatHits++ })
 		require.Equal(t, map[string]int{long128: numSegs, long4k: numSegs}, gs.dfCache)
 		gs.idx = nil
 		for si := 1; si < numSegs; si++ {
-			segs[si].scanBooleanDAAT(boolQ, BM25, nil, gs, func(int64, float32) { daatHits++ })
+			segs[si].scanBooleanDAATUntil(boolQ, BM25, nil, gs, nil, func(int64, float32) { daatHits++ })
 		}
 		gs.idx = saved
 		require.Equal(t, numSegs, daatHits)
