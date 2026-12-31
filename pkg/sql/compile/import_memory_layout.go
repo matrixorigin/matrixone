@@ -147,6 +147,7 @@ func memoryManifestLayout(manifest MemoryManifest, unit int64) (*process.ImportM
 			var capacity int64
 			var err error
 			if stage.InsertOnly {
+				spec.PreferWriterHeadroom = manifest.Parallel > 1
 				capacity, err = colexec.InsertMetadataOutputEnvelope(unit, max(1, stage.TableCount))
 			} else {
 				capacity, err = multi_update.OutputEnvelope(unit, maxRow, max(1, stage.TableCount))
@@ -193,6 +194,7 @@ func memoryManifestLayout(manifest MemoryManifest, unit int64) (*process.ImportM
 	}
 
 	spec.IOBytes = meta.IOBytes
+	spec.PreferWriterHeadroom = spec.PreferWriterHeadroom && meta.SourceBytes > 0
 	spec.Inputs[0].Bytes = meta.SourceBytes
 	spec.Inputs[1].Bytes = meta.OutputBytes
 	if len(producerBounds) > 0 && meta.OutputBytes > 0 {

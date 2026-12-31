@@ -39,8 +39,7 @@ type TxnClientCreateOption func(*txnClient)
 
 // TxnTimestampAware transaction timestamp aware
 type TxnTimestampAware interface {
-	// MinTimestamp returns the earliest assigned snapshot of queued, active
-	// and remote readers, or zero if none. It never waits for logtail application.
+	// Minimum Active Transaction Timestamp
 	MinTimestamp() timestamp.Timestamp
 	// WaitLogTailAppliedAt wait log tail applied at ts
 	WaitLogTailAppliedAt(ctx context.Context, ts timestamp.Timestamp) (timestamp.Timestamp, error)
@@ -75,12 +74,8 @@ type TxnClient interface {
 
 	// NewWithSnapshot creates a txn operator from a snapshot. The snapshot must
 	// be from a CN coordinator txn operator. Before returning, it waits until
-	// the local CN has applied every logtail visible to the snapshot. The
-	// caller must release the local GC pin after the last remote read.
-	NewWithSnapshot(ctx context.Context, snapshot txn.CNTxnSnapshot) (TxnOperator, func(), error)
-	// FenceRemoteSnapshots prevents a delayed fragment from reopening a
-	// snapshot after its coordinator finished and GC passed that snapshot.
-	FenceRemoteSnapshots(through timestamp.Timestamp) timestamp.Timestamp
+	// the local CN has applied every logtail visible to the snapshot.
+	NewWithSnapshot(ctx context.Context, snapshot txn.CNTxnSnapshot) (TxnOperator, error)
 	// Close closes client.sender
 	Close() error
 	// RefreshExpressionEnabled return true if refresh expression feature enabled

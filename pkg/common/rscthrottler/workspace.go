@@ -75,6 +75,8 @@ type WorkingSetSpec struct {
 	UnitBytes int64
 	Inputs    []InputSlotSpec
 	IOBytes   int64
+	// PreferWriterHeadroom is a ranking hint, never an extra reservation.
+	PreferWriterHeadroom bool
 }
 
 // WorkingSet is admitted before execution locks and the first input read.

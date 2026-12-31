@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -103,17 +104,25 @@ func ensureLocalDir(path string) error {
 	return dir.Close()
 }
 
-func removeLocalFile(path string) error {
-	if err := os.Remove(path); err != nil {
-		if os.IsNotExist(err) {
-			return nil
+// removeLocalFiles removes the files that exist. It goes on after an error. Each
+// directory is synced once, after the last of its files.
+func removeLocalFiles(paths ...string) error {
+	errs := make([]error, 0, 2)
+	dirs := make(map[string]struct{}, 1)
+	for _, path := range paths {
+		if err := os.Remove(path); err == nil {
+			dirs[filepath.Dir(path)] = struct{}{}
+		} else if !os.IsNotExist(err) {
+			errs = append(errs, err)
 		}
-		return err
 	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
+	for path := range dirs {
+		dir, err := os.Open(path)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		errs = append(errs, dir.Sync(), dir.Close())
 	}
-	defer dir.Close()
-	return dir.Sync()
+	return errors.Join(errs...)
 }

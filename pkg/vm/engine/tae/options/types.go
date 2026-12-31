@@ -48,7 +48,7 @@ const (
 	DefaultGCCheckpointInterval          = time.Minute
 	DefaultOverallFlushMemControl        = common.Const1GBytes
 
-	DefaultScanGCInterval    = time.Minute * 30
+	DefaultScanGCInterval    = time.Minute * 5
 	DefaultGCTTL             = time.Hour
 	DefaultGCInMemoryTTL     = time.Hour
 	DefaultGCMergeCount      = 40
@@ -79,8 +79,6 @@ type Options struct {
 	IncrementalDedup          bool
 	IsStandalone              bool
 	GCTimeCheckerFactory      func(any) func(*types.TS) bool
-	MinActiveSnapshot         func(context.Context, types.TS) (types.TS, error) `toml:"-"`
-	ObserveGCReaders          func(context.Context) (types.TS, error)           `toml:"-"`
 
 	Fs                fileservice.FileService                  `toml:"-"`
 	LocalFs           fileservice.FileService                  `toml:"-"`
