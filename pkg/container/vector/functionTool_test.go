@@ -258,6 +258,10 @@ func TestPreExtendAndReset(t *testing.T) {
 
 func TestPreExtendAndResetExpandsFoldedFixedResult(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
 	result := MustFunctionResult[int64](NewFunctionResultWrapper(types.T_int64.ToType(), mp))
 	t.Cleanup(result.Free)
 
