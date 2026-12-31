@@ -17,6 +17,7 @@ package docx
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"fmt"
 	"io"
 	"os"
@@ -217,7 +218,7 @@ func TestWiki(t *testing.T) {
 }
 
 func TestBoundedWordDocument(t *testing.T) {
-	for _, name := range []string{"testfiles/test.docx", "testfiles/test2.docx"} {
+	for _, name := range []string{"testfiles/test.docx", "testfiles/test2.docx", "testfiles/wiki.docx"} {
 		data, err := os.ReadFile(name)
 		require.NoError(t, err)
 		want, err := GetPlainText(data)
@@ -300,6 +301,9 @@ func TestBoundedWordOversizedMarkup(t *testing.T) {
 	zipDoc := func(xmlBody string) []byte {
 		var compressed bytes.Buffer
 		z := zip.NewWriter(&compressed)
+		z.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+			return flate.NewWriter(out, flate.BestSpeed)
+		})
 		w, err := z.Create("word/document.xml")
 		require.NoError(t, err)
 		_, err = io.WriteString(w, xmlBody)
@@ -334,6 +338,32 @@ func TestBoundedWordOversizedMarkup(t *testing.T) {
 	_, err = GetPlainTextLimited(markupDoc, 2)
 	require.ErrorContains(t, err, "Data too long for blob")
 
+	// Cumulative oversized attributes on a single element (>4 MiB even at
+	// 32 KiB/attr) and long leading-zero numeric entities must match xml.Decoder.
+	var wideTag strings.Builder
+	wideTag.WriteString("<p")
+	hugeVal := strings.Repeat("a", 512<<10)
+	for i := 0; i < 129; i++ {
+		fmt.Fprintf(&wideTag, ` a%d="%s"`, i, hugeVal)
+	}
+	wideTag.WriteString("><r><t>x</t></r></p>")
+	wideDoc := zipDoc(wideTag.String())
+	require.Less(t, len(wideDoc), 1<<18)
+	got, err = GetPlainTextLimited(wideDoc, 2)
+	require.NoError(t, err)
+	require.Equal(t, "x\n", string(got))
+
+	zeros := strings.Repeat("0", 1<<15)
+	zeroRefXML := `<p a="&#` + zeros + `65;"><r><t>&#` + zeros + `120;&#x` + zeros + `79;</t></r></p>`
+	zeroDoc := zipDoc(zeroRefXML)
+	wantZero, err := GetPlainText(zeroDoc)
+	require.NoError(t, err)
+	got, err = GetPlainTextLimited(zeroDoc, len(wantZero))
+	require.NoError(t, err)
+	require.Equal(t, wantZero, got)
+	_, err = readText(strings.NewReader(`<p><r><t>&#`+zeros+`;</t></r></p>`), 16)
+	require.Error(t, err)
+
 	// Malformed XML inside oversized markup must still fail validation.
 	for _, bad := range []string{
 		"<" + spaces + "p><r><t>x</t></r></p>",
@@ -343,6 +373,7 @@ func TestBoundedWordOversizedMarkup(t *testing.T) {
 		`<p big="` + bigAttr + `&bogus;"><r><t>x</t></r></p>`,
 		`<p big="` + bigAttr + "\x00" + `"><r><t>x</t></r></p>`,
 		`<p big="` + bigAttr + "\xff" + `"><r><t>x</t></r></p>`,
+		`<p big="` + "\xc3b\xa9" + `"><r><t>x</t></r></p>`,
 		`<p big="` + bigAttr,
 		`<p` + manyAttrs + ` badattr><r><t>x</t></r></p>`,
 		`<p` + manyAttrs + ` 1bad="1"><r><t>x</t></r></p>`,
