@@ -649,8 +649,13 @@ func TestAlphaTaskSubscribeError(t *testing.T) {
 	d.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
+	consumed := make(chan struct{})
+	defer func() {
+		cancel()
+		<-consumed
+	}()
 	go func() {
+		defer close(consumed)
 		for {
 			select {
 			case tbl := <-d.tblQueue:
