@@ -448,34 +448,88 @@ func (m *jsonSchemaTier2Matcher) Match(ctx context.Context, evalCtx jsonschema.R
 
 // --- Input Parsing & Operator State ---
 
-func parseJsonSchemaInput(ctx context.Context, raw []byte, isStr, isSchema bool, fnName, invalidReason string) (bytejson.ByteJson, error) {
+type jsonSchemaInputDecoder func(ctx context.Context, raw []byte, fnName string) (bytejson.ByteJson, error)
+
+func decodeJsonSchemaString(ctx context.Context, raw []byte, fnName string) (bytejson.ByteJson, error) {
 	if err := ctx.Err(); err != nil {
 		return bytejson.Null, err
 	}
-	if isSchema && len(raw) > jsonschema.MaxSchemaBytes {
+	if len(raw) > jsonschema.MaxSchemaBytes {
 		return bytejson.Null, moerr.NewInvalidArg(ctx, fnName, "JSON schema exceeds maximum supported size")
 	}
-	if isStr {
-		bj, err := types.ParseSliceToByteJsonWithDepthLimit(raw, bytejson.JSONDocumentMaxNestingDepth)
-		if err != nil {
-			return bytejson.Null, jsonSchemaParseError(ctx, fnName, err, invalidReason)
-		}
-		if err := ctx.Err(); err != nil {
-			return bytejson.Null, err
-		}
-		return bj, nil
-	}
-	if len(raw) == 0 {
-		return bytejson.Null, moerr.NewInvalidArg(ctx, fnName, invalidReason)
-	}
-	bj := types.DecodeJson(raw)
-	if err := bytejson.ValidateStoredJSONDocument(bj); err != nil {
-		return bytejson.Null, jsonSchemaParseError(ctx, fnName, err, invalidReason)
+	bj, err := types.ParseSliceToByteJsonWithDepthLimit(raw, bytejson.JSONDocumentMaxNestingDepth)
+	if err != nil {
+		return bytejson.Null, jsonSchemaParseError(ctx, fnName, err, "invalid schema JSON")
 	}
 	if err := ctx.Err(); err != nil {
 		return bytejson.Null, err
 	}
 	return bj, nil
+}
+
+func decodeJsonSchemaBinary(ctx context.Context, raw []byte, fnName string) (bytejson.ByteJson, error) {
+	if err := ctx.Err(); err != nil {
+		return bytejson.Null, err
+	}
+	if len(raw) > jsonschema.MaxSchemaBytes {
+		return bytejson.Null, moerr.NewInvalidArg(ctx, fnName, "JSON schema exceeds maximum supported size")
+	}
+	if len(raw) == 0 {
+		return bytejson.Null, moerr.NewInvalidArg(ctx, fnName, "invalid schema JSON")
+	}
+	bj := types.DecodeJson(raw)
+	if err := bytejson.ValidateStoredJSONDocument(bj); err != nil {
+		return bytejson.Null, jsonSchemaParseError(ctx, fnName, err, "invalid schema JSON")
+	}
+	if err := ctx.Err(); err != nil {
+		return bytejson.Null, err
+	}
+	return bj, nil
+}
+
+func decodeJsonDocString(ctx context.Context, raw []byte, fnName string) (bytejson.ByteJson, error) {
+	if err := ctx.Err(); err != nil {
+		return bytejson.Null, err
+	}
+	bj, err := types.ParseSliceToByteJsonWithDepthLimit(raw, bytejson.JSONDocumentMaxNestingDepth)
+	if err != nil {
+		return bytejson.Null, jsonSchemaParseError(ctx, fnName, err, "invalid document JSON")
+	}
+	if err := ctx.Err(); err != nil {
+		return bytejson.Null, err
+	}
+	return bj, nil
+}
+
+func decodeJsonDocBinary(ctx context.Context, raw []byte, fnName string) (bytejson.ByteJson, error) {
+	if err := ctx.Err(); err != nil {
+		return bytejson.Null, err
+	}
+	if len(raw) == 0 {
+		return bytejson.Null, moerr.NewInvalidArg(ctx, fnName, "invalid document JSON")
+	}
+	bj := types.DecodeJson(raw)
+	if err := bytejson.ValidateStoredJSONDocument(bj); err != nil {
+		return bytejson.Null, jsonSchemaParseError(ctx, fnName, err, "invalid document JSON")
+	}
+	if err := ctx.Err(); err != nil {
+		return bytejson.Null, err
+	}
+	return bj, nil
+}
+
+func selectJsonSchemaDecoder(isStr bool) jsonSchemaInputDecoder {
+	if isStr {
+		return decodeJsonSchemaString
+	}
+	return decodeJsonSchemaBinary
+}
+
+func selectJsonDocDecoder(isStr bool) jsonSchemaInputDecoder {
+	if isStr {
+		return decodeJsonDocString
+	}
+	return decodeJsonDocBinary
 }
 
 func jsonSchemaParseError(ctx context.Context, fnName string, err error, invalidReason string) error {
@@ -589,11 +643,20 @@ func (op *opBuiltInJsonSchema) retainedBytes() uint64 {
 }
 
 func (op *opBuiltInJsonSchema) compileOrReuseConst(ctx context.Context, schemaBytes []byte, schemaIsStr bool) (*jsonschema.CompiledSchema, error) {
+	return op.compileOrReuseConstWithDecoder(ctx, schemaBytes, schemaIsStr, selectJsonSchemaDecoder(schemaIsStr))
+}
+
+func (op *opBuiltInJsonSchema) compileOrReuseConstWithDecoder(
+	ctx context.Context,
+	schemaBytes []byte,
+	schemaIsStr bool,
+	decodeSchema jsonSchemaInputDecoder,
+) (*jsonschema.CompiledSchema, error) {
 	if op.hasCached && op.cachedIsStr == schemaIsStr && bytes.Equal(op.cachedRaw, schemaBytes) {
 		op.compileHits++
 		return op.compiled, nil
 	}
-	schemaBJ, err := parseJsonSchemaInput(ctx, schemaBytes, schemaIsStr, true, op.fnName, "invalid schema JSON")
+	schemaBJ, err := decodeSchema(ctx, schemaBytes, op.fnName)
 	if err != nil {
 		return nil, err
 	}
@@ -621,17 +684,31 @@ func (op *opBuiltInJsonSchema) eval(ivecs []*vector.Vector, result vector.Functi
 	if err := proc.Ctx.Err(); err != nil {
 		return err
 	}
+	if length == 0 {
+		return nil
+	}
 	result.UseOptFunctionParamFrame(2)
 
+	// Resolve all batch-invariant argument representation, constness, and result
+	// form decisions once before entering any vector loop.
 	schemaIsStr := ivecs[0].GetType().Oid.IsMySQLString()
-	docIsStr := ivecs[1].GetType().Oid.IsMySQLString()
+	decodeSchema := selectJsonSchemaDecoder(schemaIsStr)
+	decodeDoc := selectJsonDocDecoder(ivecs[1].GetType().Oid.IsMySQLString())
 	schemaIsConst := ivecs[0].IsConst()
 
 	var err error
 	if op.boolResult {
-		err = op.evalBool(ivecs, result, proc, length, schemaIsStr, docIsStr, schemaIsConst)
+		if schemaIsConst {
+			err = op.evalBoolConstSchema(ivecs, result, proc, length, schemaIsStr, decodeSchema, decodeDoc)
+		} else {
+			err = op.evalBoolDynamicSchema(ivecs, result, proc, length, decodeSchema, decodeDoc)
+		}
 	} else {
-		err = op.evalReport(ivecs, result, proc, length, schemaIsStr, docIsStr, schemaIsConst)
+		if schemaIsConst {
+			err = op.evalReportConstSchema(ivecs, result, proc, length, schemaIsStr, decodeSchema, decodeDoc)
+		} else {
+			err = op.evalReportDynamicSchema(ivecs, result, proc, length, decodeSchema, decodeDoc)
+		}
 	}
 	if err != nil {
 		return err
@@ -639,54 +716,56 @@ func (op *opBuiltInJsonSchema) eval(ivecs []*vector.Vector, result vector.Functi
 	return proc.Ctx.Err()
 }
 
-func (op *opBuiltInJsonSchema) evalBool(
+func (op *opBuiltInJsonSchema) evalBoolConstSchema(
 	ivecs []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	schemaIsStr, docIsStr, schemaIsConst bool,
+	schemaIsStr bool,
+	decodeSchema, decodeDoc jsonSchemaInputDecoder,
 ) error {
 	rs := vector.MustFunctionResult[bool](result)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, ivecs[0])
 	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, ivecs[1])
 
-	var compiled *jsonschema.CompiledSchema
-	if schemaIsConst {
-		schemaBytes, null := p1.GetStrValue(0)
-		if null || !hasEvaluableJsonSchemaDoc(p2, length) {
-			for i := uint64(0); i < uint64(length); i++ {
-				rs.AppendMustNull()
-			}
-			return nil
+	schemaBytes, schemaNull := p1.GetStrValue(0)
+	docHasNull := ivecs[1].HasNull()
+	if schemaNull || ivecs[1].IsConstNull() || (docHasNull && !hasEvaluableJsonSchemaDoc(p2, length)) {
+		for i := uint64(0); i < uint64(length); i++ {
+			rs.AppendMustNull()
 		}
-		var err error
-		compiled, err = op.compileOrReuseConst(proc.Ctx, schemaBytes, schemaIsStr)
-		if err != nil {
-			return err
-		}
+		return nil
+	}
+	compiled, err := op.compileOrReuseConstWithDecoder(proc.Ctx, schemaBytes, schemaIsStr, decodeSchema)
+	if err != nil {
+		return err
 	}
 
 	batchRegex := newJsonSchemaRegexEvalCtx()
 	defer batchRegex.Close()
 
+	if !docHasNull {
+		for i := uint64(0); i < uint64(length); i++ {
+			docBytes, _ := p2.GetStrValue(i)
+			res, err := op.validateCompiledDoc(proc.Ctx, compiled, docBytes, decodeDoc, false, batchRegex)
+			if err != nil {
+				return err
+			}
+			rs.AppendMustValue(res.Valid)
+		}
+		return nil
+	}
+
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := proc.Ctx.Err(); err != nil {
 			return err
 		}
-		if schemaIsConst {
-			if _, null2 := p2.GetStrValue(i); null2 {
-				rs.AppendMustNull()
-				continue
-			}
-		} else {
-			_, null1 := p1.GetStrValue(i)
-			_, null2 := p2.GetStrValue(i)
-			if null1 || null2 {
-				rs.AppendMustNull()
-				continue
-			}
+		docBytes, null2 := p2.GetStrValue(i)
+		if null2 {
+			rs.AppendMustNull()
+			continue
 		}
-		res, err := op.validateRow(proc.Ctx, p1, p2, i, schemaIsStr, docIsStr, compiled, false, batchRegex)
+		res, err := op.validateCompiledDoc(proc.Ctx, compiled, docBytes, decodeDoc, false, batchRegex)
 		if err != nil {
 			return err
 		}
@@ -695,54 +774,115 @@ func (op *opBuiltInJsonSchema) evalBool(
 	return nil
 }
 
-func (op *opBuiltInJsonSchema) evalReport(
+func (op *opBuiltInJsonSchema) evalBoolDynamicSchema(
 	ivecs []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	schemaIsStr, docIsStr, schemaIsConst bool,
+	decodeSchema, decodeDoc jsonSchemaInputDecoder,
 ) error {
-	rs := vector.MustFunctionResult[types.Varlena](result)
+	rs := vector.MustFunctionResult[bool](result)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, ivecs[0])
 	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, ivecs[1])
 
-	var compiled *jsonschema.CompiledSchema
-	if schemaIsConst {
-		schemaBytes, null := p1.GetStrValue(0)
-		if null || !hasEvaluableJsonSchemaDoc(p2, length) {
-			for i := uint64(0); i < uint64(length); i++ {
-				rs.AppendMustNullForBytesResult()
-			}
-			return nil
+	if ivecs[0].IsConstNull() || ivecs[1].IsConstNull() {
+		for i := uint64(0); i < uint64(length); i++ {
+			rs.AppendMustNull()
 		}
-		var err error
-		compiled, err = op.compileOrReuseConst(proc.Ctx, schemaBytes, schemaIsStr)
-		if err != nil {
-			return err
-		}
+		return nil
 	}
 
 	batchRegex := newJsonSchemaRegexEvalCtx()
 	defer batchRegex.Close()
 
+	if !ivecs[0].HasNull() && !ivecs[1].HasNull() {
+		for i := uint64(0); i < uint64(length); i++ {
+			schemaBytes, _ := p1.GetStrValue(i)
+			docBytes, _ := p2.GetStrValue(i)
+			res, err := op.validateDynamicRow(proc.Ctx, schemaBytes, docBytes, decodeSchema, decodeDoc, false, batchRegex)
+			if err != nil {
+				return err
+			}
+			rs.AppendMustValue(res.Valid)
+		}
+		return nil
+	}
+
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := proc.Ctx.Err(); err != nil {
 			return err
 		}
-		if schemaIsConst {
-			if _, null2 := p2.GetStrValue(i); null2 {
-				rs.AppendMustNullForBytesResult()
-				continue
+		schemaBytes, null1 := p1.GetStrValue(i)
+		docBytes, null2 := p2.GetStrValue(i)
+		if null1 || null2 {
+			rs.AppendMustNull()
+			continue
+		}
+		res, err := op.validateDynamicRow(proc.Ctx, schemaBytes, docBytes, decodeSchema, decodeDoc, false, batchRegex)
+		if err != nil {
+			return err
+		}
+		rs.AppendMustValue(res.Valid)
+	}
+	return nil
+}
+
+func (op *opBuiltInJsonSchema) evalReportConstSchema(
+	ivecs []*vector.Vector,
+	result vector.FunctionResultWrapper,
+	proc *process.Process,
+	length int,
+	schemaIsStr bool,
+	decodeSchema, decodeDoc jsonSchemaInputDecoder,
+) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, ivecs[0])
+	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, ivecs[1])
+
+	schemaBytes, schemaNull := p1.GetStrValue(0)
+	docHasNull := ivecs[1].HasNull()
+	if schemaNull || ivecs[1].IsConstNull() || (docHasNull && !hasEvaluableJsonSchemaDoc(p2, length)) {
+		for i := uint64(0); i < uint64(length); i++ {
+			rs.AppendMustNullForBytesResult()
+		}
+		return nil
+	}
+	compiled, err := op.compileOrReuseConstWithDecoder(proc.Ctx, schemaBytes, schemaIsStr, decodeSchema)
+	if err != nil {
+		return err
+	}
+
+	batchRegex := newJsonSchemaRegexEvalCtx()
+	defer batchRegex.Close()
+
+	if !docHasNull {
+		for i := uint64(0); i < uint64(length); i++ {
+			docBytes, _ := p2.GetStrValue(i)
+			res, err := op.validateCompiledDoc(proc.Ctx, compiled, docBytes, decodeDoc, true, batchRegex)
+			if err != nil {
+				return err
 			}
-		} else {
-			_, null1 := p1.GetStrValue(i)
-			_, null2 := p2.GetStrValue(i)
-			if null1 || null2 {
-				rs.AppendMustNullForBytesResult()
-				continue
+			report, err := buildNativeSchemaValidationReport(res)
+			if err != nil {
+				return err
+			}
+			if err := rs.AppendByteJson(report, false); err != nil {
+				return err
 			}
 		}
-		res, err := op.validateRow(proc.Ctx, p1, p2, i, schemaIsStr, docIsStr, compiled, true, batchRegex)
+		return nil
+	}
+
+	for i := uint64(0); i < uint64(length); i++ {
+		if err := proc.Ctx.Err(); err != nil {
+			return err
+		}
+		docBytes, null2 := p2.GetStrValue(i)
+		if null2 {
+			rs.AppendMustNullForBytesResult()
+			continue
+		}
+		res, err := op.validateCompiledDoc(proc.Ctx, compiled, docBytes, decodeDoc, true, batchRegex)
 		if err != nil {
 			return err
 		}
@@ -757,33 +897,105 @@ func (op *opBuiltInJsonSchema) evalReport(
 	return nil
 }
 
-func (op *opBuiltInJsonSchema) validateRow(
+func (op *opBuiltInJsonSchema) evalReportDynamicSchema(
+	ivecs []*vector.Vector,
+	result vector.FunctionResultWrapper,
+	proc *process.Process,
+	length int,
+	decodeSchema, decodeDoc jsonSchemaInputDecoder,
+) error {
+	rs := vector.MustFunctionResult[types.Varlena](result)
+	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, ivecs[0])
+	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, ivecs[1])
+
+	if ivecs[0].IsConstNull() || ivecs[1].IsConstNull() {
+		for i := uint64(0); i < uint64(length); i++ {
+			rs.AppendMustNullForBytesResult()
+		}
+		return nil
+	}
+
+	batchRegex := newJsonSchemaRegexEvalCtx()
+	defer batchRegex.Close()
+
+	if !ivecs[0].HasNull() && !ivecs[1].HasNull() {
+		for i := uint64(0); i < uint64(length); i++ {
+			schemaBytes, _ := p1.GetStrValue(i)
+			docBytes, _ := p2.GetStrValue(i)
+			res, err := op.validateDynamicRow(proc.Ctx, schemaBytes, docBytes, decodeSchema, decodeDoc, true, batchRegex)
+			if err != nil {
+				return err
+			}
+			report, err := buildNativeSchemaValidationReport(res)
+			if err != nil {
+				return err
+			}
+			if err := rs.AppendByteJson(report, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for i := uint64(0); i < uint64(length); i++ {
+		if err := proc.Ctx.Err(); err != nil {
+			return err
+		}
+		schemaBytes, null1 := p1.GetStrValue(i)
+		docBytes, null2 := p2.GetStrValue(i)
+		if null1 || null2 {
+			rs.AppendMustNullForBytesResult()
+			continue
+		}
+		res, err := op.validateDynamicRow(proc.Ctx, schemaBytes, docBytes, decodeSchema, decodeDoc, true, batchRegex)
+		if err != nil {
+			return err
+		}
+		report, err := buildNativeSchemaValidationReport(res)
+		if err != nil {
+			return err
+		}
+		if err := rs.AppendByteJson(report, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (op *opBuiltInJsonSchema) validateDynamicRow(
 	ctx context.Context,
-	p1, p2 vector.FunctionParameterWrapper[types.Varlena],
-	row uint64,
-	schemaIsStr, docIsStr bool,
-	compiled *jsonschema.CompiledSchema,
+	schemaBytes, docBytes []byte,
+	decodeSchema, decodeDoc jsonSchemaInputDecoder,
 	needReport bool,
 	batchRegex *jsonSchemaRegexEvalCtx,
 ) (jsonschema.ValidationResult, error) {
 	if err := ctx.Err(); err != nil {
 		return jsonschema.ValidationResult{}, err
 	}
-	if compiled == nil {
-		schemaBytes, _ := p1.GetStrValue(row)
-		schemaBJ, err := parseJsonSchemaInput(ctx, schemaBytes, schemaIsStr, true, op.fnName, "invalid schema JSON")
-		if err != nil {
-			return jsonschema.ValidationResult{}, err
-		}
-		compiled, err = compileByteJsonDraft4Schema(ctx, op.fnName, schemaBJ)
-		if err != nil {
-			return jsonschema.ValidationResult{}, err
-		}
-		op.compiles++
+	schemaBJ, err := decodeSchema(ctx, schemaBytes, op.fnName)
+	if err != nil {
+		return jsonschema.ValidationResult{}, err
 	}
+	compiled, err := compileByteJsonDraft4Schema(ctx, op.fnName, schemaBJ)
+	if err != nil {
+		return jsonschema.ValidationResult{}, err
+	}
+	op.compiles++
+	return op.validateCompiledDoc(ctx, compiled, docBytes, decodeDoc, needReport, batchRegex)
+}
 
-	docBytes, _ := p2.GetStrValue(row)
-	docBJ, err := parseJsonSchemaInput(ctx, docBytes, docIsStr, false, op.fnName, "invalid document JSON")
+func (op *opBuiltInJsonSchema) validateCompiledDoc(
+	ctx context.Context,
+	compiled *jsonschema.CompiledSchema,
+	docBytes []byte,
+	decodeDoc jsonSchemaInputDecoder,
+	needReport bool,
+	batchRegex *jsonSchemaRegexEvalCtx,
+) (jsonschema.ValidationResult, error) {
+	if err := ctx.Err(); err != nil {
+		return jsonschema.ValidationResult{}, err
+	}
+	docBJ, err := decodeDoc(ctx, docBytes, op.fnName)
 	if err != nil {
 		return jsonschema.ValidationResult{}, err
 	}

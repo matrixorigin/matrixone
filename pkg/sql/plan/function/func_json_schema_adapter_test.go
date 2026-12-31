@@ -886,7 +886,7 @@ func TestJsonSchemaValidationBoundaries(t *testing.T) {
 						if !isStr {
 							raw = mustJsonBinaryString(t, doc)
 						}
-						_, err := parseJsonSchemaInput(proc.Ctx, []byte(raw), isStr, false, "json_schema_valid", "invalid document JSON")
+						_, err := selectJsonDocDecoder(isStr)(proc.Ctx, []byte(raw), "json_schema_valid")
 						require.ErrorContains(t, err, jsonschema.ErrReasonDepth)
 					}
 					continue
@@ -1059,5 +1059,111 @@ func TestJsonSchemaFinalRowCancellation(t *testing.T) {
 		require.NoError(t, op.eval(tc.parameters, tc.result, proc, tc.fnLength))
 		require.Equal(t, before, jsonSchemaRegexp2ActiveBytes.Load())
 		require.NoError(t, op.free())
+	}
+}
+
+func TestJsonSchemaPreLoopDispatchMatrix(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	schemaText := `{"type":"integer","minimum":10}`
+	schemaBin := mustJsonBinaryString(t, schemaText)
+	badSchema := `true`
+
+	encodeVal := func(typ types.Type, s string) string {
+		if typ.Oid == types.T_json {
+			return mustJsonBinaryString(t, s)
+		}
+		return s
+	}
+
+	failReport := mustJsonBinaryString(t, `{"document-location":"#","reason":"The JSON document location '#' failed requirement 'minimum' at JSON Schema location '#'","schema-failed-keyword":"minimum","schema-location":"#","valid":false}`)
+	okReport := mustJsonBinaryString(t, `{"valid":true}`)
+
+	for _, pair := range [][2]types.Type{
+		{types.T_varchar.ToType(), types.T_varchar.ToType()},
+		{types.T_json.ToType(), types.T_json.ToType()},
+		{types.T_varchar.ToType(), types.T_json.ToType()},
+		{types.T_json.ToType(), types.T_varchar.ToType()},
+	} {
+		sVal := schemaText
+		if pair[0].Oid == types.T_json {
+			sVal = schemaBin
+		}
+		dOk := encodeVal(pair[1], `12`)
+		dFail := encodeVal(pair[1], `5`)
+
+		t.Run(fmt.Sprintf("%s_%s", pair[0].Oid, pair[1].Oid), func(t *testing.T) {
+			// 1. Constant schema + null-free docs (both valid & report)
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, nil),
+				NewFunctionTestConstInput(pair[0], []string{sVal, sVal}, nil),
+				NewFunctionTestInput(pair[1], []string{dOk, dFail}, nil),
+			)
+			checkFunction(t, proc, JsonSchemaValidationReport,
+				NewFunctionTestResult(types.T_json.ToType(), false, []string{okReport, failReport}, nil),
+				NewFunctionTestConstInput(pair[0], []string{sVal, sVal}, nil),
+				NewFunctionTestInput(pair[1], []string{dOk, dFail}, nil),
+			)
+
+			// 2. Constant schema + nullable docs (both valid & report)
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false, false}, []bool{false, true, false}),
+				NewFunctionTestConstInput(pair[0], []string{sVal, sVal, sVal}, nil),
+				NewFunctionTestInput(pair[1], []string{dOk, "", dFail}, []bool{false, true, false}),
+			)
+			checkFunction(t, proc, JsonSchemaValidationReport,
+				NewFunctionTestResult(types.T_json.ToType(), false, []string{okReport, "", failReport}, []bool{false, true, false}),
+				NewFunctionTestConstInput(pair[0], []string{sVal, sVal, sVal}, nil),
+				NewFunctionTestInput(pair[1], []string{dOk, "", dFail}, []bool{false, true, false}),
+			)
+
+			// 3. Constant invalid schema + const-NULL doc short-circuit (both valid & report)
+			badS := encodeVal(pair[0], badSchema)
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, []bool{true, true}),
+				NewFunctionTestConstInput(pair[0], []string{badS, badS}, nil),
+				NewFunctionTestConstInput(pair[1], []string{"", ""}, []bool{true, true}),
+			)
+			checkFunction(t, proc, JsonSchemaValidationReport,
+				NewFunctionTestResult(types.T_json.ToType(), false, []string{"", ""}, []bool{true, true}),
+				NewFunctionTestConstInput(pair[0], []string{badS, badS}, nil),
+				NewFunctionTestConstInput(pair[1], []string{"", ""}, []bool{true, true}),
+			)
+
+			// 4. Dynamic schema + null-free docs (both valid & report)
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, nil),
+				NewFunctionTestInput(pair[0], []string{sVal, sVal}, nil),
+				NewFunctionTestInput(pair[1], []string{dOk, dFail}, nil),
+			)
+			checkFunction(t, proc, JsonSchemaValidationReport,
+				NewFunctionTestResult(types.T_json.ToType(), false, []string{okReport, failReport}, nil),
+				NewFunctionTestInput(pair[0], []string{sVal, sVal}, nil),
+				NewFunctionTestInput(pair[1], []string{dOk, dFail}, nil),
+			)
+
+			// 5. Dynamic schema + nullable schema/doc (both valid & report)
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false, true}, []bool{true, true, false}),
+				NewFunctionTestInput(pair[0], []string{"", sVal, sVal}, []bool{true, false, false}),
+				NewFunctionTestInput(pair[1], []string{dOk, "", dOk}, []bool{false, true, false}),
+			)
+			checkFunction(t, proc, JsonSchemaValidationReport,
+				NewFunctionTestResult(types.T_json.ToType(), false, []string{"", "", okReport}, []bool{true, true, false}),
+				NewFunctionTestInput(pair[0], []string{"", sVal, sVal}, []bool{true, false, false}),
+				NewFunctionTestInput(pair[1], []string{dOk, "", dOk}, []bool{false, true, false}),
+			)
+
+			// 6. Dynamic invalid schema + const-NULL doc returns all NULL without failing
+			checkFunction(t, proc, JsonSchemaValid,
+				NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, false}, []bool{true, true}),
+				NewFunctionTestInput(pair[0], []string{badS, badS}, nil),
+				NewFunctionTestConstInput(pair[1], []string{"", ""}, []bool{true, true}),
+			)
+			checkFunction(t, proc, JsonSchemaValidationReport,
+				NewFunctionTestResult(types.T_json.ToType(), false, []string{"", ""}, []bool{true, true}),
+				NewFunctionTestInput(pair[0], []string{badS, badS}, nil),
+				NewFunctionTestConstInput(pair[1], []string{"", ""}, []bool{true, true}),
+			)
+		})
 	}
 }

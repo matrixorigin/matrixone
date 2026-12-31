@@ -1,6 +1,6 @@
 # Native MySQL 8.0.45 Draft 4 JSON Schema Validator
 
-- **Status**: Internal review complete (rev 3). Maintainer design approval pending.
+- **Status**: Approved (rev 3) by maintainer `@XuPeng-SH` on PR #37081 ([review 6571052137](https://github.com/matrixorigin/matrixone/pull/37081#pullrequestreview-6571052137) at commit `f9366f0150`).
 - **Owning Issues**: [#36458](https://github.com/matrixorigin/matrixone/issues/36458) (`severity/s0`), [#30779](https://github.com/matrixorigin/matrixone/issues/30779) (consolidated: `#30779`, `#30780`, `#30787`, `#30789`)
 - **Target Branch**: `main` (base verified at `ea328e756f`; no `4.2-dev` backport in this series)
 - **Behavioral Oracle**: Official Linux `x86_64` `MySQL 8.0.45` (`MySQL Community Server - GPL`, default strict `sql_mode`, `libstdc++` `std::regex`, RapidJSON Draft 4 validator)
@@ -299,5 +299,6 @@ Trigger: Size (>500 non-generated production lines) + Complexity (SQL & persiste
 Design: docs/design/20261230-mysql-draft4-json-schema-validator.md (rev 3, backed by committed 247-probe Linux x86_64 MySQL 8.0.45 golden in pkg/sql/plan/function/internal/jsonschema/testdata/mysql8045_phase0_golden.json)
 Blocking findings: All round-1 (B1-B7) and round-2 (multipleOf 0x1p-1022 formula, interleaved array uniqueItems order & patternProperties location, per-row Tier-2 limits & continuous batch-cache residency charging, document-scaled node-visit budget & aux-memory cap, D7 empty-$ref ErrNotSupported) blockers closed.
 Implementation choices recorded during internal review (D1–D8 and Q-Boundary): pure-Go internal/jsonschema + ValidateStoredJSONDocument + 4-path numeric contract + 4 independent resource budgets + std::regex AST translator with continuously-charged 8 MiB batch-local Tier-2 cache + preserve MO $ref safety contract (D7) + release-notes/fixture upgrade story (D8) + single PR / 3-commit delivery.
-Internal review result: PASS. No maintainer approval is recorded here.
+Internal review result: PASS.
+Maintainer design approval: Approved by @XuPeng-SH (MEMBER) on rev 3 at commit f9366f015032f9f831f58de34c563df0f70c6c64 (2026-12-31T06:23:53Z): https://github.com/matrixorigin/matrixone/pull/37081#pullrequestreview-6571052137
 ```
