@@ -188,7 +188,7 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 	require.Len(t, gs.prefixDFs, 1)
 	entry := gs.prefixDFs["x"]
 	require.NotNil(t, entry)
-	require.True(t, entry.done)
+	require.True(t, entry.ready.Load())
 	require.Len(t, entry.dfs, 4)
 	for i := range entry.dfs {
 		segDFs := &entry.dfs[i]
@@ -231,7 +231,7 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		// S-way merge stores only uint32 counts per segment (32 * 4B = 128B, zero raw leaf bytes retained).
 		capEntry := capGS.prefixDFs["p"]
 		require.NotNil(t, capEntry)
-		require.True(t, capEntry.done)
+		require.True(t, capEntry.ready.Load())
 		require.Len(t, capEntry.dfs, numSegs)
 		for i := range capEntry.dfs {
 			require.Equal(t, docsPerSeg, capEntry.dfs[i].len())
@@ -281,14 +281,16 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		require.Empty(t, capGS.dfCache)
 		longEntry := capGS.prefixDFs["qq"]
 		require.NotNil(t, longEntry)
-		require.True(t, longEntry.done)
+		require.True(t, longEntry.ready.Load())
 		require.Len(t, longEntry.dfs, numSegs)
 		for i := range longEntry.dfs {
 			segDFs := &longEntry.dfs[i]
 			require.Equal(t, termCount, segDFs.len())
 			require.Equal(t, uint32(numSegs), segDFs.at(0))
-			require.Equal(t, uint32(numSegs), segDFs.at(prefixDFChunkSize-1))
-			require.Equal(t, uint32(numSegs), segDFs.at(prefixDFChunkSize))
+			require.Equal(t, uint32(numSegs), segDFs.at(prefixDFInlineCap-1))
+			require.Equal(t, uint32(numSegs), segDFs.at(prefixDFInlineCap))
+			require.Equal(t, uint32(numSegs), segDFs.at(prefixDFInlineCap+prefixDFChunkSize-1))
+			require.Equal(t, uint32(numSegs), segDFs.at(prefixDFInlineCap+prefixDFChunkSize))
 			require.Equal(t, uint32(numSegs), segDFs.at(termCount-1))
 		}
 
@@ -339,16 +341,22 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		hits0, err := segs[0].SearchBoolean(q, BM25, 10, nil, shortGS)
 		require.NoError(t, err)
 		require.Len(t, hits0, 10)
-		require.Empty(t, shortGS.dfCache)
+		// Only the bounded pre-threshold probe terms (<= prefixDFMergeThreshold, all <= maxTermBytes) enter dfCache.
+		require.LessOrEqual(t, len(shortGS.dfCache), prefixDFMergeThreshold)
+		for k := range shortGS.dfCache {
+			require.LessOrEqual(t, len(k), maxTermBytes)
+		}
 		shortEntry := shortGS.prefixDFs["a"]
 		require.NotNil(t, shortEntry)
-		require.True(t, shortEntry.done)
+		require.True(t, shortEntry.ready.Load())
+		require.Equal(t, fmt.Sprintf("a%05d", prefixDFMergeThreshold), shortEntry.startKey)
 		require.Len(t, shortEntry.dfs, numSegs)
+		wantMerged := termCount - prefixDFMergeThreshold
 		for i := range shortEntry.dfs {
 			segDFs := &shortEntry.dfs[i]
-			require.Equal(t, termCount, segDFs.len())
+			require.Equal(t, wantMerged, segDFs.len())
 			require.Equal(t, uint32(numSegs), segDFs.at(0))
-			require.Equal(t, uint32(numSegs), segDFs.at(termCount-1))
+			require.Equal(t, uint32(numSegs), segDFs.at(wantMerged-1))
 		}
 
 		// Detaching shortGS.idx proves segments 1..7 reuse precomputed prefixDFs with zero cross-segment rescans.
@@ -396,7 +404,7 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		require.Empty(t, repGS.dfCache)
 		repEntry := repGS.prefixDFs["r"]
 		require.NotNil(t, repEntry)
-		require.True(t, repEntry.done)
+		require.True(t, repEntry.ready.Load())
 		for i := range repEntry.dfs {
 			segDFs := &repEntry.dfs[i]
 			require.Equal(t, 2, segDFs.len())
@@ -566,43 +574,477 @@ func TestJSONValuePrefixDFRetention(t *testing.T) {
 		require.Empty(t, extGS.prefixDFs)
 
 		// Corrupt FST directory entry in one loaded segment must not shift prefixDFs alignment
-		// for subsequent valid terms in that segment.
-		cb0 := NewBuilder("corrupt-0", int32(types.T_int64))
-		require.NoError(t, cb0.Add("ka_valid", 0, int64(1)))
-		require.NoError(t, cb0.Add("kb_corrupt", 0, int64(2)))
-		require.NoError(t, cb0.Add("kc_valid", 0, int64(3)))
-		cseg0 := loadedSeg(t, cb0)
-		cb1 := NewBuilder("corrupt-1", int32(types.T_int64))
-		require.NoError(t, cb1.Add("ka_valid", 0, int64(4)))
-		require.NoError(t, cb1.Add("kc_valid", 0, int64(5)))
-		cseg1 := loadedSeg(t, cb1)
-		// Corrupt kb_corrupt's directory block metadata while leaving its header DF readable.
-		off, ok, err := cseg0.dict.get("kb_corrupt")
-		require.NoError(t, err)
-		require.True(t, ok)
-		rankingCopy := append([]byte(nil), cseg0.ranking...)
-		// Corrupt only kb_corrupt's nblk byte (off+1) so readTermDirectory rejects it
-		// while leaving its header DF (off+0) and adjacent kc_valid intact.
-		rankingCopy[int(off)+1] = 0
-		cseg0.ranking = rankingCopy
-		_, stillValid := cseg0.validatedPhraseDirectoryAt(off)
-		require.False(t, stillValid, "kb_corrupt must fail directory validation")
+		// for subsequent valid terms in that segment — test both narrow (dfBytes) and broad (S-way merge).
+		for _, broad := range []bool{false, true} {
+			cb0 := NewBuilder("corrupt-0", int32(types.T_int64))
+			cb1 := NewBuilder("corrupt-1", int32(types.T_int64))
+			if broad {
+				for i := 0; i < prefixDFMergeThreshold+4; i++ {
+					term := fmt.Sprintf("k0_%02d", i)
+					require.NoError(t, cb0.Add(term, 0, int64(100+i)))
+					require.NoError(t, cb1.Add(term, 0, int64(200+i)))
+				}
+			}
+			require.NoError(t, cb0.Add("ka_valid", 0, int64(1)))
+			require.NoError(t, cb0.Add("kb_corrupt", 0, int64(2)))
+			require.NoError(t, cb0.Add("kc_valid", 0, int64(3)))
+			cseg0 := loadedSeg(t, cb0)
+			require.NoError(t, cb1.Add("ka_valid", 0, int64(4)))
+			require.NoError(t, cb1.Add("kc_valid", 0, int64(5)))
+			cseg1 := loadedSeg(t, cb1)
+			// Corrupt kb_corrupt's directory block metadata while leaving its header DF readable.
+			off, ok, err := cseg0.dict.get("kb_corrupt")
+			require.NoError(t, err)
+			require.True(t, ok)
+			rankingCopy := append([]byte(nil), cseg0.ranking...)
+			// Corrupt only kb_corrupt's nblk byte (off+1) so readTermDirectory rejects it
+			// while leaving its header DF (off+0) and adjacent kc_valid intact.
+			rankingCopy[int(off)+1] = 0
+			cseg0.ranking = rankingCopy
+			_, stillValid := cseg0.validatedPhraseDirectoryAt(off)
+			require.False(t, stillValid, "kb_corrupt must fail directory validation")
 
-		cIdx := NewIndex([]*Segment{cseg0, cseg1}, nil)
-		defer cIdx.Free()
-		cq, err := buildBooleanQuery("k*", ParserDefault)
-		require.NoError(t, err)
-		cHits, err := cIdx.SearchBoolean(cq, BM25, 10, nil)
-		require.NoError(t, err)
-		require.ElementsMatch(t, []any{int64(1), int64(3), int64(4), int64(5)}, resultIDs(cHits))
-		// kc_valid occurs in both segments (global DF=2), same as ka_valid -> scores must be equal.
-		scoreByPk := make(map[int64]float32, len(cHits))
-		for _, h := range cHits {
-			scoreByPk[h.Pk.(int64)] = h.Score
+			cIdx := NewIndex([]*Segment{cseg0, cseg1}, nil)
+			cq, err := buildBooleanQuery("k*", ParserDefault)
+			require.NoError(t, err)
+			cGS := cIdx.newGlobalStats()
+			var cHits []Result
+			for _, s := range cIdx.segments {
+				sh, err := s.SearchBoolean(cq, BM25, 100, nil, cGS)
+				require.NoError(t, err)
+				cHits = append(cHits, sh...)
+			}
+			if broad {
+				require.Contains(t, cGS.prefixDFs, "k")
+			} else {
+				require.Empty(t, cGS.prefixDFs)
+			}
+			scoreByPk := make(map[int64]float32, len(cHits))
+			for _, h := range cHits {
+				scoreByPk[h.Pk.(int64)] = h.Score
+			}
+			require.NotContains(t, scoreByPk, int64(2))
+			require.Contains(t, scoreByPk, int64(1))
+			require.Contains(t, scoreByPk, int64(3))
+			require.Contains(t, scoreByPk, int64(4))
+			require.Contains(t, scoreByPk, int64(5))
+			require.Equal(t, math.Float32bits(scoreByPk[1]), math.Float32bits(scoreByPk[3]),
+				"broad=%v kc_valid after skipped corrupt entry must receive aligned global DF=2", broad)
+			require.Equal(t, math.Float32bits(scoreByPk[1]), math.Float32bits(scoreByPk[5]))
+			cIdx.Free()
 		}
-		require.Equal(t, math.Float32bits(scoreByPk[1]), math.Float32bits(scoreByPk[3]),
-			"kc_valid after skipped corrupt entry must receive aligned global DF=2")
-		require.Equal(t, math.Float32bits(scoreByPk[1]), math.Float32bits(scoreByPk[5]))
+	})
+
+	t.Run("narrow_short_prefix_skips_merge_and_matches_oracle", func(t *testing.T) {
+		for _, mode := range []string{"clean_loaded", "dirty_loaded", "clean_inmem", "dirty_inmem"} {
+			t.Run(mode, func(t *testing.T) {
+				isLoaded := strings.HasSuffix(mode, "_loaded")
+				isDirty := strings.HasPrefix(mode, "dirty_")
+				const numSegs = 6
+				segs := make([]*Segment, 0, numSegs)
+				for si := 0; si < numSegs; si++ {
+					b := NewBuilder("nar-"+strconv.Itoa(si), int32(types.T_int64))
+					for ti := 0; ti < 3; ti++ {
+						term := fmt.Sprintf("zeta%d", ti)
+						pk := int64(si*10 + ti + 1)
+						require.NoError(t, b.Add(term, 0, pk))
+						if ti == 0 {
+							// Shared PK superseded in later segment when dirty.
+							require.NoError(t, b.Add(term, 1, int64(9000+ti)))
+						}
+					}
+					require.NoError(t, b.Add("other", 0, int64(si*10+9)))
+					var seg *Segment
+					if isLoaded {
+						seg = loadedSeg(t, b)
+					} else {
+						var err error
+						seg, err = b.Finish()
+						require.NoError(t, err)
+					}
+					seg.Recency = int64(si + 1)
+					segs = append(segs, seg)
+				}
+				var tombstones map[any]int64
+				if isDirty {
+					tombstones = map[any]int64{int64(1): 100, int64(12): 100}
+				}
+				nIdx := NewIndex(segs, tombstones)
+				defer nIdx.Free()
+				nq, err := buildBooleanQuery("zeta*", ParserDefault)
+				require.NoError(t, err)
+
+				// Narrow short prefix must stay on dfBytes and never trigger S-way merge.
+				nGS := nIdx.newGlobalStats()
+				for _, s := range nIdx.segments {
+					_, err := s.SearchBoolean(nq, BM25, 50, nil, nGS)
+					require.NoError(t, err)
+				}
+				require.Empty(t, nGS.prefixDFs, "narrow short prefix must not allocate prefixDFs")
+				require.Len(t, nGS.dfCache, 3)
+
+				// Reference oracle via direct sumLiveDF.
+				refGS := nIdx.newGlobalStats()
+				wantByPk := make(map[int64]float32)
+				for si, seg := range nIdx.segments {
+					best := make(map[int64]float32)
+					var docs [BlockSize]int64
+					var tfs [BlockSize]uint8
+					require.NoError(t, seg.forEachPrefixSourceUntil("zeta", nil, func(term []byte, src termSource) {
+						df, ok := refGS.sumLiveDF(string(term), nil)
+						require.True(t, ok)
+						idf2 := idfSquared(refGS.n, df)
+						src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+							for i, ord := range d {
+								sc := seg.scoreTerm(BM25, float64(f[i]), idf2, ord, refGS.avgdl(seg))
+								if cur, seen := best[ord]; !seen || sc > cur {
+									best[ord] = sc
+								}
+							}
+							return true
+						})
+					}))
+					for ord, sc := range best {
+						if nIdx.isLive(si, ord) {
+							wantByPk[seg.pk(ord).(int64)] = sc
+						}
+					}
+				}
+
+				for _, threads := range []int{1, 4} {
+					nIdx.threadsSearch = threads
+					got, err := nIdx.SearchBoolean(nq, BM25, 50, nil)
+					require.NoError(t, err)
+					require.Len(t, got, len(wantByPk))
+					for _, h := range got {
+						require.Equal(t, math.Float32bits(wantByPk[h.Pk.(int64)]), math.Float32bits(h.Score))
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("threshold_boundary_asymmetric_and_short_then_long_parity", func(t *testing.T) {
+		// seg0 has 3 short terms (< threshold), seg1 has threshold+5 short terms (triggers merge),
+		// seg2 has 2 short terms + 1 long term (> maxTermBytes), seg3 is in-memory dirty.
+		b0 := NewBuilder("asym-0", int32(types.T_int64))
+		for i := 0; i < 3; i++ {
+			require.NoError(t, b0.Add(fmt.Sprintf("th_%02d", i), 0, int64(i+1)))
+		}
+		b1 := NewBuilder("asym-1", int32(types.T_int64))
+		for i := 0; i < prefixDFMergeThreshold+5; i++ {
+			require.NoError(t, b1.Add(fmt.Sprintf("th_%02d", i), 0, int64(100+i)))
+		}
+		longTerm := "th_" + strings.Repeat("z", maxTermBytes+10)
+		b2 := NewBuilder("asym-2", int32(types.T_int64))
+		require.NoError(t, b2.Add("th_00", 0, int64(200)))
+		require.NoError(t, b2.Add("th_01", 0, int64(201)))
+		require.NoError(t, b2.Add(longTerm, 0, int64(202)))
+		b3 := NewBuilder("asym-3", int32(types.T_int64))
+		require.NoError(t, b3.Add("th_00", 0, int64(300)))
+		require.NoError(t, b3.Add(longTerm, 0, int64(301)))
+
+		s0 := loadedSeg(t, b0)
+		s1 := loadedSeg(t, b1)
+		s2 := loadedSeg(t, b2)
+		s3, err := b3.Finish()
+		require.NoError(t, err)
+		s0.Recency, s1.Recency, s2.Recency, s3.Recency = 1, 2, 3, 4
+		aIdx := NewIndex([]*Segment{s0, s1, s2, s3}, map[any]int64{int64(100): 10, int64(300): 10})
+		defer aIdx.Free()
+		aq, err := buildBooleanQuery("th_*", ParserJSONValue)
+		require.NoError(t, err)
+
+		refGS := aIdx.newGlobalStats()
+		wantByPk := make(map[int64]float32)
+		for si, seg := range aIdx.segments {
+			best := make(map[int64]float32)
+			var docs [BlockSize]int64
+			var tfs [BlockSize]uint8
+			require.NoError(t, seg.forEachPrefixSourceUntil("th_", nil, func(term []byte, src termSource) {
+				df, ok := refGS.sumLiveDF(string(term), nil)
+				require.True(t, ok)
+				idf2 := idfSquared(refGS.n, df)
+				src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+					for i, ord := range d {
+						sc := seg.scoreTerm(BM25, float64(f[i]), idf2, ord, refGS.avgdl(seg))
+						if cur, seen := best[ord]; !seen || sc > cur {
+							best[ord] = sc
+						}
+					}
+					return true
+				})
+			}))
+			for ord, sc := range best {
+				if aIdx.isLive(si, ord) {
+					wantByPk[seg.pk(ord).(int64)] = sc
+				}
+			}
+		}
+
+		for _, threads := range []int{1, 4} {
+			aIdx.threadsSearch = threads
+			got, err := aIdx.SearchBoolean(aq, BM25, 100, nil)
+			require.NoError(t, err)
+			require.Len(t, got, len(wantByPk))
+			for _, h := range got {
+				require.Equal(t, math.Float32bits(wantByPk[h.Pk.(int64)]), math.Float32bits(h.Score))
+			}
+		}
+
+		// Also verify skewed segments upgrade a partial startKey merge to full-prefix merge:
+		// seg0 triggers partial merge at a late startKey ("sk_82"); seg1/seg2 have long and
+		// >threshold short terms strictly before "sk_82".
+		skLong := "sk_05_" + strings.Repeat("w", maxTermBytes+20)
+		skb0 := NewBuilder("sk-0", int32(types.T_int64))
+		for i := 50; i < 50+prefixDFMergeThreshold+3; i++ {
+			require.NoError(t, skb0.Add(fmt.Sprintf("sk_%02d", i), 0, int64(1000+i)))
+		}
+		skb1 := NewBuilder("sk-1", int32(types.T_int64))
+		for i := 0; i < prefixDFMergeThreshold+4; i++ {
+			require.NoError(t, skb1.Add(fmt.Sprintf("sk_%02d", i), 0, int64(2000+i)))
+		}
+		require.NoError(t, skb1.Add(skLong, 0, int64(2500)))
+		require.NoError(t, skb1.Add(fmt.Sprintf("sk_%02d", 50+prefixDFMergeThreshold), 0, int64(2501)))
+		skb2 := NewBuilder("sk-2", int32(types.T_int64))
+		require.NoError(t, skb2.Add(skLong, 0, int64(3500)))
+		require.NoError(t, skb2.Add("sk_00", 0, int64(3501)))
+		sks0 := loadedSeg(t, skb0)
+		sks1 := loadedSeg(t, skb1)
+		sks2, err := skb2.Finish()
+		require.NoError(t, err)
+		skIdx := NewIndex([]*Segment{sks0, sks1, sks2}, nil)
+		defer skIdx.Free()
+		skQ, err := buildBooleanQuery("sk_*", ParserJSONValue)
+		require.NoError(t, err)
+
+		// Serial scan starting at seg0 first creates partial merge at startKey="sk_82",
+		// then seg1 upgrades it to full-prefix startKey="sk_" without caching skLong in dfCache.
+		skGS := skIdx.newGlobalStats()
+		_, err = sks0.SearchBoolean(skQ, BM25, 100, nil, skGS)
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprintf("sk_%02d", 50+prefixDFMergeThreshold), skGS.prefixDFs["sk_"].startKey)
+		_, err = sks1.SearchBoolean(skQ, BM25, 100, nil, skGS)
+		require.NoError(t, err)
+		require.Equal(t, "sk_", skGS.prefixDFs["sk_"].startKey)
+		_, err = sks2.SearchBoolean(skQ, BM25, 100, nil, skGS)
+		require.NoError(t, err)
+		for k := range skGS.dfCache {
+			require.LessOrEqual(t, len(k), maxTermBytes)
+		}
+
+		// Verify countPrefixEntriesBefore directly on loaded (with corrupt entry) and in-memory segments.
+		nLoaded, err := sks1.countPrefixEntriesBefore("sk_", "sk_05", []byte("sk_10"))
+		require.NoError(t, err)
+		require.Equal(t, 6, nLoaded) // sk_05, sk_05_www..., sk_06, sk_07, sk_08, sk_09
+		nInMem, err := sks2.countPrefixEntriesBefore("sk_", "sk_00", []byte("sk_10"))
+		require.NoError(t, err)
+		require.Equal(t, 2, nInMem) // sk_00, sk_05_www...
+
+		// Bit-identical serial & parallel parity vs sumLiveDF oracle.
+		skRefGS := skIdx.newGlobalStats()
+		skWant := make(map[int64]float32)
+		for _, seg := range skIdx.segments {
+			best := make(map[int64]float32)
+			var docs [BlockSize]int64
+			var tfs [BlockSize]uint8
+			require.NoError(t, seg.forEachPrefixSourceUntil("sk_", nil, func(term []byte, src termSource) {
+				df, ok := skRefGS.sumLiveDF(string(term), nil)
+				require.True(t, ok)
+				idf2 := idfSquared(skRefGS.n, df)
+				src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
+					for i, ord := range d {
+						sc := seg.scoreTerm(BM25, float64(f[i]), idf2, ord, skRefGS.avgdl(seg))
+						if cur, seen := best[ord]; !seen || sc > cur {
+							best[ord] = sc
+						}
+					}
+					return true
+				})
+			}))
+			for ord, sc := range best {
+				skWant[seg.pk(ord).(int64)] = sc
+			}
+		}
+		for _, threads := range []int{1, 4} {
+			skIdx.threadsSearch = threads
+			got, err := skIdx.SearchBoolean(skQ, BM25, 200, nil)
+			require.NoError(t, err)
+			require.Len(t, got, len(skWant))
+			for _, h := range got {
+				require.Equal(t, math.Float32bits(skWant[h.Pk.(int64)]), math.Float32bits(h.Score))
+			}
+		}
+
+		// Pure in-memory index keeps short terms on O(1) map lookups (dfBytes) while
+		// still triggering S-way merge immediately on long terms (> maxTermBytes).
+		imLong := "im_" + strings.Repeat("v", maxTermBytes+8)
+		var imSegs []*Segment
+		for si := 0; si < 4; si++ {
+			b := NewBuilder("im-"+strconv.Itoa(si), int32(types.T_int64))
+			for i := 0; i < prefixDFMergeThreshold+4; i++ {
+				require.NoError(t, b.Add(fmt.Sprintf("ims_%02d", i), 0, int64(si*100+i+1)))
+			}
+			require.NoError(t, b.Add(imLong, 0, int64(si*100+99)))
+			seg, err := b.Finish()
+			require.NoError(t, err)
+			imSegs = append(imSegs, seg)
+		}
+		imIdx := NewIndex(imSegs, nil)
+		defer imIdx.Free()
+		imShortQ, err := buildBooleanQuery("ims_*", ParserDefault)
+		require.NoError(t, err)
+		imShortGS := imIdx.newGlobalStats()
+		for _, seg := range imIdx.segments {
+			_, err := seg.SearchBoolean(imShortQ, BM25, 20, nil, imShortGS)
+			require.NoError(t, err)
+		}
+		require.Empty(t, imShortGS.prefixDFs, "pure in-memory short prefix must stay on O(1) map lookups")
+		imLongQ, err := buildBooleanQuery("im_*", ParserJSONValue)
+		require.NoError(t, err)
+		imLongGS := imIdx.newGlobalStats()
+		for _, seg := range imIdx.segments {
+			_, err := seg.SearchBoolean(imLongQ, BM25, 20, nil, imLongGS)
+			require.NoError(t, err)
+		}
+		require.Contains(t, imLongGS.prefixDFs, "im_")
+		require.Empty(t, imLongGS.dfCache)
+
+		// Also verify short-then-long prefix triggers merge on the long term without caching it in dfCache.
+		slIdx := NewIndex([]*Segment{loadedSeg(t, func() *Builder {
+			b := NewBuilder("sl-0", int32(types.T_int64))
+			require.NoError(t, b.Add("sl_a", 0, int64(1)))
+			require.NoError(t, b.Add("sl_b", 0, int64(2)))
+			require.NoError(t, b.Add("sl_"+strings.Repeat("L", maxTermBytes+5), 0, int64(3)))
+			return b
+		}()), loadedSeg(t, func() *Builder {
+			b := NewBuilder("sl-1", int32(types.T_int64))
+			require.NoError(t, b.Add("sl_a", 0, int64(4)))
+			require.NoError(t, b.Add("sl_"+strings.Repeat("L", maxTermBytes+5), 0, int64(5)))
+			return b
+		}())}, nil)
+		defer slIdx.Free()
+		slQ, err := buildBooleanQuery("sl_*", ParserJSONValue)
+		require.NoError(t, err)
+		slGS := slIdx.newGlobalStats()
+		for _, seg := range slIdx.segments {
+			_, err := seg.SearchBoolean(slQ, BM25, 10, nil, slGS)
+			require.NoError(t, err)
+		}
+		require.Contains(t, slGS.prefixDFs, "sl_")
+		for k := range slGS.dfCache {
+			require.LessOrEqual(t, len(k), maxTermBytes)
+		}
+	})
+
+	t.Run("single_segment_dirty_skips_prefix_cache_and_tracks_trace", func(t *testing.T) {
+		for _, loaded := range []bool{true, false} {
+			b := NewBuilder("one-dirty", int32(types.T_int64))
+			require.NoError(t, b.Add("dshort1", 0, int64(1)))
+			require.NoError(t, b.Add("dshort1", 0, int64(2)))
+			require.NoError(t, b.Add(strings.Repeat("d", 4096), 1, int64(2)))
+			require.NoError(t, b.Add("other", 0, int64(3)))
+			var seg *Segment
+			if loaded {
+				seg = loadedSeg(t, b)
+			} else {
+				var err error
+				seg, err = b.Finish()
+				require.NoError(t, err)
+			}
+			seg.Recency = 1
+			oneIdx := NewIndex([]*Segment{seg}, map[any]int64{int64(1): 5})
+			defer oneIdx.Free()
+			require.NotNil(t, oneIdx.liveOrd[0])
+			q, err := buildBooleanQuery("d*", ParserJSONValue)
+			require.NoError(t, err)
+
+			// Oracle score for pk=2 under live globalN=2, live df(dshort1)=1, live df(d...)=1.
+			gs := oneIdx.newGlobalStats()
+			hits, err := seg.SearchBoolean(q, BM25, 10, nil, gs)
+			require.NoError(t, err)
+			require.Empty(t, gs.dfCache)
+			require.Nil(t, gs.prefixDFs)
+			var gotLive []Result
+			for _, h := range hits {
+				if h.Pk.(int64) == 2 {
+					gotLive = append(gotLive, h)
+				}
+			}
+			require.Len(t, gotLive, 1)
+			oneIdx.startTrace(vectorindex.RuntimeConfig{Limit: 10}, 10)
+			idxHits, err := oneIdx.SearchBoolean(q, BM25, 10, nil)
+			require.NoError(t, err)
+			require.Equal(t, gotLive, idxHits)
+			if loaded {
+				// Live DF pass + scoring pass both decode postings on dirty loaded segment.
+				require.GreaterOrEqual(t, oneIdx.trace.docs.Load(), int64(6))
+			}
+
+			// Cancellation on single dirty segment must return errStreamStopped.
+			cancelGS := oneIdx.newGlobalStats()
+			var calls atomic.Int32
+			cancelGS.stop = func() bool { return calls.Add(1) >= 2 }
+			_, err = seg.SearchBoolean(q, BM25, 10, nil, cancelGS)
+			require.ErrorIs(t, err, errStreamStopped)
+		}
+	})
+
+	t.Run("pooled_prefix_iter_reuses_short_and_drops_oversized", func(t *testing.T) {
+		b := NewBuilder("pool-iter", int32(types.T_int64))
+		require.NoError(t, b.Add("aa1", 0, int64(1)))
+		require.NoError(t, b.Add("aa2", 0, int64(2)))
+		require.NoError(t, b.Add("ab1", 0, int64(3)))
+		// Lexicographically right after "ab*" sits a huge key (> maxPooledPrefixIterKeyBytes).
+		require.NoError(t, b.Add("ac"+strings.Repeat("x", 4096), 0, int64(4)))
+		seg := loadedSeg(t, b)
+		defer seg.Free()
+
+		// Short scan with short successor ("ab1") pools cleanly and yields exact terms on repeated scans.
+		var got []string
+		require.NoError(t, seg.forEachPrefixSourceUntil("aa", nil, func(term []byte, _ termSource) {
+			got = append(got, string(term))
+		}))
+		require.Equal(t, []string{"aa1", "aa2"}, got)
+		got = got[:0]
+		require.NoError(t, seg.forEachPrefixSourceUntil("aa", nil, func(term []byte, _ termSource) {
+			got = append(got, string(term))
+		}))
+		require.Equal(t, []string{"aa1", "aa2"}, got)
+
+		// Scanning "ab" overshoots onto "ac"+4096*'x' on ErrIteratorDone -> must NOT put oversized iter into pool.
+		got = got[:0]
+		require.NoError(t, seg.forEachPrefixSourceUntil("ab", nil, func(term []byte, _ termSource) {
+			got = append(got, string(term))
+		}))
+		require.Equal(t, []string{"ab1"}, got)
+		if v := seg.dict.prefixIters.Get(); v != nil {
+			p := v.(*pooledPrefixIter)
+			if p.it != nil {
+				cur, _ := p.it.Current()
+				require.LessOrEqual(t, cap(cur), maxPooledPrefixIterKeyBytes)
+			}
+		}
+	})
+
+	t.Run("prefix_df_vec_inline_and_chunk_boundaries", func(t *testing.T) {
+		var v prefixDFVec
+		const total = prefixDFInlineCap + prefixDFChunkSize + 5
+		for i := 0; i < total; i++ {
+			v.append(uint32(i + 1))
+		}
+		require.Equal(t, total, v.len())
+		for _, idx := range []int{
+			0,
+			prefixDFInlineCap - 1,
+			prefixDFInlineCap,
+			prefixDFInlineCap + 1,
+			prefixDFInlineCap + prefixDFChunkSize - 1,
+			prefixDFInlineCap + prefixDFChunkSize,
+			total - 1,
+		} {
+			require.Equal(t, uint32(idx+1), v.at(idx))
+		}
 	})
 
 	t.Run("single_segment_live_skips_prefix_cache", func(t *testing.T) {
@@ -1112,6 +1554,98 @@ func BenchmarkBroadPrefixMultiSegment(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				hits, err := idx.SearchBoolean(longQuery, BM25, 10, nil)
+				if err != nil || len(hits) != 10 {
+					b.Fatalf("unexpected result: len=%d err=%v", len(hits), err)
+				}
+			}
+			b.StopTimer()
+		})
+	}
+
+	buildNarrow := func(b *testing.B, numSegs, docsPerSeg, matchTerms int, loaded, dirty bool) *Index {
+		b.Helper()
+		segs := make([]*Segment, 0, numSegs)
+		tombstones := make(map[any]int64)
+		for si := 0; si < numSegs; si++ {
+			builder := NewBuilder("narrow-"+strconv.Itoa(si), int32(types.T_int64))
+			for d := 0; d < docsPerSeg; d++ {
+				pk := int64(si*docsPerSeg + d + 1)
+				if err := builder.Add(fmt.Sprintf("filler%04d", d), 0, pk); err != nil {
+					b.Fatal(err)
+				}
+			}
+			for ti := 0; ti < matchTerms; ti++ {
+				term := fmt.Sprintf("zeta%03d", ti)
+				for r := 0; r < 4; r++ {
+					pk := int64(si*docsPerSeg + (ti*4+r)%docsPerSeg + 1)
+					if err := builder.Add(term, int32(r+1), pk); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			var seg *Segment
+			var err error
+			if loaded {
+				rawSeg, err := builder.Finish()
+				if err != nil {
+					b.Fatal(err)
+				}
+				blob, err := rawSeg.Serialize()
+				rawSeg.Free()
+				if err != nil {
+					b.Fatal(err)
+				}
+				seg, err = Deserialize("narrow-"+strconv.Itoa(si), bytes.NewReader(blob))
+				if err != nil {
+					b.Fatal(err)
+				}
+			} else {
+				seg, err = builder.Finish()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			seg.Recency = int64(si + 1)
+			segs = append(segs, seg)
+			if dirty {
+				tombstones[int64(si*docsPerSeg+1)] = int64(numSegs + 10)
+			}
+		}
+		if !dirty {
+			tombstones = nil
+		}
+		return NewIndex(segs, tombstones)
+	}
+
+	narrowQuery, err := buildBooleanQuery("zeta*", ParserDefault)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		numSegs    int
+		docsPerSeg int
+		matchTerms int
+		loaded     bool
+		dirty      bool
+	}{
+		{"narrow_clean_4seg_3terms", 4, 2000, 3, true, false},
+		{"narrow_clean_16seg_3terms", 16, 2000, 3, true, false},
+		{"narrow_dirty_4seg_3terms", 4, 2000, 3, true, true},
+		{"narrow_dirty_16seg_3terms", 16, 2000, 3, true, true},
+		{"narrow_clean_16seg_32terms", 16, 2000, 32, true, false},
+		{"threshold_clean_16seg_33terms", 16, 2000, 33, true, false},
+		{"medium_clean_16seg_64terms", 16, 2000, 64, true, false},
+		{"narrow_inmem_8seg_3terms", 8, 2000, 3, false, false},
+		{"narrow_inmem_dirty_8seg_3terms", 8, 2000, 3, false, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			idx := buildNarrow(b, tc.numSegs, tc.docsPerSeg, tc.matchTerms, tc.loaded, tc.dirty)
+			defer idx.Free()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				hits, err := idx.SearchBoolean(narrowQuery, BM25, 10, nil)
 				if err != nil || len(hits) != 10 {
 					b.Fatalf("unexpected result: len=%d err=%v", len(hits), err)
 				}

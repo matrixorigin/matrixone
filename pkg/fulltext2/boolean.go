@@ -15,12 +15,14 @@
 package fulltext2
 
 import (
+	"bytes"
 	"math"
 	"math/bits"
 	"slices"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 )
 
@@ -812,10 +814,42 @@ var maxScratchPool = sync.Pool{New: func() any { return new(maxScratch) }}
 // does not leave a large buffer behind.
 const maxScratchPoolDocs = 1 << 20
 
+// prefixDFMergeThreshold is the per-segment term-expansion count at which
+// evalPrefixInto switches from memoized per-term dfBytes lookups to a single
+// cross-segment S-way ordered merge anchored at the current term. Narrow
+// short-term prefixes stay on dfBytes with zero merge setup; switching at the
+// threshold seeks each segment's merge cursor directly to startKey so terms
+// already scored via dfBytes are not re-scanned; long terms (> maxTermBytes)
+// trigger a full-prefix merge immediately to avoid S^2 rescans and raw key
+// retention. Pure in-memory indexes (no loaded FST segments) keep short terms
+// on O(1) map lookups and still switch immediately on long terms.
+const prefixDFMergeThreshold = 32
+
+func resolvePrefixMergeBase(s *Segment, prefix, mergeStartKey string, entryIdx int, t []byte) (int, error) {
+	if mergeStartKey == prefix {
+		return 0, nil
+	}
+	cmp := bytes.Compare(t, util.UnsafeStringToBytes(mergeStartKey))
+	if cmp < 0 {
+		return -1, nil
+	}
+	if cmp == 0 || entryIdx == 0 {
+		return entryIdx, nil
+	}
+	before, err := s.countPrefixEntriesBefore(prefix, mergeStartKey, t)
+	if err != nil {
+		return -1, err
+	}
+	return entryIdx - before, nil
+}
+
 // evalPrefixInto emits a prefix clause's contribution, as evalClause computes it: per
 // document the MAX over expanded terms (the first of equal scores kept), then the
 // clause weight. Postings are read block by block into a per-document array.
 func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool, emit func(int64, float32)) error {
+	if s.dict == nil {
+		return s.evalInMemPrefixInto(c, algo, avgDocLen, gs, scored, emit)
+	}
 	stop := gs.stopFn()
 	if stop != nil && stop() {
 		return errStreamStopped
@@ -826,42 +860,122 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 		docs           [BlockSize]int64
 		tfs            [BlockSize]uint8
 		dfs            *prefixDFVec
+		mergeStartKey  string
+		mergeBase      = -1
 		hasPrecomputed bool
 		dfsResolved    bool
 		mergeErr       error
 		stopped        bool
 	)
-	singleLive := gs != nil && gs.idx != nil && len(gs.idx.segments) == 1 &&
-		gs.idx.segments[0] == s && gs.idx.liveOrd[0] == nil
-	err := s.forEachPrefixSourceIndexedUntil(c.terms[0], stop, func(entryIdx int, t []byte, src termSource) bool {
+	prefix := c.terms[0]
+	singleSeg := gs != nil && gs.idx != nil && len(gs.idx.segments) == 1 && gs.idx.segments[0] == s
+	singleLive := singleSeg && gs.idx.liveOrd[0] == nil
+	mergeThreshold := prefixDFMergeThreshold
+	err := s.forEachPrefixSourceIndexedUntil(prefix, stop, func(entryIdx int, t []byte, valid bool, src termSource) bool {
 		var idf2 float64
 		if scored {
 			if gs == nil {
+				if !valid {
+					return true
+				}
 				idf2 = idfSquared(s.N, src.df)
 			} else if singleLive {
+				if !valid {
+					return true
+				}
 				if stop != nil && stop() {
 					stopped = true
 					return false
 				}
 				idf2 = idfSquared(gs.n, src.df)
+			} else if singleSeg {
+				if !valid {
+					return true
+				}
+				if stop != nil && stop() {
+					stopped = true
+					return false
+				}
+				var (
+					df int
+					ok bool
+				)
+				if src.tp != nil {
+					df, ok = gs.idx.liveTermDFUntil(0, src.tp, stop)
+				} else {
+					df, ok = gs.idx.liveLoadedDirDF(0, s, src.dir, stop, &docs)
+				}
+				if !ok || (stop != nil && stop()) {
+					stopped = true
+					return false
+				}
+				idf2 = idfSquared(gs.n, df)
 			} else {
 				if !dfsResolved {
-					dfs, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(c.terms[0], s, stop)
-					dfsResolved = true
-					if mergeErr != nil {
-						return false
+					if gs.hasPrefixDFs.Load() {
+						if dfs, mergeStartKey, hasPrecomputed = gs.readyPrefixDFsForSegment(prefix, s); hasPrecomputed {
+							dfsResolved = true
+							mergeBase, mergeErr = resolvePrefixMergeBase(s, prefix, mergeStartKey, entryIdx, t)
+							if mergeErr != nil {
+								return false
+							}
+						}
+					}
+					if !dfsResolved && (entryIdx >= mergeThreshold || len(t) > maxTermBytes) {
+						startKey := prefix
+						if len(t) <= maxTermBytes {
+							startKey = string(t)
+						}
+						dfs, mergeStartKey, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(prefix, startKey, s, stop)
+						dfsResolved = true
+						if mergeErr != nil {
+							return false
+						}
+						if hasPrecomputed {
+							mergeBase, mergeErr = resolvePrefixMergeBase(s, prefix, mergeStartKey, entryIdx, t)
+							if mergeErr != nil {
+								return false
+							}
+						}
+					}
+				} else if hasPrecomputed && mergeBase < 0 {
+					if bytes.Compare(t, util.UnsafeStringToBytes(mergeStartKey)) >= 0 {
+						mergeBase = entryIdx
+					} else if entryIdx >= mergeThreshold || len(t) > maxTermBytes {
+						// Another segment triggered a partial merge at a later startKey,
+						// while this segment has many or long terms strictly before it.
+						// Upgrade once to a full-prefix merge.
+						dfs, mergeStartKey, hasPrecomputed, mergeErr = gs.prefixDFsForSegment(prefix, prefix, s, stop)
+						if mergeErr != nil {
+							return false
+						}
+						if hasPrecomputed {
+							mergeBase, mergeErr = resolvePrefixMergeBase(s, prefix, mergeStartKey, entryIdx, t)
+							if mergeErr != nil {
+								return false
+							}
+						}
 					}
 				}
-				if hasPrecomputed && entryIdx < dfs.len() {
-					idf2 = idfSquared(gs.n, int(dfs.at(entryIdx)))
+				if !valid {
+					return true
+				}
+				if hasPrecomputed && mergeBase >= 0 {
+					if mIdx := entryIdx - mergeBase; mIdx < dfs.len() {
+						idf2 = idfSquared(gs.n, int(dfs.at(mIdx)))
+					} else {
+						idf2 = idfSquared(gs.n, gs.dfBytes(t))
+					}
 				} else {
-					idf2 = gs.idfForDFBytes(s, t, src.df)
+					idf2 = idfSquared(gs.n, gs.dfBytes(t))
 				}
 				if stop != nil && stop() {
 					stopped = true
 					return false
 				}
 			}
+		} else if !valid {
+			return true
 		}
 		src.eachBlock(docs[:], tfs[:], func(d []int64, f []uint8) bool {
 			if stop != nil && stop() {
@@ -890,6 +1004,146 @@ func (s *Segment) evalPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs
 		return err
 	}
 	if stopped || (stop != nil && stop()) {
+		return errStreamStopped
+	}
+	if !emitMaxUntil(m, seen, scored, c.weight, stop, emit) {
+		return errStreamStopped
+	}
+	return nil
+}
+
+func (s *Segment) evalInMemPrefixInto(c clause, algo ScoreAlgo, avgDocLen float64, gs *globalStats, scored bool, emit func(int64, float32)) error {
+	stop := gs.stopFn()
+	if stop != nil && stop() {
+		return errStreamStopped
+	}
+	m, seen := getMaxScratch(s.numDocs())
+	defer putMaxScratch(m, seen)
+	var (
+		docs           [BlockSize]int64
+		tfs            [BlockSize]uint8
+		dfs            *prefixDFVec
+		mergeStartKey  string
+		mergeBase      = -1
+		hasPrecomputed bool
+		dfsResolved    bool
+	)
+	prefix := c.terms[0]
+	singleSeg := gs != nil && gs.idx != nil && len(gs.idx.segments) == 1 && gs.idx.segments[0] == s
+	singleLive := singleSeg && gs.idx.liveOrd[0] == nil
+	mergeThreshold := prefixDFMergeThreshold
+	if scored && gs != nil && !singleSeg && gs.idx != nil && !gs.idx.hasLoadedSegment() {
+		mergeThreshold = math.MaxInt
+	}
+	entryIdx := 0
+	for _, term := range s.PrefixRange(prefix) {
+		if stop != nil && stop() {
+			return errStreamStopped
+		}
+		tp, ok := s.terms[term]
+		if !ok {
+			continue
+		}
+		s.trace.expanded()
+		var idf2 float64
+		if scored {
+			if gs == nil {
+				idf2 = idfSquared(s.N, tp.df())
+			} else if singleLive {
+				idf2 = idfSquared(gs.n, tp.df())
+			} else if singleSeg {
+				df, liveOK := gs.idx.liveTermDFUntil(0, tp, stop)
+				if !liveOK || (stop != nil && stop()) {
+					return errStreamStopped
+				}
+				idf2 = idfSquared(gs.n, df)
+			} else {
+				if !dfsResolved {
+					if gs.hasPrefixDFs.Load() {
+						if dfs, mergeStartKey, hasPrecomputed = gs.readyPrefixDFsForSegment(prefix, s); hasPrecomputed {
+							dfsResolved = true
+							var err error
+							mergeBase, err = resolvePrefixMergeBase(s, prefix, mergeStartKey, entryIdx, util.UnsafeStringToBytes(term))
+							if err != nil {
+								return err
+							}
+						}
+					}
+					if !dfsResolved && (entryIdx >= mergeThreshold || len(term) > maxTermBytes) {
+						startKey := prefix
+						if len(term) <= maxTermBytes {
+							startKey = term
+						}
+						var err error
+						dfs, mergeStartKey, hasPrecomputed, err = gs.prefixDFsForSegment(prefix, startKey, s, stop)
+						dfsResolved = true
+						if err != nil {
+							return err
+						}
+						if hasPrecomputed {
+							mergeBase, err = resolvePrefixMergeBase(s, prefix, mergeStartKey, entryIdx, util.UnsafeStringToBytes(term))
+							if err != nil {
+								return err
+							}
+						}
+					}
+				} else if hasPrecomputed && mergeBase < 0 {
+					if term >= mergeStartKey {
+						mergeBase = entryIdx
+					} else if entryIdx >= mergeThreshold || len(term) > maxTermBytes {
+						var err error
+						dfs, mergeStartKey, hasPrecomputed, err = gs.prefixDFsForSegment(prefix, prefix, s, stop)
+						if err != nil {
+							return err
+						}
+						if hasPrecomputed {
+							mergeBase, err = resolvePrefixMergeBase(s, prefix, mergeStartKey, entryIdx, util.UnsafeStringToBytes(term))
+							if err != nil {
+								return err
+							}
+						}
+					}
+				}
+				if hasPrecomputed && mergeBase >= 0 {
+					if mIdx := entryIdx - mergeBase; mIdx < dfs.len() {
+						idf2 = idfSquared(gs.n, int(dfs.at(mIdx)))
+					} else if len(term) <= maxTermBytes {
+						idf2 = idfSquared(gs.n, gs.dfShortString(term))
+					} else {
+						idf2 = idfSquared(gs.n, gs.dfBytes(util.UnsafeStringToBytes(term)))
+					}
+				} else if len(term) <= maxTermBytes {
+					idf2 = idfSquared(gs.n, gs.dfShortString(term))
+				} else {
+					idf2 = idfSquared(gs.n, gs.dfBytes(util.UnsafeStringToBytes(term)))
+				}
+				if stop != nil && stop() {
+					return errStreamStopped
+				}
+			}
+		}
+		entryIdx++
+		for b := range tp.nblk() {
+			n := tp.fillBlock(b, docs[:], tfs[:])
+			s.trace.visit(n, 0)
+			if stop != nil && stop() {
+				return errStreamStopped
+			}
+			for i := 0; i < n; i++ {
+				ord := docs[i]
+				if !scored {
+					seen.set(int(ord))
+					continue
+				}
+				sc := s.scoreTerm(algo, float64(tfs[i]), idf2, ord, avgDocLen)
+				if !seen.get(int(ord)) || sc > m.max[ord] {
+					m.max[ord] = sc
+					seen.set(int(ord))
+				}
+			}
+		}
+	}
+	if stop != nil && stop() {
 		return errStreamStopped
 	}
 	if !emitMaxUntil(m, seen, scored, c.weight, stop, emit) {

@@ -17,6 +17,7 @@ package fulltext2
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 
@@ -42,6 +43,20 @@ type termDict struct {
 	// readers holds vellum readers, which keep their traversal state between lookups
 	// so an exact lookup does not allocate. A reader serves one goroutine at a time.
 	readers sync.Pool
+	// prefixIters pools FSTIterator instances and start/end scratch buffers for
+	// bounded-key prefix scans so repeated multi-segment queries reuse stacks via Reset.
+	prefixIters sync.Pool
+}
+
+// maxPooledPrefixIterKeyBytes caps the iterator key/stack capacity returned to
+// termDict.prefixIters so scanning large json_value leaves (up to 128 KiB) never
+// retains multi-megabyte vellum state stacks in the pool.
+const maxPooledPrefixIterKeyBytes = 256
+
+type pooledPrefixIter struct {
+	it       *vellum.FSTIterator
+	startBuf []byte
+	endBuf   []byte
 }
 
 // MaxTermDictKeyBytes is the FULLTEXT2 limit for a single dictionary key,
@@ -143,16 +158,76 @@ func (d *termDict) prefixIter(prefix string) (it *vellum.FSTIterator, ok bool, e
 // the trailing 0xFF bytes. Returns nil (an open upper bound → iterate to the end
 // of the FST) when prefix is empty or all 0xFF, both of which have no finite
 // successor.
-func prefixSuccessor(prefix []byte) []byte {
-	end := make([]byte, len(prefix))
-	copy(end, prefix)
-	for i := len(end) - 1; i >= 0; i-- {
-		if end[i] < 0xFF {
-			end[i]++
-			return end[:i+1]
+func prefixSuccessorInPlace(buf []byte) []byte {
+	for i := len(buf) - 1; i >= 0; i-- {
+		if buf[i] < 0xFF {
+			buf[i]++
+			return buf[:i+1]
 		}
 	}
 	return nil
+}
+
+func prefixSuccessor(prefix []byte) []byte {
+	end := make([]byte, len(prefix))
+	copy(end, prefix)
+	return prefixSuccessorInPlace(end)
+}
+
+// acquireRangeIter acquires a pooled FSTIterator over [startKey, end).
+// When usePrefixSucc is true, end is computed as prefixSuccessor(endKey);
+// otherwise endKey is used directly as the exclusive upper bound.
+func (d *termDict) acquireRangeIter(startKey string, endKey []byte, usePrefixSucc bool) (p *pooledPrefixIter, ok bool, err error) {
+	p, _ = d.prefixIters.Get().(*pooledPrefixIter)
+	if p == nil {
+		p = &pooledPrefixIter{}
+	}
+	p.startBuf = append(p.startBuf[:0], startKey...)
+	var end []byte
+	if usePrefixSucc {
+		p.endBuf = append(p.endBuf[:0], endKey...)
+		end = prefixSuccessorInPlace(p.endBuf)
+	} else if len(endKey) > 0 {
+		p.endBuf = append(p.endBuf[:0], endKey...)
+		end = p.endBuf
+	}
+	if p.it == nil {
+		p.it = new(vellum.FSTIterator)
+	}
+	err = p.it.Reset(d.fst, p.startBuf, end, nil)
+	if err == vellum.ErrIteratorDone {
+		d.releasePrefixIter(p, max(len(startKey), len(endKey)), nil)
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return p, true, nil
+}
+
+func (d *termDict) acquirePrefixIter(prefix string) (*pooledPrefixIter, bool, error) {
+	return d.acquireRangeIter(prefix, util.UnsafeStringToBytes(prefix), true)
+}
+
+func (d *termDict) acquirePrefixFromIter(startKey, prefix string) (*pooledPrefixIter, bool, error) {
+	return d.acquireRangeIter(startKey, util.UnsafeStringToBytes(prefix), true)
+}
+
+func (d *termDict) releasePrefixIter(p *pooledPrefixIter, maxKeyCap int, err error) {
+	if p == nil || err != nil {
+		return
+	}
+	if p.it != nil {
+		if tail, _ := p.it.Current(); cap(tail) > maxKeyCap {
+			maxKeyCap = cap(tail)
+		}
+	}
+	if maxKeyCap > maxPooledPrefixIterKeyBytes ||
+		cap(p.startBuf) > maxPooledPrefixIterKeyBytes ||
+		cap(p.endBuf) > maxPooledPrefixIterKeyBytes {
+		return
+	}
+	d.prefixIters.Put(p)
 }
 
 // forEachPrefixPosting visits a prefix's postings in dictionary order. On a
@@ -196,8 +271,10 @@ func (s *Segment) forEachPrefixPosting(prefix string, fn func(string, *termPosti
 // The term bytes are valid only during fn. If stop returns true, the walk
 // returns errStreamStopped.
 func (s *Segment) forEachPrefixSourceUntil(prefix string, stop func() bool, fn func([]byte, termSource)) error {
-	return s.forEachPrefixSourceIndexedUntil(prefix, stop, func(_ int, t []byte, src termSource) bool {
-		fn(t, src)
+	return s.forEachPrefixSourceIndexedUntil(prefix, stop, func(_ int, t []byte, valid bool, src termSource) bool {
+		if valid {
+			fn(t, src)
+		}
 		return true
 	})
 }
@@ -205,9 +282,9 @@ func (s *Segment) forEachPrefixSourceUntil(prefix string, stop func() bool, fn f
 // forEachPrefixSourceIndexedUntil is forEachPrefixSourceUntil with the zero-based
 // dictionary entry index of each term in this segment's prefix scan (counting every
 // FST entry in deterministic order so indices align 1-to-1 with globalStats.prefixDFs
-// even when directory validation skips a corrupt entry). Returning false from fn stops
-// iteration early without error.
-func (s *Segment) forEachPrefixSourceIndexedUntil(prefix string, stop func() bool, fn func(int, []byte, termSource) bool) error {
+// even when directory validation marks a corrupt entry valid=false). Returning false
+// from fn stops iteration early without error.
+func (s *Segment) forEachPrefixSourceIndexedUntil(prefix string, stop func() bool, fn func(int, []byte, bool, termSource) bool) error {
 	if stop != nil && stop() {
 		return errStreamStopped
 	}
@@ -219,7 +296,7 @@ func (s *Segment) forEachPrefixSourceIndexedUntil(prefix string, stop func() boo
 			}
 			if tp, ok := s.terms[term]; ok {
 				s.trace.expanded()
-				if !fn(idx, util.UnsafeStringToBytes(term), s.sourceOf(tp)) {
+				if !fn(idx, util.UnsafeStringToBytes(term), true, s.sourceOf(tp)) {
 					return nil
 				}
 				idx++
@@ -227,22 +304,33 @@ func (s *Segment) forEachPrefixSourceIndexedUntil(prefix string, stop func() boo
 		}
 		return nil
 	}
-	it, ok, err := s.dict.prefixIter(prefix)
+	p, ok, err := s.dict.acquirePrefixIter(prefix)
 	if err != nil || !ok {
 		return err
 	}
-	defer func() { _ = it.Close() }()
+	maxKeyCap := len(prefix)
+	var iterErr error
+	defer func() {
+		s.dict.releasePrefixIter(p, maxKeyCap, iterErr)
+	}()
+	it := p.it
 	idx := 0
 	for {
 		if stop != nil && stop() {
 			return errStreamStopped
 		}
 		term, off := it.Current()
-		if dir, valid := s.validatedPhraseDirectoryAt(off); valid {
+		if c := cap(term); c > maxKeyCap {
+			maxKeyCap = c
+		}
+		var src termSource
+		dir, valid := s.validatedPhraseDirectoryAt(off)
+		if valid {
 			s.trace.expanded()
-			if !fn(idx, term, termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}) {
-				return nil
-			}
+			src = termSource{trace: s.trace, dir: dir, df: dir.df, maxTf: dir.maxTf, minDocLen: dir.minDocLen}
+		}
+		if !fn(idx, term, valid, src) {
+			return nil
 		}
 		idx++
 		if stop != nil && stop() {
@@ -251,7 +339,66 @@ func (s *Segment) forEachPrefixSourceIndexedUntil(prefix string, stop func() boo
 		if err := it.Next(); err == vellum.ErrIteratorDone {
 			return nil
 		} else if err != nil {
+			iterErr = err
 			return err
+		}
+	}
+}
+
+// prefixRangeFrom returns s's sorted in-memory terms starting with prefix that
+// are >= startKey, without scanning entries strictly before startKey.
+func (s *Segment) prefixRangeFrom(startKey, prefix string) []string {
+	if prefix == "" && startKey == "" {
+		return s.sortedTerms
+	}
+	lo, _ := slices.BinarySearch(s.sortedTerms, startKey)
+	if prefix == "" {
+		return s.sortedTerms[lo:]
+	}
+	hi := lo
+	for hi < len(s.sortedTerms) && strings.HasPrefix(s.sortedTerms[hi], prefix) {
+		hi++
+	}
+	return s.sortedTerms[lo:hi]
+}
+
+// countPrefixEntriesBefore counts the exact number of dictionary entries in s
+// matching prefix that lie in [startKey, curTerm). Used only when a concurrent
+// worker completes a startKey-anchored prefix merge after this segment has
+// already stepped past startKey.
+func (s *Segment) countPrefixEntriesBefore(prefix, startKey string, curTerm []byte) (int, error) {
+	if s.dict == nil {
+		terms := s.prefixRangeFrom(startKey, prefix)
+		n := 0
+		for i := 0; i < len(terms) && bytes.Compare(util.UnsafeStringToBytes(terms[i]), curTerm) < 0; i++ {
+			if _, ok := s.terms[terms[i]]; ok {
+				n++
+			}
+		}
+		return n, nil
+	}
+	p, ok, err := s.dict.acquireRangeIter(startKey, curTerm, false)
+	if err != nil || !ok {
+		return 0, err
+	}
+	maxKeyCap := max(len(startKey), len(curTerm))
+	var iterErr error
+	defer func() {
+		s.dict.releasePrefixIter(p, maxKeyCap, iterErr)
+	}()
+	it := p.it
+	n := 0
+	for {
+		term, _ := it.Current()
+		if c := cap(term); c > maxKeyCap {
+			maxKeyCap = c
+		}
+		n++
+		if err := it.Next(); err == vellum.ErrIteratorDone {
+			return n, nil
+		} else if err != nil {
+			iterErr = err
+			return 0, err
 		}
 	}
 }
