@@ -82,10 +82,10 @@ func testLogtailThatEndsBeforeFlush(t *testing.T, blockRows uint32) {
 	collect := func(from, to types.TS) (all []rows) {
 		resp, closeResp, err := logtail.HandleSyncLogTailReq(ctx, new(dummyCpkGetter), tae.LogtailMgr, tae.Catalog,
 			api.SyncLogTailReq{CnHave: totsp(from), CnWant: totsp(to), Table: table}, true)
-		require.NoError(t, err)
 		if closeResp != nil {
 			defer closeResp()
 		}
+		require.NoError(t, err)
 		for _, entry := range resp.Commands {
 			if entry.EntryType != api.Entry_Insert && entry.EntryType != api.Entry_Delete {
 				continue
