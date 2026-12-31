@@ -15,6 +15,7 @@
 package fulltext2
 
 import (
+	"encoding/binary"
 	"strconv"
 	"strings"
 	"unicode"
@@ -61,8 +62,8 @@ func NLTreeStringWithPosition(query string) (string, error) {
 //   - default / ngram : SimpleTokenizer — whole words for Latin, sliding
 //     3-grams for CJK (the classic build-side ngram tokenizer).
 //   - gojieba         : dictionary word segmentation (CJK + Latin) via jieba.
-//   - json / json_value: json values are flattened to text, then tokenized as
-//     ngram; the query pattern is plain text (also ngram).
+//   - json: typed tuple probes, or ngram for value-only indexes.
+//   - json_value: exact whole leaves.
 const (
 	ParserDefault   = "default"
 	ParserNgram     = "ngram"
@@ -97,8 +98,8 @@ func hasCJK(s string) bool {
 }
 
 // DocTokenizer returns the tokenizer that indexes DOCUMENTS under parser.
-// json/json_value documents must be flattened first (FlattenJSON); their
-// flattened text is tokenized as ngram.
+// Only value-only json uses ngram over FlattenJSON. The tuple and json_value
+// build paths produce their own terms directly.
 func DocTokenizer(parser string) (tokenizer.Tokenizer, error) {
 	switch normalizeParser(parser) {
 	case ParserDefault, ParserNgram, ParserJSON, ParserJSONValue:
@@ -198,29 +199,42 @@ func IsJSONValueParser(parser string) bool {
 	return normalizeParser(parser) == ParserJSONValue
 }
 
-// flattenBJLines joins a parsed json document's leaf values with NEWLINES (not
-// spaces): the json_value parser keeps each whole value as a separable atomic token,
-// so a '\n' separator lets JSONValueTokenize recover the values (a space join would
-// fuse values and lose the boundaries — and values may themselves contain spaces).
-func flattenBJLines(bj bytejson.ByteJson) []byte {
-	var b strings.Builder
-	for tk := range bj.TokenizeValue(false) {
-		n := int(tk.TokenBytes[0])
-		if b.Len() > 0 {
-			b.WriteByte('\n')
+// appendJSONValues writes the same [u32 length][bytes] carrier as tuple JSON.
+// Only strings need to bypass the fixed-size Token. For numeric leaves use the
+// index tokenizer itself to keep its exact spelling across JSON format changes.
+func appendJSONValues(dst []byte, bj bytejson.ByteJson) []byte {
+	switch bj.Type {
+	case bytejson.TpCodeObject:
+		for i := 0; i < bj.GetElemCnt(); i++ {
+			dst = appendJSONValues(dst, bj.GetObjectVal(i))
 		}
-		b.Write(tk.TokenBytes[1 : 1+n])
+	case bytejson.TpCodeArray:
+		for i := 0; i < bj.GetElemCnt(); i++ {
+			dst = appendJSONValues(dst, bj.GetArrayElem(i))
+		}
+	case bytejson.TpCodeString:
+		if value := bj.GetString(); len(value) > 0 {
+			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(value)))
+			dst = append(dst, value...)
+		}
+	default:
+		for tk := range bj.TokenizeValue(false) {
+			n := int(tk.TokenBytes[0])
+			if n > 0 {
+				dst = binary.LittleEndian.AppendUint32(dst, uint32(n))
+				dst = append(dst, tk.TokenBytes[1:1+n]...)
+			}
+		}
 	}
-	return []byte(b.String())
+	return dst
 }
 
-// FlattenJSONLines is FlattenJSON for the json_value parser: leaf values joined by
-// '\n' so each stays a separable whole token. binary selects the encoding as in
-// FlattenJSON.
-func FlattenJSONLines(raw []byte, binary bool) ([]byte, error) {
+// FrameJSONValues encodes one json_value column. Adjacent frames from different
+// columns concatenate without a separator, including when a value contains LF.
+func FrameJSONValues(raw []byte, isBinary bool) ([]byte, error) {
 	var bj bytejson.ByteJson
 	var err error
-	if binary {
+	if isBinary {
 		err = bj.Unmarshal(raw)
 	} else {
 		bj, err = bytejson.ParseFromString(string(raw))
@@ -228,52 +242,37 @@ func FlattenJSONLines(raw []byte, binary bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return flattenBJLines(bj), nil
+	return appendJSONValues(nil, bj), nil
 }
 
-// FlattenJSONValueColumn is FlattenJSONColumn for the json_value parser: ONE indexed
-// column's leaf values joined by '\n' (the CDC-write-side analogue of the create-TVF's
-// per-column flatten). Mirrors FlattenJSONColumn's input-type handling.
+// FlattenJSONValueColumn frames one CDC column just as CREATE does.
 func FlattenJSONValueColumn(v any) ([]byte, error) {
 	switch t := v.(type) {
 	case bytejson.ByteJson:
-		return flattenBJLines(t), nil
+		return appendJSONValues(nil, t), nil
 	case []byte:
-		return FlattenJSONLines(t, false)
+		return FrameJSONValues(t, false)
 	case string:
-		return FlattenJSONLines([]byte(t), false)
+		return FrameJSONValues([]byte(t), false)
 	default:
 		return nil, nil
 	}
 }
 
-// JSONValueTokenize splits '\n'-joined json values into whole (word, byte-position)
-// tokens — the json_value parser's atomic-value tokenization: no ngram, no
-// case-folding, punctuation kept, so `red..blue--brown` and `中文學習教材` each index
-// as ONE token that a query matches exactly (classic fulltext json_value parity).
-func JSONValueTokenize(text []byte) []WordPos {
-	var words []WordPos
-	for i := 0; i < len(text); {
-		j := i
-		for j < len(text) && text[j] != '\n' {
-			j++
-		}
-		if j > i {
-			words = append(words, WordPos{Word: string(text[i:j]), Pos: int32(i)})
-		}
-		i = j + 1
+// JSONValueTokenize preserves byte positions, including the single logical
+// separator between values. Frame headers never enter the dictionary.
+func JSONValueTokenize(text string) []WordPos {
+	words := DecodeJSONTermCarrier(text)
+	var pos int32
+	for i := range words {
+		words[i].Pos = pos
+		pos += int32(len(words[i].Word)) + 1
 	}
 	return words
 }
 
-// CdcTokenizer returns the parser-aware tokenize closure the CDC consumer feeds to
-// TailBuilder — ordered words per parser. For a json parser the CDC WRITER
-// (Fulltext2SqlWriter.rowText) already flattens each json column to its values,
-// binary-aware and PER COLUMN, exactly as the create-TVF's rowTerms does — so the CDC
-// text is plain flattened text here and is tokenized as ngram, NOT flattened again.
-// (The old form flattened the whole joined multi-column blob once with binary=false,
-// which produced zero tokens for a T_json column and mis-parsed multi-column json — so
-// CDC-inserted json rows were unsearchable.)
+// CdcTokenizer consumes the columns prepared by Fulltext2SqlWriter.rowText.
+// json_value and tuple json receive frames, value-only json receives ngram text.
 func CdcTokenizer(parser string, filters ...tokenfilter.TokenFilter) (func(string) []WordPos, error) {
 	return CdcTokenizerWithJSONOptions(parser, JSONTermOptions{}, filters...)
 }
@@ -289,10 +288,7 @@ func CdcTokenizerWithJSONOptions(parser string, opt JSONTermOptions, filters ...
 		return DecodeJSONTermCarrier, nil
 	}
 	if IsJSONValueParser(parser) {
-		// json_value: the CDC writer (rowText) already flattened each json column to its
-		// '\n'-joined whole values, so here we just recover them as atomic tokens — NOT
-		// ngram — matching the create/base build.
-		return func(text string) []WordPos { return JSONValueTokenize([]byte(text)) }, nil
+		return JSONValueTokenize, nil
 	}
 	tok, err := DocTokenizer(parser)
 	if err != nil {
@@ -334,16 +330,14 @@ func tokenizeWords(tok tokenizer.Tokenizer, text []byte) []WordPos {
 func BuildSegmentFromDocsParser(id string, pkType int32, docs []Doc, parser string) (*Segment, error) {
 	p := normalizeParser(parser)
 	if p == ParserJSONValue {
-		// json_value: each leaf value is one whole atomic token (no ngram). Build the
-		// tokenized docs directly from the '\n'-joined values so build matches query.
 		tds := make([]TokenizedDoc, 0, len(docs))
 		for _, d := range docs {
-			lines, ferr := FlattenJSONLines(d.Text, false)
+			frames, ferr := FrameJSONValues(d.Text, false)
 			if ferr != nil {
 				return nil, ferr
 			}
 			td := TokenizedDoc{Pk: d.Pk}
-			for _, wp := range JSONValueTokenize(lines) {
+			for _, wp := range JSONValueTokenize(string(frames)) {
 				td.Terms = append(td.Terms, wp.Word)
 				td.Positions = append(td.Positions, wp.Pos)
 			}

@@ -16,9 +16,12 @@ package fulltext2
 
 import (
 	"bytes"
+	"context"
 	"sync"
 
 	"github.com/blevesearch/vellum"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
@@ -41,10 +44,36 @@ type termDict struct {
 	readers sync.Pool
 }
 
+// Vellum retains one unfinished node per byte of the current key. A 1 MiB
+// key alone holds ~82 MiB on Insert, before stack growth, transitions and
+// encoding. Allow headroom for those allocations. Sealing more frequently
+// cannot split a single key. Reject insufficient heap before Insert instead
+// of truncating the key or changing its on-disk representation.
+const termDictBytesPerKeyByte = 256
+
+func checkTermDictBudget(keyBytes int, available int64) error {
+	if int64(keyBytes) > available/termDictBytesPerKeyByte {
+		return moerr.NewResourceExhaustedf(context.Background(),
+			"fulltext2: insufficient heap to build dictionary for a %d-byte term (%d bytes available)", keyBytes, available)
+	}
+	return nil
+}
+
 // buildTermDictFST encodes ascending (term → value) pairs into vellum FST bytes.
 // terms must be in ascending byte order (Segment.sortedTerms) and unique, and
 // len(values) must equal len(terms); values[i] is term[i]'s posting-offset.
 func buildTermDictFST(terms []string, values []uint64) ([]byte, error) {
+	// Sample the heap at most once per segment, and only for large keys.
+	// Vellum reuses the stack, so it is the longest key that sets the peak.
+	longest := 0
+	for _, term := range terms {
+		longest = max(longest, len(term))
+	}
+	if longest >= 64<<10 {
+		if err := checkTermDictBudget(longest, int64(system.MemoryTotal())*8/10-int64(system.MemoryGolang())); err != nil {
+			return nil, err
+		}
+	}
 	var buf bytes.Buffer
 	b, err := vellum.New(&buf, nil)
 	if err != nil {

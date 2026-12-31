@@ -435,6 +435,25 @@ func TestBuildFullText2Params_DefaultParser(t *testing.T) {
 	require.Equal(t, "ngram", m["parser"]) // default parser always recorded
 }
 
+func TestBuildFullText2ParamsJSONTermShape(t *testing.T) {
+	for _, parser := range []string{"JSON", "json_value", "ngram"} {
+		idx := ftIndex("ft", "body")
+		idx.IndexOption = &tree.IndexOption{ParserName: parser}
+		defs, _, err := Hooks{}.BuildFullTextIndexDefs(newStubCompilerContext(), idx, textColMap("id", "body"), nil, "id")
+		require.NoError(t, err)
+		require.NotEmpty(t, defs)
+		for _, def := range defs {
+			m, err := catalog.IndexParamsStringToMap(def.IndexAlgoParams)
+			require.NoError(t, err)
+			if parser == "JSON" {
+				require.Equal(t, "true", m[catalog.IndexAlgoParamJSONIncludeKeys])
+			} else {
+				require.NotContains(t, m, catalog.IndexAlgoParamJSONIncludeKeys)
+			}
+		}
+	}
+}
+
 func TestBuildFullText2Params_AllOptions(t *testing.T) {
 	idx := ftIndex("ft", "body")
 	idx.IndexOption = &tree.IndexOption{

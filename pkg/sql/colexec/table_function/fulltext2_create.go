@@ -470,18 +470,17 @@ func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Proce
 			if err != nil {
 				return nil, nil, false, hasNonNull, err
 			}
-			// json: ngram over space-joined values; json_value: each value is one whole
-			// atomic token, so keep them '\n'-separated for jsonValueTokenize below.
+			// json_value frames already delimit both leaves and columns.
 			var ft []byte
 			if jsonValue {
-				ft, err = fulltext2.FlattenJSONLines(raw, binary)
+				ft, err = fulltext2.FrameJSONValues(raw, binary)
 			} else {
 				ft, err = fulltext2.FlattenJSON(raw, binary)
 			}
 			if err != nil {
 				return nil, nil, false, hasNonNull, fulltext2.JSONError(err)
 			}
-			if buf.Len() > 0 {
+			if !jsonValue && buf.Len() > 0 {
 				buf.WriteByte('\n')
 			}
 			buf.Write(ft)
@@ -511,9 +510,8 @@ func (u *fulltext2CreateState) rowContent(tf *TableFunction, proc *process.Proce
 		return nil, nil, false, hasNonNull, nil
 	}
 
-	// json_value indexes each whole '\n'-separated value as one atomic token (no ngram).
 	if jsonValue {
-		return nil, fulltext2.JSONValueTokenize(buf.Bytes()), true, hasNonNull, nil
+		return nil, fulltext2.JSONValueTokenize(buf.String()), true, hasNonNull, nil
 	}
 	return buf.Bytes(), nil, false, hasNonNull, nil
 }

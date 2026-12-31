@@ -128,3 +128,23 @@ func TestBuildFulltext2SearchCfg(t *testing.T) {
 	_, hasProbeTail := matchCfg["probe_tail"]
 	require.False(t, hasProbeTail)
 }
+
+func TestFulltext2JSONSearchModes(t *testing.T) {
+	b := newSelectBuilder(t)
+	node := ft2ScanNode("ft", "__store", "__meta")
+	tuple := &plan.IndexDef{IndexName: "ft", IndexAlgoParams: `{"parser":"json","include_keys":"true","session_vars":{"cfg":{}}}`}
+	flat := &plan.IndexDef{IndexName: "ft", IndexAlgoParams: `{"parser":"json","include_keys":"false","session_vars":{"cfg":{}}}`}
+	value := &plan.IndexDef{IndexName: "ft", IndexAlgoParams: `{"parser":"json_value"}`}
+	require.True(t, jsonIndexIncludeKeys(tuple))
+	require.False(t, jsonIndexIncludeKeys(flat))
+	for _, mode := range []int64{int64(tree.FULLTEXT_NL), int64(tree.FULLTEXT_BOOLEAN), int64(tree.FULLTEXT_BM25)} {
+		_, err := b.buildFulltext2SearchCfg(node, tuple, mode)
+		require.ErrorContains(t, err, "cannot serve MATCH()")
+		for _, idx := range []*plan.IndexDef{flat, value} {
+			_, err = b.buildFulltext2SearchCfg(node, idx, mode)
+			require.NoError(t, err)
+		}
+	}
+	_, err := b.buildFulltext2SearchCfg(node, tuple, fulltext2engine.JSONProbeMode)
+	require.NoError(t, err)
+}

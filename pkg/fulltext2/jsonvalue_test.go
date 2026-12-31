@@ -16,8 +16,11 @@ package fulltext2
 
 import (
 	"bytes"
+	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
 )
@@ -76,4 +79,235 @@ func TestJSONValueExactMatch(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = loaded.dict.Close() })
 	t.Run("loaded-side", func(t *testing.T) { run(t, NewIndex([]*Segment{loaded}, nil)) })
+}
+
+func TestJSONValueLeafBoundaries(t *testing.T) {
+	a := strings.Repeat("a", 127)
+	long := a + strings.Repeat("c", 73)
+	wide := a[:126] + "中"
+	docs := []Doc{
+		{int64(1), []byte(`{"a":"x\ny"}`)},
+		{int64(2), []byte(`{"a":"x","b":"y"}`)},
+		{int64(3), []byte(`{"a":"` + a + `"}`)},
+		{int64(4), []byte(`{"a":"` + a + `b"}`)},
+		{int64(5), []byte(`{"a":"` + long + `"}`)},
+		{int64(6), []byte(`{"a":"` + wide + `"}`)},
+	}
+	seg, err := BuildSegmentFromDocsParser("base", int32(types.T_int64), docs, ParserJSONValue)
+	require.NoError(t, err)
+	blob, err := seg.Serialize()
+	require.NoError(t, err)
+	loaded, err := Deserialize("base", bytes.NewReader(blob))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = loaded.dict.Close() })
+	for name, s := range map[string]*Segment{"build": seg, "loaded": loaded} {
+		t.Run(name, func(t *testing.T) {
+			idx := NewIndex([]*Segment{s}, nil)
+			for _, tc := range []struct {
+				query string
+				want  []any
+			}{
+				{"x", []any{int64(2)}}, {"y", []any{int64(2)}},
+				{"x\ny", []any{int64(1)}},
+				{a[:126], nil}, {a, []any{int64(3)}}, {a + "b", []any{int64(4)}},
+				{long[:199], nil}, {long, []any{int64(5)}}, {wide, []any{int64(6)}},
+			} {
+				for _, boolean := range []bool{false, true} {
+					q := tc.query
+					if boolean && strings.Contains(q, "\n") {
+						q = `"` + q + `"`
+					}
+					rs, err := idx.SearchQuery([]byte(q), boolean, ParserJSONValue, BM25, 100, nil)
+					require.NoError(t, err)
+					require.ElementsMatchf(t, tc.want, resultIDs(rs), "exact %q boolean=%t", q, boolean)
+				}
+			}
+			for q, want := range map[string][]any{
+				"x*":             {int64(1), int64(2)},
+				"y*":             {int64(2)},
+				a[:126] + "*":    {int64(3), int64(4), int64(5), int64(6)},
+				a + "*":          {int64(3), int64(4), int64(5)},
+				a + "b*":         {int64(4)},
+				long[:199] + "*": {int64(5)},
+			} {
+				rs, err := idx.SearchQuery([]byte(q), true, ParserJSONValue, BM25, 100, nil)
+				require.NoError(t, err)
+				require.ElementsMatchf(t, want, resultIDs(rs), "prefix %q", q)
+			}
+		})
+	}
+}
+
+func TestJSONValuePrefixDFRetention(t *testing.T) {
+	var segments []*Segment
+	for i := 0; i < 4; i++ {
+		b := NewBuilder(strconv.Itoa(i), int32(types.T_int64))
+		for j := 0; j < 4; j++ {
+			pk := int64(4*i + j + 1)
+			require.NoError(t, b.Add(strings.Repeat("x", 4096)+strconv.Itoa(int(pk)), 0, pk))
+		}
+		segments = append(segments, loadedSeg(t, b))
+	}
+	idx := NewIndex(segments, nil)
+	defer idx.Free()
+	query, err := buildBooleanQuery("x*", ParserJSONValue)
+	require.NoError(t, err)
+	gs := idx.newGlobalStats()
+	var all []Result
+	for _, s := range segments {
+		hits, err := s.SearchBoolean(query, BM25, 16, nil, gs)
+		require.NoError(t, err)
+		require.Len(t, hits, 4)
+		all = append(all, hits...)
+	}
+	require.Len(t, all, 16)
+	// With identical document lengths and one unique term each, every hit
+	// must have the same score under both single-segment and merged traversal.
+	serial, err := idx.SearchBoolean(query, BM25, 16, nil)
+	require.NoError(t, err)
+	require.Len(t, serial, 16)
+	for _, hit := range all {
+		require.Equal(t, serial[0].Score, hit.Score)
+	}
+	for _, k := range []int{1, 7, 16} {
+		idx.threadsSearch = 1
+		single, err := idx.SearchBoolean(query, BM25, k, nil)
+		require.NoError(t, err)
+		idx.threadsSearch = 4
+		parallel, err := idx.SearchBoolean(query, BM25, k, nil)
+		require.NoError(t, err)
+		require.Equal(t, single, parallel)
+	}
+	total := 0
+	for term := range gs.dfCache {
+		total += len(term)
+	}
+	require.Zero(t, total, "prefix expansion must not retain unbounded keys")
+}
+
+func TestJSONValueNestedLeaves(t *testing.T) {
+	long := strings.Repeat("a", 127) + strings.Repeat("c", 72)
+	raw := `{"k":[null,true,false,"",{"a":"\nX\n\u0000","b":"` + long + `"},-2,3.5,18446744073709551615]}`
+	data, err := FlattenJSONValueColumn(raw)
+	require.NoError(t, err)
+	tok, err := CdcTokenizer(ParserJSONValue)
+	require.NoError(t, err)
+	require.Equal(t, []WordPos{{"\nX\n\x00", 0}, {long, 5}, {"-2", 205}, {"3.5", 208}, {"18446744073709551615", 212}}, tok(string(data)))
+}
+
+func TestJSONValueSegmentBudget(t *testing.T) {
+	leaf := strings.Repeat("a", 64<<10)
+	frame, err := FlattenJSONValueColumn(`{"v":"` + leaf + `"}`)
+	require.NoError(t, err)
+	words := JSONValueTokenize(string(frame))
+	require.Equal(t, []WordPos{{Word: leaf}}, words)
+	for _, path := range []string{"Add", "SetDoc"} {
+		t.Run(path, func(t *testing.T) {
+			b := NewBuilder("budget", int32(types.T_int64))
+			// Reuse the input to exercise a full segment without allocating 512 MiB.
+			const rowBytes = 8 + (64 << 10)
+			for pk := int64(0); pk < (DefaultDataBytesCapacity+rowBytes-1)/rowBytes; pk++ {
+				require.False(t, ReachedSegmentCap(b, 0, 0))
+				if path == "Add" {
+					require.NoError(t, b.Add(words[0].Word, 0, pk))
+				} else {
+					b.SetDoc(pk, words, nil)
+				}
+			}
+			require.True(t, ReachedSegmentCap(b, 0, 0))
+			require.Equal(t, int64(b.NumDocs())*rowBytes, b.NumDataBytes())
+			// 8192 retained BIGINT keys exactly offset one removed 64 KiB leaf.
+			b.SetDoc(int64(0), nil, nil)
+			require.Equal(t, DefaultDataBytesCapacity, b.NumDataBytes())
+			require.True(t, ReachedSegmentCap(b, 0, 0))
+			b.SetDoc(int64(1), nil, nil)
+			require.Equal(t, DefaultDataBytesCapacity-int64(len(leaf)), b.NumDataBytes())
+			require.False(t, ReachedSegmentCap(b, 0, 0))
+		})
+	}
+}
+
+func TestJSONValueReplaceReleasesTerms(t *testing.T) {
+	b := NewBuilder("replace", int32(types.T_int64))
+	pk := int64(1)
+	word := strings.Repeat("a", 64<<10)
+	b.SetDoc(pk, []WordPos{{Word: word}, {Word: word, Pos: 65537}}, []any{"old"})
+	b.SetDoc(pk, []WordPos{{Word: "x"}, {}}, []any{"new"})
+	d := &b.docs[0]
+	require.Equal(t, []string{"x"}, d.Terms)
+	require.Empty(t, d.Terms[:cap(d.Terms)][1])
+	require.EqualValues(t, 8+1+3, b.NumDataBytes())
+	b.SetDoc(pk, nil, nil)
+	require.Zero(t, b.NumPostings())
+	require.EqualValues(t, 8, b.NumDataBytes())
+	for _, term := range d.Terms[:cap(d.Terms)] {
+		require.Empty(t, term)
+	}
+}
+
+func TestJSONValueDictionaryBudget(t *testing.T) {
+	const keyBytes = 1 << 20
+	const scratch = keyBytes * termDictBytesPerKeyByte
+	require.NoError(t, checkTermDictBudget(keyBytes, scratch))
+	for _, free := range []int64{-1, 0, scratch - 1} {
+		require.True(t, moerr.IsMoErrCode(checkTermDictBudget(keyBytes, free), moerr.ErrOOM))
+	}
+}
+
+func TestJSONValueLargeLeafRoundTrip(t *testing.T) {
+	const pkType = int32(types.T_int64)
+	common := strings.Repeat("z", 64<<10)
+	frame := func(suffix string) string {
+		raw, err := FrameJSONValues([]byte(`{"v":"`+common+suffix+`"}`), false)
+		require.NoError(t, err)
+		return string(raw)
+	}
+	base := NewBuilder("base", pkType)
+	for _, w := range JSONValueTokenize(frame("a")) {
+		require.NoError(t, base.Add(w.Word, w.Pos, int64(1)))
+	}
+	require.EqualValues(t, 8+len(common)+1, base.NumDataBytes())
+
+	tokenize, err := CdcTokenizer(ParserJSONValue)
+	require.NoError(t, err)
+	tail, err := NewTailBuilder(pkType, 0, 0, t.TempDir(), tokenize)
+	require.NoError(t, err)
+	defer tail.Cleanup()
+	cdc := NewCdc(pkType)
+	cdc.Insert(int64(2), frame("b"), nil)
+	require.NoError(t, tail.AddBatch(cdc))
+	frames, err := tail.Finish()
+	require.NoError(t, err)
+	require.Len(t, frames, 1)
+	idx := framesToIndex(t, loadedSeg(t, base), frames)
+	defer idx.Free()
+	check := func(index *Index) {
+		t.Helper()
+		for _, tc := range []struct {
+			query string
+			want  []any
+		}{
+			{common, nil},
+			{common + "a", []any{int64(1)}},
+			{common + "b", []any{int64(2)}},
+			{"zz*", []any{int64(1), int64(2)}},
+		} {
+			hits, err := index.SearchQuery([]byte(tc.query), strings.HasSuffix(tc.query, "*"), ParserJSONValue, BM25, 10, nil)
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.want, resultIDs(hits))
+		}
+	}
+	check(idx)
+
+	merged := NewBuilder("merged", pkType)
+	for doc, err := range idx.ReconstructLiveDocs(false) {
+		require.NoError(t, err)
+		for i, term := range doc.Terms {
+			require.NoError(t, merged.Add(term, doc.Positions[i], doc.Pk))
+		}
+	}
+	require.EqualValues(t, 2*(8+len(common)+1), merged.NumDataBytes())
+	reloaded := NewIndex([]*Segment{loadedSeg(t, merged)}, nil)
+	defer reloaded.Free()
+	check(reloaded)
 }

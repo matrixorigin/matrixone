@@ -15,8 +15,10 @@
 package iscp
 
 import (
+	"bytes"
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -224,6 +226,42 @@ func TestFulltext2WriterOutputCarriesIncludeThroughTail(t *testing.T) {
 	require.Empty(t, got)
 }
 
+// A legacy segment holds plain terms, including split or truncated keys. New
+// tail rows must shadow those postings by PK while untouched rows stay readable.
+func TestFulltext2WriterJSONValueLegacyBase(t *testing.T) {
+	prefix := strings.Repeat("a", 127)
+	base, err := fulltext2.BuildSegmentFromTokenized("old", int32(types.T_int64), []fulltext2.TokenizedDoc{
+		{Pk: int64(1), Terms: []string{"x", "y", prefix}},
+		{Pk: int64(2), Terms: []string{"x", prefix}},
+		{Pk: int64(3), Terms: []string{prefix}},
+	})
+	require.NoError(t, err)
+	data, err := base.Serialize()
+	require.NoError(t, err)
+	old, err := fulltext2.Deserialize("old", bytes.NewReader(data))
+	require.NoError(t, err)
+	t.Cleanup(old.Free)
+
+	w := newFT2Writer(fulltext2.ParserJSONValue)
+	w.textPos = []int32{1, 2}
+	w.textTypes = []int32{int32(types.T_json), int32(types.T_text)}
+	bj, err := bytejson.ParseFromString(`{"a":"x\ny"}`)
+	require.NoError(t, err)
+	require.NoError(t, w.Upsert(t.Context(), []any{int64(1), bj, `"` + prefix + `b"`}))
+	tails := writerTailSegments(t, fulltext2.ParserJSONValue, writerCdc(t, w))
+	idx := fulltext2.NewIndex(append([]*fulltext2.Segment{old}, tails...), map[any]int64{int64(3): 2})
+	for q, want := range map[string][]int64{
+		"x": {2}, "y": nil, "x\ny": {1}, prefix: {2}, prefix + "b": {1},
+	} {
+		got, err := idx.SearchQuery([]byte(q), false, fulltext2.ParserJSONValue, fulltext2.BM25, 100, nil)
+		require.NoError(t, err)
+		require.Len(t, got, len(want), q)
+		for i, id := range want {
+			require.Equal(t, id, got[i].Pk, q)
+		}
+	}
+}
+
 func TestFulltext2WriterJSONValueSkipsNullColumn(t *testing.T) {
 	w := newFT2Writer(fulltext2.ParserJSONValue)
 	w.textPos = []int32{1, 2}
@@ -231,15 +269,15 @@ func TestFulltext2WriterJSONValueSkipsNullColumn(t *testing.T) {
 
 	txt, err := w.rowText(context.Background(), []any{int64(1), nil, []byte(`{"k":"right"}`)})
 	require.NoError(t, err)
-	require.Equal(t, "right", txt)
+	require.Equal(t, "\x05\x00\x00\x00right", txt)
 
 	txt, err = w.rowText(context.Background(), []any{int64(1), []byte(`{"k":"left"}`), nil})
 	require.NoError(t, err)
-	require.Equal(t, "left", txt)
+	require.Equal(t, "\x04\x00\x00\x00left", txt)
 
 	txt, err = w.rowText(context.Background(), []any{int64(1), []byte(`{"k":"left"}`), []byte(`{"k":"right"}`)})
 	require.NoError(t, err)
-	require.Equal(t, "left\nright", txt)
+	require.Equal(t, "\x04\x00\x00\x00left\x05\x00\x00\x00right", txt)
 	tok, err := fulltext2.CdcTokenizer(fulltext2.ParserJSONValue)
 	require.NoError(t, err)
 	require.Equal(t, []fulltext2.WordPos{{Word: "left", Pos: 0}, {Word: "right", Pos: 5}}, tok(txt))
@@ -251,7 +289,7 @@ func TestFulltext2WriterJSONValueSkipsNullColumn(t *testing.T) {
 	require.Empty(t, txt)
 	txt, err = w.rowText(context.Background(), []any{int64(1), []byte(`"null"`), nil})
 	require.NoError(t, err)
-	require.Equal(t, "null", txt)
+	require.Equal(t, "\x04\x00\x00\x00null", txt)
 }
 
 func TestFulltext2WriterJSONTupleSkipsNullColumn(t *testing.T) {
@@ -470,7 +508,7 @@ func TestFulltext2WriterDatalinkJSON(t *testing.T) {
 		{name: "flattened", parser: fulltext2.ParserJSON, noKeys: true,
 			wantText: "textleaf\nazure coast silverleaf\nbinaryleaf", queries: []string{"textleaf", "azure", "coast", "silverleaf", "binaryleaf"}},
 		{name: "value", parser: fulltext2.ParserJSONValue,
-			wantText: "textleaf\nazure coast\nsilverleaf\nbinaryleaf", queries: []string{"textleaf", "azure coast", "silverleaf", "binaryleaf"}},
+			wantText: "\x08\x00\x00\x00textleaf\x0b\x00\x00\x00azure coast\x0a\x00\x00\x00silverleaf\x0a\x00\x00\x00binaryleaf", queries: []string{"textleaf", "azure coast", "silverleaf", "binaryleaf"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newFT2Writer(tc.parser)

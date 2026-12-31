@@ -425,12 +425,11 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 		if err != nil {
 			return "", err
 		}
-		if b.Len() > 0 {
+		if !jsonValue && b.Len() > 0 {
 			b.WriteByte('\n')
 		}
 		if isJSON {
-			// json_value keeps each value as a separable '\n'-joined whole token (matched
-			// exactly); json space-joins for ngram. CdcTokenizer then tokenizes to match.
+			// json_value frames already delimit both leaves and columns.
 			var ft []byte
 			if jsonValue {
 				ft, err = fulltext2.FlattenJSONValueColumn(value)

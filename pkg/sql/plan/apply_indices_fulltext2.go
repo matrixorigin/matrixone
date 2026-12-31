@@ -120,6 +120,12 @@ func (builder *QueryBuilder) buildFulltext2SearchCfg(scanNode *plan.Node, idxdef
 		"metadata": metaTbl,
 	}
 	if parser := fulltext2ParserFromParams(idxdef.IndexAlgoParams); parser != "" {
+		// Tuple dictionaries only contain packed (tag, value) keys. Feeding
+		// them text operands would report zero matches for valid source rows.
+		if parser == fulltext2engine.ParserJSON && mode != fulltext2engine.JSONProbeMode && jsonIndexParam(idxdef, catalog.IndexAlgoParamJSONIncludeKeys) == "true" {
+			return "", moerr.NewInvalidInputf(builder.GetContext(),
+				"fulltext2 index %q uses JSON tuples and cannot serve MATCH(); use json_extract or a json_value index", idxdef.IndexName)
+		}
 		cfgMap["parser"] = parser
 	}
 	// Carry the token_filter analyzer chain so the search strips the SAME tokens the

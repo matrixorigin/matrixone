@@ -395,7 +395,12 @@ func (gs *globalStats) dfUntil(term string, stop func() bool) (int, bool) {
 	if stop != nil && stop() {
 		return 0, false
 	}
-	gs.dfCache[term] = d
+	// A prefix can visit the entire dictionary. Keep the historical key
+	// size bound for memoization so a streaming search cannot pin every
+	// long json_value leaf across all loaded segments until query end.
+	if len(term) <= maxTermBytes {
+		gs.dfCache[term] = d
+	}
 	return d, true
 }
 
