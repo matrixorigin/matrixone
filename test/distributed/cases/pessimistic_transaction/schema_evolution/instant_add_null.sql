@@ -64,6 +64,40 @@ insert into source_t (id, s) values (5, 'e');
 select id, v from source_t where v is not null order by v, id;
 select id from source_t where v is null order by id;
 
+create table cpk_t (a int not null, b int not null, primary key (a, b));
+insert into cpk_t values (1, 1);
+alter table cpk_t add column c int, algorithm=instant;
+alter table cpk_t add column d varchar(16), algorithm=instant;
+insert into cpk_t (a, b) values (2, 2);
+insert into cpk_t values (3, 3, null, 'hi');
+replace into cpk_t (a, b, c) values (1, 1, null);
+insert into cpk_t (a, b, c) values (2, 2, null) on duplicate key update d = 'odku';
+insert into cpk_t values (null, 4, 1, 'bad');
+create table cpk_clone clone cpk_t;
+insert into cpk_clone (a, b) values (5, 5);
+select a, b, c, d from cpk_clone order by a, b;
+
+create table load_fake (a int);
+alter table load_fake add column b int, algorithm=instant;
+load data inline format='csv', data='1,10\n2,\\N\n' into table load_fake fields terminated by ',';
+alter table load_fake add column c varchar(16), algorithm=instant;
+load data inline format='csv', data='3,30,three\n4,\\N,\\N\n' into table load_fake fields terminated by ',';
+load data inline format='jsonline', data='{"a":5,"b":50,"c":"five"}\n', jsontype='object' into table load_fake;
+load data inline format='csv', data='6,0,six\n' into table load_fake fields terminated by ',' set b = nullif(b, 0);
+select a, b, c from load_fake order by a;
+
+create table load_cpk (a int, b int, primary key (a, b));
+alter table load_cpk add column c int, algorithm=instant;
+alter table load_cpk add column d varchar(16), algorithm=instant;
+load data inline format='csv', data='1,2,3,ok\n4,5,\\N,\\N\n' into table load_cpk fields terminated by ',';
+select a, b, c, d from load_cpk order by a, b;
+
+create table load_cb (a int, b int) cluster by (a, b);
+alter table load_cb add column c int, algorithm=instant;
+alter table load_cb add column d varchar(16), algorithm=instant;
+load data inline format='csv', data='10,20,30,cb\n40,50,\\N,\\N\n' into table load_cb fields terminated by ',';
+select a, b, c, d from load_cb order by a, b;
+
 set global enable_instant_add_column = 0;
 alter table child_t add column stopped int, algorithm=instant;
 select id, child_only from child_t where child_only is not null order by id;

@@ -528,6 +528,75 @@ func TestBatchDataNotNullCheckStrictStillRejects(t *testing.T) {
 	require.EqualError(t, err, "Column 'nn' cannot be null")
 }
 
+// TestBatchDataNotNullCheckHiddenColumnInMiddle guards evolved composite-PK
+// and composite-CLUSTER-BY layouts where a hidden NOT NULL column sits before
+// newly added visible nullable columns, shifting PreInsert.Attrs relative to
+// TableDef.Cols.
+func TestBatchDataNotNullCheckHiddenColumnInMiddle(t *testing.T) {
+	proc := testutil.NewProc(t)
+	defer proc.Free()
+	mp := proc.Mp()
+
+	makeIntVec := func(val int64, isNull bool) *vector.Vector {
+		v := vector.NewVec(types.T_int64.ToType(), mp)
+		t.Cleanup(func() { v.Free(mp) })
+		require.NoError(t, vector.AppendFixed(v, val, isNull, mp))
+		return v
+	}
+
+	hiddenCPK := notNullCol("__mo_cpkey_col", types.T_varchar)
+	hiddenCPK.Hidden = true
+	addedNullable := &plan.ColDef{
+		Name:       "c",
+		OriginName: "C",
+		Typ:        plan.Type{Id: int32(types.T_int64)},
+		Default:    &plan.Default{NullAbility: true},
+	}
+	trailingNotNull := notNullCol("d", types.T_int64)
+	trailingNotNull.OriginName = "D"
+	hiddenRowID := notNullCol("__mo_rowid", types.T_Rowid)
+	hiddenRowID.Hidden = true
+
+	tableDef := &plan.TableDef{
+		Cols: []*plan.ColDef{
+			notNullCol("a", types.T_int64),
+			notNullCol("b", types.T_int64),
+			hiddenCPK,
+			addedNullable,
+			trailingNotNull,
+			hiddenRowID,
+		},
+	}
+	attrs := []string{"a", "b", "C", "D"}
+
+	// NULL in the instant-added column "C" at attr index 2 must NOT match
+	// hidden __mo_cpkey_col at TableDef.Cols[2].
+	err := BatchDataNotNullCheck(
+		[]*vector.Vector{makeIntVec(1, false), makeIntVec(2, false), makeIntVec(0, true), makeIntVec(4, false)},
+		attrs, tableDef, proc.Ctx,
+	)
+	require.NoError(t, err)
+
+	// NULL in the NOT NULL column "D" after the hidden column must still fail
+	// with the exact column name.
+	err = BatchDataNotNullCheck(
+		[]*vector.Vector{makeIntVec(1, false), makeIntVec(2, false), makeIntVec(3, false), makeIntVec(0, true)},
+		attrs, tableDef, proc.Ctx,
+	)
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
+	require.EqualError(t, err, "Column 'D' cannot be null")
+
+	// NULL in an original NOT NULL key column must still fail.
+	err = BatchDataNotNullCheck(
+		[]*vector.Vector{makeIntVec(0, true), makeIntVec(2, false), makeIntVec(3, false), makeIntVec(4, false)},
+		attrs, tableDef, proc.Ctx,
+	)
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadNullError))
+	require.EqualError(t, err, "Column 'a' cannot be null")
+}
+
 // TestIgnoreFillCopiesVectorsTheCallerDoesNotOwn pins copy-on-adjust: a
 // vector the caller does not own (a child's vector passed through) keeps its
 // values and null bitmap; the adjusted rows are in the fill's own vector,
