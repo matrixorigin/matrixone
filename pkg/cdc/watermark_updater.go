@@ -86,6 +86,7 @@ import (
 
 var ErrSetAlreadyPersisted = moerr.NewInternalErrorNoCtx("set already persisted")
 var errWatermarkCircuitSkip = moerr.NewInternalErrorNoCtx("watermark commit skipped due to circuit breaker")
+
 // ErrWatermarkRetiring defers reader admission until the previous reader's
 // final checkpoint has drained. The detector can retry on its next scan.
 var ErrWatermarkRetiring = errors.New("CDC watermark retirement is pending")
@@ -343,9 +344,9 @@ type CDCWatermarkUpdater struct {
 	// Three-tier cache for watermark consistency
 	// Read priority: cacheUncommitted -> cacheCommitting -> cacheCommitted
 	pendingCleanup   map[WatermarkKey]WatermarkCleanupMode // Reader retirement waiting for a checkpoint retry
-	cacheUncommitted map[WatermarkKey]types.TS // Write buffer, not yet persisted
-	cacheCommitting  map[WatermarkKey]types.TS // Being persisted to database
-	cacheCommitted   map[WatermarkKey]types.TS // Completed writes; guarded updates may be durable no-ops
+	cacheUncommitted map[WatermarkKey]types.TS             // Write buffer, not yet persisted
+	cacheCommitting  map[WatermarkKey]types.TS             // Being persisted to database
+	cacheCommitted   map[WatermarkKey]types.TS             // Completed writes; guarded updates may be durable no-ops
 	// Stable watermarks are ordered first by source table generation and then
 	// by timestamp. Missing entries are legacy generation zero.
 	cacheUncommittedGeneration map[WatermarkKey]uint64
