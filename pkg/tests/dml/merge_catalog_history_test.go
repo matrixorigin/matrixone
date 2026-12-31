@@ -45,21 +45,30 @@ import (
 
 func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
-		ctx, cancel := context.WithTimeout(defines.AttachAccountId(context.Background(), catalog.System_Account), 3*time.Minute)
-		defer cancel()
+		// Each checkpoint scenario gets its own budget, including the initial
+		// setup. A slow sibling must not shorten the next MERGE's deadline.
+		scenarioContext := func(t *testing.T) context.Context {
+			ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), 3*time.Minute)
+			t.Cleanup(cancel)
+			return ctx
+		}
+		ctx := scenarioContext(t)
 		db := openRetestSQLDB(t, c)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
+		cleanup := func(t *testing.T, stmt string) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			execSQLDB(t, ctx, db, stmt)
+		}
 		execSQLDB(t, ctx, db, "set role moadmin")
 
 		beforeCreate := types.BuildTS(time.Now().UnixNano(), 0)
 		dbName := strings.ToLower(testutils.GetDatabaseName(t))
 		execSQLDB(t, ctx, db, fmt.Sprintf("create database `%s`", dbName))
 		execSQLDB(t, ctx, db, fmt.Sprintf("use `%s`", dbName))
-		defer func() {
-			execSQLDB(t, ctx, db, "use mo_catalog")
-			execSQLDB(t, ctx, db, fmt.Sprintf("drop database if exists `%s`", dbName))
-		}()
+		defer cleanupTestDatabases(t, db, dbName)
 
 		execSQLDB(t, ctx, db, "create table customers (id int primary key, name varchar(32))")
 		execSQLDB(t, ctx, db, "insert into customers values (1,'汉德'),(2,'two'),(3,'three'),(4,'four'),(5,'five'),(6,'six')")
@@ -97,6 +106,7 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 			queryStringRows(t, ctx, db, "select id,name from customers order by id"))
 
 		t.Run("merge preserves writes before a branch rename", func(t *testing.T) {
+			ctx := scenarioContext(t)
 			execSQLDB(t, ctx, db, "data branch create table revised from customers")
 			execSQLDB(t, ctx, db, "update revised set name='before rename' where id=4")
 			const tableID = "select rel_id from mo_catalog.mo_tables where reldatabase=database()"
@@ -116,6 +126,7 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 		})
 
 		t.Run("merge preserves writes from a dropped intermediate branch", func(t *testing.T) {
+			ctx := scenarioContext(t)
 			execSQLDB(t, ctx, db, "create table root_branch (id int primary key, v int)")
 			execSQLDB(t, ctx, db, "insert into root_branch values (1,10),(2,20)")
 			execSQLDB(t, ctx, db, "data branch create table intermediate from root_branch")
@@ -140,8 +151,9 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 		})
 
 		t.Run("merge through a branch committed with its parent", func(t *testing.T) {
+			ctx := scenarioContext(t)
 			execSQLDB(t, ctx, db, "begin")
-			defer execSQLDB(t, ctx, db, "rollback")
+			defer cleanup(t, "rollback")
 			execSQLDB(t, ctx, db, "create table new_parent (id int primary key, v int)")
 			execSQLDB(t, ctx, db, "insert into new_parent values (1,10),(2,20)")
 			execSQLDB(t, ctx, db, "data branch create table new_child from new_parent")
@@ -161,6 +173,7 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 		})
 
 		t.Run("merge unrelated tables with rewritten catalog rows", func(t *testing.T) {
+			ctx := scenarioContext(t)
 			execSQLDB(t, ctx, db, "create table independent_dst (id int primary key, v int)")
 			execSQLDB(t, ctx, db, "insert into independent_dst values (1,10),(2,20)")
 			execSQLDB(t, ctx, db, "alter table independent_dst comment 'rewritten target'")
@@ -178,11 +191,12 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 		})
 
 		t.Run("merge an ancestor snapshot that predates the fork", func(t *testing.T) {
+			ctx := scenarioContext(t)
 			execSQLDB(t, ctx, db, "create table old_ancestor (id int primary key, v int)")
 			execSQLDB(t, ctx, db, "insert into old_ancestor values (1,10)")
 			execSQLDB(t, ctx, db, "alter table old_ancestor comment 'rewritten before snapshot'")
 			execSQLDB(t, ctx, db, fmt.Sprintf("create snapshot branch_catalog_ancestor_snapshot for table %s old_ancestor", dbName))
-			defer execSQLDB(t, ctx, db, "drop snapshot branch_catalog_ancestor_snapshot")
+			defer cleanup(t, "drop snapshot branch_catalog_ancestor_snapshot")
 			execSQLDB(t, ctx, db, "update old_ancestor set v=11 where id=1")
 			execSQLDB(t, ctx, db, "data branch create table ancestor_child from old_ancestor")
 			execSQLDB(t, ctx, db, "insert into ancestor_child values (2,20)")
@@ -197,11 +211,12 @@ func TestDataBranchMergeWithCheckpointCatalog(t *testing.T) {
 		})
 
 		t.Run("merge a snapshot into the same physical table", func(t *testing.T) {
+			ctx := scenarioContext(t)
 			execSQLDB(t, ctx, db, "create table snapshot_source (id int primary key, v int)")
 			execSQLDB(t, ctx, db, "insert into snapshot_source values (1,10)")
 			execSQLDB(t, ctx, db, "alter table snapshot_source comment 'rewritten before snapshot'")
 			execSQLDB(t, ctx, db, fmt.Sprintf("create snapshot branch_catalog_merge_snapshot for table %s snapshot_source", dbName))
-			defer execSQLDB(t, ctx, db, "drop snapshot branch_catalog_merge_snapshot")
+			defer cleanup(t, "drop snapshot branch_catalog_merge_snapshot")
 			execSQLDB(t, ctx, db, "update snapshot_source set v=11 where id=1")
 
 			elapsed, replayStalled, err := mergeWithCatalogReplayBlocked(t, c, ctx, db, dbName,
