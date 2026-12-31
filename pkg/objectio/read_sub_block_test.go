@@ -19,10 +19,15 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 )
 
 // failingReadFS fails its read number failAt, counted from 0, after that read has
@@ -108,4 +113,76 @@ func TestReadSubBlockReleasesEarlierBlocksOnError(t *testing.T) {
 			require.Zero(t, fs.refs)
 		})
 	}
+}
+
+// A second file service can replace a GC snapshot without invalidating the
+// first service's cached columns. A no-cache reader must see the new links.
+func TestSubBlockCachePolicy(t *testing.T) {
+	ctx := t.Context()
+	mp := writerTestPool(t)
+	dir := t.TempDir()
+	capacity := toml.ByteSize(1 << 20)
+	cached, err := fileservice.NewLocalFS(ctx, "shared", dir, fileservice.CacheConfig{MemoryCapacity: &capacity}, nil)
+	require.NoError(t, err)
+	defer cached.Close(ctx)
+	cached.SetAsyncUpdate(false)
+	publisher, err := fileservice.NewLocalFS(ctx, "shared", dir, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer publisher.Close(ctx)
+
+	const name = "gc/window.snap"
+	write := func(owner uint64) {
+		t.Helper()
+		bat := batch.NewWithSchema(false, nil, []types.Type{types.T_uint64.ToType()})
+		defer bat.Clean(mp)
+		writer, err := NewObjectWriterSpecial(WriterGC, name, publisher)
+		require.NoError(t, err)
+		_, err = writer.WriteWithoutSeqnum(bat)
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], owner, false, mp))
+		bat.SetRowCount(1)
+		_, _, err = writer.WriteSubBlock(bat, CkpMetaStart)
+		require.NoError(t, err)
+		_, err = writer.WriteEnd(ctx)
+		require.NoError(t, err)
+	}
+	read := func(policy fileservice.Policy, want uint64) {
+		t.Helper()
+		reader, err := NewObjectReaderWithStr(name, cached,
+			WithMetaCachePolicyOption(fileservice.SkipAllCache), WithDataCachePolicyOption(policy))
+		require.NoError(t, err)
+		meta, err := reader.ReadAllMeta(ctx, mp)
+		require.NoError(t, err)
+		sub, ok := meta.SubMeta(0)
+		require.True(t, ok)
+		id := sub.BlockHeader().StartID()
+		check := func(v *fileservice.IOVector) {
+			t.Helper()
+			defer v.Release()
+			assert.Equal(t, policy, v.Policy)
+			require.Len(t, v.Entries, 1)
+			data, err := DecodeCached(v.Entries[0].CachedData)
+			require.NoError(t, err)
+			assert.Equal(t, want, vector.GetFixedAtWithTypeCheck[uint64](data.(*vector.Vector), 0))
+		}
+
+		all, err := reader.ReadSubBlock(ctx, []uint16{0}, nil, 0, mp)
+		require.NoError(t, err)
+		require.Len(t, all, 1)
+		check(&all[0])
+		one, err := reader.ReadOneSubBlock(ctx, []uint16{0}, nil, 0, id, mp)
+		require.NoError(t, err)
+		check(&one)
+		multi, err := reader.ReadMultiSubBlocks(ctx, map[uint16]*ReadBlockOptions{
+			id: {Id: id, Idxes: map[uint16]bool{0: true}},
+		}, mp)
+		require.NoError(t, err)
+		check(multi)
+	}
+
+	write(1001)
+	read(0, 1001)
+	write(1002)
+	read(fileservice.SkipAllCache, 1002)
+	read(fileservice.SkipMemoryCache, 1002)
 }
