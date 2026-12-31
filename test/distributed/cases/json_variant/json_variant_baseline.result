@@ -166,8 +166,7 @@ create fulltext2 index ft_payload on observations(payload) with parser json;
 select count(*) as bare_match_rows
 from observations
 where match(payload) against('deployment' in boolean mode);
-➤ bare_match_rows[-5,64,0]  𝄀
-0
+invalid input: fulltext2 index "ft_payload" uses JSON tuples and cannot serve MATCH(); use json_extract or a json_value index
 select id
 from observations
 where json_extract_string(payload, '$.message') = 'timeout retry deployment rollback'

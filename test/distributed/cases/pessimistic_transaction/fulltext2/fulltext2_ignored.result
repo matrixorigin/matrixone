@@ -90,7 +90,7 @@ show index ignored from single_pass;
 ➤ Key_name[12,65535,0]  ¦  Primary_key[12,65535,0]  ¦  Error_code[4,32,0]  ¦  Reason[12,65535,0]  ¦  Ignored_at[93,19,0]  𝄀
 fsp  ¦  bad key  ¦  20351  ¦  the text the index parses as JSON is not valid JSON: invalid input: json text {bad  ¦  2026-12-16 10:00:00
 select id from single_pass where match(body) against('missing') order by id;
-➤ id[12,12,0]
+invalid input: fulltext2 index "fsp" uses JSON tuples and cannot serve MATCH(); use json_extract or a json_value index
 set fulltext2_threads_build = 0;
 create table bit_key(id bit(8) primary key, body text);
 insert into bit_key values (65,'{bad');
