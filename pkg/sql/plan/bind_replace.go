@@ -1434,7 +1434,7 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 
 	for _, i := range generatedColIdxs {
 		col := tableDef.Cols[i]
-		genExpr := builder.generatedColumnAssignmentExpr(col, false)
+		genExpr := builder.generatedColumnAssignmentExpr(col, false, tableDef.Cols)
 		inlineGeneratedColExpr(genExpr, colIdxToProjPos, projList1)
 		proj1Pos := genColIdxToProj1Pos[i]
 		projList1[proj1Pos] = genExpr

@@ -445,7 +445,7 @@ func appendGeneratedColumnsForUpdate(
 					// (or dropped for SET = DEFAULT); should not happen here.
 					continue
 				}
-				genExpr := builder.generatedColumnAssignmentExpr(col, isIgnore)
+				genExpr := builder.generatedColumnAssignmentExpr(col, isIgnore, tableDef.Cols)
 				genExpr = substituteColRefsInExpr(genExpr, baseLookup, 0)
 				insertPos := int(tableBase) + len(tableDef.Cols) + upPlanCtx.updateColLength
 				project = slices.Insert(project, insertPos, genExpr)
@@ -505,7 +505,7 @@ func affectedGeneratedColumns(table *TableDef, names []string) ([]int, error) {
 // appendGeneratedUpdateColumn materializes one value so subsequent generated
 // columns and the write can read the same result.
 func appendGeneratedUpdateColumn(
-	builder *QueryBuilder, bindCtx *BindContext, last int32, inputTag int32, col *ColDef, rowPositions []int, isIgnore bool,
+	builder *QueryBuilder, bindCtx *BindContext, last int32, inputTag int32, col *ColDef, cols []*ColDef, rowPositions []int, isIgnore bool,
 ) (int32, int) {
 	input := getProjectionByLastNode(builder, last)
 	if inputTag != 0 {
@@ -513,7 +513,7 @@ func appendGeneratedUpdateColumn(
 			expr.GetCol().RelPos = inputTag
 		}
 	}
-	value := generatedUpdateExpr(builder, col, input, rowPositions, isIgnore)
+	value := generatedUpdateExpr(builder, col, cols, input, rowPositions, isIgnore)
 	valuePos := len(input)
 	node := &Node{
 		NodeType: plan.Node_PROJECT, Children: []int32{last}, ProjectList: append(input, value),
@@ -525,12 +525,12 @@ func appendGeneratedUpdateColumn(
 	return last, valuePos
 }
 
-func generatedUpdateExpr(builder *QueryBuilder, col *ColDef, input []*Expr, rowPositions []int, isIgnore bool) *Expr {
+func generatedUpdateExpr(builder *QueryBuilder, col *ColDef, cols []*ColDef, input []*Expr, rowPositions []int, isIgnore bool) *Expr {
 	lookup := make([]*Expr, len(rowPositions))
 	for i, pos := range rowPositions {
 		lookup[i] = input[pos]
 	}
-	value := builder.generatedColumnAssignmentExpr(col, isIgnore)
+	value := builder.generatedColumnAssignmentExpr(col, isIgnore, cols)
 	return substituteColRefsInExpr(value, lookup, 0)
 }
 
@@ -597,13 +597,13 @@ func appendForeignKeyUpdate(
 		if reason := unsupportedGeneratedKeyChange(builder, table, col, changesPK); reason != "" {
 			// After this assertion, later columns and the writer can use the
 			// existing value. Keep the key out of the index update assignments.
-			last, err = appendUnchangedGeneratedKeyCheck(builder, bindCtx, last, rowTag, col, i, rowPositions, reason)
+			last, err = appendUnchangedGeneratedKeyCheck(builder, bindCtx, last, rowTag, col, table.Cols, i, rowPositions, reason)
 			if err != nil {
 				return -1, rowTag, err
 			}
 			continue
 		}
-		last, rowPositions[i] = appendGeneratedUpdateColumn(builder, bindCtx, last, rowTag, col, rowPositions, false)
+		last, rowPositions[i] = appendGeneratedUpdateColumn(builder, bindCtx, last, rowTag, col, table.Cols, rowPositions, false)
 		if rowTag != 0 {
 			rowTag = builder.qry.Nodes[last].BindingTags[0]
 		}
@@ -846,10 +846,10 @@ func bindGeneratedPhysicalKeyEqual(ctx context.Context, oldValue, newValue *Expr
 
 func appendUnchangedGeneratedKeyCheck(
 	builder *QueryBuilder, bindCtx *BindContext, last int32, rowTag int32,
-	col *ColDef, colIdx int, rowPositions []int, reason string,
+	col *ColDef, cols []*ColDef, colIdx int, rowPositions []int, reason string,
 ) (int32, error) {
 	projection := getProjectionByLastNodeWithTag(builder, last, rowTag)
-	value := generatedUpdateExpr(builder, col, projection, rowPositions, false)
+	value := generatedUpdateExpr(builder, col, cols, projection, rowPositions, false)
 	ctx := builder.GetContext()
 	unchanged, err := bindGeneratedPhysicalKeyEqual(ctx, DeepCopyExpr(projection[colIdx]), value, &col.Typ)
 	if err != nil {

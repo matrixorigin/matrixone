@@ -1433,27 +1433,29 @@ func inlineGeneratedColExpr(expr *plan.Expr, colIdxToProjPos map[int32]int32, pr
 // generatedColumnAssignmentExpr copies a persisted generated expression for a
 // write. The released catalog uses ordinary CAST 0 for both explicit
 // width-specific conversions and the outer column assignment.
-func (builder *QueryBuilder) generatedColumnAssignmentExpr(col *ColDef, isIgnore bool) *Expr {
+func (builder *QueryBuilder) generatedColumnAssignmentExpr(col *ColDef, isIgnore bool, cols []*ColDef) *Expr {
 	expr := DeepCopyExpr(col.GeneratedCol.Expr)
 	if fn := expr.GetF(); fn != nil && fn.GetFunc().GetObj() == function.EncodeOverloadID(function.CAST, 0) &&
 		!fn.GetSyntaxExplicitCast() && types.T(expr.Typ.Id).IsInteger() &&
-		!isGeneratedIntegerAssignmentCast(builder.GetContext(), col.GeneratedCol) {
+		!isGeneratedIntegerAssignmentCast(builder.GetContext(), col, cols) {
 		return expr
 	}
 	return builder.applyGeneratedColumnAssignmentCast(expr, isIgnore, col.Name)
 }
 
 // isGeneratedIntegerAssignmentCast proves that the ordinary root cast is the
-// additional conversion inserted by bindGeneratedExpr. The archive formatter
-// can lose type spelling, so align the declared cast chain with the bound one
-// before deciding which conversion belongs to the assignment.
-func isGeneratedIntegerAssignmentCast(ctx context.Context, gen *plan.GeneratedCol) bool {
+// additional conversion inserted by bindGeneratedExpr. A mismatching declared
+// root type establishes the assignment boundary. Only ambiguous roots need
+// their leading integer CAST chain aligned with the persisted expression.
+func isGeneratedIntegerAssignmentCast(ctx context.Context, col *ColDef, cols []*ColDef) bool {
+	gen := col.GeneratedCol
 	origin := gen.OriginString
 	stmt, spec, err := parseGeneratedColumnOrigin(ctx, origin, gen.IsStored)
 	if err != nil {
-		// Use the same token-aware recovery as generated-column replay for
-		// legacy infix comparison names (e.g. reg_match).
-		recovered, _ := quoteGeneratedKeywordTokens(origin, nil)
+		// Reuse the replay path's bound-column-aware token recovery. The
+		// candidate can be sufficient for root provenance even when the
+		// archived integer aliases cannot be rebound to the exact widths.
+		recovered, _ := generatedColumnOriginCandidate(ctx, col, cols, false)
 		if recovered == origin {
 			return false
 		}
@@ -1468,44 +1470,39 @@ func isGeneratedIntegerAssignmentCast(ctx context.Context, gen *plan.GeneratedCo
 	if !explicit {
 		return true
 	}
-	// A non-integer explicit result cannot be this integer assignment.
-	// Some such casts (for example JSON) lower to a different function.
-	if target, err := getTypeFromAst(ctx, cast.Type); err == nil && !types.T(target.Id).IsInteger() {
+	expr := gen.Expr
+	if !matchesGeneratedCastType(ctx, cast.Type, expr.Typ, 0) {
 		return true
 	}
-
-	expr := gen.Expr
 	fn := expr.GetF()
 	if len(fn.GetArgs()) != 2 || fn.Args[0] == nil || isSameColumnType(expr.Typ, fn.Args[0].Typ) {
 		return false
 	}
-	inner, complete := matchesGeneratedCastChain(ctx, ast, fn.Args[0])
-	if !inner {
-		return false
-	}
-	outer, _ := matchesGeneratedCastChain(ctx, ast, expr)
-	// When both widths are possible, the complete leading chain identifies
-	// the declaration. In particular, a 32-bit archive spelling can describe
-	// the inner 64-bit cast, leaving only the outer assignment unaccounted for.
-	return !outer || complete
+	return matchesGeneratedCastChain(ctx, cast, fn.Args[0])
 }
 
-// matchesGeneratedCastChain reports whether each leading explicit CAST has a
-// corresponding bound CAST, and whether the bound leading chain ends there.
-// The operand of an explicit cast can itself contain implicit conversions,
-// so a type mismatch alone does not establish a different chain length.
-func matchesGeneratedCastChain(ctx context.Context, ast tree.Expr, bound *Expr) (matches, complete bool) {
+// matchesGeneratedCastChain aligns only leading explicit integer conversions.
+// Non-integer CAST syntax may lower to other functions (e.g. JSON_QUOTE), so
+// its physical shape cannot determine whether an integer root is implicit.
+func matchesGeneratedCastChain(ctx context.Context, ast tree.Expr, bound *Expr) bool {
 	for {
 		cast, explicit := unwrapParenExpr(ast).(*tree.CastExpr)
+		if !explicit {
+			return true
+		}
+		target, err := getTypeFromAst(ctx, cast.Type)
+		if err != nil {
+			return false
+		}
+		if !types.T(target.Id).IsInteger() {
+			return true
+		}
 		fn := bound.GetF()
 		id, overload := function.DecodeOverloadID(fn.GetFunc().GetObj())
-		isCast := id == function.CAST && (overload == 0 || overload == 1) && len(fn.GetArgs()) == 2 &&
-			fn.Args[1].GetT() != nil && isSameColumnType(fn.Args[1].Typ, bound.Typ)
-		if !explicit {
-			return true, !isCast
-		}
-		if !isCast || !matchesGeneratedCastType(ctx, cast.Type, bound.Typ, overload) {
-			return false, false
+		if id != function.CAST || (overload != 0 && overload != 1) || len(fn.GetArgs()) != 2 ||
+			fn.Args[1].GetT() == nil || !isSameColumnType(fn.Args[1].Typ, bound.Typ) ||
+			!matchesGeneratedCastType(ctx, cast.Type, bound.Typ, overload) {
+			return false
 		}
 		ast, bound = cast.Expr, fn.Args[0]
 	}

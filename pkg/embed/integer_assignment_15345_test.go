@@ -17,15 +17,23 @@ package embed
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1342,4 +1350,171 @@ func checkGeneratedArchiveWire(t *testing.T, ctx context.Context, conn *sql.Conn
 			}
 		})
 	}
+}
+
+func TestIntegerAssignment15345GeneratedComposedWire(t *testing.T) {
+	data, err := os.ReadFile("../sql/plan/testdata/integer_assignment_15345_v429.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	require.Len(t, fixtures, 4)
+	withCastWarningConn(t, func(ctx context.Context, cn ServiceOperator, dbName string, conn *sql.Conn, wire *castWarningWireConn) {
+		exec := func(t *testing.T, sql string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, sql)
+			require.NoError(t, err, sql)
+		}
+		exec(t, "SET sql_mode='STRICT_ALL_TABLES'")
+		for _, storage := range []string{"STORED", "VIRTUAL"} {
+			for _, tc := range []struct {
+				name, source, target, expression, archive, input, value, clamp, seed string
+			}{
+				{"c5a", "e ENUM('1','300')", "TINYINT UNSIGNED", "CAST(CAST(e AS JSON) AS INT)", "", "'300'", "300", "255", "1"},
+				{"c5a-alias", "e ENUM('1','4294967296')", "INT UNSIGNED", "CAST(CAST(e AS JSON) AS UNSIGNED INTEGER)", "", "'4294967296'", "4294967296", "4294967295", "1"},
+				{"c5a-explicit", "e ENUM('1','300')", "INT", "CAST(CAST(e AS JSON) AS INT)", "", "'300'", "300", "", "1"},
+				{"c5a-explicit-error", "e ENUM('1','2147483648')", "INT", "CAST(CAST(e AS JSON) AS INT)", "", "'2147483648'", "2147483648", "", "1"},
+				{"c5b", "`order` BIGINT", "TINYINT UNSIGNED", "`order`", "order", "300", "300", "255", "1"},
+				{"c5b-plus", "`order` BIGINT", "TINYINT UNSIGNED", "`order` + 1", "(order + 1)", "300", "300", "255", "2"},
+			} {
+				t.Run(storage+"/"+tc.name, func(t *testing.T) {
+					column := strings.Fields(tc.source)[0]
+					var ordinary *mysql.MySQLError
+					if tc.name == "c5a-explicit-error" {
+						exec(t, "CREATE TABLE ordinary_source ("+tc.source+")")
+						defer exec(t, "DROP TABLE ordinary_source")
+						exec(t, "INSERT INTO ordinary_source VALUES ("+tc.input+")")
+						var got string
+						err := conn.QueryRowContext(ctx, "SELECT "+tc.expression+" FROM ordinary_source").Scan(&got)
+						require.ErrorAs(t, err, &ordinary)
+					}
+					ddl := "CREATE TABLE composed (id INT PRIMARY KEY, " + tc.source + ", g " + tc.target + " AS (" + tc.expression + ") " + storage + ")"
+					var fixture []byte
+					if tc.archive == "" {
+						exec(t, ddl)
+					} else {
+						exec(t, strings.Replace(ddl, "TABLE composed", "TABLE template", 1))
+						defer exec(t, "DROP TABLE template")
+						key := strings.ToLower(storage) + "_order"
+						if tc.name == "c5b-plus" {
+							key = strings.ToLower(storage) + "_plus"
+						}
+						fixture = fixtures[key]
+						require.NotEmpty(t, fixture)
+						createStoredLegacyGeneratedTable(t, ctx, cn, dbName, ddl, fixture)
+					}
+					defer exec(t, "DROP TABLE composed")
+					if fixture != nil {
+						var raw []byte
+						require.NoError(t, conn.QueryRowContext(ctx, "SELECT attr_generated FROM mo_catalog.mo_columns WHERE account_id=0 AND att_database=? AND att_relname='composed' AND attname='g'", dbName).Scan(&raw))
+						var gen plan.GeneratedCol
+						require.NoError(t, gen.Unmarshal(raw))
+						require.Equal(t, fixture, raw)
+						require.Equal(t, tc.archive, gen.OriginString)
+						require.Equal(t, storage == "STORED", gen.IsStored)
+						require.Equal(t, function.EncodeOverloadID(function.CAST, 0), gen.Expr.GetF().GetFunc().GetObj())
+					}
+					var tableID uint64
+					require.NoError(t, conn.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE account_id=0 AND reldatabase=? AND relname='composed'", dbName).Scan(&tableID))
+					for _, operation := range []string{"INSERT", "INSERT IGNORE", "UPDATE", "UPDATE IGNORE"} {
+						t.Run(operation, func(t *testing.T) {
+							exec(t, "DELETE FROM composed WHERE id=1")
+							update := strings.HasPrefix(operation, "UPDATE")
+							query := operation + " INTO composed(id," + column + ") VALUES (1," + tc.input + ")"
+							if update {
+								exec(t, "INSERT INTO composed(id,"+column+") VALUES (1,'1')")
+								require.Zero(t, wire.LastWarningCount(t))
+								query = operation + " composed SET " + column + "=" + tc.input
+							}
+							_, err := conn.ExecContext(ctx, query)
+							wantCount, wantValue, wantG := 1, tc.value, tc.value
+							if ordinary == nil && tc.clamp == "" {
+								require.NoError(t, err, query)
+								require.Zero(t, wire.LastWarningCount(t))
+							} else if ordinary == nil && strings.HasSuffix(operation, "IGNORE") {
+								require.NoError(t, err, query)
+								require.EqualValues(t, 1, wire.LastWarningCount(t))
+								warnings := readShowWarnings(t, ctx, conn)
+								require.Len(t, warnings, 1)
+								require.EqualValues(t, 1264, warnings[0].Code)
+								require.Contains(t, warnings[0].Message, "'g'")
+								wantG = tc.clamp
+							} else {
+								var actual *mysql.MySQLError
+								require.ErrorAs(t, err, &actual, query)
+								if ordinary == nil {
+									require.EqualValues(t, 1264, actual.Number)
+								} else {
+									require.Equal(t, ordinary.Number, actual.Number)
+									require.Equal(t, ordinary.Message, actual.Message)
+								}
+								if update {
+									wantValue, wantG = "1", tc.seed
+								} else {
+									wantCount = 0
+								}
+							}
+							var currentID uint64
+							require.NoError(t, conn.QueryRowContext(ctx, "SELECT rel_id FROM mo_catalog.mo_tables WHERE account_id=0 AND reldatabase=? AND relname='composed'", dbName).Scan(&currentID))
+							require.Equal(t, tableID, currentID)
+							if tc.archive != "" {
+								var raw []byte
+								require.NoError(t, conn.QueryRowContext(ctx, "SELECT attr_generated FROM mo_catalog.mo_columns WHERE account_id=0 AND att_database=? AND att_relname_id=? AND attname='g'", dbName, tableID).Scan(&raw))
+								var gen plan.GeneratedCol
+								require.NoError(t, gen.Unmarshal(raw))
+								require.Equal(t, fixture, raw)
+								require.Equal(t, tc.archive, gen.OriginString)
+							}
+							var count int
+							require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM composed").Scan(&count))
+							require.Equal(t, wantCount, count)
+							if wantCount == 1 {
+								var value, g string
+								require.NoError(t, conn.QueryRowContext(ctx, "SELECT "+column+",g FROM composed WHERE id=1").Scan(&value, &g))
+								require.Equal(t, wantValue, value)
+								require.Equal(t, wantG, g)
+							}
+						})
+					}
+				})
+			}
+		}
+	})
+}
+
+// Bypass today's CREATE formatter to install the exact v4.2.9 GeneratedCol
+// protobuf in a real catalog row.
+func createStoredLegacyGeneratedTable(t *testing.T, ctx context.Context, cn ServiceOperator, database, ddl string, fixture []byte) {
+	t.Helper()
+	svc := cn.RawService().(cnservice.Service)
+	txnCtx := defines.AttachAccountId(ctx, 0)
+	txn, err := svc.GetTxnClient().New(txnCtx, svc.GetTxnClient().GetLatestCommitTS())
+	require.NoError(t, err)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = txn.Rollback(txnCtx)
+		}
+	}()
+	require.NoError(t, svc.GetEngine().New(txnCtx, txn))
+	db, err := svc.GetEngine().Database(txnCtx, database, txn)
+	require.NoError(t, err)
+	rel, err := db.Relation(txnCtx, "template", nil)
+	require.NoError(t, err)
+	table := sqlplan.DeepCopyTableDef(rel.CopyTableDef(txnCtx), true)
+	table.TblId, table.Name, table.Createsql = 0, "composed", ddl
+	col := sqlplan.FindColumn(table.Cols, "g")
+	gen := new(plan.GeneratedCol)
+	require.NoError(t, gen.Unmarshal(fixture))
+	require.Equal(t, col.GeneratedCol.IsStored, gen.IsStored)
+	require.Equal(t, function.EncodeOverloadID(function.CAST, 0), gen.Expr.GetF().GetFunc().GetObj())
+	require.Equal(t, col.GeneratedCol.Expr.Typ.Id, gen.Expr.Typ.Id)
+	col.GeneratedCol = gen
+	cols := engine.PlanColsToExeCols(table.Cols)
+	defs, _, err := engine.PlanDefsToExeDefs(table)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(context.WithValue(txnCtx, defines.SqlKey{}, ddl), table.Name, append(cols, defs...)))
+	require.NoError(t, txn.Commit(txnCtx))
+	committed = true
+	_, err = svc.GetTxnClient().WaitLogTailAppliedAt(txnCtx, txn.Txn().CommitTS)
+	require.NoError(t, err)
 }

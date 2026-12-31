@@ -285,6 +285,17 @@ func generatedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef) (st
 }
 
 func resolveGeneratedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColDef, verifySource bool) (string, bool) {
+	candidate, verified := generatedColumnOriginCandidate(ctx, col, cols, verifySource)
+	if !verified {
+		return col.GeneratedCol.OriginString, false
+	}
+	return candidate, true
+}
+
+// generatedColumnOriginCandidate shares the verified replay path with the
+// write-time CAST provenance check. On a failed rebind it exposes only the
+// token recovery based on bound column identities, not unverified AST edits.
+func generatedColumnOriginCandidate(ctx context.Context, col *ColDef, cols []*ColDef, verifySource bool) (string, bool) {
 	gen := col.GeneratedCol
 	origin := gen.OriginString
 	ctx = schemaExprRebindContext(ctx, gen.Expr)
@@ -329,7 +340,7 @@ func resolveGeneratedColumnOrigin(ctx context.Context, col *ColDef, cols []*ColD
 			}
 		}
 	}
-	return origin, false
+	return candidate, false
 }
 
 // Bare literal keywords survive parsing. Leave them for the AST walk. Other
