@@ -33,6 +33,40 @@ compatible reuse. The shared join/aggregate `dontShuffle` policy is unchanged.
 A future parallel final merge needs a cost and partial-state transport contract,
 not a threshold that assumes uniform state per final group.
 
+## Counting distinct integers after a local shuffle
+
+A group can span several workers even when each distinct value belongs to
+one worker. For a grouped `COUNT(DISTINCT x)`, a shuffle on `x` sends every
+copy of a given `(keys, x)` pair to the same worker. The workers can therefore
+count locally and `MergeGroup` can add their counts by SQL key.
+
+When few rows disappear during deduplication, grouping the surviving pairs
+again repeats most of the work of hashing wide keys. `fuseShuffledCount`
+combines the two local groups. Each worker assigns IDs to its own keys and
+checks `(group ID, x)` in the fixed-width DISTINCT index. The worker sends
+the original group keys and one non-null `int64` count per group. A group
+with only NULL arguments contributes zero. IDs stay local because workers
+can assign different IDs to the same key.
+
+The compiler checks the physical shuffle column, the integer argument and
+the projected keys before changing the worker's group. It requires a local
+parallel plan on one CN, a supported string key, and estimates of at least
+1,048,576 distinct pairs, 1,024 groups and eight pairs per group on average.
+The compiler keeps both groups at prepare time, when deduplication is
+expected to remove most rows, or when the plan uses a shuffle expression,
+incompatible equality semantics, grouping sets or explicit spill limits.
+
+The index mixes the group ID before combining it with the integer to
+spread correlated pairs across slots. Equality still checks both fields.
+For fixed-width COUNT DISTINCT, insertion can check duplicates directly
+when both the slot table and append log can hold the entire batch even if
+every row is new. Only a new pair increments the count. Otherwise the
+existing capacity check handles growth, spill and retry.
+
+`TestShuffledCountMerge` checks the ordinary COUNT partial layout and the
+actual worker columns. It runs the same rows through `MergeGroup` with two
+local groups, one fused group and a fused group forced to spill.
+
 ## Rejected alternatives and costs
 
 Forcing pair deduplication onto a final grouping key eliminated Q14's serial
