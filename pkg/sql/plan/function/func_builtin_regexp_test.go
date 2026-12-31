@@ -164,6 +164,7 @@ func Test_BuiltIn_RegMatchRejectsEmptyPattern(t *testing.T) {
 
 func Test_BuiltIn_RegMatchPreservesNullPattern(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	requireFunction(t, proc, newOpBuiltInRegexp().builtInRegMatch,
 		wantColumn(types.T_bool, []bool{false}, 0),
 		varcharCol("abc"),
@@ -172,6 +173,7 @@ func Test_BuiltIn_RegMatchPreservesNullPattern(t *testing.T) {
 
 func Test_BuiltIn_RegMatchPreservesValidPatterns(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	for _, tc := range []struct {
 		name     string
@@ -250,6 +252,7 @@ func Test_BuiltIn_RegularMatchForLikeOpWithEscape(t *testing.T) {
 
 func Test_BuiltIn_LikeWithEscape(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	testCases := []struct {
 		name     string
@@ -393,6 +396,7 @@ func Test_BuiltIn_LikeWithEscapeSQLMode(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
+			defer proc.Free()
 			tc.configure(proc)
 			requireFunction(t, proc, newOpBuiltInRegexp().likeFn,
 				NewFunctionTestResult(types.T_bool.ToType(), true, []bool{false}, nil),
@@ -405,6 +409,7 @@ func Test_BuiltIn_LikeWithEscapeSQLMode(t *testing.T) {
 
 func Test_BuiltIn_LikeWithNullEscapeSQLMode(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	proc.GetSessionInfo().SqlMode = "NO_BACKSLASH_ESCAPES"
 	resolverCalled := false
 	proc.SetResolveVariableFunc(func(name string, system, global bool) (interface{}, error) {
@@ -555,6 +560,7 @@ func TestRegexpCharacterPositionsM4A(t *testing.T) {
 
 func TestMixedCaseMatchM4A(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, charset := range []uint8{types.CharsetUTF8, types.CharsetUTF8MB4Bin} {
 		typ := types.T_varchar.ToType()
 		typ.Charset = charset

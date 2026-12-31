@@ -120,6 +120,7 @@ func Test_PlusFn_Decimal128(t *testing.T) {
 
 func TestPlusFnDecimal128RespectsSelectListNulls(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	decimalType := types.New(types.T_decimal128, 38, 2)
 	maskSecondRow := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}}
 
@@ -154,6 +155,7 @@ func TestPlusFnDecimal128RespectsSelectListNulls(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			tcc := NewFunctionTestCase(proc, test.inputs,
 				NewFunctionTestResult(decimalType, false, nil, nil), plusFn)
+			defer tcc.Free()
 			require.NoError(t, tcc.result.PreExtendAndReset(2))
 			require.NoError(t, tcc.fn(tcc.parameters, tcc.result, proc, 2, maskSecondRow))
 

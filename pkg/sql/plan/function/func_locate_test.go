@@ -15,13 +15,11 @@
 package function
 
 import (
-	"fmt"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func Test_getSubstring(t *testing.T) {
@@ -102,17 +100,15 @@ func TestLocate(t *testing.T) {
 	testCases := initLocateTestCase()
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
-		var fcTC FunctionTestCase
-		switch tc.info {
-		case "2":
-			fcTC = NewFunctionTestCase(proc,
-				tc.inputs, tc.expect, buildInLocate2Args)
-		case "3":
-			fcTC = NewFunctionTestCase(proc,
-				tc.inputs, tc.expect, buildInLocate3Args)
+		switch len(tc.inputs) {
+		case 2:
+			tc.check(t, proc, buildInLocate2Args)
+		case 3:
+			tc.check(t, proc, buildInLocate3Args)
+		default:
+			t.Fatalf("%s: unexpected argument count %d", tc.info, len(tc.inputs))
 		}
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
 	}
 }

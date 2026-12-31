@@ -169,10 +169,8 @@ func TestOperatorOpBitAndUint64Fn(t *testing.T) {
 		inputColumn(types.T_uint64, []uint64{2, 2, 2}))
 
 	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		tc.inputs, tc.expect, operatorOpBitAndUint64Fn)
-	s, info := fcTC.Run()
-	require.True(t, s, info, tc.info)
+	defer proc.Free()
+	tc.check(t, proc, operatorOpBitAndUint64Fn)
 }
 
 func TestOperatorOpBitOrUint64Fn(t *testing.T) {
@@ -184,10 +182,8 @@ func TestOperatorOpBitOrUint64Fn(t *testing.T) {
 		inputColumn(types.T_uint64, []uint64{2, 2, 2}))
 
 	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		tc.inputs, tc.expect, operatorOpBitOrUint64Fn)
-	s, info := fcTC.Run()
-	require.True(t, s, info, tc.info)
+	defer proc.Free()
+	tc.check(t, proc, operatorOpBitOrUint64Fn)
 }
 
 func TestOperatorOpBitXorUint64Fn(t *testing.T) {
@@ -200,10 +196,8 @@ func TestOperatorOpBitXorUint64Fn(t *testing.T) {
 		inputColumn(types.T_uint64, []uint64{2, 2, 2}))
 
 	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		tc.inputs, tc.expect, operatorOpBitXorUint64Fn)
-	s, info := fcTC.Run()
-	require.True(t, s, info, tc.info)
+	defer proc.Free()
+	tc.check(t, proc, operatorOpBitXorUint64Fn)
 }
 
 func TestOperatorOpBitRightShiftUint64Fn(t *testing.T) {
@@ -217,10 +211,8 @@ func TestOperatorOpBitRightShiftUint64Fn(t *testing.T) {
 		inputColumn(types.T_uint64, []uint64{2, 2, math.MaxUint64, 2}, 3))
 
 	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		tc.inputs, tc.expect, operatorOpBitShiftRightUint64Fn)
-	s, info := fcTC.Run()
-	require.True(t, s, info, tc.info)
+	defer proc.Free()
+	tc.check(t, proc, operatorOpBitShiftRightUint64Fn)
 }
 
 func TestOperatorOpBitLeftShiftUint64Fn(t *testing.T) {
@@ -234,10 +226,8 @@ func TestOperatorOpBitLeftShiftUint64Fn(t *testing.T) {
 		inputColumn(types.T_uint64, []uint64{2, 2, math.MaxUint64, 2}, 3))
 
 	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		tc.inputs, tc.expect, operatorOpBitShiftLeftUint64Fn)
-	s, info := fcTC.Run()
-	require.True(t, s, info, tc.info)
+	defer proc.Free()
+	tc.check(t, proc, operatorOpBitShiftLeftUint64Fn)
 }
 
 func TestNullSafeGeometryDomain(t *testing.T) {

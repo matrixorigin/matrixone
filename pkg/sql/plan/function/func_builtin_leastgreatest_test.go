@@ -712,6 +712,7 @@ func TestLeastGreatestSupportedOidResolution(t *testing.T) {
 
 func TestLeastGreatestPackedDateMaterializesNullRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	d1, err := types.ParseDateCast("2020-01-01")
 	require.NoError(t, err)
 	dateTyp := types.T_date.ToType()
@@ -725,6 +726,7 @@ func TestLeastGreatestPackedDateMaterializesNullRows(t *testing.T) {
 			},
 			NewFunctionTestResult(varcharTyp, false, nil, nil),
 			greatestTemporalFn)
+		defer fcTC.Free()
 		require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
 		require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, &FunctionSelectList{AllNull: true}))
 
@@ -743,6 +745,7 @@ func TestLeastGreatestPackedDateMaterializesNullRows(t *testing.T) {
 			},
 			NewFunctionTestResult(varcharTyp, false, nil, nil),
 			greatestTemporalFn)
+		defer fcTC.Free()
 		require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
 		require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, nil))
 
@@ -756,6 +759,7 @@ func TestLeastGreatestPackedDateMaterializesNullRows(t *testing.T) {
 
 func TestLeastGreatestVarlenMaterializesNullRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	varcharTyp := types.T_varchar.ToType()
 
 	t.Run("ignore all rows", func(t *testing.T) {
@@ -766,6 +770,7 @@ func TestLeastGreatestVarlenMaterializesNullRows(t *testing.T) {
 			},
 			NewFunctionTestResult(varcharTyp, false, nil, nil),
 			greatestFn)
+		defer fcTC.Free()
 		require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
 		require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, &FunctionSelectList{AllNull: true}))
 
@@ -784,6 +789,7 @@ func TestLeastGreatestVarlenMaterializesNullRows(t *testing.T) {
 			},
 			NewFunctionTestResult(varcharTyp, false, nil, nil),
 			greatestFn)
+		defer fcTC.Free()
 		require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
 		require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, nil))
 
@@ -797,6 +803,7 @@ func TestLeastGreatestVarlenMaterializesNullRows(t *testing.T) {
 
 func TestLeastGreatestYearNumericExecutor(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	decimalType := types.New(types.T_decimal128, 10, 1)
 	parseDecimal := func(values ...string) []types.Decimal128 {
 		result := make([]types.Decimal128, len(values))
@@ -813,36 +820,26 @@ func TestLeastGreatestYearNumericExecutor(t *testing.T) {
 		NewFunctionTestInput(decimalType, parseDecimal("2019.5", "2022.5"), nil),
 	}
 
-	tcGreatest := NewFunctionTestCase(proc,
-		inputs,
+	requireFunction(t, proc, greatestYearNumericFn,
 		NewFunctionTestResult(decimalType, false, parseDecimal("2020.0", "2022.5"), nil),
-		greatestYearNumericFn)
-	ok, info := tcGreatest.Run()
-	require.True(t, ok, info)
+		inputs...)
 
-	tcLeast := NewFunctionTestCase(proc,
-		inputs,
+	requireFunction(t, proc, leastYearNumericFn,
 		NewFunctionTestResult(decimalType, false, parseDecimal("2019.5", "2022.0"), nil),
-		leastYearNumericFn)
-	ok, info = tcLeast.Run()
-	require.True(t, ok, info)
+		inputs...)
 
 	t.Run("double target", func(t *testing.T) {
 		inputs := []FunctionTestInput{
 			inputColumn(types.T_year, []types.MoYear{2020, 2022}),
 			inputColumn(types.T_float64, []float64{2019.5, 2022.5}),
 		}
-		greatest := NewFunctionTestCase(proc, inputs,
+		requireFunction(t, proc, greatestYearNumericFn,
 			wantColumn(types.T_float64, []float64{2020, 2022.5}),
-			greatestYearNumericFn)
-		ok, info := greatest.Run()
-		require.True(t, ok, info)
+			inputs...)
 
-		least := NewFunctionTestCase(proc, inputs,
+		requireFunction(t, proc, leastYearNumericFn,
 			wantColumn(types.T_float64, []float64{2019.5, 2022}),
-			leastYearNumericFn)
-		ok, info = least.Run()
-		require.True(t, ok, info)
+			inputs...)
 	})
 
 	t.Run("bit target", func(t *testing.T) {
@@ -850,17 +847,13 @@ func TestLeastGreatestYearNumericExecutor(t *testing.T) {
 			inputColumn(types.T_year, []types.MoYear{2020, 2022}),
 			inputColumn(types.T_bit, []uint64{2019, 2023}),
 		}
-		greatest := NewFunctionTestCase(proc, inputs,
+		requireFunction(t, proc, greatestYearNumericFn,
 			wantColumn(types.T_uint64, []uint64{2020, 2023}),
-			greatestYearNumericFn)
-		ok, info := greatest.Run()
-		require.True(t, ok, info)
+			inputs...)
 
-		least := NewFunctionTestCase(proc, inputs,
+		requireFunction(t, proc, leastYearNumericFn,
 			wantColumn(types.T_uint64, []uint64{2019, 2022}),
-			leastYearNumericFn)
-		ok, info = least.Run()
-		require.True(t, ok, info)
+			inputs...)
 	})
 }
 
@@ -914,6 +907,7 @@ func TestLeastGreatestJSONTemporalFunctionResolution(t *testing.T) {
 
 func TestLeastGreatestTemporalExecutor(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	d1, err := types.ParseDateCast("2020-01-01")
 	require.NoError(t, err)
 	d2, err := types.ParseDateCast("2020-01-03")
@@ -921,25 +915,15 @@ func TestLeastGreatestTemporalExecutor(t *testing.T) {
 	dateTyp := types.T_date.ToType()
 	varcharTyp := types.T_varchar.ToType()
 
-	tcGreatest := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(dateTyp, []types.Date{d1, d2}, nil),
-			NewFunctionTestInput(varcharTyp, []string{"2020-01-02", "2020-01-01"}, nil),
-		},
+	requireFunction(t, proc, greatestTemporalFn,
 		NewFunctionTestResult(varcharTyp, false, []string{"2020-01-02", "2020-01-03"}, nil),
-		greatestTemporalFn)
-	ok, info := tcGreatest.Run()
-	require.True(t, ok, info)
+		NewFunctionTestInput(dateTyp, []types.Date{d1, d2}, nil),
+		NewFunctionTestInput(varcharTyp, []string{"2020-01-02", "2020-01-01"}, nil))
 
-	tcLeast := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(dateTyp, []types.Date{d1, d2}, nil),
-			NewFunctionTestInput(varcharTyp, []string{"2020-01-02", "2020-01-01"}, nil),
-		},
+	requireFunction(t, proc, leastTemporalFn,
 		NewFunctionTestResult(varcharTyp, false, []string{"2020-01-01", "2020-01-01"}, nil),
-		leastTemporalFn)
-	ok, info = tcLeast.Run()
-	require.True(t, ok, info)
+		NewFunctionTestInput(dateTyp, []types.Date{d1, d2}, nil),
+		NewFunctionTestInput(varcharTyp, []string{"2020-01-02", "2020-01-01"}, nil))
 
 	dt0, err := types.ParseDatetime("2019-12-31 23:59:59", 0)
 	require.NoError(t, err)
@@ -947,37 +931,22 @@ func TestLeastGreatestTemporalExecutor(t *testing.T) {
 	require.NoError(t, err)
 	dt2, err := types.ParseDatetime("2020-01-01 12:00:00", 0)
 	require.NoError(t, err)
-	tcConstDate := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestConstInput(dateTyp, []types.Date{d1, d1, d1}, nil),
-			inputColumn(types.T_datetime, []types.Datetime{dt0, dt1, dt2}),
-		},
+	requireFunction(t, proc, greatestTemporalFn,
 		wantColumn(types.T_datetime, []types.Datetime{d1.ToDatetime(), dt1, dt2}),
-		greatestTemporalFn)
-	ok, info = tcConstDate.Run()
-	require.True(t, ok, info)
+		NewFunctionTestConstInput(dateTyp, []types.Date{d1, d1, d1}, nil),
+		inputColumn(types.T_datetime, []types.Datetime{dt0, dt1, dt2}))
 
-	tcInvalidDatePeer := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(dateTyp, []types.Date{d1}, nil),
-			NewFunctionTestInput(varcharTyp, []string{"1"}, nil),
-		},
+	requireFunction(t, proc, greatestTemporalFn,
 		NewFunctionTestResult(varcharTyp, true, []string{""}, nil),
-		greatestTemporalFn)
-	ok, info = tcInvalidDatePeer.Run()
-	require.True(t, ok, info)
+		NewFunctionTestInput(dateTyp, []types.Date{d1}, nil),
+		NewFunctionTestInput(varcharTyp, []string{"1"}, nil))
 
 	// JSON-temporal parameters reach this executor after JSON is cast to
 	// VARCHAR. The specialized overload keeps the VARCHAR return contract.
-	tcJSONGreatest := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(dateTyp, []types.Date{d1, d2}, nil),
-			NewFunctionTestInput(varcharTyp, []string{"2020-01-02", "2020-01-01"}, nil),
-		},
+	requireFunction(t, proc, greatestJSONTemporalFn,
 		NewFunctionTestResult(varcharTyp, false, []string{"2020-01-02", "2020-01-03"}, nil),
-		greatestJSONTemporalFn)
-	ok, info = tcJSONGreatest.Run()
-	require.True(t, ok, info)
+		NewFunctionTestInput(dateTyp, []types.Date{d1, d2}, nil),
+		NewFunctionTestInput(varcharTyp, []string{"2020-01-02", "2020-01-01"}, nil))
 }
 
 func TestLeastGreatestTemporalAllocationsDoNotScaleWithRows(t *testing.T) {
@@ -1279,6 +1248,7 @@ func TestLeastGreatestPackedDateUsesStatementStartForTime(t *testing.T) {
 
 func TestLeastGreatestNormalExecutorRestoresTemporalScale(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	timeScale1 := types.New(types.T_time, 64, 1)
 	timeScale2 := types.New(types.T_time, 64, 2)
 	first, err := types.ParseTime("10:00:00.1", timeScale1.Scale)
@@ -1295,6 +1265,7 @@ func TestLeastGreatestNormalExecutorRestoresTemporalScale(t *testing.T) {
 		},
 		NewFunctionTestResult(types.New(types.T_time, 64, 0), false, []types.Time{second}, nil),
 		greatestFn)
+	defer tc.Free()
 	ok, info := tc.Run()
 	require.True(t, ok, info)
 	require.Equal(t, int32(2), tc.GetResultVectorDirectly().GetType().Scale)
@@ -1365,6 +1336,7 @@ func TestLeastGreatestCommonNumericType(t *testing.T) {
 // hitting the unreachable-code panic).
 func TestLeastGreatestDecimal256(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	typ := types.New(types.T_decimal256, 40, 2)
 	mk := func(ss []string) []types.Decimal256 {
 		out := make([]types.Decimal256, len(ss))
@@ -1378,23 +1350,13 @@ func TestLeastGreatestDecimal256(t *testing.T) {
 	a := []string{"10.00", "20.00", "-5.00"}
 	b := []string{"3.00", "25.00", "-1.00"}
 
-	tcLeast := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(typ, mk(a), nil),
-			NewFunctionTestInput(typ, mk(b), nil),
-		},
+	requireFunction(t, proc, leastFn,
 		NewFunctionTestResult(typ, false, mk([]string{"3.00", "20.00", "-5.00"}), nil),
-		leastFn)
-	ok, info := tcLeast.Run()
-	require.True(t, ok, info)
+		NewFunctionTestInput(typ, mk(a), nil),
+		NewFunctionTestInput(typ, mk(b), nil))
 
-	tcGreatest := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(typ, mk(a), nil),
-			NewFunctionTestInput(typ, mk(b), nil),
-		},
+	requireFunction(t, proc, greatestFn,
 		NewFunctionTestResult(typ, false, mk([]string{"10.00", "25.00", "-1.00"}), nil),
-		greatestFn)
-	ok, info = tcGreatest.Run()
-	require.True(t, ok, info)
+		NewFunctionTestInput(typ, mk(a), nil),
+		NewFunctionTestInput(typ, mk(b), nil))
 }

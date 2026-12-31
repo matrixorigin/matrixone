@@ -168,6 +168,7 @@ func TestJsonSchemaMixedOverloads(t *testing.T) {
 	}
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	t.Run("valid varchar schema json document", func(t *testing.T) {
 		requireFunction(t, proc, JsonSchemaValid, wantColumn(types.T_bool, []bool{true}),
 			varcharCol(`{"type":"number"}`),
@@ -910,35 +911,20 @@ func TestJsonMerge(t *testing.T) {
 
 func TestJsonMergeDepthValidation(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	overDepthArray := `[` + nestedJSONMergeObject(100, `1`) + `]`
 	overDepthObject := nestedJSONMergeObject(101, `1`)
-
-	t.Run("final non-object replacement is rejected", func(t *testing.T) {
-		testCase := NewFunctionTestCase(
-			proc,
-			[]FunctionTestInput{
-				varcharCol(`{}`),
-				varcharCol(overDepthArray),
-			},
-			NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
-			newOpBuiltInJsonMerge().buildJsonMergePatch,
-		)
-		require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
-		err := testCase.fn(
-			testCase.parameters,
-			testCase.result,
-			testCase.proc,
-			testCase.fnLength,
-			nil,
-		)
-		require.ErrorContains(t, err, "json document nesting depth exceeds 100")
-	})
 
 	tests := []struct {
 		name   string
 		fn     fEvalFn
 		inputs []FunctionTestInput
 	}{
+		{
+			name:   "final non-object replacement is rejected",
+			fn:     newOpBuiltInJsonMerge().buildJsonMergePatch,
+			inputs: []FunctionTestInput{varcharCol("{}"), varcharCol(overDepthArray)},
+		},
 		{
 			name: "patch rejects over-depth target before scalar replacement",
 			fn:   newOpBuiltInJsonMerge().buildJsonMergePatch,
@@ -967,20 +953,7 @@ func TestJsonMergeDepthValidation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(
-				proc,
-				tt.inputs,
-				NewFunctionTestResult(types.T_json.ToType(), true, nil, nil),
-				tt.fn,
-			)
-			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
-			err := testCase.fn(
-				testCase.parameters,
-				testCase.result,
-				testCase.proc,
-				testCase.fnLength,
-				nil,
-			)
+			err := requireFunctionError(t, proc, tt.fn, types.T_json, tt.inputs...)
 			require.ErrorContains(t, err, "json document nesting depth exceeds 100")
 		})
 	}
@@ -1026,6 +999,7 @@ func TestJsonSetCheckFn(t *testing.T) {
 
 func TestJsonPreparedValuePositions(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	text := types.T_text.ToType()
 	column := func(s string) FunctionTestInput {
 		return NewFunctionTestInput(text, []string{s, s, s}, nil)
@@ -1365,6 +1339,7 @@ func TestJsonArrayInsertValidationOrder(t *testing.T) {
 						int64Col(int64(i)))
 				}
 				proc := testutil.NewProcess(t)
+				defer proc.Free()
 				fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_json.ToType(), tc.code != 0, nil, nil), newOpBuiltInJsonSet().buildJsonArrayInsert)
 				defer fc.Free()
 				require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
@@ -1394,6 +1369,7 @@ func TestJsonArrayInsertValidationOrder(t *testing.T) {
 func TestJsonArrayInsertDepthBeforeNullPath(t *testing.T) {
 	depth := bytejson.JSONDocumentMaxNestingDepth + 1
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	fc := NewFunctionTestCase(proc, []FunctionTestInput{
 		varcharCol(strings.Repeat("[", depth) + "0" + strings.Repeat("]", depth)),
 		inputColumn(types.T_varchar, []string{""}, 0),
@@ -1407,6 +1383,7 @@ func TestJsonArrayInsertDepthBeforeNullPath(t *testing.T) {
 
 func TestJsonArrayInsertSelection(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	inputs := []FunctionTestInput{
 		varcharCol("not-json", "[1]"),
 		varcharCol("$[", "$[0]"),
@@ -1678,6 +1655,7 @@ func TestJsonContainsPath(t *testing.T) {
 
 func TestJsonContainsPathMySQLRegressionSemantics(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	complexDoc := `{"a":true,"b":[1,2,{"c":[4,5,{"d":[6,7,8,9,10]}]}]}`
 	tc := newFunctionCase("json_contains_path supports MySQL all one wildcard and recursive path cases",
 		wantColumn(types.T_int64, []int64{0, 1, 1, 1}),
@@ -1686,9 +1664,7 @@ func TestJsonContainsPathMySQLRegressionSemantics(t *testing.T) {
 		varcharCol(`$**[1]`, `$.c`, `$.b[0]`, `$.*`),
 		varcharCol(`$.b[0]`, `$**[1]`, `$.b[1]`, `$.missing`),
 		varcharCol(`$.c`, `$.b[0]`, `$`, `$.b`))
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, newOpBuiltInJsonContainsPath().jsonContainsPath)
-	s, info := fcTC.Run()
-	require.True(t, s, info)
+	tc.check(t, proc, newOpBuiltInJsonContainsPath().jsonContainsPath)
 
 	typedJSON := newFunctionCase("json_contains_path accepts typed json documents",
 		wantColumn(types.T_int64, []int64{1}),
@@ -1696,9 +1672,7 @@ func TestJsonContainsPathMySQLRegressionSemantics(t *testing.T) {
 		varcharCol(`all`),
 		varcharCol(`$.a`),
 		varcharCol(`$.b[1]`))
-	fcTC = NewFunctionTestCase(proc, typedJSON.inputs, typedJSON.expect, newOpBuiltInJsonContainsPath().jsonContainsPath)
-	s, info = fcTC.Run()
-	require.True(t, s, info)
+	typedJSON.check(t, proc, newOpBuiltInJsonContainsPath().jsonContainsPath)
 }
 
 func TestJsonContainsPathEvaluationOrder(t *testing.T) {

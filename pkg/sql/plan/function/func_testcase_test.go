@@ -15,6 +15,7 @@
 package function
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -171,12 +172,29 @@ func TestFunctionTestCaseChecksEveryRow(t *testing.T) {
 		{"short expectation", []int64{7}, nil, "expected vector length 1 differs from input length 2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			before := proc.Mp().CurrNB()
 			fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(tp, false, tc.want, tc.nulls), plusFn)
 			ok, info := fc.RunAndFree()
-			require.Equal(t, tc.failure == "", ok, info)
+			require.Equal(t, before, proc.Mp().CurrNB(), "fixture must release its vectors even when comparison fails")
+			require.Equal(t, tc.failure == "", ok, "%s", info)
 			if !ok {
 				require.Contains(t, info, tc.failure)
 			}
 		})
 	}
+
+	t.Run("error after writing matching rows", func(t *testing.T) {
+		fn := func(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, n int, sel *FunctionSelectList) error {
+			if err := plusFn(args, result, proc, n, sel); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
+		before := proc.Mp().CurrNB()
+		fc := NewFunctionTestCase(proc, inputs, wantColumn(types.T_int64, []int64{7, 8}), fn)
+		ok, info := fc.RunAndFree()
+		require.False(t, ok)
+		require.Contains(t, info, context.Canceled.Error())
+		require.Equal(t, before, proc.Mp().CurrNB())
+	})
 }

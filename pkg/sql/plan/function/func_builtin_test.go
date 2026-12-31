@@ -131,8 +131,11 @@ func TestBuiltInNameConst(t *testing.T) {
 
 	nameVec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("col_null"), 3, proc.Mp())
 	require.NoError(t, err)
+	defer nameVec.Free(proc.Mp())
 	valueVec := vector.NewConstNull(types.T_int64.ToType(), 3, proc.Mp())
+	defer valueVec.Free(proc.Mp())
 	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
+	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(3))
 	require.NoError(t, builtInNameConst([]*vector.Vector{nameVec, valueVec}, result, proc, 3, nil))
 	require.True(t, nulls.Contains(result.GetResultVector().GetNulls(), 0))
@@ -549,6 +552,7 @@ func TestBuiltInConvertUsingCharsetConstArgs(t *testing.T) {
 
 func TestBuiltInConvertUsingCharsetSelectList(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	invalidUTF8 := string([]byte{0xff})
 	fcTC := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
@@ -557,6 +561,7 @@ func TestBuiltInConvertUsingCharsetSelectList(t *testing.T) {
 		},
 		NewFunctionTestResult(types.T_varchar.ToType(), false, nil, nil),
 		builtInConvertUsingCharset)
+	defer fcTC.Free()
 	require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
 
 	selectList := &FunctionSelectList{
@@ -576,6 +581,7 @@ func TestBuiltInConvertUsingCharsetSelectList(t *testing.T) {
 
 func TestBuiltInConvertUsingCharsetIgnoreAllRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	fcTC := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
 			varcharCol("a", "b", "c"),
@@ -583,6 +589,7 @@ func TestBuiltInConvertUsingCharsetIgnoreAllRows(t *testing.T) {
 		},
 		NewFunctionTestResult(types.T_varchar.ToType(), false, nil, nil),
 		builtInConvertUsingCharset)
+	defer fcTC.Free()
 	require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
 
 	selectList := &FunctionSelectList{AllNull: true}
@@ -597,10 +604,15 @@ func TestBuiltInConvertUsingCharsetIgnoreAllRows(t *testing.T) {
 
 func Test_MakeIntervalParamInvalid(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	_, err := makeIntervalParam(newVectorByType(proc.Mp(), types.T_bool.ToType(), []bool{true}, nil))
+	defer proc.Free()
+	badType := newVectorByType(proc.Mp(), types.T_bool.ToType(), []bool{true}, nil)
+	defer badType.Free(proc.Mp())
+	_, err := makeIntervalParam(badType)
 	require.Error(t, err)
 
-	param, err := makeIntervalParam(newVectorByType(proc.Mp(), types.T_varchar.ToType(), []string{"not-number"}, nil))
+	text := newVectorByType(proc.Mp(), types.T_varchar.ToType(), []string{"not-number"}, nil)
+	defer text.Free(proc.Mp())
+	param, err := makeIntervalParam(text)
 	require.NoError(t, err)
 	_, _, err = param.float(0)
 	require.Error(t, err)
@@ -653,6 +665,7 @@ func TestBuiltInMoShowVisibleBinDefaultNulls(t *testing.T) {
 	} {
 		t.Run(mode.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
+			defer proc.Free()
 			var encoded, wanted []string
 			var inputNulls, wantedNulls []bool
 			for _, tc := range cases {
@@ -693,6 +706,7 @@ func TestBuiltInMoShowVisibleBinDefaultNulls(t *testing.T) {
 
 	t.Run("malformed_default", func(t *testing.T) {
 		proc := testutil.NewProcess(t)
+		defer proc.Free()
 		requireFunction(t, proc, builtInMoShowVisibleBin,
 			NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, nil),
 			varcharCol(string([]byte{0xff})),
@@ -702,6 +716,7 @@ func TestBuiltInMoShowVisibleBinDefaultNulls(t *testing.T) {
 
 func Test_BuiltIn_MoShowVisibleBinGeometry(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	typeBytes, err := types.Encode(&types.Type{Oid: types.T_geometry})
 	require.NoError(t, err)
 
@@ -709,25 +724,19 @@ func Test_BuiltIn_MoShowVisibleBinGeometry(t *testing.T) {
 		wantColumn(types.T_varchar, []string{"GEOMETRY"}),
 		varcharCol(string(typeBytes)),
 		inputColumn(types.T_uint8, []uint8{typNormal}))
-	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInMoShowVisibleBin)
-	succeed, info := tcc.Run()
-	require.True(t, succeed, tc.info, info)
+	tc.check(t, proc, builtInMoShowVisibleBin)
 
 	tc = newFunctionCase("show visible bin geometry with subtype metadata",
 		wantColumn(types.T_varchar, []string{"POINT"}),
 		varcharCol(string(typeBytes)),
 		varcharCol("POINT"))
-	tcc = NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInMoShowVisibleBinEnum)
-	succeed, info = tcc.Run()
-	require.True(t, succeed, tc.info, info)
+	tc.check(t, proc, builtInMoShowVisibleBinEnum)
 
 	tc = newFunctionCase("show visible bin geometry with srid metadata",
 		wantColumn(types.T_varchar, []string{"POINT SRID 4326", "GEOMETRY SRID 0"}),
 		varcharCol(string(typeBytes), string(typeBytes)),
 		varcharCol("POINT;SRID=4326", "SRID=0"))
-	tcc = NewFunctionTestCase(proc, tc.inputs, tc.expect, builtInMoShowVisibleBinEnum)
-	succeed, info = tcc.Run()
-	require.True(t, succeed, tc.info, info)
+	tc.check(t, proc, builtInMoShowVisibleBinEnum)
 }
 
 func Test_BuiltIn_MoShowVisibleBinArrayMetadata(t *testing.T) {
@@ -753,6 +762,7 @@ func Test_BuiltIn_MoShowVisibleBinEnumAndSetPayload(t *testing.T) {
 	} {
 		t.Run(typ.name, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
+			t.Cleanup(proc.Free)
 			encoded, err := types.Encode(&types.Type{Oid: typ.oid})
 			require.NoError(t, err)
 			// Reuse one process across mode changes, including an explicit empty
@@ -817,6 +827,7 @@ func Test_BuiltIn_MoShowVisibleBinGeometryWithLen(t *testing.T) {
 
 func Test_BuiltIn_MoShowVisibleBinIntegerMetadata(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range []struct {
 		name string
 		typ  types.Type
@@ -862,9 +873,7 @@ func Test_BuiltIn_MoShowVisibleBinIntegerMetadata(t *testing.T) {
 				wantColumn(types.T_varchar, []string{tc.want}),
 				varcharCol(string(typeBytes)),
 				inputColumn(types.T_uint8, []uint8{typWithLen}))
-			tcc := NewFunctionTestCase(proc, input.inputs, input.expect, builtInMoShowVisibleBin)
-			succeed, info := tcc.RunAndFree()
-			require.True(t, succeed, input.info, info)
+			input.check(t, proc, builtInMoShowVisibleBin)
 		})
 	}
 }
@@ -882,318 +891,77 @@ func Test_BuiltIn_Repeat(t *testing.T) {
 	})
 }
 
-func Test_BuiltIn_Serial(t *testing.T) {
+func checkSerialRows(t *testing.T, full bool, left, right FunctionTestInput, want ...types.Tuple) {
+	t.Helper()
 	proc := testutil.NewProcess(t)
-
-	{
-		input1 := []bool{true, false}
-		input2 := []int8{10, 1}
-
-		tc := newFunctionCase("test serial(bool, int8)",
-			wantColumn(types.T_varchar, []string{"serial(true, 10)", "serial(false, 1)"}),
-			NewFunctionTestInput(types.T_bool.ToType(),
-				input1, nil),
-			NewFunctionTestInput(types.T_int8.ToType(),
-				input2, nil))
-		opSerial := newOpSerial()
-		defer opSerial.Close()
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerial)
-		tcc.Run()
-
-		vec := tcc.GetResultVectorDirectly()
-		p1 := vector.GenerateFunctionStrParameter(vec)
-		{
-			v, null := p1.GetStrValue(0)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			require.Equal(t, input1[0], tuple[0], tc.info)
-			require.Equal(t, input2[0], tuple[1], tc.info)
-		}
-		{
-			v, null := p1.GetStrValue(1)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			require.Equal(t, input1[1], tuple[0], tc.info)
-			require.Equal(t, input2[1], tuple[1], tc.info)
-		}
+	defer proc.Free()
+	op := newOpSerial()
+	defer op.Close()
+	fn := op.BuiltInSerial
+	if full {
+		fn = op.BuiltInSerialFull
 	}
-
-	// test for uuid
-	{
-		// copy from pkg/container/types/uuid_test.go
-		input1 := []types.Uuid{
-			// "0d5687da-2a67-11ed-99e0-000c29847904"
-			{13, 86, 135, 218, 42, 103, 17, 237, 153, 224, 0, 12, 41, 132, 121, 4},
-			// "6119dffd-2a6b-11ed-99e0-000c29847904"
-			{97, 25, 223, 253, 42, 107, 17, 237, 153, 224, 0, 12, 41, 132, 121, 4},
+	fc := NewFunctionTestCase(proc, []FunctionTestInput{left, right}, FunctionTestResult{typ: types.T_varchar.ToType()}, fn)
+	defer fc.Free()
+	require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
+	result, err := fc.DebugRun()
+	require.NoError(t, err)
+	require.Equal(t, len(want), result.Length())
+	values := vector.GenerateFunctionStrParameter(result)
+	for i, row := range want {
+		data, null := values.GetStrValue(uint64(i))
+		// A NULL row and a tuple containing NULL fields are different results.
+		require.Equal(t, row == nil, null, "row %d", i)
+		tuple, err := types.Unpack(data)
+		require.NoError(t, err, "row %d", i)
+		if !null && left.typ.Oid == types.T_uuid {
+			require.Len(t, tuple, 2)
+			id, ok := tuple[0].(types.Uuid)
+			require.True(t, ok, "row %d: expected UUID, got %T", i, tuple[0])
+			tuple[0], err = types.UuidToString(id)
+			require.NoError(t, err)
 		}
-		input2 := []bool{true, false}
-
-		tc := newFunctionCase("test serial(uuid, bool)",
-			wantColumn(types.T_varchar,
-				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}),
-			NewFunctionTestInput(types.T_uuid.ToType(),
-				input1, nil),
-			NewFunctionTestInput(types.T_bool.ToType(),
-				input2, nil))
-		opSerial := newOpSerial()
-		defer opSerial.Close()
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerial)
-		tcc.Run()
-
-		vec := tcc.GetResultVectorDirectly()
-		p1 := vector.GenerateFunctionStrParameter(vec)
-		{
-			v, null := p1.GetStrValue(0)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			ustr, err := types.UuidToString(tuple[0].(types.Uuid))
-			require.NoError(t, err, tc.info)
-			require.Equal(t, "0d5687da-2a67-11ed-99e0-000c29847904", ustr, tc.info)
-			require.Equal(t, true, tuple[1], tc.info)
-		}
-		{
-			v, null := p1.GetStrValue(1)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			ustr, err := types.UuidToString(tuple[0].(types.Uuid))
-			require.NoError(t, err, tc.info)
-			require.Equal(t, "6119dffd-2a6b-11ed-99e0-000c29847904", ustr, tc.info)
-			require.Equal(t, false, tuple[1], tc.info)
-		}
+		require.Equal(t, row, tuple, "row %d", i)
 	}
+}
 
-	// test for rows that contain null
-	{
-		input1 := []types.Uuid{
-			// "0d5687da-2a67-11ed-99e0-000c29847904"
-			{13, 86, 135, 218, 42, 103, 17, 237, 153, 224, 0, 12, 41, 132, 121, 4},
-			// "6119dffd-2a6b-11ed-99e0-000c29847904"
-			{97, 25, 223, 253, 42, 107, 17, 237, 153, 224, 0, 12, 41, 132, 121, 4},
-		}
-		input2 := []bool{true, false}
+const (
+	firstSerialUUID  = "0d5687da-2a67-11ed-99e0-000c29847904"
+	secondSerialUUID = "6119dffd-2a6b-11ed-99e0-000c29847904"
+)
 
-		tc := newFunctionCase("test serial(uuid, bool)",
-			wantColumn(types.T_varchar,
-				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}),
-			NewFunctionTestInput(types.T_uuid.ToType(),
-				input1, []bool{false, true}),
-			NewFunctionTestInput(types.T_bool.ToType(),
-				input2, nil))
-		opSerial := newOpSerial()
-		defer opSerial.Close()
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerial)
-		tcc.Run()
+func serialUUIDColumn(nullRows ...int) FunctionTestInput {
+	return inputColumn(types.T_uuid, []types.Uuid{
+		{13, 86, 135, 218, 42, 103, 17, 237, 153, 224, 0, 12, 41, 132, 121, 4},
+		{97, 25, 223, 253, 42, 107, 17, 237, 153, 224, 0, 12, 41, 132, 121, 4},
+	}, nullRows...)
+}
 
-		vec := tcc.GetResultVectorDirectly()
-		p1 := vector.GenerateFunctionStrParameter(vec)
-		{
-			v, null := p1.GetStrValue(0)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			ustr, err := types.UuidToString(tuple[0].(types.Uuid))
-			require.NoError(t, err, tc.info)
-			require.Equal(t, "0d5687da-2a67-11ed-99e0-000c29847904", ustr, tc.info)
-			require.Equal(t, true, tuple[1], tc.info)
-		}
-		{
-			v, null := p1.GetStrValue(1)
-			require.True(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			require.Nil(t, tuple, tc.info)
-		}
-	}
-
+func Test_BuiltIn_Serial(t *testing.T) {
+	bools := inputColumn(types.T_bool, []bool{true, false})
+	checkSerialRows(t, false, bools, inputColumn(types.T_int8, []int8{10, 1}),
+		types.Tuple{true, int8(10)}, types.Tuple{false, int8(1)})
+	checkSerialRows(t, false, serialUUIDColumn(), bools,
+		types.Tuple{firstSerialUUID, true}, types.Tuple{secondSerialUUID, false})
+	checkSerialRows(t, false, serialUUIDColumn(1), bools,
+		types.Tuple{firstSerialUUID, true}, nil)
 }
 
 func Test_BuiltIn_SerialFull(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	{
-		// serial_full functionality (preserving nulls)
-		input1 := []bool{true, false, true, true}
-		input1Nulls := []bool{true, false, true, true}
-		input2 := []int8{10, 1, 120, -1}
-		input2Nulls := []bool{false, true, false, true}
-
-		tc := newFunctionCase("test serial_full(input1, input2)",
-			wantColumn(types.T_varchar,
-				[]string{"serial_full(null, 10)", "serial_full(false, null)", "serial_full(null, 120)", "serial_full(null, null)"}),
-			NewFunctionTestInput(types.T_bool.ToType(), input1, input1Nulls),
-			NewFunctionTestInput(types.T_int8.ToType(), input2, input2Nulls))
-		opSerial := newOpSerial()
-		defer opSerial.Close()
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerialFull)
-		tcc.Run()
-
-		vec := tcc.GetResultVectorDirectly()
-		p1 := vector.GenerateFunctionStrParameter(vec)
-		{
-			v, null := p1.GetStrValue(0)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			require.Equal(t, nil, tuple[0], tc.info) // note: nulls are preserved
-			require.Equal(t, input2[0], tuple[1], tc.info)
-		}
-		{
-			v, null := p1.GetStrValue(1)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			require.Equal(t, input1[1], tuple[0], tc.info)
-			require.Equal(t, nil, tuple[1], tc.info) // note: nulls are preserved
-		}
-		{
-			v, null := p1.GetStrValue(2)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			require.Equal(t, nil, tuple[0], tc.info) // note: nulls are preserved
-			require.Equal(t, input2[2], tuple[1], tc.info)
-		}
-		{
-			v, null := p1.GetStrValue(3)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			require.Equal(t, nil, tuple[0], tc.info) // note: nulls are preserved
-			require.Equal(t, nil, tuple[1], tc.info) // note: nulls are preserved
-		}
-	}
-
-	{
-		// copy from pkg/container/types/uuid_test.go
-		input1 := []types.Uuid{
-			// "0d5687da-2a67-11ed-99e0-000c29847904"
-			{13, 86, 135, 218, 42, 103, 17, 237, 153, 224, 0, 12, 41, 132, 121, 4},
-			// "6119dffd-2a6b-11ed-99e0-000c29847904"
-			{97, 25, 223, 253, 42, 107, 17, 237, 153, 224, 0, 12, 41, 132, 121, 4},
-		}
-		input2 := []bool{true, false}
-
-		tc := newFunctionCase("test serial(uuid, bool)",
-			wantColumn(types.T_varchar,
-				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}),
-			NewFunctionTestInput(types.T_uuid.ToType(),
-				input1, nil),
-			NewFunctionTestInput(types.T_bool.ToType(),
-				input2, nil))
-		opSerial := newOpSerial()
-		defer opSerial.Close()
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerialFull)
-		tcc.Run()
-
-		vec := tcc.GetResultVectorDirectly()
-		p1 := vector.GenerateFunctionStrParameter(vec)
-		{
-			v, null := p1.GetStrValue(0)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			ustr, err := types.UuidToString(tuple[0].(types.Uuid))
-			require.NoError(t, err, tc.info)
-			require.Equal(t, "0d5687da-2a67-11ed-99e0-000c29847904", ustr, tc.info)
-			require.Equal(t, true, tuple[1], tc.info)
-		}
-		{
-			v, null := p1.GetStrValue(1)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			ustr, err := types.UuidToString(tuple[0].(types.Uuid))
-			require.NoError(t, err, tc.info)
-			require.Equal(t, "6119dffd-2a6b-11ed-99e0-000c29847904", ustr, tc.info)
-			require.Equal(t, false, tuple[1], tc.info)
-		}
-	}
-
-	// test for rows that contain null
-	{
-		input1 := []types.Uuid{
-			// "0d5687da-2a67-11ed-99e0-000c29847904"
-			{13, 86, 135, 218, 42, 103, 17, 237, 153, 224, 0, 12, 41, 132, 121, 4},
-			// "6119dffd-2a6b-11ed-99e0-000c29847904"
-			{97, 25, 223, 253, 42, 107, 17, 237, 153, 224, 0, 12, 41, 132, 121, 4},
-		}
-		input2 := []bool{true, false}
-
-		tc := newFunctionCase("test serial(uuid, bool)",
-			wantColumn(types.T_varchar,
-				[]string{"serial('0d5687da-2a67-11ed-99e0-000c29847904', true)", "serial('6119dffd-2a6b-11ed-99e0-000c29847904', false)"}),
-			NewFunctionTestInput(types.T_uuid.ToType(),
-				input1, nil),
-			NewFunctionTestInput(types.T_bool.ToType(),
-				input2, []bool{false, true}))
-		opSerial := newOpSerial()
-		defer opSerial.Close()
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerialFull)
-		tcc.Run()
-
-		vec := tcc.GetResultVectorDirectly()
-		p1 := vector.GenerateFunctionStrParameter(vec)
-		{
-			v, null := p1.GetStrValue(0)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			ustr, err := types.UuidToString(tuple[0].(types.Uuid))
-			require.NoError(t, err, tc.info)
-			require.Equal(t, "0d5687da-2a67-11ed-99e0-000c29847904", ustr, tc.info)
-			require.Equal(t, true, tuple[1], tc.info)
-		}
-		{
-			v, null := p1.GetStrValue(1)
-			require.False(t, null, tc.info)
-			tuple, err := types.Unpack(v)
-			require.NoError(t, err, tc.info)
-			ustr, err := types.UuidToString(tuple[0].(types.Uuid))
-			require.NoError(t, err, tc.info)
-			require.Equal(t, "6119dffd-2a6b-11ed-99e0-000c29847904", ustr, tc.info)
-			require.Nil(t, tuple[1], tc.info)
-		}
-	}
+	checkSerialRows(t, true,
+		inputColumn(types.T_bool, []bool{true, false, true, true}, 0, 2, 3),
+		inputColumn(types.T_int8, []int8{10, 1, 120, -1}, 1, 3),
+		types.Tuple{nil, int8(10)}, types.Tuple{false, nil}, types.Tuple{nil, int8(120)}, types.Tuple{nil, nil})
+	checkSerialRows(t, true, serialUUIDColumn(), inputColumn(types.T_bool, []bool{true, false}),
+		types.Tuple{firstSerialUUID, true}, types.Tuple{secondSerialUUID, false})
+	checkSerialRows(t, true, serialUUIDColumn(), inputColumn(types.T_bool, []bool{true, false}, 1),
+		types.Tuple{firstSerialUUID, true}, types.Tuple{secondSerialUUID, nil})
 }
 
 func Test_BuiltIn_SerialFullGeometry(t *testing.T) {
-	proc := testutil.NewProcess(t)
-
-	input1 := []string{"POINT(1 2)", "POINT(1 2)"}
-	input2 := []int64{1, 2}
-
-	tc := newFunctionCase("test serial_full(geometry, int64)",
-		wantColumn(types.T_varchar, []string{"serial_full('POINT(1 2)', 1)", "serial_full('POINT(1 2)', 2)"}),
-		NewFunctionTestInput(types.T_geometry.ToType(), input1, nil),
-		NewFunctionTestInput(types.T_int64.ToType(), input2, nil))
-	opSerial := newOpSerial()
-	defer opSerial.Close()
-	tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, opSerial.BuiltInSerialFull)
-	tcc.Run()
-
-	vec := tcc.GetResultVectorDirectly()
-	p1 := vector.GenerateFunctionStrParameter(vec)
-	{
-		v, null := p1.GetStrValue(0)
-		require.False(t, null, tc.info)
-		tuple, err := types.Unpack(v)
-		require.NoError(t, err, tc.info)
-		require.Equal(t, []byte(input1[0]), tuple[0], tc.info)
-		require.Equal(t, input2[0], tuple[1], tc.info)
-	}
-	{
-		v, null := p1.GetStrValue(1)
-		require.False(t, null, tc.info)
-		tuple, err := types.Unpack(v)
-		require.NoError(t, err, tc.info)
-		require.Equal(t, []byte(input1[1]), tuple[0], tc.info)
-		require.Equal(t, input2[1], tuple[1], tc.info)
-	}
+	const point = "POINT(1 2)"
+	checkSerialRows(t, true, geometryCol(point, point), int64Col(1, 2),
+		types.Tuple{[]byte(point), int64(1)}, types.Tuple{[]byte(point), int64(2)})
 }
 
 func initSerialExtractTestCase() []functionCase {
@@ -1265,24 +1033,17 @@ func TestSerialExtractBinaryBytes(t *testing.T) {
 		packed[i] = string(packer.Bytes())
 	}
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	target := types.New(types.T_binary, 255, -1)
 	resultType := types.New(types.T_binary, 255, 0)
-	for _, constantIndex := range []bool{false, true} {
-		index := NewFunctionTestInput(types.T_int64.ToType(), make([]int64, len(values)), nil)
-		if constantIndex {
-			index = constColumn(types.T_int64, []int64{0})
-		}
+	check := func(index FunctionTestInput) {
+		t.Helper()
 		fc := NewFunctionTestCase(proc, []FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), packed, nil),
 			index,
 			NewFunctionTestConstInput(target, []string{""}, nil),
 		}, NewFunctionTestResult(resultType, false, values, nulls), builtInSerialExtract)
-		t.Cleanup(func() {
-			for _, parameter := range fc.parameters {
-				parameter.Free(proc.Mp())
-			}
-			fc.result.Free()
-		})
+		defer fc.Free()
 		require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
 		require.NoError(t, fc.fn(fc.parameters, fc.result, proc, fc.fnLength, nil))
 		result := fc.GetResultVectorDirectly()
@@ -1295,6 +1056,8 @@ func TestSerialExtractBinaryBytes(t *testing.T) {
 			}
 		}
 	}
+	check(NewFunctionTestInput(types.T_int64.ToType(), make([]int64, len(values)), nil))
+	check(constValue(types.T_int64, int64(0)))
 }
 
 func TestSerialExtractConstIndex(t *testing.T) {
@@ -1305,6 +1068,7 @@ func TestSerialExtractConstIndex(t *testing.T) {
 	serialized := convertByteSliceToString(ps.Bytes())
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	requireFunction(t, proc, builtInSerialExtract, wantColumn(types.T_int8, []int8{10}),
 		varcharCol(serialized),
@@ -1385,18 +1149,13 @@ func TestSerialExtractUUID(t *testing.T) {
 
 	for _, tt := range indexInputs {
 		t.Run(tt.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(
-				testutil.NewProcess(t),
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), serialized, nil),
-					tt.input,
-					NewFunctionTestInput(types.T_uuid.ToType(), make([]types.Uuid, len(uuids)), nil),
-				},
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			requireFunction(t, proc, builtInSerialExtract,
 				NewFunctionTestResult(types.T_uuid.ToType(), false, uuids, nil),
-				builtInSerialExtract,
-			)
-			ok, info := testCase.Run()
-			require.True(t, ok, info)
+				NewFunctionTestInput(types.T_varchar.ToType(), serialized, nil),
+				tt.input,
+				NewFunctionTestInput(types.T_uuid.ToType(), make([]types.Uuid, len(uuids)), nil))
 		})
 	}
 }
@@ -1457,8 +1216,10 @@ func testSerialExtractNamedType[T types.Enum | types.MoYear](
 
 	for _, tt := range indexInputs {
 		t.Run(tt.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
 			testCase := NewFunctionTestCase(
-				testutil.NewProcess(t),
+				proc,
 				[]FunctionTestInput{
 					NewFunctionTestInput(types.T_varchar.ToType(), serialized, nil),
 					tt.input,
@@ -1467,6 +1228,7 @@ func testSerialExtractNamedType[T types.Enum | types.MoYear](
 				NewFunctionTestResult(typ, false, values, nil),
 				builtInSerialExtract,
 			)
+			defer testCase.Free()
 			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
 			result, err := testCase.DebugRun()
 			require.NoError(t, err)
@@ -1668,6 +1430,7 @@ func TestBuiltInUUIDFunctions(t *testing.T) {
 
 func TestBuiltInUUIDSwapFlagIntegerTypes(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	u := "6ccd780c-baba-1026-9564-5b8c656024db"
 	bin := string([]byte{
 		0x6c, 0xcd, 0x78, 0x0c, 0xba, 0xba, 0x10, 0x26,
@@ -1697,9 +1460,7 @@ func TestBuiltInUUIDSwapFlagIntegerTypes(t *testing.T) {
 				wantColumn(types.T_varbinary, []string{bin, swapped, ""}, 2),
 				varcharCol(u, u, u),
 				NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, true}))
-			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInUUIDToBin)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, ftc.info, info)
+			ftc.check(t, proc, builtInUUIDToBin)
 		})
 
 		t.Run(tc.name+"/bin_to_uuid", func(t *testing.T) {
@@ -1707,15 +1468,14 @@ func TestBuiltInUUIDSwapFlagIntegerTypes(t *testing.T) {
 				wantColumn(types.T_varchar, []string{u, u, ""}, 2),
 				inputColumn(types.T_varbinary, []string{bin, swapped, swapped}),
 				NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, true}))
-			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInBinToUUID)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, ftc.info, info)
+			ftc.check(t, proc, builtInBinToUUID)
 		})
 	}
 }
 
 func TestBuiltInUUIDSwapFlagBoolCoercion(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	u := "6ccd780c-baba-1026-9564-5b8c656024db"
 	bin := string([]byte{
 		0x6c, 0xcd, 0x78, 0x0c, 0xba, 0xba, 0x10, 0x26,
@@ -1746,9 +1506,7 @@ func TestBuiltInUUIDSwapFlagBoolCoercion(t *testing.T) {
 				wantColumn(types.T_varbinary, []string{bin, swapped, swapped, ""}, 3),
 				varcharCol(u, u, u, u),
 				NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, false, true}))
-			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInUUIDToBin)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, ftc.info, info)
+			ftc.check(t, proc, builtInUUIDToBin)
 		})
 
 		t.Run(tc.name+"/bin_to_uuid", func(t *testing.T) {
@@ -1756,15 +1514,14 @@ func TestBuiltInUUIDSwapFlagBoolCoercion(t *testing.T) {
 				wantColumn(types.T_varchar, []string{u, u, u, ""}, 3),
 				inputColumn(types.T_varbinary, []string{bin, swapped, swapped, swapped}),
 				NewFunctionTestInput(tc.typ, tc.values, []bool{false, false, false, true}))
-			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInBinToUUID)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, ftc.info, info)
+			ftc.check(t, proc, builtInBinToUUID)
 		})
 	}
 }
 
 func TestBuiltInUUIDSwapFlagStringStrictCoercion(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	u := "6ccd780c-baba-1026-9564-5b8c656024db"
 	bin := string([]byte{
 		0x6c, 0xcd, 0x78, 0x0c, 0xba, 0xba, 0x10, 0x26,
@@ -1796,9 +1553,7 @@ func TestBuiltInUUIDSwapFlagStringStrictCoercion(t *testing.T) {
 				NewFunctionTestResult(types.T_varbinary.ToType(), false, tc.want, nulls),
 				NewFunctionTestInput(types.T_varchar.ToType(), uuids, nulls),
 				NewFunctionTestInput(types.T_varchar.ToType(), tc.values, nulls))
-			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInUUIDToBin)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, ftc.info, info)
+			ftc.check(t, proc, builtInUUIDToBin)
 		})
 
 		t.Run(tc.name+"/bin_to_uuid", func(t *testing.T) {
@@ -1817,9 +1572,7 @@ func TestBuiltInUUIDSwapFlagStringStrictCoercion(t *testing.T) {
 					nulls),
 				NewFunctionTestInput(types.T_varbinary.ToType(), bins, nulls),
 				NewFunctionTestInput(types.T_varchar.ToType(), tc.values, nulls))
-			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInBinToUUID)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, ftc.info, info)
+			ftc.check(t, proc, builtInBinToUUID)
 		})
 	}
 
@@ -1838,9 +1591,7 @@ func TestBuiltInUUIDSwapFlagStringStrictCoercion(t *testing.T) {
 				NewFunctionTestResult(types.T_varbinary.ToType(), true, []string{""}, []bool{true}),
 				varcharCol(u),
 				varcharCol(tc.value))
-			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInUUIDToBin)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, ftc.info, info)
+			ftc.check(t, proc, builtInUUIDToBin)
 		})
 
 		t.Run(tc.name+"/bin_to_uuid", func(t *testing.T) {
@@ -1848,9 +1599,7 @@ func TestBuiltInUUIDSwapFlagStringStrictCoercion(t *testing.T) {
 				NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, []bool{true}),
 				inputColumn(types.T_varbinary, []string{swapped}),
 				varcharCol(tc.value))
-			tcc := NewFunctionTestCase(proc, ftc.inputs, ftc.expect, builtInBinToUUID)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, ftc.info, info)
+			ftc.check(t, proc, builtInBinToUUID)
 		})
 	}
 }
@@ -2041,6 +1790,7 @@ func Test_BuiltIn_MoShowVisibleBinBooleanMetadata(t *testing.T) {
 
 func Test_BuiltIn_MoShowVisibleBinInvalidInput(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	encoded, err := types.Encode(&types.Type{Oid: types.T_int32})
 	require.NoError(t, err)
 	for _, tc := range []struct {
@@ -2075,6 +1825,7 @@ func TestEnumFramedNativeMetadata(t *testing.T) {
 	} {
 		for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
 			proc := testutil.NewProcess(t)
+			t.Cleanup(proc.Free)
 			proc.GetSessionInfo().SqlMode = mode
 			typ := types.T_enum.ToType()
 			typ.SetEnumEncoding(1)
@@ -2144,6 +1895,7 @@ func TestBuiltInInternalCharacterSet(t *testing.T) {
 
 func TestBuiltInInternalCharacterSetTableDefault(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	extra := &api.SchemaExtra{EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Charset: "latin1"}}
 	data, err := extra.Marshal()
 	require.NoError(t, err)
@@ -2173,6 +1925,7 @@ func TestCharUsingUTF8Warnings(t *testing.T) {
 			for _, mode := range []string{"", "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES"} {
 				t.Run(mode, func(t *testing.T) {
 					proc := testutil.NewProcess(t)
+					defer proc.Free()
 					proc.SetResolveVariableFunc(func(name string, _, _ bool) (any, error) {
 						require.Equal(t, "sql_mode", name)
 						return mode, nil
@@ -2196,13 +1949,8 @@ func TestCharUsingUTF8Warnings(t *testing.T) {
 						varcharCol("utf8mb4", "UTF8MB4", "utf8mb4", "utf8", "binary", "utf8mb4", "utf8mb4"),
 						inputColumn(types.T_bool, []bool{true, true, true, true, true, true, true}),
 					}
-					tc := NewFunctionTestCase(proc, inputs[:arity], NewFunctionTestResult(types.T_varchar.ToType(), false, want, nulls), builtInConvertUsingCharset)
-					defer tc.result.Free()
-					for _, v := range tc.parameters {
-						defer v.Free(proc.Mp())
-					}
-					ok, info := tc.Run()
-					require.True(t, ok, info)
+					requireFunction(t, proc, builtInConvertUsingCharset,
+						NewFunctionTestResult(types.T_varchar.ToType(), false, want, nulls), inputs[:arity]...)
 					total, records, owner, charge, _ := warnings.Take()
 					defer owner.Release(charge)
 					require.EqualValues(t, 3, total)
@@ -2219,6 +1967,7 @@ func TestCharUsingUTF8Warnings(t *testing.T) {
 
 func TestBuiltInInternalCharacterSetUnmarkedOverride(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	extra := &api.SchemaExtra{EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Charset: "latin1"}}
 	data, err := extra.Marshal()
 	require.NoError(t, err)

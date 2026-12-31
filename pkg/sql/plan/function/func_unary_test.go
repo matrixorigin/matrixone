@@ -264,6 +264,7 @@ func TestAsciiInt(t *testing.T) {
 	testCases := initAsciiIntTestCase()
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
 		tc.check(t, proc, AsciiInt[int64])
 	}
@@ -280,6 +281,7 @@ func TestAsciiUint(t *testing.T) {
 	testCases := initAsciiUintTestCase()
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
 		tc.check(t, proc, AsciiUint[uint64])
 	}
@@ -304,11 +306,9 @@ func TestOrd(t *testing.T) {
 func TestOrdMultibyteUTF8(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	test := NewFunctionTestCase(proc, []FunctionTestInput{
-		inputColumn(types.T_varchar, []string{"é", "茶", "🍵", "éx", "", "unused"}, 5),
-	}, wantColumn(types.T_int64, []int64{0xC3A9, 0xE88CB6, 0xF09F8DB5, 0xC3A9, 0, 0}, 5), Ord)
-	ok, info := test.Run()
-	require.True(t, ok, info)
+	requireFunction(t, proc, Ord,
+		wantColumn(types.T_int64, []int64{0xC3A9, 0xE88CB6, 0xF09F8DB5, 0xC3A9, 0, 0}, 5),
+		inputColumn(types.T_varchar, []string{"é", "茶", "🍵", "éx", "", "unused"}, 5))
 	for _, typ := range []types.T{types.T_binary, types.T_varbinary, types.T_blob} {
 		requireFunction(t, proc, Ord,
 			wantColumn(types.T_int64, []int64{0xC3, 0xE8, 0xF0, 0, 0}, 4),
@@ -347,6 +347,7 @@ func TestQuote(t *testing.T) {
 func TestQuoteBindings(t *testing.T) {
 	ctx := context.Background()
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	varchar := types.T_varchar.ToType()
 	const releasedID int64 = 356 << 32
 	for i, typ := range []types.T{types.T_varchar, types.T_char, types.T_text} {
@@ -653,6 +654,7 @@ func TestStXY32(t *testing.T) {
 
 func TestGeometry32ReturningUnary(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// For a GEOMETRY32 input, a geometry-returning function must emit float32 WKB
 	// (shorter than float64 WKB) and round-trip to the expected WKT.
@@ -663,6 +665,7 @@ func TestGeometry32ReturningUnary(t *testing.T) {
 				inputColumn(types.T_geometry32, []string{geom32WKB(t, in)}),
 			},
 			wantColumn(types.T_geometry32, []string{wantWKT}), fn)
+		defer tc.Free()
 		ok, info := tc.Run()
 		require.True(t, ok, info)
 		// The output must be float32 WKB (decodable by the float32 reader).
@@ -1286,6 +1289,7 @@ func TestBin(t *testing.T) {
 	testCases := initBinTestCase()
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
 		tc.check(t, proc, Bin[uint8])
 	}
@@ -1303,6 +1307,7 @@ func TestBinFloat(t *testing.T) {
 	testCases := initBinFloatTestCase()
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
 		tc.check(t, proc, BinFloat[float32])
 	}
@@ -1648,6 +1653,7 @@ func TestWriteFileDatalinkCancellationDoesNotReportSuccess(t *testing.T) {
 	require.NoError(t, err)
 	service := &blockingSQLFileService{MemoryFS: memory, started: make(chan struct{})}
 	proc := testutil.NewProcess(t, testutil.WithFileService(service))
+	t.Cleanup(proc.Free)
 	proc.Base.SessionInfo.Account = "sys"
 	proc.Base.SessionInfo.Role = "moadmin"
 	proc.ReplaceTopCtx(ctx)
@@ -1726,6 +1732,7 @@ func TestWriteFileDatalinkCompletionFailureIsNotReportedAsSuccess(t *testing.T) 
 	require.NoError(t, err)
 	service := &completionFailingSQLFileService{MemoryFS: memory, err: completionErr}
 	proc := testutil.NewProcess(t, testutil.WithFileService(service))
+	t.Cleanup(proc.Free)
 	proc.Base.SessionInfo.Account = "sys"
 	proc.Base.SessionInfo.Role = "moadmin"
 
@@ -1832,6 +1839,7 @@ func TestSpace(t *testing.T) {
 	testCases := initSpaceTestCase()
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
 		tc.check(t, proc, SpaceNumber[uint64])
 	}
@@ -2155,6 +2163,7 @@ func TestFromBase64(t *testing.T) {
 
 func TestVecFromBase64(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// float32 roundtrip: encode [1.5, -2.25, 0, 3.14159] → base64, decode back
 	f32 := []float32{1.5, -2.25, 0, 3.14159}
@@ -2163,9 +2172,7 @@ func TestVecFromBase64(t *testing.T) {
 	tc := newFunctionCase("vecf32_from_base64 roundtrip",
 		wantColumn(types.T_array_float32, [][]float32{f32}),
 		varcharCol(b64))
-	fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, VecFromBase64[float32])
-	s, info := fcTC.Run()
-	require.True(t, s, fmt.Sprintf("vecf32 case failed: %s", info))
+	tc.check(t, proc, VecFromBase64[float32])
 
 	// float64 roundtrip
 	f64 := []float64{1.5, -2.25, 0, 3.141592653589793}
@@ -2174,22 +2181,21 @@ func TestVecFromBase64(t *testing.T) {
 	tc = newFunctionCase("vecf64_from_base64 roundtrip",
 		wantColumn(types.T_array_float64, [][]float64{f64}),
 		varcharCol(b64))
-	fcTC = NewFunctionTestCase(proc, tc.inputs, tc.expect, VecFromBase64[float64])
-	s, info = fcTC.Run()
-	require.True(t, s, fmt.Sprintf("vecf64 case failed: %s", info))
+	tc.check(t, proc, VecFromBase64[float64])
 }
 
 // TestVecFromBase64Narrow exercises VecFromBase64's narrow elemSize branches
 // (int8=1, bf16/f16=2) and its error paths via the function-UT harness.
 func TestVecFromBase64Narrow(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	mkInput := func(b64 string) []FunctionTestInput {
 		return []FunctionTestInput{varcharCol(b64)}
 	}
 	runCase := func(in []FunctionTestInput, res FunctionTestResult, fn fEvalFn) (bool, string) {
 		fcTC := NewFunctionTestCase(proc, in, res, fn)
-		return fcTC.Run()
+		return fcTC.RunAndFree()
 	}
 
 	// int8 roundtrip (elemSize 1).
@@ -2359,6 +2365,7 @@ func TestLengthUTF8(t *testing.T) {
 
 func TestLengthBinary(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, typ := range []types.Type{
 		types.T_binary.ToType(),
 		types.T_varbinary.ToType(),
@@ -2371,7 +2378,7 @@ func TestLengthBinary(t *testing.T) {
 		)
 		expected := wantColumn(types.T_uint64, []uint64{6, 0, 3, 0}, 3)
 		testCase := NewFunctionTestCase(proc, []FunctionTestInput{input}, expected, LengthBinary)
-		success, info := testCase.Run()
+		success, info := testCase.RunAndFree()
 		require.True(t, success, fmt.Sprintf("type is '%s', err info is '%s'", typ, info))
 	}
 }
@@ -3406,6 +3413,7 @@ func initDatetimeToWeekOfYearTestCase() []functionCase {
 func TestWeekOfYear(t *testing.T) {
 	testCases := initDateToWeekOfYearTestCase()
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
 		tc.check(t, proc, DateToWeekOfYear)
 	}
@@ -3639,16 +3647,14 @@ func TestPi(t *testing.T) {
 
 func TestRowCount(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	// ROW_COUNT() reads the affected rows recorded on the process, including
 	// the -1 sentinel used after result-set statements.
 	for _, want := range []int64{0, 1, 2, 100, -1} {
 		proc.SetAffectedRows(want)
-		fcTC := NewFunctionTestCase(proc,
-			[]FunctionTestInput{inputColumn(types.T_int8, []int8{0})},
+		requireFunction(t, proc, RowCount,
 			wantColumn(types.T_int64, []int64{want}),
-			RowCount)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("row_count want %d, err info is '%s'", want, info))
+			inputColumn(types.T_int8, []int8{0}))
 	}
 }
 
@@ -4761,14 +4767,7 @@ func TestReleaseAllUserLevelLocksReturnsReleasedCount(t *testing.T) {
 		require.False(t, isNull)
 		require.Equal(t, int64(1), v)
 
-		fcTC := NewFunctionTestCase(
-			proc1,
-			nil,
-			wantColumn(types.T_int64, []int64{0}),
-			ReleaseAllLocks,
-		)
-		s, info := fcTC.Run()
-		require.True(t, s, info)
+		requireFunction(t, proc1, ReleaseAllLocks, wantColumn(types.T_int64, []int64{0}))
 	})
 }
 
@@ -6546,6 +6545,7 @@ func TestHllCardinality(t *testing.T) {
 	}
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
 		tc.check(t, proc, HllCardinality)
 	}

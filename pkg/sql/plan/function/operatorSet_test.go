@@ -624,6 +624,7 @@ func TestIffFn_DecimalConditionBatch(t *testing.T) {
 
 func TestIffFn_SkipsInactiveRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	tc := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
 			varcharCol("0x10", "bad", "0"),
@@ -631,6 +632,7 @@ func TestIffFn_SkipsInactiveRows(t *testing.T) {
 			int64Col(20, 21, 22),
 		},
 		NewFunctionTestResult(types.T_int64.ToType(), false, nil, nil), iffFn)
+	defer tc.Free()
 
 	require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
 	err := iffFn(tc.parameters, tc.result, proc, tc.fnLength,

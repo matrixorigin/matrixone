@@ -243,11 +243,13 @@ func Test_DivFn_TemplateBranches(t *testing.T) {
 // entirely.
 func Test_DivFn_SelectListSkipsMaskedRows(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
 	maskRow1 := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}}
 
 	runMasked := func(info string, fn fEvalFn, inputs []FunctionTestInput, rsTyp types.Type) *vector.Vector {
 		tcc := NewFunctionTestCase(proc, inputs,
 			NewFunctionTestResult(rsTyp, false, nil, nil), fn)
+		t.Cleanup(tcc.Free)
 		require.NoError(t, tcc.result.PreExtendAndReset(2), info)
 		require.NoError(t, tcc.fn(tcc.parameters, tcc.result, proc, 2, maskRow1), info)
 		rsVec := tcc.GetResultVectorDirectly()

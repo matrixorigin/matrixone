@@ -362,6 +362,7 @@ func TestDivisionByZeroInsertIgnoreStrictMode(t *testing.T) {
 // while 5 DIV 0 errors.
 func TestIntegerDivNullDividendByZeroStrictMode(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	// Force strict "error on division by zero" behavior.
 	atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, 1)
 	defer atomic.StoreInt32(&proc.Base.DivByZeroErrorMode, -1)
@@ -371,27 +372,21 @@ func TestIntegerDivNullDividendByZeroStrictMode(t *testing.T) {
 		wantColumn(types.T_int64, []int64{0}, 0),
 		inputColumn(types.T_int64, []int64{0}, 0),
 		int64Col(0))
-	tcc := NewFunctionTestCase(proc, signedNullOverZero.inputs, signedNullOverZero.expect, integerDivFn)
-	succeed, info := tcc.Run()
-	require.True(t, succeed, signedNullOverZero.info, info)
+	signedNullOverZero.check(t, proc, integerDivFn)
 
 	// Unsigned NULL DIV 0 must not raise either.
 	unsignedNullOverZero := newFunctionCase("uint64: NULL DIV 0 = NULL (strict)",
 		wantColumn(types.T_int64, []int64{0}, 0),
 		inputColumn(types.T_uint64, []uint64{0}, 0),
 		inputColumn(types.T_uint64, []uint64{0}))
-	tcc = NewFunctionTestCase(proc, unsignedNullOverZero.inputs, unsignedNullOverZero.expect, integerDivFn)
-	succeed, info = tcc.Run()
-	require.True(t, succeed, unsignedNullOverZero.info, info)
+	unsignedNullOverZero.check(t, proc, integerDivFn)
 
 	// Mixed batch: a non-NULL 5 DIV 0 in the same batch must still error.
 	nonNullOverZero := newFunctionCase("int64: [NULL, 5] DIV [0, 0] errors on the non-null row (strict)",
 		NewFunctionTestResult(types.T_int64.ToType(), true, []int64{0, 0}, []bool{true, false}),
 		inputColumn(types.T_int64, []int64{0, 5}, 0),
 		int64Col(0, 0))
-	tcc = NewFunctionTestCase(proc, nonNullOverZero.inputs, nonNullOverZero.expect, integerDivFn)
-	succeed, info = tcc.Run()
-	require.True(t, succeed, nonNullOverZero.info, info)
+	nonNullOverZero.check(t, proc, integerDivFn)
 }
 
 // TestArithmeticNullDividendOverConstZero verifies the row-eligibility rule
@@ -568,6 +563,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tcc := NewFunctionTestCase(proc, tc.inputs,
 				NewFunctionTestResult(tc.resultType, false, nil, nil), tc.fn)
+			defer tcc.Free()
 			require.NoError(t, tcc.result.PreExtendAndReset(2))
 			require.NoError(t, tcc.fn(tcc.parameters, tcc.result, proc, 2, nil))
 			rsVec := tcc.GetResultVectorDirectly()
@@ -587,6 +583,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			constColumn(types.T_float64, []float64{0}),
 		},
 		NewFunctionTestResult(types.T_float64.ToType(), false, nil, nil), divFn)
+	defer maskedTC.Free()
 	require.NoError(t, maskedTC.result.PreExtendAndReset(2))
 	require.NoError(t, maskedTC.fn(maskedTC.parameters, maskedTC.result, proc, 2, maskSecondRow))
 	require.Equal(t, 2, maskedTC.GetResultVectorDirectly().GetNulls().Count())
@@ -599,6 +596,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, nil),
 		},
 		NewFunctionTestResult(types.T_decimal128.ToType(), false, nil, nil), divFn)
+	defer mixedTC.Free()
 	require.NoError(t, mixedTC.result.PreExtendAndReset(2))
 	require.Error(t, mixedTC.fn(mixedTC.parameters, mixedTC.result, proc, 2, nil))
 
@@ -610,6 +608,7 @@ func TestArithmeticNullDividendOverConstZero(t *testing.T) {
 			NewFunctionTestConstInput(decimal64Type, []types.Decimal64{0}, nil),
 		},
 		NewFunctionTestResult(types.T_decimal128.ToType(), false, nil, nil), divFn)
+	defer nonStrictTC.Free()
 	require.NoError(t, nonStrictTC.result.PreExtendAndReset(2))
 	require.NoError(t, nonStrictTC.fn(nonStrictTC.parameters, nonStrictTC.result, proc, 2, nil))
 	require.Equal(t, 2, nonStrictTC.GetResultVectorDirectly().GetNulls().Count())

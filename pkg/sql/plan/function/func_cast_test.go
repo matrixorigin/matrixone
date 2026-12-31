@@ -190,6 +190,7 @@ func TestSignedIntegerToBit64PreservesBitPattern(t *testing.T) {
 
 func TestPreparedTypedTextToBit(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	bit64 := types.New(types.T_bit, 64, 0)
 	bit63 := types.New(types.T_bit, 63, 0)
 	bit3 := types.New(types.T_bit, 3, 0)
@@ -210,6 +211,7 @@ func TestPreparedTypedTextToBit(t *testing.T) {
 					NewFunctionTestInput(bitType, []uint64{}, nil),
 				},
 				NewFunctionTestResult(bitType, wantError, want, nil), NewCast)
+			defer tcc.Free()
 			tcc.parameters[0].SetPrepareParamKind(kind)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, info)
@@ -243,6 +245,7 @@ func TestPreparedTypedTextToBit(t *testing.T) {
 					NewFunctionTestInput(bitType, []uint64{}, nil),
 				},
 				NewFunctionTestResult(bitType, false, []uint64{0, 1}, []bool{true, false}), NewCast)
+			defer tcc.Free()
 			tcc.parameters[0].SetPrepareParamKind(vector.PrepareParamInteger)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, info)
@@ -303,6 +306,7 @@ func TestInsertIgnoreCastsSpecialValues(t *testing.T) {
 			tcc := NewFunctionTestCase(proc,
 				[]FunctionTestInput{input, NewFunctionTestInput(bit3, []uint64{}, nil)},
 				NewFunctionTestResult(bit3, false, []uint64{want}, nil), NewCast)
+			defer tcc.Free()
 			tcc.parameters[0].SetPrepareParamKind(kind)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, info)
@@ -702,6 +706,7 @@ func Test_CastGeometry32(t *testing.T) {
 // 21 bytes as float64 WKB.
 func Test_CastGeometryPrecisionBothWays(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	pointF32 := string(encodeGeometryPayloadFloat32("POINT(5 6)"))    // float32 WKB
 	pointF64 := string(encodeGeometryPayload("POINT(5 6)", 0, false)) // float64 WKB
@@ -714,6 +719,7 @@ func Test_CastGeometryPrecisionBothWays(t *testing.T) {
 				NewFunctionTestInput(dstType, []string{}, nil),
 			},
 			NewFunctionTestResult(dstType, false, []string{"POINT(5 6)"}, nil), NewCast)
+		defer tc.Free()
 		ok, info := tc.Run()
 		require.True(t, ok, info)
 		return len(tc.GetResultVectorDirectly().GetBytesAt(0))
@@ -1894,6 +1900,7 @@ func TestDecimal256ToOthersDispatcher(t *testing.T) {
 
 func TestCastJsonToNumeric(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 
 	// run runs one JSON->numeric cast test. jsonTexts are JSON literal strings (e.g. "1", "\"a\""); toType is target type.
 	run := func(t *testing.T, name string, jsonTexts []string, nulls []bool, toType types.Type, expectAny any, expectNulls []bool, wantErr bool) {
@@ -1907,13 +1914,7 @@ func TestCastJsonToNumeric(t *testing.T) {
 			NewFunctionTestInput(toType, emptySliceForCastTarget(toType.Oid), nil),
 		}
 		expect := NewFunctionTestResult(toType, wantErr, expectAny, expectNulls)
-		fcTC := NewFunctionTestCase(proc, inputs, expect, NewCast)
-		succeed, info := fcTC.Run()
-		if wantErr {
-			require.True(t, succeed, "case %s: expected cast to fail with error, but: %s", name, info)
-			return
-		}
-		require.True(t, succeed, "case %s: %s", name, info)
+		newFunctionCase(name, expect, inputs...).check(t, proc, NewCast)
 	}
 
 	t.Run("json_number_to_int64", func(t *testing.T) {
@@ -2250,6 +2251,7 @@ func TestCastToJSONRejectsNonFiniteFloatAndSkipsInactiveRows(t *testing.T) {
 				NewFunctionTestInput(jsonType, []string{}, nil),
 			},
 			NewFunctionTestResult(jsonType, false, nil, nil), NewCast)
+		defer tc.Free()
 		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
 		err := tc.fn(tc.parameters, tc.result, proc, tc.fnLength, &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}})
 		require.NoError(t, err)

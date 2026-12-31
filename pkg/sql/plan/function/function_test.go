@@ -1208,10 +1208,9 @@ func TestCastNanoToTimestamp(t *testing.T) {
 	testCases := initCastNanoToTimestampTestCase(inputs, outputs)
 
 	proc := testutil.NewProcess(t)
+	defer proc.Free()
 	for _, tc := range testCases {
-		fcTC := NewFunctionTestCase(proc, tc.inputs, tc.expect, CastNanoToTimestamp)
-		s, info := fcTC.Run()
-		require.True(t, s, fmt.Sprintf("err info is '%s'", info))
+		tc.check(t, proc, CastNanoToTimestamp)
 	}
 
 }
