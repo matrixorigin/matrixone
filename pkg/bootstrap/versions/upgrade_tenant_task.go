@@ -316,9 +316,17 @@ func UpgradeTenantVersion(
 }
 
 func IsConflictError(err error) bool {
-	// The error of the rollback can be joined to the conflict.
+	return hasErrorCode(err, moerr.ErrLockConflict)
+}
+
+func IsLockWaitTimeout(err error) bool {
+	return hasErrorCode(err, moerr.ErrLockWaitTimeout)
+}
+
+func hasErrorCode(err error, code uint16) bool {
+	// The error of the rollback can be joined to that of the lock.
 	var e *moerr.Error
-	return errors.As(err, &e) && moerr.IsMoErrCode(e, moerr.ErrLockConflict)
+	return errors.As(err, &e) && moerr.IsMoErrCode(e, code)
 }
 
 // HasUnreadyTaskOfTenant returns true if the task of the account's range is not
@@ -352,10 +360,15 @@ func readTaskIDs(sql string, txn executor.TxnExecutor) ([]uint64, error) {
 
 // ClaimUpgradeTenantTask locks the row of a task until the end of the transaction
 // and returns the accounts of its range, without a lock of theirs. The result is
-// nil if the task is complete. The error is a conflict if another worker has it.
-func ClaimUpgradeTenantTask(taskID uint64, txn executor.TxnExecutor) ([]int32, error) {
+// nil if the task is complete. If another worker has it, the claim waits up to the
+// lock wait timeout of the transaction, or without wait fails with a conflict.
+func ClaimUpgradeTenantTask(taskID uint64, wait bool, txn executor.TxnExecutor) ([]int32, error) {
+	options := executor.StatementOption{}
+	if !wait {
+		options = options.WithWaitPolicy(lock.WaitPolicy_FastFail)
+	}
 	res, err := txn.Exec(fmt.Sprintf("select from_account_id, to_account_id, ready from %s where id = %d for update",
-		catalog.MOUpgradeTenantTable, taskID), executor.StatementOption{}.WithWaitPolicy(lock.WaitPolicy_FastFail))
+		catalog.MOUpgradeTenantTable, taskID), options)
 	if err != nil {
 		return nil, err
 	}

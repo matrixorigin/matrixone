@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
@@ -58,7 +59,8 @@ type onlineCatalog struct {
 	versions map[int32]string
 	tasks    map[uint64]bool
 	rows     map[string]chan struct{}
-	upgraded map[int32]int // calls of the handler
+	crashed  map[string]bool // rows with a lock of a crashed CN
+	upgraded map[int32]int   // calls of the handler
 	handle   func(ctx context.Context, tenantID int32) error
 	op       *mock_frontend.MockTxnOperator
 }
@@ -135,6 +137,14 @@ func (tx *onlineTxn) lock(row string, wait bool) error {
 			return moerr.NewLockConflictNoCtx()
 		}
 	} else {
+		// As in the lock service, only a transaction that waits makes it release
+		// the lock of a crashed CN.
+		tx.c.mu.Lock()
+		if tx.c.crashed[row] {
+			delete(tx.c.crashed, row)
+			<-ch
+		}
+		tx.c.mu.Unlock()
 		select {
 		case ch <- struct{}{}:
 		case <-tx.ctx.Done():
@@ -145,7 +155,7 @@ func (tx *onlineTxn) lock(row string, wait bool) error {
 	return nil
 }
 
-func (tx *onlineTxn) Exec(sql string, _ executor.StatementOption) (executor.Result, error) {
+func (tx *onlineTxn) Exec(sql string, options executor.StatementOption) (executor.Result, error) {
 	c := tx.c
 	sql = strings.Join(strings.Fields(sql), " ")
 	var id, from, to int
@@ -160,7 +170,7 @@ func (tx *onlineTxn) Exec(sql string, _ executor.StatementOption) (executor.Resu
 		}
 	}
 	if scan("select from_account_id, to_account_id, ready from mo_upgrade_tenant where id = %d", &id) {
-		if err := tx.lock(fmt.Sprint("task", id), false); err != nil {
+		if err := tx.lock(fmt.Sprint("task", id), options.WaitPolicy() != lock.WaitPolicy_FastFail); err != nil {
 			return executor.Result{}, err
 		}
 	}
@@ -371,7 +381,7 @@ func TestLoginDoesNotWaitForRange(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			_, err := c.service().upgradeTaskOnline(ctx, onlineStep(c), 0)
+			_, _, err := c.service().upgradeTaskOnline(ctx, onlineStep(c), 0, false)
 			done <- err
 		}()
 		<-entered // the worker has the range 0 to 7
@@ -433,6 +443,29 @@ func onlineRows[T int32 | uint64](cols ...[]T) executor.Result {
 		executor.AppendFixedRows(res, i, col)
 	}
 	return res.GetResult()
+}
+
+// A CN crashes while it has tasks. The workers of another CN complete them.
+func TestOnlineUpgradeAfterCrashOfCN(t *testing.T) {
+	forOnlineSources(t, func(t *testing.T, c *onlineCatalog) {
+		c.crashed = map[string]bool{"task1": true, "task3": true}
+		for row := range c.crashed {
+			c.rows[row] = make(chan struct{}, 1)
+			c.rows[row] <- struct{}{}
+		}
+		pass := c.service().newTenantUpgradePass(t.Context())
+		// The first pass does the free tasks, the next ones wait for the others.
+		for range 3 {
+			worked, err := pass()
+			require.NoError(t, err)
+			require.True(t, worked)
+		}
+		require.Empty(t, c.crashed)
+		require.Equal(t, int32(onlineAccounts), c.ready)
+		for id := range int32(onlineAccounts) {
+			require.Equal(t, 1, c.upgraded[id], "account %d", id)
+		}
+	})
 }
 
 func TestDefaultUpgradeTenantTasks(t *testing.T) {

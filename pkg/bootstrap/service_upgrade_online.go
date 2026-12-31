@@ -40,6 +40,10 @@ import (
 // Both hold the lock of the account's row, and the upgrade of an account that is
 // already upgraded changes nothing.
 
+// upgradeTaskWait is how long a worker without work waits for a task of another
+// worker. The lock service looks for locks of crashed CNs every few seconds.
+const upgradeTaskWait = time.Minute
+
 func onlineUpgradeOptions(s *service) executor.Options {
 	return executor.Options{}.
 		WithAccountID(catalog.System_Account).
@@ -121,6 +125,10 @@ func (s *service) offsetUpgradePending(tenantID int32, txn executor.TxnExecutor)
 // upgradeTenantsOnline runs all tasks that no other worker has. A task or an
 // account that fails does not stop the others. It returns true if it completed
 // a task.
+//
+// If other workers have all tasks, it waits for one of them. A worker can be on a
+// CN that crashed, and the lock service releases the locks of that CN only when a
+// transaction waits for them, not when one fails at once.
 func (s *service) upgradeTenantsOnline(ctx context.Context, upgrade versions.VersionUpgrade) (bool, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, upgradeTransactionTimeout, moerr.CauseAsyncUpgradeTenantTask)
 	defer cancel()
@@ -137,26 +145,40 @@ func (s *service) upgradeTenantsOnline(ctx context.Context, upgrade versions.Ver
 	}
 	// Workers that start at the same time should not all try the same task.
 	rand.Shuffle(len(tasks), func(i, j int) { tasks[i], tasks[j] = tasks[j], tasks[i] })
-	worked := false
+	worked, taken := false, uint64(0)
 	var errs error
 	for _, id := range tasks {
 		if err := ctx.Err(); err != nil {
 			return worked, err
 		}
-		done, err := s.upgradeTaskOnline(ctx, upgrade, id)
+		done, conflict, err := s.upgradeTaskOnline(ctx, upgrade, id, false)
+		if conflict {
+			taken = id
+		}
 		if err != nil {
 			s.logger.Error("tenant upgrade task failed", zap.Uint64("task", id), zap.Error(err))
 			errs = errors.Join(errs, err)
 		}
 		worked = worked || done
 	}
+	if !worked && errs == nil && taken != 0 {
+		worked, _, errs = s.upgradeTaskOnline(ctx, upgrade, taken, true)
+	}
 	return worked, errs
 }
 
-func (s *service) upgradeTaskOnline(ctx context.Context, upgrade versions.VersionUpgrade, taskID uint64) (bool, error) {
-	claimed, done := false, false
-	err := s.exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
-		tenants, err := versions.ClaimUpgradeTenantTask(taskID, txn)
+// upgradeTaskOnline upgrades the accounts of a task, unless the task is complete.
+// taken is true if another worker has it.
+func (s *service) upgradeTaskOnline(
+	ctx context.Context, upgrade versions.VersionUpgrade, taskID uint64, wait bool,
+) (done, taken bool, err error) {
+	claimed := false
+	options := onlineUpgradeOptions(s)
+	if wait {
+		options = options.WithLockWaitTimeout(upgradeTaskWait)
+	}
+	err = s.exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+		tenants, err := versions.ClaimUpgradeTenantTask(taskID, wait, txn)
 		if err != nil || tenants == nil {
 			return err
 		}
@@ -178,11 +200,11 @@ func (s *service) upgradeTaskOnline(ctx context.Context, upgrade versions.Versio
 		}
 		done = true
 		return versions.UpdateReadyTenants(upgrade.ID, int32(len(tenants)), txn)
-	}, onlineUpgradeOptions(s))
-	if err != nil && !claimed && versions.IsConflictError(err) {
-		return false, nil // Another worker has the task.
+	}, options)
+	if err != nil && !claimed && (versions.IsConflictError(err) || versions.IsLockWaitTimeout(err)) {
+		return false, true, nil
 	}
-	return done && err == nil, err
+	return done && err == nil, false, err
 }
 
 func (s *service) upgradeTenantOnline(ctx context.Context, upgrade versions.VersionUpgrade, tenantID int32) error {
