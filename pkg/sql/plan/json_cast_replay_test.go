@@ -304,6 +304,10 @@ func TestShowCreateLoweredJSONComparisons(t *testing.T) {
 		"nullif(doc->'$.a','1') is null",
 		"doc->'$.a'='1' or cast(doc as char)='2'",
 		"case when doc->'$.a'<=>'1' then true else false end",
+		"case doc->'$.a' when doc->'$.b' then true when '1' then false end",
+		"case doc->'$.a' when '1' then true when doc->'$.b' then false end",
+		"case nullif(doc->'$.a','0') when '1' then true when doc->'$.b' then false end",
+		"case doc->'$.a' when '1' then true when '2' then false end",
 	} {
 		t.Run(expr, func(t *testing.T) {
 			saved, err := bindGeneratedColumnOrigin(legacy, expr, col, table.Cols, false)

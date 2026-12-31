@@ -609,10 +609,7 @@ func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 	if r.jsonTextCasts[bound] {
 		cast, ok := unwrapParenExpr(ast).(*tree.CastExpr)
 		if !ok || cast.Type.(*tree.T).InternalType.Family != tree.StringFamily {
-			target := *tree.TYPE_VARCHAR
-			target.InternalType.FamilyString = "varchar"
-			target.InternalType.DisplayWith = bound.Typ.Width
-			return tree.NewCastExpr(r.rewrite(ast, bound.GetF().Args[0]), &target)
+			return schemaJSONTextCast(r.rewrite(ast, bound.GetF().Args[0]), bound)
 		}
 	}
 	for {
@@ -769,22 +766,62 @@ func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 		}
 	case *tree.CaseExpr:
 		if len(args) == 2*len(node.Whens)+1 {
+			r.rewriteCaseConditions(node, args)
 			for i, when := range node.Whens {
-				cond := args[2*i]
-				if node.Expr == nil {
-					when.Cond = walk(when.Cond, cond)
-				} else if cmp := cond.GetF().GetArgs(); len(cmp) == 2 {
-					if i == 0 {
-						node.Expr = walk(node.Expr, cmp[0])
-					}
-					when.Cond = walk(when.Cond, cmp[1])
-				}
 				when.Val = walk(when.Val, args[2*i+1])
 			}
 			node.Else = walk(node.Else, args[len(args)-1])
 		}
 	}
 	return ast
+}
+
+func schemaJSONTextCast(expr tree.Expr, bound *Expr) tree.Expr {
+	target := *tree.TYPE_VARCHAR
+	target.InternalType.FamilyString = "varchar"
+	target.InternalType.DisplayWith = bound.Typ.Width
+	return tree.NewCastExpr(expr, &target)
+}
+
+// The binder compares a simple CASE operand independently in each WHEN.
+// If only some comparisons used text, a single cast on CASE would change
+// the others. Recover the shared operand once and expose those equalities.
+func (r schemaExprRecovery) rewriteCaseConditions(node *tree.CaseExpr, args []*Expr) {
+	var plain, text *Expr
+	for i, when := range node.Whens {
+		cond := args[2*i]
+		if node.Expr == nil {
+			when.Cond = r.rewrite(when.Cond, cond)
+			continue
+		}
+		cmp := cond.GetF().GetArgs()
+		if len(cmp) != 2 {
+			return
+		}
+		if r.jsonTextCasts[cmp[0]] {
+			text = cmp[0]
+		} else if plain == nil {
+			plain = cmp[0]
+		}
+		when.Cond = r.rewrite(when.Cond, cmp[1])
+	}
+	if text == nil {
+		node.Expr = r.rewrite(node.Expr, plain)
+		return
+	}
+	if plain == nil {
+		node.Expr = r.rewrite(node.Expr, text)
+		return
+	}
+	operand := r.rewrite(node.Expr, plain)
+	for i, when := range node.Whens {
+		left := operand
+		if bound := args[2*i].GetF().Args[0]; r.jsonTextCasts[bound] {
+			left = schemaJSONTextCast(left, bound)
+		}
+		when.Cond = tree.NewComparisonExpr(tree.EQUAL, left, when.Cond)
+	}
+	node.Expr = nil
 }
 
 // A row comparison or IN list can bind as a tree of scalar comparisons.
