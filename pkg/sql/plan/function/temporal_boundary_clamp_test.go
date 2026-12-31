@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
 // ADDTIME/SUBTIME TIME-domain overflow must clamp to the MySQL TIME boundary,
@@ -204,4 +205,123 @@ func TestDateStringToTimeInvalidInputBecomesRowLocalNull(t *testing.T) {
 	caseConst := NewFunctionTestCase(proc3, []FunctionTestInput{inConst}, wantConst, DateStringToTime)
 	ok, info = caseConst.RunAndFree()
 	require.True(t, ok, info)
+}
+
+func TestTimeExpressionCompactDatetime(t *testing.T) {
+	timeType := types.T_time.ToTypeWithScale(6)
+	input := NewFunctionTestInput(types.T_varchar.ToType(), []string{
+		"20240229123456.789000", "20240229123456", " 30000101235959.123456 ",
+		"123456.789000", "-123456", "20230229123456",
+	}, nil)
+	want := NewFunctionTestResult(timeType, false, []types.Time{
+		types.TimeFromClock(false, 12, 34, 56, 789000),
+		types.TimeFromClock(false, 12, 34, 56, 0),
+		types.TimeFromClock(false, 23, 59, 59, 123456),
+		types.TimeFromClock(false, 12, 34, 56, 789000),
+		types.TimeFromClock(true, 12, 34, 56, 0),
+		types.MySQLTimeMax, // Invalid leap day falls back to a duration.
+	}, nil)
+
+	for _, literal := range []struct {
+		text     string
+		scale    int32
+		fraction uint32
+	}{
+		{"30000101235959", 0, 0},
+		{"30000101235959.12", 2, 120000},
+	} {
+		got, err := ParseTimeExpressionText(literal.text, literal.scale)
+		require.NoError(t, err)
+		require.Equal(t, types.TimeFromClock(false, 23, 59, 59, literal.fraction), got)
+	}
+
+	t.Run("TIME", func(t *testing.T) {
+		proc := newTmpProcess(t)
+		warnings := &numericWarningSession{}
+		proc.WarningSink = warnings
+		tc := NewFunctionTestCase(proc, []FunctionTestInput{input}, want, DateStringToTime)
+		ok, info := tc.RunAndFree()
+		require.True(t, ok, info)
+		require.Len(t, warnings.warnings, 1)
+	})
+	t.Run("implicit cast for TIME_TO_SEC", func(t *testing.T) {
+		target := NewFunctionTestInput(timeType, []types.Time{}, nil)
+		tc := NewFunctionTestCase(newTmpProcess(t), []FunctionTestInput{input, target}, want, NewCast)
+		ok, info := tc.RunAndFree()
+		require.True(t, ok, info)
+	})
+}
+
+func TestCompactTimeBindings(t *testing.T) {
+	proc := newTmpProcess(t)
+	source := types.T_varchar.ToType()
+	target := types.T_time.ToTypeWithScale(6)
+	input := NewFunctionTestInput(source, []string{"20240229123456"}, nil)
+	// v4.2.9 published TIME(0) but parsed TIME(varchar) at scale six.
+	// The saved implicit cast instead rounded to the target scale.
+	saved := types.T_time.ToType()
+	require.Zero(t, saved.Scale)
+	fraction := NewFunctionTestInput(source, []string{"20240229123456.789000"}, nil)
+	for _, tc := range []struct {
+		id      int64
+		want    types.Time
+		seconds int64
+	}{
+		{EncodeOverloadID(TIME, 5), types.TimeFromClock(false, 2024022912, 34, 56, 789000), 7286482485296},
+		{EncodeOverloadID(CAST, 0), types.TimeFromClock(false, 2024022912, 34, 57, 0), 7286482485297},
+	} {
+		args := []FunctionTestInput{fraction}
+		if tc.id == EncodeOverloadID(CAST, 0) {
+			args = append(args, NewFunctionTestInput(saved, []types.Time{}, nil))
+		}
+		ov, err := GetFunctionById(proc.Ctx, tc.id)
+		require.NoError(t, err)
+		want := NewFunctionTestResult(saved, false, []types.Time{tc.want}, nil)
+		fc := NewFunctionTestCase(proc, args, want, ov.testEval(t))
+		defer fc.Free()
+		ok, reason := fc.Run()
+		require.True(t, ok, reason)
+		out := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
+		defer out.Free()
+		require.NoError(t, out.PreExtendAndReset(1))
+		require.NoError(t, TimeToSec([]*vector.Vector{fc.GetResultVectorDirectly()}, out, proc, 1))
+		require.Equal(t, tc.seconds, vector.MustFixedColNoTypeCheck[int64](out.GetResultVector())[0])
+	}
+
+	for _, tc := range []struct {
+		name       string
+		id         int32
+		old, fresh int32
+	}{
+		{"time", TIME, 5, 11},
+		{"cast", CAST, 0, TextTimeCastOverload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []types.Type{source}
+			inputs := []FunctionTestInput{input}
+			if tc.id == CAST {
+				args = append(args, target)
+				inputs = append(inputs, NewFunctionTestInput(target, []types.Time{}, nil))
+			}
+			bound := mustResolveFunction(t, proc.Ctx, tc.name, args)
+			require.Equal(t, EncodeOverloadID(tc.id, tc.fresh), bound.GetEncodedOverloadID())
+			if tc.id == CAST {
+				implicit, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", args, 0)
+				require.NoError(t, err)
+				require.Equal(t, bound.GetEncodedOverloadID(), implicit.GetEncodedOverloadID())
+			}
+			for _, binding := range []struct {
+				id   int32
+				want types.Time
+			}{
+				{tc.old, types.TimeFromClock(false, 2024022912, 34, 56, 0)},
+				{tc.fresh, types.TimeFromClock(false, 12, 34, 56, 0)},
+			} {
+				ov, err := GetFunctionById(proc.Ctx, EncodeOverloadID(tc.id, binding.id))
+				require.NoError(t, err)
+				want := NewFunctionTestResult(target, false, []types.Time{binding.want}, nil)
+				checkFunction(t, proc, ov.testEval(t), want, inputs...)
+			}
+		})
+	}
 }
