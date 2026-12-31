@@ -18,6 +18,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -72,21 +73,28 @@ func TestExactKeySetPublication(t *testing.T) {
 			if test == "mismatch" {
 				input = append(input, b)
 			}
-			ctx, cancel := context.WithCancel(proc.Ctx)
-			defer cancel()
+			// A missed publication must release the readers before fixture cleanup.
+			ctx, cancel := context.WithTimeout(proc.Ctx, 15*time.Second)
+			var wg sync.WaitGroup
+			defer func() {
+				cancel()
+				wg.Wait()
+			}()
 			if test == "canceled" || test == "panic" {
+				fillCtx, cancelFill := context.WithCancel(ctx)
+				defer cancelFill()
 				setLocalDomainTestHook(t, func(step string) {
 					if step == "exact-overwrite" {
 						if test == "panic" {
 							panic("injected")
 						}
-						cancel()
+						cancelFill()
 					}
 				})
 				if test == "panic" {
-					require.PanicsWithValue(t, "injected", func() { _, _ = src.TryExactKeySet(ctx, input, 0) })
+					require.PanicsWithValue(t, "injected", func() { _, _ = src.TryExactKeySet(fillCtx, input, 0) })
 				} else {
-					_, err = src.TryExactKeySet(ctx, input, 0)
+					_, err = src.TryExactKeySet(fillCtx, input, 0)
 					require.ErrorIs(t, err, context.Canceled)
 				}
 				select {
@@ -95,7 +103,7 @@ func TestExactKeySetPublication(t *testing.T) {
 					t.Fatal("a failed fill left the scan waiting")
 				}
 				src.Complete(true)
-				bloom, _, err := d.Wait(proc.Ctx)
+				bloom, _, err := d.Wait(ctx)
 				require.NoError(t, err)
 				require.Nil(t, bloom)
 				return
@@ -103,12 +111,12 @@ func TestExactKeySetPublication(t *testing.T) {
 			set, err := src.TryExactKeySet(ctx, input, 0)
 			require.NoError(t, err)
 			if set != nil {
-				defer set.Free()
+				t.Cleanup(set.Free)
 			}
 			if test != "replaced" {
 				require.Nil(t, set)
 				src.Complete(false)
-				bloom, empty, err := d.Wait(proc.Ctx)
+				bloom, empty, err := d.Wait(ctx)
 				require.NoError(t, err)
 				if test == "refused" {
 					require.Nil(t, bloom)
@@ -130,17 +138,16 @@ func TestExactKeySetPublication(t *testing.T) {
 				t.Fatal("published before Complete")
 			default:
 			}
-			var wg sync.WaitGroup
 			results := make(chan []byte, workers)
 			for range workers {
 				wg.Go(func() {
-					bloom, _, err := d.Wait(proc.Ctx)
+					bloom, _, err := d.Wait(ctx)
 					if err != nil || bloom == nil {
 						return
 					}
 					p := d.NewProbe(bloom)
 					mask := make([]byte, len(keys))
-					if p.Test(proc.Ctx, b.Vecs[0], mask, 0, nil) == LocalDomainTested && p.Stats().Rows == int64(len(keys)) {
+					if p.Test(ctx, b.Vecs[0], mask, 0, nil) == LocalDomainTested && p.Stats().Rows == int64(len(keys)) {
 						results <- mask
 					}
 				})
@@ -148,6 +155,7 @@ func TestExactKeySetPublication(t *testing.T) {
 			src.Complete(false)
 			got := set.TestVector(b.Vecs[0], nil)
 			wg.Wait()
+			require.NoError(t, ctx.Err(), "waiting for exact key set publication")
 			require.Equal(t, []byte{1, 1, 0}, got)
 			require.Len(t, results, workers)
 			for range workers {
