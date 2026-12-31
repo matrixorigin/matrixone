@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1413,36 +1414,29 @@ func (c *PushClient) unusedTableGCTicker(ctx context.Context) {
 }
 
 func (c *PushClient) doGCPartitionState(ctx context.Context, e *Engine) {
-	parts := make(map[[2]uint64]*logtailreplay.Partition)
-	e.Lock()
-	for ids, part := range e.partitions {
-		parts[ids] = part
-	}
-	e.Unlock()
-	ts := types.BuildTS(time.Now().UTC().UnixNano()-gcPartitionStateTimer.Nanoseconds()*1, 0)
-	collector := logtailreplay.NewTruncateCollector()
-	for ids, part := range parts {
-		part.Truncate(ctx, ids, ts, collector)
-	}
-
-	// Batch print: every 100 items per line
-	infos := collector.GetAll()
-	const itemsPerLine = 100
-	for i := 0; i < len(infos); i += itemsPerLine {
-		end := i + itemsPerLine
-		if end > len(infos) {
-			end = len(infos)
+	start := time.Now()
+	parts := e.partitionsForGC()
+	ts := types.BuildTS(time.Now().Add(-gcPartitionStateTimer).UnixNano(), 0)
+	debug := logutil.GetGlobalLogger().Core().Enabled(zap.DebugLevel)
+	failed := 0
+	// Bound diagnostic memory even when a CN has millions of subscriptions.
+	for group := range slices.Chunk(parts, 100) {
+		var collector *logtailreplay.TruncateCollector
+		if debug {
+			collector = logtailreplay.NewTruncateCollector()
 		}
-		items := infos[i:end]
-
-		logutil.Info(
-			"partition.state.truncate",
-			zap.Int("count", len(items)),
-			zap.Int("total-count", len(infos)),
-			zap.Any("items", items),
-		)
+		for _, item := range group {
+			if err := item.part.Truncate(ctx, item.ids, ts, collector); err != nil {
+				failed++
+			}
+		}
+		if collector != nil {
+			if infos := collector.GetAll(); len(infos) > 0 {
+				logutil.Debug("partition.state.truncate", zap.Int("count", len(infos)), zap.Any("items", infos))
+			}
+		}
 	}
-
+	logutil.Info("partition.state.gc", zap.Int("partitions", len(parts)), zap.Int("failed", failed), zap.Duration("duration", time.Since(start)))
 	e.catalog.Load().GC(ts.ToTimestamp())
 }
 

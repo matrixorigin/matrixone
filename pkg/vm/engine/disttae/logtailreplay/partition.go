@@ -270,7 +270,10 @@ func (p *Partition) Truncate(
 
 	state := curState.Copy()
 
-	inst := time.Now()
+	var inst time.Time
+	if collector != nil {
+		inst = time.Now()
+	}
 	if updated := state.truncate(ids, ts); !updated {
 		return
 	}
@@ -289,15 +292,6 @@ func (p *Partition) Truncate(
 			Duration:  time.Since(inst),
 			NewStart:  state.start.ToString(),
 		})
-		// logutil.Info(
-		// 	"partition.state.truncate",
-		// 	zap.String("name", info.Name),
-		// 	zap.Uint64("id", info.ID),
-		// 	zap.String("prev-state", info.PrevState),
-		// 	zap.String("new-state", info.NewState),
-		// 	zap.Duration("duration", info.Duration),
-		// 	zap.String("new-start", info.NewStart),
-		// )
 	}
 
 	return

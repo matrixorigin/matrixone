@@ -925,12 +925,9 @@ func NewPartitionState(
 		start:                     types.MaxTs(),
 		prefetch:                  prefetch,
 	}
-	logutil.Info(
-		"partition.state.created",
-		zap.Uint64("table-id", tid),
-		zap.String("service", service),
-		zap.String("addr", fmt.Sprintf("%p", ps)),
-	)
+	if entry := logutil.GetGlobalLogger().Check(zap.DebugLevel, "partition.state.created"); entry != nil {
+		entry.Write(zap.Uint64("table-id", tid), zap.String("service", service), zap.String("addr", fmt.Sprintf("%p", ps)))
+	}
 	return ps
 }
 
@@ -946,9 +943,11 @@ func (p *PartitionState) recordTruncatedDelete(deleted types.TS) {
 func (p *PartitionState) truncateTombstoneObjects(
 	dbId uint64,
 	tblId uint64,
-	ts types.TS) {
+	ts types.TS,
+	debug bool,
+) {
 
-	var gcLog bytes.Buffer
+	var gcLog strings.Builder
 
 	iter := p.tombstoneObjectDTSIndex.Copy().Iter()
 	defer iter.Release()
@@ -959,7 +958,10 @@ func (p *PartitionState) truncateTombstoneObjects(
 			break
 		}
 
-		gcLog.WriteString(fmt.Sprintf("%s; ", entry.ObjectName().String()))
+		if debug {
+			gcLog.WriteString(entry.ObjectName().String())
+			gcLog.WriteString("; ")
+		}
 
 		p.tombstoneObjectsNameIndex.Delete(entry)
 		p.tombstoneObjectDTSIndex.Delete(entry)
@@ -967,7 +969,7 @@ func (p *PartitionState) truncateTombstoneObjects(
 	}
 
 	if gcLog.Len() > 0 {
-		logutil.Info(
+		logutil.Debug(
 			"partition.state.gc.tombstone.index",
 			zap.String("db.tbl", fmt.Sprintf("%d.%d", dbId, tblId)),
 			zap.String("ts", ts.ToString()),
@@ -981,15 +983,17 @@ func (p *PartitionState) truncate(ids [2]uint64, ts types.TS) (updated bool) {
 		return
 	}
 
-	p.truncateTombstoneObjects(ids[0], ids[1], ts)
+	debug := logutil.GetGlobalLogger().Core().Enabled(zap.DebugLevel)
+	if p.tombstoneObjectDTSIndex.Len() > 0 {
+		p.truncateTombstoneObjects(ids[0], ids[1], ts, debug)
+	}
 
-	gced := false
 	pivot := ObjectIndexByTSEntry{
 		Time:         ts.Next(),
 		ShortObjName: objectio.ObjectNameShort{},
 		IsDelete:     true,
 	}
-	iter := p.dataObjectTSIndex.Copy().Iter()
+	iter := p.dataObjectTSIndex.Iter()
 	ok := iter.Seek(pivot)
 	if !ok {
 		ok = iter.Last()
@@ -1004,77 +1008,69 @@ func (p *PartitionState) truncate(ids [2]uint64, ts types.TS) (updated bool) {
 		if entry.IsDelete {
 			objIDsToDelete[entry.ShortObjName] = struct{}{}
 			p.recordTruncatedDelete(entry.Time)
-			if gced {
-				objectsToDeleteBuilder.WriteString(", ")
+			if debug {
+				if objectsToDeleteBuilder.Len() > 0 {
+					objectsToDeleteBuilder.WriteString(", ")
+				}
+				objectsToDeleteBuilder.WriteString(entry.ShortObjName.ShortString())
 			}
-			objectsToDeleteBuilder.WriteString(entry.ShortObjName.ShortString())
-			gced = true
 		}
 	}
 	iter.Release()
-	objectsToDelete := objectsToDeleteBuilder.String()
-
-	iter = p.dataObjectTSIndex.Copy().Iter()
-	ok = iter.Seek(pivot)
-	if !ok {
-		ok = iter.Last()
-	}
-	for ; ok; ok = iter.Prev() {
-		entry := iter.Item()
-		if entry.Time.GT(&ts) {
-			continue
+	if len(objIDsToDelete) != 0 {
+		iter = p.dataObjectTSIndex.Copy().Iter()
+		ok = iter.Seek(pivot)
+		if !ok {
+			ok = iter.Last()
 		}
-		if _, ok := objIDsToDelete[entry.ShortObjName]; ok {
-			p.dataObjectTSIndex.Delete(entry)
+		for ; ok; ok = iter.Prev() {
+			entry := iter.Item()
+			if entry.Time.GT(&ts) {
+				continue
+			}
+			if _, ok := objIDsToDelete[entry.ShortObjName]; ok {
+				p.dataObjectTSIndex.Delete(entry)
+			}
 		}
+		iter.Release()
 	}
-	iter.Release()
-	if gced {
-		logutil.Info(
+	if objectsToDeleteBuilder.Len() > 0 {
+		logutil.Debug(
 			"partition.state.gc.data.object",
 			zap.String("ts", ts.ToString()),
 			zap.String("db.tbl", fmt.Sprintf("%d.%d", ids[0], ids[1])),
-			zap.String("files", objectsToDelete),
+			zap.String("files", objectsToDeleteBuilder.String()),
 			zap.String("ps", fmt.Sprintf("%p", p)),
 		)
 	}
 
+	// The name index has its own delete timestamps. Check it independently.
+	if p.dataObjectsNameIndex.Len() == 0 {
+		return true
+	}
 	objectsToDeleteBuilder.Reset()
 	objIter := p.dataObjectsNameIndex.Copy().Iter()
 	defer objIter.Release()
-	objGced := false
-	firstCalled := false
-	for {
-		if !firstCalled {
-			if !objIter.First() {
-				break
-			}
-			firstCalled = true
-		} else {
-			if !objIter.Next() {
-				break
-			}
-		}
-
+	for ok := objIter.First(); ok; ok = objIter.Next() {
 		objEntry := objIter.Item()
 
 		if !objEntry.DeleteTime.IsEmpty() && objEntry.DeleteTime.LE(&ts) {
 			p.dataObjectsNameIndex.Delete(objEntry)
 			p.recordTruncatedDelete(objEntry.DeleteTime)
-			if objGced {
-				objectsToDeleteBuilder.WriteString(", ")
+			if debug {
+				if objectsToDeleteBuilder.Len() > 0 {
+					objectsToDeleteBuilder.WriteString(", ")
+				}
+				objectsToDeleteBuilder.WriteString(objEntry.ObjectShortName().ShortString())
 			}
-			objectsToDeleteBuilder.WriteString(objEntry.ObjectShortName().ShortString())
-			objGced = true
 		}
 	}
-	objsToDelete := objectsToDeleteBuilder.String()
-	if objGced {
-		logutil.Info(
+	if objectsToDeleteBuilder.Len() > 0 {
+		logutil.Debug(
 			"partition.state.gc.name.index",
 			zap.String("ts", ts.ToString()),
 			zap.String("db.tbl", fmt.Sprintf("%d.%d", ids[0], ids[1])),
-			zap.String("files", objsToDelete),
+			zap.String("files", objectsToDeleteBuilder.String()),
 			zap.String("ps", fmt.Sprintf("%p", p)),
 		)
 	}

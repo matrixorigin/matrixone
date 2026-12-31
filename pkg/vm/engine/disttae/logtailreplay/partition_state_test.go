@@ -3485,6 +3485,22 @@ func TestCountRows_VisibleAppendableDataObjects(t *testing.T) {
 	})
 }
 
+func TestTruncateChecksNameIndexWithoutTimeIndexDeletes(t *testing.T) {
+	state := NewPartitionState("", true, 42, false)
+	state.UpdateDuration(types.BuildTS(1, 0), types.MaxTs())
+	addObject(state, types.BuildTS(2, 0), types.TS{})
+	id := objectio.NewObjectid()
+	cutoff := types.BuildTS(3, 0)
+	state.dataObjectsNameIndex.Set(objectio.ObjectEntry{
+		ObjectStats: *objectio.NewObjectStatsWithObjectID(&id, false, false, false),
+		CreateTime:  types.BuildTS(2, 0), DeleteTime: cutoff,
+	})
+	state.truncate([2]uint64{1, 42}, cutoff)
+	require.Equal(t, 1, state.dataObjectTSIndex.Len())
+	require.Equal(t, 1, state.dataObjectsNameIndex.Len())
+	require.Equal(t, cutoff.Next(), state.GetStart())
+}
+
 func TestTruncatePreservesRetainedSnapshotCoverage(t *testing.T) {
 	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
 	ids := [2]uint64{1, 42}

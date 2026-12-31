@@ -1236,18 +1236,13 @@ func TestPushClient_DoGCPartitionState(t *testing.T) {
 	state.HandleRowsInsert(ctx, ibat, 0, packer, m)
 	assert.Equal(t, 3, state.ApproxInMemRows())
 	state.UpdateDuration(types.BuildTS(10, 10), types.MaxTs())
-	/*
-		state.HandleDataObjectList(ctx, &api.Entry{
-			EntryType:  api.Entry_Insert,
-			TableName:  "_300_data_meta",
-			DatabaseId: 200,
-			TableId:    300,
-			Bat:        &api.Batch{},
-		}, nil, m)
-	*/
 	c.eng.partitions[[2]uint64{200, 300}] = ps
+	before, _ := state.ContentVersion()
 	c.doGCPartitionState(ctx, c.eng)
-	assert.Equal(t, 3, state.ApproxInMemRows())
+	current := ps.Snapshot()
+	after, _ := current.ContentVersion()
+	assert.Equal(t, before+1, after)
+	assert.Equal(t, 3, current.ApproxInMemRows())
 }
 
 func TestPushClient_LoadAndConsumeLatestCkp(t *testing.T) {
