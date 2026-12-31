@@ -1170,7 +1170,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 				return 0, nil, err
 			}
 			if guardPagination || guardGrouped {
-				if err = builder.guardCorrelatedScalarResults(subID, projects, joinPreds, guardPagination); err != nil {
+				if err = builder.guardCorrelatedScalarResults(subID, subCtx.aggregateTag, projects, joinPreds, guardPagination); err != nil {
 					return 0, nil, err
 				}
 			}
@@ -1193,7 +1193,7 @@ func (builder *QueryBuilder) flattenSubqueryWithConsumer(
 			retExpr.Typ.NotNullable = false // the scalar join can have no matching row
 			if guardPagination || guardGrouped {
 				projects := []*plan.Expr{retExpr}
-				if err = builder.guardCorrelatedScalarResults(subID, projects, joinPreds, guardPagination); err != nil {
+				if err = builder.guardCorrelatedScalarResults(subID, subCtx.aggregateTag, projects, joinPreds, guardPagination); err != nil {
 					return 0, nil, err
 				}
 				retExpr = projects[0]
@@ -4958,7 +4958,7 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 // the computation lazy, but only run it for an actual right-hand row. A NULL
 // aggregate value alone cannot distinguish an absent group from a real one.
 func (builder *QueryBuilder) guardCorrelatedScalarResults(
-	subID int32, results, joinPreds []*plan.Expr, paginated bool,
+	subID, aggregateTag int32, results, joinPreds []*plan.Expr, paginated bool,
 ) error {
 	var marker *plan.Expr
 	for i, result := range results {
@@ -4989,7 +4989,7 @@ func (builder *QueryBuilder) guardCorrelatedScalarResults(
 				marker = GetColExpr(window.WinSpecList[0].Typ, window.BindingTags[0], window.WindowIdx)
 			} else {
 				var err error
-				marker, err = builder.groupedScalarMarker(subID, joinPreds)
+				marker, err = builder.groupedScalarMarker(subID, aggregateTag, joinPreds)
 				if err != nil {
 					return err
 				}
@@ -5010,9 +5010,15 @@ func (builder *QueryBuilder) guardCorrelatedScalarResults(
 	return nil
 }
 
-func (builder *QueryBuilder) groupedScalarMarker(subID int32, joinPreds []*plan.Expr) (*plan.Expr, error) {
-	agg := builder.findAggNodeBelow(subID)
-	if agg == nil || len(agg.BindingTags) < 2 {
+func (builder *QueryBuilder) groupedScalarMarker(subID, aggregateTag int32, joinPreds []*plan.Expr) (*plan.Expr, error) {
+	// HAVING subqueries attach their plans on the right of a join. Follow
+	// the grouped input and verify its identity before exporting a marker.
+	agg := builder.qry.Nodes[subID]
+	for agg.NodeType != plan.Node_AGG && (len(agg.Children) == 1 ||
+		(agg.NodeType == plan.Node_JOIN && len(agg.Children) == 2)) {
+		agg = builder.qry.Nodes[agg.Children[0]]
+	}
+	if agg.NodeType != plan.Node_AGG || len(agg.BindingTags) < 2 || agg.BindingTags[1] != aggregateTag {
 		return nil, moerr.NewInternalError(builder.GetContext(), "missing grouped scalar aggregate")
 	}
 	// An ordinary equality proves that the matching group key is non-NULL.
@@ -5054,7 +5060,6 @@ func (builder *QueryBuilder) groupedScalarMarker(subID int32, joinPreds []*plan.
 		marker = GetColExpr(marker.Typ, project.BindingTags[0], pos)
 	}
 	return marker, nil
-
 }
 
 // rewriteCorrelatedPagination preserves the evaluation boundary of LIMIT and

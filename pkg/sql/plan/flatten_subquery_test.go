@@ -565,6 +565,7 @@ func TestGroupedScalarProjectionGuard(t *testing.T) {
 	}{
 		{"constant", "1", "=", "", true, false},
 		{"fallback with having", "coalesce(sum(n2.N_REGIONKEY), 0)", "=", "having count(*) > 1", true, false},
+		{"fallback with scalar having", "coalesce(sum(n2.N_REGIONKEY), 0)", "=", "having count(*) > (select max(n3.N_REGIONKEY) from nation n3)", true, true},
 		{"nullable equality", "coalesce(max(n2.N_REGIONKEY), 0)", "<=>", "", true, true},
 		{"bare aggregate", "sum(n2.N_REGIONKEY)", "<=>", "", false, false},
 	} {
