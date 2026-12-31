@@ -151,5 +151,41 @@ insert into t_check_commuted values (3,'990101','1999-01-02');
 update t_check_commuted set w='1999-01-02' where id=1;
 select id,v,w from t_check_commuted order by id;
 
+-- An UNKNOWN predicate binds like the corresponding NULL predicate.
+create table t_check_or_unknown (id int primary key, v varchar(64), w varchar(64),
+    constraint ck_or_unknown check ((cast(v as date) = w) or (w is unknown)));
+show create table t_check_or_unknown;
+insert into t_check_or_unknown values (1,'990101','1999-01-01'), (2,null,'1999-01-02'), (3,'990101',null);
+insert into t_check_or_unknown values (4,'990101','1999-01-02');
+update t_check_or_unknown set w='1999-01-02' where id=1;
+select id,v,w from t_check_or_unknown order by id;
+
+create table t_check_or_null (id int primary key, v varchar(64), w varchar(64),
+    constraint ck_or_null check ((cast(v as date) = w) or (w is null)));
+show create table t_check_or_null;
+insert into t_check_or_null values (1,'990101','1999-01-01'), (2,null,'1999-01-02'), (3,'990101',null);
+insert into t_check_or_null values (4,'990101','1999-01-02');
+update t_check_or_null set w='1999-01-02' where id=1;
+select id,v,w from t_check_or_null order by id;
+
+-- AND with a non-NULL guard rejects NULL on the right even when equality is UNKNOWN.
+create table t_check_and_not_unknown (id int primary key, v varchar(64), w varchar(64),
+    constraint ck_and_not_unknown check ((w = cast(v as date)) and (w is not unknown)));
+show create table t_check_and_not_unknown;
+insert into t_check_and_not_unknown values (1,'990101','1999-01-01'), (2,null,'1999-01-02');
+insert into t_check_and_not_unknown values (3,'990101',null);
+insert into t_check_and_not_unknown values (4,'990101','1999-01-02');
+update t_check_and_not_unknown set w='1999-01-02' where id=1;
+select id,v,w from t_check_and_not_unknown order by id;
+
+create table t_check_and_not_null (id int primary key, v varchar(64), w varchar(64),
+    constraint ck_and_not_null check ((w = cast(v as date)) and (w is not null)));
+show create table t_check_and_not_null;
+insert into t_check_and_not_null values (1,'990101','1999-01-01'), (2,null,'1999-01-02');
+insert into t_check_and_not_null values (3,'990101',null);
+insert into t_check_and_not_null values (4,'990101','1999-01-02');
+update t_check_and_not_null set w='1999-01-02' where id=1;
+select id,v,w from t_check_and_not_null order by id;
+
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;

@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -184,6 +185,100 @@ func TestPublicDateCastReplayMixedCheckUnproved(t *testing.T) {
 	changed := proto.Clone(current).(*plan.TableDef)
 	changed.Checks[0].Check.GetF().Args[1].GetF().Args[0].GetCol().ColPos = 1
 	requirePublicDateReplayRejection(t, ctx, changed, "CHECK constraint ck")
+}
+
+func TestPublicDateCastReplayMixedCheckUnknown(t *testing.T) {
+	const ddl = "create table t (id int primary key,v varchar(64),w varchar(64),constraint ck check (%s))"
+	for _, cmp := range []struct {
+		name, sql string
+		explicit  int
+	}{
+		{"left", "cast(v as date) = w", 0},
+		{"right", "w = cast(v as date)", 1},
+	} {
+		for _, tc := range []struct{ name, unknown, null string }{
+			{"or_unknown", "or (w is unknown)", "or (w is null)"},
+			{"and_not_unknown", "and (w is not unknown)", "and (w is not null)"},
+		} {
+			t.Run(cmp.name+"/"+tc.name, func(t *testing.T) {
+				ctx := newTestCompiler(t, false)
+				control := tableDumpDDLCreate(t, ctx, fmt.Sprintf(ddl, "("+cmp.sql+") "+tc.null))
+				subject := tableDumpDDLCreate(t, ctx, fmt.Sprintf(ddl, "("+cmp.sql+") "+tc.unknown))
+				require.Len(t, subject.Checks, 1)
+				require.Len(t, control.Checks, 1)
+				saved := subject.Checks[0]
+				require.Contains(t, strings.ToLower(saved.OriginSql), "unknown")
+				require.True(t, sameTableDumpBoundExpression(control.Checks[0].Check, saved.Check))
+				logical := saved.Check.GetF().GetArgs()
+				require.Len(t, logical, 2)
+				operands := logical[0].GetF().GetArgs()
+				require.Len(t, operands, 2)
+				explicit, implicit := operands[cmp.explicit], operands[1-cmp.explicit]
+				require.True(t, isTextDateCast(explicit, function.CompactDateCastOverload))
+				require.True(t, explicit.GetF().GetSyntaxExplicitCast())
+				require.EqualValues(t, 1, explicit.GetF().Args[0].GetCol().GetColPos())
+				require.True(t, isTextDateCast(implicit, 0))
+				require.False(t, implicit.GetF().GetSyntaxExplicitCast())
+				require.EqualValues(t, 2, implicit.GetF().Args[0].GetCol().GetColPos())
+				for _, candidate := range []struct {
+					name string
+					def  *plan.TableDef
+				}{{"null", control}, {"unknown", subject}} {
+					snapshot := proto.Clone(candidate.def).(*plan.TableDef)
+					for _, entry := range []struct {
+						name        string
+						withContext bool
+					}{{"with_context", true}, {"direct", false}} {
+						t.Run(candidate.name+"/"+entry.name, func(t *testing.T) {
+							rebuilt := publicDateReplayRoundTrip(t, ctx, candidate.def, entry.withContext)
+							require.Len(t, rebuilt.Checks, 1)
+							require.Equal(t, saved.Name, rebuilt.Checks[0].Name)
+							require.True(t, sameTableDumpBoundExpression(saved.Check, rebuilt.Checks[0].Check))
+							require.True(t, proto.Equal(snapshot, candidate.def))
+						})
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPublicDateCastReplayMixedCheckUnknownUnproved(t *testing.T) {
+	const ddl = "create table t (id int primary key,v varchar(64),w varchar(64),constraint ck check (%s))"
+	const mixed = "(cast(v as date) = w) or (w is unknown)"
+	ctx := newTestCompiler(t, false)
+	current := tableDumpDDLCreate(t, ctx, fmt.Sprintf(ddl, mixed))
+	missing := proto.Clone(current).(*plan.TableDef)
+	missing.Checks[0].Check = nil
+	requirePublicDateReplayRejection(t, ctx, missing, "CHECK constraint ck")
+	changed := proto.Clone(current).(*plan.TableDef)
+	comparison := changed.Checks[0].Check.GetF().Args[0]
+	comparison.GetF().Args[1].GetF().Args[0].GetCol().ColPos = 1
+	requirePublicDateReplayRejection(t, ctx, changed, "CHECK constraint ck")
+
+	binding := ctx.GetContext()
+	ctx.SetContext(context.WithValue(binding, dateCastBindingKey{}, dateCastBinding{legacy: true}))
+	legacy := tableDumpDDLCreate(t, ctx, fmt.Sprintf(ddl, mixed))
+	ctx.SetContext(binding)
+	cast := legacy.Checks[0].Check.GetF().Args[0].GetF().Args[0]
+	require.True(t, isTextDateCast(cast, 0))
+	requirePublicDateReplayRejection(t, ctx, legacy, "CHECK constraint ck")
+	cast.GetF().SyntaxExplicitCast = false
+	requirePublicDateReplayRejection(t, ctx, legacy, "CHECK constraint ck")
+
+	for _, expression := range []string{
+		"(cast(v as date) = w) or (abs(id) is unknown)",
+		"(cast(v as date) = w) and (@@session.time_zone is not unknown)",
+		"(cast(v as date) = w) or (abs(id) is unknown) or (cast(w as date) is null)",
+	} {
+		t.Run(expression, func(t *testing.T) {
+			stmt, ast, _, err := parseTableDumpExpression(binding, expression, "")
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = rebindPublicDateCheck(binding, current, ast)
+			require.ErrorContains(t, err, "session-independent DATE comparisons")
+		})
+	}
 }
 
 func requirePublicDateReplayRejection(t *testing.T, ctx CompilerContext, def *plan.TableDef, owner string) {
