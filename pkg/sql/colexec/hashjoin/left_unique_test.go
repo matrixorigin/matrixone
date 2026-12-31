@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -33,7 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// leftUniqueCase is a LEFT or left SINGLE join on distinct build keys
+// leftUniqueCase is a LEFT, FULL or left SINGLE join on distinct build keys
 // without another condition. Probe: key BIGINT, s VARCHAR, n INT, c BIGINT
 // constant. Build: key BIGINT (distinct), s VARCHAR, n BIGINT, c BIGINT
 // constant. The output has every column of both sides.
@@ -111,6 +112,7 @@ func leftUniqueBatches(t *testing.T, rng *rand.Rand, c leftUniqueCase, proc *pro
 		bat.SetRowCount(n)
 		build = append(build, bat)
 	}
+	matched := make([]bool, nBuild)
 	for b, n := range c.probeRows {
 		k, s, v := make([]int64, n), make([]string, n), make([]int32, n)
 		var kNulls, sNulls []uint64
@@ -132,6 +134,7 @@ func leftUniqueBatches(t *testing.T, rng *rand.Rand, c leftUniqueCase, proc *pro
 			v[i] = int32(b*100000 + i)
 			line := fmt.Sprintf("%s|%s|%d|%d|", leftUniqueKeyText(k[i], keyNull), leftUniqueText(s[i], sNull), v[i], 11+b)
 			if row, ok := byKey[k[i]]; ok && !keyNull {
+				matched[k[i]] = true
 				line += fmt.Sprintf("%s|%s|%d", leftUniqueText(row.s, row.sNil), leftUniqueKeyText(row.n, row.nNil), -7-leftUniqueBuildBatch(c.buildRows, row.n/3))
 			} else {
 				line += "NULL|NULL|NULL"
@@ -147,6 +150,16 @@ func leftUniqueBatches(t *testing.T, rng *rand.Rand, c leftUniqueCase, proc *pro
 		require.NoError(t, err)
 		bat.SetRowCount(n)
 		probe = append(probe, bat)
+	}
+	if c.join == plan.Node_OUTER {
+		for at, key := range keys {
+			if matched[key] {
+				continue
+			}
+			row := byKey[int64(key)]
+			want = append(want, fmt.Sprintf("NULL|NULL|NULL|NULL|%s|%s|%d",
+				leftUniqueText(row.s, row.sNil), leftUniqueKeyText(row.n, row.nNil), -7-leftUniqueBuildBatch(c.buildRows, int64(at))))
+		}
 	}
 	return probe, build, want
 }
@@ -284,18 +297,26 @@ func runLeftUniqueCase(t *testing.T, c leftUniqueCase) {
 	if limit == 0 {
 		limit = colexec.DefaultBatchSize
 	}
-	require.Equal(t, leftUniqueBatchSizes(c.probeRows, limit), sizes)
+	expected := leftUniqueBatchSizes(c.probeRows, limit)
+	if c.join == plan.Node_OUTER {
+		unmatched := len(want)
+		for _, n := range c.probeRows {
+			unmatched -= n
+		}
+		expected = append(expected, leftUniqueBatchSizes([]int{unmatched}, limit)...)
+	}
+	require.Equal(t, expected, sizes)
 }
 
-// A LEFT join and a left SINGLE join on distinct build keys give one output
+// LEFT, FULL and left SINGLE joins on distinct build keys give one output
 // row per probe row, in probe order, with NULLs for a row without a match,
-// cut into result batches as the row path cuts them. The cases cover no,
+// followed for FULL by unmatched build rows. The cases cover no,
 // some and all rows matched, NULL keys, NULL build values, constant columns
 // on both sides, long strings, builds over several batches, small result
 // batches, a probe batch continued over several calls and a spilled build.
 func TestHashJoinLeftUniqueOutput(t *testing.T) {
-	cases := make([]leftUniqueCase, 0, 28)
-	for _, join := range []plan.Node_JoinType{plan.Node_LEFT, plan.Node_SINGLE} {
+	cases := make([]leftUniqueCase, 0, 42)
+	for _, join := range []plan.Node_JoinType{plan.Node_LEFT, plan.Node_SINGLE, plan.Node_OUTER} {
 		for _, match := range []float64{0, 0.5, 1} {
 			cases = append(cases,
 				leftUniqueCase{join: join, probeRows: []int{300, 1}, buildRows: []int{200}, matchRate: match},
@@ -423,6 +444,8 @@ func TestHashJoinLeftUniqueEligibility(t *testing.T) {
 		want  bool
 	}{
 		{plan.Node_LEFT, false, cols, true},
+		{plan.Node_OUTER, true, cols, true},
+		{plan.Node_OUTER, false, cols, true},
 		{plan.Node_SINGLE, false, cols, true},
 		{plan.Node_LEFT, true, cols, false},
 		{plan.Node_SINGLE, true, cols, false},
@@ -603,4 +626,23 @@ func TestHashJoinLeftUniqueProbeStrings(t *testing.T) {
 		require.False(t, seen[off], "row %d shares a payload", i)
 		seen[off] = true
 	}
+}
+
+// Even a count-only FULL join must not emit matched build rows again.
+func TestFullUniqueMarksOnlyConsumedRows(t *testing.T) {
+	arg := &HashJoin{JoinType: plan.Node_OUTER, IsRightJoin: true}
+	require.True(t, leftUniqueJoin(arg))
+	require.False(t, arg.NeedBuildBatches())
+	ctr := &arg.ctr
+	ctr.probeTrackBuildMatches = arg.EmitUnmatchedBuild()
+	ctr.rightRowsMatched = new(bitmap.Bitmap)
+	require.NoError(t, ctr.rightRowsMatched.InitWithSize(4, bitmapTestMP))
+	defer ctr.rightRowsMatched.Free()
+	// Skip the prior and next slices, a miss, and a NULL with a stale ID.
+	ctr.vs = []uint64{1, 2, 0, 3, 2, 4}
+	ctr.zvs = []int64{1, 1, 1, 0, 1, 1}
+	ctr.vsIdx = 1
+	require.NoError(t, ctr.appendLeftUniqueChunk(arg, bitmapTestMP, 4))
+	require.Equal(t, 1, int(ctr.rightRowsMatched.Count()))
+	require.True(t, ctr.rightRowsMatched.Contains(1))
 }

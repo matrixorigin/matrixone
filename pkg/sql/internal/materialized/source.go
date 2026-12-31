@@ -391,6 +391,38 @@ func (s *Source) ReaderMP() *mpool.MPool {
 	return s.mp
 }
 
+// ProvesAllNull checks a completed in-memory column without copying or
+// advancing the reader. A spill or an incomplete result proves nothing.
+func (s *Source) ProvesAllNull(col int32, oid types.T) bool {
+	n, ok := s.CountNonNull(col, oid)
+	return ok && n == 0
+}
+
+// CountNonNull counts non-NULL values in a completed in-memory column without
+// copying or advancing the reader. A spill or incomplete result returns ok=false.
+func (s *Source) CountNonNull(col int32, oid types.T) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.active || !s.done || s.err != nil || s.spillBatchCount != 0 || col < 0 {
+		return 0, false
+	}
+	nonNull := 0
+	for _, b := range s.batches {
+		if b.RowCount() == 0 {
+			continue
+		}
+		if int(col) >= len(b.Vecs) {
+			return 0, false
+		}
+		v := b.Vecs[col]
+		if v == nil || v.GetType().Oid != oid || v.Length() != b.RowCount() {
+			return 0, false
+		}
+		nonNull += b.RowCount() - v.NullCount()
+	}
+	return nonNull, true
+}
+
 // HasRecord reports whether Next can read the requested logical record
 // without waiting for the producer. One producer batch can publish multiple
 // spilled records, so callers must not count Append calls as reader positions.

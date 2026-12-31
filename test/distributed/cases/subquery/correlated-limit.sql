@@ -259,4 +259,20 @@ insert into batches select p.id,
 from parent_t p;
 select id, tag from batches order by id;
 
+-- Issue #36569: an unmatched key must not evaluate COSH(1000).
+create table scalar_outer (id int primary key);
+insert into scalar_outer values (1),(2);
+create table scalar_inner (id int primary key, b double);
+insert into scalar_inner values (1,0),(3,1000);
+select s.id from scalar_outer s
+where (select cosh(b) from scalar_inner r where r.id=s.id limit 1)=1;
+select s.id from scalar_outer s
+where case when (select cosh(b) from scalar_inner r where r.id=s.id limit 1)=1
+           then 1 else 0 end=1;
+select s.id, (select cosh(b) from scalar_inner r where r.id=s.id limit 1) as v
+from scalar_outer s order by s.id;
+delete from scalar_inner where id=3;
+select s.id from scalar_outer s
+where (select cosh(b) from scalar_inner r where r.id=s.id limit 1)=1;
+
 drop database correlated_limit;
