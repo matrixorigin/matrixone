@@ -198,10 +198,34 @@ func (l *TableLoader) Load(
 	entry := c.newCheckpointTable(db, id, table.schema, &txnbase.TxnMVCCNode{
 		Start: checkpointCatalogTS, Prepare: checkpointCatalogTS, End: checkpointCatalogTS,
 	})
+	// Leave out the objects that GCByTS has removed from the other tables. The
+	// checkpoints can have the drop of an object apart from its creation.
+	gcTS := c.GetGCTS()
+	var gone map[objectio.ObjectId]struct{}
 	if err = l.Objects(ctx, id, func(objectType int8, stats objectio.ObjectStats, create, drop types.TS) {
-		c.replayObject(entry, objectType, stats, create, drop)
+		object := *stats.ObjectName().ObjectId()
+		if _, ok := gone[object]; ok {
+			return
+		}
+		if drop.IsEmpty() || drop.GE(&gcTS) {
+			c.replayObject(entry, objectType, stats, create, drop)
+			return
+		}
+		if gone == nil {
+			gone = make(map[objectio.ObjectId]struct{})
+		}
+		gone[object] = struct{}{}
 	}); err != nil {
 		return nil, err
+	}
+	for object := range gone {
+		for _, isTombstone := range []bool{false, true} {
+			if created, err := entry.GetObjectByID(&object, isTombstone); err == nil {
+				if err = entry.RemoveEntry(created); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	floor := txn.GetStartTS()
 	entry.floor.Store(&floor)

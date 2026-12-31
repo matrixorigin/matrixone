@@ -184,6 +184,35 @@ An incomplete producer calls `Complete(true)` to switch the domain to PASS.
 Producers discard pending hashes on PASS or after close. Repeated completion
 does no work.
 
+### Sizing a small, selective Bloom filter
+
+At ten bits per key, about 1% of absent keys can pass the Bloom filter.
+When the build covers less than 0.5% of the estimated distinct probe
+keys, false positives can outnumber true matches. Each extra candidate
+can cost the reader a row copy and the join another lookup.
+
+[PR #36945](https://github.com/matrixorigin/matrixone/pull/36945) lets
+the last producer retain more active blocks in this case. The build must
+have at most 65,536 rows and no planned bitmap trial. For sizing only,
+`LocalDomainSource.Complete` adds a quarter of the observed row count,
+rounded down, to the argument of `Shrink`. This targets 12.5 bits per key
+when the existing allocation permits it. The profitability check still
+uses the actual build count and the resulting false-positive rate.
+
+Block counts round up to powers of two. The larger target may round to
+the same size, as in TPC-H Q17, where both 20,031 and 25,038 fit in
+32 KiB. When the target crosses a boundary, the filter can retain twice
+as many active blocks, up to 128 KiB. Probes can touch more cache lines.
+The backing array and peak reservation stay unchanged.
+`TestLocalDomainSelectiveFilterFit` covers the thresholds, bitmap trials
+and the original allocation limit.
+
+In the single-CN SF100 comparison, Q19 was the only query with a change
+in active bytes. Its 48,185 build keys used 128 KiB instead of 64 KiB.
+Of 600,037,902 probes, 1,606,166 passed, down from 6,621,171. The exact
+join still checks every candidate. Mean Q19 time across four paired
+starts fell from 257.35 to 228.92 ms.
+
 ### Probing repeated join keys
 
 On the Bloom path, `LocalDomainProbe.Test` calls
