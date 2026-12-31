@@ -164,13 +164,19 @@ The choice is made when a connection is opened:
 There is no fallback from TLS to plain. If the handshake fails, the connection
 fails.
 
-### Certificate renewal
+### Certificate files
 
-A service reads its files again when they change, and uses them for the next
-connection. A renewal needs no restart. If the new files cannot be loaded, it
-logs an error and keeps the old ones. Open connections are not interrupted.
+A service reads its files once, when it starts. It does not start if they cannot
+be loaded. Changed files are used after the next restart. The same applies to
+`trusted-networks`.
 
-`trusted-networks` is read only at startup.
+At startup the service logs `certificate loaded` with the subject, the issuer and
+the end date. If fewer than 30 days remain, it also logs a warning.
+
+Files that change during a run could be read again without a restart. This is not
+done, because certificates with a lifetime of a year or more change rarely, and
+upgrades restart the services anyway. A restart also shows clearly which files a
+service uses.
 
 ## Changing a running cluster
 
@@ -215,8 +221,10 @@ does not connect to a log node or TN without them.
 - **The log service can be a client of the TN.** Its data sync module, if used,
   opens plain transaction connections. The addresses of the log nodes must then
   be trusted.
-- **There is no revocation list.** Use short lifetimes. If a key is stolen, replace
-  the CA as described in [Replacing the CA](#replacing-the-ca).
+- **There is no revocation list.** If a key is stolen, replace the CA as described in
+  [Replacing the CA](#replacing-the-ca).
+- **A renewed certificate needs a restart.** Certificates with a short lifetime, such
+  as days or weeks, are therefore not practical.
 - **TLS says which role a node has, not what it may do.** A CN with a valid
   certificate can do everything that a CN can do today.
 
@@ -277,8 +285,10 @@ If the section is missing, none of this code runs for a connection.
    client usage, and a CN certificate used by a server.
 3. A client that connects and sends nothing does not block other clients, and is
    closed after the time limit.
-4. Files that change: new certificate, a planned change of the CA, and files that
-   do not match.
+4. Files: a running service keeps what it read at startup, and a service with bad
+   files does not start. In a planned change of the CA, nodes before and after each
+   restart connect in both directions, and at the end the old certificates are
+   refused.
 5. A cluster in which the TN and the log service trust no address: DDL, writes,
    reads and locks work, a proxy finds HAKeeper through a discovery address, and
    the ports of the TN and the log service close plain connections.
@@ -404,8 +414,8 @@ spec:
   commonName: mo-cn
   dnsNames: ["cn.matrixone.internal"]
   usages: ["digital signature", "server auth", "client auth"]
-  duration: 2160h    # 90 days
-  renewBefore: 720h  # 30 days
+  duration: 17520h    # 2 years
+  renewBefore: 8760h  # 1 year
   privateKey:
     algorithm: ECDSA
     size: 256
@@ -417,8 +427,13 @@ spec:
 
 Create a `Certificate` in the same way for the TN, the log nodes and the proxies,
 each with its own DNS name.
-Mount the secret as a directory, for example at `/etc/mo/tls`, and not with
-`subPath`, because such mounts are not updated. The files are:
+
+cert-manager replaces the certificate after one year. The pods use the new one
+after their next restart, so **restart all pods at least once in the following
+year**, for example with an upgrade. The default lifetime of cert-manager, 90 days,
+is too short for this. The CA must be valid for longer than the certificates.
+
+Mount the secret, for example at `/etc/mo/tls`. The files are:
 
 ```toml
 [cn.security]
@@ -439,46 +454,51 @@ can get these names from it can connect to the TN.
 
 ### Renewal
 
-Issue a new certificate before the old one expires, and replace the files. A
-restart is not needed: the next connection uses the new files. Write the new files
-next to the old ones and rename them, so that no half-written file is read.
+A service reads its files only when it starts. So issue a new certificate, replace
+the files and restart the service **before the old certificate expires**. An
+upgrade is a good time for this. Restart the nodes one after the other. The TN
+interrupts commits for a short time, as at any restart.
 
 ```bash
 openssl x509 -in /etc/mo/tls/cn.crt -noout -subject -enddate
 ```
+
+This shows the file. The line `certificate loaded` in the log of the service shows
+what the service uses.
 
 An expired certificate does not interrupt open connections, but new ones fail.
 Monitor the end date.
 
 ### Replacing the CA
 
-`ca-file` can contain several CAs. This makes a planned change possible without a
-restart. After a theft, restarts are needed.
-
-**Planned**, before the CA expires. Finish each step on all nodes before the next:
+**Planned**, before the CA expires. `ca-file` can contain several CAs, so nodes with
+old and new files can work together during the change. In each step, replace the
+files and restart all services, one after the other:
 
 1. Create the new CA. Put both CA certificates into `ca-file`:
    `cat ca-new.crt ca-old.crt > ca.crt`.
-2. Issue new certificates from the new CA and replace the files. This step is
-   complete when the following command succeeds on every node, with its own
-   certificate:
+2. Issue new certificates from the new CA for all nodes.
+3. Remove the old CA from `ca-file`.
 
-   ```bash
-   openssl verify -CAfile ca-new.crt cn.crt
-   ```
-3. Remove the old CA from `ca-file`. The change is now complete: no new connection
-   can use an old certificate. Open connections continue, and this is safe because
-   no key was stolen.
+A step is complete when **every service has restarted with the new files**. A
+service with bad files does not start, so the step is not complete until this is
+fixed. Do not begin the next step before that. After step 2, also check that the
+last `certificate loaded` line of each service has the new `issuer`. Give the new
+CA another name (`CN`) than the old one, so that they can be told apart.
+
+Each step restarts the TN once, which interrupts commits for a short time. To save
+restarts, combine the steps with upgrades.
 
 **After a theft** of `ca.key` or the key of a node, speed is more important than
 availability:
 
 1. Create a new CA, and issue new certificates for all nodes.
-2. Replace all files, with only the new CA in `ca-file`. Until this is done on all
-   nodes, new connections between old and new nodes fail.
-3. Restart the TN and all log nodes. Only this closes connections that were opened
-   with an old certificate. The change is complete when all of them have
-   restarted. The cluster is not available during this time.
+2. Replace all files, with only the new CA in `ca-file`.
+3. Restart all services. The old certificates are refused by each service that has
+   restarted. Until all have restarted, connections between old and new ones fail,
+   so the cluster is not available during this time.
+
+The change is complete when all services have restarted.
 
 ### If a connection fails
 
@@ -488,7 +508,7 @@ The reason is in the log of one of the two nodes:
 |---|---|
 | `certificate signed by unknown authority` | `ca-file` is not the CA of the other node |
 | `certificate is valid for ..., not tn.matrixone.internal` (or `log`) | wrong DNS name, or the address belongs to another kind of node |
-| `certificate has expired or is not yet valid` | expired, or the clock of a node is wrong |
+| `certificate has expired or is not yet valid` | expired, renewed without a restart, or the clock of a node is wrong |
 | `incompatible key usage` | `serverAuth` or `clientAuth` is missing |
 | `first record does not look like a TLS handshake` | the TN or log node has no certificate files, or an old version |
 | `bad certificate` (on the client) | the server refused the certificate; its log has the reason |
