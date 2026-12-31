@@ -63,26 +63,28 @@ func TestAlterLineageGCTenantReads(t *testing.T) {
 	sys, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 	require.NoError(t, err)
 	defer sys.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
+
+	// Tenant DDL can dominate the runtime under -race. Bound each statement
+	// separately so setup cannot consume a GC pass's deadline.
+	execDDL := func(db *sql.DB, stmt string) error {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		_, err := db.ExecContext(ctx, stmt)
+		return err
+	}
 
 	// Round-robin IDs would put all four tenants in each of four batches.
 	const tenants, pairs = 4, 1024
 	for i := range tenants {
-		_, err := sys.ExecContext(ctx, fmt.Sprintf("create account gc%d admin_name 'admin' identified by '111'", i))
-		require.NoError(t, err)
+		err := execDDL(sys, fmt.Sprintf("create account gc%d admin_name 'admin' identified by '111'", i))
+		require.NoError(t, err, "create account gc%d", i)
 	}
-	counter := &lineageGCReadCounter{SQLExecutor: cn.RawService().(cnservice.Service).GetSQLExecutor()}
-	for _, protected := range []bool{false, true} {
-		if protected {
-			for i := range tenants {
-				db, err := sql.Open("mysql", fmt.Sprintf("gc%d#admin#accountadmin:111@tcp(127.0.0.1:%d)/", i, port))
-				require.NoError(t, err)
-				_, err = db.ExecContext(ctx, fmt.Sprintf("create snapshot gc_snap_%d for account", i))
-				db.Close()
-				require.NoError(t, err)
-			}
-		}
+
+	checkGC := func(wantReads, wantRemaining int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		counter := &lineageGCReadCounter{SQLExecutor: cn.RawService().(cnservice.Service).GetSQLExecutor()}
 		var metadata, snapshots []string
 		ts := time.Now().UnixNano()
 		for i := range pairs {
@@ -101,16 +103,20 @@ func TestAlterLineageGCTenantReads(t *testing.T) {
 			res.Close()
 			require.NoError(t, err)
 		}
-		counter.reads = 0
 		require.NoError(t, compile.DataBranchLineageGCExecutor(counter)(ctx, nil))
 		var remaining int
 		require.NoError(t, sys.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_branch_metadata").Scan(&remaining))
-		if protected {
-			require.Equal(t, tenants, counter.reads)
-			require.Equal(t, pairs, remaining)
-		} else {
-			require.Equal(t, 2*tenants, counter.reads) // discovery and locked recheck
-			require.Zero(t, remaining)
-		}
+		require.Equal(t, wantReads, counter.reads)
+		require.Equal(t, wantRemaining, remaining)
 	}
+
+	checkGC(2*tenants, 0) // Discovery and locked recheck.
+	for i := range tenants {
+		db, err := sql.Open("mysql", fmt.Sprintf("gc%d#admin#accountadmin:111@tcp(127.0.0.1:%d)/", i, port))
+		require.NoError(t, err)
+		err = execDDL(db, fmt.Sprintf("create snapshot gc_snap_%d for account", i))
+		db.Close()
+		require.NoError(t, err, "create snapshot for gc%d", i)
+	}
+	checkGC(tenants, pairs) // Discovery finds every pair protected.
 }
