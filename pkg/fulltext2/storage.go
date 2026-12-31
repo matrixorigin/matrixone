@@ -573,6 +573,7 @@ func LoadFromStorage(sqlproc *sqlexec.SqlProcess, cfg TableConfig, id string) (*
 		return nil, err
 	}
 	m.Recency = recency
+	m.isStoredBase = true
 	return m, nil
 }
 
