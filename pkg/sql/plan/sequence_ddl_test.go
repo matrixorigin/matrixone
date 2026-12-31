@@ -19,6 +19,9 @@ import (
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -171,5 +174,69 @@ func TestRenameSequenceReferencesSampleHeadings(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRenameSequenceReferencesPreservesSamplePercent(t *testing.T) {
+	ctx := context.Background()
+	payload, err := json.Marshal(ViewData{
+		Stmt:            "create view v as select sample(i, nextval('s'), 0.04 percent) from t",
+		DefaultDatabase: "db",
+	})
+	require.NoError(t, err)
+	def := &planpb.TableDef{
+		ViewSql: &planpb.ViewDef{View: string(payload)},
+		Cols:    []*planpb.ColDef{{Name: "i"}, {Name: "nextval(s)"}},
+	}
+	changed, err := RenameSequenceReferences(ctx, def, 1, func(name string) bool { return name == "s" }, "renamed")
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	var data ViewData
+	require.NoError(t, json.Unmarshal([]byte(def.ViewSql.View), &data))
+	for _, sql := range []string{data.Stmt, data.Definition} {
+		require.Contains(t, sql, "nextval('renamed')")
+		require.Contains(t, sql, "0.04 percent")
+		statements, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, sql, 1, "")
+		require.NoError(t, err)
+		require.Len(t, statements, 1)
+		var query tree.SelectStatement
+		switch stmt := statements[0].(type) {
+		case *tree.CreateView:
+			query = stmt.AsSource.Select
+			require.Equal(t, tree.IdentifierList{"i", "nextval(s)"}, stmt.ColNames)
+		case *tree.Select:
+			query = stmt.Select
+			clause := viewTopLevelSelectClause(query)
+			require.NotNil(t, clause)
+			require.Equal(t, tree.IdentifierList{"i", "nextval(s)"}, sequenceProjectionHeadings(clause.Exprs))
+		default:
+			t.Fatalf("unexpected stored view definition statement %T", stmt)
+		}
+		percentages := make([]float64, 0, 1)
+		collect := func(nested tree.SelectStatement) {
+			clause := viewTopLevelSelectClause(nested)
+			if clause == nil {
+				return
+			}
+			for _, expr := range clause.Exprs {
+				sample, ok := expr.Expr.(*tree.SampleExpr)
+				if !ok {
+					continue
+				}
+				isRows, _, _, percent := sample.GetSampleDetail()
+				if !isRows {
+					percentages = append(percentages, percent)
+				}
+			}
+		}
+		collect(query)
+		tree.VisitQueryAliases(query, func(nested tree.SelectStatement, _ *tree.AliasClause) {
+			collect(nested)
+		})
+		require.Equal(t, []float64{0.04}, percentages)
+		for _, stmt := range statements {
+			stmt.Free()
+		}
 	}
 }
