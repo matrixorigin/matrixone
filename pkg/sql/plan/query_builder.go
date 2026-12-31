@@ -3831,7 +3831,14 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		}
 		childProjList := builder.qry.Nodes[node.Children[0]].ProjectList
 		selectorOutputPos := [3]int32{-1, -1, -1}
-		for i, globalRef := range childRemapping.localToGlobal {
+		hasHiddenKey := node.PreInsertCtx.CompPkeyExpr != nil || node.PreInsertCtx.ClusterByExpr != nil
+		oldUpdateTrailingRowID := node.PreInsertCtx.IsOldUpdate && hasHiddenKey && len(childRemapping.localToGlobal) > 0
+		inputLimit := len(childRemapping.localToGlobal)
+		if oldUpdateTrailingRowID {
+			inputLimit--
+		}
+		for i := 0; i < inputLimit; i++ {
+			globalRef := childRemapping.localToGlobal[i]
 			if colRefCnt[globalRef] == 0 {
 				continue
 			}
@@ -3868,6 +3875,14 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			remapping.addColRef(globalRef)
 
 			node.ProjectList = append(node.ProjectList, GetColExpr(node.PreInsertCtx.ClusterByExpr.Typ, -1, 0))
+		}
+		if oldUpdateTrailingRowID {
+			lastIdx := len(childRemapping.localToGlobal) - 1
+			rowIDRef := childRemapping.localToGlobal[lastIdx]
+			if colRefCnt[rowIDRef] > 0 {
+				remapping.addColRef(rowIDRef)
+				node.ProjectList = append(node.ProjectList, plan.NewColExpr(childProjList[lastIdx].Typ, 0, int32(lastIdx), builder.nameByColRef[rowIDRef]))
+			}
 		}
 		if node.PreInsertCtx.TrackAutoIncrementGenerated || node.PreInsertCtx.TrackOdkuResult {
 			markerRef := [2]int32{
