@@ -97,5 +97,22 @@ insert into date_default_variables values (2, default, default, default);
 select * from date_default_variables order by id;
 set session time_zone = @saved_time_zone;
 
+-- Folded defaults preserve the destination column type.
+create table t_dt_out (id int primary key, d datetime default (cast('990101' as date)));
+show create table t_dt_out;
+insert into t_dt_out(id) values(1);
+insert into t_dt_out values(2, default);
+select id,d from t_dt_out order by id;
+create table t_int_out (id int primary key, d int default (cast('990101' as date)));
+show create table t_int_out;
+insert into t_int_out(id) values(1);
+insert into t_int_out values(2, default);
+select id,d from t_int_out order by id;
+create table t_char_out (id int primary key, d char(20) default (cast('990101' as date)));
+show create table t_char_out;
+insert into t_char_out(id) values(1);
+insert into t_char_out values(2, default);
+select id,d from t_char_out order by id;
+
 set session sql_mode = @saved_sql_mode;
 drop database compact_date_cast;

@@ -76,6 +76,13 @@ func TestPublicDateCastReplayCurrent(t *testing.T) {
 	}{
 		{"direct compact", "create table t (id int primary key,d date default (cast(' 990101 ' as date)))", false},
 		{"direct ordinary", "create table t (id int primary key,d date default (cast('19990101' as date)))", false},
+		{"varchar compact target", "create table t (id int primary key,d varchar(20) default (cast('990101' as date)))", false},
+		{"datetime compact target", "create table t (id int primary key,d datetime default (cast('990101' as date)))", true},
+		{"int compact target", "create table t (id int primary key,d int default (cast('990101' as date)))", true},
+		{"char compact target", "create table t (id int primary key,d char(20) default (cast('990101' as date)))", true},
+		{"datetime ordinary target", "create table t (id int primary key,d datetime default (cast('19990101' as date)))", false},
+		{"int ordinary target", "create table t (id int primary key,d int default (cast('19990101' as date)))", false},
+		{"char ordinary target", "create table t (id int primary key,d char(20) default (cast('19990101' as date)))", false},
 		{"direct invalid", "create table t (id int primary key,d date default (cast('010229' as date)))", false},
 		{"literal text", "create table t (id int primary key,d varchar(60) default 'cast(''990101'' as date)')", false},
 		{"varchar coerced integer", "create table t (id int primary key,d varchar(20) default (cast(990101 as date)))", false},
@@ -140,6 +147,9 @@ func TestPublicDateCastReplayLegacyBinding(t *testing.T) {
 		{"variable sibling", "create table t (d varchar(64) default (concat(@@time_zone,cast('990101' as date))))", "default for column d"},
 		{"nested compact zero", "create table t (d date default (cast(concat('00','0000') as date)))", "default for column d"},
 		{"mixed defaults", "create table t (p date default (cast('1999-01-01' as date)), d date default (cast('990101' as date)))", "default for column d"},
+		{"datetime compact target", "create table t (d datetime default (cast('990101' as date)))", "default for column d"},
+		{"int compact target", "create table t (d int default (cast('990101' as date)))", "default for column d"},
+		{"char compact target", "create table t (d char(20) default (cast('990101' as date)))", "default for column d"},
 		{"zero default", "create table t (d date default (cast('000000' as date)))", "default for column d"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
