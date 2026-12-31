@@ -314,6 +314,25 @@ func (p *LocalDomainProbe) Stats() LocalDomainBitmapStats {
 // WantsRowsRead reports whether Test uses its argument read.
 func (p *LocalDomainProbe) WantsRowsRead() bool { return !p.bloomForGood }
 
+// PreferSelected reports whether gathering count keys costs less than a
+// full probe. Call it only after the probe has settled on the Bloom filter.
+// Keep the quarter limit for small filters. With larger filters the worst
+// measured case without runs saved 18% at a third but under 10% at two
+// fifths, including mask conversion and gathering.
+func (p *LocalDomainProbe) PreferSelected(keys *vector.Vector, count int) bool {
+	n := keys.Length()
+	if count <= n/4 {
+		return true
+	}
+	if count > n/3 || p.bloom.Bytes() <= localDomainSmallFilterBytes {
+		return false
+	}
+	// Sample only where the limit could change. The full probe keeps
+	// compacting runs when at most half the first chunk starts a run.
+	sampled, runs := docfilter.DistinctNeighbors(keys, localDomainRunSample)
+	return runs*2 > sampled
+}
+
 // TestSelected tests rows by rank only once the bloom filter can no longer
 // be overwritten. During a bitmap trial, fill or use, fall back to Test so
 // that its coordination, cancellation and usage counts are unchanged.
