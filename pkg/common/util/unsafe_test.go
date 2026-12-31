@@ -124,3 +124,11 @@ func TestUnsafeSliceCastPanic(t *testing.T) {
 		UnsafeSliceCast[int32]([]byte{1, 2, 3})
 	})
 }
+
+func TestUnsafeAt(t *testing.T) {
+	a := []int64{1, 2, 3}
+	*UnsafeAt(&a[0], 2)++
+	assert.Equal(t, []int64{1, 2, 4}, a)
+	ps := []*int64{&a[0], &a[1]}
+	assert.True(t, *UnsafeAt(&ps[0], 1) == &a[1])
+}

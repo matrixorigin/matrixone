@@ -17,9 +17,11 @@ import (
 	"encoding/binary"
 	"math"
 	"math/bits"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/minmax"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -86,6 +88,30 @@ func (f *CbitmapFilter) AddFixedVector(v *vector.Vector) bool {
 		addKeys(f.words, f.base, types.DecodeSlice[uint32](data), nulls)
 	default:
 		addKeys(f.words, f.base, types.DecodeSlice[uint64](data), nulls)
+	}
+	return true
+}
+
+// AddInt64Atomic adds a flat, non-NULL column to an aligned, pre-cleared
+// bitmap. Multiple writers may call it concurrently. A false result can
+// leave a partial fill: discard the bitmap after all writers stop. No other
+// operation (including testing and Free) may overlap the writers.
+func (f *CbitmapFilter) AddInt64Atomic(v *vector.Vector) bool {
+	if v == nil || v.GetType().Oid != types.T_int64 || v.IsConst() || v.IsDict() || v.HasNull() ||
+		len(f.words) == 0 || uintptr(util.UnsafePointer(&f.words[0]))&7 != 0 {
+		return false
+	}
+	data, n := v.GetData(), v.Length()
+	if n > len(data)/8 {
+		return false
+	}
+	words, base, width := f.words, f.base, f.nbits
+	for _, k := range types.DecodeSlice[uint64](data)[:n] {
+		if k < base || k-base >= width {
+			return false
+		}
+		off := k - base
+		atomic.OrUint64(&words[off>>6], 1<<(off&63))
 	}
 	return true
 }
