@@ -58,7 +58,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/export"
 	"github.com/matrixorigin/matrixone/pkg/util/export/table"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
-	"github.com/matrixorigin/matrixone/pkg/util/profile"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 )
 
@@ -198,32 +197,24 @@ func waitSignalToStop(stopper *stopper.Stopper, shutdownC chan struct{}) error {
 	launchSignalNotify(sigchan, syscall.SIGTERM, syscall.SIGINT)
 	defer launchSignalStop(sigchan)
 
-	if *profileInterval != 0 {
-		go saveProfilesLoop(sigchan)
+	// Only this loop consumes termination signals. A profiler receiving the
+	// sole SIGTERM would leave the CN running until the orchestrator kills it.
+	profileCtx, stopProfiles := context.WithCancel(context.Background())
+	if interval := *profileInterval; interval != 0 {
+		if err := stopper.RunNamedTask("periodic-profiles", func(context.Context) {
+			saveProfilesLoop(profileCtx, interval)
+		}); err != nil {
+			logutil.Warn("failed to start periodic profiles", zap.Error(err))
+		}
 	}
 
 	detail := "Starting shutdown..."
 	fatal := false
 	var fatalCause error
+	var sig os.Signal
 	select {
-	case sig := <-sigchan:
+	case sig = <-sigchan:
 		detail += "signal: " + sig.String()
-		//dump heap profile before stopping services
-		heapProfilePath := saveProfile(profile.HEAP)
-		detail += ". heap profile: " + heapProfilePath
-		//dump goroutine before stopping services
-		routineProfilePath := saveProfile(profile.GOROUTINE)
-		detail += " routine profile: " + routineProfilePath
-		//dump block profile before stopping services if enabled
-		if *blockProfileRate > 0 {
-			blockProfilePath := saveProfile(profile.BLOCK)
-			detail += " block profile: " + blockProfilePath
-		}
-		//dump mutex profile before stopping services if enabled
-		if *mutexProfileFraction > 0 {
-			mutexProfilePath := saveProfile(profile.MUTEX)
-			detail += " mutex profile: " + mutexProfilePath
-		}
 	case <-shutdownC:
 		// waiting, give a chance let all log stores and tn stores to get
 		// shutdown cmd from ha keeper
@@ -232,6 +223,14 @@ func waitSignalToStop(stopper *stopper.Stopper, shutdownC chan struct{}) error {
 	case fatalCause = <-serviceFailureC():
 		detail += "service task failed"
 		fatal = true
+	}
+
+	// Cancel independently of stopper.Stop, which only runs after a clean drain.
+	stopProfiles()
+	// Leave the SIGTERM grace period for service drain and CN reader
+	// handoff. Keep interactive diagnostics on Ctrl-C.
+	if sig == syscall.SIGINT {
+		detail += saveRuntimeProfiles(context.Background())
 	}
 
 	logutil.GetGlobalLogger().Info(detail)

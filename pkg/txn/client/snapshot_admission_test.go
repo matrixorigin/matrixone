@@ -599,3 +599,177 @@ func (w *admissionNotifyingWaiter) GetTimestampWithClose(ctx context.Context, ts
 	w.entered <- struct{}{}
 	return ts.Next(), nil
 }
+
+func TestGCSnapshotsIncludeStatementAdmission(t *testing.T) {
+	c, _ := admissionTestClient(t, WithEnableSacrificingFreshness())
+	w := NewTimestampWaiter(c.logger).(*timestampWaiter)
+	defer w.Close()
+	c.timestampWaiter = w
+	ctx, zero := t.Context(), timestamp.Timestamp{}
+	old, auth, end := newTestTimestamp(10), newTestTimestamp(15), newTestTimestamp(30)
+	w.latestTS.Store(&old)
+	data, err := c.New(ctx, zero)
+	require.NoError(t, err)
+	w.latestTS.Store(&auth)
+	a, _, err := AcquireSnapshotAdmission(ctx, c, zero)
+	require.NoError(t, err)
+	defer a.End()
+	w.latestTS.Store(&end)
+	check := func() {
+		t.Helper()
+		minimum, points, complete := c.GCSnapshots(end, 2)
+		require.True(t, complete)
+		require.Equal(t, old.Next(), minimum)
+		require.ElementsMatch(t, []timestamp.Timestamp{old.Next(), auth.Next()}, points)
+	}
+	check()
+	_, points, complete := c.GCSnapshots(end, 1)
+	require.False(t, complete)
+	require.Nil(t, points)
+	reader, err := c.New(ctx, zero, WithAuthorizationSnapshot(a))
+	require.NoError(t, err)
+	require.Equal(t, auth.Next(), reader.SnapshotTS())
+	require.NoError(t, reader.Rollback(ctx))
+	check() // A second authorization read can still borrow the same snapshot.
+	require.NoError(t, data.Rollback(ctx))
+	require.Equal(t, auth.Next(), c.MinTimestamp())
+	a.End()
+	require.True(t, c.MinTimestamp().IsEmpty())
+}
+
+func TestGCSnapshotsAdmissionOwners(t *testing.T) {
+	c, _ := admissionTestClient(t, WithEnableSacrificingFreshness())
+	w := NewTimestampWaiter(c.logger).(*timestampWaiter)
+	defer w.Close()
+	applied := newTestTimestamp(100)
+	w.latestTS.Store(&applied)
+	c.timestampWaiter = w
+	ctx, zero := t.Context(), timestamp.Timestamp{}
+	a, _, err := AcquireSnapshotAdmission(ctx, c, zero)
+	require.NoError(t, err)
+	defer a.End()
+	b, _, err := AcquireSnapshotAdmission(ctx, c, zero)
+	require.NoError(t, err)
+	defer b.End()
+	point := a.snapshot
+	require.Equal(t, point, b.snapshot)
+	check := func() {
+		t.Helper()
+		minimum, points, complete := c.GCSnapshots(point, 1)
+		require.True(t, complete)
+		require.Equal(t, point, minimum)
+		require.Equal(t, []timestamp.Timestamp{point}, points)
+	}
+	check()
+	b.End()
+	b.End()
+	check()
+	data, err := c.New(ctx, zero, WithSnapshotAdmission(a))
+	require.NoError(t, err)
+	require.NoError(t, data.Rollback(ctx))
+	check() // Claim consumes the data admission only.
+	reader, err := c.New(ctx, zero, WithAuthorizationSnapshot(a))
+	require.NoError(t, err)
+	a.End()
+	check() // Active SI reader now holds the only reference.
+	require.NoError(t, reader.Rollback(ctx))
+	require.True(t, c.MinTimestamp().IsEmpty())
+}
+
+// Model a creator descheduled after GetTimestamp selected a candidate but
+// before the creator took the publication lock. A GC probe has since passed.
+func TestGCSnapshotPublicationAfterProbe(t *testing.T) {
+	c, _ := admissionTestClient(t)
+	w := NewTimestampWaiter(c.logger).(*timestampWaiter)
+	defer w.Close()
+	c.timestampWaiter = w
+	candidate, end := newTestTimestamp(15), newTestTimestamp(30)
+	w.latestTS.Store(&end)
+	_, points, complete := c.GCSnapshots(end, 1)
+	require.True(t, complete)
+	require.Empty(t, points)
+
+	a := &SnapshotAdmission{owner: c, ctx: t.Context()}
+	a.publish(candidate)
+	defer a.End()
+	require.Equal(t, end.Next(), a.snapshot)
+	require.Equal(t, end.Next(), c.MinTimestamp())
+	op := &txnOperator{timestampWaiter: w}
+	op.mu.Lock()
+	op.setSnapshotTSLocked(candidate, w)
+	op.mu.Unlock()
+	require.Equal(t, end.Next(), op.SnapshotTS())
+	// Already-issued points are not eligible for refresh.
+	later := end.Next().Next()
+	w.latestTS.Store(&later)
+	op.SetSnapshotTS(a.snapshot)
+	require.Equal(t, end.Next(), op.SnapshotTS())
+}
+
+func TestMinTimestampIncludesStatementAdmission(t *testing.T) {
+	c, _ := admissionTestClient(t, WithEnableSacrificingFreshness())
+	a, _, err := AcquireSnapshotAdmission(t.Context(), c, timestamp.Timestamp{})
+	require.NoError(t, err)
+	t.Cleanup(a.End)
+	require.Equal(t, a.snapshot, c.MinTimestamp())
+	a.End()
+	require.True(t, c.MinTimestamp().IsEmpty())
+}
+
+func TestGCSnapshotsConcurrentAdmissionEnd(t *testing.T) {
+	c, _ := admissionTestClient(t, WithEnableSacrificingFreshness())
+	ctx, zero := t.Context(), timestamp.Timestamp{}
+	a, _, err := AcquireSnapshotAdmission(ctx, c, zero)
+	require.NoError(t, err)
+	defer a.End()
+	// Publish the reader before End. No scan may miss both owners.
+	reader, err := c.New(ctx, zero, WithAuthorizationSnapshot(a))
+	require.NoError(t, err)
+	start, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		a.End()
+	}()
+	close(start)
+	_, points, complete := c.GCSnapshots(a.snapshot, 1)
+	<-done
+	require.True(t, complete)
+	require.Equal(t, []timestamp.Timestamp{a.snapshot}, points)
+	require.NoError(t, reader.Rollback(ctx))
+	require.True(t, c.MinTimestamp().IsEmpty())
+}
+
+func BenchmarkStatementAdmission(b *testing.B) {
+	c := newBenchmarkTxnClient(b).(*txnClient)
+	w := NewTimestampWaiter(c.logger).(*timestampWaiter)
+	b.Cleanup(w.Close)
+	ts := newTestTimestamp(100)
+	w.latestTS.Store(&ts)
+	c.timestampWaiter = w
+	c.enableSacrificingFreshness = true
+	ctx := context.Background()
+	for _, withTxn := range []bool{false, true} {
+		b.Run(map[bool]string{false: "acquire-end", true: "acquire-new-rollback-end"}[withTxn], func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					a, _, err := AcquireSnapshotAdmission(ctx, c, timestamp.Timestamp{})
+					if err != nil {
+						b.Fatal(err)
+					}
+					if withTxn {
+						op, err := c.New(ctx, timestamp.Timestamp{}, WithSnapshotAdmission(a))
+						if err != nil {
+							b.Fatal(err)
+						}
+						if err = op.Rollback(ctx); err != nil {
+							b.Fatal(err)
+						}
+					}
+					a.End()
+				}
+			})
+		})
+	}
+}

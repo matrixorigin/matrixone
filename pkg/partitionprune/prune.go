@@ -18,6 +18,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -55,80 +56,40 @@ func RemapPartitionColumns(ctx context.Context, metadata partition.PartitionMeta
 	return metadata, nil
 }
 
-// Prune splits the input batch into multiple batches based on partition expressions.
-// It is used when PrimaryKeysMayBeModified, during DELETE operations, or when inserting data.
-// For each partition defined in the metadata, it evaluates the partition expression
-// and creates a new batch containing only the rows that match that partition's criteria.
-//
-// Parameters:
-//   - proc: The process context
-//   - bat: The input batch to be partitioned
-//   - metadata: Contains partition definitions and expressions
-//   - partitionIndex: The column index used for partitioning (-1 if not applicable)
-//
-// Returns:
-//   - PruneResult: Contains the split batches and their corresponding partition information
-//   - error: Any error that occurred during the partitioning process
+// Prune splits bat without taking ownership of it. On success the caller
+// must close the result after its last iteration.
 func Prune(
 	proc *process.Process,
 	bat *batch.Batch,
 	metadata partition.PartitionMetadata,
 	partitionIndex int32,
 ) (partitionservice.PruneResult, error) {
-	expect := bat.RowCount()
+	result := partitionservice.NewPruneResult(proc.Mp())
 	actual := 0
-
-	// Initialize an array of batches, one for each partition
-	bats := make([]*batch.Batch, len(metadata.Partitions))
-
-	// Process each partition
-	for i, p := range metadata.Partitions {
-		// Evaluate the partition expression and get matching rows
-		res, err := PrunePartitionByExpr(proc, bat, p, partitionIndex)
+	for _, part := range metadata.Partitions {
+		split, err := PrunePartitionByExpr(proc, bat, part, partitionIndex)
 		if err != nil {
+			result.Close()
 			return partitionservice.PruneResult{}, err
 		}
-		bats[i] = res
-		actual += res.RowCount()
+		actual += split.RowCount()
+		result.Append(part, split)
 	}
-
-	if expect != actual {
+	if actual != bat.RowCount() {
+		result.Close()
 		return partitionservice.PruneResult{},
 			moerr.NewInvalidInput(proc.Ctx, "Table has no partition for value from column_list")
 	}
-
-	// Return the result containing all partitioned batches and their metadata
-	return partitionservice.NewPruneResult(bats, metadata.Partitions), nil
+	return result, nil
 }
 
-// PrunePartitionByExpr evaluates a partition expression against the input batch and returns
-// a new batch containing only the rows that match the partition criteria.
-//
-// The function creates a new batch with the same structure as the input batch and copies
-// only the rows that satisfy the partition expression. If partitionIndex is specified,
-// it adjusts the expression to use the correct column position.
-//
-// Parameters:
-//   - proc: The process context
-//   - bat: The input batch to be filtered
-//   - partition: Contains the partition expression and metadata
-//   - partitionIndex: The column index used for partitioning (-1 if not applicable)
-//
-// Returns:
-//   - *batch.Batch: A new batch containing only the rows that match the partition criteria
-//   - error: Any error that occurred during the evaluation
+// PrunePartitionByExpr returns a caller-owned copy of the matching rows.
 func PrunePartitionByExpr(
 	proc *process.Process,
 	bat *batch.Batch,
 	partition partition.Partition,
 	partitionIndex int32,
 ) (*batch.Batch, error) {
-	// Create a new batch with the same structure as the input batch
-	res := batch.NewWithSize(bat.VectorCount())
-	for i := range bat.Vecs {
-		res.Vecs[i] = vector.NewVec(*bat.Vecs[i].GetType(), proc.Mp())
-	}
-
 	// Handle partition expression
 	expr := partition.Expr
 	if bat.Vecs[0].GetType().Oid == types.T_Rowid {
@@ -145,28 +106,22 @@ func PrunePartitionByExpr(
 		mustReplaceColPos(expr, partitionIndex)
 	}
 
-	// Create an expression executor to evaluate the partition expression
-	executor, err := colexec.NewExpressionExecutor(proc, expr)
+	chosen, executor, err := partitionMatches(proc, bat, expr)
 	if err != nil {
 		return nil, err
 	}
 	defer executor.Free()
 
-	// Evaluate the expression against the input batch
-	vec, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
-	if err != nil {
-		return nil, err
+	mp := proc.Mp()
+	res := batch.NewWithSize(bat.VectorCount())
+	for i, vec := range bat.Vecs {
+		res.Vecs[i] = vector.NewVec(*vec.GetType(), mp)
 	}
-
-	// Get the boolean results indicating which rows match the partition criteria
-	chosen := vector.MustFixedColNoTypeCheck[bool](vec)
-
-	// Copy matching rows to the result batch
 	for i, c := range chosen {
 		if c {
 			for j := range res.Vecs {
-				err = res.Vecs[j].UnionOne(bat.Vecs[j], int64(i), proc.Mp())
-				if err != nil {
+				if err := res.Vecs[j].UnionOne(bat.Vecs[j], int64(i), mp); err != nil {
+					res.Clean(mp)
 					return nil, err
 				}
 			}
@@ -176,4 +131,66 @@ func PrunePartitionByExpr(
 	// Set the row count of the result batch
 	res.SetRowCount(res.Vecs[0].Length())
 	return res, nil
+}
+
+// partitionMatches returns the writer's physical selection, including its
+// treatment of nullable partition keys. Free the executor after the last use.
+func partitionMatches(proc *process.Process, bat *batch.Batch, expr *plan.Expr) ([]bool, colexec.ExpressionExecutor, error) {
+	executor, err := colexec.NewExpressionExecutor(proc, expr)
+	if err != nil {
+		return nil, nil, err
+	}
+	vec, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
+	if err != nil {
+		executor.Free()
+		return nil, nil, err
+	}
+	return vector.MustFixedColNoTypeCheck[bool](vec), executor, nil
+}
+
+// Validate checks a batch in target-column order without copying its rows.
+// Each input must have one destination, even if a later key displaces it.
+func Validate(proc *process.Process, bat *batch.Batch, meta *partition.PartitionMetadata) error {
+	if bat.RowCount() == 0 {
+		return nil
+	}
+	parts := meta.Partitions
+	if len(parts) == 0 {
+		return moerr.NewInternalError(proc.Ctx, "missing partition predicates")
+	}
+	if meta.Method == partition.PartitionMethod_Hash || meta.Method == partition.PartitionMethod_LinearHash {
+		// Every predicate computes the same hash. Evaluate it once for
+		// errors, without scanning partitions or copying selected rows.
+		_, executor, err := partitionMatches(proc, bat, parts[0].Expr)
+		if err != nil {
+			return err
+		}
+		executor.Free()
+		return nil
+	}
+	var matched bitmap.Bitmap
+	if err := matched.InitWithSize(int64(bat.RowCount()), proc.Mp()); err != nil {
+		return err
+	}
+	defer matched.Free()
+	for _, part := range parts {
+		chosen, executor, err := partitionMatches(proc, bat, part.Expr)
+		if err != nil {
+			return err
+		}
+		for i, ok := range chosen {
+			if ok {
+				if matched.Contains(uint64(i)) {
+					executor.Free()
+					return moerr.NewInvalidInput(proc.Ctx, "row matches multiple partitions")
+				}
+				matched.Add(uint64(i))
+			}
+		}
+		executor.Free()
+	}
+	if matched.Count() != bat.RowCount() {
+		return moerr.NewInvalidInput(proc.Ctx, "Table has no partition for value from column_list")
+	}
+	return nil
 }
