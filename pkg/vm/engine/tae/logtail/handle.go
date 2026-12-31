@@ -273,7 +273,7 @@ func (b *TableLogtailRespBuilder) visitObjData(e *catalog.ObjectEntry) error {
 	} else {
 		destBatches = b.dataInsBatches
 	}
-	return tables.RangeScanInMemoryByObject(b.ctx, e, destBatches, b.start, b.end, common.LogtailAllocator)
+	return tables.RangeScanInMemoryByObject(tables.WithFlushedRows(b.ctx), e, destBatches, b.start, b.end, common.LogtailAllocator)
 }
 
 func visitObject(batch *containers.Batch, entry *catalog.ObjectEntry, txnMVCCNode *txnbase.TxnMVCCNode, create bool, push bool, committs types.TS) {
