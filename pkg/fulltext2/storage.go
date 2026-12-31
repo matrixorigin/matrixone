@@ -1067,11 +1067,15 @@ func RebuildRecencySqls(cfg TableConfig, recency int64) (probe, update string) {
 	return
 }
 
+func emptyTailFrame() []byte {
+	return cuvscdc.FrameCdcChunk(nil, nil, 0, 0, 0)
+}
+
 // EmptyTailSqls preserves a generation when no new base can carry recency.
 // addTailFrame ignores the zero-record frame. Give it a normal frame row too,
 // so it is checksummed and subsequent CDC appends stay on the indexed read path.
 func EmptyTailSqls(sqlproc *sqlexec.SqlProcess, cfg TableConfig, recency, buildTS int64) []string {
-	frame := cuvscdc.FrameCdcChunk(nil, nil, 0, 0, 0)
+	frame := emptyTailFrame()
 	sum, _ := cuvscdc.CdcChunkChecksum(frame)
 	chunk := fmt.Sprintf("INSERT INTO %s VALUES (%s, %d, unhex('%x'), %d)",
 		sqlquote.QualifiedIdent(cfg.DbName, cfg.IndexTable), sqlquote.String(vectorindex.CdcTailId),
@@ -1193,24 +1197,41 @@ func cdcTailFilter() string {
 	return fmt.Sprintf("%s = %s AND %s = %d", catalog.FullText2Index_TblCol_Storage_Index_Id, sqlquote.String(vectorindex.CdcTailId), catalog.FullText2Index_TblCol_Storage_Tag, int(vectorindex.Tag_CdcEvents))
 }
 
-// CountTailChunks is the scheduler's tag=1 CdcTail growth gate.
+// A marker is one header/footer-only frame. Check the whole frame size in
+// metadata: a real frame may end in a chunk of that size, and nrow is zero
+// even for real CDC frames. Legacy chunks without metadata still count.
+func emptyTailFrameFilter() string {
+	return fmt.Sprintf("%s = %d", catalog.FullText2Index_TblCol_Metadata_Filesize, len(emptyTailFrame()))
+}
+
+// CountTailChunks counts pending CDC chunks for the scheduler without reading
+// payloads. Count chunks and markers in the same snapshot.
 func CountTailChunks(sqlproc *sqlexec.SqlProcess, cfg TableConfig) (int64, error) {
-	return scanInt64(sqlproc, "SELECT COUNT(*) FROM "+sqlquote.QualifiedIdent(cfg.DbName, cfg.IndexTable)+" WHERE "+cdcTailFilter())
+	if cfg.MetadataTable == "" {
+		return tailChunkCount(sqlproc, cfg)
+	}
+	query := fmt.Sprintf(`SELECT (SELECT COUNT(*) FROM %s WHERE %s) -
+		(SELECT COUNT(*) FROM %s WHERE %s AND %s)`,
+		sqlquote.QualifiedIdent(cfg.DbName, cfg.IndexTable), cdcTailFilter(),
+		sqlquote.QualifiedIdent(cfg.DbName, cfg.MetadataTable),
+		vectorindex.TailFrameSQL(catalog.FullText2Index_TblCol_Metadata_Index_Id), emptyTailFrameFilter())
+	return scanInt64(sqlproc, query)
 }
 
 type TailUsage struct {
 	Chunks, Bytes int64
 	Frames        *int64 // nil when legacy chunks lack frame metadata
+	EmptyFrames   int64  // physical chunks that only preserve a generation
 }
 
 // ReadTailUsage compares physical chunks with the spans of logical frames in
 // the same snapshot. Legacy frames without metadata still contribute bytes.
 func ReadTailUsage(sqlproc *sqlexec.SqlProcess, cfg TableConfig) (TailUsage, error) {
-	query := fmt.Sprintf(`SELECT chunks, bytes, IF(chunks = covered, frames, NULL)
+	query := fmt.Sprintf(`SELECT chunks, bytes, IF(chunks = covered, frames, NULL), markers
 		FROM (SELECT COUNT(*) AS chunks FROM %s WHERE %s) AS storage
-		CROSS JOIN (SELECT COUNT(*) AS frames, %s AS covered,
+		CROSS JOIN (SELECT COUNT(*) AS frames, %s AS covered, COUNT(IF(%s, 1, NULL)) AS markers,
 		    CAST(COALESCE(SUM(%s), 0) AS SIGNED) AS bytes FROM %s WHERE %s) AS meta`,
-		sqlquote.QualifiedIdent(cfg.DbName, cfg.IndexTable), cdcTailFilter(), tailFrameChunksSQL(),
+		sqlquote.QualifiedIdent(cfg.DbName, cfg.IndexTable), cdcTailFilter(), tailFrameChunksSQL(), emptyTailFrameFilter(),
 		catalog.FullText2Index_TblCol_Metadata_Filesize, sqlquote.QualifiedIdent(cfg.DbName, cfg.MetadataTable),
 		vectorindex.TailFrameSQL(catalog.FullText2Index_TblCol_Metadata_Index_Id))
 	var usage TailUsage
@@ -1226,6 +1247,7 @@ func ReadTailUsage(sqlproc *sqlexec.SqlProcess, cfg TableConfig) (TailUsage, err
 				continue
 			}
 			usage.Chunks = scalarInt64(bat.Vecs[0])
+			usage.EmptyFrames = scalarInt64(bat.Vecs[3])
 			if !bat.Vecs[2].IsNull(0) {
 				usage.Bytes = scalarInt64(bat.Vecs[1])
 				frames := scalarInt64(bat.Vecs[2])

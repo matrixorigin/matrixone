@@ -66,18 +66,22 @@ func (Hooks) Updatable(in idxcronplugin.UpdatableInput) (bool, string, error) {
 		}
 	}
 
-	var storageTbl string
+	cfg := fulltext2.TableConfig{DbName: in.TableDef.DbName}
 	for _, idx := range in.TableDef.Indexes {
-		if idx.IndexName == in.IndexName && idx.IndexAlgoTableType == catalog.FullText2Index_TblType_Storage {
-			storageTbl = idx.IndexTableName
-			break
+		if idx.IndexName != in.IndexName {
+			continue
+		}
+		switch idx.IndexAlgoTableType {
+		case catalog.FullText2Index_TblType_Storage:
+			cfg.IndexTable = idx.IndexTableName
+		case catalog.FullText2Index_TblType_Metadata:
+			cfg.MetadataTable = idx.IndexTableName
 		}
 	}
-	if storageTbl == "" {
+	if cfg.IndexTable == "" {
 		return false, "not a fulltext2 index (no storage table)", nil
 	}
 
-	cfg := fulltext2.TableConfig{DbName: in.TableDef.DbName, IndexTable: storageTbl}
 	count, err := fulltext2.CountTailChunks(in.Sqlproc, cfg)
 	if err != nil {
 		return false, "", err
@@ -197,7 +201,7 @@ func maintenanceHealth(tail fulltext2.TailUsage, live, base int64) (map[string]a
 		metrics["base_dead_ratio"] = max(0, 1-float64(live)/float64(base))
 	}
 	advice := make([]indexstats.Suggestion, 0)
-	if tailReady(tail.Chunks) {
+	if tailReady(tail.Chunks - tail.EmptyFrames) {
 		mode, reason := "MERGE", "tail_chunk_threshold"
 		if reindexOptionForCounts(live, base) == "" {
 			mode, reason = "REBUILD", "base_dead_fraction"

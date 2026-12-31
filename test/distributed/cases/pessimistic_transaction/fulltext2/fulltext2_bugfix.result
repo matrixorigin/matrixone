@@ -109,8 +109,11 @@ select count(*) from reb_one where match(body) against('single');
 select count(*) as active_successor from mo_catalog.mo_iscp_log where table_id = @reb_id and job_name = 'index_ftidx' and job_id = @old_job + 1 and drop_at is null;
 ➤ active_successor[-5,64,0]  𝄀
 1
+prepare capture_reb_one_tail from @capture_reb_one_tail_sql;
+execute capture_reb_one_tail;
+deallocate prepare capture_reb_one_tail;
 update reb_one set body = 'successor' where id = 1;
-set @wait_successor_sql = concat('select count(*) > 0 as successor_ready from `', database(), '`.`', @reb_one_ft2, '` where index_id = ''cdc_tail'' and tag = 1');
+set @wait_successor_sql = concat('select coalesce(max(chunk_id), -1) > ', @reb_one_tail_before, ' as successor_ready from `', database(), '`.`', @reb_one_ft2, '` where index_id = ''cdc_tail'' and tag = 1');
 prepare wait_successor from @wait_successor_sql;
 execute wait_successor;
 ➤ successor_ready[-7,1,0]  𝄀
@@ -119,4 +122,4 @@ deallocate prepare wait_successor;
 select count(*) from reb_one where match(body) against('successor');
 ➤ count(*)[-5,64,0]  𝄀
 1
-drop database ft2_bugfix;
+drop database if exists ft2_bugfix;

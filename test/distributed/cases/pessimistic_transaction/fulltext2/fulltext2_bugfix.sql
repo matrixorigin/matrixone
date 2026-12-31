@@ -120,12 +120,16 @@ select count(*) from reb_one where match(body) against('single');
 
 -- #36842: the replacement job must publish new tail rows after REBUILD.
 select count(*) as active_successor from mo_catalog.mo_iscp_log where table_id = @reb_id and job_name = 'index_ftidx' and job_id = @old_job + 1 and drop_at is null;
+-- An empty REBUILD already has a tail marker. Wait for a newer chunk.
+prepare capture_reb_one_tail from @capture_reb_one_tail_sql;
+execute capture_reb_one_tail;
+deallocate prepare capture_reb_one_tail;
 update reb_one set body = 'successor' where id = 1;
-set @wait_successor_sql = concat('select count(*) > 0 as successor_ready from `', database(), '`.`', @reb_one_ft2, '` where index_id = ''cdc_tail'' and tag = 1');
+set @wait_successor_sql = concat('select coalesce(max(chunk_id), -1) > ', @reb_one_tail_before, ' as successor_ready from `', database(), '`.`', @reb_one_ft2, '` where index_id = ''cdc_tail'' and tag = 1');
 prepare wait_successor from @wait_successor_sql;
 -- @wait_expect(2, 120)
 execute wait_successor;
 deallocate prepare wait_successor;
 select count(*) from reb_one where match(body) against('successor');
 
-drop database ft2_bugfix;
+drop database if exists ft2_bugfix;
