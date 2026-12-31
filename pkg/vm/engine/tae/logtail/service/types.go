@@ -15,7 +15,7 @@
 package service
 
 import (
-	"fmt"
+	"strconv"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 )
@@ -24,5 +24,10 @@ import (
 type TableID string
 
 func MarshalTableID(table *api.TableID) TableID {
-	return TableID(fmt.Sprintf("%d-%d", table.DbId, table.TbId))
+	// Two decimal uint64s and the separator fit in a single stack buffer.
+	var buf [20 + 1 + 20]byte
+	key := strconv.AppendUint(buf[:0], table.DbId, 10)
+	key = append(key, '-')
+	key = strconv.AppendUint(key, table.TbId, 10)
+	return TableID(key)
 }

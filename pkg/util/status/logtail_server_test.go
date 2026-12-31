@@ -101,7 +101,16 @@ func TestFillLogtail(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		mgr.AddDeletedSession(uint64(i))
 	}
+	// Pending subscriptions count towards table_status_count before they are active.
+	table := api.TableID{DbId: 1, TbId: 2}
+	for _, session := range mgr.ListSession() {
+		require.False(t, session.Register(service.MarshalTableID(&table), table))
+	}
 	status.LogtailServerStatus.fill(logtailServer)
-	assert.Equal(t, 10, len(status.LogtailServerStatus.Sessions))
+	assert.Len(t, status.LogtailServerStatus.Sessions, 10)
+	for _, ss := range status.LogtailServerStatus.Sessions {
+		assert.Equal(t, 1, ss.TableStatusCount)
+		assert.Zero(t, ss.Active)
+	}
 	assert.Equal(t, 10, len(status.LogtailServerStatus.DeletedSessions))
 }

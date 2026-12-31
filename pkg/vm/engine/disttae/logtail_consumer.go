@@ -791,13 +791,6 @@ func (c *PushClient) toSubscribeTable(
 				if pending != nil {
 					*pending = initialPending
 				}
-				logutil.Info(
-					fmt.Sprintf("%s-subscribe-ok", logTag),
-					zap.Uint64("table-id", tableID),
-					zap.String("table-name", tableName),
-					zap.Uint64("db-id", dbID),
-					zap.String("ps", fmt.Sprintf("%p", ps)),
-				)
 				return
 			}
 
@@ -1335,7 +1328,7 @@ func (c *PushClient) sendUnsubscribe(ctx context.Context, job unsubJob, backoff 
 	req.err = err
 	if err == nil {
 		close(req.done)
-		logutil.Infof("%s sent unsubscribe for table %d-%d", logTag, id.DbId, id.TbId)
+		logutil.Info(logTag+" sent unsubscribe", zap.Uint64("db-id", id.DbId), zap.Uint64("table-id", id.TbId))
 		return nil
 	}
 	c.subscribed.rw.Lock()
@@ -1800,6 +1793,7 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 	dbName string,
 ) (state SubscribeState, retErr error) {
 
+	var ready *logtailreplay.PartitionState
 	c.subscribed.rw.Lock()
 	if c.checkpointReplay == nil {
 		c.checkpointReplay = make(chan struct{}, 1)
@@ -1818,6 +1812,15 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 				c.subscribed.markRetrySubscribeEntry(dbID, tableID, expected)
 			}
 			<-gate
+			// One replay can satisfy many waiters. Report the transition once,
+			// after releasing both the subscription lock and the replay slot.
+			if ready != nil {
+				logutil.Info(logTag+"-subscribe-ok",
+					zap.Uint64("table-id", tableID),
+					zap.String("table-name", tableName),
+					zap.Uint64("db-id", dbID),
+					zap.String("ps", fmt.Sprintf("%p", ready)))
+			}
 		}()
 	case <-ctx.Done():
 		c.subscribed.markRetrySubscribeEntry(dbID, tableID, expected)
@@ -1877,6 +1880,9 @@ func (c *PushClient) loadAndConsumeLatestCkp(
 				c.subscribed.nextIncarnation++
 				ent.incarnation = c.subscribed.nextIncarnation
 				ent.partition = part
+			}
+			if ent.state == SubRspReceived {
+				ready = part.Snapshot()
 			}
 			ent.state = Subscribed
 			ent.retrySubscribe = false
@@ -2008,22 +2014,19 @@ func (s *subscribedTable) clearTable(dbId, tblId uint64) {
 
 func (s *subscribedTable) setTableSubscribed(dbId, tblId uint64) {
 	s.rw.Lock()
-	defer s.rw.Unlock()
 	ent := s.newEntry(dbId, tblId, Subscribed)
 	ent.lastTs.Store(time.Now().UnixNano())
 	s.m[tblId] = ent
-	logutil.Info(
-		"logtail.consumer.set.table.subscribed",
-		zap.Uint64("db-id", dbId),
-		zap.Uint64("tbl-id", tblId),
-	)
+	s.rw.Unlock()
+	logutil.Info("logtail.consumer.set.table.subscribed",
+		zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
 }
 
 func (s *subscribedTable) setTableSubRspReceived(dbId, tblId uint64) {
 	s.rw.Lock()
-	defer s.rw.Unlock()
 	previous := s.m[tblId]
 	if previous != nil && previous.dbID == dbId && previous.state == Unsubscribing {
+		s.rw.Unlock()
 		return
 	}
 	if previous != nil && previous.dbID == dbId &&
@@ -2039,37 +2042,31 @@ func (s *subscribedTable) setTableSubRspReceived(dbId, tblId uint64) {
 		ent.lastTs.Store(time.Now().UnixNano())
 		s.m[tblId] = ent
 	}
-	logutil.Info(
-		"logtail.consumer.set.table.sub.rsp.received",
-		zap.String("service", s.eng.service),
-		zap.Uint64("db-id", dbId),
-		zap.Uint64("tbl-id", tblId),
-		zap.Any("subscribed-table", s),
-	)
+	s.rw.Unlock()
+	logutil.Info("logtail.consumer.set.table.sub.rsp.received",
+		zap.String("service", s.eng.service), zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
 }
 
 func (s *subscribedTable) setTableUnsubscribe(dbId, tblId uint64) {
 	s.rw.Lock()
-	defer s.rw.Unlock()
 	s.eng.cleanMemoryTableWithTable(dbId, tblId)
 	delete(s.m, tblId)
-	logutil.Info(
-		"logtail.consumer.set.table.unsubscribe",
-		zap.Uint64("db-id", dbId),
-		zap.Uint64("tbl-id", tblId),
-	)
+	s.rw.Unlock()
+	logutil.Info("logtail.consumer.set.table.unsubscribe",
+		zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
 }
 
 func (s *subscribedTable) setTableUnsubscribeFromClient(dbId, tblId uint64, client *service.LogtailClient) {
 	s.rw.Lock()
-	defer s.rw.Unlock()
 	ent := s.m[tblId]
 	if ent == nil || ent.dbID != dbId || ent.state != Unsubscribing ||
 		(ent.unsubscribe != nil && ent.unsubscribe.client != client) {
+		s.rw.Unlock()
 		return
 	}
 	s.eng.cleanMemoryTableWithTable(dbId, tblId)
 	delete(s.m, tblId)
+	s.rw.Unlock()
 	logutil.Info("logtail.consumer.set.table.unsubscribe",
 		zap.Uint64("db-id", dbId), zap.Uint64("tbl-id", tblId))
 }

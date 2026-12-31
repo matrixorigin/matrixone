@@ -23,6 +23,10 @@ import (
 )
 
 func TestTableID(t *testing.T) {
+	require.Equal(t, TableID("0-0"), MarshalTableID(&api.TableID{}))
+	require.Equal(t, TableID("18446744073709551615-18446744073709551614"),
+		MarshalTableID(&api.TableID{DbId: ^uint64(0), TbId: ^uint64(0) - 1}))
+
 	type testCase struct {
 		ta       api.TableID
 		tb       api.TableID

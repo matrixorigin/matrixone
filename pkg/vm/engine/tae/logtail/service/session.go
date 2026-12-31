@@ -187,6 +187,7 @@ func (sm *SessionManager) AddSession(id uint64) {
 	if _, ok := sm.clients[stream]; !ok {
 		sm.clients[stream] = &Session{
 			stream: stream,
+			tables: make(map[TableID]tableSubscription),
 		}
 	}
 }
@@ -258,11 +259,13 @@ func (s *morpcStream) write(
 	}
 	chunks := Split(buf[:n], s.limit)
 
-	s.logger.Debug("send response by segment",
-		zap.Int("chunk-number", len(chunks)),
-		zap.Int("chunk-limit", s.limit),
-		zap.Int("message-size", size),
-	)
+	if s.logger.Enabled(zap.DebugLevel) {
+		s.logger.Debug("send response by segment",
+			zap.Int("chunk-number", len(chunks)),
+			zap.Int("chunk-limit", s.limit),
+			zap.Int("message-size", size),
+		)
+	}
 
 	for index, chunk := range chunks {
 		seg := s.segments.Acquire()
@@ -273,7 +276,9 @@ func (s *morpcStream) write(
 		n := copy(seg.Payload, chunk)
 		seg.Payload = seg.Payload[:n]
 
-		s.logger.Debug("real segment proto size", zap.Int("ProtoSize", seg.ProtoSize()))
+		if s.logger.Enabled(zap.DebugLevel) {
+			s.logger.Debug("real segment proto size", zap.Int("ProtoSize", seg.ProtoSize()))
+		}
 
 		st := time.Now()
 		err := s.cs.Write(ctx, seg)
@@ -646,11 +651,12 @@ func (ss *Session) FilterLogtail(tails ...wrapLogtail) []logtail.TableLogtail {
 	ss.mu.RLock()
 	defer ss.mu.RUnlock()
 
-	qualified := make([]logtail.TableLogtail, 0, 4)
+	// Keep allocation outside the lookup loop and bound it for small batches.
+	qualified := make([]logtail.TableLogtail, 0, min(4, len(tails)))
 	for _, t := range tails {
 		if entry, ok := ss.tables[t.id]; ok && entry.state == TableSubscribed {
 			qualified = append(qualified, t.tail)
-		} else {
+		} else if ss.logger.Enabled(zap.DebugLevel) {
 			ss.logger.Debug("table not subscribed, filter out",
 				zap.String("id", string(t.id)),
 				zap.String("checkpoint", t.tail.CkpLocation),
@@ -777,7 +783,9 @@ func (ss *Session) SendErrorResponse(
 func (ss *Session) SendSubscriptionResponse(
 	sendCtx context.Context, tail logtail.TableLogtail, closeCB func(),
 ) error {
-	ss.logger.Info("send subscription response", zap.Any("table", tail.Table), zap.String("To", tail.Ts.String()))
+	// Encode the table metadata and watermark directly. zap.Any uses the
+	// generated protobuf String methods, formatting both as text first.
+	ss.logger.Info("send subscription response", zap.Reflect("table", tail.Table), zap.Reflect("To", tail.Ts))
 	// Snapshot progress shares the incremental admission frontier: a delayed
 	// read barrier must not enqueue an older update after this subscription.
 	to := *tail.Ts
@@ -802,7 +810,8 @@ func (ss *Session) SendSubscriptionResponse(
 func (ss *Session) SendUnsubscriptionResponse(
 	sendCtx context.Context, table api.TableID,
 ) error {
-	ss.logger.Info("send unsubscription response", zap.Any("table", table))
+	ss.logger.Info("send unsubscription response",
+		zap.Uint64("db-id", table.DbId), zap.Uint64("table-id", table.TbId))
 
 	resp := ss.responses.Acquire()
 	resp.Response = newUnsubscriptionResponse(table)
@@ -824,7 +833,9 @@ func (ss *Session) CompleteUnsubscription(
 func (ss *Session) SendUpdateResponse(
 	sendCtx context.Context, from, to timestamp.Timestamp, closeCB func(), tails ...logtail.TableLogtail,
 ) error {
-	ss.logger.Debug("send incremental logtail", zap.Any("From", from.String()), zap.String("To", to.String()), zap.Int("tables", len(tails)))
+	if ss.logger.Enabled(zap.DebugLevel) {
+		ss.logger.Debug("send incremental logtail", zap.Any("From", from.String()), zap.String("To", to.String()), zap.Int("tables", len(tails)))
+	}
 
 	resp := ss.responses.Acquire()
 	resp.closeCB = closeCB
@@ -981,8 +992,8 @@ func (ss *Session) Tables() map[TableID]TableState {
 }
 
 func (ss *Session) TableCount() int {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	ss.mu.RLock()
+	defer ss.mu.RUnlock()
 	return len(ss.tables)
 }
 

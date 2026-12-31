@@ -50,7 +50,7 @@ func (s *LogtailServerStatus) fill(logtailServer *service.LogtailServer) {
 			LastBeforeSend:   session.LastBeforeSend(),
 			LastAfterSend:    session.LastAfterSend(),
 			Active:           session.Active(),
-			TableStatusCount: len(session.Tables()),
+			TableStatusCount: session.TableCount(),
 		})
 	}
 
