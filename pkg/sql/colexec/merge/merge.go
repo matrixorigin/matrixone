@@ -57,6 +57,9 @@ func (merge *Merge) Call(proc *process.Process) (vm.CallResult, error) {
 	analyzer := merge.OpAnalyzer
 	if merge.MaterializedSource != nil {
 		merge.cleanMaterializedBatch(proc)
+		if merge.ReplaceWinners {
+			return merge.nextWinnerBatch(proc)
+		}
 		bat, end, err := merge.MaterializedSource.NextShared(proc.Ctx, merge.MaterializedReaderID)
 		if err != nil {
 			return vm.CancelResult, err

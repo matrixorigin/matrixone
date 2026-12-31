@@ -67,7 +67,8 @@ func TestIssue28299ReplaceValuesOrder(t *testing.T) {
 			result sql.Result
 			err    error
 		}
-		runGatedReplace := func(sqlTemplate, expectedSQL string, expected int) {
+		runGatedReplace := func(sqlTemplate, wantRow string) {
+			t.Helper()
 			suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 			firstBarrier := "issue28299_first_" + suffix
 			laterBarrier := "issue28299_later_" + suffix
@@ -124,21 +125,20 @@ func TestIssue28299ReplaceValuesOrder(t *testing.T) {
 			require.NoError(t, result.err)
 			affected, err := result.result.RowsAffected()
 			require.NoError(t, err)
-			require.Equal(t, int64(1), affected)
-			var got int
-			require.NoError(t, runner.QueryRowContext(ctx, expectedSQL).Scan(&got))
-			require.Equal(t, expected, got)
+			// Both inputs insert a row. The second also deletes the first.
+			require.Equal(t, int64(3), affected)
+			require.Equal(t, wantRow, queryRowsAsText(t, ctx, runner, "select id, uk, result from target"))
 		}
 
 		testutils.RequireExec(t, ctx, db, "truncate table "+name+".target")
 		runGatedReplace(
 			"replace into "+name+".target values (1, 101, (select 10 + trigger_fault_point('%s'))), (1, 102, (select 20 + trigger_fault_point('%s')))",
-			"select result from "+name+".target where id = 1 and uk = 102", 20)
+			"1,102,20")
 
 		testutils.RequireExec(t, ctx, db, "truncate table "+name+".target")
 		runGatedReplace(
 			"replace into "+name+".target values (10, 201, (select 30 + trigger_fault_point('%s'))), (11, 201, (select 40 + trigger_fault_point('%s')))",
-			"select result from "+name+".target where id = 11 and uk = 201", 40)
+			"11,201,40")
 
 		testutils.RequireExec(t, ctx, db, "truncate table "+name+".target")
 		testutils.RequireExec(t, ctx, db, "insert into "+name+".target values (99, 999, 999)")
