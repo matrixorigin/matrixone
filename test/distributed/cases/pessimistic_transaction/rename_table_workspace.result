@@ -1,0 +1,55 @@
+drop database if exists rename_workspace;
+create database rename_workspace;
+use rename_workspace;
+create table t (k int);
+insert into t values (10);
+begin;
+update t set k = 11;
+alter table t rename to dst;
+commit;
+insert into dst values (20);
+begin;
+delete from dst where k = 20;
+alter table dst rename to middle;
+select k from middle order by k;
+➤ k[4,32,0]  𝄀
+11
+update middle set k = 12 where k = 11;
+alter table middle rename to final_dst;
+commit;
+begin;
+update final_dst set k = 13;
+alter table final_dst rename to rolled_back;
+rollback;
+create table discarded (k int);
+insert into discarded values (30);
+begin;
+update discarded set k = 31;
+alter table discarded rename to discarded_dst;
+drop table discarded_dst;
+commit;
+create table spill_src (id int primary key, k int);
+begin;
+insert into spill_src select result, result from generate_series(1,5000) as g;
+alter table spill_src rename to spill_dst;
+create table spill_src (id int primary key, k int);
+insert into spill_src values (6000,-1);
+commit;
+use rename_workspace;
+show tables;
+➤ Tables_in_rename_workspace[12,5000,0]  𝄀
+final_dst  𝄀
+spill_dst  𝄀
+spill_src
+select k from final_dst order by k;
+➤ k[4,32,0]  𝄀
+12
+select count(*) as rows_written, min(id) as first_id, max(id) as last_id,
+sum(k) as total, sum(case when id = k then 0 else 1 end) as mismatches
+from spill_dst;
+➤ rows_written[-5,64,0]  ¦  first_id[4,32,0]  ¦  last_id[4,32,0]  ¦  total[3,32,0]  ¦  mismatches[3,38,0]  𝄀
+5000  ¦  1  ¦  5000  ¦  12502500  ¦  0
+select id, k from spill_src order by id;
+➤ id[4,32,0]  ¦  k[4,32,0]  𝄀
+6000  ¦  -1
+drop database rename_workspace;
