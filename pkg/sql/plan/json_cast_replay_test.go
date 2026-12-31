@@ -23,10 +23,13 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -294,39 +297,75 @@ func TestShowCreateJSONStringEquality(t *testing.T) {
 func TestShowCreateLoweredJSONComparisons(t *testing.T) {
 	ctx := t.Context()
 	opt := NewMockOptimizer(false)
-	table, err := buildTestCreateTableStmt(opt, "create table j (id int primary key, doc json, g bool as (id > 0) virtual)")
+	table, err := buildTestCreateTableStmt(opt, "create table j (id int primary key, doc json, s varchar(64), g bool as (id > 0) virtual, constraint c check (id > 0))")
 	require.NoError(t, err)
 	col := FindColumn(table.Cols, "g")
 	legacy := context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
 	for _, expr := range []string{
 		"doc->'$.a' in ('1', '2', '3')",
 		"doc->'$.a' not in ('1')",
+		"doc->'$.a' in (1, '1')",
+		"id in (1, 2, if(doc->'$.a'='1', 3, 4))",
+		"id not in (1, 2, if(doc->'$.a'='1', 3, 4))",
+		"s in ('a', 'b', if(doc->'$.a'='1', 'c', 'd'))",
 		"(id,doc->'$.a') = (2,'1')",
+		"(doc->'$.a',id) <> ('1',10)",
+		"(doc->'$.a',id) <=> ('1',10)",
+		"(doc->'$.a' in ('1','2'),id) = (true,1)",
+		"(nullif(doc->'$.a','1'),id) = (doc->'$.b',1)",
+		"(doc->'$.a' in ('1','2'),id) in ((true,1),(false,2))",
 		"(if(doc->'$.a'='1',1,0),id) < (1,10)",
 		"(1,id) <= (doc->'$.a'='1',10)",
 		"(id,doc->'$.a'='1',id+1) > (0,true,if(doc->'$.b'='2',10,20))",
 		"(id,10) >= (0,if(doc->'$.a'='1',1,0))",
+		"(if(doc->'$.a'='1',1,0),id) between (1,0) and (1,10)",
+		"(if(doc->'$.a'='1',1,0),id) not between (1,0) and (1,10)",
+		"(if(doc->'$.a'='1',1,0),id) between (if(doc->'$.b'='2',0,1),0) and (1,if(doc->'$.c'='3',10,20))",
 		"(doc->'$.a',id) not in (('1',1),('1',2))",
+		"(doc->'$.a',id) in (('1',1),(doc->'$.b',2))",
 		"nullif(doc->'$.a','1') is null",
+		"nullif(nullif(doc->'$.a','0'),'1') is null",
 		"doc->'$.a'='1' or cast(doc as char)='2'",
 		"case when doc->'$.a'<=>'1' then true else false end",
 		"case doc->'$.a' when doc->'$.b' then true when '1' then false end",
 		"case doc->'$.a' when '1' then true when doc->'$.b' then false end",
+		"case if(doc->'$.b'='2',doc->'$.a',doc->'$.c') when 1 then true when '1' then false else true end",
 		"case nullif(doc->'$.a','0') when '1' then true when doc->'$.b' then false end",
 		"case doc->'$.a' when '1' then true when '2' then false end",
+		"doc->'$.a' = 0x31",
+		"doc->'$.a' = 0b00110001",
+		"doc->'$.a' in (0x31, 0b00110001, _binary '1')",
+		"nullif(doc->'$.a', 0x31) is null",
+		"case doc->'$.a' when _binary '1' then true when 0x31 then false when 0b00110001 then false else true end",
+		"str_to_date(if(doc->'$.a'='1','2025-03-12','2026-04-30'),'%Y-%m-%d') is not null",
 	} {
 		t.Run(expr, func(t *testing.T) {
-			saved, err := bindGeneratedColumnOrigin(legacy, expr, col, table.Cols, false)
-			require.NoError(t, err)
-			col.GeneratedCol = saved
-			ddl, stmt, err := ConstructCreateTableSQL(opt.CurrentContext(), table, nil, false, nil)
-			require.NoError(t, err)
-			if stmt != nil {
-				stmt.Free()
+			for _, released := range []bool{true, false} {
+				bindCtx := ctx
+				if released {
+					bindCtx = legacy
+				}
+				saved, err := bindGeneratedColumnOrigin(bindCtx, expr, col, table.Cols, false)
+				require.NoError(t, err)
+				col.GeneratedCol = saved
+				chk, err := bindCheckExpr(bindCtx, table, expr, -1)
+				require.NoError(t, err)
+				table.Checks[0].OriginSql = expr
+				table.Checks[0].Check = chk
+
+				ddl, stmt, err := ConstructCreateTableSQL(opt.CurrentContext(), table, nil, false, nil)
+				require.NoError(t, err)
+				if stmt != nil {
+					stmt.Free()
+				}
+				fresh, err := buildTestCreateTableStmt(NewMockOptimizer(false), ddl)
+				require.NoError(t, err)
+				require.True(t, generatedOriginExprEqual(ctx, saved.Expr, FindColumn(fresh.Cols, "g").GeneratedCol.Expr), "released=%v ddl=%s", released, ddl)
+				require.True(t, generatedOriginExprEqual(ctx, chk, fresh.Checks[0].Check), "released=%v ddl=%s", released, ddl)
+				if !released {
+					require.NotContains(t, ddl, "as varchar(65535)", ddl)
+				}
 			}
-			fresh, err := buildTestCreateTableStmt(NewMockOptimizer(false), ddl)
-			require.NoError(t, err)
-			require.True(t, generatedOriginExprEqual(ctx, saved.Expr, FindColumn(fresh.Cols, "g").GeneratedCol.Expr), ddl)
 		})
 	}
 }
@@ -396,6 +435,9 @@ func TestJSONStringEqualityDefaultReplay(t *testing.T) {
 		n int default (case json_extract('{"a":1}', '$.a') when '1' then 7 else 8 end),
 		r int default (if(json_extract('{"a":1}', '$.a') = '1', 11, 19) + floor(rand() * 2)),
 		dyn bool default (cast(if(rand() >= 0, '1', '2') as json) = '1'),
+		pin bool default (floor(rand() * 10) in (1, 2, if(cast(if(rand() >= 0, '1', '2') as json) = '1', 3, 4))),
+		nn bool default (nullif(nullif(cast(if(rand() >= 0, '1', '2') as json), '0'), '1') is null),
+		u json default (json_object('t', unix_timestamp(if(json_extract('{"a":1}', '$.a') = '1', '2025-03-12 22:00:00', '2026-04-30 11:00:00')))),
 		e enum('yes','no') default (cast_value_to_index('yes,no', if(json_extract('{"a":1}', '$.a') = '1', 'yes', 'no')))
 	)`
 	ctx := t.Context()
@@ -437,9 +479,11 @@ func TestJSONStringEqualityDefaultReplay(t *testing.T) {
 			rebuilt, err := buildTestCreateTableStmt(mock, ddl)
 			require.NoError(t, err)
 			require.Equal(t, omitted(source), omitted(rebuilt), ddl)
-			random := FindColumn(rebuilt.Cols, "r").Default.Expr
-			require.NotNil(t, random.GetF())
-			require.True(t, generatedOriginExprEqual(ctx, FindColumn(source.Cols, "r").Default.Expr, random), ddl)
+			for _, colName := range []string{"r", "pin", "nn", "u"} {
+				rebuiltExpr := FindColumn(rebuilt.Cols, colName).Default.Expr
+				require.NotNil(t, rebuiltExpr.GetF(), colName)
+				require.True(t, generatedOriginExprEqual(ctx, FindColumn(source.Cols, colName).Default.Expr, rebuiltExpr), "col=%s ddl=%s", colName, ddl)
+			}
 		}
 		require.True(t, proto.Equal(before, source))
 	}
@@ -494,5 +538,215 @@ func TestJSONStringEqualityDefaultTimeZone(t *testing.T) {
 			require.NotNil(t, dynamic.GetF())
 			require.True(t, generatedOriginExprEqual(t.Context(), dynamic, FindColumn(rebuilt.Cols, "w").Default.Expr), ddl)
 		}
+	}
+}
+
+func TestShowCreateTupleBetweenJSONEqualitySemantics(t *testing.T) {
+	ctx := t.Context()
+	const sql = `create table tb (
+		pk int primary key,
+		doc json,
+		id int,
+		g_between bool as ((if(doc->'$.a' = '1', 1, 0), id) between (1, 0) and (1, 10)) stored,
+		g_not_between bool as ((if(doc->'$.a' = '1', 1, 0), id) not between (1, 0) and (1, 10)) stored
+	)`
+
+	freshOpt := NewMockOptimizer(false)
+	fresh, err := buildTestCreateTableStmt(freshOpt, sql)
+	require.NoError(t, err)
+
+	legacy := context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
+	released := DeepCopyTableDef(fresh, true)
+	for _, colName := range []string{"g_between", "g_not_between"} {
+		col := FindColumn(released.Cols, colName)
+		col.GeneratedCol, err = bindGeneratedColumnOrigin(legacy, col.GeneratedCol.OriginString, col, released.Cols, col.GeneratedCol.IsStored)
+		require.NoError(t, err)
+		_, isLegacy := schemaExprBindings(ctx, col.GeneratedCol.Expr)
+		require.True(t, isLegacy, "expected released legacy binding for %s", colName)
+		_, isFreshLegacy := schemaExprBindings(ctx, FindColumn(fresh.Cols, colName).GeneratedCol.Expr)
+		require.False(t, isFreshLegacy, "expected fresh binding for %s", colName)
+	}
+
+	releasedDDL, stmt, err := ConstructCreateTableSQL(freshOpt.CurrentContext(), released, nil, false, nil)
+	require.NoError(t, err)
+	if stmt != nil {
+		stmt.Free()
+	}
+	require.Contains(t, releasedDDL, "between")
+	require.Contains(t, releasedDDL, "not between")
+	require.Contains(t, releasedDDL, "as varchar(65535)")
+	recreated, err := buildTestCreateTableStmt(NewMockOptimizer(false), releasedDDL)
+	require.NoError(t, err)
+
+	freshDDL, stmt, err := ConstructCreateTableSQL(freshOpt.CurrentContext(), fresh, nil, false, nil)
+	require.NoError(t, err)
+	if stmt != nil {
+		stmt.Free()
+	}
+	require.NotContains(t, freshDDL, "as varchar(65535)")
+
+	evalRows := func(table *TableDef, colName string) []string {
+		t.Helper()
+		proc := testutil.NewProc(t)
+		defer proc.Free()
+		docStrings := []string{`{"a":1}`, `{"a":1}`, `{"a":1}`, `{"a":"1"}`}
+		docBytes := make([]string, len(docStrings))
+		for i, s := range docStrings {
+			bj, err := types.ParseStringToByteJson(s)
+			require.NoError(t, err)
+			raw, err := bj.Marshal()
+			require.NoError(t, err)
+			docBytes[i] = string(raw)
+		}
+		bat := batch.NewWithSize(3)
+		bat.SetRowCount(len(docStrings))
+		bat.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 2, 3, 4}, nil, proc.Mp())
+		bat.Vecs[1] = testutil.MakeTextVector(docBytes, nil, proc.Mp())
+		bat.Vecs[1].SetType(types.T_json.ToType())
+		bat.Vecs[2] = testutil.MakeInt32Vector([]int32{9, 0, 11, 9}, []uint64{1}, proc.Mp())
+		defer bat.Clean(proc.Mp())
+
+		exec, err := colexec.NewExpressionExecutor(proc, FindColumn(table.Cols, colName).GeneratedCol.Expr)
+		require.NoError(t, err)
+		defer exec.Free()
+		vec, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+		require.NoError(t, err)
+		out := make([]string, len(docStrings))
+		for i := range docStrings {
+			if vec.IsNull(uint64(i)) {
+				out[i] = "NULL"
+			} else {
+				out[i] = vec.RowToString(i)
+			}
+		}
+		return out
+	}
+
+	// Rows: ({"a":1}, 9), ({"a":1}, NULL), ({"a":1}, 11), ({"a":"1"}, 9)
+	require.Equal(t, []string{"true", "NULL", "false", "true"}, evalRows(released, "g_between"))
+	require.Equal(t, []string{"true", "NULL", "false", "true"}, evalRows(recreated, "g_between"))
+	require.Equal(t, []string{"false", "false", "false", "true"}, evalRows(fresh, "g_between"))
+
+	require.Equal(t, []string{"false", "NULL", "true", "false"}, evalRows(released, "g_not_between"))
+	require.Equal(t, []string{"false", "NULL", "true", "false"}, evalRows(recreated, "g_not_between"))
+	require.Equal(t, []string{"true", "true", "true", "false"}, evalRows(fresh, "g_not_between"))
+}
+
+func TestShowCreateHexBitLiteralJSONEqualitySemantics(t *testing.T) {
+	ctx := t.Context()
+	const sql = `create table th (
+		pk int primary key,
+		doc json,
+		g_hex bool as (json_extract(doc, '$.a') = 0x31) stored,
+		g_bit bool as (json_extract(doc, '$.a') = 0b00110001) stored,
+		g_bin bool as (json_extract(doc, '$.a') = _binary '1') stored,
+		g_bin_hex bool as (json_extract(doc, '$.a') = _binary 0x31) stored,
+		v_hex varchar(10) default (if(json_extract('{"a":1}', '$.a') = 0x31, 'yes', 'no')),
+		v_bit varchar(10) default (if(json_extract('{"a":1}', '$.a') = 0b00110001, 'yes', 'no'))
+	)`
+
+	freshOpt := NewMockOptimizer(false)
+	fresh, err := buildTestCreateTableStmt(freshOpt, sql)
+	require.NoError(t, err)
+
+	legacy := context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
+	oldOpt := NewMockOptimizer(false)
+	oldOpt.ctxt.GetProcess().Ctx = legacy
+	released, err := buildTestCreateTableStmt(oldOpt, sql)
+	require.NoError(t, err)
+	for _, colName := range []string{"g_hex", "g_bit", "g_bin", "g_bin_hex"} {
+		col := FindColumn(released.Cols, colName)
+		col.GeneratedCol, err = bindGeneratedColumnOrigin(legacy, col.GeneratedCol.OriginString, col, released.Cols, col.GeneratedCol.IsStored)
+		require.NoError(t, err)
+	}
+	for _, colName := range []string{"g_hex", "g_bit"} {
+		_, isLegacy := schemaExprBindings(ctx, FindColumn(released.Cols, colName).GeneratedCol.Expr)
+		require.True(t, isLegacy, "expected released VARCHAR cast for %s", colName)
+		_, isFreshLegacy := schemaExprBindings(ctx, FindColumn(fresh.Cols, colName).GeneratedCol.Expr)
+		require.False(t, isFreshLegacy, "expected fresh JSON string scalar for %s", colName)
+	}
+	for _, colName := range []string{"g_bin", "g_bin_hex"} {
+		_, isLegacy := schemaExprBindings(ctx, FindColumn(released.Cols, colName).GeneratedCol.Expr)
+		require.False(t, isLegacy, "_binary literal %s must stay distinct from VARCHAR cast", colName)
+	}
+
+	releasedDDL, stmt, err := ConstructCreateTableSQL(freshOpt.CurrentContext(), released, nil, false, nil)
+	require.NoError(t, err)
+	if stmt != nil {
+		stmt.Free()
+	}
+	recreated, err := buildTestCreateTableStmt(NewMockOptimizer(false), releasedDDL)
+	require.NoError(t, err, releasedDDL)
+
+	freshDDL, stmt, err := ConstructCreateTableSQL(freshOpt.CurrentContext(), fresh, nil, false, nil)
+	require.NoError(t, err)
+	if stmt != nil {
+		stmt.Free()
+	}
+	require.NotContains(t, freshDDL, "as varchar(65535)", freshDDL)
+
+	// Verify DEFAULT expressions on VARCHAR columns (0x31 and 0b00110001).
+	for _, colName := range []string{"v_hex", "v_bit"} {
+		relVal, err := evalConstantExpr(t, FindColumn(released.Cols, colName).Default.Expr)
+		require.NoError(t, err)
+		recVal, err := evalConstantExpr(t, FindColumn(recreated.Cols, colName).Default.Expr)
+		require.NoError(t, err)
+		freshVal, err := evalConstantExpr(t, FindColumn(fresh.Cols, colName).Default.Expr)
+		require.NoError(t, err)
+		require.Equal(t, "yes", relVal, colName)
+		require.Equal(t, "yes", recVal, colName)
+		require.Equal(t, "no", freshVal, colName)
+	}
+
+	// Rows: numeric {"a":1}, string {"a":"1"}, SQL NULL
+	evalRows := func(table *TableDef, colName string) []string {
+		t.Helper()
+		proc := testutil.NewProc(t)
+		defer proc.Free()
+		docStrings := []string{`{"a":1}`, `{"a":"1"}`, `{"a":1}`}
+		docBytes := make([]string, len(docStrings))
+		for i, s := range docStrings {
+			bj, err := types.ParseStringToByteJson(s)
+			require.NoError(t, err)
+			raw, err := bj.Marshal()
+			require.NoError(t, err)
+			docBytes[i] = string(raw)
+		}
+		bat := batch.NewWithSize(2)
+		bat.SetRowCount(len(docStrings))
+		bat.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 2, 3}, nil, proc.Mp())
+		bat.Vecs[1] = testutil.MakeTextVector(docBytes, []uint64{2}, proc.Mp())
+		bat.Vecs[1].SetType(types.T_json.ToType())
+		defer bat.Clean(proc.Mp())
+
+		exec, err := colexec.NewExpressionExecutor(proc, FindColumn(table.Cols, colName).GeneratedCol.Expr)
+		require.NoError(t, err)
+		defer exec.Free()
+		vec, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+		require.NoError(t, err)
+		out := make([]string, len(docStrings))
+		for i := range docStrings {
+			if vec.IsNull(uint64(i)) {
+				out[i] = "NULL"
+			} else {
+				out[i] = vec.RowToString(i)
+			}
+		}
+		return out
+	}
+
+	for _, colName := range []string{"g_hex", "g_bit"} {
+		require.Equal(t, []string{"true", "true", "NULL"}, evalRows(released, colName), colName)
+		require.Equal(t, []string{"true", "true", "NULL"}, evalRows(recreated, colName), colName)
+		require.Equal(t, []string{"false", "true", "NULL"}, evalRows(fresh, colName), colName)
+	}
+	for _, colName := range []string{"g_bin", "g_bin_hex"} {
+		// _binary literals bind through T_varbinary -> T_json identically in released and fresh.
+		require.True(t, generatedOriginExprEqual(ctx, FindColumn(released.Cols, colName).GeneratedCol.Expr, FindColumn(fresh.Cols, colName).GeneratedCol.Expr), colName)
+		require.True(t, generatedOriginExprEqual(ctx, FindColumn(released.Cols, colName).GeneratedCol.Expr, FindColumn(recreated.Cols, colName).GeneratedCol.Expr), colName)
+		want := evalRows(fresh, colName)
+		require.Equal(t, []string{"false", "false", "NULL"}, want, colName)
+		require.Equal(t, want, evalRows(released, colName), colName)
+		require.Equal(t, want, evalRows(recreated, colName), colName)
 	}
 }

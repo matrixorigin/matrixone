@@ -1220,8 +1220,8 @@ func extractTopLevelCheckDefs(tableDef *plan.TableDef) []string {
 func standaloneSchemaExprSQL(ctx context.Context, table *TableDef, col *ColDef, saved *Expr, origin string) (string, error) {
 	// Hold unrelated catalog bindings (e.g. the JSON CAST overload) fixed
 	// when checking that the new comparison rule reproduces the saved plan.
-	ctx, casts := schemaExprBindings(ctx, saved)
-	if len(casts) == 0 {
+	ctx, legacyJSON := schemaExprBindings(ctx, saved)
+	if !legacyJSON {
 		return origin, nil
 	}
 	matches := func(sql string) bool {
@@ -1244,7 +1244,24 @@ func standaloneSchemaExprSQL(ctx context.Context, table *TableDef, col *ColDef, 
 	if ast == nil {
 		return "", moerr.NewInvalidInput(ctx, "invalid schema expression")
 	}
-	ast = schemaExprRecovery{jsonTextCasts: casts}.rewrite(ast, saved)
+	colNames := make([]string, len(table.Cols))
+	colTypes := make([]plan.Type, len(table.Cols))
+	for i, c := range table.Cols {
+		if col == nil && c.Name == catalog.Row_ID {
+			continue
+		}
+		colNames[i] = c.Name
+		colTypes[i] = c.Typ
+		colTypes[i].Table = ""
+		colTypes[i].NotNullable = false
+	}
+	binder := NewGeneratedColBinder(context.WithValue(ctx, legacyJSONStringEqualityKey{}, true), colNames, colTypes)
+	if col == nil {
+		binder.enableCanonicalNameConstValueCast()
+	}
+	ast = rewriteLegacyJSONStringComparisons(ast, func(expr tree.Expr) (*Expr, error) {
+		return binder.bindSchemaExpr(expr, false)
+	})
 	var sql string
 	if col == nil {
 		sql = formatCheckConstraintExpr(ast, tree.WithReplayableComparisonOps())
@@ -1651,7 +1668,7 @@ func replayDefaultSQL(ctx context.Context, compiler CompilerContext, col *ColDef
 // the saved expression, including any parts still evaluated at insert time.
 func standaloneDefaultExprSQL(ctx context.Context, compiler CompilerContext, col *ColDef, origin string) (string, error) {
 	saved := col.Default.Expr
-	if saved == nil || !strings.Contains(origin, "(") {
+	if saved == nil || !strings.Contains(origin, "(") || exprHasJSONStringScalar(saved) {
 		return origin, nil
 	}
 	// DEFAULT has no column inputs. Only calls and casts can produce JSON,
@@ -1670,16 +1687,6 @@ func standaloneDefaultExprSQL(ctx context.Context, compiler CompilerContext, col
 		return origin, nil
 	}
 	ctx, _ = schemaExprBindings(ctx, saved)
-	legacy := context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
-	binder := NewDefaultBinder(legacy, nil, nil, storedExprType(col.Typ), nil)
-	released, err := binder.BindExpr(unwrapParenExpr(ast), 0, false)
-	if err != nil {
-		return origin, nil
-	}
-	_, casts := schemaExprBindings(ctx, released)
-	if len(casts) == 0 {
-		return origin, nil
-	}
 
 	var proc *process.Process
 	if compiler != nil {
@@ -1707,6 +1714,21 @@ func standaloneDefaultExprSQL(ctx context.Context, compiler CompilerContext, col
 		rebound, err := buildDefaultExpr(def, col.Typ, proc)
 		return err == nil && generatedOriginExprEqual(ctx, saved, rebound.Expr)
 	}
+	// Fresh session defaults match immediately without probing legacy rules.
+	if !offline && matches(ast) {
+		return origin, nil
+	}
+	legacy := context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
+	binder := NewDefaultBinder(legacy, nil, nil, storedExprType(col.Typ), nil)
+	released, err := binder.BindExpr(unwrapParenExpr(ast), 0, false)
+	if err != nil {
+		return origin, nil
+	}
+	_, legacyJSON := schemaExprBindings(ctx, released)
+	if !legacyJSON {
+		return origin, nil
+	}
+
 	matchesSQL := func(sql string) bool {
 		replay, err := mysql.ParseOne(ctx, "select "+sql, 1)
 		if err != nil {
@@ -1731,8 +1753,10 @@ func standaloneDefaultExprSQL(ctx context.Context, compiler CompilerContext, col
 		return sql, nil
 	}
 	candidate := origin
-	if !matches(ast) {
-		ast = schemaExprRecovery{jsonTextCasts: casts}.rewrite(ast, released)
+	if !offline || !matches(ast) {
+		ast = rewriteLegacyJSONStringComparisons(ast, func(expr tree.Expr) (*Expr, error) {
+			return binder.BindExpr(expr, 0, false)
+		})
 		candidate = generatedExprSQL(ast, tree.WithReplayableComparisonOps())
 		if !matchesSQL(candidate) {
 			candidate = ""

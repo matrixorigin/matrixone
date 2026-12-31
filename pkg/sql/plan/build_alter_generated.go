@@ -597,7 +597,6 @@ func generatedKeywordSyntax(word string, prev, next int) bool {
 
 type schemaExprRecovery struct {
 	cols              []*ColDef
-	jsonTextCasts     map[*Expr]bool
 	foldedLiteralZone *time.Location
 }
 
@@ -621,15 +620,9 @@ func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 			}
 			// A string literal alone would acquire its byte length as width.
 			if bound.Typ.Id == int32(types.T_varchar) && bound.Typ.Width > 0 {
-				return schemaVarcharCast(lit, bound)
+				return schemaVarcharCast(lit, bound.Typ.Width)
 			}
 			return lit
-		}
-	}
-	if r.jsonTextCasts[bound] {
-		cast, ok := unwrapParenExpr(ast).(*tree.CastExpr)
-		if !ok || cast.Type.(*tree.T).InternalType.Family != tree.StringFamily {
-			return schemaVarcharCast(r.rewrite(ast, bound.GetF().Args[0]), bound)
 		}
 	}
 	for {
@@ -686,30 +679,25 @@ func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 			node.Expr = walk(node.Expr, args[0])
 		}
 	case *tree.FuncExpr:
-		name := ""
-		if node.FuncName != nil {
-			name = node.FuncName.Compare()
-		} else if ref, ok := node.Func.FunctionReference.(*tree.UnresolvedName); ok {
-			name = ref.ColName()
-		}
+		name := astFuncName(node)
 		switch {
 		case name == "ifnull" && len(node.Exprs) == 2 && len(args) == 3:
 			node.Exprs[0], node.Exprs[1] = walk(node.Exprs[0], args[2]), walk(node.Exprs[1], args[1])
 		case name == "nullif" && len(node.Exprs) == 2 && len(args) == 3:
 			if cmp := args[0].GetF().GetArgs(); len(cmp) == 2 {
-				if r.jsonTextCasts[cmp[0]] || r.jsonTextCasts[cmp[1]] {
-					// Only the comparison sees the cast. NULLIF returns the original operand.
-					cond := tree.NewComparisonExpr(tree.EQUAL, walk(node.Exprs[0], cmp[0]), walk(node.Exprs[1], cmp[1]))
-					null := tree.NewNumVal("", "", false, tree.P_null)
-					return tree.NewCaseExpr(nil, []*tree.When{tree.NewWhen(cond, null)}, node.Exprs[0])
-				}
 				node.Exprs[0], node.Exprs[1] = walk(node.Exprs[0], args[2]), walk(node.Exprs[1], cmp[1])
 			}
 		case (name == "date_add" || name == "date_sub") && len(node.Exprs) == 2 && len(args) == 3:
 			node.Exprs[0] = walk(node.Exprs[0], args[0])
 			r.rewriteInterval(node.Exprs[1], args[1])
 		default:
-			walkList(node.Exprs, args)
+			// Some builtins (e.g. unix_timestamp, str_to_date) append internal
+			// trailing arguments in the bound plan. Walk the SQL prefix.
+			if len(node.Exprs) <= len(args) {
+				for i := range node.Exprs {
+					node.Exprs[i] = walk(node.Exprs[i], args[i])
+				}
+			}
 		}
 	case *tree.BinaryExpr:
 		if len(args) == 3 && (bound.GetF().GetFunc().GetObjName() == "date_add" ||
@@ -722,11 +710,6 @@ func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 	case *tree.UnaryExpr:
 		unary(&node.Expr)
 	case *tree.ComparisonExpr:
-		if tuple, ok := unwrapParenExpr(node.Right).(*tree.Tuple); ok && len(r.jsonTextCasts) != 0 {
-			if recovered := r.rewriteTupleComparison(node, tuple, bound); recovered != nil {
-				return recovered
-			}
-		}
 		cmp := bound.GetF()
 		if cmp.GetFunc().GetObjName() == "not" && len(args) == 1 {
 			cmp = args[0].GetF()
@@ -786,8 +769,16 @@ func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 		}
 	case *tree.CaseExpr:
 		if len(args) == 2*len(node.Whens)+1 {
-			r.rewriteCaseConditions(node, args)
 			for i, when := range node.Whens {
+				cond := args[2*i]
+				if node.Expr == nil {
+					when.Cond = walk(when.Cond, cond)
+				} else if cmp := cond.GetF().GetArgs(); len(cmp) == 2 {
+					if i == 0 {
+						node.Expr = walk(node.Expr, cmp[0])
+					}
+					when.Cond = walk(when.Cond, cmp[1])
+				}
 				when.Val = walk(when.Val, args[2*i+1])
 			}
 			node.Else = walk(node.Else, args[len(args)-1])
@@ -796,160 +787,295 @@ func (r schemaExprRecovery) rewrite(ast tree.Expr, bound *Expr) tree.Expr {
 	return ast
 }
 
-func schemaVarcharCast(expr tree.Expr, bound *Expr) tree.Expr {
+func astFuncName(node *tree.FuncExpr) string {
+	if node.FuncName != nil {
+		return node.FuncName.Compare()
+	}
+	if ref, ok := node.Func.FunctionReference.(*tree.UnresolvedName); ok {
+		return ref.ColName()
+	}
+	return ""
+}
+
+func schemaVarcharCast(expr tree.Expr, width int32) tree.Expr {
 	target := *tree.TYPE_VARCHAR
 	target.InternalType.FamilyString = "varchar"
-	target.InternalType.DisplayWith = bound.Typ.Width
+	target.InternalType.DisplayWith = width
 	return tree.NewCastExpr(expr, &target)
 }
 
-// The binder compares a simple CASE operand independently in each WHEN.
-// If only some comparisons used text, a single cast on CASE would change
-// the others. Recover the shared operand once and expose those equalities.
-func (r schemaExprRecovery) rewriteCaseConditions(node *tree.CaseExpr, args []*Expr) {
-	var plain, text *Expr
-	for i, when := range node.Whens {
-		cond := args[2*i]
-		if node.Expr == nil {
-			when.Cond = r.rewrite(when.Cond, cond)
-			continue
-		}
-		cmp := cond.GetF().GetArgs()
-		if len(cmp) != 2 {
-			return
-		}
-		if r.jsonTextCasts[cmp[0]] {
-			text = cmp[0]
-		} else if plain == nil {
-			plain = cmp[0]
-		}
-		when.Cond = r.rewrite(when.Cond, cmp[1])
-	}
-	if text == nil {
-		node.Expr = r.rewrite(node.Expr, plain)
-		return
-	}
-	if plain == nil {
-		node.Expr = r.rewrite(node.Expr, text)
-		return
-	}
-	operand := r.rewrite(node.Expr, plain)
-	for i, when := range node.Whens {
-		left := operand
-		if bound := args[2*i].GetF().Args[0]; r.jsonTextCasts[bound] {
-			left = schemaVarcharCast(left, bound)
-		}
-		when.Cond = tree.NewComparisonExpr(tree.EQUAL, left, when.Cond)
-	}
-	node.Expr = nil
-}
-
-// The binder lowers (a, ...) < (b, ...) to (suffix AND a = b) OR a < b.
-// Recover each pair once from the ordering leaves. Keeping the tuple intact
-// lets the binder reproduce both uses of each prefix, including NULL behavior,
-// when the caller verifies the complete expression.
-func (r schemaExprRecovery) rewriteOrderedRow(left, right tree.Exprs, bound *Expr) {
-	if len(left) != len(right) {
-		return
-	}
-	for i := range left {
-		pair := bound
-		if i+1 < len(left) {
-			orExpr := bound.GetF()
-			if orExpr.GetFunc().GetObjName() != "or" || len(orExpr.Args) != 2 {
-				return
-			}
-			andExpr := orExpr.Args[0].GetF()
-			if andExpr.GetFunc().GetObjName() != "and" || len(andExpr.Args) != 2 {
-				return
-			}
-			pair, bound = orExpr.Args[1], andExpr.Args[0]
-		}
-		args := pair.GetF().GetArgs()
-		if len(args) != 2 {
-			return
-		}
-		left[i] = r.rewrite(left[i], args[0])
-		right[i] = r.rewrite(right[i], args[1])
-	}
-}
-
-func (r schemaExprRecovery) rewriteTupleComparison(node *tree.ComparisonExpr, right *tree.Tuple, bound *Expr) tree.Expr {
-	lhs, rhs := tree.Exprs{node.Left}, right.Exprs
-	if row, ok := unwrapParenExpr(node.Left).(*tree.Tuple); ok {
-		lhs = row.Exprs
-		switch node.Op {
-		case tree.LESS_THAN, tree.LESS_THAN_EQUAL, tree.GREAT_THAN, tree.GREAT_THAN_EQUAL:
-			r.rewriteOrderedRow(lhs, rhs, bound)
-			return node
-		case tree.IN, tree.NOT_IN:
-			// Tuple IN binds one row at a time, in column order.
-			rhs = nil
-			for _, item := range right.Exprs {
-				candidate, ok := unwrapParenExpr(item).(*tree.Tuple)
-				if !ok || len(candidate.Exprs) != len(lhs) {
-					return nil
-				}
-				rhs = append(rhs, candidate.Exprs...)
-			}
-		}
-	} else if node.Op != tree.IN && node.Op != tree.NOT_IN {
+// combineASTExprsBalanced mirrors combinePlanExprsBalanced so expanded IN
+// and tuple-IN lists reproduce the exact Boolean grouping of the binder.
+func combineASTExprsBalanced(op string, exprs []tree.Expr) tree.Expr {
+	if len(exprs) == 0 {
 		return nil
 	}
-	if len(lhs) == 0 {
-		return nil
-	}
-	// Row equality and IN bind in input order. Recreate the grouping and
-	// cast each operand where it was used. Casting the IN probe instead
-	// could let the binder pack a different list.
-	var i int
-	var changed bool
-	var expand func(*Expr) tree.Expr
-	expand = func(expr *Expr) tree.Expr {
-		fn := expr.GetF()
-		op, args := fn.GetFunc().GetObjName(), fn.GetArgs()
-		if op == "not" && len(args) == 1 {
-			if child := expand(args[0]); child != nil {
-				return tree.NewNotExpr(tree.NewParentExpr(child))
-			}
-			return nil
-		}
-		if len(args) != 2 {
-			return nil
-		}
-		if op == "and" || op == "or" {
-			a, b := expand(args[0]), expand(args[1])
-			if a == nil || b == nil {
-				return nil
+	level := exprs
+	for len(level) > 1 {
+		next := make([]tree.Expr, 0, (len(level)+1)/2)
+		for i := 0; i < len(level); i += 2 {
+			if i+1 == len(level) {
+				next = append(next, level[i])
+				continue
 			}
 			if op == "and" {
-				return tree.NewAndExpr(a, b)
+				next = append(next, tree.NewAndExpr(level[i], level[i+1]))
+			} else {
+				next = append(next, tree.NewOrExpr(level[i], level[i+1]))
 			}
-			return tree.NewOrExpr(a, b)
 		}
-		if i >= len(rhs) {
+		level = next
+	}
+	return level[0]
+}
+
+// rewriteLegacyJSONStringComparisons rewrites an AST bottom-up so every
+// equality comparison between a JSON expression and a character string spells
+// out v4.2.9's implicit CAST(... AS VARCHAR(65535)). Walking the SQL AST
+// directly handles arbitrary nesting (tuple BETWEEN/NOT BETWEEN, packed IN,
+// nested NULLIF, mixed simple CASE, builtins with implicit trailing plan args)
+// without depending on binder-specific plan lowering shapes.
+func rewriteLegacyJSONStringComparisons(ast tree.Expr, bind func(tree.Expr) (*Expr, error)) tree.Expr {
+	// Delegate every operand's type to the legacy binder so literal kinds
+	// (including hex/bit VARCHAR literals vs _binary VARBINARY literals and
+	// target-typed DEFAULT literals) never diverge from binder rules.
+	typeOf := func(expr tree.Expr) (types.T, bool) {
+		if expr == nil {
+			return types.T_any, false
+		}
+		bound, err := bind(expr)
+		if err != nil || bound == nil {
+			return types.T_any, false
+		}
+		return types.T(bound.Typ.Id), true
+	}
+	pairNeedsCast := func(lt types.T, lok bool, rt types.T, rok bool) (castLeft, castRight bool) {
+		if !lok || !rok {
+			return false, false
+		}
+		if lt == types.T_json && isCharacterStringType(int32(rt)) {
+			return true, false
+		}
+		if rt == types.T_json && isCharacterStringType(int32(lt)) {
+			return false, true
+		}
+		return false, false
+	}
+	legacyJSONPair := func(left, right tree.Expr) (castLeft, castRight bool) {
+		lt, lok := typeOf(left)
+		if !lok {
+			return false, false
+		}
+		rt, rok := typeOf(right)
+		return pairNeedsCast(lt, lok, rt, rok)
+	}
+	applyPairCast := func(left, right tree.Expr, castLeft, castRight bool) (tree.Expr, tree.Expr, bool) {
+		if castLeft {
+			left = schemaVarcharCast(left, types.MaxVarcharLen)
+		}
+		if castRight {
+			right = schemaVarcharCast(right, types.MaxVarcharLen)
+		}
+		return left, right, castLeft || castRight
+	}
+	castPair := func(left, right tree.Expr) (tree.Expr, tree.Expr, bool) {
+		castLeft, castRight := legacyJSONPair(left, right)
+		return applyPairCast(left, right, castLeft, castRight)
+	}
+
+	var walk func(tree.Expr) tree.Expr
+	walk = func(expr tree.Expr) tree.Expr {
+		if expr == nil {
 			return nil
 		}
-		a, b := lhs[i%len(lhs)], rhs[i]
-		i++
-		var cmp tree.ComparisonOp
-		switch op {
-		case "=":
-			cmp = tree.EQUAL
-		case "!=", "<>":
-			cmp = tree.NOT_EQUAL
-		case "<=>":
-			cmp = tree.NULL_SAFE_EQUAL
-		default:
-			return nil
+		switch node := expr.(type) {
+		case *tree.ParenExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.CastExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.BitCastExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.UnaryExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.BinaryExpr:
+			node.Left, node.Right = walk(node.Left), walk(node.Right)
+		case *tree.AndExpr:
+			node.Left, node.Right = walk(node.Left), walk(node.Right)
+		case *tree.OrExpr:
+			node.Left, node.Right = walk(node.Left), walk(node.Right)
+		case *tree.XorExpr:
+			node.Left, node.Right = walk(node.Left), walk(node.Right)
+		case *tree.NotExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.IsNullExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.IsNotNullExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.IsUnknownExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.IsNotUnknownExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.IsTrueExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.IsNotTrueExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.IsFalseExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.IsNotFalseExpr:
+			node.Expr = walk(node.Expr)
+		case *tree.RangeCond:
+			node.Left, node.From, node.To = walk(node.Left), walk(node.From), walk(node.To)
+		case *tree.Tuple:
+			for i := range node.Exprs {
+				node.Exprs[i] = walk(node.Exprs[i])
+			}
+		case *tree.ExprList:
+			for i := range node.Exprs {
+				node.Exprs[i] = walk(node.Exprs[i])
+			}
+		case *tree.SerialExtractExpr:
+			node.SerialExpr, node.IndexExpr = walk(node.SerialExpr), walk(node.IndexExpr)
+		case *tree.FuncExpr:
+			for i := range node.Exprs {
+				node.Exprs[i] = walk(node.Exprs[i])
+			}
+			if astFuncName(node) == "nullif" && len(node.Exprs) == 2 {
+				if left, right, changed := castPair(node.Exprs[0], node.Exprs[1]); changed {
+					// Only the equality sees the cast; NULLIF returns the original first operand.
+					cond := tree.NewComparisonExpr(tree.EQUAL, left, right)
+					null := tree.NewNumVal("", "", false, tree.P_null)
+					return tree.NewCaseExpr(nil, []*tree.When{tree.NewWhen(cond, null)}, node.Exprs[0])
+				}
+			}
+		case *tree.CaseExpr:
+			node.Expr = walk(node.Expr)
+			for _, when := range node.Whens {
+				when.Cond = walk(when.Cond)
+				when.Val = walk(when.Val)
+			}
+			node.Else = walk(node.Else)
+			if node.Expr != nil && len(node.Whens) > 0 {
+				if subjType, ok := typeOf(node.Expr); ok && subjType == types.T_json {
+					castMask := make([]bool, len(node.Whens))
+					textArms := 0
+					for i, when := range node.Whens {
+						rt, rok := typeOf(when.Cond)
+						if cl, _ := pairNeedsCast(subjType, true, rt, rok); cl {
+							castMask[i] = true
+							textArms++
+						}
+					}
+					switch {
+					case textArms == 0:
+					case textArms == len(node.Whens):
+						node.Expr = schemaVarcharCast(node.Expr, types.MaxVarcharLen)
+					default:
+						operand := node.Expr
+						for i, when := range node.Whens {
+							left := operand
+							if castMask[i] {
+								left = schemaVarcharCast(left, types.MaxVarcharLen)
+							}
+							when.Cond = tree.NewComparisonExpr(tree.EQUAL, left, when.Cond)
+						}
+						node.Expr = nil
+					}
+				}
+			}
+		case *tree.ComparisonExpr:
+			node.Left = walk(node.Left)
+			node.Right = walk(node.Right)
+			node.Escape = walk(node.Escape)
+			switch node.Op {
+			case tree.EQUAL, tree.NOT_EQUAL, tree.NULL_SAFE_EQUAL:
+				leftRow, lok := unwrapParenExpr(node.Left).(*tree.Tuple)
+				rightRow, rok := unwrapParenExpr(node.Right).(*tree.Tuple)
+				if lok && rok && len(leftRow.Exprs) == len(rightRow.Exprs) {
+					for i := range leftRow.Exprs {
+						leftRow.Exprs[i], rightRow.Exprs[i], _ = castPair(leftRow.Exprs[i], rightRow.Exprs[i])
+					}
+				} else {
+					node.Left, node.Right, _ = castPair(node.Left, node.Right)
+				}
+			case tree.IN, tree.NOT_IN:
+				rightTuple, ok := unwrapParenExpr(node.Right).(*tree.Tuple)
+				if !ok || len(rightTuple.Exprs) == 0 {
+					return node
+				}
+				if leftRow, ok := unwrapParenExpr(node.Left).(*tree.Tuple); ok && len(leftRow.Exprs) > 0 {
+					leftTypes := make([]types.T, len(leftRow.Exprs))
+					leftOK := make([]bool, len(leftRow.Exprs))
+					for j, item := range leftRow.Exprs {
+						leftTypes[j], leftOK[j] = typeOf(item)
+					}
+					type pairCast struct{ left, right bool }
+					rows := make([]*tree.Tuple, 0, len(rightTuple.Exprs))
+					casts := make([][]pairCast, 0, len(rightTuple.Exprs))
+					needsExpand := false
+					for _, item := range rightTuple.Exprs {
+						candidate, ok := unwrapParenExpr(item).(*tree.Tuple)
+						if !ok || len(candidate.Exprs) != len(leftRow.Exprs) {
+							return node
+						}
+						rows = append(rows, candidate)
+						rowCasts := make([]pairCast, len(leftRow.Exprs))
+						for j := range leftRow.Exprs {
+							rt, rok := typeOf(candidate.Exprs[j])
+							cl, cr := pairNeedsCast(leftTypes[j], leftOK[j], rt, rok)
+							rowCasts[j] = pairCast{cl, cr}
+							needsExpand = needsExpand || cl || cr
+						}
+						casts = append(casts, rowCasts)
+					}
+					if !needsExpand {
+						return node
+					}
+					candidates := make([]tree.Expr, 0, len(rows))
+					for rIdx, row := range rows {
+						eqs := make([]tree.Expr, len(leftRow.Exprs))
+						for j := range leftRow.Exprs {
+							l, r, _ := applyPairCast(leftRow.Exprs[j], row.Exprs[j], casts[rIdx][j].left, casts[rIdx][j].right)
+							eqs[j] = tree.NewComparisonExpr(tree.EQUAL, l, r)
+						}
+						candidates = append(candidates, combineASTExprsBalanced("and", eqs))
+					}
+					combined := combineASTExprsBalanced("or", candidates)
+					if node.Op == tree.NOT_IN {
+						combined = tree.NewNotExpr(tree.NewParentExpr(combined))
+					}
+					return tree.NewParentExpr(combined)
+				}
+				leftType, lok := typeOf(node.Left)
+				if !lok {
+					return node
+				}
+				type pairCast struct{ left, right bool }
+				itemCasts := make([]pairCast, len(rightTuple.Exprs))
+				needsExpand := false
+				for i, item := range rightTuple.Exprs {
+					rt, rok := typeOf(item)
+					cl, cr := pairNeedsCast(leftType, true, rt, rok)
+					itemCasts[i] = pairCast{cl, cr}
+					needsExpand = needsExpand || cl || cr
+				}
+				if !needsExpand {
+					return node
+				}
+				cmpOp, joinOp := tree.EQUAL, "or"
+				if node.Op == tree.NOT_IN {
+					cmpOp, joinOp = tree.NOT_EQUAL, "and"
+				}
+				items := make([]tree.Expr, len(rightTuple.Exprs))
+				for i, item := range rightTuple.Exprs {
+					l, r, _ := applyPairCast(node.Left, item, itemCasts[i].left, itemCasts[i].right)
+					items[i] = tree.NewComparisonExpr(cmpOp, l, r)
+				}
+				return tree.NewParentExpr(combineASTExprsBalanced(joinOp, items))
+			}
 		}
-		changed = changed || r.jsonTextCasts[args[0]] || r.jsonTextCasts[args[1]]
-		return tree.NewComparisonExpr(cmp, r.rewrite(a, args[0]), r.rewrite(b, args[1]))
+		return expr
 	}
-	if ast := expand(bound); changed && ast != nil && i == len(rhs) {
-		return tree.NewParentExpr(ast)
-	}
-	return nil
+	return walk(ast)
 }
 
 func (r schemaExprRecovery) rewriteInterval(ast tree.Expr, amount *Expr) {

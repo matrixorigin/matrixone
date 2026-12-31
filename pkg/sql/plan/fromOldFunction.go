@@ -61,21 +61,20 @@ type legacyBinBindingKey struct{}
 // Restore the saved function semantics when rebinding schema SQL.
 // The released binder used the same mode for every call in an expression.
 func schemaExprRebindContext(ctx context.Context, expr *Expr) context.Context {
-	ctx, casts := schemaExprBindings(ctx, expr)
-	if len(casts) != 0 {
+	ctx, legacyJSONEquality := schemaExprBindings(ctx, expr)
+	if legacyJSONEquality {
 		ctx = context.WithValue(ctx, legacyJSONStringEqualityKey{}, true)
 	}
 	return ctx
 }
 
 // Internal replay can reuse the old comparison rule. Standalone CREATE
-// needs the individual conversions so it can express them in SQL instead.
-func schemaExprBindings(ctx context.Context, expr *Expr) (context.Context, map[*Expr]bool) {
+// detects whether the saved plan relies on it and spells out each cast in SQL.
+func schemaExprBindings(ctx context.Context, expr *Expr) (context.Context, bool) {
 	var legacyJSONText, realJSONText bool
 	var legacyStrToDate, legacyPeriod, legacyEpoch, legacyFormat, legacyIntegerCast bool
 	var legacyJSONCast, explicitJSONCast bool
-	var jsonTextCasts map[*Expr]bool
-	var stringScalar bool
+	var legacyJSONEquality, stringScalar bool
 	var binComparison bool
 	_ = visitPlanExprTree(expr, func(node *Expr) error {
 		call := node.GetF()
@@ -97,14 +96,9 @@ func schemaExprBindings(ctx context.Context, expr *Expr) (context.Context, map[*
 				break
 			}
 			for _, arg := range call.Args {
-				cast := catalogImplicitCast(arg)
-				if cast == nil || cast.Args[0].Typ.Id != int32(types.T_json) {
-					continue
+				if cast := catalogImplicitCast(arg); cast != nil && cast.Args[0].Typ.Id == int32(types.T_json) {
+					legacyJSONEquality = true
 				}
-				if jsonTextCasts == nil {
-					jsonTextCasts = make(map[*Expr]bool)
-				}
-				jsonTextCasts[arg] = true
 			}
 		}
 		if id == function.FROM_UNIXTIME {
@@ -163,7 +157,7 @@ func schemaExprBindings(ctx context.Context, expr *Expr) (context.Context, map[*
 	// expression can also contain a user-written text cast alongside a
 	// string scalar. Keep the fresh binding in that case.
 	if stringScalar {
-		jsonTextCasts = nil
+		legacyJSONEquality = false
 	}
 	if legacyIntegerCast {
 		ctx = context.WithValue(ctx, legacyIntegerCastBindingKey{}, true)
@@ -186,7 +180,18 @@ func schemaExprBindings(ctx context.Context, expr *Expr) (context.Context, map[*
 	if legacyJSONText && !realJSONText {
 		ctx = context.WithValue(ctx, legacyJSONTextComparisonKey{}, true)
 	}
-	return ctx, jsonTextCasts
+	return ctx, legacyJSONEquality
+}
+
+func exprHasJSONStringScalar(expr *Expr) bool {
+	found := false
+	_ = visitPlanExprTree(expr, func(node *Expr) error {
+		if id, _ := function.DecodeOverloadID(node.GetF().GetFunc().GetObj()); id == function.JSON_STRING_SCALAR {
+			found = true
+		}
+		return nil
+	})
+	return found
 }
 
 func exprHasFreshIntegerCast(expr *Expr) bool {
