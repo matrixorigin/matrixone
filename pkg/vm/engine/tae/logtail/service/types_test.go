@@ -18,8 +18,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 )
 
 func TestTableID(t *testing.T) {
@@ -56,4 +58,17 @@ func TestTableID(t *testing.T) {
 		tbID := MarshalTableID(&c.tb)
 		c.evaluate(t, taID, tbID)
 	}
+}
+
+func TestSubscriptionLogField(t *testing.T) {
+	table := &api.TableID{
+		DbId: 1, TbId: ^uint64(0), PartitionId: 3, AccId: 4,
+		DbName: "db\n", TbName: "t\"表\\\x00", PrimarySeqnum: 5,
+	}
+	// A newer peer can send fields the receiver does not recognize.
+	require.NoError(t, table.Unmarshal([]byte{0xa0, 0x06, 0x01}))
+	ts := &timestamp.Timestamp{PhysicalTime: -12, LogicalTime: 3, NodeID: 4}
+	require.Equal(t, zap.String("table", table.String()), subscriptionLogField("table", table))
+	require.Equal(t, zap.String("To", ts.String()), subscriptionLogField("To", ts))
+	require.Equal(t, zap.String("table", ""), subscriptionLogField("table", &api.TableID{}))
 }

@@ -783,7 +783,10 @@ func (ss *Session) SendErrorResponse(
 func (ss *Session) SendSubscriptionResponse(
 	sendCtx context.Context, tail logtail.TableLogtail, closeCB func(),
 ) error {
-	ss.logger.Info("send subscription response", zap.Stringer("table", tail.Table), zap.Stringer("To", tail.Ts))
+	if ss.logger.Enabled(zap.InfoLevel) {
+		ss.logger.Info("send subscription response",
+			subscriptionLogField("table", tail.Table), subscriptionLogField("To", tail.Ts))
+	}
 	// Snapshot progress shares the incremental admission frontier: a delayed
 	// read barrier must not enqueue an older update after this subscription.
 	to := *tail.Ts
