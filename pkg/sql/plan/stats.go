@@ -3444,7 +3444,13 @@ func scansCatalogOfAllAccounts(node *plan.Node) bool {
 		if col == nil || int(col.ColPos) >= len(node.TableDef.Cols) || exprHasColRef(value) {
 			continue
 		}
-		switch node.TableDef.Cols[col.ColPos].Name {
+		column := node.TableDef.Cols[col.ColPos].Name
+		// The planner makes a prefix of the composite key from complete values, the
+		// account first. A prefix of any other column can match many tables.
+		if strings.HasPrefix(name, "prefix_") && column != catalog.CPrimaryKeyColName {
+			continue
+		}
+		switch column {
 		case catalog.SystemRelAttr_AccID, catalog.CPrimaryKeyColName,
 			catalog.SystemRelAttr_ID, catalog.SystemColAttr_RelID, catalog.SystemColAttr_UniqName:
 			// Constant lists are folded to vectors.

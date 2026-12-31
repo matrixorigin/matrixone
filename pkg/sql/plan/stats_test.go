@@ -4676,6 +4676,8 @@ func catalogScan(id uint64, filters ...*planpb.Expr) *planpb.Node {
 		TableDef: &planpb.TableDef{TblId: id, Name: "mo_test", Cols: []*planpb.ColDef{
 			{Name: catalog.SystemRelAttr_AccID, Typ: planpb.Type{Id: int32(types.T_uint32)}},
 			{Name: catalog.SystemRelAttr_Kind, Typ: planpb.Type{Id: int32(types.T_varchar)}},
+			{Name: catalog.CPrimaryKeyColName, Typ: planpb.Type{Id: int32(types.T_varchar)}},
+			{Name: catalog.SystemColAttr_UniqName, Typ: planpb.Type{Id: int32(types.T_varchar)}},
 		}},
 	}
 }
@@ -4717,13 +4719,21 @@ func TestScansCatalogOfAllAccounts(t *testing.T) {
 	for _, n := range []int{100, 101} {
 		for _, values := range []*planpb.Expr{list(n), folded(n)} {
 			require.Equal(t, n > 100, all(filter(0, values)))
-			require.Equal(t, n > 100, all(call("prefix_in", column(0), values)))
+			require.Equal(t, n > 100, all(call("in", column(3), values)))
+			require.Equal(t, n > 100, all(call("prefix_in", column(2), values)))
+			require.True(t, all(call("prefix_in", column(3), values)))
 		}
 	}
 
 	// Only a comparison with a few values limits the scan.
 	require.False(t, all(call("=", constant, column(0))))
-	require.False(t, all(call("prefix_eq", column(0), constant)))
+	require.False(t, all(call("prefix_eq", column(2), constant)))
+	// A prefix of a text column can be the start of many table IDs.
+	name := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_varchar)},
+		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1"}}}}
+	require.False(t, all(call("=", column(3), name)))
+	require.True(t, all(call("prefix_eq", column(3), name)))
+	require.True(t, all(call("prefix_eq", column(0), constant)))
 	for _, name := range []string{"<", "<=", ">", ">=", "<>", "not_in", "like"} {
 		require.True(t, all(call(name, column(0), constant)), name)
 		require.True(t, all(call(name, constant, column(0))), name)
