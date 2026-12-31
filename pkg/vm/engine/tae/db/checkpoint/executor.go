@@ -231,8 +231,15 @@ func (job *checkpointJob) doGlobalCheckpoint(
 	}
 
 	entry.SetLocation(location, location)
-
 	files = append(files, location.Name().String())
+
+	// Before the checkpoint is visible, so that no opened table waits for it.
+	cached, cacheErr := logtail.CacheCheckpointMeta(job.executor.ctx, location, runner.rt.Fs)
+	if cacheErr != nil {
+		logutil.Warn("GCKP-Cache-Meta-Error", zap.Error(cacheErr))
+	}
+	fields = append(fields, zap.Bool("meta-cached", cached))
+
 	var name string
 	if name, err = runner.saveCheckpoint(entry.start, entry.end); err != nil {
 		runner.store.RemoveGCKPIntent()

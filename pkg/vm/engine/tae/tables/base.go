@@ -71,8 +71,10 @@ func newBaseObject(
 	}
 	obj.meta.Store(meta)
 	if rt != nil && rt.Scheduler != nil {
+		// Only the ID: this version of the entry has the transaction that created it.
+		id := meta.AsCommonID()
 		meta.SetAppendMaxBookmarkScheduler(func(fn func() error) error {
-			_, err := rt.Scheduler.ScheduleScopedFn(nil, tasks.IOTask, meta.AsCommonID(), fn)
+			_, err := rt.Scheduler.ScheduleScopedFn(nil, tasks.IOTask, id, fn)
 			return err
 		})
 	}
@@ -84,11 +86,11 @@ func (obj *baseObject) initAppendMVCC(meta *catalog.ObjectEntry) {
 	obj.appendMVCC.SetAppendListener(
 		obj.OnApplyAppend)
 	obj.appendMVCC.SetAppendMaxListener(func(max types.TS) {
-		meta.UpdateAppendMaxCommit(max)
+		obj.meta.Load().UpdateAppendMaxCommit(max)
 	})
 	obj.appendMVCC.SetAppendMaxStateListener(func(finalized bool) {
 		if !finalized {
-			meta.MarkAppendMaxSealedWaiting()
+			obj.meta.Load().MarkAppendMaxSealedWaiting()
 		}
 	})
 	obj.RWMutex = obj.appendMVCC.RWMutex
@@ -96,7 +98,11 @@ func (obj *baseObject) initAppendMVCC(meta *catalog.ObjectEntry) {
 
 func (obj *baseObject) GetMutex() *sync.RWMutex { return obj.RWMutex }
 func (obj *baseObject) UpdateMeta(meta any) {
-	obj.meta.Store(meta.(*catalog.ObjectEntry))
+	entry := meta.(*catalog.ObjectEntry)
+	obj.meta.Store(entry)
+	if obj.appendMVCC != nil {
+		obj.appendMVCC.SetMeta(entry)
+	}
 }
 
 func (obj *baseObject) OnApplyAppend(n txnif.AppendNode) (err error) {
@@ -511,6 +517,44 @@ func (obj *baseObject) containsWithLoad(
 	return
 }
 
+// blocksByKeys tells which blocks of a persisted object can have one of the
+// keys, by the zone maps of the blocks. Without it, a few keys would be probed
+// in the bloom filters of all blocks, and the false positives load blocks.
+func (obj *baseObject) blocksByKeys(
+	ctx context.Context,
+	keys *vector.Vector,
+	keysZM index.ZM,
+) (func(block int) bool, error) {
+	meta := obj.meta.Load()
+	if meta.BlockCnt() <= 1 || keys.GetType().IsFloat() {
+		return func(int) bool { return true }, nil
+	}
+	if zm := meta.SortKeyZoneMap(); zm.IsInited() && !zoneMapMayHaveKeys(zm, keys, keysZM) {
+		return func(int) bool { return false }, nil
+	}
+	location := meta.ObjectLocation()
+	objectMeta, err := objectio.FastLoadObjectMeta(ctx, &location, false, obj.rt.Fs)
+	if err != nil {
+		return nil, err
+	}
+	data, ok := objectMeta.DataMeta()
+	if !ok {
+		return func(int) bool { return true }, nil
+	}
+	seqnum := meta.GetSchema().GetSingleSortKey().SeqNum
+	return func(block int) bool {
+		zm := data.GetBlockMeta(uint32(block)).MustGetColumn(seqnum).ZoneMap()
+		return !zm.IsInited() || zoneMapMayHaveKeys(zm, keys, keysZM)
+	}, nil
+}
+
+func zoneMapMayHaveKeys(zm index.ZM, keys *vector.Vector, keysZM index.ZM) bool {
+	if keysZM.Valid() {
+		return zm.FastIntersect(keysZM)
+	}
+	return zm.FastContainsAny(keys)
+}
+
 func (obj *baseObject) persistedGetDuplicatedRows(
 	ctx context.Context,
 	txn txnif.TxnReader,
@@ -530,7 +574,14 @@ func (obj *baseObject) persistedGetDuplicatedRows(
 	if err != nil {
 		return
 	}
+	mayHaveKeys, err := obj.blocksByKeys(ctx, keys, keysZM)
+	if err != nil {
+		return err
+	}
 	for i := 0; i < obj.meta.Load().BlockCnt(); i++ {
+		if !mayHaveKeys(i) {
+			continue
+		}
 		sels, err := pkIndex.BatchDedup(
 			ctx,
 			keys,
@@ -577,7 +628,14 @@ func (obj *baseObject) persistedContains(
 	if err != nil {
 		return
 	}
+	mayHaveKeys, err := obj.blocksByKeys(ctx, keys, keysZM)
+	if err != nil {
+		return err
+	}
 	for i := 0; i < obj.meta.Load().BlockCnt(); i++ {
+		if !mayHaveKeys(i) {
+			continue
+		}
 		sels, err := pkIndex.BatchDedup(
 			ctx,
 			keys,

@@ -52,15 +52,14 @@ func (o *flushReadyObject) EstimateMemSize() int { return o.size }
 type flushAdmissionScheduler struct {
 	tasks.TaskScheduler
 	scopes [][]model.ID
+	types  []tasks.TaskType
 	failAt int
 }
 
 func (s *flushAdmissionScheduler) ScheduleMultiScopedTxnTask(
 	_ *tasks.Context, taskType tasks.TaskType, scopes []model.ID, _ tasks.TxnTaskFactory,
 ) (tasks.Task, error) {
-	if taskType != tasks.FlushTableTailTask {
-		panic("unexpected task type")
-	}
+	s.types = append(s.types, taskType)
 	// Retain the caller's slice so later chunk/retry mutation is observable.
 	s.scopes = append(s.scopes, scopes)
 	if len(s.scopes) == s.failAt {
@@ -219,6 +218,26 @@ func TestFlushDeadlineWaitsForAllData(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFlushSizeSelectsWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		sizes [2]int // of the data and of the tombstones
+		want  tasks.TaskType
+	}{
+		{[2]int{100, 100}, tasks.FlushSmallTableTailTask},
+		{[2]int{mpool.MB, 0}, tasks.FlushTableTailTask},
+		{[2]int{mpool.MB / 2, mpool.MB / 2}, tasks.FlushTableTailTask},
+	} {
+		f := newFlushSelectionFixture(t, []bool{true}, []bool{true})
+		f.objects[0].size, f.objects[1].size = tc.sizes[0], tc.sizes[1]
+		require.NoError(t, f.flusher.fireFlushTabletail(f.table, f.end(), types.TS{}))
+		require.Equal(t, []tasks.TaskType{tc.want}, f.scheduler.types)
+	}
+	// Only tombstones.
+	f := newFlushSelectionFixture(t, nil, []bool{true})
+	require.NoError(t, f.flusher.fireFlushTabletail(f.table, f.end(), types.TS{}))
+	require.Equal(t, []tasks.TaskType{tasks.FlushSmallTableTailTask}, f.scheduler.types)
 }
 
 func TestFlushPartialPrefixUsesItsOwnMemory(t *testing.T) {

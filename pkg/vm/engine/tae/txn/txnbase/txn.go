@@ -215,7 +215,12 @@ func (txn *Txn) doCommitWithCallback(ctx context.Context, onCommit func()) (err 
 		return nil
 	}
 
-	return txn.commit1PC(ctx, onCommit)
+	return txn.commit1PC(ctx, onCommit, txn.Mgr.OnOpTxn)
+}
+
+// CommitReplay commits a transaction of the log in this goroutine.
+func (txn *Txn) CommitReplay(ctx context.Context) error {
+	return txn.commit1PC(ctx, nil, txn.Mgr.runReplayTxn)
 }
 
 func (txn *Txn) GetStore() txnif.TxnStore {

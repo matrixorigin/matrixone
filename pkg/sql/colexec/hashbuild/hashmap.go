@@ -34,6 +34,7 @@ import (
 )
 
 type HashmapBuilder struct {
+	fullLookup bool
 	needDupVec bool
 	// InputBatchRowCount is the physical retained row count published with the JoinMap.
 	InputBatchRowCount int
@@ -325,6 +326,7 @@ func (hb *HashmapBuilder) Prepare(
 }
 
 func (hb *HashmapBuilder) Reset(proc *process.Process, hashTableHasNotSent bool) {
+	hb.fullLookup = false
 	hb.detachAndPruneCachedIterators()
 	if hashTableHasNotSent || hb.InputBatchRowCount == 0 {
 		hb.FreeHashMapAndBatches(proc)
@@ -796,6 +798,12 @@ func (hb *HashmapBuilder) buildHashmap(
 	implicitRows := needAllocateSels && !hashOnPK && !hb.IsDedup &&
 		hb.AuxiliaryRowIdColIdx == 0 && hb.InputBatchRowCount <= math.MaxInt32 &&
 		hb.GetGroupCount() == 0 && hb.Sels.Size() == 0
+	if hb.fullLookup && implicitRows && useIntHashMap && !needUniqueVec &&
+		!hb.TrackNullKeys && !hb.RecordNullKeyRows && hb.joinDiagnostic == nil {
+		if done, err := hb.buildLookupRuns(proc, itr); done || err != nil {
+			return err
+		}
+	}
 	if needAllocateSels && !implicitRows {
 		if err := hb.initGroupSels(proc, 0); err != nil {
 			return err

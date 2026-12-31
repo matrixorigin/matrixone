@@ -80,7 +80,7 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 	}
 	aggID := sortNode.Children[0]
 	agg := builder.qry.Nodes[aggID]
-	if !lateGroupFetchAggIsPlain(agg) {
+	if !lateGroupFetchAggIsPlain(agg) || len(agg.GroupBy) < 2 {
 		return
 	}
 	groupTag := agg.BindingTags[0]
@@ -125,20 +125,8 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 		}
 	}
 
-	fetch := DeepCopyNode(scan)
 	fetchTag := builder.genNewBindTag()
-	fetch.BindingTags = []int32{fetchTag}
-	fetch.Children = nil
-	fetch.FilterList = nil
-	fetch.BlockFilterList = nil
-	fetch.RuntimeFilterProbeList = nil
-	fetch.RuntimeFilterBuildList = nil
-	fetch.Limit, fetch.Offset = nil, nil
-	fetch.ProjectList = nil
-	fetch.SendMsgList, fetch.RecvMsgList = nil, nil
-	// Its columns stand for group outputs: result metadata does not trace them
-	// to the table, as it does not trace a group output.
-	fetch.LateGroupFetch = true
+	fetch := lateGroupFetchScan(scan, fetchTag)
 
 	pkType := agg.GroupBy[pkPos].Typ
 	pkCol := agg.GroupBy[pkPos].GetCol()
@@ -155,15 +143,7 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 	// try it, and taken back when it cannot be made, before anything of main's
 	// plan has changed.
 	nodeCount := len(builder.qry.Nodes)
-	// The second scan is named as the first, alias included.
-	scanTag := scan.BindingTags[0]
-	builder.inheritScanTableAlias(scanTag, fetchTag)
-	builder.tag2Table[fetchTag] = fetch.TableDef
-	for i := range fetch.TableDef.Cols {
-		if name, ok := builder.nameByColRef[[2]int32{scanTag, int32(i)}]; ok {
-			builder.nameByColRef[[2]int32{fetchTag, int32(i)}] = name
-		}
-	}
+	builder.registerGroupFetchScan(scan, fetch)
 	fetchID := builder.appendNode(fetch, builder.ctxByNode[scanID])
 	joinID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_JOIN,
@@ -232,11 +212,41 @@ func (builder *QueryBuilder) fetchGroupColumnsLate(rootID int32) {
 	project.Children[0] = upperID
 }
 
+func lateGroupFetchScan(scan *plan.Node, fetchTag int32) *plan.Node {
+	fetch := DeepCopyNode(scan)
+	fetch.BindingTags = []int32{fetchTag}
+	fetch.Children = nil
+	fetch.FilterList = nil
+	fetch.BlockFilterList = nil
+	fetch.RuntimeFilterProbeList = nil
+	fetch.RuntimeFilterBuildList = nil
+	fetch.Limit, fetch.Offset = nil, nil
+	fetch.ProjectList = nil
+	fetch.SendMsgList, fetch.RecvMsgList = nil, nil
+	// Its columns stand for group outputs: result metadata does not trace them
+	// to the table, as it does not trace a group output.
+	fetch.LateGroupFetch = true
+	return fetch
+}
+
+func (builder *QueryBuilder) registerGroupFetchScan(scan, fetch *plan.Node) {
+	fetchTag := fetch.BindingTags[0]
+	// The second scan is named as the first, alias included.
+	scanTag := scan.BindingTags[0]
+	builder.inheritScanTableAlias(scanTag, fetchTag)
+	builder.tag2Table[fetchTag] = fetch.TableDef
+	for i := range fetch.TableDef.Cols {
+		if name, ok := builder.nameByColRef[[2]int32{scanTag, int32(i)}]; ok {
+			builder.nameByColRef[[2]int32{fetchTag, int32(i)}] = name
+		}
+	}
+}
+
 // lateGroupFetchAggIsPlain accepts a hash aggregate without grouping sets,
 // rollup or other options that give group positions a meaning.
 func lateGroupFetchAggIsPlain(agg *plan.Node) bool {
 	if agg.NodeType != plan.Node_AGG || len(agg.Children) != 1 || len(agg.BindingTags) < 2 ||
-		len(agg.GroupBy) < 2 || agg.ExtraOptions != "" || agg.RollupFilter ||
+		len(agg.GroupBy) == 0 || agg.ExtraOptions != "" || agg.RollupFilter ||
 		len(agg.PhysicalEqualityKeyList) > 0 || hasInactiveGroupingColumn(agg.GroupingFlag) {
 		return false
 	}
@@ -335,6 +345,20 @@ func (builder *QueryBuilder) lateGroupFetchScanIsPlain(scanID int32) bool {
 // the aggregate, nothing below the aggregate reads them, and neither HAVING
 // nor the sort keys use the group outputs they become.
 func (builder *QueryBuilder) lateGroupFetchColumnsUnusedBelow(agg, sortNode *plan.Node, scanID, groupTag int32, deferred map[int32]struct{}) bool {
+	above := make(map[[2]int32]int)
+	increaseRefCntForExprList(agg.FilterList, 1, above)
+	for _, o := range sortNode.OrderBy {
+		increaseRefCnt(o.Expr, 1, above)
+	}
+	for pos := range deferred {
+		if above[[2]int32{groupTag, pos}] > 0 {
+			return false
+		}
+	}
+	return builder.groupLabelsUnusedBelow(agg, scanID, deferred)
+}
+
+func (builder *QueryBuilder) groupLabelsUnusedBelow(agg *plan.Node, scanID int32, deferred map[int32]struct{}) bool {
 	if !builder.lateGroupFetchInnerPath(agg.Children[0], scanID) {
 		return false
 	}
@@ -348,16 +372,6 @@ func (builder *QueryBuilder) lateGroupFetchColumnsUnusedBelow(agg, sortNode *pla
 	increaseRefCntForExprList(agg.AggList, 1, reads)
 	for key := range cols {
 		if reads[key] > 0 {
-			return false
-		}
-	}
-	above := make(map[[2]int32]int)
-	increaseRefCntForExprList(agg.FilterList, 1, above)
-	for _, o := range sortNode.OrderBy {
-		increaseRefCnt(o.Expr, 1, above)
-	}
-	for pos := range deferred {
-		if above[[2]int32{groupTag, pos}] > 0 {
 			return false
 		}
 	}
