@@ -985,6 +985,9 @@ type FuncExpr struct {
 }
 
 func (node *FuncExpr) Format(ctx *FmtCtx) {
+	if ctx.visitFunction != nil {
+		ctx.visitFunction(node)
+	}
 	if ctx.viewDefinition {
 		if value, ok := viewNameConstValue(node); ok {
 			// NAME_CONST returns its literal value. Keep the view export
@@ -2131,7 +2134,13 @@ func (s SampleExpr) Format(ctx *FmtCtx) {
 			ctx.WriteString(", 'row'")
 		}
 	} else {
-		ctx.WriteString(fmt.Sprintf("%.1f percent", s.k))
+		// The parser keeps up to two percentage decimals. Preserve them so
+		// formatting a stored view cannot change its sampling threshold.
+		percent := strconv.FormatFloat(s.k, 'f', -1, 64)
+		if !strings.Contains(percent, ".") {
+			percent += ".0"
+		}
+		ctx.WriteString(percent + " percent")
 	}
 	ctx.WriteByte(')')
 }

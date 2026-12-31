@@ -266,6 +266,19 @@ func (p *parsedViewDefinition) free() {
 	p.statements = nil
 }
 
+func (viewData *ViewData) parseSQL(ctx context.Context, lowerCaseTableNames int64) ([]tree.Statement, int64, string, error) {
+	parserSQLMode := legacyViewParserSQLMode
+	if viewData.SQLMode != nil {
+		parserSQLMode = *viewData.SQLMode
+	}
+	if viewData.LowerCaseTableNames != nil {
+		lowerCaseTableNames = *viewData.LowerCaseTableNames
+	}
+	statements, err := parsers.ParseWithSQLMode(
+		ctx, dialect.MYSQL, viewData.Stmt, lowerCaseTableNames, parserSQLMode)
+	return statements, lowerCaseTableNames, parserSQLMode, err
+}
+
 func parsePersistedViewDefinition(
 	ctx CompilerContext,
 	persistedViewData string,
@@ -286,16 +299,7 @@ func parsePersistedViewDefinition(
 			return nil, err
 		}
 	}
-	parserSQLMode := legacyViewParserSQLMode
-	if viewData.SQLMode != nil {
-		parserSQLMode = *viewData.SQLMode
-	}
-	lowerCaseTableNames := ctx.GetLowerCaseTableNames()
-	if viewData.LowerCaseTableNames != nil {
-		lowerCaseTableNames = *viewData.LowerCaseTableNames
-	}
-	statements, err := parsers.ParseWithSQLMode(
-		ctx.GetContext(), dialect.MYSQL, viewData.Stmt, lowerCaseTableNames, parserSQLMode)
+	statements, lowerCaseTableNames, parserSQLMode, err := viewData.parseSQL(ctx.GetContext(), ctx.GetLowerCaseTableNames())
 	parsed := &parsedViewDefinition{statements: statements}
 	transferred := false
 	defer func() {
