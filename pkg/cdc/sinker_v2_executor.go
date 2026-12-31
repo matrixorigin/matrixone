@@ -226,11 +226,10 @@ func (e *Executor) BeginTx(ctx context.Context) error {
 	if e.tx != nil {
 		return moerr.NewInternalError(ctx, "transaction already active")
 	}
-	if err := checkTaskLease(ctx); err != nil {
+	if err := e.ensureConnection(ctx); err != nil {
 		return err
 	}
-
-	if err := e.ensureConnection(ctx); err != nil {
+	if err := checkTaskLease(ctx); err != nil {
 		return err
 	}
 
@@ -257,9 +256,7 @@ func (e *Executor) CommitTx(ctx context.Context) error {
 		return nil // Idempotent
 	}
 	if err := checkTaskLease(ctx); err != nil {
-		_ = e.tx.Rollback()
-		e.tx = nil
-		e.resetRecordedTxn()
+		_ = e.RollbackTx(ctx)
 		return err
 	}
 
@@ -318,10 +315,12 @@ func (e *Executor) ExecSQL(
 	e.recordTxnSQL(sqlBuf)
 
 	execFunc := func() error {
-		if err := checkExecutorStop(ctx, ar); err != nil {
+		// Validate once per send, after reconnect or retry backoff. Renewal
+		// can block, so observe any pause that arrived while it ran.
+		if err := checkTaskLease(ctx); err != nil {
 			return err
 		}
-		if err := e.ensureConnection(ctx); err != nil {
+		if err := checkExecutorStop(ctx, ar); err != nil {
 			return err
 		}
 
@@ -353,13 +352,10 @@ func (e *Executor) ExecSQL(
 }
 
 func checkTaskLease(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if lease := taskservice.TaskLeaseFromContext(ctx); lease != nil {
 		return lease.EnsureValid(ctx)
 	}
-	return nil
+	return ctx.Err()
 }
 
 func isExecutorStopError(err error) bool {
@@ -384,7 +380,7 @@ func checkExecutorStop(ctx context.Context, ar *ActiveRoutine) error {
 		default:
 		}
 	}
-	return checkTaskLease(ctx)
+	return nil
 }
 
 func (e *Executor) execWithRetry(
@@ -627,6 +623,11 @@ func (e *Executor) ensureConnection(ctx context.Context) error {
 		return nil
 	}
 
+	// An expired owner should not start a reconnect. Check again before
+	// sending the statement because opening the connection can block.
+	if err := checkTaskLease(ctx); err != nil {
+		return err
+	}
 	if err := e.Connect(ctx); err != nil {
 		return err
 	}

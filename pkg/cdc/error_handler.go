@@ -130,6 +130,10 @@ func isStreamControlError(err error) bool {
 	if err == nil {
 		return false
 	}
+	// A canceled metadata RPC is a failed verification, not a user pause.
+	if errors.Is(err, taskservice.ErrTaskLeaseUnverified) {
+		return false
+	}
 	return errors.Is(err, taskservice.ErrTaskLeaseLost) || IsPauseOrCancelError(err.Error())
 }
 

@@ -3175,8 +3175,9 @@ func TestWatermarkBarrierBatchDeadline(t *testing.T) {
 		ctx := t.Context()
 		held := &heldBarrierExecutor{entered: make(chan struct{}, 1)}
 		u := NewCDCWatermarkUpdater(t.Name(), held, WithBarrierExecutor(&heldBarrierExecutor{}))
-		var jobs []any
-		for i := range 199 {
+		const barriers = 199 // Fill one queue batch with task barriers and one global flush.
+		jobs := make([]any, 0, barriers+1)
+		for i := range barriers {
 			id := fmt.Sprint(i)
 			k := WatermarkKey{TaskId: id, DBName: "db", TableName: "t"}
 			u.cacheUncommitted[k] = types.BuildTS(10, 1)
@@ -3191,7 +3192,7 @@ func TestWatermarkBarrierBatchDeadline(t *testing.T) {
 		for _, item := range jobs {
 			require.Error(t, item.(*UpdaterJob).GetResult().Err)
 		}
-		require.Len(t, u.cacheUncommitted, 199)
+		require.Len(t, u.cacheUncommitted, barriers)
 		require.Empty(t, u.cacheCommitting)
 	})
 }

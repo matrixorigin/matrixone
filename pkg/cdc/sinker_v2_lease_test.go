@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
+	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 )
 
@@ -533,6 +534,23 @@ func TestSinker2StaleOwnerBlockedBeforeSingleTxnCommit(t *testing.T) {
 	require.Equal(t, map[int]bool{5000: true}, target.rows())
 }
 
+func TestExecutorChecksLeaseAfterReconnect(t *testing.T) {
+	lease := &controlledLease{}
+	ctx := taskservice.WithTaskLease(t.Context(), lease)
+	db := newLeaseTargetStore().openDB("old")
+	defer db.Close()
+	stub := gostub.Stub(&OpenDbConn, func(context.Context, string, string, string, int, string) (*sql.DB, error) {
+		lease.setErr(taskservice.ErrTaskLeaseLost)
+		return db, nil
+	})
+	defer stub.Reset()
+
+	exec := &Executor{}
+	defer exec.RollbackTx(ctx)
+	require.ErrorIs(t, exec.BeginTx(ctx), taskservice.ErrTaskLeaseLost)
+	require.Nil(t, exec.tx)
+}
+
 func TestExecutorRetryBlockedOnExpiredLease(t *testing.T) {
 	target := newLeaseTargetStore()
 	lease := &controlledLease{}
@@ -587,7 +605,7 @@ func TestLeaseErrorClassification(t *testing.T) {
 	require.False(t, retryable)
 	require.True(t, isStreamControlError(taskservice.ErrTaskLeaseLost))
 
-	unverified := fmt.Errorf("%w: rpc timeout", taskservice.ErrTaskLeaseUnverified)
+	unverified := fmt.Errorf("%w: %s", taskservice.ErrTaskLeaseUnverified, context.Canceled)
 	retryable, classified = ClassifyRetryableError(unverified)
 	require.True(t, classified)
 	require.True(t, retryable)

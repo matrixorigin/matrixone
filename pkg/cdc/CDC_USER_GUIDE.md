@@ -1354,6 +1354,8 @@ Before sending rows, CDC records the source table ID and the timestamp of the fi
 
 The catalog stores a pending scan as `snapshot:<table-id>:<physical>-<logical>` in `mo_cdc_watermark.watermark`. `SHOW CDC` reports zero committed progress until a successful round replaces the pending value with a timestamp. Each start publishes its execution ID in `mo_cdc_task.reserved2` under the daemon lease. A delayed batch from an earlier execution cannot update the new owner's checkpoints or error messages.
 
+Before sending a statement, retrying it or committing a transaction, CDC checks the task lease. Normal heartbeats keep this check local. If the last confirmation is too old, CDC must renew ownership before sending more work. A former owner cannot retract SQL that the destination has already accepted.
+
 Delivery is at least once. Keep the source history available until the copy completes and use a target that tolerates repeated writes. If the source table has been replaced or its history has expired, check the source and rebuild the affected replica as needed. A checkpoint created before this protocol cannot reconstruct rows already missing from the source history.
 
 **Use Cases:**
