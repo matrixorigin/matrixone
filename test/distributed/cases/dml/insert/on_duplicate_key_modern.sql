@@ -827,6 +827,18 @@ select * from t_odku_nested order by k;
 deallocate prepare od_nested;
 drop table t_odku_nested;
 
+-- #36065: a subquery in another assignment must preserve the short text
+-- targets of VALUES(w). Only VARCHAR keeps the default's trailing space.
+drop table if exists t_odku_text;
+set @od_short = @@map_short_char_type;
+set map_short_char_type = on;
+create table t_odku_text (id int primary key, w varchar(20) default '中 ', c char(4), v varchar(4), n int);
+set map_short_char_type = @od_short;
+insert into t_odku_text values (1, 'old', 'a', 'b', 0);
+insert into t_odku_text(id) values (1) on duplicate key update c = values(w), v = values(w), n = (select 1);
+select w, hex(c), hex(v), n from t_odku_text;
+drop table t_odku_text;
+
 -- Source order survives conflict lookup joins before statement-local arbitration.
 drop table if exists t_odku_source_order;
 create table t_odku_source_order(id int primary key,u1 int,u2 int,payload int,unique(u1),unique(u2));
