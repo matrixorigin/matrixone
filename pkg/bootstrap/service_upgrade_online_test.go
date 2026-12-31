@@ -63,13 +63,20 @@ type onlineCatalog struct {
 	upgraded map[int32]int   // calls of the handler
 	handle   func(ctx context.Context, tenantID int32) error
 	op       *mock_frontend.MockTxnOperator
+	mp       *mpool.MPool // of all results
 }
 
+// The goroutines that use the catalog must end before the test does.
 func newOnlineCatalog(t *testing.T, from string) *onlineCatalog {
+	mp := mpool.MustNew(t.Name())
+	t.Cleanup(func() {
+		require.Zero(t, mp.CurrNB(), "a result is not closed")
+		mpool.DeleteMPool(mp)
+	})
 	c := &onlineCatalog{
 		t: t, from: from, step: versions.StateUpgradingTenant, state: versions.StateCreated,
 		versions: map[int32]string{}, tasks: map[uint64]bool{}, rows: map[string]chan struct{}{}, upgraded: map[int32]int{},
-		op: mock_frontend.NewMockTxnOperator(gomock.NewController(t)),
+		op: mock_frontend.NewMockTxnOperator(gomock.NewController(t)), mp: mp,
 	}
 	c.op.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
 	for i := range int32(onlineAccounts) {
@@ -185,21 +192,21 @@ func (tx *onlineTxn) Exec(sql string, options executor.StatementOption) (executo
 	var ids []uint64
 	switch {
 	case strings.Contains(sql, "from mo_version"):
-		res := executor.NewMemResult([]types.Type{types.New(types.T_varchar, 50, 0), types.T_uint32.ToType(), types.T_int32.ToType()}, mpool.MustNewZero())
+		res := executor.NewMemResult([]types.Type{types.New(types.T_varchar, 50, 0), types.T_uint32.ToType(), types.T_int32.ToType()}, c.mp)
 		res.NewBatchWithRowCount(1)
 		executor.AppendStringRows(res, 0, []string{onlineVersion})
 		executor.AppendFixedRows(res, 1, []uint32{onlineOffset})
 		executor.AppendFixedRows(res, 2, []int32{c.state})
 		return res.GetResult(), nil
 	case strings.Contains(sql, "from mo_upgrade "):
-		return buildUpgradeVersionResult(onlineUpgradeID, c.step, c.from, onlineVersion, onlineOffset, 0,
+		return buildUpgradeVersionResultIn(c.mp, onlineUpgradeID, c.step, c.from, onlineVersion, onlineOffset, 0,
 			versions.No, versions.Yes, onlineAccounts, c.ready), nil
 	case scan("select create_version from mo_account where account_id = %d", &id):
 		version, ok := c.versions[int32(id)]
 		if !ok {
 			return executor.Result{}, nil
 		}
-		res := executor.NewMemResult([]types.Type{types.New(types.T_varchar, 50, 0)}, mpool.MustNewZero())
+		res := executor.NewMemResult([]types.Type{types.New(types.T_varchar, 50, 0)}, c.mp)
 		res.NewBatchWithRowCount(1)
 		executor.AppendStringRows(res, 0, []string{version})
 		return res.GetResult(), nil
@@ -210,26 +217,26 @@ func (tx *onlineTxn) Exec(sql string, options executor.StatementOption) (executo
 				accounts = append(accounts, i)
 			}
 		}
-		return onlineRows(accounts), nil
+		return onlineRows(c.mp, accounts), nil
 	case scan("select from_account_id, to_account_id, ready from mo_upgrade_tenant where id = %d", &id):
 		ready := versions.No
 		if taskReady(uint64(id)) {
 			ready = versions.Yes
 		}
 		first := int32(id * onlineBatch)
-		return onlineRows([]int32{first}, []int32{first + onlineBatch - 1}, []int32{ready}), nil
+		return onlineRows(c.mp, []int32{first}, []int32{first + onlineBatch - 1}, []int32{ready}), nil
 	case scan("select id from mo_upgrade_tenant where upgrade_id = 100 and ready = 0 and from_account_id <= %d", &id):
 		if i := uint64(id / onlineBatch); id < onlineAccounts && !taskReady(i) {
 			ids = append(ids, i)
 		}
-		return onlineRows(ids), nil
+		return onlineRows(c.mp, ids), nil
 	case strings.HasPrefix(sql, "select id from mo_upgrade_tenant"), strings.HasPrefix(sql, "select 1 from mo_upgrade_tenant"):
 		for i := range c.tasks {
 			if !taskReady(i) {
 				ids = append(ids, i)
 			}
 		}
-		return onlineRows(ids), nil
+		return onlineRows(c.mp, ids), nil
 	case scan("update mo_upgrade_tenant set ready = 1, update_at = current_timestamp() where id = %d", &id):
 		done := fmt.Sprint("done", id)
 		tx.held[done] = true
@@ -366,6 +373,7 @@ func TestLoginDoesNotWaitForRange(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		entered, release := make(chan struct{}), make(chan struct{})
+		releaseWorker := sync.OnceFunc(func() { close(release) })
 		c.handle = func(ctx context.Context, id int32) error {
 			if id != 0 {
 				return nil
@@ -380,12 +388,24 @@ func TestLoginDoesNotWaitForRange(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
+			defer close(done)
 			_, _, err := c.service().upgradeTaskOnline(ctx, onlineStep(c), 0, false)
 			done <- err
 		}()
-		<-entered // the worker has the range 0 to 7
+		defer func() {
+			releaseWorker()
+			for range done {
+			}
+		}()
+		select {
+		case <-entered: // the worker has the range 0 to 7
+		case err := <-done:
+			require.FailNow(t, "the worker ended early", "%v", err)
+		case <-ctx.Done():
+			require.FailNow(t, "the worker did not start")
+		}
 		upgraded, err := onlineLogin(ctx, c.service(), 5)
-		close(release)
+		releaseWorker()
 		require.NoError(t, <-done)
 		require.NoError(t, err)
 		require.True(t, upgraded)
@@ -424,7 +444,7 @@ func onlineStep(c *onlineCatalog) versions.VersionUpgrade {
 		State: versions.StateUpgradingTenant, UpgradeTenant: versions.Yes}
 }
 
-func onlineRows[T int32 | uint64](cols ...[]T) executor.Result {
+func onlineRows[T int32 | uint64](mp *mpool.MPool, cols ...[]T) executor.Result {
 	if len(cols[0]) == 0 {
 		return executor.Result{}
 	}
@@ -436,7 +456,7 @@ func onlineRows[T int32 | uint64](cols ...[]T) executor.Result {
 	for i := range colTypes {
 		colTypes[i] = typ
 	}
-	res := executor.NewMemResult(colTypes, mpool.MustNewZero())
+	res := executor.NewMemResult(colTypes, mp)
 	res.NewBatchWithRowCount(len(cols[0]))
 	for i, col := range cols {
 		executor.AppendFixedRows(res, i, col)
