@@ -279,12 +279,26 @@ func tpchSF100PlanSQL(t *testing.T, sql string) *planpb.Query {
 // tpchSF100PlanSQLWithHints plans sql as tpchSF100PlanSQL does, under the
 // given optimizer_hints.
 func tpchSF100PlanSQLWithHints(t *testing.T, sql, hints string) *planpb.Query {
-	rows := map[string]float64{"nation": 25, "part": 20000000, "supplier": 1000000, "partsupp": 80000000,
+	return tpchPlanWithStats(t, sql, hints, tpchSF100Rows(), nil)
+}
+
+func tpchSF100Rows() map[string]float64 {
+	return map[string]float64{"nation": 25, "part": 20000000, "supplier": 1000000, "partsupp": 80000000,
 		"customer": 15000000, "orders": 150000000, "lineitem": 600121500}
-	return tpchPlanWithStats(t, sql, hints, rows, nil)
 }
 
 func tpchPlanWithStats(t *testing.T, sql, hints string, rows, columnNDV map[string]float64) *planpb.Query {
+	t.Helper()
+	ctx := newTPCHCompilerWithStats(t, hints, rows, columnNDV)
+	stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
+	require.NoError(t, err)
+	defer stmts[0].Free()
+	query, err := NewBaseOptimizer(ctx).Optimize(stmts[0], false, nil)
+	require.NoError(t, err)
+	return query
+}
+
+func newTPCHCompilerWithStats(t *testing.T, hints string, rows, columnNDV map[string]float64) *fixedStatsCompilerContext {
 	t.Helper()
 	mock := newTestCompiler(t, false)
 	if hints != "" {
@@ -319,13 +333,7 @@ func tpchPlanWithStats(t *testing.T, sql, hints string, rows, columnNDV map[stri
 		}
 		cache.Set(table.TblId, stats)
 	}
-	ctx := &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{MockCompilerContext: mock, statsCache: cache}}
-	stmts, err := mysql.Parse(ctx.GetContext(), sql, 1)
-	require.NoError(t, err)
-	defer stmts[0].Free()
-	query, err := NewBaseOptimizer(ctx).Optimize(stmts[0], false, nil)
-	require.NoError(t, err)
-	return query
+	return &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{MockCompilerContext: mock, statsCache: cache}}
 }
 
 // Q21's semi and anti joins shuffle on l_orderkey and publish no scan
