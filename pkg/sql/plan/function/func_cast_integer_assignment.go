@@ -21,9 +21,9 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -281,7 +281,7 @@ func castIntegerAssignment(proc *process.Process, source *vector.Vector, target 
 
 func appendIntegerAssignment[D constraints.Integer](proc *process.Process, read integerAssignmentReader, result *vector.FunctionResult[D], length int, selection *FunctionSelectList, column string) error {
 	var zero D
-	bits := int(unsafe.Sizeof(zero) * 8)
+	bits := int(util.UnsafeSizeOf[D]() * 8)
 	signed := ^zero < zero
 	maximum := uint64(math.MaxUint64) >> (64 - bits)
 	var minimumMagnitude uint64
