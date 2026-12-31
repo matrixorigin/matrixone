@@ -221,6 +221,19 @@ func TestTimeExpressionCompactDatetime(t *testing.T) {
 		types.MySQLTimeMax, // Invalid leap day falls back to a duration.
 	}, nil)
 
+	for _, literal := range []struct {
+		text     string
+		scale    int32
+		fraction uint32
+	}{
+		{"30000101235959", 0, 0},
+		{"30000101235959.12", 2, 120000},
+	} {
+		got, err := ParseTimeExpressionText(literal.text, literal.scale)
+		require.NoError(t, err)
+		require.Equal(t, types.TimeFromClock(false, 23, 59, 59, literal.fraction), got)
+	}
+
 	t.Run("TIME", func(t *testing.T) {
 		proc := newTmpProcess(t)
 		warnings := &numericWarningSession{}
@@ -236,4 +249,47 @@ func TestTimeExpressionCompactDatetime(t *testing.T) {
 		ok, info := tc.RunAndFree()
 		require.True(t, ok, info)
 	})
+}
+
+func TestCompactTimeBindings(t *testing.T) {
+	proc := newTmpProcess(t)
+	source := types.T_varchar.ToType()
+	target := types.T_time.ToTypeWithScale(6)
+	input := NewFunctionTestInput(source, []string{"20240229123456"}, nil)
+	for _, tc := range []struct {
+		name       string
+		id         int32
+		old, fresh int32
+	}{
+		{"time", TIME, 5, 11},
+		{"cast", CAST, 0, TextTimeCastOverload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []types.Type{source}
+			inputs := []FunctionTestInput{input}
+			if tc.id == CAST {
+				args = append(args, target)
+				inputs = append(inputs, NewFunctionTestInput(target, []types.Time{}, nil))
+			}
+			bound := mustResolveFunction(t, proc.Ctx, tc.name, args)
+			require.Equal(t, EncodeOverloadID(tc.id, tc.fresh), bound.GetEncodedOverloadID())
+			if tc.id == CAST {
+				implicit, err := GetFunctionByNameWithOverload(proc.Ctx, "cast", args, 0)
+				require.NoError(t, err)
+				require.Equal(t, bound.GetEncodedOverloadID(), implicit.GetEncodedOverloadID())
+			}
+			for _, binding := range []struct {
+				id   int32
+				want types.Time
+			}{
+				{tc.old, types.TimeFromClock(false, 2024022912, 34, 56, 0)},
+				{tc.fresh, types.TimeFromClock(false, 12, 34, 56, 0)},
+			} {
+				ov, err := GetFunctionById(proc.Ctx, EncodeOverloadID(tc.id, binding.id))
+				require.NoError(t, err)
+				want := NewFunctionTestResult(target, false, []types.Time{binding.want}, nil)
+				checkFunction(t, proc, ov.testEval(t), want, inputs...)
+			}
+		})
+	}
 }

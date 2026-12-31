@@ -110,7 +110,7 @@ func IsTemporalTextDiagnosticCall(expr *plan.Expr) bool {
 	id, overload := DecodeOverloadID(fn.Func.Obj)
 	switch id {
 	case CAST:
-		if overload != 0 && overload != 1 {
+		if overload != 0 && overload != 1 && overload != TextTimeCastOverload {
 			return false
 		}
 		switch types.T(expr.Typ.Id) {
