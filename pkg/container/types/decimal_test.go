@@ -359,7 +359,7 @@ func TestDecimal128RoundShiftBoundary(t *testing.T) {
 		t.Helper()
 		value, ok := new(big.Int).SetString(s, 10)
 		require.True(t, ok, "invalid test coefficient %s", s)
-		if negative {
+		if negative && value.Sign() != 0 {
 			value.Sub(new(big.Int).Lsh(big.NewInt(1), 128), value)
 		}
 		return Decimal128{
