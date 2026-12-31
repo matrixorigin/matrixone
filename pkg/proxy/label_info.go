@@ -172,17 +172,17 @@ func (l *labelInfo) tenantName() string {
 
 // findComputeGroup returns the group that the client names. Without a name, it
 // is the empty group of the CNs that have none.
-func (l *labelInfo) findComputeGroup(cns []metadata.CNService) (clusterservice.ComputeGroup, bool) {
+func (l *labelInfo) findComputeGroup(mc clusterservice.MOCluster) (clusterservice.ComputeGroup, bool) {
 	if l.ComputeGroup == "" {
 		return clusterservice.ComputeGroup{}, true
 	}
-	return clusterservice.FindComputeGroup(cns, l.tenantName(), l.ComputeGroup)
+	return clusterservice.FindComputeGroup(mc, l.tenantName(), l.ComputeGroup)
 }
 
 // inComputeGroup reports whether the CN has the group of the client. A plugin
 // can choose any CN, so its choice needs this check.
-func (l *labelInfo) inComputeGroup(cns []metadata.CNService, cn metadata.CNService) bool {
-	group, ok := l.findComputeGroup(cns)
+func (l *labelInfo) inComputeGroup(mc clusterservice.MOCluster, cn metadata.CNService) bool {
+	group, ok := l.findComputeGroup(mc)
 	return ok && clusterservice.ComputeGroupOf(cn) == group
 }
 
@@ -201,17 +201,17 @@ func (l *labelInfo) setComputeGroup(attrs map[string]string) error {
 	return nil
 }
 
-// visitCNs visits the CNs that can serve the client. cns must include the CNs
-// that do not accept connections, because these still define a compute group.
+// visitCNs visits the CNs among cns that can serve the client.
 func (l *labelInfo) visitCNs(
 	ctx context.Context,
+	mc clusterservice.MOCluster,
 	cns []metadata.CNService,
 	matcher *clusterservice.SelectorMatcher,
 	username string,
 	visit func(*metadata.CNService),
 ) error {
 	if l.ComputeGroup != "" {
-		group, ok := l.findComputeGroup(cns)
+		group, ok := l.findComputeGroup(mc)
 		if !ok {
 			return ctx.Err()
 		}

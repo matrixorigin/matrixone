@@ -28,6 +28,9 @@ compute-group-account = "acc1"   # optional
 
 - A group is all CNs with the same account and group name. Nothing else
   creates it, and it disappears with its last CN.
+- CNs join and leave a running cluster as they do without groups. A CN joins its
+  group with its first heartbeat, and the first CN of a group creates it. See
+  "Joining and leaving".
 - The identity is the pair (account, group). Two accounts can both have an
   `analytics` group, and these share no CN.
 - The values are read once at startup. No command changes them; `mo_ctl` label
@@ -88,6 +91,24 @@ The session's group always comes from the CN, never from the client.
 Internal and background SQL follows the CN on which it runs. The planner still
 decides whether a query needs several CNs. A small query runs on the connected
 CN, which is in the group. `query_max_workers` still limits the number of CNs.
+
+## Joining and leaving
+
+A new CN needs no command. The proxy uses it after its next refresh (2 seconds
+by default), and the queries of other CNs after theirs (10 seconds).
+
+A CN that stops tells HAKeeper, and HAKeeper removes it 30 seconds after the
+last heartbeat. A group exists from the registration of its first CN until the
+removal of its last one. While none of its CNs can serve, for example during the
+restart of the only one, clients get the "unavailable" error. They do not fall
+back to a shared group with the same name.
+
+Other CNs and the proxy can use a stopped CN until their next refresh, and these
+queries fail. This is the same without groups. To avoid it, drain the CN first
+with `select mo_ctl('cn', 'workstate', '<uuid>:2')`, wait until its connections
+have moved and the refresh intervals have passed, and then stop it. The proxy
+moves connections only inside the group, so the connections on the only CN of a
+group cannot move and end with the CN.
 
 ## Implementation
 
@@ -153,6 +174,7 @@ would remove the first limit.
 5. A multi-CN query from a group, and one from a CN without a group: EXPLAIN and
    the execution trace show only the expected CNs.
 6. Transfer, rebalancing and cached connections stay in the group.
-7. A CN restarted with another group: new connections follow the new value.
+7. The first CN of a group joins and leaves a running cluster. A CN restarted
+   with another group: new connections follow the new value.
 8. `mo_ctl` label update: the group does not change.
 9. Tasks: a dedicated CN runs only its account's tasks; a shared group runs none.

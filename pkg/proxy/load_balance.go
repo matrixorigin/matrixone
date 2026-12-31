@@ -161,7 +161,7 @@ func (r *rebalancer) balancePools(ctx context.Context, pass *rebalancePass) {
 		if !ok {
 			var ids []string
 			visit := func(cn *metadata.CNService) { ids = append(ids, cn.ServiceID) }
-			if err := s.label.visitCNs(ctx, pass.known, &pass.matcher, s.username, visit); err != nil {
+			if err := s.label.visitCNs(ctx, r.mc, pass.candidates, &pass.matcher, s.username, visit); err != nil {
 				return
 			}
 			if len(ids) > 1 {

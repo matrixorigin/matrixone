@@ -174,8 +174,7 @@ func (r *rebalancer) doRebalanceContext(ctx context.Context) {
 type rebalancePass struct {
 	cutoff       uint64
 	matcher      clusterservice.SelectorMatcher
-	candidates   []metadata.CNService // the CNs that accept connections
-	known        []metadata.CNService // all CNs
+	candidates   []metadata.CNService
 	byID         map[string]metadata.CNService
 	refreshTried bool
 	refreshed    bool
@@ -199,10 +198,9 @@ func (p *rebalancePass) readDiscovery(mc clusterservice.MOCluster) {
 	if p.byID == nil {
 		p.byID = make(map[string]metadata.CNService)
 	}
-	p.candidates, p.known = p.candidates[:0], p.known[:0]
+	p.candidates = p.candidates[:0]
 	mc.GetCNServiceWithoutWorkingState(clusterservice.NewSelector(), func(cn metadata.CNService) bool {
 		p.byID[cn.ServiceID] = cn
-		p.known = append(p.known, cn)
 		if canRouteToCN(cn) {
 			p.candidates = append(p.candidates, cn)
 		}
@@ -261,7 +259,7 @@ func (r *rebalancer) collectRebalanceRequests(ctx context.Context, hash LabelHas
 	appendCN := func(cn *metadata.CNService) { selected[cn.ServiceID] = struct{}{} }
 	// When the ordinary sys tiers are empty, the session's own user
 	// determines whether it may use the final privileged tier.
-	_ = label.visitCNs(ctx, pass.known, &pass.matcher, "", appendCN)
+	_ = label.visitCNs(ctx, r.mc, pass.candidates, &pass.matcher, "", appendCN)
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -271,7 +269,7 @@ func (r *rebalancer) collectRebalanceRequests(ctx context.Context, hash LabelHas
 		if ctx.Err() != nil {
 			return nil
 		}
-		if pass.hasTarget(ctx, candidate, label.isSuperTenant()) {
+		if pass.hasTarget(ctx, r.mc, candidate, label.isSuperTenant()) {
 			pass.requests = append(pass.requests, candidate)
 		}
 	}
@@ -362,7 +360,7 @@ func (p *rebalancePass) appendBalanceRequests(source string, tuns tunnelSet, exc
 	}
 }
 
-func (p *rebalancePass) hasTarget(ctx context.Context, candidate transferRequest, superTenant bool) bool {
+func (p *rebalancePass) hasTarget(ctx context.Context, mc clusterservice.MOCluster, candidate transferRequest, superTenant bool) bool {
 	tun := candidate.tunnel
 	// The event handler can hold this lock during a client write. A busy
 	// tunnel can be reconsidered in the next pass.
@@ -403,7 +401,7 @@ func (p *rebalancePass) hasTarget(ctx context.Context, candidate transferRequest
 	}
 	target, ok := p.byID[rec.CN.ServiceID]
 	return ok && canRouteToCN(target) && target.SQLAddress == rec.CN.SQLAddress &&
-		client.inComputeGroup(p.known, target)
+		client.inComputeGroup(mc, target)
 }
 
 // handlerTransfer gets the tunnel transfer request from queue and handles it.

@@ -69,7 +69,7 @@ func (r *pluginRouter) admittedPluginCN(
 			return false
 		},
 	)
-	if !found || !ci.inComputeGroup(base.allCNs(), current) {
+	if !found || !ci.inComputeGroup(base.moCluster, current) {
 		return nil, false
 	}
 	cn := cnForClient(ci, &current)

@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
+	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	pluginpb "github.com/matrixorigin/matrixone/pkg/pb/plugin"
 	"github.com/stretchr/testify/require"
@@ -140,6 +141,18 @@ func TestComputeGroupRouting(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "s1", cn.uuid)
 
+	// A group whose only CN is starting or stopping still exists. The CN is
+	// registered, but not admitted for routing.
+	f.hc.Lock()
+	f.hc.value.ViewMetadataAdmission = &logpb.ViewMetadataAdmission{Enabled: true}
+	for i := range f.hc.value.CNStores {
+		f.hc.value.CNStores[i].ViewMetadataAdmissionReady = f.hc.value.CNStores[i].UUID != "b1"
+	}
+	f.hc.Unlock()
+	f.mc.ForceRefresh(true)
+	_, err = f.ru.Route(t.Context(), "", groupClient(t, "acc2", "g"), nil)
+	require.ErrorIs(t, err, noCNServerErr)
+
 	// The final fallback of root does not take a CN with a group.
 	f.setState(t, metadata.WorkState_Draining, "plain")
 	root := groupClient(t, "sys", "")
@@ -196,7 +209,7 @@ func TestComputeGroupRebalance(t *testing.T) {
 	f := newComputeGroupFixture(t)
 	pass := f.re.startRebalancePass()
 	ids := func(l labelInfo) (got []string) {
-		require.NoError(t, l.visitCNs(t.Context(), pass.known, &pass.matcher, "", func(cn *metadata.CNService) {
+		require.NoError(t, l.visitCNs(t.Context(), f.mc, pass.candidates, &pass.matcher, "", func(cn *metadata.CNService) {
 			got = append(got, cn.ServiceID)
 		}))
 		return

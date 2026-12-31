@@ -95,19 +95,41 @@ func (g ComputeGroup) String() string {
 }
 
 // FindComputeGroup returns the group that name means for the account. A group of
-// the account hides a shared group with the same name. The CNs must include
-// those that do not accept connections, because their group still exists.
-func FindComputeGroup(cns []metadata.CNService, account, name string) (ComputeGroup, bool) {
+// the account hides a shared group with the same name.
+//
+// A group exists from the registration of its first CN until its last CN
+// expires. It counts CNs that do not serve yet or no longer serve, so that a
+// client of a group whose CNs restart does not get another group instead.
+func FindComputeGroup(cluster MOCluster, account, name string) (ComputeGroup, bool) {
 	name = strings.ToLower(name)
 	own, shared := ComputeGroup{Account: account, Name: name}, ComputeGroup{Name: name}
-	found := false
-	for i := range cns {
-		switch ComputeGroupOf(cns[i]) {
+	foundOwn, foundShared := false, false
+	visitRegisteredCNs(cluster, func(cn metadata.CNService) bool {
+		switch ComputeGroupOf(cn) {
 		case own:
-			return own, true
+			foundOwn = true
 		case shared:
-			found = true
+			foundShared = true
+		}
+		return !foundOwn
+	})
+	if foundOwn {
+		return own, true
+	}
+	return shared, foundShared
+}
+
+// visitRegisteredCNs also visits the CNs that are not admitted for routing.
+func visitRegisteredCNs(service MOCluster, apply func(metadata.CNService) bool) {
+	c, ok := service.(*cluster)
+	if !ok {
+		service.GetCNServiceWithoutWorkingState(NewSelector(), apply)
+		return
+	}
+	c.waitReady()
+	for _, cn := range c.services.Load().cn {
+		if !apply(cn) {
+			return
 		}
 	}
-	return shared, found
 }

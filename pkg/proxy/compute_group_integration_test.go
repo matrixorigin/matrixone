@@ -33,20 +33,20 @@ import (
 
 // TestComputeGroupCluster follows the group from the CN config to the CNs that
 // run a query. CN 0 has no group, CNs 1 and 2 are group g of acc1, and CN 3 is
-// group g of acc2.
+// group g of acc2. CN 4 joins later as the first CN of group new of acc1.
 func TestComputeGroupCluster(t *testing.T) {
-	accounts := []string{"", "acc1", "acc1", "acc2"}
+	accounts := []string{"", "acc1", "acc1", "acc2", "acc1"}
+	groups := []string{"", "G", "G", "G", "new"}
+	const initial = 4
 	next := 0
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(len(accounts)), embed.WithPreStart(func(op embed.ServiceOperator) {
+	cluster, err := embed.StartTestCluster(embed.WithCNCount(initial), embed.WithPreStart(func(op embed.ServiceOperator) {
 		if op.ServiceType() != metadata.ServiceType_CN {
 			return
 		}
 		op.Adjust(func(cfg *embed.ServiceConfig) {
 			cfg.CN.Frontend.ProxyEnabled = true
 			cfg.CN.Frontend.SkipCheckUser = false
-			if account := accounts[next]; account != "" {
-				cfg.CN.ComputeGroup, cfg.CN.ComputeGroupAccount = "G", account
-			}
+			cfg.CN.ComputeGroup, cfg.CN.ComputeGroupAccount = groups[next], accounts[next]
 			next++
 		})
 	}))
@@ -59,7 +59,7 @@ func TestComputeGroupCluster(t *testing.T) {
 
 	sqlAddr := make([]string, len(accounts))
 	pipelineAddr := make([]string, len(accounts))
-	for i, account := range accounts {
+	for i, account := range accounts[:initial] {
 		cn, err := cluster.GetCNService(i)
 		require.NoError(t, err)
 		require.Equal(t, account, cn.GetServiceConfig().CN.ComputeGroupAccount)
@@ -67,15 +67,15 @@ func TestComputeGroupCluster(t *testing.T) {
 		inventory := clusterservice.GetMOCluster(cn.ServiceID())
 		require.Eventually(t, func() bool {
 			inventory.ForceRefresh(true)
-			groups := map[string]int{}
+			seen := map[string]int{}
 			inventory.GetCNService(clusterservice.NewSelector(), func(s metadata.CNService) bool {
-				groups[clusterservice.ComputeGroupOf(s).String()]++
+				seen[clusterservice.ComputeGroupOf(s).String()]++
 				if s.ServiceID == cn.ServiceID() {
 					pipelineAddr[i] = s.PipelineServiceAddress
 				}
 				return true
 			})
-			return groups["/"] == 1 && groups["acc1/g"] == 2 && groups["acc2/g"] == 1
+			return seen["/"] == 1 && seen["acc1/g"] == 2 && seen["acc2/g"] == 1
 		}, 30*time.Second, 100*time.Millisecond)
 	}
 
@@ -115,7 +115,7 @@ func TestComputeGroupCluster(t *testing.T) {
 		}
 		require.NoError(t, res.Err())
 		for i, addr := range pipelineAddr {
-			if strings.Contains(text.String(), "addr:"+addr) {
+			if addr != "" && strings.Contains(text.String(), "addr:"+addr) {
 				got = append(got, i)
 			}
 		}
@@ -191,5 +191,40 @@ func TestComputeGroupCluster(t *testing.T) {
 	before, after, err := proxy.MigrationTestTransfer(ctx, server, connID)
 	require.NoError(t, err)
 	require.NotEqual(t, before, after)
+	require.ElementsMatch(t, []int{1, 2}, workers(grouped))
+
+	// The first CN of a group creates the group.
+	const missing = "compute group 'new' does not exist"
+	_, err = login("acc1#admin?compute_group=new", proxyAddr)
+	require.ErrorContains(t, err, missing)
+	plan.SetForceScanOnMultiCN(false) // it also changes the startup SQL of the CN
+	require.NoError(t, cluster.StartNewCNService(1))
+	plan.SetForceScanOnMultiCN(true)
+	joined, err := cluster.GetCNService(4)
+	require.NoError(t, err)
+	clusterservice.GetMOCluster(joined.ServiceID()).GetCNService(
+		clusterservice.NewServiceIDSelector(joined.ServiceID()), func(s metadata.CNService) bool {
+			pipelineAddr[4] = s.PipelineServiceAddress
+			return false
+		})
+	require.NotEmpty(t, pipelineAddr[4])
+	var first *sql.Conn
+	require.Eventually(t, func() bool {
+		first, err = login("acc1#admin?compute_group=new", proxyAddr)
+		return err == nil
+	}, 30*time.Second, 100*time.Millisecond)
+	require.Equal(t, []int{4}, workers(first))
+	require.ElementsMatch(t, []int{1, 2}, workers(grouped))
+
+	// The only CN of a group can leave. The group exists until the CN expires,
+	// so clients see that it is unavailable, not that it does not exist.
+	require.NoError(t, first.Close())
+	exec(admin, fmt.Sprintf("select mo_ctl('cn','workstate','%s:%d')", joined.ServiceID(), metadata.WorkState_Draining))
+	require.NoError(t, joined.Close())
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		_, err = login("acc1#admin?compute_group=new", proxyAddr)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), missing)
+	}
 	require.ElementsMatch(t, []int{1, 2}, workers(grouped))
 }

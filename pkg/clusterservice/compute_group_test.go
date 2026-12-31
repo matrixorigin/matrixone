@@ -40,20 +40,21 @@ func TestNewComputeGroup(t *testing.T) {
 }
 
 func TestFindComputeGroup(t *testing.T) {
-	cns := []metadata.CNService{
+	mc := NewMOCluster("", nil, 0, WithDisableRefresh(), WithServices([]metadata.CNService{
 		{ServiceID: "none"},
 		newCNService(logservice.CNStore{UUID: "shared", ComputeGroup: "g"}),
 		newCNService(logservice.CNStore{UUID: "own", ComputeGroup: "g", ComputeGroupAccount: "acc1", WorkState: metadata.WorkState_Draining}),
 		newCNService(logservice.CNStore{UUID: "private", ComputeGroup: "p", ComputeGroupAccount: "acc1"}),
-	}
-	g, ok := FindComputeGroup(cns, "acc1", "G")
+	}, nil))
+	defer mc.Close()
+	g, ok := FindComputeGroup(mc, "acc1", "G")
 	require.True(t, ok)
 	require.Equal(t, ComputeGroup{Account: "acc1", Name: "g"}, g)
-	g, ok = FindComputeGroup(cns, "acc2", "g")
+	g, ok = FindComputeGroup(mc, "acc2", "g")
 	require.True(t, ok)
 	require.Equal(t, ComputeGroup{Name: "g"}, g)
-	_, ok = FindComputeGroup(cns, "acc2", "p")
+	_, ok = FindComputeGroup(mc, "acc2", "p")
 	require.False(t, ok)
-	_, ok = FindComputeGroup(cns, "acc1", "missing")
+	_, ok = FindComputeGroup(mc, "acc1", "missing")
 	require.False(t, ok)
 }
