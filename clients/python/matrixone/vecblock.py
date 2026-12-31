@@ -43,6 +43,7 @@ HEADER_SIZE = 12
 CELL_VERSION = 1
 FORMAT_CODES = {"vecf8": 1, "vecf4": 2}
 BLOCK_SIZES = {"vecf8": 32, "vecf4": 16}
+MAX_ARRAY_DIMENSION = 65535  # pkg/container/types/array.go: MaxArrayDimension
 E4M3_MAX = 448.0
 E2M1_MAX = 6.0
 # 2^-126; a block scale below it is applied in float64 when decoding
@@ -149,7 +150,7 @@ class VecBlockBatch:
             lut = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=self.elements.device)
             lo = lut[(self.elements & 0xF).long()]
             hi = lut[(self.elements >> 4).long()]
-            vals = torch.stack([lo, hi], dim=2).reshape(len(self), -1)[:, : self.dim]
+            vals = torch.stack([lo, hi], dim=2).flatten(1)[:, : self.dim]
         # MatrixOne's order: element * (global * blockScale), each product rounded to float32. Where
         # global * blockScale is below the smallest normal float32, the product is element *
         # blockScale * global in float64, rounded once to float32.
@@ -212,6 +213,8 @@ def to_blocked(scales):
 def quantize(x, fmt: str) -> VecBlockBatch:
     """Quantize ``x`` ``[n, dim]`` to cells with MatrixOne's encoder rules.
 
+    An empty batch keeps its width. In both formats, ``dim`` must be in [1, 65535].
+
     vecf8: per 32 elements the smallest power-of-two scale ``s`` with ``448 * s >= amax``,
     elements rounded once to E4M3. vecf4: a per-vector global ``max|x| / 2688``, per 16
     elements the smallest UE4M3 scale ``s`` with ``6 * s * global >= amax``, elements rounded
@@ -224,9 +227,11 @@ def quantize(x, fmt: str) -> VecBlockBatch:
     x = torch.as_tensor(x).to(torch.float32)
     if x.dim() != 2:
         raise ValueError("x must be [n, dim]")
+    n, dim = x.shape
+    if not 1 <= dim <= MAX_ARRAY_DIMENSION:
+        raise ValueError(f"{fmt} dimension {dim} out of range [1, {MAX_ARRAY_DIMENSION}]")
     if not torch.isfinite(x).all():
         raise ValueError("x has a NaN or infinite value")
-    n, dim = x.shape
     block = BLOCK_SIZES[fmt]
     nb = scale_count(fmt, dim)
     xd = x.double()
@@ -246,7 +251,7 @@ def quantize(x, fmt: str) -> VecBlockBatch:
         div = torch.where(amax > 0, torch.exp2(e), torch.ones_like(e))
         q = (blocks / div[:, :, None]).to(torch.float32).to(torch.float8_e4m3fn).view(torch.uint8)
         q = torch.where((q & 0x7F) == 0, torch.zeros_like(q), q)
-        elems = q.reshape(n, -1)[:, :dim].contiguous()
+        elems = q.flatten(1)[:, :dim].contiguous()
         return _finite(VecBlockBatch(fmt, dim, elems, codes.contiguous(), glob), x)
 
     vmax = xd.abs().amax(dim=1)
@@ -273,7 +278,7 @@ def quantize(x, fmt: str) -> VecBlockBatch:
     pick = torch.where(a == mags[hi], hi, pick)
     code = pick.to(torch.uint8) | torch.where(q < 0, 8, 0).to(torch.uint8)
     code = torch.where(pick == 0, torch.zeros_like(code), code)
-    code = code.reshape(n, -1)[:, :dim]
+    code = code.flatten(1)[:, :dim]
     if dim % 2:
         code = torch.cat([code, torch.zeros((n, 1), dtype=torch.uint8, device=x.device)], dim=1)
     elems = (code[:, 0::2] | (code[:, 1::2] << 4)).contiguous()
