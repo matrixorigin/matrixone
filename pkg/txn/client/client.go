@@ -301,14 +301,6 @@ type txnClient struct {
 	// Use getActiveTxnShard() to get the shard for a given txnID.
 	activeTxns [activeTxnShards]activeTxnShard
 
-	// Multiple remote fragments can use the same transaction ID and snapshot.
-	// Each has its own lifetime, including while waiting for local logtail.
-	mirrors struct {
-		sync.Mutex
-		snapshots map[*timestamp.Timestamp]struct{}
-		cutoff    timestamp.Timestamp
-	}
-
 	lifecycle txnClientLifecycle
 
 	mu struct {
@@ -785,21 +777,10 @@ func (client *txnClient) abortCreatedTxn(
 func (client *txnClient) NewWithSnapshot(
 	ctx context.Context,
 	snapshot txn.CNTxnSnapshot,
-) (TxnOperator, func(), error) {
+) (TxnOperator, error) {
 	if client.isClosed() {
-		return nil, nil, moerr.NewClientClosedNoCtx()
+		return nil, moerr.NewClientClosedNoCtx()
 	}
-	// The coordinator can disappear before a remote worker has unwound.
-	release, err := client.pinMirror(snapshot.Txn.SnapshotTS)
-	if err != nil {
-		return nil, nil, err
-	}
-	admitted := false
-	defer func() {
-		if !admitted {
-			release()
-		}
-	}()
 	// A snapshot transferred from a coordinator can be ahead of this CN's
 	// locally applied logtail. Rebuilding the operator without this barrier can
 	// expose a partially updated catalog or partition state to remote execution.
@@ -807,7 +788,7 @@ func (client *txnClient) NewWithSnapshot(
 	// must be applied locally before the mirror transaction can execute.
 	if !snapshot.Txn.SnapshotTS.IsEmpty() {
 		if _, err := client.WaitLogTailAppliedAt(ctx, snapshot.Txn.SnapshotTS.Prev()); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	// The timestamp waiter may select a successful notification concurrently
@@ -817,7 +798,7 @@ func (client *txnClient) NewWithSnapshot(
 	client.lifecycle.gate.RLock()
 	defer client.lifecycle.gate.RUnlock()
 	if client.isClosed() {
-		return nil, nil, moerr.NewClientClosedNoCtx()
+		return nil, moerr.NewClientClosedNoCtx()
 	}
 	op := newTxnOperatorWithSnapshot(
 		client.logger,
@@ -825,39 +806,7 @@ func (client *txnClient) NewWithSnapshot(
 		snapshot,
 	)
 	op.timestampWaiter = client.timestampWaiter
-	admitted = true
-	return op, release, nil
-}
-
-func (client *txnClient) FenceRemoteSnapshots(through timestamp.Timestamp) timestamp.Timestamp {
-	m := &client.mirrors
-	m.Lock()
-	defer m.Unlock()
-	if m.cutoff.Less(through) {
-		m.cutoff = through
-	}
-	return m.cutoff
-}
-
-func (client *txnClient) pinMirror(ts timestamp.Timestamp) (func(), error) {
-	if ts.IsEmpty() {
-		return func() {}, nil
-	}
-	m := &client.mirrors
-	m.Lock()
-	defer m.Unlock()
-	if ts.LessEq(m.cutoff) {
-		return nil, moerr.NewInvalidStateNoCtx("remote snapshot has already passed the GC admission cutoff")
-	}
-	if m.snapshots == nil {
-		m.snapshots = make(map[*timestamp.Timestamp]struct{})
-	}
-	m.snapshots[&ts] = struct{}{}
-	return func() {
-		m.Lock()
-		delete(m.snapshots, &ts)
-		m.Unlock()
-	}, nil
+	return op, nil
 }
 
 func (client *txnClient) Close() error {
@@ -921,30 +870,15 @@ func (client *txnClient) withCloseContext(ctx context.Context) (context.Context,
 }
 
 func (client *txnClient) MinTimestamp() timestamp.Timestamp {
-	var min timestamp.Timestamp
-	include := func(ts timestamp.Timestamp) {
-		if !ts.IsEmpty() && (min.IsEmpty() || ts.Less(min)) {
-			min = ts
+	ops := client.collectActiveTxns()
+
+	min := timestamp.Timestamp{}
+	for _, op := range ops {
+		if min.IsEmpty() ||
+			op.Txn().SnapshotTS.Less(min) {
+			min = op.Txn().SnapshotTS
 		}
 	}
-
-	// Snapshot acquisition can finish while a user transaction waits for a
-	// slot. Scan the queue first. Promotion publishes to the active shard
-	// before releasing mu, so a moving reader can be seen twice but never missed.
-	client.mu.RLock()
-	for _, op := range client.mu.waitActiveTxns {
-		include(op.snapshotTSForGC())
-	}
-	client.mu.RUnlock()
-	client.forEachActiveTxn(func(op *txnOperator) bool {
-		include(op.snapshotTSForGC())
-		return true
-	})
-	client.mirrors.Lock()
-	for ts := range client.mirrors.snapshots {
-		include(*ts)
-	}
-	client.mirrors.Unlock()
 	return min
 }
 
@@ -1207,11 +1141,30 @@ func (client *txnClient) closeTxn(ctx context.Context, txnOp TxnOperator, event 
 	if ok {
 		v2.TxnLifeCycleDurationHistogram.Observe(time.Since(op.reset.createAt).Seconds())
 
-		resolving := op.reset.unknownCommitResolutionTransferred && op.reset.unknownCommitResolved != nil
-		if op.opts.options.UserTxn() && !resolving {
-			client.releaseUserTxnLocked()
+		if !op.opts.options.UserTxn() {
+			v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load()))
+			v2.TxnWaitActiveQueueSizeGauge.Set(float64(len(client.mu.waitActiveTxns)))
+			client.mu.Unlock()
+			return
 		}
-	} else if client.removeFromWaitActiveLocked(txn.ID) {
+		if op.reset.unknownCommitResolutionTransferred &&
+			op.reset.unknownCommitResolved != nil {
+			v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load()))
+			v2.TxnWaitActiveQueueSizeGauge.Set(float64(len(client.mu.waitActiveTxns)))
+			client.mu.Unlock()
+			return
+		}
+		toActivate := client.releaseUserTxnLocked()
+
+		v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load() + int64(len(toActivate))))
+		v2.TxnWaitActiveQueueSizeGauge.Set(float64(len(client.mu.waitActiveTxns)))
+		client.mu.Unlock()
+
+		client.activateWaitActiveTxns(toActivate)
+		return
+	}
+
+	if ok = client.removeFromWaitActiveLocked(txn.ID); ok {
 		client.removeFromLeakCheck(txn.ID)
 	} else if txnOp.(*txnOperator).reset.waiter != nil &&
 		txnOp.(*txnOperator).reset.waiter.canceled() {
@@ -1234,10 +1187,12 @@ func (client *txnClient) closeTxn(ctx context.Context, txnOp TxnOperator, event 
 // the resolver-owned transaction remains covered by MaxActiveTxn backpressure.
 func (client *txnClient) releaseUnknownCommitAdmission() {
 	client.mu.Lock()
-	client.releaseUserTxnLocked()
-	v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load()))
+	toActivate := client.releaseUserTxnLocked()
+	v2.TxnActiveQueueSizeGauge.Set(float64(client.atomic.activeTxnCount.Load() + int64(len(toActivate))))
 	v2.TxnWaitActiveQueueSizeGauge.Set(float64(len(client.mu.waitActiveTxns)))
 	client.mu.Unlock()
+
+	client.activateWaitActiveTxns(toActivate)
 }
 
 func (client *txnClient) tryAcquireUnknownCommit() bool {
@@ -1257,31 +1212,63 @@ func (client *txnClient) releaseInternalUnknownCommit() {
 	}
 }
 
-// releaseUserTxnLocked transfers one slot to the first live waiter. Keep mu
-// through active publication so MinTimestamp always has an owner to inspect.
-// Shard operations must drop their shard lock before taking mu.
-func (client *txnClient) releaseUserTxnLocked() {
+func (client *txnClient) releaseUserTxnLocked() []*txnOperator {
 	client.mu.users--
 	if client.mu.users < 0 {
 		panic("BUG: user txns < 0")
 	}
 	if client.isClosed() {
-		return
+		return nil
 	}
 
-	for len(client.mu.waitActiveTxns) > 0 {
-		op := client.mu.waitActiveTxns[0]
-		claimed := op.reset.waiter.claimPromotion()
-		client.mu.waitActiveTxns[0] = nil
-		client.mu.waitActiveTxns = client.mu.waitActiveTxns[1:]
-		if !claimed {
-			continue
-		}
-		client.mu.users++
+	// Claim queued ownership before removing an operator from the queue.
+	// Cancellation competes with this claim in activeTxnWaiter: if it wins,
+	// the entry is discarded without reserving a user slot; if promotion wins,
+	// the canceled creator cannot return until active publication.
+	newCanAdded := client.maxActiveTxn - client.mu.users
+	toActivate := client.claimWaitActiveOpsLocked(newCanAdded)
+	client.mu.users += len(toActivate)
+	return toActivate
+}
+
+func (client *txnClient) activateWaitActiveTxns(ops []*txnOperator) {
+	for _, op := range ops {
 		client.addActiveTxn(op)
 		op.notifyActive()
-		return
 	}
+}
+
+// claimWaitActiveOpsLocked performs one stable O(n) queue compaction. It drops
+// canceled ownership, claims at most limit live entries in FIFO order, retains
+// the rest, and clears detached backing-array references.
+func (client *txnClient) claimWaitActiveOpsLocked(limit int) []*txnOperator {
+	queued := client.mu.waitActiveTxns
+	remaining := queued[:0]
+	capacity := limit
+	if capacity < 0 {
+		capacity = 0
+	}
+	if capacity > len(queued) {
+		capacity = len(queued)
+	}
+	claimed := make([]*txnOperator, 0, capacity)
+	for _, waitOp := range queued {
+		if len(claimed) < limit {
+			if waitOp.reset.waiter.claimPromotion() {
+				claimed = append(claimed, waitOp)
+			}
+			// A failed claim means cancellation already owns terminal cleanup;
+			// either way this entry no longer belongs in the queue.
+			continue
+		}
+		if waitOp.reset.waiter.canceled() {
+			continue
+		}
+		remaining = append(remaining, waitOp)
+	}
+	clear(queued[len(remaining):])
+	client.mu.waitActiveTxns = remaining
+	return claimed
 }
 
 func (client *txnClient) Pause() {

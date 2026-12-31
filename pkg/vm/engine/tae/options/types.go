@@ -79,8 +79,6 @@ type Options struct {
 	IncrementalDedup          bool
 	IsStandalone              bool
 	GCTimeCheckerFactory      func(any) func(*types.TS) bool
-	MinActiveSnapshot         func(context.Context, types.TS) (types.TS, error) `toml:"-"`
-	ObserveGCReaders          func(context.Context) (types.TS, error)           `toml:"-"`
 
 	Fs                fileservice.FileService                  `toml:"-"`
 	LocalFs           fileservice.FileService                  `toml:"-"`
