@@ -43,6 +43,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	txnTrace "github.com/matrixorigin/matrixone/pkg/txn/trace"
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
@@ -874,8 +875,8 @@ func (p *PartitionState) truncate(ids [2]uint64, ts types.TS) {
 	}
 
 	var files *gcObjectLog
-	if logutil.GetGlobalLogger().Core().Enabled(zap.InfoLevel) {
-		files = &gcObjectLog{ids: ids, cutoff: ts, state: p}
+	if logger := logutil.GetGlobalLogger(); logger.Core().Enabled(zap.InfoLevel) {
+		files = &gcObjectLog{logger: logger, ids: ids, cutoff: ts, state: p}
 	}
 	if p.tombstoneObjectDTSIndex.Len() > 0 {
 		p.truncateTombstoneObjects(ts, files)
@@ -895,30 +896,79 @@ func (p *PartitionState) truncate(ids [2]uint64, ts types.TS) {
 // A table can lose more files than fit in one log line. Keep the three
 // indexes distinct and emit full chunks synchronously, without sampling.
 type gcObjectLog struct {
-	ids                     [2]uint64
-	cutoff                  types.TS
-	state                   *PartitionState
+	logger *zap.Logger
+	ids    [2]uint64
+	cutoff types.TS
+	state  *PartitionState
+
+	dbTable, ts, ps         string
+	budget                  int
 	tombstones, data, names strings.Builder
 }
 
+// Format the common fields only when the first object expires. All values
+// are numbers, addresses or UUID-based object names and need no JSON escapes.
+func (l *gcObjectLog) init(maxBytes int) {
+	l.dbTable = fmt.Sprintf("%d.%d", l.ids[0], l.ids[1])
+	l.ts = l.cutoff.ToString()
+	l.ps = fmt.Sprintf("%p", l.state)
+	l.budget = 4096
+	if maxBytes > 0 {
+		const envelope = len(`{"db.tbl":"","ts":"","ps":"","tombstones":"","data":"","names":""}`)
+		l.budget = min(l.budget, maxBytes-envelope-len(l.dbTable)-len(l.ts)-len(l.ps))
+	}
+}
+
+func (l *gcObjectLog) size() int {
+	return l.tombstones.Len() + l.data.Len() + l.names.Len()
+}
+
 func (l *gcObjectLog) add(list *strings.Builder, name string) {
+	if l.dbTable == "" {
+		l.init(motrace.GetTracerProvider().MaxLogMessageSize)
+	}
+	n := len(name)
+	if list.Len() != 0 {
+		n++ // comma
+	}
+	// Never split a name, even if the limit is smaller than a single record.
+	if used := l.size(); used != 0 && used+n > l.budget {
+		l.flush()
+	}
+	if len(name) > l.budget {
+		l.logSingle(list, name)
+		return
+	}
 	if list.Len() != 0 {
 		list.WriteByte(',')
 	}
 	list.WriteString(name)
-	if l.tombstones.Len()+l.data.Len()+l.names.Len() >= 4096 {
-		l.flush()
+}
+
+// The per-index record can still fit when even one name plus the combined
+// fields exceeds the export limit. Its event name identifies the index.
+func (l *gcObjectLog) logSingle(list *strings.Builder, name string) {
+	event := "partition.state.gc.data.object"
+	ps := zap.String("ps", l.ps)
+	switch list {
+	case &l.tombstones:
+		event = "partition.state.gc.tombstone.index"
+		ps = zap.Skip()
+	case &l.names:
+		event = "partition.state.gc.name.index"
 	}
+	l.logger.Info(event, zap.String("db.tbl", l.dbTable), zap.String("ts", l.ts),
+		zap.String("files", name), ps)
 }
 
 func (l *gcObjectLog) flush() {
-	if l.tombstones.Len()+l.data.Len()+l.names.Len() == 0 {
+	if l.size() == 0 {
 		return
 	}
-	logutil.Info("partition.state.gc.objects",
-		zap.String("db.tbl", fmt.Sprintf("%d.%d", l.ids[0], l.ids[1])),
-		zap.String("ts", l.cutoff.ToString()),
-		zap.String("ps", fmt.Sprintf("%p", l.state)),
+	l.logger.Info("partition.state.gc.objects",
+		zap.String("db.tbl", l.dbTable),
+		zap.String("ts", l.ts),
+		zap.String("ps", l.ps),
 		zap.String("tombstones", l.tombstones.String()),
 		zap.String("data", l.data.String()),
 		zap.String("names", l.names.String()))

@@ -15,10 +15,13 @@
 package logtailreplay
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"math/rand"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,6 +42,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func BenchmarkPartitionStateConcurrentWriteAndIter(b *testing.B) {
@@ -85,6 +91,82 @@ func TestGetFlushTS(t *testing.T) {
 	state.rows.Set(&RowEntry{RowID: types.Rowid{1}, Time: types.BuildTS(7, 2), Deleted: true})
 	state.rows.Set(&RowEntry{RowID: types.Rowid{2}, Time: types.BuildTS(8, 0)})
 	require.Equal(t, types.BuildTS(7, 1), state.GetFlushTS())
+}
+
+func TestGCObjectLogByteLimit(t *testing.T) {
+	const limit = 512
+	var out bytes.Buffer
+	enc := zapcore.NewJSONEncoder(zapcore.EncoderConfig{})
+	files := gcObjectLog{
+		logger: zap.New(zapcore.NewCore(enc, zapcore.AddSync(&out), zap.InfoLevel)),
+		ids:    [2]uint64{^uint64(0), ^uint64(0)}, cutoff: types.MaxTs(), state: &PartitionState{},
+	}
+	files.init(limit)
+	want := make(map[string][]string)
+	for _, index := range []struct {
+		key  string
+		list *strings.Builder
+	}{
+		{"tombstones", &files.tombstones},
+		{"data", &files.data},
+		{"names", &files.names},
+	} {
+		for i := range 30 {
+			obj := objectio.BuildObjectName(objectio.NewSegmentid(), uint16(i))
+			name := obj.String()
+			if index.list != &files.tombstones {
+				name = obj.Short().ShortString()
+			}
+			want[index.key] = append(want[index.key], name)
+			files.add(index.list, name)
+		}
+	}
+	files.flush()
+
+	got := make(map[string][]string)
+	for _, line := range bytes.Split(bytes.TrimSpace(out.Bytes()), []byte{'\n'}) {
+		require.LessOrEqual(t, len(line), limit)
+		var fields map[string]string
+		require.NoError(t, json.Unmarshal(line, &fields))
+		require.Equal(t, files.dbTable, fields["db.tbl"])
+		require.Equal(t, files.ts, fields["ts"])
+		require.Equal(t, files.ps, fields["ps"])
+		for key := range want {
+			if fields[key] != "" {
+				got[key] = append(got[key], strings.Split(fields[key], ",")...)
+			}
+		}
+	}
+	require.Equal(t, want, got)
+}
+
+func TestGCObjectLogSingleIndex(t *testing.T) {
+	core, entries := observer.New(zap.InfoLevel)
+	files := gcObjectLog{logger: zap.New(core), ids: [2]uint64{92, 1234}, cutoff: types.BuildTS(7, 1), state: &PartitionState{}}
+	const limit = 96
+	files.init(limit)
+	obj := objectio.BuildObjectName(objectio.NewSegmentid(), 1)
+	enc := zapcore.NewJSONEncoder(zapcore.EncoderConfig{SkipLineEnding: true})
+	for _, tc := range []struct {
+		list        *strings.Builder
+		name, event string
+	}{
+		{&files.tombstones, obj.String(), "partition.state.gc.tombstone.index"},
+		{&files.data, obj.Short().ShortString(), "partition.state.gc.data.object"},
+		{&files.names, obj.Short().ShortString(), "partition.state.gc.name.index"},
+	} {
+		files.add(tc.list, tc.name)
+		files.flush()
+		logs := entries.TakeAll()
+		require.Len(t, logs, 1)
+		require.Equal(t, tc.event, logs[0].Message)
+		require.Equal(t, tc.name, logs[0].ContextMap()["files"])
+		buf, err := enc.EncodeEntry(logs[0].Entry, logs[0].Context)
+		require.NoError(t, err)
+		size := buf.Len()
+		buf.Free()
+		require.LessOrEqual(t, size, limit)
+	}
 }
 
 func TestTruncate(t *testing.T) {
