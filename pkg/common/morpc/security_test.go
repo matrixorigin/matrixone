@@ -235,6 +235,7 @@ func TestSecurityHandshakeTimeout(t *testing.T) {
 
 		conn, err := listener.Accept()
 		require.NoError(t, err)
+		defer conn.Close()
 		// As goetty does before each read.
 		require.NoError(t, conn.SetReadDeadline(time.Time{}))
 		_, err = conn.Read(make([]byte, 1))
@@ -328,8 +329,8 @@ func BenchmarkSecurity(b *testing.B) {
 					f, err := client.Send(ctx, address, &testMessage{payload: make([]byte, size)})
 					require.NoError(b, err)
 					_, err = f.Get()
-					require.NoError(b, err)
 					f.Close()
+					require.NoError(b, err)
 				}
 			})
 		}

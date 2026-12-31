@@ -115,6 +115,7 @@ func TestClusterWithMutualTLS(t *testing.T) {
 	for _, address := range []string{tns[0].TxnServiceAddress, tns[0].LogTailServiceAddress, tns[0].LockServiceAddress} {
 		conn, err := net.Dial("tcp4", address)
 		require.NoError(t, err)
+		defer conn.Close()
 		_, err = conn.Write([]byte{0, 0, 0, 1, 0})
 		require.NoError(t, err)
 		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
@@ -124,6 +125,5 @@ func TestClusterWithMutualTLS(t *testing.T) {
 		if err != io.EOF {
 			require.False(t, errors.As(err, &timeout) && timeout.Timeout(), address)
 		}
-		require.NoError(t, conn.Close())
 	}
 }
