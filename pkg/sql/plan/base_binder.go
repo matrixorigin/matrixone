@@ -10475,6 +10475,17 @@ func bindFuncExprImplByPlanExpr(
 	for idx, expr := range args {
 		argsType[idx] = makeTypeByPlan2Expr(expr)
 	}
+	if dateTarget, ok := dateFallbackType(name, args, argsType); ok {
+		for _, i := range controlFlowValueIndexes(name, len(args)) {
+			if argsType[i].Oid == types.T_date {
+				cast, err := appendCastBeforeExpr(ctx, args[i], makePlan2Type(&dateTarget))
+				if err != nil {
+					return nil, err
+				}
+				args[i], argsType[i] = cast, dateTarget
+			}
+		}
+	}
 	if err := normalizeNonConstantTemporalComparisonArgs(ctx, name, args, argsType); err != nil {
 		return nil, err
 	}
@@ -11007,7 +11018,7 @@ func bindFuncExprImplByPlanExpr(
 				if literal := source.GetLit(); literal != nil && !literal.Isnull {
 					if text, ok := literal.GetValue().(*plan.Literal_Sval); ok && strings.TrimSpace(text.Sval) == "" {
 						returnType.Scale = 0
-					} else if fsp, ok := timestampPairLiteralFSP(source, false); ok {
+					} else if fsp, ok := temporalLiteralFSP(source, false, function.ParseTimeExpressionText); ok {
 						returnType.Scale = fsp
 					}
 				}
@@ -12529,6 +12540,10 @@ func temporalFunctionFSPFromPlanExpr(expr *Expr) (int32, bool) {
 }
 
 func timestampPairLiteralFSP(expr *Expr, datetime bool) (int32, bool) {
+	return temporalLiteralFSP(expr, datetime, types.ParseTime)
+}
+
+func temporalLiteralFSP(expr *Expr, datetime bool, parseTime func(string, int32) (types.Time, error)) (int32, bool) {
 	literal := expr.GetLit()
 	if literal == nil || literal.Isnull {
 		return 0, false
@@ -12572,7 +12587,7 @@ func timestampPairLiteralFSP(expr *Expr, datetime bool) (int32, bool) {
 				}
 			}
 			if !dateTimeText {
-				if _, err := types.ParseTime(parseText, 6); err != nil {
+				if _, err := parseTime(parseText, 6); err != nil {
 					return 0, false
 				}
 			}
@@ -12914,6 +12929,43 @@ func timeWindowIntervalUsesMicrosecond(expr *Expr) bool {
 	}
 	unit, err := types.IntervalTypeOf(lit.GetSval())
 	return err == nil && unit == types.MicroSecond
+}
+
+// dateFallbackType keeps a selected non-NULL fallback from being parsed as a
+// DATE. Only conditional value arms participate, never predicates or UNION.
+func dateFallbackType(name string, args []*Expr, typs []types.Type) (types.Type, bool) {
+	switch name {
+	case "coalesce", "case", "if", "iff":
+	default:
+		return types.Type{}, false
+	}
+	var hasDate, hasBytes bool
+	width := int32(len("2006-01-02"))
+	for _, i := range controlFlowValueIndexes(name, len(args)) {
+		t := typs[i]
+		// typeswitch:partial this fallback is only for DATE with VARBINARY; other temporal types keep their existing rules
+		switch t.Oid {
+		case types.T_date:
+			hasDate = true
+			continue
+		case types.T_any:
+			if !args[i].GetLit().GetIsnull() {
+				return types.Type{}, false
+			}
+			continue
+		case types.T_varbinary:
+			hasBytes = true
+		default:
+			return types.Type{}, false
+		}
+		// A zero-width expression may have an unknown bound. Only an
+		// actual empty literal can safely contribute zero bytes.
+		if t.Width < 0 || t.Width > types.MaxVarBinaryLen || (t.Width == 0 && args[i].GetLit() == nil) {
+			return types.Type{}, false
+		}
+		width = max(width, t.Width)
+	}
+	return types.New(types.T_varbinary, width, 0), hasDate && hasBytes
 }
 
 func controlFlowValueIndexes(name string, argsLength int) []int {
@@ -14836,6 +14888,12 @@ func isPadSpaceComparisonFunction(name string) bool {
 	}
 }
 
+// Short duration literals retain overload zero in both eras. They cannot
+// identify a historical binding when mixed with a fresh TIME expression.
+func shortTimeLiteral(expr *Expr) bool {
+	return expr.GetLit() != nil && len(expr.GetLit().GetSval()) < 14
+}
+
 func appendCastBeforeExprWithOverload(
 	ctx context.Context, expr *Expr, toType Type, overloadID int32, isBin ...bool,
 ) (*Expr, error) {
@@ -14889,12 +14947,18 @@ func appendCastBeforeExprWithOverload(
 		},
 	}
 	args := []*Expr{expr, targetArg}
-	typ.NotNullable = function.DeduceNotNullableForBinding(ctx, fGet.GetEncodedOverloadID(), args)
+	id := fGet.GetEncodedOverloadID()
+	// A short literal cannot contain YYYYMMDDhhmmss. Keep its existing
+	// catalog identity so unchanged duration constants round-trip exactly.
+	if id == function.EncodeOverloadID(function.CAST, function.TextTimeCastOverload) && shortTimeLiteral(expr) {
+		id = function.EncodeOverloadID(function.CAST, 0)
+	}
+	typ.NotNullable = function.DeduceNotNullableForBinding(ctx, id, args)
 	targetArg.Typ.NotNullable = typ.NotNullable
 	return &Expr{
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
-				Func: getFunctionObjRef(fGet.GetEncodedOverloadID(), "cast"),
+				Func: getFunctionObjRef(id, "cast"),
 				Args: args,
 			},
 		},

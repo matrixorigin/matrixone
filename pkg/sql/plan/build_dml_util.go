@@ -187,6 +187,7 @@ func buildInsertPlans(
 	insertWithoutUniqueKeyMap map[string]bool,
 	ifInsertFromUniqueColMap map[string]bool,
 	loadConstraintIgnore bool,
+	catalogCols []*ColDef,
 ) error {
 
 	var err error
@@ -211,7 +212,7 @@ func buildInsertPlans(
 	}
 
 	// add plan: -> preinsert -> sink
-	lastNodeId = appendPreInsertNode(builder, bindCtx, objRef, tableDef, lastNodeId, false)
+	lastNodeId, _ = appendPreInsertNode(builder, bindCtx, objRef, tableDef, lastNodeId, false, catalogCols)
 	asyncColumns, err := asyncDatalinkColumns(tableDef)
 	if err != nil {
 		return err
@@ -337,7 +338,7 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	newCols := make([]*ColDef, 0, len(updatePlanCtx.tableDef.Cols))
 	oldRowIdPos := len(updatePlanCtx.tableDef.Cols) - 1
 	for _, col := range updatePlanCtx.tableDef.Cols {
-		if col.Hidden && col.Name != catalog.FakePrimaryKeyColName && !isFunctionalColumn(col) {
+		if isLegacyUpdateExcludedHiddenCol(col) {
 			continue
 		}
 		newCols = append(newCols, col)
@@ -363,12 +364,13 @@ func buildUpdatePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 	}
 	lastNodeId = builder.appendNode(projectNode, bindCtx)
 	//append preinsert node
-	lastNodeId = appendPreInsertNode(builder, bindCtx, updatePlanCtx.objRef, insertTable, lastNodeId, true)
+	var preInsertNodeId int32
+	lastNodeId, preInsertNodeId = appendPreInsertNode(builder, bindCtx, updatePlanCtx.objRef, insertTable, lastNodeId, true, updatePlanCtx.tableDef.Cols)
 	if updatePlanCtx.preserveUpdateSourceProjection {
 		if builder.preservePreInsertProjection == nil {
 			builder.preservePreInsertProjection = make(map[int32]struct{})
 		}
-		builder.preservePreInsertProjection[lastNodeId] = struct{}{}
+		builder.preservePreInsertProjection[preInsertNodeId] = struct{}{}
 	}
 
 	asyncColumns, err := asyncDatalinkColumns(insertTable)
@@ -612,7 +614,7 @@ func appendSelfReferOnUpdateCascadeRoots(
 
 	visiblePos := 0
 	for oldPos, col := range tableDef.Cols {
-		if col.Hidden && col.Name != catalog.FakePrimaryKeyColName && !isFunctionalColumn(col) {
+		if isLegacyUpdateExcludedHiddenCol(col) {
 			continue
 		}
 		if pos, updated := updatePlanCtx.updateColPosMap[col.Name]; updated {
@@ -1604,7 +1606,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 					}
 
 					for idx, col := range childTableDef.Cols {
-						if col.Name != catalog.Row_ID && col.Name != catalog.CPrimaryKeyColName {
+						if !isLegacyUpdateExcludedHiddenCol(col) {
 							if pos, ok := updateChildColPosMap[col.Name]; ok {
 								insertColPos = append(insertColPos, pos)
 							} else {
@@ -3238,6 +3240,18 @@ func appendSinkNode(builder *QueryBuilder, bindCtx *BindContext, lastNodeId int3
 	return lastNodeId
 }
 
+// appendDMLMaterialization gives dependent readers independent replay positions.
+// A bounded streaming fanout can deadlock when a reader waits for its sibling.
+func (builder *QueryBuilder) appendDMLMaterialization(bindCtx *BindContext, rows, tag int32) int32 {
+	sink := appendSinkNodeWithTag(builder, bindCtx, rows, tag)
+	builder.qry.Nodes[sink].ExtraOptions = materialized.CTESinkOption
+	if builder.preserveSinkProjection == nil {
+		builder.preserveSinkProjection = make(map[int32]struct{})
+	}
+	builder.preserveSinkProjection[sink] = struct{}{}
+	return builder.appendStep(sink)
+}
+
 func appendSinkNodeWithTag(builder *QueryBuilder, bindCtx *BindContext, lastNodeId, tag int32) int32 {
 	sinkProject := getProjectionByLastNodeWithTag(builder, lastNodeId, tag)
 	sinkNode := &Node{
@@ -3511,10 +3525,18 @@ func makeClusterByExpr(tableDef *plan.TableDef, name2ColIndex map[string]int32) 
 	}
 }
 
+// isLegacyUpdateExcludedHiddenCol reports whether col is omitted from the
+// pre-insert input of legacy buildUpdatePlans (synthetic hidden keys such as
+// __mo_cpkey_col and __mo_cluster_by, and __mo_rowid). Fake primary keys and
+// hidden functional-index backing columns remain in the input stream.
+func isLegacyUpdateExcludedHiddenCol(col *ColDef) bool {
+	return col.Hidden && col.Name != catalog.FakePrimaryKeyColName && !isFunctionalColumn(col)
+}
+
 // appendPreInsertNode  append preinsert node
 func appendPreInsertNode(builder *QueryBuilder, bindCtx *BindContext,
 	objRef *ObjectRef, tableDef *TableDef,
-	lastNodeId int32, isUpdate bool) int32 {
+	lastNodeId int32, isUpdate bool, catalogCols []*ColDef) (int32, int32) {
 
 	preInsertProjection := getProjectionByLastNode(builder, lastNodeId)
 	hiddenColumnTyp, hiddenColumnName := getHiddenColumnForPreInsert(tableDef)
@@ -3560,7 +3582,9 @@ func appendPreInsertNode(builder *QueryBuilder, bindCtx *BindContext,
 			ClusterByExpr: makeClusterByExpr(tableDef, name2ColIndex),
 		},
 	}
-	lastNodeId = builder.appendNode(preInsertNode, bindCtx)
+	preInsertColCount := len(tableDef.Cols)
+	preInsertNodeId := builder.appendNode(preInsertNode, bindCtx)
+	lastNodeId = preInsertNodeId
 
 	// append hidden column to tableDef
 	if tableDef.Pkey != nil && tableDef.Pkey.PkeyColName == catalog.CPrimaryKeyColName {
@@ -3569,6 +3593,13 @@ func appendPreInsertNode(builder *QueryBuilder, bindCtx *BindContext,
 	if tableDef.ClusterBy != nil && util.JudgeIsCompositeClusterByColumn(tableDef.ClusterBy.Name) {
 		tableDef.Cols = append(tableDef.Cols, tableDef.ClusterBy.CompCbkeyCol)
 	}
+
+	// On schema-evolved tables, hidden key/cluster columns can precede newly
+	// instant-added visible columns in catalog order, whereas PRE_INSERT always
+	// appends synthesized cpkey/cbkey columns at the tail of its output batch.
+	// Project back into physical catalog order when they differ so downstream
+	// lock, index, insert, and S3-writer nodes stay aligned with TN.
+	lastNodeId = reorderLegacyPreInsertCols(builder, bindCtx, tableDef, lastNodeId, preInsertColCount, preInsertProjection, isUpdate, catalogCols)
 
 	if !isUpdate {
 		if lockNodeId, ok := appendLockNode(
@@ -3584,7 +3615,128 @@ func appendPreInsertNode(builder *QueryBuilder, bindCtx *BindContext,
 		}
 	}
 
-	return lastNodeId
+	return lastNodeId, preInsertNodeId
+}
+
+func reorderLegacyPreInsertCols(
+	builder *QueryBuilder,
+	bindCtx *BindContext,
+	tableDef *TableDef,
+	lastNodeId int32,
+	preInsertColCount int,
+	preInsertProjection []*Expr,
+	isUpdate bool,
+	catalogCols []*ColDef,
+) int32 {
+	if len(catalogCols) == 0 || len(tableDef.Cols) <= 1 || len(preInsertProjection) < len(tableDef.Cols) {
+		return lastNodeId
+	}
+	appendedPos := make(map[string]int, len(tableDef.Cols))
+	for i, col := range tableDef.Cols {
+		if col != nil {
+			appendedPos[col.Name] = i
+		}
+	}
+	targetCols := make([]*ColDef, 0, len(tableDef.Cols))
+	perm := make([]int, 0, len(tableDef.Cols))
+	seen := make([]bool, len(tableDef.Cols))
+	for _, col := range catalogCols {
+		if col == nil || col.Name == catalog.Row_ID {
+			continue
+		}
+		srcIdx, ok := appendedPos[col.Name]
+		if !ok || seen[srcIdx] {
+			continue
+		}
+		seen[srcIdx] = true
+		targetCols = append(targetCols, tableDef.Cols[srcIdx])
+		perm = append(perm, srcIdx)
+	}
+	if len(targetCols) != len(tableDef.Cols) {
+		return lastNodeId
+	}
+	needReorder := false
+	for i, srcIdx := range perm {
+		if srcIdx != i {
+			needReorder = true
+			break
+		}
+	}
+	if !needReorder {
+		return lastNodeId
+	}
+
+	// When buildUpdatePlans runs before createQuery (e.g. REPLACE FK SET NULL),
+	// remapAllColRefs requires explicit non-colliding BindingTags on PRE_INSERT
+	// and the reordering PROJECT so synthesized hidden keys resolve distinctly
+	// from ordinary child inputs.
+	preRemap := isUpdate && !builder.queryCreated
+	var inputTag, preInsertTag int32
+	var reorderTags []int32
+	if preRemap {
+		preInsertNode := builder.qry.Nodes[lastNodeId]
+		if len(preInsertNode.BindingTags) == 0 {
+			preInsertTag = builder.genNewBindTag()
+			preInsertNode.BindingTags = []int32{preInsertTag}
+			builder.tag2NodeID[preInsertTag] = preInsertNode.NodeId
+		} else {
+			preInsertTag = preInsertNode.BindingTags[0]
+		}
+		if len(preInsertNode.Children) > 0 {
+			childNode := builder.qry.Nodes[preInsertNode.Children[0]]
+			if len(childNode.BindingTags) == 0 {
+				inputTag = builder.genNewBindTag()
+				childNode.BindingTags = []int32{inputTag}
+				builder.tag2NodeID[inputTag] = childNode.NodeId
+			} else {
+				inputTag = childNode.BindingTags[0]
+			}
+		}
+		reorderTags = []int32{builder.genNewBindTag()}
+	}
+
+	reorderProj := make([]*Expr, 0, len(preInsertProjection))
+	for i, srcIdx := range perm {
+		relPos, colPos := int32(0), int32(srcIdx)
+		if preRemap {
+			if srcIdx >= preInsertColCount {
+				relPos = preInsertTag
+				colPos = int32(srcIdx - preInsertColCount)
+			} else {
+				relPos = inputTag
+				colPos = int32(srcIdx)
+			}
+		}
+		reorderProj = append(reorderProj, plan.NewColExpr(preInsertProjection[srcIdx].Typ, relPos, colPos, targetCols[i].Name))
+	}
+	for extra := len(tableDef.Cols); extra < len(preInsertProjection); extra++ {
+		name := ""
+		if col := preInsertProjection[extra].GetCol(); col != nil {
+			name = col.Name
+		}
+		if isUpdate && extra == len(tableDef.Cols) && name == "" {
+			name = catalog.Row_ID
+		}
+		relPos, colPos := int32(0), int32(extra)
+		if preRemap {
+			// Trailing Row_ID comes from the PRE_INSERT child at slot preInsertColCount.
+			relPos = inputTag
+			colPos = int32(preInsertColCount + (extra - len(tableDef.Cols)))
+		}
+		reorderProj = append(reorderProj, plan.NewColExpr(preInsertProjection[extra].Typ, relPos, colPos, name))
+	}
+
+	tableDef.Cols = targetCols
+	tableDef.Name2ColIndex = make(map[string]int32, len(targetCols))
+	for i, col := range targetCols {
+		tableDef.Name2ColIndex[col.Name] = int32(i)
+	}
+	return builder.appendNode(&Node{
+		NodeType:    plan.Node_PROJECT,
+		Children:    []int32{lastNodeId},
+		ProjectList: reorderProj,
+		BindingTags: reorderTags,
+	}, bindCtx)
 }
 
 // appendPreInsertSkMasterPlan  append preinsert node
@@ -4788,7 +4940,8 @@ func reduceSinkSinkScanNodes(qry *Query) {
 	for _, sinkNodeId := range sinkNodeIds {
 		meta := sinks[sinkNodeId]
 		sink := qry.Nodes[sinkNodeId]
-		if sink.NodeType == plan.Node_SINK && len(sink.Children) == 1 && len(meta.scans) == 1 &&
+		if sink.NodeType == plan.Node_SINK && sink.ExtraOptions != ReplaceFKInput &&
+			len(sink.Children) == 1 && len(meta.scans) == 1 &&
 			// A frozen main output is an execution root, not an interchangeable
 			// materialization slot. Preserve it when folding late DML sinks.
 			(qry.Correlation == nil || int32(meta.step) != qry.MainOutputStep()) &&

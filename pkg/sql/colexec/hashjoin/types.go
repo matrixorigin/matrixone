@@ -17,6 +17,7 @@ package hashjoin
 import (
 	"context"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
@@ -197,7 +198,7 @@ type container struct {
 
 	skipProbe bool
 
-	// probeLeftUnique: a LEFT or left SINGLE join whose result columns all
+	// probeLeftUnique: a LEFT, FULL or left SINGLE join whose result columns all
 	// come from the probe or the build side (left_unique.go). With distinct
 	// build keys and no other condition, each probe row gives one output row.
 	probeLeftUnique bool
@@ -222,6 +223,8 @@ type container struct {
 	spillThreshold    int64
 	autoSpill         bool
 	probeBucketActive bool // true while reading probe batches from a bucket
+
+	exactKeySet *docfilter.CbitmapFilter // borrowed from mp until cleanHashMap
 }
 
 type asofIndexOrder uint8
@@ -683,6 +686,7 @@ func (ctr *container) cleanBucketBatches(proc *process.Process) {
 }
 
 func (ctr *container) cleanHashMap() {
+	ctr.exactKeySet = nil
 	// The remaining match group belongs to the current JoinMap.
 	ctr.sels = nil
 	ctr.buildAreaChecked = false

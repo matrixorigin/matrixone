@@ -82,6 +82,7 @@ type bitMatrix struct {
 	// in one allocation.
 	maxNumbers uint64
 	packed     *packedKeys
+	denseRows  int // recent candidates with few new pairs and no new numbers
 }
 
 // numbering numbers the values of a column: 1, 2, ... in the order they come,
@@ -161,9 +162,44 @@ func newBitMatrix(proc *process.Process, ctr *container, vecs []*vector.Vector) 
 	return k, nil
 }
 
-// insert adds the rows a unit at a time. Once the pairs have moved, packed
-// keys take the rest of the rows at once, so that they can split the work.
 func (k *bitMatrix) insert(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
+	if k.packed != nil || k.ctr.dedupWorkers < 2 {
+		return k.insertSerial(vecs, start, n, inserted)
+	}
+	before := k.pairs
+	numbers := k.columns[0].table.GroupCount() + k.columns[1].table.GroupCount()
+	split := n / (2 * hashmap.UnitLimit) * hashmap.UnitLimit
+	var hints [2][]uint64
+	if k.canProbe(vecs, n) {
+		if err := k.proc.Ctx.Err(); err != nil {
+			return err
+		}
+		hints = k.probe(vecs, start, n, split)
+		if err := k.proc.Ctx.Err(); err != nil {
+			return err
+		}
+		if hints[0] == nil {
+			k.denseRows = 0
+		}
+	}
+	var err error
+	if hints[0] == nil {
+		err = k.insertSerial(vecs, start, n, inserted)
+	} else {
+		err = k.insertProbed(vecs, start, n, inserted, split, hints)
+	}
+	if err != nil || k.packed != nil || k.pairs-before > int64(n/16) ||
+		numbers != k.columns[0].table.GroupCount()+k.columns[1].table.GroupCount() {
+		k.denseRows = 0
+	} else if n >= parallelRows && k.denseRows < defaultSplitRows {
+		k.denseRows += n
+	}
+	return err
+}
+
+// insertSerial adds the rows a unit at a time. Once the pairs have moved, packed
+// keys take the rest of the rows at once, so that they can split the work.
+func (k *bitMatrix) insertSerial(vecs []*vector.Vector, start, n int, inserted *bitmap.Bitmap) error {
 	for i := 0; i < n; i += hashmap.UnitLimit {
 		if k.packed != nil {
 			return k.packed.insert(vecs, start+i, n-i, inserted)

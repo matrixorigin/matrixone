@@ -17,12 +17,17 @@ package test
 import (
 	"context"
 	"fmt"
+	"maps"
+	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -159,6 +164,71 @@ func TestOpenTable(t *testing.T) {
 	columns, err := system.GetTableEntryByID(pkgcatalog.MO_COLUMNS_ID)
 	require.NoError(t, err)
 	require.False(t, system.UnloadTable(columns))
+}
+
+// A table that is loaded after a GC of the catalog has the same objects as one
+// that the GC cleaned, wherever the checkpoints have the drops.
+func TestLoadTableAfterCatalogGC(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, entries := newCleanTables(t, tae, 1)
+	table := entries[0]
+	tae.BindSchema(table.GetLastestSchema(false))
+	require.NoError(t, tae.DeleteAll(true))
+	tae.CompactBlocks(false) // drops objects
+	tae.ForceCheckpoint()
+	tae.ForceCheckpoint()
+
+	type row struct {
+		objectType   int8
+		stats        objectio.ObjectStats
+		create, drop types.TS
+	}
+	var rows []row
+	require.NoError(t, logtail.VisitTableInCheckpoints(ctx, tae.BGCheckpointRunner.FinishedCheckpoints(), table.ID, tae.Opts.Fs,
+		func(objectType int8, stats objectio.ObjectStats, create, drop types.TS) {
+			rows = append(rows, row{objectType, stats, create, drop})
+		}))
+	require.True(t, slices.ContainsFunc(rows, func(r row) bool { return !r.drop.IsEmpty() }))
+	separate := make([]row, 0, 2*len(rows)) // all creations, then all drops
+	for _, r := range rows {
+		separate = append(separate, row{r.objectType, r.stats, r.create, types.TS{}})
+	}
+	for _, r := range rows {
+		if !r.drop.IsEmpty() {
+			separate = append(separate, r)
+		}
+	}
+	reversed := slices.Clone(separate)
+	slices.Reverse(reversed)
+
+	load := func(rows []row) string {
+		txn, err := tae.StartTxn(nil)
+		require.NoError(t, err)
+		defer txn.Rollback(ctx)
+		loader := &catalog.TableLoader{Scan: tables.ScanSysTableByKey,
+			Objects: func(_ context.Context, _ uint64, visit func(int8, objectio.ObjectStats, types.TS, types.TS)) error {
+				for _, r := range rows {
+					visit(r.objectType, r.stats, r.create, r.drop)
+				}
+				return nil
+			}}
+		entry, err := loader.Load(ctx, txn, db, 0, "t0", table.ID)
+		require.NoError(t, err)
+		_, objects := describeTable(t, entry)
+		return fmt.Sprint(objects)
+	}
+	_, before := describeTable(t, table)
+	require.Equal(t, fmt.Sprint(before), load(rows))
+	require.Equal(t, fmt.Sprint(before), load(separate))
+
+	tae.Catalog.GCByTS(ctx, tae.TxnMgr.Now())
+	_, after := describeTable(t, table)
+	require.NotEqual(t, before, after)
+	for _, order := range [][]row{rows, separate, reversed} {
+		require.Equal(t, fmt.Sprint(after), load(order))
+	}
 }
 
 // A transaction that is older than the load must not use a newer schema.
@@ -299,6 +369,138 @@ func TestLoadTableByID(t *testing.T) {
 	require.ErrorContains(t, tables.ScanSysTableByKey(ctx, moTables, txn, "missing", []byte("key"), nil), "no column missing")
 }
 
+// Rows in memory are found through the index of the primary key. The rows must be
+// the same as those of a full scan, also while other transactions commit.
+func TestScanSysTableByKeyInMemory(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer func() { _ = tae.Close() }()
+	newCleanTables(t, tae, 1)
+	const writers, tablesOfWriter = 4, 40
+	name := func(writer, table int) string { return fmt.Sprintf("w%d_%d", writer, table) }
+
+	sysDB, err := tae.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+	require.NoError(t, err)
+	check := func(rnd *rand.Rand) error {
+		start := func() (txnif.AsyncTxn, error) { return tae.StartTxn(nil) }
+		if rnd.IntN(2) == 0 {
+			// This snapshot has transactions that are just about to commit.
+			start = func() (txnif.AsyncTxn, error) {
+				return tae.StartTxnWithStartTSAndSnapshotTS(nil, tae.TxnMgr.Now())
+			}
+		}
+		txn, err := start()
+		if err != nil {
+			return err
+		}
+		defer txn.Rollback(ctx)
+		packer := types.NewPacker()
+		defer packer.Close()
+		packer.EncodeUint32(0)
+		packer.EncodeStringType([]byte(testutil.DefaultTestDB))
+		if rnd.IntN(4) > 0 {
+			packer.EncodeStringType([]byte(name(rnd.IntN(writers), rnd.IntN(tablesOfWriter))))
+		}
+		key := packer.Bytes()
+		for _, c := range []struct {
+			table  uint64
+			column string
+		}{
+			{pkgcatalog.MO_COLUMNS_ID, pkgcatalog.SystemColAttr_CPKey},
+			{pkgcatalog.MO_TABLES_ID, pkgcatalog.SystemRelAttr_CPKey},
+		} {
+			entry, err := sysDB.GetTableEntryByID(c.table)
+			if err != nil {
+				return err
+			}
+			idx := entry.GetLastestSchema(false).GetColIdx(c.column)
+			var found, want []string
+			if err = tables.ScanSysTableByKey(ctx, entry, txn, c.column, key, func(bat *batch.BatchWithDeletes, row int) error {
+				found = append(found, bat.Vecs[idx].GetStringAt(row))
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err = tables.ScanSysTable(ctx, entry, txn, func(bat *batch.BatchWithDeletes, row int) error {
+				if v := bat.Vecs[idx].GetStringAt(row); strings.HasPrefix(v, string(key)) {
+					want = append(want, v)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			slices.Sort(found)
+			slices.Sort(want)
+			if !slices.Equal(want, found) {
+				return moerr.NewInternalErrorNoCtxf("table %d: found %d rows, want %d", c.table, len(found), len(want))
+			}
+		}
+		return nil
+	}
+
+	var group, readers errgroup.Group
+	var done atomic.Bool
+	for reader := range 4 {
+		readers.Go(func() error {
+			rnd := rand.New(rand.NewPCG(uint64(reader), 0))
+			for !done.Load() {
+				if err := check(rnd); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	for writer := range writers {
+		group.Go(func() error {
+			for table := range tablesOfWriter {
+				schema := catalog.MockSchemaAll(3, 1)
+				schema.Name = name(writer, table)
+				txn, err := tae.StartTxn(nil)
+				if err != nil {
+					return err
+				}
+				database, err := txn.GetDatabase(testutil.DefaultTestDB)
+				if err != nil {
+					return err
+				}
+				if _, err = testutil.CreateRelation2(ctx, txn, database, schema); err != nil {
+					return err
+				}
+				if table%7 == 3 {
+					if err = txn.Rollback(ctx); err != nil {
+						return err
+					}
+					continue
+				}
+				if table%5 == 4 {
+					if err = testutil.DropRelation2(ctx, txn, database, name(writer, table-2)); err != nil &&
+						!moerr.IsMoErrCode(err, moerr.OkExpectedEOB) {
+						return err
+					}
+				}
+				if err = txn.Commit(ctx); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	err = group.Wait()
+	done.Store(true)
+	readErr := readers.Wait()
+	require.NoError(t, err)
+	require.NoError(t, readErr)
+	rnd := rand.New(rand.NewPCG(9, 9))
+	for range 50 {
+		require.NoError(t, check(rnd))
+	}
+	// The scans leave no transaction open.
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	require.NoError(t, tae.TxnMgr.WaitEmpty(waitCtx))
+}
+
 // The scans read the file cache without a copy, and do not change it.
 func TestScanSysTableWithCache(t *testing.T) {
 	ctx := context.Background()
@@ -362,6 +564,67 @@ func TestScanSysTableWithCache(t *testing.T) {
 }
 
 // Checkpoints and disk GC do not take a table that is not open for a dropped one.
+// A restart reads only the part of the system tables from the checkpoints, and
+// must find all their objects.
+func TestRestartReplaysSystemTables(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer func() { _ = tae.Close() }()
+	newCleanTables(t, tae, 6)
+	drop := func(name string) {
+		txn, database := tae.GetTestDB()
+		_, err := database.GetRelationByName(name) // opens it, as a request does
+		require.NoError(t, err)
+		require.NoError(t, testutil.DropRelation2(ctx, txn, database, name))
+		require.NoError(t, txn.Commit(ctx))
+	}
+	objects := func() map[uint64][]string {
+		all := make(map[uint64][]string)
+		database, err := tae.Catalog.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
+		require.NoError(t, err)
+		txn, err := tae.StartTxn(nil)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, txn.Rollback(ctx)) }()
+		for _, id := range []uint64{pkgcatalog.MO_DATABASE_ID, pkgcatalog.MO_TABLES_ID,
+			pkgcatalog.MO_COLUMNS_ID, pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID} {
+			table, err := database.GetTableEntryByID(id)
+			require.NoError(t, err)
+			data, tombstones := table.MakeDataVisibleObjectIt(txn), table.MakeTombstoneVisibleObjectIt(txn)
+			for data.Next() {
+				all[id] = append(all[id], "data "+data.Item().ID().String())
+			}
+			for tombstones.Next() {
+				all[id] = append(all[id], "tombstone "+tombstones.Item().ID().String())
+			}
+			data.Release()
+			tombstones.Release()
+			slices.Sort(all[id])
+			if id != pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID { // only CNs write to it
+				require.NotEmpty(t, all[id], id)
+			}
+		}
+		return all
+	}
+
+	drop("t0")
+	tae.ForceCheckpoint()
+	want := objects()
+	tae.Restart(ctx)
+	require.Equal(t, want, objects())
+
+	// Also with a global checkpoint and one after it.
+	require.NoError(t, tae.ForceGlobalCheckpoint(ctx, tae.TxnMgr.Now(), 0))
+	drop("t1")
+	tae.ForceCheckpoint()
+	want = objects()
+	tae.Restart(ctx)
+	require.Equal(t, want, objects())
+	for i := 2; i < 6; i++ {
+		tae.BindSchema(&catalog.Schema{Name: fmt.Sprintf("t%d", i)})
+		tae.CheckRowsByScan(25, true)
+	}
+}
+
 func TestCheckpointAndGCWithUnloadedTables(t *testing.T) {
 	ctx := context.Background()
 	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
@@ -512,6 +775,101 @@ func unloadAll(t *testing.T, tae *testutil.TestEngine, db *catalog.DBEntry, tabl
 	}, 30*time.Second, 10*time.Millisecond)
 }
 
+// A table that no CN subscribes to is unloaded also below the budget.
+func TestUnloadUnsubscribedTables(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, tables := newCleanTables(t, tae, 4)
+	const budget = 1 << 40
+	var mu sync.Mutex
+	subscribed := map[uint64]struct{}{tables[0].ID: {}, tables[1].ID: {}}
+	tae.SetSubscribedTables(func() map[uint64]struct{} {
+		mu.Lock()
+		defer mu.Unlock()
+		return maps.Clone(subscribed)
+	})
+	open := func() (ids []uint64) {
+		for _, table := range tables {
+			if _, err := db.GetTableEntryByID(table.ID); err == nil {
+				ids = append(ids, table.ID)
+			}
+		}
+		return ids
+	}
+	waitOpen := func(ids ...uint64) {
+		require.Eventually(t, func() bool {
+			tae.ForceCheckpoint()
+			tae.UnloadTables(budget)
+			require.Subset(t, open(), ids)
+			return len(open()) == len(ids)
+		}, 30*time.Second, 10*time.Millisecond)
+	}
+	waitOpen(tables[0].ID, tables[1].ID)
+
+	// The last subscription of a table ends.
+	mu.Lock()
+	delete(subscribed, tables[1].ID)
+	mu.Unlock()
+	waitOpen(tables[0].ID)
+
+	// The rows are still there, and it is unloaded again after its use.
+	tae.BindSchema(tables[1].GetLastestSchema(false))
+	tae.CheckRowsByScan(25, true)
+	require.Contains(t, open(), tables[1].ID)
+	waitOpen(tables[0].ID)
+}
+
+// A subscription does not open a table without changes since the last checkpoint.
+func TestSubscribeWithoutOpeningTable(t *testing.T) {
+	ctx := context.Background()
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	defer tae.Close()
+	db, tables := newCleanTables(t, tae, 2)
+	table := tables[0]
+	isOpen := func() bool { return tae.Catalog.IsTableOpen(db.ID, table.ID) }
+	subscribe := func(described bool) (checkpoints string, commands int) {
+		schema := table.GetLastestSchema(false)
+		from, to := types.TS{}.ToTimestamp(), tae.TxnMgr.Now().ToTimestamp()
+		resp, closeResp, err := logtail.HandleSyncLogTailReq(ctx, tae.DB, tae.LogtailMgr, tae.Catalog,
+			api.SyncLogTailReq{CnHave: &from, CnWant: &to, Table: &api.TableID{
+				DbId: db.ID, TbId: table.ID, AccId: schema.AcInfo.TenantID, DbName: db.GetName(), TbName: schema.Name,
+				PrimarySeqnum: uint32(schema.GetPrimaryKey().SeqNum), Described: described,
+			}}, true)
+		require.NoError(t, err)
+		if closeResp != nil {
+			defer closeResp() // it has a pin of the table
+		}
+		return resp.CkpLocation, len(resp.Commands)
+	}
+
+	unloadAll(t, tae, db, tables...)
+	checkpoints, commands := subscribe(true)
+	require.False(t, isOpen())
+	require.NotEmpty(t, checkpoints)
+	require.Zero(t, commands)
+
+	// A CN of an older version does not describe the table.
+	same, commands := subscribe(false)
+	require.True(t, isOpen())
+	require.Equal(t, checkpoints, same)
+	require.Zero(t, commands)
+
+	// Rows that are not in a checkpoint are in the response.
+	unloadAll(t, tae, db, tables...)
+	tae.BindSchema(table.GetLastestSchema(false))
+	require.NoError(t, tae.DeleteAll(true))
+	_, commands = subscribe(true)
+	require.NotZero(t, commands)
+
+	// After the next checkpoint, the table is closed and the checkpoint has them.
+	unloadAll(t, tae, db, tables...)
+	last, commands := subscribe(true)
+	require.False(t, isOpen())
+	require.Zero(t, commands)
+	require.NotEqual(t, checkpoints, last)
+}
+
 func TestUnloadTables(t *testing.T) {
 	ctx := context.Background()
 	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
@@ -560,12 +918,12 @@ func TestUnloadTables(t *testing.T) {
 		changed := model.NewTree()
 		changed.AddTable(db.ID, dirty.ID)
 		size := candidates[1].MemorySize()
-		unloaded, freed := tae.Catalog.UnloadTables(candidates, 1, func() *model.Tree { return changed })
-		if unloaded == 0 {
+		stats := tae.Catalog.UnloadTables(candidates, 1, func() *model.Tree { return changed })
+		if stats.Unloaded == 0 {
 			return false // merges come first
 		}
-		require.Equal(t, 1, unloaded)
-		require.Equal(t, size, freed)
+		require.Equal(t, 1, stats.Unloaded)
+		require.Equal(t, size, stats.Freed)
 		require.True(t, isOpen(dirty))
 		require.False(t, isOpen(tables[2]) && isOpen(tables[3]))
 		return true

@@ -595,14 +595,24 @@ func (catalog *Catalog) replayDatabases(
 ) (*txnbase.TxnMVCCNode, error) {
 	// Keep checkpoint-created entries before WAL operations that may drop them.
 	txnNode := &txnbase.TxnMVCCNode{Start: checkpointCatalogTS, Prepare: checkpointCatalogTS, End: checkpointCatalogTS}
+	var databases []*DBEntry
 	err := scan(ctx, dbTbl, readTxn, func(rows *batch.BatchWithDeletes, row int) error {
 		db, err := catalog.newCheckpointDatabase(replayBatch{rows, dbTbl.GetLastestSchema(false)}, row, txnNode)
 		if err == nil {
-			catalog.onReplayCreateDB(db)
+			databases = append(databases, db)
 		}
 		return err
 	})
-	return txnNode, err
+	if err != nil {
+		return txnNode, err
+	}
+	// The catalog keeps the databases in a list by ID. Adding the one with the
+	// highest ID takes no time, adding one with a low ID goes through the list.
+	slices.SortStableFunc(databases, func(a, b *DBEntry) int { return cmp.Compare(a.ID, b.ID) })
+	for _, db := range databases {
+		catalog.onReplayCreateDB(db)
+	}
+	return txnNode, nil
 }
 
 // newCheckpointDatabase makes the entry of a row in mo_database, and does not add

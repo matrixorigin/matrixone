@@ -71,6 +71,21 @@ func (tc sqlFormatCase) check(t *testing.T, lower int64, opts ...tree.FmtCtxOpti
 	}
 }
 
+func TestTransactionCompletionOptions(t *testing.T) {
+	for _, verb := range []string{"commit", "rollback"} {
+		for _, suffix := range []string{
+			" and chain", " and chain no release", " and no chain",
+			" and no chain release", " and no chain no release", " release", " no release",
+		} {
+			formatsAs(verb+" work"+suffix, verb+suffix).check(t, 1)
+		}
+		for _, suffix := range []string{" work work", " and chain release", " work and chain release", " release and chain"} {
+			_, err := ParseOne(t.Context(), verb+suffix, 1)
+			require.Error(t, err, verb+suffix)
+		}
+	}
+}
+
 func TestUseWithoutDatabase(t *testing.T) {
 	formatsAs("use ", "use").check(t, 1)
 }
@@ -1935,6 +1950,30 @@ func TestTableOptionAutoIncrementUint64Boundaries(t *testing.T) {
 	}
 }
 
+func TestNestedOuterJoin(t *testing.T) {
+	const nested = "select * from t1 left join t2 left join t3 on t2.a = t3.a on t1.a = t3.a"
+	const grouped = "select * from t1 left join (t2 left join t3 on t2.a = t3.a) on t1.a = t3.a"
+	stmt := mustParseStatement(t, t.Context(), nested)
+	defer stmt.Free()
+	want := mustParseStatement(t, t.Context(), grouped)
+	defer want.Free()
+
+	root := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.Equal(t, tree.JOIN_TYPE_LEFT, root.JoinType)
+	require.IsType(t, &tree.JoinTableExpr{}, root.Right)
+	require.Equal(t, tree.JOIN_TYPE_LEFT, root.Right.(*tree.JoinTableExpr).JoinType)
+	require.Equal(t, want.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0], root)
+	require.Equal(t, grouped, tree.String(stmt, dialect.MYSQL))
+
+	// A condition before the next JOIN closes the first join on the left.
+	const chain = "select * from t1 left join t2 on t1.a = t2.a left join t3 on t2.a = t3.a"
+	chained := mustParseStatement(t, t.Context(), chain)
+	defer chained.Free()
+	join := chained.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+	require.IsType(t, &tree.JoinTableExpr{}, join.Left)
+	require.Equal(t, chain, tree.String(chained, dialect.MYSQL))
+}
+
 func TestOuterJoinRequiresCondition(t *testing.T) {
 	for _, sql := range []string{
 		"select * from t1 left join t2",
@@ -1944,6 +1983,7 @@ func TestOuterJoinRequiresCondition(t *testing.T) {
 		"select * from t1 full join t2",
 		"select * from t1 full outer join t2 limit 1",
 		"select * from t1 left join t2 join t3",
+		"select * from t1 left join t2 left join t3 on t2.a = t3.a",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			_, err := ParseOne(context.Background(), sql, 1)
@@ -3875,8 +3915,8 @@ func TestValid(t *testing.T) {
 		formatsAs("alter account config set MYSQL_COMPATIBILITY_MODE a = 1", "set global a = 1"),
 		roundTripSQL("set a = 1"),
 		roundTripSQL("rollback"),
-		formatsAs("rollback and chain no release", "rollback"),
-		formatsAs("commit and chain no release", "commit"),
+		roundTripSQL("rollback and chain no release"),
+		roundTripSQL("commit and chain no release"),
 		roundTripSQL("commit"),
 		roundTripSQL("start transaction read only"),
 		roundTripSQL("start transaction read write"),

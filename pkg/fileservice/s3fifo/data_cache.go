@@ -105,6 +105,21 @@ func (d *DataCache) Used() int64 { return d.c.Used() }
 
 func (d *DataCache) Available() int64 { return max(d.c.Capacity()-d.c.Used(), 0) }
 
+// RetainIfCurrent borrows a specific insertion for a deferred notification
+// without recording a cache hit or changing its eviction priority. The caller
+// must release a non-nil result.
+func (d *DataCache) RetainIfCurrent(key fscache.CacheKey, seq uint64) fscache.Data {
+	hash := d.c.opts.Hash(key)
+	ix := d.c.indexOf(hash)
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if e := ix.lookup(hash, key); e != nil && e.seq == seq {
+		e.value.Retain()
+		return e.value.Data
+	}
+	return nil
+}
+
 // CurrentSeq returns the sequence number of key's cached data.
 func (d *DataCache) CurrentSeq(key fscache.CacheKey) (uint64, bool) { return d.c.CurrentSeq(key) }
 

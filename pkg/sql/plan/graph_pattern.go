@@ -503,6 +503,13 @@ func (p *graphPatternPlanner) lower(ctx context.Context, paths []graphPathAssign
 			// One search with one result branch. The anchor already records
 			// access to the start table. Keep the arrival join for dangling edges.
 			current.alias = graphPathAlias(k)
+			// With a single first step and lower bound one, every anchor
+			// row already passes the phase test in the arrival join.
+			s := assigned.hops[0].search
+			if s.least == 1 && len(s.steps) == 1 && len(p.ctes) == 1 && p.searchUsesOnlyKey(s.start) {
+				_, to := s.steps[0].endpoints()
+				p.builder.graphArrival = &graphArrival{cte: p.ctes[0], end: to.columns[0]}
+			}
 		case from == nil:
 			from = p.scan(current.table, current.alias)
 		case !reuse:

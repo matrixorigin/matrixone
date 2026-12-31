@@ -1223,6 +1223,8 @@ type ExecCtx struct {
 	suppressFallbackRollbackAccounting bool
 	//isLastStmt : true denotes the last statement in the query
 	isLastStmt bool
+	// A successful RELEASE ends this request after its OK has been written.
+	releaseConnection bool
 	// singleStatementQuery is true only for a raw COM_QUERY containing one
 	// statement, which is the only input the proxy records for raw replay.
 	singleStatementQuery bool
@@ -1375,6 +1377,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.implicitCommitBefore = false
 	execCtx.txnUnlockWait = 0
 	execCtx.suppressFallbackRollbackAccounting = false
+	execCtx.releaseConnection = false
 	execCtx.singleStatementQuery = false
 	execCtx.stagedUserVariables = nil
 	execCtx.clearDiagnosticCountsSnapshot()

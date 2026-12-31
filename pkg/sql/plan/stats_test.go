@@ -4658,3 +4658,108 @@ func TestEstimateRangeSelectivityDecimal128AdjacentHighWord(t *testing.T) {
 	// control: a minimum recorded with the literal's own float64 stays undecided
 	require.Equal(t, 0.1, estimateRangeSelectivity(types.T_decimal128, types.Decimal128ToFloat64(l, 0), maxStat, lit(l, false), rangeEndpoint{}))
 }
+
+type catalogStatsContext struct {
+	*MockCompilerContext
+	rows   float64
+	called bool
+}
+
+func (c *catalogStatsContext) Stats(*ObjectRef, *Snapshot) (*pb.StatsInfo, error) {
+	c.called = true
+	return &pb.StatsInfo{TableCnt: c.rows, BlockNumber: int64(c.rows / 8192)}, nil
+}
+
+func catalogScan(id uint64, filters ...*planpb.Expr) *planpb.Node {
+	return &planpb.Node{
+		NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{}, FilterList: filters,
+		TableDef: &planpb.TableDef{TblId: id, Name: "mo_test", Cols: []*planpb.ColDef{
+			{Name: catalog.SystemRelAttr_AccID, Typ: planpb.Type{Id: int32(types.T_uint32)}},
+			{Name: catalog.SystemRelAttr_Kind, Typ: planpb.Type{Id: int32(types.T_varchar)}},
+			{Name: catalog.CPrimaryKeyColName, Typ: planpb.Type{Id: int32(types.T_varchar)}},
+			{Name: catalog.SystemColAttr_UniqName, Typ: planpb.Type{Id: int32(types.T_varchar)}},
+		}},
+	}
+}
+
+func TestScansCatalogOfAllAccounts(t *testing.T) {
+	column := func(pos int32) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: pos}}}
+	}
+	call := func(name string, args ...*planpb.Expr) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_F{F: &planpb.Function{
+			Func: &planpb.ObjectRef{ObjName: name}, Args: args,
+		}}}
+	}
+	filter := func(pos int32, value *planpb.Expr) *planpb.Expr {
+		name := "in"
+		if value.GetLit() != nil {
+			name = "="
+		}
+		return call(name, column(pos), value)
+	}
+	all := func(filters ...*planpb.Expr) bool {
+		return scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID, filters...))
+	}
+	list := func(n int) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: make([]*planpb.Expr, n)}}}
+	}
+	folded := func(n int) *planpb.Expr {
+		return &planpb.Expr{Expr: &planpb.Expr_Vec{Vec: &planpb.LiteralVec{Len: int32(n)}}}
+	}
+	constant := &planpb.Expr{Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{}}}
+
+	require.True(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID)))
+	require.True(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_COLUMNS_ID)))
+	require.False(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_DATABASE_ID)))
+	for _, values := range []*planpb.Expr{constant, list(2), folded(2)} {
+		require.False(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID, filter(0, values))))
+		require.True(t, scansCatalogOfAllAccounts(catalogScan(catalog.MO_TABLES_ID, filter(1, values))))
+	}
+	for _, n := range []int{100, 101} {
+		for _, values := range []*planpb.Expr{list(n), folded(n)} {
+			require.Equal(t, n > 100, all(filter(0, values)))
+			require.Equal(t, n > 100, all(call("in", column(3), values)))
+			require.Equal(t, n > 100, all(call("prefix_in", column(2), values)))
+			require.True(t, all(call("prefix_in", column(3), values)))
+		}
+	}
+
+	// Only a comparison with a few values limits the scan.
+	require.False(t, all(call("=", constant, column(0))))
+	require.False(t, all(call("prefix_eq", column(2), constant)))
+	// A prefix of a text column can be the start of many table IDs.
+	name := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_varchar)},
+		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_Sval{Sval: "1"}}}}
+	require.False(t, all(call("=", column(3), name)))
+	require.True(t, all(call("prefix_eq", column(3), name)))
+	require.True(t, all(call("prefix_eq", column(0), constant)))
+	for _, name := range []string{"<", "<=", ">", ">=", "<>", "not_in", "like"} {
+		require.True(t, all(call(name, column(0), constant)), name)
+		require.True(t, all(call(name, constant, column(0))), name)
+		require.False(t, all(call(name, column(0), constant), filter(0, constant)), name)
+	}
+	require.True(t, all(call("not_in", column(0), list(2))))
+	require.True(t, all(call("between", column(0), constant, constant)))
+	require.True(t, all(call("=", column(0), column(1))))
+	require.True(t, all(call("=", column(0), call("abs", column(1)))))
+	require.True(t, all(call("or", filter(0, constant), filter(1, constant))))
+}
+
+// Only a scan of the tables of all accounts, in a large catalog, uses statistics.
+func TestCalcScanStatsOfCatalog(t *testing.T) {
+	stats := func(rows float64, id uint64) (*planpb.Stats, bool) {
+		ctx := &catalogStatsContext{MockCompilerContext: NewMockCompilerContext(true, nil), rows: rows}
+		result := calcScanStats(catalogScan(id), NewQueryBuilder(planpb.Query_SELECT, ctx, false, false))
+		return result, ctx.called
+	}
+	large, called := stats(30e6, catalog.MO_TABLES_ID)
+	require.True(t, called)
+	require.Equal(t, 30e6, large.TableCnt)
+	require.Greater(t, large.Cost, float64(costThresholdForOneCN))
+	small, _ := stats(1e5, catalog.MO_TABLES_ID)
+	require.True(t, IsDefaultStats(small))
+	other, called := stats(30e6, catalog.MO_DATABASE_ID)
+	require.False(t, called)
+	require.True(t, IsDefaultStats(other))
+}

@@ -1592,6 +1592,13 @@ func doSetVar(
 		}
 	}
 	evaluateAssignment := func(index int, assign *tree.VarAssignmentExpr) (evaluatedAssignment, error) {
+		// System SET accepts bare values such as character_set_results=utf8.
+		// A user variable RHS instead resolves a bare name as a column.
+		if !assign.System && !assign.SetNames {
+			if col, ok := assign.Value.(*tree.UnresolvedName); ok && col.NumParts == 1 {
+				return evaluatedAssignment{}, moerr.NewBadFieldError(execCtx.reqCtx, col.ColNameOrigin(), "field list")
+			}
+		}
 		isBin := false
 		var value interface{}
 		var valueType plan.Type
@@ -6293,14 +6300,13 @@ func executeStmtWithWorkspace(ses FeSession,
 			return executionAccountRollback(execCtx.reqCtx)
 		}
 	}
-	var autocommit bool
 	//derived stmt shares the same txn with ancestor.
 	//it only executes select statements.
 
 	//7. pass or commit or rollback txn
 	// Admission errors occur before StartStatement and must not roll back the
-	// previous workspace statement. Enable transaction finalization only for an
-	// explicit COMMIT/ROLLBACK or after transaction admission succeeds.
+	// previous workspace statement. Defer finalization only after admission.
+	// Explicit COMMIT and ROLLBACK complete their transaction directly.
 	finishTxnOnReturn := false
 	defer func() {
 		if e := recover(); e != nil {
@@ -6354,7 +6360,7 @@ func executeStmtWithWorkspace(ses FeSession,
 	)
 	execCtx.txnOpt.activeTxnAtStart = ses.GetTxnHandler().InActiveTxn()
 	execCtx.txnOpt.activeTxnAtStartKnown = true
-	switch execCtx.stmt.(type) {
+	switch stmt := execCtx.stmt.(type) {
 	case *tree.SetConnectionID:
 		// Proxy assigns the client ID after reauthentication. This changes
 		// only protocol state and must preserve the session's transaction status.
@@ -6364,12 +6370,10 @@ func executeStmtWithWorkspace(ses FeSession,
 		beginStmt = true
 	case *tree.CommitTransaction:
 		execCtx.txnOpt.byCommit = true
-		finishTxnOnReturn = true
-		return nil
+		return finishExplicitTxn(ses, execCtx, stmt.Type)
 	case *tree.RollbackTransaction:
 		execCtx.txnOpt.byRollback = true
-		finishTxnOnReturn = true
-		return nil
+		return finishExplicitTxn(ses, execCtx, stmt.Type)
 	case *tree.SavePoint, *tree.ReleaseSavePoint:
 		return nil
 	case *tree.RollbackToSavePoint:
@@ -6385,17 +6389,10 @@ func executeStmtWithWorkspace(ses FeSession,
 		return err
 	}
 
-	//in session migration, the txn forced to be autocommit.
-	//then the txn can be committed.
-	if execCtx.inMigration {
-		autocommit = true
-	} else {
-		autocommit, err = autocommitValue(ses)
-		if err != nil {
-			return err
-		}
+	autocommit, err := statementAutocommit(ses, execCtx.inMigration)
+	if err != nil {
+		return err
 	}
-
 	execCtx.txnOpt.autoCommit = autocommit
 	err = ses.GetTxnHandler().Create(execCtx)
 	if err != nil {
@@ -7627,6 +7624,11 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		ses.ClearDDLOwnerRoleID()
 		if err != nil {
 			return err
+		}
+		if execCtx.releaseConnection {
+			// RELEASE already sent the terminal OK. Do not execute or even
+			// stage another statement from this request.
+			return nil
 		}
 		if _, ok := stmt.(*tree.CallStmt); ok &&
 			isTopLevelClientStatement(ses, execCtx, currentInput) &&

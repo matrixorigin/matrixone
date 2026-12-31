@@ -419,6 +419,8 @@ type QueryBuilder struct {
 	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
 	// It is allocated by the first GRAPH_TABLE the statement binds.
 	graphBudget *graphPlanBudget
+	// A single unfiltered shortest-path search feeding a result aggregate.
+	graphArrival *graphArrival
 	// graphScans holds the table references a GRAPH_TABLE generated for its
 	// base tables. A graph is declared over persistent tables, so such a
 	// reference never binds to a session temporary table of the same name.
@@ -686,6 +688,10 @@ type QueryBuilder struct {
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
+
+	// Number of physical partitions sharing each multi-key REPLACE
+	// validation scan's exact-key filter, including colocated indexes.
+	replaceProbePartitions map[*plan.Node]int32
 
 	// Only the snapshot PK/UNIQUE lookup joins generated for a single
 	// VALUES row. Each lookup can match at most one stored identity.

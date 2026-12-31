@@ -444,11 +444,13 @@ func (n *AppendMVCCHandle) FillInCommitTSVecLocked(commitTSVec *vector.Vector, m
 // visible: is true if the txn can see any row
 // holes: is the bitmap of the holes that the txn cannot see
 // holes exists only if any append node was rollbacked
-func (n *AppendMVCCHandle) GetVisibleRowLocked(
-	ctx context.Context,
-	txn txnif.TxnReader,
-) (selection RowSelection, visible bool, err error) {
-	txnToWait := make([]txnif.TxnReader, 0)
+// WaitCommittingLocked waits until txn can see all rows of its snapshot. The
+// caller holds the read lock, which is released during the wait.
+func (n *AppendMVCCHandle) WaitCommittingLocked(txn txnif.TxnReader) {
+	if n.finalizedCommit.Load() != nil {
+		return // The object is full, and all its transactions have ended.
+	}
+	var txnToWait []txnif.TxnReader
 	for _, an := range n.rows {
 		if !an.IsSameTxn(txn) {
 			if needWait, waitTxn := an.NeedWaitCommitting(txn.GetStartTS()); needWait {
@@ -463,6 +465,13 @@ func (n *AppendMVCCHandle) GetVisibleRowLocked(
 		}
 		n.RLock()
 	}
+}
+
+func (n *AppendMVCCHandle) GetVisibleRowLocked(
+	ctx context.Context,
+	txn txnif.TxnReader,
+) (selection RowSelection, visible bool, err error) {
+	n.WaitCommittingLocked(txn)
 	for _, an := range n.rows {
 		if an.IsVisible(txn) {
 			visible = true
