@@ -316,14 +316,21 @@ func TestTermCarrierRoundTripsBinary(t *testing.T) {
 	require.Empty(t, DecodeJSONTermCarrier(""))
 }
 
-// A non-tuple parser must be unaffected by the new code path.
+// IncludeKeys applies only to parser=json. Feed each other parser its writer input.
 func TestNonTupleParsersUnchanged(t *testing.T) {
 	for _, p := range []string{ParserNgram, ParserDefault, ParserJSONValue} {
 		tokenize, err := CdcTokenizerWithJSONOptions(p, JSONTermOptions{IncludeKeys: true})
 		require.NoError(t, err)
 		require.NotNil(t, tokenize)
-		// it must NOT be the carrier decoder: plain text still tokenizes as text
-		require.NotEmpty(t, tokenize("hello world"))
+		if p == ParserJSONValue {
+			// The carrier is shared, but whole leaves keep byte positions
+			// rather than tuple ordinals, even with IncludeKeys enabled.
+			frames, err := FlattenJSONValueColumn(`["hello world","x\ny"]`)
+			require.NoError(t, err)
+			require.Equal(t, []WordPos{{"hello world", 0}, {"x\ny", 12}}, tokenize(string(frames)))
+		} else {
+			require.NotEmpty(t, tokenize("hello world"))
+		}
 	}
 }
 
