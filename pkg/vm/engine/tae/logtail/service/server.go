@@ -836,7 +836,7 @@ func (s *LogtailServer) sendSubscription(ctx context.Context, p1, p2 *LogtailPha
 	sub := p1.sub
 	sendCtx, cancel := context.WithTimeoutCause(ctx, sub.timeout, moerr.CauseSendSubscription)
 	defer cancel()
-	tail, cb := newLogtailMerger(p1, p2).Merge()
+	tail, cb := mergeLogtailPhases(p1, p2)
 	completed, err := sub.session.CompleteSubscription(
 		sendCtx, sub.tableID, sub.generation, tail, cb,
 	)

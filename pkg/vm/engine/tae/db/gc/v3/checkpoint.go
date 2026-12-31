@@ -97,6 +97,7 @@ type checkpointCleaner struct {
 	}
 
 	config struct {
+		activeSnapshots         func(context.Context, types.TS) ([]types.TS, bool, error)
 		minActiveSnapshot       func(context.Context) (types.TS, error)
 		canGCCacheSize          int
 		maxMergeCheckpointCount int
@@ -178,6 +179,12 @@ func (c *checkpointCleaner) deleteFilesWithPolicy(
 // Standalone cleaners without a CN service can omit it.
 func WithMinActiveSnapshot(get func(context.Context) (types.TS, error)) CheckpointCleanerOption {
 	return func(c *checkpointCleaner) { c.config.minActiveSnapshot = get }
+}
+
+// WithActiveSnapshots supplies the sorted reader points for this checkpoint.
+// An incomplete set requires deferral, including on mixed-version deployments.
+func WithActiveSnapshots(get func(context.Context, types.TS) ([]types.TS, bool, error)) CheckpointCleanerOption {
+	return func(c *checkpointCleaner) { c.config.activeSnapshots = get }
 }
 
 func WithCanGCCacheSize(
@@ -1205,7 +1212,18 @@ func (c *checkpointCleaner) tryGCLocked(
 	// Check the exact global checkpoint used for deletion. Limiting the
 	// incremental scan alone cannot protect an already populated GC window.
 	// Leave both the window and GC watermark intact so the next pass retries.
-	if get := c.config.minActiveSnapshot; get != nil {
+	var points []types.TS
+	if get := c.config.activeSnapshots; get != nil {
+		var complete bool
+		points, complete, err = get(ctx, maxGlobalCKP.GetEnd())
+		if err != nil {
+			return err
+		}
+		if !complete {
+			logutil.Info("GC-deferred-incomplete-reader-snapshots", zap.String("checkpoint", maxGlobalCKP.String()))
+			return nil
+		}
+	} else if get := c.config.minActiveSnapshot; get != nil {
 		minTS, err := get(ctx)
 		if err != nil {
 			return err
@@ -1218,7 +1236,7 @@ func (c *checkpointCleaner) tryGCLocked(
 	}
 
 	if err = c.tryGCAgainstGCKPLocked(
-		ctx, maxGlobalCKP, memoryBuffer,
+		ctx, maxGlobalCKP, memoryBuffer, points,
 	); err != nil {
 		logutil.Error(
 			"GC-TRY-GC-AGAINST-GCKP-ERROR",
@@ -1258,6 +1276,7 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 	ctx context.Context,
 	gckp *checkpoint.CheckpointEntry,
 	memoryBuffer *batch.FreeList,
+	points []types.TS,
 ) (err error) {
 	now := time.Now()
 	var snapshots *logtail.SnapshotInfo
@@ -1284,6 +1303,7 @@ func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 		return
 	}
 	tables := c.tableSnapshots(snapshots, pitrs)
+	tables.SetActiveSnapshots(points)
 	filesToGC, err := c.doGCAgainstGlobalCheckpointLocked(
 		ctx, gckp, tables, memoryBuffer,
 	)
