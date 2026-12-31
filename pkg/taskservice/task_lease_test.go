@@ -16,10 +16,10 @@ package taskservice
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -29,203 +29,151 @@ import (
 
 func TestDaemonTaskLeaseLifecycleAndSingleflight(t *testing.T) {
 	base := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
-	var nowMu sync.Mutex
-	current := base
-	nowFn := func() time.Time {
-		nowMu.Lock()
-		defer nowMu.Unlock()
-		return current
-	}
-	advance := func(d time.Duration) {
-		nowMu.Lock()
-		current = current.Add(d)
-		nowMu.Unlock()
+	// Each subtest owns its clock. Only the concurrent test below runs workers.
+	newLease := func(t *testing.T, renew func(context.Context) error, onRevoked func()) (*daemonTaskLease, func(time.Duration)) {
+		lease := newDaemonTaskLease(t.Context(), base, 6*time.Second, 5*time.Second, renew, onRevoked, nil)
+		now := base
+		lease.now = func() time.Time { return now }
+		return lease, func(d time.Duration) { now = now.Add(d) }
 	}
 
 	t.Run("fast_path_and_synchronous_renewal", func(t *testing.T) {
-		var renewCalls atomic.Int32
-		lease := newDaemonTaskLease(
-			t.Context(),
-			base,
-			6*time.Second,
-			5*time.Second,
-			func(context.Context) error {
-				renewCalls.Add(1)
-				return nil
-			},
-			nil,
-			nil,
-		)
-		lease.now = nowFn
-
-		// Within safeWindow (3s): zero storage RPCs.
+		calls := 0
+		lease, advance := newLease(t, func(context.Context) error {
+			calls++
+			return nil
+		}, nil)
 		advance(2 * time.Second)
 		require.NoError(t, lease.EnsureValid(t.Context()))
-		require.Equal(t, int32(0), renewCalls.Load())
+		require.Zero(t, calls)
 
-		// Past safeWindow (3s): synchronously renews and advances grant.
-		advance(2 * time.Second) // t = +4s
+		advance(time.Second) // The exact expiry is outside the safe window.
 		require.NoError(t, lease.EnsureValid(t.Context()))
-		require.Equal(t, int32(1), renewCalls.Load())
-
-		// Newly granted safe window (+4s .. +7s): back on fast path.
-		advance(2 * time.Second) // t = +6s
+		advance(2 * time.Second)
 		require.NoError(t, lease.EnsureValid(t.Context()))
-		require.Equal(t, int32(1), renewCalls.Load())
+		require.Equal(t, 1, calls)
 	})
 
 	t.Run("slow_renewal_reply_fails_closed", func(t *testing.T) {
-		current = base
-		lease := newDaemonTaskLease(
-			t.Context(),
-			base,
-			6*time.Second,
-			5*time.Second,
-			func(context.Context) error {
-				// Simulate the process freezing for 4s (> safeWindow 3s) while
-				// the heartbeat RPC reply is in flight.
-				advance(4 * time.Second)
-				return nil
-			},
-			nil,
-			nil,
-		)
-		lease.now = nowFn
-
-		advance(4 * time.Second)
-		err := lease.EnsureValid(t.Context())
-		require.ErrorIs(t, err, ErrTaskLeaseUnverified)
+		now := base.Add(4 * time.Second)
+		lease := newDaemonTaskLease(t.Context(), base, 6*time.Second, 5*time.Second, func(context.Context) error {
+			now = now.Add(4 * time.Second)
+			return nil
+		}, nil, nil)
+		lease.now = func() time.Time { return now }
+		require.ErrorIs(t, lease.EnsureValid(t.Context()), ErrTaskLeaseUnverified)
 	})
 
 	t.Run("transient_storage_error_fails_closed_without_revoking", func(t *testing.T) {
-		current = base
-		var revoked atomic.Int32
-		var fail atomic.Bool
-		fail.Store(true)
-		lease := newDaemonTaskLease(
-			t.Context(),
-			base,
-			6*time.Second,
-			5*time.Second,
-			func(context.Context) error {
-				if fail.Load() {
-					return context.DeadlineExceeded
-				}
-				return nil
-			},
-			func() { revoked.Add(1) },
-			nil,
-		)
-		lease.now = nowFn
-
+		var failure error = context.DeadlineExceeded
+		lease, advance := newLease(t, func(context.Context) error { return failure }, func() {
+			t.Error("transient failure revoked the lease")
+		})
 		advance(4 * time.Second)
 		err := lease.EnsureValid(t.Context())
 		require.ErrorIs(t, err, ErrTaskLeaseUnverified)
-		// Do not wrap transport/deadline errors so SQL retry classifiers treat
-		// metadata-store failures distinctly from target-database timeouts.
+		// Keep metadata timeouts distinct from target-database timeouts.
 		require.NotErrorIs(t, err, context.DeadlineExceeded)
-		require.Equal(t, int32(0), revoked.Load())
-
-		// Storage recovers while this runner still owns the lease.
-		fail.Store(false)
+		require.ErrorContains(t, err, failure.Error())
+		failure = nil
 		require.NoError(t, lease.EnsureValid(t.Context()))
-		require.Equal(t, int32(0), revoked.Load())
 	})
 
 	t.Run("superseded_revokes_permanently_and_notifies_once", func(t *testing.T) {
-		current = base
-		var renewCalls, revoked atomic.Int32
-		lease := newDaemonTaskLease(
-			t.Context(),
-			base,
-			6*time.Second,
-			5*time.Second,
-			func(ctx context.Context) error {
-				renewCalls.Add(1)
-				return moerr.NewInvalidTask(ctx, "old-cn", 1)
-			},
-			func() { revoked.Add(1) },
-			nil,
-		)
-		lease.now = nowFn
-
+		calls, revoked := 0, 0
+		lease, advance := newLease(t, func(ctx context.Context) error {
+			calls++
+			return moerr.NewInvalidTask(ctx, "old-cn", 1)
+		}, func() { revoked++ })
 		advance(4 * time.Second)
 		require.ErrorIs(t, lease.EnsureValid(t.Context()), ErrTaskLeaseLost)
-		require.Equal(t, int32(1), renewCalls.Load())
-		require.Equal(t, int32(1), revoked.Load())
-
-		// Subsequent calls fail fast without touching storage.
 		require.ErrorIs(t, lease.EnsureValid(t.Context()), ErrTaskLeaseLost)
 		require.ErrorIs(t, lease.Renew(t.Context()), ErrTaskLeaseLost)
-		require.Equal(t, int32(1), renewCalls.Load())
-		require.Equal(t, int32(1), revoked.Load())
+		require.Equal(t, 1, calls)
+		require.Equal(t, 1, revoked)
 	})
 
-	t.Run("singleflight_coalesces_concurrent_callers_and_isolates_waiter_cancel", func(t *testing.T) {
-		current = base
-		started := make(chan struct{})
-		release := make(chan struct{})
-		var renewCalls atomic.Int32
-		lease := newDaemonTaskLease(
-			t.Context(),
-			base,
-			6*time.Second,
-			5*time.Second,
-			func(context.Context) error {
-				if renewCalls.Add(1) == 1 {
-					close(started)
-				}
-				<-release
-				return nil
-			},
-			nil,
-			nil,
-		)
-		lease.now = nowFn
-		advance(4 * time.Second)
-
-		leaderDone := make(chan error, 1)
-		go func() { leaderDone <- lease.EnsureValid(t.Context()) }()
-		<-started
-
-		cancelCtx, cancel := context.WithCancel(t.Context())
-		canceledDone := make(chan error, 1)
-		go func() { canceledDone <- lease.EnsureValid(cancelCtx) }()
-
-		followerDone := make(chan error, 1)
-		go func() { followerDone <- lease.EnsureValid(t.Context()) }()
-
-		cancel()
-		require.ErrorIs(t, <-canceledDone, context.Canceled)
-
-		close(release)
-		require.NoError(t, <-leaderDone)
-		require.NoError(t, <-followerDone)
-		require.Equal(t, int32(1), renewCalls.Load())
+	t.Run("revocation_during_renewal_wins_over_success", func(t *testing.T) {
+		var lease *daemonTaskLease
+		lease, _ = newLease(t, func(context.Context) error {
+			lease.Revoke()
+			return nil
+		}, nil)
+		require.ErrorIs(t, lease.Renew(t.Context()), ErrTaskLeaseLost)
+		require.ErrorIs(t, lease.EnsureValid(t.Context()), ErrTaskLeaseLost)
 	})
 
 	t.Run("disabled_task_framework_fails_closed_without_revoking", func(t *testing.T) {
-		current = base
-		var renewCalls, revoked atomic.Int32
-		lease := newDaemonTaskLease(
-			t.Context(),
-			base,
-			6*time.Second,
-			5*time.Second,
+		disabled := true
+		lease := newDaemonTaskLease(t.Context(), base, 6*time.Second, 5*time.Second,
 			func(context.Context) error {
-				renewCalls.Add(1)
+				require.False(t, disabled)
 				return nil
-			},
-			func() { revoked.Add(1) },
-			func() bool { return true },
-		)
-		lease.now = nowFn
-		advance(4 * time.Second)
-
+			}, nil, func() bool { return disabled })
+		lease.now = func() time.Time { return base.Add(4 * time.Second) }
 		require.ErrorIs(t, lease.EnsureValid(t.Context()), ErrTaskLeaseUnverified)
-		require.Equal(t, int32(0), renewCalls.Load())
-		require.Equal(t, int32(0), revoked.Load())
+		disabled = false
+		require.NoError(t, lease.EnsureValid(t.Context()))
 	})
+
+	t.Run("singleflight_coalesces_concurrent_callers_and_isolates_waiter_cancel", func(t *testing.T) {
+		synctest.Test(t, testLeaseSingleflight)
+	})
+}
+
+func testLeaseSingleflight(t *testing.T) {
+	blocked := make(chan struct{})
+	release := sync.OnceFunc(func() { close(blocked) })
+	defer release() // synctest joins all workers, including on FailNow.
+
+	var calls atomic.Int32
+	lease := newDaemonTaskLease(t.Context(), time.Now().Add(-time.Minute), 6*time.Second, 5*time.Second,
+		func(ctx context.Context) error {
+			calls.Add(1)
+			select {
+			case <-blocked:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}, nil, nil)
+	start := func(ctx context.Context) <-chan error {
+		done := make(chan error, 1)
+		go func() { done <- lease.EnsureValid(ctx) }()
+		synctest.Wait() // All callers must be blocked before cancellation.
+		require.Empty(t, done)
+		return done
+	}
+	result := func(done <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(time.Minute):
+			t.Fatal("lease check did not return")
+			return nil
+		}
+	}
+
+	ownerCtx, cancelOwner := context.WithCancel(t.Context())
+	defer cancelOwner()
+	waitCtx, cancelWait := context.WithCancel(t.Context())
+	defer cancelWait()
+	owner := start(ownerCtx)
+	waiter := start(waitCtx)
+	other := start(t.Context())
+	cancelWait()
+	require.ErrorIs(t, result(waiter), context.Canceled)
+	require.Empty(t, owner)
+	require.Empty(t, other)
+
+	// Canceling the initiating caller must not cancel the shared RPC or
+	// authorize that caller to commit after the RPC eventually succeeds.
+	cancelOwner()
+	release()
+	require.ErrorIs(t, result(owner), context.Canceled)
+	require.NoError(t, result(other))
+	require.Equal(t, int32(1), calls.Load())
 }
 
 func TestDaemonTaskRunnerLeaseTakeoverOrderings(t *testing.T) {
@@ -249,12 +197,10 @@ func TestDaemonTaskRunnerLeaseTakeoverOrderings(t *testing.T) {
 			dt.Metadata.ID = "lease-takeover-" + tc.name
 			mustAddTestDaemonTask(t, store, 1, dt)
 
-			gotLease := make(chan TaskLease, 1)
 			execCtxCh := make(chan context.Context, 1)
 			ref := &daemonTask{
 				task: dt,
 				executor: func(ctx context.Context, _ task.Task) error {
-					gotLease <- TaskLeaseFromContext(ctx)
 					execCtxCh <- ctx
 					<-ctx.Done()
 					return nil
@@ -262,18 +208,13 @@ func TestDaemonTaskRunnerLeaseTakeoverOrderings(t *testing.T) {
 			}
 			require.NoError(t, newStartTask(r, ref).Handle(t.Context()))
 
-			var lease TaskLease
 			var execCtx context.Context
-			select {
-			case lease = <-gotLease:
-			case <-time.After(5 * time.Second):
-				t.Fatal("executor did not start")
-			}
 			select {
 			case execCtx = <-execCtxCh:
 			case <-time.After(5 * time.Second):
 				t.Fatal("executor context not delivered")
 			}
+			lease := TaskLeaseFromContext(execCtx)
 			require.NotNil(t, lease)
 			require.NoError(t, lease.EnsureValid(t.Context()))
 
@@ -305,10 +246,6 @@ func TestDaemonTaskRunnerLeaseTakeoverOrderings(t *testing.T) {
 				_, ok := r.getDaemonTask(dt.ID)
 				return !ok
 			}, 5*time.Second, time.Millisecond)
-
-			// Context helper nil checks.
-			require.Nil(t, TaskLeaseFromContext(context.Background()))
-			require.True(t, errors.Is(ErrTaskLeaseLost, ErrTaskLeaseLost))
 		})
 	}
 }

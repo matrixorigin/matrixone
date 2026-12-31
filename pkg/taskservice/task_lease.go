@@ -17,7 +17,6 @@ package taskservice
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,13 +28,13 @@ var (
 	// ErrTaskLeaseLost indicates that the daemon task ownership lease has been
 	// revoked or superseded by another runner. Callers must stop initiating
 	// external side effects immediately without recording a permanent task error.
-	ErrTaskLeaseLost = errors.New("daemon task lease lost")
+	ErrTaskLeaseLost = moerr.NewInternalErrorNoCtx("daemon task lease lost")
 
 	// ErrTaskLeaseUnverified indicates that the local lease safety window has
 	// elapsed and synchronous renewal with task storage could not confirm
 	// ownership (for example, due to a transient storage error or slow RPC).
 	// Callers must fail closed without issuing new external writes.
-	ErrTaskLeaseUnverified = errors.New("daemon task lease unverified")
+	ErrTaskLeaseUnverified = moerr.NewInternalErrorNoCtx("daemon task lease unverified")
 )
 
 // TaskLease represents an active daemon task's execution lease authority.
@@ -68,7 +67,6 @@ func TaskLeaseFromContext(ctx context.Context) TaskLease {
 type leaseState struct {
 	safeUntil     time.Time
 	safeUntilWall int64
-	revoked       bool
 }
 
 type leaseRenewCall struct {
@@ -85,10 +83,11 @@ type daemonTaskLease struct {
 	onRevoked    func()
 	disabled     func() bool
 
+	// A nil grant is irrevocable. Only the renewal leader may replace a
+	// non-nil grant, and it must not race a concurrent Revoke back to life.
 	state atomic.Pointer[leaseState]
 
 	mu       sync.Mutex
-	revoked  bool
 	renewing *leaseRenewCall
 }
 
@@ -100,20 +99,6 @@ func newLeaseState(grantedAt time.Time, safeWindow time.Duration) *leaseState {
 	}
 }
 
-func computeLeaseWindows(heartbeatTimeout, fetchTimeout time.Duration) (safeWindow, renewTimeout time.Duration) {
-	if heartbeatTimeout > 0 {
-		safeWindow = heartbeatTimeout / 2
-	}
-	renewTimeout = safeWindow
-	if fetchTimeout > 0 && (renewTimeout <= 0 || fetchTimeout < renewTimeout) {
-		renewTimeout = fetchTimeout
-	}
-	if renewTimeout <= 0 {
-		renewTimeout = 5 * time.Second
-	}
-	return safeWindow, renewTimeout
-}
-
 func newDaemonTaskLease(
 	baseCtx context.Context,
 	grantedAt time.Time,
@@ -123,7 +108,13 @@ func newDaemonTaskLease(
 	onRevoked func(),
 	disabled func() bool,
 ) *daemonTaskLease {
-	safeWindow, renewTimeout := computeLeaseWindows(heartbeatTimeout, fetchTimeout)
+	// Start revalidation halfway through the takeover timeout. A slow
+	// heartbeat must not consume the remaining margin before another claim.
+	safeWindow := heartbeatTimeout / 2
+	renewTimeout := safeWindow
+	if fetchTimeout > 0 && fetchTimeout < renewTimeout {
+		renewTimeout = fetchTimeout
+	}
 	l := &daemonTaskLease{
 		baseCtx:      baseCtx,
 		safeWindow:   safeWindow,
@@ -133,150 +124,116 @@ func newDaemonTaskLease(
 		onRevoked:    onRevoked,
 		disabled:     disabled,
 	}
-	if safeWindow > 0 && !grantedAt.IsZero() {
-		l.state.Store(newLeaseState(grantedAt, safeWindow))
-	}
+	l.state.Store(newLeaseState(grantedAt, safeWindow))
 	return l
 }
 
-// EnsureValid returns nil immediately while the lease is unrevoked and within
-// its local safety window (checked against both monotonic and wall clocks to
-// detect both process stalls and VM/OS suspends). Once the safety window has
-// elapsed, it synchronously confirms renewal through singleflight Renew.
-func (l *daemonTaskLease) EnsureValid(ctx context.Context) error {
-	if l == nil {
-		return nil
-	}
+// Check both clocks. The monotonic clock resists wall-clock adjustments,
+// while elapsed wall time also covers suspension of the host.
+func (l *daemonTaskLease) status(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	st := l.state.Load()
-	if st != nil && st.revoked {
+	grant := l.state.Load()
+	if grant == nil {
 		return ErrTaskLeaseLost
-	}
-	if l.isValidNow(st) {
-		return nil
-	}
-	return l.Renew(ctx)
-}
-
-func (l *daemonTaskLease) isValidNow(st *leaseState) bool {
-	if st == nil || st.revoked {
-		return false
 	}
 	now := l.now()
-	return now.Before(st.safeUntil) && now.UnixNano() < st.safeUntilWall
-}
-
-// Revoke permanently invalidates local write authority for this lease.
-// It returns true only on the first transition to revoked.
-func (l *daemonTaskLease) Revoke() bool {
-	if l == nil {
-		return false
-	}
-	l.mu.Lock()
-	if l.revoked {
-		l.mu.Unlock()
-		return false
-	}
-	l.revoked = true
-	l.state.Store(&leaseState{revoked: true})
-	l.mu.Unlock()
-	return true
-}
-
-// Renew performs a singleflight lease heartbeat against task storage.
-// Both the background heartbeat loop and synchronous EnsureValid checks share
-// this path so concurrent callers coalesce into one RPC and an older response
-// cannot resurrect a revoked lease.
-func (l *daemonTaskLease) Renew(ctx context.Context) error {
-	if l == nil {
+	if now.Before(grant.safeUntil) && now.UnixNano() < grant.safeUntilWall {
 		return nil
 	}
+	return ErrTaskLeaseUnverified
+}
+
+func (l *daemonTaskLease) EnsureValid(ctx context.Context) error {
+	if err := l.status(ctx); err != ErrTaskLeaseUnverified {
+		return err
+	}
+	return l.renewLease(ctx, false)
+}
+
+// Revoke permanently invalidates the grant, including any in-flight renewal.
+func (l *daemonTaskLease) Revoke() bool {
+	return l.state.Swap(nil) != nil
+}
+
+func (l *daemonTaskLease) revoked() bool {
+	return l.state.Load() == nil
+}
+
+// Renew is the periodic heartbeat. A sink joins the same call on demand.
+func (l *daemonTaskLease) Renew(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if st := l.state.Load(); st != nil && st.revoked {
-		return ErrTaskLeaseLost
-	}
-	if l.disabled != nil && l.disabled() {
-		return ErrTaskLeaseUnverified
-	}
+	return l.renewLease(ctx, true)
+}
 
+func (l *daemonTaskLease) renewLease(ctx context.Context, periodic bool) error {
 	l.mu.Lock()
-	if l.revoked {
-		l.mu.Unlock()
-		return ErrTaskLeaseLost
+	// A concurrent heartbeat may have refreshed the grant since the fast path.
+	if !periodic {
+		if err := l.status(ctx); err != ErrTaskLeaseUnverified {
+			l.mu.Unlock()
+			return err
+		}
 	}
-	if l.renewing != nil {
-		call := l.renewing
+	call := l.renewing
+	if call == nil {
+		call = &leaseRenewCall{done: make(chan struct{})}
+		l.renewing = call
+		l.mu.Unlock()
+
+		err, revoked := l.executeRenew()
+		l.mu.Lock()
+		call.err = err
+		l.renewing = nil
+		close(call.done)
+		l.mu.Unlock()
+		if revoked && l.onRevoked != nil {
+			l.onRevoked()
+		}
+	} else {
 		l.mu.Unlock()
 		select {
 		case <-call.done:
-			return call.err
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	call := &leaseRenewCall{done: make(chan struct{})}
-	l.renewing = call
-	l.mu.Unlock()
 
-	err, justRevoked := l.executeRenew()
-
-	l.mu.Lock()
-	call.err = err
-	l.renewing = nil
-	close(call.done)
-	l.mu.Unlock()
-
-	if justRevoked && l.onRevoked != nil {
-		l.onRevoked()
+	if call.err != nil {
+		return call.err
 	}
-	return err
+	// Only the RPC result is shared. Any caller (including the leader) may
+	// have been canceled or suspended past the new grant while waiting.
+	return l.status(ctx)
 }
 
 func (l *daemonTaskLease) executeRenew() (error, bool) {
+	grant := l.state.Load()
+	if grant == nil {
+		return ErrTaskLeaseLost, false
+	}
 	if l.disabled != nil && l.disabled() {
 		return ErrTaskLeaseUnverified, false
 	}
-	renewCtx := l.baseCtx
-	if renewCtx == nil {
-		renewCtx = context.Background()
-	}
-	var cancel context.CancelFunc
-	if l.renewTimeout > 0 {
-		renewCtx, cancel = context.WithTimeout(renewCtx, l.renewTimeout)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeoutCause(l.baseCtx, l.renewTimeout, ErrTaskLeaseUnverified)
+	defer cancel()
 
-	// Anchor validity before the storage round-trip so a slow or paused RPC
-	// whose response arrives after the safe window still fails closed.
+	// A delayed response must never extend authority from its arrival time.
 	sentAt := l.now()
-	err := l.renew(renewCtx)
+	err := l.renew(ctx)
 	if err == nil {
-		next := newLeaseState(sentAt, l.safeWindow)
-		l.mu.Lock()
-		if l.revoked {
-			l.mu.Unlock()
+		if !l.state.CompareAndSwap(grant, newLeaseState(sentAt, l.safeWindow)) {
 			return ErrTaskLeaseLost, false
-		}
-		cur := l.state.Load()
-		if cur == nil || next.safeUntil.After(cur.safeUntil) || next.safeUntilWall > cur.safeUntilWall {
-			l.state.Store(next)
-		}
-		l.mu.Unlock()
-		if l.safeWindow > 0 && !l.isValidNow(next) {
-			return ErrTaskLeaseUnverified, false
 		}
 		return nil, false
 	}
-
 	if moerr.IsMoErrCode(err, moerr.ErrInvalidTask) && (l.disabled == nil || !l.disabled()) {
 		return ErrTaskLeaseLost, l.Revoke()
 	}
-	// Preserve diagnostic text without wrapping transport/timeout errors so
-	// downstream SQL retry classifiers do not treat metadata-store hiccups as
-	// target-database retryable errors.
-	return fmt.Errorf("%w: %s", ErrTaskLeaseUnverified, err.Error()), false
+	// Keep the diagnostic text without exposing a storage timeout to the
+	// target database's retry classifier.
+	return errors.Join(ErrTaskLeaseUnverified, moerr.NewInternalError(ctx, err.Error())), false
 }

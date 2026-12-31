@@ -1298,25 +1298,19 @@ func (r *taskRunner) snapshotDaemonTasks() []*daemonTask {
 
 func (r *taskRunner) doSendHeartbeat(ctx context.Context) {
 	for _, dt := range r.snapshotDaemonTasks() {
-		r.heartbeatDaemonTask(ctx, dt)
-	}
-}
-
-func (r *taskRunner) heartbeatDaemonTask(ctx context.Context, dt *daemonTask) {
-	if dt.lease != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		// A failed drain retains the local slot. Retry cleanup on the next
+		// tick without renewing the revoked invocation or blocking its peers.
+		if dt.lease.revoked() {
+			r.scheduleSupersededDaemonStop(dt)
+			continue
+		}
 		if err := dt.lease.Renew(ctx); err != nil {
 			r.logger.Error("task heartbeat failed",
 				zap.Uint64("task ID", dt.task.ID),
 				zap.Error(err))
-		}
-		return
-	}
-	if err := r.service.HeartbeatDaemonTask(ctx, dt.task); err != nil {
-		r.logger.Error("task heartbeat failed",
-			zap.Uint64("task ID", dt.task.ID),
-			zap.Error(err))
-		if moerr.IsMoErrCode(err, moerr.ErrInvalidTask) && !taskFrameworkDisabled() {
-			r.scheduleSupersededDaemonStop(dt)
 		}
 	}
 }
@@ -1329,8 +1323,10 @@ func (r *taskRunner) scheduleSupersededDaemonStop(dt *daemonTask) {
 	}
 }
 
-func (r *taskRunner) newDaemonTaskLease(dt *daemonTask, claimed task.DaemonTask, grantedAt time.Time) *daemonTaskLease {
-	return newDaemonTaskLease(
+// Publish the claimed task and its lease together. All subsequent writes
+// must use the actual Running owner, not the pre-claim dispatcher snapshot.
+func (r *taskRunner) registerDaemonTask(dt *daemonTask, claimed task.DaemonTask, grantedAt time.Time) {
+	lease := newDaemonTaskLease(
 		r.leaseBaseCtx,
 		grantedAt,
 		r.options.heartbeatTimeout,
@@ -1346,6 +1342,11 @@ func (r *taskRunner) newDaemonTaskLease(dt *daemonTask, claimed task.DaemonTask,
 		},
 		taskFrameworkDisabled,
 	)
+	r.daemonTasks.Lock()
+	dt.task = claimed
+	dt.lease = lease
+	r.daemonTasks.m[claimed.ID] = dt
+	r.daemonTasks.Unlock()
 }
 
 func (r *taskRunner) startDaemonTask(ctx context.Context, dt *daemonTask, restartClaim bool) (bool, error) {
@@ -1401,14 +1402,7 @@ func (r *taskRunner) startDaemonTask(ctx context.Context, dt *daemonTask, restar
 		}
 	}
 
-	// Publish the claimed snapshot. All later heartbeat, error, and lifecycle
-	// writes must carry the generation's actual Running status and owner rather
-	// than the stale pre-claim dispatcher snapshot.
-	r.daemonTasks.Lock()
-	dt.task = t
-	dt.lease = r.newDaemonTaskLease(dt, t, nowTime)
-	r.daemonTasks.m[t.ID] = dt
-	r.daemonTasks.Unlock()
+	r.registerDaemonTask(dt, t, nowTime)
 	return true, nil
 }
 
@@ -1496,16 +1490,18 @@ func (r *taskRunner) stopSupersededDaemonTask(ctx context.Context, previous *dae
 		return
 	}
 	defer previous.stopping.Store(false)
-	queryCtx, cancel := context.WithTimeoutCause(ctx, r.options.fetchTimeout, moerr.CauseQueryDaemonTasks)
-	tasks, err := r.service.QueryDaemonTask(queryCtx, WithTaskIDCond(EQ, previous.task.ID))
-	cancel()
-	if err != nil || len(tasks) > 1 || (len(tasks) == 1 && strings.EqualFold(tasks[0].TaskRunner, r.runnerID)) {
-		return
-	}
 	if previous.done == nil || previous.cancel == nil {
 		return
 	}
-	if previous.lease != nil {
+	// A rejected heartbeat already established lease loss. Only a dispatcher
+	// observation needs confirmation before revoking the local invocation.
+	if !previous.lease.revoked() {
+		queryCtx, cancel := context.WithTimeoutCause(ctx, r.options.fetchTimeout, moerr.CauseQueryDaemonTasks)
+		tasks, err := r.service.QueryDaemonTask(queryCtx, WithTaskIDCond(EQ, previous.task.ID))
+		cancel()
+		if err != nil || len(tasks) > 1 || (len(tasks) == 1 && strings.EqualFold(tasks[0].TaskRunner, r.runnerID)) {
+			return
+		}
 		previous.lease.Revoke()
 	}
 	previous.cancel()
@@ -1628,12 +1624,10 @@ func (r *taskRunner) removeDaemonTask(dt *daemonTask) {
 		r.daemonTasks.Unlock()
 		return
 	}
+	dt.lease.Revoke()
 	delete(r.daemonTasks.m, dt.task.ID)
 	r.clearPauseTaskCompleted(dt.task.ID)
 	r.daemonTasks.Unlock()
-	if dt.lease != nil {
-		dt.lease.Revoke()
-	}
 	if dt.cancel != nil {
 		dt.cancel()
 	}

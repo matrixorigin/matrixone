@@ -401,9 +401,7 @@ func newDaemonHandleTestRunner(t *testing.T) (*taskRunner, TaskStorage) {
 }
 
 func (r *taskRunner) addDaemonTask(dt *daemonTask) {
-	r.daemonTasks.Lock()
-	defer r.daemonTasks.Unlock()
-	r.daemonTasks.m[dt.task.ID] = dt
+	r.registerDaemonTask(dt, dt.task, dt.task.LastHeartbeat)
 }
 
 func TestStartTaskHandleBranches(t *testing.T) {
@@ -720,6 +718,7 @@ func TestSupersededInvocationRetriesFailedRoutineCleanup(t *testing.T) {
 
 func TestSupersededInvocationRetainsAdmissionUntilReplacementStops(t *testing.T) {
 	r, store := newDaemonHandleTestRunner(t)
+	t.Cleanup(r.stopper.Stop)
 	foreign := newDaemonTaskForTest(1, task.TaskStatus_Running, "other-cn")
 	foreign.Metadata.ID = "replacement-still-draining"
 	foreign.LastHeartbeat = time.Now().Add(-r.options.heartbeatTimeout - time.Minute)
@@ -732,11 +731,17 @@ func TestSupersededInvocationRetainsAdmissionUntilReplacementStops(t *testing.T)
 	routine := &drainableRoutine{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	var active ActiveRoutine = routine
 	previous.activeRoutine.Store(&active)
+	release := sync.OnceFunc(func() { close(routine.release) })
+	defer release()
 	r.addDaemonTask(previous)
 
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	finished := make(chan struct{})
-	go func() { r.stopSupersededDaemonTask(ctx, previous); close(finished) }()
+	require.NoError(t, r.stopper.RunTask(func(context.Context) {
+		defer close(finished)
+		r.stopSupersededDaemonTask(ctx, previous)
+	}))
 	select {
 	case <-routine.entered:
 	case <-time.After(5 * time.Second):
@@ -746,14 +751,22 @@ func TestSupersededInvocationRetainsAdmissionUntilReplacementStops(t *testing.T)
 	require.NoError(t, err)
 	require.False(t, claimed, "a replacement cannot reuse the local ID while the old child is active")
 	cancel()
-	<-finished
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled drain did not return")
+	}
 	_, exists := r.getDaemonTask(foreign.ID)
 	require.True(t, exists, "a canceled drain must retain local admission for retry")
 
-	close(routine.release)
-	r.stopSupersededDaemonTask(t.Context(), previous)
-	_, exists = r.getDaemonTask(foreign.ID)
-	require.False(t, exists)
+	release()
+	// Once ownership has been revoked, a later heartbeat must retry a failed
+	// join without waiting for a stale foreign task to be dispatched again.
+	r.doSendHeartbeat(t.Context())
+	require.Eventually(t, func() bool {
+		_, exists := r.getDaemonTask(foreign.ID)
+		return !exists
+	}, 5*time.Second, time.Millisecond)
 	require.Equal(t, int32(2), routine.calls.Load())
 	claimed, err = r.startDaemonTask(t.Context(), &daemonTask{task: foreign}, false)
 	require.NoError(t, err)
@@ -2118,10 +2131,8 @@ func TestDispatchTaskHandleCoverBranches(t *testing.T) {
 		t5.Metadata.ID = "daemon-5"
 		mustAddTestDaemonTask(t, store, 5, t1, t2, t3, t4, t5)
 
-		r.daemonTasks.Lock()
-		r.daemonTasks.m[2] = &daemonTask{task: t2}
-		r.daemonTasks.m[4] = &daemonTask{task: t4}
-		r.daemonTasks.Unlock()
+		r.addDaemonTask(&daemonTask{task: t2})
+		r.addDaemonTask(&daemonTask{task: t4})
 
 		r.dispatchTaskHandle(context.Background())
 	}, WithRunnerParallelism(1),
@@ -2611,11 +2622,10 @@ func TestTaskRunnerRenewsLeaseThroughCDCDrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, store := newDaemonHandleTestRunner(t)
 		r.options.fetchInterval = time.Hour
-		dt := newDaemonTaskForTest(1, task.TaskStatus_Running, r.runnerID)
+		dt := newDaemonTaskForTest(1, task.TaskStatus_Created, "")
 		dt.Metadata.ID = "draining-cdc"
 		dt.Metadata.Executor = task.TaskCode_InitCdc
 		dt.TaskType = task.TaskType_CreateCdc
-		dt.LastHeartbeat = time.Now()
 		mustAddTestDaemonTask(t, store, 1, dt)
 		waiter := &readerJoinRoutine{
 			drainableRoutine: drainableRoutine{release: make(chan struct{})},
@@ -2626,23 +2636,35 @@ func TestTaskRunnerRenewsLeaseThroughCDCDrain(t *testing.T) {
 		local := &daemonTask{task: dt}
 		var routine ActiveRoutine = waiter
 		local.activeRoutine.Store(&routine)
-		r.addDaemonTask(local)
+		claimed, err := r.startDaemonTask(t.Context(), local, false)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		dt = local.task
 		require.NoError(t, r.startDaemonTaskWorker())
 		r.started.Store(true)
 		stopped := make(chan error, 1)
 		go func() { stopped <- r.Stop() }()
-		<-waiter.joins
+		select {
+		case <-waiter.joins:
+		case <-time.After(time.Minute):
+			t.Fatal("runner did not begin draining readers")
+		}
 		// Advance the virtual clock past the original lease while a reader
 		// still owns its in-flight transaction.
 		<-time.After(r.options.heartbeatTimeout + r.options.heartbeatInterval)
 		synctest.Wait()
 		contender := NewTaskRunner("r2", r.service, func(string) bool { return true }).(*taskRunner)
 		defer contender.stopper.Stop()
-		claimed, err := contender.startDaemonTask(t.Context(), &daemonTask{task: dt}, false)
+		claimed, err = contender.startDaemonTask(t.Context(), &daemonTask{task: dt}, false)
 		require.NoError(t, err)
 		require.False(t, claimed, "shutdown must not surrender the lease before the reader returns")
 		release()
-		require.NoError(t, <-stopped)
+		select {
+		case err := <-stopped:
+			require.NoError(t, err)
+		case <-time.After(time.Minute):
+			t.Fatal("runner did not stop after readers drained")
+		}
 		<-time.After(r.options.heartbeatTimeout + r.options.heartbeatInterval)
 		claimed, err = contender.startDaemonTask(t.Context(), &daemonTask{task: dt}, false)
 		require.NoError(t, err)
