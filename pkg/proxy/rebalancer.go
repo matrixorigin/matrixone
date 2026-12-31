@@ -174,7 +174,8 @@ func (r *rebalancer) doRebalanceContext(ctx context.Context) {
 type rebalancePass struct {
 	cutoff       uint64
 	matcher      clusterservice.SelectorMatcher
-	candidates   []metadata.CNService
+	candidates   []metadata.CNService // the CNs that accept connections
+	known        []metadata.CNService // all CNs
 	byID         map[string]metadata.CNService
 	refreshTried bool
 	refreshed    bool
@@ -198,9 +199,10 @@ func (p *rebalancePass) readDiscovery(mc clusterservice.MOCluster) {
 	if p.byID == nil {
 		p.byID = make(map[string]metadata.CNService)
 	}
-	p.candidates = p.candidates[:0]
+	p.candidates, p.known = p.candidates[:0], p.known[:0]
 	mc.GetCNServiceWithoutWorkingState(clusterservice.NewSelector(), func(cn metadata.CNService) bool {
 		p.byID[cn.ServiceID] = cn
+		p.known = append(p.known, cn)
 		if canRouteToCN(cn) {
 			p.candidates = append(p.candidates, cn)
 		}
@@ -257,14 +259,9 @@ func (r *rebalancer) collectRebalanceRequests(ctx context.Context, hash LabelHas
 	label := r.connManager.getLabelInfo(hash)
 	selected := make(map[string]struct{})
 	appendCN := func(cn *metadata.CNService) { selected[cn.ServiceID] = struct{}{} }
-	selector := pass.matcher.Bind(label.genSelector(clusterservice.EQ_Globbing))
-	if label.isSuperTenant() {
-		// When the ordinary sys tiers are empty, the session's own user
-		// determines whether it may use the final privileged tier.
-		_ = route.RouteForSuperTenantCandidates(ctx, pass.candidates, selector, "", nil, appendCN)
-	} else {
-		_ = route.RouteForCommonTenantCandidates(ctx, pass.candidates, selector, nil, appendCN)
-	}
+	// When the ordinary sys tiers are empty, the session's own user
+	// determines whether it may use the final privileged tier.
+	_ = label.visitCNs(ctx, pass.known, &pass.matcher, "", appendCN)
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -381,7 +378,7 @@ func (p *rebalancePass) hasTarget(ctx context.Context, candidate transferRequest
 	tun.mu.Unlock()
 
 	source, present := p.byID[candidate.source]
-	if superTenant && route.CanUsePrivilegedCNFallback(client.username) {
+	if client.ComputeGroup == "" && superTenant && route.CanUsePrivilegedCNFallback(client.username) {
 		// The collector only comes here when the normal sys tiers are empty.
 		// Any working source remains legal for this user.
 		return !present || !canRouteToCN(source)
@@ -405,7 +402,8 @@ func (p *rebalancePass) hasTarget(ctx context.Context, candidate transferRequest
 		return false
 	}
 	target, ok := p.byID[rec.CN.ServiceID]
-	return ok && canRouteToCN(target) && target.SQLAddress == rec.CN.SQLAddress
+	return ok && canRouteToCN(target) && target.SQLAddress == rec.CN.SQLAddress &&
+		client.inComputeGroup(p.known, target)
 }
 
 // handlerTransfer gets the tunnel transfer request from queue and handles it.

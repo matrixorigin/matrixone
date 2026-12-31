@@ -54,6 +54,12 @@ func (e *env) Available(
 		return false
 	}
 
+	// Shards serve queries from all CNs, so they stay off the CNs that a compute
+	// group reserves.
+	if cn.ComputeGroup != "" {
+		return false
+	}
+
 	if e.selectCNLabel == "" {
 		return true
 	}

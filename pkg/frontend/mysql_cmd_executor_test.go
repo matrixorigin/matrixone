@@ -11332,6 +11332,34 @@ func TestMysqlCmdExecutor_HandleShowBackendServers(t *testing.T) {
 				require.Equal(t, uint64(4), rs.GetColumnCount())
 				require.Equal(t, uint64(3), rs.GetRowCount())
 			})
+
+			convey.Convey("compute group", t, func() {
+				cn := func(id, account, group string) metadata.CNService {
+					return metadata.CNService{ServiceID: id, WorkState: metadata.WorkState_Working,
+						ComputeGroup: group, ComputeGroupAccount: account}
+				}
+				cluster := clusterservice.NewMOCluster(sid, nil, 0,
+					clusterservice.WithDisableRefresh(),
+					clusterservice.WithServices([]metadata.CNService{
+						cn("plain", "", ""), cn("own", "t1", "g"), cn("other", "t2", "g"), cn("shared", "", "s"),
+					}, nil))
+				runtime.ServiceRuntime(sid).SetGlobalVariables(runtime.ClusterService, cluster)
+				defer cluster.Close()
+				show := func(tenant *TenantInfo) map[string]string {
+					ses.mrs = &MysqlResultSet{}
+					ses.SetTenantInfo(tenant)
+					require.NoError(t, handleShowBackendServers(ses, &ExecCtx{reqCtx: ctx}))
+					got := map[string]string{}
+					for _, row := range ses.GetMysqlResultSet().Data {
+						got[row[0].(string)] = row[3].(string)
+					}
+					return got
+				}
+				require.Equal(t, map[string]string{
+					"plain": "", "own": "compute_group:t1/g;", "shared": "compute_group:/s;",
+				}, show(&TenantInfo{Tenant: "t1"}))
+				require.Len(t, show(&TenantInfo{Tenant: "sys", User: "dump"}), 4)
+			})
 		},
 	)
 

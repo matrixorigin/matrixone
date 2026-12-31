@@ -15,13 +15,17 @@
 package proxy
 
 import (
+	"context"
 	"net"
 	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/route"
 )
 
 // LabelHash defines hash value, which is hashed from labelInfo.
@@ -35,6 +39,10 @@ type LabelHash string
 type labelInfo struct {
 	Tenant Tenant
 	Labels map[string]string
+	// ComputeGroup is the group of CNs that the client names. It is not a label.
+	// It is part of the hash, so connections to different groups never share
+	// cached connections or rebalancing.
+	ComputeGroup string `json:",omitempty"`
 }
 
 // clientInfo contains the information of client, e.g. Tenant of the client
@@ -101,9 +109,12 @@ func newLabelInfo(tenant Tenant, labels map[string]string) labelInfo {
 			delete(labels, k)
 		}
 	}
+	group := strings.ToLower(labels[clusterservice.ComputeGroupKey])
+	delete(labels, clusterservice.ComputeGroupKey)
 	return labelInfo{
-		Tenant: tenant,
-		Labels: labels,
+		Tenant:       tenant,
+		Labels:       labels,
+		ComputeGroup: group,
 	}
 }
 
@@ -149,6 +160,73 @@ func (l *labelInfo) genSelector(op clusterservice.Op) clusterservice.Selector {
 	return clusterservice.NewSelector().SelectByLabel(
 		l.allLabels(), op,
 	)
+}
+
+// tenantName returns the account whose compute groups the client can use.
+func (l *labelInfo) tenantName() string {
+	if l.Tenant == "" {
+		return frontend.GetDefaultTenant()
+	}
+	return string(l.Tenant)
+}
+
+// findComputeGroup returns the group that the client names. Without a name, it
+// is the empty group of the CNs that have none.
+func (l *labelInfo) findComputeGroup(cns []metadata.CNService) (clusterservice.ComputeGroup, bool) {
+	if l.ComputeGroup == "" {
+		return clusterservice.ComputeGroup{}, true
+	}
+	return clusterservice.FindComputeGroup(cns, l.tenantName(), l.ComputeGroup)
+}
+
+// inComputeGroup reports whether the CN has the group of the client. A plugin
+// can choose any CN, so its choice needs this check.
+func (l *labelInfo) inComputeGroup(cns []metadata.CNService, cn metadata.CNService) bool {
+	group, ok := l.findComputeGroup(cns)
+	return ok && clusterservice.ComputeGroupOf(cn) == group
+}
+
+// setComputeGroup takes the group from the connection attributes. The user name
+// can also have it, and then both must be the same.
+func (l *labelInfo) setComputeGroup(attrs map[string]string) error {
+	group := strings.ToLower(attrs[clusterservice.ComputeGroupKey])
+	if group == "" || group == l.ComputeGroup {
+		return nil
+	}
+	if l.ComputeGroup != "" {
+		return moerr.NewInvalidInputNoCtxf("the user name and the connection attributes have different compute groups '%s' and '%s'",
+			l.ComputeGroup, group)
+	}
+	l.ComputeGroup = group
+	return nil
+}
+
+// visitCNs visits the CNs that can serve the client. cns must include the CNs
+// that do not accept connections, because these still define a compute group.
+func (l *labelInfo) visitCNs(
+	ctx context.Context,
+	cns []metadata.CNService,
+	matcher *clusterservice.SelectorMatcher,
+	username string,
+	visit func(*metadata.CNService),
+) error {
+	if l.ComputeGroup != "" {
+		group, ok := l.findComputeGroup(cns)
+		if !ok {
+			return ctx.Err()
+		}
+		for i := range cns {
+			if canRouteToCN(cns[i]) && clusterservice.ComputeGroupOf(cns[i]) == group {
+				visit(&cns[i])
+			}
+		}
+		return ctx.Err()
+	}
+	selector := matcher.Bind(l.genSelector(clusterservice.EQ_Globbing))
+	if l.isSuperTenant() {
+		return route.RouteForSuperTenantCandidates(ctx, cns, selector, username, nil, visit)
+	}
+	return route.RouteForCommonTenantCandidates(ctx, cns, selector, nil, visit)
 }
 
 // getHash calculate the hash value of the labelInfo.

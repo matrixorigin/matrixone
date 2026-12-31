@@ -395,12 +395,41 @@ func (r *router) selectForCommonTenant(
 
 func (r *router) routeCandidates(sid string, c clientInfo, filter func(string) bool) []*CNServer {
 	var cns []*CNServer
-	if c.isSuperTenant() {
+	if c.ComputeGroup != "" {
+		_ = c.visitCNs(context.Background(), r.allCNs(), nil, c.username, func(s *metadata.CNService) {
+			if filter == nil || !filter(s.SQLAddress) {
+				cns = append(cns, cnForClient(c, s))
+			}
+		})
+	} else if c.isSuperTenant() {
 		cns = r.selectForSuperTenant(sid, c, filter)
 	} else {
 		cns = r.selectForCommonTenant(sid, c, filter)
 	}
 	return cns
+}
+
+func (r *router) allCNs() []metadata.CNService {
+	var cns []metadata.CNService
+	r.moCluster.GetCNServiceWithoutWorkingState(clusterservice.NewSelector(), func(cn metadata.CNService) bool {
+		cns = append(cns, cn)
+		return true
+	})
+	return cns
+}
+
+// checkComputeGroup returns an error if the client names a group that its
+// account cannot use. The error does not tell whether another account has it.
+func (r *router) checkComputeGroup(c clientInfo) error {
+	if c.ComputeGroup == "" {
+		return nil
+	}
+	if _, ok := c.findComputeGroup(r.allCNs()); ok {
+		return nil
+	}
+	return withCode(moerr.NewInvalidInputNoCtxf(
+		"compute group '%s' does not exist or is not available to account '%s'",
+		c.ComputeGroup, c.tenantName()), codeAuthFailed)
 }
 
 // Route implements the Router interface.
@@ -416,6 +445,9 @@ func (r *router) Route(ctx context.Context, sid string, c clientInfo, filter fun
 		WithLabelValues(string(c.Tenant)).Set(float64(cnCount))
 
 	if cnCount == 0 {
+		if err := r.checkComputeGroup(c); err != nil {
+			return nil, err
+		}
 		return nil, noCNServerErr
 	}
 
@@ -462,7 +494,7 @@ func (r *router) RouteForTransfer(
 func (r *router) routeForTransfer(
 	ctx context.Context, c clientInfo, source transferSource, filter func(string) bool, recommended *metadata.CNService,
 ) (*CNServer, error) {
-	var working []metadata.CNService
+	var known []metadata.CNService
 	var pluginTarget *CNServer
 	var pluginKeepsSource bool
 	var sourcePresent, sourceServing, sourceDraining bool
@@ -472,8 +504,8 @@ func (r *router) routeForTransfer(
 			if source.matches(cn.ServiceID, cn.SQLAddress) {
 				sourcePresent, sourceServing, sourceDraining = true, serving, isDraining(cn)
 			}
+			known = append(known, cn)
 			if serving {
-				working = append(working, cn)
 				if recommended != nil && recommended.ServiceID == cn.ServiceID && recommended.SQLAddress == cn.SQLAddress {
 					if source.typ == transferByEvacuation && source.isCurrentBackend(cn.ServiceID, cn.SQLAddress) {
 						// The plugin currently selects this serving backend. Excluding
@@ -491,6 +523,13 @@ func (r *router) routeForTransfer(
 	if err != nil {
 		return nil, err
 	}
+	if recommended != nil && (pluginTarget != nil || pluginKeepsSource) {
+		for i := range known {
+			if known[i].ServiceID == recommended.ServiceID && !c.inComputeGroup(known, known[i]) {
+				pluginTarget, pluginKeepsSource = nil, false
+			}
+		}
+	}
 	if source.typ == transferByScaling && sourcePresent && !sourceDraining ||
 		source.typ == transferByEvacuation && sourceServing &&
 			(source.cn != nil && source.cn.pluginSelected || pluginKeepsSource) {
@@ -502,7 +541,7 @@ func (r *router) routeForTransfer(
 	plan := plannedMove(ctx)
 	var pool []string
 	var tierCount int
-	err = visitPreferredCNs(ctx, working, c, func(cn *metadata.CNService) {
+	err = c.visitCNs(ctx, known, nil, c.username, func(cn *metadata.CNService) {
 		tierCount++
 		if plan != nil {
 			pool = append(pool, cn.ServiceID)
@@ -580,38 +619,23 @@ func (r *router) CanReuseCachedCN(cn *CNServer, client clientInfo) bool {
 		return false
 	}
 
-	candidates := make([]metadata.CNService, 0)
-	r.moCluster.GetCNService(
-		clusterservice.NewSelector(),
-		func(service metadata.CNService) bool {
-			candidates = append(candidates, service)
-			return true
-		},
-	)
+	candidates := r.allCNs()
 	if len(candidates) == 0 {
 		return false
 	}
 
 	// Apply the exact fresh-session routing policy to the current metadata for
-	// all working CNs. The full snapshot is required because labeled and empty
+	// all CNs. The full snapshot is required because labeled and empty
 	// CNs form priority tiers: whether a cached fallback remains eligible can
 	// change when another CN is added or removed.
 	eligible := false
-	err := visitPreferredCNs(context.Background(), candidates, client, func(service *metadata.CNService) {
+	err := client.visitCNs(context.Background(), candidates, nil, client.username, func(service *metadata.CNService) {
 		if service.ServiceID == cn.uuid &&
 			service.ViewMetadataAdmissionGeneration == cn.admissionGeneration {
 			eligible = true
 		}
 	})
 	return err == nil && eligible
-}
-
-func visitPreferredCNs(ctx context.Context, candidates []metadata.CNService, client clientInfo, visit func(*metadata.CNService)) error {
-	selector := client.labelInfo.genSelector(clusterservice.EQ_Globbing)
-	if client.isSuperTenant() {
-		return route.RouteForSuperTenantCandidates(ctx, candidates, selector, client.username, nil, visit)
-	}
-	return route.RouteForCommonTenantCandidates(ctx, candidates, selector, nil, visit)
 }
 
 func cnForClient(client clientInfo, cn *metadata.CNService) *CNServer {

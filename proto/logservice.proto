@@ -65,6 +65,9 @@ message CNStore {
   uint64 ViewMetadataAdmissionGeneration = 18;
   uint64 ViewMetadataObservedEpoch = 19;
   bool ViewMetadataAdmissionReady = 20;
+  // See metadata.CNService.
+  string ComputeGroup = 21;
+  string ComputeGroupAccount = 22;
 }
 
 message TNStore {
@@ -205,6 +208,9 @@ message CNStoreHeartbeat {
   bool GCReadersDrained = 29;
   // UUID generation carried by persisted 4.2-dev heartbeats.
   string Legacy42GCGeneration = 30;
+  // See metadata.CNService.
+  string ComputeGroup = 31;
+  string ComputeGroupAccount = 32;
 }
 
 // CNAllocateID is the periodic message sent tp the HAKeeper by CN stores.
@@ -813,6 +819,9 @@ message CNStoreInfo {
   uint64 PersistedExpressionProtocolVersion = 27;
   CatalogMetadataCapabilities CatalogMetadataCapabilities = 28;
   CatalogMetadataAck CatalogMetadataAck = 29;
+  // See metadata.CNService.
+  string ComputeGroup = 31;
+  string ComputeGroupAccount = 32;
 }
 
 // CNState contains all CN details known to the HAKeeper.
