@@ -483,6 +483,7 @@ type QueryBuilder struct {
 	pendingExistentials     map[uint64]*pendingExistential
 	hadPendingExistentials  bool
 	existentialGateProjects map[int32]struct{}
+	scalarSampleProjects    map[int32]struct{} // keyed by projection binding tag
 	discardedExistenceAggs  map[[2]int32]bool
 	inSubquerySorts         []inSubquerySortCandidate
 	// DML projects that must export physical columns for downstream consumers,

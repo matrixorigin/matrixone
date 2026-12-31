@@ -316,6 +316,11 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 	if node.NodeType != plan.Node_PROJECT || node.Limit != nil || node.Offset != nil || node.ValuesWarningRow() != 0 {
 		return false
 	}
+	if len(node.BindingTags) > 0 {
+		if _, protected := builder.scalarSampleProjects[node.BindingTags[0]]; protected {
+			return false
+		}
+	}
 	if _, groupingSetExpand := DecodeGroupingSetExpandOption(node.ExtraOptions); groupingSetExpand {
 		return false
 	}
